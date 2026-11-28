@@ -256,10 +256,11 @@ given SocketAddr {
     ///   [24..27] = sin6_scope_id (zeros)
     public to_sockaddr_bytes(self): List[UInt8];
     /// Convert a sockaddr byte array (from accept/recvfrom/getsockname/getpeername)
-    /// back to a SocketAddr. Examines the family field to determine IPv4 or IPv6.
+    /// back to a SocketAddr. Examines the family field to determine IPv4 or IPv6
+    /// （buf = `[]UInt8` 内容位）。
     ///
     /// Returns Error if the family is unrecognized or the buffer is too short.
-    public from_sockaddr_bytes(buf: List[UInt8]): Result[SocketAddr];
+    public from_sockaddr_bytes(buf: []UInt8): Result[SocketAddr];
 };
 
 /// String conformance: renders "ip:port" for IPv4 and "[ip]:port" for IPv6.

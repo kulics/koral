@@ -118,13 +118,12 @@ given Sha256 {
         self.state[7] = UInt32(WrappingUInt32(self.state[7]) + h);
     };
 
-    /// Absorb bytes. Any whole block is compressed immediately; the tail is
-    /// held in `pending` until the next call or `digest`.
-    public update(self, bytes: List[UInt8], span: Range[Int] = ...): Void = {
-        let spec = span.resolve_span(bytes.count());
-        let start = spec.first;
-        let end = spec.first + spec.second;
-        let mutable i = start;
+    /// Absorb bytes（`[]UInt8` 内容位）。Any whole block is compressed
+    /// immediately; the tail is held in `pending` until the next call or
+    /// `digest`.
+    public update(self, bytes: []UInt8): Void = {
+        let end = bytes.count();
+        let mutable i = 0;
         while i < end then {
             self.pending.push(bytes[i]);
             self.total += 1;
@@ -160,7 +159,7 @@ given Sha256 {
         pad.push(UInt8(WrappingUInt8(bit_len >> 8)));
         pad.push(UInt8(WrappingUInt8(bit_len)));
 
-        self.update(pad);
+        pad.borrow_slice((sl) => self.update(sl));
 
         // The padding always lands on a block boundary, so nothing is pending.
         let mutable out = List[UInt8].with_capacity(32);
@@ -192,13 +191,13 @@ private let hash_file(path: String): Result[List[UInt8]] = {
     let buf = make_bytes(8192);
 
     while true then {
-        let n = buf.borrow_slice((s) => file.read(into = s)) or else as e in {
+        let n = file.read(into = buf) or else as e in {
             return Result[List[UInt8]].Error("cannot read `\(path)`: \(e.message())");
         };
         if n == 0 then {
             break;
         };
-        hasher.update(buf, span = 0..<n);
+        hasher.update(buf[0..<n]);
     };
 
     return Result[List[UInt8]].Ok(hasher.digest());
@@ -277,7 +276,8 @@ public let main(): Int = {
         // GNU coreutils prints two spaces between the digest and a text-mode
         // file name; the tests assert on that exact shape.
         let mutable line = StringBuilder.new();
-        line.push_string(encode_hex(digest));
+        let hex = digest.borrow_slice((sl) => encode_hex(sl));
+        line.push_string(hex);
         line.push_string("  ");
         line.push_string(file);
         println(line.to_string());

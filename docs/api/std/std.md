@@ -14,14 +14,17 @@ Import the module with `using "std" { ... };`.
 /// 休眠指定时间
 public let sleep(d: Duration): Void;
 
-/// A `count`-byte list of zeros.
-public let make_bytes(count: Int): List[UInt8];
+/// A `count`-byte window of zeros（工厂窗：`[]mutable UInt8` 无主窗，出生
+/// 即属调用方——读/写暂存的常形，`read(into = chunk)` 直传无需借出闭包；
+/// 来源可追溯性同 `into_slice`：出生点即来源）。定长不可增长；要可增长
+/// owner 用 `List[UInt8]`。
+public let make_bytes(count: Int): []mutable UInt8;
 
-/// A `count`-byte list of uninitialized bytes, meant for buffers that are
+/// A `count`-byte window of uninitialized bytes, meant for buffers that are
 /// filled before being read（自建 I/O 缓冲的外部库同用）。
 /// 调用契约（`let unsafe`）：每个字节在读取前必须先写入——未初始化内存
 /// 读出的值不可观测地任意。
-public let unsafe make_uninitialized_bytes(count: Int): List[UInt8];
+public let unsafe make_uninitialized_bytes(count: Int): []mutable UInt8;
 
 /// Allocates uninitialized memory for `capacity` number of elements.
 public let unsafe intrinsic alloc_memory[T: Any](capacity: UInt): *mutable T;
@@ -2642,8 +2645,9 @@ given CString {
     /// the returned pointer and byte `[count()]` is 0. Valid while the value
     /// lives. This is the pointer to hand to C `char*` parameters.
     public borrow_ptr(self): *UInt8;
-    /// 只读切片窗口（slice-design）：`[]UInt8`，零拷贝（写死块）。
-    public as_slice(self): []UInt8;
+    /// 字节内容视图（`[]UInt8`）：零拷贝（写死块）。拷贝出口走
+    /// `as_bytes().to_list()`。
+    public as_bytes(self): []UInt8;
 };
 
 /// `ToString` for `CString`: the content as a `String`, without a copy -- the
@@ -3168,14 +3172,28 @@ given[T: Any] List[T] {
     /// 的 store→load 转发链不成立、每迭代重装（实测 ~2×）；锁门的是修改，
     /// 读计数不是修改，前置无副作用。热字段读一次，增长路径再重读。
     public push(self, value: T): Void;
-    /// Append the slice of `other` picked by `span`, defaulting to the whole list
-    /// -- the same span shape as `Reader.read` / `Writer.write` in `std/io/traits.koral`.
-    public push_list(self, other: List[T], span: Range[Int] = ...): Void;
+    /// Append the region of `other` picked by `span`。强制位置区间参（无默认、
+    /// 无标签）：整表 `push_list(ys, ...)`、部分 `push_list(ys, 1..<3)`——一次
+    /// 拷贝，成本在调用点显式可见（Rust `extend_from_within` 同形；`other
+    /// .sublist(a..<b)` 再 push 的双拷贝形因又长又冗余而自绝）。窗源追加走
+    /// `push_slice`（窗自带区间，`s[a..<b]` 免费折叠）。
+    public push_list(self, other: List[T], span: Range[Int]): Void;
+    /// Append every element of the `other` window（`[]mutable T` 隐式收窄到
+    /// `[]T`）。从窗追加的唯一原语：任何 owner 的窗通吃，零中间拷贝；部分
+    /// 追加先 `s[a..<b]` 切窗。
+    public push_slice(self, other: []T): Void;
     /// Remove and return the last element, or `None` when the list is empty.
     public pop(self): Option[T];
-    /// Insert the slice of `other` picked by `span` (default: the whole list) at
-    /// `index`, shifting later elements right. O(n). Panics when `index > count`; `other` may be `self`.
-    public insert_list_at(self, index: Int, other: List[T], span: Range[Int] = ...): Void;
+    /// Insert the region of `other` picked by `span` at `index`, shifting
+    /// later elements right. O(n). Panics when `index > count`; `other` may
+    /// be `self`。强制位置区间参（`insert_list_at(1, ys, ...)` /
+    /// `insert_list_at(1, ys, 2..<4)`，一次拷贝）。窗源插入走 `insert_slice_at`。
+    public insert_list_at(self, index: Int, other: List[T], span: Range[Int]): Void;
+    /// Insert every element of the `other` window（`[]mutable T` 隐式收窄）at
+    /// `index`, shifting later elements right. O(n). Panics when `index > count`。
+    /// 从窗插入的唯一原语：任何 owner 的窗通吃，零中间拷贝；部分插入先
+    /// `s[a..<b]` 切窗。
+    public insert_slice_at(self, index: Int, other: []T): Void;
     /// Insert `value` at `index` and shift later elements right. O(n).
     /// Panics when `index > count`; `index == count` appends.
     public insert_at(self, index: Int, value: T): Void;
@@ -3961,12 +3979,16 @@ given StringBuilder {
     /// Every hot field is read before the growth call and re-read only in
     /// the growth path (same shape as `List.push`, std/list.koral).
     public push_byte(self, value: UInt8): Void;
-    /// Append `other`, where `span` picks which slice to append, defaulting to
-    /// all of it -- the same shape as `List.push_list` (std/list.koral) and `Reader.read`.
-    /// 写入即校验 UTF-8：显式 span 必须切在字符边界上，且缓冲尾部不能停在
-    /// 半截字符上——两者任一破坏 UTF-8 都立刻 panic。The default span is
-    /// the whole string and skips range resolution and bounds checks entirely.
-    public push_string(self, other: String, span: Range[Int] = ...): Void;
+    /// Append `other`. 写入即校验 UTF-8：缓冲尾部不能停在半截字符上，否则
+    /// panic（`push_byte` 同契约）。部分拼接走
+    /// `push_bytes(other.as_bytes()[a..<b])`（窗口必须切在字符边界上——
+    /// 切出非法 UTF-8 由 push_bytes 拒绝）。
+    public push_string(self, other: String): Void;
+    /// Append the raw `bytes`（`[]UInt8` 内容位；String 窗口 / List 借出窗 /
+    /// 任意字节源通吃）。写入即校验 UTF-8：入参必须是合法 UTF-8 且拼接边界
+    /// 不切半截字符，否则 panic（`push_byte` 同契约）——String 窗口切在
+    /// 字符中间时即由此拒绝。
+    public push_bytes(self, other: []UInt8): Void;
     /// Encode `rune` in UTF-8 and append it, substituting the replacement
     /// character for an invalid rune.
     public push_rune(self, rune: Rune): Void;
@@ -4013,20 +4035,14 @@ given String {
     /// Return an error when the bytes are not valid UTF-8.
     /// The caller guarantees `bytes`/`len` point at `len` readable bytes.
     public unsafe from_utf8_ptr(bytes: *UInt8, len: Int): Result[String];
-    /// Copy `bytes` into a string, returning an error when they are not valid UTF-8.
-    public from_bytes(bytes: List[UInt8]): Result[String];
+    /// Copy `bytes` into a string, returning an error when they are not valid
+    /// UTF-8。bytes 是内容位（`[]UInt8`）：List 源经 `borrow_slice`/`as_bytes`
+    /// 传入，窗口此后与字符串无关。
+    public from_bytes(bytes: []UInt8): Result[String];
     /// Copy `bytes` into a string without validating UTF-8.
     /// Behavior is undefined when those bytes are not valid UTF-8.
     /// 调用契约（`let unsafe`）：担保 `bytes` 是合法 UTF-8。
-    public unsafe from_bytes_unchecked(bytes: List[UInt8]): String;
-    /// Copy the `bytes` window into a string, returning an error when its bytes
-    /// are not valid UTF-8（slice-design：`[]UInt8` → String 的 `from_slice`
-    /// 家族，与 `from_bytes` 成对；拷贝出口，窗口此后与字符串无关）。
-    public from_slice(bytes: []UInt8): Result[String];
-    /// Copy the `bytes` window into a string without validating UTF-8.
-    /// Behavior is undefined when those bytes are not valid UTF-8.
-    /// 调用契约（`let unsafe`）：担保 `bytes` 是合法 UTF-8。
-    public unsafe from_slice_unchecked(bytes: []UInt8): String;
+    public unsafe from_bytes_unchecked(bytes: []UInt8): String;
     /// Build a string from a null-terminated C string, returning an error when
     /// it is not valid UTF-8.
     /// The caller guarantees `cstr` points at a readable NUL-terminated string.
@@ -4041,8 +4057,8 @@ given String {
     /// The caller guarantees `bytes`/`len` point at `len` readable bytes.
     public unsafe from_utf8_ptr_lossy(bytes: *UInt8, len: Int): String;
     /// Copy `bytes` into a string, replacing each maximal ill-formed UTF-8
-    /// subsequence with U+FFFD -- never fails.
-    public from_bytes_lossy(bytes: List[UInt8]): String;
+    /// subsequence with U+FFFD -- never fails（bytes = `[]UInt8` 内容位）。
+    public from_bytes_lossy(bytes: []UInt8): String;
     /// Build a string from a null-terminated C string, replacing each maximal
     /// ill-formed UTF-8 subsequence with U+FFFD -- never fails.
     /// The caller guarantees `cstr` points at a readable NUL-terminated string.
@@ -4057,11 +4073,12 @@ given String {
     /// returned pointer. NOT null-terminated -- pass a `CString` when the C
     /// side expects a NUL-terminated `char*`. Valid while the string lives.
     public borrow_ptr(self): *UInt8;
-    /// 只读切片窗口（slice-design）：`[]UInt8`，零拷贝（写死块生而不可变）。
-    /// u32→Int 加宽直通。
-    public as_slice(self): []UInt8;
-    /// Return the UTF-8 bytes as a new list.
-    public to_bytes(self): List[UInt8];
+    /// 字节内容视图（`[]UInt8`）：零拷贝（写死块生而不可变），可逃逸。
+    /// u32→Int 加宽直通。拷贝出口见 `to_list`（名字报 owner 形）。
+    public as_bytes(self): []UInt8;
+    /// Return the UTF-8 bytes copied into a new `List[UInt8]`（to_ 拷贝 ⇒
+    /// owner 形；零拷贝视图走 `as_bytes`）。
+    public to_list(self): List[UInt8];
     /// Return the byte at `index`, or `None` when it is past the end.
     /// The index is a byte offset and need not be a rune boundary.
     public get(self, index: Int): Option[UInt8];

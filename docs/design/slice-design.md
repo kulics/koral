@@ -119,7 +119,7 @@ weak 零穿越、immortal -1 / 析构窗口 -2 哨兵）：
 | List / ByteBuffer → `[]T` / `[]mutable T` | `borrow_slice((s) => ...)` | 零拷贝**借出**，闭包作用域，**禁逃逸** |
 | List / ByteBuffer → `[]mutable T` | `into_slice()` | **消费转移**：掏空先于转移，owner 消灭，窗**可逃逸**（此后结构修改永不可能） |
 | `[]T` → `s[a..<b]` | 下标 | 零拷贝折叠 |
-| `[]UInt8` → String | `String.from_slice` / `from_slice_unchecked` | 拷贝 + UTF-8 校验（`from_bytes` 家族成对拼写） |
+| `[]UInt8` → String | `String.from_bytes` / `from_bytes_unchecked` / `from_bytes_lossy` | 拷贝 + UTF-8 校验（`from_slice` 族已并入；「bytes」= `[]UInt8` 内容位） |
 | `[]T` → List / FrozenList | `to_list` / `to_frozen_list` | 拷贝（既有拼写复用，切片不加 `to_bytes`——公理 6） |
 | List → FrozenList、ByteBuffer/StringBuilder → String | `into_*` | 消费转移：**掏空先于转移**（owner 字段归零再交块），无需唯一性检查¹ |
 | 迭代器/惰性序列 → 切片 | `to_*` | 物化拷贝（唯一形态） |
@@ -256,8 +256,10 @@ write(self, from: []UInt8 =): Result[Int]
 | 内建 `[]T`/`[]mutable T` | `s[i]`（`__index_get`）、`s[i] = v`（`__index_set`/`__index_slot`，仅 `[]mutable T`）、`s[a..<b]`（Range 形） | 下标 panic；区间 O(1) 折叠 |
 | `[]T`/`[]mutable T` | `count(self): Int`、`is_empty(self): Bool`、`get(self, index: Int): Option[T]`、`first(self): Option[T]`、`last(self): Option[T]`、`contains(self, value: T): Bool`、`iterator(self)` | 读侧拼写对齐 List |
 | `[]T`/`[]mutable T` | `to_list(self): List[T]`、`to_frozen_list(self): FrozenList[T]` | 拷贝出口 |
-| `String` / `FrozenList[T]` / `CString` | `as_slice(self)` → `[]UInt8` / `[]T` / `[]UInt8` | 零拷贝窗 |
-| `String`（静态） | `from_slice(bytes: []UInt8): Result[String]`、`unsafe from_slice_unchecked(bytes: []UInt8): String` | 拷贝 + UTF-8 校验（`from_bytes` 家族成对，`unsafe` 标记同先例） |
+| `String` / `CString` | `as_bytes(self)` → `[]UInt8` | 零拷贝字节视图（原 `as_slice`，字节专属型改名见 F 节） |
+| `FrozenList[T]` | `as_slice(self)` → `[]T` | 零拷贝窗（泛型型保持 `as_slice` 名） |
+| `String` / `ByteBuffer` | `to_list(self): List[UInt8]` | 拷贝出口（to_ 拷贝 ⇒ owner 形，见 F 节；原 `to_bytes`） |
+| `String`（静态） | `from_bytes(bytes: []UInt8): Result[String]`、`unsafe from_bytes_unchecked(bytes: []UInt8): String`、`from_bytes_lossy(bytes: []UInt8): String` | 拷贝入；`from_slice` 族并入（见 F 节命名税则） |
 | `List[T]` | `borrow_slice[U: Any](self, fn: ([]mutable T) -> U): U` | 借出（作用域 + 修改锁 + 逃逸检查） |
 | `List[T]` | `into_slice(self): []mutable T` | 消费转移（同 `into_frozen_list` 契约：O(1) 移交、self 置空） |
 | `ByteBuffer` | `borrow_slice[U: Any](self, fn: ([]mutable UInt8) -> U): U`、`into_slice(self): []mutable UInt8` | 同上两形 |
@@ -279,10 +281,10 @@ write(self, from: []UInt8 =): Result[Int]
 
 **D. 后续批次（登记在案，本次不动）**
 
-- `List.push_list(self, other: List[T], span: Range[Int] = ...)`（std/list.koral:139）、
-  `List.insert_list_at(self, index: Int, other: List[T], span: Range[Int] = ...)`（:173）、
-  `StringBuilder.push_string(self, other: String, span: Range[Int] = ...)`（std/string.koral:251）
-  的 span 参数——随后续 API 批次切片化或删除。
+- ~~`push_list`/`insert_list_at`/`push_string` 的 span 参数~~ ——2026-11-28 批已处理：
+  span 删除（部分拷贝走窗 `s[a..<b]` 或 `sublist` 拷贝形），切片源形新增
+  `List.push_slice(other: []T)` / `List.insert_slice_at(index, other: []T)` /
+  `StringBuilder.push_bytes(other: []UInt8)`（见 F 节）。
 - fs 便利函数（`read_file`/`write_file`/`append_file`/`write_text_file`/`append_text_file`/
   `read_text_file`）保持 `List[UInt8]`/String 整缓冲形——函数无重载（公理拒绝清单），换切片形
   伤最常见的整缓冲调用。
@@ -291,12 +293,39 @@ write(self, from: []UInt8 =): Result[Int]
 **E. 不变面（表示层换块，API 不动）**
 
 - `Bytes`（protected）与 `alloc_bytes` intrinsic：内部表示并入统一块，`Bytes.wrap` 一族照旧。
-- `into_string`/`into_string_unchecked`/`into_bytes`（ByteBuffer/StringBuilder）、
+- `into_string`/`into_string_unchecked`/`into_list`（原 `into_bytes`，ByteBuffer/StringBuilder）、
   `into_frozen_list`/`into_frozen_set`/`into_frozen_dict`：契约不变（清空接收者/移交存储），
   实现走"掏空先于转移"；Dict/Set/Deque 不块化，其 into_ 一族本次不动。
 - `to_string`/`to_bytes`/`to_frozen_list` 一族拷贝语义不变；`CString.to_string` 的零拷贝
   例外维持（登记在案）。
 - `borrow_ptr`/`borrow_mut_ptr`：调用方保活契约不变。
+
+### F. 字节面重整（2026-11-28 批：「bytes = `[]UInt8`」）
+
+字节相关的 API 面按一条命名税则重排：
+
+- **「bytes」的类型定义 = `[]UInt8`**：凡「字节内容」位（参数、视图）一律
+  `[]UInt8`；`List[UInt8]` 只保留「可增长缓冲 owner」位（`make_bytes`、
+  mkstemp 模板、`read_file`/`decode_hex`/`read_all` 的 owner 形返回）；
+  长命 sendable 存储保 `FrozenList[UInt8]`（`CommandOutput` 字段、
+  `IoRedirect.Bytes`）。
+- **名字报形态**：`*_bytes` = 内容名（`as_bytes` 视图、`from_bytes` 拷入、
+  `push_bytes` 追加）；`*_slice` = 窗口机制名（`as_slice`/`borrow_slice`/
+  `into_slice`/`push_slice`/`insert_slice_at`，多在泛型位）；**to_ 拷贝出口
+  报 owner 形**（`to_list(): List[UInt8]`——拷贝返回窗口是窗不像窗、拷不像
+  拷，误用源，已废）。窗口只出现在视图/借出/转移位。
+- 输入收内容（`[]UInt8`），输出拷贝报 owner，看内容用视图，搬家用转移。
+  `from_bytes`/`from_slice` 两族并一（`from_slice` 删除）；`to_bytes` 全废
+  （String/ByteBuffer 改 `to_list`）；fs 写入面 `content: []UInt8`（fs::write
+  ←slice 同款非对称），读取面保 owner 返回（fs::read → Vec 同款）。
+- 借出窗**不得当返回值传出闭包**（逃逸检查正确开火）：动作放闭包内
+  `other.borrow_slice((s) => xs.push_slice(s[a..<b]))`。
+- **工厂窗**（来源清单第四类，2026-11-28 过闸）：`make_bytes(count)` /
+  `make_uninitialized_bytes(count)` 返回 `[]mutable UInt8` 无主窗——出生点
+  即来源（可追溯，同 `into_slice` 性质），定长不可增长。读/写暂存由此展平
+  （`read(into = chunk)` 直传，借出闭包退场）；owner 需求走包内
+  `make_byte_list`（to_/into_ 出口构建器与内部 owner 字段的底座）。
+  「切片只从 owner 取得」的原句相应扩为「从 owner 或工厂取得」。
 
 ### String 的位置
 
@@ -417,7 +446,7 @@ String 表示不变：`type sendable String { 块句柄, off: u32, len: u32 }` =
 否决）→ 2026-11-27 补 `into_slice` 消费转移与 API 变更清单 → 同日终轮定案：**修改锁
 （预防式 flag）替代版本号**（panic 直接终止无复位义务、锁域只有闭包调用域——当年否决预防式
 的前提失效）、**块界删除**（锁使陈旧槽结构性不可达）、retain-first 全称化、for-in 无检查、
-帧回字面 Go 静默。本文即终态。
+帧回字面 Go 静默。→ 2026-11-28 字节面重整（F 节：bytes = `[]UInt8` 命名税则、span 退场、push_slice/push_bytes 切片源形）。本文即终态。
 
 ## 替代方案
 

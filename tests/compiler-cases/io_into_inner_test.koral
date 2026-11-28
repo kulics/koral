@@ -1,0 +1,28 @@
+// EXPECT: writer_into_inner_ok
+// EXPECT: reader_into_inner_ok
+// BufReader/BufWriter.into_inner（`into_` 转移，掏空先于转移）：
+//   * BufWriter：未冲刷字节先冲（失败整单 Error 且不交宿主），宿主交出、
+//     壳置空（再用即 panic）；
+//   * BufReader：缓冲里已预读未消费的字节随壳丢弃（契约注明），宿主交出。
+
+using "std/io" { ... };
+
+let main(): Void = {
+    // ── BufWriter：into_inner 先冲后交 ────────────────────────────────────
+    let sink = ByteBuffer.new();
+    let w = BufWriter[ByteBuffer].new(sink);
+    w.write_string("hello").unwrap();
+    w.write_line(" world").unwrap();
+    let host = w.into_inner().unwrap();
+    assert(host.try_into_string().unwrap() == "hello world\n", "flushed before handover");
+    println("writer_into_inner_ok");
+
+    // ── BufReader：宿主交出（预读随壳丢弃，契约注明） ────────────────────
+    let src = ByteBuffer.from_string("abcdef");
+    let r = BufReader[ByteBuffer].new(src);
+    assert(r.read_byte().unwrap().unwrap() == 'a', "served from buffer");
+    let host2 = r.into_inner();
+    // 宿主已从 0 偏移处被预读过；交出的句柄仍可用（cursor 在宿主上）。
+    let _ = host2.count();
+    println("reader_into_inner_ok");
+};

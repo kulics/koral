@@ -229,9 +229,12 @@ given[T: Any] List[T] {
         self.len = next;
     };
 
-    /// Append the slice of `other` picked by `span`, defaulting to the whole list
-    /// -- the same span shape as `Reader.read` / `Writer.write` in `std/io/traits.koral`.
-    public push_list(self, other: List[T], span: Range[Int] = ...): Void = unsafe {
+    /// Append the region of `other` picked by `span`。强制位置区间参（无默认、
+    /// 无标签）：整表 `push_list(ys, ...)`、部分 `push_list(ys, 1..<3)`——一次
+    /// 拷贝，成本在调用点显式可见（Rust `extend_from_within` 同形；`other
+    /// .sublist(a..<b)` 再 push 的双拷贝形因又长又冗余而自绝）。窗源追加走
+    /// `push_slice`（窗自带区间，`s[a..<b]` 免费折叠）。
+    public push_list(self, other: List[T], span: Range[Int]): Void = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("push_list");
         };
@@ -248,6 +251,30 @@ given[T: Any] List[T] {
         let mutable len = self.len;
         for i in start..<end then {
             let v = other.block.elements()[i];
+            init_memory(source + len, v);
+            len = len + 1;
+        };
+        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        init_memory(&self.block.len as *mutable Int, len);
+        self.len = len;
+    };
+
+    /// Append every element of the `other` window（`[]mutable T` 隐式收窄到
+    /// `[]T`）。从窗追加的唯一原语：任何 owner 的窗通吃，零中间拷贝；部分
+    /// 追加先 `s[a..<b]` 切窗。
+    public push_slice(self, other: []T): Void = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("push_slice");
+        };
+        let other_len = other.count();
+        if other_len == 0 then {
+            return;
+        };
+        self.ensure_capacity(self.len + other_len);
+        let source = self.block.elements();
+        let mutable len = self.len;
+        for i in 0..<other_len then {
+            let v = other.elements()[i];
             init_memory(source + len, v);
             len = len + 1;
         };
@@ -275,9 +302,11 @@ given[T: Any] List[T] {
         return Option[T].Some(value);
     };
 
-    /// Insert the slice of `other` picked by `span` (default: the whole list) at
-    /// `index`, shifting later elements right. O(n). Panics when `index > count`; `other` may be `self`.
-    public insert_list_at(self, index: Int, other: List[T], span: Range[Int] = ...): Void = unsafe {
+    /// Insert the region of `other` picked by `span` at `index`, shifting
+    /// later elements right. O(n). Panics when `index > count`; `other` may
+    /// be `self`。强制位置区间参（`insert_list_at(1, ys, ...)` /
+    /// `insert_list_at(1, ys, 2..<4)`，一次拷贝）。窗源插入走 `insert_slice_at`。
+    public insert_list_at(self, index: Int, other: List[T], span: Range[Int]): Void = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("insert_list_at");
         };
@@ -297,6 +326,51 @@ given[T: Any] List[T] {
         let mutable snap: List[T] = List[T].with_capacity(other_len);
         for j in start..<end then {
             snap.push(other.block.elements()[j]);
+        };
+        self.ensure_capacity(self.len + other_len);
+        // Shift elements to the right by other_len
+        let mutable i = self.len;
+        while i > index then {
+            let src = self.block.elements() + (i - 1);
+            let dst = self.block.elements() + (i - 1 + other_len);
+            let moved = take_memory(src);
+            init_memory(dst, moved);
+            i = i - 1;
+        };
+        // Fill the gap from the snapshot, in reverse so pop() hands ownership over cleanly.
+        let mutable w = index + other_len;
+        while w > index then {
+            w = w - 1;
+            let popped = snap.pop().unwrap();
+            init_memory(self.block.elements() + w, popped);
+        };
+        let next = self.len + other_len;
+        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        init_memory(&self.block.len as *mutable Int, next);
+        self.len = next;
+    };
+
+    /// Insert every element of the `other` window（`[]mutable T` 隐式收窄）at
+    /// `index`, shifting later elements right. O(n). Panics when `index > count`。
+    /// 从窗插入的唯一原语：任何 owner 的窗通吃，零中间拷贝；部分插入先
+    /// `s[a..<b]` 切窗。
+    public insert_slice_at(self, index: Int, other: []T): Void = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("insert_slice_at");
+        };
+        if index < 0 or index > self.len then {
+            panic_list_at_index("insert_slice_at", index, self.len);
+        };
+        let other_len = other.count();
+        if other_len == 0 then {
+            return;
+        };
+        // Snapshot the window first: the shift below would otherwise overwrite
+        // source elements still to be read when the window aliases this list's
+        // block (same discipline as `insert_list_at`).
+        let mutable snap: List[T] = List[T].with_capacity(other_len);
+        for j in 0..<other_len then {
+            snap.push(other.elements()[j]);
         };
         self.ensure_capacity(self.len + other_len);
         // Shift elements to the right by other_len
@@ -744,16 +818,11 @@ given[T: Eq] List[T] {
     };
 };
 
-/// A `count`-byte list of zeros.
-public let make_bytes(count: Int): List[UInt8] = {
+/// 包内 owner 构建器：定长 `List[UInt8]`（字节出口构建器 `to_list`/
+/// `into_bytes`/`decode_hex` 与内部 owner 字段的底座）。公开暂存面走
+/// 工厂窗（`make_bytes`/`make_uninitialized_bytes`）。
+protected let make_byte_list(count: Int): List[UInt8] = {
     let mutable bytes = List[UInt8].with_capacity(count);
-    if count == 0 then {
-        return bytes;
-    };
-    let data = bytes.block.elements();
-    for i in 0..<count then {
-        unsafe { init_memory(data + i, UInt8(0)) };
-    };
     // 镜像先、盒计数后写（转发链收口，见 payload 注）。
     unsafe {
         init_memory(&bytes.block.len as *mutable Int, count);
@@ -762,18 +831,28 @@ public let make_bytes(count: Int): List[UInt8] = {
     return bytes;
 };
 
-/// A `count`-byte list of uninitialized bytes, meant for buffers that are
+/// A `count`-byte window of zeros（工厂窗：`[]mutable UInt8` 无主窗，出生
+/// 即属调用方——读/写暂存的常形，`read(into = chunk)` 直传无需借出闭包；
+/// 来源可追溯性同 `into_slice`：出生点即来源）。定长不可增长；要可增长
+/// owner 用 `List[UInt8]`。
+public let make_bytes(count: Int): []mutable UInt8 = {
+    let bytes = make_byte_list(count);
+    if count == 0 then {
+        return bytes.into_slice();
+    };
+    let data = bytes.block.elements();
+    for i in 0..<count then {
+        unsafe { init_memory(data + i, UInt8(0)) };
+    };
+    return bytes.into_slice();
+};
+
+/// A `count`-byte window of uninitialized bytes, meant for buffers that are
 /// filled before being read（自建 I/O 缓冲的外部库同用）。
 /// 调用契约（`let unsafe`）：每个字节在读取前必须先写入——未初始化内存
 /// 读出的值不可观测地任意。
-public let unsafe make_uninitialized_bytes(count: Int): List[UInt8] = {
-    let mutable bytes = List[UInt8].with_capacity(count);
-    // 镜像先、盒计数后写（转发链收口，见 payload 注）。
-    unsafe {
-        init_memory(&bytes.block.len as *mutable Int, count);
-    };
-    bytes.len = count;
-    return bytes;
+public let unsafe make_uninitialized_bytes(count: Int): []mutable UInt8 = {
+    return unsafe { make_byte_list(count).into_slice() };
 };
 
 /// Append `count` bytes copied from raw `ptr` to `target` in one memcpy.

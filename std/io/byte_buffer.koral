@@ -51,13 +51,14 @@ given ByteBuffer {
         return ByteBuffer(block, 0, 0);
     };
 
-    /// Create a byte buffer holding a copy of `bytes`.
-    public from_bytes(bytes: List[UInt8]): ByteBuffer = unsafe {
+    /// Create a byte buffer holding a copy of `bytes`（`[]UInt8` 内容位：
+    /// List 源经 `borrow_slice` 传入）。
+    public from_bytes(bytes: []UInt8): ByteBuffer = unsafe {
         let len = bytes.count();
         let cap = if len < 1 then 1 else len;
         let block = alloc_block[UInt8](cap);
         if len > 0 then {
-            copy_memory(block.elements(), bytes.borrow_ptr(), UInt(len));
+            copy_memory(block.elements(), bytes.elements(), UInt(len));
         };
         block.len = len;
         return ByteBuffer(block, 0, 0);
@@ -94,12 +95,14 @@ given ByteBuffer {
         return result;
     };
 
-    /// Hand the accumulated bytes to a `List[UInt8]`, then empty the buffer.
+    /// Hand the accumulated bytes to a `List[UInt8]`（`into_list`：转移报
+    /// owner 形——`to_list` 拷贝 / `into_list` 转移 / `into_slice` 转窗三形
+    /// 分立），then empty the buffer.
     /// One copy into fresh `List` storage (same reason as `try_into_string`);
     /// the whole buffer is handed over regardless of the cursor, and the
     /// buffer ends empty with its cursor reset and its capacity kept.
-    public into_bytes(self): List[UInt8] = unsafe {
-        let out = make_bytes(self.block.len);
+    public into_list(self): List[UInt8] = unsafe {
+        let out = make_byte_list(self.block.len);
         if self.block.len > 0 then {
             copy_memory(out.borrow_mut_ptr(), self.block.elements(), UInt(self.block.len));
         };
@@ -131,11 +134,12 @@ given ByteBuffer {
         return String.from_utf8_ptr_unchecked(self.block.elements(), self.block.len);
     };
 
-    /// Return the accumulated bytes as a `List[UInt8]` snapshot; the buffer
-    /// is untouched. Unlike the `Reader` extension `read_all`, this copies
-    /// the whole content regardless of the cursor and does not advance it.
-    public to_bytes(self): List[UInt8] = unsafe {
-        let out = make_bytes(self.block.len);
+    /// Return the accumulated bytes copied into a new `List[UInt8]`（to_ 拷贝
+    /// ⇒ owner 形）; the buffer is untouched. Unlike the `Reader` extension
+    /// `read_all`, this copies the whole content regardless of the cursor and
+    /// does not advance it. 快照不可变形走 `to_list().into_frozen_list()`。
+    public to_list(self): List[UInt8] = unsafe {
+        let out = make_byte_list(self.block.len);
         if self.block.len > 0 then {
             copy_memory(out.borrow_mut_ptr(), self.block.elements(), UInt(self.block.len));
         };

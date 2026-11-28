@@ -302,15 +302,29 @@ Receiver choice and method naming should reinforce each other:
 **容器视图/转换族**（slice-design「来源与转换」的命名契约，2026-11-27 并入；
 全库撞名扫描核验过）：
 
-- `as_` = **零拷贝视图**（非消耗）：`as_slice` 是本族首例容器视图（过往只用于
-  标量提取）。
-- `to_` = **拷贝出口**（非消耗派生）：`to_list`/`to_frozen_list` 既有拼写直接
-  复用；切片族内 `to_*` 一律拷贝（`CString.to_string` 的零拷贝是登记在案的既有
-  例外）；切片**不加 `to_bytes`**（`to_list` 已覆盖，公理 6）。
+- `as_` = **零拷贝视图**（非消耗）：字节专属型说 `as_bytes`（`String`/`CString`），
+  泛型位说 `as_slice`（`FrozenList[T]`）——2026-11-28 字节面税则（见
+  slice-design §F）。
+- `to_` = **拷贝出口**（非消耗派生，**结果必是 owner 形**）：`to_list`/
+  `to_frozen_list` 既有拼写直接复用；String/ByteBuffer 的字节拷出是
+  `to_list(): List[UInt8]`（拷贝返回窗口是窗不像窗、拷不像拷的误用源，
+  `to_bytes` 已废）；切片族内 `to_*` 一律拷贝（`CString.to_string` 的零拷贝
+  是登记在案的既有例外）。
 - `into_` = **消费转移**：into_ 族先例全部清空接收者（`into_frozen_list` 的
-  「O(1) 移交、self 置空」就是 `into_slice` 的同契约先例）。
-- `from_*` = **拷贝/校验进口**：进 String 走 `from_slice`/`from_bytes` 家族，
-  checked/unchecked 成对（`let unsafe` 调用契约）。
+  「O(1) 移交、self 置空」就是 `into_slice` 的同契约先例）；转移目标可为
+  owner（`into_list`/`into_inner`/`into_frozen_list`）或窗（`into_slice` →
+  `[]mutable T`，窗即属主）；名字报结果形（`into_bytes` 已改 `into_list`——
+  bytes 专指 `[]UInt8` 窗）。
+- `from_*` = **拷贝/校验进口**：进 String 走 `from_bytes` 家族三件套
+  （checked/unchecked/lossy；`from_slice` 族已并入），入参一律 `[]UInt8`
+  内容位；`let unsafe` 调用契约同先例。
+- **工厂窗**（2026-11-28）：`make_bytes`/`make_uninitialized_bytes` 返回
+  `[]mutable UInt8`（暂存常形；owner 构建走包内 `make_byte_list`）。
+- **内容位 vs owner 位**（2026-11-28）：「bytes」的类型定义 = `[]UInt8`；
+  输入收内容（`[]UInt8`），拷贝出口报 owner（`to_list`），看内容用视图
+  （`as_bytes`），搬家用转移（`into_*`）。`push_*` 追加族同则：内容名
+  `push_bytes`（StringBuilder），窗口机制名 `push_slice`/`insert_slice_at`
+  （泛型 List[T]）。
 - `borrow_` = **非持有访问**：`borrow_ptr`/`borrow_mut_ptr` 族 + `borrow_slice`
   借出（闭包作用域 + 修改锁 + 逃逸检查）；借出拼写不入 `with_*`（被构造器族
   `with_capacity` ×14 占据，易误读）。

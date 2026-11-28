@@ -57,15 +57,15 @@ let unsafe foreign __koral_mkstemp(template: *UInt8): Int32;
 public let read_file[T: ToPath](path: T): Result[List[UInt8]] = {
     return when open_file(path.to_path(), OpenMode.Read()) in {
         .Ok(f) then {
-            let mutable out: List[UInt8] = [];
-            let mutable chunk = make_bytes(4096);
+            let out: List[UInt8] = [];
+            let chunk = make_bytes(4096);
             while true then {
-                when chunk.borrow_slice((s) => f.read(into = s)) in {
+                when f.read(into = chunk) in {
                     .Ok(n) then {
                         if n == 0 then {
                             return Result[List[UInt8]].Ok(out);
                         };
-                        out.push_list(chunk, span = 0..<n);
+                        out.push_slice(chunk[0..<n]);
                     },
                     .Error(e) then {
                         return Result[List[UInt8]].Error(e);
@@ -78,16 +78,15 @@ public let read_file[T: ToPath](path: T): Result[List[UInt8]] = {
     };
 };
 
-/// Write a byte list to file (binary, overwrite)
-public let write_file[T: ToPath](path: T, content: List[UInt8] =): Result[Void] = {
+/// Write bytes to file (binary, overwrite)（content = `[]UInt8` 内容位：
+/// String 源 `s.as_bytes()`，List 源 `borrow_slice` 借出）。
+public let write_file[T: ToPath](path: T, content: []UInt8 =): Result[Void] = {
     return when open_file(path.to_path(), OpenMode.Write()) in {
         .Ok(f) then {
             let mutable start = 0;
             let end = content.count();
             while start < end then {
-                let lo = start;
-                let hi = end;
-                when content.borrow_slice((s) => f.write(from = s[lo..<hi])) in {
+                when f.write(from = content[start..<end]) in {
                     .Ok(n) then {
                         if n == 0 then {
                             return Result[Void].Error(IoError.WriteZero());
@@ -107,16 +106,14 @@ public let write_file[T: ToPath](path: T, content: List[UInt8] =): Result[Void] 
     };
 };
 
-/// Append a byte list to file (binary)
-public let append_file[T: ToPath](path: T, content: List[UInt8] =): Result[Void] = {
+/// Append bytes to file (binary)（content = `[]UInt8` 内容位）。
+public let append_file[T: ToPath](path: T, content: []UInt8 =): Result[Void] = {
     return when open_file(path.to_path(), OpenMode.Append()) in {
         .Ok(f) then {
             let mutable start = 0;
             let end = content.count();
             while start < end then {
-                let lo = start;
-                let hi = end;
-                when content.borrow_slice((s) => f.write(from = s[lo..<hi])) in {
+                when f.write(from = content[start..<end]) in {
                     .Ok(n) then {
                         if n == 0 then {
                             return Result[Void].Error(IoError.WriteZero());
@@ -143,7 +140,7 @@ public let append_file[T: ToPath](path: T, content: List[UInt8] =): Result[Void]
 /// Read file content as a string (UTF-8 text)
 public let read_text_file[T: ToPath](path: T): Result[String] = {
     return when read_file(path) in {
-        .Ok(bytes) then String.from_bytes(bytes),
+        .Ok(bytes) then bytes.borrow_slice((s) => String.from_bytes(s)),
         .Error(e) then Result[String].Error(e),
     };
 };
@@ -201,7 +198,7 @@ public let append_text_file[T: ToPath](path: T, content: String =): Result[Void]
 public let copy_file[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void] = when read_file(
     src,
 ) in {
-    .Ok(bytes) then write_file(to, content = bytes),
+    .Ok(bytes) then bytes.borrow_slice((s) => write_file(to, content = s)),
     .Error(e) then Result[Void].Error(e),
 };
 
@@ -499,7 +496,7 @@ public let create_temp_file[T: ToPath](dir: T, prefix: String = ""): Result[File
     // random chars -- hand C a writable NUL-terminated buffer (a `CString` is
     // immutable once built), then re-read the result as a C string.
     let template_text = template.to_string();
-    let mutable buf = template_text.to_bytes();
+    let mutable buf = template_text.to_list();
     buf.push(0);
     let fd = unsafe { __koral_mkstemp(buf.borrow_mut_ptr()) };
     if fd < 0 then {

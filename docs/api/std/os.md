@@ -111,11 +111,12 @@ public let current_exe(): Result[Path];
 /// Read file content as a byte list (binary)
 public let read_file[T: ToPath](path: T): Result[List[UInt8]];
 
-/// Write a byte list to file (binary, overwrite)
-public let write_file[T: ToPath](path: T, content: List[UInt8] =): Result[Void];
+/// Write bytes to file (binary, overwrite)（content = `[]UInt8` 内容位：
+/// String 源 `s.as_bytes()`，List 源 `borrow_slice` 借出）。
+public let write_file[T: ToPath](path: T, content: []UInt8 =): Result[Void];
 
-/// Append a byte list to file (binary)
-public let append_file[T: ToPath](path: T, content: List[UInt8] =): Result[Void];
+/// Append bytes to file (binary)（content = `[]UInt8` 内容位）。
+public let append_file[T: ToPath](path: T, content: []UInt8 =): Result[Void];
 
 /// Read file content as a string (UTF-8 text)
 public let read_text_file[T: ToPath](path: T): Result[String];

@@ -8,8 +8,8 @@ let main(): Int = {
     let raw: List[UInt8] = [97, 255, 98];
 
     // from_bytes_unchecked / to_bytes 原样往返。
-    let s = unsafe { String.from_bytes_unchecked(raw) };
-    let back = s.to_bytes();
+    let s = unsafe { raw.borrow_slice((sl) => String.from_bytes_unchecked(sl)) };
+    let back = s.to_list();
     assert(back.count() == 3, "unchecked roundtrip count");
     assert(back[0] == 97 and back[1] == 255 and back[2] == 98, "unchecked roundtrip bytes");
 
@@ -18,23 +18,23 @@ let main(): Int = {
     let bb = b;
     let _ = raw.borrow_slice((sl) => bb.write_all(from = sl));
     let s2 = unsafe { b.into_string_unchecked() };
-    let back2 = s2.to_bytes();
+    let back2 = s2.to_list();
     assert(back2[1] == 255, "byte buffer unchecked handover");
     let bb2 = b;
     let _ = raw.borrow_slice((sl) => bb2.write_all(from = sl));
     let s3 = unsafe { b.to_string_unchecked() };
-    assert(s3.to_bytes()[1] == 255, "byte buffer unchecked snapshot");
-    assert(unsafe { b.into_string_unchecked() }.to_bytes()[1] == 255, "snapshot leaves buffer");
+    assert(s3.to_list()[1] == 255, "byte buffer unchecked snapshot");
+    assert(unsafe { b.into_string_unchecked() }.to_list()[1] == 255, "snapshot leaves buffer");
 
     // StringBuilder 的免检快照/交接。push_byte 写入即校验，非法字节经
     // unsafe 免检 String 混入（push_byte 的非法字节见
     // string_builder_push_byte_utf8_panic）。
     let mutable sb = StringBuilder.new();
-    sb.push_string(unsafe { String.from_bytes_unchecked(raw) });
+    sb.push_string(unsafe { raw.borrow_slice((sl) => String.from_bytes_unchecked(sl)) });
     let s4 = unsafe { sb.to_string_unchecked() };
-    assert(s4.to_bytes()[1] == 255, "builder unchecked snapshot");
+    assert(s4.to_list()[1] == 255, "builder unchecked snapshot");
     let s5 = unsafe { sb.into_string_unchecked() };
-    assert(s5.to_bytes()[1] == 255, "builder unchecked handover");
+    assert(s5.to_list()[1] == 255, "builder unchecked handover");
 
     println("unchecked_ok");
     return 0;

@@ -12,8 +12,9 @@ Import the module with `using "std/hex" { ... };`.
 ## Free Functions
 ```koral
 /// Encode bytes as lowercase hexadecimal text. Two characters per byte, so the
-/// result is always `bytes.count() * 2` long. Never fails.
-public let encode_hex(bytes: List[UInt8]): String;
+/// result is always `bytes.count() * 2` long. Never fails（bytes = `[]UInt8`
+/// 内容位）。
+public let encode_hex(bytes: []UInt8): String;
 
 /// Decode hexadecimal text back to bytes. Accepts uppercase and lowercase.
 ///

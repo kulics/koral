@@ -115,6 +115,10 @@ given[R: Reader] BufReader[R] {
     public new(r: R): BufReader[R];
     /// Wrap `r` in a reader with a `cap`-byte buffer, panicking when `cap` is zero or negative.
     public with_capacity(cap: Int, r: R): BufReader[R];
+    /// 拆壳转移宿主（`into_` 转移，掏空先于转移）：缓冲里已预读未消费的
+    /// 字节随壳丢弃——那些字节已从宿主读走，要保留先 `read`/`read_until`
+    /// 消费掉（Rust `BufReader::into_inner` 同款警告）。
+    public into_inner(self): R;
     /// 零拷贝帧（slice-design §BufReader 帧，Go 语义）：把缓冲区当前内容作为
     /// `[]UInt8` 窗口借出，帧在下一次读取前有效；过期读到陈旧字节（逻辑错误，
     /// 非 UB——帧钉块不悬垂）。不填充、不消费。
@@ -152,6 +156,9 @@ given[W: Writer] BufWriter[W] {
     public new(w: W): BufWriter[W];
     /// Wrap `w` in a writer with a `cap`-byte buffer, panicking when `cap` is zero or negative.
     public with_capacity(cap: Int, w: W): BufWriter[W];
+    /// 拆壳转移宿主（`into_` 转移，掏空先于转移）：缓冲里未冲刷的字节先冲
+    /// （失败整单 Error 且不交宿主——数据不静默丢），成功则宿主交出、壳置空。
+    public into_inner(self): Result[W];
     /// Buffer one byte, flushing to the inner writer first when the buffer is full.
     public write_byte(self, b: UInt8): Result[Void];
     /// Buffer the UTF-8 bytes of `s`.
@@ -195,8 +202,9 @@ given ByteBuffer {
     /// Copies the string's bytes straight into the backing store -- one copy,
     /// no intermediate `List[UInt8]`.
     public from_string(s: String): ByteBuffer;
-    /// Create a byte buffer holding a copy of `bytes`.
-    public from_bytes(bytes: List[UInt8]): ByteBuffer;
+    /// Create a byte buffer holding a copy of `bytes`（`[]UInt8` 内容位：
+    /// List 源经 `borrow_slice` 传入）。
+    public from_bytes(bytes: []UInt8): ByteBuffer;
     /// Hand the accumulated bytes to a `String`, then empty the buffer.
     /// Copies once: the buffer's storage is a plain `alloc_memory` block, not
     /// a single-block `Bytes`, so it cannot be adopted without a copy (unlike
@@ -208,11 +216,13 @@ given ByteBuffer {
     /// Unchecked handover: no UTF-8 validation. Behavior is undefined when
     /// the accumulated bytes are not valid UTF-8.
     public unsafe into_string_unchecked(self): String;
-    /// Hand the accumulated bytes to a `List[UInt8]`, then empty the buffer.
+    /// Hand the accumulated bytes to a `List[UInt8]`（`into_list`：转移报
+    /// owner 形——`to_list` 拷贝 / `into_list` 转移 / `into_slice` 转窗三形
+    /// 分立），then empty the buffer.
     /// One copy into fresh `List` storage (same reason as `try_into_string`);
     /// the whole buffer is handed over regardless of the cursor, and the
     /// buffer ends empty with its cursor reset and its capacity kept.
-    public into_bytes(self): List[UInt8];
+    public into_list(self): List[UInt8];
     /// Return the accumulated bytes as a `String` snapshot; the buffer is
     /// untouched. Copies once, like `try_into_string`, and takes the whole
     /// content regardless of the cursor. 校验 UTF-8，非法字节走
@@ -221,10 +231,11 @@ given ByteBuffer {
     /// Unchecked snapshot: no UTF-8 validation. Behavior is undefined when
     /// the accumulated bytes are not valid UTF-8.
     public unsafe to_string_unchecked(self): String;
-    /// Return the accumulated bytes as a `List[UInt8]` snapshot; the buffer
-    /// is untouched. Unlike the `Reader` extension `read_all`, this copies
-    /// the whole content regardless of the cursor and does not advance it.
-    public to_bytes(self): List[UInt8];
+    /// Return the accumulated bytes copied into a new `List[UInt8]`（to_ 拷贝
+    /// ⇒ owner 形）; the buffer is untouched. Unlike the `Reader` extension
+    /// `read_all`, this copies the whole content regardless of the cursor and
+    /// does not advance it. 快照不可变形走 `to_list().into_frozen_list()`。
+    public to_list(self): List[UInt8];
     /// Grow capacity so the buffer can hold `additional` more bytes without
     /// reallocating. Panics when `additional` is negative（容量族负值 panic）。
     public reserve(self, additional: Int): Void;
@@ -326,8 +337,9 @@ given Stderr: Writer {
 given Reader {
     /// Read all bytes from self until EOF. Returns all bytes as a list.
     public read_all(self): Result[List[UInt8]];
-    /// Copy all bytes from self to dst. Returns total bytes copied.
-    public copy_all_to[W: Writer](self, dst: W): Result[Int];
+    /// Copy all bytes from self into `into`（`into:` 方向标签同 `read`）。
+    /// Returns total bytes copied.
+    public copy_all[W: Writer](self, into: W =): Result[Int];
 };
 
 /// Adds whole-buffer writes to every `Writer`.

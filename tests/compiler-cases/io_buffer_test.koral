@@ -4,7 +4,7 @@ using "std/io" { ... };
 
 let read_all_string(mf: ByteBuffer): String = {
     mf.seek(SeekOrigin.Start(0)).unwrap();
-    return String.from_bytes(mf.read_all().unwrap()).unwrap();
+    return String.from_bytes(mf.read_all().unwrap().into_slice()).unwrap();
 };
 
 let main(): Void = {
@@ -24,7 +24,7 @@ let main(): Void = {
     bytes.push(1);
     bytes.push(2);
     bytes.push(3);
-    let fb = ByteBuffer.from_bytes(bytes);
+    let fb = bytes.borrow_slice((sl) => ByteBuffer.from_bytes(sl));
     fb.seek(SeekOrigin.Start(0)).unwrap();
     let rb = fb.read_all().unwrap();
     assert(rb.count() == 3, "from_bytes length");
@@ -32,19 +32,19 @@ let main(): Void = {
 
     // === write/read + seek ===
     let mf = ByteBuffer.new();
-    mf.write(from = "abc".as_slice()).unwrap();
+    mf.write(from = "abc".as_bytes()).unwrap();
     mf.seek(SeekOrigin.Start(0)).unwrap();
     let mutable out = make_bytes(8);
-    let n = out.borrow_slice((sl) => mf.read(into = sl)).unwrap();
+    let n = mf.read(into = out).unwrap();
     assert(n == 3, "read count");
     assert(
-        unsafe { String.from_utf8_ptr(out.borrow_ptr(), n).unwrap() } == "abc",
+        String.from_bytes(out[0..<n]).unwrap() == "abc",
         "read content",
     );
 
     // append then read all
     mf.seek(SeekOrigin.End(0)).unwrap();
-    mf.write(from = "def".as_slice()).unwrap();
+    mf.write(from = "def".as_bytes()).unwrap();
     assert(read_all_string(mf) == "abcdef", "append content");
 
     // range write
@@ -58,7 +58,7 @@ let main(): Void = {
     assert(wn == 2, "range write count");
     mf2.seek(SeekOrigin.Start(0)).unwrap();
     let mutable out2 = make_bytes(4);
-    let rn = out2.borrow_slice((sl) => mf2.read(into = sl)).unwrap();
+    let rn = mf2.read(into = out2).unwrap();
     assert(rn == 2, "range read count");
     assert(out2[0] == 66 and out2[1] == 67, "range write data");
 
@@ -66,7 +66,7 @@ let main(): Void = {
     let a = ByteBuffer.from_string("hi");
     let b = a;
     a.seek(SeekOrigin.End(0)).unwrap();
-    a.write(from = "!".as_slice()).unwrap();
+    a.write(from = "!".as_bytes()).unwrap();
     assert(read_all_string(b) == "hi!", "shared mutable content");
 
     // seek bounds

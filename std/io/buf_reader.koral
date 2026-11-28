@@ -8,7 +8,7 @@ using "std" { ... };
 
 /// Buffered reader that wraps any `Reader`, serving reads from an internal buffer.
 public type mutable BufReader[R: Reader](
-    private inner: R,
+    private mutable inner: Option[R],
     private mutable buf: List[UInt8],
     private cap: Int,
     private mutable start: Int,
@@ -21,7 +21,7 @@ given[R: Reader] BufReader[R] {
     /// Wrap `r` in a reader with a 4096-byte buffer.
     public new(r: R): BufReader[R] = {
         let cap = 4096;
-        return BufReader[R](r, make_bytes(cap), cap, 0, 0);
+        return BufReader[R](Option[R].Some(r), make_byte_list(cap), cap, 0, 0);
     };
 
     /// Wrap `r` in a reader with a `cap`-byte buffer, panicking when `cap` is zero or negative.
@@ -32,7 +32,26 @@ given[R: Reader] BufReader[R] {
         if cap == 0 then {
             panic("BufReader.with_capacity: zero capacity");
         };
-        return BufReader[R](r, make_bytes(cap), cap, 0, 0);
+        return BufReader[R](Option[R].Some(r), make_byte_list(cap), cap, 0, 0);
+    };
+
+    /// 摘出宿主句柄的 retain 副本（Option 槽的取用缝；`into_inner` 转移后
+    /// 槽已置空，再用即 panic）。
+    private inner_ref(self): R = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("BufReader: inner already taken"),
+    };
+
+    /// 拆壳转移宿主（`into_` 转移，掏空先于转移）：缓冲里已预读未消费的
+    /// 字节随壳丢弃——那些字节已从宿主读走，要保留先 `read`/`read_until`
+    /// 消费掉（Rust `BufReader::into_inner` 同款警告）。
+    public into_inner(self): R = {
+        let r = when self.inner in {
+            .Some(inner) then inner,
+            .None() then panic("BufReader.into_inner: inner already taken"),
+        };
+        self.inner = Option[R].None();
+        return r;
     };
 
     private fill_buf(self): Result[Int] = {
@@ -41,7 +60,7 @@ given[R: Reader] BufReader[R] {
         };
         self.start = 0;
         self.end = 0;
-        return when self.buf.borrow_slice((s) => self.inner.read(into = s)) in {
+        return when self.buf.borrow_slice((s) => self.inner_ref().read(into = s)) in {
             .Ok(n) then {
                 // The buffer pointers are indexed raw at the call sites; a
                 // fill that reports more bytes than the buffer holds would
@@ -236,16 +255,16 @@ given[R: Reader] BufReader[R] {
 
     /// Read one line through its newline as a `String`, returning `None` at end of input and failing on invalid UTF-8.
     public read_line(self): Result[Option[String]] = {
-        let mutable acc: List[UInt8] = [];
-        let mutable tmp = make_bytes(4096);
+        let acc: List[UInt8] = [];
+        let tmp = make_bytes(4096);
         let mutable done = false;
         while not done then {
-            when tmp.borrow_slice((s) => self.read_until(UInt8(10), into = s)) in {
+            when self.read_until(UInt8(10), into = tmp) in {
                 .Ok(n) then {
                     if n == 0 then {
                         done = true;
                     } else {
-                        acc.push_list(tmp, span = 0..<n);
+                        acc.push_slice(tmp[0..<n]);
                         if tmp[n - 1] == UInt8(10) then {
                             done = true;
                         };
@@ -349,7 +368,7 @@ given[R: Reader and Seeker] BufReader[R]: Seeker {
             .End(offset) then SeekOrigin.End(offset),
         };
 
-        when self.inner.seek(adjusted) in {
+        when self.inner_ref().seek(adjusted) in {
             .Ok(new_pos) then {
                 self.start = 0;
                 self.end = 0;

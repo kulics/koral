@@ -4,7 +4,7 @@ using "std" { ... };
 // ============================================================================
 // Reader extensions: read_all
 // Writer extensions: write_all
-// Reader extensions: read_all, copy_all_to
+// Reader extensions: read_all, copy_all
 // ============================================================================
 
 // ============================================================================
@@ -16,15 +16,15 @@ given Reader {
 
     /// Read all bytes from self until EOF. Returns all bytes as a list.
     public read_all(self): Result[List[UInt8]] = {
-        let mutable out: List[UInt8] = [];
-        let mutable chunk = make_bytes(4096);
+        let out: List[UInt8] = [];
+        let chunk = make_bytes(4096);
         while true then {
-            when chunk.borrow_slice((s) => self.read(into = s)) in {
+            when self.read(into = chunk) in {
                 .Ok(n) then {
                     if n == 0 then {
                         return .Ok(out);
                     };
-                    out.push_list(chunk, span = 0..<n);
+                    out.push_slice(chunk[0..<n]);
                 },
                 .Error(e) then {
                     return .Error(e);
@@ -34,17 +34,18 @@ given Reader {
         return .Ok(out);
     };
 
-    /// Copy all bytes from self to dst. Returns total bytes copied.
-    public copy_all_to[W: Writer](self, dst: W): Result[Int] = {
-        let mutable chunk = make_bytes(4096);
+    /// Copy all bytes from self into `into`（`into:` 方向标签同 `read`）。
+    /// Returns total bytes copied.
+    public copy_all[W: Writer](self, into: W =): Result[Int] = {
+        let chunk = make_bytes(4096);
         let mutable total = 0;
         while true then {
-            when chunk.borrow_slice((s) => self.read(into = s)) in {
+            when self.read(into = chunk) in {
                 .Ok(n) then {
                     if n == 0 then {
                         return .Ok(total);
                     };
-                    let _ = chunk.borrow_slice((s) => dst.write_all(from = s[0..<n])) or return;
+                    let _ = into.write_all(from = chunk[0..<n]) or return;
                     total += n;
                 },
                 .Error(e) then {

@@ -243,25 +243,12 @@ given StringBuilder {
         data[len] = 0;
     };
 
-    /// Append `other`, where `span` picks which slice to append, defaulting to
-    /// all of it -- the same shape as `List.push_list` (std/list.koral) and `Reader.read`.
-    /// 写入即校验 UTF-8：显式 span 必须切在字符边界上，且缓冲尾部不能停在
-    /// 半截字符上——两者任一破坏 UTF-8 都立刻 panic。The default span is
-    /// the whole string and skips range resolution and bounds checks entirely.
-    public push_string(self, other: String, span: Range[Int] = ...): Void = unsafe {
-        let other_len = Int(other.len);
-        let mutable start = 0;
-        let mutable copy_len = other_len;
-        if span is .Full() then {
-            copy_len = other_len;
-        } else {
-            let spec = span.resolve_span(other_len);
-            start = spec.first;
-            copy_len = spec.second;
-            if not (other.is_rune_boundary(start) and other.is_rune_boundary(start + copy_len)) then {
-                panic("StringBuilder.push_string: invalid UTF-8");
-            };
-        };
+    /// Append `other`. 写入即校验 UTF-8：缓冲尾部不能停在半截字符上，否则
+    /// panic（`push_byte` 同契约）。部分拼接走
+    /// `push_bytes(other.as_bytes()[a..<b])`（窗口必须切在字符边界上——
+    /// 切出非法 UTF-8 由 push_bytes 拒绝）。
+    public push_string(self, other: String): Void = unsafe {
+        let copy_len = Int(other.len);
         if copy_len == 0 then {
             return;
         };
@@ -274,7 +261,34 @@ given StringBuilder {
             len = self.len;
         };
         let data = self.data;
-        copy_memory(data + len, other.borrow_ptr() + start, UInt(copy_len));
+        copy_memory(data + len, other.borrow_ptr(), UInt(copy_len));
+        len += copy_len;
+        self.len = len;
+        data[len] = 0;
+    };
+
+    /// Append the raw `bytes`（`[]UInt8` 内容位；String 窗口 / List 借出窗 /
+    /// 任意字节源通吃）。写入即校验 UTF-8：入参必须是合法 UTF-8 且拼接边界
+    /// 不切半截字符，否则 panic（`push_byte` 同契约）——String 窗口切在
+    /// 字符中间时即由此拒绝。
+    public push_bytes(self, other: []UInt8): Void = unsafe {
+        let copy_len = other.count();
+        if copy_len == 0 then {
+            return;
+        };
+        if String.utf8_tail_incomplete(self.data, self.len) then {
+            panic("StringBuilder.push_bytes: invalid UTF-8");
+        };
+        if not String.validate_utf8(other.elements(), copy_len) then {
+            panic("StringBuilder.push_bytes: invalid UTF-8");
+        };
+        let mutable len = self.len;
+        if self.cap < len + copy_len + 1 then {
+            self.grow_to(len + copy_len + 1);
+            len = self.len;
+        };
+        let data = self.data;
+        copy_memory(data + len, other.elements(), UInt(copy_len));
         len += copy_len;
         self.len = len;
         data[len] = 0;
@@ -596,29 +610,17 @@ given String {
         });
     };
 
-    /// Copy `bytes` into a string, returning an error when they are not valid UTF-8.
-    public from_bytes(bytes: List[UInt8]): Result[String] = unsafe {
-        String.from_utf8_ptr(bytes.borrow_ptr(), bytes.count())
+    /// Copy `bytes` into a string, returning an error when they are not valid
+    /// UTF-8。bytes 是内容位（`[]UInt8`）：List 源经 `borrow_slice`/`as_bytes`
+    /// 传入，窗口此后与字符串无关。
+    public from_bytes(bytes: []UInt8): Result[String] = unsafe {
+        String.from_utf8_ptr(bytes.elements(), bytes.count())
     };
 
     /// Copy `bytes` into a string without validating UTF-8.
     /// Behavior is undefined when those bytes are not valid UTF-8.
     /// 调用契约（`let unsafe`）：担保 `bytes` 是合法 UTF-8。
-    public unsafe from_bytes_unchecked(bytes: List[UInt8]): String = unsafe {
-        String.from_utf8_ptr_unchecked(bytes.borrow_ptr(), bytes.count())
-    };
-
-    /// Copy the `bytes` window into a string, returning an error when its bytes
-    /// are not valid UTF-8（slice-design：`[]UInt8` → String 的 `from_slice`
-    /// 家族，与 `from_bytes` 成对；拷贝出口，窗口此后与字符串无关）。
-    public from_slice(bytes: []UInt8): Result[String] = unsafe {
-        String.from_utf8_ptr(bytes.elements(), bytes.count())
-    };
-
-    /// Copy the `bytes` window into a string without validating UTF-8.
-    /// Behavior is undefined when those bytes are not valid UTF-8.
-    /// 调用契约（`let unsafe`）：担保 `bytes` 是合法 UTF-8。
-    public unsafe from_slice_unchecked(bytes: []UInt8): String = unsafe {
+    public unsafe from_bytes_unchecked(bytes: []UInt8): String = unsafe {
         String.from_utf8_ptr_unchecked(bytes.elements(), bytes.count())
     };
 
@@ -732,9 +734,9 @@ given String {
     };
 
     /// Copy `bytes` into a string, replacing each maximal ill-formed UTF-8
-    /// subsequence with U+FFFD -- never fails.
-    public from_bytes_lossy(bytes: List[UInt8]): String = unsafe {
-        String.from_utf8_ptr_lossy(bytes.borrow_ptr(), bytes.count())
+    /// subsequence with U+FFFD -- never fails（bytes = `[]UInt8` 内容位）。
+    public from_bytes_lossy(bytes: []UInt8): String = unsafe {
+        String.from_utf8_ptr_lossy(bytes.elements(), bytes.count())
     };
 
     /// Build a string from a null-terminated C string, replacing each maximal
@@ -789,9 +791,9 @@ given String {
     /// side expects a NUL-terminated `char*`. Valid while the string lives.
     public borrow_ptr(self): *UInt8 = unsafe { self.bytes.elements() + Int(self.off) };
 
-    /// 只读切片窗口（slice-design）：`[]UInt8`，零拷贝（写死块生而不可变）。
-    /// u32→Int 加宽直通。
-    public as_slice(self): []UInt8 = {
+    /// 字节内容视图（`[]UInt8`）：零拷贝（写死块生而不可变），可逃逸。
+    /// u32→Int 加宽直通。拷贝出口见 `to_list`（名字报 owner 形）。
+    public as_bytes(self): []UInt8 = {
         return Slice[UInt8](self.bytes, Int(self.off), Int(self.len));
     };
 
@@ -801,10 +803,11 @@ given String {
     protected mutable_bytes(self): *mutable UInt8 =
         unsafe { self.bytes.elements() + Int(self.off) };
 
-    /// Return the UTF-8 bytes as a new list.
-    public to_bytes(self): List[UInt8] = unsafe {
+    /// Return the UTF-8 bytes copied into a new `List[UInt8]`（to_ 拷贝 ⇒
+    /// owner 形；零拷贝视图走 `as_bytes`）。
+    public to_list(self): List[UInt8] = unsafe {
         let len = Int(self.len);
-        let mutable bytes = make_bytes(len);
+        let mutable bytes = make_byte_list(len);
         if len == 0 then {
             return bytes;
         };
