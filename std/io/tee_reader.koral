@@ -1,0 +1,35 @@
+using "std" { ... };
+// ============================================================================
+// std.io - TeeReader Type
+// ============================================================================
+// A Reader that mirrors every byte it reads into a Writer sink
+// (Go `io.TeeReader`):旁路落盘/记账而不改消费方。
+// ============================================================================
+
+/// A `Reader` that tees every byte read into a `Writer` sink.
+public type mutable TeeReader[R: Reader, W: Writer](
+    inner: R,
+    sink: W,
+);
+
+/// Creates `TeeReader` values and reads through the tee.
+given[R: Reader, W: Writer] TeeReader[R, W] {
+
+    /// Read from `r`, mirroring every byte read into `w`.
+    public new(r: R, w: W): TeeReader[R, W] = TeeReader[R, W](r, w);
+};
+
+/// Implements `Reader`, mirroring each read into the sink.
+given[R: Reader, W: Writer] TeeReader[R, W]: Reader {
+
+    /// Read from the inner reader, then mirror the bytes read into the sink.
+    /// A sink write failure surfaces here (the bytes have already left
+    /// `inner`, so retrying the read sees the stream past them).
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        let n = self.inner.read(into = into) or return;
+        if n > 0 then {
+            self.sink.write_all(from = into[0..<n]) or return;
+        };
+        return .Ok(n);
+    };
+};

@@ -613,6 +613,9 @@ public type mutable StringSplitAsciiWhitespaceIterator;
 /// Iterator over the parts of a string separated by a fixed separator.
 public type mutable StringSplitIterator;
 
+/// Iterator over the parts of a string split at most `n` times.
+public type mutable StringSplitNIterator;
+
 /// Iterator over the lines of a string, split at `\n`.
 public type mutable StringLinesIterator;
 
@@ -624,6 +627,9 @@ public type StringSplitAsciiWhitespaceView;
 
 /// Iterable view over the parts of a string separated by a fixed separator.
 public type StringSplitView;
+
+/// Iterable view over the parts of a string split at most `n` times.
+public type StringSplitNView;
 
 /// Iterable view over the lines of a string, split at `\n`.
 public type StringLinesView;
@@ -3184,6 +3190,10 @@ given[T: Any] List[T] {
     public push_slice(self, other: []T): Void;
     /// Remove and return the last element, or `None` when the list is empty.
     public pop(self): Option[T];
+    /// Shorten the list to `len` elements, dropping the tail. No effect when
+    /// `len` is at or past the current count (Rust `Vec::truncate` semantics);
+    /// panics on a negative `len`.
+    public truncate(self, len: Int): Void;
     /// Insert the region of `other` picked by `span` at `index`, shifting
     /// later elements right. O(n). Panics when `index > count`; `other` may
     /// be `self`。强制位置区间参（`insert_list_at(1, ys, ...)` /
@@ -3230,6 +3240,10 @@ given[T: Any] List[T] {
     public concat(self, other: List[T]): List[T];
     /// Retains only elements satisfying the predicate, preserving order. O(n).
     public retain(self, predicate: (T) -> Bool): Void;
+    /// Split into two fresh lists by `predicate`, preserving order: the first
+    /// holds the elements that match, the second those that do not. One pass
+    /// over the list; the receiver is untouched. O(n).
+    public partition(self, predicate: (T) -> Bool): Pair[List[T], List[T]];
     /// Sort in place by the `Ord` key `key` extracts from each element.
     /// Stable: elements with equal keys keep their relative order.
     public sort_by[K: Ord](self, key: (T) -> K): Void;
@@ -3283,6 +3297,14 @@ given[T: Ord] List[T]: Ord {
 given[T: Eq] List[T] {
     /// Whether any element equals `value`. O(n).
     public contains(self, value: T): Bool;
+    /// Return the index of the first element equal to `value` at or after
+    /// `from`, or `None` when absent. A negative or past-the-count `from` is
+    /// an out-of-domain position and yields `None`, never a panic (same rule
+    /// as `String.find`). O(n).
+    public find(self, value: T, from: Int = 0): Option[Int];
+    /// Return the index of the last element equal to `value`, or `None` when
+    /// absent. O(n).
+    public find_last(self, value: T): Option[Int];
     /// Removes consecutive duplicate elements. O(n).
     /// For global dedup, sort first then call dedup.
     public dedup(self): Void;
@@ -3319,6 +3341,10 @@ given[T: Ord] List[T] {
     /// as the last-resort arm: no scratch buffer, O(log n) stack, O(n log n)
     /// worst case.
     public sort_unstable(self): Void;
+    /// Exchange the elements at `a` and `b`. RC-neutral (two takes, two
+    /// inits). A self-swap is a no-op -- taking one slot twice would read its
+    /// own vacancy. Panics when either index is out of bounds.
+    public swap_at(self, a: Int, b: Int): Void;
 };
 
 /// Read-only access over a `FrozenList[T]`.
@@ -3339,6 +3365,13 @@ given[T: Any] FrozenList[T] {
 given[T: Eq] FrozenList[T] {
     /// Whether any element equals `value`. O(n).
     public contains(self, value: T): Bool;
+    /// Return the index of the first element equal to `value` at or after
+    /// `from`, or `None` when absent. A negative or past-the-count `from`
+    /// yields `None`, never a panic (same rule as `String.find`). O(n).
+    public find(self, value: T, from: Int = 0): Option[Int];
+    /// Return the index of the last element equal to `value`, or `None` when
+    /// absent. O(n).
+    public find_last(self, value: T): Option[Int];
 };
 
 /// `Iterator` for `FrozenListIterator[T]`: yields elements from index 0 upward.
@@ -3750,6 +3783,9 @@ given Rune {
     /// Return whether the rune is ASCII whitespace: space, tab, LF, CR, form
     /// feed, or vertical tab.
     public is_ascii_whitespace(self): Bool;
+    /// Return whether the rune has the Unicode `White_Space` property
+    /// (the set behind `String.trim`/`trim_start`/`trim_end`).
+    public is_whitespace(self): Bool;
     /// Return whether the rune is an ASCII letter (A-Z, a-z).
     public is_ascii_alphabetic(self): Bool;
     /// Return whether the rune is an ASCII letter or digit.
@@ -3938,6 +3974,12 @@ given StringSplitView: Iterable[String, StringSplitIterator] {
     public iterator(self): StringSplitIterator;
 };
 
+/// `Iterable` for `StringSplitNView`: a fresh parts cursor per call.
+given StringSplitNView: Iterable[String, StringSplitNIterator] {
+    /// Build a fresh cursor over the parts; the view itself is untouched.
+    public iterator(self): StringSplitNIterator;
+};
+
 /// `Iterable` for `StringLinesView`: a fresh lines cursor per call.
 given StringLinesView: Iterable[String, StringLinesIterator] {
     /// Build a fresh cursor over the lines; the view itself is untouched.
@@ -4102,6 +4144,23 @@ given String {
     public trim_ascii_end(self): String;
     /// Return the string with leading and trailing ASCII whitespace removed.
     public trim_ascii(self): String;
+    /// Return the string with leading Unicode whitespace removed
+    /// (`Rune.is_whitespace` set; ASCII-only input takes the cheaper
+    /// `trim_ascii_start`).
+    public trim_start(self): String;
+    /// Return the string with trailing Unicode whitespace removed.
+    public trim_end(self): String;
+    /// Return the string with leading and trailing Unicode whitespace removed.
+    public trim(self): String;
+    /// Return the string left-padded with `fill` to `width` runes (so the
+    /// first content rune lands at the right edge). An already-wide-enough
+    /// string is returned unchanged; a negative `width` panics.
+    /// Width counts runes, the same yardstick as `format`'s width.
+    public pad_start(self, width: Int, fill: Rune = ' '): String;
+    /// Return the string right-padded with `fill` to `width` runes. An
+    /// already-wide-enough string is returned unchanged; a negative `width`
+    /// panics. Width counts runes, the same yardstick as `format`'s width.
+    public pad_end(self, width: Int, fill: Rune = ' '): String;
     /// Whether every byte is ASCII (below 128).
     public is_ascii(self): Bool;
     /// Whether the string is empty or holds only ASCII whitespace.
@@ -4149,6 +4208,15 @@ given String {
     /// The view is `Iterable` (`for`, and `lazy()` for pipelines); it hands out
     /// a fresh cursor per `iterator()` and is never spent.
     public split(self, sep: String): StringSplitView;
+    /// Return a view over at most `n` parts between occurrences of `sep`
+    /// (Go `SplitN` semantics): the last part is the unsplit remainder, so
+    /// `"a=b=c".split_n("=", 2)` yields `["a", "b=c"]`. `n` is the part-count
+    /// cap and must be at least 1 (panics otherwise); `n` past the number of
+    /// possible splits just yields all parts. An empty `sep` yields the whole
+    /// string once. The view is `Iterable` (`for`, and `lazy()` for
+    /// pipelines); it hands out a fresh cursor per `iterator()` and is never
+    /// spent.
+    public split_n(self, sep: String, n: Int): StringSplitNView;
     /// Return a view over the lines split at `\n`, without the newline.
     /// The line ending is `\n` or `\r\n` (a single trailing `\r` is dropped,
     /// same rule as `scanln`); any other `\r` is content and kept. A trailing
@@ -4228,6 +4296,14 @@ given StringSplitIterator: Iterator[String] {
     /// helper copies (and refcounts) it on every part, and a per-part copy of
     /// the source walked the same way measured ~1.4x slower than a manual
     /// scan-and-slice loop over the same string.
+    public next(self): Option[String];
+};
+
+/// `Iterator[String]` for `StringSplitNIterator`: yields at most `n` parts,
+/// the last one being the unsplit remainder.
+given StringSplitNIterator: Iterator[String] {
+    /// Advance the iterator and return the next part, or `None` once `n`
+    /// parts have been produced or the source is exhausted.
     public next(self): Option[String];
 };
 

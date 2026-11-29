@@ -5032,6 +5032,22 @@ resolve_trait_tool_method_signature(
             .None() then {},
         };
 
+        // 工具声明回退：兄弟工具方法在物化期（工具体按具体接收者重查时）
+        // 必须能经接收者的 conformance 看到 trait_tool_blocks 的声明注册表。
+        // 该表在签名 pass 就登记、处理序无关；trait 键扩展模板要等工具块
+        // 自身的声明检查跑过才存在——conformance 先于工具块的处理序下
+        // 只有这条回退能找到兄弟（tool_block_sibling_order 钉）。
+        when self.resolve_conformance_trait_tool_decl_signature(
+            inner_type,
+            method_name,
+            span,
+        ) in {
+            .Some(method) then {
+                return Option[Symbol].Some(method);
+            },
+            .None() then {},
+        };
+
         when self.resolve_modifier_extension_template_signature(
             normalized_base_type,
             method_name,
@@ -5042,6 +5058,68 @@ resolve_trait_tool_method_signature(
             .None() then {},
         };
 
+        return Option[Symbol].None();
+    };
+
+    /// Resolve a tool-block member through the receiver's conformances against
+    /// the DECLARATION registry (`trait_tool_blocks`), which the signature pass
+    /// populates before any body is checked. Tool-materialization body checks
+    /// run before the tool block's own declaration check whenever a conformance
+    /// is processed first; without this fallback a sibling tool call inside a
+    /// tool body is declaration-order dependent ("Member not found in type").
+    resolve_conformance_trait_tool_decl_signature(
+        self,
+        receiver_type: Type,
+        method_name: String,
+        span: SourceSpan,
+    ): Option[Symbol] = {
+        let key = self.conformance_template_key(receiver_type);
+        let templates = self.storage.conformance_index.get(key) or return;
+        for template in templates then {
+            let mutable bindings = Dict[String, Type].new();
+            if not self.conformance_type_key_matches(
+                template.target_type,
+                receiver_type,
+                bindings,
+            ) then {
+                continue;
+            };
+            let bound_trait_def_id = if template.trait_def_id.is_valid() then {
+                template.trait_def_id
+            } else {
+                self.conformance_trait_def_id_named(template.trait_name)
+            };
+            // The spelling is re-resolved inside the tool walk; a same-named
+            // trait from another declaration must not answer here.
+            let resolved_trait = self.trait_def_id_of(template.trait_name) or else def_id_invalid(
+            );
+            if template.trait_def_id.is_valid() and resolved_trait != template.trait_def_id then {
+                continue;
+            };
+            // METHOD FACE (§3.4): same gate as resolve_conformance_method_signature.
+            let receiver_owner = self.extension_template_key(receiver_type);
+            let mutable face_open = false;
+            if self.storage.method_table.providing_traits(receiver_owner, method_name).is_empty(
+            ) then {
+                face_open = self.trait_in_scope(bound_trait_def_id);
+            } else {
+                face_open = self.method_table_face_allows(receiver_owner, method_name);
+            };
+            if not face_open then {
+                continue;
+            };
+            when self.resolve_trait_tool_method_signature(
+                receiver_type,
+                template.trait_name,
+                method_name,
+                span,
+            ) in {
+                .Some(method) then {
+                    return Option[Symbol].Some(method);
+                },
+                .None() then {},
+            };
+        };
         return Option[Symbol].None();
     };
 

@@ -1,0 +1,102 @@
+// EXPECT: writer_text_ok
+// EXPECT: read_string_ok
+// EXPECT: read_string_invalid_utf8_ok
+// EXPECT: read_exact_ok
+// EXPECT: read_exact_eof_error_ok
+// 文本层自由函数（read_string/write_string/write_line，Go fmt.Fprintln 形；
+// 文本编码层不进 trait 方法面）；自定义 sink/reader 钉住通用路径。
+// read_exact = trait 完成件（读满或 UnexpectedEof）。
+
+using "std/io" { ... };
+
+type mutable TestSink(buf: List[UInt8]);
+
+given TestSink: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        self.buf.push_slice(from);
+        return Result[Int].Ok(from.count());
+    };
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+// 每次最多吐 `chunk` 字节的读端：钉 read_exact 的短读循环。
+type mutable ShortReader(data: List[UInt8], mutable pos: Int, chunk: Int);
+
+given ShortReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.pos >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let remaining = self.data.count() - self.pos;
+        let want = min(self.chunk, min(remaining, into.count()));
+        for i in 0..<want then {
+            into[i] = self.data[self.pos + i];
+        };
+        self.pos += want;
+        return Result[Int].Ok(want);
+    };
+};
+
+let test_writer_text(): Void = {
+    let sink = TestSink(List[UInt8].new());
+    write_string(sink, "hi").unwrap();
+    write_string(sink, " ").unwrap();
+    write_line(sink, "there").unwrap();
+    let got = sink.buf.borrow_slice((sl) => String.from_bytes(sl).unwrap());
+    assert(got == "hi there\n", "free-fn text writes");
+    println("writer_text_ok");
+};
+
+let test_read_string(): Void = {
+    let src = ShortReader("abcdef".to_list(), 0, 2);
+    assert(read_string(src).unwrap() == "abcdef", "read_string decodes");
+    assert(src.pos == 6, "source drained");
+
+    let bad = List[UInt8].new();
+    bad.push(UInt8(255));
+    let bad_src = ShortReader(bad, 0, 8);
+    when read_string(bad_src) in {
+        .Ok(_) then assert(false, "invalid UTF-8 must error"),
+        .Error(e) then {
+            assert(e.message() == "invalid UTF-8 sequence", "InvalidUtf8 message");
+        },
+    };
+    println("read_string_ok");
+    println("read_string_invalid_utf8_ok");
+};
+
+let test_read_exact(): Void = {
+    let src = ShortReader("abcdef".to_list(), 0, 2);
+    let buf = make_bytes(6);
+    src.read_exact(into = buf).unwrap();
+    assert(String.from_bytes(buf[0..<6]).unwrap() == "abcdef", "read_exact fills through short reads");
+    assert(src.pos == 6, "source consumed");
+
+    // Empty buffer succeeds without reading.
+    let src2 = ShortReader("abc".to_list(), 0, 2);
+    let empty = make_bytes(0);
+    src2.read_exact(into = empty).unwrap();
+    assert(src2.pos == 0, "empty read_exact reads nothing");
+    println("read_exact_ok");
+};
+
+let test_read_exact_eof(): Void = {
+    let src = ShortReader("abc".to_list(), 0, 2);
+    let buf = make_bytes(5);
+    let r = src.read_exact(into = buf);
+    when r in {
+        .Ok(_) then assert(false, "short stream must error"),
+        .Error(e) then {
+            assert(e.message() == "unexpected end of stream", "UnexpectedEof message");
+        },
+    };
+    println("read_exact_eof_error_ok");
+};
+
+let main(): Void = {
+    test_writer_text();
+    test_read_string();
+    test_read_exact();
+    test_read_exact_eof();
+};

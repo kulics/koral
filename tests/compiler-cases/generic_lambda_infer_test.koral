@@ -1,0 +1,39 @@
+// EXPECT: lambda_when_infer_ok
+// EXPECT: lambda_param_pattern_ok
+// EXPECT: lambda_borrow_infer_ok
+// 泛型调用位的 lambda 推断钉（种子两处缺口已修）：
+//   * when 表达式体（构造器臂）对未绑定返回参 U 刚性报错——
+//     mergeBranchResultTypes 让位具体型（normalizeBranchExpression 同则）；
+//   * 泛型调用路径先查 λ 后绑定——两段式（非 λ 实参先绑定再代入 λ 期望型），
+//     字面量模式在绑定后按具体主题定型。
+// 原始触发形：std read_string 的 borrow_slice 闭包。
+
+let apply0[U: Any](f: () -> U): U = f();
+let apply1[T: Any, U: Any](x: T, f: (T) -> U): U = f(x);
+
+let main(): Void = {
+    // 构造器臂 + 未绑定 U（α 形）。
+    let b = apply0(() => when Option[Int].Some(1) in {
+        .Some(_) then Result[String].Ok("x"),
+        .None() then Result[String].Error("y"),
+    });
+    assert(b.is_ok(), "when-expr ctor arms infer U");
+
+    // 字面量模式 + 经前置实参绑定的主题（β 形）。
+    let c = apply1(3, (n) => when n in {
+        3 then 7,
+        _ then 8,
+    });
+    assert(c == 7, "literal pattern on bound subject");
+
+    // read_string 的原始触发形：borrow_slice 闭包 + when 表达式体。
+    let xs = "abc".to_list();
+    let r = xs.borrow_slice((sl) => when String.from_bytes(sl) in {
+        .Ok(s) then Result[String].Ok(s),
+        .Error(_) then Result[String].Error("bad"),
+    });
+    assert(r.unwrap() == "abc", "borrow_slice closure when-expr");
+    println("lambda_when_infer_ok");
+    println("lambda_param_pattern_ok");
+    println("lambda_borrow_infer_ok");
+};

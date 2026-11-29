@@ -1,0 +1,112 @@
+// EXPECT: limit_ok
+// EXPECT: tee_ok
+// EXPECT: section_ok
+// LimitReader/LimitWriter（限长预算）+ TeeReader（旁路镜像）+
+// SectionReader（区间只读窗 + 窗内 seek）。
+
+using "std/io" { ... };
+
+type mutable TestSink(buf: List[UInt8]);
+
+given TestSink: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        self.buf.push_slice(from);
+        return Result[Int].Ok(from.count());
+    };
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+let test_limit(): Void = {
+    // LimitReader: at most `limit` bytes, then EOF.
+    let src = ByteBuffer.from_string("abcdef");
+    let lr = LimitReader[ByteBuffer].new(4, src);
+    let buf = make_bytes(64);
+    let n1 = lr.read(into = buf).unwrap();
+    assert(n1 == 4, "limit serves the budget");
+    assert(String.from_bytes(buf[0..<4]).unwrap() == "abcd", "limit content");
+    let n2 = lr.read(into = buf).unwrap();
+    assert(n2 == 0, "limit reached reads as EOF");
+
+    // Partial reads under the limit.
+    let src2 = ByteBuffer.from_string("abcdef");
+    let lr2 = LimitReader[ByteBuffer].new(4, src2);
+    let small = make_bytes(2);
+    let a = lr2.read(into = small).unwrap();
+    let b = lr2.read(into = small).unwrap();
+    let c = lr2.read(into = small).unwrap();
+    assert(a == 2 and b == 2 and c == 0, "limit budget is exact");
+
+    // LimitWriter: the budget holds; the overrun turns into WriteZero via
+    // write_all (not a silent drop), and the tool-block text writes work
+    // through it. The sink handle outside the wrapper is the same identity,
+    // so its content is observable there.
+    let sink = TestSink(List[UInt8].new());
+    let lw = LimitWriter[TestSink].new(3, sink);
+    let over = write_string(lw, "abcdef");
+    when over in {
+        .Ok(_) then assert(false, "over-budget write must error"),
+        .Error(e) then {
+            assert(e.message() == "write returned zero bytes", "overrun is WriteZero");
+        },
+    };
+    assert(sink.buf.count() == 3, "exactly the budget landed");
+    assert(
+        sink.buf.borrow_slice((sl) => String.from_bytes(sl).unwrap()) == "abc",
+        "budget content",
+    );
+    println("limit_ok");
+};
+
+let test_tee(): Void = {
+    let src = ByteBuffer.from_string("hello");
+    let sink = TestSink(List[UInt8].new());
+    let tee = TeeReader[ByteBuffer, TestSink].new(src, sink);
+    let buf = make_bytes(64);
+    let n = tee.read(into = buf).unwrap();
+    assert(n == 5, "tee read count");
+    assert(String.from_bytes(buf[0..<5]).unwrap() == "hello", "tee read content");
+    assert(
+        sink.buf.borrow_slice((sl) => String.from_bytes(sl).unwrap()) == "hello",
+        "sink mirrored every byte",
+    );
+    let eof = tee.read(into = buf).unwrap();
+    assert(eof == 0, "tee EOF passthrough");
+    println("tee_ok");
+};
+
+let test_section(): Void = {
+    let src = ByteBuffer.from_string("abcdefgh");
+    let sec = SectionReader[ByteBuffer].new(2, 4, src);
+    let buf = make_bytes(64);
+    let n1 = sec.read(into = buf).unwrap();
+    assert(n1 == 4, "section length");
+    assert(String.from_bytes(buf[0..<4]).unwrap() == "cdef", "section content");
+    let n2 = sec.read(into = buf).unwrap();
+    assert(n2 == 0, "section end is EOF");
+
+    // Seek within the section (section-local positions).
+    let p = sec.seek(SeekOrigin.Start(1)).unwrap();
+    assert(p == 1, "section seek returns local pos");
+    let n3 = sec.read(into = buf).unwrap();
+    assert(n3 == 3, "rest after seek");
+    assert(String.from_bytes(buf[0..<3]).unwrap() == "def", "seek-relative content");
+
+    // Past-the-end positions read as EOF; before the start is an error.
+    let p2 = sec.seek(SeekOrigin.End(5)).unwrap();
+    assert(p2 == 9, "past-the-end seek allowed");
+    let n4 = sec.read(into = buf).unwrap();
+    assert(n4 == 0, "past-the-end reads as EOF");
+    let bad = sec.seek(SeekOrigin.Start(0 - 1));
+    when bad in {
+        .Ok(_) then assert(false, "negative seek must error"),
+        .Error(_) then {},
+    };
+    println("section_ok");
+};
+
+let main(): Void = {
+    test_limit();
+    test_tee();
+    test_section();
+};

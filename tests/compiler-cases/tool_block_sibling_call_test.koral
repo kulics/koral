@@ -1,0 +1,38 @@
+// EXPECT: sibling_ok
+// 工具块体内 self 调兄弟扩展方法的回归钉（曾：koralc 报 "Member not
+// found in type 'X'"、种子 mono 崩 "missing checkedBody"）。
+
+trait Shout {
+    word(self): String;
+};
+
+given Shout {
+    /// 调 trait 需求（一直可用）。
+    twice(self): String = {
+        let b = StringBuilder.new();
+        b.push_string(self.word());
+        b.push_string(self.word());
+        return b.to_string();
+    };
+
+    /// 调兄弟扩展方法 twice（本钉的核心路径）。
+    thrice(self): String = {
+        let b = StringBuilder.new();
+        b.push_string(self.twice());
+        b.push_string(self.word());
+        return b.to_string();
+    };
+};
+
+type Box(w: String);
+
+given Box: Shout {
+    word(self): String = self.w;
+};
+
+let main(): Void = {
+    let x = Box("ab");
+    assert(x.twice() == "abab", "requirement call");
+    assert(x.thrice() == "ababab", "sibling extension call");
+    println("sibling_ok");
+};

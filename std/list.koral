@@ -302,6 +302,18 @@ given[T: Any] List[T] {
         return Option[T].Some(value);
     };
 
+    /// Shorten the list to `len` elements, dropping the tail. No effect when
+    /// `len` is at or past the current count (Rust `Vec::truncate` semantics);
+    /// panics on a negative `len`.
+    public truncate(self, len: Int): Void = {
+        if len < 0 then {
+            panic("List truncate negative length");
+        };
+        while self.len > len then {
+            let _ = self.pop();
+        };
+    };
+
     /// Insert the region of `other` picked by `span` at `index`, shifting
     /// later elements right. O(n). Panics when `index > count`; `other` may
     /// be `self`。强制位置区间参（`insert_list_at(1, ys, ...)` /
@@ -632,6 +644,22 @@ given[T: Any] List[T] {
         });
     };
 
+    /// Split into two fresh lists by `predicate`, preserving order: the first
+    /// holds the elements that match, the second those that do not. One pass
+    /// over the list; the receiver is untouched. O(n).
+    public partition(self, predicate: (T) -> Bool): Pair[List[T], List[T]] = {
+        let matches = List[T].new();
+        let rest = List[T].new();
+        for v in self then {
+            if predicate(v) then {
+                matches.push(v);
+            } else {
+                rest.push(v);
+            };
+        };
+        return Pair(matches, rest);
+    };
+
     /// Sort in place by the `Ord` key `key` extracts from each element.
     /// Stable: elements with equal keys keep their relative order.
     public sort_by[K: Ord](self, key: (T) -> K): Void = {
@@ -785,6 +813,39 @@ given[T: Eq] List[T] {
                     };
                 };
                 return false;
+        });
+    };
+
+    /// Return the index of the first element equal to `value` at or after
+    /// `from`, or `None` when absent. A negative or past-the-count `from` is
+    /// an out-of-domain position and yields `None`, never a panic (same rule
+    /// as `String.find`). O(n).
+    public find(self, value: T, from: Int = 0): Option[Int] = unsafe {
+        if from < 0 or from > self.len then {
+            return Option[Int].None();
+        };
+        return self.with_locked((): Option[Int] => {
+                for i in from..<self.len then {
+                    if self.block.elements()[i] == value then {
+                        return Option[Int].Some(i);
+                    };
+                };
+                return Option[Int].None();
+        });
+    };
+
+    /// Return the index of the last element equal to `value`, or `None` when
+    /// absent. O(n).
+    public find_last(self, value: T): Option[Int] = unsafe {
+        return self.with_locked((): Option[Int] => {
+                let mutable i = self.len - 1;
+                while i >= 0 then {
+                    if self.block.elements()[i] == value then {
+                        return Option[Int].Some(i);
+                    };
+                    i -= 1;
+                };
+                return Option[Int].None();
         });
     };
 
@@ -1103,9 +1164,23 @@ given[T: Ord] List[T] {
         });
     };
 
-    /// Exchange two slots; RC-neutral (two takes, two inits). A self-swap is
-    /// a no-op -- taking one slot twice would read its own vacancy.
-    private swap_at(self, a: Int, b: Int): Void = unsafe {
+    /// Exchange the elements at `a` and `b`. RC-neutral (two takes, two
+    /// inits). A self-swap is a no-op -- taking one slot twice would read its
+    /// own vacancy. Panics when either index is out of bounds.
+    public swap_at(self, a: Int, b: Int): Void = {
+        if a < 0 or a >= self.len then {
+            panic_list_at_index("swap_at", a, self.len);
+        };
+        if b < 0 or b >= self.len then {
+            panic_list_at_index("swap_at", b, self.len);
+        };
+        self.swap_at_unchecked(a, b);
+    };
+
+    /// Exchange two slots without bounds checks; RC-neutral (two takes, two
+    /// inits). A self-swap is a no-op -- taking one slot twice would read its
+    /// own vacancy. The sort internals' hot path.
+    private swap_at_unchecked(self, a: Int, b: Int): Void = unsafe {
         if a == b then {
             return;
         };
@@ -1234,7 +1309,7 @@ given[T: Ord] List[T] {
                 hi = hi - 1;
             };
             if lo < hi then {
-                self.swap_at(lo, hi);
+                self.swap_at_unchecked(lo, hi);
                 lo = lo + 1;
                 hi = hi - 1;
             };
@@ -1308,7 +1383,7 @@ given[T: Ord] List[T] {
         let mutable k = 0;
         while k < 3 then {
             r = (r * 7 + 3) % modulus;
-            self.swap_at(s + (k * 5 + 1), s + r);
+            self.swap_at_unchecked(s + (k * 5 + 1), s + r);
             k = k + 1;
         };
     };
@@ -1328,7 +1403,7 @@ given[T: Ord] List[T] {
         // Repeatedly move the max into the shrinking tail of the range.
         let mutable last = count - 1;
         while last > 0 then {
-            self.swap_at(start, start + last);
+            self.swap_at_unchecked(start, start + last);
             self.sift_down_comparable(start, 0, last);
             last = last - 1;
         };
@@ -1353,7 +1428,7 @@ given[T: Ord] List[T] {
             if (source + (start + r))[0] >= (source + (start + child))[0] then {
                 return;
             };
-            self.swap_at(start + r, start + child);
+            self.swap_at_unchecked(start + r, start + child);
             r = child;
         };
     };
@@ -1501,6 +1576,34 @@ given[T: Eq] FrozenList[T] {
                 };
             };
             return false;
+    };
+
+    /// Return the index of the first element equal to `value` at or after
+    /// `from`, or `None` when absent. A negative or past-the-count `from`
+    /// yields `None`, never a panic (same rule as `String.find`). O(n).
+    public find(self, value: T, from: Int = 0): Option[Int] = unsafe {
+        if from < 0 or from > self.block.len then {
+            return Option[Int].None();
+        };
+        for i in from..<self.block.len then {
+            if self.block.elements()[i] == value then {
+                return Option[Int].Some(i);
+            };
+        };
+        return Option[Int].None();
+    };
+
+    /// Return the index of the last element equal to `value`, or `None` when
+    /// absent. O(n).
+    public find_last(self, value: T): Option[Int] = unsafe {
+        let mutable i = self.block.len - 1;
+        while i >= 0 then {
+            if self.block.elements()[i] == value then {
+                return Option[Int].Some(i);
+            };
+            i -= 1;
+        };
+        return Option[Int].None();
     };
 };
 

@@ -1,0 +1,103 @@
+// EXPECT: peek_ok
+// EXPECT: unread_ok
+// EXPECT: unread_invalidation_ok
+// BufReader 前瞻/回退族：peek(n) 有尺寸零拷贝前瞻（Go Peek）+
+// unread_byte/unread_rune 一步回退信用制（Go UnreadByte/UnreadRune）。
+
+using "std/io" { ... };
+
+let wstr(w: []UInt8): String = String.from_bytes(w).unwrap();
+
+let test_peek(): Void = {
+    let src = ByteBuffer.from_string("abcdef");
+    let r = BufReader[ByteBuffer].with_capacity(4, src);
+    let w = r.peek(3).unwrap();
+    assert(wstr(w) == "abc", "peek 3");
+    // 非消费：再 peek 与随后的读都从同一位置开始。
+    let w2 = r.peek(2).unwrap();
+    assert(wstr(w2) == "ab", "peek does not consume");
+    assert(r.read_byte().unwrap().unwrap() == 97, "read after peek"); // 'a'
+    // 短窗只在输入尽头：peek(3) 只剩 "bcdef" 中的容量窗……cap=4，缓冲可凑 4。
+    let w3 = r.peek(4).unwrap();
+    assert(w3.count() == 4, "peek fills up to cap");
+    assert(wstr(w3) == "bcde", "peek window content");
+    println("peek_ok");
+};
+
+let test_unread(): Void = {
+    let src = ByteBuffer.from_string("héllo");
+    let r = BufReader[ByteBuffer].new(src);
+    assert(r.read_byte().unwrap().unwrap() == 104, "read byte"); // 'h'
+    r.unread_byte().unwrap();
+    assert(r.read_byte().unwrap().unwrap() == 104, "unread_byte roundtrip"); // 'h'
+    // read_rune 后可整条步回（é = 2 字节）。
+    let rune = r.read_rune().unwrap().unwrap();
+    assert(rune.to_uint32() == 233, "read rune é");
+    r.unread_rune().unwrap();
+    let again = r.read_rune().unwrap().unwrap();
+    assert(again.to_uint32() == 233, "unread_rune roundtrip");
+    // 一步回即失效：连续两次回退报错。
+    r.unread_rune().unwrap();
+    when r.unread_rune() in {
+        .Ok(_) then assert(false, "second unread_rune must fail"),
+        .Error(e) then {
+            assert(
+                e.message() == "BufReader.unread_rune: last read was not a read_rune",
+                "rune credit message",
+            );
+        },
+    };
+    // read_byte 的信用只够 unread_byte；unread_rune 要求上一动是 read_rune。
+    let _ = r.read_byte().unwrap();
+    when r.unread_rune() in {
+        .Ok(_) then assert(false, "unread_rune after read_byte must fail"),
+        .Error(_) then {},
+    };
+    r.unread_byte().unwrap();
+    when r.unread_byte() in {
+        .Ok(_) then assert(false, "second unread_byte must fail"),
+        .Error(e) then {
+            assert(e.message() == "BufReader.unread_byte: no byte to unread", "byte credit message");
+        },
+    };
+    println("unread_ok");
+};
+
+let test_invalidation(): Void = {
+    // bulk 读清信用。
+    let src = ByteBuffer.from_string("abcdef");
+    let r = BufReader[ByteBuffer].new(src);
+    let _ = r.read_byte().unwrap();
+    let buf = make_bytes(2);
+    let _ = r.read(into = buf).unwrap();
+    when r.unread_byte() in {
+        .Ok(_) then assert(false, "bulk read must kill the credit"),
+        .Error(_) then {},
+    };
+    // seek 清信用。
+    let src2 = ByteBuffer.from_string("abcdef");
+    let r2 = BufReader[ByteBuffer].new(src2);
+    let _ = r2.read_byte().unwrap();
+    let _ = r2.seek(SeekOrigin.Start(0)).unwrap();
+    when r2.unread_byte() in {
+        .Ok(_) then assert(false, "seek must kill the credit"),
+        .Error(_) then {},
+    };
+    // peek 强制压实时清信用（消费前缀脱手）。
+    let src3 = ByteBuffer.from_string("abcdef");
+    let r3 = BufReader[ByteBuffer].with_capacity(4, src3);
+    let _ = r3.read_byte().unwrap();
+    let w = r3.peek(4).unwrap();
+    assert(wstr(w) == "bcde", "peek after compaction");
+    when r3.unread_byte() in {
+        .Ok(_) then assert(false, "compaction must kill the credit"),
+        .Error(_) then {},
+    };
+    println("unread_invalidation_ok");
+};
+
+let main(): Void = {
+    test_peek();
+    test_unread();
+    test_invalidation();
+};

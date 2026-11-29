@@ -1,0 +1,42 @@
+using "std" { ... };
+// ============================================================================
+// std.io - LimitReader Type
+// ============================================================================
+// A Reader that reads at most `limit` bytes from the wrapped reader, then
+// reports EOF (Go `io.LimitedReader`):封包体限长、递归读的深度预算。
+// ============================================================================
+
+/// A `Reader` that yields at most `limit` bytes from the wrapped reader, then reports EOF.
+public type mutable LimitReader[R: Reader](
+    inner: R,
+    mutable remaining: Int,
+);
+
+/// Creates `LimitReader` values and reads through the limit.
+given[R: Reader] LimitReader[R] {
+
+    /// Wrap `r` in a reader that yields at most `limit` bytes, panicking when
+    /// `limit` is negative.
+    public new(limit: Int, r: R): LimitReader[R] = {
+        if limit < 0 then {
+            panic("LimitReader new negative limit");
+        };
+        return LimitReader[R](r, limit);
+    };
+};
+
+/// Implements `Reader` within the byte budget.
+given[R: Reader] LimitReader[R]: Reader {
+
+    /// Read up to `min(remaining, into.count())` bytes; `Ok(0)` once the
+    /// limit is reached. The wrapped reader's own EOF surfaces unchanged.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.remaining <= 0 then {
+            return .Ok(0);
+        };
+        let want = min(self.remaining, into.count());
+        let n = self.inner.read(into = into[0..<want]) or return;
+        self.remaining -= n;
+        return .Ok(n);
+    };
+};

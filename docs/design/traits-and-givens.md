@@ -13,6 +13,19 @@ trait 的身份是**声明**，含类型实参，永远不是名字。conformanc
 需求与工具块成员的**可见性随 trait**（接口件随容器）：省略即继承，写了修饰符必须相等。
 `Any` 在两个位置上是两件不同的东西：约束位是**无约束**，trait 位是**普通 trait 名**。
 
+**工具块体的解析**（2026-11-29 定案，双编译器一致）：`self` 上可以调
+**兄弟扩展方法**（`self.write_all`）——曾有两处 bug 已修：koralc 的查找链
+在工具物化期漏掉工具声明注册表（补 `resolve_conformance_trait_tool_decl_
+signature` 回退，处理序无关）；种子 mono 的陈旧快照恢复按接收者 owner 找
+registry（改按方法声明 DefId 全表扫描 + 元数守卫）。钉子：
+`tool_block_sibling_call_test`（工具块先于 conformer）、
+`tool_block_sibling_order_pin`（conformance 先于工具块——io.koral 的
+import 序地形）、`io_extension_dispatch_pin`（具体接收者直调）。
+仍存的边界：**非 public 自由函数在工具块体内不可见**（`private`/
+`protected` 报 Undefined variable，`public` 可见；普通 `given` 块体无此
+限制）；`given[W: T] W`（属主=裸类型形参）语法不合法，跨型扩展只有工具块
+一条路。
+
 ## 背景
 
 trait 系统要回答「这个类型有没有这个能力」。回答的方式有两种：

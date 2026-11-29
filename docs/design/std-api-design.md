@@ -329,6 +329,49 @@ Receiver choice and method naming should reinforce each other:
   借出（闭包作用域 + 修改锁 + 逃逸检查）；借出拼写不入 `with_*`（被构造器族
   `with_capacity` ×14 占据，易误读）。
 
+**查找与裁剪族**（2026-11-29 批次定案；全库撞名扫描核验过）：
+
+- `find` = **按内容找位置，回 `Option[Int]`**：`String.find(pat, from = 0)` 与
+  `List`/`FrozenList`/`Slice`/`MutSlice` 的 `find(value, from = 0)`/`find_last`
+  同规则（越域 `from` 回 `None` 不 panic）。实参形状决定返回形状——**值参找
+  位置**（值已知，要的是位置），**谓词找元素**（`LazyView.find(pred)` 回
+  `Option[T]`，迭代器族惯例）；两型实参不同，编译器兜底。按谓词找位置走
+  `iterator().position(pred)`，不再另设谓词版。
+- `trim_*` = **尽力去除、回 String**（找不到就原样）：`trim`/`trim_start`/
+  `trim_end`（Unicode 空白，`Rune.is_whitespace` 集）与 `trim_ascii*`、
+  `trim_prefix`/`trim_suffix` 同族；`strip_*` = **严格去除、回 `Option[String]`**
+  （找不到回 `None`）：`strip_prefix`/`strip_suffix`。返回形打在名字上，
+  两族拼法不可互换（改名 `trim_prefix → strip_prefix` 会撞 Option 版）。
+- **宽度填充**不设方法：`pad_start`/`pad_end` 是 `String` 上的宽度域便捷入口
+  （字宽计数、fill 单符、负宽 panic），与 `format` spec 的 `[fill]align][width]`
+  同一把尺；数值/通用填充仍走 `format`，一族一个入口。
+- `split_n(sep, n)` = **段数上限强制位**（Go `SplitN` 语义：末段为未切剩余，
+  `n ≥ 1` 否则 panic；全切用 `split`）。`n` 无默认值——同 `push_list` span 的
+  强制位先例，防「默认全切」暗角。
+
+**分层命名：完成件 vs 横切便利**（2026-11-29 io 批次定案）：
+
+- **工具块方法 = trait 契约的完成件**：`read_all`/`read_exact`/`copy_all`/
+  `copy_n`/`write_all` 的语义只是「把 trait 自己的契约做完」（Rust
+  `read_to_end`/`read_exact`/`write_all` trait 默认方法同位）。不是契约
+  完成件的便利不进工具块。
+- **横切便利住自由函数**：文本编码层 `read_string`/`write_string`/
+  `write_line` 是 std/io 的自由泛型函数（Go `fmt.Fprintln(w, …)` 形），
+  不占 trait 的方法面。载体类型的同名固有方法（`BufWriter.write_string`/
+  `write_line`、`BufReader.read_string` 等）是**优化覆盖**（Go
+  `bufio.Writer.WriteString` 先例；固有×工具=固有优先）。同名撞进方法面
+  即界限被模糊的信号。读写对称线：`write_string`↔`read_string`、
+  `write_line`↔`read_line`（读行依赖缓冲，住 `BufReader` 不下放裸 Reader）、
+  `write_rune` 不设（罕见，StringBuilder 可凑；`BufReader.read_rune` 留在
+  缓冲侧）。
+- **前瞻/回退住缓冲型**：`peek(n)`（Go Peek，有尺寸）与 `read_frame()`
+  （Rust fill_buf，无尺寸帧）共享「下一读前有效」的借出契约；`unread_byte`/
+  `unread_rune` 走**一步回信用制**（上一动消费过才可回、回一次即失效、
+  bulk 读/seek/缓冲压实清信用）——`consume` 之名被转移语义占用，
+  快进仍叫 `skip`/`skip_until`。
+- fmt 式格式化通道（`format_to(w, …)`，Go fmt / Rust `write!` 的生态位）
+  留下轮格式化电池。
+
 ### 计数域与宽度域
 
 签名里的数分两个域，按**这个数是什么**分，不按实现方便分：

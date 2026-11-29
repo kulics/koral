@@ -24,6 +24,17 @@ public let stdout(): Stdout;
 /// the same stream; the private field makes this the only construction path.
 /// All handles share the stream's write lock, so writes serialize.
 public let stderr(): Stderr;
+
+/// Read all bytes from `r` and decode them as UTF-8 (Rust
+/// `Read::read_string`): the text-layer counterpart of `write_string`.
+/// Invalid UTF-8 reports `IoError.InvalidUtf8`.
+public let read_string[W: Reader](r: W): Result[String];
+
+/// Write the UTF-8 bytes of `s` to `w`.
+public let write_string[W: Writer](w: W, s: String): Result[Void];
+
+/// Write the UTF-8 bytes of `s` to `w`, followed by a newline.
+public let write_line[W: Writer](w: W, s: String): Result[Void];
 ```
 
 ## Traits
@@ -56,6 +67,17 @@ public trait Seeker {
 /// Buffered reader that wraps any `Reader`, serving reads from an internal buffer.
 public type mutable BufReader[R: Reader];
 
+/// One-shot cursor over the lines of a `BufReader`. A stream's progression
+/// lives in the source, so this is a cursor and not an `Iterable` view
+/// (std-api-design「Cursors Are Consuming」; `String.lines` is a walk, this
+/// is a stream). Line endings are stripped like `String.lines`.
+public type mutable BufLinesIterator[R: Reader];
+
+/// One-shot cursor over the pieces between `delim` occurrences on a
+/// `BufReader`（`split` 的行走者；流的推进住在源里，「Cursors Are
+/// Consuming」法则同 `BufLinesIterator`）。产物是字节拷贝片。
+public type mutable BufSplitIterator[R: Reader];
+
 /// Buffered writer that wraps any `Writer`, flushing its internal buffer when full.
 public type mutable BufWriter[W: Writer];
 
@@ -66,12 +88,26 @@ public type mutable BufWriter[W: Writer];
 /// 统一析构）。空缓冲持 immortal 空块，零分配。
 public type mutable ByteBuffer;
 
-/// IO failure: `InvalidUtf8` for bad UTF-8, `WriteZero` for an empty write, or `Other` with a detail message.
+/// A `Writer` that accepts and drops every byte (Go `io.Discard`).
+public type sendable Discard;
+
+/// IO failure: `InvalidUtf8` for bad UTF-8, `WriteZero` for an empty write,
+/// `UnexpectedEof` for a stream ending mid-read, or `Other` with a detail message.
 public type sendable IoError {
     InvalidUtf8(),
     WriteZero(),
+    UnexpectedEof(),
     Other(detail: String),
 };
+
+/// A `Reader` that yields at most `limit` bytes from the wrapped reader, then reports EOF.
+public type mutable LimitReader[R: Reader];
+
+/// A `Writer` that forwards at most `limit` bytes to the wrapped writer.
+public type mutable LimitWriter[W: Writer];
+
+/// A `Reader` over the `[offset, offset + len)` section of a seekable reader.
+public type mutable SectionReader[S: Reader and Seeker];
 
 /// The reference point and offset for a seek: from the start, the current position, or the end, where `Current` and `End` offsets may be negative.
 public type sendable SeekOrigin {
@@ -105,6 +141,9 @@ public type unsafe sendable mutable Stdout;
 /// on the same stream (an internal write lock, shared with the `eprint` family
 /// and `panic`, is held across the call).
 public type unsafe sendable mutable Stderr;
+
+/// A `Reader` that tees every byte read into a `Writer` sink.
+public type mutable TeeReader[R: Reader, W: Writer];
 ```
 
 ## Given Implementations
@@ -123,9 +162,23 @@ given[R: Reader] BufReader[R] {
     /// `[]UInt8` 窗口借出，帧在下一次读取前有效；过期读到陈旧字节（逻辑错误，
     /// 非 UB——帧钉块不悬垂）。不填充、不消费。
     public read_frame(self): []UInt8;
+    /// 借出未来 `n` 字节的零拷贝窗（Go `bufio.Reader.Peek`）：不消费，帧在
+    /// 下一次读取前有效（同 `read_frame` 的静默过期契约）。窗不足 `n` 只在
+    /// 输入尽头发生（`count()` 报实得）；`n` 为负或超过缓冲容量 panic
+    /// （容量即前瞻上限，`with_capacity` 自定）。
+    public peek(self, n: Int): Result[[]UInt8];
+    /// 步回一字节（Go `bufio.Reader.UnreadByte`）：仅当上一动消费过至少
+    /// 一字节（`read_byte`/`read_rune`/bulk 读均授予），**一步回即失效**。
+    /// bulk 读、`seek`、缓冲压实、再次回退都会清掉信用。
+    public unread_byte(self): Result[Void];
+    /// 步回上一个 `read_rune` 的整条 UTF-8 序列（Go `bufio.Reader.UnreadRune`）：
+    /// 仅当上一动**就是** `read_rune`，一步回即失效。
+    public unread_rune(self): Result[Void];
     /// Read one byte through the buffer, returning `None` at end of input.
+    /// Grants one `unread_byte` credit.
     public read_byte(self): Result[Option[UInt8]];
     /// Read one UTF-8 rune through the buffer, returning `None` at end of input and failing on invalid UTF-8.
+    /// Grants one `unread_rune` (and `unread_byte`) credit.
     public read_rune(self): Result[Option[Rune]];
     /// Read bytes through `delim` into `into[span]` and return the count copied, delimiter included.
     /// `span` bounds where the delimiter is looked for and where bytes land,
@@ -133,9 +186,32 @@ given[R: Reader] BufReader[R] {
     public read_until(self, delim: UInt8, into: []mutable UInt8 =): Result[Int];
     /// Read one line through its newline as a `String`, returning `None` at end of input and failing on invalid UTF-8.
     public read_line(self): Result[Option[String]];
+    /// A one-shot cursor over the lines of this reader: one `Ok(line)` per
+    /// line (ending stripped, like `String.lines`), `None` at end of input,
+    /// and a read failure surfaces once as `Error` after which the cursor is
+    /// spent. Walk it with `while it.next() is .Some(...)` — a stream cannot
+    /// hand out a fresh cursor, so there is no `lazy()`.
+    public lines(self): BufLinesIterator[R];
     /// Skip the next `n` bytes, returning the count actually skipped when input ends early.
     /// Panics when `n` is negative.
     public skip(self, n: Int): Result[Int];
+    /// Discard bytes through `delim`, returning the count discarded (delimiter
+    /// included). At end of input without `delim`, the tail is still discarded
+    /// and its count returned -- the discard never fails on a missing mark.
+    /// `read_until` 的吞掉形：快进过标头/分隔。
+    public skip_until(self, delim: UInt8): Result[Int];
+    /// Read to end and decode UTF-8 in one pass (the free `read_string`'s
+    /// optimized form on a `BufReader`): the buffered bytes flow straight into
+    /// the accumulator, no intermediate chunk hop. Invalid UTF-8 reports
+    /// `IoError.InvalidUtf8`.
+    public read_string(self): Result[String];
+    /// A one-shot cursor over the pieces between `delim` occurrences (the raw
+    /// generalization of `lines()`): byte copies, delimiter removed, no
+    /// phantom empty tail (`"a,"` yields one piece, like `lines()`' no-extra-
+    /// line rule -- differs from Python's `split`). Walk it with
+    /// `while it.next() is .Some(...)`; a stream cannot hand out a fresh
+    /// cursor, so there is no `lazy()`.
+    public split(self, delim: UInt8): BufSplitIterator[R];
 };
 
 /// Implements `Reader` through the internal buffer.
@@ -148,6 +224,24 @@ given[R: Reader] BufReader[R]: Reader {
 given[R: Reader and Seeker] BufReader[R]: Seeker {
     /// Move the inner reader to `pos`, discarding buffered bytes after compensating `Current` for the unread ones.
     public seek(self, pos: SeekOrigin): Result[Int];
+};
+
+/// `Iterator[Result[String]]` for `BufLinesIterator`: one item per line.
+given[R: Reader] BufLinesIterator[R]: Iterator[Result[String]] {
+    /// Return the next line with its ending stripped, or `None` at end of
+    /// input. A read failure surfaces once as `Some(Error(...))`; after it
+    /// (or at EOF) the cursor is spent.
+    public next(self): Option[Result[String]];
+};
+
+/// `Iterator[Result[List[UInt8]]]` for `BufSplitIterator`: one byte-copy
+/// piece per delimiter-terminated span.
+given[R: Reader] BufSplitIterator[R]: Iterator[Result[List[UInt8]]] {
+    /// Return the next piece (delimiter removed), or `None` at end of input.
+    /// A read failure surfaces once as `Some(Error(...))`; after it (or at
+    /// EOF) the cursor is spent. The un-delimited remainder comes out as the
+    /// final piece; a trailing delimiter does NOT open an empty phantom piece.
+    public next(self): Option[Result[List[UInt8]]];
 };
 
 /// Creates `BufWriter` values and provides byte, string, line, and rune writes.
@@ -269,12 +363,81 @@ given ByteBuffer: Seeker {
     public seek(self, pos: SeekOrigin): Result[Int];
 };
 
+/// Creates `Discard` values.
+given Discard {
+    /// A fresh null sink.
+    public new(): Discard;
+};
+
+/// Implements `Writer` as a counting no-op.
+given Discard: Writer {
+    /// Accept `from` and report it all written.
+    public write(self, from: []UInt8 =): Result[Int];
+    /// Nothing buffered, nothing to flush.
+    public flush(self): Result[Void];
+};
+
 /// Implements `Error`, giving each case a human-readable message.
 given IoError: Error {
     /// Return the human-readable description of this failure.
     public message(self): String;
     /// A plain failure wraps nothing.
     public source(self): Option[Error];
+};
+
+/// Creates `LimitReader` values and reads through the limit.
+given[R: Reader] LimitReader[R] {
+    /// Wrap `r` in a reader that yields at most `limit` bytes, panicking when
+    /// `limit` is negative.
+    public new(limit: Int, r: R): LimitReader[R];
+};
+
+/// Implements `Reader` within the byte budget.
+given[R: Reader] LimitReader[R]: Reader {
+    /// Read up to `min(remaining, into.count())` bytes; `Ok(0)` once the
+    /// limit is reached. The wrapped reader's own EOF surfaces unchanged.
+    public read(self, into: []mutable UInt8 =): Result[Int];
+};
+
+/// Creates `LimitWriter` values and writes through the limit.
+given[W: Writer] LimitWriter[W] {
+    /// Wrap `w` in a writer that accepts at most `limit` bytes, panicking
+    /// when `limit` is negative.
+    public new(limit: Int, w: W): LimitWriter[W];
+};
+
+/// Implements `Writer` within the byte budget.
+given[W: Writer] LimitWriter[W]: Writer {
+    /// Write up to `min(remaining, from.count())` bytes; `Ok(0)` once the
+    /// limit is reached (so `write_all` turns the overrun into a `WriteZero`
+    /// error instead of silently dropping the tail).
+    public write(self, from: []UInt8 =): Result[Int];
+    /// Flush the wrapped writer (a flush is not part of the byte budget).
+    public flush(self): Result[Void];
+};
+
+/// Creates `SectionReader` values and reads within the section.
+given[S: Reader and Seeker] SectionReader[S] {
+    /// Wrap the section `[offset, offset + len)` of `s`, panicking when
+    /// `offset` or `len` is negative. Moves `s`'s cursor to `offset`; a seek
+    /// failure panics at construction (the caller just handed us `s`).
+    public new(offset: Int, len: Int, s: S): SectionReader[S];
+};
+
+/// Implements `Reader` within the section's byte range.
+given[S: Reader and Seeker] SectionReader[S]: Reader {
+    /// Read from the section; `Ok(0)` at or past the section's end. The
+    /// inner reader's own EOF surfaces unchanged.
+    public read(self, into: []mutable UInt8 =): Result[Int];
+};
+
+/// Implements `Seeker` with section-local positions (`0` = `offset`).
+given[S: Reader and Seeker] SectionReader[S]: Seeker {
+    /// Move the section-local cursor. Positions at or past the section's end
+    /// are allowed and read as `Ok(0)`; the inner reader is only moved for
+    /// in-section positions (`read` never touches it past the end). Before
+    /// the section start is an error.
+    public seek(self, pos: SeekOrigin): Result[Int];
 };
 
 /// Exposes the underlying file descriptor and terminal detection for the stream.
@@ -333,6 +496,20 @@ given Stderr: Writer {
     public flush(self): Result[Void];
 };
 
+/// Creates `TeeReader` values and reads through the tee.
+given[R: Reader, W: Writer] TeeReader[R, W] {
+    /// Read from `r`, mirroring every byte read into `w`.
+    public new(r: R, w: W): TeeReader[R, W];
+};
+
+/// Implements `Reader`, mirroring each read into the sink.
+given[R: Reader, W: Writer] TeeReader[R, W]: Reader {
+    /// Read from the inner reader, then mirror the bytes read into the sink.
+    /// A sink write failure surfaces here (the bytes have already left
+    /// `inner`, so retrying the read sees the stream past them).
+    public read(self, into: []mutable UInt8 =): Result[Int];
+};
+
 /// Adds whole-stream reads to every `Reader`.
 given Reader {
     /// Read all bytes from self until EOF. Returns all bytes as a list.
@@ -340,9 +517,20 @@ given Reader {
     /// Copy all bytes from self into `into`（`into:` 方向标签同 `read`）。
     /// Returns total bytes copied.
     public copy_all[W: Writer](self, into: W =): Result[Int];
+    /// Fill `into` completely, looping on short reads (Go `io.ReadFull`).
+    /// `Error(UnexpectedEof)` when the stream ends before `into` is full;
+    /// an empty `into` succeeds without reading.
+    public read_exact(self, into: []mutable UInt8 =): Result[Void];
+    /// Copy at most `n` bytes from self into `into` (Go `io.CopyN`), returning
+    /// the count copied. A short copy at end of input is `Ok(actual)`, not an
+    /// error -- exact-length transfers go through `read_exact`. `n` is the
+    /// byte budget (强制位).
+    public copy_n[W: Writer](self, n: Int, into: W =): Result[Int];
 };
 
-/// Adds whole-buffer writes to every `Writer`.
+/// Adds whole-buffer writes to every `Writer`. 工具块 = trait 界派发面：
+/// 泛型界接收者（`copy_all` 的 `into.write_all`、`TeeReader` 的
+/// `sink.write_all`）都经这里取到方法。
 given Writer {
     /// Write all bytes in `from[span]` to self, looping on short writes. `span`
     /// defaults to the whole buffer, like `Writer.write`.

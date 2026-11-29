@@ -1,0 +1,56 @@
+// EXPECT: sibling_ok
+// 固有×工具同名撞名钉（固有×工具=固有优先）：固有 put_string 盖住工具块
+// 同名方法，且工具块体内兄弟调用照常解析。
+
+public trait Sink2 {
+    put(self, from: []UInt8 =): Result[Int];
+};
+
+given Sink2 {
+    public put_all(self, from: []UInt8 =): Result[Void] = {
+        let end = from.count();
+        let mutable start = 0;
+        while start < end then {
+            when self.put(from = from[start..<end]) in {
+                .Ok(n) then {
+                    if n == 0 then {
+                        return .Error("write zero");
+                    };
+                    start += n;
+                },
+                .Error(e) then {
+                    return .Error(e);
+                },
+            };
+        };
+        return .Ok({});
+    };
+
+    public put_string(self, s: String): Result[Void] = {
+        self.put_all(from = s.as_bytes()) or return;
+        return self.put_all(from = "\n".as_bytes());
+    };
+};
+
+type Mem(buf: List[UInt8]);
+
+given Mem: Sink2 {
+    public put(self, from: []UInt8 =): Result[Int] = {
+        self.buf.push_slice(from);
+        return .Ok(from.count());
+    };
+};
+
+// 固有同名方法（BufWriter.write_string 的地形）。
+given Mem {
+    public put_string(self, s: String): Result[Void] = {
+        return self.put_all(from = s.as_bytes());
+    };
+};
+
+let main(): Void = {
+    let m = Mem(List[UInt8].new());
+    m.put_string("hi").unwrap();
+    assert(m.buf.count() == 2, "inherent wins");
+    println("sibling_ok");
+};

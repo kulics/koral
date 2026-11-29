@@ -1,0 +1,125 @@
+// EXPECT: copy_n_ok
+// EXPECT: skip_until_ok
+// EXPECT: split_ok
+// EXPECT: read_string_buf_ok
+// io 完成件/文本层补角：copy_n（Go CopyN，短拷 Ok(实际值)）+
+// skip_until（read_until 的吞掉形）+ split（lines() 的字节推广，
+// 无幻影尾段）+ BufReader.read_string（固有优化形）。
+
+using "std/io" { ... };
+
+type mutable TestSink(buf: List[UInt8]);
+
+given TestSink: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        self.buf.push_slice(from);
+        return Result[Int].Ok(from.count());
+    };
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+let wstr(p: List[UInt8]): String = p.borrow_slice((sl) => String.from_bytes(sl).unwrap());
+
+let piece_str(p: List[UInt8]): String = wstr(p);
+
+let test_copy_n(): Void = {
+    let src = ByteBuffer.from_string("abcdef");
+    let sink = TestSink(List[UInt8].new());
+    let n = src.copy_n(3, into = sink).unwrap();
+    assert(n == 3, "copy_n exact");
+    assert(wstr(sink.buf) == "abc", "copied content");
+    // 短拷：预算超过余量 = Ok(实际值)。
+    let n2 = src.copy_n(10, into = sink).unwrap();
+    assert(n2 == 3, "short copy reports actual");
+    assert(wstr(sink.buf) == "abcdef", "rest landed");
+    // n = 0 空预算。
+    let n3 = src.copy_n(0, into = sink).unwrap();
+    assert(n3 == 0, "zero budget");
+    // 空写井只计数。
+    let src2 = ByteBuffer.from_string("12345");
+    let n4 = src2.copy_n(2, into = Discard.new()).unwrap();
+    assert(n4 == 2, "discard counts");
+    assert(wstr(src2.read_all().unwrap()) == "345", "source advanced by 2");
+    println("copy_n_ok");
+};
+
+let test_skip_until(): Void = {
+    let src = ByteBuffer.from_string("abcXdefX");
+    let r = BufReader[ByteBuffer].new(src);
+    let n = r.skip_until(88).unwrap(); // to 'X'
+    assert(n == 4, "skip through first mark (incl delim)");
+    let rest = r.read_string().unwrap();
+    assert(rest == "defX", "rest after mark");
+    // 无标记：吞到尽头，回吞掉数。
+    let src2 = ByteBuffer.from_string("zzz");
+    let r2 = BufReader[ByteBuffer].new(src2);
+    let n2 = r2.skip_until(90).unwrap(); // to 'Z' (absent)
+    assert(n2 == 3, "skip to EOF without mark");
+    let n3 = r2.skip_until(90).unwrap();
+    assert(n3 == 0, "nothing left");
+    println("skip_until_ok");
+};
+
+let test_split(): Void = {
+    let src = ByteBuffer.from_string("a,b,,c,");
+    let r = BufReader[ByteBuffer].new(src);
+    let mutable parts = List[String].new();
+    let it = r.split(44); // ','
+    while it.next() is .Some(item) then {
+        parts.push(piece_str(item.unwrap()));
+    };
+    // 幻影尾段抑制（同 lines() 规则）："a,b,,c," → a | b | "" | c
+    assert(parts.join_to_string("|") == "a|b||c", "pieces, no phantom tail");
+
+    // 未终结余段照出。
+    let src2 = ByteBuffer.from_string("x,y");
+    let r2 = BufReader[ByteBuffer].new(src2);
+    let mutable parts2 = List[String].new();
+    let it2 = r2.split(44); // ','
+    while it2.next() is .Some(item) then {
+        parts2.push(piece_str(item.unwrap()));
+    };
+    assert(parts2.join_to_string("|") == "x|y", "unterminated remainder is its own piece");
+
+    // 无分隔符：整段一块。
+    let src3 = ByteBuffer.from_string("solo");
+    let r3 = BufReader[ByteBuffer].new(src3);
+    let it3 = r3.split(44); // ','
+    assert(piece_str(it3.next().unwrap().unwrap()) == "solo", "whole stream one piece");
+    when it3.next() in {
+        .Some(_) then assert(false, "cursor spent"),
+        .None() then {},
+    };
+    println("split_ok");
+};
+
+let test_read_string(): Void = {
+    let src = ByteBuffer.from_string("hello world");
+    let r = BufReader[ByteBuffer].with_capacity(4, src);
+    assert(r.read_string().unwrap() == "hello world", "multi-fill decode");
+    // 空输入。
+    let r2 = BufReader[ByteBuffer].new(ByteBuffer.new());
+    assert(r2.read_string().unwrap() == "", "empty input");
+    // 非法 UTF-8 → IoError.InvalidUtf8。
+    let bad = ByteBuffer.new();
+    let mutable one = make_bytes(1);
+    one[0] = UInt8(255);
+    let _ = bad.write(from = one).unwrap();
+    let _ = bad.seek(SeekOrigin.Start(0)).unwrap();
+    let r3 = BufReader[ByteBuffer].new(bad);
+    when r3.read_string() in {
+        .Ok(_) then assert(false, "invalid UTF-8 must error"),
+        .Error(e) then {
+            assert(e.message() == "invalid UTF-8 sequence", "InvalidUtf8 message");
+        },
+    };
+    println("read_string_buf_ok");
+};
+
+let main(): Void = {
+    test_copy_n();
+    test_skip_until();
+    test_split();
+    test_read_string();
+};

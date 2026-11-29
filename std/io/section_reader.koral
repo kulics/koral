@@ -1,0 +1,79 @@
+using "std" { ... };
+// ============================================================================
+// std.io - SectionReader Type
+// ============================================================================
+// A Reader over the [offset, offset + len) section of a seekable reader
+// (Go `io.SectionReader`):tar/zip 式"只读这一段"的区间视图。
+// 构造即把内层游标移到 offset——区间读取期间内层游标归本区间所有；
+// 直接 seek 内层即移动本区间的窗基，契约注明。
+// ============================================================================
+
+/// A `Reader` over the `[offset, offset + len)` section of a seekable reader.
+public type mutable SectionReader[S: Reader and Seeker](
+    inner: S,
+    base: Int,
+    len: Int,
+    mutable pos: Int,
+);
+
+/// Creates `SectionReader` values and reads within the section.
+given[S: Reader and Seeker] SectionReader[S] {
+
+    /// Wrap the section `[offset, offset + len)` of `s`, panicking when
+    /// `offset` or `len` is negative. Moves `s`'s cursor to `offset`; a seek
+    /// failure panics at construction (the caller just handed us `s`).
+    public new(offset: Int, len: Int, s: S): SectionReader[S] = {
+        if offset < 0 or len < 0 then {
+            panic("SectionReader new negative bounds");
+        };
+        when s.seek(SeekOrigin.Start(offset)) in {
+            .Ok(_) then {},
+            .Error(e) then {
+                panic("SectionReader new seek failed: \(e.message())");
+            },
+        };
+        return SectionReader[S](s, offset, len, 0);
+    };
+};
+
+/// Implements `Reader` within the section's byte range.
+given[S: Reader and Seeker] SectionReader[S]: Reader {
+
+    /// Read from the section; `Ok(0)` at or past the section's end. The
+    /// inner reader's own EOF surfaces unchanged.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.pos >= self.len then {
+            return .Ok(0);
+        };
+        let want = min(self.len - self.pos, into.count());
+        let n = self.inner.read(into = into[0..<want]) or return;
+        self.pos += n;
+        return .Ok(n);
+    };
+};
+
+/// Implements `Seeker` with section-local positions (`0` = `offset`).
+given[S: Reader and Seeker] SectionReader[S]: Seeker {
+
+    /// Move the section-local cursor. Positions at or past the section's end
+    /// are allowed and read as `Ok(0)`; the inner reader is only moved for
+    /// in-section positions (`read` never touches it past the end). Before
+    /// the section start is an error.
+    public seek(self, pos: SeekOrigin): Result[Int] = {
+        let target = when pos in {
+            .Start(off) then off,
+            .Current(off) then self.pos + off,
+            .End(off) then self.len + off,
+        };
+        if target < 0 then {
+            return Result[Int].Error(
+                IoError.Other("SectionReader seek before section start"),
+            );
+        };
+        if target < self.len then {
+            self.inner.seek(SeekOrigin.Start(self.base + target)) or return;
+        };
+        self.pos = target;
+        return .Ok(target);
+    };
+};

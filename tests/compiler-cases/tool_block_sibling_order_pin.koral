@@ -1,0 +1,58 @@
+// EXPECT: sibling_ok
+// 工具块兄弟调用 × 处理序钉：conformance 先于工具块声明（E 序）时，
+// 物化期按具体接收者重查工具体，兄弟扩展曾解析不到（koralc 报 "Member
+// not found in type 'X'"）且种子 mono 崩 "missing checkedBody"。
+// 修复：koralc 查找链补工具声明回退（trait_tool_blocks 签名 pass 即登记，
+// 处理序无关）；种子 mono 陈旧快照恢复改按方法声明 DefId 全表扫描。
+
+public trait Sink2 {
+    put(self, from: []UInt8 =): Result[Int];
+};
+
+// conformer 先登记（io.koral 的 import 序地形：byte_buffer 的 conformance
+// 在 utils 的工具块之前）。
+type Mem(buf: List[UInt8]);
+
+given Mem: Sink2 {
+    put(self, from: []UInt8 =): Result[Int] = {
+        self.buf.push_slice(from);
+        return .Ok(from.count());
+    };
+};
+
+given Sink2 {
+    put_all(self, from: []UInt8 =): Result[Void] = {
+        let end = from.count();
+        let mutable start = 0;
+        while start < end then {
+            when self.put(from = from[start..<end]) in {
+                .Ok(n) then {
+                    if n == 0 then {
+                        return .Error("write zero");
+                    };
+                    start += n;
+                },
+                .Error(e) then {
+                    return .Error(e);
+                },
+            };
+        };
+        return .Ok({});
+    };
+
+    put_string(self, s: String): Result[Void] = {
+        self.put_all(from = s.as_bytes()) or return;
+        return self.put_all(from = "\n".as_bytes());
+    };
+};
+
+let main(): Void = {
+    let m = Mem(List[UInt8].new());
+    m.put_string("hi").unwrap();
+    assert(m.buf.count() == 3, "hi\\n landed");
+    let m2 = Mem(List[UInt8].new());
+    m2.put_all(from = "x".as_bytes()).unwrap();
+    m2.put_string("y").unwrap();
+    assert(m2.buf.count() == 3, "x + y\\n landed");
+    println("sibling_ok");
+};

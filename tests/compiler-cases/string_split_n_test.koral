@@ -1,0 +1,47 @@
+// EXPECT: split_n_ok
+// EXPECT: split_n_edges_ok
+// split_n（Go SplitN 语义）：n = 段数上限，末段为未切剩余。
+
+let collect(s: String, sep: String, n: Int): List[String] = {
+    let parts = List[String].new();
+    for p in s.split_n(sep, n) then {
+        parts.push(p);
+    };
+    return parts;
+};
+
+let test_split_n(): Void = {
+    assert(collect("a=b=c", "=", 2).join_to_string("|") == "a|b=c", "2 parts, remainder");
+    assert(collect("a=b=c", "=", 1).join_to_string("|") == "a=b=c", "1 part = whole");
+    assert(collect("a=b=c", "=", 3).join_to_string("|") == "a|b|c", "3 exact parts");
+    assert(collect("a=b=c", "=", 9).join_to_string("|") == "a|b|c", "n past parts");
+    assert(collect("a,b,c", ",", 2).join_to_string("|") == "a|b,c", "comma 2 parts");
+    println("split_n_ok");
+};
+
+let test_split_n_edges(): Void = {
+    assert(collect("abc", "=", 2).join_to_string("|") == "abc", "no separator");
+    assert(collect("abc", "", 2).join_to_string("|") == "abc", "empty sep yields whole once");
+    assert(collect("a=", "=", 2).join_to_string("|") == "a|", "trailing empty part");
+    assert(collect("", "=", 3).join_to_string("|") == "", "empty source = one empty part");
+    assert(collect("", "=", 1).join_to_string("|") == "", "empty source, n = 1");
+    // The view is re-iterable: a second walk yields the same parts.
+    let v = "a=b".split_n("=", 5);
+    let first = List[String].new();
+    for p in v then {
+        first.push(p);
+    };
+    let second = List[String].new();
+    for p in v then {
+        second.push(p);
+    };
+    assert(first.join_to_string("|") == second.join_to_string("|"), "view re-iterable");
+    // Pipelines work off the same view.
+    assert("a=b=c".split_n("=", 2).lazy().count() == 2, "lazy pipeline over split_n");
+    println("split_n_edges_ok");
+};
+
+let main(): Void = {
+    test_split_n();
+    test_split_n_edges();
+};

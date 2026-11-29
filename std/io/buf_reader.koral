@@ -13,7 +13,40 @@ public type mutable BufReader[R: Reader](
     private cap: Int,
     private mutable start: Int,
     private mutable end: Int,
+    // 回退信用（unread 族，一步回即失效）：credit 为真时 `unread_byte` 可
+    // 步回一字节；`last_rune_len` 非零时上一动是 `read_rune`、`unread_rune`
+    // 可步回整条序列。bulk 读、seek、缓冲压实都会清零。
+    private mutable unread_byte_credit: Bool,
+    private mutable last_rune_len: Int,
 );
+
+/// One-shot cursor over the lines of a `BufReader`. A stream's progression
+/// lives in the source, so this is a cursor and not an `Iterable` view
+/// (std-api-design「Cursors Are Consuming」; `String.lines` is a walk, this
+/// is a stream). Line endings are stripped like `String.lines`.
+public type mutable BufLinesIterator[R: Reader](
+    source: BufReader[R],
+    mutable done: Bool,
+);
+
+/// One-shot cursor over the pieces between `delim` occurrences on a
+/// `BufReader`（`split` 的行走者；流的推进住在源里，「Cursors Are
+/// Consuming」法则同 `BufLinesIterator`）。产物是字节拷贝片。
+public type mutable BufSplitIterator[R: Reader](
+    source: BufReader[R],
+    delim: UInt8,
+    mutable done: Bool,
+    mutable tmp: []mutable UInt8,
+);
+
+/// Drop the line ending the way `String.lines` does: `\n`, or `\r\n`
+/// (a single `\r` before the `\n` goes too; any other `\r` is content).
+private let strip_eol(line: String): String = {
+    if line.ends_with("\n") then {
+        return line.trim_suffix("\n").trim_suffix("\r");
+    };
+    return line;
+};
 
 /// Creates `BufReader` values and provides byte, rune, delimiter, and line reads.
 given[R: Reader] BufReader[R] {
@@ -21,7 +54,7 @@ given[R: Reader] BufReader[R] {
     /// Wrap `r` in a reader with a 4096-byte buffer.
     public new(r: R): BufReader[R] = {
         let cap = 4096;
-        return BufReader[R](Option[R].Some(r), make_byte_list(cap), cap, 0, 0);
+        return BufReader[R](Option[R].Some(r), make_byte_list(cap), cap, 0, 0, false, 0);
     };
 
     /// Wrap `r` in a reader with a `cap`-byte buffer, panicking when `cap` is zero or negative.
@@ -32,7 +65,7 @@ given[R: Reader] BufReader[R] {
         if cap == 0 then {
             panic("BufReader.with_capacity: zero capacity");
         };
-        return BufReader[R](Option[R].Some(r), make_byte_list(cap), cap, 0, 0);
+        return BufReader[R](Option[R].Some(r), make_byte_list(cap), cap, 0, 0, false, 0);
     };
 
     /// 摘出宿主句柄的 retain 副本（Option 槽的取用缝；`into_inner` 转移后
@@ -58,6 +91,9 @@ given[R: Reader] BufReader[R] {
         if self.start < self.end then {
             return Result[Int].Ok(self.end - self.start);
         };
+        // 消费前缀在此脱手：回退信用失效。
+        self.unread_byte_credit = false;
+        self.last_rune_len = 0;
         self.start = 0;
         self.end = 0;
         return when self.buf.borrow_slice((s) => self.inner_ref().read(into = s)) in {
@@ -77,6 +113,39 @@ given[R: Reader] BufReader[R] {
         };
     };
 
+    /// Ensure at least `n` bytes are visible (`n <= cap`), compacting the
+    /// consumed prefix and refilling as needed. A compaction drops the
+    /// consumed prefix, so the unread credit dies with it.
+    private fill_at_least(self, n: Int): Result[Int] = {
+        while self.end - self.start < n then {
+            if self.start > 0 then {
+                self.unread_byte_credit = false;
+                self.last_rune_len = 0;
+                let dst_ptr = self.buf.borrow_mut_ptr();
+                let count = self.end - self.start;
+                unsafe { move_memory(dst_ptr, dst_ptr + self.start, UInt(count)) };
+                self.end = count;
+                self.start = 0;
+            };
+            if self.end >= self.cap then {
+                break;
+            };
+            let got = when self.buf.borrow_slice(
+                (s) => self.inner_ref().read(into = s[self.end..<self.cap]),
+            ) in {
+                .Ok(k) then k,
+                .Error(e) then {
+                    return Result[Int].Error(e);
+                },
+            };
+            if got == 0 then {
+                break;
+            };
+            self.end += got;
+        };
+        return Result[Int].Ok(self.end - self.start);
+    };
+
     /// 零拷贝帧（slice-design §BufReader 帧，Go 语义）：把缓冲区当前内容作为
     /// `[]UInt8` 窗口借出，帧在下一次读取前有效；过期读到陈旧字节（逻辑错误，
     /// 非 UB——帧钉块不悬垂）。不填充、不消费。
@@ -87,15 +156,67 @@ given[R: Reader] BufReader[R] {
         return MutSlice[UInt8](self.buf.block, self.start, self.end - self.start);
     };
 
+    /// 借出未来 `n` 字节的零拷贝窗（Go `bufio.Reader.Peek`）：不消费，帧在
+    /// 下一次读取前有效（同 `read_frame` 的静默过期契约）。窗不足 `n` 只在
+    /// 输入尽头发生（`count()` 报实得）；`n` 为负或超过缓冲容量 panic
+    /// （容量即前瞻上限，`with_capacity` 自定）。
+    public peek(self, n: Int): Result[[]UInt8] = {
+        if n < 0 then {
+            panic("BufReader.peek negative count");
+        };
+        if n > self.cap then {
+            panic("BufReader.peek larger than buffer capacity");
+        };
+        let avail = self.fill_at_least(n) or return;
+        let k = if n < avail then n else avail;
+        return Result[[]UInt8].Ok(
+            MutSlice[UInt8](self.buf.block, self.start, k),
+        );
+    };
+
+    /// 步回一字节（Go `bufio.Reader.UnreadByte`）：仅当上一动消费过至少
+    /// 一字节（`read_byte`/`read_rune`/bulk 读均授予），**一步回即失效**。
+    /// bulk 读、`seek`、缓冲压实、再次回退都会清掉信用。
+    public unread_byte(self): Result[Void] = {
+        if not self.unread_byte_credit then {
+            return Result[Void].Error(
+                IoError.Other("BufReader.unread_byte: no byte to unread"),
+            );
+        };
+        self.start -= 1;
+        self.unread_byte_credit = false;
+        self.last_rune_len = 0;
+        return Result[Void].Ok({});
+    };
+
+    /// 步回上一个 `read_rune` 的整条 UTF-8 序列（Go `bufio.Reader.UnreadRune`）：
+    /// 仅当上一动**就是** `read_rune`，一步回即失效。
+    public unread_rune(self): Result[Void] = {
+        if self.last_rune_len == 0 then {
+            return Result[Void].Error(
+                IoError.Other("BufReader.unread_rune: last read was not a read_rune"),
+            );
+        };
+        self.start -= self.last_rune_len;
+        self.unread_byte_credit = false;
+        self.last_rune_len = 0;
+        return Result[Void].Ok({});
+    };
+
     /// Read one byte through the buffer, returning `None` at end of input.
+    /// Grants one `unread_byte` credit.
     public read_byte(self): Result[Option[UInt8]] = {
         return when self.fill_buf() in {
             .Ok(n) then {
                 if n == 0 then {
+                    self.unread_byte_credit = false;
+                    self.last_rune_len = 0;
                     return Result[Option[UInt8]].Ok(Option[UInt8].None());
                 };
                 let b = self.buf[self.start];
                 self.start += 1;
+                self.unread_byte_credit = true;
+                self.last_rune_len = 0;
                 return Result[Option[UInt8]].Ok(Option[UInt8].Some(b));
             },
             .Error(e) then Result[Option[UInt8]].Error(e),
@@ -103,7 +224,36 @@ given[R: Reader] BufReader[R] {
     };
 
     /// Read one UTF-8 rune through the buffer, returning `None` at end of input and failing on invalid UTF-8.
+    /// Grants one `unread_rune` (and `unread_byte`) credit.
     public read_rune(self): Result[Option[Rune]] = {
+        let result = self.read_rune_inner();
+        when result in {
+            .Ok(opt) then {
+                when opt in {
+                    .Some(r) then {
+                        let cp = r.to_uint32();
+                        self.last_rune_len = if cp < 128 then 1
+                        else if cp < 2048 then 2
+                        else if cp < 65536 then 3
+                        else 4;
+                        self.unread_byte_credit = true;
+                    },
+                    .None() then {
+                        self.unread_byte_credit = false;
+                        self.last_rune_len = 0;
+                    },
+                };
+            },
+            .Error(_) then {
+                // A partial rune was consumed: the byte credit still stands.
+                self.unread_byte_credit = true;
+                self.last_rune_len = 0;
+            },
+        };
+        return result;
+    };
+
+    private read_rune_inner(self): Result[Option[Rune]] = {
         return when self.read_byte() in {
             .Error(e) then Result[Option[Rune]].Error(e),
             .Ok(first_opt) then {
@@ -195,6 +345,9 @@ given[R: Reader] BufReader[R] {
         delim: UInt8,
         into: []mutable UInt8 =,
     ): Result[Int] = {
+        // bulk 读一开工回退信用即失效（消费从这里继续）。
+        self.unread_byte_credit = false;
+        self.last_rune_len = 0;
         let base = 0;
         let mutable out_pos = base;
         let out_end = into.count();
@@ -255,6 +408,8 @@ given[R: Reader] BufReader[R] {
 
     /// Read one line through its newline as a `String`, returning `None` at end of input and failing on invalid UTF-8.
     public read_line(self): Result[Option[String]] = {
+        self.unread_byte_credit = false;
+        self.last_rune_len = 0;
         let acc: List[UInt8] = [];
         let tmp = make_bytes(4096);
         let mutable done = false;
@@ -284,9 +439,18 @@ given[R: Reader] BufReader[R] {
         };
     };
 
+    /// A one-shot cursor over the lines of this reader: one `Ok(line)` per
+    /// line (ending stripped, like `String.lines`), `None` at end of input,
+    /// and a read failure surfaces once as `Error` after which the cursor is
+    /// spent. Walk it with `while it.next() is .Some(...)` — a stream cannot
+    /// hand out a fresh cursor, so there is no `lazy()`.
+    public lines(self): BufLinesIterator[R] = BufLinesIterator[R](self, false);
+
     /// Skip the next `n` bytes, returning the count actually skipped when input ends early.
     /// Panics when `n` is negative.
     public skip(self, n: Int): Result[Int] = {
+        self.unread_byte_credit = false;
+        self.last_rune_len = 0;
         if n < 0 then {
             panic("BufReader.skip: negative count");
         };
@@ -308,6 +472,92 @@ given[R: Reader] BufReader[R] {
         };
         return Result[Int].Ok(n);
     };
+
+    /// Discard bytes through `delim`, returning the count discarded (delimiter
+    /// included). At end of input without `delim`, the tail is still discarded
+    /// and its count returned -- the discard never fails on a missing mark.
+    /// `read_until` 的吞掉形：快进过标头/分隔。
+    public skip_until(self, delim: UInt8): Result[Int] = {
+        self.unread_byte_credit = false;
+        self.last_rune_len = 0;
+        let mutable total = 0;
+        while true then {
+            when self.fill_buf() in {
+                .Ok(avail) then {
+                    if avail == 0 then {
+                        return Result[Int].Ok(total);
+                    };
+                    let src_ptr = self.buf.borrow_ptr();
+                    let mutable i = 0;
+                    let mutable found = false;
+                    while i < avail then {
+                        let b = unsafe { src_ptr[self.start + i] };
+                        if b == delim then {
+                            found = true;
+                            break;
+                        };
+                        i += 1;
+                    };
+                    let take = if found then i + 1 else avail;
+                    self.start += take;
+                    total += take;
+                    if found then {
+                        return Result[Int].Ok(total);
+                    };
+                },
+                .Error(e) then {
+                    return Result[Int].Error(e);
+                },
+            };
+        };
+        return Result[Int].Ok(total);
+    };
+
+    /// Read to end and decode UTF-8 in one pass (the free `read_string`'s
+    /// optimized form on a `BufReader`): the buffered bytes flow straight into
+    /// the accumulator, no intermediate chunk hop. Invalid UTF-8 reports
+    /// `IoError.InvalidUtf8`.
+    public read_string(self): Result[String] = {
+        self.unread_byte_credit = false;
+        self.last_rune_len = 0;
+        let acc: List[UInt8] = [];
+        while true then {
+            when self.fill_buf() in {
+                .Ok(avail) then {
+                    if avail == 0 then {
+                        break;
+                    };
+                    let window = MutSlice[UInt8](self.buf.block, self.start, avail);
+                    acc.push_slice(window);
+                    self.start += avail;
+                },
+                .Error(e) then {
+                    return Result[String].Error(e);
+                },
+            };
+        };
+        if acc.count() == 0 then {
+            return Result[String].Ok("");
+        };
+        return when unsafe {
+            String.from_utf8_ptr(acc.borrow_ptr(), acc.count())
+        } in {
+            .Ok(s) then Result[String].Ok(s),
+            .Error(_) then Result[String].Error(IoError.InvalidUtf8()),
+        };
+    };
+
+    /// A one-shot cursor over the pieces between `delim` occurrences (the raw
+    /// generalization of `lines()`): byte copies, delimiter removed, no
+    /// phantom empty tail (`"a,"` yields one piece, like `lines()`' no-extra-
+    /// line rule -- differs from Python's `split`). Walk it with
+    /// `while it.next() is .Some(...)`; a stream cannot hand out a fresh
+    /// cursor, so there is no `lazy()`.
+    public split(self, delim: UInt8): BufSplitIterator[R] = {
+        self.unread_byte_credit = false;
+        self.last_rune_len = 0;
+        return BufSplitIterator[R](self, delim, false, make_bytes(4096));
+    };
 };
 
 /// Implements `Reader` through the internal buffer.
@@ -315,6 +565,8 @@ given[R: Reader] BufReader[R]: Reader {
 
     /// Fill `into[span]` from buffered bytes, refilling from the inner reader as needed, and return the count read.
     public read(self, into: []mutable UInt8 =): Result[Int] = {
+        self.unread_byte_credit = false;
+        self.last_rune_len = 0;
         let base = 0;
         let mutable out_pos = base;
         let out_end = into.count();
@@ -353,6 +605,8 @@ given[R: Reader and Seeker] BufReader[R]: Seeker {
 
     /// Move the inner reader to `pos`, discarding buffered bytes after compensating `Current` for the unread ones.
     public seek(self, pos: SeekOrigin): Result[Int] = {
+        self.unread_byte_credit = false;
+        self.last_rune_len = 0;
         let unread = self.end - self.start;
         let adjusted = when pos in {
             .Start(offset) then SeekOrigin.Start(offset),
@@ -378,5 +632,82 @@ given[R: Reader and Seeker] BufReader[R]: Seeker {
                 return Result[Int].Error(e);
             },
         };
+    };
+};
+
+/// `Iterator[Result[String]]` for `BufLinesIterator`: one item per line.
+given[R: Reader] BufLinesIterator[R]: Iterator[Result[String]] {
+
+    /// Return the next line with its ending stripped, or `None` at end of
+    /// input. A read failure surfaces once as `Some(Error(...))`; after it
+    /// (or at EOF) the cursor is spent.
+    public next(self): Option[Result[String]] = {
+        if self.done then {
+            return Option[Result[String]].None();
+        };
+        when self.source.read_line() in {
+            .Ok(line) then {
+                when line in {
+                    .Some(s) then {
+                        return Option[Result[String]].Some(
+                            Result[String].Ok(strip_eol(s)),
+                        );
+                    },
+                    .None() then {
+                        self.done = true;
+                        return Option[Result[String]].None();
+                    },
+                };
+            },
+            .Error(e) then {
+                self.done = true;
+                return Option[Result[String]].Some(Result[String].Error(e));
+            },
+        };
+    };
+};
+
+/// `Iterator[Result[List[UInt8]]]` for `BufSplitIterator`: one byte-copy
+/// piece per delimiter-terminated span.
+given[R: Reader] BufSplitIterator[R]: Iterator[Result[List[UInt8]]] {
+
+    /// Return the next piece (delimiter removed), or `None` at end of input.
+    /// A read failure surfaces once as `Some(Error(...))`; after it (or at
+    /// EOF) the cursor is spent. The un-delimited remainder comes out as the
+    /// final piece; a trailing delimiter does NOT open an empty phantom piece.
+    public next(self): Option[Result[List[UInt8]]] = {
+        if self.done then {
+            return Option[Result[List[UInt8]]].None();
+        };
+        let piece = List[UInt8].new();
+        while true then {
+            when self.source.read_until(self.delim, into = self.tmp) in {
+                .Ok(n) then {
+                    if n == 0 then {
+                        self.done = true;
+                        if piece.count() == 0 then {
+                            return Option[Result[List[UInt8]]].None();
+                        };
+                        return Option[Result[List[UInt8]]].Some(
+                            Result[List[UInt8]].Ok(piece),
+                        );
+                    };
+                    if self.tmp[n - 1] == self.delim then {
+                        piece.push_slice(self.tmp[0..<n - 1]);
+                        return Option[Result[List[UInt8]]].Some(
+                            Result[List[UInt8]].Ok(piece),
+                        );
+                    };
+                    piece.push_slice(self.tmp[0..<n]);
+                },
+                .Error(e) then {
+                    self.done = true;
+                    return Option[Result[List[UInt8]]].Some(
+                        Result[List[UInt8]].Error(e),
+                    );
+                },
+            };
+        };
+        return Option[Result[List[UInt8]]].None();
     };
 };

@@ -1282,6 +1282,18 @@ extension TypeChecker {
     if current == incoming {
       return typeWithAndSendableSlots(current, incoming)
     }
+    // An unresolved generic on either side is a placeholder, not a concrete
+    // branch verdict: keep the concrete side and let outer unification bind
+    // the generic (same rule as `normalizeBranchExpression`). A lambda return
+    // type flowing into a method-level generic seeds this merge with the
+    // generic (`() -> U` against `Result[String]` arms) -- rigidly demanding
+    // agreement there refused every well-typed `when` under generic returns.
+    if context.containsGenericParameter(current) {
+      return incoming
+    }
+    if context.containsGenericParameter(incoming) {
+      return current
+    }
     if let mergedType = commonBranchSupertype(current, incoming) {
       return mergedType
     }
@@ -6553,6 +6565,27 @@ extension TypeChecker {
         }
       }
 
+    }
+
+    // Pass 1: infer non-lambda arguments first to seed the type-parameter
+    // bindings (the two-pass shape of the method-call path). A lambda needs
+    // those bindings substituted into its expected type BEFORE its body is
+    // checked -- checking it against the bare parameters refused literal
+    // patterns on a still-generic subject ("expected integer type, got T")
+    // and rigidly demanded a lambda return agree with an unbound `U`.
+    for (argExpr, param) in zip(arguments, template.parameters) {
+      if case .lambdaExpression = argExpr {
+        continue
+      }
+      let expectedType = try resolveTemplateTypeNode(param.type, inferredBindings: inferred)
+      var typedArg: TypedExpressionNode
+      if case .genericParameter = expectedType {
+        typedArg = try inferTypedExpression(argExpr)
+      } else {
+        typedArg = try inferTypedExpression(argExpr, expectedType: expectedType)
+      }
+      typedArg = try coerceLiteral(typedArg, to: expectedType, span: argExpr.span)
+      _ = unifyTypes(expectedType, typedArg.type, bindings: &inferred)
     }
 
     var typedArguments: [TypedExpressionNode] = []

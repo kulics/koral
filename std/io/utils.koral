@@ -2,9 +2,10 @@ using "std" { ... };
 // ============================================================================
 // std.io - Utility Functions
 // ============================================================================
-// Reader extensions: read_all
-// Writer extensions: write_all
-// Reader extensions: read_all, copy_all
+// Reader extensions (trait-completion tools): read_all, copy_all, read_exact
+// Writer extensions (trait-completion tools): write_all
+// Text layer over Reader/Writer (free functions): read_string, write_string,
+// write_line
 // ============================================================================
 
 // ============================================================================
@@ -55,13 +56,65 @@ given Reader {
         };
         return .Ok(total);
     };
+
+    /// Fill `into` completely, looping on short reads (Go `io.ReadFull`).
+    /// `Error(UnexpectedEof)` when the stream ends before `into` is full;
+    /// an empty `into` succeeds without reading.
+    public read_exact(self, into: []mutable UInt8 =): Result[Void] = {
+        let end = into.count();
+        let mutable start = 0;
+        while start < end then {
+            when self.read(into = into[start..<end]) in {
+                .Ok(n) then {
+                    if n == 0 then {
+                        return .Error(IoError.UnexpectedEof());
+                    };
+                    start += n;
+                },
+                .Error(e) then {
+                    return .Error(e);
+                },
+            };
+        };
+        return .Ok({});
+    };
+
+    /// Copy at most `n` bytes from self into `into` (Go `io.CopyN`), returning
+    /// the count copied. A short copy at end of input is `Ok(actual)`, not an
+    /// error -- exact-length transfers go through `read_exact`. `n` is the
+    /// byte budget (强制位).
+    public copy_n[W: Writer](self, n: Int, into: W =): Result[Int] = {
+        if n < 0 then {
+            panic("copy_n negative count");
+        };
+        let chunk = make_bytes(4096);
+        let mutable total = 0;
+        while total < n then {
+            let want = min(n - total, chunk.count());
+            when self.read(into = chunk[0..<want]) in {
+                .Ok(got) then {
+                    if got == 0 then {
+                        return .Ok(total);
+                    };
+                    let _ = into.write_all(from = chunk[0..<got]) or return;
+                    total += got;
+                },
+                .Error(e) then {
+                    return .Error(e);
+                },
+            };
+        };
+        return .Ok(total);
+    };
 };
 
 // ============================================================================
 // Writer extensions
 // ============================================================================
 
-/// Adds whole-buffer writes to every `Writer`.
+/// Adds whole-buffer writes to every `Writer`. 工具块 = trait 界派发面：
+/// 泛型界接收者（`copy_all` 的 `into.write_all`、`TeeReader` 的
+/// `sink.write_all`）都经这里取到方法。
 given Writer {
 
     /// Write all bytes in `from[span]` to self, looping on short writes. `span`
@@ -86,4 +139,35 @@ given Writer {
         };
         return .Ok({});
     };
+};
+
+// ============================================================================
+// Text layer over Reader/Writer (free functions, Go `fmt.Fprintln` 形)
+// ============================================================================
+// 工具块只放 trait 契约的完成件（read_all/write_all/read_exact/copy_all——
+// Rust `read_to_end`/`write_all` 默认方法同位）；文本编码层的便利是横切
+// 工具，不进 trait 的方法面。`BufWriter` 自带的 write_string/write_line/
+// write_rune 是同语义的优化覆盖（Go `bufio.Writer.WriteString` 先例）。
+// 读行不下放裸 Reader（行切分依赖缓冲——BufReader.read_line/lines() 位）。
+// fmt 式格式化通道（`format_to(w, …)`）留下轮。
+
+/// Read all bytes from `r` and decode them as UTF-8 (Rust
+/// `Read::read_string`): the text-layer counterpart of `write_string`.
+/// Invalid UTF-8 reports `IoError.InvalidUtf8`.
+public let read_string[W: Reader](r: W): Result[String] = {
+    let bytes = r.read_all() or return;
+    return when String.from_bytes(bytes.into_slice()) in {
+        .Ok(s) then Result[String].Ok(s),
+        .Error(_) then Result[String].Error(IoError.InvalidUtf8()),
+    };
+};
+
+/// Write the UTF-8 bytes of `s` to `w`.
+public let write_string[W: Writer](w: W, s: String): Result[Void] =
+    w.write_all(from = s.as_bytes());
+
+/// Write the UTF-8 bytes of `s` to `w`, followed by a newline.
+public let write_line[W: Writer](w: W, s: String): Result[Void] = {
+    w.write_all(from = s.as_bytes()) or return;
+    return w.write_all(from = "\n".as_bytes());
 };

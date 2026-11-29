@@ -1,0 +1,67 @@
+// EXPECT: slice_find_ok
+// EXPECT: mut_slice_find_ok
+// EXPECT: frozen_find_ok
+// find/find_last 镜像到 Slice/MutSlice/FrozenList（窗口相对下标；
+// 值找位置，`String.find` 同规则：越域 from 回 None 不 panic）。
+
+let expect_some_int(opt: Option[Int], v: Int, msg: String): Void = {
+    when opt in {
+        .Some(x) then assert(x == v, msg),
+        .None() then panic(msg),
+    };
+};
+
+let expect_none_int(opt: Option[Int], msg: String): Void = {
+    when opt in {
+        .Some(_) then panic(msg),
+        .None() then {},
+    };
+};
+
+let test_slice_find(): Void = {
+    // FrozenList.as_slice hands out the immutable zero-copy window.
+    let fr = [10, 20, 30, 20].to_frozen_list();
+    let sl = fr.as_slice();
+    expect_some_int(sl.find(20), 1, "slice find first");
+    expect_some_int(sl.find(20, from = 2), 3, "slice find from");
+    expect_some_int(sl.find_last(20), 3, "slice find_last");
+    expect_some_int(sl.find_last(10), 0, "slice find_last head");
+    expect_none_int(sl.find(99), "slice find absent");
+    expect_none_int(sl.find(10, from = -1), "slice find negative from");
+    expect_none_int(sl.find(10, from = 5), "slice find past-the-end from");
+    expect_none_int(sl.find(10, from = 4), "slice find from count");
+    println("slice_find_ok");
+};
+
+let test_mut_slice_find(): Void = {
+    let xs = [10, 20, 30, 20];
+    let mutable ms = xs.into_slice();
+    expect_some_int(ms.find(20), 1, "mut find");
+    expect_some_int(ms.find_last(20), 3, "mut find_last");
+    expect_none_int(ms.find(42), "mut find absent");
+    // Sub-window: indexes are window-relative.
+    let sub = ms[1..<4];
+    expect_some_int(sub.find(20), 0, "sub window-relative 0");
+    expect_some_int(sub.find(30), 1, "sub window-relative 1");
+    expect_some_int(sub.find_last(20), 2, "sub window-relative last");
+    expect_none_int(sub.find(10), "sub find outside window");
+    println("mut_slice_find_ok");
+};
+
+let test_frozen_find(): Void = {
+    let xs = [10, 20, 30, 20];
+    let fr = xs.to_frozen_list();
+    expect_some_int(fr.find(20), 1, "frozen find first");
+    expect_some_int(fr.find(20, from = 2), 3, "frozen find from");
+    expect_some_int(fr.find_last(20), 3, "frozen find_last");
+    expect_none_int(fr.find(99), "frozen find absent");
+    expect_none_int(fr.find(10, from = -1), "frozen find negative from");
+    expect_none_int(fr.find(10, from = 5), "frozen find past-the-end from");
+    println("frozen_find_ok");
+};
+
+let main(): Void = {
+    test_slice_find();
+    test_mut_slice_find();
+    test_frozen_find();
+};

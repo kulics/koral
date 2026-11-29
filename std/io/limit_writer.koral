@@ -1,0 +1,46 @@
+using "std" { ... };
+// ============================================================================
+// std.io - LimitWriter Type
+// ============================================================================
+// A Writer that accepts at most `limit` bytes into the wrapped writer, then
+// reports zero written:输出体量的硬预算（响应体/导出封顶）。
+// ============================================================================
+
+/// A `Writer` that forwards at most `limit` bytes to the wrapped writer.
+public type mutable LimitWriter[W: Writer](
+    inner: W,
+    mutable remaining: Int,
+);
+
+/// Creates `LimitWriter` values and writes through the limit.
+given[W: Writer] LimitWriter[W] {
+
+    /// Wrap `w` in a writer that accepts at most `limit` bytes, panicking
+    /// when `limit` is negative.
+    public new(limit: Int, w: W): LimitWriter[W] = {
+        if limit < 0 then {
+            panic("LimitWriter new negative limit");
+        };
+        return LimitWriter[W](w, limit);
+    };
+};
+
+/// Implements `Writer` within the byte budget.
+given[W: Writer] LimitWriter[W]: Writer {
+
+    /// Write up to `min(remaining, from.count())` bytes; `Ok(0)` once the
+    /// limit is reached (so `write_all` turns the overrun into a `WriteZero`
+    /// error instead of silently dropping the tail).
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if self.remaining <= 0 then {
+            return .Ok(0);
+        };
+        let want = min(self.remaining, from.count());
+        let n = self.inner.write(from = from[0..<want]) or return;
+        self.remaining -= n;
+        return .Ok(n);
+    };
+
+    /// Flush the wrapped writer (a flush is not part of the byte budget).
+    public flush(self): Result[Void] = self.inner.flush();
+};

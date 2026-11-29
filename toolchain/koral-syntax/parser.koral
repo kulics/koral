@@ -495,11 +495,22 @@ given CstParser {
             return Option[Int].Some(i + 1);
         };
         if self.tokens[i] is .LBracket() then {
-            // `[N]Type` -- fixed array: `[` int-literal `]` then the element.
             let len_i = self.sig_index_at(i + 1);
             if len_i >= self.tokens.count() then {
                 return Option[Int].None();
             };
+            // `[]T` / `[]mutable T` -- slice: EMPTY brackets then the element
+            // (grammar.bnf <slice-type>). Without this the type-list scan
+            // rejected `Result[[]UInt8]` and the postfix loop read it as a
+            // subscript instead of a generic application.
+            if self.tokens[len_i] is .RBracket() then {
+                let elem_i = self.sig_index_at(len_i + 1);
+                if elem_i < self.tokens.count() and self.tokens[elem_i] is .KwMut() then {
+                    return self.scan_type_shape_at(elem_i + 1);
+                };
+                return self.scan_type_shape_at(len_i + 1);
+            };
+            // `[N]Type` -- fixed array: `[` int-literal `]` then the element.
             if self.tokens[len_i] is not .IntLit(_) then {
                 return Option[Int].None();
             };

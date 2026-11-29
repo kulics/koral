@@ -1,0 +1,87 @@
+// EXPECT: lines_cursor_ok
+// EXPECT: lines_eol_ok
+// EXPECT: lines_error_ok
+// BufReader.lines() = 一次性 cursor（流的推进住在源里，「Cursors Are
+// Consuming」法则：不出 Iterable view、无 lazy()）；行尾剥法同 String.lines。
+
+using "std/io" { ... };
+
+let collect(r: BufReader[ByteBuffer]): List[String] = {
+    let out = List[String].new();
+    let it = r.lines();
+    while it.next() is .Some(item) then {
+        out.push(item.unwrap());
+    };
+    return out;
+};
+
+let test_lines_cursor(): Void = {
+    let src = ByteBuffer.from_string("one\ntwo\nthree");
+    let r = BufReader[ByteBuffer].new(src);
+    assert(collect(r).join_to_string("|") == "one|two|three", "lines walk");
+
+    // Trailing newline does not produce an extra empty line.
+    let src2 = ByteBuffer.from_string("a\nb\n");
+    let r2 = BufReader[ByteBuffer].new(src2);
+    assert(collect(r2).join_to_string("|") == "a|b", "no phantom tail line");
+
+    // The cursor is one-shot: a spent cursor keeps yielding None.
+    let src3 = ByteBuffer.from_string("x");
+    let r3 = BufReader[ByteBuffer].new(src3);
+    let it = r3.lines();
+    assert(it.next().is_some(), "first line");
+    when it.next() in {
+        .Some(_) then assert(false, "cursor must be spent at EOF"),
+        .None() then {},
+    };
+    when it.next() in {
+        .Some(_) then assert(false, "spent cursor stays spent"),
+        .None() then {},
+    };
+    println("lines_cursor_ok");
+};
+
+let test_lines_eol(): Void = {
+    // \r\n stripped whole; a lone \r is content (String.lines rule).
+    let src = ByteBuffer.from_string("a\r\nb\rc\n");
+    let r = BufReader[ByteBuffer].new(src);
+    assert(collect(r).join_to_string("|") == "a|b\rc", "eol stripping");
+    println("lines_eol_ok");
+};
+
+type mutable FailReader(marker: Int);
+
+given FailReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        return Result[Int].Error(IoError.Other("boom"));
+    };
+};
+
+let test_lines_error(): Void = {
+    let src = FailReader(0);
+    let r = BufReader[FailReader].new(src);
+    let it = r.lines();
+    when it.next() in {
+        .Some(item) then {
+            when item in {
+                .Ok(_) then assert(false, "failing stream must surface the error"),
+                .Error(e) then {
+                    assert(e.message() == "boom", "error passes through");
+                },
+            };
+        },
+        .None() then assert(false, "error, not EOF"),
+    };
+    // After the error the cursor is spent.
+    when it.next() in {
+        .Some(_) then assert(false, "cursor spent after error"),
+        .None() then {},
+    };
+    println("lines_error_ok");
+};
+
+let main(): Void = {
+    test_lines_cursor();
+    test_lines_eol();
+    test_lines_error();
+};

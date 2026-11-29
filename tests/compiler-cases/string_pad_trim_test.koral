@@ -1,0 +1,94 @@
+// EXPECT: pad_ok
+// EXPECT: trim_unicode_ok
+// EXPECT: trim_ascii_regression_ok
+// pad_start/pad_end（宽度域按字宽、fill 单符）+ Unicode trim 族
+// （trim_* = 尽力去除回 String，与 trim_ascii* 同族、字符集不同）。
+
+let expect_str(got: String, want: String, msg: String): Void = {
+    assert(got == want, msg);
+};
+
+let rune_string(r: Rune): String = {
+    let b = StringBuilder.new();
+    b.push_rune(r);
+    return b.to_string();
+};
+
+let test_pad(): Void = {
+    expect_str("ab".pad_start(5), "   ab", "pad_start default fill");
+    expect_str("ab".pad_end(5), "ab   ", "pad_end default fill");
+    expect_str("ab".pad_end(5, fill = '0'), "ab000", "pad_end custom fill");
+    expect_str("ab".pad_start(4, fill = '*'), "**ab", "pad_start custom fill");
+    // Already wide enough: unchanged.
+    expect_str("abcd".pad_start(2), "abcd", "pad_start no-op");
+    expect_str("abcd".pad_end(3), "abcd", "pad_end no-op");
+    expect_str("ab".pad_start(2), "ab", "pad_start exact width");
+    // Width counts runes, not bytes: "中x" is 2 runes / 4 bytes.
+    let b = StringBuilder.new();
+    b.push_rune(Rune.from_uint32(20013).unwrap());
+    b.push_string("x");
+    let wide = b.to_string();
+    assert(wide.count() == 4, "wide byte count");
+    let want = StringBuilder.new();
+    want.push_string("  ");
+    want.push_string(wide);
+    expect_str(wide.pad_start(4), want.to_string(), "pad width counts runes");
+    expect_str(wide.pad_end(2), wide, "pad_end exact-width no-op");
+    expect_str(wide.pad_end(1), wide, "pad_end below-width no-op");
+    println("pad_ok");
+};
+
+let test_trim_unicode(): Void = {
+    // NBSP (U+00A0) + em space (U+2003) around ASCII content and
+    // an ideographic space (U+3000) tail.
+    let nbsp = Rune.from_uint32(160).unwrap();
+    let ideo = Rune.from_uint32(12288).unwrap();
+    let em = Rune.from_uint32(8193).unwrap();
+    let b = StringBuilder.new();
+    b.push_rune(nbsp);
+    b.push_rune(em);
+    b.push_string(" x ");
+    b.push_rune(ideo);
+    let s = b.to_string();
+
+    let want_start = StringBuilder.new();
+    want_start.push_string("x ");
+    want_start.push_rune(ideo);
+    expect_str(s.trim_start(), want_start.to_string(), "trim_start");
+
+    let want_end = StringBuilder.new();
+    want_end.push_rune(nbsp);
+    want_end.push_rune(em);
+    want_end.push_string(" x");
+    expect_str(s.trim_end(), want_end.to_string(), "trim_end");
+    expect_str(s.trim(), "x", "trim both");
+
+    // ASCII whitespace still covered by the unicode family.
+    expect_str("  \t x\n ".trim(), "x", "trim ascii whitespace");
+    // Interior whitespace is kept.
+    expect_str(" a b ".trim(), "a b", "trim keeps interior");
+    // trim on whitespace-only input gives the empty string.
+    expect_str("   ".trim(), "", "trim all whitespace");
+    expect_str(rune_string(nbsp).trim(), "", "trim all unicode whitespace");
+    println("trim_unicode_ok");
+};
+
+let test_trim_ascii_regression(): Void = {
+    // trim_ascii* stays ASCII-only: NBSP is not ASCII whitespace.
+    let nbsp = Rune.from_uint32(160).unwrap();
+    let b = StringBuilder.new();
+    b.push_rune(nbsp);
+    b.push_string("x");
+    b.push_rune(nbsp);
+    let s = b.to_string();
+    expect_str(s.trim_ascii(), s, "trim_ascii keeps NBSP");
+    expect_str(s.trim(), "x", "trim removes NBSP");
+    expect_str("  x  ".trim_ascii(), "x", "trim_ascii unchanged");
+    println("trim_ascii_regression_ok");
+};
+
+let main(): Void = {
+    test_pad();
+    test_trim_unicode();
+    test_trim_ascii_regression();
+};

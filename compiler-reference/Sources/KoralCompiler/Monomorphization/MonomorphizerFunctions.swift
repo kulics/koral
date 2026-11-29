@@ -279,16 +279,28 @@ extension Monomorphizer {
         // which may have checkedBody == nil if the request was recorded before
         // the given block's body was checked in Pass 3. The registry always has
         // the final version with checkedBody set.
+        //
+        // The registry key is the DECLARATION's owner -- a tool block's methods
+        // are keyed by the trait, not by the receiver type -- so the recovery
+        // scans every bucket and matches the METHOD'S DECLARATION identity
+        // (rustc compares DefIds, never names). Keying the lookup by the
+        // receiver's owner missed the checked body whenever the two differed
+        // and mono then hit the "missing checkedBody" invariant below.
           let resolvedTemplate: GenericExtensionMethodTemplate
-        if template.checkedBody == nil,
-               let extensions = input.genericTemplates.extensionMethods[context.methodOwner(of: baseType)],
-           let latest = extensions.first(where: {
-               $0.method.name == template.method.name &&
-               $0.typeParams.count == template.typeParams.count &&
-               $0.selfTypeArgs == template.selfTypeArgs &&
-               $0.checkedBody != nil
-           }) {
-            resolvedTemplate = latest
+        if template.checkedBody == nil {
+            let latest = input.genericTemplates.extensionMethods.values
+                .flatMap { $0 }
+                .first(where: {
+                    $0.method.defId == template.method.defId &&
+                    $0.typeParams.count == template.typeParams.count &&
+                    $0.selfTypeArgs == template.selfTypeArgs &&
+                    $0.checkedBody != nil
+                })
+            if let latest {
+                resolvedTemplate = latest
+            } else {
+                resolvedTemplate = template
+            }
         } else {
             resolvedTemplate = template
         }

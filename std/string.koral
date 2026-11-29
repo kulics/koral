@@ -82,6 +82,15 @@ public type mutable StringSplitIterator(
     mutable index: Int,
 );
 
+/// Iterator over the parts of a string split at most `n` times.
+public type mutable StringSplitNIterator(
+    source: String,
+    sep: String,
+    n: Int,
+    mutable index: Int,
+    mutable produced: Int,
+);
+
 /// Iterator over the lines of a string, split at `\n`.
 public type mutable StringLinesIterator(source: String, mutable index: Int);
 
@@ -98,6 +107,9 @@ public type StringSplitAsciiWhitespaceView(source: String);
 
 /// Iterable view over the parts of a string separated by a fixed separator.
 public type StringSplitView(source: String, sep: String);
+
+/// Iterable view over the parts of a string split at most `n` times.
+public type StringSplitNView(source: String, sep: String, n: Int);
 
 /// Iterable view over the lines of a string, split at `\n`.
 public type StringLinesView(source: String);
@@ -122,6 +134,14 @@ given StringSplitView: Iterable[String, StringSplitIterator] {
     /// Build a fresh cursor over the parts; the view itself is untouched.
     public iterator(self): StringSplitIterator =
         StringSplitIterator(self.source, self.sep, 0);
+};
+
+/// `Iterable` for `StringSplitNView`: a fresh parts cursor per call.
+given StringSplitNView: Iterable[String, StringSplitNIterator] {
+
+    /// Build a fresh cursor over the parts; the view itself is untouched.
+    public iterator(self): StringSplitNIterator =
+        StringSplitNIterator(self.source, self.sep, self.n, 0, 0);
 };
 
 /// `Iterable` for `StringLinesView`: a fresh lines cursor per call.
@@ -891,6 +911,45 @@ given String {
 
     private is_utf8_continuation_byte(b: UInt8): Bool = (b & 192) == 128;
 
+    /// Decode the UTF-8 sequence starting at byte `i`: the rune and its byte
+    /// length. Strings hold validated UTF-8, so only continuation bytes are
+    /// sanity-checked; a malformed lead falls back to a 1-byte step so the
+    /// caller always makes progress.
+    private decode_rune_at(self, i: Int): Pair[Rune, Int] = unsafe {
+        let data = self.bytes.elements() + Int(self.off);
+        let b0 = data[i];
+        if b0 < 128 then {
+            return Pair(Rune(UInt32(b0)), 1);
+        };
+        if b0 >= 192 and b0 < 224 and i + 1 < Int(self.len)
+            and String.is_utf8_continuation_byte(data[i + 1])
+        then {
+            let cp = ((UInt32(b0) & 31) << 6) | (UInt32(data[i + 1]) & 63);
+            return Pair(Rune(cp), 2);
+        };
+        if b0 >= 224 and b0 < 240 and i + 2 < Int(self.len)
+            and String.is_utf8_continuation_byte(data[i + 1])
+            and String.is_utf8_continuation_byte(data[i + 2])
+        then {
+            let cp = ((UInt32(b0) & 15) << 12)
+                | ((UInt32(data[i + 1]) & 63) << 6)
+                | (UInt32(data[i + 2]) & 63);
+            return Pair(Rune(cp), 3);
+        };
+        if b0 >= 240 and i + 3 < Int(self.len)
+            and String.is_utf8_continuation_byte(data[i + 1])
+            and String.is_utf8_continuation_byte(data[i + 2])
+            and String.is_utf8_continuation_byte(data[i + 3])
+        then {
+            let cp = ((UInt32(b0) & 7) << 18)
+                | ((UInt32(data[i + 1]) & 63) << 12)
+                | ((UInt32(data[i + 2]) & 63) << 6)
+                | (UInt32(data[i + 3]) & 63);
+            return Pair(Rune(cp), 4);
+        };
+        return Pair(Rune.replacement_char(), 1);
+    };
+
     /// Whether `byte_index` falls on a rune boundary: 0, the byte length, or the
     /// start of a UTF-8 sequence; `false` when the index is past the end.
     public is_rune_boundary(self, byte_index: Int): Bool = unsafe {
@@ -951,6 +1010,102 @@ given String {
     public trim_ascii(self): String = {
         let head = self.trim_ascii_start();
         return head.trim_ascii_end();
+    };
+
+    /// Return the string with leading Unicode whitespace removed
+    /// (`Rune.is_whitespace` set; ASCII-only input takes the cheaper
+    /// `trim_ascii_start`).
+    public trim_start(self): String = unsafe {
+        let len = Int(self.len);
+        let mutable i = 0;
+        while i < len then {
+            let r = self.decode_rune_at(i);
+            if not r.first.is_whitespace() then {
+                return self.make_substring(i, len - i);
+            };
+            i += r.second;
+        };
+        return self.make_substring(len, 0);
+    };
+
+    /// Return the string with trailing Unicode whitespace removed.
+    public trim_end(self): String = unsafe {
+        let mutable end = Int(self.len);
+        while end > 0 then {
+            // Walk back over continuation bytes to the last rune's start.
+            let mutable start = end - 1;
+            while start > 0
+                and String.is_utf8_continuation_byte(
+                    self.bytes.elements()[Int(self.off) + start],
+                )
+            then {
+                start -= 1;
+            };
+            let r = self.decode_rune_at(start);
+            if not r.first.is_whitespace() then {
+                return self.make_substring(0, end);
+            };
+            end = start;
+        };
+        return self.make_substring(0, 0);
+    };
+
+    /// Return the string with leading and trailing Unicode whitespace removed.
+    public trim(self): String = {
+        let head = self.trim_start();
+        return head.trim_end();
+    };
+
+    /// The number of runes (Unicode scalar values) in the string.
+    private rune_count(self): Int = {
+        let mutable n = 0;
+        let mutable i = 0;
+        let len = Int(self.len);
+        while i < len then {
+            let r = self.decode_rune_at(i);
+            n += 1;
+            i += r.second;
+        };
+        return n;
+    };
+
+    /// Return the string left-padded with `fill` to `width` runes (so the
+    /// first content rune lands at the right edge). An already-wide-enough
+    /// string is returned unchanged; a negative `width` panics.
+    /// Width counts runes, the same yardstick as `format`'s width.
+    public pad_start(self, width: Int, fill: Rune = ' '): String = {
+        if width < 0 then {
+            panic("String pad_start negative width");
+        };
+        let need = width - self.rune_count();
+        if need <= 0 then {
+            return self;
+        };
+        let mutable result = StringBuilder.new();
+        for _ in 0..<need then {
+            result.push_rune(fill);
+        };
+        result.push_string(self);
+        return result.to_string();
+    };
+
+    /// Return the string right-padded with `fill` to `width` runes. An
+    /// already-wide-enough string is returned unchanged; a negative `width`
+    /// panics. Width counts runes, the same yardstick as `format`'s width.
+    public pad_end(self, width: Int, fill: Rune = ' '): String = {
+        if width < 0 then {
+            panic("String pad_end negative width");
+        };
+        let need = width - self.rune_count();
+        if need <= 0 then {
+            return self;
+        };
+        let mutable result = StringBuilder.new();
+        result.push_string(self);
+        for _ in 0..<need then {
+            result.push_rune(fill);
+        };
+        return result.to_string();
     };
 
     /// Whether every byte is ASCII (below 128).
@@ -1214,6 +1369,21 @@ given String {
         return StringSplitView(self, sep);
     };
 
+    /// Return a view over at most `n` parts between occurrences of `sep`
+    /// (Go `SplitN` semantics): the last part is the unsplit remainder, so
+    /// `"a=b=c".split_n("=", 2)` yields `["a", "b=c"]`. `n` is the part-count
+    /// cap and must be at least 1 (panics otherwise); `n` past the number of
+    /// possible splits just yields all parts. An empty `sep` yields the whole
+    /// string once. The view is `Iterable` (`for`, and `lazy()` for
+    /// pipelines); it hands out a fresh cursor per `iterator()` and is never
+    /// spent.
+    public split_n(self, sep: String, n: Int): StringSplitNView = {
+        if n < 1 then {
+            panic("String split_n non-positive count");
+        };
+        return StringSplitNView(self, sep, n);
+    };
+
     /// Return a view over the lines split at `\n`, without the newline.
     /// The line ending is `\n` or `\r\n` (a single trailing `\r` is dropped,
     /// same rule as `scanln`); any other `\r` is content and kept. A trailing
@@ -1425,6 +1595,65 @@ given StringSplitIterator: Iterator[String] {
             };
             i += 1;
         };
+        if match_at >= 0 then {
+            let part = self.source.make_substring(self.index, match_at - self.index);
+            self.index = match_at + sep_len;
+            return Option[String].Some(part);
+        };
+        let part = self.source.make_substring(self.index, len - self.index);
+        self.index = len + 1;
+        return Option[String].Some(part);
+    };
+};
+
+/// `Iterator[String]` for `StringSplitNIterator`: yields at most `n` parts,
+/// the last one being the unsplit remainder.
+given StringSplitNIterator: Iterator[String] {
+
+    /// Advance the iterator and return the next part, or `None` once `n`
+    /// parts have been produced or the source is exhausted.
+    public next(self): Option[String] = unsafe {
+        if self.produced >= self.n then {
+            return Option[String].None();
+        };
+        let len = Int(self.source.len);
+        if self.index > len then {
+            return Option[String].None();
+        };
+        // The last allowed part is the unsplit remainder.
+        if self.produced == self.n - 1 then {
+            self.produced += 1;
+            let part = self.source.make_substring(self.index, len - self.index);
+            self.index = len + 1;
+            return Option[String].Some(part);
+        };
+        let sep_len = Int(self.sep.len);
+        if sep_len == 0 then {
+            // An empty separator splits nothing: the whole source is one part.
+            self.produced += 1;
+            self.index = len + 1;
+            return Option[String].Some(self.source.make_substring(0, len));
+        };
+        let src = self.source.bytes.elements() + Int(self.source.off);
+        let pat = self.sep.bytes.elements() + Int(self.sep.off);
+        let max = len - sep_len;
+        let mutable i = self.index;
+        let mutable match_at = 0 - 1;
+        while i <= max and match_at < 0 then {
+            let mutable j = 0;
+            let mutable ok = true;
+            while j < sep_len and ok then {
+                if src[i + j] != pat[j] then {
+                    ok = false;
+                };
+                j += 1;
+            };
+            if ok then {
+                match_at = i;
+            };
+            i += 1;
+        };
+        self.produced += 1;
         if match_at >= 0 then {
             let part = self.source.make_substring(self.index, match_at - self.index);
             self.index = match_at + sep_len;
