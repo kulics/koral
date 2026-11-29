@@ -695,4 +695,25 @@ given WrappingUInt: Integer {};
 
 /// `BinaryInteger` for `WrappingUInt`: the same 64-bit toolbox as `UInt`.
 given WrappingUInt: BinaryInteger {};
+
+/// Combinatorics and integer roots for every `Integer`. 工具块共享体：
+/// Self 值无字面量可借，一/零用 `self.pow(0)`/`self - self` 构造。
+/// 溢出随运算律：非 Wrapping 型乘/加溢出即 panic（组合数学在 Wrapping
+/// 型上无意义——回绕出错误结果，勿用）。
+given Integer {
+    /// The floor of the square root of self（Rust `isqrt` 同位）；panics on
+    /// a negative self.
+    public isqrt(self): Self;
+    /// self!（Python `math.factorial` 同位）；panics on a negative self and
+    /// on overflow (the multiply's own law).
+    public factorial(self): Self;
+    /// The binomial coefficient C(self, k)（Python `math.comb` 同位）:
+    /// `k > self` gives 0, a negative `k` panics, and the multiplies follow
+    /// the overflow law (an intermediate may panic where the result would
+    /// have fit -- full precision belongs in a future bignum package).
+    public comb(self, k: Self): Self;
+    /// The number of k-permutations of self（Python `math.perm` 同位）:
+    /// `k > self` gives 0, a negative `k` panics.
+    public perm(self, k: Self): Self;
+};
 ```

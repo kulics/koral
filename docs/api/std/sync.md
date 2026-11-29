@@ -218,7 +218,7 @@ given[T: Eq and sendable] AtomicCell[T] {
     /// inside the cell's lock -- that is within the single-step scope -- so
     /// `Eq` must be a pure function: no side effects, no locks, no callbacks.
     /// The contract is documented only, not checked at runtime.
-    public compare_exchange(self, expected: T, desired: T): Bool;
+    public compare_exchange(self, expected: T =, desired: T =): Bool;
 };
 
 /// Implements `Drop`, closing the send side and waking waiting receivers.

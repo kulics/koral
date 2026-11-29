@@ -5643,6 +5643,70 @@ int32_t __koral_socket_getpeername(int64_t fd, uint8_t* addr_out, uint32_t* addr
 #endif  // _WIN32 || _WIN64
 
 // ============================================================================
+// Address resolution (shared across platforms)
+// ============================================================================
+
+#ifdef _WIN32
+// winsock2.h and ws2tcpip.h already included at top of file
+#else
+#include <netdb.h>
+#endif
+
+// Resolve `host` to socket addresses with `port` stamped in, writing up to
+// `max` packed records to `out`. Each record is 132 bytes: a 128-byte
+// sockaddr storage followed by a 4-byte little-endian address length.
+// Returns the number of records written (AF_INET/AF_INET6 only), or -1 on
+// resolution failure. `host` is a NUL-terminated UTF-8 name or literal.
+int32_t __koral_getaddrinfo(uint8_t* host, int32_t port, uint8_t* out, int32_t max) {
+#ifdef _WIN32
+    koral_ensure_wsa();
+#endif
+    if (host == NULL || out == NULL || max <= 0 || port < 0 || port > 65535) {
+        return -1;
+    }
+    char service[16];
+    snprintf(service, sizeof(service), "%d", (int)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo((const char*)host, service, &hints, &res) != 0) {
+        return -1;
+    }
+    int32_t n = 0;
+    for (struct addrinfo* p = res; p != NULL && n < max; p = p->ai_next) {
+        if (p->ai_family != AF_INET && p->ai_family != AF_INET6) {
+            continue;
+        }
+        if (p->ai_addrlen == 0) {
+            continue;
+        }
+        uint8_t* rec = out + (size_t)n * 132;
+        memset(rec, 0, 132);
+        // The Koral side parses the PORTABLE sockaddr form (family le, port
+        // be, ...): the native form differs per platform (BSD puts a length
+        // byte first), so go through the shared encoder. `plen` carries the
+        // record's available capacity in, the encoded length out.
+        uint32_t plen = 128;
+        if (__koral_encode_sockaddr_portable(p->ai_addr, (socklen_t)p->ai_addrlen,
+                                             rec, &plen) != 0) {
+            continue;
+        }
+        if (plen > 128) {
+            continue;
+        }
+        rec[128] = (uint8_t)(plen & 0xff);
+        rec[129] = (uint8_t)((plen >> 8) & 0xff);
+        rec[130] = (uint8_t)((plen >> 16) & 0xff);
+        rec[131] = (uint8_t)((plen >> 24) & 0xff);
+        n++;
+    }
+    freeaddrinfo(res);
+    return n;
+}
+
+// ============================================================================
 // Global-initializer support (accessor + state model)
 // ============================================================================
 // 每个全局自带动一次初始化（per-variable once），不再共用一把进程锁：认领走

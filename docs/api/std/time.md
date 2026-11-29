@@ -111,6 +111,19 @@ given ClockTime: Parseable {
     public parse(s: String): Result[ClockTime];
 };
 
+/// strftime-style pattern formatting and parsing (the `format_pattern`/
+/// `parse_pattern` family shared with `Date` and `DateTime`).
+given ClockTime {
+    /// Render the time with a strftime-style `pattern` (Python strftime 拼法；
+    /// 指令集见 time_format 引擎). Time specifiers only -- a date or zone
+    /// specifier panics (no such concept here); so does an unknown one.
+    public format_pattern(self, pattern: String): String;
+    /// Parse a time written with a strftime-style `pattern` (strict widths).
+    /// The spec must provide an hour (`%H`, or `%I` with `%p`); missing
+    /// minute/second/micros default to 0.
+    public parse_pattern(s: String, pattern: String): Result[ClockTime];
+};
+
 /// Constructors from year, month, and day components.
 given Date {
     /// Creates a Date from year, month, day components.
@@ -181,6 +194,20 @@ given Date: ToString {
 given Date: Parseable {
     /// Parses an ISO 8601 date string: "YYYY-MM-DD".
     public parse(s: String): Result[Date];
+};
+
+/// strftime-style pattern formatting and parsing (the `format_pattern`/
+/// `parse_pattern` family shared with `ClockTime` and `DateTime`).
+given Date {
+    /// Render the date with a strftime-style `pattern` (Python strftime 拼法；
+    /// 指令集见 time_format 引擎). Date specifiers only -- a time or zone
+    /// specifier panics (no such concept here); so does an unknown one
+    /// (`String.format` 的 spec 违规则).
+    public format_pattern(self, pattern: String): String;
+    /// Parse a date written with a strftime-style `pattern` (strict widths; `%j`
+    /// is format-only). The spec must provide a year (`%Y`/`%y`); missing
+    /// month/day default to 1.
+    public parse_pattern(s: String, pattern: String): Result[Date];
 };
 
 /// Display name and UTC offset queries for a timezone.
@@ -308,6 +335,22 @@ given DateTime: Parseable {
     ///           "2024-01-15T10:30:00.123456789Z", "2024-01-15T10:30:00+08:00:00"
     /// Returns Error with a description if the string does not match.
     public parse(s: String): Result[DateTime];
+};
+
+/// strftime-style pattern formatting and parsing (the `format_pattern`/
+/// `parse_pattern` family shared with `Date` and `ClockTime`). The zone is
+/// carried by the value itself, so `%z`/`%Z` work here.
+given DateTime {
+    /// Render the instant with a strftime-style `pattern` (Python strftime
+    /// 拼法；指令集见 time_format 引擎). An unknown specifier panics
+    /// (`String.format` 的 spec 违规则).
+    public format_pattern(self, pattern: String): String;
+    /// Parse an instant written with a strftime-style `pattern` (strict widths;
+    /// `%j` is format-only). The spec must provide a year (`%Y`/`%y`) and an
+    /// hour (`%H`, or `%I` with `%p`); missing month/day default to 1 and
+    /// missing minute/second/micros to 0. `%z` (`+HHMM`/`-HHMM`) sets the
+    /// zone; without it the value is UTC.
+    public parse_pattern(s: String, pattern: String): Result[DateTime];
 };
 
 /// Constructors and elapsed-time measurement from the monotonic clock.

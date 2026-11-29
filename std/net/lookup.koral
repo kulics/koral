@@ -1,0 +1,47 @@
+using "std" { ... };
+// ============================================================================
+// std.net - Host resolution
+// ============================================================================
+// DNS/hosts 名字解析（getaddrinfo）：ToSocketAddr 只解析 IP 字面量，域名
+// 走这里。阻塞式解析（Go `net.LookupHost` / Rust `lookup_host` 同位）。
+// ============================================================================
+
+/// Resolve `host` (a DNS name, hosts-file name, or IP literal) to socket
+/// addresses carrying `port`. One address family may yield several results
+/// (round-robin pools); both IPv4 and IPv6 come back when the resolver has
+/// them. Panics-free: an unresolvable name is `Error`.
+public let lookup_host(host: String, port: UInt16): Result[List[SocketAddr]] = {
+    let record_size = 132;
+    let max = 32;
+    let buf = make_bytes(record_size * max);
+    let name = CString.from_string(host) or else as e in {
+        return Result[List[SocketAddr]].Error(e);
+    };
+    let n = Int(unsafe {
+        __koral_getaddrinfo(name.borrow_ptr(), Int32(port), buf.elements(), Int32(max))
+    });
+    if n < 0 then {
+        return Result[List[SocketAddr]].Error(
+            "lookup_host: cannot resolve '\(host)'",
+        );
+    };
+    let out = List[SocketAddr].new();
+    let mutable i = 0;
+    while i < n then {
+        let off = i * record_size;
+        let len = Int(buf[off + 128])
+            | (Int(buf[off + 129]) << 8)
+            | (Int(buf[off + 130]) << 16)
+            | (Int(buf[off + 131]) << 24);
+        when SocketAddr.from_sockaddr_bytes(buf[off..<off + len]) in {
+            .Ok(addr) then {
+                out.push(addr);
+            },
+            .Error(e) then {
+                return Result[List[SocketAddr]].Error(e);
+            },
+        };
+        i += 1;
+    };
+    return Result[List[SocketAddr]].Ok(out);
+};

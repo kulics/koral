@@ -1,0 +1,423 @@
+using "std" { ... };
+// ============================================================================
+// std.time - strftime-style pattern engine
+// ============================================================================
+// `Date`/`ClockTime`/`DateTime` 的 `format_pattern`/`parse_pattern` 共用一件引擎。
+// spec 用 Python strftime 拼法（与 text.format 的 Python 式 format spec 对标
+// 口径一致）；v1 指令集：
+//   %Y %y %m %d %j %b %B %a %A   日期
+//   %H %M %S %I %p %f            时刻
+//   %z %Z                        时区（无时区概念的类型用到即 panic）
+//   %%                           字面 %
+// 名称一律英文（locale 留后）。format 遇未知指令 panic（同 String.format 的
+// spec 违规则）；parse_pattern 严格定宽、缺省字段取默认（月日 1、时刻 0——Go/
+// Python 同则），两位年份按 POSIX 分界（00-68→20xx，69-99→19xx）。
+// ============================================================================
+
+/// A time point's format field face -- what `strftime` walks over.
+protected type sendable TimeFields(
+    has_date: Bool,
+    year: Int,
+    month: Int,
+    day: Int,
+    weekday: Int,
+    day_of_year: Int,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    micros: Int,
+    has_zone: Bool,
+    zone_offset_secs: Int,
+    zone_name: String,
+);
+
+/// What `strptime` collects. Unset fields keep the sentinel -1 and the
+/// caller defaults them (month/day = 1, time = 0).
+protected type mutable TimeParseFields(
+    mutable year: Int,
+    mutable month: Int,
+    mutable day: Int,
+    mutable hour: Int,
+    mutable minute: Int,
+    mutable second: Int,
+    mutable micros: Int,
+    mutable hour12: Int,
+    mutable pm: Bool,
+    mutable has_zone: Bool,
+    mutable zone_offset_secs: Int,
+);
+
+protected let new_time_parse_fields(): TimeParseFields = TimeParseFields(
+    0 - 1,
+    0 - 1,
+    0 - 1,
+    0 - 1,
+    0 - 1,
+    0 - 1,
+    0 - 1,
+    0 - 1,
+    false,
+    false,
+    0,
+);
+
+// --------------------------------------------------------------------------
+// name tables (English only, locale 留后)
+// --------------------------------------------------------------------------
+
+private let month_short_names(): List[String] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+private let month_long_names(): List[String] = [
+    "January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December",
+];
+
+/// ISO weekday 1=Monday .. 7=Sunday.
+private let weekday_short_names(): List[String] = [
+    "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun",
+];
+
+private let weekday_long_names(): List[String] = [
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+    "Sunday",
+];
+
+private let month_short(m: Int): String =
+    month_short_names().get(m - 1) or else panic("time format: month out of range");
+
+private let month_long(m: Int): String =
+    month_long_names().get(m - 1) or else panic("time format: month out of range");
+
+private let weekday_short(w: Int): String =
+    weekday_short_names().get(w - 1) or else panic("time format: weekday out of range");
+
+private let weekday_long(w: Int): String =
+    weekday_long_names().get(w - 1) or else panic("time format: weekday out of range");
+
+// --------------------------------------------------------------------------
+// rendering helpers
+// --------------------------------------------------------------------------
+
+private let pad(n: Int, width: Int): String = {
+    let b = StringBuilder.new();
+    let s = n.to_string();
+    let mutable i = s.count();
+    while i < width then {
+        b.push_byte(48);
+        i += 1;
+    };
+    b.push_string(s);
+    return b.to_string();
+};
+
+/// `+HHMM` / `-HHMM` from a UTC offset in seconds.
+private let format_offset(offset_secs: Int): String = {
+    let b = StringBuilder.new();
+    if offset_secs < 0 then {
+        b.push_byte(45); // '-'
+    } else {
+        b.push_byte(43); // '+'
+    };
+    let abs = if offset_secs < 0 then 0 - offset_secs else offset_secs;
+    b.push_string(pad(abs / 3600, 2));
+    b.push_string(pad((abs % 3600) / 60, 2));
+    return b.to_string();
+};
+
+/// Render `spec` over `f`（strftime 语义）。未知指令 panic。
+protected let strftime(spec: String, f: TimeFields): String = {
+    let out = StringBuilder.new();
+    let runes = spec.to_runes();
+    let mutable i = 0;
+    while i < runes.count() then {
+        let r = runes.get(i).unwrap();
+        if r != '%' then {
+            out.push_rune(r);
+            i += 1;
+            continue;
+        };
+        i += 1;
+        if i >= runes.count() then {
+            panic("time format: trailing '%' in spec");
+        };
+        let d = runes.get(i).unwrap();
+        i += 1;
+        if d == '%' then {
+            out.push_byte(37);
+        } else if d == 'Y' or d == 'y' or d == 'm' or d == 'd' or d == 'j'
+            or d == 'b' or d == 'B' or d == 'a' or d == 'A'
+        then {
+            if not f.has_date then {
+                panic("time format: date specifier on a date-less value");
+            };
+            if d == 'Y' then {
+                out.push_string(pad(f.year, 4));
+            } else if d == 'y' then {
+                out.push_string(pad(f.year % 100, 2));
+            } else if d == 'm' then {
+                out.push_string(pad(f.month, 2));
+            } else if d == 'd' then {
+                out.push_string(pad(f.day, 2));
+            } else if d == 'j' then {
+                out.push_string(pad(f.day_of_year, 3));
+            } else if d == 'b' then {
+                out.push_string(month_short(f.month));
+            } else if d == 'B' then {
+                out.push_string(month_long(f.month));
+            } else if d == 'a' then {
+                out.push_string(weekday_short(f.weekday));
+            } else {
+                out.push_string(weekday_long(f.weekday));
+            };
+        } else if d == 'H' then {
+            out.push_string(pad(f.hour, 2));
+        } else if d == 'M' then {
+            out.push_string(pad(f.minute, 2));
+        } else if d == 'S' then {
+            out.push_string(pad(f.second, 2));
+        } else if d == 'I' then {
+            let h12 = f.hour % 12;
+            out.push_string(pad(if h12 == 0 then 12 else h12, 2));
+        } else if d == 'p' then {
+            out.push_string(if f.hour < 12 then "AM" else "PM");
+        } else if d == 'f' then {
+            out.push_string(pad(f.micros, 6));
+        } else if d == 'z' then {
+            if not f.has_zone then {
+                panic("time format: %z needs a timezone concept");
+            };
+            out.push_string(format_offset(f.zone_offset_secs));
+        } else if d == 'Z' then {
+            if not f.has_zone then {
+                panic("time format: %Z needs a timezone concept");
+            };
+            out.push_string(f.zone_name);
+        } else {
+            let b = StringBuilder.new();
+            b.push_byte(37);
+            b.push_rune(d);
+            panic("time format: unsupported specifier '\(b.to_string())'");
+        };
+    };
+    return out.to_string();
+};
+
+// --------------------------------------------------------------------------
+// parsing helpers
+// --------------------------------------------------------------------------
+
+/// Consume `width` digits at `s[i..]` as a number; `None` on a non-digit or
+/// a short tail (strict width -- `parse_pattern` takes what `format_pattern` emits).
+private let take_digits(
+    s: List[Rune],
+    i: Int,
+    width: Int,
+): Option[Pair[Int, Int]] = {
+    if i + width > s.count() then {
+        return Option[Pair[Int, Int]].None();
+    };
+    let mutable n = 0;
+    let mutable k = 0;
+    while k < width then {
+        let cp = s.get(i + k).unwrap().to_uint32();
+        if cp < 48 or cp > 57 then {
+            return Option[Pair[Int, Int]].None();
+        };
+        n = n * 10 + Int(cp - 48);
+        k += 1;
+    };
+    return Option[Pair[Int, Int]].Some(Pair(n, i + width));
+};
+
+/// Match one of `names` at `s[i..]`, case-sensitively, longest first.
+/// Returns (matched table index, next position).
+private let take_name(
+    s: List[Rune],
+    i: Int,
+    names: List[String],
+): Option[Pair[Int, Int]] = {
+    let mutable best = Option[Pair[Int, Int]].None();
+    let mutable best_len = 0;
+    let mutable idx = 0;
+    for name in names then {
+        let nr = name.to_runes();
+        if nr.count() > best_len and i + nr.count() <= s.count() then {
+            let mutable ok = true;
+            let mutable k = 0;
+            while k < nr.count() and ok then {
+                if s.get(i + k).unwrap() != nr.get(k).unwrap() then {
+                    ok = false;
+                };
+                k += 1;
+            };
+            if ok then {
+                best = Option[Pair[Int, Int]].Some(Pair(idx, i + nr.count()));
+                best_len = nr.count();
+            };
+        };
+        idx += 1;
+    };
+    return best;
+};
+
+/// Resolve the hour from the parse bag: `%H` wins; else `%I` + `%p`;
+/// else 0.
+protected let resolve_hour(f: TimeParseFields): Int = {
+    if f.hour >= 0 then {
+        return f.hour;
+    };
+    if f.hour12 >= 0 then {
+        return (f.hour12 % 12) + (if f.pm then 12 else 0);
+    };
+    return 0;
+};
+
+/// Parse `s` against `spec`（strptime 语义，严格定宽）。缺省字段留在哨兵，
+/// 由调用方按类型补默认；两位年份按 POSIX 分界；`%a/%A/%Z` 只消费不入库，
+/// `%z` 认 `+HHMM`/`-HHMM`。
+protected let strptime(s: String, spec: String): Result[TimeParseFields] = {
+    let text = s.to_runes();
+    let pat = spec.to_runes();
+    let f = new_time_parse_fields();
+    let mutable i = 0;
+    let mutable p = 0;
+    while p < pat.count() then {
+        let r = pat.get(p).unwrap();
+        if r != '%' then {
+            if i >= text.count() or text.get(i).unwrap() != r then {
+                return Result[TimeParseFields].Error(
+                    "time parse: expected '\(r.to_string())'",
+                );
+            };
+            i += 1;
+            p += 1;
+            continue;
+        };
+        p += 1;
+        if p >= pat.count() then {
+            return Result[TimeParseFields].Error("time parse: trailing '%' in spec");
+        };
+        let d = pat.get(p).unwrap();
+        p += 1;
+        if d == '%' then {
+            if i >= text.count() or text.get(i).unwrap() != '%' then {
+                return Result[TimeParseFields].Error("time parse: expected '%'");
+            };
+            i += 1;
+        } else if d == 'Y' or d == 'y' or d == 'm' or d == 'd'
+            or d == 'H' or d == 'M' or d == 'S' or d == 'I' or d == 'f'
+        then {
+            let width = if d == 'Y' then 4
+            else if d == 'f' then 6
+            else 2;
+            let hit = take_digits(text, i, width) or else {
+                let b = StringBuilder.new();
+                b.push_byte(37);
+                b.push_rune(d);
+                return Result[TimeParseFields].Error(
+                    "time parse: bad '\(b.to_string())'",
+                );
+            };
+            i = hit.second;
+            if d == 'Y' then {
+                f.year = hit.first;
+            } else if d == 'y' then {
+                f.year = if hit.first < 69 then 2000 + hit.first
+                else 1900 + hit.first;
+            } else if d == 'm' then {
+                f.month = hit.first;
+            } else if d == 'd' then {
+                f.day = hit.first;
+            } else if d == 'H' then {
+                f.hour = hit.first;
+            } else if d == 'M' then {
+                f.minute = hit.first;
+            } else if d == 'S' then {
+                f.second = hit.first;
+            } else if d == 'I' then {
+                f.hour12 = hit.first;
+            } else {
+                f.micros = hit.first;
+            };
+        } else if d == 'p' then {
+            if i + 2 > text.count() then {
+                return Result[TimeParseFields].Error("time parse: bad '%p'");
+            };
+            let a = text.get(i).unwrap();
+            let b = text.get(i + 1).unwrap();
+            if a == 'A' and b == 'M' then {
+                f.pm = false;
+            } else if a == 'P' and b == 'M' then {
+                f.pm = true;
+            } else {
+                return Result[TimeParseFields].Error("time parse: bad '%p'");
+            };
+            i += 2;
+        } else if d == 'b' then {
+            let hit = take_name(text, i, month_short_names()) or else {
+                return Result[TimeParseFields].Error("time parse: bad '%b'");
+            };
+            f.month = hit.first + 1;
+            i = hit.second;
+        } else if d == 'B' then {
+            let hit = take_name(text, i, month_long_names()) or else {
+                return Result[TimeParseFields].Error("time parse: bad '%B'");
+            };
+            f.month = hit.first + 1;
+            i = hit.second;
+        } else if d == 'a' or d == 'A' then {
+            let names = if d == 'a' then weekday_short_names()
+            else weekday_long_names();
+            let hit = take_name(text, i, names) or else {
+                let b = StringBuilder.new();
+                b.push_byte(37);
+                b.push_rune(d);
+                return Result[TimeParseFields].Error(
+                    "time parse: bad '\(b.to_string())'",
+                );
+            };
+            // Weekday names are consumed but not stored: the date fields
+            // determine the weekday.
+            i = hit.second;
+        } else if d == 'z' then {
+            if i + 5 > text.count() then {
+                return Result[TimeParseFields].Error("time parse: bad '%z'");
+            };
+            let sign = text.get(i).unwrap();
+            if sign != '+' and sign != '-' then {
+                return Result[TimeParseFields].Error("time parse: bad '%z'");
+            };
+            let hit = take_digits(text, i + 1, 4) or else {
+                return Result[TimeParseFields].Error("time parse: bad '%z'");
+            };
+            let offset = hit.first / 100 * 3600 + (hit.first % 100) * 60;
+            f.zone_offset_secs = if sign == '-' then 0 - offset else offset;
+            f.has_zone = true;
+            i = hit.second;
+        } else if d == 'Z' then {
+            // A zone NAME is consumed and dropped: the zone comes from %z
+            // (or defaults to UTC).
+            let mutable consumed = 0;
+            while i + consumed < text.count() and not text.get(
+                i + consumed,
+            ).unwrap().is_ascii_whitespace() then {
+                consumed += 1;
+            };
+            if consumed == 0 then {
+                return Result[TimeParseFields].Error("time parse: bad '%Z'");
+            };
+            i += consumed;
+        } else {
+            return Result[TimeParseFields].Error(
+                "time parse: unsupported specifier",
+            );
+        };
+    };
+    if i != text.count() then {
+        return Result[TimeParseFields].Error("time parse: trailing input");
+    };
+    return Result[TimeParseFields].Ok(f);
+};

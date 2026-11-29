@@ -132,6 +132,12 @@ public let append_text_file[T: ToPath](path: T, content: String =): Result[Void]
 /// Copy file (reads source as bytes, writes to destination)
 public let copy_file[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void];
 
+/// Recursively copy the directory tree at `src` into `to` (Python
+/// `shutil.copytree` 同位). `to` must not already exist; sub-directories are
+/// created, empty ones included; symlinks are followed and copied by
+/// content.
+public let copy_dir[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void];
+
 /// Remove (delete) a file
 public let remove_file[T: ToPath](path: T): Result[Void];
 

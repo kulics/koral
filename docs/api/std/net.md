@@ -10,7 +10,13 @@ This page lists the public API of module `std/net` (declaration-only syntax), or
 Import the module with `using "std/net" { ... };`.
 
 ## Free Functions
-(none)
+```koral
+/// Resolve `host` (a DNS name, hosts-file name, or IP literal) to socket
+/// addresses carrying `port`. One address family may yield several results
+/// (round-robin pools); both IPv4 and IPv6 come back when the resolver has
+/// them. Panics-free: an unresolvable name is `Error`.
+public let lookup_host(host: String, port: UInt16): Result[List[SocketAddr]];
+```
 
 ## Traits
 ```koral

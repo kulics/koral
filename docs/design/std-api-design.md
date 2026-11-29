@@ -349,6 +349,49 @@ Receiver choice and method naming should reinforce each other:
   `n ≥ 1` 否则 panic；全切用 `split`）。`n` 无默认值——同 `push_list` span 的
   强制位先例，防「默认全切」暗角。
 
+**`with` 的合法位**（2026-11-29 定案）：`with` 只有两个合规位置——
+**紧贴目标名词**（`with_capacity`/`with_base_name`/`with_ext_name` 族），
+或**作命名参数标签**（`replace_all(pat, with =)` 族）。**悬空 with 不合规**
+（`parse_with` 这种动词+悬空 with 已废）。时间族定名 `format_pattern`/
+`parse_pattern`：`pattern` 是时间引擎词汇（strftime pattern），而 `spec`
+一词已被数值 format-spec（`Formattable`）占用——时间方法名不进 Formattable
+（文法不同：统一文法才是 trait 的价值），名字上也要把两种文法分开。
+
+**文本面三动词网格**（2026-11-29 主流对照定案）：文本面是一张
+**三动词 × 式样语言**的网格，不是多套命名——
+
+|            | 缺省文本形            | 式样语言                                      |
+|------------|----------------------|----------------------------------------------|
+| 渲染       | `to_string`（`ToString`） | `format(spec)`（`Formattable`）；`format_pattern(pattern)` |
+| 导入       | `parse(s)`（`Parseable`）  | `parse_radix(s, radix)`；`parse_pattern(s, pattern)`       |
+
+- `to_string`/`parse` = 缺省往返文本形（互逆），名字不带式样词。
+- **式样语言的方法名带语言名后缀，参数名同名**（`format_pattern(pattern)`、
+  `parse_pattern(s, pattern)`、`parse_radix(s, radix)`）。
+- `format` 是「带式样渲染」的通用动词，不加后缀（Python `format(x, format_spec)`
+  / C# `ToString(format)` 同形；式样文法解释权归类型——Python `__format__`
+  文档同语义）。
+- `parse_radix` 无渲染侧对偶是**有意的**：进位制渲染已被 spec 微语言
+  `b/o/x/X` 覆盖（Rust 同款：`from_str_radix` 而无 `to_string_radix`）。
+
+主流对照里各家的不对称，本族均抚平：C# 渲染 `ToString(format)`、解析
+`ParseExact(s, format, provider)` 不配对；Rust 时间侧 `datetime.format(&Rfc3339)`
+与 `OffsetDateTime::parse(s, &Rfc3339)` 动词不配对；Go `Parse(layout, value)`
+layout 在前（唯一倒挂）且 `layout` 是 Go 独有词；Python `strftime`/`strptime`
+是 C 遗产词，与 `str`/`format` 词族断裂。参数序取值在前式样在后
+（`parse_pattern(s, pattern)`）= Python `strptime(date_string, format)` /
+C# `ParseExact(s, format)` / Rust `parse_from_str(s, fmt)` 多数派。
+
+**`Formattable` 的学派归属**（2026-11-29）：业界两派——**值侧方法+式样参数**
+（C# `IFormattable.ToString(format, provider)`、Python `__format__(self, format_spec)`、
+Java `java.text.Formattable.formatTo(formatter, flags, width, precision)`）与
+**式样对象**（Swift `FormatStyle`、Java `DateTimeFormatter`、Rust time crate——
+其 `Formattable`/`Parsable` 是式样描述对象的 trait，`datetime.format(&Rfc3339)`
+传的是式样对象；语法主语与我们的同名 trait 相反：它形容式样，我们形容值）。
+Koral 走值侧学派：式样是字符串不是对象，与 `to_string`/`parse` 的值侧方法
+一致；时间族内部引擎两向共享（一个 pattern 管 format 与 parse，与 Swift
+`FormatStyle` 的 format/parse 双口同构），用户面收成字符串参数。
+
 **分层命名：完成件 vs 横切便利**（2026-11-29 io 批次定案）：
 
 - **工具块方法 = trait 契约的完成件**：`read_all`/`read_exact`/`copy_all`/

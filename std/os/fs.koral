@@ -202,6 +202,45 @@ public let copy_file[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void] = 
     .Error(e) then Result[Void].Error(e),
 };
 
+/// Walk one directory level and copy everything into `dst`.
+private let copy_dir_entries(src: Path, dst: Path): Result[Void] = {
+    let iter = read_dir(src) or return;
+    while iter.next() is .Some(entry) then {
+        let target = dst.join(entry.name());
+        let followed_dir = entry.is_dir() or (
+            entry.is_symlink() and (when entry.info() in {
+                .Ok(i) then i.is_dir(),
+                .Error(_) then false,
+            })
+        );
+        if followed_dir then {
+            create_dir(target) or return;
+            copy_dir_entries(entry.path(), target) or return;
+        } else {
+            // Files and symlinks travel by content (`copy_file` follows).
+            copy_file(entry.path(), to = target) or return;
+        };
+    };
+    return Result[Void].Ok({});
+};
+
+/// Recursively copy the directory tree at `src` into `to` (Python
+/// `shutil.copytree` 同位). `to` must not already exist; sub-directories are
+/// created, empty ones included; symlinks are followed and copied by
+/// content.
+public let copy_dir[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void] = {
+    let s = src.to_path();
+    let d = to.to_path();
+    if not path_exists(s) then {
+        return Result[Void].Error("copy_dir: source does not exist");
+    };
+    if path_exists(d) then {
+        return Result[Void].Error("copy_dir: destination already exists");
+    };
+    create_dir(d) or return;
+    return copy_dir_entries(s, d);
+};
+
 /// Remove (delete) a file
 public let remove_file[T: ToPath](path: T): Result[Void] = {
     let s = path.to_path().to_string();

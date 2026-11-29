@@ -1,0 +1,29 @@
+// EXPECT: lookup_host_ok
+// lookup_host：域名/名字/字面量解析（getaddrinfo），端口盖章。
+
+using "std/net" { ... };
+
+let main(): Void = {
+    // 数字字面量（离线安全）。
+    let v4 = lookup_host("127.0.0.1", 8080).unwrap();
+    assert(v4.count() >= 1, "literal resolves");
+    assert(v4.get(0).unwrap().port() == UInt16(8080), "port stamped");
+    assert(v4.get(0).unwrap().ip().to_string() == "127.0.0.1", "ip preserved");
+    // 主机名走系统解析器（localhost 在任何机器都有 hosts 兜底）。
+    let local = lookup_host("localhost", 80).unwrap();
+    assert(local.count() >= 1, "localhost resolves");
+    let mutable saw_loopback = false;
+    for a in local then {
+        let ip = a.ip().to_string();
+        if ip == "127.0.0.1" or ip == "::1" then {
+            saw_loopback = true;
+        };
+    };
+    assert(saw_loopback, "localhost is loopback");
+    // 解析失败走 Error 不 panic。
+    when lookup_host("definitely-not-a-host.invalid", 80) in {
+        .Ok(_) then assert(false, "bogus host must fail"),
+        .Error(_) then {},
+    };
+    println("lookup_host_ok");
+};

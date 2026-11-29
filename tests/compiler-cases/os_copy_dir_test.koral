@@ -1,0 +1,44 @@
+// EXPECT: copy_dir_ok
+// copy_dir：递归目录复制（shutil.copytree 同位）——建树/空目录/嵌套文件。
+
+using "std/os" { ... };
+
+let main(): Void = {
+    let root = temp_dir().join("koral_copy_dir_pin");
+    let src = root.join("src");
+    let dst = root.join("dst");
+    let _ = remove_dir_all(root);
+    create_dir_all(src.join("sub/deep")).unwrap();
+    write_text_file(src.join("a.txt"), content = "alpha").unwrap();
+    write_text_file(src.join("sub/b.txt"), content = "beta").unwrap();
+    write_text_file(src.join("sub/deep/c.txt"), content = "gamma").unwrap();
+    create_dir(src.join("empty")).unwrap();
+
+    copy_dir(src, to = dst).unwrap();
+    assert(read_text_file(dst.join("a.txt")).unwrap() == "alpha", "top file");
+    assert(read_text_file(dst.join("sub/b.txt")).unwrap() == "beta", "nested file");
+    assert(
+        read_text_file(dst.join("sub/deep/c.txt")).unwrap() == "gamma",
+        "deep file",
+    );
+    assert(path_exists(dst.join("empty")), "empty dir copied");
+    assert(dst.join("empty").to_path().is_empty() == false, "dest exists");
+
+    // 目标已存在 → Error（copytree 同则）。
+    when copy_dir(src, to = dst) in {
+        .Ok(_) then assert(false, "existing dest must fail"),
+        .Error(e) then {
+            assert(
+                e.message().contains("destination already exists"),
+                "dest exists message",
+            );
+        },
+    };
+    // 源不存在 → Error。
+    when copy_dir(root.join("nope"), to = root.join("other")) in {
+        .Ok(_) then assert(false, "missing src must fail"),
+        .Error(_) then {},
+    };
+    let _ = remove_dir_all(root);
+    println("copy_dir_ok");
+};
