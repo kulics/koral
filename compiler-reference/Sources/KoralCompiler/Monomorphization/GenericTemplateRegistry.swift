@@ -94,9 +94,77 @@ public struct GenericExtensionMethodTemplate {
 
     /// Does this template answer for `typeArgs`? An instance-scoped template
     /// (a `given List[Int]` method) answers for exactly its declared
-    /// arguments; a universal template applies as before.
-    public func applies(toTypeArgs typeArgs: [Type]) -> Bool {
-        return selfTypeArgs.isEmpty || selfTypeArgs == typeArgs
+    /// arguments; a generic given's owner PATTERN (`given[K, V, R]
+    /// LazyView[Pair[K, V], R]`) unifies against the arguments; a universal
+    /// template applies as before.
+    public func applies(toTypeArgs typeArgs: [Type], context: CompilerContext) -> Bool {
+        if selfTypeArgs.isEmpty || selfTypeArgs == typeArgs {
+            return true
+        }
+        guard selfTypeArgs.count == typeArgs.count else {
+            return false
+        }
+        var bindings: [String: Type] = [:]
+        for (pattern, actual) in zip(selfTypeArgs, typeArgs) {
+            guard ownerPatternUnifies(pattern, actual, &bindings, context: context) else {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+/// Structural unification of a receiver PATTERN (type-parameter leaves like
+/// `Pair[K, V]`) against a concrete argument. Pure: `false` on a mismatch.
+///
+/// A MATERIALIZED instantiation (`Pair_I_Std_..._String_d259[Int, String]`,
+/// a `.structure` minted for `Pair[Int, String]`) is the same shape as its
+/// template application (`Pair[K, V]`): match the template DECLARATION and
+/// recurse into the stored arguments. Without this the pattern can only match
+/// un-materialized `.genericStruct` shapes and mono-time unification silently
+/// fails (`expected Pair[K, V], got Pair_I_...[Int, String]`).
+///
+/// A binder captures the ORIGINAL argument (materialized form) -- the value a
+/// body substitution must see -- so decomposition guides MATCHING only.
+public func ownerPatternUnifies(
+    _ pattern: Type,
+    _ actual: Type,
+    _ bindings: inout [String: Type],
+    context: CompilerContext
+) -> Bool {
+    if case .genericParameter(let name) = pattern {
+        if let existing = bindings[name] {
+            return existing == actual
+        }
+        bindings[name] = actual
+        return true
+    }
+    switch (pattern, actual) {
+    case (.genericStruct(let pTpl, let pArgs), .genericStruct(let aTpl, let aArgs)),
+         (.genericEnum(let pTpl, let pArgs), .genericEnum(let aTpl, let aArgs)):
+        guard pTpl == aTpl, pArgs.count == aArgs.count else { return false }
+        for (p, a) in zip(pArgs, aArgs) where !ownerPatternUnifies(p, a, &bindings, context: context) {
+            return false
+        }
+        return true
+    case (.genericStruct(let pTpl, let pArgs), .structure(let aDef)),
+         (.genericEnum(let pTpl, let pArgs), .enum(let aDef)):
+        guard context.getTemplateDefId(aDef) == pTpl,
+              let aArgs = context.getTypeArguments(aDef),
+              pArgs.count == aArgs.count else { return false }
+        for (p, a) in zip(pArgs, aArgs) where !ownerPatternUnifies(p, a, &bindings, context: context) {
+            return false
+        }
+        return true
+    case (.structure(let pDef), .structure(let aDef)), (.enum(let pDef), .enum(let aDef)):
+        return pDef == aDef
+    case (.reference(let pInner), .reference(let aInner)),
+         (.mutableReference(let pInner), .mutableReference(let aInner)),
+         (.pointer(let pInner), .pointer(let aInner)),
+         (.mutablePointer(let pInner), .mutablePointer(let aInner)):
+        return ownerPatternUnifies(pInner, aInner, &bindings, context: context)
+    default:
+        return pattern == actual
     }
 }
 

@@ -1505,7 +1505,8 @@ given CstParser {
     // ========================================================================
 
     /// `<default-value-literal>`: number, bool, string, rune, `[]`, a bare
-    /// range, or `null`. A leading `-` is accepted for numeric literals
+    /// range, `null`, or a VALUE-LESS enum construction (`Enum.Case()` /
+    /// `.Case()`). A leading `-` is accepted for numeric literals
     /// (`x: Int = -1`). Never an expression -- `1 + 2` is not a default.
     ///
     /// Rune literals scan as `IntLit` tokens carrying their quoted spelling
@@ -1533,7 +1534,7 @@ given CstParser {
                 },
                 _ then {
                     return .Error(
-                        "Parse error: expected a literal default value (number, bool, string, rune, [], range, or null)",
+                        "Parse error: expected a literal default value (number, bool, string, rune, [], range, null, or enum case)",
                     );
                 },
             };
@@ -1547,17 +1548,64 @@ given CstParser {
                 .IntLit(_) or .FloatLit(_) or .StrLit(_) or .BoolTrue() or .BoolFalse() or .NullLit() or .Ellipsis() then {
                     value_tokens.push(self.eat());
                 },
+                // `.Case()` -- a value-less enum construction resolved against
+                // the parameter's declared type.
+                .Dot() then {
+                    value_tokens.push(self.eat());
+                    self.push_default_enum_case_tail(value_tokens) or return;
+                },
+                // `Enum.Case()` -- a value-less enum construction.
+                .Ident(_) then {
+                    value_tokens.push(self.eat());
+                    if not self.check(.Dot()) then {
+                        return .Error(
+                            "Parse error: expected a literal default value (number, bool, string, rune, [], range, null, or enum case)",
+                        );
+                    };
+                    value_tokens.push(self.eat());
+                    self.push_default_enum_case_tail(value_tokens) or return;
+                },
                 // An empty `=` marks a named parameter with no default: the
                 // slot is filled at the call site (`name: Int =`).
                 .Comma() or .RParen() or .EOF() then {},
                 _ then {
                     return .Error(
-                        "Parse error: expected a literal default value (number, bool, string, rune, [], range, or null)",
+                        "Parse error: expected a literal default value (number, bool, string, rune, [], range, null, or enum case)",
                     );
                 },
             };
         };
         return .Ok(.Some(CstDefault(eq, value_tokens)));
+    };
+
+    /// The `Ident ( )` tail of a value-less enum construction default.
+    private push_default_enum_case_tail(
+        self,
+        value_tokens: List[Token],
+    ): Result[Void] = {
+        when self.peek() in {
+            .Ident(_) then {
+                value_tokens.push(self.eat());
+            },
+            _ then {
+                return .Error(
+                    "Parse error: expected a value-less enum case name",
+                );
+            },
+        };
+        if not self.check(.LParen()) then {
+            return .Error(
+                "Parse error: expected '(' after the enum case name",
+            );
+        };
+        value_tokens.push(self.eat());
+        if not self.check(.RParen()) then {
+            return .Error(
+                "Parse error: a default enum case carries no arguments",
+            );
+        };
+        value_tokens.push(self.eat());
+        return .Ok({});
     };
 
     private parse_generic_params(self): Result[Option[CstGenericParams]] = {

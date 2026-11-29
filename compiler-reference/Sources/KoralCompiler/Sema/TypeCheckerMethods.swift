@@ -1,4 +1,3 @@
-import Foundation
 
 // MARK: - Method Lookup and Call Handling Extension
 // This extension contains methods for resolving methods and handling intrinsic calls.
@@ -335,7 +334,7 @@ extension TypeChecker {
     case .reference(let inner):
       // New: look up Ref generic extension methods first
       if let extensions = genericExtensionMethods[.builtin("Ref")],
-         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner]) })
+         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -349,7 +348,7 @@ extension TypeChecker {
 
     case .borrowedReference(let inner):
       if let extensions = genericExtensionMethods[.builtin("Ref")],
-         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner]) })
+         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: .reference(inner: inner),
@@ -362,7 +361,7 @@ extension TypeChecker {
 
     case .mutableReference(let inner):
       if let extensions = genericExtensionMethods[.builtin("MutRef")],
-         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner]) })
+         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -372,7 +371,7 @@ extension TypeChecker {
         )
       }
       if let extensions = genericExtensionMethods[.builtin("Ref")],
-         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner]) })
+         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -385,7 +384,7 @@ extension TypeChecker {
 
     case .mutableBorrowedReference(let inner):
       if let extensions = genericExtensionMethods[.builtin("MutRef")],
-         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner]) })
+         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: .mutableReference(inner: inner),
@@ -395,7 +394,7 @@ extension TypeChecker {
         )
       }
       if let extensions = genericExtensionMethods[.builtin("Ref")],
-         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner]) })
+         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: .reference(inner: inner),
@@ -408,7 +407,7 @@ extension TypeChecker {
 
     case .weakReference(let inner):
       if let extensions = genericExtensionMethods[.builtin("WeakRef")],
-         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner]) })
+         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -540,7 +539,7 @@ extension TypeChecker {
       }
 
       if let extensions = genericExtensionMethods[.builtin("Ptr")],
-        let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [element]) })
+        let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [element], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -572,7 +571,7 @@ extension TypeChecker {
         )
       }
       if let extensions = genericExtensionMethods[.builtin("MutWeakRef")],
-         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner]) })
+         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -582,7 +581,7 @@ extension TypeChecker {
         )
       }
       if let extensions = genericExtensionMethods[.builtin("WeakRef")],
-         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner]) })
+         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [inner], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -616,7 +615,7 @@ extension TypeChecker {
       }
 
       if let extensions = genericExtensionMethods[.builtin("MutPtr")],
-         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [element]) })
+         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [element], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -626,7 +625,7 @@ extension TypeChecker {
         )
       }
       if let extensions = genericExtensionMethods[.builtin("Ptr")],
-         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [element]) })
+         let ext = extensions.first(where: { $0.method.name == name && $0.applies(toTypeArgs: [element], context: context) })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -1027,6 +1026,16 @@ extension TypeChecker {
     )
   }
   
+  /// Unify a receiver PATTERN against a concrete receiver argument. Thin
+  /// wrapper over the registry's pure `ownerPatternUnifies`.
+  private func unifyOwnerPattern(
+    _ pattern: Type,
+    _ actual: Type,
+    _ substitution: inout [String: Type]
+  ) -> Bool {
+    return ownerPatternUnifies(pattern, actual, &substitution, context: context)
+  }
+
   /// Resolves a generic extension method without instantiating it.
   /// Returns a symbol with the substituted function type and records an instantiation request.
   func resolveGenericExtensionMethod(
@@ -1041,26 +1050,54 @@ extension TypeChecker {
     // An instance-scoped template binds no owner parameters: its declared
     // arguments ARE the concrete instantiation, and no other instantiation
     // may reach it (member-not-found there, matching the universal lookup).
-    if !methodInfo.selfTypeArgs.isEmpty && methodInfo.selfTypeArgs != typeArgs {
+    // Owner arguments come in two shapes: a CONCRETE list (instance-scoped
+    // `given Box[Int]`) that must match the receiver exactly, or the receiver
+    // PATTERN of a generic given (`given[K, V, R] LazyView[Pair[K, V], R]`,
+    // 2026-11-29 ruling) whose type parameters bind by unifying that pattern
+    // against the receiver's arguments. An empty list is the legacy universal
+    // shape and binds positionally.
+    let ownerArgs = methodInfo.selfTypeArgs
+    let ownerArgsArePattern = ownerArgs.contains { context.containsGenericParameter($0) }
+    if !ownerArgs.isEmpty && !ownerArgsArePattern && ownerArgs != typeArgs {
       throw SemanticError(.generic("Member '\(methodInfo.method.name)' not found in type '\(baseType)'"))
     }
-    if methodInfo.selfTypeArgs.isEmpty {
+
+    // Create type substitution map
+    var substitution: [String: Type] = [:]
+    if ownerArgsArePattern {
+      guard ownerArgs.count == typeArgs.count else {
+        throw SemanticError.typeMismatch(
+          expected: "\(ownerArgs.count) type arguments",
+          got: "\(typeArgs.count)"
+        )
+      }
+      for (patternArg, actualArg) in zip(ownerArgs, typeArgs) {
+        guard unifyOwnerPattern(patternArg, actualArg, &substitution) else {
+          throw SemanticError.typeMismatch(
+            expected: patternArg.description,
+            got: actualArg.description
+          )
+        }
+      }
+    } else if ownerArgs.isEmpty {
+      // Legacy universal shape: the receiver's args ARE the given's type
+      // parameters, positionally. An instance-scoped template (concrete
+      // ownerArgs, `given Box[Int]`) binds no owner parameters at all.
       guard typeParams.count == typeArgs.count else {
         throw SemanticError.typeMismatch(
           expected: "\(typeParams.count) type arguments",
           got: "\(typeArgs.count)"
         )
       }
-    }
-
-    try enforceGenericConstraints(typeParameters: typeParams, args: typeArgs)
-
-    // Create type substitution map
-    var substitution: [String: Type] = [:]
-    for (i, param) in typeParams.enumerated() {
-      substitution[param.name] = typeArgs[i]
+      for (i, param) in typeParams.enumerated() {
+        substitution[param.name] = typeArgs[i]
+      }
     }
     substitution["Self"] = baseType
+
+    try enforceGenericConstraints(
+      typeParameters: typeParams,
+      args: typeParams.map { substitution[$0.name] ?? .genericParameter(name: $0.name) })
     
     // Resolve function type with explicit substitution, preferring declaration-time
     // checked types to avoid shadowing/lookup issues on original TypeNode.

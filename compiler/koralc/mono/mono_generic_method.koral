@@ -79,13 +79,26 @@ let infer_extension_method_type_args(
     let mutable substitution = Dict[String, Type].new();
     substitution.insert("Self", resolved_base_type);
 
-    let mutable ext_i = 0;
-    while ext_i < ext.type_params.count() and ext_i < extension_type_args.count() then {
-        substitution.insert(
-            ext.type_params[ext_i].name,
-            resolve_parameterized_type(mono, (extension_type_args[ext_i])),
-        );
-        ext_i += 1;
+    // A SPECIALIZED owner pattern binds its parameters by unifying owner_args
+    // against the receiver's arguments; a universal/instance template binds
+    // positionally against the given's own parameter list.
+    if type_has_generic_parameter_list(ext.owner_args) then {
+        for pair in ext.owner_args.lazy().zip[
+            Type,
+            ListIterator[Type],
+            List[Type],
+        ](extension_type_args) then {
+            let _ = unify_owner_pattern_types(mono.storage.context, pair.first, pair.second, substitution);
+        };
+    } else {
+        let mutable ext_i = 0;
+        while ext_i < ext.type_params.count() and ext_i < extension_type_args.count() then {
+            substitution.insert(
+                ext.type_params[ext_i].name,
+                resolve_parameterized_type(mono, (extension_type_args[ext_i])),
+            );
+            ext_i += 1;
+        };
     };
 
     let mutable pattern_param_types = List[Type].new();

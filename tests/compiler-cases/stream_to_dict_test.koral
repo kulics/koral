@@ -1,0 +1,45 @@
+// EXPECT: PASS
+// LazyView gains the pair-collecting terminals `to_dict` / `to_frozen_dict`
+// alongside `to_set` / `to_frozen_set`: a pair pipeline becomes a table in one
+// step (the `dict(zip(...))` shape), a later duplicate key overwrites the
+// earlier value (`insert` semantics), and the pipeline stays usable. The given
+// receiver is a SPECIALIZED pattern -- `LazyView[Pair[K, V], R]` (2026-11-29
+// ruling: same standing as `given Box[Int]`).
+
+let check(label: String, got: String, want: String): Bool = {
+    if got != want then {
+        eprintln("FAIL: \(label): got `\(got)` want `\(want)`");
+        return false;
+    };
+    return true;
+};
+
+let main(): Int = {
+    let mutable passed: Bool = true;
+    let xs = [1, 2, 2, 3];
+
+    // Pairs collect into a dict; the later duplicate key wins.
+    let d = xs.lazy().map((x) => Pair(x.to_string(), x)).to_dict();
+    passed = check("count", d.count().to_string(), "3") and passed;
+    passed = check("k1", d.get("1").unwrap().to_string(), "1") and passed;
+    passed = check("k2-late-wins", d.get("2").unwrap().to_string(), "2") and passed;
+    passed = check("k3", d.get("3").unwrap().to_string(), "3") and passed;
+    passed = check("missing", d.get("9").is_none().to_string(), "true") and passed;
+
+    // The pipeline stays usable after collection.
+    passed = check("reuse", xs.lazy().count().to_string(), "4") and passed;
+
+    // Duplicate keys report the last value through the frozen snapshot too.
+    let kv = [Pair(7, "a"), Pair(7, "b"), Pair(8, "c")];
+    let fd = kv.lazy().to_frozen_dict();
+    passed = check("frozen-count", fd.count().to_string(), "2") and passed;
+    passed = check("frozen-late-wins", fd.get(7).unwrap(), "b") and passed;
+    passed = check("frozen-8", fd.get(8).unwrap(), "c") and passed;
+    passed = check("frozen-missing", fd.get(9).is_none().to_string(), "true") and passed;
+
+    if passed then {
+        println("PASS");
+        return 0;
+    };
+    return 1;
+};

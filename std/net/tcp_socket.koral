@@ -6,7 +6,7 @@ using "std" { ... };
 // Access via: using "std/net" { ... };
 // ============================================================================
 
-using "std/io" { Reader, Writer };
+using "std/io" { Reader, Writer, IoError };
 
 // ============================================================================
 // TcpSocket Type
@@ -69,6 +69,58 @@ given TcpSocket {
         if connect_result != 0 then {
             unsafe { __koral_socket_close(fd) };
             return Result[TcpSocket].Error(last_error_message());
+        };
+
+        return Result[TcpSocket].Ok(TcpSocket(fd));
+    };
+
+    /// Connect to a socket address, giving up after `timeout`.
+    /// Flow: create socket → timed connect
+    /// On timeout the socket is closed and the error is `IoError.TimedOut()`;
+    /// other failures are `IoError.Other` carrying the system message.
+    public connect_timeout[T: ToSocketAddr](
+        addr: T,
+        timeout: Duration,
+    ): Result[TcpSocket] = {
+        if timeout.as_milliseconds() < 0 then {
+            return Result[TcpSocket].Error(IoError.Other("connect_timeout negative timeout"));
+        };
+        let addr = when addr.to_socket_addr() in {
+            .Ok(value) then value,
+            .Error(_) then {
+                return Result[TcpSocket].Error(IoError.Other("invalid socket address"));
+            },
+        };
+        // Determine address family from SocketAddr
+        let domain: Int32 = if addr.is_ipv4() then af_inet
+        else af_inet6;
+        let sock_type: Int32 = sock_stream;
+        let protocol: Int32 = 0;
+
+        // Create socket
+        let fd = __koral_socket_create(domain, sock_type, protocol);
+        if fd < 0 then {
+            return Result[TcpSocket].Error(IoError.Other(last_error_message()));
+        };
+
+        // Connect to address under a deadline
+        let addr_bytes = addr.to_sockaddr_bytes();
+        let addr_len = UInt32(addr_bytes.count());
+        let connect_result = unsafe {
+            __koral_socket_connect_timeout(
+                fd,
+                addr_bytes.borrow_ptr(),
+                addr_len,
+                timeout.as_milliseconds(),
+            )
+        };
+        if connect_result != 0 then {
+            unsafe { __koral_socket_close(fd) };
+            return if connect_result == 1 then {
+                Result[TcpSocket].Error(IoError.TimedOut())
+            } else {
+                Result[TcpSocket].Error(IoError.Other(last_error_message()))
+            };
         };
 
         return Result[TcpSocket].Ok(TcpSocket(fd));

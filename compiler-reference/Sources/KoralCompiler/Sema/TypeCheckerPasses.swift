@@ -1204,6 +1204,25 @@ extension TypeChecker {
     }
   }
 
+  /// Leaf identifiers of a type node in argument position (a generic base is
+  /// a constructor name, not a leaf). Specialized-receiver validation uses it.
+  private func collectTypeNodeLeafNames(_ node: TypeNode, into out: inout Set<String>) {
+    switch node {
+    case .identifier(let name, _):
+      out.insert(name)
+    case .generic(_, let args, _):
+      for arg in args {
+        collectTypeNodeLeafNames(arg, into: &out)
+      }
+    case .reference(let inner, _, _), .pointer(let inner, _, _), .weakReference(let inner, _, _):
+      collectTypeNodeLeafNames(inner, into: &out)
+    case .sendableQualified(let inner):
+      collectTypeNodeLeafNames(inner, into: &out)
+    default:
+      break
+    }
+  }
+
   private func decomposeGenericGivenTypeNode(_ typeNode: TypeNode) throws -> (baseName: String, args: [TypeNode]) {
     switch typeNode {
     case .generic(let base, let typeArgs, _):
@@ -1893,11 +1912,9 @@ extension TypeChecker {
         // Generic Given - register method signatures
         let (baseName, args) = try decomposeGenericGivenTypeNode(typeNode)
 
-        // Validate that args are exactly the type params
-        if args.count != typeParams.count {
-          throw SemanticError.typeMismatch(
-            expected: "\(typeParams.count) generic params", got: "\(args.count)")
-        }
+        // The receiver's arg count is its own arity; it no longer mirrors the
+        // binder count (a specialized receiver like `LazyView[Pair[K, V], R]`
+        // has fewer args than binders). Binder binding is validated below.
 
         // A weak self -- `given[T ...] ?T { ... }` -- needs its referent gate
         // before anything else weighs in on this given: the referent objection
@@ -1912,11 +1929,19 @@ extension TypeChecker {
           // is what rejected `given[T] *T as LocalTrait` for a local trait.
           try enforceGivenOwnerLocality(baseOwner, span: span)
         }
-        for (i, arg) in args.enumerated() {
-          guard case .identifier(let argName, _) = arg, argName == typeParams[i].name else {
-            throw SemanticError.invalidOperation(
-              op: "generic given specialization not supported", type1: String(describing: arg),
-              type2: "")
+        // Specialized receivers (2026-11-29 ruling, same standing as
+        // `given Box[Int]`): a receiver arg may be any PATTERN over the given's
+        // own type parameters -- composite (`LazyView[Pair[K, V], R]`) or
+        // concrete (`Box[Int]`) -- but every parameter must appear in the
+        // pattern or instantiation has nothing to bind it to.
+        do {
+          var collected = Set<String>()
+          for arg in args {
+            collectTypeNodeLeafNames(arg, into: &collected)
+          }
+          for tp in typeParams where !collected.contains(tp.name) {
+            throw SemanticError(.generic(
+              "generic given target leaves type parameter '\(tp.name)' unbound: every parameter must appear in the target pattern"))
           }
         }
 
@@ -1937,7 +1962,16 @@ extension TypeChecker {
         // Create a generic Self type for declaration-time checking.
         // For trait-target generic given (e.g. `given[T] [T]Iterator`),
         // Self is a generic parameter constrained by that trait.
-        let genericSelfArgs = typeParams.map { Type.genericParameter(name: $0.name) }
+        // Self is the receiver PATTERN with each type parameter standing for
+        // itself: `given[K, V, R] LazyView[Pair[K, V], R]` checks its members
+        // with Self = LazyView[Pair[K, V], R] over generic parameters. The
+        // identity form is the degenerate pattern.
+        let genericSelfArgs: [Type] = try withNewScope {
+          for tp in typeParams {
+            try currentScope.defineType(tp.name, type: .genericParameter(name: tp.name))
+          }
+          return try args.map { try resolveTypeNode($0) }
+        }
         let isTraitTarget = visibleTraitInfo(baseName) != nil
         let genericSelfType: Type
         if isTraitTarget {
@@ -2060,8 +2094,23 @@ extension TypeChecker {
           // is out of scope. The per-conformance materialization records the
           // same identity later; a template left trait-less here was callable
           // with the trait never imported.
+          // Identity receivers keep the legacy universal registration; only a
+          // SPECIALIZED receiver (`given[K, V, R] LazyView[Pair[K, V], R]`)
+          // carries its pattern, and only it takes the pattern-unified
+          // resolution path.
+          let ownerPatternArgs: [Type] = {
+            let identity = genericSelfArgs.count == typeParams.count
+              && zip(genericSelfArgs, typeParams).allSatisfy { arg, tp in
+                if case .genericParameter(let name) = arg {
+                  return name == tp.name
+                }
+                return false
+              }
+            return identity ? [] : genericSelfArgs
+          }()
           genericExtensionMethods[genericOwnerKey]!.append(GenericExtensionMethodTemplate(
             typeParams: stampedTypeParameters(typeParams),
+            selfTypeArgs: ownerPatternArgs,
             method: registeredMethod,
             conformanceTraitName: providingTrait.flatMap { context.getName($0) },
             conformanceTraitDefId: providingTrait,

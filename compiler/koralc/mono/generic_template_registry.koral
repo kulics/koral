@@ -296,6 +296,7 @@ public type mutable GenericTemplateRegistry(
 given GenericTemplateRegistry {
     private select_extension_method(
         self,
+        context: CompilerContext,
         templates: List[GenericExtensionMethodTemplate],
         method_name: String,
         method_type_arg_count: Option[Int],
@@ -325,7 +326,27 @@ given GenericTemplateRegistry {
             // `selectExtensionTemplate`'s `ext.typeParams.count !=
             // extensionTypeArgCount`).
             if not template_ref.owner_args.is_empty() then {
-                if template_ref.owner_args != extension_type_args then {
+                if type_has_generic_parameter_list(template_ref.owner_args) then {
+                    // 特殊化接收者的模式（`LazyView[Pair[K, V], R]`）：按位置合一。
+                    if template_ref.owner_args.count() != extension_type_args.count() then {
+                        continue;
+                    };
+                    let mutable matched = true;
+                    let mutable probe = Dict[String, Type].new();
+                    for pair in template_ref.owner_args.lazy().zip[
+                        Type,
+                        ListIterator[Type],
+                        List[Type],
+                    ](extension_type_args) then {
+                        if not unify_owner_pattern_types(context, pair.first, pair.second, probe) then {
+                            matched = false;
+                            break;
+                        };
+                    };
+                    if not matched then {
+                        continue;
+                    };
+                } else if template_ref.owner_args != extension_type_args then {
                     continue;
                 };
             } else if template_ref.type_params.count() != extension_type_args.count() then {
@@ -740,6 +761,7 @@ given GenericTemplateRegistry {
 
     public lookup_extension_method(
         self,
+        context: CompilerContext,
         owner: MethodOwner,
         method_name: String,
         method_type_arg_count: Option[Int],
@@ -748,6 +770,7 @@ given GenericTemplateRegistry {
         when self.extension_methods.get(owner) in {
             .Some(templates) then {
                 return self.select_extension_method(
+                    context,
                     templates,
                     method_name,
                     method_type_arg_count,
@@ -805,5 +828,209 @@ given GenericTemplateRegistry {
             .None() then {},
         };
         return Option[GenericExtensionMethodTemplate].None();
+    };
+};
+
+/// 类型树里是否含泛型参数叶子。
+public let type_has_generic_parameter_list(args: List[Type]): Bool = {
+    for arg in args then {
+        if type_has_generic_parameter(arg) then {
+            return true;
+        };
+    };
+    return false;
+};
+
+/// 类型树里是否含泛型参数叶子。
+public let type_has_generic_parameter(t: Type): Bool = {
+    return when t in {
+        .GenericParameter(_) then true,
+        .GenericStruct(_, args) or .GenericEnum(_, args) then {
+            for arg in args then {
+                if type_has_generic_parameter(arg) then {
+                    return true;
+                };
+            };
+            false
+        },
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .WeakReferenceType(inner)
+        or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then {
+            type_has_generic_parameter(inner)
+        },
+        _ then false,
+    };
+};
+
+/// （模板 DefId, 存储实参）视图：物化泛型实例（`Pair_I_Std_..._String_d259
+/// [Int, String]`，即 `Pair[Int, String]` 的 `.StructureType` 形）拆回模板
+/// 应用形；非实例化形回 None。
+private let instantiation_shape_view(
+    context: CompilerContext,
+    t: Type,
+): Option[Pair[DefId, List[Type]]] = {
+    let def_id = when t in {
+        .StructureType(d) or .EnumType(d) then d,
+        _ then def_id_invalid(),
+    };
+    if not def_id.is_valid() then {
+        return Option[Pair[DefId, List[Type]]].None();
+    };
+    let tpl = context.get_template_def_id(def_id);
+    if not tpl.is_valid() or tpl == def_id then {
+        return Option[Pair[DefId, List[Type]]].None();
+    };
+    return when context.get_type_arguments(def_id) in {
+        .Some(args) then Option[Pair[DefId, List[Type]]].Some(Pair(tpl, args)),
+        .None() then Option[Pair[DefId, List[Type]]].None(),
+    };
+};
+
+/// 接收者模式（`Pair[K, V]` 等）与具体实参的结构合一，绑定名入表；
+/// 结构不符回 false。
+///
+/// 物化实例（`.StructureType` 形）与模板应用（`.GenericStruct` 形）是同一
+/// 形状的两个阶段：按模板**声明**配对、递归入存储实参合一——否则模式只认
+/// 未物化形，单态化期统一静默失败（`expected Pair[K, V], got
+/// Pair_I_...[Int, String]`）。绑定名捕获**原形**（体代入要见物化形），
+/// 分解只做配对。
+public let unify_owner_pattern_types(
+    context: CompilerContext,
+    pattern: Type,
+    actual: Type,
+    bindings: Dict[String, Type],
+): Bool = {
+    return when pattern in {
+        .GenericParameter(name) then {
+            when bindings.get(name) in {
+                .Some(existing) then existing == actual,
+                .None() then {
+                    bindings.insert(name, actual);
+                    true
+                },
+            }
+        },
+        .GenericStruct(p_tpl, p_args) then {
+            when actual in {
+                .GenericStruct(a_tpl, a_args) then {
+                    if p_tpl != a_tpl or p_args.count() != a_args.count() then {
+                        false
+                    } else {
+                        let mutable ok = true;
+                        for pair in p_args.lazy().zip[
+                            Type,
+                            ListIterator[Type],
+                            List[Type],
+                        ](a_args) then {
+                            if not unify_owner_pattern_types(context, pair.first, pair.second, bindings) then {
+                                ok = false;
+                                break;
+                            };
+                        };
+                        ok
+                    }
+                },
+                _ then when instantiation_shape_view(context, actual) in {
+                    .Some(view) then {
+                        if view.first != p_tpl or p_args.count() != view.second.count() then {
+                            false
+                        } else {
+                            let mutable ok = true;
+                            for pair in p_args.lazy().zip[
+                                Type,
+                                ListIterator[Type],
+                                List[Type],
+                            ](view.second) then {
+                                if not unify_owner_pattern_types(context, pair.first, pair.second, bindings) then {
+                                    ok = false;
+                                    break;
+                                };
+                            };
+                            ok
+                        }
+                    },
+                    .None() then false,
+                },
+            }
+        },
+        .GenericEnum(p_tpl, p_args) then {
+            when actual in {
+                .GenericEnum(a_tpl, a_args) then {
+                    if p_tpl != a_tpl or p_args.count() != a_args.count() then {
+                        false
+                    } else {
+                        let mutable ok = true;
+                        for pair in p_args.lazy().zip[
+                            Type,
+                            ListIterator[Type],
+                            List[Type],
+                        ](a_args) then {
+                            if not unify_owner_pattern_types(context, pair.first, pair.second, bindings) then {
+                                ok = false;
+                                break;
+                            };
+                        };
+                        ok
+                    }
+                },
+                _ then when instantiation_shape_view(context, actual) in {
+                    .Some(view) then {
+                        if view.first != p_tpl or p_args.count() != view.second.count() then {
+                            false
+                        } else {
+                            let mutable ok = true;
+                            for pair in p_args.lazy().zip[
+                                Type,
+                                ListIterator[Type],
+                                List[Type],
+                            ](view.second) then {
+                                if not unify_owner_pattern_types(context, pair.first, pair.second, bindings) then {
+                                    ok = false;
+                                    break;
+                                };
+                            };
+                            ok
+                        }
+                    },
+                    .None() then false,
+                },
+            }
+        },
+        .ReferenceType(p_inner) then {
+            when actual in {
+                .ReferenceType(a_inner) then unify_owner_pattern_types(context, p_inner, a_inner, bindings),
+                _ then false,
+            }
+        },
+        .MutableReferenceType(p_inner) then {
+            when actual in {
+                .MutableReferenceType(a_inner) then unify_owner_pattern_types(context, p_inner, a_inner, bindings),
+                _ then false,
+            }
+        },
+        .WeakReferenceType(p_inner) then {
+            when actual in {
+                .WeakReferenceType(a_inner) then unify_owner_pattern_types(context, p_inner, a_inner, bindings),
+                _ then false,
+            }
+        },
+        .MutableWeakReferenceType(p_inner) then {
+            when actual in {
+                .MutableWeakReferenceType(a_inner) then unify_owner_pattern_types(context, p_inner, a_inner, bindings),
+                _ then false,
+            }
+        },
+        .PointerType(p_inner) then {
+            when actual in {
+                .PointerType(a_inner) then unify_owner_pattern_types(context, p_inner, a_inner, bindings),
+                _ then false,
+            }
+        },
+        .MutablePointerType(p_inner) then {
+            when actual in {
+                .MutablePointerType(a_inner) then unify_owner_pattern_types(context, p_inner, a_inner, bindings),
+                _ then false,
+            }
+        },
+        _ then pattern == actual,
     };
 };

@@ -1,0 +1,210 @@
+using "std" { ... };
+// ============================================================================
+// std.net - UnixSocket / UnixListener Types
+// ============================================================================
+// Provides: UnixSocket, UnixListener
+// Access via: using "std/net" { ... };
+// ============================================================================
+
+using "std/io" { Reader, Writer, IoError };
+
+/// A Unix-domain stream socket (AF_UNIX) connected to a filesystem path.
+/// Sendable contract: handoff to a worker thread is idiomatic; concurrent use
+/// of one socket is the caller's framing responsibility.
+public type unsafe sendable mutable UnixSocket(private sock_fd: Int64);
+
+/// Drop conformance: closes the socket when the connection is dropped.
+given UnixSocket: Drop {
+
+    /// Automatically close the socket when UnixSocket is dropped.
+    drop(self): Void = {
+        if self.sock_fd >= 0 then {
+            unsafe { __koral_socket_close(self.sock_fd) };
+        };
+    };
+};
+
+/// Connect to a path, query the fd, and shut the connection down.
+given UnixSocket {
+
+    /// Returns the underlying OS socket file descriptor.
+    public fd(self): Int = Int(self.sock_fd);
+
+    /// Connect to a Unix-domain socket at `path`.
+    /// Flow: create socket → connect
+    /// On any failure, closes the fd and returns Error.
+    public connect(path: String): Result[UnixSocket] = {
+        let fd = unsafe { __koral_socket_create_unix() };
+        if fd < 0 then {
+            return Result[UnixSocket].Error(last_error_message());
+        };
+        let rc = unsafe {
+            __koral_socket_connect_unix(fd, path.borrow_ptr(), UInt64(path.count()))
+        };
+        if rc != 0 then {
+            unsafe { __koral_socket_close(fd) };
+            return Result[UnixSocket].Error(last_error_message());
+        };
+        return Result[UnixSocket].Ok(UnixSocket(fd));
+    };
+
+    /// Shut down the connection's read side, write side, or both.
+    public shutdown(self, how: Shutdown): Result[Void] = {
+        let how_int: Int32 = when how in {
+            .Read() then Int32(0),
+            .Write() then Int32(1),
+            .Both() then Int32(2),
+        };
+        let result = unsafe { __koral_socket_shutdown(self.sock_fd, how_int) };
+        if result != 0 then {
+            if is_not_connected_error(socket_error_code()) then {
+                return Result[Void].Ok({});
+            };
+            return Result[Void].Error(last_error_message());
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+/// Reader conformance: reads incoming bytes, reporting Ok(0) once the peer closes the connection.
+given UnixSocket: Reader {
+
+    /// Reader trait: read bytes into into[range].
+    /// Returns Ok(0) on EOF (peer closed connection).
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        let start = 0;
+        let end = into.count();
+        if end <= start then {
+            return Result[Int].Ok(0);
+        };
+        let n = unsafe {
+            let data_ptr = into.elements() + start;
+            __koral_socket_recv(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
+        };
+        if n < 0 then {
+            return Result[Int].Error(last_error_message());
+        };
+        return Result[Int].Ok(Int(n));
+    };
+};
+
+/// Writer conformance: sends bytes to the connected peer.
+given UnixSocket: Writer {
+
+    /// Writer trait: write bytes from from[range] into the connection.
+    public write(self, from: []UInt8 =): Result[Int] = {
+        let start = 0;
+        let end = from.count();
+        if end <= start then {
+            return Result[Int].Ok(0);
+        };
+        let n = unsafe {
+            let data_ptr = from.elements() + start;
+            __koral_socket_send(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
+        };
+        if n < 0 then {
+            return Result[Int].Error(last_error_message());
+        };
+        return Result[Int].Ok(Int(n));
+    };
+
+    /// Writer trait: flush. Unix stream sockets have no user-space buffer, so
+    /// this is a no-op.
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+/// A Unix-domain listening socket bound to a filesystem path.
+/// Created by UnixListener.bind(); the socket file itself belongs to the
+/// caller -- remove a stale one before rebinding, and remove it after use.
+/// Sendable contract: handoff to a worker thread is idiomatic (the classic
+/// accept-loop handoff); concurrent use of one listener is the caller's
+/// framing responsibility.
+public type unsafe sendable mutable UnixListener(
+    private fd_raw: Int64,
+    // `set_accept_timeout` 的截止时长；`None` = 无限等待。
+    mutable accept_deadline: Option[Duration],
+);
+
+/// Drop conformance: closes the listening socket.
+given UnixListener: Drop {
+
+    /// Automatically close the socket when UnixListener is dropped.
+    drop(self): Void = {
+        if self.fd_raw >= 0 then {
+            unsafe { __koral_socket_close(self.fd_raw) };
+        };
+    };
+};
+
+/// Bind a path, set the accept deadline, and accept connections.
+given UnixListener {
+
+    /// Returns the underlying OS socket file descriptor.
+    public fd(self): Int = Int(self.fd_raw);
+
+    /// Bind `path` and listen for connections.
+    /// The path must not already exist: the bind never unlinks a file the
+    /// caller may still own. Remove a stale socket file before rebinding.
+    public bind(path: String): Result[UnixListener] = {
+        let fd = unsafe { __koral_socket_create_unix() };
+        if fd < 0 then {
+            return Result[UnixListener].Error(last_error_message());
+        };
+        let bind_result = unsafe {
+            __koral_socket_bind_unix(fd, path.borrow_ptr(), UInt64(path.count()))
+        };
+        if bind_result != 0 then {
+            unsafe { __koral_socket_close(fd) };
+            return Result[UnixListener].Error(last_error_message());
+        };
+        let listen_result = unsafe { __koral_socket_listen(fd, 64) };
+        if listen_result != 0 then {
+            unsafe { __koral_socket_close(fd) };
+            return Result[UnixListener].Error(last_error_message());
+        };
+        return Result[UnixListener].Ok(UnixListener(fd, Option[Duration].None()));
+    };
+
+    /// Set the accept deadline: `accept` gives up after `timeout` and reports
+    /// `IoError.TimedOut()`. `None` restores the blocking accept.
+    public set_accept_timeout(self, timeout: Option[Duration]): Result[Void] = {
+        when timeout in {
+            .Some(d) then {
+                if d.as_milliseconds() < 0 then {
+                    return Result[Void].Error("set_accept_timeout negative timeout");
+                };
+            },
+            .None() then {},
+        };
+        self.accept_deadline = timeout;
+        return Result[Void].Ok({});
+    };
+
+    /// The accept deadline set by `set_accept_timeout`, or `None` when accept
+    /// blocks without one.
+    public accept_timeout(self): Option[Duration] = self.accept_deadline;
+
+    /// Accept a connection. Blocks until a client connects, or until the
+    /// accept deadline set by `set_accept_timeout` expires.
+    public accept(self): Result[UnixSocket] = {
+        when self.accept_deadline in {
+            .Some(d) then {
+                let ready = unsafe {
+                    __koral_socket_wait_readable(self.fd_raw, d.as_milliseconds())
+                };
+                if ready == 0 then {
+                    return Result[UnixSocket].Error(IoError.TimedOut());
+                };
+                if ready < 0 then {
+                    return Result[UnixSocket].Error(IoError.Other(last_error_message()));
+                };
+            },
+            .None() then {},
+        };
+        let new_fd = unsafe { __koral_socket_accept_unix(self.fd_raw) };
+        if new_fd < 0 then {
+            return Result[UnixSocket].Error(last_error_message());
+        };
+        return Result[UnixSocket].Ok(UnixSocket(new_fd));
+    };
+};

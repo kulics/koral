@@ -1,0 +1,326 @@
+using "std" { ... };
+// ============================================================================
+// std.os - Glob
+// ============================================================================
+// Provides: match_glob, glob
+// Access via: using "std/os" { ... };
+// ============================================================================
+
+// Shell-style glob matching (Go `filepath.Match` + `filepath.Glob` semantics):
+// `*` matches any run of non-separator runes, `?` one non-separator rune,
+// `[abc]` / `[a-z]` / `[!abc]` a character class, `\` escapes the next rune.
+// Both `*` and `?` stop at the path separator, so a pattern matches within one
+// path segment per piece. `[[:alpha:]]` classes are not supported.
+
+/// UTF-8 sequence width from a lead byte (valid UTF-8 assumed: `String`
+/// carries the invariant).
+private let glob_rune_width(b0: UInt8): Int = if b0 < 128 then 1
+else if b0 < 224 then 2
+else if b0 < 240 then 3
+else 4;
+
+/// Decode the rune value at byte offset `i`; returns (value, width).
+private let glob_rune_at(s: String, i: Int): Pair[UInt32, Int] = unsafe {
+    let b0 = s[i];
+    if b0 < 128 then {
+        return Pair(UInt32(b0), 1);
+    };
+    if b0 < 224 then {
+        let v = ((UInt32(b0) & 31) << 6) | (UInt32(s[i + 1]) & 63);
+        return Pair(v, 2);
+    };
+    if b0 < 240 then {
+        let v = ((UInt32(b0) & 15) << 12) | ((UInt32(s[i + 1]) & 63) << 6)
+            | (UInt32(s[i + 2]) & 63);
+        return Pair(v, 3);
+    };
+    let v = ((UInt32(b0) & 7) << 18) | ((UInt32(s[i + 1]) & 63) << 12)
+        | ((UInt32(s[i + 2]) & 63) << 6) | (UInt32(s[i + 3]) & 63);
+    return Pair(v, 4);
+};
+
+/// Is `c` a path separator (`/` anywhere, plus the host separator)?
+private let glob_is_sep(c: UInt8): Bool = c == 47 or c == path_separator()[0];
+
+/// Does `seg` carry any glob metacharacter (making it a pattern segment)?
+private let glob_segment_has_meta(seg: String): Bool = {
+    let mutable i = 0;
+    while i < seg.count() then {
+        let b = seg[i];
+        if b == 42 or b == 63 or b == 91 or b == 92 then {
+            return true;
+        };
+        i += 1;
+    };
+    return false;
+};
+
+/// Match one `[...]` class at `p` (past the opening `[`) against the rune
+/// value `cp`. Returns the class match and the byte offset just past `]`;
+/// `Pair(false, 0)` when the class is unclosed (malformed).
+private let glob_class_match(
+    pat: String,
+    p: Int,
+    cp: UInt32,
+): Pair[Bool, Int] = {
+    let plen = pat.count();
+    let mutable i = p;
+    let mutable negated = false;
+    if i < plen and (pat[i] == 33 or pat[i] == 94) then {
+        negated = true;
+        i += 1;
+    };
+    let mutable matched = false;
+    let mutable first = true;
+    while i < plen then {
+        if pat[i] == 93 and not first then {
+            let matched_out = if negated then not matched else matched;
+            return Pair(matched_out, i + 1);
+        };
+        first = false;
+        // One class element: `\x` or a rune, optionally `..hi` ranged.
+        let mutable lo_v = UInt32(0);
+        let mutable lo_w = 1;
+        if pat[i] == 92 then {
+            i += 1;
+            if i >= plen then {
+                return Pair(false, 0);
+            };
+            let r = glob_rune_at(pat, i);
+            lo_v = r.first;
+            lo_w = r.second;
+            i += lo_w;
+        } else {
+            let r = glob_rune_at(pat, i);
+            lo_v = r.first;
+            lo_w = r.second;
+            i += lo_w;
+        };
+        let mutable hi_v = lo_v;
+        if i + 1 < plen and pat[i] == 45 and pat[i + 1] != 93 then {
+            i += 1;
+            if pat[i] == 92 then {
+                i += 1;
+                if i >= plen then {
+                    return Pair(false, 0);
+                };
+            };
+            let r = glob_rune_at(pat, i);
+            hi_v = r.first;
+            i += r.second;
+        };
+        if cp >= lo_v and cp <= hi_v then {
+            matched = true;
+        };
+    };
+    // Ran out before `]` -- malformed.
+    return Pair(false, 0);
+};
+
+/// Match `name` against the shell-style glob `pattern` in full. A malformed
+/// pattern (unclosed `[`, trailing `\`) never matches.
+public let match_glob(pattern: String, name: String): Bool = {
+    let plen = pattern.count();
+    let nlen = name.count();
+    let mutable p = 0;
+    let mutable n = 0;
+    // The most recent `*` position (byte offset in pattern) and the earliest
+    // name position it may retry from -- classic wildcard backtracking.
+    let mutable star_p = -1;
+    let mutable star_n = -1;
+    while n < nlen then {
+        let mutable consumed = false;
+        if p < plen then {
+            let c = pattern[p];
+            if c == 42 then {
+                // `*`: remember and start by matching nothing.
+                star_p = p;
+                star_n = n;
+                p += 1;
+                consumed = true;
+            } else if c == 63 then {
+                // `?`: one non-separator rune.
+                if not glob_is_sep(name[n]) then {
+                    n += glob_rune_width(name[n]);
+                    p += 1;
+                    consumed = true;
+                };
+            } else if c == 91 then {
+                let r = glob_class_match(pattern, p + 1, glob_rune_at(name, n).first);
+                if r.second != 0 and r.first and not glob_is_sep(name[n]) then {
+                    n += glob_rune_width(name[n]);
+                    p = r.second;
+                    consumed = true;
+                };
+            } else if c == 92 then {
+                // `\x`: one literal rune.
+                p += 1;
+                if p < plen then {
+                    let pr = glob_rune_at(pattern, p);
+                    let nr = glob_rune_at(name, n);
+                    if pr.first == nr.first then {
+                        n += nr.second;
+                        p += pr.second;
+                        consumed = true;
+                    };
+                };
+            } else {
+                // A literal rune; separators match literally here.
+                let pr = glob_rune_at(pattern, p);
+                let nr = glob_rune_at(name, n);
+                if pr.first == nr.first then {
+                    n += nr.second;
+                    p += pr.second;
+                    consumed = true;
+                };
+            };
+        };
+        if consumed then {
+            continue;
+        };
+        // Mismatch (or pattern exhausted with name left): retry from a `*`.
+        if star_p >= 0 then {
+            let absorbed = glob_rune_width(name[star_n]);
+            if glob_is_sep(name[star_n]) then {
+                return false;
+            };
+            star_n += absorbed;
+            if star_n > nlen then {
+                return false;
+            };
+            n = star_n;
+            p = star_p + 1;
+            continue;
+        };
+        return false;
+    };
+    while p < plen and pattern[p] == 42 then {
+        p += 1;
+    };
+    return p == plen;
+};
+
+/// Split `pattern` into path segments on `/` and the host separator. An empty
+/// first segment marks an absolute pattern; trailing empty segments (a
+/// trailing separator) drop.
+private let glob_split_segments(pattern: String): List[String] = {
+    let mutable segs = List[String].new();
+    let mutable cur = StringBuilder.new();
+    let mutable i = 0;
+    while i < pattern.count() then {
+        let b = pattern[i];
+        if glob_is_sep(b) then {
+            segs.push(cur.to_string());
+            cur = StringBuilder.new();
+            i += 1;
+        } else {
+            cur.push_string(pattern.substring(i..<(i + 1)));
+            i += 1;
+        };
+    };
+    segs.push(cur.to_string());
+    while segs.count() > 1 and segs[segs.count() - 1].is_empty() then {
+        let _ = segs.pop();
+    };
+    return segs;
+};
+
+/// Is `seg` malformed (unclosed `[`, trailing `\`)?
+private let glob_segment_is_bad(seg: String): Bool = {
+    let mutable i = 0;
+    let mut_len = seg.count();
+    while i < mut_len then {
+        if seg[i] == 92 then {
+            i += 1;
+            if i >= mut_len then {
+                return true;
+            };
+            i += glob_rune_width(seg[i]);
+        } else if seg[i] == 91 then {
+            // Scan for the closing `]` with class-element escapes.
+            let r = glob_class_match(seg, i + 1, UInt32(0xFFFFFFFF));
+            if r.second == 0 then {
+                return true;
+            };
+            i = r.second;
+        } else {
+            i += glob_rune_width(seg[i]);
+        };
+    };
+    return false;
+};
+
+/// Walk `base` matching `segs[i..]`, collecting matches into `out`.
+private let glob_walk(
+    base: Path,
+    segs: List[String],
+    i: Int,
+    out: List[Path],
+): Void = {
+    if i >= segs.count() then {
+        if path_exists(base) then {
+            out.push(base);
+        };
+        return;
+    };
+    let seg = segs[i];
+    let last = i + 1 >= segs.count();
+    if not glob_segment_has_meta(seg) then {
+        let candidate = base.join(seg);
+        if last then {
+            if path_exists(candidate) then {
+                out.push(candidate);
+            };
+        } else when file_info(candidate) in {
+            .Ok(info) then {
+                if info.is_dir() then {
+                    glob_walk(candidate, segs, i + 1, out);
+                };
+            },
+            .Error(_) then {},
+        };
+        return;
+    };
+    // A pattern segment: list `base` and filter by the segment.
+    when read_dir(base) in {
+        .Ok(entries) then {
+            for entry in entries then {
+                if match_glob(seg, entry.name()) then {
+                    if last then {
+                        out.push(entry.path());
+                    } else if entry.is_dir() then {
+                        glob_walk(entry.path(), segs, i + 1, out);
+                    };
+                };
+            };
+        },
+        .Error(_) then {},
+    };
+};
+
+/// Collect the paths matching the shell-style glob `pattern`, in sorted
+/// order. A pattern piece with no metacharacters is used literally; a missing
+/// directory simply produces no matches. A malformed pattern (unclosed `[`,
+/// trailing `\`) is an error.
+public let glob(pattern: String): Result[List[Path]] = {
+    if pattern.is_empty() then {
+        return Result[List[Path]].Ok(List[Path].new());
+    };
+    let segs = glob_split_segments(pattern);
+    for seg in segs then {
+        if glob_segment_is_bad(seg) then {
+            return Result[List[Path]].Error("glob: invalid pattern '\(pattern)'");
+        };
+    };
+    let mutable is_abs = segs.count() > 0 and segs[0].is_empty();
+    let mutable base = if is_abs then path_separator().to_path() else ".".to_path();
+    let mutable i = if is_abs then 1 else 0;
+    while i < segs.count() and not glob_segment_has_meta(segs[i]) then {
+        base = base.join(segs[i]);
+        i += 1;
+    };
+    let mutable out = List[Path].new();
+    glob_walk(base, segs, i, out);
+    out.sort_by((p) => p.to_string());
+    return Result[List[Path]].Ok(out);
+};

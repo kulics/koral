@@ -6,12 +6,18 @@ using "std" { ... };
 // Access via: using "std/net" { ... };
 // ============================================================================
 
+using "std/io" { IoError };
+
 /// TCP listening socket that accepts incoming connections.
 /// Created by TcpListener.bind(); the socket is closed when the listener is dropped.
 /// Sendable contract: handoff to a worker thread is idiomatic (the classic
 /// accept-loop handoff); concurrent use of one listener is the caller's
 /// framing responsibility.
-public type unsafe sendable mutable TcpListener(private fd_raw: Int64);
+public type unsafe sendable mutable TcpListener(
+    private fd_raw: Int64,
+    // `set_accept_timeout` 的截止时长；`None` = 无限等待。
+    mutable accept_deadline: Option[Duration],
+);
 
 /// Drop conformance: closes the listening socket when the listener is dropped.
 given TcpListener: Drop {
@@ -96,12 +102,48 @@ given TcpListener {
             return Result[TcpListener].Error(last_error_message());
         };
 
-        return Result[TcpListener].Ok(TcpListener(fd));
+        return Result[TcpListener].Ok(TcpListener(fd, Option[Duration].None()));
     };
 
-    /// Accept a connection. Blocks until a client connects.
+    /// Set the accept deadline: `accept` gives up after `timeout` and reports
+    /// `IoError.TimedOut()`. `None` restores the blocking accept.
+    public set_accept_timeout(self, timeout: Option[Duration]): Result[Void] = {
+        when timeout in {
+            .Some(d) then {
+                if d.as_milliseconds() < 0 then {
+                    return Result[Void].Error("set_accept_timeout negative timeout");
+                };
+            },
+            .None() then {},
+        };
+        self.accept_deadline = timeout;
+        return Result[Void].Ok({});
+    };
+
+    /// The accept deadline set by `set_accept_timeout`, or `None` when accept
+    /// blocks without one.
+    public accept_timeout(self): Option[Duration] = self.accept_deadline;
+
+    /// Accept a connection. Blocks until a client connects, or until the
+    /// accept deadline set by `set_accept_timeout` expires.
     /// Returns a Pair of (TcpSocket, SocketAddr) on success.
     public accept(self): Result[Pair[TcpSocket, SocketAddr]] = {
+        when self.accept_deadline in {
+            .Some(d) then {
+                let ready = unsafe {
+                    __koral_socket_wait_readable(self.fd_raw, d.as_milliseconds())
+                };
+                if ready == 0 then {
+                    return Result[Pair[TcpSocket, SocketAddr]].Error(IoError.TimedOut());
+                };
+                if ready < 0 then {
+                    return Result[Pair[TcpSocket, SocketAddr]].Error(
+                        IoError.Other(last_error_message()),
+                    );
+                };
+            },
+            .None() then {},
+        };
         // Allocate a 128-byte buffer for the peer address
         let addr_buf = unsafe { alloc_memory[UInt8](128) };
         defer unsafe { dealloc_memory(addr_buf) };

@@ -286,6 +286,13 @@ public trait Clone {
 
 ## Types
 ```koral
+/// Ordering direction for heaps and priority queues: `Min()` keeps the
+/// smallest value at the top, `Max()` the greatest.
+public type Order {
+    Min(),
+    Max(),
+};
+
 /// A NUL-terminated byte string for handing text to C APIs that take `char*`.
 ///
 /// `String` promises no trailing NUL (its window may end anywhere in its
@@ -2788,6 +2795,12 @@ given[K: Hash, V: Any] Dict[K, V]: Default {
     public default(): Self;
 };
 
+/// `Eq` for `Dict[K, V]`: same keys with equal values, order-independent.
+given[K: Hash, V: Eq] Dict[K, V]: Eq {
+    /// Whether two dicts hold the same keys mapped to equal values.
+    public equals(self, other: Dict[K, V]): Bool;
+};
+
 /// `Iterator` for `DictIterator[K, V]`: yields key/value pairs in unspecified order.
 given[K: Hash, V: Any] DictIterator[K, V]: Iterator[Pair[K, V]] {
     /// Yield the next key/value pair, or `None` after the last entry.
@@ -3123,6 +3136,19 @@ given[T: Hash, R: Iterator[T]] LazyView[T, R] {
     public to_frozen_set(self): FrozenSet[T];
 };
 
+/// Dict-collecting terminal for `LazyView[Pair[K, V], R]` of key/value pairs.
+given[K: Hash, V: Any, R: Iterator[Pair[K, V]]] LazyView[Pair[K, V], R] {
+    /// Collect every pair into a new `Dict[K, V]`; a later duplicate key
+    /// overwrites the earlier value (`insert` semantics). The pipeline stays
+    /// usable.
+    public to_dict(self): Dict[K, V];
+    /// Collect every pair into an immutable `FrozenDict[K, V]` snapshot that
+    /// can cross threads (the conditional rule: `FrozenDict[K, V]` is sendable
+    /// only when `K` and `V` are); a later duplicate key overwrites the
+    /// earlier value. The pipeline stays usable.
+    public to_frozen_dict(self): FrozenDict[K, V];
+};
+
 /// Summation terminal for `LazyView[T, R]` of `Add[T] and Zero` elements.
 given[T: Add[T] and Zero, R: Iterator[T]] LazyView[T, R] {
     /// The sum of every element via `Add`, or `T.zero()` when the pipeline is empty.
@@ -3248,8 +3274,13 @@ given[T: Any] List[T] {
     /// Stable: elements with equal keys keep their relative order.
     public sort_by[K: Ord](self, key: (T) -> K): Void;
     /// Binary search by the key `key` extracts; the list must already be sorted by that key.
-    /// Returns `(index, true)` when found, `(insertion_point, false)` otherwise. O(log n).
+    /// Returns the earliest `(index, true)` when found, `(insertion_point, false)` otherwise.
+    /// O(log n).
     public binary_search_by[K: Ord](self, key: (T) -> K, target: K): Pair[Int, Bool];
+    /// Binary search past the equal range by the key `key` extracts; the list must
+    /// already be sorted by that key. Returns the first index whose key compares
+    /// greater than `target` (the count when none). O(log n).
+    public binary_search_upper_by[K: Ord](self, key: (T) -> K, target: K): Int;
 };
 
 /// Raw-pointer accessors for `List[T]` of `foreign` elements (the FFI boundary).
@@ -3305,6 +3336,19 @@ given[T: Eq] List[T] {
     /// Return the index of the last element equal to `value`, or `None` when
     /// absent. O(n).
     public find_last(self, value: T): Option[Int];
+    /// Return the index of the first occurrence of the subsequence `pat`,
+    /// starting at element index `from`. An empty `pat` matches at `from`
+    /// itself (so `find_slice([], from = 0)` is `Some(0)`), mirroring
+    /// `String.find`; a negative or past-the-count `from` yields `None`,
+    /// never a panic. O(n·m).
+    public find_slice(self, pat: []T, from: Int = 0): Option[Int];
+    /// Whether the subsequence `pat` occurs in the list (the empty pattern
+    /// occurs in every list).
+    public contains_slice(self, pat: []T): Bool;
+    /// Count non-overlapping occurrences of the subsequence `pat` (Go
+    /// `bytes.Count` / Python `str.count` semantics). An empty `pat` counts
+    /// `count + 1` boundary positions, matching Go/Python. O(n·m).
+    public count_slice(self, pat: []T): Int;
     /// Removes consecutive duplicate elements. O(n).
     /// For global dedup, sort first then call dedup.
     public dedup(self): Void;
@@ -3328,8 +3372,11 @@ given[T: Any] List[T] {};
 /// Ordering operations on `List[T]` of `Ord` elements.
 given[T: Ord] List[T] {
     /// Binary search on a sorted list. O(log n).
-    /// Returns `(index, true)` if found, `(insertion_point, false)` if not found.
+    /// Returns the earliest `(index, true)` if found, `(insertion_point, false)` if not found.
     public binary_search(self, target: T): Pair[Int, Bool];
+    /// Binary search past the equal range on a sorted list. Returns the first index
+    /// whose element compares greater than `target` (the count when none). O(log n).
+    public binary_search_upper(self, target: T): Int;
     /// Sort in place in ascending order using the `Ord` trait.
     /// Stable: equal elements keep their relative order.
     public sort(self): Void;
@@ -3372,6 +3419,18 @@ given[T: Eq] FrozenList[T] {
     /// Return the index of the last element equal to `value`, or `None` when
     /// absent. O(n).
     public find_last(self, value: T): Option[Int];
+    /// Return the index of the first occurrence of the subsequence `pat`,
+    /// starting at element index `from`. An empty `pat` matches at `from`
+    /// itself, mirroring `String.find`; a negative or past-the-count `from`
+    /// yields `None`, never a panic. O(n·m).
+    public find_slice(self, pat: []T, from: Int = 0): Option[Int];
+    /// Whether the subsequence `pat` occurs in the list (the empty pattern
+    /// occurs in every list).
+    public contains_slice(self, pat: []T): Bool;
+    /// Count non-overlapping occurrences of the subsequence `pat` (Go
+    /// `bytes.Count` / Python `str.count` semantics). An empty `pat` counts
+    /// `count + 1` boundary positions, matching Go/Python. O(n·m).
+    public count_slice(self, pat: []T): Int;
 };
 
 /// `Iterator` for `FrozenListIterator[T]`: yields elements from index 0 upward.
@@ -3807,6 +3866,17 @@ given Rune {
     /// Convert an ASCII lowercase letter to uppercase; any other rune is
     /// returned unchanged.
     public to_ascii_uppercase(self): Rune;
+    /// Convert to Unicode lowercase using the simple (one-codepoint)
+    /// mapping; a rune without a simple mapping is returned unchanged.
+    /// Full-mapping expansions never happen (`ß` lowercases to `ß`, not `ss`).
+    public to_lowercase(self): Rune;
+    /// Convert to Unicode uppercase using the simple (one-codepoint)
+    /// mapping; a rune without a simple mapping is returned unchanged. One
+    /// deliberate corner (Rust `char::to_uppercase` semantics): `ß` (U+00DF)
+    /// maps to `ẞ` (U+1E9E) -- the UCD simple mapping leaves it unchanged,
+    /// which would render `STRAßE`; full-mapping expansions (`ß` → `SS`)
+    /// never happen.
+    public to_uppercase(self): Rune;
     /// Return whether the code point is a valid Unicode scalar value: at most
     /// U+10FFFF and not a surrogate.
     public is_valid(self): Bool;
@@ -3905,6 +3975,12 @@ given[T: Hash] Set[T]: Clone {
 given[T: Hash] Set[T]: Default {
     /// Return an empty set.
     public default(): Self;
+};
+
+/// `Eq` for `Set[T]`: same members, order-independent.
+given[T: Hash and Eq] Set[T]: Eq {
+    /// Whether two sets hold the same members.
+    public equals(self, other: Set[T]): Bool;
 };
 
 /// `Iterable` for `Set[T]`: iterates elements in unspecified order.
@@ -4172,6 +4248,17 @@ given String {
     /// Return a copy with each ASCII word titlecased: its first letter upper,
     /// the rest lower.
     public to_ascii_titlecase(self): String;
+    /// Return a copy with Unicode letters lowercased using the simple
+    /// (one-codepoint) mapping; the byte length may change (e.g. `ß` → `ẞ`
+    /// is 2 bytes → 3). Use `to_ascii_lowercase` for byte-preserving ASCII.
+    public to_lowercase(self): String;
+    /// Return a copy with Unicode letters uppercased using the simple
+    /// (one-codepoint) mapping; the byte length may change.
+    public to_uppercase(self): String;
+    /// Return whether two strings are equal under Unicode simple case
+    /// folding: rune by rune, two runes match when equal, or their simple
+    /// lowercase forms match, or their simple uppercase forms match.
+    public equals_ignore_case(self, other: String): Bool;
     /// Return the byte index of the first occurrence of `pat`, or `None` when
     /// absent; `from` names the byte index to search from (default 0). An
     /// empty pattern matches at `from` itself (so `find("")` is `Some(0)`),

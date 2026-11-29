@@ -1182,6 +1182,60 @@ given String {
         return String(s, UInt32(0), UInt32(len));
     };
 
+    /// Return a copy with Unicode letters lowercased using the simple
+    /// (one-codepoint) mapping; the byte length may change (e.g. `ß` → `ẞ`
+    /// is 2 bytes → 3). Use `to_ascii_lowercase` for byte-preserving ASCII.
+    public to_lowercase(self): String = {
+        let len = Int(self.len);
+        let mutable result = StringBuilder.with_capacity(len);
+        let mutable i = 0;
+        while i < len then {
+            let r = self.decode_rune_at(i);
+            result.push_rune(r.first.to_lowercase());
+            i = i + r.second;
+        };
+        return result.to_string();
+    };
+
+    /// Return a copy with Unicode letters uppercased using the simple
+    /// (one-codepoint) mapping; the byte length may change.
+    public to_uppercase(self): String = {
+        let len = Int(self.len);
+        let mutable result = StringBuilder.with_capacity(len);
+        let mutable i = 0;
+        while i < len then {
+            let r = self.decode_rune_at(i);
+            result.push_rune(r.first.to_uppercase());
+            i = i + r.second;
+        };
+        return result.to_string();
+    };
+
+    /// Return whether two strings are equal under Unicode simple case
+    /// folding: rune by rune, two runes match when equal, or their simple
+    /// lowercase forms match, or their simple uppercase forms match.
+    public equals_ignore_case(self, other: String): Bool = {
+        let len_a = Int(self.len);
+        let len_b = Int(other.len);
+        let mutable i = 0;
+        let mutable j = 0;
+        while i < len_a and j < len_b then {
+            let ra = self.decode_rune_at(i);
+            let rb = other.decode_rune_at(j);
+            let a = ra.first;
+            let b = rb.first;
+            if not (a == b
+                or a.to_lowercase() == b.to_lowercase()
+                or a.to_uppercase() == b.to_uppercase())
+            then {
+                return false;
+            };
+            i = i + ra.second;
+            j = j + rb.second;
+        };
+        return i == len_a and j == len_b;
+    };
+
     /// Return the byte index of the first occurrence of `pat`, or `None` when
     /// absent; `from` names the byte index to search from (default 0). An
     /// empty pattern matches at `from` itself (so `find("")` is `Some(0)`),

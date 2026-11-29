@@ -92,11 +92,13 @@ public type mutable ByteBuffer;
 public type sendable Discard;
 
 /// IO failure: `InvalidUtf8` for bad UTF-8, `WriteZero` for an empty write,
-/// `UnexpectedEof` for a stream ending mid-read, or `Other` with a detail message.
+/// `UnexpectedEof` for a stream ending mid-read, `TimedOut` for a deadline
+/// expiring, or `Other` with a detail message.
 public type sendable IoError {
     InvalidUtf8(),
     WriteZero(),
     UnexpectedEof(),
+    TimedOut(),
     Other(detail: String),
 };
 

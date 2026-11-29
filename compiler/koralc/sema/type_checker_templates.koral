@@ -636,7 +636,32 @@ given TypeChecker {
         owner_type_params: List[TypeParameter],
     ): List[Type] = {
         if not owner_type_params.is_empty() then {
-            return List[Type].new();
+            // 特殊化接收者（2026-11-29 定案，与 `given Box[Int]` 同待遇）：
+            // 只有**非恒等**的接收者携带模式（绑定名叶子，`given[K, V, R]
+            // LazyView[Pair[K, V], R]` -> [Pair[K, V], R]），解析端按模式合一
+            // 绑定；恒等形回退旧通用注册（空表）。trait 目标落空表同旧。
+            let args = self.receiver_type_args(target_type);
+            let mutable is_identity = args.count() == owner_type_params.count();
+            if is_identity then {
+                for pair in args.lazy().zip[
+                    TypeParameter,
+                    ListIterator[TypeParameter],
+                    List[TypeParameter],
+                ](owner_type_params) then {
+                    let leaf_matches = when pair.first in {
+                        .GenericParameter(name) then name == pair.second.name,
+                        _ then false,
+                    };
+                    if not leaf_matches then {
+                        is_identity = false;
+                        break;
+                    };
+                };
+            };
+            if is_identity then {
+                return List[Type].new();
+            };
+            return args;
         };
         // A trait-object target (`given [Tag] { … }` tool blocks) or a
         // modifier/reference target is universal whatever arguments it
@@ -1099,7 +1124,7 @@ given TypeChecker {
         let inner_type = inner_type_opt or return;
 
         for owner_key in keys then {
-            when self.storage.generic_templates.lookup_extension_method(
+            when self.storage.generic_templates.lookup_extension_method(self.context(), 
                 owner_key,
                 method_name,
                 Option[Int].None(),
@@ -1185,7 +1210,7 @@ given TypeChecker {
         };
         let inner_type = inner_type_opt or return;
         for owner_key in keys then {
-            when self.storage.generic_templates.lookup_extension_method(
+            when self.storage.generic_templates.lookup_extension_method(self.context(), 
                 owner_key,
                 method_name,
                 Option[Int].None(),
@@ -1326,6 +1351,7 @@ given TypeChecker {
             self.extension_template_key(normalized_base),
         ) is .Some(ext_templates) then {
             if select_extension_template(
+                self.context(),
                 ext_templates,
                 method_name,
                 Option[Int].Some(method_type_args_ref.count()),
@@ -1388,6 +1414,7 @@ given TypeChecker {
                         continue;
                     };
                     let matched_template = select_extension_template(
+                        self.context(),
                         trait_templates,
                         method_name,
                         Option[Int].Some(method_type_args_ref.count()),

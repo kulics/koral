@@ -1,0 +1,98 @@
+// EXPECT: net_connect_timeout_ok
+// EXPECT: net_accept_timeout_ok
+// 拨号/accept 超时（Go net.Dialer.Timeout / SetDeadline 同位）：
+// connect_timeout 给拨号设截止；set_accept_timeout 给 accept 设截止
+// （Option[Duration] 同 set_read_timeout 家族，None = 清除）；超时报
+// IoError.TimedOut()。
+
+using "std/net" { ... };
+using "std/io" { IoError };
+using "std/async" { ... };
+
+let is_timeout_error(e: Error): Bool = e.message() == "operation timed out";
+
+let main(): Void = {
+    // ========================================================================
+    // connect_timeout: succeeds against a live listener.
+    // ========================================================================
+    let listener = TcpListener.bind("127.0.0.1:0").expect("bind listener");
+    let server_addr = listener.local_addr().expect("listener local_addr");
+
+    let server_thread = run_task(
+        () => {
+            let pair = listener.accept().expect("server accept");
+            let _ = pair.first;
+        },
+    );
+    let client = TcpSocket.connect_timeout(server_addr.to_string(), 5s).expect(
+        "timed connect to live listener",
+    );
+    let _ = client;
+    let _ = server_thread.wait();
+
+    // A refused port is an error, not a timeout.
+    when TcpSocket.connect_timeout("127.0.0.1:1", 5s) in {
+        .Ok(_) then assert(false, "connect to port 1 should fail"),
+        .Error(e) then assert(
+            not is_timeout_error(e),
+            "refused connect is not a timeout",
+        ),
+    };
+
+    // A negative dial deadline is rejected.
+    let neg = Duration.new(seconds = Int64(0) - Int64(1), nanoseconds = Int64(0)).unwrap();
+    when TcpSocket.connect_timeout("127.0.0.1:1", neg) in {
+        .Ok(_) then assert(false, "negative timeout should fail"),
+        .Error(e) then assert(not is_timeout_error(e), "negative timeout is rejected"),
+    };
+    println("net_connect_timeout_ok");
+
+    // ========================================================================
+    // set_accept_timeout: an idle listener times out; the getter round-trips;
+    // a client arriving within the deadline is accepted.
+    // ========================================================================
+    let listener2 = TcpListener.bind("127.0.0.1:0").expect("bind listener2");
+    assert(listener2.accept_timeout().is_none(), "accept timeout starts unset");
+
+    listener2.set_accept_timeout(Option[Duration].Some(100ms)).expect(
+        "set accept timeout",
+    );
+    when listener2.accept_timeout() in {
+        .Some(d) then assert(d.as_milliseconds() == 100, "accept timeout getter round-trips"),
+        .None() then assert(false, "accept timeout should be Some"),
+    };
+
+    // No client: the deadline expires and accept reports TimedOut.
+    when listener2.accept() in {
+        .Ok(_) then assert(false, "idle accept should time out"),
+        .Error(e) then assert(is_timeout_error(e), "idle accept is a timeout"),
+    };
+
+    // Negative deadlines are rejected and leave the old value in place.
+    let neg2 = Duration.new(seconds = Int64(0) - Int64(1), nanoseconds = Int64(0)).unwrap();
+    when listener2.set_accept_timeout(Option[Duration].Some(neg2)) in {
+        .Ok(_) then assert(false, "negative accept timeout should fail"),
+        .Error(_) then assert(true, "negative accept timeout rejected"),
+    };
+    assert(listener2.accept_timeout().is_some(), "rejected set keeps the old deadline");
+
+    // A client arriving within the deadline is accepted normally.
+    let addr2 = listener2.local_addr().expect("listener2 local_addr");
+    let client_thread = run_task(
+        () => {
+            let _ = TcpSocket.connect(addr2.to_string());
+        },
+    );
+    when listener2.accept() in {
+        .Ok(pair) then {
+            let _ = pair.first;
+        },
+        .Error(e) then assert(false, "accept within deadline should succeed: \(e.message())"),
+    };
+    let _ = client_thread.wait();
+
+    // Clearing the deadline restores the blocking accept.
+    listener2.set_accept_timeout(Option[Duration].None()).expect("clear accept timeout");
+    assert(listener2.accept_timeout().is_none(), "accept timeout cleared");
+    println("net_accept_timeout_ok");
+};

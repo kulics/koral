@@ -21,6 +21,11 @@ let unsafe foreign __koral_mutex_unlock(mutex: *UInt8): Void;
 let unsafe foreign __koral_condvar_create(): *UInt8;
 let unsafe foreign __koral_condvar_destroy(cv: *UInt8): Void;
 let unsafe foreign __koral_condvar_wait(cv: *UInt8, mutex: *UInt8): Void;
+let unsafe foreign __koral_condvar_wait_timeout(
+    cv: *UInt8,
+    mutex: *UInt8,
+    budget_ms: Int64,
+): Int64;
 let unsafe foreign __koral_condvar_signal(cv: *UInt8): Void;
 let unsafe foreign __koral_condvar_broadcast(cv: *UInt8): Void;
 
@@ -77,6 +82,19 @@ given MutexCondvar {
     /// 注意：必须在 while 循环中检查条件谓词（防止虚假唤醒）
     public wait(self): Void =
         unsafe { __koral_condvar_wait(self.handle, self.mutex.handle) };
+
+    /// 释放绑定的 Mutex 并等待通知，至多 `budget`，被唤醒后重新获取 Mutex。
+    /// 返回**剩余**预算：零时长 = 超时，非零 = 提前醒来（含虚假唤醒）时余下的
+    /// 等待时间。把返回值再次传入可在谓词循环里累计出总等待——多次等待合起来
+    /// 从不超出原始预算。
+    public wait_timeout(self, budget: Duration): Duration = unsafe {
+        let remaining_ms = __koral_condvar_wait_timeout(
+            self.handle,
+            self.mutex.handle,
+            budget.as_milliseconds(),
+        );
+        return Duration(remaining_ms / 1000, (remaining_ms % 1000) * 1_000_000);
+    };
 
     /// 唤醒一个等待中的线程
     public notify(self): Void = unsafe { __koral_condvar_signal(self.handle) };

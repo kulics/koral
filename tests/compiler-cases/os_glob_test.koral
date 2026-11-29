@@ -1,0 +1,99 @@
+// EXPECT: glob_ok
+// glob：Shell 风格模式收集（Go filepath.Match/Glob 同位）——`*`/`?`/类/转义
+// 单段匹配、字面段直通、按序收集、坏模式报错。
+
+using "std/os" { ... };
+
+let main(): Void = {
+    // match_glob: literals anchor the whole string.
+    assert(match_glob("abc", "abc"), "literal match");
+    assert(not match_glob("abc", "abd"), "literal mismatch");
+    assert(not match_glob("abc", "abcd"), "literal anchors end");
+    assert(not match_glob("abc", "ab"), "literal anchors start");
+    assert(match_glob("", ""), "empty matches empty");
+    assert(not match_glob("", "a"), "empty does not match non-empty");
+
+    // `*` matches any run; `?` exactly one rune.
+    assert(match_glob("*", "anything"), "star matches anything");
+    assert(match_glob("*.txt", "notes.txt"), "star suffix");
+    assert(match_glob("a*c", "abbbbc"), "star middle");
+    assert(match_glob("a*", "a"), "star matches empty run");
+    assert(match_glob("?", "x"), "question one rune");
+    assert(not match_glob("?", "xy"), "question not two runes");
+    assert(not match_glob("?", ""), "question not zero runes");
+    assert(match_glob("?*", "xy"), "question plus star");
+
+    // Stars and question marks stop at the path separator.
+    assert(not match_glob("*", "a/b"), "star does not cross separator");
+    assert(not match_glob("a/*", "a/b/c"), "star does not cross nested separator");
+    assert(match_glob("a/*/c", "a/b/c"), "segment-wise star");
+    assert(match_glob("a/?/c", "a/b/c"), "segment-wise question");
+    assert(not match_glob("a/?/c", "a//c"), "question skips separator");
+
+    // Character classes: literals, ranges, negation, `]`/escape edge forms.
+    assert(match_glob("[abc]", "b"), "class literal");
+    assert(not match_glob("[abc]", "d"), "class literal miss");
+    assert(match_glob("[a-c]", "b"), "class range");
+    assert(not match_glob("[a-c]", "d"), "class range miss");
+    assert(match_glob("[!abc]", "d"), "class negation");
+    assert(not match_glob("[!abc]", "a"), "class negation miss");
+    assert(match_glob("[^a]", "b"), "class caret negation");
+    assert(match_glob("[]]", "]"), "class closing bracket first");
+    assert(match_glob("[a-]", "-"), "class trailing dash literal");
+    assert(match_glob("[a-]", "a"), "class trailing dash member");
+    assert(match_glob("x[0-9]y", "x7y"), "class embedded in pattern");
+
+    // Escapes: `\*` is a literal star, `\?` a literal question.
+    assert(match_glob("\\*", "*"), "escaped star literal");
+    assert(not match_glob("\\*", "x"), "escaped star not wildcard");
+    assert(match_glob("\\?", "?"), "escaped question literal");
+    assert(match_glob("a\\?b", "a?b"), "escaped question mid-pattern");
+
+    // Malformed patterns never match.
+    assert(not match_glob("[abc", "a"), "unclosed class never matches");
+    assert(not match_glob("abc\\", "abc"), "trailing escape never matches");
+
+    // glob: collect from a real tree, in sorted order.
+    let root = temp_dir().join("koral_glob_pin");
+    let _ = remove_dir_all(root);
+    create_dir_all(root.join("sub/deep")).unwrap();
+    write_text_file(root.join("a.txt"), content = "a").unwrap();
+    write_text_file(root.join("b.txt"), content = "b").unwrap();
+    write_text_file(root.join("c.log"), content = "c").unwrap();
+    write_text_file(root.join("sub/d.txt"), content = "d").unwrap();
+    write_text_file(root.join("sub/deep/e.txt"), content = "e").unwrap();
+
+    let txts = glob(root.join("*.txt").to_string()).unwrap();
+    assert(txts.count() == 2, "root txt count");
+    assert(txts[0].base_name() == "a.txt", "sorted first is a.txt");
+    assert(txts[1].base_name() == "b.txt", "sorted second is b.txt");
+
+    // Segment-wise patterns descend directories.
+    let deep = glob(root.join("*/deep/*.txt").to_string()).unwrap();
+    assert(deep.count() == 1, "segment pattern finds deep file");
+    assert(deep[0].base_name() == "e.txt", "deep file name");
+
+    // A literal segment walks straight through.
+    let one = glob(root.join("sub/d.txt").to_string()).unwrap();
+    assert(one.count() == 1, "literal path yields itself");
+    assert(one[0].base_name() == "d.txt", "literal path name");
+
+    // Class segments work in the walk too.
+    let classes = glob(root.join("[ab].txt").to_string()).unwrap();
+    assert(classes.count() == 2, "class segment count");
+
+    // No matches is empty, not an error.
+    let none = glob(root.join("*.md").to_string()).unwrap();
+    assert(none.count() == 0, "no matches yields empty list");
+    let no_dir = glob(root.join("nowhere/*.txt").to_string()).unwrap();
+    assert(no_dir.count() == 0, "missing directory yields empty list");
+
+    // A malformed pattern is an error.
+    when glob(root.join("[ab").to_string()) in {
+        .Ok(_) then assert(false, "malformed pattern should error"),
+        .Error(_) then assert(true, "malformed pattern errors"),
+    };
+
+    let _ = remove_dir_all(root);
+    println("glob_ok");
+};

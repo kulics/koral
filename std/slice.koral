@@ -215,6 +215,67 @@ given[T: Eq] Slice[T] {
         };
         return Option[Int].None();
     };
+
+    /// Return the window-relative index of the first occurrence of the
+    /// subsequence `pat`, starting at window index `from`. An empty `pat`
+    /// matches at `from` itself, mirroring `String.find`; a negative or
+    /// past-the-count `from` yields `None`, never a panic. O(n·m).
+    public find_slice(self, pat: []T, from: Int = 0): Option[Int] = unsafe {
+        let n = self.len;
+        let m = pat.count();
+        if from < 0 or from > n or m > n then {
+            return Option[Int].None();
+        };
+        if m == 0 then {
+            return Option[Int].Some(from);
+        };
+        let base = self.block.elements();
+        let pat_data = pat.elements();
+        let mutable i = from;
+        let max = n - m;
+        while i <= max then {
+            let mutable j = 0;
+            let mutable ok = true;
+            while j < m then {
+                if not (base[self.off + i + j] == pat_data[j]) then {
+                    ok = false;
+                    break;
+                };
+                j += 1;
+            };
+            if ok then {
+                return Option[Int].Some(i);
+            };
+            i += 1;
+        };
+        return Option[Int].None();
+    };
+
+    /// Whether the subsequence `pat` occurs in the window (the empty pattern
+    /// occurs in every window).
+    public contains_slice(self, pat: []T): Bool = self.find_slice(pat, from = 0).is_some();
+
+    /// Count non-overlapping occurrences of the subsequence `pat` (Go
+    /// `bytes.Count` / Python `str.count` semantics). An empty `pat` counts
+    /// `count + 1` boundary positions, matching Go/Python. O(n·m).
+    public count_slice(self, pat: []T): Int = {
+        let m = pat.count();
+        if m == 0 then {
+            return self.len + 1;
+        };
+        let mutable count = 0;
+        let mutable i = 0;
+        while true then {
+            let hit = self.find_slice(pat, from = i);
+            if hit is .Some(idx) then {
+                count += 1;
+                i = idx + m;
+            } else {
+                break;
+            };
+        };
+        return count;
+    };
 };
 
 given[T: Any] MutSlice[T] {
@@ -296,6 +357,18 @@ given[T: Eq] MutSlice[T] {
     /// Return the window-relative index of the last element equal to `value`,
     /// or `None` when absent. O(n). 同 `Slice.find_last`。
     public find_last(self, value: T): Option[Int] = self.view().find_last(value);
+
+    /// Return the window-relative index of the first occurrence of the
+    /// subsequence `pat`, starting at window index `from`. 同 `Slice.find_slice`。
+    public find_slice(self, pat: []T, from: Int = 0): Option[Int] =
+        self.view().find_slice(pat, from = from);
+
+    /// Whether the subsequence `pat` occurs in the window. 同 `Slice.contains_slice`。
+    public contains_slice(self, pat: []T): Bool = self.view().contains_slice(pat);
+
+    /// Count non-overlapping occurrences of the subsequence `pat`.
+    /// 同 `Slice.count_slice`。
+    public count_slice(self, pat: []T): Int = self.view().count_slice(pat);
 };
 
 /// `Iterator` for `SliceIterator[T]`: yields window elements from index 0 upward.

@@ -1653,9 +1653,12 @@ given TypeChecker {
                         generic_method_def_id,
                         ConcreteExprSource(
                             raw_body,
-                            self.storage.file_path,
+                            expr_span(raw_body).start.file or else self.storage.file_path,
                             self.storage.package_id,
-                            self.storage.module_path,
+                            self.def_site_module_path(
+                                generic_method_def_id,
+                                expr_span(raw_body).start.file or else self.storage.file_path,
+                            ),
                         ),
                     ),
                     .None() then {},
@@ -1790,9 +1793,12 @@ given TypeChecker {
                                 method_def_id,
                                 ConcreteExprSource(
                                     raw_body,
-                                    self.storage.file_path,
+                                    expr_span(raw_body).start.file or else self.storage.file_path,
                                     self.storage.package_id,
-                                    self.storage.module_path,
+                                    self.def_site_module_path(
+                                        method_def_id,
+                                        expr_span(raw_body).start.file or else self.storage.file_path,
+                                    ),
                                 ),
                             ),
                             .None() then {},
@@ -2197,6 +2203,14 @@ given TypeChecker {
                             // They ride along on the template so monomorphization
                             // can enforce their constraints against the concrete
                             // trait arguments (Swift `enforceGenericConstraints`).
+                            // 物化重查的上下文是**工具声明自己的**（模板记录的
+                            // source_file / module_path），不是触发 conformance
+                            // 的那个文件/模块——否则体里的名字可见性按错的
+                            // using 边判（2026-11-29）。
+                            let saved_check_file = self.storage.file_path;
+                            let saved_check_module = self.storage.module_path;
+                            self.storage.file_path = entry.source_file;
+                            self.storage.module_path = entry.module_path;
                             let typed_batch = self.check_given_members_for_type(
                                 single_method,
                                 target_type,
@@ -2206,6 +2220,8 @@ given TypeChecker {
                                 retain_checked_template_bodies,
                                 entry.type_params,
                             );
+                            self.storage.file_path = saved_check_file;
+                            self.storage.module_path = saved_check_module;
                             for typed_member in typed_batch then {
                                 materialized_tool_members.push(typed_member);
                             };

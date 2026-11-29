@@ -766,6 +766,9 @@ int __koral_nanosleep(struct KoralTimespec *req, struct KoralTimespec *rem) {
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/un.h>
 
 int __koral_nanosleep(struct KoralTimespec *req, struct KoralTimespec *rem) {
     if (!req) { errno = EINVAL; return -1; }
@@ -5012,6 +5015,28 @@ void __koral_condvar_wait(void* raw, void* mutex) {
     SleepConditionVariableSRW(&cv->cv, (SRWLOCK*)mutex, INFINITE, 0);
 }
 
+// Wait at most `budget_ms`, returning the REMAINING budget in milliseconds:
+// 0 = the deadline passed, > 0 = woken early (possibly spuriously) with that
+// much budget left. A caller looping while the predicate is false can pass the
+// return back in, and the total wait never exceeds the original budget.
+int64_t __koral_condvar_wait_timeout(void* raw, void* mutex, int64_t budget_ms) {
+    KoralCondvar* cv = (KoralCondvar*)raw;
+    if (budget_ms <= 0) {
+        return 0;
+    }
+    ULONGLONG start = GetTickCount64();
+    DWORD ms = (budget_ms > 0x7FFFFFFF) ? 0x7FFFFFFFUL : (DWORD)budget_ms;
+    BOOL ok = SleepConditionVariableSRW(&cv->cv, (SRWLOCK*)mutex, ms, 0);
+    if (ok) {
+        ULONGLONG elapsed = GetTickCount64() - start;
+        if (elapsed >= (ULONGLONG)budget_ms) {
+            return 1; // woken right at the deadline; caller re-checks
+        }
+        return (int64_t)((ULONGLONG)budget_ms - elapsed);
+    }
+    return 0; // ERROR_TIMEOUT
+}
+
 void __koral_condvar_signal(void* raw) {
     KoralCondvar* cv = (KoralCondvar*)raw;
     WakeConditionVariable(&cv->cv);
@@ -5058,6 +5083,36 @@ void __koral_condvar_wait(void* raw, void* mutex) {
     KoralCondvar* cv = (KoralCondvar*)raw;
     // Standard condvar wait with external mutex (pthread_mutex_t)
     pthread_cond_wait(&cv->cond, (pthread_mutex_t*)mutex);
+}
+
+// Wait at most `budget_ms`, returning the REMAINING budget in milliseconds:
+// 0 = the deadline passed, > 0 = woken early (possibly spuriously) with that
+// much budget left. A caller looping while the predicate is false can pass the
+// return back in, and the total wait never exceeds the original budget.
+int64_t __koral_condvar_wait_timeout(void* raw, void* mutex, int64_t budget_ms) {
+    KoralCondvar* cv = (KoralCondvar*)raw;
+    if (budget_ms <= 0) {
+        return 0;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(budget_ms / 1000);
+    ts.tv_nsec += (long)((budget_ms % 1000) * 1000000L);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec = ts.tv_nsec % 1000000000L;
+    }
+    struct timespec start;
+    clock_gettime(CLOCK_REALTIME, &start);
+    int rc = pthread_cond_timedwait(&cv->cond, (pthread_mutex_t*)mutex, &ts);
+    struct timespec end;
+    clock_gettime(CLOCK_REALTIME, &end);
+    int64_t elapsed = (int64_t)(end.tv_sec - start.tv_sec) * 1000
+        + (int64_t)(end.tv_nsec - start.tv_nsec) / 1000000L;
+    if (elapsed >= budget_ms) {
+        return 0; // timed out (or woken exactly at the deadline)
+    }
+    return budget_ms - elapsed;
 }
 
 void __koral_condvar_signal(void* raw) {
@@ -5280,6 +5335,134 @@ int32_t __koral_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len) {
         return -1;
     }
     return 0;
+}
+
+// Non-blocking connect with a deadline: 0 = connected, 1 = timed out,
+// -1 = error (errno set).
+int32_t __koral_socket_connect_timeout(int64_t fd, uint8_t* addr, uint32_t addr_len,
+                                       int64_t timeout_ms) {
+    if (timeout_ms < 0) timeout_ms = 0;
+    u_long nonblock = 1;
+    if (ioctlsocket((SOCKET)fd, FIONBIO, &nonblock) != 0) {
+        errno = WSAGetLastError();
+        return -1;
+    }
+    int rc = connect((SOCKET)fd, (const struct sockaddr*)addr, (int)addr_len);
+    if (rc == 0) {
+        nonblock = 0;
+        ioctlsocket((SOCKET)fd, FIONBIO, &nonblock);
+        return 0;
+    }
+    int wsa_err = WSAGetLastError();
+    if (wsa_err != WSAEWOULDBLOCK && wsa_err != WSAEINPROGRESS) {
+        nonblock = 0;
+        ioctlsocket((SOCKET)fd, FIONBIO, &nonblock);
+        errno = wsa_err;
+        return -1;
+    }
+    fd_set write_fds;
+    fd_set error_fds;
+    FD_ZERO(&write_fds);
+    FD_ZERO(&error_fds);
+    FD_SET((SOCKET)fd, &write_fds);
+    FD_SET((SOCKET)fd, &error_fds);
+    struct timeval tv;
+    tv.tv_sec = (long)(timeout_ms / 1000);
+    tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
+    int sel = select(0, NULL, &write_fds, &error_fds, &tv);
+    nonblock = 0;
+    ioctlsocket((SOCKET)fd, FIONBIO, &nonblock);
+    if (sel == 0) {
+        errno = WSAETIMEDOUT;
+        return 1;
+    }
+    if (sel < 0) {
+        errno = WSAGetLastError();
+        return -1;
+    }
+    if (FD_ISSET((SOCKET)fd, &error_fds)) {
+        errno = WSAECONNREFUSED;
+        return -1;
+    }
+    int soerr = 0;
+    int elen = (int)sizeof(soerr);
+    if (getsockopt((SOCKET)fd, SOL_SOCKET, SO_ERROR, (char*)&soerr, &elen) != 0) {
+        errno = WSAGetLastError();
+        return -1;
+    }
+    if (soerr != 0) {
+        errno = soerr;
+        return -1;
+    }
+    return 0;
+}
+
+// Wait until readable: 1 = ready, 0 = timeout, -1 = error (errno set).
+int32_t __koral_socket_wait_readable(int64_t fd, int64_t timeout_ms) {
+    if (timeout_ms < 0) timeout_ms = 0;
+    fd_set read_fds;
+    FD_ZERO(&read_fds);
+    FD_SET((SOCKET)fd, &read_fds);
+    struct timeval tv;
+    tv.tv_sec = (long)(timeout_ms / 1000);
+    tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
+    int sel = select(0, &read_fds, NULL, NULL, &tv);
+    if (sel > 0) return 1;
+    if (sel == 0) {
+        errno = WSAETIMEDOUT;
+        return 0;
+    }
+    errno = WSAGetLastError();
+    return -1;
+}
+
+// Unix-domain stream sockets (Win10+ AF_UNIX): create/bind/connect/accept
+// over a filesystem path. The path is NOT unlinked on bind -- an existing
+// file is a bind error, the caller owns the socket file's lifecycle.
+#ifndef AF_UNIX
+#define AF_UNIX 1
+#endif
+struct koral_sockaddr_un {
+    ADDRESS_FAMILY sun_family;
+    char sun_path[108];
+};
+
+int64_t __koral_socket_create_unix(void) {
+    SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+    return (s == INVALID_SOCKET) ? -1 : (int64_t)s;
+}
+
+static int32_t __koral_sockaddr_un(struct koral_sockaddr_un* out, int* out_len,
+                                   const uint8_t* path, uint64_t path_len) {
+    if (!out || !out_len || !path || path_len == 0 || path_len >= sizeof(out->sun_path)) {
+        errno = WSAENAMETOOLONG;
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->sun_family = AF_UNIX;
+    memcpy(out->sun_path, path, (size_t)path_len);
+    out->sun_path[path_len] = '\0';
+    *out_len = (int)(offsetof(struct koral_sockaddr_un, sun_path) + (size_t)path_len + 1);
+    return 0;
+}
+
+int32_t __koral_socket_bind_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
+    struct koral_sockaddr_un addr;
+    int len = 0;
+    if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
+    return bind((SOCKET)fd, (const struct sockaddr*)&addr, len) == 0 ? 0 : -1;
+}
+
+int32_t __koral_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
+    struct koral_sockaddr_un addr;
+    int len = 0;
+    if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
+    return connect((SOCKET)fd, (const struct sockaddr*)&addr, len) == 0 ? 0 : -1;
+}
+
+int64_t __koral_socket_accept_unix(int64_t fd) {
+    SOCKET s = accept((SOCKET)fd, NULL, NULL);
+    return (s == INVALID_SOCKET) ? -1 : (int64_t)s;
 }
 
 int64_t __koral_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
@@ -5537,6 +5720,121 @@ int32_t __koral_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len) {
         return -1;
     }
     return connect((int)fd, (const struct sockaddr*)&native_addr, native_len) == 0 ? 0 : -1;
+}
+
+// Non-blocking connect with a deadline: 0 = connected, 1 = timed out,
+// -1 = error (errno set). The socket's blocking mode is restored afterwards.
+int32_t __koral_socket_connect_timeout(int64_t fd, uint8_t* addr, uint32_t addr_len,
+                                       int64_t timeout_ms) {
+    struct sockaddr_storage native_addr;
+    socklen_t native_len = 0;
+    if (__koral_decode_sockaddr_portable(addr, addr_len, &native_addr, &native_len) != 0) {
+        return -1;
+    }
+    if (timeout_ms < 0) timeout_ms = 0;
+    int flags = fcntl((int)fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    if (fcntl((int)fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+    int rc = connect((int)fd, (const struct sockaddr*)&native_addr, native_len);
+    if (rc == 0) {
+        fcntl((int)fd, F_SETFL, flags);
+        return 0;
+    }
+    if (errno != EINPROGRESS) {
+        int saved = errno;
+        fcntl((int)fd, F_SETFL, flags);
+        errno = saved;
+        return -1;
+    }
+    struct pollfd pfd;
+    pfd.fd = (int)fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    int timeout = (timeout_ms > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)timeout_ms;
+    int prc = poll(&pfd, 1, timeout);
+    if (prc == 0) {
+        fcntl((int)fd, F_SETFL, flags);
+        errno = ETIMEDOUT;
+        return 1;
+    }
+    if (prc < 0) {
+        int saved = errno;
+        fcntl((int)fd, F_SETFL, flags);
+        errno = saved;
+        return -1;
+    }
+    int soerr = 0;
+    socklen_t elen = (socklen_t)sizeof(soerr);
+    if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &soerr, &elen) < 0) {
+        int saved = errno;
+        fcntl((int)fd, F_SETFL, flags);
+        errno = saved;
+        return -1;
+    }
+    fcntl((int)fd, F_SETFL, flags);
+    if (soerr != 0) {
+        errno = soerr;
+        return -1;
+    }
+    return 0;
+}
+
+// Wait until readable: 1 = ready, 0 = timeout, -1 = error (errno set).
+int32_t __koral_socket_wait_readable(int64_t fd, int64_t timeout_ms) {
+    if (timeout_ms < 0) timeout_ms = 0;
+    struct pollfd pfd;
+    pfd.fd = (int)fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int timeout = (timeout_ms > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)timeout_ms;
+    int prc = poll(&pfd, 1, timeout);
+    if (prc > 0) return 1;
+    if (prc == 0) {
+        errno = ETIMEDOUT;
+        return 0;
+    }
+    return -1;
+}
+
+// Unix-domain stream sockets: create/bind/connect/accept over a filesystem
+// path. The path is NOT unlinked on bind -- an existing file is a bind error,
+// the caller owns the socket file's lifecycle.
+int64_t __koral_socket_create_unix(void) {
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    return (int64_t)s;
+}
+
+static int32_t __koral_sockaddr_un(struct sockaddr_un* out, socklen_t* out_len,
+                                   const uint8_t* path, uint64_t path_len) {
+    if (!out || !out_len || !path || path_len == 0 || path_len >= sizeof(out->sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->sun_family = AF_UNIX;
+    memcpy(out->sun_path, path, (size_t)path_len);
+    out->sun_path[path_len] = '\0';
+    *out_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)path_len + 1);
+    return 0;
+}
+
+int32_t __koral_socket_bind_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
+    struct sockaddr_un addr;
+    socklen_t len = 0;
+    if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
+    return bind((int)fd, (const struct sockaddr*)&addr, len) == 0 ? 0 : -1;
+}
+
+int32_t __koral_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
+    struct sockaddr_un addr;
+    socklen_t len = 0;
+    if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
+    return connect((int)fd, (const struct sockaddr*)&addr, len) == 0 ? 0 : -1;
+}
+
+int64_t __koral_socket_accept_unix(int64_t fd) {
+    int s = accept((int)fd, NULL, NULL);
+    return (int64_t)s;
 }
 
 int64_t __koral_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
@@ -5829,4 +6127,1448 @@ void __koral_global_init_cycle(const char* name) {
     }
     snprintf(msg + off, len - off, "%s", name);
     __koral_panic_print(msg, NULL);
+}
+
+/* ---- Unicode simple case mapping (generated from UCD UnicodeData.txt
+   fields 12/13; range+delta runs, binary searched). Simple mapping only:
+   one codepoint in, one codepoint out (no full-mapping expansions). ---- */
+struct __koral_case_range { uint32_t start; uint32_t end; int32_t delta; };
+
+static const struct __koral_case_range __koral_upper_ranges[] = {
+    {97u, 122u, -32},
+    {181u, 181u, 743},
+    {224u, 246u, -32},
+    {248u, 254u, -32},
+    {255u, 255u, 121},
+    {257u, 257u, -1},
+    {259u, 259u, -1},
+    {261u, 261u, -1},
+    {263u, 263u, -1},
+    {265u, 265u, -1},
+    {267u, 267u, -1},
+    {269u, 269u, -1},
+    {271u, 271u, -1},
+    {273u, 273u, -1},
+    {275u, 275u, -1},
+    {277u, 277u, -1},
+    {279u, 279u, -1},
+    {281u, 281u, -1},
+    {283u, 283u, -1},
+    {285u, 285u, -1},
+    {287u, 287u, -1},
+    {289u, 289u, -1},
+    {291u, 291u, -1},
+    {293u, 293u, -1},
+    {295u, 295u, -1},
+    {297u, 297u, -1},
+    {299u, 299u, -1},
+    {301u, 301u, -1},
+    {303u, 303u, -1},
+    {305u, 305u, -232},
+    {307u, 307u, -1},
+    {309u, 309u, -1},
+    {311u, 311u, -1},
+    {314u, 314u, -1},
+    {316u, 316u, -1},
+    {318u, 318u, -1},
+    {320u, 320u, -1},
+    {322u, 322u, -1},
+    {324u, 324u, -1},
+    {326u, 326u, -1},
+    {328u, 328u, -1},
+    {331u, 331u, -1},
+    {333u, 333u, -1},
+    {335u, 335u, -1},
+    {337u, 337u, -1},
+    {339u, 339u, -1},
+    {341u, 341u, -1},
+    {343u, 343u, -1},
+    {345u, 345u, -1},
+    {347u, 347u, -1},
+    {349u, 349u, -1},
+    {351u, 351u, -1},
+    {353u, 353u, -1},
+    {355u, 355u, -1},
+    {357u, 357u, -1},
+    {359u, 359u, -1},
+    {361u, 361u, -1},
+    {363u, 363u, -1},
+    {365u, 365u, -1},
+    {367u, 367u, -1},
+    {369u, 369u, -1},
+    {371u, 371u, -1},
+    {373u, 373u, -1},
+    {375u, 375u, -1},
+    {378u, 378u, -1},
+    {380u, 380u, -1},
+    {382u, 382u, -1},
+    {383u, 383u, -300},
+    {384u, 384u, 195},
+    {387u, 387u, -1},
+    {389u, 389u, -1},
+    {392u, 392u, -1},
+    {396u, 396u, -1},
+    {402u, 402u, -1},
+    {405u, 405u, 97},
+    {409u, 409u, -1},
+    {410u, 410u, 163},
+    {411u, 411u, 42561},
+    {414u, 414u, 130},
+    {417u, 417u, -1},
+    {419u, 419u, -1},
+    {421u, 421u, -1},
+    {424u, 424u, -1},
+    {429u, 429u, -1},
+    {432u, 432u, -1},
+    {436u, 436u, -1},
+    {438u, 438u, -1},
+    {441u, 441u, -1},
+    {445u, 445u, -1},
+    {447u, 447u, 56},
+    {453u, 453u, -1},
+    {454u, 454u, -2},
+    {456u, 456u, -1},
+    {457u, 457u, -2},
+    {459u, 459u, -1},
+    {460u, 460u, -2},
+    {462u, 462u, -1},
+    {464u, 464u, -1},
+    {466u, 466u, -1},
+    {468u, 468u, -1},
+    {470u, 470u, -1},
+    {472u, 472u, -1},
+    {474u, 474u, -1},
+    {476u, 476u, -1},
+    {477u, 477u, -79},
+    {479u, 479u, -1},
+    {481u, 481u, -1},
+    {483u, 483u, -1},
+    {485u, 485u, -1},
+    {487u, 487u, -1},
+    {489u, 489u, -1},
+    {491u, 491u, -1},
+    {493u, 493u, -1},
+    {495u, 495u, -1},
+    {498u, 498u, -1},
+    {499u, 499u, -2},
+    {501u, 501u, -1},
+    {505u, 505u, -1},
+    {507u, 507u, -1},
+    {509u, 509u, -1},
+    {511u, 511u, -1},
+    {513u, 513u, -1},
+    {515u, 515u, -1},
+    {517u, 517u, -1},
+    {519u, 519u, -1},
+    {521u, 521u, -1},
+    {523u, 523u, -1},
+    {525u, 525u, -1},
+    {527u, 527u, -1},
+    {529u, 529u, -1},
+    {531u, 531u, -1},
+    {533u, 533u, -1},
+    {535u, 535u, -1},
+    {537u, 537u, -1},
+    {539u, 539u, -1},
+    {541u, 541u, -1},
+    {543u, 543u, -1},
+    {547u, 547u, -1},
+    {549u, 549u, -1},
+    {551u, 551u, -1},
+    {553u, 553u, -1},
+    {555u, 555u, -1},
+    {557u, 557u, -1},
+    {559u, 559u, -1},
+    {561u, 561u, -1},
+    {563u, 563u, -1},
+    {572u, 572u, -1},
+    {575u, 576u, 10815},
+    {578u, 578u, -1},
+    {583u, 583u, -1},
+    {585u, 585u, -1},
+    {587u, 587u, -1},
+    {589u, 589u, -1},
+    {591u, 591u, -1},
+    {592u, 592u, 10783},
+    {593u, 593u, 10780},
+    {594u, 594u, 10782},
+    {595u, 595u, -210},
+    {596u, 596u, -206},
+    {598u, 599u, -205},
+    {601u, 601u, -202},
+    {603u, 603u, -203},
+    {604u, 604u, 42319},
+    {608u, 608u, -205},
+    {609u, 609u, 42315},
+    {611u, 611u, -207},
+    {612u, 612u, 42343},
+    {613u, 613u, 42280},
+    {614u, 614u, 42308},
+    {616u, 616u, -209},
+    {617u, 617u, -211},
+    {618u, 618u, 42308},
+    {619u, 619u, 10743},
+    {620u, 620u, 42305},
+    {623u, 623u, -211},
+    {625u, 625u, 10749},
+    {626u, 626u, -213},
+    {629u, 629u, -214},
+    {631u, 631u, 42342},
+    {636u, 636u, 42342},
+    {637u, 637u, 10727},
+    {640u, 640u, -218},
+    {642u, 642u, 42307},
+    {643u, 643u, -218},
+    {647u, 647u, 42282},
+    {648u, 648u, -218},
+    {649u, 649u, -69},
+    {650u, 651u, -217},
+    {652u, 652u, -71},
+    {658u, 658u, -219},
+    {669u, 669u, 42261},
+    {670u, 670u, 42258},
+    {837u, 837u, 84},
+    {881u, 881u, -1},
+    {883u, 883u, -1},
+    {887u, 887u, -1},
+    {891u, 893u, 130},
+    {940u, 940u, -38},
+    {941u, 943u, -37},
+    {945u, 961u, -32},
+    {962u, 962u, -31},
+    {963u, 971u, -32},
+    {972u, 972u, -64},
+    {973u, 974u, -63},
+    {976u, 976u, -62},
+    {977u, 977u, -57},
+    {981u, 981u, -47},
+    {982u, 982u, -54},
+    {983u, 983u, -8},
+    {985u, 985u, -1},
+    {987u, 987u, -1},
+    {989u, 989u, -1},
+    {991u, 991u, -1},
+    {993u, 993u, -1},
+    {995u, 995u, -1},
+    {997u, 997u, -1},
+    {999u, 999u, -1},
+    {1001u, 1001u, -1},
+    {1003u, 1003u, -1},
+    {1005u, 1005u, -1},
+    {1007u, 1007u, -1},
+    {1008u, 1008u, -86},
+    {1009u, 1009u, -80},
+    {1010u, 1010u, 7},
+    {1011u, 1011u, -116},
+    {1013u, 1013u, -96},
+    {1016u, 1016u, -1},
+    {1019u, 1019u, -1},
+    {1072u, 1103u, -32},
+    {1104u, 1119u, -80},
+    {1121u, 1121u, -1},
+    {1123u, 1123u, -1},
+    {1125u, 1125u, -1},
+    {1127u, 1127u, -1},
+    {1129u, 1129u, -1},
+    {1131u, 1131u, -1},
+    {1133u, 1133u, -1},
+    {1135u, 1135u, -1},
+    {1137u, 1137u, -1},
+    {1139u, 1139u, -1},
+    {1141u, 1141u, -1},
+    {1143u, 1143u, -1},
+    {1145u, 1145u, -1},
+    {1147u, 1147u, -1},
+    {1149u, 1149u, -1},
+    {1151u, 1151u, -1},
+    {1153u, 1153u, -1},
+    {1163u, 1163u, -1},
+    {1165u, 1165u, -1},
+    {1167u, 1167u, -1},
+    {1169u, 1169u, -1},
+    {1171u, 1171u, -1},
+    {1173u, 1173u, -1},
+    {1175u, 1175u, -1},
+    {1177u, 1177u, -1},
+    {1179u, 1179u, -1},
+    {1181u, 1181u, -1},
+    {1183u, 1183u, -1},
+    {1185u, 1185u, -1},
+    {1187u, 1187u, -1},
+    {1189u, 1189u, -1},
+    {1191u, 1191u, -1},
+    {1193u, 1193u, -1},
+    {1195u, 1195u, -1},
+    {1197u, 1197u, -1},
+    {1199u, 1199u, -1},
+    {1201u, 1201u, -1},
+    {1203u, 1203u, -1},
+    {1205u, 1205u, -1},
+    {1207u, 1207u, -1},
+    {1209u, 1209u, -1},
+    {1211u, 1211u, -1},
+    {1213u, 1213u, -1},
+    {1215u, 1215u, -1},
+    {1218u, 1218u, -1},
+    {1220u, 1220u, -1},
+    {1222u, 1222u, -1},
+    {1224u, 1224u, -1},
+    {1226u, 1226u, -1},
+    {1228u, 1228u, -1},
+    {1230u, 1230u, -1},
+    {1231u, 1231u, -15},
+    {1233u, 1233u, -1},
+    {1235u, 1235u, -1},
+    {1237u, 1237u, -1},
+    {1239u, 1239u, -1},
+    {1241u, 1241u, -1},
+    {1243u, 1243u, -1},
+    {1245u, 1245u, -1},
+    {1247u, 1247u, -1},
+    {1249u, 1249u, -1},
+    {1251u, 1251u, -1},
+    {1253u, 1253u, -1},
+    {1255u, 1255u, -1},
+    {1257u, 1257u, -1},
+    {1259u, 1259u, -1},
+    {1261u, 1261u, -1},
+    {1263u, 1263u, -1},
+    {1265u, 1265u, -1},
+    {1267u, 1267u, -1},
+    {1269u, 1269u, -1},
+    {1271u, 1271u, -1},
+    {1273u, 1273u, -1},
+    {1275u, 1275u, -1},
+    {1277u, 1277u, -1},
+    {1279u, 1279u, -1},
+    {1281u, 1281u, -1},
+    {1283u, 1283u, -1},
+    {1285u, 1285u, -1},
+    {1287u, 1287u, -1},
+    {1289u, 1289u, -1},
+    {1291u, 1291u, -1},
+    {1293u, 1293u, -1},
+    {1295u, 1295u, -1},
+    {1297u, 1297u, -1},
+    {1299u, 1299u, -1},
+    {1301u, 1301u, -1},
+    {1303u, 1303u, -1},
+    {1305u, 1305u, -1},
+    {1307u, 1307u, -1},
+    {1309u, 1309u, -1},
+    {1311u, 1311u, -1},
+    {1313u, 1313u, -1},
+    {1315u, 1315u, -1},
+    {1317u, 1317u, -1},
+    {1319u, 1319u, -1},
+    {1321u, 1321u, -1},
+    {1323u, 1323u, -1},
+    {1325u, 1325u, -1},
+    {1327u, 1327u, -1},
+    {1377u, 1414u, -48},
+    {4304u, 4346u, 3008},
+    {4349u, 4351u, 3008},
+    {5112u, 5117u, -8},
+    {7296u, 7296u, -6254},
+    {7297u, 7297u, -6253},
+    {7298u, 7298u, -6244},
+    {7299u, 7300u, -6242},
+    {7301u, 7301u, -6243},
+    {7302u, 7302u, -6236},
+    {7303u, 7303u, -6181},
+    {7304u, 7304u, 35266},
+    {7306u, 7306u, -1},
+    {7545u, 7545u, 35332},
+    {7549u, 7549u, 3814},
+    {7566u, 7566u, 35384},
+    {7681u, 7681u, -1},
+    {7683u, 7683u, -1},
+    {7685u, 7685u, -1},
+    {7687u, 7687u, -1},
+    {7689u, 7689u, -1},
+    {7691u, 7691u, -1},
+    {7693u, 7693u, -1},
+    {7695u, 7695u, -1},
+    {7697u, 7697u, -1},
+    {7699u, 7699u, -1},
+    {7701u, 7701u, -1},
+    {7703u, 7703u, -1},
+    {7705u, 7705u, -1},
+    {7707u, 7707u, -1},
+    {7709u, 7709u, -1},
+    {7711u, 7711u, -1},
+    {7713u, 7713u, -1},
+    {7715u, 7715u, -1},
+    {7717u, 7717u, -1},
+    {7719u, 7719u, -1},
+    {7721u, 7721u, -1},
+    {7723u, 7723u, -1},
+    {7725u, 7725u, -1},
+    {7727u, 7727u, -1},
+    {7729u, 7729u, -1},
+    {7731u, 7731u, -1},
+    {7733u, 7733u, -1},
+    {7735u, 7735u, -1},
+    {7737u, 7737u, -1},
+    {7739u, 7739u, -1},
+    {7741u, 7741u, -1},
+    {7743u, 7743u, -1},
+    {7745u, 7745u, -1},
+    {7747u, 7747u, -1},
+    {7749u, 7749u, -1},
+    {7751u, 7751u, -1},
+    {7753u, 7753u, -1},
+    {7755u, 7755u, -1},
+    {7757u, 7757u, -1},
+    {7759u, 7759u, -1},
+    {7761u, 7761u, -1},
+    {7763u, 7763u, -1},
+    {7765u, 7765u, -1},
+    {7767u, 7767u, -1},
+    {7769u, 7769u, -1},
+    {7771u, 7771u, -1},
+    {7773u, 7773u, -1},
+    {7775u, 7775u, -1},
+    {7777u, 7777u, -1},
+    {7779u, 7779u, -1},
+    {7781u, 7781u, -1},
+    {7783u, 7783u, -1},
+    {7785u, 7785u, -1},
+    {7787u, 7787u, -1},
+    {7789u, 7789u, -1},
+    {7791u, 7791u, -1},
+    {7793u, 7793u, -1},
+    {7795u, 7795u, -1},
+    {7797u, 7797u, -1},
+    {7799u, 7799u, -1},
+    {7801u, 7801u, -1},
+    {7803u, 7803u, -1},
+    {7805u, 7805u, -1},
+    {7807u, 7807u, -1},
+    {7809u, 7809u, -1},
+    {7811u, 7811u, -1},
+    {7813u, 7813u, -1},
+    {7815u, 7815u, -1},
+    {7817u, 7817u, -1},
+    {7819u, 7819u, -1},
+    {7821u, 7821u, -1},
+    {7823u, 7823u, -1},
+    {7825u, 7825u, -1},
+    {7827u, 7827u, -1},
+    {7829u, 7829u, -1},
+    {7835u, 7835u, -59},
+    {7841u, 7841u, -1},
+    {7843u, 7843u, -1},
+    {7845u, 7845u, -1},
+    {7847u, 7847u, -1},
+    {7849u, 7849u, -1},
+    {7851u, 7851u, -1},
+    {7853u, 7853u, -1},
+    {7855u, 7855u, -1},
+    {7857u, 7857u, -1},
+    {7859u, 7859u, -1},
+    {7861u, 7861u, -1},
+    {7863u, 7863u, -1},
+    {7865u, 7865u, -1},
+    {7867u, 7867u, -1},
+    {7869u, 7869u, -1},
+    {7871u, 7871u, -1},
+    {7873u, 7873u, -1},
+    {7875u, 7875u, -1},
+    {7877u, 7877u, -1},
+    {7879u, 7879u, -1},
+    {7881u, 7881u, -1},
+    {7883u, 7883u, -1},
+    {7885u, 7885u, -1},
+    {7887u, 7887u, -1},
+    {7889u, 7889u, -1},
+    {7891u, 7891u, -1},
+    {7893u, 7893u, -1},
+    {7895u, 7895u, -1},
+    {7897u, 7897u, -1},
+    {7899u, 7899u, -1},
+    {7901u, 7901u, -1},
+    {7903u, 7903u, -1},
+    {7905u, 7905u, -1},
+    {7907u, 7907u, -1},
+    {7909u, 7909u, -1},
+    {7911u, 7911u, -1},
+    {7913u, 7913u, -1},
+    {7915u, 7915u, -1},
+    {7917u, 7917u, -1},
+    {7919u, 7919u, -1},
+    {7921u, 7921u, -1},
+    {7923u, 7923u, -1},
+    {7925u, 7925u, -1},
+    {7927u, 7927u, -1},
+    {7929u, 7929u, -1},
+    {7931u, 7931u, -1},
+    {7933u, 7933u, -1},
+    {7935u, 7935u, -1},
+    {7936u, 7943u, 8},
+    {7952u, 7957u, 8},
+    {7968u, 7975u, 8},
+    {7984u, 7991u, 8},
+    {8000u, 8005u, 8},
+    {8017u, 8017u, 8},
+    {8019u, 8019u, 8},
+    {8021u, 8021u, 8},
+    {8023u, 8023u, 8},
+    {8032u, 8039u, 8},
+    {8048u, 8049u, 74},
+    {8050u, 8053u, 86},
+    {8054u, 8055u, 100},
+    {8056u, 8057u, 128},
+    {8058u, 8059u, 112},
+    {8060u, 8061u, 126},
+    {8064u, 8071u, 8},
+    {8080u, 8087u, 8},
+    {8096u, 8103u, 8},
+    {8112u, 8113u, 8},
+    {8115u, 8115u, 9},
+    {8126u, 8126u, -7205},
+    {8131u, 8131u, 9},
+    {8144u, 8145u, 8},
+    {8160u, 8161u, 8},
+    {8165u, 8165u, 7},
+    {8179u, 8179u, 9},
+    {8526u, 8526u, -28},
+    {8560u, 8575u, -16},
+    {8580u, 8580u, -1},
+    {9424u, 9449u, -26},
+    {11312u, 11359u, -48},
+    {11361u, 11361u, -1},
+    {11365u, 11365u, -10795},
+    {11366u, 11366u, -10792},
+    {11368u, 11368u, -1},
+    {11370u, 11370u, -1},
+    {11372u, 11372u, -1},
+    {11379u, 11379u, -1},
+    {11382u, 11382u, -1},
+    {11393u, 11393u, -1},
+    {11395u, 11395u, -1},
+    {11397u, 11397u, -1},
+    {11399u, 11399u, -1},
+    {11401u, 11401u, -1},
+    {11403u, 11403u, -1},
+    {11405u, 11405u, -1},
+    {11407u, 11407u, -1},
+    {11409u, 11409u, -1},
+    {11411u, 11411u, -1},
+    {11413u, 11413u, -1},
+    {11415u, 11415u, -1},
+    {11417u, 11417u, -1},
+    {11419u, 11419u, -1},
+    {11421u, 11421u, -1},
+    {11423u, 11423u, -1},
+    {11425u, 11425u, -1},
+    {11427u, 11427u, -1},
+    {11429u, 11429u, -1},
+    {11431u, 11431u, -1},
+    {11433u, 11433u, -1},
+    {11435u, 11435u, -1},
+    {11437u, 11437u, -1},
+    {11439u, 11439u, -1},
+    {11441u, 11441u, -1},
+    {11443u, 11443u, -1},
+    {11445u, 11445u, -1},
+    {11447u, 11447u, -1},
+    {11449u, 11449u, -1},
+    {11451u, 11451u, -1},
+    {11453u, 11453u, -1},
+    {11455u, 11455u, -1},
+    {11457u, 11457u, -1},
+    {11459u, 11459u, -1},
+    {11461u, 11461u, -1},
+    {11463u, 11463u, -1},
+    {11465u, 11465u, -1},
+    {11467u, 11467u, -1},
+    {11469u, 11469u, -1},
+    {11471u, 11471u, -1},
+    {11473u, 11473u, -1},
+    {11475u, 11475u, -1},
+    {11477u, 11477u, -1},
+    {11479u, 11479u, -1},
+    {11481u, 11481u, -1},
+    {11483u, 11483u, -1},
+    {11485u, 11485u, -1},
+    {11487u, 11487u, -1},
+    {11489u, 11489u, -1},
+    {11491u, 11491u, -1},
+    {11500u, 11500u, -1},
+    {11502u, 11502u, -1},
+    {11507u, 11507u, -1},
+    {11520u, 11557u, -7264},
+    {11559u, 11559u, -7264},
+    {11565u, 11565u, -7264},
+    {42561u, 42561u, -1},
+    {42563u, 42563u, -1},
+    {42565u, 42565u, -1},
+    {42567u, 42567u, -1},
+    {42569u, 42569u, -1},
+    {42571u, 42571u, -1},
+    {42573u, 42573u, -1},
+    {42575u, 42575u, -1},
+    {42577u, 42577u, -1},
+    {42579u, 42579u, -1},
+    {42581u, 42581u, -1},
+    {42583u, 42583u, -1},
+    {42585u, 42585u, -1},
+    {42587u, 42587u, -1},
+    {42589u, 42589u, -1},
+    {42591u, 42591u, -1},
+    {42593u, 42593u, -1},
+    {42595u, 42595u, -1},
+    {42597u, 42597u, -1},
+    {42599u, 42599u, -1},
+    {42601u, 42601u, -1},
+    {42603u, 42603u, -1},
+    {42605u, 42605u, -1},
+    {42625u, 42625u, -1},
+    {42627u, 42627u, -1},
+    {42629u, 42629u, -1},
+    {42631u, 42631u, -1},
+    {42633u, 42633u, -1},
+    {42635u, 42635u, -1},
+    {42637u, 42637u, -1},
+    {42639u, 42639u, -1},
+    {42641u, 42641u, -1},
+    {42643u, 42643u, -1},
+    {42645u, 42645u, -1},
+    {42647u, 42647u, -1},
+    {42649u, 42649u, -1},
+    {42651u, 42651u, -1},
+    {42787u, 42787u, -1},
+    {42789u, 42789u, -1},
+    {42791u, 42791u, -1},
+    {42793u, 42793u, -1},
+    {42795u, 42795u, -1},
+    {42797u, 42797u, -1},
+    {42799u, 42799u, -1},
+    {42803u, 42803u, -1},
+    {42805u, 42805u, -1},
+    {42807u, 42807u, -1},
+    {42809u, 42809u, -1},
+    {42811u, 42811u, -1},
+    {42813u, 42813u, -1},
+    {42815u, 42815u, -1},
+    {42817u, 42817u, -1},
+    {42819u, 42819u, -1},
+    {42821u, 42821u, -1},
+    {42823u, 42823u, -1},
+    {42825u, 42825u, -1},
+    {42827u, 42827u, -1},
+    {42829u, 42829u, -1},
+    {42831u, 42831u, -1},
+    {42833u, 42833u, -1},
+    {42835u, 42835u, -1},
+    {42837u, 42837u, -1},
+    {42839u, 42839u, -1},
+    {42841u, 42841u, -1},
+    {42843u, 42843u, -1},
+    {42845u, 42845u, -1},
+    {42847u, 42847u, -1},
+    {42849u, 42849u, -1},
+    {42851u, 42851u, -1},
+    {42853u, 42853u, -1},
+    {42855u, 42855u, -1},
+    {42857u, 42857u, -1},
+    {42859u, 42859u, -1},
+    {42861u, 42861u, -1},
+    {42863u, 42863u, -1},
+    {42874u, 42874u, -1},
+    {42876u, 42876u, -1},
+    {42879u, 42879u, -1},
+    {42881u, 42881u, -1},
+    {42883u, 42883u, -1},
+    {42885u, 42885u, -1},
+    {42887u, 42887u, -1},
+    {42892u, 42892u, -1},
+    {42897u, 42897u, -1},
+    {42899u, 42899u, -1},
+    {42900u, 42900u, 48},
+    {42903u, 42903u, -1},
+    {42905u, 42905u, -1},
+    {42907u, 42907u, -1},
+    {42909u, 42909u, -1},
+    {42911u, 42911u, -1},
+    {42913u, 42913u, -1},
+    {42915u, 42915u, -1},
+    {42917u, 42917u, -1},
+    {42919u, 42919u, -1},
+    {42921u, 42921u, -1},
+    {42933u, 42933u, -1},
+    {42935u, 42935u, -1},
+    {42937u, 42937u, -1},
+    {42939u, 42939u, -1},
+    {42941u, 42941u, -1},
+    {42943u, 42943u, -1},
+    {42945u, 42945u, -1},
+    {42947u, 42947u, -1},
+    {42952u, 42952u, -1},
+    {42954u, 42954u, -1},
+    {42957u, 42957u, -1},
+    {42959u, 42959u, -1},
+    {42961u, 42961u, -1},
+    {42963u, 42963u, -1},
+    {42965u, 42965u, -1},
+    {42967u, 42967u, -1},
+    {42969u, 42969u, -1},
+    {42971u, 42971u, -1},
+    {42998u, 42998u, -1},
+    {43851u, 43852u, 33},
+    {43859u, 43859u, -928},
+    {43888u, 43967u, -38864},
+    {65345u, 65370u, -32},
+    {66600u, 66639u, -40},
+    {66776u, 66811u, -40},
+    {66967u, 66977u, -39},
+    {66979u, 66993u, -39},
+    {66995u, 67001u, -39},
+    {67003u, 67004u, -39},
+    {68800u, 68850u, -64},
+    {68976u, 68997u, -32},
+    {71872u, 71903u, -32},
+    {93792u, 93823u, -32},
+    {93883u, 93907u, -27},
+    {122689u, 122689u, -1},
+    {122697u, 122697u, -1},
+    {122699u, 122699u, -1},
+    {122702u, 122702u, -1},
+    {122706u, 122706u, -1},
+    {122729u, 122729u, -1},
+    {122731u, 122731u, -1},
+    {122733u, 122733u, -1},
+    {122735u, 122735u, -1},
+    {122739u, 122739u, -1},
+    {122741u, 122741u, -1},
+    {122743u, 122743u, -1},
+    {122745u, 122745u, -1},
+    {122747u, 122747u, -1},
+    {122749u, 122749u, -1},
+    {122751u, 122751u, -1},
+    {125218u, 125251u, -34},
+};
+
+static const struct __koral_case_range __koral_lower_ranges[] = {
+    {65u, 90u, 32},
+    {192u, 214u, 32},
+    {216u, 222u, 32},
+    {256u, 256u, 1},
+    {258u, 258u, 1},
+    {260u, 260u, 1},
+    {262u, 262u, 1},
+    {264u, 264u, 1},
+    {266u, 266u, 1},
+    {268u, 268u, 1},
+    {270u, 270u, 1},
+    {272u, 272u, 1},
+    {274u, 274u, 1},
+    {276u, 276u, 1},
+    {278u, 278u, 1},
+    {280u, 280u, 1},
+    {282u, 282u, 1},
+    {284u, 284u, 1},
+    {286u, 286u, 1},
+    {288u, 288u, 1},
+    {290u, 290u, 1},
+    {292u, 292u, 1},
+    {294u, 294u, 1},
+    {296u, 296u, 1},
+    {298u, 298u, 1},
+    {300u, 300u, 1},
+    {302u, 302u, 1},
+    {304u, 304u, -199},
+    {306u, 306u, 1},
+    {308u, 308u, 1},
+    {310u, 310u, 1},
+    {313u, 313u, 1},
+    {315u, 315u, 1},
+    {317u, 317u, 1},
+    {319u, 319u, 1},
+    {321u, 321u, 1},
+    {323u, 323u, 1},
+    {325u, 325u, 1},
+    {327u, 327u, 1},
+    {330u, 330u, 1},
+    {332u, 332u, 1},
+    {334u, 334u, 1},
+    {336u, 336u, 1},
+    {338u, 338u, 1},
+    {340u, 340u, 1},
+    {342u, 342u, 1},
+    {344u, 344u, 1},
+    {346u, 346u, 1},
+    {348u, 348u, 1},
+    {350u, 350u, 1},
+    {352u, 352u, 1},
+    {354u, 354u, 1},
+    {356u, 356u, 1},
+    {358u, 358u, 1},
+    {360u, 360u, 1},
+    {362u, 362u, 1},
+    {364u, 364u, 1},
+    {366u, 366u, 1},
+    {368u, 368u, 1},
+    {370u, 370u, 1},
+    {372u, 372u, 1},
+    {374u, 374u, 1},
+    {376u, 376u, -121},
+    {377u, 377u, 1},
+    {379u, 379u, 1},
+    {381u, 381u, 1},
+    {385u, 385u, 210},
+    {386u, 386u, 1},
+    {388u, 388u, 1},
+    {390u, 390u, 206},
+    {391u, 391u, 1},
+    {393u, 394u, 205},
+    {395u, 395u, 1},
+    {398u, 398u, 79},
+    {399u, 399u, 202},
+    {400u, 400u, 203},
+    {401u, 401u, 1},
+    {403u, 403u, 205},
+    {404u, 404u, 207},
+    {406u, 406u, 211},
+    {407u, 407u, 209},
+    {408u, 408u, 1},
+    {412u, 412u, 211},
+    {413u, 413u, 213},
+    {415u, 415u, 214},
+    {416u, 416u, 1},
+    {418u, 418u, 1},
+    {420u, 420u, 1},
+    {422u, 422u, 218},
+    {423u, 423u, 1},
+    {425u, 425u, 218},
+    {428u, 428u, 1},
+    {430u, 430u, 218},
+    {431u, 431u, 1},
+    {433u, 434u, 217},
+    {435u, 435u, 1},
+    {437u, 437u, 1},
+    {439u, 439u, 219},
+    {440u, 440u, 1},
+    {444u, 444u, 1},
+    {452u, 452u, 2},
+    {453u, 453u, 1},
+    {455u, 455u, 2},
+    {456u, 456u, 1},
+    {458u, 458u, 2},
+    {459u, 459u, 1},
+    {461u, 461u, 1},
+    {463u, 463u, 1},
+    {465u, 465u, 1},
+    {467u, 467u, 1},
+    {469u, 469u, 1},
+    {471u, 471u, 1},
+    {473u, 473u, 1},
+    {475u, 475u, 1},
+    {478u, 478u, 1},
+    {480u, 480u, 1},
+    {482u, 482u, 1},
+    {484u, 484u, 1},
+    {486u, 486u, 1},
+    {488u, 488u, 1},
+    {490u, 490u, 1},
+    {492u, 492u, 1},
+    {494u, 494u, 1},
+    {497u, 497u, 2},
+    {498u, 498u, 1},
+    {500u, 500u, 1},
+    {502u, 502u, -97},
+    {503u, 503u, -56},
+    {504u, 504u, 1},
+    {506u, 506u, 1},
+    {508u, 508u, 1},
+    {510u, 510u, 1},
+    {512u, 512u, 1},
+    {514u, 514u, 1},
+    {516u, 516u, 1},
+    {518u, 518u, 1},
+    {520u, 520u, 1},
+    {522u, 522u, 1},
+    {524u, 524u, 1},
+    {526u, 526u, 1},
+    {528u, 528u, 1},
+    {530u, 530u, 1},
+    {532u, 532u, 1},
+    {534u, 534u, 1},
+    {536u, 536u, 1},
+    {538u, 538u, 1},
+    {540u, 540u, 1},
+    {542u, 542u, 1},
+    {544u, 544u, -130},
+    {546u, 546u, 1},
+    {548u, 548u, 1},
+    {550u, 550u, 1},
+    {552u, 552u, 1},
+    {554u, 554u, 1},
+    {556u, 556u, 1},
+    {558u, 558u, 1},
+    {560u, 560u, 1},
+    {562u, 562u, 1},
+    {570u, 570u, 10795},
+    {571u, 571u, 1},
+    {573u, 573u, -163},
+    {574u, 574u, 10792},
+    {577u, 577u, 1},
+    {579u, 579u, -195},
+    {580u, 580u, 69},
+    {581u, 581u, 71},
+    {582u, 582u, 1},
+    {584u, 584u, 1},
+    {586u, 586u, 1},
+    {588u, 588u, 1},
+    {590u, 590u, 1},
+    {880u, 880u, 1},
+    {882u, 882u, 1},
+    {886u, 886u, 1},
+    {895u, 895u, 116},
+    {902u, 902u, 38},
+    {904u, 906u, 37},
+    {908u, 908u, 64},
+    {910u, 911u, 63},
+    {913u, 929u, 32},
+    {931u, 939u, 32},
+    {975u, 975u, 8},
+    {984u, 984u, 1},
+    {986u, 986u, 1},
+    {988u, 988u, 1},
+    {990u, 990u, 1},
+    {992u, 992u, 1},
+    {994u, 994u, 1},
+    {996u, 996u, 1},
+    {998u, 998u, 1},
+    {1000u, 1000u, 1},
+    {1002u, 1002u, 1},
+    {1004u, 1004u, 1},
+    {1006u, 1006u, 1},
+    {1012u, 1012u, -60},
+    {1015u, 1015u, 1},
+    {1017u, 1017u, -7},
+    {1018u, 1018u, 1},
+    {1021u, 1023u, -130},
+    {1024u, 1039u, 80},
+    {1040u, 1071u, 32},
+    {1120u, 1120u, 1},
+    {1122u, 1122u, 1},
+    {1124u, 1124u, 1},
+    {1126u, 1126u, 1},
+    {1128u, 1128u, 1},
+    {1130u, 1130u, 1},
+    {1132u, 1132u, 1},
+    {1134u, 1134u, 1},
+    {1136u, 1136u, 1},
+    {1138u, 1138u, 1},
+    {1140u, 1140u, 1},
+    {1142u, 1142u, 1},
+    {1144u, 1144u, 1},
+    {1146u, 1146u, 1},
+    {1148u, 1148u, 1},
+    {1150u, 1150u, 1},
+    {1152u, 1152u, 1},
+    {1162u, 1162u, 1},
+    {1164u, 1164u, 1},
+    {1166u, 1166u, 1},
+    {1168u, 1168u, 1},
+    {1170u, 1170u, 1},
+    {1172u, 1172u, 1},
+    {1174u, 1174u, 1},
+    {1176u, 1176u, 1},
+    {1178u, 1178u, 1},
+    {1180u, 1180u, 1},
+    {1182u, 1182u, 1},
+    {1184u, 1184u, 1},
+    {1186u, 1186u, 1},
+    {1188u, 1188u, 1},
+    {1190u, 1190u, 1},
+    {1192u, 1192u, 1},
+    {1194u, 1194u, 1},
+    {1196u, 1196u, 1},
+    {1198u, 1198u, 1},
+    {1200u, 1200u, 1},
+    {1202u, 1202u, 1},
+    {1204u, 1204u, 1},
+    {1206u, 1206u, 1},
+    {1208u, 1208u, 1},
+    {1210u, 1210u, 1},
+    {1212u, 1212u, 1},
+    {1214u, 1214u, 1},
+    {1216u, 1216u, 15},
+    {1217u, 1217u, 1},
+    {1219u, 1219u, 1},
+    {1221u, 1221u, 1},
+    {1223u, 1223u, 1},
+    {1225u, 1225u, 1},
+    {1227u, 1227u, 1},
+    {1229u, 1229u, 1},
+    {1232u, 1232u, 1},
+    {1234u, 1234u, 1},
+    {1236u, 1236u, 1},
+    {1238u, 1238u, 1},
+    {1240u, 1240u, 1},
+    {1242u, 1242u, 1},
+    {1244u, 1244u, 1},
+    {1246u, 1246u, 1},
+    {1248u, 1248u, 1},
+    {1250u, 1250u, 1},
+    {1252u, 1252u, 1},
+    {1254u, 1254u, 1},
+    {1256u, 1256u, 1},
+    {1258u, 1258u, 1},
+    {1260u, 1260u, 1},
+    {1262u, 1262u, 1},
+    {1264u, 1264u, 1},
+    {1266u, 1266u, 1},
+    {1268u, 1268u, 1},
+    {1270u, 1270u, 1},
+    {1272u, 1272u, 1},
+    {1274u, 1274u, 1},
+    {1276u, 1276u, 1},
+    {1278u, 1278u, 1},
+    {1280u, 1280u, 1},
+    {1282u, 1282u, 1},
+    {1284u, 1284u, 1},
+    {1286u, 1286u, 1},
+    {1288u, 1288u, 1},
+    {1290u, 1290u, 1},
+    {1292u, 1292u, 1},
+    {1294u, 1294u, 1},
+    {1296u, 1296u, 1},
+    {1298u, 1298u, 1},
+    {1300u, 1300u, 1},
+    {1302u, 1302u, 1},
+    {1304u, 1304u, 1},
+    {1306u, 1306u, 1},
+    {1308u, 1308u, 1},
+    {1310u, 1310u, 1},
+    {1312u, 1312u, 1},
+    {1314u, 1314u, 1},
+    {1316u, 1316u, 1},
+    {1318u, 1318u, 1},
+    {1320u, 1320u, 1},
+    {1322u, 1322u, 1},
+    {1324u, 1324u, 1},
+    {1326u, 1326u, 1},
+    {1329u, 1366u, 48},
+    {4256u, 4293u, 7264},
+    {4295u, 4295u, 7264},
+    {4301u, 4301u, 7264},
+    {5024u, 5103u, 38864},
+    {5104u, 5109u, 8},
+    {7305u, 7305u, 1},
+    {7312u, 7354u, -3008},
+    {7357u, 7359u, -3008},
+    {7680u, 7680u, 1},
+    {7682u, 7682u, 1},
+    {7684u, 7684u, 1},
+    {7686u, 7686u, 1},
+    {7688u, 7688u, 1},
+    {7690u, 7690u, 1},
+    {7692u, 7692u, 1},
+    {7694u, 7694u, 1},
+    {7696u, 7696u, 1},
+    {7698u, 7698u, 1},
+    {7700u, 7700u, 1},
+    {7702u, 7702u, 1},
+    {7704u, 7704u, 1},
+    {7706u, 7706u, 1},
+    {7708u, 7708u, 1},
+    {7710u, 7710u, 1},
+    {7712u, 7712u, 1},
+    {7714u, 7714u, 1},
+    {7716u, 7716u, 1},
+    {7718u, 7718u, 1},
+    {7720u, 7720u, 1},
+    {7722u, 7722u, 1},
+    {7724u, 7724u, 1},
+    {7726u, 7726u, 1},
+    {7728u, 7728u, 1},
+    {7730u, 7730u, 1},
+    {7732u, 7732u, 1},
+    {7734u, 7734u, 1},
+    {7736u, 7736u, 1},
+    {7738u, 7738u, 1},
+    {7740u, 7740u, 1},
+    {7742u, 7742u, 1},
+    {7744u, 7744u, 1},
+    {7746u, 7746u, 1},
+    {7748u, 7748u, 1},
+    {7750u, 7750u, 1},
+    {7752u, 7752u, 1},
+    {7754u, 7754u, 1},
+    {7756u, 7756u, 1},
+    {7758u, 7758u, 1},
+    {7760u, 7760u, 1},
+    {7762u, 7762u, 1},
+    {7764u, 7764u, 1},
+    {7766u, 7766u, 1},
+    {7768u, 7768u, 1},
+    {7770u, 7770u, 1},
+    {7772u, 7772u, 1},
+    {7774u, 7774u, 1},
+    {7776u, 7776u, 1},
+    {7778u, 7778u, 1},
+    {7780u, 7780u, 1},
+    {7782u, 7782u, 1},
+    {7784u, 7784u, 1},
+    {7786u, 7786u, 1},
+    {7788u, 7788u, 1},
+    {7790u, 7790u, 1},
+    {7792u, 7792u, 1},
+    {7794u, 7794u, 1},
+    {7796u, 7796u, 1},
+    {7798u, 7798u, 1},
+    {7800u, 7800u, 1},
+    {7802u, 7802u, 1},
+    {7804u, 7804u, 1},
+    {7806u, 7806u, 1},
+    {7808u, 7808u, 1},
+    {7810u, 7810u, 1},
+    {7812u, 7812u, 1},
+    {7814u, 7814u, 1},
+    {7816u, 7816u, 1},
+    {7818u, 7818u, 1},
+    {7820u, 7820u, 1},
+    {7822u, 7822u, 1},
+    {7824u, 7824u, 1},
+    {7826u, 7826u, 1},
+    {7828u, 7828u, 1},
+    {7838u, 7838u, -7615},
+    {7840u, 7840u, 1},
+    {7842u, 7842u, 1},
+    {7844u, 7844u, 1},
+    {7846u, 7846u, 1},
+    {7848u, 7848u, 1},
+    {7850u, 7850u, 1},
+    {7852u, 7852u, 1},
+    {7854u, 7854u, 1},
+    {7856u, 7856u, 1},
+    {7858u, 7858u, 1},
+    {7860u, 7860u, 1},
+    {7862u, 7862u, 1},
+    {7864u, 7864u, 1},
+    {7866u, 7866u, 1},
+    {7868u, 7868u, 1},
+    {7870u, 7870u, 1},
+    {7872u, 7872u, 1},
+    {7874u, 7874u, 1},
+    {7876u, 7876u, 1},
+    {7878u, 7878u, 1},
+    {7880u, 7880u, 1},
+    {7882u, 7882u, 1},
+    {7884u, 7884u, 1},
+    {7886u, 7886u, 1},
+    {7888u, 7888u, 1},
+    {7890u, 7890u, 1},
+    {7892u, 7892u, 1},
+    {7894u, 7894u, 1},
+    {7896u, 7896u, 1},
+    {7898u, 7898u, 1},
+    {7900u, 7900u, 1},
+    {7902u, 7902u, 1},
+    {7904u, 7904u, 1},
+    {7906u, 7906u, 1},
+    {7908u, 7908u, 1},
+    {7910u, 7910u, 1},
+    {7912u, 7912u, 1},
+    {7914u, 7914u, 1},
+    {7916u, 7916u, 1},
+    {7918u, 7918u, 1},
+    {7920u, 7920u, 1},
+    {7922u, 7922u, 1},
+    {7924u, 7924u, 1},
+    {7926u, 7926u, 1},
+    {7928u, 7928u, 1},
+    {7930u, 7930u, 1},
+    {7932u, 7932u, 1},
+    {7934u, 7934u, 1},
+    {7944u, 7951u, -8},
+    {7960u, 7965u, -8},
+    {7976u, 7983u, -8},
+    {7992u, 7999u, -8},
+    {8008u, 8013u, -8},
+    {8025u, 8025u, -8},
+    {8027u, 8027u, -8},
+    {8029u, 8029u, -8},
+    {8031u, 8031u, -8},
+    {8040u, 8047u, -8},
+    {8072u, 8079u, -8},
+    {8088u, 8095u, -8},
+    {8104u, 8111u, -8},
+    {8120u, 8121u, -8},
+    {8122u, 8123u, -74},
+    {8124u, 8124u, -9},
+    {8136u, 8139u, -86},
+    {8140u, 8140u, -9},
+    {8152u, 8153u, -8},
+    {8154u, 8155u, -100},
+    {8168u, 8169u, -8},
+    {8170u, 8171u, -112},
+    {8172u, 8172u, -7},
+    {8184u, 8185u, -128},
+    {8186u, 8187u, -126},
+    {8188u, 8188u, -9},
+    {8486u, 8486u, -7517},
+    {8490u, 8490u, -8383},
+    {8491u, 8491u, -8262},
+    {8498u, 8498u, 28},
+    {8544u, 8559u, 16},
+    {8579u, 8579u, 1},
+    {9398u, 9423u, 26},
+    {11264u, 11311u, 48},
+    {11360u, 11360u, 1},
+    {11362u, 11362u, -10743},
+    {11363u, 11363u, -3814},
+    {11364u, 11364u, -10727},
+    {11367u, 11367u, 1},
+    {11369u, 11369u, 1},
+    {11371u, 11371u, 1},
+    {11373u, 11373u, -10780},
+    {11374u, 11374u, -10749},
+    {11375u, 11375u, -10783},
+    {11376u, 11376u, -10782},
+    {11378u, 11378u, 1},
+    {11381u, 11381u, 1},
+    {11390u, 11391u, -10815},
+    {11392u, 11392u, 1},
+    {11394u, 11394u, 1},
+    {11396u, 11396u, 1},
+    {11398u, 11398u, 1},
+    {11400u, 11400u, 1},
+    {11402u, 11402u, 1},
+    {11404u, 11404u, 1},
+    {11406u, 11406u, 1},
+    {11408u, 11408u, 1},
+    {11410u, 11410u, 1},
+    {11412u, 11412u, 1},
+    {11414u, 11414u, 1},
+    {11416u, 11416u, 1},
+    {11418u, 11418u, 1},
+    {11420u, 11420u, 1},
+    {11422u, 11422u, 1},
+    {11424u, 11424u, 1},
+    {11426u, 11426u, 1},
+    {11428u, 11428u, 1},
+    {11430u, 11430u, 1},
+    {11432u, 11432u, 1},
+    {11434u, 11434u, 1},
+    {11436u, 11436u, 1},
+    {11438u, 11438u, 1},
+    {11440u, 11440u, 1},
+    {11442u, 11442u, 1},
+    {11444u, 11444u, 1},
+    {11446u, 11446u, 1},
+    {11448u, 11448u, 1},
+    {11450u, 11450u, 1},
+    {11452u, 11452u, 1},
+    {11454u, 11454u, 1},
+    {11456u, 11456u, 1},
+    {11458u, 11458u, 1},
+    {11460u, 11460u, 1},
+    {11462u, 11462u, 1},
+    {11464u, 11464u, 1},
+    {11466u, 11466u, 1},
+    {11468u, 11468u, 1},
+    {11470u, 11470u, 1},
+    {11472u, 11472u, 1},
+    {11474u, 11474u, 1},
+    {11476u, 11476u, 1},
+    {11478u, 11478u, 1},
+    {11480u, 11480u, 1},
+    {11482u, 11482u, 1},
+    {11484u, 11484u, 1},
+    {11486u, 11486u, 1},
+    {11488u, 11488u, 1},
+    {11490u, 11490u, 1},
+    {11499u, 11499u, 1},
+    {11501u, 11501u, 1},
+    {11506u, 11506u, 1},
+    {42560u, 42560u, 1},
+    {42562u, 42562u, 1},
+    {42564u, 42564u, 1},
+    {42566u, 42566u, 1},
+    {42568u, 42568u, 1},
+    {42570u, 42570u, 1},
+    {42572u, 42572u, 1},
+    {42574u, 42574u, 1},
+    {42576u, 42576u, 1},
+    {42578u, 42578u, 1},
+    {42580u, 42580u, 1},
+    {42582u, 42582u, 1},
+    {42584u, 42584u, 1},
+    {42586u, 42586u, 1},
+    {42588u, 42588u, 1},
+    {42590u, 42590u, 1},
+    {42592u, 42592u, 1},
+    {42594u, 42594u, 1},
+    {42596u, 42596u, 1},
+    {42598u, 42598u, 1},
+    {42600u, 42600u, 1},
+    {42602u, 42602u, 1},
+    {42604u, 42604u, 1},
+    {42624u, 42624u, 1},
+    {42626u, 42626u, 1},
+    {42628u, 42628u, 1},
+    {42630u, 42630u, 1},
+    {42632u, 42632u, 1},
+    {42634u, 42634u, 1},
+    {42636u, 42636u, 1},
+    {42638u, 42638u, 1},
+    {42640u, 42640u, 1},
+    {42642u, 42642u, 1},
+    {42644u, 42644u, 1},
+    {42646u, 42646u, 1},
+    {42648u, 42648u, 1},
+    {42650u, 42650u, 1},
+    {42786u, 42786u, 1},
+    {42788u, 42788u, 1},
+    {42790u, 42790u, 1},
+    {42792u, 42792u, 1},
+    {42794u, 42794u, 1},
+    {42796u, 42796u, 1},
+    {42798u, 42798u, 1},
+    {42802u, 42802u, 1},
+    {42804u, 42804u, 1},
+    {42806u, 42806u, 1},
+    {42808u, 42808u, 1},
+    {42810u, 42810u, 1},
+    {42812u, 42812u, 1},
+    {42814u, 42814u, 1},
+    {42816u, 42816u, 1},
+    {42818u, 42818u, 1},
+    {42820u, 42820u, 1},
+    {42822u, 42822u, 1},
+    {42824u, 42824u, 1},
+    {42826u, 42826u, 1},
+    {42828u, 42828u, 1},
+    {42830u, 42830u, 1},
+    {42832u, 42832u, 1},
+    {42834u, 42834u, 1},
+    {42836u, 42836u, 1},
+    {42838u, 42838u, 1},
+    {42840u, 42840u, 1},
+    {42842u, 42842u, 1},
+    {42844u, 42844u, 1},
+    {42846u, 42846u, 1},
+    {42848u, 42848u, 1},
+    {42850u, 42850u, 1},
+    {42852u, 42852u, 1},
+    {42854u, 42854u, 1},
+    {42856u, 42856u, 1},
+    {42858u, 42858u, 1},
+    {42860u, 42860u, 1},
+    {42862u, 42862u, 1},
+    {42873u, 42873u, 1},
+    {42875u, 42875u, 1},
+    {42877u, 42877u, -35332},
+    {42878u, 42878u, 1},
+    {42880u, 42880u, 1},
+    {42882u, 42882u, 1},
+    {42884u, 42884u, 1},
+    {42886u, 42886u, 1},
+    {42891u, 42891u, 1},
+    {42893u, 42893u, -42280},
+    {42896u, 42896u, 1},
+    {42898u, 42898u, 1},
+    {42902u, 42902u, 1},
+    {42904u, 42904u, 1},
+    {42906u, 42906u, 1},
+    {42908u, 42908u, 1},
+    {42910u, 42910u, 1},
+    {42912u, 42912u, 1},
+    {42914u, 42914u, 1},
+    {42916u, 42916u, 1},
+    {42918u, 42918u, 1},
+    {42920u, 42920u, 1},
+    {42922u, 42922u, -42308},
+    {42923u, 42923u, -42319},
+    {42924u, 42924u, -42315},
+    {42925u, 42925u, -42305},
+    {42926u, 42926u, -42308},
+    {42928u, 42928u, -42258},
+    {42929u, 42929u, -42282},
+    {42930u, 42930u, -42261},
+    {42931u, 42931u, 928},
+    {42932u, 42932u, 1},
+    {42934u, 42934u, 1},
+    {42936u, 42936u, 1},
+    {42938u, 42938u, 1},
+    {42940u, 42940u, 1},
+    {42942u, 42942u, 1},
+    {42944u, 42944u, 1},
+    {42946u, 42946u, 1},
+    {42948u, 42948u, -48},
+    {42949u, 42949u, -42307},
+    {42950u, 42950u, -35384},
+    {42951u, 42951u, 1},
+    {42953u, 42953u, 1},
+    {42955u, 42955u, -42343},
+    {42956u, 42956u, 1},
+    {42958u, 42958u, 1},
+    {42960u, 42960u, 1},
+    {42962u, 42962u, 1},
+    {42964u, 42964u, 1},
+    {42966u, 42966u, 1},
+    {42968u, 42968u, 1},
+    {42970u, 42970u, 1},
+    {42972u, 42972u, -42561},
+    {42973u, 42973u, -42342},
+    {42978u, 42978u, -42342},
+    {42997u, 42997u, 1},
+    {43884u, 43885u, -33},
+    {65313u, 65338u, 32},
+    {66560u, 66599u, 40},
+    {66736u, 66771u, 40},
+    {66928u, 66938u, 39},
+    {66940u, 66954u, 39},
+    {66956u, 66962u, 39},
+    {66964u, 66965u, 39},
+    {68736u, 68786u, 64},
+    {68944u, 68965u, 32},
+    {71840u, 71871u, 32},
+    {93760u, 93791u, 32},
+    {93856u, 93880u, 27},
+    {122688u, 122688u, 1},
+    {122696u, 122696u, 1},
+    {122698u, 122698u, 1},
+    {122701u, 122701u, 1},
+    {122705u, 122705u, 1},
+    {122728u, 122728u, 1},
+    {122730u, 122730u, 1},
+    {122732u, 122732u, 1},
+    {122734u, 122734u, 1},
+    {122738u, 122738u, 1},
+    {122740u, 122740u, 1},
+    {122742u, 122742u, 1},
+    {122744u, 122744u, 1},
+    {122746u, 122746u, 1},
+    {122748u, 122748u, 1},
+    {122750u, 122750u, 1},
+    {125184u, 125217u, 34},
+};
+
+static uint32_t __koral_case_map(uint32_t cp, const struct __koral_case_range* ranges, size_t count) {
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cp < ranges[mid].start) {
+            hi = mid;
+        } else if (cp > ranges[mid].end) {
+            lo = mid + 1;
+        } else {
+            return cp + (uint32_t)ranges[mid].delta;
+        }
+    }
+    return cp;
+}
+
+uint32_t __koral_rune_upper(uint32_t cp) {
+    return __koral_case_map(cp, __koral_upper_ranges, sizeof(__koral_upper_ranges) / sizeof(__koral_upper_ranges[0]));
+}
+
+uint32_t __koral_rune_lower(uint32_t cp) {
+    return __koral_case_map(cp, __koral_lower_ranges, sizeof(__koral_lower_ranges) / sizeof(__koral_lower_ranges[0]));
 }

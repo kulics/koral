@@ -681,7 +681,8 @@ given[T: Any] List[T] {
     };
 
     /// Binary search by the key `key` extracts; the list must already be sorted by that key.
-    /// Returns `(index, true)` when found, `(insertion_point, false)` otherwise. O(log n).
+    /// Returns the earliest `(index, true)` when found, `(insertion_point, false)` otherwise.
+    /// O(log n).
     public binary_search_by[K: Ord](self, key: (T) -> K, target: K): Pair[Int, Bool] = {
         return self.with_locked((): Pair[Int, Bool] => {
                 let mutable lo = 0;
@@ -689,15 +690,39 @@ given[T: Any] List[T] {
                 while lo < hi then {
                     let mid = lo + (hi - lo) / 2;
                     let k = key(unsafe { self.block.elements()[mid] });
-                    if k == target then {
-                        return Pair[Int, Bool](mid, true);
-                    } else if k < target then {
+                    if k < target then {
                         lo = mid + 1;
                     } else {
                         hi = mid;
                     };
                 };
+                if lo < self.len then {
+                    let k = key(unsafe { self.block.elements()[lo] });
+                    if k == target then {
+                        return Pair[Int, Bool](lo, true);
+                    };
+                };
                 return Pair[Int, Bool](lo, false);
+        });
+    };
+
+    /// Binary search past the equal range by the key `key` extracts; the list must
+    /// already be sorted by that key. Returns the first index whose key compares
+    /// greater than `target` (the count when none). O(log n).
+    public binary_search_upper_by[K: Ord](self, key: (T) -> K, target: K): Int = {
+        return self.with_locked((): Int => {
+                let mutable lo = 0;
+                let mutable hi = self.len;
+                while lo < hi then {
+                    let mid = lo + (hi - lo) / 2;
+                    let k = key(unsafe { self.block.elements()[mid] });
+                    if k <= target then {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    };
+                };
+                return lo;
         });
     };
 };
@@ -847,6 +872,70 @@ given[T: Eq] List[T] {
                 };
                 return Option[Int].None();
         });
+    };
+
+    /// Return the index of the first occurrence of the subsequence `pat`,
+    /// starting at element index `from`. An empty `pat` matches at `from`
+    /// itself (so `find_slice([], from = 0)` is `Some(0)`), mirroring
+    /// `String.find`; a negative or past-the-count `from` yields `None`,
+    /// never a panic. O(n·m).
+    public find_slice(self, pat: []T, from: Int = 0): Option[Int] = unsafe {
+        let m = pat.count();
+        return self.with_locked((): Option[Int] => {
+                let n = self.len;
+                if from < 0 or from > n or m > n then {
+                    return Option[Int].None();
+                };
+                if m == 0 then {
+                    return Option[Int].Some(from);
+                };
+                let data = self.block.elements();
+                let pat_data = pat.elements();
+                let mutable i = from;
+                let max = n - m;
+                while i <= max then {
+                    let mutable j = 0;
+                    let mutable ok = true;
+                    while j < m then {
+                        if not (data[i + j] == pat_data[j]) then {
+                            ok = false;
+                            break;
+                        };
+                        j += 1;
+                    };
+                    if ok then {
+                        return Option[Int].Some(i);
+                    };
+                    i += 1;
+                };
+                return Option[Int].None();
+        });
+    };
+
+    /// Whether the subsequence `pat` occurs in the list (the empty pattern
+    /// occurs in every list).
+    public contains_slice(self, pat: []T): Bool = self.find_slice(pat, from = 0).is_some();
+
+    /// Count non-overlapping occurrences of the subsequence `pat` (Go
+    /// `bytes.Count` / Python `str.count` semantics). An empty `pat` counts
+    /// `count + 1` boundary positions, matching Go/Python. O(n·m).
+    public count_slice(self, pat: []T): Int = {
+        let m = pat.count();
+        if m == 0 then {
+            return self.len + 1;
+        };
+        let mutable count = 0;
+        let mutable i = 0;
+        while true then {
+            let hit = self.find_slice(pat, from = i);
+            if hit is .Some(idx) then {
+                count += 1;
+                i = idx + m;
+            } else {
+                break;
+            };
+        };
+        return count;
     };
 
     /// Removes consecutive duplicate elements. O(n).
@@ -1071,7 +1160,7 @@ given[T: Any] List[T] {
 given[T: Ord] List[T] {
 
     /// Binary search on a sorted list. O(log n).
-    /// Returns `(index, true)` if found, `(insertion_point, false)` if not found.
+    /// Returns the earliest `(index, true)` if found, `(insertion_point, false)` if not found.
     public binary_search(self, target: T): Pair[Int, Bool] = {
         return self.with_locked((): Pair[Int, Bool] => {
                 let mutable lo = 0;
@@ -1079,15 +1168,38 @@ given[T: Ord] List[T] {
                 while lo < hi then {
                     let mid = lo + (hi - lo) / 2;
                     let v = unsafe { self.block.elements()[mid] };
-                    if v == target then {
-                        return Pair[Int, Bool](mid, true);
-                    } else if v < target then {
+                    if v < target then {
                         lo = mid + 1;
                     } else {
                         hi = mid;
                     };
                 };
+                if lo < self.len then {
+                    let v = unsafe { self.block.elements()[lo] };
+                    if v == target then {
+                        return Pair[Int, Bool](lo, true);
+                    };
+                };
                 return Pair[Int, Bool](lo, false);
+        });
+    };
+
+    /// Binary search past the equal range on a sorted list. Returns the first index
+    /// whose element compares greater than `target` (the count when none). O(log n).
+    public binary_search_upper(self, target: T): Int = {
+        return self.with_locked((): Int => {
+                let mutable lo = 0;
+                let mutable hi = self.len;
+                while lo < hi then {
+                    let mid = lo + (hi - lo) / 2;
+                    let v = unsafe { self.block.elements()[mid] };
+                    if v <= target then {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    };
+                };
+                return lo;
         });
     };
 
@@ -1604,6 +1716,67 @@ given[T: Eq] FrozenList[T] {
             i -= 1;
         };
         return Option[Int].None();
+    };
+
+    /// Return the index of the first occurrence of the subsequence `pat`,
+    /// starting at element index `from`. An empty `pat` matches at `from`
+    /// itself, mirroring `String.find`; a negative or past-the-count `from`
+    /// yields `None`, never a panic. O(n·m).
+    public find_slice(self, pat: []T, from: Int = 0): Option[Int] = unsafe {
+        let n = self.block.len;
+        let m = pat.count();
+        if from < 0 or from > n or m > n then {
+            return Option[Int].None();
+        };
+        if m == 0 then {
+            return Option[Int].Some(from);
+        };
+        let data = self.block.elements();
+        let pat_data = pat.elements();
+        let mutable i = from;
+        let max = n - m;
+        while i <= max then {
+            let mutable j = 0;
+            let mutable ok = true;
+            while j < m then {
+                if not (data[i + j] == pat_data[j]) then {
+                    ok = false;
+                    break;
+                };
+                j += 1;
+            };
+            if ok then {
+                return Option[Int].Some(i);
+            };
+            i += 1;
+        };
+        return Option[Int].None();
+    };
+
+    /// Whether the subsequence `pat` occurs in the list (the empty pattern
+    /// occurs in every list).
+    public contains_slice(self, pat: []T): Bool = self.find_slice(pat, from = 0).is_some();
+
+    /// Count non-overlapping occurrences of the subsequence `pat` (Go
+    /// `bytes.Count` / Python `str.count` semantics). An empty `pat` counts
+    /// `count + 1` boundary positions, matching Go/Python. O(n·m).
+    public count_slice(self, pat: []T): Int = {
+        let m = pat.count();
+        if m == 0 then {
+            return self.block.len + 1;
+        };
+        let mutable count = 0;
+        let mutable i = 0;
+        while true then {
+            let hit = self.find_slice(pat, from = i);
+            if hit is .Some(idx) then {
+                count += 1;
+                i = idx + m;
+            } else {
+                break;
+            };
+        };
+        return count;
     };
 };
 

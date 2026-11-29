@@ -246,9 +246,23 @@ extension Monomorphizer {
     ) throws -> Symbol {
         // An instance-scoped template (a `given List[Int]` method) materializes
         // for exactly its declared arguments and never for a sibling
-        // instantiation.
-        if !template.selfTypeArgs.isEmpty && template.selfTypeArgs != typeArgs {
-            return Symbol(defId: .invalid, type: .error, kind: .function)
+        // instantiation. A SPECIALIZED owner pattern unifies instead of
+        // matching literally.
+        if !template.selfTypeArgs.isEmpty {
+            let selfArgsArePattern = template.selfTypeArgs.contains { context.containsGenericParameter($0) }
+            if selfArgsArePattern {
+                if template.selfTypeArgs.count != typeArgs.count {
+                    return Symbol(defId: .invalid, type: .error, kind: .function)
+                }
+                var probe: [String: Type] = [:]
+                for (patternArg, actualArg) in zip(template.selfTypeArgs, typeArgs) {
+                    guard ownerPatternUnifies(patternArg, actualArg, &probe, context: context) else {
+                        return Symbol(defId: .invalid, type: .error, kind: .function)
+                    }
+                }
+            } else if template.selfTypeArgs != typeArgs {
+                return Symbol(defId: .invalid, type: .error, kind: .function)
+            }
         }
         // Resolve the base type if it's a parameterized type
         let resolvedBaseType = canonicalReferenceLikeBaseType(resolveParameterizedType(baseType))
@@ -389,8 +403,17 @@ extension Monomorphizer {
         let method = methodInfo.method
 
         // An instance-scoped template binds no owner parameters: its declared
-        // arguments ARE the concrete instantiation.
-        if methodInfo.selfTypeArgs.isEmpty && typeParams.count != genericArgs.count {
+        // arguments ARE the concrete instantiation. A universal template binds
+        // its owner parameters positionally; a SPECIALIZED owner pattern
+        // (`given[K, V, R] LazyView[Pair[K, V], R]`, 2026-11-29 ruling) binds
+        // them by unifying the pattern against the receiver's arguments.
+        let ownerArgsArePattern = methodInfo.selfTypeArgs.contains { context.containsGenericParameter($0) }
+        if ownerArgsArePattern {
+            if methodInfo.selfTypeArgs.count != genericArgs.count {
+                throw SemanticError.typeMismatch(
+                    expected: "\(methodInfo.selfTypeArgs.count) args", got: "\(genericArgs.count)")
+            }
+        } else if methodInfo.selfTypeArgs.isEmpty && typeParams.count != genericArgs.count {
             throw SemanticError.typeMismatch(
                 expected: "\(typeParams.count) args", got: "\(genericArgs.count)")
         }
@@ -493,8 +516,17 @@ extension Monomorphizer {
         
         // Create type substitution map
         var typeSubstitution: [String: Type] = [:]
-        for (i, paramInfo) in typeParams.enumerated() {
-            typeSubstitution[paramInfo.name] = genericArgs[i]
+        if ownerArgsArePattern {
+            for (patternArg, actualArg) in zip(methodInfo.selfTypeArgs, genericArgs) {
+                guard ownerPatternUnifies(patternArg, actualArg, &typeSubstitution, context: context) else {
+                    throw SemanticError.typeMismatch(
+                        expected: patternArg.description, got: actualArg.description)
+                }
+            }
+        } else {
+            for (i, paramInfo) in typeParams.enumerated() {
+                typeSubstitution[paramInfo.name] = genericArgs[i]
+            }
         }
         // Add method-level type parameter substitutions
         for (i, paramInfo) in methodTypeParams.enumerated() {
@@ -1203,6 +1235,16 @@ extension Monomorphizer {
                 mArgs = []
             }
             let resolvedOwnerArgs: [Type] = {
+                // A SPECIALIZED owner pattern binds by unifying the pattern
+                // against the RECEIVER's arguments -- those ARE the
+                // instantiation arguments, and the pattern's parameter count
+                // need not equal the receiver's argument count
+                // (`given[K, V, R] LazyView[Pair[K, V], R]` is 3 params over 2
+                // args).
+                let selfArgsArePattern = template.selfTypeArgs.contains { context.containsGenericParameter($0) }
+                if selfArgsArePattern {
+                    return receiverOwnerArgs
+                }
                 if template.typeParams.count == receiverOwnerArgs.count {
                     return receiverOwnerArgs
                 }
@@ -1216,8 +1258,23 @@ extension Monomorphizer {
                 }
                 return receiverOwnerArgs
             }()
+            // Owner-shape arity: a universal template binds its own parameter
+            // list positionally against the receiver's arguments; a pattern is
+            // keyed by its owner ARGUMENT list; an instance-scoped template
+            // accepts its declared arguments or the empty placeholder some
+            // receiver shapes carry -- never a different argument list.
+            let ownerArityMatches: Bool = {
+                let selfArgsArePattern = template.selfTypeArgs.contains { context.containsGenericParameter($0) }
+                if selfArgsArePattern {
+                    return template.selfTypeArgs.count == resolvedOwnerArgs.count
+                }
+                if !template.selfTypeArgs.isEmpty {
+                    return resolvedOwnerArgs.isEmpty || resolvedOwnerArgs == template.selfTypeArgs
+                }
+                return template.typeParams.count == resolvedOwnerArgs.count
+            }()
             if mArgs.count == template.method.typeParameters.count
-                && template.typeParams.count == resolvedOwnerArgs.count {
+                && ownerArityMatches {
                 do {
                     let instSym = try instantiateExtensionMethodFromEntry(
                         baseType: resolvedBase,
@@ -1856,7 +1913,7 @@ extension Monomorphizer {
         let traitEntryExpectedType = expectedMethodType ?? entryLikeExpectedMethodType(baseType: resolvedBaseType, methodName: methodName)
 
         let methodInfo: GenericExtensionMethodTemplate? = {
-            for candidateName in extensionLookupTypes(for: resolvedBaseType) {
+            for _ in extensionLookupTypes(for: resolvedBaseType) {
                  guard let methods = input.genericTemplates.extensionMethods[context.methodOwner(of: resolvedBaseType)] else {
                     continue
                 }

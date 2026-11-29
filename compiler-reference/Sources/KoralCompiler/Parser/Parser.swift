@@ -350,7 +350,8 @@ public class Parser {
 
   /// Parse a default value literal for a named parameter.
   /// Supported literals: integer, float, bool, string, rune, empty collection ([]), full-range (..)
-  /// A leading `-` is accepted for numeric literals (`x: Int = -1`).
+  /// A leading `-` is accepted for numeric literals (`x: Int = -1`), and a
+  /// VALUE-LESS enum construction (`Enum.Case()` / `.Case()`) is a literal too.
   func parseDefaultValueLiteral() throws -> ExpressionNode {
     // The literal's own span: `match` advances past it, so `currentSpan` after
     // the match is the NEXT token.
@@ -369,7 +370,7 @@ public class Parser {
         throw ParserError.unexpectedToken(
           span: startSpan,
           got: "-",
-          expected: "a literal default value (number, bool, string, rune, [], range, or null)")
+          expected: "a literal default value (number, bool, string, rune, [], range, null, or enum case)")
       }
     }
     switch currentToken {
@@ -394,6 +395,29 @@ public class Parser {
     case .nullLiteral:
       try match(.nullLiteral)
       return .nullLiteral(span: startSpan)
+    case .dot:
+      // `.Case()` -- a value-less enum construction resolved against the
+      // parameter's declared type.
+      try match(.dot)
+      return try parseDefaultEnumCaseTail(typeName: nil, startSpan: startSpan)
+    case .identifier(let typeName):
+      // `Enum.Case()` -- a value-less enum construction, built in the same
+      // shape the expression parser produces for it.
+      guard isValidTypeName(typeName) else {
+        throw ParserError.unexpectedToken(
+          span: currentSpan,
+          got: currentToken.description,
+          expected: "a literal default value (number, bool, string, rune, [], range, null, or enum case)")
+      }
+      try match(.identifier(typeName))
+      guard currentToken === .dot else {
+        throw ParserError.unexpectedToken(
+          span: currentSpan,
+          got: currentToken.description,
+          expected: "a literal default value (number, bool, string, rune, [], range, null, or enum case)")
+      }
+      try match(.dot)
+      return try parseDefaultEnumCaseTail(typeName: typeName, startSpan: startSpan)
     case .leftBracket:
       let span = currentSpan
       try match(.leftBracket)
@@ -412,8 +436,46 @@ public class Parser {
       try match(.ellipsis)
       return .emptyLiteral(span: span)
     default:
-      throw ParserError.unexpectedToken(span: currentSpan, got: currentToken.description, expected: "a literal default value (number, bool, string, rune, [], range, or null)")
+      throw ParserError.unexpectedToken(span: currentSpan, got: currentToken.description, expected: "a literal default value (number, bool, string, rune, [], range, null, or enum case)")
     }
+  }
+
+  /// The `Case()` tail of a value-less enum construction default, already past
+  /// the qualifier (or its leading `.`). The produced node is exactly what the
+  /// expression parser builds for `Enum.Case()`, so ordinary expression
+  /// checking (against the parameter's declared type) applies unchanged.
+  func parseDefaultEnumCaseTail(typeName: String?, startSpan: SourceSpan) throws -> ExpressionNode {
+    guard case .identifier(let caseName) = currentToken, isValidTypeName(caseName) else {
+      throw ParserError.unexpectedToken(
+        span: currentSpan,
+        got: currentToken.description,
+        expected: "a value-less enum case name")
+    }
+    try match(.identifier(caseName))
+    guard currentToken === .leftParen else {
+      throw ParserError.unexpectedToken(
+        span: currentSpan,
+        got: currentToken.description,
+        expected: "'(' after the enum case name")
+    }
+    try match(.leftParen)
+    guard currentToken === .rightParen else {
+      throw ParserError.unexpectedToken(
+        span: currentSpan,
+        got: currentToken.description,
+        expected: "')' -- a default enum case carries no arguments")
+    }
+    try match(.rightParen)
+    if let typeName {
+      return .call(
+        callee: .memberPath(
+          base: .identifier(typeName, span: startSpan),
+          path: [caseName],
+          span: startSpan),
+        arguments: [],
+        span: startSpan)
+    }
+    return .implicitMemberExpression(memberName: caseName, arguments: [], span: startSpan)
   }
 
   // MARK: - Utility Methods

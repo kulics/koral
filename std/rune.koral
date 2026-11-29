@@ -8,6 +8,11 @@
 // Rune Type - Unicode Code Point
 // ============================================================================
 
+// Unicode simple case mapping tables (range+delta runs in the C runtime,
+// generated from UCD UnicodeData.txt fields 12/13).
+let unsafe foreign __koral_rune_upper(cp: UInt32): UInt32;
+let unsafe foreign __koral_rune_lower(cp: UInt32): UInt32;
+
 /// A Unicode code point from U+0000 to U+10FFFF, possibly invalid when built
 /// with `from_uint32_unchecked`.
 public type sendable Rune(value: UInt32);
@@ -131,6 +136,36 @@ given Rune {
             return Rune(cp - 32);
         };
         return self;
+    };
+
+    /// Convert to Unicode lowercase using the simple (one-codepoint)
+    /// mapping; a rune without a simple mapping is returned unchanged.
+    /// Full-mapping expansions never happen (`ß` lowercases to `ß`, not `ss`).
+    public to_lowercase(self): Rune = {
+        let cp = self.value;
+        if cp < 128 then {
+            return self.to_ascii_lowercase();
+        };
+        let mapped = unsafe { __koral_rune_lower(cp) };
+        return Rune(mapped);
+    };
+
+    /// Convert to Unicode uppercase using the simple (one-codepoint)
+    /// mapping; a rune without a simple mapping is returned unchanged. One
+    /// deliberate corner (Rust `char::to_uppercase` semantics): `ß` (U+00DF)
+    /// maps to `ẞ` (U+1E9E) -- the UCD simple mapping leaves it unchanged,
+    /// which would render `STRAßE`; full-mapping expansions (`ß` → `SS`)
+    /// never happen.
+    public to_uppercase(self): Rune = {
+        let cp = self.value;
+        if cp < 128 then {
+            return self.to_ascii_uppercase();
+        };
+        if cp == 223 then {
+            return Rune(7838);
+        };
+        let mapped = unsafe { __koral_rune_upper(cp) };
+        return Rune(mapped);
     };
 
     /// Return whether the code point is a valid Unicode scalar value: at most

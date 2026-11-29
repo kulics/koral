@@ -370,6 +370,7 @@ public let instantiate_function(
 /// back to the name-and-shape match. A re-lookup must never cross-pick a
 /// same-named method of another instantiation.
 public let select_extension_template_for_method(
+    context: CompilerContext,
     extensions: List[GenericExtensionMethodTemplate],
     template: GenericExtensionMethodTemplate,
 ): Option[GenericExtensionMethodTemplate] = {
@@ -396,6 +397,7 @@ public let select_extension_template_for_method(
     // No declaration match: a tool donor is a DIFFERENT declaration and is
     // found by name and shape, exactly as before.
     return select_extension_template(
+        context,
         extensions,
         template.method.name,
         Option[Int].Some(template.method.type_params.count()),
@@ -405,6 +407,7 @@ public let select_extension_template_for_method(
 };
 
 public let select_extension_template(
+    context: CompilerContext,
     extensions: List[GenericExtensionMethodTemplate],
     name: String,
     method_type_arg_count: Option[Int],
@@ -427,8 +430,45 @@ public let select_extension_template(
         // An instance-scoped template (a `given List[Int]` method) answers only
         // for its declared arguments; without an argument expectation it is
         // never the match. A universal template keeps the shape-count rule.
+        // A SPECIALIZED owner pattern (`given[K, V, R] LazyView[Pair[K, V], R]`)
+        // unifies against the expected arguments, or answers by arity.
         if not ext_ref.owner_args.is_empty() then {
-            when expected_owner_args in {
+            if type_has_generic_parameter_list(ext_ref.owner_args) then {
+                when expected_owner_args in {
+                    .Some(args) then {
+                        if ext_ref.owner_args.count() != args.count() then {
+                            continue;
+                        };
+                        let mutable matched = true;
+                        let mutable probe = Dict[String, Type].new();
+                        for pair in ext_ref.owner_args.lazy().zip[
+                            Type,
+                            ListIterator[Type],
+                            List[Type],
+                        ](args) then {
+                            if not unify_owner_pattern_types(context, pair.first, pair.second, probe) then {
+                                matched = false;
+                                break;
+                            };
+                        };
+                        if not matched then {
+                            continue;
+                        };
+                    },
+                    .None() then {
+                        when extension_type_arg_count in {
+                            .Some(count) then {
+                                if ext_ref.owner_args.count() != count then {
+                                    continue;
+                                };
+                            },
+                            .None() then {
+                                continue;
+                            },
+                        };
+                    },
+                };
+            } else when expected_owner_args in {
                 .Some(args) then {
                     if ext_ref.owner_args != args then {
                         continue;
@@ -923,6 +963,7 @@ let select_trait_tool_template_cached(
 
     let selected = when lookup_extension_methods_fuzzy(mono, trait_owner) in {
         .Some(tool_templates) then select_extension_template(
+            mono.storage.context,
             tool_templates,
             method_name,
             method_type_arg_count,
@@ -1747,7 +1788,10 @@ public let instantiate_extension_method(
 ): Symbol = {
     // An instance-scoped template (`given List[Int] { … }`) materializes for
     // exactly its declared arguments and never for a sibling instantiation.
-    if not template.owner_args.is_empty() and template.owner_args != type_args then {
+    // A SPECIALIZED owner pattern unifies instead of matching literally.
+    if not template.owner_args.is_empty() and not type_has_generic_parameter_list(
+        template.owner_args,
+    ) and template.owner_args != type_args then {
         return Symbol(DefId(UInt(0)), Type.Unknown(), SymbolKind.Function());
     };
     // 1. Resolve the base type if it's a parameterized type.
@@ -1854,7 +1898,7 @@ public let instantiate_extension_method(
     else {
         when mono.storage.generic_templates.lookup_extension_methods(owner) in {
             .Some(ext_list) then {
-                when select_extension_template_for_method(ext_list, template) in {
+                when select_extension_template_for_method(mono.storage.context, ext_list, template) in {
                     .Some(latest) then latest,
                     .None() then template,
                 }
@@ -2696,7 +2740,15 @@ public let resolve_method_instance_by_identity(
                 template_ref,
                 full_method_type,
             ) else List[Type].new();
-            let resolved_owner_args = if template_ref.type_params.count() == receiver_owner_args.count(
+            // A SPECIALIZED owner pattern binds by unifying the pattern against
+            // the RECEIVER's arguments -- those ARE the instantiation arguments,
+            // and the pattern's parameter count need not equal the receiver's
+            // argument count (`given[K, V, R] LazyView[Pair[K, V], R]` is 3
+            // params over 2 args).
+            let resolved_owner_args = if type_has_generic_parameter_list(
+                template_ref.owner_args,
+            ) then receiver_owner_args
+            else if template_ref.type_params.count() == receiver_owner_args.count(
             ) then receiver_owner_args
             else when infer_trait_extension_type_args_by_method_type(
                 mono,
@@ -2708,8 +2760,18 @@ public let resolve_method_instance_by_identity(
                 .Some(inferred) then inferred,
                 .None() then receiver_owner_args,
             };
-            if m_args.count() == template_ref.method.type_params.count() and template_ref.type_params.count(
-            ) == resolved_owner_args.count() then {
+            // Owner-shape arity: a universal template binds its own parameter
+            // list positionally against the receiver's arguments; a pattern is
+            // keyed by its owner ARGUMENT list; an instance-scoped template
+            // accepts its declared arguments or the empty placeholder some
+            // receiver shapes carry -- never a different argument list.
+            let owner_arity_matches = if type_has_generic_parameter_list(
+                template_ref.owner_args,
+            ) then template_ref.owner_args.count() == resolved_owner_args.count()
+            else if not template_ref.owner_args.is_empty() then {
+                resolved_owner_args.is_empty() or resolved_owner_args == template_ref.owner_args
+            } else template_ref.type_params.count() == resolved_owner_args.count();
+            if m_args.count() == template_ref.method.type_params.count() and owner_arity_matches then {
                 let inst_sym = instantiate_extension_method(
                     mono,
                     resolved_base,
@@ -3148,6 +3210,7 @@ public let instantiate_extension_method_from_entry(
             };
             when mono.storage.generic_templates.lookup_extension_methods(lookup_owner) in {
                 .Some(tool_templates) then when select_extension_template(
+                    mono.storage.context,
                     tool_templates,
                     template.method.name,
                     Option[Int].Some(template.method.type_params.count()),
@@ -3309,13 +3372,25 @@ public let instantiate_extension_method_from_entry(
     // c. Build type substitution map.
     let mutable substitution = Dict[String, Type].new();
 
-    // template.type_params[i].name → type_args[i]
-    for pair in resolved_template.type_params.lazy().zip[
-        Type,
-        ListIterator[Type],
-        List[Type],
-    ](type_args) then {
-        substitution.insert(pair.first.name, pair.second);
+    // template.type_params[i].name → type_args[i]; a SPECIALIZED owner pattern
+    // (`given[K, V, R] LazyView[Pair[K, V], R]`) binds its parameters by
+    // unifying owner_args against the receiver's arguments instead.
+    if type_has_generic_parameter_list(resolved_template.owner_args) then {
+        for pair in resolved_template.owner_args.lazy().zip[
+            Type,
+            ListIterator[Type],
+            List[Type],
+        ](type_args) then {
+            let _ = unify_owner_pattern_types(mono.storage.context, pair.first, pair.second, substitution);
+        };
+    } else {
+        for pair in resolved_template.type_params.lazy().zip[
+            Type,
+            ListIterator[Type],
+            List[Type],
+        ](type_args) then {
+            substitution.insert(pair.first.name, pair.second);
+        };
     };
 
     // template.method.type_params[i].name → method_type_args[i]
@@ -3632,6 +3707,26 @@ public let instantiate_extension_method_from_entry(
         method_type_args,
     );
     mono.storage.extension_method_def_ids_by_identity.insert(identity_lookup_key, def_id);
+    // Alias under the INSTANCE's own DefId too: one declaration can be asked
+    // for under either id (the minted instance id vs the template's), and a
+    // lookup keyed by the other id must still find the instance (2026-11-29).
+    if def_id != resolved_template.method.def_id then {
+        let instance_alias_key = make_extension_method_identity_key(
+            mono,
+            effective_owner,
+            instance_type_args,
+            def_id,
+            method_type_args,
+        );
+        mono.storage.extension_method_def_ids_by_identity.insert(
+            instance_alias_key,
+            def_id,
+        );
+        mono.storage.context.record_original_def_id(
+            def_id,
+            resolved_template.method.def_id,
+        );
+    };
     // Dual-key: trait-method references carry the trait METHOD's DefId
     // (rustc's `trait_item_def_id`), not the impl's. Register the instance
     // under that identity too so identity lookup finds it either way.
@@ -4588,9 +4683,45 @@ public let extension_type_args_satisfy_constraints(
     type_args: List[Type],
 ): Bool = {
     // An instance-scoped template binds no owner parameters: its declared
-    // arguments ARE the concrete instantiation.
+    // arguments ARE the concrete instantiation. A SPECIALIZED owner pattern
+    // binds its parameters by unification and the bound values must satisfy
+    // the parameter constraints (`to_dict` needs `K: Hash`). A universal
+    // template keeps the positional zip against its parameter list.
     if not template.owner_args.is_empty() then {
-        return template.owner_args == type_args;
+        if not type_has_generic_parameter_list(template.owner_args) then {
+            return template.owner_args == type_args;
+        };
+        if template.owner_args.count() != type_args.count() then {
+            return false;
+        };
+        let mutable bound = Dict[String, Type].new();
+        for pair in template.owner_args.lazy().zip[
+            Type,
+            ListIterator[Type],
+            List[Type],
+        ](type_args) then {
+            if not unify_owner_pattern_types(mono.storage.context, pair.first, pair.second, bound) then {
+                return false;
+            };
+        };
+        for param in template.type_params then {
+            when bound.get(param.name) in {
+                .Some(raw) then {
+                    let actual_type = resolve_parameterized_type(mono, (raw));
+                    for constraint in param.constraints then {
+                        if not type_satisfies_bound_constraint(
+                            mono,
+                            actual_type,
+                            constraint,
+                        ) then {
+                            return false;
+                        };
+                    };
+                },
+                .None() then {},
+            };
+        };
+        return true;
     };
     if template.type_params.count() != type_args.count() then {
         return false;
@@ -4893,6 +5024,7 @@ private let instantiate_trait_vtable_methods_core(
                             ),
                         ) in {
                             .Some(tool_templates) then when select_extension_template(
+                                mono.storage.context,
                                 tool_templates,
                                 template_ref.method.name,
                                 Option[Int].Some(
@@ -5401,6 +5533,7 @@ public let instantiate_trait_placeholder_method(
         mono.storage.context.method_owner_of(resolved_base_type),
     ) in {
         .Some(ext_templates) then select_extension_template(
+            mono.storage.context,
             ext_templates,
             method_name,
             method_type_arg_count,

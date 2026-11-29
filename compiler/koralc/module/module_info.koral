@@ -153,7 +153,7 @@ given ImportGraph {
         in_source_file: Option[String],
     ): ImportKind = {
         // Local definition
-        if string_list_eq(symbol_module_path, in_module) then {
+        if module_path_eq(symbol_module_path, in_module) then {
             return ImportKind.Local();
         };
 
@@ -165,7 +165,7 @@ given ImportGraph {
                 when self.symbol_import_candidates(name) in {
                     .Some(candidates) then {
                         for si in candidates then {
-                            if string_list_eq(si.module, in_module) and string_list_eq(
+                            if module_path_eq(si.module, in_module) and module_path_eq(
                                 si.target,
                                 symbol_module_path,
                             ) and si.symbol == name and source_file_matches(
@@ -184,13 +184,13 @@ given ImportGraph {
 
         // Module/batch import
         for edge in self.edges then {
-            if string_list_eq(edge.source, in_module) and source_file_matches(
+            if module_path_eq(edge.source, in_module) and source_file_matches(
                 edge.source_file,
                 in_source_file,
             ) then {
                 when edge.kind in {
                     .BatchImport() then {
-                        if string_list_eq(symbol_module_path, edge.target) then {
+                        if module_path_eq(symbol_module_path, edge.target) then {
                             // `{ !a, ... }` drops a member and `{ a as b, ... }`
                             // re-spells it; either way it does not arrive under
                             // its own name (§3.3).
@@ -204,7 +204,7 @@ given ImportGraph {
                         };
                     },
                     .ModuleImport() then {
-                        if string_list_eq(symbol_module_path, edge.target) then {
+                        if module_path_eq(symbol_module_path, edge.target) then {
                             return edge.kind;
                         };
                     },
@@ -521,6 +521,24 @@ given CompilationUnit {
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// 模块路径相等（ASCII 大小写不敏感）：模块名有 Std/std 双拼写（is_std_root
+/// 两个都收），比较必须两个都认——否则同模块被拆成两个身份（2026-11-29）。
+public let module_path_eq(a: List[String], b: List[String]): Bool = {
+    if a.count() != b.count() then {
+        return false;
+    };
+    for pair in a.lazy().zip[
+        String,
+        ListIterator[String],
+        List[String],
+    ](b) then {
+        if not pair.first.equals_ignore_case(pair.second) then {
+            return false;
+        };
+    };
+    return true;
+};
 
 public let string_list_eq(a: List[String], b: List[String]): Bool = {
     if a.count() != b.count() then {

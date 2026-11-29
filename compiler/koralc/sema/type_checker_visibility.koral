@@ -377,6 +377,62 @@ given TypeChecker {
         };
     };
 
+    /// 文件→模块归属：std 源码按目录推（`std/io/utils.koral` -> std/io），
+    /// 其余回退 ambient。span 的文件是权威——体在实例化单位里被重查时，
+    /// ambient 的（file, module）是别人的（2026-11-29）。
+    module_path_for_file(self, file: String): List[String] = {
+        let mutable parts = List[String].new();
+        let split_iter = file.split("/").iterator();
+        while split_iter.next() is .Some(piece) then {
+            parts.push(piece);
+        };
+        let mutable start = -1;
+        for pair in parts.lazy().enumerate() then {
+            if pair.second == "std" then {
+                start = pair.first;
+            };
+        };
+        if start >= 0 and start + 1 < parts.count() then {
+            let mutable module_parts = List[String].new();
+            let mutable i = start;
+            while i < parts.count() - 1 then {
+                module_parts.push(parts[i]);
+                i += 1;
+            };
+            return module_parts;
+        };
+        return self.storage.module_path;
+    };
+
+    /// 体源记录的模块归属：文件推导优先，DefId 注册模块次之，ambient 兜底。
+    def_site_module_path(self, def_id: DefId, file: String): List[String] = {
+        let derived = self.module_path_for_file(file);
+        if not (derived == self.storage.module_path) then {
+            return derived;
+        };
+        if self.context().get_module_path(def_id) is .Some(mp) then {
+            return mp;
+        };
+        return derived;
+    };
+
+    /// 可见性按「引用的源位置」判：模板体在实例化单位里被重查时，体文本住在
+    /// 它自己声明的文件里，名字可见性要问那张文件的 using 边，不是当前单位
+    /// ambient 的文件。
+    make_visibility_checker_at(self, span: SourceSpan): Option[VisibilityChecker] = {
+        let file = span.start.file or else self.storage.file_path;
+        return when self.storage.import_graph in {
+            .Some(graph) then Option[VisibilityChecker].Some(
+                VisibilityChecker.new(
+                    graph,
+                    self.module_path_for_file(file),
+                    file,
+                ),
+            ),
+            .None() then Option[VisibilityChecker].None(),
+        };
+    };
+
     /// METHOD FACE (§3.4): is trait `trait_def_id` in scope in this file?
     ///
     /// The gate every conformance-provided method goes through. A trait with no
@@ -416,7 +472,7 @@ given TypeChecker {
         scope: Scope,
         span: SourceSpan,
     ): Void = {
-        if self.make_visibility_checker() is .Some(checker) then {
+        if self.make_visibility_checker_at(span) is .Some(checker) then {
             let is_local_binding = scope.is_local_type_binding(type_name);
             let is_generic_param = scope.is_generic_param(type_name);
             when checker.check_type(
@@ -438,7 +494,7 @@ given TypeChecker {
     /// tells the reader to import it -- pointing anywhere but the use leaves
     /// them searching the file for the thing they must add a `using` for.
     check_symbol_visibility(self, sym: Symbol, span: SourceSpan): Void = {
-        if self.make_visibility_checker() is .Some(checker) and self.context().get_module_path(
+        if self.make_visibility_checker_at(span) is .Some(checker) and self.context().get_module_path(
             sym.def_id,
         ) is .Some(module_path) then {
             when checker.check_symbol(module_path, self.context().symbol_name(sym), false) in {
@@ -618,7 +674,7 @@ given TypeChecker {
             return true;
         };
 
-        if self.make_visibility_checker() is .Some(checker) then {
+        if self.make_visibility_checker_at(span) is .Some(checker) then {
             return when checker.check_symbol(module_path, template_name, false) in {
                 .Ok(_) then true,
                 .Error(message) then {

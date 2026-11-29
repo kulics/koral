@@ -193,26 +193,34 @@ let re_append(dst: List[ReInst], seg: List[ReInst]): Void = {
 };
 
 /// `<atom>*` -- greedy: `split body / done; body; jmp split; done`.
-let re_wrap_star(atom: List[ReInst]): List[ReInst] = {
+/// Lazy (`*?`) swaps the split's branches: `done` wins first, so the loop
+/// matches as few repetitions as the continuation accepts.
+let re_wrap_star(atom: List[ReInst], lazy: Bool = false): List[ReInst] = {
     let out = List[ReInst].new();
-    out.push(ReInst.Split(1, atom.count() + 2));
+    let body = 1;
+    let done = atom.count() + 2;
+    out.push(if lazy then ReInst.Split(done, body) else ReInst.Split(body, done));
     re_append(out, atom);
     out.push(ReInst.Jump(0));
     return out;
 };
 
-/// `<atom>+` -- greedy: `body; split body / done`.
-let re_wrap_plus(atom: List[ReInst]): List[ReInst] = {
+/// `<atom>+` -- greedy: `body; split body / done`. Lazy (`+?`) prefers `done`.
+let re_wrap_plus(atom: List[ReInst], lazy: Bool = false): List[ReInst] = {
     let out = List[ReInst].new();
     re_append(out, atom);
-    out.push(ReInst.Split(0, atom.count() + 1));
+    let body = 0;
+    let done = atom.count() + 1;
+    out.push(if lazy then ReInst.Split(done, body) else ReInst.Split(body, done));
     return out;
 };
 
-/// `<atom>?` -- greedy: `split body / done; body`.
-let re_wrap_question(atom: List[ReInst]): List[ReInst] = {
+/// `<atom>?` -- greedy: `split body / done; body`. Lazy (`??`) prefers `done`.
+let re_wrap_question(atom: List[ReInst], lazy: Bool = false): List[ReInst] = {
     let out = List[ReInst].new();
-    out.push(ReInst.Split(1, atom.count() + 1));
+    let body = 1;
+    let done = atom.count() + 1;
+    out.push(if lazy then ReInst.Split(done, body) else ReInst.Split(body, done));
     re_append(out, atom);
     return out;
 };
@@ -351,7 +359,18 @@ given ReParser {
         return true;
     };
 
-    /// An atom with an optional greedy quantifier.
+    /// A `?` IMMEDIATELY after a quantifier marks it NON-GREEDY (lazy):
+    /// match as few repetitions as the continuation accepts (`*?`, `+?`,
+    /// `??`, `{n,m}?`).
+    take_lazy_marker(self): Bool = {
+        if not self.at_end() and self.peek() == '?' then {
+            self.step();
+            return true;
+        };
+        return false;
+    };
+
+    /// An atom with an optional quantifier (greedy, or lazy with a trailing `?`).
     parse_quantified(self, out: List[ReInst]): Bool = {
         let atom = List[ReInst].new();
         if not self.parse_atom(atom) then {
@@ -364,17 +383,20 @@ given ReParser {
         let c = self.peek();
         if c == '*' then {
             self.step();
-            re_append(out, re_wrap_star(atom));
+            let lazy = self.take_lazy_marker();
+            re_append(out, re_wrap_star(atom, lazy = lazy));
             return true;
         };
         if c == '+' then {
             self.step();
-            re_append(out, re_wrap_plus(atom));
+            let lazy = self.take_lazy_marker();
+            re_append(out, re_wrap_plus(atom, lazy = lazy));
             return true;
         };
         if c == '?' then {
             self.step();
-            re_append(out, re_wrap_question(atom));
+            let lazy = self.take_lazy_marker();
+            re_append(out, re_wrap_question(atom, lazy = lazy));
             return true;
         };
         if c == '{' then {
@@ -384,7 +406,7 @@ given ReParser {
         return true;
     };
 
-    /// `{n}`, `{n,}`, `{n,m}` over `atom`, greedy.
+    /// `{n}`, `{n,}`, `{n,m}` over `atom`, greedy or lazy (trailing `?`).
     parse_bounded(self, out: List[ReInst], atom: List[ReInst]): Bool = {
         self.step();
         let mutable n = 0;
@@ -421,17 +443,18 @@ given ReParser {
         if n > 4096 or m > 4096 then {
             return self.fail("Pattern too large");
         };
+        let lazy = self.take_lazy_marker();
         if unbounded then {
             for _ in 0..<n then {
                 re_append(out, atom);
             };
-            re_append(out, re_wrap_star(atom));
+            re_append(out, re_wrap_star(atom, lazy = lazy));
         } else {
             for _ in 0..<n then {
                 re_append(out, atom);
             };
             for _ in n..<m then {
-                re_append(out, re_wrap_question(atom));
+                re_append(out, re_wrap_question(atom, lazy = lazy));
             };
         };
         return true;

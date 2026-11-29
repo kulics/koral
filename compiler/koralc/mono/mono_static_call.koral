@@ -884,6 +884,7 @@ let instantiate_trait_target_static_method(
                     continue;
                 };
                 let matched_template = select_extension_template(
+                    mono.storage.context,
                     trait_templates,
                     method_name,
                     method_type_arg_count,
@@ -973,6 +974,7 @@ let instantiate_trait_target_static_method(
                 when trait_templates_opt in {
                     .Some(tool_templates) then {
                         when select_extension_template(
+                            mono.storage.context,
                             tool_templates,
                             method_name,
                             method_type_arg_count,
@@ -985,6 +987,7 @@ let instantiate_trait_target_static_method(
                                     trait_owner,
                                 ) in {
                                     .Some(body_templates) then when select_extension_template(
+                                        mono.storage.context,
                                         body_templates,
                                         method_name,
                                         method_type_arg_count,
@@ -1567,7 +1570,36 @@ let enqueue_extension_method_for_static_call(
                         continue;
                     };
                     if not ext.owner_args.is_empty() then {
-                        if ext.owner_args != type_args then {
+                        // A SPECIALIZED owner pattern (`given[K, V, R]
+                        // LazyView[Pair[K, V], R]`) unifies against the
+                        // receiver's arguments; an instance-scoped template
+                        // (`given List[Int]`) matches its declared arguments
+                        // literally.
+                        if type_has_generic_parameter_list(ext.owner_args) then {
+                            if ext.owner_args.count() != type_args.count() then {
+                                continue;
+                            };
+                            let mutable pattern_probe = Dict[String, Type].new();
+                            let mutable pattern_matched = true;
+                            for pair in ext.owner_args.lazy().zip[
+                                Type,
+                                ListIterator[Type],
+                                List[Type],
+                            ](type_args) then {
+                                if not unify_owner_pattern_types(
+                                    mono.storage.context,
+                                    pair.first,
+                                    pair.second,
+                                    pattern_probe,
+                                ) then {
+                                    pattern_matched = false;
+                                    break;
+                                };
+                            };
+                            if not pattern_matched then {
+                                continue;
+                            };
+                        } else if ext.owner_args != type_args then {
                             continue;
                         };
                     } else if ext.type_params.count() != type_args.count() then {

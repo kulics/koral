@@ -1,0 +1,66 @@
+// EXPECT: unix_socket_ok
+// Unix 域套接字（Go net.ListenUnix / Rust UnixListener 同位）：bind/accept/
+// connect 走文件系统路径，数据面复用 Reader/Writer；bind 不解链既有文件
+// （调用方持有套接字文件）；accept 截止时长同 TCP 监听面。
+
+using "std/net" { ... };
+using "std/io" { ... };
+using "std/async" { ... };
+using "std/os" { ... };
+
+let main(): Void = {
+    let dir = temp_dir().join("koral_unix_socket_pin");
+    let _ = remove_dir_all(dir);
+    create_dir_all(dir).unwrap();
+
+    // bind over an existing file is an error -- the caller owns the file.
+    write_text_file(dir.join("stale.sock"), content = "x").unwrap();
+    when UnixListener.bind(dir.join("stale.sock").to_string()) in {
+        .Ok(_) then assert(false, "bind over an existing file should fail"),
+        .Error(_) then assert(true, "existing file is a bind error"),
+    };
+
+    // Echo round trip: accept in a worker, connect + write + read in main.
+    let sock_path = dir.join("echo.sock").to_string();
+    let listener = UnixListener.bind(sock_path).unwrap();
+    let server = run_task(
+        () => {
+            let client = listener.accept().unwrap();
+            let mutable rbuf = make_bytes(64);
+            let n = client.read(into = rbuf).unwrap();
+            assert(n > 0, "server read bytes");
+            let written = client.write(from = rbuf[0..<n]).unwrap();
+            assert(written == n, "server echoed all bytes");
+            let _ = client.shutdown(Shutdown.Both());
+        },
+    );
+
+    let client = UnixSocket.connect(sock_path).unwrap();
+    let wbuf = "hello unix".as_bytes();
+    let wn = client.write(from = wbuf).unwrap();
+    assert(wn == wbuf.count(), "client wrote all bytes");
+    let mutable rbuf2 = make_bytes(64);
+    let n2 = client.read(into = rbuf2).unwrap();
+    assert(n2 == wn, "echo length matches");
+    let got = String.from_bytes(rbuf2[0..<n2]).unwrap();
+    assert(got == "hello unix", "echo payload round-trips");
+    let _ = server.wait();
+
+    // connect to a path with no listener is an error.
+    when UnixSocket.connect(dir.join("absent.sock").to_string()) in {
+        .Ok(_) then assert(false, "connect to absent path should fail"),
+        .Error(_) then assert(true, "absent path is a connect error"),
+    };
+
+    // The accept deadline works on the Unix listener too.
+    let listener2 = UnixListener.bind(dir.join("idle.sock").to_string()).unwrap();
+    assert(listener2.accept_timeout().is_none(), "accept timeout starts unset");
+    listener2.set_accept_timeout(Option[Duration].Some(100ms)).unwrap();
+    when listener2.accept() in {
+        .Ok(_) then assert(false, "idle accept should time out"),
+        .Error(e) then assert(e.message() == "operation timed out", "idle accept times out"),
+    };
+
+    let _ = remove_dir_all(dir);
+    println("unix_socket_ok");
+};

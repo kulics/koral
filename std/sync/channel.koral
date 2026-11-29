@@ -126,6 +126,38 @@ given[T: sendable] SendChannel[T] {
         channel.not_empty.notify();
         return Result[Bool].Ok(true);
     };
+
+    /// 带超时的发送：至多等待 `timeout`。通道接受该值返回 Ok(true)；超时
+    /// 返回 Ok(false)（值未投递，不留残值）；通道关闭返回 Error。
+    /// 容量为 0 的会合通道上，接受即已交接给停泊的接收方。
+    public send_timeout(self, value: T, timeout: Duration): Result[Bool] = {
+        let channel = self.channel;
+        channel.mutex.lock();
+        defer channel.mutex.unlock();
+        let mutable remaining = timeout;
+        let mutable accepted = false;
+        while not accepted then {
+            if channel.receiver_closed then {
+                return Result[Bool].Error("channel closed");
+            };
+            let can_accept = if channel.capacity == 0 then {
+                channel.waiting_receivers > channel.sent - channel.received
+            } else {
+                channel.queue.count() < channel.capacity
+            };
+            if can_accept then {
+                accepted = true;
+            } else if remaining.as_milliseconds() <= 0 then {
+                return Result[Bool].Ok(false);
+            } else {
+                remaining = channel.not_full.wait_timeout(remaining);
+            };
+        };
+        channel.sent = channel.sent + 1;
+        channel.queue.push_back(value);
+        channel.not_empty.notify();
+        return Result[Bool].Ok(true);
+    };
 };
 
 /// Receives values, blocking for a message or returning without blocking.
@@ -140,6 +172,9 @@ given[T: sendable] RecvChannel[T] {
         let mutable value_opt = channel.queue.pop_front();
         while value_opt is .None() and not channel.sender_closed then {
             channel.waiting_receivers = channel.waiting_receivers + 1;
+            // Announce the parked receiver: a rendezvous send_timeout only
+            // hands its value over once a receiver is waiting.
+            channel.not_full.notify_all();
             channel.not_empty.wait();
             channel.waiting_receivers = channel.waiting_receivers - 1;
             value_opt = channel.queue.pop_front();
@@ -164,6 +199,39 @@ given[T: sendable] RecvChannel[T] {
         channel.mutex.lock();
         defer channel.mutex.unlock();
         let value_opt = channel.queue.pop_front();
+        if value_opt is .Some(value) then {
+            channel.received = channel.received + 1;
+            if channel.capacity == 0 then {
+                channel.not_full.notify_all();
+            } else {
+                channel.not_full.notify();
+            };
+            return Result[Option[T]].Ok(Option[T].Some(value));
+        };
+        if channel.sender_closed then {
+            return Result[Option[T]].Error("channel closed");
+        };
+        return Result[Option[T]].Ok(Option[T].None());
+    };
+
+    /// 带超时的接收：至多等待 `timeout`。取到值返回 Ok(Some(v))；超时返回
+    /// Ok(None)（负/零时长立即超时）；通道关闭返回 Error。
+    public recv_timeout(self, timeout: Duration): Result[Option[T]] = {
+        let channel = self.channel;
+        channel.mutex.lock();
+        defer channel.mutex.unlock();
+        let mutable remaining = timeout;
+        let mutable value_opt = channel.queue.pop_front();
+        while value_opt is .None() and not channel.sender_closed then {
+            if remaining.as_milliseconds() <= 0 then {
+                return Result[Option[T]].Ok(Option[T].None());
+            };
+            channel.waiting_receivers = channel.waiting_receivers + 1;
+            channel.not_full.notify_all();
+            remaining = channel.not_empty.wait_timeout(remaining);
+            channel.waiting_receivers = channel.waiting_receivers - 1;
+            value_opt = channel.queue.pop_front();
+        };
         if value_opt is .Some(value) then {
             channel.received = channel.received + 1;
             if channel.capacity == 0 then {

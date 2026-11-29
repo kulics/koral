@@ -1305,6 +1305,7 @@ let resolve_method_reference_call_callee(
         method.def_id,
         method_resolution_receiver_type,
     ) and get_semantic_method_name(mono, method) != "to_string";
+
     let preferred_expected_types = if exact_concrete_bound_method then {
         List[Type].new()
     } else if resolved_method_type_args.is_empty() and has_generic_parameter(
@@ -1372,7 +1373,12 @@ let resolve_method_reference_call_callee(
     // here is the answer -- no candidate sweep, no return-type selection -- and
     // the spelling-based strategies are then skipped entirely.
     let mutable resolved_by_identity = false;
-    if not exact_concrete_bound_method and method.def_id.is_valid() then {
+    // Strategy 0 ALWAYS runs first (2026-11-29): a per-receiver instance entry
+    // is the answer even when the def id looks "already concrete" -- one
+    // template specialized for several receivers (given[K, V, R]
+    // LazyView[Pair[K, V], R]) has several instances under one declaration,
+    // and only the identity lookup knows which one this call means.
+    if method.def_id.is_valid() then {
         when resolve_method_instance_by_identity_for_receiver(
             mono,
             method,

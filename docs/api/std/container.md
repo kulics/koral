@@ -29,7 +29,8 @@ public type mutable BitSet;
 /// A one-shot cursor that walks a `BitSet`'s members in ascending order.
 public type mutable BitSetIterator;
 
-/// A max-heap priority queue: the greatest value is always at the top.
+/// A priority queue ordered by an `Order` configuration: `Order.Max()` keeps
+/// the greatest value at the top (the default), `Order.Min()` the smallest.
 /// Iteration visits values in internal heap order, not sorted order.
 public type mutable PriorityQueue[T: Ord];
 
@@ -108,10 +109,14 @@ given BitSet: Iterable[UInt, BitSetIterator] {
 
 /// Constructors and core heap operations for `PriorityQueue`.
 given[T: Ord] PriorityQueue[T] {
-    /// Create an empty priority queue.
-    public new(): Self;
-    /// Create an empty priority queue with room for `capacity` values before resizing.
-    public with_capacity(capacity: Int): Self;
+    /// Create an empty priority queue under `order` (a max-heap by default).
+    public new(order: Order = Order.Max()): Self;
+    /// Create an empty priority queue with room for `capacity` values before
+    /// resizing, under `order` (a max-heap by default).
+    public with_capacity(capacity: Int, order: Order = Order.Max()): Self;
+    /// Create a priority queue holding a copy of `items`, heap-ordered under
+    /// `order` in linear time (a max-heap by default).
+    public from_list(items: List[T], order: Order = Order.Max()): Self;
     /// Grow capacity so the queue can hold `additional` more values without
     /// reallocating. Panics when `additional` is negative.
     public reserve(self, additional: Int): Void;
@@ -121,11 +126,11 @@ given[T: Ord] PriorityQueue[T] {
     public is_empty(self): Bool;
     /// Remove all values from the queue.
     public clear(self): Void;
-    /// Insert a value, restoring the max-heap order.
+    /// Insert a value, restoring the heap order.
     public push(self, value: T): Void;
-    /// Remove and return the greatest value, or `None` if the queue is empty.
+    /// Remove and return the top value (per `order`), or `None` if empty.
     public pop(self): Option[T];
-    /// Return the greatest value without removing it, or `None` if the queue is empty.
+    /// Return the top value (per `order`) without removing it, or `None` if empty.
     public peek(self): Option[T];
 };
 

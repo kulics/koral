@@ -1,0 +1,104 @@
+// EXPECT: All slice subsequence tests passed
+
+// Pin: find_slice / contains_slice / count_slice on List/FrozenList/Slice/
+// MutSlice. Empty-pattern and out-of-domain `from` semantics mirror
+// String.find; count_slice is non-overlapping (Go bytes.Count / Python
+// str.count).
+
+let main(): Void = {
+    // List: hit, miss, windowed start.
+    let mutable xs = List[Int].new();
+    xs.push(1);
+    xs.push(2);
+    xs.push(3);
+    xs.push(2);
+    xs.push(3);
+    xs.push(4);
+
+    let mutable pat = List[Int].new();
+    pat.push(2);
+    pat.push(3);
+    let pat_frozen = pat.into_frozen_list();
+    let pat_win = pat_frozen.as_slice();
+
+    let hit = xs.find_slice(pat_win, from = 0);
+    assert(hit == Option[Int].Some(1), "list find_slice hit");
+    let hit2 = xs.find_slice(pat_win, from = 2);
+    assert(hit2 == Option[Int].Some(3), "list find_slice from skips earlier hit");
+    let miss = xs.find_slice(pat_win, from = 4);
+    assert(miss.is_none(), "list find_slice miss");
+    assert(xs.contains_slice(pat_win), "list contains_slice");
+
+    // Empty pattern matches at `from`; out-of-domain `from` is None.
+    let empty_owner = List[Int].new();
+    let empty_frozen = empty_owner.into_frozen_list();
+    let empty = empty_frozen.as_slice();
+    assert(xs.find_slice(empty, from = 0) == Option[Int].Some(0), "empty pattern at 0");
+    assert(xs.find_slice(empty, from = 6) == Option[Int].Some(6), "empty pattern at count");
+    assert(xs.find_slice(empty, from = -1).is_none(), "negative from is none");
+    assert(xs.find_slice(empty, from = 7).is_none(), "past-count from is none");
+    assert(xs.contains_slice(empty), "empty pattern occurs");
+
+    // Pattern longer than the carrier never matches.
+    let mutable long_pat = List[Int].new();
+    long_pat.push(1);
+    long_pat.push(2);
+    long_pat.push(3);
+    long_pat.push(4);
+    long_pat.push(5);
+    long_pat.push(6);
+    long_pat.push(7);
+    let long_frozen = long_pat.into_frozen_list();
+    let long_win = long_frozen.as_slice();
+    assert(xs.find_slice(long_win).is_none(), "long pattern miss");
+    assert(not xs.contains_slice(long_win), "long pattern not contained");
+
+    // count_slice: non-overlapping; empty pattern counts boundaries.
+    let mutable ys = List[Int].new();
+    ys.push(1);
+    ys.push(1);
+    ys.push(1);
+    let mutable pair = List[Int].new();
+    pair.push(1);
+    pair.push(1);
+    let pair_frozen = pair.into_frozen_list();
+    let pair_win = pair_frozen.as_slice();
+    assert(ys.count_slice(pair_win) == 1, "count_slice non-overlapping");
+    assert(ys.count_slice(empty) == 4, "count_slice empty counts boundaries");
+    assert(ys.count_slice(long_win) == 0, "count_slice long pattern");
+
+    // FrozenList mirror.
+    let frozen = xs.into_frozen_list();
+    assert(frozen.find_slice(pat_win, from = 0) == Option[Int].Some(1), "frozen find_slice");
+    assert(frozen.count_slice(pair_win) == 0, "frozen count_slice");
+    assert(frozen.contains_slice(empty), "frozen contains_slice");
+
+    // Slice (byte windows from String) and windowed sub-windows.
+    let text = "abracadabra".as_bytes();
+    let cad = "cad".as_bytes();
+    assert(text.find_slice(cad) == Option[Int].Some(4), "bytes find_slice");
+    assert(text.find_slice(cad, from = 5).is_none(), "bytes find_slice miss after");
+    assert(text.contains_slice(cad), "bytes contains_slice");
+    assert(text.count_slice("abra".as_bytes()) == 2, "bytes count_slice non-overlapping");
+    let empty_bytes_owner = List[UInt8].new();
+    let empty_bytes_frozen = empty_bytes_owner.into_frozen_list();
+    let empty_bytes = empty_bytes_frozen.as_slice();
+    assert(text.count_slice(empty_bytes) == 12, "bytes count_slice empty boundaries");
+
+    // A sub-window keeps window-relative indices.
+    let win = text[4..<9];
+    assert(win.find_slice(cad) == Option[Int].Some(0), "window-relative find_slice");
+
+    // MutSlice delegates through the view. Bytes are ASCII "98787".
+    let mutable zs = List[UInt8].new();
+    zs.push(57);
+    zs.push(56);
+    zs.push(55);
+    zs.push(56);
+    zs.push(55);
+    let ms = zs.borrow_slice((sl) => Pair(sl.find_slice("87".as_bytes()), sl.count_slice("87".as_bytes())));
+    assert(ms.first == Option[Int].Some(1), "mutslice find_slice");
+    assert(ms.second == 2, "mutslice count_slice non-overlapping");
+
+    println("All slice subsequence tests passed");
+};

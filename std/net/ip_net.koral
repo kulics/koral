@@ -1,0 +1,206 @@
+using "std" { ... };
+// ============================================================================
+// std.net - IpNet Type
+// ============================================================================
+// Provides: IpNet
+// Access via: using "std/net" { ... };
+// ============================================================================
+
+/// A CIDR network: an IP address plus a prefix length ("10.0.0.0/8").
+/// The stored address keeps its host bits as written; `network()` clears them
+/// and `broadcast()` sets them (IPv4 only -- IPv6 has no broadcast).
+public type sendable IpNet(private ip: IpAddr, private plen: UInt8);
+
+/// Address bytes in network order: 4 for IPv4, 16 for IPv6.
+private let ip_net_bytes(ip: IpAddr): List[UInt8] = {
+    let mutable out = List[UInt8].new();
+    when ip in {
+        .V4(a) then {
+            let o = a.octets();
+            for i in 0..<4 then {
+                out.push(o[i]);
+            };
+        },
+        .V6(a) then {
+            let segs = a.segments();
+            for i in 0..<8 then {
+                out.push(UInt8((segs[i] >> 8) & UInt16(255)));
+                out.push(UInt8(segs[i] & UInt16(255)));
+            };
+        },
+    };
+    return out;
+};
+
+/// Rebuild an address of the same family from its network-order bytes.
+private let ip_net_from_bytes(ip: IpAddr, bytes: List[UInt8]): IpAddr = when ip in {
+    .V4(_) then IpAddr.V4(Ipv4Addr.from_octets([bytes[0], bytes[1], bytes[2], bytes[3]])),
+    .V6(_) then IpAddr.V6(Ipv6Addr.from_segments([
+        (UInt16(bytes[0]) << 8) | UInt16(bytes[1]),
+        (UInt16(bytes[2]) << 8) | UInt16(bytes[3]),
+        (UInt16(bytes[4]) << 8) | UInt16(bytes[5]),
+        (UInt16(bytes[6]) << 8) | UInt16(bytes[7]),
+        (UInt16(bytes[8]) << 8) | UInt16(bytes[9]),
+        (UInt16(bytes[10]) << 8) | UInt16(bytes[11]),
+        (UInt16(bytes[12]) << 8) | UInt16(bytes[13]),
+        (UInt16(bytes[14]) << 8) | UInt16(bytes[15]),
+    ])),
+};
+
+/// Force the host bits (everything past `plen` bits) to `host_value` in place.
+private let ip_net_apply_host_bits(
+    bytes: List[UInt8],
+    plen: UInt8,
+    host_value: Bool,
+): Void = {
+    let mutable p = Int(plen);
+    let mutable i = 0;
+    while i < bytes.count() then {
+        if p >= 8 then {
+            p -= 8;
+            i += 1;
+            continue;
+        };
+        if p <= 0 then {
+            bytes[i] = if host_value then UInt8(255) else UInt8(0);
+        } else {
+            let mask = 255 - ((1 << (8 - p)) - 1);
+            let keep = Int(bytes[i]) & mask;
+            bytes[i] = if host_value then UInt8(keep | (255 - mask))
+            else UInt8(keep);
+        };
+        p = 0;
+        i += 1;
+    };
+};
+
+/// Do the two byte strings agree within the first `plen` bits?
+private let ip_net_prefix_matches(
+    a: List[UInt8],
+    b: List[UInt8],
+    plen: UInt8,
+): Bool = {
+    let mutable p = Int(plen);
+    let mutable i = 0;
+    while i < a.count() and i < b.count() then {
+        if p >= 8 then {
+            if a[i] != b[i] then {
+                return false;
+            };
+            p -= 8;
+            i += 1;
+            continue;
+        };
+        if p <= 0 then {
+            return true;
+        };
+        let mask = 255 - ((1 << (8 - p)) - 1);
+        return (Int(a[i]) & mask) == (Int(b[i]) & mask);
+    };
+    return true;
+};
+
+/// Build, query, and parse CIDR networks.
+given IpNet {
+
+    /// Build from an address and a prefix length. The prefix must fit the
+    /// family: 0...32 for IPv4, 0...128 for IPv6.
+    public from_ip_prefix(ip: IpAddr, prefix_len: UInt8): Result[Self] = {
+        let limit = if ip.is_ipv4() then 32 else 128;
+        if Int(prefix_len) > limit then {
+            return Result[Self].Error("IpNet prefix length out of range");
+        };
+        return Result[Self].Ok(IpNet(ip, prefix_len));
+    };
+
+    /// The stored address (as written, host bits included).
+    public addr(self): IpAddr = self.ip;
+
+    /// The prefix length in bits.
+    public prefix_len(self): UInt8 = self.plen;
+
+    /// Whether the network is IPv4 (vs IPv6).
+    public is_ipv4(self): Bool = self.ip.is_ipv4();
+
+    /// The network address: the stored address with the host bits cleared.
+    public network(self): IpAddr = {
+        let mutable bytes = ip_net_bytes(self.ip);
+        ip_net_apply_host_bits(bytes, self.plen, false);
+        return ip_net_from_bytes(self.ip, bytes);
+    };
+
+    /// The broadcast address: the stored address with all host bits set.
+    /// IPv6 has no broadcast -- returns `None` there.
+    public broadcast(self): Option[IpAddr] = {
+        if self.ip.is_ipv6() then {
+            return Option[IpAddr].None();
+        };
+        let mutable bytes = ip_net_bytes(self.ip);
+        ip_net_apply_host_bits(bytes, self.plen, true);
+        return Option[IpAddr].Some(ip_net_from_bytes(self.ip, bytes));
+    };
+
+    /// Whether `other` lies inside this network. A different-family address
+    /// is never inside.
+    public contains(self, other: IpAddr): Bool = {
+        if self.ip.is_ipv4() != other.is_ipv4() then {
+            return false;
+        };
+        return ip_net_prefix_matches(
+            ip_net_bytes(self.ip),
+            ip_net_bytes(other),
+            self.plen,
+        );
+    };
+
+    /// Parse a CIDR network ("10.0.0.0/8", "::/0", "2001:db8::/32").
+    public parse(s: String): Result[Self] = {
+        let parts = when s.split_once("/") in {
+            .Some(p) then p,
+            .None() then {
+                return Result[Self].Error("invalid CIDR network");
+            },
+        };
+        let ip = when IpAddr.parse(parts.first) in {
+            .Ok(v) then v,
+            .Error(_) then {
+                return Result[Self].Error("invalid CIDR network");
+            },
+        };
+        // The prefix is decimal digits (no sign, no leading zeros beyond "0").
+        let digits = parts.second;
+        let len = digits.count();
+        if len == 0 or len > 3 then {
+            return Result[Self].Error("invalid CIDR network");
+        };
+        if len > 1 and digits[0] == '0' then {
+            return Result[Self].Error("invalid CIDR network");
+        };
+        let mutable n = 0;
+        let mutable i = 0;
+        while i < len then {
+            let b = digits[i];
+            if b < '0' or b > '9' then {
+                return Result[Self].Error("invalid CIDR network");
+            };
+            n = n * 10 + Int(b - '0');
+            i += 1;
+        };
+        return IpNet.from_ip_prefix(ip, UInt8(n));
+    };
+};
+
+/// Equality: same address (including host bits) and same prefix length.
+given IpNet: Eq {
+
+    /// Whether both hold the same address (including host bits) and prefix length.
+    public equals(self, other: IpNet): Bool = self.ip == other.ip
+        and self.plen == other.plen;
+};
+
+/// ToString: the canonical CIDR spelling ("10.0.0.0/8").
+given IpNet: ToString {
+
+    /// The canonical CIDR spelling ("10.0.0.0/8").
+    public to_string(self): String = "\(self.ip.to_string())/\(self.plen)";
+};

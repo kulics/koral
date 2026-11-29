@@ -1767,7 +1767,8 @@ given Parser {
     /// Mirrors the seed's `parseDefaultValueLiteral` exactly: the expressions it
     /// produces and the errors it raises.
     /// Supported literals: integer, float, bool, string, rune, empty collection
-    /// (`[]`), full-range (`...`), null (`null`). A leading `-` is accepted for
+    /// (`[]`), full-range (`...`), null (`null`), and a VALUE-LESS enum
+    /// construction (`Enum.Case()` / `.Case()`). A leading `-` is accepted for
     /// numeric literals (`x: Int = -1`).
     parse_default_value_literal(self): Result[Expr] = {
         let start_token = self.current();
@@ -1787,7 +1788,7 @@ given Parser {
                     return .Error(
                         self.unexpected_token_error_at(
                             "-",
-                            "a literal default value (number, bool, string, rune, [], range, or null)",
+                            "a literal default value (number, bool, string, rune, [], range, null, or enum case)",
                             start_token,
                         ),
                     );
@@ -1823,6 +1824,43 @@ given Parser {
                 self.advance();
                 return .Ok(Expr.NullLiteral(start_span));
             },
+            .Dot() then {
+                // `.Case()` -- a value-less enum construction resolved against
+                // the parameter's declared type.
+                self.advance();
+                return self.parse_default_enum_case_tail(
+                    Option[String].None(),
+                    start_span,
+                );
+            },
+            .Identifier(type_name) then {
+                // `Enum.Case()` -- a value-less enum construction, built in the
+                // same shape the expression parser produces for it.
+                if not self.is_upper_first(type_name) then {
+                    return .Error(
+                        self.unexpected_token_error_at(
+                            token_kind_description(start_token),
+                            "a literal default value (number, bool, string, rune, [], range, null, or enum case)",
+                            start_token,
+                        ),
+                    );
+                };
+                self.advance();
+                if self.current().kind is not .Dot() then {
+                    return .Error(
+                        self.unexpected_token_error_at(
+                            token_kind_description(self.current()),
+                            "a literal default value (number, bool, string, rune, [], range, null, or enum case)",
+                            self.current(),
+                        ),
+                    );
+                };
+                self.advance();
+                return self.parse_default_enum_case_tail(
+                    Option[String].Some(type_name),
+                    start_span,
+                );
+            },
             .LBracket() then {
                 self.advance();
                 if self.current().kind is .RBracket() then {
@@ -1852,12 +1890,64 @@ given Parser {
                 return .Error(
                     self.unexpected_token_error_at(
                         token_kind_description(start_token),
-                        "a literal default value (number, bool, string, rune, [], range, or null)",
+                        "a literal default value (number, bool, string, rune, [], range, null, or enum case)",
                         start_token,
                     ),
                 );
             },
         };
+    };
+
+    /// The `Case()` tail of a value-less enum construction default, already
+    /// past the qualifier (or its leading `.`). `type_name` is `None` for the
+    /// implicit `.Case()` form. The produced node is exactly what the
+    /// expression parser builds for `Enum.Case()`, so ordinary expression
+    /// checking (against the parameter's declared type) applies unchanged.
+    parse_default_enum_case_tail(
+        self,
+        type_name: Option[String],
+        start_span: SourceSpan,
+    ): Result[Expr] = {
+        let case_token = self.current();
+        let case_name = self.expect_identifier("enum case") or return;
+        if not self.is_upper_first(case_name) then {
+            return .Error(
+                self.unexpected_token_error_at(
+                    token_kind_description(case_token),
+                    "a value-less enum case name",
+                    case_token,
+                ),
+            );
+        };
+        if self.current().kind is not .LParen() then {
+            return .Error(
+                self.unexpected_token_error_at(
+                    token_kind_description(self.current()),
+                    "'(' after the enum case name",
+                    self.current(),
+                ),
+            );
+        };
+        self.advance();
+        if self.current().kind is not .RParen() then {
+            return .Error(
+                self.unexpected_token_error_at(
+                    token_kind_description(self.current()),
+                    "')' -- a default enum case carries no arguments",
+                    self.current(),
+                ),
+            );
+        };
+        self.advance();
+        let expr = when type_name in {
+            .Some(qual) then Expr.Call(
+                Expr.MemberPath(Expr.Identifier(qual, start_span), [case_name], start_span),
+                List[Expr].new(),
+                start_span,
+            ),
+            .None() then Expr.ImplicitMemberExpr(case_name, List[Expr].new(), start_span),
+        };
+        return .Ok(expr);
     };
 
     parse_param_list(

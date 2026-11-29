@@ -26,6 +26,33 @@ import 序地形）、`io_extension_dispatch_pin`（具体接收者直调）。
 限制）；`given[W: T] W`（属主=裸类型形参）语法不合法，跨型扩展只有工具块
 一条路。
 
+**特殊化接收者**（2026-11-29 定案）：`given` 的接收者实参可以是绑定名的
+**任意模式**——复合形（`given[K: Hash, V: Any, R: Iterator[Pair[K, V]]]
+LazyView[Pair[K, V], R] { to_dict … }`）或具体形（`given Box[Int] { … }`，
+无绑定名即既有支持面）——与 `Box[Int]` 同等待遇，实例化按模式合一绑定
+（`Pair[K, V]` ⊹ `Pair[String, Int]` 得 `K=String, V=Int`）。三条限制：
+**①特殊化 given 不得实现 trait**（`given[...] X[...]: Trait` 的 conformance
+形仍走恒等规则——实现 trait 的限制保持原样）；**②裸形参目标照旧拒绝**
+（`given[T: Any] T`）；**③同根类型的方法名不得重名**（method-namespace
+冲突代数照旧管）。恒等接收者（`given[T, R] LazyView[T, R]`）走旧注册路径
+（空 owner_args=通用），行为不变。首个用例：`LazyView` 的
+`to_dict`/`to_frozen_dict`（`stream_to_dict_test`）。
+
+**与 Rust/Swift 的对照（2026-11-29 实现优化）**：同一问题在业界的两个参照。
+Rust 的 `impl<K: Hash, V> Trait for Vec<(K, V)>`——impl 自型即模式，求解器
+拿 `TraitRef` 合一出自型实参得 `GenericArgs`，**全系统只有一处**实参派生
+（`Instance::resolve`）；实例身份恒为 `(DefId, GenericArgs)`，代码生成按
+Instance **惰性取名**，MIR 从不改写调用符号。Swift 走 `extension Array
+where Element == (K, V)` 的约束从句——扩展选择=扩展类型+where 过滤，特化
+名把具体实参编进 mangling。据此落了两件：①**合一收点**——接收者模式→
+代入表的派生只住 `unify_owner_pattern_types`（三形感知：具体/模式/旧通用；
+物化实例按模板声明递归分解；绑定捕获原形），选择/注册/约束/推断各闸只准
+调它，禁字面比较（曾四处字面比各坏一种）；②**L2 物化按属主实参形定元**
+（模式/实例形看 owner_args，旧通用形才看 type_params 对位）。
+未落的结构性方向：调用符号改携 `(DefId, 实参)`、**代码生成期惰性取名**——
+可整族消灭「实例晚于调用铸造」的改名/重绑段（本次 to_dict 一里即此族）；
+此为大改（动 MIR 调用形与代码生成名表），留待专门批次。
+
 ## 背景
 
 trait 系统要回答「这个类型有没有这个能力」。回答的方式有两种：

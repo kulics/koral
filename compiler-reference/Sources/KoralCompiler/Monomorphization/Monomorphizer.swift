@@ -330,8 +330,20 @@ public class Monomorphizer {
             // it is never the match. A universal template keeps the
             // shape-count rule.
             if !ext.selfTypeArgs.isEmpty {
-                guard let expectedSelfArgs, ext.selfTypeArgs == expectedSelfArgs else {
-                    return false
+                // Exact for instance-scoped args; pattern-unified for a generic
+                // given's owner pattern (`applies` covers both). A pattern
+                // without an argument expectation still answers by shape.
+                let ownerArgsArePattern = ext.selfTypeArgs.contains { context.containsGenericParameter($0) }
+                if ownerArgsArePattern {
+                    if let expectedSelfArgs {
+                        guard ext.applies(toTypeArgs: expectedSelfArgs, context: context) else { return false }
+                    } else if let extensionTypeArgCount, ext.selfTypeArgs.count != extensionTypeArgCount {
+                        return false
+                    }
+                } else {
+                    guard let expectedSelfArgs, ext.selfTypeArgs == expectedSelfArgs else {
+                        return false
+                    }
                 }
             } else if let extensionTypeArgCount, ext.typeParams.count != extensionTypeArgCount {
                 return false

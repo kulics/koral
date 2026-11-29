@@ -546,6 +546,10 @@ KORAL_COLD KORAL_NORETURN void __koral_panic_overflow_neg(const char* loc);
 KORAL_COLD KORAL_NORETURN void __koral_panic_overflow_shift(const char* loc);
 uint8_t* __koral_format_float64(double value, uint8_t type_char, intptr_t precision, int alt_form);
 
+/* Unicode simple case mapping (generated range tables). */
+uint32_t __koral_rune_upper(uint32_t cp);
+uint32_t __koral_rune_lower(uint32_t cp);
+
 #ifdef __cplusplus
 }
 #endif

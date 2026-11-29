@@ -1,0 +1,143 @@
+// EXPECT: All lazy quantifier tests passed
+// Non-greedy (lazy) quantifiers `*?` `+?` `??` `{n,m}?` match as FEW
+// repetitions as the continuation accepts -- the split's exit branch wins
+// first. Greedy quantifiers keep their consume-maximal semantics, and the
+// quantifier's own expansion (`{n,m}` = n copies + optional tail) is
+// unchanged; only the branch priority flips.
+
+using "std/text" { ... };
+
+let main(): Void = {
+    // `a*?` matches empty at the start: zero repetitions first.
+    when Regex.compile("a*?") in {
+        .Ok(r) then {
+            when r.find("aaa") in {
+                .Some(m) then {
+                    assert(m.text() == "", "a*? matches empty, got `\(m.text())`");
+                    assert(m.start() == 0, "a*? anchored leftmost at 0");
+                },
+                .None() then assert(false, "a*? should match"),
+            };
+        },
+        .Error(_) then assert(false, "a*? should compile"),
+    };
+
+    // `a+?` matches exactly one: the fewest that still succeeds.
+    when Regex.compile("a+?") in {
+        .Ok(r) then {
+            when r.find("aaa") in {
+                .Some(m) then assert(m.text() == "a", "a+? matches one, got `\(m.text())`"),
+                .None() then assert(false, "a+? should match"),
+            };
+        },
+        .Error(_) then assert(false, "a+? should compile"),
+    };
+
+    // `a??` matches empty: the optional body is skipped first.
+    when Regex.compile("a??") in {
+        .Ok(r) then {
+            when r.find("a") in {
+                .Some(m) then assert(m.text() == "", "a?? matches empty, got `\(m.text())`"),
+                .None() then assert(false, "a?? should match"),
+            };
+        },
+        .Error(_) then assert(false, "a?? should compile"),
+    };
+
+    // `<.+?>` stops at the first `>`; greedy `.+` runs to the last one.
+    when Regex.compile("<.+?>") in {
+        .Ok(r) then {
+            when r.find("<a><b>") in {
+                .Some(m) then assert(m.text() == "<a>", "<.+?> stops early, got `\(m.text())`"),
+                .None() then assert(false, "<.+?> should match"),
+            };
+        },
+        .Error(_) then assert(false, "<.+?> should compile"),
+    };
+    when Regex.compile("<.+>") in {
+        .Ok(r) then {
+            when r.find("<a><b>") in {
+                .Some(m) then assert(m.text() == "<a><b>", "<.+> stays greedy, got `\(m.text())`"),
+                .None() then assert(false, "<.+> should match"),
+            };
+        },
+        .Error(_) then assert(false, "<.+> should compile"),
+    };
+
+    // The lazy group yields to the greedy tail: (a+?)(a*) on "aaa" is
+    // ("a", "aa") -- the first group takes the minimum.
+    when Regex.compile("(a+?)(a*)") in {
+        .Ok(r) then {
+            when r.captures("aaa") in {
+                .Some(c) then {
+                    when c.group(1) in {
+                        .Some(g) then assert(g.text() == "a", "lazy group takes one, got `\(g.text())`"),
+                        .None() then assert(false, "group 1 missing"),
+                    };
+                    when c.group(2) in {
+                        .Some(g) then assert(g.text() == "aa", "greedy tail takes the rest, got `\(g.text())`"),
+                        .None() then assert(false, "group 2 missing"),
+                    };
+                },
+                .None() then assert(false, "(a+?)(a*) should match"),
+            };
+        },
+        .Error(_) then assert(false, "(a+?)(a*) should compile"),
+    };
+
+    // `{n,m}?` takes exactly n first.
+    when Regex.compile("a{2,4}?") in {
+        .Ok(r) then {
+            when r.find("aaaa") in {
+                .Some(m) then assert(m.text() == "aa", "a{2,4}? takes two, got `\(m.text())`"),
+                .None() then assert(false, "a{2,4}? should match"),
+            };
+        },
+        .Error(_) then assert(false, "a{2,4}? should compile"),
+    };
+    // `{n,}?` takes exactly n first.
+    when Regex.compile("a{2,}?") in {
+        .Ok(r) then {
+            when r.find("aaaa") in {
+                .Some(m) then assert(m.text() == "aa", "a{2,}? takes two, got `\(m.text())`"),
+                .None() then assert(false, "a{2,}? should match"),
+            };
+        },
+        .Error(_) then assert(false, "a{2,}? should compile"),
+    };
+    // `{n}?` is exactly n either way (nothing optional to defer).
+    when Regex.compile("a{2}?") in {
+        .Ok(r) then {
+            when r.find("aaaa") in {
+                .Some(m) then assert(m.text() == "aa", "a{2}? is exactly two, got `\(m.text())`"),
+                .None() then assert(false, "a{2}? should match"),
+            };
+        },
+        .Error(_) then assert(false, "a{2}? should compile"),
+    };
+
+    // Anchored shapes keep lazy semantics at the boundary.
+    when Regex.compile("^a.*?b") in {
+        .Ok(r) then {
+            when r.find("abxb") in {
+                .Some(m) then assert(m.text() == "ab", "^a.*?b stops at first b, got `\(m.text())`"),
+                .None() then assert(false, "^a.*?b should match"),
+            };
+            assert(r.find("ac").is_none(), "^a.*?b requires a b");
+        },
+        .Error(_) then assert(false, "^a.*?b should compile"),
+    };
+
+    // Lazy over an alternation: the continuation decides which branch.
+    when Regex.compile("a+?(b|aa)") in {
+        .Ok(r) then {
+            when r.find("aab") in {
+                .Some(m) then assert(m.text() == "aab", "lazy defers to alternation, got `\(m.text())`"),
+                .None() then assert(false, "a+?(b|aa) should match"),
+            };
+        },
+        .Error(_) then assert(false, "a+?(b|aa) should compile"),
+    };
+
+    println("All lazy quantifier tests passed");
+};

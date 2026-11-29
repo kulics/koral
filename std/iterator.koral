@@ -867,6 +867,31 @@ given[T: Hash, R: Iterator[T]] LazyView[T, R] {
 };
 
 // ============================================================================
+// Pair Terminals
+// ============================================================================
+/// Dict-collecting terminal for `LazyView[Pair[K, V], R]` of key/value pairs.
+given[K: Hash, V: Any, R: Iterator[Pair[K, V]]] LazyView[Pair[K, V], R] {
+
+    /// Collect every pair into a new `Dict[K, V]`; a later duplicate key
+    /// overwrites the earlier value (`insert` semantics). The pipeline stays
+    /// usable.
+    public to_dict(self): Dict[K, V] = {
+        let mutable result = Dict[K, V].new();
+        let iter = self.iterator();
+        while iter.next() is .Some(p) then {
+            result.insert(p.first, p.second);
+        };
+        return result;
+    };
+
+    /// Collect every pair into an immutable `FrozenDict[K, V]` snapshot that
+    /// can cross threads (the conditional rule: `FrozenDict[K, V]` is sendable
+    /// only when `K` and `V` are); a later duplicate key overwrites the
+    /// earlier value. The pipeline stays usable.
+    public to_frozen_dict(self): FrozenDict[K, V] = self.to_dict().into_frozen_dict();
+};
+
+// ============================================================================
 // Numeric Aggregations
 // ============================================================================
 /// Summation terminal for `LazyView[T, R]` of `Add[T] and Zero` elements.

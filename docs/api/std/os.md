@@ -206,6 +206,16 @@ public let truncate_file[T: ToPath](path: T, size: Int): Result[Void];
 /// Returns an open File handle (use file.path() to get the path).
 public let create_temp_file[T: ToPath](dir: T, prefix: String = ""): Result[File];
 
+/// Match `name` against the shell-style glob `pattern` in full. A malformed
+/// pattern (unclosed `[`, trailing `\`) never matches.
+public let match_glob(pattern: String, name: String): Bool;
+
+/// Collect the paths matching the shell-style glob `pattern`, in sorted
+/// order. A pattern piece with no metacharacters is used literally; a missing
+/// directory simply produces no matches. A malformed pattern (unclosed `[`,
+/// trailing `\`) is an error.
+public let glob(pattern: String): Result[List[Path]];
+
 /// Get platform path separator ("/" on Unix, "\" on Windows)
 public let path_separator(): String;
 

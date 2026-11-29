@@ -1,0 +1,56 @@
+// EXPECT: All normal sampling tests passed
+
+// Pin: next_normal draws from N(mean, stdev^2); same-seed determinism; the
+// degenerate stdev = 0.0 pins the mean exactly.
+
+using "std/rand" { ... };
+
+let main(): Void = {
+    let rng = DefaultRandomSource.from_seed(42, 43, 44, 45);
+
+    // Degenerate stdev pins the mean exactly.
+    let pinned = rng.next_normal(mean = 5.0, stdev = 0.0);
+    assert(pinned == 5.0, "stdev 0 returns the mean");
+
+    // Determinism: identical seeds give identical draws.
+    let a = DefaultRandomSource.from_seed(7, 7, 7, 7);
+    let b = DefaultRandomSource.from_seed(7, 7, 7, 7);
+    let mutable same = true;
+    for _ in 0..<32 then {
+        if a.next_normal() != b.next_normal() then {
+            same = false;
+        };
+    };
+    assert(same, "same seed same draws");
+
+    // Sanity over samples: finite, mean near 0, variance near 1.
+    let n = 4000;
+    let mutable sum = 0.0;
+    let mutable sum_sq = 0.0;
+    let mutable finite = true;
+    for _ in 0..<n then {
+        let x = rng.next_normal();
+        if not x.is_finite() then {
+            finite = false;
+        };
+        sum += x;
+        sum_sq += x * x;
+    };
+    assert(finite, "all draws finite");
+    let mean = sum / Float64(n);
+    let varr = sum_sq / Float64(n) - mean * mean;
+    assert(mean > -0.15 and mean < 0.15, "sample mean near 0");
+    assert(varr > 0.7 and varr < 1.3, "sample variance near 1");
+
+    // Location/scale shaping stays sane.
+    let mutable inside = true;
+    for _ in 0..<200 then {
+        let x = rng.next_normal(mean = 10.0, stdev = 2.0);
+        if x < -10.0 or x > 30.0 then {
+            inside = false;
+        };
+    };
+    assert(inside, "shaped draws stay in range");
+
+    println("All normal sampling tests passed");
+};

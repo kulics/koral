@@ -2032,6 +2032,73 @@ given TypeChecker {
         };
     };
 
+    /// owner 实参是否是「绑定名模式」（含泛型参数叶子）——特殊化接收者判定。
+    owner_args_are_pattern(self, owner_args: List[Type]): Bool = {
+        for arg in owner_args then {
+            if self.contains_generic_parameter(arg) then {
+                return true;
+            };
+        };
+        return false;
+    };
+
+    /// 接收者模式（`Pair[K, V]` 等）与具体实参的结构合一，绑定名入表；
+    /// 结构不符回 false。
+    unify_owner_pattern(self, pattern: Type, actual: Type, bindings: Dict[String, Type]): Bool = {
+        when pattern in {
+            .GenericParameter(name) then {
+                when bindings.get(name) in {
+                    .Some(existing) then self.context().type_display_name(existing) == self.context().type_display_name(actual),
+                    .None() then {
+                        bindings.insert(name, actual);
+                        true
+                    },
+                }
+            },
+            .GenericStruct(p_tpl, p_args) then {
+                when actual in {
+                    .GenericStruct(a_tpl, a_args) then {
+                        if p_tpl != a_tpl or p_args.count() != a_args.count() then {
+                            return false;
+                        };
+                        for pair in p_args.lazy().zip[
+                            Type,
+                            ListIterator[Type],
+                            List[Type],
+                        ](a_args) then {
+                            if not self.unify_owner_pattern(pair.first, pair.second, bindings) then {
+                                return false;
+                            };
+                        };
+                        true
+                    },
+                    _ then false,
+                }
+            },
+            .GenericEnum(p_tpl, p_args) then {
+                when actual in {
+                    .GenericEnum(a_tpl, a_args) then {
+                        if p_tpl != a_tpl or p_args.count() != a_args.count() then {
+                            return false;
+                        };
+                        for pair in p_args.lazy().zip[
+                            Type,
+                            ListIterator[Type],
+                            List[Type],
+                        ](a_args) then {
+                            if not self.unify_owner_pattern(pair.first, pair.second, bindings) then {
+                                return false;
+                            };
+                        };
+                        true
+                    },
+                    _ then false,
+                }
+            },
+            _ then self.context().type_display_name(pattern) == self.context().type_display_name(actual),
+        }
+    };
+
     resolve_extension_method_template_signature(
         self,
         base_type: Type,
@@ -2040,25 +2107,50 @@ given TypeChecker {
         actual_type_args: List[Type],
         span: SourceSpan,
     ): Option[Symbol] = {
-        // A universal template declares the target's type parameters; the
-        // receiver must carry exactly that many arguments (Swift
-        // `selectExtensionTemplate`'s `ext.typeParams.count !=
-        // extensionTypeArgCount`). An instance-scoped template carries its
-        // declared arguments instead and already matched them at lookup.
-        if template.owner_args.is_empty() and template.type_params.count() != actual_type_args.count() then {
-            self.push_diagnostic(
-                "Type mismatch: expected \(template.type_params.count()) type arguments, got \(actual_type_args.count())",
-                span,
-            );
-            return Option[Symbol].None();
-        };
+        // A universal template declares the target's type parameters and binds
+        // them positionally. A SPECIALIZED owner (`given[K, V, R]
+        // LazyView[Pair[K, V], R]`, 2026-11-29 定案) carries the receiver
+        // PATTERN in owner_args and binds its parameters by unifying that
+        // pattern against the receiver's arguments; an instance-scoped
+        // template carries concrete arguments and matched them at lookup.
         let mutable bindings = Dict[String, Type].new();
-        for pair in template.type_params.lazy().zip[
-            Type,
-            ListIterator[Type],
-            List[Type],
-        ](actual_type_args) then {
-            bindings.insert(pair.first.name, (pair.second));
+        let owner_args_patterned = self.owner_args_are_pattern(template.owner_args);
+        if not template.owner_args.is_empty() and owner_args_patterned then {
+            if template.owner_args.count() != actual_type_args.count() then {
+                self.push_diagnostic(
+                    "Type mismatch: expected \(template.owner_args.count()) type arguments, got \(actual_type_args.count())",
+                    span,
+                );
+                return Option[Symbol].None();
+            };
+            for pair in template.owner_args.lazy().zip[
+                Type,
+                ListIterator[Type],
+                List[Type],
+            ](actual_type_args) then {
+                if not self.unify_owner_pattern(pair.first, pair.second, bindings) then {
+                    self.push_diagnostic(
+                        "Type mismatch: expected \(self.context().type_display_name(pair.first)), got \(self.context().type_display_name(pair.second))",
+                        span,
+                    );
+                    return Option[Symbol].None();
+                };
+            };
+        } else {
+            if template.owner_args.is_empty() and template.type_params.count() != actual_type_args.count() then {
+                self.push_diagnostic(
+                    "Type mismatch: expected \(template.type_params.count()) type arguments, got \(actual_type_args.count())",
+                    span,
+                );
+                return Option[Symbol].None();
+            };
+            for pair in template.type_params.lazy().zip[
+                Type,
+                ListIterator[Type],
+                List[Type],
+            ](actual_type_args) then {
+                bindings.insert(pair.first.name, (pair.second));
+            };
         };
         // Swift `resolveGenericExtensionMethod`
         // (TypeCheckerMethods.swift:562-610) calls `enforceGenericConstraints`
@@ -2233,7 +2325,7 @@ given TypeChecker {
     ): Option[Symbol] = {
         let template_key = self.generic_extension_lookup_key(inner_type);
         return when template_key in {
-            .Some(key) then when self.storage.generic_templates.lookup_extension_method(
+            .Some(key) then when self.storage.generic_templates.lookup_extension_method(self.context(), 
                 key,
                 method_name,
                 Option[Int].None(),
@@ -2975,7 +3067,7 @@ resolve_trait_tool_method_signature(
                 continue;
             };
             // Keyed by the trait's DECLARATION, not its spelling.
-            let template_opt = self.storage.generic_templates.lookup_extension_method(
+            let template_opt = self.storage.generic_templates.lookup_extension_method(self.context(), 
                 MethodOwner.Decl(conformance.trait_def_id),
                 method_name,
                 Option[Int].None(),
@@ -3808,7 +3900,7 @@ resolve_trait_tool_method_signature(
         return when template_key in {
             .Some(key) then {
                 let actual_type_args = self.receiver_type_args(receiver_type);
-                when self.storage.generic_templates.lookup_extension_method(
+                when self.storage.generic_templates.lookup_extension_method(self.context(), 
                     key,
                     method_name,
                     Option[Int].None(),

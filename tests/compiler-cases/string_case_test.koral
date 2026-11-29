@@ -1,0 +1,68 @@
+// EXPECT: All string case tests passed
+
+// Pin: Unicode simple case mapping (one codepoint in, one codepoint out) and
+// simple case-folding equality. UCD UnicodeData.txt fields 12/13 semantics:
+// full-mapping expansions (ß -> "SS") never happen; ß uppercases to U+1E9E.
+
+let main(): Void = {
+    // ASCII fast path.
+    assert("Hello".to_lowercase() == "hello", "ascii lower");
+    assert("Hello".to_uppercase() == "HELLO", "ascii upper");
+    assert("".to_lowercase() == "", "empty lower");
+
+    // Latin-1 and Latin Extended.
+    assert("Café".to_uppercase() == "CAFÉ", "latin-1 upper");
+    assert("Ünicode".to_lowercase() == "ünicode", "latin-1 lower");
+
+    // Latin digraph runes (explicit codepoints): simple upper of U+01C6 is
+    // U+01C4 (never the titlecase U+01C5).
+    let dz_upper = Rune.from_uint32(452).unwrap(); // U+01C4
+    let dz_title = Rune.from_uint32(453).unwrap(); // U+01C5
+    let dz_lower = Rune.from_uint32(454).unwrap(); // U+01C6
+    assert(dz_lower.to_uppercase() == dz_upper, "digraph lower to upper");
+    assert(dz_title.to_lowercase() == dz_lower, "digraph title to lower");
+    assert(dz_upper.to_lowercase() == dz_lower, "digraph upper to lower");
+
+    // Greek: simple mapping is context-free (no final-sigma re-shaping).
+    assert("ΣΟΦΟΣ".to_lowercase() == "σοφοσ", "greek upper to lower");
+    assert("σοφος".to_uppercase() == "ΣΟΦΟΣ", "greek lower to upper");
+
+    // Cyrillic.
+    assert("Привет".to_lowercase() == "привет", "cyrillic upper to lower");
+    assert("привет".to_uppercase() == "ПРИВЕТ", "cyrillic lower to upper");
+
+    // The sharp-s corner: simple uppercase of ß is U+1E9E, never "SS".
+    assert("ß".to_uppercase() == "ẞ", "sharp s simple upper");
+    assert("ẞ".to_lowercase() == "ß", "sharp s simple lower");
+
+    // Kelvin sign U+212A folds with k under simple case equality.
+    let kelvin = Rune.from_uint32(8490).unwrap().to_string();
+    assert(kelvin.equals_ignore_case("k"), "kelvin vs k");
+    assert("k".equals_ignore_case(kelvin), "k vs kelvin");
+
+    // Sigma forms compare equal through the fold trick.
+    assert("ΣΟΦΟΣ".equals_ignore_case("σοφος"), "sigma case fold");
+    assert("σοφος".equals_ignore_case("ΣΟΦΟΣ"), "sigma case fold reversed");
+    assert("ς".equals_ignore_case("σ"), "final vs medial sigma");
+
+    // Plain equality and mismatch.
+    assert("Hello".equals_ignore_case("HELLO"), "ascii fold");
+    assert("CAFÉ".equals_ignore_case("café"), "latin-1 fold");
+    assert(not "abc".equals_ignore_case("abd"), "different tail");
+    assert(not "abc".equals_ignore_case("abcd"), "different length");
+    assert(not "".equals_ignore_case("a"), "empty vs nonempty");
+    assert("".equals_ignore_case(""), "empty vs empty");
+
+    // Case mapping changes byte length in some places; equality survives it.
+    assert("straße".equals_ignore_case("STRASSE") == false, "sharp s vs SS no full mapping");
+
+    // Unmapped digits and symbols are unchanged.
+    assert("123!?".to_uppercase() == "123!?", "digits unchanged");
+    assert("123!?".to_lowercase() == "123!?", "digits unchanged lower");
+
+    // Rune-level mirrors.
+    assert(Rune.from_uint32(233).unwrap().to_uppercase().to_uint32() == 201, "rune e-acute upper");
+    assert(Rune.from_uint32(223).unwrap().to_uppercase().to_uint32() == 7838, "rune sharp s upper");
+
+    println("All string case tests passed");
+};

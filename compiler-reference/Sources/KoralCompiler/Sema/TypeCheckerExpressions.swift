@@ -4416,7 +4416,7 @@ extension TypeChecker {
       
     case .genericStruct(let tplDefId, let typeArgs):
       guard let extensions = genericExtensionMethods[context.methodOwner(of: expectedType)],
-            let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: typeArgs) }) else {
+            let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: typeArgs, context: context) }) else {
         return nil
       }
       
@@ -4475,7 +4475,7 @@ extension TypeChecker {
       
     case .genericEnum(let tplDefId, let typeArgs):
       guard let extensions = genericExtensionMethods[context.methodOwner(of: expectedType)],
-            let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: typeArgs) }) else {
+            let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: typeArgs, context: context) }) else {
         return nil
       }
       
@@ -5174,7 +5174,7 @@ extension TypeChecker {
         
         // Look up static method on generic struct
         if let extensions = genericExtensionMethods[context.methodOwner(of: baseType)] {
-          if let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: resolvedArgs) }) {
+          if let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: resolvedArgs, context: context) }) {
             let isStatic = ext.method.parameters.isEmpty || ext.method.parameters[0].name != "self"
             if isStatic {
               let methodSym = try resolveGenericExtensionMethod(
@@ -5301,7 +5301,7 @@ extension TypeChecker {
         
         // Look up static method on generic enum
         if let extensions = genericExtensionMethods[context.methodOwner(of: baseType)] {
-          if let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: resolvedArgs) }) {
+          if let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: resolvedArgs, context: context) }) {
             let isStatic = ext.method.parameters.isEmpty || ext.method.parameters[0].name != "self"
             if isStatic {
               let methodSym = try resolveGenericExtensionMethod(
@@ -5954,6 +5954,16 @@ extension TypeChecker {
           )
         }
         typedArguments.append(typedArg)
+      }
+
+      // Bidirectional inference, same source `inferMethodCall` consults: when
+      // no argument pinned a method-level type parameter, the expected RESULT
+      // type pins it (`let a: Float64 = self.take()` binds T := Float64).
+      if methodTypeParamBindings.isEmpty,
+         let expectedType,
+         context.containsGenericParameter(returns)
+      {
+        _ = unifyTypes(returns, expectedType, bindings: &methodTypeParamBindings)
       }
 
       // Method-level type arguments the call INFERS from its arguments are
@@ -7722,7 +7732,7 @@ extension TypeChecker {
       if path.count == 1 {
         let memberName = path[0]
         if let extensions = genericExtensionMethods[context.methodOwner(of: type)] {
-          if let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: resolvedArgs) }) {
+          if let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: resolvedArgs, context: context) }) {
             let isStatic = ext.method.parameters.isEmpty || ext.method.parameters[0].name != "self"
             if isStatic {
               let methodSym = try resolveGenericExtensionMethod(
@@ -7893,7 +7903,7 @@ extension TypeChecker {
         for ext in extensions {
           // METHOD FACE (§3.4): a template with a conformance trait is that
           // trait's method -- invisible unless the trait is in scope here.
-          if ext.method.name == memberName && extensionTemplateFaceAllows(ext) && ext.applies(toTypeArgs: typeArgs) {
+          if ext.method.name == memberName && extensionTemplateFaceAllows(ext) && ext.applies(toTypeArgs: typeArgs, context: context) {
             guard ext.method.parameters.first?.name == "self" else {
               continue
             }
@@ -7913,7 +7923,7 @@ extension TypeChecker {
     if case .genericEnum(let tplDefId, let typeArgs) = typeToLookup {
       if let extensions = genericExtensionMethods[context.methodOwner(of: typeToLookup)] {
         for ext in extensions {
-          if ext.method.name == memberName && extensionTemplateFaceAllows(ext) && ext.applies(toTypeArgs: typeArgs) {
+          if ext.method.name == memberName && extensionTemplateFaceAllows(ext) && ext.applies(toTypeArgs: typeArgs, context: context) {
             guard ext.method.parameters.first?.name == "self" else {
               continue
             }
@@ -8282,7 +8292,7 @@ extension TypeChecker {
     let baseType = genericStructType(template: typeName, args: effectiveTypeArgs)
 
     if let extensions = genericExtensionMethods[context.methodOwner(of: baseType)] {
-      if let ext = extensions.first(where: { $0.method.name == methodName  && $0.applies(toTypeArgs: effectiveTypeArgs) }) {
+      if let ext = extensions.first(where: { $0.method.name == methodName  && $0.applies(toTypeArgs: effectiveTypeArgs, context: context) }) {
         let isStatic = ext.method.parameters.isEmpty || ext.method.parameters[0].name != "self"
         if isStatic {
           let methodSym = try resolveGenericExtensionMethod(
@@ -8380,7 +8390,7 @@ extension TypeChecker {
     let baseType = genericEnumType(template: typeName, args: effectiveTypeArgs)
     
     if let extensions = genericExtensionMethods[context.methodOwner(of: baseType)] {
-      if let ext = extensions.first(where: { $0.method.name == methodName  && $0.applies(toTypeArgs: effectiveTypeArgs) }) {
+      if let ext = extensions.first(where: { $0.method.name == methodName  && $0.applies(toTypeArgs: effectiveTypeArgs, context: context) }) {
         let isStatic = ext.method.parameters.isEmpty || ext.method.parameters[0].name != "self"
         if isStatic {
           let methodSym = try resolveGenericExtensionMethod(
@@ -8449,7 +8459,7 @@ extension TypeChecker {
     // Only the template's SPELLING is in scope here; resolve it once.
     let templateOwner = methodOwnerForName(templateName) ?? .builtin(templateName)
     guard let extensions = genericExtensionMethods[templateOwner],
-          let ext = extensions.first(where: { $0.method.name == methodName && (ownerTypeArgs.isEmpty || $0.applies(toTypeArgs: ownerTypeArgs)) }) else {
+          let ext = extensions.first(where: { $0.method.name == methodName && (ownerTypeArgs.isEmpty || $0.applies(toTypeArgs: ownerTypeArgs, context: context)) }) else {
       return nil
     }
 
@@ -8924,7 +8934,7 @@ extension TypeChecker {
     let unresolvedFunctionType: Type
 
     if let extensions = genericExtensionMethods[context.methodOwner(of: baseType)],
-       let methodInfo = extensions.first(where: { $0.method.name == methodName && $0.applies(toTypeArgs: context.methodOwnerAndArgs(of: baseType).args) }) {
+       let methodInfo = extensions.first(where: { $0.method.name == methodName && $0.applies(toTypeArgs: context.methodOwnerAndArgs(of: baseType).args, context: context) }) {
       let methodTypeParams = methodInfo.method.typeParameters
       if methodTypeParams.isEmpty {
         return []

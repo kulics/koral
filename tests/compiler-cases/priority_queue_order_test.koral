@@ -1,0 +1,72 @@
+// EXPECT: All priority queue order tests passed
+// `PriorityQueue` takes an `Order` configuration: `Order.Max()` (the default,
+// unchanged max-heap) keeps the greatest value at the top, `Order.Min()` the
+// smallest. `from_list(items, order =)` copies a sequence in with a linear
+// heapify.
+
+using "std" { ... };
+using "std/container" { ... };
+
+let main(): Void = {
+    // Max-heap from a list: pop drains greatest-first.
+    let mutable maxq = PriorityQueue[Int].from_list(
+        [3, 1, 4, 1, 5, 9, 2, 6],
+        order = Order.Max(),
+    );
+    assert(maxq.count() == 8, "from_list copies all items");
+    assert(maxq.peek() == Option[Int].Some(9), "max heap peek is greatest");
+    assert(maxq.pop() == Option[Int].Some(9), "max pop 1");
+    assert(maxq.pop() == Option[Int].Some(6), "max pop 2");
+    assert(maxq.pop() == Option[Int].Some(5), "max pop 3");
+    assert(maxq.pop() == Option[Int].Some(4), "max pop 4");
+
+    // The omitted `order` default (an enum case literal) is max.
+    let mutable defaultq = PriorityQueue[Int].from_list([2, 7, 1]);
+    assert(defaultq.peek() == Option[Int].Some(7), "default order is max");
+    assert(defaultq.pop() == Option[Int].Some(7), "default pop 1");
+    assert(defaultq.pop() == Option[Int].Some(2), "default pop 2");
+    assert(defaultq.pop() == Option[Int].Some(1), "default pop 3");
+
+    // Min-heap: pop drains smallest-first.
+    let mutable minq = PriorityQueue[Int].from_list(
+        [3, 1, 4, 1, 5, 9, 2, 6],
+        order = Order.Min(),
+    );
+    assert(minq.peek() == Option[Int].Some(1), "min heap peek is smallest");
+    assert(minq.pop() == Option[Int].Some(1), "min pop 1");
+    assert(minq.pop() == Option[Int].Some(1), "min pop 2");
+    assert(minq.pop() == Option[Int].Some(2), "min pop 3");
+    assert(minq.pop() == Option[Int].Some(3), "min pop 4");
+    assert(minq.pop() == Option[Int].Some(4), "min pop 5");
+
+    // Push-side ordering follows the configured order too.
+    let mutable q = PriorityQueue[Int].new(order = Order.Min());
+    q.push(5);
+    q.push(2);
+    q.push(8);
+    q.push(1);
+    assert(q.peek() == Option[Int].Some(1), "min push keeps smallest on top");
+    assert(q.pop() == Option[Int].Some(1), "min push pop 1");
+    assert(q.pop() == Option[Int].Some(2), "min push pop 2");
+
+    // Mixed push/pop keeps the invariant under the default max-heap.
+    let mutable max2 = PriorityQueue[Int].new();
+    max2.push(1);
+    max2.push(9);
+    max2.push(4);
+    assert(max2.pop() == Option[Int].Some(9), "max push pop 1");
+    max2.push(11);
+    assert(max2.pop() == Option[Int].Some(11), "max push pop 2");
+    assert(max2.pop() == Option[Int].Some(4), "max push pop 3");
+    assert(max2.pop() == Option[Int].Some(1), "max push pop 4");
+    assert(max2.pop().is_none(), "pop on empty returns none");
+
+    // Empty and single-item shapes honor the order argument.
+    let mutable empty_min = PriorityQueue[Int].with_capacity(4, order = Order.Min());
+    assert(empty_min.is_empty(), "with_capacity starts empty");
+    assert(empty_min.pop().is_none(), "empty pop returns none");
+    let mutable one = PriorityQueue[Int].from_list([42], order = Order.Min());
+    assert(one.pop() == Option[Int].Some(42), "single item pops");
+
+    println("All priority queue order tests passed");
+};

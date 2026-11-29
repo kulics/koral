@@ -861,9 +861,12 @@ given TypeChecker {
                             fn_sym.def_id,
                             ConcreteExprSource(
                                 body,
-                                self.storage.file_path,
+                                expr_span(body).start.file or else self.storage.file_path,
                                 self.storage.package_id,
-                                self.storage.module_path,
+                                self.def_site_module_path(
+                                    fn_sym.def_id,
+                                    expr_span(body).start.file or else self.storage.file_path,
+                                ),
                             ),
                         );
                         TypedExpr(
@@ -1643,6 +1646,7 @@ given TypeChecker {
                 ) or self.reject_invalid_generic_given_target_if_needed(
                     target_type,
                     type_params,
+                    require_identity = false,
                 ) then {
                     TypedDecl.GivenDecl(
                         Type.Unknown(),
@@ -2155,6 +2159,28 @@ given TypeChecker {
         };
     };
 
+    /// 收集类型节点的叶子标识符（实参位的名字，构造器名不算叶子）——特殊化
+    /// 接收者的绑定名模式校验用。
+    collect_type_node_leaf_names(self, node: TypeNode, out: Set[String]): Void = {
+        when node in {
+            .Identifier(name, _) then {
+                out.insert(name);
+            },
+            .Generic(_, args, _) then {
+                for arg in args then {
+                    self.collect_type_node_leaf_names(arg, out);
+                };
+            },
+            .Reference(inner, _, _) or .Pointer(inner, _, _) or .WeakReference(inner, _, _) then {
+                self.collect_type_node_leaf_names(inner, out);
+            },
+            .SendableQualified(inner) then {
+                self.collect_type_node_leaf_names(inner, out);
+            },
+            _ then {},
+        };
+    };
+
     concrete_type_modifier_given_message(self): String = {
         return "Concrete type modifier given declarations are not allowed. Use generic form instead, e.g., 'given [T SomeTrait] T as SomeTrait { ... }'";
     };
@@ -2172,6 +2198,7 @@ given TypeChecker {
         self,
         target_type: TypeNode,
         type_params: List[TypeParameter],
+        require_identity: Bool = true,
     ): Bool = {
         if type_params.is_empty() then {
             return false;
@@ -2191,28 +2218,49 @@ given TypeChecker {
         };
         when target_type in {
             .Generic(_, _, span) then {
-                if args.count() != type_params.count() then {
-                    self.push_diagnostic(
-                        "Type mismatch: expected \(type_params.count()) generic params, got \(args.count())",
-                        unknown_span(),
-                    );
-                    return true;
-                };
-                for pair in args.lazy().zip[
-                    TypeParameter,
-                    ListIterator[TypeParameter],
-                    List[TypeParameter],
-                ](type_params) then {
-                    let arg_matches = when pair.first in {
-                        .Identifier(arg_name, span) then arg_name == pair.second.name,
-                        _ then false,
-                    };
-                    if not arg_matches then {
+                if require_identity then {
+                    if args.count() != type_params.count() then {
                         self.push_diagnostic(
-                            "Invalid operation generic given specialization not supported between types \(type_node_display(pair.first)) and ",
+                            "Type mismatch: expected \(type_params.count()) generic params, got \(args.count())",
                             unknown_span(),
                         );
                         return true;
+                    };
+                    for pair in args.lazy().zip[
+                        TypeParameter,
+                        ListIterator[TypeParameter],
+                        List[TypeParameter],
+                    ](type_params) then {
+                        let arg_matches = when pair.first in {
+                            .Identifier(arg_name, span) then arg_name == pair.second.name,
+                            _ then false,
+                        };
+                        if not arg_matches then {
+                            self.push_diagnostic(
+                                "Invalid operation generic given specialization not supported between types \(type_node_display(pair.first)) and ",
+                                unknown_span(),
+                            );
+                            return true;
+                        };
+                    };
+                } else {
+                    // 特殊化接收者（2026-11-29 定案，与 `given Box[Int]` 同待遇）：
+                    // 实参可以是绑定名的任意模式——复合形（`LazyView[Pair[K, V], R]`）
+                    // 或具体形（`Box[Int]`）——但每个绑定名都必须在模式里出现，
+                    // 否则实例化无从绑定它。`given [T] T` 裸形参目标照旧拒绝
+                    // （上方 non-generic-type 分支）。
+                    let mutable collected = Set[String].new();
+                    for arg in args then {
+                        self.collect_type_node_leaf_names(arg, collected);
+                    };
+                    for tp in type_params then {
+                        if not collected.contains(tp.name) then {
+                            self.push_diagnostic(
+                                "generic given target leaves type parameter '\(tp.name)' unbound: every parameter must appear in the target pattern",
+                                unknown_span(),
+                            );
+                            return true;
+                        };
                     };
                 };
             },

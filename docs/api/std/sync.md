@@ -234,6 +234,10 @@ given[T: sendable] SendChannel[T] {
     public send(self, value: T): Result[Void];
     /// 非阻塞发送
     public try_send(self, value: T): Result[Bool];
+    /// 带超时的发送：至多等待 `timeout`。通道接受该值返回 Ok(true)；超时
+    /// 返回 Ok(false)（值未投递，不留残值）；通道关闭返回 Error。
+    /// 容量为 0 的会合通道上，接受即已交接给停泊的接收方。
+    public send_timeout(self, value: T, timeout: Duration): Result[Bool];
 };
 
 /// Receives values, blocking for a message or returning without blocking.
@@ -242,6 +246,9 @@ given[T: sendable] RecvChannel[T] {
     public recv(self): Result[T];
     /// 非阻塞接收
     public try_recv(self): Result[Option[T]];
+    /// 带超时的接收：至多等待 `timeout`。取到值返回 Ok(Some(v))；超时返回
+    /// Ok(None)（负/零时长立即超时）；通道关闭返回 Error。
+    public recv_timeout(self, timeout: Duration): Result[Option[T]];
 };
 
 /// `Drop` for `ConcurrentDeque[T]`: the last handle is gone, so the remaining
@@ -454,6 +461,11 @@ given MutexCondvar {
     /// 返回前重新获取的仍是同一把非递归锁：等待期间不要再以其它途径持有它
     /// 注意：必须在 while 循环中检查条件谓词（防止虚假唤醒）
     public wait(self): Void;
+    /// 释放绑定的 Mutex 并等待通知，至多 `budget`，被唤醒后重新获取 Mutex。
+    /// 返回**剩余**预算：零时长 = 超时，非零 = 提前醒来（含虚假唤醒）时余下的
+    /// 等待时间。把返回值再次传入可在谓词循环里累计出总等待——多次等待合起来
+    /// 从不超出原始预算。
+    public wait_timeout(self, budget: Duration): Duration;
     /// 唤醒一个等待中的线程
     public notify(self): Void;
     /// 唤醒所有等待中的线程

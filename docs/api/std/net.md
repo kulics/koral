@@ -45,6 +45,11 @@ public type sendable IpAddr {
     V6(addr: Ipv6Addr),
 };
 
+/// A CIDR network: an IP address plus a prefix length ("10.0.0.0/8").
+/// The stored address keeps its host bits as written; `network()` clears them
+/// and `broadcast()` sets them (IPv4 only -- IPv6 has no broadcast).
+public type sendable IpNet;
+
 /// Shutdown mode for socket connections.
 /// Maps to system call values: SHUT_RD(0), SHUT_WR(1), SHUT_RDWR(2).
 public type sendable Shutdown {
@@ -76,6 +81,19 @@ public type unsafe sendable mutable TcpSocket;
 /// Sendable contract: handoff to a worker thread is idiomatic; concurrent use
 /// of one socket is the caller's framing responsibility.
 public type unsafe sendable mutable UdpSocket;
+
+/// A Unix-domain stream socket (AF_UNIX) connected to a filesystem path.
+/// Sendable contract: handoff to a worker thread is idiomatic; concurrent use
+/// of one socket is the caller's framing responsibility.
+public type unsafe sendable mutable UnixSocket;
+
+/// A Unix-domain listening socket bound to a filesystem path.
+/// Created by UnixListener.bind(); the socket file itself belongs to the
+/// caller -- remove a stale one before rebinding, and remove it after use.
+/// Sendable contract: handoff to a worker thread is idiomatic (the classic
+/// accept-loop handoff); concurrent use of one listener is the caller's
+/// framing responsibility.
+public type unsafe sendable mutable UnixListener;
 ```
 
 ## Given Implementations
@@ -217,6 +235,41 @@ given IpAddr: Parseable {
     public parse(s: String): Result[Self];
 };
 
+/// Build, query, and parse CIDR networks.
+given IpNet {
+    /// Build from an address and a prefix length. The prefix must fit the
+    /// family: 0...32 for IPv4, 0...128 for IPv6.
+    public from_ip_prefix(ip: IpAddr, prefix_len: UInt8): Result[Self];
+    /// The stored address (as written, host bits included).
+    public addr(self): IpAddr;
+    /// The prefix length in bits.
+    public prefix_len(self): UInt8;
+    /// Whether the network is IPv4 (vs IPv6).
+    public is_ipv4(self): Bool;
+    /// The network address: the stored address with the host bits cleared.
+    public network(self): IpAddr;
+    /// The broadcast address: the stored address with all host bits set.
+    /// IPv6 has no broadcast -- returns `None` there.
+    public broadcast(self): Option[IpAddr];
+    /// Whether `other` lies inside this network. A different-family address
+    /// is never inside.
+    public contains(self, other: IpAddr): Bool;
+    /// Parse a CIDR network ("10.0.0.0/8", "::/0", "2001:db8::/32").
+    public parse(s: String): Result[Self];
+};
+
+/// Equality: same address (including host bits) and same prefix length.
+given IpNet: Eq {
+    /// Whether both hold the same address (including host bits) and prefix length.
+    public equals(self, other: IpNet): Bool;
+};
+
+/// ToString: the canonical CIDR spelling ("10.0.0.0/8").
+given IpNet: ToString {
+    /// The canonical CIDR spelling ("10.0.0.0/8").
+    public to_string(self): String;
+};
+
 /// ToSocketAddr conformance: parses the string as a socket address.
 given String: ToSocketAddr {
     /// Parse this string as "ip:port" (IPv4) or "[ip]:port" (IPv6).
@@ -307,7 +360,14 @@ given TcpListener {
     /// Flow: create socket → set SO_REUSEADDR → bind → listen(128)
     /// On any failure, closes the fd and returns Error.
     public bind[T: ToSocketAddr](addr: T): Result[TcpListener];
-    /// Accept a connection. Blocks until a client connects.
+    /// Set the accept deadline: `accept` gives up after `timeout` and reports
+    /// `IoError.TimedOut()`. `None` restores the blocking accept.
+    public set_accept_timeout(self, timeout: Option[Duration]): Result[Void];
+    /// The accept deadline set by `set_accept_timeout`, or `None` when accept
+    /// blocks without one.
+    public accept_timeout(self): Option[Duration];
+    /// Accept a connection. Blocks until a client connects, or until the
+    /// accept deadline set by `set_accept_timeout` expires.
     /// Returns a Pair of (TcpSocket, SocketAddr) on success.
     public accept(self): Result[Pair[TcpSocket, SocketAddr]];
     /// Get the local address this listener is bound to.
@@ -325,6 +385,11 @@ given TcpSocket {
     /// Flow: create socket → connect
     /// On any failure, closes the fd and returns Error.
     public connect[T: ToSocketAddr](addr: T): Result[TcpSocket];
+    /// Connect to a socket address, giving up after `timeout`.
+    /// Flow: create socket → timed connect
+    /// On timeout the socket is closed and the error is `IoError.TimedOut()`;
+    /// other failures are `IoError.Other` carrying the system message.
+    public connect_timeout[T: ToSocketAddr](addr: T, timeout: Duration): Result[TcpSocket];
     /// Get the local address of this socket.
     public local_addr(self): Result[SocketAddr];
     /// Get the peer address of this socket.
@@ -429,5 +494,58 @@ given UdpSocket {
     /// Get write timeout. Returns None if no timeout is set.
     /// SO_SNDTIMEO: level=1 (SOL_SOCKET), optname=21.
     public write_timeout(self): Result[Option[Duration]];
+};
+
+/// Drop conformance: closes the socket when the connection is dropped.
+given UnixSocket: Drop {};
+
+/// Connect to a path, query the fd, and shut the connection down.
+given UnixSocket {
+    /// Returns the underlying OS socket file descriptor.
+    public fd(self): Int;
+    /// Connect to a Unix-domain socket at `path`.
+    /// Flow: create socket → connect
+    /// On any failure, closes the fd and returns Error.
+    public connect(path: String): Result[UnixSocket];
+    /// Shut down the connection's read side, write side, or both.
+    public shutdown(self, how: Shutdown): Result[Void];
+};
+
+/// Reader conformance: reads incoming bytes, reporting Ok(0) once the peer closes the connection.
+given UnixSocket: Reader {
+    /// Reader trait: read bytes into into[range].
+    /// Returns Ok(0) on EOF (peer closed connection).
+    public read(self, into: []mutable UInt8 =): Result[Int];
+};
+
+/// Writer conformance: sends bytes to the connected peer.
+given UnixSocket: Writer {
+    /// Writer trait: write bytes from from[range] into the connection.
+    public write(self, from: []UInt8 =): Result[Int];
+    /// Writer trait: flush. Unix stream sockets have no user-space buffer, so
+    /// this is a no-op.
+    public flush(self): Result[Void];
+};
+
+/// Drop conformance: closes the listening socket.
+given UnixListener: Drop {};
+
+/// Bind a path, set the accept deadline, and accept connections.
+given UnixListener {
+    /// Returns the underlying OS socket file descriptor.
+    public fd(self): Int;
+    /// Bind `path` and listen for connections.
+    /// The path must not already exist: the bind never unlinks a file the
+    /// caller may still own. Remove a stale socket file before rebinding.
+    public bind(path: String): Result[UnixListener];
+    /// Set the accept deadline: `accept` gives up after `timeout` and reports
+    /// `IoError.TimedOut()`. `None` restores the blocking accept.
+    public set_accept_timeout(self, timeout: Option[Duration]): Result[Void];
+    /// The accept deadline set by `set_accept_timeout`, or `None` when accept
+    /// blocks without one.
+    public accept_timeout(self): Option[Duration];
+    /// Accept a connection. Blocks until a client connects, or until the
+    /// accept deadline set by `set_accept_timeout` expires.
+    public accept(self): Result[UnixSocket];
 };
 ```

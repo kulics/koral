@@ -56,6 +56,10 @@ given RandomSource {
     public shuffle[T: Any](self, list: List[T]): Void;
     /// Pick a uniformly random element from a list. Returns None if the list is empty.
     public choose[T: Any](self, list: List[T]): Option[T];
+    /// Draw a Float64 from the normal distribution with the given `mean` and
+    /// `stdev` (defaults: the standard normal). Panics on a negative `stdev`.
+    /// Box-Muller polar method over the 53-bit uniform draw (`Float64.random`).
+    public next_normal(self, mean: Float64 = 0.0, stdev: Float64 = 1.0): Float64;
 };
 
 /// Randomizable conformance drawing the source's full 64-bit output.
