@@ -286,13 +286,6 @@ public trait Clone {
 
 ## Types
 ```koral
-/// Ordering direction for heaps and priority queues: `Min()` keeps the
-/// smallest value at the top, `Max()` the greatest.
-public type Order {
-    Min(),
-    Max(),
-};
-
 /// A NUL-terminated byte string for handing text to C APIs that take `char*`.
 ///
 /// `String` promises no trailing NUL (its window may end anywhere in its
@@ -3280,7 +3273,7 @@ given[T: Any] List[T] {
     /// Binary search past the equal range by the key `key` extracts; the list must
     /// already be sorted by that key. Returns the first index whose key compares
     /// greater than `target` (the count when none). O(log n).
-    public binary_search_upper_by[K: Ord](self, key: (T) -> K, target: K): Int;
+    public upper_bound_by[K: Ord](self, key: (T) -> K, target: K): Int;
 };
 
 /// Raw-pointer accessors for `List[T]` of `foreign` elements (the FFI boundary).
@@ -3376,7 +3369,7 @@ given[T: Ord] List[T] {
     public binary_search(self, target: T): Pair[Int, Bool];
     /// Binary search past the equal range on a sorted list. Returns the first index
     /// whose element compares greater than `target` (the count when none). O(log n).
-    public binary_search_upper(self, target: T): Int;
+    public upper_bound(self, target: T): Int;
     /// Sort in place in ascending order using the `Ord` trait.
     /// Stable: equal elements keep their relative order.
     public sort(self): Void;

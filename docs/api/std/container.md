@@ -29,9 +29,18 @@ public type mutable BitSet;
 /// A one-shot cursor that walks a `BitSet`'s members in ascending order.
 public type mutable BitSetIterator;
 
-/// A priority queue ordered by an `Order` configuration: `Order.Max()` keeps
-/// the greatest value at the top (the default), `Order.Min()` the smallest.
-/// Iteration visits values in internal heap order, not sorted order.
+/// Heap direction for `PriorityQueue`: `Min()` keeps the smallest value at
+/// the top (a min-heap), `Max()` the greatest (a max-heap, the default).
+/// The word `Order` stays reserved for a three-way comparison result
+/// (`Less`/`Equal`/`Greater`, like Rust's `Ordering`).
+public type HeapOrder {
+    Min(),
+    Max(),
+};
+
+/// A priority queue ordered by a `HeapOrder` configuration: `HeapOrder.Max()`
+/// keeps the greatest value at the top (the default), `HeapOrder.Min()` the
+/// smallest. Iteration visits values in internal heap order, not sorted order.
 public type mutable PriorityQueue[T: Ord];
 
 /// Iterator over a priority queue's values in internal heap order.
@@ -110,13 +119,13 @@ given BitSet: Iterable[UInt, BitSetIterator] {
 /// Constructors and core heap operations for `PriorityQueue`.
 given[T: Ord] PriorityQueue[T] {
     /// Create an empty priority queue under `order` (a max-heap by default).
-    public new(order: Order = Order.Max()): Self;
+    public new(order: HeapOrder = HeapOrder.Max()): Self;
     /// Create an empty priority queue with room for `capacity` values before
     /// resizing, under `order` (a max-heap by default).
-    public with_capacity(capacity: Int, order: Order = Order.Max()): Self;
+    public with_capacity(capacity: Int, order: HeapOrder = HeapOrder.Max()): Self;
     /// Create a priority queue holding a copy of `items`, heap-ordered under
     /// `order` in linear time (a max-heap by default).
-    public from_list(items: List[T], order: Order = Order.Max()): Self;
+    public from_list(items: List[T], order: HeapOrder = HeapOrder.Max()): Self;
     /// Grow capacity so the queue can hold `additional` more values without
     /// reallocating. Panics when `additional` is negative.
     public reserve(self, additional: Int): Void;

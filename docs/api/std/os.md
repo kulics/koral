@@ -206,15 +206,19 @@ public let truncate_file[T: ToPath](path: T, size: Int): Result[Void];
 /// Returns an open File handle (use file.path() to get the path).
 public let create_temp_file[T: ToPath](dir: T, prefix: String = ""): Result[File];
 
-/// Match `name` against the shell-style glob `pattern` in full. A malformed
-/// pattern (unclosed `[`, trailing `\`) never matches.
-public let match_glob(pattern: String, name: String): Bool;
+/// Does the shell-style glob `pattern` match `name` in full?
+/// `glob_matches(name, against = pattern)` -- the tested name sits in the
+/// bare slot, the reference pattern hugs its preposition (the `copy_dir(src,
+/// to =)` label idiom). A malformed pattern (unclosed `[`, trailing `\`)
+/// never matches.
+public let glob_matches(name: String, against: String =): Bool;
 
-/// Collect the paths matching the shell-style glob `pattern`, in sorted
-/// order. A pattern piece with no metacharacters is used literally; a missing
-/// directory simply produces no matches. A malformed pattern (unclosed `[`,
-/// trailing `\`) is an error.
-public let glob(pattern: String): Result[List[Path]];
+/// Collect the paths matching the shell-style glob, in sorted order.
+/// `glob(against = pattern)` -- the reference pattern hugs its preposition
+/// like `glob_matches`'s. A pattern piece with no metacharacters is used
+/// literally; a missing directory simply produces no matches. A malformed
+/// pattern (unclosed `[`, trailing `\`) is an error.
+public let glob(against: String =): Result[List[Path]];
 
 /// Get platform path separator ("/" on Unix, "\" on Windows)
 public let path_separator(): String;

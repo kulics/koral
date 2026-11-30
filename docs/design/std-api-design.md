@@ -449,6 +449,32 @@ Koral 走值侧学派：式样是字符串不是对象，与 `to_string`/`parse`
 
 数值转换语义（同宽符号互转受检等）见 [`numeric-families-design.md`](numeric-families-design.md)。
 
+### timeout 双角色词法（2026-11-30）
+
+`timeout` 一词在 API 里有两个语法角色，词形必须分开：
+
+- **配置面**：`timeout` 作**名词**，是对象的「X 的超时时长」属性，get/set 成对
+  （`read_timeout`/`set_read_timeout`、`accept_timeout`/`set_accept_timeout`）。
+- **动作面**：**`try_` 动词 + `timeout =` 标签**——一次性带界尝试，时长紧跟参数
+  绝不进名字（`try_recv(timeout = 50ms)`、`try_connect(addr, timeout = 5s)`、
+  `try_wait(timeout = 50ms)`）。零界即非阻塞轮询，作缺省值（`timeout: Duration = 0ms`），
+  所以 `try_recv()` 与 `try_recv(timeout = 0ms)` 恒等。
+
+对照：Rust 的 `recv_timeout`/`read_timeout` 同形后缀分不开两个角色（读者要靠
+实参数目硬分）；Python/Java/C#/Swift 把时长做实参（`get(timeout=)`）——Koral 无
+重载，`recv()` 与 `recv(timeout = )` 不能同名，故用 `try_` 前缀承担动作面。
+Rust 的 `try_` 严格非阻塞；Koral 的 `try_` 是「有界尝试」（Java `poll(timeout)`
+语义），零界退化为非阻塞。
+
+### 介词标签与同型双操作数（2026-11-30）
+
+同类型的两个操作数（两个 String、两个 Path）换位是静默错，第二个一律带
+**介词标签**且必填具名：`copy_dir(src, to = dst)`、`read(into = buf)`、
+`write(from = buf)`、`glob_matches(name, against = pattern)`。介词紧跟它支配的
+参数（`into`/`from`/`to`/`against` 全是介词），命名法「具名参数在位置参数之后」
+把带标签的排到末位。收集/判定同族同标签：`glob(against = pattern)` 与
+`glob_matches(name, against = pattern)` 的基准参数拼法一致。
+
 ### Review Checklist
 
 Before adding or changing a method in `std/`, ask:

@@ -1792,7 +1792,7 @@ extension Parser {
     return .lambdaExpression(parameters: parameters, returnType: returnType, body: body, span: startSpan)
   }
 
-  private func buildDurationLiteralExpression(
+  func buildDurationLiteralExpression(
     value: String,
     unit: String,
     span: SourceSpan

@@ -2,7 +2,7 @@ using "std" { ... };
 // ============================================================================
 // std.os - Glob
 // ============================================================================
-// Provides: match_glob, glob
+// Provides: glob_matches, glob
 // Access via: using "std/os" { ... };
 // ============================================================================
 
@@ -117,9 +117,17 @@ private let glob_class_match(
     return Pair(false, 0);
 };
 
-/// Match `name` against the shell-style glob `pattern` in full. A malformed
-/// pattern (unclosed `[`, trailing `\`) never matches.
-public let match_glob(pattern: String, name: String): Bool = {
+/// Does the shell-style glob `pattern` match `name` in full?
+/// `glob_matches(name, against = pattern)` -- the tested name sits in the
+/// bare slot, the reference pattern hugs its preposition (the `copy_dir(src,
+/// to =)` label idiom). A malformed pattern (unclosed `[`, trailing `\`)
+/// never matches.
+public let glob_matches(name: String, against: String =): Bool = {
+    return glob_match_impl(against, name);
+};
+
+/// The matcher core: `pattern` is the criterion, `name` the tested text.
+private let glob_match_impl(pattern: String, name: String): Bool = {
     let plen = pattern.count();
     let nlen = name.count();
     let mutable p = 0;
@@ -285,7 +293,7 @@ private let glob_walk(
     when read_dir(base) in {
         .Ok(entries) then {
             for entry in entries then {
-                if match_glob(seg, entry.name()) then {
+                if glob_matches(entry.name(), against = seg) then {
                     if last then {
                         out.push(entry.path());
                     } else if entry.is_dir() then {
@@ -298,11 +306,13 @@ private let glob_walk(
     };
 };
 
-/// Collect the paths matching the shell-style glob `pattern`, in sorted
-/// order. A pattern piece with no metacharacters is used literally; a missing
-/// directory simply produces no matches. A malformed pattern (unclosed `[`,
-/// trailing `\`) is an error.
-public let glob(pattern: String): Result[List[Path]] = {
+/// Collect the paths matching the shell-style glob, in sorted order.
+/// `glob(against = pattern)` -- the reference pattern hugs its preposition
+/// like `glob_matches`'s. A pattern piece with no metacharacters is used
+/// literally; a missing directory simply produces no matches. A malformed
+/// pattern (unclosed `[`, trailing `\`) is an error.
+public let glob(against: String =): Result[List[Path]] = {
+    let pattern = against;
     if pattern.is_empty() then {
         return Result[List[Path]].Ok(List[Path].new());
     };

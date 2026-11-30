@@ -380,6 +380,10 @@ public class Parser {
     case .float(let value):
       try match(.float(value))
       return .floatLiteral(value, span: startSpan)
+    case .durationLiteral(let value, let unit):
+      // A duration literal (`0ms`, `5s`) is a numeric literal with a unit.
+      try match(.durationLiteral(value: value, unit: unit))
+      return try buildDurationLiteralExpression(value: value, unit: unit, span: startSpan)
     case .string(let value):
       try match(.string(value))
       return .stringLiteral(value, span: startSpan)

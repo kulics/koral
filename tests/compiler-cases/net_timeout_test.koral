@@ -1,7 +1,7 @@
-// EXPECT: net_connect_timeout_ok
+// EXPECT: net_try_connect_ok
 // EXPECT: net_accept_timeout_ok
 // 拨号/accept 超时（Go net.Dialer.Timeout / SetDeadline 同位）：
-// connect_timeout 给拨号设截止；set_accept_timeout 给 accept 设截止
+// try_connect 给拨号设截止；set_accept_timeout 给 accept 设截止
 // （Option[Duration] 同 set_read_timeout 家族，None = 清除）；超时报
 // IoError.TimedOut()。
 
@@ -13,7 +13,7 @@ let is_timeout_error(e: Error): Bool = e.message() == "operation timed out";
 
 let main(): Void = {
     // ========================================================================
-    // connect_timeout: succeeds against a live listener.
+    // try_connect: succeeds against a live listener.
     // ========================================================================
     let listener = TcpListener.bind("127.0.0.1:0").expect("bind listener");
     let server_addr = listener.local_addr().expect("listener local_addr");
@@ -24,14 +24,14 @@ let main(): Void = {
             let _ = pair.first;
         },
     );
-    let client = TcpSocket.connect_timeout(server_addr.to_string(), 5s).expect(
+    let client = TcpSocket.try_connect(server_addr.to_string(), timeout = 5s).expect(
         "timed connect to live listener",
     );
     let _ = client;
     let _ = server_thread.wait();
 
     // A refused port is an error, not a timeout.
-    when TcpSocket.connect_timeout("127.0.0.1:1", 5s) in {
+    when TcpSocket.try_connect("127.0.0.1:1", timeout = 5s) in {
         .Ok(_) then assert(false, "connect to port 1 should fail"),
         .Error(e) then assert(
             not is_timeout_error(e),
@@ -41,11 +41,11 @@ let main(): Void = {
 
     // A negative dial deadline is rejected.
     let neg = Duration.new(seconds = Int64(0) - Int64(1), nanoseconds = Int64(0)).unwrap();
-    when TcpSocket.connect_timeout("127.0.0.1:1", neg) in {
+    when TcpSocket.try_connect("127.0.0.1:1", timeout = neg) in {
         .Ok(_) then assert(false, "negative timeout should fail"),
         .Error(e) then assert(not is_timeout_error(e), "negative timeout is rejected"),
     };
-    println("net_connect_timeout_ok");
+    println("net_try_connect_ok");
 
     // ========================================================================
     // set_accept_timeout: an idle listener times out; the getter round-trips;

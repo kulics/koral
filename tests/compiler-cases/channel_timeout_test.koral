@@ -1,5 +1,5 @@
 // EXPECT: channel_timeout_ok
-// 通道超时收发（Go select+time.After 同位）：recv_timeout/send_timeout 至多
+// 通道超时收发（try_ 动词 + timeout = 标签）（Go select+time.After 同位）：try_recv/try_send 至多
 // 等待给定时长；超时不留残值；会合通道的超时发送只在有停泊接收方时交接。
 
 using "std" { ... };
@@ -20,26 +20,26 @@ let closed_recv_channel(): RecvChannel[Int] = {
 };
 
 let main(): Void = {
-    // Empty channel: recv_timeout times out with None.
+    // Empty channel: try_recv times out with None.
     let (t1, r1) = make_channel[Int](4);
-    when r1.recv_timeout(50ms) in {
-        .Ok(v) then assert(v.is_none(), "empty recv_timeout times out"),
-        .Error(_) then assert(false, "recv_timeout should not error"),
+    when r1.try_recv(timeout = 50ms) in {
+        .Ok(v) then assert(v.is_none(), "empty try_recv times out"),
+        .Error(_) then assert(false, "try_recv should not error"),
     };
 
     // A queued value comes back immediately.
     t1.send(7).unwrap();
-    when r1.recv_timeout(2s) in {
-        .Ok(v) then assert(v == Option[Int].Some(7), "recv_timeout gets queued value"),
-        .Error(_) then assert(false, "recv_timeout should not error"),
+    when r1.try_recv(timeout = 2s) in {
+        .Ok(v) then assert(v == Option[Int].Some(7), "try_recv gets queued value"),
+        .Error(_) then assert(false, "try_recv should not error"),
     };
 
-    // Full channel: send_timeout times out with false and leaves no ghost.
+    // Full channel: try_send times out with false and leaves no ghost.
     let (t2, r2) = make_channel[Int](1);
     t2.send(1).unwrap();
-    when t2.send_timeout(2, 50ms) in {
-        .Ok(sent) then assert(not sent, "full send_timeout times out"),
-        .Error(_) then assert(false, "send_timeout should not error"),
+    when t2.try_send(2, timeout = 50ms) in {
+        .Ok(sent) then assert(not sent, "full try_send times out"),
+        .Error(_) then assert(false, "try_send should not error"),
     };
     assert(r2.recv().unwrap() == 1, "queued value intact after timed-out send");
     when r2.try_recv() in {
@@ -47,10 +47,10 @@ let main(): Void = {
         .Error(_) then assert(false, "try_recv should not error"),
     };
 
-    // send_timeout succeeds once the channel has room.
-    when t2.send_timeout(3, 2s) in {
-        .Ok(sent) then assert(sent, "send_timeout into empty channel succeeds"),
-        .Error(_) then assert(false, "send_timeout should not error"),
+    // try_send succeeds once the channel has room.
+    when t2.try_send(3, timeout = 2s) in {
+        .Ok(sent) then assert(sent, "try_send into empty channel succeeds"),
+        .Error(_) then assert(false, "try_send should not error"),
     };
     assert(r2.recv().unwrap() == 3, "value round-trips");
 
@@ -63,17 +63,17 @@ let main(): Void = {
             assert(got == 42, "rendezvous receiver got the value");
         },
     );
-    when t3.send_timeout(42, 5s) in {
-        .Ok(sent) then assert(sent, "rendezvous send_timeout with receiver succeeds"),
-        .Error(_) then assert(false, "send_timeout should not error"),
+    when t3.try_send(42, timeout = 5s) in {
+        .Ok(sent) then assert(sent, "rendezvous try_send with receiver succeeds"),
+        .Error(_) then assert(false, "try_send should not error"),
     };
     let _ = receiver.wait();
 
     // Rendezvous without a receiver: times out with no value left behind.
     let (t4, r4) = make_channel[Int](0);
-    when t4.send_timeout(5, 50ms) in {
-        .Ok(sent) then assert(not sent, "rendezvous send_timeout without receiver times out"),
-        .Error(_) then assert(false, "send_timeout should not error"),
+    when t4.try_send(5, timeout = 50ms) in {
+        .Ok(sent) then assert(not sent, "rendezvous try_send without receiver times out"),
+        .Error(_) then assert(false, "try_send should not error"),
     };
     when r4.try_recv() in {
         .Ok(v) then assert(v.is_none(), "no ghost value on rendezvous timeout"),
@@ -81,27 +81,27 @@ let main(): Void = {
     };
 
     // A zero timeout polls: immediate None on empty, immediate Some when full.
-    when r4.recv_timeout(0ms) in {
-        .Ok(v) then assert(v.is_none(), "zero recv_timeout polls empty"),
-        .Error(_) then assert(false, "recv_timeout should not error"),
+    when r4.try_recv(timeout = 0ms) in {
+        .Ok(v) then assert(v.is_none(), "zero try_recv polls empty"),
+        .Error(_) then assert(false, "try_recv should not error"),
     };
     let (t6, r6) = make_channel[Int](1);
-    when t6.send_timeout(6, 0ms) in {
-        .Ok(sent) then assert(sent, "zero send_timeout polls free space"),
-        .Error(_) then assert(false, "send_timeout should not error"),
+    when t6.try_send(6, timeout = 0ms) in {
+        .Ok(sent) then assert(sent, "zero try_send polls free space"),
+        .Error(_) then assert(false, "try_send should not error"),
     };
-    when r6.recv_timeout(0ms) in {
-        .Ok(v) then assert(v == Option[Int].Some(6), "zero recv_timeout polls the queue"),
-        .Error(_) then assert(false, "recv_timeout should not error"),
+    when r6.try_recv(timeout = 0ms) in {
+        .Ok(v) then assert(v == Option[Int].Some(6), "zero try_recv polls the queue"),
+        .Error(_) then assert(false, "try_recv should not error"),
     };
 
     // A closed channel errors rather than waiting out the timeout.
     let r5 = closed_recv_channel();
-    when r5.recv_timeout(5s) in {
+    when r5.try_recv(timeout = 5s) in {
         .Ok(v) then assert(v == Option[Int].Some(1), "drains the queued value first"),
-        .Error(_) then assert(false, "recv_timeout should not error"),
+        .Error(_) then assert(false, "try_recv should not error"),
     };
-    when r5.recv_timeout(5s) in {
+    when r5.try_recv(timeout = 5s) in {
         .Ok(_) then assert(false, "closed channel should error"),
         .Error(_) then assert(true, "closed channel errors"),
     };
