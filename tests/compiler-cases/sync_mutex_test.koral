@@ -3,6 +3,7 @@
 // EXPECT: mutex_multi_thread_counter_ok
 // EXPECT: mutex_condvar_notify_ok
 // EXPECT: mutex_condvar_notify_all_ok
+// EXPECT: mutex_condvar_try_wait_ok
 
 using "std/sync" { ... };
 using "std/async" { ... };
@@ -154,4 +155,61 @@ let main(): Void = {
     };
     assert(na_count.load() == 3, "notify_all should wake all 3 threads");
     println("mutex_condvar_notify_all_ok");
+
+    // ========================================================================
+    // 6. MutexCondvar.try_wait — true = woken, false = deadline; the caller
+    //    owns the total budget via its own deadline (MonoTime).
+    // ========================================================================
+
+    let tw_mu = Mutex.new();
+    let tw_cv = tw_mu.new_condvar();
+
+    // A zero timeout never blocks and reports false.
+    tw_mu.lock();
+    let zero_start = MonoTime.now();
+    assert(not tw_cv.try_wait(timeout = 0ms), "zero try_wait reports false");
+    assert(zero_start.elapsed().as_milliseconds() < 100, "zero try_wait does not block");
+    tw_mu.unlock();
+
+    // With no notification the wait reports false after about the budget.
+    tw_mu.lock();
+    let wait_start = MonoTime.now();
+    assert(not tw_cv.try_wait(timeout = 50ms), "unnotified try_wait reports false");
+    assert(wait_start.elapsed().as_milliseconds() >= 30, "try_wait waits about the budget");
+    tw_mu.unlock();
+
+    // A notification reports true through the caller's predicate loop.
+    let tw_signal = AtomicBool.new(false);
+    let tw_ready = AtomicBool.new(false);
+    let tw_woken = AtomicBool.new(false);
+    let tw_satisfied = AtomicBool.new(false);
+    let tw_waiter = run_task(
+        () => {
+            tw_mu.lock();
+            tw_ready.store(true);
+            let deadline = MonoTime.now().add(2s);
+            while not tw_signal.load() then {
+                let remaining = MonoTime.now().duration_to(deadline);
+                if remaining.as_milliseconds() <= 0 then {
+                    break;
+                };
+                if tw_cv.try_wait(timeout = remaining) then {
+                    tw_woken.store(true);
+                };
+            };
+            tw_satisfied.store(tw_signal.load());
+            tw_mu.unlock();
+        },
+    );
+    while not tw_ready.load() then {
+        sleep(1ms);
+    };
+    tw_mu.lock();
+    tw_signal.store(true);
+    tw_cv.notify();
+    tw_mu.unlock();
+    let _ = tw_waiter.wait();
+    assert(tw_satisfied.load(), "notified try_wait completes the predicate loop");
+    assert(tw_woken.load(), "notified try_wait reports true");
+    println("mutex_condvar_try_wait_ok");
 };

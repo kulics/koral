@@ -5015,26 +5015,19 @@ void __koral_condvar_wait(void* raw, void* mutex) {
     SleepConditionVariableSRW(&cv->cv, (SRWLOCK*)mutex, INFINITE, 0);
 }
 
-// Wait at most `budget_ms`, returning the REMAINING budget in milliseconds:
-// 0 = the deadline passed, > 0 = woken early (possibly spuriously) with that
-// much budget left. A caller looping while the predicate is false can pass the
-// return back in, and the total wait never exceeds the original budget.
-int64_t __koral_condvar_wait_timeout(void* raw, void* mutex, int64_t budget_ms) {
+// Wait at most `budget_ms`: 1 = woken before the deadline passed (possibly
+// spuriously -- the caller re-checks its predicate), 0 = the deadline passed.
+// A `budget_ms` <= 0 never blocks (and never releases the lock) and reports 0.
+// The caller owns the total budget across retries: track its own deadline and
+// pass the remaining time on each wait.
+int32_t __koral_condvar_wait_timeout(void* raw, void* mutex, int64_t budget_ms) {
     KoralCondvar* cv = (KoralCondvar*)raw;
     if (budget_ms <= 0) {
         return 0;
     }
-    ULONGLONG start = GetTickCount64();
     DWORD ms = (budget_ms > 0x7FFFFFFF) ? 0x7FFFFFFFUL : (DWORD)budget_ms;
     BOOL ok = SleepConditionVariableSRW(&cv->cv, (SRWLOCK*)mutex, ms, 0);
-    if (ok) {
-        ULONGLONG elapsed = GetTickCount64() - start;
-        if (elapsed >= (ULONGLONG)budget_ms) {
-            return 1; // woken right at the deadline; caller re-checks
-        }
-        return (int64_t)((ULONGLONG)budget_ms - elapsed);
-    }
-    return 0; // ERROR_TIMEOUT
+    return ok ? 1 : 0;
 }
 
 void __koral_condvar_signal(void* raw) {
@@ -5051,6 +5044,17 @@ void __koral_condvar_wait_shared_mutex(void* raw, void* shared_mutex) {
     KoralCondvar* cv = (KoralCondvar*)raw;
     // Last parameter 0 = exclusive mode (CONDITION_VARIABLE_LOCKMODE_SHARED not set)
     SleepConditionVariableSRW(&cv->cv, (SRWLOCK*)shared_mutex, INFINITE, 0);
+}
+
+// The shared-lock variant of __koral_condvar_wait_timeout (same contract).
+int32_t __koral_condvar_wait_shared_mutex_timeout(void* raw, void* shared_mutex, int64_t budget_ms) {
+    KoralCondvar* cv = (KoralCondvar*)raw;
+    if (budget_ms <= 0) {
+        return 0;
+    }
+    DWORD ms = (budget_ms > 0x7FFFFFFF) ? 0x7FFFFFFFUL : (DWORD)budget_ms;
+    BOOL ok = SleepConditionVariableSRW(&cv->cv, (SRWLOCK*)shared_mutex, ms, 0);
+    return ok ? 1 : 0;
 }
 
 #else
@@ -5085,11 +5089,12 @@ void __koral_condvar_wait(void* raw, void* mutex) {
     pthread_cond_wait(&cv->cond, (pthread_mutex_t*)mutex);
 }
 
-// Wait at most `budget_ms`, returning the REMAINING budget in milliseconds:
-// 0 = the deadline passed, > 0 = woken early (possibly spuriously) with that
-// much budget left. A caller looping while the predicate is false can pass the
-// return back in, and the total wait never exceeds the original budget.
-int64_t __koral_condvar_wait_timeout(void* raw, void* mutex, int64_t budget_ms) {
+// Wait at most `budget_ms`: 1 = woken before the deadline passed (possibly
+// spuriously -- the caller re-checks its predicate), 0 = the deadline passed.
+// A `budget_ms` <= 0 never blocks (and never releases the lock) and reports 0.
+// The caller owns the total budget across retries: track its own deadline and
+// pass the remaining time on each wait.
+int32_t __koral_condvar_wait_timeout(void* raw, void* mutex, int64_t budget_ms) {
     KoralCondvar* cv = (KoralCondvar*)raw;
     if (budget_ms <= 0) {
         return 0;
@@ -5102,17 +5107,8 @@ int64_t __koral_condvar_wait_timeout(void* raw, void* mutex, int64_t budget_ms) 
         ts.tv_sec += ts.tv_nsec / 1000000000L;
         ts.tv_nsec = ts.tv_nsec % 1000000000L;
     }
-    struct timespec start;
-    clock_gettime(CLOCK_REALTIME, &start);
     int rc = pthread_cond_timedwait(&cv->cond, (pthread_mutex_t*)mutex, &ts);
-    struct timespec end;
-    clock_gettime(CLOCK_REALTIME, &end);
-    int64_t elapsed = (int64_t)(end.tv_sec - start.tv_sec) * 1000
-        + (int64_t)(end.tv_nsec - start.tv_nsec) / 1000000L;
-    if (elapsed >= budget_ms) {
-        return 0; // timed out (or woken exactly at the deadline)
-    }
-    return budget_ms - elapsed;
+    return rc == 0 ? 1 : 0;
 }
 
 void __koral_condvar_signal(void* raw) {
@@ -5146,6 +5142,37 @@ void __koral_condvar_wait_shared_mutex(void* raw, void* shared_mutex) {
     pthread_mutex_unlock(&cv->internal_mutex);
     // Re-acquire the write lock
     pthread_rwlock_wrlock((pthread_rwlock_t*)shared_mutex);
+}
+
+// The shared-lock variant of __koral_condvar_wait_timeout (same contract).
+int32_t __koral_condvar_wait_shared_mutex_timeout(void* raw, void* shared_mutex, int64_t budget_ms) {
+    KoralCondvar* cv = (KoralCondvar*)raw;
+    if (budget_ms <= 0) {
+        return 0;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(budget_ms / 1000);
+    ts.tv_nsec += (long)((budget_ms % 1000) * 1000000L);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec = ts.tv_nsec % 1000000000L;
+    }
+    pthread_mutex_lock(&cv->internal_mutex);
+    int my_gen = cv->generation;
+    // Release the write lock before waiting
+    pthread_rwlock_unlock((pthread_rwlock_t*)shared_mutex);
+    // Wait on internal cond+mutex until generation changes or the deadline passes
+    while (my_gen == cv->generation) {
+        if (pthread_cond_timedwait(&cv->cond, &cv->internal_mutex, &ts) == ETIMEDOUT) {
+            break;
+        }
+    }
+    int woken = (my_gen != cv->generation);
+    pthread_mutex_unlock(&cv->internal_mutex);
+    // Re-acquire the write lock
+    pthread_rwlock_wrlock((pthread_rwlock_t*)shared_mutex);
+    return woken ? 1 : 0;
 }
 
 #endif

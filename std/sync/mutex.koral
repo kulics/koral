@@ -25,7 +25,7 @@ let unsafe foreign __koral_condvar_wait_timeout(
     cv: *UInt8,
     mutex: *UInt8,
     budget_ms: Int64,
-): Int64;
+): Int32;
 let unsafe foreign __koral_condvar_signal(cv: *UInt8): Void;
 let unsafe foreign __koral_condvar_broadcast(cv: *UInt8): Void;
 
@@ -84,17 +84,13 @@ given MutexCondvar {
         unsafe { __koral_condvar_wait(self.handle, self.mutex.handle) };
 
     /// 释放绑定的 Mutex 并等待通知，至多 `timeout`，被唤醒后重新获取 Mutex。
-    /// 动作面命名法：`try_` 动词 + `timeout =` 标签（配置面才是 `*_timeout`
-    /// 名词）。返回**剩余**预算：零时长 = 超时，非零 = 提前醒来（含虚假唤醒）
-    /// 时余下的等待时间。把返回值再次传入可在谓词循环里累计出总等待——多次
-    /// 等待合起来从不超出原始预算。零界（缺省）不等待，恒报超时。
-    public try_wait(self, timeout: Duration = 0ms): Duration = unsafe {
-        let remaining_ms = __koral_condvar_wait_timeout(
-            self.handle,
-            self.mutex.handle,
-            timeout.as_milliseconds(),
-        );
-        return Duration(remaining_ms / 1000, (remaining_ms % 1000) * 1_000_000);
+    /// 动作面命名法：`try_` 动词 + `timeout =` 必填标签（配置面才是 `*_timeout`
+    /// 名词）。`try_` 语义 = 操作可能不发生：返回 true = 超时前被唤醒（含虚假
+    /// 唤醒，条件谓词必须在 while 循环里自查）；false = 到限未醒。零/负界不
+    /// 释放锁、不等待，恒报 false。跨多次等待的累计预算由调用方用自己的截止
+    /// 时刻计算（`MonoTime`），返回值只回答「醒没醒」。
+    public try_wait(self, timeout: Duration =): Bool = unsafe {
+        __koral_condvar_wait_timeout(self.handle, self.mutex.handle, timeout.as_milliseconds()) == 1
     };
 
     /// 唤醒一个等待中的线程

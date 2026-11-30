@@ -118,7 +118,7 @@ given JsonValue {
     /// Return the numeric payload as `Float64`, or `None` when this is not
     /// a number. An integer payload converts (and can round past 2^53 --
     /// read `as_number` and its `as_int` / `as_uint` for the exact value).
-    public as_float64(self): Option[Float64];
+    public as_float(self): Option[Float64];
     /// Return the exact `Int` value, or `None` when this is not an integer
     /// number (`JsonNumber.as_int` semantics: a float form is not an integer).
     public as_int(self): Option[Int];

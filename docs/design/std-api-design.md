@@ -457,14 +457,30 @@ Koral 走值侧学派：式样是字符串不是对象，与 `to_string`/`parse`
   （`read_timeout`/`set_read_timeout`、`accept_timeout`/`set_accept_timeout`）。
 - **动作面**：**`try_` 动词 + `timeout =` 标签**——一次性带界尝试，时长紧跟参数
   绝不进名字（`try_recv(timeout = 50ms)`、`try_connect(addr, timeout = 5s)`、
-  `try_wait(timeout = 50ms)`）。零界即非阻塞轮询，作缺省值（`timeout: Duration = 0ms`），
-  所以 `try_recv()` 与 `try_recv(timeout = 0ms)` 恒等。
+  `try_wait(timeout = 50ms)`）。
+
+**`try_` 的定义（2026-11-30 修订）**：`try_` 表示**该操作可能不发生**——竞争
+失败、资源未就绪、或等到限，都算「未发生」，不是错误；确定性失败（通道关闭、
+地址非法、被拒、负时长）才走 Error/panic。结果形状随载荷走：
+
+- 带载荷 → `Result[Option[T]]`，`None` = 未发生（`try_recv`、`try_connect`、
+  `Process.try_wait`）；
+- 无载荷动作 → `Result[Bool]` / `Bool`，`false` = 未发生（`try_send`、
+  `MutexCondvar.try_wait`、`try_lock`——零界的 `try_` 特例，故无需 timeout）。
+
+**`timeout` 缺省政策**：只有当零界轮询本身常见且有意义时才给缺省值
+（`try_recv(timeout: Duration = 0ms)` = Java `poll()`）；零界无意义的操作必填
+（`try_wait`、`try_connect`：条件等待在零界下恒 false、拨号在零界下几乎必败，
+缺省只是噪声）。必填具名写 `timeout: Duration =`，调用点照旧带标签。
+带界等待的累计预算是调用方的职责（`MonoTime` 截止时刻 + 每次传余量）；
+`try_wait` 返回值只回答「醒没醒」，不携带剩余时长。
 
 对照：Rust 的 `recv_timeout`/`read_timeout` 同形后缀分不开两个角色（读者要靠
 实参数目硬分）；Python/Java/C#/Swift 把时长做实参（`get(timeout=)`）——Koral 无
 重载，`recv()` 与 `recv(timeout = )` 不能同名，故用 `try_` 前缀承担动作面。
-Rust 的 `try_` 严格非阻塞；Koral 的 `try_` 是「有界尝试」（Java `poll(timeout)`
-语义），零界退化为非阻塞。
+Rust 的 `try_` 严格非阻塞且失败即 Err；Koral 的 `try_` 是「可能不发生」伞形
+（含竞争失败与到限，Java `poll(timeout)` 语义），未发生走 `None`/`false`，
+只有确定性失败才是 Error。
 
 ### 介词标签与同型双操作数（2026-11-30）
 

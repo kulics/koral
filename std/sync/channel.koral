@@ -1,4 +1,5 @@
 using "std" { ... };
+using "std/time" { MonoTime };
 // ============================================================================
 // std.sync - channel (Message Passing)
 // ============================================================================
@@ -99,16 +100,17 @@ given[T: sendable] SendChannel[T] {
         return Result[Void].Ok({});
     };
 
-    /// 尝试发送，至多等待 `timeout`（缺省 0ms = 非阻塞）。
+    /// 尝试发送，至多等待 `timeout`（缺省 0ms = 非阻塞轮询）。
     /// 动作面命名法：`try_` 动词 + `timeout =` 标签（配置面才是 `*_timeout`
-    /// 名词）。通道接受该值返回 Ok(true)；等满未获接受返回 Ok(false)（值未
-    /// 投递，不留残值）；通道关闭返回 Error。容量为 0 的会合通道上，接受即已
-    /// 交接给停泊的接收方。
+    /// 名词）。`try_` 语义 = 操作可能不发生：通道接受该值返回 Ok(true)；等到
+    /// 限未获接受返回 Ok(false)（值未投递，不留残值）——「未发生」不是错误；
+    /// 通道关闭返回 Error。容量为 0 的会合通道上，接受即已交接给停泊的接收方。
+    /// 跨多次等待的总时长由调用方的截止时刻控制（`MonoTime`），每次等待用余量。
     public try_send(self, value: T, timeout: Duration = 0ms): Result[Bool] = {
         let channel = self.channel;
         channel.mutex.lock();
         defer channel.mutex.unlock();
-        let mutable remaining = timeout;
+        let deadline = MonoTime.now().add(timeout);
         let mutable accepted = false;
         while not accepted then {
             if channel.receiver_closed then {
@@ -121,10 +123,12 @@ given[T: sendable] SendChannel[T] {
             };
             if can_accept then {
                 accepted = true;
-            } else if remaining.as_milliseconds() <= 0 then {
-                return Result[Bool].Ok(false);
             } else {
-                remaining = channel.not_full.try_wait(timeout = remaining);
+                let remaining = MonoTime.now().duration_to(deadline);
+                if remaining.as_milliseconds() <= 0 then {
+                    return Result[Bool].Ok(false);
+                };
+                let _ = channel.not_full.try_wait(timeout = remaining);
             };
         };
         channel.sent = channel.sent + 1;
@@ -167,23 +171,25 @@ given[T: sendable] RecvChannel[T] {
         return Result[T].Error("channel closed");
     };
 
-    /// 尝试接收，至多等待 `timeout`（缺省 0ms = 非阻塞）。
+    /// 尝试接收，至多等待 `timeout`（缺省 0ms = 非阻塞轮询）。
     /// 动作面命名法：`try_` 动词 + `timeout =` 标签（配置面才是 `*_timeout`
-    /// 名词）。取到值返回 Ok(Some(v))；等满未取到返回 Ok(None)；通道关闭
-    /// 返回 Error。
+    /// 名词）。`try_` 语义 = 操作可能不发生：取到值返回 Ok(Some(v))；等到限
+    /// 未取到返回 Ok(None)——「未发生」不是错误；通道关闭返回 Error。
+    /// 跨多次等待的总时长由调用方的截止时刻控制（`MonoTime`），每次等待用余量。
     public try_recv(self, timeout: Duration = 0ms): Result[Option[T]] = {
         let channel = self.channel;
         channel.mutex.lock();
         defer channel.mutex.unlock();
-        let mutable remaining = timeout;
+        let deadline = MonoTime.now().add(timeout);
         let mutable value_opt = channel.queue.pop_front();
         while value_opt is .None() and not channel.sender_closed then {
+            let remaining = MonoTime.now().duration_to(deadline);
             if remaining.as_milliseconds() <= 0 then {
                 return Result[Option[T]].Ok(Option[T].None());
             };
             channel.waiting_receivers = channel.waiting_receivers + 1;
             channel.not_full.notify_all();
-            remaining = channel.not_empty.try_wait(timeout = remaining);
+            let _ = channel.not_empty.try_wait(timeout = remaining);
             channel.waiting_receivers = channel.waiting_receivers - 1;
             value_opt = channel.queue.pop_front();
         };

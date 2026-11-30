@@ -1,6 +1,7 @@
 // EXPECT: shared_mutex_lock_unlock_ok
 // EXPECT: shared_mutex_shared_concurrent_ok
 // EXPECT: shared_mutex_condvar_ok
+// EXPECT: shared_mutex_condvar_try_wait_ok
 
 using "std/sync" { ... };
 using "std/async" { ... };
@@ -90,4 +91,59 @@ let main(): Void = {
     let _ = waiter.wait();
     assert(cv_done.load(), "SharedMutexCondvar should wake waiting thread");
     println("shared_mutex_condvar_ok");
+
+    // ========================================================================
+    // 4. SharedMutexCondvar.try_wait — true = woken, false = deadline; the
+    //    caller owns the total budget via its own deadline (MonoTime).
+    // ========================================================================
+
+    let sm4 = SharedMutex.new();
+    let cv4 = sm4.new_condvar();
+
+    // A zero timeout never blocks and reports false.
+    sm4.lock();
+    assert(not cv4.try_wait(timeout = 0ms), "zero shared try_wait reports false");
+    sm4.unlock();
+
+    // With no notification the wait reports false after about the budget.
+    sm4.lock();
+    let wait_start = MonoTime.now();
+    assert(not cv4.try_wait(timeout = 50ms), "unnotified shared try_wait reports false");
+    assert(wait_start.elapsed().as_milliseconds() >= 30, "shared try_wait waits about the budget");
+    sm4.unlock();
+
+    // A notification reports true through the caller's predicate loop.
+    let sw_signal = AtomicBool.new(false);
+    let sw_ready = AtomicBool.new(false);
+    let sw_woken = AtomicBool.new(false);
+    let sw_satisfied = AtomicBool.new(false);
+    let sw_waiter = run_task(
+        () => {
+            sm4.lock();
+            sw_ready.store(true);
+            let deadline = MonoTime.now().add(2s);
+            while not sw_signal.load() then {
+                let remaining = MonoTime.now().duration_to(deadline);
+                if remaining.as_milliseconds() <= 0 then {
+                    break;
+                };
+                if cv4.try_wait(timeout = remaining) then {
+                    sw_woken.store(true);
+                };
+            };
+            sw_satisfied.store(sw_signal.load());
+            sm4.unlock();
+        },
+    );
+    while not sw_ready.load() then {
+        sleep(1ms);
+    };
+    sm4.lock();
+    sw_signal.store(true);
+    cv4.notify();
+    sm4.unlock();
+    let _ = sw_waiter.wait();
+    assert(sw_satisfied.load(), "notified shared try_wait completes the predicate loop");
+    assert(sw_woken.load(), "notified shared try_wait reports true");
+    println("shared_mutex_condvar_try_wait_ok");
 };

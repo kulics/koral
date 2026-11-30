@@ -232,11 +232,12 @@ given[T: sendable] SendChannel[T] {
     /// 发送消息（阻塞，直到有空间或通道关闭）
     /// 容量为 0 的会合通道上，send 阻塞到某个接收方取走该消息才返回。
     public send(self, value: T): Result[Void];
-    /// 尝试发送，至多等待 `timeout`（缺省 0ms = 非阻塞）。
+    /// 尝试发送，至多等待 `timeout`（缺省 0ms = 非阻塞轮询）。
     /// 动作面命名法：`try_` 动词 + `timeout =` 标签（配置面才是 `*_timeout`
-    /// 名词）。通道接受该值返回 Ok(true)；等满未获接受返回 Ok(false)（值未
-    /// 投递，不留残值）；通道关闭返回 Error。容量为 0 的会合通道上，接受即已
-    /// 交接给停泊的接收方。
+    /// 名词）。`try_` 语义 = 操作可能不发生：通道接受该值返回 Ok(true)；等到
+    /// 限未获接受返回 Ok(false)（值未投递，不留残值）——「未发生」不是错误；
+    /// 通道关闭返回 Error。容量为 0 的会合通道上，接受即已交接给停泊的接收方。
+    /// 跨多次等待的总时长由调用方的截止时刻控制（`MonoTime`），每次等待用余量。
     public try_send(self, value: T, timeout: Duration = 0ms): Result[Bool];
 };
 
@@ -244,10 +245,11 @@ given[T: sendable] SendChannel[T] {
 given[T: sendable] RecvChannel[T] {
     /// 接收消息（阻塞，直到有消息或通道关闭）
     public recv(self): Result[T];
-    /// 尝试接收，至多等待 `timeout`（缺省 0ms = 非阻塞）。
+    /// 尝试接收，至多等待 `timeout`（缺省 0ms = 非阻塞轮询）。
     /// 动作面命名法：`try_` 动词 + `timeout =` 标签（配置面才是 `*_timeout`
-    /// 名词）。取到值返回 Ok(Some(v))；等满未取到返回 Ok(None)；通道关闭
-    /// 返回 Error。
+    /// 名词）。`try_` 语义 = 操作可能不发生：取到值返回 Ok(Some(v))；等到限
+    /// 未取到返回 Ok(None)——「未发生」不是错误；通道关闭返回 Error。
+    /// 跨多次等待的总时长由调用方的截止时刻控制（`MonoTime`），每次等待用余量。
     public try_recv(self, timeout: Duration = 0ms): Result[Option[T]];
 };
 
@@ -462,11 +464,12 @@ given MutexCondvar {
     /// 注意：必须在 while 循环中检查条件谓词（防止虚假唤醒）
     public wait(self): Void;
     /// 释放绑定的 Mutex 并等待通知，至多 `timeout`，被唤醒后重新获取 Mutex。
-    /// 动作面命名法：`try_` 动词 + `timeout =` 标签（配置面才是 `*_timeout`
-    /// 名词）。返回**剩余**预算：零时长 = 超时，非零 = 提前醒来（含虚假唤醒）
-    /// 时余下的等待时间。把返回值再次传入可在谓词循环里累计出总等待——多次
-    /// 等待合起来从不超出原始预算。零界（缺省）不等待，恒报超时。
-    public try_wait(self, timeout: Duration = 0ms): Duration;
+    /// 动作面命名法：`try_` 动词 + `timeout =` 必填标签（配置面才是 `*_timeout`
+    /// 名词）。`try_` 语义 = 操作可能不发生：返回 true = 超时前被唤醒（含虚假
+    /// 唤醒，条件谓词必须在 while 循环里自查）；false = 到限未醒。零/负界不
+    /// 释放锁、不等待，恒报 false。跨多次等待的累计预算由调用方用自己的截止
+    /// 时刻计算（`MonoTime`），返回值只回答「醒没醒」。
+    public try_wait(self, timeout: Duration =): Bool;
     /// 唤醒一个等待中的线程
     public notify(self): Void;
     /// 唤醒所有等待中的线程
@@ -519,6 +522,13 @@ given SharedMutexCondvar {
     /// 调用前必须持有绑定的独占锁，否则行为未定义
     /// 注意：必须在 while 循环中检查条件谓词（防止虚假唤醒）
     public wait(self): Void;
+    /// 释放绑定的独占锁并等待通知，至多 `timeout`，被唤醒后重新获取独占锁。
+    /// 动作面命名法：`try_` 动词 + `timeout =` 必填标签（配置面才是 `*_timeout`
+    /// 名词）。`try_` 语义 = 操作可能不发生：返回 true = 超时前被唤醒（含虚假
+    /// 唤醒，条件谓词必须在 while 循环里自查）；false = 到限未醒。零/负界不
+    /// 释放锁、不等待，恒报 false。跨多次等待的累计预算由调用方用自己的截止
+    /// 时刻计算（`MonoTime`），返回值只回答「醒没醒」。
+    public try_wait(self, timeout: Duration =): Bool;
     /// 唤醒一个等待中的线程
     public notify(self): Void;
     /// 唤醒所有等待中的线程

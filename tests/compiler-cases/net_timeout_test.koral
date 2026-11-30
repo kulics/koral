@@ -1,9 +1,9 @@
 // EXPECT: net_try_connect_ok
 // EXPECT: net_accept_timeout_ok
 // 拨号/accept 超时（Go net.Dialer.Timeout / SetDeadline 同位）：
-// try_connect 给拨号设截止；set_accept_timeout 给 accept 设截止
-// （Option[Duration] 同 set_read_timeout 家族，None = 清除）；超时报
-// IoError.TimedOut()。
+// try_connect 给拨号设截止，到限返回 Ok(None)（操作未发生，不是错误）；
+// set_accept_timeout 给 accept 设截止（Option[Duration] 同 set_read_timeout
+// 家族，None = 清除），超时报 IoError.TimedOut()。
 
 using "std/net" { ... };
 using "std/io" { IoError };
@@ -13,7 +13,8 @@ let is_timeout_error(e: Error): Bool = e.message() == "operation timed out";
 
 let main(): Void = {
     // ========================================================================
-    // try_connect: succeeds against a live listener.
+    // try_connect: Ok(Some) against a live listener; Ok(None) = dial did not
+    // happen within the timeout; Error = definite failure (refused, bad addr).
     // ========================================================================
     let listener = TcpListener.bind("127.0.0.1:0").expect("bind listener");
     let server_addr = listener.local_addr().expect("listener local_addr");
@@ -24,15 +25,16 @@ let main(): Void = {
             let _ = pair.first;
         },
     );
-    let client = TcpSocket.try_connect(server_addr.to_string(), timeout = 5s).expect(
+    let client_conn = TcpSocket.try_connect(server_addr.to_string(), timeout = 5s).expect(
         "timed connect to live listener",
     );
+    let client = client_conn.expect("connect completes within the timeout");
     let _ = client;
     let _ = server_thread.wait();
 
-    // A refused port is an error, not a timeout.
+    // A refused port is a definite failure (Error), not a timeout (Ok(None)).
     when TcpSocket.try_connect("127.0.0.1:1", timeout = 5s) in {
-        .Ok(_) then assert(false, "connect to port 1 should fail"),
+        .Ok(_) then assert(false, "refused connect must be an error"),
         .Error(e) then assert(
             not is_timeout_error(e),
             "refused connect is not a timeout",

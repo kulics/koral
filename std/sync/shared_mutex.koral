@@ -39,6 +39,11 @@ let unsafe foreign __koral_condvar_wait_shared_mutex(
     cv: *UInt8,
     shared_mutex: *UInt8,
 ): Void;
+let unsafe foreign __koral_condvar_wait_shared_mutex_timeout(
+    cv: *UInt8,
+    shared_mutex: *UInt8,
+    budget_ms: Int64,
+): Int32;
 
 /// Reader-writer lock with exclusive `lock` and shared `lock_shared` modes.
 /// Writer preference is provided on Linux (glibc); on other platforms readers
@@ -111,6 +116,20 @@ given SharedMutexCondvar {
     /// 注意：必须在 while 循环中检查条件谓词（防止虚假唤醒）
     public wait(self): Void = unsafe {
         __koral_condvar_wait_shared_mutex(self.handle, self.shared_mutex.handle);
+    };
+
+    /// 释放绑定的独占锁并等待通知，至多 `timeout`，被唤醒后重新获取独占锁。
+    /// 动作面命名法：`try_` 动词 + `timeout =` 必填标签（配置面才是 `*_timeout`
+    /// 名词）。`try_` 语义 = 操作可能不发生：返回 true = 超时前被唤醒（含虚假
+    /// 唤醒，条件谓词必须在 while 循环里自查）；false = 到限未醒。零/负界不
+    /// 释放锁、不等待，恒报 false。跨多次等待的累计预算由调用方用自己的截止
+    /// 时刻计算（`MonoTime`），返回值只回答「醒没醒」。
+    public try_wait(self, timeout: Duration =): Bool = unsafe {
+        __koral_condvar_wait_shared_mutex_timeout(
+            self.handle,
+            self.shared_mutex.handle,
+            timeout.as_milliseconds(),
+        ) == 1
     };
 
     /// 唤醒一个等待中的线程

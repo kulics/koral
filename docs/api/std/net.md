@@ -385,15 +385,13 @@ given TcpSocket {
     /// Flow: create socket → connect
     /// On any failure, closes the fd and returns Error.
     public connect[T: ToSocketAddr](addr: T): Result[TcpSocket];
-    /// Try to connect to a socket address, giving up after `timeout`
-    /// (a zero timeout -- the default -- connects only if it completes
-    /// instantly).
+    /// Try to connect to a socket address, giving up after `timeout`.
     /// Flow: create socket → timed connect
-    /// 动作面命名法：`try_` 动词 + `timeout =` 标签（配置面才是 `*_timeout`
-    /// 名词）。On timeout the socket is closed and the error is
-    /// `IoError.TimedOut()`; other failures are `IoError.Other` carrying the
-    /// system message.
-    public try_connect[T: ToSocketAddr](addr: T, timeout: Duration = 0ms): Result[TcpSocket];
+    /// 动作面命名法：`try_` 动词 + `timeout =` 必填标签（配置面才是 `*_timeout`
+    /// 名词）。`try_` 语义 = 操作可能不发生：到限未接通返回 Ok(None)（socket
+    /// 已关闭，「未发生」不是错误）；确定性失败（地址非法、被拒、权限、负
+    /// timeout）返回 Error。`timeout` 必填：零界的即时拨号对 TCP 没有可读语义。
+    public try_connect[T: ToSocketAddr](addr: T, timeout: Duration =): Result[Option[TcpSocket]];
     /// Get the local address of this socket.
     public local_addr(self): Result[SocketAddr];
     /// Get the peer address of this socket.
