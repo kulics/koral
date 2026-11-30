@@ -129,6 +129,155 @@ given TcpSocket {
     };
 
     // ========================================================================
+    // TCP keepalive（配置面 get/set 成对；时长旋钮 Windows 报 unsupported，
+    // 走 set_socket_option 逃生门）
+    // ========================================================================
+
+    /// The TCP keepalive switch (SO_KEEPALIVE).
+    public keepalive(self): Result[Bool] = {
+        let mutable on: Int32 = 0;
+        let result = unsafe {
+            __koral_socket_get_keepalive(self.sock_fd, &on)
+        };
+        if result != 0 then {
+            return Result[Bool].Error(last_error_message());
+        };
+        return Result[Bool].Ok(on == 1);
+    };
+
+    /// Set the TCP keepalive switch (SO_KEEPALIVE).
+    public set_keepalive(self, on: Bool): Result[Void] = {
+        let result = unsafe {
+            __koral_socket_set_keepalive(self.sock_fd, if on then 1 else 0)
+        };
+        return if result == 0 then Result[Void].Ok({})
+        else Result[Void].Error(last_error_message());
+    };
+
+    /// The idle time before the first keepalive probe (TCP_KEEPIDLE /
+    /// TCP_KEEPALIVE). Unsupported on Windows.
+    public keepalive_idle(self): Result[Duration] = {
+        let mutable ms: Int64 = 0;
+        let result = unsafe {
+            __koral_socket_get_keepalive_idle_ms(self.sock_fd, &ms)
+        };
+        if result != 0 then {
+            return Result[Duration].Error(last_error_message());
+        };
+        return Result[Duration].Ok(Duration(ms / 1000, (ms % 1000) * 1_000_000));
+    };
+
+    /// Set the idle time before the first keepalive probe. Unsupported on
+    /// Windows (the typed face covers the switch only there).
+    public set_keepalive_idle(self, idle: Duration): Result[Void] = {
+        let result = unsafe {
+            __koral_socket_set_keepalive_idle_ms(self.sock_fd, idle.as_milliseconds())
+        };
+        return if result == 0 then Result[Void].Ok({})
+        else Result[Void].Error(last_error_message());
+    };
+
+    /// The interval between keepalive probes (TCP_KEEPINTVL). Unsupported on
+    /// Windows.
+    public keepalive_interval(self): Result[Duration] = {
+        let mutable ms: Int64 = 0;
+        let result = unsafe {
+            __koral_socket_get_keepalive_interval_ms(self.sock_fd, &ms)
+        };
+        if result != 0 then {
+            return Result[Duration].Error(last_error_message());
+        };
+        return Result[Duration].Ok(Duration(ms / 1000, (ms % 1000) * 1_000_000));
+    };
+
+    /// Set the interval between keepalive probes. Unsupported on Windows.
+    public set_keepalive_interval(self, interval: Duration): Result[Void] = {
+        let result = unsafe {
+            __koral_socket_set_keepalive_interval_ms(
+                self.sock_fd,
+                interval.as_milliseconds(),
+            )
+        };
+        return if result == 0 then Result[Void].Ok({})
+        else Result[Void].Error(last_error_message());
+    };
+
+    /// The unanswered-probe count before the connection is declared dead
+    /// (TCP_KEEPCNT). Unsupported on Windows.
+    public keepalive_count(self): Result[Int] = {
+        let mutable count: Int32 = 0;
+        let result = unsafe {
+            __koral_socket_get_keepalive_count(self.sock_fd, &count)
+        };
+        if result != 0 then {
+            return Result[Int].Error(last_error_message());
+        };
+        return Result[Int].Ok(Int(count));
+    };
+
+    /// Set the unanswered-probe count before the connection is declared
+    /// dead. Unsupported on Windows.
+    public set_keepalive_count(self, count: Int): Result[Void] = {
+        let result = unsafe {
+            __koral_socket_set_keepalive_count(self.sock_fd, Int32(count))
+        };
+        return if result == 0 then Result[Void].Ok({})
+        else Result[Void].Error(last_error_message());
+    };
+
+    // ========================================================================
+    // Socket option escape hatch（未覆盖旋钮的裸逃生门）
+    // ========================================================================
+
+    /// Read a raw socket option (getsockopt 逃生门). `level` and `option` are
+    /// platform constants; the swapped order is rejected by the OS rather
+    /// than silently accepted, so no preposition label guards the pair.
+    public socket_option(self, level: Int, option: Int): Result[List[UInt8]] = {
+        let opt_buf = unsafe { alloc_memory[UInt8](256) };
+        defer unsafe { dealloc_memory(opt_buf) };
+        let mutable opt_len: UInt32 = UInt32(256);
+        let result = unsafe {
+            __koral_socket_getsockopt(
+                self.sock_fd,
+                Int32(level),
+                Int32(option),
+                opt_buf,
+                &opt_len,
+            )
+        };
+        if result != 0 then {
+            return Result[List[UInt8]].Error(last_error_message());
+        };
+        let mutable out = List[UInt8].new();
+        let mutable i = 0;
+        while i < Int(opt_len) then {
+            out.push(unsafe { (opt_buf + i)[0] });
+            i += 1;
+        };
+        return Result[List[UInt8]].Ok(out);
+    };
+
+    /// Write a raw socket option (setsockopt 逃生门).
+    public set_socket_option(
+        self,
+        level: Int,
+        option: Int,
+        value: []UInt8 =,
+    ): Result[Void] = {
+        let result = unsafe {
+            __koral_socket_setsockopt(
+                self.sock_fd,
+                Int32(level),
+                Int32(option),
+                value.elements(),
+                UInt32(value.count()),
+            )
+        };
+        return if result == 0 then Result[Void].Ok({})
+        else Result[Void].Error(last_error_message());
+    };
+
+    // ========================================================================
     // Address query methods
     // ========================================================================
 

@@ -393,6 +393,29 @@ public type mutable ZipIterator[A: Any, B: Any, R1: Iterator[A], R2: Iterator[B]
 /// Cursor adapter that maps each element to a cursor and flattens the results, one inner cursor at a time.
 public type mutable FlatMapIterator[T: Any, U: Any, R: Iterator[T], InnerR: Iterator[U]];
 
+/// Consecutive fixed-size chunks over the source (the last one may be short).
+public type mutable ChunksIterator[T: Any, R: Iterator[T]];
+
+/// Consecutive overlapping pairs: (a, b), (b, c), ...
+public type mutable PairwiseIterator[T: Any, R: Iterator[T]];
+
+/// Running accumulation: the first element as-is, then `op` over each next
+/// one (Python `itertools.accumulate`).
+public type mutable AccumulateIterator[T: Any, R: Iterator[T]];
+
+/// k-combinations in lexicographic order (Python `itertools.combinations`):
+/// the source is buffered on first use, then the index tuple advances.
+public type mutable CombinationsIterator[T: Any, R: Iterator[T]];
+
+/// k-permutations (Python `itertools.permutations`): every ordered k-tuple
+/// of distinct source elements; the source is buffered on first use.
+public type mutable PermutationsIterator[T: Any, R: Iterator[T]];
+
+/// The Cartesian product of the pipeline (outer) with another iterable
+/// (inner), in outer-then-inner order. The inner side gets a fresh cursor
+/// per outer element; an empty side makes the product empty.
+public type mutable CartesianIterator[T: Any, U: Any, R: Iterator[T], R2: Iterator[U]];
+
 /// A lazy pipeline: adapters compose stages, and every terminal runs them over
 /// a fresh cursor, so asking twice gives the same answer and the source is never spent.
 public type LazyView[T: Any, R: Iterator[T]];
@@ -2764,6 +2787,11 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// Return the value stored under `key`, or insert and return `value` when
     /// the key is absent.
     public get_or_insert(self, key: K, value: V): V;
+    /// Insert `default` when `key` is absent, or replace the stored value
+    /// with `f(stored)` when present (`Counter` 表达力：
+    /// `counts.update_or_insert(k, 1, (v) => v + 1)`). Read the new value
+    /// back with `get` when it is needed.
+    public update_or_insert(self, key: K, default: V, f: (V) -> V): Void;
     /// Return whether `key` has a stored value.
     public contains_key(self, key: K): Bool;
     /// Remove `key`'s entry and return its value, or `None` if the key is absent.
@@ -3030,6 +3058,49 @@ given[T: Any, U: Any, R: Iterator[T], InnerR: Iterator[U]] FlatMapIterator[T, U,
     public next(self): Option[U];
 };
 
+/// `Iterator` conformance yielding consecutive fixed-size chunks.
+given[T: Any, R: Iterator[T]] ChunksIterator[T, R]: Iterator[List[T]] {
+    /// Return the next chunk of up to `size` elements, or `None` at the end.
+    public next(self): Option[List[T]];
+};
+
+/// `Iterator` conformance yielding consecutive overlapping pairs.
+given[T: Any, R: Iterator[T]] PairwiseIterator[T, R]: Iterator[Pair[T, T]] {
+    /// Return the next overlapping pair, or `None` when fewer than two
+    /// elements remain.
+    public next(self): Option[Pair[T, T]];
+};
+
+/// `Iterator` conformance yielding the running accumulation.
+given[T: Any, R: Iterator[T]] AccumulateIterator[T, R]: Iterator[T] {
+    /// Return the next running value, or `None` at the end.
+    public next(self): Option[T];
+};
+
+/// Internal combination materialization.
+given[T: Any, R: Iterator[T]] CombinationsIterator[T, R] {};
+
+/// `Iterator` conformance yielding the k-combinations in lexicographic order.
+given[T: Any, R: Iterator[T]] CombinationsIterator[T, R]: Iterator[List[T]] {
+    /// Return the next combination, or `None` when they are spent.
+    public next(self): Option[List[T]];
+};
+
+/// Internal permutation materialization.
+given[T: Any, R: Iterator[T]] PermutationsIterator[T, R] {};
+
+/// `Iterator` conformance yielding the k-permutations.
+given[T: Any, R: Iterator[T]] PermutationsIterator[T, R]: Iterator[List[T]] {
+    /// Return the next permutation, or `None` when they are spent.
+    public next(self): Option[List[T]];
+};
+
+/// `Iterator` conformance yielding the Cartesian product pairs.
+given[T: Any, U: Any, R: Iterator[T], R2: Iterator[U]] CartesianIterator[T, U, R, R2]: Iterator[Pair[T, U]] {
+    /// Return the next pair, or `None` when either side is exhausted.
+    public next(self): Option[Pair[T, U]];
+};
+
 /// `Iterable` for `LazyView[T, R]`: `iterator` builds a fresh cursor from the pipeline's factory.
 given[T: Any, R: Iterator[T]] LazyView[T, R]: Iterable[T, R] {
     /// Build a fresh cursor for this pipeline; the pipeline itself stays usable.
@@ -3066,6 +3137,28 @@ given[T: Any, R: Iterator[T]] LazyView[T, R] {
     public zip[U: Any, R2: Iterator[U], S2: Iterable[U, R2]](self, other: S2): LazyView[Pair[T, U], ZipIterator[T, U, R, R2]];
     /// Replace each element with the elements of the iterable `fn` returns, flattening the results.
     public flat_map[U: Any, InnerR: Iterator[U], InnerS: Iterable[U, InnerR]](self, fn: (T) -> InnerS): LazyView[U, FlatMapIterator[T, U, R, InnerR]];
+    /// Yield consecutive fixed-size chunks of the pipeline (the last chunk
+    /// may be short). Panics when `size` is not positive.
+    public chunks(self, size: Int): LazyView[List[T], ChunksIterator[T, R]];
+    /// Yield consecutive overlapping pairs (a, b), (b, c), ...
+    public pairwise(self): LazyView[Pair[T, T], PairwiseIterator[T, R]];
+    /// Yield the running accumulation: the first element as-is, then `op`
+    /// over each next one (Python `itertools.accumulate`).
+    public accumulate(self, op: (T, T) -> T): LazyView[T, AccumulateIterator[T, R]];
+    /// Yield the k-combinations of the pipeline in lexicographic order
+    /// (Python `itertools.combinations`); the source is buffered on first
+    /// use. Panics when `k` is negative; `k == 0` yields one empty list.
+    public combinations(self, k: Int): LazyView[List[T], CombinationsIterator[T, R]];
+    /// Yield the k-permutations of the pipeline: every ordered k-tuple of
+    /// distinct elements (Python `itertools.permutations`); the source is
+    /// buffered on first use. Panics when `k` is negative; `k == 0` yields
+    /// one empty list.
+    public permutations(self, k: Int): LazyView[List[T], PermutationsIterator[T, R]];
+    /// Pair every element of the pipeline with every element of `other`: the
+    /// Cartesian product in outer-then-inner order (Python
+    /// `itertools.product`; named `cartesian` because `product` is the
+    /// numeric product terminal).
+    public cartesian[U: Any, R2: Iterator[U], S2: Iterable[U, R2]](self, other: S2): LazyView[Pair[T, U], CartesianIterator[T, U, R, R2]];
     /// Fold the pipeline into one value: `fn` receives `(acc, element)` pairs,
     /// starting from `initial` and taking each result as the next accumulator.
     public fold[U: Any](self, initial: U, fn: (U, T) -> U): U;
@@ -3120,6 +3213,13 @@ given[T: Ord, R: Iterator[T]] LazyView[T, R] {
     public max(self): Option[T];
     /// The smallest element, or `None` when empty. On ties, the first one wins.
     public min(self): Option[T];
+    /// The `n` largest elements, largest first (Python `heapq.nlargest`).
+    /// Panics when `n` is negative; the pipeline is buffered and sorted, so
+    /// this pays O(m log m) rather than a top-k heap's O(m log n).
+    public largest(self, n: Int): List[T];
+    /// The `n` smallest elements, smallest first (Python `heapq.nsmallest`).
+    /// Panics when `n` is negative; same buffering cost as `largest`.
+    public smallest(self, n: Int): List[T];
 };
 
 /// Set-collecting terminal for `LazyView[T, R]` of `Hash` elements.
@@ -3269,6 +3369,11 @@ given[T: Any] List[T] {
     /// Sort in place by the `Ord` key `key` extracts from each element.
     /// Stable: elements with equal keys keep their relative order.
     public sort_by[K: Ord](self, key: (T) -> K): Void;
+    /// Sort in place by the comparator `cmp`: negative when the first element
+    /// goes first, positive when the second does, zero for ties. Stable: equal
+    /// elements keep their relative order. (`sort_with` 用比较器；`sort_by`
+    /// 取键——介词分工，编译期按 lambda 形状互斥。)
+    public sort_with(self, cmp: (T, T) -> Int): Void;
     /// Binary search by the key `key` extracts; the list must already be sorted by that key.
     /// Returns the earliest `(index, true)` when found, `(insertion_point, false)` otherwise.
     /// O(log n).

@@ -1,0 +1,138 @@
+using "std" { ... };
+// ============================================================================
+// std.io - Pipe Type
+// ============================================================================
+// 进程内接线：PipeWriter/PipeReader 共享一块字节队列（Node PassThrough 形，
+// 写入即入队不阻塞；Go io.Pipe 的会合形留给显式 Channel）。读端按序消费、
+// 无字节时阻塞；写端 Drop/close 后读端见 EOF；读端先逝则写端报错。
+// ============================================================================
+
+using "std/sync" { Mutex, MutexCondvar };
+
+/// The shared pipe state: a byte queue plus side liveness. Sendable: the
+/// mutex/condvar guard the queue; the bytes themselves are plain UInt8.
+private type unsafe sendable mutable PipeStorage(
+    mutex: Mutex,
+    readable: MutexCondvar,
+    mutable queue: Deque[UInt8],
+    mutable writer_closed: Bool,
+    mutable reader_closed: Bool,
+);
+
+/// The writing end of a pipe: bytes land in the shared queue in order.
+/// Dropping (or `close`-ing) it signals EOF to the reader.
+public type unsafe sendable mutable PipeWriter(private storage: PipeStorage);
+
+/// The reading end of a pipe: bytes come out of the shared queue in order.
+/// Reads block while the queue is empty and the writer is alive; EOF (0) is
+/// reported once the queue drains past the writer's close.
+public type unsafe sendable mutable PipeReader(private storage: PipeStorage);
+
+/// Implements `Drop`, closing the writing side.
+given PipeWriter: Drop {
+
+    /// Mark the writing side closed and wake any parked reader.
+    drop(self): Void = self.close();
+};
+
+/// Implements `Drop`, closing the reading side.
+given PipeReader: Drop {
+
+    /// Mark the reading side closed; later writes fail.
+    drop(self): Void = {
+        let pipe = self.storage;
+        pipe.mutex.lock();
+        pipe.reader_closed = true;
+        pipe.readable.notify_all();
+        pipe.mutex.unlock();
+    };
+};
+
+/// Writing-end operations.
+given PipeWriter {
+
+    /// Close the writing side: the reader sees EOF after the queued bytes.
+    /// Idempotent.
+    public close(self): Void = {
+        let pipe = self.storage;
+        pipe.mutex.lock();
+        pipe.writer_closed = true;
+        pipe.readable.notify_all();
+        pipe.mutex.unlock();
+    };
+};
+
+/// Reading-end operations.
+given PipeReader {
+
+    /// Abandon the reading side: later writes fail. Idempotent.
+    public close(self): Void = {
+        let pipe = self.storage;
+        pipe.mutex.lock();
+        pipe.reader_closed = true;
+        pipe.readable.notify_all();
+        pipe.mutex.unlock();
+    };
+};
+
+/// `Writer` for `PipeWriter`: every accepted span is copied into the queue.
+given PipeWriter: Writer {
+
+    /// Copy `from` into the queue and report the count. A dead reader is an
+    /// error.
+    public write(self, from: []UInt8 =): Result[Int] = {
+        let pipe = self.storage;
+        pipe.mutex.lock();
+        defer pipe.mutex.unlock();
+        if pipe.reader_closed then {
+            return Result[Int].Error("pipe: reader closed");
+        };
+        let mutable i = 0;
+        while i < from.count() then {
+            pipe.queue.push_back(from[i]);
+            i += 1;
+        };
+        pipe.readable.notify_all();
+        return Result[Int].Ok(from.count());
+    };
+
+    /// No buffering beyond the queue: flush is a no-op.
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+/// `Reader` for `PipeReader`.
+given PipeReader: Reader {
+
+    /// Copy up to `into.count()` queued bytes out, blocking while the queue is
+    /// empty and the writer is alive. `Ok(0)` marks end of input.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        let pipe = self.storage;
+        pipe.mutex.lock();
+        defer pipe.mutex.unlock();
+        while pipe.queue.is_empty() and not pipe.writer_closed then {
+            pipe.readable.wait();
+        };
+        let end = if into.count() < pipe.queue.count() then into.count()
+        else pipe.queue.count();
+        let mutable i = 0;
+        while i < end then {
+            when pipe.queue.pop_front() in {
+                .Some(v) then {
+                    into[i] = v;
+                },
+                .None() then {},
+            };
+            i += 1;
+        };
+        return Result[Int].Ok(end);
+    };
+};
+
+/// Build the two ends of one in-process byte pipe. The writer's bytes stream
+/// to the reader in order (`make_pipe()` 把读写端分开给出，缓冲模型见上）。
+public let make_pipe(): Pair[PipeWriter, PipeReader] = {
+    let mutex = Mutex.new();
+    let readable = mutex.new_condvar();
+    let pipe = PipeStorage(mutex, readable, Deque[UInt8].new(), false, false);
+    return Pair[PipeWriter, PipeReader](PipeWriter(pipe), PipeReader(pipe));
+};

@@ -11,6 +11,10 @@ Import the module with `using "std/io" { ... };`.
 
 ## Free Functions
 ```koral
+/// Build the two ends of one in-process byte pipe. The writer's bytes stream
+/// to the reader in order (`make_pipe()` 把读写端分开给出，缓冲模型见上）。
+public let make_pipe(): Pair[PipeWriter, PipeReader];
+
 /// The process standard input stream. Each call returns a fresh handle over
 /// the same stream; the private field makes this the only construction path.
 public let stdin(): Stdin;
@@ -107,6 +111,21 @@ public type mutable LimitReader[R: Reader];
 
 /// A `Writer` that forwards at most `limit` bytes to the wrapped writer.
 public type mutable LimitWriter[W: Writer];
+
+/// Sequential concatenation of readers: EOF on one advances to the next.
+public type mutable MultiReader;
+
+/// Sequential fan-out of writes to several sinks.
+public type mutable MultiWriter;
+
+/// The writing end of a pipe: bytes land in the shared queue in order.
+/// Dropping (or `close`-ing) it signals EOF to the reader.
+public type unsafe sendable mutable PipeWriter;
+
+/// The reading end of a pipe: bytes come out of the shared queue in order.
+/// Reads block while the queue is empty and the writer is alive; EOF (0) is
+/// reported once the queue drains past the writer's close.
+public type unsafe sendable mutable PipeReader;
 
 /// A `Reader` over the `[offset, offset + len)` section of a seekable reader.
 public type mutable SectionReader[S: Reader and Seeker];
@@ -416,6 +435,71 @@ given[W: Writer] LimitWriter[W]: Writer {
     public write(self, from: []UInt8 =): Result[Int];
     /// Flush the wrapped writer (a flush is not part of the byte budget).
     public flush(self): Result[Void];
+};
+
+/// Creates `MultiReader` values.
+given MultiReader {
+    /// Build a reader that runs `readers` in order (Go `io.MultiReader`).
+    public new(readers: List[Reader]): MultiReader;
+};
+
+/// Implements `Reader` over the concatenated readers.
+given MultiReader: Reader {
+    /// Read from the current reader; its EOF advances to the next one. All
+    /// exhausted = end of input. A reader error aborts the concatenation.
+    public read(self, into: []mutable UInt8 =): Result[Int];
+};
+
+/// Creates `MultiWriter` values.
+given MultiWriter {
+    /// Build a writer that writes to every element of `writers` in order
+    /// (Go `io.MultiWriter`).
+    public new(writers: List[Writer]): MultiWriter;
+};
+
+/// Implements `Writer` fanning out to every sink.
+given MultiWriter: Writer {
+    /// Write `from` to every sink in order. The first error aborts the fan
+    /// (earlier sinks already hold the bytes -- the write is not atomic); a
+    /// short sink write is an error. An empty sink list discards.
+    public write(self, from: []UInt8 =): Result[Int];
+    /// Flush every sink in order; the first error aborts.
+    public flush(self): Result[Void];
+};
+
+/// Implements `Drop`, closing the writing side.
+given PipeWriter: Drop {};
+
+/// Implements `Drop`, closing the reading side.
+given PipeReader: Drop {};
+
+/// Writing-end operations.
+given PipeWriter {
+    /// Close the writing side: the reader sees EOF after the queued bytes.
+    /// Idempotent.
+    public close(self): Void;
+};
+
+/// Reading-end operations.
+given PipeReader {
+    /// Abandon the reading side: later writes fail. Idempotent.
+    public close(self): Void;
+};
+
+/// `Writer` for `PipeWriter`: every accepted span is copied into the queue.
+given PipeWriter: Writer {
+    /// Copy `from` into the queue and report the count. A dead reader is an
+    /// error.
+    public write(self, from: []UInt8 =): Result[Int];
+    /// No buffering beyond the queue: flush is a no-op.
+    public flush(self): Result[Void];
+};
+
+/// `Reader` for `PipeReader`.
+given PipeReader: Reader {
+    /// Copy up to `into.count()` queued bytes out, blocking while the queue is
+    /// empty and the writer is alive. `Ok(0)` marks end of input.
+    public read(self, into: []mutable UInt8 =): Result[Int];
 };
 
 /// Creates `SectionReader` values and reads within the section.

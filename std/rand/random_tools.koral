@@ -259,6 +259,99 @@ given RandomSource {
         let mul = sqrt(-2.0 * ln(s) / s);
         return mean + stdev * (u * mul);
     };
+
+    /// Draw a Float64 from the exponential distribution with the given
+    /// `rate` (1/mean; default: the standard exponential). Panics on a
+    /// non-positive `rate`. Inverse-transform over the uniform draw.
+    public next_exponential(self, rate: Float64 = 1.0): Float64 = {
+        if rate <= 0.0 then {
+            panic("next_exponential: non-positive rate");
+        };
+        let u: Float64 = self.next();
+        return (0.0 - ln(1.0 - u)) / rate;
+    };
+
+    /// Draw `k` distinct elements in random order (reservoir sampling; Python
+    /// `random.sample` shape). Errors when `k` is negative or larger than the
+    /// list; `k == 0` yields the empty list. The list is not modified.
+    public sample[T: Any](self, list: List[T], k: Int): Result[List[T]] = {
+        if k < 0 then {
+            return Result[List[T]].Error("sample: negative k");
+        };
+        let n = list.count();
+        if k > n then {
+            return Result[List[T]].Error("sample: k larger than the list");
+        };
+        let out = List[T].new();
+        let mutable i = 0;
+        while i < k then {
+            out.push(list[i]);
+            i += 1;
+        };
+        while i < n then {
+            let j = Int(lemire_bounded(self, UInt64(i + 1)));
+            if j < k then {
+                out[j] = list[i];
+            };
+            i += 1;
+        };
+        return Result[List[T]].Ok(out);
+    };
+
+    /// Draw one element with probability proportional to `weights` (one per
+    /// element). Errors on an empty list, a length mismatch, a negative
+    /// weight, or an all-zero weight list.
+    public choose_weighted[T: Any](
+        self,
+        list: List[T],
+        weights: List[Float64],
+    ): Result[T] = {
+        let n = list.count();
+        if n == 0 then {
+            return Result[T].Error("choose_weighted: empty list");
+        };
+        if weights.count() != n then {
+            return Result[T].Error("choose_weighted: weights length mismatch");
+        };
+        let mutable total = 0.0;
+        let mutable i = 0;
+        while i < n then {
+            let w = weights[i];
+            if w < 0.0 then {
+                return Result[T].Error("choose_weighted: negative weight");
+            };
+            total = total + w;
+            i += 1;
+        };
+        if total <= 0.0 then {
+            return Result[T].Error("choose_weighted: all weights zero");
+        };
+        let threshold: Float64 = self.next() * total;
+        let mutable acc = 0.0;
+        i = 0;
+        while i < n then {
+            acc = acc + weights[i];
+            if threshold < acc then {
+                return Result[T].Ok(list[i]);
+            };
+            i += 1;
+        };
+        // 浮点累计的最末格兜底：最后一个正权重项。
+        let mutable j = n - 1;
+        while j >= 0 and weights[j] <= 0.0 then {
+            j -= 1;
+        };
+        return Result[T].Ok(list[j]);
+    };
+
+    /// Fill `buf` with random bytes.
+    public fill_bytes(self, buf: []mutable UInt8 =): Void = {
+        let mutable i = 0;
+        while i < buf.count() then {
+            buf[i] = UInt8(lemire_bounded(self, 256));
+            i += 1;
+        };
+    };
 };
 
 /// Create a system-entropy-seeded `DefaultRandomSource`.

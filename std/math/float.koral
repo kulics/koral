@@ -7,6 +7,9 @@ using "std" { ... };
 // Float64 FFI Declarations
 // ============================================================================
 let foreign __koral_f64_sqrt(x: Float64): Float64;
+let unsafe foreign __koral_f64_frexp(x: Float64, out_exp: *Int32): Float64;
+let foreign __koral_f64_ldexp(x: Float64, exp: Int32): Float64;
+let foreign __koral_f64_nextafter(from: Float64, to: Float64): Float64;
 let foreign __koral_f64_cbrt(x: Float64): Float64;
 let foreign __koral_f64_pow(x: Float64, y: Float64): Float64;
 let foreign __koral_f64_hypot(x: Float64, y: Float64): Float64;
@@ -47,6 +50,9 @@ let foreign __koral_f64_lgamma(x: Float64): Float64;
 // Float32 FFI Declarations
 // ============================================================================
 let foreign __koral_f32_sqrt(x: Float32): Float32;
+let unsafe foreign __koral_f32_frexp(x: Float32, out_exp: *Int32): Float32;
+let foreign __koral_f32_ldexp(x: Float32, exp: Int32): Float32;
+let foreign __koral_f32_nextafter(from: Float32, to: Float32): Float32;
 let foreign __koral_f32_cbrt(x: Float32): Float32;
 let foreign __koral_f32_pow(x: Float32, y: Float32): Float32;
 let foreign __koral_f32_hypot(x: Float32, y: Float32): Float32;
@@ -134,6 +140,55 @@ given Float64: FloatingPoint {
     fract(self): Self = self - __koral_f64_trunc(self);
     copysign(self, sign: Self): Self = __koral_f64_copysign(self, sign);
     fmod(self, y: Self): Self = __koral_f64_fmod(self, y);
+
+    frexp(x: Self): Pair[Self, Int] = {
+        let mutable e: Int32 = 0;
+        let m = unsafe { __koral_f64_frexp(x, &e) };
+        return Pair[Self, Int](m, Int(e));
+    };
+    ldexp(x: Self, exp: Int): Self = {
+        let e = if exp > 2147483647 then {
+            Int32(2147483647)
+        } else if exp < 0 - 2147483648 then {
+            Int32.min_value()
+        } else {
+            Int32(exp)
+        };
+        return __koral_f64_ldexp(x, e);
+    };
+    next_after(self, to: Self =): Self = __koral_f64_nextafter(self, to);
+    round_ties_even(self): Self = {
+        let t = self.trunc();
+        let frac = self - t;
+        if frac > 0.5 then {
+            return t + 1.0;
+        };
+        if frac < 0.0 - 0.5 then {
+            return t - 1.0;
+        };
+        if frac != 0.5 and frac != 0.0 - 0.5 then {
+            return t;
+        };
+        // Exactly halfway: land on the even neighbor.
+        return if t.fmod(2.0) == 0.0 then t
+        else if frac > 0.0 then t + 1.0
+        else t - 1.0;
+    };
+    is_close(self, other: Self =, rel_tol: Float64 =, abs_tol: Float64 =): Bool = {
+        if self == other then {
+            return true;
+        };
+        if self.is_nan() or other.is_nan() then {
+            return false;
+        };
+        let diff = (self - other).abs();
+        let a = self.abs();
+        let b = other.abs();
+        let scale = if a > b then a else b;
+        let rel = scale * rel_tol;
+        let bound = if rel > abs_tol then rel else abs_tol;
+        return diff <= bound;
+    };
 
     fma(x: Self, mul: Self, add: Self): Self = __koral_f64_fma(x, mul, add);
     to_radians(self): Self = self * (Float64.pi() / 180.0);
@@ -225,6 +280,58 @@ given Float32: FloatingPoint {
     copysign(self, sign: Self): Self = __koral_f32_copysign(self, sign);
     fmod(self, y: Self): Self = __koral_f32_fmod(self, y);
 
+    frexp(x: Self): Pair[Self, Int] = {
+        let mutable e: Int32 = 0;
+        let m = unsafe { __koral_f32_frexp(x, &e) };
+        return Pair[Self, Int](m, Int(e));
+    };
+    ldexp(x: Self, exp: Int): Self = {
+        let e = if exp > 2147483647 then {
+            Int32(2147483647)
+        } else if exp < 0 - 2147483648 then {
+            Int32.min_value()
+        } else {
+            Int32(exp)
+        };
+        return __koral_f32_ldexp(x, e);
+    };
+    next_after(self, to: Self =): Self = __koral_f32_nextafter(self, to);
+    round_ties_even(self): Self = {
+        let t = self.trunc();
+        let frac = self - t;
+        let half = Float32(0.5);
+        let minus_half = Float32(0.0) - half;
+        if frac > half then {
+            return t + Float32(1.0);
+        };
+        if frac < minus_half then {
+            return t - Float32(1.0);
+        };
+        if frac != half and frac != minus_half then {
+            return t;
+        };
+        // Exactly halfway: land on the even neighbor.
+        return if t.fmod(Float32(2.0)) == Float32(0.0) then t
+        else if frac > Float32(0.0) then t + Float32(1.0)
+        else t - Float32(1.0);
+    };
+    is_close(self, other: Self =, rel_tol: Float64 =, abs_tol: Float64 =): Bool = {
+        if self == other then {
+            return true;
+        };
+        if self.is_nan() or other.is_nan() then {
+            return false;
+        };
+        let diff = (self - other).abs();
+        let a = self.abs();
+        let b = other.abs();
+        let scale = if a > b then a else b;
+        let rel = scale * Float32(rel_tol);
+        let abs_t = Float32(abs_tol);
+        let bound = if rel > abs_t then rel else abs_t;
+        return diff <= bound;
+    };
+
     fma(x: Self, mul: Self, add: Self): Self = __koral_f32_fma(x, mul, add);
     to_radians(self): Self = self * (Float32.pi() / 180.0);
     to_degrees(self): Self = self * (180.0 / Float32.pi());
@@ -270,6 +377,13 @@ given Float32: FloatMath {
 // 幂与根
 /// Return the non-negative square root of x, or NaN when x is negative.
 public let sqrt[T: FloatingPoint](x: T): T = T.sqrt(x);
+
+/// Split `x` into (mantissa, exponent) with x = mantissa * 2^exponent
+/// (C `frexp`).
+public let frexp[T: FloatingPoint](x: T): Pair[T, Int] = T.frexp(x);
+
+/// Rebuild `x * 2^exp` (C `ldexp`).
+public let ldexp[T: FloatingPoint](x: T, exp: Int): T = T.ldexp(x, exp);
 /// Return the cube root of x, which is defined for negative x.
 public let cbrt[T: FloatingPoint](x: T): T = T.cbrt(x);
 /// Return the hypotenuse sqrt(x * x + y * y), computed without intermediate overflow.

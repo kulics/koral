@@ -14,6 +14,13 @@ Import the module with `using "std/math" { ... };`.
 /// Return the non-negative square root of x, or NaN when x is negative.
 public let sqrt[T: FloatingPoint](x: T): T;
 
+/// Split `x` into (mantissa, exponent) with x = mantissa * 2^exponent
+/// (C `frexp`).
+public let frexp[T: FloatingPoint](x: T): Pair[T, Int];
+
+/// Rebuild `x * 2^exp` (C `ldexp`).
+public let ldexp[T: FloatingPoint](x: T, exp: Int): T;
+
 /// Return the cube root of x, which is defined for negative x.
 public let cbrt[T: FloatingPoint](x: T): T;
 
@@ -163,6 +170,22 @@ public trait FloatingPoint: Numeric and Div[Self] and Neg {
     copysign(self, sign: Self): Self;
     /// Return the remainder of self / y with the sign of self, or NaN when y is zero.
     fmod(self, y: Self): Self;
+    /// Split x into a normalized mantissa with |m| in [0.5, 1) and a binary
+    /// exponent with x = m * 2^e (C `frexp`). Zero gives (0, 0).
+    frexp(x: Self): Pair[Self, Int];
+    /// Rebuild x * 2^exp (C `ldexp`). An exp beyond Int32 saturates.
+    ldexp(x: Self, exp: Int): Self;
+    /// The next representable value after `self` toward `to` (C `nextafter`);
+    /// equal values return `self`, NaN propagates. (`to =` 介词标签：同型
+    /// 双操作数防换位。)
+    next_after(self, to: Self =): Self;
+    /// Round self to an integral value with halfway cases going to the even
+    /// neighbor (IEEE roundTiesToEven). NaN and infinities pass through.
+    round_ties_even(self): Self;
+    /// Whether `self` and `other` are close: |a-b| <= max(rel_tol * max(|a|,
+    /// |b|), abs_tol) (Python `math.is_close`). The tolerances are Float64
+    /// scales -- they measure comparison slack, not the values compared.
+    is_close(self, other: Self =, rel_tol: Float64 = 1e-9, abs_tol: Float64 = 0.0): Bool;
     /// Return x * mul + add fused into a single rounding.
     fma(x: Self, mul: Self, add: Self): Self;
     /// Convert self from degrees to radians.

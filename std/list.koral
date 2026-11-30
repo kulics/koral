@@ -680,6 +680,26 @@ given[T: Any] List[T] {
         });
     };
 
+    /// Sort in place by the comparator `cmp`: negative when the first element
+    /// goes first, positive when the second does, zero for ties. Stable: equal
+    /// elements keep their relative order. (`sort_with` 用比较器；`sort_by`
+    /// 取键——介词分工，编译期按 lambda 形状互斥。)
+    public sort_with(self, cmp: (T, T) -> Int): Void = {
+        self.with_locked_void((): Void => {
+                let len = self.len;
+                if len <= 1 then {
+                    return;
+                };
+                if len <= 32 then {
+                    self.insertion_sort_with_cmp(cmp, 0, len);
+                    return;
+                };
+                let buf = unsafe { alloc_memory[T](UInt(len)) };
+                self.merge_sort_with_cmp(cmp, buf, 0, len);
+                unsafe { dealloc_memory(buf) };
+        });
+    };
+
     /// Binary search by the key `key` extracts; the list must already be sorted by that key.
     /// Returns the earliest `(index, true)` when found, `(insertion_point, false)` otherwise.
     /// O(log n).
@@ -1136,6 +1156,97 @@ given[T: Any] List[T] {
         while lp != left_end and rp != right_end then {
             // Use <= to ensure stability (prefer left on equal)
             if key(lp[0]) <= key(rp[0]) then {
+                let moved = take_memory(lp);
+                init_memory(dp, moved);
+                lp = lp + 1;
+            } else {
+                let moved = take_memory(rp);
+                init_memory(dp, moved);
+                rp = rp + 1;
+            };
+            dp = dp + 1;
+        };
+
+        while lp != left_end then {
+            let moved = take_memory(lp);
+            init_memory(dp, moved);
+            lp = lp + 1;
+            dp = dp + 1;
+        };
+    };
+
+    // ---- comparator-form sort internals (mirror the key forms) ----
+
+    private insertion_sort_with_cmp(
+        self,
+        cmp: (T, T) -> Int,
+        start: Int,
+        end: Int,
+    ): Void = unsafe {
+        if end <= start then {
+            return;
+        };
+        let source = self.block.elements();
+        let startp = source + start;
+        let lastp = source + end;
+        let mutable ip = startp + 1;
+        while ip != lastp then {
+            let key_val = take_memory(ip);
+            let mutable hole = ip;
+            while hole != startp and cmp((hole - 1)[0], key_val) > 0 then {
+                let prev = hole - 1;
+                let moved = take_memory(prev);
+                init_memory(hole, moved);
+                hole = prev;
+            };
+            init_memory(hole, key_val);
+            ip = ip + 1;
+        };
+    };
+
+    private merge_sort_with_cmp(
+        self,
+        cmp: (T, T) -> Int,
+        buf: *mutable T,
+        start: Int,
+        end: Int,
+    ): Void = {
+        let len = end - start;
+        if len <= 32 then {
+            self.insertion_sort_with_cmp(cmp, start, end);
+            return;
+        };
+
+        let mid = start + len / 2;
+        self.merge_sort_with_cmp(cmp, buf, start, mid);
+        self.merge_sort_with_cmp(cmp, buf, mid, end);
+        let source = self.block.elements();
+        if unsafe { cmp(source[mid - 1], source[mid]) <= 0 } then {
+            return;
+        };
+        self.merge_with_cmp(cmp, buf, start, mid, end);
+    };
+
+    private merge_with_cmp(
+        self,
+        cmp: (T, T) -> Int,
+        buf: *mutable T,
+        start: Int,
+        mid: Int,
+        end: Int,
+    ): Void = unsafe {
+        let source = self.block.elements();
+        let left_end = buf + (mid - start);
+        move_memory(buf, source + start, UInt(mid - start));
+
+        let mutable lp = buf;
+        let mutable rp = source + mid;
+        let mutable dp = source + start;
+        let right_end = source + end;
+
+        while lp != left_end and rp != right_end then {
+            // Prefer left on ties to stay stable.
+            if cmp(lp[0], rp[0]) <= 0 then {
                 let moved = take_memory(lp);
                 init_memory(dp, moved);
                 lp = lp + 1;

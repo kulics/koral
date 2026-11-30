@@ -1,0 +1,55 @@
+// EXPECT: fetch_ops_ok
+// EXPECT: thread_try_wait_ok
+// 批 6b sync/async：AtomicInt/AtomicUInt 的 fetch_and/or/xor（Go atomic 位
+// 运算族）与 Thread.try_wait（带界收割：true=已结束并就地 join，false=到限
+// 仍在跑；零界轮询有意义故保留缺省）。
+
+using "std/sync" { ... };
+using "std/async" { ... };
+using "std/time" { ... };
+
+let main(): Void = {
+    // ========================================================================
+    // fetch_and / fetch_or / fetch_xor：返回旧值，结果就位
+    // ========================================================================
+    let x = AtomicInt.new(12); // 0b1100
+    assert(x.fetch_and(10) == 12, "fetch_and previous");
+    assert(x.load() == 8, "and result");
+    assert(x.fetch_or(3) == 8, "fetch_or previous");
+    assert(x.load() == 11, "or result");
+    assert(x.fetch_xor(1) == 11, "fetch_xor previous");
+    assert(x.load() == 10, "xor result");
+
+    let u = AtomicUInt.new(12);
+    assert(u.fetch_and(10) == 12, "unsigned fetch_and previous");
+    assert(u.load() == 8, "unsigned and result");
+    assert(u.fetch_or(3) == 8, "unsigned fetch_or previous");
+    assert(u.load() == 11, "unsigned or result");
+    assert(u.fetch_xor(15) == 11, "unsigned fetch_xor previous");
+    assert(u.load() == 4, "unsigned xor result");
+    println("fetch_ops_ok");
+
+    // ========================================================================
+    // Thread.try_wait
+    // ========================================================================
+    let t = run_task(
+        () => {
+            sleep(300ms);
+        },
+    );
+    assert(not t.try_wait(timeout = 50ms), "still running at the deadline");
+    assert(not t.try_wait(timeout = 50ms), "repeat poll stays false");
+    assert(t.try_wait(timeout = 2s), "finished within budget");
+    assert(t.try_wait(), "finished stays true on a zero poll");
+    assert(t.wait() is .Ok(_), "wait after collect joins immediately");
+
+    // 到限未收割的线程句柄照常可 wait/detach
+    let t2 = run_task(
+        () => {
+            sleep(100ms);
+        },
+    );
+    assert(not t2.try_wait(timeout = 0ms), "zero poll of a live thread");
+    assert(t2.wait() is .Ok(_), "wait collects");
+    println("thread_try_wait_ok");
+};

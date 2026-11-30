@@ -1,0 +1,116 @@
+// EXPECT: rand_tools_ok
+// 批 6b rand：next_exponential（逆变换）、sample（蓄水池）、choose_weighted
+// （累积权重）、fill_bytes（批量随机字节）。
+
+using "std" { ... };
+using "std/rand" { ... };
+
+let main(): Void = {
+    let r = DefaultRandomSource.from_seed(1, 2, 3, 4);
+
+    // ========================================================================
+    // next_exponential：非负，均值近 1/rate
+    // ========================================================================
+    let mutable i = 0;
+    let mutable sum = 0.0;
+    while i < 2000 then {
+        let x = r.next_exponential();
+        assert(x >= 0.0, "non-negative draw");
+        sum = sum + x;
+        i += 1;
+    };
+    let mean = sum / 2000.0;
+    assert(mean > 0.8 and mean < 1.2, "mean near 1");
+
+    let mutable sum2 = 0.0;
+    i = 0;
+    while i < 2000 then {
+        sum2 = sum2 + r.next_exponential(rate = 2.0);
+        i += 1;
+    };
+    let mean2 = sum2 / 2000.0;
+    assert(mean2 > 0.4 and mean2 < 0.6, "rate 2 halves the mean");
+
+    // ========================================================================
+    // sample：k 个互异元素，坏参数报错
+    // ========================================================================
+    let xs = List[Int].new();
+    i = 0;
+    while i < 20 then {
+        xs.push(i);
+        i += 1;
+    };
+    let got = r.sample(xs, 5).unwrap();
+    assert(got.count() == 5, "sample size");
+    got.sort_with((a: Int, b: Int) => a - b);
+    i = 1;
+    while i < got.count() then {
+        assert(got[i - 1] < got[i], "sample elements are distinct");
+        i += 1;
+    };
+    assert(r.sample(xs, 0).unwrap().count() == 0, "k=0 yields empty");
+    assert(r.sample(xs, 20).unwrap().count() == 20, "k=n takes all");
+    assert(xs.count() == 20, "source list untouched");
+    when r.sample(xs, 21) in {
+        .Ok(_) then assert(false, "k>n rejected"),
+        .Error(_) then assert(true, "k>n rejected"),
+    };
+    when r.sample(xs, 0 - 1) in {
+        .Ok(_) then assert(false, "negative k rejected"),
+        .Error(_) then assert(true, "negative k rejected"),
+    };
+
+    // ========================================================================
+    // choose_weighted：零权重不中；坏权重报错
+    // ========================================================================
+    let items = List[String].new();
+    items.push("a");
+    items.push("b");
+    let w = List[Float64].new();
+    w.push(0.0);
+    w.push(1.0);
+    let mutable k = 0;
+    while k < 20 then {
+        assert(r.choose_weighted(items, w).unwrap() == "b", "zero weight never picked");
+        k += 1;
+    };
+
+    let bad_w = List[Float64].new();
+    bad_w.push(1.0);
+    when r.choose_weighted(items, bad_w) in {
+        .Ok(_) then assert(false, "length mismatch rejected"),
+        .Error(_) then assert(true, "length mismatch rejected"),
+    };
+    let neg_w = List[Float64].new();
+    neg_w.push(0.0 - 1.0);
+    neg_w.push(1.0);
+    when r.choose_weighted(items, neg_w) in {
+        .Ok(_) then assert(false, "negative weight rejected"),
+        .Error(_) then assert(true, "negative weight rejected"),
+    };
+    let zero_w = List[Float64].new();
+    zero_w.push(0.0);
+    zero_w.push(0.0);
+    when r.choose_weighted(items, zero_w) in {
+        .Ok(_) then assert(false, "all-zero weights rejected"),
+        .Error(_) then assert(true, "all-zero weights rejected"),
+    };
+    when r.choose_weighted(List[String].new(), List[Float64].new()) in {
+        .Ok(_) then assert(false, "empty list rejected"),
+        .Error(_) then assert(true, "empty list rejected"),
+    };
+
+    // ========================================================================
+    // fill_bytes
+    // ========================================================================
+    let buf = make_bytes(64);
+    r.fill_bytes(buf = buf);
+    let mutable byte_sum = 0;
+    i = 0;
+    while i < 64 then {
+        byte_sum = byte_sum + Int(buf[i]);
+        i += 1;
+    };
+    assert(byte_sum != 0, "buffer randomized");
+    println("rand_tools_ok");
+};

@@ -521,19 +521,39 @@ final class MIRVerifier {
     if receiver.traitDefId != call.traitDefId || receiver.typeArguments != call.traitTypeArguments {
       try fail(function, "trait method call receiver type does not match call trait metadata")
     }
+    // The call's shape is checked against every available account of the
+    // trait's requirement order: emitted vtables first (they carry the
+    // instantiated slot list), then any conformance witness of the same trait
+    // metadata (RequirementSlot keeps methodName/index). A program that boxes
+    // nothing of this trait still has the trait declaration keeping the call
+    // honest -- the other compiler reads the declaration here, so with
+    // neither a vtable nor a witness in range the structural checks above
+    // stand alone rather than refusing a dead dispatch.
     let candidateTables = traitVTablesByKey.values.filter {
       $0.traitDefId == call.traitDefId && $0.traitTypeArguments == call.traitTypeArguments
     }
-    if candidateTables.isEmpty {
-      try fail(function, "trait method call has no vtable inventory for trait metadata")
-    }
-    for vtable in candidateTables {
-      if call.methodIndex >= vtable.methods.count {
-        try fail(function, "trait method call method index \(call.methodIndex) is out of range for vtable \(render(vtable.key))")
+    if !candidateTables.isEmpty {
+      for vtable in candidateTables {
+        if call.methodIndex >= vtable.methods.count {
+          try fail(function, "trait method call method index \(call.methodIndex) is out of range for vtable \(render(vtable.key))")
+        }
+        let slot = vtable.methods[call.methodIndex]
+        if slot.name != call.methodName {
+          try fail(function, "trait method call method index \(call.methodIndex) resolves to '\(slot.name)', not '\(call.methodName)'")
+        }
       }
-      let slot = vtable.methods[call.methodIndex]
-      if slot.name != call.methodName {
-        try fail(function, "trait method call method index \(call.methodIndex) resolves to '\(slot.name)', not '\(call.methodName)'")
+    } else {
+      let candidateWitnesses = program.conformanceWitnesses.values.filter {
+        $0.traitRef.traitDefId == call.traitDefId && $0.traitRef.traitTypeArgs == call.traitTypeArguments
+      }
+      for witness in candidateWitnesses {
+        if call.methodIndex >= witness.requirementSlots.count {
+          try fail(function, "trait method call method index \(call.methodIndex) is out of range for trait requirements")
+        }
+        let slot = witness.requirementSlots[call.methodIndex]
+        if slot.methodName != call.methodName {
+          try fail(function, "trait method call method index \(call.methodIndex) resolves to '\(slot.methodName)', not '\(call.methodName)'")
+        }
       }
     }
     for (index, argument) in call.arguments.enumerated() {

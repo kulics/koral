@@ -31,6 +31,56 @@ given SocketAddr: ToSocketAddr {
 /// Socket address type, combining an IP address and a port number.
 public type sendable SocketAddr(private addr: IpAddr, private port_num: UInt16);
 
+let unsafe foreign __koral_if_nametoindex(name: *UInt8): UInt32;
+let unsafe foreign __koral_if_indextoname(index: UInt32, buf: *UInt8, size: UInt): Int32;
+
+/// Map an IPv6 zone to a kernel scope id: a decimal zone IS the interface
+/// index; a name resolves through the platform (unresolvable names give 0 --
+/// link-local connects then fail rather than silently losing the scope).
+private let ipv6_scope_id(zone: Option[String]): UInt32 = {
+    when zone in {
+        .None() then {
+            return UInt32(0);
+        },
+        .Some(z) then {
+            when UInt32.parse(z) in {
+                .Ok(v) then {
+                    return v;
+                },
+                .Error(_) then {},
+            };
+            let cs = when CString.from_string(z) in {
+                .Ok(c) then c,
+                .Error(_) then {
+                    return UInt32(0);
+                },
+            };
+            return unsafe { __koral_if_nametoindex(cs.borrow_ptr()) };
+        },
+    };
+};
+
+/// Map a kernel scope id back to an IPv6 zone: the interface name when the
+/// platform resolves one, else the decimal index; 0 gives `None`.
+private let ipv6_zone_from_scope(scope: UInt32): Option[String] = {
+    if scope == UInt32(0) then {
+        return Option[String].None();
+    };
+    let buf = make_bytes(64);
+    let ok = unsafe {
+        __koral_if_indextoname(scope, buf.elements(), UInt(64))
+    };
+    if ok != 0 then {
+        when unsafe { String.from_cstring_ptr(buf.elements()) } in {
+            .Ok(name) then {
+                return Option[String].Some(name);
+            },
+            .Error(_) then {},
+        };
+    };
+    return Option[String].Some(scope.to_string());
+};
+
 // ============================================================================
 // SocketAddr Methods
 // ============================================================================
@@ -155,7 +205,7 @@ given SocketAddr {
     ///   [2..3]  = sin6_port (network byte order = big-endian)
     ///   [4..7]  = sin6_flowinfo (zeros)
     ///   [8..23] = sin6_addr (16 bytes, network byte order)
-    ///   [24..27] = sin6_scope_id (zeros)
+    ///   [24..27] = sin6_scope_id (zone mapped to an interface index)
     public to_sockaddr_bytes(self): List[UInt8] = {
         when self.addr in {
             .V4(v4) then {
@@ -206,11 +256,12 @@ given SocketAddr {
                     buf.push(UInt8((seg & 255)));
                     i += 1;
                 };
-                // sin6_scope_id (4 bytes of zeros)
-                buf.push(UInt8(0));
-                buf.push(UInt8(0));
-                buf.push(UInt8(0));
-                buf.push(UInt8(0));
+                // sin6_scope_id: the zone mapped to a kernel interface index
+                let scope = ipv6_scope_id(v6.zone());
+                buf.push(UInt8((scope & 255)));
+                buf.push(UInt8(((scope >> 8) & 255)));
+                buf.push(UInt8(((scope >> 16) & 255)));
+                buf.push(UInt8(((scope >> 24) & 255)));
                 return buf;
             },
         };
@@ -257,7 +308,16 @@ given SocketAddr {
             let seg_f = UInt16(((UInt(buf[18]) << 8) + UInt(buf[19])));
             let seg_g = UInt16(((UInt(buf[20]) << 8) + UInt(buf[21])));
             let seg_h = UInt16(((UInt(buf[22]) << 8) + UInt(buf[23])));
-            let ipv6 = Ipv6Addr.new(seg_a, seg_b, seg_c, seg_d, seg_e, seg_f, seg_g, seg_h);
+            let scope = if len >= 28 then {
+                UInt32(
+                    UInt(buf[24]) + (UInt(buf[25]) << 8) + (UInt(buf[26]) << 16)
+                        + (UInt(buf[27]) << 24),
+                )
+            } else {
+                UInt32(0)
+            };
+            let ipv6 = Ipv6Addr.new(seg_a, seg_b, seg_c, seg_d, seg_e, seg_f, seg_g, seg_h)
+                .with_zone(ipv6_zone_from_scope(scope));
             return Result[SocketAddr].Ok(SocketAddr(IpAddr.V6(ipv6), port));
         };
 

@@ -1,0 +1,73 @@
+using "std" { ... };
+// ============================================================================
+// std.io - MultiReader / MultiWriter Types
+// ============================================================================
+// 多路 IO：MultiReader 顺序拼接（Go io.MultiReader）、MultiWriter 顺序扇出
+// （Go io.MultiWriter）。读=拼接，全部尽后才是 EOF；写=顺序扇出，首错即返、
+// 非原子（先写完的目标已持有字节），短写视为错误；空列表：读立即 EOF，写
+// 全部成功（丢弃）。入口收 `List[Reader]`/`List[Writer]`（trait object，
+// 异构混装是刚需——边写边哈希 = File + Hasher）。
+// ============================================================================
+
+/// Sequential concatenation of readers: EOF on one advances to the next.
+public type mutable MultiReader(readers: List[Reader], mutable index: Int);
+
+/// Creates `MultiReader` values.
+given MultiReader {
+
+    /// Build a reader that runs `readers` in order (Go `io.MultiReader`).
+    public new(readers: List[Reader]): MultiReader = MultiReader(readers, 0);
+};
+
+/// Implements `Reader` over the concatenated readers.
+given MultiReader: Reader {
+
+    /// Read from the current reader; its EOF advances to the next one. All
+    /// exhausted = end of input. A reader error aborts the concatenation.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        while self.index < self.readers.count() then {
+            let n = self.readers[self.index].read(into = into) or return;
+            if n > 0 then {
+                return Result[Int].Ok(n);
+            };
+            self.index += 1;
+        };
+        return Result[Int].Ok(0);
+    };
+};
+
+/// Sequential fan-out of writes to several sinks.
+public type mutable MultiWriter(writers: List[Writer]);
+
+/// Creates `MultiWriter` values.
+given MultiWriter {
+
+    /// Build a writer that writes to every element of `writers` in order
+    /// (Go `io.MultiWriter`).
+    public new(writers: List[Writer]): MultiWriter = MultiWriter(writers);
+};
+
+/// Implements `Writer` fanning out to every sink.
+given MultiWriter: Writer {
+
+    /// Write `from` to every sink in order. The first error aborts the fan
+    /// (earlier sinks already hold the bytes -- the write is not atomic); a
+    /// short sink write is an error. An empty sink list discards.
+    public write(self, from: []UInt8 =): Result[Int] = {
+        for w in self.writers then {
+            let n = w.write(from = from) or return;
+            if n != from.count() then {
+                return Result[Int].Error("multi_writer: short write");
+            };
+        };
+        return Result[Int].Ok(from.count());
+    };
+
+    /// Flush every sink in order; the first error aborts.
+    public flush(self): Result[Void] = {
+        for w in self.writers then {
+            w.flush() or return;
+        };
+        return Result[Void].Ok({});
+    };
+};

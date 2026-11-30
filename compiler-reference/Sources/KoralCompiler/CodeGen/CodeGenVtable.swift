@@ -123,11 +123,10 @@ extension CodeGen {
       }
     }
     let requests = Array(requestByKey.values)
-    guard !requests.isEmpty else { return }
-    
+
     // Track which trait vtable struct definitions have been generated
     var generatedVtableStructs: Set<String> = []
-    
+
     // Sort requests for deterministic output. Ordered by IDENTITY (trait
     // declaration first), not by spelling: two same-named traits would
     // otherwise compare equal at the first step.
@@ -138,9 +137,11 @@ extension CodeGen {
       if aArgs != bArgs { return aArgs < bArgs }
       return a.concreteType.stableKey < b.concreteType.stableKey
     }
-    
-    buffer += "// Vtable definitions\n"
-    
+
+    if !requests.isEmpty || hasTraitMethodCalls() {
+      buffer += "// Vtable definitions\n"
+    }
+
     for request in sortedRequests {
       let traitName = request.traitName
       
@@ -223,6 +224,160 @@ extension CodeGen {
         buffer += "\n"
       }
     }
+
+    // Struct-only shapes: a trait method call compiles to a member access on
+    // the vtable STRUCT, so the definition must exist even when the program
+    // boxes nothing of the trait and no vtable instance is requested (an
+    // empty `List[Reader]` still carries MultiReader's dispatch body). The
+    // member signatures come from any conformance witness of the same trait
+    // metadata; a call whose trait has no witness at all is dead code (it can
+    // never receive a receiver) and stays unbacked.
+    for shape in collectTraitCallShapes()
+    where !generatedVtableStructs.contains(shape.structKey) {
+      generatedVtableStructs.insert(shape.structKey)
+      guard let witness = matchingWitness(traitDefId: shape.traitDefId, traitTypeArgs: shape.traitTypeArguments) else {
+        continue
+      }
+      let methods = witness.requirementSlots.map { slot in
+        MIRTraitVTableMethod(
+          traitMethodDefId: slot.traitMethodDefId,
+          name: slot.methodName,
+          returnType: slot.returnType,
+          parameters: slot.parameters.map {
+            MIRTraitVTableParameter(
+              name: $0.name,
+              type: $0.type,
+              isSelf: $0.name == "self"
+            )
+          },
+          selfByValue: false
+        )
+      }
+      if let structDef = generateVtableStructDefinition(
+        methods: methods,
+        vtableStructName: vtableStructCIdentifier(
+          traitName: shape.traitName,
+          traitDefId: shape.traitDefId,
+          traitTypeArgs: shape.traitTypeArguments
+        )
+      ) {
+        buffer += structDef
+        buffer += "\n"
+      }
+    }
+  }
+
+  /// Whether any lowered function dispatches through a trait method call.
+  private func hasTraitMethodCalls() -> Bool {
+    var found = false
+    func walkValue(_ value: MIRValue) {
+      if found { return }
+      switch value {
+      case .traitMethodCall:
+        found = true
+      case .call(let call):
+        for argument in call.arguments { walkValue(argument) }
+      case .aggregate(let aggregate):
+        for field in aggregate.fields { walkValue(field) }
+      case .enumCase(let construction):
+        for argument in construction.arguments { walkValue(argument) }
+      case .enumTag(let tag):
+        walkValue(tag.subject)
+      case .traitObjectConversion(let conversion):
+        walkValue(conversion.inner)
+      case .lambda(let lambda):
+        walkFunction(lambda.function)
+      default:
+        break
+      }
+    }
+    func walkFunction(_ function: MIRFunction) {
+      if found { return }
+      for block in function.blocks {
+        for statement in block.statements {
+          switch statement {
+          case .assign(_, let value), .atomicStore(_, let value),
+               .retain(let value), .release(let value), .evaluate(let value):
+            walkValue(value)
+          case .exchange(_, _, let value):
+            walkValue(value)
+          default:
+            break
+          }
+        }
+      }
+    }
+    for function in mirProgram.functions {
+      walkFunction(function)
+      if found { return true }
+    }
+    return found
+  }
+
+  /// The distinct trait shapes some `MIRTraitMethodCall` dispatches through.
+  private func collectTraitCallShapes() -> [(
+    traitName: String, traitDefId: DefId, traitTypeArguments: [Type], structKey: String
+  )] {
+    var seen = Set<String>()
+    var out: [(String, DefId, [Type], String)] = []
+    func note(_ name: String, _ defId: DefId, _ args: [Type]) {
+      let key = vtableStructKeyName(traitName: name, traitDefId: defId, traitTypeArgs: args)
+      if seen.insert(key).inserted {
+        out.append((name, defId, args, key))
+      }
+    }
+    func walkValue(_ value: MIRValue) {
+      switch value {
+      case .traitMethodCall(let call):
+        note(call.traitName, call.traitDefId, call.traitTypeArguments)
+        walkValue(call.receiver)
+        for argument in call.arguments { walkValue(argument) }
+      case .call(let call):
+        for argument in call.arguments { walkValue(argument) }
+      case .aggregate(let aggregate):
+        for field in aggregate.fields { walkValue(field) }
+      case .enumCase(let construction):
+        for argument in construction.arguments { walkValue(argument) }
+      case .enumTag(let tag):
+        walkValue(tag.subject)
+      case .traitObjectConversion(let conversion):
+        walkValue(conversion.inner)
+      case .lambda(let lambda):
+        walkFunction(lambda.function)
+      default:
+        break
+      }
+    }
+    func walkFunction(_ function: MIRFunction) {
+      for block in function.blocks {
+        for statement in block.statements {
+          switch statement {
+          case .assign(_, let value), .atomicStore(_, let value),
+               .retain(let value), .release(let value), .evaluate(let value):
+            walkValue(value)
+          case .exchange(_, _, let value):
+            walkValue(value)
+          default:
+            break
+          }
+        }
+      }
+    }
+    for function in mirProgram.functions {
+      walkFunction(function)
+    }
+    return out.map { (traitName: $0.0, traitDefId: $0.1, traitTypeArguments: $0.2, structKey: $0.3) }
+  }
+
+  /// Any conformance witness carrying this trait metadata -- its requirement
+  /// slots give the vtable struct's member order and signatures.
+  private func matchingWitness(traitDefId: DefId, traitTypeArgs: [Type]) -> ConformanceWitness? {
+    for witness in mirProgram.conformanceWitnesses.values {
+      if witness.traitRef.traitDefId == traitDefId && witness.traitRef.traitTypeArgs == traitTypeArgs {
+        return witness
+      }
+    }
+    return nil
   }
 }
 

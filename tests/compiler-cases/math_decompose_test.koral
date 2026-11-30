@@ -1,0 +1,83 @@
+// EXPECT: frexp_ldexp_ok
+// EXPECT: next_after_ok
+// EXPECT: round_even_ok
+// EXPECT: is_close_ok
+// 批 6b math（泛型 [T: FloatingPoint]，双宽度）：frexp/ldexp（C 同名）、
+// next_after（to = 介词标签）、round_ties_even（IEEE 就近取偶）、is_close
+// （Python math.is_close，容差 Float64 尺度）。
+
+using "std/math" { ... };
+
+let main(): Void = {
+    // ========================================================================
+    // frexp / ldexp
+    // ========================================================================
+    let p = frexp(2.0);
+    assert(p.first == 0.5 and p.second == 2, "frexp 2.0");
+    let p2 = frexp(0.0 - 0.75);
+    assert(p2.first == 0.0 - 0.75 and p2.second == 0, "frexp -0.75");
+    let p3 = frexp(0.0);
+    assert(p3.first == 0.0 and p3.second == 0, "frexp zero");
+    assert(ldexp(0.5, 2) == 2.0, "ldexp 0.5 * 2^2");
+    assert(ldexp(1.0, 0 - 1074) == Float64.from_bits(1), "ldexp to min subnormal");
+
+    // 往返
+    let x = 123.456;
+    let q = frexp(x);
+    assert(ldexp(q.first, q.second) == x, "frexp/ldexp round-trip");
+
+    // Float32 同族
+    let p32 = frexp(Float32(2.0));
+    assert(p32.first == Float32(0.5) and p32.second == 2, "f32 frexp");
+    assert(ldexp(Float32(0.5), 2) == Float32(2.0), "f32 ldexp");
+    println("frexp_ldexp_ok");
+
+    // ========================================================================
+    // next_after
+    // ========================================================================
+    assert(
+        1.0.next_after(to = 2.0).to_hex_float() == "0x1.0000000000001p+0",
+        "up one ulp",
+    );
+    assert(
+        1.0.next_after(to = 0.0).to_hex_float() == "0x1.fffffffffffffp-1",
+        "down one ulp",
+    );
+    assert(1.0.next_after(to = 1.0) == 1.0, "equal returns self");
+    assert(
+        Float64.from_bits(1).next_after(to = 1.0).to_hex_float() == "0x1p-1073",
+        "subnormal step",
+    );
+    println("next_after_ok");
+
+    // ========================================================================
+    // round_ties_even
+    // ========================================================================
+    assert(2.5.round_ties_even() == 2.0, "2.5 goes even");
+    assert(3.5.round_ties_even() == 4.0, "3.5 goes even");
+    assert((0.0 - 2.5).round_ties_even() == 0.0 - 2.0, "-2.5 goes even");
+    assert((0.0 - 3.5).round_ties_even() == 0.0 - 4.0, "-3.5 goes even");
+    assert(2.4.round_ties_even() == 2.0, "below half truncates");
+    assert(2.6.round_ties_even() == 3.0, "above half rounds away");
+    assert(0.5.round_ties_even() == 0.0, "0.5 goes even");
+    assert(Float32(2.5).round_ties_even() == Float32(2.0), "f32 ties even");
+    println("round_even_ok");
+
+    // ========================================================================
+    // is_close
+    // ========================================================================
+    assert(1.0.is_close(other = 1.0 + 1e-10), "within relative tolerance");
+    assert(not 1.0.is_close(other = 1.1), "outside relative tolerance");
+    assert(0.0.is_close(other = 1e-10, abs_tol = 1e-9), "absolute tolerance");
+    assert(not 0.0.is_close(other = 1e-10), "abs_tol defaults to zero");
+    assert(
+        Float64.inf().is_close(other = Float64.inf()),
+        "infinities are close",
+    );
+    assert(
+        not Float64.nan().is_close(other = Float64.nan()),
+        "NaN is never close",
+    );
+    assert(Float32(1.0).is_close(other = Float32(1.0)), "f32 close");
+    println("is_close_ok");
+};

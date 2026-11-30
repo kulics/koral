@@ -412,6 +412,316 @@ given[T: Any, U: Any, R: Iterator[T], InnerR: Iterator[U]] FlatMapIterator[T, U,
     };
 };
 
+// ----------------------------------------------------------------------------
+// Grouping and pairing adapters
+// ----------------------------------------------------------------------------
+
+/// Consecutive fixed-size chunks over the source (the last one may be short).
+public type mutable ChunksIterator[T: Any, R: Iterator[T]](iter: R, size: Int);
+
+/// `Iterator` conformance yielding consecutive fixed-size chunks.
+given[T: Any, R: Iterator[T]] ChunksIterator[T, R]: Iterator[List[T]] {
+
+    /// Return the next chunk of up to `size` elements, or `None` at the end.
+    public next(self): Option[List[T]] = {
+        when self.iter.next() in {
+            .None() then {
+                return Option[List[T]].None();
+            },
+            .Some(first) then {
+                let chunk = List[T].new();
+                chunk.push(first);
+                while chunk.count() < self.size then {
+                    when self.iter.next() in {
+                        .Some(v) then {
+                            chunk.push(v);
+                        },
+                        .None() then {
+                            break;
+                        },
+                    };
+                };
+                return Option[List[T]].Some(chunk);
+            },
+        };
+    };
+};
+
+/// Consecutive overlapping pairs: (a, b), (b, c), ...
+public type mutable PairwiseIterator[T: Any, R: Iterator[T]](
+    iter: R,
+    mutable prev: Option[T],
+);
+
+/// `Iterator` conformance yielding consecutive overlapping pairs.
+given[T: Any, R: Iterator[T]] PairwiseIterator[T, R]: Iterator[Pair[T, T]] {
+
+    /// Return the next overlapping pair, or `None` when fewer than two
+    /// elements remain.
+    public next(self): Option[Pair[T, T]] = {
+        if self.prev is .None() then {
+            self.prev = self.iter.next();
+        };
+        when self.prev in {
+            .None() then {
+                return Option[Pair[T, T]].None();
+            },
+            .Some(a) then {
+                when self.iter.next() in {
+                    .None() then {
+                        self.prev = Option[T].None();
+                        return Option[Pair[T, T]].None();
+                    },
+                    .Some(b) then {
+                        self.prev = Option[T].Some(b);
+                        return Option[Pair[T, T]].Some(Pair[T, T](a, b));
+                    },
+                };
+            },
+        };
+    };
+};
+
+/// Running accumulation: the first element as-is, then `op` over each next
+/// one (Python `itertools.accumulate`).
+public type mutable AccumulateIterator[T: Any, R: Iterator[T]](
+    iter: R,
+    op: (T, T) -> T,
+    mutable acc: Option[T],
+    mutable started: Bool,
+);
+
+/// `Iterator` conformance yielding the running accumulation.
+given[T: Any, R: Iterator[T]] AccumulateIterator[T, R]: Iterator[T] {
+
+    /// Return the next running value, or `None` at the end.
+    public next(self): Option[T] = {
+        if not self.started then {
+            self.started = true;
+            self.acc = self.iter.next();
+            return self.acc;
+        };
+        when self.iter.next() in {
+            .None() then {
+                return Option[T].None();
+            },
+            .Some(v) then {
+                let merged = self.op(self.acc.unwrap(), v);
+                self.acc = Option[T].Some(merged);
+                return Option[T].Some(merged);
+            },
+        };
+    };
+};
+
+/// k-combinations in lexicographic order (Python `itertools.combinations`):
+/// the source is buffered on first use, then the index tuple advances.
+public type mutable CombinationsIterator[T: Any, R: Iterator[T]](
+    iter: R,
+    k: Int,
+    mutable items: List[T],
+    mutable idxs: List[Int],
+    mutable started: Bool,
+    mutable finished: Bool,
+);
+
+/// Internal combination materialization.
+given[T: Any, R: Iterator[T]] CombinationsIterator[T, R] {
+
+    /// The combination the current index tuple points at.
+    private combo(self): List[T] = {
+        let out = List[T].new();
+        let mutable i = 0;
+        while i < self.k then {
+            out.push(self.items[self.idxs[i]]);
+            i += 1;
+        };
+        return out;
+    };
+};
+
+/// `Iterator` conformance yielding the k-combinations in lexicographic order.
+given[T: Any, R: Iterator[T]] CombinationsIterator[T, R]: Iterator[List[T]] {
+
+    /// Return the next combination, or `None` when they are spent.
+    public next(self): Option[List[T]] = {
+        if self.finished then {
+            return Option[List[T]].None();
+        };
+        if not self.started then {
+            self.started = true;
+            while self.iter.next() is .Some(v) then {
+                self.items.push(v);
+            };
+            if self.k > self.items.count() then {
+                self.finished = true;
+                return Option[List[T]].None();
+            };
+            let mutable i = 0;
+            while i < self.k then {
+                self.idxs.push(i);
+                i += 1;
+            };
+            if self.k == 0 then {
+                // Python 语义：恰一个空组合。
+                self.finished = true;
+                return Option[List[T]].Some(List[T].new());
+            };
+            return Option[List[T]].Some(self.combo());
+        };
+        let n = self.items.count();
+        let mutable i = self.k - 1;
+        while i >= 0 and self.idxs[i] == i + n - self.k then {
+            i -= 1;
+        };
+        if i < 0 then {
+            self.finished = true;
+            return Option[List[T]].None();
+        };
+        self.idxs[i] = self.idxs[i] + 1;
+        let mutable j = i + 1;
+        while j < self.k then {
+            self.idxs[j] = self.idxs[j - 1] + 1;
+            j += 1;
+        };
+        return Option[List[T]].Some(self.combo());
+    };
+};
+
+/// k-permutations (Python `itertools.permutations`): every ordered k-tuple
+/// of distinct source elements; the source is buffered on first use.
+public type mutable PermutationsIterator[T: Any, R: Iterator[T]](
+    iter: R,
+    k: Int,
+    mutable items: List[T],
+    mutable idxs: List[Int],
+    mutable cycles: List[Int],
+    mutable started: Bool,
+    mutable finished: Bool,
+);
+
+/// Internal permutation materialization.
+given[T: Any, R: Iterator[T]] PermutationsIterator[T, R] {
+
+    /// The permutation the current indices' first k point at.
+    private combo(self): List[T] = {
+        let out = List[T].new();
+        let mutable i = 0;
+        while i < self.k then {
+            out.push(self.items[self.idxs[i]]);
+            i += 1;
+        };
+        return out;
+    };
+};
+
+/// `Iterator` conformance yielding the k-permutations.
+given[T: Any, R: Iterator[T]] PermutationsIterator[T, R]: Iterator[List[T]] {
+
+    /// Return the next permutation, or `None` when they are spent.
+    public next(self): Option[List[T]] = {
+        if self.finished then {
+            return Option[List[T]].None();
+        };
+        if not self.started then {
+            self.started = true;
+            while self.iter.next() is .Some(v) then {
+                self.items.push(v);
+            };
+            let count = self.items.count();
+            if self.k > count then {
+                self.finished = true;
+                return Option[List[T]].None();
+            };
+            let mutable i = 0;
+            while i < count then {
+                self.idxs.push(i);
+                i += 1;
+            };
+            i = 0;
+            while i < self.k then {
+                self.cycles.push(count - i);
+                i += 1;
+            };
+            if self.k == 0 then {
+                // Python 语义：恰一个空排列。
+                self.finished = true;
+                return Option[List[T]].Some(List[T].new());
+            };
+            return Option[List[T]].Some(self.combo());
+        };
+        // The cycles odometer (CPython's): the rightmost counter that still
+        // counts down swaps; one that wraps resets and hands on to the left.
+        let n = self.items.count();
+        let mutable i = self.k - 1;
+        while i >= 0 then {
+            self.cycles[i] = self.cycles[i] - 1;
+            if self.cycles[i] == 0 then {
+                let first = self.idxs[i];
+                let mutable t = i;
+                while t < n - 1 then {
+                    self.idxs[t] = self.idxs[t + 1];
+                    t += 1;
+                };
+                self.idxs[n - 1] = first;
+                self.cycles[i] = n - i;
+                i -= 1;
+            } else {
+                let swap_at = n - self.cycles[i];
+                let a = self.idxs[i];
+                self.idxs[i] = self.idxs[swap_at];
+                self.idxs[swap_at] = a;
+                return Option[List[T]].Some(self.combo());
+            };
+        };
+        self.finished = true;
+        return Option[List[T]].None();
+    };
+};
+
+/// The Cartesian product of the pipeline (outer) with another iterable
+/// (inner), in outer-then-inner order. The inner side gets a fresh cursor
+/// per outer element; an empty side makes the product empty.
+public type mutable CartesianIterator[T: Any, U: Any, R: Iterator[T], R2: Iterator[U]](
+    iter: R,
+    make_inner: () -> R2,
+    mutable inner: Option[R2],
+    mutable cur: Option[T],
+);
+
+/// `Iterator` conformance yielding the Cartesian product pairs.
+given[T: Any, U: Any, R: Iterator[T], R2: Iterator[U]] CartesianIterator[T, U, R, R2]: Iterator[Pair[T, U]] {
+
+    /// Return the next pair, or `None` when either side is exhausted.
+    public next(self): Option[Pair[T, U]] = {
+        while true then {
+            if self.cur is .None() then {
+                self.cur = self.iter.next();
+                if self.cur is .None() then {
+                    return Option[Pair[T, U]].None();
+                };
+                self.inner = Option[R2].Some((self.make_inner)());
+            };
+            when self.inner in {
+                .Some(it) then {
+                    when it.next() in {
+                        .Some(u) then {
+                            return Option[Pair[T, U]].Some(Pair[T, U](self.cur.unwrap(), u));
+                        },
+                        .None() then {
+                            self.cur = Option[T].None();
+                        },
+                    };
+                },
+                .None() then {
+                    self.cur = Option[T].None();
+                },
+            };
+        };
+        return Option[Pair[T, U]].None();
+    };
+};
+
 // ============================================================================
 // LazyView - the public face of a lazy pipeline
 // ============================================================================
@@ -569,6 +879,97 @@ given[T: Any, R: Iterator[T]] LazyView[T, R] {
                 base(),
                 (item) => mapper(item).iterator(),
                 Option[InnerR].None(),
+            ),
+        );
+    };
+
+    /// Yield consecutive fixed-size chunks of the pipeline (the last chunk
+    /// may be short). Panics when `size` is not positive.
+    public chunks(self, size: Int): LazyView[List[T], ChunksIterator[T, R]] = {
+        if size <= 0 then {
+            panic("LazyView chunks non-positive size");
+        };
+        let base = self.make;
+        return LazyView[List[T], ChunksIterator[T, R]](
+            () => ChunksIterator[T, R](base(), size),
+        );
+    };
+
+    /// Yield consecutive overlapping pairs (a, b), (b, c), ...
+    public pairwise(self): LazyView[Pair[T, T], PairwiseIterator[T, R]] = {
+        let base = self.make;
+        return LazyView[Pair[T, T], PairwiseIterator[T, R]](
+            () => PairwiseIterator[T, R](base(), Option[T].None()),
+        );
+    };
+
+    /// Yield the running accumulation: the first element as-is, then `op`
+    /// over each next one (Python `itertools.accumulate`).
+    public accumulate(self, op: (T, T) -> T): LazyView[T, AccumulateIterator[T, R]] = {
+        let base = self.make;
+        return LazyView[T, AccumulateIterator[T, R]](
+            () => AccumulateIterator[T, R](base(), op, Option[T].None(), false),
+        );
+    };
+
+    /// Yield the k-combinations of the pipeline in lexicographic order
+    /// (Python `itertools.combinations`); the source is buffered on first
+    /// use. Panics when `k` is negative; `k == 0` yields one empty list.
+    public combinations(self, k: Int): LazyView[List[T], CombinationsIterator[T, R]] = {
+        if k < 0 then {
+            panic("LazyView combinations negative k");
+        };
+        let base = self.make;
+        return LazyView[List[T], CombinationsIterator[T, R]](
+            () => CombinationsIterator[T, R](
+                base(),
+                k,
+                List[T].new(),
+                List[Int].new(),
+                false,
+                false,
+            ),
+        );
+    };
+
+    /// Yield the k-permutations of the pipeline: every ordered k-tuple of
+    /// distinct elements (Python `itertools.permutations`); the source is
+    /// buffered on first use. Panics when `k` is negative; `k == 0` yields
+    /// one empty list.
+    public permutations(self, k: Int): LazyView[List[T], PermutationsIterator[T, R]] = {
+        if k < 0 then {
+            panic("LazyView permutations negative k");
+        };
+        let base = self.make;
+        return LazyView[List[T], PermutationsIterator[T, R]](
+            () => PermutationsIterator[T, R](
+                base(),
+                k,
+                List[T].new(),
+                List[Int].new(),
+                List[Int].new(),
+                false,
+                false,
+            ),
+        );
+    };
+
+    /// Pair every element of the pipeline with every element of `other`: the
+    /// Cartesian product in outer-then-inner order (Python
+    /// `itertools.product`; named `cartesian` because `product` is the
+    /// numeric product terminal).
+    public cartesian[U: Any, R2: Iterator[U], S2: Iterable[U, R2]](
+        self,
+        other: S2,
+    ): LazyView[Pair[T, U], CartesianIterator[T, U, R, R2]] = {
+        let base = self.make;
+        let src = other;
+        return LazyView[Pair[T, U], CartesianIterator[T, U, R, R2]](
+            () => CartesianIterator[T, U, R, R2](
+                base(),
+                () => src.iterator(),
+                Option[R2].None(),
+                Option[T].None(),
             ),
         );
     };
@@ -841,6 +1242,41 @@ given[T: Ord, R: Iterator[T]] LazyView[T, R] {
                 return Option[T].Some(result);
             },
         };
+    };
+
+    /// The `n` largest elements, largest first (Python `heapq.nlargest`).
+    /// Panics when `n` is negative; the pipeline is buffered and sorted, so
+    /// this pays O(m log m) rather than a top-k heap's O(m log n).
+    public largest(self, n: Int): List[T] = {
+        if n < 0 then {
+            panic("LazyView largest negative n");
+        };
+        let xs = self.to_list();
+        xs.sort_with((a: T, b: T) => b.compare(a));
+        let out = List[T].new();
+        let mutable i = 0;
+        while i < n and i < xs.count() then {
+            out.push(xs[i]);
+            i += 1;
+        };
+        return out;
+    };
+
+    /// The `n` smallest elements, smallest first (Python `heapq.nsmallest`).
+    /// Panics when `n` is negative; same buffering cost as `largest`.
+    public smallest(self, n: Int): List[T] = {
+        if n < 0 then {
+            panic("LazyView smallest negative n");
+        };
+        let xs = self.to_list();
+        xs.sort_with((a: T, b: T) => a.compare(b));
+        let out = List[T].new();
+        let mutable i = 0;
+        while i < n and i < xs.count() then {
+            out.push(xs[i]);
+            i += 1;
+        };
+        return out;
     };
 };
 

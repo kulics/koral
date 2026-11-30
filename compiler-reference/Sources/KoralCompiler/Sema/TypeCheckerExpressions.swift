@@ -3169,8 +3169,15 @@ extension TypeChecker {
         to: expectedType, span: right.span)
       return (typedLeft, typedRight)
     }
-    let typedLeft = autoDereferenceValueContext(try inferTypedExpression(left))
-    let typedRight = autoDereferenceValueContext(try inferTypedExpression(right))
+    // The annotating context aims both operands: `let x: Float64 = self.next()
+    // * total` must bind the generic call's return through the arithmetic, the
+    // same way the literal joins above do. The expected type is an aim for
+    // literal/generic binding, never a coercion demand -- real mismatches
+    // surface at the operation or the binding.
+    let typedLeft = autoDereferenceValueContext(
+      try inferTypedExpression(left, expectedType: expectedType))
+    let typedRight = autoDereferenceValueContext(
+      try inferTypedExpression(right, expectedType: expectedType))
     return (typedLeft, typedRight)
   }
 

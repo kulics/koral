@@ -1,0 +1,92 @@
+// EXPECT: pipe_ok
+// EXPECT: multi_ok
+// 批 6b io：make_pipe（进程内字节管道：写入即入队、读端阻塞、close 见
+// EOF）与 MultiReader/MultiWriter（顺序拼接 / 顺序扇出，trait object 混装）。
+
+using "std" { ... };
+using "std/io" { ... };
+using "std/async" { ... };
+using "std/time" { ... };
+
+let main(): Void = {
+    // ========================================================================
+    // pipe：按序、可分段读、close 后 EOF、读端先逝写报错
+    // ========================================================================
+    let p = make_pipe();
+    let w = p.first;
+    let r = p.second;
+    let n = w.write(from = "hello".as_bytes()).unwrap();
+    assert(n == 5, "write accepted whole");
+    let buf = make_bytes(3);
+    let m = r.read(into = buf).unwrap();
+    assert(m == 3 and buf[0] == 104, "partial read");
+    let buf2 = make_bytes(8);
+    let m2 = r.read(into = buf2).unwrap();
+    assert(m2 == 2 and buf2[0] == 108 and buf2[1] == 111, "tail bytes");
+    w.close();
+    w.close();
+    assert(r.read(into = buf).unwrap() == 0, "EOF after close");
+
+    let p3 = make_pipe();
+    let w3 = p3.first;
+    let r3 = p3.second;
+    r3.close();
+    when w3.write(from = "x".as_bytes()) in {
+        .Ok(_) then assert(false, "dead reader"),
+        .Error(_) then assert(true, "dead reader errors"),
+    };
+
+    // 读端阻塞到写端落字节
+    let p2 = make_pipe();
+    let w2 = p2.first;
+    let r2 = p2.second;
+    let t = run_task(
+        () => {
+            sleep(100ms);
+            let _ = w2.write(from = "xy".as_bytes());
+            w2.close();
+        },
+    );
+    let b = make_bytes(4);
+    let got = r2.read(into = b).unwrap();
+    assert(got == 2 and b[0] == 120, "blocking read receives the write");
+    assert(r2.read(into = b).unwrap() == 0, "EOF after the task closes");
+    let _ = t.wait();
+    println("pipe_ok");
+
+    // ========================================================================
+    // MultiWriter：顺序扇出；空列表丢弃
+    // ========================================================================
+    let a = ByteBuffer.new();
+    let b2 = ByteBuffer.new();
+    let sinks = List[Writer].new();
+    sinks.push(a);
+    sinks.push(b2);
+    let mw = MultiWriter.new(sinks);
+    let wn = mw.write(from = "abc".as_bytes()).unwrap();
+    assert(wn == 3, "fan-out count");
+    assert(a.try_to_string().unwrap() == "abc", "first sink got the bytes");
+    assert(b2.try_to_string().unwrap() == "abc", "second sink got the bytes");
+    let empty = MultiWriter.new(List[Writer].new());
+    assert(empty.write(from = "z".as_bytes()).unwrap() == 1, "empty multi discards");
+
+    // ========================================================================
+    // MultiReader：顺序拼接，全部尽后 EOF
+    // ========================================================================
+    let s1 = ByteBuffer.from_string("ab");
+    let s2 = ByteBuffer.from_string("cd");
+    let sources = List[Reader].new();
+    sources.push(s1);
+    sources.push(s2);
+    let mr = MultiReader.new(sources);
+    let rb = make_bytes(8);
+    let k1 = mr.read(into = rb).unwrap();
+    assert(k1 == 2 and rb[0] == 97 and rb[1] == 98, "first source");
+    let k2 = mr.read(into = rb).unwrap();
+    assert(k2 == 2 and rb[0] == 99 and rb[1] == 100, "second source after EOF");
+    assert(mr.read(into = rb).unwrap() == 0, "all exhausted is EOF");
+
+    let empty_reader = MultiReader.new(List[Reader].new());
+    assert(empty_reader.read(into = rb).unwrap() == 0, "empty multi reads EOF");
+    println("multi_ok");
+};

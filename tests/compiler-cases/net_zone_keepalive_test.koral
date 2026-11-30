@@ -1,0 +1,157 @@
+// EXPECT: ipv6_zone_ok
+// EXPECT: ip_classify_ok
+// EXPECT: keepalive_ok
+// EXPECT: sockopt_escape_ok
+// 批 6b net：IPv6 zone 保真（parse/to_string 往返 + sockaddr scope 映射，
+// Go netip.Addr.Zone）、is_link_local/is_global_unicast（Go netip 语义）、
+// keepalive 四对标量（配置面 get/set 成对）、socket_option/set_socket_option
+// 逃生门（裸旋钮，换位被 OS 拒）。
+
+using "std/net" { ... };
+using "std/text" { Parseable };
+using "std/async" { ... };
+
+let main(): Void = {
+    // ========================================================================
+    // IPv6 zone 保真
+    // ========================================================================
+    let z = Ipv6Addr.parse("fe80::1%lo").unwrap();
+    assert(z.to_string() == "fe80::1%lo", "zone round-trip");
+    assert(z.zone() == Option[String].Some("lo"), "zone getter");
+    let noz = Ipv6Addr.parse("fe80::1").unwrap();
+    assert(noz.zone().is_none(), "no zone");
+    assert(noz.to_string() == "fe80::1", "no zone suffix");
+    assert(not z.equals(noz), "zone participates in Eq");
+    assert(
+        z.equals(Ipv6Addr.parse("fe80::1%lo").unwrap()),
+        "same zone equal",
+    );
+    assert(
+        z.hash() == Ipv6Addr.parse("fe80::1%lo").unwrap().hash(),
+        "same zone same hash",
+    );
+    when Ipv6Addr.parse("fe80::1%") in {
+        .Ok(_) then assert(false, "empty zone rejected"),
+        .Error(_) then assert(true, "empty zone rejected"),
+    };
+
+    // sockaddr scope 映射：平台认得的接口名（lo/lo0/en0 按平台不同）映射成
+    // ifindex、读回仍是同名。
+    let mutable resolved = false;
+    for name in ["lo", "lo0", "en0"] then {
+        let zz = Ipv6Addr.parse("fe80::1%" + name).unwrap();
+        let ss = SocketAddr.new(IpAddr.V6(zz), 8080);
+        let bb = ss.to_sockaddr_bytes();
+        let back2 = bb.borrow_slice((w) => SocketAddr.from_sockaddr_bytes(w)).unwrap();
+        let zb = when back2.ip() in {
+            .V6(a) then a.zone(),
+            .V4(_) then Option[String].None(),
+        };
+        if zb == Option[String].Some(name) then {
+            resolved = true;
+        };
+    };
+    assert(resolved, "some platform interface name round-trips");
+    let sa = SocketAddr.new(IpAddr.V6(noz), 8080);
+    let bytes = sa.to_sockaddr_bytes();
+    let back = bytes.borrow_slice((w) => SocketAddr.from_sockaddr_bytes(w)).unwrap();
+    assert(back.port() == 8080, "port round-trip");
+    let zone_back = when back.ip() in {
+        .V6(a) then a.zone(),
+        .V4(_) then Option[String].None(),
+    };
+    assert(zone_back.is_none(), "zone-less round-trip stays zone-less");
+    println("ipv6_zone_ok");
+
+    // ========================================================================
+    // is_link_local / is_global_unicast
+    // ========================================================================
+    let ll4 = Ipv4Addr.parse("169.254.3.4").unwrap();
+    assert(ll4.is_link_local(), "v4 link-local");
+    assert(not ll4.is_global_unicast(), "v4 link-local not global");
+    let priv4 = Ipv4Addr.parse("192.168.1.1").unwrap();
+    assert(not priv4.is_link_local(), "private not link-local");
+    assert(priv4.is_global_unicast(), "private counts as global (Go)");
+    assert(
+        not Ipv4Addr.parse("0.0.0.0").unwrap().is_global_unicast(),
+        "unspecified not global",
+    );
+    assert(
+        not Ipv4Addr.parse("224.0.0.1").unwrap().is_global_unicast(),
+        "multicast not global",
+    );
+    assert(
+        Ipv4Addr.parse("8.8.8.8").unwrap().is_global_unicast(),
+        "public is global",
+    );
+
+    let ll6 = Ipv6Addr.parse("fe80::1").unwrap();
+    assert(ll6.is_link_local(), "v6 link-local");
+    assert(not ll6.is_global_unicast(), "v6 link-local not global");
+    let ula = Ipv6Addr.parse("fc00::1").unwrap();
+    assert(ula.is_global_unicast(), "unique-local counts as global (Go)");
+    assert(
+        not Ipv6Addr.parse("::1").unwrap().is_global_unicast(),
+        "loopback not global",
+    );
+
+    let ip_ll = IpAddr.V6(ll6);
+    assert(ip_ll.is_link_local(), "IpAddr delegates link-local");
+    assert(not ip_ll.is_global_unicast(), "IpAddr delegates global");
+    println("ip_classify_ok");
+
+    // ========================================================================
+    // keepalive 四对（配置面 get/set 成对）
+    // ========================================================================
+    let listener = TcpListener.bind("127.0.0.1:0").expect("bind");
+    let server_addr = listener.local_addr().expect("addr");
+    let st = run_task(
+        () => {
+            let _ = listener.accept();
+        },
+    );
+    let client = TcpSocket.try_connect(server_addr.to_string(), timeout = 5s)
+        .expect("connect")
+        .expect("in time");
+    assert(not client.keepalive().unwrap(), "keepalive starts off");
+    client.set_keepalive(true).unwrap();
+    assert(client.keepalive().unwrap(), "keepalive switch on");
+    client.set_keepalive(false).unwrap();
+    assert(not client.keepalive().unwrap(), "keepalive switch off");
+    client.set_keepalive_idle(Duration.parse("30s").unwrap()).unwrap();
+    assert(
+        client.keepalive_idle().unwrap() == Duration.parse("30s").unwrap(),
+        "idle round-trip",
+    );
+    client.set_keepalive_interval(Duration.parse("7s").unwrap()).unwrap();
+    assert(
+        client.keepalive_interval().unwrap() == Duration.parse("7s").unwrap(),
+        "interval round-trip",
+    );
+    client.set_keepalive_count(9).unwrap();
+    assert(client.keepalive_count().unwrap() == 9, "count round-trip");
+    let _ = st.wait();
+    println("keepalive_ok");
+
+    // ========================================================================
+    // socket_option 逃生门：TCP_NODELAY（level 6 / option 1，跨平台同号）
+    // ========================================================================
+    let cur = client.socket_option(6, 1).unwrap();
+    assert(cur.count() == 4, "sockopt returns the raw option bytes");
+    // 逃生门如实暴露平台字节（macOS 对 TCP_NODELAY 读回的是内部位值），
+    // 钉的是「关=零、开=非零」而不是具体编码。
+    let off = make_bytes(4);
+    client.set_socket_option(6, 1, value = off).unwrap();
+    assert(client.socket_option(6, 1).unwrap()[0] == 0, "nodelay cleared");
+    let on = make_bytes(4);
+    on[0] = 1;
+    client.set_socket_option(6, 1, value = on).unwrap();
+    assert(client.socket_option(6, 1).unwrap()[0] != 0, "nodelay set");
+
+    // 换位被 OS 拒（非静默错，故无需介词标签）
+    when client.socket_option(1, 6) in {
+        .Ok(_) then assert(false, "swapped pair rejected"),
+        .Error(_) then assert(true, "swapped pair rejected"),
+    };
+    println("sockopt_escape_ok");
+};

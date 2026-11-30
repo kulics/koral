@@ -104,6 +104,13 @@ given Thread {
     /// of leaking the OS thread resources. Returns Error("thread already
     /// detached") only while the handle is detached.
     public wait(self): Result[Void];
+    /// Wait up to `timeout` for the thread to finish. `try_` 语义 = 操作可能
+    /// 不发生：true = 到限前已结束（就地收割，后续 `wait()` 直接 Ok）；
+    /// false = 到限仍在跑（句柄留着，`wait()`/`detach()`/Drop 照常）。
+    /// 零界轮询（"结束了吗？"）有意义，按缺省政策保留缺省（`0ms`）。对自身
+    /// 恒 false（自己的退出观测不到）；对已 detach 的线程 panic（句柄已
+    /// 释放，诚实的答只有错）。并发争用他人持有时自旋让步后重试。
+    public try_wait(self, timeout: Duration = 0ms): Bool;
     /// Detach the thread (thread continues running, resources reclaimed by OS on exit).
     /// Idempotent and thread-safe: only a still-live thread is detached, exactly
     /// once; detaching after wait() or detach() is a no-op.

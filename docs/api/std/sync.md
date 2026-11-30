@@ -135,6 +135,12 @@ given AtomicInt {
     public fetch_add(self, delta: Int): Int;
     /// Atomically subtract `delta` and return the previous value.
     public fetch_sub(self, delta: Int): Int;
+    /// Atomically AND with `value` and return the previous value.
+    public fetch_and(self, value: Int): Int;
+    /// Atomically OR with `value` and return the previous value.
+    public fetch_or(self, value: Int): Int;
+    /// Atomically XOR with `value` and return the previous value.
+    public fetch_xor(self, value: Int): Int;
 };
 
 /// Implements `ToString`, rendering the current value in decimal.
@@ -159,6 +165,12 @@ given AtomicUInt {
     public fetch_add(self, delta: UInt): UInt;
     /// Atomically subtract `delta` and return the previous value.
     public fetch_sub(self, delta: UInt): UInt;
+    /// Atomically AND with `value` and return the previous value.
+    public fetch_and(self, value: UInt): UInt;
+    /// Atomically OR with `value` and return the previous value.
+    public fetch_or(self, value: UInt): UInt;
+    /// Atomically XOR with `value` and return the previous value.
+    public fetch_xor(self, value: UInt): UInt;
 };
 
 /// Implements `ToString`, rendering the current value in decimal.

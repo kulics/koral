@@ -141,6 +141,14 @@ given[T: Ord] PriorityQueue[T] {
     public pop(self): Option[T];
     /// Return the top value (per `order`) without removing it, or `None` if empty.
     public peek(self): Option[T];
+    /// Push `value`, then return what pops first: when the old top strictly
+    /// outranks the value the two swap and the old top comes out; otherwise
+    /// the value itself comes straight back and the heap is untouched
+    /// (Python `heapq.heappushpop`). An empty queue returns the value.
+    public push_pop(self, value: T): T;
+    /// Replace the top with `value` and return the old top: one sift, no
+    /// size change (Python `heapq.heapreplace`). Panics when empty.
+    public replace(self, value: T): T;
 };
 
 /// Iterable conformance: visit values in internal heap order.

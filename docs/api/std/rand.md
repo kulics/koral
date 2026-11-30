@@ -60,6 +60,20 @@ given RandomSource {
     /// `stdev` (defaults: the standard normal). Panics on a negative `stdev`.
     /// Box-Muller polar method over the 53-bit uniform draw (`Float64.random`).
     public next_normal(self, mean: Float64 = 0.0, stdev: Float64 = 1.0): Float64;
+    /// Draw a Float64 from the exponential distribution with the given
+    /// `rate` (1/mean; default: the standard exponential). Panics on a
+    /// non-positive `rate`. Inverse-transform over the uniform draw.
+    public next_exponential(self, rate: Float64 = 1.0): Float64;
+    /// Draw `k` distinct elements in random order (reservoir sampling; Python
+    /// `random.sample` shape). Errors when `k` is negative or larger than the
+    /// list; `k == 0` yields the empty list. The list is not modified.
+    public sample[T: Any](self, list: List[T], k: Int): Result[List[T]];
+    /// Draw one element with probability proportional to `weights` (one per
+    /// element). Errors on an empty list, a length mismatch, a negative
+    /// weight, or an all-zero weight list.
+    public choose_weighted[T: Any](self, list: List[T], weights: List[Float64]): Result[T];
+    /// Fill `buf` with random bytes.
+    public fill_bytes(self, buf: []mutable UInt8 =): Void;
 };
 
 /// Randomizable conformance drawing the source's full 64-bit output.

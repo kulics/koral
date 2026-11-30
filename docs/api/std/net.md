@@ -120,6 +120,12 @@ given Ipv4Addr {
     public is_broadcast(self): Bool;
     /// Check if this is a multicast address (224.0.0.0/4).
     public is_multicast(self): Bool;
+    /// Check if this is a link-local unicast address (169.254.0.0/16).
+    public is_link_local(self): Bool;
+    /// Check if this is a global unicast address: not unspecified, loopback,
+    /// multicast, broadcast, or link-local (Go `netip.Addr.IsGlobalUnicast`
+    /// semantics -- private addresses count as global).
+    public is_global_unicast(self): Bool;
     /// Check if this is a private address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).
     public is_private(self): Bool;
 };
@@ -161,6 +167,18 @@ given Ipv6Addr {
     public unspecified(): Ipv6Addr;
     /// Return the eight 16-bit segments as a list.
     public segments(self): [8]UInt16;
+    /// Return the zone (scope) suffix, as in `fe80::1%en0`, or `None`
+    /// (Go `netip.Addr.Zone` 同位).
+    public zone(self): Option[String];
+    /// Return a copy carrying `zone` as the zone suffix (Go
+    /// `netip.Addr.WithZone`).
+    public with_zone(self, zone: Option[String]): Ipv6Addr;
+    /// Check if this is a link-local unicast address (fe80::/10).
+    public is_link_local(self): Bool;
+    /// Check if this is a global unicast address: not unspecified, loopback,
+    /// multicast, or link-local (Go `netip.Addr.IsGlobalUnicast` semantics --
+    /// unique-local addresses count as global).
+    public is_global_unicast(self): Bool;
     /// Check if this is the loopback address (::1).
     public is_loopback(self): Bool;
     /// Check if this is the unspecified address (::).
@@ -171,13 +189,14 @@ given Ipv6Addr {
 
 /// Equality conformance: two addresses are equal when their eight segments match.
 given Ipv6Addr: Eq {
-    /// Return true when the two addresses have the same eight segments.
+    /// Return true when the two addresses have the same eight segments and
+    /// the same zone.
     public equals(self, other: Ipv6Addr): Bool;
 };
 
 /// Hash conformance: combines the eight segments.
 given Ipv6Addr: Hash {
-    /// Hash the eight segments in order.
+    /// Hash the eight segments in order, then the zone.
     public hash(self): UInt;
 };
 
@@ -189,7 +208,8 @@ given Ipv6Addr: ToString {
     public to_string(self): String;
 };
 
-/// Parsing conformance: reads standard IPv6 text, accepting :: compression and ignoring any %zone suffix.
+/// Parsing conformance: reads standard IPv6 text, accepting :: compression and
+/// carrying any %zone suffix (Go `netip.ParseAddr` shape).
 given Ipv6Addr: Parseable {
     /// Parse an IPv6 address from a standard string representation.
     /// Supports :: zero compression. Each group is 1-4 hex digits.
@@ -205,6 +225,10 @@ given IpAddr {
     public is_unspecified(self): Bool;
     /// Check if this is a multicast address (delegates to inner type).
     public is_multicast(self): Bool;
+    /// Check if this is a link-local unicast address (delegates to inner type).
+    public is_link_local(self): Bool;
+    /// Check if this is a global unicast address (delegates to inner type).
+    public is_global_unicast(self): Bool;
     /// Check if this is an IPv4 address.
     public is_ipv4(self): Bool;
     /// Check if this is an IPv6 address.
@@ -312,7 +336,7 @@ given SocketAddr {
     ///   [2..3]  = sin6_port (network byte order = big-endian)
     ///   [4..7]  = sin6_flowinfo (zeros)
     ///   [8..23] = sin6_addr (16 bytes, network byte order)
-    ///   [24..27] = sin6_scope_id (zeros)
+    ///   [24..27] = sin6_scope_id (zone mapped to an interface index)
     public to_sockaddr_bytes(self): List[UInt8];
     /// Convert a sockaddr byte array (from accept/recvfrom/getsockname/getpeername)
     /// back to a SocketAddr. Examines the family field to determine IPv4 or IPv6
@@ -392,6 +416,33 @@ given TcpSocket {
     /// 已关闭，「未发生」不是错误）；确定性失败（地址非法、被拒、权限、负
     /// timeout）返回 Error。`timeout` 必填：零界的即时拨号对 TCP 没有可读语义。
     public try_connect[T: ToSocketAddr](addr: T, timeout: Duration =): Result[Option[TcpSocket]];
+    /// The TCP keepalive switch (SO_KEEPALIVE).
+    public keepalive(self): Result[Bool];
+    /// Set the TCP keepalive switch (SO_KEEPALIVE).
+    public set_keepalive(self, on: Bool): Result[Void];
+    /// The idle time before the first keepalive probe (TCP_KEEPIDLE /
+    /// TCP_KEEPALIVE). Unsupported on Windows.
+    public keepalive_idle(self): Result[Duration];
+    /// Set the idle time before the first keepalive probe. Unsupported on
+    /// Windows (the typed face covers the switch only there).
+    public set_keepalive_idle(self, idle: Duration): Result[Void];
+    /// The interval between keepalive probes (TCP_KEEPINTVL). Unsupported on
+    /// Windows.
+    public keepalive_interval(self): Result[Duration];
+    /// Set the interval between keepalive probes. Unsupported on Windows.
+    public set_keepalive_interval(self, interval: Duration): Result[Void];
+    /// The unanswered-probe count before the connection is declared dead
+    /// (TCP_KEEPCNT). Unsupported on Windows.
+    public keepalive_count(self): Result[Int];
+    /// Set the unanswered-probe count before the connection is declared
+    /// dead. Unsupported on Windows.
+    public set_keepalive_count(self, count: Int): Result[Void];
+    /// Read a raw socket option (getsockopt 逃生门). `level` and `option` are
+    /// platform constants; the swapped order is rejected by the OS rather
+    /// than silently accepted, so no preposition label guards the pair.
+    public socket_option(self, level: Int, option: Int): Result[List[UInt8]];
+    /// Write a raw socket option (setsockopt 逃生门).
+    public set_socket_option(self, level: Int, option: Int, value: []UInt8 =): Result[Void];
     /// Get the local address of this socket.
     public local_addr(self): Result[SocketAddr];
     /// Get the peer address of this socket.

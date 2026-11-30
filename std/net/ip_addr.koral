@@ -61,6 +61,17 @@ given Ipv4Addr {
     public is_multicast(self): Bool =
         self._octets[0] >= UInt8(224) and self._octets[0] <= UInt8(239);
 
+    /// Check if this is a link-local unicast address (169.254.0.0/16).
+    public is_link_local(self): Bool =
+        self._octets[0] == UInt8(169) and self._octets[1] == UInt8(254);
+
+    /// Check if this is a global unicast address: not unspecified, loopback,
+    /// multicast, broadcast, or link-local (Go `netip.Addr.IsGlobalUnicast`
+    /// semantics -- private addresses count as global).
+    public is_global_unicast(self): Bool =
+        not self.is_unspecified() and not self.is_loopback() and not self.is_multicast()
+            and not self.is_broadcast() and not self.is_link_local();
+
     /// Check if this is a private address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).
     public is_private(self): Bool = {
         // 10.0.0.0/8
@@ -203,7 +214,7 @@ given Ipv4Addr: Parseable {
 /// IPv6 address type, stored as eight 16-bit segments.
 /// An IPv6 address as eight segments. 表示用定长数组（`[8]UInt16`）；
 /// 构造双入口——标量 `new(...)` 与数组 `from_segments`。
-public type sendable Ipv6Addr(private _segments: [8]UInt16);
+public type sendable Ipv6Addr(private _segments: [8]UInt16, private _zone: Option[String]);
 
 // ============================================================================
 // Ipv6Addr Methods
@@ -222,19 +233,40 @@ given Ipv6Addr {
         g: UInt16,
         h: UInt16,
     ): Ipv6Addr =
-        Ipv6Addr([a, b, c, d, e, f, g, h]);
+        Ipv6Addr([a, b, c, d, e, f, g, h], Option[String].None());
 
     /// Create an IPv6 address from a segment array.
-    public from_segments(segments: [8]UInt16): Ipv6Addr = Ipv6Addr(segments);
+    public from_segments(segments: [8]UInt16): Ipv6Addr =
+        Ipv6Addr(segments, Option[String].None());
 
     /// Return the loopback address ::1.
-    public localhost(): Ipv6Addr = Ipv6Addr([0, 0, 0, 0, 0, 0, 0, 1]);
+    public localhost(): Ipv6Addr = Ipv6Addr([0, 0, 0, 0, 0, 0, 0, 1], Option[String].None());
 
     /// Return the unspecified address ::.
-    public unspecified(): Ipv6Addr = Ipv6Addr([0, 0, 0, 0, 0, 0, 0, 0]);
+    public unspecified(): Ipv6Addr = Ipv6Addr([0, 0, 0, 0, 0, 0, 0, 0], Option[String].None());
 
     /// Return the eight 16-bit segments as a list.
     public segments(self): [8]UInt16 = self._segments;
+
+    /// Return the zone (scope) suffix, as in `fe80::1%en0`, or `None`
+    /// (Go `netip.Addr.Zone` 同位).
+    public zone(self): Option[String] = self._zone;
+
+    /// Return a copy carrying `zone` as the zone suffix (Go
+    /// `netip.Addr.WithZone`).
+    public with_zone(self, zone: Option[String]): Ipv6Addr =
+        Ipv6Addr(self._segments, zone);
+
+    /// Check if this is a link-local unicast address (fe80::/10).
+    public is_link_local(self): Bool =
+        (self._segments[0] & UInt16(65472)) == UInt16(65152);
+
+    /// Check if this is a global unicast address: not unspecified, loopback,
+    /// multicast, or link-local (Go `netip.Addr.IsGlobalUnicast` semantics --
+    /// unique-local addresses count as global).
+    public is_global_unicast(self): Bool =
+        not self.is_unspecified() and not self.is_loopback() and not self.is_multicast()
+            and not self.is_link_local();
 
     /// Check if this is the loopback address (::1).
     public is_loopback(self): Bool =
@@ -342,23 +374,32 @@ given Ipv6Addr {
 /// Equality conformance: two addresses are equal when their eight segments match.
 given Ipv6Addr: Eq {
 
-    /// Return true when the two addresses have the same eight segments.
+    /// Return true when the two addresses have the same eight segments and
+    /// the same zone.
     public equals(self, other: Ipv6Addr): Bool =
-        self._segments[0] == other._segments[0] and self._segments[1] == other._segments[1] and self._segments[2] == other._segments[2] and self._segments[3] == other._segments[3] and self._segments[4] == other._segments[4] and self._segments[5] == other._segments[5] and self._segments[6] == other._segments[6] and self._segments[7] == other._segments[7];
+        self._segments[0] == other._segments[0] and self._segments[1] == other._segments[1] and self._segments[2] == other._segments[2] and self._segments[3] == other._segments[3] and self._segments[4] == other._segments[4] and self._segments[5] == other._segments[5] and self._segments[6] == other._segments[6] and self._segments[7] == other._segments[7]
+            and self._zone == other._zone;
 };
 
 /// Hash conformance: combines the eight segments.
 given Ipv6Addr: Hash {
 
-    /// Hash the eight segments in order.
-    public hash(self): UInt = self._segments[0].hash()
-        .combine_hash(self._segments[1].hash())
-        .combine_hash(self._segments[2].hash())
-        .combine_hash(self._segments[3].hash())
-        .combine_hash(self._segments[4].hash())
-        .combine_hash(self._segments[5].hash())
-        .combine_hash(self._segments[6].hash())
-        .combine_hash(self._segments[7].hash());
+    /// Hash the eight segments in order, then the zone.
+    public hash(self): UInt = {
+        let zone_text = when self._zone in {
+            .Some(z) then z,
+            .None() then "",
+        };
+        return self._segments[0].hash()
+            .combine_hash(self._segments[1].hash())
+            .combine_hash(self._segments[2].hash())
+            .combine_hash(self._segments[3].hash())
+            .combine_hash(self._segments[4].hash())
+            .combine_hash(self._segments[5].hash())
+            .combine_hash(self._segments[6].hash())
+            .combine_hash(self._segments[7].hash())
+            .combine_hash(zone_text.hash());
+    };
 };
 
 /// String conformance: renders the RFC 5952 canonical form.
@@ -416,11 +457,19 @@ given Ipv6Addr: ToString {
             i += 1;
         };
 
+        when self._zone in {
+            .Some(z) then {
+                s.push_byte('%');
+                s.push_string(z);
+            },
+            .None() then {},
+        };
         return s.to_string();
     };
 };
 
-/// Parsing conformance: reads standard IPv6 text, accepting :: compression and ignoring any %zone suffix.
+/// Parsing conformance: reads standard IPv6 text, accepting :: compression and
+/// carrying any %zone suffix (Go `netip.ParseAddr` shape).
 given Ipv6Addr: Parseable {
 
     /// Parse an IPv6 address from a standard string representation.
@@ -444,6 +493,17 @@ given Ipv6Addr: Parseable {
 
         if effective_len == 0 then {
             return Result[Ipv6Addr].Error("invalid IPv6 address");
+        };
+
+        // The %zone suffix is carried, not dropped (fe80::1%en0).
+        let zone = if zi < len then {
+            let z = s.substring((zi + 1)...);
+            if z.is_empty() then {
+                return Result[Ipv6Addr].Error("invalid IPv6 address");
+            };
+            Option[String].Some(z)
+        } else {
+            Option[String].None()
         };
 
         // RFC 4291 §2.2 / RFC 5952 §5: the final 32 bits may be written as an
@@ -498,7 +558,11 @@ given Ipv6Addr: Parseable {
                     rewritten.push_byte(':');
                     rewritten.push_string(Ipv6Addr.hex_string(g2));
                     // The rewritten text has no dots, so the recursion bottoms
-                    // out in the plain IPv6 path below.
+                    // out in the plain IPv6 path below; the %zone suffix rides
+                    // along so the recursion's own capture keeps it.
+                    if zi < len then {
+                        rewritten.push_string(s.substring(zi...));
+                    };
                     return Ipv6Addr.parse(rewritten.to_string());
                 };
             },
@@ -614,7 +678,7 @@ given Ipv6Addr: Parseable {
                 segments[5],
                 segments[6],
                 segments[7],
-            ]),
+            ], zone),
         );
     };
 };
@@ -651,6 +715,18 @@ given IpAddr {
     public is_multicast(self): Bool = when self in {
         .V4(addr) then addr.is_multicast(),
         .V6(addr) then addr.is_multicast(),
+    };
+
+    /// Check if this is a link-local unicast address (delegates to inner type).
+    public is_link_local(self): Bool = when self in {
+        .V4(addr) then addr.is_link_local(),
+        .V6(addr) then addr.is_link_local(),
+    };
+
+    /// Check if this is a global unicast address (delegates to inner type).
+    public is_global_unicast(self): Bool = when self in {
+        .V4(addr) then addr.is_global_unicast(),
+        .V6(addr) then addr.is_global_unicast(),
     };
 
     /// Check if this is an IPv4 address.

@@ -767,6 +767,7 @@ int __koral_nanosleep(struct KoralTimespec *req, struct KoralTimespec *rem) {
 #include <dirent.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <poll.h>
 #include <sys/un.h>
 
@@ -1581,6 +1582,14 @@ void __koral_timezone_offset_at(const char* name, int64_t unix_secs, int32_t* ou
 // Math wrapper functions (Float64 / double)
 // ============================================================================
 double __koral_f64_sqrt(double x) { return sqrt(x); }
+double __koral_f64_frexp(double x, int32_t* out_exp) {
+    int e = 0;
+    double m = frexp(x, &e);
+    *out_exp = (int32_t)e;
+    return m;
+}
+double __koral_f64_ldexp(double x, int32_t exp) { return ldexp(x, (int)exp); }
+double __koral_f64_nextafter(double from, double to) { return nextafter(from, to); }
 double __koral_f64_cbrt(double x) { return cbrt(x); }
 double __koral_f64_pow(double x, double y) { return pow(x, y); }
 double __koral_f64_hypot(double x, double y) { return hypot(x, y); }
@@ -1647,6 +1656,14 @@ float __koral_f32_atanh(float x) { return atanhf(x); }
 float __koral_f32_floor(float x) { return floorf(x); }
 float __koral_f32_ceil(float x) { return ceilf(x); }
 float __koral_f32_round(float x) { return roundf(x); }
+float __koral_f32_frexp(float x, int32_t* out_exp) {
+    int e = 0;
+    float m = frexpf(x, &e);
+    *out_exp = (int32_t)e;
+    return m;
+}
+float __koral_f32_ldexp(float x, int32_t exp) { return ldexpf(x, (int)exp); }
+float __koral_f32_nextafter(float from, float to) { return nextafterf(from, to); }
 float __koral_f32_trunc(float x) { return truncf(x); }
 float __koral_f32_fabs(float x) { return fabsf(x); }
 float __koral_f32_copysign(float x, float y) { return copysignf(x, y); }
@@ -4501,6 +4518,7 @@ static void __koral_closure_invoke(struct __koral_Closure* c) {
 
 typedef struct {
     struct __koral_Closure closure;
+    void* done;  // POSIX completion cell (KoralThreadHandle*); NULL on Windows
 } KoralThreadArgs;
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -4519,6 +4537,7 @@ int32_t __koral_spawn_thread(uint8_t** out_handle, uint64_t* out_tid,
     KoralThreadArgs* args = (KoralThreadArgs*)malloc(sizeof(KoralThreadArgs));
     if (!args) return -1;
     args->closure = closure;
+    args->done = NULL;
     __koral_closure_retain(args->closure);
     __koral_stack_guard_install();
 
@@ -4563,6 +4582,38 @@ int32_t __koral_thread_join(uint8_t* handle) {
     return 0;
 }
 
+// Bounded wait for thread exit without joining: 1 = finished within the
+// budget (a later join collects immediately), 0 = still running. The handle
+// stays open either way (join/detach/Drop own it).
+int32_t __koral_thread_try_wait_ms(uint8_t* handle, int64_t ms) {
+    DWORD m = (ms <= 0) ? 0 : (ms > 0x7FFFFFFF ? 0x7FFFFFFFUL : (DWORD)ms);
+    DWORD result = WaitForSingleObject((HANDLE)handle, m);
+    return result == WAIT_OBJECT_0 ? 1 : 0;
+}
+
+// IPv6 zone mapping: numeric zones ARE the interface index; name resolution
+// is POSIX-only (Windows names would need iphlpapi, which the generated link
+// line does not pull), so unresolvable names give 0 and the caller reports
+// the scope failure rather than silently dropping it.
+uint32_t __koral_if_nametoindex(const uint8_t* name) {
+    const char* p = (const char*)name;
+    uint32_t v = 0;
+    if (!*p) return 0;
+    while (*p) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10 + (uint32_t)(*p - '0');
+        p++;
+    }
+    return v;
+}
+
+int32_t __koral_if_indextoname(uint32_t index, uint8_t* buf, uint64_t size) {
+    (void)index;
+    (void)buf;
+    (void)size;
+    return 0;
+}
+
 void __koral_thread_detach(uint8_t* handle) {
     CloseHandle((HANDLE)handle);
 }
@@ -4583,12 +4634,44 @@ uint32_t __koral_hardware_concurrency(void) {
 
 #else
 
+// --- POSIX thread completion cell ---
+// The handle wraps the pthread_t with a completion flag (mutex + cond) so
+// `try_wait` can ask "finished yet?" with a bounded wait -- pthread has no
+// timed join. Two refs own the cell: the thread (releases at exit) and the
+// Thread value (releases at join success / detach). Free at zero.
+typedef struct {
+    pthread_t tid;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int finished;
+    int refs;
+} KoralThreadHandle;
+
+static void __koral_thread_handle_release(KoralThreadHandle* h) {
+    pthread_mutex_lock(&h->mu);
+    int dead = (--h->refs == 0);
+    pthread_mutex_unlock(&h->mu);
+    if (dead) {
+        pthread_mutex_destroy(&h->mu);
+        pthread_cond_destroy(&h->cv);
+        free(h);
+    }
+}
+
 // --- POSIX thread trampoline ---
 static void* __koral_thread_trampoline_posix(void* arg) {
     KoralThreadArgs* args = (KoralThreadArgs*)arg;
     __koral_install_thread_altstack();
     __koral_closure_invoke(&args->closure);
     __koral_closure_release(args->closure);
+    if (args->done) {
+        KoralThreadHandle* h = (KoralThreadHandle*)args->done;
+        pthread_mutex_lock(&h->mu);
+        h->finished = 1;
+        pthread_cond_broadcast(&h->cv);
+        pthread_mutex_unlock(&h->mu);
+        __koral_thread_handle_release(h);
+    }
     free(args);
     __koral_release_thread_altstack();
     return NULL;
@@ -4613,6 +4696,16 @@ int32_t __koral_spawn_thread(uint8_t** out_handle, uint64_t* out_tid,
     KoralThreadArgs* args = (KoralThreadArgs*)malloc(sizeof(KoralThreadArgs));
     if (!args) return -1;
     args->closure = closure;
+    KoralThreadHandle* h = (KoralThreadHandle*)malloc(sizeof(KoralThreadHandle));
+    if (!h) {
+        free(args);
+        return -1;
+    }
+    h->finished = 0;
+    h->refs = 2;
+    pthread_mutex_init(&h->mu, NULL);
+    pthread_cond_init(&h->cv, NULL);
+    args->done = h;
     __koral_closure_retain(args->closure);
     __koral_stack_guard_install();
 
@@ -4624,36 +4717,93 @@ int32_t __koral_spawn_thread(uint8_t** out_handle, uint64_t* out_tid,
     uint64_t resolved = __koral_round_stack_to_page(__koral_resolve_stack_size(stack_size));
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) {
+        pthread_mutex_destroy(&h->mu);
+        pthread_cond_destroy(&h->cv);
+        free(h);
         __koral_closure_release(args->closure);
         free(args);
         return -1;
     }
     if (pthread_attr_setstacksize(&attr, (size_t)resolved) != 0) {
         pthread_attr_destroy(&attr);
+        pthread_mutex_destroy(&h->mu);
+        pthread_cond_destroy(&h->cv);
+        free(h);
         __koral_closure_release(args->closure);
         free(args);
         return -1;
     }
 
-    pthread_t thread;
-    int err = pthread_create(&thread, &attr, __koral_thread_trampoline_posix, args);
+    int err = pthread_create(&h->tid, &attr, __koral_thread_trampoline_posix, args);
     pthread_attr_destroy(&attr);
     if (err != 0) {
+        pthread_mutex_destroy(&h->mu);
+        pthread_cond_destroy(&h->cv);
+        free(h);
         __koral_closure_release(args->closure);
         free(args);
         return -1;
     }
-    *out_handle = (uint8_t*)thread;
-    *out_tid = (uint64_t)thread;
+    *out_handle = (uint8_t*)h;
+    *out_tid = (uint64_t)h->tid;
     return 0;
 }
 
 int32_t __koral_thread_join(uint8_t* handle) {
-    return pthread_join((pthread_t)handle, NULL) == 0 ? 0 : -1;
+    KoralThreadHandle* h = (KoralThreadHandle*)handle;
+    if (pthread_join(h->tid, NULL) != 0) {
+        return -1;
+    }
+    __koral_thread_handle_release(h);
+    return 0;
 }
 
 void __koral_thread_detach(uint8_t* handle) {
-    pthread_detach((pthread_t)handle);
+    KoralThreadHandle* h = (KoralThreadHandle*)handle;
+    pthread_detach(h->tid);
+    __koral_thread_handle_release(h);
+}
+
+// IPv6 zone mapping: names resolve through the interface table; a name that
+// does not resolve gives 0 and the caller reports the scope failure.
+uint32_t __koral_if_nametoindex(const uint8_t* name) {
+    return (uint32_t)if_nametoindex((const char*)name);
+}
+
+int32_t __koral_if_indextoname(uint32_t index, uint8_t* buf, uint64_t size) {
+    if (size < IF_NAMESIZE) {
+        return 0;
+    }
+    return if_indextoname((unsigned int)index, (char*)buf) != NULL ? 1 : 0;
+}
+
+// Bounded wait for thread exit without joining: 1 = finished within the
+// budget (a later join collects immediately), 0 = still running. The cell
+// stays valid either way (join/detach/Drop own the second ref).
+int32_t __koral_thread_try_wait_ms(uint8_t* handle, int64_t ms) {
+    KoralThreadHandle* h = (KoralThreadHandle*)handle;
+    pthread_mutex_lock(&h->mu);
+    if (ms <= 0) {
+        int done = h->finished;
+        pthread_mutex_unlock(&h->mu);
+        return done ? 1 : 0;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(ms / 1000);
+    ts.tv_nsec += (long)((ms % 1000) * 1000000L);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec = ts.tv_nsec % 1000000000L;
+    }
+    while (!h->finished) {
+        if (pthread_cond_timedwait(&h->cv, &h->mu, &ts) == ETIMEDOUT) {
+            break;
+        }
+    }
+    int done = h->finished;
+    pthread_mutex_unlock(&h->mu);
+    return done ? 1 : 0;
 }
 
 uint64_t __koral_thread_current_id(void) {
@@ -5660,6 +5810,60 @@ int32_t __koral_socket_getsockopt(int64_t fd, int32_t level, int32_t optname,
     return 0;
 }
 
+
+// --- TCP keepalive knobs (typed face) ---
+// The switch is portable; the timing knobs (idle/interval/count) are not
+// drivable through portable winsock calls (they need SIO_KEEPALIVE_VALS with
+// BOTH timings at once and offer no getter), so they report unsupported and
+// the set_socket_option escape hatch covers them.
+int32_t __koral_socket_set_keepalive(int64_t fd, int32_t on) {
+    DWORD v = on ? 1 : 0;
+    return setsockopt((SOCKET)fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&v, sizeof(v)) == SOCKET_ERROR ? -1 : 0;
+}
+
+int32_t __koral_socket_get_keepalive(int64_t fd, int32_t* out_on) {
+    DWORD v = 0;
+    int l = (int)sizeof(v);
+    if (getsockopt((SOCKET)fd, SOL_SOCKET, SO_KEEPALIVE, (char*)&v, &l) == SOCKET_ERROR) return -1;
+    *out_on = v ? 1 : 0;
+    return 0;
+}
+
+int32_t __koral_socket_set_keepalive_idle_ms(int64_t fd, int64_t ms) {
+    (void)fd;
+    (void)ms;
+    return -1;
+}
+
+int32_t __koral_socket_get_keepalive_idle_ms(int64_t fd, int64_t* out_ms) {
+    (void)fd;
+    (void)out_ms;
+    return -1;
+}
+
+int32_t __koral_socket_set_keepalive_interval_ms(int64_t fd, int64_t ms) {
+    (void)fd;
+    (void)ms;
+    return -1;
+}
+
+int32_t __koral_socket_get_keepalive_interval_ms(int64_t fd, int64_t* out_ms) {
+    (void)fd;
+    (void)out_ms;
+    return -1;
+}
+
+int32_t __koral_socket_set_keepalive_count(int64_t fd, int32_t count) {
+    (void)fd;
+    (void)count;
+    return -1;
+}
+
+int32_t __koral_socket_get_keepalive_count(int64_t fd, int32_t* out_count) {
+    (void)fd;
+    (void)out_count;
+    return -1;
+}
 int32_t __koral_socket_getsockname(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_out) {
     int alen = addr_len_out ? (int)*addr_len_out : 0;
     if (getsockname((SOCKET)fd, (struct sockaddr*)addr_out, &alen) == SOCKET_ERROR) {
@@ -6028,6 +6232,65 @@ int32_t __koral_socket_getsockopt(int64_t fd, int32_t level, int32_t optname,
     socklen_t olen = optlen ? (socklen_t)*optlen : 0;
     if (getsockopt((int)fd, level, optname, optval, &olen) != 0) return -1;
     if (optlen) *optlen = (uint32_t)olen;
+    return 0;
+}
+
+// --- TCP keepalive knobs (typed face) ---
+#if defined(__APPLE__)
+#define KORAL_TCP_KEEPIDLE_OPT TCP_KEEPALIVE
+#else
+#define KORAL_TCP_KEEPIDLE_OPT TCP_KEEPIDLE
+#endif
+
+int32_t __koral_socket_set_keepalive(int64_t fd, int32_t on) {
+    int v = (int)on;
+    return setsockopt((int)fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&v, sizeof(v)) == 0 ? 0 : -1;
+}
+
+int32_t __koral_socket_get_keepalive(int64_t fd, int32_t* out_on) {
+    int v = 0;
+    socklen_t l = (socklen_t)sizeof(v);
+    if (getsockopt((int)fd, SOL_SOCKET, SO_KEEPALIVE, (char*)&v, &l) != 0) return -1;
+    *out_on = v ? 1 : 0;
+    return 0;
+}
+
+int32_t __koral_socket_set_keepalive_idle_ms(int64_t fd, int64_t ms) {
+    int v = (int)ms;
+    return setsockopt((int)fd, IPPROTO_TCP, KORAL_TCP_KEEPIDLE_OPT, (const char*)&v, sizeof(v)) == 0 ? 0 : -1;
+}
+
+int32_t __koral_socket_get_keepalive_idle_ms(int64_t fd, int64_t* out_ms) {
+    int v = 0;
+    socklen_t l = (socklen_t)sizeof(v);
+    if (getsockopt((int)fd, IPPROTO_TCP, KORAL_TCP_KEEPIDLE_OPT, (char*)&v, &l) != 0) return -1;
+    *out_ms = (int64_t)v;
+    return 0;
+}
+
+int32_t __koral_socket_set_keepalive_interval_ms(int64_t fd, int64_t ms) {
+    int v = (int)ms;
+    return setsockopt((int)fd, IPPROTO_TCP, TCP_KEEPINTVL, (const char*)&v, sizeof(v)) == 0 ? 0 : -1;
+}
+
+int32_t __koral_socket_get_keepalive_interval_ms(int64_t fd, int64_t* out_ms) {
+    int v = 0;
+    socklen_t l = (socklen_t)sizeof(v);
+    if (getsockopt((int)fd, IPPROTO_TCP, TCP_KEEPINTVL, (char*)&v, &l) != 0) return -1;
+    *out_ms = (int64_t)v;
+    return 0;
+}
+
+int32_t __koral_socket_set_keepalive_count(int64_t fd, int32_t count) {
+    int v = (int)count;
+    return setsockopt((int)fd, IPPROTO_TCP, TCP_KEEPCNT, (const char*)&v, sizeof(v)) == 0 ? 0 : -1;
+}
+
+int32_t __koral_socket_get_keepalive_count(int64_t fd, int32_t* out_count) {
+    int v = 0;
+    socklen_t l = (socklen_t)sizeof(v);
+    if (getsockopt((int)fd, IPPROTO_TCP, TCP_KEEPCNT, (char*)&v, &l) != 0) return -1;
+    *out_count = (int32_t)v;
     return 0;
 }
 

@@ -196,6 +196,18 @@ static inline intptr_t __koral_atomic_fetch_sub_iptr(intptr_t* ptr, intptr_t del
     return __atomic_fetch_sub(ptr, delta, __ATOMIC_SEQ_CST);
 }
 
+static inline intptr_t __koral_atomic_fetch_and_iptr(intptr_t* ptr, intptr_t value) {
+    return __atomic_fetch_and(ptr, value, __ATOMIC_SEQ_CST);
+}
+
+static inline intptr_t __koral_atomic_fetch_or_iptr(intptr_t* ptr, intptr_t value) {
+    return __atomic_fetch_or(ptr, value, __ATOMIC_SEQ_CST);
+}
+
+static inline intptr_t __koral_atomic_fetch_xor_iptr(intptr_t* ptr, intptr_t value) {
+    return __atomic_fetch_xor(ptr, value, __ATOMIC_SEQ_CST);
+}
+
 static inline uintptr_t __koral_atomic_load_uptr(uintptr_t* ptr) {
     return __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
 }
@@ -219,6 +231,18 @@ static inline uintptr_t __koral_atomic_fetch_add_uptr(uintptr_t* ptr, uintptr_t 
 
 static inline uintptr_t __koral_atomic_fetch_sub_uptr(uintptr_t* ptr, uintptr_t delta) {
     return __atomic_fetch_sub(ptr, delta, __ATOMIC_SEQ_CST);
+}
+
+static inline uintptr_t __koral_atomic_fetch_and_uptr(uintptr_t* ptr, uintptr_t value) {
+    return __atomic_fetch_and(ptr, value, __ATOMIC_SEQ_CST);
+}
+
+static inline uintptr_t __koral_atomic_fetch_or_uptr(uintptr_t* ptr, uintptr_t value) {
+    return __atomic_fetch_or(ptr, value, __ATOMIC_SEQ_CST);
+}
+
+static inline uintptr_t __koral_atomic_fetch_xor_uptr(uintptr_t* ptr, uintptr_t value) {
+    return __atomic_fetch_xor(ptr, value, __ATOMIC_SEQ_CST);
 }
 
 // String 字节块的堆载荷布局。与 std/string.koral 的 `type mutable Bytes(data,
