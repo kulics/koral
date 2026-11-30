@@ -262,6 +262,12 @@ given DateTime {
     public time(self): ClockTime;
     /// Returns the day of week (1=Monday .. 7=Sunday, ISO 8601).
     public weekday(self): Int;
+    /// Adds months (negative to subtract), clamping to month end: Jan 31 +
+    /// 1mo lands on Feb 28/29. Time of day and time zone are preserved.
+    public add_months(self, months: Int): DateTime;
+    /// Adds years (negative to subtract), clamping Feb 29 to Feb 28 in
+    /// non-leap years. Time of day and time zone are preserved.
+    public add_years(self, years: Int): DateTime;
 };
 
 /// Unix timestamp extraction, timezone conversion, and wall-clock elapsed time.

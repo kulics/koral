@@ -1,0 +1,57 @@
+// EXPECT: add_months_ok
+// EXPECT: add_years_ok
+// DateTime.add_months/add_years：月末夹紧（1/31 + 1mo → 2/28(29)），
+// 时刻与时区保持（Java plusMonths / .NET AddMonths 同语义）。
+
+using "std/time" { ... };
+
+let main(): Void = {
+    let t = ClockTime.new(hour = 12, minute = 30, second = 0).unwrap();
+
+    // 闰年 1/31 + 1 月 → 2/29
+    let jan31 = DateTime.from_parts(
+        Date.new(year = 2024, month = 1, day = 31).unwrap(),
+        t,
+        TimeZone.utc(),
+    );
+    let feb = jan31.add_months(1);
+    assert(feb.year() == 2024 and feb.month() == 2 and feb.day() == 29, "leap clamp");
+    assert(feb.hour() == 12 and feb.minute() == 30, "time of day preserved");
+
+    // 平年 1/31 + 1 月 → 2/28
+    let jan31b = DateTime.from_parts(
+        Date.new(year = 2023, month = 1, day = 31).unwrap(),
+        t,
+        TimeZone.utc(),
+    );
+    let feb28 = jan31b.add_months(1);
+    assert(feb28.day() == 28, "non-leap clamp");
+
+    // 负向与跨年
+    let mar31 = DateTime.from_parts(
+        Date.new(year = 2024, month = 3, day = 31).unwrap(),
+        t,
+        TimeZone.utc(),
+    );
+    let feb_back = mar31.add_months(0 - 1);
+    assert(feb_back.month() == 2 and feb_back.day() == 29, "back clamp");
+    let dec = mar31.add_months(9);
+    assert(dec.year() == 2024 and dec.month() == 12 and dec.day() == 31, "month wrap");
+    println("add_months_ok");
+
+    // 2/29 + 1 年 → 2/28；时刻保持
+    let leap = DateTime.from_parts(
+        Date.new(year = 2024, month = 2, day = 29).unwrap(),
+        t,
+        TimeZone.utc(),
+    );
+    let nonleap = leap.add_years(1);
+    assert(
+        nonleap.year() == 2025 and nonleap.month() == 2 and nonleap.day() == 28,
+        "feb 29 clamps to 28",
+    );
+    assert(nonleap.hour() == 12, "time preserved across years");
+    let back = leap.add_years(0 - 4);
+    assert(back.year() == 2020 and back.day() == 29, "leap target keeps 29");
+    println("add_years_ok");
+};

@@ -1,0 +1,99 @@
+// EXPECT: parse_bool_ok
+// EXPECT: parse_duration_ok
+// EXPECT: duration_abs_ok
+// Bool/Duration 的 Parseable（孤儿规则：实现跟 trait 住 std/text）与
+// Duration.abs。Duration 解析对拍 to_string 文法：0s/150ms/1.5s/1h2m3s。
+
+using "std" { ... };
+using "std/text" { Parseable };
+
+let main(): Void = {
+    // ========================================================================
+    // Bool.parse：严格 "true"/"false"，去空白，其余报错
+    // ========================================================================
+    assert(Bool.parse("true").unwrap(), "true parses");
+    assert(not Bool.parse("false").unwrap(), "false parses");
+    assert(Bool.parse("  true  ").unwrap(), "surrounding whitespace trimmed");
+    when Bool.parse("TRUE") in {
+        .Ok(_) then assert(false, "uppercase rejected"),
+        .Error(_) then assert(true, "uppercase rejected"),
+    };
+    when Bool.parse("1") in {
+        .Ok(_) then assert(false, "1 rejected"),
+        .Error(_) then assert(true, "1 rejected"),
+    };
+    when Bool.parse("") in {
+        .Ok(_) then assert(false, "empty rejected"),
+        .Error(_) then assert(true, "empty rejected"),
+    };
+    println("parse_bool_ok");
+
+    // ========================================================================
+    // Duration.parse：与 to_string 往返
+    // ========================================================================
+    assert(Duration.parse("0s").unwrap() == Duration.parse("0s").unwrap(), "zero round");
+    let cases = List[String].new();
+    cases.push("0s");
+    cases.push("150ms");
+    cases.push("500us");
+    cases.push("900ns");
+    cases.push("1.5s");
+    cases.push("1h2m3s");
+    cases.push("1h");
+    cases.push("1m");
+    cases.push("45s");
+    cases.push("2m");
+    cases.push("1h1m");
+    cases.push("1h2m3.25s");
+    cases.push("-1.5s");
+    cases.push("-1h2m3s");
+    for c in cases then {
+        let d = when Duration.parse(c) in {
+            .Ok(v) then v,
+            .Error(_) then {
+                assert(false, "parse failed for \(c)");
+                return;
+            },
+        };
+        assert(d.to_string() == c, "round-trip \(c) -> \(d.to_string())");
+    };
+
+    // 宽松输入也收：非规范复合与带号
+    assert(Duration.parse("+150ms").unwrap().to_string() == "150ms", "plus sign");
+    assert(Duration.parse("90s").unwrap().to_string() == "1m30s", "carry into minutes");
+    assert(Duration.parse(" 1h ").unwrap().to_string() == "1h", "trimmed");
+
+    // 坏输入报错
+    let bad = List[String].new();
+    bad.push("");
+    bad.push("-");
+    bad.push("x");
+    bad.push("1");
+    bad.push("1h500ms");
+    bad.push("500ms1h");
+    bad.push("1.5ms");
+    bad.push("1.2345678901s");
+    bad.push("1s.");
+    bad.push("1.5sx");
+    bad.push("99999999999999999999999999h");
+    for c in bad then {
+        when Duration.parse(c) in {
+            .Ok(_) then assert(false, "should reject '\(c)'"),
+            .Error(_) then assert(true, "rejects"),
+        };
+    };
+    println("parse_duration_ok");
+
+    // ========================================================================
+    // Duration.abs
+    // ========================================================================
+    let pos = Duration.parse("1.5s").unwrap();
+    assert(pos.abs().to_string() == "1.5s", "abs of positive");
+    let neg = Duration.parse("-1.5s").unwrap();
+    assert(neg.abs().to_string() == "1.5s", "abs of negative fractional");
+    let neg_whole = Duration.parse("-2s").unwrap();
+    assert(neg_whole.abs().to_string() == "2s", "abs of negative whole");
+    let zero = Duration.parse("0s").unwrap();
+    assert(zero.abs().to_string() == "0s", "abs of zero");
+    println("duration_abs_ok");
+};

@@ -1,0 +1,43 @@
+// EXPECT: replace_template_ok
+// 替换模板组引用扩展：${10} 多位组、$name/${name} 命名组、`$12` 仍= 组 1 +
+// 字面 2（Python re.sub 形，裸数字串恒一位）、$$ 字面、未知组展开为空（Go 形）。
+
+using "std/text" { Regex };
+
+let main(): Void = {
+    // $0..$9 与 $$ 不变
+    let r1 = Regex.compile("(a)(b)").unwrap();
+    assert(r1.replace("ab", with = "$2$1") == "ba", "digit refs");
+    assert(r1.replace("ab", with = "[$0]") == "[ab]", "group 0");
+    assert(r1.replace("ab", with = "$$") == "$", "dollar escape");
+    assert(r1.replace("ab", with = "$9") == "", "unknown digit group empty");
+
+    // 裸数字串恒一位；多位走 ${10}
+    assert(r1.replace("ab", with = "$12") == "a2", "bare digits stay single");
+    assert(r1.replace("ab", with = "${1}2") == "a2", "braced single");
+    assert(r1.replace("ab", with = "${12}") == "", "braced unknown empty");
+
+    let r10 = Regex.compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)").unwrap();
+    assert(
+        r10.replace("abcdefghijk", with = "${10}${11}") == "jk",
+        "two-digit braced groups",
+    );
+
+    // 命名组：裸名与括名
+    let rn = Regex.compile("(?P<word>\\w+)!(?<num>\\d+)").unwrap();
+    assert(rn.replace("hi!42", with = "$num-$word") == "42-hi", "bare name refs");
+    assert(rn.replace("hi!42", with = "${word}${num}") == "hi42", "braced name refs");
+    assert(rn.replace("hi!42", with = "$missing") == "", "unknown name empty");
+    assert(rn.replace("hi!42", with = "x$0y") == "xhi!42y", "name and digit mix");
+
+    // replace_all 共用模板
+    let ra = Regex.compile("(\\w)(\\d)").unwrap();
+    assert(ra.replace_all("a1 b2", with = "$2$1") == "1a 2b", "replace_all template");
+
+    // ${} 与未闭合 ${ 按字面
+    assert(r1.replace("ab", with = "${}") == "${}", "empty braced literal");
+    assert(r1.replace("ab", with = "x${1") == "x${1", "unclosed braced literal");
+    assert(r1.replace("ab", with = "$") == "$", "trailing dollar literal");
+    assert(r1.replace("ab", with = "$-") == "$-", "dollar then non-name literal");
+    println("replace_template_ok");
+};

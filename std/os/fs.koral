@@ -1,5 +1,6 @@
 using "std" { ... };
 using "std/io" { IoError, Reader, Writer };
+using "std/time" { DateTime };
 // ============================================================================
 // std.os - Convenience File System Functions
 // ============================================================================
@@ -43,6 +44,13 @@ let unsafe foreign __koral_open(path: *UInt8, open_mode: Int32, perm: UInt32): I
 
 // File system operations
 let unsafe foreign __koral_chmod(path: *UInt8, mode: UInt32): Int32;
+let unsafe foreign __koral_set_file_times(
+    path: *UInt8,
+    a_secs: Int64,
+    a_nanos: Int64,
+    m_secs: Int64,
+    m_nanos: Int64,
+): Int32;
 let unsafe foreign __koral_link(src: *UInt8, dst: *UInt8): Int32;
 let unsafe foreign __koral_symlink(src: *UInt8, dst: *UInt8): Int32;
 let unsafe foreign __koral_readlink(path: *UInt8, buf: *UInt8, buf_size: UInt): Int32;
@@ -194,12 +202,14 @@ public let append_text_file[T: ToPath](path: T, content: String =): Result[Void]
 // File Operations
 // ============================================================================
 
-/// Copy file (reads source as bytes, writes to destination)
-public let copy_file[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void] = when read_file(
-    src,
-) in {
-    .Ok(bytes) then bytes.borrow_slice((s) => write_file(to, content = s)),
-    .Error(e) then Result[Void].Error(e),
+/// Copy file: content plus the source's permission bits (Rust `fs::copy`
+/// 语义). Timestamps do not travel -- `set_file_times` writes those when
+/// wanted. Symlinks are followed (content copy).
+public let copy_file[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void] = {
+    let info = file_info(src) or return;
+    let bytes = read_file(src) or return;
+    bytes.borrow_slice((s) => write_file(to, content = s)) or return;
+    return set_permissions(to, info.permissions());
 };
 
 /// Walk one directory level and copy everything into `dst`.
@@ -257,6 +267,24 @@ public let rename_path[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void] 
     let to_cs = CString.from_string(to_s) or return;
     return if unsafe { __koral_rename(src_cs.borrow_ptr(), to_cs.borrow_ptr()) } == 0 then Result[Void].Ok({})
     else Result[Void].Error(last_error_message());
+};
+
+/// Move `src` to `to`: rename first (atomic on one device); when the rename
+/// fails (cross-device EXDEV included), fall back to copy + delete (Python
+/// `shutil.move` 同位). Permission bits travel with the content; timestamps
+/// do not. A failed fallback reports the copy/remove error.
+public let move_path[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void] = {
+    if rename_path(src, to = to) is .Ok(_) then {
+        return Result[Void].Ok({});
+    };
+    let s = src.to_path();
+    let info = file_info(s) or return;
+    if info.file_type().is_dir() then {
+        copy_dir(s, to = to) or return;
+        return remove_dir_all(s);
+    };
+    copy_file(s, to = to) or return;
+    return remove_file(s);
 };
 
 // ============================================================================
@@ -429,6 +457,24 @@ public let set_permissions[T: ToPath](path: T, perm: Permission): Result[Void] =
         return Result[Void].Error(last_error_message());
     };
     return Result[Void].Ok({});
+};
+
+/// Set both the access and modification times of `path` (Go `os.Chtimes`
+/// 同位). 两个时间都必填——touch 与备份还原都是成对写入，单设场景罕见，
+/// 不值三态。参数名与 `FileInfo.accessed_time()`/`modified_time()` 一字对齐。
+public let set_file_times[T: ToPath](
+    path: T,
+    accessed_time: DateTime =,
+    modified_time: DateTime =,
+): Result[Void] = {
+    let s = path.to_path().to_string();
+    let cs = CString.from_string(s) or return;
+    let a = accessed_time.to_unix_timestamp();
+    let m = modified_time.to_unix_timestamp();
+    let rc = unsafe {
+        __koral_set_file_times(cs.borrow_ptr(), a.secs, a.nanos, m.secs, m.nanos)
+    };
+    return if rc == 0 then Result[Void].Ok({}) else Result[Void].Error(last_error_message());
 };
 
 /// Create a hard link at `link` pointing to `to`

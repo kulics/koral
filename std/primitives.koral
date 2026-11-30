@@ -292,6 +292,161 @@ given Float32 {
 };
 
 // ============================================================================
+// SECTION 9.5: Hexadecimal Float Representation for Float64 (C99 %a form)
+// ============================================================================
+// 值↔文本表示法（不是数学运算）：与 to_bits/from_bits 同居核心，Float64 专属
+// （Go strconv 'x' 只有 float64 版）。输出形如 `0x1.8p+1`：规范化十六进制
+// 尾数（[1,2) 故首位恒为 1）+ 带符号二进制指数；零为 `0x0p+0`（保号）；特殊
+// 值 `NaN`/`Inf`/`-Inf`（与 to_string 同拼法）。有限值经 from_hex_float
+// 往返恒精确。（浮点解析 FFI `__koral_parse_float64` 已由 to_string.koral
+// 在本模块声明，这里直接使用。）
+
+/// One lowercase hex digit for a nibble value 0..15.
+private let f64_hex_digit(n: UInt64): UInt8 =
+    if n < UInt64(10) then UInt8(48 + n) else UInt8(97 + n - UInt64(10));
+
+/// Is `c` an ASCII hex digit?
+private let f64_is_hex(c: UInt8): Bool =
+    (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
+
+/// Does `t[i..]` case-insensitively equal `lit`?
+private let f64_ieq_rest(t: String, i: Int, lit: String): Bool = {
+    if t.count() - i != lit.count() then {
+        return false;
+    };
+    let mutable k = 0;
+    while k < lit.count() then {
+        let a = t[i + k];
+        let b = lit[k];
+        let a2 = if a >= 'A' and a <= 'Z' then a + 32 else a;
+        let b2 = if b >= 'A' and b <= 'Z' then b + 32 else b;
+        if a2 != b2 then {
+            return false;
+        };
+        k += 1;
+    };
+    return true;
+};
+
+/// Hexadecimal float representation for `Float64`.
+given Float64 {
+
+    /// Return the C99 `%a` form of this value: `0x1.8p+1` (normalized hex
+    /// mantissa, signed binary exponent), `0x0p+0` for either zero (the
+    /// sign is preserved), or `NaN`/`Inf`/`-Inf` like `to_string`. Every
+    /// finite value round-trips through `from_hex_float` exactly.
+    public to_hex_float(self): String = {
+        let bits = self.to_bits();
+        let sign = (bits >> 63) != 0;
+        let biased = Int((bits >> 52) & 2047);
+        let frac = bits & 4503599627370495;
+        if biased == 2047 then {
+            return if frac != 0 then "NaN"
+            else if sign then "-Inf"
+            else "Inf";
+        };
+        let prefix = if sign then "-0x" else "0x";
+        if biased == 0 and frac == 0 then {
+            return prefix + "0p+0";
+        };
+        // Normalize to 1.f * 2^E: for subnormals shift the fraction up until
+        // its implicit bit lands, lowering the exponent per shift.
+        let mutable mant = frac;
+        let mutable e2 = biased - 1023;
+        if biased == 0 then {
+            e2 = -1022;
+            while (mant & (UInt64(1) << 52)) == 0 then {
+                mant = mant << 1;
+                e2 = e2 - 1;
+            };
+        };
+        // 52 fraction bits = exactly 13 hex digits; trim trailing zeros.
+        let mutable digits = StringBuilder.new();
+        let mutable k = 12;
+        while k >= 0 then {
+            let nib = (mant >> UInt64(k * 4)) & UInt64(15);
+            digits.push_byte(f64_hex_digit(nib));
+            k -= 1;
+        };
+        let mutable frac_hex = digits.to_string();
+        while frac_hex.count() > 0 and frac_hex[frac_hex.count() - 1] == '0' then {
+            frac_hex = frac_hex.substring(0..<(frac_hex.count() - 1));
+        };
+        let body = if frac_hex.is_empty() then "1" else "1." + frac_hex;
+        let expo = if e2 < 0 then "-" + (0 - e2).to_string() else "+" + e2.to_string();
+        return prefix + body + "p" + expo;
+    };
+
+    /// Parse the C99 `%a` hex-float form `to_hex_float` emits (and its close
+    /// spellings: `0X`, `p`/`P`, empty integer or fraction parts like
+    /// `0x.8p1`), plus the `NaN`/`Inf`/`-Inf` specials in any case. Decimal
+    /// text belongs to `Float64.parse`. The mantissa is rounded correctly by
+    /// the C runtime; a finite literal that would overflow is an error.
+    public from_hex_float(s: String): Result[Float64] = {
+        let t = s.trim_ascii();
+        let len = t.count();
+        if len == 0 then {
+            return Result[Float64].Error("Float64.from_hex_float: empty input");
+        };
+        let negative = t[0] == '-';
+        let mutable i = if t[0] == '-' or t[0] == '+' then 1 else 0;
+        if f64_ieq_rest(t, i, "inf") or f64_ieq_rest(t, i, "infinity") then {
+            return Result[Float64].Ok(
+                if negative then 0.0 - Float64.inf() else Float64.inf(),
+            );
+        };
+        if f64_ieq_rest(t, i, "nan") then {
+            return Result[Float64].Ok(Float64.nan());
+        };
+        if i + 2 > len or t[i] != '0' or (t[i + 1] != 'x' and t[i + 1] != 'X') then {
+            return Result[Float64].Error("Float64.from_hex_float: expected 0x hex float");
+        };
+        i += 2;
+        let int_start = i;
+        while i < len and f64_is_hex(t[i]) then {
+            i += 1;
+        };
+        let int_digits = i - int_start;
+        let mutable frac_digits = 0;
+        if i < len and t[i] == '.' then {
+            i += 1;
+            let frac_start = i;
+            while i < len and f64_is_hex(t[i]) then {
+                i += 1;
+            };
+            frac_digits = i - frac_start;
+        };
+        if int_digits == 0 and frac_digits == 0 then {
+            return Result[Float64].Error("Float64.from_hex_float: no mantissa digits");
+        };
+        if i >= len or (t[i] != 'p' and t[i] != 'P') then {
+            return Result[Float64].Error("Float64.from_hex_float: expected binary exponent");
+        };
+        i += 1;
+        if i < len and (t[i] == '+' or t[i] == '-') then {
+            i += 1;
+        };
+        let exp_start = i;
+        while i < len and t[i] >= '0' and t[i] <= '9' then {
+            i += 1;
+        };
+        if i == exp_start then {
+            return Result[Float64].Error("Float64.from_hex_float: missing exponent digits");
+        };
+        if i != len then {
+            return Result[Float64].Error("Float64.from_hex_float: trailing characters");
+        };
+        // The scan accepted the whole literal, so `t` is exactly a valid hex
+        // float; strtod supplies correct rounding and keeps the sign of -0.0.
+        let v = unsafe { __koral_parse_float64(t.borrow_ptr(), UInt(t.count())) };
+        if not v.is_finite() then {
+            return Result[Float64].Error("Float64.from_hex_float: overflow");
+        };
+        return Result[Float64].Ok(v);
+    };
+};
+
+// ============================================================================
 // SECTION 10: Integer Bit Manipulation Functions
 // ============================================================================
 

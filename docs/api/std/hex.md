@@ -21,6 +21,13 @@ public let encode_hex(bytes: []UInt8): String;
 /// Fails on an odd number of characters, or on a character that is not a hex
 /// digit; the message says which and where.
 public let decode_hex(s: String): Result[List[UInt8]];
+
+/// Hex dump of `bytes` in the Go `hex.Dump` / `xxd` debugging layout: an
+/// 8-digit lowercase offset starting at `base`, two spaces, 16 bytes as hex
+/// pairs separated by spaces (an extra column gap after the 8th byte), then
+/// `|ascii|` with non-printable bytes as `.`. Every line ends with a newline;
+/// the empty input dumps as the empty string. A negative `base` panics.
+public let dump_hex(bytes: []UInt8, base: Int = 0): String;
 ```
 
 ## Traits

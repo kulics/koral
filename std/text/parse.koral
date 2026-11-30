@@ -615,3 +615,187 @@ given Rune: Parseable {
         return Result[Rune].Ok(runes[0]);
     };
 };
+
+// ---------------------------------------------------------------------------
+// given Bool Parseable
+// ---------------------------------------------------------------------------
+
+/// Parseable conformance: parse a `Bool` from `true` / `false` text.
+given Bool: Parseable {
+
+    /// Parse `s` as a `Bool`, trimming surrounding whitespace. Only the
+    /// exact lower-case spellings `true` and `false` are accepted.
+    public parse(s: String): Result[Self] = {
+        let t = s.trim_ascii();
+        if t == "true" then {
+            return Result[Bool].Ok(true);
+        };
+        if t == "false" then {
+            return Result[Bool].Ok(false);
+        };
+        return Result[Bool].Error("Bool.parse: expected 'true' or 'false'");
+    };
+};
+
+// ---------------------------------------------------------------------------
+// given Duration Parseable
+// ---------------------------------------------------------------------------
+
+/// Read the decimal digit run at byte offset `i`; None when there is no run
+/// or the run overflows Int64. Returns (value, next_offset).
+private let duration_digits(s: String, i: Int): Option[Pair[Int64, Int]] = {
+    let len = s.count();
+    let mutable j = i;
+    let mutable v: Int64 = 0;
+    let mutable any = false;
+    while j < len and s[j] >= '0' and s[j] <= '9' then {
+        any = true;
+        let d = Int64(Int(s[j] - '0'));
+        if v > (Int64.max_value() - d) / 10 then {
+            return Option[Pair[Int64, Int]].None();
+        };
+        v = v * 10 + d;
+        j += 1;
+    };
+    if not any then {
+        return Option[Pair[Int64, Int]].None();
+    };
+    return Option[Pair[Int64, Int]].Some(Pair(v, j));
+};
+
+/// Scale a `k`-digit fraction value (1..9 digits) into nanoseconds.
+private let duration_frac_nanos(value: Int64, digits: Int): Option[Int64] = {
+    if digits < 1 or digits > 9 then {
+        return Option[Int64].None();
+    };
+    let mutable scale: Int64 = 1;
+    let mutable i = digits;
+    while i < 9 then {
+        scale = scale * 10;
+        i += 1;
+    };
+    return Option[Int64].Some(value * scale);
+};
+
+/// Parseable conformance: parse a `Duration` from its compact text form.
+given Duration: Parseable {
+
+    /// Parse the form `Duration.to_string` emits: `0s`, `150ms`, `1.5s`,
+    /// `1h2m3s`, with an optional leading `-`. The grammar mirrors the
+    /// output grammar exactly: either one sub-second integer with
+    /// `ms`/`us`/`ns`, or an `h`/`m`/`s` composite in that order with an
+    /// optional fraction on the seconds part only. Surrounding whitespace
+    /// is trimmed; anything else is an error.
+    public parse(s: String): Result[Self] = {
+        let t = s.trim_ascii();
+        let len = t.count();
+        if len == 0 then {
+            return Result[Duration].Error("Duration.parse: empty input");
+        };
+        let negative = t[0] == '-';
+        let mutable i = if negative or t[0] == '+' then 1 else 0;
+        if i >= len then {
+            return Result[Duration].Error("Duration.parse: missing value");
+        };
+        let mutable secs: Int64 = 0;
+        let mutable nanos: Int64 = 0;
+        let mutable seen_any = false;
+        // 0 = before any h/m, 1 = after h, 2 = after m, 3 = after s.
+        let mutable stage = 0;
+        let mutable more = true;
+        while more then {
+            let digs = duration_digits(t, i);
+            if digs is .None() then {
+                return Result[Duration].Error("Duration.parse: malformed component");
+            };
+            let pair = digs.unwrap();
+            let val = pair.first;
+            let j = pair.second;
+            let two = if j + 2 <= len then t.substring(j..<(j + 2)) else "";
+            if two == "ms" or two == "us" or two == "ns" then {
+                if stage != 0 or j + 2 != len then {
+                    return Result[Duration].Error("Duration.parse: misplaced sub-second unit");
+                };
+                nanos = if two == "ms" then {
+                    val * 1_000_000
+                } else if two == "us" then {
+                    val * 1_000
+                } else {
+                    val
+                };
+                i = j + 2;
+                seen_any = true;
+                more = false;
+            } else if j < len and t[j] == 'h' then {
+                if stage != 0 then {
+                    return Result[Duration].Error("Duration.parse: components out of order");
+                };
+                if val > (Int64.max_value() - secs) / 3600 then {
+                    return Result[Duration].Error("Duration.parse: overflow");
+                };
+                secs = secs + val * 3600;
+                i = j + 1;
+                seen_any = true;
+                stage = 1;
+                more = i < len;
+            } else if j < len and t[j] == 'm' then {
+                if stage > 1 then {
+                    return Result[Duration].Error("Duration.parse: components out of order");
+                };
+                if val > (Int64.max_value() - secs) / 60 then {
+                    return Result[Duration].Error("Duration.parse: overflow");
+                };
+                secs = secs + val * 60;
+                i = j + 1;
+                seen_any = true;
+                stage = 2;
+                more = i < len;
+            } else if j < len and (t[j] == 's' or t[j] == '.') then {
+                if val > Int64.max_value() - secs then {
+                    return Result[Duration].Error("Duration.parse: overflow");
+                };
+                secs = secs + val;
+                seen_any = true;
+                stage = 3;
+                i = j;
+                if i < len and t[i] == '.' then {
+                    i += 1;
+                    let frac_start = i;
+                    let fdigs = duration_digits(t, i);
+                    if fdigs is .None() then {
+                        return Result[Duration].Error("Duration.parse: malformed fraction");
+                    };
+                    let fpair = fdigs.unwrap();
+                    let fn = duration_frac_nanos(fpair.first, fpair.second - frac_start);
+                    if fn is .None() then {
+                        return Result[Duration].Error("Duration.parse: fraction needs 1..9 digits");
+                    };
+                    nanos = fn.unwrap();
+                    i = fpair.second;
+                };
+                if i >= len or t[i] != 's' then {
+                    return Result[Duration].Error("Duration.parse: expected 's'");
+                };
+                i += 1;
+                if i != len then {
+                    return Result[Duration].Error("Duration.parse: trailing input");
+                };
+                more = false;
+            } else {
+                return Result[Duration].Error("Duration.parse: unknown unit");
+            };
+        };
+        if not seen_any then {
+            return Result[Duration].Error("Duration.parse: missing value");
+        };
+        if not negative then {
+            return Result[Duration].Ok(Duration.new(seconds = secs, nanoseconds = nanos).unwrap());
+        };
+        if nanos == 0 then {
+            return Result[Duration].Ok(Duration.new(seconds = 0 - secs, nanoseconds = 0).unwrap());
+        };
+        return Result[Duration].Ok(
+            Duration.new(seconds = 0 - secs - 1, nanoseconds = 1_000_000_000 - nanos).unwrap(),
+        );
+    };
+};

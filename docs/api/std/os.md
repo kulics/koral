@@ -57,6 +57,13 @@ public let walk_dir[T: ToPath](path: T): Result[WalkDirIterator];
 /// Returns the full path of the created temporary directory.
 public let create_temp_dir[T: ToPath](dir: T, prefix: String = ""): Result[Path];
 
+/// Expand `$NAME` / `${NAME}` environment references in `s` (Go
+/// `os.ExpandEnv` / Python `os.path.expandvars` 同位；环境操作住 os 不住
+/// String). `$$` is a literal `$`, and a `$` that does not start a name
+/// stays literal. An undefined variable is an error -- silent empty or
+/// verbatim expansion is a config footgun.
+public let expand_env(s: String): Result[String];
+
 /// Get environment variable by name (renamed from get_env).
 /// 文本严格族：值不是合法 UTF-8 时视同不可用返回 `None`（与缺席混同）；
 /// 要字节保真走 `env_raw`。
@@ -129,7 +136,9 @@ public let write_text_file[T: ToPath](path: T, content: String =): Result[Void];
 /// Writes the string's UTF-8 bytes directly from its buffer by pointer.
 public let append_text_file[T: ToPath](path: T, content: String =): Result[Void];
 
-/// Copy file (reads source as bytes, writes to destination)
+/// Copy file: content plus the source's permission bits (Rust `fs::copy`
+/// 语义). Timestamps do not travel -- `set_file_times` writes those when
+/// wanted. Symlinks are followed (content copy).
 public let copy_file[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void];
 
 /// Recursively copy the directory tree at `src` into `to` (Python
@@ -143,6 +152,12 @@ public let remove_file[T: ToPath](path: T): Result[Void];
 
 /// Rename or move a file/directory
 public let rename_path[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void];
+
+/// Move `src` to `to`: rename first (atomic on one device); when the rename
+/// fails (cross-device EXDEV included), fall back to copy + delete (Python
+/// `shutil.move` 同位). Permission bits travel with the content; timestamps
+/// do not. A failed fallback reports the copy/remove error.
+public let move_path[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void];
 
 /// Check if path exists on disk.
 public let path_exists[T: ToPath](path: T): Bool;
@@ -177,6 +192,11 @@ public let symlink_info[T: ToPath](path: T): Result[FileInfo];
 
 /// Set file permissions
 public let set_permissions[T: ToPath](path: T, perm: Permission): Result[Void];
+
+/// Set both the access and modification times of `path` (Go `os.Chtimes`
+/// 同位). 两个时间都必填——touch 与备份还原都是成对写入，单设场景罕见，
+/// 不值三态。参数名与 `FileInfo.accessed_time()`/`modified_time()` 一字对齐。
+public let set_file_times[T: ToPath](path: T, accessed_time: DateTime =, modified_time: DateTime =): Result[Void];
 
 /// Create a hard link at `link` pointing to `to`
 ///
@@ -345,6 +365,15 @@ given WalkDirIterator: Iterator[DirEntry] {
     public next(self): Option[DirEntry];
 };
 
+/// Tree-walking control beyond the `Iterator` requirement face.
+given WalkDirIterator {
+    /// Skip the remainder of the current directory level. After a just-
+    /// descended directory entry this drops that directory's pending
+    /// contents; after a file entry it drops the remaining siblings (both
+    /// positions of Go `filepath.SkipDir`).
+    public skip_current_dir(self): Void;
+};
+
 /// Handle accessors, metadata queries, syncing, and whole-file advisory locking.
 given File {
     /// Returns the underlying OS file descriptor.
@@ -369,6 +398,14 @@ given File {
     public try_lock_shared(self): Result[Bool];
     /// Release the lock
     public unlock(self): Result[Void];
+    /// Read bytes at `offset` into `into` without touching the seek cursor
+    /// (Go `ReaderAt` / pread). Returns how many were read (0 at end of
+    /// file); a negative `offset` is an error.
+    public read_at(self, offset: Int64, into: []mutable UInt8 =): Result[Int];
+    /// Write bytes from `from` at `offset` without touching the seek cursor
+    /// (Go `WriterAt` / pwrite). Returns how many were written; a negative
+    /// `offset` is an error.
+    public write_at(self, offset: Int64, from: []UInt8 =): Result[Int];
 };
 
 /// Reader conformance reading directly from the file descriptor.

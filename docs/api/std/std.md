@@ -2911,6 +2911,9 @@ given Duration {
     public as_minutes(self): Int64;
     /// 转换为小时数（向零截断）
     public as_hours(self): Int64;
+    /// 返回时长的绝对值。负值只由 secs 承担（-0.5s = (-1, 5e8)），取反时
+    /// 纳秒位向秒位借位；非负值原样返回。
+    public abs(self): Duration;
     /// 比率（Duration / Duration -> Float64）
     public ratio(self, other: Duration): Float64;
 };
@@ -3568,6 +3571,21 @@ given Float32 {
     public is_sign_negative(self): Bool;
 };
 
+/// Hexadecimal float representation for `Float64`.
+given Float64 {
+    /// Return the C99 `%a` form of this value: `0x1.8p+1` (normalized hex
+    /// mantissa, signed binary exponent), `0x0p+0` for either zero (the
+    /// sign is preserved), or `NaN`/`Inf`/`-Inf` like `to_string`. Every
+    /// finite value round-trips through `from_hex_float` exactly.
+    public to_hex_float(self): String;
+    /// Parse the C99 `%a` hex-float form `to_hex_float` emits (and its close
+    /// spellings: `0X`, `p`/`P`, empty integer or fraction parts like
+    /// `0x.8p1`), plus the `NaN`/`Inf`/`-Inf` specials in any case. Decimal
+    /// text belongs to `Float64.parse`. The mantissa is rounded correctly by
+    /// the C runtime; a finite literal that would overflow is an error.
+    public from_hex_float(s: String): Result[Float64];
+};
+
 /// Power-of-two helpers for `UInt`.
 given UInt {
     /// Returns whether `self` is a non-zero power of two.
@@ -3870,6 +3888,16 @@ given Rune {
     /// which would render `STRAßE`; full-mapping expansions (`ß` → `SS`)
     /// never happen.
     public to_uppercase(self): Rune;
+    /// Unicode letter predicate (Python `str.isalpha`: the `L*` categories).
+    public is_alphabetic(self): Bool;
+    /// Unicode number predicate (Python `str.isnumeric`: the `N*` categories).
+    public is_numeric(self): Bool;
+    /// Unicode letter-or-number predicate (Python `str.isalnum`).
+    public is_alphanumeric(self): Bool;
+    /// Unicode uppercase predicate (Python `str.isupper`: cased and upper).
+    public is_uppercase(self): Bool;
+    /// Unicode lowercase predicate (Python `str.islower`: cased and lower).
+    public is_lowercase(self): Bool;
     /// Return whether the code point is a valid Unicode scalar value: at most
     /// U+10FFFF and not a surrogate.
     public is_valid(self): Bool;
@@ -4230,6 +4258,47 @@ given String {
     /// already-wide-enough string is returned unchanged; a negative `width`
     /// panics. Width counts runes, the same yardstick as `format`'s width.
     public pad_end(self, width: Int, fill: Rune = ' '): String;
+    /// Re-flow each line of the text (one paragraph per line) into lines of
+    /// at most `width` runes, breaking on whitespace and never splitting a
+    /// word: a word wider than `width` sits alone on its own overflowing
+    /// line. Leading/trailing whitespace of a paragraph is dropped and
+    /// internal runs collapse to single spaces; empty lines stay empty. A
+    /// trailing newline does not create a final empty line. A non-positive
+    /// `width` panics. (Python `textwrap.wrap` shape, words kept whole.)
+    public wrap(self, width: Int): List[String];
+    /// Collapse the text to a single line (every whitespace run, newlines
+    /// included, becomes one space) and cut it down to `width` runes,
+    /// appending `placeholder` when a cut happens. The cut lands on a word
+    /// boundary when one exists; a first word that alone overflows the
+    /// content budget is cut mid-word. The placeholder must fit in `width`;
+    /// a non-positive `width` or a wider placeholder panics.
+    /// (Python `textwrap.shorten`.)
+    public shorten(self, width: Int, placeholder: String = "..."): String;
+    /// Strip the shared leading whitespace: the smallest indent (in leading
+    /// whitespace runes) over the lines that carry content is removed from
+    /// every line. Whitespace-only lines come out empty; line structure is
+    /// preserved exactly. (Python `textwrap.dedent`.)
+    public dedent(self): String;
+    /// Prefix every line that carries content with `prefix`; whitespace-only
+    /// lines are left alone. Line structure is preserved exactly.
+    /// (Python `textwrap.indent` default predicate.)
+    public indent(self, prefix: String): String;
+    /// Surround the text with double quotes, escaping `"` and `\`, the
+    /// common controls (`\n`/`\r`/`\t`), and any other ASCII control as
+    /// `\xHH`. Everything else -- non-ASCII included -- stays raw. The exact
+    /// inverse is `to_unquoted`. (Go `strconv.Quote` shape.)
+    public to_quoted(self): String;
+    /// Undo `to_quoted`: the receiver must be a double-quoted literal text;
+    /// the content is returned with escapes resolved. Missing quotes, a
+    /// trailing backslash, and unknown escapes are errors.
+    public to_unquoted(self): Result[String];
+    /// The UTF-16 code units of the text (surrogate pairs for astral runes).
+    /// An invalid scalar maps to U+FFFD. Owner 形返回：`from_utf16` 对称回收。
+    public to_utf16(self): List[UInt16];
+    /// Build a string from UTF-16 code units (owner 形输入，与 `to_utf16`
+    /// 对称——`[]T` 窗口按切片法只从 owner 借出/转移，对主 API 不自然).
+    /// An unpaired surrogate is an error (Rust `String::from_utf16` shape).
+    public from_utf16(units: List[UInt16]): Result[String];
     /// Whether every byte is ASCII (below 128).
     public is_ascii(self): Bool;
     /// Whether the string is empty or holds only ASCII whitespace.
@@ -4262,6 +4331,10 @@ given String {
     /// Whether `pat` occurs anywhere in the string (the empty pattern occurs
     /// in every string).
     public contains(self, pat: String): Bool;
+    /// Return the number of non-overlapping occurrences of `against` in the
+    /// string (`glob_matches` 的 `against =` 风格，模式贴介词标签). The empty
+    /// pattern counts once more than the rune count (Go `strings.Count`).
+    public count_matches(self, against: String =): Int;
     /// Return the string repeated `times` times, or the empty string when `times` is 0.
     /// A result past the string length limit (2^31-1) panics before any
     /// allocation happens.

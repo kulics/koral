@@ -1108,6 +1108,341 @@ given String {
         return result.to_string();
     };
 
+    // ========================================================================
+    // 排版族（Python textwrap 位：wrap/shorten/dedent/indent）
+    // ========================================================================
+
+    /// Re-flow each line of the text (one paragraph per line) into lines of
+    /// at most `width` runes, breaking on whitespace and never splitting a
+    /// word: a word wider than `width` sits alone on its own overflowing
+    /// line. Leading/trailing whitespace of a paragraph is dropped and
+    /// internal runs collapse to single spaces; empty lines stay empty. A
+    /// trailing newline does not create a final empty line. A non-positive
+    /// `width` panics. (Python `textwrap.wrap` shape, words kept whole.)
+    public wrap(self, width: Int): List[String] = {
+        if width <= 0 then {
+            panic("String wrap non-positive width");
+        };
+        let mutable out = List[String].new();
+        let runes = self.to_runes();
+        let n = runes.count();
+        if n == 0 then {
+            return out;
+        };
+        let mutable para = List[Rune].new();
+        let mutable i = 0;
+        while i < n then {
+            if runes[i].to_uint32() == 10 then {
+                string_wrap_paragraph(para, width, out);
+                para = List[Rune].new();
+            } else {
+                para.push(runes[i]);
+            };
+            i += 1;
+        };
+        if para.count() > 0 or runes[n - 1].to_uint32() != 10 then {
+            string_wrap_paragraph(para, width, out);
+        };
+        return out;
+    };
+
+    /// Collapse the text to a single line (every whitespace run, newlines
+    /// included, becomes one space) and cut it down to `width` runes,
+    /// appending `placeholder` when a cut happens. The cut lands on a word
+    /// boundary when one exists; a first word that alone overflows the
+    /// content budget is cut mid-word. The placeholder must fit in `width`;
+    /// a non-positive `width` or a wider placeholder panics.
+    /// (Python `textwrap.shorten`.)
+    public shorten(self, width: Int, placeholder: String = "..."): String = {
+        if width <= 0 then {
+            panic("String shorten non-positive width");
+        };
+        let ph_w = placeholder.to_runes().count();
+        if ph_w > width then {
+            panic("String shorten placeholder wider than width");
+        };
+        let runes = self.to_runes();
+        let spans = string_word_spans(runes);
+        if spans.is_empty() then {
+            return String.new();
+        };
+        // Fits as-is: one line of joined words, no placeholder needed.
+        let mutable total = 0;
+        for sp in spans then {
+            total += sp.second - sp.first;
+        };
+        total += spans.count() - 1;
+        if total <= width then {
+            let mutable flat = StringBuilder.new();
+            let mutable fi = 0;
+            while fi < spans.count() then {
+                let sp = spans[fi];
+                if fi > 0 then {
+                    flat.push_rune(Rune.from_uint8(32));
+                };
+                let mutable fj = sp.first;
+                while fj < sp.second then {
+                    flat.push_rune(runes[fj]);
+                    fj += 1;
+                };
+                fi += 1;
+            };
+            return flat.to_string();
+        };
+        let budget = width - ph_w;
+        let mutable used = 0;
+        let mutable take = 0;
+        while take < spans.count() then {
+            let sp = spans[take];
+            let w = sp.second - sp.first;
+            let add = if take == 0 then w else w + 1;
+            if used + add > budget then {
+                break;
+            };
+            used += add;
+            take += 1;
+        };
+        let mutable out = StringBuilder.new();
+        if take == 0 then {
+            // The first word alone overflows: hard-cut its runes.
+            let sp = spans[0];
+            let mutable j = sp.first;
+            while j < sp.first + budget then {
+                out.push_rune(runes[j]);
+                j += 1;
+            };
+        } else {
+            let mutable k = 0;
+            while k < take then {
+                let sp = spans[k];
+                if k > 0 then {
+                    out.push_rune(Rune.from_uint8(32));
+                };
+                let mutable j = sp.first;
+                while j < sp.second then {
+                    out.push_rune(runes[j]);
+                    j += 1;
+                };
+                k += 1;
+            };
+        };
+        out.push_string(placeholder);
+        return out.to_string();
+    };
+
+    /// Strip the shared leading whitespace: the smallest indent (in leading
+    /// whitespace runes) over the lines that carry content is removed from
+    /// every line. Whitespace-only lines come out empty; line structure is
+    /// preserved exactly. (Python `textwrap.dedent`.)
+    public dedent(self): String = {
+        let runes = self.to_runes();
+        let lines = string_split_runes(runes, 10);
+        let mutable min_ws = -1;
+        for line in lines then {
+            if not string_runes_blank(line) then {
+                let w = string_leading_ws(line);
+                if min_ws < 0 or w < min_ws then {
+                    min_ws = w;
+                };
+            };
+        };
+        if min_ws < 0 then {
+            min_ws = 0;
+        };
+        let mutable out = StringBuilder.new();
+        let mutable first = true;
+        for line in lines then {
+            if not first then {
+                out.push_byte('\n');
+            };
+            first = false;
+            if not string_runes_blank(line) then {
+                let mutable i = min_ws;
+                while i < line.count() then {
+                    out.push_rune(line[i]);
+                    i += 1;
+                };
+            };
+        };
+        return out.to_string();
+    };
+
+    /// Prefix every line that carries content with `prefix`; whitespace-only
+    /// lines are left alone. Line structure is preserved exactly.
+    /// (Python `textwrap.indent` default predicate.)
+    public indent(self, prefix: String): String = {
+        let runes = self.to_runes();
+        let lines = string_split_runes(runes, 10);
+        let pre = prefix.to_runes();
+        let mutable out = StringBuilder.new();
+        let mutable first = true;
+        for line in lines then {
+            if not first then {
+                out.push_byte('\n');
+            };
+            first = false;
+            if not string_runes_blank(line) then {
+                for p in pre then {
+                    out.push_rune(p);
+                };
+            };
+            for r in line then {
+                out.push_rune(r);
+            };
+        };
+        return out.to_string();
+    };
+
+    // ========================================================================
+    // 引号字面量往返（Go strconv.Quote/Unquote 风格子集）
+    // ========================================================================
+
+    /// Surround the text with double quotes, escaping `"` and `\`, the
+    /// common controls (`\n`/`\r`/`\t`), and any other ASCII control as
+    /// `\xHH`. Everything else -- non-ASCII included -- stays raw. The exact
+    /// inverse is `to_unquoted`. (Go `strconv.Quote` shape.)
+    public to_quoted(self): String = {
+        let mutable out = StringBuilder.new();
+        out.push_byte('"');
+        for r in self.to_runes() then {
+            let cp = r.to_uint32();
+            if cp == 34 then {
+                out.push_string("\\\"");
+            } else if cp == 92 then {
+                out.push_string("\\\\");
+            } else if cp == 10 then {
+                out.push_string("\\n");
+            } else if cp == 13 then {
+                out.push_string("\\r");
+            } else if cp == 9 then {
+                out.push_string("\\t");
+            } else if cp < 32 or cp == 127 then {
+                out.push_string("\\x");
+                out.push_byte(string_hex_digit(cp / 16));
+                out.push_byte(string_hex_digit(cp % 16));
+            } else {
+                out.push_rune(r);
+            };
+        };
+        out.push_byte('"');
+        return out.to_string();
+    };
+
+    /// Undo `to_quoted`: the receiver must be a double-quoted literal text;
+    /// the content is returned with escapes resolved. Missing quotes, a
+    /// trailing backslash, and unknown escapes are errors.
+    public to_unquoted(self): Result[String] = {
+        let runes = self.to_runes();
+        let n = runes.count();
+        if n < 2 or runes[0].to_uint32() != 34 or runes[n - 1].to_uint32() != 34 then {
+            return Result[String].Error("String.to_unquoted: missing surrounding quotes");
+        };
+        let mutable out = StringBuilder.new();
+        let mutable i = 1;
+        while i < n - 1 then {
+            let cp = runes[i].to_uint32();
+            if cp != 92 then {
+                out.push_rune(runes[i]);
+                i += 1;
+            } else {
+                i += 1;
+                if i >= n - 1 then {
+                    return Result[String].Error("String.to_unquoted: trailing backslash");
+                };
+                let e = runes[i].to_uint32();
+                if e == 110 then {
+                    out.push_byte('\n');
+                } else if e == 114 then {
+                    out.push_byte('\r');
+                } else if e == 116 then {
+                    out.push_byte('\t');
+                } else if e == 34 then {
+                    out.push_byte('"');
+                } else if e == 92 then {
+                    out.push_byte('\\');
+                } else if e == 120 then {
+                    if i + 2 >= n - 1 then {
+                        return Result[String].Error("String.to_unquoted: short \\x escape");
+                    };
+                    let hi = string_hex_value(runes[i + 1].to_uint32());
+                    let lo = string_hex_value(runes[i + 2].to_uint32());
+                    if hi < 0 or lo < 0 then {
+                        return Result[String].Error("String.to_unquoted: bad \\x escape");
+                    };
+                    out.push_byte(UInt8(UInt(hi * 16 + lo)));
+                    i += 2;
+                } else {
+                    return Result[String].Error("String.to_unquoted: unknown escape");
+                };
+                i += 1;
+            };
+        };
+        return Result[String].Ok(out.to_string());
+    };
+
+    // ========================================================================
+    // UTF-16 往返（Win API / JNI 互操作）
+    // ========================================================================
+
+    /// The UTF-16 code units of the text (surrogate pairs for astral runes).
+    /// An invalid scalar maps to U+FFFD. Owner 形返回：`from_utf16` 对称回收。
+    public to_utf16(self): List[UInt16] = {
+        let mutable out = List[UInt16].new();
+        for r in self.to_runes() then {
+            let cp = r.to_uint32();
+            if cp >= 0xD800 and cp <= 0xDFFF then {
+                out.push(UInt16(0xFFFD));
+            } else if cp < 0x10000 then {
+                out.push(UInt16(UInt(cp)));
+            } else {
+                let v = cp - 0x10000;
+                out.push(UInt16(UInt(0xD800 + (v >> 10))));
+                out.push(UInt16(UInt(0xDC00 + (v & 0x3FF))));
+            };
+        };
+        return out;
+    };
+
+    /// Build a string from UTF-16 code units (owner 形输入，与 `to_utf16`
+    /// 对称——`[]T` 窗口按切片法只从 owner 借出/转移，对主 API 不自然).
+    /// An unpaired surrogate is an error (Rust `String::from_utf16` shape).
+    public from_utf16(units: List[UInt16]): Result[String] = {
+        let mutable out = StringBuilder.new();
+        let mutable i = 0;
+        let n = units.count();
+        while i < n then {
+            let u = UInt32(UInt(units[i]));
+            if u < 0xD800 or u > 0xDFFF then {
+                when Rune.from_uint32(u) in {
+                    .Ok(r) then out.push_rune(r),
+                    .Error(_) then {
+                        return Result[String].Error("String.from_utf16: invalid scalar");
+                    },
+                };
+                i += 1;
+            } else if u >= 0xDC00 then {
+                return Result[String].Error("String.from_utf16: unpaired low surrogate");
+            } else {
+                if i + 1 >= n then {
+                    return Result[String].Error("String.from_utf16: unpaired high surrogate");
+                };
+                let u2 = UInt32(UInt(units[i + 1]));
+                if u2 < 0xDC00 or u2 > 0xDFFF then {
+                    return Result[String].Error("String.from_utf16: unpaired high surrogate");
+                };
+                let cp = 0x10000 + ((u - 0xD800) << 10) + (u2 - 0xDC00);
+                when Rune.from_uint32(cp) in {
+                    .Ok(r) then out.push_rune(r),
+                    .Error(_) then {
+                        return Result[String].Error("String.from_utf16: invalid scalar");
+                    },
+                };
+                i += 2;
+            };
+        };
+        return Result[String].Ok(out.to_string());
+    };
+
     /// Whether every byte is ASCII (below 128).
     public is_ascii(self): Bool = unsafe {
         let data = self.bytes.elements() + Int(self.off);
@@ -1277,6 +1612,31 @@ given String {
     /// Whether `pat` occurs anywhere in the string (the empty pattern occurs
     /// in every string).
     public contains(self, pat: String): Bool = self.find(pat, from = 0).is_some();
+
+    /// Return the number of non-overlapping occurrences of `against` in the
+    /// string (`glob_matches` 的 `against =` 风格，模式贴介词标签). The empty
+    /// pattern counts once more than the rune count (Go `strings.Count`).
+    public count_matches(self, against: String =): Int = {
+        let pat_len = Int(against.len);
+        if pat_len == 0 then {
+            return self.to_runes().count() + 1;
+        };
+        let len = Int(self.len);
+        let mutable n = 0;
+        let mutable from = 0;
+        while from <= len then {
+            when self.find(against, from = from) in {
+                .Some(i) then {
+                    n += 1;
+                    from = i + pat_len;
+                },
+                .None() then {
+                    return n;
+                },
+            };
+        };
+        return n;
+    };
 
     /// Return the string repeated `times` times, or the empty string when `times` is 0.
     /// A result past the string length limit (2^31-1) panics before any
@@ -1914,4 +2274,112 @@ private let panic_substring_bounds(start: Int, end: Int, len: Int): Never = {
 private let panic_substring_rune_boundaries(start: Int, end: Int): Never = {
     panic("substring boundaries must be rune boundaries: start \(start), end \(end)");
 };
+
+// ============================================================================
+// 排版/转义共用私有助手（文件作用域）
+// ============================================================================
+
+/// Word spans (start, end exclusive) over `runes`, splitting on any
+/// whitespace; runs collapse and leading/trailing whitespace drops.
+private let string_word_spans(runes: List[Rune]): List[Pair[Int, Int]] = {
+    let n = runes.count();
+    let mutable spans = List[Pair[Int, Int]].new();
+    let mutable i = 0;
+    while i < n then {
+        while i < n and runes[i].is_whitespace() then {
+            i += 1;
+        };
+        if i >= n then {
+            break;
+        };
+        let start = i;
+        while i < n and not runes[i].is_whitespace() then {
+            i += 1;
+        };
+        spans.push(Pair(start, i));
+    };
+    return spans;
+};
+
+/// Greedy word wrap of one paragraph's runes into `out` lines (width runes).
+private let string_wrap_paragraph(runes: List[Rune], width: Int, out: List[String]): Void = {
+    let spans = string_word_spans(runes);
+    if spans.is_empty() then {
+        out.push(String.new());
+        return;
+    };
+    let mutable line = StringBuilder.new();
+    let mutable line_w = 0;
+    let mutable k = 0;
+    while k < spans.count() then {
+        let sp = spans[k];
+        let w = sp.second - sp.first;
+        if line_w > 0 and line_w + 1 + w > width then {
+            out.push(line.to_string());
+            line = StringBuilder.new();
+            line_w = 0;
+        };
+        if line_w > 0 then {
+            line.push_rune(Rune.from_uint8(32));
+            line_w += 1;
+        };
+        let mutable j = sp.first;
+        while j < sp.second then {
+            line.push_rune(runes[j]);
+            j += 1;
+        };
+        line_w += w;
+        k += 1;
+    };
+    out.push(line.to_string());
+};
+
+/// Split `runes` on the rune `sep_cp`, keeping empty segments (a trailing
+/// separator yields a final empty segment).
+private let string_split_runes(runes: List[Rune], sep_cp: UInt32): List[List[Rune]] = {
+    let mutable lines = List[List[Rune]].new();
+    let mutable cur = List[Rune].new();
+    for r in runes then {
+        if r.to_uint32() == sep_cp then {
+            lines.push(cur);
+            cur = List[Rune].new();
+        } else {
+            cur.push(r);
+        };
+    };
+    lines.push(cur);
+    return lines;
+};
+
+/// Whitespace-only?
+private let string_runes_blank(runes: List[Rune]): Bool = {
+    for r in runes then {
+        if not r.is_whitespace() then {
+            return false;
+        };
+    };
+    return true;
+};
+
+/// Count of leading whitespace runes.
+private let string_leading_ws(runes: List[Rune]): Int = {
+    let mutable n = 0;
+    for r in runes then {
+        if not r.is_whitespace() then {
+            return n;
+        };
+        n += 1;
+    };
+    return n;
+};
+
+/// Lowercase hex digit byte for 0..15.
+private let string_hex_digit(n: UInt32): UInt8 =
+    if n < 10 then UInt8(48 + UInt(n)) else UInt8(97 + UInt(n) - 10);
+
+/// Hex digit value for a rune, or -1 when it is not a hex digit.
+private let string_hex_value(cp: UInt32): Int = if cp >= 48 and cp <= 57 then Int(cp) - 48
+else if cp >= 97 and cp <= 102 then Int(cp) - 97 + 10
+else if cp >= 65 and cp <= 70 then Int(cp) - 65 + 10
+else 0 - 1;
 

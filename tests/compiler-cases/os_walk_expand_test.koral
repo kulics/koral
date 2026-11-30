@@ -1,0 +1,72 @@
+// EXPECT: skip_current_dir_ok
+// EXPECT: expand_env_ok
+// WalkDirIterator.skip_current_dir（Go SkipDir 双位置语义）与 expand_env
+// （Go os.ExpandEnv / Python os.path.expandvars 同位；缺变量报错）。
+
+using "std/os" { ... };
+
+let main(): Void = {
+    // ========================================================================
+    // skip_current_dir：在目录条目上跳过其待走内容；同辈不受影响。
+    // 结果与 readdir 顺序无关：对 "deep" 目录条目剪枝后 gone.txt 在任何
+    // 列举序下都不该出现，top.txt 一定出现。
+    // ========================================================================
+    let root = create_temp_dir(temp_dir(), prefix = "os_walk_skip_").unwrap();
+    write_text_file(root.join("top.txt"), content = "t").unwrap();
+    create_dir_all(root.join("deep/nested")).unwrap();
+    write_text_file(root.join("deep/gone.txt"), content = "g").unwrap();
+    write_text_file(root.join("deep/nested/also_gone.txt"), content = "g").unwrap();
+
+    let it = walk_dir(root).unwrap();
+    let mutable seen = List[String].new();
+    while it.next() is .Some(entry) then {
+        let name = entry.name();
+        seen.push(name);
+        if name == "deep" then {
+            it.skip_current_dir();
+        };
+    };
+    assert(not seen.contains("gone.txt"), "pruned dir contents skipped");
+    assert(not seen.contains("also_gone.txt"), "pruned dir subtree skipped");
+    assert(not seen.contains("nested"), "pruned dir children skipped");
+    assert(seen.contains("deep"), "the dir entry itself still yields");
+    assert(seen.contains("top.txt"), "siblings unaffected");
+    println("skip_current_dir_ok");
+
+    // ========================================================================
+    // expand_env
+    // ========================================================================
+    set_env("KORAL_EXPAND_PIN", "pinned").unwrap();
+    assert(
+        expand_env("hi $KORAL_EXPAND_PIN!").unwrap() == "hi pinned!",
+        "bare name",
+    );
+    assert(expand_env("${KORAL_EXPAND_PIN}").unwrap() == "pinned", "braced name");
+    assert(
+        expand_env("$KORAL_EXPAND_PIN$KORAL_EXPAND_PIN").unwrap() == "pinnedpinned",
+        "two refs",
+    );
+    assert(expand_env("$$").unwrap() == "$", "dollar escape");
+    assert(expand_env("a $ b").unwrap() == "a $ b", "bare dollar stays");
+    assert(expand_env("$").unwrap() == "$", "trailing dollar stays");
+    assert(expand_env("no refs").unwrap() == "no refs", "plain text");
+    assert(expand_env("${KORAL_EXPAND_PIN}x").unwrap() == "pinnedx", "braced then text");
+
+    when expand_env("$KORAL_UNDEF_XYZ") in {
+        .Ok(_) then assert(false, "undefined var"),
+        .Error(_) then assert(true, "undefined var errors"),
+    };
+    when expand_env("${KORAL_UNDEF_XYZ}") in {
+        .Ok(_) then assert(false, "undefined braced var"),
+        .Error(_) then assert(true, "undefined braced var errors"),
+    };
+    when expand_env("${unclosed") in {
+        .Ok(_) then assert(false, "unclosed brace"),
+        .Error(_) then assert(true, "unclosed brace errors"),
+    };
+    when expand_env("${}") in {
+        .Ok(_) then assert(false, "empty name"),
+        .Error(_) then assert(true, "empty name errors"),
+    };
+    println("expand_env_ok");
+};

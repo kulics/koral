@@ -1,0 +1,115 @@
+// EXPECT: dump_hex_ok
+// EXPECT: to_hex_float_ok
+// EXPECT: from_hex_float_ok
+// hex 模块的 dump_hex（Go hex.Dump / xxd 版式）与 Float64 的 C99 %a 表示法
+// 往返（to_hex_float/from_hex_float，Float64 专属表示法住核心）。
+
+using "std" { ... };
+using "std/hex" { dump_hex };
+
+let main(): Void = {
+    // ========================================================================
+    // dump_hex：offset 8 位 + 16 字节列（第 8 列后双空隙）+ |ascii|
+    // ========================================================================
+    assert(dump_hex("".as_bytes()) == "", "empty dumps empty");
+
+    let abc = dump_hex("ABC".as_bytes());
+    let abc_expected = "00000000  41 42 43 " + " ".repeat(41) + "|ABC|\n";
+    assert(abc == abc_expected, "short row pads to the ascii gutter");
+
+    let row_bytes = make_bytes(16);
+    let mutable mut_i = 0;
+    while mut_i < 16 then {
+        row_bytes[mut_i] = UInt8(mut_i);
+        mut_i += 1;
+    };
+    let full = dump_hex(row_bytes);
+    let full_expected =
+        "00000000  00 01 02 03 04 05 06 07  08 09 0a 0b 0c 0d 0e 0f  |................|\n";
+    assert(full == full_expected, "full row layout");
+
+    // 第二行偏移进位 + 非可打印字节落点
+    let two = make_bytes(18);
+    let mutable mut_j = 0;
+    while mut_j < 18 then {
+        two[mut_j] = UInt8(mut_j);
+        mut_j += 1;
+    };
+    let two_dump = dump_hex(two);
+    assert(two_dump.starts_with("00000000  "), "first row offset");
+    assert(two_dump.contains("\n00000010  10 11 "), "second row offset advances");
+
+    // base 是展示偏移
+    let based = dump_hex("A".as_bytes(), base = 256);
+    assert(based.starts_with("00000100  41 "), "base shifts the shown offset");
+    println("dump_hex_ok");
+
+    // ========================================================================
+    // to_hex_float：规范化形 0x1.fracp±d
+    // ========================================================================
+    assert(1.0.to_hex_float() == "0x1p+0", "1.0");
+    assert(1.5.to_hex_float() == "0x1.8p+0", "1.5");
+    assert(2.0.to_hex_float() == "0x1p+1", "2.0");
+    assert(3.0.to_hex_float() == "0x1.8p+1", "3.0");
+    assert((0.0 - 0.5).to_hex_float() == "-0x1p-1", "-0.5");
+    assert(0.0.to_hex_float() == "0x0p+0", "0.0");
+    let neg_zero = Float64.from_bits(UInt64(1) << 63);
+    assert(neg_zero.to_hex_float() == "-0x0p+0", "-0.0 keeps the sign");
+    assert(Float64.nan().to_hex_float() == "NaN", "nan");
+    assert(Float64.inf().to_hex_float() == "Inf", "inf");
+    assert((0.0 - Float64.inf()).to_hex_float() == "-Inf", "-inf");
+    assert(Float64.from_bits(1).to_hex_float() == "0x1p-1074", "min subnormal");
+    let third = 1.0 / 3.0;
+    assert(third.to_hex_float() == "0x1.5555555555555p-2", "1/3 exact mantissa");
+    println("to_hex_float_ok");
+
+    // ========================================================================
+    // from_hex_float：往返精确 + 宽松拼法 + 坏输入报错
+    // ========================================================================
+    let vals = List[Float64].new();
+    vals.push(1.0);
+    vals.push(1.5);
+    vals.push(0.0);
+    vals.push(Float64.from_bits(UInt64(1) << 63));
+    vals.push(1.0 / 3.0);
+    vals.push(2.5e-300);
+    vals.push(1.0e300);
+    vals.push(Float64.from_bits(1));
+    vals.push(Float64.from_bits(0x000FFFFFFFFFFFFF));
+    for v in vals then {
+        let s = v.to_hex_float();
+        let back = when Float64.from_hex_float(s) in {
+            .Ok(x) then x,
+            .Error(_) then {
+                assert(false, "parse failed for \(s)");
+                return;
+            },
+        };
+        assert(back.to_bits() == v.to_bits(), "round-trip \(s)");
+    };
+
+    assert(Float64.from_hex_float("0X1P+0").unwrap() == 1.0, "uppercase accepted");
+    assert(Float64.from_hex_float("0x.8p1").unwrap() == 1.0, "empty integer part");
+    assert(Float64.from_hex_float("0x1.0p+0").unwrap() == 1.0, "explicit fraction zeros");
+    assert(Float64.from_hex_float("  -0x1p-1 ").unwrap() == 0.0 - 0.5, "trimmed and signed");
+    assert(Float64.from_hex_float("Inf").unwrap().is_sign_positive(), "inf special");
+    assert(Float64.from_hex_float("-inf").unwrap().is_sign_negative(), "-inf special");
+    assert(Float64.from_hex_float("NaN").unwrap() != Float64.from_hex_float("NaN").unwrap(), "nan special");
+
+    let bad = List[String].new();
+    bad.push("");
+    bad.push("1.5");
+    bad.push("0x1");
+    bad.push("0x1p");
+    bad.push("0x1p+");
+    bad.push("0x1p+1x");
+    bad.push("0xp+1");
+    bad.push("0x1p+9999");
+    for c in bad then {
+        when Float64.from_hex_float(c) in {
+            .Ok(_) then assert(false, "should reject '\(c)'"),
+            .Error(_) then assert(true, "rejects"),
+        };
+    };
+    println("from_hex_float_ok");
+};

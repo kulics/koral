@@ -2,7 +2,7 @@ using "std" { ... };
 // ============================================================================
 // std.hex - Hexadecimal encoding
 // ============================================================================
-// Provides: encode_hex, decode_hex
+// Provides: encode_hex, decode_hex, dump_hex
 // Access via: using "std/hex" { ... };
 //
 // Encoding always produces lowercase; decoding accepts either case. That is
@@ -81,4 +81,81 @@ public let decode_hex(s: String): Result[List[UInt8]] = {
         i += 2;
     };
     return Result[List[UInt8]].Ok(out);
+};
+
+/// Hex dump of `bytes` in the Go `hex.Dump` / `xxd` debugging layout: an
+/// 8-digit lowercase offset starting at `base`, two spaces, 16 bytes as hex
+/// pairs separated by spaces (an extra column gap after the 8th byte), then
+/// `|ascii|` with non-printable bytes as `.`. Every line ends with a newline;
+/// the empty input dumps as the empty string. A negative `base` panics.
+public let dump_hex(bytes: []UInt8, base: Int = 0): String = {
+    if base < 0 then {
+        panic("dump_hex negative base");
+    };
+    let count = bytes.count();
+    if count == 0 then {
+        return String.new();
+    };
+    let mutable out = StringBuilder.new();
+    let mutable row = 0;
+    while row * 16 < count then {
+        // Offset: zero-padded to 8 lowercase hex digits (wider only when the
+        // value itself needs more than 8).
+        let mutable nibs = List[UInt8].new();
+        let mutable x = base + row * 16;
+        if x == 0 then {
+            nibs.push(nibble_to_char(0));
+        };
+        while x > 0 then {
+            nibs.push(nibble_to_char(UInt(x & 15)));
+            x = x >> 4;
+        };
+        while nibs.count() < 8 then {
+            nibs.push(nibble_to_char(0));
+        };
+        let mutable k = nibs.count() - 1;
+        while k >= 0 then {
+            out.push_byte(nibs[k]);
+            k -= 1;
+        };
+        out.push_byte(' ');
+        out.push_byte(' ');
+
+        // 16 byte columns, padded with spaces on the short tail row.
+        let mutable j = 0;
+        while j < 16 then {
+            let idx = row * 16 + j;
+            if idx < count then {
+                let b = UInt(bytes[idx]);
+                out.push_byte(nibble_to_char(b >> 4));
+                out.push_byte(nibble_to_char(b & 15));
+                out.push_byte(' ');
+            } else {
+                out.push_byte(' ');
+                out.push_byte(' ');
+                out.push_byte(' ');
+            };
+            if j == 7 then {
+                out.push_byte(' ');
+            };
+            j += 1;
+        };
+
+        // ASCII gutter: printable ASCII as-is, everything else as `.`.
+        out.push_byte(' ');
+        out.push_byte('|');
+        let mutable a = 0;
+        while a < 16 then {
+            let idx = row * 16 + a;
+            if idx < count then {
+                let b = bytes[idx];
+                out.push_byte(if b >= 32 and b < 127 then b else 46);
+            };
+            a += 1;
+        };
+        out.push_byte('|');
+        out.push_byte('\n');
+        row += 1;
+    };
+    return out.to_string();
 };

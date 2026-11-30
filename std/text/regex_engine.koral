@@ -51,6 +51,10 @@ type ReInst {
     Bol(multiline: Bool),
     /// Assert the end of the text, or of a line in multiline mode.
     Eol(multiline: Bool),
+    /// Assert an ASCII word boundary (`[0-9A-Za-z_]` edge), Go `\b`.
+    WordBoundary(),
+    /// Assert the absence of an ASCII word boundary, Go `\B`.
+    NotWordBoundary(),
     /// Accept.
     Match(),
 };
@@ -677,6 +681,14 @@ given ReParser {
             out.push(b.build());
             return true;
         };
+        if c == 'b' then {
+            out.push(ReInst.WordBoundary());
+            return true;
+        };
+        if c == 'B' then {
+            out.push(ReInst.NotWordBoundary());
+            return true;
+        };
         if c == 'n' then {
             out.push(ReInst.Rune(10, false));
             return true;
@@ -1080,7 +1092,8 @@ given ReReq: Drop {
 /// The program in flat arrays -- the step loop's dispatch reads a tag byte
 /// and scalar operands instead of materializing a `ReInst` variant per
 /// thread step. `op` values: 0 consume (Byte and Class both reduce to a
-/// bitmap test), 1 Split, 2 Jump, 3 Save, 4 Bol, 5 Eol, 6 Match. `aux1`
+/// bitmap test), 1 Split, 2 Jump, 3 Save, 4 Bol, 5 Eol, 6 Match, 7 fused
+/// run, 8 WordBoundary, 9 NotWordBoundary. `aux1`
 /// holds x / slot / the multiline flag; `aux2` holds y. `match_bits` is the
 /// per-instruction byte set (32 bytes each), zero for non-consumers.
 type mutable ReCode(
@@ -1212,6 +1225,12 @@ let re_build_code(insts: List[ReInst]): ReCode = unsafe {
             .Eol(multiline) then {
                 op[pc] = UInt8(5);
                 aux1[pc] = if multiline then UInt32(1) else UInt32(0);
+            },
+            .WordBoundary() then {
+                op[pc] = UInt8(8);
+            },
+            .NotWordBoundary() then {
+                op[pc] = UInt8(9);
             },
             .Match() then {
                 op[pc] = UInt8(6);
@@ -1392,6 +1411,8 @@ let re_analyze_start(
             .Save(_) then work.push(pc + 1),
             .Bol(_) then work.push(pc + 1),
             .Eol(_) then work.push(pc + 1),
+            .WordBoundary() then work.push(pc + 1),
+            .NotWordBoundary() then work.push(pc + 1),
             .Match() then {
                 start_any = true;
             },
@@ -1569,6 +1590,12 @@ let re_build_required(
             .Eol(_) then {
                 eps_off[u + 2] = eps_off[u + 2] + 1;
             },
+            .WordBoundary() then {
+                eps_off[u + 2] = eps_off[u + 2] + 1;
+            },
+            .NotWordBoundary() then {
+                eps_off[u + 2] = eps_off[u + 2] + 1;
+            },
             _ then {},
         };
     };
@@ -1605,6 +1632,16 @@ let re_build_required(
                 fill[v] = fill[v] + 1;
             },
             .Eol(_) then {
+                let v = u + 1;
+                eps_from[eps_off[v] + fill[v]] = u;
+                fill[v] = fill[v] + 1;
+            },
+            .WordBoundary() then {
+                let v = u + 1;
+                eps_from[eps_off[v] + fill[v]] = u;
+                fill[v] = fill[v] + 1;
+            },
+            .NotWordBoundary() then {
                 let v = u + 1;
                 eps_from[eps_off[v] + fill[v]] = u;
                 fill[v] = fill[v] + 1;
@@ -1670,7 +1707,7 @@ let re_build_required(
     for u in 0..<n then {
         if reach[u] then {
             when insts[u] in {
-                .Bol(_) or .Eol(_) then {
+                .Bol(_) or .Eol(_) or .WordBoundary() or .NotWordBoundary() then {
                     return Option[ReReq].None();
                 },
                 _ then {},
@@ -2218,6 +2255,22 @@ let re_backtrack(
             } else {
                 failed = true;
             };
+        } else if opc == UInt8(8) then {
+            let before = pos > 0 and re_is_word_byte(bp[pos - 1]);
+            let after = pos < text_len and re_is_word_byte(bp[pos]);
+            if before != after then {
+                pc = pc + 1;
+            } else {
+                failed = true;
+            };
+        } else if opc == UInt8(9) then {
+            let before = pos > 0 and re_is_word_byte(bp[pos - 1]);
+            let after = pos < text_len and re_is_word_byte(bp[pos]);
+            if before == after then {
+                pc = pc + 1;
+            } else {
+                failed = true;
+            };
         } else {
             let out = pool.load_row(row);
             pool.end_call();
@@ -2485,6 +2538,11 @@ let re_run_filtered(
     return Option[ReSlots].None();
 };
 
+/// Is `b` an ASCII word byte (`[0-9A-Za-z_]`), Go `\b`'s word class? The
+/// boundary tests see raw bytes, so non-ASCII runes count as non-word (Go).
+let re_is_word_byte(b: UInt8): Bool =
+    (b >= '0' and b <= '9') or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == 95;
+
 /// Epsilon closure from `(pc, row)`, in priority order, adding the consuming
 /// and `Match` threads it reaches to `list`. The marks make the closure a
 /// traversal, not a loop: a zero-width cycle (`()*`) visits each program
@@ -2554,6 +2612,18 @@ let re_add(
         } else if opc == UInt8(5) then {
             let multiline = code.aux1[seed.pc] == UInt32(1);
             if pos == text_len or (multiline and pos < text_len and bp[pos] == '\n') then {
+                work.push(ReSeed(seed.pc + 1, seed.row));
+            };
+        } else if opc == UInt8(8) then {
+            let before = pos > 0 and re_is_word_byte(bp[pos - 1]);
+            let after = pos < text_len and re_is_word_byte(bp[pos]);
+            if before != after then {
+                work.push(ReSeed(seed.pc + 1, seed.row));
+            };
+        } else if opc == UInt8(9) then {
+            let before = pos > 0 and re_is_word_byte(bp[pos - 1]);
+            let after = pos < text_len and re_is_word_byte(bp[pos]);
+            if before == after then {
                 work.push(ReSeed(seed.pc + 1, seed.row));
             };
         } else {

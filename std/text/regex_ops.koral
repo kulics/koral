@@ -166,7 +166,12 @@ given Regex {
         return if not had_match then text else result.to_string();
     };
 
-    // 展开替换字符串中的 $0..$9 反向引用
+    // 展开替换字符串中的反向引用：
+    //   `$0`..`$9`  单个数字组；多位组走 `${10}`（裸数字串恒一位，`$12` =
+    //   组 1 后跟字面 2，Python re.sub 形）
+    //   `$name` / `${name}`  命名组
+    //   `$$`  字面 `$`
+    // 未知组展开为空（Go 规则）；`${}` 与未闭合的 `${` 按字面处理。
     expand_replacement(replacement: String, c: Captures): String = {
         let mutable result = StringBuilder.new();
         let mutable i = 0;
@@ -176,6 +181,11 @@ given Regex {
             let ch = replacement[i];
             if ch == '$' and i + 1 < len then {
                 let next = replacement[i + 1];
+                if next == '$' then {
+                    result.push_byte('$');
+                    i += 2;
+                    continue;
+                };
                 if next >= '0' and next <= '9' then {
                     let group_idx = Int((next - '0'));
                     when c.group(group_idx) in {
@@ -185,9 +195,26 @@ given Regex {
                     i += 2;
                     continue;
                 };
-                if next == '$' then {
-                    result.push_byte('$'); // $$ 转义为字面 $
-                    i += 2;
+                if next == '{' then {
+                    let start = i + 2;
+                    let mutable j = start;
+                    while j < len and replacement[j] != '}' then {
+                        j += 1;
+                    };
+                    if j < len and j > start then {
+                        expand_replacement_ref(replacement.substring(start..<j), c, result);
+                        i = j + 1;
+                        continue;
+                    };
+                    // `${}` 或未闭合：按字面。
+                } else if expand_ref_name_byte(next) then {
+                    let start = i + 1;
+                    let mutable j = start;
+                    while j < len and expand_ref_name_byte(replacement[j]) then {
+                        j += 1;
+                    };
+                    expand_replacement_ref(replacement.substring(start..<j), c, result);
+                    i = j;
                     continue;
                 };
             };
@@ -308,3 +335,37 @@ given Regex {
     /// and is never spent.
     public split(self, text: String): RegexSplitView = RegexSplitView(self, text);
 };
+
+/// One replacement reference (`10` = group 10, `name` = named group): the
+/// match text goes into `out`; an unknown or unmatched group contributes
+/// nothing (Go rules).
+private let expand_replacement_ref(name: String, c: Captures, out: StringBuilder): Void = {
+    let len = name.count();
+    let mutable all_digits = len > 0;
+    let mutable idx = 0;
+    let mutable i = 0;
+    while i < len then {
+        let b = name[i];
+        if b < '0' or b > '9' then {
+            all_digits = false;
+        } else if idx <= 1_000_000 then {
+            idx = idx * 10 + Int(b - '0');
+        };
+        i += 1;
+    };
+    if all_digits then {
+        when c.group(idx) in {
+            .Some(g) then out.push_string(g.text()),
+            .None() then {},
+        };
+    } else {
+        when c.named_group(name) in {
+            .Some(g) then out.push_string(g.text()),
+            .None() then {},
+        };
+    };
+};
+
+/// Is `b` a `$name` reference name byte (`[A-Za-z0-9_]`)?
+private let expand_ref_name_byte(b: UInt8): Bool =
+    (b >= '0' and b <= '9') or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == 95;

@@ -1,0 +1,47 @@
+// EXPECT: word_boundary_ok
+// 引擎 \b / \B 断言（Go 同义：ASCII 词 = [0-9A-Za-z_]，非 ASCII 记非词）。
+
+using "std/text" { Regex };
+
+let main(): Void = {
+    let rb = Regex.compile("\\bfoo\\b").unwrap();
+    assert(rb.find("foo").is_some(), "word alone");
+    assert(rb.find("a foo b").is_some(), "word with spaces");
+    assert(rb.find("foo-bar").is_some(), "punct boundary");
+    assert(rb.find("foobar").is_none(), "no boundary after");
+    assert(rb.find("barfoo").is_none(), "no boundary before");
+    assert(rb.find("_foo").is_none(), "underscore is a word byte");
+    assert(rb.find("foo9").is_none(), "digit is a word byte");
+
+    let rb2 = Regex.compile("foo\\b").unwrap();
+    assert(rb2.find("foo").is_some(), "end boundary at EOS");
+    assert(rb2.find("fool").is_none(), "no end boundary mid-word");
+
+    let rB = Regex.compile("\\Bfoo").unwrap();
+    assert(rB.find("barfoo").is_some(), "\\B matches inside a word");
+    assert(rB.find("foo").is_none(), "\\B fails at start boundary");
+    assert(rB.find(" foo").is_none(), "\\B fails at space boundary");
+
+    // 非词字节（空格等）两侧构成边界
+    let rn = Regex.compile("a\\b").unwrap();
+    assert(rn.find("a b").is_some(), "space after forms a boundary");
+    assert(rn.find("ab").is_none(), "no boundary inside a word");
+    // `a\bb` 要求 a 与 b 之间有边界——两者都是词字节，永假
+    let rnb = Regex.compile("a\\bb").unwrap();
+    assert(rnb.find("a b").is_none(), "a\\bb is unsatisfiable");
+
+    // 与替换组合
+    let rr = Regex.compile("\\bcat\\b").unwrap();
+    assert(
+        rr.replace_all("cat cats cat", with = "dog") == "dog cats dog",
+        "replace with boundaries",
+    );
+
+    // 与 ^/$ 断言共存：首尾都是边界位
+    let ra = Regex.compile("^\\B").unwrap();
+    assert(ra.find("ab").is_none(), "start of text is a boundary");
+    let re = Regex.compile("\\B$").unwrap();
+    assert(re.find("ab").is_none(), "end of text is a boundary");
+    assert(re.find("ab ").is_some(), "trailing non-word makes EOS a non-boundary");
+    println("word_boundary_ok");
+};

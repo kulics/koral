@@ -311,6 +311,24 @@ given Rune: Parseable {
     public parse(s: String): Result[Self];
 };
 
+/// Parseable conformance: parse a `Bool` from `true` / `false` text.
+given Bool: Parseable {
+    /// Parse `s` as a `Bool`, trimming surrounding whitespace. Only the
+    /// exact lower-case spellings `true` and `false` are accepted.
+    public parse(s: String): Result[Self];
+};
+
+/// Parseable conformance: parse a `Duration` from its compact text form.
+given Duration: Parseable {
+    /// Parse the form `Duration.to_string` emits: `0s`, `150ms`, `1.5s`,
+    /// `1h2m3s`, with an optional leading `-`. The grammar mirrors the
+    /// output grammar exactly: either one sub-second integer with
+    /// `ms`/`us`/`ns`, or an `h`/`m`/`s` composite in that order with an
+    /// optional fraction on the seconds part only. Surrounding whitespace
+    /// is trimmed; anything else is an error.
+    public parse(s: String): Result[Self];
+};
+
 /// Compile patterns into `Regex` values.
 given Regex {
     /// Compile `pattern` into a `Regex`. Flags are spelled INLINE in the

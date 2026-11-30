@@ -1,0 +1,104 @@
+// EXPECT: quoted_ok
+// EXPECT: utf16_ok
+// to_quoted/to_unquoted（Go strconv.Quote/Unquote 形子集：ASCII 控制走 \xHH，
+// 非 ASCII 原样）与 UTF-16 往返（surrogate pair，非成对代理报错）。
+
+using "std" { ... };
+
+let main(): Void = {
+    // ========================================================================
+    // to_quoted
+    // ========================================================================
+    assert("hi".to_quoted() == "\"hi\"", "plain wrapped");
+    assert("".to_quoted() == "\"\"", "empty");
+    assert("a\"b".to_quoted() == "\"a\\\"b\"", "quote escaped");
+    assert("a\\b".to_quoted() == "\"a\\\\b\"", "backslash escaped");
+    assert("a\nb".to_quoted() == "\"a\\nb\"", "newline escaped");
+    assert("a\tb".to_quoted() == "\"a\\tb\"", "tab escaped");
+    assert("a\rb".to_quoted() == "\"a\\rb\"", "cr escaped");
+    assert("\x00".to_quoted() == "\"\\x00\"", "control as \\xHH");
+    assert("\x7f".to_quoted() == "\"\\x7f\"", "DEL as \\xHH");
+    assert("\u{e9}".to_quoted() == "\"\u{e9}\"", "non-ASCII raw");
+    assert("日".to_quoted() == "\"日\"", "CJK raw");
+
+    // ========================================================================
+    // to_unquoted
+    // ========================================================================
+    assert("\"hi\"".to_unquoted().unwrap() == "hi", "plain");
+    assert("\"a\\\"b\"".to_unquoted().unwrap() == "a\"b", "quote escape");
+    assert("\"a\\\\b\"".to_unquoted().unwrap() == "a\\b", "backslash escape");
+    assert("\"a\\nb\"".to_unquoted().unwrap() == "a\nb", "newline escape");
+    assert("\"a\\tb\"".to_unquoted().unwrap() == "a\tb", "tab escape");
+    assert("\"\\x41\"".to_unquoted().unwrap() == "A", "hex escape");
+    assert("\"\"".to_unquoted().unwrap() == "", "empty content");
+
+    // 往返
+    let samples = List[String].new();
+    samples.push("h\u{e9}llo\n\"w\"");
+    samples.push("日本");
+    samples.push("\t\x01");
+    samples.push("");
+    for s in samples then {
+        assert(s.to_quoted().to_unquoted().unwrap() == s, "round-trip");
+    };
+
+    // 坏输入
+    let bad = List[String].new();
+    bad.push("hi");
+    bad.push("\"hi");
+    bad.push("hi\"");
+    bad.push("\"a\\\"");
+    bad.push("\"a\\z\"");
+    bad.push("\"\\x\"");
+    bad.push("\"\\x4\"");
+    for c in bad then {
+        when c.to_unquoted() in {
+            .Ok(_) then assert(false, "should reject \(c)"),
+            .Error(_) then assert(true, "rejects"),
+        };
+    };
+    println("quoted_ok");
+
+    // ========================================================================
+    // UTF-16 往返
+    // ========================================================================
+    let a16 = "a".to_utf16();
+    assert(a16.count() == 1 and a16[0] == 97, "ascii unit");
+    let emoji = "\u{1F600}".to_utf16();
+    assert(emoji.count() == 2, "astral pair");
+    assert(emoji[0] == 0xD83D and emoji[1] == 0xDE00, "surrogate pair values");
+    let bmp = "日".to_utf16();
+    assert(bmp.count() == 1 and bmp[0] == 0x65E5, "BMP unit");
+
+    let src = "a\u{1F600}日";
+    let back = when String.from_utf16(src.to_utf16()) in {
+        .Ok(v) then v,
+        .Error(_) then {
+            assert(false, "utf16 round-trip parse");
+            return;
+        },
+    };
+    assert(back == src, "utf16 round-trip");
+
+    // 非成对代理报错
+    let high_only = List[UInt16].new();
+    high_only.push(0xD83D);
+    when String.from_utf16(high_only) in {
+        .Ok(_) then assert(false, "lone high surrogate"),
+        .Error(_) then assert(true, "lone high surrogate errors"),
+    };
+    let low_only = List[UInt16].new();
+    low_only.push(0xDE00);
+    when String.from_utf16(low_only) in {
+        .Ok(_) then assert(false, "lone low surrogate"),
+        .Error(_) then assert(true, "lone low surrogate errors"),
+    };
+    let bad_pair = List[UInt16].new();
+    bad_pair.push(0xD83D);
+    bad_pair.push(0x0041);
+    when String.from_utf16(bad_pair) in {
+        .Ok(_) then assert(false, "high + non-low"),
+        .Error(_) then assert(true, "high + non-low errors"),
+    };
+    println("utf16_ok");
+};

@@ -17,6 +17,8 @@ let unsafe foreign __koral_close(fd: Int32): Int32;
 
 /// Read from a file descriptor (POSIX read wrapper, unbuffered)
 let unsafe foreign __koral_read(fd: Int32, buf: *UInt8, count: UInt): Int64;
+let unsafe foreign __koral_pread(fd: Int32, buf: *UInt8, count: UInt, offset: Int64): Int64;
+let unsafe foreign __koral_pwrite(fd: Int32, buf: *UInt8, count: UInt, offset: Int64): Int64;
 
 /// Write to a file descriptor (POSIX write wrapper, unbuffered)
 let unsafe foreign __koral_write(fd: Int32, buf: *UInt8, count: UInt): Int64;
@@ -206,6 +208,46 @@ given File {
             return Result[Void].Error(last_error_message());
         };
         return Result[Void].Ok({});
+    };
+
+    /// Read bytes at `offset` into `into` without touching the seek cursor
+    /// (Go `ReaderAt` / pread). Returns how many were read (0 at end of
+    /// file); a negative `offset` is an error.
+    public read_at(self, offset: Int64, into: []mutable UInt8 =): Result[Int] = {
+        if offset < 0 then {
+            return Result[Int].Error("File.read_at negative offset");
+        };
+        let end = into.count();
+        if end == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = unsafe {
+            __koral_pread(self.storage.fd, into.elements(), UInt(end), offset)
+        };
+        if n < 0 then {
+            return Result[Int].Error(last_error_message());
+        };
+        return Result[Int].Ok(Int(n));
+    };
+
+    /// Write bytes from `from` at `offset` without touching the seek cursor
+    /// (Go `WriterAt` / pwrite). Returns how many were written; a negative
+    /// `offset` is an error.
+    public write_at(self, offset: Int64, from: []UInt8 =): Result[Int] = {
+        if offset < 0 then {
+            return Result[Int].Error("File.write_at negative offset");
+        };
+        let end = from.count();
+        if end == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = unsafe {
+            __koral_pwrite(self.storage.fd, from.elements(), UInt(end), offset)
+        };
+        if n < 0 then {
+            return Result[Int].Error(last_error_message());
+        };
+        return Result[Int].Ok(Int(n));
     };
 };
 

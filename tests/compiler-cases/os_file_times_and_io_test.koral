@@ -1,0 +1,116 @@
+// EXPECT: file_times_ok
+// EXPECT: copy_mode_ok
+// EXPECT: pread_pwrite_ok
+// EXPECT: move_path_ok
+// set_file_times（Go Chtimes 形，accessed_time/modified_time 与 FileInfo
+// getter 一字对齐）、copy_file 权限位随内容（Rust fs::copy）、定位读写
+// （Go ReaderAt/WriterAt，不动游标）、move_path（rename 优先）。
+
+using "std/os" { ... };
+using "std/io" { Reader, Writer, SeekOrigin };
+using "std/time" { DateTime };
+
+let main(): Void = {
+    let root = create_temp_dir(temp_dir(), prefix = "os_times_io_").unwrap();
+
+    // ========================================================================
+    // set_file_times：一对时间成对写入
+    // ========================================================================
+    let f = root.join("t.txt");
+    write_text_file(f, content = "x").unwrap();
+    let stamp = DateTime.from_unix_seconds(1_000_000_000);
+    set_file_times(f, accessed_time = stamp, modified_time = stamp).unwrap();
+    let info = file_info(f).unwrap();
+    assert(
+        info.modified_time().to_unix_seconds() == 1_000_000_000,
+        "mtime set",
+    );
+    assert(
+        info.accessed_time().to_unix_seconds() == 1_000_000_000,
+        "atime set",
+    );
+
+    // 两个参数都是必填具名
+    let stamp2 = DateTime.from_unix_seconds(1_000_000_100);
+    set_file_times(f, accessed_time = stamp2, modified_time = stamp2).unwrap();
+    assert(
+        file_info(f).unwrap().modified_time().to_unix_seconds() == 1_000_000_100,
+        "times replace",
+    );
+    println("file_times_ok");
+
+    // ========================================================================
+    // copy_file：内容 + 权限位
+    // ========================================================================
+    let src = root.join("mode_src.txt");
+    write_text_file(src, content = "hello").unwrap();
+    set_permissions(src, Permission.from_mode(384)).unwrap(); // 0600
+    let dst = root.join("mode_dst.txt");
+    copy_file(src, to = dst).unwrap();
+    assert(
+        file_info(dst).unwrap().permissions().mode() == 384,
+        "copy preserves mode bits",
+    );
+    assert(
+        read_text_file(dst).unwrap() == "hello",
+        "copy preserves content",
+    );
+    println("copy_mode_ok");
+
+    // ========================================================================
+    // read_at/write_at：不动游标
+    // ========================================================================
+    let pf = root.join("rw.bin");
+    let pfile = open_file(pf, OpenMode.Write()).unwrap();
+    let wrote = pfile.write_at(0, from = "hello".as_bytes()).unwrap();
+    assert(wrote == 5, "write_at count");
+    let _ = pfile;
+
+    let rfile = open_file(pf, OpenMode.Read()).unwrap();
+    let mutable buf = make_bytes(3);
+    let n = rfile.read_at(1, into = buf).unwrap();
+    assert(n == 3, "read_at count");
+    assert(buf[0] == 101 and buf[1] == 108 and buf[2] == 108, "read_at bytes");
+
+    // 游标未动：从头读仍是完整内容
+    let mutable full = make_bytes(16);
+    let n2 = rfile.read(into = full).unwrap();
+    assert(n2 == 5 and full[0] == 104, "seek cursor untouched");
+
+    // 中段覆写
+    let w2file = open_file(pf, OpenMode.ReadWrite()).unwrap();
+    let w2 = w2file.write_at(1, from = "EL".as_bytes()).unwrap();
+    assert(w2 == 2, "write_at overwrite");
+    let mutable buf2 = make_bytes(5);
+    let n3 = w2file.read_at(0, into = buf2).unwrap();
+    assert(
+        n3 == 5 and buf2[0] == 104 and buf2[1] == 69 and buf2[2] == 76,
+        "overwrite lands at offset",
+    );
+
+    when rfile.read_at(Int64(0) - Int64(1), into = buf) in {
+        .Ok(_) then assert(false, "negative offset"),
+        .Error(_) then assert(true, "negative offset errors"),
+    };
+    println("pread_pwrite_ok");
+
+    // ========================================================================
+    // move_path：rename 优先
+    // ========================================================================
+    let m1 = root.join("mv_src.txt");
+    write_text_file(m1, content = "m").unwrap();
+    let m2 = root.join("mv_dst.txt");
+    move_path(m1, to = m2).unwrap();
+    assert(not path_exists(m1), "file move removes source");
+    assert(path_exists(m2), "file move lands target");
+
+    let d1 = root.join("mv_dir");
+    create_dir_all(d1.join("sub")).unwrap();
+    write_text_file(d1.join("a.txt"), content = "a").unwrap();
+    let d2 = root.join("mv_dir2");
+    move_path(d1, to = d2).unwrap();
+    assert(not path_exists(d1), "dir move removes source");
+    assert(path_exists(d2.join("a.txt")), "dir move keeps tree");
+    assert(path_exists(d2.join("sub")), "dir move keeps subdirs");
+    println("move_path_ok");
+};
