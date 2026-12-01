@@ -498,6 +498,24 @@ Rust 的 `try_` 严格非阻塞且失败即 Err；Koral 的 `try_` 是「可能�
 把带标签的排到末位。收集/判定同族同标签：`glob(against = pattern)` 与
 `glob_matches(name, against = pattern)` 的基准参数拼法一致。
 
+### 程序解析同一套（2026-12-01）
+
+`find_program(name)` 必须与 `Command.spawn` 解析出**同一个程序**：同一个
+解析器、同一条搜索序，任何一侧多搜/少搜一个位置都是 bug（Windows 上
+SearchPath 多搜当前目录、spawn 的首 token 搜索受
+`NoDefaultCurrentDirectoryInExePath` 约制；POSIX 上含 `/` 的直连路径不查
+存在与可执行——两处都是这么歪的）。裁定：
+
+- **裸名**按平台程序搜索序找：POSIX 是 PATH；Windows 是应用目录、当前
+  目录（受 `NoDefaultCurrentDirectoryInExePath` 约制）、系统目录、Windows
+  目录、PATH，无扩展名补 `.exe`（有扩展名原样，不做 PATHEXT 展开）。
+- **含分隔符的名字**是字面路径：必须真实存在、非目录、可执行（POSIX
+  X_OK），相对路径锚定在调用方工作目录——spawn 设了工作目录就锚定子进程
+  的工作目录，与 exec 语义一致。
+- **找不到就是 None / spawn 失败**，不存在「返回一个 spawn 跑不起来的
+  路径」。
+- 出口路径一律 `/` 规范形（Path 契约），平台拼法只活在 syscall 边界。
+
 ### Review Checklist
 
 Before adding or changing a method in `std/`, ask:

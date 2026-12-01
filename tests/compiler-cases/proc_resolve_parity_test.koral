@@ -1,0 +1,111 @@
+// EXPECT: resolve_path_ok
+// EXPECT: resolve_bare_ok
+// EXPECT: resolve_equivalence_ok
+// find_program 与 spawn 同一套解析（std-api-design.md「程序解析同一套」）：
+//   * 含 `/` 的字面路径必须**查存在与可执行**：缺失就是 None。反面症状
+//     （修复前 POSIX）：直连路径原样放行，find_program 对不存在的路径也
+//     返回 Some。
+//   * **等价律**：对任意名字，`find_program(name).is_some()` 与
+//     `spawn(name)` 成功与否必须一致——Windows 上 SearchPath 多搜当前目录
+//     而 spawn 的搜索受 NoDefaultCurrentDirectoryInExePath 约制，修复前两
+//     侧对「当前目录里的裸名」给出相反答案（这条钉不押注哪侧赢，只押注
+//     两侧同答）。
+
+using "std/os" { ... };
+using "std/proc" { ... };
+
+let main(): Int = {
+    let argv = args();
+    if argv.count() > 1 then {
+        // 子进程形态：立刻退出。
+        return 0;
+    };
+    let self_path = argv[0];
+    let work = create_temp_dir(temp_dir(), prefix = "proc_resolve_").unwrap();
+    let exe_name = if is_windows_host() then "koral_resolve_probe.exe" else "koral_resolve_probe";
+    let missing_name = if is_windows_host() then "koral_resolve_missing.exe" else "koral_resolve_missing";
+
+    // ── 字面路径（含分隔符）：存在可执行 → Some；缺失 → None ────────────
+    let probe_bin = work.join(exe_name);
+    copy_file(self_path, to = probe_bin).unwrap();
+    when find_program(probe_bin.to_string()) in {
+        .Some(p) then {
+            assert(
+                p.to_string().contains("koral_resolve_probe"),
+                "literal path resolves to itself, got: \(p.to_string())",
+            );
+        },
+        .None() then panic("an existing literal path must resolve"),
+    };
+    let missing_path = work.join(missing_name);
+    when find_program(missing_path.to_string()) in {
+        .Some(p) then {
+            panic("a missing literal path must not resolve, got: \(p.to_string())")
+        },
+        .None() then {},
+    };
+    println("resolve_path_ok");
+
+    // ── PATH 检索：find 与 spawn 同答 ─────────────────────────────────────
+    let mutable old_path = "";
+    when env("PATH") in {
+        .Some(v) then { old_path = v; },
+        .None() then {},
+    };
+    let path_list = if is_windows_host() then ";" else ":";
+    let _ = set_env("PATH", work.to_string() + path_list + old_path);
+    when find_program(exe_name) in {
+        .Some(_) then {},
+        .None() then panic("PATH-visible bare name must resolve"),
+    };
+    let mut_args = List[String].new();
+    mut_args.push("--resolve-child");
+    when run_command(exe_name, mut_args) in {
+        .Ok(st) then assert(st.is_success(), "resolved bare name spawns"),
+        .Error(e) then panic("find says yes but spawn failed: \(e.message())"),
+    };
+    when find_program(missing_name) in {
+        .Some(_) then panic("a missing bare name must not resolve"),
+        .None() then {},
+    };
+    let mut_missing = List[String].new();
+    mut_missing.push("--resolve-child");
+    when run_command(missing_name, mut_missing) in {
+        .Ok(_) then panic("find says no but spawn succeeded"),
+        .Error(_) then {},
+    };
+    let _ = set_env("PATH", old_path);
+    println("resolve_bare_ok");
+
+    // ── 等价律：当前目录里的裸名，两侧必须同答 ───────────────────────────
+    // 当前目录进不进裸名搜索是平台政策（Windows 受
+    // NoDefaultCurrentDirectoryInExePath 约制）；find 与 spawn 不许分家。
+    let cwd_name = if is_windows_host() then "koral_resolve_cwd_probe.exe" else "koral_resolve_cwd_probe";
+    let cwd_bin = ".".to_path().join(cwd_name);
+    copy_file(self_path, to = cwd_bin).unwrap();
+    let mutable find_says = false;
+    when find_program(cwd_name) in {
+        .Some(_) then { find_says = true; },
+        .None() then {},
+    };
+    let mutable spawn_says = false;
+    let mut_cwd = List[String].new();
+    mut_cwd.push("--resolve-child");
+    when run_command(cwd_name, mut_cwd) in {
+        .Ok(st) then {
+            if st.is_success() then {
+                spawn_says = true;
+            };
+        },
+        .Error(_) then {},
+    };
+    assert(
+        find_says == spawn_says,
+        "find_program and spawn must agree on the current directory, find=\(find_says) spawn=\(spawn_says)",
+    );
+    let _ = remove_file(cwd_bin);
+    println("resolve_equivalence_ok");
+
+    let _ = remove_dir_all(work);
+    return 0;
+};

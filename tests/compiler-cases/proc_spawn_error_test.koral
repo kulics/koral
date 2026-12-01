@@ -27,9 +27,12 @@ let main(): Void = {
         },
     };
 
-    // 无执行权限 → PermissionDenied 分类（POSIX）。
+    // 无执行权限 → PermissionDenied 分类（POSIX）。探针必须落在**真文件
+    // 系统**上（temp_dir()）：WSL 的 /mnt/*（9p/DrvFs）把每个文件都报成
+    // rwxrwxrwx、chmod 无效果，"不可执行" 这个场景在挂载盘上根本不存在
+    // （access(X_OK) 恒真 → 深入 exec 才炸 Exec format error）。
     if not is_windows_host() then {
-        let noexec = "./proc_spawn_noexec_test.bin";
+        let noexec = temp_dir().join("proc_spawn_noexec_test.bin").to_string();
         let _ = write_text_file(noexec, content = "not really a program");
         let _ = set_permissions(noexec.to_path(), Permission.from_mode(0o644));
         when Command.new(noexec).run() in {

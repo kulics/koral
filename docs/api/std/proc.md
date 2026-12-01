@@ -32,7 +32,13 @@ public let terminate_process(pid: UInt32): Result[Void];
 public let is_process_alive(pid: UInt32): Result[Bool];
 
 /// Locate `program` on PATH (or a direct path when it contains a separator),
-/// returning the resolved executable path.
+/// returning the resolved executable path in the canonical `/` form.
+/// **与 `Command.spawn` 同一套解析**：同一个解析器、同一条搜索序——裸名按
+/// 平台程序搜索序找（POSIX：PATH；Windows：应用目录、[当前目录]、系统
+/// 目录、Windows 目录、PATH，无扩展名补 `.exe`），含分隔符的名字是字面
+/// 路径且必须真实可执行（相对路径锚定在调用方；spawn 设了工作目录就锚定
+/// 子进程的工作目录，与 exec 语义一致）。找不到就是 `None`，不会返回一个
+/// spawn 跑不起来的路径。
 public let find_program(program: String): Option[Path];
 
 /// Convenience: synchronously execute a command and return only the exit status.
@@ -101,7 +107,9 @@ public type unsafe sendable mutable StderrPipe;
 /// idiomatic (a watchdog reaps while the spawner continues). The handle
 /// synchronizes its own state: wait/try_wait/pipe takes are safe to call
 /// concurrently; wait is idempotent (every caller observes the same exit
-/// status, exactly one reap) and pipe takes are single-shot.
+/// status, exactly one reap) and pipe takes are single-shot. 释放（`detach`/
+/// drop）与 wait 竞争时释放胜出：wait/try_wait 报
+/// `process already detached`，kill/terminate 幂等 Ok。
 public type unsafe sendable mutable Process;
 
 /// I/O redirection configuration for child process stdin/stdout/stderr.
@@ -296,13 +304,20 @@ given Process {
     public peak_rss_bytes(self): UInt64;
     /// Force-kill the child (SIGKILL). 只杀根进程——孙进程不杀（与
     /// `Command.set_timeout` 的到期杀同语义，文档见 `set_timeout`）。
+    /// 两段式保护：在锁下先看 `waited`/`detached`，已回收或已交出就直接
+    /// Ok（pid 此刻可能已被系统复用，绝不再发信号）；未回收的子进程已退出
+    /// 时同样是 Ok（Windows 走句柄表里的句柄，对已退出进程的终止即成功）。
     public kill(self): Result[Void];
     /// Gracefully terminate the child (SIGTERM; Windows: TerminateProcess).
-    /// 只作用于根进程。
+    /// 只作用于根进程。同 `kill` 的两段式保护：已回收或已交出直接 Ok。
     public terminate(self): Result[Void];
     /// Detach: release this handle's claims (un-taken pipes close now) and
     /// stop tracking the child -- the drop of the handle runs the same
-    /// action. 剩余生命周期归操作系统（父进程退出时收养回收兜底）。
+    /// action. 没回收过的子进程交给后台回收者：POSIX 起线程 `waitpid` 收尸
+    /// （不留僵尸），Windows 关掉句柄表里的句柄（进程对象由系统回收）。
+    /// 释放后本句柄的 wait/try_wait 报 `process already detached`，kill/
+    /// terminate 直接 Ok。收口后再 detach 是幂等无操作（管道照关、已收的
+    /// 状态照读）——同 `Thread.detach` 的「wait 之后是 no-op」。
     public detach(self): Void;
     /// Block until the child process exits, returning its exit status.
     /// Idempotent and thread-safe: any number of threads may call wait()
@@ -311,6 +326,8 @@ given Process {
     /// 两段式（先 `wnowait` 等待、再加锁回收）：第一段 waitpid(WNOWAIT)
     /// 阻塞到子进程退出但**不消费**等待记录——所有等待者同刻醒来；第二段
     /// 在锁下做真回收（首个见到未回收的调用方），其余读记录。
+    /// 释放后的句柄（`detach`/drop）报 `process already detached`：回收已
+    /// 归后台回收者，本句柄不再有可读的退出记录。
     public wait(self): Result[ExitStatus];
     /// Wait for the child process to exit and capture all stdout/stderr output.
     /// Uses __koral_read_all_pipes for concurrent reading to avoid pipe deadlock.
@@ -325,8 +342,9 @@ given Process {
     /// Wait up to `timeout` for the child to exit without blocking longer
     /// （`try_` 语义 = 操作可能不发生：`Some` = 已收口、`None` = 到限仍在跑）。
     /// 零界/负界 = 单发轮询（"结束了吗？"），正界轮询到死线（同
-    /// `Thread.try_wait` 的缺省政策）。句柄状态照常：detach 后报 Error、
-    /// 收口后重复调用回放同一状态。
+    /// `Thread.try_wait` 的缺省政策）。句柄状态照常：释放后的句柄
+    /// （`detach`/drop）报 `process already detached`、收口后重复调用回放
+    /// 同一状态。
     public try_wait(self, timeout: Duration = 0ms): Result[Option[ExitStatus]];
     /// Take ownership of the stdin pipe (only Some when configured as Piped).
     /// Subsequent calls return None (ownership already transferred).

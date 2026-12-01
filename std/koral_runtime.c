@@ -1052,10 +1052,114 @@ char* __koral_getcwd(char* buf, size_t size) {
 // ============================================================================
 // Environment helpers
 // ============================================================================
+// The raw env face is BYTE-FAITHFUL on every platform (env_raw / env_all_raw /
+// set_env raw spellings). POSIX env entries are arbitrary bytes and pass
+// through untouched. Windows env entries are UTF-16 code units and can hold a
+// lone surrogate, so the byte layer there is WTF-8: UTF-8 extended with the
+// 3-byte encodings of unpaired surrogates. Those encodings are invalid UTF-8
+// on purpose -- the strict face rejects them exactly like raw invalid bytes on
+// POSIX -- but they round-trip the UTF-16 block unchanged, which is the
+// fidelity the raw face promises.
+
+#ifdef _WIN32
+
+// WTF-8 decode: byte string -> UTF-16 code units. Malformed input (invalid
+// leading/continuation bytes, overlongs, > U+10FFFF) returns NULL; a
+// surrogate code point decodes as itself -- that is the WTF-8 half of the
+// contract, and what makes a lone-surrogate env entry round-trip. An encoded
+// astral code point becomes a surrogate pair.
+static wchar_t* koral_wtf8_to_wide(const char* s) {
+    size_t len = strlen(s);
+    wchar_t* out = (wchar_t*)malloc((len + 1) * sizeof(wchar_t));
+    if (!out) return NULL;
+    size_t i = 0, j = 0;
+    while (i < len) {
+        unsigned char b0 = (unsigned char)s[i];
+        uint32_t cp;
+        int extra;
+        if (b0 < 0x80) { cp = b0; extra = 0; }
+        else if ((b0 & 0xE0) == 0xC0) { cp = b0 & 0x1F; extra = 1; }
+        else if ((b0 & 0xF0) == 0xE0) { cp = b0 & 0x0F; extra = 2; }
+        else if ((b0 & 0xF8) == 0xF0) { cp = b0 & 0x07; extra = 3; }
+        else { free(out); return NULL; }
+        if (extra > 0 && i + (size_t)extra >= len) { free(out); return NULL; }
+        for (int k = 1; k <= extra; k++) {
+            unsigned char bk = (unsigned char)s[i + k];
+            if ((bk & 0xC0) != 0x80) { free(out); return NULL; }
+            cp = (cp << 6) | (bk & 0x3F);
+        }
+        if ((extra == 1 && cp < 0x80) || (extra == 2 && cp < 0x800) ||
+            (extra == 3 && cp < 0x10000) || cp > 0x10FFFF) {
+            free(out);
+            return NULL;
+        }
+        i += (size_t)extra + 1;
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            out[j++] = (wchar_t)(0xD800 + (cp >> 10));
+            out[j++] = (wchar_t)(0xDC00 + (cp & 0x3FF));
+        } else {
+            out[j++] = (wchar_t)cp;
+        }
+    }
+    out[j] = L'\0';
+    return out;
+}
+
+// WTF-8 encode: UTF-16 code units -> byte string, keeping lone surrogates as
+// their 3-byte encodings (the raw face must not lose them).
+static char* koral_wtf8_from_wide(const wchar_t* w) {
+    size_t wlen = wcslen(w);
+    // Each code unit expands to at most 3 bytes.
+    char* out = (char*)malloc(wlen * 3 + 1);
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < wlen; i++) {
+        uint32_t cp = (uint32_t)w[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < wlen &&
+            w[i + 1] >= 0xDC00 && w[i + 1] <= 0xDFFF) {
+            uint32_t trail = (uint32_t)w[i + 1];
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (trail - 0xDC00);
+            i++;
+        }
+        if (cp < 0x80) {
+            out[j++] = (char)cp;
+        } else if (cp < 0x800) {
+            out[j++] = (char)(0xC0 | (cp >> 6));
+            out[j++] = (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            // BMP -- including a LONE surrogate, which is the point.
+            out[j++] = (char)(0xE0 | (cp >> 12));
+            out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[j++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            out[j++] = (char)(0xF0 | (cp >> 18));
+            out[j++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[j++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    out[j] = '\0';
+    return out;
+}
+
+#endif
 
 int __koral_setenv(const char* name, const char* value) {
 #ifdef _WIN32
-    return _putenv_s(name, value);
+    // Wide entry point: the value's bytes are WTF-8, so a non-UTF-8 value
+    // (a lone-surrogate env entry) survives the round trip byte for byte.
+    wchar_t* wname = koral_wtf8_to_wide(name);
+    if (!wname) return -1;
+    wchar_t* wvalue = koral_wtf8_to_wide(value);
+    if (!wvalue) {
+        free(wname);
+        return -1;
+    }
+    BOOL ok = SetEnvironmentVariableW(wname, wvalue);
+    free(wname);
+    free(wvalue);
+    return ok ? 0 : -1;
 #else
     return setenv(name, value, 1);
 #endif
@@ -1122,7 +1226,40 @@ int32_t __koral_rename(const uint8_t* old_path, const uint8_t* new_path) {
 }
 
 uint8_t* __koral_getenv(const uint8_t* name) {
+#ifdef _WIN32
+    // Wide lookup with a WTF-8 hand-back: the raw bytes of a lone-surrogate
+    // value survive, and a strict UTF-8 read of them fails exactly like a raw
+    // invalid byte string on POSIX. The result lives in a per-thread buffer
+    // until that thread's next lookup (the POSIX shape points into environ
+    // and is equally only valid until the next mutation).
+    wchar_t* wname = koral_wtf8_to_wide((const char*)name);
+    if (!wname) return NULL;
+    DWORD need = GetEnvironmentVariableW(wname, NULL, 0);
+    if (need == 0) {
+        free(wname);
+        return NULL;
+    }
+    wchar_t* wvalue = (wchar_t*)malloc((size_t)need * sizeof(wchar_t));
+    if (!wvalue) {
+        free(wname);
+        return NULL;
+    }
+    DWORD got = GetEnvironmentVariableW(wname, wvalue, need);
+    free(wname);
+    if (got == 0 || got >= need) {
+        free(wvalue);
+        return NULL;
+    }
+    char* value = koral_wtf8_from_wide(wvalue);
+    free(wvalue);
+    if (!value) return NULL;
+    static _Thread_local char* tls_env_value = NULL;
+    free(tls_env_value);
+    tls_env_value = value;
+    return (uint8_t*)tls_env_value;
+#else
     return (uint8_t*)getenv((const char*)name);
+#endif
 }
 
 int32_t __koral_system(const uint8_t* command) {
@@ -2161,18 +2298,26 @@ int32_t __koral_set_file_times(const uint8_t* path, int64_t a_secs, int64_t a_na
 }
 
 // Positioned I/O: the seek cursor is untouched (Go ReaderAt/WriterAt).
+// A CRT fd wraps a SYNCHRONOUS file handle, and ReadFile/WriteFile with an
+// OVERLAPPED offset on such a handle moves the file pointer along anyway --
+// so the pointer is saved and restored around the operation. (The File handle
+// contract is TRANSFER, not SHARE: no concurrent user of the same fd races
+// the restore.)
 int64_t __koral_pread(int32_t fd, uint8_t* buf, uint64_t count, int64_t offset) {
     if (offset < 0) return -1;
     intptr_t raw = _get_osfhandle(fd);
     if (raw == -1) return -1;
     HANDLE h = (HANDLE)raw;
+    __int64 saved = _lseeki64(fd, 0, SEEK_CUR);
     OVERLAPPED ov;
     memset(&ov, 0, sizeof(ov));
     ov.Offset = (DWORD)((uint64_t)offset & 0xFFFFFFFFULL);
     ov.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
     DWORD got = 0;
-    if (!ReadFile(h, buf, (DWORD)count, &got, &ov)) {
-        DWORD err = GetLastError();
+    BOOL ok = ReadFile(h, buf, (DWORD)count, &got, &ov);
+    DWORD err = ok ? 0 : GetLastError();
+    if (saved >= 0) _lseeki64(fd, saved, SEEK_SET);
+    if (!ok) {
         if (err == ERROR_HANDLE_EOF) return 0;
         __koral_win_record_error(err);
         return -1;
@@ -2185,13 +2330,17 @@ int64_t __koral_pwrite(int32_t fd, const uint8_t* buf, uint64_t count, int64_t o
     intptr_t raw = _get_osfhandle(fd);
     if (raw == -1) return -1;
     HANDLE h = (HANDLE)raw;
+    __int64 saved = _lseeki64(fd, 0, SEEK_CUR);
     OVERLAPPED ov;
     memset(&ov, 0, sizeof(ov));
     ov.Offset = (DWORD)((uint64_t)offset & 0xFFFFFFFFULL);
     ov.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
     DWORD wrote = 0;
-    if (!WriteFile(h, buf, (DWORD)count, &wrote, &ov)) {
-        __koral_win_record_error(GetLastError());
+    BOOL ok = WriteFile(h, buf, (DWORD)count, &wrote, &ov);
+    DWORD err = ok ? 0 : GetLastError();
+    if (saved >= 0) _lseeki64(fd, saved, SEEK_SET);
+    if (!ok) {
+        __koral_win_record_error(err);
         return -1;
     }
     return (int64_t)wrote;
@@ -2365,18 +2514,71 @@ int32_t __koral_dirent_type(void* entry) {
 }
 
 int32_t __koral_unsetenv(const uint8_t* name) {
-    return _putenv_s((const char*)name, "") == 0 ? 0 : -1;
+    wchar_t* wname = koral_wtf8_to_wide((const char*)name);
+    if (!wname) return -1;
+    BOOL ok = SetEnvironmentVariableW(wname, NULL);
+    free(wname);
+    return ok ? 0 : -1;
 }
 
 uint8_t** __koral_environ(void) {
-    return (uint8_t**)_environ;
+    // Snapshot the UTF-16 block as WTF-8 `NAME=VALUE` strings in one
+    // allocation (pointer table + blob). The snapshot is per-thread and the
+    // next call replaces it: iteration is safe within one enumeration, the
+    // same "until the next mutation" contract the live `_environ` hand-back
+    // has on POSIX.
+    static _Thread_local uint8_t** tls_envp = NULL;
+    static _Thread_local char* tls_envp_blob = NULL;
+    if (tls_envp) {
+        free(tls_envp);
+        free(tls_envp_blob);
+        tls_envp = NULL;
+        tls_envp_blob = NULL;
+    }
+    wchar_t* block = GetEnvironmentStringsW();
+    if (!block) return NULL;
+
+    int count = 0;
+    size_t blob_bytes = 1;
+    for (wchar_t* p = block; *p; p += wcslen(p) + 1) {
+        count++;
+        blob_bytes += wcslen(p) * 3 + 1;
+    }
+    uint8_t** table = (uint8_t**)malloc((size_t)(count + 1) * sizeof(uint8_t*));
+    char* blob = (char*)malloc(blob_bytes);
+    if (!table || !blob) {
+        free(table);
+        free(blob);
+        FreeEnvironmentStringsW(block);
+        return NULL;
+    }
+    int idx = 0;
+    char* w = blob;
+    for (wchar_t* p = block; *p; p += wcslen(p) + 1) {
+        char* s = koral_wtf8_from_wide(p);
+        if (!s) continue;
+        size_t n = strlen(s);
+        memcpy(w, s, n + 1);
+        table[idx++] = (uint8_t*)w;
+        w += n + 1;
+        free(s);
+    }
+    table[idx] = NULL;
+    FreeEnvironmentStringsW(block);
+    tls_envp = table;
+    tls_envp_blob = blob;
+    return table;
 }
 
 uint64_t __koral_environ_count(void) {
+    // Counted from a private snapshot: the caller's `__koral_environ()` table
+    // must stay valid across this call (env_all_raw iterates the first and
+    // sizes by the second), so this never touches the per-thread one.
+    wchar_t* block = GetEnvironmentStringsW();
+    if (!block) return 0;
     uint64_t count = 0;
-    if (_environ) {
-        while (_environ[count]) count++;
-    }
+    for (wchar_t* p = block; *p; p += wcslen(p) + 1) count++;
+    FreeEnvironmentStringsW(block);
     return count;
 }
 
@@ -2947,6 +3149,7 @@ int32_t __koral_remove_dir_all(const uint8_t* path) {
 #include <sys/resource.h>
 #include <signal.h>
 #include <poll.h>
+#include <pthread.h>
 #if defined(__APPLE__)
 #include <libproc.h>
 #include <sys/sysctl.h>
@@ -2959,6 +3162,23 @@ typedef struct {
     int32_t  stdout_fd;
     int32_t  stderr_fd;
 } KoralProcess;
+
+// --- Windows child-process handle table (defined with the wait operations) ---
+// The table backs every pid-keyed operation on Windows: unlike POSIX, a
+// process object is not addressed by a recyclable pid once you hold a HANDLE,
+// so spawn registers one and kill/wait/try_wait look it up. These declarations
+// come first because the signal and wnowait entry points above the table's
+// definition consult it (implicit declarations would conflict with the static
+// definitions below and fail the build).
+#if defined(_WIN32) || defined(_WIN64)
+static int    koral_process_handle_register(DWORD pid, HANDLE handle);
+static HANDLE koral_process_handle_peek(DWORD pid);
+static HANDLE koral_process_handle_take(DWORD pid);
+static void   koral_process_handle_close(DWORD pid);
+// 0 = terminated through the table handle; -1 = the handle was there but
+// TerminateProcess failed; 1 = no registered handle for this pid.
+static int    koral_process_handle_signal(DWORD pid, int signal);
+#endif
 
 // --- __koral_getpid ---
 
@@ -3002,6 +3222,14 @@ int32_t __koral_send_signal(uint32_t pid, int32_t signal) {
 #if defined(_WIN32) || defined(_WIN64)
     // Windows: only support SIGTERM(15) and SIGKILL(9) via TerminateProcess
     if (signal == 9 || signal == 15) {
+        // A registered child is terminated through its TABLE handle: the pid
+        // of an exited child can be recycled, and an OpenProcess by pid could
+        // then terminate an unrelated process. A process that has already
+        // exited reports success (the call is a no-op).
+        int table_rc = koral_process_handle_signal((DWORD)pid, signal);
+        if (table_rc <= 0) return table_rc;
+        // No table entry: a foreign pid through the pid-keyed free functions
+        // (kill_process and friends) -- inherently racy by contract.
         HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
         if (h == NULL) return -1;
         BOOL ok = TerminateProcess(h, 1);
@@ -3038,13 +3266,25 @@ int32_t __koral_is_alive(uint32_t pid) {
 int32_t __koral_waitpid_wnowait(uint32_t pid) {
 #if defined(_WIN32) || defined(_WIN64)
     HANDLE h = koral_process_handle_peek((DWORD)pid);
-    int using_registry_handle = (h != NULL);
+    HANDLE wait_h = h;
     if (h == NULL) {
-        h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+        wait_h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+    } else {
+        // Wait on a DUPLICATE, never on the registry handle itself: this call
+        // runs outside the storage lock, and a concurrent reap can take the
+        // entry and close that handle while we are blocked on it. If the
+        // entry is already gone by the time we duplicate, the child is being
+        // reaped and the caller's locked second phase reads the record.
+        HANDLE dup = NULL;
+        if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup,
+                             0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            return -1;
+        }
+        wait_h = dup;
     }
-    if (h == NULL) return -1;
-    DWORD wait_result = WaitForSingleObject(h, INFINITE);
-    if (!using_registry_handle) CloseHandle(h);
+    if (wait_h == NULL) return -1;
+    DWORD wait_result = WaitForSingleObject(wait_h, INFINITE);
+    CloseHandle(wait_h);
     return (wait_result == WAIT_OBJECT_0) ? 0 : -1;
 #else
     // waitid(WNOWAIT) 而非 waitpid(WNOWAIT)：POSIX 把 WNOWAIT 留给 waitid，
@@ -3063,23 +3303,326 @@ int32_t __koral_waitpid_wnowait(uint32_t pid) {
 #endif
 }
 
-// PATH resolver lives with __koral_spawn below; forward-declared for find_program.
-static char* __koral_resolve_program(const char* program, char* const* envp, const char* cwd);
+// --- Program resolution: one search order for spawn AND find_program ---
+// `__koral_resolve_program` is the ONLY place a program name becomes a path.
+// spawn execs its result; find_program reports it. Both must answer the same
+// question -- "which file would this program name run?" -- so any divergence
+// between them (SearchPathA answering from the current directory when the
+// spawn search would not, a direct path accepted without an existence check)
+// is a bug in one of them.
+//
+// `envp` is the child's complete environment (PATH taken from it) or NULL for
+// the caller's own; `cwd` is where the child's relative paths resolve (NULL =
+// the caller's current directory). The result is a malloc'd UTF-8 path in the
+// canonical `/` form, or NULL with errno set.
+
+#if defined(_WIN32) || defined(_WIN64)
+
+// The Windows spellings of the canonical path helpers: paths live as UTF-16
+// inside the checks (non-ASCII names must resolve) and come out as `/`-formed
+// UTF-8, the form every Path in Koral is kept in.
+static int koral_win_is_file(const wchar_t* wpath) {
+    DWORD attrs = GetFileAttributesW(wpath);
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static char* koral_win_slash_utf8(const wchar_t* wpath) {
+    char* utf8 = __koral_wide_to_utf8(wpath);
+    if (!utf8) return NULL;
+    for (char* p = utf8; *p; p++) {
+        if (*p == '\\') *p = '/';
+    }
+    return utf8;
+}
+
+// Try `dir + base` (and the caller's `base` spelling) and report the first
+// real file. Returns malloc'd UTF-8 or NULL.
+static char* koral_win_try_candidate(const wchar_t* dir, const wchar_t* base) {
+    wchar_t cand[MAX_PATH * 4];
+    if (dir && dir[0]) {
+        if (_snwprintf(cand, MAX_PATH * 4, L"%s\\%s", dir, base) > 0 &&
+            koral_win_is_file(cand)) {
+            return koral_win_slash_utf8(cand);
+        }
+    } else {
+        if (_snwprintf(cand, MAX_PATH * 4, L"%s", base) > 0 &&
+            koral_win_is_file(cand)) {
+            return koral_win_slash_utf8(cand);
+        }
+    }
+    return NULL;
+}
+
+static char* __koral_resolve_program(const char* program, char* const* envp, const char* cwd) {
+    if (!program || !program[0]) {
+        errno = ENOENT;
+        return NULL;
+    }
+    wchar_t* wname = __koral_utf8_to_wide(program);
+    if (!wname) return NULL;
+
+    int has_sep = wcschr(wname, L'/') != NULL || wcschr(wname, L'\\') != NULL;
+    int rooted = wname[0] == L'/' || wname[0] == L'\\' ||
+                 (wname[0] != L'\0' && wname[1] == L':');
+
+    // A name with a directory component is a literal path -- no search, no
+    // `.exe` appending -- and must exist to resolve at all (the POSIX side
+    // checks the same way). Relative spellings anchor where the child's
+    // working directory will be, exactly like exec.
+    if (has_sep || rooted) {
+        wchar_t full[MAX_PATH * 4];
+        const wchar_t* target = wname;
+        wchar_t* wcwd = NULL;
+        if (!rooted) {
+            if (cwd && cwd[0]) {
+                wcwd = __koral_utf8_to_wide(cwd);
+            } else {
+                wcwd = (wchar_t*)malloc((MAX_PATH * 4) * sizeof(wchar_t));
+                if (wcwd && GetCurrentDirectoryW(MAX_PATH * 4, wcwd) == 0) {
+                    free(wcwd);
+                    wcwd = NULL;
+                }
+            }
+            if (wcwd) {
+                if (_snwprintf(full, MAX_PATH * 4, L"%s\\%s", wcwd, wname) > 0) {
+                    target = full;
+                }
+                free(wcwd);
+            }
+        }
+        wchar_t norm[MAX_PATH * 4];
+        wcsncpy(norm, target, MAX_PATH * 4 - 1);
+        norm[MAX_PATH * 4 - 1] = L'\0';
+        for (wchar_t* p = norm; *p; p++) {
+            if (*p == L'/') *p = L'\\';
+        }
+        char* result = koral_win_is_file(norm) ? koral_win_slash_utf8(norm) : NULL;
+        free(wname);
+        if (!result) errno = ENOENT;
+        return result;
+    }
+
+    // Bare name: the same rules CreateProcess resolves its first command-line
+    // token with -- an extensionless name gets `.exe` appended (a name with an
+    // extension is tried as spelled; PATHEXT does not participate), and the
+    // search order is the application directory, the current directory
+    // (unless NoDefaultCurrentDirectoryInExePath disables it), the system and
+    // Windows directories, then PATH. The current directory is NOT silently
+    // searched before PATH: the hardening variable governs it, and both the
+    // spawn and the lookup see the same answer.
+    wchar_t base[MAX_PATH + 8];
+    if (wcschr(wname, L'.')) {
+        wcsncpy(base, wname, MAX_PATH + 7);
+        base[MAX_PATH + 7] = L'\0';
+    } else {
+        _snwprintf(base, MAX_PATH + 8, L"%s.exe", wname);
+    }
+
+    // 1) the directory the running executable loaded from
+    {
+        wchar_t mod[MAX_PATH * 4];
+        DWORD n = GetModuleFileNameW(NULL, mod, MAX_PATH * 4);
+        if (n > 0 && n < MAX_PATH * 4) {
+            wchar_t* slash = wcsrchr(mod, L'\\');
+            if (slash) {
+                *slash = L'\0';
+                char* hit = koral_win_try_candidate(mod, base);
+                if (hit) {
+                    free(wname);
+                    return hit;
+                }
+            }
+        }
+    }
+
+    // 2) the current directory, unless the hardening variable says no
+    {
+        wchar_t probe[2];
+        DWORD n = GetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", probe, 2);
+        int skip_cwd = (n > 0 && probe[0] != L'\0');
+        if (!skip_cwd) {
+            wchar_t cwdw[MAX_PATH * 4];
+            if (GetCurrentDirectoryW(MAX_PATH * 4, cwdw) != 0) {
+                char* hit = koral_win_try_candidate(cwdw, base);
+                if (hit) {
+                    free(wname);
+                    return hit;
+                }
+            }
+        }
+    }
+
+    // 3) the system directory, 4) the Windows directory
+    {
+        wchar_t sysdir[MAX_PATH * 4];
+        if (GetSystemDirectoryW(sysdir, MAX_PATH * 4) > 0) {
+            char* hit = koral_win_try_candidate(sysdir, base);
+            if (hit) {
+                free(wname);
+                return hit;
+            }
+        }
+        wchar_t windir[MAX_PATH * 4];
+        if (GetWindowsDirectoryW(windir, MAX_PATH * 4) > 0) {
+            char* hit = koral_win_try_candidate(windir, base);
+            if (hit) {
+                free(wname);
+                return hit;
+            }
+        }
+    }
+
+    // 5) PATH -- the child's (`envp`) when given, else ours.
+    {
+        wchar_t* wpath = NULL;
+        if (envp) {
+            for (int i = 0; envp[i]; i++) {
+                if (strncmp(envp[i], "PATH=", 5) == 0) {
+                    wpath = __koral_utf8_to_wide(envp[i] + 5);
+                    break;
+                }
+            }
+        } else {
+            DWORD need = GetEnvironmentVariableW(L"PATH", NULL, 0);
+            if (need > 0 && need < MAX_PATH * 4 * 4) {
+                wpath = (wchar_t*)malloc(need * sizeof(wchar_t));
+                if (wpath && GetEnvironmentVariableW(L"PATH", wpath, need) == 0) {
+                    free(wpath);
+                    wpath = NULL;
+                }
+            }
+        }
+        if (wpath) {
+            wchar_t* p = wpath;
+            while (*p) {
+                wchar_t* sep = wcschr(p, L';');
+                size_t len = sep ? (size_t)(sep - p) : wcslen(p);
+                wchar_t dir[MAX_PATH * 4];
+                if (len > 0 && len < MAX_PATH * 4) {
+                    // An empty PATH entry is skipped here; it would mean "the
+                    // current directory", which step 2 already covered under
+                    // the same rules.
+                    memcpy(dir, p, len * sizeof(wchar_t));
+                    dir[len] = L'\0';
+                    size_t dl = wcslen(dir);
+                    while (dl > 0 && (dir[dl - 1] == L'\\' || dir[dl - 1] == L'/')) {
+                        dir[--dl] = L'\0';
+                    }
+                    if (dl > 0) {
+                        char* hit = koral_win_try_candidate(dir, base);
+                        if (hit) {
+                            free(wpath);
+                            free(wname);
+                            return hit;
+                        }
+                    }
+                }
+                if (!sep) break;
+                p = sep + 1;
+            }
+            free(wpath);
+        }
+    }
+
+    free(wname);
+    errno = ENOENT;
+    return NULL;
+}
+
+#else  // POSIX
+
+static char* __koral_resolve_program(const char* program, char* const* envp, const char* cwd) {
+    if (!program || !program[0]) {
+        errno = ENOENT;
+        return NULL;
+    }
+    if (strchr(program, '/')) {
+        // A direct path resolves against the child's cwd (like exec) and must
+        // be a real, executable file -- a name that would fail the exec is a
+        // lookup miss here, not a path handed back to fail later.
+        char check[4096];
+        const char* target = program;
+        if (program[0] != '/' && cwd && cwd[0]) {
+            int n = snprintf(check, sizeof(check), "%s/%s", cwd, program);
+            if (n > 0 && n < (int)sizeof(check)) target = check;
+        }
+        struct stat st;
+        if (stat(target, &st) == 0 && !S_ISDIR(st.st_mode) && access(target, X_OK) == 0) {
+            return strdup(program);
+        }
+        errno = (stat(target, &st) == 0) ? EACCES : ENOENT;
+        return NULL;
+    }
+
+    const char* path_val = NULL;
+    if (envp) {
+        for (int i = 0; envp[i]; i++) {
+            if (strncmp(envp[i], "PATH=", 5) == 0) {
+                path_val = envp[i] + 5;
+                break;
+            }
+        }
+    } else {
+        path_val = getenv("PATH");
+    }
+    char default_path[256];
+    if (!path_val) {
+        // execvp with an unset PATH falls back to the system default.
+#if defined(_CS_PATH)
+        size_t n = confstr(_CS_PATH, default_path, sizeof(default_path));
+        if (n == 0 || n > sizeof(default_path)) {
+            strcpy(default_path, "/bin:/usr/bin");
+        }
+#else
+        strcpy(default_path, "/bin:/usr/bin");
+#endif
+        path_val = default_path;
+    }
+
+    char candidate[4096];
+    int saw_eacces = 0;
+    const char* p = path_val;
+    for (;;) {
+        const char* sep = strchr(p, ':');
+        int entry_len = sep ? (int)(sep - p) : (int)strlen(p);
+        int n;
+        if (entry_len == 0) {
+            // An empty PATH entry means the current directory (the child's,
+            // once cwd is applied).
+            n = (cwd && cwd[0])
+                ? snprintf(candidate, sizeof(candidate), "%s/%s", cwd, program)
+                : snprintf(candidate, sizeof(candidate), "%s", program);
+        } else if (p[0] == '/') {
+            n = snprintf(candidate, sizeof(candidate), "%.*s/%s", entry_len, p, program);
+        } else {
+            n = (cwd && cwd[0])
+                ? snprintf(candidate, sizeof(candidate), "%s/%.*s/%s", cwd, entry_len, p, program)
+                : snprintf(candidate, sizeof(candidate), "%.*s/%s", entry_len, p, program);
+        }
+        if (n > 0 && n < (int)sizeof(candidate)) {
+            struct stat st;
+            if (stat(candidate, &st) == 0) {
+                if (!S_ISDIR(st.st_mode) && access(candidate, X_OK) == 0) {
+                    return strdup(candidate);
+                }
+                saw_eacces = 1;
+            }
+        }
+        if (!sep) break;
+        p = sep + 1;
+    }
+    errno = saw_eacces ? EACCES : ENOENT;
+    return NULL;
+}
+
+#endif
 
 // --- __koral_find_program ---
-// PATH search for a bare program name (or a direct path check when the name
-// contains a separator). Writes the resolved path as UTF-8 into out_buf and
-// returns 0; returns -1 with the buffer untouched when not found.
+// The public lookup: the same resolver spawn execs with. Writes the resolved
+// `/`-formed UTF-8 path into out_buf and returns 0; returns -1 untouched when
+// the program does not resolve.
 int32_t __koral_find_program(const char* name, char* out_buf, uint64_t out_len) {
     if (name == NULL || out_buf == NULL || out_len == 0) return -1;
-#if defined(_WIN32) || defined(_WIN64)
-    char full[MAX_PATH * 4];
-    DWORD n = SearchPathA(NULL, name, ".exe", (DWORD)sizeof(full), full, NULL);
-    if (n == 0 || n >= (DWORD)sizeof(full)) return -1;
-    if ((uint64_t)n + 1 > out_len) return -1;
-    memcpy(out_buf, full, (size_t)n + 1);
-    return 0;
-#else
     char* resolved = __koral_resolve_program(name, NULL, NULL);
     if (resolved == NULL) return -1;
     size_t n = strlen(resolved);
@@ -3090,7 +3633,6 @@ int32_t __koral_find_program(const char* name, char* out_buf, uint64_t out_len) 
     memcpy(out_buf, resolved, n + 1);
     free(resolved);
     return 0;
-#endif
 }
 
 // --- Wait operations ---
@@ -3176,7 +3718,71 @@ static void koral_process_handle_close(DWORD pid) {
     }
 }
 
+// Terminate a registered child through its table handle. The lookup and the
+// TerminateProcess call run under the table lock, so the reap path (which
+// removes the entry exclusively) can never close the handle underneath us.
+static int koral_process_handle_signal(DWORD pid, int signal) {
+    (void)signal;
+    if (pid == 0) return -1;
+
+    int rc = 1;
+    AcquireSRWLockShared(&g_koral_process_handle_lock);
+    for (int i = 0; i < KORAL_PROCESS_HANDLE_CAPACITY; i++) {
+        if (g_koral_process_handles[i].pid == pid) {
+            if (g_koral_process_handles[i].handle == NULL) break;
+            // TerminateProcess on an already-exited process reports success,
+            // which is exactly the "already exited => OK" contract.
+            rc = TerminateProcess(g_koral_process_handles[i].handle, 1) ? 0 : -1;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_koral_process_handle_lock);
+    return rc;
+}
+
 #endif
+
+#if !defined(_WIN32) && !defined(_WIN64)
+// The detached reaper's body: consume the wait record of one pid and exit.
+// The arg is the pid itself -- the thread holds nothing else (it may run from
+// the Drop of the last handle, where resurrecting Koral state is forbidden).
+static void* koral_reap_thread(void* arg) {
+    uint32_t pid = (uint32_t)(uintptr_t)arg;
+    int status;
+    while (waitpid((pid_t)pid, &status, 0) < 0) {
+        if (errno != EINTR) break;  // ECHILD: reaped elsewhere, nothing to do
+    }
+    return NULL;
+}
+#endif
+
+// --- __koral_reap_detached ---
+// Hand an unreaped child to a reclaimer when its handle is dropped or
+// detached. POSIX: a detached pthread blocks in waitpid and consumes the wait
+// record, so no zombie outlives the handle. Windows: a process object needs
+// no reaping -- closing the table handle reclaims it. Called only when the
+// child has not been reaped, and takes no reference on any Koral object (it
+// runs from Drop), so it captures nothing but the pid.
+void __koral_reap_detached(uint32_t pid) {
+#if defined(_WIN32) || defined(_WIN64)
+    koral_process_handle_close((DWORD)pid);
+#else
+    {
+        pthread_t thread;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        int rc = pthread_create(&thread, &attr, koral_reap_thread, (void*)(uintptr_t)pid);
+        pthread_attr_destroy(&attr);
+        if (rc != 0) {
+            // Out of threads: reap inline rather than leave a zombie. This
+            // can block until the child exits, but only on this failure path.
+            int status;
+            while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+    }
+#endif
+}
 
 // Normalize ru_maxrss to bytes. The unit is platform-dependent:
 // macOS reports bytes, Linux/BSD report kilobytes.
@@ -3360,6 +3966,9 @@ int32_t __koral_spawn(
     HANDLE stdout_file = INVALID_HANDLE_VALUE;
     HANDLE stderr_file = INVALID_HANDLE_VALUE;
     SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    // Declared up front: the resolver-miss path exits through `fail:` with the
+    // same classification a missing module gets from CreateProcessW.
+    int32_t win_spawn_code = -1;
 
     // Create pipes as needed
     if (stdin_mode == 1) {
@@ -3482,7 +4091,9 @@ int32_t __koral_spawn(
         // CreateProcessW reject the block outright.
         size_t total = (envc == 0) ? 2 : 1;  // trailing extra null(s)
         for (int i = 0; i < envc; i++) {
-            wchar_t* wentry = __koral_utf8_to_wide((const char*)envp[i]);
+            // WTF-8, not strict UTF-8: the byte-faithful raw env face can
+            // carry a lone-surrogate entry into the child's block unchanged.
+            wchar_t* wentry = koral_wtf8_to_wide((const char*)envp[i]);
             if (!wentry) {
                 free(wcmdline);
                 free(wprogram);
@@ -3501,7 +4112,9 @@ int32_t __koral_spawn(
         }
         wchar_t* p = env_block;
         for (int i = 0; i < envc; i++) {
-            wchar_t* wentry = __koral_utf8_to_wide((const char*)envp[i]);
+            // WTF-8, not strict UTF-8: the byte-faithful raw env face can
+            // carry a lone-surrogate entry into the child's block unchanged.
+            wchar_t* wentry = koral_wtf8_to_wide((const char*)envp[i]);
             if (!wentry) {
                 free(env_block);
                 free(wcmdline);
@@ -3547,48 +4160,36 @@ int32_t __koral_spawn(
     else si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
 
     memset(&pi, 0, sizeof(pi));
-    // lpApplicationName stays NULL for BARE names on purpose: the module name
-    // is the first token of the command line, and only THAT spelling is
-    // searched against the application directory, the system directories and
-    // PATH (and gets `.exe` appended). Passing the bare name as
-    // lpApplicationName skips the PATH search entirely, so `Command.new("sh")`
-    // could never work.
+    // Resolve the program through the SAME resolver find_program reports
+    // with -- one search order for both -- and hand CreateProcessW the
+    // resolved path as lpApplicationName, so it performs no search of its
+    // own and can never disagree with the lookup. The command line keeps the
+    // caller's spelling, so the child's argv[0] is unchanged.
     //
-    // A name WITH a directory component is a different case: the first-token
-    // resolution does not reliably find a relative spelling like
-    // `bin/samples/cat.exe` (while `./bin/...` and absolute forms work), so
-    // anchor it at the current directory and pass it as lpApplicationName
-    // explicitly. The command line keeps the caller's spelling, so the child's
-    // argv[0] is unchanged. Anchoring is best-effort: on failure fall back to
-    // the NULL form and let CreateProcess report its own error.
+    // A name that does not resolve is the same failure CreateProcess reports
+    // for a missing module (mapped to the "program not found" spawn class).
+    char* resolved = __koral_resolve_program(
+        (const char*)program,
+        (envc >= 0) ? (char* const*)envp : NULL,
+        (cwd && cwd[0]) ? (const char*)cwd : NULL);
     wchar_t* wmodule = NULL;
-    {
-        const char* prog = (const char*)program;
-        int has_sep = strchr(prog, '/') != NULL || strchr(prog, '\\') != NULL;
-        int rooted = prog[0] == '/' || prog[0] == '\\'
-            || (prog[0] != '\0' && prog[1] == ':');
-        if (has_sep && !rooted) {
-            wchar_t* wrel = __koral_utf8_to_wide(prog);
-            if (wrel) {
-                for (wchar_t* p = wrel; *p; p++) {
-                    if (*p == L'/') *p = L'\\';
-                }
-                DWORD need = GetCurrentDirectoryW(0, NULL);
-                wchar_t* cwd = (need != 0) ? (wchar_t*)malloc(need * sizeof(wchar_t)) : NULL;
-                DWORD got = (cwd != NULL) ? GetCurrentDirectoryW(need, cwd) : 0;
-                if (got != 0 && got < need) {
-                    size_t cl = wcslen(cwd), wl = wcslen(wrel);
-                    wmodule = (wchar_t*)malloc((cl + 1 + wl + 1) * sizeof(wchar_t));
-                    if (wmodule) {
-                        memcpy(wmodule, cwd, cl * sizeof(wchar_t));
-                        wmodule[cl] = L'\\';
-                        memcpy(wmodule + cl + 1, wrel, (wl + 1) * sizeof(wchar_t));
-                    }
-                }
-                if (cwd) free(cwd);
-                free(wrel);
+    if (resolved) {
+        wmodule = __koral_utf8_to_wide(resolved);
+        free(resolved);
+        if (wmodule) {
+            for (wchar_t* p = wmodule; *p; p++) {
+                if (*p == L'/') *p = L'\\';
             }
         }
+    }
+    if (!wmodule) {
+        __koral_win_record_error(ERROR_FILE_NOT_FOUND);
+        win_spawn_code = -2;
+        free(wcmdline);
+        free(wprogram);
+        free(wwork_dir);
+        if (env_block) free(env_block);
+        goto fail;
     }
     BOOL ok = CreateProcessW(
         wmodule, wcmdline, NULL, NULL, TRUE,
@@ -3597,7 +4198,6 @@ int32_t __koral_spawn(
     );
     // Read the thread's last-error slot before the frees below can spend it.
     DWORD spawn_err = ok ? 0 : GetLastError();
-    int32_t win_spawn_code = -1;
 
     free(wcmdline);
     free(wprogram);
@@ -3649,82 +4249,6 @@ fail:
 }
 
 #else  // POSIX
-
-// Resolve a bare program name through the PATH the child will see, exactly the
-// way execvp would, so an explicit environment block no longer disables PATH
-// search. `envp` is the child's complete environment, or NULL to inherit the
-// caller's. `cwd` (when set) is where relative PATH entries resolve against,
-// because the fork+exec child chdir()s before exec. Returns a malloc'd path
-// (with a '/' in it, so spawn never re-searches) or NULL with errno set.
-static char* __koral_resolve_program(const char* program, char* const* envp, const char* cwd) {
-    if (!program || !program[0]) {
-        errno = ENOENT;
-        return NULL;
-    }
-    if (strchr(program, '/')) {
-        return strdup(program);
-    }
-
-    const char* path_val = NULL;
-    if (envp) {
-        for (int i = 0; envp[i]; i++) {
-            if (strncmp(envp[i], "PATH=", 5) == 0) {
-                path_val = envp[i] + 5;
-                break;
-            }
-        }
-    } else {
-        path_val = getenv("PATH");
-    }
-    char default_path[256];
-    if (!path_val) {
-        // execvp with an unset PATH falls back to the system default.
-#if defined(_CS_PATH)
-        size_t n = confstr(_CS_PATH, default_path, sizeof(default_path));
-        if (n == 0 || n > sizeof(default_path)) {
-            strcpy(default_path, "/bin:/usr/bin");
-        }
-#else
-        strcpy(default_path, "/bin:/usr/bin");
-#endif
-        path_val = default_path;
-    }
-
-    char candidate[4096];
-    int saw_eacces = 0;
-    const char* p = path_val;
-    for (;;) {
-        const char* sep = strchr(p, ':');
-        int entry_len = sep ? (int)(sep - p) : (int)strlen(p);
-        int n;
-        if (entry_len == 0) {
-            // An empty PATH entry means the current directory (the child's,
-            // once cwd is applied).
-            n = (cwd && cwd[0])
-                ? snprintf(candidate, sizeof(candidate), "%s/%s", cwd, program)
-                : snprintf(candidate, sizeof(candidate), "%s", program);
-        } else if (p[0] == '/') {
-            n = snprintf(candidate, sizeof(candidate), "%.*s/%s", entry_len, p, program);
-        } else {
-            n = (cwd && cwd[0])
-                ? snprintf(candidate, sizeof(candidate), "%s/%.*s/%s", cwd, entry_len, p, program)
-                : snprintf(candidate, sizeof(candidate), "%.*s/%s", entry_len, p, program);
-        }
-        if (n > 0 && n < (int)sizeof(candidate)) {
-            struct stat st;
-            if (stat(candidate, &st) == 0) {
-                if (!S_ISDIR(st.st_mode) && access(candidate, X_OK) == 0) {
-                    return strdup(candidate);
-                }
-                saw_eacces = 1;
-            }
-        }
-        if (!sep) break;
-        p = sep + 1;
-    }
-    errno = saw_eacces ? EACCES : ENOENT;
-    return NULL;
-}
 
 int32_t __koral_spawn(
     const uint8_t* program,
@@ -4084,6 +4608,10 @@ typedef struct {
     int32_t fd;
     DynBuf* buf;
     int error;
+    // Set by the coordinating thread before it cancels this reader's blocked
+    // read (grace deadline reached). The reader treats the resulting read
+    // failure as a clean stop, not a pipe error.
+    volatile LONG stopping;
 } KoralPipeReadThreadCtx;
 
 static DWORD WINAPI __koral_read_pipe_thread_win(LPVOID arg) {
@@ -4093,6 +4621,10 @@ static DWORD WINAPI __koral_read_pipe_thread_win(LPVOID arg) {
     while (1) {
         int64_t n = __koral_pipe_read(ctx->fd, tmp, sizeof(tmp));
         if (n < 0) {
+            // A read cancelled by CancelSynchronousIo (deadline stop) or
+            // failed on a pipe whose write end is gone: either way, if a stop
+            // was requested this is the clean exit.
+            if (InterlockedCompareExchange(&ctx->stopping, 0, 0) != 0) return 0;
             ctx->error = 1;
             return 1;
         }
@@ -4103,6 +4635,18 @@ static DWORD WINAPI __koral_read_pipe_thread_win(LPVOID arg) {
             ctx->error = 1;
             return 1;
         }
+        if (InterlockedCompareExchange(&ctx->stopping, 0, 0) != 0) return 0;
+    }
+}
+
+// Unblock a reader thread stuck in its blocking read. CancelSynchronousIo can
+// miss when the thread is between reads (ERROR_NOT_FOUND), so retry until the
+// thread is actually gone -- the stopping flag makes the next read return at
+// once anyway.
+static void koral_stop_pipe_reader(HANDLE thread, KoralPipeReadThreadCtx* ctx) {
+    InterlockedExchange(&ctx->stopping, 1);
+    while (WaitForSingleObject(thread, 10) == WAIT_TIMEOUT) {
+        CancelSynchronousIo(thread);
     }
 }
 #endif
@@ -4145,18 +4689,32 @@ int32_t __koral_read_all_pipes(int32_t stdout_fd, int32_t stderr_fd,
             ctxs[nthreads].fd = fds_arr[i];
             ctxs[nthreads].buf = bufs_arr[i];
             ctxs[nthreads].error = 0;
+            ctxs[nthreads].stopping = 0;
             threads[nthreads] = CreateThread(NULL, 0, __koral_read_pipe_thread_win, &ctxs[nthreads], 0, NULL);
             if (threads[nthreads] == NULL) {
+                // Unwind the readers already running: they are blocked in a
+                // read on a pipe nobody will write to any more, so they must
+                // be cancelled, not joined.
                 for (int j = 0; j < nthreads; j++) {
-                    WaitForSingleObject(threads[j], INFINITE);
+                    koral_stop_pipe_reader(threads[j], &ctxs[j]);
                     CloseHandle(threads[j]);
                 }
                 goto fail;
             }
             nthreads++;
         }
+        // The fds belong to the caller on every path out of here: a timeout
+        // stops the readers and reports it (the caller closes its read ends
+        // once its grace period is spent). Closing them here instead left the
+        // caller double-closing CRT fds -- and with them recycled under us.
         uint64_t start_ticks = GetTickCount64();
+        int timed_out_now = 0;
         for (int i = 0; i < nthreads; i++) {
+            if (timed_out_now) {
+                koral_stop_pipe_reader(threads[i], &ctxs[i]);
+                CloseHandle(threads[i]);
+                continue;
+            }
             DWORD wait_ms = INFINITE;
             if (timeout_ms >= 0) {
                 uint64_t elapsed = GetTickCount64() - start_ticks;
@@ -4168,11 +4726,10 @@ int32_t __koral_read_all_pipes(int32_t stdout_fd, int32_t stderr_fd,
             }
             DWORD wr = WaitForSingleObject(threads[i], wait_ms);
             if (wr == WAIT_TIMEOUT) {
-                // 宽限到点：关闭读端让读者线程退出，再回收。
+                // 宽限到点：停读（取消阻塞读），带回已读数据返回。
                 if (out_timed_out != NULL) *out_timed_out = 1;
-                if (stdout_fd >= 0) __koral_pipe_close(stdout_fd);
-                if (stderr_fd >= 0) __koral_pipe_close(stderr_fd);
-                WaitForSingleObject(threads[i], INFINITE);
+                timed_out_now = 1;
+                koral_stop_pipe_reader(threads[i], &ctxs[i]);
             }
             CloseHandle(threads[i]);
         }
@@ -5703,8 +6260,13 @@ struct koral_sockaddr_un {
 };
 
 int64_t __koral_socket_create_unix(void) {
+    koral_ensure_wsa();
     SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
-    return (s == INVALID_SOCKET) ? -1 : (int64_t)s;
+    if (s == INVALID_SOCKET) {
+        errno = WSAGetLastError();
+        return -1;
+    }
+    return (int64_t)s;
 }
 
 static int32_t __koral_sockaddr_un(struct koral_sockaddr_un* out, int* out_len,
@@ -5725,19 +6287,31 @@ int32_t __koral_socket_bind_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
     struct koral_sockaddr_un addr;
     int len = 0;
     if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
-    return bind((SOCKET)fd, (const struct sockaddr*)&addr, len) == 0 ? 0 : -1;
+    if (bind((SOCKET)fd, (const struct sockaddr*)&addr, len) == SOCKET_ERROR) {
+        errno = WSAGetLastError();
+        return -1;
+    }
+    return 0;
 }
 
 int32_t __koral_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
     struct koral_sockaddr_un addr;
     int len = 0;
     if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
-    return connect((SOCKET)fd, (const struct sockaddr*)&addr, len) == 0 ? 0 : -1;
+    if (connect((SOCKET)fd, (const struct sockaddr*)&addr, len) == SOCKET_ERROR) {
+        errno = WSAGetLastError();
+        return -1;
+    }
+    return 0;
 }
 
 int64_t __koral_socket_accept_unix(int64_t fd) {
     SOCKET s = accept((SOCKET)fd, NULL, NULL);
-    return (s == INVALID_SOCKET) ? -1 : (int64_t)s;
+    if (s == INVALID_SOCKET) {
+        errno = WSAGetLastError();
+        return -1;
+    }
+    return (int64_t)s;
 }
 
 int64_t __koral_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
@@ -5812,10 +6386,28 @@ int32_t __koral_socket_getsockopt(int64_t fd, int32_t level, int32_t optname,
 
 
 // --- TCP keepalive knobs (typed face) ---
-// The switch is portable; the timing knobs (idle/interval/count) are not
-// drivable through portable winsock calls (they need SIO_KEEPALIVE_VALS with
-// BOTH timings at once and offer no getter), so they report unsupported and
-// the set_socket_option escape hatch covers them.
+// The switch is portable; the timing knobs ride the TCP_KEEPIDLE /
+// TCP_KEEPINTVL / TCP_KEEPCNT socket options (Windows 10 1709+), which the
+// pre-Win10 SIO_KEEPALIVE_VALS-only era made unavailable. The platform unit
+// is SECONDS on every side; the API unit is milliseconds, converted here
+// (a request rounds up to the next whole second, so an idle time is never
+// silently shortened).
+#ifndef TCP_KEEPIDLE
+#define TCP_KEEPIDLE 3
+#endif
+#ifndef TCP_KEEPINTVL
+#define TCP_KEEPINTVL 17
+#endif
+#ifndef TCP_KEEPCNT
+#define TCP_KEEPCNT 16
+#endif
+
+static int koral_keepalive_seconds(int64_t ms) {
+    if (ms <= 0) return 1;
+    int64_t s = (ms + 999) / 1000;
+    return (s > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)s;
+}
+
 int32_t __koral_socket_set_keepalive(int64_t fd, int32_t on) {
     DWORD v = on ? 1 : 0;
     return setsockopt((SOCKET)fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&v, sizeof(v)) == SOCKET_ERROR ? -1 : 0;
@@ -5830,39 +6422,42 @@ int32_t __koral_socket_get_keepalive(int64_t fd, int32_t* out_on) {
 }
 
 int32_t __koral_socket_set_keepalive_idle_ms(int64_t fd, int64_t ms) {
-    (void)fd;
-    (void)ms;
-    return -1;
+    DWORD v = (DWORD)koral_keepalive_seconds(ms);
+    return setsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPIDLE, (const char*)&v, sizeof(v)) == SOCKET_ERROR ? -1 : 0;
 }
 
 int32_t __koral_socket_get_keepalive_idle_ms(int64_t fd, int64_t* out_ms) {
-    (void)fd;
-    (void)out_ms;
-    return -1;
+    DWORD v = 0;
+    int l = (int)sizeof(v);
+    if (getsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPIDLE, (char*)&v, &l) == SOCKET_ERROR) return -1;
+    *out_ms = (int64_t)v * 1000;
+    return 0;
 }
 
 int32_t __koral_socket_set_keepalive_interval_ms(int64_t fd, int64_t ms) {
-    (void)fd;
-    (void)ms;
-    return -1;
+    DWORD v = (DWORD)koral_keepalive_seconds(ms);
+    return setsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPINTVL, (const char*)&v, sizeof(v)) == SOCKET_ERROR ? -1 : 0;
 }
 
 int32_t __koral_socket_get_keepalive_interval_ms(int64_t fd, int64_t* out_ms) {
-    (void)fd;
-    (void)out_ms;
-    return -1;
+    DWORD v = 0;
+    int l = (int)sizeof(v);
+    if (getsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPINTVL, (char*)&v, &l) == SOCKET_ERROR) return -1;
+    *out_ms = (int64_t)v * 1000;
+    return 0;
 }
 
 int32_t __koral_socket_set_keepalive_count(int64_t fd, int32_t count) {
-    (void)fd;
-    (void)count;
-    return -1;
+    DWORD v = (count <= 0) ? 1 : (DWORD)count;
+    return setsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPCNT, (const char*)&v, sizeof(v)) == SOCKET_ERROR ? -1 : 0;
 }
 
 int32_t __koral_socket_get_keepalive_count(int64_t fd, int32_t* out_count) {
-    (void)fd;
-    (void)out_count;
-    return -1;
+    DWORD v = 0;
+    int l = (int)sizeof(v);
+    if (getsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPCNT, (char*)&v, &l) == SOCKET_ERROR) return -1;
+    *out_count = (int32_t)v;
+    return 0;
 }
 int32_t __koral_socket_getsockname(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_out) {
     int alen = addr_len_out ? (int)*addr_len_out : 0;
@@ -6242,6 +6837,15 @@ int32_t __koral_socket_getsockopt(int64_t fd, int32_t level, int32_t optname,
 #define KORAL_TCP_KEEPIDLE_OPT TCP_KEEPIDLE
 #endif
 
+// The sockopt unit is SECONDS on both platform families; the API unit is
+// milliseconds. A request rounds up to the next whole second, so an idle
+// time is never silently shortened.
+static int koral_keepalive_seconds(int64_t ms) {
+    if (ms <= 0) return 1;
+    int64_t s = (ms + 999) / 1000;
+    return (s > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)s;
+}
+
 int32_t __koral_socket_set_keepalive(int64_t fd, int32_t on) {
     int v = (int)on;
     return setsockopt((int)fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&v, sizeof(v)) == 0 ? 0 : -1;
@@ -6256,7 +6860,9 @@ int32_t __koral_socket_get_keepalive(int64_t fd, int32_t* out_on) {
 }
 
 int32_t __koral_socket_set_keepalive_idle_ms(int64_t fd, int64_t ms) {
-    int v = (int)ms;
+    // The sockopt unit is SECONDS (a 30s idle must not become 30000s); the
+    // API unit is milliseconds, rounded up to the next whole second.
+    int v = koral_keepalive_seconds(ms);
     return setsockopt((int)fd, IPPROTO_TCP, KORAL_TCP_KEEPIDLE_OPT, (const char*)&v, sizeof(v)) == 0 ? 0 : -1;
 }
 
@@ -6264,12 +6870,12 @@ int32_t __koral_socket_get_keepalive_idle_ms(int64_t fd, int64_t* out_ms) {
     int v = 0;
     socklen_t l = (socklen_t)sizeof(v);
     if (getsockopt((int)fd, IPPROTO_TCP, KORAL_TCP_KEEPIDLE_OPT, (char*)&v, &l) != 0) return -1;
-    *out_ms = (int64_t)v;
+    *out_ms = (int64_t)v * 1000;
     return 0;
 }
 
 int32_t __koral_socket_set_keepalive_interval_ms(int64_t fd, int64_t ms) {
-    int v = (int)ms;
+    int v = koral_keepalive_seconds(ms);
     return setsockopt((int)fd, IPPROTO_TCP, TCP_KEEPINTVL, (const char*)&v, sizeof(v)) == 0 ? 0 : -1;
 }
 
@@ -6277,7 +6883,7 @@ int32_t __koral_socket_get_keepalive_interval_ms(int64_t fd, int64_t* out_ms) {
     int v = 0;
     socklen_t l = (socklen_t)sizeof(v);
     if (getsockopt((int)fd, IPPROTO_TCP, TCP_KEEPINTVL, (char*)&v, &l) != 0) return -1;
-    *out_ms = (int64_t)v;
+    *out_ms = (int64_t)v * 1000;
     return 0;
 }
 

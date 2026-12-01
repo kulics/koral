@@ -91,10 +91,13 @@ public let env_all_raw(): FrozenList[CString];
 public let env_all(): FrozenList[Pair[String, String]];
 
 /// Get home directory
+///
+/// Returned in the canonical `/` form; the OS reports the platform spelling.
 public let home_dir(): Option[Path];
 
 /// Get temp directory
 ///
+/// Returned in the canonical `/` form; the OS reports the platform spelling.
 /// When no temp environment variable is set (stripped environments such as
 /// `env -i`), the fallback is platform-specific: "/tmp" on POSIX and the
 /// Windows directory's Temp folder on Windows.

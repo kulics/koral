@@ -485,6 +485,7 @@ given TypeChecker {
 
     check_alloc_memory_intrinsic(
         self,
+        callee: Expr,
         intrinsic_type_args: List[Type],
         args: List[Expr],
         scope: Scope,
@@ -500,7 +501,29 @@ given TypeChecker {
             _ then {},
         };
         let count_expr = (args[0]);
-        let count = self.check_expr_scoped_ref(count_expr, .None(), scope);
+        // 声明形是 `capacity: UInt`（宽度域）。种子侧不截获 alloc_memory、按
+        // 声明形正常检查；这里对齐成同一严格度——Int 实参是
+        // `Type mismatch: expected UInt, got Int`，字面量照常收敛到 UInt。
+        // 静默放行会把宽度域差异一路带进 C，还会与种子分叉（差分预言机）。
+        let mutable count = self.check_expr_scoped_ref(count_expr, .Some(Type.UIntType()), scope);
+        // 归罪同普通调用（种子同款）：错配与字面量越域都钉在调用起点。
+        count = self.adapt_expr_to_expected_type_at(
+            count,
+            .Some(Type.UIntType()),
+            Option[SourceSpan].Some(expr_span(callee)),
+        );
+        if not self.same_expr_type(count.expr_type, Type.UIntType())
+            and not self.is_unresolved_expr_type(count.expr_type) then {
+            self.push_fatal_diagnostic(
+                self.format_call_type_mismatch_message(
+                    callee,
+                    args,
+                    Type.UIntType(),
+                    count.expr_type,
+                ),
+                expr_span(callee),
+            );
+        };
         let mutable result_type = Type.MutablePointerType(elem_type);
         return Option[TypedExpr].Some(
             make_typed_expr(
@@ -1846,7 +1869,7 @@ given TypeChecker {
         };
 
         if intrinsic_name == "alloc_memory" then {
-            return self.check_alloc_memory_intrinsic(intrinsic_type_args, args, scope);
+            return self.check_alloc_memory_intrinsic(callee, intrinsic_type_args, args, scope);
         };
 
         if intrinsic_name == "alloc_bytes" then {

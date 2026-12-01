@@ -60,6 +60,12 @@ let unsafe foreign __koral_read_all_pipes(
 /// WNOWAIT). The locked reap then calls __koral_waitpid_full to consume.
 let unsafe foreign __koral_waitpid_wnowait(pid: UInt32): Int32;
 
+/// Hand an unreaped child to a reclaimer: POSIX spawns a detached thread that
+/// waitpids it (so a dropped/detached handle never leaves a zombie), Windows
+/// closes the registered process handle (the process object is reclaimed by
+/// the system on exit). No-op after a reap.
+let unsafe foreign __koral_reap_detached(pid: UInt32): Void;
+
 /// Yield the current thread's time slice (used while another thread reaps).
 let foreign __koral_thread_yield(): Void;
 
@@ -113,10 +119,11 @@ let make_process_storage(
 
 given ProcessStorage: Drop {
 
-    /// On drop: close any un-taken pipe fds and auto-DETACH (no wait).
-    /// 未回收的子进程保持运行；它退出后由父进程退出时的收养回收兜底
-    /// （或显式 wait/kill/terminate 之一收口）。`detach` 是同一个动作的
-    /// 显式形——幂等。
+    /// On drop: close any un-taken pipe fds and hand an unreaped child to a
+    /// reclaimer (auto-DETACH; `detach` is the explicit form of the same
+    /// action, idempotent). 子进程继续跑它自己的生命周期，但它的退出记录
+    /// 一定有人收：POSIX 由后台线程 `waitpid` 收尸（不留僵尸），Windows
+    /// 关掉句柄表里的句柄（进程对象由系统在退出时回收）。
     drop(self): Void = unsafe {
         self.mutex.lock();
         if self.stdin_fd >= 0 then {
@@ -131,7 +138,10 @@ given ProcessStorage: Drop {
             __koral_pipe_close(self.stderr_fd);
             self.stderr_fd = -1;
         };
-        self.detached = true;
+        if not self.waited and not self.detached then {
+            __koral_reap_detached(self.pid);
+            self.detached = true;
+        };
         self.mutex.unlock();
     };
 };
@@ -145,7 +155,9 @@ given ProcessStorage: Drop {
 /// idiomatic (a watchdog reaps while the spawner continues). The handle
 /// synchronizes its own state: wait/try_wait/pipe takes are safe to call
 /// concurrently; wait is idempotent (every caller observes the same exit
-/// status, exactly one reap) and pipe takes are single-shot.
+/// status, exactly one reap) and pipe takes are single-shot. 释放（`detach`/
+/// drop）与 wait 竞争时释放胜出：wait/try_wait 报
+/// `process already detached`，kill/terminate 幂等 Ok。
 public type unsafe sendable mutable Process(mutable storage: ProcessStorage);
 
 /// Wait for the child to exit, capture its output, and take ownership of its pipes.
@@ -167,8 +179,17 @@ given Process {
 
     /// Force-kill the child (SIGKILL). 只杀根进程——孙进程不杀（与
     /// `Command.set_timeout` 的到期杀同语义，文档见 `set_timeout`）。
+    /// 两段式保护：在锁下先看 `waited`/`detached`，已回收或已交出就直接
+    /// Ok（pid 此刻可能已被系统复用，绝不再发信号）；未回收的子进程已退出
+    /// 时同样是 Ok（Windows 走句柄表里的句柄，对已退出进程的终止即成功）。
     public kill(self): Result[Void] = {
+        self.storage.mutex.lock();
+        if self.storage.waited or self.storage.detached then {
+            self.storage.mutex.unlock();
+            return Result[Void].Ok({});
+        };
         let result = unsafe { __koral_send_signal(self.storage.pid, 9) };
+        self.storage.mutex.unlock();
         if result != 0 then {
             return Result[Void].Error(last_error_message());
         };
@@ -176,9 +197,15 @@ given Process {
     };
 
     /// Gracefully terminate the child (SIGTERM; Windows: TerminateProcess).
-    /// 只作用于根进程。
+    /// 只作用于根进程。同 `kill` 的两段式保护：已回收或已交出直接 Ok。
     public terminate(self): Result[Void] = {
+        self.storage.mutex.lock();
+        if self.storage.waited or self.storage.detached then {
+            self.storage.mutex.unlock();
+            return Result[Void].Ok({});
+        };
         let result = unsafe { __koral_send_signal(self.storage.pid, 15) };
+        self.storage.mutex.unlock();
         if result != 0 then {
             return Result[Void].Error(last_error_message());
         };
@@ -187,7 +214,11 @@ given Process {
 
     /// Detach: release this handle's claims (un-taken pipes close now) and
     /// stop tracking the child -- the drop of the handle runs the same
-    /// action. 剩余生命周期归操作系统（父进程退出时收养回收兜底）。
+    /// action. 没回收过的子进程交给后台回收者：POSIX 起线程 `waitpid` 收尸
+    /// （不留僵尸），Windows 关掉句柄表里的句柄（进程对象由系统回收）。
+    /// 释放后本句柄的 wait/try_wait 报 `process already detached`，kill/
+    /// terminate 直接 Ok。收口后再 detach 是幂等无操作（管道照关、已收的
+    /// 状态照读）——同 `Thread.detach` 的「wait 之后是 no-op」。
     public detach(self): Void = unsafe {
         self.storage.mutex.lock();
         if self.storage.stdin_fd >= 0 then {
@@ -202,7 +233,10 @@ given Process {
             __koral_pipe_close(self.storage.stderr_fd);
             self.storage.stderr_fd = -1;
         };
-        self.storage.detached = true;
+        if not self.storage.waited and not self.storage.detached then {
+            __koral_reap_detached(self.storage.pid);
+            self.storage.detached = true;
+        };
         self.storage.mutex.unlock();
     };
 
@@ -213,16 +247,18 @@ given Process {
     /// 两段式（先 `wnowait` 等待、再加锁回收）：第一段 waitpid(WNOWAIT)
     /// 阻塞到子进程退出但**不消费**等待记录——所有等待者同刻醒来；第二段
     /// 在锁下做真回收（首个见到未回收的调用方），其余读记录。
+    /// 释放后的句柄（`detach`/drop）报 `process already detached`：回收已
+    /// 归后台回收者，本句柄不再有可读的退出记录。
     public wait(self): Result[ExitStatus] = {
         self.storage.mutex.lock();
-        if self.storage.detached then {
-            self.storage.mutex.unlock();
-            return Result[ExitStatus].Error("process already detached");
-        };
         if self.storage.waited then {
             let status = self.stored_status();
             self.storage.mutex.unlock();
             return Result[ExitStatus].Ok(status);
+        };
+        if self.storage.detached then {
+            self.storage.mutex.unlock();
+            return Result[ExitStatus].Error("process already detached");
         };
         self.storage.mutex.unlock();
         // 段一：阻塞到退出，不消费（可重复观察）。
@@ -235,6 +271,10 @@ given Process {
                 self.storage.mutex.unlock();
                 return Result[ExitStatus].Ok(status);
             };
+            if self.storage.detached then {
+                self.storage.mutex.unlock();
+                return Result[ExitStatus].Error("process already detached");
+            };
             self.storage.mutex.unlock();
             return Result[ExitStatus].Error(last_error_message());
         };
@@ -244,6 +284,10 @@ given Process {
             let status = self.stored_status();
             self.storage.mutex.unlock();
             return Result[ExitStatus].Ok(status);
+        };
+        if self.storage.detached then {
+            self.storage.mutex.unlock();
+            return Result[ExitStatus].Error("process already detached");
         };
         let mutable exit_code: Int32 = 0;
         let mutable signal_num: Int32 = 0;
@@ -411,8 +455,9 @@ given Process {
     /// Wait up to `timeout` for the child to exit without blocking longer
     /// （`try_` 语义 = 操作可能不发生：`Some` = 已收口、`None` = 到限仍在跑）。
     /// 零界/负界 = 单发轮询（"结束了吗？"），正界轮询到死线（同
-    /// `Thread.try_wait` 的缺省政策）。句柄状态照常：detach 后报 Error、
-    /// 收口后重复调用回放同一状态。
+    /// `Thread.try_wait` 的缺省政策）。句柄状态照常：释放后的句柄
+    /// （`detach`/drop）报 `process already detached`、收口后重复调用回放
+    /// 同一状态。
     public try_wait(self, timeout: Duration = 0ms): Result[Option[ExitStatus]] = {
         let deadline = MonoTime.now().add(timeout);
         while true then {
@@ -449,6 +494,10 @@ given Process {
             let status = self.stored_status();
             self.storage.mutex.unlock();
             return Result[Option[ExitStatus]].Ok(Option[ExitStatus].Some(status));
+        };
+        if self.storage.detached then {
+            self.storage.mutex.unlock();
+            return Result[Option[ExitStatus]].Error("process already detached");
         };
         if self.storage.waiting then {
             self.storage.mutex.unlock();

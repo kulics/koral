@@ -1,0 +1,111 @@
+// EXPECT: timeout_output_ok
+// EXPECT: kill_after_reap_ok
+// EXPECT: detach_contract_ok
+// EXPECT: drop_reaps_child_ok
+// 进程生命周期回收钉（2026-12-01 批）：
+//   * `set_timeout` + `run_output`：到限杀根、报 `timeout: <program>`。反面
+//     症状（修复前 Windows）：`__koral_read_all_pipes` 到限关调用方的管道
+//     fd（读者线程还拿着）再被 defer 关第二次，CRT fd 双关 → 进程无声死亡
+//     （退出码 119，无输出）。
+//   * kill/terminate 两段式保护：已回收（waited）后幂等 Ok，绝不再向可能
+//     被系统复用的 pid 发信号。反面症状（修复前）：POSIX 对已回收 pid 发
+//     信号报 ESRCH 错；Windows OpenProcess(pid) 会打到复用的无辜进程上。
+//   * detach 合同：释放后 wait 报 `process already detached`（回收归后台
+//     回收者）、kill 幂等 Ok。反面症状（修复前）：wait 与回收者双收、结局
+//     取决于竞争。
+//   * drop/detach 必有回收者：drop 后子进程退出即被收尸。反面症状（修复前
+//     POSIX）：无人 waitpid，僵尸常驻，`is_process_alive` 恒真。
+
+using "std/os" { ... };
+using "std/proc" { ... };
+
+let main(): Int = {
+    let argv = args();
+    if argv.count() > 1 then {
+        // 子进程形态：立刻退出（self-copy 才有跨平台都存在的可执行体）。
+        return 0;
+    };
+    let self_path = argv[0];
+
+    // ── set_timeout + run_output：到限杀根、报 timeout ───────────────────
+    let slow = if is_windows_host() then {
+        Command.new("ping").arg("-n").arg("30").arg("127.0.0.1")
+    } else {
+        Command.new("sleep").arg("30")
+    };
+    let r = slow.set_timeout(Option[Duration].Some(200ms)).run_output();
+    when r in {
+        .Ok(_) then panic("run_output timeout must fire for a 30s child"),
+        .Error(e) then {
+            assert(
+                e.message().contains("timeout"),
+                "run_output timeout error, got: \(e.message())",
+            );
+        },
+    };
+    println("timeout_output_ok");
+
+    // ── kill/terminate：已回收幂等 Ok ─────────────────────────────────────
+    let work = create_temp_dir(temp_dir(), prefix = "proc_life_").unwrap();
+    let child_name = if is_windows_host() then "proc_life_child.exe" else "proc_life_child";
+    let child_bin = work.join(child_name);
+    copy_file(self_path, to = child_bin).unwrap();
+    let p = Command.new(child_bin.to_string()).arg("--lifecycle-child").spawn().unwrap();
+    let st = p.wait().unwrap();
+    assert(st.is_success(), "fast child succeeds");
+    when p.kill() in {
+        .Ok(_) then {},
+        .Error(e) then panic("kill after reap must be Ok, got: \(e.message())"),
+    };
+    when p.terminate() in {
+        .Ok(_) then {},
+        .Error(e) then panic("terminate after reap must be Ok, got: \(e.message())"),
+    };
+    println("kill_after_reap_ok");
+
+    // ── detach 合同：wait 报 already detached、kill 幂等 Ok ───────────────
+    let p2 = Command.new(child_bin.to_string()).arg("--lifecycle-child").spawn().unwrap();
+    p2.detach();
+    when p2.wait() in {
+        .Ok(_) then panic("wait after detach must error"),
+        .Error(e) then {
+            assert(
+                e.message().contains("already detached"),
+                "wait after detach names the state, got: \(e.message())",
+            );
+        },
+    };
+    when p2.kill() in {
+        .Ok(_) then {},
+        .Error(e) then panic("kill after detach must be Ok, got: \(e.message())"),
+    };
+    println("detach_contract_ok");
+
+    // ── drop 必有回收者：drop 后僵尸不留（POSIX 钉；Windows 进程对象由系统
+    //    回收，探活同样归 false） ─────────────────────────────────────────
+    let mutable dropped_pid = UInt32(0);
+    when Command.new(child_bin.to_string()).arg("--lifecycle-child").spawn() in {
+        .Ok(p3) then {
+            dropped_pid = p3.pid();
+            // p3 在本 arm 结束时 drop：回收者接走它的退出记录。
+        },
+        .Error(e) then panic("spawn for drop failed: \(e.message())"),
+    };
+    assert(dropped_pid != UInt32(0), "dropped child pid recorded");
+    let mutable gone = false;
+    let mutable i = 0;
+    while i < 300 then {
+        if not is_process_alive(dropped_pid).unwrap() then {
+            gone = true;
+        };
+        if not gone then {
+            sleep(10ms);
+        };
+        i += 1;
+    };
+    assert(gone, "dropped child is reaped (no zombie)");
+    println("drop_reaps_child_ok");
+
+    let _ = remove_dir_all(work);
+    return 0;
+};

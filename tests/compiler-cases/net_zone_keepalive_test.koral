@@ -5,11 +5,12 @@
 // 批 6b net：IPv6 zone 保真（parse/to_string 往返 + sockaddr scope 映射，
 // Go netip.Addr.Zone）、is_link_local/is_global_unicast（Go netip 语义）、
 // keepalive 四对标量（配置面 get/set 成对）、socket_option/set_socket_option
-// 逃生门（裸旋钮，换位被 OS 拒）。
+// 逃生门（裸旋钮，乱给被 OS 拒）。
 
 using "std/net" { ... };
 using "std/text" { Parseable };
 using "std/async" { ... };
+using "std/os" { is_windows_host };
 
 let main(): Void = {
     // ========================================================================
@@ -35,23 +36,40 @@ let main(): Void = {
         .Error(_) then assert(true, "empty zone rejected"),
     };
 
-    // sockaddr scope 映射：平台认得的接口名（lo/lo0/en0 按平台不同）映射成
-    // ifindex、读回仍是同名。
-    let mutable resolved = false;
-    for name in ["lo", "lo0", "en0"] then {
-        let zz = Ipv6Addr.parse("fe80::1%" + name).unwrap();
-        let ss = SocketAddr.new(IpAddr.V6(zz), 8080);
-        let bb = ss.to_sockaddr_bytes();
-        let back2 = bb.borrow_slice((w) => SocketAddr.from_sockaddr_bytes(w)).unwrap();
-        let zb = when back2.ip() in {
+    // sockaddr scope 映射：平台的 zone 拼法映射成 ifindex、读回还是它。
+    // POSIX 的拼法是接口名（lo/lo0/en0 按平台不同，取到一个认得的就行）；
+    // Windows 的拼法就是接口号（名字要 iphlpapi，未链接），数字往返——两侧
+    // 各钉自己平台的真形，谁丢掉 scope（映射成 0 或读回变样）谁就红。
+    if is_windows_host() then {
+        let zn = Ipv6Addr.parse("fe80::1%13").unwrap();
+        let sn = SocketAddr.new(IpAddr.V6(zn), 8080);
+        let bn = sn.to_sockaddr_bytes();
+        let backn = bn.borrow_slice((w) => SocketAddr.from_sockaddr_bytes(w)).unwrap();
+        let zbn = when backn.ip() in {
             .V6(a) then a.zone(),
             .V4(_) then Option[String].None(),
         };
-        if zb == Option[String].Some(name) then {
-            resolved = true;
+        assert(
+            zbn == Option[String].Some("13"),
+            "numeric zone round-trips, got: \(zbn)",
+        );
+    } else {
+        let mutable resolved = false;
+        for name in ["lo", "lo0", "en0"] then {
+            let zz = Ipv6Addr.parse("fe80::1%" + name).unwrap();
+            let ss = SocketAddr.new(IpAddr.V6(zz), 8080);
+            let bb = ss.to_sockaddr_bytes();
+            let back2 = bb.borrow_slice((w) => SocketAddr.from_sockaddr_bytes(w)).unwrap();
+            let zb = when back2.ip() in {
+                .V6(a) then a.zone(),
+                .V4(_) then Option[String].None(),
+            };
+            if zb == Option[String].Some(name) then {
+                resolved = true;
+            };
         };
+        assert(resolved, "some platform interface name round-trips");
     };
-    assert(resolved, "some platform interface name round-trips");
     let sa = SocketAddr.new(IpAddr.V6(noz), 8080);
     let bytes = sa.to_sockaddr_bytes();
     let back = bytes.borrow_slice((w) => SocketAddr.from_sockaddr_bytes(w)).unwrap();
@@ -137,7 +155,9 @@ let main(): Void = {
     // socket_option 逃生门：TCP_NODELAY（level 6 / option 1，跨平台同号）
     // ========================================================================
     let cur = client.socket_option(level = 6, option = 1).unwrap();
-    assert(cur.count() == 4, "sockopt returns the raw option bytes");
+    // 字节数也是平台字节的一部分（Linux 读 4 字节 int、Windows 读 1 字节
+    // BOOL、macOS 读内部位值）：这里只钉「有原始字节」。
+    assert(cur.count() >= 1, "sockopt returns the raw option bytes");
     // 逃生门如实暴露平台字节（macOS 对 TCP_NODELAY 读回的是内部位值），
     // 钉的是「关=零、开=非零」而不是具体编码。
     let off = make_bytes(4);
@@ -148,10 +168,13 @@ let main(): Void = {
     client.set_socket_option(level = 6, option = 1, value = on).unwrap();
     assert(client.socket_option(level = 6, option = 1).unwrap()[0] != 0, "nodelay set");
 
-    // 换位被 OS 拒（非静默错，故无需介词标签）
-    when client.socket_option(level = 1, option = 6) in {
-        .Ok(_) then assert(false, "swapped pair rejected"),
-        .Error(_) then assert(true, "swapped pair rejected"),
+    // 乱给的裸旋钮被 OS 拒（非静默错，故无需介词标签）。「换位」那对
+    // (level = 1, option = 6) 在 Linux 恰是合法的 SO_BROADCAST——换位是否
+    // 非法随平台变，钉不住；这里钉的是所有平台的共同面：无意义的 level
+    // 必被拒且如实报错。
+    when client.socket_option(level = 999999, option = 1) in {
+        .Ok(_) then assert(false, "bogus level rejected"),
+        .Error(_) then assert(true, "bogus level rejected"),
     };
     println("sockopt_escape_ok");
 };

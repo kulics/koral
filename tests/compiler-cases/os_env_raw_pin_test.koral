@@ -6,6 +6,11 @@
 //   * env：文本严格族——非 UTF-8 值视同不可用（None，不换字不泄漏）；
 //   * env_all_raw：NAME=VALUE 原形条目（raw = 零转换零解析），名字段可
 //     定位、值字段字节保真。
+// 「不是合法 UTF-8」的平台真形不同、场景相同：POSIX 环境是任意字节
+// （0xFF 0xFE 'A' 就是）；Windows 环境是 UTF-16 code unit，等价物是**孤立
+// 代理项**，字节层按 WTF-8 进出（ED A0 80 'A'）。反面症状：环境层做了有损
+// 转换 → "raw value bytes round-trip" 红；严格层把 raw 字节当文本放行 →
+// "strict env hides non-UTF-8" 红。
 
 using "std/os" { ... };
 
@@ -14,23 +19,40 @@ let unsafe foreign __koral_unsetenv(name: *UInt8): Int32;
 
 let main(): Void = unsafe {
     let name_cs = CString.from_string("KORAL_RAW_PIN").unwrap();
-    // 非 UTF-8 值：0xFF 0xFE 'A'，裸字节写入环境。
-    let val_ptr = alloc_memory[UInt8](4);
-    init_memory(val_ptr, UInt8(255));
-    init_memory(val_ptr + 1, UInt8(254));
-    init_memory(val_ptr + 2, UInt8(65));
-    init_memory(val_ptr + 3, UInt8(0));
+    // 非 UTF-8 探针字节（平台真形见文件头）。
+    let probe = List[UInt8].new();
+    if is_windows_host() then {
+        probe.push(UInt8(237)); // 0xED
+        probe.push(UInt8(160)); // 0xA0
+        probe.push(UInt8(128)); // 0x80  —— WTF-8 孤立代理项 U+D800
+    } else {
+        probe.push(UInt8(255));
+        probe.push(UInt8(254));
+    };
+    probe.push(UInt8(65));
+    let val_ptr = alloc_memory[UInt8](UInt(probe.count() + 1));
+    let mutable vi = 0;
+    while vi < probe.count() then {
+        init_memory(val_ptr + vi, probe[vi]);
+        vi += 1;
+    };
+    init_memory(val_ptr + probe.count(), UInt8(0));
     let rc = __koral_setenv(name_cs.borrow_ptr(), val_ptr as *UInt8);
     assert(rc == 0, "raw setenv");
 
     // ── env_raw：字节保真单查 ─────────────────────────────────────────────
     let cs = env_raw("KORAL_RAW_PIN").unwrap();
-    assert(cs.count() == 3, "raw value length");
+    assert(cs.count() == probe.count(), "raw value length");
     let vp = cs.borrow_ptr();
-    assert(
-        vp[0] == UInt8(255) and vp[1] == UInt8(254) and vp[2] == UInt8(65),
-        "raw value bytes round-trip",
-    );
+    let mutable bytes_same = true;
+    let mutable bi = 0;
+    while bi < probe.count() then {
+        if vp[bi] != probe[bi] then {
+            bytes_same = false;
+        };
+        bi += 1;
+    };
+    assert(bytes_same, "raw value bytes round-trip");
     println("env_raw_ok");
 
     // ── env：文本严格族视非 UTF-8 为不可用 ────────────────────────────────
@@ -57,13 +79,19 @@ let main(): Void = unsafe {
                 j += 1;
             };
             if same then {
-                assert(entry.count() == name_len + 1 + 3, "raw entry length");
                 assert(
-                    p[name_len + 1] == UInt8(255)
-                        and p[name_len + 2] == UInt8(254)
-                        and p[name_len + 3] == UInt8(65),
-                    "raw entry value bytes",
+                    entry.count() == name_len + 1 + probe.count(),
+                    "raw entry length",
                 );
+                let mutable value_same = true;
+                let mutable k = 0;
+                while k < probe.count() then {
+                    if p[name_len + 1 + k] != probe[k] then {
+                        value_same = false;
+                    };
+                    k += 1;
+                };
+                assert(value_same, "raw entry value bytes");
                 found = true;
             };
         };

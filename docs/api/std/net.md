@@ -431,21 +431,22 @@ given TcpSocket {
     /// Set the TCP keepalive switch (SO_KEEPALIVE).
     public set_keepalive(self, on: Bool): Result[Void];
     /// The idle time before the first keepalive probe (TCP_KEEPIDLE /
-    /// TCP_KEEPALIVE). Unsupported on Windows.
+    /// TCP_KEEPALIVE). 平台以整秒存储：写入向上取整到下一秒，读回的是存下的
+    /// 整秒值（30s 往返得 30s；亚秒请求往返得下一秒）。
     public keepalive_idle(self): Result[Duration];
-    /// Set the idle time before the first keepalive probe. Unsupported on
-    /// Windows (the typed face covers the switch only there).
+    /// Set the idle time before the first keepalive probe. 粒度同
+    /// `keepalive_idle`（整秒，向上取整）。
     public set_keepalive_idle(self, idle: Duration): Result[Void];
-    /// The interval between keepalive probes (TCP_KEEPINTVL). Unsupported on
-    /// Windows.
+    /// The interval between keepalive probes (TCP_KEEPINTVL). 粒度同
+    /// `keepalive_idle`（整秒，向上取整）。
     public keepalive_interval(self): Result[Duration];
-    /// Set the interval between keepalive probes. Unsupported on Windows.
+    /// Set the interval between keepalive probes. 粒度同 `keepalive_idle`。
     public set_keepalive_interval(self, interval: Duration): Result[Void];
     /// The unanswered-probe count before the connection is declared dead
-    /// (TCP_KEEPCNT). Unsupported on Windows.
+    /// (TCP_KEEPCNT).
     public keepalive_count(self): Result[Int];
     /// Set the unanswered-probe count before the connection is declared
-    /// dead. Unsupported on Windows.
+    /// dead.
     public set_keepalive_count(self, count: Int): Result[Void];
     /// Read a raw socket option (getsockopt 逃生门). `level` and `option` are
     /// platform constants;两个同型 Int 全命名（`level =`/`option =`）防互换。
