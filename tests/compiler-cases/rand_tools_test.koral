@@ -40,7 +40,8 @@ let main(): Void = {
         xs.push(i);
         i += 1;
     };
-    let got = r.sample(xs, 5).unwrap();
+    let xs_win = xs.to_frozen_list().as_slice();
+    let got = r.sample(xs_win, 5).unwrap();
     assert(got.count() == 5, "sample size");
     got.sort_with((a: Int, b: Int) => a - b);
     i = 1;
@@ -48,54 +49,78 @@ let main(): Void = {
         assert(got[i - 1] < got[i], "sample elements are distinct");
         i += 1;
     };
-    assert(r.sample(xs, 0).unwrap().count() == 0, "k=0 yields empty");
-    assert(r.sample(xs, 20).unwrap().count() == 20, "k=n takes all");
+    assert(r.sample(xs_win, 0).unwrap().count() == 0, "k=0 yields empty");
+    assert(r.sample(xs_win, 20).unwrap().count() == 20, "k=n takes all");
     assert(xs.count() == 20, "source list untouched");
-    when r.sample(xs, 21) in {
+    when r.sample(xs_win, 21) in {
         .Ok(_) then assert(false, "k>n rejected"),
         .Error(_) then assert(true, "k>n rejected"),
     };
-    when r.sample(xs, 0 - 1) in {
+    when r.sample(xs_win, 0 - 1) in {
         .Ok(_) then assert(false, "negative k rejected"),
         .Error(_) then assert(true, "negative k rejected"),
     };
 
     // ========================================================================
-    // choose_weighted：零权重不中；坏权重报错
+    // choose_weighted：表形窗（并行数组同生共死）；零权重不中；坏权重报错
     // ========================================================================
     let items = List[String].new();
     items.push("a");
     items.push("b");
+    let items_win = items.into_frozen_list().as_slice();
     let w = List[Float64].new();
     w.push(0.0);
     w.push(1.0);
+    let w_win = w.into_frozen_list().as_slice();
     let mutable k = 0;
     while k < 20 then {
-        assert(r.choose_weighted(items, w).unwrap() == "b", "zero weight never picked");
+        assert(
+            r.choose_weighted(items_win, weights = w_win).unwrap() == "b",
+            "zero weight never picked",
+        );
         k += 1;
     };
 
+    // 动机场景：Frozen 表零拷贝直通（含跨线程形态）
+    let frozen_w: FrozenList[Float64] = [0.0, 1.0];
+    assert(
+        r.choose_weighted(items_win, weights = frozen_w.as_slice()).unwrap()
+            == "b",
+        "frozen weights table direct",
+    );
+
     let bad_w = List[Float64].new();
     bad_w.push(1.0);
-    when r.choose_weighted(items, bad_w) in {
+    when r.choose_weighted(
+        items_win,
+        weights = bad_w.into_frozen_list().as_slice(),
+    ) in {
         .Ok(_) then assert(false, "length mismatch rejected"),
         .Error(_) then assert(true, "length mismatch rejected"),
     };
     let neg_w = List[Float64].new();
     neg_w.push(0.0 - 1.0);
     neg_w.push(1.0);
-    when r.choose_weighted(items, neg_w) in {
+    when r.choose_weighted(
+        items_win,
+        weights = neg_w.into_frozen_list().as_slice(),
+    ) in {
         .Ok(_) then assert(false, "negative weight rejected"),
         .Error(_) then assert(true, "negative weight rejected"),
     };
     let zero_w = List[Float64].new();
     zero_w.push(0.0);
     zero_w.push(0.0);
-    when r.choose_weighted(items, zero_w) in {
+    when r.choose_weighted(
+        items_win,
+        weights = zero_w.into_frozen_list().as_slice(),
+    ) in {
         .Ok(_) then assert(false, "all-zero weights rejected"),
         .Error(_) then assert(true, "all-zero weights rejected"),
     };
-    when r.choose_weighted(List[String].new(), List[Float64].new()) in {
+    let empty_items = List[String].new().into_frozen_list().as_slice();
+    let empty_w = List[Float64].new().into_frozen_list().as_slice();
+    when r.choose_weighted(empty_items, weights = empty_w) in {
         .Ok(_) then assert(false, "empty list rejected"),
         .Error(_) then assert(true, "empty list rejected"),
     };

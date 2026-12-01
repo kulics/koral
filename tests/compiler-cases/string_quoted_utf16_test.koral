@@ -71,7 +71,7 @@ let main(): Void = {
     assert(bmp.count() == 1 and bmp[0] == 0x65E5, "BMP unit");
 
     let src = "a\u{1F600}日";
-    let back = when String.from_utf16(src.to_utf16()) in {
+    let back = when String.from_utf16(src.to_utf16().into_slice()) in {
         .Ok(v) then v,
         .Error(_) then {
             assert(false, "utf16 round-trip parse");
@@ -80,23 +80,30 @@ let main(): Void = {
     };
     assert(back == src, "utf16 round-trip");
 
-    // 非成对代理报错
+    // Frozen 表零拷贝直通（表形窗的动机来源）
+    let frozen_units: FrozenList[UInt16] = [97, 0x65E5];
+    assert(
+        String.from_utf16(frozen_units.as_slice()).unwrap() == "a日",
+        "frozen utf16 table direct",
+    );
+
+    // 非成对代理报错（新产物走 into_slice 消费交接）
     let high_only = List[UInt16].new();
     high_only.push(0xD83D);
-    when String.from_utf16(high_only) in {
+    when String.from_utf16(high_only.into_slice()) in {
         .Ok(_) then assert(false, "lone high surrogate"),
         .Error(_) then assert(true, "lone high surrogate errors"),
     };
     let low_only = List[UInt16].new();
     low_only.push(0xDE00);
-    when String.from_utf16(low_only) in {
+    when String.from_utf16(low_only.into_slice()) in {
         .Ok(_) then assert(false, "lone low surrogate"),
         .Error(_) then assert(true, "lone low surrogate errors"),
     };
     let bad_pair = List[UInt16].new();
     bad_pair.push(0xD83D);
     bad_pair.push(0x0041);
-    when String.from_utf16(bad_pair) in {
+    when String.from_utf16(bad_pair.into_slice()) in {
         .Ok(_) then assert(false, "high + non-low"),
         .Error(_) then assert(true, "high + non-low errors"),
     };

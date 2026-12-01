@@ -54,8 +54,9 @@ given RandomSource {
     public next_uint(self, range: Range[UInt]): UInt;
     /// Randomly shuffle a list in place using the Fisher-Yates algorithm.
     public shuffle[T: Any](self, list: List[T]): Void;
-    /// Pick a uniformly random element from a list. Returns None if the list is empty.
-    public choose[T: Any](self, list: List[T]): Option[T];
+    /// Pick a uniformly random element from a read-only window (来源三门：
+    /// `as_slice`/`into_slice`/`borrow_slice`). Returns None if the window is empty.
+    public choose[T: Any](self, list: []T): Option[T];
     /// Draw a Float64 from the normal distribution with the given `mean` and
     /// `stdev` (defaults: the standard normal). Panics on a negative `stdev`.
     /// Box-Muller polar method over the 53-bit uniform draw (`Float64.random`).
@@ -66,12 +67,16 @@ given RandomSource {
     public next_exponential(self, rate: Float64 = 1.0): Float64;
     /// Draw `k` distinct elements in random order (reservoir sampling; Python
     /// `random.sample` shape). Errors when `k` is negative or larger than the
-    /// list; `k == 0` yields the empty list. The list is not modified.
-    public sample[T: Any](self, list: List[T], k: Int): Result[List[T]];
+    /// window; `k == 0` yields the empty list. The source is a read-only
+    /// window (类型即不可修改).
+    public sample[T: Any](self, list: []T, k: Int): Result[List[T]];
     /// Draw one element with probability proportional to `weights` (one per
-    /// element). Errors on an empty list, a length mismatch, a negative
-    /// weight, or an all-zero weight list.
-    public choose_weighted[T: Any](self, list: List[T], weights: List[Float64]): Result[T];
+    /// element). The pair is one fixed table（并行数组同生共死），both are
+    /// read-only windows: a frozen table passes `as_slice()` (zero-copy,
+    /// cross-thread), fresh lists `into_slice()`, kept lists `borrow_slice`.
+    /// Errors on an empty list, a length mismatch, a negative weight, or an
+    /// all-zero weight list.
+    public choose_weighted[T: Any](self, list: []T, weights: []Float64 =): Result[T];
     /// Fill `buf` with random bytes.
     public fill_bytes(self, buf: []mutable UInt8 =): Void;
 };

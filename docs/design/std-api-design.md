@@ -325,6 +325,13 @@ Receiver choice and method naming should reinforce each other:
   （`as_bytes`），搬家用转移（`into_*`）。`push_*` 追加族同则：内容名
   `push_bytes`（StringBuilder），窗口机制名 `push_slice`/`insert_slice_at`
   （泛型 List[T]）。
+- **泛型只读输入一律取窗**（2026-12-01）：泛型只读参数形取窗 `[]T`——
+  `find_slice(pat: []T)`/`push_slice(other: []T)` 先例，`choose(list: []T)`/
+  `sample(list: []T, k)`/`choose_weighted(list: []T, weights: []Float64 =)`
+  （并行数组同生共死同形态，撞名法要求第二位带标签）、`from_utf16(units:
+  []UInt16)` 全面对齐。来源三门：Frozen 表 `as_slice()` 零拷贝直通（跨线程
+  唯一形态）、新产物 `into_slice()` 消费交接、保活列表 `borrow_slice` 借出。
+  fs 便利函数的整缓冲 owner 形（`read_file` 等）维持登记例外。
 - `borrow_` = **非持有访问**：`borrow_ptr`/`borrow_mut_ptr` 族 + `borrow_slice`
   借出（闭包作用域 + 修改锁 + 逃逸检查）；借出拼写不入 `with_*`（被构造器族
   `with_capacity` ×14 占据，易误读）。

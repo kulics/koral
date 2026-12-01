@@ -4398,12 +4398,14 @@ given String {
     /// trailing backslash, and unknown escapes are errors.
     public to_unquoted(self): Result[String];
     /// The UTF-16 code units of the text (surrogate pairs for astral runes).
-    /// An invalid scalar maps to U+FFFD. Owner 形返回：`from_utf16` 对称回收。
+    /// An invalid scalar maps to U+FFFD. 产物是 owner 列表，交回 `from_utf16`
+    /// 走 `into_slice()`（消费）或 `borrow_slice`（保活）。
     public to_utf16(self): List[UInt16];
-    /// Build a string from UTF-16 code units (owner 形输入，与 `to_utf16`
-    /// 对称——`[]T` 窗口按切片法只从 owner 借出/转移，对主 API 不自然).
+    /// Build a string from UTF-16 code units (read-only window；来源三门：
+    /// Frozen 表 `as_slice()` 零拷贝直通、新产物 `into_slice()`、保活列表
+    /// `borrow_slice`——同 `find_slice(pat: []T)` 的表形只读参数先例).
     /// An unpaired surrogate is an error (Rust `String::from_utf16` shape).
-    public from_utf16(units: List[UInt16]): Result[String];
+    public from_utf16(units: []UInt16): Result[String];
     /// Whether every byte is ASCII (below 128).
     public is_ascii(self): Bool;
     /// Whether the string is empty or holds only ASCII whitespace.
