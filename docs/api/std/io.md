@@ -184,8 +184,9 @@ given[R: Reader] BufReader[R] {
     public into_inner(self): R;
     /// 零拷贝帧（slice-design §BufReader 帧，Go 语义）：把缓冲区当前内容作为
     /// `[]UInt8` 窗口借出，帧在下一次读取前有效；过期读到陈旧字节（逻辑错误，
-    /// 非 UB——帧钉块不悬垂）。不填充、不消费。
-    public read_frame(self): []UInt8;
+    /// 非 UB——帧钉块不悬垂）。不消费；缓冲区为空先填充。EOF 报 `Ok` 空窗、
+    /// 读错报 `Error`（不再静默空窗）。
+    public read_frame(self): Result[[]UInt8];
     /// 借出未来 `n` 字节的零拷贝窗（Go `bufio.Reader.Peek`）：不消费，帧在
     /// 下一次读取前有效（同 `read_frame` 的静默过期契约）。窗不足 `n` 只在
     /// 输入尽头发生（`count()` 报实得）；`n` 为负或超过缓冲容量 panic
@@ -414,7 +415,9 @@ given IoError: Error {
 given[R: Reader] LimitReader[R] {
     /// Wrap `r` in a reader that yields at most `limit` bytes, panicking when
     /// `limit` is negative.
-    public new(limit: Int, r: R): LimitReader[R];
+    /// Wrap `r` in a reader that yields at most `limit` bytes（容器第一、
+    /// 配置项后随命名参数）. Panics when `limit` is negative.
+    public new(r: R, limit: Int =): LimitReader[R];
 };
 
 /// Implements `Reader` within the byte budget.
@@ -426,9 +429,9 @@ given[R: Reader] LimitReader[R]: Reader {
 
 /// Creates `LimitWriter` values and writes through the limit.
 given[W: Writer] LimitWriter[W] {
-    /// Wrap `w` in a writer that accepts at most `limit` bytes, panicking
-    /// when `limit` is negative.
-    public new(limit: Int, w: W): LimitWriter[W];
+    /// Wrap `w` in a writer that accepts at most `limit` bytes（容器第一、
+    /// 配置项后随命名参数）, panicking when `limit` is negative.
+    public new(w: W, limit: Int =): LimitWriter[W];
 };
 
 /// Implements `Writer` within the byte budget.
@@ -508,10 +511,11 @@ given PipeReader: Reader {
 
 /// Creates `SectionReader` values and reads within the section.
 given[S: Reader and Seeker] SectionReader[S] {
-    /// Wrap the section `[offset, offset + len)` of `s`, panicking when
-    /// `offset` or `len` is negative. Moves `s`'s cursor to `offset`; a seek
-    /// failure panics at construction (the caller just handed us `s`).
-    public new(offset: Int64, len: Int64, s: S): SectionReader[S];
+    /// Wrap the section `[offset, offset + len)` of `s`（容器第一、配置项
+    /// 后随命名参数）, panicking when `offset` or `len` is negative. Moves
+    /// `s`'s cursor to `offset`; a seek failure panics at construction (the
+    /// caller just handed us `s`).
+    public new(s: S, offset: Int64 =, len: Int64 =): SectionReader[S];
 };
 
 /// Implements `Reader` within the section's byte range.

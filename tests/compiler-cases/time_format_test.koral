@@ -2,64 +2,69 @@
 // EXPECT: date_parse_ok
 // EXPECT: clock_format_ok
 // EXPECT: datetime_format_ok
-// strftime 式 format/parse_with_spec（Python strftime 拼法）：三型共用引擎，
-// round-trip 钉 + 两位年份 POSIX 分界 + %z 时区钉。
+// strftime 式 Formattable.format/parse_formatted（Python strftime 拼法）：三型
+// 共用引擎，round-trip 钉 + 两位年份 POSIX 分界 + %z 时区钉。
 
+using "std/text" { Formattable };
 using "std/time" { ... };
+
+/// Formattable 界钉：泛型界收得进时间型。
+let render[T: Formattable](x: T, spec: String): String = x.format(spec);
 
 let test_date_format(): Void = {
     let d = Date.new(year = 1970, month = 1, day = 1).unwrap();
-    assert(d.format_pattern("%Y-%m-%d") == "1970-01-01", "iso");
-    assert(d.format_pattern("%A, %B %d, %Y") == "Thursday, January 01, 1970", "names");
-    assert(d.format_pattern("%a %b %y") == "Thu Jan 70", "short names + 2-digit year");
-    assert(d.format_pattern("%j") == "001", "day of year");
-    assert(d.format_pattern("100%% sure") == "100% sure", "literal percent");
-    assert(d.format_pattern("%d/%m/%Y") == "01/01/1970", "reordered");
+    assert(d.format("%Y-%m-%d") == "1970-01-01", "iso");
+    assert(render(d, "%Y-%m-%d") == "1970-01-01", "Formattable bound formats");
+    assert(d.format("%A, %B %d, %Y") == "Thursday, January 01, 1970", "names");
+    assert(d.format("%a %b %y") == "Thu Jan 70", "short names + 2-digit year");
+    assert(d.format("%j") == "001", "day of year");
+    assert(d.format("100%% sure") == "100% sure", "literal percent");
+    assert(d.format("%d/%m/%Y") == "01/01/1970", "reordered");
     println("date_format_ok");
 };
 
 let test_date_parse(): Void = {
-    let d = Date.parse_pattern("2026-11-29", "%Y-%m-%d").unwrap();
+    let d = Date.parse_formatted("2026-11-29", with = "%Y-%m-%d").unwrap();
     assert(d.year() == 2026 and d.month() == 11 and d.day() == 29, "iso parse");
     // round-trip
-    let d2 = Date.parse_pattern(d.format_pattern("%Y/%m/%d"), "%Y/%m/%d").unwrap();
+    let d2 = Date.parse_formatted(d.format("%Y/%m/%d"), with = "%Y/%m/%d").unwrap();
     assert(d2.equals(d), "roundtrip");
     // 两位年份 POSIX 分界：00-68→20xx，69-99→19xx。
-    let y68 = Date.parse_pattern("68-01-02", "%y-%m-%d").unwrap();
+    let y68 = Date.parse_formatted("68-01-02", with = "%y-%m-%d").unwrap();
     assert(y68.year() == 2068, "%y 68 -> 2068");
-    let y69 = Date.parse_pattern("69-01-02", "%y-%m-%d").unwrap();
+    let y69 = Date.parse_formatted("69-01-02", with = "%y-%m-%d").unwrap();
     assert(y69.year() == 1969, "%y 69 -> 1969");
     // 名称月
-    let mn = Date.parse_pattern("29 Nov 2026", "%d %b %Y").unwrap();
+    let mn = Date.parse_formatted("29 Nov 2026", with = "%d %b %Y").unwrap();
     assert(mn.month() == 11, "%b parses");
-    let ml = Date.parse_pattern("November 29, 2026", "%B %d, %Y").unwrap();
+    let ml = Date.parse_formatted("November 29, 2026", with = "%B %d, %Y").unwrap();
     assert(ml.day() == 29, "%B parses");
     // 缺省月日 = 1
-    let dk = Date.parse_pattern("2026", "%Y").unwrap();
+    let dk = Date.parse_formatted("2026", with = "%Y").unwrap();
     assert(dk.month() == 1 and dk.day() == 1, "defaults");
     // 错误面：定宽/无年份/尾料。
-    assert(Date.parse_pattern("2026-1-02", "%Y-%m-%d").is_error(), "strict width");
-    assert(Date.parse_pattern("11-29", "%m-%d").is_error(), "year required");
-    assert(Date.parse_pattern("2026-11-29!", "%Y-%m-%d").is_error(), "trailing input");
-    assert(Date.parse_pattern("2026-13-29", "%Y-%m-%d").is_error(), "month range");
+    assert(Date.parse_formatted("2026-1-02", with = "%Y-%m-%d").is_error(), "strict width");
+    assert(Date.parse_formatted("11-29", with = "%m-%d").is_error(), "year required");
+    assert(Date.parse_formatted("2026-11-29!", with = "%Y-%m-%d").is_error(), "trailing input");
+    assert(Date.parse_formatted("2026-13-29", with = "%Y-%m-%d").is_error(), "month range");
     println("date_parse_ok");
 };
 
 let test_clock_format(): Void = {
     let t = ClockTime.new(hour = 13, minute = 5, second = 9, nanosecond = 123456000).unwrap();
-    assert(t.format_pattern("%H:%M:%S") == "13:05:09", "24h");
-    assert(t.format_pattern("%I:%M:%S %p") == "01:05:09 PM", "12h + ampm");
-    assert(t.format_pattern("%f") == "123456", "micros");
+    assert(t.format("%H:%M:%S") == "13:05:09", "24h");
+    assert(t.format("%I:%M:%S %p") == "01:05:09 PM", "12h + ampm");
+    assert(t.format("%f") == "123456", "micros");
     let mid = ClockTime.new(hour = 0, minute = 0, second = 0).unwrap();
-    assert(mid.format_pattern("%I %p") == "12 AM", "midnight hour12");
+    assert(mid.format("%I %p") == "12 AM", "midnight hour12");
     let noon = ClockTime.new(hour = 12, minute = 0, second = 0).unwrap();
-    assert(noon.format_pattern("%I %p") == "12 PM", "noon hour12");
+    assert(noon.format("%I %p") == "12 PM", "noon hour12");
     // parse：%I %p 归一，缺省分秒 0。
-    let t2 = ClockTime.parse_pattern("01:05:09 PM", "%I:%M:%S %p").unwrap();
+    let t2 = ClockTime.parse_formatted("01:05:09 PM", with = "%I:%M:%S %p").unwrap();
     assert(t2.hour() == 13, "12h parse normalizes");
-    let t3 = ClockTime.parse_pattern("09:30", "%H:%M").unwrap();
+    let t3 = ClockTime.parse_formatted("09:30", with = "%H:%M").unwrap();
     assert(t3.hour() == 9 and t3.minute() == 30 and t3.second() == 0, "defaults");
-    assert(ClockTime.parse_pattern("25:00", "%H:%M").is_error(), "hour range");
+    assert(ClockTime.parse_formatted("25:00", with = "%H:%M").is_error(), "hour range");
     println("clock_format_ok");
 };
 
@@ -68,20 +73,20 @@ let test_datetime_format(): Void = {
     let t = ClockTime.new(hour = 20, minute = 15, second = 0).unwrap();
     let dt = DateTime.from_parts(d, t, TimeZone.utc());
     assert(
-        dt.format_pattern("%Y-%m-%d %H:%M:%S") == "2026-11-29 20:15:00",
+        dt.format("%Y-%m-%d %H:%M:%S") == "2026-11-29 20:15:00",
         "datetime basic",
     );
-    assert(dt.format_pattern("%z") == "+0000", "utc offset");
+    assert(dt.format("%z") == "+0000", "utc offset");
     // round-trip 带 %z。
     let off = Duration.new(seconds = 8 * 3600, nanoseconds = 0).unwrap();
     let tz = TimeZone.from_offset(off).unwrap();
     let dt8 = DateTime.from_parts(d, t, tz);
     let pattern = "%Y-%m-%d %H:%M:%S %z";
-    let back = DateTime.parse_pattern(dt8.format_pattern(pattern), pattern).unwrap();
+    let back = DateTime.parse_formatted(dt8.format(pattern), with = pattern).unwrap();
     assert(back.to_unix_seconds() == dt8.to_unix_seconds(), "roundtrip with zone");
-    assert(back.format_pattern("%z") == "+0800", "zone preserved");
+    assert(back.format("%z") == "+0800", "zone preserved");
     // 缺 %z → UTC。
-    let utc_back = DateTime.parse_pattern("2026-11-29 20:15:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    let utc_back = DateTime.parse_formatted("2026-11-29 20:15:00", with = "%Y-%m-%d %H:%M:%S").unwrap();
     assert(utc_back.to_unix_seconds() == dt.to_unix_seconds(), "defaults to UTC");
     println("datetime_format_ok");
 };

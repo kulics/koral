@@ -1,7 +1,9 @@
 // EXPECT: PASS
-// 析构重入（slice-design §修改纪律与析构重入）：放块/腾位形（clear/pop/
-// remove_at/take_at）逐步一致、不加锁——元素析构里再 push 是合法的自摘模式
-// （在位压缩形的重入 panic 见 slice_retain_drop_reentry_panic）。
+// 析构重入（slice-design §修改纪律与析构重入）：腾位形（pop/
+// remove_at/take_at）不加锁——元素析构里再 push 是合法的自摘模式
+// （在位压缩形的重入 panic 见 slice_retain_drop_reentry_panic；clear 现在
+// 持锁原位析构，重入 panic 见 clear_drop_reentry_panic_test——2026-12-01
+// 用户裁决换法）。
 // drop 链按 id-1 递降、id 0 惰性封底（无界自生链会把析构递归成栈溢出）；
 // 收尾解除武装，让列表最后一轮析构安静退场。
 let mutable g_armed: Bool = true;
@@ -47,11 +49,8 @@ let main(): Int = {
     drop_take(xs);
     assert(xs.count() == 3, "take_at reentry");
 
-    // clear = 放块：元素析构里 push（重入者见空 owner）→ 安全。
-    xs.clear();
-    assert(xs.count() == 2, "clear reentry");
-
-    // 收尾：解除武装后析构不再自摘，最后一轮放块安静。
+    // clear 持锁原位析构（2026-12-01 裁决）：重入修改撞锁 panic（pin 在
+    // clear_drop_reentry_panic_test）；这里只验无重入的正常清空。
     g_armed = false;
     xs.clear();
     assert(xs.count() == 0, "disarmed clear");

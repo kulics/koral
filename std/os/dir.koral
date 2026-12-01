@@ -105,9 +105,9 @@ given DirEntry: ToString {
     };
 };
 
-private type mutable DirIteratorStorage(handle: *CDirHandle, base: Path);
+private type mutable ReadDirIteratorStorage(handle: *CDirHandle, base: Path);
 
-given DirIteratorStorage: Drop {
+given ReadDirIteratorStorage: Drop {
 
     drop(self): Void = {
         if self.handle != null then {
@@ -117,18 +117,22 @@ given DirIteratorStorage: Drop {
 };
 
 /// Iterator over the entries of one directory; the OS handle closes when the iterator is dropped.
-public type mutable DirIterator(private storage: DirIteratorStorage);
+public type mutable ReadDirIterator(private storage: ReadDirIteratorStorage);
 
-private type mutable WalkDirStorage(mutable stack: List[DirIterator]);
+private type mutable WalkDirStorage(mutable stack: List[ReadDirIterator]);
 
 /// Depth-first iterator over a whole directory tree, produced by walk_dir.
 public type mutable WalkDirIterator(private mutable storage: WalkDirStorage);
 
 /// Iterator conformance yielding the entries of one directory.
-given DirIterator: Iterator[DirEntry] {
+given ReadDirIterator: Iterator[DirEntry] {
 
     /// Return the next entry, skipping "." and "..", or None when the directory is exhausted.
+    /// A null handle（`ReadDirView` 重开失败的空趟）iterates empty.
     public next(self): Option[DirEntry] = {
+        if self.storage.handle == null then {
+            return Option[DirEntry].None();
+        };
         let entry = unsafe { __koral_readdir(self.storage.handle) };
         if entry == null then {
             return Option[DirEntry].None();
@@ -162,7 +166,7 @@ given WalkDirIterator: Iterator[DirEntry] {
             .Some(entry) then {
                 self.storage.stack.push(top);
                 if entry.is_dir() then {
-                    when read_dir(entry.path()) in {
+                    when open_dir_raw(entry.path()) in {
                         .Ok(child) then {
                             self.storage.stack.push(child);
                         },
@@ -371,26 +375,67 @@ public let remove_dir_all[T: ToPath](path: T): Result[Void] = {
 
 /// Open a directory iterator.
 /// Handle is released in iterator drop logic.
-public let read_dir[T: ToPath](path: T): Result[DirIterator] = {
-    let p = path.to_path();
-    let s = p.to_string();
+private let open_dir_raw(path: Path): Result[ReadDirIterator] = {
+    let s = path.to_string();
     let cs = CString.from_string(s) or return;
     let dir = unsafe { __koral_opendir(cs.borrow_ptr()) };
     if dir == null then {
-        return Result[DirIterator].Error(last_error_message());
+        return Result[ReadDirIterator].Error(last_error_message());
     };
 
-    return Result[DirIterator].Ok(DirIterator(DirIteratorStorage(dir, p)));
+    return Result[ReadDirIterator].Ok(ReadDirIterator(ReadDirIteratorStorage(dir, path)));
 };
 
-/// Recursively walk a directory tree (depth-first).
-/// Returned entries include both files and directories under `path`.
+/// A re-iterable view over the entries of one directory（view 型，`Iterable`：
+/// 每趟 `iterator()` 重开 OS 句柄——句柄单趟、视图多趟）. `read_dir` 建视图
+/// 时已验证可开；其后目录消失则该趟静默为空（对齐 walk 对不可读子树的
+/// 跳过语义）.
+public type ReadDirView(base: Path);
+
+/// A re-iterable view over a whole directory tree, produced by `walk_dir`.
+public type WalkDirView(base: Path);
+
+/// Fresh passes over one directory.
+given ReadDirView: Iterable[DirEntry, ReadDirIterator] {
+
+    /// A fresh pass over the directory; a directory that no longer opens
+    /// iterates empty.
+    public iterator(self): ReadDirIterator = when open_dir_raw(self.base) in {
+        .Ok(it) then it,
+        .Error(_) then ReadDirIterator(ReadDirIteratorStorage(null, self.base)),
+    };
+};
+
+/// Fresh depth-first passes over a directory tree.
+given WalkDirView: Iterable[DirEntry, WalkDirIterator] {
+
+    /// A fresh depth-first pass; an unopenable root iterates empty.
+    public iterator(self): WalkDirIterator = {
+        let mutable stack: List[ReadDirIterator] = [];
+        when open_dir_raw(self.base) in {
+            .Ok(root_iter) then stack.push(root_iter),
+            .Error(_) then {},
+        };
+        return WalkDirIterator(WalkDirStorage(stack));
+    };
+};
+
+/// Open a directory as a re-iterable view.
+/// The path is validated here (openable); per-pass handles are re-opened by
+/// `iterator()`.
+public let read_dir[T: ToPath](path: T): Result[ReadDirView] = {
+    let p = path.to_path();
+    let _ = open_dir_raw(p) or return;
+    return Result[ReadDirView].Ok(ReadDirView(p));
+};
+
+/// Recursively walk a directory tree (depth-first) as a re-iterable view.
+/// Yielded entries include both files and directories under `path`.
 /// The root path itself is not yielded.
-public let walk_dir[T: ToPath](path: T): Result[WalkDirIterator] = {
-    let mutable stack: List[DirIterator] = [];
-    let root_iter = read_dir(path) or return;
-    stack.push(root_iter);
-    return .Ok(WalkDirIterator(WalkDirStorage(stack)));
+public let walk_dir[T: ToPath](path: T): Result[WalkDirView] = {
+    let p = path.to_path();
+    let _ = open_dir_raw(p) or return;
+    return Result[WalkDirView].Ok(WalkDirView(p));
 };
 
 // ============================================================================

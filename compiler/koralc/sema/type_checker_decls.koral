@@ -1866,10 +1866,15 @@ given TypeChecker {
                         .Some(info) then {
                             for parent in info.parent_traits then {
                                 if parent.type_arg_nodes.is_empty() then {
-                                    // Simple parent trait (no generic args)
+                                    // Simple parent trait (no generic args).
+                                    // 盖章缺失的父约束按消费模块的可见面解析
+                                    // （种子 resolveBound 的同款兜底：通配导入
+                                    // 不逐名登记，声明处盖章可能落空）。
+                                    let parent_def = if parent.def_id.is_valid() then parent.def_id
+                                    else self.trait_def_id_of(parent.name) or else def_id_invalid();
                                     if not self.has_direct_explicit_trait_conformance(
                                         resolved_target,
-                                        parent.def_id,
+                                        parent_def,
                                         parent.name,
                                         List[Type].new(),
                                     ) then {
@@ -1911,9 +1916,11 @@ given TypeChecker {
                                             ),
                                         );
                                     };
+                                    let parent_def2 = if parent.def_id.is_valid() then parent.def_id
+                                    else self.trait_def_id_of(parent.name) or else def_id_invalid();
                                     if not self.has_direct_explicit_trait_conformance(
                                         resolved_target,
-                                        parent.def_id,
+                                        parent_def2,
                                         parent.name,
                                         resolved_parent_args,
                                     ) then {

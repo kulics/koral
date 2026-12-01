@@ -1,5 +1,6 @@
 using "std" { ... };
 using "std/sync" { Mutex };
+using "std/time" { MonoTime };
 // ============================================================================
 // std.proc - Process Handle
 // ============================================================================
@@ -407,7 +408,38 @@ given Process {
     /// While another thread's wait() is reaping, returns Ok(None); poll again
     /// for the recorded status. Once the child is reaped, repeat calls return
     /// the recorded status.
-    public try_wait(self): Result[Option[ExitStatus]] = {
+    /// Wait up to `timeout` for the child to exit without blocking longer
+    /// （`try_` 语义 = 操作可能不发生：`Some` = 已收口、`None` = 到限仍在跑）。
+    /// 零界/负界 = 单发轮询（"结束了吗？"），正界轮询到死线（同
+    /// `Thread.try_wait` 的缺省政策）。句柄状态照常：detach 后报 Error、
+    /// 收口后重复调用回放同一状态。
+    public try_wait(self, timeout: Duration = 0ms): Result[Option[ExitStatus]] = {
+        let deadline = MonoTime.now().add(timeout);
+        while true then {
+            let polled = self.try_wait_once() or return;
+            when polled in {
+                .Some(s) then {
+                    return Result[Option[ExitStatus]].Ok(Option[ExitStatus].Some(s));
+                },
+                .None() then {},
+            };
+            if MonoTime.now() >= deadline then {
+                return Result[Option[ExitStatus]].Ok(Option[ExitStatus].None());
+            };
+            // 2ms 轮询粒度（同 builder 的 proc_poll_sleep）。
+            let pause = when Duration.new(seconds = 0, nanoseconds = 2000000) in {
+                .Ok(v) then v,
+                .Error(_) then {
+                    return Result[Option[ExitStatus]].Ok(Option[ExitStatus].None());
+                },
+            };
+            sleep(pause);
+        };
+        return Result[Option[ExitStatus]].Ok(Option[ExitStatus].None());
+    };
+
+    /// Single non-blocking poll（`try_wait` 的内芯；锁内判定句柄状态）。
+    private try_wait_once(self): Result[Option[ExitStatus]] = {
         self.storage.mutex.lock();
         if self.storage.detached then {
             self.storage.mutex.unlock();

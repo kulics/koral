@@ -57,6 +57,13 @@ public type sendable SpawnError {
     Other(program: String, message: String),
 };
 
+/// `Command.run` / `run_output` 的失败分类（程序名随身）：`set_timeout` 的
+/// 到期被杀（`Timeout`）与其余系统错误（`Other`）。超时不再裸字符串。
+public type sendable RunError {
+    Timeout(program: String),
+    Other(program: String, message: String),
+};
+
 /// Command builder for configuring and launching child processes.
 /// Provides a fluent API for setting program, arguments, environment variables,
 /// working directory, and I/O redirection before spawning.
@@ -140,6 +147,14 @@ given SpawnError: Error {
     public source(self): Option[Error];
 };
 
+/// `Error` for `RunError`: the message names the program and the class.
+given RunError: Error {
+    /// The failure text: `timeout: <p>` / `<p>: <system message>`.
+    public message(self): String;
+    /// No underlying cause: the run failure is terminal at this layer.
+    public source(self): Option[Error];
+};
+
 /// Configure arguments, environment, working directory, and I/O redirection, then spawn or run the child.
 given Command {
     /// Create a new command builder for the specified program.
@@ -166,7 +181,7 @@ given Command {
     /// 设限时、`None` 清除）。到限先杀根进程
     /// （SIGKILL；**孙进程不杀**——超时杀只作用于直接子进程，孙进程的
     /// 生命周期归其父），读管道给宽限期（内部固定 1s），到点关闭读端，
-    /// 返回 Error("timeout: <program>")。
+    /// 返回类型化的 `RunError.Timeout`（消息 "timeout: <program>"）。
     public set_timeout(self, duration: Option[Duration]): Command;
     /// The configured `run` / `run_output` timeout (`None` = untimed).
     public timeout(self): Option[Duration];
@@ -307,7 +322,12 @@ given Process {
     /// While another thread's wait() is reaping, returns Ok(None); poll again
     /// for the recorded status. Once the child is reaped, repeat calls return
     /// the recorded status.
-    public try_wait(self): Result[Option[ExitStatus]];
+    /// Wait up to `timeout` for the child to exit without blocking longer
+    /// （`try_` 语义 = 操作可能不发生：`Some` = 已收口、`None` = 到限仍在跑）。
+    /// 零界/负界 = 单发轮询（"结束了吗？"），正界轮询到死线（同
+    /// `Thread.try_wait` 的缺省政策）。句柄状态照常：detach 后报 Error、
+    /// 收口后重复调用回放同一状态。
+    public try_wait(self, timeout: Duration = 0ms): Result[Option[ExitStatus]];
     /// Take ownership of the stdin pipe (only Some when configured as Piped).
     /// Subsequent calls return None (ownership already transferred).
     public take_stdin_pipe(self): Option[StdinPipe];

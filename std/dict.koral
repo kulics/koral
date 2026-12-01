@@ -21,6 +21,7 @@ public type mutable Dict[K: Hash, V: Any](
     mutable size: Int,
     mutable capacity: Int,
     mutable deleted: Int,
+    protected mutable lock_depth: Int,
 );
 
 /// `Drop` for `Dict[K, V]`: releases the bucket array.
@@ -52,7 +53,7 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// 编译器里每个 `Scope` 都带一张 `Dict[String, Type]`，大量是空的或只有一两项，
     /// 为它们每次付 16 桶 alloc + 16 次清零不值得。
     public new(): Self = {
-        return Dict[K, V](null, 0, 0, 0);
+        return Dict[K, V](null, 0, 0, 0, 0);
     };
 
     /// Create an empty dict with its buckets allocated up front, sized for about
@@ -72,7 +73,25 @@ given[K: Hash, V: Any] Dict[K, V] {
         for i in 0..<cap then {
             bucket_set_tag(buckets + i, UInt(0));
         };
-        return Dict[K, V](buckets, 0, cap, 0);
+        return Dict[K, V](buckets, 0, cap, 0, 0);
+    };
+
+    /// 修改锁（同 `List` 的纪律）：回调与带用户代码的方法执行期间锁住，
+    /// 一切修改入口查锁 panic（预防式，panic 直接终止）。深度计数（嵌套
+    /// 合法）；非并发锁（Dict 非 sendable，线程内独占）。
+    private lock(self): Void = {
+        self.lock_depth = self.lock_depth + 1;
+    };
+
+    private unlock(self): Void = {
+        self.lock_depth = self.lock_depth - 1;
+    };
+
+    /// 持锁执行一段用户代码（体平移后解锁必达，无漏解风险）。
+    private with_locked_void(self, body: () -> Void): Void = {
+        self.lock();
+        body();
+        self.unlock();
     };
 
     /// Return the number of entries in the dict.
@@ -140,6 +159,9 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// Grow capacity so the dict can hold `additional` more entries without
     /// rehashing. Panics when `additional` is negative（容量族负值 panic）。
     public reserve(self, additional: Int): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("reserve");
+        };
         if additional < 0 then {
             panic("Dict reserve negative additional");
         };
@@ -154,6 +176,14 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// Returns the displaced previous value (`None` when the key was absent)，
     /// 与 Rust `HashMap::insert` 同形。
     public insert(self, key: K, value: V): Option[V] = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("insert");
+        };
+        return self.insert_entry(key, value);
+    };
+
+    /// 无查锁的插入芯：回调方法持锁期自改走这里（同 `List` 内部原语纪律）。
+    private insert_entry(self, key: K, value: V): Option[V] = unsafe {
         // 两个触发条件：存活负载满了要扩容；tombstone 过半要重建（缩回
         // 合适容量并清掉陈旧槽），否则删插交替会把表填满 Deleted 标签，
         // 每次查找退化成全表探测且永不再 rehash。
@@ -192,6 +222,9 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// Store `value` under `key` only if the key is absent; return whether it
     /// was inserted.
     public try_insert(self, key: K, value: V): Bool = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("try_insert");
+        };
         if self.size * 2 >= self.capacity or self.deleted * 2 > self.capacity then {
             self.rehash();
         };
@@ -218,6 +251,9 @@ given[K: Hash, V: Any] Dict[K, V] {
 
     /// Insert every entry of `other`, overwriting values whose keys already exist.
     public insert_dict(self, other: Dict[K, V]): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("insert_dict");
+        };
         for entry in other then {
             self.insert(entry.first, entry.second);
         };
@@ -243,6 +279,9 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// Return the value stored under `key`, or insert and return `value` when
     /// the key is absent.
     public get_or_insert(self, key: K, value: V): V = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("get_or_insert");
+        };
         when self.get(key) in {
             .Some(v) then {
                 return v;
@@ -259,14 +298,16 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// `counts.update_or_insert(k, 1, (v) => v + 1)`). Read the new value
     /// back with `get` when it is needed.
     public update_or_insert(self, key: K, default: V, f: (V) -> V): Void = {
-        when self.get(key) in {
-            .Some(v) then {
-                self.insert(key, f(v));
-            },
-            .None() then {
-                self.insert(key, default);
-            },
-        };
+        self.with_locked_void((): Void => {
+                when self.get(key) in {
+                    .Some(v) then {
+                        self.insert_entry(key, f(v));
+                    },
+                    .None() then {
+                        self.insert_entry(key, default);
+                    },
+                };
+        });
     };
 
     /// Return whether `key` has a stored value.
@@ -277,6 +318,9 @@ given[K: Hash, V: Any] Dict[K, V] {
 
     /// Remove `key`'s entry and return its value, or `None` if the key is absent.
     public remove(self, key: K): Option[V] = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("remove");
+        };
         when self.find_slot(key) in {
             .None() then {
                 return Option[V].None();
@@ -302,6 +346,9 @@ given[K: Hash, V: Any] Dict[K, V] {
 
     /// Remove every entry from the dict.
     public clear(self): Void = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("clear");
+        };
         for i in 0..<self.capacity then {
             let bucket_ptr = self.buckets + i;
             if bucket_ptr.tag == UInt(1) then {
@@ -315,17 +362,19 @@ given[K: Hash, V: Any] Dict[K, V] {
 
     /// Keep only the entries whose key and value satisfy `predicate`; O(n) time.
     public retain(self, predicate: (K, V) -> Bool): Void = unsafe {
-        for i in 0..<self.capacity then {
-            let bucket_ptr = self.buckets + i;
-            if bucket_ptr.tag == UInt(1) then {
-                if not predicate(bucket_ptr.key, bucket_ptr.value) then {
-                    deinit_memory(bucket_ptr);
-                    bucket_set_tag(bucket_ptr, UInt(2));
-                    self.size = self.size - 1;
-                    self.deleted = self.deleted + 1;
+        self.with_locked_void((): Void => {
+                for i in 0..<self.capacity then {
+                    let bucket_ptr = self.buckets + i;
+                    if bucket_ptr.tag == UInt(1) then {
+                        if not predicate(bucket_ptr.key, bucket_ptr.value) then {
+                            deinit_memory(bucket_ptr);
+                            bucket_set_tag(bucket_ptr, UInt(2));
+                            self.size = self.size - 1;
+                            self.deleted = self.deleted + 1;
+                        };
+                    };
                 };
-            };
-        };
+        });
     };
 
     // Builtin subscript helpers for d[key] syntax
@@ -341,6 +390,9 @@ given[K: Hash, V: Any] Dict[K, V] {
     };
 
     private __index_set(self, key: K, value: V): Void = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("__index_set");
+        };
         when self.get(key) in {
             .None() then {
                 panic_dict_key_not_found("subscript set", self.count());
@@ -367,6 +419,9 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// 内置下标 `d[key]` 的内部操作：返回桶内 value 字段的槽位指针。读写
     /// 直接作用于槽位；缺失键 panic 与 `__index_get` 一致。
     private __index_slot(self, key: K): *mutable V = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("__index_slot");
+        };
         let final_idx = when self.find_slot(key) in {
             .None() then {
                 panic_dict_key_not_found("subscript", self.count());

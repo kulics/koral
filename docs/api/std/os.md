@@ -42,14 +42,15 @@ public let remove_dir[T: ToPath](path: T): Result[Void];
 ///   case.
 public let remove_dir_all[T: ToPath](path: T): Result[Void];
 
-/// Open a directory iterator.
-/// Handle is released in iterator drop logic.
-public let read_dir[T: ToPath](path: T): Result[DirIterator];
+/// Open a directory as a re-iterable view.
+/// The path is validated here (openable); per-pass handles are re-opened by
+/// `iterator()`.
+public let read_dir[T: ToPath](path: T): Result[ReadDirView];
 
-/// Recursively walk a directory tree (depth-first).
-/// Returned entries include both files and directories under `path`.
+/// Recursively walk a directory tree (depth-first) as a re-iterable view.
+/// Yielded entries include both files and directories under `path`.
 /// The root path itself is not yielded.
-public let walk_dir[T: ToPath](path: T): Result[WalkDirIterator];
+public let walk_dir[T: ToPath](path: T): Result[WalkDirView];
 
 /// Create a temporary directory.
 /// When dir is empty path, uses the system temp directory.
@@ -226,13 +227,6 @@ public let truncate_file[T: ToPath](path: T, size: Int): Result[Void];
 /// Returns an open File handle (use file.path() to get the path).
 public let create_temp_file[T: ToPath](dir: T, prefix: String = ""): Result[File];
 
-/// Does the shell-style glob `pattern` match `name` in full?
-/// `glob_matches(name, against = pattern)` -- the tested name sits in the
-/// bare slot, the reference pattern hugs its preposition (the `copy_dir(src,
-/// to =)` label idiom). A malformed pattern (unclosed `[`, trailing `\`)
-/// never matches.
-public let glob_matches(name: String, against: String =): Bool;
-
 /// Collect the paths matching the shell-style glob, in sorted order.
 /// A pattern piece with no metacharacters is used
 /// literally; a missing directory simply produces no matches. A malformed
@@ -281,10 +275,19 @@ public trait ToPath {
 public type sendable DirEntry;
 
 /// Iterator over the entries of one directory; the OS handle closes when the iterator is dropped.
-public type mutable DirIterator;
+public type mutable ReadDirIterator;
 
 /// Depth-first iterator over a whole directory tree, produced by walk_dir.
 public type mutable WalkDirIterator;
+
+/// A re-iterable view over the entries of one directory（view 型，`Iterable`：
+/// 每趟 `iterator()` 重开 OS 句柄——句柄单趟、视图多趟）. `read_dir` 建视图
+/// 时已验证可开；其后目录消失则该趟静默为空（对齐 walk 对不可读子树的
+/// 跳过语义）.
+public type ReadDirView;
+
+/// A re-iterable view over a whole directory tree, produced by `walk_dir`.
+public type WalkDirView;
 
 /// File open mode enumeration
 public type sendable OpenMode {
@@ -320,6 +323,12 @@ public type sendable Permission;
 /// Timestamps use Duration (secs + nanos, aligned with C timespec), preserving nanosecond precision
 public type sendable FileInfo;
 
+/// A compiled shell-style glob pattern（`Regex` 同形三件：`compile`/`matches`/
+/// `pattern`）：`*` 任意串、`?` 单个 rune（不跨路径分隔符）、`[...]` 字符类、
+/// `\` 转义。坏模式（未闭 `[`、尾随 `\`）在 `compile` 报 Error。编译一次、
+/// 匹配多次；`glob_paths` 的整树行走走同一引擎。
+public type Glob;
+
 /// A filesystem path manipulated purely as text, without touching the disk.
 /// Immutable path bytes. `unsafe sendable` promise: no mutation after
 /// construction (the internal store is frozen like `String`'s).
@@ -353,8 +362,9 @@ given DirEntry: ToString {
 };
 
 /// Iterator conformance yielding the entries of one directory.
-given DirIterator: Iterator[DirEntry] {
+given ReadDirIterator: Iterator[DirEntry] {
     /// Return the next entry, skipping "." and "..", or None when the directory is exhausted.
+    /// A null handle（`ReadDirView` 重开失败的空趟）iterates empty.
     public next(self): Option[DirEntry];
 };
 
@@ -371,6 +381,19 @@ given WalkDirIterator {
     /// contents; after a file entry it drops the remaining siblings (both
     /// positions of Go `filepath.SkipDir`).
     public skip_current_dir(self): Void;
+};
+
+/// Fresh passes over one directory.
+given ReadDirView: Iterable[DirEntry, ReadDirIterator] {
+    /// A fresh pass over the directory; a directory that no longer opens
+    /// iterates empty.
+    public iterator(self): ReadDirIterator;
+};
+
+/// Fresh depth-first passes over a directory tree.
+given WalkDirView: Iterable[DirEntry, WalkDirIterator] {
+    /// A fresh depth-first pass; an unopenable root iterates empty.
+    public iterator(self): WalkDirIterator;
 };
 
 /// Handle accessors, metadata queries, syncing, and whole-file advisory locking.
@@ -509,6 +532,16 @@ given FileInfo: ToString {
 given Permission: Eq {
     /// Compare two permissions by their raw bits.
     public equals(self, other: Permission): Bool;
+};
+
+/// Compiling and matching shell-style glob patterns.
+given Glob {
+    /// Compile `pattern`, failing on a malformed one (unclosed `[`, trailing `\`).
+    public compile(pattern: String): Result[Glob];
+    /// Whether `name` matches the pattern in full.
+    public matches(self, name: String): Bool;
+    /// The pattern this glob was compiled from.
+    public pattern(self): String;
 };
 
 /// ToPath conformance wrapping a string as a Path.

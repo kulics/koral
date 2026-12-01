@@ -9360,6 +9360,13 @@ extension TypeChecker {
         if left.type.isWrappingIntegerType {
           return .wrappingArithmeticExpression(left: left, op: op, right: right, type: left.type, span: span)
         }
+        // Floats have no remainder: `Rem` is integer-family only
+        // (std/arithmetic), and the numeric fast path must not grant what
+        // the operator traits withhold.
+        if op == .remainder, isFloatType(left.type) {
+          throw SemanticError.invalidOperation(
+            op: "remainder", type1: left.type.description, type2: right.type.description)
+        }
         return .arithmeticExpression(left: left, op: op, right: right, type: left.type, span: span)
       }
 

@@ -208,6 +208,29 @@ given SpawnError: Error {
 };
 
 // ============================================================================
+// RunError — Command.run / run_output 的失败分类
+// ============================================================================
+
+/// `Command.run` / `run_output` 的失败分类（程序名随身）：`set_timeout` 的
+/// 到期被杀（`Timeout`）与其余系统错误（`Other`）。超时不再裸字符串。
+public type sendable RunError {
+    Timeout(program: String),
+    Other(program: String, message: String),
+};
+
+/// `Error` for `RunError`: the message names the program and the class.
+given RunError: Error {
+    /// The failure text: `timeout: <p>` / `<p>: <system message>`.
+    public message(self): String = when self in {
+        .Timeout(p) then "timeout: \(p)",
+        .Other(p, m) then "\(p): \(m)",
+    };
+
+    /// No underlying cause: the run failure is terminal at this layer.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+// ============================================================================
 // EnvAction (internal)
 // ============================================================================
 
@@ -323,7 +346,7 @@ given Command {
     /// 设限时、`None` 清除）。到限先杀根进程
     /// （SIGKILL；**孙进程不杀**——超时杀只作用于直接子进程，孙进程的
     /// 生命周期归其父），读管道给宽限期（内部固定 1s），到点关闭读端，
-    /// 返回 Error("timeout: <program>")。
+    /// 返回类型化的 `RunError.Timeout`（消息 "timeout: <program>"）。
     public set_timeout(self, duration: Option[Duration]): Command = {
         self.storage.timeout = duration;
         return self;
@@ -511,12 +534,12 @@ given Command {
                             if start.elapsed() >= t then {
                                 let _ = child.kill();
                                 return Result[ExitStatus].Error(
-                                    "timeout: \(self.storage.program)",
+                                    RunError.Timeout(self.storage.program),
                                 );
                             };
                             proc_poll_sleep();
                         };
-                        Result[ExitStatus].Error("timeout: \(self.storage.program)")
+                        Result[ExitStatus].Error(RunError.Timeout(self.storage.program))
                     },
                 }
             },
@@ -552,7 +575,7 @@ given Command {
                             .Error(e) then {
                                 if e.message() == "timeout" then {
                                     Result[CommandOutput].Error(
-                                        "timeout: \(self.storage.program)",
+                                        RunError.Timeout(self.storage.program),
                                     )
                                 } else {
                                     Result[CommandOutput].Error(e)

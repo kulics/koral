@@ -1,0 +1,22 @@
+// EXPECT-ERROR: Panic: collection modified during iteration or borrow: push
+// clear 保块持锁析构（批 B item 15 的安全契约）：元素 Drop 钩子重入 push
+// 撞锁 panic——旧「放块形」防的重入双析构由此换法成立。
+
+using "std" { ... };
+
+type mutable Bomb(home: List[Bomb], id: Int);
+
+given Bomb: Drop {
+    drop(self): Void = {
+        if self.id > 0 then {
+            self.home.push(Bomb(self.home, self.id - 1));
+        };
+    };
+};
+
+let main(): Void = {
+    let xs = List[Bomb].new();
+    xs.push(Bomb(xs, 2));
+    xs.push(Bomb(xs, 2));
+    xs.clear();
+};

@@ -4,6 +4,7 @@
 // EXPECT: stderr_to_stdout_ok
 // EXPECT: find_program_ok
 // EXPECT: detach_wait_ok
+// EXPECT: try_wait_timeout_ok
 // 新 proc API 合集钉：
 //   * set_timeout 对 run_output 生效：到期杀根进程（孙进程不杀）、返回
 //     Error("timeout: <program>");
@@ -126,4 +127,27 @@ let main(): Void = {
         .Error(_) then {},
     };
     println("detach_wait_ok");
+
+    // ── try_wait(timeout)：零界轮询 / 正界到限回 None ─────────────────────
+    let quick = if is_windows_host() then {
+        Command.new("cmd").arg("/c").arg("exit 0").spawn().unwrap()
+    } else {
+        Command.new("true").spawn().unwrap()
+    };
+    when quick.try_wait(timeout = 5s) in {
+        .Ok(.Some(_)) then {},
+        _ then assert(false, "exited child reaps within the deadline"),
+    };
+    let linger = if is_windows_host() then {
+        Command.new("ping").arg("-n").arg("30").arg("127.0.0.1").spawn().unwrap()
+    } else {
+        Command.new("sleep").arg("30").spawn().unwrap()
+    };
+    when linger.try_wait(timeout = 200ms) in {
+        .Ok(.None()) then {},
+        _ then assert(false, "running child reports None at the deadline"),
+    };
+    let _ = linger.kill();
+    let _ = linger.wait();
+    println("try_wait_timeout_ok");
 };

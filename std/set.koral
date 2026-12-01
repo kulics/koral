@@ -21,6 +21,7 @@ public type mutable Set[T: Hash](
     mutable size: Int,
     mutable capacity: Int,
     mutable deleted: Int,
+    protected mutable lock_depth: Int,
 );
 
 /// `Drop` for `Set[T]`: releases the bucket array.
@@ -47,7 +48,7 @@ given[T: Hash] Set[T] {
 
     /// 空集合不分配桶数组，首次 insert（走 rehash）时再分配。
     public new(): Self = {
-        return Set[T](null, 0, 0, 0);
+        return Set[T](null, 0, 0, 0, 0);
     };
 
     /// Create an empty set with its buckets allocated up front, sized for about
@@ -67,7 +68,24 @@ given[T: Hash] Set[T] {
         for i in 0..<cap then {
             bucket_set_tag(buckets + i, UInt(0));
         };
-        return Set[T](buckets, 0, cap, 0);
+        return Set[T](buckets, 0, cap, 0, 0);
+    };
+
+    /// 修改锁（同 `List` 的纪律）：回调执行期间锁住，一切修改入口查锁
+    /// panic（预防式）。深度计数（嵌套合法）；非并发锁。
+    private lock(self): Void = {
+        self.lock_depth = self.lock_depth + 1;
+    };
+
+    private unlock(self): Void = {
+        self.lock_depth = self.lock_depth - 1;
+    };
+
+    /// 持锁执行一段用户代码（体平移后解锁必达，无漏解风险）。
+    private with_locked_void(self, body: () -> Void): Void = {
+        self.lock();
+        body();
+        self.unlock();
     };
 
     /// Return the number of elements in the set.
@@ -117,6 +135,9 @@ given[T: Hash] Set[T] {
     /// Grow capacity so the set can hold `additional` more elements without
     /// rehashing. Panics when `additional` is negative（容量族负值 panic）。
     public reserve(self, additional: Int): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("reserve");
+        };
         if additional < 0 then {
             panic("Set reserve negative additional");
         };
@@ -130,6 +151,9 @@ given[T: Hash] Set[T] {
     /// Add `value` to the set if it is not already present.
     /// Add `value`; return whether it was added (false when already present).
     public insert(self, value: T): Bool = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("insert");
+        };
         // 两个触发条件：存活负载满了要扩容；tombstone 过半要重建（缩回
         // 合适容量并清掉陈旧槽），否则删插交替会把表填满 Deleted 标签，
         // 每次查找退化成全表探测且永不再 rehash。
@@ -159,6 +183,9 @@ given[T: Hash] Set[T] {
 
     /// Add every element of `other` to the set.
     public insert_set(self, other: Set[T]): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("insert_set");
+        };
         for v in other then {
             self.insert(v);
         };
@@ -178,6 +205,9 @@ given[T: Hash] Set[T] {
 
     /// Remove `value` if present; return whether it was removed.
     public remove(self, value: T): Bool = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("remove");
+        };
         when self.find_slot(value) in {
             .None() then {
                 return false;
@@ -215,6 +245,9 @@ given[T: Hash] Set[T] {
 
     /// Remove every element from the set.
     public clear(self): Void = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("clear");
+        };
         for i in 0..<self.capacity then {
             let bucket_ptr = self.buckets + i;
             if bucket_ptr.tag == UInt(1) then {
@@ -228,17 +261,19 @@ given[T: Hash] Set[T] {
 
     /// Keep only the elements that satisfy `predicate`; O(n) time.
     public retain(self, predicate: (T) -> Bool): Void = unsafe {
-        for i in 0..<self.capacity then {
-            let bucket_ptr = self.buckets + i;
-            if bucket_ptr.tag == UInt(1) then {
-                if not predicate(bucket_ptr.key) then {
-                    deinit_memory(bucket_ptr);
-                    bucket_set_tag(bucket_ptr, UInt(2));
-                    self.size = self.size - 1;
-                    self.deleted = self.deleted + 1;
+        self.with_locked_void((): Void => {
+                for i in 0..<self.capacity then {
+                    let bucket_ptr = self.buckets + i;
+                    if bucket_ptr.tag == UInt(1) then {
+                        if not predicate(bucket_ptr.key) then {
+                            deinit_memory(bucket_ptr);
+                            bucket_set_tag(bucket_ptr, UInt(2));
+                            self.size = self.size - 1;
+                            self.deleted = self.deleted + 1;
+                        };
+                    };
                 };
-            };
-        };
+        });
     };
 
     // Using while is pattern matching for iterator loops

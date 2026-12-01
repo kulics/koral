@@ -4,54 +4,61 @@
 
 using "std/os" { ... };
 
+/// Glob 引擎的助记壳：坏模式恒不匹配（旧 glob_matches 契约；compile 正身
+/// 见文末 Glob 三件钉）。
+let m(name: String, pat: String): Bool = when Glob.compile(pat) in {
+    .Ok(g) then g.matches(name),
+    .Error(_) then false,
+};
+
 let main(): Void = {
-    // glob_matches: literals anchor the whole string.
-    assert(glob_matches("abc", against = "abc"), "literal match");
-    assert(not glob_matches("abd", against = "abc"), "literal mismatch");
-    assert(not glob_matches("abcd", against = "abc"), "literal anchors end");
-    assert(not glob_matches("ab", against = "abc"), "literal anchors start");
-    assert(glob_matches("", against = ""), "empty matches empty");
-    assert(not glob_matches("a", against = ""), "empty does not match non-empty");
+    // Glob.matches: literals anchor the whole string.
+    assert(m("abc", "abc"), "literal match");
+    assert(not m("abd", "abc"), "literal mismatch");
+    assert(not m("abcd", "abc"), "literal anchors end");
+    assert(not m("ab", "abc"), "literal anchors start");
+    assert(m("", ""), "empty matches empty");
+    assert(not m("a", ""), "empty does not match non-empty");
 
     // `*` matches any run; `?` exactly one rune.
-    assert(glob_matches("anything", against = "*"), "star matches anything");
-    assert(glob_matches("notes.txt", against = "*.txt"), "star suffix");
-    assert(glob_matches("abbbbc", against = "a*c"), "star middle");
-    assert(glob_matches("a", against = "a*"), "star matches empty run");
-    assert(glob_matches("x", against = "?"), "question one rune");
-    assert(not glob_matches("xy", against = "?"), "question not two runes");
-    assert(not glob_matches("", against = "?"), "question not zero runes");
-    assert(glob_matches("xy", against = "?*"), "question plus star");
+    assert(m("anything", "*"), "star matches anything");
+    assert(m("notes.txt", "*.txt"), "star suffix");
+    assert(m("abbbbc", "a*c"), "star middle");
+    assert(m("a", "a*"), "star matches empty run");
+    assert(m("x", "?"), "question one rune");
+    assert(not m("xy", "?"), "question not two runes");
+    assert(not m("", "?"), "question not zero runes");
+    assert(m("xy", "?*"), "question plus star");
 
     // Stars and question marks stop at the path separator.
-    assert(not glob_matches("a/b", against = "*"), "star does not cross separator");
-    assert(not glob_matches("a/b/c", against = "a/*"), "star does not cross nested separator");
-    assert(glob_matches("a/b/c", against = "a/*/c"), "segment-wise star");
-    assert(glob_matches("a/b/c", against = "a/?/c"), "segment-wise question");
-    assert(not glob_matches("a//c", against = "a/?/c"), "question skips separator");
+    assert(not m("a/b", "*"), "star does not cross separator");
+    assert(not m("a/b/c", "a/*"), "star does not cross nested separator");
+    assert(m("a/b/c", "a/*/c"), "segment-wise star");
+    assert(m("a/b/c", "a/?/c"), "segment-wise question");
+    assert(not m("a//c", "a/?/c"), "question skips separator");
 
     // Character classes: literals, ranges, negation, `]`/escape edge forms.
-    assert(glob_matches("b", against = "[abc]"), "class literal");
-    assert(not glob_matches("d", against = "[abc]"), "class literal miss");
-    assert(glob_matches("b", against = "[a-c]"), "class range");
-    assert(not glob_matches("d", against = "[a-c]"), "class range miss");
-    assert(glob_matches("d", against = "[!abc]"), "class negation");
-    assert(not glob_matches("a", against = "[!abc]"), "class negation miss");
-    assert(glob_matches("b", against = "[^a]"), "class caret negation");
-    assert(glob_matches("]", against = "[]]"), "class closing bracket first");
-    assert(glob_matches("-", against = "[a-]"), "class trailing dash literal");
-    assert(glob_matches("a", against = "[a-]"), "class trailing dash member");
-    assert(glob_matches("x7y", against = "x[0-9]y"), "class embedded in pattern");
+    assert(m("b", "[abc]"), "class literal");
+    assert(not m("d", "[abc]"), "class literal miss");
+    assert(m("b", "[a-c]"), "class range");
+    assert(not m("d", "[a-c]"), "class range miss");
+    assert(m("d", "[!abc]"), "class negation");
+    assert(not m("a", "[!abc]"), "class negation miss");
+    assert(m("b", "[^a]"), "class caret negation");
+    assert(m("]", "[]]"), "class closing bracket first");
+    assert(m("-", "[a-]"), "class trailing dash literal");
+    assert(m("a", "[a-]"), "class trailing dash member");
+    assert(m("x7y", "x[0-9]y"), "class embedded in pattern");
 
     // Escapes: `\*` is a literal star, `\?` a literal question.
-    assert(glob_matches("*", against = "\\*"), "escaped star literal");
-    assert(not glob_matches("x", against = "\\*"), "escaped star not wildcard");
-    assert(glob_matches("?", against = "\\?"), "escaped question literal");
-    assert(glob_matches("a?b", against = "a\\?b"), "escaped question mid-pattern");
+    assert(m("*", "\\*"), "escaped star literal");
+    assert(not m("x", "\\*"), "escaped star not wildcard");
+    assert(m("?", "\\?"), "escaped question literal");
+    assert(m("a?b", "a\\?b"), "escaped question mid-pattern");
 
     // Malformed patterns never match.
-    assert(not glob_matches("a", against = "[abc"), "unclosed class never matches");
-    assert(not glob_matches("abc", against = "abc\\"), "trailing escape never matches");
+    assert(not m("a", "[abc"), "unclosed class never matches");
+    assert(not m("abc", "abc\\"), "trailing escape never matches");
 
     // glob: collect from a real tree, in sorted order.
     let root = temp_dir().join("koral_glob_pin");
@@ -95,5 +102,15 @@ let main(): Void = {
     };
 
     let _ = remove_dir_all(root);
+
+    // Glob 类型正身：compile/pattern/matches 三件（Regex 同形）。
+    let g = Glob.compile("*.txt").unwrap();
+    assert(g.pattern() == "*.txt", "pattern echoes the source");
+    assert(g.matches("notes.txt"), "compiled matches");
+    assert(not g.matches("notes.md"), "compiled rejects");
+    when Glob.compile("[ab") in {
+        .Ok(_) then assert(false, "compile rejects a malformed pattern"),
+        .Error(_) then assert(true, "compile rejects a malformed pattern"),
+    };
     println("glob_ok");
 };

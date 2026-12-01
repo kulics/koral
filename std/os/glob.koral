@@ -2,7 +2,7 @@ using "std" { ... };
 // ============================================================================
 // std.os - Glob
 // ============================================================================
-// Provides: glob_matches, glob
+// Provides: Glob, glob_paths
 // Access via: using "std/os" { ... };
 // ============================================================================
 
@@ -117,13 +117,28 @@ private let glob_class_match(
     return Pair(false, 0);
 };
 
-/// Does the shell-style glob `pattern` match `name` in full?
-/// `glob_matches(name, against = pattern)` -- the tested name sits in the
-/// bare slot, the reference pattern hugs its preposition (the `copy_dir(src,
-/// to =)` label idiom). A malformed pattern (unclosed `[`, trailing `\`)
-/// never matches.
-public let glob_matches(name: String, against: String =): Bool = {
-    return glob_match_impl(against, name);
+/// A compiled shell-style glob pattern（`Regex` 同形三件：`compile`/`matches`/
+/// `pattern`）：`*` 任意串、`?` 单个 rune（不跨路径分隔符）、`[...]` 字符类、
+/// `\` 转义。坏模式（未闭 `[`、尾随 `\`）在 `compile` 报 Error。编译一次、
+/// 匹配多次；`glob_paths` 的整树行走走同一引擎。
+public type Glob(private pat: String);
+
+/// Compiling and matching shell-style glob patterns.
+given Glob {
+
+    /// Compile `pattern`, failing on a malformed one (unclosed `[`, trailing `\`).
+    public compile(pattern: String): Result[Glob] = {
+        if glob_segment_is_bad(pattern) then {
+            return Result[Glob].Error("glob: invalid pattern '\(pattern)'");
+        };
+        return Result[Glob].Ok(Glob(pattern));
+    };
+
+    /// Whether `name` matches the pattern in full.
+    public matches(self, name: String): Bool = glob_match_impl(self.pat, name);
+
+    /// The pattern this glob was compiled from.
+    public pattern(self): String = self.pat;
 };
 
 /// The matcher core: `pattern` is the criterion, `name` the tested text.
@@ -293,7 +308,7 @@ private let glob_walk(
     when read_dir(base) in {
         .Ok(entries) then {
             for entry in entries then {
-                if glob_matches(entry.name(), against = seg) then {
+                if glob_match_impl(seg, entry.name()) then {
                     if last then {
                         out.push(entry.path());
                     } else if entry.is_dir() then {

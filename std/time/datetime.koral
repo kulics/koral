@@ -3,7 +3,7 @@ using "std" { ... };
 // DateTime — Calendar date/time with timezone
 // ============================================================================
 
-using "std/text" { Parseable };
+using "std/text" { Parseable, Formattable };
 
 // FFI Declaration
 let unsafe foreign __koral_wallclock_now(out_secs: *Int64, out_nanos: *Int64): Void;
@@ -663,43 +663,18 @@ given DateTime: Parseable {
     };
 };
 
-/// strftime-style pattern formatting and parsing (the `format_pattern`/
-/// `parse_pattern` family shared with `Date` and `ClockTime`). The zone is
+/// strftime-style pattern parsing（`Formattable.format` 的 spec = strftime
+/// 模式方言；同族共享 `Date` 和 `ClockTime`）. The zone is
 /// carried by the value itself, so `%z`/`%Z` work here.
 given DateTime {
 
-    /// Render the instant with a strftime-style `pattern` (Python strftime
-    /// 拼法；指令集见 time_format 引擎). An unknown specifier panics
-    /// (`String.format` 的 spec 违规则).
-    public format_pattern(self, pattern: String): String = {
-        let d = self.date();
-        let t = self.time();
-        let tz = self.timezone();
-        let offset = tz.offset_at(self);
-        return strftime(pattern, TimeFields(
-            true,
-            d.year(),
-            d.month(),
-            d.day(),
-            d.weekday(),
-            d.day_of_year(),
-            t.hour(),
-            t.minute(),
-            t.second(),
-            t.nanosecond() / 1000,
-            true,
-            Int(offset.secs),
-            tz.name(),
-        ));
-    };
-
-    /// Parse an instant written with a strftime-style `pattern` (strict widths;
-    /// `%j` is format-only). The spec must provide a year (`%Y`/`%y`) and an
-    /// hour (`%H`, or `%I` with `%p`); missing month/day default to 1 and
-    /// missing minute/second/micros to 0. `%z` (`+HHMM`/`-HHMM`) sets the
+    /// Parse an instant written with a strftime-style spec `with` (strict
+    /// widths; `%j` is format-only). The spec must provide a year (`%Y`/`%y`)
+    /// and an hour (`%H`, or `%I` with `%p`); missing month/day default to 1
+    /// and missing minute/second/micros to 0. `%z` (`+HHMM`/`-HHMM`) sets the
     /// zone; without it the value is UTC.
-    public parse_pattern(s: String, pattern: String): Result[DateTime] = {
-        let f = strptime(s, pattern) or return;
+    public parse_formatted(s: String, with: String =): Result[DateTime] = {
+        let f = strptime(s, with) or return;
         if f.year < 0 then {
             return Result[DateTime].Error("time parse: spec does not provide a year");
         };
@@ -729,5 +704,34 @@ given DateTime {
             tz = TimeZone.from_offset(offset) or return;
         };
         return Result[DateTime].Ok(DateTime.from_parts(date, clock, tz));
+    };
+};
+
+/// Formattable for `DateTime`: `spec` is a strftime-style pattern (Python
+/// strftime 拼法；指令集见 time_format 引擎). An unknown specifier panics
+/// (`String.format` 的 spec 违规则).
+given DateTime: Formattable {
+
+    /// Render the instant with a strftime-style `spec`.
+    public format(self, spec: String): String = {
+        let d = self.date();
+        let t = self.time();
+        let tz = self.timezone();
+        let offset = tz.offset_at(self);
+        return strftime(spec, TimeFields(
+            true,
+            d.year(),
+            d.month(),
+            d.day(),
+            d.weekday(),
+            d.day_of_year(),
+            t.hour(),
+            t.minute(),
+            t.second(),
+            t.nanosecond() / 1000,
+            true,
+            Int(offset.secs),
+            tz.name(),
+        ));
     };
 };

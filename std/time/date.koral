@@ -3,7 +3,7 @@ using "std" { ... };
 // Date — Calendar date (year, month, day) without timezone
 // ============================================================================
 
-using "std/text" { Parseable };
+using "std/text" { Parseable, Formattable };
 
 // ============================================================================
 // Shared helpers (available to date.koral, time_of_day.koral, datetime.koral)
@@ -312,15 +312,32 @@ given Date: Parseable {
     };
 };
 
-/// strftime-style pattern formatting and parsing (the `format_pattern`/
-/// `parse_pattern` family shared with `ClockTime` and `DateTime`).
+/// strftime-style pattern parsing（`Formattable.format` 的 spec = strftime
+/// 模式方言；同族共享 `ClockTime` 和 `DateTime`）。
 given Date {
 
-    /// Render the date with a strftime-style `pattern` (Python strftime 拼法；
-    /// 指令集见 time_format 引擎). Date specifiers only -- a time or zone
-    /// specifier panics (no such concept here); so does an unknown one
-    /// (`String.format` 的 spec 违规则).
-    public format_pattern(self, pattern: String): String = strftime(pattern, TimeFields(
+    /// Parse a date written with a strftime-style spec `with` (strict widths;
+    /// `%j` is format-only). The spec must provide a year (`%Y`/`%y`); missing
+    /// month/day default to 1.
+    public parse_formatted(s: String, with: String =): Result[Date] = {
+        let f = strptime(s, with) or return;
+        if f.year < 0 then {
+            return Result[Date].Error("time parse: spec does not provide a year");
+        };
+        let month = if f.month < 0 then 1 else f.month;
+        let day = if f.day < 0 then 1 else f.day;
+        return Date.new(year = f.year, month = month, day = day);
+    };
+};
+
+/// Formattable for `Date`: `spec` is a strftime-style pattern (Python
+/// strftime 拼法；指令集见 time_format 引擎). Date specifiers only -- a time
+/// or zone specifier panics (no such concept here); so does an unknown one
+/// (`String.format` 的 spec 违规则).
+given Date: Formattable {
+
+    /// Render the date with a strftime-style `spec`.
+    public format(self, spec: String): String = strftime(spec, TimeFields(
         true,
         self.year(),
         self.month(),
@@ -335,17 +352,4 @@ given Date {
         0,
         "",
     ));
-
-    /// Parse a date written with a strftime-style `pattern` (strict widths; `%j`
-    /// is format-only). The spec must provide a year (`%Y`/`%y`); missing
-    /// month/day default to 1.
-    public parse_pattern(s: String, pattern: String): Result[Date] = {
-        let f = strptime(s, pattern) or return;
-        if f.year < 0 then {
-            return Result[Date].Error("time parse: spec does not provide a year");
-        };
-        let month = if f.month < 0 then 1 else f.month;
-        let day = if f.day < 0 then 1 else f.day;
-        return Date.new(year = f.year, month = month, day = day);
-    };
 };

@@ -3348,10 +3348,11 @@ given[T: Any] List[T] {
     public last(self): Option[T];
     /// Whether the list has no elements.
     public is_empty(self): Bool;
-    /// Remove every element. 放块形（slice-design §修改纪律与析构重入）：
-    /// owner 先换 immortal 空块，旧块交 RC-0 统一析构元素——析构重入（自摘
-    /// push/clear）见到的是空 owner，天然安全。在位 drop+清 len 的旧形会让
-    /// 重入 push 长进正在析构的块，扩容搬移把未初始化槽搬成句柄 = 二次析构。
+    /// Remove every element. 保留容量块（用户裁决 2026-12-01）：先摘头（析构
+    /// 契约——Block 的 Drop 按块头 len 走查元素，头先归零则重入析构见不到
+    /// 槽位），再**持锁**原位析构元素——Drop 钩子重入任何修改入口（含 clear
+    /// 自己、含别名）都撞锁 panic，取代旧「放块形」的换块防重入。块与容量
+    /// 原地保留，len 归零后复用无需再分配。
     public clear(self): Void;
     /// Overwrite every element with `value`. All slots hold the one value;
     /// `type mutable` values are shared into every slot, not cloned per element.

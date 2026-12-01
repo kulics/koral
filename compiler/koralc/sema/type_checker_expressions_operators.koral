@@ -849,6 +849,21 @@ given TypeChecker {
         if left_t is .NeverType() or right_t is .NeverType() then {
             return Option[TypedExpr].None();
         };
+        // Floats have no remainder: `Rem` is integer-family only
+        // (std/arithmetic), and the numeric fall-through must not grant
+        // what the operator traits withhold.
+        if op is .Remainder() and (self.is_float_type(left_t) or self.is_float_type(right_t)) then {
+            self.push_fatal_diagnostic(
+                "Invalid operation \(self.arithmetic_operation_name(op)) between types \(self.display_type_name(left_t)) and \(self.display_type_name(right_t))",
+                blame_span,
+            );
+            return Option[TypedExpr].Some(
+                make_typed_expr(
+                    TypedExprKind.ArithmeticExpr(typed_left, op, typed_right),
+                    Type.Unknown(),
+                ),
+            );
+        };
         if self.arithmetic_trait_name(op) is .Some(trait_name) then {
             let method_name = self.arithmetic_method_name(op);
             let same_type = self.same_expr_type(left_t, right_t);
