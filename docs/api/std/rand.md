@@ -77,8 +77,8 @@ given RandomSource {
     /// Errors on an empty list, a length mismatch, a negative weight, or an
     /// all-zero weight list.
     public choose_weighted[T: Any](self, list: []T, weights: []Float64 =): Result[T];
-    /// Fill `buf` with random bytes.
-    public fill_bytes(self, buf: []mutable UInt8 =): Void;
+    /// Fill `into` with random bytes (读入缓冲标签 `into`).
+    public fill_bytes(self, into: []mutable UInt8 =): Void;
 };
 
 /// Randomizable conformance drawing the source's full 64-bit output.

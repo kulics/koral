@@ -2,7 +2,12 @@
 // IpNet：CIDR 前缀类型（Rust ipnet / Go net.IPNet 同位）——解析/回串、
 // network/broadcast（宿主位清/置）、contains（跨族永不含）、边界前缀与坏形。
 
+using "std" { ... };
 using "std/net" { ... };
+using "std/text" { Parseable };
+
+/// Parseable 界钉：泛型界收得进 IpNet。
+let parse_as[T: Parseable](s: String): T = T.parse(s).unwrap();
 
 let main(): Void = {
     // Parse + to_string round trip (canonical spelling).
@@ -12,6 +17,11 @@ let main(): Void = {
     assert(n.is_ipv4(), "is v4");
     assert(n.addr() == IpAddr.parse("10.0.0.0").unwrap(), "stored addr keeps host bits");
     assert(n == IpNet.parse("10.0.0.0/8").unwrap(), "IpNet equality");
+
+    // trait 面：Parseable（泛型界）+ Hash（等值即等哈希）。
+    let via_trait = parse_as[IpNet]("10.0.0.0/8");
+    assert(via_trait == n, "IpNet: Parseable bound");
+    assert(n.hash() == IpNet.parse("10.0.0.0/8").unwrap().hash(), "IpNet: Hash");
 
     // Network clears host bits; broadcast sets them.
     let n2 = IpNet.parse("192.168.1.130/24").unwrap();
@@ -55,9 +65,9 @@ let main(): Void = {
     assert(not n6b.contains(IpAddr.parse("2001:db8:8000::").unwrap()), "/33 upper half outside");
 
     // Checked construction validates the prefix against the family.
-    assert(IpNet.from_ip_prefix(IpAddr.parse("10.0.0.0").unwrap(), 33).is_error(), "v4 /33 out of range");
-    assert(IpNet.from_ip_prefix(IpAddr.parse("::1").unwrap(), 129).is_error(), "v6 /129 out of range");
-    assert(IpNet.from_ip_prefix(IpAddr.parse("::1").unwrap(), 128).is_ok(), "v6 /128 ok");
+    assert(IpNet.new(IpAddr.parse("10.0.0.0").unwrap(), 33).is_error(), "v4 /33 out of range");
+    assert(IpNet.new(IpAddr.parse("::1").unwrap(), 129).is_error(), "v6 /129 out of range");
+    assert(IpNet.new(IpAddr.parse("::1").unwrap(), 128).is_ok(), "v6 /128 ok");
 
     // Malformed spellings are errors, never partial parses.
     assert(IpNet.parse("10.0.0.0").is_error(), "missing prefix");

@@ -7,6 +7,7 @@ using "std" { ... };
 // ============================================================================
 
 using "std/io" { Reader, Writer, IoError };
+using "std/os" { Path, ToPath };
 
 /// A Unix-domain stream socket (AF_UNIX) connected to a filesystem path.
 /// Sendable contract: handoff to a worker thread is idiomatic; concurrent use
@@ -30,16 +31,17 @@ given UnixSocket {
     /// Returns the underlying OS socket file descriptor.
     public fd(self): Int = Int(self.sock_fd);
 
-    /// Connect to a Unix-domain socket at `path`.
+    /// Connect to a Unix-domain socket at `path`（收 `ToPath`：String/Path）.
     /// Flow: create socket → connect
     /// On any failure, closes the fd and returns Error.
-    public connect(path: String): Result[UnixSocket] = {
+    public connect[T: ToPath](path: T): Result[UnixSocket] = {
+        let pstr = path.to_path().to_string();
         let fd = unsafe { __koral_socket_create_unix() };
         if fd < 0 then {
             return Result[UnixSocket].Error(last_error_message());
         };
         let rc = unsafe {
-            __koral_socket_connect_unix(fd, path.borrow_ptr(), UInt64(path.count()))
+            __koral_socket_connect_unix(fd, pstr.borrow_ptr(), UInt64(pstr.count()))
         };
         if rc != 0 then {
             unsafe { __koral_socket_close(fd) };
@@ -142,16 +144,17 @@ given UnixListener {
     /// Returns the underlying OS socket file descriptor.
     public fd(self): Int = Int(self.fd_raw);
 
-    /// Bind `path` and listen for connections.
+    /// Bind `path`（收 `ToPath`：String/Path）and listen for connections.
     /// The path must not already exist: the bind never unlinks a file the
     /// caller may still own. Remove a stale socket file before rebinding.
-    public bind(path: String): Result[UnixListener] = {
+    public bind[T: ToPath](path: T): Result[UnixListener] = {
+        let pstr = path.to_path().to_string();
         let fd = unsafe { __koral_socket_create_unix() };
         if fd < 0 then {
             return Result[UnixListener].Error(last_error_message());
         };
         let bind_result = unsafe {
-            __koral_socket_bind_unix(fd, path.borrow_ptr(), UInt64(path.count()))
+            __koral_socket_bind_unix(fd, pstr.borrow_ptr(), UInt64(pstr.count()))
         };
         if bind_result != 0 then {
             unsafe { __koral_socket_close(fd) };

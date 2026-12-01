@@ -1,0 +1,25 @@
+// EXPECT: cstring_utf8_ok
+// CString.to_string 严格 UTF-8 校验 + to_string_lossy（U+FFFD 逐最大非法
+// 子串替换，永不失败）。非法内容进得来的地方是 FFI 边界
+// （from_cstring_ptr_unchecked 的裸字节）；panic 面见
+// cstring_utf8_panic_test。
+
+using "std" { ... };
+
+let main(): Void = {
+    // 合法内容：to_string 零拷贝往返，lossy 同意。
+    let cs = CString.from_string("héllo").unwrap();
+    assert(cs.to_string() == "héllo", "valid content round-trips");
+    assert(cs.to_string_lossy() == "héllo", "lossy agrees on valid content");
+
+    // 非法 UTF-8：lossy 按最大非法子串替换 U+FFFD。（List[UInt8] 的
+    // borrow_ptr 是公开的 FFI 门；NUL 作末元素，扫描不越界。）
+    let raw = List[UInt8].new();
+    raw.push(0x61);
+    raw.push(0xFF);
+    raw.push(0x62);
+    raw.push(0);
+    let bad = unsafe { CString.from_cstring_ptr_unchecked(raw.borrow_ptr()) };
+    assert(bad.to_string_lossy() == "a\u{FFFD}b", "lossy replaces the bad byte");
+    println("cstring_utf8_ok");
+};

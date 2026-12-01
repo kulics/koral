@@ -293,7 +293,8 @@ public trait Clone {
 /// whose byte `[count()]` is 0. Rust `CString` shaped: the type is built only
 /// from a `String` (one constructor, checked for interior NUL bytes), and it
 /// converts back to `String` without a copy (`to_string` shares the block as
-/// a window). The content is valid UTF-8 whenever it came from a `String`.
+/// a window). `to_string` checks strict UTF-8 and panics on invalid content;
+/// untrusted bytes use `to_string_lossy` (U+FFFD substitution).
 ///
 /// Implementation limit: like `String`, at most 2^31-1 content bytes.
 ///
@@ -2677,6 +2678,9 @@ given CString {
     /// 字节内容视图（`[]UInt8`）：零拷贝（写死块）。拷贝出口走
     /// `as_bytes().to_list()`。
     public as_bytes(self): []UInt8;
+    /// The content as a `String`, copying: every invalid UTF-8 byte maps to
+    /// U+FFFD（Rust `CString::to_string_lossy` 语义）。Never fails.
+    public to_string_lossy(self): String;
 };
 
 /// `ToString` for `CString`: the content as a `String`, without a copy -- the
@@ -2684,7 +2688,9 @@ given CString {
 /// `clone` on the result to detach it from this block.
 given CString: ToString {
     /// The content as a `String`, without a copy -- the result is a window on
-    /// this block (the NUL is not part of the content).
+    /// this block (the NUL is not part of the content). Panics when the
+    /// content is not valid UTF-8 (strict check; untrusted bytes go through
+    /// `to_string_lossy`).
     public to_string(self): String;
 };
 
@@ -3382,6 +3388,11 @@ given[T: Any] List[T] {
     /// already be sorted by that key. Returns the first index whose key compares
     /// greater than `target` (the count when none). O(log n).
     public upper_bound_by[K: Ord](self, key: (T) -> K, target: K): Int;
+    /// Exchange the elements at `a` and `b`. RC-neutral (two takes, two
+    /// inits). A self-swap is a no-op -- taking one slot twice would read its
+    /// own vacancy. Panics when either index is out of bounds.
+    /// 元素搬运不需要 `Ord`——任何元素型都可交换。
+    public swap_at(self, a: Int, b: Int): Void;
 };
 
 /// Raw-pointer accessors for `List[T]` of `foreign` elements (the FFI boundary).
@@ -3489,10 +3500,6 @@ given[T: Ord] List[T] {
     /// as the last-resort arm: no scratch buffer, O(log n) stack, O(n log n)
     /// worst case.
     public sort_unstable(self): Void;
-    /// Exchange the elements at `a` and `b`. RC-neutral (two takes, two
-    /// inits). A self-swap is a no-op -- taking one slot twice would read its
-    /// own vacancy. Panics when either index is out of bounds.
-    public swap_at(self, a: Int, b: Int): Void;
 };
 
 /// Read-only access over a `FrozenList[T]`.
@@ -4370,7 +4377,7 @@ given String {
     /// internal runs collapse to single spaces; empty lines stay empty. A
     /// trailing newline does not create a final empty line. A non-positive
     /// `width` panics. (Python `textwrap.wrap` shape, words kept whole.)
-    public wrap(self, width: Int): List[String];
+    public wrap_lines(self, width: Int): List[String];
     /// Collapse the text to a single line (every whitespace run, newlines
     /// included, becomes one space) and cut it down to `width` runes,
     /// appending `placeholder` when a cut happens. The cut lands on a word
@@ -4438,10 +4445,10 @@ given String {
     /// Whether `pat` occurs anywhere in the string (the empty pattern occurs
     /// in every string).
     public contains(self, pat: String): Bool;
-    /// Return the number of non-overlapping occurrences of `against` in the
-    /// string (`glob_matches` 的 `against =` 风格，模式贴介词标签). The empty
-    /// pattern counts once more than the rune count (Go `strings.Count`).
-    public count_matches(self, against: String =): Int;
+    /// Return the number of non-overlapping occurrences of `pat` in the
+    /// string. The empty pattern counts once more than the rune count
+    /// (Go `strings.Count`).
+    public count_substring(self, pat: String): Int;
     /// Return the string repeated `times` times, or the empty string when `times` is 0.
     /// A result past the string length limit (2^31-1) panics before any
     /// allocation happens.

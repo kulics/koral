@@ -116,6 +116,12 @@ given BitSet: Iterable[UInt, BitSetIterator] {
     public iterator(self): BitSetIterator;
 };
 
+/// Equality: the same heap direction.
+given HeapOrder: Eq {
+    /// Whether both name the same heap direction.
+    public equals(self, other: HeapOrder): Bool;
+};
+
 /// Constructors and core heap operations for `PriorityQueue`.
 given[T: Ord] PriorityQueue[T] {
     /// Create an empty priority queue under `order` (a max-heap by default).

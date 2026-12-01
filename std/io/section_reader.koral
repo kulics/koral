@@ -9,11 +9,13 @@ using "std" { ... };
 // ============================================================================
 
 /// A `Reader` over the `[offset, offset + len)` section of a seekable reader.
+/// File-offset domain: `base` is an absolute file offset (`Int64`); `len`
+/// spans the section (`Int64`, Go `io.SectionReader` shape).
 public type mutable SectionReader[S: Reader and Seeker](
     inner: S,
-    base: Int,
-    len: Int,
-    mutable pos: Int,
+    base: Int64,
+    len: Int64,
+    mutable pos: Int64,
 );
 
 /// Creates `SectionReader` values and reads within the section.
@@ -22,7 +24,7 @@ given[S: Reader and Seeker] SectionReader[S] {
     /// Wrap the section `[offset, offset + len)` of `s`, panicking when
     /// `offset` or `len` is negative. Moves `s`'s cursor to `offset`; a seek
     /// failure panics at construction (the caller just handed us `s`).
-    public new(offset: Int, len: Int, s: S): SectionReader[S] = {
+    public new(offset: Int64, len: Int64, s: S): SectionReader[S] = {
         if offset < 0 or len < 0 then {
             panic("SectionReader new negative bounds");
         };
@@ -45,9 +47,9 @@ given[S: Reader and Seeker] SectionReader[S]: Reader {
         if self.pos >= self.len then {
             return .Ok(0);
         };
-        let want = min(self.len - self.pos, into.count());
+        let want = Int(min(self.len - self.pos, Int64(into.count())));
         let n = self.inner.read(into = into[0..<want]) or return;
-        self.pos += n;
+        self.pos += Int64(n);
         return .Ok(n);
     };
 };
@@ -59,14 +61,14 @@ given[S: Reader and Seeker] SectionReader[S]: Seeker {
     /// are allowed and read as `Ok(0)`; the inner reader is only moved for
     /// in-section positions (`read` never touches it past the end). Before
     /// the section start is an error.
-    public seek(self, pos: SeekOrigin): Result[Int] = {
+    public seek(self, pos: SeekOrigin): Result[Int64] = {
         let target = when pos in {
             .Start(off) then off,
             .Current(off) then self.pos + off,
             .End(off) then self.len + off,
         };
         if target < 0 then {
-            return Result[Int].Error(
+            return Result[Int64].Error(
                 IoError.Other("SectionReader seek before section start"),
             );
         };

@@ -41,19 +41,20 @@ public let current_pid(): UInt32 = __koral_getpid();
 
 /// pid 合法性（进程族自由函数的统一入口校验）：pid 0 = 整个进程组（信号会
 /// 打到自己组里）且 POSIX 等价"送给自己"，pid 超 int32 上限在 C ABI 侧折损
-/// ——两者都按参数错误 panic（容量族负值同规）。
-private let validate_pid(pid: UInt32): Void = {
+/// ——两者都是参数错误，按错误面返回 Error（不 panic，调用方可处理）。
+private let validate_pid(pid: UInt32): Result[Void] = {
     if pid == 0 or pid > UInt(2147483647) then {
-        panic("process pid out of range: \(pid)");
+        return Result[Void].Error("process pid out of range: \(pid)");
     };
+    return Result[Void].Ok({});
 };
 
 /// Send a signal to the process with the given PID (Unix).
 /// On Windows, SIGTERM/SIGKILL calls TerminateProcess; other signals return an error.
 /// 任意信号原语（kill_process / terminate_process 是常用门面，但 SIGHUP、
-/// SIGUSR1 之类外部库也要发）。
+/// SIGUSR1 之类外部库也要发）。非法 pid（0 或超 int32 上限）报 Error。
 public let send_process_signal(signal: Int, to: UInt32 =): Result[Void] = {
-    validate_pid(to);
+    validate_pid(to) or return;
     let result = unsafe { __koral_send_signal(to, Int32(signal)) };
     if result != 0 then {
         return Result[Void].Error(last_error_message());
@@ -68,10 +69,11 @@ public let kill_process(pid: UInt32): Result[Void] = send_process_signal(9, to =
 /// TerminateProcess).
 public let terminate_process(pid: UInt32): Result[Void] = send_process_signal(15, to = pid);
 
-/// Check whether the process with the given PID is still alive.
-public let is_process_alive(pid: UInt32): Bool = {
-    validate_pid(pid);
-    return unsafe { __koral_is_alive(pid) != 0 };
+/// Check whether the process with the given PID is still alive. 非法 pid
+/// （0 或超 int32 上限）报 Error，不 panic。
+public let is_process_alive(pid: UInt32): Result[Bool] = {
+    validate_pid(pid) or return;
+    return Result[Bool].Ok(unsafe { __koral_is_alive(pid) != 0 });
 };
 
 /// Locate `program` on PATH (or a direct path when it contains a separator),

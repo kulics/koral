@@ -234,11 +234,10 @@ public let create_temp_file[T: ToPath](dir: T, prefix: String = ""): Result[File
 public let glob_matches(name: String, against: String =): Bool;
 
 /// Collect the paths matching the shell-style glob, in sorted order.
-/// `glob(against = pattern)` -- the reference pattern hugs its preposition
-/// like `glob_matches`'s. A pattern piece with no metacharacters is used
+/// A pattern piece with no metacharacters is used
 /// literally; a missing directory simply produces no matches. A malformed
 /// pattern (unclosed `[`, trailing `\`) is an error.
-public let glob(against: String =): Result[List[Path]];
+public let glob_paths(pattern: String): Result[List[Path]];
 
 /// Get platform path separator ("/" on Unix, "\" on Windows)
 public let path_separator(): String;
@@ -427,7 +426,7 @@ given File: Writer {
 /// Seeker conformance repositioning the file offset.
 given File: Seeker {
     /// Reposition the file offset from the given origin and return the new absolute offset.
-    public seek(self, pos: SeekOrigin): Result[Int];
+    public seek(self, pos: SeekOrigin): Result[Int64];
 };
 
 /// Convenience checks for each file type case.

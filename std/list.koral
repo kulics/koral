@@ -745,6 +745,36 @@ given[T: Any] List[T] {
                 return lo;
         });
     };
+
+    /// Exchange the elements at `a` and `b`. RC-neutral (two takes, two
+    /// inits). A self-swap is a no-op -- taking one slot twice would read its
+    /// own vacancy. Panics when either index is out of bounds.
+    /// 元素搬运不需要 `Ord`——任何元素型都可交换。
+    public swap_at(self, a: Int, b: Int): Void = {
+        if a < 0 or a >= self.len then {
+            panic_list_at_index("swap_at", a, self.len);
+        };
+        if b < 0 or b >= self.len then {
+            panic_list_at_index("swap_at", b, self.len);
+        };
+        self.swap_at_unchecked(a, b);
+    };
+
+    /// Exchange two slots without bounds checks; RC-neutral (two takes, two
+    /// inits). A self-swap is a no-op -- taking one slot twice would read its
+    /// own vacancy. The sort internals' hot path.
+    private swap_at_unchecked(self, a: Int, b: Int): Void = unsafe {
+        if a == b then {
+            return;
+        };
+        let source = self.block.elements();
+        let pa = source + a;
+        let pb = source + b;
+        let ta = take_memory(pa);
+        let tb = take_memory(pb);
+        init_memory(pa, tb);
+        init_memory(pb, ta);
+    };
 };
 
 /// Raw-pointer accessors for `List[T]` of `foreign` elements (the FFI boundary).
@@ -1385,35 +1415,6 @@ given[T: Ord] List[T] {
                 };
                 self.pdqsort_comparable(0, len, depth * 2);
         });
-    };
-
-    /// Exchange the elements at `a` and `b`. RC-neutral (two takes, two
-    /// inits). A self-swap is a no-op -- taking one slot twice would read its
-    /// own vacancy. Panics when either index is out of bounds.
-    public swap_at(self, a: Int, b: Int): Void = {
-        if a < 0 or a >= self.len then {
-            panic_list_at_index("swap_at", a, self.len);
-        };
-        if b < 0 or b >= self.len then {
-            panic_list_at_index("swap_at", b, self.len);
-        };
-        self.swap_at_unchecked(a, b);
-    };
-
-    /// Exchange two slots without bounds checks; RC-neutral (two takes, two
-    /// inits). A self-swap is a no-op -- taking one slot twice would read its
-    /// own vacancy. The sort internals' hot path.
-    private swap_at_unchecked(self, a: Int, b: Int): Void = unsafe {
-        if a == b then {
-            return;
-        };
-        let source = self.block.elements();
-        let pa = source + a;
-        let pb = source + b;
-        let ta = take_memory(pa);
-        let tb = take_memory(pb);
-        init_memory(pa, tb);
-        init_memory(pb, ta);
     };
 
     /// The pdqsort loop over [start, end): partition, recurse into the

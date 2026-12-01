@@ -12,7 +12,8 @@
 /// whose byte `[count()]` is 0. Rust `CString` shaped: the type is built only
 /// from a `String` (one constructor, checked for interior NUL bytes), and it
 /// converts back to `String` without a copy (`to_string` shares the block as
-/// a window). The content is valid UTF-8 whenever it came from a `String`.
+/// a window). `to_string` checks strict UTF-8 and panics on invalid content;
+/// untrusted bytes use `to_string_lossy` (U+FFFD substitution).
 ///
 /// Implementation limit: like `String`, at most 2^31-1 content bytes.
 ///
@@ -90,6 +91,10 @@ given CString {
     public as_bytes(self): []UInt8 = {
         return Slice[UInt8](self.bytes, 0, self.len);
     };
+
+    /// The content as a `String`, copying: every invalid UTF-8 byte maps to
+    /// U+FFFD（Rust `CString::to_string_lossy` 语义）。Never fails.
+    public to_string_lossy(self): String = String.from_bytes_lossy(self.as_bytes());
 };
 
 /// `ToString` for `CString`: the content as a `String`, without a copy -- the
@@ -97,6 +102,13 @@ given CString {
 /// `clone` on the result to detach it from this block.
 given CString: ToString {
     /// The content as a `String`, without a copy -- the result is a window on
-    /// this block (the NUL is not part of the content).
-    public to_string(self): String = String(self.bytes, UInt32(0), UInt32(self.len));
+    /// this block (the NUL is not part of the content). Panics when the
+    /// content is not valid UTF-8 (strict check; untrusted bytes go through
+    /// `to_string_lossy`).
+    public to_string(self): String = {
+        if not String.validate_utf8(self.bytes.elements(), self.len) then {
+            panic("CString.to_string: content is not valid UTF-8");
+        };
+        return String(self.bytes, UInt32(0), UInt32(self.len));
+    };
 };

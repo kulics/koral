@@ -114,13 +114,13 @@ given[R: Reader] BufReader[R] {
     };
 
     /// Ensure at least `n` bytes are visible (`n <= cap`), compacting the
-    /// consumed prefix and refilling as needed. A compaction drops the
-    /// consumed prefix, so the unread credit dies with it.
+    /// consumed prefix and refilling as needed. Any fill drops the consumed
+    /// prefix's shape, so the unread credit dies with it（填充即清回退记录）.
     private fill_at_least(self, n: Int): Result[Int] = {
         while self.end - self.start < n then {
+            self.unread_byte_credit = false;
+            self.last_rune_len = 0;
             if self.start > 0 then {
-                self.unread_byte_credit = false;
-                self.last_rune_len = 0;
                 let dst_ptr = self.buf.borrow_mut_ptr();
                 let count = self.end - self.start;
                 unsafe { move_memory(dst_ptr, dst_ptr + self.start, UInt(count)) };
@@ -224,7 +224,8 @@ given[R: Reader] BufReader[R] {
     };
 
     /// Read one UTF-8 rune through the buffer, returning `None` at end of input and failing on invalid UTF-8.
-    /// Grants one `unread_rune` (and `unread_byte`) credit.
+    /// Grants one `unread_rune` (and `unread_byte`) credit; a rune spanning a
+    /// refill grants only the byte credit（跨填充的符文不可整符回退）.
     public read_rune(self): Result[Option[Rune]] = {
         let result = self.read_rune_inner();
         when result in {
@@ -232,10 +233,14 @@ given[R: Reader] BufReader[R] {
                 when opt in {
                     .Some(r) then {
                         let cp = r.to_uint32();
-                        self.last_rune_len = if cp < 128 then 1
+                        let width = if cp < 128 then 1
                         else if cp < 2048 then 2
                         else if cp < 65536 then 3
                         else 4;
+                        // 跨填充的符文（首字节已被重置出缓冲）只发字节信用：
+                        // 整符回退会越过本代缓冲起点（回退越界）。无填充时
+                        // start = 本符文前的 start + width ≥ width 恒成立。
+                        self.last_rune_len = if self.start >= width then width else 0;
                         self.unread_byte_credit = true;
                     },
                     .None() then {
@@ -604,16 +609,15 @@ given[R: Reader] BufReader[R]: Reader {
 given[R: Reader and Seeker] BufReader[R]: Seeker {
 
     /// Move the inner reader to `pos`, discarding buffered bytes after compensating `Current` for the unread ones.
-    public seek(self, pos: SeekOrigin): Result[Int] = {
+    public seek(self, pos: SeekOrigin): Result[Int64] = {
         self.unread_byte_credit = false;
         self.last_rune_len = 0;
-        let unread = self.end - self.start;
+        let compensation = Int64(self.end - self.start);
         let adjusted = when pos in {
             .Start(offset) then SeekOrigin.Start(offset),
             .Current(offset) then {
-                let compensation = unread;
-                if offset < Int.min_value() + compensation then {
-                    return Result[Int].Error(
+                if offset < Int64.min_value() + compensation then {
+                    return Result[Int64].Error(
                         IoError.Other("invalid seek to negative or out-of-range offset"),
                     );
                 };
@@ -626,10 +630,10 @@ given[R: Reader and Seeker] BufReader[R]: Seeker {
             .Ok(new_pos) then {
                 self.start = 0;
                 self.end = 0;
-                return Result[Int].Ok(new_pos);
+                return Result[Int64].Ok(new_pos);
             },
             .Error(e) then {
-                return Result[Int].Error(e);
+                return Result[Int64].Error(e);
             },
         };
     };

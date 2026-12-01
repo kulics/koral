@@ -540,8 +540,9 @@ given String {
         return width > back + 1;
     };
 
-    // Validate UTF-8 byte sequence (strict)
-    private validate_utf8(bytes: *UInt8, len: Int): Bool = unsafe {
+    // Validate UTF-8 byte sequence (strict). protected：cstring 的
+    // `to_string` 校验同一条严格判据，不重复实现。
+    protected validate_utf8(bytes: *UInt8, len: Int): Bool = unsafe {
         let mutable i = 0;
         while i < len then {
             let b0 = bytes[i];
@@ -1119,9 +1120,9 @@ given String {
     /// internal runs collapse to single spaces; empty lines stay empty. A
     /// trailing newline does not create a final empty line. A non-positive
     /// `width` panics. (Python `textwrap.wrap` shape, words kept whole.)
-    public wrap(self, width: Int): List[String] = {
+    public wrap_lines(self, width: Int): List[String] = {
         if width <= 0 then {
-            panic("String wrap non-positive width");
+            panic("String wrap_lines non-positive width");
         };
         let mutable out = List[String].new();
         let runes = self.to_runes();
@@ -1615,11 +1616,11 @@ given String {
     /// in every string).
     public contains(self, pat: String): Bool = self.find(pat, from = 0).is_some();
 
-    /// Return the number of non-overlapping occurrences of `against` in the
-    /// string (`glob_matches` 的 `against =` 风格，模式贴介词标签). The empty
-    /// pattern counts once more than the rune count (Go `strings.Count`).
-    public count_matches(self, against: String =): Int = {
-        let pat_len = Int(against.len);
+    /// Return the number of non-overlapping occurrences of `pat` in the
+    /// string. The empty pattern counts once more than the rune count
+    /// (Go `strings.Count`).
+    public count_substring(self, pat: String): Int = {
+        let pat_len = Int(pat.len);
         if pat_len == 0 then {
             return self.to_runes().count() + 1;
         };
@@ -1627,7 +1628,7 @@ given String {
         let mutable n = 0;
         let mutable from = 0;
         while from <= len then {
-            when self.find(against, from = from) in {
+            when self.find(pat, from = from) in {
                 .Some(i) then {
                     n += 1;
                     from = i + pat_len;

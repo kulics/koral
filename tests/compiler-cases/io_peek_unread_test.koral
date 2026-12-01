@@ -1,6 +1,7 @@
 // EXPECT: peek_ok
 // EXPECT: unread_ok
 // EXPECT: unread_invalidation_ok
+// EXPECT: cross_fill_rune_ok
 // BufReader 前瞻/回退族：peek(n) 有尺寸零拷贝前瞻（Go Peek）+
 // unread_byte/unread_rune 一步回退信用制（Go UnreadByte/UnreadRune）。
 
@@ -96,8 +97,26 @@ let test_invalidation(): Void = {
     println("unread_invalidation_ok");
 };
 
+let test_cross_fill_rune(): Void = {
+    // 日 = 3 字节（E6 97 A5），cap 2 下跨填充读出：首字节已被填充重置出
+    // 缓冲，整符回退会越界——必须拒绝；字节回退（本代缓冲内的最后一字节）
+    // 仍可用。
+    let src = ByteBuffer.from_string("a日");
+    let r = BufReader[ByteBuffer].with_capacity(2, src);
+    assert(r.read_byte().unwrap().unwrap() == 'a', "ascii byte");
+    let rune = r.read_rune().unwrap().unwrap();
+    assert(rune.to_uint32() == 0x65E5, "rune read across the fill");
+    when r.unread_rune() in {
+        .Ok(_) then assert(false, "cross-fill rune must not unread"),
+        .Error(_) then {},
+    };
+    assert(r.unread_byte().is_ok(), "byte credit survives a cross-fill rune");
+    println("cross_fill_rune_ok");
+};
+
 let main(): Void = {
     test_peek();
     test_unread();
     test_invalidation();
+    test_cross_fill_rune();
 };

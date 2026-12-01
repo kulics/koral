@@ -32,7 +32,7 @@ public let stderr(): Stderr;
 /// Read all bytes from `r` and decode them as UTF-8 (Rust
 /// `Read::read_string`): the text-layer counterpart of `write_string`.
 /// Invalid UTF-8 reports `IoError.InvalidUtf8`.
-public let read_string[W: Reader](r: W): Result[String];
+public let read_string[R: Reader](r: R): Result[String];
 
 /// Write the UTF-8 bytes of `s` to `w`.
 public let write_string[W: Writer](w: W, s: String): Result[Void];
@@ -61,8 +61,9 @@ public trait Writer {
 
 /// A stream whose cursor can be repositioned.
 public trait Seeker {
-    /// Move the cursor to `pos` and return its new absolute position.
-    seek(self, pos: SeekOrigin): Result[Int];
+    /// Move the cursor to `pos` and return its new absolute position
+    /// (file-offset domain: `Int64`).
+    seek(self, pos: SeekOrigin): Result[Int64];
 };
 ```
 
@@ -128,13 +129,15 @@ public type unsafe sendable mutable PipeWriter;
 public type unsafe sendable mutable PipeReader;
 
 /// A `Reader` over the `[offset, offset + len)` section of a seekable reader.
+/// File-offset domain: `base` is an absolute file offset (`Int64`); `len`
+/// spans the section (`Int64`, Go `io.SectionReader` shape).
 public type mutable SectionReader[S: Reader and Seeker];
 
 /// The reference point and offset for a seek: from the start, the current position, or the end, where `Current` and `End` offsets may be negative.
 public type sendable SeekOrigin {
-    Start(offset: Int),
-    End(offset: Int),
-    Current(offset: Int),
+    Start(offset: Int64),
+    End(offset: Int64),
+    Current(offset: Int64),
 };
 
 /// Process standard input (fd 0) as a byte stream.
@@ -199,7 +202,8 @@ given[R: Reader] BufReader[R] {
     /// Grants one `unread_byte` credit.
     public read_byte(self): Result[Option[UInt8]];
     /// Read one UTF-8 rune through the buffer, returning `None` at end of input and failing on invalid UTF-8.
-    /// Grants one `unread_rune` (and `unread_byte`) credit.
+    /// Grants one `unread_rune` (and `unread_byte`) credit; a rune spanning a
+    /// refill grants only the byte credit（跨填充的符文不可整符回退）.
     public read_rune(self): Result[Option[Rune]];
     /// Read bytes through `delim` into `into[span]` and return the count copied, delimiter included.
     /// `span` bounds where the delimiter is looked for and where bytes land,
@@ -244,7 +248,7 @@ given[R: Reader] BufReader[R]: Reader {
 /// Implements `Seeker`, adjusting `Current` offsets for unread buffered bytes and then discarding them.
 given[R: Reader and Seeker] BufReader[R]: Seeker {
     /// Move the inner reader to `pos`, discarding buffered bytes after compensating `Current` for the unread ones.
-    public seek(self, pos: SeekOrigin): Result[Int];
+    public seek(self, pos: SeekOrigin): Result[Int64];
 };
 
 /// `Iterator[Result[String]]` for `BufLinesIterator`: one item per line.
@@ -302,7 +306,7 @@ given[W: Writer] BufWriter[W]: Drop {};
 /// Implements `Seeker`, flushing before moving the inner writer's cursor.
 given[W: Writer and Seeker] BufWriter[W]: Seeker {
     /// Flush the internal buffer, then move the inner writer to `pos`.
-    public seek(self, pos: SeekOrigin): Result[Int];
+    public seek(self, pos: SeekOrigin): Result[Int64];
 };
 
 /// Creates `ByteBuffer` values that are empty, pre-sized, or copied from a string or byte list.
@@ -381,7 +385,7 @@ given ByteBuffer: Seeker {
     /// Move the cursor to `pos` and return its offset, failing for targets outside the buffer.
     /// Out-of-range targets — including offsets that overflow `Int64` arithmetic — fail
     /// with `Result.Error` and never panic.
-    public seek(self, pos: SeekOrigin): Result[Int];
+    public seek(self, pos: SeekOrigin): Result[Int64];
 };
 
 /// Creates `Discard` values.
@@ -507,7 +511,7 @@ given[S: Reader and Seeker] SectionReader[S] {
     /// Wrap the section `[offset, offset + len)` of `s`, panicking when
     /// `offset` or `len` is negative. Moves `s`'s cursor to `offset`; a seek
     /// failure panics at construction (the caller just handed us `s`).
-    public new(offset: Int, len: Int, s: S): SectionReader[S];
+    public new(offset: Int64, len: Int64, s: S): SectionReader[S];
 };
 
 /// Implements `Reader` within the section's byte range.
@@ -523,7 +527,7 @@ given[S: Reader and Seeker] SectionReader[S]: Seeker {
     /// are allowed and read as `Ok(0)`; the inner reader is only moved for
     /// in-section positions (`read` never touches it past the end). Before
     /// the section start is an error.
-    public seek(self, pos: SeekOrigin): Result[Int];
+    public seek(self, pos: SeekOrigin): Result[Int64];
 };
 
 /// Exposes the underlying file descriptor and terminal detection for the stream.

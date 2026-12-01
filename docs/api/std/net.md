@@ -263,7 +263,7 @@ given IpAddr: Parseable {
 given IpNet {
     /// Build from an address and a prefix length. The prefix must fit the
     /// family: 0...32 for IPv4, 0...128 for IPv6.
-    public from_ip_prefix(ip: IpAddr, prefix_len: UInt8): Result[Self];
+    public new(ip: IpAddr, prefix_len: UInt8): Result[Self];
     /// The stored address (as written, host bits included).
     public addr(self): IpAddr;
     /// The prefix length in bits.
@@ -278,6 +278,10 @@ given IpNet {
     /// Whether `other` lies inside this network. A different-family address
     /// is never inside.
     public contains(self, other: IpAddr): Bool;
+};
+
+/// Parseable: the canonical CIDR spelling ("10.0.0.0/8", "::/0", "2001:db8::/32").
+given IpNet: Parseable {
     /// Parse a CIDR network ("10.0.0.0/8", "::/0", "2001:db8::/32").
     public parse(s: String): Result[Self];
 };
@@ -286,6 +290,12 @@ given IpNet {
 given IpNet: Eq {
     /// Whether both hold the same address (including host bits) and prefix length.
     public equals(self, other: IpNet): Bool;
+};
+
+/// Hash conformance: the address hash combined with the prefix length.
+given IpNet: Hash {
+    /// Hash the address and the prefix length and combine the results.
+    public hash(self): UInt;
 };
 
 /// ToString: the canonical CIDR spelling ("10.0.0.0/8").
@@ -438,11 +448,11 @@ given TcpSocket {
     /// dead. Unsupported on Windows.
     public set_keepalive_count(self, count: Int): Result[Void];
     /// Read a raw socket option (getsockopt 逃生门). `level` and `option` are
-    /// platform constants; the swapped order is rejected by the OS rather
-    /// than silently accepted, so no preposition label guards the pair.
-    public socket_option(self, level: Int, option: Int): Result[List[UInt8]];
-    /// Write a raw socket option (setsockopt 逃生门).
-    public set_socket_option(self, level: Int, option: Int, value: []UInt8 =): Result[Void];
+    /// platform constants;两个同型 Int 全命名（`level =`/`option =`）防互换。
+    public socket_option(self, level: Int =, option: Int =): Result[List[UInt8]];
+    /// Write a raw socket option (setsockopt 逃生门). 全命名参数（`level =`/
+    /// `option =`/`value =`），两个同型 Int 防互换。
+    public set_socket_option(self, level: Int =, option: Int =, value: []UInt8 =): Result[Void];
     /// Get the local address of this socket.
     public local_addr(self): Result[SocketAddr];
     /// Get the peer address of this socket.
@@ -556,10 +566,10 @@ given UnixSocket: Drop {};
 given UnixSocket {
     /// Returns the underlying OS socket file descriptor.
     public fd(self): Int;
-    /// Connect to a Unix-domain socket at `path`.
+    /// Connect to a Unix-domain socket at `path`（收 `ToPath`：String/Path）.
     /// Flow: create socket → connect
     /// On any failure, closes the fd and returns Error.
-    public connect(path: String): Result[UnixSocket];
+    public connect[T: ToPath](path: T): Result[UnixSocket];
     /// Shut down the connection's read side, write side, or both.
     public shutdown(self, how: Shutdown): Result[Void];
 };
@@ -587,10 +597,10 @@ given UnixListener: Drop {};
 given UnixListener {
     /// Returns the underlying OS socket file descriptor.
     public fd(self): Int;
-    /// Bind `path` and listen for connections.
+    /// Bind `path`（收 `ToPath`：String/Path）and listen for connections.
     /// The path must not already exist: the bind never unlinks a file the
     /// caller may still own. Remove a stale socket file before rebinding.
-    public bind(path: String): Result[UnixListener];
+    public bind[T: ToPath](path: T): Result[UnixListener];
     /// Set the accept deadline: `accept` gives up after `timeout` and reports
     /// `IoError.TimedOut()`. `None` restores the blocking accept.
     public set_accept_timeout(self, timeout: Option[Duration]): Result[Void];

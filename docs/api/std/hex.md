@@ -23,11 +23,12 @@ public let encode_hex(bytes: []UInt8): String;
 public let decode_hex(s: String): Result[List[UInt8]];
 
 /// Hex dump of `bytes` in the Go `hex.Dump` / `xxd` debugging layout: an
-/// 8-digit lowercase offset starting at `base`, two spaces, 16 bytes as hex
+/// 8-digit lowercase offset starting at 0, two spaces, 16 bytes as hex
 /// pairs separated by spaces (an extra column gap after the 8th byte), then
 /// `|ascii|` with non-printable bytes as `.`. Every line ends with a newline;
-/// the empty input dumps as the empty string. A negative `base` panics.
-public let dump_hex(bytes: []UInt8, base: Int = 0): String;
+/// the empty input dumps as the empty string. 切片窗自带起点（`s[a..<b]`），
+/// 不设 base 参数。
+public let dump_hex(bytes: []UInt8): String;
 ```
 
 ## Traits

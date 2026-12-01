@@ -208,11 +208,16 @@ given Process {
     /// Block until the child process exits, returning its exit status.
     /// Idempotent and thread-safe: any number of threads may call wait()
     /// concurrently and every caller observes the same exit status.
+    /// Detached handles error out（同 `Thread.wait` 契约：detach 后不可再收口）。
     /// 两段式（先 `wnowait` 等待、再加锁回收）：第一段 waitpid(WNOWAIT)
     /// 阻塞到子进程退出但**不消费**等待记录——所有等待者同刻醒来；第二段
     /// 在锁下做真回收（首个见到未回收的调用方），其余读记录。
     public wait(self): Result[ExitStatus] = {
         self.storage.mutex.lock();
+        if self.storage.detached then {
+            self.storage.mutex.unlock();
+            return Result[ExitStatus].Error("process already detached");
+        };
         if self.storage.waited then {
             let status = self.stored_status();
             self.storage.mutex.unlock();
@@ -288,6 +293,10 @@ given Process {
         // Claim the pipe fds under the lock; displaced fds are closed after
         // the lock is released.
         self.storage.mutex.lock();
+        if self.storage.detached then {
+            self.storage.mutex.unlock();
+            return Result[CommandOutput].Error("process already detached");
+        };
         let stdin_fd = self.storage.stdin_fd;
         self.storage.stdin_fd = -1;
         let stdout_fd = self.storage.stdout_fd;
@@ -400,6 +409,10 @@ given Process {
     /// the recorded status.
     public try_wait(self): Result[Option[ExitStatus]] = {
         self.storage.mutex.lock();
+        if self.storage.detached then {
+            self.storage.mutex.unlock();
+            return Result[Option[ExitStatus]].Error("process already detached");
+        };
         if self.storage.waited then {
             let status = self.stored_status();
             self.storage.mutex.unlock();

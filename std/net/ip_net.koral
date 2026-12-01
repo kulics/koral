@@ -1,4 +1,5 @@
 using "std" { ... };
+using "std/text" { Parseable };
 // ============================================================================
 // std.net - IpNet Type
 // ============================================================================
@@ -105,7 +106,7 @@ given IpNet {
 
     /// Build from an address and a prefix length. The prefix must fit the
     /// family: 0...32 for IPv4, 0...128 for IPv6.
-    public from_ip_prefix(ip: IpAddr, prefix_len: UInt8): Result[Self] = {
+    public new(ip: IpAddr, prefix_len: UInt8): Result[Self] = {
         let limit = if ip.is_ipv4() then 32 else 128;
         if Int(prefix_len) > limit then {
             return Result[Self].Error("IpNet prefix length out of range");
@@ -153,6 +154,11 @@ given IpNet {
         );
     };
 
+};
+
+/// Parseable: the canonical CIDR spelling ("10.0.0.0/8", "::/0", "2001:db8::/32").
+given IpNet: Parseable {
+
     /// Parse a CIDR network ("10.0.0.0/8", "::/0", "2001:db8::/32").
     public parse(s: String): Result[Self] = {
         let parts = when s.split_once("/") in {
@@ -186,7 +192,7 @@ given IpNet {
             n = n * 10 + Int(b - '0');
             i += 1;
         };
-        return IpNet.from_ip_prefix(ip, UInt8(n));
+        return IpNet.new(ip, UInt8(n));
     };
 };
 
@@ -196,6 +202,13 @@ given IpNet: Eq {
     /// Whether both hold the same address (including host bits) and prefix length.
     public equals(self, other: IpNet): Bool = self.ip == other.ip
         and self.plen == other.plen;
+};
+
+/// Hash conformance: the address hash combined with the prefix length.
+given IpNet: Hash {
+
+    /// Hash the address and the prefix length and combine the results.
+    public hash(self): UInt = self.ip.hash().combine_hash(self.plen.hash());
 };
 
 /// ToString: the canonical CIDR spelling ("10.0.0.0/8").

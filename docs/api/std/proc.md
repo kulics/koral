@@ -17,7 +17,7 @@ public let current_pid(): UInt32;
 /// Send a signal to the process with the given PID (Unix).
 /// On Windows, SIGTERM/SIGKILL calls TerminateProcess; other signals return an error.
 /// 任意信号原语（kill_process / terminate_process 是常用门面，但 SIGHUP、
-/// SIGUSR1 之类外部库也要发）。
+/// SIGUSR1 之类外部库也要发）。非法 pid（0 或超 int32 上限）报 Error。
 public let send_process_signal(signal: Int, to: UInt32 =): Result[Void];
 
 /// Force-kill the process with the given PID (SIGKILL).
@@ -27,8 +27,9 @@ public let kill_process(pid: UInt32): Result[Void];
 /// TerminateProcess).
 public let terminate_process(pid: UInt32): Result[Void];
 
-/// Check whether the process with the given PID is still alive.
-public let is_process_alive(pid: UInt32): Bool;
+/// Check whether the process with the given PID is still alive. 非法 pid
+/// （0 或超 int32 上限）报 Error，不 panic。
+public let is_process_alive(pid: UInt32): Result[Bool];
 
 /// Locate `program` on PATH (or a direct path when it contains a separator),
 /// returning the resolved executable path.
@@ -161,12 +162,26 @@ given Command {
     public set_stdout(self, cfg: IoRedirect): Command;
     /// Configure stderr redirection (chainable).
     public set_stderr(self, cfg: IoRedirect): Command;
-    /// Asynchronously spawn a child process, returning a Process handle.
-    /// 为 `run` / `run_output` 设超时（命名参数 `after`）。到限先杀根进程
+    /// 为 `run` / `run_output` 设超时（位置参数 `Option[Duration]`：`Some`
+    /// 设限时、`None` 清除）。到限先杀根进程
     /// （SIGKILL；**孙进程不杀**——超时杀只作用于直接子进程，孙进程的
     /// 生命周期归其父），读管道给宽限期（内部固定 1s），到点关闭读端，
     /// 返回 Error("timeout: <program>")。
-    public set_timeout(self, after: Duration =): Command;
+    public set_timeout(self, duration: Option[Duration]): Command;
+    /// The configured `run` / `run_output` timeout (`None` = untimed).
+    public timeout(self): Option[Duration];
+    /// The program this command runs.
+    public program(self): String;
+    /// The argument list（拷贝出口：托管列表别名不外泄，改返回值不影响本命令）.
+    public arguments(self): List[String];
+    /// The configured working directory (`None` = inherit the parent's).
+    public current_dir(self): Option[Path];
+    /// The configured stdin redirection (default: `Inherit`).
+    public stdin(self): IoRedirect;
+    /// The configured stdout redirection (default: `Inherit`).
+    public stdout(self): IoRedirect;
+    /// The configured stderr redirection (default: `Inherit`).
+    public stderr(self): IoRedirect;
     /// Start the child process and return its handle.
     /// The command's stdio configuration is consumed here: held pipes and file
     /// redirects are released after the spawn, so the handle (not the command)
@@ -277,6 +292,7 @@ given Process {
     /// Block until the child process exits, returning its exit status.
     /// Idempotent and thread-safe: any number of threads may call wait()
     /// concurrently and every caller observes the same exit status.
+    /// Detached handles error out（同 `Thread.wait` 契约：detach 后不可再收口）。
     /// 两段式（先 `wnowait` 等待、再加锁回收）：第一段 waitpid(WNOWAIT)
     /// 阻塞到子进程退出但**不消费**等待记录——所有等待者同刻醒来；第二段
     /// 在锁下做真回收（首个见到未回收的调用方），其余读记录。

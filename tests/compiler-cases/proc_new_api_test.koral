@@ -1,7 +1,9 @@
 // EXPECT: timeout_ok
+// EXPECT: cmd_getters_ok
 // EXPECT: stdin_bytes_ok
 // EXPECT: stderr_to_stdout_ok
 // EXPECT: find_program_ok
+// EXPECT: detach_wait_ok
 // 新 proc API 合集钉：
 //   * set_timeout 对 run_output 生效：到期杀根进程（孙进程不杀）、返回
 //     Error("timeout: <program>");
@@ -21,7 +23,11 @@ let main(): Void = {
         Command.new("sleep").arg("30")
     };
     let started = MonoTime.now();
-    let r = slow.set_timeout(after = 200ms).run();
+    let r = slow.set_timeout(Option[Duration].Some(200ms)).run();
+    assert(
+        slow.timeout() == Option[Duration].Some(200ms),
+        "timeout getter returns the configured deadline",
+    );
     when r in {
         .Ok(_) then panic("timeout must fire for a 30s child"),
         .Error(e) then {
@@ -41,6 +47,22 @@ let main(): Void = {
         "timeout must fire near the deadline",
     );
     println("timeout_ok");
+
+    // ── 配置面 get/set 成对（keepalive 四对同规）：program/arguments/  ─────
+    // current_dir/stdio；arguments 是拷贝出口，别名不外泄。
+    let c = Command.new("prog").arg("a").arg("b");
+    assert(c.program() == "prog", "program getter");
+    assert(c.arguments().count() == 2, "arguments getter");
+    c.arguments().push("x");
+    assert(c.arguments().count() == 2, "arguments getter is a copy");
+    assert(c.current_dir().is_none(), "current_dir inherits by default");
+    assert(c.stdin().to_string() == "inherit", "stdin getter default");
+    assert(c.stdout().to_string() == "inherit", "stdout getter default");
+    assert(c.stderr().to_string() == "inherit", "stderr getter default");
+    let c2 = Command.new("p").set_current_dir("tmp").set_stdin(IoRedirect.Null());
+    assert(c2.current_dir().is_some(), "current_dir getter after set");
+    assert(c2.stdin().to_string() == "null", "stdin getter after set");
+    println("cmd_getters_ok");
 
     // ── IoRedirect.Bytes：内存字节喂 stdin ─────────────────────────────────
     let mut_bytes = List[UInt8].new();
@@ -87,4 +109,21 @@ let main(): Void = {
         "find_program must miss a missing program",
     );
     println("find_program_ok");
+
+    // ── detach 后 wait/try_wait 报错（同 Thread 契约，不静默 Ok） ─────────
+    let p = if is_windows_host() then {
+        Command.new("ping").arg("-n").arg("30").arg("127.0.0.1").spawn().unwrap()
+    } else {
+        Command.new("sleep").arg("30").spawn().unwrap()
+    };
+    p.detach();
+    when p.wait() in {
+        .Ok(_) then assert(false, "wait after detach errors"),
+        .Error(_) then {},
+    };
+    when p.try_wait() in {
+        .Ok(_) then assert(false, "try_wait after detach errors"),
+        .Error(_) then {},
+    };
+    println("detach_wait_ok");
 };
