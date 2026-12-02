@@ -272,15 +272,15 @@ let format_json_number(f: Float64): String = {
 // reports unequal, so no traversal can overflow the call stack.
 let max_json_depth: Int = 256;
 
-private let make_indent(level: Int): String = {
+private let make_indent(level: Int, width: Int): String = {
     let mutable out = StringBuilder.new();
-    for _ in 0..<level then {
-        out.push_string("  ");
+    for _ in 0..<(level * width) then {
+        out.push_string(" ");
     };
     return out.to_string();
 };
 
-private let to_string_pretty_array(elements: FrozenList[JsonValue], level: Int): String = {
+private let to_string_indented_array(elements: FrozenList[JsonValue], level: Int, width: Int): String = {
     let count = elements.count();
     if count == 0 then {
         return "[]";
@@ -288,23 +288,24 @@ private let to_string_pretty_array(elements: FrozenList[JsonValue], level: Int):
 
     let mutable result = StringBuilder.new();
     result.push_string("[\n");
-    let child_indent = make_indent(level + 1);
+    let child_indent = make_indent(level + 1, width);
     for i in 0..<count then {
         if i > 0 then {
             result.push_string(",\n");
         };
         result.push_string(child_indent);
-        result.push_string(to_string_pretty_impl(elements[i], level + 1));
+        result.push_string(to_string_indented_impl(elements[i], level + 1, width));
     };
     result.push_byte('\n');
-    result.push_string(make_indent(level));
+    result.push_string(make_indent(level, width));
     result.push_byte(']');
     return result.to_string();
 };
 
-private let to_string_pretty_object(
+private let to_string_indented_object(
     entries: FrozenDict[String, JsonValue],
     level: Int,
+    width: Int,
 ): String = {
     if entries.count() == 0 then {
         return "{}";
@@ -312,7 +313,7 @@ private let to_string_pretty_object(
 
     let mutable result = StringBuilder.new();
     result.push_string("{\n");
-    let child_indent = make_indent(level + 1);
+    let child_indent = make_indent(level + 1, width);
     let mutable first = true;
     for entry in entries then {
         if not first then {
@@ -322,15 +323,15 @@ private let to_string_pretty_object(
         result.push_string(child_indent);
         result.push_string(escape_json_string(entry.first));
         result.push_string(": ");
-        result.push_string(to_string_pretty_impl(entry.second, level + 1));
+        result.push_string(to_string_indented_impl(entry.second, level + 1, width));
     };
     result.push_byte('\n');
-    result.push_string(make_indent(level));
+    result.push_string(make_indent(level, width));
     result.push_byte('}');
     return result.to_string();
 };
 
-private let to_string_pretty_impl(value: JsonValue, level: Int): String = {
+private let to_string_indented_impl(value: JsonValue, level: Int, width: Int): String = {
     if level > max_json_depth then {
         panic("JSON error: maximum nesting depth exceeded");
     };
@@ -339,8 +340,8 @@ private let to_string_pretty_impl(value: JsonValue, level: Int): String = {
         .Bool(v) then if v then "true" else "false",
         .Number(v) then v.to_string(),
         .String(v) then escape_json_string(v),
-        .Array(elements) then to_string_pretty_array(elements, level),
-        .Object(entries) then to_string_pretty_object(entries, level),
+        .Array(elements) then to_string_indented_array(elements, level, width),
+        .Object(entries) then to_string_indented_object(entries, level, width),
     };
 };
 
@@ -442,7 +443,18 @@ given JsonValue {
 
     /// Format as JSON indented two spaces per level, with each array element and object entry on its own line.
     /// Panics with `JSON error: maximum nesting depth exceeded` past `max_json_depth`.
-    public to_string_pretty(self): String = to_string_pretty_impl(self, 0);
+    public to_string_pretty(self): String = to_string_indented_impl(self, 0, 2);
+
+    /// Format as JSON indented `indent` spaces per level (the `to_string`
+    /// family's width-taking variant; `to_string_pretty` is `indent = 2`).
+    /// `indent` must be at least 1 (panics otherwise). Panics with
+    /// `JSON error: maximum nesting depth exceeded` past `max_json_depth`.
+    public to_string_indented(self, indent: Int = 2): String = {
+        if indent < 1 then {
+            panic("JSON to_string_indented non-positive indent");
+        };
+        return to_string_indented_impl(self, 0, indent);
+    };
 };
 
 // ============================================================================

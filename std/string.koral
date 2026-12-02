@@ -91,6 +91,18 @@ public type mutable StringSplitNIterator(
     mutable produced: Int,
 );
 
+/// Iterator over the parts of a string split from the right at most `n`
+/// times. The boundaries are settled on the first `next` (a right split
+/// finds its cuts from the end); the parts still arrive left to right.
+public type mutable StringRSplitNIterator(
+    source: String,
+    sep: String,
+    n: Int,
+    mutable starts: List[Int],
+    mutable produced: Int,
+    mutable settled: Bool,
+);
+
 /// Iterator over the lines of a string, split at `\n`.
 public type mutable StringLinesIterator(source: String, mutable index: Int);
 
@@ -110,6 +122,10 @@ public type StringSplitView(source: String, sep: String);
 
 /// Iterable view over the parts of a string split at most `n` times.
 public type StringSplitNView(source: String, sep: String, n: Int);
+
+/// Iterable view over the parts of a string split from the right at most `n`
+/// times.
+public type StringRSplitNView(source: String, sep: String, n: Int);
 
 /// Iterable view over the lines of a string, split at `\n`.
 public type StringLinesView(source: String);
@@ -142,6 +158,14 @@ given StringSplitNView: Iterable[String, StringSplitNIterator] {
     /// Build a fresh cursor over the parts; the view itself is untouched.
     public iterator(self): StringSplitNIterator =
         StringSplitNIterator(self.source, self.sep, self.n, 0, 0);
+};
+
+/// `Iterable` for `StringRSplitNView`: a fresh parts cursor per call.
+given StringRSplitNView: Iterable[String, StringRSplitNIterator] {
+
+    /// Build a fresh cursor over the parts; the view itself is untouched.
+    public iterator(self): StringRSplitNIterator =
+        StringRSplitNIterator(self.source, self.sep, self.n, List[Int].new(), 0, false);
 };
 
 /// `Iterable` for `StringLinesView`: a fresh lines cursor per call.
@@ -1801,6 +1825,22 @@ given String {
         return StringSplitNView(self, sep, n);
     };
 
+    /// Return a view over at most `n` parts between occurrences of `sep`,
+    /// counted from the right (Python `rsplit` semantics): the FIRST part is
+    /// the unsplit remainder, so `"a=b=c".rsplit_n("=", 2)` yields
+    /// `["a=b", "c"]`. Parts still arrive left to right. `n` is the
+    /// part-count cap and must be at least 1 (panics otherwise); `n` past
+    /// the number of possible splits just yields all parts. An empty `sep`
+    /// yields the whole string once. The view is `Iterable` (`for`, and
+    /// `lazy()` for pipelines); it hands out a fresh cursor per `iterator()`
+    /// and is never spent.
+    public rsplit_n(self, sep: String, n: Int): StringRSplitNView = {
+        if n < 1 then {
+            panic("String rsplit_n non-positive count");
+        };
+        return StringRSplitNView(self, sep, n);
+    };
+
     /// Return a view over the lines split at `\n`, without the newline.
     /// The line ending is `\n` or `\r\n` (a single trailing `\r` is dropped,
     /// same rule as `scanln`); any other `\r` is content and kept. A trailing
@@ -2079,6 +2119,69 @@ given StringSplitNIterator: Iterator[String] {
         let part = self.source.make_substring(self.index, len - self.index);
         self.index = len + 1;
         return Option[String].Some(part);
+    };
+};
+
+/// `Iterator[String]` for `StringRSplitNIterator`: yields at most `n` parts,
+/// the first one being the unsplit remainder (a right split), left to right.
+given StringRSplitNIterator: Iterator[String] {
+
+    /// Advance the iterator and return the next part, or `None` once the
+    /// source is exhausted. The cut positions settle on the first call (a
+    /// right split finds its cuts from the end): up to `n - 1` occurrences
+    /// of `sep`, the rightmost ones.
+    public next(self): Option[String] = unsafe {
+        if not self.settled then {
+            self.settled = true;
+            let len0 = Int(self.source.len);
+            let sep_len0 = Int(self.sep.len);
+            self.starts.push(0);
+            if sep_len0 > 0 then {
+                let src = self.source.bytes.elements() + Int(self.source.off);
+                let pat = self.sep.bytes.elements() + Int(self.sep.off);
+                let mutable search_end = len0;
+                let mutable cuts = List[Int].new();
+                while cuts.count() < self.n - 1 and search_end >= sep_len0 then {
+                    let mutable match_at = 0 - 1;
+                    let mutable i = search_end - sep_len0;
+                    while i >= 0 and match_at < 0 then {
+                        let mutable j = 0;
+                        let mutable ok = true;
+                        while j < sep_len0 and ok then {
+                            if src[i + j] != pat[j] then {
+                                ok = false;
+                            };
+                            j += 1;
+                        };
+                        if ok then {
+                            match_at = i;
+                        };
+                        i -= 1;
+                    };
+                    if match_at < 0 then {
+                        search_end = 0;
+                    } else {
+                        cuts.push(match_at);
+                        search_end = match_at;
+                    };
+                };
+                // cuts run right to left; part starts ascend.
+                let mutable k = cuts.count();
+                while k > 0 then {
+                    k -= 1;
+                    self.starts.push(cuts[k] + sep_len0);
+                };
+            };
+        };
+        let len = Int(self.source.len);
+        if self.produced >= self.starts.count() then {
+            return Option[String].None();
+        };
+        let start = self.starts[self.produced];
+        self.produced += 1;
+        let end = if self.produced < self.starts.count() then self.starts[self.produced]
+        else len;
+        return Option[String].Some(self.source.make_substring(start, end - start));
     };
 };
 

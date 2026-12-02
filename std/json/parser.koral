@@ -573,6 +573,125 @@ given JsonParser {
 };
 
 // ============================================================================
+// ============================================================================
+// Partial and JSONC parsing
+// ============================================================================
+/// Strip JSONC's two extensions in place (same length, so every position the
+/// parser reports still points at the caller's input): `//` and `/* */`
+/// comments become spaces, and a comma that only closes a container becomes
+/// a space. String literals pass through untouched. An unterminated block
+/// comment is an error naming its offset.
+private let strip_jsonc(input: String): Result[String] = {
+    let bytes = input.as_bytes();
+    let count = bytes.count();
+    let mutable out = List[UInt8].new();
+    let mutable i = 0;
+    let mutable in_string = false;
+    while i < count then {
+        let b = bytes[i];
+        if in_string then {
+            out.push(b);
+            if b == 92 and i + 1 < count then {
+                // Backslash escapes the next byte inside a string.
+                out.push(bytes[i + 1]);
+                i += 2;
+            } else {
+                if b == 34 then {
+                    in_string = false;
+                };
+                i += 1;
+            };
+        } else if b == 34 then {
+            in_string = true;
+            out.push(b);
+            i += 1;
+        } else if b == 47 and i + 1 < count and bytes[i + 1] == 47 then {
+            // Line comment: to end of line (or end of input), as spaces.
+            out.push(32);
+            out.push(32);
+            i += 2;
+            while i < count and bytes[i] != 10 then {
+                out.push(32);
+                i += 1;
+            };
+        } else if b == 47 and i + 1 < count and bytes[i + 1] == 42 then {
+            // Block comment: to the closing `*/`, as spaces (nesting is not
+            // part of the dialect).
+            out.push(32);
+            out.push(32);
+            i += 2;
+            let mutable closed = false;
+            while not closed then {
+                if i >= count then {
+                    return Result[String].Error(
+                        "parse_jsonc: unterminated block comment at offset \(i)",
+                    );
+                };
+                if bytes[i] == 42 and i + 1 < count and bytes[i + 1] == 47 then {
+                    out.push(32);
+                    out.push(32);
+                    i += 2;
+                    closed = true;
+                } else {
+                    out.push(if bytes[i] == 10 then UInt8(10) else UInt8(32));
+                    i += 1;
+                };
+            };
+        } else if b == 44 then {
+            // A trailing comma closes no field: `,` before only whitespace
+            // and `]`/`}` becomes a space.
+            let mutable j = i + 1;
+            while j < count and (bytes[j] == 32 or bytes[j] == 9 or bytes[j] == 10 or bytes[j] == 13) then {
+                j += 1;
+            };
+            if j < count and (bytes[j] == 93 or bytes[j] == 125) then {
+                out.push(32);
+            } else {
+                out.push(b);
+            };
+            i += 1;
+        } else {
+            out.push(b);
+            i += 1;
+        };
+    };
+    return Result[String].Ok(String.from_bytes_lossy(out.into_slice()));
+};
+
+/// Parse one JSON value from the front of `s` and report how many bytes it
+/// consumed: `Pair(value, length)`. Trailing text is not an error here --
+/// that is the caller's business (`parse` rejects it).
+given JsonValue {
+    /// Parse one value from the front of `s`, returning the value and the
+    /// byte length it occupied (whitespace after the value is NOT counted --
+    /// the caller decides what the next chunk starts at).
+    public parse_partial(s: String): Result[Pair[JsonValue, Int]] = {
+        let mutable parser = JsonParser.new(s);
+        let value = parser.parse_value(0) or else as e in {
+            return Result[Pair[JsonValue, Int]].Error(e.message());
+        };
+        return Result[Pair[JsonValue, Int]].Ok(
+            Pair[JsonValue, Int](value, parser.pos),
+        );
+    };
+
+    /// Parse one JSONC value: the JSON grammar plus `//` and `/* */`
+    /// comments and trailing commas (the dialect is exactly those three
+    /// extensions; error positions refer to `s`).
+    public parse_jsonc(s: String): Result[JsonValue] = {
+        let stripped = strip_jsonc(s) or else as e in {
+            return Result[JsonValue].Error(e.message());
+        };
+        let mutable parser = JsonParser.new(stripped);
+        let value = parser.parse_value(0) or return;
+        parser.skip_whitespace();
+        if parser.pos < parser.len then {
+            return .Error(JsonError("trailing characters after JSON value", parser.pos));
+        };
+        return .Ok(value);
+    };
+};
+
 // JsonValue Parseable Implementation
 // ============================================================================
 /// Implements `Parseable`, parsing one JSON value from a string.

@@ -1,0 +1,54 @@
+// EXPECT: csv ok
+// std.csv：RFC 4180 向量（引号/内嵌换行/转义引号）+ 往返。
+
+using "std/csv" { ... };
+
+let main(): Int = {
+    // Plain fields.
+    let simple = parse_csv("a,b,c\n1,2,3").unwrap();
+    assert(simple.count() == 2, "two records");
+    assert(simple[0].count() == 3, "three fields");
+    assert(simple[0][0] == "a", "a");
+    assert(simple[1][2] == "3", "3");
+
+    // Quoted field with comma, embedded newline and doubled quote.
+    let tricky = parse_csv("\"a,b\",\"say \"\"hi\"\"\"\n\"line1\nline2\",x").unwrap();
+    assert(tricky.count() == 2, "tricky records");
+    assert(tricky[0][0] == "a,b", "comma in quotes");
+    assert(tricky[0][1] == "say \"hi\"", "doubled quote");
+    assert(tricky[1][0] == "line1\nline2", "newline in quotes");
+    assert(tricky_last(tricky), "x field");
+
+    // CRLF records parse; trailing separator opens no record.
+    let crlf = parse_csv("a,b\r\n").unwrap();
+    assert(crlf.count() == 1, "crlf one record");
+
+    // Blank lines are skipped.
+    let blank = parse_csv("a\n\nb").unwrap();
+    assert(blank.count() == 2, "blank skipped");
+
+    // Writing quotes exactly what needs quoting.
+    let rows = List[List[String]].new();
+    let r1 = List[String].new();
+    r1.push("plain");
+    r1.push("a,b");
+    r1.push("say \"hi\"");
+    r1.push("line1\nline2");
+    rows.push(r1);
+    let text = to_csv(rows.into_slice());
+    assert(text == "plain,\"a,b\",\"say \"\"hi\"\"\",\"line1\nline2\"", "quoting");
+
+    // Round trip.
+    let back = parse_csv(text).unwrap();
+    assert(back.count() == 1, "back rows");
+    assert(back[0].count() == 4, "back fields");
+    assert(back[0][1] == "a,b", "back comma");
+    assert(back[0][2] == "say \"hi\"", "back quote");
+    assert(back[0][3] == "line1\nline2", "back newline");
+    println("csv ok");
+    return 0;
+};
+
+let tricky_last(rows: List[List[String]]): Bool = {
+    return rows[1][1] == "x";
+};

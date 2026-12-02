@@ -13,6 +13,10 @@ Import the module with `using "std/rand" { ... };`.
 ```koral
 /// Create a system-entropy-seeded `DefaultRandomSource`.
 public let default_random(): DefaultRandomSource;
+
+/// Create a `SecureRandomSource` -- the OS CSPRNG as a `RandomSource`. Every
+/// draw consults the system source; there is no state to seed.
+public let secure_random(): SecureRandomSource;
 ```
 
 ## Traits
@@ -34,6 +38,10 @@ public trait Randomizable {
 
 ## Types
 ```koral
+/// A stateless handle to the OS CSPRNG. Copying it shares nothing: every
+/// draw consults the system source.
+public type mutable SecureRandomSource;
+
 /// A xoshiro256** pseudo-random generator with 256-bit state and period 2^256-1, not cryptographically secure.
 /// Copies share one underlying state, so generating through any copy advances them all.
 public type mutable DefaultRandomSource;
@@ -158,6 +166,13 @@ given UInt: Randomizable {
 given Int: Randomizable {
     /// Return a pointer-sized Int built from the source's generated bits.
     public random[R: RandomSource](source: R): Int;
+};
+
+/// `RandomSource` for `SecureRandomSource`: fresh OS entropy per call.
+given SecureRandomSource: RandomSource {
+    /// Return the next 64 random bits from the OS CSPRNG. Panics if the
+    /// system source fails (the same contract as `DefaultRandomSource.new`).
+    public generate(self): UInt64;
 };
 
 /// Seeding constructors for DefaultRandomSource from explicit state words or system entropy.

@@ -1,0 +1,49 @@
+// EXPECT: json small ok
+// JSON 三小件：to_string_indented（宽度变体）+ parse_partial（值+消费长度）
+// + parse_jsonc（//、/* */、尾逗号，位置指回原输入）。
+
+using "std/json" { ... };
+
+let main(): Int = {
+    // --- to_string_indented ---
+    let inner = List[JsonValue].new();
+    inner.push(JsonValue.Null());
+    inner.push(JsonValue.Bool(true));
+    let arr = JsonValue.Array(inner.to_frozen_list());
+    let wide = arr.to_string_indented(indent = 4);
+    assert(wide == "[\n    null,\n    true\n]", "four-space indent");
+    assert(arr.to_string_indented() == arr.to_string_pretty(), "default is pretty");
+    assert(arr.to_string() == "[null,true]", "compact unchanged");
+
+    // --- parse_partial ---
+    let part = JsonValue.parse_partial("  42  tail").unwrap();
+    assert(part.first == JsonValue.Number(JsonNumber.from_int(42)), "partial value");
+    assert(part.second == 4, "consumed length");
+
+    let obj_part = JsonValue.parse_partial("{\"a\": 1} rest").unwrap();
+    assert(obj_part.second == 8, "object consumed length");
+
+    // --- parse_jsonc ---
+    let text = "{
+        // line comment
+        \"a\": 1, /* block
+        comment */
+        \"b\": [1, 2,], // trailing comma in array
+        \"c\": {\"d\": 2,},
+    }";
+    let v = JsonValue.parse_jsonc(text).unwrap();
+    assert(v.is_object(), "jsonc object");
+    assert(v.get_field("a").unwrap() == JsonValue.Number(JsonNumber.from_int(1)), "a");
+    assert(v.get_field("b").unwrap().is_array(), "b array");
+    assert(v.get_field("c").unwrap().get_field("d").unwrap() == JsonValue.Number(JsonNumber.from_int(2)), "c.d");
+
+    // Plain JSON still parses under parse_jsonc.
+    let plain = JsonValue.parse_jsonc("[1, 2]").unwrap();
+    assert(plain.is_array(), "plain json");
+
+    // A comment-looking sequence inside a string stays content.
+    let quoted = JsonValue.parse_jsonc("\"// not a comment\"").unwrap();
+    assert(quoted == JsonValue.String("// not a comment"), "string content");
+    println("json small ok");
+    return 0;
+};

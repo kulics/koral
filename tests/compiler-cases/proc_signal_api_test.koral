@@ -1,0 +1,48 @@
+// EXPECT: signal api ok
+// std.proc 信号族：Signal 枚举 + raise_signal + Process.send_signal/_group。
+// 契约：平台不支持的信号报 Error；send_signal_group 只对领组子进程发
+// （默认 spawn 与调用者同组，拒打自己的组）；已回收句柄直接 Ok。
+
+using "std/proc" { ... };
+
+let main(): Void = {
+    // SIGCONT is harmless to a running process: a real raise that must
+    // succeed on every Unix build.
+    match_ok(raise_signal(.Continue()), "raise continue");
+
+    // A named signal sent to a running child succeeds (again CONT).
+    let child = Command.new("sleep").arg("2").spawn() or else as e in {
+        panic("spawn failed: \(e.message())");
+    };
+    match_ok(child.send_signal(.Continue()), "send continue");
+
+    // The child shares the caller's process group, so the group send
+    // refuses rather than signalling the caller's own group.
+    match_err(child.send_signal_group(.Kill()), "group refuses own group");
+
+    // Two-phase guard: a reaped handle reports Ok without touching the OS.
+    let done = child.wait() or else as e in {
+        panic("wait failed: \(e.message())");
+    };
+    assert(done.is_success(), "sleep exited cleanly");
+    match_ok(child.send_signal(.Terminate()), "reaped handle is Ok");
+    println("signal api ok");
+};
+
+let match_ok(r: Result[Void], label: String): Void = {
+    when r in {
+        .Ok(_) then {},
+        .Error(e) then {
+            panic("\(label): expected Ok, got \(e.message())");
+        },
+    };
+};
+
+let match_err(r: Result[Void], label: String): Void = {
+    when r in {
+        .Ok(_) then {
+            panic("\(label): expected Error, got Ok");
+        },
+        .Error(_) then {},
+    };
+};
