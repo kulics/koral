@@ -94,7 +94,7 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 
 **P1 保持现状——短临界区**：通道/并发容器的内部存储锁、L1 对象锁（`__koral_lock_acquire` 自旋 + yield 退避）——持锁内无用户代码、持锁时间有界，堵 worker 的窗口是 nanoseconds 级；语义（五级分层的死锁责任）不受影响。
 
-**P2 网络 reactor**（Q6 裁定分期）：socket 面（connect / accept / recv / send / UDP / UNIX）改非阻塞 + 事件驱动（select/WSAPoll 起步，epoll/kqueue 后续），API 拼写不变——阻塞语义由挂起实现。「万级网络并发」的验收点在这一期。
+**P2 网络 reactor**（Q6 裁定分期）：socket 面（connect / accept / recv / send / UDP / UNIX）改非阻塞 + 事件驱动（poll/WSAPoll 起步，epoll/kqueue 后续——**工程修正**：select 砍掉，FD_SETSIZE 硬顶 1024 与万级验收矛盾），API 拼写不变——阻塞语义由挂起实现。「万级网络并发」的验收点在这一期。
 
 **P3 阻塞长尾**：文件 IO、DNS（`getaddrinfo`）、进程 wait / 管道 drain → 补偿 worker 池（`run_blocking` 包装）或文档契约（Q4）。
 
@@ -293,7 +293,7 @@ L1 `yield_thread` 语义、L4 `init_owner` 改虚拟线程 id——写进本设�
 
 - **P0 可行性原型**（技术风险闸门）——**已落地（2026-12-02，开发侧 Windows + WSL 实测通过）**：上下文切换核心进 `std/koral_runtime.c`（`__koral_VtCtx` / `__koral_vt_ctx_create` / `__koral_vt_swap_to` / `__koral_vt_ctx_destroy`），Windows = Fiber API（`CreateFiberEx` + `SwitchToFiber`，系统维护 TEB/SEH；**P1b 时已被 Win64 asm + 手工 TEB 替代，见 Q10 退路记录**），POSIX = per-arch asm（x86_64 / arm64，Linux+macOS 共用）以文件内 `__asm__` 落——**不引 .S 文件**，构建线仍是「clang 直编 koral_runtime.c 单文件」不动；溢出分类改为查当前上下文的栈界登记（pthread 回退保留给承载线程）；钉测试 `tests/runtime-cases/vthread_ctx_pin.c` 进 verify.sh（机制 + 成本 + 溢出报告）。**实测**：Windows 切换 24.1ns / 创建 4.8µs，WSL Linux（x86_64 asm）9.4ns / 4.1µs，256×8MB 策略栈同进程同跑；两侧溢出均报 `Panic: stack overflow (thread: vt-overflow)`。**待验（提交后 mac，Q17）**：arm64 asm、macOS SIGBUS 路径、Apple Silicon 16KB 页取整；已知小差异记录：Windows 上溢出后的 abort 退出码随死亡路径为 3 或 139（报告行恒一致，verify 只钉行 + 非零退出）。**不过 P0 不进 P1。**
 - **P1 核心**——**P1a 已落地（2026-12-02）**：调度器（worker 池、唤醒即迁移全局队列、定时唤醒线程、换出协议）+ 等待层挂起化——**std/sync + std/async 等待层的 C 原语全部换 park 型**（Mutex hand-off、Condvar 无隙等待、SharedMutex grant 语义、Timer/sleep/`Thread.wait` 定时 park、`run_blocking` 补偿、`yield` 让出），FFI 面逐字不变、std .koral 层零改动。压测钉 `tests/runtime-cases/vthread_sched_pin.c`（500 互斥风暴 / 生产消费 / 超时双形态 / 让出 / 并发睡眠 / 定时器取消 / rwlock / 补偿）双平台全绿，TSan 过。协议与踩坑见 [`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)。**P1b 已落地（2026-12-02）**：执行身份统一（id/名字随虚拟线程、`ensure_bound` 惰性绑定 OS/foreign 入口、`current_thread_id` 收敛、全局初始化链 vthread-local；`Lazy.init_owner` 一类判定读同一身份，无独立改动）+ API 落点（`Task.set_os_thread` 分流 `spawn_thread`/`spawn_vthread`、intrinsic 双侧编译器镜像、统一线程句柄 + park 化 join/try_wait，OS 资源 spawn 侧即时回收）。Windows + WSL 全量回归绿。**未做**：guide 中英（P1b 收尾清单）。
-- **P2 规模与迁移**：网络 reactor（socket 面非阻塞化，API 拼写不变）+ 工作窃取/迁移 + pin API + worker 数配置。
-- **P3 阻塞长尾**：文件 IO / DNS / 进程 wait 的补偿池或契约文档；观测面。
+- **P2 规模与迁移**——**P2a/P2b 已落地（2026-12-02）**：网络 reactor（socket 面 park 化，API 拼写与 FFI 逐字不变，`std/net` 零改动）——reactor 线程 + fd 注册表 + close 竞态篱笆（延迟真实 close 到末引用），后端 poll(POSIX)/WSAPoll(Windows) + UDP 踢醒；**万级连接验收过闸（双平台 10000/10000）**。pin API（`pin_current_thread`/`unpin_current_thread`，钉住 = 等待走承载阻塞路径，构造上不迁移）+ `KORAL_WORKERS` 配置。**未做**：工作窃取（全局队列的争用面优化，唤醒即迁移语义下是调度结构重设计，等实测争用）、可扩展后端（epoll/kqueue/IOCP，poll 之上纯性能升级）。对 Q6 分期一处工程修正：起步后端砍掉 select（FD_SETSIZE 顶 1024 与万级矛盾），POSIX 起步用 poll，epoll/kqueue 紧随。
+- **P3 阻塞长尾**——**已落地（2026-12-02）**：DNS（getaddrinfo）/进程 wait（waitpid 族）/管道 drain（read_all_pipes）内部包 `run_blocking` 补偿（顺手修掉 P1a 补偿 worker 泄漏 bug）；文件/管道字节流读写定契约（阻塞 fd 占承载，无界流走 socket 或自包 `run_blocking`）。**观测面未做**（设计未定契约，留下一项）。
 
 验证：虚拟线程是运行时特性——**语义层双编译器不需要差分同步**，唯 spawn intrinsic 触点两侧同批改；行为面用并发回归（Channel/锁/Timer/Join 的挂起语义、溢出报告、foreign 回调入口）钉住；**平台面：开发侧 Windows + WSL 全程实测，macOS 在提交后由用户另一台机器跑通同一批验收**（Q17 裁定；mac 侧的 SIGBUS 溢出路径与 16KB 页取整是专属验收项）；规模面以「N 条 parked 虚拟线程 + M worker 跑通」为 P1 验收、「万级连接」为 P2 验收。

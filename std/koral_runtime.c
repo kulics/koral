@@ -3286,7 +3286,9 @@ int32_t __koral_waitpid_wnowait(uint32_t pid) {
         wait_h = dup;
     }
     if (wait_h == NULL) return -1;
+    __koral_vt_run_blocking_begin();
     DWORD wait_result = WaitForSingleObject(wait_h, INFINITE);
+    __koral_vt_run_blocking_end();
     CloseHandle(wait_h);
     return (wait_result == WAIT_OBJECT_0) ? 0 : -1;
 #else
@@ -3294,14 +3296,20 @@ int32_t __koral_waitpid_wnowait(uint32_t pid) {
     // macOS 的 waitpid 直接 EINVAL。
     siginfo_t info;
     memset(&info, 0, sizeof(info));
+    __koral_vt_run_blocking_begin();
     while (waitid(P_PID, (pid_t)pid, &info, WEXITED | WNOWAIT) < 0) {
         if (errno == ECHILD) {
             // Already reaped elsewhere: treat as exited (the locked reap
             // will read the recorded status).
+            __koral_vt_run_blocking_end();
             return 0;
         }
-        if (errno != EINTR) return -1;
+        if (errno != EINTR) {
+            __koral_vt_run_blocking_end();
+            return -1;
+        }
     }
+    __koral_vt_run_blocking_end();
     return 0;
 #endif
 }
@@ -3800,21 +3808,32 @@ static uint64_t koral_maxrss_to_bytes(const struct rusage* ru) {
 #endif
 
 int32_t __koral_waitpid(uint32_t pid) {
+    // P3 long-tail compensation: waiting for a process is arbitrarily long,
+    // so the carrier is fenced off with a compensation worker (run_blocking).
+    __koral_vt_run_blocking_begin();
 #if defined(_WIN32) || defined(_WIN64)
     HANDLE h = koral_process_handle_take((DWORD)pid);
     if (h == NULL) {
         h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
     }
-    if (h == NULL) return -1;
+    if (h == NULL) {
+        __koral_vt_run_blocking_end();
+        return -1;
+    }
     DWORD wait_result = WaitForSingleObject(h, INFINITE);
+    __koral_vt_run_blocking_end();
     CloseHandle(h);
     if (wait_result != WAIT_OBJECT_0) return -1;
     return 0;
 #else
     int status;
     while (waitpid((pid_t)pid, &status, 0) < 0) {
-        if (errno != EINTR) return -1;
+        if (errno != EINTR) {
+            __koral_vt_run_blocking_end();
+            return -1;
+        }
     }
+    __koral_vt_run_blocking_end();
     return 0;
 #endif
 }
@@ -3826,7 +3845,9 @@ int32_t __koral_waitpid_full(uint32_t pid, int32_t* exit_code, int32_t* signal_n
         h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, (DWORD)pid);
     }
     if (h == NULL) return -1;
+    __koral_vt_run_blocking_begin();
     DWORD wait_result = WaitForSingleObject(h, INFINITE);
+    __koral_vt_run_blocking_end();
     if (wait_result != WAIT_OBJECT_0) {
         CloseHandle(h);
         return -1;
@@ -3851,9 +3872,14 @@ int32_t __koral_waitpid_full(uint32_t pid, int32_t* exit_code, int32_t* signal_n
 #else
     int status;
     struct rusage ru;
+    __koral_vt_run_blocking_begin();
     while (wait4((pid_t)pid, &status, 0, &ru) < 0) {
-        if (errno != EINTR) return -1;
+        if (errno != EINTR) {
+            __koral_vt_run_blocking_end();
+            return -1;
+        }
     }
+    __koral_vt_run_blocking_end();
     if (WIFEXITED(status)) {
         *exit_code = (int32_t)WEXITSTATUS(status);
         *signal_num = 0;
@@ -4657,7 +4683,30 @@ static void koral_stop_pipe_reader(HANDLE thread, KoralPipeReadThreadCtx* ctx) {
 // timeout_ms < 0 = 无限等待到 EOF；>= 0 = 宽限期限（到点带着已读数据返回，
 // *out_timed_out = 1）——Command.set_timeout 的「读管道给宽限期，到点关闭
 // 读端」。out_timed_out 可为 NULL。
+static int32_t __koral_read_all_pipes_impl(int32_t stdout_fd, int32_t stderr_fd,
+                              int64_t timeout_ms,
+                              uint8_t** out_stdout, uint64_t* out_stdout_len,
+                              uint8_t** out_stderr, uint64_t* out_stderr_len,
+                              int32_t* out_timed_out);
+
+// P3 long-tail compensation: draining pipes runs until EOF/grace -- arbitrarily
+// long -- so the carrier is fenced off with a compensation worker and the pool
+// keeps running meanwhile. Contract unchanged.
 int32_t __koral_read_all_pipes(int32_t stdout_fd, int32_t stderr_fd,
+                              int64_t timeout_ms,
+                              uint8_t** out_stdout, uint64_t* out_stdout_len,
+                              uint8_t** out_stderr, uint64_t* out_stderr_len,
+                              int32_t* out_timed_out) {
+    __koral_vt_run_blocking_begin();
+    int32_t r = __koral_read_all_pipes_impl(stdout_fd, stderr_fd, timeout_ms,
+                                            out_stdout, out_stdout_len,
+                                            out_stderr, out_stderr_len,
+                                            out_timed_out);
+    __koral_vt_run_blocking_end();
+    return r;
+}
+
+static int32_t __koral_read_all_pipes_impl(int32_t stdout_fd, int32_t stderr_fd,
                               int64_t timeout_ms,
                               uint8_t** out_stdout, uint64_t* out_stdout_len,
                               uint8_t** out_stderr, uint64_t* out_stderr_len,
@@ -5944,6 +5993,7 @@ static __koral_VtCtx* g_rq_tail;
 static uint32_t g_rq_count;
 static uint32_t g_worker_threads;
 static uint32_t g_temp_workers;     // compensation workers (run_blocking)
+static uint32_t g_temp_retire;      // temps told to retire at next idle loop
 static uint32_t g_blocked_calls;    // run_blocking depth
 static uint32_t g_sched_state;      // 0 = never started, 1 = running, 2 = shutdown
 
@@ -5993,6 +6043,12 @@ static void __koral_waiter_unref(__koral_Waiter* w) {
 }
 
 static void __koral_timer_push_locked(__koral_Waiter* w, uint64_t deadline_ms) {
+    // Always wake the timer thread: it may be sleeping on an empty heap (or
+    // on a later deadline), and a push it never sees is a wait that hangs
+    // forever. Waking under the lock is legal (the CV re-checks on wake), and
+    // keeping it HERE means no future push site can forget it (bug class 7's
+    // cousin -- three timed waits in P1a did).
+    __koral_sched_wake_all();
     w->refs++;  // heap entry owns a ref until it fires
     if (g_timer_count == g_timer_cap) {
         uint32_t ncap = (g_timer_cap == 0) ? 64 : g_timer_cap * 2;
@@ -6079,6 +6135,10 @@ static __koral_VtCtx* __koral_rq_pop_locked(void) {
 }
 
 static void __koral_vt_unpark_locked(__koral_VtCtx* vt) {
+    if (vt->finished) {
+        return;  // a completed context must never re-enter the run queue
+                 // (its stack is on the way to being freed)
+    }
     if (vt->park_state == KORAL_PARK_PARKED) {
         vt->park_state = KORAL_PARK_RUNNING;
         __koral_rq_push_locked(vt);
@@ -6122,6 +6182,7 @@ static void __koral_vt_finalize_out(__koral_VtCtx* vt) {
 }
 
 __koral_VtCtx* __koral_vt_ensure_bound(void);  // fwd
+static void __koral_sched_ensure(void);        // fwd (timer/workers on demand)
 
 // Wait until the waiter's outcome is claimed, with NO GAP between the
 // condition check and the park: both happen inside one scheduler-lock hold.
@@ -6129,13 +6190,18 @@ __koral_VtCtx* __koral_vt_ensure_bound(void);  // fwd
 // (permit -> finalizer enqueues) or PARKED (enqueue now) -- the classic
 // check-then-sleep pattern, leaving no window for a lost wakeup.
 static void __koral_waiter_wait_claimed(__koral_Waiter* w) {
+    // Every park-based wait needs the scheduler's claimers (timer thread,
+    // workers) to exist -- a program that only sleeps never spawns, and the
+    // P1a reroute of __koral_nanosleep onto the park timer made that a hang.
+    __koral_sched_ensure();
     __koral_VtCtx* self = __koral_vt_ensure_bound();
     for (;;) {
         if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
             return;
         }
-        if (self->kind != KORAL_VT_POOLED || g_sched_state != 1) {
-            // Bound carrier: the carrier blocks its OS thread either way, so
+        if (self->kind != KORAL_VT_POOLED || self->pinned || g_sched_state != 1) {
+            // Bound carrier (or pinned vthread): the carrier blocks its OS
+            // thread either way, so
             // wait with a bounded re-check -- a lost wake degrades to a short
             // delay instead of a hang (the permit/claim protocol is advisory
             // here; the re-check is the truth).
@@ -6225,17 +6291,30 @@ static void __koral_timer_thread_trampoline(void) {
 
 // --- worker pool --------------------------------------------------------------
 
-static void __koral_worker_loop(void);
+static void __koral_worker_loop(int32_t am_temp);
 
 static void __koral_worker_trampoline(void) {
-    __koral_worker_loop();
+    __koral_worker_loop(0);
 }
 
-static void __koral_worker_loop(void) {
+// Compensation worker (run_blocking): identical, but it retires at its first
+// idle loop once the blocked-call count no longer covers it.
+static void __koral_worker_trampoline_temp(void* arg) {
+    (void)arg;
+    __koral_worker_loop(1);
+}
+
+static void __koral_worker_loop(int32_t am_temp) {
     (void)__koral_vt_worker_ctx();  // publish this carrier's identity
     for (;;) {
         __koral_sched_lock();
         while (g_rq_count == 0 && g_sched_state == 1) {
+            if (am_temp && g_temp_retire > 0) {
+                g_temp_retire--;
+                g_temp_workers--;
+                __koral_sched_unlock();
+                return;
+            }
             __koral_sched_wait();
         }
         if (g_rq_count == 0 && g_sched_state == 2) {
@@ -6276,8 +6355,20 @@ static void __koral_sched_start_locked(void) {
             __koral_thread_detach(handle);
         }
     }
-    // Workers: one per hardware thread, computed once (Q3: fixed in P1).
+    // Workers: one per hardware thread, computed once. P2b: KORAL_WORKERS
+    // overrides the carrier count (Q3's config surface); it counts the thread
+    // running the pool's first user as one carrier, so a task-spawning program
+    // wants >= 2. Clamped to [1, 1024].
     uint32_t n = __koral_hardware_concurrency();
+    {
+        const char* env = getenv("KORAL_WORKERS");
+        if (env != NULL && env[0] != '\0') {
+            long v = strtol(env, NULL, 10);
+            if (v >= 1 && v <= 1024) {
+                n = (uint32_t)v;
+            }
+        }
+    }
     if (n < 1) {
         n = 1;
     }
@@ -6324,7 +6415,8 @@ int32_t __koral_vt_spawn(__koral_VtCtx* ctx, uint64_t stack_size,
 
 void __koral_vt_yield_now(void) {
     __koral_VtCtx* self = g_vt_current;
-    if (self != NULL && self->kind == KORAL_VT_POOLED && g_sched_state == 1) {
+    if (self != NULL && self->kind == KORAL_VT_POOLED && !self->pinned &&
+        g_sched_state == 1) {
         // Yield = "permit self + park": the finalizer re-enqueues at the tail.
         __koral_sched_lock();
         self->permit = 1;
@@ -6361,17 +6453,21 @@ void __koral_vt_run_blocking_begin(void) {
     __koral_sched_ensure();
     __koral_sched_lock();
     g_blocked_calls++;
-    // Grow the pool by one compensation worker while the caller blocks.
-    struct __koral_Closure c;
-    c.fn = (void*)__koral_worker_trampoline;
-    c.env = NULL;
-    c.drop = NULL;
-    uint8_t* handle = NULL;
-    uint64_t tid = 0;
-    if (__koral_spawn_thread(&handle, &tid, c, 0) == 0) {
-        g_worker_threads++;
-        g_temp_workers++;
-        __koral_thread_detach(handle);
+    // One compensation worker per CONCURRENTLY blocked call: the blocked
+    // vthread's carrier is out of the pool for the duration, and the spare
+    // retires at its first idle loop after the end() below balances the count.
+    if (g_temp_workers < g_blocked_calls) {
+        struct __koral_Closure c;
+        c.fn = __koral_worker_trampoline_temp;
+        c.env = NULL;
+        c.drop = NULL;
+        uint8_t* handle = NULL;
+        uint64_t tid = 0;
+        if (__koral_spawn_thread(&handle, &tid, c, 0) == 0) {
+            g_worker_threads++;
+            g_temp_workers++;
+            __koral_thread_detach(handle);
+        }
     }
     __koral_sched_unlock();
 }
@@ -6381,8 +6477,9 @@ void __koral_vt_run_blocking_end(void) {
     if (g_blocked_calls > 0) {
         g_blocked_calls--;
     }
-    if (g_temp_workers > 0 && g_blocked_calls < g_temp_workers) {
-        g_temp_workers--;  // the spare worker retires at its next idle loop
+    if (g_temp_workers > g_blocked_calls) {
+        g_temp_retire++;          // one spare retires at its next idle loop
+        __koral_sched_wake_all(); // wake it out of the idle wait
     }
     __koral_sched_unlock();
 }
@@ -6397,13 +6494,29 @@ void __koral_vt_run_blocking_end(void) {
 typedef struct {
     volatile int cancelled;
     __koral_Waiter* sleeper;
+    uint32_t refs;  // owner + one per in-flight __koral_timer_sleep
 } KoralTimerContext;
+
+// Sleepers hold a reference for the whole call: a destroy() racing an in-flight
+// wait must never free the context out from under the sleeper (the std layer
+// keeps this by contract; the runtime enforces it anyway -- one UAF class
+// less).
+static void __koral_timer_ctx_ref(KoralTimerContext* ctx) {
+    __atomic_fetch_add(&ctx->refs, 1, __ATOMIC_RELAXED);
+}
+
+static void __koral_timer_ctx_unref(KoralTimerContext* ctx) {
+    if (__atomic_fetch_add(&ctx->refs, -1, __ATOMIC_ACQ_REL) == 1) {
+        free(ctx);
+    }
+}
 
 void* __koral_timer_context_create(void) {
     KoralTimerContext* ctx = (KoralTimerContext*)malloc(sizeof(KoralTimerContext));
     if (!ctx) return NULL;
     ctx->cancelled = 0;
     ctx->sleeper = NULL;
+    ctx->refs = 1;
     return (void*)ctx;
 }
 
@@ -6424,12 +6537,16 @@ void __koral_timer_context_cancel(void* raw) {
 void __koral_timer_context_destroy(void* raw) {
     KoralTimerContext* ctx = (KoralTimerContext*)raw;
     __koral_timer_context_cancel(raw);
-    free(ctx);
+    __koral_timer_ctx_unref(ctx);  // free only when no sleeper is in flight
 }
 
 int32_t __koral_timer_sleep(void* raw, int64_t secs, int64_t nanos) {
     KoralTimerContext* ctx = (KoralTimerContext*)raw;
-    if (__atomic_load_n(&ctx->cancelled, __ATOMIC_ACQUIRE)) return 1;
+    __koral_timer_ctx_ref(ctx);  // hold the context alive for the whole call
+    if (__atomic_load_n(&ctx->cancelled, __ATOMIC_ACQUIRE)) {
+        __koral_timer_ctx_unref(ctx);
+        return 1;
+    }
     uint64_t ms = (uint64_t)secs * 1000u + (uint64_t)(nanos / 1000000);
     if (nanos % 1000000 != 0) {
         ms += 1;  // round partial milliseconds up, never short-sleep
@@ -6440,11 +6557,11 @@ int32_t __koral_timer_sleep(void* raw, int64_t secs, int64_t nanos) {
     if (ctx->cancelled) {
         __koral_waiter_unref(w);
         __koral_sched_unlock();
+        __koral_timer_ctx_unref(ctx);
         return 1;
     }
     ctx->sleeper = w;
     __koral_timer_push_locked(w, __koral_now_ms() + ms);
-    __koral_sched_wake_all();
     __koral_sched_unlock();
     __koral_waiter_wait_claimed(w);
     uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
@@ -6454,6 +6571,7 @@ int32_t __koral_timer_sleep(void* raw, int64_t secs, int64_t nanos) {
     }
     __koral_waiter_unref(w);
     __koral_sched_unlock();
+    __koral_timer_ctx_unref(ctx);
     return (outcome == 1) ? 1 : 0;
 }
 
@@ -6649,6 +6767,7 @@ static int32_t __koral_condvar_wait_inner(void* raw, void* mutex, int64_t budget
     __koral_mutex_release_inner((KoralMutexImpl*)mutex);
     if (timed) {
         __koral_timer_push_locked(w, __koral_now_ms() + (uint64_t)budget_ms);
+        __koral_sched_wake_all();  // timer thread may be sleeping on an empty heap
     }
     __koral_sched_unlock();
     __koral_waiter_wait_claimed(w);
@@ -6935,6 +7054,7 @@ static int32_t __koral_condvar_wait_shared_inner(void* raw, void* shared_mutex,
     __koral_rw_release_write_locked((KoralSharedMutexImpl*)shared_mutex);
     if (timed) {
         __koral_timer_push_locked(w, __koral_now_ms() + (uint64_t)budget_ms);
+        __koral_sched_wake_all();  // timer thread may be sleeping on an empty heap
     }
     __koral_sched_unlock();
     __koral_waiter_wait_claimed(w);
@@ -7082,6 +7202,7 @@ int32_t __koral_thread_try_wait_ms(uint8_t* handle, int64_t ms) {
     w->next = (__koral_Waiter*)h->waiters;
     h->waiters = w;
     __koral_timer_push_locked(w, __koral_now_ms() + (uint64_t)ms);
+    __koral_sched_wake_all();  // timer thread may be sleeping on an empty heap
     int32_t done = __atomic_load_n(&h->finished, __ATOMIC_ACQUIRE);
     __koral_sched_unlock();
     if (!done) {
@@ -7123,6 +7244,24 @@ void __koral_thread_set_name(uint8_t* name, uint64_t len) {
         self->name[i] = (b < 0x20 || b == 0x7F) ? '.' : (char)b;
     }
     self->name[len] = '\0';
+}
+
+// ---- pin API (P2b; LockOSThread style) ---------------------------------------
+// Pin the current virtual thread to its carrier OS thread: every wait then
+// blocks the carrier (bound-carrier semantics), the vthread never migrates,
+// and C TLS / thread affinity stay stable. Returns the previous pinned state.
+int32_t __koral_thread_pin(void) {
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    uint32_t prev = self->pinned;
+    self->pinned = 1;
+    return (int32_t)prev;
+}
+
+int32_t __koral_thread_unpin(void) {
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    uint32_t prev = self->pinned;
+    self->pinned = 0;
+    return (int32_t)prev;
 }
 
 // --- Pooled virtual thread spawn (the Task.spawn default) ---------------------
@@ -7307,7 +7446,7 @@ static void koral_ensure_wsa(void) {
     InitOnceExecuteOnce(&koral_wsa_init_once, koral_wsa_init_func, NULL, NULL);
 }
 
-int64_t __koral_socket_create(int32_t domain, int32_t type, int32_t protocol) {
+int64_t __koral_raw_socket_create(int32_t domain, int32_t type, int32_t protocol) {
     koral_ensure_wsa();
     SOCKET s = socket(domain, type, protocol);
     if (s == INVALID_SOCKET) {
@@ -7317,7 +7456,7 @@ int64_t __koral_socket_create(int32_t domain, int32_t type, int32_t protocol) {
     return (int64_t)s;
 }
 
-int32_t __koral_socket_close(int64_t fd) {
+int32_t __koral_raw_socket_close(int64_t fd) {
     if (closesocket((SOCKET)fd) == SOCKET_ERROR) {
         errno = WSAGetLastError();
         return -1;
@@ -7341,7 +7480,7 @@ int32_t __koral_socket_listen(int64_t fd, int32_t backlog) {
     return 0;
 }
 
-int64_t __koral_socket_accept(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_out) {
+int64_t __koral_raw_socket_accept(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_out) {
     int alen = addr_len_out ? (int)*addr_len_out : 0;
     SOCKET s = accept((SOCKET)fd, (struct sockaddr*)addr_out, addr_len_out ? &alen : NULL);
     if (s == INVALID_SOCKET) {
@@ -7352,91 +7491,12 @@ int64_t __koral_socket_accept(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_
     return (int64_t)s;
 }
 
-int32_t __koral_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len) {
+int32_t __koral_raw_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len) {
     if (connect((SOCKET)fd, (const struct sockaddr*)addr, (int)addr_len) == SOCKET_ERROR) {
         errno = WSAGetLastError();
         return -1;
     }
     return 0;
-}
-
-// Non-blocking connect with a deadline: 0 = connected, 1 = timed out,
-// -1 = error (errno set).
-int32_t __koral_socket_connect_timeout(int64_t fd, uint8_t* addr, uint32_t addr_len,
-                                       int64_t timeout_ms) {
-    if (timeout_ms < 0) timeout_ms = 0;
-    u_long nonblock = 1;
-    if (ioctlsocket((SOCKET)fd, FIONBIO, &nonblock) != 0) {
-        errno = WSAGetLastError();
-        return -1;
-    }
-    int rc = connect((SOCKET)fd, (const struct sockaddr*)addr, (int)addr_len);
-    if (rc == 0) {
-        nonblock = 0;
-        ioctlsocket((SOCKET)fd, FIONBIO, &nonblock);
-        return 0;
-    }
-    int wsa_err = WSAGetLastError();
-    if (wsa_err != WSAEWOULDBLOCK && wsa_err != WSAEINPROGRESS) {
-        nonblock = 0;
-        ioctlsocket((SOCKET)fd, FIONBIO, &nonblock);
-        errno = wsa_err;
-        return -1;
-    }
-    fd_set write_fds;
-    fd_set error_fds;
-    FD_ZERO(&write_fds);
-    FD_ZERO(&error_fds);
-    FD_SET((SOCKET)fd, &write_fds);
-    FD_SET((SOCKET)fd, &error_fds);
-    struct timeval tv;
-    tv.tv_sec = (long)(timeout_ms / 1000);
-    tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
-    int sel = select(0, NULL, &write_fds, &error_fds, &tv);
-    nonblock = 0;
-    ioctlsocket((SOCKET)fd, FIONBIO, &nonblock);
-    if (sel == 0) {
-        errno = WSAETIMEDOUT;
-        return 1;
-    }
-    if (sel < 0) {
-        errno = WSAGetLastError();
-        return -1;
-    }
-    if (FD_ISSET((SOCKET)fd, &error_fds)) {
-        errno = WSAECONNREFUSED;
-        return -1;
-    }
-    int soerr = 0;
-    int elen = (int)sizeof(soerr);
-    if (getsockopt((SOCKET)fd, SOL_SOCKET, SO_ERROR, (char*)&soerr, &elen) != 0) {
-        errno = WSAGetLastError();
-        return -1;
-    }
-    if (soerr != 0) {
-        errno = soerr;
-        return -1;
-    }
-    return 0;
-}
-
-// Wait until readable: 1 = ready, 0 = timeout, -1 = error (errno set).
-int32_t __koral_socket_wait_readable(int64_t fd, int64_t timeout_ms) {
-    if (timeout_ms < 0) timeout_ms = 0;
-    fd_set read_fds;
-    FD_ZERO(&read_fds);
-    FD_SET((SOCKET)fd, &read_fds);
-    struct timeval tv;
-    tv.tv_sec = (long)(timeout_ms / 1000);
-    tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
-    int sel = select(0, &read_fds, NULL, NULL, &tv);
-    if (sel > 0) return 1;
-    if (sel == 0) {
-        errno = WSAETIMEDOUT;
-        return 0;
-    }
-    errno = WSAGetLastError();
-    return -1;
 }
 
 // Unix-domain stream sockets (Win10+ AF_UNIX): create/bind/connect/accept
@@ -7450,7 +7510,7 @@ struct koral_sockaddr_un {
     char sun_path[108];
 };
 
-int64_t __koral_socket_create_unix(void) {
+int64_t __koral_raw_socket_create_unix(void) {
     koral_ensure_wsa();
     SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s == INVALID_SOCKET) {
@@ -7485,7 +7545,7 @@ int32_t __koral_socket_bind_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
     return 0;
 }
 
-int32_t __koral_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
+int32_t __koral_raw_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
     struct koral_sockaddr_un addr;
     int len = 0;
     if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
@@ -7496,7 +7556,7 @@ int32_t __koral_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path_len
     return 0;
 }
 
-int64_t __koral_socket_accept_unix(int64_t fd) {
+int64_t __koral_raw_socket_accept_unix(int64_t fd) {
     SOCKET s = accept((SOCKET)fd, NULL, NULL);
     if (s == INVALID_SOCKET) {
         errno = WSAGetLastError();
@@ -7505,7 +7565,7 @@ int64_t __koral_socket_accept_unix(int64_t fd) {
     return (int64_t)s;
 }
 
-int64_t __koral_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
+int64_t __koral_raw_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
     int n = send((SOCKET)fd, (const char*)buf, (int)len, flags);
     if (n == SOCKET_ERROR) {
         errno = WSAGetLastError();
@@ -7514,7 +7574,7 @@ int64_t __koral_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t flag
     return (int64_t)n;
 }
 
-int64_t __koral_socket_recv(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
+int64_t __koral_raw_socket_recv(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
     int n = recv((SOCKET)fd, (char*)buf, (int)len, flags);
     if (n == SOCKET_ERROR) {
         errno = WSAGetLastError();
@@ -7523,7 +7583,7 @@ int64_t __koral_socket_recv(int64_t fd, uint8_t* buf, uint64_t len, int32_t flag
     return (int64_t)n;
 }
 
-int64_t __koral_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
+int64_t __koral_raw_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
                             int32_t flags, uint8_t* addr, uint32_t addr_len) {
     int n = sendto((SOCKET)fd, (const char*)buf, (int)len, flags,
                    (const struct sockaddr*)addr, (int)addr_len);
@@ -7534,7 +7594,7 @@ int64_t __koral_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
     return (int64_t)n;
 }
 
-int64_t __koral_socket_recvfrom(int64_t fd, uint8_t* buf, uint64_t len,
+int64_t __koral_raw_socket_recvfrom(int64_t fd, uint8_t* buf, uint64_t len,
                               int32_t flags, uint8_t* addr_out, uint32_t* addr_len_out) {
     int alen = addr_len_out ? (int)*addr_len_out : 0;
     int n = recvfrom((SOCKET)fd, (char*)buf, (int)len, flags,
@@ -7789,13 +7849,13 @@ static int __koral_encode_sockaddr_portable(const struct sockaddr* sa, socklen_t
     return -1;
 }
 
-int64_t __koral_socket_create(int32_t domain, int32_t type, int32_t protocol) {
+int64_t __koral_raw_socket_create(int32_t domain, int32_t type, int32_t protocol) {
     int s = socket(domain, type, protocol);
     if (s < 0) return -1;
     return (int64_t)s;
 }
 
-int32_t __koral_socket_close(int64_t fd) {
+int32_t __koral_raw_socket_close(int64_t fd) {
     return close((int)fd) == 0 ? 0 : -1;
 }
 
@@ -7812,7 +7872,7 @@ int32_t __koral_socket_listen(int64_t fd, int32_t backlog) {
     return listen((int)fd, backlog) == 0 ? 0 : -1;
 }
 
-int64_t __koral_socket_accept(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_out) {
+int64_t __koral_raw_socket_accept(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_out) {
     struct sockaddr_storage native_addr;
     socklen_t alen = (socklen_t)sizeof(native_addr);
     int s = accept((int)fd, (struct sockaddr*)&native_addr, &alen);
@@ -7828,7 +7888,7 @@ int64_t __koral_socket_accept(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_
     return (int64_t)s;
 }
 
-int32_t __koral_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len) {
+int32_t __koral_raw_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len) {
     struct sockaddr_storage native_addr;
     socklen_t native_len = 0;
     if (__koral_decode_sockaddr_portable(addr, addr_len, &native_addr, &native_len) != 0) {
@@ -7837,84 +7897,10 @@ int32_t __koral_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len) {
     return connect((int)fd, (const struct sockaddr*)&native_addr, native_len) == 0 ? 0 : -1;
 }
 
-// Non-blocking connect with a deadline: 0 = connected, 1 = timed out,
-// -1 = error (errno set). The socket's blocking mode is restored afterwards.
-int32_t __koral_socket_connect_timeout(int64_t fd, uint8_t* addr, uint32_t addr_len,
-                                       int64_t timeout_ms) {
-    struct sockaddr_storage native_addr;
-    socklen_t native_len = 0;
-    if (__koral_decode_sockaddr_portable(addr, addr_len, &native_addr, &native_len) != 0) {
-        return -1;
-    }
-    if (timeout_ms < 0) timeout_ms = 0;
-    int flags = fcntl((int)fd, F_GETFL, 0);
-    if (flags < 0) return -1;
-    if (fcntl((int)fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
-    int rc = connect((int)fd, (const struct sockaddr*)&native_addr, native_len);
-    if (rc == 0) {
-        fcntl((int)fd, F_SETFL, flags);
-        return 0;
-    }
-    if (errno != EINPROGRESS) {
-        int saved = errno;
-        fcntl((int)fd, F_SETFL, flags);
-        errno = saved;
-        return -1;
-    }
-    struct pollfd pfd;
-    pfd.fd = (int)fd;
-    pfd.events = POLLOUT;
-    pfd.revents = 0;
-    int timeout = (timeout_ms > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)timeout_ms;
-    int prc = poll(&pfd, 1, timeout);
-    if (prc == 0) {
-        fcntl((int)fd, F_SETFL, flags);
-        errno = ETIMEDOUT;
-        return 1;
-    }
-    if (prc < 0) {
-        int saved = errno;
-        fcntl((int)fd, F_SETFL, flags);
-        errno = saved;
-        return -1;
-    }
-    int soerr = 0;
-    socklen_t elen = (socklen_t)sizeof(soerr);
-    if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &soerr, &elen) < 0) {
-        int saved = errno;
-        fcntl((int)fd, F_SETFL, flags);
-        errno = saved;
-        return -1;
-    }
-    fcntl((int)fd, F_SETFL, flags);
-    if (soerr != 0) {
-        errno = soerr;
-        return -1;
-    }
-    return 0;
-}
-
-// Wait until readable: 1 = ready, 0 = timeout, -1 = error (errno set).
-int32_t __koral_socket_wait_readable(int64_t fd, int64_t timeout_ms) {
-    if (timeout_ms < 0) timeout_ms = 0;
-    struct pollfd pfd;
-    pfd.fd = (int)fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    int timeout = (timeout_ms > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)timeout_ms;
-    int prc = poll(&pfd, 1, timeout);
-    if (prc > 0) return 1;
-    if (prc == 0) {
-        errno = ETIMEDOUT;
-        return 0;
-    }
-    return -1;
-}
-
 // Unix-domain stream sockets: create/bind/connect/accept over a filesystem
 // path. The path is NOT unlinked on bind -- an existing file is a bind error,
 // the caller owns the socket file's lifecycle.
-int64_t __koral_socket_create_unix(void) {
+int64_t __koral_raw_socket_create_unix(void) {
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     return (int64_t)s;
 }
@@ -7940,19 +7926,19 @@ int32_t __koral_socket_bind_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
     return bind((int)fd, (const struct sockaddr*)&addr, len) == 0 ? 0 : -1;
 }
 
-int32_t __koral_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
+int32_t __koral_raw_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
     struct sockaddr_un addr;
     socklen_t len = 0;
     if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
     return connect((int)fd, (const struct sockaddr*)&addr, len) == 0 ? 0 : -1;
 }
 
-int64_t __koral_socket_accept_unix(int64_t fd) {
+int64_t __koral_raw_socket_accept_unix(int64_t fd) {
     int s = accept((int)fd, NULL, NULL);
     return (int64_t)s;
 }
 
-int64_t __koral_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
+int64_t __koral_raw_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
 #if defined(MSG_NOSIGNAL)
     // EPIPE on a closed peer, never a SIGPIPE death (Go's runtime does the
     // same per-send).
@@ -7962,12 +7948,12 @@ int64_t __koral_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t flag
     return (int64_t)n;
 }
 
-int64_t __koral_socket_recv(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
+int64_t __koral_raw_socket_recv(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
     ssize_t n = recv((int)fd, buf, (size_t)len, flags);
     return (int64_t)n;
 }
 
-int64_t __koral_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
+int64_t __koral_raw_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
                             int32_t flags, uint8_t* addr, uint32_t addr_len) {
     struct sockaddr_storage native_addr;
     socklen_t native_len = 0;
@@ -7982,7 +7968,7 @@ int64_t __koral_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
     return (int64_t)n;
 }
 
-int64_t __koral_socket_recvfrom(int64_t fd, uint8_t* buf, uint64_t len,
+int64_t __koral_raw_socket_recvfrom(int64_t fd, uint8_t* buf, uint64_t len,
                               int32_t flags, uint8_t* addr_out, uint32_t* addr_len_out) {
     struct sockaddr_storage native_addr;
     socklen_t alen = (socklen_t)sizeof(native_addr);
@@ -8126,6 +8112,768 @@ int32_t __koral_socket_getpeername(int64_t fd, uint8_t* addr_out, uint32_t* addr
 #endif  // _WIN32 || _WIN64
 
 // ============================================================================
+// Socket reactor + park-aware socket layer (virtual-thread-design.md P2a)
+// ============================================================================
+// A would-block socket operation PARKS its virtual thread instead of pinning
+// the carrier OS thread: the operation registers a waiter on the fd and one
+// dedicated reactor thread (like the timer thread) turns readiness into
+// unparks. The __koral_socket_* surface keeps its spelling and its return
+// contracts -- only the wait mechanism changes. The backend is readiness
+// poll/WSAPoll; the scalable backends (epoll/kqueue/IOCP) are P2c and do not
+// touch this layer.
+//
+// fd lifetime fences the classic close-vs-wakeup race: every parkable op
+// holds a per-fd registry reference from its first attempt to its return,
+// close() marks the entry closed and wakes its waiters (outcome = closed),
+// and the REAL close() syscall is deferred to the last reference drop. While
+// an entry exists for an fd, that fd number cannot be reused -- a parked
+// waiter can never wake into someone else's socket.
+//
+// Waiter outcomes (CAS-claimed): 1 = ready (reactor), 2 = timeout (timer
+// thread), 3 = closed (__koral_socket_close). Readiness is level-triggered:
+// one waiter wakes per event per direction; a retry that would block re-parks.
+
+#define KORAL_SOCK_READY 1
+#define KORAL_SOCK_TIMEOUT 2
+#define KORAL_SOCK_CLOSED 3
+
+#if defined(_WIN32) || defined(_WIN64)
+typedef WSAPOLLFD KoralPollFd;
+#define KORAL_FDCAST(x) ((SOCKET)(x))
+#define KORAL_POLL_READ (POLLRDNORM | POLLRDBAND)
+#define KORAL_POLL_WRITE (POLLWRNORM)
+#define KORAL_POLL_ANY (POLLERR | POLLHUP | POLLNVAL)
+#define KORAL_EWOULDBLOCK(e) \
+    ((e) == WSAEWOULDBLOCK || (e) == WSAEINPROGRESS || (e) == WSAEALREADY)
+#define KORAL_EINTR(e) ((e) == WSAEINTR)
+#define KORAL_ETIMEDOUT WSAETIMEDOUT
+static int32_t koral_poll_wait(KoralPollFd* fds, uint32_t n, int32_t timeout_ms) {
+    int32_t r = (int32_t)WSAPoll(fds, (ULONG)n, (int)timeout_ms);
+    if (r < 0) {
+        errno = WSAGetLastError();
+    }
+    return r;
+}
+static int32_t __koral_sock_set_nonblock(int64_t fd) {
+    u_long mode = 1;
+    return (ioctlsocket((SOCKET)fd, FIONBIO, &mode) == 0) ? 0 : -1;
+}
+static int32_t __koral_sock_so_error(int64_t fd) {
+    int soerr = 0;
+    int elen = (int)sizeof(soerr);
+    if (getsockopt((SOCKET)fd, SOL_SOCKET, SO_ERROR, (char*)&soerr, &elen) != 0) {
+        return -1;
+    }
+    return soerr;
+}
+#else
+#include <poll.h>
+typedef struct pollfd KoralPollFd;
+#define KORAL_FDCAST(x) ((int)(x))
+#define KORAL_POLL_READ POLLIN
+#define KORAL_POLL_WRITE POLLOUT
+#define KORAL_POLL_ANY (POLLERR | POLLHUP | POLLNVAL)
+#define KORAL_EWOULDBLOCK(e) \
+    ((e) == EWOULDBLOCK || (e) == EAGAIN || (e) == EINPROGRESS || (e) == EALREADY)
+#define KORAL_EINTR(e) ((e) == EINTR)
+#define KORAL_ETIMEDOUT ETIMEDOUT
+static int32_t koral_poll_wait(KoralPollFd* fds, uint32_t n, int32_t timeout_ms) {
+    return (int32_t)poll(fds, (nfds_t)n, (int)timeout_ms);
+}
+static int32_t __koral_sock_set_nonblock(int64_t fd) {
+    int fl = fcntl((int)fd, F_GETFL, 0);
+    return (fl >= 0 && fcntl((int)fd, F_SETFL, fl | O_NONBLOCK) == 0) ? 0 : -1;
+}
+static int32_t __koral_sock_so_error(int64_t fd) {
+    int soerr = 0;
+    socklen_t elen = (socklen_t)sizeof(soerr);
+    if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &soerr, &elen) < 0) {
+        return -1;
+    }
+    return soerr;
+}
+#endif
+
+// ---- per-fd registry (all access under the scheduler lock) -------------------
+
+typedef struct __koral_SockEntry {
+    struct __koral_SockEntry* next;
+    int64_t fd;
+    uint32_t refs;    // in-flight parkable ops (each holds the fd open)
+    uint32_t closed;  // logically closed; the real close waits for refs == 0
+    KoralWQueue read_q;
+    KoralWQueue write_q;
+} __koral_SockEntry;
+
+#define KORAL_SOCKTAB_SIZE 256
+static __koral_SockEntry* g_socktab[KORAL_SOCKTAB_SIZE];
+
+static uint32_t __koral_socktab_bucket(int64_t fd) {
+    return (uint32_t)(((uint64_t)fd * 2654435761u) >> 24) &
+           (KORAL_SOCKTAB_SIZE - 1);
+}
+
+static __koral_SockEntry* __koral_sock_hold(int64_t fd) {
+    if (fd < 0) {
+        errno = EBADF;
+        return NULL;
+    }
+    __koral_sched_ensure_lock();  // sockets can be the first lock user
+    __koral_sched_lock();
+    uint32_t b = __koral_socktab_bucket(fd);
+    __koral_SockEntry* e = g_socktab[b];
+    while (e != NULL && e->fd != fd) {
+        e = e->next;
+    }
+    if (e == NULL) {
+        e = (__koral_SockEntry*)calloc(1, sizeof(__koral_SockEntry));
+        if (e == NULL) {
+            __koral_sched_unlock();
+            __koral_panic_print("oom", NULL);
+        }
+        e->fd = fd;
+        e->next = g_socktab[b];
+        g_socktab[b] = e;
+    }
+    if (e->closed) {
+        __koral_sched_unlock();
+        errno = EBADF;
+        return NULL;
+    }
+    e->refs++;
+    __koral_sched_unlock();
+    return e;
+}
+
+static void __koral_sock_entry_unlink_locked(__koral_SockEntry* e) {
+    __koral_SockEntry** slot = &g_socktab[__koral_socktab_bucket(e->fd)];
+    while (*slot != NULL && *slot != e) {
+        slot = &(*slot)->next;
+    }
+    if (*slot == e) {
+        *slot = e->next;
+    }
+}
+
+static void __koral_sock_drop(__koral_SockEntry* e) {
+    int32_t do_close = 0;
+    __koral_sched_lock();
+    if (--e->refs == 0 && e->closed) {
+        __koral_sock_entry_unlink_locked(e);
+        do_close = 1;
+    }
+    __koral_sched_unlock();
+    if (do_close) {
+        // The deferred close: no reference and no waiter remain, so the fd
+        // number becomes reusable only now.
+        (void)__koral_raw_socket_close(e->fd);
+        free(e);
+    }
+}
+
+// ---- park / wake -------------------------------------------------------------
+
+static int64_t g_reactor_kick_fd = -1;
+
+static void __koral_sock_kick(void) {
+    int64_t k = g_reactor_kick_fd;
+    if (k < 0) {
+        return;
+    }
+    uint8_t b = 0;
+    (void)__koral_raw_socket_send(k, &b, 1, 0);
+}
+
+// Park the current virtual thread on e's direction until the reactor says
+// ready, the timer says timeout, or close says closed. Outcome:
+// KORAL_SOCK_READY / KORAL_SOCK_TIMEOUT / KORAL_SOCK_CLOSED.
+static int32_t __koral_sock_park(__koral_SockEntry* e, int32_t want_write,
+                                 int64_t timeout_ms) {
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    __koral_Waiter* w = __koral_waiter_new(self, timeout_ms >= 0);
+    __koral_sched_lock();
+    if (e->closed) {
+        __koral_waiter_unref(w);
+        __koral_sched_unlock();
+        return KORAL_SOCK_CLOSED;
+    }
+    if (timeout_ms >= 0) {
+        __koral_timer_push_locked(w, __koral_now_ms() + (uint64_t)timeout_ms);
+        __koral_sched_wake_all();  // timer thread may be sleeping on an empty heap
+    }
+    __koral_wq_push(want_write ? &e->write_q : &e->read_q, w);  // queue ref
+    __koral_sched_unlock();
+    __koral_sock_kick();  // the reactor re-snapshots its poll set
+    // Gap-free: the claim/unpark side is serialized by the same lock (see
+    // __koral_waiter_wait_claimed).
+    __koral_waiter_wait_claimed(w);
+    uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
+    // A timed-out node stays queued stale; the next pop (reactor or close
+    // drain) reaps it and drops the queue ref.
+    __koral_sched_lock();
+    __koral_waiter_unref(w);  // owner ref
+    __koral_sched_unlock();
+    return (outcome == 1) ? KORAL_SOCK_READY
+         : (outcome == 2) ? KORAL_SOCK_TIMEOUT
+                          : KORAL_SOCK_CLOSED;
+}
+
+// Pop one claimable waiter (skip stale timed-out nodes). Scheduler lock held.
+static __koral_VtCtx* __koral_sock_claim_ready_locked(KoralWQueue* q) {
+    for (;;) {
+        __koral_Waiter* w = __koral_wq_pop(q);
+        if (w == NULL) {
+            return NULL;
+        }
+        __koral_VtCtx* vt = w->vt;
+        int32_t claimed = __koral_waiter_claim_locked(w, KORAL_SOCK_READY);
+        __koral_waiter_unref(w);  // queue ref (popped)
+        if (claimed) {
+            return vt;
+        }
+    }
+}
+
+// ---- reactor thread ----------------------------------------------------------
+
+static volatile uint32_t g_reactor_started = 0;
+static KoralPollFd* g_reactor_fds;
+static uint32_t g_reactor_fds_cap;
+
+// One self-connected UDP socket: a one-byte datagram wakes the poll, so a new
+// registration is picked up immediately instead of at the next cycle.
+static int64_t __koral_sock_kick_setup(void) {
+    int64_t fd = __koral_raw_socket_create(2 /* AF_INET */, 2 /* SOCK_DGRAM */, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    (void)__koral_sock_set_nonblock(fd);
+    uint8_t a[16];
+    memset(a, 0, sizeof a);
+    a[0] = 2;  // AF_INET (little-endian 16-bit in the portable format)
+    a[4] = 127;
+    a[5] = 0;
+    a[6] = 0;
+    a[7] = 1;
+    if (__koral_socket_bind(fd, a, 16) != 0) {
+        (void)__koral_raw_socket_close(fd);
+        return -1;
+    }
+    uint8_t b[32];
+    uint32_t blen = (uint32_t)sizeof b;
+    if (__koral_socket_getsockname(fd, b, &blen) != 0) {
+        (void)__koral_raw_socket_close(fd);
+        return -1;
+    }
+    a[2] = b[2];  // bound port, big-endian
+    a[3] = b[3];
+    if (__koral_raw_socket_connect(fd, a, 16) != 0) {
+        (void)__koral_raw_socket_close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void __koral_reactor_main(void) {
+    for (;;) {
+        // Snapshot registered interests under the scheduler lock.
+        __koral_sched_lock();
+        uint32_t need = 1;  // the kick slot
+        for (uint32_t b = 0; b < KORAL_SOCKTAB_SIZE; b++) {
+            for (__koral_SockEntry* e = g_socktab[b]; e != NULL; e = e->next) {
+                if (e->read_q.head != NULL) {
+                    need++;
+                }
+                if (e->write_q.head != NULL) {
+                    need++;
+                }
+            }
+        }
+        if (need > g_reactor_fds_cap) {
+            uint32_t cap = need + 16;
+            KoralPollFd* nf = (KoralPollFd*)realloc(
+                g_reactor_fds, (size_t)cap * sizeof(KoralPollFd));
+            if (nf == NULL) {
+                __koral_sched_unlock();
+                break;  // oom: registrations fall back to timeout waits
+            }
+            g_reactor_fds = nf;
+            g_reactor_fds_cap = cap;
+        }
+        uint32_t n = 0;
+        for (uint32_t b = 0; b < KORAL_SOCKTAB_SIZE; b++) {
+            for (__koral_SockEntry* e = g_socktab[b]; e != NULL; e = e->next) {
+                if (e->read_q.head != NULL) {
+                    memset(&g_reactor_fds[n], 0, sizeof(KoralPollFd));
+                    g_reactor_fds[n].fd = KORAL_FDCAST(e->fd);
+                    g_reactor_fds[n].events = KORAL_POLL_READ;
+                    n++;
+                }
+                if (e->write_q.head != NULL) {
+                    memset(&g_reactor_fds[n], 0, sizeof(KoralPollFd));
+                    g_reactor_fds[n].fd = KORAL_FDCAST(e->fd);
+                    g_reactor_fds[n].events = KORAL_POLL_WRITE;
+                    n++;
+                }
+            }
+        }
+        int32_t stopping = (g_sched_state == 2);
+        __koral_sched_unlock();
+        if (stopping) {
+            break;
+        }
+        memset(&g_reactor_fds[n], 0, sizeof(KoralPollFd));
+        g_reactor_fds[n].fd = KORAL_FDCAST(g_reactor_kick_fd);
+        g_reactor_fds[n].events = KORAL_POLL_READ;
+        uint32_t total = n + 1;
+
+        int32_t pr = koral_poll_wait(g_reactor_fds, total, 100);
+        if (pr <= 0) {
+            continue;
+        }
+        // Drain the kick channel first.
+        if ((g_reactor_fds[n].revents & (KORAL_POLL_READ | KORAL_POLL_ANY)) != 0 &&
+            g_reactor_kick_fd >= 0) {
+            uint8_t buf[64];
+            while (__koral_raw_socket_recv(g_reactor_kick_fd, buf, sizeof buf, 0) >
+                   0) {
+            }
+        }
+        // Deliver one wakeup per ready direction (POLLERR/POLLHUP arrive on
+        // whichever slot registered; the retry observes the real state).
+        for (uint32_t i = 0; i < n; i++) {
+            if (g_reactor_fds[i].revents == 0) {
+                continue;
+            }
+            int64_t fd = (int64_t)g_reactor_fds[i].fd;
+            int32_t want_write = (g_reactor_fds[i].events & KORAL_POLL_WRITE) != 0;
+            __koral_sched_lock();
+            __koral_SockEntry* e = g_socktab[__koral_socktab_bucket(fd)];
+            while (e != NULL && e->fd != fd) {
+                e = e->next;
+            }
+            if (e != NULL) {
+                __koral_VtCtx* vt = __koral_sock_claim_ready_locked(
+                    want_write ? &e->write_q : &e->read_q);
+                if (vt != NULL) {
+                    __koral_vt_unpark_locked(vt);
+                }
+            }
+            __koral_sched_unlock();
+        }
+    }
+}
+
+static void __koral_reactor_trampoline(void* arg) {
+    (void)arg;
+    __koral_reactor_main();
+}
+
+static void __koral_sock_reactor_ensure(void) {
+    if (__atomic_load_n(&g_reactor_started, __ATOMIC_ACQUIRE) != 0) {
+        return;
+    }
+    if (__atomic_exchange_n(&g_reactor_started, 1, __ATOMIC_ACQ_REL) != 0) {
+        return;
+    }
+    __koral_sched_ensure();
+    g_reactor_kick_fd = __koral_sock_kick_setup();
+    struct __koral_Closure c;
+    c.fn = __koral_reactor_trampoline;
+    c.env = NULL;
+    c.drop = NULL;
+    uint8_t* handle = NULL;
+    uint64_t tid = 0;
+    if (__koral_spawn_thread(&handle, &tid, c, 0) == 0) {
+        __koral_thread_detach(handle);
+    }
+}
+
+// ---- park-aware public surface (FFI names; contracts unchanged) --------------
+
+int64_t __koral_socket_create(int32_t domain, int32_t type, int32_t protocol) {
+    int64_t fd = __koral_raw_socket_create(domain, type, protocol);
+    if (fd >= 0) {
+        (void)__koral_sock_set_nonblock(fd);
+    }
+    return fd;
+}
+
+int64_t __koral_socket_create_unix(void) {
+    int64_t fd = __koral_raw_socket_create_unix();
+    if (fd >= 0) {
+        (void)__koral_sock_set_nonblock(fd);
+    }
+    return fd;
+}
+
+// Registry-aware close: parked ops wake with "closed" and the real close
+// syscall is deferred to the last in-flight reference (see the section
+// header for the fd-reuse fence).
+int32_t __koral_socket_close(int64_t fd) {
+    if (fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    __koral_SockEntry* e;
+    int32_t do_close = 0;
+    __koral_sched_ensure_lock();
+    __koral_sched_lock();
+    e = g_socktab[__koral_socktab_bucket(fd)];
+    while (e != NULL && e->fd != fd) {
+        e = e->next;
+    }
+    if (e == NULL) {
+        __koral_sched_unlock();
+        return __koral_raw_socket_close(fd);
+    }
+    e->closed = 1;
+    for (int32_t dir = 0; dir < 2; dir++) {
+        KoralWQueue* q = dir ? &e->write_q : &e->read_q;
+        for (;;) {
+            __koral_Waiter* w = __koral_wq_pop(q);
+            if (w == NULL) {
+                break;
+            }
+            __koral_VtCtx* vt = w->vt;
+            int32_t claimed = __koral_waiter_claim_locked(w, KORAL_SOCK_CLOSED);
+            __koral_waiter_unref(w);  // queue ref (popped)
+            if (claimed) {
+                __koral_vt_unpark_locked(vt);
+            }
+        }
+    }
+    if (e->refs == 0) {
+        __koral_sock_entry_unlink_locked(e);
+        do_close = 1;
+    }
+    __koral_sched_unlock();
+    if (do_close) {
+        int32_t r = __koral_raw_socket_close(fd);
+        free(e);
+        return r;
+    }
+    return 0;
+}
+
+int64_t __koral_socket_accept(int64_t fd, uint8_t* addr_out,
+                              uint32_t* addr_len_out) {
+    __koral_SockEntry* e = __koral_sock_hold(fd);
+    if (e == NULL) {
+        return -1;
+    }
+    int64_t s;
+    for (;;) {
+        s = __koral_raw_socket_accept(fd, addr_out, addr_len_out);
+        if (s >= 0) {
+            break;
+        }
+        if (KORAL_EINTR(errno)) {
+            continue;
+        }
+        if (!KORAL_EWOULDBLOCK(errno)) {
+            break;
+        }
+        __koral_sock_reactor_ensure();
+        if (__koral_sock_park(e, 0, -1) != KORAL_SOCK_READY) {
+            s = -1;
+            break;
+        }
+    }
+    if (s >= 0) {
+        (void)__koral_sock_set_nonblock(s);
+    }
+    __koral_sock_drop(e);
+    return s;
+}
+
+int64_t __koral_socket_accept_unix(int64_t fd) {
+    __koral_SockEntry* e = __koral_sock_hold(fd);
+    if (e == NULL) {
+        return -1;
+    }
+    int64_t s;
+    for (;;) {
+        s = __koral_raw_socket_accept_unix(fd);
+        if (s >= 0) {
+            break;
+        }
+        if (KORAL_EINTR(errno)) {
+            continue;
+        }
+        if (!KORAL_EWOULDBLOCK(errno)) {
+            break;
+        }
+        __koral_sock_reactor_ensure();
+        if (__koral_sock_park(e, 0, -1) != KORAL_SOCK_READY) {
+            s = -1;
+            break;
+        }
+    }
+    if (s >= 0) {
+        (void)__koral_sock_set_nonblock(s);
+    }
+    __koral_sock_drop(e);
+    return s;
+}
+
+int32_t __koral_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len) {
+    __koral_SockEntry* e = __koral_sock_hold(fd);
+    if (e == NULL) {
+        return -1;
+    }
+    int32_t r = -1;
+    if (__koral_raw_socket_connect(fd, addr, addr_len) == 0) {
+        r = 0;
+    } else if (KORAL_EINTR(errno) || KORAL_EWOULDBLOCK(errno)) {
+        __koral_sock_reactor_ensure();
+        for (;;) {
+            if (__koral_sock_park(e, 1 /* write */, -1) != KORAL_SOCK_READY) {
+                break;
+            }
+            int32_t soerr = __koral_sock_so_error(fd);
+            if (soerr < 0) {
+                break;
+            }
+            if (soerr != 0) {
+                errno = soerr;
+                break;
+            }
+            // Write readiness on a connecting socket means the attempt
+            // completed; SO_ERROR == 0 says it succeeded.
+            r = 0;
+            break;
+        }
+    }
+    __koral_sock_drop(e);
+    return r;
+}
+
+int32_t __koral_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
+    __koral_SockEntry* e = __koral_sock_hold(fd);
+    if (e == NULL) {
+        return -1;
+    }
+    int32_t r = -1;
+    if (__koral_raw_socket_connect_unix(fd, path, path_len) == 0) {
+        r = 0;
+    } else if (KORAL_EINTR(errno) || KORAL_EWOULDBLOCK(errno)) {
+        __koral_sock_reactor_ensure();
+        for (;;) {
+            if (__koral_sock_park(e, 1 /* write */, -1) != KORAL_SOCK_READY) {
+                break;
+            }
+            int32_t soerr = __koral_sock_so_error(fd);
+            if (soerr < 0) {
+                break;
+            }
+            if (soerr != 0) {
+                errno = soerr;
+                break;
+            }
+            r = 0;
+            break;
+        }
+    }
+    __koral_sock_drop(e);
+    return r;
+}
+
+// 0 = connected, 1 = timed out, -1 = error (errno set) -- contract unchanged.
+int32_t __koral_socket_connect_timeout(int64_t fd, uint8_t* addr,
+                                       uint32_t addr_len, int64_t timeout_ms) {
+    if (timeout_ms < 0) {
+        timeout_ms = 0;
+    }
+    __koral_SockEntry* e = __koral_sock_hold(fd);
+    if (e == NULL) {
+        return -1;
+    }
+    int32_t r = -1;
+    if (__koral_raw_socket_connect(fd, addr, addr_len) == 0) {
+        r = 0;
+    } else if (KORAL_EINTR(errno) || KORAL_EWOULDBLOCK(errno)) {
+        __koral_sock_reactor_ensure();
+        int32_t st = __koral_sock_park(e, 1 /* write */, timeout_ms);
+        if (st == KORAL_SOCK_TIMEOUT) {
+            errno = KORAL_ETIMEDOUT;
+            r = 1;
+        } else if (st == KORAL_SOCK_READY) {
+            int32_t soerr = __koral_sock_so_error(fd);
+            if (soerr == 0) {
+                r = 0;
+            } else if (soerr > 0) {
+                errno = soerr;
+            }
+        }
+    }
+    __koral_sock_drop(e);
+    return r;
+}
+
+int64_t __koral_socket_send(int64_t fd, uint8_t* buf, uint64_t len,
+                            int32_t flags) {
+    __koral_SockEntry* e = __koral_sock_hold(fd);
+    if (e == NULL) {
+        return -1;
+    }
+    int64_t n;
+    for (;;) {
+        n = __koral_raw_socket_send(fd, buf, len, flags);
+        if (n >= 0) {
+            break;
+        }
+        if (KORAL_EINTR(errno)) {
+            continue;
+        }
+        if (!KORAL_EWOULDBLOCK(errno)) {
+            break;
+        }
+        __koral_sock_reactor_ensure();
+        if (__koral_sock_park(e, 1 /* write */, -1) != KORAL_SOCK_READY) {
+            n = -1;
+            break;
+        }
+    }
+    __koral_sock_drop(e);
+    return n;
+}
+
+int64_t __koral_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
+                              int32_t flags, uint8_t* addr, uint32_t addr_len) {
+    __koral_SockEntry* e = __koral_sock_hold(fd);
+    if (e == NULL) {
+        return -1;
+    }
+    int64_t n;
+    for (;;) {
+        n = __koral_raw_socket_sendto(fd, buf, len, flags, addr, addr_len);
+        if (n >= 0) {
+            break;
+        }
+        if (KORAL_EINTR(errno)) {
+            continue;
+        }
+        if (!KORAL_EWOULDBLOCK(errno)) {
+            break;
+        }
+        __koral_sock_reactor_ensure();
+        if (__koral_sock_park(e, 1 /* write */, -1) != KORAL_SOCK_READY) {
+            n = -1;
+            break;
+        }
+    }
+    __koral_sock_drop(e);
+    return n;
+}
+
+int64_t __koral_socket_recv(int64_t fd, uint8_t* buf, uint64_t len,
+                            int32_t flags) {
+    __koral_SockEntry* e = __koral_sock_hold(fd);
+    if (e == NULL) {
+        return -1;
+    }
+    int64_t n;
+    for (;;) {
+        n = __koral_raw_socket_recv(fd, buf, len, flags);
+        if (n >= 0) {
+            break;
+        }
+        if (KORAL_EINTR(errno)) {
+            continue;
+        }
+        if (!KORAL_EWOULDBLOCK(errno)) {
+            break;
+        }
+        __koral_sock_reactor_ensure();
+        if (__koral_sock_park(e, 0 /* read */, -1) != KORAL_SOCK_READY) {
+            n = -1;
+            break;
+        }
+    }
+    __koral_sock_drop(e);
+    return n;
+}
+
+int64_t __koral_socket_recvfrom(int64_t fd, uint8_t* buf, uint64_t len,
+                                int32_t flags, uint8_t* addr,
+                                uint32_t* addr_len) {
+    __koral_SockEntry* e = __koral_sock_hold(fd);
+    if (e == NULL) {
+        return -1;
+    }
+    int64_t n;
+    for (;;) {
+        n = __koral_raw_socket_recvfrom(fd, buf, len, flags, addr, addr_len);
+        if (n >= 0) {
+            break;
+        }
+        if (KORAL_EINTR(errno)) {
+            continue;
+        }
+        if (!KORAL_EWOULDBLOCK(errno)) {
+            break;
+        }
+        __koral_sock_reactor_ensure();
+        if (__koral_sock_park(e, 0 /* read */, -1) != KORAL_SOCK_READY) {
+            n = -1;
+            break;
+        }
+    }
+    __koral_sock_drop(e);
+    return n;
+}
+
+// 1 = ready, 0 = timeout, -1 = error (errno set) -- contract unchanged.
+// timeout_ms < 0 = probe only (the old select(0) semantics).
+int32_t __koral_socket_wait_readable(int64_t fd, int64_t timeout_ms) {
+    if (timeout_ms < 0) {
+        timeout_ms = 0;
+    }
+    __koral_SockEntry* e = __koral_sock_hold(fd);
+    if (e == NULL) {
+        return -1;
+    }
+    int32_t r = -1;
+    for (;;) {
+        // Level-triggered probe: without it an already-readable fd would park
+        // waiting for an edge that never comes.
+        KoralPollFd p;
+        memset(&p, 0, sizeof p);
+        p.fd = KORAL_FDCAST(fd);
+        p.events = KORAL_POLL_READ;
+        int32_t pr = koral_poll_wait(&p, 1, 0);
+        if (pr > 0) {
+            r = 1;
+            break;
+        }
+        if (pr < 0 && KORAL_EINTR(errno)) {
+            continue;
+        }
+        if (pr < 0) {
+            break;
+        }
+        if (timeout_ms == 0) {
+            errno = KORAL_ETIMEDOUT;
+            r = 0;
+            break;
+        }
+        __koral_sock_reactor_ensure();
+        int32_t st = __koral_sock_park(e, 0 /* read */, timeout_ms);
+        if (st == KORAL_SOCK_TIMEOUT) {
+            errno = KORAL_ETIMEDOUT;
+            r = 0;
+            break;
+        }
+        if (st != KORAL_SOCK_READY) {
+            break;
+        }
+    }
+    __koral_sock_drop(e);
+    return r;
+}
+
+// ============================================================================
 // Address resolution (shared across platforms)
 // ============================================================================
 
@@ -8154,7 +8902,13 @@ int32_t __koral_getaddrinfo(uint8_t* host, int32_t port, uint8_t* out, int32_t m
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* res = NULL;
-    if (getaddrinfo((const char*)host, service, &hints, &res) != 0) {
+    // P3 long-tail compensation: DNS resolution is arbitrarily long (network
+    // lookups block in libc), so fence the carrier off with a compensation
+    // worker -- the pool keeps running meanwhile.
+    __koral_vt_run_blocking_begin();
+    int gai_rc = getaddrinfo((const char*)host, service, &hints, &res);
+    __koral_vt_run_blocking_end();
+    if (gai_rc != 0) {
         return -1;
     }
     int32_t n = 0;

@@ -81,7 +81,7 @@ field-level；为何 `Clone` 浅不深；weak 为何不用 marker trait）。这
 | [`cffi-design.md`](cffi-design.md) —— CFFI（外部互操作与构建集成） | Implemented（2026-11-06：P1 声明语法、P2 原生构建、P3 条件编译全部落地） | [`cffi-design-implementation.md`](../implementation/cffi-design-implementation.md) | 2026-11-05 |
 | [`concurrency-design.md`](concurrency-design.md) —— 并发安全（sendable 族与对象锁） | Implemented（2026-11-10：P1–P6 全部落地，含对象锁重设计与 ARC 优化） | 文内 `## 实施` 一节（未单独拆出） | 2026-11-10 |
 | [`slice-design.md`](slice-design.md) —— 切片与统一存储块 | Accepted | [`../implementation/slice-design-implementation.md`](../implementation/slice-design-implementation.md)（分期规划，未开工） | 2026-11-27 |
-| [`virtual-thread-design.md`](virtual-thread-design.md) —— 虚拟线程（栈足式执行体与统一执行身份） | Accepted（2026-12-02 全部问题过闸：Q1 迁移即唤醒、Q5 等待层挂起化、Q7 set_os_thread、Q10 asm+TEB（Fiber 退路已触发执行）、Q17 mac 提交后验证） | P0/P1a/P1b 已落地（Windows + WSL 实测绿）；P2/P3 未开工，mac 提交后用户验证 | 2026-12-02 |
+| [`virtual-thread-design.md`](virtual-thread-design.md) —— 虚拟线程（栈足式执行体与统一执行身份） | Accepted（2026-12-02 全部问题过闸：Q1 迁移即唤醒、Q5 等待层挂起化、Q7 set_os_thread、Q10 asm+TEB（Fiber 退路已触发执行）、Q17 mac 提交后验证） | P0–P3 已落地（Windows + WSL 实测绿，万级连接验收过）；余项：工作窃取、epoll/kqueue/IOCP 升级、观测面、guide、mac 用户验证 | 2026-12-02 |
 
 新的设计落地后，把状态从 Draft 改成 Implemented，并在「对应实现记录」一栏补上链接。
 

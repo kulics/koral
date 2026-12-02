@@ -479,7 +479,49 @@ clang -I std tests/runtime-cases/vthread_sched_pin.c std/koral_runtime.c \
 "$WORK/vthread_sched_pin$EXE" > "$WORK/vthread_sched_pin.out"
 grep -q 'all_ok' "$WORK/vthread_sched_pin.out" || {
   echo "vthread sched pin failed: scheduler or park-based sync (see $WORK/vthread_sched_pin.out)" >&2; exit 1; }
+# The Windows-lost-wake guard (bug class 6): the println shape -- a mutex
+# whose critical section contains a write syscall -- hammered by pooled
+# virtual threads. The Fiber backend froze here at ~25%; asm+TEB must not.
+clang -I std tests/runtime-cases/vthread_println_pin.c std/koral_runtime.c \
+  -o "$WORK/vthread_println_pin$EXE" -Wno-everything -O1 $LINK_LIBS
+"$WORK/vthread_println_pin$EXE" > "$WORK/vthread_println_pin.out" 2>&1
+grep -q 'all_ok' "$WORK/vthread_println_pin.out" || {
+  echo "vthread println pin failed: long-hold mutex x write (see $WORK/vthread_println_pin.out)" >&2; exit 1; }
 echo "vthread context pins OK"
+
+# ── net reactor pins (P2a, virtual-thread-design.md P2) ───────────────────────
+# A would-block socket operation parks its virtual thread instead of pinning
+# the carrier OS thread: N connections run on the fixed worker pool. Drives
+# accept/connect/recv/send parking, timed waits, timer interleave, the
+# close-vs-wakeup race (deferred-close fd fence), and the 10k-connection
+# scale acceptance.
+say "net reactor pins"
+clang -I std tests/runtime-cases/net_reactor_pin.c std/koral_runtime.c \
+  -o "$WORK/net_reactor_pin$EXE" -Wno-everything -O1 $LINK_LIBS
+"$WORK/net_reactor_pin$EXE" > "$WORK/net_reactor_pin.out"
+grep -q 'all_ok' "$WORK/net_reactor_pin.out" || {
+  echo "net reactor pin failed (see $WORK/net_reactor_pin.out)" >&2; exit 1; }
+"$WORK/net_reactor_pin$EXE" close > "$WORK/net_reactor_pin_close.out" 2>&1 || {
+  echo "net reactor pin failed: close-vs-wakeup race" >&2; exit 1; }
+if [ "$EXE" = "" ]; then ulimit -n 65536 2>/dev/null || true; fi
+"$WORK/net_reactor_pin$EXE" full > "$WORK/net_reactor_pin_full.out" 2>&1
+grep -q 'conn_ok=10000 conn_fail=0' "$WORK/net_reactor_pin_full.out" || {
+  echo "net reactor pin failed: 10k-connection scale acceptance (see $WORK/net_reactor_pin_full.out)" >&2; exit 1; }
+echo "net reactor pins OK"
+
+# ── pin API + worker config (P2b) ─────────────────────────────────────────────
+# A pinned virtual thread keeps its carrier across every wait (C TLS/thread
+# affinity stable); KORAL_WORKERS configures the carrier count.
+say "pin api pins"
+clang -I std tests/runtime-cases/pin_api_pin.c std/koral_runtime.c \
+  -o "$WORK/pin_api_pin$EXE" -Wno-everything -O1 $LINK_LIBS
+"$WORK/pin_api_pin$EXE" > "$WORK/pin_api_pin.out"
+grep -q 'all_ok' "$WORK/pin_api_pin.out" || {
+  echo "pin api pin failed: pinned carrier stability (see $WORK/pin_api_pin.out)" >&2; exit 1; }
+KORAL_WORKERS=2 "$WORK/pin_api_pin$EXE" pool > "$WORK/pin_api_pin_pool.out"
+grep -q 'all_ok' "$WORK/pin_api_pin_pool.out" || {
+  echo "pin api pin failed: KORAL_WORKERS=2 pool (see $WORK/pin_api_pin_pool.out)" >&2; exit 1; }
+echo "pin api pins OK"
 
 # ── samples ───────────────────────────────────────────────────────────────────
 say "samples"

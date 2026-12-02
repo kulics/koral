@@ -387,6 +387,8 @@ typedef struct __koral_VtCtx {
     uint32_t kind;                    // 0 = worker carrier, 1 = pooled, 2 = bound
     uint32_t park_state;              // 0 = running, 1 = parking (switch out in flight), 2 = parked (scheduler lock)
     uint32_t permit;                  // unpark-before-park permit (scheduler lock)
+    uint32_t pinned;                  // P2b pin API: waits block the carrier,
+                                      // the vthread never migrates
     uint32_t in_runqueue;
     struct __koral_VtCtx* rq_next;    // run-queue link
     void* completion;                 // thread-handle to publish finish (or NULL)

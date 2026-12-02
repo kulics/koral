@@ -3,7 +3,7 @@ using "std" { ... };
 // std.async - Utility Functions
 // ============================================================================
 // Provides: run_task (shortcut), current_thread_id, thread_yield_now,
-//           available_parallelism
+//           available_parallelism, pin_current_thread / unpin_current_thread
 // Access via: using "std/async" { ... };
 // ============================================================================
 
@@ -13,6 +13,8 @@ using "std" { ... };
 let foreign __koral_thread_current_id(): UInt64;
 let foreign __koral_thread_yield(): Void;
 let foreign __koral_hardware_concurrency(): UInt32;
+let foreign __koral_thread_pin(): Int32;
+let foreign __koral_thread_unpin(): Int32;
 
 // ============================================================================
 // Shortcut Function
@@ -36,3 +38,12 @@ public let yield_thread(): Void = __koral_thread_yield();
 
 /// 获取可用并行度（通常等于逻辑 CPU 核心数，但可能受 cgroup、affinity 等限制）
 public let available_parallelism(): Int = Int(__koral_hardware_concurrency());
+
+/// 将当前虚拟线程钉在承载它的 OS 线程上（LockOSThread 风格）
+/// 钉住后：等待会阻塞承载线程、调度器不再迁移该虚拟线程、C TLS 与线程亲和保持稳定
+/// 返回此前是否已钉住
+public let pin_current_thread(): Bool = __koral_thread_pin() != 0;
+
+/// 解除 pin_current_thread 的钉定，恢复调度器自由迁移
+/// 返回此前是否已钉住
+public let unpin_current_thread(): Bool = __koral_thread_unpin() != 0;
