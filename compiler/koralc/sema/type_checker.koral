@@ -4309,6 +4309,34 @@ given TypeChecker {
                 ) then {} else {
                     when self.trait_tool_target_name(target_type, type_params) in {
                         .Some(trait_name) then {
+                            // 工具块的局部门（孤儿规则）：目标 trait 必须住
+                            // 在当前模块。种子在此 throw（声明级丢弃——块不
+                            // 注册，调用点后报 Member not found）；注册趟必须
+                            // 同样拒绝注册，否则被拒的块照样可解析，调用点的
+                            // 级联与种子分叉。消息与声明趟同源（收集器按
+                            // (message, span) 去重，两趟都报也只留一行）。
+                            let tool_constraint_snapshot = self.snapshot_generic_constraints(
+                                type_params,
+                            );
+                            self.register_generic_constraints(type_params);
+                            let tool_locality_checker = GivenLocalityChecker.new(
+                                self.context(),
+                                self.storage.trait_registry,
+                                self.storage.module_path,
+                                self.storage.generic_templates,
+                                self.storage.global_scope,
+                            );
+                            let tool_target_for_locality = self.resolve_type_with_bindings(
+                                target_type,
+                                self.generic_type_param_bindings(type_params),
+                            );
+                            self.restore_generic_constraints(tool_constraint_snapshot);
+                            if tool_locality_checker.check_given_owner_locality(
+                                tool_target_for_locality,
+                            ) is .Some(msg) then {
+                                self.push_diagnostic(msg, span);
+                                return;
+                            };
                             self.register_trait_tool_block(
                                 trait_name,
                                 type_params,
@@ -4362,8 +4390,10 @@ given TypeChecker {
                     // registering anything, so every call site of its members
                     // says `Member 'm' not found in type '<T>'`; registering
                     // first would make the failure invisible at the call
-                    // sites. The complaint itself lands in the decl pass --
-                    // same message, same span, reported once.
+                    // sites. The complaint is reported HERE as well as in the
+                    // decl pass: this pass runs first, so multi-error files
+                    // land in declaration order (the seed's order). The
+                    // collector's (message, span) dedupe keeps it one line.
                     let signature_locality_checker = GivenLocalityChecker.new(
                         self.context(),
                         self.storage.trait_registry,
@@ -4373,7 +4403,8 @@ given TypeChecker {
                     );
                     if signature_locality_checker.check_given_owner_locality(
                         resolved_target,
-                    ) is .Some(_) then {
+                    ) is .Some(msg) then {
+                        self.push_diagnostic(msg, span);
                         return;
                     };
                     self.collect_given_signatures(
