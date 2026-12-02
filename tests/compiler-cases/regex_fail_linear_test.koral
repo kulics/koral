@@ -3,10 +3,16 @@
 // 多锚失败尝试的形状（`a*bc` 型：`a*` 前缀的回走穿过整段 a 块、每锚一次
 // 回溯尝试）修前是平方级——量具 k=2500/m=16 时 146ms、n 翻倍耗时 4×。
 // 修法 = 预筛全局工作阀（回走步数 + 回溯步数 + 回扫字节记账，预算 8×搜索
-// 长度），超阀一次性交还无锚 Pike-VM（线性）。规模取修前平方级会拖过阈值
-// 与 runner 超时的档位；修后走阀 + VM 兜底，秒内。
+// 长度），超阀一次性交还无锚 Pike-VM（线性）。修后全程 O(len)：阀预算与
+// VM 兜底都随长度线性。
 // 兼钉兜底正确性：阀触发 / 回溯预算超支两条路径都不漏配——失败区之后的
 // 最左匹配仍拿到精确 span（回退不改变最左优先语义）。
+//
+// 线性钉用**比值闸**而不是绝对秒数闸：平方维度是 k（每出现 O(k²)），同
+// chunks 下 k 翻倍——修后 ~2×、修前 ~4×，比值与机器快慢无关。绝对闸会
+// 误红慢平台（线性档实测 Windows 8.6s / WSL 17.9s，15s 绝对闸在 Linux
+// 上直接误红，Windows 侥幸擦过）。反面症状（摘掉 item 7 修复实测）：
+// k=1500 档的平方级就拖过 runner 60s 限时，用例红在 timeout。
 
 using "std/text" { Regex };
 using "std/time" { MonoTime };
@@ -34,33 +40,37 @@ let assert_find_after_dead(chunks: Int, k: Int, label: String): Void = {
     };
 };
 
-let main(): Void = {
-    // 平方级形状的规模档：k 取回溯尝试能整段走完（Missing，非 Budget）的
-    // 档位——每锚一次 O(k) 尝试 × 每出现 k+1 锚 × 多出现 = 平方。
-    let k = 3000;
-    let chunks = 8000;
+// 计时一次失败搜索（必要字节密集、无匹配的形状）：文本构造在计时窗外。
+let time_fail(k: Int, chunks: Int): Int64 = {
     let chunk = rep("a", k) + "b";
     let mutable b = StringBuilder.with_capacity((k + 1) * chunks + 8);
     for _ in 0..<chunks then b.push_string(chunk);
     let text = b.to_string();
-
     let re = Regex.compile("a*bc").expect("compile a*bc");
     let t0 = MonoTime.now();
     assert(re.matches(text) == false, "dense-req failing shape");
-    let elapsed = t0.elapsed().as_nanoseconds();
-    // 主闸：修前平方级 ≈ 100s 量级（3× 误估也在 30s+），修后 ≈ 1-2s。
-    assert(elapsed < 15_000_000_000, "failed match must stay ~linear, not quadratic");
+    return t0.elapsed().as_nanoseconds();
+};
+
+let main(): Void = {
+    // 规模档：k 取回溯尝试能整段走完（Missing，非 Budget）的档位——每锚
+    // 一次 O(k) 尝试 × 每出现 k+1 锚 × 多出现 = 平方。chunks 定长、k 翻倍
+    // 测比值（修后 O(len) ≈ 2×，修前 ≈ 4×）。
+    let base_ns = time_fail(1500, 4000);
+    let doubled_ns = time_fail(3000, 4000);
+    assert(doubled_ns < base_ns * 3, "failed search must scale ~linearly in k, not quadratic");
 
     // 兜底不漏配（阀路径）：失败区之后的最左匹配，span 精确。
-    assert_find_after_dead(8, k, "valve path");
+    assert_find_after_dead(8, 3000, "valve path");
 
     // 兜底不漏配（回溯预算超支路径）：k 大到单锚尝试必 Budget 的档位。
     assert_find_after_dead(2, 5000, "budget path");
 
     // 控制组：无必要字节出现 / 既有线性形状不回归。
-    assert(re.matches(rep("a", k)) == false, "no req occurrence");
+    let re = Regex.compile("a*bc").expect("compile a*bc");
+    assert(re.matches(rep("a", 3000)) == false, "no req occurrence");
     let re2 = Regex.compile("a+b").expect("compile a+b");
-    assert(re2.matches(rep("a", k)) == false, "plus shape still rejects");
+    assert(re2.matches(rep("a", 3000)) == false, "plus shape still rejects");
     assert(re2.matches("aaab") == true, "plus shape still matches");
 
     println("regex_fail_linear_ok");
