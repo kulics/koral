@@ -1,0 +1,69 @@
+// EXPECT: inherent_tool_generic_receiver_ok
+// 实例化接收者的固有×trait 方法地形（批 C item 10）：泛型接收者上，工具块
+// 方法体内调用符合需求方法时，koralc 曾把方法的**返回型**当接收者候选走进
+// 物化漏斗（standalone 解析器的候选含返回型），铸出幽灵 Mem[Void] 实例——
+// T 型字段让幽灵 struct 带 `void` 字段直接 C 编译炸，而种子只铸用到的实例，
+// 表现为「两个编译器结果不同」。修法 = 方法符号代换不再过 standalone 解析
+// 器（种子的同名臂只按**真实接收者**做身份查）。
+// 三条一起钉：固有×工具同名=固有优先（与 tool_inherent_collision_pin 同
+// 语义的泛型形）、工具链调需求方法、T 型字段——修后双编译器同输出。
+
+public trait Sink2 {
+    put(self, from: []UInt8 =): Result[Int];
+};
+
+given Sink2 {
+    public put_all(self, from: []UInt8 =): Result[Void] = {
+        let end = from.count();
+        let mutable start = 0;
+        while start < end then {
+            when self.put(from = from[start..<end]) in {
+                .Ok(n) then {
+                    if n == 0 then {
+                        return .Error("write zero");
+                    };
+                    start += n;
+                },
+                .Error(e) then {
+                    return .Error(e);
+                },
+            };
+        };
+        return .Ok({});
+    };
+
+    public put_string(self, s: String): Result[Void] = {
+        self.put_all(from = s.as_bytes()) or return;
+        return self.put_all(from = "\n".as_bytes());
+    };
+};
+
+type Mem[T: Any](buf: List[UInt8], tag: T);
+
+given[T: Any] Mem[T]: Sink2 {
+    public put(self, from: []UInt8 =): Result[Int] = {
+        self.buf.push_slice(from);
+        return .Ok(from.count());
+    };
+};
+
+// 固有同名方法：固有优先（实例化接收者上与具体型钉同语义）。
+given[T: Any] Mem[T] {
+    public put_string(self, s: String): Result[Void] = {
+        return self.put_all(from = s.as_bytes());
+    };
+};
+
+let main(): Void = {
+    // 撞名：固有 put_string 赢（工具同名被盖）。
+    let m = Mem[Int](List[UInt8].new(), 1);
+    m.put_string("hi").unwrap();
+    assert(m.buf.count() == 2, "inherent wins on the instantiated receiver");
+
+    // 无撞名工具链（工具体调需求方法）：幽灵实例回归钉。
+    let n = Mem[String](List[UInt8].new(), "t");
+    n.put(from = "abc".as_bytes()).unwrap();
+    assert(n.buf.count() == 3, "conformance method on a second instance");
+
+    println("inherent_tool_generic_receiver_ok");
+};

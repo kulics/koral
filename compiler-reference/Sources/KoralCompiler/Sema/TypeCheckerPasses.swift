@@ -2121,6 +2121,17 @@ extension TypeChecker {
             checkedParameters: checkedParams,
             checkedReturnType: checkedReturnType
           ))
+          // An inherent generic-given member owns its name on the target
+          // type: the per-conformance tool materialization's (b') guard reads
+          // this set, and without the stamp a trait-tool copy landed beside --
+          // and firstIndex-replaced -- the inherent template. The
+          // instantiated-receiver dispatch then answered with the tool body,
+          // violating 固有×工具=固有优先. A trait-target generic given
+          // (`given[T] Trait[T] { … }`) IS the trait's tool block: its members
+          // are tools and must not claim the name.
+          if providingTrait == nil && !isTraitTarget {
+            markInherentMethod(owner: genericOwnerKey, name: registeredMethod.name)
+          }
         }
       } else {
         // Non-generic given - collect method signatures for forward reference support
@@ -4943,18 +4954,25 @@ extension TypeChecker {
         // records its (owner, name) declaration -- the call-site ambiguity
         // gate (`checkToolMethodAmbiguity`) reads these records. Mirrors
         // koralc's materialization-time `declare_method` (idempotent by the
-        // declaration DefId, so revisits do not double-register).
+        // declaration DefId, so revisits do not double-register). The VERDICT
+        // is binding: a tool copy that lost its name to an inherent or
+        // requirement occupant must not register -- the discarded verdict is
+        // what let the copy clobber the inherent's template slot and turn the
+        // instantiated-receiver dispatch into a registration-order accident.
         let toolOwnerKey = context.methodOwner(of: selfType)
         let toolOwnerArgs = context.methodOwnerAndArgs(of: selfType).args
         let toolScope: MethodScope = (!toolOwnerArgs.isEmpty
           && !toolOwnerArgs.contains(where: { context.containsGenericParameter($0) }))
           ? .instance(args: toolOwnerArgs) : .family
-        _ = declareMethod(MethodDeclRecord(
+        let toolDeclVerdict = declareMethod(MethodDeclRecord(
           owner: toolOwnerKey,
           name: toolName,
           scope: toolScope,
           kind: givenMemberDeclKind(providingTrait: traitDefId, methodName: toolName),
           sourceDefId: toolMethod.defId))
+        if case .some(.toolDefers) = toolDeclVerdict {
+          continue
+        }
         // METHOD FACE (§3.4): a materialized tool is the TRAIT's method -- stamp
         // its provider so the face gate enforces "the trait must be in scope at
         // the call site" exactly as it does for the un-materialized template

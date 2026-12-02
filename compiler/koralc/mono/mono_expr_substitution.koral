@@ -1858,7 +1858,7 @@ private let substitute_expr_kind(
                 receiver_type,
                 substitution,
             );
-            let mutable new_method = substitute_symbol(mono, method, substitution);
+            let mutable new_method = substitute_symbol_raw(mono, method, substitution);
             let mutable new_type_args = List[Type].new();
             for type_arg in type_args then {
                 new_type_args.push(mono.substitute_type_impl(type_arg, substitution));
@@ -2051,7 +2051,7 @@ private let substitute_expr_kind(
                 receiver_type,
                 substitution,
             );
-            let mutable method_after_subst = substitute_symbol(mono, method, substitution);
+            let mutable method_after_subst = substitute_symbol_raw(mono, method, substitution);
             let mutable new_type_args = List[Type].new();
             for type_arg in type_args then {
                 new_type_args.push(mono.substitute_type_impl(type_arg, substitution));
@@ -2103,7 +2103,7 @@ private let substitute_expr_kind(
                 },
                 _ then {},
             };
-            let substituted_method = substitute_symbol(mono, method, substitution);
+            let substituted_method = substitute_symbol_raw(mono, method, substitution);
             let new_method = Symbol(
                 substituted_method.def_id,
                 substitute_declared_callee_type(
@@ -2427,6 +2427,37 @@ private let substitute_declared_callee_type(
         };
     };
     return mono.substitute_type_impl(symbol_type, scoped);
+};
+
+// Substitute the type in a Symbol and remap its DefId if it was a generic
+// function that has been instantiated -- and NOTHING else: no instance
+// resolution, no candidate walk. Method-bearing nodes (MethodReference /
+// StaticMethodCall / TraitMethodPlaceholder) resolve their instance from the
+// REAL receiver in their own arms; routing them through the standalone
+// resolver is what materialized ghost instances for bogus receivers (the
+// method's own return type is one of the standalone candidates -- 批 C
+// item 10 的幽灵 Mem[Void] 实例就是这么铸出来的).
+private let substitute_symbol_raw(
+    mono: Monomorphizer,
+    symbol: Symbol,
+    substitution: Dict[String, Type],
+): Symbol = {
+    let substituted_type = if symbol.kind is .Function() then substitute_declared_callee_type(
+        mono,
+        symbol.symbol_type,
+        substitution,
+    ) else mono.substitute_type_impl(symbol.symbol_type, substitution);
+    let new_type = resolve_parameterized_type(mono, substituted_type);
+    let has_symbol_metadata = mono.storage.context.get_module_path(symbol.def_id) is .Some(_) or mono.storage.context.get_source_file(
+        symbol.def_id,
+    ) is .Some(_);
+    let remapped_def_id = remapped_function_def_id_for_type(
+        mono,
+        symbol,
+        new_type,
+        has_symbol_metadata,
+    );
+    return Symbol(remapped_def_id, new_type, symbol.kind);
 };
 
 // Substitute the type in a Symbol and remap its DefId if it was a generic
