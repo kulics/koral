@@ -95,6 +95,10 @@ type mutable TypeCheckerStorage(
     /// 形态，名字绝不在调用方作用域里重解析（那里可能有类型形参把枚举名
     /// 遮住）。
     mutable typed_default_literals: Dict[SourceSpan, DefaultLiteralRecord],
+    /// trait 需求签名的「名字是外来类型」用例表（键 "trait#<声明id>#<方法名>"）。
+    /// 定义期记录（型身份在定义域定型），用点物化签名时按调用方文件的
+    /// using 边验可达性——窄导入诊断的镜像（见 SignatureNamedUse）。
+    mutable trait_signature_named_uses: Dict[String, List[SignatureNamedUse]],
     mutable generic_templates: GenericTemplateRegistry,
     mutable instantiation_requests: Set[InstantiationRequest],
     mutable import_graph: Option[ImportGraph],
@@ -370,6 +374,7 @@ given TypeChecker {
             Dict[String, List[Bound]].new(),
             Dict[DefId, List[TypeParameterDecl]].new(),
             Dict[SourceSpan, DefaultLiteralRecord].new(),
+            Dict[String, List[SignatureNamedUse]].new(),
             GenericTemplateRegistry.new(),
             Set[InstantiationRequest].new(),
             Option[ImportGraph].None(),
@@ -3310,6 +3315,25 @@ given TypeChecker {
             if member.is_unsafe then {
                 self.context().record_unsafe_def(member_id);
             };
+            // 窄导入诊断的工具面记账（种子的 expectedFunctionTypeForToolMethod
+            // 族）：工具签名在用点物化，签名里的外来类型名按调用方文件验
+            // 可达；名字身份在定义处定型（键 "tool#<方法声明id>"）。
+            let mutable tool_named_uses = List[SignatureNamedUse].new();
+            let mutable tool_bound = Dict[String, Type].new();
+            for tp in type_params then {
+                tool_bound.insert(tp.name, Type.GenericParameter(tp.name));
+            };
+            for tp in member.type_params then {
+                tool_bound.insert(tp.name, Type.GenericParameter(tp.name));
+            };
+            for p in member.params then {
+                self.collect_signature_named_uses(p.type_name, tool_bound, tool_named_uses);
+            };
+            self.collect_signature_named_uses(member.return_type, tool_bound, tool_named_uses);
+            self.storage.trait_signature_named_uses.insert(
+                "tool#\(member_id.id)",
+                tool_named_uses,
+            );
             members_with_ids.push(
                 GivenMember(
                     member.name,
@@ -3817,6 +3841,21 @@ given TypeChecker {
                                 ),
                             );
                         };
+                        // 泛型模板字段的窄导入记账：定义期解析定身份，用点
+                        // 物化字段时按调用方文件验可达（种子的泛型构造字段
+                        // 面；键 "struct#<声明id>"，与 trait 需求键同表）。
+                        let mutable field_named_uses = List[SignatureNamedUse].new();
+                        for f in fields then {
+                            self.collect_signature_named_uses(
+                                f.type_name,
+                                bindings,
+                                field_named_uses,
+                            );
+                        };
+                        self.storage.trait_signature_named_uses.insert(
+                            "struct#\(def_id.id)",
+                            field_named_uses,
+                        );
                     };
                     let mutable template_args = Option[List[Type]].None();
                     let mutable template_name = Option[String].None();
