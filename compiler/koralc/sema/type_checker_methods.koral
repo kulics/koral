@@ -2378,6 +2378,11 @@ resolve_trait_tool_method_signature(
                     if not self.trait_tool_method_is_receiver_style(entry.method) then {
                         return Option[Symbol].None();
                     };
+                    // 窄导入诊断（工具签名面）：工具签名在此物化——签名里的
+                    // 外来类型名按调用方文件的 using 边验可达（种子的
+                    // expectedFunctionTypeForToolMethod 族；固有/扩展族用
+                    // 预解析登记、不在此列）。
+                    self.check_signature_named_uses("tool#\(entry.method.def_id.id)");
                     // The tool method is written against the TRAIT's type
                     // parameters (`fn (T) -> Bool` on `Iterator[T]`, `other T` on
                     // `MyEq[T]`). They must be bound to this receiver's conformance
@@ -3588,6 +3593,10 @@ resolve_trait_tool_method_signature(
         method_name: String,
         receiver_type: Type,
     ): Option[Symbol] = {
+        // 窄导入诊断：需求签名在此物化——签名里的外来类型名要按调用方
+        // 文件的 using 边验可达（`{ T }` 独导 trait 时报「Import it
+        // explicitly」）。纯导入/纯界位不触发。
+        self.check_signature_named_uses("trait#\(trait_def_id.id)#\(method_name)");
         let bindings = self.trait_method_bindings(trait_def_id, receiver_type);
         if self.lookup_trait_method_signature(trait_def_id, method_name) is .Some(raw_method) then {
             let mutable bound_param_types = List[Type].new();
@@ -3903,6 +3912,59 @@ resolve_trait_tool_method_signature(
     ): Bool = {
         let _ = self;
         return not template.method.params.is_empty() and template.method.params[0].name == "self";
+    };
+
+    /// 实例方法（首参 `self`）还是静态方法？实例接收者的成员查找只见实例
+    /// 方法——静态名借实例访问是 "Member not found"（种子的实例查找同规则）。
+    /// 谓词问的是定义期戳的参数名（符号的 def_id 一路保留，重绑类型不换；
+    /// 物化副本经 get_original_def_id 回到声明的戳）。
+    method_symbol_is_receiver_style(
+        self,
+        method: Symbol,
+    ): Bool = {
+        let mutable param_specs = self.context().get_param_specs(method.def_id);
+        if param_specs is .None() then {
+            param_specs = when self.context().get_original_def_id(method.def_id) in {
+                .Some(original_id) then self.context().get_param_specs(original_id),
+                .None() then Option[List[FunctionParamSpec]].None(),
+            };
+        };
+        when param_specs in {
+            .Some(specs) then return not specs.is_empty() and specs[0].name == "self",
+            .None() then {},
+        };
+        // 无戳可问时按「有接收者槽」判：实例方法比静态多一个 self 参，
+        // 误判成静态会把合法调用打成 Member not found（std 炸全语料的形状）。
+        return self.method_param_count(method) > 0;
+    };
+
+    /// 成员路径末段落在方法名上的处置（种子的决策树）：读值位的末段实例
+    /// 方法是方法值（③ 禁令，干净拒绝，返回 true 让调用方中和投影）；
+    /// 其余情形（非末段 / 被调接收者的投影段 / 静态名）方法名不是路径段，
+    /// 照缺失成员报。
+    report_method_value_or_missing_member(
+        self,
+        lookup_type: Type,
+        member: String,
+        is_last_seg: Bool,
+        span: SourceSpan,
+    ): Bool = {
+        let receiver_style_method = when self.resolve_method_signature(
+            lookup_type,
+            member,
+        ) in {
+            .Some(method) then self.method_symbol_is_receiver_style(method),
+            .None() then false,
+        };
+        if is_last_seg and self.storage.call_callee_receiver_path_depth == 0 and receiver_style_method then {
+            self.push_diagnostic_at_span(
+                "Method '\(member)' cannot be used as a function value",
+                span,
+            );
+            return true;
+        };
+        let _ = self.report_missing_member_if_needed(lookup_type, member, span);
+        return false;
     };
 
     resolve_static_extension_template_signature(
@@ -5046,6 +5108,9 @@ resolve_trait_tool_method_signature(
                     .None() then {},
                 };
                 if self.lookup_trait_method_signature(trait_def_id, method_name) is .Some(raw_method) then {
+                    // 窄导入诊断（同 resolve_trait_registry_method_signature）：
+                    // 这条回退物化的也是需求签名。
+                    self.check_signature_named_uses("trait#\(trait_def_id.id)#\(method_name)");
                     return Option[Symbol].Some(raw_method);
                 };
             },
@@ -5510,6 +5575,9 @@ resolve_trait_tool_method_signature(
         method_name: String,
         base_type: Type,
     ): Type = {
+        // 窄导入诊断：限定调用 `Type(Trait).m` 物化需求签名（种子在限定
+        // 位同样按调用方文件验签名里的外来类型名）。
+        self.check_signature_named_uses("trait#\(trait_def_id.id)#\(method_name)");
         when self.resolve_conformance_trait_method_signature(
             base_type,
             trait_def_id,
@@ -6019,6 +6087,8 @@ resolve_trait_tool_method_signature(
                     struct_template.def_id,
                 ) in {
                     .Some(fields) then {
+                        // 窄导入诊断（泛型构造字段物化位，同 constructor_direct_param_types）。
+                        self.check_signature_named_uses("struct#\(template_def_id.id)");
                         let mutable bindings = Dict[String, Type].new();
                         for pair in struct_template.type_parameters.lazy().zip[
                             Type,

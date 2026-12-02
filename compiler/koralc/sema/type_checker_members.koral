@@ -1362,6 +1362,71 @@ given TypeChecker {
         };
     };
 
+    /// 签名 TypeNode 里「名字是类型」的用例收集：定义期解析（型身份从此
+    /// 固定），留定义处型位 span 作责备点。跳过泛型形参/局部绑定与非名义
+    /// 型——它们在用点也过不了可见性闸（种子的 checkTypeVisibility 同跳）。
+    /// `bound` 是同义的代入表（模板登记处的类型形参不在 scope 里，靠它
+    /// 挡住形参名——形参名撞全局类型名时不能按全局型记账）。
+    collect_signature_named_uses(
+        self,
+        node: TypeNode,
+        bound: Dict[String, Type],
+        out: List[SignatureNamedUse],
+    ): Void = {
+        when node in {
+            .Identifier(name, span) then {
+                if bound.contains_key(name) or self.storage.current_scope.is_generic_param(name) or self.storage.current_scope.is_local_type_binding(
+                    name,
+                ) then {
+                    return;
+                };
+                let resolved = self.resolve_type(node);
+                when resolved in {
+                    .StructureType(_) or .EnumType(_) or .OpaqueType(_) then {
+                        out.push(SignatureNamedUse(resolved, name, span));
+                    },
+                    _ then {},
+                };
+            },
+            .Generic(base, args, span) then {
+                for arg in args then {
+                    self.collect_signature_named_uses(arg, bound, out);
+                };
+                if bound.contains_key(base) or self.storage.current_scope.is_generic_param(base) or self.storage.current_scope.is_local_type_binding(
+                    base,
+                ) then {
+                    return;
+                };
+                // 基名可能是别名到具体型（Generic 形的基名带实参时通常
+                // 是模板，check_type 会跳过）——按别名解析后的身份记账。
+                when self.try_resolve_named_type_without_diag(base) in {
+                    .Some(t) then {
+                        let canonical = self.canonicalize_alias_type(t);
+                        when canonical in {
+                            .StructureType(_) or .EnumType(_) or .OpaqueType(_) then {
+                                out.push(SignatureNamedUse(canonical, base, span));
+                            },
+                            _ then {},
+                        };
+                    },
+                    .None() then {},
+                };
+            },
+            .Reference(inner, _, _) or .BorrowedReference(inner, _, _) or .Pointer(inner, _, _)
+            or .Slice(inner, _, _) or .WeakReference(inner, _, _) or .FixedArray(_, inner, _) then {
+                self.collect_signature_named_uses(inner, bound, out);
+            },
+            .FunctionType(params, ret, _) or .ForeignFunction(params, ret, _) then {
+                for p in params then {
+                    self.collect_signature_named_uses(p, bound, out);
+                };
+                self.collect_signature_named_uses(ret, bound, out);
+            },
+            .SendableQualified(inner) then self.collect_signature_named_uses(inner, bound, out),
+            .InferredSelf(_) then {},
+        };
+    };
+
     check_trait_members(
         self,
         members: List[TraitMember],
@@ -1414,6 +1479,20 @@ given TypeChecker {
                     ),
                 );
             };
+            // 窄导入诊断（种子的模块检查形状）：签名里「名字是外来类型」的
+            // 用例在定义期定型记账；用点物化签名时按调用方文件的 using 边
+            // 验可达性（check_signature_named_uses）。纯导入/纯界位不触发
+            // ——签名只在方法被用到时物化。
+            let mutable signature_named_uses = List[SignatureNamedUse].new();
+            let empty_bound = Dict[String, Type].new();
+            for p in m.params then {
+                self.collect_signature_named_uses(p.type_name, empty_bound, signature_named_uses);
+            };
+            self.collect_signature_named_uses(m.return_type, empty_bound, signature_named_uses);
+            self.storage.trait_signature_named_uses.insert(
+                "trait#\(trait_def_id.id)#\(m.name)",
+                signature_named_uses,
+            );
             // ONE declaration identity for this member. Call sites and later
             // registration share it; minting a fresh one per lookup is what made
             // one method look like several. The mint is MEMOIZED per (trait

@@ -95,6 +95,13 @@ type mutable TypeCheckerStorage(
     /// 形态，名字绝不在调用方作用域里重解析（那里可能有类型形参把枚举名
     /// 遮住）。
     mutable typed_default_literals: Dict[SourceSpan, DefaultLiteralRecord],
+    /// trait 需求签名的「名字是外来类型」用例表（键 "trait#<声明id>#<方法名>"）。
+    /// 定义期记录（型身份在定义域定型），用点物化签名时按调用方文件的
+    /// using 边验可达性——窄导入诊断的镜像（见 SignatureNamedUse）。
+    mutable trait_signature_named_uses: Dict[String, List[SignatureNamedUse]],
+    /// 模式/解构位的抑制计数：>0 时枚举案载荷的窄导入检查静默（解构位不带
+    /// 类型义务）。构造位不挂抑制。
+    mutable signature_use_check_suppressed: Int,
     mutable generic_templates: GenericTemplateRegistry,
     mutable instantiation_requests: Set[InstantiationRequest],
     mutable import_graph: Option[ImportGraph],
@@ -176,6 +183,11 @@ type mutable TypeCheckerStorage(
     /// `recv(Trait).m(...)`). The tool-method ambiguity gate must not fire for
     /// these: the qualification IS the disambiguation the gate demands.
     mutable qualified_method_depth: Int,
+    /// Nesting depth of typing a CALL-CALLEE's RECEIVER SUB-PATH
+    /// (`a.b.m(...)` 的 `a.b` 段). A method name is only a method at the whole
+    /// path's end; inside a callee's receiver projection it is a missing
+    /// member (the seed walks the full path and says "Member not found").
+    mutable call_callee_receiver_path_depth: Int,
 );
 
 /// A dot-form pattern that names nothing the subject can be: a case-miss, or
@@ -370,6 +382,8 @@ given TypeChecker {
             Dict[String, List[Bound]].new(),
             Dict[DefId, List[TypeParameterDecl]].new(),
             Dict[SourceSpan, DefaultLiteralRecord].new(),
+            Dict[String, List[SignatureNamedUse]].new(),
+            0,
             GenericTemplateRegistry.new(),
             Set[InstantiationRequest].new(),
             Option[ImportGraph].None(),
@@ -390,6 +404,7 @@ given TypeChecker {
             List[UInt].new(),
             Option[PatternCaseMiss].None(),
             false,
+            0,
             0,
             0,
         );
@@ -3310,6 +3325,25 @@ given TypeChecker {
             if member.is_unsafe then {
                 self.context().record_unsafe_def(member_id);
             };
+            // 窄导入诊断的工具面记账（种子的 expectedFunctionTypeForToolMethod
+            // 族）：工具签名在用点物化，签名里的外来类型名按调用方文件验
+            // 可达；名字身份在定义处定型（键 "tool#<方法声明id>"）。
+            let mutable tool_named_uses = List[SignatureNamedUse].new();
+            let mutable tool_bound = Dict[String, Type].new();
+            for tp in type_params then {
+                tool_bound.insert(tp.name, Type.GenericParameter(tp.name));
+            };
+            for tp in member.type_params then {
+                tool_bound.insert(tp.name, Type.GenericParameter(tp.name));
+            };
+            for p in member.params then {
+                self.collect_signature_named_uses(p.type_name, tool_bound, tool_named_uses);
+            };
+            self.collect_signature_named_uses(member.return_type, tool_bound, tool_named_uses);
+            self.storage.trait_signature_named_uses.insert(
+                "tool#\(member_id.id)",
+                tool_named_uses,
+            );
             members_with_ids.push(
                 GivenMember(
                     member.name,
@@ -3817,6 +3851,21 @@ given TypeChecker {
                                 ),
                             );
                         };
+                        // 泛型模板字段的窄导入记账：定义期解析定身份，用点
+                        // 物化字段时按调用方文件验可达（种子的泛型构造字段
+                        // 面；键 "struct#<声明id>"，与 trait 需求键同表）。
+                        let mutable field_named_uses = List[SignatureNamedUse].new();
+                        for f in fields then {
+                            self.collect_signature_named_uses(
+                                f.type_name,
+                                bindings,
+                                field_named_uses,
+                            );
+                        };
+                        self.storage.trait_signature_named_uses.insert(
+                            "struct#\(def_id.id)",
+                            field_named_uses,
+                        );
                     };
                     let mutable template_args = Option[List[Type]].None();
                     let mutable template_name = Option[String].None();
@@ -3864,8 +3913,16 @@ given TypeChecker {
                 } else when resolved_type in {
                     .EnumType(def_id) then {
                         let mutable template_cases = List[TemplateCase].new();
+                        // 泛型枚举案载荷的窄导入记账（构造位规则，键
+                        // "enum#<声明id>#<案名>"；与 struct# 同表）。模式/
+                        // 穷尽性位的检查挂抑制。
+                        let mutable enum_bound = Dict[String, Type].new();
+                        for tp in type_params then {
+                            enum_bound.insert(tp.name, Type.GenericParameter(tp.name));
+                        };
                         for case_ in cases then {
                             let mutable template_params = List[TemplateParam].new();
+                            let mutable case_named_uses = List[SignatureNamedUse].new();
                             for field in case_.fields then {
                                 template_params.push(
                                     TemplateParam(
@@ -3876,7 +3933,16 @@ given TypeChecker {
                                         field.default_value,
                                     ),
                                 );
+                                self.collect_signature_named_uses(
+                                    field.type_name,
+                                    enum_bound,
+                                    case_named_uses,
+                                );
                             };
+                            self.storage.trait_signature_named_uses.insert(
+                                "enum#\(def_id.id)#\(case_.name)",
+                                case_named_uses,
+                            );
                             template_cases.push(
                                 TemplateCase(case_.name, template_params),
                             );
@@ -4270,6 +4336,34 @@ given TypeChecker {
                 ) then {} else {
                     when self.trait_tool_target_name(target_type, type_params) in {
                         .Some(trait_name) then {
+                            // 工具块的局部门（孤儿规则）：目标 trait 必须住
+                            // 在当前模块。种子在此 throw（声明级丢弃——块不
+                            // 注册，调用点后报 Member not found）；注册趟必须
+                            // 同样拒绝注册，否则被拒的块照样可解析，调用点的
+                            // 级联与种子分叉。消息与声明趟同源（收集器按
+                            // (message, span) 去重，两趟都报也只留一行）。
+                            let tool_constraint_snapshot = self.snapshot_generic_constraints(
+                                type_params,
+                            );
+                            self.register_generic_constraints(type_params);
+                            let tool_locality_checker = GivenLocalityChecker.new(
+                                self.context(),
+                                self.storage.trait_registry,
+                                self.storage.module_path,
+                                self.storage.generic_templates,
+                                self.storage.global_scope,
+                            );
+                            let tool_target_for_locality = self.resolve_type_with_bindings(
+                                target_type,
+                                self.generic_type_param_bindings(type_params),
+                            );
+                            self.restore_generic_constraints(tool_constraint_snapshot);
+                            if tool_locality_checker.check_given_owner_locality(
+                                tool_target_for_locality,
+                            ) is .Some(msg) then {
+                                self.push_diagnostic(msg, span);
+                                return;
+                            };
                             self.register_trait_tool_block(
                                 trait_name,
                                 type_params,
@@ -4323,8 +4417,10 @@ given TypeChecker {
                     // registering anything, so every call site of its members
                     // says `Member 'm' not found in type '<T>'`; registering
                     // first would make the failure invisible at the call
-                    // sites. The complaint itself lands in the decl pass --
-                    // same message, same span, reported once.
+                    // sites. The complaint is reported HERE as well as in the
+                    // decl pass: this pass runs first, so multi-error files
+                    // land in declaration order (the seed's order). The
+                    // collector's (message, span) dedupe keeps it one line.
                     let signature_locality_checker = GivenLocalityChecker.new(
                         self.context(),
                         self.storage.trait_registry,
@@ -4334,7 +4430,8 @@ given TypeChecker {
                     );
                     if signature_locality_checker.check_given_owner_locality(
                         resolved_target,
-                    ) is .Some(_) then {
+                    ) is .Some(msg) then {
+                        self.push_diagnostic(msg, span);
                         return;
                     };
                     self.collect_given_signatures(
@@ -5134,6 +5231,16 @@ given TypeChecker {
                             m.def_id,
                             make_function_type(param_types, ret),
                             SymbolKind.Function(),
+                        );
+                        // 同 make_method_callable_symbol 系：def_id 要带参数
+                        // 名戳（首参 `self` 是实例方法的判据）。
+                        self.context().set_param_specs(
+                            m.def_id,
+                            self.merge_trait_param_defaults(
+                                self.function_param_specs_from_params(m.params),
+                                conformance_trait_name,
+                                m.name,
+                            ),
                         );
                         let source_def_id = self.context().get_original_def_id(m.def_id) or else m.def_id;
                         let conformance_trait_def_id = when conformance_trait_name in {

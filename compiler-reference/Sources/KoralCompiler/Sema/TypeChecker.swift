@@ -742,23 +742,24 @@ public class TypeChecker {
     try requireUnsafeOperation(at: span, UnsafeMessages.unsafeGlobal(name))
   }
 
-  /// R6（docs/design/unsafe-design.md §D）：`let unsafe` 方法名站在值位（非被
-  /// 调用）是错误——包一层 lambda 等于把不安全调用藏进安全函数值。调用位由
-  /// B1 把关，不在这里报。
-  func reportUnsafeMethodAsValue(
+  /// 方法值禁令：实例方法名站在值位（非被调用）不是函数值——两侧同文案干净
+  /// 拒绝（消掉种子 MIR fatal panic 与 koralc 的坏 C）；方法值×witness 的支持
+  /// 另立项。调用位由 B1 把关，不在这里报。R6 的 `let unsafe` 函数作值是另一
+  /// 族（自由函数 / 静态名，标识符与类型成员路径报）。
+  func reportMethodAsValue(
     _ projected: TypedExpressionNode, name: String, preferMethods: Bool
   ) throws -> Bool {
     guard !preferMethods else {
       return false
     }
-    guard case .methodReference(_, let method, _, _, _) = projected else {
+    switch projected {
+    case .methodReference, .traitMethodPlaceholder:
+      break
+    default:
       return false
     }
-    guard context.defIsUnsafe(method.defId) else {
-      return false
-    }
-    try handleError(SemanticError(.generic(UnsafeMessages.functionAsValue(name)), span: currentSpan))
-    // The reference neutralises the projection after the ban (an Unknown-typed
+    try handleError(SemanticError(.generic("Method '\(name)' cannot be used as a function value"), span: currentSpan))
+    // The reference neutralises the projection after the ban (a failed
     // stand-in), so no follow-on mismatch rides on the banned value.
     return true
   }
@@ -1842,6 +1843,35 @@ public class TypeChecker {
     )
   }
   
+  /// 书面位置则（构造位）：构造的字段/载荷类型按**写构造的文件**验可达。
+  /// 泛型体/工具体在实例化单位里重打型时，构造的语法位住在他自己的文件
+  /// 里，那张导入表才是义务人——不问正在检查的实例化单位（那会把被调方
+  /// 的内部名字变成调用方的导入义务）。直接构造不受影响：构造所在文件
+  /// 就是正在检查的文件。上下文整组切换（文件+模块+包），同声明级
+  /// 重入的 ambient 切换形（checkGlobalDeclaration 的 init-cycle 路径）。
+  func withConstructionSourceFile<T>(_ span: SourceSpan, _ body: () throws -> T) throws -> T {
+    guard let file = span.fileName, !file.isEmpty else {
+      return try body()
+    }
+    let outerName = currentFileName
+    let outerSourceFile = currentSourceFile
+    let outerModulePath = currentModulePath
+    let outerPackageID = currentPackageID
+    currentFileName = file
+    currentSourceFile = file
+    if let info = nodeSourceInfoMap.values.first(where: { $0.sourceFile == file }) {
+      currentModulePath = info.modulePath
+      currentPackageID = info.packageID
+    }
+    defer {
+      currentFileName = outerName
+      currentSourceFile = outerSourceFile
+      currentModulePath = outerModulePath
+      currentPackageID = outerPackageID
+    }
+    return try body()
+  }
+
   /// 检查类型的模块可见性
   /// 如果类型来自其它模块，必须通过当前文件的 using 声明显式导入
   ///
@@ -2638,7 +2668,9 @@ public class TypeChecker {
         }
       }
       
-      // Resolve case parameter types with substitution
+      // Resolve case parameter types with substitution. 解构位不带类型义务
+      // （书面位置则，同字段访问/模式绑定）：穷尽性分析只为数案，载荷类型
+      // 归声明那张表管。
       do {
         let resolvedCases: [EnumCase] = try template.cases.map { caseDef in
           let resolvedParams: [(name: String, type: Type, access: AccessModifier, named: Bool, defaultValue: ExpressionNode?)] = try caseDef.parameters.map { param in
@@ -2646,6 +2678,9 @@ public class TypeChecker {
               for (paramName, paramType) in substitution {
                 try currentScope.defineType(paramName, type: paramType)
               }
+              let outerSkipImport = skipImportVisibility
+              skipImportVisibility = true
+              defer { skipImportVisibility = outerSkipImport }
               return try resolveTypeNode(param.type)
             }
             return (name: param.name, type: resolvedType, access: AccessModifier.public, named: param.named, defaultValue: param.defaultValue)

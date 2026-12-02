@@ -459,13 +459,15 @@ extension TypeChecker {
       substitution[param.name] = resolvedArgs[i]
     }
     
-    let memberTypes = try withNewScope {
-      for (paramName, paramType) in substitution {
-        try currentScope.defineType(paramName, type: paramType)
-      }
-      return try template.parameters.map { param -> (name: String, type: Type, mutable: Bool) in
-        let fieldType = try resolveTypeNode(param.type)
-        return (name: param.name, type: fieldType, mutable: param.mutable)
+    let memberTypes = try withConstructionSourceFile(span) {
+      try withNewScope {
+        for (paramName, paramType) in substitution {
+          try currentScope.defineType(paramName, type: paramType)
+        }
+        return try template.parameters.map { param -> (name: String, type: Type, mutable: Bool) in
+          let fieldType = try resolveTypeNode(param.type)
+          return (name: param.name, type: fieldType, mutable: param.mutable)
+        }
       }
     }
     

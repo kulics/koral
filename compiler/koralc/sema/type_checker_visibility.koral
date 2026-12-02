@@ -490,6 +490,52 @@ given TypeChecker {
         };
     };
 
+    /// 签名/实例化**物化**位的可见性：闸问「正在检查的文件」（using 边住
+    /// 在引用方）的 using 边，`span` 只管责备（型位的定义处）。与
+    /// `check_type_visibility` 的「span 的文件」相反——那是体随声明文件的
+    /// 规则；这里是签名被谁用就问谁的规则（种子的窄导入诊断形状）。
+    /// scope 过滤（局部绑定/泛型形参跳过）与种子的 checkTypeVisibility 同。
+    check_type_visibility_in_current_file(
+        self,
+        t: Type,
+        type_name: String,
+        scope: Scope,
+        span: SourceSpan,
+    ): Void = {
+        if self.make_visibility_checker() is .Some(checker) then {
+            let is_local_binding = scope.is_local_type_binding(type_name);
+            let is_generic_param = scope.is_generic_param(type_name);
+            when checker.check_type(
+                t,
+                type_name,
+                self.context(),
+                is_local_binding,
+                is_generic_param,
+            ) in {
+                .Ok(_) then {},
+                .Error(message) then {
+                    self.push_diagnostic(message.message(), span);
+                },
+            };
+        };
+    };
+
+    /// 窄导入诊断的用点侧：trait 需求签名的「名字是外来类型」用例逐个按
+    /// **调用方文件**的 using 边验可达性。诊断在定义处型位上，同一问题
+    /// 多次物化由收集器按 (message, span) 去重（种子同形）。
+    check_signature_named_uses(self, map_key: String): Void = {
+        if self.storage.trait_signature_named_uses.get(map_key) is .Some(uses) then {
+            for u in uses then {
+                self.check_type_visibility_in_current_file(
+                    u.resolved,
+                    u.name,
+                    self.storage.current_scope,
+                    u.span,
+                );
+            };
+        };
+    };
+
     /// `span` is where the symbol is USED. The message names the symbol and
     /// tells the reader to import it -- pointing anywhere but the use leaves
     /// them searching the file for the thing they must add a `using` for.

@@ -2166,9 +2166,10 @@ given TypeChecker {
                 member_name,
                 typed_args,
             );
-            self.push_diagnostic(
-                "Enum constructor cannot be used as a function value",
-                unknown_span(),
+            // 构造器作值：种子是声明级 throw（致命单错）——同文案同命运。
+            self.push_fatal_diagnostic(
+                "Enum constructor '\(member_name)' cannot be used as a function value",
+                blame_span,
             );
             return Option[TypedExpr].None();
         };
@@ -2283,6 +2284,9 @@ given TypeChecker {
                 };
                 let mutable current_type = typed_base.expr_type;
                 let mutable inaccessible_method_member = false;
+                // ③ 方法值禁令命中后整条投影中和（种子的 failedExpression
+                // 同形）——后续调用/失配不再叠第二条。
+                let mutable method_value_banned = false;
                 let mutable copied_path = List[String].new();
                 for seg in path then {
                     copied_path.push(seg);
@@ -2323,26 +2327,31 @@ given TypeChecker {
                         _ then {},
                     };
                 };
+                let mutable seg_index = 0;
                 for seg in copied_path then {
+                    let is_last_seg = seg_index == copied_path.count() - 1;
+                    seg_index = seg_index + 1;
                     current_type = when current_type in {
-                        .PointerType(inner) then {
+                        .PointerType(inner) or .MutablePointerType(inner) then {
                             let segment_type = self.resolve_member_type_ref(inner, seg);
                             if segment_type is not .Unknown() then {
                                 self.require_unsafe_operation(expr, unsafe_member_message);
                             };
                             if segment_type is .Unknown() then {
-                                let pointee = inner;
-                                let raw_method = self.resolve_method_signature(
-                                    pointee,
+                                // 指针自有方法（Ptr 扩展）是唯一能穿过指针的
+                                // 方法面；pointee 的方法根本不可达——种子同规则，
+                                // 两条专用文案照种子的决策树报。
+                                let pointer_method = self.resolve_method_signature(
+                                    current_type,
                                     seg,
                                 );
-                                let visible_method = self.resolve_source_method_signature_from_raw(
-                                    pointee,
+                                let pointer_visible = self.resolve_source_method_signature_from_raw(
+                                    current_type,
                                     seg,
-                                    raw_method,
+                                    pointer_method,
                                 );
-                                let inaccessible_method = when raw_method in {
-                                    .Some(method) then visible_method is .None() and self.reject_inaccessible_method_from_current_context(
+                                let inaccessible_method = when pointer_method in {
+                                    .Some(method) then pointer_visible is .None() and self.reject_inaccessible_method_from_current_context(
                                         method,
                                         seg,
                                         expr_span(expr),
@@ -2351,69 +2360,33 @@ given TypeChecker {
                                 };
                                 inaccessible_method_member = inaccessible_method;
                                 if not inaccessible_method then {
-                                    when pointee in {
-                                        .StructureType(def_id) then {
-                                            if self.context().is_foreign_struct(def_id) then {
-                                                let type_name = self.context().get_name(
-                                                    def_id,
-                                                ) or else self.context().type_display_name(
-                                                    pointee,
-                                                );
-                                                self.push_diagnostic(
-                                                    "foreign struct '\(type_name)' has no field '\(seg)'",
-                                                    expr_span(expr),
-                                                );
-                                            };
-                                        },
-                                        .GenericStruct(...) then {},
-                                        _ then {
-                                            self.push_diagnostic(
-                                                "cannot access member '\(seg)' on pointer to non-struct type '\(self.display_type_name(current_type))'",
-                                                expr_span(expr),
-                                            );
-                                        },
+                                    let pointer_own_method = when pointer_method in {
+                                        .Some(method) then self.method_symbol_is_receiver_style(
+                                            method,
+                                        ),
+                                        .None() then false,
                                     };
-                                };
-                            };
-                            segment_type
-                        },
-                        .MutablePointerType(inner) then {
-                            let segment_type = self.resolve_member_type_ref(inner, seg);
-                            if segment_type is not .Unknown() then {
-                                self.require_unsafe_operation(expr, unsafe_member_message);
-                            };
-                            if segment_type is .Unknown() then {
-                                let pointee = inner;
-                                let raw_method = self.resolve_method_signature(
-                                    pointee,
-                                    seg,
-                                );
-                                let visible_method = self.resolve_source_method_signature_from_raw(
-                                    pointee,
-                                    seg,
-                                    raw_method,
-                                );
-                                let inaccessible_method = when raw_method in {
-                                    .Some(method) then visible_method is .None() and self.reject_inaccessible_method_from_current_context(
-                                        method,
-                                        seg,
-                                        expr_span(expr),
-                                    ),
-                                    .None() then false,
-                                };
-                                inaccessible_method_member = inaccessible_method;
-                                if not inaccessible_method then {
-                                    let has_pointer_method = self.resolve_source_method_signature(
-                                        current_type,
-                                        seg,
-                                    ) is .Some(_);
-                                    self.report_pointer_member_access_issue_if_needed(
-                                        segment_type,
-                                        has_pointer_method,
-                                        current_type,
-                                        pointee,
-                                        seg,
-                                    );
+                                    let pointee_is_struct = when inner in {
+                                        .StructureType(...) then true,
+                                        _ then false,
+                                    };
+                                    if is_last_seg and self.storage.call_callee_receiver_path_depth == 0 and pointer_own_method then {
+                                        method_value_banned = true;
+                                        self.push_diagnostic_at_span(
+                                            "Method '\(seg)' cannot be used as a function value",
+                                            expr_span(expr),
+                                        );
+                                    } else if is_last_seg and not pointer_own_method and pointee_is_struct then {
+                                        self.push_diagnostic_at_span(
+                                            "cannot call method '\(seg)' on pointer type '\(self.display_type_name(current_type))'; pointers support direct field access only",
+                                            expr_span(expr),
+                                        );
+                                    } else {
+                                        self.push_diagnostic_at_span(
+                                            "cannot access member '\(seg)' on pointer to non-struct type '\(self.display_type_name(current_type))'",
+                                            expr_span(expr),
+                                        );
+                                    };
                                 };
                             };
                             segment_type
@@ -2439,11 +2412,14 @@ given TypeChecker {
                                     .None() then false,
                                 };
                                 inaccessible_method_member = inaccessible_method;
-                                let _ = self.report_missing_member_if_needed(
+                                if not inaccessible_method and self.report_method_value_or_missing_member(
                                     inner,
                                     seg,
+                                    is_last_seg,
                                     expr_span(expr),
-                                );
+                                ) then {
+                                    method_value_banned = true;
+                                };
                             };
                             segment_type
                         },
@@ -2471,11 +2447,14 @@ given TypeChecker {
                                     .None() then false,
                                 };
                                 inaccessible_method_member = inaccessible_method;
-                                let _ = self.report_missing_member_if_needed(
+                                if not inaccessible_method and self.report_method_value_or_missing_member(
                                     current_type,
                                     seg,
+                                    is_last_seg,
                                     expr_span(expr),
-                                );
+                                ) then {
+                                    method_value_banned = true;
+                                };
                             };
                             segment_type
                         },
@@ -2494,27 +2473,8 @@ given TypeChecker {
                     );
                     typed_path_type = segment_type;
                 };
-                if inaccessible_method_member then {
+                if inaccessible_method_member or method_value_banned then {
                     return self.empty_typed_block(Type.Unknown());
-                };
-                // R6（unsafe-design.md §D）：`let unsafe` 方法名站在值位（非被
-                // 调用）是错误。方法投影在字段解析里是缺席（Unknown）而方法表
-                // 有此名；函数类型的字段是值，不在此列。
-                if copied_path.count() == 1 and current_type is .Unknown() then {
-                    when self.resolve_method_signature(
-                        typed_base.expr_type,
-                        copied_path[0],
-                    ) in {
-                        .Some(projected_method) then {
-                            if self.context().def_is_unsafe(projected_method.def_id) then {
-                                self.push_diagnostic_at_span(
-                                    unsafe_fn_as_value_message(copied_path[0]),
-                                    expr_span(expr),
-                                );
-                            };
-                        },
-                        .None() then {},
-                    };
                 };
                 let member_expr = if typed_path.count() == 1 then self.make_typed_member_path_expr(
                     typed_base,
