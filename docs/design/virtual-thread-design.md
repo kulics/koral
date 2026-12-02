@@ -78,6 +78,11 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 
 ### 调度
 
+> 两条协议是 P1 实现期定死的（2026-12-02，实现记录 [`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md) 记着为什么）：
+>
+> 1. **换出协议（迁移安全的入队时机）**：上下文只有在寄存器状态**完整保存后**才可入队——`park_state` 三值（running / parking / parked），park 置 parking 后换出，**收尾器**（worker 在 `swap_to(ctx)` 返回后运行）观察到 permit 就消费并入队、否则标 parked；unpark 对 parked 直接入队、对 running/parking 只置 permit。yield = 「permit 自置 + park」，收尾器顺手重新入队，无额外机制。
+> 2. **无隙等待（条件检查与挂起同锁）**：等待方在**同一把调度锁内**完成「读 outcome → 置 parking」，唤醒方的 claim+unpark 同锁串行——不留「检查与睡之间」的丢失唤醒窗口（经典的 check-then-sleep 形态）。纸面推演封不住的竞态类，靠形态本身消灭。
+
 - **池**：worker 数 = `available_parallelism()`（Q3 裁定：P1 固定，配置面随 P2 议）。
 - **唤醒即迁移**（Q1 裁定 (b)）：挂起保存上下文，唤醒入全局运行队列、任何空闲 worker 接跑；P1 以全局队列一把锁起步，工作窃取留 P2 优化；pin API（LockOSThread）不进 P1——OS 线程入口已覆盖亲和需求。
 - **协作式**（Q2 裁定）：切换点 = 阻塞点挂起/唤醒与 `yield_thread()`（语义变为「让出 worker 给其他可运行虚拟线程」，文档原话「提示调度器切换」的调度器实体化）。
@@ -160,7 +165,7 @@ L1–L5 的语义与死锁责任表不变。两处执行形式随执行体换：
 
 ### D. 运行时实现选型与平台验证
 
-**Q10 上下文切换选型**——**已裁定（2026-12-02）**：**Windows Fiber + POSIX per-arch asm**（x86_64 SysV / arm64 AAPCS64 两份，Linux+macOS 共用）；全 asm（含 Windows）留作 Fiber 怪癖咬人时的退路（见下）。
+**Q10 上下文切换选型**——**已裁定（2026-12-02）**：**Windows Fiber + POSIX per-arch asm**（x86_64 SysV / arm64 AAPCS64 两份，Linux+macOS 共用）；全 asm（含 Windows）留作 Fiber 怪癖咬人时的退路（见下）。**跨线程切换已实证**（Win11 x64：主线程建 fiber、另一线程切入并往返 ×2，fiber 体跑在切入线程上）——Q1(b) 唤醒即迁移在 Fiber 后端上成立。
 Windows：Fiber API（自带 SEH、TEB 栈界维护）vs 手写 Win64 asm + 手工维护 TEB/SEH。POSIX（Linux + macOS）：ucontext（`swapcontext`；glibc/musl 维护、Linux 上正确性没问题——问题是每次切换存信号掩码 + 全 FP 状态（数百 ns 级 vs asm 数十 ns 级），且已从 POSIX.1-2008 移出标准）vs per-arch 手写 asm（x86_64 SysV / arm64 AAPCS64，Linux 与 macOS 共用，每份约几十行）。**macOS 的强制面**：ucontext 在 macOS 是弃用接口（仍在但有历史缺陷记录、无未来保证），生产级选择实际只剩自写 asm；而 Linux+macOS 的 asm 是同一份，写一次两边齐活。
 **裁定理由**：mac 反馈回路慢（Q17），一次到位避免「ucontext 在 mac 上打回再重写」的提交往返；代价是 P0 多两份 asm 的调试面。曾议备选「P0 先 Linux ucontext 立语义再切 asm」——不取。Fiber 的已知怪癖（FLS/TLS 语义、部分 Win32 API 不兼容）进 P0 验证清单。
 
@@ -286,7 +291,7 @@ L1 `yield_thread` 语义、L4 `init_owner` 改虚拟线程 id——写进本设�
 分期（未开工；每期独立过验证再进下一期）：
 
 - **P0 可行性原型**（技术风险闸门）——**已落地（2026-12-02，开发侧 Windows + WSL 实测通过）**：上下文切换核心进 `std/koral_runtime.c`（`__koral_VtCtx` / `__koral_vt_ctx_create` / `__koral_vt_swap_to` / `__koral_vt_ctx_destroy`），Windows = Fiber API（`CreateFiberEx` + `SwitchToFiber`，系统维护 TEB/SEH），POSIX = per-arch asm（x86_64 / arm64，Linux+macOS 共用）以文件内 `__asm__` 落——**不引 .S 文件**，构建线仍是「clang 直编 koral_runtime.c 单文件」不动；溢出分类改为查当前上下文的栈界登记（pthread 回退保留给承载线程）；钉测试 `tests/runtime-cases/vthread_ctx_pin.c` 进 verify.sh（机制 + 成本 + 溢出报告）。**实测**：Windows 切换 24.1ns / 创建 4.8µs，WSL Linux（x86_64 asm）9.4ns / 4.1µs，256×8MB 策略栈同进程同跑；两侧溢出均报 `Panic: stack overflow (thread: vt-overflow)`。**待验（提交后 mac，Q17）**：arm64 asm、macOS SIGBUS 路径、Apple Silicon 16KB 页取整；已知小差异记录：Windows 上溢出后的 abort 退出码随死亡路径为 3 或 139（报告行恒一致，verify 只钉行 + 非零退出）。**不过 P0 不进 P1。**
-- **P1 核心**：调度器（worker 池、park/unpark、绑定不迁移、定时唤醒线程）+ 等待层挂起化（Q5 清单）+ 执行身份统一（四个人口、TLS 三处收敛、main-hop、`Lazy.init_owner`、全局初始化链 vthread-local）+ API 落点（`Task` 旋钮 / `run_blocking`、`spawn_thread` intrinsic 拆分、两侧编译器 intrinsic 表）+ guide 中英。
+- **P1 核心**——**P1a 已落地（2026-12-02）**：调度器（worker 池、唤醒即迁移全局队列、定时唤醒线程、换出协议）+ 等待层挂起化——**std/sync + std/async 等待层的 C 原语全部换 park 型**（Mutex hand-off、Condvar 无隙等待、SharedMutex grant 语义、Timer/sleep/`Thread.wait` 定时 park、`run_blocking` 补偿、`yield` 让出），FFI 面逐字不变、std .koral 层零改动。压测钉 `tests/runtime-cases/vthread_sched_pin.c`（500 互斥风暴 / 生产消费 / 超时双形态 / 让出 / 并发睡眠 / 定时器取消 / rwlock / 补偿）双平台全绿，TSan 过。协议与踩坑见 [`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)。**P1b 未做**：执行身份统一（四入口、`current_thread_id`/名字收敛、main-hop、`Lazy.init_owner`、全局初始化链 vthread-local）+ API 落点（`Task.set_os_thread`、`spawn_vthread` intrinsic 拆分、两侧编译器 intrinsic 表、Thread 句柄 park 化 join）+ guide 中英。
 - **P2 规模与迁移**：网络 reactor（socket 面非阻塞化，API 拼写不变）+ 工作窃取/迁移 + pin API + worker 数配置。
 - **P3 阻塞长尾**：文件 IO / DNS / 进程 wait 的补偿池或契约文档；观测面。
 

@@ -751,10 +751,14 @@ struct KoralTimespec {
 
 int __koral_nanosleep(struct KoralTimespec *req, struct KoralTimespec *rem) {
     if (!req) return -1;
-    // Convert to milliseconds (truncate nanoseconds)
-    int64_t ms = req->tv_sec * 1000 + req->tv_nsec / 1000000;
-    if (ms <= 0) return 0;
-    Sleep((DWORD)ms);
+    // Park on the scheduler timer: sleeping never blocks a worker.
+    uint64_t ms = (uint64_t)req->tv_sec * 1000u + (uint64_t)(req->tv_nsec / 1000000);
+    if (req->tv_nsec % 1000000 != 0) {
+        ms += 1;  // round partial milliseconds up, never short-sleep
+    }
+    if (ms > 0) {
+        __koral_vt_sleep_ms(ms);
+    }
     if (rem) {
         rem->tv_sec = 0;
         rem->tv_nsec = 0;
@@ -773,20 +777,19 @@ int __koral_nanosleep(struct KoralTimespec *req, struct KoralTimespec *rem) {
 
 int __koral_nanosleep(struct KoralTimespec *req, struct KoralTimespec *rem) {
     if (!req) { errno = EINVAL; return -1; }
-    struct timespec r;
-    r.tv_sec = (time_t)req->tv_sec;
-    r.tv_nsec = (long)req->tv_nsec;
-    struct timespec rem_ts;
-    int res = nanosleep(&r, rem ? &rem_ts : NULL);
-    if (rem && res == -1 && errno == EINTR) {
-        // Convert remaining time back to Koral Timespec
-        rem->tv_sec = (int64_t)rem_ts.tv_sec;
-        rem->tv_nsec = (int64_t)rem_ts.tv_nsec;
-    } else if (rem) {
+    // Park on the scheduler timer: sleeping never blocks a worker.
+    uint64_t ms = (uint64_t)req->tv_sec * 1000u + (uint64_t)(req->tv_nsec / 1000000);
+    if (req->tv_nsec % 1000000 != 0) {
+        ms += 1;  // round partial milliseconds up, never short-sleep
+    }
+    if (ms > 0) {
+        __koral_vt_sleep_ms(ms);
+    }
+    if (rem) {
         rem->tv_sec = 0;
         rem->tv_nsec = 0;
     }
-    return res;
+    return 0;
 }
 
 #endif
@@ -5197,7 +5200,7 @@ uint64_t __koral_thread_current_id(void) {
 }
 
 void __koral_thread_yield(void) {
-    SwitchToThread();
+    __koral_vt_yield_now();
 }
 
 uint32_t __koral_hardware_concurrency(void) {
@@ -5385,7 +5388,7 @@ uint64_t __koral_thread_current_id(void) {
 }
 
 void __koral_thread_yield(void) {
-    sched_yield();
+    __koral_vt_yield_now();
 }
 
 uint32_t __koral_hardware_concurrency(void) {
@@ -5532,7 +5535,9 @@ static void __koral_vt_trampoline(void) {
     __koral_VtCtx* ctx = g_vt_current;  // swap_to published it before switching
     ctx->fn(ctx->arg);
     ctx->finished = 1;
-    __koral_vt_swap_to(ctx->return_to);
+    // Back to the CURRENT carrier's worker context (migration-safe: the
+    // context may have resumed on a different worker than its creator).
+    __koral_vt_swap_to(__koral_vt_worker_ctx());
     __koral_abort_quiet();
 }
 #endif
@@ -5550,7 +5555,9 @@ static VOID WINAPI __koral_vt_fiber_start(LPVOID param) {
     __koral_stack_guard_install();
     ctx->fn(ctx->arg);
     ctx->finished = 1;
-    __koral_VtCtx* back = ctx->return_to;
+    // Back to the CURRENT carrier's worker fiber (migration-safe; the fiber
+    // cross-thread switch is empirically sound -- see virtual-thread-design).
+    __koral_VtCtx* back = __koral_vt_worker_ctx();
     g_vt_current = back;
     SwitchToFiber(back->fiber);
     __koral_abort_quiet();
@@ -5754,339 +5761,830 @@ void __koral_lock_release(struct __koral_Lock* lock) {
 // ============================================================================
 // Scalar slot atomics (concurrency-design.md §对象锁语义)
 // ============================================================================
-// Timer context management (std.task)
 // ============================================================================
+// Virtual-thread scheduler + park-based sync (virtual-thread-design.md P1)
+// ============================================================================
+// Every blocking primitive here bottoms out in park/unpark with permit
+// semantics (LockSupport-style): an unpark that arrives before the park is
+// not lost. A POOLED context parks by swapping to its carrier's worker
+// context; a BOUND context (OS-thread entry / foreign entry -- lazily bound
+// on first touch) parks by blocking its own carrier on the scheduler
+// condition: the carrier owns exactly one virtual thread and has nothing
+// else to run, so a blocked carrier IS the parked vthread. Run queue, waiter
+// queues and the timer heap live under one scheduler lock -- held only for
+// nanosecond queue ops, NEVER across a park (sync semantics five-level
+// layering: waits are not critical sections).
+//
+// Switch-out protocol (the part that must not race): a context becomes
+// enqueue-able only AFTER its register state is safely saved, but the savers
+// (unpark, spawn) must never enqueue a context whose swap-out is still in
+// flight. So park_state has three values and the enqueue duty falls to the
+// side that observes the completed switch:
+//
+//   park:      state=parking; swap out.  (after checking the permit first)
+//   finalizer: runs on the worker after swap_to(ctx) returns; if a permit
+//              arrived meanwhile it consumes it and enqueues, else marks the
+//              context fully parked.
+//   unpark:    fully parked -> enqueue now; running/parking -> set permit
+//              (the finalizer or the next park consumes it).
+//
+// Yield is exactly "permit self + park": the finalizer re-enqueues at the
+// tail, so a yield round-trips through the run queue with no extra machinery.
+//
+// Sync shape: mutex unlock uses hand-off on contention (the woken waiter owns
+// the lock on resume -- no re-CAS); condvar wait is "enqueue + release +
+// park, relock on resume" with spurious wakeups permitted (callers loop on
+// predicates); the rwlock is a single FIFO waiter queue (readers batch at the
+// head) so writers cannot starve. Timed waits register a heap entry that owns
+// a ref on the waiter node -- whoever claims the outcome (signal CAS 0->1,
+// timeout CAS 0->2) wakes; the loser only drops its ref, so stale heap
+// entries can never touch a dead stack frame.
+
+// --- monotonic clock ----------------------------------------------------------
+
+static uint64_t __koral_now_ms(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+#endif
+}
+
+// --- scheduler lock (statically initialized; never held across a park) -------
 
 typedef struct {
-    volatile int cancelled;
 #if defined(_WIN32) || defined(_WIN64)
-    HANDLE event;
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE cv;
 #else
-    pthread_mutex_t mutex;
-    pthread_cond_t cond;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
 #endif
-} KoralTimerContext;
+} KoralSchedLock;
 
 #if defined(_WIN32) || defined(_WIN64)
+static KoralSchedLock g_sched;
+static INIT_ONCE g_sched_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK __koral_sched_once_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_sched.cs);
+    InitializeConditionVariable(&g_sched.cv);
+    return TRUE;
+}
+static void __koral_sched_ensure_lock(void) {
+    InitOnceExecuteOnce(&g_sched_once, __koral_sched_once_cb, NULL, NULL);
+}
+static void __koral_sched_lock(void) { EnterCriticalSection(&g_sched.cs); }
+static void __koral_sched_unlock(void) { LeaveCriticalSection(&g_sched.cs); }
+static void __koral_sched_wait(void) {
+    SleepConditionVariableCS(&g_sched.cv, &g_sched.cs, INFINITE);
+}
+static void __koral_sched_timedwait(uint64_t budget_ms) {
+    DWORD ms = (budget_ms > 0x7FFFFFFFULL) ? 0x7FFFFFFFUL : (DWORD)budget_ms;
+    (void)SleepConditionVariableCS(&g_sched.cv, &g_sched.cs, ms);
+}
+static void __koral_sched_wake_all(void) { WakeAllConditionVariable(&g_sched.cv); }
+#else
+static KoralSchedLock g_sched = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER};
+static void __koral_sched_ensure_lock(void) {}
+static void __koral_sched_lock(void) { pthread_mutex_lock(&g_sched.mu); }
+static void __koral_sched_unlock(void) { pthread_mutex_unlock(&g_sched.mu); }
+static void __koral_sched_wait(void) { pthread_cond_wait(&g_sched.cv, &g_sched.mu); }
+static void __koral_sched_timedwait(uint64_t budget_ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(budget_ms / 1000u);
+    ts.tv_nsec += (long)((budget_ms % 1000u) * 1000000L);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec = ts.tv_nsec % 1000000000L;
+    }
+    (void)pthread_cond_timedwait(&g_sched.cv, &g_sched.mu, &ts);
+}
+static void __koral_sched_wake_all(void) { pthread_cond_broadcast(&g_sched.cv); }
+#endif
 
-void* __koral_timer_context_create(void) {
-    KoralTimerContext* ctx = (KoralTimerContext*)malloc(sizeof(KoralTimerContext));
-    if (!ctx) return NULL;
-    ctx->cancelled = 0;
-    ctx->event = CreateEventA(NULL, TRUE, FALSE, NULL);  // manual-reset, initially non-signaled
-    if (ctx->event == NULL) {
-        free(ctx);
+// --- scheduler state ----------------------------------------------------------
+
+enum { KORAL_VT_WORKER = 0, KORAL_VT_POOLED = 1, KORAL_VT_BOUND = 2 };
+enum { KORAL_PARK_RUNNING = 0, KORAL_PARK_PARKING = 1, KORAL_PARK_PARKED = 2 };
+
+static __koral_VtCtx* g_rq_head;
+static __koral_VtCtx* g_rq_tail;
+static uint32_t g_rq_count;
+static uint32_t g_worker_threads;
+static uint32_t g_temp_workers;     // compensation workers (run_blocking)
+static uint32_t g_blocked_calls;    // run_blocking depth
+static uint32_t g_sched_state;      // 0 = never started, 1 = running, 2 = shutdown
+static uint64_t g_vt_id_next;
+
+// --- waiter + timer heap ------------------------------------------------------
+
+typedef struct __koral_Waiter {
+    struct __koral_Waiter* next;
+    __koral_VtCtx* vt;
+    uint32_t outcome;   // 0 = waiting, 1 = signaled, 2 = timeout (CAS-claimed)
+    // Refcounting: the OWNER holds one ref (dropped after resume); each queue
+    // push adds one (dropped by whoever pops it -- stale claimed nodes are
+    // removed lazily by later pops); each timer-heap entry adds one (dropped
+    // when the entry fires or is claimed). A timed-out node may sit in its
+    // queue dead until a later pop reaps it; every touch (claim, vt read)
+    // happens BEFORE the toucher's ref is dropped.
+    uint32_t refs;
+} __koral_Waiter;
+
+typedef struct {
+    uint64_t deadline_ms;
+    __koral_Waiter* w;
+} KoralTimerEntry;
+
+static KoralTimerEntry* g_timer_heap;
+static uint32_t g_timer_count;
+static uint32_t g_timer_cap;
+static uint32_t g_timer_thread_started;
+
+static __koral_Waiter* __koral_waiter_new(__koral_VtCtx* vt, int timed) {
+    (void)timed;  // refs are path-accounted now (owner + queue + heap)
+    __koral_Waiter* w = (__koral_Waiter*)malloc(sizeof(__koral_Waiter));
+    if (w == NULL) {
+        __koral_panic_print("oom", NULL);
+    }
+    w->next = NULL;
+    w->vt = vt;
+    w->outcome = 0;
+    w->refs = 1;  // owner; queue and timer heap add their own
+    return w;
+}
+
+// Always under the scheduler lock.
+static void __koral_waiter_unref(__koral_Waiter* w) {
+    if (--w->refs == 0) {
+        free(w);
+    }
+}
+
+static void __koral_timer_push_locked(__koral_Waiter* w, uint64_t deadline_ms) {
+    w->refs++;  // heap entry owns a ref until it fires
+    if (g_timer_count == g_timer_cap) {
+        uint32_t ncap = (g_timer_cap == 0) ? 64 : g_timer_cap * 2;
+        KoralTimerEntry* nh = (KoralTimerEntry*)realloc(
+            g_timer_heap, (size_t)ncap * sizeof(KoralTimerEntry));
+        if (nh == NULL) {
+            __koral_panic_print("oom", NULL);
+        }
+        g_timer_heap = nh;
+        g_timer_cap = ncap;
+    }
+    uint32_t i = g_timer_count++;
+    while (i > 0) {
+        uint32_t parent = (i - 1) / 2;
+        if (g_timer_heap[parent].deadline_ms <= deadline_ms) {
+            break;
+        }
+        g_timer_heap[i] = g_timer_heap[parent];
+        i = parent;
+    }
+    g_timer_heap[i].deadline_ms = deadline_ms;
+    g_timer_heap[i].w = w;
+}
+
+static __koral_Waiter* __koral_timer_pop_locked(uint64_t now_ms) {
+    if (g_timer_count == 0 || g_timer_heap[0].deadline_ms > now_ms) {
         return NULL;
     }
-    return (void*)ctx;
+    __koral_Waiter* w = g_timer_heap[0].w;
+    KoralTimerEntry last = g_timer_heap[--g_timer_count];
+    if (g_timer_count > 0) {
+        uint32_t i = 0;
+        for (;;) {
+            uint32_t l = 2 * i + 1, r = l + 1, m = i;
+            if (l < g_timer_count && g_timer_heap[l].deadline_ms < last.deadline_ms) m = l;
+            if (r < g_timer_count && g_timer_heap[r].deadline_ms < g_timer_heap[m].deadline_ms) m = r;
+            if (m == i) break;
+            g_timer_heap[i] = g_timer_heap[m];
+            i = m;
+        }
+        g_timer_heap[i] = last;
+    }
+    return w;
 }
 
-void __koral_timer_context_cancel(void* raw) {
-    KoralTimerContext* ctx = (KoralTimerContext*)raw;
-    InterlockedExchange((volatile LONG*)&ctx->cancelled, 1);
-    SetEvent(ctx->event);
+// Claim a waiter's outcome: 1 = this call woke it, 0 = already claimed.
+static int32_t __koral_waiter_claim_locked(__koral_Waiter* w, uint32_t outcome) {
+    uint32_t expected = 0;
+    return __atomic_compare_exchange_n(&w->outcome, &expected, outcome, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+               ? 1
+               : 0;
 }
 
-void __koral_timer_context_destroy(void* raw) {
-    KoralTimerContext* ctx = (KoralTimerContext*)raw;
-    CloseHandle(ctx->event);
-    free(ctx);
+// --- run queue + park / unpark (switch-out protocol above) --------------------
+
+static void __koral_rq_push_locked(__koral_VtCtx* vt) {
+    if (vt->in_runqueue) {
+        return;
+    }
+    vt->in_runqueue = 1;
+    vt->rq_next = NULL;
+    if (g_rq_tail != NULL) {
+        g_rq_tail->rq_next = vt;
+    } else {
+        g_rq_head = vt;
+    }
+    g_rq_tail = vt;
+    g_rq_count++;
 }
 
-int32_t __koral_timer_sleep(void* raw, int64_t secs, int64_t nanos) {
-    KoralTimerContext* ctx = (KoralTimerContext*)raw;
-    // Check if already cancelled before sleeping
-    if (*(volatile int*)&ctx->cancelled) return 1;
-    // Convert to milliseconds
-    DWORD timeout_ms = (DWORD)(secs * 1000 + nanos / 1000000);
-    DWORD result = WaitForSingleObject(ctx->event, timeout_ms);
-    if (result == WAIT_OBJECT_0) {
-        // Event was signaled (cancelled)
+static __koral_VtCtx* __koral_rq_pop_locked(void) {
+    __koral_VtCtx* vt = g_rq_head;
+    if (vt != NULL) {
+        g_rq_head = vt->rq_next;
+        if (g_rq_head == NULL) {
+            g_rq_tail = NULL;
+        }
+        vt->rq_next = NULL;
+        vt->in_runqueue = 0;
+        g_rq_count--;
+    }
+    return vt;
+}
+
+static void __koral_vt_unpark_locked(__koral_VtCtx* vt) {
+    if (vt->park_state == KORAL_PARK_PARKED) {
+        vt->park_state = KORAL_PARK_RUNNING;
+        __koral_rq_push_locked(vt);
+    } else {
+        vt->permit = 1;  // running or still parking: consumer comes later
+    }
+    // Broadcast, not signal: waiters on the shared scheduler condition
+    // include BOUND carriers blocked in their park loop -- they sleep on this
+    // condition waiting for exactly this permit and need the wake too (the
+    // permit branch without a wake is a lost wakeup). A signal could also
+    // wake the wrong class of waiter and strand a runnable context.
+    __koral_sched_wake_all();
+}
+
+void __koral_vt_unpark(__koral_VtCtx* vt) {
+    __koral_sched_lock();
+    __koral_vt_unpark_locked(vt);
+    __koral_sched_unlock();
+}
+
+// Finalizer: runs on the worker right after swap_to(ctx) returned (i.e. the
+// context's register state is fully saved and it can be enqueued safely).
+static void __koral_vt_finalize_out_locked(__koral_VtCtx* vt) {
+    if (vt->finished) {
+        return;  // completed: never enqueue again
+    }
+    if (vt->permit != 0) {
+        vt->permit = 0;
+        vt->park_state = KORAL_PARK_RUNNING;
+        __koral_rq_push_locked(vt);
+        __koral_sched_wake_all();
+    } else {
+        vt->park_state = KORAL_PARK_PARKED;
+    }
+}
+
+static void __koral_vt_finalize_out(__koral_VtCtx* vt) {
+    __koral_sched_lock();
+    __koral_vt_finalize_out_locked(vt);
+    __koral_sched_unlock();
+}
+
+__koral_VtCtx* __koral_vt_ensure_bound(void);  // fwd
+
+// Wait until the waiter's outcome is claimed, with NO GAP between the
+// condition check and the park: both happen inside one scheduler-lock hold.
+// The claimer's unpark (serialized by the same lock) sees either PARKING
+// (permit -> finalizer enqueues) or PARKED (enqueue now) -- the classic
+// check-then-sleep pattern, leaving no window for a lost wakeup.
+static void __koral_waiter_wait_claimed(__koral_Waiter* w) {
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    for (;;) {
+        if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
+            return;
+        }
+        if (self->kind != KORAL_VT_POOLED || g_sched_state != 1) {
+            __koral_sched_lock();
+            if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
+                __koral_sched_unlock();
+                return;
+            }
+            if (self->permit != 0) {
+                self->permit = 0;
+                __koral_sched_unlock();
+                continue;
+            }
+            __koral_sched_wait();
+            __koral_sched_unlock();
+            continue;
+        }
+        __koral_sched_lock();
+        if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
+            __koral_sched_unlock();
+            return;
+        }
+        if (self->permit != 0) {
+            self->permit = 0;
+            __koral_sched_unlock();
+            continue;
+        }
+        self->park_state = KORAL_PARK_PARKING;
+        __koral_sched_unlock();
+        __koral_vt_swap_to(__koral_vt_worker_ctx());
+    }
+}
+
+// Lazily bind a BOUND context to threads that enter without one (OS-thread
+// entries, foreign entries): identity unification -- everything that touches
+// a blocking primitive IS a virtual thread.
+__koral_VtCtx* __koral_vt_ensure_bound(void) {
+    if (g_vt_current != NULL) {
+        return g_vt_current;
+    }
+    static _Thread_local __koral_VtCtx tls_bound;
+    memset(&tls_bound, 0, sizeof(tls_bound));
+    tls_bound.kind = KORAL_VT_BOUND;
+    __koral_sched_ensure_lock();
+    __koral_sched_lock();
+    tls_bound.id = ++g_vt_id_next;
+    __koral_sched_unlock();
+    g_vt_current = &tls_bound;
+    return &tls_bound;
+}
+
+// --- timer thread --------------------------------------------------------------
+
+static void __koral_timer_thread_main(void) {
+    __koral_sched_lock();
+    for (;;) {
+        uint64_t now = __koral_now_ms();
+        __koral_Waiter* due = __koral_timer_pop_locked(now);
+        if (due != NULL) {
+            __koral_VtCtx* vt = due->vt;
+            int32_t claimed = __koral_waiter_claim_locked(due, 2);
+            __koral_waiter_unref(due);  // heap ref
+            if (claimed) {
+                __koral_vt_unpark_locked(vt);
+            }
+            continue;
+        }
+        if (g_sched_state == 2 && g_timer_count == 0) {
+            break;
+        }
+        if (g_timer_count == 0) {
+            __koral_sched_wait();
+        } else {
+            uint64_t d = g_timer_heap[0].deadline_ms - now;
+            if (d == 0) {
+                d = 1;
+            }
+            __koral_sched_timedwait(d);
+        }
+    }
+    __koral_sched_unlock();
+}
+
+static void __koral_timer_thread_trampoline(void) {
+    __koral_timer_thread_main();
+}
+
+// --- worker pool --------------------------------------------------------------
+
+static void __koral_worker_loop(void);
+
+static void __koral_worker_trampoline(void) {
+    __koral_worker_loop();
+}
+
+static void __koral_worker_loop(void) {
+    (void)__koral_vt_worker_ctx();  // publish this carrier's identity
+    for (;;) {
+        __koral_sched_lock();
+        while (g_rq_count == 0 && g_sched_state == 1) {
+            __koral_sched_wait();
+        }
+        if (g_rq_count == 0 && g_sched_state == 2) {
+            __koral_sched_unlock();
+            break;
+        }
+        __koral_VtCtx* vt = __koral_rq_pop_locked();
+        __koral_sched_unlock();
+        if (vt == NULL) {
+            continue;
+        }
+        __koral_vt_swap_to(vt);       // returns when vt parks or finishes
+        __koral_vt_finalize_out(vt);  // enqueue-if-permit / mark parked
+    }
+}
+
+static void __koral_sched_start_locked(void) {
+    if (g_sched_state != 0) {
+        return;
+    }
+    g_sched_state = 1;
+    // Timer thread.
+    {
+        struct __koral_Closure c;
+        c.fn = (void*)__koral_timer_thread_trampoline;
+        c.env = NULL;
+        c.drop = NULL;
+        uint8_t* handle = NULL;
+        uint64_t tid = 0;
+        if (__koral_spawn_thread(&handle, &tid, c, 0) == 0) {
+            g_timer_thread_started = 1;
+            __koral_thread_detach(handle);
+        }
+    }
+    // Workers: one per hardware thread, computed once (Q3: fixed in P1).
+    uint32_t n = __koral_hardware_concurrency();
+    if (n < 1) {
+        n = 1;
+    }
+    for (uint32_t i = 0; i + 1 < n; i++) {
+        struct __koral_Closure c;
+        c.fn = (void*)__koral_worker_trampoline;
+        c.env = NULL;
+        c.drop = NULL;
+        uint8_t* handle = NULL;
+        uint64_t tid = 0;
+        if (__koral_spawn_thread(&handle, &tid, c, 0) == 0) {
+            g_worker_threads++;
+            __koral_thread_detach(handle);
+        }
+    }
+}
+
+static void __koral_sched_ensure(void) {
+    if (g_sched_state == 1) {
+        return;
+    }
+    __koral_sched_ensure_lock();
+    __koral_sched_lock();
+    __koral_sched_start_locked();
+    __koral_sched_unlock();
+}
+
+// --- public scheduler API ------------------------------------------------------
+
+int32_t __koral_vt_spawn(__koral_VtCtx* ctx, uint64_t stack_size,
+                         void (*fn)(void*), void* arg) {
+    if (__koral_vt_ctx_create(ctx, stack_size, fn, arg) != 0) {
         return 1;
     }
-    // WAIT_TIMEOUT or other: check cancelled flag in case of spurious wake
-    if (*(volatile int*)&ctx->cancelled) return 1;
+    ctx->kind = KORAL_VT_POOLED;
+    __koral_sched_ensure();
+    __koral_sched_lock();
+    ctx->id = ++g_vt_id_next;
+    __koral_rq_push_locked(ctx);
+    __koral_sched_wake_all();
+    __koral_sched_unlock();
     return 0;
 }
 
+void __koral_vt_yield_now(void) {
+    __koral_VtCtx* self = g_vt_current;
+    if (self != NULL && self->kind == KORAL_VT_POOLED && g_sched_state == 1) {
+        // Yield = "permit self + park": the finalizer re-enqueues at the tail.
+        __koral_sched_lock();
+        self->permit = 1;
+        self->park_state = KORAL_PARK_PARKING;
+        __koral_sched_unlock();
+        __koral_vt_swap_to(__koral_vt_worker_ctx());
+        return;
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    SwitchToThread();
 #else
+    sched_yield();
+#endif
+}
+
+void __koral_vt_sleep_ms(uint64_t ms) {
+    if (ms == 0) {
+        __koral_vt_yield_now();
+        return;
+    }
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    __koral_Waiter* w = __koral_waiter_new(self, 1);
+    __koral_sched_lock();
+    __koral_timer_push_locked(w, __koral_now_ms() + ms);
+    __koral_sched_wake_all();  // timer thread may be sleeping on an empty heap
+    __koral_sched_unlock();
+    __koral_waiter_wait_claimed(w);
+    __koral_sched_lock();
+    __koral_waiter_unref(w);
+    __koral_sched_unlock();
+}
+
+void __koral_vt_run_blocking_begin(void) {
+    __koral_sched_ensure();
+    __koral_sched_lock();
+    g_blocked_calls++;
+    // Grow the pool by one compensation worker while the caller blocks.
+    struct __koral_Closure c;
+    c.fn = (void*)__koral_worker_trampoline;
+    c.env = NULL;
+    c.drop = NULL;
+    uint8_t* handle = NULL;
+    uint64_t tid = 0;
+    if (__koral_spawn_thread(&handle, &tid, c, 0) == 0) {
+        g_worker_threads++;
+        g_temp_workers++;
+        __koral_thread_detach(handle);
+    }
+    __koral_sched_unlock();
+}
+
+void __koral_vt_run_blocking_end(void) {
+    __koral_sched_lock();
+    if (g_blocked_calls > 0) {
+        g_blocked_calls--;
+    }
+    if (g_temp_workers > 0 && g_blocked_calls < g_temp_workers) {
+        g_temp_workers--;  // the spare worker retires at its next idle loop
+    }
+    __koral_sched_unlock();
+}
+
+// ============================================================================
+// Timer context management (std/async Timer, Ticker)
+// ============================================================================
+// One sleeper per context at a time (the std contract: do not reset while
+// another thread is blocked in wait()). Return contract unchanged:
+// 0 = elapsed, 1 = cancelled.
+
+typedef struct {
+    volatile int cancelled;
+    __koral_Waiter* sleeper;
+} KoralTimerContext;
 
 void* __koral_timer_context_create(void) {
     KoralTimerContext* ctx = (KoralTimerContext*)malloc(sizeof(KoralTimerContext));
     if (!ctx) return NULL;
     ctx->cancelled = 0;
-    if (pthread_mutex_init(&ctx->mutex, NULL) != 0) {
-        free(ctx);
-        return NULL;
-    }
-    if (pthread_cond_init(&ctx->cond, NULL) != 0) {
-        pthread_mutex_destroy(&ctx->mutex);
-        free(ctx);
-        return NULL;
-    }
+    ctx->sleeper = NULL;
     return (void*)ctx;
 }
 
 void __koral_timer_context_cancel(void* raw) {
     KoralTimerContext* ctx = (KoralTimerContext*)raw;
     __atomic_store_n(&ctx->cancelled, 1, __ATOMIC_RELEASE);
-    pthread_mutex_lock(&ctx->mutex);
-    pthread_cond_signal(&ctx->cond);
-    pthread_mutex_unlock(&ctx->mutex);
+    __koral_sched_lock();
+    if (ctx->sleeper != NULL) {
+        __koral_Waiter* s = ctx->sleeper;
+        __koral_VtCtx* vt = s->vt;
+        if (__koral_waiter_claim_locked(s, 1)) {
+            __koral_vt_unpark_locked(vt);
+        }
+    }
+    __koral_sched_unlock();
 }
 
 void __koral_timer_context_destroy(void* raw) {
     KoralTimerContext* ctx = (KoralTimerContext*)raw;
-    pthread_cond_destroy(&ctx->cond);
-    pthread_mutex_destroy(&ctx->mutex);
+    __koral_timer_context_cancel(raw);
     free(ctx);
 }
 
 int32_t __koral_timer_sleep(void* raw, int64_t secs, int64_t nanos) {
     KoralTimerContext* ctx = (KoralTimerContext*)raw;
-    // Check if already cancelled before sleeping
     if (__atomic_load_n(&ctx->cancelled, __ATOMIC_ACQUIRE)) return 1;
-
-    // Compute absolute timeout using CLOCK_REALTIME
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += (time_t)secs;
-    ts.tv_nsec += (long)nanos;
-    // Normalize: carry over nanoseconds to seconds
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += ts.tv_nsec / 1000000000L;
-        ts.tv_nsec = ts.tv_nsec % 1000000000L;
+    uint64_t ms = (uint64_t)secs * 1000u + (uint64_t)(nanos / 1000000);
+    if (nanos % 1000000 != 0) {
+        ms += 1;  // round partial milliseconds up, never short-sleep
     }
-
-    pthread_mutex_lock(&ctx->mutex);
-    while (!__atomic_load_n(&ctx->cancelled, __ATOMIC_ACQUIRE)) {
-        int rc = pthread_cond_timedwait(&ctx->cond, &ctx->mutex, &ts);
-        if (rc == ETIMEDOUT) {
-            // Timeout expired — slept the full duration
-            pthread_mutex_unlock(&ctx->mutex);
-            // Final check: might have been cancelled just before timeout
-            if (__atomic_load_n(&ctx->cancelled, __ATOMIC_ACQUIRE)) return 1;
-            return 0;
-        }
-        // Spurious wakeup or signal: loop back and re-check cancelled flag
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    __koral_Waiter* w = __koral_waiter_new(self, 1);
+    __koral_sched_lock();
+    if (ctx->cancelled) {
+        __koral_waiter_unref(w);
+        __koral_sched_unlock();
+        return 1;
     }
-    pthread_mutex_unlock(&ctx->mutex);
-    return 1;  // cancelled
+    ctx->sleeper = w;
+    __koral_timer_push_locked(w, __koral_now_ms() + ms);
+    __koral_sched_wake_all();
+    __koral_sched_unlock();
+    __koral_waiter_wait_claimed(w);
+    uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
+    __koral_sched_lock();
+    if (ctx->sleeper == w) {
+        ctx->sleeper = NULL;
+    }
+    __koral_waiter_unref(w);
+    __koral_sched_unlock();
+    return (outcome == 1) ? 1 : 0;
 }
 
-#endif
-
 // ============================================================================
-// Sync primitives: Mutex, SharedMutex, Condvar, Atomics
+// Sync primitives: Mutex, SharedMutex, Condvar (park-based)
 // ============================================================================
-
-// --- Condvar struct for POSIX (needs internal mutex + generation for shared mutex wait) ---
-#if !defined(_WIN32) && !defined(_WIN64)
+// FFI surface and return contracts unchanged: Mutex is non-reentrant with
+// try_lock; condvar wait_timeout reports 1 = woken before the deadline
+// (possibly spurious), 0 = deadline passed; budget <= 0 never blocks and
+// never releases the lock.
 
 typedef struct {
-    pthread_cond_t cond;
-    pthread_mutex_t internal_mutex;  // for shared mutex wait
-    volatile int generation;         // for shared mutex wait
-} KoralCondvar;
+    __koral_Waiter* head;
+    __koral_Waiter* tail;
+} KoralWQueue;
 
-#else
+static void __koral_wq_push(KoralWQueue* q, __koral_Waiter* w) {
+    w->refs++;  // queue owns a ref until the node is popped
+    w->next = NULL;
+    if (q->tail != NULL) {
+        q->tail->next = w;
+    } else {
+        q->head = w;
+    }
+    q->tail = w;
+}
+
+static __koral_Waiter* __koral_wq_pop(KoralWQueue* q) {
+    __koral_Waiter* w = q->head;
+    if (w != NULL) {
+        q->head = w->next;
+        if (q->head == NULL) {
+            q->tail = NULL;
+        }
+        w->next = NULL;
+    }
+    return w;
+}
 
 typedef struct {
-    CONDITION_VARIABLE cv;
-} KoralCondvar;
+    uint32_t state;  // 0 = free, 1 = held, 2 = held + waiters
+    KoralWQueue q;
+} KoralMutexImpl;
 
-#endif
+typedef struct {
+    KoralWQueue q;
+} KoralCondvarImpl;
+
+// rwlock queue nodes carry a writer flag.
+typedef struct __koral_RwNode {
+    struct __koral_RwNode* next;
+    __koral_Waiter* w;
+    uint32_t is_writer;
+} KoralRwNode;
+
+typedef struct {
+    int32_t state;  // >= 0 = reader count, -1 = writer held
+    KoralRwNode* q_head;
+    KoralRwNode* q_tail;
+} KoralSharedMutexImpl;
 
 // ============================================================================
 // Mutex
 // ============================================================================
 
-#if defined(_WIN32) || defined(_WIN64)
-
-// SRWLOCK, not CRITICAL_SECTION: a CRITICAL_SECTION is recursive, so the same
-// thread that already holds it can TryEnter it again and the call succeeds.
-// That contradicts `Mutex.try_lock`, whose documented contract is "succeeds on
-// an unheld lock, false when the lock is occupied" -- and it contradicts the
-// POSIX side of this file, where a default `pthread_mutex_t` is non-recursive.
-// `std_handle_types_are_mutable` asserts exactly this: after `m.lock()`, an
-// alias's `try_lock()` must fail. SharedMutex already used SRWLOCK; Mutex now
-// matches it (and so do the condvar waits below).
 void* __koral_mutex_create(void) {
-    SRWLOCK* lock = (SRWLOCK*)malloc(sizeof(SRWLOCK));
-    if (!lock) return NULL;
-    InitializeSRWLock(lock);
-    return (void*)lock;
+    KoralMutexImpl* mi = (KoralMutexImpl*)malloc(sizeof(KoralMutexImpl));
+    if (!mi) return NULL;
+    mi->state = 0;
+    mi->q.head = NULL;
+    mi->q.tail = NULL;
+    return (void*)mi;
 }
 
 void __koral_mutex_destroy(void* mutex) {
     if (!mutex) return;
-    // SRWLOCK needs no destroy
     free(mutex);
 }
 
 void __koral_mutex_lock(void* mutex) {
-    AcquireSRWLockExclusive((SRWLOCK*)mutex);
+    KoralMutexImpl* mi = (KoralMutexImpl*)mutex;
+    uint32_t expected = 0;
+    if (__atomic_compare_exchange_n(&mi->state, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    __koral_Waiter* w = __koral_waiter_new(self, 0);
+    __koral_sched_lock();
+    // Re-check under the lock: the unlocker may have gone to sleep already.
+    expected = 0;
+    if (__atomic_compare_exchange_n(&mi->state, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __koral_waiter_unref(w);
+        __koral_sched_unlock();
+        return;
+    }
+    __koral_wq_push(&mi->q, w);
+    __atomic_store_n(&mi->state, 2, __ATOMIC_RELEASE);
+    __koral_sched_unlock();
+    __koral_waiter_wait_claimed(w);
+    // Hand-off: resumed as the owner -- no re-CAS.
+    __koral_sched_lock();
+    __koral_waiter_unref(w);
+    __koral_sched_unlock();
 }
 
 int32_t __koral_mutex_try_lock(void* mutex) {
-    return TryAcquireSRWLockExclusive((SRWLOCK*)mutex) ? 1 : 0;
+    KoralMutexImpl* mi = (KoralMutexImpl*)mutex;
+    uint32_t expected = 0;
+    return __atomic_compare_exchange_n(&mi->state, &expected, 1, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+               ? 1
+               : 0;
+}
+
+// Release with hand-off (scheduler lock held).
+static void __koral_mutex_release_inner(KoralMutexImpl* mi) {
+    for (;;) {
+        __koral_Waiter* w = __koral_wq_pop(&mi->q);
+        if (w == NULL) {
+            __atomic_store_n(&mi->state, 0, __ATOMIC_RELEASE);
+            return;
+        }
+        // Hand-off: the lock stays held; the woken waiter owns it on resume.
+        // Claim and read vt BEFORE dropping the queue ref (may free). Skip
+        // stale nodes (unreachable for mutex waiters today, kept uniform
+        // with condvar_signal: a hand-off must never be dropped).
+        __koral_VtCtx* vt = w->vt;
+        int32_t claimed = __koral_waiter_claim_locked(w, 1);
+        __koral_waiter_unref(w);
+        if (claimed) {
+            __koral_vt_unpark_locked(vt);
+            return;
+        }
+    }
 }
 
 void __koral_mutex_unlock(void* mutex) {
-    ReleaseSRWLockExclusive((SRWLOCK*)mutex);
+    KoralMutexImpl* mi = (KoralMutexImpl*)mutex;
+    // No lock-free fast path here: the enqueue (under the scheduler lock) and
+    // the "held + waiters" mark must be atomic w.r.t. the release, or a fast
+    // CAS(1->0) can slip between a waiter's push and its state=2 store and
+    // leave state=2 owned by nobody (freeze). Invariant: state == 0 implies
+    // an empty queue; every state change happens under the scheduler lock
+    // except the uncontended CAS(0->1) in lock().
+    __koral_sched_lock();
+    __koral_mutex_release_inner(mi);
+    __koral_sched_unlock();
 }
-
-#else
-
-void* __koral_mutex_create(void) {
-    pthread_mutex_t* m = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
-    if (!m) return NULL;
-    if (pthread_mutex_init(m, NULL) != 0) {
-        free(m);
-        return NULL;
-    }
-    return (void*)m;
-}
-
-void __koral_mutex_destroy(void* mutex) {
-    if (!mutex) return;
-    pthread_mutex_destroy((pthread_mutex_t*)mutex);
-    free(mutex);
-}
-
-void __koral_mutex_lock(void* mutex) {
-    pthread_mutex_lock((pthread_mutex_t*)mutex);
-}
-
-int32_t __koral_mutex_try_lock(void* mutex) {
-    return pthread_mutex_trylock((pthread_mutex_t*)mutex) == 0 ? 1 : 0;
-}
-
-void __koral_mutex_unlock(void* mutex) {
-    pthread_mutex_unlock((pthread_mutex_t*)mutex);
-}
-
-#endif
-
-
-// ============================================================================
-// SharedMutex
-// ============================================================================
-
-#if defined(_WIN32) || defined(_WIN64)
-
-void* __koral_shared_mutex_create(void) {
-    SRWLOCK* lock = (SRWLOCK*)malloc(sizeof(SRWLOCK));
-    if (!lock) return NULL;
-    InitializeSRWLock(lock);
-    return (void*)lock;
-}
-
-void __koral_shared_mutex_destroy(void* shared_mutex) {
-    if (!shared_mutex) return;
-    // SRWLOCK needs no destroy
-    free(shared_mutex);
-}
-
-void __koral_shared_mutex_read_lock(void* shared_mutex) {
-    AcquireSRWLockShared((SRWLOCK*)shared_mutex);
-}
-
-void __koral_shared_mutex_read_unlock(void* shared_mutex) {
-    ReleaseSRWLockShared((SRWLOCK*)shared_mutex);
-}
-
-void __koral_shared_mutex_write_lock(void* shared_mutex) {
-    AcquireSRWLockExclusive((SRWLOCK*)shared_mutex);
-}
-
-void __koral_shared_mutex_write_unlock(void* shared_mutex) {
-    ReleaseSRWLockExclusive((SRWLOCK*)shared_mutex);
-}
-
-int32_t __koral_shared_mutex_try_read_lock(void* shared_mutex) {
-    return TryAcquireSRWLockShared((SRWLOCK*)shared_mutex) ? 1 : 0;
-}
-
-int32_t __koral_shared_mutex_try_write_lock(void* shared_mutex) {
-    return TryAcquireSRWLockExclusive((SRWLOCK*)shared_mutex) ? 1 : 0;
-}
-
-#else
-
-void* __koral_shared_mutex_create(void) {
-    pthread_rwlock_t* rw = (pthread_rwlock_t*)malloc(sizeof(pthread_rwlock_t));
-    if (!rw) return NULL;
-    pthread_rwlockattr_t attr;
-    pthread_rwlockattr_init(&attr);
-#ifdef PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP
-    pthread_rwlockattr_setkind_np(&attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
-#endif
-    if (pthread_rwlock_init(rw, &attr) != 0) {
-        pthread_rwlockattr_destroy(&attr);
-        free(rw);
-        return NULL;
-    }
-    pthread_rwlockattr_destroy(&attr);
-    return (void*)rw;
-}
-
-void __koral_shared_mutex_destroy(void* shared_mutex) {
-    if (!shared_mutex) return;
-    pthread_rwlock_destroy((pthread_rwlock_t*)shared_mutex);
-    free(shared_mutex);
-}
-
-void __koral_shared_mutex_read_lock(void* shared_mutex) {
-    pthread_rwlock_rdlock((pthread_rwlock_t*)shared_mutex);
-}
-
-void __koral_shared_mutex_read_unlock(void* shared_mutex) {
-    pthread_rwlock_unlock((pthread_rwlock_t*)shared_mutex);
-}
-
-void __koral_shared_mutex_write_lock(void* shared_mutex) {
-    pthread_rwlock_wrlock((pthread_rwlock_t*)shared_mutex);
-}
-
-void __koral_shared_mutex_write_unlock(void* shared_mutex) {
-    pthread_rwlock_unlock((pthread_rwlock_t*)shared_mutex);
-}
-
-int32_t __koral_shared_mutex_try_read_lock(void* shared_mutex) {
-    return pthread_rwlock_tryrdlock((pthread_rwlock_t*)shared_mutex) == 0 ? 1 : 0;
-}
-
-int32_t __koral_shared_mutex_try_write_lock(void* shared_mutex) {
-    return pthread_rwlock_trywrlock((pthread_rwlock_t*)shared_mutex) == 0 ? 1 : 0;
-}
-
-#endif
-
 
 // ============================================================================
 // Condvar
 // ============================================================================
 
-#if defined(_WIN32) || defined(_WIN64)
-
 void* __koral_condvar_create(void) {
-    KoralCondvar* cv = (KoralCondvar*)malloc(sizeof(KoralCondvar));
+    KoralCondvarImpl* cv = (KoralCondvarImpl*)malloc(sizeof(KoralCondvarImpl));
     if (!cv) return NULL;
-    InitializeConditionVariable(&cv->cv);
+    cv->q.head = NULL;
+    cv->q.tail = NULL;
     return (void*)cv;
 }
 
 void __koral_condvar_destroy(void* raw) {
     if (!raw) return;
-    // CONDITION_VARIABLE needs no destroy
+    KoralCondvarImpl* cv = (KoralCondvarImpl*)raw;
+    // Drop the queue's refs on any stale nodes (destroying a condvar with
+    // waiters is a caller bug, but the nodes themselves must not leak).
+    __koral_sched_lock();
+    for (;;) {
+        __koral_Waiter* w = __koral_wq_pop(&cv->q);
+        if (w == NULL) {
+            break;
+        }
+        __koral_waiter_unref(w);
+    }
+    __koral_sched_unlock();
     free(raw);
 }
 
+static int32_t __koral_condvar_wait_inner(void* raw, void* mutex, int64_t budget_ms) {
+    // budget_ms < 0 = untimed. Returns 1 = woken (possibly spurious), 0 = timed
+    // out. budget_ms == 0 never blocks and never releases the lock (contract).
+    KoralCondvarImpl* cv = (KoralCondvarImpl*)raw;
+    if (budget_ms == 0) {
+        return 0;
+    }
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    int timed = (budget_ms > 0);
+    __koral_Waiter* w = __koral_waiter_new(self, timed);
+    __koral_sched_lock();
+    __koral_wq_push(&cv->q, w);
+    __koral_mutex_release_inner((KoralMutexImpl*)mutex);
+    if (timed) {
+        __koral_timer_push_locked(w, __koral_now_ms() + (uint64_t)budget_ms);
+    }
+    __koral_sched_unlock();
+    __koral_waiter_wait_claimed(w);
+    uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
+    __koral_sched_lock();
+    __koral_waiter_unref(w);
+    __koral_sched_unlock();
+    __koral_mutex_lock(mutex);
+    return (outcome == 1) ? 1 : 0;
+}
+
 void __koral_condvar_wait(void* raw, void* mutex) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    // Mutex is an SRWLOCK (see __koral_mutex_create); 0 = exclusive mode.
-    SleepConditionVariableSRW(&cv->cv, (SRWLOCK*)mutex, INFINITE, 0);
+    (void)__koral_condvar_wait_inner(raw, mutex, -1);
 }
 
 // Wait at most `budget_ms`: 1 = woken before the deadline passed (possibly
@@ -6095,162 +6593,294 @@ void __koral_condvar_wait(void* raw, void* mutex) {
 // The caller owns the total budget across retries: track its own deadline and
 // pass the remaining time on each wait.
 int32_t __koral_condvar_wait_timeout(void* raw, void* mutex, int64_t budget_ms) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
     if (budget_ms <= 0) {
         return 0;
     }
-    DWORD ms = (budget_ms > 0x7FFFFFFF) ? 0x7FFFFFFFUL : (DWORD)budget_ms;
-    BOOL ok = SleepConditionVariableSRW(&cv->cv, (SRWLOCK*)mutex, ms, 0);
-    return ok ? 1 : 0;
+    return __koral_condvar_wait_inner(raw, mutex, budget_ms);
 }
 
 void __koral_condvar_signal(void* raw) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    WakeConditionVariable(&cv->cv);
-}
-
-void __koral_condvar_broadcast(void* raw) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    WakeAllConditionVariable(&cv->cv);
-}
-
-void __koral_condvar_wait_shared_mutex(void* raw, void* shared_mutex) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    // Last parameter 0 = exclusive mode (CONDITION_VARIABLE_LOCKMODE_SHARED not set)
-    SleepConditionVariableSRW(&cv->cv, (SRWLOCK*)shared_mutex, INFINITE, 0);
-}
-
-// The shared-lock variant of __koral_condvar_wait_timeout (same contract).
-int32_t __koral_condvar_wait_shared_mutex_timeout(void* raw, void* shared_mutex, int64_t budget_ms) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    if (budget_ms <= 0) {
-        return 0;
-    }
-    DWORD ms = (budget_ms > 0x7FFFFFFF) ? 0x7FFFFFFFUL : (DWORD)budget_ms;
-    BOOL ok = SleepConditionVariableSRW(&cv->cv, (SRWLOCK*)shared_mutex, ms, 0);
-    return ok ? 1 : 0;
-}
-
-#else
-
-void* __koral_condvar_create(void) {
-    KoralCondvar* cv = (KoralCondvar*)malloc(sizeof(KoralCondvar));
-    if (!cv) return NULL;
-    if (pthread_cond_init(&cv->cond, NULL) != 0) {
-        free(cv);
-        return NULL;
-    }
-    if (pthread_mutex_init(&cv->internal_mutex, NULL) != 0) {
-        pthread_cond_destroy(&cv->cond);
-        free(cv);
-        return NULL;
-    }
-    cv->generation = 0;
-    return (void*)cv;
-}
-
-void __koral_condvar_destroy(void* raw) {
-    if (!raw) return;
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    pthread_cond_destroy(&cv->cond);
-    pthread_mutex_destroy(&cv->internal_mutex);
-    free(cv);
-}
-
-void __koral_condvar_wait(void* raw, void* mutex) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    // Standard condvar wait with external mutex (pthread_mutex_t)
-    pthread_cond_wait(&cv->cond, (pthread_mutex_t*)mutex);
-}
-
-// Wait at most `budget_ms`: 1 = woken before the deadline passed (possibly
-// spuriously -- the caller re-checks its predicate), 0 = the deadline passed.
-// A `budget_ms` <= 0 never blocks (and never releases the lock) and reports 0.
-// The caller owns the total budget across retries: track its own deadline and
-// pass the remaining time on each wait.
-int32_t __koral_condvar_wait_timeout(void* raw, void* mutex, int64_t budget_ms) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    if (budget_ms <= 0) {
-        return 0;
-    }
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += (time_t)(budget_ms / 1000);
-    ts.tv_nsec += (long)((budget_ms % 1000) * 1000000L);
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += ts.tv_nsec / 1000000000L;
-        ts.tv_nsec = ts.tv_nsec % 1000000000L;
-    }
-    int rc = pthread_cond_timedwait(&cv->cond, (pthread_mutex_t*)mutex, &ts);
-    return rc == 0 ? 1 : 0;
-}
-
-void __koral_condvar_signal(void* raw) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    pthread_mutex_lock(&cv->internal_mutex);
-    cv->generation++;
-    pthread_cond_signal(&cv->cond);
-    pthread_mutex_unlock(&cv->internal_mutex);
-}
-
-void __koral_condvar_broadcast(void* raw) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    pthread_mutex_lock(&cv->internal_mutex);
-    cv->generation++;
-    pthread_cond_broadcast(&cv->cond);
-    pthread_mutex_unlock(&cv->internal_mutex);
-}
-
-void __koral_condvar_wait_shared_mutex(void* raw, void* shared_mutex) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    // POSIX: pthread_cond_wait only works with pthread_mutex_t, not pthread_rwlock_t.
-    // Use internal mutex + generation counter to avoid lost wakeups.
-    pthread_mutex_lock(&cv->internal_mutex);
-    int my_gen = cv->generation;
-    // Release the write lock before waiting
-    pthread_rwlock_unlock((pthread_rwlock_t*)shared_mutex);
-    // Wait on internal cond+mutex until generation changes
-    while (my_gen == cv->generation) {
-        pthread_cond_wait(&cv->cond, &cv->internal_mutex);
-    }
-    pthread_mutex_unlock(&cv->internal_mutex);
-    // Re-acquire the write lock
-    pthread_rwlock_wrlock((pthread_rwlock_t*)shared_mutex);
-}
-
-// The shared-lock variant of __koral_condvar_wait_timeout (same contract).
-int32_t __koral_condvar_wait_shared_mutex_timeout(void* raw, void* shared_mutex, int64_t budget_ms) {
-    KoralCondvar* cv = (KoralCondvar*)raw;
-    if (budget_ms <= 0) {
-        return 0;
-    }
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += (time_t)(budget_ms / 1000);
-    ts.tv_nsec += (long)((budget_ms % 1000) * 1000000L);
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += ts.tv_nsec / 1000000000L;
-        ts.tv_nsec = ts.tv_nsec % 1000000000L;
-    }
-    pthread_mutex_lock(&cv->internal_mutex);
-    int my_gen = cv->generation;
-    // Release the write lock before waiting
-    pthread_rwlock_unlock((pthread_rwlock_t*)shared_mutex);
-    // Wait on internal cond+mutex until generation changes or the deadline passes
-    while (my_gen == cv->generation) {
-        if (pthread_cond_timedwait(&cv->cond, &cv->internal_mutex, &ts) == ETIMEDOUT) {
+    KoralCondvarImpl* cv = (KoralCondvarImpl*)raw;
+    __koral_sched_lock();
+    // Skip stale nodes (a timed-out waiter stays queued until popped): a
+    // signal must never be dropped on a dead node.
+    for (;;) {
+        __koral_Waiter* w = __koral_wq_pop(&cv->q);
+        if (w == NULL) {
+            break;
+        }
+        __koral_VtCtx* vt = w->vt;
+        int32_t claimed = __koral_waiter_claim_locked(w, 1);
+        __koral_waiter_unref(w);
+        if (claimed) {
+            __koral_vt_unpark_locked(vt);
             break;
         }
     }
-    int woken = (my_gen != cv->generation);
-    pthread_mutex_unlock(&cv->internal_mutex);
-    // Re-acquire the write lock
-    pthread_rwlock_wrlock((pthread_rwlock_t*)shared_mutex);
-    return woken ? 1 : 0;
+    __koral_sched_unlock();
 }
 
-#endif
+void __koral_condvar_broadcast(void* raw) {
+    KoralCondvarImpl* cv = (KoralCondvarImpl*)raw;
+    __koral_sched_lock();
+    for (;;) {
+        __koral_Waiter* w = __koral_wq_pop(&cv->q);
+        if (w == NULL) {
+            break;
+        }
+        __koral_VtCtx* vt = w->vt;
+        int32_t claimed = __koral_waiter_claim_locked(w, 1);
+        __koral_waiter_unref(w);
+        if (claimed) {
+            __koral_vt_unpark_locked(vt);
+        }
+    }
+    __koral_sched_unlock();
+}
 
+// ============================================================================
+// SharedMutex (single FIFO waiter queue: readers batch at the head, so
+// writers cannot starve; woken waiters re-check -- no hand-off)
+// ============================================================================
+
+void* __koral_shared_mutex_create(void) {
+    KoralSharedMutexImpl* rw = (KoralSharedMutexImpl*)malloc(sizeof(KoralSharedMutexImpl));
+    if (!rw) return NULL;
+    rw->state = 0;
+    rw->q_head = NULL;
+    rw->q_tail = NULL;
+    return (void*)rw;
+}
+
+void __koral_shared_mutex_destroy(void* shared_mutex) {
+    if (!shared_mutex) return;
+    free(shared_mutex);
+}
+
+static void __koral_rwq_push(KoralSharedMutexImpl* rw, __koral_Waiter* w,
+                             uint32_t is_writer) {
+    w->refs++;  // queue owns a ref until the node is popped
+    KoralRwNode* n = (KoralRwNode*)malloc(sizeof(KoralRwNode));
+    if (n == NULL) {
+        __koral_panic_print("oom", NULL);
+    }
+    n->next = NULL;
+    n->w = w;
+    n->is_writer = is_writer;
+    if (rw->q_tail != NULL) {
+        rw->q_tail->next = n;
+    } else {
+        rw->q_head = n;
+    }
+    rw->q_tail = n;
+}
+
+// Pop the head node when it matches `is_writer` (2 = pop regardless).
+static KoralRwNode* __koral_rwq_pop(KoralSharedMutexImpl* rw, uint32_t is_writer) {
+    KoralRwNode* head = rw->q_head;
+    if (head == NULL) {
+        return NULL;
+    }
+    if (is_writer != 2 && head->is_writer != is_writer) {
+        return NULL;
+    }
+    rw->q_head = head->next;
+    if (head->next == NULL) {
+        rw->q_tail = NULL;
+    }
+    head->next = NULL;
+    return head;
+}
+
+static void __koral_rwq_wake(KoralRwNode* n) {
+    __koral_VtCtx* vt = n->w->vt;
+    int32_t claimed = __koral_waiter_claim_locked(n->w, 1);
+    __koral_waiter_unref(n->w);  // queue ref
+    free(n);
+    if (claimed) {
+        __koral_vt_unpark_locked(vt);
+    }
+}
+
+// Grant protocol (scheduler lock held): a woken rwlock waiter OWNS its grant
+// on resume -- the granter sets state before waking, so there is no re-check
+// and no "woken but re-queued" deadlock. Readers batch at the queue head and
+// are granted together (state = batch count).
+static void __koral_rw_release_write_locked(KoralSharedMutexImpl* rw) {
+    rw->state = 0;
+    if (rw->q_head != NULL && rw->q_head->is_writer == 1) {
+        KoralRwNode* n = __koral_rwq_pop(rw, 1);
+        if (n != NULL) {
+            rw->state = -1;  // grant the writer
+            __koral_rwq_wake(n);
+        }
+        return;
+    }
+    // Collect the batch first: state must be granted BEFORE any wake, or a
+    // woken reader can read_unlock before the grant lands.
+    KoralRwNode* list = NULL;
+    int32_t k = 0;
+    for (;;) {
+        KoralRwNode* n = __koral_rwq_pop(rw, 0);
+        if (n == NULL) {
+            break;
+        }
+        n->next = list;
+        list = n;
+        k++;
+    }
+    rw->state = k;  // grant the reader batch
+    while (list != NULL) {
+        KoralRwNode* n = list;
+        list = n->next;
+        __koral_rwq_wake(n);
+    }
+}
+
+void __koral_shared_mutex_read_lock(void* shared_mutex) {
+    KoralSharedMutexImpl* rw = (KoralSharedMutexImpl*)shared_mutex;
+    __koral_sched_lock();
+    if (rw->state >= 0 && rw->q_head == NULL) {
+        rw->state++;
+        __koral_sched_unlock();
+        return;
+    }
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    __koral_Waiter* w = __koral_waiter_new(self, 0);
+    __koral_rwq_push(rw, w, 0);
+    __koral_sched_unlock();
+    __koral_waiter_wait_claimed(w);
+    // Woken = granted (the granter set state before waking).
+    __koral_sched_lock();
+    __koral_waiter_unref(w);
+    __koral_sched_unlock();
+}
+
+void __koral_shared_mutex_read_unlock(void* shared_mutex) {
+    KoralSharedMutexImpl* rw = (KoralSharedMutexImpl*)shared_mutex;
+    __koral_sched_lock();
+    rw->state--;
+    if (rw->state == 0 && rw->q_head != NULL) {
+        if (rw->q_head->is_writer == 1) {
+            KoralRwNode* n = __koral_rwq_pop(rw, 1);
+            if (n != NULL) {
+                rw->state = -1;
+                __koral_rwq_wake(n);
+            }
+        } else {
+            // Defensive batch grant (only reachable if a batch was split).
+            KoralRwNode* list = NULL;
+            int32_t k = 0;
+            for (;;) {
+                KoralRwNode* n = __koral_rwq_pop(rw, 0);
+                if (n == NULL) {
+                    break;
+                }
+                n->next = list;
+                list = n;
+                k++;
+            }
+            rw->state = k;
+            while (list != NULL) {
+                KoralRwNode* n = list;
+                list = n->next;
+                __koral_rwq_wake(n);
+            }
+        }
+    }
+    __koral_sched_unlock();
+}
+
+void __koral_shared_mutex_write_lock(void* shared_mutex) {
+    KoralSharedMutexImpl* rw = (KoralSharedMutexImpl*)shared_mutex;
+    __koral_sched_lock();
+    if (rw->state == 0 && rw->q_head == NULL) {
+        rw->state = -1;
+        __koral_sched_unlock();
+        return;
+    }
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    __koral_Waiter* w = __koral_waiter_new(self, 0);
+    __koral_rwq_push(rw, w, 1);
+    __koral_sched_unlock();
+    __koral_waiter_wait_claimed(w);
+    // Woken = granted.
+    __koral_sched_lock();
+    __koral_waiter_unref(w);
+    __koral_sched_unlock();
+}
+
+void __koral_shared_mutex_write_unlock(void* shared_mutex) {
+    KoralSharedMutexImpl* rw = (KoralSharedMutexImpl*)shared_mutex;
+    __koral_sched_lock();
+    __koral_rw_release_write_locked(rw);
+    __koral_sched_unlock();
+}
+
+int32_t __koral_shared_mutex_try_read_lock(void* shared_mutex) {
+    KoralSharedMutexImpl* rw = (KoralSharedMutexImpl*)shared_mutex;
+    __koral_sched_lock();
+    int32_t ok = 0;
+    if (rw->state >= 0 && rw->q_head == NULL) {
+        rw->state++;
+        ok = 1;
+    }
+    __koral_sched_unlock();
+    return ok;
+}
+
+int32_t __koral_shared_mutex_try_write_lock(void* shared_mutex) {
+    KoralSharedMutexImpl* rw = (KoralSharedMutexImpl*)shared_mutex;
+    __koral_sched_lock();
+    int32_t ok = 0;
+    if (rw->state == 0 && rw->q_head == NULL) {
+        rw->state = -1;
+        ok = 1;
+    }
+    __koral_sched_unlock();
+    return ok;
+}
+
+// Shared-lock condvar waits: the contract releases the WRITE lock before
+// waiting and re-acquires the WRITE lock afterwards (unchanged from the
+// generation-counter emulation this replaces).
+static int32_t __koral_condvar_wait_shared_inner(void* raw, void* shared_mutex,
+                                                 int64_t budget_ms) {
+    KoralCondvarImpl* cv = (KoralCondvarImpl*)raw;
+    if (budget_ms == 0) {
+        return 0;
+    }
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    int timed = (budget_ms > 0);
+    __koral_Waiter* w = __koral_waiter_new(self, timed);
+    __koral_sched_lock();
+    __koral_wq_push(&cv->q, w);
+    __koral_rw_release_write_locked((KoralSharedMutexImpl*)shared_mutex);
+    if (timed) {
+        __koral_timer_push_locked(w, __koral_now_ms() + (uint64_t)budget_ms);
+    }
+    __koral_sched_unlock();
+    __koral_waiter_wait_claimed(w);
+    uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
+    __koral_sched_lock();
+    __koral_waiter_unref(w);
+    __koral_sched_unlock();
+    __koral_shared_mutex_write_lock(shared_mutex);
+    return (outcome == 1) ? 1 : 0;
+}
+
+void __koral_condvar_wait_shared_mutex(void* raw, void* shared_mutex) {
+    (void)__koral_condvar_wait_shared_inner(raw, shared_mutex, -1);
+}
+
+// The shared-lock variant of __koral_condvar_wait_timeout (same contract).
+int32_t __koral_condvar_wait_shared_mutex_timeout(void* raw, void* shared_mutex,
+                                                  int64_t budget_ms) {
+    if (budget_ms <= 0) {
+        return 0;
+    }
+    return __koral_condvar_wait_shared_inner(raw, shared_mutex, budget_ms);
+}
 
 // ============================================================================
 // Socket module: Cross-platform socket operations (__koral_socket_*)

@@ -470,6 +470,15 @@ if "$WORK/vthread_ctx_pin$EXE" overflow > "$WORK/vthread_ctx_pin_ov.out" 2> "$WO
 fi
 grep -q 'Panic: stack overflow (thread: vt-overflow)' "$WORK/vthread_ctx_pin_ov.err" || {
   echo "vthread pin failed: overflow on a virtual-thread stack must report 'Panic: stack overflow (thread: <name>)'" >&2; exit 1; }
+
+# Park-based sync layer (P1a): many more runnable/blocked virtual threads than
+# workers must finish promptly -- if any wait still blocked its worker OS
+# thread these shapes would hang instead.
+clang -I std tests/runtime-cases/vthread_sched_pin.c std/koral_runtime.c \
+  -o "$WORK/vthread_sched_pin$EXE" -Wno-everything -O1 $LINK_LIBS
+"$WORK/vthread_sched_pin$EXE" > "$WORK/vthread_sched_pin.out"
+grep -q 'all_ok' "$WORK/vthread_sched_pin.out" || {
+  echo "vthread sched pin failed: scheduler or park-based sync (see $WORK/vthread_sched_pin.out)" >&2; exit 1; }
 echo "vthread context pins OK"
 
 # ── samples ───────────────────────────────────────────────────────────────────

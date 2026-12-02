@@ -371,7 +371,14 @@ typedef struct __koral_VtCtx {
     void (*fn)(void*);
     void* arg;
     uint32_t finished;
-    uint32_t reserved;
+    // ---- P1 scheduler fields (virtual-thread-design.md) ----
+    uint64_t id;                      // virtual-thread id (0 = worker carrier)
+    uint32_t kind;                    // 0 = worker carrier, 1 = pooled, 2 = bound
+    uint32_t park_state;              // 0 = running, 1 = parking (switch out in flight), 2 = parked (scheduler lock)
+    uint32_t permit;                  // unpark-before-park permit (scheduler lock)
+    uint32_t in_runqueue;
+    struct __koral_VtCtx* rq_next;    // run-queue link
+    void* completion;                 // thread-handle to publish finish (or NULL)
 } __koral_VtCtx;
 
 // The currently running execution context (virtual thread, or the carrier
@@ -389,6 +396,27 @@ int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
 void __koral_vt_swap_to(__koral_VtCtx* to);
 // Free a finished (or never-switched) context. Never destroys the running one.
 void __koral_vt_ctx_destroy(__koral_VtCtx* ctx);
+
+// ---- Virtual-thread scheduler (virtual-thread-design.md P1) ----------------
+// Park-based waiting: every blocking primitive bottoms out in park/unpark
+// with LockSupport-style permit semantics. A pooled context parks by swapping
+// to its carrier's worker; a bound context (OS-thread entry / foreign entry,
+// lazily bound on first touch) parks by blocking its own carrier.
+
+// Spawn a POOLED context (own policy stack) onto the scheduler. Starts the
+// worker pool on first use. Returns 0 on success.
+int32_t __koral_vt_spawn(struct __koral_VtCtx* ctx, uint64_t stack_size,
+                         void (*fn)(void*), void* arg);
+// Yield the current virtual thread (queued behind whatever else is runnable).
+// Carrier threads without a schedulable context fall back to an OS yield.
+void __koral_vt_yield_now(void);
+// Timed sleep on the scheduler timer (parks; does not block a worker).
+void __koral_vt_sleep_ms(uint64_t ms);
+// Compensation bracket for long blocking calls (foreign/OS calls that cannot
+// park): begin() grows the pool by one temporary worker so the pool keeps
+// capacity while the calling worker blocks; end() retires it.
+void __koral_vt_run_blocking_begin(void);
+void __koral_vt_run_blocking_end(void);
 
 // ARC 快路径内联。
 // Swift/LLVM 的 ARC 优化（`ARCOptimizer`、ARC contraction）能消掉冗余的
