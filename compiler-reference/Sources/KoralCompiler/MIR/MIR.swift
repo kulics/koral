@@ -390,6 +390,7 @@ indirect enum MIRIntrinsic {
   case nullPtr(resultType: Type)
   case fixedArrayLiteral(resultType: Type, elements: [MIRValue])
   case spawnThread(outHandle: MIRValue, outTid: MIRValue, closure: MIRValue, stackSize: MIRValue)
+  case spawnVThread(outHandle: MIRValue, outTid: MIRValue, closure: MIRValue, stackSize: MIRValue)
 }
 
 struct MIRSwitchCase {

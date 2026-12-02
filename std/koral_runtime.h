@@ -346,6 +346,11 @@ uint64_t __koral_wrapping_bits_from_f64(double v, unsigned width_bits, const cha
 
 int32_t __koral_spawn_thread(uint8_t** out_handle, uint64_t* out_tid,
                              struct __koral_Closure closure, uint64_t stack_size);
+// Spawn a POOLED virtual thread running the closure (the Task.spawn default).
+// Same handle/semantics as spawn_thread: join/try_wait/detach park instead of
+// blocking the caller's worker. Returns 0 on success.
+int32_t __koral_spawn_vthread(uint8_t** out_handle, uint64_t* out_tid,
+                              struct __koral_Closure closure, uint64_t stack_size);
 int32_t __koral_thread_join(uint8_t* handle);
 void __koral_thread_detach(uint8_t* handle);
 uint64_t __koral_thread_current_id(void);
@@ -355,18 +360,24 @@ uint32_t __koral_hardware_concurrency(void);
 // ---- Virtual-thread execution contexts (virtual-thread-design.md P0 core) --
 // One virtual thread = one full policy-sized stack + a saved register context;
 // parking/resuming lands at blocking points (the P0 core here is just the
-// switch). Platform backends: Windows Fiber API (the system keeps TEB stack
-// bounds and SEH in sync) and per-arch assembly on POSIX (x86_64 SysV /
-// arm64 AAPCS64, shared by Linux and macOS). The context carries its stack
-// bounds because the overflow classifier needs them: once the stack has
+// switch). Platform backends: per-arch assembly everywhere -- x86_64 SysV on
+// POSIX, x86_64 Microsoft ABI + manual TEB maintenance on Windows (Go-style;
+// the kernel's stack growth reads TEB StackBase/StackLimit/DeallocationStack),
+// arm64 AAPCS64 on POSIX (shared by Linux and macOS). The context carries its
+// stack bounds because the overflow classifier needs them: once the stack has
 // switched, the pthread query answers for the carrier thread's stack.
 typedef struct __koral_VtCtx {
-    void* sp;                        // POSIX: saved-stack-pointer slot
-    void* fiber;                     // Windows: LPVOID fiber handle
+    void* sp;                        // saved-stack-pointer slot (asm switch)
     uint8_t* stack_low;              // usable-stack low bound (guard below)
-    uint8_t* stack_high;             // one past the top
-    void* map_base;                  // POSIX: mmap base (guard included)
-    uint64_t map_size;               // POSIX: mmap total length
+    uint8_t* stack_high;             // one past the top (TEB StackBase)
+    void* map_base;                  // stack allocation base (guard pages
+                                     // included); Windows: the TEB
+                                     // DeallocationStack while running here
+    uint64_t map_size;               // stack allocation length
+    void* teb_limit;                 // Windows: live TEB StackLimit. The
+                                     // kernel slides it down as the stack
+                                     // grows, so it rides the context: saved
+                                     // on switch-out, restored on switch-in
     struct __koral_VtCtx* return_to; // where the entry function returns to
     void (*fn)(void*);
     void* arg;
@@ -379,7 +390,17 @@ typedef struct __koral_VtCtx {
     uint32_t in_runqueue;
     struct __koral_VtCtx* rq_next;    // run-queue link
     void* completion;                 // thread-handle to publish finish (or NULL)
+    // ---- P1b identity (carried by the vthread, migration-safe) ----
+    char name[64];                    // thread name for the overflow report
+    void* ginit_stack;                // global-init chain (was thread-local)
+    uint32_t ginit_depth;
+    uint32_t ginit_cap;
 } __koral_VtCtx;
+
+// Lazily bind a BOUND context to a thread that enters the runtime without one
+// (OS-thread entries, foreign entries): identity unification -- everything
+// that touches the runtime IS a virtual thread.
+__koral_VtCtx* __koral_vt_ensure_bound(void);
 
 // The currently running execution context (virtual thread, or the carrier
 // thread's own worker context). NULL until the first switch on this thread.

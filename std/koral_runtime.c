@@ -4861,26 +4861,18 @@ static uint64_t __koral_resolve_stack_size(uint64_t requested) {
 // the thread running the program's main body, and `unnamed` for a thread that
 // never set one.
 
-// The calling thread's name, one small buffer per thread: the report path
-// reads it with no allocation and no locking. Set-time rules live in
-// __koral_thread_set_name (truncation, control-byte sanitizing).
-static _Thread_local char __koral_thread_name[64];
+// The name rides the virtual thread's context (migration-safe); the overflow
+// report reads it with no allocation and no locking. __koral_thread_set_name
+// is defined after the scheduler (it binds the calling thread's context).
 
-void __koral_thread_set_name(uint8_t* name, uint64_t len) {
-    if (name == NULL) {
-        __koral_thread_name[0] = '\0';
-        return;
-    }
-    if (len > sizeof(__koral_thread_name) - 1) {
-        len = sizeof(__koral_thread_name) - 1;
-    }
-    for (uint64_t i = 0; i < len; i++) {
-        // A control byte would break the one-line report; UTF-8 continuation
-        // bytes (>= 0x80) pass through untouched.
-        uint8_t b = name[i];
-        __koral_thread_name[i] = (b < 0x20 || b == 0x7F) ? '.' : (char)b;
-    }
-    __koral_thread_name[len] = '\0';
+// Virtual-thread contexts register their own stack bounds (see the
+// virtual-thread context section further down): once the stack has switched,
+// the pthread query answers for the CARRIER thread's stack, not the running
+// one, so the overflow classifier consults the current context first.
+static _Thread_local __koral_VtCtx* g_vt_current = NULL;
+
+__koral_VtCtx* __koral_vt_current(void) {
+    return g_vt_current;
 }
 
 static void __koral_report_stack_overflow(void) {
@@ -4889,7 +4881,10 @@ static void __koral_report_stack_overflow(void) {
     static const char prefix[] = "Panic: stack overflow (thread: ";
     size_t n = sizeof(prefix) - 1;
     memcpy(buf, prefix, n);
-    const char* name = __koral_thread_name;
+    const char* name = "";
+    if (g_vt_current != NULL) {
+        name = g_vt_current->name;
+    }
     if (name[0] == '\0') {
         name = "unnamed";
     }
@@ -4907,16 +4902,6 @@ static void __koral_report_stack_overflow(void) {
 #else
     (void)!write(STDERR_FILENO, buf, n);
 #endif
-}
-
-// Virtual-thread contexts register their own stack bounds (see the
-// virtual-thread context section further down): once the stack has switched,
-// the pthread query answers for the CARRIER thread's stack, not the running
-// one, so the overflow classifier consults the current context first.
-static _Thread_local __koral_VtCtx* g_vt_current = NULL;
-
-__koral_VtCtx* __koral_vt_current(void) {
-    return g_vt_current;
 }
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -5093,18 +5078,46 @@ static void __koral_closure_invoke(struct __koral_Closure* c) {
 
 // --- Thread trampoline context ---
 
+// --- Unified thread handle (P1b) ---
+// One handle shape for both execution entities (OS threads and pooled virtual
+// threads). OS resources are reaped at spawn time (pthread_detach /
+// CloseHandle right after creation), so join/try_wait/detach are pure
+// completion-state operations -- they PARK instead of blocking a worker.
+typedef struct KoralThreadHandle {
+    uint32_t kind;        // 0 = OS thread, 1 = pooled vthread
+    uint64_t tid;         // entity id (== the carrying vthread's id)
+    uint64_t os_tid;      // raw OS tid (self-join check)
+    void* vt;             // pooled: the runtime-owned __koral_VtCtx
+    uint32_t finished;    // published at entity exit (atomic)
+    int32_t refs;         // entity + Thread value; free at zero
+    void* waiters;        // join/try_wait waiters (__koral_Waiter chain)
+} KoralThreadHandle;
+
 typedef struct {
     struct __koral_Closure closure;
-    void* done;  // POSIX completion cell (KoralThreadHandle*); NULL on Windows
+    KoralThreadHandle* handle;
+    uint64_t id;  // pre-assigned entity id, bound at entry
 } KoralThreadArgs;
+
+// Defined after the scheduler (park-based wake of joiners).
+void __koral_thread_publish_finished(KoralThreadHandle* h);
+
+// Shared entity-id counter: Thread.id() == current_thread_id() on that entity.
+static volatile uint64_t g_entity_id_next = 0;
+static uint64_t __koral_next_entity_id(void) {
+    return __atomic_fetch_add(&g_entity_id_next, 1, __ATOMIC_RELAXED) + 1;
+}
 
 #if defined(_WIN32) || defined(_WIN64)
 
 // --- Windows thread trampoline ---
 static unsigned __stdcall __koral_thread_trampoline_win(void* arg) {
     KoralThreadArgs* args = (KoralThreadArgs*)arg;
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    self->id = args->id;
     __koral_closure_invoke(&args->closure);
     __koral_closure_release(args->closure);
+    __koral_thread_publish_finished(args->handle);
     free(args);
     return 0;
 }
@@ -5113,8 +5126,14 @@ int32_t __koral_spawn_thread(uint8_t** out_handle, uint64_t* out_tid,
                             struct __koral_Closure closure, uint64_t stack_size) {
     KoralThreadArgs* args = (KoralThreadArgs*)malloc(sizeof(KoralThreadArgs));
     if (!args) return -1;
+    KoralThreadHandle* hh = (KoralThreadHandle*)calloc(1, sizeof(KoralThreadHandle));
+    if (!hh) { free(args); return -1; }
+    hh->kind = 0;
+    hh->tid = __koral_next_entity_id();
+    hh->refs = 2;
     args->closure = closure;
-    args->done = NULL;
+    args->handle = hh;
+    args->id = hh->tid;
     __koral_closure_retain(args->closure);
     __koral_stack_guard_install();
 
@@ -5138,35 +5157,17 @@ int32_t __koral_spawn_thread(uint8_t** out_handle, uint64_t* out_tid,
         free(args);
         return -1;
     }
-    *out_handle = (uint8_t*)h;
-    *out_tid = (uint64_t)GetThreadId((HANDLE)h);
+    hh->os_tid = (uint64_t)GetThreadId((HANDLE)h);
+    CloseHandle((HANDLE)h);  // reaped now: the completion state is the join surface
+    *out_handle = (uint8_t*)hh;
+    *out_tid = hh->tid;
     return 0;
 }
 
-int32_t __koral_thread_join(uint8_t* handle) {
-    // A thread waiting on itself would block forever: pthread_join reports
-    // EDEADLK, but Windows has no equivalent, so ask the question first.
-    // The handle stays open on failure so the join is retryable -- the same
-    // contract the POSIX side has (it never closes the handle either).
-    if (GetThreadId((HANDLE)handle) == GetCurrentThreadId()) {
-        return -1;
-    }
-    DWORD result = WaitForSingleObject((HANDLE)handle, INFINITE);
-    if (result != WAIT_OBJECT_0) {
-        return -1;
-    }
-    CloseHandle((HANDLE)handle);
-    return 0;
-}
 
 // Bounded wait for thread exit without joining: 1 = finished within the
 // budget (a later join collects immediately), 0 = still running. The handle
 // stays open either way (join/detach/Drop own it).
-int32_t __koral_thread_try_wait_ms(uint8_t* handle, int64_t ms) {
-    DWORD m = (ms <= 0) ? 0 : (ms > 0x7FFFFFFF ? 0x7FFFFFFFUL : (DWORD)ms);
-    DWORD result = WaitForSingleObject((HANDLE)handle, m);
-    return result == WAIT_OBJECT_0 ? 1 : 0;
-}
 
 // IPv6 zone mapping: numeric zones ARE the interface index; name resolution
 // is POSIX-only (Windows names would need iphlpapi, which the generated link
@@ -5191,13 +5192,7 @@ int32_t __koral_if_indextoname(uint32_t index, uint8_t* buf, uint64_t size) {
     return 0;
 }
 
-void __koral_thread_detach(uint8_t* handle) {
-    CloseHandle((HANDLE)handle);
-}
 
-uint64_t __koral_thread_current_id(void) {
-    return (uint64_t)GetCurrentThreadId();
-}
 
 void __koral_thread_yield(void) {
     __koral_vt_yield_now();
@@ -5216,39 +5211,16 @@ uint32_t __koral_hardware_concurrency(void) {
 // `try_wait` can ask "finished yet?" with a bounded wait -- pthread has no
 // timed join. Two refs own the cell: the thread (releases at exit) and the
 // Thread value (releases at join success / detach). Free at zero.
-typedef struct {
-    pthread_t tid;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    int finished;
-    int refs;
-} KoralThreadHandle;
-
-static void __koral_thread_handle_release(KoralThreadHandle* h) {
-    pthread_mutex_lock(&h->mu);
-    int dead = (--h->refs == 0);
-    pthread_mutex_unlock(&h->mu);
-    if (dead) {
-        pthread_mutex_destroy(&h->mu);
-        pthread_cond_destroy(&h->cv);
-        free(h);
-    }
-}
 
 // --- POSIX thread trampoline ---
 static void* __koral_thread_trampoline_posix(void* arg) {
     KoralThreadArgs* args = (KoralThreadArgs*)arg;
     __koral_install_thread_altstack();
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    self->id = args->id;
     __koral_closure_invoke(&args->closure);
     __koral_closure_release(args->closure);
-    if (args->done) {
-        KoralThreadHandle* h = (KoralThreadHandle*)args->done;
-        pthread_mutex_lock(&h->mu);
-        h->finished = 1;
-        pthread_cond_broadcast(&h->cv);
-        pthread_mutex_unlock(&h->mu);
-        __koral_thread_handle_release(h);
-    }
+    __koral_thread_publish_finished(args->handle);
     free(args);
     __koral_release_thread_altstack();
     return NULL;
@@ -5272,17 +5244,17 @@ int32_t __koral_spawn_thread(uint8_t** out_handle, uint64_t* out_tid,
                             struct __koral_Closure closure, uint64_t stack_size) {
     KoralThreadArgs* args = (KoralThreadArgs*)malloc(sizeof(KoralThreadArgs));
     if (!args) return -1;
-    args->closure = closure;
-    KoralThreadHandle* h = (KoralThreadHandle*)malloc(sizeof(KoralThreadHandle));
-    if (!h) {
+    KoralThreadHandle* hh = (KoralThreadHandle*)calloc(1, sizeof(KoralThreadHandle));
+    if (!hh) {
         free(args);
         return -1;
     }
-    h->finished = 0;
-    h->refs = 2;
-    pthread_mutex_init(&h->mu, NULL);
-    pthread_cond_init(&h->cv, NULL);
-    args->done = h;
+    hh->kind = 0;
+    hh->tid = __koral_next_entity_id();
+    hh->refs = 2;
+    args->closure = closure;
+    args->handle = hh;
+    args->id = hh->tid;
     __koral_closure_retain(args->closure);
     __koral_stack_guard_install();
 
@@ -5294,52 +5266,36 @@ int32_t __koral_spawn_thread(uint8_t** out_handle, uint64_t* out_tid,
     uint64_t resolved = __koral_round_stack_to_page(__koral_resolve_stack_size(stack_size));
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) {
-        pthread_mutex_destroy(&h->mu);
-        pthread_cond_destroy(&h->cv);
-        free(h);
+        free(hh);
         __koral_closure_release(args->closure);
         free(args);
         return -1;
     }
     if (pthread_attr_setstacksize(&attr, (size_t)resolved) != 0) {
         pthread_attr_destroy(&attr);
-        pthread_mutex_destroy(&h->mu);
-        pthread_cond_destroy(&h->cv);
-        free(h);
+        free(hh);
         __koral_closure_release(args->closure);
         free(args);
         return -1;
     }
 
-    int err = pthread_create(&h->tid, &attr, __koral_thread_trampoline_posix, args);
+    pthread_t ptid;
+    int err = pthread_create(&ptid, &attr, __koral_thread_trampoline_posix, args);
     pthread_attr_destroy(&attr);
     if (err != 0) {
-        pthread_mutex_destroy(&h->mu);
-        pthread_cond_destroy(&h->cv);
-        free(h);
+        free(hh);
         __koral_closure_release(args->closure);
         free(args);
         return -1;
     }
-    *out_handle = (uint8_t*)h;
-    *out_tid = (uint64_t)h->tid;
+    hh->os_tid = (uint64_t)ptid;
+    pthread_detach(ptid);  // reaped at exit: the completion state is the join surface
+    *out_handle = (uint8_t*)hh;
+    *out_tid = hh->tid;
     return 0;
 }
 
-int32_t __koral_thread_join(uint8_t* handle) {
-    KoralThreadHandle* h = (KoralThreadHandle*)handle;
-    if (pthread_join(h->tid, NULL) != 0) {
-        return -1;
-    }
-    __koral_thread_handle_release(h);
-    return 0;
-}
 
-void __koral_thread_detach(uint8_t* handle) {
-    KoralThreadHandle* h = (KoralThreadHandle*)handle;
-    pthread_detach(h->tid);
-    __koral_thread_handle_release(h);
-}
 
 // IPv6 zone mapping: names resolve through the interface table; a name that
 // does not resolve gives 0 and the caller reports the scope failure.
@@ -5357,35 +5313,7 @@ int32_t __koral_if_indextoname(uint32_t index, uint8_t* buf, uint64_t size) {
 // Bounded wait for thread exit without joining: 1 = finished within the
 // budget (a later join collects immediately), 0 = still running. The cell
 // stays valid either way (join/detach/Drop own the second ref).
-int32_t __koral_thread_try_wait_ms(uint8_t* handle, int64_t ms) {
-    KoralThreadHandle* h = (KoralThreadHandle*)handle;
-    pthread_mutex_lock(&h->mu);
-    if (ms <= 0) {
-        int done = h->finished;
-        pthread_mutex_unlock(&h->mu);
-        return done ? 1 : 0;
-    }
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += (time_t)(ms / 1000);
-    ts.tv_nsec += (long)((ms % 1000) * 1000000L);
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += ts.tv_nsec / 1000000000L;
-        ts.tv_nsec = ts.tv_nsec % 1000000000L;
-    }
-    while (!h->finished) {
-        if (pthread_cond_timedwait(&h->cv, &h->mu, &ts) == ETIMEDOUT) {
-            break;
-        }
-    }
-    int done = h->finished;
-    pthread_mutex_unlock(&h->mu);
-    return done ? 1 : 0;
-}
 
-uint64_t __koral_thread_current_id(void) {
-    return (uint64_t)pthread_self();
-}
 
 void __koral_thread_yield(void) {
     __koral_vt_yield_now();
@@ -5402,20 +5330,27 @@ uint32_t __koral_hardware_concurrency(void) {
 // Virtual-thread execution contexts (virtual-thread-design.md P0 core)
 // ============================================================================
 // One virtual thread = one full policy-sized stack + a saved register context;
-// the switch is the whole platform surface. Windows: Fiber API (SwitchToFiber
-// keeps TEB stack bounds and SEH in sync -- the reason it wins over raw asm).
-// POSIX: per-arch assembly (x86_64 SysV / arm64 AAPCS64, shared by Linux and
-// macOS). The register sets saved are exactly each ABI's callee-saved set, so
-// the swap reads as a plain call boundary. Known constraints, deliberate:
-//   - x86_64: MXCSR control bits are callee-saved (stmxcsr/ldmxcsr); the x87
-//     control word is not touched (no user of the runtime changes it).
+// the switch is the whole platform surface -- per-arch assembly everywhere:
+//   - POSIX (Linux + macOS): x86_64 SysV / arm64 AAPCS64.
+//   - Windows x64: the Microsoft ABI's nonvolatile set + manual TEB
+//     maintenance (Go-style). The Fiber API originally lived here; it lost a
+//     long-hold mutex race against the CRT on Windows (see virtual-thread-
+//     implementation.md), so the switch is raw asm and the three TEB stack
+//     fields (StackBase / StackLimit / DeallocationStack) ride the context:
+//     the kernel's stack growth reads them, so a hand-rolled stack grows
+//     page-by-page and bottoms out in EXCEPTION_STACK_OVERFLOW exactly like
+//     a thread stack (probed: .verify-work/tebprobe.c).
+// The register sets saved are exactly each ABI's callee-saved set, so the
+// swap reads as a plain call boundary. Known constraints, deliberate:
+//   - x86_64: MXCSR control bits are callee-saved (stmxcsr/ldmxcsr). On
+//     Windows the x87 control word and xmm6-xmm15 are nonvolatile too, so
+//     they ride the frame (fnstcw/fldcw, movups) -- the same state
+//     FIBER_FLAG_FLOAT_SWITCH used to save for us.
 //   - shadow stacks (CET -fcf-protection=full) are incompatible with the
 //     ret-based switch, exactly as they are with Go's; Koral builds don't
 //     enable them.
 //   - arm64e pointer authentication is safe here: each context restores SP to
 //     the identical slot before its epilogue authenticates LR.
-
-#if !defined(_WIN32) && !defined(_WIN64)  // POSIX back-end: per-arch asm switch
 
 void __koral_ctx_swap(void** save_sp, void* to_sp);
 
@@ -5426,6 +5361,64 @@ void __koral_ctx_swap(void** save_sp, void* to_sp);
 #endif
 
 #if defined(__x86_64__)
+#if defined(_WIN32) || defined(_WIN64)
+__asm__(
+    ".text\n"
+    ".globl " KORAL_ASM_SYM(__koral_ctx_swap) "\n"
+    KORAL_ASM_SYM(__koral_ctx_swap) ":\n"
+    // Microsoft x64 ABI. Saved frame layout (low -> high), 232 bytes under
+    // the entry rsp: xmm6-xmm15, mxcsr, x87 control word, rdi, rsi, rbx,
+    // rbp, r12-r15; the return address the call pushed sits at 232(%rsp)
+    // and is NOT part of the 232. movups: the fresh-frame base is 8 mod 16
+    // (so the ret slot lands 0 mod 16 and the entry trampoline sees a
+    // plain-call rsp), so the xmm stores cannot assume alignment.
+    "    subq $232, %rsp\n"
+    "    movups %xmm6, 0(%rsp)\n"
+    "    movups %xmm7, 16(%rsp)\n"
+    "    movups %xmm8, 32(%rsp)\n"
+    "    movups %xmm9, 48(%rsp)\n"
+    "    movups %xmm10, 64(%rsp)\n"
+    "    movups %xmm11, 80(%rsp)\n"
+    "    movups %xmm12, 96(%rsp)\n"
+    "    movups %xmm13, 112(%rsp)\n"
+    "    movups %xmm14, 128(%rsp)\n"
+    "    movups %xmm15, 144(%rsp)\n"
+    "    stmxcsr 160(%rsp)\n"
+    "    fnstcw 164(%rsp)\n"
+    "    movq %rdi, 168(%rsp)\n"
+    "    movq %rsi, 176(%rsp)\n"
+    "    movq %rbx, 184(%rsp)\n"
+    "    movq %rbp, 192(%rsp)\n"
+    "    movq %r12, 200(%rsp)\n"
+    "    movq %r13, 208(%rsp)\n"
+    "    movq %r14, 216(%rsp)\n"
+    "    movq %r15, 224(%rsp)\n"
+    "    movq %rsp, (%rcx)\n"
+    "    movq %rdx, %rsp\n"
+    "    movups 0(%rsp), %xmm6\n"
+    "    movups 16(%rsp), %xmm7\n"
+    "    movups 32(%rsp), %xmm8\n"
+    "    movups 48(%rsp), %xmm9\n"
+    "    movups 64(%rsp), %xmm10\n"
+    "    movups 80(%rsp), %xmm11\n"
+    "    movups 96(%rsp), %xmm12\n"
+    "    movups 112(%rsp), %xmm13\n"
+    "    movups 128(%rsp), %xmm14\n"
+    "    movups 144(%rsp), %xmm15\n"
+    "    ldmxcsr 160(%rsp)\n"
+    "    fldcw 164(%rsp)\n"
+    "    movq 168(%rsp), %rdi\n"
+    "    movq 176(%rsp), %rsi\n"
+    "    movq 184(%rsp), %rbx\n"
+    "    movq 192(%rsp), %rbp\n"
+    "    movq 200(%rsp), %r12\n"
+    "    movq 208(%rsp), %r13\n"
+    "    movq 216(%rsp), %r14\n"
+    "    movq 224(%rsp), %r15\n"
+    "    addq $232, %rsp\n"
+    "    retq\n"
+);
+#else
 __asm__(
     ".text\n"
     ".globl " KORAL_ASM_SYM(__koral_ctx_swap) "\n"
@@ -5457,7 +5450,11 @@ __asm__(
     ".size " KORAL_ASM_SYM(__koral_ctx_swap) ", .-" KORAL_ASM_SYM(__koral_ctx_swap) "\n"
 #endif
 );
+#endif  // x86_64 ABI flavor (Win64 / SysV)
 #elif defined(__aarch64__)
+#if defined(_WIN32) || defined(_WIN64)
+#error "virtual-thread contexts: Windows arm64 is future work (AAPCS64-Windows asm + TEB via x18)"
+#else
 __asm__(
     ".text\n"
     ".globl " KORAL_ASM_SYM(__koral_ctx_swap) "\n"
@@ -5496,20 +5493,36 @@ __asm__(
     ".size " KORAL_ASM_SYM(__koral_ctx_swap) ", .-" KORAL_ASM_SYM(__koral_ctx_swap) "\n"
 #endif
 );
+#endif  // aarch64 flavor (POSIX)
 #else
-#error "virtual-thread contexts: unsupported POSIX architecture (need x86_64 or aarch64)"
+#error "virtual-thread contexts: unsupported architecture (need x86_64 or aarch64)"
 #endif
 
+#if defined(_WIN32) || defined(_WIN64)
+// Go-style manual TEB maintenance: the kernel's stack growth reads these
+// fields to grow a stack page-by-page and raise EXCEPTION_STACK_OVERFLOW at
+// the bottom, so every switch hands the target's bounds to the TEB and parks
+// the outgoing context's live StackLimit (the kernel slides it as the stack
+// grows, so it is part of the saved context state, not a fixed bound).
+static uint64_t __koral_teb_read(uint64_t off) {
+    uint64_t v;
+    __asm__ volatile("movq %%gs:(%1), %0" : "=r"(v) : "r"(off) : "memory");
+    return v;
+}
+static void __koral_teb_write(uint64_t off, uint64_t val) {
+    __asm__ volatile("movq %0, %%gs:(%1)" :: "r"(val), "r"(off) : "memory");
+}
+#else
 #include <sys/mman.h>
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
 #endif
+#endif
 
-#endif  // POSIX back-end (asm switch + mmap)
-
-// The carrier thread's own context: a save slot (POSIX) / its converted fiber
-// (Windows). Created lazily; the worker's stack bounds stay NULL so the
-// overflow classifier falls back to the pthread query for it.
+// The carrier thread's own context: just a save slot. Created lazily; on
+// POSIX the worker's stack bounds stay NULL so the overflow classifier falls
+// back to the pthread query for it, while on Windows the bounds ARE the TEB
+// values every switch must restore (the kernel-managed thread stack).
 static _Thread_local __koral_VtCtx g_vt_worker;
 static _Thread_local uint32_t g_vt_worker_ready = 0;
 
@@ -5518,51 +5531,59 @@ static __koral_VtCtx* __koral_vt_worker_ctx(void) {
         g_vt_worker_ready = 1;
         memset(&g_vt_worker, 0, sizeof(g_vt_worker));
 #if defined(_WIN32) || defined(_WIN64)
-        // Convert once per carrier thread (fails benignly if already a fiber).
-        (void)ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
-        g_vt_worker.fiber = GetCurrentFiber();
+        // Snapshot the carrier's TEB stack fields once; every switch back to
+        // this carrier restores them (StackLimit live, see __koral_vt_swap_to).
+        ULONG_PTR lo = 0;
+        ULONG_PTR hi = 0;
+        GetCurrentThreadStackLimits(&lo, &hi);  // (DeallocationStack, StackBase)
+        g_vt_worker.map_base = (void*)lo;
+        g_vt_worker.stack_low = (uint8_t*)lo;
+        g_vt_worker.stack_high = (uint8_t*)hi;
+        g_vt_worker.teb_limit = (void*)(uintptr_t)__koral_teb_read(0x10);
 #endif
         g_vt_current = &g_vt_worker;
     }
     return &g_vt_worker;
 }
 
-#if !defined(_WIN32) && !defined(_WIN64)
+#if defined(_WIN32) || defined(_WIN64)
+// The trampoline's SEH filter: a runaway stack unwinds to the trampoline's
+// frame -- the TOP of the virtual-thread stack, all committed -- before this
+// runs, which is exactly the role the system's fiber-start stub used to play
+// (probed: .verify-work/tebprobe.c). Anything that is not a stack overflow
+// keeps searching: real faults must keep their old fate (sanitizers, crash
+// reporters, WER).
+static int __koral_vt_seh_filter(uint32_t code, EXCEPTION_POINTERS* info) {
+    (void)info;
+    if (code == EXCEPTION_STACK_OVERFLOW) {
+        __koral_report_stack_overflow();
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 // Entry trampoline for a fresh context: runs fn(arg), publishes finished, and
 // switches back to the creator's context. Never returns (a swapped-away frame
-// has nowhere to go). Windows uses the fiber start routine below instead.
+// has nowhere to go).
 static void __koral_vt_trampoline(void) {
     __koral_VtCtx* ctx = g_vt_current;  // swap_to published it before switching
+#if defined(_WIN32) || defined(_WIN64)
+    __try {
+        ctx->fn(ctx->arg);
+    } __except (__koral_vt_seh_filter(GetExceptionCode(),
+                                      GetExceptionInformation())) {
+        __koral_abort_quiet();
+    }
+#else
     ctx->fn(ctx->arg);
+#endif
     ctx->finished = 1;
     // Back to the CURRENT carrier's worker context (migration-safe: the
     // context may have resumed on a different worker than its creator).
     __koral_vt_swap_to(__koral_vt_worker_ctx());
     __koral_abort_quiet();
 }
-#endif
-
-#if defined(_WIN32) || defined(_WIN64)
-static VOID WINAPI __koral_vt_fiber_start(LPVOID param) {
-    __koral_VtCtx* ctx = (__koral_VtCtx*)param;
-    g_vt_current = ctx;
-    // SwitchToFiber keeps TEB in sync, so the fiber's stack bounds are the
-    // thread's bounds right now.
-    ULONG64 lo = 0, hi = 0;
-    GetCurrentThreadStackLimits(&lo, &hi);
-    ctx->stack_low = (uint8_t*)(uintptr_t)lo;
-    ctx->stack_high = (uint8_t*)(uintptr_t)hi;
-    __koral_stack_guard_install();
-    ctx->fn(ctx->arg);
-    ctx->finished = 1;
-    // Back to the CURRENT carrier's worker fiber (migration-safe; the fiber
-    // cross-thread switch is empirically sound -- see virtual-thread-design).
-    __koral_VtCtx* back = __koral_vt_worker_ctx();
-    g_vt_current = back;
-    SwitchToFiber(back->fiber);
-    __koral_abort_quiet();
-}
-#endif
 
 int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
                               void (*fn)(void*), void* arg) {
@@ -5572,13 +5593,54 @@ int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
     ctx->return_to = (g_vt_current != NULL) ? g_vt_current : __koral_vt_worker_ctx();
     uint64_t resolved = __koral_resolve_stack_size(stack_size);
 #if defined(_WIN32) || defined(_WIN64)
-    // Reservation semantics, same as threads: commit stays at the default,
-    // pages commit on touch.
-    ctx->fiber = CreateFiberEx(0, (SIZE_T)resolved, FIBER_FLAG_FLOAT_SWITCH,
-                               __koral_vt_fiber_start, ctx);
-    if (ctx->fiber == NULL) {
+    // A kernel-growable stack, laid out the way the system builds one (the
+    // recipe was probed off a CreateFiberEx stack -- .verify-work/tebprobe.c):
+    //
+    //   [ grows on demand ... ][ guard ][ top page ]
+    //    reserved              3 pages   1 page RW
+    //                             PAGE_GUARD
+    //
+    // The 3-page PAGE_GUARD window below the committed floor is what makes
+    // the kernel grow the stack page-by-page (a plain uncommitted page is a
+    // wild write, not stack growth) and raise EXCEPTION_STACK_OVERFLOW at
+    // the bottom. The map layout mirrors the POSIX one: guard accounted at
+    // the low end (page 0 of the mapping), usable stack above it.
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uint64_t page = (si.dwPageSize > 0) ? si.dwPageSize : 4096;
+    uint64_t usable = (resolved + page - 1) & ~(page - 1);
+    uint64_t total = usable + page;
+    uint8_t* base = (uint8_t*)VirtualAlloc(NULL, (SIZE_T)total, MEM_RESERVE,
+                                           PAGE_READWRITE);
+    if (base == NULL) {
         return 1;
     }
+    if (VirtualAlloc(base + total - 4 * page, (SIZE_T)(4 * page), MEM_COMMIT,
+                     PAGE_READWRITE) == NULL) {
+        VirtualFree(base, 0, MEM_RELEASE);
+        return 1;
+    }
+    DWORD old_prot = 0;
+    if (!VirtualProtect(base + total - 4 * page, (SIZE_T)(3 * page),
+                        PAGE_READWRITE | PAGE_GUARD, &old_prot)) {
+        VirtualFree(base, 0, MEM_RELEASE);
+        return 1;
+    }
+    ctx->map_base = base;
+    ctx->map_size = total;
+    ctx->stack_low = base + page;           // matches the POSIX map layout
+    ctx->stack_high = base + total;         // TEB StackBase
+    ctx->teb_limit = base + total - page;   // TEB StackLimit (live from here)
+    // Initial register frame at the top of the stack, laid out exactly as
+    // __koral_ctx_swap's saved frame: the ret slot lands on the trampoline,
+    // and the 8 bytes above it read as the trampoline's return address 0 --
+    // which terminates an SEH unwind walk exactly at the stack top.
+    uintptr_t* frame = (uintptr_t*)(uintptr_t)(ctx->stack_high - 248);
+    memset(frame, 0, 240);
+    *(uint32_t*)((char*)frame + 160) = 0x1F80;  // default MXCSR
+    *(uint16_t*)((char*)frame + 164) = 0x037F;  // default x87 control word
+    frame[29] = (uintptr_t)&__koral_vt_trampoline;  // ret slot (offset 232)
+    ctx->sp = frame;
 #else
     long page_l = sysconf(_SC_PAGESIZE);
     uint64_t page = (page_l > 0) ? (uint64_t)page_l : 4096;
@@ -5630,11 +5692,17 @@ void __koral_vt_swap_to(__koral_VtCtx* to) {
     }
     g_vt_current = to;
 #if defined(_WIN32) || defined(_WIN64)
-    (void)from;
-    SwitchToFiber(to->fiber);
-#else
-    __koral_ctx_swap(&from->sp, to->sp);
+    // Go-style TEB maintenance: park the outgoing context's live stack limit
+    // (the kernel slides it during growth), then hand the target's three
+    // stack fields to the TEB -- the kernel's stack growth reads them on the
+    // next touch. The window between these writes and the asm switch runs no
+    // code that can probe the stack.
+    from->teb_limit = (void*)(uintptr_t)__koral_teb_read(0x10);
+    __koral_teb_write(0x08, (uint64_t)(uintptr_t)to->stack_high);
+    __koral_teb_write(0x10, (uint64_t)(uintptr_t)to->teb_limit);
+    __koral_teb_write(0x1478, (uint64_t)(uintptr_t)to->map_base);
 #endif
+    __koral_ctx_swap(&from->sp, to->sp);
     // Resumed: whoever switched back already published us as current.
 }
 
@@ -5643,8 +5711,8 @@ void __koral_vt_ctx_destroy(__koral_VtCtx* ctx) {
         return;  // never destroy the running one
     }
 #if defined(_WIN32) || defined(_WIN64)
-    if (ctx->fiber != NULL) {
-        DeleteFiber(ctx->fiber);
+    if (ctx->map_base != NULL) {
+        VirtualFree(ctx->map_base, 0, MEM_RELEASE);
     }
 #else
     if (ctx->map_base != NULL) {
@@ -5878,7 +5946,6 @@ static uint32_t g_worker_threads;
 static uint32_t g_temp_workers;     // compensation workers (run_blocking)
 static uint32_t g_blocked_calls;    // run_blocking depth
 static uint32_t g_sched_state;      // 0 = never started, 1 = running, 2 = shutdown
-static uint64_t g_vt_id_next;
 
 // --- waiter + timer heap ------------------------------------------------------
 
@@ -6068,6 +6135,10 @@ static void __koral_waiter_wait_claimed(__koral_Waiter* w) {
             return;
         }
         if (self->kind != KORAL_VT_POOLED || g_sched_state != 1) {
+            // Bound carrier: the carrier blocks its OS thread either way, so
+            // wait with a bounded re-check -- a lost wake degrades to a short
+            // delay instead of a hang (the permit/claim protocol is advisory
+            // here; the re-check is the truth).
             __koral_sched_lock();
             if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
                 __koral_sched_unlock();
@@ -6078,7 +6149,7 @@ static void __koral_waiter_wait_claimed(__koral_Waiter* w) {
                 __koral_sched_unlock();
                 continue;
             }
-            __koral_sched_wait();
+            __koral_sched_timedwait(100);
             __koral_sched_unlock();
             continue;
         }
@@ -6110,7 +6181,7 @@ __koral_VtCtx* __koral_vt_ensure_bound(void) {
     tls_bound.kind = KORAL_VT_BOUND;
     __koral_sched_ensure_lock();
     __koral_sched_lock();
-    tls_bound.id = ++g_vt_id_next;
+    tls_bound.id = __koral_next_entity_id();
     __koral_sched_unlock();
     g_vt_current = &tls_bound;
     return &tls_bound;
@@ -6178,6 +6249,12 @@ static void __koral_worker_loop(void) {
         }
         __koral_vt_swap_to(vt);       // returns when vt parks or finishes
         __koral_vt_finalize_out(vt);  // enqueue-if-permit / mark parked
+        if (vt->finished && vt->completion != NULL) {
+            // Runtime-owned context: wake joiners and free the stack (safe --
+            // the swap-out completed above). The OS-thread trampolines
+            // publish directly at exit instead.
+            __koral_thread_publish_finished((KoralThreadHandle*)vt->completion);
+        }
     }
 }
 
@@ -6238,7 +6315,7 @@ int32_t __koral_vt_spawn(__koral_VtCtx* ctx, uint64_t stack_size,
     ctx->kind = KORAL_VT_POOLED;
     __koral_sched_ensure();
     __koral_sched_lock();
-    ctx->id = ++g_vt_id_next;
+    ctx->id = __koral_next_entity_id();
     __koral_rq_push_locked(ctx);
     __koral_sched_wake_all();
     __koral_sched_unlock();
@@ -6880,6 +6957,221 @@ int32_t __koral_condvar_wait_shared_mutex_timeout(void* raw, void* shared_mutex,
         return 0;
     }
     return __koral_condvar_wait_shared_inner(raw, shared_mutex, budget_ms);
+}
+
+// ============================================================================
+// Thread handles (unified) + identity (virtual-thread-design.md P1b)
+// ============================================================================
+// One handle shape for OS threads and pooled virtual threads. OS resources
+// are reaped at spawn time, so join/try_wait/detach are pure completion-state
+// operations that PARK (they never block a worker). Identity (id + name)
+// rides the virtual thread's context (migration-safe); every thread that
+// touches the runtime is lazily bound to one.
+
+static int32_t __koral_handle_is_self(KoralThreadHandle* h) {
+    if (h->kind == 1) {
+        return h->vt != NULL && h->vt == (void*)g_vt_current;
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    return h->os_tid == (uint64_t)GetCurrentThreadId();
+#else
+    return h->os_tid == (uint64_t)pthread_self();
+#endif
+}
+
+// Last-ref reaper: drains stale waiter nodes, then frees.
+static void __koral_handle_release(KoralThreadHandle* h) {
+    if (__atomic_fetch_add(&h->refs, -1, __ATOMIC_ACQ_REL) != 1) {
+        return;
+    }
+    __koral_sched_lock();
+    __koral_Waiter* w = (__koral_Waiter*)h->waiters;
+    h->waiters = NULL;
+    __koral_sched_unlock();
+    while (w != NULL) {
+        __koral_Waiter* next = w->next;
+        __koral_sched_lock();
+        __koral_waiter_unref(w);
+        __koral_sched_unlock();
+        w = next;
+    }
+    free(h);
+}
+
+// Publish exit: claim+unpark every waiter, free the pooled context (its stack
+// is dead -- callers publish only after the final swap-out), drop the entity
+// ref.
+void __koral_thread_publish_finished(KoralThreadHandle* h) {
+    if (h == NULL) {
+        return;
+    }
+    __koral_sched_lock();
+    __atomic_store_n(&h->finished, 1, __ATOMIC_RELEASE);
+    for (;;) {
+        __koral_Waiter* w = (__koral_Waiter*)h->waiters;
+        if (w == NULL) {
+            break;
+        }
+        h->waiters = w->next;
+        __koral_VtCtx* vt = w->vt;
+        int32_t claimed = __koral_waiter_claim_locked(w, 1);
+        __koral_waiter_unref(w);
+        if (claimed) {
+            __koral_vt_unpark_locked(vt);
+        }
+    }
+    __koral_sched_unlock();
+    if (h->kind == 1 && h->vt != NULL) {
+        __koral_vt_ctx_destroy((__koral_VtCtx*)h->vt);
+        free(h->vt);
+        h->vt = NULL;
+    }
+    __koral_handle_release(h);
+}
+
+// Gap-free wait for exit: register on the handle's waiter list and share one
+// lock hold with the finished check -- the publish side drains under the same
+// lock, so a wake is never lost (and a stale node dies at handle release).
+static void __koral_handle_wait(KoralThreadHandle* h) {
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    __koral_Waiter* w = __koral_waiter_new(self, 0);
+    __koral_sched_lock();
+    w->refs++;  // queue ref (dropped at drain or handle release)
+    w->next = (__koral_Waiter*)h->waiters;
+    h->waiters = w;
+    int32_t done = __atomic_load_n(&h->finished, __ATOMIC_ACQUIRE);
+    __koral_sched_unlock();
+    if (!done) {
+        __koral_waiter_wait_claimed(w);
+    }
+    __koral_sched_lock();
+    __koral_waiter_unref(w);  // owner ref
+    __koral_sched_unlock();
+}
+
+int32_t __koral_thread_join(uint8_t* handle) {
+    KoralThreadHandle* h = (KoralThreadHandle*)handle;
+    if (__koral_handle_is_self(h)) {
+        // Self-join blocks forever: fail but leave the handle open (the std
+        // side releases its claim and the call stays retryable).
+        return -1;
+    }
+    __koral_handle_wait(h);
+    __koral_handle_release(h);
+    return 0;
+}
+
+// Bounded wait for exit without joining: 1 = finished within the budget (a
+// later join collects immediately), 0 = still running. False for self (an
+// entity's own exit is unobservable). The handle stays valid either way.
+int32_t __koral_thread_try_wait_ms(uint8_t* handle, int64_t ms) {
+    KoralThreadHandle* h = (KoralThreadHandle*)handle;
+    if (__koral_handle_is_self(h)) {
+        return 0;
+    }
+    if (__atomic_load_n(&h->finished, __ATOMIC_ACQUIRE)) {
+        return 1;
+    }
+    if (ms <= 0) {
+        return 0;
+    }
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    __koral_Waiter* w = __koral_waiter_new(self, 1);  // timed: heap owns a ref
+    __koral_sched_lock();
+    w->refs++;  // queue ref
+    w->next = (__koral_Waiter*)h->waiters;
+    h->waiters = w;
+    __koral_timer_push_locked(w, __koral_now_ms() + (uint64_t)ms);
+    int32_t done = __atomic_load_n(&h->finished, __ATOMIC_ACQUIRE);
+    __koral_sched_unlock();
+    if (!done) {
+        __koral_waiter_wait_claimed(w);
+    }
+    uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
+    __koral_sched_lock();
+    __koral_waiter_unref(w);
+    __koral_sched_unlock();
+    return (done || outcome == 1) ? 1 : 0;
+}
+
+void __koral_thread_detach(uint8_t* handle) {
+    __koral_handle_release((KoralThreadHandle*)handle);
+}
+
+// Identity: the id of the running virtual thread (every thread is one).
+uint64_t __koral_thread_current_id(void) {
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    if (self->id == 0) {
+        self->id = __koral_next_entity_id();
+    }
+    return self->id;
+}
+
+void __koral_thread_set_name(uint8_t* name, uint64_t len) {
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    if (name == NULL) {
+        self->name[0] = '\0';
+        return;
+    }
+    if (len > sizeof(self->name) - 1) {
+        len = sizeof(self->name) - 1;
+    }
+    for (uint64_t i = 0; i < len; i++) {
+        // A control byte would break the one-line report; UTF-8 continuation
+        // bytes (>= 0x80) pass through untouched.
+        uint8_t b = name[i];
+        self->name[i] = (b < 0x20 || b == 0x7F) ? '.' : (char)b;
+    }
+    self->name[len] = '\0';
+}
+
+// --- Pooled virtual thread spawn (the Task.spawn default) ---------------------
+
+static void __koral_vt_closure_entry(void* arg) {
+    KoralThreadArgs* args = (KoralThreadArgs*)arg;
+    g_vt_current->id = args->id;  // Thread.id() == current_thread_id() here
+    g_vt_current->completion = args->handle;  // worker loop publishes at finish
+    __koral_closure_invoke(&args->closure);
+    __koral_closure_release(args->closure);
+    free(args);
+    // Completion is published by the worker loop after the final swap-out.
+}
+
+int32_t __koral_spawn_vthread(uint8_t** out_handle, uint64_t* out_tid,
+                              struct __koral_Closure closure, uint64_t stack_size) {
+    KoralThreadArgs* args = (KoralThreadArgs*)malloc(sizeof(KoralThreadArgs));
+    if (!args) return -1;
+    KoralThreadHandle* h = (KoralThreadHandle*)calloc(1, sizeof(KoralThreadHandle));
+    if (!h) {
+        free(args);
+        return -1;
+    }
+    h->kind = 1;
+    h->tid = __koral_next_entity_id();
+    h->refs = 2;
+    args->closure = closure;
+    args->handle = h;
+    args->id = h->tid;
+    __koral_closure_retain(args->closure);
+    __koral_stack_guard_install();
+    __koral_VtCtx* ctx = (__koral_VtCtx*)malloc(sizeof(__koral_VtCtx));
+    if (ctx == NULL) {
+        __koral_closure_release(args->closure);
+        free(args);
+        free(h);
+        return -1;
+    }
+    h->vt = ctx;
+    if (__koral_vt_spawn(ctx, stack_size, __koral_vt_closure_entry, args) != 0) {
+        __koral_closure_release(args->closure);
+        free(args);
+        free(h);
+        free(ctx);
+        return -1;
+    }
+    *out_handle = (uint8_t*)h;
+    *out_tid = h->tid;
+    return 0;
 }
 
 // ============================================================================
@@ -7958,15 +8250,15 @@ uintptr_t __koral_hash_seed(void) {
     return expected;
 }
 
-// 初始化链是**线程局部**的：初始化环是本线程的再入性质，跟别的线程无关。
-// 旧实现把它挂在进程锁后面共享，锁去掉后必须随线程走。
-static _Thread_local const char** __koral_global_init_stack = NULL;
-static _Thread_local size_t __koral_global_init_depth = 0;
-static _Thread_local size_t __koral_global_init_capacity = 0;
+// 初始化链随虚拟线程走（迁移安全）：初始化环是本执行体的再入性质。
+// P1b：从线程局部迁入 __koral_VtCtx 的 ginit 槽。
 
 // 没抢到初始化权：本线程的初始化链里已有这个名字 => 环，报路径；
 // 否则是别的线程在跑，自旋让步等它发布（state == 2，release）。
 void __koral_global_init_wait_or_cycle(uint8_t* state, const char* name) {
+    __koral_VtCtx* gself = __koral_vt_ensure_bound();
+    const char** __koral_global_init_stack = (const char**)gself->ginit_stack;
+    size_t __koral_global_init_depth = gself->ginit_depth;
     for (size_t i = 0; i < __koral_global_init_depth; i++) {
         if (strcmp(__koral_global_init_stack[i], name) == 0) {
             __koral_global_init_cycle(name);
@@ -7978,27 +8270,32 @@ void __koral_global_init_wait_or_cycle(uint8_t* state, const char* name) {
 }
 
 void __koral_global_init_push(const char* name) {
-    if (__koral_global_init_depth == __koral_global_init_capacity) {
-        size_t new_cap = __koral_global_init_capacity == 0 ? 16 : __koral_global_init_capacity * 2;
+    __koral_VtCtx* gself = __koral_vt_ensure_bound();
+    if (gself->ginit_depth == gself->ginit_cap) {
+        uint32_t new_cap = gself->ginit_cap == 0 ? 16 : gself->ginit_cap * 2;
         const char** grown =
-            (const char**)realloc((void*)__koral_global_init_stack, new_cap * sizeof(const char*));
+            (const char**)realloc((void*)gself->ginit_stack, new_cap * sizeof(const char*));
         if (grown == NULL) {
             __koral_panic_print("out of memory while tracking global initialization", NULL);
         }
-        __koral_global_init_stack = grown;
-        __koral_global_init_capacity = new_cap;
+        gself->ginit_stack = grown;
+        gself->ginit_cap = new_cap;
     }
-    __koral_global_init_stack[__koral_global_init_depth] = name;
-    __koral_global_init_depth += 1;
+    ((const char**)gself->ginit_stack)[gself->ginit_depth] = name;
+    gself->ginit_depth += 1;
 }
 
 void __koral_global_init_pop(void) {
-    if (__koral_global_init_depth > 0) {
-        __koral_global_init_depth -= 1;
+    __koral_VtCtx* gself = __koral_vt_ensure_bound();
+    if (gself->ginit_depth > 0) {
+        gself->ginit_depth -= 1;
     }
 }
 
 void __koral_global_init_cycle(const char* name) {
+    __koral_VtCtx* gself = __koral_vt_ensure_bound();
+    const char** __koral_global_init_stack = (const char**)gself->ginit_stack;
+    size_t __koral_global_init_depth = gself->ginit_depth;
     size_t start = 0;
     for (size_t i = 0; i < __koral_global_init_depth; i++) {
         if (strcmp(__koral_global_init_stack[i], name) == 0) {

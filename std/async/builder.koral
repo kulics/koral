@@ -18,12 +18,13 @@ public type unsafe sendable mutable Task(
     private func: sendable () -> Void,
     private mutable name: Option[String],
     private mutable stack_size: Option[Int],
+    private mutable os_thread: Bool,
 );
 
 /// Build a task from a closure, configure its thread name and stack size, and spawn it.
 given Task {
     /// Create a Task builder, binding the closure to execute.
-    public new(f: sendable () -> Void): Task = Task(f, Option[String].None(), Option[Int].None());
+    public new(f: sendable () -> Void): Task = Task(f, Option[String].None(), Option[Int].None(), false);
 
     /// Set the thread name (chainable). The name is what the stack-overflow
     /// report names -- `Panic: stack overflow (thread: NAME)` -- so a name is
@@ -49,6 +50,15 @@ given Task {
             panic("Task.set_stack_size: negative size");
         };
         self.stack_size = Option[Int].Some(size);
+        return self;
+    };
+
+    /// Run this task on a dedicated OS thread carrying exactly one virtual
+    /// thread, instead of the shared virtual-thread pool (chainable). Use it
+    /// for thread-affine C interop (C thread-locals, affinity-bound libraries)
+    /// -- see virtual-thread-design.md.
+    public set_os_thread(self, enabled: Bool): Task = {
+        self.os_thread = enabled;
         return self;
     };
 
@@ -83,12 +93,11 @@ given Task {
             .None() then 0,
         };
 
-        let result = spawn_thread(
-            &mutable handle,
-            &mutable tid,
-            wrapped,
-            stack_size_value,
-        );
+        let result = if self.os_thread then {
+            spawn_thread(&mutable handle, &mutable tid, wrapped, stack_size_value)
+        } else {
+            spawn_vthread(&mutable handle, &mutable tid, wrapped, stack_size_value)
+        };
 
         if result != 0 then {
             panic("Task.spawn: failed to create thread");

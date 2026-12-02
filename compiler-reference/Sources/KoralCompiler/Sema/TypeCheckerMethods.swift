@@ -2177,7 +2177,7 @@ extension TypeChecker {
   // same-named declaration, which the dispatch must not hijack. Mirrored in
   // koralc's `nonpublic_intrinsic_names_contain`.
   private static let nonpublicIntrinsicNames: Set<String> = [
-    "alloc_bytes", "spawn_thread", "alloc_block", "empty_block",
+    "alloc_bytes", "spawn_thread", "spawn_vthread", "alloc_block", "empty_block",
   ]
 
   func checkIntrinsicCall(name: String, arguments: [ExpressionNode]) throws
@@ -2270,7 +2270,7 @@ extension TypeChecker {
       try requireDerefablePointee(elementType, operation: "take_memory", spelledType: "*mutable")
       return .intrinsicCall(.takeMemory(ptr: ptr))
 
-    case "spawn_thread":
+    case "spawn_thread", "spawn_vthread":
       guard arguments.count == 4 else {
         throw SemanticError.invalidArgumentCount(function: name, expected: 4, got: arguments.count)
       }
@@ -2280,17 +2280,20 @@ extension TypeChecker {
       let stackSize = try inferTypedExpression(arguments[3])
       // Validate types
       guard case .mutablePointer(.pointer(.uint8)) = outHandle.type else {
-        throw SemanticError(.generic("spawn_thread: first argument must be *mutable *UInt8"), span: arguments[0].span)
+        throw SemanticError(.generic("\(name): first argument must be *mutable *UInt8"), span: arguments[0].span)
       }
       guard case .mutablePointer(.uint64) = outTid.type else {
-        throw SemanticError(.generic("spawn_thread: second argument must be *mutable UInt64"), span: arguments[1].span)
+        throw SemanticError(.generic("\(name): second argument must be *mutable UInt64"), span: arguments[1].span)
       }
       guard case .function(let params, let ret, _) = closure.type,
             params.isEmpty, ret == .void else {
-        throw SemanticError(.generic("spawn_thread: third argument must be () -> Void"))
+        throw SemanticError(.generic("\(name): third argument must be () -> Void"))
       }
       guard stackSize.type == .uint64 else {
-        throw SemanticError(.generic("spawn_thread: fourth argument must be UInt64"))
+        throw SemanticError(.generic("\(name): fourth argument must be UInt64"))
+      }
+      if name == "spawn_vthread" {
+        return .intrinsicCall(.spawnVThread(outHandle: outHandle, outTid: outTid, closure: closure, stackSize: stackSize))
       }
       return .intrinsicCall(.spawnThread(outHandle: outHandle, outTid: outTid, closure: closure, stackSize: stackSize))
 

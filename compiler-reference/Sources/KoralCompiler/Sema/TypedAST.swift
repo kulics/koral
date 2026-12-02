@@ -381,6 +381,7 @@ public indirect enum TypedIntrinsic {
 
   // Thread Operations
   case spawnThread(outHandle: TypedExpressionNode, outTid: TypedExpressionNode, closure: TypedExpressionNode, stackSize: TypedExpressionNode)
+  case spawnVThread(outHandle: TypedExpressionNode, outTid: TypedExpressionNode, closure: TypedExpressionNode, stackSize: TypedExpressionNode)
 
 
 
@@ -402,7 +403,7 @@ public indirect enum TypedIntrinsic {
       fatalError("takeMemory on non-pointer")
     case .nullPtr(let resultType): return resultType
     case .fixedArrayLiteral(let resultType, _): return resultType
-    case .spawnThread: return .int32
+    case .spawnThread, .spawnVThread: return .int32
 
 
     }

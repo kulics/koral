@@ -1888,6 +1888,13 @@ extension Monomorphizer {
                 closure: resolveTypesInExpression(closure),
                 stackSize: resolveTypesInExpression(stackSize)
             )
+        case .spawnVThread(let outHandle, let outTid, let closure, let stackSize):
+            return .spawnVThread(
+                outHandle: resolveTypesInExpression(outHandle),
+                outTid: resolveTypesInExpression(outTid),
+                closure: resolveTypesInExpression(closure),
+                stackSize: resolveTypesInExpression(stackSize)
+            )
             
         }
     }

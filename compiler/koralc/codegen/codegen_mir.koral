@@ -392,7 +392,7 @@ private let mir_walk_intrinsic_uses(
                 );
             };
         },
-        .SpawnThread(out_handle, out_tid, closure, stack_size) then {
+        .SpawnThread(out_handle, out_tid, closure, stack_size) or .SpawnVThread(out_handle, out_tid, closure, stack_size) then {
             mir_walk_value_uses(
                 shared_use_scope_by_local,
                 first_use_block_by_local,
@@ -4036,6 +4036,12 @@ given MIRFunctionCodeEmitter {
                     MIRValueEmission(expression, Option[MIRValueCleanup].None())
                 }
             },
+            .SpawnVThread(out_handle, out_tid, closure, stack_size) then self.emit_spawn_vthread(
+                out_handle,
+                out_tid,
+                closure,
+                stack_size,
+            ),
             .SpawnThread(out_handle, out_tid, closure, stack_size) then self.emit_spawn_thread(
                 out_handle,
                 out_tid,
@@ -4572,7 +4578,7 @@ given MIRFunctionCodeEmitter {
             .TraitObjectMatches(_, _, _, _, _) then Type.BoolType(),
             .TraitObjectDowncast(_, result_type) or .TakeMemory(_, result_type) or .NullPtr(result_type) then result_type,
             .FixedArrayLiteral(result_type, _) then result_type,
-            .SpawnThread(_, _, _, _) then Type.Int32Type(),
+            .SpawnThread(_, _, _, _) or .SpawnVThread(_, _, _, _) then Type.Int32Type(),
             _ then Type.VoidType(),
         };
     };
@@ -5156,6 +5162,28 @@ given MIRFunctionCodeEmitter {
         let result = self.codegen.next_temp_with_init(
             "int32_t",
             "__koral_spawn_thread(\(h.expression), \(t.expression), \(c.expression), \(s.expression))",
+        );
+        self.emit_cleanup(h.cleanup);
+        self.emit_cleanup(t.cleanup);
+        self.emit_cleanup(c.cleanup);
+        self.emit_cleanup(s.cleanup);
+        return MIRValueEmission(result, Option[MIRValueCleanup].None());
+    };
+
+    emit_spawn_vthread(
+        self,
+        out_handle: MIRValue,
+        out_tid: MIRValue,
+        closure: MIRValue,
+        stack_size: MIRValue,
+    ): MIRValueEmission = {
+        let h = self.emit_value_source(out_handle);
+        let t = self.emit_value_source(out_tid);
+        let c = self.emit_value_source(closure);
+        let s = self.emit_value_source(stack_size);
+        let result = self.codegen.next_temp_with_init(
+            "int32_t",
+            "__koral_spawn_vthread(\(h.expression), \(t.expression), \(c.expression), \(s.expression))",
         );
         self.emit_cleanup(h.cleanup);
         self.emit_cleanup(t.cleanup);

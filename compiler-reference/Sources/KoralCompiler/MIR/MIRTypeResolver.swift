@@ -173,7 +173,7 @@ struct MIRTypeResolver {
       return resultType
     case .fixedArrayLiteral(let resultType, _):
       return resultType
-    case .spawnThread:
+    case .spawnThread, .spawnVThread:
       return .int32
     case .deallocMemory,
          .copyMemory,

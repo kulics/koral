@@ -238,7 +238,7 @@ private final class MIRStatsCounter {
       for element in elements {
         count(element)
       }
-    case .spawnThread(let outHandle, let outTid, let closure, let stackSize):
+    case .spawnThread(let outHandle, let outTid, let closure, let stackSize), .spawnVThread(let outHandle, let outTid, let closure, let stackSize):
       count(outHandle)
       count(outTid)
       count(closure)

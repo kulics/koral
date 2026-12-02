@@ -234,7 +234,7 @@ final class MIRFunctionCodeEmitter {
         for element in elements {
           walkValue(element)
         }
-      case .spawnThread(let outHandle, let outTid, let closure, let stackSize):
+      case .spawnThread(let outHandle, let outTid, let closure, let stackSize), .spawnVThread(let outHandle, let outTid, let closure, let stackSize):
         walkValue(outHandle)
         walkValue(outTid)
         walkValue(closure)
@@ -2627,6 +2627,17 @@ final class MIRFunctionCodeEmitter {
       let expression = codeGen.nextTempWithInit(
         cType: "int32_t",
         initExpr: "__koral_spawn_thread(\(outHandleEmission.expression), \(outTidEmission.expression), \(closureEmission.expression), \(stackSizeEmission.expression))"
+      )
+      emitCleanups(outHandleEmission.cleanups + outTidEmission.cleanups + closureEmission.cleanups + stackSizeEmission.cleanups)
+      return MIRValueEmission(expression: expression, cleanups: [])
+    case .spawnVThread(let outHandle, let outTid, let closure, let stackSize):
+      let outHandleEmission = emitValue(outHandle, sourceMode: true)
+      let outTidEmission = emitValue(outTid, sourceMode: true)
+      let closureEmission = emitValue(closure, sourceMode: true)
+      let stackSizeEmission = emitValue(stackSize, sourceMode: true)
+      let expression = codeGen.nextTempWithInit(
+        cType: "int32_t",
+        initExpr: "__koral_spawn_vthread(\(outHandleEmission.expression), \(outTidEmission.expression), \(closureEmission.expression), \(stackSizeEmission.expression))"
       )
       emitCleanups(outHandleEmission.cleanups + outTidEmission.cleanups + closureEmission.cleanups + stackSizeEmission.cleanups)
       return MIRValueEmission(expression: expression, cleanups: [])

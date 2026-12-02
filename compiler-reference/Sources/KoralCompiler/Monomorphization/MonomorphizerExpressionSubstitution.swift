@@ -1088,6 +1088,13 @@ extension Monomorphizer {
                 closure: substituteTypesInExpression(closure, substitution: substitution),
                 stackSize: substituteTypesInExpression(stackSize, substitution: substitution)
             )
+        case .spawnVThread(let outHandle, let outTid, let closure, let stackSize):
+            return .spawnVThread(
+                outHandle: substituteTypesInExpression(outHandle, substitution: substitution),
+                outTid: substituteTypesInExpression(outTid, substitution: substitution),
+                closure: substituteTypesInExpression(closure, substitution: substitution),
+                stackSize: substituteTypesInExpression(stackSize, substitution: substitution)
+            )
             
         }
     }

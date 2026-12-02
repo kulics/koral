@@ -4495,6 +4495,13 @@ private final class MIRFunctionBuilder {
         closure: lowerValue(closure),
         stackSize: lowerValue(stackSize)
       )
+    case .spawnVThread(let outHandle, let outTid, let closure, let stackSize):
+      return .spawnVThread(
+        outHandle: lowerValue(outHandle),
+        outTid: lowerValue(outTid),
+        closure: lowerValue(closure),
+        stackSize: lowerValue(stackSize)
+      )
     }
   }
 

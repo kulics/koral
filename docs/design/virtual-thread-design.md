@@ -1,6 +1,6 @@
 # 虚拟线程：栈足式执行体 · 统一执行身份 · 阻塞点调度
 
-> **Status**：Accepted · 2026-12-02 · 未实施（分期见「实施」）——大分叉 Q1/Q5/Q7/Q10/Q17 已逐条裁定，二阶项按各条建议收口（见「实施前待澄清问题」）
+> **Status**：Accepted · 2026-12-02 · P0/P1a/P1b 已落地（开发侧 Windows + WSL 实测；mac 待提交后用户验证，Q17）——大分叉 Q1/Q5/Q7/Q10/Q17 已逐条裁定，二阶项按各条建议收口（见「实施前待澄清问题」）；Q10 的 Fiber 退路已触发并执行（见该条）
 > **范围**：虚拟线程执行模型（栈足式栈、调度、阻塞点挂起）、执行身份统一（main / 任务 / OS 线程 / foreign 入口）、CFFI 契约、与并发安全与同步五级分层的接口；**平台面：Windows / Linux / macOS 三平台同为一等目标**（用户裁定 2026-12-02，见「平台矩阵」）
 > **体裁**：设计文档 —— 记决定与取舍，不记执行过程。
 > **用法**（用户向）：落地时补 [`../guide/document.md`](../guide/document.md) 与 [`../guide/document-zh.md`](../guide/document-zh.md)；std 具体 API → [`../api/std/`](../api/std/)。
@@ -61,18 +61,17 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 
 | 关注点 | Windows | Linux | macOS |
 |---|---|---|---|
-| 上下文切换（P0） | Fiber API（`ConvertThreadToFiberEx` / `CreateFiberEx` / `SwitchToFiber`，自带 TEB 栈界与 SEH 维护） | ucontext（glibc / musl 均在） | ucontext **已弃用**（历史有缺陷记录）→ P0 可用关告警，长期形态见下 |
-| 上下文切换（长期） | Fiber（或 Win64 asm） | per-arch asm（x86_64 SysV / arm64 AAPCS64） | **同一份 per-arch asm**（Darwin 与 Linux 的 callee-saved 约定同形，x86_64 / arm64 各一份，两平台共用） |
-| 栈分配 | `VirtualAlloc` 预留 + 触碰提交 | `mmap` + `PROT_NONE` guard | `mmap` + `mprotect` guard |
+| 上下文切换 | **Win64 asm**（Microsoft ABI 非易失集 rbx/rbp/rdi/rsi/r12–r15/xmm6–15 + MXCSR + x87 CW）+ 手工 TEB 维护（Go 同款）；win-arm64 留作未来工作（现 `#error`） | per-arch asm（x86_64 SysV / arm64 AAPCS64） | **同一份 per-arch asm**（Darwin 与 Linux 的 callee-saved 约定同形，两平台共用） |
+| 栈分配 | `VirtualAlloc` 预留 + 内核按页增长（3 页 PAGE_GUARD 守卫窗 + 顶页；配方见实现记录） | `mmap` + `PROT_NONE` guard | `mmap` + `mprotect` guard |
 | 页粒度 | 64KB 分配粒度 | 4KB（arm64 可能 16/64KB） | **Apple Silicon 16KB**——取整与 guard 尺寸一律 `sysconf(_SC_PAGESIZE)`（现行 `__koral_round_stack_to_page` 先例） |
-| 溢出检测 | SEH 过滤器 + `_resetstkoflw`（Fiber 栈上的行为进 P0 清单） | SIGSEGV + sigaltstack + 栈界登记 | SIGSEGV **与 SIGBUS**（guard 命中常见报 SIGBUS，现行 handler 已分）+ altstack + 栈界登记 |
-| 栈界判定 | TEB（Fiber 自动维护） | 现查 pthread 栈界 → **改查虚拟线程栈界登记**（Q11） | 同 Linux（现行走 `pthread_get_stackaddr_np`） |
+| 溢出检测 | 内核栈增长给 `EXCEPTION_STACK_OVERFLOW`；入口 trampoline 的 SEH 帧解卷到栈顶跑报告；真线程栈另走进程级过滤器 + `_resetstkoflw` | SIGSEGV + sigaltstack + 栈界登记 | SIGSEGV **与 SIGBUS**（guard 命中常见报 SIGBUS，现行 handler 已分）+ altstack + 栈界登记 |
+| 栈界判定 | TEB 三字段随上下文手工存取（StackLimit 为活值） | 现查 pthread 栈界 → **改查虚拟线程栈界登记**（Q11） | 同 Linux（现行走 `pthread_get_stackaddr_np`） |
 | 信号 | —（SEH 模型） | 挂起中信号落承载线程；handler 保持 async-signal-safe（现状不变） | 同 Linux |
 | main 栈策略 | PE 头 1MB → hop | `ulimit -s` → hop | 同 Linux（现行 `__koral_run_main` 逻辑已覆盖） |
 
 三条跨平台推论：
 
-1. **POSIX 双平台共用一份 per-arch asm**（Linux 与 macOS 的 callee-saved 寄存器约定同形），Windows 不共用（Win64 ABI + SEH）——asm 只写两份（x86_64、arm64）即覆盖三平台。ucontext 只作 P0 临时后端，不作 macOS 的长期形态。
+1. **POSIX 双平台共用一份 per-arch asm**（Linux 与 macOS 的 callee-saved 寄存器约定同形），Windows 走 Win64 ABI 版（非易失集更大 + TEB 手工维护）——asm 共三份（x86_64 SysV、x86_64 Win64、arm64 AAPCS64）覆盖三平台。ucontext 只作 P0 临时后端的历史选项，未被采用。
 2. **altstack 是承载线程的**：溢出发生在虚拟线程栈上，handler 在承载线程的 sigaltstack 跑——每条 worker/承载线程装一份（现行 trampoline 已如此），虚拟线程化不改这条。
 3. **进程主线程栈不足的 hop 现行逻辑保留**（三平台判定已在 `__koral_current_thread_stack_size`），hop 目标从「8MB 线程」改为「策略栈承载线程 + 绑定虚拟线程」。
 
@@ -171,6 +170,8 @@ Windows：Fiber API（自带 SEH、TEB 栈界维护）vs 手写 Win64 asm + 手�
 
 **为什么 Windows 不也自写 asm（2026-12-02 追问）**：可以（Go 即此路），但 Windows 半边贵一档——① Win64 ABI 的 callee-saved 集合更大（XMM6–XMM15、MXCSR、x87 控制字都要进 swap）；② **必须手工同步 TEB 的 StackBase/StackLimit**，否则 `_chkstk` 栈探测、SEH 异常分发与 `_resetstkoflw`/`EXCEPTION_STACK_OVERFLOW` 溢出报告全失效——且失败模式是「随机坏、难归因」，不是当场崩；③ arch 账翻倍：Fiber 一套覆盖 Windows x86_64 + ARM64，自写则 win-x64 / win-arm64 各一份、各管各的 TEB（总账 2 份 asm vs 4 份）。Fiber = 系统代做「切栈 + TEB + 浮点状态 + guard 页」全套，怪癖面窄（不用 FLS、避少数 fiber-unsafe API）。Go 全 asm 是因为它把栈拷贝增长、g0 切换、cgo 回调揉在同一套调度核心里，且付了 TEB 手工维护的成本；Koral 足栈不拷贝，只需一个 swap，不必背这份责任。**退路**：P0 若发现 Fiber 怪癖真咬人，退路 = Win64/arm64 asm + 手工 TEB 维护（Go 已证明可行）。
 
+**退路已触发并执行（2026-12-02，P1b）**：P1b 调试期 Fiber 怪癖真咬人——Windows 特有的丢唤醒挂死，vthread 体走 `println`（含锁内系统调用的长持锁窗口）即 ~25% 复现，Linux 全净、纯 C 层压测全净，锁死在 Fiber 切换与 CRT/TEB 的交界（取证见实现记录 bug 类 6）。用户裁定「不深挖了，就用 Go 同款」——Windows 后端整体换 **Win64 asm + 手工 TEB 三字段维护**，Fiber API 全退役（`ConvertThreadToFiberEx`/`CreateFiberEx`/`SwitchToFiber` 均已移出）。假栈获得内核线程栈同等待遇（按页增长、底部 `EXCEPTION_STACK_OVERFLOW` 优雅报告）的关键配方已实证（探针 `.verify-work/tebprobe.c`）：3 页 PAGE_GUARD 守卫窗 + 真实 StackLimit + 入口 trampoline 的 SEH 帧当报告落点。原「arch 账翻倍」的代价兑现为：x86_64 SysV / x86_64 Win64 / arm64 AAPCS64 共三份 asm，win-arm64 留 `#error` 作未来工作（半份 asm + TEB 走 x18）。**P0 记录的「跨线程切换已实证、退路未触发」在 P1b 翻案**——跨线程迁移本身无恙，咬人的是 Fiber 与 CRT 的交界。
+
 **参照系：Go 与 JVM（Loom）**（2026-12-02 调研，服务 Q10 选型）：
 
 | | Go | JVM（Project Loom） | Koral（本设计） |
@@ -179,9 +180,9 @@ Windows：Fiber API（自带 SEH、TEB 栈界维护）vs 手写 Win64 asm + 手�
 | 切换机制 | **per-arch 手写 asm**（`gogo`/`gosave`，存 `gobuf`：SP/PC/g/ctxt），三平台全自写 | **freeze/thaw 堆拷贝** + JIT/解释器帧元数据，**无纤程 asm、平台无关** | per-arch asm（同 Go 形态）；Windows 用 Fiber 免自维护 TEB |
 | foreign/C 调用 | C 跑在**系统栈（g0）**上（小栈不能给 C 用），阻塞 C 占住 M，运行时缺线程补 M | JNI/native 帧期间**钉住 carrier**，阻塞 native 占住 carrier（ForkJoinPool 补偿缓解） | C 跑**虚拟线程真栈**（足栈无需拦截），阻塞占 worker，补偿 worker / `run_blocking` / OS 线程入口 |
 | TLS | goroutine-local 在 `g` 结构；C TLS 是 M 的（cgo 文档警告） | `ThreadLocal` = 虚拟线程本地，carrier 隐藏 | vthread-local 槽；C TLS = 承载线程（契约） |
-| Windows 特殊处理 | 自写 asm + **手工维护 TEB** StackBase/StackLimit（栈探测/SEH 依赖它） | 无 | Fiber（系统代维护） |
+| Windows 特殊处理 | 自写 asm + **手工维护 TEB** StackBase/StackLimit（栈探测/SEH 依赖它） | 无 | 同 Go（原议 Fiber 系统代维护，P1b 退路触发后改为 Go 同款，见 Q10） |
 
-两条结论：① **Go 证明「per-arch asm」是栈切换路线的工业标准做法**——它连 Windows 都自写（还额外维护 TEB）；Koral 用 Fiber 可以省掉 Windows 那半。② **Loom 证明「可以不写 asm」，但代价是把栈搬进 GC 世界**——帧是堆对象、指针可重写、只在 yield 点切换、需要 JIT 帧元数据配合；Koral 是 RC + C 后端、帧归 C 所有、C 指针要稳，三条前提都不具备——这正是「学 Go 不学 Loom」的根据（与「替代方案·Loom 式栈拷贝续体」同源）。
+两条结论：① **Go 证明「per-arch asm」是栈切换路线的工业标准做法**——它连 Windows 都自写（还额外维护 TEB）；Koral 本想用 Fiber 省掉 Windows 那半，P1b 实测 Fiber 与 CRT 的交界省不得，最终与 Go 同款。② **Loom 证明「可以不写 asm」，但代价是把栈搬进 GC 世界**——帧是堆对象、指针可重写、只在 yield 点切换、需要 JIT 帧元数据配合；Koral 是 RC + C 后端、帧归 C 所有、C 指针要稳，三条前提都不具备——这正是「学 Go 不学 Loom」的根据（与「替代方案·Loom 式栈拷贝续体」同源）。
 
 **Q11 栈溢出检测改造确认**
 POSIX 栈界判定改查「当前虚拟线程栈界登记」；guard 页归属虚拟线程栈；Windows 过滤器 + `_resetstkoflw` 路径在 Fiber 栈上复核（P0 验证清单）。
@@ -228,7 +229,7 @@ L1 `yield_thread` 语义、L4 `init_owner` 改虚拟线程 id——写进本设�
 3. **协作式调度**：CPU-bound 虚拟线程饿死同 worker 伙伴；无时间片（不建议为它上信号抢占——与 CFFI 冲突）。
 4. **C TLS / 线程亲和残余坑**：C 看见的「线程」是承载线程；串行共享 / 迁移漂移都可能让依赖 C TLS 的库出错。只能契约 + pin / 独占 OS 线程出路，消除不了。
 5. **foreign / 文件 / DNS 阻塞占 worker**：P1 只解决 sync 层的规模；「万级网络并发」要等 P2 reactor，P1 的规模收益主要是任务/连接数不占内核线程与 sync 等待不堵 worker。
-6. **per-platform 验证面大**：Windows Fiber（TEB/SEH/浮点状态）、macOS ucontext 弃用、信号与切换栈的交互、guard 页在 Fiber 栈上的行为——P0 原型先行的理由。
+6. **per-platform 验证面大**：Windows TEB/SEH/浮点状态（现 asm 后端手工维护）、macOS asm 汇编面、信号与切换栈的交互、guard 页在自管栈上的行为——P0 原型先行的理由。
 
 ### 与替代路线的对比
 
@@ -277,7 +278,7 @@ L1 `yield_thread` 语义、L4 `init_owner` 改虚拟线程 id——写进本设�
 
 | 项 | 说明 | 对策 |
 |---|---|---|
-| 上下文切换 per-platform | Windows Fiber 的 TEB/SEH/浮点状态、macOS ucontext 弃用（长期须 asm）、guard 页在切换栈上的判定、Apple Silicon 16KB 页；**macOS 实测滞后到提交后**（Q17），mac 侧打回一次 = 一轮提交往返 | P0 原型先行（Q10/Q17），POSIX 后端倾向一次到位 asm（Q10 权衡）；POSIX per-arch asm（Linux+macOS 共用），Windows Fiber |
+| 上下文切换 per-platform | Windows TEB/SEH/浮点状态（asm 后端手工维护；Fiber 曾在此咬人，见 Q10）、guard 页在自管栈上的判定、Apple Silicon 16KB 页；**macOS 实测滞后到提交后**（Q17），mac 侧打回一次 = 一轮提交往返 | P0 原型先行（Q10/Q17）；per-arch asm 全平台（x86_64 SysV / x86_64 Win64 / arm64 AAPCS64），Windows 另加 TEB 手工维护 + trampoline SEH 帧 |
 | worker 停摆 | 全部 worker 阻塞在不可挂起处（foreign/文件 IO），池里有可运行者 | 补偿 worker 兜底（Q9）；P2/P3 缩小不可挂起面 |
 | 用户锁堵死调度 | Mutex 未挂起化时「持锁 park」系统性停摆 | Q5 确认 P1 整套挂起化 |
 | C TLS / 线程亲和 | C 看到的是承载线程；串行共享、迁移漂移 | 契约 + 绑定虚拟线程（OS 线程入口）+ pin API（P2） |
@@ -290,8 +291,8 @@ L1 `yield_thread` 语义、L4 `init_owner` 改虚拟线程 id——写进本设�
 
 分期（未开工；每期独立过验证再进下一期）：
 
-- **P0 可行性原型**（技术风险闸门）——**已落地（2026-12-02，开发侧 Windows + WSL 实测通过）**：上下文切换核心进 `std/koral_runtime.c`（`__koral_VtCtx` / `__koral_vt_ctx_create` / `__koral_vt_swap_to` / `__koral_vt_ctx_destroy`），Windows = Fiber API（`CreateFiberEx` + `SwitchToFiber`，系统维护 TEB/SEH），POSIX = per-arch asm（x86_64 / arm64，Linux+macOS 共用）以文件内 `__asm__` 落——**不引 .S 文件**，构建线仍是「clang 直编 koral_runtime.c 单文件」不动；溢出分类改为查当前上下文的栈界登记（pthread 回退保留给承载线程）；钉测试 `tests/runtime-cases/vthread_ctx_pin.c` 进 verify.sh（机制 + 成本 + 溢出报告）。**实测**：Windows 切换 24.1ns / 创建 4.8µs，WSL Linux（x86_64 asm）9.4ns / 4.1µs，256×8MB 策略栈同进程同跑；两侧溢出均报 `Panic: stack overflow (thread: vt-overflow)`。**待验（提交后 mac，Q17）**：arm64 asm、macOS SIGBUS 路径、Apple Silicon 16KB 页取整；已知小差异记录：Windows 上溢出后的 abort 退出码随死亡路径为 3 或 139（报告行恒一致，verify 只钉行 + 非零退出）。**不过 P0 不进 P1。**
-- **P1 核心**——**P1a 已落地（2026-12-02）**：调度器（worker 池、唤醒即迁移全局队列、定时唤醒线程、换出协议）+ 等待层挂起化——**std/sync + std/async 等待层的 C 原语全部换 park 型**（Mutex hand-off、Condvar 无隙等待、SharedMutex grant 语义、Timer/sleep/`Thread.wait` 定时 park、`run_blocking` 补偿、`yield` 让出），FFI 面逐字不变、std .koral 层零改动。压测钉 `tests/runtime-cases/vthread_sched_pin.c`（500 互斥风暴 / 生产消费 / 超时双形态 / 让出 / 并发睡眠 / 定时器取消 / rwlock / 补偿）双平台全绿，TSan 过。协议与踩坑见 [`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)。**P1b 未做**：执行身份统一（四入口、`current_thread_id`/名字收敛、main-hop、`Lazy.init_owner`、全局初始化链 vthread-local）+ API 落点（`Task.set_os_thread`、`spawn_vthread` intrinsic 拆分、两侧编译器 intrinsic 表、Thread 句柄 park 化 join）+ guide 中英。
+- **P0 可行性原型**（技术风险闸门）——**已落地（2026-12-02，开发侧 Windows + WSL 实测通过）**：上下文切换核心进 `std/koral_runtime.c`（`__koral_VtCtx` / `__koral_vt_ctx_create` / `__koral_vt_swap_to` / `__koral_vt_ctx_destroy`），Windows = Fiber API（`CreateFiberEx` + `SwitchToFiber`，系统维护 TEB/SEH；**P1b 时已被 Win64 asm + 手工 TEB 替代，见 Q10 退路记录**），POSIX = per-arch asm（x86_64 / arm64，Linux+macOS 共用）以文件内 `__asm__` 落——**不引 .S 文件**，构建线仍是「clang 直编 koral_runtime.c 单文件」不动；溢出分类改为查当前上下文的栈界登记（pthread 回退保留给承载线程）；钉测试 `tests/runtime-cases/vthread_ctx_pin.c` 进 verify.sh（机制 + 成本 + 溢出报告）。**实测**：Windows 切换 24.1ns / 创建 4.8µs，WSL Linux（x86_64 asm）9.4ns / 4.1µs，256×8MB 策略栈同进程同跑；两侧溢出均报 `Panic: stack overflow (thread: vt-overflow)`。**待验（提交后 mac，Q17）**：arm64 asm、macOS SIGBUS 路径、Apple Silicon 16KB 页取整；已知小差异记录：Windows 上溢出后的 abort 退出码随死亡路径为 3 或 139（报告行恒一致，verify 只钉行 + 非零退出）。**不过 P0 不进 P1。**
+- **P1 核心**——**P1a 已落地（2026-12-02）**：调度器（worker 池、唤醒即迁移全局队列、定时唤醒线程、换出协议）+ 等待层挂起化——**std/sync + std/async 等待层的 C 原语全部换 park 型**（Mutex hand-off、Condvar 无隙等待、SharedMutex grant 语义、Timer/sleep/`Thread.wait` 定时 park、`run_blocking` 补偿、`yield` 让出），FFI 面逐字不变、std .koral 层零改动。压测钉 `tests/runtime-cases/vthread_sched_pin.c`（500 互斥风暴 / 生产消费 / 超时双形态 / 让出 / 并发睡眠 / 定时器取消 / rwlock / 补偿）双平台全绿，TSan 过。协议与踩坑见 [`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)。**P1b 已落地（2026-12-02）**：执行身份统一（id/名字随虚拟线程、`ensure_bound` 惰性绑定 OS/foreign 入口、`current_thread_id` 收敛、全局初始化链 vthread-local；`Lazy.init_owner` 一类判定读同一身份，无独立改动）+ API 落点（`Task.set_os_thread` 分流 `spawn_thread`/`spawn_vthread`、intrinsic 双侧编译器镜像、统一线程句柄 + park 化 join/try_wait，OS 资源 spawn 侧即时回收）。Windows + WSL 全量回归绿。**未做**：guide 中英（P1b 收尾清单）。
 - **P2 规模与迁移**：网络 reactor（socket 面非阻塞化，API 拼写不变）+ 工作窃取/迁移 + pin API + worker 数配置。
 - **P3 阻塞长尾**：文件 IO / DNS / 进程 wait 的补偿池或契约文档；观测面。
 

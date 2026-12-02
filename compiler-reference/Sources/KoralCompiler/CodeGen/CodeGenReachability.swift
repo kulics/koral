@@ -221,7 +221,7 @@ extension CodeGen {
       for element in elements {
         collectValueRefs(element, &out)
       }
-    case .spawnThread(let outHandle, let outTid, let closure, let stackSize):
+    case .spawnThread(let outHandle, let outTid, let closure, let stackSize), .spawnVThread(let outHandle, let outTid, let closure, let stackSize):
       collectValueRefs(outHandle, &out)
       collectValueRefs(outTid, &out)
       collectValueRefs(closure, &out)
