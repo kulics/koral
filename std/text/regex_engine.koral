@@ -988,6 +988,10 @@ type mutable ReScratch(
     bstarts: List[Int],
     banchors: List[Int],
     mutable bgen: Int32,
+    /// Work accounting for the prefilter's linear valve: backward-walk steps,
+    /// backtracking steps and fused-run scan bytes all add up here, and
+    /// `re_run_filtered` caps the total at a multiple of the search length.
+    mutable cost: Int,
     alt_buf: *mutable UInt32,
     undo_buf: *mutable UInt32,
 );
@@ -1060,6 +1064,7 @@ let re_new_scratch(inst_count: Int, width: Int): ReScratch = unsafe {
         List[Int].new(),
         List[Int].new(),
         Int32(2),
+        0,
         alloc_memory[UInt32](UInt(3 * (re_bt_budget() + 2))),
         alloc_memory[UInt32](UInt(2 * (re_bt_budget() + 2))),
     );
@@ -1872,20 +1877,17 @@ let re_run(
     if prog.req is .Some(_) then {
         return re_run_filtered(prog, text, offset, track_groups);
     };
-    return re_run_scan(prog, text, offset, track_groups, Option[List[Int]].None());
+    return re_run_scan(prog, text, offset, track_groups);
 };
 
-/// The Pike-VM itself. With `anchors` set (increasing), a start thread is
-/// injected only at those positions -- the candidate-start match attempts --
-/// and the run resolves as soon as one matches or all are spent. With
-/// `anchors` unset, every viable position injects and the machine returns
-/// the leftmost-first match.
+/// The Pike-VM itself: every viable position injects a start thread and the
+/// machine returns the leftmost-first match. This is also the prefilter's
+/// whole-search fallback -- one pass answers any search at linear cost.
 let re_run_scan(
     prog: ReProgram,
     text: String,
     offset: Int,
     track_groups: Bool,
-    anchors: Option[List[Int]],
 ): Option[ReSlots] = unsafe {
     let insts = prog.insts;
     let code = prog.code;
@@ -1937,33 +1939,22 @@ let re_run_scan(
     let mutable best_caps = ReSlots(re_blank_slots(), Option[ReSlotRow].None());
     let mutable matched = false;
 
-    let mutable anchor_i = 0;
     let mutable pos = offset;
     while pos <= text_len then {
         if not matched then {
             // Only start a thread where a match could actually begin.
             let mutable inject = false;
-            when anchors in {
-                .Some(list) then {
-                    if anchor_i < list.count() and list[anchor_i] == pos then {
-                        inject = true;
-                        anchor_i += 1;
-                    };
-                },
-                .None() then {
-                    if prog.start_any then {
-                        inject = true;
-                    } else if pos < text_len then {
-                        let b0 = bp[pos];
-                        if b0 < 128 then {
-                            // 单字节快速路径：首字节即整符，直查位图。
-                            let i = Int(b0);
-                            inject = ((prog.start_bits[i >> 3] >> UInt8(i & 7)) & 1) == 1;
-                        } else {
-                            inject = re_ranges_cover(prog.start_hi, re_rune_at(bp, pos, text_len));
-                        };
-                    };
-                },
+            if prog.start_any then {
+                inject = true;
+            } else if pos < text_len then {
+                let b0 = bp[pos];
+                if b0 < 128 then {
+                    // 单字节快速路径：首字节即整符，直查位图。
+                    let i = Int(b0);
+                    inject = ((prog.start_bits[i >> 3] >> UInt8(i & 7)) & 1) == 1;
+                } else {
+                    inject = re_ranges_cover(prog.start_hi, re_rune_at(bp, pos, text_len));
+                };
             };
             if inject then {
                 re_add(
@@ -2079,11 +2070,7 @@ let re_run_scan(
         ng = tmpg;
 
         pos += if pos < text_len then re_rune_width(bp[pos]) else 1;
-        let drained = when anchors in {
-            .Some(list) then matched or anchor_i >= list.count(),
-            .None() then matched,
-        };
-        if drained and clist.is_empty() then {
+        if matched and clist.is_empty() then {
             break;
         };
     };
@@ -2158,6 +2145,7 @@ let re_backtrack(
             return ReBt.Budget();
         };
         budget = budget - 1;
+        scratch.cost = scratch.cost + 1;
         let mutable failed = false;
         let opc = code.op[pc];
         if opc == UInt8(0) then {
@@ -2227,6 +2215,9 @@ let re_backtrack(
                 };
             };
             let limit = start;
+            // The scan bytes count as work even when the alt bound below
+            // sends this attempt home with `Budget`.
+            scratch.cost = scratch.cost + (pos - limit);
             if alt_len + (pos - limit) > re_bt_budget() then {
                 pool.end_call();
                 return ReBt.Budget();
@@ -2344,6 +2335,7 @@ let re_backward_starts(
         // Seed the frontier for position `i`: at `q` the required byte has
         // consumed text[q]; earlier, every consumer of text[i] whose
         // successor can finish.
+        scratch.cost = scratch.cost + 1;
         scratch.bstack_len = 0;
         if i == q then {
             bstack[0] = req.pc;
@@ -2463,6 +2455,15 @@ let re_find_occurrence(req: ReReq, bp: *UInt8, text_len: Int, from: Int): Int = 
 /// occurrences and run the anchored machine at each, leftmost first.
 /// Candidates strictly increase across occurrences (see `ReReq`), so the
 /// first match found IS the leftmost match -- the scan stops there.
+///
+/// Total work sits under a linear valve: every backward-walk step, every
+/// backtracking step and every fused-run scan byte charges to `scratch.cost`,
+/// and blowing the budget -- a multiple of the search length -- hands the
+/// WHOLE search to one unanchored Pike-VM pass, which is leftmost-first
+/// correct at any cost. Without the valve a failing search with dense
+/// required-byte occurrences goes quadratic: each occurrence pays a long
+/// walk plus one attempt per feasible start, and a per-occurrence VM
+/// fallback would repeat the machine per occurrence.
 let re_run_filtered(
     prog: ReProgram,
     text: String,
@@ -2472,17 +2473,22 @@ let re_run_filtered(
     let req = when prog.req in {
         .Some(r) then r,
         .None() then {
-            return re_run_scan(prog, text, offset, track_groups, Option[List[Int]].None());
+            return re_run_scan(prog, text, offset, track_groups);
         },
     };
     let bp = text.borrow_ptr();
     let text_len = text.count();
     let scratch = prog.scratch;
     let pool = scratch.pool;
+    let budget = 8 * (text_len - offset + 1);
+    scratch.cost = 0;
     let mutable q = re_find_occurrence(req, bp, text_len, offset);
     while q < text_len then {
         {
             let starts = re_backward_starts(prog, req, bp, q, text_len);
+            if scratch.cost > budget then {
+                return re_run_scan(prog, text, offset, track_groups);
+            };
             // The walk produced the starts decreasing; the machine takes
             // them increasing (leftmost first). One run per occurrence, its
             // anchor set every start at or past `offset` -- candidates
@@ -2496,40 +2502,27 @@ let re_run_filtered(
                     anchors.push(starts[k]);
                 };
             };
-            if not anchors.is_empty() then {
-                // The backtracking fast path first: one greedy path per
-                // start, an order of magnitude fewer ops than threading the
-                // whole frontier. A proven-dead start moves on; a budget
-                // overrun hands the whole anchor set to the Pike-VM below,
-                // which answers leftmost-first correctly at any cost.
-                let mutable unknown = false;
-                let mutable ka = 0;
-                while (not unknown) and ka < anchors.count() then {
-                    let p = anchors[ka];
-                    ka = ka + 1;
-                    when re_backtrack(prog, bp, text_len, p, track_groups, pool) in {
-                        .Found(slots) then {
-                            return Option[ReSlots].Some(slots);
-                        },
-                        .Missing() then {},
-                        .Budget() then {
-                            unknown = true;
-                        },
-                    };
+            // The backtracking fast path: one greedy path per start, an
+            // order of magnitude fewer ops than threading the whole
+            // frontier. A proven-dead start moves on; a budget overrun --
+            // this attempt's own, or the accumulated total -- goes to the
+            // unanchored Pike-VM. A start that might still match is never
+            // skipped: that would break leftmost-first.
+            let mutable ka = 0;
+            while ka < anchors.count() then {
+                let p = anchors[ka];
+                ka = ka + 1;
+                when re_backtrack(prog, bp, text_len, p, track_groups, pool) in {
+                    .Found(slots) then {
+                        return Option[ReSlots].Some(slots);
+                    },
+                    .Missing() then {},
+                    .Budget() then {
+                        return re_run_scan(prog, text, offset, track_groups);
+                    },
                 };
-                if unknown then {
-                    when re_run_scan(
-                        prog,
-                        text,
-                        offset,
-                        track_groups,
-                        Option[List[Int]].Some(anchors),
-                    ) in {
-                        .Some(slots) then {
-                            return Option[ReSlots].Some(slots);
-                        },
-                        .None() then {},
-                    };
+                if scratch.cost > budget then {
+                    return re_run_scan(prog, text, offset, track_groups);
                 };
             };
         };
