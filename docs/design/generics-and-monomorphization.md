@@ -83,6 +83,17 @@ public type MethodInstanceKey(
 
 `Type` uses `DefId` indexing instead of embedding recursive type payloads directly. Pass 1 registers names and allocates `DefId`, Pass 2 resolves full details and fills `DefIdMap`.
 
+**无穷类型链**是另一族，靠**单态化统一上限**拦（2026-12-02 补全同步入口）：
+`A[T](v: B[T])` / `B[T](v: A[Wrap[T]])` 这类字段实例化链每步换新实参，不构成
+回环（环检测看不见），又从字段实例化**直接递归**进来、不经实例化请求队列
+（队列那侧的上限管不到）——两侧编译器都曾一路实例化到栈溢出。裁定：**同步
+实例化入口**（koralc 的 `instantiate_struct_impl`/`instantiate_enum_impl`、
+种子的 `instantiateStruct`/`instantiateEnum`）与队列共用同一上限（实参嵌套
+深度 128、布局键长 4096）、同一文案
+`Maximum instantiation depth exceeded (possible infinite recursion)`、同一
+unknown 锚（渲染两侧逐行一致）；枚举 payload 同拦。
+钉：`mono_type_chain_depth_limit_test` / `mono_enum_chain_depth_limit_test`。
+
 ### `owner_args` 之外：实例化两步
 
 出处：`../implementation/developer-guide.md`「Bootstrap Self-Hosting Repair Notes」内的可迁移裁定

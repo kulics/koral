@@ -2176,12 +2176,31 @@ given Monomorphizer {
     // Instantiate a generic struct template with concrete type arguments.
     // Implemented in mono_types.koral (task 5.3).
     instantiate_struct_impl(self, template: GenericStructTemplate, args: List[Type]): Type = {
+        // 单态化统一上限的**同步入口**（2026-12-02）：请求队列那侧早有此闸，
+        // 但类型链（A[T](v: B[T])、B[T](v: A[Wrap[T]])）从字段实例化直接
+        // 递归进来、不经队列——环检测只认同类型回环，认不出这条每步都换新
+        // 实参的无穷链，编译器一路栈溢出（种子 STATUS_STACK_OVERFLOW、主
+        // 编译器 `Panic: stack overflow`）。同一指标、同一阈值、同一文案。
+        if mono_instantiation_growth_exceeded(self, args) then {
+            self.report_monomorphization_internal_error(
+                "Maximum instantiation depth exceeded (possible infinite recursion)",
+            );
+            return Type.Unknown();
+        };
         return instantiate_struct(self, template, args);
     };
 
     // Instantiate a generic enum template with concrete type arguments.
     // Implemented in mono_types.koral (task 5.4).
     instantiate_enum_impl(self, template: GenericEnumTemplate, args: List[Type]): Type = {
+        // 同 `instantiate_struct_impl` 的同步入口闸（枚举 payload 一样能挂
+        // 出类型链）。
+        if mono_instantiation_growth_exceeded(self, args) then {
+            self.report_monomorphization_internal_error(
+                "Maximum instantiation depth exceeded (possible infinite recursion)",
+            );
+            return Type.Unknown();
+        };
         return instantiate_enum(self, template, args);
     };
 

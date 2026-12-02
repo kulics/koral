@@ -53,6 +53,9 @@ extension Monomorphizer {
     ///   - args: The concrete type arguments
     /// - Returns: The instantiated concrete type
     internal func instantiateStruct(template: GenericStructTemplate, args: [Type]) throws -> Type {
+        // 同步入口闸（见 guardInstantiationGrowth）：无穷类型链在此拦住。
+        // 位置与 koralc 的 instantiate_struct_impl 一致（先于 arity 检查）。
+        try guardInstantiationGrowth(args)
         guard template.typeParameters.count == args.count else {
             throw SemanticError.typeMismatch(
                 expected: "\(template.typeParameters.count) generic arguments",
@@ -169,6 +172,9 @@ extension Monomorphizer {
     ///   - args: The concrete type arguments
     /// - Returns: The instantiated concrete type
     internal func instantiateEnum(template: GenericEnumTemplate, args: [Type]) throws -> Type {
+        // 同步入口闸（见 guardInstantiationGrowth）：payload 挂出的类型链
+        // 在此拦住。
+        try guardInstantiationGrowth(args)
         guard template.typeParameters.count == args.count else {
             throw SemanticError.typeMismatch(
                 expected: "\(template.typeParameters.count) generic types", got: "\(args.count)")

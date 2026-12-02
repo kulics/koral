@@ -1175,6 +1175,24 @@ public class Monomorphizer {
         }
     }
 
+    /// 单态化统一上限的**同步入口**闸（2026-12-02，与 koralc 的
+    /// `instantiate_struct_impl` / `instantiate_enum_impl` 同闸）：请求队列
+    /// 那侧早有此闸，但类型链（A[T](v: B[T])、B[T](v: A[Wrap[T]])）从字段
+    /// 实例化直接递归进来、不经队列——环检测只认同类型回环，认不出这条每
+    /// 步都换新实参的无穷链，编译器一路栈溢出。同指标、同阈值、同文案、同
+    /// unknown 锚（渲染两侧逐行一致）。
+    internal func guardInstantiationGrowth(_ args: [Type]) throws {
+        if args.contains(where: {
+            Monomorphizer.instantiationTypeDepth($0) > Monomorphizer.maxInstantiationTypeDepth
+                || context.getLayoutKey($0).count > Monomorphizer.maxInstantiationKeyLength
+        }) {
+            throw SemanticError(
+                .generic("Maximum instantiation depth exceeded (possible infinite recursion)"),
+                span: .unknown
+            )
+        }
+    }
+
     /// Processes a single instantiation request.
     private func processRequest(_ request: InstantiationRequest) throws {
         currentLine = request.sourceLine

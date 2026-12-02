@@ -51,6 +51,13 @@ private let is_non_owning_local_value(value: MIRValue, target_type: Type): Bool 
 private let compute_non_owning_mir_locals(function: MIRFunction): Dict[Int, Bool] = {
     let mutable saw_assignment_by_local = Dict[Int, Bool].new();
     let mutable all_non_owning_by_local = Dict[Int, Bool].new();
+    // 每条赋值都要查目标局部的类型；线性扫 `function.locals` 是
+    // O(语句数 × 局部数)——MIR 临时局部随语句数增长，整段因此平方。一次
+    // 建表、处处 O(1)（同 `MIRFunctionCodeEmitter.local_by_id` 的注释）。
+    let mutable local_type_by_id = Dict[Int, Type].new();
+    for local in function.locals then {
+        local_type_by_id.insert(local.id.raw_value, local.local_type);
+    };
 
     for block in function.blocks then {
         for statement in block.statements then {
@@ -61,12 +68,11 @@ private let compute_non_owning_mir_locals(function: MIRFunction): Dict[Int, Bool
                         let already_all_non_owning = all_non_owning_by_local.get(
                             local_id.raw_value,
                         ) or else true;
-                        let mutable target_type = Type.Unknown();
-                        for local in function.locals then {
-                            if local.id.raw_value == local_id.raw_value then {
-                                target_type = local.local_type;
-                                break;
-                            };
+                        let target_type = when local_type_by_id.get(
+                            local_id.raw_value,
+                        ) in {
+                            .Some(t) then t,
+                            .None() then Type.Unknown(),
                         };
                         all_non_owning_by_local.insert(
                             local_id.raw_value,
@@ -642,6 +648,10 @@ type mutable MIRFunctionCodeEmitter(
     function: MIRFunction,
     mutable local_names: List[String],
     mutable local_names_by_id: Dict[Int, String],
+    // local_info 的索引：发射期每个 place 读都要查局部，线性扫
+    // `function.locals` 是 O(语句数) 每读（MIR 临时局部随语句数增长），
+    // 整个函数体因此平方；这里一次建表、之后 O(1)。
+    local_by_id: Dict[Int, MIRLocal],
     mutable non_owning_local_ids: Dict[Int, Bool],
     mutable tracked_init_locals: Dict[Int, Bool],
     mutable lifetime_plan: MIRLocalLifetimePlan,
@@ -764,11 +774,16 @@ given MIRFunctionCodeEmitter {
         function: MIRFunction,
         plan: MIRFunctionEmitPlan,
     ): MIRFunctionCodeEmitter = {
+        let mutable local_by_id = Dict[Int, MIRLocal].new();
+        for local in function.locals then {
+            local_by_id.insert(local.id.raw_value, local);
+        };
         return MIRFunctionCodeEmitter(
             codegen,
             function,
             plan.local_names,
             plan.local_names_by_id,
+            local_by_id,
             plan.non_owning_local_ids,
             plan.tracked_init_locals,
             plan.lifetime_plan,
@@ -849,12 +864,8 @@ given MIRFunctionCodeEmitter {
     };
 
     local_info(self, local_id: MIRLocalID): Option[MIRLocal] = {
-        for local in self.function.locals then {
-            if local.id.raw_value == local_id.raw_value then {
-                return Option[MIRLocal].Some(local);
-            };
-        };
-        return Option[MIRLocal].None();
+        // 索引查表（构造时一次建成）；见 `local_by_id` 字段的注释。
+        return self.local_by_id.get(local_id.raw_value);
     };
 
     init_flag(self, local_id: MIRLocalID): Option[String] = {

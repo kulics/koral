@@ -1,0 +1,22 @@
+// EXPECT-ERROR: Maximum instantiation depth exceeded
+// 泛型**类型链**（A[T](v: B[T])、B[T](v: A[Wrap[T]])）的字段实例化是一条每
+// 步都换新实参的无穷链：A[Int] → B[Int] → A[Wrap[Int]] → B[Wrap[Int]] → …
+// 环检测只认同类型回环，看不见它；请求队列的单态化统一上限也管不到——
+// 这条链从字段实例化**直接递归**进来（同步入口，不经队列）。两侧必须在
+// 同步入口（koralc 的 instantiate_struct_impl / instantiate_enum_impl、种子
+// 的 instantiateStruct / instantiateEnum）用同一指标（实参嵌套深度 128 +
+// 布局键长）、同一阈值、同一文案干净报错。
+// 反面症状（摘掉同步闸实测）：实例化失控膨胀——单实例逐个造、无上限，
+// 运行器的内存上限先兜住（peak 3.7–4.6GB / 1024MB 红），无人限时则一路
+// 栈溢出（种子进程无声死于 STATUS_STACK_OVERFLOW 0xC00000FD，主编译器
+// `Panic: stack overflow (thread: unnamed)`）。
+
+type Wrap[T: Any](v: T);
+type A[T: Any](v: B[T]);
+type B[T: Any](v: A[Wrap[T]]);
+
+let take(n: A[Int]): Int = 0;
+
+let main(): Int = {
+    return 0;
+};
