@@ -183,6 +183,11 @@ type mutable TypeCheckerStorage(
     /// `recv(Trait).m(...)`). The tool-method ambiguity gate must not fire for
     /// these: the qualification IS the disambiguation the gate demands.
     mutable qualified_method_depth: Int,
+    /// Nesting depth of typing a CALL-CALLEE's RECEIVER SUB-PATH
+    /// (`a.b.m(...)` 的 `a.b` 段). A method name is only a method at the whole
+    /// path's end; inside a callee's receiver projection it is a missing
+    /// member (the seed walks the full path and says "Member not found").
+    mutable call_callee_receiver_path_depth: Int,
 );
 
 /// A dot-form pattern that names nothing the subject can be: a case-miss, or
@@ -399,6 +404,7 @@ given TypeChecker {
             List[UInt].new(),
             Option[PatternCaseMiss].None(),
             false,
+            0,
             0,
             0,
         );
@@ -5225,6 +5231,16 @@ given TypeChecker {
                             m.def_id,
                             make_function_type(param_types, ret),
                             SymbolKind.Function(),
+                        );
+                        // 同 make_method_callable_symbol 系：def_id 要带参数
+                        // 名戳（首参 `self` 是实例方法的判据）。
+                        self.context().set_param_specs(
+                            m.def_id,
+                            self.merge_trait_param_defaults(
+                                self.function_param_specs_from_params(m.params),
+                                conformance_trait_name,
+                                m.name,
+                            ),
                         );
                         let source_def_id = self.context().get_original_def_id(m.def_id) or else m.def_id;
                         let conformance_trait_def_id = when conformance_trait_name in {

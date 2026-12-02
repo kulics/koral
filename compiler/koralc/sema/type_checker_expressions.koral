@@ -64,9 +64,13 @@ given TypeChecker {
         };
         // An inaccessible method has its own diagnostic, already pushed by
         // `reject_inaccessible_method_from_current_context`.
-        if self.resolve_method_signature(lookup_type, member) is .Some(_) then {
-            return false;
-        };
+        //
+        // A method hit does NOT suppress the miss here: the callers decide.
+        // In a member path a method name is not a segment at all -- only the
+        // whole path's last segment may name one (a method value, banned by
+        // `report_method_value_or_missing_member`), and an assignment target
+        // or a mid-path projection reports not-found. Static names reached
+        // through an instance receiver are not members of the instance.
         // A method whose constraints failed is not registered, so the probe
         // above cannot see that it exists -- but the constraint check has
         // already named the real reason at this very place. Same for a field
@@ -1185,6 +1189,12 @@ given TypeChecker {
                         };
                         // A type name here is the receiver of static access or
                         // an enum constructor call, not a bare value.
+                        // 被调接收者的投影段（`a.b.m(...)` 的 `a.b`）不是读值
+                        // 位：段里的方法名照缺失成员报（种子走整条路径同形）。
+                        self.storage.call_callee_receiver_path_depth += 1;
+                        defer {
+                            self.storage.call_callee_receiver_path_depth -= 1;
+                        };
                         let raw_typed_receiver = when parts.first in {
                             .Identifier(receiver_name, receiver_span) then self.check_identifier_expr_at(
                                 receiver_name,
@@ -1222,16 +1232,18 @@ given TypeChecker {
                                 );
                                 when outer_raw in {
                                     .Some(method) then {
-                                        if outer_visible is .Some(_) then {
-                                            has_method = true;
-                                            raw_pointer_pointee_method = false;
-                                            resolved_visible_method = outer_visible;
-                                        } else if self.reject_inaccessible_method_from_current_context(
-                                            method,
-                                            parts.second,
-                                            expr_span(callee),
-                                        ) then {
-                                            inaccessible_method = true;
+                                        if self.method_symbol_is_receiver_style(method) then {
+                                            if outer_visible is .Some(_) then {
+                                                has_method = true;
+                                                raw_pointer_pointee_method = false;
+                                                resolved_visible_method = outer_visible;
+                                            } else if self.reject_inaccessible_method_from_current_context(
+                                                method,
+                                                parts.second,
+                                                expr_span(callee),
+                                            ) then {
+                                                inaccessible_method = true;
+                                            };
                                         };
                                     },
                                     .None() then {},
@@ -1276,15 +1288,28 @@ given TypeChecker {
                                 );
                                 when raw_method in {
                                     .Some(method) then {
-                                        if visible_method is .Some(_) then {
-                                            has_method = true;
-                                            resolved_visible_method = visible_method;
-                                        } else if self.reject_inaccessible_method_from_current_context(
-                                            method,
-                                            parts.second,
-                                            expr_span(callee),
-                                        ) then {
-                                            inaccessible_method = true;
+                                        // 静态名借实例接收者不是实例的成员
+                                        // （种子报 Member not found）——留
+                                        // 给回退路径，不当方法调用建。
+                                        if self.method_symbol_is_receiver_style(method) then {
+                                            if visible_method is .Some(_) then {
+                                                has_method = true;
+                                                resolved_visible_method = visible_method;
+                                            } else if parts.second == "drop" and self.has_explicit_std_drop_conformance(
+                                                typed_receiver.expr_type,
+                                            ) then {
+                                                // 协议方法：调用位的专门检查报
+                                                // 「cannot be called explicitly」——
+                                                // 不落值位回退（会叠一条
+                                                // Member not found）。
+                                                return self.empty_typed_block(Type.Unknown());
+                                            } else if self.reject_inaccessible_method_from_current_context(
+                                                method,
+                                                parts.second,
+                                                expr_span(callee),
+                                            ) then {
+                                                inaccessible_method = true;
+                                            };
                                         };
                                     },
                                     .None() then {},

@@ -3914,6 +3914,59 @@ resolve_trait_tool_method_signature(
         return not template.method.params.is_empty() and template.method.params[0].name == "self";
     };
 
+    /// 实例方法（首参 `self`）还是静态方法？实例接收者的成员查找只见实例
+    /// 方法——静态名借实例访问是 "Member not found"（种子的实例查找同规则）。
+    /// 谓词问的是定义期戳的参数名（符号的 def_id 一路保留，重绑类型不换；
+    /// 物化副本经 get_original_def_id 回到声明的戳）。
+    method_symbol_is_receiver_style(
+        self,
+        method: Symbol,
+    ): Bool = {
+        let mutable param_specs = self.context().get_param_specs(method.def_id);
+        if param_specs is .None() then {
+            param_specs = when self.context().get_original_def_id(method.def_id) in {
+                .Some(original_id) then self.context().get_param_specs(original_id),
+                .None() then Option[List[FunctionParamSpec]].None(),
+            };
+        };
+        when param_specs in {
+            .Some(specs) then return not specs.is_empty() and specs[0].name == "self",
+            .None() then {},
+        };
+        // 无戳可问时按「有接收者槽」判：实例方法比静态多一个 self 参，
+        // 误判成静态会把合法调用打成 Member not found（std 炸全语料的形状）。
+        return self.method_param_count(method) > 0;
+    };
+
+    /// 成员路径末段落在方法名上的处置（种子的决策树）：读值位的末段实例
+    /// 方法是方法值（③ 禁令，干净拒绝，返回 true 让调用方中和投影）；
+    /// 其余情形（非末段 / 被调接收者的投影段 / 静态名）方法名不是路径段，
+    /// 照缺失成员报。
+    report_method_value_or_missing_member(
+        self,
+        lookup_type: Type,
+        member: String,
+        is_last_seg: Bool,
+        span: SourceSpan,
+    ): Bool = {
+        let receiver_style_method = when self.resolve_method_signature(
+            lookup_type,
+            member,
+        ) in {
+            .Some(method) then self.method_symbol_is_receiver_style(method),
+            .None() then false,
+        };
+        if is_last_seg and self.storage.call_callee_receiver_path_depth == 0 and receiver_style_method then {
+            self.push_diagnostic_at_span(
+                "Method '\(member)' cannot be used as a function value",
+                span,
+            );
+            return true;
+        };
+        let _ = self.report_missing_member_if_needed(lookup_type, member, span);
+        return false;
+    };
+
     resolve_static_extension_template_signature(
         self,
         receiver_type: Type,

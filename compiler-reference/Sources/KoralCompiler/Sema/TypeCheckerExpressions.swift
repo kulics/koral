@@ -7355,7 +7355,7 @@ extension TypeChecker {
         let memberName = path[0]
         if case .`enum`(let defId) = type {
           if let c = context.getEnumCases(defId)?.first(where: { $0.name == memberName }) {
-            throw SemanticError(.generic("Enum constructor '\(name).\(memberName)' cannot be used as a function value"), span: currentSpan)
+            throw SemanticError(.generic("Enum constructor '\(memberName)' cannot be used as a function value"), span: currentSpan)
           }
         }
       }
@@ -7411,7 +7411,7 @@ extension TypeChecker {
             }
           }
 
-          throw SemanticError(.generic("Enum constructor '\(type).\(memberName)' cannot be used as a function value"), span: currentSpan)
+          throw SemanticError(.generic("Enum constructor '\(memberName)' cannot be used as a function value"), span: currentSpan)
         }
       }
     }
@@ -7557,7 +7557,7 @@ extension TypeChecker {
          // extensions), but they do not support implicit pointee method lookup.
          if isPointerAccess,
            let pointerMethodResult = try inferMethodOnType(typeToLookup: currentType, memberName: memberName, typedBase: typedBase, typedPath: typedPath) {
-          if try reportUnsafeMethodAsValue(pointerMethodResult, name: memberName, preferMethods: preferMethods) {
+          if try reportMethodAsValue(pointerMethodResult, name: memberName, preferMethods: preferMethods) {
             return failedExpression()
           }
           return pointerMethodResult
@@ -7565,7 +7565,7 @@ extension TypeChecker {
 
          if !isPointerAccess,
            let methodResult = try inferMethodOnType(typeToLookup: typeToLookup, memberName: memberName, typedBase: typedBase, typedPath: typedPath) {
-            if try reportUnsafeMethodAsValue(methodResult, name: memberName, preferMethods: preferMethods) {
+            if try reportMethodAsValue(methodResult, name: memberName, preferMethods: preferMethods) {
               return failedExpression()
             }
             return methodResult
@@ -7846,7 +7846,7 @@ extension TypeChecker {
             }
           }
 
-          throw SemanticError(.generic("Enum constructor '\(type).\(memberName)' cannot be used as a function value"), span: currentSpan)
+          throw SemanticError(.generic("Enum constructor '\(memberName)' cannot be used as a function value"), span: currentSpan)
         }
       }
     }

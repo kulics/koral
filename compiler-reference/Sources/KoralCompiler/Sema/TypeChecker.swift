@@ -742,23 +742,24 @@ public class TypeChecker {
     try requireUnsafeOperation(at: span, UnsafeMessages.unsafeGlobal(name))
   }
 
-  /// R6（docs/design/unsafe-design.md §D）：`let unsafe` 方法名站在值位（非被
-  /// 调用）是错误——包一层 lambda 等于把不安全调用藏进安全函数值。调用位由
-  /// B1 把关，不在这里报。
-  func reportUnsafeMethodAsValue(
+  /// 方法值禁令：实例方法名站在值位（非被调用）不是函数值——两侧同文案干净
+  /// 拒绝（消掉种子 MIR fatal panic 与 koralc 的坏 C）；方法值×witness 的支持
+  /// 另立项。调用位由 B1 把关，不在这里报。R6 的 `let unsafe` 函数作值是另一
+  /// 族（自由函数 / 静态名，标识符与类型成员路径报）。
+  func reportMethodAsValue(
     _ projected: TypedExpressionNode, name: String, preferMethods: Bool
   ) throws -> Bool {
     guard !preferMethods else {
       return false
     }
-    guard case .methodReference(_, let method, _, _, _) = projected else {
+    switch projected {
+    case .methodReference, .traitMethodPlaceholder:
+      break
+    default:
       return false
     }
-    guard context.defIsUnsafe(method.defId) else {
-      return false
-    }
-    try handleError(SemanticError(.generic(UnsafeMessages.functionAsValue(name)), span: currentSpan))
-    // The reference neutralises the projection after the ban (an Unknown-typed
+    try handleError(SemanticError(.generic("Method '\(name)' cannot be used as a function value"), span: currentSpan))
+    // The reference neutralises the projection after the ban (a failed
     // stand-in), so no follow-on mismatch rides on the banned value.
     return true
   }
