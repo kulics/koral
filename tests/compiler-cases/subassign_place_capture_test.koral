@@ -1,0 +1,50 @@
+// EXPECT: subassign_place_capture_ok
+// 下标赋值的 place 捕获一次（批 C item 5）：索引/RHS 求值中容器被换掉时
+// 写进**捕获时的容器**（双编译器语义对齐）。修前主侧把基座捕获降级成
+// 借位别名、使用点重解析原位——写进了新容器（种子写旧容器）。
+
+using "std" { ... };
+
+type mutable Holder(mutable items: List[Int]);
+
+let swap_and_index(h: Holder): Int = {
+    let fresh = List[Int].new();
+    fresh.push(1);
+    fresh.push(2);
+    fresh.push(3);
+    h.items = fresh;
+    return 1;
+};
+
+let swap_and_value(h: Holder): Int = {
+    let fresh = List[Int].new();
+    fresh.push(7);
+    fresh.push(7);
+    fresh.push(7);
+    h.items = fresh;
+    return 42;
+};
+
+let main(): Void = {
+    // 索引求值中换容器：写捕获时的（旧）容器
+    let old = List[Int].new();
+    old.push(10);
+    old.push(20);
+    old.push(30);
+    let h = Holder(old);
+    h.items[swap_and_index(h)] = 99;
+    assert(old[1] == 99, "index-eval swap writes the captured container");
+    assert(h.items[1] == 2, "the new container is untouched");
+
+    // RHS 求值中换容器：同样写捕获时的（旧）容器
+    let old2 = List[Int].new();
+    old2.push(1);
+    old2.push(2);
+    old2.push(3);
+    let h2 = Holder(old2);
+    h2.items[1] = swap_and_value(h2);
+    assert(old2[1] == 42, "rhs-eval swap writes the captured container");
+    assert(h2.items[1] == 7, "the new container is untouched");
+
+    println("subassign_place_capture_ok");
+};
