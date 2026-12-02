@@ -1423,6 +1423,20 @@ given TypeChecker {
                 .Some(pt) then Option[Type].Some(pt),
                 .None() then Option[Type].None(),
             };
+            // 缺省字面量复用闸（批 C item 9）：`.Call` 等内联臂绕过
+            // check_expr_scoped_ref 的入口，登记表要在分派前先查。
+            let recycled_default = self.typed_default_reuse(a, static_param_expected);
+            if recycled_default is .Some(_) then {
+                typed_args.push(
+                    self.adapt_expr_to_expected_type_at(
+                        recycled_default or else self.empty_typed_block(Type.Unknown()),
+                        static_param_expected,
+                        Option[SourceSpan].Some(expr_span(a)),
+                    ),
+                );
+                static_arg_idx += 1;
+                continue;
+            };
             let typed_arg = when a in {
                 .Identifier(name, span) then self.check_identifier_expr_at(
                     name,
@@ -4006,6 +4020,21 @@ given TypeChecker {
                 self.storage.range_blame_span = Option[SourceSpan].Some(
                     expr_span(callee),
                 );
+            };
+            // 缺省字面量复用闸（批 C item 9）：`.Call` 等内联臂绕过
+            // check_expr_scoped_ref 的入口，登记表要在分派前先查。
+            let recycled_default = self.typed_default_reuse(a, param_expected);
+            if recycled_default is .Some(_) then {
+                typed_args.push(
+                    self.adapt_expr_to_expected_type_at(
+                        recycled_default or else self.empty_typed_block(Type.Unknown()),
+                        param_expected,
+                        Option[SourceSpan].Some(expr_span(a)),
+                    ),
+                );
+                arg_idx += 1;
+                self.storage.range_blame_span = saved_range_blame;
+                continue;
             };
             let typed_arg = when a in {
                 .Identifier(name, span) then self.check_identifier_expr_at(

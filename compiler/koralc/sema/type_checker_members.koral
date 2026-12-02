@@ -553,6 +553,103 @@ given TypeChecker {
         };
     };
 
+    /// 缺省值在**定义域**类型化一次（批 C item 9）：错的缺省值在定义处报错
+    /// （零调用也报，不再拖到有人省参调用才报），定型形态入登记表供填参复用
+    /// ——名字绝不在调用方作用域里重解析（那里可能有类型形参把枚举名遮住，
+    /// 比如 `let sneaky[Mode: Any]` 里调用带 `= Mode.Auto()` 缺省值的函数）。
+    check_declared_default_literal(
+        self,
+        default_expr: Expr,
+        param_type: Type,
+        context_name: String,
+        scope: Option[Scope],
+    ): Void = {
+        let typed = when scope in {
+            .Some(sc) then self.check_expr_scoped_ref(
+                default_expr,
+                Option[Type].Some(param_type),
+                sc,
+            ),
+            .None() then self.check_expr_global_ref(
+                default_expr,
+                Option[Type].Some(param_type),
+            ),
+        };
+        // 定型不出（未知型）时内部已报过诊断，不再叠加；型对不上才是新错。
+        when typed.expr_type in {
+            .Unknown() then {},
+            _ then {
+                let typed_ok = typed.expr_type == param_type
+                    or self.expr_type_coerces_to_default(typed.expr_type, param_type);
+                if not typed_ok then {
+                    self.push_diagnostic_at_span(
+                        "Type mismatch: expected \(self.context().type_display_name(param_type)), got \(self.context().type_display_name(typed.expr_type))",
+                        expr_span(default_expr),
+                    );
+                    return;
+                };
+            },
+        };
+        when default_literal_shape_of(default_expr) in {
+            .Some(shape) then {
+                self.storage.typed_default_literals.insert(
+                    expr_span(default_expr),
+                    DefaultLiteralRecord(shape, typed),
+                );
+            },
+            .None() then {},
+        };
+    };
+
+    /// 字面量型宽自洽（镜像种子的 coerceLiteral 结果）：定型时已按期望型落
+    /// 档的字面量（整型宽度等）视为合型。
+    expr_type_coerces_to_default(self, actual: Type, expected: Type): Bool = {
+        return when actual in {
+            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type()
+            or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() then {
+                when expected in {
+                    .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type()
+                    or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() then true,
+                    _ then false,
+                }
+            },
+            .Float32Type() or .Float64Type() then {
+                when expected in {
+                    .Float32Type() or .Float64Type() then true,
+                    _ then false,
+                }
+            },
+            _ then false,
+        };
+    };
+
+    /// 定义处定型的缺省字面量复用闸（批 C item 9）：名字只在定义域解析
+    /// 一次，绝不在调用方作用域里重解析（那里可能有类型形参把枚举名遮住）。
+    /// 复用前验形状与期望型；对不上返回 None 走常规路径，绝不静默错填。
+    /// check_expr_scoped_ref 的入口与两处内联实参分派器共用此闸。
+    typed_default_reuse(self, expr: Expr, expected: Option[Type]): Option[TypedExpr] = {
+        when self.storage.typed_default_literals.get(expr_span(expr)) in {
+            .Some(rec) then {
+                let shape_matches = when default_literal_shape_of(expr) in {
+                    .Some(shape) then shape == rec.shape,
+                    .None() then false,
+                };
+                let type_matches = when expected in {
+                    .Some(et) then rec.typed.expr_type == et or self.expr_type_coerces_to_default(
+                        rec.typed.expr_type,
+                        et,
+                    ),
+                    .None() then true,
+                };
+                if shape_matches and type_matches then {
+                    return Option[TypedExpr].Some(rec.typed);
+                };
+            },
+            .None() then {},
+        };
+        return Option[TypedExpr].None();
+    };
+
     check_params(self, params: List[Param]): List[TypedParam] = {
         let mutable out = List[TypedParam].new();
         for p in params then {
@@ -566,6 +663,15 @@ given TypeChecker {
                         unknown_span(),
                     );
                 },
+                .None() then {},
+            };
+            when p.default_value in {
+                .Some(d) then self.check_declared_default_literal(
+                    d,
+                    resolved,
+                    p.name,
+                    Option[Scope].None(),
+                ),
                 .None() then {},
             };
             out.push(
@@ -595,6 +701,15 @@ given TypeChecker {
             List[Type],
         ](resolved_types) then {
             let p = pair.first;
+            when p.default_value in {
+                .Some(d) then self.check_declared_default_literal(
+                    d,
+                    pair.second,
+                    p.name,
+                    Option[Scope].None(),
+                ),
+                .None() then {},
+            };
             out.push(
                 TypedParam(
                     p.name,
@@ -619,6 +734,15 @@ given TypeChecker {
                         unknown_span(),
                     );
                 },
+                .None() then {},
+            };
+            when p.default_value in {
+                .Some(d) then self.check_declared_default_literal(
+                    d,
+                    resolved,
+                    p.name,
+                    Option[Scope].Some(scope),
+                ),
                 .None() then {},
             };
             out.push(

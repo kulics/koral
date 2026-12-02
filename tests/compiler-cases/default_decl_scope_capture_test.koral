@@ -1,0 +1,50 @@
+// EXPECT: default_decl_scope_ok
+// 缺省值在定义域解析（批 C item 9）：缺省字面量（含枚举构造与 duration 构
+// 造这类带名字的形态）只在**定义处**解析一次，错误在定义处报（见
+// default_bad_*_error 三钉，全都是零调用就报）；填参复用定义处定型的形
+// 态——名字绝不在调用方作用域里重解析。修前调用方作用域里同名的类型形参
+// 会把缺省值里的枚举名遮住，好定义在调用点炸（"Member 'Auto' not found
+// in type 'Mode'"）。
+
+using "std" { ... };
+
+type Mode {
+    Auto(),
+    Manual(),
+};
+
+// 限定形缺省值 `Mode.Auto()`
+let pick(mode: Mode = Mode.Auto()): String = when mode in {
+    .Auto() then "auto",
+    .Manual() then "manual",
+};
+
+// 上下文形缺省值 `.Manual()`
+let pick_ctx(mode: Mode = .Manual()): String = when mode in {
+    .Auto() then "auto",
+    .Manual() then "manual",
+};
+
+// duration 构造缺省值（`250ms` 展开成带名字的 `Duration.new` 构造）
+let half(d: Duration = 250ms): Duration = d;
+
+// 调用方作用域把 `Mode` 遮成类型形参：修前 pick/pick_ctx 的缺省值在这里炸。
+let shadowed_mode[Mode: Any](v: Mode): String = pick() + pick_ctx();
+
+// 调用方作用域把 `Duration` 遮成类型形参：修前 250ms 的构造在这里炸。
+// （返回型避开同名：签名里同名即指形参，不是我们要钉的遮蔽面。）
+let shadowed_duration[Duration: Any](v: Duration): Int64 = half().as_milliseconds();
+
+let main(): Void = {
+    assert(pick() == "auto", "qualified default fills");
+    assert(pick_ctx() == "manual", "contextual default fills");
+    assert(half().as_milliseconds() == 250, "duration default fills");
+
+    let s = shadowed_mode(1);
+    assert(s == "automanual", "caller-scope type params never capture defaults");
+
+    let d = shadowed_duration(1);
+    assert(d == 250, "caller-scope capture never touches duration defaults");
+
+    println("default_decl_scope_ok");
+};

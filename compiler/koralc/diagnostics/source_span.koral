@@ -1,5 +1,35 @@
 public type sendable SourceSpan(start: SourceLocation, end: SourceLocation);
 
+// Span identity for cache keys (批 C item 9 的定型缺省值登记表)：位置加文件
+// --两个文件里同位置的 span 是不同的 span，键必须能分辨。
+given SourceLocation: Eq {
+    public equals(self, other: SourceLocation): Bool = {
+        let self_file = when self.file in { .Some(f) then f, .None() then "" };
+        let other_file = when other.file in { .Some(f) then f, .None() then "" };
+        return self.line == other.line and self.column == other.column
+            and self_file == other_file;
+    };
+};
+
+given SourceLocation: Hash {
+    public hash(self): UInt = {
+        let file_part = when self.file in {
+            .Some(f) then f.hash(),
+            .None() then UInt(0),
+        };
+        return UInt(self.line).combine_hash(UInt(self.column)).combine_hash(file_part);
+    };
+};
+
+given SourceSpan: Eq {
+    public equals(self, other: SourceSpan): Bool =
+        self.start == other.start and self.end == other.end;
+};
+
+given SourceSpan: Hash {
+    public hash(self): UInt = self.start.hash().combine_hash(self.end.hash());
+};
+
 public let unknown_span(): SourceSpan = SourceSpan(
     unknown_location(),
     unknown_location(),

@@ -78,6 +78,97 @@ extension TypeChecker {
     return .tool(trait: trait)
   }
 
+  /// The name-bearing shape of a default literal expression, or nil for a
+  /// scope-free literal. Used to verify a recorded default before reuse:
+  /// span identity is POSITION-ONLY (SourceLocation hashes without its file),
+  /// so a same-position default from another file must either match this
+  /// shape -- and the fill's expected type -- or the match fails and the fill
+  /// takes the normal path. Never a silent mis-fill.
+  func defaultLiteralShape(_ expr: ExpressionNode) -> DefaultLiteralShape? {
+    switch expr {
+    case .call(let callee, let arguments, _):
+      guard arguments.isEmpty,
+            case .memberPath(let base, let path, _) = callee else {
+        return nil
+      }
+      switch base {
+      case .identifier(let typeName, _):
+        guard path.count == 1 else { return nil }
+        return .enumConstruction(typeName: typeName, caseName: path[0])
+      case .staticMethodCall(let typeName, _, let methodName, let ctorArgs, _):
+        // The duration default literal: `Duration.new(...).unwrap()` -- a
+        // static construction wrapped in its Result unwrap.
+        guard path == ["unwrap"] else { return nil }
+        var valueKey = ""
+        for arg in ctorArgs {
+          valueKey += "\(arg.label ?? "_"):"
+          if let e = arg.expression, case .integerLiteral(let v, _) = e {
+            valueKey += v + ";"
+          } else {
+            return nil
+          }
+        }
+        return .staticCall(typeName: typeName, methodName: methodName, valueKey: valueKey)
+      default:
+        return nil
+      }
+    case .implicitMemberExpression(let memberName, let arguments, _):
+      guard arguments.isEmpty else { return nil }
+      return .enumConstruction(typeName: nil, caseName: memberName)
+    case .staticMethodCall(let typeName, _, let methodName, let arguments, _):
+      // The value rides in the shape: two same-position `0ms` and `5s`
+      // defaults share (typeName, methodName) and the Duration type but mean
+      // different things.
+      var valueKey = ""
+      for arg in arguments {
+        valueKey += "\(arg.label ?? "_"):"
+        if let e = arg.expression, case .integerLiteral(let v, _) = e {
+          valueKey += v + ";"
+        } else {
+          return nil
+        }
+      }
+      return .staticCall(typeName: typeName, methodName: methodName, valueKey: valueKey)
+    default:
+      return nil
+    }
+  }
+
+  /// Type-check a declared default value against its parameter type IN THE
+  /// DECLARATION's scope, and record the typed form for fill-time reuse
+  /// (批 C item 9: a wrong default must error at the definition, with zero
+  /// callers -- defaults used to type only when a call omitted the argument,
+  /// and in the CALLER's scope, where a type parameter may shadow the enum
+  /// the default names). Errors report at the default's span and do not
+  /// abort the declaration.
+  func checkDeclaredDefaultLiteral(
+    _ defaultExpr: ExpressionNode,
+    against paramType: Type,
+    contextName: String
+  ) {
+    do {
+      var typed = try inferTypedExpression(defaultExpr, expectedType: paramType)
+      typed = try coerceLiteral(typed, to: paramType, span: defaultExpr.span)
+      if typed.type != .error && paramType != .error
+        && (typed.type != paramType || !sendableSlotsCompatible(typed.type, paramType)) {
+        throw SemanticError.typeMismatch(
+          expected: paramType.description,
+          got: typed.type.description)
+      }
+      if let shape = defaultLiteralShape(defaultExpr) {
+        typedDefaultLiterals[defaultExpr.span] = (shape, typed)
+      }
+    } catch let error as SemanticError {
+      // Re-anchor at the default: the declaration owns this error, not the
+      // ambient statement span (which points at the whole signature).
+      _ = try? handleError(SemanticError(error.kind, span: defaultExpr.span))
+    } catch {
+      _ = try? handleError(SemanticError(
+        .generic("Invalid default value for '\(contextName)': \(error)"),
+        span: defaultExpr.span))
+    }
+  }
+
   /// Do two scopes cover a common receiver?
   func methodScopesMeet(_ a: MethodScope, _ b: MethodScope) -> Bool {
     switch (a, b) {

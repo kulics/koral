@@ -210,6 +210,84 @@ public type mutable FunctionParamSpec(
     default_value: Option[Expr],
 );
 
+/// 缺省字面量的名字形状（批 C item 9）：填参复用定义处定型的形态前先验的
+/// 身份。同位置跨文件的缺省值要么对上此形（含义相同），要么对不上而走
+/// 常规路径——绝不静默错填。
+public type DefaultLiteralShape {
+    EnumConstruction(type_name: Option[String], case_name: String),
+    StaticCall(type_name: String, method_name: String, value_key: String),
+};
+
+given DefaultLiteralShape: Eq {
+    public equals(self, other: DefaultLiteralShape): Bool = when self in {
+        .EnumConstruction(a_t, a_c) then when other in {
+            .EnumConstruction(b_t, b_c) then {
+                let at = when a_t in { .Some(x) then x, .None() then "" };
+                let bt = when b_t in { .Some(x) then x, .None() then "" };
+                at == bt and a_c == b_c
+            },
+            _ then false,
+        },
+        .StaticCall(a_t, a_m, a_v) then when other in {
+            .StaticCall(b_t, b_m, b_v) then a_t == b_t and a_m == b_m and a_v == b_v,
+            _ then false,
+        },
+    };
+};
+
+/// 定义处校验过的缺省字面量：形状 + 定型形态。缺省值在**定义域**解析一次
+/// （错误在定义处报，零调用也报），填参复用定型形态——名字绝不在调用方
+/// 作用域里重解析（那里可能有类型形参把枚举名遮住）。
+public type DefaultLiteralRecord(shape: DefaultLiteralShape, typed: TypedExpr);
+
+/// 缺省字面量的名字形状（nil = 无名的纯字面量）。本编译器的 span 键自带
+/// 文件身份（SourceLocation.file 入 Eq/Hash），同位置跨文件不会碰撞；形状
+/// 校验是复用前的第二道闸。
+public let default_literal_shape_of(expr: Expr): Option[DefaultLiteralShape] = {
+    return when expr in {
+        .Call(callee, args, _) then {
+            when callee in {
+                .MemberPath(base, path, _) then {
+                    if args.is_empty() and path.count() == 1 then {
+                        when base in {
+                            .Identifier(type_name, _) then Option[DefaultLiteralShape].Some(
+                                DefaultLiteralShape.EnumConstruction(
+                                    Option[String].Some(type_name),
+                                    path[0],
+                                ),
+                            ),
+                            // duration 字面量的构造形：`Duration.new(...).unwrap()`
+                            // --基座是静态调用、路径是 unwrap。
+                            .StaticMethodCall(type_name, _, method_name, _, _) then Option[DefaultLiteralShape].Some(
+                                DefaultLiteralShape.StaticCall(type_name, method_name, ""),
+                            ),
+                            _ then Option[DefaultLiteralShape].None(),
+                        }
+                    } else {
+                        Option[DefaultLiteralShape].None()
+                    }
+                },
+                _ then Option[DefaultLiteralShape].None(),
+            }
+        },
+        .ImplicitMemberExpr(member_name, args, _) then {
+            if args.is_empty() then {
+                Option[DefaultLiteralShape].Some(
+                    DefaultLiteralShape.EnumConstruction(Option[String].None(), member_name),
+                )
+            } else {
+                Option[DefaultLiteralShape].None()
+            }
+        },
+        .StaticMethodCall(type_name, _, method_name, _, _) then {
+            Option[DefaultLiteralShape].Some(
+                DefaultLiteralShape.StaticCall(type_name, method_name, ""),
+            )
+        },
+        _ then Option[DefaultLiteralShape].None(),
+    };
+};
+
 public type FunctionParamPassKind {
     ByValue(),
     ByReference(),
