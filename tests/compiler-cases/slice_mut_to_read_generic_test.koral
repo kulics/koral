@@ -1,0 +1,34 @@
+// EXPECT: slice_mut_to_read_generic_ok
+// 可变窗落只读窗（批 C item 2）：`[]mutable T` 落 `[]U` 泛型实参位也要放行
+// （具体型已放行：make_bytes 落 []UInt8 形参先例）。修前泛型替换不过这道
+// 变窄，`r.choose(xs.into_slice())` 一类调用被拒。双编译器同门：
+// 自由函数形与方法形（RandomSource 家族）都要过。
+
+using "std" { ... };
+using "std/rand" { ... };
+
+let take_count[T: Any](xs: []T): Int = xs.count();
+
+let main(): Void = {
+    let xs = List[Int].new();
+    xs.push(1);
+    xs.push(2);
+    let ms = xs.into_slice();
+
+    // 自由函数形：泛型只读位收可变窗
+    assert(take_count(ms) == 2, "mutable window binds the generic read-only slot");
+
+    // 方法形（用户病案）：choose/sample 的只读位收可变窗
+    let r = DefaultRandomSource.from_seed(1, 2, 3, 4);
+    assert(r.choose(ms).is_some(), "choose accepts a mutable window");
+    assert(r.sample(ms, 2).unwrap().count() == 2, "sample accepts a mutable window");
+
+    // 混合源：一个只读一个可变
+    let ys = List[Int].new();
+    ys.push(3);
+    let b1 = take_count(ms);
+    let b2 = take_count(ys.into_slice());
+    assert(b1 + b2 == 3, "mixed sources");
+
+    println("slice_mut_to_read_generic_ok");
+};

@@ -4151,6 +4151,51 @@ given TypeChecker {
             arg_idx += 1;
         };
 
+        // 绑定填完后的再适配：循环早期的期望型还是 `[]T` 图样时切片收窄
+        // 不铸（元素型未定）；这里用**代入后**的参数型补收窄铸
+        // （`[]mutable T` → `[]T`，CastExpr 落位）。
+        let mutable re_idx = 0;
+        while re_idx < typed_args.count() then {
+            let sub_param = if has_generic_function_bindings then {
+                when generic_function_template_opt in {
+                    .Some(template) then {
+                        when self.raw_generic_function_param_type(template, re_idx) in {
+                            .Some(raw_pt) then Option[Type].Some(
+                                self.apply_type_bindings(raw_pt, generic_function_bindings),
+                            ),
+                            .None() then Option[Type].None(),
+                        }
+                    },
+                    .None() then Option[Type].None(),
+                }
+            } else if has_method_call_bindings then {
+                when method_param_types_for_inference.get(re_idx) in {
+                    .Some(raw_pt) then Option[Type].Some(
+                        self.apply_type_bindings(raw_pt, method_call_bindings),
+                    ),
+                    .None() then Option[Type].None(),
+                }
+            } else {
+                Option[Type].None()
+            };
+            when sub_param in {
+                .Some(pt) then {
+                    let cur_arg = typed_args[re_idx];
+                    if cur_arg.expr_type != pt and self.slice_window_narrowing_match(
+                        pt,
+                        cur_arg.expr_type,
+                    ) then {
+                        typed_args[re_idx] = make_typed_expr(
+                            TypedExprKind.CastExpr(pt, cur_arg),
+                            pt,
+                        );
+                    };
+                },
+                .None() then {},
+            };
+            re_idx += 1;
+        };
+
         // Build the trait-object dispatch call AFTER all arguments are collected.
         // This used to run inside the per-argument loop, so `typed_args` was still
         // empty when the call was built and every argument except the implicit
@@ -4736,24 +4781,33 @@ given TypeChecker {
         };
         when generic_function_template_opt in {
             .Some(template) then if not template.type_parameters.is_empty() then when typed_callee.expr_kind in {
-                .Variable(sym) then when sym.kind in {
-                    .Function() then {
-                        let generic_symbol = Symbol(
-                            sym.def_id,
-                            typed_callee.expr_type,
-                            sym.kind,
-                        );
-                        let generic_call = make_typed_expr(
-                            TypedExprKind.GenericCall(
-                                generic_symbol,
-                                generic_call_type_args,
-                                typed_args,
-                            ),
-                            ret_type,
-                        );
-                        return generic_call;
-                    },
-                    _ then {},
+                .Variable(sym) then {
+                    when sym.kind in {
+                        .Function() then {
+                            // 符号型随推断绑定代入（`Slice[T]` → `Slice[Int]`）：
+                            // 留模板型的调用节点在 main 这类不经 mono 替代的函数里
+                            // 会以裸模板操作数落进 MIR（验证器拒绝）。实参形的
+                            // 能力收窄（`[]mutable T` 落 `[]T` 位）绑定照常入座。
+                            let generic_symbol = Symbol(
+                                sym.def_id,
+                                self.apply_type_bindings(
+                                    typed_callee.expr_type,
+                                    generic_function_bindings,
+                                ),
+                                sym.kind,
+                            );
+                            let generic_call = make_typed_expr(
+                                TypedExprKind.GenericCall(
+                                    generic_symbol,
+                                    generic_call_type_args,
+                                    typed_args,
+                                ),
+                                ret_type,
+                            );
+                            return generic_call;
+                        },
+                        _ then {},
+                    };
                 },
                 _ then {},
             },

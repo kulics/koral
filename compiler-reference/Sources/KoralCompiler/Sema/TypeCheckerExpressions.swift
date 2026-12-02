@@ -6942,6 +6942,12 @@ extension TypeChecker {
               typedArg = flavorConversion
             } else if canWidenMutableReference(typedArg, expectedType: effectiveParamType) {
               // ref mutable → ref widening: pass through unchanged
+            } else if let coerced = try? coerceLiteral(typedArg, to: effectiveParamType),
+                      coerced.type == effectiveParamType {
+              // `[]mutable T` → `[]T` capability narrowing (slice-design):
+              // with the SUBSTITUTED parameter the element types agree and
+              // coerceLiteral's narrowing applies.
+              typedArg = coerced
             } else {
               throw SemanticError.typeMismatch(
                 expected: effectiveParamType.description,

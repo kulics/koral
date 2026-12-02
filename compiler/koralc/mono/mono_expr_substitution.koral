@@ -2842,9 +2842,13 @@ private let bind_generic_function_type_from_shape(
             _ then {},
         },
         // Identity: the template's DECLARATION, not its spelling.
+        // 切片变窄（`[]mutable T` 落 `[]U` 位）：只读 Slice 图样收 MutSlice
+        // 实参（能力收窄同 `*mutable` → `*`，单向）。
         .GenericStruct(pattern_def_id, pattern_args) then when actual in {
             .GenericStruct(actual_def_id, actual_args) then {
-                if pattern_def_id == actual_def_id then {
+                let same_tpl = pattern_def_id == actual_def_id;
+                let slice_narrow = slice_window_template_is(mono, pattern_def_id, false) and slice_window_template_is(mono, actual_def_id, true);
+                if (same_tpl or slice_narrow) and pattern_args.count() == actual_args.count() then {
                     for pair in pattern_args.lazy().zip[Type, ListIterator[Type], List[Type]](
                         actual_args,
                     ) then {

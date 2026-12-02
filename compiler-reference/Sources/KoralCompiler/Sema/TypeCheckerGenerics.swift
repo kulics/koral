@@ -241,13 +241,22 @@ extension TypeChecker {
         }
       }
     case .slice(let inner, mutable: let mutable, span: _):
-      // `[]T`/`[]mutable T` (slice-design): the same rule the generic arm
-      // uses -- the spelling resolves to its declaration, identity is DefId.
-      let base = mutable ? "MutSlice" : "Slice"
-      if case .genericStruct(let tplDefId, let typeArgs) = type,
-         currentScope.lookupGenericStructTemplate(base)?.defId == tplDefId,
-         typeArgs.count == 1 {
-        try unify(node: inner, type: typeArgs[0], inferred: &inferred, typeParams: typeParams)
+      // `[]T`/`[]mutable T` (slice-design): the spelling resolves to its
+      // declaration, identity is DefId. A read-only pattern also accepts a
+      // MUTABLE window (the pointer/reference rule: `!mutable || actual`) --
+      // `[]mutable T` is usable wherever `[]T` is expected, so the element
+      // type binds through the weakening.
+      if case .genericStruct(let tplDefId, let typeArgs) = type, typeArgs.count == 1 {
+        // Slice-window identity is anchored to std's templates
+        // (`isSliceWindowTemplate`); a read-only pattern also accepts a
+        // MUTABLE window (the pointer/reference rule: `!mutable || actual`).
+        let matches = mutable
+          ? isSliceWindowTemplate(tplDefId, isMutable: true)
+          : (isSliceWindowTemplate(tplDefId, isMutable: false)
+             || isSliceWindowTemplate(tplDefId, isMutable: true))
+        if matches {
+          try unify(node: inner, type: typeArgs[0], inferred: &inferred, typeParams: typeParams)
+        }
       }
     case .generic(let base, let args, _):
       // `base` is a SOURCE SPELLING: resolve it to its declaration once here,

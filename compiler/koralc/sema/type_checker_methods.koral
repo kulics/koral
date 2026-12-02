@@ -1593,10 +1593,14 @@ given TypeChecker {
                 };
             },
             // Identity: the template's DECLARATION, not its spelling.
+            // 切片变窄（`[]mutable T` 落 `[]U` 位）：只读 Slice 图样收
+            // MutSlice 实参（能力收窄同 `*mutable` → `*`，单向）。
             .GenericStruct(p_def_id, p_args) then {
                 when normalized_concrete in {
                     .GenericStruct(c_def_id, c_args) then {
-                        if p_def_id == c_def_id and p_args.count() == c_args.count() then {
+                        let same_tpl = p_def_id == c_def_id;
+                        let slice_narrow = self.slice_window_template_is(p_def_id, false) and self.slice_window_template_is(c_def_id, true);
+                        if (same_tpl or slice_narrow) and p_args.count() == c_args.count() then {
                             for pair in p_args.lazy().zip[
                                 Type,
                                 ListIterator[Type],
@@ -1832,9 +1836,14 @@ given TypeChecker {
                     _ then bindings,
                 },
             // Identity: the template's DECLARATION, not its spelling.
+            // 切片变窄（`[]mutable T` 落 `[]U` 位）：只读 Slice 图样收
+            // MutSlice 实参（能力收窄同 `*mutable` → `*`，单向）——元素型
+            // 照样递归绑定。
             .GenericStruct(p_def_id, p_args) then when normalized_concrete in {
                 .GenericStruct(c_def_id, c_args) then {
-                    if not (p_def_id == c_def_id and p_args.count() == c_args.count()) then {
+                    let same_tpl = p_def_id == c_def_id;
+                    let slice_narrow = self.slice_window_template_is(p_def_id, false) and self.slice_window_template_is(c_def_id, true);
+                    if not ((same_tpl or slice_narrow) and p_args.count() == c_args.count()) then {
                         return bindings;
                     };
                     let mutable current_bindings = bindings;
@@ -2058,7 +2067,12 @@ given TypeChecker {
             .GenericStruct(p_tpl, p_args) then {
                 when actual in {
                     .GenericStruct(a_tpl, a_args) then {
-                        if p_tpl != a_tpl or p_args.count() != a_args.count() then {
+                        // 切片变窄（`[]mutable T` 落 `[]U` 位）：只读 Slice
+                        // 图样收 MutSlice 实参（能力收窄同 `*mutable` → `*`，
+                        // 单向）——接收者特化/扩展模板的 owner 图样同样放行。
+                        let same_tpl = p_tpl == a_tpl;
+                        let slice_narrow = self.slice_window_template_is(p_tpl, false) and self.slice_window_template_is(a_tpl, true);
+                        if not ((same_tpl or slice_narrow) and p_args.count() == a_args.count()) then {
                             return false;
                         };
                         for pair in p_args.lazy().zip[

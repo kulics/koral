@@ -2674,8 +2674,13 @@ public class TypeChecker {
       return unifyTypes(expectedInner, actualInner, bindings: &bindings)
 
     case (.genericStruct(let tplDefId, let expectedArgs), .genericStruct(let actualDefId, let actualArgs)):
-      // Declarations, not spellings -- and not one binding twice.
-      guard tplDefId == actualDefId && expectedArgs.count == actualArgs.count else { return false }
+      // Declarations, not spellings -- and not one binding twice. A read-only
+      // Slice pattern also accepts a MUTABLE window (the pointer/reference
+      // rule: `!mutable || actual`).
+      guard (tplDefId == actualDefId
+             || (isSliceWindowTemplate(tplDefId, isMutable: false)
+                 && isSliceWindowTemplate(actualDefId, isMutable: true))),
+            expectedArgs.count == actualArgs.count else { return false }
       for (ea, aa) in zip(expectedArgs, actualArgs) {
         if !unifyTypes(ea, aa, bindings: &bindings) {
           return false

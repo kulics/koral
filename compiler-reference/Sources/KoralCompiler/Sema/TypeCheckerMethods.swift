@@ -780,9 +780,12 @@ extension TypeChecker {
     case .genericStruct(let pDefId, let pArgs):
       // Compare DECLARATIONS. The pattern arm used to discard its DefId with
       // `_`, so the guard compared the actual's DefId to itself and accepted
-      // any two templates.
+      // any two templates. A read-only Slice pattern also accepts a MUTABLE
+      // window (the pointer/reference rule: `!mutable || actual`).
       guard case .genericStruct(let aDefId, let aArgs) = actual,
-            pDefId == aDefId,
+            (pDefId == aDefId
+             || (isSliceWindowTemplate(pDefId, isMutable: false)
+                 && isSliceWindowTemplate(aDefId, isMutable: true))),
             pArgs.count == aArgs.count else { return false }
       for (pArg, aArg) in zip(pArgs, aArgs) {
         guard unifyGenericTypePattern(pattern: pArg, actual: aArg, typeParamNames: typeParamNames, inferred: &inferred) else {

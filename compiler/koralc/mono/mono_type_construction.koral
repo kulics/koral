@@ -200,6 +200,20 @@ let infer_type_construction_type_from_args_resolved(
     };
 };
 
+/// 切片窗模板身份（slice-design 的 mono 侧锚定）：`def_id` 是 std 的
+/// `Slice` / `MutSlice` 模板吗？身份按 DefId，名字只用于这条锚定查找。
+let slice_window_template_is(
+    mono: Monomorphizer,
+    def_id: DefId,
+    is_mutable: Bool,
+): Bool = {
+    let name = if is_mutable then "MutSlice" else "Slice";
+    return when mono.storage.generic_templates.lookup_struct(name) in {
+        .Some(tpl) then tpl.def_id.id == def_id.id,
+        _ then false,
+    };
+};
+
 let infer_type_bindings_from_constructor_pattern(
     mono: Monomorphizer,
     pattern: Type,
@@ -344,7 +358,11 @@ let infer_type_bindings_from_constructor_pattern(
         .GenericStruct(tplDefId, pattern_args) then when normalized_concrete in {
             .GenericStruct(actual_def_id, concrete_args) then {
                 // Declarations, not spellings -- and not one binding twice.
-                if tplDefId == actual_def_id and pattern_args.count() == concrete_args.count(
+                // 切片变窄（`[]mutable T` 落 `[]U` 位）：只读 Slice 图样收
+                // MutSlice 实参（能力收窄同 `*mutable` → `*`，单向）。
+                let same_tpl = tplDefId == actual_def_id;
+                let slice_narrow = slice_window_template_is(mono, tplDefId, false) and slice_window_template_is(mono, actual_def_id, true);
+                if (same_tpl or slice_narrow) and pattern_args.count() == concrete_args.count(
                 ) then {
                     for pair in pattern_args.lazy().zip[Type, ListIterator[Type], List[Type]](
                         concrete_args,
