@@ -11,6 +11,10 @@ Import the module with `using "std/proc" { ... };`.
 
 ## Free Functions
 ```koral
+/// Send `signal` to the calling process (Unix `raise`; the Windows build has
+/// no raise and reports an `Error` for every signal).
+public let raise_signal(signal: Signal): Result[Void];
+
 /// Get the current process PID.
 public let current_pid(): UInt32;
 
@@ -111,6 +115,22 @@ public type unsafe sendable mutable StderrPipe;
 /// drop）与 wait 竞争时释放胜出：wait/try_wait 报
 /// `process already detached`，kill/terminate 幂等 Ok。
 public type unsafe sendable mutable Process;
+
+/// The signals a process can be sent, named. 信号编号按平台不同（SIGUSR1
+/// 在 Linux 是 10、在 macOS 是 30），映射在运行时做。
+public type Signal {
+    Hangup(),
+    Interrupt(),
+    Quit(),
+    User1(),
+    User2(),
+    Alarm(),
+    Terminate(),
+    Continue(),
+    Stop(),
+    Kill(),
+    Pipe(),
+};
 
 /// I/O redirection configuration for child process stdin/stdout/stderr.
 ///
@@ -308,6 +328,17 @@ given Process {
     /// Ok（pid 此刻可能已被系统复用，绝不再发信号）；未回收的子进程已退出
     /// 时同样是 Ok（Windows 走句柄表里的句柄，对已退出进程的终止即成功）。
     public kill(self): Result[Void];
+    /// Send `signal` to this child (the root process). `kill`/`terminate`
+    /// stay as the SIGKILL/SIGTERM faces; this is the general form. 已回收
+    /// 或已交出的句柄直接 Ok（同 kill 的两段式保护）。
+    public send_signal(self, signal: Signal): Result[Void];
+    /// Send `signal` to the process group this child leads (Unix `killpg` on
+    /// the child's pgid). The child must BE a group leader -- a plain spawn
+    /// shares the caller's group, and this call refuses to signal the
+    /// caller's own group (`setsid`-style children, or a job-control shell
+    /// wrapping the command, make the child a leader). 已回收或已交出的
+    /// 句柄直接 Ok。
+    public send_signal_group(self, signal: Signal): Result[Void];
     /// Gracefully terminate the child (SIGTERM; Windows: TerminateProcess).
     /// 只作用于根进程。同 `kill` 的两段式保护：已回收或已交出直接 Ok。
     public terminate(self): Result[Void];

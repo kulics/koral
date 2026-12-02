@@ -640,6 +640,11 @@ public type mutable StringSplitIterator;
 /// Iterator over the parts of a string split at most `n` times.
 public type mutable StringSplitNIterator;
 
+/// Iterator over the parts of a string split from the right at most `n`
+/// times. The boundaries are settled on the first `next` (a right split
+/// finds its cuts from the end); the parts still arrive left to right.
+public type mutable StringRSplitNIterator;
+
 /// Iterator over the lines of a string, split at `\n`.
 public type mutable StringLinesIterator;
 
@@ -654,6 +659,10 @@ public type StringSplitView;
 
 /// Iterable view over the parts of a string split at most `n` times.
 public type StringSplitNView;
+
+/// Iterable view over the parts of a string split from the right at most `n`
+/// times.
+public type StringRSplitNView;
 
 /// Iterable view over the lines of a string, split at `\n`.
 public type StringLinesView;
@@ -4190,6 +4199,12 @@ given StringSplitNView: Iterable[String, StringSplitNIterator] {
     public iterator(self): StringSplitNIterator;
 };
 
+/// `Iterable` for `StringRSplitNView`: a fresh parts cursor per call.
+given StringRSplitNView: Iterable[String, StringRSplitNIterator] {
+    /// Build a fresh cursor over the parts; the view itself is untouched.
+    public iterator(self): StringRSplitNIterator;
+};
+
 /// `Iterable` for `StringLinesView`: a fresh lines cursor per call.
 given StringLinesView: Iterable[String, StringLinesIterator] {
     /// Build a fresh cursor over the lines; the view itself is untouched.
@@ -4485,6 +4500,16 @@ given String {
     /// pipelines); it hands out a fresh cursor per `iterator()` and is never
     /// spent.
     public split_n(self, sep: String, n: Int): StringSplitNView;
+    /// Return a view over at most `n` parts between occurrences of `sep`,
+    /// counted from the right (Python `rsplit` semantics): the FIRST part is
+    /// the unsplit remainder, so `"a=b=c".rsplit_n("=", 2)` yields
+    /// `["a=b", "c"]`. Parts still arrive left to right. `n` is the
+    /// part-count cap and must be at least 1 (panics otherwise); `n` past
+    /// the number of possible splits just yields all parts. An empty `sep`
+    /// yields the whole string once. The view is `Iterable` (`for`, and
+    /// `lazy()` for pipelines); it hands out a fresh cursor per `iterator()`
+    /// and is never spent.
+    public rsplit_n(self, sep: String, n: Int): StringRSplitNView;
     /// Return a view over the lines split at `\n`, without the newline.
     /// The line ending is `\n` or `\r\n` (a single trailing `\r` is dropped,
     /// same rule as `scanln`); any other `\r` is content and kept. A trailing
@@ -4572,6 +4597,16 @@ given StringSplitIterator: Iterator[String] {
 given StringSplitNIterator: Iterator[String] {
     /// Advance the iterator and return the next part, or `None` once `n`
     /// parts have been produced or the source is exhausted.
+    public next(self): Option[String];
+};
+
+/// `Iterator[String]` for `StringRSplitNIterator`: yields at most `n` parts,
+/// the first one being the unsplit remainder (a right split), left to right.
+given StringRSplitNIterator: Iterator[String] {
+    /// Advance the iterator and return the next part, or `None` once the
+    /// source is exhausted. The cut positions settle on the first call (a
+    /// right split finds its cuts from the end): up to `n - 1` occurrences
+    /// of `sep`, the rightmost ones.
     public next(self): Option[String];
 };
 

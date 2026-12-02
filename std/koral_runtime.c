@@ -3246,6 +3246,67 @@ int32_t __koral_send_signal(uint32_t pid, int32_t signal) {
 #endif
 }
 
+// Canonical signal slot (std/proc/signal.koral's Signal enum order) ->
+// the platform's signal number, or -1 when the platform has no such signal.
+int32_t __koral_signal_number(int32_t slot) {
+#if defined(_WIN32) || defined(_WIN64)
+    // Windows: Terminate and Kill (both as process termination) and nothing
+    // else; the numbers are the ones __koral_send_signal's Windows branch
+    // understands.
+    switch (slot) {
+        case 6: return 15;  /* Terminate */
+        case 9: return 9;   /* Kill */
+        default: return -1;
+    }
+#else
+    switch (slot) {
+        case 0: return SIGHUP;
+        case 1: return SIGINT;
+        case 2: return SIGQUIT;
+        case 3: return SIGUSR1;
+        case 4: return SIGUSR2;
+        case 5: return SIGALRM;
+        case 6: return SIGTERM;
+        case 7: return SIGCONT;
+        case 8: return SIGSTOP;
+        case 9: return SIGKILL;
+        case 10: return SIGPIPE;
+        default: return -1;
+    }
+#endif
+}
+
+// Send the signal to the calling process. Windows has no raise for these.
+int32_t __koral_raise_signal(int32_t signal) {
+#if defined(_WIN32) || defined(_WIN64)
+    (void)signal;
+    errno = EINVAL;
+    return -1;
+#else
+    return raise(signal) == 0 ? 0 : -1;
+#endif
+}
+
+// Send the signal to the process group the pid LEADS (pgid == pid). A plain
+// spawn keeps the child in the caller's group -- signalling that group would
+// hit the caller too, so the call refuses (errno EPERM-shaped -1) whenever
+// the pid does not lead its own group.
+int32_t __koral_send_signal_group(uint32_t pid, int32_t signal) {
+#if defined(_WIN32) || defined(_WIN64)
+    (void)pid; (void)signal;
+    errno = EINVAL;
+    return -1;
+#else
+    pid_t pgid = getpgid((pid_t)pid);
+    if (pgid < 0) return -1;
+    if (pgid != (pid_t)pid) {
+        errno = EPERM;
+        return -1;
+    }
+    return kill(-pgid, signal) == 0 ? 0 : -1;
+#endif
+}
+
 int32_t __koral_is_alive(uint32_t pid) {
 #if defined(_WIN32) || defined(_WIN64)
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);

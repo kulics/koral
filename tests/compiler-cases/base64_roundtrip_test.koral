@@ -1,0 +1,38 @@
+// EXPECT: base64 ok
+// std.base64 编解码：RFC 4648 向量 + 两个字母表 + 往返。
+// List 的切片是移出式（into_slice）：要复用视图就先落成切片再传。
+
+using "std/base64" { ... };
+
+let main(): Int = {
+    // RFC 4648 test vectors.
+    assert(encode_base64("f".as_bytes()) == "Zg==", "enc f");
+    assert(encode_base64("fo".as_bytes()) == "Zm8=", "enc fo");
+    assert(encode_base64("foo".as_bytes()) == "Zm9v", "enc foo");
+    assert(encode_base64("foob".as_bytes()) == "Zm9vYg==", "enc foob");
+    assert(encode_base64("fooba".as_bytes()) == "Zm9vYmE=", "enc fooba");
+    assert(encode_base64("foobar".as_bytes()) == "Zm9vYmFy", "enc foobar");
+    assert(encode_base64("".as_bytes()) == "", "enc empty");
+
+    // Alphabet divergence: standard +/ vs URL-safe -_.
+    let ones: List[UInt8] = [255, 255, 255];
+    let ones_bytes = ones.into_slice();
+    assert(encode_base64(ones_bytes) == "////", "std alphabet");
+    assert(encode_base64_url(ones_bytes) == "____", "url alphabet");
+
+    // Decoding is strict and symmetric.
+    let foobar: List[UInt8] = [102, 111, 111, 98, 97, 114];
+    assert(decode_base64("Zm9vYmFy").unwrap() == foobar, "dec foobar");
+    let ones2: List[UInt8] = [255, 255, 255];
+    assert(decode_base64_url("____").unwrap() == ones2, "dec url ones");
+
+    // Round trip through both alphabets.
+    let hello: List[UInt8] = [
+        104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100,
+    ];
+    let hello_bytes = hello.into_slice();
+    let back = decode_base64(encode_base64(hello_bytes)).unwrap();
+    assert(encode_base64(back.into_slice()) == encode_base64(hello_bytes), "round trip");
+    println("base64 ok");
+    return 0;
+};

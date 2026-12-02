@@ -1,0 +1,56 @@
+// EXPECT: url ok
+// std.url：percent 编解码（unreserved 集不编码/safe 放行/大写十六进制）
+// + query 形（+ = 空格、键排序、重复键多值、往返）。
+
+using "std/url" { ... };
+
+let main(): Int = {
+    // Unreserved set never encodes.
+    assert(
+        percent_encode("abc-XYZ_~.09") == "abc-XYZ_~.09",
+        "unreserved passes",
+    );
+    // Everything else percent-encodes, uppercase hex.
+    assert(percent_encode("a b") == "a%20b", "space");
+    assert(percent_encode("héllo") == "h%C3%A9llo", "utf-8 bytes");
+    // safe names extra characters to leave alone.
+    assert(percent_encode("a/b", safe = "/") == "a/b", "safe slash");
+    assert(percent_encode("a/b") == "a%2Fb", "slash encodes");
+
+    // Decoding: strict escapes, pure (no + handling).
+    assert(percent_decode("a%20b").unwrap() == "a b", "dec space");
+    assert(percent_decode("a+b").unwrap() == "a+b", "dec keeps plus");
+    assert(percent_decode("h%C3%A9llo").unwrap() == "héllo", "dec utf-8");
+
+    // Query parse: form flavor, repeated keys keep order.
+    let q = parse_query("a=1&b=hello+world&b=2&a=3").unwrap();
+    let a_vals = q.get("a").unwrap();
+    let b_vals = q.get("b").unwrap();
+    assert(a_vals.count() == 2, "a two values");
+    assert(a_vals[0] == "1", "a first");
+    assert(a_vals[1] == "3", "a second");
+    assert(b_vals.count() == 2, "b two values");
+    assert(b_vals[0] == "hello world", "plus is space");
+
+    // No '=' means an empty value.
+    let flag = parse_query("flag").unwrap();
+    assert(flag.get("flag").unwrap()[0] == "", "bare key");
+
+    // to_query is deterministic (keys sorted) and re-parses to the same map.
+    let text = to_query(q);
+    assert(text == "a=1&a=3&b=hello+world&b=2", "sorted render");
+    let back = parse_query(text).unwrap();
+    assert(back.get("a").unwrap()[1] == "3", "round trip a");
+    assert(back.get("b").unwrap()[0] == "hello world", "round trip b");
+
+    // Literal + in a value must survive the round trip.
+    let plus = Dict[String, List[String]].new();
+    let vals = List[String].new();
+    vals.push("1+2");
+    plus.insert("eq", vals);
+    let plus_text = to_query(plus);
+    assert(plus_text == "eq=1%2B2", "plus escaped");
+    assert(parse_query(plus_text).unwrap().get("eq").unwrap()[0] == "1+2", "plus round trip");
+    println("url ok");
+    return 0;
+};

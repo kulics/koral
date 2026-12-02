@@ -140,12 +140,31 @@ given JsonValue {
     /// Format as JSON indented two spaces per level, with each array element and object entry on its own line.
     /// Panics with `JSON error: maximum nesting depth exceeded` past `max_json_depth`.
     public to_string_pretty(self): String;
+    /// Format as JSON indented `indent` spaces per level (the `to_string`
+    /// family's width-taking variant; `to_string_pretty` is `indent = 2`).
+    /// `indent` must be at least 1 (panics otherwise). Panics with
+    /// `JSON error: maximum nesting depth exceeded` past `max_json_depth`.
+    public to_string_indented(self, indent: Int = 2): String;
 };
 
 /// Implements `Eq`, comparing values structurally.
 given JsonValue: Eq {
     /// Return whether both values hold the same case and equal payloads, comparing arrays and objects element by element.
     public equals(self, other: JsonValue): Bool;
+};
+
+/// Parse one JSON value from the front of `s` and report how many bytes it
+/// consumed: `Pair(value, length)`. Trailing text is not an error here --
+/// that is the caller's business (`parse` rejects it).
+given JsonValue {
+    /// Parse one value from the front of `s`, returning the value and the
+    /// byte length it occupied (whitespace after the value is NOT counted --
+    /// the caller decides what the next chunk starts at).
+    public parse_partial(s: String): Result[Pair[JsonValue, Int]];
+    /// Parse one JSONC value: the JSON grammar plus `//` and `/* */`
+    /// comments and trailing commas (the dialect is exactly those three
+    /// extensions; error positions refer to `s`).
+    public parse_jsonc(s: String): Result[JsonValue];
 };
 
 /// Implements `Parseable`, parsing one JSON value from a string.

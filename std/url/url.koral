@@ -1,0 +1,285 @@
+using "std" { ... };
+// ============================================================================
+// std.url - URL percent-encoding and query strings
+// ============================================================================
+// Provides: percent_encode, percent_decode, parse_query, to_query
+// Access via: using "std/url" { ... };
+//
+// The naming makes one distinction deliberate: `encode_<fmt>`/`decode_<fmt>`
+// are the bytes<->text codecs (hex, base64), while `percent_*` is TEXT
+// ESCAPING -- the verb follows the standard term "percent-encode". Both
+// query helpers sit on that escape; form-encoding's `+` for space is part
+// of query syntax here (what `to_query` writes, `parse_query` reads), not
+// of `percent_encode`/`percent_decode`, which stay pure RFC 3986.
+//
+// Rules, pinned:
+//
+// - percent_encode never touches the unreserved set (ALPHA / DIGIT / - . _ ~)
+//   and never touches anything named in `safe`; everything else becomes
+//   `%XX` with uppercase hex.
+// - percent_decode rejects a `%` not followed by two hex digits and rejects
+//   decoded bytes that are not UTF-8; the message says which and where.
+// - parse_query splits on `&` then `=`, decodes `+` as space and percent
+//   escapes on both sides, and keeps repeated keys as multi-values.
+// - to_query emits one `k=v` per value with keys in sorted order (the Go
+//   `url.Values.Encode` shape -- `Dict` iteration order is not stable), so
+//   its output is deterministic and re-parses to the same map.
+// ============================================================================
+
+/// Is this byte an RFC 3986 unreserved character (ALPHA / DIGIT / - . _ ~)?
+private let percent_unreserved(b: UInt8): Bool = {
+    let v = UInt(b);
+    if v >= 65 and v <= 90 then {
+        return true;
+    };
+    if v >= 97 and v <= 122 then {
+        return true;
+    };
+    if v >= 48 and v <= 57 then {
+        return true;
+    };
+    return b == 45 or b == 46 or b == 95 or b == 126;
+};
+
+/// Percent-encode text for a URL component. The unreserved set passes
+/// through untouched, as does anything named in `safe`; every other byte
+/// becomes `%XX` (uppercase hex).
+public let percent_encode(s: String, safe: String = ""): String = {
+    let safe_bytes = safe.as_bytes();
+    let bytes = s.as_bytes();
+    let mutable out = StringBuilder.new();
+    let mutable i = 0;
+    while i < bytes.count() then {
+        let b = bytes[i];
+        let mutable is_safe = percent_unreserved(b);
+        let mutable j = 0;
+        while not is_safe and j < safe_bytes.count() then {
+            if safe_bytes[j] == b then {
+                is_safe = true;
+            };
+            j += 1;
+        };
+        if is_safe then {
+            out.push_byte(b);
+        } else {
+            out.push_byte(37);
+            out.push_byte(hex_upper(UInt(b >> 4)));
+            out.push_byte(hex_upper(UInt(b & 15)));
+        };
+        i += 1;
+    };
+    return out.to_string();
+};
+
+/// One uppercase hex digit, as a function (no module-level constants).
+private let hex_upper(n: UInt): UInt8 = {
+    return if n < 10 then UInt8((48 + n)) else UInt8((65 + n - 10));
+};
+
+/// Decode one hex digit. `None` for anything else.
+private let hex_digit(c: UInt8): Option[UInt] = {
+    let v = UInt(c);
+    if v >= 48 and v <= 57 then {
+        return Option[UInt].Some(v - 48);
+    };
+    if v >= 97 and v <= 102 then {
+        return Option[UInt].Some(v - 97 + 10);
+    };
+    if v >= 65 and v <= 70 then {
+        return Option[UInt].Some(v - 65 + 10);
+    };
+    return Option[UInt].None();
+};
+
+/// Decode percent-escapes back into text (pure RFC 3986: `+` stays `+`).
+/// A `%` not followed by two hex digits is an error, and so are decoded
+/// bytes that are not UTF-8; the message says which and where.
+public let percent_decode(s: String): Result[String] = {
+    let bytes = s.as_bytes();
+    let mutable out = List[UInt8].new();
+    let mutable i = 0;
+    while i < bytes.count() then {
+        let b = bytes[i];
+        if b == 37 then {
+            if i + 2 >= bytes.count() then {
+                return Result[String].Error(
+                    "percent_decode: truncated escape at offset \(i)",
+                );
+            };
+            let hi = hex_digit(bytes[i + 1]) or else {
+                return Result[String].Error(
+                    "percent_decode: invalid escape at offset \(i)",
+                );
+            };
+            let lo = hex_digit(bytes[i + 2]) or else {
+                return Result[String].Error(
+                    "percent_decode: invalid escape at offset \(i)",
+                );
+            };
+            out.push(UInt8((hi << 4) | lo));
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        };
+    };
+    return when String.from_bytes(out.into_slice()) in {
+        .Ok(t) then Result[String].Ok(t),
+        .Error(_) then Result[String].Error(
+            "percent_decode: decoded bytes are not valid UTF-8",
+        ),
+    };
+};
+
+/// Query-string escaping (form flavor): a space becomes `+` and a literal
+/// `+` becomes `%2B` (it would read back as a space).
+private let query_escape(s: String): String = {
+    let bytes = s.as_bytes();
+    let mutable out = StringBuilder.new();
+    let mutable i = 0;
+    while i < bytes.count() then {
+        let b = bytes[i];
+        if b == 32 then {
+            out.push_byte(43);
+        } else if percent_unreserved(b) then {
+            out.push_byte(b);
+        } else {
+            out.push_byte(37);
+            out.push_byte(hex_upper(UInt(b >> 4)));
+            out.push_byte(hex_upper(UInt(b & 15)));
+        };
+        i += 1;
+    };
+    return out.to_string();
+};
+
+/// Query-string unescaping: `+` is a space and `%XX` decodes; a bad escape
+/// is an error (the `percent_decode` messages, with `+` handling in front).
+private let query_unescape(s: String, who: String, at: Int): Result[String] = {
+    let bytes = s.as_bytes();
+    let mutable widened = List[UInt8].new();
+    let mutable i = 0;
+    while i < bytes.count() then {
+        if bytes[i] == 43 then {
+            widened.push(32);
+            i += 1;
+        } else {
+            widened.push(bytes[i]);
+            i += 1;
+        };
+    };
+    let swapped = widened.into_slice();
+    let mutable out = List[UInt8].new();
+    i = 0;
+    while i < swapped.count() then {
+        let b = swapped[i];
+        if b == 37 then {
+            if i + 2 >= swapped.count() then {
+                return Result[String].Error(
+                    "\(who): truncated escape at offset \(at + i)",
+                );
+            };
+            let hi = hex_digit(swapped[i + 1]) or else {
+                return Result[String].Error(
+                    "\(who): invalid escape at offset \(at + i)",
+                );
+            };
+            let lo = hex_digit(swapped[i + 2]) or else {
+                return Result[String].Error(
+                    "\(who): invalid escape at offset \(at + i)",
+                );
+            };
+            out.push(UInt8((hi << 4) | lo));
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        };
+    };
+    return when String.from_bytes(out.into_slice()) in {
+        .Ok(t) then Result[String].Ok(t),
+        .Error(_) then Result[String].Error(
+            "\(who): decoded bytes are not valid UTF-8",
+        ),
+    };
+};
+
+/// Parse a query string (`a=1&b=2&b=3`) into a map. Splits on `&` then the
+/// first `=`; both sides unescape (form flavor: `+` is a space); a repeated
+/// key collects values in order. A pair with no `=` has an empty value.
+public let parse_query(s: String): Result[Dict[String, List[String]]] = {
+    let raw = s.as_bytes();
+    let mutable result = Dict[String, List[String]].new();
+    let mutable seg_start = 0;
+    let mutable i = 0;
+    let mutable n = raw.count();
+    while i <= n then {
+        let at_segment = i == n or raw[i] == 38;
+        if at_segment then {
+            if i > seg_start then {
+                let seg_bytes = raw[seg_start..<i];
+                let seg = String.from_bytes_lossy(seg_bytes);
+                let eq = seg.find("=") or else -1;
+                let key_raw = if eq >= 0 then seg.substring(0..<eq) else seg;
+                let val_raw = if eq >= 0 then seg.substring((eq + 1)..<seg.count()) else "";
+                let key = query_unescape(
+                    key_raw,
+                    "parse_query",
+                    seg_start,
+                ) or else as e in {
+                    return Result[Dict[String, List[String]]].Error(e.message());
+                };
+                let value = query_unescape(
+                    val_raw,
+                    "parse_query",
+                    seg_start + if eq >= 0 then eq + 1 else 0,
+                ) or else as e in {
+                    return Result[Dict[String, List[String]]].Error(e.message());
+                };
+                when result.get(key) in {
+                    .Some(values) then {
+                        values.push(value);
+                    },
+                    .None() then {
+                        let values = List[String].new();
+                        values.push(value);
+                        result.insert(key, values);
+                    },
+                };
+            };
+            seg_start = i + 1;
+        };
+        i += 1;
+    };
+    return Result[Dict[String, List[String]]].Ok(result);
+};
+
+/// Render a query map as `a=1&b=2&b=3`. One `k=v` per value, keys in sorted
+/// order (deterministic -- `Dict` iteration order is not stable). Keys and
+/// values escape with the query flavor; the text carries no leading `?`.
+public let to_query(query: Dict[String, List[String]]): String = {
+    let mutable keys = List[String].new();
+    for k in query.keys() then {
+        keys.push(k);
+    };
+    keys.sort();
+    let mutable out = StringBuilder.new();
+    let mutable first = true;
+    for k in keys then {
+        when query.get(k) in {
+            .Some(values) then {
+                for v in values then {
+                    if not first then {
+                        out.push_byte(38);
+                    };
+                    first = false;
+                    out.push_string(query_escape(k));
+                    out.push_byte(61);
+                    out.push_string(query_escape(v));
+                };
+            },
+            .None() then {},
+        };
+    };
+    return out.to_string();
+};

@@ -1,0 +1,33 @@
+using "std" { ... };
+// ============================================================================
+// std.rand - SecureRandomSource (OS CSPRNG)
+// ============================================================================
+// A `RandomSource` whose every `generate` draws fresh bits from the operating
+// system's cryptographic generator (arc4random_buf / getrandom / BCryptGenRandom
+// through `__koral_random_fill`). There is no state to seed and nothing to
+// clone: the handle is just the source's identity.
+//
+// The pair users reach for is `secure_random()` + the `RandomSource` tools,
+// mirroring `default_random()` + `DefaultRandomSource`. The `Randomizable`
+// family works over it unchanged.
+// ============================================================================
+
+/// A stateless handle to the OS CSPRNG. Copying it shares nothing: every
+/// draw consults the system source.
+public type mutable SecureRandomSource();
+
+/// `RandomSource` for `SecureRandomSource`: fresh OS entropy per call.
+given SecureRandomSource: RandomSource {
+
+    /// Return the next 64 random bits from the OS CSPRNG. Panics if the
+    /// system source fails (the same contract as `DefaultRandomSource.new`).
+    public generate(self): UInt64 = unsafe {
+        let buf = alloc_memory[UInt8](8);
+        defer dealloc_memory(buf);
+        let result = __koral_random_fill(buf, 8);
+        if result != 0 then {
+            panic("SecureRandomSource: failed to obtain system entropy");
+        };
+        return read_u64_le(buf, 0);
+    };
+};

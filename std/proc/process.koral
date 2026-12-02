@@ -196,6 +196,57 @@ given Process {
         return Result[Void].Ok({});
     };
 
+    /// Send `signal` to this child (the root process). `kill`/`terminate`
+    /// stay as the SIGKILL/SIGTERM faces; this is the general form. 已回收
+    /// 或已交出的句柄直接 Ok（同 kill 的两段式保护）。
+    public send_signal(self, signal: Signal): Result[Void] = {
+        let number = platform_signal(signal);
+        if number < 0 then {
+            return Result[Void].Error(
+                "send_signal: unsupported signal on this platform",
+            );
+        };
+        self.storage.mutex.lock();
+        if self.storage.waited or self.storage.detached then {
+            self.storage.mutex.unlock();
+            return Result[Void].Ok({});
+        };
+        let result = unsafe { __koral_send_signal(self.storage.pid, number) };
+        self.storage.mutex.unlock();
+        if result != 0 then {
+            return Result[Void].Error(last_error_message());
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Send `signal` to the process group this child leads (Unix `killpg` on
+    /// the child's pgid). The child must BE a group leader -- a plain spawn
+    /// shares the caller's group, and this call refuses to signal the
+    /// caller's own group (`setsid`-style children, or a job-control shell
+    /// wrapping the command, make the child a leader). 已回收或已交出的
+    /// 句柄直接 Ok。
+    public send_signal_group(self, signal: Signal): Result[Void] = {
+        let number = platform_signal(signal);
+        if number < 0 then {
+            return Result[Void].Error(
+                "send_signal_group: unsupported signal on this platform",
+            );
+        };
+        self.storage.mutex.lock();
+        if self.storage.waited or self.storage.detached then {
+            self.storage.mutex.unlock();
+            return Result[Void].Ok({});
+        };
+        let result = unsafe {
+            __koral_send_signal_group(self.storage.pid, number)
+        };
+        self.storage.mutex.unlock();
+        if result != 0 then {
+            return Result[Void].Error(last_error_message());
+        };
+        return Result[Void].Ok({});
+    };
+
     /// Gracefully terminate the child (SIGTERM; Windows: TerminateProcess).
     /// 只作用于根进程。同 `kill` 的两段式保护：已回收或已交出直接 Ok。
     public terminate(self): Result[Void] = {

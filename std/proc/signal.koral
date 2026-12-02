@@ -1,0 +1,85 @@
+using "std" { ... };
+// ============================================================================
+// std.proc - Named process signals
+// ============================================================================
+// Provides: Signal (enum), raise_signal
+//           (Process.send_signal / send_signal_group live in process.koral --
+//           they touch ProcessStorage's private fields, and `private` is
+//           file-scoped).
+// Access via: using "std/proc" { ... };
+//
+// A named face over the raw signal numbers `send_process_signal` takes. The
+// enum carries Unix-meaningful signals only; the numbering differs per
+// platform (SIGUSR1 is 10 on Linux and 30 on macOS), so the slot->number
+// mapping lives in the runtime (`__koral_signal_number`) and never in Koral.
+//
+// Sending is the same contract everywhere: a signal the platform does not
+// implement reports an `Error`, it does not panic and does not silently
+// drop. Windows implements Terminate and Kill (both as process termination)
+// and nothing else.
+// ============================================================================
+
+/// The signals a process can be sent, named. 信号编号按平台不同（SIGUSR1
+/// 在 Linux 是 10、在 macOS 是 30），映射在运行时做。
+public type Signal {
+    Hangup(),
+    Interrupt(),
+    Quit(),
+    User1(),
+    User2(),
+    Alarm(),
+    Terminate(),
+    Continue(),
+    Stop(),
+    Kill(),
+    Pipe(),
+};
+
+/// The runtime's canonical slot for a named signal, in enum order.
+private let signal_slot(signal: Signal): Int32 = {
+    return when signal in {
+        .Hangup() then Int32(0),
+        .Interrupt() then Int32(1),
+        .Quit() then Int32(2),
+        .User1() then Int32(3),
+        .User2() then Int32(4),
+        .Alarm() then Int32(5),
+        .Terminate() then Int32(6),
+        .Continue() then Int32(7),
+        .Stop() then Int32(8),
+        .Kill() then Int32(9),
+        .Pipe() then Int32(10),
+    };
+};
+
+/// Canonical slot -> platform signal number, or -1 when the platform has no
+/// such signal.
+private let unsafe foreign __koral_signal_number(slot: Int32): Int32;
+
+/// Send the signal to the calling process. 0 on success.
+private let unsafe foreign __koral_raise_signal(signal: Int32): Int32;
+
+/// Send the signal to the process group the pid leads. 0 on success.
+protected let unsafe foreign __koral_send_signal_group(pid: UInt32, signal: Int32): Int32;
+
+/// The platform's number for a named signal, or -1 when the platform has no
+/// such signal.
+protected let platform_signal(signal: Signal): Int32 = {
+    return unsafe { __koral_signal_number(signal_slot(signal)) };
+};
+
+/// Send `signal` to the calling process (Unix `raise`; the Windows build has
+/// no raise and reports an `Error` for every signal).
+public let raise_signal(signal: Signal): Result[Void] = {
+    let number = platform_signal(signal);
+    if number < 0 then {
+        return Result[Void].Error(
+            "raise_signal: unsupported signal on this platform",
+        );
+    };
+    let result = unsafe { __koral_raise_signal(number) };
+    if result != 0 then {
+        return Result[Void].Error(last_error_message());
+    };
+    return Result[Void].Ok({});
+};

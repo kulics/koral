@@ -1,0 +1,194 @@
+using "std" { ... };
+// ============================================================================
+// std.csv - CSV reading and writing
+// ============================================================================
+// Provides: parse_csv, to_csv
+// Access via: using "std/csv" { ... };
+//
+// RFC 4180 with two documented relaxations on the way in and one choice on
+// the way out:
+//
+// - Input accepts either record separator (`\n` or `\r\n`); a trailing
+//   separator does not open an empty record; blank lines are skipped.
+// - Quoting is strict: inside a quoted field a `"` doubles to a literal
+//   quote and nothing else is special; outside, a `"` may only open a
+//   quoted field. Anything else says which and where.
+// - Output uses `\n` between records and quotes a field exactly when it
+//   contains a comma, a quote, CR or LF (embedded quotes double).
+//
+// Two free functions and nothing else, mirroring the codec family's
+// `parse_<fmt>`/`to_<fmt>` pair.
+// ============================================================================
+
+/// Parse one record starting at `start`. `None` runs out of input; a bad
+/// shape surfaces as a parse error through `csv_err`.
+private let csv_parse_record(
+    input: []UInt8,
+    start: Int,
+): Result[Pair[List[String], Int]] = {
+    let count = input.count();
+    let mutable fields = List[String].new();
+    let mutable i = start;
+    if i >= count then {
+        return Result[Pair[List[String], Int]].Error("csv: no input at \(start)");
+    };
+    let mutable done = false;
+    while not done then {
+        let mutable text = StringBuilder.new();
+        let mutable closed = false;
+        if i < count and input[i] == 34 then {
+            // Quoted field: `""` is a literal quote; the field closes at the
+            // next lone `"` and the next byte must be a separator.
+            i += 1;
+            while not closed then {
+                if i >= count then {
+                    return Result[Pair[List[String], Int]].Error(
+                        "parse_csv: unterminated quoted field starting at offset \(start)",
+                    );
+                };
+                if input[i] == 34 then {
+                    if i + 1 < count and input[i + 1] == 34 then {
+                        text.push_byte(34);
+                        i += 2;
+                    } else {
+                        closed = true;
+                        i += 1;
+                    };
+                } else {
+                    text.push_byte(input[i]);
+                    i += 1;
+                };
+            };
+            if i < count and input[i] != 44 and input[i] != 10 and input[i] != 13 then {
+                return Result[Pair[List[String], Int]].Error(
+                    "parse_csv: unexpected character after closing quote at offset \(i)",
+                );
+            };
+        } else {
+            // Unquoted field: ends at a comma or a record separator. A quote
+            // inside is a strict-mode error.
+            while not closed then {
+                if i >= count then {
+                    closed = true;
+                } else if input[i] == 44 or input[i] == 10 or input[i] == 13 then {
+                    closed = true;
+                } else if input[i] == 34 then {
+                    return Result[Pair[List[String], Int]].Error(
+                        "parse_csv: unexpected quote in unquoted field at offset \(i)",
+                    );
+                } else {
+                    text.push_byte(input[i]);
+                    i += 1;
+                };
+            };
+        };
+        fields.push(text.to_string());
+        // Separator after the field: comma continues the record, CR/LF/EOF
+        // closes it.
+        if i >= count then {
+            done = true;
+        } else if input[i] == 44 then {
+            i += 1;
+            if i >= count then {
+                // A trailing comma opens one more (empty) field.
+                fields.push(String.new());
+                done = true;
+            };
+        } else {
+            if input[i] == 13 then {
+                i += 1;
+            };
+            if i < count and input[i] == 10 then {
+                i += 1;
+            };
+            done = true;
+        };
+    };
+    return Result[Pair[List[String], Int]].Ok(Pair[List[String], Int](fields, i));
+};
+
+/// Parse CSV text into records of fields (RFC 4180; `\n` or `\r\n` records,
+/// blank lines skipped, quoting strict -- the message says which and where).
+public let parse_csv(s: String): Result[List[List[String]]] = {
+    let input = s.as_bytes();
+    let count = input.count();
+    let mutable rows = List[List[String]].new();
+    let mutable i = 0;
+    while i < count then {
+        // Skip blank lines: a record separator here opens no record.
+        if input[i] == 10 or input[i] == 13 then {
+            if input[i] == 13 then {
+                i += 1;
+            };
+            if i < count and input[i] == 10 then {
+                i += 1;
+            };
+        } else {
+            when csv_parse_record(input, i) in {
+                .Ok(pair) then {
+                    rows.push(pair.first);
+                    i = pair.second;
+                },
+                .Error(e) then {
+                    return Result[List[List[String]]].Error(e.message());
+                },
+            };
+        };
+    };
+    return Result[List[List[String]]].Ok(rows);
+};
+
+/// Render records as CSV text. A field is quoted exactly when it contains a
+/// comma, a quote, CR or LF; embedded quotes double. Records join with `\n`
+/// and the text carries no trailing newline.
+public let to_csv(rows: []List[String]): String = {
+    let mutable out = StringBuilder.new();
+    let mutable r = 0;
+    while r < rows.count() then {
+        let row = rows[r];
+        let mutable f = 0;
+        while f < row.count() then {
+            if f > 0 then {
+                out.push_byte(44);
+            };
+            out.push_string(csv_quote_field(row[f]));
+            f += 1;
+        };
+        if r + 1 < rows.count() then {
+            out.push_byte(10);
+        };
+        r += 1;
+    };
+    return out.to_string();
+};
+
+/// One field, quoted when its content demands it.
+private let csv_quote_field(field: String): String = {
+    let bytes = field.as_bytes();
+    let mutable needs = false;
+    let mutable i = 0;
+    while i < bytes.count() then {
+        let b = bytes[i];
+        if b == 44 or b == 34 or b == 10 or b == 13 then {
+            needs = true;
+        };
+        i += 1;
+    };
+    if not needs then {
+        return field;
+    };
+    let mutable out = StringBuilder.new();
+    out.push_byte(34);
+    i = 0;
+    while i < bytes.count() then {
+        if bytes[i] == 34 then {
+            out.push_byte(34);
+            out.push_byte(34);
+        } else {
+            out.push_byte(bytes[i]);
+        };
+        i += 1;
+    };
+    out.push_byte(34);
+    return out.to_string();
+};
