@@ -313,6 +313,15 @@ public class TypeChecker {
     case ambiguous
     case toolDefers
   }
+  /// The name-bearing shape of a default literal (批 C item 9): the identity a
+  /// fill verifies before reusing the declaration-time-checked typed form.
+  /// Two same-span defaults in different files either match this shape (and
+  /// mean the same thing) or the match fails and the fill takes the normal
+  /// path -- never a silent mis-fill.
+  enum DefaultLiteralShape: Equatable {
+    case enumConstruction(typeName: String?, caseName: String)
+    case staticCall(typeName: String, methodName: String, valueKey: String)
+  }
   /// (owner, name) -> every declaration's scope x kind. The conflict algebra
   /// runs against these records; the maps above are derived indexes for lookup
   /// and the method face.
@@ -437,6 +446,15 @@ public class TypeChecker {
   // Named parameter info for functions: DefId -> [(name, named)] for each parameter
   // Used to validate named argument labels at call sites
   var functionNamedParams: [DefId: [(name: String, named: Bool, defaultValue: ExpressionNode?)]] = [:]
+
+  // Declaration-time-checked default literals (批 C item 9): default span ->
+  // (name-bearing shape, typed form). Recorded when a parameter's default is
+  // validated against its declared type IN THE DECLARATION's scope, so a wrong
+  // default errors at the definition with zero callers. A fill reuses the
+  // recorded form -- names resolved once at the definition, never in the
+  // caller's scope where a type parameter may shadow the enum the default
+  // names.
+  var typedDefaultLiterals: [SourceSpan: (shape: DefaultLiteralShape, typed: TypedExpressionNode)] = [:]
 
   // Parameter labels for methods keyed by owner type name and method name.
   // Method symbols share a `DefId` with same-named methods on other types, so

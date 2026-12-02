@@ -27,6 +27,28 @@ given TypeChecker {
         if skip_member_path_expr then {
             return self.empty_typed_block(Type.Unknown());
         };
+        // 定义处定型的缺省字面量直接复用（批 C item 9）：名字只在定义域解析
+        // 一次，绝不在调用方作用域里重解析（那里可能有类型形参把枚举名遮
+        // 住）。复用前验形状与期望型；对不上走常规路径，绝不静默错填。
+        when self.storage.typed_default_literals.get(expr_span(expr)) in {
+            .Some(rec) then {
+                let shape_matches = when default_literal_shape_of(expr) in {
+                    .Some(shape) then shape == rec.shape,
+                    .None() then false,
+                };
+                let type_matches = when expected in {
+                    .Some(et) then rec.typed.expr_type == et or self.expr_type_coerces_to_default(
+                        rec.typed.expr_type,
+                        et,
+                    ),
+                    .None() then true,
+                };
+                if shape_matches and type_matches then {
+                    return rec.typed;
+                };
+            },
+            .None() then {},
+        };
         // Use bidirectional inference for literals, lambdas, and collection expressions
         // when an expected type is available, to improve type inference.
         if expected is .Some(et) then {

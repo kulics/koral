@@ -2066,6 +2066,13 @@ extension TypeChecker {
                   receiverMutable: receiverMutable)))
             }
 
+            // Defaults validate at the DECLARATION (批 C item 9).
+            for (param, sym) in zip(method.parameters, params) {
+              if let d = param.defaultValue {
+                checkDeclaredDefaultLiteral(d, against: sym.type, contextName: "\(method.name).\(param.name)")
+              }
+            }
+
             // Validate drop signature
             if method.name == "drop" {
               try validateCompilerDropSignature(params: params, returnType: returnType, selfType: genericSelfType)
@@ -2910,6 +2917,9 @@ extension TypeChecker {
             }
             // Allow direct recursion in enums — the compiler will automatically
             // insert hidden indirect layers for recursive types per the simplified type system RFC.
+            if let d = p.defaultValue {
+              checkDeclaredDefaultLiteral(d, against: resolved, contextName: "\(name).\(c.name).\(p.name)")
+            }
             params.append((name: p.name, type: resolved, access: .public, named: p.named, defaultValue: p.defaultValue))
           }
           enumCases.append(EnumCase(name: c.name, parameters: params))
@@ -2958,6 +2968,13 @@ extension TypeChecker {
             // In Koral, 'mutable' in parameter means it's a mutable reference (ref)
             let passKind = passKindForParameterType(paramType)
             return Parameter(type: paramType, kind: passKind)
+          }
+          // Defaults validate at the DECLARATION (批 C item 9): a wrong
+          // default errors here, with zero callers.
+          for (param, resolved) in zip(parameters, params) {
+            if let d = param.defaultValue {
+              checkDeclaredDefaultLiteral(d, against: resolved.type, contextName: "\(name).\(param.name)")
+            }
           }
           resolvedSignature = (params, returnType)
         } catch let error as SemanticError {
@@ -3759,6 +3776,12 @@ extension TypeChecker {
               name: param.name, type: paramType,
               kind: .variable(param.mutable ? .MutableValue : .Value))
           }
+          // Defaults validate at the DECLARATION (批 C item 9).
+          for (param, sym) in zip(parameters, params) {
+            if let d = param.defaultValue {
+              checkDeclaredDefaultLiteral(d, against: sym.type, contextName: "\(name).\(param.name)")
+            }
+          }
           try validateSignatureTypeVisibility(
             symbolName: name,
             symbolAccess: access,
@@ -4215,6 +4238,13 @@ extension TypeChecker {
                 mutable: param.mutable,
                 type: paramType,
                 receiverMutable: receiverMutable)))
+          }
+
+          // Defaults validate at the DECLARATION (批 C item 9).
+          for (param, sym) in zip(method.parameters, params) {
+            if let d = param.defaultValue {
+              checkDeclaredDefaultLiteral(d, against: sym.type, contextName: "\(method.name).\(param.name)")
+            }
           }
 
           if method.name == "drop" {

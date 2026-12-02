@@ -2156,6 +2156,19 @@ extension TypeChecker {
     }
     defer { currentSpan = outerSpan }
 
+    // A declaration-checked default literal reuses its recorded typed form
+    // (批 C item 9): names resolved once, at the definition -- never again in
+    // the caller's scope, where a type parameter may shadow the enum the
+    // default names. Verification is shape + value identity + expected type;
+    // a same-position default from another file (span identity is
+    // position-only) either matches all three -- and means the same thing --
+    // or the match fails and this falls through to the normal path.
+    if let recorded = typedDefaultLiterals[expr.span],
+       recorded.shape == defaultLiteralShape(expr),
+       expectedType == nil || recorded.typed.type == expectedType {
+      return recorded.typed
+    }
+
     switch expr {
     case .castExpression(let typeNode, let innerExpr, _):
       return try inferAsCast(typeNode: typeNode, innerExpr: innerExpr)
