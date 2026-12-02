@@ -4906,6 +4906,16 @@ static void __koral_report_stack_overflow(void) {
 #endif
 }
 
+// Virtual-thread contexts register their own stack bounds (see the
+// virtual-thread context section further down): once the stack has switched,
+// the pthread query answers for the CARRIER thread's stack, not the running
+// one, so the overflow classifier consults the current context first.
+static _Thread_local __koral_VtCtx* g_vt_current = NULL;
+
+__koral_VtCtx* __koral_vt_current(void) {
+    return g_vt_current;
+}
+
 #if defined(_WIN32) || defined(_WIN64)
 
 static LPTOP_LEVEL_EXCEPTION_FILTER g_old_exception_filter = NULL;
@@ -4987,21 +4997,28 @@ static int __koral_fault_is_stack_overflow(void* addr) {
         return 0;
     }
     uintptr_t low = 0;
+    if (g_vt_current != NULL && g_vt_current->stack_low != NULL) {
+        low = (uintptr_t)g_vt_current->stack_low;
+    }
 #if defined(__APPLE__)
-    void* top = pthread_get_stackaddr_np(pthread_self());
-    size_t size = pthread_get_stacksize_np(pthread_self());
-    if (top != NULL) {
-        low = (uintptr_t)top - (uintptr_t)size;
+    if (low == 0) {
+        void* top = pthread_get_stackaddr_np(pthread_self());
+        size_t size = pthread_get_stacksize_np(pthread_self());
+        if (top != NULL) {
+            low = (uintptr_t)top - (uintptr_t)size;
+        }
     }
 #else
-    pthread_attr_t attr;
-    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
-        void* base = NULL;
-        size_t size = 0;
-        if (pthread_attr_getstack(&attr, &base, &size) == 0 && base != NULL) {
-            low = (uintptr_t)base;
+    if (low == 0) {
+        pthread_attr_t attr;
+        if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+            void* base = NULL;
+            size_t size = 0;
+            if (pthread_attr_getstack(&attr, &base, &size) == 0 && base != NULL) {
+                low = (uintptr_t)base;
+            }
+            pthread_attr_destroy(&attr);
         }
-        pthread_attr_destroy(&attr);
     }
 #endif
     if (low == 0) {
@@ -5377,6 +5394,258 @@ uint32_t __koral_hardware_concurrency(void) {
 }
 
 #endif
+
+// ============================================================================
+// Virtual-thread execution contexts (virtual-thread-design.md P0 core)
+// ============================================================================
+// One virtual thread = one full policy-sized stack + a saved register context;
+// the switch is the whole platform surface. Windows: Fiber API (SwitchToFiber
+// keeps TEB stack bounds and SEH in sync -- the reason it wins over raw asm).
+// POSIX: per-arch assembly (x86_64 SysV / arm64 AAPCS64, shared by Linux and
+// macOS). The register sets saved are exactly each ABI's callee-saved set, so
+// the swap reads as a plain call boundary. Known constraints, deliberate:
+//   - x86_64: MXCSR control bits are callee-saved (stmxcsr/ldmxcsr); the x87
+//     control word is not touched (no user of the runtime changes it).
+//   - shadow stacks (CET -fcf-protection=full) are incompatible with the
+//     ret-based switch, exactly as they are with Go's; Koral builds don't
+//     enable them.
+//   - arm64e pointer authentication is safe here: each context restores SP to
+//     the identical slot before its epilogue authenticates LR.
+
+#if !defined(_WIN32) && !defined(_WIN64)  // POSIX back-end: per-arch asm switch
+
+void __koral_ctx_swap(void** save_sp, void* to_sp);
+
+#if defined(__APPLE__)
+#define KORAL_ASM_SYM(name) "_" #name
+#else
+#define KORAL_ASM_SYM(name) #name
+#endif
+
+#if defined(__x86_64__)
+__asm__(
+    ".text\n"
+    ".globl " KORAL_ASM_SYM(__koral_ctx_swap) "\n"
+#if !defined(__APPLE__)
+    ".type " KORAL_ASM_SYM(__koral_ctx_swap) ",@function\n"
+#endif
+    KORAL_ASM_SYM(__koral_ctx_swap) ":\n"
+    // Saved frame layout (low -> high): mxcsr, r15, r14, r13, r12, rbx, rbp, ret.
+    "    pushq %rbp\n"
+    "    pushq %rbx\n"
+    "    pushq %r12\n"
+    "    pushq %r13\n"
+    "    pushq %r14\n"
+    "    pushq %r15\n"
+    "    subq $8, %rsp\n"
+    "    stmxcsr (%rsp)\n"
+    "    movq %rsp, (%rdi)\n"
+    "    movq %rsi, %rsp\n"
+    "    ldmxcsr (%rsp)\n"
+    "    addq $8, %rsp\n"
+    "    popq %r15\n"
+    "    popq %r14\n"
+    "    popq %r13\n"
+    "    popq %r12\n"
+    "    popq %rbx\n"
+    "    popq %rbp\n"
+    "    retq\n"
+#if !defined(__APPLE__)
+    ".size " KORAL_ASM_SYM(__koral_ctx_swap) ", .-" KORAL_ASM_SYM(__koral_ctx_swap) "\n"
+#endif
+);
+#elif defined(__aarch64__)
+__asm__(
+    ".text\n"
+    ".globl " KORAL_ASM_SYM(__koral_ctx_swap) "\n"
+#if !defined(__APPLE__)
+    ".type " KORAL_ASM_SYM(__koral_ctx_swap) ",%function\n"
+#endif
+    KORAL_ASM_SYM(__koral_ctx_swap) ":\n"
+    // Saved frame layout (low -> high): x19-x28, d8-d15 (low 64 bits are
+    // callee-saved under AAPCS64), x29 (fp), x30 (lr). 160 bytes.
+    "    stp x19, x20, [sp, #-160]!\n"
+    "    stp x21, x22, [sp, #16]\n"
+    "    stp x23, x24, [sp, #32]\n"
+    "    stp x25, x26, [sp, #48]\n"
+    "    stp x27, x28, [sp, #64]\n"
+    "    stp d8,  d9,  [sp, #80]\n"
+    "    stp d10, d11, [sp, #96]\n"
+    "    stp d12, d13, [sp, #112]\n"
+    "    stp d14, d15, [sp, #128]\n"
+    "    stp x29, x30, [sp, #144]\n"
+    "    mov x2, sp\n"
+    "    str x2, [x0]\n"
+    "    mov sp, x1\n"
+    "    ldp x19, x20, [sp, #0]\n"
+    "    ldp x21, x22, [sp, #16]\n"
+    "    ldp x23, x24, [sp, #32]\n"
+    "    ldp x25, x26, [sp, #48]\n"
+    "    ldp x27, x28, [sp, #64]\n"
+    "    ldp d8,  d9,  [sp, #80]\n"
+    "    ldp d10, d11, [sp, #96]\n"
+    "    ldp d12, d13, [sp, #112]\n"
+    "    ldp d14, d15, [sp, #128]\n"
+    "    ldp x29, x30, [sp, #144]\n"
+    "    add sp, sp, #160\n"
+    "    ret\n"
+#if !defined(__APPLE__)
+    ".size " KORAL_ASM_SYM(__koral_ctx_swap) ", .-" KORAL_ASM_SYM(__koral_ctx_swap) "\n"
+#endif
+);
+#else
+#error "virtual-thread contexts: unsupported POSIX architecture (need x86_64 or aarch64)"
+#endif
+
+#include <sys/mman.h>
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
+#endif  // POSIX back-end (asm switch + mmap)
+
+// The carrier thread's own context: a save slot (POSIX) / its converted fiber
+// (Windows). Created lazily; the worker's stack bounds stay NULL so the
+// overflow classifier falls back to the pthread query for it.
+static _Thread_local __koral_VtCtx g_vt_worker;
+static _Thread_local uint32_t g_vt_worker_ready = 0;
+
+static __koral_VtCtx* __koral_vt_worker_ctx(void) {
+    if (g_vt_worker_ready == 0) {
+        g_vt_worker_ready = 1;
+        memset(&g_vt_worker, 0, sizeof(g_vt_worker));
+#if defined(_WIN32) || defined(_WIN64)
+        // Convert once per carrier thread (fails benignly if already a fiber).
+        (void)ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+        g_vt_worker.fiber = GetCurrentFiber();
+#endif
+        g_vt_current = &g_vt_worker;
+    }
+    return &g_vt_worker;
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+// Entry trampoline for a fresh context: runs fn(arg), publishes finished, and
+// switches back to the creator's context. Never returns (a swapped-away frame
+// has nowhere to go). Windows uses the fiber start routine below instead.
+static void __koral_vt_trampoline(void) {
+    __koral_VtCtx* ctx = g_vt_current;  // swap_to published it before switching
+    ctx->fn(ctx->arg);
+    ctx->finished = 1;
+    __koral_vt_swap_to(ctx->return_to);
+    __koral_abort_quiet();
+}
+#endif
+
+#if defined(_WIN32) || defined(_WIN64)
+static VOID WINAPI __koral_vt_fiber_start(LPVOID param) {
+    __koral_VtCtx* ctx = (__koral_VtCtx*)param;
+    g_vt_current = ctx;
+    // SwitchToFiber keeps TEB in sync, so the fiber's stack bounds are the
+    // thread's bounds right now.
+    ULONG64 lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    ctx->stack_low = (uint8_t*)(uintptr_t)lo;
+    ctx->stack_high = (uint8_t*)(uintptr_t)hi;
+    __koral_stack_guard_install();
+    ctx->fn(ctx->arg);
+    ctx->finished = 1;
+    __koral_VtCtx* back = ctx->return_to;
+    g_vt_current = back;
+    SwitchToFiber(back->fiber);
+    __koral_abort_quiet();
+}
+#endif
+
+int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
+                              void (*fn)(void*), void* arg) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->fn = fn;
+    ctx->arg = arg;
+    ctx->return_to = (g_vt_current != NULL) ? g_vt_current : __koral_vt_worker_ctx();
+    uint64_t resolved = __koral_resolve_stack_size(stack_size);
+#if defined(_WIN32) || defined(_WIN64)
+    // Reservation semantics, same as threads: commit stays at the default,
+    // pages commit on touch.
+    ctx->fiber = CreateFiberEx(0, (SIZE_T)resolved, FIBER_FLAG_FLOAT_SWITCH,
+                               __koral_vt_fiber_start, ctx);
+    if (ctx->fiber == NULL) {
+        return 1;
+    }
+#else
+    long page_l = sysconf(_SC_PAGESIZE);
+    uint64_t page = (page_l > 0) ? (uint64_t)page_l : 4096;
+    uint64_t usable = (resolved + page - 1) & ~(page - 1);
+    uint64_t total = usable + page;  // one guard page at the low end
+    void* base = mmap(NULL, (size_t)total, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        return 1;
+    }
+    if (mprotect(base, (size_t)page, PROT_NONE) != 0) {
+        munmap(base, (size_t)total);
+        return 1;
+    }
+    ctx->map_base = base;
+    ctx->map_size = total;
+    ctx->stack_low = (uint8_t*)base + page;
+    ctx->stack_high = (uint8_t*)base + total;
+    // Initial register frame at the top of the stack, laid out exactly as
+    // __koral_ctx_swap's saved frame; the ret slot lands on the trampoline.
+#if defined(__x86_64__)
+    // Trampoline entry must look like a plain call: rsp == 8 (mod 16).
+    uintptr_t* frame = (uintptr_t*)(uintptr_t)(ctx->stack_high - 72);
+    frame[0] = 0x1F80;  // default MXCSR
+    frame[1] = 0;       // r15
+    frame[2] = 0;       // r14
+    frame[3] = 0;       // r13
+    frame[4] = 0;       // r12
+    frame[5] = 0;       // rbx
+    frame[6] = 0;       // rbp
+    frame[7] = (uintptr_t)&__koral_vt_trampoline;
+    ctx->sp = frame;
+#else  // __aarch64__
+    uintptr_t* frame = (uintptr_t*)(uintptr_t)(ctx->stack_high - 160);
+    memset(frame, 0, 160);
+    frame[18] = 0;                                   // x29 (fp)
+    frame[19] = (uintptr_t)&__koral_vt_trampoline;   // x30 (lr)
+    ctx->sp = frame;
+#endif
+#endif
+    return 0;
+}
+
+void __koral_vt_swap_to(__koral_VtCtx* to) {
+    __koral_VtCtx* from =
+        (g_vt_current != NULL) ? g_vt_current : __koral_vt_worker_ctx();
+    if (to == from) {
+        return;
+    }
+    g_vt_current = to;
+#if defined(_WIN32) || defined(_WIN64)
+    (void)from;
+    SwitchToFiber(to->fiber);
+#else
+    __koral_ctx_swap(&from->sp, to->sp);
+#endif
+    // Resumed: whoever switched back already published us as current.
+}
+
+void __koral_vt_ctx_destroy(__koral_VtCtx* ctx) {
+    if (ctx == NULL || ctx == g_vt_current) {
+        return;  // never destroy the running one
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    if (ctx->fiber != NULL) {
+        DeleteFiber(ctx->fiber);
+    }
+#else
+    if (ctx->map_base != NULL) {
+        munmap(ctx->map_base, (size_t)ctx->map_size);
+    }
+#endif
+    memset(ctx, 0, sizeof(*ctx));
+}
 
 // ============================================================================
 // Generated main entry: run the emitted body on a policy stack

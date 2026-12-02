@@ -452,6 +452,26 @@ grep -q 'all_ok' "$WORK/stack_reserve_pin.out" || {
   echo "stack pin failed: stack request must be a reservation on Windows" >&2; exit 1; }
 echo "stack contract pins OK"
 
+# ── vthread context pins (P0, virtual-thread-design.md) ──────────────────────
+# One virtual thread = one full policy-sized stack + a saved register context.
+# Windows: Fiber API; POSIX: per-arch asm (x86_64/arm64, shared by Linux and
+# macOS). The overflow half pins that the classifier consults the CONTEXT's
+# stack bounds -- the pthread query answers for the carrier thread's stack once
+# the stack has switched -- so a runaway recursion on a virtual-thread stack
+# dies with the same one-line report a thread makes.
+say "vthread context pins"
+clang -I std tests/runtime-cases/vthread_ctx_pin.c std/koral_runtime.c \
+  -o "$WORK/vthread_ctx_pin$EXE" -Wno-everything -O1 $LINK_LIBS
+"$WORK/vthread_ctx_pin$EXE" > "$WORK/vthread_ctx_pin.out"
+grep -q 'all_ok' "$WORK/vthread_ctx_pin.out" || {
+  echo "vthread pin failed: mechanics or cost ceiling (see $WORK/vthread_ctx_pin.out)" >&2; exit 1; }
+if "$WORK/vthread_ctx_pin$EXE" overflow > "$WORK/vthread_ctx_pin_ov.out" 2> "$WORK/vthread_ctx_pin_ov.err"; then
+  echo "vthread pin failed: the small-stack recursion must overflow" >&2; exit 1
+fi
+grep -q 'Panic: stack overflow (thread: vt-overflow)' "$WORK/vthread_ctx_pin_ov.err" || {
+  echo "vthread pin failed: overflow on a virtual-thread stack must report 'Panic: stack overflow (thread: <name>)'" >&2; exit 1; }
+echo "vthread context pins OK"
+
 # ── samples ───────────────────────────────────────────────────────────────────
 say "samples"
 mkdir -p bin/samples

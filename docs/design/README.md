@@ -42,6 +42,7 @@
 | `numeric-families-design.md` | 整数家族（常规/回绕/预留饱和）如何划分、为何是内建类型而非包装；转换为何由目标类型决定；字面量为何一律编译期受检；浮点为何不设家族 | 具体写法与规则表 → `guide/document.md` §Numeric Casting；被替换的 `wrapping_*` 方法族 → `git log`；sealed trait → 另行独立交付 |
 | `cffi-design.md` | **CFFI 全集**：过界封闭集合、`type foreign` / `[N]T` / 函数指针、`let foreign` 引用/定义、C 名槽位、`#if`、原生构建集成——规则与取舍 | 用户向镜像 → `guide/document.md` §6（中英两份，改规则三处同批改）；manifest 通用 schema 与模块身份 → `module-design.md`；C mangling 前提 → `name-resolution.md` |
 | `concurrency-design.md` | **并发安全全集**：`sendable` 族声明形态与派生规则、跨界检查、对象锁语义、`unsafe` 契约、RC 分流、Drop 线程亲和、推荐并发模式 | 内存语义契约（`type`/`type mutable`/`Clone`/`Drop`）→ `type-semantics.md`；RC 头与对象布局 → `thin-pointer-design.md`；std 具体 API → `../api/std/`；用户向写法 → `guide/document.md` |
+| `virtual-thread-design.md` | **虚拟线程执行模型**：栈足式执行体、调度与阻塞点挂起、执行身份统一（main/任务/OS 线程/foreign 四入口）、CFFI 契约、与并发安全及五级分层的接口 | sendable 规则与锁语义 → `concurrency-design.md`；对象布局与 RC → `thin-pointer-design.md`；std 具体 API → `../api/std/`；用户向写法 → `guide/`（落地时） |
 
 ## 去重铁律
 
@@ -80,6 +81,7 @@ field-level；为何 `Clone` 浅不深；weak 为何不用 marker trait）。这
 | [`cffi-design.md`](cffi-design.md) —— CFFI（外部互操作与构建集成） | Implemented（2026-11-06：P1 声明语法、P2 原生构建、P3 条件编译全部落地） | [`cffi-design-implementation.md`](../implementation/cffi-design-implementation.md) | 2026-11-05 |
 | [`concurrency-design.md`](concurrency-design.md) —— 并发安全（sendable 族与对象锁） | Implemented（2026-11-10：P1–P6 全部落地，含对象锁重设计与 ARC 优化） | 文内 `## 实施` 一节（未单独拆出） | 2026-11-10 |
 | [`slice-design.md`](slice-design.md) —— 切片与统一存储块 | Accepted | [`../implementation/slice-design-implementation.md`](../implementation/slice-design-implementation.md)（分期规划，未开工） | 2026-11-27 |
+| [`virtual-thread-design.md`](virtual-thread-design.md) —— 虚拟线程（栈足式执行体与统一执行身份） | Accepted（2026-12-02 全部问题过闸：Q1 迁移即唤醒、Q5 等待层挂起化、Q7 set_os_thread、Q10 Fiber+POSIX asm、Q17 mac 提交后验证） | 无（未开工；分期见文内「实施」） | 2026-12-02 |
 
 新的设计落地后，把状态从 Draft 改成 Implemented，并在「对应实现记录」一栏补上链接。
 

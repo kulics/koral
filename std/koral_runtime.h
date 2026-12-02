@@ -352,6 +352,44 @@ uint64_t __koral_thread_current_id(void);
 void __koral_thread_yield(void);
 uint32_t __koral_hardware_concurrency(void);
 
+// ---- Virtual-thread execution contexts (virtual-thread-design.md P0 core) --
+// One virtual thread = one full policy-sized stack + a saved register context;
+// parking/resuming lands at blocking points (the P0 core here is just the
+// switch). Platform backends: Windows Fiber API (the system keeps TEB stack
+// bounds and SEH in sync) and per-arch assembly on POSIX (x86_64 SysV /
+// arm64 AAPCS64, shared by Linux and macOS). The context carries its stack
+// bounds because the overflow classifier needs them: once the stack has
+// switched, the pthread query answers for the carrier thread's stack.
+typedef struct __koral_VtCtx {
+    void* sp;                        // POSIX: saved-stack-pointer slot
+    void* fiber;                     // Windows: LPVOID fiber handle
+    uint8_t* stack_low;              // usable-stack low bound (guard below)
+    uint8_t* stack_high;             // one past the top
+    void* map_base;                  // POSIX: mmap base (guard included)
+    uint64_t map_size;               // POSIX: mmap total length
+    struct __koral_VtCtx* return_to; // where the entry function returns to
+    void (*fn)(void*);
+    void* arg;
+    uint32_t finished;
+    uint32_t reserved;
+} __koral_VtCtx;
+
+// The currently running execution context (virtual thread, or the carrier
+// thread's own worker context). NULL until the first switch on this thread.
+__koral_VtCtx* __koral_vt_current(void);
+
+// Create a virtual-thread context: policy stack (stack_size 0 = 8MB default;
+// floor and page rounding exactly like threads) + one guard page, entry frame
+// set up so the first switch-in runs fn(arg) and returns to the creator's
+// context. Returns 0 on success.
+int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
+                              void (*fn)(void*), void* arg);
+// Switch in `to` (the caller's context is saved; it resumes when someone
+// switches back to it).
+void __koral_vt_swap_to(__koral_VtCtx* to);
+// Free a finished (or never-switched) context. Never destroys the running one.
+void __koral_vt_ctx_destroy(__koral_VtCtx* ctx);
+
 // ARC 快路径内联。
 // Swift/LLVM 的 ARC 优化（`ARCOptimizer`、ARC contraction）能消掉冗余的
 // retain/release 对，前提是优化器看得见这两个函数。原先它们是外部函数，
