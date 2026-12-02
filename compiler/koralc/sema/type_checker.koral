@@ -99,6 +99,9 @@ type mutable TypeCheckerStorage(
     /// 定义期记录（型身份在定义域定型），用点物化签名时按调用方文件的
     /// using 边验可达性——窄导入诊断的镜像（见 SignatureNamedUse）。
     mutable trait_signature_named_uses: Dict[String, List[SignatureNamedUse]],
+    /// 模式/解构位的抑制计数：>0 时枚举案载荷的窄导入检查静默（解构位不带
+    /// 类型义务）。构造位不挂抑制。
+    mutable signature_use_check_suppressed: Int,
     mutable generic_templates: GenericTemplateRegistry,
     mutable instantiation_requests: Set[InstantiationRequest],
     mutable import_graph: Option[ImportGraph],
@@ -375,6 +378,7 @@ given TypeChecker {
             Dict[DefId, List[TypeParameterDecl]].new(),
             Dict[SourceSpan, DefaultLiteralRecord].new(),
             Dict[String, List[SignatureNamedUse]].new(),
+            0,
             GenericTemplateRegistry.new(),
             Set[InstantiationRequest].new(),
             Option[ImportGraph].None(),
@@ -3903,8 +3907,16 @@ given TypeChecker {
                 } else when resolved_type in {
                     .EnumType(def_id) then {
                         let mutable template_cases = List[TemplateCase].new();
+                        // 泛型枚举案载荷的窄导入记账（构造位规则，键
+                        // "enum#<声明id>#<案名>"；与 struct# 同表）。模式/
+                        // 穷尽性位的检查挂抑制。
+                        let mutable enum_bound = Dict[String, Type].new();
+                        for tp in type_params then {
+                            enum_bound.insert(tp.name, Type.GenericParameter(tp.name));
+                        };
                         for case_ in cases then {
                             let mutable template_params = List[TemplateParam].new();
+                            let mutable case_named_uses = List[SignatureNamedUse].new();
                             for field in case_.fields then {
                                 template_params.push(
                                     TemplateParam(
@@ -3915,7 +3927,16 @@ given TypeChecker {
                                         field.default_value,
                                     ),
                                 );
+                                self.collect_signature_named_uses(
+                                    field.type_name,
+                                    enum_bound,
+                                    case_named_uses,
+                                );
                             };
+                            self.storage.trait_signature_named_uses.insert(
+                                "enum#\(def_id.id)#\(case_.name)",
+                                case_named_uses,
+                            );
                             template_cases.push(
                                 TemplateCase(case_.name, template_params),
                             );

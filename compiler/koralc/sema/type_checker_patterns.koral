@@ -497,6 +497,11 @@ given TypeChecker {
         subject_type: Type,
         scope: Scope,
     ): TypedPattern = {
+        // 解构位不带类型义务：模式族的案载荷/字段解析不触发窄导入检查。
+        self.storage.signature_use_check_suppressed += 1;
+        defer {
+            self.storage.signature_use_check_suppressed -= 1;
+        };
         // `?name` / `?TypeName(name)` unpacks a weak reference. When the
         // subject has already been upgraded to `Option[T]`, lower to
         // `Option.Some(name)`; when it is still a weak handle, extract the
@@ -1025,6 +1030,11 @@ given TypeChecker {
         subject_type: Type,
         scope: Scope,
     ): List[Pair[String, Type]] = {
+        // 解构位不带类型义务：模式族的案载荷/字段解析不触发窄导入检查。
+        self.storage.signature_use_check_suppressed += 1;
+        defer {
+            self.storage.signature_use_check_suppressed -= 1;
+        };
         let mutable bound = List[Pair[String, Type]].new();
         when pattern in {
             .Variable(name, is_mutable, span) then {
@@ -1333,6 +1343,11 @@ given TypeChecker {
         subject_type: Type,
         scope: Scope,
     ): Void = {
+        // 解构位不带类型义务：模式族的案载荷/字段解析不触发窄导入检查。
+        self.storage.signature_use_check_suppressed += 1;
+        defer {
+            self.storage.signature_use_check_suppressed -= 1;
+        };
         when pattern in {
             .Variable(name, is_mutable, span) then {
                 if not (name == "_") then {
@@ -1708,7 +1723,36 @@ given TypeChecker {
         return enum_tail == pattern_tail;
     };
 
+    /// 枚举案载荷的窄导入检查（构造位规则）：记录表按 (枚举声明, 案名) 入账
+    /// （定义期定身份、定义处 span 责备），此处按调用方文件验可达。模式/
+    /// 穷尽性位的调用方挂抑制（解构位不带类型义务，同字段访问）。
+    check_enum_case_signature_uses(self, subject_type: Type, case_name: String): Void = {
+        if self.storage.signature_use_check_suppressed > 0 then {
+            return;
+        };
+        let inner_type = when subject_type in {
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
+            or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
+            or .MutableWeakReferenceType(inner) then inner,
+            _ then subject_type,
+        };
+        let map_key = when inner_type in {
+            .EnumType(DefId(def_id)) then Option[String].Some("enum#\(def_id)#\(case_name)"),
+            .GenericEnum(template_def_id, _) then when self.storage.generic_templates.enum_by_def_id(
+                template_def_id,
+            ) in {
+                .Some(t) then Option[String].Some("enum#\(t.def_id.id)#\(case_name)"),
+                .None() then Option[String].None(),
+            },
+            _ then Option[String].None(),
+        };
+        if map_key is .Some(key) then {
+            self.check_signature_named_uses(key);
+        };
+    };
+
     get_enum_case_field_types(self, subject_type: Type, case_name: String): List[Type] = {
+        self.check_enum_case_signature_uses(subject_type, case_name);
         let inner_type = when subject_type in {
             .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
             or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
@@ -1764,6 +1808,7 @@ given TypeChecker {
         subject_type: Type,
         case_name: String,
     ): List[FunctionParamSpec] = {
+        self.check_enum_case_signature_uses(subject_type, case_name);
         let inner_type = when subject_type in {
             .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
             or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)

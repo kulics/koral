@@ -362,10 +362,15 @@ extension TypeChecker {
         // Resolve case parameter types with substitution
         cases = try template.cases.map { caseDef in
           let resolvedParams: [(name: String, type: Type, access: AccessModifier, named: Bool, defaultValue: ExpressionNode?)] = try caseDef.parameters.map { param in
+            // 解构位不带类型义务（书面位置则，同字段访问）：载荷类型归声明
+            // 那张表管（声明期已验过），写模式的人不必导入它。
             let resolvedType = try withNewScope {
               for (paramName, paramType) in substitution {
                 try currentScope.defineType(paramName, type: paramType)
               }
+              let outerSkipImport = skipImportVisibility
+              skipImportVisibility = true
+              defer { skipImportVisibility = outerSkipImport }
               return try resolveTypeNode(param.type)
             }
             return (name: param.name, type: resolvedType, access: AccessModifier.public, named: param.named, defaultValue: param.defaultValue)
@@ -564,10 +569,14 @@ extension TypeChecker {
         
         // Resolve member types with substitution
         members = try template.parameters.map { param in
+          // 解构位不带类型义务（同上）。
           let resolvedType = try withNewScope {
             for (paramName, paramType) in substitution {
               try currentScope.defineType(paramName, type: paramType)
             }
+            let outerSkipImport = skipImportVisibility
+            skipImportVisibility = true
+            defer { skipImportVisibility = outerSkipImport }
             return try resolveTypeNode(param.type)
           }
           let fieldAccess = param.access
@@ -811,10 +820,14 @@ extension TypeChecker {
       var resolved: [(name: String, type: Type, access: AccessModifier, named: Bool, defaultValue: ExpressionNode?)] = []
       resolved.reserveCapacity(template.parameters.count)
       for param in template.parameters {
+        // 解构位不带类型义务（同上）。
         let resolvedType = try withNewScope {
           for (paramName, paramType) in substitution {
             try currentScope.defineType(paramName, type: paramType)
           }
+          let outerSkipImport = skipImportVisibility
+          skipImportVisibility = true
+          defer { skipImportVisibility = outerSkipImport }
           return try resolveTypeNode(param.type)
         }
         resolved.append((name: param.name, type: resolvedType, access: param.access, named: param.named, defaultValue: param.defaultValue))

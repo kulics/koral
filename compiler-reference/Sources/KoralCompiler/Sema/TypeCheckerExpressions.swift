@@ -4276,18 +4276,21 @@ extension TypeChecker {
         }
       }
       
-      // Resolve case parameter types with substitution
-      let resolvedCases: [EnumCase] = try template.cases.map { caseDef in
-        let resolvedParams: [(name: String, type: Type, access: AccessModifier, named: Bool, defaultValue: ExpressionNode?)] = try caseDef.parameters.map { param in
-          let resolvedType = try withNewScope {
-            for (paramName, paramType) in substitution {
-              try currentScope.defineType(paramName, type: paramType)
+      // Resolve case parameter types with substitution. 构造位的载荷类型按
+      // 写构造的文件验可达（书面位置则，同 inferGenericStructConstruction）。
+      let resolvedCases: [EnumCase] = try withConstructionSourceFile(span) {
+        try template.cases.map { caseDef in
+          let resolvedParams: [(name: String, type: Type, access: AccessModifier, named: Bool, defaultValue: ExpressionNode?)] = try caseDef.parameters.map { param in
+            let resolvedType = try withNewScope {
+              for (paramName, paramType) in substitution {
+                try currentScope.defineType(paramName, type: paramType)
+              }
+              return try resolveTypeNode(param.type)
             }
-            return try resolveTypeNode(param.type)
+            return (name: param.name, type: resolvedType, access: AccessModifier.public, named: param.named, defaultValue: param.defaultValue)
           }
-          return (name: param.name, type: resolvedType, access: AccessModifier.public, named: param.named, defaultValue: param.defaultValue)
+          return EnumCase(name: caseDef.name, parameters: resolvedParams)
         }
-        return EnumCase(name: caseDef.name, parameters: resolvedParams)
       }
       cases = resolvedCases
       
@@ -5289,13 +5292,15 @@ extension TypeChecker {
         }
         
         if let c = template.cases.first(where: { $0.name == memberName }) {
-          let resolvedParams = try withNewScope {
-            for (paramName, paramType) in substitution {
-              try currentScope.defineType(paramName, type: paramType)
-            }
-            return try c.parameters.map { param -> Parameter in
-              let paramType = try resolveTypeNode(param.type)
-              return Parameter(type: paramType, kind: .byVal)
+          let resolvedParams = try withConstructionSourceFile(callee.span) {
+            try withNewScope {
+              for (paramName, paramType) in substitution {
+                try currentScope.defineType(paramName, type: paramType)
+              }
+              return try c.parameters.map { param -> Parameter in
+                let paramType = try resolveTypeNode(param.type)
+                return Parameter(type: paramType, kind: .byVal)
+              }
             }
           }
           
@@ -5437,13 +5442,15 @@ extension TypeChecker {
             substitution[param.name] = typeArgs[index]
           }
 
-          let resolvedParams = try withNewScope {
-            for (paramName, paramType) in substitution {
-              try currentScope.defineType(paramName, type: paramType)
-            }
-            return try c.parameters.map { param -> Parameter in
-              let paramType = try resolveTypeNode(param.type)
-              return Parameter(type: paramType, kind: .byVal)
+          let resolvedParams = try withConstructionSourceFile(callee.span) {
+            try withNewScope {
+              for (paramName, paramType) in substitution {
+                try currentScope.defineType(paramName, type: paramType)
+              }
+              return try c.parameters.map { param -> Parameter in
+                let paramType = try resolveTypeNode(param.type)
+                return Parameter(type: paramType, kind: .byVal)
+              }
             }
           }
 
@@ -5513,13 +5520,15 @@ extension TypeChecker {
         }
 
         if let c = template.cases.first(where: { $0.name == memberName }) {
-          let resolvedParams = try withNewScope {
-            for (paramName, paramType) in substitution {
-              try currentScope.defineType(paramName, type: paramType)
-            }
-            return try c.parameters.map { param -> Parameter in
-              let paramType = try resolveTypeNode(param.type)
-              return Parameter(type: paramType, kind: .byVal)
+          let resolvedParams = try withConstructionSourceFile(callee.span) {
+            try withNewScope {
+              for (paramName, paramType) in substitution {
+                try currentScope.defineType(paramName, type: paramType)
+              }
+              return try c.parameters.map { param -> Parameter in
+                let paramType = try resolveTypeNode(param.type)
+                return Parameter(type: paramType, kind: .byVal)
+              }
             }
           }
 
@@ -6157,14 +6166,17 @@ extension TypeChecker {
         substitution[param.name] = resolvedArgs[i]
       }
       
-      // Resolve member types with substitution
-      let memberTypes = try withNewScope {
-        for (paramName, paramType) in substitution {
-          try currentScope.defineType(paramName, type: paramType)
-        }
-        return try template.parameters.map { param -> (name: String, type: Type, mutable: Bool) in
-          let fieldType = try resolveTypeNode(param.type)
-          return (name: param.name, type: fieldType, mutable: param.mutable)
+      // Resolve member types with substitution. 构造位的字段类型按写构造
+      // 的文件验可达（书面位置则，同 inferGenericStructConstruction）。
+      let memberTypes = try withConstructionSourceFile(span) {
+        try withNewScope {
+          for (paramName, paramType) in substitution {
+            try currentScope.defineType(paramName, type: paramType)
+          }
+          return try template.parameters.map { param -> (name: String, type: Type, mutable: Bool) in
+            let fieldType = try resolveTypeNode(param.type)
+            return (name: param.name, type: fieldType, mutable: param.mutable)
+          }
         }
       }
 
@@ -7384,11 +7396,16 @@ extension TypeChecker {
         
         // Check if it's a enum case constructor
         if let c = template.cases.first(where: { $0.name == memberName }) {
+          // 同访问位规则：载荷类型归声明那张表，路径本身不带类型义务（这里
+          // 解析只为诊断铺路，下一行就把「构造器作值」拒掉）。
           let resolvedParams = try withNewScope {
             for (paramName, paramType) in substitution {
               try currentScope.defineType(paramName, type: paramType)
             }
             return try c.parameters.map { param -> Parameter in
+              let outerSkipImport = skipImportVisibility
+              skipImportVisibility = true
+              defer { skipImportVisibility = outerSkipImport }
               let paramType = try resolveTypeNode(param.type)
               return Parameter(type: paramType, kind: .byVal)
             }
@@ -7506,10 +7523,15 @@ extension TypeChecker {
                 "Cannot access \(accessLabel) field '\(memberName)' of type '\(Type.spelling(tplDefId))'"
               ), span: currentSpan)
             }
+            // 访问位不带类型义务（书面位置则）：字段的类型归声明自己那张
+            // 导入表管（声明期已验过），取字段值的人不必导入它。
             let memberType = try withNewScope {
               for (paramName, paramType) in substitution {
                 try currentScope.defineType(paramName, type: paramType)
               }
+              let outerSkipImport = skipImportVisibility
+              skipImportVisibility = true
+              defer { skipImportVisibility = outerSkipImport }
               return try resolveTypeNode(param.type)
             }
             let sym = makeLocalSymbol(
@@ -7810,11 +7832,15 @@ extension TypeChecker {
         }
         
         if let c = template.cases.first(where: { $0.name == memberName }) {
+          // 同访问位规则：载荷类型归声明那张表（解析只为下一行的诊断铺路）。
           let resolvedParams = try withNewScope {
             for (paramName, paramType) in substitution {
               try currentScope.defineType(paramName, type: paramType)
             }
             return try c.parameters.map { param -> Parameter in
+              let outerSkipImport = skipImportVisibility
+              skipImportVisibility = true
+              defer { skipImportVisibility = outerSkipImport }
               let paramType = try resolveTypeNode(param.type)
               return Parameter(type: paramType, kind: .byVal)
             }
@@ -10112,11 +10138,18 @@ extension TypeChecker {
             ), span: currentSpan)
           }
           
-          // Resolve member type with substitution
+          // Resolve member type with substitution. The field's type is the
+          // DECL's business -- its own file validated the import at
+          // declaration time (书面位置则：访问位不带类型义务，取字段值的人
+          // 不必导入字段的类型)。重解析的是模板声明里写的节点，导入检查
+          // 问写它的人那张表，也就是声明自己那张——它已经放行过。
           let memberType = try withNewScope {
             for (paramName, paramType) in substitution {
               try currentScope.defineType(paramName, type: paramType)
             }
+            let outerSkipImport = skipImportVisibility
+            skipImportVisibility = true
+            defer { skipImportVisibility = outerSkipImport }
             return try resolveTypeNode(param.type)
           }
 

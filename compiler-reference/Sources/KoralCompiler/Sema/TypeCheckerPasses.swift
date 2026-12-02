@@ -4311,7 +4311,12 @@ extension TypeChecker {
           try recordGenericTraitBounds(info.method.typeParameters)
 
           try currentScope.defineType("Self", type: type)
-          let (typedBody, _) = try checkFunctionBody(info.params, info.returnType, info.method.body)
+          // 体随声明的文件（书面位置则）：体里的名字按写体的那张导入表
+          // 管，不问正在检查的实例化单位（conformance 物化位会把被调方
+          // 内部的名字变成调用方的导入义务）。
+          let (typedBody, _) = try withConstructionSourceFile(info.method.body.span) {
+            try checkFunctionBody(info.params, info.returnType, info.method.body)
+          }
           return typedBody
         }
 
@@ -5084,7 +5089,11 @@ extension TypeChecker {
             currentScope.define(parameterName, parameter.type, mutable: mutable)
           }
 
-          let (body, _) = try checkFunctionBody(info.parameters, info.returnType, info.method.body)
+          // 体随声明的文件（同上）：工具体在接收者物化位重查，名字义务
+          // 归体自己的文件。
+          let (body, _) = try withConstructionSourceFile(info.method.body.span) {
+            try checkFunctionBody(info.parameters, info.returnType, info.method.body)
+          }
           return body
         }
 
