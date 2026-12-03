@@ -425,9 +425,7 @@ static int test_rwlock(void) {
 
 static void blocking_body(void* arg) {
     (void)arg;
-    __koral_vt_run_blocking_begin();
     os_sleep_ms(30);  // an un-parkable foreign-style block
-    __koral_vt_run_blocking_end();
 }
 
 static int test_run_blocking(void) {
@@ -447,7 +445,32 @@ static int test_run_blocking(void) {
     return 0;
 }
 
-int main(void) {
+
+// The 2026-12-03 model: concurrent bodies need a thread group, and a raw C
+// main has none -- run the test body inside a parallel root so the group
+// exists. (Koral programs always have one: __koral_run_main builds it.)
+static int (*g_root_fn)(void);
+static int g_root_code;
+static void root_entry(void* arg) {
+    (void)arg;
+    g_root_code = g_root_fn();
+}
+static int run_in_group(int (*fn)(void)) {
+    g_root_fn = fn;
+    uint8_t* h = NULL;
+    uint64_t t = 0;
+    struct __koral_Closure c;
+    c.fn = (void*)root_entry;
+    c.env = NULL;
+    c.drop = NULL;
+    if (__koral_spawn_parallel(&h, &t, c, 0) != 0) {
+        return 2;
+    }
+    (void)__koral_thread_join(h);
+    return g_root_code;
+}
+
+static int test_main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     int rc = 0;
     rc |= test_mutex_storm();
@@ -463,3 +486,5 @@ int main(void) {
     }
     return rc;
 }
+
+int main(void) { return run_in_group(test_main); }

@@ -4488,15 +4488,15 @@ private final class MIRFunctionBuilder {
       return .nullPtr(resultType: resultType)
     case .fixedArrayLiteral(let resultType, let elements):
       return .fixedArrayLiteral(resultType: resultType, elements: elements.map { lowerValue($0) })
-    case .spawnThread(let outHandle, let outTid, let closure, let stackSize):
-      return .spawnThread(
+    case .spawnParallel(let outHandle, let outTid, let closure, let stackSize):
+      return .spawnParallel(
         outHandle: lowerValue(outHandle),
         outTid: lowerValue(outTid),
         closure: lowerValue(closure),
         stackSize: lowerValue(stackSize)
       )
-    case .spawnVThread(let outHandle, let outTid, let closure, let stackSize):
-      return .spawnVThread(
+    case .spawnConcurrent(let outHandle, let outTid, let closure, let stackSize):
+      return .spawnConcurrent(
         outHandle: lowerValue(outHandle),
         outTid: lowerValue(outTid),
         closure: lowerValue(closure),

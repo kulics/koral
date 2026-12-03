@@ -344,13 +344,16 @@ uint64_t __koral_wrapping_bits_from_f64(double v, unsigned width_bits, const cha
 #define KORAL_DEFAULT_STACK_SIZE ((uint64_t)8 * 1024 * 1024)
 #define KORAL_MIN_STACK_SIZE ((uint64_t)64 * 1024)
 
-int32_t __koral_spawn_thread(uint8_t** out_handle, uint64_t* out_tid,
-                             struct __koral_Closure closure, uint64_t stack_size);
-// Spawn a POOLED virtual thread running the closure (the Task.spawn default).
-// Same handle/semantics as spawn_thread: join/try_wait/detach park instead of
-// blocking the caller's worker. Returns 0 on success.
-int32_t __koral_spawn_vthread(uint8_t** out_handle, uint64_t* out_tid,
-                              struct __koral_Closure closure, uint64_t stack_size);
+// Task.parallel's runtime face (2026-12-03 model): a NEW OS thread whose
+// group hosts one body running the closure, plus any concurrent bodies it
+// spawns. The thread exits when its group drains. Returns 0 on success.
+int32_t __koral_spawn_parallel(uint8_t** out_handle, uint64_t* out_tid,
+                               struct __koral_Closure closure, uint64_t stack_size);
+// Task.concurrent's runtime face: a body in the CURRENT thread's group (bodies
+// never migrate -- the home group is fixed at creation). Same handle/semantics
+// as spawn_parallel: join/try_wait/detach park. Returns 0 on success.
+int32_t __koral_spawn_concurrent(uint8_t** out_handle, uint64_t* out_tid,
+                                 struct __koral_Closure closure, uint64_t stack_size);
 int32_t __koral_thread_join(uint8_t* handle);
 void __koral_thread_detach(uint8_t* handle);
 uint64_t __koral_thread_current_id(void);
@@ -387,8 +390,8 @@ typedef struct __koral_VtCtx {
     uint32_t kind;                    // 0 = worker carrier, 1 = pooled, 2 = bound
     uint32_t park_state;              // 0 = running, 1 = parking (switch out in flight), 2 = parked (scheduler lock)
     uint32_t permit;                  // unpark-before-park permit (scheduler lock)
-    uint32_t pinned;                  // P2b pin API: waits block the carrier,
-                                      // the vthread never migrates
+    void* home;                       // this body's thread group (2026-12-03
+                                      // model); NULL = foreign/ad-hoc entry
     uint32_t in_runqueue;
     struct __koral_VtCtx* rq_next;    // run-queue link
     void* completion;                 // thread-handle to publish finish (or NULL)
@@ -435,11 +438,9 @@ int32_t __koral_vt_spawn(struct __koral_VtCtx* ctx, uint64_t stack_size,
 void __koral_vt_yield_now(void);
 // Timed sleep on the scheduler timer (parks; does not block a worker).
 void __koral_vt_sleep_ms(uint64_t ms);
-// Compensation bracket for long blocking calls (foreign/OS calls that cannot
-// park): begin() grows the pool by one temporary worker so the pool keeps
-// capacity while the calling worker blocks; end() retires it.
-void __koral_vt_run_blocking_begin(void);
-void __koral_vt_run_blocking_end(void);
+// (run_blocking compensation retired with the worker pool, 2026-12-03:
+// blocking a body stalls its thread group by contract -- long blocking calls
+// belong in Task.parallel.)
 
 // ARC 快路径内联。
 // Swift/LLVM 的 ARC 优化（`ARCOptimizer`、ARC contraction）能消掉冗余的

@@ -101,27 +101,32 @@ public let unsafe intrinsic deinit_memory[T: Any](p: *mutable T): Void;
 /// Moves the value out of `p` and leaves the memory uninitialized.
 public let unsafe intrinsic take_memory[T: Any](p: *mutable T): T;
 
-/// Creates a new OS thread executing the given closure.
+/// Creates a NEW OS thread whose group hosts one body executing the given
+/// closure (Task.parallel's runtime face; see virtual-thread-design.md
+/// 2026-12-03 model). The thread exits when its group drains.
 /// A `stack_size` of 0 selects the unified default (8MB) on every platform;
 /// requests below the platform floor (64KB) clamp up to it instead of falling
 /// back to the default.
 /// Returns 0 on success, non-zero on failure.
-/// The closure is passed by value to the C runtime which invokes and releases it.
-protected let intrinsic spawn_thread(
+/// The closure is passed by value to the C runtime which invokes and releases
+/// it. The sendable gate lives on the public constructors (Task.parallel /
+/// run_parallel_task); the plumbing here is type-erased.
+protected let intrinsic spawn_parallel(
     out_handle: *mutable *mutable UInt8,
     out_tid: *mutable UInt64,
-    f: sendable () -> Void,
+    f: () -> Void,
     stack_size: UInt64,
 ): Int32;
 
-/// Creates a new pooled virtual thread executing the given closure (the
-/// default execution entity; see virtual-thread-design.md). Stack policy,
-/// failure contract and closure passing are identical to spawn_thread; the
-/// returned handle joins/try_waits by parking instead of blocking a worker.
-protected let intrinsic spawn_vthread(
+/// Creates a body in the CURRENT thread's group executing the given closure
+/// (Task.concurrent's runtime face). Bodies never migrate; the returned handle
+/// joins/try_waits by parking. Stack policy, failure contract and closure
+/// passing are identical to spawn_parallel. The non-sendable-capture gate
+/// lives on the public constructors (Task.concurrent / run_concurrent_task).
+protected let intrinsic spawn_concurrent(
     out_handle: *mutable *mutable UInt8,
     out_tid: *mutable UInt64,
-    f: sendable () -> Void,
+    f: () -> Void,
     stack_size: UInt64,
 ): Int32;
 

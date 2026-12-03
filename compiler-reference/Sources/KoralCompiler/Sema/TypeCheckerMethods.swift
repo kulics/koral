@@ -2169,7 +2169,7 @@ extension TypeChecker {
   }
 
   // The intrinsics whose DECLARATIONS hide them from code outside the std
-  // package (`spawn_thread` is `protected`; `alloc_bytes` is module-internal
+  // package (`spawn_parallel` is `protected`; `alloc_bytes` is module-internal
   // to `std/string`): raw-name dispatch must not hand them out where their
   // declarations would not resolve -- as if undeclared, the §3.3 rule the
   // access filter enforces for ordinary lookup. Falling through produces
@@ -2177,7 +2177,7 @@ extension TypeChecker {
   // same-named declaration, which the dispatch must not hijack. Mirrored in
   // koralc's `nonpublic_intrinsic_names_contain`.
   private static let nonpublicIntrinsicNames: Set<String> = [
-    "alloc_bytes", "spawn_thread", "spawn_vthread", "alloc_block", "empty_block",
+    "alloc_bytes", "spawn_parallel", "spawn_concurrent", "alloc_block", "empty_block",
   ]
 
   func checkIntrinsicCall(name: String, arguments: [ExpressionNode]) throws
@@ -2270,7 +2270,7 @@ extension TypeChecker {
       try requireDerefablePointee(elementType, operation: "take_memory", spelledType: "*mutable")
       return .intrinsicCall(.takeMemory(ptr: ptr))
 
-    case "spawn_thread", "spawn_vthread":
+    case "spawn_parallel", "spawn_concurrent":
       guard arguments.count == 4 else {
         throw SemanticError.invalidArgumentCount(function: name, expected: 4, got: arguments.count)
       }
@@ -2292,10 +2292,10 @@ extension TypeChecker {
       guard stackSize.type == .uint64 else {
         throw SemanticError(.generic("\(name): fourth argument must be UInt64"))
       }
-      if name == "spawn_vthread" {
-        return .intrinsicCall(.spawnVThread(outHandle: outHandle, outTid: outTid, closure: closure, stackSize: stackSize))
+      if name == "spawn_concurrent" {
+        return .intrinsicCall(.spawnConcurrent(outHandle: outHandle, outTid: outTid, closure: closure, stackSize: stackSize))
       }
-      return .intrinsicCall(.spawnThread(outHandle: outHandle, outTid: outTid, closure: closure, stackSize: stackSize))
+      return .intrinsicCall(.spawnParallel(outHandle: outHandle, outTid: outTid, closure: closure, stackSize: stackSize))
 
 
 

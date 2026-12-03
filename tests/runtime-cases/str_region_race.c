@@ -72,7 +72,7 @@ static void spawn(void (*fn)(void), uint8_t** out_handle) {
     closure.env = NULL;
     closure.drop = NULL;
     uint64_t tid = 0;
-    if (__koral_spawn_thread(out_handle, &tid, closure, 0) != 0) {
+    if (__koral_spawn_parallel(out_handle, &tid, closure, 0) != 0) {
         fprintf(stderr, "str_region_race: spawn failed\n");
         abort();
     }

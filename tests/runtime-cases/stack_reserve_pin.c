@@ -76,7 +76,7 @@ int main(void) {
         tids[i] = 0;
         // The unified default (8MB) on each thread: the size that must be a
         // reservation, not a commit.
-        if (__koral_spawn_thread(&handles[i], &tids[i], closure, 0) != 0) {
+        if (__koral_spawn_parallel(&handles[i], &tids[i], closure, 0) != 0) {
             printf("spawn_failed %d\n", i);
             return 1;
         }

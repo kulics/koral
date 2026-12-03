@@ -57,7 +57,7 @@ int main(void) {
         closure.fn = (void*)hammer;
         closure.env = NULL;
         closure.drop = NULL;
-        if (__koral_spawn_thread(&handles[t], &tid, closure, 0) != 0) {
+        if (__koral_spawn_parallel(&handles[t], &tid, closure, 0) != 0) {
             fprintf(stderr, "spawn failed\n");
             return 1;
         }
@@ -82,7 +82,7 @@ int main(void) {
     closure.env = NULL;
     closure.drop = NULL;
     atomic_store(&g_acquire_ok, 0);
-    if (__koral_spawn_thread(&handle, &tid, closure, 0) != 0) {
+    if (__koral_spawn_parallel(&handle, &tid, closure, 0) != 0) {
         fprintf(stderr, "spawn failed\n");
         return 1;
     }

@@ -639,13 +639,13 @@ given TypeChecker {
         );
     };
 
-    check_spawn_thread_intrinsic(
+    check_spawn_parallel_intrinsic(
         self,
         args: List[Expr],
         scope: Scope,
         name: String,
     ): Option[TypedExpr] = {
-        let is_vthread = name == "spawn_vthread";
+        let is_vthread = name == "spawn_concurrent";
         if args.count() != 4 then {
             return Option[TypedExpr].None();
         };
@@ -701,9 +701,9 @@ given TypeChecker {
             );
         };
         let intrinsic_node = if is_vthread then {
-            TypedIntrinsic.SpawnVThread(out_handle, out_tid, closure, stack_size)
+            TypedIntrinsic.SpawnConcurrent(out_handle, out_tid, closure, stack_size)
         } else {
-            TypedIntrinsic.SpawnThread(out_handle, out_tid, closure, stack_size)
+            TypedIntrinsic.SpawnParallel(out_handle, out_tid, closure, stack_size)
         };
         return Option[TypedExpr].Some(
             make_typed_expr(
@@ -1829,14 +1829,14 @@ given TypeChecker {
     };
 
     /// The intrinsics whose DECLARATIONS hide them from code outside the std
-    /// package (`spawn_thread` is `protected`; `alloc_bytes` is module-internal
+    /// package (`spawn_parallel` is `protected`; `alloc_bytes` is module-internal
     /// to `std/string`): raw-name dispatch must not hand them out where their
     /// declarations would not resolve -- as if undeclared, the §3.3 rule
     /// ordinary lookup enforces. Public intrinsics are user API and dispatch
     /// for everyone. Mirrored in the Swift reference's
     /// `nonpublicIntrinsicNames`.
     private nonpublic_intrinsic_names_contain(self, name: String): Bool = {
-        return name == "alloc_bytes" or name == "spawn_thread" or name == "spawn_vthread"
+        return name == "alloc_bytes" or name == "spawn_parallel" or name == "spawn_concurrent"
             or name == "alloc_block" or name == "empty_block";
     };
 
@@ -1909,12 +1909,12 @@ given TypeChecker {
             return self.check_compare_memory_intrinsic(args, scope);
         };
 
-        if intrinsic_name == "spawn_thread" then {
-            return self.check_spawn_thread_intrinsic(args, scope, "spawn_thread");
+        if intrinsic_name == "spawn_parallel" then {
+            return self.check_spawn_parallel_intrinsic(args, scope, "spawn_parallel");
         };
 
-        if intrinsic_name == "spawn_vthread" then {
-            return self.check_spawn_thread_intrinsic(args, scope, "spawn_vthread");
+        if intrinsic_name == "spawn_concurrent" then {
+            return self.check_spawn_parallel_intrinsic(args, scope, "spawn_concurrent");
         };
 
         if intrinsic_name == "take_memory" then {

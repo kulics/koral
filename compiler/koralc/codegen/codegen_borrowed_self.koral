@@ -641,7 +641,7 @@ let borrowed_self_walk_intrinsic(w: BorrowedSelfWalk, node: MIRIntrinsic): Void 
                 borrowed_self_walk_value(w, element, false);
             };
         },
-        .SpawnThread(out_handle, out_tid, closure, stack_size) or .SpawnVThread(out_handle, out_tid, closure, stack_size) then {
+        .SpawnParallel(out_handle, out_tid, closure, stack_size) or .SpawnConcurrent(out_handle, out_tid, closure, stack_size) then {
             borrowed_self_walk_value(w, out_handle, false);
             borrowed_self_walk_value(w, out_tid, false);
             borrowed_self_walk_value(w, closure, false);
@@ -932,7 +932,7 @@ private let atomic_addr_scan_intrinsic(
                 atomic_addr_scan_value(element, candidates, atomic_ids);
             };
         },
-        .SpawnThread(out_handle, out_tid, closure, stack_size) or .SpawnVThread(out_handle, out_tid, closure, stack_size) then {
+        .SpawnParallel(out_handle, out_tid, closure, stack_size) or .SpawnConcurrent(out_handle, out_tid, closure, stack_size) then {
             atomic_addr_scan_value(out_handle, candidates, atomic_ids);
             atomic_addr_scan_value(out_tid, candidates, atomic_ids);
             atomic_addr_scan_value(closure, candidates, atomic_ids);
@@ -1356,7 +1356,7 @@ let purity_walk_intrinsic(w: PurityWalk, node: MIRIntrinsic): Void = {
         or .DowngradeRef(_, _) or .UpgradeRef(_, _)
         or .TraitObjectMatches(_, _, _, _, _) or .TraitObjectDowncast(_, _)
         or .CopyMemory(_, _, _) or .MoveMemory(_, _, _)
-        or .InitMemory(_, _) or .SpawnThread(_, _, _, _) or .SpawnVThread(_, _, _, _) then {
+        or .InitMemory(_, _) or .SpawnParallel(_, _, _, _) or .SpawnConcurrent(_, _, _, _) then {
             // Memory-writing or pointer-taking: conservative.
             w.impure = true;
         },
@@ -1606,7 +1606,7 @@ private let move_type_drop_observable(tainted: Dict[UInt, Bool], t: Type): Bool 
 
 /// 析构体可见性走查（compute_observable_drop_defs 的上游）：一个函数的传递
 /// 调用闭包里能到达「时机可观察」的效应——foreign 调用、trait 派发、闭包、
-/// 原子、全局写、SpawnThread、显式 Drop 语句——就判可见。内在（含
+/// 原子、全局写、SpawnParallel、显式 Drop 语句——就判可见。内在（含
 /// deinit_memory 元素析构：那是类型实参通道，归下面的污染规则）与簿记
 /// 不算。`Block[T]` 的元素走查体因此是机械的，`TcpListener` 的关端口不是。
 type mutable DropVisibleWalk(
@@ -1718,7 +1718,7 @@ let compute_drop_body_visible_ids(codegen: CodeGen): Dict[UInt, Bool] = {
 /// given 的 trait 身份（`is_std_drop_impl`）。
 ///
 /// 根污染只收**时机可观察**的 Drop 实现（2026-11-28）：Drop 体自身的
-/// foreign/trait 派发/闭包/原子/全局写/SpawnThread/显式 Drop 是可见效应
+/// foreign/trait 派发/闭包/原子/全局写/SpawnParallel/显式 Drop 是可见效应
 /// （TcpListener 关端口、Timer 取消、用户打印都算）；**机械释放体**（只走
 /// 元素/存储析构的 `Block[T]`/容器族）不作根——它的可观察面就是元素析构，
 /// 由下面的类型实参规则传递（`List[MyBomb]` 照旧钉死、`List[String]` 可
@@ -2054,7 +2054,7 @@ private let move_walk_intrinsic(node: MIRIntrinsic, table: MoveUseTable): Void =
                 move_walk_value(element, table);
             };
         },
-        .SpawnThread(out_handle, out_tid, closure, stack_size) or .SpawnVThread(out_handle, out_tid, closure, stack_size) then {
+        .SpawnParallel(out_handle, out_tid, closure, stack_size) or .SpawnConcurrent(out_handle, out_tid, closure, stack_size) then {
             move_walk_value(out_handle, table);
             move_walk_value(out_tid, table);
             move_walk_value(closure, table);
@@ -2723,7 +2723,7 @@ private let slot_elision_count_intrinsic(
                 slot_elision_count_value(element, counts);
             };
         },
-        .SpawnThread(out_handle, out_tid, closure, stack_size) or .SpawnVThread(out_handle, out_tid, closure, stack_size) then {
+        .SpawnParallel(out_handle, out_tid, closure, stack_size) or .SpawnConcurrent(out_handle, out_tid, closure, stack_size) then {
             slot_elision_count_value(out_handle, counts);
             slot_elision_count_value(out_tid, counts);
             slot_elision_count_value(closure, counts);

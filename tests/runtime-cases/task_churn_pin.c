@@ -30,7 +30,7 @@ extern void* __koral_timer_context_create(void);
 extern void __koral_timer_context_cancel(void* c);
 extern void __koral_timer_context_destroy(void* c);
 extern int32_t __koral_timer_sleep(void* c, int64_t secs, int64_t nanos);
-extern int32_t __koral_spawn_vthread(uint8_t** out_handle, uint64_t* out_tid,
+extern int32_t __koral_spawn_parallel(uint8_t** out_handle, uint64_t* out_tid,
                                      struct __koral_Closure closure,
                                      uint64_t stack_size);
 extern int32_t __koral_thread_join(uint8_t* handle);
@@ -91,7 +91,7 @@ static uint8_t* spawn(void (*fn)(void*), void* env) {
     c.drop = NULL;
     uint8_t* handle = NULL;
     uint64_t tid = 0;
-    if (__koral_spawn_vthread(&handle, &tid, c, 0) != 0) {
+    if (__koral_spawn_parallel(&handle, &tid, c, 0) != 0) {
         printf("spawn_failed\n");
         exit(2);
     }

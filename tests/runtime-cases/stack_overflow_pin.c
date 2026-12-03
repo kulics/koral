@@ -67,7 +67,7 @@ int main(void) {
     closure.fn = (void*)overflow_body;
     closure.env = NULL;
     closure.drop = NULL;
-    if (__koral_spawn_thread(&handle, &tid, closure, 1) != 0) {
+    if (__koral_spawn_parallel(&handle, &tid, closure, 1) != 0) {
         printf("spawn_failed\n");
         return 2;
     }

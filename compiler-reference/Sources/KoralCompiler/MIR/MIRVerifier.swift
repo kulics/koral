@@ -412,7 +412,7 @@ final class MIRVerifier {
       for element in elements {
         try verifyValue(element, in: function, localIDs: localIDs)
       }
-    case .spawnThread(let outHandle, let outTid, let closure, let stackSize), .spawnVThread(let outHandle, let outTid, let closure, let stackSize):
+    case .spawnParallel(let outHandle, let outTid, let closure, let stackSize), .spawnConcurrent(let outHandle, let outTid, let closure, let stackSize):
       let localIDs = Set(function.locals.map(\.id))
       try verifyValue(outHandle, in: function, localIDs: localIDs)
       try verifyValue(outTid, in: function, localIDs: localIDs)

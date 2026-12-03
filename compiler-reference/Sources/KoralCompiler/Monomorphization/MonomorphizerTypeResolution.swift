@@ -1881,15 +1881,15 @@ extension Monomorphizer {
                 elements: elements.map { resolveTypesInExpression($0) }
             )
             
-        case .spawnThread(let outHandle, let outTid, let closure, let stackSize):
-            return .spawnThread(
+        case .spawnParallel(let outHandle, let outTid, let closure, let stackSize):
+            return .spawnParallel(
                 outHandle: resolveTypesInExpression(outHandle),
                 outTid: resolveTypesInExpression(outTid),
                 closure: resolveTypesInExpression(closure),
                 stackSize: resolveTypesInExpression(stackSize)
             )
-        case .spawnVThread(let outHandle, let outTid, let closure, let stackSize):
-            return .spawnVThread(
+        case .spawnConcurrent(let outHandle, let outTid, let closure, let stackSize):
+            return .spawnConcurrent(
                 outHandle: resolveTypesInExpression(outHandle),
                 outTid: resolveTypesInExpression(outTid),
                 closure: resolveTypesInExpression(closure),

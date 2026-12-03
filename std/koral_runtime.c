@@ -3347,9 +3347,7 @@ int32_t __koral_waitpid_wnowait(uint32_t pid) {
         wait_h = dup;
     }
     if (wait_h == NULL) return -1;
-    __koral_vt_run_blocking_begin();
     DWORD wait_result = WaitForSingleObject(wait_h, INFINITE);
-    __koral_vt_run_blocking_end();
     CloseHandle(wait_h);
     return (wait_result == WAIT_OBJECT_0) ? 0 : -1;
 #else
@@ -3357,20 +3355,16 @@ int32_t __koral_waitpid_wnowait(uint32_t pid) {
     // macOS 的 waitpid 直接 EINVAL。
     siginfo_t info;
     memset(&info, 0, sizeof(info));
-    __koral_vt_run_blocking_begin();
     while (waitid(P_PID, (pid_t)pid, &info, WEXITED | WNOWAIT) < 0) {
         if (errno == ECHILD) {
             // Already reaped elsewhere: treat as exited (the locked reap
             // will read the recorded status).
-            __koral_vt_run_blocking_end();
             return 0;
         }
         if (errno != EINTR) {
-            __koral_vt_run_blocking_end();
             return -1;
         }
     }
-    __koral_vt_run_blocking_end();
     return 0;
 #endif
 }
@@ -3871,18 +3865,15 @@ static uint64_t koral_maxrss_to_bytes(const struct rusage* ru) {
 int32_t __koral_waitpid(uint32_t pid) {
     // P3 long-tail compensation: waiting for a process is arbitrarily long,
     // so the carrier is fenced off with a compensation worker (run_blocking).
-    __koral_vt_run_blocking_begin();
 #if defined(_WIN32) || defined(_WIN64)
     HANDLE h = koral_process_handle_take((DWORD)pid);
     if (h == NULL) {
         h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
     }
     if (h == NULL) {
-        __koral_vt_run_blocking_end();
         return -1;
     }
     DWORD wait_result = WaitForSingleObject(h, INFINITE);
-    __koral_vt_run_blocking_end();
     CloseHandle(h);
     if (wait_result != WAIT_OBJECT_0) return -1;
     return 0;
@@ -3890,11 +3881,9 @@ int32_t __koral_waitpid(uint32_t pid) {
     int status;
     while (waitpid((pid_t)pid, &status, 0) < 0) {
         if (errno != EINTR) {
-            __koral_vt_run_blocking_end();
             return -1;
         }
     }
-    __koral_vt_run_blocking_end();
     return 0;
 #endif
 }
@@ -3906,9 +3895,7 @@ int32_t __koral_waitpid_full(uint32_t pid, int32_t* exit_code, int32_t* signal_n
         h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, (DWORD)pid);
     }
     if (h == NULL) return -1;
-    __koral_vt_run_blocking_begin();
     DWORD wait_result = WaitForSingleObject(h, INFINITE);
-    __koral_vt_run_blocking_end();
     if (wait_result != WAIT_OBJECT_0) {
         CloseHandle(h);
         return -1;
@@ -3933,14 +3920,11 @@ int32_t __koral_waitpid_full(uint32_t pid, int32_t* exit_code, int32_t* signal_n
 #else
     int status;
     struct rusage ru;
-    __koral_vt_run_blocking_begin();
     while (wait4((pid_t)pid, &status, 0, &ru) < 0) {
         if (errno != EINTR) {
-            __koral_vt_run_blocking_end();
             return -1;
         }
     }
-    __koral_vt_run_blocking_end();
     if (WIFEXITED(status)) {
         *exit_code = (int32_t)WEXITSTATUS(status);
         *signal_num = 0;
@@ -4758,12 +4742,10 @@ int32_t __koral_read_all_pipes(int32_t stdout_fd, int32_t stderr_fd,
                               uint8_t** out_stdout, uint64_t* out_stdout_len,
                               uint8_t** out_stderr, uint64_t* out_stderr_len,
                               int32_t* out_timed_out) {
-    __koral_vt_run_blocking_begin();
     int32_t r = __koral_read_all_pipes_impl(stdout_fd, stderr_fd, timeout_ms,
                                             out_stdout, out_stdout_len,
                                             out_stderr, out_stderr_len,
                                             out_timed_out);
-    __koral_vt_run_blocking_end();
     return r;
 }
 
@@ -5170,7 +5152,7 @@ static void __koral_stack_guard_install(void) {
 
 #if defined(__GNUC__) || defined(__clang__)
 // Load-time install: single-threaded programs are covered without ever
-// spawning. __koral_spawn_thread also installs lazily (belt and braces for
+// spawning. __koral_spawn_parallel also installs lazily (belt and braces for
 // toolchains without constructor support).
 __attribute__((constructor)) static void __koral_stack_guard_ctor(void) {
     __koral_stack_guard_install();
@@ -5220,59 +5202,8 @@ static uint64_t __koral_next_entity_id(void) {
 
 #if defined(_WIN32) || defined(_WIN64)
 
-// --- Windows thread trampoline ---
-static unsigned __stdcall __koral_thread_trampoline_win(void* arg) {
-    KoralThreadArgs* args = (KoralThreadArgs*)arg;
-    __koral_VtCtx* self = __koral_vt_ensure_bound();
-    self->id = args->id;
-    __koral_closure_invoke(&args->closure);
-    __koral_closure_release(args->closure);
-    __koral_thread_publish_finished(args->handle);
-    free(args);
-    return 0;
-}
-
-int32_t __koral_spawn_thread(uint8_t** out_handle, uint64_t* out_tid,
-                            struct __koral_Closure closure, uint64_t stack_size) {
-    KoralThreadArgs* args = (KoralThreadArgs*)malloc(sizeof(KoralThreadArgs));
-    if (!args) return -1;
-    KoralThreadHandle* hh = (KoralThreadHandle*)calloc(1, sizeof(KoralThreadHandle));
-    if (!hh) { free(args); return -1; }
-    hh->kind = 0;
-    hh->tid = __koral_next_entity_id();
-    hh->refs = 2;
-    args->closure = closure;
-    args->handle = hh;
-    args->id = hh->tid;
-    __koral_closure_retain(args->closure);
-    __koral_stack_guard_install();
-
-    // _beginthreadex, not CreateThread: the trampoline runs CRT code
-    // (malloc/free, stdio), and the CRT only cleans up its per-thread state
-    // for threads it created. The size parameter is `unsigned`, so requests
-    // above 4GB clamp -- far beyond anything Koral programs ask for. Without
-    // STACK_SIZE_PARAM_IS_A_RESERVATION the size is COMMITTED up front (8MB
-    // per thread times many threads exhausts the commit limit); with the flag
-    // it is a RESERVATION (the size also rounds up to the 64KB allocation
-    // granularity either way), and the pages commit only as they are touched.
-    uint64_t resolved = __koral_resolve_stack_size(stack_size);
-    if (resolved > 0xFFFFFFFFu) {
-        resolved = 0xFFFFFFFFu;
-    }
-    uintptr_t h = _beginthreadex(NULL, (unsigned)resolved,
-                                 __koral_thread_trampoline_win, args,
-                                 STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (h == 0) {
-        __koral_closure_release(args->closure);
-        free(args);
-        return -1;
-    }
-    hh->os_tid = (uint64_t)GetThreadId((HANDLE)h);
-    CloseHandle((HANDLE)h);  // reaped now: the completion state is the join surface
-    *out_handle = (uint8_t*)hh;
-    *out_tid = hh->tid;
-    return 0;
-}
+// (Task.parallel's spawn lives with the scheduler internals further down --
+// it needs the group machinery. Only the platform trampoline differs here.)
 
 
 // Bounded wait for thread exit without joining: 1 = finished within the
@@ -5322,19 +5253,8 @@ uint32_t __koral_hardware_concurrency(void) {
 // timed join. Two refs own the cell: the thread (releases at exit) and the
 // Thread value (releases at join success / detach). Free at zero.
 
-// --- POSIX thread trampoline ---
-static void* __koral_thread_trampoline_posix(void* arg) {
-    KoralThreadArgs* args = (KoralThreadArgs*)arg;
-    __koral_install_thread_altstack();
-    __koral_VtCtx* self = __koral_vt_ensure_bound();
-    self->id = args->id;
-    __koral_closure_invoke(&args->closure);
-    __koral_closure_release(args->closure);
-    __koral_thread_publish_finished(args->handle);
-    free(args);
-    __koral_release_thread_altstack();
-    return NULL;
-}
+// (Task.parallel's spawn and its trampoline live with the scheduler
+// internals further down -- they need the group machinery.)
 
 // macOS thread creation fails outright when the requested stack size is not a
 // page multiple, so the resolved size rounds UP to the system page size --
@@ -5349,63 +5269,6 @@ static uint64_t __koral_round_stack_to_page(uint64_t size) {
     }
     return size;
 }
-
-int32_t __koral_spawn_thread(uint8_t** out_handle, uint64_t* out_tid,
-                            struct __koral_Closure closure, uint64_t stack_size) {
-    KoralThreadArgs* args = (KoralThreadArgs*)malloc(sizeof(KoralThreadArgs));
-    if (!args) return -1;
-    KoralThreadHandle* hh = (KoralThreadHandle*)calloc(1, sizeof(KoralThreadHandle));
-    if (!hh) {
-        free(args);
-        return -1;
-    }
-    hh->kind = 0;
-    hh->tid = __koral_next_entity_id();
-    hh->refs = 2;
-    args->closure = closure;
-    args->handle = hh;
-    args->id = hh->tid;
-    __koral_closure_retain(args->closure);
-    __koral_stack_guard_install();
-
-    // Resolve the size once, here: 0 -> the unified default, tiny requests
-    // clamp up to the floor, then the result rounds up to a page multiple.
-    // A rejected setstacksize must fail the spawn -- silently handing the
-    // thread the platform default is what made set_stack_size a lie on Linux
-    // (EINVAL below PTHREAD_STACK_MIN).
-    uint64_t resolved = __koral_round_stack_to_page(__koral_resolve_stack_size(stack_size));
-    pthread_attr_t attr;
-    if (pthread_attr_init(&attr) != 0) {
-        free(hh);
-        __koral_closure_release(args->closure);
-        free(args);
-        return -1;
-    }
-    if (pthread_attr_setstacksize(&attr, (size_t)resolved) != 0) {
-        pthread_attr_destroy(&attr);
-        free(hh);
-        __koral_closure_release(args->closure);
-        free(args);
-        return -1;
-    }
-
-    pthread_t ptid;
-    int err = pthread_create(&ptid, &attr, __koral_thread_trampoline_posix, args);
-    pthread_attr_destroy(&attr);
-    if (err != 0) {
-        free(hh);
-        __koral_closure_release(args->closure);
-        free(args);
-        return -1;
-    }
-    hh->os_tid = (uint64_t)ptid;
-    pthread_detach(ptid);  // reaped at exit: the completion state is the join surface
-    *out_handle = (uint8_t*)hh;
-    *out_tid = hh->tid;
-    return 0;
-}
-
-
 
 // IPv6 zone mapping: names resolve through the interface table; a name that
 // does not resolve gives 0 and the caller reports the scope failure.
@@ -5837,6 +5700,40 @@ void __koral_vt_ctx_destroy(__koral_VtCtx* ctx) {
     memset(ctx, 0, sizeof(*ctx));
 }
 
+// --- thread group types (defined early: run_main and the spawn layer build  ---
+// --- groups; the wait/kick functions live with the scheduler below) -----------
+
+#if defined(_WIN32) || defined(_WIN64)
+typedef CONDITION_VARIABLE KoralGroupCV;
+#else
+typedef pthread_cond_t KoralGroupCV;
+#endif
+static void __koral_gcv_init(KoralGroupCV* c);
+static void __koral_gcv_wait(KoralGroupCV* c);
+static void __koral_gcv_signal(KoralGroupCV* c);
+static void __koral_sched_lock(void);
+static void __koral_sched_unlock(void);
+static void __koral_sched_ensure_lock(void);
+
+enum { KORAL_VT_WORKER = 0, KORAL_VT_POOLED = 1, KORAL_VT_BOUND = 2 };
+enum { KORAL_PARK_RUNNING = 0, KORAL_PARK_PARKING = 1, KORAL_PARK_PARKED = 2 };
+
+typedef struct __koral_Group {
+    __koral_VtCtx* rq_head;
+    __koral_VtCtx* rq_tail;
+    uint32_t rq_count;
+    int32_t live;        // bodies: running + parked
+    KoralGroupCV cv;     // kicked when a body becomes runnable here
+} __koral_Group;
+
+static _Thread_local __koral_Group* g_group = NULL;  // this thread's group
+
+// Scheduler internals used by run_main and the spawn layer (defined below).
+static void __koral_rq_push_locked(__koral_Group* g, __koral_VtCtx* vt);
+static void __koral_group_loop(__koral_Group* g, __koral_VtCtx* entry,
+                               int32_t until_entry_done);
+static void __koral_vt_closure_entry(void* arg);
+
 // ============================================================================
 // Generated main entry: run the emitted body on a policy stack
 // ============================================================================
@@ -5895,23 +5792,54 @@ int32_t __koral_run_main(int32_t argc, uint8_t** argv, int (*body)(void)) {
     signal(SIGPIPE, SIG_IGN);
 #endif
 
-    if (__koral_current_thread_stack_size() >= KORAL_DEFAULT_STACK_SIZE) {
-        return (int32_t)body();
-    }
+    // The main thread IS a group (2026-12-03 model): the entry body (global
+    // init + user main) runs on its own policy stack inside the group loop.
+    // The loop returns the moment the entry completes -- the process main's
+    // return is the hard cutoff (concurrent children die with the process).
     __koral_main_hop.body = body;
     __koral_main_hop.code = 0;
     struct __koral_Closure closure;
     closure.fn = (void*)__koral_main_hop_body;
     closure.env = NULL;
     closure.drop = NULL;
-    uint8_t* handle = NULL;
-    uint64_t tid = 0;
-    if (__koral_spawn_thread(&handle, &tid, closure, KORAL_DEFAULT_STACK_SIZE) != 0) {
-        // No thread to hop to (an 8MB reservation failing is OOM territory):
-        // run in place rather than refuse to start -- the pre-hop behavior.
+    KoralThreadArgs* args = (KoralThreadArgs*)malloc(sizeof(KoralThreadArgs));
+    __koral_VtCtx* ctx = (args != NULL)
+                             ? (__koral_VtCtx*)malloc(sizeof(__koral_VtCtx))
+                             : NULL;
+    if (args == NULL || ctx == NULL) {
+        free(args);
+        free(ctx);
+        // OOM territory (an 8MB reservation failing): run in place rather
+        // than refuse to start -- pre-model behavior.
         return (int32_t)body();
     }
-    __koral_thread_join(handle);
+    args->closure = closure;
+    args->handle = NULL;  // no join surface: run_main frees the ctx itself
+    args->id = __koral_next_entity_id();
+    if (__koral_vt_ctx_create(ctx, KORAL_DEFAULT_STACK_SIZE,
+                              __koral_vt_closure_entry, args) != 0) {
+        free(args);
+        free(ctx);
+        return (int32_t)body();
+    }
+    ctx->kind = KORAL_VT_POOLED;
+    ctx->id = args->id;
+
+    __koral_Group g;
+    memset(&g, 0, sizeof(g));
+    __koral_gcv_init(&g.cv);
+    g.live = 1;  // the entry body
+    g_group = &g;
+    ctx->home = &g;
+    __koral_sched_ensure_lock();
+    __koral_sched_lock();
+    __koral_rq_push_locked(&g, ctx);
+    __koral_sched_unlock();
+    __koral_group_loop(&g, ctx, 1);  // until the entry body completes
+    // The entry stack is dead (its final switch-out completed inside the
+    // loop); no handle owns it, so it is retired here.
+    __koral_vt_ctx_destroy(ctx);
+    free(ctx);
     return (int32_t)__koral_main_hop.code;
 }
 
@@ -5996,16 +5924,20 @@ static uint64_t __koral_now_ms(void) {
 }
 
 // --- scheduler lock (statically initialized; never held across a park) -------
+// g_sched.mu protects ALL group runqueues, waiter state and the timer heap --
+// one lock, as always. g_sched.cv is the CARRIER class: the timer thread and
+// bound-carrier (foreign entry) re-check loops sleep here. Group bodies sleep
+// on their OWN group's condition (one sleeper per group: its thread), so a
+// kick lands on exactly the thread that must run. The worker-pool condition
+// class retired with migration (virtual-thread-design.md 2026-12-03).
 
 typedef struct {
 #if defined(_WIN32) || defined(_WIN64)
     CRITICAL_SECTION cs;
     CONDITION_VARIABLE cv;   // carrier class: bound carriers + timer thread
-    CONDITION_VARIABLE cvw;  // idle workers waiting for runqueue entries
 #else
     pthread_mutex_t mu;
     pthread_cond_t cv;       // carrier class: bound carriers + timer thread
-    pthread_cond_t cvw;      // idle workers waiting for runqueue entries
 #endif
 } KoralSchedLock;
 
@@ -6023,9 +5955,6 @@ static void __koral_sched_ensure_lock(void) {
 }
 static void __koral_sched_lock(void) { EnterCriticalSection(&g_sched.cs); }
 static void __koral_sched_unlock(void) { LeaveCriticalSection(&g_sched.cs); }
-static void __koral_sched_wait(void) {
-    SleepConditionVariableCS(&g_sched.cvw, &g_sched.cs, INFINITE);
-}
 static void __koral_sched_wait_carrier(void) {
     SleepConditionVariableCS(&g_sched.cv, &g_sched.cs, INFINITE);
 }
@@ -6033,26 +5962,22 @@ static void __koral_sched_timedwait(uint64_t budget_ms) {
     DWORD ms = (budget_ms > 0x7FFFFFFFULL) ? 0x7FFFFFFFUL : (DWORD)budget_ms;
     (void)SleepConditionVariableCS(&g_sched.cv, &g_sched.cs, ms);
 }
-// One worker per freshly runnable context: a broadcast per hand-off wakes the
-// whole idle pool (and the timer thread) onto the scheduler lock -- a psynch
-// storm that turned short critical sections into minutes of kernel time.
-static void __koral_sched_wake_worker(void) { WakeConditionVariable(&g_sched.cvw); }
 static void __koral_sched_wake_all(void) {
     WakeAllConditionVariable(&g_sched.cv);
-    WakeAllConditionVariable(&g_sched.cvw);
 }
+// Per-group kick condition (paired with the global scheduler lock).
+static void __koral_gcv_init(KoralGroupCV* c) { InitializeConditionVariable(c); }
+static void __koral_gcv_wait(KoralGroupCV* c) {
+    SleepConditionVariableCS(c, &g_sched.cs, INFINITE);
+}
+static void __koral_gcv_signal(KoralGroupCV* c) { WakeConditionVariable(c); }
 #else
 static KoralSchedLock g_sched = {
-    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER};
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER};
 static void __koral_sched_ensure_lock(void) {}
 static void __koral_sched_lock(void) { pthread_mutex_lock(&g_sched.mu); }
 static void __koral_sched_unlock(void) { pthread_mutex_unlock(&g_sched.mu); }
-static void __koral_sched_wait(void) { pthread_cond_wait(&g_sched.cvw, &g_sched.mu); }
-// Carrier class (timer thread / bound carriers): a worker signal must never
-// land here -- a timer that ate one would strand a runnable context.
 static void __koral_sched_wait_carrier(void) { pthread_cond_wait(&g_sched.cv, &g_sched.mu); }
-// One worker per freshly runnable context (see the Windows side).
-static void __koral_sched_wake_worker(void) { pthread_cond_signal(&g_sched.cvw); }
 static void __koral_sched_timedwait(uint64_t budget_ms) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -6066,23 +5991,26 @@ static void __koral_sched_timedwait(uint64_t budget_ms) {
 }
 static void __koral_sched_wake_all(void) {
     pthread_cond_broadcast(&g_sched.cv);
-    pthread_cond_broadcast(&g_sched.cvw);
 }
+// Per-group kick condition (paired with the global scheduler lock).
+static void __koral_gcv_init(KoralGroupCV* c) {
+    (void)pthread_cond_init(c, NULL);
+}
+static void __koral_gcv_wait(KoralGroupCV* c) { pthread_cond_wait(c, &g_sched.mu); }
+static void __koral_gcv_signal(KoralGroupCV* c) { pthread_cond_signal(c); }
 #endif
+
+// --- thread groups (2026-12-03 model: bodies never migrate) --------------------
+// One OS thread = one group = its own runqueue + a cooperative loop. A body
+// parks by swapping to its thread's loop; unpark kicks the body's HOME group
+// (never another thread's queue). The group is live while any body is running
+// or parked; the thread exits when its group drains. (Types and the TLS slot
+// live at the top of the thread-handle section so run_main can see them.)
 
 // --- scheduler state ----------------------------------------------------------
 
-enum { KORAL_VT_WORKER = 0, KORAL_VT_POOLED = 1, KORAL_VT_BOUND = 2 };
-enum { KORAL_PARK_RUNNING = 0, KORAL_PARK_PARKING = 1, KORAL_PARK_PARKED = 2 };
-
-static __koral_VtCtx* g_rq_head;
-static __koral_VtCtx* g_rq_tail;
-static uint32_t g_rq_count;
-static uint32_t g_worker_threads;
-static uint32_t g_temp_workers;     // compensation workers (run_blocking)
-static uint32_t g_temp_retire;      // temps told to retire at next idle loop
-static uint32_t g_blocked_calls;    // run_blocking depth
-static uint32_t g_sched_state;      // 0 = never started, 1 = running, 2 = shutdown
+static uint32_t g_timer_thread_started;  // lazily: the timer is the only
+                                         // runtime service thread left
 
 // --- waiter + timer heap ------------------------------------------------------
 
@@ -6190,33 +6118,33 @@ static int32_t __koral_waiter_claim_locked(__koral_Waiter* w, uint32_t outcome) 
                : 0;
 }
 
-// --- run queue + park / unpark (switch-out protocol above) --------------------
+// --- per-group run queue + park / unpark (switch-out protocol above) ----------
 
-static void __koral_rq_push_locked(__koral_VtCtx* vt) {
+static void __koral_rq_push_locked(__koral_Group* g, __koral_VtCtx* vt) {
     if (vt->in_runqueue) {
         return;
     }
     vt->in_runqueue = 1;
     vt->rq_next = NULL;
-    if (g_rq_tail != NULL) {
-        g_rq_tail->rq_next = vt;
+    if (g->rq_tail != NULL) {
+        g->rq_tail->rq_next = vt;
     } else {
-        g_rq_head = vt;
+        g->rq_head = vt;
     }
-    g_rq_tail = vt;
-    g_rq_count++;
+    g->rq_tail = vt;
+    g->rq_count++;
 }
 
-static __koral_VtCtx* __koral_rq_pop_locked(void) {
-    __koral_VtCtx* vt = g_rq_head;
+static __koral_VtCtx* __koral_rq_pop_locked(__koral_Group* g) {
+    __koral_VtCtx* vt = g->rq_head;
     if (vt != NULL) {
-        g_rq_head = vt->rq_next;
-        if (g_rq_head == NULL) {
-            g_rq_tail = NULL;
+        g->rq_head = vt->rq_next;
+        if (g->rq_head == NULL) {
+            g->rq_tail = NULL;
         }
         vt->rq_next = NULL;
         vt->in_runqueue = 0;
-        g_rq_count--;
+        g->rq_count--;
     }
     return vt;
 }
@@ -6226,19 +6154,19 @@ static void __koral_vt_unpark_locked(__koral_VtCtx* vt) {
         return;  // a completed context must never re-enter the run queue
                  // (its stack is on the way to being freed)
     }
-    if (vt->park_state == KORAL_PARK_PARKED) {
+    __koral_Group* home = (__koral_Group*)vt->home;
+    if (vt->park_state == KORAL_PARK_PARKED && home != NULL) {
         vt->park_state = KORAL_PARK_RUNNING;
-        __koral_rq_push_locked(vt);
-        // Exactly one worker is needed to run it; waking the idle pool (and
-        // the timer thread) per hand-off is a psynch storm. The runqueue is
-        // checked under this lock before a worker waits, so the signal
-        // cannot be lost.
-        __koral_sched_wake_worker();
+        __koral_rq_push_locked(home, vt);
+        // Kick exactly the home thread: bodies never migrate, so this queue
+        // has exactly one consumer. The queue is checked under this lock
+        // before that consumer waits, so the signal cannot be lost.
+        __koral_gcv_signal(&home->cv);
     } else {
-        vt->permit = 1;  // running or still parking: consumer comes later
-        // Broadcast on the CARRIER class: the consumer of a permit is a bound
-        // carrier's park loop or a context mid-switch-out, and a signal could
-        // land on the wrong carrier and strand the permit.
+        vt->permit = 1;  // running / parking / a bound carrier: consumer later
+        // Broadcast on the CARRIER class: the consumer of a permit is a
+        // bound carrier's re-check loop (foreign entries) or a context
+        // mid-switch-out (its own thread is already awake).
         __koral_sched_wake_all();
     }
 }
@@ -6249,8 +6177,10 @@ void __koral_vt_unpark(__koral_VtCtx* vt) {
     __koral_sched_unlock();
 }
 
-// Finalizer: runs on the worker right after swap_to(ctx) returned (i.e. the
-// context's register state is fully saved and it can be enqueued safely).
+// Finalizer: runs on the body's home thread right after swap_to(ctx) returned
+// (i.e. the context's register state is fully saved and it can be enqueued
+// safely). The push target is the same group -- the loop calling this is the
+// queue's only consumer and picks it up next iteration, no kick needed.
 static void __koral_vt_finalize_out_locked(__koral_VtCtx* vt) {
     if (__atomic_load_n(&vt->finished, __ATOMIC_ACQUIRE)) {
         return;  // completed: never enqueue again
@@ -6258,8 +6188,7 @@ static void __koral_vt_finalize_out_locked(__koral_VtCtx* vt) {
     if (vt->permit != 0) {
         vt->permit = 0;
         vt->park_state = KORAL_PARK_RUNNING;
-        __koral_rq_push_locked(vt);
-        __koral_sched_wake_worker();  // one worker per runnable context
+        __koral_rq_push_locked((__koral_Group*)vt->home, vt);
     } else {
         vt->park_state = KORAL_PARK_PARKED;
     }
@@ -6280,21 +6209,19 @@ static void __koral_sched_ensure(void);        // fwd (timer/workers on demand)
 // (permit -> finalizer enqueues) or PARKED (enqueue now) -- the classic
 // check-then-sleep pattern, leaving no window for a lost wakeup.
 static void __koral_waiter_wait_claimed(__koral_Waiter* w) {
-    // Every park-based wait needs the scheduler's claimers (timer thread,
-    // workers) to exist -- a program that only sleeps never spawns, and the
-    // P1a reroute of __koral_nanosleep onto the park timer made that a hang.
+    // Every park-based wait needs the timer thread for timed waits -- start
+    // it lazily (bug class 7: a sleep-only program never spawns).
     __koral_sched_ensure();
     __koral_VtCtx* self = __koral_vt_ensure_bound();
-    for (;;) {
-        if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
-            return;
-        }
-        if (self->kind != KORAL_VT_POOLED || self->pinned || g_sched_state != 1) {
-            // Bound carrier (or pinned vthread): the carrier blocks its OS
-            // thread either way, so
-            // wait with a bounded re-check -- a lost wake degrades to a short
-            // delay instead of a hang (the permit/claim protocol is advisory
-            // here; the re-check is the truth).
+    if (self->home == NULL) {
+        // Foreign/ad-hoc entry: this thread runs no group loop, so the
+        // carrier blocks with a bounded re-check -- a lost wake degrades to a
+        // short delay instead of a hang (the permit/claim protocol is
+        // advisory here; the re-check is the truth).
+        for (;;) {
+            if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
+                return;
+            }
             __koral_sched_lock();
             if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
                 __koral_sched_unlock();
@@ -6307,7 +6234,13 @@ static void __koral_waiter_wait_claimed(__koral_Waiter* w) {
             }
             __koral_sched_timedwait(100);
             __koral_sched_unlock();
-            continue;
+        }
+    }
+    // Group body: park by swapping to this thread's loop -- the loop runs
+    // siblings and swaps back when the claim lands.
+    for (;;) {
+        if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
+            return;
         }
         __koral_sched_lock();
         if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
@@ -6359,9 +6292,6 @@ static void __koral_timer_thread_main(void) {
             }
             continue;
         }
-        if (g_sched_state == 2 && g_timer_count == 0) {
-            break;
-        }
         if (g_timer_count == 0) {
             __koral_sched_wait_carrier();
         } else {
@@ -6379,128 +6309,97 @@ static void __koral_timer_thread_trampoline(void) {
     __koral_timer_thread_main();
 }
 
-// --- worker pool --------------------------------------------------------------
+// --- thread groups + the group loop (2026-12-03 model) ------------------------
 
-static void __koral_worker_loop(int32_t am_temp);
-
-static void __koral_worker_trampoline(void) {
-    __koral_worker_loop(0);
-}
-
-// Compensation worker (run_blocking): identical, but it retires at its first
-// idle loop once the blocked-call count no longer covers it.
-static void __koral_worker_trampoline_temp(void* arg) {
-    (void)arg;
-    __koral_worker_loop(1);
-}
-
-static void __koral_worker_loop(int32_t am_temp) {
+// The group's scheduler loop: runs on the group's own thread. Pops runnable
+// bodies, swaps each in, re-queues or retires them. Exits when the group
+// drains (mode 0: parallel threads) or when the entry body completes (mode 1:
+// the process main -- its return is the hard cutoff, siblings die with the
+// process).
+static void __koral_group_loop(__koral_Group* g, __koral_VtCtx* entry,
+                               int32_t until_entry_done) {
     (void)__koral_vt_worker_ctx();  // publish this carrier's identity
     for (;;) {
         __koral_sched_lock();
-        while (g_rq_count == 0 && g_sched_state == 1) {
-            if (am_temp && g_temp_retire > 0) {
-                g_temp_retire--;
-                g_temp_workers--;
+        while (g->rq_count == 0) {
+            if (until_entry_done &&
+                __atomic_load_n(&entry->finished, __ATOMIC_ACQUIRE) != 0) {
                 __koral_sched_unlock();
                 return;
             }
-            __koral_sched_wait();
+            if (!until_entry_done && g->live == 0) {
+                __koral_sched_unlock();
+                return;
+            }
+            __koral_gcv_wait(&g->cv);
         }
-        if (g_rq_count == 0 && g_sched_state == 2) {
-            __koral_sched_unlock();
-            break;
-        }
-        __koral_VtCtx* vt = __koral_rq_pop_locked();
+        __koral_VtCtx* vt = __koral_rq_pop_locked(g);
         __koral_sched_unlock();
         if (vt == NULL) {
             continue;
         }
         __koral_vt_swap_to(vt);       // returns when vt parks or finishes
         // Snapshot THIS segment's outcome before the finalizer below runs: the
-        // finalizer may re-enqueue the context (yield/park cycles do), and
-        // another worker can then run a whole new segment -- up to finish +
-        // publish -- before this loop reaches the check. Reading vt->finished
-        // there observes the LATER segment and publishes twice: the first
-        // publish frees the stack and context under the other worker, whose
-        // finalizer then resurrects the dead context into the run queue and
-        // whose own publish double-frees (bug class 9: the low-frequency
-        // heap/stack corruption under task churn). The snapshot is race-free:
-        // at swap-return the context is neither queued nor running anywhere.
+        // finalizer may re-enqueue the context (yield/park cycles do), and a
+        // whole new segment -- up to finish + publish -- could complete before
+        // this loop reaches the check. Reading vt->finished there observes the
+        // LATER segment and publishes twice (bug class 9: the double free).
+        // The snapshot is race-free: at swap-return the context is neither
+        // queued nor running anywhere.
         uint32_t did_finish = __atomic_load_n(&vt->finished, __ATOMIC_ACQUIRE);
         __koral_vt_finalize_out(vt);  // enqueue-if-permit / mark parked
-        if (did_finish && vt->completion != NULL) {
-            // Runtime-owned context: wake joiners and free the stack (safe --
-            // the switch-out completed above). The OS-thread trampolines
-            // publish directly at exit instead.
-            __koral_thread_publish_finished((KoralThreadHandle*)vt->completion);
+        if (did_finish) {
+            __koral_sched_lock();
+            g->live--;
+            __koral_sched_unlock();
+            if (vt->completion != NULL) {
+                // Runtime-owned context: wake joiners and free the stack
+                // (safe -- the switch-out completed above).
+                __koral_thread_publish_finished(
+                    (KoralThreadHandle*)vt->completion);
+            }
         }
     }
 }
 
-static void __koral_sched_start_locked(void) {
-    if (g_sched_state != 0) {
+static void __koral_sched_ensure(void) {
+    if (g_timer_thread_started != 0) {
         return;
     }
-    g_sched_state = 1;
-    // Timer thread.
-    {
+    __koral_sched_ensure_lock();
+    __koral_sched_lock();
+    if (g_timer_thread_started == 0) {
+        // The timer thread is the only runtime service thread left (the
+        // worker pool retired with migration). Started lazily: a program that
+        // only sleeps still needs it (bug class 7).
         struct __koral_Closure c;
         c.fn = (void*)__koral_timer_thread_trampoline;
         c.env = NULL;
         c.drop = NULL;
         uint8_t* handle = NULL;
         uint64_t tid = 0;
-        if (__koral_spawn_thread(&handle, &tid, c, 0) == 0) {
+        if (__koral_spawn_parallel(&handle, &tid, c, 0) == 0) {
             g_timer_thread_started = 1;
             __koral_thread_detach(handle);
         }
     }
-    // Workers: one per hardware thread, computed once. P2b: KORAL_WORKERS
-    // overrides the carrier count (Q3's config surface); it counts the thread
-    // running the pool's first user as one carrier, so a task-spawning program
-    // wants >= 2. Clamped to [1, 1024].
-    uint32_t n = __koral_hardware_concurrency();
-    {
-        const char* env = getenv("KORAL_WORKERS");
-        if (env != NULL && env[0] != '\0') {
-            long v = strtol(env, NULL, 10);
-            if (v >= 1 && v <= 1024) {
-                n = (uint32_t)v;
-            }
-        }
-    }
-    if (n < 1) {
-        n = 1;
-    }
-    for (uint32_t i = 0; i + 1 < n; i++) {
-        struct __koral_Closure c;
-        c.fn = (void*)__koral_worker_trampoline;
-        c.env = NULL;
-        c.drop = NULL;
-        uint8_t* handle = NULL;
-        uint64_t tid = 0;
-        if (__koral_spawn_thread(&handle, &tid, c, 0) == 0) {
-            g_worker_threads++;
-            __koral_thread_detach(handle);
-        }
-    }
-}
-
-static void __koral_sched_ensure(void) {
-    if (g_sched_state == 1) {
-        return;
-    }
-    __koral_sched_ensure_lock();
-    __koral_sched_lock();
-    __koral_sched_start_locked();
     __koral_sched_unlock();
 }
 
 // --- public scheduler API ------------------------------------------------------
 
+// Create a body on its own policy stack and enqueue it into the CURRENT
+// thread's group (Task.concurrent's runtime face). Bodies never migrate: the
+// home group is fixed at creation. The caller must be a group body -- a
+// foreign/ad-hoc entry (no group loop on this thread) cannot host siblings.
 int32_t __koral_vt_spawn(__koral_VtCtx* ctx, uint64_t stack_size,
                          void (*fn)(void*), void* arg) {
+    if (g_group == NULL) {
+        __koral_panic_print(
+            "Task.concurrent: no thread group here (foreign entries spawn "
+            "with Task.parallel)",
+            NULL);
+    }
     if (__koral_vt_ctx_create(ctx, stack_size, fn, arg) != 0) {
         return 1;
     }
@@ -6508,16 +6407,18 @@ int32_t __koral_vt_spawn(__koral_VtCtx* ctx, uint64_t stack_size,
     __koral_sched_ensure();
     __koral_sched_lock();
     ctx->id = __koral_next_entity_id();
-    __koral_rq_push_locked(ctx);
-    __koral_sched_wake_worker();  // one worker per spawned context
+    ctx->home = g_group;
+    g_group->live++;
+    __koral_rq_push_locked(g_group, ctx);
     __koral_sched_unlock();
+    // No kick: the spawner IS this group's thread -- its loop picks the new
+    // body up when the spawner next parks, yields or finishes.
     return 0;
 }
 
 void __koral_vt_yield_now(void) {
     __koral_VtCtx* self = g_vt_current;
-    if (self != NULL && self->kind == KORAL_VT_POOLED && !self->pinned &&
-        g_sched_state == 1) {
+    if (self != NULL && self->home != NULL) {
         // Yield = "permit self + park": the finalizer re-enqueues at the tail.
         __koral_sched_lock();
         self->permit = 1;
@@ -6547,41 +6448,6 @@ void __koral_vt_sleep_ms(uint64_t ms) {
     __koral_waiter_wait_claimed(w);
     __koral_sched_lock();
     __koral_waiter_unref(w);
-    __koral_sched_unlock();
-}
-
-void __koral_vt_run_blocking_begin(void) {
-    __koral_sched_ensure();
-    __koral_sched_lock();
-    g_blocked_calls++;
-    // One compensation worker per CONCURRENTLY blocked call: the blocked
-    // vthread's carrier is out of the pool for the duration, and the spare
-    // retires at its first idle loop after the end() below balances the count.
-    if (g_temp_workers < g_blocked_calls) {
-        struct __koral_Closure c;
-        c.fn = __koral_worker_trampoline_temp;
-        c.env = NULL;
-        c.drop = NULL;
-        uint8_t* handle = NULL;
-        uint64_t tid = 0;
-        if (__koral_spawn_thread(&handle, &tid, c, 0) == 0) {
-            g_worker_threads++;
-            g_temp_workers++;
-            __koral_thread_detach(handle);
-        }
-    }
-    __koral_sched_unlock();
-}
-
-void __koral_vt_run_blocking_end(void) {
-    __koral_sched_lock();
-    if (g_blocked_calls > 0) {
-        g_blocked_calls--;
-    }
-    if (g_temp_workers > g_blocked_calls) {
-        g_temp_retire++;          // one spare retires at its next idle loop
-        __koral_sched_wake_all(); // wake it out of the idle wait
-    }
     __koral_sched_unlock();
 }
 
@@ -7381,38 +7247,158 @@ void __koral_thread_set_name(uint8_t* name, uint64_t len) {
     self->name[len] = '\0';
 }
 
-// ---- pin API (P2b; LockOSThread style) ---------------------------------------
-// Pin the current virtual thread to its carrier OS thread: every wait then
-// blocks the carrier (bound-carrier semantics), the vthread never migrates,
-// and C TLS / thread affinity stay stable. Returns the previous pinned state.
-int32_t __koral_thread_pin(void) {
-    __koral_VtCtx* self = __koral_vt_ensure_bound();
-    uint32_t prev = self->pinned;
-    self->pinned = 1;
-    return (int32_t)prev;
-}
+// (pin_current_thread / unpin_current_thread retired with migration,
+// 2026-12-03 -- bodies never move, so there is nothing to pin.)
 
-int32_t __koral_thread_unpin(void) {
-    __koral_VtCtx* self = __koral_vt_ensure_bound();
-    uint32_t prev = self->pinned;
-    self->pinned = 0;
-    return (int32_t)prev;
-}
-
-// --- Pooled virtual thread spawn (the Task.spawn default) ---------------------
+// --- Creating bodies: Task.parallel / Task.concurrent (2026-12-03 model) ------
 
 static void __koral_vt_closure_entry(void* arg) {
     KoralThreadArgs* args = (KoralThreadArgs*)arg;
     g_vt_current->id = args->id;  // Thread.id() == current_thread_id() here
-    g_vt_current->completion = args->handle;  // worker loop publishes at finish
+    g_vt_current->completion = args->handle;  // the group loop publishes at finish
     __koral_closure_invoke(&args->closure);
     __koral_closure_release(args->closure);
     free(args);
-    // Completion is published by the worker loop after the final swap-out.
+    // Completion is published by the group loop after the final switch-out.
 }
 
-int32_t __koral_spawn_vthread(uint8_t** out_handle, uint64_t* out_tid,
-                              struct __koral_Closure closure, uint64_t stack_size) {
+// Task.parallel's thread: owns its group. The entry body (already created by
+// the spawner, on its own policy stack) is enqueued, then the loop runs until
+// the group drains -- the thread exits with it. Concurrent bodies spawned
+// along the way join the same group and keep it (and the thread) alive.
+static void __koral_parallel_group_main(void* raw) {
+    __koral_VtCtx* ctx = (__koral_VtCtx*)raw;
+    __koral_Group g;
+    memset(&g, 0, sizeof(g));
+    __koral_gcv_init(&g.cv);
+    g.live = 1;  // the entry body
+    g_group = &g;
+    ctx->home = &g;
+    __koral_sched_ensure_lock();
+    __koral_sched_lock();
+    __koral_rq_push_locked(&g, ctx);
+    __koral_sched_unlock();
+    __koral_group_loop(&g, NULL, 0);  // until the group drains
+    // Thread exit reclaims the stack-local group with it.
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static unsigned __stdcall __koral_parallel_trampoline_win(void* arg) {
+    __koral_parallel_group_main(arg);
+    return 0;
+}
+#else
+static void* __koral_parallel_trampoline_posix(void* arg) {
+    __koral_install_thread_altstack();
+    __koral_parallel_group_main(arg);
+    __koral_release_thread_altstack();
+    return NULL;
+}
+#endif
+
+int32_t __koral_spawn_parallel(uint8_t** out_handle, uint64_t* out_tid,
+                               struct __koral_Closure closure,
+                               uint64_t stack_size) {
+    KoralThreadArgs* args = (KoralThreadArgs*)malloc(sizeof(KoralThreadArgs));
+    if (!args) return -1;
+    KoralThreadHandle* h = (KoralThreadHandle*)calloc(1, sizeof(KoralThreadHandle));
+    if (!h) {
+        free(args);
+        return -1;
+    }
+    h->kind = 1;  // a group body: join/try_wait park, publish frees the ctx
+    h->tid = __koral_next_entity_id();
+    h->refs = 2;
+    args->closure = closure;
+    args->handle = h;
+    args->id = h->tid;
+    __koral_closure_retain(args->closure);
+    __koral_stack_guard_install();
+    __koral_VtCtx* ctx = (__koral_VtCtx*)malloc(sizeof(__koral_VtCtx));
+    if (ctx == NULL) {
+        __koral_closure_release(args->closure);
+        free(args);
+        free(h);
+        return -1;
+    }
+    if (__koral_vt_ctx_create(ctx, stack_size, __koral_vt_closure_entry, args)
+        != 0) {
+        __koral_closure_release(args->closure);
+        free(args);
+        free(h);
+        free(ctx);
+        return -1;
+    }
+    ctx->kind = KORAL_VT_POOLED;
+    ctx->id = h->tid;
+    h->vt = ctx;
+    __koral_sched_ensure_lock();  // the child thread locks on arrival
+#if defined(_WIN32) || defined(_WIN64)
+    // _beginthreadex, not CreateThread: the thread runs CRT code (malloc/
+    // free, stdio), and the CRT only cleans up its per-thread state for
+    // threads it created. STACK_SIZE_PARAM_IS_A_RESERVATION keeps the size a
+    // reservation -- pages commit as they are touched.
+    uint64_t resolved = __koral_resolve_stack_size(stack_size);
+    if (resolved > 0xFFFFFFFFu) {
+        resolved = 0xFFFFFFFFu;
+    }
+    uintptr_t th = _beginthreadex(NULL, (unsigned)resolved,
+                                  __koral_parallel_trampoline_win, ctx,
+                                  STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (th == 0) {
+        __koral_closure_release(args->closure);
+        free(args);
+        free(h);
+        free(ctx);
+        return -1;
+    }
+    h->os_tid = (uint64_t)GetThreadId((HANDLE)th);
+    CloseHandle((HANDLE)th);  // reaped now: completion is the join surface
+#else
+    // macOS thread creation fails outright when the requested stack size is
+    // not a page multiple, so the resolved size rounds UP to a page multiple.
+    uint64_t resolved = __koral_round_stack_to_page(
+        __koral_resolve_stack_size(stack_size));
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        __koral_closure_release(args->closure);
+        free(args);
+        free(h);
+        free(ctx);
+        return -1;
+    }
+    if (pthread_attr_setstacksize(&attr, (size_t)resolved) != 0) {
+        pthread_attr_destroy(&attr);
+        __koral_closure_release(args->closure);
+        free(args);
+        free(h);
+        free(ctx);
+        return -1;
+    }
+    pthread_t ptid;
+    int err = pthread_create(&ptid, &attr, __koral_parallel_trampoline_posix, ctx);
+    pthread_attr_destroy(&attr);
+    if (err != 0) {
+        __koral_closure_release(args->closure);
+        free(args);
+        free(h);
+        free(ctx);
+        return -1;
+    }
+    h->os_tid = (uint64_t)ptid;
+    pthread_detach(ptid);  // reaped at exit: completion is the join surface
+#endif
+    *out_handle = (uint8_t*)h;
+    *out_tid = h->tid;
+    return 0;
+}
+
+// Task.concurrent's body: a policy-stack body in the CURRENT thread's group.
+// Bodies never migrate -- the home group is fixed at creation -- and the
+// group (and its thread) outlives the spawner's body whenever children do.
+int32_t __koral_spawn_concurrent(uint8_t** out_handle, uint64_t* out_tid,
+                                 struct __koral_Closure closure,
+                                 uint64_t stack_size) {
     KoralThreadArgs* args = (KoralThreadArgs*)malloc(sizeof(KoralThreadArgs));
     if (!args) return -1;
     KoralThreadHandle* h = (KoralThreadHandle*)calloc(1, sizeof(KoralThreadHandle));
@@ -8586,11 +8572,7 @@ static void __koral_reactor_main(void) {
                 }
             }
         }
-        int32_t stopping = (g_sched_state == 2);
         __koral_sched_unlock();
-        if (stopping) {
-            break;
-        }
         memset(&g_reactor_fds[n], 0, sizeof(KoralPollFd));
         g_reactor_fds[n].fd = KORAL_FDCAST(g_reactor_kick_fd);
         g_reactor_fds[n].events = KORAL_POLL_READ;
@@ -8657,7 +8639,7 @@ static void __koral_sock_reactor_ensure(void) {
     c.drop = NULL;
     uint8_t* handle = NULL;
     uint64_t tid = 0;
-    if (__koral_spawn_thread(&handle, &tid, c, 0) == 0) {
+    if (__koral_spawn_parallel(&handle, &tid, c, 0) == 0) {
         __koral_thread_detach(handle);
     }
 }
@@ -9078,9 +9060,7 @@ int32_t __koral_getaddrinfo(uint8_t* host, int32_t port, uint8_t* out, int32_t m
     // P3 long-tail compensation: DNS resolution is arbitrarily long (network
     // lookups block in libc), so fence the carrier off with a compensation
     // worker -- the pool keeps running meanwhile.
-    __koral_vt_run_blocking_begin();
     int gai_rc = getaddrinfo((const char*)host, service, &hints, &res);
-    __koral_vt_run_blocking_end();
     if (gai_rc != 0) {
         return -1;
     }

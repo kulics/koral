@@ -1,85 +1,117 @@
 # virtual-thread-implementation — 虚拟线程落地记录
 
 > 对应设计：[`../design/virtual-thread-design.md`](../design/virtual-thread-design.md)
-> 体裁：实现记录（只追加）。P0 与 P1a 的落地事实、协议定稿、踩坑清单。
+> 体裁：实现记录。**首部为 2026-12-03 模型决议的实现影响清单与 2026-12-04 落地记录**；其下为 P0–P3 历史记录与踩坑清单——机制大半沿用，被退役的面已在影响清单标注，历史正文不再逐处改口。
 
-## P0（2026-12-02，已落地）
+## 模型决议的实现影响（2026-12-03）
 
-- `__koral_VtCtx` 切换核心进 `std/koral_runtime.c`：Windows Fiber（`CreateFiberEx`/`SwitchToFiber`）+ POSIX per-arch asm（x86_64/arm64，文件内 `__asm__`，构建线保持「clang 直编 koral_runtime.c 单文件」零改动）。
+创建面定为 `Task.parallel(sendable fn)` / `Task.concurrent(fn)` 两种，执行面定为平铺线程组（无树、组内封闭、全员线程稳定、不迁移）。对已落地 P0–P3 的影响分三档：
+
+### 保留（已落地机制直接沿用）
+
+- **足栈核心与三平台后端**：`__koral_VtCtx` / 切换 / 创建 / 销毁；Win64 asm + 手工 TEB、x86_64 SysV、arm64 AAPCS64；溢出报告（trampoline SEH 帧 / altstack + 栈界登记）。
+- **park 型等待层**：换出协议（park_state 三值 + 收尾器）与无隙等待（check-then-sleep 同锁）两条协议原样；Mutex hand-off、Condvar、SharedMutex、Timer/sleep、`Thread.wait/try_wait` 的 park 实现全部沿用——只有「unpark 后进哪个队列」变（见改造）。
+- **身份与句柄**：统一 `KoralThreadHandle`、id/名字随执行体、join/try_wait/detach、`ensure_bound` 惰性绑定 foreign 入口。
+- **网络 reactor 与定时器线程**：fd 注册表、延迟 close 篱笆、poll/WSAPoll + UDP 踢醒、最小堆计时线程——角色变为「组间唤醒源」。
+- **bug 类 1–9 的全部修复**（见踩坑清单）——与调度拓扑无关，持续有效。
+
+### 退役
+
+| 件 | 去向 |
+|---|---|
+| `pin_current_thread` / `unpin_current_thread`（`__koral_thread_pin/_unpin` + std/async 封装） | 退役。迁移没了、TLS 稳定了，坑不存在 |
+| `Task.set_os_thread()` builder 旋钮 | 退役。语义 = `Task.parallel` 旧名 |
+| `run_blocking` 补偿（temp worker 机制、`g_temp_*` 三件） | 退役。补偿对象「共享池」不存在；阻塞改为分档契约 |
+| getaddrinfo / waitpid 族 / read_all_pipes 的自动补偿包装 | 改契约（「会阻塞本线程组」）+ 出路 `Task.parallel` |
+| 唤醒即迁移 / 全局运行队列 / `KORAL_WORKERS` | 退役。队列拓扑改每线程组（见改造）；池配置转库层池模块 |
+| `spawn_vthread`（池化 intrinsic） | 退役。被 concurrent 创建 intrinsic 替代 |
+
+### 改造
+
+1. **创建 intrinsic 双镜像**：parallel（新 OS 线程 + 首个执行体）/ concurrent（本线程组入队）；koralc + compiler-reference 两侧同批改（本设计唯一的编译器触点）。
+2. **调度器每线程组化**：全局队列 → 每线程组 runqueue；unpark 落本组 + 踢醒该线程；线程回收 = 组空（执行体归零）；换出协议/无隙等待不变。
+3. **API 面**：`Task.parallel` / `Task.concurrent`（函数类型门：sendable 闭包 / 普通闭包）；句柄 API 不动。
+4. **契约文档**：TLS 稳定但兄弟共享（每线程命名空间）；阻塞分档（parallel 随便阻塞 / concurrent 拖整组 / 可挂起照常让线程）；亲和值体内创建（v1）。
+
+### 落地记录（2026-12-04：S1–S3 已实施，S4 见「未做」）
+
+**S1 模型翻转（一体落）——已实施**
+- 运行时（`std/koral_runtime.c`）：每线程组队列（`__koral_Group`：本组 runqueue + 活体计数 + 组条件变量；`__koral_VtCtx.home` 挂组，`home == NULL` = foreign 入口）；`__koral_spawn_parallel`（新 OS 线程 + 组循环 + 首体，线程栈与体栈同策略大小）/ `__koral_spawn_concurrent`（本组入队）；`__koral_group_loop`（组空回收线程；main 形态 = entry 完成即回、硬截止）；unpark 落本组 + 踢该组线程（每组一条件变量，收尾器入队免踢——本线程自消费）；park 协议（换出/无隙等待）与 timer/reactor 原样。worker 池、全局队列、迁移、temp worker、`KORAL_WORKERS` 全数移除。
+- **main 入口统一为「组建组 + 派体 + 组循环」**（in-place 特例随之消失；main 体恒跑足栈）。foreign/ad-hoc 入口保持承载阻塞等待路径，`Task.concurrent` 从无组上下文调用 = panic（出路 `Task.parallel`）——裸 C main 之于测试同理（钉用组根包装承载整测）。
+- 编译器双镜像：`spawn_thread`/`spawn_vthread` intrinsic → `spawn_parallel`/`spawn_concurrent`（MIR/TypedIntrinsic 节点、名称表、emit C 符号全链同批，两侧零残留）。
+- std/async：`Task.parallel(f: sendable () -> Void)` / `Task.concurrent(f: () -> Void)` 类函数构造器（kind 在构造处由**参数类型**区分，`Task.new`/`set_os_thread` 退役）；`run_parallel_task` / `run_concurrent_task`（`run_task` 退役）；`pin_current_thread`/`unpin_current_thread` 退役。**类型门零新检查**：门 = 参数类型（现有 run_task 调用点本就过 sendable 门，纯改名迁移）；管道内部统一普通闭包（sendable→普通逐宽安全），门在公开构造器一处。
+
+**S2 退役清算 + 契约——已实施**
+`getaddrinfo`/`waitpid 族`/`read_all_pipes` 去 run_blocking 括号（改契约注释）；`__koral_thread_pin/_unpin`、run_blocking temp 机制（`g_temp_*`）删除；`KORAL_WORKERS` 读取删除。
+
+**S3 钉重铸 + 新钉——已实施**
+- 重铸：`task_churn_pin`（改 `__koral_spawn_parallel`，bug 类 9 守卫与 40 发电池照旧）、`vthread_println_pin`/`vthread_sched_pin`/`net_reactor_pin`（组根包装：裸 C main 无组，整测以 parallel 根体承载；net 钉的两处**裸 `__koral_vt_swap_to` 直切**改 spawn+轮询——该 idiom 是 P0 时代产物，与组循环记账冲突，会挂死）；
+- 退役：`pin_api_pin`（pin 退役）；
+- **新钉 `group_model_pin`**：① 线程稳定（同体 park 前后 OS tid 相等）；② 组回收两半（体未尽而线程在、组空线程退——Toolhelp/proc/task_threads 三平台数线程）；③ TLS 兄弟共享（同组一体写、兄弟读）；④ kind 成本（parallel 落新线程 tid≠派生者、concurrent tid==派生者）。
+
+**实施期修/教训三件**
+1. **调度锁首触未初始化**：组启动路径裸用 `sched_lock` 而没先 `sched_ensure_lock`（Windows CRITICAL_SECTION 未 InitOnce 即用 = 段错误；Koral main 靠 set_name→ensure_bound 侥幸先初始化、纯 C main 必崩）——组循环/parallel 启动/run_main 三处补首触保证。
+2. **closure env 协议复发**（bug 类 9 定凶时的教训）：测试把裸栈结构体当闭包 env 传——`retain = ++*env` 把首词当引用计数，release 归零时 `free(栈地址)`。env 必须带头计数（`task_churn_pin` 的 `Env` 同款）。
+3. **裸 swap 直切 idiom 退役**：`__koral_vt_ctx_create + __koral_vt_swap_to` 同步跑子体是 P0 机制钉的写法；在组循环记账下会把外层体误判 parked、裸体收尾落错收尾器——用例统一「spawn + 轮询 finished」。
+
+## 历史记录（P0–P3，2026-12-02 落地；下文「池」「迁移」「pin」等字样属当时形态，退役面见上文清单）
+
+### P0（2026-12-02，已落地）
+
+- `__koral_VtCtx` 切换核心进 `std/koral_runtime.c`：POSIX per-arch asm（x86_64/arm64，文件内 `__asm__`，构建线保持「clang 直编 koral_runtime.c 单文件」零改动）；Windows 后端 P0 为 Fiber，P1b 换 Win64 asm + 手工 TEB（见 bug 类 6）。
 - 溢出分类改查上下文栈界登记（pthread 回退保留给承载线程）。
 - 钉：`tests/runtime-cases/vthread_ctx_pin.c`（机制 + 成本 + 溢出两模式）。实测 Windows 切换 24ns / 创建 4.8µs；WSL Linux（x86_64 asm）9.4ns / 4.1µs。
-- **Fiber 跨线程切换实证**（Win11 x64）：主线程建 fiber、另一线程切入往返 ×2 正常——唤醒即迁移在 Fiber 后端成立，Q10 退路（全 asm）未触发。
 - Windows 溢出后 abort 退出码随死亡路径 3 或 139（报告行恒一致）；CET 影子栈与 ret 式切换不兼容（构建未启用，已注释在案）。
 
-## P1a（2026-12-02，已落地）
+### P1a（2026-12-02，已落地）
 
 调度器 + park 化同步原语（C 运行时层，FFI 面逐字不变、std .koral 零改动）：
 
-- **调度器**：worker 池（`available_parallelism`）、全局运行队列（唤醒即迁移，Q1 裁定 (b)）、定时唤醒线程（最小堆）、`run_blocking` 补偿 worker、`yield` 让出。
-- **换出协议**（设计文档「调度」节）：`park_state` 三值（running/parking/parked）；park 置 parking 后换出，**收尾器**（worker 在 `swap_to(ctx)` 返回后运行）观察 permit 决定入队或标 parked；unpark 对 parked 直接入队、否则置 permit。上下文只在寄存器状态完整保存后才可入队——迁移安全。yield = permit 自置 + park，无额外机制。完成路径换回**当前承载线程**的 worker 上下文（不是创建者——迁移安全）。
-- **同步原语**（全部 park 型）：Mutex（state 三值 + hand-off 交接）、Condvar（无隙等待 + 陈旧节点跳过）、SharedMutex（单一 FIFO 队列 + grant 语义）、Timer/Ticker 睡眠、`sleep`、`Thread.wait` 底层（OS 线程句柄的 join 仍阻塞承载——P1b 改 park 化）。等待节点引用计数：owner + 队列 + 定时堆各持一引，claim 先于放引（touch-before-drop）。
-- **钉**：`tests/runtime-cases/vthread_sched_pin.c`——500×100 互斥风暴、4×4 生产消费（容量 64）、超时双形态、200×500 让出、20 路并发 50ms 睡眠、定时器取消、rwlock 读写、`run_blocking`。Windows 6/6、Linux 3/3 全绿；Linux TSan 过（告警均为测试自身轮询读的良性竞争）。
+- **调度器**：worker 池（`available_parallelism`）、全局运行队列（唤醒即迁移，Q1 裁定 (b)——2026-12-03 决议退役，队列拓扑改每线程组）、定时唤醒线程（最小堆）、`run_blocking` 补偿 worker（2026-12-03 退役）、`yield` 让出。
+- **换出协议**（设计文档「调度」节）：`park_state` 三值（running/parking/parked）；park 置 parking 后换出，收尾器（worker 在 `swap_to(ctx)` 返回后运行）观察 permit 决定入队或标 parked；unpark 对 parked 直接入队、否则置 permit。上下文只在寄存器状态完整保存后才可入队——迁移安全。yield = permit 自置 + park，无额外机制。完成路径换回当前承载线程的 worker 上下文。
+- **同步原语**（全部 park 型）：Mutex（state 三值 + hand-off 交接）、Condvar（无隙等待 + 陈旧节点跳过）、SharedMutex（单一 FIFO 队列 + grant 语义）、Timer/Ticker 睡眠、`sleep`、`Thread.wait` 底层。等待节点引用计数：owner + 队列 + 定时堆各持一引，claim 先于放引（touch-before-drop）。
+- **钉**：`tests/runtime-cases/vthread_sched_pin.c`——500×100 互斥风暴、4×4 生产消费（容量 64）、超时双形态、200×500 让出、20 路并发 50ms 睡眠、定时器取消、rwlock 读写、`run_blocking`。Windows 6/6、Linux 3/3 全绿；Linux TSan 过。
 
-## 踩坑清单（P1a 调试期的五个 bug 类，按杀伤力排序）
+## 踩坑清单（bug 类 1–9，按杀伤力排序）
 
 1. **检查与睡之间的丢失唤醒类**（最难，Windows -O1 必现、-O0 不现）：等待方「读条件 → park」的间隙与唤醒方的 claim/unpark 交错，唤醒被吸收成假唤醒后条件永不再满足。纸面逐条推演全部封闭、机器持续复现——最终不靠推理靠**形态**根治：条件检查与置 parking 收进同一把调度锁（无隙等待，经典 check-then-sleep）。教训：这类协议不要写「检查、睡两步」，写「锁内检查+睡」。
 2. **fast-path 绕过队列锁**：解锁的无锁 CAS(1→0) 插进「入队 + state=2」之间 → state=2 却无人持有，全体冻结。不变量「state==0 ⇒ 队列空」的维护必须全员过锁。
 3. **陈旧节点吞信号**：超时的等待者留在条件队列里（懒删），signal 不跳过已 claim 的节点就会把唤醒丢在死节点上。signal 必须跳过陈旧节点循环。
 4. **批醒与重查互斥**：rwlock「批量唤醒读者 + 醒后重查队列非空则重新入队」自相矛盾 → 读者永远睡。改 grant 语义（被醒 = 已获锁）+ 批量授权先置 state 再唤醒。
-5. **permit 分支漏唤醒**：unpark 只置 permit 不广播 → 睡在共享条件上的绑定承载线程收不到。permit 与入队两分支都要广播（信号会打到错误的等待类）。
+5. **permit 分支漏唤醒**：unpark 只置 permit 不广播 → 睡在共享条件上的绑定承载线程收不到。permit 与入队两分支都要广播。
+6. **Fiber 后端与 CRT/stdout 长持锁的丢唤醒类**（Windows 特有，Linux 0 复现）：vthread 体走 `println`（锁内含系统调用的长持锁窗口）即 ~25% 挂死。锁定「CRT/TEB 交界」后按 Q10 退路换后端：Windows 换 Win64 asm + 手工 TEB 维护，Fiber 全退役。教训：跨用户态切换机制 × CRT 内部锁是独立风险面；退路要真写进设计文档，咬人时直接换不要恋战。
+7. **改道不补启动 = 潜伏挂死**（P1a 埋、P2 期全链才炸）：`__koral_nanosleep` 改走 park 定时器后，纯 sleep 程序从不 spawn → 调度器不启动 → 定时器线程不存在 → 永挂。修法：认领汇聚点 `wait_claimed` 开头 `sched_ensure()`。教训：把「某调用改走调度器」的改动必须连带回答「调度器还没启动时这条调用是谁在服务」。
+8. **push 不唤醒定时器线程 = 冷堆挂死**（同族续）：condvar 超时等待、rwlock 超时等待、`Thread.try_wait_ms` 三处 push 后漏 `wake_all`。修法：唤醒下沉进 `timer_push_locked` 本体——**共性步骤收进被调方，别让每个调用点各记一条**。
+9. **跨赛段的过期 `finished` 读 = publish 双跑 = 双 free**（P1a 埋、任务搅动下低频爆，2026-12-03 收口）：worker 循环在 `swap_to` 返回后先跑收尾器（可能重新入队），再读 `vt->finished` 决定 publish——窗口被抢占时另一 worker 跑完整个新赛段（finish + publish + free），滞留 worker 读到新赛段的完成位再 publish 一次（双 free），另一 worker 的收尾器还把死上下文复活进队列。修法：**赛段结果在 `swap_to` 返回瞬间快照**（此刻上下文既不在队列也不在别处运行），publish 判定只信快照；`publish_finished` 加一次性认领。教训：**「完成/发布」决策读取的状态必须属于刚结束的那段执行**。钉：`tests/runtime-cases/task_churn_pin.c`（verify 40 发并行电池）。
 
-另有两条小经验：等待节点引用计数（owner+队列+堆）必须 claim-先于-放引；取证用的事件环要防「认领未填」与轮询洪水两类假象（本例中两次取证被假象误导）。
+### 后端替换的实证配方（`.verify-work/tebprobe.c` 探针可复跑）
+
+假栈（VirtualAlloc 自管）被内核当线程栈做「按页增长 + 底部优雅 STACK_OVERFLOW」的配方三件：① **布局** `[按需增长的保留区][3 页 PAGE_GUARD|RW 守卫窗][1 页已提交 RW 顶页]`（守卫窗是增长触发器；TEB StackBase=顶、StackLimit=RW 下限**必须真实**、DeallocationStack=映射基址）；② **TEB 三字段随切换存取**（Go 同款，StackLimit 是活值）；③ **溢出报告落点 = 入口 trampoline 的 SEH 帧**（栈顶全提交，解卷后跑 handler；过滤器只报 STACK_OVERFLOW）。实测切换 14ns 级。
 
 ## P1b（2026-12-02，已落地）
 
-执行体身份统一 + 统一线程句柄 + `spawn_vthread` intrinsic（运行时、std API、双编译器镜像三面）：
+执行身份统一 + 统一线程句柄 + 创建 intrinsic（运行时、std API、双编译器镜像三面）：
 
-- **统一句柄** `KoralThreadHandle`（kind 0=OS 线程 / 1=池化 vthread，tid=实体 id，os_tid 自判，refs=2）：`Thread.wait` 走 park 化等待链（发布完成时认领唤醒），OS 资源在 spawn 侧即时回收（`pthread_detach`/`CloseHandle`），句柄末引时清空陈旧等待链。
-- **身份统一**：id/名字随 vthread 上下文走（迁移安全）；`ensure_bound` 惰性绑定 OS/外部线程——进运行时的一切都是虚拟线程；全局初始化链从 TLS 改挂 ctx（`ginit_*` 三件）。`current_thread_id()` 返回 vthread id。
-- **spawn 分流**：`Task` 加 `os_thread` 开关（`set_os_thread`）——`spawn_thread`（OS 线程承载一条 vthread）与 `spawn_vthread`（池化）两个 intrinsic；koralc + compiler-reference 两侧镜像（or 模式共享 case 体、typed/MIR/mono/sema/codegen 全链），穷尽检查当站点清单，套件裁判。
+- **统一句柄** `KoralThreadHandle`（kind 0=OS 线程 / 1=池化 vthread，refs=2）：`Thread.wait` 走 park 化等待链；OS 资源 spawn 侧即时回收。
+- **身份统一**：id/名字随 vthread 上下文；`ensure_bound` 惰性绑定 OS/外部线程——进运行时的一切都是虚拟线程；全局初始化链挂 ctx（`ginit_*` 三件）。
+- **spawn 分流**：`Task` 加 `set_os_thread` 开关（2026-12-03 退役，并入 `Task.parallel`）——`spawn_thread` 与 `spawn_vthread` 两个 intrinsic（后者 2026-12-03 退役，改 concurrent 形态）；koralc + compiler-reference 两侧镜像，穷尽检查当站点清单，套件裁判。
 - **钉**：p1b 冒烟（池化 + 独立线程 + 身份 + park join）Windows 10/10、WSL 10/10。
-
-## 踩坑清单（续）：bug 类 6——Windows Fiber 后端 × 长持锁（P1b 调试期）
-
-6. **Fiber 后端与 CRT/stdout 长持锁的丢唤醒类**（Windows 特有，Linux 0 复现）：vthread 体内只要走 `println`（固定串、无 malloc 也一样）就 ~25% 挂死，现场是 vthread 永久停在 stdout 互斥的等待上（parked、等待节点无认领）；纯 spawn/join 15/15 净、纯 C 层互斥/handle 压测全净、ASan 报告是 fiber 栈误报。触发面锁定「锁内含系统调用的长持锁窗口」× Fiber 切换的 CRT/TEB 交界——不再深挖，**按 Q10 记录在案的退路换后端**（用户裁定「就用 Go 同款」）：Windows 池上后端换 Win64 asm + 手工 TEB 维护，Fiber 全部退役。换后同一冒烟 15/15、15/15、15/15 全净。教训：跨用户态切换机制 × CRT 内部锁是独立风险面；退路要真写进设计文档，咬人时直接换不要恋战。
-7. **改道不补启动 = 潜伏挂死**（P1a 埋、P2 期全链才炸）：P1a 把 `__koral_nanosleep` 从裸 `Sleep` 改走 park 定时器（「睡眠不占 worker」），但**纯 sleep 程序从不 spawn → 调度器不启动 → 定时器线程不存在 → 永远等不到认领**。P1a 后未跑过全链，潜伏到 P2 期 verify 才现形（7 个计时族用例集体挂死）。修法：认领汇聚点 `wait_claimed` 开头 `sched_ensure()`——凡 park 型等待先保证认领者存在。教训：把「某调用改走调度器」的改动必须连带回答「调度器还没启动时这条调用是谁在服务」；C 层最小复现（无 spawn 纯 sleep）一刀切开运行时与编译器嫌疑，二分（stash 运行时回合并点）当场定性为先在缺口。
-8. **push 不唤醒定时器线程 = 冷堆挂死**（同族续）：P1a 在 `sleep_ms` 里记得 `wake_all`（注释「timer thread may be sleeping on an empty heap」），但 condvar 超时等待、rwlock 超时等待、`Thread.try_wait_ms` 三处 push 后**漏了同一句**——定时器线程睡在空堆上永远看不到新期限。pin 能过全靠「恰有别的唤醒」的运气（mutex 交接的 wake_all 顺带救了它），套件按确定顺序跑到冷堆处必挂。修法：唤醒下沉进 `timer_push_locked` 本体——**共性步骤收进被调方，别让每个调用点各记一条**（与 bug 类 2 的「全员过锁」同一条教训的另一面）。
-9. **跨赛段的过期 `finished` 读 = publish 双跑 = 双 free**（P1a 埋、任务搅动下低频爆，2026-12-03 收口）：worker 循环在 `swap_to` 返回后先跑收尾器（可能把上下文**重新入队**——yield/park 赛段的正常路径），再读 `vt->finished` 决定是否 publish。收尾器与该读之间的窗口被抢占时：另一 worker 弹出该上下文跑**整个新赛段**（直到 `finish` + publish + free 栈/结构体），滞留的 worker 醒来读到的是**新赛段的完成位**——也去 publish（第二次 free），而新赛段 worker 自己的收尾器还要碰已释放的上下文（把死指针复活进运行队列）。三张崩脸（ntdll 堆内脏 / GS cookie / 坏栈返回地址）全是它。修法两件：**赛段结果在 `swap_to` 返回瞬间快照**（此刻上下文既不在队列也不在别处运行，快照无竞态），publish 判定只信快照；`publish_finished` 加一次性认领（exchange 置位），防御任何未来调用方竞态。教训：**「完成/发布」这类决策读取的状态必须属于刚结束的那段执行，不能读共享标志的现值**——收尾器会把上下文交出去，之后它就不再是"你的"上下文了。钉：`tests/runtime-cases/task_churn_pin.c`（verify 里 40 发并行电池，任何异常退出即回归）。
-
-### 后端替换的实证配方（`.verify-work/tebprobe.c`，探针可复跑）
-
-假栈（VirtualAlloc 自管）要被内核当线程栈做「按页增长 + 底部优雅 STACK_OVERFLOW」，配方三件：
-
-1. **布局**：`[按需增长的保留区][3 页 PAGE_GUARD|RW 守卫窗][1 页已提交 RW 顶页]`——守卫窗是内核栈增长的触发器（裸未提交页 = 野写，不增长）；TEB `StackBase`=顶、`StackLimit`=RW 下限（**必须真实**，谎报全提交则触碰变野 AV）、`DeallocationStack`=映射基址。触碰守卫窗 → 内核补交并下滑窗口（实测 3 页窗滑动、增长存活）。
-2. **TEB 三字段随切换存取**（Go 同款）：`StackLimit` 是活值（内核增长时下滑），存进上下文随切换保存/恢复；Base/Dealloc 按上下文静态恢复。窗口期不跑任何可探测栈的代码。
-3. **溢出报告的落点 = 入口 trampoline 的 SEH 帧**：底部溢出的异常回溯找到 trampoline 帧（栈顶、全提交）解卷后才跑 handler——这正是系统 fiber 启动桩白送的角色；`__try/__except` 过滤器只报 STACK_OVERFLOW（真故障继续上抛，保住 ASan/崩溃报告的旧命运）。曾试的两个替代（SetThreadStackGuarantee、着陆页）都非必要。
-
-实测（探针 + pin）：假栈增长存活、底部死于 `0xC00000FD`、报告行 `Panic: stack overflow (thread: …)` 照旧；切换 14ns 级与 Fiber 同档。
 
 ## P2a（2026-12-02，已落地）：网络 reactor —— 万级连接验收过闸
 
-would-block 的 socket 操作**挂起虚拟线程**而不是占住承载 OS 线程；`__koral_socket_*` 的拼写与返回契约逐字不变（`std/net` 层零改动），只换等待机制。落点全在 `koral_runtime.c`：
+would-block 的 socket 操作挂起虚拟线程而不是占住承载线程；`__koral_socket_*` 拼写与返回契约逐字不变。reactor 线程 + fd 注册表（等待队列 + 引用计数 + closed 标记），后端 poll(POSIX)/WSAPoll(Windows) + 自连 UDP 踢醒；close 竞态篱笆（真实 close 延迟到末引用，fd 号不可复用）；connect 完成 = 写就绪 + `SO_ERROR`；`wait_readable` 先 0 超时探测。钉：`tests/runtime-cases/net_reactor_pin.c`（超时语义、1024 并发回显、定时器交错、close 竞态、**10000 连接验收双平台 conn_ok=10000/10000**）。踩坑：客户端顺序 close 的 TIME_WAIT 挤爆临时端口（Windows ~16k）→ `SO_LINGER(0)` + `SO_REUSEADDR` + 新 fd 重试 + backlog 16384。
 
-- **reactor 线程**（形态同 timer 线程：独立 OS 线程 + unpark）+ **fd 注册表**（每 fd 一个条目：读/写等待队列 + 引用计数 + closed 标记）。后端就绪式 **poll(POSIX)/WSAPoll(Windows)**，自连 UDP「踢醒」字节让新注册即时生效（不等轮询周期）。
-- **close 竞态的篱笆**（本题最险的经典 bug 类）：每个可挂起操作从首次尝试到返回全程持 fd 条目引用；`close` 标记 closed + 唤醒全部等待者（outcome=3）、**真实 close syscall 延迟到末引用释放**——条目存在期间 fd 号不可复用，挂起者永远不会醒进别人的 socket。
-- **接线**：accept/accept_unix/connect/connect_unix/connect_timeout/send/sendto/recv/recvfrom/wait_readable —— would-block 即「注册 + park」（超时走定时堆）；connect 完成判定 = 写就绪 + `SO_ERROR`；`wait_readable` 先做 0 超时探测（level 触发语义，防「已就绪却等边沿」的坑）。
-- **钉**：`tests/runtime-cases/net_reactor_pin.c`——超时语义、1024 并发回显、定时器交错、close 竞态、**10000 连接验收（双平台 conn_ok=10000/10000）**。踩坑记录：客户端顺序 close 的 TIME_WAIT 会挤爆临时端口区间（Windows 仅 ~16k）且污染后续运行——`SO_LINGER(0)`（close 发 RST）是负载工具的标准解法。
+## P2b（2026-12-02，已落地；pin 面 2026-12-03 退役）
 
-## P2b（2026-12-02，已落地）：pin API + worker 配置
+- pin API（`pin_current_thread`/`unpin_current_thread`）——**2026-12-03 决议退役**（迁移退役、TLS 稳定后无坑可绕）。钉当时的鉴别力记录：钉住者 20 次等待承载零变化 vs 未钉对照组迁移 19 次。
+- worker 配置 `KORAL_WORKERS`——**2026-12-03 转库层**（池模块配置面）。
 
-- **pin API**（LockOSThread 风格）：`pin_current_thread()`/`unpin_current_thread()`（std/async/utils.koral）→ `__koral_thread_pin/_unpin`。钉住后等待走**承载阻塞路径**（不入调度池，构造上不可能迁移），C TLS/线程亲和稳定；yield 退化为 OS 让出。钉：钉住者 20 次等待承载零变化 vs 未钉对照组同窗口迁移 19 次（鉴别力拉满）。
-- **worker 配置**：`KORAL_WORKERS` 环境变量覆盖承载数（clamp [1,1024]；主线程算一个承载，派任务的程序要 ≥2）。钉：`KORAL_WORKERS=2` 下 200 任务全完成。
+## P3（2026-12-02，已落地；补偿面 2026-12-03 转契约）
 
-## P3（2026-12-02，已落地）：阻塞长尾补偿 + 契约
-
-- **补偿修复（P1a 遗留真 bug）**：`run_blocking` 的临时补偿 worker「在下一个空闲循环退场」只有注释没有检查——每次调用泄漏一个线程。改为「并发阻塞数 = 临时工数」不变量：begin 仅在 `temp < blocked` 时补员，end 发退休令（`g_temp_retire` + 唤醒），空闲循环消费退休令退出。
-- **自动补偿的粗粒度长尾**：`getaddrinfo`（DNS 秒级）、`waitpid/waitpid_full/waitpid_wnowait`（进程 wait 任意长）、`read_all_pipes`（drain 到 EOF/宽限）——内部包 `run_blocking`，池不因这些调用停摆。
-- **契约（文档化，不自动补偿）**：`__koral_read`/`__koral_write`（stdio/文件/管道字节流）与 `pipe_read/pipe_write` 按调用包装会每调用生成/回收线程，代价倒挂——**阻塞 fd 上的读写会占住承载**；无界流要么用 socket（P2a 已 park 化）要么自己包 `run_blocking`。
-- **观测面**：设计未定契约，留作 P3 后续（现有面：`available_parallelism`/`KORAL_WORKERS`/溢出报告线程名）。
-
-## 未做（P2/P3 之外）
-
-guide 中英；mac 提交后验证（用户侧，Q17：arm64 asm、SIGBUS 路径、16KB 页取整）；win-arm64 后端（当前 `#error` 留作未来工作，asm 半份 + TEB 走 x18）；**reactor 可扩展后端**（epoll/kqueue/IOCP——poll/WSAPoll 已过万级验收，此项是纯性能升级，接口不动）；**工作窃取**（全局队列一把锁的争用面下降——唤醒即迁移语义下这是调度结构重设计，等实测争用再动）；观测面契约。
+- **补偿修复**（P1a 遗留真 bug）：`run_blocking` 临时 worker「下个空闲循环退场」只有注释没有检查——每次调用泄漏一线程。改为「并发阻塞数 = 临时工数」不变量。**机制随 run_blocking 退役**，不变量写法留档。
+- **自动补偿的粗粒度长尾**：`getaddrinfo` / `waitpid 族` / `read_all_pipes` 内部包 `run_blocking`——**2026-12-03 改契约**（「会阻塞本线程组」+ `Task.parallel` 出路）。
+- **契约（文档化）**：阻塞 fd 上的读写占住本线程组；无界流走 socket（reactor 挂起）或 `Task.parallel`。
+- **观测面**：设计未定契约，仍未做。
 
 ## 已收口（2026-12-03）：任务/计时搅动下的低频堆/栈破坏 = bug 类 9
 
@@ -128,3 +160,7 @@ guide 中英；mac 提交后验证（用户侧，Q17：arm64 asm、SIGBUS 路径
 - **定凶**：端口级配对追踪（客户端本地端口 ↔ 服务端对端端口）——失败潮里 **`cli_pair=1024 / srv_pair=1021`**：失败的连接**从未被 accept**，却显示「已连接」且 send 成功。真凶=**backlog 溢出的幽灵连接**：`kern.ipc.somaxconn=128`（mac，listen 要 16384 也被钳到 128），千级突发下内核握完手就丢弃未 accept 的 socket，首发数据触发 RST。win（backlog 尊重）/linux（somaxconn 高）上钉全绿的原因。分波 connect 12/12 全绿反证归因。
 - **修法（按钉自己的设计注释补全）**：注释早写明「backlog 会溢出、生产客户端会重试」——但原重试只盖 connect 失败，没盖「幽灵在 I/O 才爆」。改为**整段 episode 重试**（connect+send+recv 一把，连接级死亡 `w<0||r<0` 重试 25 轮；数据级不符=真 bug 立即报）。15/15 全绿，close 形态、**10k full 形态 `conn_ok=10000 conn_fail=0`** 全过。
 - **教训**：端口/4 元组级配对是查「谁的连接死、何时死」的利器（`getsockname`/`getpeername` 双侧打点按端口 join）；**双峰抖动先想系统性事件**（backlog/端口耗尽/fd 上限），别按单发竞态一条条猜——本次在单发竞态上空转了很久。
+
+## 未做（2026-12-03 决议后的新清单）
+
+S4 收尾（guide 中英、库层池模块立项）；task-local（独立排期）；捕获搬移（v2）；抢占轨道（safepoint/减量计数）；观测面；guide 中英；win-arm64 后端（`#error` 留未来）；reactor 可扩展后端（epoll/kqueue/IOCP，纯性能升级）；**park 互斥的高争用成本**（mac 记档：短临界区高争用 ~27s，缓解已落、候选方向见「同步层两件」——调度锁分片/临界区自旋窗/AtomicCell 快路径）。mac 验证（Q17）已于 2026-12-03 用户侧执行并落记录（见「macOS 验收」两节）。

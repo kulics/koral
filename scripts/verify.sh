@@ -511,19 +511,19 @@ grep -q 'conn_ok=10000 conn_fail=0' "$WORK/net_reactor_pin_full.out" || {
   echo "net reactor pin failed: 10k-connection scale acceptance (see $WORK/net_reactor_pin_full.out)" >&2; exit 1; }
 echo "net reactor pins OK"
 
-# ── pin API + worker config (P2b) ─────────────────────────────────────────────
-# A pinned virtual thread keeps its carrier across every wait (C TLS/thread
-# affinity stable); KORAL_WORKERS configures the carrier count.
-say "pin api pins"
-clang -I std tests/runtime-cases/pin_api_pin.c std/koral_runtime.c \
-  -o "$WORK/pin_api_pin$EXE" -Wno-everything -O1 $LINK_LIBS
-"$WORK/pin_api_pin$EXE" > "$WORK/pin_api_pin.out"
-grep -q 'all_ok' "$WORK/pin_api_pin.out" || {
-  echo "pin api pin failed: pinned carrier stability (see $WORK/pin_api_pin.out)" >&2; exit 1; }
-KORAL_WORKERS=2 "$WORK/pin_api_pin$EXE" pool > "$WORK/pin_api_pin_pool.out"
-grep -q 'all_ok' "$WORK/pin_api_pin_pool.out" || {
-  echo "pin api pin failed: KORAL_WORKERS=2 pool (see $WORK/pin_api_pin_pool.out)" >&2; exit 1; }
-echo "pin api pins OK"
+# ── group model pin (2026-12-03 model guards) ────────────────────────────────
+# Bodies never migrate (thread stability), a parallel thread outlives its
+# entry body and is reclaimed at group drain (group reclaim), concurrent
+# siblings share one C TLS slot (stable AND shared), and the kinds differ in
+# cost: parallel = a new OS thread, concurrent = the spawner's own thread.
+# (pin_api_pin retired with pin_current_thread: migration is gone.)
+say "group model pin"
+clang -I std tests/runtime-cases/group_model_pin.c std/koral_runtime.c \
+  -o "$WORK/group_model_pin$EXE" -Wno-everything -O1 $LINK_LIBS
+"$WORK/group_model_pin$EXE" > "$WORK/group_model_pin.out"
+grep -q 'all_ok' "$WORK/group_model_pin.out" || {
+  echo "group model pin failed (see $WORK/group_model_pin.out)" >&2; exit 1; }
+echo "group model pin OK"
 
 # ── task churn pin (bug class 9 guard) ────────────────────────────────────────
 # The worker loop's post-swap `vt->finished` read double-published a context

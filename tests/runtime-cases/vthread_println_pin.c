@@ -35,7 +35,32 @@ static void worker_body(void* arg) {
     __atomic_fetch_add(&g_done, 1, __ATOMIC_RELAXED);
 }
 
-int main(void) {
+
+// The 2026-12-03 model: concurrent bodies need a thread group, and a raw C
+// main has none -- run the test body inside a parallel root so the group
+// exists. (Koral programs always have one: __koral_run_main builds it.)
+static int (*g_root_fn)(void);
+static int g_root_code;
+static void root_entry(void* arg) {
+    (void)arg;
+    g_root_code = g_root_fn();
+}
+static int run_in_group(int (*fn)(void)) {
+    g_root_fn = fn;
+    uint8_t* h = NULL;
+    uint64_t t = 0;
+    struct __koral_Closure c;
+    c.fn = (void*)root_entry;
+    c.env = NULL;
+    c.drop = NULL;
+    if (__koral_spawn_parallel(&h, &t, c, 0) != 0) {
+        return 2;
+    }
+    (void)__koral_thread_join(h);
+    return g_root_code;
+}
+
+static int test_main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     g_lock = __koral_mutex_create();
     if (g_lock == NULL) {
@@ -66,3 +91,5 @@ int main(void) {
     printf("all_ok\n");
     return 0;
 }
+
+int main(void) { return run_in_group(test_main); }

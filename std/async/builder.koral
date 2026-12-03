@@ -10,25 +10,39 @@ using "std" { ... };
 // Task — Thread builder
 // ============================================================================
 
-/// Thread builder, configures thread parameters then creates thread via spawn().
+/// Thread builder: binds a closure at construction (the kind IS the
+/// constructor -- `Task.parallel` / `Task.concurrent`), configures name and
+/// stack size, then creates the thread via spawn().
 /// Analogous to Command builder -> Process handle pattern.
-/// Sendable contract: TRANSFER, not SHARE — builder discipline: configure from
-/// one thread, then spawn(); a Task handle is handed off, not shared.
+/// Sendable contract: TRANSFER, not SHARE -- builder discipline: configure
+/// from one thread, then spawn(); a Task handle is handed off, not shared.
 public type unsafe sendable mutable Task(
-    private func: sendable () -> Void,
+    private func: () -> Void,
     private mutable name: Option[String],
     private mutable stack_size: Option[Int],
-    private mutable os_thread: Bool,
+    private mutable parallel: Bool,
 );
 
-/// Build a task from a closure, configure its thread name and stack size, and spawn it.
+/// Build a task from a closure, configure its thread name and stack size,
+/// and spawn it. The two constructors are the two kinds (2026-12-03 model):
+/// the closure type is the gate.
 given Task {
-    /// Create a Task builder, binding the closure to execute.
-    public new(f: sendable () -> Void): Task = Task(f, Option[String].None(), Option[Int].None(), false);
+    /// 并行任务：开一条**新 OS 线程**执行闭包（独占；与调用者真并行）。
+    /// 捕获必须 sendable（闭包跨线程执行）；线程亲和的值（GL/COM 类）在
+    /// 闭包**体内创建**。一条命令一条线程——海量轻任务用 Task.concurrent
+    /// 或库层池。
+    public parallel(f: sendable () -> Void): Task =
+        Task(f, Option[String].None(), Option[Int].None(), true);
+
+    /// 并发任务：在**当前线程组**内新增一个执行体（与同组兄弟串行交错，
+    /// 并发不并行）。捕获可非 sendable，但组内共享的值不得离开线程组
+    /// （跨界照旧查 sendable）——同线程串行，组内共享免锁。
+    public concurrent(f: () -> Void): Task =
+        Task(f, Option[String].None(), Option[Int].None(), false);
 
     /// Set the thread name (chainable). The name is what the stack-overflow
     /// report names -- `Panic: stack overflow (thread: NAME)` -- so a name is
-    /// the cheapest way to tell which worker died. The runtime keeps at most
+    /// the cheapest way to tell which thread died. The runtime keeps at most
     /// 63 bytes of it (control characters become `.`); a thread with no name
     /// reports `unnamed`.
     public set_name(self, name: String): Task = {
@@ -53,15 +67,6 @@ given Task {
         return self;
     };
 
-    /// Run this task on a dedicated OS thread carrying exactly one virtual
-    /// thread, instead of the shared virtual-thread pool (chainable). Use it
-    /// for thread-affine C interop (C thread-locals, affinity-bound libraries)
-    /// -- see virtual-thread-design.md.
-    public set_os_thread(self, enabled: Bool): Task = {
-        self.os_thread = enabled;
-        return self;
-    };
-
     /// Create a thread and return a Thread handle.
     /// Panics on failure.
     public spawn(self): Thread = {
@@ -73,7 +78,7 @@ given Task {
         // and setting it from inside the thread -- before the user closure's
         // first instruction -- needs no extra intrinsic plumbing. An unnamed
         // Task leaves the buffer empty and the report says `unnamed`.
-        let wrapped: sendable () -> Void = () => {
+        let wrapped: () -> Void = () => {
             when task_name in {
                 .Some(name) then {
                     unsafe {
@@ -93,10 +98,10 @@ given Task {
             .None() then 0,
         };
 
-        let result = if self.os_thread then {
-            spawn_thread(&mutable handle, &mutable tid, wrapped, stack_size_value)
+        let result = if self.parallel then {
+            spawn_parallel(&mutable handle, &mutable tid, wrapped, stack_size_value)
         } else {
-            spawn_vthread(&mutable handle, &mutable tid, wrapped, stack_size_value)
+            spawn_concurrent(&mutable handle, &mutable tid, wrapped, stack_size_value)
         };
 
         if result != 0 then {

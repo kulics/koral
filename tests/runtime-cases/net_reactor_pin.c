@@ -398,7 +398,52 @@ static int spawn_many_and_wait(int n) {
     return 0;
 }
 
-int main(int argc, char** argv) {
+
+// The 2026-12-03 model: concurrent bodies need a thread group, and a raw C
+// main has none -- run the test body inside a parallel root so the group
+// exists. (Koral programs always have one: __koral_run_main builds it.)
+static int (*g_root_fn)(int, char**);
+static int g_root_argc;
+static char** g_root_argv;
+static int g_root_code;
+static void root_entry(void* arg) {
+    (void)arg;
+    g_root_code = g_root_fn(g_root_argc, g_root_argv);
+}
+static int run_in_group(int (*fn)(int, char**), int argc, char** argv) {
+    g_root_fn = fn;
+    g_root_argc = argc;
+    g_root_argv = argv;
+    uint8_t* h = NULL;
+    uint64_t t = 0;
+    struct __koral_Closure c;
+    c.fn = (void*)root_entry;
+    c.env = NULL;
+    c.drop = NULL;
+    if (__koral_spawn_parallel(&h, &t, c, 0) != 0) {
+        return 2;
+    }
+    (void)__koral_thread_join(h);
+    return g_root_code;
+}
+
+
+// Run a case body synchronously as a concurrent body of this group (the
+// old raw __koral_vt_swap_to idiom predates the group loop and corrupts
+// its accounting; spawn + poll keeps the case synchronous to the caller).
+static void run_case_sync(void (*fn)(void*)) {
+    static __koral_VtCtx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    if (__koral_vt_spawn(&ctx, 0, fn, NULL) != 0) {
+        printf("case_spawn_failed\n");
+        return;
+    }
+    while (__atomic_load_n(&ctx.finished, __ATOMIC_ACQUIRE) == 0) {
+        __koral_vt_yield_now();
+    }
+}
+
+static int test_main(int argc, char** argv) {
     const char* mode = (argc > 1) ? argv[1] : "";
     setvbuf(stdout, NULL, _IONBF, 0);
     sys_startup();
@@ -406,12 +451,7 @@ int main(int argc, char** argv) {
     printf("workers=%u\n", hw);
 
     if (strcmp(mode, "close") == 0) {
-        __koral_VtCtx ctx;
-        memset(&ctx, 0, sizeof ctx);
-        if (__koral_vt_ctx_create(&ctx, 0, close_case, NULL) != 0) {
-            return 2;
-        }
-        __koral_vt_swap_to(&ctx);
+        run_case_sync(close_case);
         printf("close_case ok=%d\n", g_close_ok);
         return g_close_ok ? 0 : 1;
     }
@@ -420,10 +460,7 @@ int main(int argc, char** argv) {
 
     // Timeout + mixed cases ride their own contexts before the scale run.
     {
-        __koral_VtCtx ctx;
-        memset(&ctx, 0, sizeof ctx);
-        __koral_vt_ctx_create(&ctx, 0, timeout_case, NULL);
-        __koral_vt_swap_to(&ctx);
+        run_case_sync(timeout_case);
     }
     if (!g_timeout_ok) {
         printf("timeout_fail\n");
@@ -488,4 +525,8 @@ int main(int argc, char** argv) {
     printf("mixed ok\n");
     printf("all_ok\n");
     return 0;
+}
+
+int main(int argc, char** argv) {
+    return run_in_group(test_main, argc, argv);
 }

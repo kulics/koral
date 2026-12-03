@@ -11,10 +11,20 @@ Import the module with `using "std/async" { ... };`.
 
 ## Free Functions
 ```koral
-/// 创建新线程执行闭包，返回线程句柄
-/// 等价于 Task.new(f).spawn()，覆盖最常见场景
+/// 创建并行任务：开一条**新 OS 线程**执行闭包，返回线程句柄
+/// 等价于 Task.parallel(f).spawn()，覆盖最常见场景
+/// 承诺与调用者真并行、独占线程（线程亲和能力在闭包体内合法）
+/// 捕获必须 sendable（闭包跨线程执行）；一条命令一条线程——海量轻任务
+/// 用 run_concurrent_task 或库层池
 /// 失败时 panic
-public let run_task(f: sendable () -> Void): Thread;
+public let run_parallel_task(f: sendable () -> Void): Thread;
+
+/// 创建并发任务：在**当前线程组**内新增一个执行体，返回线程句柄
+/// 等价于 Task.concurrent(f).spawn()
+/// 与同组兄弟串行交错执行（并发不并行），挂起时把线程让给兄弟
+/// 捕获可非 sendable，但组内共享的值不得离开线程组（跨界照旧查 sendable）
+/// 失败时 panic
+public let run_concurrent_task(f: () -> Void): Thread;
 
 /// 获取当前线程 ID
 public let current_thread_id(): UInt64;
@@ -25,15 +35,6 @@ public let yield_thread(): Void;
 
 /// 获取可用并行度（通常等于逻辑 CPU 核心数，但可能受 cgroup、affinity 等限制）
 public let available_parallelism(): Int;
-
-/// 将当前虚拟线程钉在承载它的 OS 线程上（LockOSThread 风格）
-/// 钉住后：等待会阻塞承载线程、调度器不再迁移该虚拟线程、C TLS 与线程亲和保持稳定
-/// 返回此前是否已钉住
-public let pin_current_thread(): Bool;
-
-/// 解除 pin_current_thread 的钉定，恢复调度器自由迁移
-/// 返回此前是否已钉住
-public let unpin_current_thread(): Bool;
 ```
 
 ## Traits
@@ -41,10 +42,12 @@ public let unpin_current_thread(): Bool;
 
 ## Types
 ```koral
-/// Thread builder, configures thread parameters then creates thread via spawn().
+/// Thread builder: binds a closure at construction (the kind IS the
+/// constructor -- `Task.parallel` / `Task.concurrent`), configures name and
+/// stack size, then creates the thread via spawn().
 /// Analogous to Command builder -> Process handle pattern.
-/// Sendable contract: TRANSFER, not SHARE — builder discipline: configure from
-/// one thread, then spawn(); a Task handle is handed off, not shared.
+/// Sendable contract: TRANSFER, not SHARE -- builder discipline: configure
+/// from one thread, then spawn(); a Task handle is handed off, not shared.
 public type unsafe sendable mutable Task;
 
 /// Handle to a spawned thread, obtained from Task.spawn().
@@ -73,13 +76,22 @@ public type unsafe sendable mutable Ticker;
 
 ## Given Implementations
 ```koral
-/// Build a task from a closure, configure its thread name and stack size, and spawn it.
+/// Build a task from a closure, configure its thread name and stack size,
+/// and spawn it. The two constructors are the two kinds (2026-12-03 model):
+/// the closure type is the gate.
 given Task {
-    /// Create a Task builder, binding the closure to execute.
-    public new(f: sendable () -> Void): Task;
+    /// 并行任务：开一条**新 OS 线程**执行闭包（独占；与调用者真并行）。
+    /// 捕获必须 sendable（闭包跨线程执行）；线程亲和的值（GL/COM 类）在
+    /// 闭包**体内创建**。一条命令一条线程——海量轻任务用 Task.concurrent
+    /// 或库层池。
+    public parallel(f: sendable () -> Void): Task;
+    /// 并发任务：在**当前线程组**内新增一个执行体（与同组兄弟串行交错，
+    /// 并发不并行）。捕获可非 sendable，但组内共享的值不得离开线程组
+    /// （跨界照旧查 sendable）——同线程串行，组内共享免锁。
+    public concurrent(f: () -> Void): Task;
     /// Set the thread name (chainable). The name is what the stack-overflow
     /// report names -- `Panic: stack overflow (thread: NAME)` -- so a name is
-    /// the cheapest way to tell which worker died. The runtime keeps at most
+    /// the cheapest way to tell which thread died. The runtime keeps at most
     /// 63 bytes of it (control characters become `.`); a thread with no name
     /// reports `unnamed`.
     public set_name(self, name: String): Task;
@@ -93,11 +105,6 @@ given Task {
     /// the commit limit. A stack overflow on any thread reports
     /// `Panic: stack overflow (thread: NAME)` and aborts.
     public set_stack_size(self, size: Int): Task;
-    /// Run this task on a dedicated OS thread carrying exactly one virtual
-    /// thread, instead of the shared virtual-thread pool (chainable). Use it
-    /// for thread-affine C interop (C thread-locals, affinity-bound libraries)
-    /// -- see virtual-thread-design.md.
-    public set_os_thread(self, enabled: Bool): Task;
     /// Create a thread and return a Thread handle.
     /// Panics on failure.
     public spawn(self): Thread;

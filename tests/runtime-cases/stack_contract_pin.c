@@ -74,7 +74,7 @@ static void run_probe(const char* label, size_t budget, uint64_t request) {
     closure.fn = (void*)probe_body;
     closure.env = NULL;
     closure.drop = NULL;
-    if (__koral_spawn_thread(&handle, &tid, closure, request) != 0) {
+    if (__koral_spawn_parallel(&handle, &tid, closure, request) != 0) {
         printf("spawn_failed %s\n", label);
         fflush(stdout);
         return;
