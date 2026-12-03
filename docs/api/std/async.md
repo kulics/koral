@@ -25,6 +25,15 @@ public let yield_thread(): Void;
 
 /// 获取可用并行度（通常等于逻辑 CPU 核心数，但可能受 cgroup、affinity 等限制）
 public let available_parallelism(): Int;
+
+/// 将当前虚拟线程钉在承载它的 OS 线程上（LockOSThread 风格）
+/// 钉住后：等待会阻塞承载线程、调度器不再迁移该虚拟线程、C TLS 与线程亲和保持稳定
+/// 返回此前是否已钉住
+public let pin_current_thread(): Bool;
+
+/// 解除 pin_current_thread 的钉定，恢复调度器自由迁移
+/// 返回此前是否已钉住
+public let unpin_current_thread(): Bool;
 ```
 
 ## Traits
@@ -84,6 +93,11 @@ given Task {
     /// the commit limit. A stack overflow on any thread reports
     /// `Panic: stack overflow (thread: NAME)` and aborts.
     public set_stack_size(self, size: Int): Task;
+    /// Run this task on a dedicated OS thread carrying exactly one virtual
+    /// thread, instead of the shared virtual-thread pool (chainable). Use it
+    /// for thread-affine C interop (C thread-locals, affinity-bound libraries)
+    /// -- see virtual-thread-design.md.
+    public set_os_thread(self, enabled: Bool): Task;
     /// Create a thread and return a Thread handle.
     /// Panics on failure.
     public spawn(self): Thread;

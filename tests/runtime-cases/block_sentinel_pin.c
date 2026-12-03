@@ -33,10 +33,41 @@
 static void* g_block = NULL;          // the one malloc'd block under test
 static void* g_immortal = NULL;       // must never be freed
 static _Atomic int g_frees = 0;
+static _Atomic int g_reused = 0;      // a new allocation landed on g_block's address
 
 static void track_register(void* p) {
     g_block = p;
     atomic_store(&g_frees, 0);
+    atomic_store(&g_reused, 0);
+}
+
+// Renamed allocators/free of the runtime TU. The wrappers make the tracker
+// ADDRESS-REUSE AWARE: once a new allocation lands on the registered address
+// (the block was freed and the slot got handed to a younger object), frees at
+// that address belong to the new occupant -- an address-based tracker without
+// this reports them as double frees of the registered block.
+void* koral_test_malloc(size_t n) {
+    void* p = malloc(n);
+    if (p != NULL && p == g_block) {
+        atomic_store(&g_reused, 1);
+    }
+    return p;
+}
+
+void* koral_test_calloc(size_t n, size_t m) {
+    void* p = calloc(n, m);
+    if (p != NULL && p == g_block) {
+        atomic_store(&g_reused, 1);
+    }
+    return p;
+}
+
+void* koral_test_realloc(void* q, size_t n) {
+    void* p = realloc(q, n);
+    if (p != NULL && p == g_block && p != q) {
+        atomic_store(&g_reused, 1);
+    }
+    return p;
 }
 
 void koral_test_free(void* p) {
@@ -45,7 +76,7 @@ void koral_test_free(void* p) {
         fprintf(stderr, "immortal empty block reached free()\n");
         abort();
     }
-    if (p == g_block) {
+    if (p == g_block && !atomic_load(&g_reused)) {
         int n = atomic_fetch_add(&g_frees, 1) + 1;
         if (n > 1) {
             fprintf(stderr, "double-free detected: block freed %d times\n", n);

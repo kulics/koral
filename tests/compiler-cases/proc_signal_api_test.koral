@@ -2,10 +2,22 @@
 // std.proc 信号族：Signal 枚举 + raise_signal + Process.send_signal/_group。
 // 契约：平台不支持的信号报 Error；send_signal_group 只对领组子进程发
 // （默认 spawn 与调用者同组，拒打自己的组）；已回收句柄直接 Ok。
+// 形状按平台钉两份：Unix 走真实 raise/发送；Windows 无 Unix 信号，钉
+// 「不支持 → Error」的另一半契约（两平台的语义都锁住）。
 
+using "std/os" { ... };
 using "std/proc" { ... };
 
 let main(): Void = {
+    if is_windows_host() then {
+        windows_shape();
+    } else {
+        unix_shape();
+    };
+    println("signal api ok");
+};
+
+let unix_shape(): Void = {
     // SIGCONT is harmless to a running process: a real raise that must
     // succeed on every Unix build.
     match_ok(raise_signal(.Continue()), "raise continue");
@@ -26,7 +38,27 @@ let main(): Void = {
     };
     assert(done.is_success(), "sleep exited cleanly");
     match_ok(child.send_signal(.Terminate()), "reaped handle is Ok");
-    println("signal api ok");
+};
+
+let windows_shape(): Void = {
+    // Windows has no Unix signals: raise and any send on an unsupported slot
+    // must report Error (the documented contract) -- the platform check runs
+    // before the OS, so these hold regardless of the child's state.
+    match_err(raise_signal(.Continue()), "raise unsupported");
+    let child = Command.new("cmd").arg("/c exit 0 & rem ").spawn() or else as e in {
+        panic("spawn failed: \(e.message())");
+    };
+    match_err(child.send_signal(.Continue()), "send unsupported");
+    match_err(child.send_signal_group(.Kill()), "group unsupported");
+
+    // The two-phase guard is platform-independent, and Terminate IS a
+    // supported slot on Windows (process termination): a reaped handle
+    // reports Ok without touching the OS.
+    let done = child.wait() or else as e in {
+        panic("wait failed: \(e.message())");
+    };
+    assert(done.is_success(), "cmd exited cleanly");
+    match_ok(child.send_signal(.Terminate()), "reaped handle is Ok");
 };
 
 let match_ok(r: Result[Void], label: String): Void = {

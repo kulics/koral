@@ -29,17 +29,48 @@
 
 static void* g_block = NULL;
 static int g_frees = 0;
+static int g_reused = 0;  // a new allocation landed on g_block's address
 
 static void track_register(void* p) {
     g_block = p;
     g_frees = 0;
+    g_reused = 0;
+}
+
+// Renamed allocators/free of the runtime TU (single-threaded stress, plain
+// ints). The wrappers make the tracker ADDRESS-REUSE AWARE: once a new
+// allocation lands on the registered address, frees at that address belong to
+// the new occupant -- an address-based tracker without this reports them as
+// double frees of the registered block.
+void* koral_test_malloc(size_t n) {
+    void* p = malloc(n);
+    if (p != NULL && p == g_block) {
+        g_reused = 1;
+    }
+    return p;
+}
+
+void* koral_test_calloc(size_t n, size_t m) {
+    void* p = calloc(n, m);
+    if (p != NULL && p == g_block) {
+        g_reused = 1;
+    }
+    return p;
+}
+
+void* koral_test_realloc(void* q, size_t n) {
+    void* p = realloc(q, n);
+    if (p != NULL && p == g_block && p != q) {
+        g_reused = 1;
+    }
+    return p;
 }
 
 // The renamed free() of the runtime TU. Registered blocks must be freed
 // exactly once; anything else aborts.
 void koral_test_free(void* p) {
     if (!p) return;
-    if (p == g_block) {
+    if (p == g_block && !g_reused) {
         g_frees += 1;
         if (g_frees > 1) {
             fprintf(stderr, "double-free detected: block freed %d times\n", g_frees);
@@ -63,7 +94,7 @@ static void expect_frees(int want, const char* what) {
 // explicit weak handle, so weak starts at 2.
 static struct __koral_Control* alloc_block(void** out_payload) {
     struct __koral_Control* control =
-        (struct __koral_Control*)malloc(sizeof(struct __koral_Control) + 8);
+        (struct __koral_Control*)malloc(sizeof(struct __koral_Control) + 8 + 256);
     if (!control) abort();
     control->strong_count = 1;
     control->weak_count = 2;
@@ -208,7 +239,7 @@ static void immortal_round(void) {
     // A static-literal-style block: both counters are sentinels. The fixture
     // stands one up on the heap only so the tracker can watch it.
     struct __koral_Control* control =
-        (struct __koral_Control*)malloc(sizeof(struct __koral_Control) + 8);
+        (struct __koral_Control*)malloc(sizeof(struct __koral_Control) + 8 + 256);
     if (!control) abort();
     control->strong_count = KORAL_IMMORTAL_REFCOUNT;
     control->weak_count = KORAL_IMMORTAL_REFCOUNT;

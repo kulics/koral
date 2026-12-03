@@ -27,17 +27,48 @@
 
 static void* g_block = NULL;
 static _Atomic int g_frees = 0;
+static _Atomic int g_reused = 0;  // a new allocation landed on g_block's address
 
 static void track_register(void* p) {
     g_block = p;
     atomic_store(&g_frees, 0);
+    atomic_store(&g_reused, 0);
 }
 
-// The renamed free() of the runtime TU. Registered blocks must be freed
-// exactly once; anything else aborts.
+// The renamed allocators/free of the runtime TU. A registered block must be
+// freed exactly once. The allocator wrappers make the tracker ADDRESS-REUSE
+// AWARE: once a NEW allocation lands on the registered address (the block was
+// freed and the 24-byte size class hands the slot to a waiter node or the
+// like), frees at that address belong to the new occupant and stop counting --
+// an address-based tracker without this reports those as double frees
+// (observed: join's waiter node reused the RC fixture's slot).
+void* koral_test_malloc(size_t n) {
+    void* p = malloc(n);
+    if (p != NULL && p == g_block) {
+        atomic_store(&g_reused, 1);
+    }
+    return p;
+}
+
+void* koral_test_calloc(size_t n, size_t m) {
+    void* p = calloc(n, m);
+    if (p != NULL && p == g_block) {
+        atomic_store(&g_reused, 1);
+    }
+    return p;
+}
+
+void* koral_test_realloc(void* q, size_t n) {
+    void* p = realloc(q, n);
+    if (p != NULL && p == g_block && p != q) {
+        atomic_store(&g_reused, 1);
+    }
+    return p;
+}
+
 void koral_test_free(void* p) {
     if (!p) return;
-    if (p == g_block) {
+    if (p == g_block && !atomic_load(&g_reused)) {
         int n = atomic_fetch_add(&g_frees, 1) + 1;
         if (n > 1) {
             fprintf(stderr, "double-free detected: block freed %d times\n", n);
@@ -59,10 +90,15 @@ static void expect_frees(int want, const char* what) {
 
 // The block allocation mirrors what codegen emits: strong = 1 (the owner) and
 // weak = 1 implicit + 1 per explicit weak handle. This fixture holds one
-// explicit weak handle, so weak starts at 2.
+// explicit weak handle, so weak starts at 2. The trailing 256 bytes are
+// deliberate padding: without it the fixture sits in the runtime's hot 24-byte
+// class, and young runtime objects (join waiter nodes) recycling the slot
+// between rounds defeat the address-based free tracker -- observed as false
+// "double-free" reports under the concurrent churn. With the fixture in its
+// own size class no other allocation can alias its address.
 static struct __koral_Control* alloc_block(void** out_payload) {
     struct __koral_Control* control =
-        (struct __koral_Control*)malloc(sizeof(struct __koral_Control) + 8);
+        (struct __koral_Control*)malloc(sizeof(struct __koral_Control) + 8 + 256);
     if (!control) abort();
     atomic_store(&control->strong_count, 1);
     atomic_store(&control->weak_count, 2);
@@ -167,7 +203,7 @@ static void immortal_round(void) {
     // A static-literal-style block: both counters are sentinels. The fixture
     // stands one up on the heap only so the tracker can watch it.
     struct __koral_Control* control =
-        (struct __koral_Control*)malloc(sizeof(struct __koral_Control) + 8);
+        (struct __koral_Control*)malloc(sizeof(struct __koral_Control) + 8 + 256);
     if (!control) abort();
     atomic_store(&control->strong_count, KORAL_IMMORTAL_REFCOUNT);
     atomic_store(&control->weak_count, KORAL_IMMORTAL_REFCOUNT);

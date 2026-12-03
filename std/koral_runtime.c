@@ -6388,8 +6388,19 @@ static void __koral_worker_loop(int32_t am_temp) {
             continue;
         }
         __koral_vt_swap_to(vt);       // returns when vt parks or finishes
+        // Snapshot THIS segment's outcome before the finalizer below runs: the
+        // finalizer may re-enqueue the context (yield/park cycles do), and
+        // another worker can then run a whole new segment -- up to finish +
+        // publish -- before this loop reaches the check. Reading vt->finished
+        // there observes the LATER segment and publishes twice: the first
+        // publish frees the stack and context under the other worker, whose
+        // finalizer then resurrects the dead context into the run queue and
+        // whose own publish double-frees (bug class 9: the low-frequency
+        // heap/stack corruption under task churn). The snapshot is race-free:
+        // at swap-return the context is neither queued nor running anywhere.
+        uint32_t did_finish = vt->finished;
         __koral_vt_finalize_out(vt);  // enqueue-if-permit / mark parked
-        if (vt->finished && vt->completion != NULL) {
+        if (did_finish && vt->completion != NULL) {
             // Runtime-owned context: wake joiners and free the stack (safe --
             // the swap-out completed above). The OS-thread trampolines
             // publish directly at exit instead.
@@ -7186,8 +7197,15 @@ void __koral_thread_publish_finished(KoralThreadHandle* h) {
     if (h == NULL) {
         return;
     }
+    // One publisher per entity (claim-before-act): a second publish must not
+    // drain the waiter list twice, destroy the context twice, or double-drop
+    // the entity ref. The exchange doubles as the finished flag store; a
+    // joiner that observes it early simply collects without waiting, and a
+    // waiter registered after the drain is reaped at the last handle release.
+    if (__atomic_exchange_n(&h->finished, 1u, __ATOMIC_ACQ_REL) != 0) {
+        return;
+    }
     __koral_sched_lock();
-    __atomic_store_n(&h->finished, 1, __ATOMIC_RELEASE);
     for (;;) {
         __koral_Waiter* w = (__koral_Waiter*)h->waiters;
         if (w == NULL) {

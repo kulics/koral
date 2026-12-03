@@ -233,7 +233,9 @@ say "6. differential oracle"
 # starts at strong = 1, weak = 1: the implicit weak) by grepping emitted C.
 say "runtime stress"
 RT_LIBS="$LINK_LIBS"
-clang -c -Dfree=koral_test_free -I std std/koral_runtime.c \
+clang -c -Dfree=koral_test_free -Dmalloc=koral_test_malloc \
+  -Dcalloc=koral_test_calloc -Drealloc=koral_test_realloc \
+  -I std std/koral_runtime.c \
   -o "$WORK/rt_track.o" -Wno-everything -O1
 clang -I std tests/runtime-cases/refcount_release_race.c "$WORK/rt_track.o" \
   -o "$WORK/refcount_release_race$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
@@ -522,6 +524,33 @@ KORAL_WORKERS=2 "$WORK/pin_api_pin$EXE" pool > "$WORK/pin_api_pin_pool.out"
 grep -q 'all_ok' "$WORK/pin_api_pin_pool.out" || {
   echo "pin api pin failed: KORAL_WORKERS=2 pool (see $WORK/pin_api_pin_pool.out)" >&2; exit 1; }
 echo "pin api pins OK"
+
+# ── task churn pin (bug class 9 guard) ────────────────────────────────────────
+# The worker loop's post-swap `vt->finished` read double-published a context
+# another worker had already run to completion (the finalizer re-enqueues a
+# parked context, and the stale read then observed the LATER segment's finish):
+# double-free of the stack + context struct, surfacing as ntdll heap crashes,
+# GS-cookie fast-fails, or smashed return addresses under load. The window is
+# preemption-dependent, so the guard is a BATTERY of concurrent churn processes
+# -- any abnormal exit is the regression. See task_churn_pin.c for the shape.
+say "task churn pin"
+clang -I std tests/runtime-cases/task_churn_pin.c std/koral_runtime.c \
+  -o "$WORK/task_churn_pin$EXE" -Wno-everything -O1 $LINK_LIBS
+TC_BAD=0
+for tc_round in 1 2 3 4 5; do
+  TC_PIDS=""
+  for tc_i in 1 2 3 4 5 6 7 8; do
+    "$WORK/task_churn_pin$EXE" > "$WORK/task_churn_${tc_round}_${tc_i}.out" 2>&1 &
+    TC_PIDS="$TC_PIDS $!"
+  done
+  for tc_p in $TC_PIDS; do
+    wait "$tc_p" || TC_BAD=$((TC_BAD + 1))
+  done
+done
+[ "$TC_BAD" -eq 0 ] || {
+  echo "task churn pin failed: $TC_BAD/40 churn runs crashed (bug class 9 regression?)" >&2
+  exit 1; }
+echo "task churn pin OK"
 
 # ── samples ───────────────────────────────────────────────────────────────────
 say "samples"
