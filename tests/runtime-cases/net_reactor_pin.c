@@ -236,9 +236,11 @@ static void echo_client(void* arg) {
             __koral_vt_sleep_ms(20);
         }
         if (fd < 0) {
-            __atomic_fetch_add(&g_conn_fail, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&g_connect_fail, 1, __ATOMIC_RELAXED);
-            return;
+            // Connect budget spent this episode (a backlog overflow RSTs the
+            // burst) -- that is the same dead-on-arrival shape as a reset I/O:
+            // back off and let the next episode try, do not burn the client.
+            __koral_vt_sleep_ms(20);
+            continue;
         }
         uint8_t msg[] = "ping\n";
         uint8_t buf[8];
@@ -262,6 +264,7 @@ static void echo_client(void* arg) {
         __koral_vt_sleep_ms(20);
     }
     __atomic_fetch_add(&g_conn_fail, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_connect_fail, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_echo_fail, 1, __ATOMIC_RELAXED);
 }
 

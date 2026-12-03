@@ -171,6 +171,21 @@ int main(void) {
         }
         (void)__koral_thread_join(hw);
     }
+    // The warmup thread's reclaim trails its entry's join by a hair (the loop
+    // drains, exits, then the pthread returns): sampling the baseline right
+    // after the join can count a thread that is already dying and inflate
+    // `base` by one -- which then swallows the outlive assertion. Wait for the
+    // count to settle before trusting the baseline.
+    {
+        int32_t prev = thread_count();
+        int32_t stable = 0;
+        for (int32_t i = 0; i < 400 && stable < 4; i++) {
+            int32_t cur = thread_count();
+            stable = (cur == prev) ? stable + 1 : 0;
+            prev = cur;
+            nap_ms(5);
+        }
+    }
     int32_t base = thread_count();
     uint64_t main_tid = os_tid();
 
