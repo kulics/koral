@@ -85,7 +85,46 @@ guide 中英；mac 提交后验证（用户侧，Q17：arm64 asm、SIGBUS 路径
 
 - **症状**：`sync_mutex_test`、`async_timer_cancel_reset_race_test` 等用例在 verify 套件的**并行负载**下低频崩（AV / GS cookie 快速失败两张脸；单跑大多过）；三轮全链 1731→1734→1737/1738。**非 P2/P3 引入**（stash 回合并点的旧运行时同率崩）；非合并编译器（纯 C 复现件同崩）。
 - **定凶过程**：纯 C 复现件（现 `tests/runtime-cases/task_churn_pin.c`，负载下 Windows 约 8-11/40）→ 隔离区实验（ctx 结构体与栈都不真释放 + 全触点校验）当场在源头抓获「finalize 触碰已退役 ctx」→ 事件环 trace 铁证：`run_out(赛段A) → unpark/retire(publish) → finalize(赛段A) 爆` 这个单线程不可能的顺序，坐实**两个 worker 同时在一个上下文的循环体内**（bug 类 9，详见踩坑清单）。
+- **修法**：worker 循环在 `swap_to` 返回的瞬间**快照本赛段结果**（此时上下文既不在队列也不在任何核上跑，快照无竞态），finalizer 之后的发布判定只用快照——永不复查共享 `finished`（那是「曾经结束」不是「本次结束」）；`__koral_thread_publish_finished` **一次性认领**（`h->finished` 交换），二次进入直接退出，不再双排干/双毁/双放实体引用。
 - **修后**：修复版 Windows 120/120 全净（插桩版 0 复活），五 pin + net 10k 验收全绿；Linux 侧 bug 版 80 发未爆（该窗口是 Windows 调度时机特性），机制与修复是结构性的、平台无关。
 - **已排除**（定凶前）：timer 上下文生命周期（已加引用计数硬化）、运行队列双入队（in_runqueue 守卫 + 完工守卫 + unpark 拒收 finished）、堆块越界/双免（自研红区+魔数分配器全程接管 malloc/free，7 崩 0 命中）。
 - **教训**：自研复现件的 closure env 必须遵守引用计数协议（`retain = ++*env`），裸指针当 env 是野写自伤——本次一度把自伤当成目标 bug 的现场（12/12 必崩），浪费了一轮；复现件先过协议检查再采信。另：**verify.sh 开局 `rm -rf .verify-work`**——调研草稿别放它的 WORK 目录（本次被连坐清掉一批），独立草稿目录（`.dbgwork/`）自管。
 - **后记（runtime stress 段的追踪器误报）**：refcount_release_race 等三钉的「地址基」free 追踪器在 24B 热尺寸级会被年轻对象（join 的 waiter 节点）回收同一槽位骗过——同地址的合法 free 被记成「已注册块的第 2 次 free」。定性三步：尺寸隔离实验（fixture 加 256B 尾巴挪出热级 → 0/40，坐实别名依赖）+ 红区魔数分配器（每块独立 VirtualAlloc，全程接管 malloc/free → 0/40 无真双免）+ 事件环现场。修法两道叠加：追踪器升级「复用感知」（新分配落到注册地址即解除追踪；真双免仍必报）+ fixture 尺寸隔离。RC 协议本身（RcBox：free 唯一判定点在 weak 归零跨越）经数学推演与红区验证均恰好一免。
+- **macOS 验收侧证（Q17，arm64）**：同窗口的 ASan 铁证——**同一 VtCtx（208B）被 memset 于已 free 的块**（两个 worker 的 `thread_publish_finished` 双跑），与上面的事件环证据同源互证。互补硬化随验收落地：`finished` **全原子**（trampoline 释放写 × unpark/finalize/快照的获取读——汇编换栈不是 C11 边，缺配对时另一核的 unpark 可能读不到完工位、把已完工上下文重新入队，换进 trampoline 尾巴的死路）；`handle->vt` 槽位原子交换（`handle_is_self` 的读竞争）。
+
+## macOS 验收期的同步层两件（2026-12-03，Q17 本地验证）
+
+### 已修：唤醒类混流（拆条件变量时的自伤）
+
+- **症状**：给同步层加定向唤醒（signal 一个 worker，替代每 hand-off 全广播）后，`refcount_concurrent_release_stress` 100% 挂死。
+- **根因**：调度条件变量拆成两类（worker 等 `cvw`、载体/timer 等 `cv`）时，**timer 线程的空堆等待漏改**——它还睡在 `cvw` 上，把唤醒 worker 的信号吃掉，runnable 永远等不到人接。
+- **修法**：`sched_wait`（worker 类）与 `sched_wait_carrier`（载体类）分家，timer 空堆等待归载体类。**教训**：拆唤醒类时要枚举**全部**等待方——定时线程这类「隐形等待者」最容易漏；错类等待者吞掉信号后症状是丢唤醒，不是错误。
+
+### 记档（未修）：park 型同步层的争用成本
+
+- **症状**：`sync_atomic_cell_update_counter_test`（8 任务 × 5 万次 `AtomicCell.update_and_get`）实测 **~27s**（干净机）；应为毫秒级。同一形状换 OS 线程 + pthread 互斥会快两个数量级。
+- **定性**：短临界区 + 高争用下，hand-off 型 park 互斥的每次交接 = 换栈 + 调度锁 + 唤醒；系统态时间以百秒计（psynch）。已落的缓解（**定向唤醒**替代全广播、**park 前自旋**）把它从分钟级拉回 27s 量级——仍在差分步 60s/测的预算边缘。
+- **试过并回退**：Go 式「放锁 + 唤醒 + 重争」（无 hand-off）+ 无锁解锁快路径 + held/waiters 两位编码。**引入活锁**（纯互斥压测 8 任务 ×20 万 lock/unlock 冻结；tracing 证实是唤醒/入队交界丢上下文），已整体回退到 hand-off。重攻此题请自备：(a) 互斥状态机的**不变量清单**（state 与队列的蕴含关系）先写在纸上并逐条破坏测试；(b) 纯互斥压测 + AtomicCell 压测两件夹具；(c) ASan 判内存病、**TSan 不可用**（汇编换栈它跟不了，SEGV 在它自己的 StackDepot 内部）。
+- **候选方向**（未试）：临界区内联短自旋（hand-off 前给队首等待者一个自旋窗）；`AtomicCell.update_and_get` 的乐观形改单锁贯穿（f 短时）或给 Int 等平凡 T 走 CAS 快路径；调度锁分片（按 vthread 哈希）。
+
+## macOS 验收期的 net reactor 三件（2026-12-03，Q17 本地验证）
+
+`net_reactor_pin` 在 mac 上从未绿过（此前两条全链都在更早的阶段折了）。查下来一真两形态：
+
+### 已修（测试侧）：可移植 sockaddr 契约——mac 的 `sin_len` 一票否决
+
+- **症状**：`timeout_case` 首个 connect 直接 -1，`errno=47 EAFNOSUPPORT`；连 bind 都是假失败（listen 隐式绑出了端口）。
+- **根因**：runtime 的 POSIX 路径吃 **Koral 可移植 sockaddr**（16B：`[0..1]`=family LE、`[2..3]`=port BE、`[4..7]`=addr，见 `SocketAddr.to_sockaddr_bytes` 与 `__koral_decode_sockaddr_portable`），decode 时在 BSD 上补 `sin_len`。钉的 `fill_loopback` 却 memcpy 了 **native `sockaddr_in`**——win/linux 无 `sin_len` 字节、两种布局恰好重合，mac 上 family 被顶到 0x0200。**契约正方是可移植格式**（Koral stdlib 产的就是它），钉是错方。
+- **修法**：`fill_loopback` 两平台同形、显式装可移植字节（family LE u16 + port BE u16 + 127.0.0.1）。教训：**跨平台字节契约不要用平台 struct 拼**——重合是巧合，BSD 的 `sin_len` 是照妖镜。
+
+### 已修（运行时侧）：reactor 快照→投递的 fd 复用竞态（代数围栏）
+
+- **根因**：reactor 把 poll 兴趣快照成 fd 列表，poll 之后**按 fd 号回查 entry** 再 claim waiter。快照到投递的窗口里若该 fd 关闭并被新连接复用，**陈旧的就绪事件会认领新连接的等待者**——正在 connect 的 socket 被别人的写就绪唤醒时 `SO_ERROR` 还是 0（进行中），于是**伪成功**：send 入缓冲、握手从未完成、收尾时 RST（w=5 转 r=-1 ECONNRESET / w=-1 EPIPE 一串）。
+- **修法**：`SockEntry` 加唯一 `gen` 代数戳；快照记 `(fd, gen, 方向)`，投递时**代数比对**，不符即弃。不持引用跨越 poll（持引用会让已 close 的 socket 多活一段，反把 4 元组碰撞窗口撑大——试过并弃）。顺带：`__koral_socket_connect` 的 park 唤醒后用 `getpeername` 硬校验真完成（ENOTCONN 则回炉），封死「写就绪误报→SO_ERROR 进行中为 0」的伪成功面。
+
+### 记档（测试侧）：somaxconn=128 的幽灵连接——回声失败潮的真凶
+
+- **症状**：1024 并发 connect 的规模段**双峰**抖动：一跑全绿、一跑几百个 echo 失败（ECONNRESET/EPIPE）；worker 数 4/8 反而比 12 更糟（时序竞态面）。ASan 全程干净（不是内存病）。
+- **定凶**：端口级配对追踪（客户端本地端口 ↔ 服务端对端端口）——失败潮里 **`cli_pair=1024 / srv_pair=1021`**：失败的连接**从未被 accept**，却显示「已连接」且 send 成功。真凶=**backlog 溢出的幽灵连接**：`kern.ipc.somaxconn=128`（mac，listen 要 16384 也被钳到 128），千级突发下内核握完手就丢弃未 accept 的 socket，首发数据触发 RST。win（backlog 尊重）/linux（somaxconn 高）上钉全绿的原因。分波 connect 12/12 全绿反证归因。
+- **修法（按钉自己的设计注释补全）**：注释早写明「backlog 会溢出、生产客户端会重试」——但原重试只盖 connect 失败，没盖「幽灵在 I/O 才爆」。改为**整段 episode 重试**（connect+send+recv 一把，连接级死亡 `w<0||r<0` 重试 25 轮；数据级不符=真 bug 立即报）。15/15 全绿，close 形态、**10k full 形态 `conn_ok=10000 conn_fail=0`** 全过。
+- **教训**：端口/4 元组级配对是查「谁的连接死、何时死」的利器（`getsockname`/`getpeername` 双侧打点按端口 join）；**双峰抖动先想系统性事件**（backlog/端口耗尽/fd 上限），别按单发竞态一条条猜——本次在单发竞态上空转了很久。

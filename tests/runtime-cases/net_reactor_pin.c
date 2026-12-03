@@ -80,13 +80,22 @@ static void set_reuse(int64_t fd) {
 static int sys_close(raw_fd_t fd) { return closesocket(fd); }
 #define CLOSE_RAW sys_close
 static void fill_loopback(uint8_t* buf, uint32_t* len, uint16_t port) {
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons(port);
-    memcpy(buf, &a, sizeof a);
-    *len = sizeof a;
+    // The Koral portable sockaddr format (SocketAddr.to_sockaddr_bytes,
+    // __koral_decode_sockaddr_portable): family as LE u16 at [0..1], port as
+    // BE u16 at [2..3], address at [4..7]. NOT a native sockaddr_in -- on
+    // BSD/macOS the native struct leads with sin_len, which would push family
+    // to offset 1 and decode as EAFNOSUPPORT. (On Windows/Linux the two
+    // layouts coincide, which is why this slipped through there.)
+    memset(buf, 0, 16);
+    buf[0] = (uint8_t)(AF_INET & 255);
+    buf[1] = (uint8_t)((AF_INET >> 8) & 255);
+    buf[2] = (uint8_t)(port >> 8);
+    buf[3] = (uint8_t)(port & 255);
+    buf[4] = 127;
+    buf[5] = 0;
+    buf[6] = 0;
+    buf[7] = 1;
+    *len = 16;
 }
 static uint16_t bound_port(int64_t fd) {
     struct sockaddr_in a;
@@ -125,13 +134,22 @@ static void set_reuse(int64_t fd) {
 }
 #define CLOSE_RAW close
 static void fill_loopback(uint8_t* buf, uint32_t* len, uint16_t port) {
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons(port);
-    memcpy(buf, &a, sizeof a);
-    *len = sizeof a;
+    // The Koral portable sockaddr format (SocketAddr.to_sockaddr_bytes,
+    // __koral_decode_sockaddr_portable): family as LE u16 at [0..1], port as
+    // BE u16 at [2..3], address at [4..7]. NOT a native sockaddr_in -- on
+    // BSD/macOS the native struct leads with sin_len, which would push family
+    // to offset 1 and decode as EAFNOSUPPORT. (On Windows/Linux the two
+    // layouts coincide, which is why this slipped through there.)
+    memset(buf, 0, 16);
+    buf[0] = (uint8_t)(AF_INET & 255);
+    buf[1] = (uint8_t)((AF_INET >> 8) & 255);
+    buf[2] = (uint8_t)(port >> 8);
+    buf[3] = (uint8_t)(port & 255);
+    buf[4] = 127;
+    buf[5] = 0;
+    buf[6] = 0;
+    buf[7] = 1;
+    *len = 16;
 }
 static uint16_t bound_port(int64_t fd) {
     struct sockaddr_in a;
@@ -192,42 +210,59 @@ static void echo_listener(void* arg) {
     g_echo_done = 1;
 }
 
-// One client: connect, send a line, read the echo back. Connect retries with
-// a short backoff on a FRESH socket (a failed stream connect poisons the fd)
-// -- a 10k burst overflows any real backlog once in a while and a production
-// client retries; a broken reactor fails every attempt.
+// One client: connect, send a line, read the echo back. A whole connection
+// episode retries with a short backoff on a FRESH socket (a failed or reset
+// stream poisons the fd). Two shapes need it: a failed stream connect, and a
+// backlog-overflow "ghost" -- a burst overflows any real accept queue
+// (somaxconn is 128 on macOS even when listen asks for 16384), the kernel
+// completes the handshake and then discards the unaccepted socket, and the
+// failure only surfaces at the first I/O (EPIPE on send / ECONNRESET on
+// recv). A production client retries; a broken reactor fails every episode.
 static void echo_client(void* arg) {
     uint8_t* addr = (uint8_t*)arg;
-    int64_t fd = -1;
-    for (int attempt = 0; attempt < 25; attempt++) {
-        fd = __koral_socket_create(2 /* AF_INET */, 1 /* SOCK_STREAM */, 0);
+    for (int episode = 0; episode < 25; episode++) {
+        int64_t fd = -1;
+        for (int attempt = 0; attempt < 25; attempt++) {
+            fd = __koral_socket_create(2 /* AF_INET */, 1 /* SOCK_STREAM */, 0);
+            if (fd < 0) {
+                break;
+            }
+            set_reuse(fd);
+            if (__koral_socket_connect(fd, addr, 16) == 0) {
+                break;
+            }
+            __koral_socket_close(fd);
+            fd = -1;
+            __koral_vt_sleep_ms(20);
+        }
         if (fd < 0) {
-            break;
+            __atomic_fetch_add(&g_conn_fail, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_connect_fail, 1, __ATOMIC_RELAXED);
+            return;
         }
-        set_reuse(fd);
-        if (__koral_socket_connect(fd, addr, 16) == 0) {
-            break;
+        uint8_t msg[] = "ping\n";
+        uint8_t buf[8];
+        int64_t w = __koral_socket_send(fd, msg, 5, 0);
+        int64_t r = (w == 5) ? __koral_socket_recv(fd, buf, sizeof buf, 0) : -1;
+        if (r == 5 && memcmp(buf, "ping\n", 5) == 0) {
+            __atomic_fetch_add(&g_conn_ok, 1, __ATOMIC_RELAXED);
+            __koral_socket_close(fd);
+            return;
         }
+        // Dead-on-arrival (the ghost shape: the socket errors before any echo
+        // bytes move) -> retry the episode. Data-level failures -- a short
+        // read or wrong bytes -- are real echo bugs, reported immediately.
+        int dead = (w < 0) || (r < 0);
         __koral_socket_close(fd);
-        fd = -1;
+        if (!dead) {
+            __atomic_fetch_add(&g_conn_fail, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_echo_fail, 1, __ATOMIC_RELAXED);
+            return;
+        }
         __koral_vt_sleep_ms(20);
     }
-    if (fd < 0) {
-        __atomic_fetch_add(&g_conn_fail, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_connect_fail, 1, __ATOMIC_RELAXED);
-        return;
-    }
-    uint8_t msg[] = "ping\n";
-    uint8_t buf[8];
-    int64_t w = __koral_socket_send(fd, msg, 5, 0);
-    int64_t r = (w == 5) ? __koral_socket_recv(fd, buf, sizeof buf, 0) : -1;
-    if (r == 5 && memcmp(buf, "ping\n", 5) == 0) {
-        __atomic_fetch_add(&g_conn_ok, 1, __ATOMIC_RELAXED);
-    } else {
-        __atomic_fetch_add(&g_conn_fail, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_echo_fail, 1, __ATOMIC_RELAXED);
-    }
-    __koral_socket_close(fd);
+    __atomic_fetch_add(&g_conn_fail, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_echo_fail, 1, __ATOMIC_RELAXED);
 }
 
 // Case 3: recv with timeout on a socket nobody writes to.

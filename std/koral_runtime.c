@@ -5688,7 +5688,12 @@ static void __koral_vt_trampoline(void) {
 #else
     ctx->fn(ctx->arg);
 #endif
-    ctx->finished = 1;
+    // Atomic release: the unpark/finalize guards load this with acquire. The
+    // asm switch is not a C11 edge, so without the pairing a concurrent
+    // unpark on another core may miss the store and re-enqueue a finished
+    // context -- whose stack is parked at the end of this trampoline and must
+    // never be switched into again.
+    __atomic_store_n(&ctx->finished, 1u, __ATOMIC_RELEASE);
     // Back to the CURRENT carrier's worker context (migration-safe: the
     // context may have resumed on a different worker than its creator).
     __koral_vt_swap_to(__koral_vt_worker_ctx());
@@ -5995,10 +6000,12 @@ static uint64_t __koral_now_ms(void) {
 typedef struct {
 #if defined(_WIN32) || defined(_WIN64)
     CRITICAL_SECTION cs;
-    CONDITION_VARIABLE cv;
+    CONDITION_VARIABLE cv;   // carrier class: bound carriers + timer thread
+    CONDITION_VARIABLE cvw;  // idle workers waiting for runqueue entries
 #else
     pthread_mutex_t mu;
-    pthread_cond_t cv;
+    pthread_cond_t cv;       // carrier class: bound carriers + timer thread
+    pthread_cond_t cvw;      // idle workers waiting for runqueue entries
 #endif
 } KoralSchedLock;
 
@@ -6017,19 +6024,35 @@ static void __koral_sched_ensure_lock(void) {
 static void __koral_sched_lock(void) { EnterCriticalSection(&g_sched.cs); }
 static void __koral_sched_unlock(void) { LeaveCriticalSection(&g_sched.cs); }
 static void __koral_sched_wait(void) {
+    SleepConditionVariableCS(&g_sched.cvw, &g_sched.cs, INFINITE);
+}
+static void __koral_sched_wait_carrier(void) {
     SleepConditionVariableCS(&g_sched.cv, &g_sched.cs, INFINITE);
 }
 static void __koral_sched_timedwait(uint64_t budget_ms) {
     DWORD ms = (budget_ms > 0x7FFFFFFFULL) ? 0x7FFFFFFFUL : (DWORD)budget_ms;
     (void)SleepConditionVariableCS(&g_sched.cv, &g_sched.cs, ms);
 }
-static void __koral_sched_wake_all(void) { WakeAllConditionVariable(&g_sched.cv); }
+// One worker per freshly runnable context: a broadcast per hand-off wakes the
+// whole idle pool (and the timer thread) onto the scheduler lock -- a psynch
+// storm that turned short critical sections into minutes of kernel time.
+static void __koral_sched_wake_worker(void) { WakeConditionVariable(&g_sched.cvw); }
+static void __koral_sched_wake_all(void) {
+    WakeAllConditionVariable(&g_sched.cv);
+    WakeAllConditionVariable(&g_sched.cvw);
+}
 #else
-static KoralSchedLock g_sched = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER};
+static KoralSchedLock g_sched = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER};
 static void __koral_sched_ensure_lock(void) {}
 static void __koral_sched_lock(void) { pthread_mutex_lock(&g_sched.mu); }
 static void __koral_sched_unlock(void) { pthread_mutex_unlock(&g_sched.mu); }
-static void __koral_sched_wait(void) { pthread_cond_wait(&g_sched.cv, &g_sched.mu); }
+static void __koral_sched_wait(void) { pthread_cond_wait(&g_sched.cvw, &g_sched.mu); }
+// Carrier class (timer thread / bound carriers): a worker signal must never
+// land here -- a timer that ate one would strand a runnable context.
+static void __koral_sched_wait_carrier(void) { pthread_cond_wait(&g_sched.cv, &g_sched.mu); }
+// One worker per freshly runnable context (see the Windows side).
+static void __koral_sched_wake_worker(void) { pthread_cond_signal(&g_sched.cvw); }
 static void __koral_sched_timedwait(uint64_t budget_ms) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -6041,7 +6064,10 @@ static void __koral_sched_timedwait(uint64_t budget_ms) {
     }
     (void)pthread_cond_timedwait(&g_sched.cv, &g_sched.mu, &ts);
 }
-static void __koral_sched_wake_all(void) { pthread_cond_broadcast(&g_sched.cv); }
+static void __koral_sched_wake_all(void) {
+    pthread_cond_broadcast(&g_sched.cv);
+    pthread_cond_broadcast(&g_sched.cvw);
+}
 #endif
 
 // --- scheduler state ----------------------------------------------------------
@@ -6196,22 +6222,25 @@ static __koral_VtCtx* __koral_rq_pop_locked(void) {
 }
 
 static void __koral_vt_unpark_locked(__koral_VtCtx* vt) {
-    if (vt->finished) {
+    if (__atomic_load_n(&vt->finished, __ATOMIC_ACQUIRE)) {
         return;  // a completed context must never re-enter the run queue
                  // (its stack is on the way to being freed)
     }
     if (vt->park_state == KORAL_PARK_PARKED) {
         vt->park_state = KORAL_PARK_RUNNING;
         __koral_rq_push_locked(vt);
+        // Exactly one worker is needed to run it; waking the idle pool (and
+        // the timer thread) per hand-off is a psynch storm. The runqueue is
+        // checked under this lock before a worker waits, so the signal
+        // cannot be lost.
+        __koral_sched_wake_worker();
     } else {
         vt->permit = 1;  // running or still parking: consumer comes later
+        // Broadcast on the CARRIER class: the consumer of a permit is a bound
+        // carrier's park loop or a context mid-switch-out, and a signal could
+        // land on the wrong carrier and strand the permit.
+        __koral_sched_wake_all();
     }
-    // Broadcast, not signal: waiters on the shared scheduler condition
-    // include BOUND carriers blocked in their park loop -- they sleep on this
-    // condition waiting for exactly this permit and need the wake too (the
-    // permit branch without a wake is a lost wakeup). A signal could also
-    // wake the wrong class of waiter and strand a runnable context.
-    __koral_sched_wake_all();
 }
 
 void __koral_vt_unpark(__koral_VtCtx* vt) {
@@ -6223,14 +6252,14 @@ void __koral_vt_unpark(__koral_VtCtx* vt) {
 // Finalizer: runs on the worker right after swap_to(ctx) returned (i.e. the
 // context's register state is fully saved and it can be enqueued safely).
 static void __koral_vt_finalize_out_locked(__koral_VtCtx* vt) {
-    if (vt->finished) {
+    if (__atomic_load_n(&vt->finished, __ATOMIC_ACQUIRE)) {
         return;  // completed: never enqueue again
     }
     if (vt->permit != 0) {
         vt->permit = 0;
         vt->park_state = KORAL_PARK_RUNNING;
         __koral_rq_push_locked(vt);
-        __koral_sched_wake_all();
+        __koral_sched_wake_worker();  // one worker per runnable context
     } else {
         vt->park_state = KORAL_PARK_PARKED;
     }
@@ -6334,7 +6363,7 @@ static void __koral_timer_thread_main(void) {
             break;
         }
         if (g_timer_count == 0) {
-            __koral_sched_wait();
+            __koral_sched_wait_carrier();
         } else {
             uint64_t d = g_timer_heap[0].deadline_ms - now;
             if (d == 0) {
@@ -6398,11 +6427,11 @@ static void __koral_worker_loop(int32_t am_temp) {
         // whose own publish double-frees (bug class 9: the low-frequency
         // heap/stack corruption under task churn). The snapshot is race-free:
         // at swap-return the context is neither queued nor running anywhere.
-        uint32_t did_finish = vt->finished;
+        uint32_t did_finish = __atomic_load_n(&vt->finished, __ATOMIC_ACQUIRE);
         __koral_vt_finalize_out(vt);  // enqueue-if-permit / mark parked
         if (did_finish && vt->completion != NULL) {
             // Runtime-owned context: wake joiners and free the stack (safe --
-            // the swap-out completed above). The OS-thread trampolines
+            // the switch-out completed above). The OS-thread trampolines
             // publish directly at exit instead.
             __koral_thread_publish_finished((KoralThreadHandle*)vt->completion);
         }
@@ -6480,7 +6509,7 @@ int32_t __koral_vt_spawn(__koral_VtCtx* ctx, uint64_t stack_size,
     __koral_sched_lock();
     ctx->id = __koral_next_entity_id();
     __koral_rq_push_locked(ctx);
-    __koral_sched_wake_all();
+    __koral_sched_wake_worker();  // one worker per spawned context
     __koral_sched_unlock();
     return 0;
 }
@@ -6723,12 +6752,35 @@ void __koral_mutex_destroy(void* mutex) {
     free(mutex);
 }
 
+// Spin hint for the contended lock path (arm64 `yield` / x86 `pause`).
+static inline void __koral_cpu_relax(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ volatile("yield" ::: "memory");
+#else
+    __asm__ volatile("pause" ::: "memory");
+#endif
+}
+
 void __koral_mutex_lock(void* mutex) {
     KoralMutexImpl* mi = (KoralMutexImpl*)mutex;
     uint32_t expected = 0;
     if (__atomic_compare_exchange_n(&mi->state, &expected, 1, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
+    }
+    // Spin before parking (Go's sync.Mutex / parking_lot shape): a short
+    // critical section is almost always free again within the spin window,
+    // and every park is a context switch plus scheduler-lock traffic.
+    // Park only when the spin loses.
+    for (int spin = 0; spin < 64; spin++) {
+        if (__atomic_load_n(&mi->state, __ATOMIC_RELAXED) == 0) {
+            expected = 0;
+            if (__atomic_compare_exchange_n(&mi->state, &expected, 1, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+        }
+        __koral_cpu_relax();
     }
     __koral_VtCtx* self = __koral_vt_ensure_bound();
     __koral_Waiter* w = __koral_waiter_new(self, 0);
@@ -6755,12 +6807,9 @@ int32_t __koral_mutex_try_lock(void* mutex) {
     KoralMutexImpl* mi = (KoralMutexImpl*)mutex;
     uint32_t expected = 0;
     return __atomic_compare_exchange_n(&mi->state, &expected, 1, 0,
-                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
-               ? 1
-               : 0;
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
-// Release with hand-off (scheduler lock held).
 static void __koral_mutex_release_inner(KoralMutexImpl* mi) {
     for (;;) {
         __koral_Waiter* w = __koral_wq_pop(&mi->q);
@@ -6784,8 +6833,8 @@ static void __koral_mutex_release_inner(KoralMutexImpl* mi) {
 
 void __koral_mutex_unlock(void* mutex) {
     KoralMutexImpl* mi = (KoralMutexImpl*)mutex;
-    // No lock-free fast path here: the enqueue (under the scheduler lock) and
-    // the "held + waiters" mark must be atomic w.r.t. the release, or a fast
+    // No lock-free fast path: the enqueue (under the scheduler lock) and the
+    // "held + waiters" mark must be atomic w.r.t. the release, or a fast
     // CAS(1->0) can slip between a waiter's push and its state=2 store and
     // leave state=2 owned by nobody (freeze). Invariant: state == 0 implies
     // an empty queue; every state change happens under the scheduler lock
@@ -7162,7 +7211,9 @@ int32_t __koral_condvar_wait_shared_mutex_timeout(void* raw, void* shared_mutex,
 
 static int32_t __koral_handle_is_self(KoralThreadHandle* h) {
     if (h->kind == 1) {
-        return h->vt != NULL && h->vt == (void*)g_vt_current;
+        // Atomic: publish_finished clears the slot on the finishing worker.
+        void* vt = __atomic_load_n(&h->vt, __ATOMIC_ACQUIRE);
+        return vt != NULL && vt == (void*)g_vt_current;
     }
 #if defined(_WIN32) || defined(_WIN64)
     return h->os_tid == (uint64_t)GetCurrentThreadId();
@@ -7220,10 +7271,15 @@ void __koral_thread_publish_finished(KoralThreadHandle* h) {
         }
     }
     __koral_sched_unlock();
-    if (h->kind == 1 && h->vt != NULL) {
-        __koral_vt_ctx_destroy((__koral_VtCtx*)h->vt);
-        free(h->vt);
-        h->vt = NULL;
+    if (h->kind == 1) {
+        // Take the slot once (atomic against handle_is_self's read): the
+        // pooled context's stack is dead -- the final switch-out completed
+        // before the publish -- so it is safe to unmap here.
+        void* vt = __atomic_exchange_n(&h->vt, NULL, __ATOMIC_ACQ_REL);
+        if (vt != NULL) {
+            __koral_vt_ctx_destroy((__koral_VtCtx*)vt);
+            free(vt);
+        }
     }
     __koral_handle_release(h);
 }
@@ -8279,6 +8335,7 @@ typedef struct __koral_SockEntry {
     struct __koral_SockEntry* next;
     int64_t fd;
     uint32_t refs;    // in-flight parkable ops (each holds the fd open)
+    uint64_t gen;     // unique per entry: the reactor's stale-event fence
     uint32_t closed;  // logically closed; the real close waits for refs == 0
     KoralWQueue read_q;
     KoralWQueue write_q;
@@ -8291,6 +8348,8 @@ static uint32_t __koral_socktab_bucket(int64_t fd) {
     return (uint32_t)(((uint64_t)fd * 2654435761u) >> 24) &
            (KORAL_SOCKTAB_SIZE - 1);
 }
+
+static uint64_t g_socktab_gen = 0;
 
 static __koral_SockEntry* __koral_sock_hold(int64_t fd) {
     if (fd < 0) {
@@ -8311,6 +8370,7 @@ static __koral_SockEntry* __koral_sock_hold(int64_t fd) {
             __koral_panic_print("oom", NULL);
         }
         e->fd = fd;
+        e->gen = ++g_socktab_gen;
         e->next = g_socktab[b];
         g_socktab[b] = e;
     }
@@ -8418,6 +8478,18 @@ static __koral_VtCtx* __koral_sock_claim_ready_locked(KoralWQueue* q) {
 static volatile uint32_t g_reactor_started = 0;
 static KoralPollFd* g_reactor_fds;
 static uint32_t g_reactor_fds_cap;
+// Parallel to g_reactor_fds[0..n): the generation stamp of the entry each slot
+// polled, plus its direction. A close + fd-number recycle inside the poll
+// window would otherwise let a stale readiness event claim the WRONG
+// connection's waiter -- a connecting socket woken by someone else's
+// write-ready reports SO_ERROR == 0 while still in progress and "succeeds"
+// early (the burst of EPIPE/ECONNRESET echo failures under worker churn). The
+// delivery looks the fd up and requires the SAME generation; a mismatched or
+// missing entry drops the event. (Holding refs across the poll instead would
+// pin closed sockets open and re-open the 4-tuple-collision window.)
+static uint64_t* g_reactor_slot_gen;
+static uint8_t* g_reactor_owner_write;
+static uint32_t g_reactor_owners_cap;
 
 // One self-connected UDP socket: a one-byte datagram wakes the poll, so a new
 // registration is picked up immediately instead of at the next cycle.
@@ -8468,7 +8540,7 @@ static void __koral_reactor_main(void) {
                 }
             }
         }
-        if (need > g_reactor_fds_cap) {
+        if (need > g_reactor_fds_cap || need > g_reactor_owners_cap) {
             uint32_t cap = need + 16;
             KoralPollFd* nf = (KoralPollFd*)realloc(
                 g_reactor_fds, (size_t)cap * sizeof(KoralPollFd));
@@ -8478,6 +8550,20 @@ static void __koral_reactor_main(void) {
             }
             g_reactor_fds = nf;
             g_reactor_fds_cap = cap;
+            uint64_t* ng = (uint64_t*)realloc(
+                g_reactor_slot_gen, (size_t)cap * sizeof(uint64_t));
+            if (ng == NULL) {
+                __koral_sched_unlock();
+                break;
+            }
+            g_reactor_slot_gen = ng;
+            uint8_t* nw = (uint8_t*)realloc(g_reactor_owner_write, (size_t)cap);
+            if (nw == NULL) {
+                __koral_sched_unlock();
+                break;
+            }
+            g_reactor_owner_write = nw;
+            g_reactor_owners_cap = cap;
         }
         uint32_t n = 0;
         for (uint32_t b = 0; b < KORAL_SOCKTAB_SIZE; b++) {
@@ -8486,12 +8572,16 @@ static void __koral_reactor_main(void) {
                     memset(&g_reactor_fds[n], 0, sizeof(KoralPollFd));
                     g_reactor_fds[n].fd = KORAL_FDCAST(e->fd);
                     g_reactor_fds[n].events = KORAL_POLL_READ;
+                    g_reactor_slot_gen[n] = e->gen;
+                    g_reactor_owner_write[n] = 0;
                     n++;
                 }
                 if (e->write_q.head != NULL) {
                     memset(&g_reactor_fds[n], 0, sizeof(KoralPollFd));
                     g_reactor_fds[n].fd = KORAL_FDCAST(e->fd);
                     g_reactor_fds[n].events = KORAL_POLL_WRITE;
+                    g_reactor_slot_gen[n] = e->gen;
+                    g_reactor_owner_write[n] = 1;
                     n++;
                 }
             }
@@ -8519,19 +8609,23 @@ static void __koral_reactor_main(void) {
             }
         }
         // Deliver one wakeup per ready direction (POLLERR/POLLHUP arrive on
-        // whichever slot registered; the retry observes the real state).
+        // whichever slot registered; the retry observes the real state). The
+        // entry must still be the SNAPSHOT's generation: after a close + fd
+        // recycle the number belongs to a different connection entirely, and
+        // claiming ITS waiter would wake a connect/recv that this event has
+        // nothing to do with (the premature-connect-success failure mode).
         for (uint32_t i = 0; i < n; i++) {
             if (g_reactor_fds[i].revents == 0) {
                 continue;
             }
             int64_t fd = (int64_t)g_reactor_fds[i].fd;
-            int32_t want_write = (g_reactor_fds[i].events & KORAL_POLL_WRITE) != 0;
+            int32_t want_write = g_reactor_owner_write[i] != 0;
             __koral_sched_lock();
             __koral_SockEntry* e = g_socktab[__koral_socktab_bucket(fd)];
             while (e != NULL && e->fd != fd) {
                 e = e->next;
             }
-            if (e != NULL) {
+            if (e != NULL && e->gen == g_reactor_slot_gen[i]) {
                 __koral_VtCtx* vt = __koral_sock_claim_ready_locked(
                     want_write ? &e->write_q : &e->read_q);
                 if (vt != NULL) {
