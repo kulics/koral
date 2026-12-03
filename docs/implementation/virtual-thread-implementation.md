@@ -54,6 +54,13 @@
 2. **closure env 协议复发**（bug 类 9 定凶时的教训）：测试把裸栈结构体当闭包 env 传——`retain = ++*env` 把首词当引用计数，release 归零时 `free(栈地址)`。env 必须带头计数（`task_churn_pin` 的 `Env` 同款）。
 3. **裸 swap 直切 idiom 退役**：`__koral_vt_ctx_create + __koral_vt_swap_to` 同步跑子体是 P0 机制钉的写法；在组循环记账下会把外层体误判 parked、裸体收尾落错收尾器——用例统一「spawn + 轮询 finished」。
 
+**S4-池模块收编 std/async（2026-12-04 后补）——已实施**
+- `std/async/pool.koral`（纯 std 组装、零运行时改动，「池化 Parallel 降级为库模式」的兑现）：`TaskPool.new(workers, capacity = 1024, item_stack_size = 0, worker_stack_size = 0)` / `run(sendable () -> Void): Result[Void]` / `close` / `wait` / `workers`，`Drop = close + 工位句柄放手（后台排干）`。队列 = 有界 `make_channel[WorkItem]`（满则 run 挂起 = 背压）；工位 = N 条 `Task.parallel` 根体（命名 `pool-worker-i`）拉取循环，每项在本组派 `Task.concurrent` 体执行，派生句柄即弃（detach）。
+- **回执形态决议（2026-12-04，实现后评估翻案）**：初版 `run` 返回工作项执行体句柄（`Result[Thread]`），靠回执会合——工作项带 1 容量回复通道，工位 spawn 后回执。评估后**否决、改纯入队**（Ok/Err = 接受与否）：① 句柄绑在 spawn 上，「提交即返回凭证」的行业形态（Java Future / tokio JoinHandle）结构性做不到，会合等待让 run 阻塞到派发、积压时随 FIFO 排队；② 每项多一个 1 容量通道 + 一对 park/unpark；③ `Thread` 名承载不了「执行体句柄」语义（业界同位 API 一律叫工作项完成凭证，线程是池的内部事务）；④ 等完成被现成件覆盖且更便宜——批次 = `LatchGate`，单件/结果 = 闭包自捕获通道（结果本来就要走通道，send 即完成信号，句柄的 join 冗余）。改后阻塞契约只剩「满则背压」，与「工作项 = 数据」同拍。v2 若「可 join 凭证」成刚需：运行时 pending handle（先建句柄后绑体，小改 spawn 管道）再回来。
+- 实现要点两件：① **close = Option 置空放掉 SendChannel**——通道半侧 Drop 即关闭（`sender_closed`），排干后的工位 recv 报 Err 退出；close 与 run 竞态时 run 侧持有的通道副本让已进入的工作项照常执行；② **派发循环每项 `yield_thread()` 一次**——协作式调度下不让路的派发循环会饿死同组子体（持续负载下子体永不得跑，这个坑在测试里能挂死）。
+- wait 的排干依据 = `WorkTracker`（enter 在 run 提交时、leave 在工作项体收尾、工位排空后 `wait_drained` 再退出）；`item_stack_size`/`worker_stack_size` 旋钮 0 = 统一默认（注意 **0 不是 64KB**——`set_stack_size(0)` 会钳到下限，必须不调用它走默认，故 spawn_item/spawn_station 分支处理）。
+- 钉：`tests/compiler-cases/task_pool_test.koral`（双编译器过）——基本面 20 项（LatchGate 批次）、单件完成信号（捕获通道）、1 工位组内交错（挂起项不堵兄弟，交错破坏则 recv 挂死）、fan-out 不死锁、close 拒新排旧 + wait 到全跑完、Drop 后台排干、小栈旋钮。语言面小坑一枚：**带缺省的参数必须按标签传**（`TaskPool.new(1, capacity = 8, item_stack_size = ...)`）。
+
 ## 历史记录（P0–P3，2026-12-02 落地；下文「池」「迁移」「pin」等字样属当时形态，退役面见上文清单）
 
 ### P0（2026-12-02，已落地）
@@ -163,4 +170,4 @@ would-block 的 socket 操作挂起虚拟线程而不是占住承载线程；`__
 
 ## 未做（2026-12-03 决议后的新清单）
 
-S4 收尾（guide 中英、库层池模块立项）；task-local（独立排期）；捕获搬移（v2）；抢占轨道（safepoint/减量计数）；观测面；guide 中英；win-arm64 后端（`#error` 留未来）；reactor 可扩展后端（epoll/kqueue/IOCP，纯性能升级）；**park 互斥的高争用成本**（mac 记档：短临界区高争用 ~27s，缓解已落、候选方向见「同步层两件」——调度锁分片/临界区自旋窗/AtomicCell 快路径）。mac 验证（Q17）已于 2026-12-03 用户侧执行并落记录（见「macOS 验收」两节）。
+S4 收尾（guide 中英；库层池已收编 std/async）；task-local（独立排期）；捕获搬移（v2）；抢占轨道（safepoint/减量计数）；观测面；guide 中英；win-arm64 后端（`#error` 留未来）；reactor 可扩展后端（epoll/kqueue/IOCP，纯性能升级）；**park 互斥的高争用成本**（mac 记档：短临界区高争用 ~27s，缓解已落、候选方向见「同步层两件」——调度锁分片/临界区自旋窗/AtomicCell 快路径）。mac 验证（Q17）已于 2026-12-03 用户侧执行并落记录（见「macOS 验收」两节）。

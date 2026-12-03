@@ -1,0 +1,126 @@
+// EXPECT: task_pool_ok
+// 任务池（库层池）：工位 = Task.parallel 根体（一线程一组），工作项 = 组内
+// Task.concurrent 体——工作项旅行、执行体不迁移。run 纯入队（Ok/Err = 接受
+// 与否，不发执行凭证）；等完成走现成件：批次 = LatchGate，单件/结果 = 闭包
+// 自捕获通道（send 即完成信号）。钉：close 拒新排旧、wait 等终止、Drop 后台
+// 排干、fan-out 不死锁、组内交错（挂起项不堵兄弟）、栈旋钮可用。
+
+using "std" { ... };
+using "std/sync" { ... };
+using "std/async" { ... };
+
+let drop_pool_in_background(finished: AtomicBool): Void = {
+    let pool = TaskPool.new(2);
+    let mutable i = 0;
+    while i < 8 then {
+        let _ = pool.run(() => {
+            sleep(30ms);
+            finished.store(true);
+        });
+        i = i + 1;
+    };
+    // pool 在此出域：Drop = close + 工位句柄放手，剩余工作项后台排干。
+};
+
+let wait_flag(flag: AtomicBool, message: String): Void = {
+    let mutable polls = 0;
+    while not flag.load() and polls < 500 then {
+        sleep(10ms);
+        polls = polls + 1;
+    };
+    assert(flag.load(), message);
+};
+
+let main(): Void = {
+    // ── 基本面：2 工位跑 20 项，LatchGate 等批次，全部生效 ──
+    let pool = TaskPool.new(2);
+    assert(pool.workers() == 2, "worker count is fixed at construction");
+    let counter = AtomicInt.new(0);
+    let gate = LatchGate.new(20);
+    let mutable i = 0;
+    while i < 20 then {
+        let _ = pool.run(() => {
+            counter.fetch_add(1);
+            gate.unlatch();
+        });
+        i = i + 1;
+    };
+    gate.wait();
+    assert(counter.load() == 20, "all 20 items ran");
+
+    // ── 单件等完成/要结果：闭包自捕获通道，send 即完成信号 ──
+    let (tx, rx) = make_channel[Bool](1);
+    let _ = pool.run(() => {
+        sleep(20ms);
+        let _ = tx.send(true);
+    });
+    assert(rx.recv().unwrap(), "recv observes the item effect (send = done)");
+
+    // ── 组内交错：挂起的工作项不堵同工位兄弟（1 工位反证串行假象）──
+    // 若交错被破坏，quick 会排在 slow 之后送达，recv 挂死 = 钉失败。
+    let solo = TaskPool.new(1);
+    let (slow_tx, slow_rx) = make_channel[Bool](1);
+    let (quick_tx, quick_rx) = make_channel[Bool](1);
+    let _ = solo.run(() => {
+        sleep(80ms);
+        let _ = slow_tx.send(true);
+    });
+    let _ = solo.run(() => {
+        let _ = quick_tx.send(true);
+    });
+    assert(quick_rx.recv().unwrap(), "sibling runs while another item is parked in sleep");
+    assert(slow_rx.recv().unwrap(), "parked item completes too");
+    solo.close();
+    let _ = solo.wait().unwrap();
+
+    // ── 工作项内提交工作项（fan-out 不死锁）──
+    let nested = AtomicInt.new(0);
+    let (outer_tx, outer_rx) = make_channel[Bool](1);
+    let _ = pool.run(() => {
+        let inner_gate = LatchGate.new(1);
+        let _ = pool.run(() => {
+            nested.fetch_add(1);
+            inner_gate.unlatch();
+        });
+        inner_gate.wait();
+        let _ = outer_tx.send(true);
+    });
+    assert(outer_rx.recv().unwrap(), "nested submission works");
+    assert(nested.load() == 1, "inner item ran");
+
+    // ── close 拒新排旧；wait 等到「全部跑完 + 工位退出」──
+    let drained = AtomicInt.new(0);
+    let drain_gate = LatchGate.new(10);
+    i = 0;
+    while i < 10 then {
+        let _ = pool.run(() => {
+            drained.fetch_add(1);
+            drain_gate.unlatch();
+        });
+        i = i + 1;
+    };
+    pool.close();
+    assert(pool.run(() => {}).is_error(), "run after close errors");
+    let _ = pool.wait().unwrap();
+    assert(drained.load() == 10, "close drains queued work before termination");
+    // 二次 close / 二次 wait 幂等。
+    pool.close();
+    let _ = pool.wait().unwrap();
+
+    // ── Drop = 后台排干（不阻塞、不丢工作项）──
+    let finished = AtomicBool.new(false);
+    drop_pool_in_background(finished);
+    wait_flag(finished, "dropped pool drains remaining work in background");
+
+    // ── 工作项栈旋钮：小栈工作项照常跑 ──
+    let tiny = TaskPool.new(1, capacity = 8, item_stack_size = 128 * 1024);
+    let (tiny_tx, tiny_rx) = make_channel[Bool](1);
+    let _ = tiny.run(() => {
+        let _ = tiny_tx.send(true);
+    });
+    assert(tiny_rx.recv().unwrap(), "item_stack_size knob runs items");
+    tiny.close();
+    let _ = tiny.wait().unwrap();
+
+    println("task_pool_ok");
+};

@@ -49,7 +49,7 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 
 两者的执行体**同权重**：都是足栈虚拟线程、同一套句柄（`Thread`：wait/try_wait/detach）、同一套身份（id/名字）、同一套挂起机制。`Task.concurrent` 就是「往本组再放一体」，`Task.parallel` 就是「开条线程放一体」——创建点一眼辨 kind，零运行时旗标、零函数级染色。
 
-**海量并发的形态 = 库层池**（原三档里「池化 Parallel」降级为库模式）：N 个 `Task.parallel` 工位 + 各自组内 `Task.concurrent` 子体 + 全局工作队列（sendable 闭包 = 数据，谁拉到谁在自己组内创建）——拉取式派发即负载均衡，工作项旅行而非执行体迁移。std 是否收编池模块另行立项。
+**海量并发的形态 = 库层池**（原三档里「池化 Parallel」降级为库模式）：N 个 `Task.parallel` 工位 + 各自组内 `Task.concurrent` 子体 + 全局工作队列（sendable 闭包 = 数据，谁拉到谁在自己组内创建）——拉取式派发即负载均衡，工作项旅行而非执行体迁移。**已收编 std/async**（`TaskPool`，2026-12-04）：`new(workers, capacity, item_stack_size, worker_stack_size)` + `run`（纯入队：Ok/Err = 接受与否，不发执行凭证）/ `close` / `wait` / `Drop`（后台排干）；等完成走现成件（批次 = `LatchGate`、单件/结果 = 闭包自捕获通道）；`item_stack_size` 是并发密度旋钮（小栈 + 诚实溢出 panic，不拷贝增长栈——指针稳定是 CFFI 契约）。
 
 ### 平铺线程组（无树）
 
@@ -205,7 +205,7 @@ L1–L5 语义与死锁责任表不变。L1 自旋退避的 `yield_thread()` = �
 | 调度器改造 | 全局队列 → 每线程组队列 + 线程回收 | 实现记录的协议（换出/无隙等待）沿用，只换队列拓扑 |
 | macOS 实测滞后 | 提交后用户验证（Q17） | 验收项照列（arm64 asm / SIGBUS / 16KB 页） |
 
-**未决（不阻塞）**：库层池是否 std 收编；task-local API 形态；捕获搬移（v2）；抢占轨道排期；观测面（dump/计数）；栈缓存复用。
+**未决（不阻塞）**：task-local API 形态；捕获搬移（v2）；抢占轨道排期；观测面（dump/计数）；栈缓存复用。
 
 ## 实施
 

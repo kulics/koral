@@ -1,0 +1,236 @@
+using "std" { ... };
+using "std/sync" { ... };
+// ============================================================================
+// std.async - TaskPool (库层池)
+// ============================================================================
+// Provides: TaskPool
+// Access via: using "std/async" { ... };
+// ============================================================================
+// Design: N 个工位（Task.parallel 根体，一工位一线程组）+ 一条全局工作队列
+// （有界通道，满则背压）。工作项 = sendable 闭包，被工位拉取后在其线程组内
+// 以 Task.concurrent 体执行——工作项旅行，执行体不迁移。纯 std 组装，
+// 零运行时改动（2026-12-03 模型决议「池化 Parallel 降级为库模式」的兑现）。
+// ============================================================================
+
+// ============================================================================
+// WorkItem —— 一项旅行中的工作
+// ============================================================================
+// sendable 门在 TaskPool.run 的参数类型上；管道内部统一普通闭包
+// （sendable→普通逐宽安全），与 Task.spawn 的 wrapper 同型。工作项 = 数据：
+// 不发执行凭证，接受与否就是全部回执。
+/// Sendable contract: TRANSFER —— 工作项随队列单向旅行到某个工位。
+private type unsafe sendable mutable WorkItem(
+    func: () -> Void,
+);
+
+// ============================================================================
+// WorkTracker —— 在途工作项计数（wait 排干的依据）
+// ============================================================================
+/// Sendable contract: self-synchronized —— 计数在互斥锁内，等待用条件变量
+/// （锁内检查 + 睡，无隙等待的形状）。
+private type unsafe sendable mutable WorkTracker(
+    mu: Mutex,
+    cv: MutexCondvar,
+    mutable count: Int,
+);
+
+given WorkTracker {
+    enter(self): Void = {
+        self.mu.lock();
+        self.count = self.count + 1;
+        self.mu.unlock();
+    };
+
+    leave(self): Void = {
+        self.mu.lock();
+        self.count = self.count - 1;
+        if self.count <= 0 then {
+            self.cv.notify_all();
+        };
+        self.mu.unlock();
+    };
+
+    wait_drained(self): Void = {
+        self.mu.lock();
+        while self.count > 0 then {
+            self.cv.wait();
+        };
+        self.mu.unlock();
+    };
+};
+
+// ============================================================================
+// TaskPool
+// ============================================================================
+
+/// 任务池：N 个工位线程 + 全局工作队列——海量并发的标准形态（经典 thread
+/// pool 的 Koral 形态；池住的是工位 OS 线程，旅行的是工作项）。工位 =
+/// Task.parallel 根体（每条独占一条 OS 线程 = 一个线程组）；工作项 =
+/// sendable 闭包（数据），被某工位拉取后在其线程组内以 Task.concurrent 体
+/// 执行——拉取式派发即负载均衡。挂起不占线程：工作项阻塞于 IO/锁/定时器
+/// 时，同工位其它工作项继续跑。等完成走现成件：批次 = LatchGate，单件/
+/// 结果 = 闭包自捕获通道。
+/// Sendable contract: CROSS-THREAD SHARED —— run/close/wait 跨线程调用惯用
+/// 且安全；内部状态自同步（队列存储自带锁、计数在 WorkTracker 锁内、工位
+/// 句柄各自幂等）。
+public type unsafe sendable mutable TaskPool(
+    private mutable queue: Option[SendChannel[WorkItem]],
+    private tracker: WorkTracker,
+    private handles: List[Thread],
+    private worker_count: Int,
+);
+
+/// 建池、提交工作项、收口与收尾：kind = 工位（new 时定死），工作项 = sendable
+/// 闭包（run 的参数类型是门）。
+given TaskPool {
+    /// 建池：`workers` 条工位线程常驻（池的固定成本，文档写死）；工作队列
+    /// 容量 `capacity`（满则 run 挂起 = 背压）。`item_stack_size` = 工作项
+    /// 栈（并发密度的旋钮），0 = 统一默认 8MB——IO 型处理体可调 256KB–1MB
+    /// 走更密的并发；`worker_stack_size` = 工位栈，0 = 统一默认。低于 64KB
+    /// 下限钳到下限；workers / capacity 非正或栈长为负时 panic。小栈工作项
+    /// 写深了照常 `Panic: stack overflow (thread: NAME)` 诚实报死。
+    public new(
+        workers: Int,
+        capacity: Int = 1024,
+        item_stack_size: Int = 0,
+        worker_stack_size: Int = 0,
+    ): TaskPool = {
+        if workers <= 0 then {
+            panic("TaskPool.new: workers must be positive");
+        };
+        if capacity <= 0 then {
+            panic("TaskPool.new: capacity must be positive");
+        };
+        if item_stack_size < 0 or worker_stack_size < 0 then {
+            panic("TaskPool.new: negative stack size");
+        };
+
+        let (sender, receiver) = make_channel[WorkItem](capacity);
+        let mu = Mutex.new();
+        let tracker = WorkTracker(mu, mu.new_condvar(), 0);
+
+        let handles = List[Thread].new();
+        let mutable i = 0;
+        while i < workers then {
+            let name = "pool-worker-" + i.to_string();
+            let station: sendable () -> Void = () => {
+                station_loop(receiver, tracker, item_stack_size);
+            };
+            handles.push(spawn_station(station, name, worker_stack_size));
+            i = i + 1;
+        };
+
+        return TaskPool(Option[SendChannel[WorkItem]].Some(sender), tracker, handles, workers);
+    };
+
+    /// 提交工作项（纯入队）：Ok = 已接受排队，Err = 池已 close。闭包是
+    /// sendable（工作项跨线程组旅行 = 跨界四条路之「闭包捕获」，既有
+    /// sendable 门原样适用）。不发执行凭证、不等派发——工作项 = 数据，
+    /// 接受与否就是全部回执；阻塞契约只剩「队列满则挂起（背压）」。
+    /// 工作项之间无序：跨工位真并行、同工位串行交错；单项不重复执行。
+    /// 在工作项内提交工作项（fan-out）合法。等完成走现成件：批次 =
+    /// LatchGate（每项 unlatch + 主方 wait），单件/结果 = 闭包自捕获通道
+    /// （send 发生在计算完成后，recv 到即完成信号——结果本来就要走通道，
+    /// 零额外仪式）。阻塞契约与 Task.concurrent 同款：工作项做不可挂起的
+    /// 阻塞（同步 IO / DNS / foreign 长调用）拖住该工位整组。
+    public run(self, f: sendable () -> Void): Result[Void] = {
+        let item = WorkItem(f);
+        self.tracker.enter();
+        let queued = when self.queue in {
+            .Some(sender) then sender.send(item),
+            .None() then Result[Void].Error("task pool closed"),
+        };
+        when queued in {
+            .Ok(_) then {},
+            .Error(_) then {
+                self.tracker.leave();
+                return Result[Void].Error("task pool closed");
+            },
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// 停止接收新工作项（幂等、线程安全）；已入队的照常排干执行。此后
+    /// run 返回 Err。close 与 run 竞态时，已进入 run 的工作项照常执行。
+    public close(self): Void = {
+        self.queue = Option[SendChannel[WorkItem]].None();
+    };
+
+    /// 阻塞到池终止：全部工作项跑完 + 全部工位线程退出。幂等、跨线程安全。
+    /// 终止以 close 为前提——未 close 调用即挂到别处 close 为止；在本池
+    /// 工作项内调用 = 自等待死锁（契约：禁止）。批次级「等这批跑完」用
+    /// LatchGate / 捕获通道（见 run 的契约），不走这里。
+    public wait(self): Result[Void] = {
+        let mutable outcome = Result[Void].Ok({});
+        let mutable i = 0;
+        while i < self.handles.count() then {
+            let result = self.handles.get(i).unwrap().wait();
+            when result in {
+                .Ok(_) then {},
+                .Error(_) then {
+                    outcome = Result[Void].Error("failed to wait task pool worker");
+                },
+            };
+            i = i + 1;
+        };
+        return outcome;
+    };
+
+    /// 工位数（固定，建池时定死）。
+    public workers(self): Int = self.worker_count;
+};
+
+/// Drop = close + 工位句柄放手（句柄自身的 Drop = detach）：不阻塞，剩余
+/// 工作项在后台排干跑完。（Drop 内隐式 wait 会在「工作项内 drop 池」时
+/// 自嵌死锁，故取 detach——与 Thread 的 Drop 契约同形。）
+given TaskPool: Drop {
+    drop(self): Void = {
+        self.close();
+    };
+};
+
+// ============================================================================
+// 工位与工作项的落地
+// ============================================================================
+
+/// 工位循环：拉一项 → 本组内派一个 Task.concurrent 体执行 → 让路 → 再拉。
+/// 队列排空且关闭后，等本组在途工作项跑完（wait 的排干依据）再退出。
+/// 让路一次是协作式调度的纪律：不让路的派发循环会饿死同组子体。
+/// 工作项执行体的句柄即弃（detach）——池不发执行凭证，等完成走
+/// LatchGate / 捕获通道（见 run 的契约）。
+private let station_loop(
+    receiver: RecvChannel[WorkItem],
+    tracker: WorkTracker,
+    item_stack_size: Int,
+): Void = {
+    let mutable next = receiver.recv().ok();
+    while next is .Some(item) then {
+        let func = item.func;
+        let wrapped: () -> Void = () => {
+            func();
+            tracker.leave();
+        };
+        spawn_item(wrapped, item_stack_size);
+        yield_thread();
+        next = receiver.recv().ok();
+    };
+    tracker.wait_drained();
+};
+
+/// 工作项执行体：本线程组内的一条 Task.concurrent 体（组内串行交错、
+/// 挂起互让）。stack_size = 0 时不设栈长（统一默认）。
+private let spawn_item(f: () -> Void, stack_size: Int): Thread = {
+    if stack_size != 0 then {
+        return Task.concurrent(f).set_stack_size(stack_size).spawn();
+    };
+    return Task.concurrent(f).spawn();
+};
+
+/// 工位：一条 Task.parallel 根体（新 OS 线程 + 独占线程组），带名字
+/// （栈溢出报告里指认）。
+private let spawn_station(f: sendable () -> Void, name: String, stack_size: Int): Thread = {
+    if stack_size != 0 then {
+        return Task.parallel(f).set_name(name).set_stack_size(stack_size).spawn();
+    };
+    return Task.parallel(f).set_name(name).spawn();
+};

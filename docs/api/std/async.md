@@ -50,6 +50,18 @@ public let available_parallelism(): Int;
 /// from one thread, then spawn(); a Task handle is handed off, not shared.
 public type unsafe sendable mutable Task;
 
+/// 任务池：N 个工位线程 + 全局工作队列——海量并发的标准形态（经典 thread
+/// pool 的 Koral 形态；池住的是工位 OS 线程，旅行的是工作项）。工位 =
+/// Task.parallel 根体（每条独占一条 OS 线程 = 一个线程组）；工作项 =
+/// sendable 闭包（数据），被某工位拉取后在其线程组内以 Task.concurrent 体
+/// 执行——拉取式派发即负载均衡。挂起不占线程：工作项阻塞于 IO/锁/定时器
+/// 时，同工位其它工作项继续跑。等完成走现成件：批次 = LatchGate，单件/
+/// 结果 = 闭包自捕获通道。
+/// Sendable contract: CROSS-THREAD SHARED —— run/close/wait 跨线程调用惯用
+/// 且安全；内部状态自同步（队列存储自带锁、计数在 WorkTracker 锁内、工位
+/// 句柄各自幂等）。
+public type unsafe sendable mutable TaskPool;
+
 /// Handle to a spawned thread, obtained from Task.spawn().
 /// Release it with wait() or detach(); dropping it without either detaches the thread automatically.
 /// Sendable contract: CROSS-THREAD SHARED — `wait`/`detach` from another thread
@@ -109,6 +121,44 @@ given Task {
     /// Panics on failure.
     public spawn(self): Thread;
 };
+
+/// 建池、提交工作项、收口与收尾：kind = 工位（new 时定死），工作项 = sendable
+/// 闭包（run 的参数类型是门）。
+given TaskPool {
+    /// 建池：`workers` 条工位线程常驻（池的固定成本，文档写死）；工作队列
+    /// 容量 `capacity`（满则 run 挂起 = 背压）。`item_stack_size` = 工作项
+    /// 栈（并发密度的旋钮），0 = 统一默认 8MB——IO 型处理体可调 256KB–1MB
+    /// 走更密的并发；`worker_stack_size` = 工位栈，0 = 统一默认。低于 64KB
+    /// 下限钳到下限；workers / capacity 非正或栈长为负时 panic。小栈工作项
+    /// 写深了照常 `Panic: stack overflow (thread: NAME)` 诚实报死。
+    public new(workers: Int, capacity: Int = 1024, item_stack_size: Int = 0, worker_stack_size: Int = 0): TaskPool;
+    /// 提交工作项（纯入队）：Ok = 已接受排队，Err = 池已 close。闭包是
+    /// sendable（工作项跨线程组旅行 = 跨界四条路之「闭包捕获」，既有
+    /// sendable 门原样适用）。不发执行凭证、不等派发——工作项 = 数据，
+    /// 接受与否就是全部回执；阻塞契约只剩「队列满则挂起（背压）」。
+    /// 工作项之间无序：跨工位真并行、同工位串行交错；单项不重复执行。
+    /// 在工作项内提交工作项（fan-out）合法。等完成走现成件：批次 =
+    /// LatchGate（每项 unlatch + 主方 wait），单件/结果 = 闭包自捕获通道
+    /// （send 发生在计算完成后，recv 到即完成信号——结果本来就要走通道，
+    /// 零额外仪式）。阻塞契约与 Task.concurrent 同款：工作项做不可挂起的
+    /// 阻塞（同步 IO / DNS / foreign 长调用）拖住该工位整组。
+    public run(self, f: sendable () -> Void): Result[Void];
+    /// 停止接收新工作项（幂等、线程安全）；已入队的照常排干执行。此后
+    /// run 返回 Err。close 与 run 竞态时，已进入 run 的工作项照常执行。
+    public close(self): Void;
+    /// 阻塞到池终止：全部工作项跑完 + 全部工位线程退出。幂等、跨线程安全。
+    /// 终止以 close 为前提——未 close 调用即挂到别处 close 为止；在本池
+    /// 工作项内调用 = 自等待死锁（契约：禁止）。批次级「等这批跑完」用
+    /// LatchGate / 捕获通道（见 run 的契约），不走这里。
+    public wait(self): Result[Void];
+    /// 工位数（固定，建池时定死）。
+    public workers(self): Int;
+};
+
+/// Drop = close + 工位句柄放手（句柄自身的 Drop = detach）：不阻塞，剩余
+/// 工作项在后台排干跑完。（Drop 内隐式 wait 会在「工作项内 drop 池」时
+/// 自嵌死锁，故取 detach——与 Thread 的 Drop 契约同形。）
+given TaskPool: Drop {};
 
 /// Drop conformance: detaches the thread when it was neither waited nor detached.
 given Thread: Drop {};
