@@ -160,6 +160,7 @@ would-block 的 socket 操作挂起虚拟线程而不是占住承载线程；`__
 - **定凶**：端口级配对追踪（客户端本地端口 ↔ 服务端对端端口）——失败潮里 **`cli_pair=1024 / srv_pair=1021`**：失败的连接**从未被 accept**，却显示「已连接」且 send 成功。真凶=**backlog 溢出的幽灵连接**：`kern.ipc.somaxconn=128`（mac，listen 要 16384 也被钳到 128），千级突发下内核握完手就丢弃未 accept 的 socket，首发数据触发 RST。win（backlog 尊重）/linux（somaxconn 高）上钉全绿的原因。分波 connect 12/12 全绿反证归因。
 - **修法（按钉自己的设计注释补全）**：注释早写明「backlog 会溢出、生产客户端会重试」——但原重试只盖 connect 失败，没盖「幽灵在 I/O 才爆」。改为**整段 episode 重试**（connect+send+recv 一把，连接级死亡 `w<0||r<0` 重试 25 轮；数据级不符=真 bug 立即报）。15/15 全绿，close 形态、**10k full 形态 `conn_ok=10000 conn_fail=0`** 全过。
 - **教训**：端口/4 元组级配对是查「谁的连接死、何时死」的利器（`getsockname`/`getpeername` 双侧打点按端口 join）；**双峰抖动先想系统性事件**（backlog/端口耗尽/fd 上限），别按单发竞态一条条猜——本次在单发竞态上空转了很久。
+- **模型翻转后的第二形态（2026-12-04）**：组模型（一线程=一组、协作循环）把 connect 突发压得更集中，溢出的第二张脸是 **connect 直接 ECONNRESET**（队列满即 RST，不再都是「握完手再丢」的幽灵）——10k full 挂 ~2700 个 `connect_fail`。又抓到 episode 重试的形状漏洞：**connect 连败 25 次直接放弃整个客户端**，外层 25 轮 episode 预算轮不到。改为 connect 耗尽也走 episode 级退避重试后 7/7 全绿。**留观**：组模型下 accept 侧与 connect 突发同线程串行（unpark 入队尾、排在上万 runnable 之后），accept 密集负载的调度公平性是新模型的固有张力——真服务要 `Task.parallel` 起独立接收组（模型契约里「阻塞停组、parallel 是逃生口」的正例）。
 
 ## 未做（2026-12-03 决议后的新清单）
 
