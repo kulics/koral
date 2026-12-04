@@ -5622,6 +5622,39 @@ static __koral_VtCtx* __koral_vt_worker_ctx(void) {
         g_vt_worker.stack_low = (uint8_t*)lo;
         g_vt_worker.stack_high = (uint8_t*)hi;
         g_vt_worker.teb_limit = (void*)(uintptr_t)__koral_teb_read(0x10);
+#else
+        // POSIX worker bounds (issue 14: ASan needs them on every switch to
+        // the carrier; the overflow classifier reads them too).
+#if defined(__APPLE__)
+        {
+            size_t sz = pthread_get_stacksize_np(pthread_self());
+            void* top = pthread_get_stackaddr_np(pthread_self());
+            g_vt_worker.stack_high = (uint8_t*)top;
+            g_vt_worker.stack_low = (uint8_t*)top - sz;
+            g_vt_worker.map_base = g_vt_worker.stack_low;
+            g_vt_worker.map_size = sz;
+        }
+#else
+        {
+            pthread_attr_t attr;
+            if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+                void* base = NULL;
+                size_t sz = 0;
+                if (pthread_attr_getstack(&attr, &base, &sz) == 0 &&
+                    base != NULL) {
+                    g_vt_worker.stack_low = (uint8_t*)base;
+                    g_vt_worker.stack_high = (uint8_t*)base + sz;
+                    g_vt_worker.map_base = base;
+                    g_vt_worker.map_size = sz;
+                }
+                pthread_attr_destroy(&attr);
+            }
+        }
+#endif
+#endif
+#if defined(KORAL_TSAN_FIBERS)
+        // The carrier's native stack is this thread's default TSan fiber.
+        g_vt_worker.sanitizer_fiber = __tsan_get_current_fiber();
 #endif
         g_vt_current = &g_vt_worker;
     }
@@ -5768,6 +5801,10 @@ int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
     ctx->sp = frame;
 #endif
 #endif
+#if defined(KORAL_TSAN_FIBERS)
+    // One TSan fiber per pooled stack (issue 14).
+    ctx->sanitizer_fiber = __tsan_create_fiber(0);
+#endif
     return 0;
 }
 
@@ -5789,7 +5826,21 @@ void __koral_vt_swap_to(__koral_VtCtx* to) {
     __koral_teb_write(0x10, (uint64_t)(uintptr_t)to->teb_limit);
     __koral_teb_write(0x1478, (uint64_t)(uintptr_t)to->map_base);
 #endif
+#if defined(KORAL_TSAN_FIBERS)
+    // Issue 14: teach TSan the switch before the asm moves the stack.
+    __tsan_switch_to_fiber(to->sanitizer_fiber, 0);
+#endif
+#if defined(KORAL_ASAN_FIBERS)
+    // Issue 14: ASan's half is a stack-bounds hand-off; the fake-stack save
+    // lives in the OUTGOING context (its stack freezes here) and is restored
+    // on resume below.
+    __sanitizer_start_switch_fiber(&from->asan_fake_stack, to->stack_low,
+                                   (size_t)(to->stack_high - to->stack_low));
+#endif
     __koral_ctx_swap(&from->sp, to->sp);
+#if defined(KORAL_ASAN_FIBERS)
+    __sanitizer_finish_switch_fiber(from->asan_fake_stack, NULL, NULL);
+#endif
     // Resumed: whoever switched back already published us as current.
 }
 
@@ -5797,6 +5848,12 @@ void __koral_vt_ctx_destroy(__koral_VtCtx* ctx) {
     if (ctx == NULL || ctx == g_vt_current) {
         return;  // never destroy the running one
     }
+#if defined(KORAL_TSAN_FIBERS)
+    if (ctx->sanitizer_fiber != NULL) {
+        __tsan_destroy_fiber(ctx->sanitizer_fiber);
+        ctx->sanitizer_fiber = NULL;
+    }
+#endif
 #if defined(_WIN32) || defined(_WIN64)
     if (ctx->map_base != NULL) {
         VirtualFree(ctx->map_base, 0, MEM_RELEASE);
@@ -5833,6 +5890,13 @@ typedef struct __koral_Group {
     uint32_t rq_count;
     int32_t live;        // bodies: running + parked
     KoralGroupCV cv;     // kicked when a body becomes runnable here
+    // ---- observability (2026-12-05, issue 15): dump + stall watchdog ----
+    uint64_t id;                  // group entity id
+    __koral_VtCtx* bodies_head;   // every live body (group_next link)
+    __koral_VtCtx* current;       // body the loop is inside (swap_to)
+    uint64_t last_dispatch_ms;    // set at each run-queue pop
+    uint32_t stall_reported;      // one report per stall episode
+    struct __koral_Group* reg_next;
 } __koral_Group;
 
 static _Thread_local __koral_Group* g_group = NULL;  // this thread's group
@@ -5842,6 +5906,46 @@ static void __koral_rq_push_locked(__koral_Group* g, __koral_VtCtx* vt);
 static void __koral_group_loop(__koral_Group* g, __koral_VtCtx* entry,
                                int32_t until_entry_done);
 static void __koral_vt_closure_entry(void* arg);
+// Observability (issue 15, defined with the scheduler below).
+static void __koral_group_register(__koral_Group* g);
+static void __koral_group_unregister(__koral_Group* g);
+static void __koral_group_body_add(__koral_Group* g, __koral_VtCtx* vt);
+static void __koral_group_body_remove(__koral_Group* g, __koral_VtCtx* vt);
+static void __koral_watchdog_ensure(void);
+
+// ---- sanitizer fiber support (issue 14, 2026-12-05) -------------------------
+// The asm stack switch is invisible to TSan/ASan without help: both tools
+// track the thread's stack and would see a foreign stack as corruption. The
+// fiber APIs below teach them the switch -- TSan by fiber handles, ASan by
+// stack-bounds hand-offs. Auto-detected: compiling the runtime with
+// -fsanitize=thread / -fsanitize=address activates them; nothing else does.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define KORAL_TSAN_FIBERS 1
+#endif
+#if __has_feature(address_sanitizer)
+#define KORAL_ASAN_FIBERS 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define KORAL_TSAN_FIBERS 1
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#define KORAL_ASAN_FIBERS 1
+#endif
+#if defined(KORAL_TSAN_FIBERS)
+void* __tsan_create_fiber(unsigned flags);
+void __tsan_destroy_fiber(void* fiber);
+void __tsan_switch_to_fiber(void* fiber, unsigned flags);
+void* __tsan_get_current_fiber(void);
+#endif
+#if defined(KORAL_ASAN_FIBERS)
+void __sanitizer_start_switch_fiber(void** fake_stack_save, const void* bottom,
+                                    size_t size);
+void __sanitizer_finish_switch_fiber(void* fake_stack_save,
+                                     const void** bottom_old,
+                                     size_t* size_old);
+#endif
 
 // ============================================================================
 // Generated main entry: run the emitted body on a policy stack
@@ -5940,11 +6044,14 @@ int32_t __koral_run_main(int32_t argc, uint8_t** argv, int (*body)(void)) {
     g.live = 1;  // the entry body
     g_group = &g;
     ctx->home = &g;
+    __koral_group_body_add(&g, ctx);
+    __koral_group_register(&g);
     __koral_sched_ensure_lock();
     __koral_sched_lock();
     __koral_rq_push_locked(&g, ctx);
     __koral_sched_unlock();
     __koral_group_loop(&g, ctx, 1);  // until the entry body completes
+    __koral_group_unregister(&g);
     // The entry stack is dead (its final switch-out completed inside the
     // loop); no handle owns it, so it is retired here.
     __koral_vt_ctx_destroy(ctx);
@@ -6377,6 +6484,10 @@ __koral_VtCtx* __koral_vt_ensure_bound(void) {
     static _Thread_local __koral_VtCtx tls_bound;
     memset(&tls_bound, 0, sizeof(tls_bound));
     tls_bound.kind = KORAL_VT_BOUND;
+#if defined(KORAL_TSAN_FIBERS)
+    // A bound body runs on its carrier's native stack = the default fiber.
+    tls_bound.sanitizer_fiber = __tsan_get_current_fiber();
+#endif
     __koral_sched_ensure_lock();
     __koral_sched_lock();
     tls_bound.id = __koral_next_entity_id();
@@ -6443,6 +6554,13 @@ static void __koral_group_loop(__koral_Group* g, __koral_VtCtx* entry,
             __koral_gcv_wait(&g->cv);
         }
         __koral_VtCtx* vt = __koral_rq_pop_locked(g);
+        if (vt != NULL) {
+            // Observability (issue 15): every dispatch refreshes the stall
+            // clock and clears the one-shot report flag for this episode.
+            g->current = vt;
+            g->last_dispatch_ms = __koral_now_ms();
+            g->stall_reported = 0;
+        }
         __koral_sched_unlock();
         if (vt == NULL) {
             continue;
@@ -6457,9 +6575,11 @@ static void __koral_group_loop(__koral_Group* g, __koral_VtCtx* entry,
         // queued nor running anywhere.
         uint32_t did_finish = __atomic_load_n(&vt->finished, __ATOMIC_ACQUIRE);
         __koral_vt_finalize_out(vt);  // enqueue-if-permit / mark parked
+        g->current = NULL;
         if (did_finish) {
             __koral_sched_lock();
             g->live--;
+            __koral_group_body_remove(g, vt);
             __koral_sched_unlock();
             if (vt->completion != NULL) {
                 // Runtime-owned context: wake joiners and free the stack
@@ -6495,6 +6615,299 @@ static void __koral_sched_ensure(void) {
     __koral_sched_unlock();
 }
 
+// ============================================================================
+// Observability: group/body dump + stall watchdog (issue 15, 2026-12-05)
+// ============================================================================
+// A group whose run queue is non-empty but whose loop has not dispatched for
+// KORAL_STALL_REPORT_MS is starving its siblings (cooperative scheduling: one
+// unyielding body blocks the queue). A watchdog service thread samples the
+// registry and reports exactly that shape once per stall episode; the same
+// snapshot machinery serves __koral_dump_state, the manual full dump.
+// Reporting NEVER prints under the scheduler lock (stderr can block on a
+// pipe): state is snapshotted under the lock, formatted after release.
+
+static __koral_Group* g_group_registry = NULL;
+static uint32_t g_watchdog_started = 0;
+static uint64_t g_stall_threshold_ms = 5000;  // KORAL_STALL_REPORT_MS; 0 = off
+
+typedef struct {
+    uint64_t id;
+    uint32_t kind;
+    uint32_t park_state;
+    uint32_t in_runqueue;
+    int is_current;
+    char name[64];
+} KoralBodySnap;
+
+typedef struct {
+    uint64_t id;
+    int32_t live;
+    uint32_t rq_count;
+    uint64_t last_dispatch_ms;
+    KoralBodySnap* bodies;
+    int body_count;
+} KoralGroupSnap;
+
+static void __koral_group_register(__koral_Group* g) {
+    __koral_sched_ensure_lock();
+    __koral_sched_lock();
+    static uint64_t g_next_group_id = 1;
+    g->id = g_next_group_id++;
+    g->last_dispatch_ms = __koral_now_ms();
+    g->reg_next = g_group_registry;
+    g_group_registry = g;
+    __koral_sched_unlock();
+    __koral_watchdog_ensure();  // service starts with the first group
+}
+
+static void __koral_group_unregister(__koral_Group* g) {
+    __koral_sched_lock();
+    __koral_Group** slot = &g_group_registry;
+    while (*slot != NULL) {
+        if (*slot == g) {
+            *slot = g->reg_next;
+            break;
+        }
+        slot = &(*slot)->reg_next;
+    }
+    __koral_sched_unlock();
+}
+
+static void __koral_group_body_add(__koral_Group* g, __koral_VtCtx* vt) {
+    vt->group_next = g->bodies_head;
+    g->bodies_head = vt;
+}
+
+static void __koral_group_body_remove(__koral_Group* g, __koral_VtCtx* vt) {
+    __koral_VtCtx** slot = &g->bodies_head;
+    while (*slot != NULL) {
+        if (*slot == vt) {
+            *slot = vt->group_next;
+            vt->group_next = NULL;
+            return;
+        }
+        slot = &(*slot)->group_next;
+    }
+}
+
+// Snapshot the whole registry under the lock; the caller frees.
+static KoralGroupSnap* __koral_snapshot_groups_locked(int* out_count) {
+    int n = 0;
+    for (__koral_Group* g = g_group_registry; g != NULL; g = g->reg_next) n++;
+    if (n == 0) {
+        *out_count = 0;
+        return NULL;
+    }
+    KoralGroupSnap* snaps =
+        (KoralGroupSnap*)calloc((size_t)n, sizeof(KoralGroupSnap));
+    if (snaps == NULL) {
+        *out_count = 0;
+        return NULL;
+    }
+    int i = 0;
+    for (__koral_Group* g = g_group_registry; g != NULL; g = g->reg_next) {
+        KoralGroupSnap* s = &snaps[i++];
+        s->id = g->id;
+        s->live = g->live;
+        s->rq_count = g->rq_count;
+        s->last_dispatch_ms = g->last_dispatch_ms;
+        int cap = (g->live > 0) ? g->live : 1;
+        s->bodies = (KoralBodySnap*)calloc((size_t)cap, sizeof(KoralBodySnap));
+        if (s->bodies == NULL) continue;
+        int bi = 0;
+        for (__koral_VtCtx* vt = g->bodies_head; vt != NULL;
+             vt = vt->group_next) {
+            if (bi >= cap) break;
+            KoralBodySnap* b = &s->bodies[bi++];
+            b->id = vt->id;
+            b->kind = vt->kind;
+            b->park_state = vt->park_state;
+            b->in_runqueue = vt->in_runqueue;
+            b->is_current = (vt == g->current);
+            for (int k = 0; k < 63; k++) {
+                b->name[k] = vt->name[k];
+            }
+            b->name[63] = '\0';
+        }
+        s->body_count = bi;
+    }
+    *out_count = n;
+    return snaps;
+}
+
+static const char* __koral_park_label(uint32_t p) {
+    if (p == 1) return "parking";
+    if (p == 2) return "parked";
+    return "running";
+}
+
+static const char* __koral_kind_label(uint32_t k) {
+    if (k == 0) return "worker";
+    if (k == 2) return "bound";
+    return "pooled";
+}
+
+static void __koral_free_snaps(KoralGroupSnap* snaps, int n) {
+    for (int i = 0; i < n; i++) {
+        free(snaps[i].bodies);
+    }
+    free(snaps);
+}
+
+void __koral_dump_state(void) {
+    __koral_sched_lock();
+    int n = 0;
+    KoralGroupSnap* snaps = __koral_snapshot_groups_locked(&n);
+    __koral_sched_unlock();
+    fprintf(stderr, "[koral-dump] groups=%d\n", n);
+    for (int i = 0; i < n; i++) {
+        KoralGroupSnap* s = &snaps[i];
+        uint64_t now = __koral_now_ms();
+        uint64_t age = (now > s->last_dispatch_ms) ? now - s->last_dispatch_ms : 0;
+        fprintf(stderr, "[koral-dump] group %llu live=%d queued=%u last_dispatch_age_ms=%llu\n",
+                (unsigned long long)s->id, (int)s->live, (unsigned)s->rq_count,
+                (unsigned long long)age);
+        for (int bi = 0; bi < s->body_count; bi++) {
+            KoralBodySnap* b = &s->bodies[bi];
+            const char* where = b->is_current ? "running"
+                              : (b->in_runqueue ? "queued" : "parked");
+            fprintf(stderr,
+                    "[koral-dump]   body id=%llu kind=%s park=%s name=\"%s\" [%s]\n",
+                    (unsigned long long)b->id, __koral_kind_label(b->kind),
+                    __koral_park_label(b->park_state), b->name, where);
+        }
+    }
+    __koral_free_snaps(snaps, n);
+}
+
+// One stall report: the group, how long the queue has waited, and who is in
+// it. Greppable prefix "Koral stall watchdog:" (the runtime pins assert it).
+static void __koral_report_stall(KoralGroupSnap* s, uint64_t now) {
+    uint64_t age = (now > s->last_dispatch_ms) ? now - s->last_dispatch_ms : 0;
+    fprintf(stderr,
+            "Koral stall watchdog: group %llu has %u runnable bodies but no dispatch for %llums\n",
+            (unsigned long long)s->id, (unsigned)s->rq_count,
+            (unsigned long long)age);
+    for (int bi = 0; bi < s->body_count; bi++) {
+        KoralBodySnap* b = &s->bodies[bi];
+        if (b->is_current) {
+            fprintf(stderr,
+                    "Koral stall watchdog:   running: id=%llu kind=%s name=\"%s\"\n",
+                    (unsigned long long)b->id, __koral_kind_label(b->kind),
+                    b->name);
+        }
+    }
+    for (int bi = 0; bi < s->body_count; bi++) {
+        KoralBodySnap* b = &s->bodies[bi];
+        if (b->in_runqueue && !b->is_current) {
+            fprintf(stderr,
+                    "Koral stall watchdog:   queued: id=%llu kind=%s name=\"%s\"\n",
+                    (unsigned long long)b->id, __koral_kind_label(b->kind),
+                    b->name);
+        }
+    }
+}
+
+static void __koral_os_sleep_ms(uint64_t ms) {
+#if defined(_WIN32) || defined(_WIN64)
+    Sleep((DWORD)((ms > 0x7FFFFFFFULL) ? 0x7FFFFFFFUL : ms));
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)((ms % 1000u) * 1000000L);
+    while (nanosleep(&ts, &ts) != 0) {
+    }
+#endif
+}
+
+static void __koral_watchdog_main(void) {
+    for (;;) {
+        __koral_os_sleep_ms(50);
+        uint64_t threshold = g_stall_threshold_ms;
+        if (threshold == 0) {
+            continue;
+        }
+        if (threshold < 50) {
+            threshold = 50;  // never faster than the tick
+        }
+        uint64_t now = __koral_now_ms();
+        __koral_sched_lock();
+        int n = 0;
+        KoralGroupSnap* snaps = __koral_snapshot_groups_locked(&n);
+        // Claim the one-shot report duty per episode; anything that does not
+        // qualify has its rq_count zeroed so the print loop below is exact.
+        for (int i = 0; i < n; i++) {
+            int qualifies =
+                (snaps[i].rq_count > 0 && snaps[i].last_dispatch_ms != 0 &&
+                 now > snaps[i].last_dispatch_ms &&
+                 now - snaps[i].last_dispatch_ms >= threshold);
+            if (!qualifies) {
+                snaps[i].rq_count = 0;
+                continue;
+            }
+            int claimed = 0;
+            for (__koral_Group* g = g_group_registry; g != NULL;
+                 g = g->reg_next) {
+                if (g->id == snaps[i].id) {
+                    if (g->stall_reported) {
+                        snaps[i].rq_count = 0;  // already reported this episode
+                    } else {
+                        g->stall_reported = 1;
+                        claimed = 1;
+                    }
+                    break;
+                }
+            }
+            if (!claimed) {
+                snaps[i].rq_count = 0;
+            }
+        }
+        __koral_sched_unlock();
+        for (int i = 0; i < n; i++) {
+            if (snaps[i].rq_count > 0) {
+                __koral_report_stall(&snaps[i], now);
+            }
+        }
+        // Dispatch clears the episode: re-check under a fresh snapshot is the
+        // loop's own bookkeeping (stall_reported cleared at each pop).
+        __koral_free_snaps(snaps, n);
+    }
+}
+
+static void __koral_watchdog_trampoline(void* unused) {
+    (void)unused;
+    __koral_watchdog_main();
+}
+
+static void __koral_watchdog_ensure(void) {
+    const char* env = getenv("KORAL_STALL_REPORT_MS");
+    if (env != NULL) {
+        char* end = NULL;
+        unsigned long long v = strtoull(env, &end, 10);
+        if (end != env) {
+            g_stall_threshold_ms = (uint64_t)v;
+        }
+    }
+    if (g_stall_threshold_ms == 0) {
+        return;  // observation disabled
+    }
+    __koral_sched_ensure_lock();
+    __koral_sched_lock();
+    if (g_watchdog_started == 0) {
+        struct __koral_Closure c;
+        c.fn = (void*)__koral_watchdog_trampoline;
+        c.env = NULL;
+        c.drop = NULL;
+        uint8_t* handle = NULL;
+        uint64_t tid = 0;
+        if (__koral_spawn_parallel(&handle, &tid, c, 0) == 0) {
+            g_watchdog_started = 1;
+            __koral_thread_detach(handle);
+        }
+    }
+    __koral_sched_unlock();
+}
+
 // --- public scheduler API ------------------------------------------------------
 
 // Create a body on its own policy stack and enqueue it into the CURRENT
@@ -6518,6 +6931,7 @@ int32_t __koral_vt_spawn(__koral_VtCtx* ctx, uint64_t stack_size,
     ctx->id = __koral_next_entity_id();
     ctx->home = g_group;
     g_group->live++;
+    __koral_group_body_add(g_group, ctx);
     __koral_rq_push_locked(g_group, ctx);
     __koral_sched_unlock();
     // No kick: the spawner IS this group's thread -- its loop picks the new
@@ -7383,11 +7797,14 @@ static void __koral_parallel_group_main(void* raw) {
     g.live = 1;  // the entry body
     g_group = &g;
     ctx->home = &g;
+    __koral_group_body_add(&g, ctx);
+    __koral_group_register(&g);
     __koral_sched_ensure_lock();
     __koral_sched_lock();
     __koral_rq_push_locked(&g, ctx);
     __koral_sched_unlock();
     __koral_group_loop(&g, NULL, 0);  // until the group drains
+    __koral_group_unregister(&g);
     // Thread exit reclaims the stack-local group with it.
 }
 

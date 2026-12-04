@@ -558,6 +558,48 @@ grep -q 'all_ok' "$WORK/vthread_println_pin.out" || {
   echo "vthread println pin failed: long-hold mutex x write (see $WORK/vthread_println_pin.out)" >&2; exit 1; }
 echo "vthread context pins OK"
 
+# ── sanitizer fiber pins (issue 14; POSIX only) ──────────────────────────────
+# TSan/ASan do not follow the asm stack switch without help: the fiber
+# annotations in __koral_vt_swap_to (auto-armed under -fsanitize=...) teach
+# them. The pin is the vthread scheduler stress under each sanitizer -- it
+# parks/yields/switches constantly, so an unannotated switch trips the
+# sanitizer's stack tracking immediately.
+if [ "$WINDOWS" = "0" ]; then
+  say "sanitizer fiber pins"
+  clang -c -I std -fsanitize=thread std/koral_runtime.c -o "$WORK/rt_tsan_fibers.o" \
+    -Wno-everything -O1
+  clang -I std -fsanitize=thread tests/runtime-cases/vthread_sched_pin.c \
+    "$WORK/rt_tsan_fibers.o" -o "$WORK/vthread_sched_tsan$EXE" \
+    -Wno-everything -O1 $RT_LIBS $WIN_STACK \
+    || clang -I std -fsanitize=thread tests/runtime-cases/vthread_sched_pin.c \
+    "$WORK/rt_tsan_fibers.o" -o "$WORK/vthread_sched_tsan$EXE" \
+    -Wno-everything -O1 $RT_LIBS $WIN_STACK \
+    -L"$(dirname "$(readlink -f "$(command -v clang)")")/../lib/swift/linux" \
+    -ldispatch -lBlocksRuntime \
+    -Wl,-rpath,"$(dirname "$(readlink -f "$(command -v clang)")")/../lib/swift/linux"
+  "$WORK/vthread_sched_tsan$EXE" > "$WORK/vthread_sched_tsan.out" 2>&1 || {
+    echo "sanitizer pin failed: vthread_sched under TSan (see $WORK/vthread_sched_tsan.out)" >&2
+    exit 1; }
+  grep -q 'all_ok' "$WORK/vthread_sched_tsan.out" || {
+    echo "sanitizer pin failed: vthread_sched under TSan did not finish" >&2
+    exit 1; }
+
+  clang -c -I std -fsanitize=address std/koral_runtime.c -o "$WORK/rt_asan_fibers.o" \
+    -Wno-everything -O1
+  clang -I std -fsanitize=address tests/runtime-cases/vthread_sched_pin.c \
+    "$WORK/rt_asan_fibers.o" -o "$WORK/vthread_sched_asan$EXE" \
+    -Wno-everything -O1 $RT_LIBS $WIN_STACK
+  "$WORK/vthread_sched_asan$EXE" > "$WORK/vthread_sched_asan.out" 2>&1 || {
+    echo "sanitizer pin failed: vthread_sched under ASan (see $WORK/vthread_sched_asan.out)" >&2
+    exit 1; }
+  grep -q 'all_ok' "$WORK/vthread_sched_asan.out" || {
+    echo "sanitizer pin failed: vthread_sched under ASan did not finish" >&2
+    exit 1; }
+  echo "sanitizer fiber pins OK"
+else
+  echo "sanitizer fiber pins skipped (Windows clang ships no TSan)"
+fi
+
 # ── net reactor pins (P2a, virtual-thread-design.md P2) ───────────────────────
 # A would-block socket operation parks its virtual thread instead of pinning
 # the carrier OS thread: N connections run on the fixed worker pool. Drives
@@ -620,6 +662,47 @@ done
 echo "task churn pin OK"
 
 # ── samples ───────────────────────────────────────────────────────────────────
+# ── watchdog + dump pins (issue 15, observability) ───────────────────────────
+# A group with runnable bodies and no dispatch is starving siblings under
+# cooperative scheduling -- the watchdog must say so (once per episode, naming
+# the bodies), never cry wolf on a healthy group, and the manual dump must
+# enumerate groups and bodies. Threshold is per-process env: 0 disables.
+say "watchdog + dump pins"
+clang -I std tests/runtime-cases/watchdog_stall_pin.c std/koral_runtime.c \
+  -o "$WORK/watchdog_stall_pin$EXE" -Wno-everything -O1 $LINK_LIBS $WIN_STACK
+KORAL_STALL_REPORT_MS=100 "$WORK/watchdog_stall_pin$EXE" \
+  > "$WORK/watchdog_stall_pin.out" 2> "$WORK/watchdog_stall_pin.err"
+grep -q 'Koral stall watchdog:' "$WORK/watchdog_stall_pin.err" || {
+  echo "watchdog pin failed: the constructed stall was not reported" >&2
+  exit 1; }
+grep -q 'queued: id=' "$WORK/watchdog_stall_pin.err" || {
+  echo "watchdog pin failed: the report must name the queued bodies" >&2
+  exit 1; }
+reports=$(grep -c 'but no dispatch for' "$WORK/watchdog_stall_pin.err")
+test "${reports}" = "1" || {
+  echo "watchdog pin failed: one episode must report once (got ${reports} reports)" >&2
+  exit 1; }
+
+clang -I std tests/runtime-cases/watchdog_quiet_pin.c std/koral_runtime.c \
+  -o "$WORK/watchdog_quiet_pin$EXE" -Wno-everything -O1 $LINK_LIBS $WIN_STACK
+KORAL_STALL_REPORT_MS=200 "$WORK/watchdog_quiet_pin$EXE" \
+  > "$WORK/watchdog_quiet_pin.out" 2> "$WORK/watchdog_quiet_pin.err"
+if grep -q 'Koral stall watchdog:' "$WORK/watchdog_quiet_pin.err"; then
+  echo "watchdog pin failed: false positive on a frequently-dispatching group" >&2
+  exit 1
+fi
+grep -q 'quiet_ok' "$WORK/watchdog_quiet_pin.out"
+
+clang -I std tests/runtime-cases/dump_state_pin.c std/koral_runtime.c \
+  -o "$WORK/dump_state_pin$EXE" -Wno-everything -O1 $LINK_LIBS $WIN_STACK
+"$WORK/dump_state_pin$EXE" > "$WORK/dump_state_pin.out" 2> "$WORK/dump_state_pin.err"
+grep -q '\[koral-dump\] group' "$WORK/dump_state_pin.err" || {
+  echo "dump pin failed: no group lines" >&2; exit 1; }
+grep -q 'body id=' "$WORK/dump_state_pin.err" || {
+  echo "dump pin failed: no body lines" >&2; exit 1; }
+grep -q 'dump_ok' "$WORK/dump_state_pin.out"
+echo "watchdog + dump pins OK"
+
 say "samples"
 mkdir -p bin/samples
 "$BOOTSTRAP" build samples/expr-eval/expr_eval.koral -o bin/samples

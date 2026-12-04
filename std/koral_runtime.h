@@ -394,7 +394,11 @@ typedef struct __koral_VtCtx {
                                       // model); NULL = foreign/ad-hoc entry
     uint32_t in_runqueue;
     struct __koral_VtCtx* rq_next;    // run-queue link
+    struct __koral_VtCtx* group_next; // home group's all-bodies link (dump)
     void* completion;                 // thread-handle to publish finish (or NULL)
+    // ---- sanitizer fiber bookkeeping (issue 14; live only under TSan/ASan)
+    void* sanitizer_fiber;            // TSan fiber handle for this stack
+    void* asan_fake_stack;            // ASan fake-stack save across a swap
     // ---- P1b identity (carried by the vthread, migration-safe) ----
     char name[64];                    // thread name for the overflow report
     void* ginit_stack;                // global-init chain (was thread-local)
@@ -436,6 +440,11 @@ int32_t __koral_vt_spawn(struct __koral_VtCtx* ctx, uint64_t stack_size,
 // Yield the current virtual thread (queued behind whatever else is runnable).
 // Carrier threads without a schedulable context fall back to an OS yield.
 void __koral_vt_yield_now(void);
+// Observability (2026-12-05): print every thread group and its execution
+// bodies (running / queued / parked) to stderr. Best-effort debug dump -- the
+// stall watchdog prints one automatically when a group has runnable bodies
+// but no dispatch for KORAL_STALL_REPORT_MS (default 5000; 0 disables).
+void __koral_dump_state(void);
 // Timed sleep on the scheduler timer (parks; does not block a worker).
 void __koral_vt_sleep_ms(uint64_t ms);
 // (run_blocking compensation retired with the worker pool, 2026-12-03:
