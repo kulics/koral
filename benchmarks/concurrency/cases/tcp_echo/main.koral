@@ -1,14 +1,18 @@
 using "std" { ... };
-using "std/async" { run_concurrent_task, run_parallel_task };
+using "std/async" { TaskPool, available_parallelism, run_parallel_task };
 using "std/io" { Reader, Writer };
 using "std/net" { Shutdown, TcpListener, TcpSocket, ToSocketAddr };
-using "std/sync" { LatchGate };
-using "std/time" { MonoTime };
+using "std/sync" { LatchGate, Semaphore };
+using "std/time" { MonoTime, sleep };
 
 // C concurrent loopback echo connections, each round-tripping M fixed-size
-// messages: connection scale + per-message park/unpark through the net
-// reactor. Rows: 1k and 10k connections (argv[1]=conns, argv[2]=msgs).
-// Go row: goroutine per connection, identical ReadFull framing.
+// messages. Parity contract: W = available_cores on both sides. Koral's
+// idiomatic shape is a TaskPool -- handlers AND clients are work items
+// (parked items release their station, so 10k connections ride W threads);
+// Go's is a goroutine per connection over the same GOMAXPROCS budget. The
+// old shape (run_concurrent_task in one group per side) was a cooperative
+// 2-thread server against a full-core Go and measured nothing.
+// argv[1]=conns, argv[2]=msgs.
 let read_full(sock: TcpSocket, buf: []mutable UInt8): Void = {
     let mutable got = 0;
     while got < buf.count() then {
@@ -16,6 +20,24 @@ let read_full(sock: TcpSocket, buf: []mutable UInt8): Void = {
         assert(n > 0, "eof mid-message");
         got = got + n;
     };
+};
+
+// Dial with retry: a connect burst can overflow the listener backlog and get
+// refused outright. Real clients retry; both sides of this benchmark do.
+let dial(addr: String): TcpSocket = {
+    let mutable attempt = 0;
+    while true then {
+        let sock = TcpSocket.connect(addr).ok();
+        if sock is .Some(s) then {
+            return s;
+        };
+        attempt = attempt + 1;
+        if attempt > 2000 then {
+            panic("echo: connect failed after retries");
+        };
+        sleep(5ms);
+    };
+    panic("echo: unreachable");
 };
 
 let main(): Int = {
@@ -27,19 +49,25 @@ let main(): Int = {
     let listener = TcpListener.bind("127.0.0.1:0").expect("echo bind");
     let addr = listener.local_addr().expect("echo local_addr");
 
-    // one latch for both sides: every accepted handler and every client
-    // unlatches exactly once.
+    let pool = TaskPool.new(available_parallelism());
     let done = LatchGate.new(conns * 2);
+    // Connect window: a full-blast burst overflows the listener backlog and
+    // gets refused. Both sides ramp up through the same window -- the row
+    // measures echo at connection scale, not connect storms.
+    let window = Semaphore.new(64);
 
     let start = MonoTime.now();
 
+    // The accept loop is one serial body by nature; each accepted connection
+    // becomes a work item. Backpressure (queue full) parks it -- fine, the
+    // TCP backlog absorbs the pause.
     let acceptor = run_parallel_task(
         () => {
             let mutable i = 0;
             while i < conns then {
                 let pair = listener.accept().expect("echo accept");
                 let sock = pair.first;
-                run_concurrent_task(
+                let _ = pool.run(
                     () => {
                         let mutable buf = make_bytes(msg_size);
                         let mutable m = 0;
@@ -59,11 +87,11 @@ let main(): Int = {
 
     let mutable c = 0;
     while c < conns then {
-        run_concurrent_task(
+        let _ = pool.run(
             () => {
-                let sock = TcpSocket.connect(addr.to_string()).expect(
-                    "echo connect",
-                );
+                window.acquire();
+                let sock = dial(addr.to_string());
+                window.release();
                 let wbuf = make_bytes(msg_size);
                 let mutable rbuf = make_bytes(msg_size);
                 let mutable m = 0;
@@ -81,6 +109,8 @@ let main(): Int = {
 
     done.wait();
     acceptor.wait().unwrap();
+    pool.close();
+    let _ = pool.wait();
     let elapsed = start.elapsed().as_nanoseconds();
     println("RESULT \(conns * msgs * msg_size) \(elapsed)");
     return 0;

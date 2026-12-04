@@ -14,17 +14,51 @@ those rows for sequential work.
 
 ## Cases
 
-| case | what it measures | guards |
-|---|---|---|
-| spawn_join | 10k virtual-thread spawns + batch join (LatchGate / WaitGroup) | issue 10 (per-group stack cache) |
-| park_unpark | 20k rendezvous handoffs across two OS-thread groups | issues 5/7 (per-group locks, per-carrier wakeup) |
-| mutex_contended | 8 threads x 200k lock/increment/unlock | issue 8 (spin/steal/handoff mutex) |
-| tcp_echo 1k x50 | 1000 concurrent loopback echo conns x 50 msgs | issue 9 (IO wakeup fairness) |
-| tcp_echo 10k x50 | 10000 conns — the scale half | issues 6/9 (reactor scale) |
-| taskpool w=1..cores | 20k LCG-burn items on a W-station TaskPool | scaling claim of the whole batch |
+| case | core budget | what it measures | guards |
+|---|---|---|---|
+| spawn_join 1core | 1 | 10k lightweight bodies create+run+destroy (serial) | issue 10 (per-group stack cache) |
+| fanout 10k | cores | idiomatic fan-out: TaskPool items vs goroutines | the M:N claim |
+| park_unpark | 2 | 20k rendezvous handoffs across two OS-thread groups | issues 5/7 (per-group locks, per-carrier wakeup) |
+| mutex_contended | 8 | 8 threads x 200k lock/increment/unlock | issue 8 (spin/steal/handoff mutex) |
+| tcp_echo 1k x50 | cores | 1000 concurrent loopback echo conns x 50 msgs | issue 9 (IO wakeup fairness) |
+| tcp_echo 10k x50 | cores | 10000 conns — the scale half | issues 6/9 (reactor scale) |
+| taskpool w=1..cores | w | 20k LCG-burn items on a W-station TaskPool | scaling claim of the whole batch |
 
 `tcp_echo` and `taskpool_scale` take argv (`conns msgs` / `workers`); the
 runner emits one row per setting.
+
+## Parity contract (2026-12-05)
+
+Every row states its **core budget** and both sides honor it. Koral's
+`run_concurrent_task` bodies never migrate and run cooperatively inside one
+group -- pitting them against Go's migratable, preemptible goroutines across
+all cores measured nothing (the first draft of spawn_join was exactly that
+mistake). The rules:
+
+- **spawn_join 1core** is machinery cost: one core on both sides (Go pins
+  `GOMAXPROCS(1)`; a Koral group is inherently one core). Fan-out parallelism
+  is a different claim and lives in `fanout`.
+- **fanout / tcp_echo** compare each language's *idiomatic* M:N shape at the
+  same core budget: Koral work items on a TaskPool of `available_parallelism()`
+  stations (parked items release their station), Go goroutine-per-unit over
+  the same GOMAXPROCS.
+- **park_unpark / mutex_contended / taskpool_scale** were already same-shape
+  (a 2-party rendezvous is serial in any model; 8 real threads on both sides;
+  worker pool vs worker pool).
+- `tcp_echo` ramps connections through a 64-wide connect window with dial
+  retry on both sides: a full-blast connect storm overflows the listener
+  backlog and Windows refuses connections outright, which measures the
+  backlog, not the echo path.
+
+## What the line currently says (2026-12-05, loaded machine, ratios only)
+
+tcp_echo 1k/10k is ~1.7x behind Go at the application shape; park_unpark
+~2.8x; mutex ~6.7x (it was 120x before the barging/hand-off rework). The two
+lightweight-body rows are the deep gap (spawn machinery ~23x serial), and
+`taskpool w=1..cores` flattens after w=4 -- the per-item path (channel recv +
+Task.concurrent spawn + tracker enter/leave) serializes on shared locks, so
+extra stations stop paying. That flattening is the next optimization target;
+this line is what surfaced it.
 
 ## Workload parity
 

@@ -50,7 +50,8 @@ echo "| case | koral | go | koral speedup | check |"
 echo "|---|---|---|---|---|"
 # label|stem|args
 run_rows="\
-spawn_join|spawn_join|
+spawn_join 1core|spawn_join|
+fanout 10k|fanout|
 park_unpark|park_unpark|
 mutex_contended|mutex_contended|
 tcp_echo 1k x50|tcp_echo|1000 50

@@ -1,0 +1,34 @@
+using "std" { ... };
+using "std/async" { TaskPool, available_parallelism };
+using "std/sync" { AtomicInt, LatchGate };
+using "std/time" { MonoTime };
+
+// Idiomatic fan-out: 10k work items on a TaskPool of W = available cores --
+// Koral's M:N shape (stations are OS threads, work items travel and park
+// without holding their station). The direct analog of Go's 10k goroutines;
+// the serial create+destroy machinery cost lives in spawn_join (1-core row).
+// Checksum N*N proves every item ran with its own index.
+let main(): Int = {
+    let n = 10_000;
+    let pool = TaskPool.new(available_parallelism());
+    let gate = LatchGate.new(n);
+    let sum = AtomicInt.new(0);
+    let start = MonoTime.now();
+    let mutable i = 0;
+    while i < n then {
+        let idx = i;
+        let _ = pool.run(
+            () => {
+                sum.fetch_add(idx * 2 + 1);
+                gate.unlatch();
+            },
+        );
+        i = i + 1;
+    };
+    pool.close();
+    gate.wait();
+    let _ = pool.wait();
+    let elapsed = start.elapsed().as_nanoseconds();
+    println("RESULT \(sum.load()) \(elapsed)");
+    return 0;
+};
