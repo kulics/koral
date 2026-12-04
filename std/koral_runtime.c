@@ -823,19 +823,6 @@ static void __koral_win_record_error(DWORD code) {
     if (code != 0) s_win32_last_error = code;
 }
 
-// 自定义错误文本槽（一次即清，同 Win32 码槽语义）：没有自然 Win32 码的
-// 拒绝面（.bat 参数元字符等）在这里记一条可读消息，last_error_text 优先取。
-static _Thread_local char s_custom_error_text[256];
-
-static void __koral_record_error_text(const char* msg) {
-    size_t i = 0;
-    for (; msg[i] && i + 1 < sizeof(s_custom_error_text); i++) {
-        s_custom_error_text[i] = msg[i];
-    }
-    s_custom_error_text[i] = '\0';
-    s_win32_last_error = 0;
-}
-
 // Koral strings are UTF-8; the ANSI Win32/CRT entry points interpret bytes in
 // the system codepage, so any non-ASCII path (CJK user profile, CJK project
 // name) silently resolves to the wrong file. Every path-bearing call below goes
@@ -874,6 +861,22 @@ static char* __koral_wide_to_utf8(const wchar_t* w) {
     return s;
 }
 #endif
+
+// 自定义错误文本槽（一次即清，两平台同契约）：没有自然错误码的拒绝面
+// （.bat 参数元字符、socket 超时等）在这里记一条可读消息，last_error_text
+// 优先取。放公共段——Win32 与 POSIX 的超时/拒绝路径都要记。
+static _Thread_local char s_custom_error_text[256];
+
+static void __koral_record_error_text(const char* msg) {
+    size_t i = 0;
+    for (; msg[i] && i + 1 < sizeof(s_custom_error_text); i++) {
+        s_custom_error_text[i] = msg[i];
+    }
+    s_custom_error_text[i] = '\0';
+#ifdef _WIN32
+    s_win32_last_error = 0;
+#endif
+}
 
 int __koral_path_exists(const char* path) {
     char normalized[4096];
@@ -1235,6 +1238,19 @@ const uint8_t* __koral_last_error_text(void) {
 }
 #else
 const uint8_t* __koral_last_error_text(void) {
+    // Same contract as the Win32 side: a recorded custom message (socket
+    // timeouts and other refusal surfaces without a natural errno) wins and
+    // is cleared once read; otherwise render the C errno.
+    if (s_custom_error_text[0] != '\0') {
+        static _Thread_local char custom_out[256];
+        size_t i = 0;
+        for (; s_custom_error_text[i] && i + 1 < sizeof(custom_out); i++) {
+            custom_out[i] = s_custom_error_text[i];
+        }
+        custom_out[i] = '\0';
+        s_custom_error_text[0] = '\0';
+        return (const uint8_t*)custom_out;
+    }
     return (const uint8_t*)strerror(errno);
 }
 #endif
