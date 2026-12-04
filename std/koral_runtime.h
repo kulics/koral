@@ -394,8 +394,13 @@ typedef struct __koral_VtCtx {
     // ---- P1 scheduler fields (virtual-thread-design.md) ----
     uint64_t id;                      // virtual-thread id (0 = worker carrier)
     uint32_t kind;                    // 0 = worker carrier, 1 = pooled, 2 = bound
-    uint32_t park_state;              // 0 = running, 1 = parking (switch out in flight), 2 = parked (scheduler lock)
-    uint32_t permit;                  // unpark-before-park permit (scheduler lock)
+    // Composite park word (issue 5, 2026-12-05): phase in bits [1:0] --
+    // 0 = running, 1 = parking (switch out in flight), 2 = parked -- and a
+    // NOTIFIED bit (4) folded in (the old separate `permit`). Every
+    // transition is an atomic CAS/exchange: no lock protects it.
+    uint32_t park_state;
+    void* park_sync;                  // KoralParkSync*: bound carriers only
+                                      // (their own condvar, issue 7)
     void* home;                       // this body's thread group (2026-12-03
                                       // model); NULL = foreign/ad-hoc entry
     uint32_t in_runqueue;
