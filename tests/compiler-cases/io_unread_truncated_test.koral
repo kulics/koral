@@ -1,0 +1,29 @@
+// EXPECT: unread_truncated_ok
+// 截断符文到 EOF 后的 unread_byte：失败路径的字节信用在填充复位（start 归
+// 零）后已无字节可退——必须报 Err，不得把 start 退成负下标去读缓冲前的
+// 字节（2026-12-04 修）。
+
+using "std" { ... };
+using "std/io" { ... };
+
+let main(): Int = {
+    let src = ByteBuffer.new();
+    let bytes = List[UInt8].new();
+    bytes.push(UInt8(228)); // 0xE4：三字节符文的首字节
+    bytes.push(UInt8(184)); // 0xB8：第二字节；缺第三字节即 EOF
+    src.write_all(from = bytes.into_slice()).unwrap();
+    // 写游标在尾：回绕到起点再读（读写双游标是 ByteBuffer 的契约）。
+    let _ = src.seek(SeekOrigin.Start(0)).unwrap();
+
+    let r = BufReader[ByteBuffer].new(src, capacity = 2);
+    when r.read_rune() in {
+        .Ok(_) then assert(false, "truncated rune must fail"),
+        .Error(_) then assert(true, "truncated rune fails"),
+    };
+    when r.unread_byte() in {
+        .Ok(_) then assert(false, "unread_byte after truncated rune must fail"),
+        .Error(_) then assert(true, "unread_byte errors instead of stepping before the buffer"),
+    };
+    println("unread_truncated_ok");
+    return 0;
+};

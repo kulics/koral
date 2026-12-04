@@ -371,7 +371,13 @@ given Process {
     /// Uses __koral_read_all_pipes for concurrent reading to avoid pipe deadlock.
     /// The pipe fds are claimed single-shot: a concurrent take_*_pipe() wins or
     /// loses the claim atomically, so no fd is ever closed twice.
-    public wait_output(self): Result[CommandOutput] = self.wait_output_impl(0 - 1, 0 - 1);
+    public wait_output(self): Result[CommandOutput] = {
+        // 无限形：timed_out 恒 false，剥掉外层旗标。
+        return when self.wait_output_impl(0 - 1, 0 - 1) in {
+            .Ok(pair) then Result[CommandOutput].Ok(pair.first),
+            .Error(e) then Result[CommandOutput].Error(e),
+        };
+    };
 
     /// 限时形（包内实现缝）：`Command.set_timeout` 的 run/run_output 收口走
     /// 这里，公开面不暴露——超时的公开入口只有 `Command.set_timeout`，直接
@@ -379,19 +385,23 @@ given Process {
     /// 即正常返回；到限先杀根进程（SIGKILL，**孙进程不杀**——超时杀只作用
     /// 于直接子进程，孙进程的生命周期归其父），读管道再给 `grace` 宽限，
     /// 到点带着已读数据关闭读端，返回 Error("timeout")。
-    protected wait_output_within(self, timeout: Duration, grace: Duration): Result[CommandOutput] = {
+    /// 限时收集输出：`(output, timed_out)`——`timed_out = true` 时 `output`
+    /// 是**死前读到的全部输出**（主读 + 宽限读拼接）+ 被杀根进程的真实退出
+    /// 状态；到限不再只回一个 "timeout" 字符串把数据扔掉（2026-12-04）。
+    /// 超时语义留给调用方（builder 把它分类成 `RunError.Timeout`）。
+    protected wait_output_within(self, timeout: Duration, grace: Duration): Result[Pair[CommandOutput, Bool]] = {
         let timeout_ms = timeout.as_nanoseconds() / 1000000;
         let grace_ms = grace.as_nanoseconds() / 1000000;
         return self.wait_output_impl(timeout_ms, grace_ms);
     };
 
-    private wait_output_impl(self, timeout_ms: Int64, grace_ms: Int64): Result[CommandOutput] = {
+    private wait_output_impl(self, timeout_ms: Int64, grace_ms: Int64): Result[Pair[CommandOutput, Bool]] = {
         // Claim the pipe fds under the lock; displaced fds are closed after
         // the lock is released.
         self.storage.mutex.lock();
         if self.storage.detached then {
             self.storage.mutex.unlock();
-            return Result[CommandOutput].Error("process already detached");
+            return Result[Pair[CommandOutput, Bool]].Error("process already detached");
         };
         let stdin_fd = self.storage.stdin_fd;
         self.storage.stdin_fd = -1;
@@ -443,11 +453,14 @@ given Process {
         };
 
         if read_result != 0 then {
-            return Result[CommandOutput].Error(last_error_message());
+            return Result[Pair[CommandOutput, Bool]].Error(last_error_message());
         };
 
         if timed_out != 0 then {
-            // 到限：杀根进程，读管道给宽限期，到点关闭读端（defer 收口）。
+            // 到限：杀根进程，读管道给宽限期收尾数据，收割被杀根进程拿真实
+            // 退出状态——死前读到的输出（主读 + 宽限读）拼接随结果带回
+            // （`timed_out = true`），不再连数据一起扔掉只剩 "timeout" 字符串
+            // （2026-12-04）。
             let _ = self.kill();
             let mutable g_out: *mutable UInt8 = null;
             let mutable g_out_len = 0;
@@ -466,13 +479,37 @@ given Process {
                     &mutable g_timed,
                 )
             };
+            let stdout_list = List[UInt8].new();
+            if out_stdout_len > 0 then {
+                unsafe { push_byte_slice(stdout_list, out_stdout, out_stdout_len) };
+            };
+            if g_out_len > 0 then {
+                unsafe { push_byte_slice(stdout_list, g_out, g_out_len) };
+            };
+            let stderr_list = List[UInt8].new();
+            if out_stderr_len > 0 then {
+                unsafe { push_byte_slice(stderr_list, out_stderr, out_stderr_len) };
+            };
+            if g_err_len > 0 then {
+                unsafe { push_byte_slice(stderr_list, g_err, g_err_len) };
+            };
             if g_out != null then {
                 unsafe { dealloc_memory(g_out) };
             };
             if g_err != null then {
                 unsafe { dealloc_memory(g_err) };
             };
-            return Result[CommandOutput].Error("timeout");
+            let partial_out = stdout_list.into_frozen_list();
+            let partial_err = stderr_list.into_frozen_list();
+            return when self.wait() in {
+                .Ok(status) then Result[Pair[CommandOutput, Bool]].Ok(
+                    Pair[CommandOutput, Bool](
+                        CommandOutput(status, partial_out, partial_err),
+                        true,
+                    ),
+                ),
+                .Error(e) then Result[Pair[CommandOutput, Bool]].Error(e),
+            };
         };
 
         // 拷贝出管道缓冲区，列表自己持有存储，`defer` 释放原件。子进程
@@ -491,10 +528,13 @@ given Process {
         let stderr_content = stderr_list.into_frozen_list();
 
         return when self.wait() in {
-            .Ok(status) then Result[CommandOutput].Ok(
-                CommandOutput(status, stdout_content, stderr_content),
+            .Ok(status) then Result[Pair[CommandOutput, Bool]].Ok(
+                Pair[CommandOutput, Bool](
+                    CommandOutput(status, stdout_content, stderr_content),
+                    false,
+                ),
             ),
-            .Error(e) then Result[CommandOutput].Error(e),
+            .Error(e) then Result[Pair[CommandOutput, Bool]].Error(e),
         };
     };
 

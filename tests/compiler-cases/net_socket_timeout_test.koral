@@ -1,0 +1,46 @@
+// EXPECT: socket_timeout_ok
+// SO_RCVTIMEO 在非阻塞 + reactor 形态下要生效（2026-12-04 修：超时在 park
+// 等待层兑现，报「operation timed out」同 IoError.TimedOut 文案）——此前
+// set_read_timeout 是摆设：内核超时只作用于阻塞式 syscall，运行时挂起等待
+// 永远无界。
+
+using "std" { ... };
+using "std/time" { MonoTime };
+using "std/io" { Reader };
+using "std/net" { ... };
+using "std/async" { ... };
+
+let main(): Void = {
+    let listener = TcpListener.bind("127.0.0.1:0").expect("bind");
+    let server_addr = listener.local_addr().expect("addr");
+    let server = run_parallel_task(() => {
+        let pair = listener.accept().expect("accept");
+        // 服务端不发一字节；睡过客户端的读超时窗口再收场。
+        sleep(500ms);
+        let _ = pair.first;
+    });
+
+    let client = TcpSocket.connect(server_addr.to_string()).expect("connect");
+    client.set_read_timeout(Option[Duration].Some(100ms)).expect("set read timeout");
+    assert(
+        client.read_timeout().unwrap() == Option[Duration].Some(100ms),
+        "read_timeout getter round-trips",
+    );
+
+    let mutable buf = make_bytes(64);
+    let start = MonoTime.now();
+    when client.read(into = buf) in {
+        .Ok(_) then panic("read must time out on a silent peer"),
+        .Error(e) then assert(
+            e.message() == "operation timed out",
+            "timeout error text, got: \(e.message())",
+        ),
+    };
+    let elapsed = start.elapsed().as_milliseconds();
+    assert(elapsed >= 80, "timeout fires near the deadline, got \(elapsed)ms");
+    assert(elapsed < 500, "timeout does not wait for the peer, got \(elapsed)ms");
+
+    // client 的 Drop = 关闭（句柄出域即收场）。
+    let _ = server.wait();
+    println("socket_timeout_ok");
+};

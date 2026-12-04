@@ -174,10 +174,13 @@ private let env_strs_to_ptrs(strs: List[CString]): **UInt8 = {
     if count == 0 then {
         return null;
     };
-    let ptrs = unsafe { alloc_memory[*UInt8](UInt(count)) };
+    // 表要带 NULL 终止符：运行时的 PATH 提取按「走到 null」遍历（POSIX
+    // envp 惯例），缺终止符会在只落 PATH 的解析里越界读（2026-12-04 修）。
+    let ptrs = unsafe { alloc_memory[*UInt8](UInt(count + 1)) };
     for i in 0..<count then {
         unsafe { init_memory(ptrs + i, strs[i].borrow_ptr()) };
     };
+    unsafe { init_memory(ptrs + count, null) };
     return ptrs;
 };
 
@@ -212,9 +215,15 @@ given SpawnError: Error {
 // ============================================================================
 
 /// `Command.run` / `run_output` 的失败分类（程序名随身）：`set_timeout` 的
-/// 到期被杀（`Timeout`）与其余系统错误（`Other`）。超时不再裸字符串。
+/// 到期被杀（`Timeout`，**带死前读到的输出**——`run()` 不捕获输出恒空）与
+/// 其余失败（`Other`）。run/run_output 的失败面只有这一家（2026-12-04 规范
+/// 化：裸字符串/SpawnError 不再漏到返回面，超时不再把读到的数据扔掉）。
 public type sendable RunError {
-    Timeout(program: String),
+    Timeout(
+        program: String,
+        partial_stdout: FrozenList[UInt8],
+        partial_stderr: FrozenList[UInt8],
+    ),
     Other(program: String, message: String),
 };
 
@@ -222,13 +231,22 @@ public type sendable RunError {
 given RunError: Error {
     /// The failure text: `timeout: <p>` / `<p>: <system message>`.
     public message(self): String = when self in {
-        .Timeout(p) then "timeout: \(p)",
+        .Timeout(p, _, _) then "timeout: \(p)",
         .Other(p, m) then "\(p): \(m)",
     };
 
     /// No underlying cause: the run failure is terminal at this layer.
     public source(self): Option[Error] = Option[Error].None();
 };
+
+/// run()/run_output() 的非超时失败统一包成 `RunError.Other`（超时由调用点
+/// 自己分类成 `Timeout`）——返回面不再混裸字符串/SpawnError。
+private let run_error_wrap(program: String, e: Error): RunError =
+    RunError.Other(program, e.message());
+
+/// `run()` 限时形的空输出占位（run 不捕获 stdout/stderr）。
+private let run_empty_partial(): FrozenList[UInt8] =
+    List[UInt8].new().into_frozen_list();
 
 // ============================================================================
 // EnvAction (internal)
@@ -508,9 +526,10 @@ given Command {
     /// with take_stdin_pipe() when the child should read a stdin feed.
     public run(self): Result[ExitStatus] = {
         if self.storage.stdin_cfg is .Piped() then {
-            return Result[ExitStatus].Error(
+            return Result[ExitStatus].Error(RunError.Other(
+                self.storage.program,
                 "run() does not support Piped stdin; use spawn() and take_stdin_pipe()",
-            );
+            ));
         };
         let timeout = self.storage.timeout;
         return when self.spawn() in {
@@ -528,22 +547,32 @@ given Command {
                                 },
                                 .Ok(.None()) then {},
                                 .Error(e) then {
-                                    return Result[ExitStatus].Error(e);
+                                    return Result[ExitStatus].Error(
+                                        run_error_wrap(self.storage.program, e),
+                                    );
                                 },
                             };
                             if start.elapsed() >= t then {
                                 let _ = child.kill();
                                 return Result[ExitStatus].Error(
-                                    RunError.Timeout(self.storage.program),
+                                    RunError.Timeout(
+                                        self.storage.program,
+                                        run_empty_partial(),
+                                        run_empty_partial(),
+                                    ),
                                 );
                             };
                             proc_poll_sleep();
                         };
-                        Result[ExitStatus].Error(RunError.Timeout(self.storage.program))
+                        Result[ExitStatus].Error(RunError.Timeout(
+                            self.storage.program,
+                            run_empty_partial(),
+                            run_empty_partial(),
+                        ))
                     },
                 }
             },
-            .Error(e) then Result[ExitStatus].Error(e),
+            .Error(e) then Result[ExitStatus].Error(run_error_wrap(self.storage.program, e)),
         };
     };
 
@@ -571,21 +600,30 @@ given Command {
                             .Error(_) then t,
                         };
                         when child.wait_output_within(t, grace) in {
-                            .Ok(out) then Result[CommandOutput].Ok(out),
-                            .Error(e) then {
-                                if e.message() == "timeout" then {
+                            .Ok(pair) then {
+                                if pair.second then {
+                                    // 到限被杀：死前读到的输出随 Timeout 带走
+                                    // （2026-12-04；此前连数据一起扔、调用方只
+                                    // 剩 "timeout" 字符串可比对）。
                                     Result[CommandOutput].Error(
-                                        RunError.Timeout(self.storage.program),
+                                        RunError.Timeout(
+                                            self.storage.program,
+                                            pair.first.stdout,
+                                            pair.first.stderr,
+                                        ),
                                     )
                                 } else {
-                                    Result[CommandOutput].Error(e)
+                                    Result[CommandOutput].Ok(pair.first)
                                 }
                             },
+                            .Error(e) then Result[CommandOutput].Error(
+                                run_error_wrap(self.storage.program, e),
+                            ),
                         }
                     },
                 }
             },
-            .Error(e) then Result[CommandOutput].Error(e),
+            .Error(e) then Result[CommandOutput].Error(run_error_wrap(self.storage.program, e)),
         };
     };
 };

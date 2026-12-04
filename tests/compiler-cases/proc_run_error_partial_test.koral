@@ -1,0 +1,36 @@
+// EXPECT: run_error_partial_ok
+// RunError.Timeout 携带死前读到的输出（2026-12-04 规范化）：run_output 到限
+// 后 partial stdout 非空（此前数据被扔、只剩 "timeout" 字符串可比对）；
+// run/run_output 的失败面统一 RunError（Other 有构造点、无裸字符串漏出）。
+
+using "std" { ... };
+using "std/os" { ... };
+using "std/proc" { ... };
+
+let main(): Int = {
+    // 输出后长睡的子进程：Windows 用 ping（开播即打一行），POSIX 用 sh。
+    let slow = if is_windows_host() then {
+        Command.new("ping").arg("-n").arg("30").arg("127.0.0.1")
+    } else {
+        Command.new("sh").arg("-c").arg("echo hello; sleep 30")
+    };
+    slow.set_timeout(Option[Duration].Some(300ms));
+    when slow.run_output() in {
+        .Ok(_) then panic("timeout must fire for a 30s child"),
+        .Error(e) then {
+            assert(e.message().contains("timeout:"), "timeout message names the program");
+            if e is r: RunError then {
+                when r in {
+                    .Timeout(_, out, _err) then {
+                        assert(out.count() > 0, "partial stdout carried, got \(out.count()) bytes");
+                    },
+                    .Other(_, m) then panic("expected Timeout, got Other: \(m)"),
+                };
+            } else {
+                panic("run_output failure must be RunError");
+            };
+        },
+    };
+    println("run_error_partial_ok");
+    return 0;
+};

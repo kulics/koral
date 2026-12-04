@@ -38,8 +38,10 @@ public let is_process_alive(pid: UInt32): Bool;
 /// Locate `program` on PATH (or a direct path when it contains a separator),
 /// returning the resolved executable path in the canonical `/` form.
 /// **与 `Command.spawn` 同一套解析**：同一个解析器、同一条搜索序——裸名按
-/// 平台程序搜索序找（POSIX：PATH；Windows：应用目录、[当前目录]、系统
-/// 目录、Windows 目录、PATH，无扩展名补 `.exe`），含分隔符的名字是字面
+/// 平台程序搜索序找（POSIX：PATH；Windows：应用目录、系统目录、Windows
+/// 目录、PATH，无扩展名补 `.exe`；**两边都不搜当前目录**——2026-12-04
+/// 卫生，CWD 是 DLL/EXE 劫持面；要跑 CWD 里的写 `./name` 显式相对路径），
+/// 含分隔符的名字是字面
 /// 路径且必须真实可执行（相对路径锚定在调用方；spawn 设了工作目录就锚定
 /// 子进程的工作目录，与 exec 语义一致）。找不到就是 `None`，不会返回一个
 /// spawn 跑不起来的路径。
@@ -68,9 +70,11 @@ public type sendable SpawnError {
 };
 
 /// `Command.run` / `run_output` 的失败分类（程序名随身）：`set_timeout` 的
-/// 到期被杀（`Timeout`）与其余系统错误（`Other`）。超时不再裸字符串。
+/// 到期被杀（`Timeout`，**带死前读到的输出**——`run()` 不捕获输出恒空）与
+/// 其余失败（`Other`）。run/run_output 的失败面只有这一家（2026-12-04 规范
+/// 化：裸字符串/SpawnError 不再漏到返回面，超时不再把读到的数据扔掉）。
 public type sendable RunError {
-    Timeout(program: String),
+    Timeout(program: String, partial_stdout: FrozenList[UInt8], partial_stderr: FrozenList[UInt8]),
     Other(program: String, message: String),
 };
 

@@ -823,6 +823,19 @@ static void __koral_win_record_error(DWORD code) {
     if (code != 0) s_win32_last_error = code;
 }
 
+// 自定义错误文本槽（一次即清，同 Win32 码槽语义）：没有自然 Win32 码的
+// 拒绝面（.bat 参数元字符等）在这里记一条可读消息，last_error_text 优先取。
+static _Thread_local char s_custom_error_text[256];
+
+static void __koral_record_error_text(const char* msg) {
+    size_t i = 0;
+    for (; msg[i] && i + 1 < sizeof(s_custom_error_text); i++) {
+        s_custom_error_text[i] = msg[i];
+    }
+    s_custom_error_text[i] = '\0';
+    s_win32_last_error = 0;
+}
+
 // Koral strings are UTF-8; the ANSI Win32/CRT entry points interpret bytes in
 // the system codepage, so any non-ASCII path (CJK user profile, CJK project
 // name) silently resolves to the wrong file. Every path-bearing call below goes
@@ -1191,6 +1204,16 @@ const char* __koral_strerror(int errnum) {
 // repeat a stale Win32 story over a fresh errno.
 #ifdef _WIN32
 const uint8_t* __koral_last_error_text(void) {
+    if (s_custom_error_text[0] != '\0') {
+        static _Thread_local char custom_out[256];
+        size_t i = 0;
+        for (; s_custom_error_text[i] && i + 1 < sizeof(custom_out); i++) {
+            custom_out[i] = s_custom_error_text[i];
+        }
+        custom_out[i] = '\0';
+        s_custom_error_text[0] = '\0';
+        return (const uint8_t*)custom_out;
+    }
     if (s_win32_last_error != 0) {
         DWORD code = s_win32_last_error;
         s_win32_last_error = 0;
@@ -2524,14 +2547,18 @@ int32_t __koral_unsetenv(const uint8_t* name) {
     return ok ? 0 : -1;
 }
 
+// __koral_environ 的每线程快照（指针表 + blob）：count 从**同一张表**走——
+// 两次 GetEnvironmentStrings 快照在并发 set_env 下会尺寸漂移，按另一份快照
+// 的 count 遍历这张表就是越界读（2026-12-04 修）。
+static _Thread_local uint8_t** tls_envp = NULL;
+static _Thread_local char* tls_envp_blob = NULL;
+
 uint8_t** __koral_environ(void) {
     // Snapshot the UTF-16 block as WTF-8 `NAME=VALUE` strings in one
     // allocation (pointer table + blob). The snapshot is per-thread and the
     // next call replaces it: iteration is safe within one enumeration, the
     // same "until the next mutation" contract the live `_environ` hand-back
     // has on POSIX.
-    static _Thread_local uint8_t** tls_envp = NULL;
-    static _Thread_local char* tls_envp_blob = NULL;
     if (tls_envp) {
         free(tls_envp);
         free(tls_envp_blob);
@@ -2574,14 +2601,13 @@ uint8_t** __koral_environ(void) {
 }
 
 uint64_t __koral_environ_count(void) {
-    // Counted from a private snapshot: the caller's `__koral_environ()` table
-    // must stay valid across this call (env_all_raw iterates the first and
-    // sizes by the second), so this never touches the per-thread one.
-    wchar_t* block = GetEnvironmentStringsW();
-    if (!block) return 0;
+    // 数的是 __koral_environ() 交出的那张表（同一快照、按 NULL 终止符走）。
+    // 不再另取一份快照：并发 set_env 下两份快照尺寸不一致，调用方按这份
+    // count 遍历那张表会越界读（2026-12-04 修）。没交过表 = 0。
     uint64_t count = 0;
-    for (wchar_t* p = block; *p; p += wcslen(p) + 1) count++;
-    FreeEnvironmentStringsW(block);
+    if (tls_envp) {
+        while (tls_envp[count]) count++;
+    }
     return count;
 }
 
@@ -3468,14 +3494,13 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
         return result;
     }
 
-    // Bare name: the same rules CreateProcess resolves its first command-line
-    // token with -- an extensionless name gets `.exe` appended (a name with an
+    // Bare name: an extensionless name gets `.exe` appended (a name with an
     // extension is tried as spelled; PATHEXT does not participate), and the
-    // search order is the application directory, the current directory
-    // (unless NoDefaultCurrentDirectoryInExePath disables it), the system and
-    // Windows directories, then PATH. The current directory is NOT silently
-    // searched before PATH: the hardening variable governs it, and both the
-    // spawn and the lookup see the same answer.
+    // search order is the application directory, the system and Windows
+    // directories, then PATH. **The current directory is never searched**
+    // (2026-12-04 卫生：CWD 是 DLL/EXE 劫持面，CreateProcess 的默认搜索序
+    // 不照搬；要跑当前目录里的东西就写 `./name` 显式相对路径，走上面的
+    // 字面路径分支）。spawn 与 find_program 同一条搜索序。
     wchar_t base[MAX_PATH + 8];
     if (wcschr(wname, L'.')) {
         wcsncpy(base, wname, MAX_PATH + 7);
@@ -3501,24 +3526,7 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
         }
     }
 
-    // 2) the current directory, unless the hardening variable says no
-    {
-        wchar_t probe[2];
-        DWORD n = GetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", probe, 2);
-        int skip_cwd = (n > 0 && probe[0] != L'\0');
-        if (!skip_cwd) {
-            wchar_t cwdw[MAX_PATH * 4];
-            if (GetCurrentDirectoryW(MAX_PATH * 4, cwdw) != 0) {
-                char* hit = koral_win_try_candidate(cwdw, base);
-                if (hit) {
-                    free(wname);
-                    return hit;
-                }
-            }
-        }
-    }
-
-    // 3) the system directory, 4) the Windows directory
+    // 2) the system directory, 3) the Windows directory
     {
         wchar_t sysdir[MAX_PATH * 4];
         if (GetSystemDirectoryW(sysdir, MAX_PATH * 4) > 0) {
@@ -4024,6 +4032,48 @@ int32_t __koral_try_waitpid(uint32_t pid, int32_t* exit_code, int32_t* signal_nu
 
 #if defined(_WIN32) || defined(_WIN64)
 
+// CommandLineToArgvW 规则的单参引用：N 个反斜杠 + 引号 → 2N+1 反斜杠 + 引号
+// （结尾则 2N）。返回写入后的偏移。
+static int koral_quote_one(char* dst, int pos, int cap, const char* arg) {
+    if (pos < cap) dst[pos++] = '"';
+    int backslashes = 0;
+    for (const char* p = arg; *p && pos < cap; p++) {
+        if (*p == '\\') {
+            backslashes++;
+            continue;
+        }
+        if (*p == '"') {
+            for (int k = 0; k < 2 * backslashes + 1 && pos < cap; k++) {
+                dst[pos++] = '\\';
+            }
+            backslashes = 0;
+            dst[pos++] = '"';
+            continue;
+        }
+        for (int k = 0; k < backslashes && pos < cap; k++) {
+            dst[pos++] = '\\';
+        }
+        backslashes = 0;
+        dst[pos++] = *p;
+    }
+    for (int k = 0; k < 2 * backslashes && pos < cap; k++) {
+        dst[pos++] = '\\';
+    }
+    if (pos < cap) dst[pos++] = '"';
+    return pos;
+}
+
+// 全参逐个引用成一条命令行（每参都带引号），返回写入后的偏移。
+static int koral_build_cmdline(char* dst, int cap, char* const* argv, int argc) {
+    int pos = 0;
+    for (int i = 0; i < argc && pos < cap - 64; i++) {
+        if (i > 0) dst[pos++] = ' ';
+        pos = koral_quote_one(dst, pos, cap - 2, argv[i]);
+    }
+    dst[pos] = '\0';
+    return pos;
+}
+
 int32_t __koral_spawn(
     const uint8_t* program,
     const uint8_t** argv, int32_t argc,
@@ -4104,37 +4154,7 @@ int32_t __koral_spawn(
     // a quote becomes 2N+1 backslashes plus the quote, and before the closing
     // quote a run of N becomes 2N.
     char cmdline[32768];
-    int pos = 0;
-    for (int i = 0; i < argc && pos < 32700; i++) {
-        if (i > 0) cmdline[pos++] = ' ';
-        cmdline[pos++] = '"';
-        const char* arg = (const char*)argv[i];
-        int backslashes = 0;
-        for (const char* p = arg; *p && pos < 32700; p++) {
-            if (*p == '\\') {
-                backslashes++;
-                continue;
-            }
-            if (*p == '"') {
-                for (int k = 0; k < 2 * backslashes + 1 && pos < 32700; k++) {
-                    cmdline[pos++] = '\\';
-                }
-                backslashes = 0;
-                cmdline[pos++] = '"';
-                continue;
-            }
-            for (int k = 0; k < backslashes && pos < 32700; k++) {
-                cmdline[pos++] = '\\';
-            }
-            backslashes = 0;
-            cmdline[pos++] = *p;
-        }
-        for (int k = 0; k < 2 * backslashes && pos < 32700; k++) {
-            cmdline[pos++] = '\\';
-        }
-        cmdline[pos++] = '"';
-    }
-    cmdline[pos] = '\0';
+    int pos = koral_build_cmdline(cmdline, 32768, (char* const*)argv, argc);
 
     wchar_t* wcmdline = __koral_utf8_to_wide(cmdline);
     if (!wcmdline) goto fail;
@@ -4247,8 +4267,19 @@ int32_t __koral_spawn(
         (envc >= 0) ? (char* const*)envp : NULL,
         (cwd && cwd[0]) ? (const char*)cwd : NULL);
     wchar_t* wmodule = NULL;
+    // 解析后的 UTF-8 路径留一份（.bat/.cmd 的 /c 体首参用它——cmd 自己的
+    // CWD 搜索序不参与，同 #18 的搜索序契约）。
+    char resolved_utf8[8192];
+    resolved_utf8[0] = '\0';
     if (resolved) {
         wmodule = __koral_utf8_to_wide(resolved);
+        {
+            size_t ri = 0;
+            for (; resolved[ri] && ri + 1 < sizeof(resolved_utf8); ri++) {
+                resolved_utf8[ri] = resolved[ri];
+            }
+            resolved_utf8[ri] = '\0';
+        }
         free(resolved);
         if (wmodule) {
             for (wchar_t* p = wmodule; *p; p++) {
@@ -4265,8 +4296,70 @@ int32_t __koral_spawn(
         if (env_block) free(env_block);
         goto fail;
     }
+    // .bat/.cmd 只能经 cmd.exe 执行（CreateProcess 不跑批处理；无参的歪打
+    // 正着、带参必坏）。包裹形 `"<System32>\cmd.exe" /c ""<resolved>" <args>""`
+    // ——/c 的首尾引号对会被 cmd 剥掉、留下逐参引用的原命令行；首参用解析
+    // 后路径（防 CWD 影子）。契约（BatBadBut 同款）：批处理参数禁含 cmd
+    // 元字符 & | < > ^ % ! " 与控制字符——批文件会二次解析参数，完整转义
+    // 不存在；复杂参数请显式调 cmd.exe 自行拼装。
+    wchar_t* wapp = wmodule;
+    wchar_t wcmd_exe[MAX_PATH * 8];
+    {
+        size_t wlen = wcslen(wmodule);
+        int is_batch = wlen >= 4 &&
+            (_wcsicmp(wmodule + wlen - 4, L".bat") == 0 ||
+             _wcsicmp(wmodule + wlen - 4, L".cmd") == 0);
+        if (is_batch) {
+            for (int i = 1; i < argc; i++) {
+                for (const char* p = (const char*)argv[i]; *p; p++) {
+                    if (strchr("&|<>^%!\"\r\n", (unsigned char)*p) != NULL) {
+                        __koral_record_error_text(
+                            "spawn: batch file arguments with cmd metacharacters"
+                            " are not supported");
+                        free(wcmdline); free(wprogram); free(wmodule);
+                        free(wwork_dir);
+                        if (env_block) free(env_block);
+                        goto fail;
+                    }
+                }
+            }
+            wchar_t sysdir[MAX_PATH * 4];
+            if (GetSystemDirectoryW(sysdir, MAX_PATH * 4) == 0) {
+                sysdir[0] = L'\0';
+            }
+            _snwprintf(wcmd_exe, MAX_PATH * 8, L"%s\\cmd.exe", sysdir);
+            char body[32768];
+            int bpos = koral_quote_one(body, 0, 32700, resolved_utf8);
+            for (int i = 1; i < argc && bpos < 32700; i++) {
+                body[bpos++] = ' ';
+                bpos = koral_quote_one(body, bpos, 32700, (const char*)argv[i]);
+            }
+            body[bpos] = '\0';
+            wchar_t* wbody = __koral_utf8_to_wide(body);
+            if (!wbody) {
+                free(wcmdline); free(wprogram); free(wmodule);
+                free(wwork_dir);
+                if (env_block) free(env_block);
+                goto fail;
+            }
+            size_t need = wcslen(wcmd_exe) + wcslen(wbody) + 16;
+            wchar_t* wline = (wchar_t*)malloc(need * sizeof(wchar_t));
+            if (!wline) {
+                free(wbody);
+                free(wcmdline); free(wprogram); free(wmodule);
+                free(wwork_dir);
+                if (env_block) free(env_block);
+                goto fail;
+            }
+            _snwprintf(wline, need, L"\"%s\" /c \"%s\"", wcmd_exe, wbody);
+            free(wbody);
+            free(wcmdline);
+            wcmdline = wline;
+            wapp = wcmd_exe;
+        }
+    }
     BOOL ok = CreateProcessW(
-        wmodule, wcmdline, NULL, NULL, TRUE,
+        wapp, wcmdline, NULL, NULL, TRUE,
         env_block ? CREATE_UNICODE_ENVIRONMENT : 0,
         env_block, wwork_dir, &si, &pi
     );
@@ -8866,12 +8959,36 @@ int32_t __koral_socket_connect_timeout(int64_t fd, uint8_t* addr,
     return r;
 }
 
+// 读回 SO_RCVTIMEO / SO_SNDTIMEO 的等待预算（毫秒）；0/缺省 = -1（无限等）。
+// 非阻塞 + reactor 形态下内核超时自己不响（recv 即刻 EWOULDBLOCK、运行时
+// 挂起等待）——超时只能在 park 等待层兑现（2026-12-04 修「set timeout 不
+// 生效」）。
+static int64_t koral_sock_timeout_ms(int64_t fd, int optname) {
+#ifdef _WIN32
+    DWORD ms = 0;
+    int len = (int)sizeof(ms);
+    if (getsockopt((SOCKET)fd, SOL_SOCKET, optname, (char*)&ms, &len) != 0) {
+        return -1;
+    }
+    return ms == 0 ? -1 : (int64_t)ms;
+#else
+    struct timeval tv;
+    socklen_t len = sizeof(tv);
+    if (getsockopt((int)fd, SOL_SOCKET, optname, &tv, &len) != 0) {
+        return -1;
+    }
+    int64_t ms = (int64_t)tv.tv_sec * 1000 + (int64_t)(tv.tv_usec / 1000);
+    return ms == 0 ? -1 : ms;
+#endif
+}
+
 int64_t __koral_socket_send(int64_t fd, uint8_t* buf, uint64_t len,
                             int32_t flags) {
     __koral_SockEntry* e = __koral_sock_hold(fd);
     if (e == NULL) {
         return -1;
     }
+    int64_t write_budget_ms = koral_sock_timeout_ms(fd, SO_SNDTIMEO);
     int64_t n;
     for (;;) {
         n = __koral_raw_socket_send(fd, buf, len, flags);
@@ -8885,9 +9002,18 @@ int64_t __koral_socket_send(int64_t fd, uint8_t* buf, uint64_t len,
             break;
         }
         __koral_sock_reactor_ensure();
-        if (__koral_sock_park(e, 1 /* write */, -1) != KORAL_SOCK_READY) {
-            n = -1;
-            break;
+        {
+            int32_t pr = __koral_sock_park(e, 1 /* write */, write_budget_ms);
+            if (pr != KORAL_SOCK_READY) {
+                if (pr == KORAL_SOCK_TIMEOUT) {
+                    errno = KORAL_ETIMEDOUT;
+                    // 超时文案归到 IoError.TimedOut 家族（"operation timed
+                    // out"，同 accept 超时的契约文本）。
+                    __koral_record_error_text("operation timed out");
+                }
+                n = -1;
+                break;
+            }
         }
     }
     __koral_sock_drop(e);
@@ -8900,6 +9026,7 @@ int64_t __koral_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
     if (e == NULL) {
         return -1;
     }
+    int64_t write_budget_ms = koral_sock_timeout_ms(fd, SO_SNDTIMEO);
     int64_t n;
     for (;;) {
         n = __koral_raw_socket_sendto(fd, buf, len, flags, addr, addr_len);
@@ -8913,9 +9040,18 @@ int64_t __koral_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
             break;
         }
         __koral_sock_reactor_ensure();
-        if (__koral_sock_park(e, 1 /* write */, -1) != KORAL_SOCK_READY) {
-            n = -1;
-            break;
+        {
+            int32_t pr = __koral_sock_park(e, 1 /* write */, write_budget_ms);
+            if (pr != KORAL_SOCK_READY) {
+                if (pr == KORAL_SOCK_TIMEOUT) {
+                    errno = KORAL_ETIMEDOUT;
+                    // 超时文案归到 IoError.TimedOut 家族（"operation timed
+                    // out"，同 accept 超时的契约文本）。
+                    __koral_record_error_text("operation timed out");
+                }
+                n = -1;
+                break;
+            }
         }
     }
     __koral_sock_drop(e);
@@ -8928,6 +9064,7 @@ int64_t __koral_socket_recv(int64_t fd, uint8_t* buf, uint64_t len,
     if (e == NULL) {
         return -1;
     }
+    int64_t read_budget_ms = koral_sock_timeout_ms(fd, SO_RCVTIMEO);
     int64_t n;
     for (;;) {
         n = __koral_raw_socket_recv(fd, buf, len, flags);
@@ -8941,9 +9078,18 @@ int64_t __koral_socket_recv(int64_t fd, uint8_t* buf, uint64_t len,
             break;
         }
         __koral_sock_reactor_ensure();
-        if (__koral_sock_park(e, 0 /* read */, -1) != KORAL_SOCK_READY) {
-            n = -1;
-            break;
+        {
+            int32_t pr = __koral_sock_park(e, 0 /* read */, read_budget_ms);
+            if (pr != KORAL_SOCK_READY) {
+                if (pr == KORAL_SOCK_TIMEOUT) {
+                    errno = KORAL_ETIMEDOUT;
+                    // 超时文案归到 IoError.TimedOut 家族（"operation timed
+                    // out"，同 accept 超时的契约文本）。
+                    __koral_record_error_text("operation timed out");
+                }
+                n = -1;
+                break;
+            }
         }
     }
     __koral_sock_drop(e);
@@ -8957,6 +9103,7 @@ int64_t __koral_socket_recvfrom(int64_t fd, uint8_t* buf, uint64_t len,
     if (e == NULL) {
         return -1;
     }
+    int64_t read_budget_ms = koral_sock_timeout_ms(fd, SO_RCVTIMEO);
     int64_t n;
     for (;;) {
         n = __koral_raw_socket_recvfrom(fd, buf, len, flags, addr, addr_len);
@@ -8970,9 +9117,18 @@ int64_t __koral_socket_recvfrom(int64_t fd, uint8_t* buf, uint64_t len,
             break;
         }
         __koral_sock_reactor_ensure();
-        if (__koral_sock_park(e, 0 /* read */, -1) != KORAL_SOCK_READY) {
-            n = -1;
-            break;
+        {
+            int32_t pr = __koral_sock_park(e, 0 /* read */, read_budget_ms);
+            if (pr != KORAL_SOCK_READY) {
+                if (pr == KORAL_SOCK_TIMEOUT) {
+                    errno = KORAL_ETIMEDOUT;
+                    // 超时文案归到 IoError.TimedOut 家族（"operation timed
+                    // out"，同 accept 超时的契约文本）。
+                    __koral_record_error_text("operation timed out");
+                }
+                n = -1;
+                break;
+            }
         }
     }
     __koral_sock_drop(e);

@@ -177,7 +177,12 @@ given[R: Reader] BufReader[R] {
     /// 一字节（`read_byte`/`read_rune`/bulk 读均授予），**一步回即失效**。
     /// bulk 读、`seek`、缓冲压实、再次回退都会清掉信用。
     public unread_byte(self): Result[Void] = {
-        if not self.unread_byte_credit then {
+        if not self.unread_byte_credit or self.start <= 0 then {
+            // 信用也可能指向「缓冲外的字节」：截断符文探到 EOF 的那一填充会把
+            // start 归零（消费前缀脱手），可退的字节已不在本代缓冲里——退一步
+            // 会越过缓冲起点读到缓冲前的字节（2026-12-04 修）。
+            self.unread_byte_credit = false;
+            self.last_rune_len = 0;
             return Result[Void].Error(
                 IoError.Other("BufReader.unread_byte: no byte to unread"),
             );
@@ -249,8 +254,11 @@ given[R: Reader] BufReader[R] {
                 };
             },
             .Error(_) then {
-                // A partial rune was consumed: the byte credit still stands.
-                self.unread_byte_credit = true;
+                // A partial rune was consumed: the byte credit still stands
+                // **when the partial's bytes are still in this buffer**——
+                // 截断符文探到 EOF 时 fill 已把 start 归零，无可退字节，
+                // 发信用会让 unread_byte 退成负下标（2026-12-04 修）。
+                self.unread_byte_credit = self.start > 0;
                 self.last_rune_len = 0;
             },
         };

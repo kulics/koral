@@ -1,0 +1,36 @@
+// EXPECT: bat_spawn_ok
+// Windows .bat 带参启动（2026-12-04）：批处理经 `cmd.exe /c ""<path>" <args>""`
+// 逐参引用包裹——参数原样到达（此前带任何参数都启动失败）；批参数禁 cmd
+// 元字符（显式拒收，BatBadBut 同款诚实契约）。POSIX 无批处理，直通。
+
+using "std" { ... };
+using "std/os" { ... };
+using "std/proc" { ... };
+
+let main(): Int = {
+    if is_windows_host() then {
+        // `%~1` = 剥引号形（批处理的 %1 自带引号——包裹的逐参引用是原样
+        // 传递，剥不剥是批自己的事）。
+        write_text_file(
+            "koral_bat_probe.bat",
+            content = "@echo off\r\necho ARG=[%~1]\r\n",
+        ).unwrap();
+        // 显式 `./` 路径：裸名不搜当前目录（#18 的搜索序契约）。
+        let out = Command.new("./koral_bat_probe.bat").arg("hello").run_output().unwrap();
+        assert(
+            out.stdout_text_lossy().contains("ARG=[hello]"),
+            "bat arg arrives intact, got: \(out.stdout_text_lossy())",
+        );
+        let bad = Command.new("./koral_bat_probe.bat").arg("a&b").run_output();
+        when bad in {
+            .Ok(_) then panic("cmd metacharacter arg must be rejected"),
+            .Error(e) then assert(
+                e.message().contains("metacharacters"),
+                "rejection is explicit, got: \(e.message())",
+            ),
+        };
+        let _ = remove_file("koral_bat_probe.bat");
+    };
+    println("bat_spawn_ok");
+    return 0;
+};
