@@ -1,10 +1,22 @@
 #!/usr/bin/env bash
 # Run the full verification chain. Works on macOS, Linux and Windows (Git Bash).
 #
-# The chain is fixed-order and must not be reordered -- see
-# docs/implementation/bootstrap-productization.md.
-# Each step is a different kind of evidence; reordering weakens what the run
-# proves.
+# Order: cheap repo-hygiene gates FIRST (they fail in minutes), then the
+# evidence ladder in dependency order. Stale generated docs are the most
+# common late failure and cost a full re-run to discover -- the doc gate must
+# stay near the front.
+#
+# Invariants that must NOT move (each is a kind of evidence; see also
+# docs/implementation/bootstrap-productization.md):
+#   * Trust boundary: the harness is built by the frozen seed, never by the
+#     implementation under test, and before any suite verdict runs.
+#   * seed self-check before the main gate: the suite is judged against the
+#     frozen reference before it judges the implementation.
+#   * stage2 runs only on the self-hosted binary; the 4b/4c pins run on the
+#     fixed-point binary.
+#   * The differential oracle runs after both compilers passed their own
+#     suites (cleaner failure attribution than a combined diff).
+#   * Nothing that needs $BOOTSTRAP may run before step 2 builds it.
 #
 # Windows notes:
 #   * Run from Git Bash (or any bash with `cmp`, `grep`, `test`).
@@ -63,7 +75,7 @@ mkdir -p "$WORK"
 
 say() { printf '\n=== %s ===\n' "$*"; }
 
-# ── 0) build the frozen seed, then the test harness WITH the seed ─────────────
+# ── 0) build the frozen seed ─────────────────────────────────────────────────
 say "0. build frozen seed"
 swift build -c release --package-path compiler-reference
 
@@ -80,9 +92,56 @@ if [ ! -f "$SEED" ]; then
   fi
 fi
 
+# ── 0b) repo hygiene gates (cheap; run first) ─
+# Doc freshness, the formatter self-test and project layout are
+# repo-consistency questions about the tree, not verdicts on the
+# implementation -- they need no suite and no bootstrap. Built with the
+# SEED (fast) and run before every heavy stage so a stale docs/api page
+# or a stray .koral file fails the chain in the first minutes instead of
+# the last.
+# ── toolchain ─────────────────────────────────────────────────────────────────
+say "0b. repo hygiene: toolchain"
+"$SEED" build \
+  --package-config toolchain/koralfmt/koral.json \
+  --target-module koralfmt/test -o bin/koralfmt-test
+"bin/koralfmt-test/koralfmt__test$EXE"
+
+"$SEED" build \
+  --package-config toolchain/doc/koral.json \
+  --target-module koral_doc -o bin/toolchain-doc-gen
+"bin/toolchain-doc-gen/koral_doc$EXE" --self-test
+"bin/toolchain-doc-gen/koral_doc$EXE" --check
+
+# ── project layout (koral lint) ──────────────────────────────────────────────
+# Ownership of a `.koral` file is checked here, not in `koralc`: a file outside
+# the target's closure is not being compiled, so the compiler has no opinion on
+# it. Whether it was MEANT to be in the program is a question about the
+# repository (design `module-design.md` §7).
+say "0b. repo hygiene: project layout"
+"$SEED" build \
+  --package-config toolchain/koral/koral.json \
+  --target-module koral -o bin/koral-tool
+"$SEED" build \
+  --package-config toolchain/koral/koral.json \
+  --target-module koral/test -o bin/koral-tool-test
+"bin/koral-tool-test/koral__test$EXE"
+
+for pkg in \
+  compiler \
+  std \
+  toolchain/koral \
+  toolchain/koral-syntax \
+  toolchain/koralfmt \
+  toolchain/doc \
+  tests/compiler-runner
+do
+  "bin/koral-tool/koral$EXE" lint "$pkg"
+done
+echo "project layout OK"
+
 # Trust boundary: the harness is built by the frozen reference, never by the
 # implementation under test.
-say "0. build test harness (with the seed)"
+say "0c. build test harness (with the seed)"
 "$SEED" build \
   --package-config tests/compiler-runner/koral.json \
   --target-module compiler_runner \
@@ -579,45 +638,5 @@ grep -q "^banana$" "$WORK/sample_grepj.out"
 "bin/samples/grep_j$EXE" -j 2 -h 'koral' "$WORK/sample_in.txt" "$WORK/sample_in.txt" > "$WORK/sample_grepj2.out"
 grep -q "^hello koral$" "$WORK/sample_grepj2.out"
 echo "samples OK"
-
-# ── toolchain ─────────────────────────────────────────────────────────────────
-say "toolchain"
-"$BOOTSTRAP" build \
-  --package-config toolchain/koralfmt/koral.json \
-  --target-module koralfmt/test -o bin/koralfmt-test
-"bin/koralfmt-test/koralfmt__test$EXE"
-
-"$BOOTSTRAP" build \
-  --package-config toolchain/doc/koral.json \
-  --target-module koral_doc -o bin/toolchain-doc-gen
-"bin/toolchain-doc-gen/koral_doc$EXE" --self-test
-"bin/toolchain-doc-gen/koral_doc$EXE" --check
-
-# ── project layout (koral lint) ──────────────────────────────────────────────
-# Ownership of a `.koral` file is checked here, not in `koralc`: a file outside
-# the target's closure is not being compiled, so the compiler has no opinion on
-# it. Whether it was MEANT to be in the program is a question about the
-# repository (design `module-design.md` §7).
-say "project layout"
-"$BOOTSTRAP" build \
-  --package-config toolchain/koral/koral.json \
-  --target-module koral -o bin/koral-tool
-"$BOOTSTRAP" build \
-  --package-config toolchain/koral/koral.json \
-  --target-module koral/test -o bin/koral-tool-test
-"bin/koral-tool-test/koral__test$EXE"
-
-for pkg in \
-  compiler \
-  std \
-  toolchain/koral \
-  toolchain/koral-syntax \
-  toolchain/koralfmt \
-  toolchain/doc \
-  tests/compiler-runner
-do
-  "bin/koral-tool/koral$EXE" lint "$pkg"
-done
-echo "project layout OK"
 
 say "ALL GREEN"
