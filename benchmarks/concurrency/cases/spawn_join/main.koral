@@ -1,0 +1,32 @@
+using "std" { ... };
+using "std/async" { run_concurrent_task };
+using "std/sync" { AtomicInt, LatchGate };
+using "std/time" { MonoTime };
+
+// 10k virtual-thread spawns in one group, joined through a LatchGate: the
+// create + complete + reclaim cost of one virtual thread. Each body pays one
+// atomic add of its own index and unlatches -- checksum N*N proves every body
+// ran exactly once with its own index. Go row: goroutine + WaitGroup.
+// N stays 10k (not 100k) until the per-group stack cache lands (issue 10):
+// every live virtual thread holds a policy-sized stack reservation.
+let main(): Int = {
+    let n = 10_000;
+    let gate = LatchGate.new(n);
+    let sum = AtomicInt.new(0);
+    let start = MonoTime.now();
+    let mutable i = 0;
+    while i < n then {
+        let idx = i;
+        run_concurrent_task(
+            () => {
+                sum.fetch_add(idx * 2 + 1);
+                gate.unlatch();
+            },
+        );
+        i = i + 1;
+    };
+    gate.wait();
+    let elapsed = start.elapsed().as_nanoseconds();
+    println("RESULT \(sum.load()) \(elapsed)");
+    return 0;
+};

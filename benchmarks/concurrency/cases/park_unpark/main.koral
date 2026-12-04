@@ -1,0 +1,38 @@
+using "std" { ... };
+using "std/async" { run_parallel_task };
+using "std/sync" { make_channel };
+using "std/time" { MonoTime };
+
+// Two OS-thread groups (the main group + one Task.parallel thread) ping-pong
+// one token over a rendezvous channel pair: every round is two cross-group
+// park/unpark handoffs and a full happens-before chain. Checksum = sum of the
+// round tokens. Go row is the goroutine-channel baseline (Go has no group
+// affinity -- the comparison is park/unpark cost, not topology).
+let main(): Int = {
+    let rounds = 20_000;
+    let (tx_ping, rx_ping) = make_channel[Int](0);
+    let (tx_pong, rx_pong) = make_channel[Int](0);
+    let start = MonoTime.now();
+    let responder = run_parallel_task(
+        () => {
+            let mutable i = 0;
+            while i < rounds then {
+                let v = rx_ping.recv().unwrap();
+                tx_pong.send(v).unwrap();
+                i = i + 1;
+            };
+        },
+    );
+    let mutable sum = 0;
+    let mutable i = 0;
+    while i < rounds then {
+        tx_ping.send(i).unwrap();
+        let v = rx_pong.recv().unwrap();
+        sum = sum + v;
+        i = i + 1;
+    };
+    responder.wait().unwrap();
+    let elapsed = start.elapsed().as_nanoseconds();
+    println("RESULT \(sum) \(elapsed)");
+    return 0;
+};

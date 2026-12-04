@@ -1,0 +1,45 @@
+using "std" { ... };
+using "std/async" { TaskPool, available_parallelism };
+using "std/sync" { AtomicInt };
+using "std/time" { MonoTime };
+
+// K work items, each a fixed LCG burn, dispatched on a TaskPool of W station
+// threads: throughput vs worker count (rows 1, 2, 4, ..., cores). The burn is
+// sized so dispatch overhead does not dominate -- this is the scaling claim,
+// not the dispatch-cost claim (that is spawn_join). Go row: channel-fed
+// worker pool with the same burn. Checksum is order-independent (atomic sum
+// of per-item results, each a pure function of its index).
+let main(): Int = {
+    let a = args();
+    let workers = if a.count() > 1 then Int.parse(a[1]).expect("workers")
+    else available_parallelism();
+    let items = 20_000;
+    let steps = 2_000;
+
+    let pool = TaskPool.new(workers);
+    let sum = AtomicInt.new(0);
+    let start = MonoTime.now();
+    let mutable i = 0;
+    while i < items then {
+        let idx = i;
+        let _ = pool.run(
+            () => {
+                let mutable s = idx + 1;
+                let mutable acc = 0;
+                let mutable k = 0;
+                while k < steps then {
+                    s = (s * 1103515245 + 12345) % 2147483648;
+                    acc = acc + s % 97;
+                    k = k + 1;
+                };
+                sum.fetch_add(acc);
+            },
+        );
+        i = i + 1;
+    };
+    pool.close();
+    let _ = pool.wait();
+    let elapsed = start.elapsed().as_nanoseconds();
+    println("RESULT \(sum.load()) \(elapsed)");
+    return 0;
+};

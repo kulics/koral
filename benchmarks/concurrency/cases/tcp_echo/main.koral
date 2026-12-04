@@ -1,0 +1,87 @@
+using "std" { ... };
+using "std/async" { run_concurrent_task, run_parallel_task };
+using "std/io" { Reader, Writer };
+using "std/net" { Shutdown, TcpListener, TcpSocket, ToSocketAddr };
+using "std/sync" { LatchGate };
+using "std/time" { MonoTime };
+
+// C concurrent loopback echo connections, each round-tripping M fixed-size
+// messages: connection scale + per-message park/unpark through the net
+// reactor. Rows: 1k and 10k connections (argv[1]=conns, argv[2]=msgs).
+// Go row: goroutine per connection, identical ReadFull framing.
+let read_full(sock: TcpSocket, buf: []mutable UInt8): Void = {
+    let mutable got = 0;
+    while got < buf.count() then {
+        let n = sock.read(into = buf[got..<buf.count()]).expect("echo read");
+        assert(n > 0, "eof mid-message");
+        got = got + n;
+    };
+};
+
+let main(): Int = {
+    let a = args();
+    let conns = if a.count() > 1 then Int.parse(a[1]).expect("conns") else 1000;
+    let msgs = if a.count() > 2 then Int.parse(a[2]).expect("msgs") else 50;
+    let msg_size = 64;
+
+    let listener = TcpListener.bind("127.0.0.1:0").expect("echo bind");
+    let addr = listener.local_addr().expect("echo local_addr");
+
+    // one latch for both sides: every accepted handler and every client
+    // unlatches exactly once.
+    let done = LatchGate.new(conns * 2);
+
+    let start = MonoTime.now();
+
+    let acceptor = run_parallel_task(
+        () => {
+            let mutable i = 0;
+            while i < conns then {
+                let pair = listener.accept().expect("echo accept");
+                let sock = pair.first;
+                run_concurrent_task(
+                    () => {
+                        let mutable buf = make_bytes(msg_size);
+                        let mutable m = 0;
+                        while m < msgs then {
+                            read_full(sock, buf);
+                            sock.write(from = buf).expect("echo write");
+                            m = m + 1;
+                        };
+                        sock.shutdown(Shutdown.Both()).expect("echo srv shutdown");
+                        done.unlatch();
+                    },
+                );
+                i = i + 1;
+            };
+        },
+    );
+
+    let mutable c = 0;
+    while c < conns then {
+        run_concurrent_task(
+            () => {
+                let sock = TcpSocket.connect(addr.to_string()).expect(
+                    "echo connect",
+                );
+                let wbuf = make_bytes(msg_size);
+                let mutable rbuf = make_bytes(msg_size);
+                let mutable m = 0;
+                while m < msgs then {
+                    sock.write(from = wbuf).expect("echo cli write");
+                    read_full(sock, rbuf);
+                    m = m + 1;
+                };
+                sock.shutdown(Shutdown.Both()).expect("echo cli shutdown");
+                done.unlatch();
+            },
+        );
+        c = c + 1;
+    };
+
+    done.wait();
+    acceptor.wait().unwrap();
+    let elapsed = start.elapsed().as_nanoseconds();
+    println("RESULT \(conns * msgs * msg_size) \(elapsed)");
+    return 0;
+};

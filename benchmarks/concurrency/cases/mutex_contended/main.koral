@@ -1,0 +1,47 @@
+using "std" { ... };
+using "std/async" { Thread, run_parallel_task };
+using "std/sync" { Mutex };
+using "std/time" { MonoTime };
+
+// 8 threads x 200k lock/increment/unlock on one counter: contended mutex
+// hand-off throughput under a three-instruction critical section. Go row:
+// sync.Mutex, same shape. (ab/lock_counter runs the same workload at 8x1M as
+// a same-session compiler A/B instrument -- this row is the cross-language
+// regression line.)
+type unsafe sendable mutable CounterBox(mutable count: Int);
+
+let main(): Int = {
+    let threads_n = 8;
+    let per_thread = 200_000;
+    let mu = Mutex.new();
+    let box = CounterBox(0);
+    let start = MonoTime.now();
+    let mutable handles = List[Thread].new();
+    let mutable t = 0;
+    while t < threads_n then {
+        let m = mu;
+        let b = box;
+        handles.push(
+            run_parallel_task(
+                () => {
+                    let mutable i = 0;
+                    while i < per_thread then {
+                        m.lock();
+                        b.count = b.count + 1;
+                        m.unlock();
+                        i = i + 1;
+                    };
+                },
+            ),
+        );
+        t = t + 1;
+    };
+    let mutable k = 0;
+    while k < handles.count() then {
+        let _ = handles[k].wait();
+        k = k + 1;
+    };
+    let elapsed = start.elapsed().as_nanoseconds();
+    println("RESULT \(box.count) \(elapsed)");
+    return 0;
+};
