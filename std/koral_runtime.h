@@ -117,6 +117,12 @@ struct __koral_Lock {
 void __koral_lock_init(struct __koral_Lock* lock);
 void __koral_lock_acquire(struct __koral_Lock* lock);
 void __koral_lock_release(struct __koral_Lock* lock);
+// std/sync's SpinLock face (issue 8): the same lock behind a Koral-FFI
+// signature -- a `struct __koral_Lock*` prototype would conflict with the
+// generated `(*Int32) -> Void` decl in the case's translation unit.
+void __koral_spin_init(int32_t* lock);
+void __koral_spin_acquire(int32_t* lock);
+void __koral_spin_release(int32_t* lock);
 
 // ── Scalar slot atomics (concurrency-design.md §对象锁语义) ──────────────────
 //

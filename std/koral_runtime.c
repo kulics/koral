@@ -6075,14 +6075,40 @@ void __koral_lock_acquire(struct __koral_Lock* lock) {
                 memory_order_acquire, memory_order_relaxed)) {
             return;
         }
-        // Contended: the critical section is one machine-level access, so
-        // yielding out is cheaper than a futex round-trip here.
+        // Short spin first (issue 8): the critical section is a handful of
+        // instructions and cooperative scheduling never preempts the holder,
+        // so a few pause rounds almost always win. Only a long hold pays the
+        // yield round-trip (a park for group bodies).
+        for (int spin = 0; spin < 64; spin++) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+            __asm__ volatile("yield" ::: "memory");
+#else
+            __asm__ volatile("pause" ::: "memory");
+#endif
+            expected = 0;
+            if (atomic_compare_exchange_weak_explicit(&lock->held, &expected, 1,
+                    memory_order_acquire, memory_order_relaxed)) {
+                return;
+            }
+        }
         __koral_thread_yield();
     }
 }
 
 void __koral_lock_release(struct __koral_Lock* lock) {
     atomic_store_explicit(&lock->held, 0, memory_order_release);
+}
+
+// Koral-FFI face for std/sync's SpinLock (issue 8): same lock, int32*-shaped
+// prototype so it matches the generated foreign decl.
+void __koral_spin_init(int32_t* lock) {
+    __koral_lock_init((struct __koral_Lock*)lock);
+}
+void __koral_spin_acquire(int32_t* lock) {
+    __koral_lock_acquire((struct __koral_Lock*)lock);
+}
+void __koral_spin_release(int32_t* lock) {
+    __koral_lock_release((struct __koral_Lock*)lock);
 }
 
 // ============================================================================
@@ -6241,6 +6267,7 @@ typedef struct __koral_Waiter {
     // queue dead until a later pop reaps it; every touch (claim, vt read)
     // happens BEFORE the toucher's ref is dropped.
     uint32_t refs;
+    uint64_t enqueued_ms;  // enqueue time: the mutex's starvation clock
 } __koral_Waiter;
 
 typedef struct {
@@ -6263,12 +6290,14 @@ static __koral_Waiter* __koral_waiter_new(__koral_VtCtx* vt, int timed) {
     w->vt = vt;
     w->outcome = 0;
     w->refs = 1;  // owner; queue and timer heap add their own
+    w->enqueued_ms = __koral_now_ms();
     return w;
 }
 
-// Always under the scheduler lock.
+// Refcount is atomic: the owner, the object queue and the timer heap may
+// drop their refs under different locks (2026-12-05 lock split).
 static void __koral_waiter_unref(__koral_Waiter* w) {
-    if (--w->refs == 0) {
+    if (__atomic_fetch_sub(&w->refs, 1, __ATOMIC_ACQ_REL) == 1) {
         free(w);
     }
 }
@@ -7079,7 +7108,7 @@ typedef struct {
 } KoralWQueue;
 
 static void __koral_wq_push(KoralWQueue* q, __koral_Waiter* w) {
-    w->refs++;  // queue owns a ref until the node is popped
+    __atomic_fetch_add(&w->refs, 1, __ATOMIC_RELAXED);  // queue ref until pop
     w->next = NULL;
     if (q->tail != NULL) {
         q->tail->next = w;
@@ -7101,9 +7130,36 @@ static __koral_Waiter* __koral_wq_pop(KoralWQueue* q) {
     return w;
 }
 
+// Remove a specific node (a barging mutex waiter reclaims its own). Drops the
+// queue ref on success. Returns 0 when the node is already gone (popped by an
+// unlocker) -- the popper owns the queue ref then.
+static int __koral_wq_remove(KoralWQueue* q, __koral_Waiter* w) {
+    __koral_Waiter* prev = NULL;
+    __koral_Waiter* cur = q->head;
+    while (cur != NULL) {
+        if (cur == w) {
+            if (prev != NULL) {
+                prev->next = cur->next;
+            } else {
+                q->head = cur->next;
+            }
+            if (q->tail == cur) {
+                q->tail = prev;
+            }
+            cur->next = NULL;
+            __koral_waiter_unref(cur);
+            return 1;
+        }
+        prev = cur;
+        cur = cur->next;
+    }
+    return 0;
+}
+
 typedef struct {
-    uint32_t state;  // 0 = free, 1 = held, 2 = held + waiters
+    uint32_t state;  // bit0 = held; bits 3+ = queued-waiter count (atomics)
     KoralWQueue q;
+    struct __koral_Lock qlock;  // leaf micro-lock for the waiter queue
 } KoralMutexImpl;
 
 typedef struct {
@@ -7133,6 +7189,7 @@ void* __koral_mutex_create(void) {
     mi->state = 0;
     mi->q.head = NULL;
     mi->q.tail = NULL;
+    __koral_lock_init(&mi->qlock);
     return (void*)mi;
 }
 
@@ -7150,87 +7207,159 @@ static inline void __koral_cpu_relax(void) {
 #endif
 }
 
+// Go's sync.Mutex shape (2026-12-05, issue 8). One atomic state word: bit0 =
+// held, bits 3+ = queued-waiter count. The uncontended release is a pure CAS
+// -- the old form took the scheduler lock on EVERY unlock (4.2us per
+// lock/increment/unlock at 8 threads). Contended policy: barging is the norm
+// (a free lock is grabbable by anyone, newcomer included) and only a FIFO head
+// that has already waited KORAL_MUTEX_STARVE_MS is handed the lock directly,
+// so a stream of newcomers cannot starve the queue (Go's starvation mode).
+// The woken waiter learns its mode from the claim outcome: 1 = hand-off (you
+// own it now), 3 = released for competition (loop and re-CAS).
+enum {
+    KORAL_MUTEX_LOCKED = 1,
+    KORAL_MUTEX_WAITER_ONE = 8,
+    KORAL_MUTEX_STARVE_MS = 1,
+};
+
+static void __koral_mutex_lock_slow(KoralMutexImpl* mi);
+
 void __koral_mutex_lock(void* mutex) {
     KoralMutexImpl* mi = (KoralMutexImpl*)mutex;
+    // Fast path: free and unqueued -> take it outright.
     uint32_t expected = 0;
-    if (__atomic_compare_exchange_n(&mi->state, &expected, 1, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    if (__atomic_compare_exchange_n(&mi->state, &expected, KORAL_MUTEX_LOCKED,
+                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
     }
-    // Spin before parking (Go's sync.Mutex / parking_lot shape): a short
-    // critical section is almost always free again within the spin window,
-    // and every park is a context switch plus scheduler-lock traffic.
-    // Park only when the spin loses.
+    // Short spin before parking (Go's sync.Mutex / parking_lot shape): a
+    // short critical section is almost always free again within the spin
+    // window, and every park is a context switch plus scheduler traffic.
     for (int spin = 0; spin < 64; spin++) {
-        if (__atomic_load_n(&mi->state, __ATOMIC_RELAXED) == 0) {
-            expected = 0;
-            if (__atomic_compare_exchange_n(&mi->state, &expected, 1, 0,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        uint32_t st = __atomic_load_n(&mi->state, __ATOMIC_RELAXED);
+        if ((st & KORAL_MUTEX_LOCKED) == 0) {
+            if (__atomic_compare_exchange_n(&mi->state, &st,
+                                            st | KORAL_MUTEX_LOCKED, 0,
+                                            __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE)) {
                 return;
             }
         }
         __koral_cpu_relax();
     }
+    __koral_mutex_lock_slow(mi);
+}
+
+static void __koral_mutex_lock_slow(KoralMutexImpl* mi) {
     __koral_VtCtx* self = __koral_vt_ensure_bound();
     __koral_Waiter* w = __koral_waiter_new(self, 0);
-    __koral_sched_lock();
-    // Re-check under the lock: the unlocker may have gone to sleep already.
-    expected = 0;
-    if (__atomic_compare_exchange_n(&mi->state, &expected, 1, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    int queued = 0;
+    for (;;) {
+        uint32_t st = __atomic_load_n(&mi->state, __ATOMIC_RELAXED);
+        if ((st & KORAL_MUTEX_LOCKED) == 0) {
+            // Barge: the lock is free -- grab it, waiter count and all.
+            if (__atomic_compare_exchange_n(&mi->state, &st,
+                                            st | KORAL_MUTEX_LOCKED, 0,
+                                            __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE)) {
+                if (queued) {
+                    __koral_lock_acquire(&mi->qlock);
+                    int removed = __koral_wq_remove(&mi->q, w);
+                    __koral_lock_release(&mi->qlock);
+                    if (removed) {
+                        __atomic_fetch_sub(&mi->state, KORAL_MUTEX_WAITER_ONE,
+                                           __ATOMIC_RELEASE);
+                    }
+                }
+                __koral_waiter_unref(w);  // owner ref
+                return;
+            }
+            continue;
+        }
+        if (!queued) {
+            // Publish the waiter (push, then count -- the unlock's fast CAS
+            // fails once the count lands), then re-check before parking: the
+            // unlock may have freed the lock in between.
+            __koral_lock_acquire(&mi->qlock);
+            __koral_wq_push(&mi->q, w);
+            __koral_lock_release(&mi->qlock);
+            __atomic_fetch_add(&mi->state, KORAL_MUTEX_WAITER_ONE,
+                               __ATOMIC_RELEASE);
+            queued = 1;
+            continue;
+        }
+        __koral_waiter_wait_claimed(w);
+        uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
+        if (outcome == 1) {
+            // Hand-off: the unlocker left the lock held for us.
+            __koral_waiter_unref(w);  // owner ref (queue ref dropped at pop)
+            return;
+        }
+        // outcome 3: released for competition. Our node was already popped;
+        // drop the owner ref and start a fresh round.
         __koral_waiter_unref(w);
-        __koral_sched_unlock();
-        return;
+        w = __koral_waiter_new(self, 0);
+        queued = 0;
     }
-    __koral_wq_push(&mi->q, w);
-    __atomic_store_n(&mi->state, 2, __ATOMIC_RELEASE);
-    __koral_sched_unlock();
-    __koral_waiter_wait_claimed(w);
-    // Hand-off: resumed as the owner -- no re-CAS.
-    __koral_sched_lock();
-    __koral_waiter_unref(w);
-    __koral_sched_unlock();
 }
 
 int32_t __koral_mutex_try_lock(void* mutex) {
     KoralMutexImpl* mi = (KoralMutexImpl*)mutex;
     uint32_t expected = 0;
-    return __atomic_compare_exchange_n(&mi->state, &expected, 1, 0,
-                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    return __atomic_compare_exchange_n(&mi->state, &expected, KORAL_MUTEX_LOCKED,
+                                       0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
 static void __koral_mutex_release_inner(KoralMutexImpl* mi) {
     for (;;) {
+        __koral_lock_acquire(&mi->qlock);
         __koral_Waiter* w = __koral_wq_pop(&mi->q);
+        __koral_lock_release(&mi->qlock);
         if (w == NULL) {
-            __atomic_store_n(&mi->state, 0, __ATOMIC_RELEASE);
-            return;
+            // No node. A waiter count with no node is a pusher in flight --
+            // loop and re-pop. Otherwise the uncontended release (pure CAS).
+            uint32_t st = __atomic_load_n(&mi->state, __ATOMIC_RELAXED);
+            if ((st & ~((uint32_t)KORAL_MUTEX_LOCKED)) == 0) {
+                if (__atomic_compare_exchange_n(
+                        &mi->state, &st,
+                        st & ~(uint32_t)KORAL_MUTEX_LOCKED, 0,
+                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                    return;
+                }
+            }
+            continue;
         }
-        // Hand-off: the lock stays held; the woken waiter owns it on resume.
-        // Claim and read vt BEFORE dropping the queue ref (may free). Skip
-        // stale nodes (unreachable for mutex waiters today, kept uniform
-        // with condvar_signal: a hand-off must never be dropped).
+        // Popped: retire the count entry.
+        __atomic_fetch_sub(&mi->state, KORAL_MUTEX_WAITER_ONE, __ATOMIC_RELEASE);
+        uint64_t age = __koral_now_ms() - w->enqueued_ms;
+        int handoff = (age >= KORAL_MUTEX_STARVE_MS);
+        if (!handoff) {
+            // Normal: release so the woken waiter and newcomers all compete.
+            __atomic_fetch_and(&mi->state, ~(uint32_t)KORAL_MUTEX_LOCKED,
+                               __ATOMIC_RELEASE);
+        }
+        // else: keep held -- direct hand-off to the long-waiting head.
         __koral_VtCtx* vt = w->vt;
-        int32_t claimed = __koral_waiter_claim_locked(w, 1);
-        __koral_waiter_unref(w);
+        int32_t claimed = __koral_waiter_claim_locked(w, handoff ? 1u : 3u);
+        __koral_waiter_unref(w);  // queue ref (popped)
         if (claimed) {
-            __koral_vt_unpark_locked(vt);
-            return;
+            __koral_vt_unpark(vt);
         }
+        return;
     }
 }
 
 void __koral_mutex_unlock(void* mutex) {
     KoralMutexImpl* mi = (KoralMutexImpl*)mutex;
-    // No lock-free fast path: the enqueue (under the scheduler lock) and the
-    // "held + waiters" mark must be atomic w.r.t. the release, or a fast
-    // CAS(1->0) can slip between a waiter's push and its state=2 store and
-    // leave state=2 owned by nobody (freeze). Invariant: state == 0 implies
-    // an empty queue; every state change happens under the scheduler lock
-    // except the uncontended CAS(0->1) in lock().
-    __koral_sched_lock();
+    // Fast path: pure atomic when nobody is queued.
+    uint32_t st = __atomic_load_n(&mi->state, __ATOMIC_RELAXED);
+    if (st == KORAL_MUTEX_LOCKED) {
+        if (__atomic_compare_exchange_n(&mi->state, &st, 0, 0,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
     __koral_mutex_release_inner(mi);
-    __koral_sched_unlock();
 }
 
 // ============================================================================
@@ -7274,12 +7403,15 @@ static int32_t __koral_condvar_wait_inner(void* raw, void* mutex, int64_t budget
     __koral_Waiter* w = __koral_waiter_new(self, timed);
     __koral_sched_lock();
     __koral_wq_push(&cv->q, w);
-    __koral_mutex_release_inner((KoralMutexImpl*)mutex);
     if (timed) {
         __koral_timer_push_locked(w, __koral_now_ms() + (uint64_t)budget_ms);
         __koral_sched_wake_all();  // timer thread may be sleeping on an empty heap
     }
     __koral_sched_unlock();
+    // Release AFTER the enqueue, OUTSIDE the scheduler lock: the release
+    // unparks (takes that lock itself) and the wakeup-after-enqueue order is
+    // the condvar contract (spurious wakes are the caller's re-check).
+    __koral_mutex_release_inner((KoralMutexImpl*)mutex);
     __koral_waiter_wait_claimed(w);
     uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
     __koral_sched_lock();
