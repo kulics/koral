@@ -68,6 +68,14 @@ SEED="compiler-reference/.build/release/koralc$EXE"
 BOOTSTRAP="bin/compiler/koralc$EXE"
 RUNNER="bin/compiler-test-runner/compiler_runner$EXE"
 
+# Per-command hang-detector budget (compile and program runs each get this
+# much wall). Calibrated 2026-12-04 from measured case times at -j 8: p50 6.5s,
+# p99 21s, max 36.5s single-compiler -- and the differential runs BOTH
+# compilers per case, so a machine starvation window pushed even one-line
+# cases past the old 60s. 120s still catches a true hang: nothing healthy
+# compiles for two minutes.
+CASE_TIMEOUT=120
+
 # Work files live in the repo so every tool resolves them the same way.
 WORK="$ROOT/.verify-work"
 rm -rf "$WORK"
@@ -152,7 +160,7 @@ say "1. seed self-check"
 "$RUNNER" \
   --compiler swift \
   --swift-koralc "$SEED" \
-  --timeout 60 -j 8 \
+  --timeout $CASE_TIMEOUT -j 8 \
   --report-file "$WORK/1-seed.log"
 
 # ── 2-3) build bootstrap from the seed, then the main gate ────────────────────
@@ -166,7 +174,7 @@ say "3. main gate"
 "$RUNNER" \
   --compiler bootstrap \
   --bootstrap-koralc "$BOOTSTRAP" \
-  --timeout 60 -j 8 \
+  --timeout $CASE_TIMEOUT -j 8 \
   --report-file "$WORK/3-bootstrap.log"
 
 # ── 4) self-host two rounds + fixed point + dangling scan ─────────────────────
@@ -267,7 +275,7 @@ say "5. stage2 suite"
 "$RUNNER" \
   --compiler bootstrap \
   --bootstrap-koralc "$WORK/s2/koralc$EXE" \
-  --timeout 60 -j 8 \
+  --timeout $CASE_TIMEOUT -j 8 \
   --report-file "$WORK/5-stage2.log"
 
 # ── 6) the differential oracle ────────────────────────────────────────────────
@@ -280,7 +288,7 @@ say "6. differential oracle"
   --compiler differential \
   --swift-koralc "$SEED" \
   --bootstrap-koralc "$BOOTSTRAP" \
-  --timeout 60 -j 8 \
+  --timeout $CASE_TIMEOUT -j 8 \
   --report-file "$WORK/6-differential.log"
 
 # ── runtime stress ────────────────────────────────────────────────────────────
