@@ -5706,6 +5706,10 @@ static void __koral_vt_trampoline(void) {
     __koral_abort_quiet();
 }
 
+// Stack cache (issue 10) lives with the group machinery further down.
+static int __koral_stack_cache_put(__koral_VtCtx* ctx);
+static uint8_t* __koral_stack_cache_take(uint64_t total);
+
 int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
                               void (*fn)(void*), void* arg) {
     memset(ctx, 0, sizeof(*ctx));
@@ -5731,11 +5735,16 @@ int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
     uint64_t page = (si.dwPageSize > 0) ? si.dwPageSize : 4096;
     uint64_t usable = (resolved + page - 1) & ~(page - 1);
     uint64_t total = usable + page;
-    uint8_t* base = (uint8_t*)VirtualAlloc(NULL, (SIZE_T)total, MEM_RESERVE,
-                                           PAGE_READWRITE);
+    uint8_t* base = __koral_stack_cache_take(total);  // issue 10
     if (base == NULL) {
-        return 1;
+        base = (uint8_t*)VirtualAlloc(NULL, (SIZE_T)total, MEM_RESERVE,
+                                      PAGE_READWRITE);
+        if (base == NULL) {
+            return 1;
+        }
     }
+    // Fresh or cached reservation alike: the commit + guard recipe runs on
+    // it (a cached one was fully decommitted at cache-in).
     if (VirtualAlloc(base + total - 4 * page, (SIZE_T)(4 * page), MEM_COMMIT,
                      PAGE_READWRITE) == NULL) {
         VirtualFree(base, 0, MEM_RELEASE);
@@ -5767,14 +5776,19 @@ int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
     uint64_t page = (page_l > 0) ? (uint64_t)page_l : 4096;
     uint64_t usable = (resolved + page - 1) & ~(page - 1);
     uint64_t total = usable + page;  // one guard page at the low end
-    void* base = mmap(NULL, (size_t)total, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) {
-        return 1;
-    }
-    if (mprotect(base, (size_t)page, PROT_NONE) != 0) {
-        munmap(base, (size_t)total);
-        return 1;
+    void* base = __koral_stack_cache_take(total);  // issue 10
+    if (base == NULL) {
+        base = mmap(NULL, (size_t)total, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) {
+            return 1;
+        }
+        // Guard page at the low end (a cached mapping already has it: only
+        // the stack pages were returned via MADV_DONTNEED).
+        if (mprotect(base, (size_t)page, PROT_NONE) != 0) {
+            munmap(base, (size_t)total);
+            return 1;
+        }
     }
     ctx->map_base = base;
     ctx->map_size = total;
@@ -5855,15 +5869,18 @@ void __koral_vt_ctx_destroy(__koral_VtCtx* ctx) {
         ctx->sanitizer_fiber = NULL;
     }
 #endif
+    if (!__koral_stack_cache_put(ctx)) {
+        // Not cached (no home group / cache full): give the mapping back.
 #if defined(_WIN32) || defined(_WIN64)
-    if (ctx->map_base != NULL) {
-        VirtualFree(ctx->map_base, 0, MEM_RELEASE);
-    }
+        if (ctx->map_base != NULL) {
+            VirtualFree(ctx->map_base, 0, MEM_RELEASE);
+        }
 #else
-    if (ctx->map_base != NULL) {
-        munmap(ctx->map_base, (size_t)ctx->map_size);
-    }
+        if (ctx->map_base != NULL) {
+            munmap(ctx->map_base, (size_t)ctx->map_size);
+        }
 #endif
+    }
     memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -5899,6 +5916,12 @@ static void __koral_wp_signal(KoralWaitPair* p);
 // Group run-queue lock + kick (one pair per group).
 static void __koral_group_lock(__koral_Group* g);
 static void __koral_group_unlock(__koral_Group* g);
+// Stack cache (issue 10): put returns 1 when the mapping was cached (the
+// caller must not release it); take hands back a mapping of exactly the
+// requested total size, or NULL.
+static int __koral_stack_cache_put(__koral_VtCtx* ctx);
+static uint8_t* __koral_stack_cache_take(uint64_t total);
+static void __koral_stack_cache_flush(__koral_Group* g);
 
 enum { KORAL_VT_WORKER = 0, KORAL_VT_POOLED = 1, KORAL_VT_BOUND = 2 };
 
@@ -5915,6 +5938,14 @@ typedef struct __koral_Group {
     __koral_VtCtx* ioq_tail;
     uint32_t ioq_count;
     uint32_t io_run_streak;  // consecutive priority dispatches (the budget)
+    // ---- stack cache (issue 10, 2026-12-05) ------------------------------
+    // Freed policy stacks come back here (bucket = exact mapping size) with
+    // their old pages already returned (MADV_DONTNEED / MEM_DECOMMIT), so
+    // create/destroy churn -- TaskPool work items especially -- stops paying
+    // a fresh reservation per body. Flushed at group teardown.
+    void* stack_cache_base[4];
+    uint64_t stack_cache_size[4];
+    int stack_cache_n;
     int32_t live;        // bodies: running + parked
     KoralWaitPair sync;  // THIS group's queue lock + kick condition (issue 5)
     // ---- observability (2026-12-05, issue 15): dump + stall watchdog ----
@@ -6264,6 +6295,72 @@ static KoralWaitPair g_reg_sync = KORAL_WP_STATIC_INIT;
 
 static void __koral_group_lock(__koral_Group* g) { __koral_wp_lock(&g->sync); }
 static void __koral_group_unlock(__koral_Group* g) { __koral_wp_unlock(&g->sync); }
+
+// --- stack cache (issue 10) ---------------------------------------------------
+// One cache per group, bucketed by exact mapping size. The old pages are
+// returned BEFORE the mapping parks in the cache (madvise DONTNEED on POSIX,
+// MEM_DECOMMIT on Windows), so an idle cached stack costs VA only.
+
+static int __koral_stack_cache_put(__koral_VtCtx* ctx) {
+    __koral_Group* g = (__koral_Group*)ctx->home;
+    if (g == NULL || ctx->map_base == NULL) {
+        return 0;
+    }
+    __koral_group_lock(g);
+    if (g->stack_cache_n >= (int)(sizeof(g->stack_cache_base) /
+                                  sizeof(g->stack_cache_base[0]))) {
+        __koral_group_unlock(g);
+        return 0;  // caller releases the mapping
+    }
+    g->stack_cache_base[g->stack_cache_n] = ctx->map_base;
+    g->stack_cache_size[g->stack_cache_n] = ctx->map_size;
+    g->stack_cache_n++;
+    __koral_group_unlock(g);
+#if defined(_WIN32) || defined(_WIN64)
+    // Decommit every page (the reservation survives): the create path's
+    // commit+guard recipe runs again on reuse.
+    (void)VirtualFree(ctx->map_base, (SIZE_T)ctx->map_size, MEM_DECOMMIT);
+#else
+    (void)madvise(ctx->map_base, (size_t)ctx->map_size, MADV_DONTNEED);
+#endif
+    ctx->map_base = NULL;
+    ctx->map_size = 0;
+    return 1;
+}
+
+static uint8_t* __koral_stack_cache_take(uint64_t total) {
+    __koral_Group* g = g_group;
+    if (g == NULL) {
+        return NULL;
+    }
+    __koral_group_lock(g);
+    for (int i = 0; i < g->stack_cache_n; i++) {
+        if (g->stack_cache_size[i] == total) {
+            uint8_t* base = (uint8_t*)g->stack_cache_base[i];
+            g->stack_cache_n--;
+            g->stack_cache_base[i] = g->stack_cache_base[g->stack_cache_n];
+            g->stack_cache_size[i] = g->stack_cache_size[g->stack_cache_n];
+            __koral_group_unlock(g);
+            return base;
+        }
+    }
+    __koral_group_unlock(g);
+    return NULL;
+}
+
+static void __koral_stack_cache_flush(__koral_Group* g) {
+    __koral_group_lock(g);
+    int n = g->stack_cache_n;
+    g->stack_cache_n = 0;
+    __koral_group_unlock(g);
+    for (int i = 0; i < n; i++) {
+#if defined(_WIN32) || defined(_WIN64)
+        (void)VirtualFree(g->stack_cache_base[i], 0, MEM_RELEASE);
+#else
+        (void)munmap(g->stack_cache_base[i], (size_t)g->stack_cache_size[i]);
+#endif
+    }
+}
 
 // --- thread groups (2026-12-03 model: bodies never migrate) --------------------
 // One OS thread = one group = its own runqueue + a cooperative loop. A body
@@ -6815,6 +6912,7 @@ static void __koral_group_register(__koral_Group* g) {
 }
 
 static void __koral_group_unregister(__koral_Group* g) {
+    __koral_stack_cache_flush(g);  // the group is dying: cached stacks go too
     __koral_wp_lock(&g_reg_sync);
     __koral_Group** slot = &g_group_registry;
     while (*slot != NULL) {
