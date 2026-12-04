@@ -88,8 +88,8 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// 持锁执行一段用户代码（体平移后解锁必达，无漏解风险）。
     private with_locked_void(self, body: () -> Void): Void = {
         self.lock();
+        defer self.unlock();
         body();
-        self.unlock();
     };
 
     /// Return the number of entries in the dict.
@@ -97,8 +97,14 @@ given[K: Hash, V: Any] Dict[K, V] {
 
     // The shared probe from std/hash_lookup.koral (the one probing algorithm
     // this container shares with Set/FrozenDict/FrozenSet).
-    private find_slot(self, key: K): Option[Int] =
-        find_hash_slot(self.buckets, self.capacity, key);
+    private find_slot(self, key: K): Option[Int] = {
+        // hash/eq 是用户代码（trait 实现）：探测期间持锁——回调里再改会
+        // 撞上修改入口的查锁 panic（深度计数嵌套合法；2026-12-04 补）。
+        self.lock();
+        defer self.unlock();
+        let result = find_hash_slot(self.buckets, self.capacity, key);
+        return result;
+    };
 
     private rehash(self): Void = self.rehash_for(self.size);
 
@@ -296,16 +302,16 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// `counts.update_or_insert(k, 1, (v) => v + 1)`). Read the new value
     /// back with `get` when it is needed.
     public update_or_insert(self, key: K, default: V, f: (V) -> V): Void = {
-        self.with_locked_void((): Void => {
-                when self.get(key) in {
-                    .Some(v) then {
-                        self.insert_entry(key, f(v));
-                    },
-                    .None() then {
-                        self.insert_entry(key, default);
-                    },
-                };
-        });
+        self.lock();
+        defer self.unlock();
+        when self.get(key) in {
+            .Some(v) then {
+                self.insert_entry(key, f(v));
+            },
+            .None() then {
+                self.insert_entry(key, default);
+            },
+        };
     };
 
     /// Return whether `key` has a stored value.
@@ -347,6 +353,9 @@ given[K: Hash, V: Any] Dict[K, V] {
         if self.lock_depth != 0 then {
             panic_modified_during("clear");
         };
+        // 弃值段是用户代码（drop）：持锁执行（回调里再改会被查锁拦下）。
+        self.lock();
+        defer self.unlock();
         for i in 0..<self.capacity then {
             let bucket_ptr = self.buckets + i;
             if bucket_ptr.tag == UInt(1) then {
@@ -360,19 +369,19 @@ given[K: Hash, V: Any] Dict[K, V] {
 
     /// Keep only the entries whose key and value satisfy `predicate`; O(n) time.
     public retain(self, predicate: (K, V) -> Bool): Void = unsafe {
-        self.with_locked_void((): Void => {
-                for i in 0..<self.capacity then {
-                    let bucket_ptr = self.buckets + i;
-                    if bucket_ptr.tag == UInt(1) then {
-                        if not predicate(bucket_ptr.key, bucket_ptr.value) then {
-                            deinit_memory(bucket_ptr);
-                            bucket_set_tag(bucket_ptr, UInt(2));
-                            self.size = self.size - 1;
-                            self.deleted = self.deleted + 1;
-                        };
-                    };
+        self.lock();
+        defer self.unlock();
+        for i in 0..<self.capacity then {
+            let bucket_ptr = self.buckets + i;
+            if bucket_ptr.tag == UInt(1) then {
+                if not predicate(bucket_ptr.key, bucket_ptr.value) then {
+                    deinit_memory(bucket_ptr);
+                    bucket_set_tag(bucket_ptr, UInt(2));
+                    self.size = self.size - 1;
+                    self.deleted = self.deleted + 1;
                 };
-        });
+            };
+        };
     };
 
     // Builtin subscript helpers for d[key] syntax
@@ -410,6 +419,9 @@ given[K: Hash, V: Any] Dict[K, V] {
         if bucket_ptr.tag != UInt(1) then {
             panic_dict_key_not_found("subscript set", self.count());
         };
+        // 覆盖写的弃旧段是用户代码（drop）：持锁执行（2026-12-04 补）。
+        self.lock();
+        defer self.unlock();
         deinit_memory(bucket_ptr);
         init_memory(bucket_ptr, HashBucket[K, V](UInt(1), key, value));
     };
@@ -799,6 +811,9 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// `to_frozen_dict` copies a compacted snapshot out, `into_frozen_*` hands
     /// the storage over; the entries die when the frozen snapshot dies.
     public into_frozen_dict(self): FrozenDict[K, V] = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("into_frozen_dict");
+        };
         let buckets = self.buckets;
         let len = self.size;
         let capacity = self.capacity;

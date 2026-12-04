@@ -59,8 +59,8 @@ given[T: Any] Deque[T] {
     /// 持锁执行一段用户代码（体平移后解锁必达，无漏解风险）。
     private with_locked_void(self, body: () -> Void): Void = {
         self.lock();
+        defer self.unlock();
         body();
-        self.unlock();
     };
 
     /// The number of elements in the deque.
@@ -205,11 +205,22 @@ given[T: Any] Deque[T] {
     };
 
     private __index_set(self, key: Int, value: T): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("__index_set");
+        };
         if key < 0 or key >= self.len then {
             panic_deque_index(key, self.len);
         };
         let physical = self.physical_index(key);
-        unsafe { self.source[physical] = value; };
+        // 覆盖写的弃旧段是用户代码（drop）：持锁执行；裸赋值会把旧值的
+        // 释放漏掉（2026-12-04 补查锁 + 弃旧）。
+        self.lock();
+        defer self.unlock();
+        unsafe {
+            let slot = self.source + physical;
+            deinit_memory(slot);
+            init_memory(slot, value);
+        };
     };
 
     /// 内置下标 `dq[i]` 的内部操作：返回元素槽位指针。见 `List.__index_slot`。
@@ -226,6 +237,9 @@ given[T: Any] Deque[T] {
         if self.lock_depth != 0 then {
             panic_modified_during("clear");
         };
+        // 弃值段是用户代码（drop）：持锁执行（回调里再改会被查锁拦下）。
+        self.lock();
+        defer self.unlock();
         for i in 0..<self.len then {
             let index = self.physical_index(i);
             deinit_memory(self.source + index);
@@ -257,29 +271,29 @@ given[T: Any] Deque[T] {
 
     /// Retains only elements satisfying the predicate, preserving order. O(n).
     public retain(self, predicate: (T) -> Bool): Void = unsafe {
-        self.with_locked_void((): Void => {
-                if self.len == 0 then {
-                    return;
+        self.lock();
+        defer self.unlock();
+        if self.len == 0 then {
+            return;
+        };
+        let mutable write = 0;
+        let mutable read = 0;
+        while read < self.len then {
+            let rp = self.physical_index(read);
+            let v = self.source[rp];
+            if predicate(v) then {
+                let wp = self.physical_index(write);
+                if write != read then {
+                    let moved = take_memory(self.source + rp);
+                    init_memory(self.source + wp, moved);
                 };
-                let mutable write = 0;
-                let mutable read = 0;
-                while read < self.len then {
-                    let rp = self.physical_index(read);
-                    let v = self.source[rp];
-                    if predicate(v) then {
-                        let wp = self.physical_index(write);
-                        if write != read then {
-                            let moved = take_memory(self.source + rp);
-                            init_memory(self.source + wp, moved);
-                        };
-                        write += 1;
-                    } else {
-                        deinit_memory(self.source + rp);
-                    };
-                    read += 1;
-                };
-                self.len = write;
-        });
+                write += 1;
+            } else {
+                deinit_memory(self.source + rp);
+            };
+            read += 1;
+        };
+        self.len = write;
     };
 };
 

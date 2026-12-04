@@ -82,8 +82,8 @@ given[T: Hash] Set[T] {
     /// 持锁执行一段用户代码（体平移后解锁必达，无漏解风险）。
     private with_locked_void(self, body: () -> Void): Void = {
         self.lock();
+        defer self.unlock();
         body();
-        self.unlock();
     };
 
     /// Return the number of elements in the set.
@@ -91,8 +91,14 @@ given[T: Hash] Set[T] {
 
     // The shared probe from std/hash_lookup.koral (the one probing algorithm
     // this container shares with Dict/FrozenDict/FrozenSet).
-    private find_slot(self, value: T): Option[Int] =
-        find_hash_slot(self.buckets, self.capacity, value);
+    private find_slot(self, value: T): Option[Int] = {
+        // hash/eq 是用户代码（trait 实现）：探测期间持锁——回调里再改会
+        // 撞上修改入口的查锁 panic（深度计数嵌套合法；2026-12-04 补）。
+        self.lock();
+        defer self.unlock();
+        let result = find_hash_slot(self.buckets, self.capacity, value);
+        return result;
+    };
 
     private rehash(self): Void = self.rehash_for(self.size);
 
@@ -246,6 +252,9 @@ given[T: Hash] Set[T] {
         if self.lock_depth != 0 then {
             panic_modified_during("clear");
         };
+        // 弃值段是用户代码（drop）：持锁执行（回调里再改会被查锁拦下）。
+        self.lock();
+        defer self.unlock();
         for i in 0..<self.capacity then {
             let bucket_ptr = self.buckets + i;
             if bucket_ptr.tag == UInt(1) then {
@@ -259,19 +268,19 @@ given[T: Hash] Set[T] {
 
     /// Keep only the elements that satisfy `predicate`; O(n) time.
     public retain(self, predicate: (T) -> Bool): Void = unsafe {
-        self.with_locked_void((): Void => {
-                for i in 0..<self.capacity then {
-                    let bucket_ptr = self.buckets + i;
-                    if bucket_ptr.tag == UInt(1) then {
-                        if not predicate(bucket_ptr.key) then {
-                            deinit_memory(bucket_ptr);
-                            bucket_set_tag(bucket_ptr, UInt(2));
-                            self.size = self.size - 1;
-                            self.deleted = self.deleted + 1;
-                        };
-                    };
+        self.lock();
+        defer self.unlock();
+        for i in 0..<self.capacity then {
+            let bucket_ptr = self.buckets + i;
+            if bucket_ptr.tag == UInt(1) then {
+                if not predicate(bucket_ptr.key) then {
+                    deinit_memory(bucket_ptr);
+                    bucket_set_tag(bucket_ptr, UInt(2));
+                    self.size = self.size - 1;
+                    self.deleted = self.deleted + 1;
                 };
-        });
+            };
+        };
     };
 
     // Using while is pattern matching for iterator loops
@@ -538,6 +547,9 @@ given[T: Hash] Set[T] {
     /// `to_frozen_set` copies a compacted snapshot out, `into_frozen_*` hands
     /// the storage over; the elements die when the frozen snapshot dies.
     public into_frozen_set(self): FrozenSet[T] = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("into_frozen_set");
+        };
         let buckets = self.buckets;
         let len = self.size;
         let capacity = self.capacity;

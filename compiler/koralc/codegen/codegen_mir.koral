@@ -3901,19 +3901,15 @@ given MIRFunctionCodeEmitter {
                         "\(self.codegen.rc_retain_fn(result_type))(\(expression).ptr);\n",
                     );
                 } else {
+                    // 值类型绑定必须持 `_copy` 主权（内层 RC +1）：此前是裸结构
+                    // 拷贝 + 盒子净零对（retain/release 同址）——所有权悬空，
+                    // 下游移动链的最终弃值与消费型 by-value self 都变成无主
+                    // 释放，下转型循环必坏堆（2026-12-04 修）。
                     let concrete_c_type = self.codegen.c_type_name(result_type);
-                    self.codegen.add_indent();
-                    self.codegen.buffer.push_string(
-                        "\(expression) = *(\(concrete_c_type)*)\(emission.expression).ptr;\n",
-                    );
-                    self.codegen.add_indent();
-                    self.codegen.buffer.push_string(
-                        "\(self.codegen.rc_retain_fn(result_type))((\(emission.expression)).ptr);\n",
-                    );
-                    self.codegen.add_indent();
-                    self.codegen.append_release_handle_statement(
-                        self.type_of_value(value),
-                        emission.expression,
+                    self.codegen.append_copy_assignment(
+                        result_type,
+                        "*(\(concrete_c_type)*)\(emission.expression).ptr",
+                        expression,
                     );
                 };
                 self.emit_cleanup(emission.cleanup);

@@ -1,0 +1,65 @@
+// EXPECT: downcast_rc_loop_ok
+// 下转型绑定的 RC 病灶钉（2026-12-04 修「循环里破坏堆」）：绑定曾发裸结构
+// 拷贝 + 盒子净零对——所有权悬空，移动链的最终弃值/消费型 by-value self 变
+// 无主释放，插值堆串载荷下循环必坏堆（双编译器同病同修：koralc
+// codegen_mir.TraitObjectDowncast / 种子 CodeGenMIR 同点，绑定改持 _copy
+// 主权）。此形单跑即现（修复前 40/40 必崩）。
+
+using "std" { ... };
+using "std/io" { IoError };
+
+let make_err(i: Int): Error = {
+    // 载荷必须是插值新串（堆块）：字面量静态串让释放错误无感。
+    if i % 2 == 0 then {
+        return IoError.Other("io boom \(i) at \(i * 3)");
+    };
+    return "string error \(i) tail \(i + 7)";
+};
+
+let main(): Void = {
+    let mutable hit_io = 0;
+    let mutable hit_other = 0;
+    let mutable round = 0;
+    while round < 2000 then {
+        let e = make_err(round);
+        if e is io: IoError then {
+            let m = io.message();
+            let _ = m;
+            hit_io += 1;
+        } else {
+            hit_other += 1;
+        };
+        round += 1;
+    };
+    assert(hit_io == 1000, "half downcast to IoError");
+    assert(hit_other == 1000, "half stayed Error");
+
+    // Result 错误臂的下转型 + 值拷链（let _ = x 的弃值也在链上）。
+    let mutable n = 0;
+    let mutable r = 0;
+    while r < 1000 then {
+        let outcome: Result[Int] = Result[Int].Error(make_err(r + 10000));
+        when outcome in {
+            .Ok(_) then panic("must error"),
+            .Error(e) then {
+                if e is io: IoError then {
+                    let alive = io;
+                    let _ = alive;
+                    n += 1;
+                };
+            },
+        };
+        r += 1;
+    };
+    assert(n == 500, "half of result errors downcast");
+
+    // 堆搅动：腐化在此现形（修复前 139/127 两张死法）。
+    let mutable k = 0;
+    while k < 1000 then {
+        let junk = List[UInt8].new(capacity = 64);
+        junk.push(UInt8(1));
+        let _ = junk;
+        k += 1;
+    };
+    println("downcast_rc_loop_ok");
+};

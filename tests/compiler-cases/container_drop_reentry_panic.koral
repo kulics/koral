@@ -1,0 +1,22 @@
+// EXPECT-ERROR: Panic: collection modified during iteration or borrow: insert
+// drop 是用户代码：Dict/Set/Deque 的 clear 弃值段持锁后，回调里再改被
+// 查锁拦下（2026-12-04 补 clear 弃值段的锁覆盖；List 侧先例见
+// clear_drop_reentry_panic_test）。
+
+using "std" { ... };
+
+type mutable Bomb(home: Dict[Int, Bomb], id: Int);
+
+given Bomb: Drop {
+    drop(self): Void = {
+        if self.id > 0 then {
+            let _ = self.home.insert(99, Bomb(self.home, self.id - 1));
+        };
+    };
+};
+
+let main(): Void = {
+    let d = Dict[Int, Bomb].new();
+    let _ = d.insert(1, Bomb(d, 2));
+    d.clear();
+};

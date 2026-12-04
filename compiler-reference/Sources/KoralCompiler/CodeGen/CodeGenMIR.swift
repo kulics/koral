@@ -2518,17 +2518,19 @@ final class MIRFunctionCodeEmitter {
         codeGen.addIndent()
         codeGen.appendToBuffer("__koral_retain_value(\(expression).ptr);\n")
       } else {
-        // Plain type: extract concrete value from trait object's ptr field
+        // Plain type: the binding must OWN a real copy (`_copy` retains the
+        // inner RC). The old shape was a raw struct copy plus a net-zero
+        // retain/release pair on the box -- ownership hung in the air, and
+        // every downstream move-chain end drop or consuming by-value self
+        // became an unbalanced release (heap corruption in downcast loops;
+        // 2026-12-04, koralc codegen_mir.koral same fix).
         let concreteCType = codeGen.cTypeName(resultType)
         codeGen.addIndent()
-        codeGen.appendToBuffer("\(expression) = *(\(concreteCType)*)\(valueEmission.expression).ptr;\n")
-        // Retain the trait object's control for lifetime management
-        codeGen.addIndent()
-        codeGen.appendToBuffer("__koral_retain_value((\(valueEmission.expression)).ptr);\n")
-        // Release after copy (the trait object still owns its copy)
-        codeGen.appendReleaseHandleStatement(
-          handleType: resolver.type(of: value) ?? .void,
-          value: valueEmission.expression
+        codeGen.appendCopyAssignment(
+          for: resultType,
+          source: "*(\(concreteCType)*)\(valueEmission.expression).ptr",
+          dest: expression,
+          indent: ""
         )
       }
       emitCleanups(valueEmission.cleanups)

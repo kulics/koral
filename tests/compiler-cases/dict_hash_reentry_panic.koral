@@ -1,0 +1,24 @@
+// EXPECT-ERROR: Panic: collection modified during iteration or borrow: insert
+// hash 是用户代码：探测段持锁后，回调里再改同容器被修改入口的查锁拦下
+// （预防式 panic；2026-12-04 补 hash/eq 段的锁覆盖）。
+
+using "std" { ... };
+
+type mutable EvilKey(home: Dict[EvilKey, Int], v: Int);
+
+given EvilKey: Eq {
+    public equals(self, other: EvilKey): Bool = self.v == other.v;
+};
+
+given EvilKey: Hash {
+    public hash(self): UInt = {
+        // 用户代码段里再改同容器 = 撞查锁。
+        let _ = self.home.insert(EvilKey(self.home, self.v + 1), 1);
+        return UInt(self.v);
+    };
+};
+
+let main(): Void = {
+    let d = Dict[EvilKey, Int].new();
+    let _ = d.insert(EvilKey(d, 1), 1);
+};

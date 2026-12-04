@@ -262,6 +262,11 @@ given ByteBuffer: Writer {
 
     /// Write bytes from `from[span]` at the cursor, returning the count written and growing the buffer past its end.
     public write(self, from: []UInt8 =): Result[Int] = {
+        // 借出期间的写 = 修改正被借看的块（窗口悬垂）——预防式 panic，同
+        // into_slice 的修改锁纪律（2026-12-04 补 write 入口）。
+        if self.lock_depth != 0 then {
+            panic_modified_during("write");
+        };
         let start = 0;        let end = from.count();
         if end <= start then {
             return Result[Int].Ok(0);

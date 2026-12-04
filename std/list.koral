@@ -99,16 +99,16 @@ given[T: Any] List[T] {
     /// 解锁必达，无漏解风险）。带用户代码的 List 方法全程用它包体。
     private with_locked[R: Any](self, body: () -> R): R = {
         self.lock();
+        defer self.unlock();
         let result = body();
-        self.unlock();
         return result;
     };
 
     /// Void 版：`let` 不能绑定 Void 调用结果，故不接值只放行体。
     private with_locked_void(self, body: () -> Void): Void = {
         self.lock();
+        defer self.unlock();
         body();
-        self.unlock();
     };
 
     /// 借出（slice-design）：把可变窗口借给闭包——作用域内活视图，闭包全程
@@ -122,6 +122,7 @@ given[T: Any] List[T] {
         // 不得带走它（borrowed-self 不覆盖此方法）。
         let keep = self;
         self.lock();
+        defer self.unlock();
         // 入口读在建窗**前**、窗口死于内层块尾、检查在块后——RC 账目按词法
         // 闭合（窗口自身的 +1 与调用期瞬态都已清场，只剩逃逸物计数）。
         let entry_rc = block_strong_count(self.block);
@@ -129,7 +130,6 @@ given[T: Any] List[T] {
             let window = MutSlice[T](self.block, 0, self.len);
             fn(window)
         };
-        self.unlock();
         let now_rc = block_strong_count(self.block);
         if now_rc != entry_rc then {
             panic("borrow_slice: slice escaped its borrow");
@@ -490,7 +490,15 @@ given[T: Any] List[T] {
         if key < 0 or key >= self.len then {
             panic_list_index(key, self.len);
         };
-        unsafe { self.block.elements()[key] = value; };
+        // 覆盖写的弃旧段是用户代码（drop）：持锁执行；裸赋值会把旧值的
+        // 释放漏掉（2026-12-04 补弃旧）。
+        self.lock();
+        defer self.unlock();
+        unsafe {
+            let slot = self.block.elements() + key;
+            deinit_memory(slot);
+            init_memory(slot, value);
+        };
     };
 
     /// 内置下标 `xs[i]` 的内部操作：返回元素槽位指针。读写直接作用于槽位
@@ -535,12 +543,12 @@ given[T: Any] List[T] {
         self.len = 0;
         self.block.len = 0;
         self.lock();
+        defer self.unlock();
         let elems = self.block.elements();
         for i in 0..<n then {
             // 原位析构（同 retain 的槽位纪律）。
             deinit_memory(elems + i);
         };
-        self.unlock();
     };
 
     /// Overwrite every element with `value`. All slots hold the one value;
@@ -623,29 +631,29 @@ given[T: Any] List[T] {
 
     /// Retains only elements satisfying the predicate, preserving order. O(n).
     public retain(self, predicate: (T) -> Bool): Void = unsafe {
-        self.with_locked_void((): Void => {
-                if self.len == 0 then {
-                    return;
+        self.lock();
+        defer self.unlock();
+        if self.len == 0 then {
+            return;
+        };
+        let mutable write = 0;
+        let mutable read = 0;
+        while read < self.len then {
+            let v = self.block.elements()[read];
+            if predicate(v) then {
+                if write != read then {
+                        let moved = take_memory(self.block.elements() + read);
+                init_memory(self.block.elements() + write, moved);
                 };
-                let mutable write = 0;
-                let mutable read = 0;
-                while read < self.len then {
-                    let v = self.block.elements()[read];
-                    if predicate(v) then {
-                        if write != read then {
-                                let moved = take_memory(self.block.elements() + read);
-                        init_memory(self.block.elements() + write, moved);
-                        };
-                        write += 1;
-                    } else {
-                        deinit_memory(self.block.elements() + read);
-                    };
-                    read += 1;
-                };
-                // 镜像先、盒计数后写（转发链收口，见 payload 注）。
-                init_memory(&self.block.len as *mutable Int, write);
-                self.len = write;
-        });
+                write += 1;
+            } else {
+                deinit_memory(self.block.elements() + read);
+            };
+            read += 1;
+        };
+        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        init_memory(&self.block.len as *mutable Int, write);
+        self.len = write;
     };
 
     /// Split into two fresh lists by `predicate`, preserving order: the first
@@ -667,21 +675,21 @@ given[T: Any] List[T] {
     /// Sort in place by the `Ord` key `key` extracts from each element.
     /// Stable: elements with equal keys keep their relative order.
     public sort_by[K: Ord](self, key: (T) -> K): Void = {
-        self.with_locked_void((): Void => {
-                let len = self.len;
-                if len <= 1 then {
-                    return;
-                };
-                // Short lists are one straight insertion sort: no scratch buffer, no recursion.
-                if len <= 32 then {
-                    self.insertion_sort_by_key(key, 0, len);
-                    return;
-                };
-                // One scratch buffer for the whole sort, reused by every merge level.
-                let buf = unsafe { alloc_memory[T](UInt(len)) };
-                self.merge_sort_by_key(key, buf, 0, len);
-                unsafe { dealloc_memory(buf) };
-        });
+        self.lock();
+        defer self.unlock();
+        let len = self.len;
+        if len <= 1 then {
+            return;
+        };
+        // Short lists are one straight insertion sort: no scratch buffer, no recursion.
+        if len <= 32 then {
+            self.insertion_sort_by_key(key, 0, len);
+            return;
+        };
+        // One scratch buffer for the whole sort, reused by every merge level.
+        let buf = unsafe { alloc_memory[T](UInt(len)) };
+        self.merge_sort_by_key(key, buf, 0, len);
+        unsafe { dealloc_memory(buf) };
     };
 
     /// Sort in place by the comparator `cmp`: negative when the first element
@@ -689,19 +697,19 @@ given[T: Any] List[T] {
     /// elements keep their relative order. (`sort_with` 用比较器；`sort_by`
     /// 取键——介词分工，编译期按 lambda 形状互斥。)
     public sort_with(self, cmp: (T, T) -> Int): Void = {
-        self.with_locked_void((): Void => {
-                let len = self.len;
-                if len <= 1 then {
-                    return;
-                };
-                if len <= 32 then {
-                    self.insertion_sort_with_cmp(cmp, 0, len);
-                    return;
-                };
-                let buf = unsafe { alloc_memory[T](UInt(len)) };
-                self.merge_sort_with_cmp(cmp, buf, 0, len);
-                unsafe { dealloc_memory(buf) };
-        });
+        self.lock();
+        defer self.unlock();
+        let len = self.len;
+        if len <= 1 then {
+            return;
+        };
+        if len <= 32 then {
+            self.insertion_sort_with_cmp(cmp, 0, len);
+            return;
+        };
+        let buf = unsafe { alloc_memory[T](UInt(len)) };
+        self.merge_sort_with_cmp(cmp, buf, 0, len);
+        unsafe { dealloc_memory(buf) };
     };
 
     /// Binary search by the key `key` extracts; the list must already be sorted by that key.
@@ -995,30 +1003,30 @@ given[T: Eq] List[T] {
     /// Removes consecutive duplicate elements. O(n).
     /// For global dedup, sort first then call dedup.
     public dedup(self): Void = unsafe {
-        self.with_locked_void((): Void => {
-                if self.len <= 1 then {
-                    return;
+        self.lock();
+        defer self.unlock();
+        if self.len <= 1 then {
+            return;
+        };
+        let mutable write = 1;
+        let mutable read = 1;
+        while read < self.len then {
+            let prev = self.block.elements()[write - 1];
+            let curr = self.block.elements()[read];
+            if curr != prev then {
+                if write != read then {
+                        let moved = take_memory(self.block.elements() + read);
+                init_memory(self.block.elements() + write, moved);
                 };
-                let mutable write = 1;
-                let mutable read = 1;
-                while read < self.len then {
-                    let prev = self.block.elements()[write - 1];
-                    let curr = self.block.elements()[read];
-                    if curr != prev then {
-                        if write != read then {
-                                let moved = take_memory(self.block.elements() + read);
-                        init_memory(self.block.elements() + write, moved);
-                        };
-                        write += 1;
-                    } else {
-                        deinit_memory(self.block.elements() + read);
-                    };
-                    read += 1;
-                };
-                // 镜像先、盒计数后写（转发链收口，见 payload 注）。
-                init_memory(&self.block.len as *mutable Int, write);
-                self.len = write;
-        });
+                write += 1;
+            } else {
+                deinit_memory(self.block.elements() + read);
+            };
+            read += 1;
+        };
+        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        init_memory(&self.block.len as *mutable Int, write);
+        self.len = write;
     };
 };
 
@@ -1351,21 +1359,21 @@ given[T: Ord] List[T] {
     /// Sort in place in ascending order using the `Ord` trait.
     /// Stable: equal elements keep their relative order.
     public sort(self): Void = {
-        self.with_locked_void((): Void => {
-                let len = self.len;
-                if len <= 1 then {
-                    return;
-                };
-                // Short lists are one straight insertion sort: no scratch buffer, no recursion.
-                if len <= 32 then {
-                    self.insertion_sort_comparable(0, len);
-                    return;
-                };
-                // One scratch buffer for the whole sort, reused by every merge level.
-                let buf = unsafe { alloc_memory[T](UInt(len)) };
-                self.merge_sort_comparable(buf, 0, len);
-                unsafe { dealloc_memory(buf) };
-        });
+        self.lock();
+        defer self.unlock();
+        let len = self.len;
+        if len <= 1 then {
+            return;
+        };
+        // Short lists are one straight insertion sort: no scratch buffer, no recursion.
+        if len <= 32 then {
+            self.insertion_sort_comparable(0, len);
+            return;
+        };
+        // One scratch buffer for the whole sort, reused by every merge level.
+        let buf = unsafe { alloc_memory[T](UInt(len)) };
+        self.merge_sort_comparable(buf, 0, len);
+        unsafe { dealloc_memory(buf) };
     };
 
     // Straight insertion sort over [start, end) for short runs (stable):
@@ -1405,20 +1413,20 @@ given[T: Ord] List[T] {
     /// as the last-resort arm: no scratch buffer, O(log n) stack, O(n log n)
     /// worst case.
     public sort_unstable(self): Void = {
-        self.with_locked_void((): Void => {
-                let len = self.len;
-                if len <= 1 then {
-                    return;
-                };
-                // Recursion budget: 2 * floor(log2(len)).
-                let mutable depth = 0;
-                let mutable p = 1;
-                while p < len then {
-                    p = p * 2;
-                    depth = depth + 1;
-                };
-                self.pdqsort_comparable(0, len, depth * 2);
-        });
+        self.lock();
+        defer self.unlock();
+        let len = self.len;
+        if len <= 1 then {
+            return;
+        };
+        // Recursion budget: 2 * floor(log2(len)).
+        let mutable depth = 0;
+        let mutable p = 1;
+        while p < len then {
+            p = p * 2;
+            depth = depth + 1;
+        };
+        self.pdqsort_comparable(0, len, depth * 2);
     };
 
     /// The pdqsort loop over [start, end): partition, recurse into the
