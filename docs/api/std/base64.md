@@ -27,7 +27,10 @@ public let encode_base64_url(bytes: []UInt8): String;
 public let decode_base64(s: String): Result[List[UInt8]];
 
 /// Decode URL-safe base64 text (alphabet `-_`) back to bytes. Strict, the
-/// same rules as `decode_base64`.
+/// same rules as `decode_base64`, except that the `=` padding may be omitted
+/// (RFC 4648 §5 -- the JWT/JOSE shape never pads): a tail group of 2 or 3
+/// characters decodes with 2 or 1 implied `=`. Both padded and unpadded input
+/// round-trip `encode_base64_url`, which always pads.
 public let decode_base64_url(s: String): Result[List[UInt8]];
 ```
 

@@ -271,12 +271,9 @@ given[T: sendable] ConcurrentDeque[T]: Drop {};
 
 /// The linearizable operations of a `ConcurrentDeque`.
 given[T: sendable] ConcurrentDeque[T] {
-    /// Create an empty concurrent deque. The ring buffer is allocated on
-    /// first use（`new()` 不分配）。
-    public new(): ConcurrentDeque[T];
-    /// Create an empty concurrent deque with room for at least `capacity`
-    /// elements before the next reallocation. Panics when `capacity` is negative.
-    public with_capacity(capacity: Int): ConcurrentDeque[T];
+    /// 创建空并发 deque，`capacity` = 预留元素数（缺省 0 = 不分配环形
+    /// 缓冲，首次使用时再分配）。负数 panic。
+    public new(capacity: Int = 0): ConcurrentDeque[T];
     /// Grow capacity so the deque can hold `additional` more elements without
     /// reallocating. Panics when `additional` is negative.
     public reserve(self, additional: Int): Void;
@@ -310,11 +307,9 @@ given[K: Hash and sendable, V: sendable] ConcurrentDict[K, V]: Drop {};
 
 /// The linearizable operations of a `ConcurrentDict`.
 given[K: Hash and sendable, V: sendable] ConcurrentDict[K, V] {
-    /// Create an empty concurrent dict.
-    public new(): ConcurrentDict[K, V];
-    /// Create an empty concurrent dict sized for about `capacity` entries.
-    /// Panics when `capacity` is negative.
-    public with_capacity(capacity: Int): ConcurrentDict[K, V];
+    /// 创建空并发 dict，`capacity` = 预留条目数（缺省 0 = 不分配槽数组）。
+    /// 负数 panic。
+    public new(capacity: Int = 0): ConcurrentDict[K, V];
     /// Grow capacity so the dict can hold `additional` more entries without
     /// rehashing. Panics when `additional` is negative.
     public reserve(self, additional: Int): Void;
@@ -383,11 +378,9 @@ given[T: Hash and sendable] ConcurrentSet[T]: Drop {};
 
 /// The linearizable operations of a `ConcurrentSet`.
 given[T: Hash and sendable] ConcurrentSet[T] {
-    /// Create an empty concurrent set.
-    public new(): ConcurrentSet[T];
-    /// Create an empty concurrent set sized for about `capacity` elements.
-    /// Panics when `capacity` is negative.
-    public with_capacity(capacity: Int): ConcurrentSet[T];
+    /// 创建空并发 set，`capacity` = 预留元素数（缺省 0 = 不分配槽数组）。
+    /// 负数 panic。
+    public new(capacity: Int = 0): ConcurrentSet[T];
     /// Grow capacity so the set can hold `additional` more elements without
     /// rehashing. Panics when `additional` is negative.
     public reserve(self, additional: Int): Void;

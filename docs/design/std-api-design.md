@@ -333,8 +333,8 @@ Receiver choice and method naming should reinforce each other:
   唯一形态）、新产物 `into_slice()` 消费交接、保活列表 `borrow_slice` 借出。
   fs 便利函数的整缓冲 owner 形（`read_file` 等）维持登记例外。
 - `borrow_` = **非持有访问**：`borrow_ptr`/`borrow_mut_ptr` 族 + `borrow_slice`
-  借出（闭包作用域 + 修改锁 + 逃逸检查）；借出拼写不入 `with_*`（被构造器族
-  `with_capacity` ×14 占据，易误读）。
+  借出（闭包作用域 + 修改锁 + 逃逸检查）；借出拼写不入 `with_*`（当时被构造器族
+  `with_capacity` ×14 占据，易误读；该族 2026-12-04 已并入 `new(capacity =)`）。
 
 **查找与裁剪族**（2026-11-29 批次定案；全库撞名扫描核验过）：
 
@@ -357,7 +357,7 @@ Receiver choice and method naming should reinforce each other:
   强制位先例，防「默认全切」暗角。
 
 **`with` 的合法位**（2026-11-29 定案）：`with` 只有两个合规位置——
-**紧贴目标名词**（`with_capacity`/`with_base_name`/`with_ext_name` 族），
+**紧贴目标名词**（`with_base_name`/`with_ext_name` 族；`with_capacity` 曾同族，2026-12-04 并入 `new(capacity =)`），
 或**作命名参数标签**（`replace_all(pat, with =)` 族）。**悬空 with 不合规**
 （`parse_with` 这种动词+悬空 with 已废）。时间族定名 `format_pattern`/
 `parse_pattern`：`pattern` 是时间引擎词汇（strftime pattern），而 `spec`
@@ -428,7 +428,7 @@ Koral 走值侧学派：式样是字符串不是对象，与 `to_string`/`parse`
 
 - **计数域用 `Int`**：下标、长度、计数、偏移（含 seek 位置、match 起止）、区间位置
   （`Range[Int]`、`resolve_span` 解析出的 `(start, length)`）、查找结果（`find`/`position`/`binary_search`）、字节数
-  （读写传输数、`Rune.byte_count`）、match group 索引与 span、容量族（`with_capacity`/
+  （读写传输数、`Rune.byte_count`）、match group 索引与 span、容量族（`new(capacity =)`/
   `reserve`/`make_bytes`）、迭代器位置（`enumerate` 的下标）、嵌套深度、格式宽度。
   判据：数的是「第几个 / 多少个 / 在哪里」，天然要与负值检查搭配。
 - **宽度域保持 `UInt`**：哈希值与散列种子、位运算（移位量、`count_ones` 族、掩码）、

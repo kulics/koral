@@ -1212,6 +1212,14 @@ public class Monomorphizer {
         // 判为无穷实例化，干净报错收工。
         if Monomorphizer.requestTypeArguments(request).contains(where: {
             Monomorphizer.instantiationTypeDepth($0) > Monomorphizer.maxInstantiationTypeDepth
+        }) {
+        }
+        if Monomorphizer.requestTypeArguments(request).contains(where: {
+            context.getLayoutKey($0).count > Monomorphizer.maxInstantiationKeyLength
+        }) {
+        }
+        if Monomorphizer.requestTypeArguments(request).contains(where: {
+            Monomorphizer.instantiationTypeDepth($0) > Monomorphizer.maxInstantiationTypeDepth
                 || context.getLayoutKey($0).count > Monomorphizer.maxInstantiationKeyLength
         }) {
             throw SemanticError(
@@ -1219,6 +1227,16 @@ public class Monomorphizer {
                 span: .unknown
             )
         }
+        let key = request.deduplicationKey
+        guard !processedRequestKeys.contains(key) else {
+            return
+        }
+        processedRequestKeys.insert(key)
+
+        // 同模板实例化次数在**去重后**计（「被实例化次数」= 真实例化数；
+        // 多态递归链每步键各异，照旧逐步计数必拦）。重复到达的请求不计——
+        // 2026-12-04：with_capacity 并入 new 后同模板合法负载翻倍，按到达
+        // 计数会把合并构造器误判成无穷实例化。
         if let templateId = request.deduplicationKey.templateDefId {
             let count = (instantiationCountsByTemplate[templateId] ?? 0) + 1
             instantiationCountsByTemplate[templateId] = count
@@ -1229,12 +1247,6 @@ public class Monomorphizer {
                 )
             }
         }
-
-        let key = request.deduplicationKey
-        guard !processedRequestKeys.contains(key) else {
-            return
-        }
-        processedRequestKeys.insert(key)
         
         currentRecursionDepth += 1
         defer { currentRecursionDepth -= 1 }

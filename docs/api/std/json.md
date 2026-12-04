@@ -137,14 +137,11 @@ given JsonValue {
     public get_field(self, key: String): Option[JsonValue];
     /// Return the element at `index`, or `None` when this is not an `Array` or the index is out of range.
     public get_element(self, index: Int): Option[JsonValue];
-    /// Format as JSON indented two spaces per level, with each array element and object entry on its own line.
-    /// Panics with `JSON error: maximum nesting depth exceeded` past `max_json_depth`.
-    public to_string_pretty(self): String;
-    /// Format as JSON indented `indent` spaces per level (the `to_string`
-    /// family's width-taking variant; `to_string_pretty` is `indent = 2`).
-    /// `indent` must be at least 1 (panics otherwise). Panics with
+    /// Format as JSON indented `indent` spaces per level (default 2), with
+    /// each array element and object entry on its own line. `indent` must be
+    /// at least 1 (panics otherwise). Panics with
     /// `JSON error: maximum nesting depth exceeded` past `max_json_depth`.
-    public to_string_indented(self, indent: Int = 2): String;
+    public to_string_pretty(self, indent: Int = 2): String;
 };
 
 /// Implements `Eq`, comparing values structurally.
@@ -155,12 +152,14 @@ given JsonValue: Eq {
 
 /// Parse one JSON value from the front of `s` and report how many bytes it
 /// consumed: `Pair(value, length)`. Trailing text is not an error here --
-/// that is the caller's business (`parse` rejects it).
+/// that is the caller's business (`parse` rejects it). 形态同 Python 的
+/// `JSONDecoder.raw_decode`（值 + 消费长度）；命名取 prefix 一族（Go 的
+/// `CutPrefix`/`TrimPrefix` 同词根）——「partial」会被误读成「输入不全」。
 given JsonValue {
-    /// Parse one value from the front of `s`, returning the value and the
+    /// Parse one value from the prefix of `s`, returning the value and the
     /// byte length it occupied (whitespace after the value is NOT counted --
     /// the caller decides what the next chunk starts at).
-    public parse_partial(s: String): Result[Pair[JsonValue, Int]];
+    public parse_prefix(s: String): Result[Pair[JsonValue, Int]];
     /// Parse one JSONC value: the JSON grammar plus `//` and `/* */`
     /// comments and trailing commas (the dialect is exactly those three
     /// extensions; error positions refer to `s`).

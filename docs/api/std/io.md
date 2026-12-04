@@ -174,10 +174,9 @@ public type mutable TeeReader[R: Reader, W: Writer];
 ```koral
 /// Creates `BufReader` values and provides byte, rune, delimiter, and line reads.
 given[R: Reader] BufReader[R] {
-    /// Wrap `r` in a reader with a 4096-byte buffer.
-    public new(r: R): BufReader[R];
-    /// Wrap `r` in a reader with a `cap`-byte buffer, panicking when `cap` is zero or negative.
-    public with_capacity(cap: Int, r: R): BufReader[R];
+    /// Wrap `r` in a reader with a `capacity`-byte buffer (4096 by default),
+    /// panicking when `capacity` is zero or negative.
+    public new(r: R, capacity: Int = 4096): BufReader[R];
     /// 拆壳转移宿主（`into_` 转移，掏空先于转移）：缓冲里已预读未消费的
     /// 字节随壳丢弃——那些字节已从宿主读走，要保留先 `read`/`read_until`
     /// 消费掉（Rust `BufReader::into_inner` 同款警告）。
@@ -190,7 +189,7 @@ given[R: Reader] BufReader[R] {
     /// 借出未来 `n` 字节的零拷贝窗（Go `bufio.Reader.Peek`）：不消费，帧在
     /// 下一次读取前有效（同 `read_frame` 的静默过期契约）。窗不足 `n` 只在
     /// 输入尽头发生（`count()` 报实得）；`n` 为负或超过缓冲容量 panic
-    /// （容量即前瞻上限，`with_capacity` 自定）。
+    /// （容量即前瞻上限，`new` 自定）。
     public peek(self, n: Int): Result[[]UInt8];
     /// 步回一字节（Go `bufio.Reader.UnreadByte`）：仅当上一动消费过至少
     /// 一字节（`read_byte`/`read_rune`/bulk 读均授予），**一步回即失效**。
@@ -272,10 +271,9 @@ given[R: Reader] BufSplitIterator[R]: Iterator[Result[List[UInt8]]] {
 
 /// Creates `BufWriter` values and provides byte, string, line, and rune writes.
 given[W: Writer] BufWriter[W] {
-    /// Wrap `w` in a writer with a 4096-byte buffer.
-    public new(w: W): BufWriter[W];
-    /// Wrap `w` in a writer with a `cap`-byte buffer, panicking when `cap` is zero or negative.
-    public with_capacity(cap: Int, w: W): BufWriter[W];
+    /// Wrap `w` in a writer with a `capacity`-byte buffer (4096 by default),
+    /// panicking when `capacity` is zero or negative.
+    public new(w: W, capacity: Int = 4096): BufWriter[W];
     /// 拆壳转移宿主（`into_` 转移，掏空先于转移）：缓冲里未冲刷的字节先冲
     /// （失败整单 Error 且不交宿主——数据不静默丢），成功则宿主交出、壳置空。
     public into_inner(self): Result[W];
@@ -312,12 +310,9 @@ given[W: Writer and Seeker] BufWriter[W]: Seeker {
 
 /// Creates `ByteBuffer` values that are empty, pre-sized, or copied from a string or byte list.
 given ByteBuffer {
-    /// Create an empty byte buffer. The backing block is allocated on first
-    /// write（`new()` 不分配，与 `List` 同形）。
-    public new(): ByteBuffer;
-    /// Create an empty byte buffer with room for at least `cap` bytes.
-    /// Panics when `cap` is negative.
-    public with_capacity(cap: Int): ByteBuffer;
+    /// 创建空字节缓冲，`capacity` = 预留字节数（缺省 0 = 不分配后备块，
+    /// 首次写时再分配，与 `List` 同形）。负数 panic。
+    public new(capacity: Int = 0): ByteBuffer;
     /// Create a byte buffer holding the UTF-8 bytes of `s`.
     /// Copies the string's bytes straight into the backing store -- one copy,
     /// no intermediate `List[UInt8]`.

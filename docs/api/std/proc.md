@@ -32,8 +32,8 @@ public let kill_process(pid: UInt32): Result[Void];
 public let terminate_process(pid: UInt32): Result[Void];
 
 /// Check whether the process with the given PID is still alive. 非法 pid
-/// （0 或超 int32 上限）报 Error，不 panic。
-public let is_process_alive(pid: UInt32): Result[Bool];
+/// （0 或超 int32 上限）返回 false，不 panic——「查不到就是没活着」。
+public let is_process_alive(pid: UInt32): Bool;
 
 /// Locate `program` on PATH (or a direct path when it contains a separator),
 /// returning the resolved executable path in the canonical `/` form.
@@ -118,7 +118,8 @@ public type unsafe sendable mutable Process;
 
 /// The signals a process can be sent, named. 信号编号按平台不同（SIGUSR1
 /// 在 Linux 是 10、在 macOS 是 30），映射在运行时做。
-public type Signal {
+/// Sendable contract: value enum —— 全零参变体，跨线程随值走。
+public type sendable Signal {
     Hangup(),
     Interrupt(),
     Quit(),
@@ -386,6 +387,18 @@ given Process {
     /// Take ownership of the stderr pipe (only Some when configured as Piped).
     /// Subsequent calls return None (ownership already transferred).
     public take_stderr_pipe(self): Option[StderrPipe];
+};
+
+/// `Eq` for `Signal`: same variant.
+given Signal: Eq {
+    /// Returns whether `self` and `other` name the same signal.
+    public equals(self, other: Signal): Bool;
+};
+
+/// `ToString` for `Signal`: the variant name.
+given Signal: ToString {
+    /// Return the signal's variant name (`"Terminate"`, `"Kill"`, ...).
+    public to_string(self): String;
 };
 
 /// String conformance: names the redirection mode, including the target file descriptor when there is one.

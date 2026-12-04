@@ -49,18 +49,16 @@ public type mutable DictIterator[K: Hash, V: Any](
 /// Building, querying, and mutating a dictionary.
 given[K: Hash, V: Any] Dict[K, V] {
 
-    /// 空表不分配桶数组，首次 insert（走 rehash）时再分配。
-    /// 编译器里每个 `Scope` 都带一张 `Dict[String, Type]`，大量是空的或只有一两项，
-    /// 为它们每次付 16 桶 alloc + 16 次清零不值得。
-    public new(): Self = {
-        return Dict[K, V](null, 0, 0, 0, 0);
-    };
-
-    /// Create an empty dict with its buckets allocated up front, sized for about
-    /// `capacity` entries.
-    public with_capacity(capacity: Int): Self = unsafe {
+    /// 创建空表，`capacity` = 预留条目数（缺省 0 = 不分配桶数组，首次
+    /// insert 走 rehash 时再分配——编译器里每个 `Scope` 都带一张
+    /// `Dict[String, Type]`，大量是空的或只有一两项，为它们每次付 16 桶
+    /// alloc + 16 次清零不值得）。负数 panic。
+    public new(capacity: Int = 0): Self = unsafe {
         if capacity < 0 then {
-            panic("Dict with_capacity negative capacity");
+            panic("Dict.new negative capacity");
+        };
+        if capacity == 0 then {
+            return Dict[K, V](null, 0, 0, 0, 0);
         };
         // Hash tables need extra space for efficiency (load factor ~0.5).
         // 桶数规约成 2 的幂，这样 find_slot 能用掩码代替取模（取模是整数除法）。
@@ -442,7 +440,7 @@ given[K: Hash, V: Any] Dict[K, V]: Clone {
 
     /// Copy the dict into a fresh identity, copying keys and values one level.
     public clone(self): Self = unsafe {
-        let mutable result = Dict[K, V].with_capacity(self.size);
+        let mutable result = Dict[K, V].new(capacity = self.size);
         for i in 0..<self.capacity then {
             let bucket_ptr = self.buckets + i;
             if bucket_ptr.tag == UInt(1) then {

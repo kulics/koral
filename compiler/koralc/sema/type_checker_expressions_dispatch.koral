@@ -1424,6 +1424,25 @@ given TypeChecker {
                         .None() then {},
                     };
                 };
+                // 隐式静态调用与种子同一契约：**不填默认参数**、实参数必须
+                // 与形参数相等（枚举构造独享默认填充，见上）。缺省的命名参数
+                // 要省写法就显式 `.new(capacity = 0)`。此处不查会在 MIR 校验
+                // 期以「call carries 0 argument(s)」裸崩——文案与种子对齐
+                // （`Invalid argument count for function X: expected N, got M`）。
+                if not implicit_member_is_enum_case then {
+                    when implicit_static_receiver_opt in {
+                        .Some(_) then {
+                            if args_copy.count() != param_types.count() then {
+                                self.push_diagnostic(
+                                    "Invalid argument count for function \(member_name): expected \(param_types.count()), got \(args_copy.count())",
+                                    expr_span(expr),
+                                );
+                                return self.empty_typed_block(Type.Unknown());
+                            };
+                        },
+                        .None() then {},
+                    };
+                };
                 let typed_args = self.check_implicit_member_args(
                     args_copy,
                     param_types,

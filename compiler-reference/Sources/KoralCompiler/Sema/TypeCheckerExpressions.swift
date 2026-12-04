@@ -3499,7 +3499,7 @@ extension TypeChecker {
     }
     switch target {
     case .list, .set, .map:
-      return try buildWithCapacityCall(targetType: expectedType, count: 0)
+      return try buildCollectionCtorCall(targetType: expectedType, count: 0)
     case .frozenList(let elementType):
       return try lowerCollectionLiteral(
         targetType: expectedType,
@@ -3928,7 +3928,7 @@ extension TypeChecker {
     default:
       storageType = targetType
     }
-    let initializer = try buildWithCapacityCall(targetType: storageType, count: elements.count)
+    let initializer = try buildCollectionCtorCall(targetType: storageType, count: elements.count)
 
     let temp = makeLocalSymbol(
       name: "__collection_literal_\(synthesizedTempIndex)",
@@ -4014,7 +4014,7 @@ extension TypeChecker {
       storageType = targetType
     }
 
-    let initializer = try buildWithCapacityCall(targetType: storageType, count: entries.count)
+    let initializer = try buildCollectionCtorCall(targetType: storageType, count: entries.count)
     let temp = makeLocalSymbol(
       name: "__collection_literal_\(synthesizedTempIndex)",
       type: storageType,
@@ -4071,13 +4071,15 @@ extension TypeChecker {
     return .blockExpression(statements: statements, tailExpression: tailExpression, type: targetType)
   }
 
-  private func buildWithCapacityCall(targetType: Type, count: Int) throws -> TypedExpressionNode {
+  private func buildCollectionCtorCall(targetType: Type, count: Int) throws -> TypedExpressionNode {
     let (typeName, typeArgs) = try staticTypeCallParts(for: targetType)
     return try inferStaticMethodCallExpression(
       typeName: typeName,
       typeArgs: typeArgs,
-      methodName: "with_capacity",
-      callArgs: [CallArg(expression: .integerLiteral("\(count)", span: .unknown))]
+      methodName: "new",
+      callArgs: [
+        CallArg(label: "capacity", expression: .integerLiteral("\(count)", span: .unknown))
+      ]
     )
   }
 
@@ -4447,7 +4449,7 @@ extension TypeChecker {
       let isStatic = ext.method.parameters.isEmpty || ext.method.parameters[0].name != "self"
       guard isStatic else { return nil }
       // Resolve the method with type arguments
-      let methodSym = try resolveGenericExtensionMethod(
+              let methodSym = try resolveGenericExtensionMethod(
         baseType: expectedType,
         templateName: Type.spelling(tplDefId),
         typeArgs: typeArgs,
@@ -4506,7 +4508,7 @@ extension TypeChecker {
       let isStatic = ext.method.parameters.isEmpty || ext.method.parameters[0].name != "self"
       guard isStatic else { return nil }
       // Resolve the method with type arguments
-      let methodSym = try resolveGenericExtensionMethod(
+              let methodSym = try resolveGenericExtensionMethod(
         baseType: expectedType,
         templateName: Type.spelling(tplDefId),
         typeArgs: typeArgs,
@@ -7937,7 +7939,7 @@ extension TypeChecker {
             guard ext.method.parameters.first?.name == "self" else {
               continue
             }
-            let methodSym = try resolveGenericExtensionMethod(
+              let methodSym = try resolveGenericExtensionMethod(
               baseType: typeToLookup,
               templateName: "Ptr",
               typeArgs: [element],
@@ -7959,7 +7961,7 @@ extension TypeChecker {
             guard ext.method.parameters.first?.name == "self" else {
               continue
             }
-            let methodSym = try resolveGenericExtensionMethod(
+              let methodSym = try resolveGenericExtensionMethod(
               baseType: typeToLookup,
               templateName: Type.spelling(tplDefId),
               typeArgs: typeArgs,
@@ -7979,7 +7981,7 @@ extension TypeChecker {
             guard ext.method.parameters.first?.name == "self" else {
               continue
             }
-            let methodSym = try resolveGenericExtensionMethod(
+              let methodSym = try resolveGenericExtensionMethod(
               baseType: typeToLookup,
               templateName: Type.spelling(tplDefId),
               typeArgs: typeArgs,
@@ -8347,7 +8349,7 @@ extension TypeChecker {
       if let ext = extensions.first(where: { $0.method.name == methodName  && $0.applies(toTypeArgs: effectiveTypeArgs, context: context) }) {
         let isStatic = ext.method.parameters.isEmpty || ext.method.parameters[0].name != "self"
         if isStatic {
-          let methodSym = try resolveGenericExtensionMethod(
+              let methodSym = try resolveGenericExtensionMethod(
             baseType: baseType, templateName: typeName, typeArgs: effectiveTypeArgs,
             methodInfo: ext)
       // unsafe 契约准入（docs/design/unsafe-design.md §B1/B2）：静态/关联方法
@@ -8445,7 +8447,7 @@ extension TypeChecker {
       if let ext = extensions.first(where: { $0.method.name == methodName  && $0.applies(toTypeArgs: effectiveTypeArgs, context: context) }) {
         let isStatic = ext.method.parameters.isEmpty || ext.method.parameters[0].name != "self"
         if isStatic {
-          let methodSym = try resolveGenericExtensionMethod(
+              let methodSym = try resolveGenericExtensionMethod(
             baseType: baseType, templateName: typeName, typeArgs: effectiveTypeArgs,
             methodInfo: ext)
       // unsafe 契约准入（docs/design/unsafe-design.md §B1/B2）：静态/关联方法
@@ -8531,7 +8533,12 @@ extension TypeChecker {
       }
     }
 
-    if unresolvedParamTypes.count != arguments.count {
+    // 书写实参可以短于形参表（缺省形参可省略）：按位置前缀配对统一，
+    // 省略的缺省形参不参与推断。长于形参表则不是这条路（后续报数错）。
+    // 2026-12-04：with_capacity 并入 new 后混参签名出现，原「计数必须相等
+    // 否则放弃推断」让 `BufWriter.new(out)` 以空类型实参掉进
+    // 「expected N type arguments, got 0」。
+    if arguments.count > unresolvedParamTypes.count {
       return nil
     }
 

@@ -46,16 +46,14 @@ public type mutable SetIterator[T: Hash](source: Set[T], mutable index: Int);
 /// Building, querying, and mutating a set.
 given[T: Hash] Set[T] {
 
-    /// 空集合不分配桶数组，首次 insert（走 rehash）时再分配。
-    public new(): Self = {
-        return Set[T](null, 0, 0, 0, 0);
-    };
-
-    /// Create an empty set with its buckets allocated up front, sized for about
-    /// `capacity` elements.
-    public with_capacity(capacity: Int): Self = unsafe {
+    /// 创建空集合，`capacity` = 预留元素数（缺省 0 = 不分配桶数组，首次
+    /// insert 走 rehash 时再分配）。负数 panic。
+    public new(capacity: Int = 0): Self = unsafe {
         if capacity < 0 then {
-            panic("Set with_capacity negative capacity");
+            panic("Set.new negative capacity");
+        };
+        if capacity == 0 then {
+            return Set[T](null, 0, 0, 0, 0);
         };
         // Hash tables need extra space for efficiency (load factor ~0.5).
         // 桶数规约成 2 的幂，这样 find_slot 能用掩码代替取模（取模是整数除法）。
@@ -334,7 +332,7 @@ given[T: Hash] Set[T]: Clone {
 
     /// Copy the set into a fresh identity, copying elements one level.
     public clone(self): Self = unsafe {
-        let mutable result = Set[T].with_capacity(self.size);
+        let mutable result = Set[T].new(capacity = self.size);
         for i in 0..<self.capacity then {
             let bucket_ptr = self.buckets + i;
             if bucket_ptr.tag == UInt(1) then {

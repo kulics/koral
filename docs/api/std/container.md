@@ -125,10 +125,9 @@ given HeapOrder: Eq {
 /// Constructors and core heap operations for `PriorityQueue`.
 given[T: Ord] PriorityQueue[T] {
     /// Create an empty priority queue under `order` (a max-heap by default).
-    public new(order: HeapOrder = HeapOrder.Max()): Self;
-    /// Create an empty priority queue with room for `capacity` values before
-    /// resizing, under `order` (a max-heap by default).
-    public with_capacity(capacity: Int, order: HeapOrder = HeapOrder.Max()): Self;
+    /// 创建空优先队列，`order` = 序（缺省最大堆），`capacity` = 预留值数
+    /// （缺省 0 = 不预分配）。负数 capacity panic。
+    public new(order: HeapOrder = HeapOrder.Max(), capacity: Int = 0): Self;
     /// Create a priority queue holding a copy of `items`, heap-ordered under
     /// `order` in linear time (a max-heap by default).
     public from_list(items: List[T], order: HeapOrder = HeapOrder.Max()): Self;
@@ -171,10 +170,8 @@ given[T: Ord] PriorityQueueIterator[T]: Iterator[T] {
 
 /// Constructors and core operations for `Queue`.
 given[T: Any] Queue[T] {
-    /// Create an empty queue.
-    public new(): Self;
-    /// Create an empty queue with room for `capacity` values before resizing.
-    public with_capacity(capacity: Int): Self;
+    /// 创建空队列，`capacity` = 预留值数（缺省 0 = 不预分配）。负数 panic。
+    public new(capacity: Int = 0): Self;
     /// Grow capacity so the queue can hold `additional` more values without
     /// reallocating. Panics when `additional` is negative.
     public reserve(self, additional: Int): Void;
@@ -212,10 +209,8 @@ given[T: Any] QueueIterator[T]: Iterator[T] {
 
 /// Constructors and core operations for `Stack`.
 given[T: Any] Stack[T] {
-    /// Create an empty stack.
-    public new(): Self;
-    /// Create an empty stack with room for `capacity` values before resizing.
-    public with_capacity(capacity: Int): Self;
+    /// 创建空栈，`capacity` = 预留值数（缺省 0 = 不预分配）。负数 panic。
+    public new(capacity: Int = 0): Self;
     /// Grow capacity so the stack can hold `additional` more values without
     /// reallocating. Panics when `additional` is negative.
     public reserve(self, additional: Int): Void;

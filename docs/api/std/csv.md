@@ -16,8 +16,9 @@ Import the module with `using "std/csv" { ... };`.
 public let parse_csv(s: String): Result[List[List[String]]];
 
 /// Render records as CSV text. A field is quoted exactly when it contains a
-/// comma, a quote, CR or LF; embedded quotes double. Records join with `\n`
-/// and the text carries no trailing newline.
+/// comma, a quote, CR or LF; embedded quotes double. Every record ends with
+/// `\n` (RFC 4180 shape: the text carries a trailing newline; zero records
+/// render as the empty text).
 public let to_csv(rows: []List[String]): String;
 ```
 

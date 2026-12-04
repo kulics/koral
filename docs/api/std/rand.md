@@ -175,6 +175,14 @@ given SecureRandomSource: RandomSource {
     public generate(self): UInt64;
 };
 
+/// `fill_bytes` 的快速道（覆盖 `given RandomSource` 的逐字节扩展）：OS CSPRNG
+/// 原生支持任意长度填充，一次系统调用完成——默认扩展是每字节一次 `generate`
+/// = 每字节一次系统调用。类型自有方法遮蔽 trait 扩展同名方法。
+given SecureRandomSource {
+    /// Fill `into` with random bytes (读入缓冲标签 `into`), in ONE system call.
+    public fill_bytes(self, into: []mutable UInt8 =): Void;
+};
+
 /// Seeding constructors for DefaultRandomSource from explicit state words or system entropy.
 given DefaultRandomSource {
     /// Create from explicit seed values. Panics if all zeros.

@@ -51,21 +51,16 @@ private let strip_eol(line: String): String = {
 /// Creates `BufReader` values and provides byte, rune, delimiter, and line reads.
 given[R: Reader] BufReader[R] {
 
-    /// Wrap `r` in a reader with a 4096-byte buffer.
-    public new(r: R): BufReader[R] = {
-        let cap = 4096;
-        return BufReader[R](Option[R].Some(r), make_byte_list(cap), cap, 0, 0, false, 0);
-    };
-
-    /// Wrap `r` in a reader with a `cap`-byte buffer, panicking when `cap` is zero or negative.
-    public with_capacity(cap: Int, r: R): BufReader[R] = {
-        if cap < 0 then {
-            panic("BufReader with_capacity negative capacity");
+    /// Wrap `r` in a reader with a `capacity`-byte buffer (4096 by default),
+    /// panicking when `capacity` is zero or negative.
+    public new(r: R, capacity: Int = 4096): BufReader[R] = {
+        if capacity < 0 then {
+            panic("BufReader.new negative capacity");
         };
-        if cap == 0 then {
-            panic("BufReader.with_capacity: zero capacity");
+        if capacity == 0 then {
+            panic("BufReader.new: zero capacity");
         };
-        return BufReader[R](Option[R].Some(r), make_byte_list(cap), cap, 0, 0, false, 0);
+        return BufReader[R](Option[R].Some(r), make_byte_list(capacity), capacity, 0, 0, false, 0);
     };
 
     /// 摘出宿主句柄的 retain 副本（Option 槽的取用缝；`into_inner` 转移后
@@ -163,7 +158,7 @@ given[R: Reader] BufReader[R] {
     /// 借出未来 `n` 字节的零拷贝窗（Go `bufio.Reader.Peek`）：不消费，帧在
     /// 下一次读取前有效（同 `read_frame` 的静默过期契约）。窗不足 `n` 只在
     /// 输入尽头发生（`count()` 报实得）；`n` 为负或超过缓冲容量 panic
-    /// （容量即前瞻上限，`with_capacity` 自定）。
+    /// （容量即前瞻上限，`new` 自定）。
     public peek(self, n: Int): Result[[]UInt8] = {
         if n < 0 then {
             panic("BufReader.peek negative count");

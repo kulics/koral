@@ -202,17 +202,14 @@ given StringRunesView: Iterable[Rune, StringRunesIterator] {
 /// Construction and incremental building of strings.
 given StringBuilder {
 
-    /// Create an empty builder with the smallest allocation.（例外登记：构建
-    /// 器的字节从一开始就住在 `Bytes` 单块里——`into_string` 零拷贝的 ABI
-    /// 前提——没有天然的空形态，所以这里保留一次 `alloc_bytes(0)` 级的
-    /// 最小分配，不随 `new()` 不分配的容器规则。）
-    public new(): StringBuilder = StringBuilder.with_capacity(0);
-
-    /// Create an empty builder with room for at least `capacity` bytes.
-    /// Panics when `capacity` exceeds the string length limit (2^31-1).
-    public with_capacity(capacity: Int): StringBuilder = unsafe {
+    /// 创建空构建器，`capacity` = 预留字节数。（例外登记：构建器的字节
+    /// 从一开始就住在 `Bytes` 单块里——`into_string` 零拷贝的 ABI 前提——
+    /// 没有天然的空形态，所以缺省 0 也保留一次 `alloc_bytes(0)` 级的最小
+    /// 分配，不随 `new()` 不分配的容器规则。）`capacity` 超过字符串长度
+    /// 上限（2^31-1）panic，负数 panic。
+    public new(capacity: Int = 0): StringBuilder = unsafe {
         if capacity < 0 then {
-            panic("StringBuilder with_capacity negative capacity");
+            panic("StringBuilder.new negative capacity");
         };
         if capacity > string_length_limit() then {
             panic_string_capacity_exceeded(capacity);
@@ -1549,7 +1546,7 @@ given String {
     /// is 2 bytes → 3). Use `to_ascii_lowercase` for byte-preserving ASCII.
     public to_lowercase(self): String = {
         let len = Int(self.len);
-        let mutable result = StringBuilder.with_capacity(len);
+        let mutable result = StringBuilder.new(capacity = len);
         let mutable i = 0;
         while i < len then {
             let r = self.decode_rune_at(i);
@@ -1563,7 +1560,7 @@ given String {
     /// (one-codepoint) mapping; the byte length may change.
     public to_uppercase(self): String = {
         let len = Int(self.len);
-        let mutable result = StringBuilder.with_capacity(len);
+        let mutable result = StringBuilder.new(capacity = len);
         let mutable i = 0;
         while i < len then {
             let r = self.decode_rune_at(i);

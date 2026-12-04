@@ -2708,11 +2708,9 @@ given[T: Any] Deque[T]: Drop {};
 
 /// Construction, mutation, and query operations on `Deque[T]`.
 given[T: Any] Deque[T] {
-    /// Create an empty deque. The ring buffer is allocated on first use
-    /// （`new()` 不分配——空容器在编译器里大量建完就丢）。
-    public new(): Self;
-    /// Create an empty deque with room for at least `capacity` elements before the next reallocation.
-    public with_capacity(capacity: Int): Self;
+    /// 创建空 deque，`capacity` = 预留元素数（缺省 0 = 不分配环形缓冲，
+    /// 首次使用时再分配——空容器在编译器里大量建完就丢）。负数 panic。
+    public new(capacity: Int = 0): Self;
     /// The number of elements in the deque.
     public count(self): Int;
     /// Grow capacity so the deque can hold `additional` more elements without reallocating.
@@ -2776,13 +2774,11 @@ given[K: Hash, V: Any] Dict[K, V]: Drop {};
 
 /// Building, querying, and mutating a dictionary.
 given[K: Hash, V: Any] Dict[K, V] {
-    /// 空表不分配桶数组，首次 insert（走 rehash）时再分配。
-    /// 编译器里每个 `Scope` 都带一张 `Dict[String, Type]`，大量是空的或只有一两项，
-    /// 为它们每次付 16 桶 alloc + 16 次清零不值得。
-    public new(): Self;
-    /// Create an empty dict with its buckets allocated up front, sized for about
-    /// `capacity` entries.
-    public with_capacity(capacity: Int): Self;
+    /// 创建空表，`capacity` = 预留条目数（缺省 0 = 不分配桶数组，首次
+    /// insert 走 rehash 时再分配——编译器里每个 `Scope` 都带一张
+    /// `Dict[String, Type]`，大量是空的或只有一两项，为它们每次付 16 桶
+    /// alloc + 16 次清零不值得）。负数 panic。
+    public new(capacity: Int = 0): Self;
     /// Return the number of entries in the dict.
     public count(self): Int;
     /// Grow capacity so the dict can hold `additional` more entries without
@@ -3288,12 +3284,11 @@ given[T: Any, R: Iterator[T]] Iterable[T, R] {
 
 /// Construction, mutation, and query operations on `List[T]`.
 given[T: Any] List[T] {
-    /// 空列表不分配缓冲区，首次 push 时再分配。
-    /// 编译器里有大量建完就丢（或一直为空）的临时列表，例如每个 `Scope` 的
-    /// `entry_list` / `local_entry_list`，为它们每次都付一次 alloc 不值得。
-    public new(): Self;
-    /// Create an empty list with room for at least `capacity` elements before the next reallocation.
-    public with_capacity(capacity: Int): Self;
+    /// 创建空列表，`capacity` = 预留元素数（缺省 0 = 不分配缓冲区，首次
+    /// push 时再分配——编译器里有大量建完就丢（或一直为空）的临时列表，
+    /// 例如每个 `Scope` 的 `entry_list` / `local_entry_list`，为它们每次都
+    /// 付一次 alloc 不值得）。负数 panic。
+    public new(capacity: Int = 0): Self;
     /// The number of elements in the list.
     public count(self): Int;
     /// 借出（slice-design）：把可变窗口借给闭包——作用域内活视图，闭包全程
@@ -4069,11 +4064,9 @@ given[T: Hash] Set[T]: Drop {};
 
 /// Building, querying, and mutating a set.
 given[T: Hash] Set[T] {
-    /// 空集合不分配桶数组，首次 insert（走 rehash）时再分配。
-    public new(): Self;
-    /// Create an empty set with its buckets allocated up front, sized for about
-    /// `capacity` elements.
-    public with_capacity(capacity: Int): Self;
+    /// 创建空集合，`capacity` = 预留元素数（缺省 0 = 不分配桶数组，首次
+    /// insert 走 rehash 时再分配）。负数 panic。
+    public new(capacity: Int = 0): Self;
     /// Return the number of elements in the set.
     public count(self): Int;
     /// Grow capacity so the set can hold `additional` more elements without
@@ -4225,14 +4218,12 @@ given StringRunesView: Iterable[Rune, StringRunesIterator] {
 
 /// Construction and incremental building of strings.
 given StringBuilder {
-    /// Create an empty builder with the smallest allocation.（例外登记：构建
-    /// 器的字节从一开始就住在 `Bytes` 单块里——`into_string` 零拷贝的 ABI
-    /// 前提——没有天然的空形态，所以这里保留一次 `alloc_bytes(0)` 级的
-    /// 最小分配，不随 `new()` 不分配的容器规则。）
-    public new(): StringBuilder;
-    /// Create an empty builder with room for at least `capacity` bytes.
-    /// Panics when `capacity` exceeds the string length limit (2^31-1).
-    public with_capacity(capacity: Int): StringBuilder;
+    /// 创建空构建器，`capacity` = 预留字节数。（例外登记：构建器的字节
+    /// 从一开始就住在 `Bytes` 单块里——`into_string` 零拷贝的 ABI 前提——
+    /// 没有天然的空形态，所以缺省 0 也保留一次 `alloc_bytes(0)` 级的最小
+    /// 分配，不随 `new()` 不分配的容器规则。）`capacity` 超过字符串长度
+    /// 上限（2^31-1）panic，负数 panic。
+    public new(capacity: Int = 0): StringBuilder;
     /// Grow capacity so the builder can hold `additional` more bytes without
     /// reallocating. Panics when `additional` is negative（容量族负值 panic）。
     public reserve(self, additional: Int): Void;

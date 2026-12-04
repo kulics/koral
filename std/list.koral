@@ -59,20 +59,18 @@ private let panic_list_slice(start: Int, count: Int, len: Int): Never = {
 /// Construction, mutation, and query operations on `List[T]`.
 given[T: Any] List[T] {
 
-    /// 空列表不分配缓冲区，首次 push 时再分配。
-    /// 编译器里有大量建完就丢（或一直为空）的临时列表，例如每个 `Scope` 的
-    /// `entry_list` / `local_entry_list`，为它们每次都付一次 alloc 不值得。
-    public new(): Self = {
-        return List[T](empty_block[T](), 0, 0);
-    };
-
-    /// Create an empty list with room for at least `capacity` elements before the next reallocation.
-    public with_capacity(capacity: Int): Self = {
+    /// 创建空列表，`capacity` = 预留元素数（缺省 0 = 不分配缓冲区，首次
+    /// push 时再分配——编译器里有大量建完就丢（或一直为空）的临时列表，
+    /// 例如每个 `Scope` 的 `entry_list` / `local_entry_list`，为它们每次都
+    /// 付一次 alloc 不值得）。负数 panic。
+    public new(capacity: Int = 0): Self = {
         if capacity < 0 then {
-            panic("List with_capacity negative capacity");
+            panic("List.new negative capacity");
         };
-        let cap = if capacity < 1 then 1 else capacity;
-        let block = alloc_block[T](cap);
+        if capacity == 0 then {
+            return List[T](empty_block[T](), 0, 0);
+        };
+        let block = alloc_block[T](capacity);
         return List[T](block, 0, 0);
     };
 
@@ -335,7 +333,7 @@ given[T: Any] List[T] {
         // Snapshot `other` first: `other` may be `self`, and the shift below would
         // otherwise overwrite the elements still to be read. No identity test exists,
         // so the snapshot is unconditional.
-        let mutable snap: List[T] = List[T].with_capacity(other_len);
+        let mutable snap: List[T] = List[T].new(capacity = other_len);
         for j in start..<end then {
             snap.push(other.block.elements()[j]);
         };
@@ -380,7 +378,7 @@ given[T: Any] List[T] {
         // Snapshot the window first: the shift below would otherwise overwrite
         // source elements still to be read when the window aliases this list's
         // block (same discipline as `insert_list_at`).
-        let mutable snap: List[T] = List[T].with_capacity(other_len);
+        let mutable snap: List[T] = List[T].new(capacity = other_len);
         for j in 0..<other_len then {
             snap.push(other.elements()[j]);
         };
@@ -562,7 +560,7 @@ given[T: Any] List[T] {
     /// Build a new list by applying `fn` to every element, in order.
     public map[U: Any](self, fn: (T) -> U): List[U] = {
         return self.with_locked((): List[U] => {
-                let mutable result = List[U].with_capacity(self.len);
+                let mutable result = List[U].new(capacity = self.len);
                 for i in 0..<self.len then {
                     result.push(fn(unsafe { self.block.elements()[i] }));
                 };
@@ -595,7 +593,7 @@ given[T: Any] List[T] {
         if start < 0 or len < 0 or start + len > self.len then {
             panic_list_slice(start, len, self.len);
         };
-        let mutable result = List[T].with_capacity(len);
+        let mutable result = List[T].new(capacity = len);
         for i in 0..<len then {
             result.push(unsafe { self.block.elements()[start + i] });
         };
@@ -613,7 +611,7 @@ given[T: Any] List[T] {
     /// Concatenation: returns a new list, leaving both inputs usable.
     /// Deliberately not `Add` — arithmetic traits stay off heap-owning containers.
     public concat(self, other: List[T]): List[T] = {
-        let mutable result = List[T].with_capacity(self.len + other.len);
+        let mutable result = List[T].new(capacity = self.len + other.len);
         for v in self then {
             result.push(v);
         };
@@ -802,7 +800,7 @@ given[T: Any] List[T]: Clone {
 
     /// Independent shallow copy: new list identity, elements copied one level.
     public clone(self): Self = unsafe {
-        let mutable result = List[T].with_capacity(self.len);
+        let mutable result = List[T].new(capacity = self.len);
         for i in 0..<self.len then {
             result.push(self.block.elements()[i]);
         };
@@ -1028,7 +1026,7 @@ given[T: Eq] List[T] {
 /// `into_bytes`/`decode_hex` 与内部 owner 字段的底座）。公开暂存面走
 /// 工厂窗（`make_bytes`/`make_uninitialized_bytes`）。
 protected let make_byte_list(count: Int): List[UInt8] = {
-    let mutable bytes = List[UInt8].with_capacity(count);
+    let mutable bytes = List[UInt8].new(capacity = count);
     // 镜像先、盒计数后写（转发链收口，见 payload 注）。
     unsafe {
         init_memory(&bytes.block.len as *mutable Int, count);
@@ -1777,7 +1775,7 @@ given[T: Any] FrozenList[T] {
 
     /// Copy the snapshot back out as a fresh mutable `List[T]`.
     public to_list(self): List[T] = {
-        let mutable out = List[T].with_capacity(self.block.len);
+        let mutable out = List[T].new(capacity = self.block.len);
         for e in self then {
             out.push(e);
         };
