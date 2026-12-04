@@ -5906,6 +5906,15 @@ typedef struct __koral_Group {
     __koral_VtCtx* rq_head;
     __koral_VtCtx* rq_tail;
     uint32_t rq_count;
+    // ---- IO wakeup priority slot (issue 9, 2026-12-05) ------------------
+    // Ready IO parkers land here and are dispatched before the main queue,
+    // so an accept/recv wakeup never waits behind a long CPU queue. The loop
+    // caps consecutive priority dispatches (KORAL_IO_RUN_BUDGET) and takes a
+    // normal body in between, so a busy IO stream cannot starve CPU work.
+    __koral_VtCtx* ioq_head;
+    __koral_VtCtx* ioq_tail;
+    uint32_t ioq_count;
+    uint32_t io_run_streak;  // consecutive priority dispatches (the budget)
     int32_t live;        // bodies: running + parked
     KoralWaitPair sync;  // THIS group's queue lock + kick condition (issue 5)
     // ---- observability (2026-12-05, issue 15): dump + stall watchdog ----
@@ -6243,7 +6252,11 @@ enum {
     KORAL_PARK_PARKED = 2,
     KORAL_PARK_PHASE_MASK = 3,
     KORAL_PARK_NOTIFIED = 4,
+    KORAL_PARK_NOTIFIED_IO = 8,  // the notification came from IO readiness
 };
+// Issue 9: how many IO-priority dispatches may run back to back before the
+// loop interleaves a normal-queue body.
+enum { KORAL_IO_RUN_BUDGET = 4 };
 
 // The timer heap's own pair; the observability registry's lock half.
 static KoralWaitPair g_timer_sync = KORAL_WP_STATIC_INIT;
@@ -6390,17 +6403,55 @@ static void __koral_rq_push_locked(__koral_Group* g, __koral_VtCtx* vt) {
     g->rq_count++;
 }
 
+// Issue 9: IO-ready parkers jump the main queue.
+static void __koral_ioq_push_locked(__koral_Group* g, __koral_VtCtx* vt) {
+    if (vt->in_runqueue) {
+        return;
+    }
+    vt->in_runqueue = 1;
+    vt->rq_next = NULL;
+    if (g->ioq_tail != NULL) {
+        g->ioq_tail->rq_next = vt;
+    } else {
+        g->ioq_head = vt;
+    }
+    g->ioq_tail = vt;
+    g->ioq_count++;
+}
+
+// Dispatch policy (issue 9): the IO slot wins, but only
+// KORAL_IO_RUN_BUDGET times in a row -- then a normal body runs if one is
+// ready, so a hot IO stream cannot starve the CPU queue (and vice versa: the
+// slot always wins the next round).
 static __koral_VtCtx* __koral_rq_pop_locked(__koral_Group* g) {
-    __koral_VtCtx* vt = g->rq_head;
-    if (vt != NULL) {
+    __koral_VtCtx* vt = NULL;
+    if (g->ioq_count > 0 && g->io_run_streak < KORAL_IO_RUN_BUDGET) {
+        vt = g->ioq_head;
+    } else if (g->rq_count > 0) {
+        vt = g->rq_head;
+    } else if (g->ioq_count > 0) {
+        vt = g->ioq_head;
+    }
+    if (vt == NULL) {
+        return NULL;
+    }
+    if (vt == g->ioq_head) {
+        g->ioq_head = vt->rq_next;
+        if (g->ioq_head == NULL) {
+            g->ioq_tail = NULL;
+        }
+        g->ioq_count--;
+        g->io_run_streak++;
+    } else {
         g->rq_head = vt->rq_next;
         if (g->rq_head == NULL) {
             g->rq_tail = NULL;
         }
-        vt->rq_next = NULL;
-        vt->in_runqueue = 0;
         g->rq_count--;
+        g->io_run_streak = 0;
     }
+    vt->rq_next = NULL;
+    vt->in_runqueue = 0;
     return vt;
 }
 
@@ -6408,19 +6459,22 @@ static __koral_VtCtx* __koral_rq_pop_locked(__koral_Group* g) {
 // enqueue -- the CAS that flips a PARKED body to RUNNING (issue 5: no global
 // lock; the push takes only the body's HOME group lock, and a bound carrier
 // gets a signal on its OWN condvar -- issue 7, never a broadcast).
-static void __koral_vt_unpark(__koral_VtCtx* vt) {
+static void __koral_vt_unpark_inner(__koral_VtCtx* vt, int from_io) {
     if (__atomic_load_n(&vt->finished, __ATOMIC_ACQUIRE)) {
         return;  // a completed context must never re-enter the run queue
                  // (its stack is on the way to being freed)
     }
-    uint32_t old = __atomic_fetch_or(&vt->park_state, KORAL_PARK_NOTIFIED,
-                                     __ATOMIC_ACQ_REL);
+    uint32_t bits = (uint32_t)(KORAL_PARK_NOTIFIED |
+                              (from_io ? KORAL_PARK_NOTIFIED_IO : 0));
+    uint32_t old = __atomic_fetch_or(&vt->park_state, bits, __ATOMIC_ACQ_REL);
     if ((old & KORAL_PARK_PHASE_MASK) != KORAL_PARK_PARKED) {
         return;  // running/parking: the body or its finalizer consumes the bit
     }
-    // Fully parked: the single CAS winner makes it runnable.
-    uint32_t parked_notified = (uint32_t)(KORAL_PARK_PARKED | KORAL_PARK_NOTIFIED);
-    if (!__atomic_compare_exchange_n(&vt->park_state, &parked_notified,
+    // Fully parked: the single CAS winner makes it runnable. The expected
+    // word carries the exact bits this wake set, so a racing plain/IO pair
+    // cannot both win (the loser sees a mismatched word).
+    uint32_t expect = (uint32_t)(KORAL_PARK_PARKED) | bits;
+    if (!__atomic_compare_exchange_n(&vt->park_state, &expect,
                                      KORAL_PARK_RUNNING, 0, __ATOMIC_ACQ_REL,
                                      __ATOMIC_ACQUIRE)) {
         return;  // a concurrent finalizer/unpark won the duty
@@ -6428,7 +6482,11 @@ static void __koral_vt_unpark(__koral_VtCtx* vt) {
     __koral_Group* home = (__koral_Group*)vt->home;
     if (home != NULL) {
         __koral_group_lock(home);
-        __koral_rq_push_locked(home, vt);
+        if (from_io) {
+            __koral_ioq_push_locked(home, vt);  // issue 9: jump the queue
+        } else {
+            __koral_rq_push_locked(home, vt);
+        }
         // Kick exactly the home thread: bodies never migrate, so this queue
         // has exactly one consumer. The queue is checked under its lock
         // before that consumer waits, so the signal cannot be lost.
@@ -6444,6 +6502,16 @@ static void __koral_vt_unpark(__koral_VtCtx* vt) {
         __koral_wp_signal(ps);
         __koral_wp_unlock(ps);
     }
+}
+
+static void __koral_vt_unpark(__koral_VtCtx* vt) {
+    __koral_vt_unpark_inner(vt, 0);
+}
+
+// Issue 9: the net reactor's readiness path -- parks woken by IO go to the
+// group's priority slot instead of the tail of the run queue.
+void __koral_vt_unpark_io(__koral_VtCtx* vt) {
+    __koral_vt_unpark_inner(vt, 1);
 }
 
 // Finalizer: runs on the body's home thread right after swap_to(ctx) returned
@@ -6463,7 +6531,11 @@ static void __koral_vt_finalize_out(__koral_VtCtx* vt) {
     __koral_Group* home = (__koral_Group*)vt->home;
     if (home != NULL) {
         __koral_group_lock(home);
-        __koral_rq_push_locked(home, vt);
+        if ((old & KORAL_PARK_NOTIFIED_IO) != 0) {
+            __koral_ioq_push_locked(home, vt);
+        } else {
+            __koral_rq_push_locked(home, vt);
+        }
         __koral_group_unlock(home);
     }
 }
@@ -6624,7 +6696,7 @@ static void __koral_group_loop(__koral_Group* g, __koral_VtCtx* entry,
     (void)__koral_vt_worker_ctx();  // publish this carrier's identity
     for (;;) {
         __koral_group_lock(g);
-        while (g->rq_count == 0) {
+        while (g->rq_count == 0 && g->ioq_count == 0) {
             if (until_entry_done &&
                 __atomic_load_n(&entry->finished, __ATOMIC_ACQUIRE) != 0) {
                 __koral_group_unlock(g);
@@ -6791,7 +6863,7 @@ static KoralGroupSnap* __koral_snapshot_groups_locked(int* out_count) {
         KoralGroupSnap* s = &snaps[i++];
         s->id = g->id;
         s->live = g->live;
-        s->rq_count = g->rq_count;
+        s->rq_count = g->rq_count + g->ioq_count;  // both queues are runnable
         s->last_dispatch_ms = g->last_dispatch_ms;
         int cap = (g->live > 0) ? g->live : 1;
         s->bodies = (KoralBodySnap*)calloc((size_t)cap, sizeof(KoralBodySnap));
@@ -9310,7 +9382,7 @@ static void __koral_reactor_main(void) {
                 __koral_VtCtx* vt = __koral_sock_claim_ready_locked(
                     want_write ? &e->write_q : &e->read_q);
                 if (vt != NULL) {
-                    __koral_vt_unpark(vt);
+                    __koral_vt_unpark_io(vt);  // issue 9: IO priority slot
                 }
             }
             __koral_wp_unlock(&g_socktab_sync);
@@ -9392,7 +9464,7 @@ int32_t __koral_socket_close(int64_t fd) {
             int32_t claimed = __koral_waiter_claim_locked(w, KORAL_SOCK_CLOSED);
             __koral_waiter_unref(w);  // queue ref (popped)
             if (claimed) {
-                __koral_vt_unpark(vt);
+                __koral_vt_unpark_io(vt);  // issue 9: IO priority slot
             }
         }
     }
