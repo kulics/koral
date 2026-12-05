@@ -3318,6 +3318,17 @@ int32_t __koral_signal_number(int32_t slot) {
 #endif
 }
 
+// Inverse of __koral_signal_number. Keeping the table in this runtime helper
+// ensures observed wait status numbers are canonicalized with the same
+// platform mapping used to send named signals.
+int32_t __koral_signal_slot(int32_t signal) {
+    for (int32_t slot = 0; slot <= 10; slot++) {
+        int32_t number = __koral_signal_number(slot);
+        if (number >= 0 && number == signal) return slot;
+    }
+    return -1;
+}
+
 // Send the signal to the calling process. Windows has no raise for these.
 int32_t __koral_raise_signal(int32_t signal) {
 #if defined(_WIN32) || defined(_WIN64)

@@ -9,6 +9,24 @@ using "std/os" { ... };
 using "std/proc" { ... };
 
 let main(): Void = {
+    let terminate_number = Signal.Terminate().raw_number().unwrap();
+    assert(
+        Signal.from_raw(terminate_number) == Signal.Terminate(),
+        "known raw number canonicalizes",
+    );
+    let raw = Signal.Raw(terminate_number);
+    assert(raw.raw_number().unwrap() == terminate_number, "raw number round trip");
+    assert(raw.to_string() == "Raw(\(terminate_number))", "raw signal string");
+    assert(Signal.Raw(54321) == Signal.Raw(54321), "raw signal equality");
+    assert(
+        Signal.from_raw(54321).to_string() == "Raw(54321)",
+        "unknown raw number preserved",
+    );
+    match_err(
+        send_process_signal(Signal.Raw(2147483648), to = current_pid()),
+        "raw number out of ABI range",
+    );
+
     if is_windows_host() then {
         windows_shape();
     } else {
@@ -27,6 +45,11 @@ let unix_shape(): Void = {
         panic("spawn failed: \(e.message())");
     };
     match_ok(child.send_signal(.Continue()), "send continue");
+    let continue_number = Signal.Continue().raw_number().unwrap();
+    match_ok(
+        send_process_signal(Signal.Raw(continue_number), to = child.pid()),
+        "send raw continue",
+    );
 
     // The child shares the caller's process group, so the group send
     // refuses rather than signalling the caller's own group.
@@ -38,6 +61,19 @@ let unix_shape(): Void = {
     };
     assert(done.is_success(), "sleep exited cleanly");
     match_ok(child.send_signal(.Terminate()), "reaped handle is Ok");
+
+    let signaled = Command.new("sleep").arg("30").spawn() or else as e in {
+        panic("spawn failed: \(e.message())");
+    };
+    match_ok(signaled.kill(), "kill child");
+    let killed = signaled.wait() or else as e in {
+        panic("wait failed: \(e.message())");
+    };
+    when killed.signal() in {
+        .Some(sig) then assert(sig == Signal.Kill(), "exit status names kill"),
+        .None() then panic("killed child should report a signal"),
+    };
+    assert(killed.to_string() == "ExitStatus(signal=Kill)", "signal status string");
 };
 
 let windows_shape(): Void = {

@@ -16,8 +16,13 @@ given ExitStatus {
     /// Create from raw exit code (normal exit).
     from_code(code: Int): ExitStatus = ExitStatus(code);
 
-    /// Create from signal number (signal termination).
-    from_signal(sig: Int): ExitStatus = ExitStatus(0 - sig);
+    /// Create from a signal (signal termination).
+    from_signal(signal: Signal): ExitStatus = {
+        return when signal.raw_number() in {
+            .Some(number) then ExitStatus(0 - number),
+            .None() then panic("ExitStatus.from_signal: unsupported signal"),
+        };
+    };
 
     /// Get exit code (Some for normal exit, None for signal termination).
     public code(self): Option[Int] = if self.raw_status >= 0 then Option[Int].Some(
@@ -27,10 +32,10 @@ given ExitStatus {
     /// Whether the process exited successfully (exit code is 0).
     public is_success(self): Bool = self.raw_status == 0;
 
-    /// Get termination signal number (Some on Unix when killed by signal, None otherwise).
-    public signal(self): Option[Int] = if self.raw_status < 0 then Option[Int].Some(
-        0 - self.raw_status,
-    ) else Option[Int].None();
+    /// Get the termination signal (Some on Unix when killed by signal, None otherwise).
+    public signal(self): Option[Signal] = if self.raw_status < 0 then Option[Signal].Some(
+        Signal.from_raw(0 - self.raw_status),
+    ) else Option[Signal].None();
 };
 
 /// String conformance: reports the exit code or the termination signal.

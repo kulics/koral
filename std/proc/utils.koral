@@ -49,13 +49,19 @@ private let validate_pid(pid: UInt32): Result[Void] = {
     return Result[Void].Ok({});
 };
 
-/// Send a signal to the process with the given PID (Unix).
-/// On Windows, SIGTERM/SIGKILL calls TerminateProcess; other signals return an error.
-/// 任意信号原语（kill_process / terminate_process 是常用门面，但 SIGHUP、
-/// SIGUSR1 之类外部库也要发）。非法 pid（0 或超 int32 上限）报 Error。
-public let send_process_signal(signal: Int, to: UInt32 =): Result[Void] = {
+/// Send a signal to the process with the given PID (Unix). Use
+/// `Signal.Raw(number)` for a platform-specific signal without a named variant.
+/// On Windows, SIGTERM/SIGKILL calls TerminateProcess; other signals return an
+/// error. Illegal PIDs and raw numbers outside the C ABI range report Error.
+public let send_process_signal(signal: Signal, to: UInt32 =): Result[Void] = {
     validate_pid(to) or return;
-    let result = unsafe { __koral_send_signal(to, Int32(signal)) };
+    let number = when platform_signal(signal) in {
+        .Some(number) then number,
+        .None() then return Result[Void].Error(
+            "send_process_signal: unsupported signal on this platform",
+        ),
+    };
+    let result = unsafe { __koral_send_signal(to, number) };
     if result != 0 then {
         return Result[Void].Error(last_error_message());
     };
@@ -63,11 +69,13 @@ public let send_process_signal(signal: Int, to: UInt32 =): Result[Void] = {
 };
 
 /// Force-kill the process with the given PID (SIGKILL).
-public let kill_process(pid: UInt32): Result[Void] = send_process_signal(9, to = pid);
+public let kill_process(pid: UInt32): Result[Void] =
+    send_process_signal(Signal.Kill(), to = pid);
 
 /// Gracefully terminate the process with the given PID (SIGTERM; Windows:
 /// TerminateProcess).
-public let terminate_process(pid: UInt32): Result[Void] = send_process_signal(15, to = pid);
+public let terminate_process(pid: UInt32): Result[Void] =
+    send_process_signal(Signal.Terminate(), to = pid);
 
 /// Check whether the process with the given PID is still alive. 非法 pid
 /// （0 或超 int32 上限）返回 false，不 panic——「查不到就是没活着」。

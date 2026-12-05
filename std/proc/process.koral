@@ -172,7 +172,7 @@ given Process {
 
     /// Reconstruct the recorded exit status. Call with the storage lock held.
     private stored_status(self): ExitStatus = if self.storage.raw_status < 0 then {
-        ExitStatus.from_signal(0 - self.storage.raw_status)
+        ExitStatus.from_signal(Signal.from_raw(0 - self.storage.raw_status))
     } else {
         ExitStatus.from_code(self.storage.raw_status)
     };
@@ -183,12 +183,18 @@ given Process {
     /// Ok（pid 此刻可能已被系统复用，绝不再发信号）；未回收的子进程已退出
     /// 时同样是 Ok（Windows 走句柄表里的句柄，对已退出进程的终止即成功）。
     public kill(self): Result[Void] = {
+        let number = when platform_signal(Signal.Kill()) in {
+            .Some(number) then number,
+            .None() then return Result[Void].Error(
+                "kill: unsupported signal on this platform",
+            ),
+        };
         self.storage.mutex.lock();
         if self.storage.waited or self.storage.detached then {
             self.storage.mutex.unlock();
             return Result[Void].Ok({});
         };
-        let result = unsafe { __koral_send_signal(self.storage.pid, 9) };
+        let result = unsafe { __koral_send_signal(self.storage.pid, number) };
         self.storage.mutex.unlock();
         if result != 0 then {
             return Result[Void].Error(last_error_message());
@@ -200,11 +206,11 @@ given Process {
     /// stay as the SIGKILL/SIGTERM faces; this is the general form. 已回收
     /// 或已交出的句柄直接 Ok（同 kill 的两段式保护）。
     public send_signal(self, signal: Signal): Result[Void] = {
-        let number = platform_signal(signal);
-        if number < 0 then {
-            return Result[Void].Error(
+        let number = when platform_signal(signal) in {
+            .Some(number) then number,
+            .None() then return Result[Void].Error(
                 "send_signal: unsupported signal on this platform",
-            );
+            ),
         };
         self.storage.mutex.lock();
         if self.storage.waited or self.storage.detached then {
@@ -226,11 +232,11 @@ given Process {
     /// wrapping the command, make the child a leader). 已回收或已交出的
     /// 句柄直接 Ok。
     public send_signal_group(self, signal: Signal): Result[Void] = {
-        let number = platform_signal(signal);
-        if number < 0 then {
-            return Result[Void].Error(
+        let number = when platform_signal(signal) in {
+            .Some(number) then number,
+            .None() then return Result[Void].Error(
                 "send_signal_group: unsupported signal on this platform",
-            );
+            ),
         };
         self.storage.mutex.lock();
         if self.storage.waited or self.storage.detached then {
@@ -250,12 +256,18 @@ given Process {
     /// Gracefully terminate the child (SIGTERM; Windows: TerminateProcess).
     /// 只作用于根进程。同 `kill` 的两段式保护：已回收或已交出直接 Ok。
     public terminate(self): Result[Void] = {
+        let number = when platform_signal(Signal.Terminate()) in {
+            .Some(number) then number,
+            .None() then return Result[Void].Error(
+                "terminate: unsupported signal on this platform",
+            ),
+        };
         self.storage.mutex.lock();
         if self.storage.waited or self.storage.detached then {
             self.storage.mutex.unlock();
             return Result[Void].Ok({});
         };
-        let result = unsafe { __koral_send_signal(self.storage.pid, 15) };
+        let result = unsafe { __koral_send_signal(self.storage.pid, number) };
         self.storage.mutex.unlock();
         if result != 0 then {
             return Result[Void].Error(last_error_message());

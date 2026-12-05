@@ -8,10 +8,10 @@ using "std" { ... };
 //           file-scoped).
 // Access via: using "std/proc" { ... };
 //
-// A named face over the raw signal numbers `send_process_signal` takes. The
-// enum carries Unix-meaningful signals only; the numbering differs per
-// platform (SIGUSR1 is 10 on Linux and 30 on macOS), so the slot->number
-// mapping lives in the runtime (`__koral_signal_number`) and never in Koral.
+// A typed face over native process signal numbers. Named variants cover the
+// portable/common set; `Raw` carries platform-specific values. The numbering
+// differs per platform (SIGUSR1 is 10 on Linux and 30 on macOS), so the
+// slot->number mapping lives in the runtime and never in Koral.
 //
 // Sending is the same contract everywhere: a signal the platform does not
 // implement reports an `Error`, it does not panic and does not silently
@@ -21,7 +21,9 @@ using "std" { ... };
 
 /// The signals a process can be sent, named. 信号编号按平台不同（SIGUSR1
 /// 在 Linux 是 10、在 macOS 是 30），映射在运行时做。
-/// Sendable contract: value enum —— 全零参变体，跨线程随值走。
+/// `Raw(number)` is the escape hatch for platform-specific signals not covered
+/// by a named variant. The number is passed to the platform unchanged.
+/// Sendable contract: value enum, including the raw `Int` payload.
 public type sendable Signal {
     Hangup(),
     Interrupt(),
@@ -34,20 +36,63 @@ public type sendable Signal {
     Stop(),
     Kill(),
     Pipe(),
+    Raw(number: Int),
 };
 
-/// `Eq` for `Signal`: same variant.
+/// Conversion between named signals and platform-native signal numbers.
+given Signal {
+
+    /// Construct from a platform-native number. A known number becomes the
+    /// corresponding named variant; an unknown number stays `Raw(number)`.
+    public from_raw(number: Int): Signal = {
+        if number <= 0 or number > 2147483647 then {
+            return Signal.Raw(number);
+        };
+        let slot = unsafe {
+            __koral_signal_slot(Int32(number))
+        };
+        return when signal_from_slot(slot) in {
+            .Some(signal) then signal,
+            .None() then Signal.Raw(number),
+        };
+    };
+
+    /// Get the platform-native signal number. Returns `None` when a named
+    /// variant is unavailable on the current platform.
+    public raw_number(self): Option[Int] = when self in {
+        .Raw(number) then Option[Int].Some(number),
+        _ then {
+            let number = unsafe {
+                __koral_signal_number(signal_slot(self))
+            };
+            if number < 0 then {
+                return Option[Int].None();
+            };
+            return Option[Int].Some(Int(number));
+        },
+    };
+};
+
+/// `Eq` for `Signal`: the same named variant or identical raw number.
 given Signal: Eq {
 
-    /// Returns whether `self` and `other` name the same signal.
-    public equals(self, other: Signal): Bool =
-        signal_slot(self) == signal_slot(other);
+    /// Returns whether `self` and `other` name the same signal representation.
+    public equals(self, other: Signal): Bool = when self in {
+        .Raw(left) then when other in {
+            .Raw(right) then left == right,
+            _ then false,
+        },
+        _ then when other in {
+            .Raw(_) then false,
+            _ then signal_slot(self) == signal_slot(other),
+        },
+    };
 };
 
-/// `ToString` for `Signal`: the variant name.
+/// `ToString` for `Signal`: the variant name, including a raw number.
 given Signal: ToString {
 
-    /// Return the signal's variant name (`"Terminate"`, `"Kill"`, ...).
+    /// Return a named signal or `"Raw(<number>)"`.
     public to_string(self): String = when self in {
         .Hangup() then "Hangup",
         .Interrupt() then "Interrupt",
@@ -60,6 +105,7 @@ given Signal: ToString {
         .Stop() then "Stop",
         .Kill() then "Kill",
         .Pipe() then "Pipe",
+        .Raw(number) then "Raw(\(number))",
     };
 };
 
@@ -77,6 +123,7 @@ private let signal_slot(signal: Signal): Int32 = {
         .Stop() then Int32(8),
         .Kill() then Int32(9),
         .Pipe() then Int32(10),
+        .Raw(_) then Int32(0) - 1,
     };
 };
 
@@ -84,28 +131,56 @@ private let signal_slot(signal: Signal): Int32 = {
 /// such signal.
 private let unsafe foreign __koral_signal_number(slot: Int32): Int32;
 
+/// Platform signal number -> canonical named slot, or -1 when it is not named.
+private let unsafe foreign __koral_signal_slot(signal: Int32): Int32;
+
+/// Canonical named slot -> `Signal`, or `None` for an unknown slot.
+private let signal_from_slot(slot: Int32): Option[Signal] = when slot in {
+    0 then Option[Signal].Some(Signal.Hangup()),
+    1 then Option[Signal].Some(Signal.Interrupt()),
+    2 then Option[Signal].Some(Signal.Quit()),
+    3 then Option[Signal].Some(Signal.User1()),
+    4 then Option[Signal].Some(Signal.User2()),
+    5 then Option[Signal].Some(Signal.Alarm()),
+    6 then Option[Signal].Some(Signal.Terminate()),
+    7 then Option[Signal].Some(Signal.Continue()),
+    8 then Option[Signal].Some(Signal.Stop()),
+    9 then Option[Signal].Some(Signal.Kill()),
+    10 then Option[Signal].Some(Signal.Pipe()),
+    _ then Option[Signal].None(),
+};
+
 /// Send the signal to the calling process. 0 on success.
 private let unsafe foreign __koral_raise_signal(signal: Int32): Int32;
 
 /// Send the signal to the process group the pid leads. 0 on success.
 protected let unsafe foreign __koral_send_signal_group(pid: UInt32, signal: Int32): Int32;
 
-/// The platform's number for a named signal, or -1 when the platform has no
-/// such signal.
-protected let platform_signal(signal: Signal): Int32 = {
-    return unsafe { __koral_signal_number(signal_slot(signal)) };
+/// The platform's signal number in the C ABI representation, or `None` when
+/// a named signal is unsupported or a raw number does not fit `Int32`.
+protected let platform_signal(signal: Signal): Option[Int32] = {
+    let number = when signal.raw_number() in {
+        .Some(number) then number,
+        .None() then return Option[Int32].None(),
+    };
+    if number < 0 - 2147483648 or number > 2147483647 then {
+        return Option[Int32].None();
+    };
+    return Option[Int32].Some(Int32(number));
 };
 
 /// Send `signal` to the calling process (Unix `raise`; the Windows build has
 /// no raise and reports an `Error` for every signal).
 public let raise_signal(signal: Signal): Result[Void] = {
-    let number = platform_signal(signal);
-    if number < 0 then {
-        return Result[Void].Error(
+    let number = when platform_signal(signal) in {
+        .Some(number) then number,
+        .None() then return Result[Void].Error(
             "raise_signal: unsupported signal on this platform",
-        );
+        ),
     };
-    let result = unsafe { __koral_raise_signal(number) };
+    let result = unsafe {
+        __koral_raise_signal(number)
+    };
     if result != 0 then {
         return Result[Void].Error(last_error_message());
     };

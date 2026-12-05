@@ -18,11 +18,11 @@ public let raise_signal(signal: Signal): Result[Void];
 /// Get the current process PID.
 public let current_pid(): UInt32;
 
-/// Send a signal to the process with the given PID (Unix).
-/// On Windows, SIGTERM/SIGKILL calls TerminateProcess; other signals return an error.
-/// 任意信号原语（kill_process / terminate_process 是常用门面，但 SIGHUP、
-/// SIGUSR1 之类外部库也要发）。非法 pid（0 或超 int32 上限）报 Error。
-public let send_process_signal(signal: Int, to: UInt32 =): Result[Void];
+/// Send a signal to the process with the given PID (Unix). Use
+/// `Signal.Raw(number)` for a platform-specific signal without a named variant.
+/// On Windows, SIGTERM/SIGKILL calls TerminateProcess; other signals return an
+/// error. Illegal PIDs and raw numbers outside the C ABI range report Error.
+public let send_process_signal(signal: Signal, to: UInt32 =): Result[Void];
 
 /// Force-kill the process with the given PID (SIGKILL).
 public let kill_process(pid: UInt32): Result[Void];
@@ -122,7 +122,9 @@ public type unsafe sendable mutable Process;
 
 /// The signals a process can be sent, named. 信号编号按平台不同（SIGUSR1
 /// 在 Linux 是 10、在 macOS 是 30），映射在运行时做。
-/// Sendable contract: value enum —— 全零参变体，跨线程随值走。
+/// `Raw(number)` is the escape hatch for platform-specific signals not covered
+/// by a named variant. The number is passed to the platform unchanged.
+/// Sendable contract: value enum, including the raw `Int` payload.
 public type sendable Signal {
     Hangup(),
     Interrupt(),
@@ -135,6 +137,7 @@ public type sendable Signal {
     Stop(),
     Kill(),
     Pipe(),
+    Raw(number: Int),
 };
 
 /// I/O redirection configuration for child process stdin/stdout/stderr.
@@ -272,8 +275,8 @@ given ExitStatus {
     public code(self): Option[Int];
     /// Whether the process exited successfully (exit code is 0).
     public is_success(self): Bool;
-    /// Get termination signal number (Some on Unix when killed by signal, None otherwise).
-    public signal(self): Option[Int];
+    /// Get the termination signal (Some on Unix when killed by signal, None otherwise).
+    public signal(self): Option[Signal];
 };
 
 /// String conformance: reports the exit code or the termination signal.
@@ -393,15 +396,25 @@ given Process {
     public take_stderr_pipe(self): Option[StderrPipe];
 };
 
-/// `Eq` for `Signal`: same variant.
+/// Conversion between named signals and platform-native signal numbers.
+given Signal {
+    /// Construct from a platform-native number. A known number becomes the
+    /// corresponding named variant; an unknown number stays `Raw(number)`.
+    public from_raw(number: Int): Signal;
+    /// Get the platform-native signal number. Returns `None` when a named
+    /// variant is unavailable on the current platform.
+    public raw_number(self): Option[Int];
+};
+
+/// `Eq` for `Signal`: the same named variant or identical raw number.
 given Signal: Eq {
-    /// Returns whether `self` and `other` name the same signal.
+    /// Returns whether `self` and `other` name the same signal representation.
     public equals(self, other: Signal): Bool;
 };
 
-/// `ToString` for `Signal`: the variant name.
+/// `ToString` for `Signal`: the variant name, including a raw number.
 given Signal: ToString {
-    /// Return the signal's variant name (`"Terminate"`, `"Kill"`, ...).
+    /// Return a named signal or `"Raw(<number>)"`.
     public to_string(self): String;
 };
 
