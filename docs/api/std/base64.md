@@ -15,22 +15,22 @@ Import the module with `using "std/base64" { ... };`.
 /// multiple of four characters). Never fails.
 public let encode_base64(bytes: []UInt8): String;
 
-/// Encode bytes as URL-safe base64 text (alphabet `-_`, `=` padded). The Go
-/// `base64.URLEncoding` shape -- for the raw-unpadded JWT variant, drop the
-/// `=` tail at the call site. Never fails.
-public let encode_base64_url(bytes: []UInt8): String;
+/// Encode bytes as URL-safe base64 text (alphabet `-_`). `padding = true`
+/// matches Go's `base64.URLEncoding`; `padding = false` matches
+/// `base64.RawURLEncoding`, the JOSE/JWT spelling. Never fails.
+public let encode_base64_url(bytes: []UInt8, padding: Bool = true): String;
 
 /// Decode standard base64 text (alphabet `+/`) back to bytes. Strict: the
-/// length must be a multiple of four, padding only at the tail, and every
-/// other character must be in the alphabet; the message says which and
-/// where.
+/// length must be a multiple of four, padding only at the tail, every other
+/// character must be in the alphabet, and the discarded bits before padding
+/// must be zero (RFC 4648 §3.5 canonical form).
 public let decode_base64(s: String): Result[List[UInt8]];
 
 /// Decode URL-safe base64 text (alphabet `-_`) back to bytes. Strict, the
 /// same rules as `decode_base64`, except that the `=` padding may be omitted
 /// (RFC 4648 §5 -- the JWT/JOSE shape never pads): a tail group of 2 or 3
 /// characters decodes with 2 or 1 implied `=`. Both padded and unpadded input
-/// round-trip `encode_base64_url`, which always pads.
+/// round-trip the corresponding `padding` choice of `encode_base64_url`.
 public let decode_base64_url(s: String): Result[List[UInt8]];
 ```
 

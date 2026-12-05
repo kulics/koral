@@ -6,12 +6,12 @@ using "std" { ... };
 // Access via: using "std/base64" { ... };
 //
 // Two alphabets: the standard RFC 4648 one (+/) and the URL-safe one (-_).
-// Encoding always pads both to a multiple of four characters (Go's
-// `base64.URLEncoding` shape). Decoding is strict like `decode_hex`: the
-// alphabet is exactly the one the called pair names, padding only where
-// padding goes, and the message says which and where -- the URL pair is the
-// one leniency: `decode_base64_url` accepts unpadded input too (JWT & co.
-// never pad; RFC 4648 §5 allows omitting padding).
+// Standard encoding always pads to a multiple of four characters. URL-safe
+// encoding defaults to the padded Go `base64.URLEncoding` shape and can omit
+// padding with `padding = false`, matching `base64.RawURLEncoding`.
+// Decoding is strict like `decode_hex`: the alphabet is exactly the one the
+// called pair names, padding only where padding goes, and discarded trailing
+// bits must be zero. The URL pair accepts either padded or raw-unpadded input.
 //
 // Four free functions and nothing else, mirroring the hex module's
 // bytes<->text codec family (`encode_<fmt>`/`decode_<fmt>`).
@@ -94,10 +94,13 @@ public let encode_base64(bytes: []UInt8): String = {
     return out.to_string();
 };
 
-/// Encode bytes as URL-safe base64 text (alphabet `-_`, `=` padded). The Go
-/// `base64.URLEncoding` shape -- for the raw-unpadded JWT variant, drop the
-/// `=` tail at the call site. Never fails.
-public let encode_base64_url(bytes: []UInt8): String = {
+/// Encode bytes as URL-safe base64 text (alphabet `-_`). `padding = true`
+/// matches Go's `base64.URLEncoding`; `padding = false` matches
+/// `base64.RawURLEncoding`, the JOSE/JWT spelling. Never fails.
+public let encode_base64_url(
+    bytes: []UInt8,
+    padding: Bool = true,
+): String = {
     let count = bytes.count();
     let mutable out = StringBuilder.new();
     let mutable i = 0;
@@ -116,8 +119,10 @@ public let encode_base64_url(bytes: []UInt8): String = {
         let b0 = UInt(bytes[i]);
         out.push_byte(url_char(b0 >> 2));
         out.push_byte(url_char((b0 & 3) << 4));
-        out.push_byte(UInt8(61));
-        out.push_byte(UInt8(61));
+        if padding then {
+            out.push_byte(UInt8(61));
+            out.push_byte(UInt8(61));
+        };
     };
     if rest == 2 then {
         let b0 = UInt(bytes[i]);
@@ -125,7 +130,9 @@ public let encode_base64_url(bytes: []UInt8): String = {
         out.push_byte(url_char(b0 >> 2));
         out.push_byte(url_char(((b0 & 3) << 4) | (b1 >> 4)));
         out.push_byte(url_char((b1 & 15) << 2));
-        out.push_byte(UInt8(61));
+        if padding then {
+            out.push_byte(UInt8(61));
+        };
     };
     return out.to_string();
 };
@@ -163,9 +170,9 @@ private let url_char(sextet: UInt): UInt8 = {
 };
 
 /// Decode standard base64 text (alphabet `+/`) back to bytes. Strict: the
-/// length must be a multiple of four, padding only at the tail, and every
-/// other character must be in the alphabet; the message says which and
-/// where.
+/// length must be a multiple of four, padding only at the tail, every other
+/// character must be in the alphabet, and the discarded bits before padding
+/// must be zero (RFC 4648 §3.5 canonical form).
 public let decode_base64(s: String): Result[List[UInt8]] = {
     let input = s.as_bytes();
     let count = input.count();
@@ -238,11 +245,21 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
                 "decode_base64: invalid character at offset \(body + 1)",
             );
         };
+        if pad == 2 and (b & 15) != 0 then {
+            return Result[List[UInt8]].Error(
+                "decode_base64: non-zero trailing bits at offset \(body + 1)",
+            );
+        };
         out[o] = UInt8((a << 2) | (b >> 4));
         if pad == 1 then {
             let c = std_value(input[body + 2]) or else {
                 return Result[List[UInt8]].Error(
                     "decode_base64: invalid character at offset \(body + 2)",
+                );
+            };
+            if (c & 3) != 0 then {
+                return Result[List[UInt8]].Error(
+                    "decode_base64: non-zero trailing bits at offset \(body + 2)",
                 );
             };
             out[o + 1] = UInt8(((b & 15) << 4) | (c >> 2));
@@ -255,7 +272,7 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
 /// same rules as `decode_base64`, except that the `=` padding may be omitted
 /// (RFC 4648 §5 -- the JWT/JOSE shape never pads): a tail group of 2 or 3
 /// characters decodes with 2 or 1 implied `=`. Both padded and unpadded input
-/// round-trip `encode_base64_url`, which always pads.
+/// round-trip the corresponding `padding` choice of `encode_base64_url`.
 public let decode_base64_url(s: String): Result[List[UInt8]] = {
     let input = s.as_bytes();
     let count = input.count();
@@ -334,11 +351,21 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
                 "decode_base64_url: invalid character at offset \(body + 1)",
             );
         };
+        if tail == 2 and (b & 15) != 0 then {
+            return Result[List[UInt8]].Error(
+                "decode_base64_url: non-zero trailing bits at offset \(body + 1)",
+            );
+        };
         out[o] = UInt8((a << 2) | (b >> 4));
         if tail == 3 then {
             let c = url_value(input[body + 2]) or else {
                 return Result[List[UInt8]].Error(
                     "decode_base64_url: invalid character at offset \(body + 2)",
+                );
+            };
+            if (c & 3) != 0 then {
+                return Result[List[UInt8]].Error(
+                    "decode_base64_url: non-zero trailing bits at offset \(body + 2)",
                 );
             };
             out[o + 1] = UInt8(((b & 15) << 4) | (c >> 2));

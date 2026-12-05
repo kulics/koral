@@ -506,12 +506,15 @@ SearchPath 多搜当前目录、spawn 的首 token 搜索受
 `NoDefaultCurrentDirectoryInExePath` 约制；POSIX 上含 `/` 的直连路径不查
 存在与可执行——两处都是这么歪的）。裁定：
 
-- **裸名**按平台程序搜索序找：POSIX 是 PATH；Windows 是应用目录、当前
-  目录（受 `NoDefaultCurrentDirectoryInExePath` 约制）、系统目录、Windows
-  目录、PATH，无扩展名补 `.exe`（有扩展名原样，不做 PATHEXT 展开）。
+- **裸名**按平台程序搜索序找：POSIX 是 PATH；Windows 是 PATH 加
+  `PATHEXT`（缺失时 `.COM;.EXE;.BAT;.CMD`），并以大小写不敏感方式匹配。
+  这与 Python `shutil.which` / Go `os/exec.LookPath` 的主路径一致，不再额外
+  搜应用目录、系统目录和 Windows 目录。Option 不能返回 Go 的
+  `ErrDot` 旁道，因此空/相对 PATH 项产生的隐式 CWD 命中按“不找到”处理；
+  显式 `./name` 仍合法，绝对 PATH 项仍可指向 CWD。
 - **含分隔符的名字**是字面路径：必须真实存在、非目录、可执行（POSIX
-  X_OK），相对路径锚定在调用方工作目录——spawn 设了工作目录就锚定子进程
-  的工作目录，与 exec 语义一致。
+  X_OK）；Windows 也按 `PATHEXT` 补后缀。相对路径锚定在调用方工作目录——
+  spawn 设了工作目录就锚定子进程的工作目录，与 exec 语义一致。
 - **找不到就是 None / spawn 失败**，不存在「返回一个 spawn 跑不起来的
   路径」。
 - 出口路径一律 `/` 规范形（Path 契约），平台拼法只活在 syscall 边界。

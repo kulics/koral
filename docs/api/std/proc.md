@@ -37,14 +37,13 @@ public let is_process_alive(pid: UInt32): Bool;
 
 /// Locate `program` on PATH (or a direct path when it contains a separator),
 /// returning the resolved executable path in the canonical `/` form.
-/// **与 `Command.spawn` 同一套解析**：同一个解析器、同一条搜索序——裸名按
-/// 平台程序搜索序找（POSIX：PATH；Windows：应用目录、系统目录、Windows
-/// 目录、PATH，无扩展名补 `.exe`；**两边都不搜当前目录**——2026-12-04
-/// 卫生，CWD 是 DLL/EXE 劫持面；要跑 CWD 里的写 `./name` 显式相对路径），
-/// 含分隔符的名字是字面
-/// 路径且必须真实可执行（相对路径锚定在调用方；spawn 设了工作目录就锚定
-/// 子进程的工作目录，与 exec 语义一致）。找不到就是 `None`，不会返回一个
-/// spawn 跑不起来的路径。
+/// **与 `Command.spawn` 同一套解析**：裸名按平台的主流命令搜索语义走
+/// PATH；Windows 按 `PATHEXT`（默认 `.COM;.EXE;.BAT;.CMD`）试后缀，POSIX
+/// 要求可执行位。两边都不接受由空/相对 PATH 项隐式落到当前目录的结果
+///（Go 的 ErrDot 安全语义）；要跑 CWD 里的程序应写 `./name`。含分隔符的
+/// 名字是显式路径，Windows 仍按 `PATHEXT` 补后缀，POSIX 检查 X_OK；相对
+/// 路径锚定调用方工作目录，spawn 有工作目录时锚定子进程工作目录。找不到
+/// 返回 `None`。
 public let find_program(program: String): Option[Path];
 
 /// Convenience: synchronously execute a command and return only the exit status.

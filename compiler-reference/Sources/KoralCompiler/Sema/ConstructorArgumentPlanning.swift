@@ -226,8 +226,39 @@ extension TypeChecker {
       return .typeConstruction(
         identifier: identifier, typeArgs: typeArgs,
         arguments: hoistTypedArgs(arguments, writtenOrder: writtenOrder), type: type)
+    case .enumConstruction(let type, let caseName, let arguments):
+      return .enumConstruction(
+        type: type, caseName: caseName,
+        arguments: hoistTypedArgs(arguments, writtenOrder: writtenOrder))
+    case .staticMethodCall(
+      let baseType, let methodName, let typeArgs, let methodTypeArgs, let arguments, let type):
+      return .staticMethodCall(
+        baseType: baseType, methodName: methodName, typeArgs: typeArgs,
+        methodTypeArgs: methodTypeArgs,
+        arguments: hoistTypedArgs(arguments, writtenOrder: writtenOrder), type: type)
     default:
       return node
+    }
+  }
+
+  /// Run a call builder through the one planner stack frame it owns. Static
+  /// calls do not pass through the ordinary `.call` node, so they need this
+  /// wrapper at their expression entry point as well.
+  func withWrittenArgumentOrder(
+    _ build: () throws -> TypedExpressionNode
+  ) throws -> TypedExpressionNode {
+    let initialDepth = argWrittenOrderStack.count
+    do {
+      let node = try build()
+      if argWrittenOrderStack.count > initialDepth {
+        return seatTypedCallResult(node)
+      }
+      return node
+    } catch {
+      if argWrittenOrderStack.count > initialDepth {
+        argWrittenOrderStack.removeLast(argWrittenOrderStack.count - initialDepth)
+      }
+      throw error
     }
   }
 
@@ -411,32 +442,38 @@ extension TypeChecker {
       guard let template = currentScope.genericStructTemplate(defId: tplDefId) else {
         throw SemanticError.undefinedType(Type.spelling(tplDefId))
       }
-      return try inferGenericStructStaticMethodCall(
-        template: template,
-        typeName: Type.spelling(tplDefId),
-        resolvedTypeArgs: args,
-        methodName: "default",
-        callArgs: []
-      )
+      return try withWrittenArgumentOrder {
+        try inferGenericStructStaticMethodCall(
+          template: template,
+          typeName: Type.spelling(tplDefId),
+          resolvedTypeArgs: args,
+          methodName: "default",
+          callArgs: []
+        )
+      }
     case .genericEnum(let tplDefId, let args):
       guard let template = currentScope.genericEnumTemplate(defId: tplDefId) else {
         throw SemanticError.undefinedType(Type.spelling(tplDefId))
       }
-      return try inferGenericEnumStaticMethodCall(
-        template: template,
-        typeName: Type.spelling(tplDefId),
-        resolvedTypeArgs: args,
-        methodName: "default",
-        callArgs: []
-      )
+      return try withWrittenArgumentOrder {
+        try inferGenericEnumStaticMethodCall(
+          template: template,
+          typeName: Type.spelling(tplDefId),
+          resolvedTypeArgs: args,
+          methodName: "default",
+          callArgs: []
+        )
+      }
     default:
-      return try inferConcreteTypeStaticMethodCall(
-        type: type,
-        typeName: defaultFactoryTypeName(for: type),
-        resolvedTypeArgs: [],
-        methodName: "default",
-        callArgs: []
-      )
+      return try withWrittenArgumentOrder {
+        try inferConcreteTypeStaticMethodCall(
+          type: type,
+          typeName: defaultFactoryTypeName(for: type),
+          resolvedTypeArgs: [],
+          methodName: "default",
+          callArgs: []
+        )
+      }
     }
   }
 

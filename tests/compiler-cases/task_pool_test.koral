@@ -108,7 +108,20 @@ let main(): Void = {
         i = i + 1;
     };
     pool.close();
-    assert(pool.run(() => {}).is_error(), "run after close errors");
+    when pool.run(() => {}) in {
+        .Ok(_) then panic("run after close must error"),
+        .Error(e) then {
+            assert(e.message() == "task pool closed", "typed error text");
+            if e is pool_error: TaskPoolError then {
+                when pool_error in {
+                    .Closed() then {},
+                    .WorkerWaitFailed(_) then panic("closed pool must classify Closed"),
+                };
+            } else {
+                panic("TaskPool.run must return TaskPoolError");
+            };
+        },
+    };
     let _ = pool.wait().unwrap();
     assert(drained.load() == 10, "close drains queued work before termination");
     // 二次 close / 二次 wait 幂等。

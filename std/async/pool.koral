@@ -247,6 +247,29 @@ given BatchCompletion {
 // TaskPool
 // ============================================================================
 
+/// Typed failures returned by `TaskPool`: submitting to a closed pool, or
+/// failing to join one of the pool's worker threads. The worker error remains
+/// available through `Error.source`.
+public type sendable TaskPoolError {
+    Closed(),
+    WorkerWaitFailed(cause: Error),
+};
+
+/// Error implementation for `TaskPoolError`, preserving a worker-join cause.
+given TaskPoolError: Error {
+    /// Stable human-readable text for the failing operation.
+    public message(self): String = when self in {
+        .Closed() then "task pool closed",
+        .WorkerWaitFailed(_) then "failed to wait task pool worker",
+    };
+
+    /// Closed pools have no wrapped cause; worker join failures retain it.
+    public source(self): Option[Error] = when self in {
+        .Closed() then Option[Error].None(),
+        .WorkerWaitFailed(cause) then Option[Error].Some(cause),
+    };
+};
+
 /// 任务池：N 个工位线程 + 全局工作队列——海量并发的标准形态（经典 thread
 /// pool 的 Koral 形态；池住的是工位 OS 线程，旅行的是工作项）。工位 =
 /// Task.parallel 根体（每条独占一条 OS 线程 = 一个线程组）；工作项 =
@@ -355,7 +378,7 @@ given TaskPool {
         self.tracker.enter();
         if not self.queue.begin_submission() then {
             self.tracker.leave();
-            return Result[Void].Error("task pool closed");
+            return Result[Void].Error(TaskPoolError.Closed());
         };
         self.queue.send(item);
         self.queue.end_submission();
@@ -398,8 +421,10 @@ given TaskPool {
             let result = self.handles.get(i).unwrap().wait();
             when result in {
                 .Ok(_) then {},
-                .Error(_) then {
-                    outcome = Result[Void].Error("failed to wait task pool worker");
+                .Error(cause) then {
+                    outcome = Result[Void].Error(
+                        TaskPoolError.WorkerWaitFailed(cause),
+                    );
                 },
             };
             i = i + 1;

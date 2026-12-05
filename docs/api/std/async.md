@@ -50,6 +50,14 @@ public let available_parallelism(): Int;
 /// from one thread, then spawn(); a Task handle is handed off, not shared.
 public type unsafe sendable mutable Task;
 
+/// Typed failures returned by `TaskPool`: submitting to a closed pool, or
+/// failing to join one of the pool's worker threads. The worker error remains
+/// available through `Error.source`.
+public type sendable TaskPoolError {
+    Closed(),
+    WorkerWaitFailed(cause: Error),
+};
+
 /// 任务池：N 个工位线程 + 全局工作队列——海量并发的标准形态（经典 thread
 /// pool 的 Koral 形态；池住的是工位 OS 线程，旅行的是工作项）。工位 =
 /// Task.parallel 根体（每条独占一条 OS 线程 = 一个线程组）；工作项 =
@@ -120,6 +128,14 @@ given Task {
     /// Create a thread and return a Thread handle.
     /// Panics on failure.
     public spawn(self): Thread;
+};
+
+/// Error implementation for `TaskPoolError`, preserving a worker-join cause.
+given TaskPoolError: Error {
+    /// Stable human-readable text for the failing operation.
+    public message(self): String;
+    /// Closed pools have no wrapped cause; worker join failures retain it.
+    public source(self): Option[Error];
 };
 
 /// 建池、提交工作项、收口与收尾：kind = 工位（new 时定死），工作项 = sendable

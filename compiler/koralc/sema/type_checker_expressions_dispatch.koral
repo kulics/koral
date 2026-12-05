@@ -1399,50 +1399,42 @@ given TypeChecker {
                     ),
                     .None() then false,
                 } else false;
-                // An enum-case construction plans its arguments exactly like
-                // the explicit `Type.Case(...)` spelling: labels are matched,
-                // omitted named parameters fill from their declared defaults,
-                // and a missing one is one diagnostic. Without this step a
-                // defaulted `.Case()` reached codegen with fewer arguments
-                // than payload fields.
                 let written_args_copy = args_copy;
-                if implicit_member_is_enum_case then {
-                    when expected in {
-                        .Some(expected_type) then {
-                            let param_specs = self.get_enum_case_param_specs(
-                                expected_type,
-                                member_name,
-                            );
-                            args_copy = self.normalize_constructor_call_args(
-                                args_copy,
-                                param_specs,
-                                param_types,
-                                ".\(member_name)",
-                                expr_span(expr),
-                            ) or else {
-                                return self.empty_typed_block(Type.Unknown());
-                            };
-                        },
-                        .None() then {},
-                    };
+                // Implicit members are calls, not a special argument dialect:
+                // enum cases and static methods both use the same label/default
+                // planner as their explicit spellings. A default expression is
+                // materialized in declaration order, while written expressions
+                // retain source evaluation order below.
+                let mutable implicit_param_specs = when implicit_static_receiver_opt in {
+                    .Some(_) then self.resolve_static_call_param_specs(
+                        implicit_static_type_name,
+                        member_name,
+                    ),
+                    .None() then when expected in {
+                        .Some(expected_type) then if implicit_member_is_enum_case then {
+                            self.get_enum_case_param_specs(expected_type, member_name)
+                        } else List[FunctionParamSpec].new(),
+                        .None() then List[FunctionParamSpec].new(),
+                    },
                 };
-                // 隐式静态调用与种子同一契约：**不填默认参数**、实参数必须
-                // 与形参数相等（枚举构造独享默认填充，见上）。缺省的命名参数
-                // 要省写法就显式 `.new(capacity = 0)`。此处不查会在 MIR 校验
-                // 期以「call carries 0 argument(s)」裸崩——文案与种子对齐
-                // （`Invalid argument count for function X: expected N, got M`）。
-                if not implicit_member_is_enum_case then {
-                    when implicit_static_receiver_opt in {
-                        .Some(_) then {
-                            if args_copy.count() != param_types.count() then {
-                                self.push_diagnostic(
-                                    "Invalid argument count for function \(member_name): expected \(param_types.count()), got \(args_copy.count())",
-                                    expr_span(expr),
-                                );
-                                return self.empty_typed_block(Type.Unknown());
-                            };
-                        },
-                        .None() then {},
+                if implicit_member_is_enum_case or implicit_static_receiver_opt is .Some(_) then {
+                    implicit_param_specs = self.normalize_param_specs_for_count(
+                        implicit_param_specs,
+                        param_types.count(),
+                    );
+                    if implicit_param_specs.is_empty() and not param_types.is_empty() then {
+                        implicit_param_specs = self.positional_param_specs_for_count(
+                            param_types.count(),
+                        );
+                    };
+                    args_copy = self.normalize_constructor_call_args(
+                        args_copy,
+                        implicit_param_specs,
+                        param_types,
+                        ".\(member_name)",
+                        expr_span(expr),
+                    ) or else {
+                        return self.empty_typed_block(Type.Unknown());
                     };
                 };
                 let typed_args = self.check_implicit_member_args(
@@ -1453,14 +1445,11 @@ given TypeChecker {
                         expr_span(expr),
                     ) else Option[SourceSpan].None(),
                 );
-                let hoisted_member_args = when implicit_member_is_enum_case in {
-                    true then self.hoist_written_arg_order(
-                        written_args_copy,
-                        args_copy,
-                        typed_args,
-                    ),
-                    false then typed_args,
-                };
+                let hoisted_member_args = self.hoist_written_arg_order(
+                    written_args_copy,
+                    args_copy,
+                    typed_args,
+                );
                 let lowered = self.lower_implicit_member_expr_from_typed_args(
                     implicit_static_receiver_opt,
                     member_name,

@@ -2646,8 +2646,9 @@ extension TypeChecker {
       return .blockExpression(statements: [stmt], tailExpression: nil, type: blockType)
 
     case .call(let callee, let arguments, _):
-      return seatTypedCallResult(
-        try inferCallExpression(callee: callee, arguments: arguments, expectedType: expectedType))
+      return try withWrittenArgumentOrder {
+        try inferCallExpression(callee: callee, arguments: arguments, expectedType: expectedType)
+      }
 
     case .andExpression(let left, let right, _):
       let typedLeft = try inferTypedExpression(left)
@@ -2910,13 +2911,15 @@ extension TypeChecker {
       return try inferMemberPathExpression(baseExpr: baseExpr, path: path)
 
     case .staticMethodCall(let typeName, let typeArgs, let methodName, let arguments, _):
-      return try inferStaticMethodCallExpression(
-        typeName: typeName,
-        typeArgs: typeArgs,
-        methodName: methodName,
-        callArgs: arguments,
-        expectedType: expectedType
-      )
+      return try withWrittenArgumentOrder {
+        try inferStaticMethodCallExpression(
+          typeName: typeName,
+          typeArgs: typeArgs,
+          methodName: methodName,
+          callArgs: arguments,
+          expectedType: expectedType
+        )
+      }
 
     case .typeReference(let typeNode, let span):
       // A bare parenthesized type head: `(*Int)`, `(?Box)`, `((T) -> R)`.
@@ -2927,13 +2930,15 @@ extension TypeChecker {
       return failedExpression()
 
     case .typedStaticMethodCall(let typeNode, let methodName, let methodTypeArgs, let arguments, _):
-      return try inferTypeStaticMethodCallExpression(
-        typeNode: typeNode,
-        methodName: methodName,
-        methodTypeArgs: methodTypeArgs,
-        callArgs: arguments,
-        expectedType: expectedType
-      )
+      return try withWrittenArgumentOrder {
+        try inferTypeStaticMethodCallExpression(
+          typeNode: typeNode,
+          methodName: methodName,
+          methodTypeArgs: methodTypeArgs,
+          callArgs: arguments,
+          expectedType: expectedType
+        )
+      }
 
     case .forExpression(let pattern, let iterable, let body, let guardExpr, _):
       return try inferForExpression(
@@ -4073,14 +4078,16 @@ extension TypeChecker {
 
   private func buildCollectionCtorCall(targetType: Type, count: Int) throws -> TypedExpressionNode {
     let (typeName, typeArgs) = try staticTypeCallParts(for: targetType)
-    return try inferStaticMethodCallExpression(
-      typeName: typeName,
-      typeArgs: typeArgs,
-      methodName: "new",
-      callArgs: [
-        CallArg(label: "capacity", expression: .integerLiteral("\(count)", span: .unknown))
-      ]
-    )
+    return try withWrittenArgumentOrder {
+      try inferStaticMethodCallExpression(
+        typeName: typeName,
+        typeArgs: typeArgs,
+        methodName: "new",
+        callArgs: [
+          CallArg(label: "capacity", expression: .integerLiteral("\(count)", span: .unknown))
+        ]
+      )
+    }
   }
 
   private func staticTypeCallParts(for type: Type) throws -> (name: String, args: [TypeNode]) {
@@ -4200,7 +4207,6 @@ extension TypeChecker {
     expectedType: Type?,
     span: SourceSpan
   ) throws -> TypedExpressionNode {
-    let arguments = callArgs.compactMap { $0.expression }
     // 1. Check if we have an expected type
     guard let expected = expectedType else {
       throw SemanticError(
@@ -4213,7 +4219,7 @@ extension TypeChecker {
     if let result = try resolveImplicitEnumCase(
       memberName: memberName,
       callArgs: callArgs,
-      arguments: arguments,
+      arguments: callArgs.compactMap { $0.expression },
       expectedType: expected,
       span: span
     ) {
@@ -4223,7 +4229,7 @@ extension TypeChecker {
     // 3. Try to resolve as static method
     if let result = try resolveImplicitStaticMethod(
       memberName: memberName,
-      arguments: arguments,
+      callArgs: callArgs,
       expectedType: expected,
       span: span
     ) {
@@ -4330,236 +4336,170 @@ extension TypeChecker {
   /// Resolves an implicit member expression as a static method call
   private func resolveImplicitStaticMethod(
     memberName: String,
-    arguments: [ExpressionNode],
+    callArgs: [CallArg],
     expectedType: Type,
     span: SourceSpan
   ) throws -> TypedExpressionNode? {
-    // Look up static method based on the expected type
     switch expectedType {
-    case .structure(let defId):
-      let typeName = context.getName(defId) ?? ""
+    case .structure:
       guard let methodSym = rawDeclaredMethod(on: expectedType, name: memberName) else {
         return nil
       }
-      
-      // Check if it's a static method
-      guard case .function(let params, let returnType, _) = methodSym.type else {
-        return nil
-      }
-      let isStatic = !isReceiverStyleMethod(methodSym)
-      guard isStatic else { return nil }
-      // unsafe 契约准入（docs/design/unsafe-design.md §B1）：隐式静态调用与
-      // 显式静态调用同一条规则，按声明的 DefId 判标记。
-      try requireUnsafeForCall(methodSym.defId, name: memberName, span: span)
-      
-      // Check if return type matches expected type
-      guard typesEquivalentForComparison(returnType, expectedType) else {
-        return nil
-      }
-      
-      // Type check arguments
-      if arguments.count != params.count {
-        throw SemanticError.invalidArgumentCount(
-          function: memberName,
-          expected: params.count,
-          got: arguments.count
-        )
-      }
-      
-      var typedArgs: [TypedExpressionNode] = []
-      for (arg, param) in zip(arguments, params) {
-        var typedArg = try inferTypedExpression(arg, expectedType: param.type)
-        typedArg = try coerceLiteral(typedArg, to: param.type, span: arg.span)
-        if typedArg.type != .error && param.type != .error
-          && (typedArg.type != param.type || !sendableSlotsCompatible(typedArg.type, param.type)) {
-          throw SemanticError.typeMismatch(
-            expected: param.type.description, got: typedArg.type.description)
-        }
-        typedArgs.append(typedArg)
-      }
-      
-      return .staticMethodCall(
-        baseType: expectedType,
+      let meta = methodCallParamMeta(
+        ownerTypeName: methodLabelKey(expectedType),
         methodName: memberName,
-        typeArgs: [],
-        methodTypeArgs: [],
-        arguments: typedArgs,
-        type: returnType
+        fallbackDefId: methodSym.defId,
+        argumentCount: functionParameterCount(methodSym.type)
       )
-      
-    case .`enum`(let defId):
-      let typeName = context.getName(defId) ?? ""
+      return try finishImplicitStaticMethod(
+        memberName: memberName,
+        callArgs: callArgs,
+        expectedType: expectedType,
+        typeArgs: [],
+        methodSym: methodSym,
+        parameterNames: meta.names,
+        parameterIsNamed: meta.isNamed,
+        parameterDefaults: meta.defaults,
+        span: span
+      )
+
+    case .`enum`:
       guard let methods = extensionMethods[context.methodOwner(of: expectedType)],
             let methodSym = methods[memberName] else {
         return nil
       }
-      
-      // Check if it's a static method
-      guard case .function(let params, let returnType, _) = methodSym.type else {
-        return nil
-      }
-      let isStatic = !isReceiverStyleMethod(methodSym)
-      guard isStatic else { return nil }
-      // unsafe 契约准入（docs/design/unsafe-design.md §B1）：隐式静态调用与
-      // 显式静态调用同一条规则，按声明的 DefId 判标记。
-      try requireUnsafeForCall(methodSym.defId, name: memberName, span: span)
-      
-      // Check if return type matches expected type
-      guard typesEquivalentForComparison(returnType, expectedType) else {
-        return nil
-      }
-      
-      // Type check arguments
-      if arguments.count != params.count {
-        throw SemanticError.invalidArgumentCount(
-          function: memberName,
-          expected: params.count,
-          got: arguments.count
-        )
-      }
-      
-      var typedArgs: [TypedExpressionNode] = []
-      for (arg, param) in zip(arguments, params) {
-        var typedArg = try inferTypedExpression(arg, expectedType: param.type)
-        typedArg = try coerceLiteral(typedArg, to: param.type, span: arg.span)
-        if typedArg.type != .error && param.type != .error
-          && (typedArg.type != param.type || !sendableSlotsCompatible(typedArg.type, param.type)) {
-          throw SemanticError.typeMismatch(
-            expected: param.type.description, got: typedArg.type.description)
-        }
-        typedArgs.append(typedArg)
-      }
-      
-      return .staticMethodCall(
-        baseType: expectedType,
+      let meta = methodCallParamMeta(
+        ownerTypeName: methodLabelKey(expectedType),
         methodName: memberName,
-        typeArgs: [],
-        methodTypeArgs: [],
-        arguments: typedArgs,
-        type: returnType
+        fallbackDefId: methodSym.defId,
+        argumentCount: functionParameterCount(methodSym.type)
       )
-      
+      return try finishImplicitStaticMethod(
+        memberName: memberName,
+        callArgs: callArgs,
+        expectedType: expectedType,
+        typeArgs: [],
+        methodSym: methodSym,
+        parameterNames: meta.names,
+        parameterIsNamed: meta.isNamed,
+        parameterDefaults: meta.defaults,
+        span: span
+      )
+
     case .genericStruct(let tplDefId, let typeArgs):
       guard let extensions = genericExtensionMethods[context.methodOwner(of: expectedType)],
             let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: typeArgs, context: context) }) else {
         return nil
       }
-      
-      // Check if it's a static method
-      let isStatic = ext.method.parameters.isEmpty || ext.method.parameters[0].name != "self"
-      guard isStatic else { return nil }
-      // Resolve the method with type arguments
-              let methodSym = try resolveGenericExtensionMethod(
+      let methodSym = try resolveGenericExtensionMethod(
         baseType: expectedType,
         templateName: Type.spelling(tplDefId),
         typeArgs: typeArgs,
         methodInfo: ext
       )
-      // unsafe 契约准入（docs/design/unsafe-design.md §B1）：隐式静态调用与
-      // 显式静态调用同一条规则，按声明的 DefId 判标记。
-      try requireUnsafeForCall(methodSym.defId, name: memberName, span: span)
-      
-      guard case .function(let params, let returnType, _) = methodSym.type else {
-        return nil
-      }
-      
-      // Check if return type matches expected type (allowing Self substitution)
-      guard typesEquivalentForComparison(returnType, expectedType) else {
-        return nil
-      }
-      
-      // Type check arguments
-      if arguments.count != params.count {
-        throw SemanticError.invalidArgumentCount(
-          function: memberName,
-          expected: params.count,
-          got: arguments.count
-        )
-      }
-      
-      var typedArgs: [TypedExpressionNode] = []
-      for (arg, param) in zip(arguments, params) {
-        var typedArg = try inferTypedExpression(arg, expectedType: param.type)
-        typedArg = try coerceLiteral(typedArg, to: param.type, span: arg.span)
-        if typedArg.type != .error && param.type != .error
-          && (typedArg.type != param.type || !sendableSlotsCompatible(typedArg.type, param.type)) {
-          throw SemanticError.typeMismatch(
-            expected: param.type.description, got: typedArg.type.description)
-        }
-        typedArgs.append(typedArg)
-      }
-      
-      return .staticMethodCall(
-        baseType: expectedType,
-        methodName: memberName,
-        typeArgs: typeArgs,
-        methodTypeArgs: [],
-        arguments: typedArgs,
-        type: returnType
+      let meta = callParamMeta(
+        from: ext.method.parameters.map {
+          (name: $0.name, named: $0.named, defaultValue: $0.defaultValue)
+        },
+        argumentCount: functionParameterCount(methodSym.type)
       )
-      
+      return try finishImplicitStaticMethod(
+        memberName: memberName,
+        callArgs: callArgs,
+        expectedType: expectedType,
+        typeArgs: typeArgs,
+        methodSym: methodSym,
+        parameterNames: meta.names,
+        parameterIsNamed: meta.isNamed,
+        parameterDefaults: meta.defaults,
+        span: span
+      )
+
     case .genericEnum(let tplDefId, let typeArgs):
       guard let extensions = genericExtensionMethods[context.methodOwner(of: expectedType)],
             let ext = extensions.first(where: { $0.method.name == memberName  && $0.applies(toTypeArgs: typeArgs, context: context) }) else {
         return nil
       }
-      
-      // Check if it's a static method
-      let isStatic = ext.method.parameters.isEmpty || ext.method.parameters[0].name != "self"
-      guard isStatic else { return nil }
-      // Resolve the method with type arguments
-              let methodSym = try resolveGenericExtensionMethod(
+      let methodSym = try resolveGenericExtensionMethod(
         baseType: expectedType,
         templateName: Type.spelling(tplDefId),
         typeArgs: typeArgs,
         methodInfo: ext
       )
-      // unsafe 契约准入（docs/design/unsafe-design.md §B1）：隐式静态调用与
-      // 显式静态调用同一条规则，按声明的 DefId 判标记。
-      try requireUnsafeForCall(methodSym.defId, name: memberName, span: span)
-      
-      guard case .function(let params, let returnType, _) = methodSym.type else {
-        return nil
-      }
-      
-      // Check if return type matches expected type (allowing Self substitution)
-      guard typesEquivalentForComparison(returnType, expectedType) else {
-        return nil
-      }
-      
-      // Type check arguments
-      if arguments.count != params.count {
-        throw SemanticError.invalidArgumentCount(
-          function: memberName,
-          expected: params.count,
-          got: arguments.count
-        )
-      }
-      
-      var typedArgs: [TypedExpressionNode] = []
-      for (arg, param) in zip(arguments, params) {
-        var typedArg = try inferTypedExpression(arg, expectedType: param.type)
-        typedArg = try coerceLiteral(typedArg, to: param.type, span: arg.span)
-        if typedArg.type != .error && param.type != .error
-          && (typedArg.type != param.type || !sendableSlotsCompatible(typedArg.type, param.type)) {
-          throw SemanticError.typeMismatch(
-            expected: param.type.description, got: typedArg.type.description)
-        }
-        typedArgs.append(typedArg)
-      }
-      
-      return .staticMethodCall(
-        baseType: expectedType,
-        methodName: memberName,
-        typeArgs: typeArgs,
-        methodTypeArgs: [],
-        arguments: typedArgs,
-        type: returnType
+      let meta = callParamMeta(
+        from: ext.method.parameters.map {
+          (name: $0.name, named: $0.named, defaultValue: $0.defaultValue)
+        },
+        argumentCount: functionParameterCount(methodSym.type)
       )
-      
+      return try finishImplicitStaticMethod(
+        memberName: memberName,
+        callArgs: callArgs,
+        expectedType: expectedType,
+        typeArgs: typeArgs,
+        methodSym: methodSym,
+        parameterNames: meta.names,
+        parameterIsNamed: meta.isNamed,
+        parameterDefaults: meta.defaults,
+        span: span
+      )
+
     default:
       return nil
     }
+  }
+
+  private func functionParameterCount(_ type: Type) -> Int {
+    guard case .function(let parameters, _, _) = type else { return 0 }
+    return parameters.count
+  }
+
+  private func finishImplicitStaticMethod(
+    memberName: String,
+    callArgs: [CallArg],
+    expectedType: Type,
+    typeArgs: [Type],
+    methodSym: Symbol,
+    parameterNames: [String],
+    parameterIsNamed: [Bool],
+    parameterDefaults: [ExpressionNode?],
+    span: SourceSpan
+  ) throws -> TypedExpressionNode? {
+    guard case .function(let parameters, let returnType, _) = methodSym.type,
+          !isReceiverStyleMethod(methodSym),
+          typesEquivalentForComparison(returnType, expectedType) else {
+      return nil
+    }
+
+    try requireUnsafeForCall(methodSym.defId, name: memberName, span: span)
+    let plan = try planConstructorArguments(
+      callArgs,
+      fieldNames: parameterNames,
+      fieldIsNamed: parameterIsNamed,
+      fieldDefaults: parameterDefaults,
+      constructorDescription: ".\(memberName)"
+    )
+    let members = parameters.indices.map { index in
+      (
+        name: parameterNames[index],
+        type: parameters[index].type,
+        named: parameterIsNamed[index],
+        defaultValue: parameterDefaults[index]
+      )
+    }
+    let typedArgs = try typeCheckConstructorArguments(
+      plan: plan,
+      members: members,
+      constructorDescription: ".\(memberName)"
+    )
+    return .staticMethodCall(
+      baseType: expectedType,
+      methodName: memberName,
+      typeArgs: typeArgs,
+      methodTypeArgs: [],
+      arguments: typedArgs,
+      type: returnType
+    )
   }
 }
 

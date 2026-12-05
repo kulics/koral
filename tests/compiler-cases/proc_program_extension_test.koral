@@ -1,0 +1,90 @@
+// EXPECT: proc_program_lookup_ok
+
+using "std" { ... };
+using "std/os" { ... };
+using "std/proc" { ... };
+
+let main(): Int = {
+    let argv = args();
+    if argv.count() > 1 then {
+        return 0;
+    };
+
+    let work = create_temp_dir(temp_dir(), prefix = "proc_program_ext_").expect(
+        "create program lookup work directory",
+    );
+    let old_path = env("PATH") or else "";
+    let old_pathext = env("PATHEXT");
+    let separator = if is_windows_host() then ";" else ":";
+    let stem = if is_windows_host() then "koral_program_ext_probe" else "koral_program_ext_probe";
+    let binary_name = if is_windows_host() then stem + ".exe" else stem;
+    let binary_path = work.join(binary_name);
+    copy_file(argv[0], to = binary_path).expect("copy lookup probe");
+    if not is_windows_host() then {
+        set_permissions(binary_path, Permission.from_mode(0o755)).expect(
+            "make lookup probe executable",
+        );
+    };
+    set_env("PATH", work.to_string() + separator + old_path).expect(
+        "prepend lookup probe directory",
+    );
+
+    when find_program(stem) in {
+        .Some(path) then {
+            assert(
+                path.to_string().to_ascii_lowercase().contains(
+                    binary_name.to_ascii_lowercase(),
+                ),
+                "bare lookup must honor the platform executable suffix",
+            );
+        },
+        .None() then panic("bare executable lookup failed"),
+    };
+    when find_program(work.join(stem).to_string()) in {
+        .Some(_) then {},
+        .None() then panic("direct extensionless lookup failed"),
+    };
+
+    let child_args = List[String].new();
+    child_args.push("--child");
+    when run_command(stem, child_args) in {
+        .Ok(status) then assert(status.is_success(), "resolved executable must spawn"),
+        .Error(e) then panic("resolved executable failed to spawn: \(e.message())"),
+    };
+
+    if is_windows_host() then {
+        set_env("PATHEXT", ".CMD;.EXE").expect("set PATHEXT probe order");
+        let script_path = work.join(stem + ".cmd");
+        write_text_file(
+            script_path,
+            content = "@echo off\r\n@echo koral_pathext_ok\r\n",
+        ).expect("write PATHEXT probe");
+        when find_program(stem) in {
+            .Some(path) then assert(
+                path.to_string().to_ascii_lowercase().contains(".cmd"),
+                "PATHEXT order must prefer the resolved suffix",
+            ),
+            .None() then panic("PATHEXT did not resolve .cmd"),
+        };
+        when run_command_output(stem, List[String].new()) in {
+            .Ok(output) then assert(
+                output.stdout_text_lossy().contains("koral_pathext_ok"),
+                ".cmd winner must execute through cmd.exe",
+            ),
+            .Error(e) then panic("PATHEXT program did not spawn: \(e.message())"),
+        };
+    };
+
+    set_env("PATH", old_path).expect("restore PATH");
+    when old_pathext in {
+        .Some(value) then {
+            set_env("PATHEXT", value).expect("restore PATHEXT");
+        },
+        .None() then {
+            let _ = remove_env("PATHEXT");
+        },
+    };
+    remove_dir_all(work).expect("remove program lookup work directory");
+    println("proc_program_lookup_ok");
+    return 0;
+};

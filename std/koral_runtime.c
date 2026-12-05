@@ -3454,9 +3454,26 @@ static char* koral_win_slash_utf8(const wchar_t* wpath) {
     return utf8;
 }
 
-// Try `dir + base` (and the caller's `base` spelling) and report the first
-// real file. Returns malloc'd UTF-8 or NULL.
-static char* koral_win_try_candidate(const wchar_t* dir, const wchar_t* base) {
+static int koral_win_is_absolute(const wchar_t* path) {
+    if (!path || !path[0]) return 0;
+    return path[0] == L'\\' || path[0] == L'/' ||
+           (path[1] != L'\0' && path[1] == L':');
+}
+
+static int koral_win_has_extension(const wchar_t* path) {
+    const wchar_t* base = wcsrchr(path, L'\\');
+    const wchar_t* slash = wcsrchr(path, L'/');
+    if (!base || (slash && slash > base)) base = slash;
+    base = base ? base + 1 : path;
+    const wchar_t* dot = wcsrchr(base, L'.');
+    return dot != NULL && dot != base;
+}
+
+// Try the exact spelling of `dir + base`. Returns malloc'd UTF-8 or NULL.
+static char* koral_win_try_exact_candidate(
+    const wchar_t* dir,
+    const wchar_t* base
+) {
     wchar_t cand[MAX_PATH * 4];
     if (dir && dir[0]) {
         if (_snwprintf(cand, MAX_PATH * 4, L"%s\\%s", dir, base) > 0 &&
@@ -3472,6 +3489,75 @@ static char* koral_win_try_candidate(const wchar_t* dir, const wchar_t* base) {
     return NULL;
 }
 
+// Windows command lookup uses PATHEXT, as Python's shutil.which and Go's
+// os/exec.LookPath do. A suffixed name is first tried literally, then with
+// PATHEXT suffixes. Extensionless names do not resolve to extensionless files.
+static char* koral_win_try_program_candidates(
+    const wchar_t* dir,
+    const wchar_t* base,
+    const wchar_t* pathext
+) {
+    if (koral_win_has_extension(base)) {
+        char* exact = koral_win_try_exact_candidate(dir, base);
+        if (exact) return exact;
+    }
+
+    const wchar_t* p = pathext;
+    while (p && *p) {
+        while (*p == L';') p++;
+        if (!*p) break;
+        const wchar_t* end = wcschr(p, L';');
+        size_t ext_len = end ? (size_t)(end - p) : wcslen(p);
+        wchar_t candidate_name[MAX_PATH * 4];
+        size_t base_len = wcslen(base);
+        if (base_len + ext_len < (MAX_PATH * 4)) {
+            memcpy(candidate_name, base, base_len * sizeof(wchar_t));
+            const wchar_t* ext = p;
+            size_t written = base_len;
+            if (ext_len > 0 && ext[0] != L'.') {
+                candidate_name[written++] = L'.';
+            }
+            memcpy(candidate_name + written, ext, ext_len * sizeof(wchar_t));
+            candidate_name[written + ext_len] = L'\0';
+            char* hit = koral_win_try_exact_candidate(dir, candidate_name);
+            if (hit) return hit;
+        }
+        if (!end) break;
+        p = end;
+    }
+    return NULL;
+}
+
+static wchar_t* koral_win_environment_value(
+    char* const* envp,
+    const char* name
+) {
+    if (envp) {
+        size_t n = strlen(name);
+        for (int i = 0; envp[i]; i++) {
+            if (_strnicmp(envp[i], name, (unsigned int)n) == 0 &&
+                envp[i][n] == '=') {
+                return __koral_utf8_to_wide(envp[i] + n + 1);
+            }
+        }
+        return NULL;
+    }
+
+    wchar_t wname[64];
+    int count = MultiByteToWideChar(
+        CP_UTF8, 0, name, -1, wname, (int)(sizeof(wname) / sizeof(wname[0])));
+    if (count == 0) return NULL;
+    DWORD need = GetEnvironmentVariableW(wname, NULL, 0);
+    if (need == 0) return NULL;
+    wchar_t* value = (wchar_t*)malloc(need * sizeof(wchar_t));
+    if (!value) return NULL;
+    if (GetEnvironmentVariableW(wname, value, need) == 0) {
+        free(value);
+        return NULL;
+    }
+    return value;
+}
+
 static char* __koral_resolve_program(const char* program, char* const* envp, const char* cwd) {
     if (!program || !program[0]) {
         errno = ENOENT;
@@ -3484,9 +3570,9 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
     int rooted = wname[0] == L'/' || wname[0] == L'\\' ||
                  (wname[0] != L'\0' && wname[1] == L':');
 
-    // A name with a directory component is a literal path -- no search, no
-    // `.exe` appending -- and must exist to resolve at all (the POSIX side
-    // checks the same way). Relative spellings anchor where the child's
+    // A name with a directory component is a literal path -- no PATH
+    // directory search, but Windows PATHEXT candidates still apply. Relative
+    // spellings anchor where the child's
     // working directory will be, exactly like exec.
     if (has_sep || rooted) {
         wchar_t full[MAX_PATH * 4];
@@ -3515,116 +3601,91 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
         for (wchar_t* p = norm; *p; p++) {
             if (*p == L'/') *p = L'\\';
         }
-        char* result = koral_win_is_file(norm) ? koral_win_slash_utf8(norm) : NULL;
+        wchar_t* wpathext = koral_win_environment_value(envp, "PATHEXT");
+        if (!wpathext || !wpathext[0]) {
+            free(wpathext);
+            wpathext = koral_win_wcsdup(L".COM;.EXE;.BAT;.CMD");
+        }
+        if (!wpathext) {
+            free(wname);
+            errno = ENOMEM;
+            return NULL;
+        }
+        char* result = koral_win_try_program_candidates(NULL, norm, wpathext);
+        free(wpathext);
         free(wname);
         if (!result) errno = ENOENT;
         return result;
     }
 
-    // Bare name: an extensionless name gets `.exe` appended (a name with an
-    // extension is tried as spelled; PATHEXT does not participate), and the
-    // search order is the application directory, the system and Windows
-    // directories, then PATH. **The current directory is never searched**
-    // (2026-12-04 卫生：CWD 是 DLL/EXE 劫持面，CreateProcess 的默认搜索序
-    // 不照搬；要跑当前目录里的东西就写 `./name` 显式相对路径，走上面的
-    // 字面路径分支）。spawn 与 find_program 同一条搜索序。
-    wchar_t base[MAX_PATH + 8];
-    if (wcschr(wname, L'.')) {
-        wcsncpy(base, wname, MAX_PATH + 7);
-        base[MAX_PATH + 7] = L'\0';
-    } else {
-        _snwprintf(base, MAX_PATH + 8, L"%s.exe", wname);
+    wchar_t* wpath = koral_win_environment_value(envp, "PATH");
+    wchar_t* wpathext = koral_win_environment_value(envp, "PATHEXT");
+    if (!wpathext || !wpathext[0]) {
+        free(wpathext);
+        wpathext = koral_win_wcsdup(L".COM;.EXE;.BAT;.CMD");
+    }
+    if (!wpathext) {
+        free(wpath);
+        free(wname);
+        errno = ENOMEM;
+        return NULL;
     }
 
-    // 1) the directory the running executable loaded from
-    {
-        wchar_t mod[MAX_PATH * 4];
-        DWORD n = GetModuleFileNameW(NULL, mod, MAX_PATH * 4);
-        if (n > 0 && n < MAX_PATH * 4) {
-            wchar_t* slash = wcsrchr(mod, L'\\');
-            if (slash) {
-                *slash = L'\0';
-                char* hit = koral_win_try_candidate(mod, base);
-                if (hit) {
-                    free(wname);
-                    return hit;
+    // A bare name consults PATH only. Empty or relative PATH entries are
+    // implicit current-directory hits (Go ErrDot), so we deliberately do not
+    // accept them. With an explicit child cwd, a relative PATH entry is instead
+    // anchored to that cwd, yielding an absolute candidate when cwd is
+    // absolute. This keeps find_program and spawn executable-equivalent while
+    // avoiding implicit CWD hijacks.
+    if (wpath) {
+        wchar_t* p = wpath;
+        while (*p) {
+            wchar_t* sep = wcschr(p, L';');
+            size_t len = sep ? (size_t)(sep - p) : wcslen(p);
+            wchar_t dir[MAX_PATH * 4];
+            if (len > 0 && len < MAX_PATH * 4) {
+                memcpy(dir, p, len * sizeof(wchar_t));
+                dir[len] = L'\0';
+                size_t dl = wcslen(dir);
+                while (dl > 0 && (dir[dl - 1] == L'\\' || dir[dl - 1] == L'/')) {
+                    dir[--dl] = L'\0';
                 }
-            }
-        }
-    }
-
-    // 2) the system directory, 3) the Windows directory
-    {
-        wchar_t sysdir[MAX_PATH * 4];
-        if (GetSystemDirectoryW(sysdir, MAX_PATH * 4) > 0) {
-            char* hit = koral_win_try_candidate(sysdir, base);
-            if (hit) {
-                free(wname);
-                return hit;
-            }
-        }
-        wchar_t windir[MAX_PATH * 4];
-        if (GetWindowsDirectoryW(windir, MAX_PATH * 4) > 0) {
-            char* hit = koral_win_try_candidate(windir, base);
-            if (hit) {
-                free(wname);
-                return hit;
-            }
-        }
-    }
-
-    // 5) PATH -- the child's (`envp`) when given, else ours.
-    {
-        wchar_t* wpath = NULL;
-        if (envp) {
-            for (int i = 0; envp[i]; i++) {
-                if (strncmp(envp[i], "PATH=", 5) == 0) {
-                    wpath = __koral_utf8_to_wide(envp[i] + 5);
-                    break;
-                }
-            }
-        } else {
-            DWORD need = GetEnvironmentVariableW(L"PATH", NULL, 0);
-            if (need > 0 && need < MAX_PATH * 4 * 4) {
-                wpath = (wchar_t*)malloc(need * sizeof(wchar_t));
-                if (wpath && GetEnvironmentVariableW(L"PATH", wpath, need) == 0) {
-                    free(wpath);
-                    wpath = NULL;
-                }
-            }
-        }
-        if (wpath) {
-            wchar_t* p = wpath;
-            while (*p) {
-                wchar_t* sep = wcschr(p, L';');
-                size_t len = sep ? (size_t)(sep - p) : wcslen(p);
-                wchar_t dir[MAX_PATH * 4];
-                if (len > 0 && len < MAX_PATH * 4) {
-                    // An empty PATH entry is skipped here; it would mean "the
-                    // current directory", which step 2 already covered under
-                    // the same rules.
-                    memcpy(dir, p, len * sizeof(wchar_t));
-                    dir[len] = L'\0';
-                    size_t dl = wcslen(dir);
-                    while (dl > 0 && (dir[dl - 1] == L'\\' || dir[dl - 1] == L'/')) {
-                        dir[--dl] = L'\0';
-                    }
-                    if (dl > 0) {
-                        char* hit = koral_win_try_candidate(dir, base);
-                        if (hit) {
-                            free(wpath);
-                            free(wname);
-                            return hit;
+                wchar_t search_dir[MAX_PATH * 4];
+                const wchar_t* effective_dir = dir;
+                if (!koral_win_is_absolute(dir)) {
+                    if (!cwd || !cwd[0]) {
+                        effective_dir = NULL;
+                    } else {
+                        wchar_t* wcwd = __koral_utf8_to_wide(cwd);
+                        if (!wcwd) {
+                            effective_dir = NULL;
+                        } else if (_snwprintf(
+                                search_dir, MAX_PATH * 4, L"%s\\%s", wcwd, dir) > 0) {
+                            effective_dir = search_dir;
+                        } else {
+                            effective_dir = NULL;
                         }
+                        free(wcwd);
                     }
                 }
-                if (!sep) break;
-                p = sep + 1;
+                if (effective_dir) {
+                    char* hit = koral_win_try_program_candidates(
+                        effective_dir, wname, wpathext);
+                    if (hit) {
+                        free(wpath);
+                        free(wpathext);
+                        free(wname);
+                        return hit;
+                    }
+                }
             }
-            free(wpath);
+            if (!sep) break;
+            p = sep + 1;
         }
     }
 
+    free(wpath);
+    free(wpathext);
     free(wname);
     errno = ENOENT;
     return NULL;
@@ -3704,8 +3765,18 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
             struct stat st;
             if (stat(candidate, &st) == 0) {
                 if (!S_ISDIR(st.st_mode) && access(candidate, X_OK) == 0) {
-                    return strdup(candidate);
+                    // Go's command lookup classifies a relative PATH hit as
+                    // ErrDot. Keep the same security boundary here: only an
+                    // absolute hit (or an explicitly relative direct path
+                    // above) is an implicit lookup result.
+                    if (candidate[0] == '/') {
+                        return strdup(candidate);
+                    }
+                    saw_eacces = 1;
+                } else {
+                    saw_eacces = 1;
                 }
+            } else if (errno == EACCES || errno == EPERM) {
                 saw_eacces = 1;
             }
         }
