@@ -66,8 +66,9 @@ Koral 的取舍判据有两条腿：**复杂度预算**（默认拒绝的类别�
 4. **库作者复杂换取用户简单。** 用户只有一个 receiver 形态 `self`，身份 / 所有权的差异
    全部由 `type` / `type mutable` 声明吸收（[`std-api-design.md`](std-api-design.md)）；
    消耗 / 观察的细则是 std
-   作者的负担，不是用户的。下标 place 规则、链式比较降级、`and then` / `or else` /
-   `or return` 由编译器承接。复杂度往作者侧和编译器侧收，不往用户侧摊。
+   作者的负担，不是用户的。下标 place 规则、链式比较降级、`and then` / `and let` /
+   `or else` / `or let` / `or return` 由编译器承接。复杂度往作者侧和编译器侧收，
+   不往用户侧摊。
 5. **不追求语法 trait 化。** 语法能不能定制，按「是不是值代数」判：算术、位运算与比较
    都是值代数，走公开 trait；下标是 place，不走公开 trait（`guide`「运算符重载」）。
    语法糖降级为既有机制，不为它新增 trait。

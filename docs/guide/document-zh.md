@@ -900,7 +900,7 @@ y >>= 2;     // y = y >> 2
 10. 范围：`..`、`..<`、`<..`、`<..<`（闭）；`...`、`...<`、`<...`（开）
 11. 模式测试：`is`、`is not`
 12. 逻辑非：`not`
-13. 流程层，从紧到松：`and then`，然后 `or else` / `or return`
+13. 流程层，从紧到松：`and then` / `and let`，然后 `or else` / `or let` / `or return`
 14. 逻辑层，从紧到松：`and`，然后 `or`
 
 第 13 与第 14 行是**两个独立的层**，不是一条阶梯上的四档。它们上面各行才是普通阶梯；
@@ -910,25 +910,26 @@ y >>= 2;     // y = y >> 2
 因此 `a == b or else c` 按 `(a == b) or else c` 分组，绝不是 `a == (b or else c)`；
 `opt or else x == y` 按 `opt or else (x == y)` 分组。
 
-- `f() and then as v in g(v) or else h()` 按 `(f() and then as v in g(v)) or else h()` 分组——流程接流程，合法。
+- `f() and let v in g(v) or else h()` 按 `f() and let v in (g(v) or else h())` 分组：绑定体和 lambda body 一样拥有完整表达式。
+- `(f() and let v in g(v)) or else h()` 会显式结束绑定体，让 `or else` 属于外层流程。
 - `a or b and c` 按 `a or (b and c)` 分组——逻辑接逻辑，合法。
 - `a and (b or else c)` —— 合法，语义就是它。
 - `(a and b) or else c` —— 合法，语义是另一回事。
 - `a and b or else c` —— **拒绝**。它看起来像 `(a and b) or else c`，实际会按 `a and (b or else c)` 分组；两者都不是这行字面读起来的意思，所以用括号说清楚。
-- `opt and then as v in v == 1 and false` —— **拒绝**，同理。
+- `opt and let v in v == 1 and false` —— 合法，逻辑链整体属于绑定体。
 
 ```koral
 let opt: Option[Int] = Option[Int].Some(1);
 let ready: Bool = true;
 
-// 流程层内先 `and then`，再 `or else`：
-let inLayer = opt and then as v in v * 2 or else 0;   // 84
+// 先显式结束变换，再应用外层兜底：
+let inLayer = (opt and let v in v * 2) or else 0;   // 2
 
-// 变换体才是 `and` 的预期作用域——显式写出来：
-let good = opt and then as v in (v == 1 and false);   // Some(false)
+// 完整逻辑表达式就是绑定体：
+let good = opt and let v in v == 1 and false;   // Some(false)
 
 // 逻辑 `and` 的右侧要的是流程结果——显式写出来：
-let good2 = ready and (opt and then as v in v > 0 or else false);   // true
+let good2 = ready and ((opt and let v in v > 0) or else false);   // true
 ```
 
 这与有 `??` 的语言里 `??` 的规矩一致：值兜底是一个清晰的中间层，不加括号就不与布尔逻辑拼接。注意 `(ready and opt)` 并不是混用写法的修法：`and` 两侧都要求 `Bool`，流程结果必须先归约成 `Bool`（如 `good2`）才能参与逻辑 `and`。
@@ -940,7 +941,7 @@ Koral **严格从左到右**求值。语法里操作数的书写顺序就是求�
 1. **调用实参**（含限定调用与构造实参）从左到右：`f(trace(1), trace(2))` 先运行 `trace(1)` 再运行 `trace(2)`。
 2. **二元操作数**（`+`、`*`、`==`、`&`、`<<` 等）从左到右：`trace(1) + trace(2)` 先求值左侧。
 3. **`and` / `or`** 先求值左操作数，并**短路**：左侧已决定结果时跳过右侧。
-4. **`and then` / `or else` / `or return`** 先求值左操作数，并短路：左侧为 `None`/`Error`（`and then`）或 `Some`/`Ok`（`or else`）时跳过变换体/默认值。
+4. **`and then` / `and let` / `or else` / `or let` / `or return`** 先求值左操作数，并短路：遇到 `None`/`Error` 时跳过成功续接，遇到 `Some`/`Ok` 时跳过失败处理。
 5. **集合与字典字面量**按源码顺序求值；字典项先求键再求值。
 6. **构造字段**按源码顺序求值，而非声明顺序。
 7. **赋值**先求左边路径与下标，再求右边，最后写入——所有类型同一顺序。`xs[f()] = g()` 先运行 `f()`，再运行 `g()`，最后写槽位。
@@ -955,7 +956,7 @@ let p = Point(trace(9), trace(10));   // [9][10]
 
 // 短路：左侧已决定结果时右侧从不运行。
 let e = traceb(false) and traceb(true);   // 只有 [false 侧]
-let f = opt_none and then as v in trace(v);   // 跳过变换体
+let f = opt_none and let v in trace(v);   // 跳过变换体
 let g = opt_some or else trace(12);       // 跳过默认值
 ```
 
@@ -1423,21 +1424,26 @@ Koral 为 `Option` 和 `Result` 类型提供三个特殊操作符：
 - **链式** —— `and then .成员(...)`：接收者就是被解包的值，所以
   `config and then .window.title` 读作 `config?.window.title`。这里的前导点一律是
   被解包值的成员（不再是 implicit member 构造）。链式是完整后缀链：`.f(x).g`、`.f()[0]`。
-- **绑定** —— `and then as v in 体`：为 `体` 命名被解包的值。`体` 是**单个 layer 操作数**，
-  写在它后面的 `or else` 属于外层链：`x and then as v in v * 2 or else 0` 是
-  `(x and then as v in v * 2) or else 0`。
+- **绑定** —— `and let v in 体`：为一个**完整表达式体**命名被解包的值，体的解析范围与 lambda
+  body 相同。`in` 后面的 `or else` 属于体内：`x and let v in v * 2 or else 0` 是
+  `x and let v in (v * 2 or else 0)`。要让兜底属于外层，写
+  `(x and let v in v * 2) or else 0`。
 
-链式是绑定的语法糖——`x and then .f()` 与 `x and then as v in v.f()` 类型与取值完全相同
+链式是绑定的语法糖——`x and then .f()` 与 `x and let v in v.f()` 类型与取值完全相同
 ——需要名字时随时可以展开。
+
+绑定只沿用 lambda 的**body 范围**，不建立 lambda 的控制边界。它不是闭包，不适用 lambda
+捕获规则；`return`、`break`、`continue` 仍指向所在函数或循环。
 
 `or else` 给的是兜底值，通常不需要名字。要查看错误时再绑定：
 
-- `or else as e in 体` —— `e` 是 `Error` 值。**仅 `Result`**：`None` 没有载荷，
+- `or let e in 体` —— `e` 是 `Error` 值。**仅 `Result`**：`None` 没有载荷，
   所以 `Option` 上写绑定形式是错误。
 - 兜底值的类型是左操作数的**载荷**类型：`x Option[T]` 时 `x or else d` 里的 `d` 是 `T`，
   不是 `Option[T]`。
 
-其优先级与解析器一致：流程层内 `and then` 比 `or else` / `or return` 更紧。流程层整体不与逻辑 `and` / `or` 隐式混用，跨层必须加括号——见[运算符优先级](#运算符优先级)。
+其优先级与解析器一致：短链式 `and then` 比 `or else` / `or return` 更紧；`and let` 与
+`or let` 各自拥有完整表达式体。流程层整体不与逻辑 `and` / `or` 隐式混用，跨层必须加括号——见[运算符优先级](#运算符优先级)。
 
 ```koral
 let opt = Option[Int].Some(42);
@@ -1446,13 +1452,13 @@ let val = opt or else 0;           // 42（因为 opt 是 Some）
 let none = Option[Int].None();
 let val2 = none or else 0;         // 0（因为 none 是 None）
 
-let mapped = opt and then as v in v * 2;  // Some(84)
+let mapped = opt and let v in v * 2;  // Some(84)
 
 // 变换体返回 Option，它的值就是结果——折叠掉一次包装，而不是再套一层。
 // 变换体返回裸值时才包一层。
 let half(x: Int): Option[Int] =
     if x % 2 == 0 then Option[Int].Some(x / 2) else Option[Int].None();
-let chained = opt and then as v in half(v);  // Some(21) —— 类型是 Option[Int]
+let chained = opt and let v in half(v);  // Some(21) —— 类型是 Option[Int]
 
 // 链式是绑定的语法糖：接收者就是被解包的值。
 type Config(window: Window);
@@ -1462,7 +1468,7 @@ let title = cfg and then .window.title or else "none";   // "untitled"
 
 // 为 Result 的错误命名。
 let parsed = Result[String].Error("bad input");
-let shown = parsed or else as e in e.message();          // "bad input"
+let shown = parsed or let e in e.message();          // "bad input"
 
 let load_port(path: String): Result[Int] = {
     let text = read_text_file(path) or return;
@@ -1472,7 +1478,7 @@ let load_port(path: String): Result[Int] = {
 
 `or return` 等价于固定的 `or else` 早返回模式：
 
-- 对 `Result`：`expr or return` 等价于 `expr or else as e in { return .Error(e); }`
+- 对 `Result`：`expr or return` 等价于 `expr or let e in { return .Error(e); }`
 - 对 `Option`：`expr or return` 等价于 `expr or else { return .None(); }`
 
 它必须用在返回种类与被传播值匹配的函数内：
@@ -1775,7 +1781,7 @@ given[T: Add[T] and Zero, R: Iterator[T]] LazyView[T, R] {
 
 ```koral
 given[T: Any] Option[T] {
-    public map[U: Any](self, f: (T) -> U): Option[U] = self and then as v in f(v);
+    public map[U: Any](self, f: (T) -> U): Option[U] = self and let v in f(v);
 };
 ```
 
@@ -3876,7 +3882,7 @@ let tags: Set[String] = ["koral", "lang"];
 
 // Option + or else / and then
 let port = Option[Int].Some(8080) or else 80;
-let doubled = Option[Int].Some(21) and then as v in v * 2;
+let doubled = Option[Int].Some(21) and let v in v * 2;
 
 // or return
 let read_number(path: String): Result[Int] = {

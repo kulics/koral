@@ -1188,23 +1188,23 @@ let main(): Void = {
         "using \"std/io\" { Reader as reader };\n",
         "alias must start with an uppercase letter",
     );
-    // Flow operators (`and then`, `or else`, `or return`) and logical operators
+    // Flow operators (`and then`, `and let`, `or else`, `or let`, `or return`) and logical operators
     // (`and`, `or`) are two layers and do not mix without parentheses
     // (guide/grammar.bnf <expression>). Each message is the compiler's own.
     t.test_error_contains(
-        "logical `and` after flow rejected",
-        "let main() : Int = {\n    let o = Option[Int].Some(1);\n    let v = o and then as v in v == 1 and false;\n    let _ = v;\n    return 0;\n};\n",
+        "logical `and` after short flow chain rejected",
+        "let main() : Int = {\n    let o = Option[Int].Some(1);\n    let v = o and then .to_string() and false;\n    let _ = v;\n    return 0;\n};\n",
         "'and' cannot be mixed with the flow operators",
     );
     t.test_error_contains(
-        "logical `or` after flow rejected",
-        "let main() : Int = {\n    let o = Option[Int].Some(1);\n    let v = o and then as v in v == 1 or false;\n    let _ = v;\n    return 0;\n};\n",
+        "logical `or` after short flow chain rejected",
+        "let main() : Int = {\n    let o = Option[Int].Some(1);\n    let v = o and then .to_string() or false;\n    let _ = v;\n    return 0;\n};\n",
         "'or' cannot be mixed with the flow operators",
     );
     t.test_error_contains(
-        "flow `and then` after logical rejected",
-        "let main() : Int = {\n    let v = true or false and then as v in v == 1;\n    let _ = v;\n    return 0;\n};\n",
-        "'and then' cannot be mixed with logical",
+        "flow `and let` after logical rejected",
+        "let main() : Int = {\n    let v = true or false and let value in value;\n    let _ = v;\n    return 0;\n};\n",
+        "'and let' cannot be mixed with logical",
     );
     t.test_error_contains(
         "flow `or else` after logical rejected",
@@ -1274,28 +1274,38 @@ let main(): Void = {
         "type _Foo(a: Int);\n",
         "type _Foo(a: Int);\n",
     );
-    // Parentheses are the only way to cross the flow / logical boundary, so
-    // they are load-bearing: dropping one would turn accepted source into the
-    // rejected mix. Assert the parentheses survive a rewrite.
+    // `and let` owns a complete expression body. Logical expressions inside it
+    // need no special parentheses; parentheses ending the binder before an
+    // outer flow or logical expression are load-bearing.
+    t.test_checked(
+        "logical `and` inside and-let body accepted",
+        "let main() : Int = {\n    let v = Option[Int].Some(1) and let x in x == 1 and false;\n    let _ = v;\n    return 0;\n};\n",
+        "let main(): Int = {\n    let v = Option[Int].Some(1) and let x in x == 1 and false;\n    let _ = v;\n    return 0;\n};\n",
+    );
+    t.test_checked(
+        "logical `or` inside and-let body accepted",
+        "let main() : Int = {\n    let v = Option[Int].Some(1) and let x in x == 1 or false;\n    let _ = v;\n    return 0;\n};\n",
+        "let main(): Int = {\n    let v = Option[Int].Some(1) and let x in x == 1 or false;\n    let _ = v;\n    return 0;\n};\n",
+    );
     t.test_checked(
         "parenthesised flow inside logical keeps its parens",
-        "let main() : Int = {\n    let r = true and (Option[Int].Some(1) and then as v in v > 0 or else false);\n    let _ = r;\n    return 0;\n};\n",
-        "let main(): Int = {\n    let r = true and (Option[Int].Some(1) and then as v in v > 0 or else false);\n    let _ = r;\n    return 0;\n};\n",
+        "let main() : Int = {\n    let r = true and ((Option[Int].Some(1) and let v in v > 0) or else false);\n    let _ = r;\n    return 0;\n};\n",
+        "let main(): Int = {\n    let r = true and ((Option[Int].Some(1) and let v in v > 0) or else false);\n    let _ = r;\n    return 0;\n};\n",
     );
     t.test_checked(
         "parenthesised logical inside flow keeps its parens",
-        "let main() : Int = {\n    let v = Option[Int].Some(1) and then as v in (v == 1 and false);\n    let _ = v;\n    return 0;\n};\n",
-        "let main(): Int = {\n    let v = Option[Int].Some(1) and then as v in (v == 1 and false);\n    let _ = v;\n    return 0;\n};\n",
+        "let main() : Int = {\n    let v = Option[Int].Some(1) and let v in (v == 1 and false);\n    let _ = v;\n    return 0;\n};\n",
+        "let main(): Int = {\n    let v = Option[Int].Some(1) and let v in (v == 1 and false);\n    let _ = v;\n    return 0;\n};\n",
     );
     // Chains inside one layer are still accepted, and still flatten onto one
     // line when they fit.
     t.test_checked(
         "flow chain inside its own layer accepted",
-        "let main() : Int = {\n    let v = Option[Int].Some(1) and then as v in v * 2 or else 0;\n    let _ = v;\n    return 0;\n};\n",
-        "let main(): Int = {\n    let v = Option[Int].Some(1) and then as v in v * 2 or else 0;\n    let _ = v;\n    return 0;\n};\n",
+        "let main() : Int = {\n    let v = (Option[Int].Some(1) and let v in v * 2) or else 0;\n    let _ = v;\n    return 0;\n};\n",
+        "let main(): Int = {\n    let v = (Option[Int].Some(1) and let v in v * 2) or else 0;\n    let _ = v;\n    return 0;\n};\n",
     );
     // The chain and binder forms are load-bearing: the leading dot marks the
-    // chain (an implicit member would mean something else) and `as v in` is the
+    // chain (an implicit member would mean something else) and `let v in` is the
     // name the body uses. Dropping either would change what the source means.
     t.test_checked(
         "and then chain keeps its leading dot",
@@ -1303,28 +1313,38 @@ let main(): Void = {
         "let main(): Int = {\n    let v = Option[Int].Some(1) and then .to_string();\n    let _ = v;\n    return 0;\n};\n",
     );
     t.test_checked(
-        "and then binder keeps its name",
-        "let main() : Int = {\n    let v = Option[Int].Some(1) and then as x in x * 2;\n    let _ = v;\n    return 0;\n};\n",
-        "let main(): Int = {\n    let v = Option[Int].Some(1) and then as x in x * 2;\n    let _ = v;\n    return 0;\n};\n",
+        "and-let binder keeps its name",
+        "let main() : Int = {\n    let v = Option[Int].Some(1) and let x in x * 2;\n    let _ = v;\n    return 0;\n};\n",
+        "let main(): Int = {\n    let v = Option[Int].Some(1) and let x in x * 2;\n    let _ = v;\n    return 0;\n};\n",
     );
     t.test_checked(
-        "or else binder keeps its name",
+        "or-let binder keeps its name",
+        "let main() : Int = {\n    let r = Result[String].Error(\"boom\");\n    let v = r or let e in e.message();\n    let _ = v;\n    return 0;\n};\n",
+        "let main(): Int = {\n    let r = Result[String].Error(\"boom\");\n    let v = r or let e in e.message();\n    let _ = v;\n    return 0;\n};\n",
+    );
+    t.test_error_contains(
+        "old and-then-as binder rejected",
+        "let main() : Int = {\n    let o = Option[Int].Some(1);\n    let v = o and then as x in x * 2;\n    let _ = v;\n    return 0;\n};\n",
+        "'and then as' is not a flow form",
+    );
+    t.test_error_contains(
+        "old or-else-as binder rejected",
         "let main() : Int = {\n    let r = Result[String].Error(\"boom\");\n    let v = r or else as e in e.message();\n    let _ = v;\n    return 0;\n};\n",
-        "let main(): Int = {\n    let r = Result[String].Error(\"boom\");\n    let v = r or else as e in e.message();\n    let _ = v;\n    return 0;\n};\n",
+        "'or else as' is not a flow form",
     );
     t.test_checked(
         "chain and binder compose with or else",
-        "let main() : Int = {\n    let v = Option[Int].Some(1) and then .to_string() or else \"none\";\n    let w = Option[Int].Some(1) and then as x in x * 2 or else 0;\n    let _ = v;\n    let _ = w;\n    return 0;\n};\n",
-        "let main(): Int = {\n    let v = Option[Int].Some(1) and then .to_string() or else \"none\";\n    let w = Option[Int].Some(1) and then as x in x * 2 or else 0;\n    let _ = v;\n    let _ = w;\n    return 0;\n};\n",
+        "let main() : Int = {\n    let v = Option[Int].Some(1) and then .to_string() or else \"none\";\n    let w = (Option[Int].Some(1) and let x in x * 2) or else 0;\n    let _ = v;\n    let _ = w;\n    return 0;\n};\n",
+        "let main(): Int = {\n    let v = Option[Int].Some(1) and then .to_string() or else \"none\";\n    let w = (Option[Int].Some(1) and let x in x * 2) or else 0;\n    let _ = v;\n    let _ = w;\n    return 0;\n};\n",
     );
-    // `or else as e in` on Option is a SEMANTIC refusal (None has no payload),
+    // `or let e in` on Option is a SEMANTIC refusal (None has no payload),
     // not a parse error: the shape is well-formed and the formatter must keep
     // it intact rather than reject or rewrite it. The compiler's own complaint
     // is covered by `tests/compiler-cases/flow_bind_or_else_option_error.koral`.
     t.test_checked(
-        "or else binder is well-formed syntax even where sema refuses it",
-        "let main() : Int = {\n    let o = Option[Int].Some(1);\n    let v = o or else as e in 0;\n    let _ = v;\n    return 0;\n};\n",
-        "let main(): Int = {\n    let o = Option[Int].Some(1);\n    let v = o or else as e in 0;\n    let _ = v;\n    return 0;\n};\n",
+        "or-let binder is well-formed syntax even where sema refuses it",
+        "let main() : Int = {\n    let o = Option[Int].Some(1);\n    let v = o or let e in 0;\n    let _ = v;\n    return 0;\n};\n",
+        "let main(): Int = {\n    let o = Option[Int].Some(1);\n    let v = o or let e in 0;\n    let _ = v;\n    return 0;\n};\n",
     );
     t.test_checked(
         "logical chain inside its own layer accepted",
@@ -1360,9 +1380,9 @@ let main(): Void = {
         "let main(): Int = {\n    let it: Int = 0;\n    return it;\n};\n",
     );
     t.test(
-        "`or else as e in` binder round-trips",
-        "let g(r: Result[Int]) : Int = {\n    let x = r or else as e in {\n        let _ = e;\n        return 0;\n    };\n    return x;\n};\n",
-        "let g(r: Result[Int]): Int = {\n    let x = r or else as e in {\n        let _ = e;\n        return 0;\n    };\n    return x;\n};\n",
+        "`or let e in` binder round-trips",
+        "let g(r: Result[Int]) : Int = {\n    let x = r or let e in {\n        let _ = e;\n        return 0;\n    };\n    return x;\n};\n",
+        "let g(r: Result[Int]): Int = {\n    let x = r or let e in {\n        let _ = e;\n        return 0;\n    };\n    return x;\n};\n",
     );
     // `while` and `for` always produce `Void`, so a `Void` binding IS their
     // value position and the language accepts it (document.md: "while and for
@@ -1891,7 +1911,7 @@ let main(): Void = {
 let corpus_roots(): List[String] = ["std", "compiler", "toolchain", "samples"];
 
 let run_corpus_gate(t: TestRunner): Void = {
-    let repo_root = find_repo_root() or else as e in {
+    let repo_root = find_repo_root() or let e in {
         eprintln("CORPUS GATE: \(e.message())");
         exit(1);
     };
@@ -1905,7 +1925,7 @@ let run_corpus_gate(t: TestRunner): Void = {
             continue;
         };
 
-        let view = walk_dir(root) or else as e in {
+        let view = walk_dir(root) or let e in {
             eprintln("CORPUS GATE: cannot walk \(root.to_string()): \(e.message())");
             exit(1);
         };
@@ -1928,7 +1948,7 @@ let run_corpus_gate(t: TestRunner): Void = {
             };
 
             checked += 1;
-            let source = read_text_file(path) or else as e in {
+            let source = read_text_file(path) or let e in {
                 failed += 1;
                 eprintln(
                     "CORPUS GATE FAIL: cannot read \(path.to_string()): \(e.message())",

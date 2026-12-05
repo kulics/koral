@@ -515,11 +515,12 @@ let nested(flag: Bool): Int = if flag then {
 let option_chaining(): Void = {
     let opt = Option[Int].Some(42);
     let none = Option[Int].None();
-    // 优先级：流程层内 `and then` > `or else` / `or return`；
+    // 优先级：流程层内短链 `and then` > `or else` / `or return`；
+    // `and let` / `or let` 各自拥有完整表达式体；
     //         逻辑层内 `and` > `or`。
     // 两层不隐式混用，跨层必须加括号：`a and (b or else c)` 与
-    // `(a and b) or else c` 都合法，`a and b or else c` 与
-    // `opt and then as v in v == 1 and false` 都被拒绝。
+    // `(a and b) or else c` 都合法，`a and b or else c` 被拒绝。
+    // `opt and let v in v == 1 and false` 合法，逻辑链属于绑定体。
 
     // or else：值合并；左侧为 None / Error 时使用默认值
     let value = opt or else 0; // 42
@@ -534,26 +535,26 @@ let option_chaining(): Void = {
     };
 
     // and then：值变换（Some / Ok 时执行，None / Error 时透传）
-    let doubled = opt and then as v in v * 2; // Some(84)
-    let chained = opt and then as v in v + 1 and then as v in v * 3; // Some(129)
+    let doubled = opt and let v in v * 2; // Some(84)
+    let chained = (opt and let v in v + 1) and let v in v * 3; // Some(129)
 
     // and then 接收者省略链：右侧是以 `.` 开头的后缀链，接收者是解包值
-    //（`opt and then .to_string()` == `opt and then as v in v.to_string()`）
+    //（`opt and then .to_string()` == `opt and let v in v.to_string()`）
     let text = opt and then .to_string(); // Some("42")
 
     // 跨层的两种合法写法——括号就是分层
     let ready: Bool = true;
-    let wrapped = opt and then as v in (v == 1 and false); // Option[Bool]：Some(false)
-    let combined = ready and (opt and then as v in v > 0 or else false); // Bool：true
+    let wrapped = opt and let v in v == 1 and false; // Option[Bool]：Some(false)
+    let combined = ready and ((opt and let v in v > 0) or else false); // Bool：true
 
     // and then 折叠同族：变换体自身已是同一种 Option / Result 时，它的值就是结果；
     // 否则包一层
     let safe_div: (Int, Int) -> Option[Int] = (x: Int, y: Int): Option[Int] => if y == 0 then .None() else .Some(x / y);
-    let result = opt and then as v in safe_div(v, 10); // Option[Int]：Some(4)
+    let result = opt and let v in safe_div(v, 10); // Option[Int]：Some(4)
 
-    // Result 同样支持 or else / and then；`as e in` 绑定 Error 值
+    // Result 同样支持 or else / and then；`or let e in` 绑定 Error 值
     let double_result: (Result[Int]) -> Result[Int] = (res: Result[Int]): Result[Int] => {
-        let value = res or else as e in {
+        let value = res or let e in {
             return .Error(e);
         };
         return .Ok(value * 2);
@@ -561,7 +562,7 @@ let option_chaining(): Void = {
 };
 
 // or return 是 or else + 提前返回的简写形式（脱糖时绑定用编译器内部名）：
-//   对 Result：expr or return  等价于  expr or else as e in { return .Error(e); }
+//   对 Result：expr or return  等价于  expr or let e in { return .Error(e); }
 //   对 Option：expr or return  等价于  expr or else { return .None(); }
 //
 // 约束：
@@ -582,7 +583,7 @@ let find_user(id: Int): Option[User] = {
 
 // or return + and then 组合
 let doubled_value(res: Result[Int]): Result[Int] = {
-    let value = (res and then as v in v * 2) or return; // 先 transform，再传播
+    let value = (res and let v in v * 2) or return; // 先 transform，再传播
     return .Ok(value + 1);
 };
 
@@ -594,10 +595,10 @@ let format_file_with_or_return(path: String): Result[Void] = {
 };
 
 let format_file_with_or_else(path: String): Result[Void] = {
-    let source = read_text_file(path) or else as e in {
+    let source = read_text_file(path) or let e in {
         return Result[Void].Error(e);
     };
-    let formatted = format_source(source) or else as e in {
+    let formatted = format_source(source) or let e in {
         return Result[Void].Error(e);
     };
     return write_text_file(path, content = formatted);
@@ -605,7 +606,7 @@ let format_file_with_or_else(path: String): Result[Void] = {
 
 // or else 仍然用于需要自定义处理的场景
 let with_custom_handling(path: String): Result[String] = {
-    let source = read_text_file(path) or else as e in {
+    let source = read_text_file(path) or let e in {
         eprintln("Warning: failed to read \(path)");
         return .Error(e);
     };

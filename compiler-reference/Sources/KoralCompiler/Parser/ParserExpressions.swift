@@ -444,10 +444,11 @@ extension Parser {
 
   // MARK: - Flow layer / logical layer
   //
-  // `and then` / `or else` / `or return` are ONE layer -- value flow -- and
-  // `and` / `or` are another -- boolean logic. Precedence inside a layer is
-  // unchanged: `and then` binds tighter than `or else` / `or return`, and
-  // `and` binds tighter than `or`. The layers do not mix implicitly.
+  // `and then` / `and let` / `or else` / `or let` / `or return` are ONE
+  // layer -- value flow -- and `and` / `or` are another -- boolean logic.
+  // Precedence inside a layer is unchanged: successful-flow links bind
+  // tighter than `or else` / `or let` / `or return`, and `and` binds tighter
+  // than `or`. The layers do not mix implicitly.
   //
   // Everything below the layers -- comparison, range, `is`, `not`, the
   // arithmetic ladder -- binds TIGHTER than both of them: the operand parsed
@@ -460,7 +461,7 @@ extension Parser {
   //   `a and (b or else c)`                   -- fine, and means that
   //   `(a and b) or else c`                   -- fine, and means something else
   //   `a and b or else c`                     -- refused: it means neither
-  //   `opt and then as v in v == 1 and false` -- refused
+  //   `opt and let v in v == 1 and false`    -- the logical chain is the body
   //
   // So the operand is parsed first, and the operator that follows it decides
   // which chain continues. Both chains stop at the other layer's operators and
@@ -482,9 +483,12 @@ extension Parser {
   /// Whether the operator at the cursor is a flow operator.
   private var startsFlowChain: Bool {
     switch currentToken {
-    case .andKeyword: return lexer.peekNextToken() === .thenKeyword
+    case .andKeyword:
+      return lexer.peekNextToken() === .thenKeyword || lexer.peekNextToken() === .letKeyword
     case .orKeyword:
-      return lexer.peekNextToken() === .elseKeyword || lexer.peekNextToken() === .returnKeyword
+      return lexer.peekNextToken() === .elseKeyword ||
+        lexer.peekNextToken() === .letKeyword ||
+        lexer.peekNextToken() === .returnKeyword
     default: return false
     }
   }
@@ -492,9 +496,13 @@ extension Parser {
   /// Whether the operator at the cursor is a logical operator.
   private var startsLogicalChain: Bool {
     switch currentToken {
-    case .andKeyword: return lexer.peekNextToken() !== .thenKeyword
+    case .andKeyword:
+      return lexer.peekNextToken() !== .thenKeyword &&
+        lexer.peekNextToken() !== .letKeyword
     case .orKeyword:
-      return lexer.peekNextToken() !== .elseKeyword && lexer.peekNextToken() !== .returnKeyword
+      return lexer.peekNextToken() !== .elseKeyword &&
+        lexer.peekNextToken() !== .letKeyword &&
+        lexer.peekNextToken() !== .returnKeyword
     default: return false
     }
   }
@@ -515,11 +523,9 @@ extension Parser {
     }
   }
 
-  /// The right operand of one `and then` link. Two shapes:
-  ///   `.f(x).g`       -- receiver-elided member chain on the unwrapped value
-  ///   `as v in body`  -- explicit binder, body is a layer operand
-  /// Anything else is refused: there is no plain-operand form -- the
-  /// unwrapped value has no implicit name.
+  /// The right operand of one `and then` link is a receiver-elided member
+  /// chain such as `.f(x).g`. Named computation uses the sibling `and let`
+  /// form, whose body parses exactly like a lambda body.
   ///
   /// A leading dot here is the chain, never an implicit member: `and then` does
   /// not push an expected type into the transform, so the implicit-member
@@ -537,38 +543,41 @@ extension Parser {
       if Self.isChainBinaryContinuation(currentToken) {
         throw ParserError.rejectedConstruct(
           span: currentSpan,
-          message: "'and then' chain is postfix-only -- compute on the value with 'as name in ...'"
+          message: "'and then' chain is postfix-only -- compute on the value with 'and let name in ...'"
         )
       }
       return .flowChainExpression(chain: chain,
                                   span: SourceSpan(start: dotSpan.start, end: chain.span.end))
     }
     if currentToken === .asKeyword {
-      return try parseFlowBind()
+      throw ParserError.rejectedConstruct(
+        span: currentSpan,
+        message: "'and then as' is not a flow form; use 'and let name in body'"
+      )
     }
-    // No plain-expression form: the unwrapped value has no implicit name.
     throw ParserError.rejectedConstruct(
       span: currentSpan,
-      message: "'and then' takes a '.member()' chain or an 'as name in body' binder -- there is no implicit name"
+      message: "'and then' takes a '.member()' chain; use 'and let name in body' to bind the payload"
     )
   }
 
-  /// The right operand of `or else`. `as e in body` names the error payload
-  /// (Result only -- `None` has no payload); anything else is the fallback
-  /// value itself, where a leading dot stays an implicit member.
+  /// The right operand of bare `or else`; a leading dot stays an implicit
+  /// member. Named failure payloads use the sibling `or let` form.
   private func parseOrElseOperand() throws -> ExpressionNode {
     if currentToken === .asKeyword {
-      return try parseFlowBind()
+      throw ParserError.rejectedConstruct(
+        span: currentSpan,
+        message: "'or else as' is not a flow form; use 'or let name in body'"
+      )
     }
     return try parseLogicalNotExpression()
   }
 
-  /// `as name in body`. The body stops at a layer operand, so an `or else`
-  /// written after it belongs to the enclosing flow chain and the binder's
-  /// scope stays tight.
+  /// `let name in body`. The body is a complete expression, like the body of a
+  /// lambda. Parenthesize the completed flow expression to continue outside it.
   private func parseFlowBind() throws -> ExpressionNode {
     let startSpan = currentSpan
-    try match(.asKeyword)
+    try match(.letKeyword)
     guard case .identifier(let name) = currentToken else {
       throw ParserError.expectedIdentifier(span: currentSpan, got: currentToken.description,
                                            context: "flow binding name")
@@ -579,27 +588,37 @@ extension Parser {
                                         expected: "'in' after flow binding name")
     }
     try match(.inKeyword)
-    let body = try parseLogicalNotExpression()
+    let body = try expression()
     return .flowBindExpression(name: name, body: body,
                                span: SourceSpan(start: startSpan.start, end: body.span.end))
   }
 
-  /// `and then` binds tightest of the flow operators.
+  /// `and then` and `and let` bind tightest among flow links. The latter is
+  /// greedy by design: its lambda-like body consumes the rest of the
+  /// expression unless a delimiter or parentheses ends it.
   private func parseAndThenChain(_ operand: ExpressionNode) throws -> ExpressionNode {
     var left = operand
 
-    while currentToken === .andKeyword && lexer.peekNextToken() === .thenKeyword {
-      try match(.andKeyword)
-      try match(.thenKeyword)
-      let transformExpr = try parseAndThenOperand()
+    while currentToken === .andKeyword {
+      let transformExpr: ExpressionNode
+      if lexer.peekNextToken() === .thenKeyword {
+        try match(.andKeyword)
+        try match(.thenKeyword)
+        transformExpr = try parseAndThenOperand()
+      } else if lexer.peekNextToken() === .letKeyword {
+        try match(.andKeyword)
+        transformExpr = try parseFlowBind()
+      } else {
+        break
+      }
       left = .andThenExpression(operand: left, transformExpr: transformExpr,
                                 span: SourceSpan(start: left.span.start, end: transformExpr.span.end))
     }
     return left
   }
 
-  /// `or else` / `or return` sit between `and then` and the end of the layer:
-  /// `f() and then as v in g(v) or else h()` groups as `(f() and then as v in g(v)) or else h()`.
+  /// `or else` / `or let` / `or return` sit between successful-flow links and
+  /// the end of the layer. `or let` has a lambda-like full-expression body.
   private func parseFlowTail(_ operand: ExpressionNode) throws -> ExpressionNode {
     var left = try parseAndThenChain(operand)
 
@@ -609,6 +628,14 @@ extension Parser {
         try match(.elseKeyword)
         let rhsOperand = try parseOrElseOperand()
         let defaultExpr = try parseAndThenChain(rhsOperand)
+        left = .orElseExpression(operand: left, defaultExpr: defaultExpr,
+                                span: SourceSpan(start: left.span.start, end: defaultExpr.span.end))
+        continue
+      }
+
+      if lexer.peekNextToken() === .letKeyword {
+        try match(.orKeyword)
+        let defaultExpr = try parseFlowBind()
         left = .orElseExpression(operand: left, defaultExpr: defaultExpr,
                                 span: SourceSpan(start: left.span.start, end: defaultExpr.span.end))
         continue
@@ -631,7 +658,9 @@ extension Parser {
   private func parseLogicalAndChain(_ operand: ExpressionNode) throws -> ExpressionNode {
     var left = operand
 
-    while currentToken === .andKeyword && lexer.peekNextToken() !== .thenKeyword {
+    while currentToken === .andKeyword &&
+      lexer.peekNextToken() !== .thenKeyword &&
+      lexer.peekNextToken() !== .letKeyword {
       try match(.andKeyword)
       let right = try parseLogicalNotExpression()
       left = .andExpression(left: left, right: right, span: SourceSpan(start: left.span.start, end: right.span.end))
@@ -644,6 +673,7 @@ extension Parser {
 
     while currentToken === .orKeyword
       && lexer.peekNextToken() !== .elseKeyword
+      && lexer.peekNextToken() !== .letKeyword
       && lexer.peekNextToken() !== .returnKeyword
     {
       try match(.orKeyword)
@@ -656,19 +686,22 @@ extension Parser {
   /// A logical operator arriving after a flow chain. The span is the operator
   /// itself, so the caret sits on the token to parenthesize around.
   private func rejectLogicalAtFlowLayer(_ expr: ExpressionNode) throws -> ExpressionNode {
-    if currentToken === .andKeyword && lexer.peekNextToken() !== .thenKeyword {
+    if currentToken === .andKeyword &&
+      lexer.peekNextToken() !== .thenKeyword &&
+      lexer.peekNextToken() !== .letKeyword {
       throw ParserError.rejectedConstruct(
         span: currentSpan,
-        message: "'and' cannot be mixed with the flow operators 'and then' / 'or else' / 'or return' without parentheses"
+        message: "'and' cannot be mixed with the flow operators 'and then' / 'and let' / 'or else' / 'or let' / 'or return' without parentheses"
       )
     }
     if currentToken === .orKeyword
       && lexer.peekNextToken() !== .elseKeyword
+      && lexer.peekNextToken() !== .letKeyword
       && lexer.peekNextToken() !== .returnKeyword
     {
       throw ParserError.rejectedConstruct(
         span: currentSpan,
-        message: "'or' cannot be mixed with the flow operators 'and then' / 'or else' / 'or return' without parentheses"
+        message: "'or' cannot be mixed with the flow operators 'and then' / 'and let' / 'or else' / 'or let' / 'or return' without parentheses"
       )
     }
     return expr
@@ -682,10 +715,22 @@ extension Parser {
         message: "'and then' cannot be mixed with logical 'and' / 'or' without parentheses"
       )
     }
+    if currentToken === .andKeyword && lexer.peekNextToken() === .letKeyword {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan,
+        message: "'and let' cannot be mixed with logical 'and' / 'or' without parentheses"
+      )
+    }
     if currentToken === .orKeyword && lexer.peekNextToken() === .elseKeyword {
       throw ParserError.rejectedConstruct(
         span: currentSpan,
         message: "'or else' cannot be mixed with logical 'and' / 'or' without parentheses"
+      )
+    }
+    if currentToken === .orKeyword && lexer.peekNextToken() === .letKeyword {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan,
+        message: "'or let' cannot be mixed with logical 'and' / 'or' without parentheses"
       )
     }
     if currentToken === .orKeyword && lexer.peekNextToken() === .returnKeyword {

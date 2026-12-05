@@ -117,3 +117,23 @@ koralfmt 侧：链式与绑定的往返断言 + `or else as e in` 是**良构语
 
 跑链的两条：`scripts/verify.sh` 无 `+x`，用 `bash scripts/verify.sh`；不要把链管道给
 `tail` 再读退出码——那是最后一个命令的退出码，`permission denied` 也会报成功。
+
+## 9. `and let` / `or let` 完整 body 迁移（2026-12-05）
+
+- 命名流程体从 `and then as name in body` / `or else as name in body`
+  迁为 `and let name in body` / `or let name in body`。
+- `and let` / `or let` 的 body 改按 lambda body 的完整 `<expression>` 范围解析，
+  不建立 lambda 的捕获或控制边界。外层流程续接必须先用括号结束 binder。
+- `and then .member`、裸 `or else expr`、`or return`、flow/logical 分层和
+  Option/Result 折叠语义不变。
+- Koral 主编译器、冻结 seed、`koral-syntax` 与 formatter CST 同步；旧拼写保留明确的
+  parser 迁移诊断，不保留双语法。
+
+验证记录：
+
+- focused flow differential、旧拼写拒绝、完整 body 范围、控制转移桶全绿。
+- `koralfmt` 321/321，语料门 281/281。
+- `scripts/verify.sh` 的 seed self-check、bootstrap main gate、stage2 各 1769/1769；
+  `FIXED POINT (s2 == s3)`、`dangling=0`。
+- differential 在至少 422/1769 已完成、0 failure 后，按本轮任务指示停止；
+  因此本次记录不宣称完整 differential 或完整 `verify.sh` 全链。

@@ -62,12 +62,13 @@ values; `while` and `for` always produce `Void`.
 
 ### 流程算子的求值顺序：短路
 
-`and then` / `or else` / `or return` 是**短路**的，左到右求值：
+`and then` / `and let` / `or else` / `or let` / `or return` 是**短路**的，左到右求值：
 
 | 写法 | 求值 |
 |---|---|
-| `a and then b` | 先 `a`。是 `Some`/`Ok` 才求 `b`（解包值经链式接收者或 `as` 绑定进入 `b`）；否则直接传播，`b` 不求值 |
+| `a and then .member` / `a and let v in b` | 先 `a`。是 `Some`/`Ok` 才求 `b`（解包值经链式接收者或 `let` 绑定进入 `b`）；否则直接传播，`b` 不求值 |
 | `a or else b` | 先 `a`。是 `None`/`Error` 才求 `b`；否则用 `a` 的值，`b` 不求值 |
+| `a or let e in b` | 先 `a`。是 `Error` 才把错误绑定为 `e` 并求 `b`；否则解包成功值 |
 | `a or return` | 先 `a`。是 `None`/`Error` 就从所在函数返回，后面的都不求值 |
 
 副作用因此只发生在被选中的那一侧。这与主流语言的值兜底算子一致
@@ -75,7 +76,7 @@ values; `while` and `for` always produce `Void`.
 [`flow-logical-layers.md`](flow-logical-layers.md)「其它语言怎么做的」。
 
 实现上 `and then` 脱糖成对左操作数的 `when`：只有命中的分支体执行，变换体因此天然
-不在空值路径上求值。`or return` 是 `or else as e in { return .Error(e); }` /
+不在空值路径上求值。`or return` 是 `or let e in { return .Error(e); }` /
 `or else { return .None(); }` 的语法糖（脱糖用编译器内部的绑定名）。
 
 > **设计动机**（项目目标：生成友好 / 审阅友好，2026-10 补记）：错误与缺席的流动**写在

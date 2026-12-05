@@ -945,7 +945,7 @@ Operator precedence from high to low:
 10. Range: `..`, `..<`, `<..`, `<..<` (closed); `...`, `...<`, `<...` (open)
 11. Pattern test: `is`, `is not`
 12. Logical NOT: `not`
-13. Flow layer, tightest to loosest: `and then`, then `or else` / `or return`
+13. Flow layer, tightest to loosest: `and then` / `and let`, then `or else` / `or let` / `or return`
 14. Logical layer, tightest to loosest: `and`, then `or`
 
 Rows 13 and 14 are **two separate layers**, not four steps of one ladder. Everything
@@ -958,25 +958,26 @@ layers, the way comparison binds tighter than `??`/flow operators in Swift. So
 `a == b or else c` groups as `(a == b) or else c`, never `a == (b or else c)`,
 and `opt or else x == y` groups as `opt or else (x == y)`.
 
-- `f() and then as v in g(v) or else h()` groups as `(f() and then as v in g(v)) or else h()` — flow with flow, fine.
+- `f() and let v in g(v) or else h()` groups as `f() and let v in (g(v) or else h())`: the binder owns the complete body, just like a lambda.
+- `(f() and let v in g(v)) or else h()` explicitly closes the binder, so `or else` belongs to the outer flow.
 - `a or b and c` groups as `a or (b and c)` — logical with logical, fine.
 - `a and (b or else c)` — fine, and means that.
 - `(a and b) or else c` — fine, and means something else.
 - `a and b or else c` — **refused**. It looks like `(a and b) or else c` and would have parsed as `a and (b or else c)`; neither is what the line reads as, so say which with parentheses.
-- `opt and then as v in v == 1 and false` — **refused**, for the same reason.
+- `opt and let v in v == 1 and false` — fine: the logical chain is wholly inside the binder body.
 
 ```koral
 let opt: Option[Int] = Option[Int].Some(1);
 let ready: Bool = true;
 
-// `and then` runs first inside the flow layer, then `or else`:
-let inLayer = opt and then as v in v * 2 or else 0;   // 84
+// Close the transform explicitly before applying the outer fallback:
+let inLayer = (opt and let v in v * 2) or else 0;   // 2
 
-// The transform is the intended scope of `and` — say so:
-let good = opt and then as v in (v == 1 and false);   // Some(false)
+// A complete logical expression is the binder body:
+let good = opt and let v in v == 1 and false;   // Some(false)
 
 // The logical `and` wants a flow result on its right — say so:
-let good2 = ready and (opt and then as v in v > 0 or else false);   // true
+let good2 = ready and ((opt and let v in v > 0) or else false);   // true
 ```
 
 This is the same rule `??` follows in languages that have it: a value-coalescing operator is a clear middle layer and does not chain onto boolean logic without a parenthesis. Note that `(ready and opt)` is not a fix for the mixed form: `and` requires `Bool` on both sides, so a flow result has to be reduced to `Bool` first (as in `good2`) before it can take part in a logical `and`.
@@ -988,7 +989,7 @@ Koral evaluates expressions **strictly left-to-right**. Wherever operands are se
 1. **Call arguments** (including qualified-call and constructor arguments) evaluate left-to-right: `f(trace(1), trace(2))` runs `trace(1)` before `trace(2)`.
 2. **Binary operands** (`+`, `*`, `==`, `&`, `<<`, …) evaluate left-to-right: in `trace(1) + trace(2)`, the left side runs first.
 3. **`and` / `or`** evaluate the left operand first and **short-circuit**: the right operand is skipped when the left decides the result.
-4. **`and then` / `or else` / `or return`** evaluate the left operand first and short-circuit: the transform / default is skipped when the left side is `None` / `Error` (for `and then`) or `Some` / `Ok` (for `or else`).
+4. **`and then` / `and let` / `or else` / `or let` / `or return`** evaluate the left operand first and short-circuit: a success continuation is skipped for `None` / `Error`, and a failure fallback is skipped for `Some` / `Ok`.
 5. **Collection and dict literals** evaluate elements in source order; for a dict entry the key is evaluated before its value.
 6. **Constructor fields** evaluate in source order, not in declaration order.
 7. **Assignments** evaluate the left path and its subscripts first, then the right-hand side, then perform the write — the same order for every type. `xs[f()] = g()` runs `f()`, then `g()`, then writes the slot.
@@ -1003,7 +1004,7 @@ let p = Point(trace(9), trace(10));   // [9][10]
 
 // Short-circuit: the right side never runs when the left decides the result.
 let e = traceb(false) and traceb(true);   // [false side] only
-let f = opt_none and then as v in trace(v);   // transform skipped
+let f = opt_none and let v in trace(v);   // transform skipped
 let g = opt_some or else trace(12);       // default skipped
 ```
 
@@ -1471,16 +1472,18 @@ Koral provides three special operators for working with `Option` and `Result` ty
 There is no implicit name. Two spellings give the transformation access to the unwrapped value, and they differ only in whether it needs a name:
 
 - **Chain** — `and then .member(...)`: the receiver is the unwrapped value, so `config and then .window.title` reads as `config?.window.title`. A leading dot here is always a member of the unwrapped value (never an implicit member construction). The chain is a full postfix run: `.f(x).g`, `.f()[0]`.
-- **Binder** — `and then as v in body`: names the unwrapped value for `body`. `body` is a single layer operand, so an `or else` written after it belongs to the enclosing chain: `x and then as v in v * 2 or else 0` is `(x and then as v in v * 2) or else 0`.
+- **Binder** — `and let v in body`: names the unwrapped value for a complete-expression `body`, with the same parsing extent as a lambda body. An `or else` after `in` is part of that body: `x and let v in v * 2 or else 0` is `x and let v in (v * 2 or else 0)`. To make the fallback outer, write `(x and let v in v * 2) or else 0`.
 
-The chain is sugar for the binder — `x and then .f()` and `x and then as v in v.f()` have the same type and value — so the chain can always be expanded when a name helps.
+The chain is sugar for the binder — `x and then .f()` and `x and let v in v.f()` have the same type and value — so the chain can always be expanded when a name helps.
+
+The binder shares a lambda's **body extent**, not a lambda's control boundary. It is inline control flow: it does not form a closure, does not apply lambda capture rules, and `return`, `break`, and `continue` keep their enclosing function or loop targets.
 
 `or else` takes a fallback value, which needs no name in the common case. When the fallback must look at the error, bind it:
 
-- `or else as e in body` — `e` is the `Error` value. **`Result` only**: `None` has no payload, so the binder form on `Option` is an error.
+- `or let e in body` — `e` is the `Error` value. **`Result` only**: `None` has no payload, so the binder form on `Option` is an error.
 - The fallback's type is the left operand's **payload** type: with `x Option[T]`, `x or else d` makes `d` a `T`, not an `Option[T]`.
 
-Precedence follows the parser: inside the flow layer `and then` binds tighter than `or else` / `or return`. The flow layer as a whole does not mix with logical `and` / `or` without parentheses — see [Operator Precedence](#operator-precedence).
+Precedence follows the parser: short `and then` links bind tighter than `or else` / `or return`, while `and let` and `or let` own complete-expression bodies. The flow layer as a whole does not mix with logical `and` / `or` without parentheses — see [Operator Precedence](#operator-precedence).
 
 ```koral
 let opt = Option[Int].Some(42);
@@ -1489,13 +1492,13 @@ let val = opt or else 0;           // 42 (because opt is Some)
 let none = Option[Int].None();
 let val2 = none or else 0;         // 0 (because none is None)
 
-let mapped = opt and then as v in v * 2;  // Some(84)
+let mapped = opt and let v in v * 2;  // Some(84)
 
 // The transform returns Option, so its value is the result — one wrap is
 // collapsed, not doubled. A transform returning a bare value is wrapped once.
 let half(x: Int): Option[Int] =
     if x % 2 == 0 then Option[Int].Some(x / 2) else Option[Int].None();
-let chained = opt and then as v in half(v);  // Some(21) — type Option[Int]
+let chained = opt and let v in half(v);  // Some(21) — type Option[Int]
 
 // The chain is sugar over the binder: the receiver is the unwrapped value.
 type Config(window: Window);
@@ -1505,7 +1508,7 @@ let title = cfg and then .window.title or else "none";   // "untitled"
 
 // Naming the error on a Result.
 let parsed = Result[String].Error("bad input");
-let shown = parsed or else as e in e.message();          // "bad input"
+let shown = parsed or let e in e.message();          // "bad input"
 
 let load_port(path: String): Result[Int] = {
     let text = read_text_file(path) or return;
@@ -1515,7 +1518,7 @@ let load_port(path: String): Result[Int] = {
 
 `or return` is equivalent to a fixed `or else` early-return pattern:
 
-- For `Result`: `expr or return` is equivalent to `expr or else as e in { return .Error(e); }`
+- For `Result`: `expr or return` is equivalent to `expr or let e in { return .Error(e); }`
 - For `Option`: `expr or return` is equivalent to `expr or else { return .None(); }`
 
 It must be used inside a function whose return kind matches the propagated value:
@@ -1844,7 +1847,7 @@ become `Int`, so `sum` remains available and is checked again at each call site.
 
 ```koral
 given[T: Any] Option[T] {
-    public map[U: Any](self, f: (T) -> U): Option[U] = self and then as v in f(v);
+    public map[U: Any](self, f: (T) -> U): Option[U] = self and let v in f(v);
 };
 ```
 
@@ -4109,7 +4112,7 @@ let tags: Set[String] = ["koral", "lang"];
 
 // Option + or else / and then
 let port = Option[Int].Some(8080) or else 80;
-let doubled = Option[Int].Some(21) and then as v in v * 2;
+let doubled = Option[Int].Some(21) and let v in v * 2;
 
 // or return
 let read_number(path: String): Result[Int] = {

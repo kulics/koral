@@ -457,7 +457,8 @@
 //   `a and (b or else c)`                   -- fine, and means that
 //   `(a and b) or else c`                   -- fine, and means something else
 //   `a and b or else c`                     -- refused: it means neither
-//   `opt and then as v in v == 1 and false` -- refused
+//   `opt and let v in v == 1 and false` -- valid: the logical chain is the
+//                                             binder's complete body
 //
 // The two layers are defined under "Binary Expressions" below.
 
@@ -515,53 +516,51 @@
 // Flow layer / logical layer
 // ============================================================================
 
-// Precedence INSIDE a layer is unchanged: `and then` binds tighter than
-// `or else` / `or return`, and `and` binds tighter than `or`. Both layers
+// Precedence INSIDE a layer is unchanged: successful-flow links (`and then`
+// / `and let`) bind tighter than failure links (`or else` / `or let` /
+// `or return`), and `and` binds tighter than `or`. Both layers
 // start from the same <layer-operand> -- which already includes comparison,
 // so comparison binds tighter than both layers.
 //
-// After the operand the next operator picks the tail: `and then` / `or else` /
-// `or return` continue a flow tail, `and` / `or` continue a logical tail. The
-// two tails are disjoint because `then`, `else` and `return` are reserved
-// words, never <layer-operand>s.
+// After the operand the next operator picks the tail: `and then`, `and let`,
+// `or else`, `or let` and `or return` continue a flow tail; `and` / `or`
+// continue a logical tail. The two tails are disjoint because the second word
+// distinguishes flow links from bare logical operators.
 
 <layer-operand> ::= <not-expression>
 
 <layered-tail> ::= <flow-tail>
                  | <logical-tail>
 
-// Flow tail. `and then` binds tightest, then `or else` / `or return` chain
-// left to right: `f() and then as v in g(v) or else h()` is
-// `(f() and then as v in g(v)) or else h()`. `or return` is a postfix link (early
-// return, no operand); `or else` takes one more <flow-operand>, which may
-// itself be an `and then` chain: `x or else y and then .f()` is
-// `x or else (y and then .f())`. The bare right operand `z` in
-// `x or else y and then z` is not a form -- `and then` takes a `.member()`
-// chain or an `as name in body` binder.
-<flow-tail> ::= <and-then-link>+ <flow-link>*
+// Flow tail. Successful-flow links bind tightest, then failure links chain
+// left to right. `and let` and `or let` own a complete-expression body, just
+// like a lambda body. `f() and let v in g(v) or else h()` therefore groups as
+// `f() and let v in (g(v) or else h())`. To continue the outer flow, close it
+// explicitly: `(f() and let v in g(v)) or else h()`.
+// `or return` is a postfix link (early return, no operand); bare `or else`
+// takes a <flow-operand>, which may itself carry an `and then` short chain:
+// `x or else y and then .f()` is `x or else (y and then .f())`.
+<flow-tail> ::= <successful-flow-link>+ <flow-link>*
               | <flow-link>+
-<and-then-link> ::= "and" "then" <and-then-operand>
-// The right operand of `and then` is one of two shapes. A leading dot is the
+<successful-flow-link> ::= "and" "then" <flow-receiver-chain>
+                         | "and" "let" <identifier> "in" <expression>
+// The right operand of `and then` is a leading-dot postfix chain. The dot is the
 // RECEIVER-ELIDED CHAIN -- the receiver is the unwrapped value, so
 // `x and then .f(y)` reads as `x?.f(y)` -- never an implicit member: `and then`
-// pushes no expected type into the transform, so that reading is unreachable
-// here. `as v in body` names the unwrapped value for the body. A bare layer
-// operand is NOT a form: the unwrapped value has no implicit name.
-<and-then-operand> ::= <flow-receiver-chain>
-                     | "as" <identifier> "in" <layer-operand>
+// pushes no expected type into the transform. A named transform uses the
+// lambda-like `and let v in body` form. There is no plain-expression form.
 <flow-receiver-chain> ::= "." <member-access> <postfix-continuation>*
-// `as name in body`. The body is a LAYER OPERAND, not a full expression: an
-// `or else` written after it belongs to the enclosing flow chain, so
-// `x and then as v in v > 0 or else false` is `(x and then as v in v > 0) or else false`.
 <flow-link> ::= "or" "else" <flow-operand>
-              | "or" "else" "as" <identifier> "in" <layer-operand>
+              | "or" "let" <identifier> "in" <expression>
               | "or" "return"
-<flow-operand> ::= <layer-operand> <and-then-link>*
+<flow-operand> ::= <layer-operand> <successful-flow-link>*
 // "and then" is optional chaining / value transformation for Option/Result types
+// "and let" is the named, complete-expression form of successful continuation
 // "or else" is value coalescing for Option/Result types
+// "or let" names a Result error in a complete-expression failure body
 // "or return" is early-return propagation for Option/Result types
 //
-// `or else as e in body` names the Error payload. It is a Result-only shape:
+// `or let e in body` names the Error payload. It is a Result-only shape:
 // `None` has no payload, so the binder form on Option is a semantic error.
 // The default value of a plain `or else` is the LEFT OPERAND'S PAYLOAD TYPE --
 // `x or else d` where `x: Option[T]` makes `d` a `T`.
@@ -822,7 +821,7 @@
 // NEVER `expr(Type)` -- 旧的后缀写法不再存在。`as` 只有两个用途：
 // import 别名（`using "..." { X as Y }`）与表达式强转（`expr as Type`，仅指针 /
 // 弱目标）。given 的 conformance 写 `:`（`given T: Trait`），不走 `as`。
-// 此外 `and then as name in body` 里的 `as` 是 flow 绑定，不是强转。
+// 此外 `and let name in body` 里的 `as` 是 flow 绑定，不是强转。
 <type-application> ::= <type> "(" <argument-list> ")"
 
 // 限定调用（组合节点）：消歧义，指定 trait。两套写法，都必须**带着方法调用**，
@@ -1290,7 +1289,7 @@
 //    fully evaluated before the right one.
 // 3. `and` / `or`: the left operand is evaluated first; the right is skipped
 //    when the left decides the result (short-circuit).
-// 4. `and then` / `or else` / `or return`: the left operand is evaluated
+// 4. `and then` / `and let` / `or else` / `or let` / `or return`: the left operand is evaluated
 //    first; the transform / default is skipped when the left decides the
 //    result (short-circuit).
 // 5. Collection and dict literals: elements in source order; for a dict entry

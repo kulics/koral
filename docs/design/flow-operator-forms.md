@@ -1,7 +1,7 @@
 # 流程算子的形态与折叠
 
-> **Status**：Implemented · 2026-10-24
-> **范围**：`and then` / `or else` / `or return` 的操作数形态、`it` 的存废、`and then` 的折叠规则
+> **Status**：Implemented · 2026-10-24 · 2026-12-05 命名体改为 `and let` / `or let`
+> **范围**：`and then` / `and let` / `or else` / `or let` / `or return` 的操作数形态、`it` 的存废、成功续接的折叠规则
 > **分组规则**（流程层/逻辑层怎么分开）见 [`flow-logical-layers.md`](flow-logical-layers.md)；
 > **求值顺序与短路**见 [`control-flow.md`](control-flow.md)；
 > **文法产生式**见 [`../guide/grammar.bnf`](../guide/grammar.bnf)；**用法**见 [`../guide/document.md`](../guide/document.md)。
@@ -10,13 +10,14 @@
 
 ## 摘要
 
-三个算子各按自己的角色取形态，共享一条显式绑定通道：
+三个角色各按自己的方向取形态；命名路径用一组共享的 `let ... in` 绑定：
 
-- `and then` **以解包值为接收者**——链式（`and then .f()`）或绑定（`and then as v in …`）；
-- `or else` **提供替代值**——裸表达式（可带 `and then` 后缀链）或绑定（`or else as e in …`，**仅 Result**，绑 `Error`）；
+- 成功续接：链式用 `and then .f()`，任意计算用 `and let v in …`；
+- 失败兜底：普通值用 `or else expr`，需要读取 Result 的 `Error` 时用 `or let e in …`；
+- 失败传播：`or return`；
 - **没有隐式 `it`**，`it` 不是关键字，是普通标识符。
 
-`and then` **折叠**：变换的声明返回类型已是同族就直接采用，否则包一层。
+`and then` / `and let` **折叠**：变换的声明返回类型已是同族就直接采用，否则包一层。
 `or else` / `or return` 不折叠——**只有包装结果的算子才折叠**。
 
 ## 背景
@@ -46,15 +47,17 @@
 
 ### 形态：各按角色，共享一条绑定通道
 
-| 算子 | 干什么 | 操作数角色 | 形态 |
+| 形态 | 干什么 | 操作数角色 | 语法 |
 |---|---|---|---|
-| `and then` | 对解包值做变换 | 有接收者 | `<flow-receiver-chain>`：`.成员链`（前导点 + 完整后缀链）｜`as v in <layer-operand>`（绑定） |
-| `or else` | 提供替代值 | 没有接收者 | `<flow-operand>`（`<layer-operand>` + `and then` 后缀链）｜`as e in <layer-operand>`（绑定，仅 Result） |
+| `and then` | 对解包值做成员链续接 | 有接收者 | `.成员链`（前导点 + 完整后缀链） |
+| `and let` | 对解包值做任意计算 | 有命名载荷 | `and let v in <expression>` |
+| `or else` | 提供替代值 | 没有接收者 | `<flow-operand>` |
+| `or let` | 从 Result 的 `Error` 计算替代值 | 有命名错误 | `or let e in <expression>` |
 | `or return` | 传播 | — | 无操作数（语法糖） |
 
 **不对称是角色决定的**，不是不一致。对照 `x?.title ?? "untitled"`：`?.` 后面接成员访问
 （链在解包值上继续），`??` 后面接表达式（一个替代值）——同一条不对称。两边共享的是
-**绑定形态**（`as n in`）：需要名字时同形，不需要名字时各按角色走短形态。
+**绑定结构** `let n in body`：需要名字时同形，不需要名字时各按角色走短形态。
 
 `and then` 链是 `<flow-operand>` 尾部的**后缀续**（`<and-then-link>*`）；`or else` 收一个
 完整 `<flow-operand>`，所以它可以自己带一条 `and then` 链——`x or else y and then z` 是
@@ -63,15 +66,19 @@
 `and then` **没有裸表达式形态**。变换体天然要对解包值做计算，忽略值的变换不为它留形态
 （见「替代方案」）。
 
-绑定体的边界是 `<layer-operand>`，不是完整表达式。于是
-`x and then as v in v > 0 or else 0` 仍是 `(x and then as v in v > 0) or else 0`，
-与旧变换体的分组、与分层规则一致——绑定体不吞掉后续的 `or else`。
+`and let` / `or let` 的 body 是**完整表达式**，与 lambda body 同规则。于是
+`x and let v in v > 0 or else 0` 是 `x and let v in (v > 0 or else 0)`；
+若 `or else` 属于外层，必须先结束绑定：
+`(x and let v in v > 0) or else 0`。
+
+这里只共享 body 的解析范围，不建立 lambda 的捕获或控制边界：flow binder 是内联分支，
+不是闭包；`return` / `break` / `continue` 仍绑定外层函数或循环。
 
 ### 链式：前导点是上下文接收者的成员
 
 **前导点永远是「上下文接收者的成员」，上下文有两种。**
 
-- **值上下文**：紧跟 `and then`，接收者是刚被解包的值 → `and then .f()` = `and then as v in v.f()`。
+- **值上下文**：紧跟 `and then`，接收者是刚被解包的值 → `and then .f()` = `and let v in v.f()`。
 - **类型上下文**：期望类型已知处（`or else` 的默认值、`let x: T = .foo()`、有类型的实参位），
   接收者是那个类型 → implicit member，规则原样不动。
 
@@ -82,11 +89,11 @@
 
 ```koral
 config and then .title            // 糖
-config and then as v in v.title   // 展开
+config and let v in v.title   // 展开
 ```
 
 糖可以随时消掉（链形体总能展开成绑定），因此它骗不了人——观感上被挑的只是糖，
-语言是绑定形态。**反向不成立**：`as v in v.port + 1` 这类算在值上的体没有链式写法，
+语言是绑定形态。**反向不成立**：`and let v in v.port + 1` 这类算在值上的体没有链式写法，
 糖只覆盖「点链」那一侧。
 
 链式是**完整后缀链**（`.f(x).g.h`、`.f()[0]`），接收者省略在链首，读作 `x?.f().g`。
@@ -96,7 +103,7 @@ config and then as v in v.title   // 展开
 ### `it` 不复存在
 
 `it` 不是关键字，是普通标识符（`let it = 5`、`for it in xs`、字段名 `it` 全部合法）。
-流程算子不再注入任何隐式名字：要名字就写绑定（`as v in`），链式不需要名字。
+流程算子不再注入任何隐式名字：要名字就写 `let ... in` 绑定，链式不需要名字。
 
 三条理由各自独立成立：
 
@@ -132,14 +139,14 @@ config and then as v in v.title   // 展开
 > **只有包装结果的算子才折叠。**
 
 跨族（Option 左、变换返回 Result）取「包一层」，不报错——`map` 必须能构造
-`Option[Result[V]]`，若算子在「声明返回异族」时报错，`x and then as v in f(v)` 与 `x.map(f)`
+`Option[Result[V]]`，若算子在「声明返回异族」时报错，`x and let v in f(v)` 与 `x.map(f)`
 对同一个 `f` 会给出不同裁定。
 
 ### `or else` 不折叠，绑定仅 Result
 
 `or else` 的默认值类型**恒为左操作数的内层类型 `T`**，结果恒为 `T`。它不包装，故无可折叠。
 
-绑定形态（`as e in`）**仅对 Result 合法**，绑的是 `Error`；Option 的 `None` 没有载荷，
+`or let e in body` **仅对 Result 合法**，绑的是 `Error`；Option 的 `None` 没有载荷，
 写绑定是错误，而不是绑一个只在 `Some` 路径存在的变量。
 
 「没有就再试一次」（第二个可选计算）不是 `or else` 的折叠，是另一个操作
@@ -150,14 +157,14 @@ config and then as v in v.title   // 展开
 
 ### `or return` 不受影响
 
-`or return` 是 `or else as e in { return .Error(e); }` / `or else { return .None(); }` 的语法糖
+`or return` 是 `or let e in { return .Error(e); }` / `or else { return .None(); }` 的语法糖
 （脱糖用编译器内部的绑定名）。它与 `or else` 同为出口：结果是内层 `T`，不折叠。
 
 ## 演进
 
 从「隐式 `it` + 恒不折叠」到「显式绑定 + 折叠」，三处一起动才自洽：
 
-1. **形态**：操作数从「普通表达式 + 隐式 `it`」变成「链式 / 绑定」两种形态，
+1. **形态**：操作数从「普通表达式 + 隐式 `it`」变成「短链 / let-in 绑定」两种形态，
    `or else` 保留裸表达式（它的兜底值天然不需要名字）。
 2. **`it`**：随形态显式化一并删除，标识符释放。
 3. **折叠**：链式形态以「等价于 `x?.f()`」立项，而 `?.` 一律折叠，所以 `and then` 必须从
@@ -206,16 +213,16 @@ grep 的传播点；生成器的漂移方向是符号，而 `?x` 在 Koral 里�
 通配符，让它在表达式位当占位符是给它新增第二个含义（Scala 3 就废弃了表达式位 `_` 占位，
 理由正是歧义）。
 
-### 绑定形态用 lambda：`and then (v) => body`
+### 绑定形态写成 lambda：`and then (v) => body`
 
-**否掉，理由是 body 边界。** lambda 的 body 是完整表达式，`and then (v) => v > 0 or else false`
-会把 `or else false` 整个吞进 lambda 体；`as v in` 的 body 是 `<layer-operand>`，
-分组与分层规则原样保留。它也更长。
+**否掉。** 虽然 body 可共享完整表达式范围，但 `(...) => ...` 表示真正闭包，带来独立返回边界、
+捕获检查与 mutable capture 限制。flow binder 的关键优势正是它不建闭包：外层 `return` /
+`break` / `continue` 保持原目标，外层 mutable 局部量可以直接使用。形态相似不代表运行语义相同。
 
-### 绑定分隔词用 `then`：`and then as v then body`
+### 绑定分隔词用 `then`：`and let v then body`
 
 **否掉。** `then` 在全语言是「被选中的分支的体」，它前面永远是一道门（条件、模式+守卫），
-`and then` 的 `then` 本身就是 when-arm 的 `then` 压缩进去的——写 `as v in` 时判断已经做完，
+`and then` 的 `then` 本身就是 when-arm 的 `then` 压缩进去的——写 `and let v in` 时判断已经做完，
 剩下的是划作用域，`in` 才是那个词（`when x in { … }` 的 `in` 就是「左边的名字从这里开始
 在右边区域可见」）。再写 `then` 会在体里标出第二个分支记号。
 
@@ -224,7 +231,7 @@ grep 的传播点；生成器的漂移方向是符号，而 `?x` 在 Koral 里�
 **否掉。** 见「方案」：它翻转 happy path，结果形状在 `T` 与 `Option[T]` 之间翻转。
 `and then` 的折叠结果形状恒为 `Option<_>`，这条不是。
 
-### 给 `or else` 加链式（`or else .message()` = `as e in e.message()`）
+### 给 `or else` 加链式（`or else .message()` = `or let e in e.message()`）
 
 **否掉。** 只在 Result 且成员类型恰好是 `T` 时可用，一个大部分时候用不了的形态比没有更糟。
 `or else` 的兜底体多半是「打日志 + 早退」的块，不是单次成员调用。
@@ -235,10 +242,10 @@ grep 的传播点；生成器的漂移方向是符号，而 `?x` 在 Koral 里�
 现在的 wrinkle 是「点的接收者随上下文变」（一个机制、两个上下文），那个 wrinkle 是
 「implicit member 在某处非法」（一个例外）——后者概念上更大。安全网是诊断文案。
 
-### 丢值变换（`as _ in expr` 或裸表达式第三分支）
+### 丢值变换（`let _ in expr` 或裸表达式第三分支）
 
 **否掉专门的形态。** 裸表达式第三分支是隐式名字的后门，也是链式与绑定之间的第三种读法；
-专用的 `as _ in` 是为省两个字符单开一个形态。
+专用的 `let _ in` 是为省名字单开一个形态。
 
 忽略值的变换存在但极少（树内只有两处探针变换）。它们用命名绑定、名字不写进体即可，
 不为此加语法。

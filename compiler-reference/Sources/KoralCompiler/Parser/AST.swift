@@ -812,8 +812,8 @@ public indirect enum ExpressionNode {
     chain: ExpressionNode,
     span: SourceSpan
   )
-  /// `as name in body` — an explicit binder for the flow payload. The body is a
-  /// layer operand, so an `or else` after it belongs to the outer chain.
+  /// `let name in body` — an explicit binder for the flow payload. Like a
+  /// lambda body, it consumes a complete expression.
   /// - name: The bound name
   /// - body: The expression the name is in scope for
   /// - span: Source location

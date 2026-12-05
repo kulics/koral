@@ -112,8 +112,9 @@ given TypeChecker {
                             .TypeVar(_) then "Int",
                             _ then type_to_string(typed_op.expr_type),
                         };
+                        let flow_name = if default_expr is .FlowBindExpr(_, _, _) then "or let" else "or else";
                         self.push_diagnostic(
-                            "'or else' can only be used with Option or Result types, got '\(operand_type_name)'",
+                            "'\(flow_name)' can only be used with Option or Result types, got '\(operand_type_name)'",
                             span,
                         );
                     };
@@ -122,7 +123,7 @@ given TypeChecker {
                 let mutable success_type = self.infer_or_else_success_type(
                     typed_op.expr_type,
                 );
-                // `as e in body` names the payload. A plain default binds
+                // `or let e in body` names the payload. A plain default binds
                 // NOTHING -- the payload has no implicit name. Only a Result
                 // carries an error to name, so the binder form on Option is
                 // refused rather than bound to something meaningless.
@@ -146,7 +147,7 @@ given TypeChecker {
                     .FlowBindExpr(_, _, bind_span) then {
                         if not is_result then {
                             self.push_diagnostic(
-                                "Option's 'None' has no payload to bind; use 'or else' without 'as ... in'",
+                                "Option's 'None' has no payload to bind; use bare 'or else'",
                                 bind_span,
                             );
                         };
@@ -453,8 +454,9 @@ given TypeChecker {
                 ) then {
                     if not self.is_aborted_call_poison(typed_op) then {
                         let operand_type_name = type_to_string(typed_op.expr_type);
+                        let flow_name = if transform_expr is .FlowBindExpr(_, _, _) then "and let" else "and then";
                         self.push_diagnostic(
-                            "'and then' can only be used with Option or Result types, got '\(operand_type_name)'",
+                            "'\(flow_name)' can only be used with Option or Result types, got '\(operand_type_name)'",
                             span,
                         );
                     };
@@ -464,7 +466,7 @@ given TypeChecker {
                     typed_op.expr_type,
                 );
                 // Two operand shapes, two payload names:
-                //   `as v in body` -- the user's own name
+                //   `and let v in body` -- the user's own name
                 //   `.f(x)` chain  -- the reserved name `FlowReceiver` resolves to
                 let payload_name = when transform_expr in {
                     .FlowBindExpr(name, _, _) then name,
@@ -4560,12 +4562,11 @@ given TypeChecker {
                 let fallback_type = expected or else Type.Unknown();
                 self.empty_typed_block(fallback_type)
             },
-            // `as name in body` is an operand of `and then` / `or else`, which
-            // unwrap it and bind the name themselves. Reaching here means it was
-            // written somewhere else.
+            // `let name in body` is the operand tail of `and let` / `or let`.
+            // Reaching here means it was written somewhere else.
             .FlowBindExpr(_, _, span) then {
                 self.push_diagnostic_at_span(
-                    "'as ... in' can only be the operand of 'and then' or 'or else'",
+                    "'let ... in' flow binding can only follow 'and' or 'or'",
                     span,
                 );
                 let fallback_type = expected or else Type.Unknown();

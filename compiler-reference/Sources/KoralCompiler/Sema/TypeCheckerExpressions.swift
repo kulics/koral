@@ -2367,7 +2367,7 @@ extension TypeChecker {
           // leave a reader guessing where the implicit binding went.
           if name == "it" {
             try handleError(SemanticError(.generic(
-              "Undefined variable: it (there is no implicit flow binding; name the payload with 'as name in ...')"
+              "Undefined variable: it (there is no implicit flow binding; name the payload with 'and let name in ...' or 'or let name in ...')"
             ), span: nameSpan))
           } else {
             try handleError(SemanticError.undefinedVariable(name))
@@ -3012,11 +3012,11 @@ extension TypeChecker {
       ))
       return failedExpression()
 
-    // `as name in body` is an operand of `and then` / `or else`, which unwrap it
-    // and bind the name themselves. Reaching here means it was written elsewhere.
+    // `let name in body` is the operand tail of `and let` / `or let`.
+    // Reaching here means it was written elsewhere.
     case .flowBindExpression(_, _, let span):
       try handleError(SemanticError(
-        .generic("'as ... in' can only be the operand of 'and then' or 'or else'"),
+        .generic("'let ... in' flow binding can only follow 'and' or 'or'"),
         span: span
       ))
       return failedExpression()
@@ -11382,7 +11382,7 @@ extension TypeChecker {
   ) throws -> TypedExpressionNode {
     let innerType = kind.innerType
 
-    // `as e in body` names the payload; a plain default binds nothing -- the
+    // `or let e in body` names the payload; a plain default binds nothing -- the
     // payload has no implicit name. Only a Result carries an error to name --
     // `None` has no payload, so the binder form on Option is refused rather
     // than bound to something meaningless. Each `or else` opens its own payload
@@ -11397,7 +11397,7 @@ extension TypeChecker {
         // Recorded, not thrown: the body still type-checks so the reader sees
         // one complaint about the binder rather than a cascade from dropping it.
         try handleError(SemanticError(
-          .generic("Option's 'None' has no payload to bind; use 'or else' without 'as ... in'"),
+          .generic("Option's 'None' has no payload to bind; use bare 'or else'"),
           span: bindSpan
         ))
       }
@@ -11480,7 +11480,13 @@ extension TypeChecker {
     span: SourceSpan
   ) throws -> TypedExpressionNode {
     let typedOperand = try inferTypedExpression(operand)
-    let kind = try extractOptionResultKind(typedOperand.type, span: span, operation: "or else")
+    let operation: String
+    if case .flowBindExpression = defaultExpr {
+      operation = "or let"
+    } else {
+      operation = "or else"
+    }
+    let kind = try extractOptionResultKind(typedOperand.type, span: span, operation: operation)
     return try lowerOrElseExpressionCore(
       typedOperand: typedOperand,
       kind: kind,
@@ -11622,7 +11628,13 @@ extension TypeChecker {
     expectedType: Type? = nil
   ) throws -> TypedExpressionNode {
     let typedOperand = try inferTypedExpression(operand)
-    let kind = try extractOptionResultKind(typedOperand.type, span: span, operation: "and then")
+    let operation: String
+    if case .flowBindExpression = transformExpr {
+      operation = "and let"
+    } else {
+      operation = "and then"
+    }
+    let kind = try extractOptionResultKind(typedOperand.type, span: span, operation: operation)
     let innerType = kind.innerType
 
     // Derive an expected type for the transform expression from the outer expectedType.
@@ -11630,7 +11642,7 @@ extension TypeChecker {
     let transformExpectedType: Type? = nil
 
     // Two operand shapes, two payload names:
-    //   `as v in body` -- the user's own name
+    //   `and let v in body` -- the user's own name
     //   `.f(x)` chain  -- the reserved name `flowReceiver` resolves to
     //   plain expr     -- not a form; the parser rejects it
     let payloadName: String

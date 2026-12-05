@@ -33,7 +33,7 @@ docs/
     type-semantics.md                type / type mutable / Clone / Drop
     control-flow.md                  控制流
     flow-logical-layers.md           流程层与逻辑层
-    flow-operator-forms.md           流程算子形态与折叠（and then / or else / it）
+    flow-operator-forms.md           流程算子形态与折叠（and then / and let / or else / or let / it）
     generics-and-monomorphization.md 泛型与单态化
     traits-and-givens.md             trait / given / trait object
     name-resolution.md               名字解析与身份

@@ -799,7 +799,7 @@ public func printAST(_ node: ASTNode) {
       }
 
     case .flowBindExpression(let name, let body, _):
-      print("\(indent)FlowBindExpression: as \(name) in")
+      print("\(indent)FlowBindExpression: let \(name) in")
       withIndent {
         withIndent {
           printExpression(body)

@@ -188,7 +188,7 @@ private let find_case_requires_root(manifest_path: Path): Option[Path] = {
 
 private let find_built_executable(output_dir: Path): Result[Path] = {
     let is_windows = is_windows_host();
-    let view = read_dir(output_dir) or else as e in {
+    let view = read_dir(output_dir) or let e in {
         return Result[Path].Error(e);
     };
     let mutable iter = view.iterator();
@@ -326,12 +326,12 @@ private let build_captured_command(
 ): Result[Command] = {
     let stdout_path = capture_root.join(capture_prefix + "_stdout.txt");
     let stderr_path = capture_root.join(capture_prefix + "_stderr.txt");
-    let stdout_file = open_file(stdout_path, OpenMode.Write()) or else as e in {
+    let stdout_file = open_file(stdout_path, OpenMode.Write()) or let e in {
         return Result[Command].Error(
             "failed to open stdout capture file: " + e.message(),
         );
     };
-    let stderr_file = open_file(stderr_path, OpenMode.Write()) or else as e in {
+    let stderr_file = open_file(stderr_path, OpenMode.Write()) or let e in {
         return Result[Command].Error(
             "failed to open stderr capture file: " + e.message(),
         );
@@ -355,12 +355,12 @@ private let execute_command_with_timeout(
 ): CommandExecution = {
     let stdout_path = capture_root.join(capture_prefix + "_stdout.txt");
     let stderr_path = capture_root.join(capture_prefix + "_stderr.txt");
-    let cmd = build_captured_command(config, program, args, capture_root, capture_prefix) or else as e in {
+    let cmd = build_captured_command(config, program, args, capture_root, capture_prefix) or let e in {
         return CommandExecution.InfrastructureError(
             spawn_error_prefix + ": " + e.message(),
         );
     };
-    let proc = cmd.spawn() or else as e in {
+    let proc = cmd.spawn() or let e in {
         return CommandExecution.InfrastructureError(
             spawn_error_prefix + ": " + e.message(),
         );
@@ -466,7 +466,7 @@ private let execute_built_executable_with_retry(
     timeout_secs: Int64,
     stop_requested: AtomicInt,
 ): CommandExecution = {
-    let first_program = prepared_run_executable_path(info, output_dir, 0) or else as e in {
+    let first_program = prepared_run_executable_path(info, output_dir, 0) or let e in {
         return CommandExecution.InfrastructureError(
             "failed to prepare built executable: " + e.message(),
         );
@@ -484,7 +484,7 @@ private let execute_built_executable_with_retry(
     return when first in {
         .InfrastructureError(_) then {
             sleep(100ms);
-            let second_program = prepared_run_executable_path(info, output_dir, 1) or else as e in {
+            let second_program = prepared_run_executable_path(info, output_dir, 1) or let e in {
                 return .InfrastructureError(
                     "failed to prepare built executable: " + e.message(),
                 );
@@ -506,7 +506,7 @@ private let execute_built_executable_with_retry(
                         info,
                         output_dir,
                         2,
-                    ) or else as e in {
+                    ) or let e in {
                         return .InfrastructureError(
                             "failed to prepare built executable: " + e.message(),
                         );
@@ -699,7 +699,7 @@ private let observe_case(
     stop_requested: AtomicInt,
 ): CaseObservation = {
     let timeout_secs = Int64(config.timeout_secs);
-    let expectations = parse_expectations(info.absolute_path) or else as e in {
+    let expectations = parse_expectations(info.absolute_path) or let e in {
         return .Infra(label + " side: failed to parse expectations: " + e.message());
     };
 
@@ -855,7 +855,7 @@ private let run_single_case_differential(
     // Separate output dirs so the two compilers cannot see each other's
     // artifacts -- a leftover binary on one side would be indistinguishable
     // from that side having produced one.
-    let swift_dir = create_case_output_dir(config, info) or else as e in {
+    let swift_dir = create_case_output_dir(config, info) or let e in {
         return failure_result(
             info,
             "failed",
@@ -865,7 +865,7 @@ private let run_single_case_differential(
             start.elapsed().as_milliseconds(),
         );
     };
-    let boot_dir = create_case_output_dir(config, info) or else as e in {
+    let boot_dir = create_case_output_dir(config, info) or let e in {
         return failure_result(
             info,
             "failed",
@@ -1110,7 +1110,7 @@ public let run_single_case(
     let start = MonoTime.now();
     let timeout_secs = Int64(config.timeout_secs);
 
-    let expectations = parse_expectations(info.absolute_path) or else as e in {
+    let expectations = parse_expectations(info.absolute_path) or let e in {
         let duration_ms = start.elapsed().as_milliseconds();
         return failure_result(
             info,
@@ -1122,7 +1122,7 @@ public let run_single_case(
         );
     };
 
-    let temp_output_dir = create_case_output_dir(config, info) or else as e in {
+    let temp_output_dir = create_case_output_dir(config, info) or let e in {
         let duration_ms = start.elapsed().as_milliseconds();
         return failure_result(
             info,
@@ -1211,7 +1211,7 @@ public let run_single_case(
 
     if expectations.expect_error.is_empty() and build_exit_code != 0 and build_combined.is_empty(
     ) then {
-        let retry_output_dir = create_case_output_dir(config, info) or else as e in {
+        let retry_output_dir = create_case_output_dir(config, info) or let e in {
             return failure_result(
                 info,
                 "failed",
@@ -1223,7 +1223,7 @@ public let run_single_case(
         };
 
         active_output_dir = retry_output_dir;
-        build_args = build_command_args_for_case(config, info, active_output_dir) or else as e in {
+        build_args = build_command_args_for_case(config, info, active_output_dir) or let e in {
             let duration_ms = start.elapsed().as_milliseconds();
             return failure_result(
                 info,
@@ -1287,7 +1287,7 @@ public let run_single_case(
     // check, fall back to a full build before concluding -- the wanted error
     // may live there.
     if check_only_expect_error and build_exit_code == 0 then {
-        let fallback_output_dir = create_case_output_dir(config, info) or else as e in {
+        let fallback_output_dir = create_case_output_dir(config, info) or let e in {
             let duration_ms = start.elapsed().as_milliseconds();
             return failure_result(
                 info,
@@ -1299,7 +1299,7 @@ public let run_single_case(
             );
         };
         active_output_dir = fallback_output_dir;
-        build_args = build_command_args_for_case(config, info, active_output_dir) or else as e in {
+        build_args = build_command_args_for_case(config, info, active_output_dir) or let e in {
             let duration_ms = start.elapsed().as_milliseconds();
             return failure_result(
                 info,

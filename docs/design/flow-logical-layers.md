@@ -1,20 +1,22 @@
 # 流程层与逻辑层（Flow / Logical Layers）
 
-> **Status**：Implemented · 2026-10-11
-> **范围**：`and then` / `or else` / `or return` 与 `and` / `or` 的分组规则
+> **Status**：Implemented · 2026-10-11 · 2026-12-05 `and let` / `or let` 改为完整表达式体
+> **范围**：`and then` / `and let` / `or else` / `or let` / `or return` 与 `and` / `or` 的分组规则
 > **体裁**：设计文档 —— 记决定与取舍，不记执行过程。
 
 ## 摘要
 
-`and then`、`or else`、`or return` 是**流程层**（值流）；`and`、`or` 是**逻辑层**（布尔）。
+`and then`、`and let`、`or else`、`or let`、`or return` 是**流程层**（值流）；`and`、`or` 是**逻辑层**（布尔）。
 两层**不隐式混用**：一个表达式是一条流程链或一条逻辑链，跨层必须加括号。
-层内优先级不变（`and then` > `or else` / `or return`；`and` > `or`）。
+短链层内优先级为 `and then` > `or else` / `or return`；`and let` / `or let`
+则拥有与 lambda body 相同的完整表达式体。
 
 ```
 a and (b or else c)                        合法，语义就是它
 (a and b) or else c                        合法，语义是另一回事
 a and b or else c                          拒绝
-opt and then as v in v == 1 and false      拒绝
+opt and let v in v == 1 and false           合法，逻辑链属于绑定体
+(opt and let v in v > 0) or else false      合法，括号结束绑定体
 ```
 
 ## 背景
@@ -29,7 +31,7 @@ opt and then as v in v == 1 and false      拒绝
 
 ## 非目标
 
-- 不改 `and then` / `or else` 的语义（值兜底、可选链、早返回传播）。
+- 不改流程语义（值兜底、可选链、早返回传播）；只改 `and let` / `or let` 的语法边界。
 - 不把 `and` / `or` 改成别的语法。
 - 不设计全局优先级表。本设计只管流程层与逻辑层怎么分开。
 - 不动 `break` / `continue` 的绑定规则（见 [`control-flow.md`](control-flow.md)）。
@@ -44,27 +46,30 @@ opt and then as v in v == 1 and false      拒绝
 
 层内优先级保持不变：
 
-- **流程层**：`and then` 比 `or else` / `or return` 更紧。
-  `f() and then as v in g(v) or else h()` 是 `(f() and then as v in g(v)) or else h()`。
+- **流程层**：短链 `and then` 比 `or else` / `or return` 更紧。
+  `and let` / `or let` 是带完整 body 的绑定结构；它们不应用短操作数截断规则。
+  `f() and let v in g(v) or else h()` 是
+  `f() and let v in (g(v) or else h())`。
+  外层续接必须先结束绑定：`(f() and let v in g(v)) or else h()`。
 - **逻辑层**：`and` 比 `or` 更紧。`a or b and c` 是 `a or (b and c)`。
 
 ### 允许
 
 | 写法 | 分组 |
 |---|---|
-| `f() and then as v in g(v) or else h()` | 流程接流程 |
+| `f() and let v in g(v) or else h()` | `or else` 属于 `and let` 的 body |
+| `(f() and let v in g(v)) or else h()` | `or else` 属于外层流程 |
 | `a or b and c` | 逻辑接逻辑 |
 | `a and (b or else c)` | 逻辑，右操作数是括起来的流程 |
 | `(a and b) or else c` | 流程，左操作数是括起来的逻辑 |
-| `opt and then as v in (v == 1 and false)` | 流程，变换体是括起来的逻辑 |
-| `ready and (opt and then as v in v > 0 or else false)` | 逻辑，右操作数是括起来的流程 |
+| `opt and let v in v == 1 and false` | 逻辑链整体属于变换体 |
+| `ready and ((opt and let v in v > 0) or else false)` | 逻辑，右操作数是显式结束后的流程 |
 
 ### 拒绝
 
 | 写法 | 为什么 |
 |---|---|
 | `a and b or else c` | 字面读作 `(a and b) or else c`，实际会是 `a and (b or else c)` |
-| `opt and then as v in v == 1 and false` | 同理，两个方向都猜不得 |
 | `a or b or else c` | 同上 |
 
 「禁止混用」不等于取消优先级——优先级是语法规则，禁止隐式跨层混用是**阅读体验**规则。
@@ -72,13 +77,12 @@ opt and then as v in v == 1 and false      拒绝
 ### 诊断
 
 两向各一句，span 落在**闯入的那个运算符**上（`and then` 取 `and`），读者一眼看到该给谁
-加括号。下表是**模板**——实现按闯入的运算符展开成 5 条文案（`'and'` / `'or'` / `'and then'` /
-`'or else'` / `'or return'` 各一条，见 `core_precedence.koral` 的 `cannot be mixed` 系列）：
+加括号。下表是**模板**——实现按闯入的运算符展开，包含短链与 binder 的各自词形：
 
 | 情形 | 模板 |
 |---|---|
-| 逻辑运算符到流程层 | `'and' / 'or' cannot be mixed with the flow operators 'and then' / 'or else' / 'or return' without parentheses` |
-| 流程运算符到逻辑层 | `'and then' / 'or else' / 'or return' cannot be mixed with logical 'and' / 'or' without parentheses` |
+| 逻辑运算符到流程层 | `'and' / 'or' cannot be mixed with the flow operators 'and then' / 'and let' / 'or else' / 'or let' / 'or return' without parentheses` |
+| 流程运算符到逻辑层 | `'and then' / 'and let' / 'or else' / 'or let' / 'or return' cannot be mixed with logical 'and' / 'or' without parentheses` |
 
 ### 文法
 
@@ -88,11 +92,13 @@ opt and then as v in v == 1 and false      拒绝
 <layer-operand> ::= <not-expression>
 
 <flow-expression>    ::= <flow-operand>
-                       (("or" "else" <flow-operand>) | ("or" "return"))*
-<flow-operand>       ::= <layer-operand> <and-then-link>*
-<and-then-link>      ::= "and" "then" <and-then-operand>
-<and-then-operand>   ::= <flow-receiver-chain>
-                       | "as" <identifier> "in" <layer-operand>
+                       (("or" "else" <flow-operand>)
+                       | ("or" "let" <identifier> "in" <expression>)
+                       | ("or" "return"))*
+<flow-operand>       ::= <layer-operand> <successful-flow-link>*
+<successful-flow-link>
+                     ::= "and" "then" <flow-receiver-chain>
+                       | "and" "let" <identifier> "in" <expression>
 <flow-receiver-chain> ::= "." <member-access> <postfix-continuation>*
 
 <logical-expression>     ::= <logical-and-expression> ("or" <logical-and-expression>)*
@@ -105,7 +111,8 @@ opt and then as v in v == 1 and false      拒绝
 ## 演进
 
 **规则侧**：从「四档一条阶梯 + 允许跨层直连」到「两层 + 跨层要括号」。
-层内优先级一个字没动；动的只是跨层那一步从隐式变显式。
+随后（2026-12）把命名式 flow binder 从短操作数改成完整表达式体：
+`and let` / `or let` 不再与短链共享“只吃 layer operand”的边界。
 
 **实现侧**：一度想在原四级阶梯上加事后判定（在 `parse_and` / `parse_or` /
 `parse_option_flow` 里各查一下右操作数）。实际落地是把阶梯换成了**分层链**，两条理由：
@@ -122,9 +129,11 @@ opt and then as v in v == 1 and false      拒绝
 parse_expression  := 操作数 层尾
 层尾              := 流程链 | 逻辑链      // 由首运算符定层
 流程链            := 流程操作数 (("or" "else" 流程操作数) | ("or" "return"))*
-流程操作数        := 操作数 ("and" "then" and-then 操作数)*   // 后缀链
-and-then 操作数   := "." 成员访问 后缀续* | "as" 名 "in" 操作数
-                    // 裸操作数不是 and-then 形态（解包值没有隐式名字）
+                    // 另有 ("or" "let" 名 "in" 完整表达式)
+流程操作数        := 操作数 成功续接*
+成功续接          := "and" "then" "." 成员访问 后缀续*
+                    | "and" "let" 名 "in" 完整表达式
+                    // binder body 的范围与 lambda body 同形
 逻辑链            := 逻辑-and 链 ("or" 逻辑-and 链)*
 逻辑-and 链       := 操作数 ("and" 操作数)*
 操作数            := <not-expression>
@@ -162,7 +171,7 @@ and-then 操作数   := "." 成员访问 后缀续* | "as" 名 "in" 操作数
 | Kotlin | `?:`（Elvis） | 右结合；不设计成可与 `&&` / `||` 连写的东西 |
 
 共性是：**值兜底是一个中间层，不是布尔逻辑的一部分**。Koral 采用同一取向——
-`and then` / `or else` / `or return` 是那个中间层。
+`and then` / `and let` / `or else` / `or let` / `or return` 是那个中间层。
 
 ## 约束
 

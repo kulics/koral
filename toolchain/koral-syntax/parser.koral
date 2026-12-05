@@ -1776,17 +1776,18 @@ given CstParser {
 
     // ── flow layer / logical layer ──────────────────────────────────────────
     //
-    // `and then` / `or else` / `or return` are ONE layer -- value flow -- and
-    // `and` / `or` are another -- boolean logic. Precedence inside a layer is
-    // unchanged: `and then` binds tighter than `or else` / `or return`, and
-    // `and` binds tighter than `or`. The layers do not mix implicitly.
+    // `and then` / `and let` / `or else` / `or let` / `or return` are ONE
+    // layer -- value flow -- and `and` / `or` are another -- boolean logic.
+    // Precedence inside a layer is unchanged: successful-flow links bind
+    // tighter than `or else` / `or let` / `or return`, and `and` binds tighter
+    // than `or`. The layers do not mix implicitly.
     // Crossing from one to the other takes parentheses, the way `??` refuses
     // to sit beside `||` in the languages that have it:
     //
     //   `a and (b or else c)`                   -- fine, and means that
     //   `(a and b) or else c`                   -- fine, and means something else
     //   `a and b or else c`                     -- refused: it means neither
-    //   `opt and then as v in v == 1 and false` -- refused
+    //   `opt and let v in v == 1 and false`    -- the logical chain is the body
     //
     // So the operand is parsed first, and the operator that follows it decides
     // which chain continues. Both chains stop at the other layer's operators
@@ -1815,8 +1816,8 @@ given CstParser {
     /// Whether the operator at the cursor is a flow operator.
     private starts_flow_chain(self): Bool = {
         return when self.peek() in {
-            .KwAnd() then self.peek_at_skip_nl(1) is .KwThen(),
-            .KwOr() then self.peek_at_skip_nl(1) is .KwElse() or is .KwReturn(),
+            .KwAnd() then self.peek_at_skip_nl(1) is .KwThen() or is .KwLet(),
+            .KwOr() then self.peek_at_skip_nl(1) is .KwElse() or is .KwLet() or is .KwReturn(),
             _ then false,
         };
     };
@@ -1824,17 +1825,14 @@ given CstParser {
     /// Whether the operator at the cursor is a logical operator.
     private starts_logical_chain(self): Bool = {
         return when self.peek() in {
-            .KwAnd() then self.peek_at_skip_nl(1) is not .KwThen(),
-            .KwOr() then self.peek_at_skip_nl(1) is not .KwElse() and is not .KwReturn(),
+            .KwAnd() then self.peek_at_skip_nl(1) is not .KwThen() and is not .KwLet(),
+            .KwOr() then self.peek_at_skip_nl(1) is not .KwElse() and is not .KwLet() and is not .KwReturn(),
             _ then false,
         };
     };
 
-    // The right operand of one `and then` link. Two shapes:
-    //   `.f(x).g`      -- receiver-elided member chain on the unwrapped value
-    //   `as v in body` -- explicit binder, body is a layer operand
-    // Anything else is refused: there is no plain-operand form -- the
-    // unwrapped value has no implicit name.
+    // The right operand of one `and then` link is a receiver-elided member
+    // chain. Named computation uses the sibling `and let` form.
     //
     // A leading dot here is the chain, never an implicit member.
     /// Binary operators that cannot follow an `and then .member()` chain (the
@@ -1856,62 +1854,75 @@ given CstParser {
             let base = CstExpr.FlowReceiver();
             let chain = self.parse_postfix_suffixes(base) or return;
             // The chain is postfix-only: computing on the unwrapped value
-            // takes the `as name in ...` binder. A binary operator here means
+            // takes the `and let name in ...` binder. A binary operator here means
             // the reader tried to compute through the sugar.
             if self.chain_binary_continuation() then {
                 return .Error(
-                    "Parse error: 'and then' chain is postfix-only -- compute on the value with 'as name in ...'",
+                    "Parse error: 'and then' chain is postfix-only -- compute on the value with 'and let name in ...'",
                 );
             };
             return .Ok(.FlowChain(chain));
         };
         if self.check(.KwAs()) then {
-            return self.parse_flow_bind();
+            return .Error(
+                "Parse error: 'and then as' is not a flow form; use 'and let name in body'",
+            );
         };
-        // No plain-expression form: the unwrapped value has no implicit name.
         return .Error(
-            "Parse error: 'and then' takes a '.member()' chain or an 'as name in body' binder -- there is no implicit name",
+            "Parse error: 'and then' takes a '.member()' chain; use 'and let name in body' to bind the payload",
         );
     };
 
-    // The right operand of `or else`. `as e in body` names the error payload
-    // (Result only -- `None` has no payload); anything else is the fallback
-    // value itself, where a leading dot stays an implicit member.
+    // The right operand of bare `or else`; named failure payloads use `or let`.
     private parse_or_else_operand(self): Result[CstExpr] = {
         if self.check(.KwAs()) then {
-            return self.parse_flow_bind();
+            return .Error(
+                "Parse error: 'or else as' is not a flow form; use 'or let name in body'",
+            );
         };
         return self.parse_not();
     };
 
-    // `as name in body`. The body stops at a layer operand, so an `or else`
-    // written after it belongs to the enclosing flow chain and the binder's
-    // scope stays tight.
+    // The enclosing link owns the `let` token. Parse the remaining binding
+    // tail here; its body is a complete expression like a lambda body.
     private parse_flow_bind(self): Result[CstExpr] = {
-        let as_kw = self.eat();
         let name = self.expect_ident("flow binding name") or return;
         if not self.check(.KwIn()) then {
             return .Error(self.expected_error("'in' after flow binding name"));
         };
         let in_kw = self.eat();
-        let body = self.parse_not() or return;
-        return .Ok(.FlowBind(as_kw, name, in_kw, body));
+        let body = self.parse_expr_node() or return;
+        return .Ok(.FlowBind(name, in_kw, body));
     };
 
-    // `and then` binds tightest of the flow operators.
+    // `and then` and `and let` bind tightest among flow links.
     private parse_and_then_chain(self, operand: CstExpr): Result[CstExpr] = {
         let mutable left = operand;
-        while self.check(.KwAnd()) and self.peek_at_skip_nl(1) is .KwThen() then {
-            let and_kw = self.eat();
-            let then_kw = self.eat();
-            let right = self.parse_and_then_operand() or return;
-            left = .AndThen(left, and_kw, then_kw, right);
+        while self.check(.KwAnd()) then {
+            let next = self.peek_at_skip_nl(1);
+            when next in {
+                .KwThen() then {
+                    let and_kw = self.eat();
+                    let then_kw = self.eat();
+                    let right = self.parse_and_then_operand() or return;
+                    left = .AndThen(left, and_kw, then_kw, right);
+                },
+                .KwLet() then {
+                    let and_kw = self.eat();
+                    let let_kw = self.eat();
+                    let right = self.parse_flow_bind() or return;
+                    left = .AndThen(left, and_kw, let_kw, right);
+                },
+                _ then {
+                    break;
+                },
+            };
         };
         return .Ok(left);
     };
 
-    // `or else` / `or return` sit between `and then` and the end of the layer:
-    // `f() and then as v in g(v) or else h()` groups as `(f() and then as v in g(v)) or else h()`.
+    // `or else` / `or let` / `or return` sit between successful-flow links
+    // and the end of the layer. `or let` owns a complete expression body.
     private parse_flow_tail(self, operand: CstExpr): Result[CstExpr] = {
         let mutable left = self.parse_and_then_chain(operand) or return;
         while self.check(.KwOr()) then {
@@ -1923,6 +1934,12 @@ given CstParser {
                     let rhs_operand = self.parse_or_else_operand() or return;
                     let right = self.parse_and_then_chain(rhs_operand) or return;
                     left = .OrElse(left, or_kw, else_kw, right);
+                },
+                .KwLet() then {
+                    let or_kw = self.eat();
+                    let let_kw = self.eat();
+                    let right = self.parse_flow_bind() or return;
+                    left = .OrElse(left, or_kw, let_kw, right);
                 },
                 .KwReturn() then {
                     let or_kw = self.eat();
@@ -1939,7 +1956,7 @@ given CstParser {
 
     private parse_logical_and_chain(self, operand: CstExpr): Result[CstExpr] = {
         let mutable left = operand;
-        while self.check(.KwAnd()) and self.peek_at_skip_nl(1) is not .KwThen() then {
+        while self.check(.KwAnd()) and self.peek_at_skip_nl(1) is not .KwThen() and is not .KwLet() then {
             let op = self.eat();
             let right = self.parse_not() or return;
             left = .BinaryOp(left, op, right);
@@ -1949,7 +1966,7 @@ given CstParser {
 
     private parse_logical_tail(self, operand: CstExpr): Result[CstExpr] = {
         let mutable left = self.parse_logical_and_chain(operand) or return;
-        while self.check(.KwOr()) and self.peek_at_skip_nl(1) is not .KwElse() and is not .KwReturn() then {
+        while self.check(.KwOr()) and self.peek_at_skip_nl(1) is not .KwElse() and is not .KwLet() and is not .KwReturn() then {
             let op = self.eat();
             let rhs_operand = self.parse_not() or return;
             let right = self.parse_logical_and_chain(rhs_operand) or return;
@@ -1960,14 +1977,14 @@ given CstParser {
 
     /// A logical operator arriving after a flow chain.
     private reject_logical_at_flow_layer(self, expr: CstExpr): Result[CstExpr] = {
-        if self.peek() is .KwAnd() and self.peek_at_skip_nl(1) is not .KwThen() then {
+        if self.peek() is .KwAnd() and self.peek_at_skip_nl(1) is not .KwThen() and is not .KwLet() then {
             return .Error(
-                "Parse error: 'and' cannot be mixed with the flow operators 'and then' / 'or else' / 'or return' without parentheses",
+                "Parse error: 'and' cannot be mixed with the flow operators 'and then' / 'and let' / 'or else' / 'or let' / 'or return' without parentheses",
             );
         };
-        if self.peek() is .KwOr() and self.peek_at_skip_nl(1) is not .KwElse() and is not .KwReturn() then {
+        if self.peek() is .KwOr() and self.peek_at_skip_nl(1) is not .KwElse() and is not .KwLet() and is not .KwReturn() then {
             return .Error(
-                "Parse error: 'or' cannot be mixed with the flow operators 'and then' / 'or else' / 'or return' without parentheses",
+                "Parse error: 'or' cannot be mixed with the flow operators 'and then' / 'and let' / 'or else' / 'or let' / 'or return' without parentheses",
             );
         };
         return .Ok(expr);
@@ -1980,9 +1997,19 @@ given CstParser {
                 "Parse error: 'and then' cannot be mixed with logical 'and' / 'or' without parentheses",
             );
         };
+        if self.peek() is .KwAnd() and self.peek_at_skip_nl(1) is .KwLet() then {
+            return .Error(
+                "Parse error: 'and let' cannot be mixed with logical 'and' / 'or' without parentheses",
+            );
+        };
         if self.peek() is .KwOr() and self.peek_at_skip_nl(1) is .KwElse() then {
             return .Error(
                 "Parse error: 'or else' cannot be mixed with logical 'and' / 'or' without parentheses",
+            );
+        };
+        if self.peek() is .KwOr() and self.peek_at_skip_nl(1) is .KwLet() then {
+            return .Error(
+                "Parse error: 'or let' cannot be mixed with logical 'and' / 'or' without parentheses",
             );
         };
         if self.peek() is .KwOr() and self.peek_at_skip_nl(1) is .KwReturn() then {

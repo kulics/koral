@@ -1,17 +1,14 @@
 // EXPECT: bind transform: 42
 // EXPECT: bind collapse: None
 // EXPECT: bind shadows outer: ok
-// EXPECT: body boundary keeps or else outside: 42
+// EXPECT: explicit boundary keeps or else outside: 42
 // EXPECT: bind names the error: boom
 // EXPECT: or return still propagates: 14
 // EXPECT: nested binder shadowing: inner-99
 //
-// `as v in body` names the flow payload explicitly. The body is a layer
-// operand, so an `or else` written after it belongs to the enclosing chain --
-// the binder's scope is exactly `body`. That boundary is load-bearing:
-// `and then as v in v * 2 or else 10` parses as
-// `(and then as v in v * 2) or else 10`, and the inner reading
-// `as v in (v * 2 or else 10)` would not compile at all (`or else` on an Int).
+// `and let v in body` names the flow payload explicitly and owns a complete
+// expression body, like a lambda body. To place `or else` outside the binder,
+// the completed flow expression must be parenthesized.
 
 let half(x: Int): Option[Int] = {
     return if x % 2 == 0 then {
@@ -37,31 +34,30 @@ let doubled(x: Int): Result[Int] = {
 let main(): Int = {
     let n: Option[Int] = Option[Int].Some(21);
 
-    print_opt("bind transform: ", n and then as v in v * 2);
+    print_opt("bind transform: ", n and let v in v * 2);
 
     // The transform returns Option, so its value is the result -- collapsed,
     // not doubled.
-    print_opt("bind collapse: ", n and then as v in half(v));
+    print_opt("bind collapse: ", n and let v in half(v));
 
     // The binder shadows an outer binding of the same name inside the body only.
     let v: String = "outer";
-    let shadowed = Option[Int].Some(1) and then as v in v + 1;
+    let shadowed = Option[Int].Some(1) and let v in v + 1;
     print("bind shadows outer: ");
     when shadowed in {
         .Some(w) then println(if w == 2 and v == "outer" then "ok" else "bad"),
         .None() then println("bad"),
     };
 
-    // The `or else` belongs to the outer chain: the fallback is skipped because
-    // the link produced a value.
-    print("body boundary keeps or else outside: ");
-    println(n and then as v in v * 2 or else 10);
+    // Parentheses end the binder body: the fallback is outside and skipped.
+    print("explicit boundary keeps or else outside: ");
+    println((n and let v in v * 2) or else 10);
 
-    // `or else as e in` names the Error on a Result. The default must still
+    // `or let e in` names the Error on a Result. The default must still
     // have the payload's type -- here `String` -- so `e.message()` fits.
     let r: Result[String] = Result[String].Error("boom");
     print("bind names the error: ");
-    println(r or else as e in e.message());
+    println(r or let e in e.message());
 
     // `or return` is the pure-propagation spelling of the same shape.
     when doubled(7) in {
@@ -73,8 +69,8 @@ let main(): Int = {
     };
 
     // Nested binders shadow: the inner name wins inside the inner body.
-    let nested = Option[Int].Some(1) and then as v in {
-        Option[Int].Some(99) and then as v in v
+    let nested = Option[Int].Some(1) and let v in {
+        Option[Int].Some(99) and let v in v
     };
     print("nested binder shadowing: ");
     when nested in {
