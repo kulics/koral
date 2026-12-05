@@ -6,13 +6,13 @@
 // thread-per-conn design:
 //
 //   1. scale    — N connections (default 1024, "full" mode 10000) served by
-//                 the default worker pool: threads must NOT grow with N;
-//   2. park     — with a single worker available, all N connections still make
+//                 one Task.parallel carrier group: threads must NOT grow with N;
+//   2. park     — with a single carrier group available, all N connections make
 //                 progress (every would-block parked and got resumed);
 //   3. timeout  — recv-with-timeout on an idle peer times out with rc = 0 and
 //                 leaves the socket usable;
 //   4. mixed    — while N sockets sit parked on recv, timer/sleep/mutex waiters
-//                 on the same pool keep running (reactor and timer unparkers
+//                 in the same group keep running (reactor and timer unparkers
 //                 interleave);
 //   5. close    — closing a socket with a parked recv resolves that recv
 //                 (error, not hang) — the close-vs-wakeup race is THE classic
@@ -451,7 +451,7 @@ static int test_main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     sys_startup();
     uint32_t hw = __koral_hardware_concurrency();
-    printf("workers=%u\n", hw);
+    printf("hardware_parallelism=%u\n", hw);
 
     if (strcmp(mode, "close") == 0) {
         run_case_sync(close_case);

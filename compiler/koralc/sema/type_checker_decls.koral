@@ -1643,6 +1643,9 @@ given TypeChecker {
                 if self.reject_concrete_type_modifier_given_if_needed(
                     target_type,
                     type_params,
+                ) or self.reject_bare_generic_given_target_if_needed(
+                    target_type,
+                    type_params,
                 ) or self.reject_invalid_generic_given_target_if_needed(
                     target_type,
                     type_params,
@@ -1735,6 +1738,9 @@ given TypeChecker {
                     ),
                 );
                 if not self.reject_concrete_type_modifier_given_if_needed(
+                    target_type,
+                    type_params,
+                ) and not self.reject_bare_generic_given_target_if_needed(
                     target_type,
                     type_params,
                 ) and not self.reject_invalid_generic_given_target_if_needed(
@@ -2086,6 +2092,9 @@ given TypeChecker {
                 if self.reject_concrete_type_modifier_given_if_needed(
                     target_type,
                     type_params,
+                ) or self.reject_bare_generic_given_target_if_needed(
+                    target_type,
+                    type_params,
                 ) then {
                     TypedDecl.IntrinsicGivenDecl(
                         Type.Unknown(),
@@ -2190,6 +2199,46 @@ given TypeChecker {
 
     concrete_type_modifier_given_message(self): String = {
         return "Concrete type modifier given declarations are not allowed. Use generic form instead, e.g., 'given [T SomeTrait] T as SomeTrait { ... }'";
+    };
+
+    /// A bare generic type constructor is a no-op as a given owner: it has no
+    /// concrete instance to attach methods to and no binders to instantiate a
+    /// family. Reject it at the declaration instead of silently dropping it.
+    reject_bare_generic_given_target_if_needed(
+        self,
+        target_type: TypeNode,
+        type_params: List[TypeParameter],
+    ): Bool = {
+        if not type_params.is_empty() then {
+            return false;
+        };
+        let (name, span) = when target_type in {
+            .Identifier(name, span) then Pair(name, span),
+            _ then {
+                return false;
+            },
+        };
+        let resolved = self.resolve_type_name_binding(name) or else {
+            return false;
+        };
+        let def_id = when resolved in {
+            .StructureType(def_id) or .EnumType(def_id) then Option[DefId].Some(def_id),
+            _ then Option[DefId].None(),
+        };
+        let is_generic_template = when def_id in {
+            .Some(id) then self.is_generic_template_def(id) or self.storage.generic_templates.alias_by_def_id(
+                id,
+            ) is .Some(_),
+            .None() then false,
+        };
+        if not is_generic_template then {
+            return false;
+        };
+        self.push_diagnostic_at_span(
+            "Generic given target '\(name)' must be instantiated; use concrete type arguments or declare given-level type parameters",
+            span,
+        );
+        return true;
     };
 
     /// A generic given must target a generic type constructor applied to

@@ -1,7 +1,7 @@
-# 切片与统一存储块——实施规划
+# 切片与统一存储块——实施记录
 
 > **Status**：Implemented（2026-11-27 规划 · 2026-11-27/28 落地）· 对应设计 [`../design/slice-design.md`](../design/slice-design.md)
-> **范围**：分期、门槛、钉子清单与实施侧注意项。**决定的为什么**都在设计文档，本文只记怎么落。
+> **范围**：实际分期、门槛、钉子清单与实施侧注意项。**决定的为什么**都在设计文档，本文只记怎么落。
 > **落点速览**：P0 运行时三件 + C 钉；P1 双编译器五面全落（`[]T` = std 名义 + 语法糖，
 > `TypeNode.Slice` 归约锚定 `Slice[T]`/`MutSlice[T]`）；P2 std 切片面 + 修改锁 +
 > retain-first + 迁移置空；P3 io 22 签名迁移 + `read_frame`；P4 测试钉 22 项 + 文档同步 +
@@ -97,8 +97,7 @@
   ——块的 weak_count 只走 free 判定协议的设计前提不变。
 - 4278b81b/77b7d3d7 的 SIGPIPE/stdio flush/进程组语义与块协议无关，但 **verify.sh 的钉子
   阶段已更新**——验证链按新脚本走。
-- `docs/implementation/` 的成对登记惯例：落地后本文状态改 Implemented 并把各期实际落点
-  补进分期小节。
+- `docs/implementation/` 的成对登记惯例：本文已是 Implemented，各期实际落点记录在下文。
 
 ## 风险看护（设计文档「风险与未决」的执行映射）
 

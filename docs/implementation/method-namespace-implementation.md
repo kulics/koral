@@ -1,6 +1,6 @@
 # method-namespace 实现记录
 
-> **Status**：Implemented · 2026-11-24 · 设计正本 [`../design/method-namespace.md`](../design/method-namespace.md)
+> **Status**：Implemented · 2026-11-24；2026-12-05 增裸泛型 `given` 声明处拒绝 · 设计正本 [`../design/method-namespace.md`](../design/method-namespace.md)
 
 ## 落地了什么
 
@@ -15,6 +15,13 @@
 
 kind 判定：无 trait = `Inherent`；trait 声明了该成员 = `Requirement(trait)`；
 trait 未声明（工具副本、conformance helper）= `Tool`——工具行永不占名。
+
+**2026-12-05 收口**：裸泛型构造器 `given Box { ... }` 在两编译器的
+signature/body 两条语义入口都立即拒绝。它既不是 concrete instance，也没有
+可绑定的类型参数，不能生成 family scope；整族改
+`given[T: Any] Box[T] { ... }`，单实例改 `given Box[Int] { ... }`。回归钉为
+`given_target_bare_generic_error`、`given_conformance_bare_generic_error` 与
+`given_bare_generic_alias_target_error`。
 
 ## 查重对照表（旧行为 → 代数行）
 

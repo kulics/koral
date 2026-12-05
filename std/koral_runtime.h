@@ -416,7 +416,7 @@ typedef struct __koral_VtCtx {
     // ---- sanitizer fiber bookkeeping (issue 14; live only under TSan/ASan)
     void* sanitizer_fiber;            // TSan fiber handle for this stack
     void* asan_fake_stack;            // ASan fake-stack save across a swap
-    // ---- P1b identity (carried by the vthread, migration-safe) ----
+    // ---- P1b identity (carried by the fixed-home body) ----
     char name[64];                    // thread name for the overflow report
     void* ginit_stack;                // global-init chain (was thread-local)
     uint32_t ginit_depth;
@@ -446,12 +446,13 @@ void __koral_vt_ctx_destroy(__koral_VtCtx* ctx);
 
 // ---- Virtual-thread scheduler (virtual-thread-design.md P1) ----------------
 // Park-based waiting: every blocking primitive bottoms out in park/unpark
-// with LockSupport-style permit semantics. A pooled context parks by swapping
-// to its carrier's worker; a bound context (OS-thread entry / foreign entry,
-// lazily bound on first touch) parks by blocking its own carrier.
+// with LockSupport-style permit semantics. A group body parks by swapping to
+// its group's loop; a foreign/ad-hoc entry without a group parks by blocking
+// its carrier.
 
-// Spawn a POOLED context (own policy stack) onto the scheduler. Starts the
-// worker pool on first use. Returns 0 on success.
+// Spawn a body with its own policy stack into the current thread's group.
+// Bodies never migrate; a caller without a group must use Task.parallel.
+// Returns 0 on success.
 int32_t __koral_vt_spawn(struct __koral_VtCtx* ctx, uint64_t stack_size,
                          void (*fn)(void*), void* arg);
 // Yield the current virtual thread (queued behind whatever else is runnable).
@@ -462,7 +463,7 @@ void __koral_vt_yield_now(void);
 // stall watchdog prints one automatically when a group has runnable bodies
 // but no dispatch for KORAL_STALL_REPORT_MS (default 5000; 0 disables).
 void __koral_dump_state(void);
-// Timed sleep on the scheduler timer (parks; does not block a worker).
+// Timed sleep on the scheduler timer (parks; does not block the carrier).
 void __koral_vt_sleep_ms(uint64_t ms);
 // (run_blocking compensation retired with the worker pool, 2026-12-03:
 // blocking a body stalls its thread group by contract -- long blocking calls

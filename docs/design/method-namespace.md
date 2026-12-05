@@ -1,6 +1,6 @@
 # 方法声明命名空间
 
-> **Status**：Implemented（冲突代数与注册漏斗 2026-11-24 落地；派生索引的写入收拢见实现记录「未尽」）· 2026-11-24 · 对应实现 [`../implementation/method-namespace-implementation.md`](../implementation/method-namespace-implementation.md)
+> **Status**：Implemented（冲突代数与注册漏斗 2026-11-24 落地；裸泛型 `given` 目标 2026-12-05 起声明处拒绝；派生索引的写入收拢见实现记录「未尽」）· 2026-12-05 · 对应实现 [`../implementation/method-namespace-implementation.md`](../implementation/method-namespace-implementation.md)
 
 ## 摘要
 
@@ -134,10 +134,10 @@ scope 不相交则一律合法（不相交实例可同名）。scope 相交时�
 
 - **双编译器镜像。** 两侧同批改，差分预言机（行为 + 诊断逐字比对）是迁移的安全网；
   逐格保真的重点是 `Requirement × Requirement` 行与工具让位行，以现有测试钉住。
-- **未决：`given Box`（未实例化泛型类型的 given）的归属。** 实证（2026-11-23）其
-  方法在具体与泛型上下文均不可见（死声明）。选项：拒绝该形态（与
-  `given[E] Box[Int]` 的特化拒绝同族）或按 `Family` 记入并参与冲突代数。
-  2026-11-23 的修复取窄口径：不参与（不入册）。重构时须先裁此项。
+- **裸泛型目标已关闭（2026-12-05）：`given Box` 必须拒绝。** 它既不是一个可注册的实例，
+  也没有给类型参数提供绑定位置，曾因此形成不可见的死声明。整族写
+  `given[T: Any] Box[T] { ... }`，单实例写 `given Box[Int] { ... }`；两端编译器都在
+  声明处诊断裸构造器形态，不入方法表。
 - **未决：工具让位是否改为显式一行。** 现状 tool never owns the name（后注册的
   inherent/要求覆盖工具副本）；代数已把它表达为合法行，是否再区分"先来后到"待议。
 

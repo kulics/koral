@@ -1,6 +1,6 @@
 # cffi-design 实现记录 —— CFFI 落地
 
-> **对应设计**：[`cffi-design.md`](../design/cffi-design.md)（Accepted 2026-11-05）
+> **对应设计**：[`cffi-design.md`](../design/cffi-design.md)（Implemented，决议日期 2026-11-05）
 > **体裁**：实现记录 —— 只追加，记执行与验收，不复述设计。
 > **验证链**：[`developer-guide.md`](developer-guide.md) 的 `scripts/verify.sh`。
 > **状态**：P1 声明语法、P2 原生构建、P3 条件编译全部落地。
@@ -14,8 +14,8 @@
 
 | 面 | 改动 |
 |---|---|
-| `compiler/koralc` | AST（`ForeignFunctionDecl`/`ForeignLetDecl` 增 `body`/`initializer`/`cname`）、parser（C 名槽位、体/初值解析、常量初值校验）、sema（导出查体、初值查型、`set_cname`、`is_ffi_compatible_type` 收 `Rune`）、mono（体经 concrete registry、宏常量降级普通全局量、codegen 名表收 cname）、MIR（`ForeignFunction.is_definition`、`ForeignGlobalVariable.initializer`、体/初始化 work item）、codegen（导出不发 extern、静态初始化器文本、foreign 全局量用统一名表） |
-| `compiler-reference`（Swift seed） | 同上镜像：AST/ParserDeclarations/NameCollector/TypeCheckerPasses（含 `coerceLiteral`）、MonomorphizerTypeResolution、TypedAST/MIRLowerer/MIR、CodeGen（extern 门、`foreignStaticInitializerText`）、`isFfiCompatibleType` 收 `Rune` |
+| `compiler/koralc` | AST（`ForeignFunctionDecl`/`ForeignLetDecl` 增 `body`/`initializer`/`cname`）、parser（C 名槽位、体/初值解析、常量初值校验）、sema（导出查体、初值查型、`set_cname`、`is_ffi_compatible_type` 明确拒绝 `Rune`）、mono（体经 concrete registry、宏常量降级普通全局量、codegen 名表收 cname）、MIR（`ForeignFunction.is_definition`、`ForeignGlobalVariable.initializer`、体/初始化 work item）、codegen（导出不发 extern、静态初始化器文本、foreign 全局量用统一名表） |
+| `compiler-reference`（Swift seed） | 同上镜像：AST/ParserDeclarations/NameCollector/TypeCheckerPasses（含 `coerceLiteral`）、MonomorphizerTypeResolution、TypedAST/MIRLowerer/MIR、CodeGen（extern 门、`foreignStaticInitializerText`）、`isFfiCompatibleType` 明确拒绝 `Rune` |
 | `toolchain/koral-syntax`（koralfmt） | CST（`cname` 槽位、`ForeignFunction` 类型）、parser（C 名槽位、`foreign (…)->…` 类型——**顺手修掉存量缺口**：类型位的函数指针解析与 `is_type_start`）、printer/估长（C 名打印） |
 | `docs/guide/grammar.bnf` | `<let-decl>` foreign 形态 + `<c-name>` + `<foreign-constant-init>`；限定词注释同步 |
 | `docs/guide/document.md` / `document-zh.md` §6 | Foreign 函数（体定方向、C 名槽位、导出规则）+ Foreign 变量（2×2 形态、宏常量）镜像 |
@@ -30,7 +30,12 @@
   有值+非 mutable=宏常量（无实体，降级普通全局量走 accessor/初始化函数；C 名仅对应标注）。
 - C 名槽位紧随 `foreign`、Koral 名之前；函数/全局量喂 `cname` 通路（codegen 已「cname 优先、
   逐字使用」）；宏常量不喂（普通 mangling 名，否则与 C 头的宏撞名）。
-- `Rune` 收进 `is_ffi_compatible_type`（两编译器），与布局集合同口径（未决 1 收敛）。
+- `Rune` 从 `is_ffi_compatible_type` / `satisfies_foreign_constraint` 两个边界集合中排除；
+  函数边界与泛型约束同口径，逐字节过界先转为 `UInt8`（未决 1 收敛）。
+- **2026-12-05 mono 复检收口**：koralc 的 `type_satisfies_foreign_bound` 改为与 sema
+  同一递归集合；指针先查 pointee，Opaque / FixedArray / FnPtr 逐组件成立，`Rune`
+  明确拒绝。新增正负钉 `generic_param_foreign_compound_ok` /
+  `generic_param_foreign_rune_error`。
 
 ### 验收
 
@@ -101,7 +106,7 @@
   与 `#if os("...")`（P3）同一封闭集；`is_os_condition_atom` 是唯一判定处。
 - **导出头**：`koral_exports.h` 随 emit-c / build 落在输出目录（= `c_sources` 的 include
   路径）；内容 = 有体 `let foreign` 原型（**C 名**）+ 导出全局量 `extern` + 签名所需的类型
-  声明（opaque → `typedef struct N N;`，foreign 结构体 / `Rune` → `struct N;` 前置，
+  声明（opaque → `typedef struct N N;`，foreign 结构体 → `struct N;` 前置，
   fn-ptr / 定长数组 → 生成 C 同款 wrapper typedef）。与生成 C 同一 CodeGen 状态渲染，
   拼写逐字一致；`check` 不写。
 - **`type foreign` 在头里只有不透明前置声明**：C 侧要按值布局就在自己的翻译单元补同 tag

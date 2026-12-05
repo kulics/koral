@@ -1801,6 +1801,10 @@ given List[Int] {
 同名方法就是同一实例的第二个定义——按重复定义拒绝（`Duplicate definition: …`），
 绝不靠优先级裁决。互不相交的实例之间仍可同名。
 
+泛型构造器不能裸写成目标。`given Box { ... }` 既没有指定具体实例，也没有声明
+可实例化的类型参数，因此在声明处拒绝。整族写
+`given[T: Any] Box[T] { ... }`，单实例写 `given Box[Int] { ... }`。
+
 #### `Never` 类型限制
 
 `Never` 类型表示永不返回的计算（如无限循环、panic）。它是最底类型。
@@ -2091,11 +2095,13 @@ type unsafe sendable SharedReader(inner: Reader);
 
 #### 跨越线程边界
 
-一个值跨线程只有几条路——被 spawn 的闭包捕获、存进共享对象的字段、存进全局量、经通道缓冲。每条路的检查都落在值被声明或形成的地方，**绝不落在普通函数签名上**：
+一个值跨 **OS 线程**边界只有几条路——被 parallel 任务或池工作项捕获、存进共享对象字段、
+存进全局量、经通道缓冲。每条路的检查都落在值被声明或形成的地方，**绝不落在普通函数签名上**：
 
 | 检查点 | 规则 |
 |---|---|
-| spawn（`run_task` / `Task`） | 闭包是 `sendable () -> Void`；非 `sendable` 捕获在调用处拒绝 |
+| `Task.parallel` / `run_parallel_task` / `TaskPool` 提交 | 闭包是 `sendable () -> Void`；非 `sendable` 捕获在任务形成处拒绝 |
+| `Task.concurrent` / `run_concurrent_task` | 不跨 OS 线程——普通闭包留在当前线程组，可以捕获线程内状态 |
 | 闭包形成 | `sendable` 函数类型只收 `sendable` 捕获 |
 | 共享对象字段 | 安全 `sendable` 形态在声明处验证每个字段 |
 | 全局量 | 类型必须是 `sendable`；`let mutable` 全局的槽位按变量上锁（见[对象锁](#对象锁)） |
@@ -2213,7 +2219,7 @@ let main(): Void = {
     let frozen = source.to_frozen_list();
 
     let (sender, receiver) = make_channel[FrozenList[Int]](1);
-    let worker = run_task(() => {
+    let worker = run_parallel_task(() => {
         let got = receiver.recv().unwrap();
         println("worker got \(got.count()) \(got[0])");
     });
@@ -2241,7 +2247,7 @@ let main(): Void = {
     let (sender, receiver) = make_channel[Msg](16);
 
     // 计数留在本线程内；跨线程的只有 `Msg`。
-    let worker = run_task(
+    let worker = run_parallel_task(
         () => {
             let mutable total = 0;
             while true then {
@@ -2274,18 +2280,39 @@ let main(): Void = {
 
 自带对象锁的共享可变对象是第二形态；你信任的同步原语是 `unsafe` 形态。结束 worker 的另一条路是关掉通道：最后一个 `SendChannel` 句柄析构后，缓冲消息收完，`recv()` 就报 `.Error`。
 
-**引用计数跟随 sendability，但这不属于语言契约。** `sendable` 类型用原子引用计数，非 `sendable` 类型用非原子的；两者都不得依赖——它和布局一样是实现细节，将来可能改变。
+**当前实现对所有受管块都使用原子引用计数，但这不属于语言契约。**
+`sendable` 不负责选 RC 族：经 `unsafe sendable` 聚合或闭包可达的普通受管值，
+仍必须在引用计数边界安全。布局与 RC 策略将来都可能在不改变源码行为的前提下调整。
+
+#### Parallel、Concurrent 与任务池
+
+Koral 有两类任务。构造器就是选择 kind 的地方，每个用户执行体都跑在完整栈上：
+
+| 构造器 | 执行位置 | 闭包门 | 适用场景 |
+|---|---|---|---|
+| `Task.parallel(f)` / `run_parallel_task(f)` | 新 OS 线程及独立线程组 | `sendable () -> Void` | 真并行、线程亲和 C 状态、不可挂起的阻塞 |
+| `Task.concurrent(f)` / `run_concurrent_task(f)` | 当前线程组里的另一个执行体 | `() -> Void` | 大量串行交错、可挂起、共享线程内状态的工作 |
+
+`Task.concurrent` 不迁移，也不跨 OS 线程边界。组内兄弟在同一条承载线程上
+逐个运行，共享同一个线程局部命名空间。可挂起等待会让出线程给兄弟；
+不可挂起的 foreign 调用、同步文件 IO 或长计算会拖住整组，这类形态应走
+`Task.parallel`。
+
+`TaskPool` 是大量短任务或 IO 型工作的标准形态。固定工位是
+`Task.parallel` 根体；提交的 `sendable` 工作项在某个工位拉取后，作为该组内的
+`Task.concurrent` 执行体运行。队列有界并提供背压，`run` 只确认“已入队”，
+不发逐项完成句柄；需要等一批或一个结果时，使用 `LatchGate` 或结果通道。
 
 #### 线程名与栈策略
 
-`Task` 在 `spawn()` 之前配置两项线程属性：
+`Task` 在 `spawn()` 之前配置执行体的名称与栈：
 
 ```koral
 using "std/async" { ... };
 
 let main(): Void = {
     let worker = Task
-        .new(() => { println("parsing"); })
+        .parallel(() => { println("parsing"); })
         .set_name("parser")
         .set_stack_size(2 * 1024 * 1024)
         .spawn();
@@ -2295,7 +2322,9 @@ let main(): Void = {
 
 **`set_stack_size(bytes)` 在所有平台遵循同一套策略。** 未设（或 0）就是统一默认 8MB——而不是平台各自的默认（macOS pthread 512KB、Linux 8MB、Windows 1MB）；低于 64KB 下限的请求**上钳**到下限。解析出的大小随后**向上取整到系统页大小**——macOS 遇到非页整数倍的栈大小会直接创建失败，不取整的请求会死在 spawn 上。在 Windows 上该大小是**预留（reservation）而非提交（commit）**（`STACK_SIZE_PARAM_IS_A_RESERVATION`）：每线程提交 8MB 乘以大量线程会耗尽提交限额，而预留只在线程触碰页面时才逐页提交。
 
-**程序的 main 体同样享受这套策略。** 进程主线程的栈是平台随手给的——Linux/macOS 是 `ulimit -s`，Windows 是 PE 头的 1MB——可能远低于策略默认值。低于时，运行时把全局初始化与用户的 `main` 体搬到一条全新的 8MB 线程上执行，退出码原样传回；进程栈已达策略时就地执行。于是在 `ulimit -s 256` 下 `main` 里的深递归与默认 shell 下表现一致。
+**程序的 main 体同样享受这套策略。** Koral 不把平台进程栈直接暴露成用户栈。
+全局初始化与 `main` 作为虚拟线程工作体运行在运行时创建的线程组内，因此
+`ulimit -s 256` 与默认 shell 下的深递归表现都使用统一的 8MB 默认。
 
 **任意线程的栈溢出都打印一行并 abort：**
 

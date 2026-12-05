@@ -1223,6 +1223,25 @@ extension TypeChecker {
     }
   }
 
+  private func rejectBareGenericGivenTargetIfNeeded(
+    _ typeNode: TypeNode,
+    typeParams: [TypeParameterDecl]
+  ) throws {
+    guard typeParams.isEmpty, case .identifier(let name, let span) = typeNode else {
+      return
+    }
+    let isGenericTemplate =
+      currentScope.lookupGenericStructTemplate(name) != nil
+      || currentScope.lookupGenericEnumTemplate(name) != nil
+      || currentScope.lookupGenericAliasTemplate(name) != nil
+    guard isGenericTemplate else {
+      return
+    }
+    throw SemanticError(.generic(
+      "Generic given target '\(name)' must be instantiated; use concrete type arguments or declare given-level type parameters"
+    ), span: span)
+  }
+
   private func decomposeGenericGivenTypeNode(_ typeNode: TypeNode) throws -> (baseName: String, args: [TypeNode]) {
     switch typeNode {
     case .generic(let base, let typeArgs, _):
@@ -1722,6 +1741,7 @@ extension TypeChecker {
     switch decl {
     case .givenDeclaration(let typeParams, let typeNode, let methods, let span):
       self.currentSpan = span
+      try rejectBareGenericGivenTargetIfNeeded(typeNode, typeParams: typeParams)
 
       // By-value signature rows: an opaque parameter or return has no
       // layout to pass -- the same gate plain function signatures get.
@@ -2295,6 +2315,7 @@ extension TypeChecker {
 
     case .givenTraitDeclaration(let typeParams, let typeNode, let traitNode, let methods, let span):
       self.currentSpan = span
+      try rejectBareGenericGivenTargetIfNeeded(typeNode, typeParams: typeParams)
       let traitConstraint = try SemaUtils.resolveTraitConstraint(from: traitNode)
       let traitName = traitConstraint.baseName
       try validateTraitName(traitName)
@@ -2587,6 +2608,7 @@ extension TypeChecker {
       
     case .intrinsicGivenDeclaration(let typeParams, let typeNode, let methods, let span):
       self.currentSpan = span
+      try rejectBareGenericGivenTargetIfNeeded(typeNode, typeParams: typeParams)
       if !typeParams.isEmpty {
         // Generic intrinsic given - register method signatures
         let baseName: String
@@ -4003,6 +4025,7 @@ extension TypeChecker {
 
     case .givenDeclaration(let typeParams, let typeNode, let methods, let span):
       self.currentSpan = span
+      try rejectBareGenericGivenTargetIfNeeded(typeNode, typeParams: typeParams)
 
       // `given Trait { ... }` entity method declaration.
       // Keep generic `given[T] [T]Trait { ... }` on the generic given path.
@@ -4384,6 +4407,7 @@ extension TypeChecker {
 
     case .givenTraitDeclaration(let typeParams, let typeNode, let traitNode, let methods, let span):
       self.currentSpan = span
+      try rejectBareGenericGivenTargetIfNeeded(typeNode, typeParams: typeParams)
 
       let traitConstraint = try SemaUtils.resolveTraitConstraint(from: traitNode)
       let traitName = traitConstraint.baseName
@@ -5328,6 +5352,7 @@ extension TypeChecker {
 
     case .intrinsicGivenDeclaration(let typeParams, let typeNode, let methods, let span):
       self.currentSpan = span
+      try rejectBareGenericGivenTargetIfNeeded(typeNode, typeParams: typeParams)
       if !typeParams.isEmpty {
         // Generic Given (Intrinsic)
         let (baseName, args) = try decomposeGenericGivenTypeNode(typeNode)

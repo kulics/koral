@@ -1,7 +1,7 @@
 # 并发安全：`sendable` 族 · 对象锁 · 跨界检查
 
 > **Status**：Implemented · 2026-11-12 · 对应实现：P1–P6 全部落地（见文内「实施」）——含对象锁重设计（访问点短锁、赋值求值顺序统一「左路径与下标→RHS→写入」、`op=` 两步解糖、旧值解锁后放、锁去可重入）、同步原语定形（全局量初始化 / `AtomicCell` / `Lazy`，见「同步原语的形状」）与 ARC 优化（参数借用、末次使用移动、借用型绑定成对消除）；2026-11-12 增「同步语义五级分层」（L1–L5 与三条推论）并按它重定同步原语形状（`update_and_get` 同名同义、回调锁外 + 最后写入线程判panic、并发容器自含数据结构、锁外析构、`init_owner` 原子化）
-> **范围**：跨线程共享的类型约束（`sendable` 族）、对象锁语义、跨界检查、RC 分流、同步语义分层
+> **范围**：跨线程共享的类型约束（`sendable` 族）、对象锁语义、跨界检查、全原子 RC、同步语义分层
 > **体裁**：设计文档 —— 记决定与取舍，不记执行过程。
 > **用法**（用户向）见 [`../guide/document.md`](../guide/document.md) §Concurrency 与 [`../guide/document-zh.md`](../guide/document-zh.md) §并发（中英镜像）；写法细则以 koralfmt 为准。
 
@@ -15,7 +15,9 @@
 
 判据从项目目标（生成器少走错路、审阅者少要看点，见 [`design-axioms.md`](design-axioms.md)）推出，并发安全必须：在声明处一次决定（公理 1）、局部可判断（公理 2）、复杂度不摊到使用点（公理 4）。所有权/借用与 actor 模型在该判据下出局（见「替代方案」）。
 
-**过闸（公理 7）**：本设计替换两条现行规则——「并发安全靠约定」→ 靠类型声明；「全原子 RC 统一制」→ 按 `sendable` 分流。
+**过闸（公理 7）**：本设计替换「并发安全靠约定」→ 靠类型声明。曾尝试按
+`sendable` 分流 RC，2026-11-11 因受信聚合与闭包可达性反例收敛回全原子；
+这不是语义开口，而是实施阶段否决了不健全优化。
 
 ## 非目标
 
@@ -67,7 +69,7 @@ safe `sendable` 承诺**数据竞争自由**：跨线程共享该类型（及其
 2. **名义类型**：按声明。safe 形态编译器**验证**字段全部 `sendable`——标注写错是编译错，不是洞。`type mutable` 不标 `sendable` 即非 `sendable`，即便字段全 `sendable`：声明处定，不做推断。
 3. **泛型（条件 sendable）**：`X[A, B]` 是 `sendable` ⟺ `X` 声明了 `sendable`（含 `unsafe`）**且**全部实参 `sendable`。**这条对 safe/unsafe 统一执行**——`unsafe` 只免字段/payload 检查，不免实参条件，否则 `Channel[非sendable]` 能把非 sendable 值夹带走私（见「跨界检查」）。注意与 `Mutable` / `Foreign` 的恒等判定不同，本条需要对实参结构递归。
 4. **枚举**：`sendable` ⟺ 声明 + 全部 payload 类型 `sendable`（`unsafe` 免检查）。
-5. **函数/闭包类型**：`sendable (A) -> R` 是独立形态（前缀位，类型位仅存此形）。**形成处**检查：无捕获的函数值自然满足；lambda 只有全部捕获 `sendable` 才得 `sendable` 函数类型。放宽转换 `sendable (A) -> R` → `(A) -> R` 合法，反向拒绝。捕获判定走**约束查询**（`satisfies_sendable_constraint`）：裸泛型参数不免费——`f[T: Any]` 里 `run_task` 捕获 `T` 被拒，`T: sendable` / `T: P`（`trait sendable`）才过；数组/弱引用等结构同样严格递归，不再穿透自由通行证（2026-11-09 裁定，堵泛型捕获洗白）。
+5. **函数/闭包类型**：`sendable (A) -> R` 是独立形态（前缀位，类型位仅存此形）。**形成处**检查：无捕获的函数值自然满足；lambda 只有全部捕获 `sendable` 才得 `sendable` 函数类型。放宽转换 `sendable (A) -> R` → `(A) -> R` 合法，反向拒绝。捕获判定走**约束查询**（`satisfies_sendable_constraint`）：裸泛型参数不免费——`f[T: Any]` 里 `Task.parallel` / `run_parallel_task` 捕获 `T` 被拒，`T: sendable` / `T: P`（`trait sendable`）才过；数组/弱引用等结构同样严格递归，不再穿透自由通行证（2026-11-09 裁定，堵泛型捕获洗白）。
 6. **trait object**：共享性**跟 trait 声明走**（2026-11-08 重设计）——`trait sendable Foo` 的对象恒 `sendable`，其余 trait 的对象不跨界。类型位的 `sendable Trait` 限定**已删除**（见「替代方案」）。
 7. **`?T` 弱句柄**：`sendable` ⟺ `T` 是 `sendable`。升级走强计数 CAS，原子 RC 下跨线程升级安全。
 8. **裸指针** `*T` / `*mutable T`、`foreign (A) -> R` 函数指针：**非 `sendable`**。跨 FFI 的共享内存由 `unsafe` 形态覆盖。
@@ -101,18 +103,26 @@ type sendable Box[T: mutable and sendable](inner: T);
 
 ### 跨界检查
 
-**原理**：一个值跨线程只有四条路——(a) 被 spawn 的闭包捕获；(b) 存进共享对象的字段；(c) 存进全局量；(d) 经通道缓冲（通道句柄必须先共享给对端，通道本身条件 `sendable`，值随句柄一起被拦下）。四条路的检查全部落在**声明处/形成处**，所以**方法参数与返回不需要任何约束**——这是本设计能不碰函数签名系统的关键。
+**原理**：一个值跨 OS 线程有四条路——(a) 被 `Task.parallel` / `TaskPool`
+的闭包捕获；(b) 存进共享对象的字段；(c) 存进全局量；(d) 经通道缓冲
+（通道句柄必须先共享给对端，通道本身条件 `sendable`，值随句柄一起被拦下）。
+`Task.concurrent` 不跨 OS 线程，普通闭包留在当前线程组。四条跨界路的检查全部
+落在**声明处/形成处**，所以**方法参数与返回不需要任何约束**——这是本设计能不碰函数签名系统的关键。
 
 | 检查点 | 规则 | 时机 |
 |---|---|---|
-| spawn / `run_task` / `Task` | 参数类型写成 `sendable () -> Void`（`spawn_thread` intrinsic 签名改造） | 调用处 |
+| `Task.parallel` / `run_parallel_task` / `TaskPool` 提交 | 参数类型是 `sendable () -> Void` | 形成/提交处 |
+| `Task.concurrent` / `run_concurrent_task` | 普通 `() -> Void`，仅留在当前线程组，不跨 OS 线程 | 形成处 |
 | 闭包 | `sendable` 函数类型只收 `sendable` 捕获（判定走约束查询：裸泛型参数须带 `sendable` 约束才过） | lambda 形成处 |
 | 共享对象字段 | 字段类型必须 `sendable`（safe 形态） | 类型声明处 |
 | 全局量 / 静态量 | 类型必须 `sendable`；`let mutable` 全局的**绑定槽**与字段同协议（标量槽原子读写、引用/多字长短锁、RHS 锁外、旧值解锁后放） | 声明处 |
 | trait object | 共享性由 trait 声明携带（`trait sendable`）；非 sendable trait 的对象不跨界 | `given` 处 |
 | 方法参数 / 返回 | **不检查** | — |
 
-std 落点因此干净：`Task` 的字段是 `func: sendable () -> Void`，`Task.new(f)` 的检查自然发生在实参位，`Task` 本身可为 safe 形态；真正需要 `unsafe` 的只剩自带同步的受信基座（`Mutex` / `Thread` / `Atomic*`，裸指针或自带原子操作）。
+std 落点因此干净：`Task.parallel(f)` 在公开构造器实参位检查
+`sendable () -> Void`，`Task.concurrent(f)` 收普通 `() -> Void`；`Task` 内部存
+宽化后的普通闭包并采用“单线程配置后一次移交”的 builder 纪律，自身是
+`unsafe sendable mutable` 受信基座。`Mutex` / `Thread` / `Atomic*` 同理。
 
 ### 赋值求值顺序（全类型统一）
 
@@ -231,11 +241,11 @@ L4 的两个成员只诊断**同线程**环：全局量的初始化链是线程�
 ### `unsafe` 契约
 
 - **语义**：开发者承诺该类型**及其可达状态**跨线程共享无数据竞争。编译器不做字段推导、不给锁。
-- 原子 RC 保住计数器本身（RC 全程原子，见「RC 分流」）；字段竞争在承诺范围内。**撒谎 = UB**（C 后端无兜底）。
+- 原子 RC 保住计数器本身（RC 全程原子，见「RC 策略」）；字段竞争在承诺范围内。**撒谎 = UB**（C 后端无兜底）。
 - **可认领 vs `foreign` 不可认领**：`foreign` 的谎言在每个使用点炸（布局），所以不让用户认领；`sendable` 的谎言集中在一个声明点、审阅可见、命名带警戒色——与 Rust `unsafe impl Send` 同形，可认领。`unsafe` 一词两处同源（2026-11-15 起）：类型修饰符位担保**线程安全**，操作位（`unsafe { }` 块、`let unsafe` 标记）担保**内存安全**（[`unsafe-design.md`](unsafe-design.md)）——同一个概念「此处安全责任由作者承担」的两个位，不是一个词两个含义。
 - **守信审计规则（2026-11-12）**：`unsafe sendable` 的承诺一旦写成「**跨线程共用**」（"wait/kill/cancel from another thread is idiomatic" 一类），实现就**必须自同步**——对普通字段的 check-then-act 是数据竞争，不因声明在 `unsafe` 上而免责。承诺写成「**交接不共用**」（File 的 "TRANSFER, not SHARE" 形态）才允许无锁。首轮全量审计（38 个声明）：30 个自同步守信；4 个违约已修——`Thread`（wait/detach 的 waited/detached 普通标志 → 原子状态认领）、`Timer`/`Ticker`（cancel 与 reset 竞争 ctx 释放的 C 级 UAF → 内部互斥）、`Process`（wait/管道句柄的 check-then-act → 内部互斥）；`Task` 补交接契约行。析构侧：全部 Drop 只在 RC 0 发生、不碰共享静态。
 
-### RC 分流
+### RC 策略：全原子
 
 - **（2026-11-11 收敛）受管对象的 RC 一律原子**。此前按「非 `sendable` 静态类型 → 非原子」分流，前提是"非 sendable 箱子绝不被多线程碰"——被两类惯用形态打破：① `unsafe sendable` 聚合的非 `sendable` 字段（`ConcurrentDict` 的 `map: Dict` 在共享锁下被多线程 retain/release）；② 闭包捕获把非 `sendable` 箱子带到别的线程（析构释放并发于别处使用）。复现：4 读线程 + 共享锁 `get`，约三成概率 use-after-free 或 `self escaped a drop body`。参照编译器全程原子，koralc 对齐。
 - 恢复非原子优化的唯一健全形态：判据取「从任何 `sendable` / `unsafe sendable` 聚合字段出发的传递可达闭包**之外**」（裸指针穿透归 `unsafe` 契约）；单看静态类型不再够。留作未决，正确性先于快。
@@ -264,7 +274,7 @@ sendable 类型的析构在**最后句柄死亡的那个线程**执行，析构�
 |---|---|
 | `Option` / `Result` / `Pair` / `Range` / `Duration`、纯标量枚举 | `sendable`（safe）+ 条件规则 |
 | 内部裸存储、构造后不变的内部块（`Bytes` 类） | `unsafe sendable`（持析构则 `unsafe sendable mutable`），承诺「构造后不可变」（编译器无法验证行为不可变，逃生舱是诚实形态）。`String` 自值类型重塑后字段可验证（`Bytes`+标量），升 safe `sendable`——不可验证的部分随 `Bytes` 的 unsafe 标下沉（2026-11-09 裁定） |
-| `List` / `Dict` / `Set` / `Deque` / `StringBuilder` / 迭代器 | **不标记（线程内工作状态）**——不跨线程（RC 仍原子，见「RC 分流」） |
+| `List` / `Dict` / `Set` / `Deque` / `StringBuilder` / 迭代器 | **不标记（线程内工作状态）**——不跨线程（RC 仍原子，见「RC 策略」） |
 | `FrozenList` / `FrozenDict` / `FrozenSet`（新增） | `unsafe sendable mutable` + 条件规则：对象形态承载自有缓冲的析构（用户析构仅 `type mutable`，2026-11-09 随值类型禁 Drop 裁定转入）；独立存储、只读快照、构造时拷贝、无写能力；内建**下标只读**（`FrozenList`/`FrozenDict`）、集合字面量可作目标类型；构造=可变侧 `to_frozen_*` + 字面量——**跨线程携带集合数据的唯一形态**（2026-11-08 裁定：可变容器不跨线程，传数据走 Frozen 系） |
 | `ConcurrentDict` / `ConcurrentSet` / `ConcurrentDeque`（新增） | `unsafe sendable mutable`（条件于 `K`/`T`；L2 单步 + L3 组合，形态见「同步原语的形状」）——**自含数据结构**（自有开放寻址表 / 环形缓冲，不依赖 `Dict`/`Set`/`Deque`/`hash_lookup`，2026-11-12 裁定），删除/替换/清空锁外析构，`to_frozen_*` 经包内构造入口出快照 |
 | `Channel` / `SendChannel` / `RecvChannel` / `ChannelStorage` | `unsafe sendable mutable`（条件于 `T`；环形缓冲 + 自管 Mutex/Condvar，条件规则看住跨界） |
@@ -272,7 +282,8 @@ sendable 类型的析构在**最后句柄死亡的那个线程**执行，析构�
 | `Atomic*` | `unsafe sendable mutable`（自带原子操作，FFI 内变路径不走对象锁） |
 | `AtomicCell[T]` | `unsafe sendable mutable`（条件于 `T: sendable`；L2 单步 + L3 组合，形态见「同步原语的形状」）——`op=` 两步解糖之后，跨访问原子递增等场景的显式工具；`compare_exchange` 的 `Eq` 在锁内（L2 范围），纯函数契约写在手册 |
 | `Lazy[T]` | `unsafe sendable mutable`（条件于 `T: sendable`，与 `AtomicCell` 同形的约束位：值要发布给每个 `get` 的调用线程；L4，状态机 + 原子 `init_owner` + 条件变量自管，形态见「同步原语的形状」） |
-| `Task` / `run_task` / `spawn_thread` | `sendable () -> Void` 参数位 |
+| `Task.parallel` / `run_parallel_task` / `TaskPool.run` | `sendable () -> Void` 跨组参数位 |
+| `Task.concurrent` / `run_concurrent_task` | 普通 `() -> Void`，仅当前线程组 |
 
 **错误侧裁定（2026-11-08，随 trait 重设计收编）**：`Error` 是 `trait sendable`——错误类型**单一形态**，必须自行声明 `sendable` / `unsafe sendable` 才能实现它（`given` 处检查，与 Swift `Error: Sendable` 对齐）。`Result[T]` 的错误载荷是普通 `Error`（声明已携带共享性），Result 因此是 safe `sendable`。
 
@@ -307,7 +318,7 @@ sendable 类型的析构在**最后句柄死亡的那个线程**执行，析构�
 **未决（不阻塞）**
 
 1. **`ChannelStorage` 内部复核**：环形缓冲的字段访问在 `unsafe` 下自管同步，条件规则看住 `T`；实现时复核边界协议。
-2. **trait object 运行时侧**：擦除侧本就保守原子；RC 全原子后此项无涉，随「RC 分流」的可达闭包优化一并再议。
+2. **trait object 运行时侧**：擦除侧本就保守原子；RC 全原子后此项无涉，任何按可达闭包恢复非原子优化都要另行过闸。
 
 ## 实施
 
@@ -315,7 +326,7 @@ sendable 类型的析构在**最后句柄死亡的那个线程**执行，析构�
 
 1. **语义与检查**（P1）：`sendable` 六形态语法 + `Bound.Sendable` 约束位（`compiler/koralc/ast/nodes.koral` 的 `Bound` 枚举挂点）+ 声明/字段校验 + 泛型条件递归 + 派生闭合 + 跨界检查（spawn 签名、全局量、装箱）；sem / mono 双侧。
 2. **锁语义**（P2/P5）：即「对象锁语义」的访问点短锁形态——赋值统一「左路径与下标 → RHS → 写入 → 解锁 → 释放旧值」，`op=` 两步解糖走运算符重载，字段按种类分协议，全局 `let mutable` 同协议；`AtomicCell` / `Lazy` / 全局量按「同步原语的形状」落地；无显式锁块，safe `sendable mutable` 已放行使用。
-3. **非原子 RC 分流**（P3）——2026-11-11 因 `unsafe sendable` 聚合可达性不健全收敛回全原子（见「RC 分流」），基准复测随行。
+3. **非原子 RC 分流尝试**（P3）——2026-11-11 因 `unsafe sendable` 聚合可达性不健全收敛回全原子（见「RC 策略」），基准复测随行。
 4. **std 迁移 + 用户文档**（P4）：guide「Memory Model」增并发节（中英镜像）。
 5. **ARC 优化**（P5/P6，koralc 实现侧、时序不可见，Swift 参照保持语义裁判）：受管参数按 **+0 借用**传入、逃逸点才 retain（逃逸分析按「函数实例, 参数槽」，`self` 即参数 0）；**取址不算逃逸的唯一例外是原子内建实参位**：`Ref`/`Pointer` 的产出地址只作为 `__koral_atomic_*` 内建的直接实参（不存内存、不返回、不捕获、不转手任何别的函数或运算对象——物化地址临时的每一次使用都要在该实参位，内联取址同判）时，地址不超出本次调用——借用约定下 self +0 而调用方全程持有对象，指向对象内部的指针在调用期内恒有效，内建也只是在调用内用一次该地址；`AtomicInt.fetch_add` 的 `&self.value` 即此形，不放行则每次原子操作都要为共享句柄付一对 retain/release（8 线程下 fetch_add 反输给锁计数器）。识别按 C 名封闭名单（`__koral_atomic_*` 十六个原语），绝不推广到任意 foreign 调用；其余取址形态一律按逃逸保守判；**末次使用移动**按**判 G**放行——从使用点出发的每条执行路径（含回边）在碰到下一次值读前必经一次定义，同语句多读保守拒绝，覆盖多读局部的最后复制读、跨块汇合点、owned 参数与 `self`，循环形状按「定义截断」放行或拒绝，析构时序零变化；析构可观察性污染覆盖**单态化实例的泛型实参**与**枚举载荷**（`for_loop_drop` 时序钉看住）；**借用投影风险面**：+0 借用读（借用实参/借用接收者/借用 PlaceRead）与取址（`Ref`/`Pointer`）会把指向对象内部的裸引用送出去并活得比 +1 长（`bytes.borrow_ptr()` 的指针活过载荷释放），带任何一处的局部整体禁移；**init_memory 的实参算消费性使用**（契约即接管 value 的所有权，发射侧 `consume_moved_source` 对可转移形态真会清 init flag）——值源局部同样整体禁移，否则末次移动会与它抢同一个 +1（2026-11-12 细化）；**借用型绑定成对消除**（Swift retain/release pair elimination 同形）限**非持有源**（借用参数/捕获/链式别名，其 +1 的所有权在函数体之外）：`let b = <非持有源>` 的全部使用都不消费时 b 即别名，绑定不 retain、作用域尾不 release；tracked 局部源的 +1 可能死在作用域尾/循环重定义的写协议里，需源生死点可达性分析，留作后续。用户 `Drop` 类型不移动、闭包捕获不作移动源（多发射闭包与 Swift 同判）。运行时 **RC 计数器**（`__koral_rc_stats_*`，包在 `KORAL_RC_STATS` 里——**发布面剔除**，普通构建零痕迹，钉子站用该宏单独编出）把每种形状的收益钉成精确数字（`rc_counter_pin`：别名 0、移动链 0、多读末移恰 1、释放侧逐一相符），verify.sh 另以 "release surface OK" 反钉保证测试面不漏进发布产物。与 Swift 的差别只在析构时序契约这一处，是有意分歧。
 6. **五级分层收敛**（2026-11-12，std 侧）：「同步语义五级分层」落地——`AtomicCell.update_and_get` 去 10 万次上限、格记最后写入线程、回调写同一格改 panic；`compare_exchange` 的锁内 `Eq` 撤回额外限制（L2 范围，纯函数契约只写手册）；`ConcurrentDict.update_and_get` 回调移出锁、按条目版本号提交、busy-owner 围栏整体删除；`Concurrent*` 三容器改**自含数据结构**（`std/sync/concurrent_dict.koral` / `concurrent_set.koral` / `concurrent_deque.koral`），删除/替换/清空锁外析构，冻结快照走 `dict.koral` / `set.koral` 的包内构造入口；`Lazy.init_owner` 改原子；跨线程环不检测写进设计与手册。测试面：回调锁外读回入、同对象写 panic、锁外析构回入、并发 `Lazy` 单次初始化各有钉。

@@ -1,8 +1,8 @@
-// Pins the virtual-thread scheduler + park-based sync layer
+// Pins one thread group's virtual-thread scheduler + park-based sync layer
 // (virtual-thread-design.md P1). The point of the pin: many more runnable and
-// blocked virtual threads than workers, without the workers getting stuck --
-// if any wait still blocked its worker OS-thread, these shapes would hang or
-// collapse instead of finishing promptly.
+// blocked virtual threads than carrier threads (here one), without parking the
+// whole carrier -- if any wait still blocked that OS thread, these shapes would
+// hang or collapse instead of finishing promptly.
 //
 //   1. mutex storm     -- 500 vthreads x 100 increments under one mutex
 //   2. prod/cons       -- 4 producers x 500 items through a capacity-64
@@ -16,7 +16,7 @@
 //   6. timer cancel    -- a vthread parked in timer_sleep wakes with rc=1
 //                         when another context cancels
 //   7. rwlock          -- mixed readers/writers land on the right value
-//   8. run_blocking    -- compensation bracket survives a blocking call
+//   8. blocking        -- an unparkable body honestly blocks its group
 //
 // Build (see "vthread context pins" in scripts/verify.sh):
 //   clang vthread_sched_pin.c std/koral_runtime.c -I std -o vthread_sched_pin
@@ -421,14 +421,14 @@ static int test_rwlock(void) {
     return ok ? 0 : 3;
 }
 
-// ---- 8. run_blocking ---------------------------------------------------------
+// ---- 8. unparkable blocking -------------------------------------------------
 
 static void blocking_body(void* arg) {
     (void)arg;
     os_sleep_ms(30);  // an un-parkable foreign-style block
 }
 
-static int test_run_blocking(void) {
+static int test_unparkable_blocking(void) {
     enum { N = 8 };
     static __koral_VtCtx ctxs[N];
     for (int32_t i = 0; i < N; i++) {
@@ -440,7 +440,7 @@ static int test_run_blocking(void) {
         if (done == N) break;
         __koral_vt_sleep_ms(1);
     }
-    printf("run_blocking ok\n");
+    printf("blocking_contract ok\n");
     for (int32_t i = 0; i < N; i++) __koral_vt_ctx_destroy(&ctxs[i]);
     return 0;
 }
@@ -480,7 +480,7 @@ static int test_main(void) {
     rc |= test_sleep_overlap();
     rc |= test_timer_cancel();
     rc |= test_rwlock();
-    rc |= test_run_blocking();
+    rc |= test_unparkable_blocking();
     if (rc == 0) {
         printf("all_ok\n");
     }

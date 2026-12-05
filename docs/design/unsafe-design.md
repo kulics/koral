@@ -1,6 +1,6 @@
 # unsafe 机制 —— 不安全操作与安全责任边界
 
-> **Status**：Accepted · 2026-11-15
+> **Status**：Implemented · 2026-11-15 · P1 机制、P2 std 迁移、P3 收口全部落地（见文内「实施」）
 > **范围**：`unsafe` 表达式、`let unsafe` 声明标记、不安全操作集、foreign 安全位
 > **体裁**：设计文档 —— 记决定与取舍,不记执行过程。
 > **取舍判据**（复杂度预算、设计公理）见 [`design-axioms.md`](design-axioms.md)。
@@ -114,7 +114,7 @@ given MyBlob: Blob {
 | — | 取址 | `&x` / `&mutable x` | ✗ | 产生惰性指针值,不触内存;既有闸(字面量 / 临时 / 锁字段)不动 |
 | — | `null`、指针比较、`is null` 模式 | | ✗ | 惰性值 |
 | — | 重解释转换 | `as` 指针↔指针、指针↔Int/UInt | ✗ | 危险总在解引用兑现;`&x as *T` 是主流良性路径 |
-| — | 有界下标 `[N]T`、托管操作、`alloc_bytes`、`spawn_thread` | | ✗ | 越界 panic / sendable 检查把关 |
+| — | 有界下标 `[N]T`、托管操作、`alloc_bytes`、`spawn_parallel` / `spawn_concurrent` | | ✗ | 越界 panic / sendable 检查把关 |
 
 ### D. 调用契约规则
 
@@ -243,4 +243,4 @@ Unsafe function 'f' cannot be used as a value: call it directly or wrap it in a 
    形态;并顺手对齐一处既有分歧(`Type(块)` 实参在 koralc 误把目标类型当
    要求推进块尾)。
 
-落地记录与验收判据按惯例入 [`../implementation/`](../implementation/)。
+落地记录与验收判据记在本文「实施」；没有单独的实现记录文件。

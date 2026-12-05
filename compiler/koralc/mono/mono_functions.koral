@@ -4542,19 +4542,33 @@ private let type_satisfies_mutable_bound(mono: Monomorphizer, actual_type: Type)
 };
 
 /// The same CLOSED set `satisfies_foreign_constraint` checks in sema: built-in
-/// scalars (including std's `Rune`), raw pointers, and `foreign type` decls.
+/// scalars, FFI-safe pointers and fixed arrays, foreign function pointers, and
+/// `type foreign` declarations. std's `Rune` is a managed nominal and is not in it.
 private let type_satisfies_foreign_bound(mono: Monomorphizer, actual_type: Type): Bool = {
     let t = resolve_parameterized_type(mono, actual_type);
     return when t in {
         .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type() or .WrappingUInt64Type() or .Float32Type() or .Float64Type() or .BoolType()
-        or .PointerType(_) or .MutablePointerType(_) then true,
-        .StructureType(def_id) then {
-            if mono.storage.context.is_foreign_struct(def_id) then {
-                true
-            } else {
-                is_std_rune_def_id(mono.storage.context, def_id)
-            }
+        then true,
+        .PointerType(inner) or .MutablePointerType(inner) then {
+            if inner is .VoidType() then {
+                return true;
+            };
+            return type_satisfies_foreign_bound(mono, inner);
         },
+        .FixedArrayType(_, inner) then type_satisfies_foreign_bound(mono, inner),
+        .ForeignFunctionType(params, return_type) then {
+            for param in params then {
+                if not type_satisfies_foreign_bound(mono, param.param_type) then {
+                    return false;
+                };
+            };
+            if return_type is .VoidType() or is .NeverType() then {
+                return true;
+            };
+            return type_satisfies_foreign_bound(mono, return_type);
+        },
+        .StructureType(def_id) then mono.storage.context.is_foreign_struct(def_id),
+        .OpaqueType(_) then true,
         _ then false,
     };
 };

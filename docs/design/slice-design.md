@@ -1,11 +1,11 @@
 # 切片与统一存储块：`[]T` / `[]mutable T`
 
-> **Status**：Accepted · 2026-11-26 · 对应实现（未建，落地时补 `../implementation/`）
+> **Status**：Implemented · 2026-11-28 · 对应实现 [`../implementation/slice-design-implementation.md`](../implementation/slice-design-implementation.md)
 > **范围**：统一存储块表示、切片类型、借出与逃逸、修改锁、BufReader 帧、io 切片化、性能开销账
 > **前置**：[`type-semantics.md`](type-semantics.md)（`type`/`type mutable`/`Clone`/`Drop`）、
 > [`thin-pointer-design.md`](thin-pointer-design.md)（RcBox 头与协议）、
 > [`std-api-design.md`](std-api-design.md)（接收者与消耗契约）；
-> **用法**（落地后）见 [`../guide/document.md`](../guide/document.md)。**本文记规则正本与为什么。**
+> **用法**见 [`../guide/document.md`](../guide/document.md)。**本文记规则正本与为什么。**
 
 ## 摘要
 
@@ -111,7 +111,7 @@ weak 零穿越、immortal -1 / 析构窗口 -2 哨兵）：
 进 String 走 `String.from_*` 家族（`from_bytes` 先例，checked/unchecked 成对）；`to_*` 的
 全局契约是"非消耗派生"（`CString.to_string` 零拷贝是登记在案的既有例外），**切片族内
 `to_*` 一律拷贝**。借出拼写 `borrow_slice` 归 `borrow_ptr`/`borrow_mut_ptr` 的非持有访问族。
-落地时并入 std-api-design 命名契约。
+命名契约已并入 [`std-api-design.md`](std-api-design.md)。
 
 | 方向 | 形态 | 语义 |
 |---|---|---|
@@ -486,9 +486,11 @@ String 表示不变：`type sendable String { 块句柄, off: u32, len: u32 }` =
   null 句柄（否则合成释放算 `NULL - sizeof(Control)`）；retain-first 进全部跨用户代码元素
   持有点（切片方法/sort 暂存/回调实参/循环变量）。
 - **泛型擦除 NULL-dtor 泄漏**（在案）在统一块下泄的是元素而非块本体；可选块头 dtor 封堵。
-- **实现未开始**：双编译器镜像、五面语法、纯度闸扩展（见「实施」）均未动工。
 
 ## 实施
+
+实现已按 P0–P4 全部落地；下列条目是已生效的实现形态与后续维护看护点，逐期落点与性能实测在
+[`../implementation/slice-design-implementation.md`](../implementation/slice-design-implementation.md)。
 
 - **类型拼写 `[]T` / `[]mutable T` 落五面**：koralc 解析器+AST、compiler-reference 解析器+AST、
   `toolchain/koral-syntax`（koralfmt CST/打印/宽度估计与 doc 生成 destructures）、
@@ -515,5 +517,6 @@ String 表示不变：`type sendable String { 块句柄, off: u32, len: u32 }` =
 - **panic 文案**：锁违规/逃逸/越界三类新 panic 按 panic 锚点规则定锚点（锁违规的锚点 =
   肇事修改调用点）；文案两编译器逐字一致。
 - **基准**：`benchmarks/` 增 push/for-in/map/slice 遍历/小列表足迹案，按「性能开销账」预算看护。
-- **文档同步**：[`design-axioms.md`](design-axioms.md) `[]` 覆盖行、[`std-api-design.md`](std-api-design.md)
-  as_/to_/into_ 命名契约、[`../guide/document.md`](../guide/document.md) 用法节（落地时）。
+- **文档同步**：已完成 [`design-axioms.md`](design-axioms.md) `[]` 覆盖行、
+  [`std-api-design.md`](std-api-design.md) as_/to_/into_ 命名契约与
+  [`../guide/document.md`](../guide/document.md) 用法节。

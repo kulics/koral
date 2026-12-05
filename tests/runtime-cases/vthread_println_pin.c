@@ -4,7 +4,7 @@
 // mutex whose critical section contains a WRITE SYSCALL (the println path:
 // stdout mutex + write). The asm+TEB backend must run it clean.
 //
-// Shape: N pooled virtual threads x M iterations of
+// Shape: N concurrent group bodies x M iterations of
 //     mutex_lock -> write("worker line") -> mutex_unlock
 // plus a join-style drain. 8 x 300 keeps it fast; the flake window was the
 // long-hold lock x context-switch interleave, and every iteration opens it.

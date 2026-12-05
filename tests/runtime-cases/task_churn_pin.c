@@ -3,8 +3,8 @@
 // context (double-free of its stack + context struct; crashes showed up as
 // ntdll heap internals, GS-cookie fast-fails, and smashed return addresses).
 //
-// Shape: N (waiter, canceller) pairs where the churner thread does run_task-
-// style spawns through the FULL handle path (spawn_vthread + join) while
+// Shape: N (waiter, canceller) pairs where the churner thread does Task.parallel
+// style spawns through the FULL handle path (spawn_parallel + join) while
 // tasks churn a timer context with cancel/rebuild races under a mutex, and
 // cancellers yield-loop to force park/re-enqueue cycles. The bug needed PARALLEL
 // LOAD (preemption between a worker's finalizer re-enqueue and its finished

@@ -3898,8 +3898,9 @@ static uint64_t koral_maxrss_to_bytes(const struct rusage* ru) {
 #endif
 
 int32_t __koral_waitpid(uint32_t pid) {
-    // P3 long-tail compensation: waiting for a process is arbitrarily long,
-    // so the carrier is fenced off with a compensation worker (run_blocking).
+    // This is an unparkable blocking call. A Task.concurrent body holds its
+    // thread group for the full wait; long-lived blocking work belongs in
+    // Task.parallel (the retired compensation worker is deliberately gone).
 #if defined(_WIN32) || defined(_WIN64)
     HANDLE h = koral_process_handle_take((DWORD)pid);
     if (h == NULL) {
@@ -5073,7 +5074,7 @@ static uint64_t __koral_resolve_stack_size(uint64_t requested) {
 // the thread running the program's main body, and `unnamed` for a thread that
 // never set one.
 
-// The name rides the virtual thread's context (migration-safe); the overflow
+// The name rides the virtual thread's context (body-local); the overflow
 // report reads it with no allocation and no locking. __koral_thread_set_name
 // is defined after the scheduler (it binds the calling thread's context).
 
@@ -5731,8 +5732,8 @@ static void __koral_vt_trampoline(void) {
     // context -- whose stack is parked at the end of this trampoline and must
     // never be switched into again.
     __atomic_store_n(&ctx->finished, 1u, __ATOMIC_RELEASE);
-    // Back to the CURRENT carrier's worker context (migration-safe: the
-    // context may have resumed on a different worker than its creator).
+    // Back to the fixed home group's loop context. Group bodies never migrate,
+    // so the creator, every resume, and the final switch-out share one carrier.
     __koral_vt_swap_to(__koral_vt_worker_ctx());
     __koral_abort_quiet();
 }
@@ -6252,7 +6253,7 @@ void __koral_spin_release(int32_t* lock) {
 // ============================================================================
 // Every blocking primitive here bottoms out in park/unpark with permit
 // semantics (LockSupport-style): an unpark that arrives before the park is
-// not lost. A POOLED context parks by swapping to its carrier's worker
+// not lost. A group body parks by swapping to its carrier's group-loop
 // context; a BOUND context (OS-thread entry / foreign entry -- lazily bound
 // on first touch) parks by blocking its own carrier on the scheduler
 // condition: the carrier owns exactly one virtual thread and has nothing
@@ -7024,9 +7025,8 @@ static void __koral_sched_ensure(void) {
     }
     __koral_wp_lock(&g_timer_sync);
     if (__atomic_load_n(&g_timer_thread_started, __ATOMIC_RELAXED) == 0) {
-        // The timer thread is the only runtime service thread left (the
-        // worker pool retired with migration). Started lazily: a program that
-        // only sleeps still needs it (bug class 7).
+        // The scheduler's timer service is started lazily: a program that only
+        // sleeps still needs it (bug class 7).
         struct __koral_Closure c;
         c.fn = (void*)__koral_timer_thread_trampoline;
         c.env = NULL;
@@ -8120,11 +8120,11 @@ int32_t __koral_condvar_wait_shared_mutex_timeout(void* raw, void* shared_mutex,
 // ============================================================================
 // Thread handles (unified) + identity (virtual-thread-design.md P1b)
 // ============================================================================
-// One handle shape for OS threads and pooled virtual threads. OS resources
-// are reaped at spawn time, so join/try_wait/detach are pure completion-state
-// operations that PARK (they never block a worker). Identity (id + name)
-// rides the virtual thread's context (migration-safe); every thread that
-// touches the runtime is lazily bound to one.
+// One handle shape for parallel roots and concurrent group bodies. OS
+// resources are reaped at spawn time; join/try_wait/detach are completion-state
+// operations that park a group body instead of occupying another thread.
+// Identity (id + name) rides the virtual thread's fixed-home context; every
+// thread that touches the runtime is lazily bound to one.
 
 static int32_t __koral_handle_is_self(KoralThreadHandle* h) {
     if (h->kind == 1) {
@@ -8158,7 +8158,7 @@ static void __koral_handle_release(KoralThreadHandle* h) {
     free(h);
 }
 
-// Publish exit: claim+unpark every waiter, free the pooled context (its stack
+// Publish exit: claim+unpark every waiter, free the schedulable body (its stack
 // is dead -- callers publish only after the final swap-out), drop the entity
 // ref.
 void __koral_thread_publish_finished(KoralThreadHandle* h) {
@@ -8190,7 +8190,7 @@ void __koral_thread_publish_finished(KoralThreadHandle* h) {
     __koral_lock_release(&h->wq_lock);
     if (h->kind == 1) {
         // Take the slot once (atomic against handle_is_self's read): the
-        // pooled context's stack is dead -- the final switch-out completed
+        // body context's stack is dead -- the final switch-out completed
         // before the publish -- so it is safe to unmap here.
         void* vt = __atomic_exchange_n(&h->vt, NULL, __ATOMIC_ACQ_REL);
         if (vt != NULL) {

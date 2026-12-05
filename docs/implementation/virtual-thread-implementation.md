@@ -33,7 +33,7 @@
 3. **API 面**：`Task.parallel` / `Task.concurrent`（函数类型门：sendable 闭包 / 普通闭包）；句柄 API 不动。
 4. **契约文档**：TLS 稳定但兄弟共享（每线程命名空间）；阻塞分档（parallel 随便阻塞 / concurrent 拖整组 / 可挂起照常让线程）；亲和值体内创建（v1）。
 
-### 落地记录（2026-12-04：S1–S3 已实施，S4 见「未做」）
+### 落地记录（2026-12-04：S1–S4 全部实施）
 
 **S1 模型翻转（一体落）——已实施**
 - 运行时（`std/koral_runtime.c`）：每线程组队列（`__koral_Group`：本组 runqueue + 活体计数 + 组条件变量；`__koral_VtCtx.home` 挂组，`home == NULL` = foreign 入口）；`__koral_spawn_parallel`（新 OS 线程 + 组循环 + 首体，线程栈与体栈同策略大小）/ `__koral_spawn_concurrent`（本组入队）；`__koral_group_loop`（组空回收线程；main 形态 = entry 完成即回、硬截止）；unpark 落本组 + 踢该组线程（每组一条件变量，收尾器入队免踢——本线程自消费）；park 协议（换出/无隙等待）与 timer/reactor 原样。worker 池、全局队列、迁移、temp worker、`KORAL_WORKERS` 全数移除。
@@ -171,6 +171,10 @@ would-block 的 socket 操作挂起虚拟线程而不是占住承载线程；`__
 - **教训**：端口/4 元组级配对是查「谁的连接死、何时死」的利器（`getsockname`/`getpeername` 双侧打点按端口 join）；**双峰抖动先想系统性事件**（backlog/端口耗尽/fd 上限），别按单发竞态一条条猜——本次在单发竞态上空转了很久。
 - **模型翻转后的第二形态（2026-12-04）**：组模型（一线程=一组、协作循环）把 connect 突发压得更集中，溢出的第二张脸是 **connect 直接 ECONNRESET**（队列满即 RST，不再都是「握完手再丢」的幽灵）——10k full 挂 ~2700 个 `connect_fail`。又抓到 episode 重试的形状漏洞：**connect 连败 25 次直接放弃整个客户端**，外层 25 轮 episode 预算轮不到。改为 connect 耗尽也走 episode 级退避重试后 7/7 全绿。**留观**：组模型下 accept 侧与 connect 突发同线程串行（unpark 入队尾、排在上万 runnable 之后），accept 密集负载的调度公平性是新模型的固有张力——真服务要 `Task.parallel` 起独立接收组（模型契约里「阻塞停组、parallel 是逃生口」的正例）。
 
-## 未做（2026-12-03 决议后的新清单）
+## 后续未做（2026-12-03 决议后的新清单）
 
-S4 收尾（guide 中英；库层池已收编 std/async）；task-local（独立排期）；捕获搬移（v2）；抢占轨道（safepoint/减量计数）；观测面；guide 中英；win-arm64 后端（`#error` 留未来）；reactor 可扩展后端（epoll/kqueue/IOCP，纯性能升级）；**park 互斥的高争用成本**（mac 记档：短临界区高争用 ~27s，缓解已落、候选方向见「同步层两件」——调度锁分片/临界区自旋窗/AtomicCell 快路径）。mac 验证（Q17）已于 2026-12-03 用户侧执行并落记录（见「macOS 验收」两节）。
+task-local（独立排期）；捕获搬移（v2）；抢占轨道（safepoint/减量计数）；观测面；
+win-arm64 后端（`#error` 留未来）；reactor 可扩展后端（epoll/kqueue/IOCP，纯性能升级）；
+**park 互斥的高争用成本**（mac 记档：短临界区高争用 ~27s，缓解已落、候选方向见
+「同步层两件」——调度锁分片/临界区自旋窗/AtomicCell 快路径）。mac 验证（Q17）已于
+2026-12-03 用户侧执行并落记录（见「macOS 验收」两节）。

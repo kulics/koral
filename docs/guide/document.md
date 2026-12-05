@@ -1871,6 +1871,11 @@ would be a second definition on its instantiation -- rejected as the duplicate
 it is (`Duplicate definition: …`), never settled by priority. Disjoint
 instantiations may still share names with each other.
 
+A generic constructor cannot be used bare as a target. `given Box { ... }`
+names neither one concrete instance nor a family with binders, so it is rejected
+at the declaration. Write `given[T: Any] Box[T] { ... }` for the full generic
+family or `given Box[Int] { ... }` for one concrete instantiation.
+
 #### `Never` Type Restrictions
 
 The `Never` type represents computations that never return (e.g., infinite loops, panics). It is the bottom type.
@@ -2164,11 +2169,14 @@ type unsafe sendable SharedReader(inner: Reader);
 
 #### Crossing Thread Boundaries
 
-A value crosses threads in only a few ways — it is captured by a spawned closure, stored into a shared object's field, stored into a global, or buffered through a channel. Each route is checked where the value is declared or formed, never in ordinary function signatures:
+A value crosses OS-thread boundaries only through a parallel task, `TaskPool` work
+item, shared object field, global, or channel. Each route is checked where the
+value is declared or formed, never in ordinary function signatures:
 
 | Checked at | Rule |
 |---|---|
-| spawn — `run_task` / `Task` | the closure is `sendable () -> Void`; non-`sendable` captures are refused at the call |
+| `Task.parallel` / `run_parallel_task` / `TaskPool` submission | the closure is `sendable () -> Void`; non-`sendable` captures are refused where the task is formed |
+| `Task.concurrent` / `run_concurrent_task` | no OS-thread boundary — the ordinary closure stays in the current thread group and may capture thread-confined state |
 | closure formation | a `sendable` function type accepts only `sendable` captures |
 | shared object fields | safe `sendable` forms verify every field at the declaration |
 | globals | the type must be `sendable`; a `let mutable` global's slot locks per variable (see [Object Locks](#object-locks)) |
@@ -2286,7 +2294,7 @@ let main(): Void = {
     let frozen = source.to_frozen_list();
 
     let (sender, receiver) = make_channel[FrozenList[Int]](1);
-    let worker = run_task(() => {
+    let worker = run_parallel_task(() => {
         let got = receiver.recv().unwrap();
         println("worker got \(got.count()) \(got[0])");
     });
@@ -2314,7 +2322,7 @@ let main(): Void = {
     let (sender, receiver) = make_channel[Msg](16);
 
     // The tally is thread-confined; only `Msg` crosses threads.
-    let worker = run_task(
+    let worker = run_parallel_task(
         () => {
             let mutable total = 0;
             while true then {
@@ -2347,18 +2355,45 @@ let main(): Void = {
 
 Shared mutable objects with object locks are the second form of concurrency; synchronized primitives you trust are the `unsafe` form. Closing the channel is the other way to end a worker: when the last `SendChannel` handle is dropped, `recv()` reports `.Error` once buffered messages are drained.
 
-**Reference counting follows sendability, but that is not part of the language contract.** `sendable` types use atomic reference counting and non-`sendable` types non-atomic; rely on neither — it is an implementation detail, like layout, and may change.
+**Reference counting is all-atomic in the current implementation, but that is not
+part of the language contract.** `sendable` does not select an RC family. The
+runtime uses one protocol for every managed block because values reached through
+an `unsafe sendable` aggregate or closure must remain safe at the reference-count
+boundary too. Layout and RC strategy may change without changing source behavior.
+
+#### Parallel Tasks, Concurrent Tasks, and Pools
+
+Koral has two task kinds. The constructor is the choice point, and every user
+body runs on a full stack:
+
+| Constructor | Execution | Closure gate | Use for |
+|---|---|---|---|
+| `Task.parallel(f)` / `run_parallel_task(f)` | a new OS thread and its own thread group | `sendable () -> Void` | true parallelism, thread-affine C state, or an unparkable blocking call |
+| `Task.concurrent(f)` / `run_concurrent_task(f)` | another body in the caller's current thread group | `() -> Void` | many interleaving, cooperatively parked bodies that share thread-confined state |
+
+`Task.concurrent` does not migrate and does not cross an OS-thread boundary.
+Its siblings run one at a time on the same carrier thread and share the same
+thread-local namespace. Parkable waits yield to siblings; an unparkable foreign
+call, synchronous file operation, or CPU-heavy loop stalls the whole group, so
+those shapes belong in `Task.parallel`.
+
+`TaskPool` is the standard shape for many short or IO-bound jobs. Its fixed
+workers are `Task.parallel` roots; each submitted `sendable` work item becomes a
+`Task.concurrent` body in whichever worker group dequeues it. The queue applies
+bounded backpressure, and `run` acknowledges acceptance rather than returning
+one completion handle. Use `LatchGate` or a result channel when a caller needs a
+completion/barrier signal.
 
 #### Thread Names and Stack Policy
 
-`Task` configures two per-thread properties before `spawn()`:
+`Task` configures the name and stack of the execution body before `spawn()`:
 
 ```koral
 using "std/async" { ... };
 
 let main(): Void = {
     let worker = Task
-        .new(() => { println("parsing"); })
+        .parallel(() => { println("parsing"); })
         .set_name("parser")
         .set_stack_size(2 * 1024 * 1024)
         .spawn();
@@ -2368,7 +2403,10 @@ let main(): Void = {
 
 **`set_stack_size(bytes)` follows one policy on every platform.** An unset (or zero) size is the unified default — 8MB — not the platform's own idea of one (macOS pthreads 512KB, Linux 8MB, Windows 1MB); a request below the 64KB floor clamps **up** to it. The resolved size then **rounds up to the system page size** — macOS thread creation fails outright on a non-page-multiple stack, so an unrounded request would die as a spawn failure. On Windows the size is a **reservation, not commit** (`STACK_SIZE_PARAM_IS_A_RESERVATION`): 8MB committed per thread times many threads exhausts the commit limit, while a reservation commits pages only as the thread touches them.
 
-**The program's main body gets the same policy.** The process main thread's stack is whatever the platform hands the process — `ulimit -s` on Linux/macOS, the 1MB PE header on Windows — and that can be far below the policy default. When it is, the runtime runs the global initializers and the user's `main` body on a fresh 8MB thread and propagates the exit code unchanged; when the process stack already meets the policy, the body runs in place. Deep recursion in `main` therefore behaves the same under `ulimit -s 256` as under a default shell.
+**The program's main body gets the same policy.** Koral does not expose the
+platform process stack as the user stack. Global initializers and `main` run as
+full-stack virtual-thread work inside a runtime-created thread group, so deep
+recursion has the same 8MB default under `ulimit -s 256` as under a default shell.
 
 **A stack overflow on any thread reports one line and aborts:**
 

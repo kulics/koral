@@ -48,7 +48,7 @@ The active model is the simplified, declaration-site mutability design:
 
 - the managed-ref semantics are removed: no borrow type `&T`, no weak types `?*T` / `?*mutable T`, and no `box()`
 - raw pointers are spelled `*T` / `*mutable T` (the formatter's spelling, no space after `*`); `&` / `&mutable` are the address-of operators that form them; a pointer spelling carries no `unsafe`
-- `unsafe` exists as a keyword in the type-modifier slot only: `type` `"unsafe"?` `"sendable"?` `"mutable"?`, giving six declaration forms (`type`, `type mutable`, `type sendable`, `type sendable mutable`, `type unsafe sendable`, `type unsafe sendable mutable`). `unsafe` must accompany `sendable`; `unsafe` alone is refused. It is not an unsafe block/function system and introduces no second concept (see [`concurrency-design.md`](concurrency-design.md)「`unsafe` 契约」)
+- `unsafe` in the type-modifier slot is the `type` `"unsafe"?` `"sendable"?` `"mutable"?` declaration axis, giving six forms (`type`, `type mutable`, `type sendable`, `type sendable mutable`, `type unsafe sendable`, `type unsafe sendable mutable`); `unsafe` must accompany `sendable`. The same keyword is also the operation-safety boundary `unsafe { ... }` and the declaration contract `let unsafe ...`; both are specified in [`unsafe-design.md`](unsafe-design.md), while the type-axis promise is described in [`concurrency-design.md`](concurrency-design.md).
 - weak references are `?T` (see「弱引用」)
 - `type mutable` controls nominal shared-object semantics and is the only home of field mutability: each field is immutable unless its declaration carries `mutable`, and member mutability follows the type definition, not the binding
 - non-`type mutable` nominal types must keep all fields immutable; only `type mutable` types may declare `mutable` fields
@@ -141,7 +141,9 @@ weak 能力写作 **`mutable` 约束 + `?T`**，不设 marker trait。
   struct 表示——C 标准保证同布局，赋值/传参/返回却是合法 C）
 - `foreign (A) -> R` 函数指针（签名组件也要过界；返回位可 `Void`/`Never`，
   参数位不收——C 没有 void 值，`foreign (Void) -> R` 就是零参指针的错误拼写）
-- std 的 `Rune`（唯一的名义类型：它成为名义只是为了带方法，表示是固定的 Unicode 标量）
+
+std 的 `Rune` 与 `String` 一样是编译器管理表示的名义类型，**不在**
+`foreign` 封闭集合中。逐字节过界时先显式转换为 `UInt8`。
 
 **用户声明不能认领 `foreign`。** 这正是它取代 `Pod` 的理由：`Pod` 是空 marker trait，
 用户可以写 `given MyType: Pod {}` 把自己的类型标成 FFI 安全——一个安全洞。

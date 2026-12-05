@@ -1,7 +1,7 @@
 # Koral CFFI 设计 —— 外部互操作与构建集成
 
 > **Status**：Implemented（2026-11-06：P1 声明语法、P2 原生构建、P3 条件编译全部落地）·
-> Accepted 2026-11-05
+> 决议日期 2026-11-05
 > **对应实现**：[`cffi-design-implementation.md`](../implementation/cffi-design-implementation.md)
 > **体裁**：设计文档 —— CFFI 子系统的**知识正本（全集）**：既有规则与新设计同文，取舍随节记录。
 > 执行过程与验收判据记在实现记录里。
@@ -75,7 +75,7 @@ Koral 编译到 C，CFFI 是它与 C 世界的全部接口。设计目标从项�
 | 不透明 `type foreign X {}` | 集内，但**按值即拒**——只能活在 `*` 后 |
 | `*T` / `*mutable T` | pointee 是 `Void` 或**集合二**成员 |
 | `foreign (A) -> R` | 组件按集合二校验（返回可 `Void` / `Never`），类型解析期定案 |
-| std `Rune` | **分歧中**——guide §6 说含 Rune，实现未收（见「风险与未决」1） |
+| std `Rune` | **不在集合内**——名义表示由编译器决定，按字节过界时先转为 `UInt8` |
 
 **集合二 · 布局边界**（`satisfies_foreign_constraint`：foreign 全局量类型、`type foreign`
 字段、`[N]T` 元素、`T: foreign` 界、指针 pointee；`compiler/koralc/sema/type_checker_visibility.koral`）：
@@ -85,7 +85,7 @@ Koral 编译到 C，CFFI 是它与 C 世界的全部接口。设计目标从项�
 | 内建标量 | Int / Wrapping / Float 家族、Bool |
 | `*T` / `*mutable T` | pointee 是 `Void` 或递归在集内（`*String` 拒——managed pointee 一样过界） |
 | `type foreign` 结构体 | C 布局，按值可用 |
-| std `Rune` | 集内**唯一的名义类型**：名义只为带方法，表示是定长 Unicode scalar；按 DefId 身份识别 |
+| std `Rune` | **不在集合内**（与 `String` 同为 std 名义类型；2026-11-06 定案） |
 | 不透明 `type foreign X {}` | 集内；按值使用仍拒（`opaque_by_value_type`） |
 | `[N]T` | 元素递归在集内 |
 | `foreign (A) -> R` | 组件在集内（返回可 `Void` / `Never`） |
@@ -266,7 +266,7 @@ let foreign "AF_INET6" af_inet6: Int32 = 10;
   不存在「Windows 上过了、Linux 上炸」的漂移错误。
 - **未选中分支不进 sema**（不解析名字、不查类型），但语法必须合法。
 - **`using` 允许在分支块内**（条件合并 / 条件导入），受「using 在文件顶部」的同一约束
-  （位置细则随文法定稿，见「风险与未决」5）。嵌套 `#if` 允许。
+  位置规则随文法定案为“逐列表递归：using 必须位于每个列表前段”；嵌套 `#if` 允许。
 - 语句 / 表达式级不做（「非目标」）；平台分歧用每平台声明表达。
 
 ### E. 原生构建集成（已实施 P2）
@@ -326,8 +326,10 @@ let foreign "AF_INET6" af_inet6: Int32 = 10;
 
 ## 替代方案
 
-**既有模型（A 节）的取舍记录原文未记载**——封闭集合为何两套、为何无 unsafe 块、`type foreign`
-为何是值语义，都只有结论与实现。本轮调研的横比列在下面，**是后补对照，不是当时的取舍记录**：
+**既有模型（A 节）的取舍记录原文未记载**——封闭集合为何两套、当时为何没有独立 unsafe
+机制、`type foreign` 为何是值语义，都只有结论与实现。unsafe 机制后来由
+[`unsafe-design.md`](unsafe-design.md) 替换并落地。本轮调研的横比列在下面，**是后补对照，
+不是当时的取舍记录**：
 
 | 对照 | 仓颉 | Rust | Koral 的位置 |
 |---|---|---|---|
@@ -393,9 +395,10 @@ let foreign "AF_INET6" af_inet6: Int32 = 10;
    `.unknown`、多错误收集分叉）→ 测试必须单失败点。
 8. **`platform` 覆盖层只有 os 轴**：arch 维度的 manifest 分流（按 arch 挑 `c_sources`）不在
    v1——C 文件内部用自己的 `#if` 兜。
-9. **两张封闭集合的维护点不止 sema 一处**：koralc 单态化器里的 `type_satisfies_foreign_bound`
-   复检与 sema 集合**不同构**（指针不查 pointee、缺 Opaque / FixedArray / FnPtr 案），Swift
-   侧无对应复检。收敛方向：删重复复检或对齐集合——不许第三份手抄。
+9. **两张封闭集合的维护点不止 sema 一处**——已收口（2026-12-05）：koralc
+   单态化器的 `type_satisfies_foreign_bound` 现与 sema 递归同构，覆盖 pointee、
+   Opaque / FixedArray / FnPtr 组件，并同样拒绝 managed `Rune`。Swift 侧没有第二份
+   mono 复检；后续新增 FFI 类型时必须先改 sema 正本，再同步这一个防护复检。
 10. **C 名碰撞口径偏严**：两条 `let foreign` 引用同一 C 符号（两个别名）今天报碰撞——
     C 本身允许重复 extern 声明；可放宽为「仅定义位互斥、引用位去重」。P1 保持严格口径。
 

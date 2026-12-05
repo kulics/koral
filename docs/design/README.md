@@ -32,17 +32,18 @@
 | `flow-operator-forms.md` | 流程算子的操作数形态（链式/绑定/裸）；`it` 为何删除；`and then` 为何折叠、判定为何看声明类型 | 分组规则 → `flow-logical-layers.md`；求值顺序/短路 → `control-flow.md`；文法与写法 → `guide/` |
 | `generics-and-monomorphization.md` | 为何单态化；模板身份是声明；实例键为何带 `owner_args`；类型身份为何不得依赖声明顺序 | 泛型写法 → `guide/document.md` |
 | `traits-and-givens.md` | trait 身份是 DefId 且含实参；witness 按实例记；`given` 为何独立；`Any` 两个位的区别 | trait 写法 → `guide/document.md` §5 |
-| `method-namespace.md` | 方法声明的适用范围（整族/单实例）与出处（inherent/要求见证/工具）模型；声明期冲突代数（重叠 = 接收者集合相交）；查找为何与来源顺序无关 | 方法面（可调性）→ `module-design.md` §3.4；witness 身份与 conformance 形态 → `traits-and-givens.md`；实例键与模板身份 → `generics-and-monomorphization.md`；用户向规则 → `guide/document.md`；施工 → `../implementation/`（未建） |
+| `method-namespace.md` | 方法声明的适用范围（整族/单实例）与出处（inherent/要求见证/工具）模型；声明期冲突代数（重叠 = 接收者集合相交）；查找为何与来源顺序无关 | 方法面（可调性）→ `module-design.md` §3.4；witness 身份与 conformance 形态 → `traits-and-givens.md`；实例键与模板身份 → `generics-and-monomorphization.md`；用户向规则 → `guide/document.md`；施工 → `../implementation/method-namespace-implementation.md` |
 | `name-resolution.md` | 符号是 `(module, name)`；解析顺序；裸名不是解析；禁止名字兜底；可见性默认值 | 模块/包设计 → `module-design.md` |
 | `std-api-design.md` | `self` 接收者规则；消耗语义；命名契约；登记在案的遗留例外 | std 具体 API → `../api/std/` |
+| `unsafe-design.md` | `unsafe {}` 词法上下文、`let unsafe` 调用契约、不安全操作集合与 foreign 安全位 | 内存语义 → `type-semantics.md`；CFFI 声明面 → `cffi-design.md`；用户向规则 → `guide/document.md` |
 | `design-axioms.md` | 复杂度预算与拒绝清单；设计公理本身；提案过闸顺序 | 技术前提（身份）→ 本 README「共同前提」；子系统取舍 → 各子系统文档 |
 | `module-design.md` | 模块与导入的命名、语法、manifest | 导入写法 → `guide/document.md` |
 | `thin-pointer-design.md` | 对象/头布局、借用表示、trait object 布局、niche | 语言可见的内存语义 → `type-semantics.md` |
-| `slice-design.md` | **切片与统一存储块**：`[]T`/`[]mutable T` 规则、统一块布局与析构、借出/逃逸与转换矩阵、修改版本号、BufReader 帧、io 切片化、性能开销账 | 值/内存语义契约 → `type-semantics.md`；RcBox 头与协议 → `thin-pointer-design.md`；命名契约 → `std-api-design.md`；用户向写法 → `guide/`（落地时） |
+| `slice-design.md` | **切片与统一存储块**：`[]T`/`[]mutable T` 规则、统一块布局与析构、借出/逃逸与转换矩阵、修改版本号、BufReader 帧、io 切片化、性能开销账 | 值/内存语义契约 → `type-semantics.md`；RcBox 头与协议 → `thin-pointer-design.md`；命名契约 → `std-api-design.md`；用户向写法 → `guide/`；施工 → `../implementation/slice-design-implementation.md` |
 | `numeric-families-design.md` | 整数家族（常规/回绕/预留饱和）如何划分、为何是内建类型而非包装；转换为何由目标类型决定；字面量为何一律编译期受检；浮点为何不设家族 | 具体写法与规则表 → `guide/document.md` §Numeric Casting；被替换的 `wrapping_*` 方法族 → `git log`；sealed trait → 另行独立交付 |
 | `cffi-design.md` | **CFFI 全集**：过界封闭集合、`type foreign` / `[N]T` / 函数指针、`let foreign` 引用/定义、C 名槽位、`#if`、原生构建集成——规则与取舍 | 用户向镜像 → `guide/document.md` §6（中英两份，改规则三处同批改）；manifest 通用 schema 与模块身份 → `module-design.md`；C mangling 前提 → `name-resolution.md` |
-| `concurrency-design.md` | **并发安全全集**：`sendable` 族声明形态与派生规则、跨界检查、对象锁语义、`unsafe` 契约、RC 分流、Drop 线程亲和、推荐并发模式 | 内存语义契约（`type`/`type mutable`/`Clone`/`Drop`）→ `type-semantics.md`；RC 头与对象布局 → `thin-pointer-design.md`；std 具体 API → `../api/std/`；用户向写法 → `guide/document.md` |
-| `virtual-thread-design.md` | **虚拟线程执行模型**：栈足式执行体、两种创建（`Task.parallel`/`Task.concurrent`，函数类型门）、平铺线程组（组内封闭、不迁移）、调度与阻塞点挂起、执行身份统一（四入口）、CFFI 契约、与并发安全及五级分层的接口 | sendable 规则与锁语义 → `concurrency-design.md`；对象布局与 RC → `thin-pointer-design.md`；std 具体 API → `../api/std/`；用户向写法 → `guide/`（落地时） |
+| `concurrency-design.md` | **并发安全全集**：`sendable` 族声明形态与派生规则、跨界检查、对象锁语义、`unsafe` 契约、全原子 RC、Drop 线程亲和、推荐并发模式 | 内存语义契约（`type`/`type mutable`/`Clone`/`Drop`）→ `type-semantics.md`；RC 头与对象布局 → `thin-pointer-design.md`；std 具体 API → `../api/std/`；用户向写法 → `guide/document.md` |
+| `virtual-thread-design.md` | **虚拟线程执行模型**：栈足式执行体、两种创建（`Task.parallel`/`Task.concurrent`，函数类型门）、平铺线程组（组内封闭、不迁移）、调度与阻塞点挂起、执行身份统一（四入口）、CFFI 契约、与并发安全及五级分层的接口 | sendable 规则与锁语义 → `concurrency-design.md`；对象布局与 RC → `thin-pointer-design.md`；std 具体 API → `../api/std/`；用户向写法 → `guide/`；施工 → `../implementation/virtual-thread-implementation.md` |
 
 ## 去重铁律
 
@@ -72,16 +73,17 @@ field-level；为何 `Clone` 浅不深；weak 为何不用 marker trait）。这
 | [`flow-operator-forms.md`](flow-operator-forms.md) —— 流程算子的形态与折叠 | Implemented（命名体改为 `and let` / `or let`） | [`../implementation/flow-operator-forms-implementation.md`](../implementation/flow-operator-forms-implementation.md) | 2026-12-05 |
 | [`generics-and-monomorphization.md`](generics-and-monomorphization.md) —— 泛型与单态化 | Implemented | [`../implementation/identity-matching-tracking.md`](../implementation/identity-matching-tracking.md) §6–§7 | 2026-10 |
 | [`traits-and-givens.md`](traits-and-givens.md) —— trait / given / trait object | Implemented | 同上 §6–§7、§14、§21 | 2026-10 |
-| [`method-namespace.md`](method-namespace.md) —— 方法声明命名空间 | Implemented（2026-11-24 冲突代数 + 注册漏斗落地；派生索引写入收拢未尽，见实现记录） | [`../implementation/method-namespace-implementation.md`](../implementation/method-namespace-implementation.md) | 2026-11-24 |
+| [`method-namespace.md`](method-namespace.md) —— 方法声明命名空间 | Implemented（2026-11-24 冲突代数 + 注册漏斗；2026-12-05 拒绝裸泛型 `given`；派生索引写入收拢未尽） | [`../implementation/method-namespace-implementation.md`](../implementation/method-namespace-implementation.md) | 2026-12-05 |
 | [`name-resolution.md`](name-resolution.md) —— 名字解析与身份边界 | Implemented | 同上 §15–§24 | 2026-10 |
 | [`std-api-design.md`](std-api-design.md) —— 标准库 API 设计约定 | Implemented | 无单独记录（随 `std/` API 落地） | 2026-10 |
 | [`design-axioms.md`](design-axioms.md) —— 设计公理与复杂度预算 | Accepted | 无独立记录（贯穿性规则，由各设计文档的取舍看护） | 2026-10-24 |
 | [`numeric-families-design.md`](numeric-families-design.md) —— 数值类型家族与转换语义 | Implemented（三期已落地；饱和家族仅预留命名与语义空间，落地须单独过闸） | 无单独记录（随两编译器与 `std` 同批） | 2026-10-27 |
 | [`stdio-design.md`](stdio-design.md) —— 标准流句柄 Stdin / Stdout / Stderr | Implemented | 无单独记录（随 `std/io` 落地） | 2026-10-31 |
-| [`cffi-design.md`](cffi-design.md) —— CFFI（外部互操作与构建集成） | Implemented（2026-11-06：P1 声明语法、P2 原生构建、P3 条件编译全部落地） | [`cffi-design-implementation.md`](../implementation/cffi-design-implementation.md) | 2026-11-05 |
-| [`concurrency-design.md`](concurrency-design.md) —— 并发安全（sendable 族与对象锁） | Implemented（2026-11-10：P1–P6 全部落地，含对象锁重设计与 ARC 优化） | 文内 `## 实施` 一节（未单独拆出） | 2026-11-10 |
-| [`slice-design.md`](slice-design.md) —— 切片与统一存储块 | Accepted | [`../implementation/slice-design-implementation.md`](../implementation/slice-design-implementation.md)（分期规划，未开工） | 2026-11-27 |
-| [`virtual-thread-design.md`](virtual-thread-design.md) —— 虚拟线程（栈足式执行体、两种创建、平铺线程组） | Accepted（2026-12-03 模型决议：`Task.parallel`/`Task.concurrent` 两种创建、组内封闭不迁移、pin/set_os_thread/run_blocking 退役；2026-12-02 落地的 P0–P3 机制沿用，Q1/Q7 反转见决议记录） | [`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)（含模型决议影响清单与改造计划 S1–S4） | 2026-12-03 |
+| [`cffi-design.md`](cffi-design.md) —— CFFI（外部互操作与构建集成） | Implemented（2026-11-06：P1 声明语法、P2 原生构建、P3 条件编译全部落地） | [`cffi-design-implementation.md`](../implementation/cffi-design-implementation.md) | 2026-11-06 |
+| [`unsafe-design.md`](unsafe-design.md) —— unsafe 块与声明契约 | Implemented（2026-11-15：P1 机制、P2 std 迁移、P3 双编译器收口全部落地） | 文内 `## 实施` 一节 | 2026-11-15 |
+| [`concurrency-design.md`](concurrency-design.md) —— 并发安全（sendable 族与对象锁） | Implemented（P1–P6 全部落地，含对象锁重设计、全原子 RC 与 ARC 优化） | 文内 `## 实施` 一节（未单独拆出） | 2026-11-12 |
+| [`slice-design.md`](slice-design.md) —— 切片与统一存储块 | Implemented（2026-11-27/28：P0–P4 全部落地，含双编译器、运行时、std/io 与回归钉） | [`../implementation/slice-design-implementation.md`](../implementation/slice-design-implementation.md) | 2026-11-28 |
+| [`virtual-thread-design.md`](virtual-thread-design.md) —— 虚拟线程（栈足式执行体、两种创建、平铺线程组） | Implemented（2026-12-04：S1–S4 全部落地；P0–P3 机制沿用或按模型决议重塑） | [`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md) | 2026-12-04 |
 
 新的设计落地后，把状态从 Draft 改成 Implemented，并在「对应实现记录」一栏补上链接。
 

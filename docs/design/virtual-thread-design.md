@@ -1,9 +1,9 @@
 # 虚拟线程：栈足式执行体 · 两种创建 · 平铺线程组
 
-> **Status**：Accepted · 2026-12-03 模型决议，**2026-12-04 已实施**（S1–S3，见实现记录「落地记录」；S4 收尾未做）——创建面定为 **`Task.parallel` / `Task.concurrent` 两种**（函数类型区分 sendable / 普通闭包），执行面定为**平铺线程组**（无树、组内封闭、全员线程稳定）。2026-12-02 定稿并已落地 P0–P3 的迁移式模型在本决议下**重塑语义面**：Q1 唤醒即迁移反转、`pin` / `set_os_thread` / `run_blocking` 退役（见「决议记录」）；栈、平台后端、park 型等待层、身份统一等落地机制全部沿用。
+> **Status**：Implemented · 2026-12-04（模型决议 S1–S4 全部落地，见实现记录「落地记录」）——创建面定为 **`Task.parallel` / `Task.concurrent` 两种**（函数类型区分 sendable / 普通闭包），执行面定为**平铺线程组**（无树、组内封闭、全员线程稳定）。2026-12-02 定稿并已落地 P0–P3 的迁移式模型在本决议下**重塑语义面**：Q1 唤醒即迁移反转、`pin` / `set_os_thread` / `run_blocking` 退役（见「决议记录」）；栈、平台后端、park 型等待层、身份统一等落地机制全部沿用。
 > **范围**：虚拟线程执行模型（栈足式栈、两种创建、调度与阻塞点挂起）、执行身份统一（main / parallel / concurrent / foreign 四入口）、CFFI 契约、与并发安全与同步五级分层的接口；**平台面：Windows / Linux / macOS 三平台同为一等目标**。
 > **体裁**：设计文档 —— 记决定与取舍，不记执行过程。
-> **用法**（用户向）：落地时补 [`../guide/document.md`](../guide/document.md) 与 [`../guide/document-zh.md`](../guide/document-zh.md)；std 具体 API → [`../api/std/`](../api/std/)。
+> **用法**（用户向）见 [`../guide/document.md`](../guide/document.md) 与 [`../guide/document-zh.md`](../guide/document-zh.md)；std 具体 API → [`../api/std/async.md`](../api/std/async.md)。
 > **术语**：本文「线程」若无限定词，指**虚拟线程**；「OS 线程 / 承载线程」指内核线程。
 
 ## 摘要
