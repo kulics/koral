@@ -502,6 +502,13 @@ if "$WORK/stack_overflow_pin$EXE" > "$WORK/stack_overflow_pin.out" 2> "$WORK/sta
 fi
 grep -q 'Panic: stack overflow (thread: pin-overflow)' "$WORK/stack_overflow_pin.err" || {
   echo "stack pin failed: overflow must report 'Panic: stack overflow (thread: <name>)'" >&2; exit 1; }
+if "$WORK/stack_overflow_pin$EXE" slab > "$WORK/stack_overflow_slab.out" \
+    2> "$WORK/stack_overflow_slab.err"; then
+  echo "stack pin failed: the slab-stack recursion must overflow" >&2; exit 1
+fi
+grep -q 'Panic: stack overflow (thread: pin-slab-overflow)' \
+    "$WORK/stack_overflow_slab.err" || {
+  echo "stack pin failed: slab overflow must preserve the named report" >&2; exit 1; }
 
 clang -I std tests/runtime-cases/stack_page_round_pin.c std/koral_runtime.c \
   -o "$WORK/stack_page_round_pin$EXE" -Wno-everything -O1 $LINK_LIBS

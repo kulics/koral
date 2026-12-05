@@ -49,7 +49,7 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 
 两者的执行体**同权重**：都是足栈虚拟线程、同一套句柄（`Thread`：wait/try_wait/detach）、同一套身份（id/名字）、同一套挂起机制。`Task.concurrent` 就是「往本组再放一体」，`Task.parallel` 就是「开条线程放一体」——创建点一眼辨 kind，零运行时旗标、零函数级染色。
 
-**海量并发的形态 = 库层池**（原三档里「池化 Parallel」降级为库模式）：N 个 `Task.parallel` 工位 + 各自组内 `Task.concurrent` 子体 + 全局工作队列（sendable 闭包 = 数据，谁拉到谁在自己组内创建）——拉取式派发即负载均衡，工作项旅行而非执行体迁移。**已收编 std/async**（`TaskPool`，2026-12-04）：`new(workers, capacity, item_stack_size, worker_stack_size)` + `run`（纯入队：Ok/Err = 接受与否，不发执行凭证）/ `close` / `wait` / `Drop`（后台排干）；等完成走现成件（批次 = `LatchGate`、单件/结果 = 闭包自捕获通道）；`item_stack_size` 是并发密度旋钮（小栈 + 诚实溢出 panic，不拷贝增长栈——指针稳定是 CFFI 契约）。
+**海量并发的形态 = 库层池**（原三档里「池化 Parallel」降级为库模式）：N 个 `Task.parallel` 工位 + 各自组内 `Task.concurrent` 子体 + 全局工作队列（sendable 闭包 = 数据，谁拉到谁在自己组内创建）——拉取式派发即负载均衡，工作项旅行而非执行体迁移。**已收编 std/async**（`TaskPool`，2026-12-04）：`new(workers, capacity, item_stack_size, worker_stack_size, name)` + `run(name = "")`（纯入队：Ok/Err = 接受与否，不发执行凭证）/ `try_run` / `close` / `wait` / `try_wait` / `Drop`（后台排干）。`capacity` 只约束尚未被工位取走的有界队列深度，不约束已派发/运行/挂起的在途项；要控住在途上限，就在 `run` 前 `Semaphore.acquire`、工作体末尾 `defer release`，且提交失败补偿释放。等完成走现成件（批次 = `LatchGate`、单件/结果 = 闭包自捕获通道）；`item_stack_size` 是并发密度旋钮（小栈 + 诚实溢出 panic，不拷贝增长栈——指针稳定是 CFFI 契约）。
 
 ### 平铺线程组（无树）
 
@@ -60,9 +60,9 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 
 ### 执行体形态
 
-一条虚拟线程 = **完整策略栈** + **寄存器上下文** + **身份**（id、名字、状态字）。栈按统一策略分配（[`std/koral_runtime.h`](../../std/koral_runtime.h) 的 8MB 默认 / 64KB 下限 / 页取整）：Windows `VirtualAlloc` 预留触碰提交（内核按页增长，3 页 PAGE_GUARD 守卫窗 + 顶页，配方见实现记录）、POSIX `mmap` + 底部 guard 页。创建成本 ≈ 栈映射 + 上下文初始化（微秒级）。**parallel 体的栈即其线程上第一个执行体的栈**，组内后续 concurrent 体各自分配策略栈，同组共享一条 OS 线程。
+一条虚拟线程 = **完整策略栈** + **寄存器上下文** + **身份**（id、名字、状态字）。栈按统一策略分配（[`std/koral_runtime.h`](../../std/koral_runtime.h) 的 8MB 默认 / 64KB 下限 / 页取整）。同组内默认大小的 concurrent 体走尺寸分桶 slab：每块一次预留四个固定槽，槽首用才建底部 guard，归还/再取只串空闲链，不做 `VirtualFree(MEM_DECOMMIT)` / `madvise(MADV_DONTNEED)`，复用路径零 VM 调用；组注销时整 slab 释放。自定义栈大小以及 `main`/parallel 入口仍走独立映射——少量非常规尺寸各建一桶会把资源留在高水位而无吞吐收益，独立映射保留原有的精确大小与 Windows 按页增长语义。**parallel 体的栈即其线程上第一个执行体的栈**，组内默认 concurrent 槽共享每组 slab，同组仍共享一条 OS 线程。
 
-**栈溢出**沿用 guard 页 + altstack（POSIX）/ SEH 过滤器（Windows），报告 `Panic: stack overflow (thread: NAME)`、NAME 即虚拟线程名。
+同组高水位按「并发峰值 × 一个槽尺寸」记账，组在峰值后保留这些槽；POSIX 仍由 OS 按触页计费，Windows 槽首租时一次提交整个固定槽，`StackLimit` 固定在槽底。**栈溢出**沿用 guard 页 + altstack（POSIX）/ SEH 过滤器（Windows），报告 `Panic: stack overflow (thread: NAME)`、NAME 即虚拟线程名。
 
 ### 执行身份统一（四个人口，一个模型）
 
@@ -80,7 +80,7 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 | 关注点 | Windows | Linux | macOS |
 |---|---|---|---|
 | 上下文切换 | **Win64 asm**（Microsoft ABI 非易失集 rbx/rbp/rdi/rsi/r12–r15/xmm6–15 + MXCSR + x87 CW）+ 手工 TEB 维护（Go 同款）；win-arm64 留作未来工作（现 `#error`） | per-arch asm（x86_64 SysV / arm64 AAPCS64） | **同一份 per-arch asm**（Darwin 与 Linux 的 callee-saved 约定同形） |
-| 栈分配 | `VirtualAlloc` 预留 + 内核按页增长（3 页 PAGE_GUARD 守卫窗 + 顶页） | `mmap` + `PROT_NONE` guard | `mmap` + `mprotect` guard |
+| 栈分配 | 同组默认：slab 首租提交固定槽 + `PAGE_NOACCESS` guard；独立/自定义：`VirtualAlloc` 预留 + 内核按页增长（3 页 `PAGE_GUARD` + 顶页） | 同组默认：slab + `PROT_NONE` guard；其它：独立 `mmap` | 同组默认：slab + `mprotect` guard；其它：独立 `mmap` |
 | 页粒度 | 64KB 分配粒度 | 4KB（arm64 可能 16/64KB） | **Apple Silicon 16KB**——取整一律 `sysconf(_SC_PAGESIZE)` |
 | 溢出检测 | 内核栈增长给 `EXCEPTION_STACK_OVERFLOW`；入口 trampoline 的 SEH 帧解卷到栈顶跑报告 | SIGSEGV + sigaltstack + 栈界登记 | SIGSEGV **与 SIGBUS** + altstack + 栈界登记 |
 | 栈界判定 | TEB 三字段随上下文手工存取（StackLimit 为活值） | 查虚拟线程栈界登记 | 同 Linux |
@@ -163,7 +163,7 @@ L1–L5 语义与死锁责任表不变。L1 自旋退避的 `yield_thread()` = �
 
 1. **迁移退役的调度自由损失**：唤醒回本组，热点执行体困在忙线程上——事件级派发（库层）是补位，但长驻 IO 体的唤醒级均衡没了。万级连接场景的形态从「长命 handler」转「工作项 + 短命体」。
 2. **协作式公平性**（不变）：不挂起的计算独占本线程，组内兄弟停摆；无时间片。重活走 `Task.parallel` 是契约不是保险。
-3. **同栈大小的内存账**（不变）：每条 parked 执行体实驻几十 KB + 8MB VA 预留；万级可行、百万级不成立。
+3. **同栈大小的内存账**：同组默认槽按并发峰值保留；高水位约为峰值 × 槽尺寸，POSIX 按触页实驻、Windows 首租即提交整槽。万级仍可行不等于该高水位无成本，避免以更长寿的任务池无限抬高峰值。
 4. **并发体阻塞拖整组**：同步文件 IO / DNS / foreign 长调用在 concurrent 体里会停摆整组——契约 + `Task.parallel` 出路，消除不了。
 5. **运行时改造量**：全局队列/唤醒迁移退役 → 每线程组队列 + 线程回收；创建 intrinsic 双镜像；退役清算。位置符合公理 4（复杂度在运行时侧），但调度器是一次结构性改写。
 6. **per-platform 验证面**（不变）：macOS 实测滞后到提交后（Q17）。

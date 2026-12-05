@@ -130,8 +130,25 @@ given TaskPool {
     /// 栈（并发密度的旋钮），0 = 统一默认 8MB——IO 型处理体可调 256KB–1MB
     /// 走更密的并发；`worker_stack_size` = 工位栈，0 = 统一默认。低于 64KB
     /// 下限钳到下限；workers / capacity 非正或栈长为负时 panic。小栈工作项
-    /// 写深了照常 `Panic: stack overflow (thread: NAME)` 诚实报死。
-    public new(workers: Int, capacity: Int = 1024, item_stack_size: Int = 0, worker_stack_size: Int = 0): TaskPool;
+    /// 写深了照常 `Panic: stack overflow (thread: NAME)` 诚实报死。`name`
+    /// 标识整池，工位与已命名/未命名工作项会组合出 watchdog/dump 可读名。
+    ///
+    /// `capacity` 只限定等待入队的有界队列深度，不是「最多多少项在途」：
+    /// 工位拉走后，已派发/运行/挂起的工作项不再占队列位。需要限制某项资源的
+    /// 在途工作数时，在 `run` 前独立申请 Semaphore 许可；提交失败须同步
+    /// 归还，工作项末尾正常归还：
+    /// ```koral
+    /// let permits = Semaphore.new(8);
+    /// permits.acquire();
+    /// when pool.run(() => {
+    ///     defer permits.release();
+    ///     use_resource();
+    /// }) in {
+    ///     .Ok(_) then {},
+    ///     .Error(_) then permits.release(),
+    /// };
+    /// ```
+    public new(workers: Int, capacity: Int = 1024, item_stack_size: Int = 0, worker_stack_size: Int = 0, name: String = "task-pool"): TaskPool;
     /// 提交工作项（纯入队）：Ok = 已接受排队，Err = 池已 close。闭包是
     /// sendable（工作项跨线程组旅行 = 跨界四条路之「闭包捕获」，既有
     /// sendable 门原样适用）。不发执行凭证、不等派发——工作项 = 数据，
@@ -142,15 +159,26 @@ given TaskPool {
     /// （send 发生在计算完成后，recv 到即完成信号——结果本来就要走通道，
     /// 零额外仪式）。阻塞契约与 Task.concurrent 同款：工作项做不可挂起的
     /// 阻塞（同步 IO / DNS / foreign 长调用）拖住该工位整组。
-    public run(self, f: sendable () -> Void): Result[Void];
+    public run(self, f: sendable () -> Void, name: String = ""): Result[Void];
+    /// 非阻塞提交工作项：队列有位且池未 close 时返回 true；队列满或池已
+    /// close 时返回 false。与 run 共用 close 线性化点：先在队列门内复制
+    /// 发送端，再于锁外调用 `try_send(..., timeout = 0ms)`；已复制发送端的
+    /// 提交仍可把接受的工作送出。已因满或关闭未接受时回滚 WorkTracker。
+    public try_run(self, f: sendable () -> Void, name: String = ""): Bool;
     /// 停止接收新工作项（幂等、线程安全）；已入队的照常排干执行。此后
-    /// run 返回 Err。close 与 run 竞态时，已进入 run 的工作项照常执行。
+    /// run 返回 Err、try_run 返回 false。close 与两类提交竞态时，先在门内
+    /// 复制发送端的提交照常执行；后到 None 的提交在此拒绝并回滚计数。
     public close(self): Void;
     /// 阻塞到池终止：全部工作项跑完 + 全部工位线程退出。幂等、跨线程安全。
     /// 终止以 close 为前提——未 close 调用即挂到别处 close 为止；在本池
     /// 工作项内调用 = 自等待死锁（契约：禁止）。批次级「等这批跑完」用
     /// LatchGate / 捕获通道（见 run 的契约），不走这里。
     public wait(self): Result[Void];
+    /// 至多等待 `timeout`，全部工位线程已终止时返回 true，否则 false。
+    /// true 会像 `Thread.try_wait` 一样就地收割全部工位，之后 `wait()` 可重播
+    /// 成功；零界轮询为「现在全结束了吗」。未 close 的池照常可能到限返回
+    /// false；多个工位共享同一整调用期限，不会给每条工位各放一次 timeout。
+    public try_wait(self, timeout: Duration = 0ms): Bool;
     /// 工位数（固定，建池时定死）。
     public workers(self): Int;
 };

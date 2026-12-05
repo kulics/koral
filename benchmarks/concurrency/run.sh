@@ -7,7 +7,7 @@
 # change shows up as a koral/go ratio move, not as an absolute time.
 set -u
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$ROOT/.." && pwd)"
+REPO="$(cd "$ROOT/../.." && pwd)"
 BUILD="$ROOT/build"
 mkdir -p "$BUILD"
 

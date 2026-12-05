@@ -55,11 +55,11 @@
 3. **裸 swap 直切 idiom 退役**：`__koral_vt_ctx_create + __koral_vt_swap_to` 同步跑子体是 P0 机制钉的写法；在组循环记账下会把外层体误判 parked、裸体收尾落错收尾器——用例统一「spawn + 轮询 finished」。
 
 **S4-池模块收编 std/async（2026-12-04 后补）——已实施**
-- `std/async/pool.koral`（纯 std 组装、零运行时改动，「池化 Parallel 降级为库模式」的兑现）：`TaskPool.new(workers, capacity = 1024, item_stack_size = 0, worker_stack_size = 0)` / `run(sendable () -> Void): Result[Void]` / `close` / `wait` / `workers`，`Drop = close + 工位句柄放手（后台排干）`。队列 = 有界 `make_channel[WorkItem]`（满则 run 挂起 = 背压）；工位 = N 条 `Task.parallel` 根体（命名 `pool-worker-i`）拉取循环，每项在本组派 `Task.concurrent` 体执行，派生句柄即弃（detach）。
+- `std/async/pool.koral`（纯 std 组装、零运行时改动，「池化 Parallel 降级为库模式」的兑现）：`TaskPool.new(workers, capacity = 1024, item_stack_size = 0, worker_stack_size = 0, name = "task-pool")` / `run(sendable () -> Void, name = ""): Result[Void]` / `try_run(...): Bool` / `close` / `wait` / `try_wait` / `workers`，`Drop = close + 工位句柄放手（后台排干）`。队列 = 有界 `make_channel[WorkItem]`（满则 run 挂起、try_run 返回 false = 队列背压）；`capacity` 是待取队列深度，不是已派发/运行/挂起的在途上限。工位 = N 条 `Task.parallel` 根体（用池名区分）拉取循环，每项在本组派以 `pool/item` 组合命名的 `Task.concurrent` 体执行，派生句柄即弃（detach）。
 - **回执形态决议（2026-12-04，实现后评估翻案）**：初版 `run` 返回工作项执行体句柄（`Result[Thread]`），靠回执会合——工作项带 1 容量回复通道，工位 spawn 后回执。评估后**否决、改纯入队**（Ok/Err = 接受与否）：① 句柄绑在 spawn 上，「提交即返回凭证」的行业形态（Java Future / tokio JoinHandle）结构性做不到，会合等待让 run 阻塞到派发、积压时随 FIFO 排队；② 每项多一个 1 容量通道 + 一对 park/unpark；③ `Thread` 名承载不了「执行体句柄」语义（业界同位 API 一律叫工作项完成凭证，线程是池的内部事务）；④ 等完成被现成件覆盖且更便宜——批次 = `LatchGate`，单件/结果 = 闭包自捕获通道（结果本来就要走通道，send 即完成信号，句柄的 join 冗余）。改后阻塞契约只剩「满则背压」，与「工作项 = 数据」同拍。v2 若「可 join 凭证」成刚需：运行时 pending handle（先建句柄后绑体，小改 spawn 管道）再回来。
-- 实现要点两件：① **close = Option 置空放掉 SendChannel**——通道半侧 Drop 即关闭（`sender_closed`），排干后的工位 recv 报 Err 退出；close 与 run 竞态时 run 侧持有的通道副本让已进入的工作项照常执行；② **派发循环每项 `yield_thread()` 一次**——协作式调度下不让路的派发循环会饿死同组子体（持续负载下子体永不得跑，这个坑在测试里能挂死）。
+- 实现要点三件：① **close 与提交在 queue gate 上线性化**——run/try_run 锁内复制发送端、锁外发送，close 锁内把 Option 置空；已经复制的发送端让已接受提交照常排干，未复制者闭池回退。② **WorkTracker** = enter 在发送前，失败 false/Error 后 leave 回滚；③ **派发循环每项 `yield_thread()` 一次**——协作式调度下不让路的派发循环会饿死同组子体（持续负载下子体永不得跑，这个坑在测试里能挂死）。需要限制在途数时，调用 `run` 前先 `Semaphore.acquire`，工作体末尾 `defer release`，提交失败补偿释放，不要把 queue capacity 当作在途上限。
 - wait 的排干依据 = `WorkTracker`（enter 在 run 提交时、leave 在工作项体收尾、工位排空后 `wait_drained` 再退出）；`item_stack_size`/`worker_stack_size` 旋钮 0 = 统一默认（注意 **0 不是 64KB**——`set_stack_size(0)` 会钳到下限，必须不调用它走默认，故 spawn_item/spawn_station 分支处理）。
-- 钉：`tests/compiler-cases/task_pool_test.koral`（双编译器过）——基本面 20 项（LatchGate 批次）、单件完成信号（捕获通道）、1 工位组内交错（挂起项不堵兄弟，交错破坏则 recv 挂死）、fan-out 不死锁、close 拒新排旧 + wait 到全跑完、Drop 后台排干、小栈旋钮。语言面小坑一枚：**带缺省的参数必须按标签传**（`TaskPool.new(1, capacity = 8, item_stack_size = ...)`）。
+- 钉：`tests/compiler-cases/task_pool_test.koral`（双编译器过）——基本面 20 项（LatchGate 批次）、单件完成信号（捕获通道）、1 工位组内交错（挂起项不堵兄弟，交错破坏则 recv 挂死）、fan-out 不死锁、close 拒新排旧 + wait 到全跑完、并发 close/run hammer、满队列 try_run 后恢复、try_wait 到限/收割、命名参数、Drop 后台排干、小栈旋钮。语言面小坑一枚：**带缺省的参数必须按标签传**（`TaskPool.new(1, capacity = 8, item_stack_size = ...)`）。
 
 ## 历史记录（P0–P3，2026-12-02 落地；下文「池」「迁移」「pin」等字样属当时形态，退役面见上文清单）
 
@@ -93,7 +93,9 @@
 
 ### 后端替换的实证配方（`.verify-work/tebprobe.c` 探针可复跑）
 
-假栈（VirtualAlloc 自管）被内核当线程栈做「按页增长 + 底部优雅 STACK_OVERFLOW」的配方三件：① **布局** `[按需增长的保留区][3 页 PAGE_GUARD|RW 守卫窗][1 页已提交 RW 顶页]`（守卫窗是增长触发器；TEB StackBase=顶、StackLimit=RW 下限**必须真实**、DeallocationStack=映射基址）；② **TEB 三字段随切换存取**（Go 同款，StackLimit 是活值）；③ **溢出报告落点 = 入口 trampoline 的 SEH 帧**（栈顶全提交，解卷后跑 handler；过滤器只报 STACK_OVERFLOW）。实测切换 14ns 级。
+独立/自定义假栈（VirtualAlloc 自管）被内核当线程栈做「按页增长 + 底部优雅 STACK_OVERFLOW」的配方三件：① **布局** `[按需增长的保留区][3 页 PAGE_GUARD|RW 守卫窗][1 页已提交 RW 顶页]`（守卫窗是增长触发器；TEB StackBase=顶、StackLimit=RW 下限**必须真实**、DeallocationStack=映射基址）；② **TEB 三字段随切换存取**（Go 同款，StackLimit 是活值）；③ **溢出报告落点 = 入口 trampoline 的 SEH 帧**（栈顶全提交，解卷后跑 handler）。
+
+组内默认大小另走 slab：每块一次预留四个 `[guard][usable]` 固定槽，Windows 槽首租提交整个 `usable + guard` 并将 `PAGE_NOACCESS` 放在槽底，TEB 的 `StackBase/StackLimit/DeallocationStack` 分别指槽顶、槽底可用界、槽基；触到底部时报同一个栈溢出。POSIX 对应为一块 `mmap`，每槽首租才 `mprotect(PROT_NONE)` guard。空闲链归还/再取零 VM 系统调用，也没有 decommit/dontneed 回退；组注销一次释放整块 slab。自定义尺寸保留独立映射，避免稀有尺寸永久占住专桶。实测切换约 14ns 级，栈映射不再进槽复用热路径。
 
 ## P1b（2026-12-02，已落地）
 

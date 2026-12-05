@@ -5109,14 +5109,35 @@ static void __koral_report_stack_overflow(void) {
 
 static LPTOP_LEVEL_EXCEPTION_FILTER g_old_exception_filter = NULL;
 
+static int __koral_exception_is_stack_overflow(uint32_t code,
+                                               EXCEPTION_POINTERS* info) {
+    if (code == EXCEPTION_STACK_OVERFLOW) {
+        return 1;
+    }
+    if (code != EXCEPTION_ACCESS_VIOLATION || info == NULL ||
+        info->ExceptionRecord == NULL ||
+        info->ExceptionRecord->NumberParameters < 2 ||
+        g_vt_current == NULL || g_vt_current->stack_slot == NULL ||
+        g_vt_current->map_base == NULL ||
+        g_vt_current->stack_low == NULL) {
+        return 0;
+    }
+    uintptr_t fault =
+        (uintptr_t)info->ExceptionRecord->ExceptionInformation[1];
+    return fault >= (uintptr_t)g_vt_current->map_base &&
+           fault < (uintptr_t)g_vt_current->stack_low;
+}
+
 static LONG WINAPI __koral_stack_overflow_filter(EXCEPTION_POINTERS* info) {
-    if (info != NULL && info->ExceptionRecord != NULL &&
-        info->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
+    uint32_t code = (info != NULL && info->ExceptionRecord != NULL)
+                        ? (uint32_t)info->ExceptionRecord->ExceptionCode
+                        : 0;
+    if (__koral_exception_is_stack_overflow(code, info)) {
         __koral_report_stack_overflow();
-        // Windows committed one guard page to run this filter; hand it back
-        // before anything else touches the stack, then die the way a panic
-        // dies -- quietly: WER/JIT-debugger dialogs must not fire here.
-        _resetstkoflw();
+        if (code == EXCEPTION_STACK_OVERFLOW) {
+            // Growable stacks reserve a guard page for unwinding.
+            (void)_resetstkoflw();
+        }
         __koral_abort_quiet();
     }
     if (g_old_exception_filter != NULL) {
@@ -5670,8 +5691,7 @@ static __koral_VtCtx* __koral_vt_worker_ctx(void) {
 // keeps searching: real faults must keep their old fate (sanitizers, crash
 // reporters, WER).
 static int __koral_vt_seh_filter(uint32_t code, EXCEPTION_POINTERS* info) {
-    (void)info;
-    if (code == EXCEPTION_STACK_OVERFLOW) {
+    if (__koral_exception_is_stack_overflow(code, info)) {
         __koral_report_stack_overflow();
         return EXCEPTION_EXECUTE_HANDLER;
     }
@@ -5706,12 +5726,17 @@ static void __koral_vt_trampoline(void) {
     __koral_abort_quiet();
 }
 
-// Stack cache (issue 10) lives with the group machinery further down.
-static int __koral_stack_cache_put(__koral_VtCtx* ctx);
-static uint8_t* __koral_stack_cache_take(uint64_t total);
+typedef struct __koral_Group __koral_Group;
+static _Thread_local __koral_Group* g_group = NULL;
 
-int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
-                              void (*fn)(void*), void* arg) {
+static int __koral_stack_slot_take(__koral_Group* g, uint64_t total,
+                                   void** out_slot, uint8_t** out_base);
+static void __koral_stack_slot_put(void* slot);
+
+static int32_t __koral_vt_ctx_create_impl(__koral_VtCtx* ctx,
+                                          uint64_t stack_size,
+                                          void (*fn)(void*), void* arg,
+                                          __koral_Group* stack_group) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->fn = fn;
     ctx->arg = arg;
@@ -5735,32 +5760,38 @@ int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
     uint64_t page = (si.dwPageSize > 0) ? si.dwPageSize : 4096;
     uint64_t usable = (resolved + page - 1) & ~(page - 1);
     uint64_t total = usable + page;
-    uint8_t* base = __koral_stack_cache_take(total);  // issue 10
-    if (base == NULL) {
+    uint8_t* base = NULL;
+    int from_slab = 0;
+    if (stack_group != NULL && resolved == KORAL_DEFAULT_STACK_SIZE) {
+        if (__koral_stack_slot_take(stack_group, total, &ctx->stack_slot,
+                                    &base) == 0) {
+            return 1;
+        }
+        from_slab = 1;
+    } else {
         base = (uint8_t*)VirtualAlloc(NULL, (SIZE_T)total, MEM_RESERVE,
                                       PAGE_READWRITE);
         if (base == NULL) {
             return 1;
         }
-    }
-    // Fresh or cached reservation alike: the commit + guard recipe runs on
-    // it (a cached one was fully decommitted at cache-in).
-    if (VirtualAlloc(base + total - 4 * page, (SIZE_T)(4 * page), MEM_COMMIT,
-                     PAGE_READWRITE) == NULL) {
-        VirtualFree(base, 0, MEM_RELEASE);
-        return 1;
-    }
-    DWORD old_prot = 0;
-    if (!VirtualProtect(base + total - 4 * page, (SIZE_T)(3 * page),
-                        PAGE_READWRITE | PAGE_GUARD, &old_prot)) {
-        VirtualFree(base, 0, MEM_RELEASE);
-        return 1;
+        // Standalone mappings retain the kernel-growable Windows stack recipe.
+        if (VirtualAlloc(base + total - 4 * page, (SIZE_T)(4 * page),
+                         MEM_COMMIT, PAGE_READWRITE) == NULL) {
+            VirtualFree(base, 0, MEM_RELEASE);
+            return 1;
+        }
+        DWORD old_prot = 0;
+        if (!VirtualProtect(base + total - 4 * page, (SIZE_T)(3 * page),
+                            PAGE_READWRITE | PAGE_GUARD, &old_prot)) {
+            VirtualFree(base, 0, MEM_RELEASE);
+            return 1;
+        }
     }
     ctx->map_base = base;
     ctx->map_size = total;
     ctx->stack_low = base + page;           // matches the POSIX map layout
     ctx->stack_high = base + total;         // TEB StackBase
-    ctx->teb_limit = base + total - page;   // TEB StackLimit (live from here)
+    ctx->teb_limit = from_slab ? ctx->stack_low : base + total - page;
     // Initial register frame at the top of the stack, laid out exactly as
     // __koral_ctx_swap's saved frame: the ret slot lands on the trampoline,
     // and the 8 bytes above it read as the trampoline's return address 0 --
@@ -5776,15 +5807,20 @@ int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
     uint64_t page = (page_l > 0) ? (uint64_t)page_l : 4096;
     uint64_t usable = (resolved + page - 1) & ~(page - 1);
     uint64_t total = usable + page;  // one guard page at the low end
-    void* base = __koral_stack_cache_take(total);  // issue 10
-    if (base == NULL) {
+    void* base = NULL;
+    if (stack_group != NULL && resolved == KORAL_DEFAULT_STACK_SIZE) {
+        uint8_t* slot_base = NULL;
+        if (__koral_stack_slot_take(stack_group, total, &ctx->stack_slot,
+                                    &slot_base) == 0) {
+            return 1;
+        }
+        base = slot_base;
+    } else {
         base = mmap(NULL, (size_t)total, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (base == MAP_FAILED) {
             return 1;
         }
-        // Guard page at the low end (a cached mapping already has it: only
-        // the stack pages were returned via MADV_DONTNEED).
         if (mprotect(base, (size_t)page, PROT_NONE) != 0) {
             munmap(base, (size_t)total);
             return 1;
@@ -5821,6 +5857,18 @@ int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
     ctx->sanitizer_fiber = __tsan_create_fiber(0);
 #endif
     return 0;
+}
+
+int32_t __koral_vt_ctx_create(__koral_VtCtx* ctx, uint64_t stack_size,
+                              void (*fn)(void*), void* arg) {
+    return __koral_vt_ctx_create_impl(ctx, stack_size, fn, arg, g_group);
+}
+
+static int32_t __koral_vt_ctx_create_standalone(__koral_VtCtx* ctx,
+                                                uint64_t stack_size,
+                                                void (*fn)(void*),
+                                                void* arg) {
+    return __koral_vt_ctx_create_impl(ctx, stack_size, fn, arg, NULL);
 }
 
 void __koral_vt_swap_to(__koral_VtCtx* to) {
@@ -5869,8 +5917,9 @@ void __koral_vt_ctx_destroy(__koral_VtCtx* ctx) {
         ctx->sanitizer_fiber = NULL;
     }
 #endif
-    if (!__koral_stack_cache_put(ctx)) {
-        // Not cached (no home group / cache full): give the mapping back.
+    if (ctx->stack_slot != NULL) {
+        __koral_stack_slot_put(ctx->stack_slot);
+    } else {
 #if defined(_WIN32) || defined(_WIN64)
         if (ctx->map_base != NULL) {
             VirtualFree(ctx->map_base, 0, MEM_RELEASE);
@@ -5891,7 +5940,6 @@ void __koral_vt_ctx_destroy(__koral_VtCtx* ctx) {
 // group queue + kick, the timer heap, and a bound carrier's park wait. The
 // Windows face is SRWLOCK + CONDITION_VARIABLE so the two process-global
 // pairs can be statically initialized (a CRITICAL_SECTION cannot).
-typedef struct __koral_Group __koral_Group;
 typedef struct {
 #if defined(_WIN32) || defined(_WIN64)
     SRWLOCK srw;
@@ -5916,14 +5964,36 @@ static void __koral_wp_signal(KoralWaitPair* p);
 // Group run-queue lock + kick (one pair per group).
 static void __koral_group_lock(__koral_Group* g);
 static void __koral_group_unlock(__koral_Group* g);
-// Stack cache (issue 10): put returns 1 when the mapping was cached (the
-// caller must not release it); take hands back a mapping of exactly the
-// requested total size, or NULL.
-static int __koral_stack_cache_put(__koral_VtCtx* ctx);
-static uint8_t* __koral_stack_cache_take(uint64_t total);
-static void __koral_stack_cache_flush(__koral_Group* g);
-
 enum { KORAL_VT_WORKER = 0, KORAL_VT_POOLED = 1, KORAL_VT_BOUND = 2 };
+
+#define KORAL_STACK_SLAB_SLOTS 4
+
+typedef struct KoralStackBucket KoralStackBucket;
+typedef struct KoralStackSlab KoralStackSlab;
+
+typedef struct KoralStackSlot {
+    struct KoralStackSlot* free_next;
+    KoralStackBucket* bucket;
+    KoralStackSlab* slab;
+    uint8_t* base;
+    uint64_t size;
+    uint32_t initialized;
+} KoralStackSlot;
+
+typedef struct KoralStackSlab {
+    KoralStackSlab* next;
+    void* base;
+    uint64_t map_size;
+    KoralStackSlot* slots;
+} KoralStackSlab;
+
+typedef struct KoralStackBucket {
+    KoralStackBucket* next;
+    __koral_Group* group;
+    uint64_t slot_size;
+    KoralStackSlot* free_head;
+    KoralStackSlab* slabs;
+} KoralStackBucket;
 
 typedef struct __koral_Group {
     __koral_VtCtx* rq_head;
@@ -5938,14 +6008,9 @@ typedef struct __koral_Group {
     __koral_VtCtx* ioq_tail;
     uint32_t ioq_count;
     uint32_t io_run_streak;  // consecutive priority dispatches (the budget)
-    // ---- stack cache (issue 10, 2026-12-05) ------------------------------
-    // Freed policy stacks come back here (bucket = exact mapping size) with
-    // their old pages already returned (MADV_DONTNEED / MEM_DECOMMIT), so
-    // create/destroy churn -- TaskPool work items especially -- stops paying
-    // a fresh reservation per body. Flushed at group teardown.
-    void* stack_cache_base[4];
-    uint64_t stack_cache_size[4];
-    int stack_cache_n;
+    // Default-size concurrent stacks: slabs are reserved per group and their
+    // individual slots are committed/protected only at first use.
+    KoralStackBucket* stack_buckets;
     int32_t live;        // bodies: running + parked
     KoralWaitPair sync;  // THIS group's queue lock + kick condition (issue 5)
     // ---- observability (2026-12-05, issue 15): dump + stall watchdog ----
@@ -5957,7 +6022,7 @@ typedef struct __koral_Group {
     struct __koral_Group* reg_next;
 } __koral_Group;
 
-static _Thread_local __koral_Group* g_group = NULL;  // this thread's group
+// g_group is defined with the context allocator above.
 
 // Scheduler internals used by run_main and the spawn layer (defined below).
 static void __koral_rq_push_locked(__koral_Group* g, __koral_VtCtx* vt);
@@ -6087,8 +6152,8 @@ int32_t __koral_run_main(int32_t argc, uint8_t** argv, int (*body)(void)) {
     args->closure = closure;
     args->handle = NULL;  // no join surface: run_main frees the ctx itself
     args->id = __koral_next_entity_id();
-    if (__koral_vt_ctx_create(ctx, KORAL_DEFAULT_STACK_SIZE,
-                              __koral_vt_closure_entry, args) != 0) {
+    if (__koral_vt_ctx_create_standalone(ctx, KORAL_DEFAULT_STACK_SIZE,
+                                         __koral_vt_closure_entry, args) != 0) {
         free(args);
         free(ctx);
         return (int32_t)body();
@@ -6296,69 +6361,166 @@ static KoralWaitPair g_reg_sync = KORAL_WP_STATIC_INIT;
 static void __koral_group_lock(__koral_Group* g) { __koral_wp_lock(&g->sync); }
 static void __koral_group_unlock(__koral_Group* g) { __koral_wp_unlock(&g->sync); }
 
-// --- stack cache (issue 10) ---------------------------------------------------
-// One cache per group, bucketed by exact mapping size. The old pages are
-// returned BEFORE the mapping parks in the cache (madvise DONTNEED on POSIX,
-// MEM_DECOMMIT on Windows), so an idle cached stack costs VA only.
+// --- per-group stack slabs ----------------------------------------------------
+// Default concurrent stacks stay in fixed slots owned by their home group.
+// A slab reserves K slots at once; each slot is committed/protected only when
+// first leased. Returning or re-leasing a slot performs no VM operation.
 
-static int __koral_stack_cache_put(__koral_VtCtx* ctx) {
-    __koral_Group* g = (__koral_Group*)ctx->home;
-    if (g == NULL || ctx->map_base == NULL) {
+static int __koral_stack_slot_initialize(KoralStackSlot* slot) {
+    long page_l = 0;
+#if defined(_WIN32) || defined(_WIN64)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    page_l = (long)((si.dwPageSize > 0) ? si.dwPageSize : 4096);
+#else
+    page_l = sysconf(_SC_PAGESIZE);
+#endif
+    uint64_t page = (page_l > 0) ? (uint64_t)page_l : 4096;
+#if defined(_WIN32) || defined(_WIN64)
+    if (VirtualAlloc(slot->base, (SIZE_T)slot->size, MEM_COMMIT,
+                     PAGE_READWRITE) == NULL) {
         return 0;
     }
-    __koral_group_lock(g);
-    if (g->stack_cache_n >= (int)(sizeof(g->stack_cache_base) /
-                                  sizeof(g->stack_cache_base[0]))) {
-        __koral_group_unlock(g);
-        return 0;  // caller releases the mapping
+    DWORD old_prot = 0;
+    if (!VirtualProtect(slot->base, (SIZE_T)page, PAGE_NOACCESS, &old_prot)) {
+        return 0;
     }
-    g->stack_cache_base[g->stack_cache_n] = ctx->map_base;
-    g->stack_cache_size[g->stack_cache_n] = ctx->map_size;
-    g->stack_cache_n++;
-    __koral_group_unlock(g);
-#if defined(_WIN32) || defined(_WIN64)
-    // Decommit every page (the reservation survives): the create path's
-    // commit+guard recipe runs again on reuse.
-    (void)VirtualFree(ctx->map_base, (SIZE_T)ctx->map_size, MEM_DECOMMIT);
 #else
-    (void)madvise(ctx->map_base, (size_t)ctx->map_size, MADV_DONTNEED);
+    if (mprotect(slot->base, (size_t)page, PROT_NONE) != 0) {
+        return 0;
+    }
 #endif
-    ctx->map_base = NULL;
-    ctx->map_size = 0;
+    slot->initialized = 1;
     return 1;
 }
 
-static uint8_t* __koral_stack_cache_take(uint64_t total) {
-    __koral_Group* g = g_group;
-    if (g == NULL) {
-        return NULL;
-    }
-    __koral_group_lock(g);
-    for (int i = 0; i < g->stack_cache_n; i++) {
-        if (g->stack_cache_size[i] == total) {
-            uint8_t* base = (uint8_t*)g->stack_cache_base[i];
-            g->stack_cache_n--;
-            g->stack_cache_base[i] = g->stack_cache_base[g->stack_cache_n];
-            g->stack_cache_size[i] = g->stack_cache_size[g->stack_cache_n];
-            __koral_group_unlock(g);
-            return base;
+static KoralStackBucket* __koral_stack_bucket_get_locked(__koral_Group* g,
+                                                         uint64_t total) {
+    for (KoralStackBucket* b = g->stack_buckets; b != NULL; b = b->next) {
+        if (b->slot_size == total) {
+            return b;
         }
     }
-    __koral_group_unlock(g);
-    return NULL;
+    KoralStackBucket* b = (KoralStackBucket*)calloc(1, sizeof(*b));
+    if (b == NULL) {
+        return NULL;
+    }
+    b->group = g;
+    b->slot_size = total;
+    b->next = g->stack_buckets;
+    g->stack_buckets = b;
+    return b;
 }
 
-static void __koral_stack_cache_flush(__koral_Group* g) {
-    __koral_group_lock(g);
-    int n = g->stack_cache_n;
-    g->stack_cache_n = 0;
-    __koral_group_unlock(g);
-    for (int i = 0; i < n; i++) {
+static int __koral_stack_slab_add_locked(KoralStackBucket* bucket) {
+    if (bucket->slot_size > UINT64_MAX / KORAL_STACK_SLAB_SLOTS) {
+        return 0;
+    }
+    uint64_t map_size = bucket->slot_size * KORAL_STACK_SLAB_SLOTS;
+    if (map_size > (uint64_t)SIZE_MAX) {
+        return 0;
+    }
+    KoralStackSlab* slab = (KoralStackSlab*)calloc(1, sizeof(*slab));
+    KoralStackSlot* slots = (KoralStackSlot*)calloc(
+        KORAL_STACK_SLAB_SLOTS, sizeof(*slots));
+    if (slab == NULL || slots == NULL) {
+        free(slab);
+        free(slots);
+        return 0;
+    }
 #if defined(_WIN32) || defined(_WIN64)
-        (void)VirtualFree(g->stack_cache_base[i], 0, MEM_RELEASE);
+    void* base = VirtualAlloc(NULL, (SIZE_T)map_size, MEM_RESERVE,
+                              PAGE_READWRITE);
+    if (base == NULL) {
+        free(slab);
+        free(slots);
+        return 0;
+    }
 #else
-        (void)munmap(g->stack_cache_base[i], (size_t)g->stack_cache_size[i]);
+    void* base = mmap(NULL, (size_t)map_size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        free(slab);
+        free(slots);
+        return 0;
+    }
 #endif
+    slab->base = base;
+    slab->map_size = map_size;
+    slab->slots = slots;
+    slab->next = bucket->slabs;
+    bucket->slabs = slab;
+    for (int i = KORAL_STACK_SLAB_SLOTS - 1; i >= 0; i--) {
+        KoralStackSlot* slot = &slots[i];
+        slot->bucket = bucket;
+        slot->slab = slab;
+        slot->base = (uint8_t*)base +
+                     (uint64_t)i * bucket->slot_size;
+        slot->size = bucket->slot_size;
+        slot->free_next = bucket->free_head;
+        bucket->free_head = slot;
+    }
+    return 1;
+}
+
+static int __koral_stack_slot_take(__koral_Group* g, uint64_t total,
+                                   void** out_slot, uint8_t** out_base) {
+    __koral_group_lock(g);
+    KoralStackBucket* bucket = __koral_stack_bucket_get_locked(g, total);
+    if (bucket == NULL) {
+        __koral_group_unlock(g);
+        return 0;
+    }
+    if (bucket->free_head == NULL &&
+        !__koral_stack_slab_add_locked(bucket)) {
+        __koral_group_unlock(g);
+        return 0;
+    }
+    KoralStackSlot* slot = bucket->free_head;
+    bucket->free_head = slot->free_next;
+    if (!slot->initialized && !__koral_stack_slot_initialize(slot)) {
+        slot->free_next = bucket->free_head;
+        bucket->free_head = slot;
+        __koral_group_unlock(g);
+        return 0;
+    }
+    slot->free_next = NULL;
+    *out_slot = slot;
+    *out_base = slot->base;
+    __koral_group_unlock(g);
+    return 1;
+}
+
+static void __koral_stack_slot_put(void* raw) {
+    KoralStackSlot* slot = (KoralStackSlot*)raw;
+    KoralStackBucket* bucket = slot->bucket;
+    __koral_group_lock(bucket->group);
+    slot->free_next = bucket->free_head;
+    bucket->free_head = slot;
+    __koral_group_unlock(bucket->group);
+}
+
+static void __koral_stack_slabs_flush(__koral_Group* g) {
+    __koral_group_lock(g);
+    KoralStackBucket* bucket = g->stack_buckets;
+    g->stack_buckets = NULL;
+    __koral_group_unlock(g);
+    while (bucket != NULL) {
+        KoralStackBucket* next_bucket = bucket->next;
+        KoralStackSlab* slab = bucket->slabs;
+        while (slab != NULL) {
+            KoralStackSlab* next_slab = slab->next;
+#if defined(_WIN32) || defined(_WIN64)
+            (void)VirtualFree(slab->base, 0, MEM_RELEASE);
+#else
+            (void)munmap(slab->base, (size_t)slab->map_size);
+#endif
+            free(slab->slots);
+            free(slab);
+            slab = next_slab;
+        }
+        free(bucket);
+        bucket = next_bucket;
     }
 }
 
@@ -6371,8 +6533,8 @@ static void __koral_stack_cache_flush(__koral_Group* g) {
 
 // --- scheduler state ----------------------------------------------------------
 
-static uint32_t g_timer_thread_started;  // lazily: the timer is the only
-                                         // runtime service thread left
+static uint32_t g_timer_thread_started;  // lazily: timer is the only runtime
+                                         // service thread left
 
 // --- waiter + timer heap ------------------------------------------------------
 
@@ -6398,7 +6560,6 @@ typedef struct {
 static KoralTimerEntry* g_timer_heap;
 static uint32_t g_timer_count;
 static uint32_t g_timer_cap;
-static uint32_t g_timer_thread_started;
 
 static __koral_Waiter* __koral_waiter_new(__koral_VtCtx* vt, int timed) {
     (void)timed;  // refs are path-accounted now (owner + queue + heap)
@@ -6827,28 +6988,28 @@ static void __koral_group_loop(__koral_Group* g, __koral_VtCtx* entry,
         // queued nor running anywhere.
         uint32_t did_finish = __atomic_load_n(&vt->finished, __ATOMIC_ACQUIRE);
         __koral_vt_finalize_out(vt);  // enqueue-if-notified / mark parked
+        __koral_group_lock(g);
         g->current = NULL;
         if (did_finish) {
-            __koral_group_lock(g);
             g->live--;
             __koral_group_body_remove(g, vt);
-            __koral_group_unlock(g);
-            if (vt->completion != NULL) {
-                // Runtime-owned context: wake joiners and free the stack
-                // (safe -- the switch-out completed above).
-                __koral_thread_publish_finished(
-                    (KoralThreadHandle*)vt->completion);
-            }
+        }
+        __koral_group_unlock(g);
+        if (did_finish && vt->completion != NULL) {
+            // Runtime-owned context: wake joiners and free the stack
+            // (safe -- the switch-out completed above).
+            __koral_thread_publish_finished(
+                (KoralThreadHandle*)vt->completion);
         }
     }
 }
 
 static void __koral_sched_ensure(void) {
-    if (g_timer_thread_started != 0) {
+    if (__atomic_load_n(&g_timer_thread_started, __ATOMIC_ACQUIRE) != 0) {
         return;
     }
     __koral_wp_lock(&g_timer_sync);
-    if (g_timer_thread_started == 0) {
+    if (__atomic_load_n(&g_timer_thread_started, __ATOMIC_RELAXED) == 0) {
         // The timer thread is the only runtime service thread left (the
         // worker pool retired with migration). Started lazily: a program that
         // only sleeps still needs it (bug class 7).
@@ -6859,7 +7020,7 @@ static void __koral_sched_ensure(void) {
         uint8_t* handle = NULL;
         uint64_t tid = 0;
         if (__koral_spawn_parallel(&handle, &tid, c, 0) == 0) {
-            g_timer_thread_started = 1;
+            __atomic_store_n(&g_timer_thread_started, 1u, __ATOMIC_RELEASE);
             __koral_thread_detach(handle);
         }
     }
@@ -6912,7 +7073,7 @@ static void __koral_group_register(__koral_Group* g) {
 }
 
 static void __koral_group_unregister(__koral_Group* g) {
-    __koral_stack_cache_flush(g);  // the group is dying: cached stacks go too
+    __koral_stack_slabs_flush(g);
     __koral_wp_lock(&g_reg_sync);
     __koral_Group** slot = &g_group_registry;
     while (*slot != NULL) {
@@ -6926,20 +7087,25 @@ static void __koral_group_unregister(__koral_Group* g) {
 }
 
 static void __koral_group_body_add(__koral_Group* g, __koral_VtCtx* vt) {
+    vt->group_prev = NULL;
     vt->group_next = g->bodies_head;
+    if (g->bodies_head != NULL) {
+        g->bodies_head->group_prev = vt;
+    }
     g->bodies_head = vt;
 }
 
 static void __koral_group_body_remove(__koral_Group* g, __koral_VtCtx* vt) {
-    __koral_VtCtx** slot = &g->bodies_head;
-    while (*slot != NULL) {
-        if (*slot == vt) {
-            *slot = vt->group_next;
-            vt->group_next = NULL;
-            return;
-        }
-        slot = &(*slot)->group_next;
+    if (vt->group_prev != NULL) {
+        vt->group_prev->group_next = vt->group_next;
+    } else {
+        g->bodies_head = vt->group_next;
     }
+    if (vt->group_next != NULL) {
+        vt->group_next->group_prev = vt->group_prev;
+    }
+    vt->group_prev = NULL;
+    vt->group_next = NULL;
 }
 
 // Snapshot the whole registry under the lock; the caller frees.
@@ -6960,12 +7126,15 @@ static KoralGroupSnap* __koral_snapshot_groups_locked(int* out_count) {
     for (__koral_Group* g = g_group_registry; g != NULL; g = g->reg_next) {
         KoralGroupSnap* s = &snaps[i++];
         s->id = g->id;
+        __koral_group_lock(g);
         s->live = g->live;
         s->rq_count = g->rq_count + g->ioq_count;  // both queues are runnable
         s->last_dispatch_ms = g->last_dispatch_ms;
         int cap = (g->live > 0) ? g->live : 1;
+        __koral_group_unlock(g);
         s->bodies = (KoralBodySnap*)calloc((size_t)cap, sizeof(KoralBodySnap));
         if (s->bodies == NULL) continue;
+        __koral_group_lock(g);
         int bi = 0;
         for (__koral_VtCtx* vt = g->bodies_head; vt != NULL;
              vt = vt->group_next) {
@@ -6973,7 +7142,7 @@ static KoralGroupSnap* __koral_snapshot_groups_locked(int* out_count) {
             KoralBodySnap* b = &s->bodies[bi++];
             b->id = vt->id;
             b->kind = vt->kind;
-            b->park_state = vt->park_state;
+            b->park_state = __atomic_load_n(&vt->park_state, __ATOMIC_ACQUIRE);
             b->in_runqueue = vt->in_runqueue;
             b->is_current = (vt == g->current);
             for (int k = 0; k < 63; k++) {
@@ -6982,6 +7151,7 @@ static KoralGroupSnap* __koral_snapshot_groups_locked(int* out_count) {
             b->name[63] = '\0';
         }
         s->body_count = bi;
+        __koral_group_unlock(g);
     }
     *out_count = n;
     return snaps;
@@ -7101,12 +7271,14 @@ static void __koral_watchdog_main(void) {
             for (__koral_Group* g = g_group_registry; g != NULL;
                  g = g->reg_next) {
                 if (g->id == snaps[i].id) {
+                    __koral_group_lock(g);
                     if (g->stall_reported) {
                         snaps[i].rq_count = 0;  // already reported this episode
                     } else {
                         g->stall_reported = 1;
                         claimed = 1;
                     }
+                    __koral_group_unlock(g);
                     break;
                 }
             }
@@ -8095,8 +8267,15 @@ uint64_t __koral_thread_current_id(void) {
 
 void __koral_thread_set_name(uint8_t* name, uint64_t len) {
     __koral_VtCtx* self = __koral_vt_ensure_bound();
+    __koral_Group* group = (__koral_Group*)self->home;
+    if (group != NULL) {
+        __koral_group_lock(group);
+    }
     if (name == NULL) {
         self->name[0] = '\0';
+        if (group != NULL) {
+            __koral_group_unlock(group);
+        }
         return;
     }
     if (len > sizeof(self->name) - 1) {
@@ -8109,6 +8288,9 @@ void __koral_thread_set_name(uint8_t* name, uint64_t len) {
         self->name[i] = (b < 0x20 || b == 0x7F) ? '.' : (char)b;
     }
     self->name[len] = '\0';
+    if (group != NULL) {
+        __koral_group_unlock(group);
+    }
 }
 
 // (pin_current_thread / unpin_current_thread retired with migration,
@@ -8118,7 +8300,6 @@ void __koral_thread_set_name(uint8_t* name, uint64_t len) {
 
 static void __koral_vt_closure_entry(void* arg) {
     KoralThreadArgs* args = (KoralThreadArgs*)arg;
-    g_vt_current->id = args->id;  // Thread.id() == current_thread_id() here
     g_vt_current->completion = args->handle;  // the group loop publishes at finish
     __koral_closure_invoke(&args->closure);
     __koral_closure_release(args->closure);
@@ -8188,8 +8369,8 @@ int32_t __koral_spawn_parallel(uint8_t** out_handle, uint64_t* out_tid,
         free(h);
         return -1;
     }
-    if (__koral_vt_ctx_create(ctx, stack_size, __koral_vt_closure_entry, args)
-        != 0) {
+    if (__koral_vt_ctx_create_standalone(
+            ctx, stack_size, __koral_vt_closure_entry, args) != 0) {
         __koral_closure_release(args->closure);
         free(args);
         free(h);
@@ -8213,6 +8394,7 @@ int32_t __koral_spawn_parallel(uint8_t** out_handle, uint64_t* out_tid,
                                   STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (th == 0) {
         __koral_closure_release(args->closure);
+        __koral_vt_ctx_destroy(ctx);
         free(args);
         free(h);
         free(ctx);
@@ -8228,6 +8410,7 @@ int32_t __koral_spawn_parallel(uint8_t** out_handle, uint64_t* out_tid,
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) {
         __koral_closure_release(args->closure);
+        __koral_vt_ctx_destroy(ctx);
         free(args);
         free(h);
         free(ctx);
@@ -8236,6 +8419,7 @@ int32_t __koral_spawn_parallel(uint8_t** out_handle, uint64_t* out_tid,
     if (pthread_attr_setstacksize(&attr, (size_t)resolved) != 0) {
         pthread_attr_destroy(&attr);
         __koral_closure_release(args->closure);
+        __koral_vt_ctx_destroy(ctx);
         free(args);
         free(h);
         free(ctx);
@@ -8246,6 +8430,7 @@ int32_t __koral_spawn_parallel(uint8_t** out_handle, uint64_t* out_tid,
     pthread_attr_destroy(&attr);
     if (err != 0) {
         __koral_closure_release(args->closure);
+        __koral_vt_ctx_destroy(ctx);
         free(args);
         free(h);
         free(ctx);
@@ -8274,11 +8459,11 @@ int32_t __koral_spawn_concurrent(uint8_t** out_handle, uint64_t* out_tid,
     }
     __koral_lock_init(&h->wq_lock);
     h->kind = 1;
-    h->tid = __koral_next_entity_id();
+    h->tid = 0;
     h->refs = 2;
     args->closure = closure;
     args->handle = h;
-    args->id = h->tid;
+    args->id = 0;
     __koral_closure_retain(args->closure);
     __koral_stack_guard_install();
     __koral_VtCtx* ctx = (__koral_VtCtx*)malloc(sizeof(__koral_VtCtx));
@@ -8296,6 +8481,8 @@ int32_t __koral_spawn_concurrent(uint8_t** out_handle, uint64_t* out_tid,
         free(ctx);
         return -1;
     }
+    h->tid = ctx->id;
+    args->id = ctx->id;
     *out_handle = (uint8_t*)h;
     *out_tid = h->tid;
     return 0;

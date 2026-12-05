@@ -3,7 +3,8 @@
 // Task.concurrent 体——工作项旅行、执行体不迁移。run 纯入队（Ok/Err = 接受
 // 与否，不发执行凭证）；等完成走现成件：批次 = LatchGate，单件/结果 = 闭包
 // 自捕获通道（send 即完成信号）。钉：close 拒新排旧、wait 等终止、Drop 后台
-// 排干、fan-out 不死锁、组内交错（挂起项不堵兄弟）、栈旋钮可用。
+// 排干、fan-out 不死锁、组内交错（挂起项不堵兄弟）、栈旋钮可用，以及
+// close/run 竞态、try_run 满队列回退、try_wait 收割和诊断命名。
 
 using "std" { ... };
 using "std/sync" { ... };
@@ -68,7 +69,10 @@ let main(): Void = {
     let _ = solo.run(() => {
         let _ = quick_tx.send(true);
     });
-    assert(quick_rx.recv().unwrap(), "sibling runs while another item is parked in sleep");
+    assert(
+        quick_rx.recv().unwrap(),
+        "sibling runs while another item is parked in sleep",
+    );
     assert(slow_rx.recv().unwrap(), "parked item completes too");
     solo.close();
     let _ = solo.wait().unwrap();
@@ -76,15 +80,19 @@ let main(): Void = {
     // ── 工作项内提交工作项（fan-out 不死锁）──
     let nested = AtomicInt.new(0);
     let (outer_tx, outer_rx) = make_channel[Bool](1);
-    let _ = pool.run(() => {
-        let inner_gate = LatchGate.new(1);
-        let _ = pool.run(() => {
-            nested.fetch_add(1);
-            inner_gate.unlatch();
-        });
-        inner_gate.wait();
-        let _ = outer_tx.send(true);
-    });
+    let _ = pool.run(
+        () => {
+            let inner_gate = LatchGate.new(1);
+            let _ = pool.run(
+                () => {
+                    nested.fetch_add(1);
+                    inner_gate.unlatch();
+                },
+            );
+            inner_gate.wait();
+            let _ = outer_tx.send(true);
+        },
+    );
     assert(outer_rx.recv().unwrap(), "nested submission works");
     assert(nested.load() == 1, "inner item ran");
 
@@ -106,6 +114,194 @@ let main(): Void = {
     // 二次 close / 二次 wait 幂等。
     pool.close();
     let _ = pool.wait().unwrap();
+
+    // ── 名称参数：池名 + 工作项名经 worker-executed 体落地 ──
+    let named = TaskPool.new(1, capacity = 2, name = "named-pool");
+    let named_done = AtomicBool.new(false);
+    assert(
+        named.run(() => {
+            named_done.store(true);
+        }, name = "named-item").is_ok(),
+        "named work item is accepted",
+    );
+    wait_flag(named_done, "named work item runs");
+    named.close();
+    assert(named.try_wait(timeout = 2s), "named pool terminates");
+
+    // ── try_run：有界队列满返回 false，拒绝项不泄 tracker，恢复后可再收 ──
+    let full = TaskPool.new(1, capacity = 1, name = "try-run-pool");
+    let full_release = AtomicBool.new(false);
+    let full_started = AtomicBool.new(false);
+    let full_done = LatchGate.new(2);
+    let rejected_ran = AtomicInt.new(0);
+    assert(
+        full.run(
+            () => {
+                full_started.store(true);
+                let mutable spins = 0;
+                while not full_release.load() then {
+                    // Deliberately non-parking: hold this station so the
+                    // following item remains in the bounded queue.
+                    spins = spins + 1;
+                };
+                full_done.unlatch();
+            },
+            name = "holder",
+        ).is_ok(),
+        "holder is accepted",
+    );
+    wait_flag(full_started, "holder starts before queue saturation");
+    assert(
+        full.run(() => full_done.unlatch(), name = "queued").is_ok(),
+        "queue fills behind the holder",
+    );
+    assert(
+        not full.try_run(() => {
+            rejected_ran.fetch_add(1);
+        }, name = "rejected"),
+        "full bounded queue rejects try_run",
+    );
+    full_release.store(true);
+    full_done.wait();
+    assert(rejected_ran.load() == 0, "rejected try_run work never executes");
+    let recovered = LatchGate.new(1);
+    assert(
+        full.try_run(() => recovered.unlatch(), name = "recovered"),
+        "try_run recovers when queue space returns",
+    );
+    recovered.wait();
+    full.close();
+    let _ = full.wait().unwrap();
+
+    // ── try_wait：零界/短界仍在跑，整池期限内终止后 true 并可 wait 重播 ──
+    let bounded_wait = TaskPool.new(1, name = "try-wait-pool");
+    let _ = bounded_wait.run(() => {
+        sleep(160ms);
+    }, name = "slow-item");
+    bounded_wait.close();
+    assert(not bounded_wait.try_wait(), "zero-budget try_wait reports live pool");
+    assert(not bounded_wait.try_wait(timeout = 20ms), "short-budget try_wait times out");
+    assert(
+        bounded_wait.try_wait(timeout = 2s),
+        "all workers terminate within the shared budget",
+    );
+    assert(bounded_wait.try_wait(), "try_wait stays true after collection");
+    let _ = bounded_wait.wait().unwrap();
+
+    // ── close/run hammer：已复制发送端的提交排干，拒绝项不执行 ──
+    let hammer = TaskPool.new(1, capacity = 1, name = "close-race-pool");
+    let hammer_release = AtomicBool.new(false);
+    let hammer_started = AtomicBool.new(false);
+    let hammer_accepted = AtomicInt.new(0);
+    let hammer_completed = AtomicInt.new(0);
+    assert(
+        hammer.run(
+            () => {
+                hammer_started.store(true);
+                let mutable spins = 0;
+                while not hammer_release.load() then {
+                    spins = spins + 1;
+                };
+                hammer_completed.fetch_add(1);
+            },
+            name = "holder",
+        ).is_ok(),
+        "race holder is accepted",
+    );
+    hammer_accepted.fetch_add(1);
+    wait_flag(hammer_started, "race holder starts");
+    assert(
+        hammer.run(() => {
+            hammer_completed.fetch_add(1);
+        }, name = "queued").is_ok(),
+        "race queue filler is accepted",
+    );
+    hammer_accepted.fetch_add(1);
+
+    let race_threads = List[Thread].new();
+    let race_start = Semaphore.new(0);
+    let race_ready = AtomicInt.new(0);
+    let race_attempted = AtomicInt.new(0);
+    let race_count = 16;
+    let race_rounds = 3;
+    i = 0;
+    while i < race_count then {
+        race_threads.push(
+            run_parallel_task(
+                () => {
+                    race_ready.fetch_add(1);
+                    race_start.acquire();
+                    let mutable round = 0;
+                    while round < race_rounds then {
+                        race_attempted.fetch_add(1);
+                        when hammer.run(
+                            () => {
+                                hammer_completed.fetch_add(1);
+                            },
+                            name = "contender",
+                        ) in {
+                            .Ok(_) then {
+                                hammer_accepted.fetch_add(1);
+                            },
+                            .Error(_) then {},
+                        };
+                        hammer.close();
+                        round = round + 1;
+                    };
+                },
+            ),
+        );
+        i = i + 1;
+    };
+    let mutable race_polls = 0;
+    while race_ready.load() < race_count and race_polls < 500 then {
+        sleep(5ms);
+        race_polls = race_polls + 1;
+    };
+    assert(race_ready.load() == race_count, "all close/run contenders are ready");
+    i = 0;
+    while i < race_count then {
+        race_start.release();
+        i = i + 1;
+    };
+    race_polls = 0;
+    while race_attempted.load() < race_count and race_polls < 500 then {
+        sleep(5ms);
+        race_polls = race_polls + 1;
+    };
+    assert(race_attempted.load() >= race_count, "all contenders entered run");
+    sleep(30ms);
+    hammer.close();
+    let post_close_ran = AtomicInt.new(0);
+    assert(
+        hammer.run(() => {
+            post_close_ran.fetch_add(1);
+        }).is_error(),
+        "run after racing close errors",
+    );
+    assert(
+        not hammer.try_run(() => {
+            post_close_ran.fetch_add(1);
+        }),
+        "try_run after racing close is false",
+    );
+    hammer_release.store(true);
+    i = 0;
+    while i < race_threads.count() then {
+        let _ = race_threads.get(i).unwrap().wait();
+        i = i + 1;
+    };
+    assert(hammer.try_wait(timeout = 3s), "accepted race items all terminate");
+    assert(
+        race_attempted.load() == race_count * race_rounds,
+        "contenders repeatedly submit and close",
+    );
+    assert(
+        hammer_completed.load() == hammer_accepted.load(),
+        "every accepted race item completes exactly once",
+    );
+    assert(hammer_accepted.load() >= 2, "pre-close work remains accepted");
+    assert(post_close_ran.load() == 0, "post-close submissions never run");
 
     // ── Drop = 后台排干（不阻塞、不丢工作项）──
     let finished = AtomicBool.new(false);

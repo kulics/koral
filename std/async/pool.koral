@@ -1,5 +1,6 @@
 using "std" { ... };
 using "std/sync" { ... };
+using "std/time" { MonoTime };
 // ============================================================================
 // std.async - TaskPool (库层池)
 // ============================================================================
@@ -19,9 +20,7 @@ using "std/sync" { ... };
 // （sendable→普通逐宽安全），与 Task.spawn 的 wrapper 同型。工作项 = 数据：
 // 不发执行凭证，接受与否就是全部回执。
 /// Sendable contract: TRANSFER —— 工作项随队列单向旅行到某个工位。
-private type unsafe sendable mutable WorkItem(
-    func: () -> Void,
-);
+private type unsafe sendable mutable WorkItem(func: () -> Void, name: String);
 
 // ============================================================================
 // WorkTracker —— 在途工作项计数（wait 排干的依据）
@@ -75,6 +74,10 @@ given WorkTracker {
 /// 句柄各自幂等）。
 public type unsafe sendable mutable TaskPool(
     private mutable queue: Option[SendChannel[WorkItem]],
+    // 独立于 WorkTracker 的 count 锁：队列 sender 的 close/run 线性化点不与
+    // 工作完成/排干等待共用锁域，复制 sender 后两者都只锁各自的短区间。
+    private queue_gate: Mutex,
+    private pool_name: String,
     private tracker: WorkTracker,
     private handles: List[Thread],
     private worker_count: Int,
@@ -88,12 +91,30 @@ given TaskPool {
     /// 栈（并发密度的旋钮），0 = 统一默认 8MB——IO 型处理体可调 256KB–1MB
     /// 走更密的并发；`worker_stack_size` = 工位栈，0 = 统一默认。低于 64KB
     /// 下限钳到下限；workers / capacity 非正或栈长为负时 panic。小栈工作项
-    /// 写深了照常 `Panic: stack overflow (thread: NAME)` 诚实报死。
+    /// 写深了照常 `Panic: stack overflow (thread: NAME)` 诚实报死。`name`
+    /// 标识整池，工位与已命名/未命名工作项会组合出 watchdog/dump 可读名。
+    ///
+    /// `capacity` 只限定等待入队的有界队列深度，不是「最多多少项在途」：
+    /// 工位拉走后，已派发/运行/挂起的工作项不再占队列位。需要限制某项资源的
+    /// 在途工作数时，在 `run` 前独立申请 Semaphore 许可；提交失败须同步
+    /// 归还，工作项末尾正常归还：
+    /// ```koral
+    /// let permits = Semaphore.new(8);
+    /// permits.acquire();
+    /// when pool.run(() => {
+    ///     defer permits.release();
+    ///     use_resource();
+    /// }) in {
+    ///     .Ok(_) then {},
+    ///     .Error(_) then permits.release(),
+    /// };
+    /// ```
     public new(
         workers: Int,
         capacity: Int = 1024,
         item_stack_size: Int = 0,
         worker_stack_size: Int = 0,
+        name: String = "task-pool",
     ): TaskPool = {
         if workers <= 0 then {
             panic("TaskPool.new: workers must be positive");
@@ -108,19 +129,31 @@ given TaskPool {
         let (sender, receiver) = make_channel[WorkItem](capacity);
         let mu = Mutex.new();
         let tracker = WorkTracker(mu, mu.new_condvar(), 0);
+        let queue_gate = Mutex.new();
 
         let handles = List[Thread].new();
         let mutable i = 0;
         while i < workers then {
-            let name = "pool-worker-" + i.to_string();
-            let station: sendable () -> Void = () => {
-                station_loop(receiver, tracker, item_stack_size);
+            let worker_name = if name == "" then {
+                "pool-worker-" + i.to_string()
+            } else {
+                name + "-worker-" + i.to_string()
             };
-            handles.push(spawn_station(station, name, worker_stack_size));
+            let station: sendable () -> Void = () => {
+                station_loop(receiver, tracker, name, item_stack_size);
+            };
+            handles.push(spawn_station(station, worker_name, worker_stack_size));
             i = i + 1;
         };
 
-        return TaskPool(Option[SendChannel[WorkItem]].Some(sender), tracker, handles, workers);
+        return TaskPool(
+            Option[SendChannel[WorkItem]].Some(sender),
+            queue_gate,
+            name,
+            tracker,
+            handles,
+            workers,
+        );
     };
 
     /// 提交工作项（纯入队）：Ok = 已接受排队，Err = 池已 close。闭包是
@@ -133,10 +166,13 @@ given TaskPool {
     /// （send 发生在计算完成后，recv 到即完成信号——结果本来就要走通道，
     /// 零额外仪式）。阻塞契约与 Task.concurrent 同款：工作项做不可挂起的
     /// 阻塞（同步 IO / DNS / foreign 长调用）拖住该工位整组。
-    public run(self, f: sendable () -> Void): Result[Void] = {
-        let item = WorkItem(f);
+    public run(self, f: sendable () -> Void, name: String = ""): Result[Void] = {
+        let item = WorkItem(f, name);
         self.tracker.enter();
-        let queued = when self.queue in {
+        self.queue_gate.lock();
+        let sender = self.queue;
+        self.queue_gate.unlock();
+        let queued = when sender in {
             .Some(sender) then sender.send(item),
             .None() then Result[Void].Error("task pool closed"),
         };
@@ -150,10 +186,38 @@ given TaskPool {
         return Result[Void].Ok({});
     };
 
+    /// 非阻塞提交工作项：队列有位且池未 close 时返回 true；队列满或池已
+    /// close 时返回 false。与 run 共用 close 线性化点：先在队列门内复制
+    /// 发送端，再于锁外调用 `try_send(..., timeout = 0ms)`；已复制发送端的
+    /// 提交仍可把接受的工作送出。已因满或关闭未接受时回滚 WorkTracker。
+    public try_run(self, f: sendable () -> Void, name: String = ""): Bool = {
+        let item = WorkItem(f, name);
+        self.tracker.enter();
+        self.queue_gate.lock();
+        let sender = self.queue;
+        self.queue_gate.unlock();
+        let accepted = when sender in {
+            .Some(sender) then {
+                when sender.try_send(item, timeout = 0ms) in {
+                    .Ok(value) then value,
+                    .Error(_) then false,
+                }
+            },
+            .None() then false,
+        };
+        if not accepted then {
+            self.tracker.leave();
+        };
+        return accepted;
+    };
+
     /// 停止接收新工作项（幂等、线程安全）；已入队的照常排干执行。此后
-    /// run 返回 Err。close 与 run 竞态时，已进入 run 的工作项照常执行。
+    /// run 返回 Err、try_run 返回 false。close 与两类提交竞态时，先在门内
+    /// 复制发送端的提交照常执行；后到 None 的提交在此拒绝并回滚计数。
     public close(self): Void = {
+        self.queue_gate.lock();
         self.queue = Option[SendChannel[WorkItem]].None();
+        self.queue_gate.unlock();
     };
 
     /// 阻塞到池终止：全部工作项跑完 + 全部工位线程退出。幂等、跨线程安全。
@@ -174,6 +238,23 @@ given TaskPool {
             i = i + 1;
         };
         return outcome;
+    };
+
+    /// 至多等待 `timeout`，全部工位线程已终止时返回 true，否则 false。
+    /// true 会像 `Thread.try_wait` 一样就地收割全部工位，之后 `wait()` 可重播
+    /// 成功；零界轮询为「现在全结束了吗」。未 close 的池照常可能到限返回
+    /// false；多个工位共享同一整调用期限，不会给每条工位各放一次 timeout。
+    public try_wait(self, timeout: Duration = 0ms): Bool = {
+        let deadline = MonoTime.now().add(timeout);
+        let mutable i = 0;
+        while i < self.handles.count() then {
+            let remaining = MonoTime.now().duration_to(deadline);
+            if not self.handles.get(i).unwrap().try_wait(timeout = remaining) then {
+                return false;
+            };
+            i = i + 1;
+        };
+        return true;
     };
 
     /// 工位数（固定，建池时定死）。
@@ -201,27 +282,46 @@ given TaskPool: Drop {
 private let station_loop(
     receiver: RecvChannel[WorkItem],
     tracker: WorkTracker,
+    pool_name: String,
     item_stack_size: Int,
 ): Void = {
     let mutable next = receiver.recv().ok();
     while next is .Some(item) then {
         let func = item.func;
+        let item_name = combined_item_name(pool_name, item.name);
         let wrapped: () -> Void = () => {
             func();
             tracker.leave();
         };
-        spawn_item(wrapped, item_stack_size);
+        spawn_item(wrapped, item_name, item_stack_size);
         yield_thread();
         next = receiver.recv().ok();
     };
     tracker.wait_drained();
 };
 
+/// 组合池名与工作项名：空池名/空项名不产生多余分隔符。
+private let combined_item_name(pool_name: String, item_name: String): String = {
+    if pool_name == "" then {
+        return item_name;
+    };
+    if item_name == "" then {
+        return pool_name;
+    };
+    return pool_name + "/" + item_name;
+};
+
 /// 工作项执行体：本线程组内的一条 Task.concurrent 体（组内串行交错、
 /// 挂起互让）。stack_size = 0 时不设栈长（统一默认）。
-private let spawn_item(f: () -> Void, stack_size: Int): Thread = {
+private let spawn_item(f: () -> Void, name: String, stack_size: Int): Thread = {
     if stack_size != 0 then {
+        if name != "" then {
+            return Task.concurrent(f).set_name(name).set_stack_size(stack_size).spawn();
+        };
         return Task.concurrent(f).set_stack_size(stack_size).spawn();
+    };
+    if name != "" then {
+        return Task.concurrent(f).set_name(name).spawn();
     };
     return Task.concurrent(f).spawn();
 };

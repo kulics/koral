@@ -16,7 +16,7 @@ those rows for sequential work.
 
 | case | core budget | what it measures | guards |
 |---|---|---|---|
-| spawn_join 1core | 1 | 10k lightweight bodies create+run+destroy (serial) | issue 10 (per-group stack cache) |
+| spawn_join 1core | 1 | 10k lightweight bodies create+run+destroy (serial) | issue 10 (per-group stack slabs + slot reuse) |
 | fanout 10k | cores | idiomatic fan-out: TaskPool items vs goroutines | the M:N claim |
 | park_unpark | 2 | 20k rendezvous handoffs across two OS-thread groups | issues 5/7 (per-group locks, per-carrier wakeup) |
 | mutex_contended | 8 | 8 threads x 200k lock/increment/unlock | issue 8 (spin/steal/handoff mutex) |
@@ -50,15 +50,24 @@ mistake). The rules:
   backlog and Windows refuses connections outright, which measures the
   backlog, not the echo path.
 
-## What the line currently says (2026-12-05, loaded machine, ratios only)
+## What the line currently says (2026-12-05, loaded arm64 macOS, ratios only)
 
-tcp_echo 1k/10k is ~1.7x behind Go at the application shape; park_unpark
-~2.8x; mutex ~6.7x (it was 120x before the barging/hand-off rework). The two
-lightweight-body rows are the deep gap (spawn machinery ~23x serial), and
-`taskpool w=1..cores` flattens after w=4 -- the per-item path (channel recv +
-Task.concurrent spawn + tracker enter/leave) serializes on shared locks, so
-extra stations stop paying. That flattening is the next optimization target;
-this line is what surfaced it.
+An interleaved tree-before/tree-after A/B with the same generated `main.o`
+moved the 10k serial `spawn_join` median from 176.94ms to 24.27ms — **7.29x**,
+or about 2.4µs/body after the group-list and slab-stack changes. The Koral-vs-Go
+window is now 23.96ms vs 4.78ms (`0.20x` Koral speedup), so the old ~23x
+serial machinery gap is ~5x rather than parity and remains measurable.
+
+`fanout` is 72.34ms vs 2.00ms (`0.03x`), or 7.2µs/item; `taskpool` is near
+parity at one station (`1.06x`), then `0.85x` at two and `0.63x` at four
+(47.87ms/20k = 2.4µs/item). It degrades to `0.12x` at 12 stations, so the
+shared channel/tracker submit path still flattens after w=4. In the same
+window `mutex_contended` is faster than Go (`5.25x`), while `park_unpark`
+remains 113.36ms vs 4.10ms (`0.04x`).
+
+The local Go `tcp_echo 1k x50` process reset a loopback peer at scale, so that
+row is not a valid claim from this window; its prior application-shape result
+is intentionally not replaced with the failed run.
 
 ## Workload parity
 

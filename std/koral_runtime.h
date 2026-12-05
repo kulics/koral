@@ -383,6 +383,8 @@ typedef struct __koral_VtCtx {
                                      // included); Windows: the TEB
                                      // DeallocationStack while running here
     uint64_t map_size;               // stack allocation length
+    void* stack_slot;                // per-group slab slot, or NULL for a
+                                     // standalone policy-stack mapping
     void* teb_limit;                 // Windows: live TEB StackLimit. The
                                      // kernel slides it down as the stack
                                      // grows, so it rides the context: saved
@@ -405,6 +407,7 @@ typedef struct __koral_VtCtx {
                                       // model); NULL = foreign/ad-hoc entry
     uint32_t in_runqueue;
     struct __koral_VtCtx* rq_next;    // run-queue link
+    struct __koral_VtCtx* group_prev; // home group's all-bodies back-link
     struct __koral_VtCtx* group_next; // home group's all-bodies link (dump)
     void* completion;                 // thread-handle to publish finish (or NULL)
     // ---- sanitizer fiber bookkeeping (issue 14; live only under TSan/ASan)
