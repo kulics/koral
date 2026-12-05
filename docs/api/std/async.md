@@ -58,7 +58,7 @@ public type unsafe sendable mutable Task;
 /// 时，同工位其它工作项继续跑。等完成走现成件：批次 = LatchGate，单件/
 /// 结果 = 闭包自捕获通道。
 /// Sendable contract: CROSS-THREAD SHARED —— run/close/wait 跨线程调用惯用
-/// 且安全；内部状态自同步（队列存储自带锁、计数在 WorkTracker 锁内、工位
+/// 且安全；内部状态自同步（队列短自旋锁、原子在途计数、工位
 /// 句柄各自幂等）。
 public type unsafe sendable mutable TaskPool;
 
@@ -161,13 +161,12 @@ given TaskPool {
     /// 阻塞（同步 IO / DNS / foreign 长调用）拖住该工位整组。
     public run(self, f: sendable () -> Void, name: String = ""): Result[Void];
     /// 非阻塞提交工作项：队列有位且池未 close 时返回 true；队列满或池已
-    /// close 时返回 false。与 run 共用 close 线性化点：先在队列门内复制
-    /// 发送端，再于锁外调用 `try_send(..., timeout = 0ms)`；已复制发送端的
-    /// 提交仍可把接受的工作送出。已因满或关闭未接受时回滚 WorkTracker。
+    /// close 时返回 false。与 run 共用 close 线性化点：先登记 active
+    /// submission，再于锁外入队；已登记提交即使随后 close 也照常完成，
+    /// 满队列或关闭前未登记的项回滚 WorkTracker。
     public try_run(self, f: sendable () -> Void, name: String = ""): Bool;
-    /// 停止接收新工作项（幂等、线程安全）；已入队的照常排干执行。此后
-    /// run 返回 Err、try_run 返回 false。close 与两类提交竞态时，先在门内
-    /// 复制发送端的提交照常执行；后到 None 的提交在此拒绝并回滚计数。
+    /// 停止接收新工作项（幂等、线程安全）；已登记的提交和已入队项照常
+    /// 排干执行。此后 run 返回 Err、try_run 返回 false。
     public close(self): Void;
     /// 阻塞到池终止：全部工作项跑完 + 全部工位线程退出。幂等、跨线程安全。
     /// 终止以 close 为前提——未 close 调用即挂到别处 close 为止；在本池

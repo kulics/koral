@@ -52,18 +52,22 @@ mistake). The rules:
 
 ## What the line currently says (2026-12-05, loaded arm64 macOS, ratios only)
 
-An interleaved tree-before/tree-after A/B with the same generated `main.o`
-moved the 10k serial `spawn_join` median from 176.94ms to 24.27ms — **7.29x**,
-or about 2.4µs/body after the group-list and slab-stack changes. The Koral-vs-Go
-window is now 23.96ms vs 4.78ms (`0.20x` Koral speedup), so the old ~23x
-serial machinery gap is ~5x rather than parity and remains measurable.
+The slab/body-list A/B still holds: 10k serial `spawn_join` moved from
+176.94ms to 24.27ms (**7.29x**), about 2.4µs/body. The later TaskPool A/B
+used the committed tree before this optimization as its control: `fanout`
+moved from 73.34ms to 35.53ms (**2.06x**). `taskpool_scale` moved
+102.98→83.41ms at w=1 (**1.23x**), 67.33→48.70ms at w=2 (**1.38x**),
+49.19→24.43ms at w=4 (**2.01x**), and 127.38→14.56ms at w=12 (**8.75x**).
+The w12 collapse was the shared queue/tracker hot path, not slab reuse.
 
-`fanout` is 72.34ms vs 2.00ms (`0.03x`), or 7.2µs/item; `taskpool` is near
-parity at one station (`1.06x`), then `0.85x` at two and `0.63x` at four
-(47.87ms/20k = 2.4µs/item). It degrades to `0.12x` at 12 stations, so the
-shared channel/tracker submit path still flattens after w=4. In the same
-window `mutex_contended` is faster than Go (`5.25x`), while `park_unpark`
-remains 113.36ms vs 4.10ms (`0.04x`).
+In the final same-window Koral-vs-Go run, `spawn_join` is 22.06ms vs
+5.23ms (`0.24x`), while `fanout` is 34.62ms vs 1.83ms (`0.05x`; the
+ultra-light body still pays one true-stack body per item). The heavier
+`taskpool_scale` now clears Go at every station row: w=1 89.21ms vs
+116.25ms (`1.30x`), w=2 45.58ms vs 59.17ms (`1.30x`), w=4 24.63ms vs
+30.52ms (`1.24x`), and w=12 13.06ms vs 14.62ms (`1.12x`).
+`mutex_contended` remains faster than Go (`4.98x`); `park_unpark` is
+101.98ms vs 4.10ms (`0.04x`) and is a separate scheduler concern.
 
 The local Go `tcp_echo 1k x50` process reset a loopback peer at scale, so that
 row is not a valid claim from this window; its prior application-shape result

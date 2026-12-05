@@ -338,6 +338,22 @@ clang -I std tests/runtime-cases/object_lock_stress.c "$WORK/rt_plain.o" \
 "$WORK/object_lock_stress$EXE"
 echo "object lock protocol OK"
 
+# Detached concurrent bodies have no Thread handle to own their context and
+# stack. Track every VtCtx allocation and require the group loop to reclaim
+# all detached contexts after their final switch-out.
+clang -c -Dmalloc=koral_test_malloc -Dcalloc=koral_test_calloc \
+  -Drealloc=koral_test_realloc -Dfree=koral_test_free \
+  -I std std/koral_runtime.c -o "$WORK/rt_detached_track.o" \
+  -Wno-everything -O1
+clang -I std tests/runtime-cases/detached_spawn_pin.c "$WORK/rt_detached_track.o" \
+  -o "$WORK/detached_spawn_pin$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
+"$WORK/detached_spawn_pin$EXE" > "$WORK/detached_spawn_pin.out"
+grep -q 'detached_reclaim_ok' "$WORK/detached_spawn_pin.out" || {
+  echo "detached spawn pin failed: runtime context did not reclaim" >&2
+  exit 1
+}
+echo "detached spawn protocol OK"
+
 # The string slab region's atomic publication (thin-pointer-design.md
 # §并发下的内存序): the region pointer / end are read on every block free from
 # every thread, so the lazy init must publish them atomically -- a torn read

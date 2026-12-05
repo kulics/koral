@@ -7011,6 +7011,9 @@ static void __koral_group_loop(__koral_Group* g, __koral_VtCtx* entry,
             // (safe -- the switch-out completed above).
             __koral_thread_publish_finished(
                 (KoralThreadHandle*)vt->completion);
+        } else if (did_finish && vt->detached) {
+            __koral_vt_ctx_destroy(vt);
+            free(vt);
         }
     }
 }
@@ -7256,7 +7259,8 @@ static void __koral_os_sleep_ms(uint64_t ms) {
 static void __koral_watchdog_main(void) {
     for (;;) {
         __koral_os_sleep_ms(50);
-        uint64_t threshold = g_stall_threshold_ms;
+        uint64_t threshold =
+            __atomic_load_n(&g_stall_threshold_ms, __ATOMIC_RELAXED);
         if (threshold == 0) {
             continue;
         }
@@ -7320,10 +7324,11 @@ static void __koral_watchdog_ensure(void) {
         char* end = NULL;
         unsigned long long v = strtoull(env, &end, 10);
         if (end != env) {
-            g_stall_threshold_ms = (uint64_t)v;
+            __atomic_store_n(&g_stall_threshold_ms, (uint64_t)v,
+                             __ATOMIC_RELAXED);
         }
     }
-    if (g_stall_threshold_ms == 0) {
+    if (__atomic_load_n(&g_stall_threshold_ms, __ATOMIC_RELAXED) == 0) {
         return;  // observation disabled
     }
 
@@ -8461,17 +8466,25 @@ int32_t __koral_spawn_parallel(uint8_t** out_handle, uint64_t* out_tid,
 int32_t __koral_spawn_concurrent(uint8_t** out_handle, uint64_t* out_tid,
                                  struct __koral_Closure closure,
                                  uint64_t stack_size) {
+    if ((out_handle == NULL) != (out_tid == NULL)) {
+        return -1;
+    }
+    int detached = (out_handle == NULL);
     KoralThreadArgs* args = (KoralThreadArgs*)malloc(sizeof(KoralThreadArgs));
     if (!args) return -1;
-    KoralThreadHandle* h = (KoralThreadHandle*)calloc(1, sizeof(KoralThreadHandle));
-    if (!h) {
+    KoralThreadHandle* h = detached
+                               ? NULL
+                               : (KoralThreadHandle*)calloc(
+                                    1, sizeof(KoralThreadHandle));
+    if (!detached && h == NULL) {
         free(args);
         return -1;
     }
-    __koral_lock_init(&h->wq_lock);
-    h->kind = 1;
-    h->tid = 0;
-    h->refs = 2;
+    if (!detached) {
+        __koral_lock_init(&h->wq_lock);
+        h->kind = 1;
+        h->refs = 2;
+    }
     args->closure = closure;
     args->handle = h;
     args->id = 0;
@@ -8484,7 +8497,9 @@ int32_t __koral_spawn_concurrent(uint8_t** out_handle, uint64_t* out_tid,
         free(h);
         return -1;
     }
-    h->vt = ctx;
+    if (!detached) {
+        h->vt = ctx;
+    }
     if (__koral_vt_spawn(ctx, stack_size, __koral_vt_closure_entry, args) != 0) {
         __koral_closure_release(args->closure);
         free(args);
@@ -8492,10 +8507,13 @@ int32_t __koral_spawn_concurrent(uint8_t** out_handle, uint64_t* out_tid,
         free(ctx);
         return -1;
     }
-    h->tid = ctx->id;
-    args->id = ctx->id;
-    *out_handle = (uint8_t*)h;
-    *out_tid = h->tid;
+    ctx->detached = detached;
+    if (!detached) {
+        h->tid = ctx->id;
+        args->id = ctx->id;
+        *out_handle = (uint8_t*)h;
+        *out_tid = h->tid;
+    }
     return 0;
 }
 

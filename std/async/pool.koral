@@ -9,8 +9,8 @@ using "std/time" { MonoTime };
 // ============================================================================
 // Design: N 个工位（Task.parallel 根体，一工位一线程组）+ 一条全局工作队列
 // （有界通道，满则背压）。工作项 = sendable 闭包，被工位拉取后在其线程组内
-// 以 Task.concurrent 体执行——工作项旅行，执行体不迁移。纯 std 组装，
-// 零运行时改动（2026-12-03 模型决议「池化 Parallel 降级为库模式」的兑现）。
+// 以 Task.concurrent 体执行——工作项旅行，执行体不迁移。公共模型仍是
+// 纯 std 组装；内部用 detached concurrent 入口省掉每项 Thread 句柄。
 // ============================================================================
 
 // ============================================================================
@@ -22,39 +22,224 @@ using "std/time" { MonoTime };
 /// Sendable contract: TRANSFER —— 工作项随队列单向旅行到某个工位。
 private type unsafe sendable mutable WorkItem(func: () -> Void, name: String);
 
+let unsafe foreign __koral_atomic_load_iptr(value: *Int): Int;
+let unsafe foreign __koral_atomic_fetch_add_iptr(value: *Int, delta: Int): Int;
+let unsafe foreign __koral_spin_init(lock: *Int32): Void;
+let unsafe foreign __koral_spin_acquire(lock: *Int32): Void;
+let unsafe foreign __koral_spin_release(lock: *Int32): Void;
+
+private type unsafe sendable mutable PoolSpinLock(
+    private mutable held: Int32,
+    private mutable reserved: Int32,
+);
+
+given PoolSpinLock {
+    new(): PoolSpinLock = {
+        let lock = PoolSpinLock(0, 0);
+        unsafe { __koral_spin_init(&lock.held) };
+        return lock;
+    };
+
+    lock(self): Void = unsafe { __koral_spin_acquire(&self.held) };
+    unlock(self): Void = unsafe { __koral_spin_release(&self.held) };
+};
+
+/// One bounded queue for all stations. Queue mutation is a short spin critical
+/// section; the separate condition mutex closes the check-then-sleep window.
+private type unsafe sendable mutable TaskQueue(
+    queue_lock: PoolSpinLock,
+    wait_mutex: Mutex,
+    not_empty: MutexCondvar,
+    not_full: MutexCondvar,
+    private mutable items: Deque[WorkItem],
+    capacity: Int,
+    private mutable closed: Bool,
+    private mutable active_submissions: Int,
+);
+
+given TaskQueue {
+    new(capacity: Int): TaskQueue = {
+        let wait_mutex = Mutex.new();
+        return TaskQueue(
+            PoolSpinLock.new(),
+            wait_mutex,
+            wait_mutex.new_condvar(),
+            wait_mutex.new_condvar(),
+            Deque[WorkItem].new(),
+            capacity,
+            false,
+            0,
+        );
+    };
+
+    begin_submission(self): Bool = {
+        self.queue_lock.lock();
+        if self.closed then {
+            self.queue_lock.unlock();
+            return false;
+        };
+        self.active_submissions = self.active_submissions + 1;
+        self.queue_lock.unlock();
+        return true;
+    };
+
+    end_submission(self): Void = {
+        self.queue_lock.lock();
+        self.active_submissions = self.active_submissions - 1;
+        let drained = self.closed and self.active_submissions == 0;
+        self.queue_lock.unlock();
+        if drained then {
+            self.wait_mutex.lock();
+            self.not_empty.notify_all();
+            self.wait_mutex.unlock();
+        };
+    };
+
+    send(self, item: WorkItem): Void = {
+        while true then {
+            self.queue_lock.lock();
+            if self.items.count() < self.capacity then {
+                let was_empty = self.items.count() == 0;
+                self.items.push_back(item);
+                self.queue_lock.unlock();
+                if was_empty then {
+                    self.wait_mutex.lock();
+                    self.not_empty.notify_all();
+                    self.wait_mutex.unlock();
+                };
+                return;
+            };
+            self.queue_lock.unlock();
+
+            self.wait_mutex.lock();
+            self.queue_lock.lock();
+            let still_full = self.items.count() >= self.capacity;
+            self.queue_lock.unlock();
+            if still_full then {
+                self.not_full.wait();
+            };
+            self.wait_mutex.unlock();
+        };
+    };
+
+    try_send(self, item: WorkItem): Bool = {
+        self.queue_lock.lock();
+        if self.items.count() >= self.capacity then {
+            self.queue_lock.unlock();
+            return false;
+        };
+        let was_empty = self.items.count() == 0;
+        self.items.push_back(item);
+        self.queue_lock.unlock();
+        if was_empty then {
+            self.wait_mutex.lock();
+            self.not_empty.notify_all();
+            self.wait_mutex.unlock();
+        };
+        return true;
+    };
+
+    recv_batch(self, batch: Deque[WorkItem], limit: Int): Bool = {
+        while true then {
+            self.queue_lock.lock();
+            let was_full = self.items.count() >= self.capacity;
+            while batch.count() < limit then {
+                let item = self.items.pop_front();
+                if item is .None() then {
+                    break;
+                };
+                batch.push_back(item.unwrap());
+            };
+            if batch.count() > 0 then {
+                self.queue_lock.unlock();
+                if was_full then {
+                    self.wait_mutex.lock();
+                    self.not_full.notify_all();
+                    self.wait_mutex.unlock();
+                };
+                return true;
+            };
+            let done = self.closed and self.active_submissions == 0;
+            self.queue_lock.unlock();
+            if done then {
+                return false;
+            };
+
+            self.wait_mutex.lock();
+            self.queue_lock.lock();
+            let should_wait = self.items.count() == 0 and
+                (not self.closed or self.active_submissions > 0);
+            self.queue_lock.unlock();
+            if should_wait then {
+                self.not_empty.wait();
+            };
+            self.wait_mutex.unlock();
+        };
+        return false;
+    };
+
+    close(self): Void = {
+        self.queue_lock.lock();
+        self.closed = true;
+        self.queue_lock.unlock();
+        self.wait_mutex.lock();
+        self.not_empty.notify_all();
+        self.wait_mutex.unlock();
+    };
+};
+
 // ============================================================================
 // WorkTracker —— 在途工作项计数（wait 排干的依据）
 // ============================================================================
-/// Sendable contract: self-synchronized —— 计数在互斥锁内，等待用条件变量
-/// （锁内检查 + 睡，无隙等待的形状）。
+/// Sendable contract: self-synchronized —— 在途计数走原子字段，等待用
+/// 条件变量；一个 batch 只在最后一体完成时归并计数。
 private type unsafe sendable mutable WorkTracker(
     mu: Mutex,
     cv: MutexCondvar,
-    mutable count: Int,
+    private mutable pending: Int,
 );
 
 given WorkTracker {
     enter(self): Void = {
-        self.mu.lock();
-        self.count = self.count + 1;
-        self.mu.unlock();
+        let _ = unsafe { __koral_atomic_fetch_add_iptr(&self.pending, 1) };
     };
 
     leave(self): Void = {
-        self.mu.lock();
-        self.count = self.count - 1;
-        if self.count <= 0 then {
-            self.cv.notify_all();
+        self.leave_many(1);
+    };
+
+    leave_many(self, count: Int): Void = {
+        let previous = unsafe {
+            __koral_atomic_fetch_add_iptr(&self.pending, -count)
         };
-        self.mu.unlock();
+        if previous == count then {
+            self.mu.lock();
+            self.cv.notify_all();
+            self.mu.unlock();
+        };
     };
 
     wait_drained(self): Void = {
         self.mu.lock();
-        while self.count > 0 then {
+        while unsafe { __koral_atomic_load_iptr(&self.pending) } > 0 then {
             self.cv.wait();
         };
         self.mu.unlock();
+    };
+};
+
+private type mutable BatchCompletion(
+    tracker: WorkTracker,
+    mutable remaining: Int,
+    size: Int,
+);
+
+given BatchCompletion {
+    leave(self): Void = {
+        self.remaining = self.remaining - 1;
+        if self.remaining == 0 then {
+            self.tracker.leave_many(self.size);
+        };
     };
 };
 
@@ -70,13 +255,10 @@ given WorkTracker {
 /// 时，同工位其它工作项继续跑。等完成走现成件：批次 = LatchGate，单件/
 /// 结果 = 闭包自捕获通道。
 /// Sendable contract: CROSS-THREAD SHARED —— run/close/wait 跨线程调用惯用
-/// 且安全；内部状态自同步（队列存储自带锁、计数在 WorkTracker 锁内、工位
+/// 且安全；内部状态自同步（队列短自旋锁、原子在途计数、工位
 /// 句柄各自幂等）。
 public type unsafe sendable mutable TaskPool(
-    private mutable queue: Option[SendChannel[WorkItem]],
-    // 独立于 WorkTracker 的 count 锁：队列 sender 的 close/run 线性化点不与
-    // 工作完成/排干等待共用锁域，复制 sender 后两者都只锁各自的短区间。
-    private queue_gate: Mutex,
+    private queue: TaskQueue,
     private pool_name: String,
     private tracker: WorkTracker,
     private handles: List[Thread],
@@ -126,10 +308,13 @@ given TaskPool {
             panic("TaskPool.new: negative stack size");
         };
 
-        let (sender, receiver) = make_channel[WorkItem](capacity);
+        let queue = TaskQueue.new(capacity);
         let mu = Mutex.new();
-        let tracker = WorkTracker(mu, mu.new_condvar(), 0);
-        let queue_gate = Mutex.new();
+        let tracker = WorkTracker(
+            mu,
+            mu.new_condvar(),
+            0,
+        );
 
         let handles = List[Thread].new();
         let mutable i = 0;
@@ -140,15 +325,14 @@ given TaskPool {
                 name + "-worker-" + i.to_string()
             };
             let station: sendable () -> Void = () => {
-                station_loop(receiver, tracker, name, item_stack_size);
+                station_loop(queue, tracker, name, item_stack_size);
             };
             handles.push(spawn_station(station, worker_name, worker_stack_size));
             i = i + 1;
         };
 
         return TaskPool(
-            Option[SendChannel[WorkItem]].Some(sender),
-            queue_gate,
+            queue,
             name,
             tracker,
             handles,
@@ -169,55 +353,38 @@ given TaskPool {
     public run(self, f: sendable () -> Void, name: String = ""): Result[Void] = {
         let item = WorkItem(f, name);
         self.tracker.enter();
-        self.queue_gate.lock();
-        let sender = self.queue;
-        self.queue_gate.unlock();
-        let queued = when sender in {
-            .Some(sender) then sender.send(item),
-            .None() then Result[Void].Error("task pool closed"),
+        if not self.queue.begin_submission() then {
+            self.tracker.leave();
+            return Result[Void].Error("task pool closed");
         };
-        when queued in {
-            .Ok(_) then {},
-            .Error(_) then {
-                self.tracker.leave();
-                return Result[Void].Error("task pool closed");
-            },
-        };
+        self.queue.send(item);
+        self.queue.end_submission();
         return Result[Void].Ok({});
     };
 
     /// 非阻塞提交工作项：队列有位且池未 close 时返回 true；队列满或池已
-    /// close 时返回 false。与 run 共用 close 线性化点：先在队列门内复制
-    /// 发送端，再于锁外调用 `try_send(..., timeout = 0ms)`；已复制发送端的
-    /// 提交仍可把接受的工作送出。已因满或关闭未接受时回滚 WorkTracker。
+    /// close 时返回 false。与 run 共用 close 线性化点：先登记 active
+    /// submission，再于锁外入队；已登记提交即使随后 close 也照常完成，
+    /// 满队列或关闭前未登记的项回滚 WorkTracker。
     public try_run(self, f: sendable () -> Void, name: String = ""): Bool = {
         let item = WorkItem(f, name);
         self.tracker.enter();
-        self.queue_gate.lock();
-        let sender = self.queue;
-        self.queue_gate.unlock();
-        let accepted = when sender in {
-            .Some(sender) then {
-                when sender.try_send(item, timeout = 0ms) in {
-                    .Ok(value) then value,
-                    .Error(_) then false,
-                }
-            },
-            .None() then false,
+        if not self.queue.begin_submission() then {
+            self.tracker.leave();
+            return false;
         };
+        let accepted = self.queue.try_send(item);
+        self.queue.end_submission();
         if not accepted then {
             self.tracker.leave();
         };
         return accepted;
     };
 
-    /// 停止接收新工作项（幂等、线程安全）；已入队的照常排干执行。此后
-    /// run 返回 Err、try_run 返回 false。close 与两类提交竞态时，先在门内
-    /// 复制发送端的提交照常执行；后到 None 的提交在此拒绝并回滚计数。
+    /// 停止接收新工作项（幂等、线程安全）；已登记的提交和已入队项照常
+    /// 排干执行。此后 run 返回 Err、try_run 返回 false。
     public close(self): Void = {
-        self.queue_gate.lock();
-        self.queue = Option[SendChannel[WorkItem]].None();
-        self.queue_gate.unlock();
+        self.queue.close();
     };
 
     /// 阻塞到池终止：全部工作项跑完 + 全部工位线程退出。幂等、跨线程安全。
@@ -274,28 +441,47 @@ given TaskPool: Drop {
 // 工位与工作项的落地
 // ============================================================================
 
-/// 工位循环：拉一项 → 本组内派一个 Task.concurrent 体执行 → 让路 → 再拉。
+/// 工位循环：小批取队 → 本组内派 detached concurrent 体执行 → 让路 → 再取。
 /// 队列排空且关闭后，等本组在途工作项跑完（wait 的排干依据）再退出。
 /// 让路一次是协作式调度的纪律：不让路的派发循环会饿死同组子体。
-/// 工作项执行体的句柄即弃（detach）——池不发执行凭证，等完成走
+/// 工作项从内部 detached 入口创建，不构造 Thread 句柄；等完成走
 /// LatchGate / 捕获通道（见 run 的契约）。
 private let station_loop(
-    receiver: RecvChannel[WorkItem],
+    queue: TaskQueue,
     tracker: WorkTracker,
     pool_name: String,
     item_stack_size: Int,
 ): Void = {
-    let mutable next = receiver.recv().ok();
-    while next is .Some(item) then {
-        let func = item.func;
-        let item_name = combined_item_name(pool_name, item.name);
-        let wrapped: () -> Void = () => {
-            func();
-            tracker.leave();
+    // Small enough to preserve bounded cooperative dispatch, large enough to
+    // amortize the global queue lock across one station's cold spawn burst.
+    let batch_limit = 16;
+    let batch = Deque[WorkItem].new(capacity = batch_limit);
+    while queue.recv_batch(batch, batch_limit) then {
+        let batch_size = batch.count();
+        let completion = BatchCompletion(
+            tracker,
+            batch_size,
+            batch_size,
+        );
+        while batch.count() > 0 then {
+            let item = batch.pop_front().unwrap();
+            let func = item.func;
+            let item_name = combined_item_name(pool_name, item.name);
+            let wrapped: () -> Void = () => {
+                if item_name != "" then {
+                    unsafe {
+                        __koral_thread_set_name(
+                            item_name.borrow_ptr(),
+                            UInt64(item_name.count()),
+                        )
+                    };
+                };
+                func();
+                completion.leave();
+            };
+            spawn_item(wrapped, item_stack_size);
         };
-        spawn_item(wrapped, item_name, item_stack_size);
         yield_thread();
-        next = receiver.recv().ok();
     };
     tracker.wait_drained();
 };
@@ -311,19 +497,20 @@ private let combined_item_name(pool_name: String, item_name: String): String = {
     return pool_name + "/" + item_name;
 };
 
-/// 工作项执行体：本线程组内的一条 Task.concurrent 体（组内串行交错、
-/// 挂起互让）。stack_size = 0 时不设栈长（统一默认）。
-private let spawn_item(f: () -> Void, name: String, stack_size: Int): Thread = {
-    if stack_size != 0 then {
-        if name != "" then {
-            return Task.concurrent(f).set_name(name).set_stack_size(stack_size).spawn();
-        };
-        return Task.concurrent(f).set_stack_size(stack_size).spawn();
+/// 工作项执行体：本线程组内的一条 detached concurrent 体。池自身通过
+/// WorkTracker 等完成，不需要每项 Thread 句柄及其 wait/detach 状态机。
+private let spawn_item(f: () -> Void, stack_size: Int): Void = {
+    let out_handle: *mutable *UInt8 = null;
+    let out_tid: *mutable UInt64 = null;
+    let result = spawn_concurrent(
+        out_handle,
+        out_tid,
+        f,
+        if stack_size == 0 then UInt64(0) else UInt64(stack_size),
+    );
+    if result != 0 then {
+        panic("TaskPool: failed to create work item");
     };
-    if name != "" then {
-        return Task.concurrent(f).set_name(name).spawn();
-    };
-    return Task.concurrent(f).spawn();
 };
 
 /// 工位：一条 Task.parallel 根体（新 OS 线程 + 独占线程组），带名字

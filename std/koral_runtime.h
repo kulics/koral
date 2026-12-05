@@ -357,7 +357,9 @@ int32_t __koral_spawn_parallel(uint8_t** out_handle, uint64_t* out_tid,
                                struct __koral_Closure closure, uint64_t stack_size);
 // Task.concurrent's runtime face: a body in the CURRENT thread's group (bodies
 // never migrate -- the home group is fixed at creation). Same handle/semantics
-// as spawn_parallel: join/try_wait/detach park. Returns 0 on success.
+// as spawn_parallel: join/try_wait/detach park. Passing NULL for both output
+// pointers creates a detached body reclaimed by its home group; one NULL and
+// one non-NULL is invalid. Returns 0 on success.
 int32_t __koral_spawn_concurrent(uint8_t** out_handle, uint64_t* out_tid,
                                  struct __koral_Closure closure, uint64_t stack_size);
 int32_t __koral_thread_join(uint8_t* handle);
@@ -393,6 +395,7 @@ typedef struct __koral_VtCtx {
     void (*fn)(void*);
     void* arg;
     uint32_t finished;
+    uint32_t detached;                // no completion handle: group loop reclaims
     // ---- P1 scheduler fields (virtual-thread-design.md) ----
     uint64_t id;                      // virtual-thread id (0 = worker carrier)
     uint32_t kind;                    // 0 = worker carrier, 1 = pooled, 2 = bound
