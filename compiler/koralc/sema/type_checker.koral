@@ -4460,7 +4460,7 @@ given TypeChecker {
                     };
                     let bindings = self.generic_type_param_bindings(type_params);
                     // The given's own bounds are in scope while its target is
-                    // resolved: `[T mutable]` satisfies the `?T` referent rule
+                    // resolved: `[T mutable]` satisfies the `Weak[T]` referent rule
                     // and a bare `[T Any]` does not. Without them the referent
                     // check sees an unbounded parameter and rejects the shape
                     // the seed accepts.
@@ -4471,9 +4471,40 @@ given TypeChecker {
                     defer {
                         self.restore_generic_constraints(given_constraint_snapshot);
                     };
+                    let invalid_weak_referent = when target_type in {
+                        .Generic(base, args, target_span) then when self.resolve_type_name_binding(
+                            base,
+                        ) in {
+                            .Some(base_type) then if (base == "Weak" or self.is_std_type(base_type, "Weak"))
+                                and args.count() == 1 then {
+                                let inner = self.resolve_type_with_bindings(args[0], bindings);
+                                not self.check_weak_reference_referent(
+                                    inner,
+                                    target_span,
+                                )
+                            } else false,
+                            .None() then if base == "Weak" and args.count() == 1 then {
+                                let inner = self.resolve_type_with_bindings(args[0], bindings);
+                                not self.check_weak_reference_referent(
+                                    inner,
+                                    target_span,
+                                )
+                            } else false,
+                        },
+                        _ then false,
+                    };
+                    if invalid_weak_referent then {
+                        return;
+                    };
                     let resolved_target = if type_params.is_empty() then self.resolve_type(
                         target_type,
                     ) else self.resolve_type_with_bindings(target_type, bindings);
+                    if resolved_target is .Unknown() and self.storage.diagnostics.has_error_at(
+                        self.storage.file_path,
+                        type_node_span(target_type),
+                    ) then {
+                        return;
+                    };
                     let template_target_type = self.trait_extension_self_type(
                         resolved_target,
                     );
@@ -4599,7 +4630,7 @@ given TypeChecker {
                 ) then {} else {
                     let bindings = self.generic_type_param_bindings(type_params);
                     // The given's own bounds are in scope while its target is
-                    // resolved: `[T mutable]` satisfies the `?T` referent rule
+                    // resolved: `[T mutable]` satisfies the `Weak[T]` referent rule
                     // and a bare `[T Any]` does not. Without them the referent
                     // check sees an unbounded parameter and rejects the shape
                     // the seed accepts.
@@ -4827,7 +4858,7 @@ given TypeChecker {
                 ) then {} else {
                     let bindings = self.generic_type_param_bindings(type_params);
                     // The given's own bounds are in scope while its target is
-                    // resolved: `[T mutable]` satisfies the `?T` referent rule
+                    // resolved: `[T mutable]` satisfies the `Weak[T]` referent rule
                     // and a bare `[T Any]` does not. Without them the referent
                     // check sees an unbounded parameter and rejects the shape
                     // the seed accepts.

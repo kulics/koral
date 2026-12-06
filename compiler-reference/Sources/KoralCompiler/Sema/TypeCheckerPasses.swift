@@ -4100,6 +4100,11 @@ extension TypeChecker {
         // Generic Given - signatures were registered in Pass 2 (collectGivenSignatures)
         // Now we only need to check method bodies
         let (baseName, _) = try decomposeGenericGivenTypeNode(typeNode)
+
+        // If the receiver shape is invalid, the referent gate is terminal for
+        // both passes; locality is a consequence of a type that was never
+        // admitted and must not add a second complaint.
+        try enforceGivenSelfTypeWeakReferent(typeNode, typeParams: typeParams)
         
         // Module rule check: Cannot add given declaration for types defined in external modules (std library)
         if stdLibTypes.contains(baseName) && !isCurrentDeclStdLib {

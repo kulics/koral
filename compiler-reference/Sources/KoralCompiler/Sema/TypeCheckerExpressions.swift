@@ -2222,6 +2222,9 @@ extension TypeChecker {
       }
 
       var typedSubject = try inferTypedExpression(subject)
+      if typedSubject.type == .error {
+        return failedExpression()
+      }
       // Auto-deref subject type for pattern matching
       var subjectType = typedSubject.type
       // `?name` patterns on a weak reference: wrap the subject in the upgrade
@@ -8542,25 +8545,40 @@ extension TypeChecker {
   ) throws -> [Type]? {
     // Only the template's SPELLING is in scope here; resolve it once.
     let templateOwner = methodOwnerForName(templateName) ?? .builtin(templateName)
-    guard let extensions = genericExtensionMethods[templateOwner],
-          let ext = extensions.first(where: { $0.method.name == methodName && (ownerTypeArgs.isEmpty || $0.applies(toTypeArgs: ownerTypeArgs, context: context)) }) else {
+    let extensionTypeParams: [TypeParameterDecl]
+    let methodTypeParams: [TypeParameterDecl]
+    let parameterTypes: [TypeNode]
+    if let extensions = genericExtensionMethods[templateOwner],
+       let ext = extensions.first(where: {
+         $0.method.name == methodName &&
+           (ownerTypeArgs.isEmpty || $0.applies(toTypeArgs: ownerTypeArgs, context: context))
+       }) {
+      extensionTypeParams = ext.typeParams
+      methodTypeParams = ext.method.typeParameters
+      parameterTypes = ext.method.parameters.map { $0.type }
+    } else if let extensions = genericIntrinsicExtensionMethods[templateOwner],
+              let ext = extensions.first(where: {
+                $0.method.name == methodName && ownerTypeArgs.isEmpty
+              }) {
+      extensionTypeParams = ext.typeParams
+      methodTypeParams = ext.method.typeParameters
+      parameterTypes = ext.method.parameters.map { $0.type }
+    } else {
       return nil
     }
 
     let unresolvedParamTypes: [Type] = try withNewScope {
-      for typeParam in ext.typeParams {
+      for typeParam in extensionTypeParams {
         currentScope.defineGenericParameter(typeParam.name, type: .genericParameter(name: typeParam.name))
       }
-      for methodTypeParam in ext.method.typeParameters {
+      for methodTypeParam in methodTypeParams {
         currentScope.defineGenericParameter(methodTypeParam.name, type: .genericParameter(name: methodTypeParam.name))
       }
 
-      let selfArgs = ext.typeParams.map { Type.genericParameter(name: $0.name) }
+      let selfArgs = extensionTypeParams.map { Type.genericParameter(name: $0.name) }
       try currentScope.defineType("Self", type: genericStructType(template: templateName, args: selfArgs))
 
-      return try ext.method.parameters.map { param in
-        try resolveTypeNode(param.type)
-      }
+      return try parameterTypes.map { try resolveTypeNode($0) }
     }
 
     // 书写实参可以短于形参表（缺省形参可省略）：按位置前缀配对统一，

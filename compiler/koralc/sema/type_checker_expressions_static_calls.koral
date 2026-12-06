@@ -1100,6 +1100,19 @@ given TypeChecker {
             .Some(t) then self.is_std_type(t, "Weak"),
             .None() then false,
         };
+        if weak_template and receiver_type_args.is_empty()
+            and method_name == "downgrade" and call_args.count() == 1 then {
+            let typed_referent = self.check_expr_scoped_ref(
+                call_args[0],
+                Option[Type].None(),
+                scope,
+            );
+            if not self.is_unresolved_expr_type(typed_referent.expr_type) then {
+                receiver_type_args.push(
+                    self.concretize_default_literal_type(typed_referent.expr_type),
+                );
+            };
+        };
         if weak_template and not receiver_type_args.is_empty()
             and (method_name == "downgrade" or method_name == "empty") then {
             let referent_type = receiver_type_args[0];
@@ -1149,7 +1162,7 @@ given TypeChecker {
                         referent_type,
                         adapted.expr_type,
                     ),
-                    expr_span(call_args[0]),
+                    type_name_span,
                 );
                 return self.empty_typed_block(Type.Unknown());
             };

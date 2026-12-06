@@ -10392,10 +10392,32 @@ static int32_t __koral_process_wait(uint32_t pid, int64_t timeout_ms) {
         uint32_t interest = KORAL_IO_READ;
         int32_t waited = __koral_io_wait_sources(
             &source, &interest, 1, timeout_ms);
+        int wait_errno = errno;
         __koral_io_drop(source);
-        if (waited != KORAL_SOCK_READY) {
-            return waited == KORAL_SOCK_TIMEOUT ? 0 : -1;
+        if (waited == KORAL_SOCK_READY) {
+            continue;
         }
+        // A short-lived child can exit between the poll_now probe and a
+        // backend registration. On macOS, adding EVFILT_PROC after NOTE_EXIT
+        // has already become observable returns ESRCH. Re-probe without
+        // consuming the wait record so the caller can still perform the
+        // locked wait4/waitpid. The same final probe also resolves an exit
+        // that races the timeout boundary.
+        probe = __koral_process_poll_now(pid);
+        if (probe == 1) {
+            return 1;
+        }
+        // Darwin/BSD can report ESRCH from EVFILT_PROC during the exit
+        // transition while waitid(WNOWAIT) still reports the child as
+        // running. Re-entering the registration loop observes the exit once
+        // the kernel finishes publishing it. The cooperative yield keeps the
+        // carrier moving while the short transition settles.
+        if (probe == 0 && wait_errno == ESRCH &&
+            waited != KORAL_SOCK_TIMEOUT) {
+            __koral_thread_yield();
+            continue;
+        }
+        return waited == KORAL_SOCK_TIMEOUT ? 0 : -1;
     }
 }
 
