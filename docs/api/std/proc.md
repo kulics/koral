@@ -361,14 +361,15 @@ given Process {
     /// Idempotent and thread-safe: any number of threads may call wait()
     /// concurrently and every caller observes the same exit status.
     /// Detached handles error out（同 `Thread.wait` 契约：detach 后不可再收口）。
-    /// 两段式（先 `wnowait` 等待、再加锁回收）：第一段 waitpid(WNOWAIT)
-    /// 阻塞到子进程退出但**不消费**等待记录——所有等待者同刻醒来；第二段
-    /// 在锁下做真回收（首个见到未回收的调用方），其余读记录。
+    /// 两段式（先 pidfd/kqueue/proc-handle readiness 再加锁回收）：第一段
+    /// 进入本组 poller 等待进程退出但**不消费**等待记录——所有等待者同刻
+    /// 醒来；第二段在锁下做真回收（首个见到未回收的调用方），其余读记录。
     /// 释放后的句柄（`detach`/drop）报 `process already detached`：回收已
     /// 归后台回收者，本句柄不再有可读的退出记录。
     public wait(self): Result[ExitStatus];
     /// Wait for the child process to exit and capture all stdout/stderr output.
-    /// Uses __koral_read_all_pipes for concurrent reading to avoid pipe deadlock.
+    /// Uses __koral_read_all_pipes for poller-driven reading to avoid pipe
+    /// deadlock without occupying the group's carrier.
     /// The pipe fds are claimed single-shot: a concurrent take_*_pipe() wins or
     /// loses the claim atomically, so no fd is ever closed twice.
     public wait_output(self): Result[CommandOutput];

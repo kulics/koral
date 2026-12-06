@@ -96,14 +96,14 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 > 2. **无隙等待**：「读 outcome → 置 parking」与唤醒方 claim+unpark 同锁串行，不留丢失唤醒窗口。
 
 - **每线程组队列**（替换全局运行队列 + 唤醒即迁移）：执行体的 runqueue 属于它的线程组；unpark 唤醒回**本组**并踢醒该线程。协作式调度：组内执行体让出/挂起即换下一个。
-- **唤醒源**：定时器线程（最小堆 + unpark）与网络 reactor（fd 就绪 + unpark）形态不变，落点改为「目标执行体的本组队列」。
+- **唤醒源**：定时器线程（最小堆 + unpark）仍为独立服务；网络/进程 I/O 改为每组惰性 poller。组线程空队列时自行等待 epoll/kqueue/IOCP，外组唤醒只向目标组投 kick。就绪与定时器都落到目标执行体的本组队列。
 - **线程回收**：组空（执行体全部结束）即回收线程；挂起中的执行体计为活体，线程睡在等待点不回收。
-- **阻塞的分档契约**（替换 run_blocking 补偿）：parallel 体阻塞 = 只占自己的线程（合法，这正是它的用途）；concurrent 体做不可挂起的阻塞（同步文件 IO、DNS、foreign 长调用）= **拖住整组**（契约写明：重活/长阻塞走 `Task.parallel`，或库层卸载）；可挂起等待（socket/Channel/定时器/锁）照常让线程跑兄弟。原 P3 自动补偿包装（getaddrinfo / waitpid 族 / read_all_pipes）随之改为契约。
+- **阻塞的分档契约**（替换 run_blocking 补偿）：parallel 体阻塞 = 只占自己的线程（合法，这正是它的用途）；concurrent 体做不可挂起的阻塞（同步文件 IO、DNS、foreign 长调用）= **拖住整组**（契约写明：重活/长阻塞走 `Task.parallel`，或库层卸载）；可挂起等待（socket/pipe/eventfd/inotify/pidfd/进程退出/Channel/定时器/锁）照常让线程跑兄弟。原 P3 对 getaddrinfo 的自动补偿改为契约；waitpid 与 read_all_pipes 已进 poller，不再是不可挂起长尾。
 - **协作式公平性**：不挂起的计算独占本线程（组内兄弟停摆）——与「不做时间片抢占」同一条代价；CPU 重活的正宅是 `Task.parallel`。
 
 ### 阻塞点（挂起面）
 
-**挂起改造照旧**（Q5 裁定不变）：`Mutex.lock`、`MutexCondvar.wait`、`SharedMutex` 双锁、`Semaphore.acquire`、`Channel.send/recv`、`LatchGate.wait`、`Lazy` 等待发布、`Thread.wait/try_wait`、`Timer/Ticker.wait`、`sleep` 全部 park 型，API 拼写不动。短临界区（容器内部存储锁、L1 对象锁）保持自旋不变。**网络 reactor**（socket 面非阻塞 + 事件驱动）照旧——它现在是组间唤醒源之一。
+**挂起改造照旧**（Q5 裁定不变）：`Mutex.lock`、`MutexCondvar.wait`、`SharedMutex` 双锁、`Semaphore.acquire`、`Channel.send/recv`、`LatchGate.wait`、`Lazy` 等待发布、`Thread.wait/try_wait`、`Timer/Ticker.wait`、`sleep` 全部 park 型，API 拼写不动。短临界区（容器内部存储锁、L1 对象锁）保持自旋不变。**组内 poller** 负责 socket、pipe、eventfd、inotify、pidfd/进程退出等非阻塞等待，注册按 parked body 的 home group 划分；对象换组时下一次等待才在新组登记。
 
 ### CFFI 契约
 
@@ -209,4 +209,4 @@ L1–L5 语义与死锁责任表不变。L1 自旋退避的 `yield_thread()` = �
 
 ## 实施
 
-落地机制盘点（详见 [`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)）：**沿用**——P0 足栈核心与三平台后端（Win64 asm+TEB / SysV / arm64）、P1a park 型等待层与两条协议、P1b 身份统一与句柄、P2a 网络 reactor、bug 类 1–9 修复；**退役**——pin API、`set_os_thread`、`run_blocking` 补偿（含 getaddrinfo/waitpid/read_all_pipes 自动包装）、唤醒即迁移/全局队列/`KORAL_WORKERS`；**改造**——创建 intrinsic 双镜像（parallel/concurrent）、调度器每线程组化、`Task.parallel`/`Task.concurrent` API 面、阻塞契约与 TLS 契约文档化。分期见实现记录「模型决议的实现影响」。
+落地机制盘点（详见 [`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)）：**沿用**——P0 足栈核心与三平台后端（Win64 asm+TEB / SysV / arm64）、P1a park 型等待层与两条协议、P1b 身份统一与句柄、延迟 close 篱笆、bug 类 1–9 修复；**退役**——pin API、`set_os_thread`、`run_blocking` 补偿（含 getaddrinfo 自动包装）、单进程 reactor 线程、唤醒即迁移/全局队列/`KORAL_WORKERS`；**改造**——创建 intrinsic 双镜像（parallel/concurrent）、调度器及 poller 每线程组化、`Task.parallel`/`Task.concurrent` API 面、阻塞契约与 TLS 契约文档化。分期见实现记录「模型决议的实现影响」。

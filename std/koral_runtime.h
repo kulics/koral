@@ -465,6 +465,24 @@ void __koral_vt_yield_now(void);
 void __koral_dump_state(void);
 // Timed sleep on the scheduler timer (parks; does not block the carrier).
 void __koral_vt_sleep_ms(uint64_t ms);
+
+// Pollable kernel sources. eventfd/inotify/pidfd are Linux surfaces; on other
+// platforms they return ENOSYS. All blocking reads/waits park on the current
+// thread group's native poller rather than occupying its carrier.
+int64_t __koral_eventfd_create(uint64_t initial, int32_t flags);
+int64_t __koral_eventfd_read(int64_t fd, uint64_t* value);
+int64_t __koral_eventfd_write(int64_t fd, uint64_t value);
+int32_t __koral_eventfd_close(int64_t fd);
+int64_t __koral_inotify_init(int32_t flags);
+int32_t __koral_inotify_add_watch(
+    int64_t fd, const uint8_t* path, uint32_t mask);
+int32_t __koral_inotify_rm_watch(int64_t fd, int32_t watch);
+int64_t __koral_inotify_read(
+    int64_t fd, uint8_t* buffer, uint64_t capacity);
+int32_t __koral_inotify_close(int64_t fd);
+int64_t __koral_pidfd_open(uint32_t pid, int32_t flags);
+int32_t __koral_pidfd_wait(int64_t fd, int64_t timeout_ms);
+int32_t __koral_pidfd_close(int64_t fd);
 // (run_blocking compensation retired with the worker pool, 2026-12-03:
 // blocking a body stalls its thread group by contract -- long blocking calls
 // belong in Task.parallel.)

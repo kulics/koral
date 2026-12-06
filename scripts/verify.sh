@@ -625,7 +625,7 @@ fi
 
 # ── net reactor pins (P2a, virtual-thread-design.md P2) ───────────────────────
 # A would-block socket operation parks its virtual thread instead of pinning
-# the carrier OS thread: N connections run on the fixed worker pool. Drives
+# the carrier OS thread: N connections run on one carrier group. Drives
 # accept/connect/recv/send parking, timed waits, timer interleave, the
 # close-vs-wakeup race (deferred-close fd fence), and the 10k-connection
 # scale acceptance.
@@ -637,11 +637,31 @@ grep -q 'all_ok' "$WORK/net_reactor_pin.out" || {
   echo "net reactor pin failed (see $WORK/net_reactor_pin.out)" >&2; exit 1; }
 "$WORK/net_reactor_pin$EXE" close > "$WORK/net_reactor_pin_close.out" 2>&1 || {
   echo "net reactor pin failed: close-vs-wakeup race" >&2; exit 1; }
-if [ "$EXE" = "" ]; then ulimit -n 65536 2>/dev/null || true; fi
-"$WORK/net_reactor_pin$EXE" full > "$WORK/net_reactor_pin_full.out" 2>&1
-grep -q 'conn_ok=10000 conn_fail=0' "$WORK/net_reactor_pin_full.out" || {
-  echo "net reactor pin failed: 10k-connection scale acceptance (see $WORK/net_reactor_pin_full.out)" >&2; exit 1; }
+if [ "$WINDOWS" = "1" ]; then
+  # Windows uses WSA events bridged into the group's IOCP. Its useful target
+  # is ordinary client/server concurrency, not POSIX's 10k-server acceptance:
+  # retain a 5k correctness/performance gate without designing a wepoll clone
+  # solely for a secondary network platform.
+  "$WORK/net_reactor_pin$EXE" 5000 > "$WORK/net_reactor_pin_full.out" 2>&1
+  grep -q 'conn_ok=5000 conn_fail=0' "$WORK/net_reactor_pin_full.out" || {
+    echo "net reactor pin failed: 5k Windows scale acceptance (see $WORK/net_reactor_pin_full.out)" >&2; exit 1; }
+else
+  ulimit -n 65536 2>/dev/null || true
+  "$WORK/net_reactor_pin$EXE" full > "$WORK/net_reactor_pin_full.out" 2>&1
+  grep -q 'conn_ok=10000 conn_fail=0' "$WORK/net_reactor_pin_full.out" || {
+    echo "net reactor pin failed: 10k-connection scale acceptance (see $WORK/net_reactor_pin_full.out)" >&2; exit 1; }
+fi
 echo "net reactor pins OK"
+
+# Group-local poller source integration: socket migration between groups,
+# park-aware pipe/process waiting, and Linux eventfd/inotify/pidfd coverage.
+say "group poller source pins"
+clang -I std tests/runtime-cases/group_poller_pin.c std/koral_runtime.c \
+  -o "$WORK/group_poller_pin$EXE" -Wno-everything -O1 $LINK_LIBS
+"$WORK/group_poller_pin$EXE" > "$WORK/group_poller_pin.out"
+grep -q 'all_ok' "$WORK/group_poller_pin.out" || {
+  echo "group poller pin failed (see $WORK/group_poller_pin.out)" >&2; exit 1; }
+echo "group poller source pins OK"
 
 # ── group model pin (2026-12-03 model guards) ────────────────────────────────
 # Bodies never migrate (thread stability), a parallel thread outlives its

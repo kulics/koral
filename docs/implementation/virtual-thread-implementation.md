@@ -12,7 +12,7 @@
 - **足栈核心与三平台后端**：`__koral_VtCtx` / 切换 / 创建 / 销毁；Win64 asm + 手工 TEB、x86_64 SysV、arm64 AAPCS64；溢出报告（trampoline SEH 帧 / altstack + 栈界登记）。
 - **park 型等待层**：换出协议（park_state 三值 + 收尾器）与无隙等待（check-then-sleep 同锁）两条协议原样；Mutex hand-off、Condvar、SharedMutex、Timer/sleep、`Thread.wait/try_wait` 的 park 实现全部沿用——只有「unpark 后进哪个队列」变（见改造）。
 - **身份与句柄**：统一 `KoralThreadHandle`、id/名字随执行体、join/try_wait/detach、`ensure_bound` 惰性绑定 foreign 入口。
-- **网络 reactor 与定时器线程**：fd 注册表、延迟 close 篱笆、poll/WSAPoll + UDP 踢醒、最小堆计时线程——角色变为「组间唤醒源」。
+- **组内 poller 与定时器线程**：fd/handle 注册表和延迟 close 篱笆保留；组线程在本组空队列时自行等待 epoll（Linux）/ kqueue（macOS、BSD）/ IOCP（Windows），定时器仍是最小堆线程并把唤醒投回目标组。pipe、eventfd、inotify、pidfd/进程句柄复用同一注册表。
 - **bug 类 1–9 的全部修复**（见踩坑清单）——与调度拓扑无关，持续有效。
 
 ### 退役
@@ -22,7 +22,7 @@
 | `pin_current_thread` / `unpin_current_thread`（`__koral_thread_pin/_unpin` + std/async 封装） | 退役。迁移没了、TLS 稳定了，坑不存在 |
 | `Task.set_os_thread()` builder 旋钮 | 退役。语义 = `Task.parallel` 旧名 |
 | `run_blocking` 补偿（temp worker 机制、`g_temp_*` 三件） | 退役。补偿对象「共享池」不存在；阻塞改为分档契约 |
-| getaddrinfo / waitpid 族 / read_all_pipes 的自动补偿包装 | 改契约（「会阻塞本线程组」）+ 出路 `Task.parallel` |
+| getaddrinfo 的自动补偿包装 | 改契约（「会阻塞本线程组」）+ 出路 `Task.parallel` |
 | 唤醒即迁移 / 全局运行队列 / `KORAL_WORKERS` | 退役。队列拓扑改每线程组（见改造）；池配置转库层池模块 |
 | `spawn_vthread`（池化 intrinsic） | 退役。被 concurrent 创建 intrinsic 替代 |
 
@@ -36,13 +36,13 @@
 ### 落地记录（2026-12-04：S1–S4 全部实施）
 
 **S1 模型翻转（一体落）——已实施**
-- 运行时（`std/koral_runtime.c`）：每线程组队列（`__koral_Group`：本组 runqueue + 活体计数 + 组条件变量；`__koral_VtCtx.home` 挂组，`home == NULL` = foreign 入口）；`__koral_spawn_parallel`（新 OS 线程 + 组循环 + 首体，线程栈与体栈同策略大小）/ `__koral_spawn_concurrent`（本组入队）；`__koral_group_loop`（组空回收线程；main 形态 = entry 完成即回、硬截止）；unpark 落本组 + 踢该组线程（每组一条件变量，收尾器入队免踢——本线程自消费）；park 协议（换出/无隙等待）与 timer/reactor 原样。worker 池、全局队列、迁移、temp worker、`KORAL_WORKERS` 全数移除。
+- 运行时（`std/koral_runtime.c`）：每线程组队列（`__koral_Group`：本组 runqueue + 活体计数 + 组条件变量 + 惰性 poller；`__koral_VtCtx.home` 挂组，`home == NULL` = foreign 入口）；`__koral_spawn_parallel`（新 OS 线程 + 组循环 + 首体，线程栈与体栈同策略大小）/ `__koral_spawn_concurrent`（本组入队）；`__koral_group_loop`（组空回收线程；main 形态 = entry 完成即回、硬截止）；unpark 落本组并同时踢 condvar/poller；空队列时组线程直接等待本组 poller，park 协议不变。worker 池、全局队列、全局 reactor、迁移、temp worker、`KORAL_WORKERS` 全数移除。
 - **main 入口统一为「组建组 + 派体 + 组循环」**（in-place 特例随之消失；main 体恒跑足栈）。foreign/ad-hoc 入口保持承载阻塞等待路径，`Task.concurrent` 从无组上下文调用 = panic（出路 `Task.parallel`）——裸 C main 之于测试同理（钉用组根包装承载整测）。
 - 编译器双镜像：`spawn_thread`/`spawn_vthread` intrinsic → `spawn_parallel`/`spawn_concurrent`（MIR/TypedIntrinsic 节点、名称表、emit C 符号全链同批，两侧零残留）。
 - std/async：`Task.parallel(f: sendable () -> Void)` / `Task.concurrent(f: () -> Void)` 类函数构造器（kind 在构造处由**参数类型**区分，`Task.new`/`set_os_thread` 退役）；`run_parallel_task` / `run_concurrent_task`（`run_task` 退役）；`pin_current_thread`/`unpin_current_thread` 退役。**类型门零新检查**：门 = 参数类型（现有 run_task 调用点本就过 sendable 门，纯改名迁移）；管道内部统一普通闭包（sendable→普通逐宽安全），门在公开构造器一处。
 
 **S2 退役清算 + 契约——已实施**
-`getaddrinfo`/`waitpid 族`/`read_all_pipes` 去 run_blocking 括号（改契约注释）；`__koral_thread_pin/_unpin`、run_blocking temp 机制（`g_temp_*`）删除；`KORAL_WORKERS` 读取删除。
+`getaddrinfo` 去 run_blocking 括号（改契约注释）；`waitpid 族` 改进程事件、`read_all_pipes` 改组 poller 等待；`__koral_thread_pin/_unpin`、run_blocking temp 机制（`g_temp_*`）删除；`KORAL_WORKERS` 读取删除。
 
 **S3 钉重铸 + 新钉——已实施**
 - 重铸：`task_churn_pin`（改 `__koral_spawn_parallel`，bug 类 9 守卫与 40 发电池照旧）、`vthread_println_pin`/`vthread_sched_pin`/`net_reactor_pin`（组根包装：裸 C main 无组，整测以 parallel 根体承载；net 钉的两处**裸 `__koral_vt_swap_to` 直切**改 spawn+轮询——该 idiom 是 P0 时代产物，与组循环记账冲突，会挂死）；
@@ -106,9 +106,15 @@
 - **spawn 分流**：`Task` 加 `set_os_thread` 开关（2026-12-03 退役，并入 `Task.parallel`）——`spawn_thread` 与 `spawn_vthread` 两个 intrinsic（后者 2026-12-03 退役，改 concurrent 形态）；koralc + compiler-reference 两侧镜像，穷尽检查当站点清单，套件裁判。
 - **钉**：p1b 冒烟（池化 + 独立线程 + 身份 + park join）Windows 10/10、WSL 10/10。
 
-## P2a（2026-12-02，已落地）：网络 reactor —— 万级连接验收过闸
+## P2a/P2c（2026-12-02 起，2026-12-06 组内 poller 收口）：万级连接验收过闸
 
-would-block 的 socket 操作挂起虚拟线程而不是占住承载线程；`__koral_socket_*` 拼写与返回契约逐字不变。reactor 线程 + fd 注册表（等待队列 + 引用计数 + closed 标记），后端 poll(POSIX)/WSAPoll(Windows) + 自连 UDP 踢醒；close 竞态篱笆（真实 close 延迟到末引用，fd 号不可复用）；connect 完成 = 写就绪 + `SO_ERROR`；`wait_readable` 先 0 超时探测。钉：`tests/runtime-cases/net_reactor_pin.c`（超时语义、1024 并发回显、定时器交错、close 竞态、**10000 连接验收双平台 conn_ok=10000/10000**）。踩坑：客户端顺序 close 的 TIME_WAIT 挤爆临时端口（Windows ~16k）→ `SO_LINGER(0)` + `SO_REUSEADDR` + 新 fd 重试 + backlog 16384。
+would-block 的 socket 操作挂起虚拟线程而不是占住承载线程；`__koral_socket_*` 拼写与返回契约逐字不变。进程已无全局 reactor 线程：每个 `__koral_Group` 首次 I/O 等待时惰性建本组 poller，空 runqueue 的组线程直接阻塞在 epoll/kqueue/IOCP；外组 unpark 和定时器只向目标组的 kick 描述符/完成端口投事件。yield-only 队列永不真空时，组循环在每次派发前做一次非阻塞收割，避免 CPU 兄弟饿死已就绪 I/O。
+
+注册表从 socket 专用改为公共 source：socket、pipe、eventfd、inotify、pidfd 和进程退出共享 waiter 队列、generation、引用计数与 closed 篱笆。注册归等待者的 home group；空闲注册在该次等待结束后立即撤销，所以 socket 跨组传递时第一次真正等待就登记到新组。close 仍把真实系统关闭延迟到末引用，避免 fd 号复用盗领旧事件；connect 完成 = 写就绪 + `SO_ERROR`；`wait_readable` 先零超时探测。
+
+平台路径：Linux = `epoll` + `eventfd` kick/pidfd；macOS/BSD = `kqueue`，文件 fd 用 `EVFILT_READ/WRITE`，子进程用 `EVFILT_PROC`；Windows = 组专属 IOCP，socket 事件与进程句柄通过 `RegisterWaitForSingleObject` 汇入完成端口。Windows 子进程捕获管道改为一端继承、父端带 `FILE_FLAG_OVERLAPPED` 的命名管道，`ReadFile`/`WriteFile` 的完成同样走组 IOCP。POSIX 管道置非阻塞；两类管道均不再启动每流读线程。
+
+钉：`tests/runtime-cases/net_reactor_pin.c`（超时语义、1024 并发回显、定时器交错、close 竞态；POSIX `full` 验 10000，Windows 用 5000 作为合理服务规模门槛）和 `tests/runtime-cases/group_poller_pin.c`（socket 跨组、park 化 pipe/process、Linux eventfd/inotify/pidfd）。Windows 没有照搬 wepoll：socket 继续通过每 fd 的 WSA event → 组 IOCP 兼容桥，进程句柄和 overlapped pipe 也落 IOCP；这足够覆盖普通客户端/低万级服务负载，不为次要网络平台额外维护一套 epoll 兼容层。踩坑：客户端顺序 close 的 TIME_WAIT 挤爆临时端口（Windows ~16k）→ `SO_LINGER(0)` + `SO_REUSEADDR` + 新 fd 重试 + backlog 16384。
 
 ## P2b（2026-12-02，已落地；pin 面 2026-12-03 退役）
 
@@ -118,8 +124,8 @@ would-block 的 socket 操作挂起虚拟线程而不是占住承载线程；`__
 ## P3（2026-12-02，已落地；补偿面 2026-12-03 转契约）
 
 - **补偿修复**（P1a 遗留真 bug）：`run_blocking` 临时 worker「下个空闲循环退场」只有注释没有检查——每次调用泄漏一线程。改为「并发阻塞数 = 临时工数」不变量。**机制随 run_blocking 退役**，不变量写法留档。
-- **自动补偿的粗粒度长尾**：`getaddrinfo` / `waitpid 族` / `read_all_pipes` 内部包 `run_blocking`——**2026-12-03 改契约**（「会阻塞本线程组」+ `Task.parallel` 出路）。
-- **契约（文档化）**：阻塞 fd 上的读写占住本线程组；无界流走 socket（reactor 挂起）或 `Task.parallel`。
+- **自动补偿的粗粒度长尾**：`getaddrinfo` 原先由 `run_blocking` 包装——**2026-12-03 改契约**（「会阻塞本线程组」+ `Task.parallel` 出路）；`waitpid 族` 与子进程 pipe 在 2026-12-06 改为 poller 挂起，不再属于不可挂起长尾。
+- **契约（文档化）**：仍只作用于普通同步文件 IO/DNS/foreign 长调用；socket、pipe、eventfd、inotify、pidfd 和进程退出均走组 poller，不会占住本组。
 - **观测面**：设计未定契约，仍未做。
 
 ## 已收口（2026-12-03）：任务/计时搅动下的低频堆/栈破坏 = bug 类 9

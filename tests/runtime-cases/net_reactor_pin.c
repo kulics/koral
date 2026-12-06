@@ -18,7 +18,9 @@
 //                 (error, not hang) — the close-vs-wakeup race is THE classic
 //                 reactor bug class (fd reuse must not steal a wakeup).
 //
-// Mode (argv[1]): none = 1..4 at N=1024 (fast, in verify.sh); "full" = N=10000
+// Mode (argv[1]): none = 1..4 at N=1024 (fast, in verify.sh);
+// "full" = N=10000 (POSIX acceptance); decimal mode pins another count
+// (Windows uses 5000 in verify.sh rather than maintaining a wepoll clone).
 // (the design's scale acceptance); "close" = case 5 alone.
 //
 // Echo topology is loopback TCP: a listener vthread accepts, each connection
@@ -170,6 +172,7 @@ static volatile int g_close_ok = 0;
 
 // One connection's server half: read one line, echo it back, close.
 static void echo_conn(void* arg) {
+    __koral_thread_set_name((uint8_t*)"echo-server", 11);
     int64_t fd = (int64_t)(intptr_t)arg;
     uint8_t buf[64];
     for (;;) {
@@ -191,6 +194,7 @@ static void echo_conn(void* arg) {
 
 // The listener: accept N connections, hand each to its own vthread.
 static void echo_listener(void* arg) {
+    __koral_thread_set_name((uint8_t*)"listener", 8);
     int64_t lfd = (int64_t)(intptr_t)arg;
     for (int i = 0; i < 1000000; i++) {
         int64_t cfd = __koral_socket_accept(lfd, NULL, NULL);
@@ -219,6 +223,7 @@ static void echo_listener(void* arg) {
 // failure only surfaces at the first I/O (EPIPE on send / ECONNRESET on
 // recv). A production client retries; a broken reactor fails every episode.
 static void echo_client(void* arg) {
+    __koral_thread_set_name((uint8_t*)"echo-client", 11);
     uint8_t* addr = (uint8_t*)arg;
     for (int episode = 0; episode < 25; episode++) {
         int64_t fd = -1;
@@ -460,6 +465,12 @@ static int test_main(int argc, char** argv) {
     }
 
     int n = (strcmp(mode, "full") == 0) ? 10000 : 1024;
+    if (mode[0] >= '0' && mode[0] <= '9') {
+        int requested = atoi(mode);
+        if (requested > 0) {
+            n = requested;
+        }
+    }
 
     // Timeout + mixed cases ride their own contexts before the scale run.
     {
