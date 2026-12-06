@@ -263,17 +263,16 @@
 // Given Declarations (Type Implementations)
 // ============================================================================
 
-<given-decl> ::= "given" <decl-qualifier>? <generic-params>? <type> (":" <type>)? "{" <given-member>* "}" ";"
+<given-decl> ::= "given" <generic-params>? <type> (":" <type>)? "{" <given-member>* "}" ";"
 // A generic type constructor cannot be used bare as the target:
 // `given Box { ... }` is an error. A family spells and applies its binders
 // (`given[T: Any] Box[T] { ... }`); one concrete instance spells
 // `given Box[Int] { ... }`.
-// `given` 只接受 `intrinsic`（实现在编译器里）。`given intrinsic T { ... };`
 // `given` 不接受访问修饰符（`public given ...` 报
 // "Access modifier on given declaration is not supported"）。
 // trait conformance 由 `:` 引入：`given List[T]: Iterator[T] { ... };`
 <given-member> ::= <access-modifier>? "unsafe"? <identifier> <generic-params>? "(" <method-param-list>? ")" ":" <type-annotation> "=" <expression> ";"
-                 | <access-modifier>? "unsafe"? <identifier> <generic-params>? "(" <method-param-list>? ")" ":" <type-annotation> ";"  // body-less, `given intrinsic` only
+                 | <access-modifier>? "unsafe"? "intrinsic" <identifier> <generic-params>? "(" <method-param-list>? ")" ":" <type-annotation> ";"
 // `unsafe` 在可见性之后、名字之前（docs/design/unsafe-design.md §B）：调用该
 // 方法需要 `unsafe` 上下文；与 trait 需求同标（双向）。
 // 成员可见性元数据在签名遍登记、先于任何函数体检查：使用点出现在 `given`
@@ -286,7 +285,8 @@
 // 1) `given Type { members }` 为类型固有实现
 // 2) `given Type: Trait { members }` 为 trait 实现
 // 普通 `given` 方法必须带函数体和显式返回类型（少写返回类型会报
-// "Missing return type"）；无函数体的形式只属于 `given intrinsic`。
+// "Missing return type"）；`intrinsic` 成员无函数体。一块 `given` 当前不能
+// 混合实现成员与 intrinsic 成员；旧 `given intrinsic T` 已删除。
 
 // ============================================================================
 // Generic Parameters
@@ -355,13 +355,9 @@
 <foreign-function-type> ::= "foreign" <function-type>
 
 <type-prefix> ::= "*" "mutable"?
-               | "?"
                | "sendable"
 // *T          — read-only pointer
 // *mutable T  — mutable pointer
-// ?T          — weak reference（`?*T` 是已删旧拼法，报
-//               `Weak reference syntax is '?T', not legacy '?*T'`；产生式
-//               结构上叠得出来，语义拒绝）
 // sendable T  — `sendable` 前缀限定（concurrency-design.md）：只对函数类型
 //               （`sendable (A) -> R`）成立，其余类型报错（`sendable Trait`
 //               已删除——trait 共享性由 `trait sendable` 声明携带）；转换放宽
@@ -673,18 +669,17 @@
 // ============================================================================
 
 <cast-expression> ::= <prefix-expression> ("as" <type>)*
-// `as` 强转（expression cast）。目标类型**只有两种**：指针、弱引用。
+// `as` 强转（expression cast）。目标类型只有指针及指针/整数地址互转。
 //   p as *T            指针重解释（`*mutable T` 可直接看作 `*T`；换元素类型也是一步）
 //   u as *Int          整数地址 -> 指针
 //   p as UInt          指针 -> 整数地址（两个方向都走 `as`）
-//   b as ?T            弱句柄包装（T 须声明 `type mutable`，源须正好是 T）
 // trait object upcast **不**走 `as`，写调用形 `Trait(e)`（见 <type-head-expression>）。
 //   `x as Drawable` -> `Construction is written 'Type(args)', not 'expr as Type'`
-//   `x as String`   -> `'as' casts to pointer or weak types`
+//   `x as String`   -> `'as' casts to pointer types`
 //   `x as Int`      -> `Numeric conversion is written 'Type(expr)', not 'expr as Type'`
-// 指针 / 弱目标的旧调用拼法一律拒绝（别名目标的 `as` 合法：`u as MyPtr`）：
-//   `MyPtr(u)` / `(*Int)(u)` / `(?Box)(b)`
-//     -> `Pointer and weak casts are written 'expr as Type', not 'Type(expr)'`
+// 指针目标的调用拼法一律拒绝（别名目标的 `as` 合法：`u as MyPtr`）：
+//   `MyPtr(u)` / `(*Int)(u)`
+//     -> `Pointer casts are written 'expr as Type', not 'Type(expr)'`
 //   `UInt(p)`（数值目标 + 指针源）
 //     -> `Pointer and integer casts are written 'expr as Type', not 'Type(expr)'`
 // 优先级：松于前缀算子（`&x as *T` 是 `(&x) as *T`；`*p as *Int` 是 `(*p) as *Int`），
@@ -703,16 +698,11 @@
                       | <when-expression>
                       | "-" <prefix-expression>
                       | "~" <prefix-expression>
-                      | "?" <prefix-expression>
                       | "*" <prefix-expression>
                       | "&" "mutable"? <prefix-expression>
                       | <postfix-expression>
 // Prefix operators -- always operators, never type-constructor spellings.
-// They take the WHOLE postfix chain as their operand: `?Foo.bar()` is
-// `?(Foo.bar())`, `*Int(u)` is `*(Int(u))`, `?Box(b)` is `?(Box(b))`. The old
-// cast spellings have no grammatical standing; they get the natural
-// operator-semantics errors of these readings, not a migration message.
-// - ?expr upgrades a weak reference to Option[T]
+// They take the WHOLE postfix chain as their operand: `*Int(u)` is `*(Int(u))`.
 // - *expr dereferences raw pointers
 // - & expr / &mutable expr form raw pointers
 // Mutability/addressability checks are semantic, not grammar-level.
@@ -736,8 +726,7 @@
 //  parser/core_expressions.koral:parse_postfix_suffixes）。
 //
 //   **类型形状**（与 <type> 的文法逐条对齐）：
-//     类型前缀：`?`、`*` [`mutable`]（前缀可嵌套是解析形状；
-//     weak 现行拼写是 `?T`，`?*T` 是已删旧拼写）
+//     类型前缀：`*` [`mutable`]、`sendable`
 //     类型头  ：`Self`、首字母大写的标识符、`(` <type-list> `)` `->` <type>、
 //               分组 `(` <type> `)`（`->` 在 `)` 后是函数类型，否则分组）
 //     类型头后可跟 `[` <type-list> `]`
@@ -1213,7 +1202,7 @@
 // The null-pointer literal (a hard keyword, like true / false). It joins an
 // expected `*T` / `*mutable T` (any pointee, including type parameters);
 // unconstrained `null` is an inference error. `null as UInt` is the zero
-// address; `null as ?T` is a weak referent error.
+// address.
 <null-literal> ::= "null"
 
 // ============================================================================

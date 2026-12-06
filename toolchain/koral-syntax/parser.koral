@@ -1126,7 +1126,8 @@ given CstParser {
     };
 
     /// The `foreign` / `intrinsic` qualifiers written immediately after a
-    /// declaration's keyword -- `let foreign`, `type foreign`, `given intrinsic`.
+    /// declaration's keyword -- `let foreign`, `type foreign`. A given
+    /// intrinsic marker belongs to the individual member.
     /// They qualify the thing being declared, so they sit in the slot right
     /// after the keyword, the slot `type mutable` and `let mutable` established.
     /// Access modifiers stay in the prefix slot.
@@ -1348,20 +1349,9 @@ given CstParser {
             return .Ok(.Ptr(inner, ptr_kw));
         };
         if self.check(.KwWeakref()) then {
-            let kw = self.eat();
-            // The legacy `?*T` weak spelling is rejected at the type, where the
-            // compiler rejects it -- not at the lexer, which would also kill
-            // `?*p` in expression position (an upgrade chain).
-            if self.check(.Star()) then {
-                return .Error(
-                    "Parse error: Weak reference syntax is '?T', not legacy '?*T'",
-                );
-            };
-            // `?` takes a type and nothing else: `?mutable T` is not a spelling
-            // (weak capability is a `mutable` type-parameter constraint plus
-            // `?T`, not a mutable weak reference). `mutable` fails as a type.
-            let inner = self.parse_type_node() or return;
-            return .Ok(.Weakref(inner, kw));
+            return .Error(
+                "Parse error: Weak references are written 'Weak[T]'; construct one with Weak[T].downgrade(value)",
+            );
         };
 
         // Fixed array: `[N]Type` (grammar.bnf <fixed-array-type>). N is a
@@ -2305,7 +2295,7 @@ given CstParser {
     ///   `p * q as *T`    == `p * (q as *T)`
     ///   `p as *Int == q` == `(p as *Int) == q`
     ///
-    /// `as` takes a full `<type>`: `*T`, `*mutable T`, `?T`, `Trait[Int]`,
+    /// `as` takes a full `<type>`: `*T`, `*mutable T`, `Trait[Int]`,
     /// an alias. The cast result takes no postfix suffixes -- a method call on
     /// one takes parentheses, `(self as *T).equals(...)`, and `x as *T.m()`
     /// leaves `.m()` a stray token.
@@ -2375,14 +2365,10 @@ given CstParser {
             return .Ok(.Deref(op, operand));
         };
 
-        // A leading `?` is ALWAYS the weak-upgrade operator (`?expr` upgrades
-        // a weak reference to `Option[T]`). `?T(x)` parses as `?(T(x))`; bare
-        // `?T` is an upgrade chain over a type-as-value. Weak construction is
-        // written `expr as ?T`.
         if self.check(.KwWeakref()) then {
-            let op = self.eat();
-            let operand = self.parse_prefix() or return;
-            return .Ok(.Upgrade(op, operand));
+            return .Error(
+                "Parse error: Weak references are upgraded with 'weak.upgrade()'; '?' is no longer weak syntax",
+            );
         };
 
         // Address-of: &expr, &mutable expr
@@ -3662,29 +3648,10 @@ given CstParser {
             return .Ok(.MutVariable(mut_kw, name));
         };
 
-        // Weak-reference unpacking: `?name` / `?TypeName(name)`.
-        // Lowercase after `?` is a bare binding; a type name is a typed binding
-        // whose target type is checked.
         if self.check(.KwWeakref()) then {
-            let question = self.eat();
-            let name = self.expect_ident("weak binding name") or return;
-            if self.is_type_start(name) then {
-                // `?TypeName(name)` -- typed binding with a target type check.
-                let lp = self.expect(.LParen(), "'('") or return;
-                let bind = self.expect_ident("weak binding name") or return;
-                let rp = self.expect(.RParen(), "')'") or return;
-                return .Ok(
-                    .WeakBinding(
-                        question,
-                        bind,
-                        .Some(lp),
-                        .Some(CstType.Named(name)),
-                        .Some(rp),
-                    ),
-                );
-            };
-            // `?name` -- bare binding.
-            return .Ok(.WeakBinding(question, name, .None(), .None(), .None()));
+            return .Error(
+                "Parse error: Weak binding patterns are removed; upgrade first and match the Option",
+            );
         };
 
         // Enum case: .Name(args) -- the parens are written even when empty
@@ -5126,7 +5093,7 @@ given CstParser {
         // = body → function
         if self.check(.Eq()) then {
             // An intrinsic is compiler-resident: its function carries no body,
-            // and a `given intrinsic` member is a signature only.
+            // and an `intrinsic` given member is a signature only.
             if has_intrinsic and lp is .Some(_) then {
                 return .Error(
                     "Parse error: intrinsic function declaration should not have body",
@@ -5164,7 +5131,7 @@ given CstParser {
         };
 
         // No `=` means no body. That is legal for a `foreign` or `intrinsic`
-        // declaration and for a body-less `given intrinsic` member -- and
+        // declaration and for a body-less `intrinsic` given member -- and
         // nowhere else: everything else must continue with `=`.
         if mods.count() > 0 then {
             // Hardening rule (docs/design/unsafe-design.md §E): a body-less
@@ -5198,7 +5165,7 @@ given CstParser {
         };
 
         if in_member_context and allow_bodyless_member and lp is .Some(_) then {
-            // A body-less `given intrinsic` member: the definition lives in
+            // A body-less `intrinsic` given member: the definition lives in
             // the compiler.
             return .Ok(
                 .ForeignDecl(vis, mods, cname, let_kw, unsafe_kw, mut_kw, gp, .Some(name), lp, params, rp, ret),
@@ -5933,18 +5900,13 @@ given CstParser {
             );
         };
         let kw = self.expect(.KwGiven(), "'given'") or return;
-        // `intrinsic` sits immediately after `given`: `given intrinsic Int`.
         let mods = self.eat_kind_modifiers();
         self.validate_kind_modifiers(mods) or return;
-        // Only `given intrinsic` members may stand body-less (the definition
-        // lives in the compiler).
-        let mutable mut_allow_bodyless = false;
         for m in mods then {
-            when m in {
-                .KwIntrinsic() then {
-                    mut_allow_bodyless = true;
-                },
-                _ then {},
+            if m is .KwIntrinsic() then {
+                return .Error(
+                    "Parse error: Mark intrinsic methods individually inside a given block; write 'intrinsic name(...): Type;'",
+                );
             };
         };
         let gp = self.parse_generic_params() or return;
@@ -5962,7 +5924,7 @@ given CstParser {
         };
 
         let lb = self.expect(.LBrace(), "'{'") or return;
-        let members = self.parse_member_items(mut_allow_bodyless) or return;
+        let members = self.parse_member_items(false) or return;
         let rb = self.expect(.RBrace(), "'}'") or return;
         return .Ok(
             .Given(vis, mods, kw, gp, target, as_kw, trait_type, lb, members, rb),
@@ -6028,11 +5990,14 @@ given CstParser {
         if self.check(.KwUnsafe()) then {
             unsafe_kw = .Some(self.eat());
         };
-        // Generic params and name are handled by finish_func_or_var. Members
-        // carry no `foreign` / `intrinsic` qualifiers.
+        let mutable mods = List[Token].new();
+        if self.check(.KwIntrinsic()) then {
+            mods.push(self.eat());
+        };
+        // Generic params and name are handled by finish_func_or_var.
         return self.finish_func_or_var(
             vis,
-            List[Token].new(),
+            mods,
             .None(),
             .None(),
             unsafe_kw,

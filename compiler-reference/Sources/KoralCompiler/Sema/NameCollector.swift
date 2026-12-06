@@ -348,10 +348,11 @@ public class NameCollector: CompilerPass {
                 nameSpan: span,
                 isStdLib: isStdLib
             )
-        case .intrinsicTypeDeclaration(let name, let typeParameters, _, let span, let nameSpan):
+        case .intrinsicTypeDeclaration(let name, let typeParameters, let access, let span, let nameSpan):
             try collectIntrinsicTypeDeclaration(
                 name: name,
                 typeParameters: typeParameters,
+                access: access,
                 span: span,
                 nameSpan: nameSpan,
                 isStdLib: isStdLib
@@ -735,6 +736,7 @@ public class NameCollector: CompilerPass {
     private func collectIntrinsicTypeDeclaration(
         name: String,
         typeParameters: [TypeParameterDecl],
+        access: AccessModifier,
         span: SourceSpan, nameSpan: SourceSpan,
         isStdLib: Bool
     ) throws {
@@ -765,7 +767,7 @@ public class NameCollector: CompilerPass {
             name: name,
             kind: defKind,
             sourceFile: currentSourceFile,
-            access: .internal,
+            access: access,
             packageID: currentPackageID,
             span: span
         )
@@ -777,14 +779,14 @@ public class NameCollector: CompilerPass {
                 name: name,
                 kind: .structure,
                 typeParameters: typeParameters,
-                access: .internal
+                access: access
             )
         } else {
             collectedTypes[qualifiedName] = CollectedTypeInfo(
                 defId: defId,
                 name: name,
                 kind: .structure,
-                access: .internal,
+                access: access,
                 isPrivate: false,
                 sourceFile: currentSourceFile,
                 modulePath: currentModulePath

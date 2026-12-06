@@ -107,7 +107,8 @@ struct __koral_WeakRef { void* control; };   // 1 字，存 control 地址
 理由：**payload 可能已经销毁**，而 weak 仍要能查 `strong_count` 判断能否 upgrade。
 这也与 niche 表里的 `__koral_WeakRef | control == NULL` 一致。
 
-（用户 API 是 `x as ?T` 构造、`?expr` 升级；下面两个名字是 **C 运行时内部**
+（用户 API 是 `Weak[T].downgrade(x)` / `Weak[T].empty()` 构造、
+`weak.upgrade()` 升级；下面两个名字是 **C 运行时内部**
 `__koral_downgrade_ref` / `__koral_upgrade_ref`，不是用户可调函数。）
 
 - `__koral_downgrade_ref(p)` → `w.control = __koral_control_of(r.ptr); __koral_weak_retain(w.control);`
@@ -290,7 +291,7 @@ existential 内联缓冲没有收益。
 
 1. `dtor` 改成 vtable 索引 —— 头再省 4 B，但每个托管类型多一张表。
 2. 静态字面量按内容去重 —— 需要先量字面量数量。
-3. `?Trait`（`TraitWeakRef`，16 B）收到 1 字 —— 需要 vtable 另存，与「不用扁平布局」
+3. `Weak[Trait]`（`TraitWeakRef`，16 B）收到 1 字 —— 需要 vtable 另存，与「不用扁平布局」
    的取向一致但要多一张侧表。
 4. 小容器 / 指针打标（步骤 4c）。
 

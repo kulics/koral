@@ -121,9 +121,9 @@ let parse_source(text: String): Result[CstFile] = {
 /// Whether `d` reaches a module page. A top-level declaration must say
 /// `public`. A `given` never can (grammar.bnf <given-decl>), so it is part of
 /// the story only when the thing it extends is one a consumer can name -- a
-/// `public` type (`given BufReader[R]`, `given Int: Add[Int]`) or trait (the
-/// trait-tool block `given Ord { ... }`), or a language-level shape like
-/// `*T` / `?T` that every consumer spells for themselves. A `given` for a
+/// `public` type (`given BufReader[R]`, `given Int: Add[Int]`, `given Weak[T]`)
+/// or trait (the trait-tool block `given Ord { ... }`), or a language-level
+/// shape like `*T`. A `given` for a
 /// module-internal type is implementation detail, and printing it would leak
 /// that type's name into the public docs.
 let decl_is_shown(d: CstDecl, public_types: List[String]): Bool = when d in {
@@ -138,7 +138,7 @@ let decl_is_shown(d: CstDecl, public_types: List[String]): Bool = when d in {
 
 /// The nominal name at the head of a `given` target: `Box` for `Box[R]`, seen
 /// through `mutable` / parenthesized wrappers. `None` when the target names
-/// no nominal type -- a pointer (`*T`), a weak reference (`?T`), a function
+/// no nominal type -- a pointer (`*T`), a function
 /// type, `Self` -- where the shape itself is language-level and no module
 /// declaration stands behind the name.
 let target_type_name(t: CstType): Option[String] = when t in {
@@ -632,16 +632,22 @@ let run_self_test(): Void = {
     };
     t.contains("commented field list keeps its fields", comment_text, "length: Int");
 
-    // Weak references (`?T`) and default values (`name: T = literal`) are part
-    // of a signature's meaning. Both have been dropped here before.
+    // Weak signatures and default values (`name: T = literal`) are part of a
+    // signature's meaning. Both have been dropped here before.
     let weak_text = render_all(
-        "public let intrinsic downgrade[T: mutable](val: T): ?T;\n" + "public let intrinsic upgrade[T: mutable](val: ?T): Option[T];\n",
+        "public type intrinsic Weak[T: mutable];\n"
+            + "given[T: mutable] Weak[T] {\n"
+            + "public intrinsic downgrade(value: T): Weak[T];\n"
+            + "public intrinsic upgrade(self): Option[T];\n"
+            + "public intrinsic empty(): Weak[T];\n};\n",
     ) or let e in {
         eprintln("SELF-TEST FAIL: could not render weak refs: \(e.message())");
         exit(1);
     };
-    t.contains("weak return type", weak_text, "downgrade[T: mutable](val: T): ?T;");
-    t.contains("weak parameter type", weak_text, "upgrade[T: mutable](val: ?T): Option[T];");
+    t.contains("weak type", weak_text, "type intrinsic Weak[T: mutable];");
+    t.contains("weak downgrade", weak_text, "downgrade(value: T): Weak[T];");
+    t.contains("weak upgrade", weak_text, "upgrade(self): Option[T];");
+    t.contains("weak empty", weak_text, "empty(): Weak[T];");
 
     let default_text = render_all(
         "public trait Reader {\n" + "    read(self, into: List[UInt8] =, span: Range[Int] = ...): Result[Int];\n" + "};\n" + "public type Span(public length: Int = 0, public label: String = \"x\");\n",

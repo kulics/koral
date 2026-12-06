@@ -322,14 +322,13 @@ let c: Int32 = Int32(a);        // Int -> Int32
 let d: UInt8 = UInt8(255);      // Int -> UInt8
 ```
 
-Pointer reinterpretation and weak construction use a different spelling,
-`expr as Type` (see [Raw Pointer Types](#raw-pointer-types)): `p as *T`,
-`u as *Int`, `p as UInt`, `b as ?T` — an `as` target is pointer or weak only.
+Pointer reinterpretation uses `expr as Type` (see [Raw Pointer Types](#raw-pointer-types)):
+`p as *T`, `u as *Int`, `p as UInt` — an `as` target is pointer or integer.
 `Type(expr)` is numeric conversion, construction (`Point(1, 2)`), and
 trait-object upcasting (`Drawable(c)`); `Bool(x)` and `String(x)` are errors
 (`Type does not support cast`), a numeric `as` is an error (`Numeric
 conversion is written 'Type(expr)', not 'expr as Type'`), and any other `as`
-target is refused (`'as' casts to pointer or weak types`).
+target is refused (`'as' casts to pointer types`).
 
 There is only one conversion spelling, and the **target type decides the
 policy**. The integers form three parallel families — ten types each, same
@@ -1812,7 +1811,7 @@ declaration can implement it, and the compiler decides whether a type satisfies
 it from the type's own declaration.
 
 - `T: mutable` — the subject must have been declared `type mutable`. This is what
-  weak references require (`x as ?T` / `?expr` spell it).
+  the `Weak[T]` type requires.
 - `T: foreign` — the subject's representation is fixed outside Koral's layout
   freedom and may cross the FFI boundary: a built-in scalar, a `*` /
   `*mutable` pointer (to one of these, or to `Void` — C's `void*`), or a
@@ -2016,16 +2015,19 @@ retention valve for a window that must be kept long-term.
 
 #### Weak References
 
-Weak references do not keep the referent alive. They are written as `?T` and are only valid for types that satisfy the `mutable` constraint.
+Weak references do not keep the referent alive. They are the generic intrinsic
+type `Weak[T]`, and are only valid for types that satisfy the `mutable` constraint.
 
-Use `x as ?T` to construct a weak reference (a handle wrap, not a bit reinterpretation). Use `?expr` to upgrade: the result is `Option[T]` — `.Some(v)` when the object is still alive, `.None()` when it is dead.
+Use `Weak[T].downgrade(x)` to construct one. Use `weak.upgrade()` to attempt an
+upgrade: the result is `Option[T]` — `.Some(v)` when the object is alive,
+`.None()` when it is dead. `Weak[T].empty()` constructs an already-empty handle.
 
 ```koral
 type mutable Node(mutable value: Int);
 
 let node = Node(42);
-let weak = node as ?Node;               // ?Node
-let value = when ?weak in {
+let weak = Weak[Node].downgrade(node);
+let value = when weak.upgrade() in {
     .Some(v) then v.value,              // v is Node, only when alive
     .None() then 0,
 };
@@ -2033,7 +2035,7 @@ let value = when ?weak in {
 
 **A weak reference is a handle, not a value.** Until it is upgraded it carries
 no fields, no cases and no payload of the referent, so anything that tests or
-exploits the referent's *shape* is refused against a `?T`:
+exploits the referent's *shape* is refused against a `Weak[T]`:
 
 - member access, read or write — `w.value`, `w.value = 1`
 - a method call — `w.get()`
@@ -2041,15 +2043,15 @@ exploits the referent's *shape* is refused against a `?T`:
 - iteration — `for x in w`
 - matching cases — `when w in { Box(x) then ... }`
 
-Binding the handle *whole* is fine and keeps the `?T`:
+Binding the handle *whole* is fine and keeps the `Weak[T]`:
 
 ```koral
-let w = node as ?Node;
-let w2: ?Node = w;              // ok: the handle is copied
-let xs = List[?Node].new();
+let w = Weak[Node].downgrade(node);
+let w2: Weak[Node] = w;          // ok: the handle is copied
+let xs = List[Weak[Node]].new();
 xs.push(w);
-for h in xs then {             // ok: `h` is `?Node`
-    when ?h in {               // the only way to reach the referent
+for h in xs then {               // ok: `h` is `Weak[Node]`
+    when h.upgrade() in {        // the only way to reach the referent
         .Some(v) then { /* ... */ },
         .None() then {},
     };
@@ -2116,7 +2118,7 @@ let main(): Void = {
 ```
 
 - **Trait objects**: a trait object is `sendable` exactly when its trait is declared `trait sendable`; a plain trait's objects are never `sendable`. See [Trait Sendability](#trait-sendability).
-- **Weak references**: `?T` is `sendable` exactly when `T` is.
+- **Weak references**: `Weak[T]` is `sendable` exactly when `T` is.
 - **Fixed-size arrays**: `[N]T` is `sendable` exactly when `T` is.
 - **Never `sendable`**: raw pointers `*T` / `*mutable T`, foreign function pointers `foreign (A) -> R`, and `type foreign` values. Memory shared across the FFI goes through an `unsafe sendable` wrapper instead.
 
@@ -2449,7 +2451,7 @@ Supported patterns include:
 - Rest pattern: `...` — ignores slots (the unwritten middle in a list, the whole element list in a struct or enum case); see below
 - Enum case patterns: `.Some(v)`, `.None()`
 - Trait-object exact type patterns: `IoError`, `err: IoError`
-- (removed: weak binding patterns `?v` / `?Node(v)` — use `?expr` to get `Option[T]`; construction is `x as ?T`)
+- (removed: weak binding patterns `?v` / `?Node(v)` — call `weak.upgrade()` and match the returned `Option[T]`)
 - Logical patterns: `pattern and pattern`, `pattern or pattern`, `not pattern`
 - `is` chains: `x is A or is B`, `x is A and is not B` — several tests on one subject, joined by the connectors `or is` / `and is`
 
@@ -3745,7 +3747,7 @@ if m != null then { unsafe { *m = 42; } };
 defaults (`let f(p: *Int = null): Int = …`, `type Node(p: *Int = null)`).
 Through `as`, `null as UInt` is the zero address; `null as *Int` /
 `null as *mutable T` cast the null pointer to those pointer types, while
-`null as ?Box` is an error — a weak handle has no null spelling. A `null`
+`null` cannot initialize `Weak[Box]` — a weak handle has no null spelling. A `null`
 with no pointer type to join reports `Cannot infer a pointer type for 'null':
 add a type annotation`; a non-pointer expected type reports `Type mismatch:
 expected <T>, got null`. `null` is a hard keyword (like `true` / `false`) and
@@ -3919,7 +3921,7 @@ The compiler adds linker flags from the resolved manifest graph. `libc` is impli
 
 > **Where the qualifier goes.** `foreign` and `intrinsic` are written
 > **immediately after the keyword** — `let foreign`, `type foreign`, `type
-> intrinsic`, `given intrinsic` — the same slot `type mutable` and `let mutable`
+> intrinsic`; on `given`, `intrinsic` belongs to each body-less member — the same slot `type mutable` and `let mutable`
 > already occupy. Access modifiers are the only prefix modifiers: they say who
 > can see a declaration, not what kind of thing it is. The two qualifiers are
 > mutually exclusive, and they come before `mutable`, which describes the

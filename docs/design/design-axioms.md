@@ -78,7 +78,7 @@ Koral 的取舍判据有两条腿：**复杂度预算**（默认拒绝的类别�
    `using` 一种拼写；控制流一种分支形状。例外必须登记在案（[`std-api-design.md`](std-api-design.md)
    的遗留例外即此用途）。
 7. **新能力应替换现有规则，而不是叠加新规则。** 提案必须写明替换哪条；写不出的按叠加
-   处理，拒绝。已有的替换先例：managed-ref 语义整体删除、weak 改为 `?T`、which-method
+   处理，拒绝。已有的替换先例：managed-ref 语义整体删除、weak 改为 `Weak[T]`、which-method
    按 DefId 重写方法表（[`../implementation/identity-matching-tracking.md`](../implementation/identity-matching-tracking.md)）。
    文档 / 实现 / 文法不一致时收敛是义务，不是三份并存。
 8. **以 koralfmt 规范工程写法。** 工程写法的正本是 formatter（`koralfmt`）的契约

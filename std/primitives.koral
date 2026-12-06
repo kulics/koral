@@ -55,6 +55,21 @@ public type intrinsic Float32;
 /// A 64-bit IEEE 754 floating-point number.
 public type intrinsic Float64;
 
+/// A weak handle to a mutable value. Construct it with
+/// `Weak[T].downgrade(value)` or `Weak[T].empty()` and recover a strong
+/// reference with `upgrade()`.
+public type intrinsic Weak[T: mutable];
+
+/// Intrinsic operations for weak handles.
+given[T: mutable] Weak[T] {
+    /// Creates a weak handle that observes `value` without keeping it alive.
+    public intrinsic downgrade(value: T): Weak[T];
+    /// Attempts to recover a strong reference to the observed value.
+    public intrinsic upgrade(self): Option[T];
+    /// Creates an empty weak handle that has no referent.
+    public intrinsic empty(): Weak[T];
+};
+
 // ============================================================================
 // SECTION 2: Memory Management Primitives
 // ============================================================================
@@ -136,17 +151,12 @@ protected let intrinsic spawn_concurrent(
 // SECTION 5b: Weak References
 // ============================================================================
 
-// Weak references are created with the `x as ?T` cast, where `T` is the
-// strong type and `x` is the managed object. The weak reference does not
-// prevent the object from being deallocated. `T` must be declared as
-// 'type mutable'.
+// Weak references are the intrinsic `Weak[T]` type. `T` must be declared as
+// `type mutable`. `Weak[T].downgrade(x)` creates a weak handle and
+// `weak.upgrade()` attempts to recover a strong handle.
 //
-// A weak reference is unwrapped with the `?expr` upgrade, which yields
-// `Option[T]`:
-//   when ?w in { .Some(v) then use(v), .None() then {} }  // v is T when alive
-//   if ?w is .Some(v) then use(v)                         // same, one-shot
-//   while ?w is .Some(v) then process(v)                  // loop while alive
-//   let alive = ?w is .Some(_);                           // true when still alive
+// Upgrading yields `Option[T]`:
+//   when w.upgrade() in { .Some(v) then use(v), .None() then {} }
 
 // ============================================================================
 // SECTION 6: Float Bit Manipulation

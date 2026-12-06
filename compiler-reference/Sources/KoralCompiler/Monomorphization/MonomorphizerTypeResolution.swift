@@ -1849,8 +1849,11 @@ extension Monomorphizer {
             
 
 
+        case .emptyWeakRef(let resultType):
+            return .emptyWeakRef(
+                resultType: resolveParameterizedType(resultType)
+            )
 
-            
         case .downgradeRef(let val, let resultType):
             return .downgradeRef(
                 val: resolveTypesInExpression(val),

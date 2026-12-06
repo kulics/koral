@@ -162,7 +162,7 @@ koralfmt 侧：六形态各一条往返断言——**形态是载荷**，逐字�
 
 **来源记在方法表上**（`MethodTable.method_traits: Dict[MethodOwner, Dict[String, List[DefId]]]`），
 不是模板上。`register_conformance_method_signatures_for_concrete_type` 已经分得清
-`mark_inherent`（`given X { }` / `given intrinsic X { }`）与 `trait_def_id`（`given X: T`、
+`mark_inherent`（`given X { }`，含成员级 `intrinsic`）与 `trait_def_id`（`given X: T`、
 工具块物化），顺着它记一条「哪个 trait 提供的」即可。**一个方法可以被多个 trait 提供，
 任一在作用域内即放行。**
 

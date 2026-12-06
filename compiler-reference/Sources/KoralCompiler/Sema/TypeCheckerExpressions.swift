@@ -1038,10 +1038,10 @@ extension TypeChecker {
       case .pointer, .mutablePointer:
         return .intrinsicCall(.nullPtr(resultType: targetType))
       case .weakReference(let referent), .mutableWeakReference(let referent):
-        try handleError(
-          SemanticError(
-            .typeMismatch(expected: referent.description, got: "null"),
-            span: literalSpan))
+        _ = referent
+        try handleError(SemanticError(
+          .generic("Weak references are constructed with 'Weak[T].downgrade(value)'"),
+          span: literalSpan))
         return failedExpression()
       case .int, .uint:
         return .castExpression(
@@ -1071,29 +1071,15 @@ extension TypeChecker {
       }
     }
 
-    // Weak construction (?U): a handle wrap, not a bit reinterpretation. The
-    // same checks and the same `downgrade` intrinsic the `?U(expr)` spelling
-    // used. `?Trait` is not a weak cast: a trait referent never satisfies the
-    // 'type mutable' constraint, and `resolveTypeNode` already says so.
-    if case .weakReference(let innerType) = targetType {
-      let typedInner = autoDereferenceValueContext(try inferTypedExpression(innerExpr))
-      try enforceMutableConstraintForCall(typedInner.type, function: "downgrade", span: innerExpr.span)
-      // The referent is `T`, so the argument has to be a `T`. Mutability
-      // alone would let `?B(a)` build a `?B` out of an `A`.
-      if typedInner.type != .error && innerType != .error && typedInner.type != innerType {
-        throw SemanticError.typeMismatch(
-          expected: innerType.description, got: typedInner.type.description)
-      }
-      return .intrinsicCall(.downgradeRef(val: typedInner, resultType: targetType))
+    if case .weakReference = targetType {
+      throw SemanticError(
+        .generic("Weak references are constructed with 'Weak[T].downgrade(value)'"),
+        span: currentSpan)
     }
-    if case .mutableWeakReference(let innerType) = targetType {
-      let typedInner = autoDereferenceValueContext(try inferTypedExpression(innerExpr))
-      try enforceMutableConstraintForCall(typedInner.type, function: "downgrade", span: innerExpr.span)
-      if typedInner.type != .error && innerType != .error && typedInner.type != innerType {
-        throw SemanticError.typeMismatch(
-          expected: innerType.description, got: typedInner.type.description)
-      }
-      return .intrinsicCall(.downgradeRef(val: typedInner, resultType: targetType))
+    if case .mutableWeakReference = targetType {
+      throw SemanticError(
+        .generic("Weak references are constructed with 'Weak[T].downgrade(value)'"),
+        span: currentSpan)
     }
 
     // The trait-object upcast moved to the call form `Trait(expr)`. The `as`
@@ -4139,8 +4125,11 @@ extension TypeChecker {
     case .mutableBorrowedReference(let inner): return .reference(try toTypeNode(inner), mutable: true, span: .unknown)
     case .pointer(let inner): return .pointer(try toTypeNode(inner), mutable: false, span: .unknown)
     case .mutablePointer(let inner): return .pointer(try toTypeNode(inner), mutable: true, span: .unknown)
-    case .weakReference(let inner): return .weakReference(try toTypeNode(inner), mutable: false, span: .unknown)
-    case .mutableWeakReference(let inner): return .weakReference(try toTypeNode(inner), mutable: true, span: .unknown)
+    case .weakReference(let inner), .mutableWeakReference(let inner):
+      return .generic(
+        base: "Weak",
+        args: [try toTypeNode(inner)],
+        span: .unknown)
     case .genericParameter(let name): return .identifier(name, span: .unknown)
     case .genericStruct(let defId, let args):
       return .generic(base: Type.spelling(defId), args: try args.map { try toTypeNode($0) }, span: .unknown)
@@ -7014,6 +7003,19 @@ extension TypeChecker {
         finalReturns = SemaUtils.substituteType(finalReturns, substitution: methodTypeParamBindings, context: context)
       }
 
+      if methodName == "upgrade",
+         case .weakReference = finalBase.type,
+         typedArguments.isEmpty {
+        let upgrade = TypedExpressionNode.intrinsicCall(
+          .upgradeRef(val: finalBase, resultType: finalReturns)
+        )
+        return wrapReceiverMaterialization(
+          materializedReceiver,
+          body: upgrade,
+          type: finalReturns
+        )
+      }
+
       // A method-generic extension method is instantiated HERE: the template
       // registration cannot see the call site's inferred arguments, so without
       // this the call lowers to a monomorphic symbol nothing ever emits.
@@ -8273,9 +8275,34 @@ extension TypeChecker {
       effectiveTypeArgs = inferred
     }
 
+    if context.isStdNominal(template.defId, context.stdWeakTemplateDefId),
+       let inner = effectiveTypeArgs.first {
+      let satisfied: Bool
+      switch inner {
+      case .structure(let defId):
+        satisfied = context.isTypeMutable(defId)
+      case .genericStruct(let templateDefId, _):
+        satisfied = templateDefId.isValid
+          && (context.isTypeMutable(templateDefId) || context.isGenericStructTemplateMutable(templateDefId))
+      case .genericParameter(let name):
+        satisfied = (genericTraitBounds[name] ?? []).contains { bound in
+          if case .mutable = bound { return true }
+          return false
+        }
+      default:
+        satisfied = false
+      }
+      if !satisfied {
+        throw SemanticError(.generic(
+          "'Weak[\(inner)]' requires a 'type mutable' referent, but '\(inner)' is not declared as 'type mutable'"
+        ), span: currentSpan)
+      }
+    }
+
     try enforceGenericConstraints(typeParameters: template.typeParameters, args: effectiveTypeArgs)
 
-    if !effectiveTypeArgs.contains(where: { context.containsGenericParameter($0) }) {
+    if !context.isStdNominal(template.defId, context.stdWeakTemplateDefId),
+       !effectiveTypeArgs.contains(where: { context.containsGenericParameter($0) }) {
       recordInstantiation(InstantiationRequest(
         kind: .structType(template: template, args: effectiveTypeArgs),
         sourceLine: currentLine,
@@ -8284,6 +8311,69 @@ extension TypeChecker {
     }
 
     let baseType = genericStructType(template: typeName, args: effectiveTypeArgs)
+
+    if case .weakReference = baseType,
+       let extensions = genericIntrinsicExtensionMethods[.builtin("WeakRef")],
+       let ext = extensions.first(where: {
+         $0.method.name == methodName &&
+           ($0.method.parameters.isEmpty || $0.method.parameters[0].name != "self")
+       })
+    {
+      let methodSym = try resolveIntrinsicExtensionMethod(
+        baseType: baseType,
+        templateName: "WeakRef",
+        typeArgs: effectiveTypeArgs,
+        methodInfo: ext
+      )
+      try requireUnsafeForCall(methodSym.defId, name: methodName, span: currentSpan)
+      guard case .function(let params, let returnType, _) = methodSym.type else {
+        throw SemanticError(.generic("Expected function type for intrinsic Weak method"))
+      }
+      let meta = callParamMeta(
+        from: ext.method.parameters.map {
+          (name: $0.name, named: $0.named, defaultValue: $0.defaultValue)
+        },
+        argumentCount: params.count
+      )
+      let arguments = try planCallArgumentExpressions(
+        callArgs,
+        paramNames: meta.names,
+        paramIsNamed: meta.isNamed,
+        paramDefaults: meta.defaults,
+        callDescription: "Weak.\(methodName)"
+      )
+      guard arguments.count == params.count else {
+        throw SemanticError.invalidArgumentCount(
+          function: methodName,
+          expected: params.count,
+          got: arguments.count
+        )
+      }
+      var typedArguments: [TypedExpressionNode] = []
+      for (argument, parameter) in zip(arguments, params) {
+        typedArguments.append(
+          try inferArgumentExpression(argument, expectedType: parameter.type)
+        )
+      }
+      switch methodName {
+      case "downgrade":
+        guard typedArguments.count == 1 else {
+          throw SemanticError.invalidArgumentCount(
+            function: methodName, expected: 1, got: typedArguments.count)
+        }
+        return .intrinsicCall(
+          .downgradeRef(val: typedArguments[0], resultType: returnType)
+        )
+      case "empty":
+        guard typedArguments.isEmpty else {
+          throw SemanticError.invalidArgumentCount(
+            function: methodName, expected: 0, got: typedArguments.count)
+        }
+        return .intrinsicCall(.emptyWeakRef(resultType: returnType))
+      default:
+        throw SemanticError.undefinedMember(methodName, baseType.description)
+      }
+    }
 
     if let extensions = genericExtensionMethods[context.methodOwner(of: baseType)] {
       if let ext = extensions.first(where: { $0.method.name == methodName  && $0.applies(toTypeArgs: effectiveTypeArgs, context: context) }) {

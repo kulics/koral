@@ -289,7 +289,7 @@ private let mir_walk_intrinsic_uses(
             block,
             active_scopes,
         ),
-        .EmptyBlock(_) then {},
+        .EmptyBlock(_) or .EmptyWeakRef(_) then {},
 
         .DeallocMemory(pointer) then mir_walk_value_uses(
             shared_use_scope_by_local,
@@ -3850,6 +3850,17 @@ given MIRFunctionCodeEmitter {
                 count,
             ),
             .CompareMemory(a, b, count) then self.emit_memory_compare(a, b, count),
+            .EmptyWeakRef(result_type) then {
+                let c_type = self.codegen.c_type_name(result_type);
+                let result = self.codegen.next_temp_with_init(
+                    c_type,
+                    "(\(c_type)){0}",
+                );
+                MIRValueEmission(
+                    result,
+                    self.cleanup_for_temporary_result(result, result_type),
+                )
+            },
             .DowngradeRef(value, result_type) then self.emit_downgrade_ref(
                 value,
                 result_type,
@@ -4569,7 +4580,8 @@ given MIRFunctionCodeEmitter {
     type_of_intrinsic(self, node: MIRIntrinsic): Type = {
         return when node in {
             .AllocMemory(_, result_type) or .AllocString(_, result_type)
-            or .DowngradeRef(_, result_type) or .UpgradeRef(_, result_type) then result_type,
+            or .EmptyWeakRef(result_type) or .DowngradeRef(_, result_type)
+            or .UpgradeRef(_, result_type) then result_type,
             .CompareMemory(_, _, _) then Type.IntType(),
             .TraitObjectMatches(_, _, _, _, _) then Type.BoolType(),
             .TraitObjectDowncast(_, result_type) or .TakeMemory(_, result_type) or .NullPtr(result_type) then result_type,

@@ -341,7 +341,7 @@ final class MIRVerifier {
       try verifyValue(cap, in: function, localIDs: Set(function.locals.map(\.id)))
       try verifyConcrete(resultType, in: function, description: "intrinsic has unresolved generic type")
       try verifyConcrete(elemType, in: function, description: "intrinsic has unresolved generic type")
-    case .emptyBlock(let resultType):
+    case .emptyBlock(let resultType), .emptyWeakRef(let resultType):
       try verifyConcrete(resultType, in: function, description: "intrinsic has unresolved generic type")
     case .deallocMemory(let ptr),
          .deinitMemory(let ptr),

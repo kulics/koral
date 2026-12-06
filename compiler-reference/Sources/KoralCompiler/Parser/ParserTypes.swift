@@ -36,17 +36,9 @@ extension Parser {
 
     while true {
       if currentToken === .questionMark {
-        try match(.questionMark)
-        // `?*T` is the removed weak-of-pointer spelling. A weak referent is a
-        // managed value, never a raw pointer -- koralc rejects this at the same
-        // point with the same text.
-        if currentToken === .multiply {
-          throw ParserError.rejectedConstruct(
-            span: currentSpan,
-            message: "Weak reference syntax is '?T', not legacy '?*T'")
-        }
-        prefixes.append(.weakReference)
-        continue
+        throw ParserError.rejectedConstruct(
+          span: currentSpan,
+          message: "Weak references are written 'Weak[T]'; construct one with Weak[T].downgrade(value)")
       }
       if currentToken === .multiply {
         try match(.multiply)
@@ -263,7 +255,7 @@ extension Parser {
   /// - Self type: Self
   /// - Module-qualified types: module.TypeName, module.List[T]
   func parseType() throws -> TypeNode {
-    // A prefixed type (`*T`, `?T`) starts at the prefix, not at `T`.
+    // A prefixed type starts at the prefix, not at `T`.
     let startSpan = currentSpan
     let prefixes = try parseTypePrefixModifiers()
     var type = try parseTypeAtom()

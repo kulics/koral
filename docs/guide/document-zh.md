@@ -322,12 +322,12 @@ let c: Int32 = Int32(a);        // Int -> Int32
 let d: UInt8 = UInt8(255);      // Int -> UInt8
 ```
 
-指针重解释与弱句柄构造换一套拼写：`expr as Type`（见「指针类型」）——`p as *T`、
-`u as *Int`、`p as UInt`、`b as ?T`，`as` 的目标只允许指针与弱引用。
+指针重解释使用另一套拼写：`expr as Type`（见「指针类型」）——`p as *T`、
+`u as *Int`、`p as UInt`，`as` 的目标只允许指针与整数地址。
 `Type(expr)` 做数值转换，外加构造（`Point(1, 2)`）与 trait object upcast
 （`Drawable(c)`）；`Bool(x)`、`String(x)` 是错误（`Type does not support cast`），
 数值目标的 `x as Int` 同样拒绝（`Numeric conversion is written 'Type(expr)', not 'expr as Type'`），
-其它 `as` 目标一律拒绝（`'as' casts to pointer or weak types`）。
+其它 `as` 目标一律拒绝（`'as' casts to pointer types`）。
 
 转换只有这一套拼写，**策略由目标类型决定**。整数按算术/转换策略分成三个平行家族——
 每族十个类型，同宽平行、强制隔离（`WrappingInt` 与 `Int` 不能出现在同一个操作里）：
@@ -1765,7 +1765,7 @@ let describe[T: ToString and Hash](value: T): String = value.to_string();
 
 约束也可以使用泛型 trait 形式（例如 `Iterator[T]`），以及三个**类型种类约束**。类型种类约束是关键字而不是 trait：没有任何声明能实现它，是否满足由编译器从类型自身的声明判定。
 
-- `T: mutable` —— 主体必须声明为 `type mutable`。弱引用要求的就是它（`x as ?T` / `?expr` 亦然）。
+- `T: mutable` —— 主体必须声明为 `type mutable`。`Weak[T]` 要求的就是它。
 - `T: foreign` —— 主体的表示由 Koral 的布局自由之外决定，可以跨 FFI：内置标量、`*` / `*mutable` 指针（指向集合内类型，或 `Void`——C 的 `void*`）或 `type foreign` 声明。这是**封闭集合**；Koral `type` 不在其中，因为它的布局由编译器选——std 的 `Rune` 也不在：它和 `String` 一样是 std 名义类型，表示由编译器做主。`List.borrow_ptr` / `borrow_mut_ptr` 要求的就是它。
 - `T: sendable` —— 主体可以跨线程边界：声明了 `sendable`（safe 或 `unsafe` 形态），或按派生规则成立——标量天然满足，复合类型递推（见[并发](#并发)）。共享对象字段、全局量与通道要求的就是它。
 
@@ -1941,24 +1941,26 @@ b.push(3);
 
 #### 弱引用
 
-弱引用不维持被引用对象的存活。写作 `?T`，只对满足 `mutable` 约束的类型有效。
+弱引用不维持被引用对象的存活。它是 generic intrinsic 类型 `Weak[T]`，只对满足
+`mutable` 约束的类型有效。
 
-用 `x as ?T` 构造弱引用（句柄包装，不是位级重解释）。用 `?expr` 升级：结果是
+用 `Weak[T].downgrade(x)` 构造弱句柄，用 `weak.upgrade()` 升级：结果是
 `Option[T]`——对象存活时为 `.Some(v)`，已死时为 `.None()`。
+`Weak[T].empty()` 创建已经为空的弱句柄。
 
 ```koral
 type mutable Node(mutable value: Int);
 
 let node = Node(42);
-let weak = node as ?Node;               // ?Node
-let value = when ?weak in {
+let weak = Weak[Node].downgrade(node);
+let value = when weak.upgrade() in {
     .Some(v) then v.value,              // v 是 Node，仅在存活时
     .None() then 0,
 };
 ```
 
 **弱引用是句柄，不是值。** 在升级之前它不携带被引用对象的任何字段、
-分支或载荷，因此一切试探或利用被引用对象**形状**的操作，对 `?T` 一律拒绝：
+分支或载荷，因此一切试探或利用被引用对象**形状**的操作，对 `Weak[T]` 一律拒绝：
 
 - 成员访问，读或写 —— `w.value`、`w.value = 1`
 - 方法调用 —— `w.get()`
@@ -1966,15 +1968,15 @@ let value = when ?weak in {
 - 迭代 —— `for x in w`
 - 匹配分支 —— `when w in { Box(x) then ... }`
 
-把句柄**整体**绑定是允许的，并且保留 `?T`：
+把句柄**整体**绑定是允许的，并且保留 `Weak[T]`：
 
 ```koral
-let w = node as ?Node;
-let w2: ?Node = w;              // 可以：复制的是句柄
-let xs = List[?Node].new();
+let w = Weak[Node].downgrade(node);
+let w2: Weak[Node] = w;          // 可以：复制的是句柄
+let xs = List[Weak[Node]].new();
 xs.push(w);
-for h in xs then {             // 可以：`h` 是 `?Node`
-    when ?h in {               // 唯一能到达被引用对象的途径
+for h in xs then {              // 可以：`h` 是 `Weak[Node]`
+    when h.upgrade() in {       // 唯一能到达被引用对象的途径
         .Some(v) then { /* ... */ },
         .None() then {},
     };
@@ -2041,7 +2043,7 @@ let main(): Void = {
 ```
 
 - **Trait object**：trait object 是否 `sendable`，由 trait 声明本身决定——声明为 `trait sendable` 的对象永远 `sendable`，普通 trait 的对象永远不是。见 [Trait 的 Sendability](#trait-的-sendability)。
-- **弱引用**：`?T` 是 `sendable` 当且仅当 `T` 是。
+- **弱引用**：`Weak[T]` 是 `sendable` 当且仅当 `T` 是。
 - **定长数组**：`[N]T` 是 `sendable` 当且仅当 `T` 是。
 - **永非 `sendable`**：裸指针 `*T` / `*mutable T`、foreign 函数指针 `foreign (A) -> R` 与 `type foreign` 值。跨 FFI 共享的内存改走 `unsafe sendable` 包装。
 
@@ -2366,7 +2368,7 @@ Koral 具备强大的模式匹配能力，主要通过 `when` 表达式和 `is` 
 - 剩余模式：`...`——忽略槽位（列表里吞掉中间，结构体/枚举变体里整段省略）；见下文
 - 枚举变体模式：`.Some(v)`、`.None()`
 - trait object 精确类型模式：`IoError`、`err: IoError`
-- （已移除：弱绑定模式 `?v` / `?Node(v)`——取 `Option[T]` 用 `?expr`；构造是 `x as ?T`）
+- （已移除：弱绑定模式 `?v` / `?Node(v)`——先调用 `weak.upgrade()` 再匹配返回的 `Option[T]`）
 - 逻辑模式：`pattern and pattern`、`pattern or pattern`、`not pattern`
 - `is` 链：`x is A or is B`、`x is A and is not B`——同一主体上的多个测试，用连接词 `or is` / `and is` 串起
 
@@ -3587,7 +3589,7 @@ if m != null then { unsafe { *m = 42; } };
 `null then …`（字面量模式本身不穷尽，`when` 仍需兜底分支）——并可填充指针类型的
 默认值（`let f(p: *Int = null): Int = …`、`type Node(p: *Int = null)`）。
 在 `as` 下，`null as UInt` 是零地址；`null as *Int` / `null as *mutable T`
-把空指针转成对应指针类型，而 `null as ?Box` 报错——弱句柄没有空拼写。
+把空指针转成对应指针类型，而 `null` 不能初始化 `Weak[Box]`——弱句柄没有空拼写。
 没有指针类型可加入的 `null` 报 `Cannot infer a pointer type for 'null': add a
 type annotation`；期望类型不是指针时报 `Type mismatch: expected <T>, got null`。
 `null` 是硬关键字（与 `true` / `false` 同级），不能作为标识符重新绑定。
@@ -3734,7 +3736,7 @@ Koral 通过 `foreign` 关键字支持与 C 互操作。
 编译器从解析出的 manifest 图添加链接参数。`libc` 默认隐式链接，无需声明。
 
 > **限定词写在哪。** `foreign` 与 `intrinsic` 写在**关键字紧后**——`let foreign`、
-> `type foreign`、`type intrinsic`、`given intrinsic`——也就是 `type mutable` 与
+> `type foreign`、`type intrinsic`；`given` 的 `intrinsic` 写在成员上——也就是 `type mutable` 与
 > `let mutable` 已经占住的那个位置。访问修饰符是唯一的**前缀**修饰符：它们说的是
 > 「谁看得见这个声明」，不是「声明的是个什么东西」。两者互斥，且排在 `mutable` 之前
 > （`mutable` 描述绑定）：`let foreign mutable errno: Int32;`。`unsafe` 标记在

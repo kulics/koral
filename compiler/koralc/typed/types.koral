@@ -775,7 +775,10 @@ given DefIdMap {
     /// access to the name table.
     public type_display_name(self, t: Type): String = {
         let chain = split_type_string_wrappers(t);
-        return type_string_prefixes(chain) + self.type_base_name(chain.inner);
+        return render_type_string_wrappers(
+            chain,
+            self.type_base_name(chain.inner),
+        );
     };
 
     /// The innermost type's name, resolved through the declaration name table.
@@ -1507,39 +1510,27 @@ let split_type_string_wrappers(t: Type): TypeStringWrapperChain = {
     return TypeStringWrapperChain(wrappers, current);
 };
 
-/// How a wrapper layer is spelled to a user. Only `*` / `*mutable`
-/// and `?` have surface syntax (grammar.bnf `<type-prefix>`); the managed `*T`
-/// and `*mutable T` spellings are gone, and weak is `?T`, not the legacy `?*T`.
-///
-/// `Reference` and `MutableReference` are the internal handle behind a trait
-/// object or a `type mutable` value. Neither exposes a wrapper in the surface
-/// -- a trait object is written as the trait name alone (document.md "Trait
-/// Objects") and a `type mutable` as its own name -- so they contribute nothing.
-let type_string_wrapper_prefix(kind: TypeStringWrapperKind): String = {
-    return when kind in {
-        .Reference() or .MutableReference() then "",
-        .BorrowedReference() then "ref ",
-        .MutableBorrowedReference() then "ref mutable ",
-        .Pointer() then "*",
-        .MutablePointer() then "*mutable ",
-        .WeakReference() or .MutableWeakReference() then "?",
+/// Render one split type without maintaining a second spelling table. Weak is
+/// nominal `Weak[T]`, so it wraps the already-rendered inner string rather than
+/// behaving like a textual prefix.
+let render_type_string_wrappers(
+    chain: TypeStringWrapperChain,
+    base: String,
+): String = {
+    let mutable out = base;
+    let mutable i = chain.wrappers.count();
+    while i > 0 then {
+        i = i - 1;
+        out = when chain.wrappers[i] in {
+            .Reference() or .MutableReference() then out,
+            .BorrowedReference() then "ref " + out,
+            .MutableBorrowedReference() then "ref mutable " + out,
+            .Pointer() then "*" + out,
+            .MutablePointer() then "*mutable " + out,
+            .WeakReference() or .MutableWeakReference() then "Weak[" + out + "]",
+        };
     };
-};
-
-/// The wrapper layers of an already-split type, spelled from the one table.
-/// Pair it with `TypeStringWrapperChain.inner` for the base.
-///
-/// This is the only place a wrapper prefix is decided. Every path that prints a
-/// type -- `type_to_string` (id spelling), `DefIdMap.type_display_name` and
-/// `TypeChecker.display_type_name` (declaration names) -- peels with
-/// `split_type_string_wrappers` and prefixes with this, then renders the base
-/// its own way. Three tables meant three answers to "how is `?T` spelled".
-let type_string_prefixes(chain: TypeStringWrapperChain): String = {
-    let mutable out = StringBuilder.new();
-    for wrapper in chain.wrappers then {
-        out.push_string(type_string_wrapper_prefix(wrapper));
-    };
-    return out.to_string();
+    return out;
 };
 
 private let join_type_ref_list(types: List[Type]): String = {
@@ -1874,7 +1865,7 @@ private let type_to_string_impl(t: Type, depth: Int, show_sendable: Bool): Strin
             out.to_string()
         },
     };
-    return type_string_prefixes(chain) + inner_string;
+    return render_type_string_wrappers(chain, inner_string);
 };
 
 public let stable_hash_combine_value(seed: UInt, value: UInt): UInt = {

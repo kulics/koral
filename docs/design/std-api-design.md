@@ -280,7 +280,7 @@ For new traits, the receiver semantics are determined by the implementing type's
 - for `type mutable` implementors, `self` provides shared mutable access suitable for mutation traits
 - consuming traits use `self` on either kind of type when the method semantically consumes the receiver
 - trait-object upcasting uses direct trait names and object safety instead of an `Object` marker trait
-- weak capability is opt-in via `mutable` constraints and `?T`
+- weak capability is opt-in via `mutable` constraints and `Weak[T]`
 
 Existing core traits are not fully uniform today. In particular, observation traits such as `ToString` and `Error` already follow borrow-oriented design, while `Eq`, `Ord`, and `Hash` remain value-receiver traits for historical reasons. Treat those core traits as legacy constraints unless the task is explicitly a wider trait redesign.
 

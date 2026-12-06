@@ -541,6 +541,11 @@ public type intrinsic Float32;
 /// A 64-bit IEEE 754 floating-point number.
 public type intrinsic Float64;
 
+/// A weak handle to a mutable value. Construct it with
+/// `Weak[T].downgrade(value)` or `Weak[T].empty()` and recover a strong
+/// reference with `upgrade()`.
+public type intrinsic Weak[T: mutable];
+
 /// An interval over an `Ord` type: bounded on both sides (`a..b`, `a..<b`,
 /// `a<..b`, `a<..<b`), open-ended (`a...`, `a<...`, `...b`, `...<b`), or full (`...`).
 public type sendable Range[T: Ord] {
@@ -3621,6 +3626,16 @@ given[T: Ord] Option[T]: Ord {
 given[T: Hash] Option[T]: Hash {
     /// Hash a fixed discriminant with the payload (zero when `None`).
     public hash(self): UInt;
+};
+
+/// Intrinsic operations for weak handles.
+given[T: mutable] Weak[T] {
+    /// Creates a weak handle that observes `value` without keeping it alive.
+    public intrinsic downgrade(value: T): Weak[T];
+    /// Attempts to recover a strong reference to the observed value.
+    public intrinsic upgrade(self): Option[T];
+    /// Creates an empty weak handle that has no referent.
+    public intrinsic empty(): Weak[T];
 };
 
 /// Raw bit conversion for `Float32`.

@@ -617,6 +617,9 @@ public final class CompilerContext: @unchecked Sendable {
     public var stdRangeTemplateDefId: DefId? {
         defIdMap.lookupGenericEnumTemplateDefId(modulePath: ["Std"], name: "Range")
     }
+    public var stdWeakTemplateDefId: DefId? {
+        defIdMap.lookupGenericStructTemplateDefId(modulePath: ["Std"], name: "Weak")
+    }
 
     /// Whether `defId` names `stdDefId`, or is a monomorphized instantiation of
     /// it. Declaration identity only -- the spelling is never consulted.
@@ -719,8 +722,8 @@ public final class CompilerContext: @unchecked Sendable {
         case .mutableBorrowedReference(let inner): return "ref mutable *\(getDebugName(inner))"
         case .pointer(let element): return "*\(getDebugName(element))"
         case .mutablePointer(let element): return "*mutable \(getDebugName(element))"
-        case .weakReference(let inner): return "?*\(getDebugName(inner))"
-        case .mutableWeakReference(let inner): return "?*mutable \(getDebugName(inner))"
+        case .weakReference(let inner), .mutableWeakReference(let inner):
+            return "Weak[\(getDebugName(inner))]"
         case .structure(let defId):
             var name = defIdMap.getName(defId) ?? "<unknown>"
             if let typeArgs = defIdMap.getTypeArguments(defId), !typeArgs.isEmpty {

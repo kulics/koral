@@ -369,6 +369,7 @@ public indirect enum TypedIntrinsic {
   case compareMemory(a: TypedExpressionNode, b: TypedExpressionNode, count: TypedExpressionNode)
 
   // Weak Reference Operations
+  case emptyWeakRef(resultType: Type)
   case downgradeRef(val: TypedExpressionNode, resultType: Type)
   case upgradeRef(val: TypedExpressionNode, resultType: Type)
 
@@ -393,6 +394,7 @@ public indirect enum TypedIntrinsic {
     case .copyMemory: return .void
     case .moveMemory: return .void
     case .compareMemory: return .int
+    case .emptyWeakRef(let resultType): return resultType
     case .downgradeRef(_, let resultType): return resultType
     case .upgradeRef(_, let resultType): return resultType
     case .initMemory: return .void

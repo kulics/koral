@@ -941,7 +941,9 @@ given TypeChecker {
     /// `Type` must call `context.method_owner_of` instead.
     method_owner_for_name(self, name: String): Option[MethodOwner] = {
         return when self.try_resolve_named_type_without_diag(name) in {
-            .Some(t) then Option[MethodOwner].Some(self.extension_template_key(t)),
+            .Some(t) then if self.is_std_type(t, "Weak") then Option[MethodOwner].Some(
+                    MethodOwner.Builtin("WeakRef"),
+                ) else Option[MethodOwner].Some(self.extension_template_key(t)),
             .None() then Option[MethodOwner].None(),
         };
     };
@@ -4462,6 +4464,15 @@ resolve_trait_tool_method_signature(
                     for arg in receiver_type_args then {
                         args.push(arg);
                     };
+                };
+                if self.is_std_type(
+                    Type.StructureType(struct_template.def_id),
+                    "Weak",
+                ) and not args.is_empty() then {
+                    return self.resolve_weak_reference_type(
+                        args[0],
+                        unknown_span(),
+                    );
                 };
                 return Type.GenericStruct(struct_template.def_id, args);
             },

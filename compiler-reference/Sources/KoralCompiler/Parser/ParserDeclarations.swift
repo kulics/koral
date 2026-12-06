@@ -441,7 +441,10 @@ extension Parser {
       try match(.givenKeyword)
       let quals = try parseDeclQualifiers(keywordSpan: keywordSpan)
       if quals.isIntrinsic {
-        return try parseIntrinsicGivenDeclaration(span: startSpan)
+        throw ParserError.rejectedConstruct(
+          span: keywordSpan,
+          message: "Mark intrinsic methods individually inside a given block; write 'intrinsic name(...): Type;'"
+        )
       }
       return try parseGivenDeclaration(span: startSpan)
     } else if currentToken === .traitKeyword {
@@ -779,8 +782,7 @@ extension Parser {
   }
 
   private func parseGivenDeclaration(span: SourceSpan) throws -> GlobalNode {
-    // The `given` keyword (and any qualifier) was already consumed by
-    // `parseGlobalDeclaration`.
+    // The `given` keyword was already consumed by `parseGlobalDeclaration`.
     let typeParams = try parseTypeParameters()
     let type = try parseType()
     var trait: TypeNode? = nil
@@ -792,6 +794,7 @@ extension Parser {
     }
     try match(.leftBrace)
     var methods: [MethodDeclaration] = []
+    var intrinsicMethods: [IntrinsicMethodDeclaration] = []
     while currentToken !== .rightBrace {
       let methodAccess = try parseAccessModifier(default: .internal)
       // `unsafe` sits after the visibility, before the name (unsafe-design.md §B).
@@ -799,6 +802,10 @@ extension Parser {
       if currentToken === .unsafeKeyword {
         memberIsUnsafe = true
         try match(.unsafeKeyword)
+      }
+      let memberIsIntrinsic = currentToken === .intrinsicKeyword
+      if memberIsIntrinsic {
+        try match(.intrinsicKeyword)
       }
 
       guard case .identifier(let name) = currentToken else {
@@ -877,22 +884,60 @@ extension Parser {
       try match(.colon)
       let returnType = try parseType()
 
-      try match(.equal)
-      let body = try expression()
-      try requireSemicolon()
-
-      methods.append(
-        MethodDeclaration(
-          name: name,
-          typeParameters: typeParams,
-          parameters: parameters,
-          returnType: returnType,
-          body: body,
-          access: methodAccess,
-          isUnsafe: memberIsUnsafe
-        ))
+      if memberIsIntrinsic {
+        if currentToken === .equal {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "intrinsic given member cannot have a body"
+          )
+        }
+        try requireSemicolon()
+        intrinsicMethods.append(
+          IntrinsicMethodDeclaration(
+            name: name,
+            typeParameters: typeParams,
+            parameters: parameters,
+            returnType: returnType,
+            access: methodAccess,
+            isUnsafe: memberIsUnsafe
+          ))
+      } else {
+        try match(.equal)
+        let body = try expression()
+        try requireSemicolon()
+        methods.append(
+          MethodDeclaration(
+            name: name,
+            typeParameters: typeParams,
+            parameters: parameters,
+            returnType: returnType,
+            body: body,
+            access: methodAccess,
+            isUnsafe: memberIsUnsafe
+          ))
+      }
     }
     try match(.rightBrace)
+    if !methods.isEmpty && !intrinsicMethods.isEmpty {
+      throw ParserError.rejectedConstruct(
+        span: span,
+        message: "A given block cannot mix intrinsic and implemented members"
+      )
+    }
+    if !intrinsicMethods.isEmpty {
+      guard trait == nil else {
+        throw ParserError.rejectedConstruct(
+          span: span,
+          message: "Intrinsic given members cannot implement a trait"
+        )
+      }
+      return .intrinsicGivenDeclaration(
+        typeParams: typeParams,
+        type: type,
+        methods: intrinsicMethods,
+        span: span
+      )
+    }
     if let trait {
       return .givenTraitDeclaration(
         typeParams: typeParams,

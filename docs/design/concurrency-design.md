@@ -71,7 +71,7 @@ safe `sendable` 承诺**数据竞争自由**：跨线程共享该类型（及其
 4. **枚举**：`sendable` ⟺ 声明 + 全部 payload 类型 `sendable`（`unsafe` 免检查）。
 5. **函数/闭包类型**：`sendable (A) -> R` 是独立形态（前缀位，类型位仅存此形）。**形成处**检查：无捕获的函数值自然满足；lambda 只有全部捕获 `sendable` 才得 `sendable` 函数类型。放宽转换 `sendable (A) -> R` → `(A) -> R` 合法，反向拒绝。捕获判定走**约束查询**（`satisfies_sendable_constraint`）：裸泛型参数不免费——`f[T: Any]` 里 `Task.parallel` / `run_parallel_task` 捕获 `T` 被拒，`T: sendable` / `T: P`（`trait sendable`）才过；数组/弱引用等结构同样严格递归，不再穿透自由通行证（2026-11-09 裁定，堵泛型捕获洗白）。
 6. **trait object**：共享性**跟 trait 声明走**（2026-11-08 重设计）——`trait sendable Foo` 的对象恒 `sendable`，其余 trait 的对象不跨界。类型位的 `sendable Trait` 限定**已删除**（见「替代方案」）。
-7. **`?T` 弱句柄**：`sendable` ⟺ `T` 是 `sendable`。升级走强计数 CAS，原子 RC 下跨线程升级安全。
+7. **`Weak[T]` 弱句柄**：`sendable` ⟺ `T` 是 `sendable`。升级走强计数 CAS，原子 RC 下跨线程升级安全。
 8. **裸指针** `*T` / `*mutable T`、`foreign (A) -> R` 函数指针：**非 `sendable`**。跨 FFI 的共享内存由 `unsafe` 形态覆盖。
 9. **`type foreign`**（可变值语义，按值拷贝）：**不可声明任何 sendable 形态**（2026-11-09 裁定）——布局是 C 的，共享性不可验证，`foreign sendable` / `foreign unsafe sendable` 皆解析错（"foreign type cannot be marked …"）。foreign 复合值与 `foreign (A) -> R` 只活在 `type unsafe sendable` 的**受信内部**（字段检查对 `unsafe` 免检）或线程内状态；safe `sendable` 的字段检查天然拒绝它们（foreign 恒非 sendable）。**`[N]T`** 仍按元素条件成立（`[4]Int32` 可入 safe `sendable`）。
 10. 其余复合（元组、可选等）走 3 / 4 的条件规则。

@@ -109,6 +109,9 @@ extension TypeChecker {
     if let defId = context.defIdMap.lookupGenericStructTemplateDefIdStrict(
       modulePath: modulePath, name: name)
     {
+      if context.isStdNominal(defId, context.stdWeakTemplateDefId) {
+        return .builtin("WeakRef")
+      }
       return context.methodOwnerDecl(defId)
     }
     if let defId = context.defIdMap.lookupGenericEnumTemplateDefIdStrict(
@@ -120,6 +123,9 @@ extension TypeChecker {
       return owner
     }
     if let t = currentScope.lookupGenericStructTemplate(name) {
+      if context.isStdNominal(t.defId, context.stdWeakTemplateDefId) {
+        return .builtin("WeakRef")
+      }
       return context.methodOwnerDecl(t.defId)
     }
     if let t = currentScope.lookupGenericEnumTemplate(name) {

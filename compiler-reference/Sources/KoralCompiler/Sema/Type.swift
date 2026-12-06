@@ -455,11 +455,9 @@ public indirect enum Type: CustomStringConvertible {
     case .mutablePointer(let element):
       return "*mutable \(element.description)"
     case .weakReference(let inner):
-      // Surface weak is `?T` (grammar.bnf <type-prefix>); `?*T` is legacy and
-      // rejected on sight.
-      return "?\(inner.description)"
+      return "Weak[\(inner.description)]"
     case .mutableWeakReference(let inner):
-      return "?\(inner.description)"
+      return "Weak[\(inner.description)]"
     case .genericParameter(let name):
       return name
     case .genericStruct(let tplDefId, let args):

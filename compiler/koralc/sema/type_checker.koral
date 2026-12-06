@@ -1920,6 +1920,75 @@ given TypeChecker {
         let normalized_right = self.canonicalize_alias_type(
             self.concretize_default_literal_type(right),
         );
+        // Weak handles compare by their referent identity. Recurse instead of
+        // relying on the outer wrapper equality so aliases in fields and values
+        // normalize to the same mutable referent.
+        when normalized_left in {
+            .WeakReferenceType(left_inner) then {
+                when normalized_right in {
+                    .WeakReferenceType(right_inner) then {
+                        if self.same_expr_type(left_inner, right_inner) then {
+                            return true;
+                        };
+                    },
+                    .MutableWeakReferenceType(right_inner) then {
+                        if self.same_expr_type(left_inner, right_inner) then {
+                            return true;
+                        };
+                    },
+                    _ then {},
+                };
+            },
+            .MutableWeakReferenceType(left_inner) then {
+                when normalized_right in {
+                    .MutableWeakReferenceType(right_inner) then {
+                        if self.same_expr_type(left_inner, right_inner) then {
+                            return true;
+                        };
+                    },
+                    .WeakReferenceType(right_inner) then {
+                        if self.same_expr_type(left_inner, right_inner) then {
+                            return true;
+                        };
+                    },
+                    _ then {},
+                };
+            },
+            .GenericStruct(template_def_id, args) then {
+                if args.count() == 1 and self.is_std_type(
+                    Type.GenericStruct(template_def_id, args),
+                    "Weak",
+                ) then {
+                    when normalized_right in {
+                        .WeakReferenceType(right_inner) or .MutableWeakReferenceType(right_inner) then {
+                            if self.same_expr_type(args[0], right_inner) then {
+                                return true;
+                            };
+                        },
+                        _ then {},
+                    };
+                };
+            },
+            _ then {},
+        };
+        when normalized_right in {
+            .GenericStruct(template_def_id, args) then {
+                if args.count() == 1 and self.is_std_type(
+                    Type.GenericStruct(template_def_id, args),
+                    "Weak",
+                ) then {
+                    when normalized_left in {
+                        .WeakReferenceType(left_inner) or .MutableWeakReferenceType(left_inner) then {
+                            if self.same_expr_type(args[0], left_inner) then {
+                                return true;
+                            };
+                        },
+                        _ then {},
+                    };
+                };
+            },
+            _ then {},
+        };
         if normalized_left == normalized_right then {
             // `sendable` 槽按放宽方向核对：left 是实际类型、right 是期望类型，
             // `sendable (A) -> R` 可用在 `(A) -> R` 的位置，反向拒绝
@@ -2452,7 +2521,10 @@ given TypeChecker {
         // Peeling first is also what lets a name nested under `?` or `*`
         // resolve to its declaration instead of falling through to `struct#N`.
         let chain = split_type_string_wrappers(resolved);
-        return type_string_prefixes(chain) + self.display_type_base_name(chain.inner);
+        return render_type_string_wrappers(
+            chain,
+            self.display_type_base_name(chain.inner),
+        );
     };
 
     /// The innermost type's name. Alias and default-literal preprocessing have

@@ -229,9 +229,9 @@ subject 上——判「这个擦除值的具体类型是不是 `IoError`」，�
 
 ### weak 是约束不是 marker
 
-weak 能力 = `mutable` 约束 + `?T`，不设 marker trait。**正本**在
+weak 能力 = `mutable` 约束 + `Weak[T]`，不设 marker trait。**正本**在
 [`type-semantics.md`](type-semantics.md)「弱引用」——本文只在 bound 层面接住它：
-`?T` 的形状要求（被引用类型必须 `type mutable`）写进类型参数约束（`Mutable()`），
+`Weak[T]` 的形状要求（被引用类型必须 `type mutable`）写进类型参数约束（`Mutable()`），
 与 trait 无关，所以这里没有它的位置。
 
 ### `given` 与 trait 声明分开

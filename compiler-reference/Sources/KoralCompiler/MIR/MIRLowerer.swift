@@ -4474,6 +4474,8 @@ private final class MIRFunctionBuilder {
       return .compareMemory(a: lowerValue(a), b: lowerValue(b), count: lowerValue(count))
     case .moveMemory(let dest, let source, let count):
       return .moveMemory(dest: lowerValue(dest), source: lowerValue(source), count: lowerValue(count))
+    case .emptyWeakRef(let resultType):
+      return .emptyWeakRef(resultType: resultType)
     case .downgradeRef(let value, let resultType):
       return .downgradeRef(value: lowerValue(value), resultType: resultType)
     case .upgradeRef(let value, let resultType):

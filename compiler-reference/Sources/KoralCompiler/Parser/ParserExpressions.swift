@@ -115,7 +115,8 @@ extension Parser {
   /// false (without promising anything about the cursor) when the run is not
   /// a type -- the caller only reaches this after `scanTypeShape` said yes.
   func scanTypeShapeConsuming() -> Bool {
-    // Prefixes: `?T`, `*T`, `*mutable T`, `sendable T`. They nest. A `(` after
+    // Prefixes: `*T`, `*mutable T`, `sendable T`; legacy `?` is retained only
+    // for a migration diagnostic. A `(` after
     // `*` is a pointer-to-function type, not a deref -- this is the TYPE shape
     // scan.
     var morePrefixes = true
@@ -1201,12 +1202,10 @@ extension Parser {
       return .derefExpression(expr, span: SourceSpan(start: startSpan.start, end: expr.span.end))
     }
     if currentToken === .questionMark {
-      // Expression-leading `?` is ALWAYS the weak-reference upgrade operator:
-      // `?Foo.bar()` reads as `?(Foo.bar())`.
-      let startSpan = currentSpan
-      try match(.questionMark)
-      let operand = try parsePrefixExpression()
-      return .upgradeExpr(operand, span: SourceSpan(start: startSpan.start, end: operand.span.end))
+      throw ParserError.rejectedConstruct(
+        span: currentSpan,
+        message: "Weak references are upgraded with 'weak.upgrade()'; '?' is no longer weak syntax"
+      )
     }
     return try parsePostfixExpression()
   }

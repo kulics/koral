@@ -49,7 +49,7 @@ The active model is the simplified, declaration-site mutability design:
 - the managed-ref semantics are removed: no borrow type `&T`, no weak types `?*T` / `?*mutable T`, and no `box()`
 - raw pointers are spelled `*T` / `*mutable T` (the formatter's spelling, no space after `*`); `&` / `&mutable` are the address-of operators that form them; a pointer spelling carries no `unsafe`
 - `unsafe` in the type-modifier slot is the `type` `"unsafe"?` `"sendable"?` `"mutable"?` declaration axis, giving six forms (`type`, `type mutable`, `type sendable`, `type sendable mutable`, `type unsafe sendable`, `type unsafe sendable mutable`); `unsafe` must accompany `sendable`. The same keyword is also the operation-safety boundary `unsafe { ... }` and the declaration contract `let unsafe ...`; both are specified in [`unsafe-design.md`](unsafe-design.md), while the type-axis promise is described in [`concurrency-design.md`](concurrency-design.md).
-- weak references are `?T` (see「弱引用」)
+- weak references are the intrinsic generic type `Weak[T]` (see「弱引用」)
 - `type mutable` controls nominal shared-object semantics and is the only home of field mutability: each field is immutable unless its declaration carries `mutable`, and member mutability follows the type definition, not the binding
 - non-`type mutable` nominal types must keep all fields immutable; only `type mutable` types may declare `mutable` fields
 - `Clone` is explicitly shallow-copy semantics: duplicate the object handle or backing storage, not a recursive deep copy
@@ -109,19 +109,20 @@ let v = Vec(1, 2);
 
 ### 弱引用
 
-weak 能力写作 **`mutable` 约束 + `?T`**，不设 marker trait。
-用户 API 只有两步：**`x as ?T` 构造**弱句柄，**`?expr` 升级**回 `Option[T]`。
+weak 能力写作 **`mutable` 约束 + `Weak[T]`**，不设 marker trait。
+用户 API 有三个入口：`Weak[T].downgrade(x)` 构造、`Weak[T].empty()` 构造空句柄、
+`weak.upgrade()` 回到 `Option[T]`。
 弱引用不保活。运行时内部名与表示见 [`thin-pointer-design.md`](thin-pointer-design.md)「弱引用」。
 
-**`?T` 是句柄，不透明。** 在升级之前它不携带被引用对象的字段、分支或
-载荷，所以**一切试探或利用形状的操作都必须在 `?T` 上拒绝**：成员读写、方法调用、
+**`Weak[T]` 是句柄，不透明。** 在升级之前它不携带被引用对象的字段、分支或
+载荷，所以**一切试探或利用形状的操作都必须在 `Weak[T]` 上拒绝**：成员读写、方法调用、
 解构、迭代、分支匹配。把句柄**整体**绑定（`let x = w`、`for x in ws`、传参、
-返回、存入集合）是合法的，并且保留 `?T`。
+返回、存入集合）是合法的，并且保留 `Weak[T]`。
 
 这条裁定的落点是**解析后所有读取类型形状的地方**，不是某一处 if：取址可以剥
 （`&x` 得到的 `*T` 是被引用对象的别名），弱句柄不可以（它不是别名，是指向 control block
 的独立句柄，见 [`thin-pointer-design.md`](thin-pointer-design.md)「弱引用」）。任何
-一处「为方便把 `?T` 剥成 `T`」都会重新打开这个洞。
+一处「为方便把 `Weak[T]` 剥成 `T`」都会重新打开这个洞。
 
 ### `foreign` 是 FFI 边界
 
@@ -184,7 +185,7 @@ lambda/闭包不转换（那是一个带环境的 Koral 值，不是 C 指针）
 - 这段时间里的 `retain` / `release` 不改变符号（不会复活对象、不会重新进入析构），
   只朝 -2 记账，接收者的那一对正好抵消。析构体结束后计数若不再是 -2——`self` 净逃出
   drop 体被存进别处——运行时直接报错，而不是放那个句柄变成悬垂指针。
-- weak 的升级（`?expr`）要求 `strong_count > 0`，所以析构期间的弱引用拿不回对象——这正是
+- weak 的升级（`weak.upgrade()`）要求 `strong_count > 0`，所以析构期间的弱引用拿不回对象——这正是
   「`self` 不得逃逸」在运行时那一侧的对应物。
 
 析构函数体结束后计数恢复 0；内存的释放判定点是隐式 weak 的零穿越（weak_count 递减到 0
@@ -227,7 +228,8 @@ lambda/闭包不转换（那是一个带环境的 Koral 值，不是 C 指针）
   「选 ARC」的论证。
 - **`Clone` 为何浅不深**：`std/traits.koral` 只有定义，无取舍记录。
 - **`Drop` 为何不设原始字段白名单**：原文只说「不要加」，没有记录谁想加过、为什么错。
-- **weak 为何用 `mutable`+`?T` 而非 marker trait**：只有一行结论，无取舍记录。
+- **weak 为何用 `mutable`+`Weak[T]` 而非 marker trait**：intrinsic generic type
+  把约束写在类型声明上，也让 downgrade/upgrade/empty 都归到同一类型 API。
 - **`Drop` 例外覆盖到哪一层**（2026-10-20 裁定，2026-11-08 收口）：这条例外已经不存在——
   用户析构只住 `type mutable`（见上「`Drop` 语义」的拒绝规则），`type` + `Drop` 的组合
   直接被拒绝，「析构跑几次」在 `type` 上不再有任何可观察面。旧问题「`type` + Drop +

@@ -428,11 +428,8 @@ let main(): Void = {
 
     // === Casts and type applications ===
     // Numeric / generic conversion spells the target type FIRST: `Type(expr)`
-    // (`Int(x)`, `Int64(42)`). Pointer and weak casts are `expr as Type`
-    // (`p as *Int`, `x as ?T`). A leading `*` / `?` in expression position is
-    // ALWAYS an operator, so `*Int(q)` / `?T(x)` parse as operator chains
-    // `*(Int(q))` / `?(T(x))` -- they are no longer rejected, and no longer
-    // casts.
+    // (`Int(x)`, `Int64(42)`). Pointer casts are `expr as Type` (`p as *Int`).
+    // Weak handles use `Weak[T].downgrade(value)` and `weak.upgrade()`.
     t.test(
         "cast target type leads",
         "let main() : Void={\nlet y=Int64(42);\nlet z=Int(y);\n};\n",
@@ -456,8 +453,8 @@ let main(): Void = {
         "let main() : Void={\nlet v=f(*p);\n};\n",
         "let main(): Void = {\n    let v = f(*p);\n};\n",
     );
-    // `expr as Type` is the cast spelling for pointer and weak targets. The
-    // chain groups left and the cast result takes no postfix suffixes. The
+    // `expr as Type` is the cast spelling for pointer targets. The chain groups
+    // left and the cast result takes no postfix suffixes. The
     // trait-object upcast is the CALL form instead: `Drawable(c)`,
     // `Transform[Int](c)`, `(Drawable)(c)`.
     t.test_checked(
@@ -471,9 +468,9 @@ let main(): Void = {
         "let main(): Void = {\n    let p = q as *mutable Int;\n};\n",
     );
     t.test_checked(
-        "weak reference cast",
-        "let main() : Void={\nlet w = x as ?T;\n};\n",
-        "let main(): Void = {\n    let w = x as ?T;\n};\n",
+        "weak reference downgrade and upgrade",
+        "let main() : Void={\nlet w = Weak[T].downgrade(x);\nlet v=w.upgrade();\n};\n",
+        "let main(): Void = {\n    let w = Weak[T].downgrade(x);\n    let v = w.upgrade();\n};\n",
     );
     t.test_checked(
         "trait upcast uses the call form",
@@ -512,38 +509,32 @@ let main(): Void = {
         "let main() : Void={\nlet b = p as *Int == q;\n};\n",
         "let main(): Void = {\n    let b = p as *Int == q;\n};\n",
     );
-    // A leading `*` / `?` is always an operator, so the old cast-looking
-    // spellings are operator chains over the call or the type-as-value:
-    // `*Int(q)` is `*(Int(q))`, `?T(x)` is `?(T(x))`, `?*T(x)` is `?(*(T(x)))`.
-    // The compilers reject the bare type-as-value forms at sema; here they
-    // parse and round-trip.
+    // A leading `*` is always an operator, so `*Int(q)` is `*(Int(q))`.
     t.test_checked(
         "prefixed call parses as an operator chain",
         "let main() : Void={\nlet p = *Int(q);\n};\n",
         "let main(): Void = {\n    let p = *Int(q);\n};\n",
     );
-    t.test_checked(
-        "bare prefixed type parses as an operator chain",
+    t.test_error_contains(
+        "question weak prefix rejected",
         "let main() : Void={\nlet p = ?T;\n};\n",
-        "let main(): Void = {\n    let p = ?T;\n};\n",
+        "Weak references are upgraded with 'weak.upgrade()'; '?' is no longer weak syntax",
     );
-    t.test_checked(
-        "nested prefixed cast shape parses as operator chains",
+    t.test_error_contains(
+        "nested question weak shape rejected",
         "let main() : Void={\nlet p = ?*T(x);\n};\n",
-        "let main(): Void = {\n    let p = ?*T(x);\n};\n",
+        "Weak references are upgraded with 'weak.upgrade()'; '?' is no longer weak syntax",
     );
-    // `?` before a lowercase pointee is the upgrade operator and `*` is
-    // deref, so `**p` / `?*p` are chains, not cast shapes. The legacy `?*T`
-    // TYPE spelling stays rejected -- at the type, not the lexer.
+    // `*` remains the dereference operator, so `**p` is a chain.
     t.test_checked(
-        "deref and upgrade chains keep their sigils",
-        "let main() : Void={\nlet a = **p;\nlet b = ? *p;\n};\n",
-        "let main(): Void = {\n    let a = **p;\n    let b = ?*p;\n};\n",
+        "deref chain keeps its sigil",
+        "let main() : Void={\nlet a = **p;\n};\n",
+        "let main(): Void = {\n    let a = **p;\n};\n",
     );
     t.test_error_contains(
         "legacy weak type spelling rejected",
         "let main() : Void={\nlet w: ?*T = x;\n};\n",
-        "legacy '?*T'",
+        "Weak references are written 'Weak[T]'",
     );
 
     // === Type heads and parenthesized types ===
@@ -586,10 +577,10 @@ let main(): Void = {
         "let main() : Void={\nlet p: *(Int) = q;\n};\n",
         "let main(): Void = {\n    let p: *(Int) = q;\n};\n",
     );
-    t.test_checked(
-        "weak upgrade of a qualified call",
+    t.test_error_contains(
+        "weak upgrade of a qualified call is rejected",
         "let main() : Void={\nlet v = ?Foo.bar();\n};\n",
-        "let main(): Void = {\n    let v = ?Foo.bar();\n};\n",
+        "Weak references are upgraded with 'weak.upgrade()'; '?' is no longer weak syntax",
     );
     // Bare `(T)` with no follower is the same type-head primary. The
     // compilers reject it at sema; here it parses and round-trips.
@@ -1120,12 +1111,12 @@ let main(): Void = {
     t.test_error_contains(
         "legacy `?*T` rejected",
         "type T(a: Int);\nlet f(x: ?*T) : Int = 0;\n",
-        "Weak reference syntax is '?T', not legacy '?*T'",
+        "Weak references are written 'Weak[T]'",
     );
     t.test_error_contains(
         "`?mutable T` rejected",
         "type mutable T(a: Int);\nlet f(x: ?mutable T) : Int = 0;\n",
-        "Expected type identifier, got: mutable",
+        "Weak references are written 'Weak[T]'",
     );
     t.test_error_contains(
         "`*self` receiver rejected",
@@ -1529,9 +1520,9 @@ let main(): Void = {
         "type Buffer(data: *mutable UInt8);\ngiven Buffer {\n    public unsafe slot_at(self): *mutable UInt8 = unsafe {\n        self.data\n    };\n};\n",
     );
     t.test_checked(
-        "unsafe marker on body-less given member",
-        "given intrinsic Int {\nunsafe mem_size(self): Int;\n};\n",
-        "given intrinsic Int {\n    unsafe mem_size(self): Int;\n};\n",
+        "intrinsic body-less given member",
+        "given Int {\npublic intrinsic mem_size(self): Int;\n};\n",
+        "given Int {\n    public intrinsic mem_size(self): Int;\n};\n",
     );
     t.test_error_contains(
         "unsafe expression without a block rejected",
@@ -1623,16 +1614,16 @@ let main(): Void = {
         "let f(t: T): Int = when t in {\n    mutable io: ProbeError then 1,\n    _ then 0,\n};\n",
     );
 
-    // Weak-reference upgrade: `?expr` upgrades a weak reference to `Option[T]`.
+    // Weak-reference upgrade is a method returning `Option[T]`.
     t.test(
         "weak upgrade expression",
-        "let main() : Void = {\nlet v = ?w;\n};\n",
-        "let main(): Void = {\n    let v = ?w;\n};\n",
+        "let main() : Void = {\nlet v = w.upgrade();\n};\n",
+        "let main(): Void = {\n    let v = w.upgrade();\n};\n",
     );
     t.test(
         "weak upgrade in when",
-        "let f(w: ?Port) : Int = when ?w in {\n.Some(p) then p,\n.None() then 0,\n};\n",
-        "let f(w: ?Port): Int = when ?w in {\n    .Some(p) then p,\n    .None() then 0,\n};\n",
+        "let f(w: Weak[Port]) : Int = when w.upgrade() in {\n.Some(p) then p,\n.None() then 0,\n};\n",
+        "let f(w: Weak[Port]): Int = when w.upgrade() in {\n    .Some(p) then p,\n    .None() then 0,\n};\n",
     );
 
     // An import list may span lines; the line breaks are kept, because `using`

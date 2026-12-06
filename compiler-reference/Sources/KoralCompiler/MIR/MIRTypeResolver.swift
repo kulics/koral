@@ -160,6 +160,7 @@ struct MIRTypeResolver {
          .allocString(_, let resultType),
          .allocBlock(_, _, let resultType),
          .emptyBlock(let resultType),
+         .emptyWeakRef(let resultType),
          .downgradeRef(_, let resultType),
          .upgradeRef(_, let resultType),
          .takeMemory(_, let resultType),

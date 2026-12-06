@@ -174,10 +174,13 @@ extension TypeChecker {
 
   /// Builds a generic struct type with the template's declaration identity.
   func genericStructType(template name: String, args: [Type]) -> Type {
+    let templateDefId = currentScope.lookupGenericStructTemplate(name)?.defId ?? .invalid
+    if context.isStdNominal(templateDefId, context.stdWeakTemplateDefId),
+       let inner = args.first {
+      return .weakReference(inner: inner)
+    }
     // `name` is a SOURCE SPELLING, resolved to its declaration once here.
-    .genericStruct(
-      templateDefId: currentScope.lookupGenericStructTemplate(name)?.defId ?? .invalid,
-      args: args)
+    return .genericStruct(templateDefId: templateDefId, args: args)
   }
 
   /// Builds a generic enum type with the template's declaration identity.
@@ -359,6 +362,12 @@ extension TypeChecker {
           )
         }
         
+        if context.isStdNominal(template.defId, context.stdWeakTemplateDefId),
+           let inner = resolvedArgs.first {
+          try enforceWeakReferenceReferent(inner, span: span)
+          return .weakReference(inner: inner)
+        }
+
         // Validate generic constraints
         if !deferGenericConstraintValidation {
           try enforceGenericConstraints(typeParameters: template.typeParameters, args: resolvedArgs)
@@ -529,6 +538,11 @@ extension TypeChecker {
       }
       if let template = currentScope.lookupGenericStructTemplate(base) {
         try ensureGenericTemplateVisible(base, templateDefId: template.defId, span: span)
+        if context.isStdNominal(template.defId, context.stdWeakTemplateDefId),
+           let inner = resolvedArgs.first {
+          try enforceWeakReferenceReferent(inner, span: span)
+          return .weakReference(inner: inner)
+        }
         return .genericStruct(templateDefId: template.defId, args: resolvedArgs)
       }
       if let template = currentScope.lookupGenericEnumTemplate(base) {
@@ -868,9 +882,9 @@ extension TypeChecker {
     }
   }
 
-  /// Checks that a ?T weak reference referent satisfies the mutable
+  /// Checks that a Weak[T] referent satisfies the mutable
   /// constraint - i.e., T is declared 'type mutable'. The message names the
-  /// construct (?T), not the intrinsic that used to build it.
+  /// public Weak[T] construct, not the intrinsic that implements it.
   private func enforceWeakReferenceReferent(_ inner: Type, span: SourceSpan) throws {
     let satisfied: Bool
     switch inner {
@@ -887,22 +901,33 @@ extension TypeChecker {
     }
     if !satisfied {
       throw SemanticError(.generic(
-        "'?\(inner)' requires a 'type mutable' referent, but '\(inner)' is not declared as 'type mutable'"
+        "'Weak[\(inner)]' requires a 'type mutable' referent, but '\(inner)' is not declared as 'type mutable'"
       ), span: span)
     }
   }
 
-  /// A generic given's self type is assembled by hand -- `?T` decomposes to the
-  /// "WeakRef" modifier name and `genericSelfTypeForGivenBaseName` rebuilds it
-  /// -- so it never passes through `resolveTypeNode`, and the weak-referent gate
-  /// every other `?T` spelling passes never fired here. Give the given's own
-  /// self type the same gate, with the given's bounds in scope:
-  /// `given[T mutable] ?T ...` passes, `given[T Any] ?T ...` does not.
+  /// A generic given's weak self type must see the same referent gate before
+  /// locality or conformance checks.
   func enforceGivenSelfTypeWeakReferent(_ typeNode: TypeNode, typeParams: [TypeParameterDecl]) throws {
-    guard case .weakReference(let referentNode, _, let span) = typeNode,
-      case .identifier(let name, _) = referentNode,
-      typeParams.contains(where: { $0.name == name })
-    else {
+    let referentNode: TypeNode
+    let span: SourceSpan
+    switch typeNode {
+    case .weakReference(let inner, _, let nodeSpan):
+      referentNode = inner
+      span = nodeSpan
+    case .generic(let base, let args, let nodeSpan):
+      guard let template = currentScope.lookupGenericStructTemplate(base),
+            context.isStdNominal(template.defId, context.stdWeakTemplateDefId),
+            let inner = args.first else {
+        return
+      }
+      referentNode = inner
+      span = nodeSpan
+    default:
+      return
+    }
+    guard case .identifier(let name, _) = referentNode,
+          typeParams.contains(where: { $0.name == name }) else {
       return
     }
     let outerBounds = genericTraitBounds

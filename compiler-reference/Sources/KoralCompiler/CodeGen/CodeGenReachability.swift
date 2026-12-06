@@ -195,7 +195,7 @@ extension CodeGen {
     case .allocMemory(let count, _), .allocString(let count, _),
          .allocBlock(let count, _, _):
       collectValueRefs(count, &out)
-    case .emptyBlock:
+    case .emptyBlock, .emptyWeakRef:
       break
     case .deallocMemory(let ptr):
       collectValueRefs(ptr, &out)

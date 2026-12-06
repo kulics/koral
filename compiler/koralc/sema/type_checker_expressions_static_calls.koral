@@ -298,16 +298,13 @@ given TypeChecker {
                 true,
                 unknown_span(),
             ),
-            .WeakReferenceType(inner) then TypeNode.WeakReference(
-                self.type_node_for_type(inner),
-                false,
-                unknown_span(),
-            ),
-            .MutableWeakReferenceType(inner) then TypeNode.WeakReference(
-                self.type_node_for_type(inner),
-                true,
-                unknown_span(),
-            ),
+            .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
+                TypeNode.Generic(
+                    "Weak",
+                    [self.type_node_for_type(inner)],
+                    unknown_span(),
+                )
+            },
             .GenericParameter(name) then TypeNode.Identifier(name, unknown_span()),
             .GenericStruct(tplDefId, type_args) then {
                 let mutable arg_nodes = List[TypeNode].new();
@@ -1096,6 +1093,73 @@ given TypeChecker {
                 method_type_args.push(resolved_type_arg);
             };
         };
+        let weak_template = when self.try_resolve_named_type_in_scope_without_diag(
+            effective_type_name,
+            scope,
+        ) in {
+            .Some(t) then self.is_std_type(t, "Weak"),
+            .None() then false,
+        };
+        if weak_template and not receiver_type_args.is_empty()
+            and (method_name == "downgrade" or method_name == "empty") then {
+            let referent_type = receiver_type_args[0];
+            if not self.check_weak_reference_referent(
+                referent_type,
+                type_name_span,
+            ) then {
+                return self.empty_typed_block(Type.Unknown());
+            };
+            let weak_type = Type.WeakReferenceType(referent_type);
+            if method_name == "empty" then {
+                if not call_args.is_empty() then {
+                    self.push_diagnostic(
+                        "Invalid argument count for function 'empty': expected 0, got \(call_args.count())",
+                        type_name_span,
+                    );
+                    return self.empty_typed_block(Type.Unknown());
+                };
+                return make_typed_expr(
+                    TypedExprKind.IntrinsicCall(
+                        TypedIntrinsic.EmptyWeakRef(weak_type),
+                    ),
+                    weak_type,
+                );
+            };
+            if call_args.count() != 1 then {
+                self.push_diagnostic(
+                    "Invalid argument count for function 'downgrade': expected 1, got \(call_args.count())",
+                    type_name_span,
+                );
+                return self.empty_typed_block(Type.Unknown());
+            };
+            let typed_value = self.check_expr_scoped_ref(
+                call_args[0],
+                Option[Type].Some(referent_type),
+                scope,
+            );
+            let adapted = self.adapt_expr_to_expected_type_at(
+                typed_value,
+                Option[Type].Some(referent_type),
+                Option[SourceSpan].Some(expr_span(call_args[0])),
+            );
+            if not self.same_expr_type(adapted.expr_type, referent_type)
+                and not self.is_unresolved_expr_type(adapted.expr_type) then {
+                self.push_diagnostic_at_span(
+                    self.type_mismatch_message(
+                        referent_type,
+                        adapted.expr_type,
+                    ),
+                    expr_span(call_args[0]),
+                );
+                return self.empty_typed_block(Type.Unknown());
+            };
+            return make_typed_expr(
+                TypedExprKind.IntrinsicCall(
+                    TypedIntrinsic.DowngradeRef(adapted, weak_type),
+                ),
+                weak_type,
+            );
+        };
         let mutable receiver_type_arg_refs = List[Type].new();
         for rt in receiver_type_args then {
             receiver_type_arg_refs.push(rt);
@@ -1718,6 +1782,27 @@ given TypeChecker {
                     call_args,
                     typed_args,
                 );
+                if receiver_type is .WeakReferenceType(_) or is .MutableWeakReferenceType(_) then {
+                    if method_name == "downgrade" then {
+                        return make_typed_expr(
+                            TypedExprKind.IntrinsicCall(
+                                TypedIntrinsic.DowngradeRef(
+                                    ordered_typed_args[0],
+                                    receiver_type,
+                                ),
+                            ),
+                            ret_type,
+                        );
+                    };
+                    if method_name == "empty" then {
+                        return make_typed_expr(
+                            TypedExprKind.IntrinsicCall(
+                                TypedIntrinsic.EmptyWeakRef(receiver_type),
+                            ),
+                            ret_type,
+                        );
+                    };
+                };
                 return make_typed_expr(
                     TypedExprKind.StaticMethodCall(
                         receiver_type,
@@ -2544,8 +2629,9 @@ given TypeChecker {
                         );
                     },
                     .WeakReferenceType(referent) or .MutableWeakReferenceType(referent) then {
+                        let _ = referent;
                         self.push_diagnostic_at_span(
-                            "Type mismatch: expected \(self.display_type_name(referent)), got null",
+                            "Weak references are constructed with 'Weak[T].downgrade(value)'",
                             literal_span,
                         );
                         return self.empty_typed_block(Type.Unknown());
@@ -2611,18 +2697,15 @@ given TypeChecker {
             );
         };
 
-        // Weak construction (`?U`): a handle wrap, not a bit reinterpretation.
+        // Weak construction is an API operation, not an `as` cast.
         let target_is_weak = resolved_target is .WeakReferenceType(_) or is .MutableWeakReferenceType(_);
         if target_is_weak then {
-            let typed_inner = self.as_cast_auto_deref(
-                self.as_cast_check_inner(inner, .None(), scope, use_bidi),
-            );
-            return self.lower_as_weak_construction(
-                resolved_target,
-                typed_inner,
+            let _ = self.as_cast_check_inner(inner, .None(), scope, use_bidi);
+            self.push_diagnostic_at_span(
+                "Weak references are constructed with 'Weak[T].downgrade(value)'",
                 cast_span,
-                expr_span(inner),
             );
+            return self.empty_typed_block(Type.Unknown());
         };
 
         // Trait-object upcast moved to the call form (`Trait(c)`); the `as`
@@ -3743,6 +3826,41 @@ given TypeChecker {
             _ then {},
         };
         let typed_callee_ref = typed_callee;
+        when self.split_typed_member_path_call_callee(typed_callee_ref) in {
+            .Some(parts) then {
+                if parts.second == "upgrade" then {
+                    let receiver = parts.first;
+                    let strong_type = when receiver.expr_type in {
+                        .WeakReferenceType(inner) then Option[Type].Some(inner),
+                        _ then Option[Type].None(),
+                    };
+                    when strong_type in {
+                        .Some(inner) then {
+                            if not call_args.is_empty() then {
+                                self.push_diagnostic(
+                                    "Invalid argument count for function 'upgrade': expected 0, got \(call_args.count())",
+                                    expr_span(callee),
+                                );
+                                return self.empty_typed_block(Type.Unknown());
+                            };
+                            let option_args = [inner];
+                            let option_type = Type.GenericEnum(
+                                self.context().std_type_def_id("Option") or else def_id_invalid(),
+                                option_args,
+                            );
+                            return make_typed_expr(
+                                TypedExprKind.IntrinsicCall(
+                                    TypedIntrinsic.UpgradeRef(receiver, option_type),
+                                ),
+                                option_type,
+                            );
+                        },
+                        .None() then {},
+                    };
+                };
+            },
+            .None() then {},
+        };
         let callee_param_specs = self.resolve_call_param_specs(
             callee,
             typed_callee_ref,
@@ -4923,6 +5041,19 @@ given TypeChecker {
                         method_name,
                         method_ret_type,
                     );
+                if method_name == "upgrade"
+                    and adapted_base.expr_type is .WeakReferenceType(_)
+                    and typed_args.is_empty() then {
+                    return make_typed_expr(
+                        TypedExprKind.IntrinsicCall(
+                            TypedIntrinsic.UpgradeRef(
+                                adapted_base,
+                                method_ret_type,
+                            ),
+                        ),
+                        method_ret_type,
+                    );
+                };
                 let mutable structured_call = Option[TypedExpr].None();
                 let should_lower_to_method_call = self.is_unresolved_expr_type(
                     base_type,

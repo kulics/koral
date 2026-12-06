@@ -212,7 +212,7 @@ private final class MIRStatsCounter {
     case .allocMemory(let count, _), .allocString(let count, _),
          .allocBlock(let count, _, _):
       self.count(count)
-    case .emptyBlock:
+    case .emptyBlock, .emptyWeakRef:
       break
     case .deallocMemory(let ptr),
          .deinitMemory(let ptr),

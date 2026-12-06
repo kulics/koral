@@ -1301,6 +1301,12 @@ extension TypeChecker {
       return mutable ? "MutPtr" : "Ptr"
     case .weakReference(_, let mutable, _):
       return mutable ? "MutWeakRef" : "WeakRef"
+    case .generic(let base, _, _):
+      if let template = currentScope.lookupGenericStructTemplate(base),
+         context.isStdNominal(template.defId, context.stdWeakTemplateDefId) {
+        return "WeakRef"
+      }
+      return nil
     default:
       return nil
     }
@@ -1575,7 +1581,7 @@ extension TypeChecker {
         }
       }
       
-    case .intrinsicTypeDeclaration(let name, let typeParameters, _, let span, let nameSpan):
+    case .intrinsicTypeDeclaration(let name, let typeParameters, let access, let span, let nameSpan):
       self.currentSpan = span
       
       // Module rule check: intrinsic declarations are only allowed in standard library
@@ -1595,7 +1601,7 @@ extension TypeChecker {
           name: name,
           kind: .genericTemplate(.structure),
           sourceFile: currentSourceFile,
-          access: .internal,
+          access: access,
           packageID: currentPackageID,
           span: currentSpan
         )
@@ -2753,7 +2759,7 @@ extension TypeChecker {
           // ordinary `given` path makes.
           if method.typeParameters.isEmpty {
             extensionMethods[methodOwnerKey]![method.name] = methodSymbol
-            // `given intrinsic X { … }` is inherent: no face gate (§3.4).
+            // A given containing intrinsic members is inherent: no face gate (§3.4).
             markInherentMethod(owner: methodOwnerKey, name: method.name)
           } else {
             if genericExtensionMethods[methodOwnerKey] == nil {

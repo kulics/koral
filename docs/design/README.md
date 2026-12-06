@@ -26,7 +26,7 @@
 
 | 文档 | 主题归属（这些归它讲） | **不记**（另有家） |
 |---|---|---|
-| `type-semantics.md` | managed ref 语法整体删除的决策；可变性为何是声明处；`Clone` 为何浅；`Drop` 语义契约；weak 为何是 `mutable`+`?T` | 对象**布局** → `thin-pointer-design.md`；用法 → `guide/document.md` |
+| `type-semantics.md` | managed ref 语法整体删除的决策；可变性为何是声明处；`Clone` 为何浅；`Drop` 语义契约；weak 为何是 `mutable`+`Weak[T]` | 对象**布局** → `thin-pointer-design.md`；用法 → `guide/document.md` |
 | `control-flow.md` | 为何表达式化；`while`/`for` 为何产出 `Void`；`break`/`continue` 绑定到最内层循环、函数边界拦截 | 语法 → `guide/grammar.bnf`、`guide/document.md` §2 |
 | `flow-logical-layers.md` | 流程层与逻辑层的分组规则、为何禁止隐式跨层混用、括号是唯一跨层形式 | 求值顺序/短路 → `control-flow.md`；运算符文法 → `guide/grammar.bnf` |
 | `flow-operator-forms.md` | 流程算子的操作数形态（链式/绑定/裸）；`it` 为何删除；`and then` / `and let` 为何 map-only、同族嵌套为何显式 `flatten` | 分组规则 → `flow-logical-layers.md`；求值顺序/短路 → `control-flow.md`；文法与写法 → `guide/` |

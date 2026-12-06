@@ -1011,7 +1011,6 @@ given Parser {
 
     parse_given_member(
         self,
-        allow_body: Bool,
         target_type_name: String,
     ): Result[GivenMember] = {
         let access = self.parse_access_modifier(AccessModifier.Internal()) or return;
@@ -1019,6 +1018,10 @@ given Parser {
         let mutable is_unsafe = false;
         if self.current().kind is .KwUnsafe() then {
             is_unsafe = true;
+            self.advance();
+        };
+        let is_intrinsic = self.current().kind is .KwIntrinsic();
+        if is_intrinsic then {
             self.advance();
         };
         let name_token = self.current();
@@ -1067,7 +1070,7 @@ given Parser {
 
         let mutable body = Option[Expr].None();
         if self.current().kind is .Assign() then {
-            if not allow_body then {
+            if is_intrinsic then {
                 return .Error(
                     self.parser_error("intrinsic given member cannot have a body"),
                 );
@@ -1079,7 +1082,7 @@ given Parser {
             // then stand in for one that was more precise.
             let expr = self.parse_expression_checked("given member body") or return;
             body = .Some(expr);
-        } else if allow_body then {
+        } else if not is_intrinsic then {
             // A non-intrinsic given member is an implementation, so it must
             // carry a body -- the seed demands '=' here and blames the token
             // that should have been it.
@@ -1142,7 +1145,6 @@ given Parser {
 
     parse_given_members(
         self,
-        allow_body: Bool,
         target_type_name: String,
     ): Result[List[GivenMember]] = {
         let mutable members = List[GivenMember].new();
@@ -1164,7 +1166,7 @@ given Parser {
                 _ then {
                     // Propagate: the nested failure already has a span and a
                     // message of its own (see the note in parse_given_member).
-                    let member = self.parse_given_member(allow_body, target_type_name) or return;
+                    let member = self.parse_given_member(target_type_name) or return;
                     let _ = self.require_semicolon() or return;
                     members.push(member);
                 },
@@ -1604,10 +1606,17 @@ given Parser {
     parse_given_decl(self, access: AccessModifier): Result[Decl] = {
         let start = self.current();
         self.advance();
-        // `given intrinsic T { ... };` -- the qualifier sits right after `given`.
         let decl_qualifiers = self.parse_decl_qualifiers();
         let decl_is_foreign = decl_qualifiers.is_foreign;
         let decl_is_intrinsic = decl_qualifiers.is_intrinsic;
+        if decl_is_intrinsic then {
+            return .Error(
+                self.parser_error_at(
+                    "Mark intrinsic methods individually inside a given block; write 'intrinsic name(...): Type;'",
+                    start,
+                ),
+            );
+        };
         let type_params = self.parse_type_parameters() or return;
         let mutable target_type = self.parse_type() or return;
 
@@ -1630,7 +1639,36 @@ given Parser {
         };
 
         let target_name = type_node_name(target_type);
-        let members = self.parse_given_members(not decl_is_intrinsic, target_name) or return;
+        let members = self.parse_given_members(target_name) or return;
+        let mutable saw_intrinsic_member = false;
+        let mutable saw_implemented_member = false;
+        for member in members then {
+            if member.body is .None() then {
+                saw_intrinsic_member = true;
+            } else {
+                saw_implemented_member = true;
+            };
+        };
+        if saw_intrinsic_member and saw_implemented_member then {
+            return .Error(
+                self.parser_error("A given block cannot mix intrinsic and implemented members"),
+            );
+        };
+        if saw_intrinsic_member and trait_type is .Some(_) then {
+            return .Error(
+                self.parser_error("Intrinsic given members cannot implement a trait"),
+            );
+        };
+        if saw_intrinsic_member then {
+            return .Ok(
+                Decl.IntrinsicGivenDecl(
+                    target_type,
+                    type_params,
+                    members,
+                    self.span_from_start(start),
+                ),
+            );
+        };
         let base = if trait_type is .Some(t) then Decl.GivenTraitDecl(
             target_type,
             type_params,
@@ -1641,7 +1679,7 @@ given Parser {
         else Decl.GivenDecl(target_type, type_params, members, self.span_from_start(
             start,
         ));
-        return self.wrap_decl(access, decl_is_foreign, decl_is_intrinsic, base);
+        return self.wrap_decl(access, decl_is_foreign, false, base);
     };
 
     parse_top_level_decl(self): Result[Decl] = {

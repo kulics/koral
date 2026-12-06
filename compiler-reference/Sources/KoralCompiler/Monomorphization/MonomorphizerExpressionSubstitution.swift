@@ -1049,8 +1049,11 @@ extension Monomorphizer {
             
 
 
+        case .emptyWeakRef(let resultType):
+            return .emptyWeakRef(
+                resultType: substituteType(resultType, substitution: substitution)
+            )
 
-            
         case .downgradeRef(let val, let resultType):
             return .downgradeRef(
                 val: substituteTypesInExpression(val, substitution: substitution),

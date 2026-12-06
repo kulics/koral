@@ -1214,7 +1214,8 @@ given Parser {
 
     scan_type_shape_uncached(self, start_index: Int): Option[Int] = {
         let mutable i = start_index;
-        // Prefixes: `?T`, `*T`, `*mutable T`, `sendable T`. They nest: `?*T`.
+        // Prefixes: `*T`, `*mutable T`, `sendable T`; legacy `?` is retained
+        // only to emit a migration diagnostic.
         let mutable more_prefixes = true;
         while more_prefixes then {
             if i >= self.tokens.count() then {
@@ -1405,9 +1406,7 @@ given Parser {
     };
 
     parse_type(self): Result[TypeNode] = {
-        // The type's span starts at its first token -- `?T` starts at the `?`,
-        // `*T` at the `*`, `List[Int]` at the name. A diagnostic that
-        // names the type points here.
+        // The type's span starts at its first token.
         let start = self.current();
         when self.current().kind in {
             .KwSendable() then {
@@ -1419,17 +1418,11 @@ given Parser {
                 return .Ok(TypeNode.SendableQualified(inner));
             },
             .QuestionMark() then {
-                self.advance();
-                if self.current().kind is .Star() then {
-                    return .Error(
-                        self.parser_error(
-                            "Weak reference syntax is '?T', not legacy '?*T'",
-                        ),
-                    );
-                };
-                let inner = self.parse_type() or return;
-                return .Ok(
-                    TypeNode.WeakReference(inner, false, self.span_from_start(start)),
+                return .Error(
+                    self.parser_error_at(
+                        "Weak references are written 'Weak[T]'; construct one with Weak[T].downgrade(value)",
+                        start,
+                    ),
                 );
             },
             .Star() then {

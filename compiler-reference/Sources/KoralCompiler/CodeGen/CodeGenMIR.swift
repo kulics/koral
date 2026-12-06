@@ -209,7 +209,7 @@ final class MIRFunctionCodeEmitter {
       case .allocMemory(let count, _), .allocString(let count, _),
            .allocBlock(let count, _, _):
         walkValue(count)
-      case .emptyBlock:
+      case .emptyBlock, .emptyWeakRef:
         break
       case .deallocMemory(let ptr),
            .deinitMemory(let ptr),
@@ -2372,6 +2372,14 @@ final class MIRFunctionCodeEmitter {
       emitCleanups(bEmission.cleanups)
       emitCleanups(countEmission.cleanups)
       return MIRValueEmission(expression: expression, cleanups: [])
+
+    case .emptyWeakRef(let resultType):
+      let cType = codeGen.cTypeName(resultType)
+      let expression = codeGen.nextTempWithInit(cType: cType, initExpr: "(\(cType)){0}")
+      return MIRValueEmission(
+        expression: expression,
+        cleanups: cleanupForTemporaryResult(expression: expression, type: resultType)
+      )
 
     case .downgradeRef(let value, let resultType):
       let valueEmission = emitValue(value, sourceMode: true)

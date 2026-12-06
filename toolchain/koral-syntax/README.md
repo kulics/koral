@@ -47,7 +47,7 @@ verbatim, so a toolchain error and a compiler error say the same thing:
 
 | rejected form | message |
 |---|---|
-| `?*T` | `Weak reference syntax is '?T', not legacy '?*T'` |
+| `?T` / `?*T` | `Weak references are written 'Weak[T]'; construct one with Weak[T].downgrade(value)` |
 | `<>` | `'<>' is not supported; use '!='` |
 | `pat if cond then` (guard) | `Pattern guards use 'where', not 'if'` |
 | `*self`, `*self mutable` | `Invalid receiver parameter syntax: use 'self' only` |
