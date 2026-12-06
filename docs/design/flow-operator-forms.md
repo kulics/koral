@@ -1,7 +1,7 @@
-# 流程算子的形态与折叠
+# 流程算子的形态与一次映射
 
-> **Status**：Implemented · 2026-10-24 · 2026-12-05 命名体改为 `and let` / `or let`
-> **范围**：`and then` / `and let` / `or else` / `or let` / `or return` 的操作数形态、`it` 的存废、成功续接的折叠规则
+> **Status**：Implemented · 2026-10-24 · 2026-12-06 `and then` / `and let` 统一为 map-only，嵌套经 `flatten()` 显式消层
+> **范围**：`and then` / `and let` / `or else` / `or let` / `or return` 的操作数形态、`it` 的存废、成功续接的 map 语义与显式 `flatten`
 > **分组规则**（流程层/逻辑层怎么分开）见 [`flow-logical-layers.md`](flow-logical-layers.md)；
 > **求值顺序与短路**见 [`control-flow.md`](control-flow.md)；
 > **文法产生式**见 [`../guide/grammar.bnf`](../guide/grammar.bnf)；**用法**见 [`../guide/document.md`](../guide/document.md)。
@@ -17,8 +17,10 @@
 - 失败传播：`or return`；
 - **没有隐式 `it`**，`it` 不是关键字，是普通标识符。
 
-`and then` / `and let` **折叠**：变换的声明返回类型已是同族就直接采用，否则包一层。
-`or else` / `or return` 不折叠——**只有包装结果的算子才折叠**。
+`and then` / `and let` 都是 **map**：成功路径计算一次变换结果，并在左操作数的
+`Option` / `Result` 族里恰好包一层。变换自身也返回同族时保留嵌套；
+调用方若要继续同族接续，在整个 flow 表达式外显式写 `flatten()`。
+`or else` / `or return` 只做退流，不包装。
 
 ## 背景
 
@@ -29,11 +31,12 @@
    常见路径会不会变长。
 2. **`it` 的存废。** `it` 是硬关键字，占死一个标识符；嵌套时会遮蔽；且它是全语言唯一的
    隐式绑定名——lambda 参数必须具名（`(x) => …`），唯独流程算子例外。
-3. **`and then` 是 map 还是 bind。** 旧设计恒不展平：变换返回 `Option[V]` 时结果是
-   `Option[Option[V]]`。这个规则与「可选链」的通行语义相反（`?.` 在 Swift / Kotlin / JS
-   一律折叠），而链式形态正是以「等价于 `x?.f()`」立的项。
+3. **`and then` 是 map 还是 bind。** 变换体返回 `Option[V]` 时，可选链语义会直接采用
+   它，而普通 map 会包成 `Option[Option[V]]`。Koral 不引入 `?.` / `??`；因此这里要单独
+   决定 `and then` / `and let` 属于哪一类，而不能沿用外来的符号约定。
 
-三件事互相牵连：形态决定 `it` 能不能删，链式形态的立项目标又决定 `and then` 必须折叠。
+三件事互相牵连：形态决定 `it` 能不能删；map-only 让链式与绑定形态天然等价，
+而显式 `flatten()` 负责留下来的同族嵌套。
 
 ## 非目标
 
@@ -55,8 +58,8 @@
 | `or let` | 从 Result 的 `Error` 计算替代值 | 有命名错误 | `or let e in <expression>` |
 | `or return` | 传播 | — | 无操作数（语法糖） |
 
-**不对称是角色决定的**，不是不一致。对照 `x?.title ?? "untitled"`：`?.` 后面接成员访问
-（链在解包值上继续），`??` 后面接表达式（一个替代值）——同一条不对称。两边共享的是
+**不对称是角色决定的**，不是不一致。`and then` 后面接成员访问
+（链在解包值上继续），`or else` 后面接表达式（一个替代值）。两边共享的是
 **绑定结构** `let n in body`：需要名字时同形，不需要名字时各按角色走短形态。
 
 `and then` 链是 `<flow-operand>` 尾部的**后缀续**（`<and-then-link>*`）；`or else` 收一个
@@ -96,9 +99,10 @@ config and let v in v.title   // 展开
 语言是绑定形态。**反向不成立**：`and let v in v.port + 1` 这类算在值上的体没有链式写法，
 糖只覆盖「点链」那一侧。
 
-链式是**完整后缀链**（`.f(x).g.h`、`.f()[0]`），接收者省略在链首，读作 `x?.f().g`。
-多步可选是 `x and then .f() and then .g()`（每步各自展包/包回）；`and then .f().g()` 是
-**展包一次后连调**，中间步返回可选时不会自动穿——这是 `?.` 的同一条规则。
+链式是**完整后缀链**（`.f(x).g.h`、`.f()[0]`），接收者省略在链首。
+`x and then .f().g()` 对解包值做一次 postfix 续接，最后把整个结果包一层；
+若要分两次 map，要写 `x and then .f() and then .g()`。中间返回同族时，结果是嵌套值，
+可在整个表达式外调用 `flatten()`。
 
 ### `it` 不复存在
 
@@ -115,65 +119,72 @@ config and let v in v.title   // 展开
 
 未绑定名诊断对 `it` 特判给迁移指路，但不为它保留关键字。
 
-### 折叠：只有包装结果的算子才折叠
+### 一次映射与显式 flatten
 
 `operand and then transform` 的结果类型**恒为左操作数的同族**（`Option` → `Option`，
-`Result` → `Result`）。变换的**声明**返回类型怎么来，决定内层：
+`Result` → `Result`）。变换结果总是这一族的一个载荷：
 
-| 变换的声明返回类型 | 结果 | 对应 |
-|---|---|---|
-| 同族（`Option[_]` / `Result[_]`） | **直接采用**，不再包一层 | bind / flat map |
-| 其它（普通类型、异族、泛型参数） | **包一层**（`Some(v)` / `Ok(v)`） | map / lift |
+```text
+Option[T]  and let v in U  -> Option[U]
+Result[T]  and let v in U  -> Result[U]
+```
 
-「直接采用」不是「展到最内层」：变换返回 `Option[Option[X]]` 时结果就是 `Option[Option[X]]`，
-省掉的只是外层那一包。
+所以 `Option[T]` 上返回 `Option[U]` 的变换得到 `Option[Option[U]]`，跨族返回 `Result[U]`
+得到 `Option[Result[U]]`。不会按函数声明类型、单态化结果或泛型实参另走分支。
 
-**判定只看声明类型，泛型参数视为不透明。** `f: (T) -> U` 里的 `U` 是类型参数，
-一律走「包一层」——于是 `map[U: Any](f: (T) -> U): Option[U]` 对所有实例化
-（含 `U = Option[V]`）都给出 `Option[U]`，Functor 律不破。判定不得在单态化实例上重做，
-否则 `map` 的签名会在 `U = Option[V]` 时被折叠击穿。
+`flatten()` 只挂在恰好嵌套了一族的具体类型上：
 
-折叠之所以存在，是为了撤销一次包装：`and then` 是三个算子里**唯一把结果留在流程族里**
-的（`or else` / `or return` 把流程退成内层 `T`，不包装）。所以：
+```text
+Option[Option[T]].flatten() -> Option[T]
+Result[Result[T]].flatten() -> Result[T]
+```
 
-> **只有包装结果的算子才折叠。**
+它只消一层。更深的嵌套必须显式调用多次或逐层解构；`flatten` 不递归扫类型。
 
-跨族（Option 左、变换返回 Result）取「包一层」，不报错——`map` 必须能构造
-`Option[Result[V]]`，若算子在「声明返回异族」时报错，`x and let v in f(v)` 与 `x.map(f)`
-对同一个 `f` 会给出不同裁定。
+```koral
+let nested = opt and let v in parse(v);  // Option[Option[Int]]
+let parsed = nested.flatten();            // Option[Int]
 
-### `or else` 不折叠，绑定仅 Result
+let parsed_chain = (opt and then .parse()).flatten();
+```
 
-`or else` 的默认值类型**恒为左操作数的内层类型 `T`**，结果恒为 `T`。它不包装，故无可折叠。
+`flatten()` 作用于整个 flow 表达式。需要续接时先 flatten，再开始下一条 map：
+
+```koral
+((source and then .parse()).flatten() and let port in port + 1);
+```
+
+### `or else` 不包装，绑定仅 Result
+
+`or else` 的默认值类型**恒为左操作数的内层类型 `T`**，结果恒为 `T`。它不包装，
+因此不参与 map / flatten。
 
 `or let e in body` **仅对 Result 合法**，绑的是 `Error`；Option 的 `None` 没有载荷，
 写绑定是错误，而不是绑一个只在 `Some` 路径存在的变量。
 
-「没有就再试一次」（第二个可选计算）不是 `or else` 的折叠，是另一个操作
+「没有就再试一次」（第二个可选计算）不是 `or else` 的特殊映射，是另一个操作
 （Rust 的 `or_else(f: () -> Option<T>) -> Option[T]`）。它不能挂在 `or else` 上：那会
 **翻转 happy path**（`or else d` 在 `Some` 路径交出解包值 `v`，`or else y` 在 `Some` 路径
 必须交出 `Some(v)` 才能与 `y` 同型），且结果形状会在 `T` 与 `Option[T]` 之间翻转。
-需要它时用 `when`，或将来加同名 std 方法，不压进算子。
+需要它时用 `when`、先 map 后显式 `flatten()`，或将来用专门 std 方法，不压进算子。
 
 ### `or return` 不受影响
 
 `or return` 是 `or let e in { return .Error(e); }` / `or else { return .None(); }` 的语法糖
-（脱糖用编译器内部的绑定名）。它与 `or else` 同为出口：结果是内层 `T`，不折叠。
+（脱糖用编译器内部的绑定名）。它与 `or else` 同为出口：结果是内层 `T`，不包装。
 
 ## 演进
 
-从「隐式 `it` + 恒不折叠」到「显式绑定 + 折叠」，三处一起动才自洽：
+演进经过三次收口：
 
 1. **形态**：操作数从「普通表达式 + 隐式 `it`」变成「短链 / let-in 绑定」两种形态，
    `or else` 保留裸表达式（它的兜底值天然不需要名字）。
 2. **`it`**：随形态显式化一并删除，标识符释放。
-3. **折叠**：链式形态以「等价于 `x?.f()`」立项，而 `?.` 一律折叠，所以 `and then` 必须从
-   map 改成 bind。
+3. **语义**：最初恒不展平；随后同族返回自动 adopt；2026-12-06 回到统一 map-only，
+   同族嵌套由 `flatten()` 显式消层。
 
-只动一处不成立：留着 `it` 则形态多一条后门，不折叠则链式不等价于 `?.`。
-
-这是一次**替换**而不是叠加（公理 7）：`it` 机制整体删除，`and then` 的 map 语义被 bind
-语义替换。没有为新写法增加第二套并行规则。
+`it` 机制整体删除；自动 adopt 被统一 map-only 替换。链式仍是绑定形态的纯糖，
+所以两种写法的类型和值不能分叉。
 
 ## 替代方案
 
@@ -187,13 +198,14 @@ config and let v in v.title   // 展开
 
 ### 符号化：`x?.f()` / `x ?? 0` / `x?`
 
-**否掉，但要如实记它是强竞争方案。** 优势是纯导航与取默认场景下约 2× 短，且是主流收敛的
+**否掉，且不作为后续语法储备。** 优势是纯导航与取默认场景下约 2× 短，且是主流收敛的
 形状（Rust 的 `?` 还证明符号能一套通吃 Option + Result，所以「词形才能覆盖两族」不是
 决定性理由）。
 
-否掉的决定性理由是**字形占用**：`?` 已经是 weakref（`?T` 类型、`?expr` 升级成 `Option[T]`），
-而弱升级的返回值正是 Option，于是 `?h?.f() ?? d` 会在同一表达式里让一个字形承载四到五个
-含义。要换符号，第一步是把 weakref 语法挪走——那是另一次更大的破坏性改动。
+字形占用仍是兼容性成本：`?` 已经是 weakref（`?T` 类型、`?expr` 升级成 `Option[T]`）。
+但决定性裁定不是“先移 weak”；而是 Koral 已有一整套词形机制
+`and then` / `and let` / `or else` / `or return`，并将继续只保留这套主流表达。
+因此 weak 的 `?` 不需要为未来的 `?.` / `??` 腾位。
 
 配套理由：流程/控制词汇通篇是词形，`?.`/`??` 会是仅有的符号型流程算子；`or return` 是可
 grep 的传播点；生成器的漂移方向是符号，而 `?x` 在 Koral 里会落到 weakref 语义上
@@ -226,10 +238,9 @@ grep 的传播点；生成器的漂移方向是符号，而 `?x` 在 Koral 里�
 剩下的是划作用域，`in` 才是那个词（`when x in { … }` 的 `in` 就是「左边的名字从这里开始
 在右边区域可见」）。再写 `then` 会在体里标出第二个分支记号。
 
-### `or else` 也折叠（第二次尝试语义）
+### 让 `or else` 也采用同族值（第二次尝试语义）
 
-**否掉。** 见「方案」：它翻转 happy path，结果形状在 `T` 与 `Option[T]` 之间翻转。
-`and then` 的折叠结果形状恒为 `Option<_>`，这条不是。
+**否掉。** 它翻转 happy path，结果形状在 `T` 与 `Option[T]` 之间翻转。
 
 ### 给 `or else` 加链式（`or else .message()` = `or let e in e.message()`）
 
@@ -252,10 +263,10 @@ grep 的传播点；生成器的漂移方向是符号，而 `?x` 在 Koral 里�
 
 ## 风险与未决
 
-- **折叠的判定落点必须是声明类型。** 若按单态化后的形状重判，`map` 的签名会被击穿
-  （`U = Option[V]` 时折叠成 `Option[V]`）。这是本设计唯一要求实现侧专门验证的点。
-  若将来判定落点被迫改成「按实例化形状」，`map` 必须改写成不含 `and then` 的 `when`
-  形式（对任何规则都正确），并把「泛型参数不透明」写成实现约束。
+- **map 的“恰好一层”必须只在 flow 结果处发生。** 变换体内部可以返回任意类型，
+  但 lowering 永远构造一个 `Some(v)` / `Ok(v)`；不得因 `v` 本身是同族就走 adopt。
+- **`flatten()` 必须绑定到 exact nested receiver。** 普通 `Option[T]` 没有 `flatten`；
+  只有 `Option[Option[T]]` / `Result[Result[T]]` 有，且只消一层。
 - **前导点的双义**是链式形态的真实代价（`and then .f()` = 解包值成员，`or else .f()` =
   implicit member），由「上下文接收者」一条规则 + 指路诊断吃掉。若投诉集中，备选是收紧
   `or else` 默认值里的前导点（见替代方案），但默认不做。
@@ -274,6 +285,6 @@ grep 的传播点；生成器的漂移方向是符号，而 `?x` 在 Koral 里�
 
 - [docs/design/flow-logical-layers.md](flow-logical-layers.md) · [control-flow.md](control-flow.md) · [design-axioms.md](design-axioms.md)
 - [docs/guide/grammar.bnf](../guide/grammar.bnf) · [document.md](../guide/document.md)
-- Swift optional chaining：Swift Book “Optional Chaining”（结果不产生双重 optional）
-- Rust `Option::and_then` / `map` / `or_else`：std 文档（bind 与 map 是两个方法）
+- Swift optional chaining：只作为“bind 自动扁平”对照，不是 Koral 语法或迁移目标
+- Rust `Option::map` / `and_then`：map 与显式 bind 分开的 API 先例
 - Scala 3 弃用表达式位 `_` 占位（占位符歧义）

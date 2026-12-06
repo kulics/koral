@@ -3,14 +3,19 @@
 // EXPECT: chain deeper: HELLO
 // EXPECT: chain compose with or else: 21
 // EXPECT: chain on None: none
+// EXPECT: chain same-kind sugar: hello
 // EXPECT: chain cross-kind wraps: Some(Ok(3))
 // EXPECT: chain is sugar for the binder: 21
 //
-// `and then .member()` is optional chaining: the receiver is the unwrapped
-// value, so it reads as `x?.member()`. It is pure sugar for
+// `and then .member()` is a receiver-elided map: the receiver is the unwrapped
+// value. It is pure sugar for
 // `and let v in v.member()` -- identical type and value.
 
 type Box(label: String);
+
+given Box {
+    optional_label(self): Option[String] = Option[String].Some(self.label);
+};
 
 let print_opt(label: String, opt: Option[String]): Void = {
     print(label);
@@ -42,16 +47,21 @@ let main(): Int = {
     print_opt("chain call: ", n and then .to_string());
 
     // A chain is a general postfix run on the elided receiver, and each
-    // `and then` is one optional step.
+    // `and then` is one map step.
     print_opt("chain deeper: ", boxed and then .label and then .to_ascii_uppercase());
 
-    // The chain composes with `or else` exactly like `x?.f() ?? d`.
+    // The mapped chain composes with `or else`.
     print("chain compose with or else: ");
     println(n and then .to_string() or else "none");
 
     let none: Option[Int] = Option[Int].None();
     print("chain on None: ");
     println(none and then .to_string() or else "none");
+
+    let via_same_chain = boxed and then .optional_label();
+    let via_same_binder = boxed and let value in value.optional_label();
+    assert(via_same_chain == via_same_binder, "same-kind chain and binder agree");
+    print_opt("chain same-kind sugar: ", via_same_chain.flatten());
 
     // Cross-kind: an Option operand and a Result-returning transform is not the
     // same kind, so the value is wrapped.

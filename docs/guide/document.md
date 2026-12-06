@@ -1464,17 +1464,27 @@ defer {
 Koral provides three special operators for working with `Option` and `Result` types:
 
 - `or else`: Value coalescing. Returns the right-hand default value when the left side is `None` or `Error`.
-- `and then`: Optional chaining / value transformation. Applies the right-hand transformation when the left side is `Some` or `Ok`. The result always stays in the same `Option` / `Result` kind: when the transformation's own return type is already that kind, its value **is** the result (one wrap is collapsed), and anything else is wrapped once. A generic transform's type parameter is opaque and therefore wrapped — so `map[U: Any](f: (T) -> U): Option[U]` keeps `Option[U]` for every `U`, including `U = Option[V]`.
+- `and then`: Receiver-elided map. Applies the right-hand transformation when the left side is `Some` or `Ok`, then wraps that value exactly once in the left operand's `Option` / `Result` kind. A same-kind transform therefore produces one nested layer: `Option[T]` plus an `Option[U]` body gives `Option[Option[U]]`; `flatten()` removes one explicit layer.
 - `or return`: Early-return propagation sugar. It unwraps `Some` / `Ok`, and on `None` / `Error` returns from the enclosing function.
 
 #### Naming the unwrapped value
 
 There is no implicit name. Two spellings give the transformation access to the unwrapped value, and they differ only in whether it needs a name:
 
-- **Chain** — `and then .member(...)`: the receiver is the unwrapped value, so `config and then .window.title` reads as `config?.window.title`. A leading dot here is always a member of the unwrapped value (never an implicit member construction). The chain is a full postfix run: `.f(x).g`, `.f()[0]`.
+- **Chain** — `and then .member(...)`: the receiver is the unwrapped value. `config and then .window.title` performs a receiver-elided map over `config`, and the result is wrapped exactly once. A leading dot here is always a member of the unwrapped value (never an implicit member construction). The chain is a full postfix run: `.f(x).g`, `.f()[0]`.
 - **Binder** — `and let v in body`: names the unwrapped value for a complete-expression `body`, with the same parsing extent as a lambda body. An `or else` after `in` is part of that body: `x and let v in v * 2 or else 0` is `x and let v in (v * 2 or else 0)`. To make the fallback outer, write `(x and let v in v * 2) or else 0`.
 
-The chain is sugar for the binder — `x and then .f()` and `x and let v in v.f()` have the same type and value — so the chain can always be expanded when a name helps.
+The chain is sugar for the binder — `x and then .f()` and `x and let v in v.f()` have the same map type and value — so the chain can always be expanded when a name helps.
+
+Exactly nested receivers expose one-layer escape methods:
+`Option[Option[T]].flatten(): Option[T]` and
+`Result[Result[T]].flatten(): Result[T]`. Deeper nesting stays visible and
+requires another `flatten()` call or an explicit match. Apply `flatten` to the
+whole flow expression before continuing:
+
+```koral
+let parsed = (source and then .parse()).flatten();
+```
 
 The binder shares a lambda's **body extent**, not a lambda's control boundary. It is inline control flow: it does not form a closure, does not apply lambda capture rules, and `return`, `break`, and `continue` keep their enclosing function or loop targets.
 
@@ -1494,11 +1504,16 @@ let val2 = none or else 0;         // 0 (because none is None)
 
 let mapped = opt and let v in v * 2;  // Some(84)
 
-// The transform returns Option, so its value is the result — one wrap is
-// collapsed, not doubled. A transform returning a bare value is wrapped once.
+// Every successful transform is mapped once. A transform that returns Option
+// therefore makes Option[Option[Int]]; flatten it when continuation needs the
+// inner Int.
 let half(x: Int): Option[Int] =
     if x % 2 == 0 then Option[Int].Some(x / 2) else Option[Int].None();
-let chained = opt and let v in half(v);  // Some(21) — type Option[Int]
+let nested = opt and let v in half(v);     // type Option[Option[Int]]
+let chained = nested.flatten();             // Some(21) — type Option[Int]
+
+// The chain form has the same map-only rule.
+let texts = opt and then .to_string();      // type Option[String]
 
 // The chain is sugar over the binder: the receiver is the unwrapped value.
 type Config(window: Window);

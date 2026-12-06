@@ -593,7 +593,8 @@ extension Parser {
                                span: SourceSpan(start: startSpan.start, end: body.span.end))
   }
 
-  /// `and then` and `and let` bind tightest among flow links. The latter is
+  /// `and then` and `and let` bind tightest among flow links. Both map once;
+  /// the latter is
   /// greedy by design: its lambda-like body consumes the rest of the
   /// expression unless a delimiter or parentheses ends it.
   private func parseAndThenChain(_ operand: ExpressionNode) throws -> ExpressionNode {

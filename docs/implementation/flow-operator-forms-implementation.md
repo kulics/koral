@@ -1,6 +1,6 @@
 # `../design/flow-operator-forms.md` —— 实施记录
 
-> **状态**：折叠语义、链式/绑定形态、`it` 删除均已落地，看护齐全。
+> **状态**：map-only 语义、链式/绑定形态、显式 `flatten()` 与 `it` 删除均已落地。
 > 设计正本是 [`../design/flow-operator-forms.md`](../design/flow-operator-forms.md)。
 > 验证走 [`developer-guide.md`](developer-guide.md) 的验证链。
 
@@ -8,7 +8,8 @@
 
 | 块 | 状态 |
 |---|---|
-| `and then` 折叠语义（同族直接采用、其余包一层） | 已落地 |
+| `and then` / `and let` map-only（无条件包一层） | 已落地 |
+| `Option[Option[T]]` / `Result[Result[T]]` 的 `flatten()` | 已落地 |
 | 链式 `.成员链` 与绑定 `as name in body` | 已落地 |
 | `or else as e in`（仅 Result） | 已落地 |
 | 隐式 `it` 与 `and then` 的裸表达式形态 | 已删除 |
@@ -19,24 +20,28 @@
 
 不是按难度分，是按**自举约束**分：`compiler/` 与 `tests/compiler-runner/` 都是 Koral 程序，
 改语法必须先让旧编译器认识新语法，才能迁它们的源码。所以顺序固定为
-**折叠语义 → 形态（新旧并存）→ 迁源码 → 收形态删 `it`**。
+**形态（新旧并存）→ 迁源码 → 收形态删 `it` → 语义收口为 map-only + 显式 flatten**。
 
 阶段 2 **收不得** `and then` 的裸形态：std 每次构建都要编译，而 `map` 当时还写着
 `self and then f(it)`。收形态放在最后一期，等所有源码都不再用它。
 
-## 2. 折叠的判定落点
+## 2. map-only 与显式 flatten
 
-**判定只看变换的声明返回类型，泛型参数视为不透明。** 这是实现侧唯一必须验证的点：
-`map[U Any](f (T) -> U) Option[U]` 对所有实例化（含 `U = Option[V]`）都要给出 `Option[U]`。
+flow operator 不再检查变换返回类型是否与左操作数同族。成功分支始终构造一个
+`Some(v)` / `Ok(v)`；因此 `Option[T] + U -> Option[U]`、
+`Result[T] + U -> Result[U]`，`U` 本身也可以是 `Option[V]` / `Result[V]`。
 
-- koralc：`type_checker_methods.koral` 的 `and_then_collapses` + `compute_and_then_result_type`
-- Swift：`TypeCheckerExpressions.swift` 的 `andThenCollapses` + `computeAndThenResultType`
+- koralc：`type_checker_methods.koral` 的 `compute_and_then_result_type` 只构造
+  左族的一层；`type_checker_expressions_dispatch.koral` 的成功 arm 总发 `Some` / `Ok`。
+- Swift：`TypeCheckerExpressions.swift` 的 `computeAndThenResultType` 与 lowering 同形。
 
-若实现按单态化后的形状重判，`map` 的签名会在 `U = Option[V]` 时被折叠击穿。那时
-`map` 必须改写成不含 `and then` 的 `when` 形式（对任何规则都正确）。
+同族 continuation 由 std specialized given 收口：
 
-降级时 Some/Ok 分支体随之二选一：折叠直接用变换结果，包一层才建 `Some(v)` / `Ok(v)`；
-空侧永远重新包自己的 `None` / `Error`。
+- `given[T: Any] Option[Option[T]] { flatten(self): Option[T] }`
+- `given[T: Any] Result[Result[T]] { flatten(self): Result[T] }`
+
+`flatten()` 只消一层；更深结果必须再调用一次或逐层 `when`。这里没有自动 adopt，
+也没有单态化阶段重判。
 
 ## 3. 形态的 AST 承载
 
@@ -78,14 +83,14 @@ Swift MIR 里曾有一处按名字 `"it"` 声明临时量的特判——那正�
 - **丢值变换的专用形态**（`as _ in`）——极少用，命名绑定、名字不写进体即可。
 - **`or else` 的链式**——只在 Result 且成员类型恰好是 `T` 时可用。
 - **符号别名**（`?.` / `??`）——双拼写违反公理 6。
-- **`or else` 的折叠**——翻转 happy path，见设计。
+- **`or else` 的同族 adopt**——翻转 happy path，见设计。
 
 ## 6. 看护
 
 | 看护 | 盯什么 |
 |---|---|
-| `and_then_flatten_same_kind.koral` | 折叠、跨族包一层、显式嵌套只折一次 |
-| `and_then_generic_opaque.koral` | 判定落在声明类型（**类型标注即断言**） |
+| `and_then_map_same_kind.koral` | map-only、跨族一层包裹、同族嵌套 + 显式单层 flatten |
+| `and_then_generic_opaque.koral` | 泛型 U 与 concrete Option 返回都按 map 同口径嵌套 |
 | `flow_chain_form_test.koral` / `flow_bind_form_test.koral` | 链式、绑定、遮蔽、body 边界、糖等价 |
 | `flow_payload_scope_test.koral` | 每个算子自己的载荷作用域，互不泄漏 |
 | `it_is_ordinary_identifier_test.koral` | `it` 是普通标识符 |
@@ -99,8 +104,8 @@ koralfmt 侧：链式与绑定的往返断言 + `or else as e in` 是**良构语
 
 ## 7. 被否掉的实现写法
 
-- **把 `FilterMapIterator.next` 塌成一行 bind。** 否掉：它要**跳过**映射为 `None` 的元素
-  继续迭代，单行 bind 只走一步。折叠的收益是「串两个可选步骤」，不是「跳过失败的步骤」。
+- **把 `FilterMapIterator.next` 塌成一行 flow map。** 否掉：它要**跳过**映射为 `None`
+  的元素继续迭代，单次 map 只走一步。
 - **用脚本批量改 `it`。** 形状可以机器改，但有两条约束：块体里的替换会把**注释里的英文
   `it`** 一起改掉（`run from inside it` → `run from inside e`），改完必须扫注释；且
   `or else` 在 Option 上没有载荷可绑，脚本会给返回 Option 的源误加绑定。后一条由
@@ -125,15 +130,29 @@ koralfmt 侧：链式与绑定的往返断言 + `or else as e in` 是**良构语
 - `and let` / `or let` 的 body 改按 lambda body 的完整 `<expression>` 范围解析，
   不建立 lambda 的捕获或控制边界。外层流程续接必须先用括号结束 binder。
 - `and then .member`、裸 `or else expr`、`or return`、flow/logical 分层和
-  Option/Result 折叠语义不变。
+  当时的 Option/Result 语义不变；它们在下一节统一收口为 map-only。
 - Koral 主编译器、冻结 seed、`koral-syntax` 与 formatter CST 同步；旧拼写保留明确的
   parser 迁移诊断，不保留双语法。
 
-验证记录：
+## 10. map-only 迁移（2026-12-06）
 
-- focused flow differential、旧拼写拒绝、完整 body 范围、控制转移桶全绿。
-- `koralfmt` 321/321，语料门 281/281。
-- `scripts/verify.sh` 的 seed self-check、bootstrap main gate、stage2 各 1769/1769；
-  `FIXED POINT (s2 == s3)`、`dangling=0`。
-- differential 在至少 422/1769 已完成、0 failure 后，按本轮任务指示停止；
-  因此本次记录不宣称完整 differential 或完整 `verify.sh` 全链。
+- `and then` / `and let` 从“同族 adopt、其它 lift”收口为**永远 lift 一层**。
+  链式与绑定重新完全等价；审阅者不必查变换函数的声明返回类型。
+- `Option.flatten` / `Result.flatten` 作为 exact specialized receiver 收口同族嵌套。
+  `flatten()` 作用于整个 flow 表达式：`(x and let v in f(v)).flatten()`。
+- Swift 参照端的 generic extension lookup 在调用候选分流前先用
+  `applies(toTypeArgs:)` 过滤接收者模式；普通 `Option[Int]` / `Result[Int]` 因而
+  直接报 member not found，不会误入 `Option[Option[T]]` / `Result[Result[T]]` 模板。
+- 生产源码 5 处 `and let` 原本都走 map 分支，迁移无需改；旧的 12 处 flatten
+  测试改成显式 `flatten()`，并增加一次-only / None / Error 保真覆盖。
+- `and_then_collapses` / `andThenCollapses` 与成功 arm 的二选一下沉删除。
+
+验证记录（2026-12-06）：
+
+- focused differential：flow 桶 37/37、and-then 桶 11/11、
+  specialized `given` 桶 18/18，全绿；
+- `koralfmt` 321/321，repo corpus 281/281，生成 API 文档 17/17；
+- `scripts/verify.sh`：seed / bootstrap / stage2 / differential 各 1777/1777；
+- `FIXED POINT (s2 == s3)`、`dangling=0`、self-check peak RSS 254640 KB；
+- runtime stress、sanitizer fiber、net reactor、group model、task churn、watchdog、
+  dump pins 与全部 samples 通过；最终 `ALL GREEN`。

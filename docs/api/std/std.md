@@ -3591,6 +3591,13 @@ given[T: Any] Option[T] {
     public filter(self, predicate: (T) -> Bool): Option[T];
 };
 
+/// Explicitly remove one level from an `Option` whose payload is another `Option`.
+given[T: Any] Option[Option[T]] {
+    /// Remove one nested `Option` layer; an outer `None` and `Some(None)` both
+    /// remain `None` at the flattened level.
+    public flatten(self): Option[T];
+};
+
 /// `Default` for `Option[T]`: the empty option.
 given[T: Any] Option[T]: Default {
     /// Return the empty option, `None`.
@@ -3935,6 +3942,13 @@ given[T: Any] Result[T] {
     public ok(self): Option[T];
     /// The error as an `Option`, discarding the `Ok` value.
     public error(self): Option[Error];
+};
+
+/// Explicitly remove one level from a `Result` whose success payload is another `Result`.
+given[T: Any] Result[Result[T]] {
+    /// Remove one nested `Result` layer, preserving either the outer or inner
+    /// `Error` exactly.
+    public flatten(self): Result[T];
 };
 
 /// `Eq` for `Result[T]`: `Ok` values compare with `==`, and `Ok` never equals

@@ -1414,23 +1414,33 @@ defer {
 Koral 为 `Option` 和 `Result` 类型提供三个特殊操作符：
 
 - `or else`：值合并。左侧为 `None` 或 `Error` 时返回右侧默认值。
-- `and then`：可选链 / 值变换。左侧为 `Some` 或 `Ok` 时施加右侧变换。结果恒留在同一种 `Option` / `Result` 里：变换体自身的返回类型已经是那一种时，它的值**就是**结果（折叠掉一次包装）；其余情形包一层。泛型变换的类型参数视为不透明，因此总是包一层——于是 `map[U: Any](f: (T) -> U): Option[U]` 对每个 `U`（含 `U = Option[V]`）都给出 `Option[U]`。
+- `and then`：省略接收者的 map。左侧为 `Some` 或 `Ok` 时施加右侧变换，再把结果恰好包在左侧的 `Option` / `Result` 外。若变换本身也返回同族，结果保留嵌套；需要接续内层时在整个 flow 表达式后调用一次 `flatten()`。
 - `or return`：早返回传播语法糖。它解包 `Some` / `Ok`，遇到 `None` / `Error` 则从所在函数返回。
 
 #### 给被解包的值命名
 
 没有隐式名字。两种写法让变换体拿到被解包的值，区别只在于需不需要名字：
 
-- **链式** —— `and then .成员(...)`：接收者就是被解包的值，所以
-  `config and then .window.title` 读作 `config?.window.title`。这里的前导点一律是
-  被解包值的成员（不再是 implicit member 构造）。链式是完整后缀链：`.f(x).g`、`.f()[0]`。
+- **链式** —— `and then .成员(...)`：接收者就是被解包的值。
+  `config and then .window.title` 对 `config` 做一次省略接收者的 map，结果只包一层。
+  这里的前导点一律是被解包值的成员（不再是 implicit member 构造）。
+  链式是完整后缀链：`.f(x).g`、`.f()[0]`。
 - **绑定** —— `and let v in 体`：为一个**完整表达式体**命名被解包的值，体的解析范围与 lambda
   body 相同。`in` 后面的 `or else` 属于体内：`x and let v in v * 2 or else 0` 是
   `x and let v in (v * 2 or else 0)`。要让兜底属于外层，写
   `(x and let v in v * 2) or else 0`。
 
-链式是绑定的语法糖——`x and then .f()` 与 `x and let v in v.f()` 类型与取值完全相同
+链式是绑定的语法糖——`x and then .f()` 与 `x and let v in v.f()` 的 map 类型与取值完全相同
 ——需要名字时随时可以展开。
+
+恰好嵌套一层的接收者提供单层出口：
+`Option[Option[T]].flatten(): Option[T]` 与
+`Result[Result[T]].flatten(): Result[T]`。更深嵌套保持可见，必须再调一次
+`flatten()` 或显式匹配。`flatten` 作用于整个 flow 表达式，继续接续前写在外层：
+
+```koral
+let parsed = (source and then .parse()).flatten();
+```
 
 绑定只沿用 lambda 的**body 范围**，不建立 lambda 的控制边界。它不是闭包，不适用 lambda
 捕获规则；`return`、`break`、`continue` 仍指向所在函数或循环。
@@ -1454,11 +1464,15 @@ let val2 = none or else 0;         // 0（因为 none 是 None）
 
 let mapped = opt and let v in v * 2;  // Some(84)
 
-// 变换体返回 Option，它的值就是结果——折叠掉一次包装，而不是再套一层。
-// 变换体返回裸值时才包一层。
+// 每次成功变换都恰好包一层。变换体返回 Option 时得到 Option[Option[Int]]，
+// 需要继续使用内层载荷时显式 flatten。
 let half(x: Int): Option[Int] =
     if x % 2 == 0 then Option[Int].Some(x / 2) else Option[Int].None();
-let chained = opt and let v in half(v);  // Some(21) —— 类型是 Option[Int]
+let nested = opt and let v in half(v);     // 类型是 Option[Option[Int]]
+let chained = nested.flatten();             // Some(21) —— 类型是 Option[Int]
+
+// 链式形态遵循完全相同的 map-only 规则。
+let texts = opt and then .to_string();      // 类型是 Option[String]
 
 // 链式是绑定的语法糖：接收者就是被解包的值。
 type Config(window: Window);

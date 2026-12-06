@@ -31,7 +31,7 @@ opt and let v in v == 1 and false           合法，逻辑链属于绑定体
 
 ## 非目标
 
-- 不改流程语义（值兜底、可选链、早返回传播）；只改 `and let` / `or let` 的语法边界。
+- 不改本设计范围内的流程语义（值映射、兜底、早返回传播）；只改 `and let` / `or let` 的语法边界。
 - 不把 `and` / `or` 改成别的语法。
 - 不设计全局优先级表。本设计只管流程层与逻辑层怎么分开。
 - 不动 `break` / `continue` 的绑定规则（见 [`control-flow.md`](control-flow.md)）。

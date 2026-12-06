@@ -783,7 +783,7 @@ public indirect enum ExpressionNode {
     defaultExpr: ExpressionNode,
     span: SourceSpan
   )
-  /// and then <expr> — value transformation / optional chaining
+  /// and then <expr> — receiver-elided map
   /// - operand: The Option/Result expression being operated on
   /// - transformExpr: The expression after `and then` (any expression, including block)
   /// - span: Source location

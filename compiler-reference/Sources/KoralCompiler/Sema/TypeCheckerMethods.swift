@@ -533,7 +533,11 @@ extension TypeChecker {
       // here -- the same gate koralc's `resolve_extension_template_signature`
       // applies.
       if let extensions = genericExtensionMethods[context.methodOwner(of: selfType)],
-         let ext = extensions.first(where: { $0.method.name == name && extensionTemplateFaceAllows($0) })
+         let ext = extensions.first(where: {
+           $0.method.name == name
+             && extensionTemplateFaceAllows($0)
+             && $0.applies(toTypeArgs: [], context: context)
+         })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -545,7 +549,11 @@ extension TypeChecker {
       if let templateName = context.getTemplateName(defId),
          let typeArgs = context.getTypeArguments(defId),
          let extensions = genericExtensionMethods[context.methodOwner(of: selfType)],
-         let ext = extensions.first(where: { $0.method.name == name && extensionTemplateFaceAllows($0) })
+         let ext = extensions.first(where: {
+           $0.method.name == name
+             && extensionTemplateFaceAllows($0)
+             && $0.applies(toTypeArgs: typeArgs, context: context)
+         })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -562,7 +570,11 @@ extension TypeChecker {
         return sym
       }
       if let extensions = genericExtensionMethods[context.methodOwner(of: selfType)],
-         let ext = extensions.first(where: { $0.method.name == name && extensionTemplateFaceAllows($0) })
+         let ext = extensions.first(where: {
+           $0.method.name == name
+             && extensionTemplateFaceAllows($0)
+             && $0.applies(toTypeArgs: [], context: context)
+         })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -574,7 +586,11 @@ extension TypeChecker {
       if let templateName = context.getTemplateName(defId),
          let typeArgs = context.getTypeArguments(defId),
          let extensions = genericExtensionMethods[context.methodOwner(of: selfType)],
-         let ext = extensions.first(where: { $0.method.name == name && extensionTemplateFaceAllows($0) })
+         let ext = extensions.first(where: {
+           $0.method.name == name
+             && extensionTemplateFaceAllows($0)
+             && $0.applies(toTypeArgs: typeArgs, context: context)
+         })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -593,7 +609,11 @@ extension TypeChecker {
         return sym
       }
       if let extensions = genericExtensionMethods[context.methodOwner(of: selfType)],
-         let ext = extensions.first(where: { $0.method.name == name && extensionTemplateFaceAllows($0) })
+         let ext = extensions.first(where: {
+           $0.method.name == name
+             && extensionTemplateFaceAllows($0)
+             && $0.applies(toTypeArgs: args, context: context)
+         })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,
@@ -606,7 +626,11 @@ extension TypeChecker {
 
     case .genericEnum(let tplDefId, let args):
       if let extensions = genericExtensionMethods[context.methodOwner(of: selfType)],
-         let ext = extensions.first(where: { $0.method.name == name && extensionTemplateFaceAllows($0) })
+         let ext = extensions.first(where: {
+           $0.method.name == name
+             && extensionTemplateFaceAllows($0)
+             && $0.applies(toTypeArgs: args, context: context)
+         })
       {
         return try resolveGenericExtensionMethod(
           baseType: selfType,

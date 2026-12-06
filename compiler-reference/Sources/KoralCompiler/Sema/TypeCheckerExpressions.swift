@@ -11505,46 +11505,15 @@ extension TypeChecker {
 
   /// Result type of `operand and then transform`.
   ///
-  /// The transform's value is always wrapped in the operand's own flow enum:
-  /// `Option[U]` for an `Option` operand, `Result[U]` for a `Result` one, where
-  /// `U` is whatever the transform returns. There is NO flattening -- a
-  /// transform that itself returns `Option[V]` yields `Option[Option[V]]` --
-  /// because flattening makes the result type depend on the SHAPE of the
-  /// transform's type, which a generic transform does not have yet.
-  /// Whether `operand and then transform` adopts the transform's value as the
-  /// result instead of wrapping it.
-  ///
-  /// The transform's DECLARED return type decides, never its shape after
-  /// substitution: a generic parameter is opaque and always wraps. Deciding
-  /// again at instantiation would fold `map[U Any](f (T) -> U) Option[U]` down
-  /// to `Option[V]` for `U = Option[V]` and break its signature.
-  private func andThenCollapses(
-    operandKind: OptionResultKind,
-    transformResultType: Type
-  ) -> Bool {
-    switch operandKind {
-    case .option:
-      return stdOptionInner(transformResultType) != nil
-    case .result:
-      return stdResultInner(transformResultType) != nil
-    }
-  }
-
-  /// Result type of `operand and then transform`.
-  ///
   /// Always the operand's own flow enum -- `Option` stays `Option`, `Result`
-  /// stays `Result`. The inner type is the transform's own when its DECLARED
-  /// return type is already that same flow enum (`andThenCollapses`), and the
-  /// transform's type wrapped in one level otherwise. So `x and then f(it)` with
-  /// `f: (T) -> U` is `Option[U]` for every `U`, including `U = Option[V]`.
+  /// stays `Result` -- and the transform's result is wrapped exactly once.
+  /// A transform returning `Option[V]` therefore produces
+  /// `Option[Option[V]]`; explicit `flatten()` removes one requested layer.
   /// See `docs/design/flow-operator-forms.md`.
   private func computeAndThenResultType(
     operandKind: OptionResultKind,
     transformResultType: Type
   ) -> Type {
-    if andThenCollapses(operandKind: operandKind, transformResultType: transformResultType) {
-      return transformResultType
-    }
     switch operandKind {
     case .option:
       guard let optionDefId = stdOptionEnumDefId else {
@@ -11613,12 +11582,6 @@ extension TypeChecker {
     let finalType = computeAndThenResultType(
       operandKind: kind, transformResultType: transformType)
 
-    // Collapsing adopts the transform's value as the arm body; wrapping builds
-    // `Some(v)` / `Ok(v)` around it. The empty side always re-wraps its own
-    // `None` / `Error`.
-    let collapses = andThenCollapses(
-      operandKind: kind, transformResultType: transformType)
-
     // Build the lowered whenExpression.
     switch kind {
     case .option:
@@ -11627,7 +11590,7 @@ extension TypeChecker {
                                                 elements: [.variable(symbol: underscoreSymbol)])
       let nonePattern = TypedPattern.enumCase(caseName: "None", tagIndex: 0, elements: [])
 
-      let someBody = collapses ? typedTransform : TypedExpressionNode.enumConstruction(
+      let someBody = TypedExpressionNode.enumConstruction(
         type: finalType, caseName: "Some", arguments: [typedTransform])
       let noneBody = TypedExpressionNode.enumConstruction(
         type: finalType, caseName: "None", arguments: [])
@@ -11649,7 +11612,7 @@ extension TypeChecker {
       let errPattern = TypedPattern.enumCase(caseName: "Error", tagIndex: 1,
                                               elements: [.variable(symbol: errSym)])
 
-      let okBody = collapses ? typedTransform : TypedExpressionNode.enumConstruction(
+      let okBody = TypedExpressionNode.enumConstruction(
         type: finalType, caseName: "Ok", arguments: [typedTransform])
       let errBody = TypedExpressionNode.enumConstruction(
         type: finalType, caseName: "Error",

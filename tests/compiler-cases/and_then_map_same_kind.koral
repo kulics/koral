@@ -1,0 +1,110 @@
+// `and then` / `and let` always map: the transform result is wrapped once,
+// including when that result is already Option/Result. `flatten()` is the
+// explicit escape hatch for one nested layer.
+
+// EXPECT: flow map and explicit flatten ok
+
+let safe_div(x: Int, y: Int): Option[Int] = {
+    return if y == 0 then {
+        Option[Int].None()
+    } else {
+        Option[Int].Some(x / y)
+    };
+};
+
+let safe_result_div(x: Int, y: Int): Result[Int] = {
+    return if y == 0 then {
+        Result[Int].Error("div by zero")
+    } else {
+        Result[Int].Ok(x / y)
+    };
+};
+
+let main(): Int = {
+    let some = Option[Int].Some(100);
+    let none = Option[Int].None();
+
+    assert(
+        (some and let value in value / 5) == Option[Int].Some(20),
+        "bare Option map result",
+    );
+    assert(
+        (none and let value in value / 5) == Option[Int].None(),
+        "None skips Option map",
+    );
+
+    let option_nested = some and let value in safe_div(value, 10);
+    assert(
+        option_nested == Option[Option[Int]].Some(Option[Int].Some(10)),
+        "Option result nests",
+    );
+    assert(
+        option_nested.flatten() == Option[Int].Some(10),
+        "Option flatten restores continuation",
+    );
+    assert(
+        (some and let value in safe_div(value, 0))
+            == Option[Option[Int]].Some(Option[Int].None()),
+        "inner None remains nested",
+    );
+    assert(
+        (none and let value in safe_div(value, 10)) == Option[Option[Int]].None(),
+        "outer None remains outer",
+    );
+
+    let option_three: Option[Option[Option[Int]]] =
+        some and let value in Option[Option[Int]].Some(safe_div(value, 10));
+    assert(
+        option_three.flatten()
+            == Option[Option[Int]].Some(Option[Int].Some(10)),
+        "Option flatten removes exactly one layer",
+    );
+
+    let option_result = some and let value in Result[Int].Ok(value / 100 * 3);
+    assert(
+        option_result == Option[Result[Int]].Some(Result[Int].Ok(3)),
+        "cross-kind body still maps into one wrapper",
+    );
+
+    let ok = Result[Int].Ok(100);
+    let outer_error = Result[Int].Error("outer");
+
+    assert(
+        (ok and let value in value - 1) == Result[Int].Ok(99),
+        "bare Result map result",
+    );
+
+    let result_nested = ok and let value in safe_result_div(value, 2);
+    assert(
+        result_nested == Result[Result[Int]].Ok(Result[Int].Ok(50)),
+        "Result result nests",
+    );
+    assert(
+        result_nested.flatten() == Result[Int].Ok(50),
+        "Result flatten restores success continuation",
+    );
+    let inner_error = ok and let value in safe_result_div(value, 0);
+    assert(
+        inner_error.flatten().error().unwrap().message() == "div by zero",
+        "Result flatten preserves inner error",
+    );
+    assert(
+        (outer_error and let value in safe_result_div(value, 2))
+            .flatten()
+            .error()
+            .unwrap()
+            .message() == "outer",
+        "Result flatten preserves outer error",
+    );
+
+    let result_three: Result[Result[Result[Int]]] =
+        ok and let value in Result[Result[Int]].Ok(safe_result_div(value, 2));
+    assert(
+        result_three.flatten()
+            == Result[Result[Int]].Ok(Result[Int].Ok(50)),
+        "Result flatten removes exactly one layer",
+    );
+
+    println("flow map and explicit flatten ok");
+    return 0;
+};
