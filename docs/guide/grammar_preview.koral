@@ -1,1313 +1,1157 @@
 // ============================================================
-// Koral Language Grammar Preview (illustrative, non-normative)
-// Canonical grammar reference: docs/guide/grammar.bnf
+// Koral Language Preview (illustrative, non-normative)
+// Canonical rules: docs/guide/grammar.bnf and docs/guide/document.md
 //
-// Sections follow the learning order used by docs/guide/document.md:
-//   1. 语言基本元素 -> 2. 控制流 -> 3. 自定义类型
-//   -> 4. 模式匹配 -> 5. 抽象设计 -> 6. 外部互操作
+// This preview covers the language's syntax families and core rules.
+// Edge cases and normative details stay in grammar.bnf.
+// It is kept checkable as a complete standalone program:
+//
+//   bin/compiler/koralc check docs/guide/grammar_preview.koral
 // ============================================================
+
+/* Koral supports both line comments and block comments. */
 
 // ============================================================
 // 1. 语言基本元素 (Language Basics)
 // ============================================================
 
-// ------------------------------------------------------------
-// 程序结构：模块导入 (Module Imports)
-// ------------------------------------------------------------
+// 每条语句以 ; 结束；换行本身不结束语句。
+// 文件合并：using "./helpers.koral";
+//
+// 模块导入的六种列表形态（同一模块在同一文件只导入一次）：
+// using "std/io" { };                              // 空列表
+// using "std/io" { Reader, Writer };               // 只导入这些名字
+// using "std/io" { Reader as Input, Writer };       // 逐项重命名
+// using "std/io" { ... };                          // 导入全部可见成员
+// using "std/io" { Reader as Input, ... };         // 导入全部并重命名
+// using "std/os" { !Config, !Builder, ... };        // 导入全部但排除这些名字
+// using "./util.koral" { helper };                  // 导入本地模块
+using "std/io" { Reader as PreviewReader };
 
-// 文件合并：`./` 或 `../` 开头即文件，目标必须以 .koral 结尾（§3.1/§3.2）
-using "./utils.koral";
-using "./helpers.koral";
-using "../shared/format.koral";
-
-// 模块导入：specifier 是 `包名[/子路径]`；导入列表的形态（`...` 是基础集合并关闭列表）：
-//   { } 空占位 / { a, b } 只带一部分 / { a as b } 逐项别名
-//   { ... } 全部 / { a as b, ... } 全部加别名 / { !a, !b, ... } 全部减排除
-//   （同一模块每文件只导入一次；下列各行并列展示形态写法）
-using "std/io" { ... }; // 全部
-using "std/io" { Reader }; // 只带一部分
-using "std/io" { Reader as IoReader, Writer }; // 逐项别名
-using "std/io" { }; // 空列表：占位（编辑期先占着）
-using "std/os" { Config as OsConfig, ... }; // 全部加别名（重命名项写在 `...` 前）
-using "std/os" { !Config, !Builder, ... }; // 全部减去排除项（排除项写在 `...` 前）
-using "app/services" { run_server };
-
-// ------------------------------------------------------------
-// 构建条件声明 (Build-Conditional Declarations)
-// ------------------------------------------------------------
-// #if 按构建目标（os / arch）在编译期选择声明：条件是封闭语法——
-// os("...") / arch("...") 用 and / or / not 与括号组合，不是表达式。
-// 分支只装全局声明（可嵌套 #if / using），以 ; 结束；未选中的分支仍要
-// 解析，但名字不解析、类型不检查。同名声明必须分置在 #if … else … 的
-// 两侧（一侧一个），无条件声明不能与条件声明同名。
-
+// #if 只选择一组声明，条件只用 os / arch 与 and / or / not。
+// 未选中分支仍须解析，但不做名字/类型检查；整条声明以 ; 结束。
+// 分支内可以放 using，此时整条 #if 仍属于文件顶部的 using 区。
 #if os("windows") then {
-    let unsafe foreign "CreateFileA" create_file_a(path: *UInt8, access: UInt32): UInt32;
+    let preview_platform: String = "windows";
 } else {
-    let unsafe foreign "open" open_path(path: *UInt8, flags: Int32): Int32;
+    let preview_platform: String = "unix";
 };
 
-#if (os("linux") or os("macos")) and not arch("x86_64") then {
-    let platform_line_end: String = "\n";
-} else {
-    let platform_line_end: String = "\r\n";
-};
+// 全局变量必须显式类型；初始化按声明顺序进行。
+let preview_base: Int = 40;
+let preview_answer: Int = preview_base + 2;
+let mutable preview_runs: Int = 0;
 
-// 入口函数：无参数，返回 Int 或 Void
-let main(): Int = {
-    println("Hello, world!");
-    return 0;
-};
+let add(left: Int, right: Int): Int = left + right;
 
 // ------------------------------------------------------------
 // 字面量 (Literals)
 // ------------------------------------------------------------
 
-let literals(): Void = {
-    // 字符串
-    let s: String = "hello, world!";
+let literal_examples(): Void = {
+    let text = "hello, world!";
     let escaped = "tab:\t newline:\n quote:\"";
-    let hex_byte = "\xAB";
+    let byte_text = "\xAB";
     let unicode = "\u{1F600}";
-
-    // 多行字符串（三引号，缩进以 closing """ 为基准自动剥离）
     let multi = """
-        hello
-        world
-        """;
-    // multi == "hello\nworld"
-
-    // 字符串插值
-    let name = "Koral";
-    let greeting = "Hello \(name), 1 + 1 = \(1 + 1)";
-
-    // 多行字符串中的插值
-    let doc = """
-        Dear \(name),
-        Welcome.
+        hello \(text)
+        welcome
         """;
 
-    // Rune（字符）字面量
-    let r: Rune = 'a';
-    let newline_rune = '\n';
-    let unicode_rune = '\u{1F600}';
+    let rune: Rune = 'a';
+    let newline: Rune = '\n';
+    let unicode_rune: Rune = '\u{1F600}';
+    let decimal: Int = 1_000_000;
+    let binary: Int = 0b1010;
+    let octal: Int = 0o755;
+    let hex: Int = 0xFF_FF;
+    let whole_float: Float64 = 1.23;
+    let large_scientific: Float64 = 1e10;
+    let positive_scientific: Float64 = 1e+6;
+    let real: Float64 = 2.5e-3;
+    let real32: Float32 = Float32(3.14);
+    let seconds: Duration = 10s;
+    let milliseconds: Duration = 250ms;
+    let microseconds: Duration = 150us;
+    let nanoseconds: Duration = 42ns;
+    let negative_duration: Duration = -5s;
+    // Pair 没有专用字面量，始终使用构造器。
+    let pair = Pair(true, "ok");
+    let yes = true;
+    let no = false;
+    let widened = Int32(42);
 
-    // 整数
-    let decimal: Int = 123;
-    let binary: Int = 0b1010; // value: 10
-    let octal: Int = 0o755; // value: 493
-    let hex: Int = 0xFF; // value: 255
-    let sep: Int = 1_000_000; // 下划线分隔符
-    let hex_sep: Int = 0xFF_FF; // value: 65535
-
-    // 浮点数
-    let f64: Float64 = 1.23;
-    let sci1: Float64 = 1e10;
-    let sci2: Float64 = 2.5e-3;
-    let sci3: Float64 = 1e+6;
-
-    // Duration 后缀字面量（10s == Duration.new(seconds = 10, nanoseconds = 0)）
-    let d1: Duration = 10s;
-    let d2: Duration = 250ms;
-    let d5: Duration = 150us;
-    let d6: Duration = 42ns;
-    let d_neg: Duration = -5s;
-
-    // Pair 用构造器构造（没有 Pair 字面量）
-    let p1 = Pair(1, 2);
-    let p2 = Pair(true, "ok");
-    let p3 = Pair(Pair(1, 2), 3); // 嵌套 Pair
-
-    // 布尔
-    let t: Bool = true;
-    let f: Bool = false;
-
-    // 类型转换（cast）
-    let i32 = Int32(42);
-    let f32: Float32 = Float32(3.14);
+    // 数值转换写 Type(value)；as 只用于指针/地址重解释。
+    println(text);
+    println(multi);
+    println("name = Koral, 1 + 1 = \(1 + 1)");
 };
 
 // ------------------------------------------------------------
 // 集合字面量 (Collection Literals)
 // ------------------------------------------------------------
 
-let collections(): Void = {
-    // List / Set / Dict 是 `type mutable` 共享对象，不使用写时复制
-    let list: List[Int] = [1, 2, 3, 4, 5];
-    let set: Set[String] = ["a", "b"];
-    let dict: Dict[String, Bool] = ["a": true, "b": false];
-    let empty: List[Int] = []; // 空字面量需要类型上下文
-    println(list[0]);
+let collection_examples(): Void = {
+    // List / Set / Dict 是线程内共享对象；Frozen* 是跨线程只读快照。
+    let values: List[Int] = [1, 2, 3];
+    let names: Set[String] = ["Ada", "Koral"];
+    let flags: Dict[String, Bool] = ["ready": true, "done": false];
+    let frozen_values: FrozenList[Int] = [1, 2, 3];
+    let frozen_names: FrozenSet[String] = ["Ada", "Koral"];
+    let frozen_flags: FrozenDict[String, Bool] = ["ready": true];
+    let empty: List[Int] = [];
+    let copy = values.clone();
+    let doubled_even = values.lazy().filter((value) => value % 2 == 0).map(
+        (value) => value * 2,
+    );
 
-    // 需要独立副本时显式 clone()
-    let copy = list.clone();
+    values.push(4);
+    println(values[0]);
+    for value in doubled_even then println(value);
 };
 
 // ------------------------------------------------------------
-// 变量与绑定 (Variables & Bindings)
+// 切片窗口 (Slices)
 // ------------------------------------------------------------
 
-let variables(): Void = {
-    // 不可变绑定（类型推断）
-    let x = 42;
-    // 不可变绑定（显式类型）
-    let y: Int = 42;
-    // 可变绑定
-    let mutable z: Int = 0;
-    z = 10;
-    z += 1;
+// Slice 没有字面量，必须从 String / FrozenList / List / ByteBuffer 获得。
+// []T / []mutable T 都不是 sendable；窗口只在拥有者允许的生命周期内有效。
+let read_window(window: []Int): Int = {
+    if window.count() > 0 then {
+        return window[0] + window[0..<1].count();
+    };
+    return 0;
+};
 
-    // Pair 解构绑定
-    let (a, b) = Pair(1, 2); // 类型推断
-    let (c: Int, d: String) = Pair(3, "hello"); // 显式类型标注
-    let (mutable e, f) = Pair(10, 20); // 可变绑定
-    let (_, g) = Pair(1, 2); // 丢弃第一个元素
+// []mutable T 可读可写，并能单向收窄为 []T。
+let write_window(window: []mutable Int): Int = {
+    let total = read_window(window);
+    if window.count() > 0 then {
+        window[0] = total;
+    };
+    return total;
+};
 
-    // 嵌套解构绑定
-    let (h, (i, j)) = Pair(1, Pair(2, 3));
+let slice_examples(): Void = {
+    // String 冻结存储可长期得到只读窗口。
+    let bytes = "hello".as_bytes();
+    let middle = bytes[1..<4];
+    println(bytes.count());
+    println(middle.count());
 
-    // 丢弃返回值
-    let _ = some_fn();
+    // List 的 borrow_slice 是短期借用，返回前窗口不能逃逸。
+    let values = [1, 2, 3];
+    let changed = values.borrow_slice((window) => write_window(window));
+    println(changed);
+
+    // into_slice 消费 owner；此后窗口可独立存活。
+    let transferred = [4, 5, 6].into_slice();
+    println(transferred.count());
+
+    // FrozenList 提供可逃逸的只读零拷贝窗口。
+    let frozen = values.to_frozen_list();
+    let readonly = frozen.as_slice();
+    println(readonly.count());
+};
+
+// ------------------------------------------------------------
+// 变量与绑定 (Variables and Bindings)
+// ------------------------------------------------------------
+
+// let 默认不可改；需要修改绑定本身时显式写 let mutable。
+let bindings(): Void = {
+    let answer: Int = 42;
+    let mutable retries = 0;
+    retries += 1;
+
+    let message = "answer = \(answer)";
+    let numbers: List[Int] = [1, 2, 3];
+    let pair = Pair(message, numbers[0]);
+    let (_, first) = pair;
+    let (mutable left, right) = Pair(10, 20);
+    let (head, (middle, tail)) = Pair(1, Pair(2, 3));
+
+    left += 1;
+    println(message);
+    println(first);
+    println(right);
+    println(head + middle + tail);
 };
 
 // ------------------------------------------------------------
 // 运算符 (Operators)
 // ------------------------------------------------------------
 
-let operators(): Void = {
-    // 逻辑运算符
-    x and y;
-    x or y;
-    not x;
+// 求值顺序严格从左到右；and / or 以及 flow 操作符在左侧已定结果时短路。
+// 函数实参、构造字段、集合元素和字典键/值也按源码顺序求值。
+let operator_examples(): Void = {
+    let left = 7;
+    let right = 3;
+    let ready = true;
+    let allowed = false;
 
-    // 比较运算符
-    x == y; // eq
-    x != y; // ne
-    x > y; // gt
-    x < y; // lt
-    x >= y; // ge
-    x <= y; // le
-    1 < x < 3; // chained ascending comparison
-    10 >= y > 0; // chained descending comparison
-    // invalid: a < b > c
-    // invalid: a < b == c
+    let logical_and = ready and not allowed;
+    let logical_or = ready or allowed;
+    let equal = left == right;
+    let unequal = left != right;
+    // 顺序比较链只能一直升序或一直降序。
+    let ascending = 1 < left < 10;
+    let descending = 10 >= right > 0;
 
-    // 算术运算符
-    x + y; // add
-    x - y; // sub
-    x * y; // mul
-    x / y; // div
-    x % y; // mod
-    -x; // unary minus
+    let sum = left + right;
+    let difference = left - right;
+    let product = left * right;
+    let quotient = left / right;
+    let remainder = left % right;
+    let negative = -left;
 
-    // 位运算符
-    x & y; // bitwise and
-    x | y; // bitwise or
-    x ^ y; // bitwise xor
-    ~x; // bitwise not
-    x << y; // left shift
-    x >> y; // right shift
+    let bit_and = left & right;
+    let bit_or = left | right;
+    let bit_xor = left ^ right;
+    let bit_not = ~left;
+    let shift_left = left << right;
+    let shift_right = left >> right;
 
-    // 复合赋值运算符
-    x += y;
-    x -= y;
-    x *= y;
-    x /= y;
-    x %= y;
-    x &= y;
-    x |= y;
-    x ^= y;
-    x <<= y;
-    x >>= y;
+    let mutable value = left;
+    value += right;
+    value -= 1;
+    value *= 2;
+    value /= 2;
+    value %= 5;
+    value &= 3;
+    value |= 1;
+    value ^= 2;
+    value <<= 1;
+    value >>= 1;
 
-    // 范围运算符
-    let a: Range[Int] = 1..5; // 1 <= x <= 5  (closed)
-    let b: Range[Int] = 1..<5; // 1 <= x < 5   (closed-open)
-    let c: Range[Int] = 1<..5; // 1 < x <= 5   (open-closed)
-    let d: Range[Int] = 1<..<5; // 1 < x < 5    (open)
-    let e: Range[Int] = 1...; // 1 <= x <= max (from)
-    let f: Range[Int] = 1<...; // 1 < x <= max  (from-open)
-    let g: Range[Int] = ...5; // min <= x <= 5 (to)
-    let h: Range[Int] = ...<5; // min <= x < 5  (to-open)
-    let i: Range[Int] = ...; // min <= x <= max (full)
+    let closed: Range[Int] = 1..5;
+    let closed_open: Range[Int] = 1..<5;
+    let open_closed: Range[Int] = 1<..5;
+    let open: Range[Int] = 1<..<5;
+    let from: Range[Int] = 1...;
+    let from_open: Range[Int] = 1<...;
+    let to: Range[Int] = ...5;
+    let to_open: Range[Int] = ...<5;
+    let full: Range[Int] = ...;
 };
 
 // ------------------------------------------------------------
-// 函数 (Functions)
+// 函数、泛型与函数值 (Functions and Function Values)
 // ------------------------------------------------------------
 
-// 无参无返回值
-let do_nothing(): Void = {};
-
-// 有参有返回值
-let add(x: Int, y: Int): Int = x + y;
-
-// 显式返回类型
-let mul(x: Int, y: Int): Int = x * y;
-
-// 可变参数（`mutable` 只是让局部绑定可写，不属于签名）
-let inc(mutable x: Int): Int = {
-    x += 1;
-    return x;
+let increment(mutable value: Int): Int = {
+    value += 1;
+    return value;
 };
 
-// 泛型函数（单约束）
-let first_of[T: Any](list: List[T]): Option[T] = list.first();
+// Every type parameter needs a constraint slot; Any expresses no extra bound.
+let largest[T: Eq and Ord](left: T, right: T): T = if left >= right then left else right;
 
-// 泛型函数（多约束）
-let max[T: Eq and Ord](a: T, b: T): T = if a.compare(b) >= 0 then a else b;
+// mutable / foreign / sendable 是类型形状约束，不是普通 trait。
+let keep_mutable[T: mutable](value: T): T = value;
+let keep_foreign[T: foreign](value: T): T = value;
+let keep_sendable[T: sendable](value: T): T = value;
+let keep_foreign_sendable[T: foreign and sendable](value: T): T = value;
 
-// 泛型函数（形状约束：mutable / foreign / sendable 是关键字，不是 trait，
-// 编译器按类型自己的声明判定；可用 and 组合）
-let bump[T: mutable](c: T): T = c;
-let read_bytes[T: foreign](buf: List[T]): *T = buf.borrow_ptr();
-let pass[T: sendable](x: T): T = x;
-let pass_foreign[T: foreign and sendable](x: T): T = x;
-
-// 函数类型
-let fn_types(): Void = {
-    let f: (Int, Int) -> Int = (x: Int, y: Int): Int => x + y;
-    let g: (Int) -> Int = (x) => x * 2;
-    let h: () -> Void = () => {};
-
-    // 柯里化
-    let add = (x: Int) => (y: Int) => x + y;
-    let v = add(1)(2);
-
-    // 作为参数传递
-    let apply = (f: (Int) -> Int, x: Int): Int => f(x);
-    apply((x) => x + 1, 5);
-    apply((x: Int): Int => x * 2, 5);
-
-    // 链式调用（lambda 作为参数）；惰性管线从 lazy() 进入
-    some_list.lazy().filter((x) => x % 2 == 0).map((x) => x * x);
-};
-
-// 类型头表达式：括号里的类型头与裸名是同一目标
-//（`(Point)(1, 2)` == `Point(1, 2)`；`(Point).origin()` == `Point.origin()`）
-given Point {
-    origin(): Point = Point(0, 0); // 省略 `self` 的方法即静态方法
-};
-
-let type_head_expr(): Void = {
-    let p = (Point)(1, 2);
-    let o = (Point).origin();
+// 函数是一等值；=> 创建匿名函数，尾随括号调用它。
+let function_values(): Int = {
+    let twice: (Int) -> Int = (value) => value * 2;
+    let apply = (f: (Int) -> Int, value: Int): Int => f(value);
+    let curried = (left: Int) => (right: Int) => left + right;
+    let sum = curried(2)(3);
+    return apply(twice, 18) + sum;
 };
 
 // ------------------------------------------------------------
 // 闭包捕获 (Closure Capture)
 // ------------------------------------------------------------
 
-// 捕获只有拷贝语义：`let` 按拷贝、`type mutable` 按共享句柄。
-// `let mutable` 不能被捕获——请用 Cell 携带共享可变状态。
-let closures(): Void = {
+// 不可变绑定按拷贝捕获；type mutable 按共享句柄捕获。
+// let mutable 不可被捕获，跨作用域共享可变状态应放进 Cell。
+let closure_examples(): Int = {
     let base = 10;
-    let add_base = (x) => base + x; // ok: 不可变绑定按拷贝捕获
-
-    let xs = [1, 2];
-    let pusher = () => {
-        xs.push(3)
-    }; // ok: `xs` 是共享句柄
-
-    let counter = Cell(0); // ok: Cell 是 `type mutable` 的共享可变状态
+    let add_base: (Int) -> Int = (value) => base + value;
+    let values = [1, 2];
+    let append = () => values.push(3);
+    let counter = Cell[Int](0);
     let bump = () => {
-        counter.value = counter.value + 1;
+        counter.value += 1;
         return counter.value;
     };
-    // let mutable n = 0;
-    // let bad = () => { n = n + 1; };    // 错误：不能捕获 let mutable
+
+    append();
+    return add_base(bump());
 };
 
 // ------------------------------------------------------------
 // 命名字段与默认值 (Named Fields and Defaults)
 // ------------------------------------------------------------
 
-// 位置字段使用 `name: Type`，命名字段使用 `name: Type =`（带默认值写 `name: Type = 50`）。
-// 声明形态唯一决定调用/匹配形态：命名字段必须带标签（`name = value`），位置字段绝不能带标签。
-// 只有命名字段（带 `=`）可以声明默认值。
+// 参数位置是声明的一部分：x: T 按位置传，x: T = 按标签传。
+// 带默认值的字段也是命名字段。
+type Request(path: String, retries: Int = 3, trace: Bool = false);
 type Button(width: Int, height: Int = 50, label: String = "OK");
-
-let labeled_struct(): Void = {
-    let b = Button(100, height = 50, label = "OK");
-    println(b.label);
-};
-
-let struct_named_defaults(): Void = {
-    let b = Button(100, label = "Apply");
-    println(b.height);
-};
-
-// 缺省值是字面量位：数值/文本/…/null 之外，无关联值的枚举构造器
-// （`Enum.Case()`，或上下文形 `.Case()`）与时长字面量（`0ms`）也是缺省值字面量。
-// 带关联值的构造器与一般表达式不是字面量，不能做缺省值。
 type Direction {
-    Asc(),
-    Desc(),
+    Ascending(),
+    Descending(),
 };
 
 let default_literal_shapes(
-    direction: Direction = Direction.Asc(),
-    budget: Duration = 0ms,
+    direction: Direction = Direction.Ascending(),
+    contextual: Direction = .Descending(),
+    delay: Duration = 0ms,
+    offset: Int = -1,
+    ratio: Float64 = -2.5,
+    text: String = "",
+    rune: Rune = 'a',
+    numbers: List[Int] = [],
+    names: Set[String] = [],
+    flags: Dict[String, Bool] = [],
+    range: Range[Int] = ...,
+    pointer: *Int = null,
 ): Void = {
-    let _: Direction = direction;
-    let _: Duration = budget;
+    when direction in {
+        .Ascending() then println("ascending"),
+        .Descending() then println("descending"),
+    };
+    when contextual in {
+        .Ascending() then println("ascending"),
+        .Descending() then println("descending"),
+    };
+    println(delay.to_string());
+    println(offset);
+    println(ratio);
+    println(text);
+    println(rune);
+    println(numbers.count());
+    println(names.count());
+    println(flags.count());
+    println(pointer == null);
 };
 
-let contextual_enum_default(direction: Direction = .Desc()): Void = {
-    let _: Direction = direction;
-};
-
-// Enum 变体同样支持标签构造：声明为命名就必须带标签
-type DrawCmd {
+type DrawCommand {
     Line(start: Point =, end: Point =),
     Circle(center: Point =, radius: Float64 =),
 };
 
-let labeled_enum(): Void = {
-    let cmd = DrawCmd.Circle(center = Point(0, 0), radius = 5.0);
-    // 隐式成员表达式同样支持标签构造
-    let cmd2: Option[DrawCmd] = .Some(.Line(start = Point(0, 0), end = Point(1, 1)));
-    // DrawCmd.Circle(Point(0, 0), 5.0)  // 错误：'center' 必须带标签
-};
-
-// 模式匹配中的标签解构（与调用规则完全一致）
-let labeled_pattern_matching(): Void = {
-    let cmd = DrawCmd.Circle(center = Point(0, 0), radius = 5.0);
-
-    // when 表达式
-    when cmd in {
-        .Line(start = s, end = e) then println(s.x),
-        .Circle(center = c, radius = r) then println(r),
+let request_preview(): Void = {
+    let request = Request("/api/items", trace = true);
+    let button = Button(120, label = "Apply");
+    let command = DrawCommand.Circle(center = Point(0, 0), radius = 5.0);
+    when command in {
+        .Line(start = _, end = _) then println("line"),
+        .Circle(center = center, radius = radius) then {
+            println("circle at \(center.x), radius \(radius)");
+        },
     };
-
-    // if is
-    if cmd is .Circle(center = c, radius = _) then println(c.x);
-
-    // 结构体解构：width 是位置字段，height / label 是命名字段
-    let b = Button(100, height = 50, label = "OK");
-    if b is Button(w, height = _, label = l) then println(l);
-};
-
-// for 绑定是全模式（与 when 分支同一套），但必须不可失败：
-// `_` / `x` / `mutable x` / 结构体 / 元组 / 嵌套解构都可以
-let for_binding_shapes(): Void = {
-    let pairs = [Pair(1, 2), Pair(3, 4)];
-    for (left, right) in pairs then {
-        println(left + right);
-    };
-    for p in pairs where p.first > 0 then {
-        println(p.second);
-    };
+    println("path = \(request.path), retries = \(request.retries)");
+    println(button.label);
 };
 
 // ============================================================
-// 2. 控制流 (Control Flow)
+// 2. 控制流与错误流 (Control Flow and Error Flow)
 // ============================================================
 
-let control_flow(): Void = {
-    // if-then（单分支）
-    if a < b then {
-        {};
+// if / when 是表达式；块的最后一个表达式就是块值。
+let classify(score: Int): String = if score >= 90 then {
+    "excellent"
+} else if score >= 60 then {
+    "pass"
+} else {
+    "retry"
+};
+
+let sum(values: List[Int]): Int = {
+    let mutable total = 0;
+    for value in values then {
+        total += value;
     };
+    return total;
+};
 
-    // if-then-else（双分支）
-    let v = if true then 0 else 1;
-    if a then {
-        {};
-    } else if b then {
-        {};
-    } else {
-        {};
+let count_down(start: Int): Int = {
+    let mutable current = start;
+    while current > 0 then {
+        current -= 1;
     };
+    return current;
+};
 
-    // 裸控制转移分支体：then/else 后直接写 return/break/continue
-    // （单跳块 `{ … }` 的语法糖，类型 Never；不是表达式，别处不许写）
-    if a then return else return;
-    for x in list then return x;
-    when v in {
-        1 then continue,
-        _ then break,
+let sum_positive(values: List[Int]): Int = {
+    let mutable total = 0;
+    for value in values where value > 0 then {
+        total += value;
     };
+    return total;
+};
 
-    // 条件逻辑组合（左到右短路；前面绑定可供后续 and 子句使用）
-    if ready() and has_permission() and feature_enabled() then run() else deny();
-    if input is .Some(x) and x > 0 and validate(x) then accept(x) else reject();
-
-    // while-then（表达式）
-    while a < b then {
-        {};
+let first_positive(values: List[Int]): Option[Int] = {
+    for value in values then {
+        if value > 0 then {
+            return Option[Int].Some(value);
+        };
     };
+    return Option[Int].None();
+};
 
-    // while 条件逻辑组合
-    while iter.next() is .Some(v) and v < 10 then println(v);
-
-    // for-in-then（表达式）
-    for item in list then println(item);
-    for i in 0..10 then println(i);
-    for i in 0..10 then if i % 2 == 0 then println(i);
-
-    // 解构迭代（enumerate 返回的元素用 Pair 解构；for 绑定是全模式，但必须不可失败）
-    for (first, second) in list.enumerate() then {
-        println(first);
-        println(second);
-    };
-
-    // return / break / continue
-    let early: (Int) -> Int = (x: Int): Int => if x > 0 then 1 else 2;
-
-    while i < 10 then {
-        i += 1;
-        if i == 5 then {
+let loop_transfers(): Int = {
+    let mutable value = 0;
+    while value < 20 then {
+        value += 1;
+        if value % 2 == 0 then {
             continue;
         };
-        if i == 8 then {
+        if value > 7 then {
             break;
         };
     };
-
-    // defer（LIFO 顺序，作用域退出前执行）
-    let with_defer: () -> Void = () => {
-        defer println("C"); // 最后执行
-        defer println("B");
-        defer println("A"); // 最先执行
-        println("working");
-        // 输出: working -> A -> B -> C
-    };
+    return value;
 };
 
-// ------------------------------------------------------------
-// block tail expression（块尾表达式）
-// ------------------------------------------------------------
+// 分支控制体可写裸 return / break / continue；其余位置仍用代码块。
+let early_positive(value: Int): Int = {
+    if value > 0 then return value else return 0;
+};
 
-let value: Int = if ready() then {
-    42
+// 块尾表达式不加 ;；带 ; 的块尾会成为 Void。
+let choose(flag: Bool): Int = if flag then {
+    10
 } else {
-    0
+    20
 };
 
-let classify(score: Int): String = if score >= 90 then {
-    if score == 100 then {
-        "perfect"
-    } else {
-        "A"
-    }
+// defer 在作用域结束时按 LIFO 顺序执行。
+let defer_preview(): Void = {
+    defer println("cleanup last");
+    defer println("cleanup first");
+    println("work");
+};
+
+// Option / Result 用表达式把可选值和失败路径留在调用点。
+// and let / and then 映射，or else 合并值，or let 绑定错误，
+// or return 在 Option / Result 返回函数中传播缺失或错误。
+// flow 层与 and / or 逻辑层不可隐式混用，跨层必须加括号。
+let double_port(port: Option[Int]): Option[Int] = {
+    let value = port or return;
+    return Option[Int].Some(value * 2);
+};
+
+let double_result(result: Result[Int]): Result[Int] = {
+    let value = result or return;
+    return Result[Int].Ok(value * 2);
+};
+
+let option_with_default(value: Option[Int]): Int = {
+    let unwrapped = value or else {
+        return -1;
+    };
+    return unwrapped;
+};
+
+let result_with_error(result: Result[Int]): Result[Int] = {
+    let unwrapped = result or let error in {
+        return Result[Int].Error(error);
+    };
+    return Result[Int].Ok(unwrapped + 1);
+};
+
+let safe_divide(left: Int, right: Int): Option[Int] = if right == 0 then {
+    Option[Int].None()
 } else {
-    "other"
+    Option[Int].Some(left / right)
 };
 
-let nested(flag: Bool): Int = if flag then {
-    when input() in {
-        .Some(v) then {
-            v
-        },
-        .None() then {
-            0
-        },
-    }
-} else {
-    -1
+let result_label(result: Result[Int]): String = {
+    return (result and then .to_string()) or let error in error.message();
 };
 
-// ------------------------------------------------------------
-// or else / and then / or return（Option/Result 链式操作）
-// ------------------------------------------------------------
+let flow_preview(): Void = {
+    let port = Option[Int].Some(4040);
+    let mapped = port and let value in value + 1;
+    let text = port and then .to_string();
+    let effective_port = port or else 8080;
+    let nested = port and let value in safe_divide(80, value);
+    let flattened = nested.flatten();
+    let combined = true and ((port and let value in value > 0) or else false);
+    let result = Result[Int].Ok(21);
+    let doubled_result = double_result(result);
+    let failure = Result[Int].Error("unavailable");
 
-let option_flow(): Void = {
-    let opt = Option[Int].Some(42);
-    let none = Option[Int].None();
-    // 优先级：流程层内短链 `and then` > `or else` / `or return`；
-    // `and let` / `or let` 各自拥有完整表达式体；
-    //         逻辑层内 `and` > `or`。
-    // 两层不隐式混用，跨层必须加括号：`a and (b or else c)` 与
-    // `(a and b) or else c` 都合法，`a and b or else c` 被拒绝。
-    // `opt and let v in v == 1 and false` 合法，逻辑链属于绑定体。
-
-    // or else：值合并；左侧为 None / Error 时使用默认值
-    let value = opt or else 0; // 42
-    let value2 = none or else 0; // 0
-
-    // or else + 提前返回（自定义错误处理）
-    let default_option: (Option[Int]) -> Int = (o: Option[Int]): Int => {
-        let v = o or else {
-            return -1;
-        };
-        return v * 2;
+    when mapped in {
+        .Some(value) then println("mapped = \(value)"),
+        .None() then println("missing"),
     };
-
-    // and then / and let：值映射（Some / Ok 时执行，结果恰好包一层）
-    let doubled = opt and let v in v * 2; // Some(84)
-    let chained = (opt and let v in v + 1) and let v in v * 3; // Some(129)
-
-    // and then 接收者省略链：右侧是以 `.` 开头的后缀链，接收者是解包值
-    //（`opt and then .to_string()` == `opt and let v in v.to_string()`）
-    let text = opt and then .to_string(); // Some("42")
-
-    // 跨层的两种合法写法——括号就是分层
-    let ready: Bool = true;
-    let wrapped = opt and let v in v == 1 and false; // Option[Bool]：Some(false)
-    let combined = ready and ((opt and let v in v > 0) or else false); // Bool：true
-
-    // 同族返回也会保留一层嵌套；需要接续内层时显式 flatten
-    let safe_div: (Int, Int) -> Option[Int] = (x: Int, y: Int): Option[Int] => if y == 0 then .None() else .Some(x / y);
-    let nested = opt and let v in safe_div(v, 10); // Option[Option[Int]]
-    let result = nested.flatten(); // Option[Int]：Some(4)
-
-    // Result 同样支持 or else / and then；`or let e in` 绑定 Error 值
-    let double_result: (Result[Int]) -> Result[Int] = (res: Result[Int]): Result[Int] => {
-        let value = res or let e in {
-            return .Error(e);
-        };
-        return .Ok(value * 2);
+    when text in {
+        .Some(value) then println("port = \(value)"),
+        .None() then println("missing"),
     };
-};
-
-// or return 是 or else + 提前返回的简写形式（脱糖时绑定用编译器内部名）：
-//   对 Result：expr or return  等价于  expr or let e in { return .Error(e); }
-//   对 Option：expr or return  等价于  expr or else { return .None(); }
-//
-// 约束：
-//   - Result 传播只能用在返回 Result 的函数中
-//   - Option 传播只能用在返回 Option 的函数中
-
-let read_config(path: String): Result[Config] = {
-    let text = read_text_file(path) or return; // Result 传播
-    let parsed = parse_json(text) or return;
-    return .Ok(parsed);
-};
-
-let find_user(id: Int): Option[User] = {
-    let entry = lookup_table(id) or return; // Option 传播
-    let user = entry.to_user() or return;
-    return .Some(user);
-};
-
-// or return + and then 组合
-let doubled_value(res: Result[Int]): Result[Int] = {
-    let value = (res and let v in v * 2) or return; // 先 transform，再传播
-    return .Ok(value + 1);
-};
-
-// 对比：or return vs or else
-let format_file_with_or_return(path: String): Result[Void] = {
-    let source = read_text_file(path) or return;
-    let formatted = format_source(source) or return;
-    return write_text_file(path, content = formatted);
-};
-
-let format_file_with_or_else(path: String): Result[Void] = {
-    let source = read_text_file(path) or let e in {
-        return Result[Void].Error(e);
+    when flattened in {
+        .Some(value) then println("flattened = \(value)"),
+        .None() then println("cannot divide"),
     };
-    let formatted = format_source(source) or let e in {
-        return Result[Void].Error(e);
+    when doubled_result in {
+        .Ok(value) then println("result = \(value)"),
+        .Error(error) then println(error.message()),
     };
-    return write_text_file(path, content = formatted);
+    println("effective = \(effective_port)");
+    println("combined = \(combined)");
+    println(result_label(failure));
 };
 
-// or else 仍然用于需要自定义处理的场景
-let with_custom_handling(path: String): Result[String] = {
-    let source = read_text_file(path) or let e in {
-        eprintln("Warning: failed to read \(path)");
-        return .Error(e);
-    };
-    return .Ok(source);
-};
+// 同族映射保留一层包装：Option[T] and let ... in Option[U]
+// 得到 Option[Option[U]]；需要继续时显式 flatten()。
 
 // ============================================================
-// 3. 自定义类型 (Custom Types)
+// 3. 自定义类型与可变性 (Types and Mutability)
 // ============================================================
 
-// ------------------------------------------------------------
-// type：浅层不可变的 nominal
-// ------------------------------------------------------------
-// 构造后字段不可修改，不能声明 `mutable` 字段。
-// 没有 identity；布局由编译器决定；不承诺值语义（拷贝可以共享 backing）。
-
+// 受管 Koral 值没有 GC，也不手写 free；raw memory 仍由显式 unsafe API 管理。
+// type / type mutable 决定值语义与共享句柄语义。
+// type 是浅层不可变 nominal；值从字段构造，字段本身不能改。
 type Point(x: Int, y: Int);
 type Empty();
 
-// 带访问修饰符的字段
-type Image(private width: Int, private height: Int, public source: String);
+// type mutable 有 identity；只有标记 mutable 的字段可原地修改。
+type mutable Counter(mutable hits: Int, name: String);
+type mutable Shelf[T: Any](mutable item: T);
 
-// enum（和类型 / 枚举）——同样浅层不可变，不能声明 `mutable`
-type TreeNode {
-    Empty(),
-    Node(value: Int, left: TreeNode, right: TreeNode),
+// enum 的每个构造器也是穷举匹配的一项。
+type Command {
+    Echo(text: String),
+    Resize(width: Int =, height: Int =),
 };
 
-// 泛型 enum（ADT）
-type Box3[T: Any] {
+type MaybeBox[T: Any] {
     Some(value: T),
     None(),
 };
 
-// 类型别名（不能声明 `mutable`；可以带泛型参数与约束）
-type Byte = UInt8;
-type Meters = Int;
-type Coord = Point;
-type OrdList[T: Ord] = List[T];
+type PreviewInt = Int;
+type PreviewList[T: Any] = List[T];
+type PreviewPoint = Point;
 
-// ------------------------------------------------------------
-// type mutable：共享可变对象
-// ------------------------------------------------------------
-// 有 identity：赋值与传参交出同一个对象的句柄。
-// 只有显式 `mutable` 字段才能原地修改。
+type PreviewBox[T: Any](value: T);
 
-type mutable Counter(mutable count: Int, id: UInt);
-type mutable Table[T: Any](mutable data: T);
-
-// clone() 是 Clone trait 方法：List / Set / Dict / Deque 自带，
-// 其他共享对象要给 Clone 实现后才能 clone()
-given[T: Any] Table[T]: Clone {
-    clone(self): Table[T] = Table[T](self.data);
-};
-
-let shared_objects(): Void = {
-    let c = Counter(0, 1);
-    c.count = 5; // ok：mutable 字段经共享句柄修改
-    // c.id = 2;       // 错误：id 不是 mutable 字段
-
-    let t = Table(42);
-    let alias = t; // 共享同一对象
-    t.data = 43;
-    // alias.data == 43
-
-    let copy = t.clone(); // 显式独立副本（clone() 是 Clone trait 方法，由 given 提供）
-};
-
-// ------------------------------------------------------------
-// sendable：并发安全声明（类型修饰符槽：unsafe? sendable? mutable?）
-// ------------------------------------------------------------
-// 六种形态：type / type mutable（线程内）+ sendable 家族（可跨线程）：
-//   type sendable                 冻结数据，浅层不可变，安全共享
-//   type sendable mutable         共享修改，编译器内建对象锁
-//   type unsafe sendable          开发者承诺可共享
-//   type unsafe sendable mutable  开发者承诺，同步自理
-// 安全形态校验每个字段（enum 校验每个 payload）；unsafe 必须伴随 sendable。
-// enum 只取不可变形态（type sendable / type unsafe sendable），不带 mutable；
-// type foreign / 类型别名 / type intrinsic 不能标记 sendable。
-
-type sendable SharedPoint(x: Int, y: Int);
-type sendable mutable SharedCounter(mutable hits: Int);
-type unsafe sendable mutable Mutex(private handle: *UInt8);
-type sendable SendShape {
-    Circle(r: Float64),
-    Rect(w: Float64, h: Float64),
-};
-
-// trait sendable：对象总是可跨线程；每个 given 实现必须自身 sendable
-trait sendable Speak {
-    speak(self): Int;
-};
-
-type sendable Robot(id: Int);
-
-given Robot: Speak {
-    speak(self): Int = self.id;
-};
-
-// sendable 函数类型：限定整个函数类型（可嵌套）；可转成普通函数类型，反向不行
-let run_parallel_task(f: sendable () -> Void): Void = f();
-
-let sendable_fn_types(): Void = {
-    let worker: sendable (Int) -> Int = (x) => x * 2;
-    let nested: sendable (Int) -> sendable (Int) -> Int = (x) => (y) => x + y;
-    let takes: (sendable (Int) -> Int) -> Int = (f) => f(1); // 内层参数带限定
-};
-
-// ------------------------------------------------------------
-// 泛型 (Generics)
-// ------------------------------------------------------------
-
-type MyBox[T: Any](value: T);
-
-given[T: Any] MyBox[T] {
-    // [U: Any] 是方法自己的类型参数
+given[T: Any] PreviewBox[T] {
     public transform[U: Any](self, f: (T) -> U): U = f(self.value);
 };
 
-let generics_usage(): Void = {
-    let t = MyBox[Int](42); // 显式类型参数
-    let t2 = MyBox(42); // 推断类型参数
-
-    // 显式指定方法类型参数
-    let result = t.transform[Int]((x) => x * 2);
-
-    first_of[Int]([1, 2]); // 显式泛型函数调用
-    let ints: List[Int] = [1, 2];
-    first_of(ints); // 推断泛型函数调用
+// sendable 是跨线程安全声明；safe sendable mutable 同步单次字段访问。
+// x.f += e 仍是一次读和一次写，不是跨访问的原子事务。
+type sendable Snapshot(id: Int);
+type sendable mutable SharedCounter(mutable hits: Int);
+type sendable Message {
+    Ping(id: Int),
+    Stop(),
 };
 
-// ------------------------------------------------------------
-// 内存与资源 (Memory and Resources)
-// ------------------------------------------------------------
+// unsafe sendable 把同步责任交给开发者；字段常用于受信任的外部状态。
+type unsafe sendable RawToken(value: UInt);
+type unsafe sendable mutable RawHandle(private handle: *UInt8);
 
-// Drop：仅由编译器调用的析构入口，签名固定为 drop(self): Void。
-// 只能由 `type mutable` 实现（值类型的清理是合成的字段释放，见文档）。
+trait sendable Worker {
+    work(self, input: Int): Int;
+};
+
+type sendable IntegerWorker(step: Int);
+
+given IntegerWorker: Worker {
+    work(self, input: Int): Int = input + self.step;
+};
+
+let sendable_function_preview(): Int = {
+    let worker: sendable (Int) -> Int = (value) => value * 2;
+    let nested: sendable (Int) -> sendable (Int) -> Int = (left) => (right) => left + right;
+    return worker(4) + nested(1)(2);
+};
+
+// Clone 显式创建独立对象；普通绑定/传参仍共享 type mutable 的句柄。
+given[T: Any] Shelf[T]: Clone {
+    clone(self): Shelf[T] = Shelf[T](self.item);
+};
+
+// Drop 只允许 type mutable 实现，由编译器在作用域退出时调用。
 type mutable Resource(id: Int);
 
 given Resource: Drop {
     drop(self): Void = {
-        print("dropping resource ");
-        println(self.id);
+        let id = self.id;
     };
 };
 
-let drop_example(): Void = {
-    let r = Resource(1);
-    // r 在作用域结束时自动调用 drop
-    // defer 在 drop 之前执行
-    defer println("deferred cleanup");
+// Weak 只可降级 type mutable；upgrade 返回 Option[T]。
+let make_expired_counter(): Weak[Counter] = {
+    let temporary = Counter(1, "temporary");
+    return Weak.downgrade(temporary);
 };
 
-// 弱引用：Weak[T]（只对满足 `mutable` 约束的类型有效）
-let weak_refs(): Void = {
-    let node = Counter(0, 1);
-    let weak = Weak[Counter].downgrade(node);
+let type_preview(): Void = {
+    let point = Point(2, 3);
+    let counter = Counter(0, "local");
+    let alias = counter;
+    let box = PreviewBox(42);
+    let shelf = Shelf("value");
+    let copy = shelf.clone();
+    let resource = Resource(7);
+
+    counter.hits += 1;
+    println("point = (\(point.x), \(point.y))");
+    println("shared hits = \(alias.hits)");
+    println("generic = \(box.transform[Int]((value) => value * 2))");
+    println("worker = \(sendable_function_preview())");
+    println("clone = \(copy.item)");
+
+    let command: Command = .Resize(width = 80, height = 24);
+    when command in {
+        .Echo(text) then println(text),
+        .Resize(width = width, height = height) then println("\(width)x\(height)"),
+    };
+
+    let weak = make_expired_counter();
     when weak.upgrade() in {
-        .Some(c) then println(c.count),
+        .Some(value) then println(value.hits),
         .None() then println("expired"),
     };
+};
+
+let alias_preview(value: PreviewInt): PreviewList[Int] = {
+    let point: PreviewPoint = Point(value, value);
+    return [point.x, point.y];
 };
 
 // ============================================================
 // 4. 模式匹配 (Pattern Matching)
 // ============================================================
 
-let pattern_matching(): Void = {
-    // when 表达式（穷举匹配）
-    when x in {
-        1 then "one",
-        2 then "two",
-        _ then "other",
+// 字面量、绑定、比较与逻辑组合
+let classify_number(value: Int): String = when value in {
+    0 then "zero",
+    1 or 2 then "small",
+    number and > 2 and < 10 then "single digit",
+    number and >= 10 and < 100 then "\(number) has two digits",
+    _ then "large or negative",
+};
+
+let literal_pattern_preview(): Void = {
+    let integer = -5;
+    let floating = -2.25;
+    let rune = 'a';
+    let text = "ok";
+    let flag = true;
+    let pointer: *Int = null;
+
+    when integer in {
+        -5 then println("negative integer"),
+        > 10 then println("large"),
+        _ then println("other integer"),
     };
-
-    // 分支守卫（pat where cond then body）：模式绑定在守卫里可见，
-    // 守卫为假落到下一分支；带守卫的分支不贡献穷尽性覆盖。
-    // `for` 的 `where` 在同一个槽位，为假则跳过该元素。
-    when v in {
-        .Some(n) where n > 0 then "positive",
-        .Some(n) then "non-positive",
-        .None() then "empty",
+    when floating in {
+        -2.25 then println("negative float"),
+        >= 10.0 then println("large float"),
+        _ then println("other float"),
     };
-
-    // 所有模式类型（主体是占位符，不绑定具体类型）
-    when subject in {
-        1 then {}, // 整数字面量
-        -5 then {}, // 负整数字面量
-        1.5 then {}, // 浮点字面量
-        -2.25 then {}, // 负浮点字面量
-        'a' then {}, // rune 字面量
-        "abc" then {}, // 字符串字面量
-        true then {}, // 布尔字面量
-        (a, b) then {}, // Pair 解构模式
-        ((a, b), c) then {}, // 嵌套 Pair 解构模式
-        _ then {}, // 通配符
-        x then {}, // 变量绑定
-        mutable x then {}, // 可变变量绑定
-        Foo(x, y) then {}, // 结构体解构
-        Foo(...) then {}, // 结构体解构（剩余模式：整段省略，忽略每个字段）
-        .Some(x) then {}, // enum case 解构
-        .Some(...) then {}, // enum case 解构（剩余模式：整段省略）
-        [] then {}, // 列表模式（空列表）
-        [a, b] then {}, // 列表模式（长度恰好 2）
-        [a, ...] then {}, // 列表模式（长度 >= 1）
-        [a, ..., b] then {}, // 列表模式（首尾各一，中间忽略）
-        [...] then {}, // 列表模式（任意长度，等价 _）
-        > 5 then {}, // 比较模式（大于）
-        < 10 then {}, // 比较模式（小于）
-        >= 0 then {}, // 比较模式（大于等于）
-        <= 100 then {}, // 比较模式（小于等于）
-        > -5 then {}, // 比较模式（负数）
-        > 1.5 then {}, // 比较模式（浮点界）
-        >= 'a' then {}, // 比较模式（rune 界）
-        1 or 2 then {}, // or 组合
-        x and > 0 then {}, // and 组合（绑定 + 比较）
-        not 0 then {}, // not 组合
+    when rune in {
+        'a' then println("a"),
+        >= 'b' then println("later rune"),
+        _ then println("other rune"),
     };
-
-    // 列表模式与剩余模式
-    // 无 `...` 时长度必须恰好相等；有 `...` 时已写的槽位数是长度下界。
-    // `...` 只忽略槽位、不绑定，每层元素表至多一个。列表里它可以和已写的槽位
-    // 并存；结构体 / 枚举变体里它必须是唯一槽位（整段省略）。
-    let nums: List[Int] = [1, 2];
-    when nums in {
-        [] then println("empty"),
-        [x] then println("one"),
-        [head, ..., tail] then println("ends"),
+    when text in {
+        "ok" then println("matched text"),
+        _ then println("other text"),
     };
-
-    // 数值范围匹配（and 组合比较模式）
-    when num in {
-        0 or 1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 then println("single digit"),
-        n and >= 10 and <= 99 then println("double digits"),
-        n and >= 100 and <= 999 then println("triple digits"),
-        _ then println("four or more digits"),
+    when flag in {
+        true then println("true"),
+        false then println("false"),
     };
-
-    // if is（条件模式匹配）
-    if op is .Some(v) then println(v);
-    if a is n and n < 2 then {};
-    if a is not 2 then {};
-
-    // is 链（同一主体上的多个测试用 or is / and is 串成一个模式）
-    if a is 1 or is 2 then {}; // or is：任一匹配即真
-    if p is Point(_, _) and is not Point(0, 0) then {}; // and is not：收窄再排除
-
-    // null 模式（字面量模式；字面量模式不单独穷尽，when 仍需兜底分支）
-    let q: *Int = null;
-    when q in {
-        null then println("null"),
-        _ then println("live"),
-    };
-    if q is not null then {};
-
-    // trait object 的实现类型精确匹配（主体保持 trait object）
-    let problem: Problem = PreviewIoError(7);
-    if problem is PreviewIoError then println("io");
-    if problem is io: PreviewIoError then println(io.render());
-
-    // while is（循环模式匹配）
-    let iter = list.iterator();
-    while iter.next() is .Some(v) then println(v);
-
-    // 元组解构模式（if / when）——按位置拆结构体
-    if Pair(1, 2) is (a, b) then println(a + b);
-    when Pair(Pair(1, 2), 3) in {
-        ((x, y), z) then println(x + y + z),
-    };
-
-    // 链式条件匹配（前一段绑定供后一段使用）
-    if foo() is A(x) and bar(x) is B(y) then {
-        do_stuff_with(x, y);
+    when pointer in {
+        null then println("null pointer"),
+        _ then println("live pointer"),
     };
 };
 
-// 结构体解构模式 (Struct Destructuring Pattern)
-type Rect(origin: Point, width: Int, height: Int);
+let mutable_pattern(value: Int): Int = when value in {
+    mutable current then {
+        current += 1;
+        current
+    },
+};
 
-let struct_destructuring(): Void = {
-    let r = Rect(Point(1, 2), 30, 40);
+let negated_pattern(value: Int): String = if value is not 0 then "nonzero" else "zero";
 
-    // when 中解构
-    when r in {
-        Rect(Point(x, y), w, h) then println(x + y + w + h),
+let describe(command: Command): String = when command in {
+    .Echo(text) where text == "ping" then "pong",
+    .Echo(text) then text,
+    .Resize(width = w, height = h) then "\(w)x\(h)",
+};
+
+// []、[_]、[head, ..., tail] 分别覆盖长度 0、1、2+。
+let list_shape(values: List[Int]): String = when values in {
+    [] then "empty",
+    [one] then "one: \(one)",
+    [head, ..., tail] then "\(head)..\(tail)",
+};
+
+let has_head(values: List[Int]): Bool = when values in {
+    [head, ...] then true,
+    [] then false,
+};
+
+let any_list(values: List[Int]): String = when values in {
+    [...] then "list",
+};
+
+type Rectangle(origin: Point, width: Int, height: Int);
+
+let rectangle_area(rectangle: Rectangle): Int = when rectangle in {
+    Rectangle(Point(x, y), width, height) then width * height + x - x + y - y,
+};
+
+let ignore_rectangle_fields(rectangle: Rectangle): Bool = if rectangle is Rectangle(...) then {
+    true
+} else {
+    false
+};
+
+let exact_shape_preview(command: Command): Bool = if command is .Echo(...) or is .Resize(...) then {
+    true
+} else {
+    false
+};
+
+// is 链测试同一个主体；绑定只在后续 and 条件中可见。
+let point_conditions(point: Point): Void = {
+    if point is Point(x, y) and x >= 0 and y >= 0 then {
+        println("non-negative point");
     };
-
-    // if is 中解构
-    if r is Rect(Point(x, y), _, _) then println(x + y);
-
-    // 字段通配符
-    when r in {
-        Rect(_, w, h) then println(w * h),
+    if point is Point(_, _) and is not Point(0, 0) then {
+        println("not origin");
     };
-
-    // 字段字面量匹配
-    when r in {
-        Rect(Point(0, _), _, _) then println("origin at x=0"),
-        Rect(Point(x, _), _, _) then println(x),
+    if point is not Point(0, 0) then {
+        println("outside origin");
     };
 };
+
+trait PatternValue {
+    render(self): Int;
+};
+
+type PatternText(text: String);
+type PatternNumber(value: Int);
+
+given PatternText: PatternValue {
+    render(self): Int = self.text.count();
+};
+
+given PatternNumber: PatternValue {
+    render(self): Int = self.value;
+};
+
+let render_pattern_value(value: PatternValue): Int = when value in {
+    text: PatternText then text.render(),
+    _ then value.render(),
+};
+
+let exact_number_pattern(value: PatternValue): Bool = if value is number: PatternNumber then number.render(
+) > 0 else false;
+
+let iterator_pattern_preview(): Void = {
+    let values = [1, 2, 3];
+    let iterator = values.iterator();
+    while iterator.next() is .Some(value) then {
+        println(value);
+    };
+};
+
+let pattern_preview(): Void = {
+    let value = Option[Int].Some(7);
+
+    if value is .Some(number) and number > 0 then {
+        println("positive: \(number)");
+    };
+
+    let pairs = [Pair(1, "one"), Pair(2, "two")];
+    for (number, text) in pairs then {
+        println("\(number): \(text)");
+    };
+
+    println(classify_number(42));
+    println(list_shape([1, 2, 3]));
+    println(describe(.Echo("ping")));
+    println(rectangle_area(Rectangle(Point(1, 2), 4, 5)));
+    point_conditions(Point(3, 4));
+    println(exact_shape_preview(.Echo("hello")));
+
+    let text: PatternValue = PatternText("hello");
+    println(render_pattern_value(text));
+    if text is PatternText then {
+        println("exact text");
+    };
+    let number: PatternValue = PatternNumber(7);
+    println(exact_number_pattern(number));
+    literal_pattern_preview();
+    println(mutable_pattern(4));
+    println(negated_pattern(0));
+    println(has_head([1, 2, 3]));
+    println(any_list([]));
+    println(ignore_rectangle_fields(Rectangle(Point(0, 0), 1, 2)));
+    iterator_pattern_preview();
+};
+
+// when 必须穷举；带 where 的分支失败后会继续匹配下一支。
+// for 的绑定必须是不可失败模式；... 在匹配中只忽略槽位，不绑定。
 
 // ============================================================
-// 5. 抽象设计 (Abstraction)
+// 5. 抽象设计 (Traits and Generics)
 // ============================================================
 
-// ------------------------------------------------------------
-// trait（特征 / 接口）
-// ------------------------------------------------------------
-
-// 基本 trait（`self` 是唯一接收器形态）
-trait Eq {
-    equals(self, other: Self): Bool;
+trait Describe {
+    describe(self): String;
 };
 
-// trait 继承（单继承）
-trait Ord: Eq {
+trait Same {
+    same_as(self, other: Self): Bool;
+};
+
+trait Ordered: Same {
     compare(self, other: Self): Int;
 };
 
-// trait 继承（多继承，and 连接）
-trait ToString {
-    to_string(self): String;
+trait Printable {
+    render(self): String;
 };
 
-trait PrettyPrint: ToString and Eq {
-    pretty(self): String;
+trait Summary: Describe and Printable {
+    summary(self): String;
 };
 
-// 泛型 trait
 trait Cursor[T: Any] {
     next(self): Option[T];
 };
 
-// ------------------------------------------------------------
-// given（实现 trait 或扩展方法）
-// ------------------------------------------------------------
-
-type Foo(value: Int);
-
-// 扩展方法（不实现 trait）
-given Foo {
-    double(self): Int = self.value * 2;
+// given 可以实现 trait，也可以只为类型增加扩展方法。
+given Point: Describe {
+    describe(self): String = "Point(\(self.x), \(self.y))";
 };
 
-// 实现 trait
-given Foo: Eq {
-    equals(self, other: Foo): Bool = self.value == other.value;
+given Point {
+    sum(self): Int = self.x + self.y;
+    origin(): Point = Point(0, 0);
 };
 
-given Foo: Ord {
-    compare(self, other: Foo): Int = self.value - other.value;
+// given Trait 为所有实现增加共享工具方法。
+given Describe {
+    labeled(self): String = "description: " + self.describe();
 };
 
-// 泛型 given
-given[T: Any] Table[T] {
-    set_data(self, d: T): Void = {
-        self.data = d;
-    };
+// 跨模块 given 遵守归属/孤儿规则：扩展 trait 要在 trait 根模块，
+// 扩展 type 要在 type 根模块；conformance 的 type 或 trait 至少一个本地。
+
+let identity[T: Any](value: T): T = value;
+
+type Score(value: Int);
+
+given Score: Same {
+    same_as(self, other: Score): Bool = self.value == other.value;
 };
 
-// 泛型 given 实现 trait
-given[T: Eq] Table[T]: Eq {
-    equals(self, other: Table[T]): Bool = self.data.equals(other.data);
+given Score: Ordered {
+    compare(self, other: Score): Int = self.value - other.value;
 };
 
-// ------------------------------------------------------------
-// trait 工具方法（given Trait）
-// ------------------------------------------------------------
-
-// public trait：要求与实现的可见性随 trait 本体（省略修饰符即继承）
-public trait Problem {
-    render(self): String;
+trait Drawable {
+    draw(self, color: String =, thickness: Int =): String;
 };
 
-given Problem {
-    describe(self): String = "problem: " + self.render();
+// trait 要求和 enum cases 继承容器可见性；实现必须保持 named/positional 形状。
+type PreviewCircle(radius: Int);
+
+given PreviewCircle: Drawable {
+    draw(self, color: String =, thickness: Int =): String =
+        "\(color):\(thickness):\(self.radius)";
 };
 
-type PreviewIoError(code: Int);
-given PreviewIoError: Problem {
-    public render(self): String = "io";
+// trait 名本身可用于 trait object；调用发生动态分发。
+let print_description(value: Describe): Void = {
+    println(value.describe());
 };
 
-// ------------------------------------------------------------
-// 完全限定调用（Rust 式 <Type as Trait>::method）
-// ------------------------------------------------------------
-
-trait Tag {
-    value(self): Int;
+// Type(Trait).method(receiver, ...) 是完全限定调用。
+let qualified_calls(): Void = {
+    let point = Point(4, 5);
+    println(Point(Describe).describe(point));
+    println(point(Describe).labeled());
+    println(Point.origin().sum());
 };
 
-given Tag {
-    // given 扩展方法（为所有实现了 Tag 的类型提供默认方法）
-    plus_ten(self): Int = self.value() + 10;
-    kind(self): Int = 42;
-};
-
-type Num(x: Int);
-given Num: Tag {
-    value(self): Int = self.x;
-};
-
-let qualified_call_example(): Void = {
-    let n = Num(7);
-    // Type(TraitName).method(receiver, ...) — 完全限定调用（Rust 式）。
-    // receiver 是第一个实参，因此实例方法与静态 trait 方法写法一致。
-    println(Num(Tag).plus_ten(n));
-    println(Num(Tag).kind(n));
-    // expr(TraitName).method(...) — receiver 限定调用：receiver 是基础表达式，
-    // 不再重复传入（仅实例方法）。
-    println(n(Tag).plus_ten());
-};
-
-// ------------------------------------------------------------
-// trait object（特征对象，动态分发）
-// ------------------------------------------------------------
-// 表层语法就是 trait 名本身；不需要 Object 标记 trait。
-
-trait Shape {
-    area(self): Float64;
-    reset(self): Void;
-};
-
-type mutable Circle(mutable radius: Float64);
-given Circle: Shape {
-    area(self): Float64 = 3.14159 * self.radius * self.radius;
-    reset(self): Void = {
-        self.radius = 0.0;
-    };
-};
-
-let trait_object_example(): Void = {
-    // 赋值即形成 trait object，动态分发
-    let s: Shape = Circle(5.0);
-    println(s.area());
-    s.reset();
-
-    // 接受 trait object 参数的函数
-    let print_area: (Shape) -> Void = (shape: Shape) => println(shape.area());
-    print_area(s);
-
-    // 实现类型精确匹配（主体保持 trait object）
-    let problem: Problem = PreviewIoError(7);
-    if problem is PreviewIoError then println("io exact");
-    when problem in {
-        io: PreviewIoError then println(io.render()),
-        _ then println("other"),
-    };
+// 括号类型头与裸类型头等价；trait 也可用单实参调用形显式构造 trait object。
+let type_head_preview(): Void = {
+    let point = (Point)(7, 8);
+    let origin = (Point).origin();
+    let explicit: Describe = Describe(point);
+    println(point.describe());
+    println(origin.describe());
+    println(explicit.describe());
 };
 
 // ------------------------------------------------------------
 // 操作符重载 (Operator Overloading)
 // ------------------------------------------------------------
-// 常见映射：
-// +  -> Add[R]
-// -  -> Sub[R] / Neg
-// *  -> Mul[R]
-// /  -> Div[R]
-// %  -> Rem[R]
-// == / != -> Eq
-// < / > / <= / >= -> Ord
-// 同方向链式顺序比较（如 a < b < c）只是上述比较操作的语法糖。
-// 编译器会降成相邻两段比较，并保证单次求值与短路；它不会引入新的 Trait。
-// [] / []= 是内建语义，仅支持 String / List / Deque / pointer
-// 位运算与移位目前仍是内建操作，不通过公开 Trait 自定义。
 
-type Vec2(x: Int, y: Int);
+type Vector(x: Int, y: Int);
 
-given Vec2: Add[Vec2] {
-    add(self, other: Vec2): Vec2 = Vec2(self.x + other.x, self.y + other.y);
+given Vector: Add[Vector] {
+    add(self, other: Vector): Vector = Vector(self.x + other.x, self.y + other.y);
 };
 
-given Vec2: Neg {
-    neg(self): Vec2 = Vec2(-self.x, -self.y);
+given Vector: Neg {
+    neg(self): Vector = Vector(-self.x, -self.y);
 };
 
-given Vec2: Eq {
-    equals(self, other: Vec2): Bool = self.x == other.x and self.y == other.y;
+given Vector: Eq {
+    equals(self, other: Vector): Bool = self.x == other.x and self.y == other.y;
 };
 
-given Vec2: Ord {
-    compare(self, other: Vec2): Int = if self.x != other.x then self.x.compare(other.x)
-    else self.y.compare(other.y);
+given Vector: Ord {
+    compare(self, other: Vector): Int = if self.x != other.x then {
+        self.x.compare(other.x)
+    } else {
+        self.y.compare(other.y)
+    };
 };
 
-let operator_overloading(): Void = {
-    let a = Vec2(1, 2);
-    let b = Vec2(3, 4);
-
-    let sum = a + b;
-    let flipped = -sum;
-
-    if a == b then println("same");
-    if a < b then println("ordered");
-
+let operator_overload_preview(): Void = {
+    let left = Vector(1, 2);
+    let right = Vector(3, 4);
+    let sum = left + right;
+    let negated = -sum;
     println(sum.x);
-    println(flipped.y);
+    println(negated.y);
+    let same = left == right;
+    let ordered = left < right;
 };
 
-// 内建下标访问与下标赋值（List 是 `type mutable`，无需 `let mutable` 绑定）
-// String / List / [N]T 的下标有边界检查，是安全操作；raw pointer 的下标是
-// 未检查的 C 索引，读写都要 unsafe 块。
-let builtin_subscript(): Void = {
-    let list = [10, 20, 30];
-    println(list[0]);
-    list[1] = 99;
-
-    let text = "abc";
-    let b: UInt8 = text[1];
-    println(b);
-
-    // raw pointer 下标（未检查的 C 索引）
-    let p: *mutable Int = unsafe { alloc_memory[Int](UInt(2)) };
-    unsafe { p[0] = list[0]; p[1] = list[1]; };
-    let v = unsafe { p[1] };
-    println(v);
-    unsafe { dealloc_memory(p) };
-};
+// 操作符与 trait 的映射：
+// + Add[R], - Sub[R], * Mul[R], / Div[R], % Rem[R]
+// unary - Neg, & BitAnd[R], | BitOr[R], ^ BitXor[R], unary ~ BitNot
+// << ShiftLeft[R], >> ShiftRight[R], == / != Eq, order comparisons Ord
+// [] / []= 是内建下标语义，不能由用户 trait 重载。
 
 // ------------------------------------------------------------
 // 访问修饰符 (Access Modifiers)
 // ------------------------------------------------------------
 
-// public：所有 package / module 可见
-// protected：同一 package 内可见
-// internal：仅当前逻辑 module 内可见（缺省值，不写）
-// private：仅当前文件可见
-// 习惯：缺省即 internal 不写；显式修饰符只标偏离——private 收窄、
-// protected / public 放宽。
-
-public let public_fn(): Void = {};
-protected let package_fn(): Void = {};
-private let file_fn(): Void = {};
-let module_fn(): Void = {}; // 缺省 internal，不写
-
-public type PublicType(
-    public x: Int, // 所有 package / module 可见
-    protected y: Int, // 同一 package 内各 module 可见
-    private w: Int, // 仅当前文件可见
-    k: Int, // 字段缺省 internal
+public type PublicPoint(
+    public x: Int,
+    protected y: Int,
+    private cached: Int,
+    internal_value: Int,
 );
 
-given PublicType {
-    public get_x(self): Int = self.x;
-    protected package_helper(self): Int = self.y;
-    private helper(self): Int = self.w;
-    get_k(self): Int = self.k;
+public let public_value(): Int = 1;
+protected let package_value(): Int = 2;
+private let file_value(): Int = 3;
+let module_value(): Int = 4;
+
+given PublicPoint {
+    public x_value(self): Int = self.x;
+    protected y_value(self): Int = self.y;
+    private cached_value(self): Int = self.cached;
+    internal_value_of(self): Int = self.internal_value;
+};
+
+// 缺省是 internal；public 放宽到包外，protected 限包内，private 限文件。
+
+let abstraction_preview(): Void = {
+    let point = Point(4, 5);
+    let item: Describe = point;
+    let circle = PreviewCircle(5);
+    let score = Score(7);
+
+    print_description(item);
+    println("sum = \(point.sum())");
+    println("same = \(identity(42))");
+    println(circle.draw(color = "red", thickness = 2));
+    println(score.same_as(Score(7)));
+    qualified_calls();
+    type_head_preview();
+    operator_overload_preview();
 };
 
 // ============================================================
-// 6. 外部互操作 (External Interop)
+// 6. 不安全边界 (Unsafe Boundary)
 // ============================================================
 
-// ------------------------------------------------------------
-// 指针类型 (Raw Pointer Types)
-// ------------------------------------------------------------
-// *T          只读 raw pointer：*expr 读取；不支持 *expr / p[i] 赋值
-// *mutable T  可变 raw pointer：*expr 读写、p[i] 读写、指针算术
-// *mutable T  可隐式转换为 *T，反向不允许
-//
-// 触碰内存的操作都要 unsafe { … } 块：*p 解引用（读写）、p[i] 未检查下标
-// （读写）、p ± n 指针算术、字段投影 p.f、内存内建函数（alloc_memory 等）。
-// 产生与携带指针是安全的：&x / &mutable m、null、p == null、as 重解释。
+// raw pointer 可以安全地创建和比较；真正触碰内存时必须进入 unsafe。
+// *T 只读；*mutable T 可写；*mutable T 可隐式转为 *T，反向不行。
+// *Void 是 C void* 的对应形态。
+let unsafe first_byte(pointer: *UInt8): UInt8 = unsafe {
+    *pointer
+};
 
-let pointer_ops(): Void = {
-    let p: *mutable Int = unsafe { alloc_memory[Int](UInt(2)) }; // 分配 2 个 Int
+let unsafe point_x(pointer: *Point): Int = unsafe {
+    pointer.x
+};
+
+let address_preview(): Void = {
+    let local = 7;
+    let mutable writable = 8;
+    let read_only: *Int = &local;
+    let mutable_pointer: *mutable Int = &mutable writable;
+    let narrowed: *Int = mutable_pointer;
+    let null_pointer: *Int = null;
 
     unsafe {
-        init_memory(p, 100); // 初始化（要求 *mutable T）
-        let value = *p; // 解引用读取
-
-        let p2 = p + 1; // 指针偏移
-        init_memory(p2, 200);
-
-        *p = 999; // 解引用赋值（*mutable T 支持）
-
-        // 下标访问（指针偏移 + 解引用）
-        let v0 = p[0]; // 等价于 *(p + 0)
-        let v1 = p[1]; // 等价于 *(p + 1)
-        p[0] = 111; // 下标赋值（*mutable T 支持）
-        p[1] = 222;
-
-        deinit_memory(p); // 析构（要求 *mutable T）
-        deinit_memory(p2);
-        dealloc_memory(p); // 释放内存
+        *mutable_pointer = 9;
+        println(*read_only);
+        println(*mutable_pointer);
+        println(*narrowed);
     };
+    println(null_pointer == null);
+};
 
-    // as 重解释转换（安全操作）：指针 <-> 整数地址、换指向类型、*mutable T -> *T
-    let addr = p as UInt; // 指针读成整数地址
-    let back = addr as *Int; // 整数地址读回指针
+let pointer_pattern(pointer: *Int): String = when pointer in {
+    null then "null",
+    _ then "live",
+};
 
-    let np: *Int = null; // null 指针字面量（加入 *T / *mutable T）
-    println(np == null); // 指针比较是安全操作（p != null 同理）
+// 原始内存函数与指针解引用、下标、指针算术都需要 unsafe。
+let raw_memory_preview(): Void = unsafe {
+    let memory = alloc_memory[Int](2);
+    init_memory(memory, 10);
+    let second = memory + 1;
+    init_memory(second, 20);
+
+    println(*memory);
+    println(memory[1]);
+    memory[0] = 30;
+
+    let address = memory as UInt;
+    let restored = address as *mutable Int;
+    println(restored == memory);
+
+    deinit_memory(memory);
+    deinit_memory(second);
+    dealloc_memory(memory);
 };
 
 // ------------------------------------------------------------
-// 取址 (Address-Of)
+// 定长数组 (Fixed-Size Arrays)
 // ------------------------------------------------------------
-// & / &mutable 要求可取地址的存储；字面量和临时值会被拒绝。
-// 产生指针是安全操作（危险在触碰内存的操作，见上）。
 
-let address_of(): Void = {
-    let local: Int = 7;
-    let mutable m: Int = 8;
-
-    let rp: *Int = &local; // 只读 raw pointer
-    let mp: *mutable Int = &mutable m; // 可变 raw pointer
-
-    // let bad = &42;   // 错误：raw 取址需要可取地址的存储
+// [N]T 使用 C 布局和值语义；数组下标检查边界，raw pointer 下标不检查。
+let fixed_array_preview(): Void = {
+    let mutable bytes: [4]Int32 = [1, 2, 3, 4];
+    let mutable zeroed: [4]Int32 = [];
+    bytes[2] = Int32(9);
+    println(bytes[2]);
+    let read_only: *Int32 = &bytes[0];
 };
 
 // ------------------------------------------------------------
-// FFI（外部函数接口）
+// FFI 与 C 函数指针 (Foreign Functions)
 // ------------------------------------------------------------
-// 需要链接的原生库放在 koral.json / std/koral.json 的 links 中
 
-type foreign FILE {};
-type foreign Timespec(tv_sec: Int64, tv_nsec: Int64); // 带字段的外部类型
+// C ABI 声明；只有携带 raw pointer / C 函数指针的声明必须标 unsafe。
+let foreign "abs" c_absolute(value: Int32): Int32;
+let unsafe foreign "preview_external_length" preview_external_length(
+    value: *UInt8,
+): UInt;
 
-// 外部函数：无函数体是引用（extern 链接），有函数体是 C ABI 导出。
-// 签名带 raw pointer / C 函数指针的引用必须标记 `unsafe`（见 unsafe 声明）。
-let unsafe foreign fopen(path: *UInt8, mode: *UInt8): *FILE;
-let unsafe foreign fclose(file: *FILE): Int32;
+type foreign NativeStatus(code: Int32);
+type foreign OpaqueHandle {};
 
-// C 名字槽：`foreign` 后的字符串是该声明在 C 侧的名字（符号名 / 宏名）；
-// 缺省时 C 名等于 Koral 名，Koral 名必须是合法 C 标识符
-let unsafe foreign "strlen" c_strlen(p: *UInt8): UInt;
+let foreign "AF_INET6" preview_af_inet6: Int32 = 10;
+let foreign mutable preview_counter: Int32 = 0;
+// let foreign mutable errno: Int32;       // extern 可变 C 变量
+// let unsafe foreign stdin: *UInt8;      // extern 指针必须标 unsafe
 
-// 外部变量：`mutable` 选 extern 可变变量；带初值是 C 变量定义；
-// 无 `mutable` 且带常量初值是 C 宏常量绑定（不产生链接符号）
-let foreign mutable errno: Int32; // extern 可变变量
-let unsafe foreign stdin: *UInt8; // 指针类型的 foreign 全局必须标记 unsafe
-let foreign mutable counter: Int32 = 0; // C 变量定义（静态初始化）
-let foreign "AF_INET6" af_inet6: Int32 = 10; // C 宏常量（带 C 名槽）
-
-// ------------------------------------------------------------
-// C 函数指针类型 (Foreign Function Types)
-// ------------------------------------------------------------
-// foreign (A) -> R 是裸 C 函数指针，不是 Koral 闭包：只有 let foreign 函数
-// 与同型值能落入，null 可以加入（同 *T）；调用需要 unsafe 块。
-
-let foreign abs(x: Int32): Int32;
-
-let fn_pointer_types(): Void = {
-    let f: foreign (Int32) -> Int32 = abs;
-    let cb: foreign (Int32) -> Int32 = null;
+// 有函数体的 foreign 声明按 C ABI 导出，不带函数体的是 extern 引用。
+let foreign preview_add_one(value: Int32): Int32 = {
+    return value + Int32(1);
 };
 
-// ------------------------------------------------------------
-// 定长数组 [N]T (Fixed-Size Arrays)
-// ------------------------------------------------------------
-// C 布局定长数组：值语义（赋值 / 传参拷贝）。下标有边界检查，是安全操作
-// （只有 *T 的下标才是未检查的 C 索引）。元素类型必须能跨 FFI 边界；
-// [N]T 不能直接作 let foreign 的参数 / 返回类型（用 *T）。
-
-let fixed_arrays(): Void = {
-    let mutable a: [4]Int32 = [1, 2, 3, 4]; // 恰好 N 个元素
-    let mutable z: [4]Int32 = []; // 全零缓冲
-    a[2] = Int32(9); // 下标赋值（边界检查，安全）
-    let p: *Int32 = &a[0]; // 元素地址（取址是安全操作）
+let foreign_function_preview(): Void = {
+    let callback: foreign (Int32) -> Int32 = c_absolute;
+    let missing_callback: foreign (Int32) -> Int32 = null;
+    let value = unsafe {
+        callback(Int32(-12))
+    };
+    println(value);
+    println(preview_af_inet6);
+    preview_counter += Int32(1);
+    println(preview_counter);
+    println(preview_add_one(value));
+    let status = NativeStatus(Int32(0));
+    println(status.code);
 };
 
 // ------------------------------------------------------------
 // unsafe 声明 (Unsafe Declarations)
 // ------------------------------------------------------------
-// 安全契约标记：调用（或访问）被标记的声明需要 unsafe 上下文。
-// 标记位置：函数 / foreign / intrinsic 声明在 `let` 之后（foreign / intrinsic
-// 之前）；方法与 trait 要求在可见性与名字之间。变量不能标记。
-// trait 要求与实现必须携带同一标记；被标记函数的函数体不是隐式 unsafe
-// 上下文——体内的不安全操作仍要写 unsafe { … }。
 
-let unsafe first_byte(p: *UInt8): UInt8 = unsafe { *p };
+type ByteView(data: *mutable UInt8);
 
-type Buffer(data: *mutable UInt8);
-
-given Buffer {
-    unsafe slot_at(self, i: UInt): *mutable UInt8 = unsafe { self.data + Int(i) };
+given ByteView {
+    unsafe slot(self, offset: UInt): *mutable UInt8 = unsafe {
+        self.data + Int(offset)
+    };
 };
 
-trait Blob {
-    unsafe raw_bytes(self): *UInt8;
+trait ByteSource {
+    unsafe bytes(self): *UInt8;
 };
 
-type BlobImpl(data: *UInt8);
+type StaticByteSource(data: *UInt8);
 
-given BlobImpl: Blob {
-    unsafe raw_bytes(self): *UInt8 = self.data; // 与要求携带同一标记
+given StaticByteSource: ByteSource {
+    unsafe bytes(self): *UInt8 = self.data;
 };
 
-// foreign 声明同理：签名带 raw pointer / C 函数指针的引用必须标记 unsafe
-let unsafe foreign strlen(p: *UInt8): UInt;
+// intrinsic 类型/函数保留给标准库；普通包会被编译器拒绝。
+// public type intrinsic Int;
+// public let unsafe intrinsic alloc_memory[T: Any](capacity: Int): *mutable T;
 
-// ------------------------------------------------------------
-// 内建声明 (Intrinsic Declarations，保留给标准库)
-// ------------------------------------------------------------
-// intrinsic 声明编译器内建的类型与函数，只允许写在标准库源码里；普通包
-// 会被拒绝（'intrinsic' declarations are only allowed in the standard library）。
-// 标准库（std/primitives.koral）的写法：
-//   public type intrinsic Int;
-//   public let unsafe intrinsic alloc_memory[T: Any](capacity: UInt): *mutable T;
-// 原始内存内建函数（alloc_memory / dealloc_memory / init_memory /
-// deinit_memory / take_memory / copy_memory / move_memory / compare_memory）
-// 都是 `let unsafe intrinsic`——调用它们需要 unsafe 上下文。
+// ============================================================
+// 入口与组合示例 (Entry Point)
+// ============================================================
+
+// 入口函数无参数，返回 Int 或 Void。
+let main(): Int = {
+    preview_runs += 1;
+    println(preview_runs);
+    literal_examples();
+    collection_examples();
+    slice_examples();
+    bindings();
+    operator_examples();
+    println(function_values());
+    println(closure_examples());
+    request_preview();
+    default_literal_shapes();
+
+    println(classify(95));
+    println(sum([1, 2, 3, 4]));
+    println(sum_positive([-1, 2, 3]));
+    println(count_down(3));
+    println(loop_transfers());
+    println(early_positive(5));
+    println(choose(true));
+    defer_preview();
+    flow_preview();
+    println(first_positive([-1, 0, 4]) or else -1);
+    type_preview();
+    pattern_preview();
+    abstraction_preview();
+    address_preview();
+    raw_memory_preview();
+    fixed_array_preview();
+    foreign_function_preview();
+    println(pointer_pattern(null));
+
+    when double_port(Option[Int].Some(21)) in {
+        .Some(value) then println("doubled port = \(value)"),
+        .None() then println("missing port"),
+    };
+
+    return 0;
+};
