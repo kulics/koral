@@ -60,7 +60,7 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 
 ### 执行体形态
 
-一条虚拟线程 = **完整策略栈** + **寄存器上下文** + **身份**（id、名字、状态字）。栈按统一策略分配（[`std/koral_runtime.h`](../../std/koral_runtime.h) 的 8MB 默认 / 64KB 下限 / 页取整）。同组内默认大小的 concurrent 体走尺寸分桶 slab：每块一次预留四个固定槽，槽首用才建底部 guard，归还/再取只串空闲链，不做 `VirtualFree(MEM_DECOMMIT)` / `madvise(MADV_DONTNEED)`，复用路径零 VM 调用；组注销时整 slab 释放。自定义栈大小以及 `main`/parallel 入口仍走独立映射——少量非常规尺寸各建一桶会把资源留在高水位而无吞吐收益，独立映射保留原有的精确大小与 Windows 按页增长语义。**parallel 体的栈即其线程上第一个执行体的栈**，组内默认 concurrent 槽共享每组 slab，同组仍共享一条 OS 线程。
+一条虚拟线程 = **完整策略栈** + **寄存器上下文** + **身份**（id、名字、状态字）。栈按统一策略分配（[`std/koral_runtime.h`](../../std/koral_runtime.h) 的 8MB 默认 / 64KB 下限 / 页取整）。同组内默认大小的 concurrent 体走尺寸分桶 slab：每块一次预留四个固定槽。Windows 槽首用只提交顶端可写页与其下三页 `PAGE_GUARD`，之后和独立栈走同一套 TEB StackLimit 增长；槽归还时保留 live StackLimit，复用只串空闲链，不做 `VirtualFree(MEM_DECOMMIT)`。POSIX 槽同样保留预留区，只在底页建 `PROT_NONE` guard，归还/再取零 VM 调用；组注销时整 slab 释放。自定义栈大小以及 `main`/parallel 入口仍走独立映射。**parallel 体的栈即其线程上第一个执行体的栈**，组内默认 concurrent 槽共享每组 slab，同组仍共享一条 OS 线程。
 
 同组高水位按「并发峰值 × 一个槽尺寸」记账，组在峰值后保留这些槽；POSIX 仍由 OS 按触页计费，Windows 槽首租时一次提交整个固定槽，`StackLimit` 固定在槽底。**栈溢出**沿用 guard 页 + altstack（POSIX）/ SEH 过滤器（Windows），报告 `Panic: stack overflow (thread: NAME)`、NAME 即虚拟线程名。
 
@@ -80,7 +80,7 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 | 关注点 | Windows | Linux | macOS |
 |---|---|---|---|
 | 上下文切换 | **Win64 asm**（Microsoft ABI 非易失集 rbx/rbp/rdi/rsi/r12–r15/xmm6–15 + MXCSR + x87 CW）+ 手工 TEB 维护（Go 同款）；win-arm64 留作未来工作（现 `#error`） | per-arch asm（x86_64 SysV / arm64 AAPCS64） | **同一份 per-arch asm**（Darwin 与 Linux 的 callee-saved 约定同形） |
-| 栈分配 | 同组默认：slab 首租提交固定槽 + `PAGE_NOACCESS` guard；独立/自定义：`VirtualAlloc` 预留 + 内核按页增长（3 页 `PAGE_GUARD` + 顶页） | 同组默认：slab + `PROT_NONE` guard；其它：独立 `mmap` | 同组默认：slab + `mprotect` guard；其它：独立 `mmap` |
+| 栈分配 | slab 与独立/自定义统一：`VirtualAlloc` 预留 + 仅顶页和 3 页 `PAGE_GUARD` 提交，TEB StackLimit 按页增长 | 同组默认：slab + `PROT_NONE` guard；其它：独立 `mmap` | 同组默认：slab + `mprotect` guard；其它：独立 `mmap` |
 | 页粒度 | 64KB 分配粒度 | 4KB（arm64 可能 16/64KB） | **Apple Silicon 16KB**——取整一律 `sysconf(_SC_PAGESIZE)` |
 | 溢出检测 | 内核栈增长给 `EXCEPTION_STACK_OVERFLOW`；入口 trampoline 的 SEH 帧解卷到栈顶跑报告 | SIGSEGV + sigaltstack + 栈界登记 | SIGSEGV **与 SIGBUS** + altstack + 栈界登记 |
 | 栈界判定 | TEB 三字段随上下文手工存取（StackLimit 为活值） | 查虚拟线程栈界登记 | 同 Linux |

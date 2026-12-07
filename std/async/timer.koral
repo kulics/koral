@@ -11,6 +11,8 @@ using "std/sync" { Mutex };
 // FFI Declarations
 // ============================================================================
 let unsafe foreign __koral_timer_context_create(): *UInt8;
+let unsafe foreign __koral_timer_context_retain(ctx: *UInt8): Void;
+let unsafe foreign __koral_timer_context_release(ctx: *UInt8): Void;
 let unsafe foreign __koral_timer_context_cancel(ctx: *UInt8): Void;
 let unsafe foreign __koral_timer_context_destroy(ctx: *UInt8): Void;
 let unsafe foreign __koral_timer_sleep(ctx: *UInt8, secs: Int64, nanos: Int64): Int32;
@@ -95,21 +97,25 @@ given Timer {
         let ctx = self.ctx;
         let secs = self.d_secs;
         let nanos = self.d_nanos;
+        unsafe { __koral_timer_context_retain(ctx) };
         self.mutex.unlock();
         // Sleep outside the lock so cancel() can interrupt the sleep.
         let rc = timer_sleep(ctx, secs, nanos);
         if rc == 0 then {
             self.mutex.lock();
-            self.fired = true;
+            if self.ctx == ctx then {
+                self.fired = true;
+            };
             self.mutex.unlock();
         };
+        unsafe { __koral_timer_context_release(ctx) };
     };
 
     /// Reset the timer: clears fired state and sets a new duration.
     /// The next wait() will block for the new duration.
-    /// Re-arms a cancelled timer: the runtime's cancel is one-shot, so the
-    /// timer context is rebuilt and the cancelled state is cleared. Do not
-    /// call reset while another thread is blocked in wait() on this timer.
+    /// Re-arms the timer with a fresh generation. Reset can race a blocked
+    /// wait: the old context is retained for that call and is cancelled while
+    /// the new generation is installed.
     public reset(self, d: Duration): Void = {
         if d < Duration.zero() then {
             panic("Timer.reset: duration must not be negative");
@@ -118,13 +124,11 @@ given Timer {
         self.d_secs = d.secs;
         self.d_nanos = d.nanos;
         self.fired = false;
-        if self.cancelled then {
-            unsafe {
-                __koral_timer_context_destroy(self.ctx);
-                self.ctx = __koral_timer_context_create();
-            };
-            self.cancelled = false;
+        unsafe {
+            __koral_timer_context_destroy(self.ctx);
+            self.ctx = __koral_timer_context_create();
         };
+        self.cancelled = false;
         self.mutex.unlock();
     };
 
@@ -200,15 +204,17 @@ given Ticker {
         let ctx = self.ctx;
         let secs = self.i_secs;
         let nanos = self.i_nanos;
+        unsafe { __koral_timer_context_retain(ctx) };
         self.mutex.unlock();
         // Sleep outside the lock so cancel() can interrupt the sleep.
         timer_sleep(ctx, secs, nanos);
+        unsafe { __koral_timer_context_release(ctx) };
     };
 
     /// Change the interval. Takes effect on the next wait() call.
-    /// Re-arms a cancelled ticker: the runtime's cancel is one-shot, so the
-    /// timer context is rebuilt and the cancelled state is cleared. Do not
-    /// call reset while another thread is blocked in wait() on this ticker.
+    /// Re-arms the ticker with a fresh generation. Reset can race a blocked
+    /// wait: the old generation is retained and cancelled while the
+    /// replacement becomes active.
     public reset(self, interval: Duration): Void = {
         if interval <= Duration.zero() then {
             panic("Ticker.reset: interval must be positive");
@@ -216,13 +222,11 @@ given Ticker {
         self.mutex.lock();
         self.i_secs = interval.secs;
         self.i_nanos = interval.nanos;
-        if self.cancelled then {
-            unsafe {
-                __koral_timer_context_destroy(self.ctx);
-                self.ctx = __koral_timer_context_create();
-            };
-            self.cancelled = false;
+        unsafe {
+            __koral_timer_context_destroy(self.ctx);
+            self.ctx = __koral_timer_context_create();
         };
+        self.cancelled = false;
         self.mutex.unlock();
     };
 

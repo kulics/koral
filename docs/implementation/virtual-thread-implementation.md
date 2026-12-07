@@ -95,7 +95,7 @@
 
 独立/自定义假栈（VirtualAlloc 自管）被内核当线程栈做「按页增长 + 底部优雅 STACK_OVERFLOW」的配方三件：① **布局** `[按需增长的保留区][3 页 PAGE_GUARD|RW 守卫窗][1 页已提交 RW 顶页]`（守卫窗是增长触发器；TEB StackBase=顶、StackLimit=RW 下限**必须真实**、DeallocationStack=映射基址）；② **TEB 三字段随切换存取**（Go 同款，StackLimit 是活值）；③ **溢出报告落点 = 入口 trampoline 的 SEH 帧**（栈顶全提交，解卷后跑 handler）。
 
-组内默认大小另走 slab：每块一次预留四个 `[guard][usable]` 固定槽，Windows 槽首租提交整个 `usable + guard` 并将 `PAGE_NOACCESS` 放在槽底，TEB 的 `StackBase/StackLimit/DeallocationStack` 分别指槽顶、槽底可用界、槽基；触到底部时报同一个栈溢出。POSIX 对应为一块 `mmap`，每槽首租才 `mprotect(PROT_NONE)` guard。空闲链归还/再取零 VM 系统调用，也没有 decommit/dontneed 回退；组注销一次释放整块 slab。自定义尺寸保留独立映射，避免稀有尺寸永久占住专桶。实测切换约 14ns 级，栈映射不再进槽复用热路径。
+组内默认大小另走 slab：每块一次预留四个 `[guard][usable]` 固定槽。Windows 槽首租与独立栈共用初始化：只提交顶页与其下三页 `PAGE_GUARD`，TEB 的 `StackBase/StackLimit/DeallocationStack` 指向同一增长模型；归还槽保留 live StackLimit。触到底部的 slab 与独立栈经过相同异常分类和命名 panic。POSIX 对应为一块 `mmap`，每槽首租才 `mprotect(PROT_NONE)` guard。空闲链归还/再取零 VM 系统调用，也没有 decommit/dontneed 回退；组注销一次释放整块 slab。自定义尺寸保留独立映射，避免稀有尺寸永久占住专桶。`stack_slab_reserve_pin` 同时持有 64 个空闲体，钉住 Windows commit charge。实测切换约 14ns 级，栈映射不再进槽复用热路径。
 
 ## P1b（2026-12-02，已落地）
 
@@ -112,7 +112,7 @@ would-block 的 socket 操作挂起虚拟线程而不是占住承载线程；`__
 
 注册表从 socket 专用改为公共 source：socket、pipe、eventfd、inotify、pidfd 和进程退出共享 waiter 队列、generation、引用计数与 closed 篱笆。注册归等待者的 home group；空闲注册在该次等待结束后立即撤销，所以 socket 跨组传递时第一次真正等待就登记到新组。close 仍把真实系统关闭延迟到末引用，避免 fd 号复用盗领旧事件；connect 完成 = 写就绪 + `SO_ERROR`；`wait_readable` 先零超时探测。
 
-平台路径：Linux = `epoll` + `eventfd` kick/pidfd；macOS/BSD = `kqueue`，文件 fd 用 `EVFILT_READ/WRITE`，子进程用 `EVFILT_PROC`；Windows = 组专属 IOCP，socket 事件与进程句柄通过 `RegisterWaitForSingleObject` 汇入完成端口。Windows 子进程捕获管道改为一端继承、父端带 `FILE_FLAG_OVERLAPPED` 的命名管道，`ReadFile`/`WriteFile` 的完成同样走组 IOCP。POSIX 管道置非阻塞；两类管道均不再启动每流读线程。
+平台路径：Linux = `epoll` + `eventfd` kick/pidfd；macOS/BSD = `kqueue`，文件 fd 用 `EVFILT_READ/WRITE`，子进程用 `EVFILT_PROC`；Windows = 组专属 IOCP，socket 事件与进程句柄通过 `RegisterWaitForSingleObject` 汇入完成端口。Windows 注册对象把每个已投递/处理中 completion key 算作生命周期引用；注销回调并不会早于 key 消费释放对象，组回收也会先摘除/持引用再关闭端口。Windows 子进程捕获管道改为一端继承、父端带 `FILE_FLAG_OVERLAPPED` 的命名管道，`ReadFile`/`WriteFile` 的完成同样走组 IOCP。POSIX 管道置非阻塞；两类管道均不再启动每流读线程。
 
 钉：`tests/runtime-cases/net_reactor_pin.c`（超时语义、1024 并发回显、定时器交错、close 竞态；POSIX `full` 验 10000，Windows 用 5000 作为合理服务规模门槛）和 `tests/runtime-cases/group_poller_pin.c`（socket 跨组、park 化 pipe/process、Linux eventfd/inotify/pidfd）。Windows 没有照搬 wepoll：socket 继续通过每 fd 的 WSA event → 组 IOCP 兼容桥，进程句柄和 overlapped pipe 也落 IOCP；这足够覆盖普通客户端/低万级服务负载，不为次要网络平台额外维护一套 epoll 兼容层。踩坑：客户端顺序 close 的 TIME_WAIT 挤爆临时端口（Windows ~16k）→ `SO_LINGER(0)` + `SO_REUSEADDR` + 新 fd 重试 + backlog 16384。
 

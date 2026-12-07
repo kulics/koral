@@ -746,11 +746,13 @@ extension TypeChecker {
 
           let newValueSym = nextSynthSymbol(prefix: "sub_new", type: newValueExpr.type)
           stmts.append(.variableDeclaration(identifier: newValueSym, value: newValueExpr, mutable: false))
-          // The store goes through the element slot pointer. The slot is taken
-          // AFTER the value is bound, so a value that grows the container
-          // cannot leave the store writing through a stale buffer pointer.
-          let slotPlace = try buildBuiltinSubscriptSlotPlace(base: baseVar, args: argVars)
-          stmts.append(.assignment(target: slotPlace, operator: nil, value: .variable(identifier: newValueSym), span: span))
+          // Route replacement through the owning container operation. It
+          // resolves the live slot after the RHS and drops the old value.
+          var setArgs = argVars
+          setArgs.append(.variable(identifier: newValueSym))
+          let setCall = try buildBuiltinSubscriptHelperCall(
+            base: baseVar, args: setArgs, helperName: "__index_set")
+          stmts.append(.expression(setCall))
 
           return .expression(.blockExpression(statements: stmts, tailExpression: nil, type: .void))
         }
@@ -946,11 +948,13 @@ extension TypeChecker {
 
         let baseVar: TypedExpressionNode = .variable(identifier: baseSym)
         let argVars: [TypedExpressionNode] = argSyms.map { .variable(identifier: $0) }
-        // The store goes through the element slot pointer. The slot is taken
-        // AFTER the value is bound, so a value that grows the container
-        // cannot leave the store writing through a stale buffer pointer.
-        let slotPlace = try buildBuiltinSubscriptSlotPlace(base: baseVar, args: argVars)
-        stmts.append(.assignment(target: slotPlace, operator: nil, value: .variable(identifier: valSym), span: span))
+        // Resolve the live slot only after the RHS and let the container
+        // destroy the replaced element under its modification gate.
+        var setArgs = argVars
+        setArgs.append(.variable(identifier: valSym))
+        let setCall = try buildBuiltinSubscriptHelperCall(
+          base: baseVar, args: setArgs, helperName: "__index_set")
+        stmts.append(.expression(setCall))
 
         return .expression(.blockExpression(statements: stmts, tailExpression: nil, type: .void))
       }

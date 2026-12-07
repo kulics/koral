@@ -223,7 +223,8 @@ given Thread {
     /// false = 到限仍在跑（句柄留着，`wait()`/`detach()`/Drop 照常）。
     /// 零界轮询（"结束了吗？"）有意义，按缺省政策保留缺省（`0ms`）。对自身
     /// 恒 false（自己的退出观测不到）；对已 detach 的线程 panic（句柄已
-    /// 释放，诚实的答只有错）。并发争用他人持有时自旋让步后重试。
+    /// 释放，诚实的答只有错）。并发争用他人持有时共享本次绝对期限；
+    /// 状态争用本身也不能把 `timeout` 延长。
     public try_wait(self, timeout: Duration = 0ms): Bool;
     /// Detach the thread (thread continues running, resources reclaimed by OS on exit).
     /// Idempotent and thread-safe: only a still-live thread is detached, exactly
@@ -250,9 +251,9 @@ given Timer {
     public wait(self): Void;
     /// Reset the timer: clears fired state and sets a new duration.
     /// The next wait() will block for the new duration.
-    /// Re-arms a cancelled timer: the runtime's cancel is one-shot, so the
-    /// timer context is rebuilt and the cancelled state is cleared. Do not
-    /// call reset while another thread is blocked in wait() on this timer.
+    /// Re-arms the timer with a fresh generation. Reset can race a blocked
+    /// wait: the old context is retained for that call and is cancelled while
+    /// the new generation is installed.
     public reset(self, d: Duration): Void;
     /// Cancel the timer. Any blocked wait() returns immediately.
     /// Idempotent and thread-safe: serializes with reset() so the cancel never
@@ -272,9 +273,9 @@ given Ticker {
     /// 别的线程放手也不会让 drop 销毁计时器上下文。
     public wait(self): Void;
     /// Change the interval. Takes effect on the next wait() call.
-    /// Re-arms a cancelled ticker: the runtime's cancel is one-shot, so the
-    /// timer context is rebuilt and the cancelled state is cleared. Do not
-    /// call reset while another thread is blocked in wait() on this ticker.
+    /// Re-arms the ticker with a fresh generation. Reset can race a blocked
+    /// wait: the old generation is retained and cancelled while the
+    /// replacement becomes active.
     public reset(self, interval: Duration): Void;
     /// Cancel the ticker. Any blocked wait() returns immediately.
     /// Idempotent and thread-safe: serializes with reset() so the cancel never

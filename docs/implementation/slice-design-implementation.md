@@ -32,7 +32,8 @@
 - 合成 retain/release（`type` 值形 + 内部 ARC，同 String 先例）；泛型擦除位 NULL-dtor 是
   **已知洞**（在案），不扩不修。
 - 下标规则：切片 `__index_get`/`__index_set`/`__index_slot` + Range 形（`s[a..<b]` 是 Range
-  表达式实参，**不加新语法**，只加类型规则）；`[]` 内建覆盖行已登记 design-axioms。
+  表达式实参，**不加新语法**，只加类型规则）；普通 `s[i] = v` 必走 `__index_set`
+  做弃旧，`__index_slot` 只服务成员写与引用位；`[]` 内建覆盖行已登记 design-axioms。
 - **双界检查进发射路径**（已随锁定案删除——窗口访问只发自身 len 界 `i < w.len`；
   陈旧槽由锁结构性封死）
 - **六步验证链照走**（含 differential oracle）；两编译器一条声明两个 DefId 的坑见在案记忆。

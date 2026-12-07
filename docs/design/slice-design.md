@@ -253,7 +253,7 @@ write(self, from: []UInt8 =): Result[Int]
 
 | 所在 | 新 API（签名形） | 语义 |
 |---|---|---|
-| 内建 `[]T`/`[]mutable T` | `s[i]`（`__index_get`）、`s[i] = v`（`__index_set`/`__index_slot`，仅 `[]mutable T`）、`s[a..<b]`（Range 形） | 下标 panic；区间 O(1) 折叠 |
+| 内建 `[]T`/`[]mutable T` | `s[i]`（`__index_get`）、`s[i] = v`（直接替换走 `__index_set`；`__index_slot` 只供成员写和借用位），`s[a..<b]`（Range 形） | 下标 panic；直接替换先弃旧、区间 O(1) 折叠 |
 | `[]T`/`[]mutable T` | `count(self): Int`、`is_empty(self): Bool`、`get(self, index: Int): Option[T]`、`first(self): Option[T]`、`last(self): Option[T]`、`contains(self, value: T): Bool`、`iterator(self)` | 读侧拼写对齐 List |
 | `[]T`/`[]mutable T` | `to_list(self): List[T]`、`to_frozen_list(self): FrozenList[T]` | 拷贝出口 |
 | `String` / `CString` | `as_bytes(self)` → `[]UInt8` | 零拷贝字节视图（原 `as_slice`，字节专属型改名见 F 节） |

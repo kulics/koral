@@ -1,5 +1,6 @@
 using "std" { ... };
 using "std/sync" { AtomicInt };
+using "std/time" { MonoTime };
 // ============================================================================
 // std.async - Thread Handle
 // ============================================================================
@@ -118,11 +119,13 @@ given Thread {
     /// false = 到限仍在跑（句柄留着，`wait()`/`detach()`/Drop 照常）。
     /// 零界轮询（"结束了吗？"）有意义，按缺省政策保留缺省（`0ms`）。对自身
     /// 恒 false（自己的退出观测不到）；对已 detach 的线程 panic（句柄已
-    /// 释放，诚实的答只有错）。并发争用他人持有时自旋让步后重试。
+    /// 释放，诚实的答只有错）。并发争用他人持有时共享本次绝对期限；
+    /// 状态争用本身也不能把 `timeout` 延长。
     public try_wait(self, timeout: Duration = 0ms): Bool = {
         if self.thread_id == current_thread_id() then {
             return false;
         };
+        let deadline = MonoTime.now().add(timeout);
         while true then {
             let state = self.state.load();
             if state == 2 then {
@@ -132,8 +135,12 @@ given Thread {
                 panic("Thread.try_wait on a detached thread");
             };
             if self.state.compare_exchange(expected = 0, desired = 1) then {
+                let remaining = MonoTime.now().duration_to(deadline);
                 if unsafe {
-                    __koral_thread_try_wait_ms(self.handle, timeout.as_milliseconds()) == 1
+                    __koral_thread_try_wait_ms(
+                        self.handle,
+                        remaining.as_milliseconds(),
+                    ) == 1
                 } then {
                     // 已结束：就地收割，状态机与 wait() 同轨。
                     let _ = unsafe { __koral_thread_join(self.handle) };
@@ -141,6 +148,9 @@ given Thread {
                     return true;
                 };
                 self.state.store(0);
+                return false;
+            };
+            if MonoTime.now() >= deadline then {
                 return false;
             };
             yield_thread();

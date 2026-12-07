@@ -1078,14 +1078,15 @@ given TypeChecker {
                 );
             },
         };
-        // The store goes through the element slot pointer, so the index
-        // signatures come from `__index_slot` -- the same index parameters as
-        // the old `__index_set`, without the trailing value parameter.
+        // Element replacement is an owning container operation. `__index_set`
+        // drops the previous value under the container's modification gate;
+        // writing through the raw slot bypasses that protocol.
         let set_param_types = self.resolve_method_param_types(
             typed_base.expr_type,
-            "__index_slot",
+            "__index_set",
         );
-        let expected_index_count = set_param_types.count();
+        let expected_index_count = if set_param_types.is_empty() then 0
+        else set_param_types.count() - 1;
 
         let mutable typed_args = List[TypedExpr].new();
         for pair in args.lazy().enumerate() then {
@@ -1101,7 +1102,7 @@ given TypeChecker {
 
         let mutable expected_self_type = self.resolve_method_self_type(
             typed_base.expr_type,
-            "__index_slot",
+            "__index_set",
         );
         let adapted_base = self.adapt_receiver_to_expected_self_type(
             typed_base,
@@ -1256,15 +1257,18 @@ given TypeChecker {
             TypedExprKind.Variable(value_symbol),
             value_symbol.symbol_type,
         );
-        // The store goes through the element slot pointer. The slot is taken
-        // AFTER the value is bound, so a value that grows the container
-        // cannot leave the store writing through a stale buffer pointer.
-        let slot_place = self.build_builtin_subscript_slot_place(
+        // The helper runs AFTER the value is bound. It resolves the live slot
+        // at that point, so RHS-driven growth cannot leave a stale pointer, and
+        // the old element is destroyed by the container rather than leaked by
+        // a raw place assignment.
+        arg_vars.push(value_var);
+        let set_call = self.build_builtin_subscript_helper_call(
             base_var,
             arg_vars,
+            "__index_set",
         );
         block_statements.push(
-            TypedStatement.AssignmentStmt(slot_place, value_var, unknown_span()),
+            TypedStatement.ExprStmt(set_call, unknown_span()),
         );
         return TypedStatement.ExprStmt(
             make_typed_expr(

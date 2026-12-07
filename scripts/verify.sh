@@ -542,6 +542,14 @@ grep -q 'reserve_ok' "$WORK/stack_reserve_pin.out" || {
   echo "stack pin failed: 8 held 8MB stacks must spawn (reservation, not commit)" >&2; exit 1; }
 grep -q 'all_ok' "$WORK/stack_reserve_pin.out" || {
   echo "stack pin failed: stack request must be a reservation on Windows" >&2; exit 1; }
+
+clang -I std tests/runtime-cases/stack_slab_reserve_pin.c std/koral_runtime.c \
+  -o "$WORK/stack_slab_reserve_pin$EXE" -Wno-everything -O1 $LINK_LIBS $WIN_STACK
+"$WORK/stack_slab_reserve_pin$EXE" > "$WORK/stack_slab_reserve_pin.out"
+grep -q 'slab_reserve_ok' "$WORK/stack_slab_reserve_pin.out" || {
+  echo "stack pin failed: 64 held default bodies committed their full slabs" >&2; exit 1; }
+grep -q 'all_ok' "$WORK/stack_slab_reserve_pin.out" || {
+  echo "stack pin failed: concurrent slab holders did not drain" >&2; exit 1; }
 echo "stack contract pins OK"
 
 # ── vthread context pins (P0, virtual-thread-design.md) ──────────────────────
@@ -658,9 +666,25 @@ echo "net reactor pins OK"
 say "group poller source pins"
 clang -I std tests/runtime-cases/group_poller_pin.c std/koral_runtime.c \
   -o "$WORK/group_poller_pin$EXE" -Wno-everything -O1 $LINK_LIBS
-"$WORK/group_poller_pin$EXE" > "$WORK/group_poller_pin.out"
-grep -q 'all_ok' "$WORK/group_poller_pin.out" || {
-  echo "group poller pin failed (see $WORK/group_poller_pin.out)" >&2; exit 1; }
+if [ "$WINDOWS" = "1" ]; then
+  # The Windows IOCP/WSAEVENT hand-off used to free a registration while its
+  # queued completion key was still live (0xC0000374). A single pass is not
+  # enough: 30 isolated runs exercise the preemption window deterministically.
+  POLLER_ROUNDS=30
+else
+  POLLER_ROUNDS=1
+fi
+for poller_round in $(seq 1 "$POLLER_ROUNDS"); do
+  "$WORK/group_poller_pin$EXE" \
+    > "$WORK/group_poller_${poller_round}.out" 2>&1 || {
+      echo "group poller pin failed in round $poller_round/$POLLER_ROUNDS" >&2
+      exit 1
+    }
+  grep -q 'all_ok' "$WORK/group_poller_${poller_round}.out" || {
+    echo "group poller pin failed in round $poller_round/$POLLER_ROUNDS" >&2
+    exit 1
+  }
+done
 echo "group poller source pins OK"
 
 # ── group model pin (2026-12-03 model guards) ────────────────────────────────

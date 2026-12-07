@@ -5143,8 +5143,7 @@ static int __koral_exception_is_stack_overflow(uint32_t code,
     if (code != EXCEPTION_ACCESS_VIOLATION || info == NULL ||
         info->ExceptionRecord == NULL ||
         info->ExceptionRecord->NumberParameters < 2 ||
-        g_vt_current == NULL || g_vt_current->stack_slot == NULL ||
-        g_vt_current->map_base == NULL ||
+        g_vt_current == NULL || g_vt_current->map_base == NULL ||
         g_vt_current->stack_low == NULL) {
         return 0;
     }
@@ -5649,6 +5648,21 @@ static void __koral_teb_write(uint64_t off, uint64_t val) {
 #endif
 #endif
 
+#if defined(_WIN32) || defined(_WIN64)
+static int __koral_stack_win_initialize(uint8_t* base, uint64_t total,
+                                        uint64_t page) {
+    if (VirtualAlloc(base + total - 4 * page, (SIZE_T)(4 * page),
+                     MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        return 0;
+    }
+    DWORD old_prot = 0;
+    return VirtualProtect(base + total - 4 * page, (SIZE_T)(3 * page),
+                          PAGE_READWRITE | PAGE_GUARD, &old_prot)
+               ? 1
+               : 0;
+}
+#endif
+
 // The carrier thread's own context: just a save slot. Created lazily; on
 // POSIX the worker's stack bounds stay NULL so the overflow classifier falls
 // back to the pthread query for it, while on Windows the bounds ARE the TEB
@@ -5756,8 +5770,9 @@ typedef struct __koral_Group __koral_Group;
 static _Thread_local __koral_Group* g_group = NULL;
 
 static int __koral_stack_slot_take(__koral_Group* g, uint64_t total,
-                                   void** out_slot, uint8_t** out_base);
-static void __koral_stack_slot_put(void* slot);
+                                   void** out_slot, uint8_t** out_base,
+                                   void** out_stack_limit);
+static void __koral_stack_slot_put(void* slot, void* stack_limit);
 
 static int32_t __koral_vt_ctx_create_impl(__koral_VtCtx* ctx,
                                           uint64_t stack_size,
@@ -5787,37 +5802,29 @@ static int32_t __koral_vt_ctx_create_impl(__koral_VtCtx* ctx,
     uint64_t usable = (resolved + page - 1) & ~(page - 1);
     uint64_t total = usable + page;
     uint8_t* base = NULL;
-    int from_slab = 0;
+    void* stack_limit = NULL;
     if (stack_group != NULL && resolved == KORAL_DEFAULT_STACK_SIZE) {
         if (__koral_stack_slot_take(stack_group, total, &ctx->stack_slot,
-                                    &base) == 0) {
+                                    &base, &stack_limit) == 0) {
             return 1;
         }
-        from_slab = 1;
     } else {
         base = (uint8_t*)VirtualAlloc(NULL, (SIZE_T)total, MEM_RESERVE,
                                       PAGE_READWRITE);
         if (base == NULL) {
             return 1;
         }
-        // Standalone mappings retain the kernel-growable Windows stack recipe.
-        if (VirtualAlloc(base + total - 4 * page, (SIZE_T)(4 * page),
-                         MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        if (!__koral_stack_win_initialize(base, total, page)) {
             VirtualFree(base, 0, MEM_RELEASE);
             return 1;
         }
-        DWORD old_prot = 0;
-        if (!VirtualProtect(base + total - 4 * page, (SIZE_T)(3 * page),
-                            PAGE_READWRITE | PAGE_GUARD, &old_prot)) {
-            VirtualFree(base, 0, MEM_RELEASE);
-            return 1;
-        }
+        stack_limit = base + total - page;
     }
     ctx->map_base = base;
     ctx->map_size = total;
     ctx->stack_low = base + page;           // matches the POSIX map layout
     ctx->stack_high = base + total;         // TEB StackBase
-    ctx->teb_limit = from_slab ? ctx->stack_low : base + total - page;
+    ctx->teb_limit = stack_limit;
     // Initial register frame at the top of the stack, laid out exactly as
     // __koral_ctx_swap's saved frame: the ret slot lands on the trampoline,
     // and the 8 bytes above it read as the trampoline's return address 0 --
@@ -5837,7 +5844,7 @@ static int32_t __koral_vt_ctx_create_impl(__koral_VtCtx* ctx,
     if (stack_group != NULL && resolved == KORAL_DEFAULT_STACK_SIZE) {
         uint8_t* slot_base = NULL;
         if (__koral_stack_slot_take(stack_group, total, &ctx->stack_slot,
-                                    &slot_base) == 0) {
+                                    &slot_base, NULL) == 0) {
             return 1;
         }
         base = slot_base;
@@ -5944,7 +5951,7 @@ void __koral_vt_ctx_destroy(__koral_VtCtx* ctx) {
     }
 #endif
     if (ctx->stack_slot != NULL) {
-        __koral_stack_slot_put(ctx->stack_slot);
+        __koral_stack_slot_put(ctx->stack_slot, ctx->teb_limit);
     } else {
 #if defined(_WIN32) || defined(_WIN64)
         if (ctx->map_base != NULL) {
@@ -6004,6 +6011,7 @@ typedef struct KoralStackSlot {
     uint8_t* base;
     uint64_t size;
     uint32_t initialized;
+    void* stack_limit;
 } KoralStackSlot;
 
 typedef struct KoralStackSlab {
@@ -6395,8 +6403,9 @@ static void __koral_group_unlock(__koral_Group* g) { __koral_wp_unlock(&g->sync)
 
 // --- per-group stack slabs ----------------------------------------------------
 // Default concurrent stacks stay in fixed slots owned by their home group.
-// A slab reserves K slots at once; each slot is committed/protected only when
-// first leased. Returning or re-leasing a slot performs no VM operation.
+// A slab reserves K slots at once. Windows commits only the top writable page
+// plus the three guard pages on first lease; returning or re-leasing a slot
+// performs no VM operation and preserves its live StackLimit.
 
 static int __koral_stack_slot_initialize(KoralStackSlot* slot) {
     long page_l = 0;
@@ -6409,14 +6418,10 @@ static int __koral_stack_slot_initialize(KoralStackSlot* slot) {
 #endif
     uint64_t page = (page_l > 0) ? (uint64_t)page_l : 4096;
 #if defined(_WIN32) || defined(_WIN64)
-    if (VirtualAlloc(slot->base, (SIZE_T)slot->size, MEM_COMMIT,
-                     PAGE_READWRITE) == NULL) {
+    if (!__koral_stack_win_initialize(slot->base, slot->size, page)) {
         return 0;
     }
-    DWORD old_prot = 0;
-    if (!VirtualProtect(slot->base, (SIZE_T)page, PAGE_NOACCESS, &old_prot)) {
-        return 0;
-    }
+    slot->stack_limit = slot->base + slot->size - page;
 #else
     if (mprotect(slot->base, (size_t)page, PROT_NONE) != 0) {
         return 0;
@@ -6496,7 +6501,8 @@ static int __koral_stack_slab_add_locked(KoralStackBucket* bucket) {
 }
 
 static int __koral_stack_slot_take(__koral_Group* g, uint64_t total,
-                                   void** out_slot, uint8_t** out_base) {
+                                   void** out_slot, uint8_t** out_base,
+                                   void** out_stack_limit) {
     __koral_group_lock(g);
     KoralStackBucket* bucket = __koral_stack_bucket_get_locked(g, total);
     if (bucket == NULL) {
@@ -6519,14 +6525,20 @@ static int __koral_stack_slot_take(__koral_Group* g, uint64_t total,
     slot->free_next = NULL;
     *out_slot = slot;
     *out_base = slot->base;
+    if (out_stack_limit != NULL) {
+        *out_stack_limit = slot->stack_limit;
+    }
     __koral_group_unlock(g);
     return 1;
 }
 
-static void __koral_stack_slot_put(void* raw) {
+static void __koral_stack_slot_put(void* raw, void* stack_limit) {
     KoralStackSlot* slot = (KoralStackSlot*)raw;
     KoralStackBucket* bucket = slot->bucket;
     __koral_group_lock(bucket->group);
+    if (stack_limit != NULL) {
+        slot->stack_limit = stack_limit;
+    }
     slot->free_next = bucket->free_head;
     bucket->free_head = slot;
     __koral_group_unlock(bucket->group);
@@ -6572,6 +6584,7 @@ static uint32_t g_timer_thread_started;  // lazily: timer is the only runtime
 
 typedef struct __koral_Waiter {
     struct __koral_Waiter* next;
+    struct __koral_Waiter* context_next;
     __koral_VtCtx* vt;
     uint32_t outcome;   // 0 = waiting, 1 = signaled, 2 = timeout (CAS-claimed)
     // Refcounting: the OWNER holds one ref (dropped after resume); each queue
@@ -6600,6 +6613,7 @@ static __koral_Waiter* __koral_waiter_new(__koral_VtCtx* vt, int timed) {
         __koral_panic_print("oom", NULL);
     }
     w->next = NULL;
+    w->context_next = NULL;
     w->vt = vt;
     w->outcome = 0;
     w->refs = 1;  // owner; queue and timer heap add their own
@@ -7455,14 +7469,14 @@ void __koral_vt_sleep_ms(uint64_t ms) {
 // ============================================================================
 // Timer context management (std/async Timer, Ticker)
 // ============================================================================
-// One sleeper per context at a time (the std contract: do not reset while
-// another thread is blocked in wait()). Return contract unchanged:
+// Any number of concurrent sleepers may share one context. Reset cancels the
+// whole generation before installing a replacement. Return contract unchanged:
 // 0 = elapsed, 1 = cancelled.
 
 typedef struct {
     volatile int cancelled;
-    __koral_Waiter* sleeper;
-    uint32_t refs;  // owner + one per in-flight __koral_timer_sleep
+    __koral_Waiter* sleepers;
+    uint32_t refs;  // owner + std guards + in-flight sleeps
 } KoralTimerContext;
 
 // Sleepers hold a reference for the whole call: a destroy() racing an in-flight
@@ -7479,11 +7493,19 @@ static void __koral_timer_ctx_unref(KoralTimerContext* ctx) {
     }
 }
 
+void __koral_timer_context_retain(void* raw) {
+    __koral_timer_ctx_ref((KoralTimerContext*)raw);
+}
+
+void __koral_timer_context_release(void* raw) {
+    __koral_timer_ctx_unref((KoralTimerContext*)raw);
+}
+
 void* __koral_timer_context_create(void) {
     KoralTimerContext* ctx = (KoralTimerContext*)malloc(sizeof(KoralTimerContext));
     if (!ctx) return NULL;
     ctx->cancelled = 0;
-    ctx->sleeper = NULL;
+    ctx->sleepers = NULL;
     ctx->refs = 1;
     return (void*)ctx;
 }
@@ -7492,16 +7514,23 @@ void __koral_timer_context_cancel(void* raw) {
     KoralTimerContext* ctx = (KoralTimerContext*)raw;
     __atomic_store_n(&ctx->cancelled, 1, __ATOMIC_RELEASE);
     __koral_wp_lock(&g_timer_sync);
-    __koral_Waiter* s = ctx->sleeper;
-    if (s != NULL) {
-        __koral_VtCtx* vt = s->vt;
-        if (__koral_waiter_claim_locked(s, 1)) {
-            __koral_wp_unlock(&g_timer_sync);
-            __koral_vt_unpark(vt);
-            return;
-        }
+    __koral_Waiter* sleepers = ctx->sleepers;
+    ctx->sleepers = NULL;
+    for (__koral_Waiter* w = sleepers; w != NULL;
+         w = w->context_next) {
+        __atomic_fetch_add(&w->refs, 1, __ATOMIC_RELAXED);
     }
     __koral_wp_unlock(&g_timer_sync);
+    while (sleepers != NULL) {
+        __koral_Waiter* next = sleepers->context_next;
+        sleepers->context_next = NULL;
+        __koral_VtCtx* vt = sleepers->vt;
+        if (__koral_waiter_claim_locked(sleepers, 1)) {
+            __koral_vt_unpark(vt);
+        }
+        __koral_waiter_unref(sleepers);
+        sleepers = next;
+    }
 }
 
 void __koral_timer_context_destroy(void* raw) {
@@ -7530,14 +7559,20 @@ int32_t __koral_timer_sleep(void* raw, int64_t secs, int64_t nanos) {
         __koral_timer_ctx_unref(ctx);
         return 1;
     }
-    ctx->sleeper = w;
+    w->context_next = ctx->sleepers;
+    ctx->sleepers = w;
     __koral_timer_push_locked(w, __koral_now_ms() + ms);
     __koral_wp_unlock(&g_timer_sync);
     __koral_waiter_wait_claimed(w);
     uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
     __koral_wp_lock(&g_timer_sync);
-    if (ctx->sleeper == w) {
-        ctx->sleeper = NULL;
+    for (__koral_Waiter** slot = &ctx->sleepers; *slot != NULL;
+         slot = &(*slot)->context_next) {
+        if (*slot == w) {
+            *slot = w->context_next;
+            w->context_next = NULL;
+            break;
+        }
     }
     __koral_wp_unlock(&g_timer_sync);
     __koral_waiter_unref(w);  // owner ref (atomic)
@@ -9472,6 +9507,10 @@ struct KoralPollRegistration {
     volatile LONG pending_events;
     volatile LONG posted;
     volatile LONG retired;
+    volatile LONG lifetime_refs;
+    volatile LONG wait_finished;
+    uint32_t destroy_ref;
+    struct __koral_Lock backend_sync;
 #endif
 };
 
@@ -9482,6 +9521,7 @@ struct __koral_SockEntry {
     uint32_t refs;
     uint64_t generation;
     uint32_t closed;
+    uint32_t native_closed;
     uint32_t cleanup_running;
 #if defined(_WIN32) || defined(_WIN64)
     HANDLE wait_handle;
@@ -9655,16 +9695,28 @@ static void __koral_io_close_native(__koral_SockEntry* e) {
     }
 }
 
+static int32_t __koral_io_mark_native_close_locked(__koral_SockEntry* e) {
+    if (e->native_closed) {
+        return 0;
+    }
+    e->native_closed = 1;
+    return 1;
+}
+
 static void __koral_io_drop(__koral_SockEntry* e) {
     int32_t dispose = 0;
+    int32_t close_native = 0;
     __koral_wp_lock(&g_iotab_sync);
     if (--e->refs == 0 && e->closed && e->registrations == NULL) {
         __koral_io_unlink_locked(e);
         dispose = 1;
+        close_native = __koral_io_mark_native_close_locked(e);
     }
     __koral_wp_unlock(&g_iotab_sync);
-    if (dispose) {
+    if (close_native) {
         __koral_io_close_native(e);
+    }
+    if (dispose) {
         free(e);
     }
 }
@@ -9699,6 +9751,10 @@ static KoralPollRegistration* __koral_io_registration_locked(
     reg->source = source;
     reg->group = group;
     reg->completion_kind = 1;
+#if defined(_WIN32) || defined(_WIN64)
+    reg->lifetime_refs = 1;
+    __koral_lock_init(&reg->backend_sync);
+#endif
     reg->generation = ++g_io_generation;
     reg->next_source = source->registrations;
     source->registrations = reg;
@@ -9749,16 +9805,52 @@ static void __koral_io_registration_free_now(
     int32_t dispose_source =
         source->closed && source->refs == 0 &&
         source->registrations == NULL;
+    int32_t close_native = 0;
     if (dispose_source) {
         __koral_io_unlink_locked(source);
+        close_native = __koral_io_mark_native_close_locked(source);
     }
     __koral_wp_unlock(&g_iotab_sync);
     free(reg);
-    if (dispose_source) {
+    if (close_native) {
         __koral_io_close_native(source);
+    }
+    if (dispose_source) {
         free(source);
     }
 }
+
+#if defined(_WIN32) || defined(_WIN64)
+static void __koral_win_registration_ref(KoralPollRegistration* reg) {
+    (void)InterlockedIncrement(&reg->lifetime_refs);
+}
+
+static int __koral_win_registration_try_ref(KoralPollRegistration* reg) {
+    for (;;) {
+        LONG refs = InterlockedCompareExchange(
+            &reg->lifetime_refs, 0, 0);
+        if (refs == 0) {
+            return 0;
+        }
+        if (InterlockedCompareExchange(
+                &reg->lifetime_refs, refs + 1, refs) == refs) {
+            return 1;
+        }
+    }
+}
+
+static void __koral_win_registration_unref(KoralPollRegistration* reg) {
+    if (InterlockedDecrement(&reg->lifetime_refs) == 0) {
+        __koral_io_registration_free_now(reg);
+    }
+}
+
+static void __koral_win_registration_retire(KoralPollRegistration* reg) {
+    if (InterlockedCompareExchange(&reg->retired, 1, 0) == 0) {
+        __koral_win_registration_unref(reg);
+    }
+}
+#endif
 
 static void __koral_io_registration_release(KoralPollRegistration* reg) {
     __koral_wp_lock(&g_iotab_sync);
@@ -9780,12 +9872,9 @@ static void __koral_io_registration_release(KoralPollRegistration* reg) {
 #endif
     __koral_wp_unlock(&g_iotab_sync);
     __koral_poller_remove(reg);
-#if defined(_WIN32) || defined(_WIN64)
-    if (InterlockedCompareExchange(&reg->retired, 0, 0) != 0) {
-        return;
-    }
-#endif
+#if !defined(_WIN32) && !defined(_WIN64)
     __koral_io_registration_free_now(reg);
+#endif
 }
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -9793,7 +9882,7 @@ static void __koral_io_close_idle_registrations(
     __koral_SockEntry* source) {
     for (;;) {
         __koral_wp_lock(&g_iotab_sync);
-        if (source->refs != 0 || source->registrations == NULL) {
+        if (source->refs != 1 || !source->closed) {
             __koral_wp_unlock(&g_iotab_sync);
             return;
         }
@@ -9803,16 +9892,29 @@ static void __koral_io_close_idle_registrations(
                 InterlockedCompareExchange(&reg->retired, 0, 0) != 0)) {
             reg = reg->next_source;
         }
-        int32_t has_next =
-            reg != NULL && reg->next_source != NULL;
-        __koral_wp_unlock(&g_iotab_sync);
         if (reg == NULL) {
+            int32_t close_native =
+            __koral_io_mark_native_close_locked(source);
+            source->cleanup_running = 0;
+            source->refs--;
+            int32_t dispose =
+            source->refs == 0 && source->registrations == NULL;
+            if (dispose) {
+            __koral_io_unlink_locked(source);
+            }
+            __koral_wp_unlock(&g_iotab_sync);
+            if (close_native) {
+            __koral_io_close_native(source);
+            }
+            if (dispose) {
+            free(source);
+            }
             return;
         }
+        __koral_win_registration_ref(reg);
+        __koral_wp_unlock(&g_iotab_sync);
         __koral_io_registration_release(reg);
-        if (!has_next) {
-            return;
-        }
+        __koral_win_registration_unref(reg);
     }
 }
 #endif
@@ -9936,6 +10038,9 @@ static int32_t __koral_io_wait_sources(__koral_SockEntry* const* sources,
             __koral_io_registration_locked(sources[i], group);
         prep[i].registration = reg;
         prep[i].node.registration = reg;
+#if defined(_WIN32) || defined(_WIN64)
+        __koral_win_registration_ref(reg);
+#endif
         waiter->refs++;
         __koral_io_wq_push((interests[i] & KORAL_IO_WRITE)
                                ? &reg->write_q
@@ -10002,6 +10107,9 @@ static int32_t __koral_io_wait_sources(__koral_SockEntry* const* sources,
         if (!already_released) {
             __koral_io_registration_release(reg);
         }
+#if defined(_WIN32) || defined(_WIN64)
+        __koral_win_registration_unref(reg);
+#endif
     }
     __koral_waiter_unref(waiter);
     free(prep);
@@ -10066,6 +10174,9 @@ static int32_t __koral_io_close_source(int64_t id, int32_t kind) {
         source->cleanup_running == 0;
     if (retire_idle) {
         source->cleanup_running = 1;
+#if defined(_WIN32) || defined(_WIN64)
+        source->refs++;
+#endif
     }
     if (dispose) {
         __koral_io_unlink_locked(source);
@@ -10084,6 +10195,7 @@ static int32_t __koral_io_close_source(int64_t id, int32_t kind) {
     }
 #endif
     if (dispose) {
+        (void)__koral_io_mark_native_close_locked(source);
         __koral_io_close_native(source);
         free(source);
     }
@@ -10831,26 +10943,36 @@ static VOID CALLBACK __koral_win_poller_wait_callback(
     } else {
         events = KORAL_IO_READ;
     }
-    if (events == 0) {
-        return;
-    }
-    InterlockedOr((volatile LONG*)&reg->pending_events, (LONG)events);
-    if (InterlockedExchange(&reg->posted, 1) == 0) {
-        KoralGroupPoller* poller =
-            (KoralGroupPoller*)__atomic_load_n(
-                &reg->group->poller, __ATOMIC_ACQUIRE);
-        if (poller == NULL ||
-            !PostQueuedCompletionStatus(poller->completion_port, 0,
-                                        (ULONG_PTR)reg, NULL)) {
-            InterlockedExchange(&reg->posted, 0);
+    if (events != 0) {
+        InterlockedOr((volatile LONG*)&reg->pending_events, (LONG)events);
+        if (InterlockedExchange(&reg->posted, 1) == 0) {
+            __koral_win_registration_ref(reg);
+            KoralGroupPoller* poller =
+                (KoralGroupPoller*)__atomic_load_n(
+                    &reg->group->poller, __ATOMIC_ACQUIRE);
+            if (poller == NULL ||
+                !PostQueuedCompletionStatus(poller->completion_port, 0,
+                                            (ULONG_PTR)reg, NULL)) {
+                InterlockedExchange(&reg->posted, 0);
+                __koral_win_registration_unref(reg);
+            }
         }
+    }
+    if (reg->source->kind == KORAL_IO_SOURCE_PROCESS) {
+        InterlockedExchange(&reg->wait_finished, 1);
     }
 }
 
-static void __koral_win_socket_registration_detach(
+static void __koral_win_socket_registration_detach_locked(
     KoralPollRegistration* reg) {
     if (reg->wait_handle != NULL) {
-        (void)UnregisterWaitEx(reg->wait_handle, INVALID_HANDLE_VALUE);
+        int32_t wait_finished =
+            reg->source->kind == KORAL_IO_SOURCE_PROCESS &&
+            InterlockedCompareExchange(
+                &reg->wait_finished, 0, 0) != 0;
+        if (!wait_finished) {
+            (void)UnregisterWaitEx(reg->wait_handle, INVALID_HANDLE_VALUE);
+        }
         reg->wait_handle = NULL;
     }
     if (reg->socket_event != NULL) {
@@ -10865,11 +10987,14 @@ static void __koral_win_socket_registration_detach(
         reg->source->active_registration = NULL;
     }
     __koral_wp_unlock(&g_iotab_sync);
-    if (InterlockedCompareExchange(&reg->posted, 0, 0) != 0) {
-        InterlockedExchange(&reg->retired, 1);
-        return;
-    }
-    __koral_io_registration_free_now(reg);
+    __koral_win_registration_retire(reg);
+}
+
+static void __koral_win_socket_registration_detach(
+    KoralPollRegistration* reg) {
+    __koral_lock_acquire(&reg->backend_sync);
+    __koral_win_socket_registration_detach_locked(reg);
+    __koral_lock_release(&reg->backend_sync);
 }
 #endif
 
@@ -10879,9 +11004,15 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
         return -1;
     }
     __koral_poller_link_registration(poller, reg);
+#if defined(_WIN32) || defined(_WIN64)
+    __koral_lock_acquire(&reg->backend_sync);
+#endif
     uint32_t old_mask = reg->backend_mask;
     uint32_t new_mask = reg->desired;
     if (old_mask == new_mask) {
+#if defined(_WIN32) || defined(_WIN64)
+        __koral_lock_release(&reg->backend_sync);
+#endif
         return 0;
     }
 #if defined(_WIN32) || defined(_WIN64)
@@ -10893,17 +11024,38 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
         int active_idle =
             active != NULL && active->read_q.head == NULL &&
             active->write_q.head == NULL;
+#if defined(_WIN32) || defined(_WIN64)
+        int active_ref = 0;
+        if (active != NULL && active != reg && active_idle) {
+            active_ref = __koral_win_registration_try_ref(active);
+            if (!active_ref) {
+                active = NULL;
+                active_idle = 0;
+            }
+        }
+#endif
         __koral_wp_unlock(&g_iotab_sync);
         if (active != NULL && active != reg) {
             if (!active_idle) {
                 errno = EBUSY;
-                return -1;
+                goto activate_fail;
             }
             __koral_win_socket_registration_detach(active);
+#if defined(_WIN32) || defined(_WIN64)
+            if (active_ref) {
+                __koral_win_registration_unref(active);
+            }
+#endif
         }
     }
     if (old_mask != 0 && reg->wait_handle != NULL) {
-        (void)UnregisterWaitEx(reg->wait_handle, INVALID_HANDLE_VALUE);
+        int32_t wait_finished =
+            reg->source->kind == KORAL_IO_SOURCE_PROCESS &&
+            InterlockedCompareExchange(
+                &reg->wait_finished, 0, 0) != 0;
+        if (!wait_finished) {
+            (void)UnregisterWaitEx(reg->wait_handle, INVALID_HANDLE_VALUE);
+        }
         reg->wait_handle = NULL;
     }
     if (old_mask != 0 && reg->socket_event != NULL) {
@@ -10912,12 +11064,13 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
         reg->socket_event = NULL;
     }
     if (new_mask != 0) {
+        InterlockedExchange(&reg->wait_finished, 0);
         HANDLE wait_source = NULL;
         if (reg->source->kind == KORAL_IO_SOURCE_SOCKET) {
             reg->socket_event = WSACreateEvent();
             if (reg->socket_event == WSA_INVALID_EVENT) {
                 reg->socket_event = NULL;
-                return -1;
+                goto activate_fail;
             }
             long network = FD_CLOSE;
             if (new_mask & KORAL_IO_READ) {
@@ -10930,7 +11083,7 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
                                reg->socket_event, network) != 0) {
                 WSACloseEvent(reg->socket_event);
                 reg->socket_event = NULL;
-                return -1;
+                goto activate_fail;
             }
             wait_source = (HANDLE)reg->socket_event;
         } else if (reg->source->kind == KORAL_IO_SOURCE_PROCESS) {
@@ -10940,14 +11093,17 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
             !RegisterWaitForSingleObject(
                 &reg->wait_handle, wait_source,
                 __koral_win_poller_wait_callback, reg,
-                INFINITE, WT_EXECUTEDEFAULT)) {
+                INFINITE,
+                reg->source->kind == KORAL_IO_SOURCE_PROCESS
+                    ? WT_EXECUTEONLYONCE
+                    : WT_EXECUTEDEFAULT)) {
             if (reg->socket_event != NULL) {
                 (void)WSAEventSelect((SOCKET)reg->source->fd,
                                      reg->socket_event, 0);
                 WSACloseEvent(reg->socket_event);
                 reg->socket_event = NULL;
             }
-            return -1;
+            goto activate_fail;
         }
         if (reg->source->kind == KORAL_IO_SOURCE_SOCKET) {
             __koral_wp_lock(&g_iotab_sync);
@@ -11013,22 +11169,28 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
     }
 #endif
     reg->backend_mask = new_mask;
+#if defined(_WIN32) || defined(_WIN64)
+    __koral_lock_release(&reg->backend_sync);
     return 0;
+activate_fail:
+    __koral_lock_release(&reg->backend_sync);
+    return -1;
+#else
+    return 0;
+#endif
 }
 
 static void __koral_poller_remove(KoralPollRegistration* reg) {
     KoralGroupPoller* poller =
         (KoralGroupPoller*)__atomic_load_n(
             &reg->group->poller, __ATOMIC_ACQUIRE);
-    if (poller != NULL && reg->backend_mask != 0) {
+    if (poller != NULL) {
         reg->desired = 0;
         (void)__koral_poller_activate(reg);
     }
 #if defined(_WIN32) || defined(_WIN64)
-    if (InterlockedCompareExchange(&reg->posted, 0, 0) != 0) {
-        InterlockedExchange(&reg->retired, 1);
-        return;
-    }
+    __koral_win_registration_retire(reg);
+    return;
 #endif
     if (poller != NULL) {
         __koral_wp_lock(&poller->registrations_sync);
@@ -11158,15 +11320,20 @@ static int32_t __koral_group_poller_wait_once(
                     __koral_io_deliver(reg, events);
                     if (InterlockedCompareExchange(
                             &reg->retired, 0, 0) != 0) {
-                        __koral_io_registration_free_now(reg);
+                        __koral_win_registration_unref(reg);
                         return 1;
                     }
                     if (InterlockedCompareExchange(
                             &reg->pending_events, 0, 0) != 0 &&
                         InterlockedExchange(&reg->posted, 1) == 0) {
-                        (void)PostQueuedCompletionStatus(
-                            poller->completion_port, 0, key, NULL);
+                        __koral_win_registration_ref(reg);
+                        if (!PostQueuedCompletionStatus(
+                                poller->completion_port, 0, key, NULL)) {
+                            InterlockedExchange(&reg->posted, 0);
+                            __koral_win_registration_unref(reg);
+                        }
                     }
+                    __koral_win_registration_unref(reg);
                 } else {
                     __koral_win_async_wait_complete(
                         (KoralWinAsyncWait*)(uintptr_t)key);
@@ -11253,7 +11420,14 @@ static int32_t __koral_group_poller_wait_once(
 }
 
 static void __koral_group_poller_wait(__koral_Group* group) {
+#if defined(_WIN32) || defined(_WIN64)
+    // A posted IOCP wake can fail under transient completion-port quota
+    // pressure. A bounded re-check makes that a delayed dispatch rather than
+    // pinning the group until an unrelated socket/process event happens.
+    (void)__koral_group_poller_wait_once(group, 100);
+#else
     (void)__koral_group_poller_wait_once(group, -1);
+#endif
 }
 
 static void __koral_group_poller_poll(__koral_Group* group) {
@@ -11262,40 +11436,75 @@ static void __koral_group_poller_poll(__koral_Group* group) {
 
 static void __koral_group_poller_destroy(__koral_Group* group) {
     KoralGroupPoller* poller =
-        (KoralGroupPoller*)__atomic_exchange_n(
-            &group->poller, NULL, __ATOMIC_ACQ_REL);
+        (KoralGroupPoller*)__atomic_load_n(
+            &group->poller, __ATOMIC_ACQUIRE);
     if (poller == NULL) {
         return;
     }
     __koral_wp_lock(&poller->registrations_sync);
+#if defined(_WIN32) || defined(_WIN64)
+    KoralPollRegistration* reg = NULL;
+    for (KoralPollRegistration* linked = poller->registrations;
+         linked != NULL;) {
+        KoralPollRegistration* next = linked->next_group;
+        linked->group_linked = 0;
+        linked->destroy_ref =
+            (uint32_t)__koral_win_registration_try_ref(linked);
+        if (linked->destroy_ref != 0) {
+            linked->next_group = reg;
+            reg = linked;
+        }
+        linked = next;
+    }
+#else
     KoralPollRegistration* reg = poller->registrations;
-    poller->registrations = NULL;
     for (KoralPollRegistration* linked = reg;
          linked != NULL; linked = linked->next_group) {
         linked->group_linked = 0;
     }
+#endif
+    poller->registrations = NULL;
+    (void)__atomic_exchange_n(
+        &group->poller, NULL, __ATOMIC_ACQ_REL);
     __koral_wp_unlock(&poller->registrations_sync);
     while (reg != NULL) {
         KoralPollRegistration* next = reg->next_group;
-        reg->backend_mask = 0;
-        reg->group_linked = 0;
 #if defined(_WIN32) || defined(_WIN64)
+        __koral_lock_acquire(&reg->backend_sync);
         if (reg->wait_handle != NULL) {
-            (void)UnregisterWaitEx(reg->wait_handle, INVALID_HANDLE_VALUE);
+            int32_t wait_finished =
+                reg->source->kind == KORAL_IO_SOURCE_PROCESS &&
+                InterlockedCompareExchange(
+                    &reg->wait_finished, 0, 0) != 0;
+            if (!wait_finished) {
+                (void)UnregisterWaitEx(
+                    reg->wait_handle, INVALID_HANDLE_VALUE);
+            }
             reg->wait_handle = NULL;
         }
         if (reg->socket_event != NULL) {
+            if (reg->source->kind == KORAL_IO_SOURCE_SOCKET) {
+                (void)WSAEventSelect((SOCKET)reg->source->fd,
+                                     reg->socket_event, 0);
+            }
             WSACloseEvent(reg->socket_event);
             reg->socket_event = NULL;
         }
-#endif
+        reg->backend_mask = 0;
+        __koral_lock_release(&reg->backend_sync);
+        LONG queued =
+            InterlockedExchange(&reg->posted, 0);
+        __koral_win_registration_retire(reg);
+        if (queued != 0) {
+            __koral_win_registration_unref(reg);
+        }
+        reg->destroy_ref = 0;
+        __koral_win_registration_unref(reg);
+#else
+        reg->backend_mask = 0;
+        reg->group_linked = 0;
         __koral_SockEntry* source = reg->source;
         __koral_wp_lock(&g_iotab_sync);
-#if defined(_WIN32) || defined(_WIN64)
-        if (source->active_registration == reg) {
-            source->active_registration = NULL;
-        }
-#endif
         KoralPollRegistration** slot = &source->registrations;
         while (*slot != NULL && *slot != reg) {
             slot = &(*slot)->next_source;
@@ -11312,9 +11521,11 @@ static void __koral_group_poller_destroy(__koral_Group* group) {
         __koral_wp_unlock(&g_iotab_sync);
         free(reg);
         if (dispose_source) {
+            (void)__koral_io_mark_native_close_locked(source);
             __koral_io_close_native(source);
             free(source);
         }
+#endif
         reg = next;
     }
 #if defined(_WIN32) || defined(_WIN64)

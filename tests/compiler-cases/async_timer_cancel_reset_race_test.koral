@@ -1,5 +1,6 @@
 // EXPECT: timer_cancel_reset_race_ok
 // EXPECT: ticker_cancel_reset_race_ok
+// EXPECT: timer_multi_wait_reset_ok
 
 // Hammer cancel() from another thread while the main thread reset()s and
 // wait()s. Pre-fix, cancel() could call __koral_timer_context_cancel on a
@@ -42,4 +43,29 @@ let main(): Void = {
     let _ = canceller2.wait();
     tk.cancel();
     println("ticker_cancel_reset_race_ok");
+
+    // Reset repeatedly with several wait() calls in flight. A cancellation
+    // must wake every sleeper, while retaining the old raw context protects
+    // waiters that were between the std mutex release and the C entry point.
+    let shared = Timer.new(5s);
+    for round in 0..<20 then {
+        let entered = AtomicInt.new(0);
+        let waiters = List[Thread].new();
+        for _ in 0..<3 then {
+            waiters.push(run_parallel_task(() => {
+                entered.fetch_add(1);
+                shared.wait();
+            }));
+        };
+        while entered.load() != 3 then {
+            yield_thread();
+        };
+        sleep(10ms);
+        shared.reset(1ms);
+        for waiter in waiters then {
+            let _ = waiter.wait();
+        };
+    };
+    shared.cancel();
+    println("timer_multi_wait_reset_ok");
 };

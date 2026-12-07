@@ -9,6 +9,7 @@
 using "std" { ... };
 using "std/sync" { ... };
 using "std/async" { ... };
+using "std/time" { MonoTime };
 
 let drop_pool_in_background(finished: AtomicBool): Void = {
     let pool = TaskPool.new(2);
@@ -200,6 +201,32 @@ let main(): Void = {
     );
     assert(bounded_wait.try_wait(), "try_wait stays true after collection");
     let _ = bounded_wait.wait().unwrap();
+
+    // A concurrent wait() owns the worker handle while it blocks. The bounded
+    // caller must still return at its own deadline instead of spinning on that
+    // handle's single join claim for the full worker lifetime.
+    let contended = TaskPool.new(1, name = "try-wait-contended-pool");
+    let _ = contended.run(() => {
+        sleep(600ms);
+    }, name = "deadline-holder");
+    contended.close();
+    let wait_started = AtomicBool.new(false);
+    let blocking_wait = run_parallel_task(() => {
+        wait_started.store(true);
+        let _ = contended.wait();
+    });
+    wait_flag(wait_started, "blocking task-pool wait starts");
+    sleep(30ms);
+    let deadline_probe = MonoTime.now();
+    assert(
+        not contended.try_wait(timeout = 20ms),
+        "contended short-budget try_wait times out",
+    );
+    assert(
+        deadline_probe.elapsed() < 200ms,
+        "contended try_wait keeps its own deadline",
+    );
+    let _ = blocking_wait.wait().unwrap();
 
     // ── close/run hammer：已复制发送端的提交排干，拒绝项不执行 ──
     let hammer = TaskPool.new(1, capacity = 1, name = "close-race-pool");
