@@ -225,6 +225,14 @@ given TypeChecker {
             self.push_diagnostic_at_span("Expression statement has no effect", span);
             return;
         };
+        self.require_explicit_statement_discard(typed_expr, span);
+    };
+
+    require_explicit_statement_discard(
+        self,
+        typed_expr: TypedExpr,
+        span: SourceSpan,
+    ): Void = {
         // A silently dropped `Result` is a lost error -- the whole point of
         // the type is that someone handles the failure. A statement must use
         // the result or discard it on purpose (`let _ = expr;`). Other values
@@ -440,11 +448,6 @@ given TypeChecker {
                     .MutableReferenceType(inner) or .ReferenceType(inner) or .BorrowedReferenceType(inner)
                     or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
                     or .MutableWeakReferenceType(inner) then inner,
-                    // The seed's when-STATEMENT reads through a pointer
-                    // subject -- `when p in { 5 }` on a `*Int` matches the
-                    // pointee -- one indirection, exactly like a reference.
-                    .PointerType(inner) then inner,
-                    .MutablePointerType(inner) then inner,
                     _ then typed_subj.expr_type,
                 };
                 let mutable exhaustiveness_subject_type = self.concretize_default_literal_type(
@@ -472,8 +475,7 @@ given TypeChecker {
                     // behind it is checked.
                     let lowered_pattern_ref = self.lower_typed_pattern(
                         arm_pattern_ref,
-                        if needs_raw_subject then typed_subj.expr_type
-                        else self.peel_pointer_pattern_subject(typed_subj.expr_type),
+                        typed_subj.expr_type,
                         arm_scope,
                     );
                     when self.take_pattern_case_miss() in {
@@ -2070,6 +2072,7 @@ given TypeChecker {
                 let prev_in_defer = self.storage.in_defer;
                 self.storage.in_defer = true;
                 let typed_expr = self.check_expr_scoped_ref(expr, .None(), scope);
+                self.require_explicit_statement_discard(typed_expr, span);
                 self.storage.in_defer = prev_in_defer;
                 return TypedStatement.DeferStmt(typed_expr, span);
             },

@@ -279,6 +279,14 @@ extension TypeChecker {
     type.indirectionCompatibilityInfo?.inner
   }
 
+  func patternReferenceTargetType(of type: Type) -> Type? {
+    guard let info = type.indirectionCompatibilityInfo,
+          info.family != .rawPointer else {
+      return nil
+    }
+    return info.inner
+  }
+
   func nominalDefId(for type: Type) -> DefId? {
     switch type {
     case .structure(let defId), .`enum`(let defId), .opaque(let defId):
@@ -1019,11 +1027,10 @@ extension TypeChecker {
   // MARK: - `expr as Type` reinterpretation casts
 
   /// `expr as Type` -- a new type view on the same value. The RESOLVED target
-  /// type (aliases expanded) decides which cast this is: weak construction
-  /// (`?U`) or pointer reinterpretation (`*U`, and `Int`/`UInt` in both
-  /// directions). Numeric conversion, nominal construction and the
-  /// trait-object upcast are `Type(expr)` and are refused here with a pointer
-  /// at that spelling.
+  /// type (aliases expanded) decides which cast this is: weak rejection,
+  /// pointer reinterpretation (`*U`, and `Int`/`UInt` in both directions) or
+  /// trait-object upcast. Numeric conversion and nominal construction stay on
+  /// `Type(expr)`.
   private func inferAsCast(typeNode: TypeNode, innerExpr: ExpressionNode) throws -> TypedExpressionNode {
     let targetType = try resolveTypeNode(typeNode)
 
@@ -1049,9 +1056,11 @@ extension TypeChecker {
           type: targetType, span: innerExpr.span)
       default:
         if isTraitObjectCastTarget(targetType) {
-          throw SemanticError(.generic(
-            "Construction is written 'Type(args)', not 'expr as Type'"
-          ), span: currentSpan)
+          throw SemanticError.invalidOperation(
+            op: "cast",
+            type1: Type.pointer(element: .void).description,
+            type2: targetType.description
+          )
         }
         if isIntegerScalarType(targetType) || isFloatScalarType(targetType) {
           throw SemanticError.invalidOperation(
@@ -1066,7 +1075,7 @@ extension TypeChecker {
           ), span: currentSpan)
         }
         throw SemanticError(.generic(
-          "'as' casts to pointer or weak types"
+          "'as' casts to pointer types or trait objects"
         ), span: currentSpan)
       }
     }
@@ -1082,13 +1091,10 @@ extension TypeChecker {
         span: currentSpan)
     }
 
-    // The trait-object upcast moved to the call form `Trait(expr)`. The `as`
-    // spelling for it joins nominal construction in being refused here -- and
-    // it must not fall through to the wrong-target message below.
+    // Explicit trait-object upcast.
     if isTraitObjectCastTarget(targetType) {
-      throw SemanticError(.generic(
-        "Construction is written 'Type(args)', not 'expr as Type'"
-      ), span: currentSpan)
+      let typedInner = try inferTypedExpression(innerExpr)
+      return try performTraitObjectUpcast(typedInner, target: targetType)
     }
 
     // Pointer reinterpretation: any pointer flavor/pointee in either
@@ -1139,7 +1145,7 @@ extension TypeChecker {
       ), span: currentSpan)
     }
     throw SemanticError(.generic(
-      "'as' casts to pointer or weak types"
+      "'as' casts to pointer types or trait objects"
     ), span: currentSpan)
   }
 
@@ -1147,9 +1153,7 @@ extension TypeChecker {
   /// already is that trait object, `Cannot cast a trait object to another
   /// trait object` when it is a different one, and a cast error when the
   /// conversion machinery declines. The conversion machinery carries the
-  /// object-safety and conformance checks. This is the decline-checking
-  /// wrapper the `as` spelling used to inline; its only caller is the call
-  /// form `Trait(expr)` now.
+  /// object-safety and conformance checks for the `expr as Trait` spelling.
   private func performTraitObjectUpcast(
     _ typedInner: TypedExpressionNode, target targetType: Type
   ) throws -> TypedExpressionNode {
@@ -1171,25 +1175,6 @@ extension TypeChecker {
       )
     }
     return converted
-  }
-
-  /// `Trait(expr)` / `(Trait)(expr)` / `Trait[Args](expr)` -- the explicit
-  /// trait-object upcast, keyed on the resolved target. Exactly one positional
-  /// argument; the result type is the resolved target (a trait-object
-  /// reference), same as the implicit coercion.
-  private func inferTraitObjectUpcastCall(
-    targetType: Type, callArgs: [CallArg], span: SourceSpan
-  ) throws -> TypedExpressionNode {
-    guard callArgs.count == 1,
-          let arg = callArgs.first,
-          arg.label == nil,
-          let innerExpr = arg.expression else {
-      throw SemanticError(.generic(
-        "A cast takes exactly one positional argument: write 'Type(expr)'"
-      ), span: span)
-    }
-    let typedInner = try inferTypedExpression(innerExpr)
-    return try performTraitObjectUpcast(typedInner, target: targetType)
   }
 
   /// The trait-object row: a resolved trait-object reference target.
@@ -1585,7 +1570,7 @@ extension TypeChecker {
     var subjectType = typedSubject.type
     try rejectWeakPatternSubject(subjectType, pattern: pattern, span: pattern.span)
     if !untypedPatternRequiresRawSubject(pattern),
-       let inner = dereferenceTargetType(of: subjectType) {
+       let inner = patternReferenceTargetType(of: subjectType) {
       subjectType = inner
     }
 
@@ -1697,7 +1682,8 @@ extension TypeChecker {
 
     var subjectType = typedSubject.type
     try rejectWeakPatternSubject(subjectType, span: pattern.span)
-    if let inner = dereferenceTargetType(of: subjectType) {
+    if !untypedPatternRequiresRawSubject(pattern),
+       let inner = patternReferenceTargetType(of: subjectType) {
       subjectType = inner
     }
 
@@ -1974,7 +1960,7 @@ extension TypeChecker {
     var subjectType = typedSubject.type
     try rejectWeakPatternSubject(subjectType, pattern: pattern, span: pattern.span)
     if !untypedPatternRequiresRawSubject(pattern),
-       let inner = dereferenceTargetType(of: subjectType) {
+       let inner = patternReferenceTargetType(of: subjectType) {
       subjectType = inner
     }
 
@@ -3023,7 +3009,7 @@ extension TypeChecker {
       var subjectType = typedSubject.type
       try rejectWeakPatternSubject(subjectType, pattern: pattern, span: pattern.span)
       if !untypedPatternRequiresRawSubject(pattern),
-         let inner = dereferenceTargetType(of: subjectType) {
+         let inner = patternReferenceTargetType(of: subjectType) {
         subjectType = inner
       }
 
@@ -3064,7 +3050,7 @@ extension TypeChecker {
       var subjectType = typedSubject.type
       try rejectWeakPatternSubject(subjectType, pattern: pattern, span: pattern.span)
       if !untypedPatternRequiresRawSubject(pattern),
-         let inner = dereferenceTargetType(of: subjectType) {
+         let inner = patternReferenceTargetType(of: subjectType) {
         subjectType = inner
       }
 
@@ -3526,10 +3512,13 @@ extension TypeChecker {
     case .fixedArray:
       // `[]` is the zeroed buffer (the C `{0}` idiom).
       return .intrinsicCall(.fixedArrayLiteral(resultType: expectedType, elements: []))
-    case .range(let elementType):
-      // Generate Range[T].Full() enum construction
-      let rangeType = genericEnumType(template: "Range", args: [elementType])
-      return .enumConstruction(type: rangeType, caseName: "Full", arguments: [])
+    case .range:
+      try handleError(
+        SemanticError(
+          .generic("Empty collection literal '[]' cannot be used for Range; write '...' for a full range"),
+          span: span
+        ))
+      return failedExpression()
     }
   }
 
@@ -4696,11 +4685,13 @@ extension TypeChecker {
     }
     let targetType = try resolveTypeNode(typeNode)
     if isTraitObjectCastTarget(targetType) {
-      return try inferTraitObjectUpcastCall(targetType: targetType, callArgs: callArgs, span: span)
+      throw SemanticError(.generic(
+        "Trait object upcasts are written 'expr as Trait', not 'Trait(expr)'"
+      ), span: span)
     }
     if isPointerWeakOrTraitCastTarget(targetType) {
       throw SemanticError(.generic(
-        "Pointer and weak casts are written 'expr as Type', not 'Type(expr)'"
+        "Pointer casts are written 'expr as Type', not 'Type(expr)'"
       ), span: span)
     }
     if isIntegerScalarType(targetType) || isFloatScalarType(targetType) {
@@ -5659,18 +5650,17 @@ extension TypeChecker {
           return try inferTypeApplicationCast(targetType: resolvedType, callArgs: callArgs, span: callee.span)
         }
         // A resolved pointer/weak/trait target is keyed on the RESOLVED type,
-        // even when it arrives through an alias (`MyPtr(x)`). Pointer and weak
-        // are the retired cast spelling; a trait is the explicit trait-object
-        // upcast. Neither may fall into the construction path or the generic
-        // message below.
+        // even when it arrives through an alias (`MyPtr(x)`). None is a
+        // constructor target.
         if let resolvedType = currentScope.resolveType(name, sourceFile: currentSourceFile),
            isPointerWeakOrTraitCastTarget(resolvedType) {
           if isTraitObjectCastTarget(resolvedType) {
-            return try inferTraitObjectUpcastCall(
-              targetType: resolvedType, callArgs: callArgs, span: callee.span)
+            throw SemanticError(.generic(
+              "Trait object upcasts are written 'expr as Trait', not 'Trait(expr)'"
+            ), span: callee.span)
           }
           throw SemanticError(.generic(
-            "Pointer and weak casts are written 'expr as Type', not 'Type(expr)'"
+            "Pointer casts are written 'expr as Type', not 'Type(expr)'"
           ), span: callee.span)
         }
         if case .opaque = type {
@@ -5712,12 +5702,11 @@ extension TypeChecker {
         )
       }
 
-      // A bare trait name in call position is the explicit trait-object
-      // upcast: `Drawable(c)`.
+      // A bare trait name is not a constructor.
       if visibleTraitInfo(name) != nil {
-        let targetType = try resolveTypeNode(.identifier(name, span: callee.span))
-        return try inferTraitObjectUpcastCall(
-          targetType: targetType, callArgs: callArgs, span: callee.span)
+        throw SemanticError(.generic(
+          "Trait object upcasts are written 'expr as Trait', not 'Trait(expr)'"
+        ), span: callee.span)
       }
 
       // 2. Try Generic Struct/Enum Template (Implicit Type Inference)
@@ -6443,14 +6432,11 @@ extension TypeChecker {
         type: returnType
       )
     } else {
-      // `Trait[Args](c)` -- the generic form of the explicit trait-object
-      // upcast, keyed on the resolved target like every call-family row.
+      // A generic trait name is not a constructor.
       if visibleTraitInfo(base) != nil {
-        let targetType = try resolveTypeNode(.generic(base: base, args: args, span: span))
-        return try inferTraitObjectUpcastCall(
-          targetType: targetType,
-          callArgs: callArgs ?? arguments.map { CallArg(expression: $0) },
-          span: span)
+        throw SemanticError(.generic(
+          "Trait object upcasts are written 'expr as Trait', not 'Trait(expr)'"
+        ), span: span)
       }
       // The generic callee's undeclared-name complaint, matching the plain
       // spelling's "Undefined variable" family: this base is resolved in the

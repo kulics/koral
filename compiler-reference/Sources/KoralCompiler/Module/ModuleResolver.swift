@@ -728,7 +728,7 @@ public class ModuleResolver {
         }
 
         if using.importAll {
-            // `{ ... }`, `{ a as b, ... }`, `{ !a, ... }` -- the whole surface
+            // `{ ... }`, `{ a as b, ... }`, `{ not a, ... }` -- the whole surface
             // with the listed renames applied and exclusions removed (§3.3).
             // The filter rides on the batch edge and stops a renamed/excluded
             // spelling from landing under its own name; a rename is ALSO a

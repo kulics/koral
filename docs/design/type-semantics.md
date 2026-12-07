@@ -28,8 +28,8 @@ Koral 的落点是第三类的骨架 + 逐字段/逐绑定的标记：**类型�
 什么」，生成器不必为每条引用做局部可变性决定——能力系统把这个决定摊到了每一处使用点。
 （三种方案的取舍记录见「替代方案」，原文未记载选它的论证。）
 
-曾存在过一套 **managed reference 语义**（借用类型 `&T`、弱引用类型 `?*T` / `?*mutable T`、
-`box()` 装箱），**已整体删除**。注意删掉的是这套**语义**，不是这些字符：`*T` / `*mutable T`
+曾存在过一套 **managed reference 语义**（借用、弱引用与 `box()` 等旧拼写），
+**已整体删除**。注意删掉的是这套**语义**，不是这些字符：`*T` / `*mutable T`
 今天是**裸指针**的现行拼写，`&` / `&mutable` 是**取址运算符**（见「方案」）。
 
 ## 非目标
@@ -46,7 +46,7 @@ Koral 的落点是第三类的骨架 + 逐字段/逐绑定的标记：**类型�
 
 The active model is the simplified, declaration-site mutability design:
 
-- the managed-ref semantics are removed: no borrow type `&T`, no weak types `?*T` / `?*mutable T`, and no `box()`
+- the managed-ref semantics are removed, including legacy borrow, weak-reference, and `box()` spellings
 - raw pointers are spelled `*T` / `*mutable T` (the formatter's spelling, no space after `*`); `&` / `&mutable` are the address-of operators that form them; a pointer spelling carries no `unsafe`
 - `unsafe` in the type-modifier slot is the `type` `"unsafe"?` `"sendable"?` `"mutable"?` declaration axis, giving six forms (`type`, `type mutable`, `type sendable`, `type sendable mutable`, `type unsafe sendable`, `type unsafe sendable mutable`); `unsafe` must accompany `sendable`. The same keyword is also the operation-safety boundary `unsafe { ... }` and the declaration contract `let unsafe ...`; both are specified in [`unsafe-design.md`](unsafe-design.md), while the type-axis promise is described in [`concurrency-design.md`](concurrency-design.md).
 - weak references are the intrinsic generic type `Weak[T]` (see「弱引用」)

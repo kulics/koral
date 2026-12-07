@@ -2272,8 +2272,8 @@ given TypeChecker {
     // ── `as` casts ───────────────────────────────────────────────────────────
     //
     // `e as T` -- a new type view on the same value. The RESOLVED target type
-    // (aliases expanded) decides which cast this is: weak construction (`?U`),
-    // an explicit trait-object upcast (trait name), or pointer reinterpretation
+    // (aliases expanded) decides which cast this is: an explicit trait-object
+    // upcast (trait name), or pointer reinterpretation
     // (`*U`, and `Int`/`UInt` in both directions). Numeric conversion and
     // nominal construction are `Type(expr)` and are refused here with a
     // pointer at that spelling. All three CastExpr sites route through
@@ -2367,60 +2367,8 @@ given TypeChecker {
         return false;
     };
 
-    /// `e as ?U` -- weak-reference construction: a handle wrap, not a bit
-    /// reinterpretation. The same checks and the same `downgrade` intrinsic
-    /// the `?U(expr)` spelling used.
-    lower_as_weak_construction(
-        self,
-        target: Type,
-        typed_inner: TypedExpr,
-        cast_span: SourceSpan,
-        inner_span: SourceSpan,
-    ): TypedExpr = {
-        let mutable result_type = target;
-        if typed_inner.expr_type is .Unknown() then {
-            // The inner already reported; Swift stops there. Neutralise the
-            // cascade rather than complain about a value that failed.
-            result_type = Type.Unknown();
-        } else {
-            if not self.enforce_mutable_constraint_for_call(
-                typed_inner.expr_type,
-                "downgrade",
-                inner_span,
-            ) then {
-                result_type = Type.Unknown();
-            };
-            // The referent is `U`, so the argument has to be a `U`. Mutability
-            // alone would let `a as ?B` build a `?B` out of an `A` -- two
-            // unrelated mutable types.
-            if result_type is not .Unknown() then {
-                let weak_referent = when target in {
-                    .WeakReferenceType(r) or .MutableWeakReferenceType(r) then r,
-                    _ then Type.Unknown(),
-                };
-                if not self.same_expr_type(typed_inner.expr_type, weak_referent) then {
-                    self.push_diagnostic_at_span(
-                        "Type mismatch: expected \(self.display_type_name(weak_referent)), got \(self.display_type_name(typed_inner.expr_type))",
-                        cast_span,
-                    );
-                    result_type = Type.Unknown();
-                };
-            };
-        };
-        return make_typed_expr(
-            TypedExprKind.IntrinsicCall(
-                TypedIntrinsic.DowngradeRef(typed_inner, result_type),
-            ),
-            result_type,
-        );
-    };
-
-    /// The trait-object upcast: the shared body of the call form
-    /// (`Drawable(c)`). The conversion machinery carries the object-safety and
-    /// conformance checks; the silent declines it leaves behind (trait object
-    /// to trait object, rvalue to mutable reference) are errors here. The `as`
-    /// spelling of this row is an error now; this helper's caller is the call
-    /// form.
+    /// Lower the explicit `e as Trait` conversion. Object safety and
+    /// conformance are checked by the conversion machinery.
     lower_trait_object_upcast(
         self,
         target: Type,
@@ -2466,52 +2414,6 @@ given TypeChecker {
             );
         };
         return converted;
-    };
-
-    /// The call form of a trait-object upcast: `Drawable(c)` /
-    /// `(Drawable)(c)` / `Transform[Int](c)`. Exactly one positional
-    /// argument; the upcast itself is `lower_trait_object_upcast`. The trait
-    /// object is taken from the RESOLVED target, so a generic trait keeps its
-    /// type arguments for the conformance check.
-    lower_type_application_upcast_call(
-        self,
-        target: Type,
-        call_args: List[Expr],
-        span: SourceSpan,
-        scope: Scope,
-    ): TypedExpr = {
-        let trait_obj = self.as_cast_trait_object_target(target) or else target;
-        if call_args.count() != 1 then {
-            self.push_diagnostic_at_span(
-                "A cast takes exactly one positional argument: write 'Type(expr)'",
-                span,
-            );
-            return make_typed_expr(
-                TypedExprKind.CastExpr(target, self.empty_typed_block(Type.Unknown())),
-                target,
-            );
-        };
-        let arg = call_args[0];
-        when arg in {
-            .NamedArgument(_, _, _) then {
-                self.push_diagnostic_at_span(
-                    "A cast takes exactly one positional argument: write 'Type(expr)'",
-                    span,
-                );
-                return make_typed_expr(
-                    TypedExprKind.CastExpr(
-                        target,
-                        self.empty_typed_block(Type.Unknown()),
-                    ),
-                    target,
-                );
-            },
-            _ then {},
-        };
-        // The argument is checked in synthesis mode: the upcast target is not
-        // an expectation the argument joins.
-        let typed_inner = self.check_expr_scoped_ref(arg, .None(), scope);
-        return self.lower_trait_object_upcast(target, trait_obj, typed_inner, span);
     };
 
     /// The trait-object conversion the implicit coercions run, with its silent
@@ -2666,7 +2568,7 @@ given TypeChecker {
                     _ then {
                         if self.as_cast_trait_object_target(resolved_target) is .Some(_) then {
                             self.push_diagnostic_at_span(
-                                "Construction is written 'Type(args)', not 'expr as Type'",
+                                "Invalid operation cast between types \(self.display_type_name(Type.PointerType(Type.VoidType()))) and \(self.display_type_name(resolved_target))",
                                 cast_span,
                             );
                             return self.empty_typed_block(Type.Unknown());
@@ -2690,7 +2592,7 @@ given TypeChecker {
                             return self.empty_typed_block(Type.Unknown());
                         };
                         self.push_diagnostic_at_span(
-                            "'as' casts to pointer or weak types",
+                            "'as' casts to pointer types or trait objects",
                             cast_span,
                         );
                         return self.empty_typed_block(Type.Unknown());
@@ -2721,16 +2623,16 @@ given TypeChecker {
             return self.empty_typed_block(Type.Unknown());
         };
 
-        // Trait-object upcast moved to the call form (`Trait(c)`); the `as`
-        // spelling of a trait target is a construction hint now, the same
-        // complaint a nominal target gets.
+        // Explicit trait-object upcast.
         when self.as_cast_trait_object_target(resolved_target) in {
-            .Some(_) then {
-                self.push_diagnostic_at_span(
-                    "Construction is written 'Type(args)', not 'expr as Type'",
+            .Some(trait_obj) then {
+                let typed_inner = self.as_cast_check_inner(inner, .None(), scope, use_bidi);
+                return self.lower_trait_object_upcast(
+                    resolved_target,
+                    trait_obj,
+                    typed_inner,
                     cast_span,
                 );
-                return self.empty_typed_block(Type.Unknown());
             },
             .None() then {},
         };
@@ -2828,7 +2730,10 @@ given TypeChecker {
             );
             return self.empty_typed_block(Type.Unknown());
         };
-        self.push_diagnostic_at_span("'as' casts to pointer or weak types", cast_span);
+        self.push_diagnostic_at_span(
+            "'as' casts to pointer types or trait objects",
+            cast_span,
+        );
         return self.empty_typed_block(Type.Unknown());
     };
 
@@ -3041,10 +2946,9 @@ given TypeChecker {
         // `Type(expr)` on a builtin scalar is the explicit cast form. Cast and
         // construction share `Type(...)`; the type's kind decides which it is.
         // The call family is keyed on the RESOLVED target (alias-expanded) and
-        // covers the bare identifier, the alias-resolved identifier, the
-        // generic instantiation `Transform[Int](c)`, and the paren form
-        // `(T)(args)`. A trait target is the trait-object upcast; a pointer or
-        // weak target is the retired cast spelling.
+        // covers bare identifiers, aliases, generic instantiations, and
+        // parenthesized type heads. Trait targets and pointer targets are not
+        // constructors.
         when callee in {
             .Identifier(name, name_span) then {
                 when self.try_resolve_named_type_in_scope_without_diag(name, scope) in {
@@ -3075,22 +2979,14 @@ given TypeChecker {
                                 scope,
                             );
                         };
-                        // Trait target: the upcast `Drawable(c)`. The target is
-                        // resolved exactly as `c as Drawable` resolved it, so
-                        // the object-safety check and the trait-object wrapper
-                        // come out unchanged.
+                        // Trait names are not constructors.
                         when self.as_cast_trait_object_target(resolved_target) in {
                             .Some(_) then {
-                                let target = self.resolve_type_in_scope(
-                                    TypeNode.Identifier(name, name_span),
-                                    scope,
-                                );
-                                return self.lower_type_application_upcast_call(
-                                    target,
-                                    call_args,
+                                self.push_diagnostic_at_span(
+                                    "Trait object upcasts are written 'expr as Trait', not 'Trait(expr)'",
                                     name_span,
-                                    scope,
                                 );
+                                return self.empty_typed_block(Type.Unknown());
                             },
                             .None() then {},
                         };
@@ -3100,7 +2996,7 @@ given TypeChecker {
                         // path or the generic message below.
                         if self.is_pointer_weak_or_trait_cast_target(resolved_target) then {
                             self.push_diagnostic_at_span(
-                                "Pointer and weak casts are written 'expr as Type', not 'Type(expr)'",
+                                "Pointer casts are written 'expr as Type', not 'Type(expr)'",
                                 name_span,
                             );
                             return self.empty_typed_block(Type.Unknown());
@@ -3117,8 +3013,7 @@ given TypeChecker {
                     .None() then {},
                 };
             },
-            // The same family for the generic instantiation call shape:
-            // `Transform[Int](c)` is the upcast to `Transform[Int]`.
+            // The same family for a generic instantiation call shape.
             .GenericInstantiation(base_name, type_args, inst_span) then {
                 when self.try_resolve_named_type_in_scope_without_diag(base_name, scope) in {
                     .Some(resolved_type) then {
@@ -3127,22 +3022,17 @@ given TypeChecker {
                         );
                         when self.as_cast_trait_object_target(resolved_target) in {
                             .Some(_) then {
-                                let target = self.resolve_type_in_scope(
-                                    TypeNode.Generic(base_name, type_args, inst_span),
-                                    scope,
-                                );
-                                return self.lower_type_application_upcast_call(
-                                    target,
-                                    call_args,
+                                self.push_diagnostic_at_span(
+                                    "Trait object upcasts are written 'expr as Trait', not 'Trait(expr)'",
                                     inst_span,
-                                    scope,
                                 );
+                                return self.empty_typed_block(Type.Unknown());
                             },
                             .None() then {},
                         };
                         if self.is_pointer_weak_or_trait_cast_target(resolved_target) then {
                             self.push_diagnostic_at_span(
-                                "Pointer and weak casts are written 'expr as Type', not 'Type(expr)'",
+                                "Pointer casts are written 'expr as Type', not 'Type(expr)'",
                                 inst_span,
                             );
                             return self.empty_typed_block(Type.Unknown());
@@ -3159,18 +3049,17 @@ given TypeChecker {
                 let resolved_target = self.canonicalize_alias_type(target);
                 when self.as_cast_trait_object_target(resolved_target) in {
                     .Some(_) then {
-                        return self.lower_type_application_upcast_call(
-                            target,
-                            call_args,
+                        self.push_diagnostic_at_span(
+                            "Trait object upcasts are written 'expr as Trait', not 'Trait(expr)'",
                             call_span,
-                            scope,
                         );
+                        return self.empty_typed_block(Type.Unknown());
                     },
                     .None() then {},
                 };
                 if self.is_pointer_weak_or_trait_cast_target(resolved_target) then {
                     self.push_diagnostic_at_span(
-                        "Pointer and weak casts are written 'expr as Type', not 'Type(expr)'",
+                        "Pointer casts are written 'expr as Type', not 'Type(expr)'",
                         call_span,
                     );
                     return self.empty_typed_block(Type.Unknown());

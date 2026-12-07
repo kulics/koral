@@ -61,8 +61,8 @@ given Parser {
         );
     };
 
-    /// `expr as Type` -- pointer reinterpretation, pointer <-> address, weak
-    /// construction, and explicit trait-object upcasts. Left-associative and
+    /// `expr as Type` -- pointer reinterpretation, pointer <-> address, and
+    /// explicit trait-object upcasts. Left-associative and
     /// sitting between the multiplicative level and the prefix level (Rust's
     /// `as` position):
     ///
@@ -1186,10 +1186,10 @@ given Parser {
     ///     { a as b }           exactly these, one renamed
     ///     { ... }              every visible member
     ///     { a as b, ... }      every member, `a` spelled `b`
-    ///     { !a, !b, ... }      every member but `a` and `b`
+    ///     { not a, not b, ... } every member but `a` and `b`
     ///
     /// `...` is the base set. Items alongside it are renames (positive) or
-    /// exclusions (`!`), never both; a positive item without `as` next to `...`
+    /// exclusions (`not`), never both; a positive item without `as` next to `...`
     /// is redundant and rejected.
     parse_using_import_list(
         self,
@@ -1243,7 +1243,7 @@ given Parser {
 
             let name_token = self.current();
             let mutable excluded = false;
-            if self.current().kind is .Bang() then {
+            if self.current().kind is .KwNot() then {
                 self.advance();
                 excluded = true;
                 saw_exclude = true;
@@ -1257,7 +1257,7 @@ given Parser {
                     if excluded then {
                         return .Error(
                             self.parser_error_at(
-                                "'!\(name)' is an exclusion and cannot be renamed; drop the '!' or drop the 'as'",
+                                "'not \(name)' is an exclusion and cannot be renamed; drop the 'not' or drop the 'as'",
                                 name_token,
                             ),
                         );
@@ -1332,7 +1332,7 @@ given Parser {
         if saw_exclude and saw_positive then {
             return .Error(
                 self.parser_error_at(
-                    "an import list is either all-positive or all-exclusions; '{ !a, ... }' and '{ a as b, ... }' do not mix",
+                    "an import list is either all-positive or all-exclusions; '{ not a, ... }' and '{ a as b, ... }' do not mix",
                     brace_token,
                 ),
             );
@@ -1340,7 +1340,7 @@ given Parser {
         if saw_exclude and not import_all then {
             return .Error(
                 self.parser_error_at(
-                    "'!' excludes from the whole module surface and needs '...'; write '{ !name, ... }'",
+                    "'not' excludes from the whole module surface and needs '...'; write '{ not name, ... }'",
                     brace_token,
                 ),
             );
@@ -1352,7 +1352,7 @@ given Parser {
                 if not item.excluded and item.alias is .None() then {
                     return .Error(
                         self.parser_error_at(
-                            "'\(item.name)' next to '...' is redundant; either drop it, rename it with 'as', or exclude it with '!'",
+                            "'\(item.name)' next to '...' is redundant; either drop it, rename it with 'as', or exclude it with 'not'",
                             brace_token,
                         ),
                     );

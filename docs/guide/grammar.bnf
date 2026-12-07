@@ -26,7 +26,7 @@
                | "{" "..." "}"                              // 全部可见成员
                | "{" import-item ("," import-item)* "}"     // 白名单
                | "{" rename-item ("," rename-item)* "," "..." "}"   // 全量 + 改名
-               | "{" "!" name ("," "!" name)* "," "..." "}" // 全量 + 排除
+               | "{" "not" name ("," "not" name)* "," "..." "}" // 全量 + 排除
 
 <import-item> ::= (<identifier> | <type-identifier>) <import-alias>?
 <rename-item> ::= (<identifier> | <type-identifier>) <import-alias>
@@ -37,15 +37,15 @@
 // referenced identifier 'Reader' starts with uppercase"（反之亦然）。
 //
 // `...` 是基集并收尾清单：与它同表的条目只能是改名或排除，不得混写；
-// `...` 旁边不带 `as` 的正面条目多余，`{ !a }` 不带 `...` 非法。
-// `!` 是排除记号——它在 Koral 没有第二个岗位（逻辑取反是 `not`，不等是 `!=`）。
+// `...` 旁边不带 `as` 的正面条目多余，`{ not a }` 不带 `...` 非法。
+// `not` 是排除记号；逻辑取反也写 `not`，二者由所在语法槽位区分。
 
 // 说明：
 // 1) using "./helpers.koral";              合并单文件模块
 // 2) using "std/io" { ... };               导入 std/io 的全部可见成员
 // 3) using "std/io" { Reader, Writer };    只带一部分
 // 4) using "std/io" { Reader as IoReader };逐项别名（允许尾逗号）
-// 5) using "std/os" { !Config, ... };      全量，除去 Config
+// 5) using "std/os" { not Config, ... };  全量，除去 Config
 // 6) using "./util.koral" { util_pub };    导入本地模块（不需要 manifest 登记）
 // 7) 模块名不绑定为命名空间：导入 Reader 后写 Reader，不写 io.Reader
 // 8) 包名是单段小写标识符（§2.1），子路径用 / 分隔，全程无 "."
@@ -595,7 +595,7 @@
 <bitwise-xor-expression> ::= <bitwise-and-expression> ("^" <bitwise-and-expression>)*
 <bitwise-and-expression> ::= <shift-expression> ("&" <shift-expression>)*
 // 位运算符与算术一样按 trait 分发：`&` `|` `^` `<<` `>>` 经
-// `BitAnd`/`BitOr`/`BitXor`/`ShiftLeft`/`ShiftRight`（`~` 经 `BitNot`，
+// `BitAnd`/`BitOr`/`BitXor`/`ShiftLeft`/`ShiftRight`（`!` 经 `BitNot`，
 // 见 <prefix-expression>），右操作数类型即 trait 的 `R`。同宽整数对
 // （含 Wrapping 家族）走内建规则：常规家族移位越界 panic，Wrapping 掩码
 // 移位量。两侧都是内建标量而被内建规则拒绝时，报错仍是
@@ -669,13 +669,13 @@
 // ============================================================================
 
 <cast-expression> ::= <prefix-expression> ("as" <type>)*
-// `as` 强转（expression cast）。目标类型只有指针及指针/整数地址互转。
+// `as` 强转（expression cast）。目标是指针/整数地址重解释或 trait object upcast。
 //   p as *T            指针重解释（`*mutable T` 可直接看作 `*T`；换元素类型也是一步）
 //   u as *Int          整数地址 -> 指针
 //   p as UInt          指针 -> 整数地址（两个方向都走 `as`）
-// trait object upcast **不**走 `as`，写调用形 `Trait(e)`（见 <type-head-expression>）。
-//   `x as Drawable` -> `Construction is written 'Type(args)', not 'expr as Type'`
-//   `x as String`   -> `'as' casts to pointer types`
+//   c as Drawable      具体值显式 upcast 到 trait object
+//   c as Transform[Int]
+//   `x as String`   -> `'as' casts to pointer types or trait objects`
 //   `x as Int`      -> `Numeric conversion is written 'Type(expr)', not 'expr as Type'`
 // 指针目标的调用拼法一律拒绝（别名目标的 `as` 合法：`u as MyPtr`）：
 //   `MyPtr(u)` / `(*Int)(u)`
@@ -697,7 +697,7 @@
                       | <for-expression>
                       | <when-expression>
                       | "-" <prefix-expression>
-                      | "~" <prefix-expression>
+                      | "!" <prefix-expression>
                       | "*" <prefix-expression>
                       | "&" "mutable"? <prefix-expression>
                       | <postfix-expression>
@@ -760,10 +760,10 @@
 //              <qualified-call-suffix>（组合节点，见下）
 //           否则 -> 错误：限定调用必须带方法调用；类型没有值，不能单独出现在括号里
 //        其余：
-//           base 是类型名 -> <type-application>（命名目标家族：构造 / 数值转换 / trait upcast）
+//           base 是类型名 -> <type-application>（命名目标家族：构造 / 数值转换）
 //           其它 base     -> <call-suffix>
 //   例：Num(Tag).m(n) 是限定调用；Int(x) 是把 x 数值转换到 Int；Point(1, 2) 是构造；
-//       Drawable(c) 是 trait upcast；f(1, 2) 是调用；f(*p) 是调用（`*p` 是解引用）。
+//       f(1, 2) 是调用；f(*p) 是调用（`*p` 是解引用）。
 //
 //   `[` 的归类：
 //     括号内是 <type-list> -> 泛型实例化（由 <generic-instance-suffix> 承担，见下）
@@ -798,25 +798,21 @@
 // 同形，语义按目标种类分流（类型检查器按 Target 的种类决定）：
 //   数值类型 + 单个位置实参 -> 数值转换（`Int(f)`、`UInt8(i)`）
 //   结构 / 枚举 + 实参列表  -> 构造（constructor）：`Point(1, 2)`
-//   trait 名 + 恰好一个位置实参 -> trait object upcast：`Drawable(c)`、
-//     `Transform[Int](c)`。须有 conformance 且 object-safe。实参个数不对 ->
-//     `A cast takes exactly one positional argument: write 'Type(expr)'`；
-//     源已是 trait object ->
-//     `Cannot cast a trait object to another trait object`
+//   trait 名不是构造目标；显式 upcast 写 `c as Drawable` /
+//     `c as Transform[Int]`。
 //   函数类型等不可转目标 -> `Type 'X' does not support cast: only numeric and pointer types can be cast`
 //     （`Bool(x)`、`String(x)`、`((Int) -> Int)(f)`）
-// 指针 / 弱目标在调用形里是旧拼法（别名目标按其真身裁决）：
-//   `*Int(u)` / `?Counter(v)` 现在是算子链 `*(Int(u))` / `?(Counter(v))`，
-//   只报算子语义的自然错误；括号类型头 / 别名调用 `(*Int)(u)`、`(?Box)(b)`、
-//   `MyPtr(u)` 报
-//     -> `Pointer and weak casts are written 'expr as Type', not 'Type(expr)'`
+// 指针目标在调用形里是旧拼法（别名目标按其真身裁决）：
+//   `*Int(u)` 现在是算子链 `*(Int(u))`，只报算子语义的自然错误；
+//   括号类型头 / 别名调用 `(*Int)(u)`、`MyPtr(u)` 报
+//     -> `Pointer casts are written 'expr as Type', not 'Type(expr)'`
 //   `UInt(p)` / `Int(p)`（数值目标 + 指针源）
 //     -> `Pointer and integer casts are written 'expr as Type', not 'Type(expr)'`
 // 指针 -> 整数同样走 `as`：`p as UInt`。数值互转仍是 `Type(expr)`；`x as Int` 反而报
 // `Numeric conversion is written 'Type(expr)', not 'expr as Type'`。
-// NEVER `expr(Type)` -- 旧的后缀写法不再存在。`as` 只有两个用途：
-// import 别名（`using "..." { X as Y }`）与表达式强转（`expr as Type`，仅指针 /
-// 弱目标）。given 的 conformance 写 `:`（`given T: Trait`），不走 `as`。
+// NEVER `expr(Type)` -- 旧的后缀写法不再存在。`as` 只有三个用途：
+// import 别名、flow 绑定，以及表达式强转（指针 / trait 目标）。
+// given 的 conformance 写 `:`（`given T: Trait`），不走 `as`。
 // 此外 `and let name in body` 里的 `as` 是 flow 绑定，不是强转。
 <type-application> ::= <type> "(" <argument-list> ")"
 
@@ -870,7 +866,7 @@
 <type-head-expression> ::= "(" <type> ")" <type-head-follower>
 <type-head-follower> ::= "(" <argument-list> ")"
                        | "." <identifier> <method-tail>
-//   (Point)(1, 2)      ≡ Point(1, 2)     命名目标家族（构造 / 数值转换 / trait upcast）
+//   (Point)(1, 2)      ≡ Point(1, 2)     命名目标家族（构造 / 数值转换）
 //   (Point).origin()   ≡ Point.origin()  静态调用
 //   (*Foo).f()         在 `*Foo` 的方法面上找 `f`（没有就 `Member 'f' not found`）
 //   ((Int) -> Int)(f)  目标是函数类型 -> `Type 'X' does not support cast: ...`
@@ -890,7 +886,7 @@
 // 五种类型名位置各写成**显式产生式**，其余位置里出现的类型名由上文的
 // 「类型形状 + 有界前看」分类决定，不靠文法。
 //
-//   <type-application>        Type(...)            命名目标家族（转换 / 构造 / trait upcast）
+//   <type-application>        Type(...)            命名目标家族（转换 / 构造）
 //   <type-head-expression>    (Type)(...) / (Type).m(...)  同上的括号类型头写法
 //   <type-method-expression>  Type.method(...)     静态调用，类型前缀（见下）
 //   <generic-instance-suffix> Type[T]              泛型实例化
@@ -1014,6 +1010,9 @@
 // - The target must be a concrete type, not a trait object.
 // - Matching does not auto-deref to the value type.
 // - The target cannot require stronger mutability than the subject.
+
+// Raw pointer subjects never auto-deref for pattern matching. `p is 5` against
+// `*Int` is a type error; dereference first (`unsafe { *p } is 5`).
 
 <concrete-type-pattern> ::= <type-identifier>
                           | <type-identifier> "[" <type-list> "]"
@@ -1260,7 +1259,7 @@
 // Arithmetic: + - * / %
 // Comparison: == != > < >= <=
 // Logical: and or not
-// Bitwise: & | ^ ~ << >>
+// Bitwise: & | ^ ! << >>
 // Assignment: = += -= *= /= %= &= |= ^= <<= >>=
 // Range: .. ..< <.. <..<          (closed -- both bounds written)
 //        ... ...< <...            (open -- one bound elided, see <open-range-op>)

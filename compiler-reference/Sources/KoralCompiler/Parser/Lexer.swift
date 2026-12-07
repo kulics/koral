@@ -1490,8 +1490,7 @@ public class Lexer {
       }
       return .equal
     case "!":
-      // Logical negation is the keyword `not`; `!` only forms the not-equal
-      // operator `!=`. A bare `!` is still an error, just not at lex time.
+      // `!` is unary bitwise NOT; followed by `=` it is the not-equal token.
       if let nextChar = getNextChar() {
         if nextChar == "=" { return .notEqual }
         unreadChar(nextChar)

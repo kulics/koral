@@ -323,11 +323,11 @@ let d: UInt8 = UInt8(255);      // Int -> UInt8
 ```
 
 指针重解释使用另一套拼写：`expr as Type`（见「指针类型」）——`p as *T`、
-`u as *Int`、`p as UInt`，`as` 的目标只允许指针与整数地址。
-`Type(expr)` 做数值转换，外加构造（`Point(1, 2)`）与 trait object upcast
-（`Drawable(c)`）；`Bool(x)`、`String(x)` 是错误（`Type does not support cast`），
+`u as *Int`、`p as UInt`；trait object upcast 也使用同一个 `as` 形式。
+`Type(expr)` 做数值转换与构造（`Point(1, 2)`）；trait object upcast 使用
+`expr as Trait`；`Bool(x)`、`String(x)` 是错误（`Type does not support cast`），
 数值目标的 `x as Int` 同样拒绝（`Numeric conversion is written 'Type(expr)', not 'expr as Type'`），
-其它 `as` 目标一律拒绝（`'as' casts to pointer types`）。
+其它 `as` 目标一律拒绝（`'as' casts to pointer types or trait objects`）。
 
 转换只有这一套拼写，**策略由目标类型决定**。整数按算术/转换策略分成三个平行家族——
 每族十个类型，同宽平行、强制隔离（`WrappingInt` 与 `Int` 不能出现在同一个操作里）：
@@ -833,7 +833,7 @@ let b = 2;
 println( a & b );    // 按位与
 println( a | b );    // 按位或
 println( a ^ b );    // 按位异或
-println( ~a );       // 按位取反
+println( !a );       // 按位取反
 println( a << b );   // 左移
 println( a >> b );   // 右移
 ```
@@ -889,7 +889,7 @@ y >>= 2;     // y = y >> 2
 运算符优先级从高到低：
 
 1. 后缀：调用 `()`、下标 `[]`、成员访问 `.`、限定路径 `Type(Trait)`、泛型方法后缀
-2. 前缀 / 控制流：一元 `-`、`~`、解引用 `*`、raw 取址 `&`、`&mutable`；`if`、`while`、`for`、`when`
+2. 前缀 / 控制流：一元 `-`、`!`、解引用 `*`、raw 取址 `&`、`&mutable`；`if`、`while`、`for`、`when`
 3. 乘除：`*`、`/`、`%`
 4. 加减：`+`、`-`
 5. 移位：`<<`、`>>`
@@ -1359,7 +1359,9 @@ while true then {
 
 当执行走上 `Never` 终止路径（例如 `panic()`、`abort()` 或 `exit()`）并立即终止程序时，不保证执行作用域内的 `defer`。
 
-`defer` 后跟一个表达式，其返回值被丢弃。
+`defer` 后跟一个表达式，其普通返回值被丢弃。`Result` 仍受正常规则约束：
+deferred 的 `Result` 不能静默丢弃；必须处理，或在块内显式丢弃：
+`defer { let _ = cleanup(); };`。
 
 ```koral
 let main(): Void = {
@@ -2368,7 +2370,6 @@ Koral 具备强大的模式匹配能力，主要通过 `when` 表达式和 `is` 
 - 剩余模式：`...`——忽略槽位（列表里吞掉中间，结构体/枚举变体里整段省略）；见下文
 - 枚举变体模式：`.Some(v)`、`.None()`
 - trait object 精确类型模式：`IoError`、`err: IoError`
-- （已移除：弱绑定模式 `?v` / `?Node(v)`——先调用 `weak.upgrade()` 再匹配返回的 `Option[T]`）
 - 逻辑模式：`pattern and pattern`、`pattern or pattern`、`not pattern`
 - `is` 链：`x is A or is B`、`x is A and is not B`——同一主体上的多个测试，用连接词 `or is` / `and is` 串起
 
@@ -2381,6 +2382,10 @@ Koral 具备强大的模式匹配能力，主要通过 `when` 表达式和 `is` 
 （`UInt8` 上的 `>= -1` 匹配一切）。
 
 解构遵循与调用完全相同的标签规则：声明为命名的字段必须带标签匹配，声明为位置的字段绝不能带标签。
+
+模式始终检查主体“写出来的类型”。特别是裸指针不会隐式匹配 pointee：
+`*Int` 上的 `p is 5` 是类型错误。需要匹配 pointee 时必须主动解引用，例如
+`unsafe { *p } is 5` 或 `when unsafe { *p } in { ... }`。
 
 #### 列表模式与剩余模式
 
@@ -3093,18 +3098,16 @@ given Circle: Drawable {
 let shape: Drawable = Circle(10);   // 赋值时隐式转换
 shape.draw();
 
-let d = Drawable(Circle(10));      // 显式 upcast：恰好一个位置实参
+let d = Circle(10) as Drawable;    // 显式 upcast
 d.draw();
-Drawable(Circle(10)).draw();       // 任何需要表达式的位置都可以
+(Circle(10) as Drawable).draw();   // 任何需要表达式的位置都可以
 ```
 
-赋值会把具体值隐式转换到 trait object 上下文。显式 upcast 是单实参调用形
-`Trait(expr)`——`Drawable(c)`，泛型 trait 写 `Transform[Int](c)`。
-trait 目标遵循构造规则，`c as Drawable` 作为强转拼写会被拒绝
-（`Construction is written 'Type(args)', not 'expr as Type'`）。
+赋值会把具体值隐式转换到 trait object 上下文。显式 upcast 使用 `as`：
+`c as Drawable`，泛型 trait 写 `c as Transform[Int]`。
+调用形 `Drawable(c)` 会被拒绝。
 从一个 trait object 转到另一个 trait object 是被拒绝的
-（`Cannot cast a trait object to another trait object`），upcast 恰好接受一个
-位置实参（`A cast takes exactly one positional argument: write 'Type(expr)'`）。
+（`Cannot cast a trait object to another trait object`）。
 
 重要规则：
 
@@ -3149,7 +3152,7 @@ Koral 支持基于 trait 的算术、位与比较运算符重载。下标是内�
 - `&` -> `BitAnd[R]`，经由 `bit_and(self, other: R): Self`
 - `|` -> `BitOr[R]`，经由 `bit_or(self, other: R): Self`
 - `^` -> `BitXor[R]`，经由 `bit_xor(self, other: R): Self`
-- `~`（一元）-> `BitNot`，经由 `bit_not(self): Self`
+- `!`（一元）-> `BitNot`，经由 `bit_not(self): Self`
 - `<<` -> `ShiftLeft[R]`，经由 `shift_left(self, other: R): Self`
 - `>>` -> `ShiftRight[R]`，经由 `shift_right(self, other: R): Self`
 - `==` / `!=` -> `Eq`，经由 `equals(self, other: Self): Bool`
@@ -3159,7 +3162,7 @@ Koral 支持基于 trait 的算术、位与比较运算符重载。下标是内�
 
 同宽整数对（含 `Wrapping` 家族）走算术与位运算符的内建路径——常规家族为 checked 算术与移位，`Wrapping` 为模算术与掩码移位量——其余一律经上述 trait 分发。
 
-位运算符（`&`、`|`、`^`、`~`、`<<`、`>>`）经 `BitAnd`/`BitOr`/`BitXor`/`BitNot`/`ShiftLeft`/`ShiftRight` 分发，规则与算术一致。
+位运算符（`&`、`|`、`^`、`!`、`<<`、`>>`）经 `BitAnd`/`BitOr`/`BitXor`/`BitNot`/`ShiftLeft`/`ShiftRight` 分发，规则与算术一致。
 
 ```koral
 type Vec2(x: Int, y: Int);
@@ -3197,7 +3200,7 @@ given Bits: BitAnd[Bits] {
 };
 
 given Bits: BitNot {
-    bit_not(self): Bits = Bits(~self.mask);
+    bit_not(self): Bits = Bits(!self.mask);
 };
 
 // 右操作数的类型是 trait 的 `R`：移位计数写成 `Int` 最自然。
@@ -3206,7 +3209,7 @@ given Bits: ShiftLeft[Int] {
 };
 
 let both = Bits(0xF0) & Bits(0x33);
-let complement = ~both;
+let complement = !both;
 let wide = Bits(1) << 8;
 ```
 
@@ -3365,7 +3368,7 @@ using "std/io" { Reader, Writer };           // 只带一部分
 using "std/io" { Reader as IoReader };       // 逐项别名
 using "std/os" { ... };                      // 全部可见成员
 using "std/os" { Config as OsConfig, ... };  // 全部，`Config` 改名
-using "std/os" { !Config, !Builder, ... };   // 全部，除去这几个
+using "std/os" { not Config, not Builder, ... }; // 全部，除去这几个
 ```
 
 | 形态 | 名字面 |
@@ -3375,10 +3378,10 @@ using "std/os" { !Config, !Builder, ... };   // 全部，除去这几个
 | `{ a as b }` | 恰好这些，其中一个改名 |
 | `{ ... }` | 全部可见成员 |
 | `{ a as b, ... }` | 全部，`a` 记作 `b` |
-| `{ !a, !b, ... }` | 全部，除去 `a` 与 `b` |
+| `{ not a, not b, ... }` | 全部，除去 `a` 与 `b` |
 
-1. `...` 是基集并收尾清单。与它同表的条目只能是改名或排除（`!`），不得混写；
-   `...` 旁边不带 `as` 的正面条目是多余的，报错；`{ !a }` 不带 `...` 也报错。
+1. `...` 是基集并收尾清单。与它同表的条目只能是改名或排除（`not`），不得混写；
+   `...` 旁边不带 `as` 的正面条目是多余的，报错；`{ not a }` 不带 `...` 也报错。
 2. 条目是 `Name` 或 `Name as Alias`，允许尾逗号。别名必须与被引标识符的大小写类一致：
    `Reader as IoReader` 合法，`Reader as reader` 报错。条目可以是 trait：`Tag as AlphaTag`
    把 `AlphaTag` 绑成 trait 名，可用于泛型约束或 trait object 类型。别名只是拼写，
@@ -3387,7 +3390,7 @@ using "std/os" { !Config, !Builder, ... };   // 全部，除去这几个
    写 `Reader`，不写 `io.Reader`。本地路径也可以导入：`using "./util.koral" { a };`
    指以 `util.koral` 为入口的模块，不需要 manifest 登记。
 4. 导入的名字是文件局部绑定，不会被再导出。
-5. 撞名报错；`as` 改名、`!` 排除。诊断会说该用哪个。
+5. 撞名报错；`as` 改名、`not` 排除。诊断会说该用哪个。
 
 ##### 撞名
 
@@ -3402,14 +3405,14 @@ using "std/os" { !Config, !Builder, ... };   // 全部，除去这几个
 | 同一声明再次到达（同模块两个文件各写 `using "std" { ... };`） | 放行 |
 | 函数内的局部 `let` | 放行——嵌套遮蔽合法 |
 
-修法看形态：裸名字可以用 `as` 改名；`{ ... }` 清单可以用 `as`（改名）或 `!`（排除）。
+修法看形态：裸名字可以用 `as` 改名；`{ ... }` 清单可以用 `as`（改名）或 `not`（排除）。
 诊断会说该用哪个。
 
 ```koral
 using "game/render" { List };              // 报错：prelude 已占着 `List`
 using "game/render" { List as RList };     // 可以
 using "game/render" { ... };               // 若 render 导出 `List` 则报错
-using "game/render" { !List, ... };        // 可以——丢掉它的那个
+using "game/render" { not List, ... };     // 可以——丢掉它的那个
 using "game/render" { Sprite };            // 可以
 ```
 
@@ -3427,7 +3430,7 @@ using "game/render" { Sprite };            // 可以
 **点名类型不带来任何 trait 方法。点名 trait 在所有实现类型上打开它的方法。**
 
 `T` 在作用域内，指下面之一：`T` 在当前文件所属模块里声明（合并进来的也算——合并消掉边界）；
-`{ T }` 或 `{ T as A }` 显式导入；从 `T` 所在模块批导入且未被 `!` 排除；在 prelude 里；
+`{ T }` 或 `{ T as A }` 显式导入；从 `T` 所在模块批导入且未被 `not` 排除；在 prelude 里；
 出现在当前声明的泛型界里。改名仍然算：`{ T as A }` 让 `T` 不可写，但 trait 本身在作用域内，
 它的方法照旧用自己的名字调。
 
@@ -3605,9 +3608,9 @@ type annotation`；期望类型不是指针时报 `Type mismatch: expected <T>, 
 `let f: ((Int) -> Int) = g` 标注函数值——写在括号外的前缀作用于整组：`*(Int)` 是
 `*Int`，而 `*(Int) -> Int` 是函数类型 `(Int) -> Int` 的指针。
 
-旧的类型构造拼写一律拒绝。`*Int(u)` 现在读作算子链 `*(Int(u))`，`?Box(b)` 读作
-`?(Box(b))`，只报算子语义的自然错误；括号 / 别名调用形 `(*Int)(u)`、`(?Box)(b)`、
-`MyPtr(u)` 报 `Pointer and weak casts are written 'expr as Type', not 'Type(expr)'`，
+旧的指针类型构造拼写一律拒绝。`*Int(u)` 现在读作算子链 `*(Int(u))`，只报
+算子语义的自然错误；括号 / 别名调用形 `(*Int)(u)`、`MyPtr(u)` 报
+`Pointer casts are written 'expr as Type', not 'Type(expr)'`，
 `UInt(p)` 报 `Pointer and integer casts are written 'expr as Type', not 'Type(expr)'`。
 
 ### 取址与解引用

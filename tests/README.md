@@ -182,7 +182,7 @@ Use this bucket when changing statement termination or line-join tokens.
 
 ### Raw pointer and weak reference surface (`*T`, `Weak[T]`)
 
-Use this bucket when changing raw-pointer or weak-reference syntax/semantics. Managed references (`*T`, `*mutable T`, `?*T`) and `box()` are removed; only raw `*T` / `*mutable T` and the intrinsic `Weak[T]` remain.
+Use this bucket when changing raw-pointer or weak-reference syntax/semantics. Legacy managed-reference spellings and `box()` are removed; only raw `*T` / `*mutable T` and the intrinsic `Weak[T]` remain.
 
 - `raw_sigils_basic_test`
 - `raw_address_readonly_pointer_deref_error`

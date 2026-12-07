@@ -1829,10 +1829,10 @@ extension Parser {
   ///     { a as b }           exactly these, one renamed
   ///     { ... }              every visible member
   ///     { a as b, ... }      every member, `a` spelled `b`
-  ///     { !a, !b, ... }      every member but `a` and `b`
+  ///     { not a, not b, ... } every member but `a` and `b`
   ///
   /// `...` is the base set. Items alongside it are renames (positive) or
-  /// exclusions (`!`), never both; a positive item without `as` next to `...`
+  /// exclusions (`not`), never both; a positive item without `as` next to `...`
   /// is redundant and rejected.
   private func parseUsingImportList(isFileMerge: Bool, specifier: String) throws -> UsingImportList {
     let braceSpan = currentSpan
@@ -1871,12 +1871,12 @@ extension Parser {
           braceSpan: braceSpan, isFileMerge: isFileMerge)
       }
 
-      // Point at the item's first token -- `!` or the name -- so an `!`+`as`
+      // Point at the item's first token -- `not` or the name -- so a `not`+`as`
       // pair blames the exclusion marker rather than the name it marks.
       let nameSpan = currentSpan
       var excluded = false
-      if currentToken === .bang {
-        try match(.bang)
+      if currentToken === .notKeyword {
+        try match(.notKeyword)
         excluded = true
         sawExclude = true
       } else {
@@ -1892,7 +1892,7 @@ extension Parser {
         if excluded {
           throw ParserError.rejectedConstruct(
             span: nameSpan,
-            message: "'!\(symbolName)' is an exclusion and cannot be renamed; drop the '!' or drop the 'as'"
+            message: "'not \(symbolName)' is an exclusion and cannot be renamed; drop the 'not' or drop the 'as'"
           )
         }
         try match(.asKeyword)
@@ -1951,13 +1951,13 @@ extension Parser {
     if sawExclude && sawPositive {
       throw ParserError.rejectedConstruct(
         span: braceSpan,
-        message: "an import list is either all-positive or all-exclusions; '{ !a, ... }' and '{ a as b, ... }' do not mix"
+        message: "an import list is either all-positive or all-exclusions; '{ not a, ... }' and '{ a as b, ... }' do not mix"
       )
     }
     if sawExclude && !importAll {
       throw ParserError.rejectedConstruct(
         span: braceSpan,
-        message: "'!' excludes from the whole module surface and needs '...'; write '{ !name, ... }'"
+        message: "'not' excludes from the whole module surface and needs '...'; write '{ not name, ... }'"
       )
     }
     if importAll && sawPositive {
@@ -1966,7 +1966,7 @@ extension Parser {
       for item in items where !item.excluded && item.alias == nil {
         throw ParserError.rejectedConstruct(
           span: braceSpan,
-          message: "'\(item.name)' next to '...' is redundant; either drop it, rename it with 'as', or exclude it with '!'"
+          message: "'\(item.name)' next to '...' is redundant; either drop it, rename it with 'as', or exclude it with 'not'"
         )
       }
     }

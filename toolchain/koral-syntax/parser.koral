@@ -1755,7 +1755,7 @@ given CstParser {
     //   << >>
     //   + -
     //   * / %
-    //   prefix (-, ~, *, &)
+    //   prefix (-, !, *, &)
     //   postfix (., call, subscript, cast)
     //   primary
     // ========================================================================
@@ -2170,7 +2170,7 @@ given CstParser {
     };
 
     private can_start_range_bound(self): Bool = when self.peek() in {
-        .KwIf() or .KwWhile() or .KwWhen() or .KwFor() or .Minus() or .Tilde() or .Amp() or .Star()
+        .KwIf() or .KwWhile() or .KwWhen() or .KwFor() or .Minus() or .Bang() or .Amp() or .Star()
         or .Ident(_) or .KwSelf() or .KwSelfType() or .IntLit(_) or .FloatLit(_) or .StrLit(_) or .InterpStr(_) or .BoolTrue() or .BoolFalse() or .NullLit()
         or .LBrace() or .LParen() or .LBracket() or .Dot() then true,
         _ then false,
@@ -2348,7 +2348,7 @@ given CstParser {
         };
 
         // Bitwise not
-        if self.check(.Tilde()) then {
+        if self.check(.Bang()) then {
             let op = self.eat();
             let operand = self.parse_prefix() or return;
             return .Ok(.BitwiseNot(op, operand));
@@ -4536,7 +4536,7 @@ given CstParser {
     ///     { a as b }           exactly these, one renamed
     ///     { ... }              every visible member
     ///     { a as b, ... }      every member, `a` spelled `b`
-    ///     { !a, !b, ... }      every member but `a` and `b`
+    ///     { not a, not b, ... } every member but `a` and `b`
     ///
     /// `...` is the base set and closes the list. Items alongside it are
     /// renames (positive) or exclusions (`!`), never both; a positive item
@@ -4600,7 +4600,7 @@ given CstParser {
                 );
             };
             let mutable excluded = false;
-            if tokens[i] is .Bang() then {
+            if tokens[i] is .KwNot() then {
                 excluded = true;
                 saw_exclude = true;
                 i = CstParser.skip_newline_tokens(tokens, i + 1);
@@ -4623,7 +4623,7 @@ given CstParser {
             if i < tokens.count() and tokens[i] is .KwAs() then {
                 if excluded then {
                     return .Error(
-                        "Parse error: '!\(item_name)' is an exclusion and cannot be renamed; drop the '!' or drop the 'as'",
+                        "Parse error: 'not \(item_name)' is an exclusion and cannot be renamed; drop the 'not' or drop the 'as'",
                     );
                 };
                 has_alias = true;
@@ -4711,19 +4711,19 @@ given CstParser {
     ): Result[Void] = {
         if saw_exclude and saw_positive then {
             return .Error(
-                "Parse error: an import list is either all-positive or all-exclusions; '{ !a, ... }' and '{ a as b, ... }' do not mix",
+                "Parse error: an import list is either all-positive or all-exclusions; '{ not a, ... }' and '{ a as b, ... }' do not mix",
             );
         };
         if saw_exclude and not import_all then {
             return .Error(
-                "Parse error: '!' excludes from the whole module surface and needs '...'; write '{ !name, ... }'",
+                "Parse error: 'not' excludes from the whole module surface and needs '...'; write '{ not name, ... }'",
             );
         };
         if import_all and first_bare_positive != "" then {
             // Next to `...` a bare name restates what the base set already
             // brings: rename it with `as` or exclude it with `!`.
             return .Error(
-                "Parse error: '\(first_bare_positive)' next to '...' is redundant; either drop it, rename it with 'as', or exclude it with '!'",
+                "Parse error: '\(first_bare_positive)' next to '...' is redundant; either drop it, rename it with 'as', or exclude it with 'not'",
             );
         };
         return self.validate_using_trailing_tokens(

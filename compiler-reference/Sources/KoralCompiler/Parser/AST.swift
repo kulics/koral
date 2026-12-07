@@ -44,9 +44,9 @@ public enum TypeSendability: Equatable {
 // MARK: - Module System Types
 
 /// One item of a `using` import list (§3.3): `Name`, `Name as Alias`, or
-/// `!Name` on an exclusion.
+/// `not Name` on an exclusion.
 ///
-/// `excluded` is only meaningful alongside `importAll`: `{ !a, ... }` takes
+/// `excluded` is only meaningful alongside `importAll`: `{ not a, ... }` takes
 /// everything but `a`. A positive item with `importAll` is a rename that stays
 /// in force while the rest of the module's surface comes along (`{ a as b, ... }`).
 public struct UsingModuleItem {
@@ -65,7 +65,7 @@ public struct UsingModuleItem {
 ///
 /// `importAll` marks the `...` base set: with it, the items are renames that
 /// survive the sweep (`{ a as b, ... }`) or exclusions removed from it
-/// (`{ !a, ... }`). Without it the items are the whole answer (`{ a, b }`).
+/// (`{ not a, ... }`). Without it the items are the whole answer (`{ a, b }`).
 public struct UsingImportList {
   public let items: [UsingModuleItem]
   public let importAll: Bool
@@ -664,10 +664,9 @@ public indirect enum ExpressionNode {
   /// pointer type (`*T` / `*mutable T`, any pointee) and has no type of its
   /// own -- an unconstrained `null` is an inference error.
   case nullLiteral(span: SourceSpan)
-  /// `expr as Type` -- the reinterpretation cast. The resolved target decides
-  /// the meaning: pointer reinterpretation, weak construction, or trait-object
-  /// upcast. A `Type(args)` call is left as `.call`; the type checker turns it
-  /// into a numeric cast or a construction.
+  /// `expr as Type` -- pointer reinterpretation or trait-object upcast. A
+  /// `Type(args)` call is left as `.call`; the type checker turns it into a
+  /// numeric cast or a construction.
   case castExpression(type: TypeNode, expression: ExpressionNode, span: SourceSpan)
   case arithmeticExpression(
     left: ExpressionNode, operator: ArithmeticOperator, right: ExpressionNode, span: SourceSpan)

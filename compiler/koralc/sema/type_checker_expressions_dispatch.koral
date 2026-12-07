@@ -707,18 +707,6 @@ given TypeChecker {
                         needs_raw_subject = true;
                     };
                 };
-                // A desugared `if ... is` / `while ... is` carries the `is`
-                // form's subject reading: the pattern sees through a pointer
-                // subject. Invented arms are how the desugaring is marked --
-                // a user-written `when` has none and keeps the seed's reading
-                // (`when p in { 5 }` on a `*Int` is a type mismatch on both
-                // sides).
-                let mutable desugared_is_when = false;
-                for arm in arms then {
-                    if arm.synthetic or arm.pattern_invented then {
-                        desugared_is_when = true;
-                    };
-                };
                 let pattern_subject_type = if needs_raw_subject then {
                     typed_subj.expr_type
                 } else when typed_subj.expr_type in {
@@ -728,11 +716,7 @@ given TypeChecker {
                     .GenericParameter(name) then scope.lookup_type(name) or else typed_subj.expr_type,
                     _ then typed_subj.expr_type,
                 };
-                let pattern_check_subject_type = if desugared_is_when and not needs_raw_subject then {
-                    self.peel_pointer_pattern_subject(pattern_subject_type)
-                } else {
-                    pattern_subject_type
-                };
+                let pattern_check_subject_type = pattern_subject_type;
                 let mutable exhaustiveness_subject_type = self.concretize_default_literal_type(
                     pattern_subject_type,
                 );
@@ -769,11 +753,7 @@ given TypeChecker {
                     // `when`, and the coverage check is skipped with it.
                     let lowered_pattern_ref = self.lower_typed_pattern(
                         arm_pattern_ref,
-                        if desugared_is_when and not needs_raw_subject then {
-                            self.peel_pointer_pattern_subject(typed_subj.expr_type)
-                        } else {
-                            typed_subj.expr_type
-                        },
+                        typed_subj.expr_type,
                         arm_scope,
                     );
                     when self.take_pattern_case_miss() in {
@@ -3730,7 +3710,7 @@ given TypeChecker {
                         ),
                     },
                     .BitwiseNot() then {
-                        // `~` is the `Neg` shape one arm over: a builtin
+                        // `!` is the `Neg` shape one arm over: a builtin
                         // integer scalar -- either family -- is the built-in
                         // bitwise NOT, a user type dispatches through `BitNot`,
                         // and any other builtin keeps the integer complaint.
@@ -3830,13 +3810,7 @@ given TypeChecker {
                 } else {
                     raw_typed_subj
                 };
-                // Auto-deref the subject for pattern matching (consistent
-                // with `when`): `p is 5` on a `*Int` sees the pointee. A null
-                // pattern tests the POINTER itself and keeps the raw subject.
-                let pattern_subject_t = if self.pattern_requires_raw_subject(
-                    ast_pattern_ref,
-                ) then typed_subj.expr_type
-                else self.peel_pointer_pattern_subject(typed_subj.expr_type);
+                let pattern_subject_t = typed_subj.expr_type;
                 if self.pattern_contains_bindings(ast_pattern_ref) then {
                     self.push_diagnostic(
                         "Variable bindings in 'is' expression are only allowed in if/while conditions and where guards",
@@ -3879,8 +3853,7 @@ given TypeChecker {
                     // second.
                     let _ = self.bind_pattern_vars(
                         ast_pattern_ref,
-                        if self.pattern_requires_raw_subject(ast_pattern_ref) then raw_typed_subj.expr_type
-                        else self.peel_pointer_pattern_subject(raw_typed_subj.expr_type),
+                        raw_typed_subj.expr_type,
                         scope,
                     );
                 };
@@ -3907,13 +3880,9 @@ given TypeChecker {
                     raw_typed_subj
                 };
                 let _ = span;
-                // Same subject auto-deref as the positive form: the pattern
-                // sees the pointee of a pointer subject, and `null` keeps the
-                // pointer itself.
                 let typed_pattern = self.lower_typed_pattern(
                     ast_pattern_ref,
-                    if self.pattern_requires_raw_subject(ast_pattern_ref) then typed_subj.expr_type
-                    else self.peel_pointer_pattern_subject(typed_subj.expr_type),
+                    typed_subj.expr_type,
                     scope,
                 );
                 make_typed_expr(

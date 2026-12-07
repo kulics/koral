@@ -160,12 +160,15 @@ extension TypeChecker {
       try handleError("Expression statement has no effect", at: span)
       return
     }
-    // A silently dropped `Result` is a lost error -- the whole point of the
-    // type is that someone handles the failure. A statement must use the
-    // result or discard it on purpose (`let _ = expr;`). Other values may be
-    // dropped silently: value-returning helpers used for effect (`advance()`
-    // handing back the consumed rune) are ordinary Koral, and forcing every
-    // such call to say `let _ =` would say nothing.
+    try requireExplicitStatementDiscard(typedExpr, at: span)
+  }
+
+  func requireExplicitStatementDiscard(
+    _ typedExpr: TypedExpressionNode,
+    at span: SourceSpan
+  ) throws {
+    // A silently dropped `Result` is a lost error. Normal statements and
+    // deferred expressions share this rule.
     if requiresExplicitStatementDiscard(typedExpr.type) {
       try handleError(
         "Expression statement value of type '\(typedExpr.type.description)' must be used or explicitly discarded; write 'let _ = ...' to drop it",
@@ -264,7 +267,7 @@ extension TypeChecker {
       // A null pattern tests the POINTER itself -- mirror the when-expression
       // path and keep the raw subject whenever a case needs it.
       if !cases.contains(where: { untypedPatternRequiresRawSubject($0.pattern) }),
-         let inner = dereferenceTargetType(of: subjectType) {
+         let inner = patternReferenceTargetType(of: subjectType) {
         subjectType = inner
       }
 
@@ -1056,6 +1059,7 @@ extension TypeChecker {
       insideDefer = true
       defer { insideDefer = previousInsideDefer }
       let typedExpr = try inferTypedExpression(expression, usage: .statement)
+      try requireExplicitStatementDiscard(typedExpr, at: span)
       return .deferStatement(expression: typedExpr)
 
     }

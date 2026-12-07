@@ -388,7 +388,7 @@ extension Parser {
     guard currentToken === .dot else {
       throw ParserError.rejectedConstruct(
         span: SourceSpan(start: base.span.start, end: currentSpan.end),
-        message: "A qualified call must include its method call: write 'base(Trait).method(...)'. Casts are written 'Type(expr)', not 'expr(Type)'"
+        message: "A qualified call must include its method call: write 'base(Trait).method(...)'. Casts are written 'expr as Type', not 'expr(Type)'"
       )
     }
     try match(.dot)
@@ -1174,9 +1174,9 @@ extension Parser {
         return .unaryMinusExpression(expr, span: SourceSpan(start: startSpan.start, end: expr.span.end))
       }
     }
-    if currentToken === .tilde {
+    if currentToken === .bang {
       let startSpan = currentSpan
-      try match(.tilde)
+      try match(.bang)
       let expr = try parsePrefixExpression()
       return .bitwiseNotExpression(expr, span: SourceSpan(start: startSpan.start, end: expr.span.end))
     }

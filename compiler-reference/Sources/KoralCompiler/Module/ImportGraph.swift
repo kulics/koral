@@ -10,7 +10,7 @@ public struct ImportGraph {
     /// name and something already in scope is reported there -- that is the
     /// line the reader has to edit (§3.3).
     ///
-    /// `filter` narrows a batch (`{ ... }`) edge: `!name` entries drop a member
+    /// `filter` narrows a batch (`{ ... }`) edge: `not name` entries drop a member
     /// and `name as alias` entries re-spell it. Empty means the batch comes
     /// whole. It is always empty on non-batch edges (§3.3).
     public private(set) var edges: [(source: [String], target: [String], kind: ImportKind, sourceFile: String?, span: SourceSpan, filter: [UsingModuleItem])]
@@ -129,7 +129,7 @@ public struct ImportGraph {
                 // 模块导入边只匹配目标模块本身，
                 // 不应通过前缀匹配自动扩散到同名前缀的其它模块。
                 if symbolModulePath == edge.target {
-                    // `{ !a, ... }` drops a member and `{ a as b, ... }`
+                    // `{ not a, ... }` drops a member and `{ a as b, ... }`
                     // re-spells it; either way it does not arrive under its own
                     // name (§3.3).
                     if let name = symbolName, !batchFilterAllows(edge.filter, spelling: name) {
@@ -192,7 +192,7 @@ public struct ImportGraph {
             }
         }
 
-        // Batch import: `{ ... }` and `{ !a, ... }` arrive whole minus the
+        // Batch import: `{ ... }` and `{ not a, ... }` arrive whole minus the
         // filter; `{ a as b, ... }` is covered by its own symbol edge above.
         for edge in edges {
             guard edge.source == currentModulePath,
@@ -213,7 +213,7 @@ public struct ImportGraph {
 
 /// Whether `spelling` lands under its own name from a filtered batch (§3.3).
 ///
-/// A name the filter mentions does not: `!a` drops it and `a as b` re-spells
+/// A name the filter mentions does not: `not a` drops it and `a as b` re-spells
 /// it, and the re-spelling is carried by its own symbol edge so it resolves
 /// through the ordinary import layer. Everything the filter is silent about
 /// comes whole.

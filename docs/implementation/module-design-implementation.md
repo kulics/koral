@@ -9,7 +9,7 @@
 | 块 | 状态 |
 |---|---|
 | 操作由括号定（裸=合并 / 括号=导入） | 已落地 |
-| 清单六形态（`{ }` / `{ a, b }` / `{ a as b }` / `{ ... }` / `{ a as b, ... }` / `{ !a, !b, ... }`） | 已落地 |
+| 清单六形态（`{ }` / `{ a, b }` / `{ a as b }` / `{ ... }` / `{ a as b, ... }` / `{ not a, not b, ... }`） | 已落地 |
 | 「文件合并」→「模块合并」（概念统一，行为等价） | 已落地 |
 | 未登记本地模块走相对路径（导入 + 合并） | 已落地 |
 | 模块归属不变量（一文件属一模块） | 已落地 |
@@ -27,7 +27,7 @@
 - `items = Some(list)` → 括号形式；`import_all` 是 `...` 基集的记号
 - `{ }` = `Some([])` + `import_all = false`（惰性，什么都不带）
 - `{ a as b, ... }` = `Some([a as b])` + `import_all = true`
-- `{ !a, ... }` = `Some([!a])` + `import_all = true`
+- `{ not a, ... }` = `Some([not a])` + `import_all = true`
 
 `UsingImportList(items, import_all)` 是解析器给调用方的成对答案，不是一个节点。
 
@@ -71,11 +71,11 @@
 
 - **`hide` / `except` 关键字**——为低频形态占一个关键字不值。排除用 `!`，
   它在 Koral 没有第二个岗位。
-- **`{ a, !b, ... }` 混写**——正负不得同表。`!` 只在带 `...` 的清单里出现。
+- **`{ a, not b, ... }` 混写**——正负不得同表。`not` 只在带 `...` 的清单里出现。
 - **目录推断模块树**——模块边界永远由入口文件指明（`name-resolution.md` 硬规则）。
 - **`use Trait as _`（不绑名、只带方法）**——Rust 有这个形态，Koral **不新增**。
   `as _` 已被否（`_` 是模式通配符，公理 6 的单一拼写）。要方法不想要名字就别名到一个
-  不用的拼写，或用 `{ !X, ... }`。六形态不扩。
+  不用的拼写，或用 `{ not X, ... }`。六形态不扩。
 - **同类型同名方法不学 Rust 的 inherent 优先**——`MethodTable` 同槽即歧义，保持。
   Rust 那个 `&self` 探测排在 `&mut self` 前面、结果调到 trait 那个的怪例，Koral 不要。
 
@@ -84,10 +84,10 @@
 | 看护 | 盯什么 |
 |---|---|
 | `using_import_all_form_test` | `{ ... }` |
-| `using_exclude_form_test` / `using_exclude_drops_name_error` | `{ !a, ... }` 及它确实丢名字 |
+| `using_exclude_form_test` / `using_exclude_drops_name_error` | `{ not a, ... }` 及它确实丢名字 |
 | `using_rename_form_test` / `using_rename_hides_original_error` | `{ a as b, ... }` 及原名不落下 |
 | `using_empty_import_list_placeholder_test` | `{ }` 合法且惰性 |
-| `using_exclude_needs_ellipsis_error` / `using_exclude_renamed_error` / `using_mixed_polarity_error` / `using_rename_without_alias_error` | `!` 的四条约束 |
+| `using_exclude_needs_ellipsis_error` / `using_exclude_renamed_error` / `using_mixed_polarity_error` / `using_rename_without_alias_error` | `not` 的四条约束 |
 | `using_local_module_import_test` / `using_local_module_merge_form_test` | 本地路径的导入/合并 |
 | `using_bare_form_merges_module_test` | 已登记模块的裸形式合并 |
 | `using_ownership_invariant_error` | 一文件属一模块 |

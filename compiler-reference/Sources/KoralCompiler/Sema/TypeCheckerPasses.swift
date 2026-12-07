@@ -492,7 +492,7 @@ extension TypeChecker {
       for decl in traitDeclsByDefId.values {
         guard decl.modulePath == edge.target else { continue }
         guard let access = defIdMap.getAccess(decl.defId), access == .public || access == .protected else { continue }
-        // `{ !a, ... }` drops a name and `{ a as b, ... }` re-spells it (§3.3).
+        // `{ not a, ... }` drops a name and `{ a as b, ... }` re-spells it (§3.3).
         guard let localName = batchFilterLocalName(edge.filter, name: decl.name) else { continue }
         registerImportedTraitName(localName: localName, defId: decl.defId, modulePath: edge.source)
       }
@@ -513,7 +513,7 @@ extension TypeChecker {
       let sourcePackageID = packageID(forSourceFile: sourceFile)
 
       for name in moduleInfo.publicTypes.keys.sorted() {
-        // `{ !a, ... }` drops a name and `{ a as b, ... }` re-spells it (§3.3).
+        // `{ not a, ... }` drops a name and `{ a as b, ... }` re-spells it (§3.3).
         guard let localName = batchFilterLocalName(edge.filter, name: name) else { continue }
         guard let type = moduleInfo.publicTypes[name] else { continue }
         guard canImportType(type, intoPackageID: sourcePackageID) else { continue }
@@ -531,7 +531,7 @@ extension TypeChecker {
         }
       }
       for name in moduleInfo.publicSymbols.keys.sorted() {
-        // `{ !a, ... }` drops a name and `{ a as b, ... }` re-spells it (§3.3).
+        // `{ not a, ... }` drops a name and `{ a as b, ... }` re-spells it (§3.3).
         guard let localName = batchFilterLocalName(edge.filter, name: name) else { continue }
         guard let symbol = moduleInfo.publicSymbols[name] else { continue }
         guard canImportSymbol(symbol, intoPackageID: sourcePackageID) else { continue }

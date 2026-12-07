@@ -819,9 +819,8 @@ given MIRFunctionBuilder {
         pattern: TypedPattern,
         negated: Bool,
     ): MIROperand = {
-        // The subject the PATTERN was checked against: one pointer indirection
-        // for every pattern except the raw-subject family (`null` and
-        // trait-object tests), exactly the auto-deref the type checker did.
+        // The pattern subject after transparent managed-reference peeling.
+        // Raw pointers stay as pointer values.
         let matched_subject = self.pattern_match_subject_place(
             subject_place,
             subject_type,
@@ -829,16 +828,6 @@ given MIRFunctionBuilder {
         );
         let matched_place = matched_subject.first;
         let matched_type = matched_subject.second;
-        let peeled_pointer_subject = when subject_type in {
-            .PointerType(_) or .MutablePointerType(_) then not typed_pattern_requires_raw_subject(pattern),
-            _ then false,
-        };
-        if peeled_pointer_subject then {
-            // The cached subject/tag describe the RAW subject; a peeled
-            // pointer test must read through the deref instead.
-            self.pattern_subject_operand = Option[MIROperand].None();
-            self.pattern_subject_tag = Option[MIROperand].None();
-        };
         when pattern in {
             .NotPattern(inner) then {
                 return self.lower_pattern_condition(

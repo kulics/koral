@@ -323,12 +323,12 @@ let d: UInt8 = UInt8(255);      // Int -> UInt8
 ```
 
 Pointer reinterpretation uses `expr as Type` (see [Raw Pointer Types](#raw-pointer-types)):
-`p as *T`, `u as *Int`, `p as UInt` — an `as` target is pointer or integer.
-`Type(expr)` is numeric conversion, construction (`Point(1, 2)`), and
-trait-object upcasting (`Drawable(c)`); `Bool(x)` and `String(x)` are errors
+`p as *T`, `u as *Int`, `p as UInt`. Trait-object upcasts use the same `as` form.
+`Type(expr)` is numeric conversion and construction (`Point(1, 2)`); trait-object
+upcasting uses `expr as Trait`; `Bool(x)` and `String(x)` are errors
 (`Type does not support cast`), a numeric `as` is an error (`Numeric
 conversion is written 'Type(expr)', not 'expr as Type'`), and any other `as`
-target is refused (`'as' casts to pointer types`).
+target is refused (`'as' casts to pointer types or trait objects`).
 
 There is only one conversion spelling, and the **target type decides the
 policy**. The integers form three parallel families — ten types each, same
@@ -872,7 +872,7 @@ let b = 2;
 println( a & b );    // Bitwise AND
 println( a | b );    // Bitwise OR
 println( a ^ b );    // Bitwise XOR
-println( ~a );       // Bitwise NOT
+println( !a );       // Bitwise NOT
 println( a << b );   // Left shift
 println( a >> b );   // Right shift
 ```
@@ -933,7 +933,7 @@ to `AtomicCell.update_and_get` or a `Mutex`.
 Operator precedence from high to low:
 
 1. Postfix: calls `()`, subscripts `[]`, member access `.`, qualified paths `Type(Trait)`, generic method suffixes
-2. Prefix / Control flow: unary `-`, `~`, dereference `*`, raw address-of `&`, `&mutable`; `if`, `while`, `for`, `when`
+2. Prefix / Control flow: unary `-`, `!`, dereference `*`, raw address-of `&`, `&mutable`; `if`, `while`, `for`, `when`
 3. Multiplication/Division: `*`, `/`, `%`
 4. Addition/Subtraction: `+`, `-`
 5. Shift: `<<`, `>>`
@@ -1408,7 +1408,10 @@ The `defer` statement declares a cleanup expression to be executed when the curr
 
 When execution takes a `Never` termination path (for example `panic()`, `abort()`, or `exit()`) and the program terminates immediately, execution of in-scope `defer` is not guaranteed.
 
-`defer` is followed by an expression whose return value is discarded.
+`defer` is followed by an expression whose ordinary return value is discarded.
+The normal `Result` rule still applies: a deferred `Result` cannot be silently
+discarded. Handle it, or make the discard explicit inside a block:
+`defer { let _ = cleanup(); };`.
 
 ```koral
 let main(): Void = {
@@ -2451,7 +2454,6 @@ Supported patterns include:
 - Rest pattern: `...` — ignores slots (the unwritten middle in a list, the whole element list in a struct or enum case); see below
 - Enum case patterns: `.Some(v)`, `.None()`
 - Trait-object exact type patterns: `IoError`, `err: IoError`
-- (removed: weak binding patterns `?v` / `?Node(v)` — call `weak.upgrade()` and match the returned `Option[T]`)
 - Logical patterns: `pattern and pattern`, `pattern or pattern`, `not pattern`
 - `is` chains: `x is A or is B`, `x is A and is not B` — several tests on one subject, joined by the connectors `or is` / `and is`
 
@@ -2468,6 +2470,11 @@ everything).
 
 Destructuring follows exactly the call rules: a field declared named must be
 matched by label, and a field declared positional must not be.
+
+Patterns test the subject type as written. In particular, raw pointers do not
+implicitly match their pointee: `p is 5` on `*Int` is a type error. Dereference
+explicitly when that is the intended match, for example
+`unsafe { *p } is 5` or `when unsafe { *p } in { ... }`.
 
 #### List Patterns and the Rest Pattern
 
@@ -3201,19 +3208,16 @@ given Circle: Drawable {
 let shape: Drawable = Circle(10);   // implicit coercion on assignment
 shape.draw();
 
-let d = Drawable(Circle(10));      // explicit upcast, one positional argument
+let d = Circle(10) as Drawable;    // explicit upcast
 d.draw();
-Drawable(Circle(10)).draw();       // anywhere an expression is needed
+(Circle(10) as Drawable).draw();   // anywhere an expression is needed
 ```
 
-The assignment coerces the concrete value into the trait-object context. The
-explicit upcast is the one-argument call form `Trait(expr)` — `Drawable(c)`,
-or `Transform[Int](c)` for a generic trait. A trait target follows the
-nominal rule, so `c as Drawable` is refused as a cast spelling (`Construction
-is written 'Type(args)', not 'expr as Type'`). Casting from one trait object
-to another is refused (`Cannot cast a trait object to another trait object`),
-and the upcast takes exactly one positional argument (`A cast takes exactly
-one positional argument: write 'Type(expr)'`).
+The assignment coerces the concrete value into the trait-object context.
+Explicit upcast uses `as`: `c as Drawable`, or
+`c as Transform[Int]` for a generic trait. The constructor spelling
+`Drawable(c)` is refused. Casting from one trait object to another is also
+refused (`Cannot cast a trait object to another trait object`).
 
 Important rules:
 
@@ -3258,7 +3262,7 @@ The built-in operator mappings are:
 - `&` -> `BitAnd[R]` via `bit_and(self, other: R): Self`
 - `|` -> `BitOr[R]` via `bit_or(self, other: R): Self`
 - `^` -> `BitXor[R]` via `bit_xor(self, other: R): Self`
-- `~` (unary) -> `BitNot` via `bit_not(self): Self`
+- `!` (unary) -> `BitNot` via `bit_not(self): Self`
 - `<<` -> `ShiftLeft[R]` via `shift_left(self, other: R): Self`
 - `>>` -> `ShiftRight[R]` via `shift_right(self, other: R): Self`
 - `==` / `!=` -> `Eq` via `equals(self, other: Self): Bool`
@@ -3268,7 +3272,7 @@ Same-direction chained ordering comparisons such as `a < b < c` are syntax sugar
 
 A pair of same-width integer operands (the `Wrapping` family included) takes the built-in path for the arithmetic and bitwise operators -- checked arithmetic and shifts for the regular family, modular arithmetic and masked shift amounts for `Wrapping` -- and everything else dispatches through the traits above.
 
-The bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`) dispatch through `BitAnd` / `BitOr` / `BitXor` / `BitNot` / `ShiftLeft` / `ShiftRight`, under the same rules as arithmetic.
+The bitwise operators (`&`, `|`, `^`, `!`, `<<`, `>>`) dispatch through `BitAnd` / `BitOr` / `BitXor` / `BitNot` / `ShiftLeft` / `ShiftRight`, under the same rules as arithmetic.
 
 ```koral
 type Vec2(x: Int, y: Int);
@@ -3306,7 +3310,7 @@ given Bits: BitAnd[Bits] {
 };
 
 given Bits: BitNot {
-    bit_not(self): Bits = Bits(~self.mask);
+    bit_not(self): Bits = Bits(!self.mask);
 };
 
 // The rhs type is the trait's `R`: a shift count reads naturally as `Int`.
@@ -3315,7 +3319,7 @@ given Bits: ShiftLeft[Int] {
 };
 
 let both = Bits(0xF0) & Bits(0x33);
-let complement = ~both;
+let complement = !both;
 let wide = Bits(1) << 8;
 ```
 
@@ -3493,7 +3497,7 @@ using "std/io" { Reader, Writer };           // only some
 using "std/io" { Reader as IoReader };       // per-name alias
 using "std/os" { ... };                      // every visible member
 using "std/os" { Config as OsConfig, ... };  // every member, `Config` renamed
-using "std/os" { !Config, !Builder, ... };   // every member but these
+using "std/os" { not Config, not Builder, ... }; // every member but these
 ```
 
 | Form | Names |
@@ -3503,11 +3507,11 @@ using "std/os" { !Config, !Builder, ... };   // every member but these
 | `{ a as b }` | exactly these, one renamed |
 | `{ ... }` | every visible member |
 | `{ a as b, ... }` | every member, `a` spelled `b` |
-| `{ !a, !b, ... }` | every member but `a` and `b` |
+| `{ not a, not b, ... }` | every member but `a` and `b` |
 
 1. `...` is the base set and closes the list. Items alongside it are renames or
-   exclusions (`!`), never both; a positive item without `as` next to `...` is
-   redundant and rejected. `{ !a }` without `...` is rejected.
+   exclusions (`not`), never both; a positive item without `as` next to `...` is
+   redundant and rejected. `{ not a }` without `...` is rejected.
 2. An item is `Name` or `Name as Alias`, trailing comma allowed. The alias must
    keep the referenced name's case class: `Reader as IoReader` is valid,
    `Reader as reader` is an error. The item may be a trait: `Tag as AlphaTag`
@@ -3519,7 +3523,7 @@ using "std/os" { !Config, !Builder, ... };   // every member but these
    `io.Reader`. A local path may also import: `using "./util.koral" { a };`
    names the module rooted at `util.koral` and needs no manifest entry.
 4. Imported names are file-local bindings and are not re-exported.
-5. A name collision is an error; `as` renames and `!` excludes. The diagnostic
+5. A name collision is an error; `as` renames and `not` excludes. The diagnostic
    says which.
 
 ##### Name Collisions
@@ -3537,13 +3541,13 @@ declaration arriving twice is never a clash.
 | a local `let` inside a function | fine — nested shadowing is legal |
 
 The fix depends on the form: a bare name can take `as`, and a `{ ... }` list can
-take either `as` (rename) or `!` (drop). The diagnostic says which.
+take either `as` (rename) or `not` (drop). The diagnostic says which.
 
 ```koral
 using "game/render" { List };              // error: the prelude owns `List`
 using "game/render" { List as RList };     // fine
 using "game/render" { ... };               // error if `render` exports a `List`
-using "game/render" { !List, ... };        // fine -- drop theirs
+using "game/render" { not List, ... };     // fine -- drop theirs
 using "game/render" { Sprite };            // fine
 ```
 
@@ -3564,7 +3568,7 @@ Naming a type brings **no** trait methods. Naming a trait opens its methods on
 
 `T` is in scope when it is declared in this file's module (a merged module
 counts -- merging removes the boundary), imported as `{ T }` or `{ T as A }`,
-batch-imported without `!`, in the prelude, or named in the enclosing
+batch-imported without `not`, in the prelude, or named in the enclosing
 declaration's generic bounds. Renaming keeps it: `{ T as A }` leaves `T`
 unwritable but the trait is still in scope and its methods are called by their
 own names.
@@ -3768,11 +3772,10 @@ a prefix written outside the group applies to the whole group: `*(Int)` is
 `*Int`, while `*(Int) -> Int` is a pointer to the function type
 `(Int) -> Int`.
 
-The old type-constructor spellings are rejected. `*Int(u)` now reads as the
-operator chain `*(Int(u))` and `?Box(b)` as `?(Box(b))`, so they fail with
-the natural operator errors; the paren and alias call forms `(*Int)(u)` /
-`(?Box)(b)` / `MyPtr(u)` report `Pointer and weak casts are written
-'expr as Type', not 'Type(expr)'`, and `UInt(p)` reports `Pointer and
+The old pointer-constructor spellings are rejected. `*Int(u)` now reads as the
+operator chain `*(Int(u))`, so it fails with the natural operator error; the
+paren and alias call forms `(*Int)(u)` / `MyPtr(u)` report `Pointer casts are
+written 'expr as Type', not 'Type(expr)'`, and `UInt(p)` reports `Pointer and
 integer casts are written 'expr as Type', not 'Type(expr)'`.
 
 ### Address-Of and Dereference

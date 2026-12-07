@@ -438,7 +438,7 @@ public class Parser {
     case .ellipsis:
       let span = currentSpan
       try match(.ellipsis)
-      return .emptyLiteral(span: span)
+      return .rangeExpression(operator: .full, left: nil, right: nil, span: span)
     default:
       throw ParserError.unexpectedToken(span: currentSpan, got: currentToken.description, expected: "a literal default value (number, bool, string, rune, [], range, null, or enum case)")
     }
@@ -532,7 +532,7 @@ public class Parser {
     switch currentToken {
     case .ifKeyword, .whileKeyword, .whenKeyword, .forKeyword:
       return true
-    case .minus, .tilde, .ampersand, .multiply:
+    case .minus, .bang, .ampersand, .multiply:
       return true
     case .identifier(_), .selfKeyword, .integer(_), .durationLiteral(_, _), .float(_), .string(_), .rune(_), .interpolatedString(_), .bool(_):
       return true

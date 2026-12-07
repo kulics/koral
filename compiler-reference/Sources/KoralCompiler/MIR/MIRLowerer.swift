@@ -2367,39 +2367,16 @@ private final class MIRFunctionBuilder {
   }
 
   private func patternMatchPlace(place: MIRPlace, type: Type, pattern: TypedPattern) -> (place: MIRPlace, type: Type) {
+    _ = pattern
     guard let info = type.indirectionCompatibilityInfo else {
       return (place, type)
     }
-    // A raw pointer peels exactly when the type checker auto-dereffed the
-    // subject for this pattern; a `null` or trait-object test keeps it.
-    if info.family == .rawPointer, typedPatternRequiresRawSubject(pattern) {
+    // Raw pointers are values in pattern position. Dereferencing belongs in
+    // the source expression (`unsafe { *p } is ...`), not in pattern lowering.
+    if info.family == .rawPointer {
       return (place, type)
     }
     return (.deref(base: .placeRead(place, ownership: .borrow), pointee: info.inner), info.inner)
-  }
-
-  /// The patterns whose test reads the RAW subject: a `null` pattern compares
-  /// the pointer itself and a trait-object pattern matches the wrapper. The
-  /// type checker keeps the subject un-dereferenced for these and derefs one
-  /// level for every other pattern, so MIR must see the same subject the
-  /// pattern was checked against (Sema's `untypedPatternRequiresRawSubject`).
-  private func typedPatternRequiresRawSubject(_ pattern: TypedPattern) -> Bool {
-    switch pattern {
-    case .nullLiteral, .traitObjectType, .traitObjectTypeBinding:
-      return true
-    case .enumCase(_, _, let elements),
-         .structPattern(_, let elements):
-      return elements.contains { typedPatternRequiresRawSubject($0) }
-    case .listPattern(let elements, _):
-      return elements.contains { typedPatternRequiresRawSubject($0) }
-    case .andPattern(let left, let right),
-         .orPattern(let left, let right):
-      return typedPatternRequiresRawSubject(left) || typedPatternRequiresRawSubject(right)
-    case .notPattern(let inner):
-      return typedPatternRequiresRawSubject(inner)
-    default:
-      return false
-    }
   }
 
   private func resolveWrappedPatternType(
@@ -2829,6 +2806,7 @@ private final class MIRFunctionBuilder {
   }
 
   private func patternMatchSubject(value: MIRValue, type: Type, pattern: TypedPattern) -> (value: MIRValue, type: Type) {
+    _ = pattern
     switch type {
     case .reference(let inner),
          .mutableReference(let inner),
@@ -2838,18 +2816,15 @@ private final class MIRFunctionBuilder {
          .mutableWeakReference(let inner):
       return (.placeRead(.deref(base: value, pointee: inner), ownership: .borrow), inner)
     case .pointer(let inner), .mutablePointer(let inner):
-      // One pointer indirection, exactly when the type checker auto-dereffed
-      // the subject for this pattern (a `null` test keeps the raw subject).
-      guard !typedPatternRequiresRawSubject(pattern) else {
-        return (value, type)
-      }
-      return (.placeRead(.deref(base: value, pointee: inner), ownership: .borrow), inner)
+      _ = inner
+      return (value, type)
     default:
       return (value, type)
     }
   }
 
   private func patternMatchType(_ type: Type, pattern: TypedPattern) -> Type {
+    _ = pattern
     switch type {
     case .reference(let inner),
          .mutableReference(let inner),
@@ -2859,10 +2834,8 @@ private final class MIRFunctionBuilder {
          .mutableWeakReference(let inner):
       return resolveConcretePatternNominalType(inner)
     case .pointer(let inner), .mutablePointer(let inner):
-      guard !typedPatternRequiresRawSubject(pattern) else {
-        return resolveConcretePatternNominalType(type)
-      }
-      return resolveConcretePatternNominalType(inner)
+      _ = inner
+      return resolveConcretePatternNominalType(type)
     default:
       return resolveConcretePatternNominalType(type)
     }
@@ -3880,8 +3853,8 @@ private final class MIRFunctionBuilder {
     // Handle reference types by dereferencing (matching patternMatchSubject logic)
     let switchOperand: MIROperand
     let subjectRead = MIRValue.placeRead(subjectPlace, ownership: .borrow)
-    // Every arm the switch path accepts (literal / enum-case / catchall) keeps
-    // the auto-dereffed subject, so any arm's pattern gives the same peel.
+    // Every arm the switch path accepts uses the same transparently peeled
+    // managed-reference subject; raw pointers remain raw.
     let (matchedValue, matchedType) = patternMatchSubject(
       value: subjectRead, type: subject.type, pattern: cases.first?.pattern ?? .wildcard)
 

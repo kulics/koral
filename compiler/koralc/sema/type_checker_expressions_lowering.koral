@@ -751,14 +751,7 @@ given TypeChecker {
         result_type: Type,
         scope: Scope,
     ): TypedExpr = {
-        // Auto-deref the subject for pattern matching, as the `is` form the
-        // desugaring stands for: `if p is 5 then` on a `*Int` sees the
-        // pointee, and `null` keeps the pointer itself.
-        let pattern_subject_t = if self.pattern_requires_raw_subject(pattern) then {
-            typed_subj.expr_type
-        } else {
-            self.peel_pointer_pattern_subject(typed_subj.expr_type)
-        };
+        let pattern_subject_t = typed_subj.expr_type;
         let mutable arms = List[TypedWhenArm].new();
         arms.push(
             TypedWhenArm(
@@ -811,13 +804,7 @@ given TypeChecker {
         typed_guard: Option[TypedExpr],
         scope: Scope,
     ): TypedStatement = {
-        // Auto-deref the subject for pattern matching, as the `is` form the
-        // desugaring stands for.
-        let pattern_subject_t = if self.pattern_requires_raw_subject(pattern) then {
-            typed_subj.expr_type
-        } else {
-            self.peel_pointer_pattern_subject(typed_subj.expr_type)
-        };
+        let pattern_subject_t = typed_subj.expr_type;
         let mutable arms = List[TypedWhenArm].new();
         arms.push(
             TypedWhenArm(
@@ -1788,19 +1775,12 @@ given TypeChecker {
             .Some(et) then {
                 let range_elem = self.extract_range_element_type(et);
                 if range_elem is .Some(_) then {
-                    let mutable element_type = range_elem.unwrap();
-                    let mutable range_args = List[Type].new();
-                    range_args.push(element_type);
-                    // Std's `Range` is a LANG ITEM, reached by declaration.
-                    let range_type = Type.GenericEnum(
-                        self.context().std_type_def_id("Range") or else def_id_invalid(),
-                        range_args,
+                    let _ = range_elem;
+                    self.push_diagnostic(
+                        "Empty collection literal '[]' cannot be used for Range; write '...' for a full range",
+                        span,
                     );
-                    return self.lower_enum_constructor_expr(
-                        range_type,
-                        "Full",
-                        List[TypedExpr].new(),
-                    );
+                    return self.empty_typed_block(Type.Unknown());
                 };
                 if self.extract_collection_element_type(et) is .Some(_) then {
                     return self.lower_collection_literal_from_typed(
