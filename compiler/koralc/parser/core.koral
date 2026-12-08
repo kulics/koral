@@ -2332,8 +2332,7 @@ given Parser {
         // Variable declaration
         //
         // `unsafe` 只属契约载体（unsafe-design.md §B）：普通变量拒绝；foreign
-        // 变量由下方 foreign 分支定形（extern 引用 / C 变量定义收标记，宏常量
-        // 拒绝），这里不能抢报。
+        // 变量由下方 foreign 分支定形（extern 引用 / C 变量定义），这里不能抢报。
         if decl_is_intrinsic then {
             // The seed blames this right after the name (before the type
             // annotation is read), so an annotation defect does not win.
@@ -2368,9 +2367,8 @@ given Parser {
                 );
             };
             let mutable foreign_type = self.parse_type() or return;
-            // 初值的存在性 + `mutable` 定形态（`docs/design/cffi-design.md` §B）：
-            // 无初值是 extern 引用；有初值 + `mutable` 是 C 变量定义；
-            // 有初值 + 无 `mutable` 是 C 宏常量的值绑定（无存储、无符号）。
+            // 初值的存在性定方向：无初值是 extern 引用，有初值是 C 变量定义；
+            // `mutable` 只决定 Koral 侧能否赋值。
             let mutable foreign_init = Option[Expr].None();
             if self.current().kind is .Assign() then {
                 self.advance();
@@ -2387,16 +2385,6 @@ given Parser {
                     );
                 };
                 foreign_init = .Some(value);
-            };
-            // `unsafe` 只属携带状态的声明（unsafe-design.md §B）：宏常量是编译期
-            // 值，拒绝；其余形态（extern 引用、C 变量定义）收标记，访问按标记把关。
-            if foreign_init is .Some(_) and not is_mut and decl_is_unsafe then {
-                return .Error(
-                    self.parser_error_at(
-                        "Cannot mark a foreign constant 'unsafe': a macro constant is a compile-time value, not C state.",
-                        name_token,
-                    ),
-                );
             };
             // 加固判据（unsafe-design.md §E）：无值引用的类型带裸指针 / C 函数指针
             // 就必须标 `unsafe`。
@@ -3105,7 +3093,8 @@ given Parser {
     };
 
     /// `let (a, b, c) = expr;` -- positional destructuring of a struct with
-    /// exactly that many fields, in declaration order. At least two slots.
+    /// exactly that many fields, in declaration order. The comma marks the
+    /// tuple, so `(a,)` is the one-slot form.
     parse_tuple_let_statement(self, start: Token): Result[Statement] = {
         self.advance();
 
@@ -3117,6 +3106,9 @@ given Parser {
         };
         while self.current().kind is .Comma() then {
             self.advance();
+            if self.current().kind is .RParen() then {
+                break;
+            };
             bindings.push(self.parse_pair_binding_element() or return);
         };
 
@@ -3153,8 +3145,8 @@ given Parser {
     parse_pair_binding_element(self): Result[PairBindingElement] = {
         let start = self.current();
 
-        // Nested tuple binding: `(a, (b, c))`. A parenthesized run of two or
-        // more slots is a nested `<tuple-binding>`; `(x)` is not a binding.
+        // Nested tuple binding: `(a, (b, c))`. `(x)` is not a binding, while
+        // `(x,)` is the one-slot form.
         if self.current().kind is .LParen() then {
             self.advance();
             let mutable children = List[PairBindingElement].new();
@@ -3164,6 +3156,9 @@ given Parser {
             };
             while self.current().kind is .Comma() then {
                 self.advance();
+                if self.current().kind is .RParen() then {
+                    break;
+                };
                 children.push(self.parse_pair_binding_element() or return);
             };
             if self.current().kind is not .RParen() then {

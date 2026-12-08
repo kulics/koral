@@ -309,7 +309,7 @@ extension Parser {
           targetNode = .identifier(name, span: startSpan)
         }
         let span = SourceSpan(start: startSpan.start, end: currentSpan.end)
-        return .traitObjectTypeBinding(name: "_", mutable: false, targetType: targetNode, span: span)
+        return .traitObjectType(targetType: targetNode, span: span)
       }
 
       if !isValidVariableName(name) {
@@ -421,13 +421,11 @@ extension Parser {
         try checkRestSlots(elements, restMustStandAlone: true)
         return .tuplePattern(elements: elements.map { PatternArg(label: nil, pattern: $0) }, span: startSpan)
       }
-      // `(` in pattern position opens a tuple, which needs at least two slots.
-      // A single parenthesized pattern groups nothing to group: a `when` arm is
-      // already a full pattern, and under `is` the combinators are the
-      // connectors `or is` / `and is`, which live outside the slot.
+      // `(` in pattern position opens a tuple; a comma marks even the
+      // one-slot form `(p,)`. A lone parenthesized pattern groups nothing.
       throw ParserError.rejectedConstruct(
         span: startSpan,
-        message: "A parenthesized pattern groups nothing; `(` starts a tuple pattern with at least two slots. Under 'is', combine tests with 'or is' / 'and is'"
+        message: "A parenthesized pattern groups nothing; `(` starts a tuple pattern, and a comma marks a one-slot tuple as `(p,)`. Under 'is', combine tests with 'or is' / 'and is'"
       )
     }
 

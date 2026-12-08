@@ -49,21 +49,11 @@ final class MIRLowerer {
       case .foreignStruct(let identifier, let fields):
         globals.append(.foreignStruct(identifier: identifier, fields: fields))
       case .foreignGlobalVariable(let identifier, let mutable, let initializer):
-        // 宏常量（有初值 + 非 mutable）没有 C 实体：降级为普通全局量
-        // （docs/design/cffi-design.md §B）。
-        if let initializer, !mutable {
-          let lowered = lowerGlobalInitializer(identifier: identifier, value: initializer)
-          globals.append(
-            .globalVariable(identifier: identifier, initializerFunction: lowered.identifier, kind: .Value))
-          functions.append(lowered)
-        } else {
-          // A C-entity foreign variable: its storage belongs to C, so the
-          // compiler gives it no per-variable lock (concurrency-design.md's
-          // global-slot lock covers Koral `let mutable` globals only).
-          context.setForeignGlobal(identifier.defId)
-          globals.append(
-            .foreignGlobalVariable(identifier: identifier, mutable: mutable, initializer: initializer))
-        }
+        // Every foreign global uses C storage. Initializer presence only
+        // decides definition versus extern reference.
+        context.setForeignGlobal(identifier.defId)
+        globals.append(
+          .foreignGlobalVariable(identifier: identifier, mutable: mutable, initializer: initializer))
       case .globalVariable(let identifier, let value, let kind):
         let initializer = lowerGlobalInitializer(identifier: identifier, value: value)
         globals.append(.globalVariable(identifier: identifier, initializerFunction: initializer.identifier, kind: kind))

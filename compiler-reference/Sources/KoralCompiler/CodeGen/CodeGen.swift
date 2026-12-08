@@ -1690,8 +1690,7 @@ public class CodeGen {
         collectTypeDecls(returns)
       case .foreignGlobalVariable(let identifier, _, let initializer):
         // An initializer makes it a C variable DEFINITION here -- an export.
-        // Macro constants never reach MIR as foreign globals (they degrade to
-        // ordinary globals), and initializer-less declarations are imports.
+        // Initializer-less declarations are imports.
         guard initializer != nil else { break }
         // The name the DEFINITION uses: `cIdentifier` carries the declared C
         // name for foreign globals (qualifiedName is for callables).

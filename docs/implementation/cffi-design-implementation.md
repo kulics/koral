@@ -276,3 +276,39 @@ std 的 Int64）、互异字段被并集吞掉（clang 在几百行外报 `no me
 **政策验证**（两端逐字一致）：p1 不同名同 C 名、p2 同名字段漂移、p3 同名同字段、
 p4 字段被吞——四案报同一文案；opaque×opaque、struct×opaque、std 的 `CFile` 共存
 ——三案合法；折叠照报。
+
+## 语义收口 —— foreign 变量不再有“宏常量”特例（2026-12-08）
+
+P1 原记录保留当时的实现史；其中“有值 + 非 mutable = C 宏常量”的分支自本次
+起废止。当前规则只有一条：`let foreign` 变量**有初值是 C 定义、无初值是 extern
+引用**；`mutable` 只决定 Koral 侧写权限。
+
+### 落点
+
+- `compiler/koralc` / `compiler-reference`：所有 `ForeignLetDecl` 都进入
+  `ForeignGlobalVariable`；不再把非 mutable 初始化声明降级成普通 Koral 全局量。
+  mono 的 foreign DefId / C 名表也不再按 `mutable` 分岔。
+- `unsafe`：初始化的 foreign 定义与 extern 引用同样可带契约标记；旧的
+  “foreign constant 拒绝 unsafe”解析错误删除。
+- `std/net/ffi.koral`：平台 socket 数值本来只是复制出来的 C 宏值，改为受
+  `#if` 选取的普通 Koral 全局常量，不再伪装成可链接实体。
+  这同时补出 seed 的普通全局注解字面量缺口：全局初值现在与局部 `let`
+  同样走 `coerceLiteral`，整数 / 浮点宽度由注解类型确定。
+- `toolchain/koral-syntax` / `koralfmt`：同步声明判定；单槽元组的尾逗号是语法
+  标记，打印时不再因普通列表的“去尾逗号”规则被删掉。
+- `tests/compiler-cases/cffi_c_sources_export_ok`：C 原生源文件通过
+  `koral_exports.h` 读取非 mutable 初始化 foreign 变量，证明它是实际导出的 C
+  全局对象，而不只是 Koral 侧常量。
+
+### 回归钉子
+
+- 纯类型 `is`：裸 `Concrete` / `Concrete[Arg]` 在 seed 中直接生成
+  `traitObjectType`，不得编码成 `_` 绑定；普通 Bool 表达式与 `is not` 均覆盖。
+- `let` 解构：`(a,)`、普通尾逗号与嵌套单槽 `(a,)` 同时覆盖；工具链 formatter
+  保留单槽语义所必需的逗号。
+- foreign 变量：初始化只读定义、extern 引用、unsafe 标记访问闸、C 源可见性分别覆盖。
+- 普通全局字面量：`Int32` / `UInt16` / `Int8` / `Float32` 注解直接接受裸
+  字面量，防止 seed 只在 foreign 路径做宽度收敛。
+
+验收入口仍是 `bash scripts/verify.sh` 的 seed、bootstrap、fixed-point、stage2、
+差分、运行时与工具链全链。

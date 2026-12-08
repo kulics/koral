@@ -1033,7 +1033,7 @@ public class DefIdMap {
 
     // MARK: - Foreign Globals (no compiler-managed per-variable lock)
 
-    /// C-entity foreign variables (`let foreign`, non-macro-constant shape).
+    /// C-entity foreign variables declared with `let foreign`.
     /// Their storage belongs to C; the compiler gives them no per-variable
     /// lock (concurrency-design.md's global-slot lock covers Koral
     /// `let mutable` globals only).

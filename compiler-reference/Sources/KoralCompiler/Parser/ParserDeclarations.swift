@@ -1436,9 +1436,9 @@ extension Parser {
     }
     try match(.colon)
     let type = try parseType()
-    // 初值的存在性 + `mutable` 定形态（docs/design/cffi-design.md §B）：无初值是
-    // extern 引用；有初值 + `mutable` 是 C 变量定义；有初值 + 无 `mutable` 是
-    // C 宏常量的值绑定（无存储、无符号）。
+    // Initializer presence is the direction switch: no initializer is an
+    // extern reference; an initializer is a C variable definition. `mutable`
+    // only controls writes through the Koral binding.
     var initializer: ExpressionNode? = nil
     if currentToken === .equal {
       try match(.equal)
@@ -1450,13 +1450,6 @@ extension Parser {
           message: "foreign variable initializer must be a constant literal (C static initializers are constant expressions)")
       }
       initializer = value
-    }
-    // `unsafe` 只属携带状态的声明（unsafe-design.md §B）：宏常量是编译期
-    // 值，拒绝；其余形态（extern 引用、C 变量定义）收标记，访问按标记把关。
-    if initializer != nil && !mutable && isUnsafe {
-      throw ParserError.rejectedConstruct(
-        span: nameSpan,
-        message: "Cannot mark a foreign constant 'unsafe': a macro constant is a compile-time value, not C state.")
     }
     // 加固判据（unsafe-design.md §E）：无值引用的类型带裸指针 / C 函数指针
     // 就必须标 `unsafe`。

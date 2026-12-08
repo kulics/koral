@@ -175,14 +175,14 @@ given Printer {
         };
     };
 
-    private write(self, s: String): Void = {
+    private write_with_comma_policy(self, s: String, drop_trailing: Bool): Void = {
         if self.pending_space then {
             self.pending_space = false;
             if not Printer.is_closer(s) then {
                 self.line.push_byte(' ');
             };
         };
-        if Printer.is_list_closer(s) then {
+        if drop_trailing and Printer.is_list_closer(s) then {
             self.drop_trailing_comma();
         };
         if self.at_line_start then {
@@ -197,6 +197,14 @@ given Printer {
         };
         self.line.push_string(s);
         self.strip_limit = self.line.count();
+    };
+
+    private write(self, s: String): Void = {
+        self.write_with_comma_policy(s, true);
+    };
+
+    private write_preserving_trailing_comma(self, token: Token): Void = {
+        self.write_with_comma_policy(token.to_string(), false);
     };
 
     /// A token is written as one unit of content. Block comments and multiline
@@ -459,7 +467,11 @@ given Printer {
                     self.print_sep(comma);
                 };
             };
-            self.write_token(rp);
+            if items.count() == 1 then {
+                self.write_preserving_trailing_comma(rp);
+            } else {
+                self.write_token(rp);
+            };
         },
         .ListPattern(lb, items, rb) then {
             self.write_token(lb);
@@ -1306,7 +1318,11 @@ given Printer {
                     self.print_sep(comma);
                 };
             };
-            self.write_token(rp);
+            if items.count() == 1 then {
+                self.write_preserving_trailing_comma(rp);
+            } else {
+                self.write_token(rp);
+            };
             self.write_space();
             self.write_token(eq);
             self.write_space();
@@ -1361,7 +1377,11 @@ given Printer {
                     self.print_sep(comma);
                 };
             };
-            self.write_token(rparen);
+            if items.count() == 1 then {
+                self.write_preserving_trailing_comma(rparen);
+            } else {
+                self.write_token(rparen);
+            };
         },
     };
 

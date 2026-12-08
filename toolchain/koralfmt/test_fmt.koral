@@ -1440,7 +1440,7 @@ let main(): Void = {
     );
 
     // CFFI 声明形态（cffi-design.md §B/§C）：C 名槽位紧跟 `foreign`；体/初值的
-    // 存在性定方向（引用/定义）；宏常量是带值的非 mutable foreign 变量。
+    // 存在性定方向（引用/定义）；`mutable` 只决定 Koral 侧写权限。
     t.test(
         "foreign c-name alias",
         "let foreign \"abs\" my_abs(x: Int32): Int32;\n",
@@ -1457,9 +1457,9 @@ let main(): Void = {
         "let foreign \"MyCallback\" my_cb(f: foreign (Int32) -> Int32): Void = {\n    f(Int32(1));\n};\n",
     );
     t.test(
-        "foreign macro constant",
-        "let foreign \"AF_INET6\" af_inet6: Int32 = -7;\n",
-        "let foreign \"AF_INET6\" af_inet6: Int32 = -7;\n",
+        "foreign readonly exported global",
+        "let foreign \"koral_af_inet6\" af_inet6: Int32 = -7;\n",
+        "let foreign \"koral_af_inet6\" af_inet6: Int32 = -7;\n",
     );
     t.test(
         "foreign exported global",
@@ -1470,7 +1470,7 @@ let main(): Void = {
     // unsafe 机制（docs/design/unsafe-design.md §A/§B/§F）：块表达式
     // `unsafe { … }`，声明标记 `let unsafe`（紧跟 `let`、限定词之前），given
     // 成员标记（可见性之后、名字之前），trait 需求标记（名字之前）。拒绝文案
-    // 与编译器逐字一致（§F）；`let` 变量与 foreign 宏常量不收标记。
+    // 与编译器逐字一致（§F）；普通 `let` 变量不收标记，foreign 变量收标记。
     t.test_checked(
         "unsafe block expression round-trips",
         "let f(): Int = unsafe {\n    let a = 1;\n    a\n};\n",
@@ -1546,10 +1546,10 @@ let main(): Void = {
         "let unsafe x: Int = 5;\n",
         "Cannot mark a variable 'unsafe': only function and foreign declarations carry safety contracts.",
     );
-    t.test_error_contains(
-        "unsafe marker on a foreign constant rejected",
+    t.test_checked(
+        "unsafe marker on foreign readonly exported global",
         "let unsafe foreign answer: Int32 = 42;\n",
-        "Cannot mark a foreign constant 'unsafe': a macro constant is a compile-time value, not C state.",
+        "let unsafe foreign answer: Int32 = 42;\n",
     );
     t.test_error_contains(
         "unsafe marker after qualifier rejected",
@@ -1610,6 +1610,21 @@ let main(): Void = {
         "tuple pattern in is",
         "let main() : Void = {\nif p is (a, b) then {\nprintln(a);\n};\n};\n",
         "let main(): Void = {\n    if p is (a, b) then {\n        println(a);\n    };\n};\n",
+    );
+    t.test(
+        "one-slot tuple pattern",
+        "let main() : Void={\nif p is (a,) then f(a);\n};\n",
+        "let main(): Void = {\n    if p is (a,) then f(a);\n};\n",
+    );
+    t.test(
+        "one-slot let tuple binding",
+        "let main() : Void={\nlet (a,)=one;\n};\n",
+        "let main(): Void = {\n    let (a,) = one;\n};\n",
+    );
+    t.test(
+        "let tuple binding trailing comma",
+        "let main() : Void={\nlet (a,b,)=pair;\n};\n",
+        "let main(): Void = {\n    let (a, b) = pair;\n};\n",
     );
 
     // `name: Type` binds the matched trait-object implementation; the
@@ -1753,7 +1768,7 @@ let main(): Void = {
     t.test_error_contains(
         "for parenthesized slot rejected",
         "let main() : Void={\nfor (x) in xs then f(x);\n};\n",
-        "A parenthesized pattern groups nothing; `(` starts a tuple pattern with at least two slots. Under 'is', combine tests with 'or is' / 'and is'",
+        "A parenthesized pattern groups nothing; `(` starts a tuple pattern, and a comma marks a one-slot tuple as `(p,)`. Under 'is', combine tests with 'or is' / 'and is'",
     );
 
     // === Nested tuple bindings ===
@@ -1764,6 +1779,11 @@ let main(): Void = {
         "nested let tuple binding",
         "let main() : Void={\nlet (a,(b,c))=Outer(1,Inner(2,3));\n};\n",
         "let main(): Void = {\n    let (a, (b, c)) = Outer(1, Inner(2, 3));\n};\n",
+    );
+    t.test(
+        "nested one-slot let tuple binding",
+        "let main() : Void={\nlet ((a,),b,)=make();\n};\n",
+        "let main(): Void = {\n    let ((a,), b) = make();\n};\n",
     );
     t.test(
         "nested for tuple binding",

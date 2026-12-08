@@ -476,7 +476,7 @@ public struct MethodDeclaration {
     self.defId = defId
   }
 }
-/// A single binding inside a pair destructuring: `[mutable] name [Type]`, `_`,
+/// A single binding inside a tuple destructuring: `[mutable] name [Type]`, `_`,
 /// or a nested tuple binding `(a, (b, c))`. Nested groups are expanded by the
 /// parser into a sequence of flat tuple lets, so after parsing every element
 /// the type checker sees has `nested == nil`.
@@ -524,7 +524,8 @@ public indirect enum StatementNode {
   case variableDeclaration(
     name: String, type: TypeNode?, value: ExpressionNode, mutable: Bool, span: SourceSpan)
   /// `let (a, b, c) = expr;` -- positional destructuring of a struct with
-  /// exactly that many fields, in declaration order. N >= 2.
+  /// exactly that many fields, in declaration order. The comma marks the
+  /// tuple, so N >= 1 and `(x,)` is the one-slot form.
   case tupleVariableDeclaration(
     bindings: [PairBindingElement], value: ExpressionNode, span: SourceSpan)
   case assignment(
@@ -868,9 +869,11 @@ public indirect enum PatternNode: CustomStringConvertible {
   case orPattern(left: PatternNode, right: PatternNode, span: SourceSpan)
   /// Not pattern for negating a pattern
   case notPattern(pattern: PatternNode, span: SourceSpan)
-  /// Exact implementation-type pattern for trait objects: `*Concrete` / `*mutable Concrete`
+  /// Exact implementation-type pattern for trait objects: `Concrete` /
+  /// `Concrete[Arg]`.
   case traitObjectType(targetType: TypeNode, span: SourceSpan)
-  /// Binding exact implementation-type pattern for trait objects: `name *Concrete`
+  /// Binding exact implementation-type pattern for trait objects:
+  /// `name: Concrete`.
   case traitObjectTypeBinding(name: String, mutable: Bool, targetType: TypeNode, span: SourceSpan)
   /// Weak-reference unpacking pattern: `?name` binds the strong reference if
   /// the handle is still alive; `?TypeName(name)` additionally checks the
@@ -879,8 +882,9 @@ public indirect enum PatternNode: CustomStringConvertible {
   /// Struct destructuring pattern: TypeName(pattern1, pattern2, ...)
   case structPattern(typeName: String, elements: [PatternArg], span: SourceSpan)
   /// Positional destructuring pattern: `(a, b, c)` against a STRUCT with
-  /// exactly that many fields, in declaration order. N >= 2; `(p)` is a
-  /// parenthesized pattern. `Pair` is destructured this way too -- it is simply
+  /// exactly that many fields, in declaration order. The comma marks the
+  /// tuple, so N >= 1; `(p)` is a parenthesized pattern error while `(p,)`
+  /// is the one-slot form. `Pair` is destructured this way too -- it is simply
   /// a two-field struct. Identity comes from the subject's declaration.
   case tuplePattern(elements: [PatternArg], span: SourceSpan)
   /// List destructuring pattern: `[a, b]` against a `List[T]`, each slot

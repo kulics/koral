@@ -147,8 +147,8 @@ public indirect enum TypedGlobalNode {
   case foreignFunction(identifier: Symbol, parameters: [Symbol], body: TypedExpressionNode?)
   case foreignType(identifier: Symbol)
   case foreignStruct(identifier: Symbol, fields: [(name: String, type: Type)])
-  /// `initializer != nil && !mutable` is a C macro constant (no C entity);
-  /// `initializer != nil && mutable` is a C variable definition.
+  /// `initializer != nil` is a C variable definition; otherwise this is an
+  /// extern reference. `mutable` is a Koral-side write permission only.
   case foreignGlobalVariable(identifier: Symbol, mutable: Bool, initializer: TypedExpressionNode?)
   case globalVariable(identifier: Symbol, value: TypedExpressionNode, kind: VariableKind)
   case globalFunction(

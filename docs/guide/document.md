@@ -739,8 +739,9 @@ machinery without following its initializer's inference.
 A parenthesized binding destructures a **struct by position**: the number of
 binding slots must equal the number of fields, and they bind in declaration
 order. Each slot supports `_` (discard), `mutable` (mutable binding), and an
-optional type annotation. There must be at least two slots — `(x)` is a
-parenthesized binding, not a destructuring.
+optional type annotation. The comma marks the destructuring: `(x)` is not a
+destructuring, while `(x,)` is the one-slot form. A trailing comma is allowed
+after any slot.
 
 `Pair` is just a two-field struct, so this is how a `Pair` is taken apart too.
 
@@ -749,6 +750,9 @@ let (a, b) = Pair(1, 2);                    // a two-field struct
 let (c: Int, d: String) = Pair(3, "hello");   // explicit type annotations
 let (mutable e, f) = Pair(10, 20);          // mutable binding
 let (_, g) = Pair(1, 2);                    // discard the first field
+type One(value: Int);
+let (h,) = One(4);                          // one-slot struct, trailing comma
+let (i, j,) = Pair(5, 6);                  // trailing comma
 
 type Point3(x: Int, y: Int, z: Int);
 let (px, py, pz) = Point3(1, 2, 3);         // any field count
@@ -3904,9 +3908,9 @@ signature:
 - A foreign declaration whose signature carries a raw pointer or a C function
   pointer **must** be marked `unsafe`; the assertion is only available to
   signatures the compiler can see are pointer-free.
-- Declarations with a body (C ABI exports) or a value (macro constants, C
-  variable definitions) are Koral entities: exports follow the marker like any
-  function, macro constants are never marked.
+- Declarations with a body or initializer are C definitions. Their `unsafe`
+  marker, when present, is enforced on Koral-side calls or accesses just like
+  any other foreign declaration.
 
 A `foreign (A) -> R` function-pointer call always requires the context: a raw
 C pointer carries no verifiable contract.
@@ -3955,7 +3959,7 @@ let foreign add_one(x: Int32): Int32 = {                 // definition: exported
 
 - **The C-name slot**: a string written right after `foreign`, before the Koral
   name — it is this declaration's **name in the C world**. Identifiers belong to
-  the Koral namespace only; foreign vocabulary (C symbol names, macro names) is
+  the Koral namespace only; foreign C symbol names are
   spelled as strings. Omitted, the C name is the Koral name verbatim, so the
   Koral name must then itself be a legal C identifier — the compiler refuses
   one that is not and points at the slot. With a slot the two names part ways,
@@ -3990,23 +3994,24 @@ NUL) and re-read the result, not a `String` or `CString`.
 
 #### Foreign Variables
 
-The value's presence and `mutable` pick the form:
+Initializer presence decides whether the declaration is a definition or a
+reference. `mutable` only decides whether Koral code may write the binding:
 
 ```koral
 let foreign mutable errno: Int32;            // reference: extern mutable variable
 let unsafe foreign stdin: *CFile;                   // reference: bare `extern` (Koral-side mutability is a language check, not `const`)
 let foreign mutable counter: Int32 = 0;      // definition: C variable (static init)
-let foreign "AF_INET6" af_inet6: Int32 = 10; // macro constant: value binding
+let foreign "koral_feature_level" feature_level: Int32 = 10; // definition: read-only in Koral
 ```
 
 - An initializer must be a **constant literal** (optionally negated / `null`) —
   C static initializers are constant expressions.
-- A value with no `mutable` is a **C macro constant** binding: the value is
-  copied from the C header, and no C entity is produced (a macro has no link
-  symbol); the C-name slot records the macro's name as a correspondence label.
-  The value is copied **by hand** — nothing checks it against the macro's real
-  value, so a header change moves silently; re-check the binding when the
-  header changes.
+- With an initializer, `let foreign` emits the C variable definition and its
+  C name is visible to linked C code whether or not the Koral binding is
+  mutable. Without an initializer it emits an `extern` reference.
+- A C preprocessor macro has no link symbol and cannot be named by
+  `let foreign`. Mirror a platform-selected value with an ordinary Koral
+  `let`, or export an actual C object through a shim.
 
 #### Boundary Types
 

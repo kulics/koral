@@ -14,3 +14,7 @@ int32_t c_call_export(int32_t x) {
 int32_t c_read_flag(void) {
     return koral_flag;
 }
+
+int32_t c_read_readonly_flag(void) {
+    return koral_readonly_flag;
+}

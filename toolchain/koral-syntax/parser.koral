@@ -3774,13 +3774,13 @@ given CstParser {
                 let rp = self.expect(.RParen(), "')'") or return;
                 return .Ok(.TuplePattern(lp, items, rp));
             };
-            // `(` in pattern position opens a tuple, which needs at least two
-            // slots. A single parenthesized pattern groups nothing to group:
-            // a `when` arm is already a full pattern, and under `is` the
+            // `(` in pattern position opens a tuple; a comma marks even the
+            // one-slot form `(p,)`. A single parenthesized pattern groups
+            // nothing to group: a `when` arm is already a full pattern, and under `is` the
             // combinators are the connectors `or is` / `and is`, which live
             // outside the slot. Same wording as the compilers.
             return .Error(
-                "Parse error: A parenthesized pattern groups nothing; `(` starts a tuple pattern with at least two slots. Under 'is', combine tests with 'or is' / 'and is'",
+                "Parse error: A parenthesized pattern groups nothing; `(` starts a tuple pattern, and a comma marks a one-slot tuple as `(p,)`. Under 'is', combine tests with 'or is' / 'and is'",
             );
         };
 
@@ -3974,7 +3974,7 @@ given CstParser {
             let first = self.parse_pair_binding() or return;
             let mutable items = List[CstTupleBindingItem].new();
             let mutable current = first;
-            // At least two slots: `let (x) = ...` is not a tuple binding.
+            // A comma marks a tuple binding, so `(x,)` is the one-slot form.
             if self.peek_past_comments() is not .Comma() then {
                 return .Error("Parse error: Expected ',' in tuple let statement");
             };
@@ -3983,6 +3983,8 @@ given CstParser {
                 let sep = self.eat_comma();
                 items.push(CstTupleBindingItem(current, sep));
                 if not self.sep_has_comma(sep) then {
+                    more = false;
+                } else if self.check(.RParen()) or self.is_eof() then {
                     more = false;
                 } else {
                     let next = self.parse_pair_binding() or return;
@@ -4081,16 +4083,14 @@ given CstParser {
         return .Ok(.Leaf(mut_kw, name, binding_type, name_is_discard));
     };
 
-    /// `( a, b, ... )` as a binding element: at least two slots, each a
-    /// binding element (so the slots nest). Mirrors the compilers'
-    /// `parse_pair_binding_element`, which refuses a parenthesized run of
-    /// fewer than two slots.
+    /// `( a, b, ... )` as a binding element. A comma marks the tuple, so
+    /// `(a,)` is the one-slot form; each slot may itself be another binding.
     private parse_nested_tuple_binding(self): Result[CstPairBinding] = {
         let lp = self.eat();
         let first = self.parse_pair_binding() or return;
         if self.peek_past_comments() is not .Comma() then {
             return .Error(
-                "Parse error: expected ',' in tuple binding: a parenthesized binding needs at least two slots",
+                "Parse error: Expected ',' in tuple binding",
             );
         };
         let mutable items = List[CstTupleBindingItem].new();
@@ -4100,6 +4100,8 @@ given CstParser {
             let sep = self.eat_comma();
             items.push(CstTupleBindingItem(current, sep));
             if not self.sep_has_comma(sep) then {
+                more = false;
+            } else if self.check(.RParen()) or self.is_eof() then {
                 more = false;
             } else {
                 let next = self.parse_pair_binding() or return;
@@ -5164,14 +5166,6 @@ given CstParser {
             };
             let eq = self.eat();
             let body = self.parse_expr_node() or return;
-            // A foreign declaration with a value and no `mutable` is a C macro
-            // constant: a compile-time value, not C state, so the marker has no
-            // place on it (docs/design/unsafe-design.md §B / §E).
-            if unsafe_kw is .Some(_) and has_foreign and lp is .None() and mut_kw is .None() then {
-                return .Error(
-                    "Parse error: Cannot mark a foreign constant 'unsafe': a macro constant is a compile-time value, not C state.",
-                );
-            };
             return .Ok(
                 .Func(vis, mods, cname, let_kw, unsafe_kw, mut_kw, gp, .Some(name), lp, params, rp, ret, eq, body),
             );

@@ -58,7 +58,6 @@ verbatim, so a toolchain error and a compiler error say the same thing:
 | `unsafe` without a block after it | `Expected '{' after 'unsafe'` |
 | `unsafe` after `foreign` / `intrinsic` | `'unsafe' must be written before 'foreign' / 'intrinsic'` |
 | `let unsafe` on a variable | `Cannot mark a variable 'unsafe': only function and foreign declarations carry safety contracts.` |
-| `unsafe` on a foreign macro constant | `Cannot mark a foreign constant 'unsafe': a macro constant is a compile-time value, not C state.` |
 | body-less pointer-carrying `foreign` fn unmarked | `Foreign function '<name>' must be marked 'unsafe': its signature carries a raw pointer or C function pointer.` |
 | body-less pointer-carrying `foreign` var unmarked | `Foreign variable '<name>' must be marked 'unsafe': its type carries a raw pointer or C function pointer.` |
 

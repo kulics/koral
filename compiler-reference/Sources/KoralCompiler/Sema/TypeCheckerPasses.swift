@@ -3565,6 +3565,8 @@ extension TypeChecker {
         let type: Type
         if let expectedType = expectedType {
           type = expectedType
+          typedValue = try coerceLiteral(
+            typedValue, to: type, span: value.span)
           if typedValue.type != .never && typedValue.type != .error && type != .error && typedValue.type != type {
             throw SemanticError.typeMismatch(
               expected: type.description, got: typedValue.type.description)
@@ -3707,9 +3709,9 @@ extension TypeChecker {
         currentScope.defineWithModulePath(name, type, mutable: mutable, modulePath: currentModulePath, access: access)
       }
 
-      // 初值的存在性 + `mutable` 定形态（docs/design/cffi-design.md §B）：无初值 =
-      // extern 引用；有初值 + `mutable` = C 变量定义；有初值 + 无 `mutable` =
-      // C 宏常量的值绑定。初值限常量字面量（parser 保证），这里只查类型。
+      // Initializer presence defines the linkage direction: no initializer is
+      // an extern reference; an initializer is a C definition regardless of
+      // Koral mutability. The parser has already limited it to a C constant.
       var typedInit: TypedExpressionNode? = nil
       if let initializer {
         let checked = try coerceLiteral(

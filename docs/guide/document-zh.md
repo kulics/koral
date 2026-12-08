@@ -702,7 +702,7 @@ let main(): Int = {
 
 #### 元组解构绑定
 
-圆括号绑定按**位置**解构一个**结构体**：绑定位置的数量必须等于字段数，并按声明顺序绑定。每个绑定位置支持 `_`（丢弃）、`mutable`（可变绑定）和可选的类型标注。至少要两个绑定位置——`(x)` 是加了括号的绑定，不是解构。
+圆括号绑定按**位置**解构一个**结构体**：绑定位置的数量必须等于字段数，并按声明顺序绑定。每个绑定位置支持 `_`（丢弃）、`mutable`（可变绑定）和可选的类型标注。逗号标记解构：`(x)` 不是解构，`(x,)` 是单槽元组；任意槽位后允许尾逗号。
 
 `Pair` 就是一个两字段结构体，所以它也是这样拆开的。
 
@@ -711,6 +711,9 @@ let (a, b) = Pair(1, 2);                    // 两字段结构体
 let (c: Int, d: String) = Pair(3, "hello");   // 显式类型标注
 let (mutable e, f) = Pair(10, 20);          // 可变绑定
 let (_, g) = Pair(1, 2);                    // 丢弃第一个字段
+type One(value: Int);
+let (h,) = One(4);                          // 单字段结构体，尾逗号
+let (i, j,) = Pair(5, 6);                   // 尾逗号
 
 type Point3(x: Int, y: Int, z: Int);
 let (px, py, pz) = Point3(1, 2, 3);         // 任意字段数
@@ -3718,8 +3721,8 @@ let checked = String.from_bytes(bytes);   // 安全包装：吸收契约，无�
 - `let foreign f(…)` —— 断言对这些类型的任意取值都可安全调用。
 - 签名携带裸指针或 C 函数指针的 foreign 声明**必须**标 `unsafe`；安全断言只对
   编译器看得见「无指针」的签名开放。
-- 带体（C ABI 导出）或带值（宏常量、C 变量定义）的声明是 Koral 实体：导出像
-  普通函数一样按标记走，宏常量不带标记。
+- 带体或初值的声明是 C 定义；只要写了 `unsafe` 标记，Koral 侧调用 / 访问仍按
+  标记把关。
 
 经 `foreign (A) -> R` 的函数指针调用一律需要上下文：裸 C 指针带不了可查证的契约。
 
@@ -3762,7 +3765,7 @@ let foreign add_one(x: Int32): Int32 = {                 // 定义：导出给 C
 ```
 
 - **C 名槽位**：字符串写在 `foreign` 之后、Koral 名之前，是这条声明**在 C 世界的名字**。
-  标识符只属于 Koral 名字空间；外来词汇（C 符号名、宏名）是字符串。不写即 Koral 名逐字——
+  标识符只属于 Koral 名字空间；C 符号名这类外来词汇是字符串。不写即 Koral 名逐字——
   此时 Koral 名本身必须是合法 C 标识符，否则编译器报错并指路槽位。给了槽位，两个名字
   就各归各：Koral 名保持值命名法，撞 C 关键字也无妨——各叫各的。
 - 有体（导出）的签名限制与无体**完全相同**：封闭集合、位置参数、无泛型。
@@ -3789,19 +3792,20 @@ NUL 的位置）再回读结果，不要给 `String` 或 `CString`。
 
 #### Foreign 变量
 
-体/初值的存在性 + `mutable` 定形态：
+初值的存在性定形态；`mutable` 只决定 Koral 侧能否写：
 
 ```koral
 let foreign mutable errno: Int32;            // 引用：extern 可变量
 let unsafe foreign stdin: *CFile;                   // 引用：裸 `extern`（Koral 侧可变性是语言层检查，不写 `const`）
 let foreign mutable counter: Int32 = 0;      // 定义：C 变量（静态初始化器）
-let foreign "AF_INET6" af_inet6: Int32 = 10; // 宏常量：值绑定，无存储、无符号
+let foreign "koral_feature_level" feature_level: Int32 = 10; // 定义：Koral 侧只读
 ```
 
 - 初值只收**常量字面量**（可带负号 / `null`）——C 的静态初始化器必须是常量表达式。
-- 有初值 + 无 `mutable` 是 **C 宏常量**的值绑定：值从 C 头文件复制，不产生 C 实体
-  （宏无链接符号）；C 名槽位记宏名，仅作对应标注。值是**手抄**的——没有任何机制
-  核对它与宏的真实值，头文件改值不会有任何信号；头文件变了要人手复核这条绑定。
+- 有初值时，`let foreign` 总是发出 C 变量定义；不论 Koral 侧是否 `mutable`，C
+  名都对链接方可见。没有初值时发裸 `extern` 引用。
+- C 预处理器宏没有链接符号，不能由 `let foreign` 绑定。按平台取值时用普通
+  Koral `let`，需要真实 C 实体时由 shim 导出。
 
 #### 边界类型
 

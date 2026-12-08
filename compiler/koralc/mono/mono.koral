@@ -2763,12 +2763,8 @@ given Monomorphizer {
                 or .ForeignTypeDecl(_, _, _, _, id) then {
                     foreign_def_ids.insert(id.def_id.id);
                 },
-                // 宏常量（有初值 + 非 mutable）没有 C 实体，不是 foreign 符号
-                // （cffi-design.md §B）。
-                .ForeignLetDecl(_, _, is_mutable, _, initializer, _, id) then {
-                    if not (initializer is .Some(_) and not is_mutable) then {
-                        foreign_def_ids.insert(id.def_id.id);
-                    };
+                .ForeignLetDecl(_, _, _, _, _, _, id) then {
+                    foreign_def_ids.insert(id.def_id.id);
                 },
                 _ then {},
             };
@@ -2799,18 +2795,8 @@ given Monomorphizer {
                     let c_name = self.storage.context.get_cname(fn_id.def_id) or else name;
                     c_identifier_by_def_id.insert(fn_id.def_id.id, c_name);
                 },
-                .ForeignLetDecl(_, name, is_mutable, _, initializer, _, var_id) then {
-                    // 宏常量没有 C 实体，走普通 mangling 名；其余 foreign 变量
-                    // 用 C 名逐字（declared cname 优先）。
-                    let c_name = if initializer is .Some(_) and not is_mutable then {
-                        self.codegen_emitted_identifier_for_def(
-                            var_id.def_id,
-                            name,
-                            Set[UInt].new(),
-                        )
-                    } else {
-                        self.storage.context.get_cname(var_id.def_id) or else name
-                    };
+                .ForeignLetDecl(_, name, _, _, _, _, var_id) then {
+                    let c_name = self.storage.context.get_cname(var_id.def_id) or else name;
                     c_identifier_by_def_id.insert(var_id.def_id.id, c_name);
                 },
                 .ForeignTypeDecl(_, name, _, _, type_id) then {

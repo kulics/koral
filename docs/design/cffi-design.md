@@ -15,7 +15,8 @@
 > **CFFI 分四层：什么能过界、谁声明、名字怎么落、选择与构建怎么走。**
 > **过界的是封闭集合**——标量、裸指针、`type foreign`、`[N]T`、`foreign (A) -> R`；
 > 表达力缺口由 C shim 收，语言不为它们长能力。
-> **`let foreign` 是 C 符号声明**：无体 / 无值是引用，有体 / 有值是定义（宏常量 = 值绑定）。
+> **`let foreign` 是 C 符号声明**：无体 / 无值是引用，有体 / 有值是定义；
+> `mutable` 只管 Koral 侧写权限。
 > **C 名是 mangling 槽位的显式拼写**——字符串；外来词汇不进标识符。
 > **`#if … then … else …;` 是声明域的编译期分支**：封闭谓词、字符串值、自分界定界。
 > **manifest 收 `c_sources` 与 `platform` 覆盖层**：原生源文件随包走，进同一条 C 管线。
@@ -181,8 +182,8 @@ let main(): Int = {
 | `let foreign f(…): R = { … };` | **定义**（C ABI 导出函数） | `R f(…) { … }` | 已落地（P1） |
 | `let foreign mutable x: T;` | 引用（extern 可变量） | `extern T x;` | 已落地 |
 | `let foreign x: T;` | 引用（extern 只读量） | `extern T x;`（裸 extern，无 `const`） | 已落地 |
-| `let foreign mutable x: T = v;` | **定义**（C 变量） | `T x = v;` | 已落地（P1） |
-| `let foreign x: T = v;` | **C 宏常量的值绑定**（无存储、无符号） | 无实体；Koral 侧常量 | 已落地（P1） |
+| `let foreign mutable x: T = v;` | **定义**（C 可写变量） | `T x = v;` | 已落地（P1） |
+| `let foreign x: T = v;` | **定义**（C 变量，Koral 侧只读） | `T x = v;` | 已落地（P1，2026-12-08 收口） |
 
 规则：
 
@@ -201,25 +202,27 @@ let main(): Int = {
 - **引用形态一律发裸 `extern`**（`extern T x;`，无 `const`）：Koral 侧的可变性是语言层检查，
   不进入 C 声明——`extern const` 会与运行时的非 const 定义相撞（conflicting types）；
   `mutable` 只决定 Koral 侧能否赋值，不改 C 声明。
-- 宏常量是「C 世界的值」：值从 C 头文件复制，`mutable` 决定变量位有无存储——无存储即常量
-  （宏的对应物），有存储即 C 变量定义。C 的 `const` 全局**符号**暂缺位（「风险与未决」4）。
+- **定义形态总有 C 存储**：初值存在即发 `T x = v;`，访问进 C 直读路径，导出头发
+  `extern T x;`。是否 `mutable` 只改 Koral 的写检查，不改 C spelling / linkage。
+- **C 宏不是 C 实体**：宏没有链接名，不能由 `let foreign` 绑定。平台常量用普通
+  Koral `let` 配合 `#if` 保存，或让 C shim 导出真正的变量 / 函数。
 
 ### C. C 名槽位：外来词汇 = 字符串（已实施 P1）
 
 ```koral
 let foreign "CreateFileA" create_file_a(path: *UInt8, access: UInt32): UInt32;
 let foreign "GetLastError" get_last_error(): UInt32;
-let foreign "AF_INET6" af_inet6: Int32 = 10;
+let foreign "koral_feature_level" feature_level: Int32 = 10;
 ```
 
 - **拼写**：字符串写在 `foreign` 之后、Koral 名之前，是声明的一部分。这是 mangling 槽位的
   显式拼写（[`name-resolution.md`](name-resolution.md) 三个合法名字出口里的「C 改编」）——
   身份仍是 DefId，C 名只是改编结果。
-- **语义**：这条声明**在 C 世界的名字**。函数 / 全局量 = 链接名（进 `cname` 通路，codegen 已
-  「cname 优先、逐字使用」）；宏常量 = 宏名（对应标注，无实体）。可省略；省略 = Koral 名逐字
+- **语义**：这条声明**在 C 世界的名字**。函数 / 全局量都是链接名（进 `cname` 通路，codegen 已
+  「cname 优先、逐字使用」）。可省略；省略 = Koral 名逐字
   （现状兼容，std 的 `__koral_*` 绑定不动）——**但此时 Koral 名就是 C 名，必须是合法 C
   标识符**，否则报错要求给槽位（2026-11-07 收紧：此前派生名不校验，非法 C 一路漏到 clang）。
-- **覆盖面**：`let foreign`（函数、全局量、宏常量）与 **`type foreign`**（2026-11-07 起同一
+- **覆盖面**：`let foreign`（函数、全局量）与 **`type foreign`**（2026-11-07 起同一
   槽位）：结构体形态是 C 的 struct tag（`"timespec"` → `struct timespec`），不透明形态是 C
   类型自己的拼写（`"FILE"` → `FILE`）。带 C 名的不透明类型**归 C 侧声明**——导出头不代为
   typedef，shim 先 include 属主头；结构体照发前向声明（同 tag 同成员 = C11 6.2.7 兼容）。
@@ -317,7 +320,7 @@ let foreign "AF_INET6" af_inet6: Int32 = 10;
   （[`module-design.md`](module-design.md) §11.4 搁置的 feature 同一条线）。
 - **文本预处理器**（宏展开、`#define`）——不设。
 - **注解 / 属性系统**——不为条件编译开 `@` 类别。
-- **C 宏的链接**——宏无符号实体，不存在「绑定宏」；只有宏常量的值绑定（B 节）。
+- **C 宏的链接**——宏无符号实体，不存在「绑定宏」；平台值走普通 Koral 常量或 C shim。
 - **managed 类型跨界**（Koral `type`、闭包、托管引用）——按值或隔着指针都不行（A.1）。
 - **unsafe 块模型**（**2026-11-15 替换**）——旧规则「不设 `unsafe` 区块，危险性由类型拼写
   承担」已按公理 7 替换：危险性由**操作**承担，`unsafe { }` 块与 `let unsafe` 标记把关
@@ -369,7 +372,7 @@ let foreign "AF_INET6" af_inet6: Int32 = 10;
 - **同名互补写两个独立 `#if` 块（Cangjie / Rust 形态）**——否。它们没有 else 才那样写；Koral
   有分区，分区是唯一主流表达（公理 6），且检查纯语法、与目标无关。
 - **varargs 直接进封闭集合**——否。变长参数的类型位无法诚实表达；C shim 定参封装是既定逃生舱。
-- **C 宏直接绑定为符号**——不可能。宏无链接实体，只做值绑定（B 节）。
+- **C 宏直接绑定为符号**——不可能。宏无链接实体；复制值不是“绑定”。
 
 ## 风险与未决
 
@@ -381,9 +384,8 @@ let foreign "AF_INET6" af_inet6: Int32 = 10;
 3. **自定义条件（feature 轴）**：仓颉走 `--cfg` / `cfg.toml` 键值对；Koral 若引入，条件文法加
    `<pred-head> <cmp> <string>` 变体即可，但「同名分区」在开放轴上的形态与
    [`module-design.md`](module-design.md) §11.4 的 feature 一起过闸。
-4. **C `const` 全局符号缺位**：非 mutable + 有值已被宏常量占用，`extern const T x` 的**定义**
-   形态不可表达（声明形态同样只发裸 `extern`——可变性是语言层检查，见 B 节）；写 C shim 兜，
-   或将来给宏常量另立形态再腾位。
+4. **C `const` 全局符号缺位**：Koral 的 `mutable` 只控制写检查，生成 C 一律不加
+   `const`（声明同样发裸 `extern`）；需要 `extern const T x` 时写 C shim 兜。
 5. **`#if` 块内 `using` 的位置规则**（已随 P3 钉死）：「using 在文件顶部」按**逐列表递归**
    执行——文件与每个分支块各自「using 项在前、其它在后」，`#if` 整条按「（递归）含 `using`
    即 using 项」分类。检查是纯语法的；副作用是两条 mixed `#if` 选枝后可能翻转相对顺序
@@ -406,7 +408,7 @@ let foreign "AF_INET6" af_inet6: Int32 = 10;
 
 既有模型（A 节）已随两编译器与 std 落地。分期（细节与验收判据记入实现记录，不在此展开）：
 
-1. **P1 —— 声明语法**（已落地）：C 节（C 名槽位）+ B 节（体 / 值形态、宏常量）同一批文法改动；
+1. **P1 —— 声明语法**（已落地）：C 节（C 名槽位）+ B 节（体 / 值的存在性定方向）同一批文法改动；
    两编译器 + koralfmt + `grammar.bnf` + guide 同批；`ffi_foreign_body_error` 翻转，新增
    别名 / 导出 / 撞名差分用例。**随批收敛「风险与未决」1（Rune）。**
 2. **P2 —— 原生构建**（已落地）：E 节（`c_sources` / `platform` / 导出头 / driver 管线重构）；

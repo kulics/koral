@@ -299,33 +299,16 @@ given MIRLowerer {
                     );
                 },
                 .ForeignLetDecl(_, _, is_mutable, decl_type, initializer, _, identifier) then {
-                    // 宏常量（有初值 + 非 mutable）没有 C 实体：降级为普通全局量
-                    // （accessor + 初始化函数），与 LetDecl 同一条路。
-                    // 其余 foreign 变量是 C 直读的布局对象（cffi-design.md §B）。
-                    if (initializer is .Some(_)) and (not is_mutable) then {
-                        let init_function = self.make_global_initializer_symbol(identifier);
-                        global_var_entries.push(
-                            MIRGlobal.GlobalVariable(
-                                identifier,
-                                init_function,
-                                is_mutable,
-                                decl_type,
-                            ),
-                        );
-                    } else {
-                        // C 实体直读的 foreign 变量：存储归 C 侧管，编译器不给
-                        // 每变量锁（concurrency-design.md §对象锁语义的全局量
-                        // 落点只覆盖 Koral `let mutable` 全局量）。
-                        self.context.set_foreign_global(identifier.def_id);
-                        collected_globals.push(
-                            MIRGlobal.ForeignGlobalVariable(
-                                identifier,
-                                is_mutable,
-                                decl_type,
-                                initializer,
-                            ),
-                        );
-                    };
+                    // 所有 foreign 变量都直读 C 存储；初值只区分定义与引用。
+                    self.context.set_foreign_global(identifier.def_id);
+                    collected_globals.push(
+                        MIRGlobal.ForeignGlobalVariable(
+                            identifier,
+                            is_mutable,
+                            decl_type,
+                            initializer,
+                        ),
+                    );
                 },
                 .ForeignTypeDecl(_, _, fields, _, identifier) then {
                     when fields in {
@@ -576,22 +559,7 @@ given MIRLowerer {
                     .None() then {},
                 };
             },
-            .ForeignLetDecl(_, _, is_mutable, decl_type, initializer, _, identifier) then {
-                // 宏常量（有初值 + 非 mutable）按普通全局量初始化；foreign 变量的
-                // 初值是 C 静态初始化器，不进初始化函数。
-                if (initializer is .Some(init_expr)) and (not is_mutable) then {
-                    let init_function = self.make_global_initializer_symbol(identifier);
-                    self.pending_work_items.push(
-                        MIRFunctionWorkItem(
-                            init_function,
-                            List[TypedParam].new(),
-                            identifier.symbol_type,
-                            MIRFunctionKind.Global(),
-                            init_expr,
-                        ),
-                    );
-                };
-            },
+            .ForeignLetDecl(_, _, _, _, _, _, _) then {},
             .FunctionDecl(_, _, params, return_type, body, _, identifier) then {
                 if self.should_lower_function(identifier) then {
                     let kind = when self.program.concrete_callables_by_def_id.get(

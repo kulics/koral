@@ -218,20 +218,20 @@ public class Parser {
 
   /// Parse tuple destructuring: `let (binding1, binding2, ...) = expr`
   /// Each binding is: `_` | `[mutable] name [Type]` | `( nested, ... )`.
-  /// At least two slots. Nested slots expand to extra flat tuple lets of
+  /// A comma marks the tuple, so `(binding,)` is the one-slot form. Nested
+  /// slots expand to extra flat tuple lets of
   /// synthetic temps, spliced into the enclosing statement list.
   private func parseTupleVariableDeclaration(startSpan: SourceSpan) throws -> StatementNode {
     try match(.leftParen)
 
     var bindings: [PairBindingElement] = [try parsePairBindingElement()]
-    // At least two slots -- `(x)` is a parenthesized binding, not a tuple.
-    // The dedicated complaint matches koralc's.
+    // A comma is what distinguishes the tuple from a parenthesized binding.
     guard currentToken === .comma else {
       throw ParserError.rejectedConstruct(
         span: currentSpan, message: "Expected ',' in tuple let statement")
     }
     try match(.comma)
-    while true {
+    while currentToken !== .rightParen {
       bindings.append(try parsePairBindingElement())
       if currentToken === .comma {
         try match(.comma)
@@ -292,13 +292,17 @@ public class Parser {
   private func parsePairBindingElement() throws -> PairBindingElement {
     let elemSpan = currentSpan
 
-    // Nested tuple binding: `(a, (b, c))`. A parenthesized run of two or more
-    // slots is a nested `<tuple-binding>`; `(x)` is not a binding.
+    // Nested tuple binding: `(a, (b, c))`. `(x)` is not a binding, while
+    // `(x,)` is the one-slot tuple form.
     if currentToken === .leftParen {
       try match(.leftParen)
       var children: [PairBindingElement] = [try parsePairBindingElement()]
+      guard currentToken === .comma else {
+        throw ParserError.rejectedConstruct(
+          span: currentSpan, message: "Expected ',' in tuple binding")
+      }
       try match(.comma)
-      while true {
+      while currentToken !== .rightParen {
         children.append(try parsePairBindingElement())
         if currentToken === .comma {
           try match(.comma)

@@ -89,8 +89,8 @@ given MyBlob: Blob {
 
 - 标记位:函数声明(`FunctionDecl` / `IntrinsicFunctionDecl` / `ForeignFunctionDecl`)、
   外部全局量(`ForeignLetDecl`)、方法(`GivenMember`)、trait 需求(`TraitMember`)。
-- **变量拒绝**:`let unsafe x: T = v` 报错——变量不携带契约。foreign 宏常量
-  (有值 + 无 `mutable`)同样拒绝:它是编译期值,不是 C 状态。
+- **变量拒绝**:`let unsafe x: T = v` 报错——普通 Koral 变量不携带契约。
+  foreign 变量仍是 C 声明，可以带标记。
 - **实现与需求一致**:trait 需求标 `unsafe`,实现方法必须同标;反之亦然。
   不一致是错误(两条文案,见 F)。
 - 契约注释(`///` 谁担保什么、前置条件)是**约定**,写入 guide;注解机制不设
@@ -138,8 +138,7 @@ given MyBlob: Blob {
 | `let foreign f(…): R;` | 作者断言安全 | 安全上下文可直接调 |
 | `let unsafe foreign f(…): R = { … };`(导出定义) | 标记(Koral 侧调用契约) | 需 unsafe 上下文 |
 | `let unsafe foreign [mutable] x: T;`(extern 引用) | 标记 | 访问需 unsafe 上下文 |
-| `let foreign [mutable] x: T = v;`(C 变量定义) | 可选标记 | 按标记;不标 = 作者断言安全 |
-| `let foreign x: T = v;`(宏常量) | 无标记位(标了报错) | 恒安全(编译期值,无 C 状态) |
+| `let [unsafe] foreign [mutable] x: T = v;`(C 变量定义) | 可选标记 | 按标记;不标 = 作者断言安全 |
 
 - **"体/值的存在性定方向"是同一条铰链**(cffi §B 既有规则):有体/有值 = Koral
   实体,按普通契约走;无体/无值 = C 实体,安全位由作者逐条声明。
@@ -158,7 +157,6 @@ given MyBlob: Blob {
 Expected '{' after 'unsafe'
 'unsafe' must be written before 'foreign' / 'intrinsic'
 Cannot mark a variable 'unsafe': only function and foreign declarations carry safety contracts.
-Cannot mark a foreign constant 'unsafe': a macro constant is a compile-time value, not C state.
 Foreign function 'f' must be marked 'unsafe': its signature carries a raw pointer or C function pointer.
 Foreign variable 'x' must be marked 'unsafe': its type carries a raw pointer or C function pointer.
 ```
