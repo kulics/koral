@@ -211,7 +211,7 @@ let decl_report_name(d: CstDecl): String = when d in {
             .None() then "let",
         }
     },
-    .Type(_, _, _, _, _, _, _, _, name, _) or .Trait(_, _, _, _, name, _, _, _, _) or .Var(_, _, _, name, _)
+    .CompileTimeLet(_, _, _, name, _, _, _) or .Type(_, _, _, _, _, _, _, _, name, _) or .Trait(_, _, _, _, name, _, _, _, _) or .Var(_, _, _, name, _)
     or .TraitMethod(_, _, _, name, _, _, _, _) then name.to_string(),
     .Given(_, _, _, _, target, _, trait_type, _, _, _) then {
         when trait_type in {
@@ -278,7 +278,7 @@ let collect_decl(
 
     when d in {
         .Func(_, _, _, _, _, _, _, _, _, _, _, _, _, _) or .ForeignDecl(_, _, _, _, _, _, _, _, _, _, _, _)
-        or .Var(_, _, _, _, _) then {
+        or .Var(_, _, _, _, _) or .CompileTimeLet(_, _, _, _, _, _, _) then {
             api.free_functions.push(Decl(docs, render_signature(d)));
         },
         .Type(_, _, _, _, _, _, _, _, _, _) then {
@@ -531,6 +531,19 @@ let run_self_test(): Void = {
     };
     t.contains("function signature", function_text, "public let add(a: Int, b: Int): Int;");
     t.not_contains("function body is not shown", function_text, "return");
+
+    let compile_time_text = render_all(
+        "/// Exported closed literal.\n" + "public #let answer:Int=42;\n" + "#let private_value: Int = 1;\n",
+    ) or let e in {
+        eprintln("SELF-TEST FAIL: could not render #let: \(e.message())");
+        exit(1);
+    };
+    t.contains(
+        "#let keeps its public literal signature",
+        compile_time_text,
+        "public #let answer: Int = 42;",
+    );
+    t.not_contains("#let keeps private values private", compile_time_text, "private_value");
 
     // A declaration that is not `public` is not part of the public API. A
     // `given` has no access modifier, but it is shown only for a type a

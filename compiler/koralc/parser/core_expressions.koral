@@ -1163,6 +1163,28 @@ given Parser {
     parse_pattern_primary(self, stop_on_in: Bool): Result[PatternNode] = {
         let start = self.current();
 
+        if self.current().kind is .EqualEqual() or is .NotEqual() then {
+            let is_negated = self.current().kind is .NotEqual();
+            self.advance();
+            let name_token = self.current();
+            let name = self.expect_identifier("#let pattern") or return;
+            if not self.is_valid_value_name(name) then {
+                return .Error(
+                    self.parser_error_at(
+                        self.invalid_variable_name_error(name),
+                        name_token,
+                    ),
+                );
+            };
+            return .Ok(
+                PatternNode.CompileTimeLiteral(
+                    name,
+                    is_negated,
+                    self.span_from_start(start),
+                ),
+            );
+        };
+
         when self.current().kind in {
             .Eof() then {
                 return .Error(self.parser_error("Unexpected EOF while parsing pattern"));

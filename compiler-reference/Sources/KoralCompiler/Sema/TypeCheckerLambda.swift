@@ -534,7 +534,7 @@ extension TypeChecker {
       collectPatternBindingNames(right, into: &names)
     case .notPattern(let inner, _):
       collectPatternBindingNames(inner, into: &names)
-    case .booleanLiteral, .integerLiteral, .negativeIntegerLiteral, .floatLiteral, .stringLiteral, .runeLiteral, .wildcard, .comparisonPattern, .traitObjectType, .restPattern, .nullLiteral:
+    case .booleanLiteral, .integerLiteral, .negativeIntegerLiteral, .floatLiteral, .stringLiteral, .runeLiteral, .wildcard, .comparisonPattern, .traitObjectType, .compileTimeLiteralPattern, .restPattern, .nullLiteral:
       break
     }
   }

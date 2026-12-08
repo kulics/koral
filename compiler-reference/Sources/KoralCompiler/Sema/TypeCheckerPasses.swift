@@ -1319,10 +1319,8 @@ extension TypeChecker {
   /// - Parameter isStdLib: Whether this declaration is from the standard library
   func collectTypeDefinition(_ decl: GlobalNode, isStdLib: Bool = false) throws {
     switch decl {
-    case .usingDeclaration:
+    case .usingDeclaration, .compileTimeLetDeclaration:
       // Using declarations are handled separately, skip here
-      return
-
       return
       
     case .traitDeclaration(let name, let isSendable, let typeParameters, let superTraits, let methods, let access, let span, let nameSpan):
@@ -3321,6 +3319,114 @@ extension TypeChecker {
       defId: entry.defId, type: .error, kind: entry.variableKind, isMutable: entry.isMutable)
   }
 
+  private func checkCompileTimeLetDeclaration(
+    name: String,
+    typeNode: TypeNode,
+    value: ExpressionNode,
+    access: AccessModifier,
+    span: SourceSpan,
+    nameSpan: SourceSpan
+  ) throws {
+    self.currentSpan = span
+    let type = try resolveTypeNode(typeNode)
+    try assertNotOpaqueValueType(type, span: span)
+    try assertNoBorrowedReferenceType(type, context: "#let type", span: span)
+    try validateSignatureTypeVisibility(
+      symbolName: name, symbolAccess: access,
+      signatureTypes: [type], span: nameSpan)
+
+    var typedValue = try inferTypedExpression(value, expectedType: type)
+    typedValue = try coerceLiteral(typedValue, to: type, span: value.span)
+    if typedValue.type != .never && typedValue.type != .error && type != .error
+      && typedValue.type != type {
+      throw SemanticError.typeMismatch(
+        expected: type.description, got: typedValue.type.description)
+    }
+    guard let literal = compileTimeLiteral(from: value, typed: typedValue) else {
+      throw SemanticError(
+        .generic("#let initializer must be a single closed literal"),
+        span: value.span)
+    }
+
+    if hasConflictingGlobalDefinition(
+      name: name, access: access, sourceFile: currentSourceFile) {
+      throw SemanticError.duplicateDefinition(name, span: nameSpan)
+    }
+    if access == .private {
+      currentScope.definePrivateSymbol(
+        name, sourceFile: currentSourceFile, type: type,
+        mutable: false, modulePath: currentModulePath)
+    } else {
+      currentScope.defineWithModulePath(
+        name, type, mutable: false,
+        modulePath: currentModulePath, access: access)
+    }
+
+    guard let defId = declaredDefIdForCurrentGlobal(name: name, access: access) else {
+      throw SemanticError(
+        .generic("Missing declaration identity for #let '\(name)'"),
+        span: nameSpan)
+    }
+    context.setCompileTimeLiteral(defId, literal)
+  }
+
+  func compileTimeLiteral(
+    from source: ExpressionNode,
+    typed: TypedExpressionNode
+  ) -> CompileTimeLiteral? {
+    switch source {
+    case .integerLiteral(let value, _):
+      return .integer(value: value, type: typed.type)
+    case .floatLiteral(let value, _):
+      return .float(value: value, type: typed.type)
+    case .booleanLiteral(let value, _):
+      return .boolean(value)
+    case .stringLiteral(let value, _):
+      return .string(value: value, type: typed.type)
+    case .runeLiteral(let value, _):
+      guard let scalar = singleRuneCodePoint(from: value) else {
+        return nil
+      }
+      if typed.type == .uint8 {
+        return .integer(value: String(scalar), type: typed.type)
+      }
+      return .rune(value: String(scalar), type: typed.type)
+    case .nullLiteral:
+      return .nullPointer(type: typed.type)
+    default:
+      return nil
+    }
+  }
+
+  func typedExpression(
+    for literal: CompileTimeLiteral,
+    span: SourceSpan
+  ) -> TypedExpressionNode {
+    switch literal {
+    case .integer(let value, let type):
+      return .integerLiteral(value: value, type: type)
+    case .float(let value, let type):
+      return .floatLiteral(value: value, type: type)
+    case .boolean(let value):
+      return .booleanLiteral(value: value, type: .bool)
+    case .string(let value, let type):
+      return .stringLiteral(value: value, type: type)
+    case .rune(let scalar, let type):
+      guard case .structure(let runeDefId) = type else {
+        fatalError("#let rune literal carried a non-nominal type")
+      }
+      let name = context.getName(runeDefId) ?? "Rune"
+      let runeSymbol = makeLocalSymbol(name: name, type: type, kind: .type)
+      return .typeConstruction(
+        identifier: runeSymbol,
+        typeArgs: nil,
+        arguments: [.integerLiteral(value: scalar, type: .uint32)],
+        type: type)
+    case .nullPointer(let type):
+      return .intrinsicCall(.nullPtr(resultType: type))
+    }
+  }
+
   func checkGlobalDeclaration(_ decl: GlobalNode) throws -> TypedGlobalNode? {
     // A declaration body is a fresh function scope: `break` / `continue` must not
     // see a loop (or a defer) left behind by a previously checked declaration.
@@ -3465,6 +3571,12 @@ extension TypeChecker {
       return .globalEnumDeclaration(
         identifier: makeGlobalSymbol(name: name, type: type, kind: .type, access: access), cases: enumCases)
 
+    case .compileTimeLetDeclaration(let name, let typeNode, let value, let access, let span, let nameSpan):
+      try checkCompileTimeLetDeclaration(
+        name: name, typeNode: typeNode, value: value,
+        access: access, span: span, nameSpan: nameSpan)
+      return nil
+
     case .globalVariableDeclaration(let name, let typeNode, let value, let isMut, let access, let span, let nameSpan):
       self.currentSpan = span
       // For private variables, allow same name in different files
@@ -3542,6 +3654,7 @@ extension TypeChecker {
               expectedType = .error
             }
           }
+
         }
 
         // Type-check the initializer, passing expected type for inference/coercion.
@@ -3714,6 +3827,13 @@ extension TypeChecker {
       // Koral mutability. The parser has already limited it to a C constant.
       var typedInit: TypedExpressionNode? = nil
       if let initializer {
+        if case .identifier(let name, _) = initializer,
+           compileTimeLiteralReference(named: name) == nil {
+          throw SemanticError(
+            .generic(
+              "Foreign variable initializer '\(name)' must name a #let literal (foreign variable initializer must be a constant literal for C static initialization)"),
+            span: initializer.span)
+        }
         let checked = try coerceLiteral(
           inferTypedExpression(initializer, expectedType: type), to: type)
         if checked.type != .never && checked.type != .error && type != .error && checked.type != type {

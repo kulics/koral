@@ -353,7 +353,8 @@ public class Parser {
   // MARK: - Default Value Parsing
 
   /// Parse a default value literal for a named parameter.
-  /// Supported literals: integer, float, bool, string, rune, empty collection ([]), full-range (..)
+  /// Supported values: a closed literal, a #let name, an empty collection
+  /// ([]), or a full-range (..).
   /// A leading `-` is accepted for numeric literals (`x: Int = -1`), and a
   /// VALUE-LESS enum construction (`Enum.Case()` / `.Case()`) is a literal too.
   func parseDefaultValueLiteral() throws -> ExpressionNode {
@@ -409,6 +410,18 @@ public class Parser {
       try match(.dot)
       return try parseDefaultEnumCaseTail(typeName: nil, startSpan: startSpan)
     case .identifier(let typeName):
+      if isValidVariableName(typeName) {
+        try match(.identifier(typeName))
+        guard currentToken === .comma || currentToken === .rightParen
+          || currentToken === .rightBrace || currentToken === .semicolon
+          || currentToken === .eof else {
+          throw ParserError.unexpectedToken(
+            span: currentSpan,
+            got: currentToken.description,
+            expected: "a literal default value (number, bool, string, rune, [], range, null, or enum case)")
+        }
+        return .identifier(typeName, span: startSpan)
+      }
       // `Enum.Case()` -- a value-less enum construction, built in the same
       // shape the expression parser produces for it.
       guard isValidTypeName(typeName) else {

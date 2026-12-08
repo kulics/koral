@@ -216,6 +216,7 @@ public type mutable FunctionParamSpec(
 public type DefaultLiteralShape {
     EnumConstruction(type_name: Option[String], case_name: String),
     StaticCall(type_name: String, method_name: String, value_key: String),
+    CompileTimeLiteral(name: String),
 };
 
 given DefaultLiteralShape: Eq {
@@ -230,6 +231,10 @@ given DefaultLiteralShape: Eq {
         },
         .StaticCall(a_t, a_m, a_v) then when other in {
             .StaticCall(b_t, b_m, b_v) then a_t == b_t and a_m == b_m and a_v == b_v,
+            _ then false,
+        },
+        .CompileTimeLiteral(a_n) then when other in {
+            .CompileTimeLiteral(b_n) then a_n == b_n,
             _ then false,
         },
     };
@@ -252,6 +257,9 @@ public type SignatureNamedUse(resolved: Type, name: String, span: SourceSpan);
 /// 校验是复用前的第二道闸。
 public let default_literal_shape_of(expr: Expr): Option[DefaultLiteralShape] = {
     return when expr in {
+        .Identifier(name, _) then Option[DefaultLiteralShape].Some(
+            DefaultLiteralShape.CompileTimeLiteral(name),
+        ),
         .Call(callee, args, _) then {
             when callee in {
                 .MemberPath(base, path, _) then {
@@ -574,7 +582,19 @@ public type mutable DefIdMap(
     // 锁（concurrency-design.md §对象锁语义的全局量落点只覆盖 Koral 的
     // `let mutable` 全局量）。
     mutable foreign_globals: Set[UInt],
+    // `#let` 的闭合字面量载荷。缺席表示普通运行期 let；有值不意味着
+    // 声明带运行时全局对象。
+    mutable compile_time_literals: Dict[UInt, CompileTimeLiteral],
 );
+
+public type CompileTimeLiteral {
+    Integer(value: String, literal_type: Type),
+    Float(value: String, literal_type: Type),
+    Boolean(value: Bool),
+    StringLiteral(value: String, literal_type: Type),
+    Rune(value: String, literal_type: Type),
+    NullPointer(literal_type: Type),
+};
 
 given DefIdMap {
     public new(): DefIdMap = {
@@ -615,6 +635,7 @@ given DefIdMap {
             Set[UInt].new(),
             Dict[UInt, Sendability].new(),
             Set[UInt].new(),
+            Dict[UInt, CompileTimeLiteral].new(),
         );
     };
 
@@ -1143,6 +1164,18 @@ given DefIdMap {
 
     public is_foreign_global(self, id: DefId): Bool = {
         return self.foreign_globals.contains(id.id);
+    };
+
+    public set_compile_time_literal(
+        self,
+        id: DefId,
+        literal: CompileTimeLiteral,
+    ): Void = {
+        self.compile_time_literals.insert(id.id, literal);
+    };
+
+    public compile_time_literal(self, id: DefId): Option[CompileTimeLiteral] = {
+        return self.compile_time_literals.get(id.id);
     };
 
     // ── C 名称映射 ───────────────────────────────────────────────────────

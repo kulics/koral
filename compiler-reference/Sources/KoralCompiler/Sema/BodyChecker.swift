@@ -107,6 +107,15 @@ public class BodyChecker: CompilerPass {
             try checker.registerPendingGlobalInit(decl, isStdLib: isStdLib)
         }
 
+        // `#let` payloads are declaration facts, not runtime globals. Set all
+        // of them before any ordinary initializer or body can observe one.
+        for entry in declarations {
+            if case .compileTimeLetDeclaration = entry.decl {
+                try checkDeclarationEntry(entry)
+            }
+        }
+        checker.checkDeferredDefaultLiterals()
+
         // Pass 3 is two phases, and the split is semantic -- it is the rule
         // the bootstrap gives a reader: a global initializer may name any
         // global (a forward reference initializes on first access at run
@@ -118,7 +127,9 @@ public class BodyChecker: CompilerPass {
         // Phase 3a: everything whose checking IS definition -- global values
         // (initializer included), types, foreign entries -- in node order, so
         // initializer side effects and diagnostics keep their order.
-        for (_, entry) in declarations.enumerated() where !isBodyBearingDeclaration(entry.decl) {
+        for (_, entry) in declarations.enumerated()
+          where !isBodyBearingDeclaration(entry.decl)
+            && !isCompileTimeLetDeclaration(entry.decl) {
             try checkDeclarationEntry(entry)
         }
 
@@ -148,6 +159,13 @@ public class BodyChecker: CompilerPass {
         default:
             return false
         }
+    }
+
+    private func isCompileTimeLetDeclaration(_ decl: GlobalNode) -> Bool {
+        if case .compileTimeLetDeclaration = decl {
+            return true
+        }
+        return false
     }
 
     private func checkDeclarationEntry(

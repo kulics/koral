@@ -5,6 +5,87 @@ import Foundation
 
 extension TypeChecker {
 
+  func compileTimeLiteralReference(named name: String) -> CompileTimeLiteral? {
+    guard let defId = currentScope.lookup(name, sourceFile: currentSourceFile) else {
+      return nil
+    }
+    return context.getCompileTimeLiteral(defId)
+  }
+
+  private func typedPattern(
+    for literal: CompileTimeLiteral,
+    subjectType: Type,
+    span: SourceSpan
+  ) throws -> TypedPattern {
+    switch literal {
+    case .integer(let value, _):
+      if !subjectType.isIntegerType {
+        throw SemanticError(.typeMismatch(
+          expected: "integer type", got: subjectType.description), span: span)
+      }
+      if value.hasPrefix("-") {
+        switch subjectType {
+        case .uint, .uint8, .uint16, .uint32, .uint64,
+             .wrappingUInt, .wrappingUInt8, .wrappingUInt16,
+             .wrappingUInt32, .wrappingUInt64:
+          throw SemanticError(
+            .generic("Negative integer literal cannot match unsigned type"),
+            span: span)
+        default:
+          break
+        }
+      }
+      return .integerLiteral(value: value)
+    case .float(let value, _):
+      if !isFloatType(subjectType) {
+        throw SemanticError(.typeMismatch(
+          expected: "Float32 or Float64", got: subjectType.description),
+          span: span)
+      }
+      return .floatLiteral(value: value)
+    case .boolean(let value):
+      if subjectType != .bool {
+        throw SemanticError(.typeMismatch(
+          expected: "Bool", got: subjectType.description), span: span)
+      }
+      return .booleanLiteral(value: value)
+    case .string(let value, _):
+      if !isStringType(subjectType) {
+        throw SemanticError(.typeMismatch(
+          expected: "String", got: subjectType.description), span: span)
+      }
+      return .stringLiteral(value: value)
+    case .rune(let scalar, _):
+      if isRuneType(subjectType) {
+        return .integerLiteral(value: scalar)
+      }
+      if subjectType == .uint8,
+         let codePoint = UInt32(scalar),
+         codePoint <= 127 {
+        return .integerLiteral(value: scalar)
+      }
+      throw SemanticError(.typeMismatch(
+        expected: "Rune or UInt8", got: subjectType.description), span: span)
+    case .nullPointer:
+      var subject = subjectType
+      switch subject {
+      case .reference(let inner), .mutableReference(let inner),
+           .borrowedReference(let inner), .mutableBorrowedReference(let inner):
+        subject = inner
+      default:
+        break
+      }
+      switch subject {
+      case .pointer, .mutablePointer:
+        return .nullLiteral(resultType: subject)
+      default:
+        throw SemanticError(
+          .typeMismatch(expected: subjectType.description, got: "null"),
+          span: span)
+      }
+    }
+  }
+
   func resolveTraitObjectPatternTargetType(
     _ targetTypeNode: TypeNode,
     subjectType: Type,
@@ -190,6 +271,15 @@ extension TypeChecker {
     case .weakBinding(let name, _, let span):
       // Handled above; unreachable here.
       throw SemanticError(.generic("Weak binding '?\(name)' is not valid here"), span: span)
+
+    case .compileTimeLiteralPattern(let name, let negated, let span):
+      guard let literal = compileTimeLiteralReference(named: name) else {
+        throw SemanticError(.generic(
+          "Pattern target '\(name)' is not a #let literal"), span: span)
+      }
+      let pattern = try typedPattern(
+        for: literal, subjectType: subjectType, span: span)
+      return (negated ? .notPattern(pattern: pattern) : pattern, [])
 
     case .traitObjectType(let targetType, let span):
       let resolvedTarget = try resolveTraitObjectPatternTargetType(targetType, subjectType: subjectType, span: span)

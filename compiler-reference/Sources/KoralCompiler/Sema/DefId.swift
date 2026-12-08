@@ -1038,6 +1038,17 @@ public class DefIdMap {
     /// lock (concurrency-design.md's global-slot lock covers Koral
     /// `let mutable` globals only).
     private var foreignGlobals: Set<UInt64> = []
+    /// Closed literal payloads declared by `#let`. Absence means the symbol is
+    /// an ordinary runtime let, not that its initializer has not been scanned.
+    private var compileTimeLiterals: [UInt64: CompileTimeLiteral] = [:]
+
+    public func setCompileTimeLiteral(_ defId: DefId, _ literal: CompileTimeLiteral) {
+        compileTimeLiterals[defId.id] = literal
+    }
+
+    public func getCompileTimeLiteral(_ defId: DefId) -> CompileTimeLiteral? {
+        return compileTimeLiterals[defId.id]
+    }
 
     public func setForeignGlobal(_ defId: DefId) {
         foreignGlobals.insert(defId.id)

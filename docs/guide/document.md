@@ -214,6 +214,41 @@ Identifiers are names given to variables, functions, types, etc. The naming rule
 - Same-name declarations must be partitioned across the branches of one `#if … else …` — one per side. Two declarations that can coexist are a duplicate declaration; an unconditional declaration may never share a name with a conditional one. The check is pure syntax: no build target turns a passing file red.
 - `using` may appear inside a branch block (conditional imports). A `#if` that contains a `using` belongs to the file's using region — the same "imports first" rule as at top level.
 
+### Compile-Time Literals (`#let`)
+
+Koral lets a developer explicitly publish a closed literal with a module-level
+`#let`. The type is required, and the initializer is exactly one integer, float,
+boolean, string, rune, or null-pointer literal; numeric literals may be
+negative. There is no compile-time expression evaluator behind the spelling:
+operators, calls, enum construction, duration sugar, and references to another
+`#let` are not accepted.
+
+```koral
+public #let default_buffer_size: Int = 4096;
+#let no_file: *CFile = null;
+
+let open_file(buffer_size: Int = default_buffer_size): Int = buffer_size;
+```
+
+`#let` is still an ordinary value wherever a literal is useful. A use in an
+expression inlines its typed literal; it also works in parameter or field
+defaults and in the static initializer of a `let foreign` variable. It has no
+runtime global storage, so it cannot be assigned, mutated, or addressed.
+`public #let` keeps the literal in the public signature and makes it available
+through `using` exactly like another public value. It can be declared inside a
+`#if` branch as one of the selected global declarations.
+
+Use `#let` when “this public value is a closed literal” is part of the intended
+contract — in particular when code should pin it in a pattern, print it in an
+API signature, or reuse it in a C static initializer. Use ordinary `let` when
+the value has an initializer, runtime identity, or ordinary global-variable
+semantics. The compiler never upgrades a `let` to `#let`; the choice belongs to
+the declaration author.
+
+`#let` is deliberately not a constant-expression or const-generic system. Its
+name cannot supply an array length or a type argument, and it is not available
+inside the `#if` predicate grammar.
+
 ### Values and Literals
 
 We only need a few simple basic types to carry out most of the work.
@@ -2450,6 +2485,7 @@ Supported patterns include:
 
 - Wildcard pattern: `_` (matches any value)
 - Literal patterns: `1`, `-5`, `1.5`, `-2.25`, `"abc"`, `'a'`, `true` (negative numeric literals such as `-5` are supported)
+- Compile-time literal patterns: `== name`, `!= name`, where `name` resolves to a `#let`; `!=` is the negated form
 - Variable binding patterns: `x` (matches any value and binds to x), `mutable x` (mutable binding)
 - Comparison patterns: `> 5`, `< 0`, `>= 10`, `<= -1`, `> 1.5`, `>= 'a'`
 - Struct destructuring patterns: `Point(x, y)`, `Rect(Point(a, b), w, h)`
@@ -2473,6 +2509,12 @@ comparison bound follows the same kind rule: `> 1` is an integer
 bound, `> 1.0` a float one, `> 'a'` a rune one (compared by code point). A
 bound may lie outside the subject's domain (`>= -1` on `UInt8` matches
 everything).
+
+The pin spelling disambiguates a `#let` from an ordinary binding: in
+`when value in { x then … }`, `x` binds; to test a `#let` named `x`, write
+`when value in { == x then … }`. Referencing an ordinary `let`, foreign
+variable, local, or missing name with `==` / `!=` is an error. The pinned value
+must obey the same literal kind rules as the direct literal it expands to.
 
 Destructuring follows exactly the call rules: a field declared named must be
 matched by label, and a field declared positional must not be.
@@ -4004,14 +4046,16 @@ let foreign mutable counter: Int32 = 0;      // definition: C variable (static i
 let foreign "koral_feature_level" feature_level: Int32 = 10; // definition: read-only in Koral
 ```
 
-- An initializer must be a **constant literal** (optionally negated / `null`) —
-  C static initializers are constant expressions.
+- An initializer must be a **closed C-representable literal** (optionally
+  negated / `null`) or a bare name that resolves to a suitable `#let`. The
+  `#let` is inlined to its literal; ordinary globals do not become C static
+  initializers.
 - With an initializer, `let foreign` emits the C variable definition and its
   C name is visible to linked C code whether or not the Koral binding is
   mutable. Without an initializer it emits an `extern` reference.
 - A C preprocessor macro has no link symbol and cannot be named by
-  `let foreign`. Mirror a platform-selected value with an ordinary Koral
-  `let`, or export an actual C object through a shim.
+  `let foreign`. Mirror a platform-selected closed value with `#let` inside
+  `#if`, or export an actual C object through a shim.
 
 #### Boundary Types
 

@@ -86,6 +86,8 @@ extension TypeChecker {
   /// takes the normal path. Never a silent mis-fill.
   func defaultLiteralShape(_ expr: ExpressionNode) -> DefaultLiteralShape? {
     switch expr {
+    case .identifier(let name, _):
+      return .compileTimeLiteral(name: name)
     case .call(let callee, let arguments, _):
       guard arguments.isEmpty,
             case .memberPath(let base, let path, _) = callee else {
@@ -146,6 +148,38 @@ extension TypeChecker {
     against paramType: Type,
     contextName: String
   ) {
+    let key = defaultLiteralCheckKey(defaultExpr.span)
+    if case .identifier(let name, _) = defaultExpr {
+      if settledDefaultLiteralCheckKeys.contains(key) {
+        return
+      }
+      if compileTimeLiteralReference(named: name) == nil {
+        if !checkingDeferredDefaultLiterals {
+          if pendingDefaultLiteralCheckKeys.insert(key).inserted {
+            deferredDefaultLiteralChecks.append(
+              DeferredDefaultLiteralCheck(
+                key: key,
+                expression: defaultExpr,
+                parameterType: paramType,
+                contextName: contextName,
+                scope: currentScope,
+                sourceFile: currentSourceFile,
+                currentFileName: currentFileName,
+                modulePath: currentModulePath,
+                packageID: currentPackageID,
+                isStdLib: isCurrentDeclStdLib
+              )
+            )
+          }
+          return
+        }
+        _ = try? handleError(SemanticError(
+          .generic(
+            "Default value '\(name)' must name a #let literal (expected a literal default value)"),
+          span: defaultExpr.span))
+        return
+      }
+    }
     do {
       var typed = try inferTypedExpression(defaultExpr, expectedType: paramType)
       typed = try coerceLiteral(typed, to: paramType, span: defaultExpr.span)
@@ -167,6 +201,48 @@ extension TypeChecker {
         .generic("Invalid default value for '\(contextName)': \(error)"),
         span: defaultExpr.span))
     }
+  }
+
+  func checkDeferredDefaultLiterals() {
+    let pending = deferredDefaultLiteralChecks
+    deferredDefaultLiteralChecks.removeAll()
+    checkingDeferredDefaultLiterals = true
+    defer { checkingDeferredDefaultLiterals = false }
+
+    for record in pending {
+      let savedScope = currentScope
+      let savedSourceFile = currentSourceFile
+      let savedFileName = currentFileName
+      let savedModulePath = currentModulePath
+      let savedPackageID = currentPackageID
+      let savedIsStdLib = isCurrentDeclStdLib
+
+      currentScope = record.scope
+      currentSourceFile = record.sourceFile
+      currentFileName = record.currentFileName
+      currentModulePath = record.modulePath
+      currentPackageID = record.packageID
+      isCurrentDeclStdLib = record.isStdLib
+      checkDeclaredDefaultLiteral(
+        record.expression,
+        against: record.parameterType,
+        contextName: record.contextName
+      )
+      settledDefaultLiteralCheckKeys.insert(record.key)
+      pendingDefaultLiteralCheckKeys.remove(record.key)
+
+      currentScope = savedScope
+      currentSourceFile = savedSourceFile
+      currentFileName = savedFileName
+      currentModulePath = savedModulePath
+      currentPackageID = savedPackageID
+      isCurrentDeclStdLib = savedIsStdLib
+    }
+  }
+
+  private func defaultLiteralCheckKey(_ span: SourceSpan) -> String {
+    let file = span.fileName ?? currentSourceFile
+    return "\(file):\(span.start.line):\(span.start.column):\(span.end.line):\(span.end.column)"
   }
 
   /// Do two scopes cover a common receiver?

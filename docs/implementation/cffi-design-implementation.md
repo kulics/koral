@@ -312,3 +312,22 @@ P1 原记录保留当时的实现史；其中“有值 + 非 mutable = C 宏常�
 
 验收入口仍是 `bash scripts/verify.sh` 的 seed、bootstrap、fixed-point、stage2、
 差分、运行时与工具链全链。
+
+## 显式闭合字面量 `#let`（2026-12-09）
+
+- `#let` 只住模块声明域，要求显式类型，右值是一个闭合的整数 / 浮点 /
+  bool / string / rune / null literal。它不建立依赖图、求值器或常量泛型；
+  普通表达式位与默认值位均内联为定型字面量，AST/MIR 中不生成运行时全局量。
+- `DefIdMap` 保存 `CompileTimeLiteral` metadata。公开模块接口和跨模块使用仍走
+  符号身份；pattern 与默认参数无需扫描初始化器或重新解析用户表达式。
+- pattern 新增 `== name` / `!= name`：前者钉住 `#let`，后者降到现有 `not`
+  pattern；裸小写标识符仍是绑定。普通运行期 let、foreign 变量与局部量不是 pin。
+- foreign 变量静态初值白名单增加“单个 `#let` 名”：sema 先将它内联为类型化字面量，
+  codegen 仍只看到既有 literal 形态。普通全局变量在同槽位报错。
+- `std/net/ffi.koral` 的三平台 socket numeric table 改用 `#if` 内 `#let`，作为
+  真实标准库消费面；原先“平台宏值复制”语义不再伪装成带初始化函数的普通全局量。
+- `toolchain/koral-syntax` 同步 CST、formatter、声明签名打印与 parser parity；
+  `public #let` 的公开签名保留 `= literal`，因为字面量就是接口契约的一部分。
+- 回归面覆盖普通表达式、`is` / `when` pin、所有六类字面量、负数 / null raw subject、
+  parameter / field default、foreign 静态初值、跨模块 public `#let`、
+  `#if` 分区、赋值 / 取址拒绝、非 literal / 依赖 / ordinary-let 负例与 formatter 往返。

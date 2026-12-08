@@ -564,6 +564,35 @@ given TypeChecker {
         context_name: String,
         scope: Option[Scope],
     ): Void = {
+        let default_span = expr_span(default_expr);
+        when default_expr in {
+            .Identifier(_, _) then {
+                if self.storage.settled_default_literal_spans.contains(default_span) then {
+                    return;
+                };
+                if not self.storage.resolving_deferred_defaults then {
+                    if not self.storage.pending_default_literal_spans.contains(
+                        default_span,
+                    ) then {
+                        self.storage.pending_default_literal_spans.insert(default_span);
+                        self.storage.deferred_default_literals.push(
+                            DeferredDefaultLiteralCheck(
+                                default_expr,
+                                param_type,
+                                context_name,
+                                scope,
+                                self.storage.file_path,
+                                self.storage.module_path,
+                                self.storage.package_id,
+                                default_span,
+                            ),
+                        );
+                    };
+                    return;
+                };
+            },
+            _ then {},
+        };
         let typed = when scope in {
             .Some(sc) then self.check_expr_scoped_ref(
                 default_expr,
@@ -574,6 +603,18 @@ given TypeChecker {
                 default_expr,
                 Option[Type].Some(param_type),
             ),
+        };
+        when default_expr in {
+            .Identifier(name, span) then {
+                if typed.expr_kind is .Variable(_) then {
+                    self.push_diagnostic_at_span(
+                        "Default value '\(name)' must name a #let literal (expected a literal default value)",
+                        span,
+                    );
+                    return;
+                };
+            },
+            _ then {},
         };
         // 定型不出（未知型）时内部已报过诊断，不再叠加；型对不上才是新错。
         when typed.expr_type in {
@@ -598,6 +639,39 @@ given TypeChecker {
                 );
             },
             .None() then {},
+        };
+    };
+
+    public check_deferred_default_literals(self): Void = {
+        let pending = self.storage.deferred_default_literals;
+        self.storage.deferred_default_literals = List[DeferredDefaultLiteralCheck].new();
+        self.storage.resolving_deferred_defaults = true;
+        defer {
+            self.storage.resolving_deferred_defaults = false;
+        };
+        for record in pending then {
+            let saved_file_path = self.storage.file_path;
+            let saved_module_path = self.storage.module_path;
+            let saved_package_id = self.storage.package_id;
+            let saved_scope = self.storage.current_scope;
+            self.storage.file_path = record.file_path;
+            self.storage.module_path = record.module_path;
+            self.storage.package_id = record.package_id;
+            self.storage.current_scope = record.scope or else self.storage.global_scope;
+            self.install_name_resolution_context();
+            self.check_declared_default_literal(
+                record.expression,
+                record.parameter_type,
+                record.context_name,
+                record.scope,
+            );
+            self.storage.settled_default_literal_spans.insert(record.span);
+            self.storage.pending_default_literal_spans.remove(record.span);
+            self.storage.file_path = saved_file_path;
+            self.storage.module_path = saved_module_path;
+            self.storage.package_id = saved_package_id;
+            self.storage.current_scope = saved_scope;
+            self.install_name_resolution_context();
         };
     };
 

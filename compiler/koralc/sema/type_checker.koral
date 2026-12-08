@@ -95,6 +95,10 @@ type mutable TypeCheckerStorage(
     /// 形态，名字绝不在调用方作用域里重解析（那里可能有类型形参把枚举名
     /// 遮住）。
     mutable typed_default_literals: Dict[SourceSpan, DefaultLiteralRecord],
+    mutable deferred_default_literals: List[DeferredDefaultLiteralCheck],
+    mutable pending_default_literal_spans: Set[SourceSpan],
+    mutable settled_default_literal_spans: Set[SourceSpan],
+    mutable resolving_deferred_defaults: Bool,
     /// trait 需求签名的「名字是外来类型」用例表（键 "trait#<声明id>#<方法名>"）。
     /// 定义期记录（型身份在定义域定型），用点物化签名时按调用方文件的
     /// using 边验可达性——窄导入诊断的镜像（见 SignatureNamedUse）。
@@ -350,6 +354,17 @@ type GenericTraitConformanceStatus {
     MissingConformance(),
 };
 
+type DeferredDefaultLiteralCheck(
+    expression: Expr,
+    parameter_type: Type,
+    context_name: String,
+    scope: Option[Scope],
+    file_path: String,
+    module_path: List[String],
+    package_id: String,
+    span: SourceSpan,
+);
+
 given TypeChecker {
     public new(
         global_scope: Scope,
@@ -382,6 +397,10 @@ given TypeChecker {
             Dict[String, List[Bound]].new(),
             Dict[DefId, List[TypeParameterDecl]].new(),
             Dict[SourceSpan, DefaultLiteralRecord].new(),
+            List[DeferredDefaultLiteralCheck].new(),
+            Set[SourceSpan].new(),
+            Set[SourceSpan].new(),
+            false,
             Dict[String, List[SignatureNamedUse]].new(),
             0,
             GenericTemplateRegistry.new(),
@@ -759,6 +778,7 @@ given TypeChecker {
     decl_debug_label(self, decl: Decl): String = {
         let _ = self;
         return when decl in {
+            .CompileTimeLetDecl(_, name, _, _, _, _) then "#let \(name)",
             .LetDecl(_, name, _, _, _, _, _) then "let \(name)",
             .FunctionDecl(_, _, name, _, _, _, _, _, _) then "fn \(name)",
             .IntrinsicFunctionDecl(_, _, name, _, _, _, _, _) then "fn intrinsic \(name)",
@@ -1605,7 +1625,8 @@ given TypeChecker {
     /// is, so `check_decl` can record it as the place a diagnostic belongs to.
     decl_span(self, decl: Decl): SourceSpan = {
         return when decl in {
-            .LetDecl(_, _, _, _, _, span, _) or .FunctionDecl(_, _, _, _, _, _, _, span, _)
+            .CompileTimeLetDecl(_, _, _, _, span, _) or .LetDecl(_, _, _, _, _, span, _)
+            or .FunctionDecl(_, _, _, _, _, _, _, span, _)
             or .IntrinsicFunctionDecl(_, _, _, _, _, _, span, _) or .ForeignFunctionDecl(_, _, _, _, _, _, _, span, _)
             or .ForeignLetDecl(_, _, _, _, _, _, _, span, _) or .TypeStructDecl(_, _, _, _, _, _, span, _)
             or .TypeEnumDecl(_, _, _, _, _, span, _) or .TypeAliasDecl(_, _, _, _, span, _)
@@ -2869,7 +2890,7 @@ given TypeChecker {
     decl_can_clear_local_symbol_types_in_build(self, decl: Decl): Bool = {
         let _ = self;
         return when decl in {
-            .LetDecl(_, _, _, _, _, _, _) then true,
+            .CompileTimeLetDecl(_, _, _, _, _, _) or .LetDecl(_, _, _, _, _, _, _) then true,
             .FunctionDecl(_, _, _, type_params, _, _, _, _, _) then type_params.is_empty(),
             .GivenDecl(_, type_params, members, _) or .GivenTraitDecl(_, type_params, _, members, _)
             or .IntrinsicGivenDecl(_, type_params, members, _) then {
@@ -2901,6 +2922,15 @@ given TypeChecker {
             self.register_pending_global_init(decl, retain_checked_template_bodies);
         };
         for decl in program.declarations then {
+            if decl is .CompileTimeLetDecl(...) then {
+                self.check_compile_time_let_decl(decl);
+            };
+        };
+        self.check_deferred_default_literals();
+        for decl in program.declarations then {
+            if decl is .CompileTimeLetDecl(...) then {
+                continue;
+            };
             when decl in {
                 _ then {
                     // Fresh declaration boundary: the abandon gate re-arms per
@@ -3022,6 +3052,16 @@ given TypeChecker {
             self.storage.package_id = pair.first.package_id;
             self.register_pending_global_init(pair.first.decl, retain_checked_template_bodies);
         };
+        for pair in nodes then {
+            if pair.first.decl is .CompileTimeLetDecl(...) then {
+                self.storage.file_path = pair.first.source_file;
+                self.storage.module_path = pair.second;
+                self.install_name_resolution_context();
+                self.storage.package_id = pair.first.package_id;
+                self.check_compile_time_let_decl(pair.first.decl);
+            };
+        };
+        self.check_deferred_default_literals();
         // Pass 3: check bodies
         let mutable typed_decls = List[TypedDecl].new();
         let total_nodes = nodes.count();
@@ -3038,6 +3078,10 @@ given TypeChecker {
         let skip_call_family = self.skip_call_family_debug_enabled();
         let skip_member_path = self.skip_member_path_debug_enabled();
         for pair in nodes then {
+            if pair.first.decl is .CompileTimeLetDecl(...) then {
+                checked_decl_count += 1;
+                continue;
+            };
             self.storage.file_path = pair.first.source_file;
             self.storage.module_path = pair.second;
             self.install_name_resolution_context();
@@ -4994,6 +5038,17 @@ given TypeChecker {
                         );
                     };
                 };
+            },
+            .CompileTimeLetDecl(access, name, type_name, _, span, _) then {
+                let resolved = self.resolve_type(type_name);
+                let _ = self.make_top_level_symbol(
+                    name,
+                    resolved,
+                    SymbolKind.Variable(VariableKind.Value()),
+                    access,
+                    span,
+                    false,
+                );
             },
             .LetDecl(access, name, is_mutable, _, _, span, _) then {
                 // `let` 的类型在注册阶段（register_pending_global_init）沉定：

@@ -161,16 +161,73 @@ given TypeChecker {
         };
     };
 
-    pattern_requires_raw_subject(self, pattern: PatternNode): Bool = {
+    resolve_pattern_value_symbol(
+        self,
+        name: String,
+        scope: Scope,
+    ): Option[Symbol] = {
+        let local = self.lookup_non_global_scope_symbol(scope, name);
+        let file = if local is .Some(_) then Option[Symbol].None()
+            else self.lookup_current_file_symbol(name);
+        let imported = if local is .Some(_) or file is .Some(_) then Option[Symbol].None()
+            else self.resolve_imported_alias_symbol(name);
+        let global = if local is .Some(_) or file is .Some(_) or imported is .Some(_) then Option[Symbol].None()
+            else self.lookup_shared_symbol(name);
+        return if local is .Some(value) then Option[Symbol].Some(value)
+            else if file is .Some(value) then Option[Symbol].Some(value)
+            else if imported is .Some(value) then Option[Symbol].Some(value)
+            else if global is .Some(value) then Option[Symbol].Some(value)
+            else Option[Symbol].None();
+    };
+
+    compile_time_literal_reference(
+        self,
+        name: String,
+        scope: Scope,
+    ): Option[CompileTimeLiteral] = {
+        let symbol = self.resolve_pattern_value_symbol(name, scope) or else {
+            return Option[CompileTimeLiteral].None();
+        };
+        return self.context().compile_time_literal(symbol.def_id);
+    };
+
+    pattern_value_symbol_needs_visibility_check(
+        self,
+        name: String,
+        scope: Scope,
+    ): Bool = {
+        if self.lookup_non_global_scope_symbol(scope, name) is .Some(_) then {
+            return false;
+        };
+        if self.lookup_current_file_symbol(name) is .Some(_) then {
+            return false;
+        };
+        if self.resolve_imported_alias_symbol(name) is .Some(_) then {
+            return false;
+        };
+        return self.lookup_shared_symbol(name) is .Some(_);
+    };
+
+    pattern_requires_raw_subject(
+        self,
+        pattern: PatternNode,
+        scope: Scope,
+    ): Bool = {
         return when pattern in {
             .TraitObjectType(_, _) or .TraitObjectTypeBinding(_, _, _, _) then true,
+            .CompileTimeLiteral(name, _, _) then {
+                when self.compile_time_literal_reference(name, scope) in {
+                    .Some(.NullPointer(_)) then true,
+                    _ then false,
+                }
+            },
             .NullLiteral(_) then {
                 // The pattern tests the pointer value itself.
                 true
             },
             .EnumCase(_, elements, _) or .StructPattern(_, elements, _) then {
                 for element in elements then {
-                    if self.pattern_requires_raw_subject(element.pattern) then {
+                    if self.pattern_requires_raw_subject(element.pattern, scope) then {
                         return true;
                     };
                 };
@@ -178,16 +235,17 @@ given TypeChecker {
             },
             .ListPattern(elements, _) then {
                 for element in elements then {
-                    if self.pattern_requires_raw_subject(element) then {
+                    if self.pattern_requires_raw_subject(element, scope) then {
                         return true;
                     };
                 };
                 false
             },
-            .AndPattern(left, right, _) or .OrPattern(left, right, _) then self.pattern_requires_raw_subject(left) or self.pattern_requires_raw_subject(
+            .AndPattern(left, right, _) or .OrPattern(left, right, _) then self.pattern_requires_raw_subject(left, scope) or self.pattern_requires_raw_subject(
                 right,
+                scope,
             ),
-            .NotPattern(inner, _) then self.pattern_requires_raw_subject(inner),
+            .NotPattern(inner, _) then self.pattern_requires_raw_subject(inner, scope),
             _ then false,
         };
     };
@@ -512,6 +570,73 @@ given TypeChecker {
         };
     };
 
+    lower_compile_time_literal_pattern(
+        self,
+        name: String,
+        is_negated: Bool,
+        subject_type: Type,
+        scope: Scope,
+        span: SourceSpan,
+    ): TypedPattern = {
+        let symbol = self.resolve_pattern_value_symbol(name, scope) or else {
+            self.push_diagnostic_at_span(
+                "Pattern target '\(name)' is not a #let literal",
+                span,
+            );
+            return TypedPattern.Wildcard();
+        };
+        if self.pattern_value_symbol_needs_visibility_check(name, scope) then {
+            self.check_symbol_visibility(symbol, span);
+        };
+        let literal = self.context().compile_time_literal(symbol.def_id) or else {
+            self.push_diagnostic_at_span(
+                "Pattern target '\(name)' is not a #let literal",
+                span,
+            );
+            return TypedPattern.Wildcard();
+        };
+        let lowered = when literal in {
+            .Integer(value, _) then if value.starts_with("-") then {
+                self.lower_negative_integer_literal_pattern(
+                    value.substring(1...),
+                    subject_type,
+                    span,
+                )
+            } else {
+                self.lower_integer_literal_pattern(value, subject_type, span)
+            },
+            .Float(value, _) then self.lower_float_literal_pattern(
+                value,
+                subject_type,
+                span,
+            ),
+            .Boolean(value) then self.lower_bool_literal_pattern(
+                value,
+                subject_type,
+                span,
+            ),
+            .StringLiteral(value, _) then self.lower_string_literal_pattern(
+                value,
+                subject_type,
+                span,
+            ),
+            .Rune(value, _) then {
+                let matched_type = self.pattern_match_subject_type(subject_type);
+                if self.is_rune_type(matched_type) or matched_type is .UInt8Type() then {
+                    TypedPattern.IntegerLiteral(value)
+                } else {
+                    self.push_diagnostic_at_span(
+                        "Type mismatch: expected Rune or UInt8, got \(type_to_string(matched_type))",
+                        span,
+                    );
+                    TypedPattern.IntegerLiteral("0")
+                }
+            },
+            .NullPointer(_) then self.lower_null_pointer_pattern(subject_type, span),
+        };
+        return if is_negated then TypedPattern.NotPattern(lowered) else lowered;
+    };
+
     /// Whether a pattern TESTS the shape of its subject, as opposed to simply
     /// binding whatever is there. A weak reference is opaque until `upgrade`d --
     /// it carries no fields, no cases and no payload -- so testing one's shape
@@ -692,6 +817,15 @@ given TypeChecker {
             ),
             .ComparisonPattern(op, value, value_kind, span) then {
                 self.lower_comparison_pattern(op, value, value_kind, subject_type, span)
+            },
+            .CompileTimeLiteral(name, is_negated, span) then {
+                self.lower_compile_time_literal_pattern(
+                    name,
+                    is_negated,
+                    subject_type,
+                    scope,
+                    span,
+                )
             },
             .AndPattern(left, right, _) then {
                 TypedPattern.AndPattern(

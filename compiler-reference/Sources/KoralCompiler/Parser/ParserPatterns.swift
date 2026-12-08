@@ -127,6 +127,23 @@ extension Parser {
   private func parsePrimaryPattern() throws -> PatternNode {
     let startSpan = currentSpan
 
+    if currentToken === .equalEqual || currentToken === .notEqual {
+      let negated = currentToken === .notEqual
+      try match(currentToken)
+      guard case .identifier(let name) = currentToken else {
+        throw ParserError.expectedIdentifier(
+          span: currentSpan, got: currentToken.description,
+          context: "#let pattern")
+      }
+      if !isValidVariableName(name) {
+        throw ParserError.invalidVariableName(span: currentSpan, name: name)
+      }
+      try match(.identifier(name))
+      return .compileTimeLiteralPattern(
+        name: name, negated: negated,
+        span: SourceSpan(start: startSpan.start, end: currentSpan.end))
+    }
+
     // The rest marker is only ever a slot of a list / enum-case / struct /
     // tuple element list, where it swallows the slots that were not written.
     // Everywhere else -- a whole arm, an `is` subject, `not ...`, a lone

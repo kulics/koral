@@ -330,6 +330,14 @@ public class NameCollector: CompilerPass {
                 nameSpan: nameSpan,
                 isStdLib: isStdLib
             )
+        case .compileTimeLetDeclaration(let name, _, _, let access, let span, let nameSpan):
+            try collectVariableDeclaration(
+                name: name,
+                access: access,
+                span: span,
+                nameSpan: nameSpan,
+                isStdLib: isStdLib
+            )
             
         case .givenDeclaration(let typeParams, let typeNode, _, let span):
             try collectGivenDeclaration(

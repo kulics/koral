@@ -440,6 +440,11 @@ given Printer {
             };
             self.write_token(value);
         },
+        .CompileTimeLiteral(op, name) then {
+            self.write_token(op);
+            self.write_space();
+            self.write_token(name);
+        },
         .AndPattern(left, and_kw, right) then {
             self.print_pattern(left);
             self.write_space();
@@ -1501,6 +1506,23 @@ given Printer {
     private print_decl(self, d: CstDecl): Void = when d in {
         .Using(tokens) then {
             self.print_token_sequence(tokens);
+        },
+        .CompileTimeLet(vis, hash, let_kw, name, value_type, eq, value) then {
+            if vis is .Some(v) then {
+                self.write_token(v);
+                self.write_space();
+            };
+            self.write_token(hash);
+            self.write_token(let_kw);
+            self.write_space();
+            self.write_token(name);
+            self.write(":");
+            self.write_space();
+            self.print_type(value_type);
+            self.write_space();
+            self.write_token(eq);
+            self.write_space();
+            self.print_expr(value);
         },
         .Func(vis, mods, cname, let_kw, unsafe_kw, mut_kw, gp, name, lp, params, rp, ret, eq, body) then self.print_func_decl(
             vis,
@@ -2880,6 +2902,23 @@ given Printer {
     /// Spelled by this same printer, so a signature in generated docs is the
     /// syntax the formatter would write for it.
     public print_signature(self, d: CstDecl): Void = when d in {
+        .CompileTimeLet(vis, hash, let_kw, name, value_type, eq, value) then {
+            if vis is .Some(v) then {
+                self.write_token(v);
+                self.write_space();
+            };
+            self.write_token(hash);
+            self.write_token(let_kw);
+            self.write_space();
+            self.write_token(name);
+            self.write(":");
+            self.write_space();
+            self.print_type(value_type);
+            self.write_space();
+            self.write_token(eq);
+            self.write_space();
+            self.print_expr(value);
+        },
         .Func(vis, mods, cname, let_kw, unsafe_kw, mut_kw, gp, name, lp, params, rp, ret, _, _) then {
             if not Printer.is_public(vis) then {};
             self.print_decl_head(vis, mods, cname, let_kw, unsafe_kw, mut_kw, gp, name, lp, params, rp, ret);
@@ -3232,7 +3271,7 @@ given Printer {
     /// the `foreign` / `intrinsic` qualifiers sit after the declaration keyword
     /// and never carry visibility.
     public decl_visibility(d: CstDecl): Option[Token] = when d in {
-        .Func(v, _, _, _, _, _, _, _, _, _, _, _, _, _) or .ForeignDecl(v, _, _, _, _, _, _, _, _, _, _, _)
+        .CompileTimeLet(v, _, _, _, _, _, _) or .Func(v, _, _, _, _, _, _, _, _, _, _, _, _, _) or .ForeignDecl(v, _, _, _, _, _, _, _, _, _, _, _)
         or .Type(v, _, _, _, _, _, _, _, _, _) or .Given(v, _, _, _, _, _, _, _, _, _) or .Var(v, _, _, _, _)
         or .Trait(v, _, _, _, _, _, _, _, _) or .TraitMethod(v, _, _, _, _, _, _, _) then v,
         .Using(_) then Option[Token].None(),
@@ -3309,6 +3348,7 @@ private let validate_type_body(body: CstTypeBody): Result[Void] = when body in {
 };
 
 private let validate_decl(decl: CstDecl): Result[Void] = when decl in {
+    .CompileTimeLet(_, _, _, _, _, _, value) then validate_expr_usage(value, false),
     .Func(_, _, _, _, _, _, _, _, _, _, _, _, _, body) then validate_expr_usage(body, false),
     .Type(_, _, _, _, _, _, _, _, _, body) then validate_type_body(body),
     .Trait(_, _, _, _, _, _, _, members, _) or .Given(_, _, _, _, _, _, _, _, members, _) then validate_item_list(members),

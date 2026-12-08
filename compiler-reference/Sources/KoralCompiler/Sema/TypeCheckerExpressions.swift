@@ -1721,7 +1721,7 @@ extension TypeChecker {
       return true
     case .wildcard, .booleanLiteral, .integerLiteral, .negativeIntegerLiteral,
          .floatLiteral, .stringLiteral, .runeLiteral, .comparisonPattern, .traitObjectType,
-         .nullLiteral:
+         .compileTimeLiteralPattern, .nullLiteral:
       return false
     case .enumCase(_, let elements, _):
       return elements.contains { untypedPatternContainsBindings($0.pattern) }
@@ -1745,6 +1745,11 @@ extension TypeChecker {
   // subject auto-deref on the same predicate.
   func untypedPatternRequiresRawSubject(_ pattern: PatternNode) -> Bool {
     switch pattern {
+    case .compileTimeLiteralPattern(let name, _, _):
+      if case .nullPointer = compileTimeLiteralReference(named: name) {
+        return true
+      }
+      return false
     case .traitObjectType, .traitObjectTypeBinding:
       return true
     case .nullLiteral:
@@ -2391,6 +2396,15 @@ extension TypeChecker {
       var symbolType = info.type
       if let settled = try forcePendingGlobalInit(defId: defId, referenceSpan: nameSpan) {
         symbolType = settled.type
+      }
+
+      if let literal = defIdMap.getCompileTimeLiteral(defId) {
+        if defIdMap.getSymbolType(defId) == nil {
+          defIdMap.addSymbolInfo(
+            defId: defId, type: literal.type,
+            kind: .variable(.Value), isMutable: false)
+        }
+        return typedExpression(for: literal, span: nameSpan)
       }
 
       let resolvedDefKind = defIdMap.getKind(defId) ?? fallbackDefKind
@@ -11273,7 +11287,7 @@ extension TypeChecker {
         let cp = singleRuneCodePoint(from: value).map { String($0) } ?? value
         return .comparisonPattern(operator: op, value: cp)
       }
-    case .traitObjectType, .traitObjectTypeBinding:
+    case .traitObjectType, .traitObjectTypeBinding, .compileTimeLiteralPattern:
       let (typedPattern, _) = try checkPattern(pattern, subjectType: expectedType)
       return typedPattern
     case .andPattern(let left, let right, _):
@@ -11322,7 +11336,7 @@ extension TypeChecker {
         kind: mutable ? .variable(.MutableValue) : .variable(.Value)
       )
       try currentScope.defineLocal(name, defId: symbol.defId, span: currentSpan)
-    case .wildcard, .booleanLiteral, .integerLiteral, .floatLiteral, .stringLiteral, .runeLiteral, .negativeIntegerLiteral, .traitObjectType, .nullLiteral:
+    case .wildcard, .booleanLiteral, .integerLiteral, .floatLiteral, .stringLiteral, .runeLiteral, .negativeIntegerLiteral, .traitObjectType, .compileTimeLiteralPattern, .nullLiteral:
       break
     case .traitObjectTypeBinding(let name, let mutable, let targetType, let span):
       let boundType = try resolveTraitObjectPatternTargetType(targetType, subjectType: type, span: span)

@@ -110,7 +110,8 @@ func collectBuildCondPlacements(
 /// under their own name.
 func buildCondPlacementName(_ node: GlobalNode) -> (String, SourceSpan)? {
   switch node {
-  case .globalVariableDeclaration(let name, _, _, _, _, _, let nameSpan),
+  case .compileTimeLetDeclaration(let name, _, _, _, _, let nameSpan),
+    .globalVariableDeclaration(let name, _, _, _, _, _, let nameSpan),
     .globalFunctionDeclaration(let name, _, _, _, _, _, _, _, let nameSpan),
     .intrinsicFunctionDeclaration(let name, _, _, _, _, _, _, let nameSpan),
     .foreignFunctionDeclaration(let name, _, _, _, _, _, _, _, let nameSpan),
@@ -251,6 +252,19 @@ extension Parser {
     return try parseBuildItemList(inBlock: true)
   }
 
+  private var nextTokenIsLetKeyword: Bool {
+    let savedState = lexer.saveState()
+    let savedToken = currentToken
+    defer {
+      lexer.restoreState(savedState)
+      currentToken = savedToken
+    }
+    guard currentToken === .hash, let next = try? lexer.getNextToken() else {
+      return false
+    }
+    return next === .letKeyword
+  }
+
   /// The item loop shared by the file and branch blocks: declarations and
   /// `#if` items in source order, with the using-position rule applied the
   /// same way at every level (§D). `inBlock` ends at `}`; the file ends at
@@ -276,7 +290,7 @@ extension Parser {
         return items
       }
       let itemStart = currentSpan
-      if currentToken === .hash {
+      if currentToken === .hash, !nextTokenIsLetKeyword {
         let node = try parseIfBuildItem()
         if buildItemContainsUsing(.ifBuild(node)) {
           if hasNonUsingItem {
@@ -285,6 +299,7 @@ extension Parser {
         } else {
           hasNonUsingItem = true
         }
+
         items.append(.ifBuild(node))
       } else if isUsingDeclaration() {
         if hasNonUsingItem {

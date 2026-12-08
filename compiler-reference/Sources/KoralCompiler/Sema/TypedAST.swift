@@ -97,6 +97,27 @@ public struct CapturedVariable {
     self.span = span
   }
 }
+/// A `#let`'s fully typed, declaration-local literal payload.
+public enum CompileTimeLiteral {
+  case integer(value: String, type: Type)
+  case float(value: String, type: Type)
+  case boolean(Bool)
+  case string(value: String, type: Type)
+  case rune(value: String, type: Type)
+  case nullPointer(type: Type)
+
+  public var type: Type {
+    switch self {
+    case .integer(_, let type), .float(_, let type),
+         .string(_, let type), .rune(_, let type),
+         .nullPointer(let type):
+      return type
+    case .boolean:
+      return .bool
+    }
+  }
+}
+
 public struct Symbol {
   public let defId: DefId
   public let type: Type

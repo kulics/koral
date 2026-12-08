@@ -572,12 +572,140 @@ given TypeChecker {
         };
     };
 
+    public check_compile_time_let_decl(
+        self,
+        decl: Decl,
+    ): Void = {
+            when decl in {
+                .CompileTimeLetDecl(access, name, type_name, initializer, span, name_span) then {
+                    let resolved = self.resolve_type(type_name);
+                    self.validate_signature_type_visibility(
+                        name,
+                        access,
+                        [resolved],
+                        name_span,
+                    );
+                    let typed = self.adapt_expr_to_expected_type_at(
+                        self.check_expr_global_ref(
+                            initializer,
+                            Option[Type].Some(resolved),
+                        ),
+                        Option[Type].Some(resolved),
+                        Option[SourceSpan].Some(expr_span(initializer)),
+                    );
+                    let literal = self.compile_time_literal_from_expr(initializer, typed);
+                    let closed_literal = literal or else {
+                        self.push_diagnostic_at_span(
+                            "#let initializer must be a single closed literal",
+                            expr_span(initializer),
+                        );
+                        return;
+                    };
+                    let def_id = self.get_or_allocate_top_level_def_id(
+                        name,
+                        DefKind.Variable(),
+                        access,
+                        span,
+                    );
+                    let _ = self.make_top_level_symbol(
+                        name,
+                        resolved,
+                        SymbolKind.Variable(VariableKind.Value()),
+                        access,
+                        span,
+                        false,
+                    );
+                    self.context().set_compile_time_literal(def_id, closed_literal);
+                    let _ = name_span;
+                },
+                _ then {},
+            };
+    };
+
+    compile_time_literal_from_expr(
+            self,
+            source: Expr,
+            typed: TypedExpr,
+        ): Option[CompileTimeLiteral] = {
+            return when source in {
+                .IntegerLiteral(value, _) then Option[CompileTimeLiteral].Some(
+                    CompileTimeLiteral.Integer(value, typed.expr_type),
+                ),
+                .FloatLiteral(value, _) then Option[CompileTimeLiteral].Some(
+                    CompileTimeLiteral.Float(value, typed.expr_type),
+                ),
+                .BoolLiteral(value, _) then Option[CompileTimeLiteral].Some(
+                    CompileTimeLiteral.Boolean(value),
+                ),
+                .StringLiteral(value, _) then Option[CompileTimeLiteral].Some(
+                    CompileTimeLiteral.StringLiteral(value, typed.expr_type),
+                ),
+                .RuneLiteral(value, _) then {
+                    let scalar = self.rune_literal_scalar_value(value);
+                    if typed.expr_type is .UInt8Type() then {
+                        Option[CompileTimeLiteral].Some(
+                            CompileTimeLiteral.Integer(scalar, typed.expr_type),
+                        )
+                    } else {
+                        Option[CompileTimeLiteral].Some(
+                            CompileTimeLiteral.Rune(scalar, typed.expr_type),
+                        )
+                    }
+                },
+                .NullLiteral(_) then Option[CompileTimeLiteral].Some(
+                    CompileTimeLiteral.NullPointer(typed.expr_type),
+                ),
+                _ then Option[CompileTimeLiteral].None(),
+            };
+        };
+
+    public typed_expr_from_compile_time_literal(
+            self,
+            literal: CompileTimeLiteral,
+            span: SourceSpan,
+        ): TypedExpr = {
+            return when literal in {
+                .Integer(value, literal_type) then make_typed_expr_at(
+                    TypedExprKind.IntegerLiteral(value),
+                    literal_type,
+                    span,
+                ),
+                .Float(value, literal_type) then make_typed_expr_at(
+                    TypedExprKind.FloatLiteral(value),
+                    literal_type,
+                    span,
+                ),
+                .Boolean(value) then make_typed_expr_at(
+                    TypedExprKind.BoolLiteral(value),
+                    Type.BoolType(),
+                    span,
+                ),
+                .StringLiteral(value, literal_type) then make_typed_expr_at(
+                    TypedExprKind.StringLiteral(value),
+                    literal_type,
+                    span,
+                ),
+                .Rune(value, literal_type) then self.build_rune_constructor_expr(
+                    value,
+                    literal_type,
+                ),
+                .NullPointer(literal_type) then make_typed_expr_at(
+                    TypedExprKind.IntrinsicCall(TypedIntrinsic.NullPtr(literal_type)),
+                    literal_type,
+                    span,
+                ),
+            };
+    };
+
     check_decl(self, decl: Decl, retain_checked_template_bodies: Bool): TypedDecl = {
         let outer_span = self.enter_current_span(self.decl_span(decl));
         defer {
             self.leave_current_span(outer_span);
         };
         return when decl in {
+            .CompileTimeLetDecl(_, _, _, _, _, _) then {
+                panic("#let declaration reached runtime declaration checking")
+            },
             .LetDecl(access, name, is_mutable, type_name, initializer, span, name_span) then {
                 let def_id = self.get_or_allocate_top_level_def_id(
                     name,
@@ -1204,6 +1332,17 @@ given TypeChecker {
                             init_expr,
                             Option[Type].Some(resolved),
                         );
+                        when init_expr in {
+                            .Identifier(name, span) then {
+                                if checked.expr_kind is .Variable(_) then {
+                                    self.push_diagnostic_at_span(
+                                        "Foreign variable initializer '\(name)' must name a #let literal (foreign variable initializer must be a constant literal for C static initialization)",
+                                        span,
+                                    );
+                                };
+                            },
+                            _ then {},
+                        };
                         Option[TypedExpr].Some(
                             self.adapt_expr_to_expected_type_at(
                                 checked,

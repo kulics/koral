@@ -57,6 +57,7 @@ private let is_foreign_constant_initializer(expr: Expr): Bool = when expr in {
     // in the foreign set, and nothing else the set holds takes one.
     .IntegerLiteral(_, _) or .FloatLiteral(_, _)
     or .BoolLiteral(_, _) or .NullLiteral(_) then true,
+    .Identifier(_, _) then true,
     .Unary(op, inner, _) then (when op in {
         .Negate() then true,
         _ then false,
@@ -64,6 +65,12 @@ private let is_foreign_constant_initializer(expr: Expr): Bool = when expr in {
         .IntegerLiteral(_, _) or .FloatLiteral(_, _) then true,
         _ then false,
     }),
+    _ then false,
+};
+
+private let is_compile_time_let_initializer(expr: Expr): Bool = when expr in {
+    .IntegerLiteral(_, _) or .FloatLiteral(_, _) or .BoolLiteral(_, _)
+    or .StringLiteral(_, _) or .RuneLiteral(_, _) or .NullLiteral(_) then true,
     _ then false,
 };
 
@@ -1766,10 +1773,9 @@ given Parser {
     ///
     /// Mirrors the seed's `parseDefaultValueLiteral` exactly: the expressions it
     /// produces and the errors it raises.
-    /// Supported literals: integer, float, bool, string, rune, empty collection
-    /// (`[]`), full-range (`...`), null (`null`), and a VALUE-LESS enum
-    /// construction (`Enum.Case()` / `.Case()`). A leading `-` is accepted for
-    /// numeric literals (`x: Int = -1`).
+    /// Supported values: a closed literal, a #let name, an empty collection
+    /// (`[]`), full-range (`...`), or a VALUE-LESS enum construction. A leading
+    /// `-` is accepted for numeric literals (`x: Int = -1`).
     parse_default_value_literal(self): Result[Expr] = {
         let start_token = self.current();
         let start_span = self.token_span(start_token);
@@ -1838,6 +1844,22 @@ given Parser {
                 );
             },
             .Identifier(type_name) then {
+                if self.is_valid_value_name(type_name) then {
+                    self.advance();
+                    when self.current().kind in {
+                        .Comma() or .RParen() or .RBrace() or .Semicolon() or .Eof() then {},
+                        _ then {
+                            return .Error(
+                                self.unexpected_token_error_at(
+                                    token_kind_description(self.current()),
+                                    "a literal default value (number, bool, string, rune, [], range, null, or enum case)",
+                                    self.current(),
+                                ),
+                            );
+                        },
+                    };
+                    return .Ok(Expr.Identifier(type_name, start_span));
+                };
                 // `Enum.Case()` -- a value-less enum construction, built in the
                 // same shape the expression parser produces for it.
                 if not self.is_upper_first(type_name) then {
@@ -2101,6 +2123,54 @@ given Parser {
         };
 
         return .Ok(params);
+    };
+
+    parse_compile_time_let_decl(self, access: AccessModifier): Result[Decl] = {
+        let start = self.current();
+        self.advance();
+        if self.current().kind is not .KwLet() then {
+            return .Error(self.parser_error_at_current("expected 'let' after '#'"));
+        };
+        self.advance();
+        let name_token = self.current();
+        let name = self.expect_identifier("#let declaration") or return;
+        if not self.is_valid_value_name(name) then {
+            return .Error(
+                self.parser_error_at(self.invalid_variable_name_error(name), name_token),
+            );
+        };
+        if self.current().kind is not .Colon() then {
+            return .Error(
+                self.parser_error_at_current("#let declaration requires explicit type"),
+            );
+        };
+        self.advance();
+        let type_name = self.parse_type() or return;
+        if self.current().kind is not .Assign() then {
+            return .Error(self.parser_error_at_current("Expected '=' in #let declaration"));
+        };
+        self.advance();
+        let value_token = self.current();
+        let value = self.parse_expression_checked("#let initializer") or return;
+        if not is_compile_time_let_initializer(value) then {
+            return .Error(
+                self.parser_error_at(
+                    "#let initializer must be a single closed literal",
+                    value_token,
+                ),
+            );
+        };
+        let _ = self.require_semicolon() or return;
+        return .Ok(
+            Decl.CompileTimeLetDecl(
+                access,
+                name,
+                type_name,
+                value,
+                self.span_from_start(start),
+                self.token_span(name_token),
+            ),
+        );
     };
 
     parse_let_decl(self, access: AccessModifier): Result[Decl] = {

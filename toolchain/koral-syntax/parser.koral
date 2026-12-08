@@ -1499,9 +1499,9 @@ given CstParser {
     // Generic parameters: [T Any, U Eq]
     // ========================================================================
 
-    /// `<default-value-literal>`: number, bool, string, rune, `[]`, a bare
-    /// range, `null`, or a VALUE-LESS enum construction (`Enum.Case()` /
-    /// `.Case()`). A leading `-` is accepted for numeric literals
+    /// `<default-value-literal>`: a #let name, number, bool, string, rune, `[]`,
+    /// a bare range, `null`, or a VALUE-LESS enum construction. A leading `-`
+    /// is accepted for numeric literals
     /// (`x: Int = -1`). Never an expression -- `1 + 2` is not a default.
     ///
     /// Rune literals scan as `IntLit` tokens carrying their quoted spelling
@@ -1549,16 +1549,29 @@ given CstParser {
                     value_tokens.push(self.eat());
                     self.push_default_enum_case_tail(value_tokens) or return;
                 },
-                // `Enum.Case()` -- a value-less enum construction.
+                // A `#let` reference, or `Enum.Case()` -- a value-less enum
+                // construction.
                 .Ident(_) then {
-                    value_tokens.push(self.eat());
+                    let ident = self.eat();
+                    value_tokens.push(ident);
                     if not self.check(.Dot()) then {
-                        return .Error(
-                            "Parse error: expected a literal default value (number, bool, string, rune, [], range, null, or enum case)",
-                        );
+                        if not CstParser.is_valid_value_name(ident.to_string()) then {
+                            return .Error(
+                                "Parse error: expected a literal default value (number, bool, string, rune, [], range, null, or enum case)",
+                            );
+                        };
+                        when self.peek() in {
+                            .Comma() or .RParen() or .RBrace() or .Semi() or .EOF() then {},
+                            _ then {
+                                return .Error(
+                                    "Parse error: expected a literal default value (number, bool, string, rune, [], range, null, or enum case)",
+                                );
+                            },
+                        };
+                    } else {
+                        value_tokens.push(self.eat());
+                        self.push_default_enum_case_tail(value_tokens) or return;
                     };
-                    value_tokens.push(self.eat());
-                    self.push_default_enum_case_tail(value_tokens) or return;
                 },
                 // An empty `=` marks a named parameter with no default: the
                 // slot is filled at the call site (`name: Int =`).
@@ -3536,6 +3549,17 @@ given CstParser {
     };
 
     private parse_primary_pattern(self, allow_rest: Bool): Result[CstPattern] = {
+        if self.check(.EqEq()) or self.check(.NotEq()) then {
+            let op = self.eat();
+            let name = self.expect_ident("#let pattern name") or return;
+            if not CstParser.is_valid_value_name(name.to_string()) then {
+                return .Error(
+                    "Parse error: Variable name '\(name.to_string())' must start with a lowercase letter",
+                );
+            };
+            return .Ok(.CompileTimeLiteral(op, name));
+        };
+
         // A pattern that STARTS with a retired range operator: the compilers
         // name the mistake (ParserPatterns in the seed).
         when self.peek() in {
@@ -4166,10 +4190,15 @@ given CstParser {
     };
 
     private parse_top_item(self): Result[CstItem] = {
-        // `#if … then { … } else { … };` build-conditional declaration
+        // `#if …` and `#let …` compile-time declarations.
         // (cffi-design.md §D).
         if self.check(.Hash()) then {
-            return self.parse_if_build_item();
+            if self.peek_at_skip_nl(1) is .KwIf() then {
+                return self.parse_if_build_item();
+            };
+            if self.peek_at_skip_nl(1) is .KwLet() then {
+                return self.parse_compile_time_let_item();
+            };
         };
         // Using declaration. Its `;` is collected inside the declaration's own
         // token list -- the `;` is mandatory (the compilers report
@@ -4209,6 +4238,11 @@ given CstParser {
             _ then {},
         };
         when decl_kw in {
+            .Hash() then {
+                if self.peek_at_skip_nl(offset + 1) is .KwLet() then {
+                    return self.parse_compile_time_let_item();
+                };
+            },
             .KwLet() then {
                 let d = self.parse_let_decl() or return;
                 return self.finish_decl_item(d);
@@ -4227,8 +4261,79 @@ given CstParser {
             },
             _ then {},
         };
+
         // Statement
         return self.parse_stmt();
+    };
+
+    private parse_compile_time_let_item(self): Result[CstItem] = {
+        let vis = self.eat_top_level_vis() or return;
+        let hash = self.expect(.Hash(), "'#'") or return;
+        let let_kw = self.expect(.KwLet(), "'let'") or return;
+        let name = self.expect_ident("#let declaration") or return;
+        if not CstParser.is_valid_value_name(name.to_string()) then {
+            return .Error(
+                "Parse error: Variable name '\(name.to_string())' must start with a lowercase letter",
+            );
+        };
+        if not self.check(.Colon()) then {
+            return .Error("Parse error: #let declaration requires explicit type");
+        };
+        self.eat();
+        let value_type = self.parse_type_node() or return;
+        let eq = self.expect(.Eq(), "'='") or return;
+        let first = self.peek();
+        let second = self.peek_at_skip_nl(1);
+        if not CstParser.is_compile_time_let_init_tokens(first, second) then {
+            return .Error(
+                "Parse error: #let initializer must be a single closed literal",
+            );
+        };
+        let value = self.parse_expr_node() or return;
+        if not CstParser.is_compile_time_let_value(value) then {
+            return .Error(
+                "Parse error: #let initializer must be a single closed literal",
+            );
+        };
+        let term = self.eat_stmt_terminator();
+        if term.token is .None() then {
+            return .Error(self.expected_error("';'"));
+        };
+        let decl = CstDecl.CompileTimeLet(
+            vis,
+            hash,
+            let_kw,
+            name,
+            value_type,
+            eq,
+            value,
+        );
+        return .Ok(
+            if term.comments.is_empty() then CstItem.Decl(decl)
+            else CstItem.DeclPreSemi(term.comments, decl),
+        );
+    };
+
+    private is_compile_time_let_init_tokens(first: Token, second: Token): Bool = {
+        return when first in {
+            .IntLit(text) then not CstParser.is_duration_text(text),
+            .FloatLit(_) or .StrLit(_) or .BoolTrue() or .BoolFalse()
+            or .NullLit() then true,
+            .Minus() then (when second in {
+                .IntLit(text) then not CstParser.is_duration_text(text),
+                .FloatLit(_) then true,
+                _ then false,
+            }),
+            _ then false,
+        };
+    };
+
+    private is_compile_time_let_value(value: CstExpr): Bool = {
+        return when value in {
+            .IntLit(_) or .FloatLit(_) or .StrLit(_) or .BoolLit(_) or .NullLit(_) then true,
+            .UnaryMinus(_, operand) then operand is .IntLit(_) or operand is .FloatLit(_),
+            _ then false,
+        };
     };
 
     // ========================================================================
@@ -5166,6 +5271,13 @@ given CstParser {
             };
             let eq = self.eat();
             let body = self.parse_expr_node() or return;
+            if has_foreign and lp is .None() and not CstParser.is_foreign_constant_init(
+                body,
+            ) then {
+                return .Error(
+                    "Parse error: foreign variable initializer must be a constant literal (C static initializers are constant expressions)",
+                );
+            };
             return .Ok(
                 .Func(vis, mods, cname, let_kw, unsafe_kw, mut_kw, gp, .Some(name), lp, params, rp, ret, eq, body),
             );
@@ -5220,17 +5332,29 @@ given CstParser {
 
     /// The foreign variable initializer whitelist (koralc
     /// `is_foreign_constant_initializer`), read off the leading tokens: an
-    /// integer / float / bool / `null` literal, or ONE unary minus over a
-    /// numeric literal. A rune is not a C constant.
+    /// integer / float / bool / `null` literal, ONE unary minus over a numeric
+    /// literal, or a single #let reference. A rune is not a C constant.
     private is_foreign_constant_init_tokens(first: Token, second: Token): Bool = {
         return when first in {
             .IntLit(text) then not CstParser.text_starts_with_quote(text),
             .FloatLit(_) or .BoolTrue() or .BoolFalse() or .NullLit() then true,
+            .Ident(text) then CstParser.is_valid_value_name(text),
             .Minus() then (when second in {
                 .IntLit(text) then not CstParser.text_starts_with_quote(text),
                 .FloatLit(_) then true,
                 _ then false,
             }),
+            _ then false,
+        };
+    };
+
+    private is_foreign_constant_init(value: CstExpr): Bool = {
+        return when value in {
+            .IntLit(token) then not CstParser.text_starts_with_quote(
+                token.to_string(),
+            ),
+            .FloatLit(_) or .BoolLit(_) or .NullLit(_) or .Ident(_) then true,
+            .UnaryMinus(_, operand) then operand is .IntLit(_) or operand is .FloatLit(_),
             _ then false,
         };
     };

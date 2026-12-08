@@ -61,6 +61,14 @@ public final class CompilerContext: @unchecked Sendable {
         defIdMap.isSymbolMutable(defId) ?? false
     }
 
+    public func setCompileTimeLiteral(_ defId: DefId, _ literal: CompileTimeLiteral) {
+        defIdMap.setCompileTimeLiteral(defId, literal)
+    }
+
+    public func getCompileTimeLiteral(_ defId: DefId) -> CompileTimeLiteral? {
+        defIdMap.getCompileTimeLiteral(defId)
+    }
+
     // MARK: - Unsafe Markers (docs/design/unsafe-design.md §B)
 
     /// `unsafe` 标记登记：声明处登记，调用 / 访问点按 DefId 判。缺席 = 无标记。

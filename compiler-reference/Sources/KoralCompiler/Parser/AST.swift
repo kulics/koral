@@ -227,7 +227,10 @@ public struct EnumCaseDeclaration {
 public indirect enum GlobalNode {
   // Using declaration (must appear at the beginning of a file)
   case usingDeclaration(UsingDeclaration)
-  
+
+  case compileTimeLetDeclaration(
+    name: String, type: TypeNode, value: ExpressionNode, access: AccessModifier,
+    span: SourceSpan, nameSpan: SourceSpan)
   case globalVariableDeclaration(
     name: String, type: TypeNode?, value: ExpressionNode, mutable: Bool, access: AccessModifier,
     span: SourceSpan, nameSpan: SourceSpan)
@@ -350,6 +353,8 @@ extension GlobalNode {
     switch self {
     case .usingDeclaration(let decl):
       return decl.span
+    case .compileTimeLetDeclaration(_, _, _, _, let span, _):
+      return span
     case .globalVariableDeclaration(_, _, _, _, _, let span, _):
       return span
     case .globalFunctionDeclaration(_, _, _, _, _, _, _, let span, _):
@@ -388,6 +393,8 @@ extension GlobalNode {
     switch self {
     case .usingDeclaration(let decl):
       return decl.span
+    case .compileTimeLetDeclaration(_, _, _, _, _, let nameSpan):
+      return nameSpan
     case .globalVariableDeclaration(_, _, _, _, _, _, let nameSpan):
       return nameSpan
     case .globalFunctionDeclaration(_, _, _, _, _, _, _, _, let nameSpan):
@@ -863,6 +870,8 @@ public indirect enum PatternNode: CustomStringConvertible {
   /// - value: The literal to compare against (stored as string; sign folded)
   /// - valueKind: which literal kind the source wrote
   case comparisonPattern(operator: ComparisonPatternOperator, value: String, valueKind: ComparisonPatternValueKind, span: SourceSpan)
+  /// A named `#let` value pinned by `== name` / `!= name`.
+  case compileTimeLiteralPattern(name: String, negated: Bool, span: SourceSpan)
   /// And pattern for combining two patterns with logical AND
   case andPattern(left: PatternNode, right: PatternNode, span: SourceSpan)
   /// Or pattern for combining two patterns with logical OR
@@ -935,6 +944,8 @@ public indirect enum PatternNode: CustomStringConvertible {
       case .rune: rendered = "'\(value)'"
       }
       return "\(opStr) \(rendered)"
+    case .compileTimeLiteralPattern(let name, let negated, _):
+      return negated ? "!= \(name)" : "== \(name)"
     case .andPattern(let left, let right, _):
       return "(\(left.description) and \(right.description))"
     case .orPattern(let left, let right, _):
@@ -984,6 +995,7 @@ public indirect enum PatternNode: CustomStringConvertible {
     case .variable(_, _, let span): return span
     case .enumCase(_, _, let span): return span
     case .comparisonPattern(_, _, _, let span): return span
+    case .compileTimeLiteralPattern(_, _, let span): return span
     case .andPattern(_, _, let span): return span
     case .orPattern(_, _, let span): return span
     case .notPattern(_, let span): return span

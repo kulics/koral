@@ -269,7 +269,8 @@ public class TypeResolver: CompilerPass {
                 )
             }
             
-        case .traitDeclaration, .globalVariableDeclaration, .intrinsicTypeDeclaration, .foreignLetDeclaration,
+        case .traitDeclaration, .globalVariableDeclaration, .compileTimeLetDeclaration,
+             .intrinsicTypeDeclaration, .foreignLetDeclaration,
              .typeAliasDeclaration:
             // 这些在 Pass 1 中已处理，或在 Pass 3 中处理
             break
@@ -687,6 +688,14 @@ public class TypeResolver: CompilerPass {
             )
             
         case .globalVariableDeclaration(let name, _, _, _, let access, _, _):
+            return ResolvedModuleSymbol(
+                name: name,
+                kind: .variable,
+                access: access,
+                modulePath: sourceInfo.modulePath,
+                sourceFile: sourceInfo.sourceFile
+            )
+        case .compileTimeLetDeclaration(let name, _, _, let access, _, _):
             return ResolvedModuleSymbol(
                 name: name,
                 kind: .variable,

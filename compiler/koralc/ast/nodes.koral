@@ -481,6 +481,7 @@ public type GivenMember(
 /// construct instead. The name was carried as a bare string, so the position
 /// had to be reconstructed -- or, as here, carried.
 public type Decl {
+    CompileTimeLetDecl(access: AccessModifier, name: String, type_name: TypeNode, initializer: Expr, span: SourceSpan, name_span: SourceSpan),
     LetDecl(access: AccessModifier, name: String, is_mutable: Bool, type_name: Option[TypeNode], initializer: Expr, span: SourceSpan, name_span: SourceSpan),
     FunctionDecl(access: AccessModifier, is_unsafe: Bool, name: String, type_params: List[TypeParameter], params: List[Param], return_type: TypeNode, body: Expr, span: SourceSpan, name_span: SourceSpan),
     IntrinsicFunctionDecl(access: AccessModifier, is_unsafe: Bool, name: String, type_params: List[TypeParameter], params: List[Param], return_type: TypeNode, span: SourceSpan, name_span: SourceSpan),
@@ -502,7 +503,8 @@ public type Decl {
 ///
 /// `given` blocks and `using` bind nothing under their own name.
 public let decl_name(decl: Decl): Option[String] = when decl in {
-    .LetDecl(_, name, _, _, _, _, _) or .FunctionDecl(_, _, name, _, _, _, _, _, _)
+    .CompileTimeLetDecl(_, name, _, _, _, _) or .LetDecl(_, name, _, _, _, _, _)
+    or .FunctionDecl(_, _, name, _, _, _, _, _, _)
     or .IntrinsicFunctionDecl(_, _, name, _, _, _, _, _) or .ForeignFunctionDecl(_, _, name, _, _, _, _, _, _)
     or .ForeignLetDecl(_, _, name, _, _, _, _, _, _) or .TypeStructDecl(_, name, _, _, _, _, _, _)
     or .TypeEnumDecl(_, name, _, _, _, _, _) or .TypeAliasDecl(_, name, _, _, _, _)
@@ -515,7 +517,8 @@ public let decl_name(decl: Decl): Option[String] = when decl in {
 /// Where a declaration's name is written -- see `Decl`.
 public let decl_name_span(decl: Decl): SourceSpan = {
     return when decl in {
-        .LetDecl(_, _, _, _, _, _, name_span) or .FunctionDecl(_, _, _, _, _, _, _, _, name_span)
+        .CompileTimeLetDecl(_, _, _, _, _, name_span)
+        or .LetDecl(_, _, _, _, _, _, name_span) or .FunctionDecl(_, _, _, _, _, _, _, _, name_span)
         or .IntrinsicFunctionDecl(_, _, _, _, _, _, _, name_span)
         or .ForeignFunctionDecl(_, _, _, _, _, _, _, _, name_span) or .ForeignLetDecl(_, _, _, _, _, _, _, _, name_span)
         or .TypeStructDecl(_, _, _, _, _, _, _, name_span) or .TypeEnumDecl(_, _, _, _, _, _, name_span)
@@ -533,7 +536,8 @@ public let decl_name_span(decl: Decl): SourceSpan = {
 /// no level. This is what an `import` consults to decide whether a name can be
 /// brought into another file at all (§3.3).
 public let decl_access(decl: Decl): Option[AccessModifier] = when decl in {
-    .LetDecl(access, _, _, _, _, _, _) or .FunctionDecl(access, _, _, _, _, _, _, _, _) then Option[AccessModifier].Some(access),
+    .CompileTimeLetDecl(access, _, _, _, _, _) or .LetDecl(access, _, _, _, _, _, _)
+    or .FunctionDecl(access, _, _, _, _, _, _, _, _) then Option[AccessModifier].Some(access),
     .IntrinsicFunctionDecl(access, _, _, _, _, _, _, _) then Option[AccessModifier].Some(
         access,
     ),
@@ -639,6 +643,8 @@ public type PatternNode {
     FloatLiteral(value: String, span: SourceSpan),
     StringLiteral(value: String, span: SourceSpan),
     RuneLiteral(value: String, span: SourceSpan),
+    /// A named `#let` value pinned by `== name` / `!= name`.
+    CompileTimeLiteral(name: String, is_negated: Bool, span: SourceSpan),
     TraitObjectType(target_type: TypeNode, span: SourceSpan),
     TraitObjectTypeBinding(name: String, is_mutable: Bool, target_type: TypeNode, span: SourceSpan),
     EnumCase(case_name: String, elements: List[PatternElement], span: SourceSpan),
@@ -788,7 +794,8 @@ public let pattern_span(pattern: PatternNode): SourceSpan = {
     return when pattern in {
         .Wildcard(span) or .Variable(_, _, span) or .BoolLiteral(_, span) or .NullLiteral(span)
         or .IntegerLiteral(_, span) or .NegativeIntegerLiteral(_, span) or .FloatLiteral(_, span)
-        or .StringLiteral(_, span) or .RuneLiteral(_, span) or .TraitObjectType(_, span)
+        or .StringLiteral(_, span) or .RuneLiteral(_, span) or .CompileTimeLiteral(_, _, span)
+        or .TraitObjectType(_, span)
         or .TraitObjectTypeBinding(_, _, _, span) or .EnumCase(_, _, span) or .StructPattern(_, _, span)
         or .TuplePattern(_, span) or .ListPattern(_, span) or .RestPattern(span)
         or .ComparisonPattern(_, _, _, span) or .AndPattern(_, _, span) or .OrPattern(_, _, span)

@@ -321,6 +321,19 @@ public class TypeChecker {
   enum DefaultLiteralShape: Equatable {
     case enumConstruction(typeName: String?, caseName: String)
     case staticCall(typeName: String, methodName: String, valueKey: String)
+    case compileTimeLiteral(name: String)
+  }
+  struct DeferredDefaultLiteralCheck {
+    let key: String
+    let expression: ExpressionNode
+    let parameterType: Type
+    let contextName: String
+    let scope: UnifiedScope
+    let sourceFile: String
+    let currentFileName: String
+    let modulePath: [String]
+    let packageID: String
+    let isStdLib: Bool
   }
   /// (owner, name) -> every declaration's scope x kind. The conflict algebra
   /// runs against these records; the maps above are derived indexes for lookup
@@ -455,6 +468,10 @@ public class TypeChecker {
   // caller's scope where a type parameter may shadow the enum the default
   // names.
   var typedDefaultLiterals: [SourceSpan: (shape: DefaultLiteralShape, typed: TypedExpressionNode)] = [:]
+  var deferredDefaultLiteralChecks: [DeferredDefaultLiteralCheck] = []
+  var pendingDefaultLiteralCheckKeys: Set<String> = []
+  var settledDefaultLiteralCheckKeys: Set<String> = []
+  var checkingDeferredDefaultLiterals = false
 
   // Parameter labels for methods keyed by owner type name and method name.
   // Method symbols share a `DefId` with same-named methods on other types, so

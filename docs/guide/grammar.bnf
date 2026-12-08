@@ -58,6 +58,7 @@
 // ============================================================================
 
 <global-decl> ::= <access-modifier>? <let-decl>
+               | <access-modifier>? <compile-time-let-decl>
                | <access-modifier>? <type-decl>
                | <access-modifier>? <trait-decl>
                | <given-decl>
@@ -112,6 +113,19 @@
 // Let Declarations (Variables and Functions)
 // ============================================================================
 
+<compile-time-let-decl> ::= "#" "let" <identifier> ":" <type-annotation> "=" <closed-literal> ";"
+<closed-literal> ::= "-"? <integer-literal>
+                   | "-"? <float-literal>
+                   | <bool-literal>
+                   | <string-literal>
+                   | <rune-literal>
+                   | "null"
+// Module-level manifest literal. The type is explicit and the right-hand side
+// is exactly one literal: no identifier dependency, operator, construction,
+// interpolation, duration sugar, call, or other compile-time expression exists.
+// A #let has no runtime global storage. Value uses inline the typed literal;
+// public #let literals participate in module interfaces.
+
 <let-decl> ::= "let" "unsafe"? <identifier> <generic-params>? <function-signature> "=" <expression> ";"
              | "let" "mutable"? <identifier> ":" <type-annotation> "=" <expression> ";"
 // 全局绑定的类型标注是必选（只有局部 <let-statement> 可推断）：
@@ -133,9 +147,11 @@
 // `type foreign`：结构体 = C 的
 // struct tag，不透明 = C 类型自己的拼写。不写即 Koral 名逐字——此时 Koral 名
 // 本身必须是合法 C 标识符，否则报错要求给槽位。外来词汇是字符串，不进标识符。
-<foreign-constant-init> ::= [ "-" ] (<integer-literal> | <float-literal>) | <bool-literal> | "null"
-// foreign 变量的初值只收常量字面量（可带负号 / null）：C 的静态初始化器必须是
-// 常量表达式（docs/design/cffi-design.md §B）。
+<foreign-constant-init> ::= [ "-" ] (<integer-literal> | <float-literal>)
+                          | <bool-literal> | "null"
+                          | <identifier>          // must resolve to #let
+// foreign 变量的初值只收 C 可表示的闭合字面量，或语义上解析为 #let 的单个名字。
+// #let 名在类型检查时内联为原字面量；普通运行期变量不会被当成 C static 初值。
 // 说明：出现 mutable 时必须是变量声明（不可接函数参数列表）。
 // 带 `intrinsic` 的形式没有函数体；`foreign` 的体/初值可选（存在性定方向）；
 // 不带限定词的必须有体。
@@ -995,7 +1011,14 @@
                     | <tuple-pattern>                         // positional destructuring pattern
                     | <list-pattern>                          // list destructuring pattern
                     | <comparison-pattern>                    // comparison pattern
+                    | <compile-time-pattern>                 // pin a #let literal
                     | <enum-case-pattern>                    // enum case pattern
+
+<compile-time-pattern> ::= "==" <identifier>
+                        | "!=" <identifier>
+// The identifier must resolve to a #let literal. `== name` matches that value;
+// `!= name` is the existing `not` pattern over the same value. A bare lowercase
+// identifier remains a variable binding, never an implicit pin.
 
 <trait-object-type-binding-pattern> ::= "mutable"? <identifier> ":" <concrete-type-pattern>
 // Binding exact trait-object implementation type pattern.
@@ -1228,6 +1251,7 @@
                           | "null"                     // null pointer (joins *T / *mutable T)
                           | <type-identifier> "." <type-identifier> "(" ")"   // value-less enum case (HeapOrder.Max())
                           | "." <type-identifier> "(" ")"                     // value-less enum case, contextual (.Max())
+                          | <identifier>                                     // must resolve to #let
 // Default values are only allowed on named parameters (name: Type = value).
 // Numbers may be negative (`= -1`, `= -2.5`); other defaults are positive
 // literals only.

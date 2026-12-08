@@ -156,6 +156,11 @@ extension Parser {
     // anchored at the declaration has to land on the same column on both.
     let startSpan = currentSpan
 
+    if currentToken === .hash {
+      return try compileTimeLetDeclaration(
+        access: access, span: startSpan)
+    }
+
     if currentToken === .letKeyword {
       let keywordSpan = currentSpan
       try match(.letKeyword)
@@ -1387,6 +1392,58 @@ extension Parser {
     )
   }
 
+  private func compileTimeLetDeclaration(
+    access: AccessModifier, span: SourceSpan
+  ) throws -> GlobalNode {
+    try match(.hash)
+    guard currentToken === .letKeyword else {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan, message: "expected 'let' after '#'")
+    }
+    try match(.letKeyword)
+    guard case .identifier(let name) = currentToken else {
+      throw ParserError.expectedIdentifier(
+        span: currentSpan, got: currentToken.description,
+        context: "#let declaration")
+    }
+    let nameSpan = currentSpan
+    if !isValidVariableName(name) {
+      throw ParserError.invalidVariableName(span: nameSpan, name: name)
+    }
+    try match(.identifier(name))
+    guard currentToken === .colon else {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan, message: "#let declaration requires explicit type")
+    }
+    try match(.colon)
+    let type = try parseType()
+    guard currentToken === .equal else {
+      throw ParserError.unexpectedToken(
+        span: currentSpan, got: currentToken.description, expected: "'='")
+    }
+    try match(.equal)
+    let valueStart = currentSpan
+    let value = try expression()
+    guard isCompileTimeLetInitializer(value) else {
+      throw ParserError.rejectedConstruct(
+        span: valueStart,
+        message: "#let initializer must be a single closed literal")
+    }
+    return .compileTimeLetDeclaration(
+      name: name, type: type, value: value, access: access,
+      span: span, nameSpan: nameSpan)
+  }
+
+  private func isCompileTimeLetInitializer(_ expr: ExpressionNode) -> Bool {
+    switch expr {
+    case .integerLiteral, .floatLiteral, .booleanLiteral,
+         .stringLiteral, .runeLiteral, .nullLiteral:
+      return true
+    default:
+      return false
+    }
+  }
+
   private func foreignTypeDeclaration(
     name: String, cname: String?, sendability: TypeSendability, access: AccessModifier, span: SourceSpan, nameSpan: SourceSpan
   ) throws -> GlobalNode {
@@ -1510,7 +1567,8 @@ extension Parser {
     switch expr {
     // A rune literal is not a C constant of any foreign type: `Rune` is not
     // in the foreign set, and nothing else the set holds takes one.
-    case .integerLiteral, .floatLiteral, .booleanLiteral, .nullLiteral:
+    case .integerLiteral, .floatLiteral, .booleanLiteral, .nullLiteral,
+         .identifier:
       return true
     case .unaryMinusExpression(let inner, _):
       switch inner {

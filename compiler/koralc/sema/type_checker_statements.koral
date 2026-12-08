@@ -438,7 +438,7 @@ given TypeChecker {
                 };
                 let mutable needs_raw_subject = false;
                 for arm in arms then {
-                    if self.pattern_requires_raw_subject(arm.pattern) then {
+                    if self.pattern_requires_raw_subject(arm.pattern, scope) then {
                         needs_raw_subject = true;
                     };
                 };
@@ -2471,6 +2471,26 @@ given TypeChecker {
                     TypedExprKind.MemberPath(typed_base, typed_path),
                     current_type,
                 )
+            },
+            .Identifier(name, span) then {
+                when self.resolve_pattern_value_symbol(name, scope) in {
+                    .Some(symbol) then {
+                        if self.context().compile_time_literal(symbol.def_id) is .Some(_) then {
+                            if self.pattern_value_symbol_needs_visibility_check(
+                                name,
+                                scope,
+                            ) then {
+                                self.check_symbol_visibility(symbol, span);
+                            };
+                            return make_typed_expr(
+                                TypedExprKind.Variable(symbol),
+                                symbol.symbol_type,
+                            );
+                        };
+                    },
+                    .None() then {},
+                };
+                self.check_expr_scoped_ref(target, .None(), scope)
             },
             _ then self.check_expr_scoped_ref(target, .None(), scope),
         };

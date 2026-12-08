@@ -131,6 +131,10 @@ public func printAST(_ node: ASTNode) {
         if isUnsafe {
           print("\(indent)  Unsafe: true")
         }
+    case .compileTimeLetDeclaration(let name, let type, _, let access, _, _):
+        print("\(indent)CompileTimeLetDeclaration \(name)")
+        print("\(indent)  Access: \(access)")
+        print("\(indent)  Type: \(type)")
         print("\(indent)  Type: \(type)")
 
     case .givenDeclaration(let typeParams, let type, let methods, _):

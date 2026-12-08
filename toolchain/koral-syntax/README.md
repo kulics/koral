@@ -60,6 +60,8 @@ verbatim, so a toolchain error and a compiler error say the same thing:
 | `let unsafe` on a variable | `Cannot mark a variable 'unsafe': only function and foreign declarations carry safety contracts.` |
 | body-less pointer-carrying `foreign` fn unmarked | `Foreign function '<name>' must be marked 'unsafe': its signature carries a raw pointer or C function pointer.` |
 | body-less pointer-carrying `foreign` var unmarked | `Foreign variable '<name>' must be marked 'unsafe': its type carries a raw pointer or C function pointer.` |
+| `#let` with a non-literal initializer | `#let initializer must be a single closed literal` |
+| compound foreign static initializer | `foreign variable initializer must be a constant literal (C static initializers are constant expressions)` |
 
 That last one is a *layer* rule, not a token rule: `and then` / `or else` / `or return`
 are one layer and `and` / `or` another, and an expression is a chain in one layer or
@@ -121,6 +123,8 @@ show it — bodies left out, only what a consumer of the module can see:
 - a trait shows every member; a trait's whole body is its interface
 - a struct type shows fields that are not explicitly non-public, and an enum
   type shows all of its cases
+- a public `#let` keeps `= literal` in its signature: the closed literal is
+  part of the exported contract, unlike an ordinary global's initializer
 
 It is spelled by the same printer the formatter uses, so a signature on a docs
 page is the syntax `koralfmt` would write for it.
