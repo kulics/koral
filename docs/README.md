@@ -24,7 +24,7 @@ docs/
     grammar_preview.koral         非权威示例
   api/                         API 文档（生成物）
     README.md                  手写，其余是生成物
-    std/                       14 页 std 模块 API
+    std/                       17 页 std 模块 API
   design/                      设计文档（记「为什么这样设计」）
     README.md                        共同前提 / 分工边界 / 状态登记表
     design-axioms.md                 复杂度预算与设计公理（跨主题判据）
@@ -38,6 +38,7 @@ docs/
     traits-and-givens.md             trait / given / trait object
     name-resolution.md               名字解析与身份
     std-api-design.md                标准库 API 设计约定
+    std-capability-design.md         标准库能力规划与 P0–P2 路线
     cffi-design.md                   CFFI（外部互操作与构建集成）
   implementation/              实现说明文档
     README.md                          章程 vs 记录
@@ -45,6 +46,7 @@ docs/
     module-design-implementation.md       记录
     flow-operator-forms-implementation.md 记录
     identity-matching-tracking.md         记录
+    std-capability-implementation.md      P0 标准库审计与实施
     cffi-design-implementation.md         记录
     numeric-domains-implementation.md     记录
     bootstrap-productization.md           章程
@@ -78,7 +80,7 @@ docs/
 
 ## 生成物
 
-`api/std/` 下的 14 页由 `toolchain/doc` 从 `std/` 源码生成：
+`api/std/` 下的 17 页由 `toolchain/doc` 从 `std/` 源码生成：
 
 ```bash
 bin/toolchain-doc-gen/koral_doc --self-test   # 生成器自检

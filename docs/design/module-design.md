@@ -789,9 +789,10 @@ using "koral" { ... };                  // ✗ 该包没有主模块
 
 ### 6.4 标准库 `std`
 
-[std/koral.json](../../std/koral.json) 共 14 个模块：主模块（key `"."`）+ 13 个子模块
-（`container`、`hex`、`io`、`json`、`math`、`net`、`os`、`proc`、`rand`、`sync`、`text`、
-`time`、`async`）。源码侧的写法是包全名 `package[/subpath]`：
+[std/koral.json](../../std/koral.json) 共 17 个模块：主模块（key `"."`）+ 16 个子模块
+（`container`、`base64`、`csv`、`hex`、`io`、`json`、`math`、`net`、`os`、`proc`、
+`rand`、`sync`、`text`、`time`、`url`、`async`）。源码侧的写法是包全名
+`package[/subpath]`：
 
 | 模块全名 | manifest key | 源码 |
 | --- | --- | --- |
@@ -807,6 +808,8 @@ using "koral" { ... };                  // ✗ 该包没有主模块
   "modules": {
     ".":         { "entry": "std.koral", "links": [] },
     "container": { "entry": "container/container.koral", "links": [] },
+    "base64":    { "entry": "base64/base64.koral", "links": [] },
+    "csv":       { "entry": "csv/csv.koral", "links": [] },
     "hex":       { "entry": "hex/hex.koral", "links": [] },
     "text":      { "entry": "text/text.koral", "links": [] },
     "math":      { "entry": "math/math.koral", "links": [] },
@@ -818,17 +821,21 @@ using "koral" { ... };                  // ✗ 该包没有主模块
     "sync":      { "entry": "sync/sync.koral", "links": [] },
     "net":       { "entry": "net/net.koral", "links": [] },
     "os":        { "entry": "os/os.koral", "links": [] },
-    "proc":      { "entry": "proc/proc.koral", "links": [] }
+    "proc":      { "entry": "proc/proc.koral", "links": [] },
+    "url":       { "entry": "url/url.koral", "links": [] }
   }
 }
 ```
 
-模块依赖方向（主模块是基础层；下表从各模块的 `using` 派生，非手写）：
+模块直接依赖方向（主模块是基础层；下表从各模块的 `using` 派生，非手写）：
 
 ```text
-基础层（只依赖主模块）：container  hex  text  math  io  rand  sync  async
-json → math, text        time → text
-net  → hex, io, text     os   → io, time      proc → io, os
+只依赖主模块：base64  container  csv  hex  math  text  url
+json  → math, text       time  → text
+rand  → math             sync  → time
+io    → sync             async → sync, time
+os    → io, time         net   → hex, io, os, text
+proc  → async, io, os, sync, time
 ```
 
 **子模块依赖主模块，主模块不依赖任何子模块**（主模块的 `using` 不指向任何子模块），所以 `using "std" { ... };` 不会拉进 IO / 网络等重模块。这张图是**从各模块的 `using` 派生**出来的，不是手写的。

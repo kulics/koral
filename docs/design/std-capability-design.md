@@ -1,0 +1,615 @@
+# Koral 标准库能力规划
+
+> **Status**：Draft · 2026-12-08
+> **范围**：标准库面向 Go / Python 式“自带电池”目标的能力边界、成熟度判据与 P0–P2 顺序。
+> **对应实现**：[std-capability-implementation.md](../implementation/std-capability-implementation.md)
+>（当前仅 S0；公开 API 仍待分项审核）。
+> **相关约定**：API 形态与命名见 [`std-api-design.md`](std-api-design.md)，并发模型见
+> [`concurrency-design.md`](concurrency-design.md) 与
+> [`virtual-thread-design.md`](virtual-thread-design.md)。
+
+## 摘要
+
+Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而以
+**应用级纵向链路能否只靠 std 打通**为目标：先收口错误、任务生命周期、测试与 CLI 等
+跨模块契约，再补 HTTPS/HTTP、流式数据和密码学，最后扩大日常开发覆盖面。
+
+## 背景
+
+### 已具备的底座
+
+以 2026-12-08 的仓库为基线：
+
+- [std/koral.json](../../std/koral.json) 已声明 17 个模块入口：根模块加 16 个子模块。
+- `std/` 有 124 个 `.koral` 源文件，约 4.1 万行实现。
+- 核心值、Option/Result、String、slice、List、Deque、Dict、Set、迭代器与可冻结快照已具备。
+- `std/io`、`std/os`、`std/proc` 已覆盖缓冲 I/O、标准流、文件/目录、路径、进程与信号。
+- `std/net` 已覆盖 DNS、TCP、UDP、Unix socket、地址与超时；`std/async` / `std/sync` 已覆盖
+  足栈虚拟线程、channel、锁、原子量、并发容器与任务池。
+- `std/text`、`std/time`、`std/math`、`std/json` 已覆盖较深的文本、时间、数学与动态 JSON 能力。
+- API 文档由 `toolchain/doc` 生成，17 个模块页可以做逐字节过期检查。
+- `scripts/verify.sh` 已包含双编译器、运行时竞态、栈、调度、网络 reactor 与样例冒烟验证。
+
+这些能力意味着 Koral 已超过语言玩具标准库的阶段。当前短板不是集合、字符串或线程
+原语，而是应用协议、开发工具与跨模块稳定契约。
+
+### 仍缺的关键闭环
+
+| 能力层 | 当前判断 | 主要缺口 |
+|---|---|---|
+| 核心数据与文本 | 强 | Unicode 规范化 / casefold、完整 Unicode regex 类仍有限 |
+| 系统 IO / OS / proc | 强 | 系统错误仍多以消息字符串暴露；跨平台分类不稳定 |
+| 并发运行时 | 强 | 运行模型完整，但缺取消、deadline、结果型句柄、结构化任务域与 task-local |
+| socket 网络 | 强 | 已到可实现服务的底层；缺应用协议 |
+| 应用网络 | 缺失 | 无 URL 对象、HTTP、TLS、MIME、multipart、cookie |
+| 数据格式 | 可用但偏整块 | JSON/CSV/base64/hex 已有；流式 encode/decode 与统一资源限制不足 |
+| 密码学 | 缺失 | 只有安全随机源；哈希、HMAC、证书与 TLS 不在 std 中 |
+| 开发者体验 | 明显不足 | 无 std 测试框架、CLI 参数解析、结构化日志与标准 benchmark 面 |
+| 扩展类型 | 部分缺失 | BigInt / Decimal / Rational、压缩与归档、配置格式尚无 |
+
+## 目标
+
+1. **先做可组合的系统标准库，再做全面应用标准库。**
+   模块必须能通过 Reader / Writer、Result / Error、sendable / frozen 值等既有边界组合。
+2. **用纵向场景衡量，不用模块数衡量。**
+   一个只靠 std 构建、运行并测试的 HTTPS JSON 服务，比十个互不组合的小模块更有价值。
+3. **保持局部可推理与单一主流表达。**
+   不为追求表面覆盖率引入第二套错误传播、第二套并发模型或魔法式 I/O。
+4. **先定义稳定契约，再扩大平台实现。**
+   错误分类、取消、流式边界、资源限制和跨平台语义一旦公开即优先冻结。
+5. **三平台是发布能力的一部分。**
+   Windows、Linux、macOS 只有语义一致且有验证钉，能力才算完成。
+6. **密码学只在经过审查的实现之上建设。**
+   std 可以定义统一接口，但不以自研 TLS 或密码学原语为目标。
+
+## 非目标
+
+- 不追求与 Python 逐模块同名、同覆盖面。
+- 不引入 `async/await`、actor 语义或第二套调度模型；Koral 继续使用显式的
+  `Task.parallel` / `Task.concurrent` 与可 park 阻塞调用。
+- 不在 P0 同时设计 HTTP/2、WebSocket、gRPC、ORM、数据库驱动、GUI 或邮件客户端。
+- 不在 std 内自行实现 TLS、证书验证、现代密码算法或随机数算法；这些区域必须接入
+  经过审计的后端并保留可替换边界。
+- 不用模块数量、公开函数数量或文档页数量作为完成指标。
+- 不为偶然重复提前抽象；新模块仍应满足
+  [`samples-capability.md`](../implementation/samples-capability.md) 的第二用例与样本验证纪律。
+
+## 方案
+
+### 能力成熟度
+
+每个公开模块至少标记以下成熟度；规划只以最后两档作为阶段完成门槛：
+
+| 级别 | 含义 | 最低证据 |
+|---|---|---|
+| M0 缺失 | 只有说明或没有公开面 | 无 |
+| M1 可用 | 单点场景可工作 | 单元测试 + API 文档 |
+| M2 可组合 | 能与既有模块可靠组合 | 组合样例 + Reader/Writer/Error/sendable 契约 + 三平台语义 |
+| M3 电池级 | 常见应用链路可依赖 | 纵向样例、黄金/属性测试、性能基线、限制与取消语义 |
+
+新增模块在未达到 M2 前，不应在 README 或发布材料中作为“开箱可用”宣传。
+
+### P0：收口现有 API
+
+P0 的目标不是增加应用协议，而是把已经存在的系统能力变成可长期依赖的契约。
+
+#### P0.1 统一机器可分类错误
+
+**问题**
+
+当前 OS、文件与网络操作仍大量把 `last_error_message()` 直接装进 `Result.Error`。调用方可以
+显示消息，但无法稳定判断 not-found、permission-denied、timeout、connection-refused、
+interrupted 或 retryable。`SpawnError` / `RunError` 已展示了类型化方向，但系统错误尚未统一。
+
+**计划**
+
+1. 定义跨平台 `SystemErrorKind` 与 `SystemError`，保留：
+   - 稳定分类；
+   - 平台错误码；
+   - 原始消息；
+   - 操作名；
+   - 可选路径或地址上下文。
+2. `IoError` 只保留流语义错误：`InvalidUtf8`、`WriteZero`、`UnexpectedEof`、`TimedOut`
+   等；系统调用失败返回 `SystemError`，需要流语义翻译时显式包装。
+3. `std/os`、`std/net`、`std/proc` 的公开 FFI 边界逐项迁移，禁止新增直接返回
+   `last_error_message()` 字符串的路径。
+4. `SpawnError` / `RunError` 通过 `Error.source` 保留底层 `SystemError`。
+5. 提供 `kind`、`is_retryable`、`is_temporary` 等机器判断面；是否增加更多辅助方法在评审时冻结。
+6. `SystemError` 的字段保持不公开，提供两层构造：
+   - `public new(...)`：保留给外部 CFFI / 系统适配器的窄扩展点，实参包含
+     kind、`Option[Int]` raw code、operation、subject 与 detail；
+   - `protected from_errno` / `from_win32` / `from_winsock`：仅 `std` 包内可见，
+     在系统调用失败后原地快照 last error，生成分类和可读消息。
+   公开构造的必要性来自包外原生适配器：否则这些库只能各自发明错误类型，或把结构化
+   系统错误退化回字符串。业务领域错误仍应定义自己的 `Error`；它们不应冒充
+   `SystemError`。公开面不允许直接读取/修改任一字段，也不提供从 `String` 的隐式构造。
+   `raw_code` 使用 `Option[Int]`，避免用 0 模拟“没有平台错误码”。
+
+**预计修改面**
+
+- `std/io/io_error.koral`
+- 新增根模块或 `std/io` 内的 system error 声明（位置是 P0 审核项）
+- `std/os/*.koral`
+- `std/net/*.koral`
+- `std/proc/*.koral`
+- `std/koral_runtime.c` / `std/koral_runtime.h` 的错误码采集与平台映射
+- 对应编译用例与生成 API 页
+
+**完成条件**
+
+- 公开系统操作错误可用 `when` / `is` 稳定分类，不依赖消息文字。
+- 同一类错误在 Windows、Linux、macOS 上映射到相同 `kind`。
+- `message()` 保持当前诊断可读性，`source()` 形成有效错误链。
+
+#### P0.2 补齐任务生命周期
+
+**问题**
+
+运行时已有虚拟线程和 park/reactor，但库面缺少请求级取消、deadline、任务树、task-local
+和类型化结果句柄。`TaskPool.run` 的结果只代表“已接收”，不能代替单项完成凭证。
+
+**计划**
+
+1. 引入 `CancellationToken`：合作式取消、可附加原因、子 token 继承、`cancel()` 幂等。
+2. 引入 deadline 视图：统一“绝对截止时间”，不在每个 API 内重复相对 timeout 状态机。
+3. 引入结构化 `TaskScope`：离开 scope 前显式 close/join；子任务不得逃逸；取消传播方向明确。
+4. 引入结果型执行句柄（候选名 `JoinHandle[T]`）：完成状态、`wait`、`try_wait`
+   与 `Result[T]` 结果同轨。
+5. 引入 task-local：保存请求 id、日志字段、当前 deadline；作用域遵循执行体生命周期，
+   同组兄弟不互相读取。
+6. 标准等待点逐项定义取消语义：channel、mutex/condvar、timer、thread join、socket、process。
+
+**约束**
+
+- 取消是合作式，不抢占 CPU 重活，也不停止 foreign 长调用。
+- 不为“看起来像 async”给同步调用引入第二种拼写。
+- Koral panic 是进程终止；TaskScope 不提供 catch/recovery 语义。
+- P0 不重做调度器拓扑；尽量建立在已有 park / timer / channel 上。
+
+**预计修改面**
+
+- `std/async/builder.koral`
+- `std/async/thread.koral`
+- `std/async/pool.koral`
+- `std/async/timer.koral`
+- 新增 context / cancellation / scope / result-handle 文件
+- `std/sync/channel.koral` 及其他参与取消的 wait API
+- task-local 需要时，修改 `std/koral_runtime.c` / `std/koral_runtime.h`
+- 竞态、丢取消、嵌套 scope、超时与清理用例
+
+**完成条件**
+
+- 一个“父任务 + 多子任务 + socket/channel + deadline”的样例在三平台退出时不泄漏、不留下
+  未 join 的任务。
+- 取消可解释为稳定 `Error`，不依赖布尔或消息推断。
+- TaskPool 仍保持“入队回执”与“任务结果/完成”两条语义分离。
+
+#### P0.3 建立 `std/testing`
+
+**问题**
+
+多个样例各自实现 `TestResult`、`fail`、`assert_eq`、`run_case`。测试框架分散在样例中，
+无法形成可复用的 fixture、golden、属性测试与 benchmark 约定。
+
+**计划**
+
+1. 新增 `std/testing` 子模块，至少提供：
+   - 基础断言；
+   - 类型化失败与统一输出；
+   - 命名用例与顺序执行器；
+   - 测试临时目录 / 文件清理；
+   - golden 文件比较；
+   - 单参数 property 迭代与固定 seed；
+   - 基本 benchmark 计时。
+2. 迁移 `cat`、`grep`、`grep-j`、`sha256sum` 的重复测试基础设施。
+3. 保留各样例的黄金参照与业务断言，不把领域语义下沉 std。
+4. 将 `std/testing` 自测与迁移后的样例测试接入 `scripts/verify.sh`。
+
+**预计修改面**
+
+- `std/koral.json`
+- 新增 `std/testing/*.koral`
+- `samples/*/test/*.koral`
+- `tests/compiler-cases/*testing*.koral`
+- `scripts/verify.sh`
+- 新生成 API 文档页
+
+**完成条件**
+
+- 样例中不再保留同形 `TestResult` / `pass` / `fail` / `assert_*` / `run_case` 实现。
+- 同一测试入口在正常、断言失败、fixture/setup error 三条路径上行为可解释；panic
+  仍遵守进程终止契约，不被测试框架恢复。
+- 固定 seed 的 property 用例可复现。
+
+#### P0.4 建立 `std/cli`
+
+**问题**
+
+命令行工具仍手写短选项、长选项、重复值、参数校验、`--`、usage 与错误码。`grep` 已经形成
+完整但不可复用的实现。
+
+**计划**
+
+1. 新增 `std/cli`，覆盖：
+   - 短/长选项与短选项簇；
+   - 值、布尔、可重复值；
+   - `--` 结束解析；
+   - 子命令；
+   - 类型化 parse error；
+   - 自动 usage 与稳定退出码映射。
+2. 先迁移一个复杂样例和一个工具链命令作为两个独立消费者，避免只为 `grep` 量身定做。
+3. 不在 P0 引入宏式声明、自动派生或全配置系统。
+
+**预计修改面**
+
+- `std/koral.json`
+- 新增 `std/cli/*.koral`
+- `samples/grep/src/grep.koral`
+- 一个 `toolchain/` CLI 入口（候选 `koral-migrate` 或 `koralfmt`）
+- 对应测试、样例黄金测试、生成 API 页
+
+**完成条件**
+
+- 两个消费者覆盖 flag、值、重复值、子命令、usage/error 中至少各一项。
+- 解析器不要求 sample 将业务参数模型转换成字符串字典再手工二次解析。
+- help 与 parse error 文本有逐字节或规范化测试。
+
+#### P0.5 流式与 codec 契约审计
+
+**问题**
+
+JSON、CSV、base64、hex、url 目前偏向整块 `String` / `List[UInt8]` 输入。已存在 Reader /
+Writer 抽象，但没有统一的流式编解码、错误位置与资源限制规则。
+
+**计划**
+
+1. 审计 `std/json`、`std/csv`、`std/base64`、`std/hex`、`std/url`：
+   - 流边界与分块语义；
+   - 空输入、截断、尾随垃圾、重复键与最大深度；
+   - 错误位置是字节偏移、rune 偏移还是记录号；
+   - 是否有大小 / 深度上限，何处配置。
+2. P0 只冻结“可分块、可定位、可限额”的公共契约与测试向量。
+3. P0 不要求所有 codec 都先变成流式实现；已证明会阻塞应用级链路的 decoder/encoder
+   可在 P1 首批落地。
+4. `std/url` 的完整 `Url` 类型与 resolve 不混入这次审计，作为 P1 网络链的一部分。
+
+**预计修改面**
+
+- `std/json/*.koral`
+- `std/csv/*.koral`
+- `std/base64/*.koral`
+- `std/hex/*.koral`
+- `std/url/*.koral`
+- 各自错误类型、API 注释、生成文档
+- 边界 / 属性 / 大输入测试
+
+**完成条件**
+
+- 每个 codec 有公开的输入域、输出确定性、错误位置与大小/深度规则。
+- base64/csv/url 不再只有两个主路径用例；关键边界都直接回归。
+- JSON 与 CSV 的流式方案在 API 文档中有明确入口或明确延期理由。
+
+#### P0.6 文档、manifest 与验证治理
+
+**问题**
+
+P0 启动时手写文档仍写 14 个模块，`sha256sum` 仍把已存在的 stdin Reader 描述为缺口，
+样本能力记录也保留了 reactor 落地前的“无 poll”描述。S0 已修正这些现状；仍缺从
+manifest 自动检查 prose 模块清单的门禁。生成 API 文档目前只检查签名。
+
+**计划**
+
+1. 由 `std/koral.json` 派生：
+   - 模块数量；
+   - 模块入口表；
+   - 模块依赖方向。
+2. 为手写 prose 增加过期闸门，至少覆盖 README、设计图和 API 目录概述。
+3. 修正样本与能力记录中的旧缺口说明。
+4. 给每个新 std 模块定义必备证据：
+   - API 文档；
+   - 单元 / 属性测试；
+   - 一个组合样例；
+   - Windows / Linux / macOS 语义说明。
+5. 在模块新增时检查“谁使用它”，防止只有两个函数与一组直接测试却被标成 M2。
+
+**预计修改面**
+
+- `docs/README.md`
+- `docs/api/README.md`
+- `docs/design/module-design.md`
+- `docs/implementation/samples-capability.md`
+- `samples/sha256sum/src/sha256sum.koral`
+- `toolchain/doc/*.koral`
+- `scripts/verify.sh`
+
+**完成条件**
+
+- `koral_doc --check` 不只比较生成签名页，也能发现 std 模块清单与手写文档不一致。
+- 样本头注、能力记录与当前 reactor / stdin 能力一致。
+- 每个 M2 模块都能追到组合样例与跨平台验证。
+
+### P1：应用网络纵向链路
+
+P1 只承接一条主干：
+
+```text
+Url -> DNS/TCP -> TLS -> HTTP -> 流式 JSON -> cancellation/logging
+```
+
+顺序：
+
+1. `std/url` 完整化：scheme、authority、host/port、path、query、fragment、相对解析与
+   IPv6/zone；保留当前 percent/query 函数。
+2. `std/crypto`：摘要、HMAC、常量时间比较、安全随机；首批只定义经过验证的最小集合。
+3. `std/tls`：证书链、主机校验、ALPN、Reader/Writer 组合；底层可替换。
+4. `std/http`：先 HTTP/1.1 client/server；Request/Response、headers、body Reader、
+   timeout/cancel、连接复用。
+5. `std/mime`：content type、multipart/form-data、cookie/header 编解码。
+6. `std/log`：结构化字段、级别、sink、task-local 请求上下文。
+
+**P1 验收样例**
+
+仅靠 std：
+
+- 发起带 timeout/cancel 的 HTTPS JSON 请求；
+- 提供并发 HTTP 服务；
+- 服务端把请求字段传播给 task-local 日志；
+- body 以流式方式跨大输入处理，不要求全量落内存；
+- 三平台通过同一套黄金与协议测试。
+
+### P2：日常开发电池
+
+在 P1 纵向链路稳定后补充：
+
+- gzip/deflate、tar、zip；
+- TOML 优先，随后按真实需求评估 YAML / XML；
+- BigInt、Decimal / Rational；
+- Unicode normalization / casefold、regex Unicode property、locale；
+- metrics hook、trace span 与日志导出接口；
+- 小型文件监听 / 事件通知的统一面（已有 runtime poller 时再评估公开 API）；
+- 标准 benchmark 报告与比较工具。
+
+P2 不按包名照搬 Python。一个包只有在 Koral 的真实样例或工具链至少形成两个使用场景后，
+才提升到 std。
+
+### 暂缓
+
+- HTTP/2、WebSocket、gRPC；
+- ORM、数据库驱动、数据库连接池；
+- 完整邮件、FTP 等传统协议；
+- GUI、机器学习、科学计算大包；
+- 平台语法糖或 async 染色的重新议案。
+
+### P0 启动顺序与公开 API 闸门
+
+P0 从**非公开 API 基线**开始，先把现状变成可审查的数据，再决定第一套公开契约。
+任何修改 `std/koral.json` 模块表、公开 type/trait/function、公开方法签名、默认参数、
+`Result` 中可观察错误类型或既有方法行为的提交，都必须在实施前单独呈现 API diff。
+
+#### S0：审计与基线（不改公开 API）
+
+1. 盘点 `std/os`、`std/net`、`std/io`、`std/proc` 中所有
+   `Result.Error(last_error_message())`、裸字符串错误和已类型化错误。
+2. 逐项记录：公开入口、底层系统码来源、当前 message、预期稳定 kind、三平台差异。
+3. 给运行时错误码采集补内部测试夹具；只增加 internal C/Koral helper，不新增公开声明。
+4. 建立现有行为基线：签名、错误文本、三平台 smoke 用例和 API 文档 `--check`。
+5. 修正文档里的 14/17 模块计数漂移、样例 stdin/reactor 过时说明。
+6. 全链验证后停下，不顺手暴露任何新 type、trait 或方法。
+
+**S0 完成标准**
+
+- 每个公开系统操作失败点都能在错误清单中追到。
+- 每个错误有“稳定分类 / raw code / message / retryable”四列评审结论。
+- `koral_doc --check` 与现有测试全部保持通过。
+- git diff 中没有新增公开声明，没有 manifest 新模块，没有生成 API 页的 API 差异。
+
+#### API-1：`SystemError` 审核
+
+S0 后第一份公开 API 提案只处理系统错误，不同时夹带测试框架、CLI 或任务 API。
+推荐模块归属为 `std/io`，避免扩大根 `std` prelude 的命名占用；OS/net/proc 本来已依赖
+`std/io`。
+
+候选公开构造面：
+
+```koral
+given SystemError {
+    public new(
+        kind: SystemErrorKind,
+        operation: String =,
+        raw_code: Option[Int] =,
+        subject: Option[String] =,
+        detail: String =,
+    ): SystemError;
+};
+```
+
+候选 `protected` 构造面只供同包 std 模块使用：
+
+```koral
+given SystemError {
+    protected from_errno(operation: String =, subject: Option[String] =): SystemError;
+    protected from_win32(operation: String =, subject: Option[String] =): SystemError;
+    protected from_winsock(operation: String =, subject: Option[String] =): SystemError;
+};
+```
+
+`from_errno` / `from_win32` / `from_winsock` 必须在失败 syscall 后的下一次系统调用前
+使用；它们同时快照 code 与 message，避免 detail 与 code 来自两个不同错误。平台不适用的
+构造器可在条件编译下不存在，因为它们不是公开 API。
+
+审核包必须包含：
+
+1. 候选 `SystemErrorKind` / `SystemError` 完整声明与方法签名；
+2. 将被迁移的公开调用点清单；
+3. 旧 message → 新 `message()` 的兼容对照；
+4. 生成 API 页 diff；
+5. 三平台 kind 映射表；
+6. 至少一个 `os`、一个 `net`、一个 `proc` 的迁移示例。
+
+用户未批准 API-1 前，不修改任何公开错误面。
+
+#### API-2：任务生命周期审核
+
+`SystemError` 迁移完成并通过验证后，再单独审核：
+
+- `CancellationToken` / deadline；
+- `TaskScope`；
+- 结果型 join handle；
+- task-local 的传播模型；
+- channel/timer/socket/process 的新增取消方法。
+
+每组允许拆成独立提案；不能用一份“并发大包”一次性申请新增 API。
+
+#### API-3 与 API-4：`std/testing` / `std/cli`
+
+两个模块分别审核：
+
+- 先提交最小签名面与一份真实消费者迁移；
+- 先证明至少两个独立用例需要它；
+- 只在审核通过后写入 `std/koral.json`；
+- 每个模块只新增一个 API 页，不同时扩大 P1/P2 的其它模块。
+
+#### 公开 API 提案报告模板
+
+每次遇到公开 API 变化，实施前固定报告：
+
+1. **新增 / 修改 / 删除了哪些声明**；
+2. **为什么不能做成 internal / sample**；
+3. **模块归属与 import 影响**；
+4. **兼容性与迁移成本**；
+5. **三平台行为与错误模型**；
+6. **`docs/api/std/*.md` 预期 diff**；
+7. **最小实现、测试与退出条件**。
+
+## P0 修改清单（待审核）
+
+P0 提交前应按以下小批次进行，每批保持可回滚、可生成、可验证。
+
+### PR-0：S0 审计与契约定位
+
+- [ ] 完成 S0，保持公开 API 与 manifest 不变。
+- [ ] 审核本文的目标、非目标、P0/P1/P2。
+- [ ] 决定 `SystemError` 的归属：根 `std` 或 `std/io`。
+- [ ] 决定错误枚举粒度；至少冻结 kind、原始码与 message/source。
+- [ ] 决定 `CancellationToken` / deadline / scope 是否同属 `std/async`。
+- [ ] 决定结果型句柄名称：`JoinHandle[T]` 或替代名。
+- [ ] 决定 P0 中 `TaskLocal` 是否含隐式传播，还是只提供显式 scope 绑定。
+- [ ] 决定新增子模块只为 `testing`、`cli`，还是同时开放其它占位模块。
+- [ ] 收到 API-1 审核结果后再进入 PR-1。
+
+### PR-1：SystemError 与运行时映射
+
+- [ ] 新增 `SystemErrorKind` / `SystemError` 与测试夹具。
+- [ ] 运行时增加跨平台 errno / Win32 / socket error 采集和分类。
+- [ ] 迁移 `std/os`、`std/net`、`std/proc` 的公开系统调用错误。
+- [ ] 保留 `SpawnError` / `RunError` 的稳定分类与 `source`。
+- [ ] 确保所有新公开错误可以 `when`，不要求比较 message。
+- [ ] 增加 Linux、macOS、Windows 分类表的黄金测试。
+- [ ] 重新生成 `docs/api/std`。
+
+### PR-2：取消、deadline 与任务作用域
+
+- [ ] 新增 `CancellationToken` 与 deadline 视图。
+- [ ] 定义子 token、取消原因、幂等取消和等待取消的行为。
+- [ ] 增加 `TaskScope` 与结果型 join handle。
+- [ ] 逐项改造 channel/timer/thread/socket/process 的可取消等待。
+- [ ] 增加 task-local 及其与 `Task.parallel` / `Task.concurrent` 的传播契约。
+- [ ] 增加丢取消、嵌套 scope、取消竞态与资源泄漏钉。
+- [ ] 更新虚拟线程设计与实现记录。
+
+### PR-3：`std/testing`
+
+- [ ] 新增 `std/testing` manifest / API / 入口。
+- [ ] 实现断言、用例、fixture、temp resource、golden、property、benchmark。
+- [ ] 自测 `std/testing`。
+- [ ] 迁移 `cat` 与 `sha256sum` 的简单测试。
+- [ ] 迁移 `grep` 与 `grep-j`，由后者验证并发 fixture 与失败输出。
+- [ ] 接入 `scripts/verify.sh`。
+- [ ] 重新生成 API 文档。
+
+### PR-4：`std/cli`
+
+- [ ] 新增 `std/cli` manifest / API / 入口。
+- [ ] 实现 flags、values、repeated values、`--`、subcommands、help、typed errors。
+- [ ] 迁移 `grep` 或等量复杂样例作为第一消费者。
+- [ ] 迁移一个工具链 CLI 作为第二消费者。
+- [ ] 保证 help/error/exit code 有黄金测试。
+- [ ] 重新生成 API 文档。
+
+### PR-5：codec 契约与边界回归
+
+- [ ] 为 JSON/CSV/base64/hex/url 分别登记输入域、确定性、错误位置与资源限制。
+- [ ] 补 base64/csv/url 的边界、随机 round-trip 与 malformed 输入测试。
+- [ ] 定义流式 Reader/Writer API 是否进入 P1，以及已占用的类型名。
+- [ ] 确认 `std/url` 完整化不与 P1 HTTPS/HTTP 命名冲突。
+- [ ] 重新生成 API 文档。
+
+### PR-6：文档与门禁收口
+
+- [x] 修正 14 个模块的旧手写计数及模块图。
+- [ ] 让 doc tool 从 manifest 生成或验证模块清单。
+- [x] 修正 `sha256sum` 的 stdin 过时说明。
+- [x] 修正 `samples-capability` 的 reactor / blocking-network 过时说明。
+- [ ] 给新模块增加 API、组合样例、跨平台语义三项准入闸门。
+- [ ] 分别跑 `koral_doc --self-test`、`koral_doc --check` 与完整
+  `scripts/verify.sh`。
+
+## 替代方案
+
+### 继续按“补模块”推进
+
+否定。当前底层模块已经较多，继续增加零散 codec/便利函数会放大错误模型、取消与测试
+契约不一致。后续新增能力必须先回答“它参与哪条纵向链路”。
+
+### 先实现 Python 级全量表面
+
+否定。覆盖面广不等于可组合，且会在 `0.x` 阶段冻结大量未经真实样例验证的 API。
+Koral 应先通过 HTTP/HTTPS 纵向链路建立 API 设计反馈，再扩张 P2。
+
+### 先做 HTTP，再补错误与取消
+
+否定。HTTP 会放大 timeout、cancel、retryable、body streaming、source chain 等问题；先用
+字符串错误和局部 timeout 实现，只会在协议完成后返工。
+
+### 引入 async/await
+
+否定。现有虚拟线程把阻塞调用留在单一调用形态，并有 epoll/kqueue/IOCP、park 型同步与
+显式线程组成本模型；增加语法染色会替换而非增强现有模型。
+
+### 自研 TLS / crypto
+
+否定。密码学实现和证书验证的正确性、侧信道与维护成本不能由一个通用标准库团队在短期
+承担。先定义安全边界和统一接口，接入经过审计的后端。
+
+## 风险与未决
+
+1. **SystemError 的归属**：放根模块可减少重复 import，放 `std/io` 可限制 prelude 面。
+   P0 第一步必须定案。
+2. **错误粒度**：分类太细会锁住平台差异，太粗又无法做重试策略；P0 先覆盖可跨平台的
+   稳定子集，其余保留 raw code。
+3. **TaskLocal 的实现成本**：若需要编译器自动传播，可能扩大到运行时清理与跨模块捕获；
+   P0 先决定显式 scope 绑定是否足够。
+4. **TaskScope 与 panic**：Koral panic abort，scope 只承诺正常返回和合作式取消，不承诺
+   recoverable cleanup。
+5. **CLI 与工具链**：迁移 `grep` 可能改变当前黄金输出；迁移时必须把业务行为与参数解析
+   分开验证。
+6. **外部 crypto/TLS 后端**：许可、构建链接、证书来源和平台矩阵需要独立交付设计。
+7. **跨平台 CI**：若仓库当前没有三平台自动闸门，P0 至少保留统一测试入口，发布前再决定
+   托管 runner 配置。
+8. **文档自动化**：prose 过期检查不能依赖脆弱文本正则，应优先生成清单或读取结构化标记。
+
+## 实施
+
+本文处于 Draft。P0 的每一项都只描述拟修改面，不代表已批准实现；用户审核通过 PR-0 的
+设计选择后，再按 PR-1–PR-6 逐项创建实现记录与代码改动。
+
+每个 PR 必须同时满足：
+
+- 双编译器通过；
+- 对应 `koral_doc --check` 通过；
+- 变更模块至少达到 M2；
+- `scripts/verify.sh` 全链通过；
+- 没有把 P1/P2 范围隐式塞入当前 PR。
+
+当某阶段完成时，把本文对应项改为当前设计与结果链接，但过程细节、踩坑与验收数字记录到
+`docs/implementation/`。

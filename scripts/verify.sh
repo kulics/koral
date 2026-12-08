@@ -292,6 +292,17 @@ say "6. differential oracle"
   --report-file "$WORK/6-differential.log"
 
 # ── runtime stress ────────────────────────────────────────────────────────────
+say "runtime error classification pin"
+RT_LIBS="$LINK_LIBS"
+clang -I std tests/runtime-cases/system_error_classify_pin.c std/koral_runtime.c \
+  -o "$WORK/system_error_classify_pin$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
+"$WORK/system_error_classify_pin$EXE" > "$WORK/system_error_classify_pin.out"
+grep -q 'system_error_classify_ok' "$WORK/system_error_classify_pin.out" || {
+  echo "system error classification pin failed" >&2
+  exit 1
+}
+echo "system error classification OK"
+
 # The differential cannot see runtime bugs: both compilers link the same
 # std/koral_runtime.c. This stage pins the strong/weak lifetime protocol
 # directly -- exactly-one-free under concurrent strong/weak release, the
@@ -299,7 +310,6 @@ say "6. differential oracle"
 # double free, and pins the codegen/runtime init contract (a fresh block
 # starts at strong = 1, weak = 1: the implicit weak) by grepping emitted C.
 say "runtime stress"
-RT_LIBS="$LINK_LIBS"
 clang -c -Dfree=koral_test_free -Dmalloc=koral_test_malloc \
   -Dcalloc=koral_test_calloc -Drealloc=koral_test_realloc \
   -I std std/koral_runtime.c \

@@ -29,6 +29,28 @@
 extern "C" {
 #endif
 
+// Internal system-error classification used by the future std error wrapper.
+// These values are runtime/C pins, not a public Koral API or wire ABI promise.
+#define KORAL_SYSTEM_ERROR_OTHER 0
+#define KORAL_SYSTEM_ERROR_NOT_FOUND 1
+#define KORAL_SYSTEM_ERROR_PERMISSION_DENIED 2
+#define KORAL_SYSTEM_ERROR_ALREADY_EXISTS 3
+#define KORAL_SYSTEM_ERROR_INVALID_INPUT 4
+#define KORAL_SYSTEM_ERROR_INTERRUPTED 5
+#define KORAL_SYSTEM_ERROR_TIMED_OUT 6
+#define KORAL_SYSTEM_ERROR_WOULD_BLOCK 7
+#define KORAL_SYSTEM_ERROR_CONNECTION_REFUSED 8
+#define KORAL_SYSTEM_ERROR_CONNECTION_RESET 9
+#define KORAL_SYSTEM_ERROR_BROKEN_PIPE 10
+#define KORAL_SYSTEM_ERROR_ADDRESS_IN_USE 11
+#define KORAL_SYSTEM_ERROR_UNSUPPORTED 12
+
+int32_t __koral_system_error_kind_errno(int32_t code);
+#if defined(_WIN32) || defined(_WIN64)
+int32_t __koral_system_error_kind_win32(int32_t code);
+int32_t __koral_system_error_kind_winsock(int32_t code);
+#endif
+
 struct __koral_Ref {
     void* ptr;   // 指向目标值；所属 control 块在 ptr - 1
 };

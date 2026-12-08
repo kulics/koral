@@ -5,11 +5,10 @@
 //
 // Golden reference: the FIPS 180-4 test vectors, asserted in test/sha256sum_test.koral.
 //
-// Scope note: file arguments only. Reading standard input needs stdin shaped as a
-// `Reader`, and none exists — `scanln()` is the only stdin path and it is
-// line-oriented text, which cannot carry binary files. Until that capability lands,
-// refusing to hash stdin is correct; a text-only stand-in would silently give the
-// wrong digest for every binary input.
+// Scope note: file arguments only. `stdin()` already implements byte-oriented
+// `Reader`; this sample simply has no `-` stdin convention yet. Refusing that
+// spelling is intentional so binary input is not confused with line-oriented
+// `scanln()`.
 
 using "std/os" { ... };
 using "std/io" { ... };
@@ -218,8 +217,8 @@ private let show_help(): Void = {
           -h, --help       show this help text
           -v, --version    show version information
 
-        Standard input is not supported yet: reading it needs stdin shaped as a
-        Reader, and the only stdin path today is line-oriented text.
+        This sample accepts file paths only; `-` is not defined as a stdin
+        convention. Byte-oriented stdin is available through `std/io`.
         """;
     println(help);
 };
@@ -246,7 +245,11 @@ public let main(): Int = {
                 show_version();
                 return 0;
             },
-            // `-` alone is the stdin sentinel; anything else dashed is an option.
+            "-" then {
+                eprintln("sha256sum: this sample does not treat '-' as stdin");
+                eprintln("Try `sha256sum --help` for more information.");
+                return 2;
+            },
             _ where arg.starts_with("-") and arg != "-" then {
                 eprintln("sha256sum: unrecognized option `\(arg)`");
                 eprintln("Try `sha256sum --help` for more information.");
@@ -260,7 +263,6 @@ public let main(): Int = {
 
     if files is [] then {
         eprintln("sha256sum: missing operand");
-        eprintln("Standard input is not supported yet; name a FILE.");
         eprintln("Try `sha256sum --help` for more information.");
         return 2;
     };

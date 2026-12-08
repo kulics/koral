@@ -2,8 +2,8 @@
 
 > **状态**：`cat`、`sha256sum`、`expr-eval`、`grep`、`grep-j` 已落地；`http` 未开工。
 > `cat`、`sha256sum`、`grep`、`grep-j` 有黄金参照；`expr-eval` 是登记在案的例外（见「验证」）。
-> 未决：缺口表两项（`grep` 轮关闭了 stdin/stdout 流句柄、`grep-j` 轮关闭了 `Send`/`Sync`
-> 一项）；`grep-j` 的拆法已裁定（见「各样本要点与坑」）。
+> `grep` 的 stdin/stdout 流句柄与 `grep-j` 的 sendable 并发面均已落地并入 std；
+> 当前未决只剩 `http` 样本与 grep-j 有序收口是否迁移到 `TaskPool`。
 > 本文记**当前**的判据与裁定。
 
 ## 为什么用样本
@@ -55,8 +55,9 @@
 
 | 缺口 | 影响 |
 |---|---|
-| **常量表没有不可变集合类型** | 模块级 `let` 能放数据常量（2026-10-14 起），但 `List` 是 `type mutable` 共享对象，`let` 保护绑定不保护内容——常量表只能靠 `private` + 不改动的纪律（`sha256sum` 的 K 表即此） |
-| **无非阻塞 / poll** | `std/net` 是纯阻塞面；线程每连接的网络样本今天能写，事件驱动 / 大规模并发表达不了 |
+| **系统错误仍以消息为主** | OS/net/proc 的许多失败面只返回字符串，调用方无法稳定判断 kind、raw code 或是否可重试 |
+| **任务生命周期不完整** | 已有虚拟线程、channel、pool 和 reactor；仍缺统一 cancellation、deadline、task scope、结果型 join handle 与 task-local |
+| **应用网络协议缺失** | socket 层与 group poller 已具备，HTTP/TLS/MIME 仍需单独实现 |
 
 ## 各样本要点与坑
 
@@ -64,10 +65,9 @@
 
 字节 / 位运算 / 流式。黄金参照是 NIST 向量。
 
-K 表是模块级共享绑定（`private let round_constants`），**只读纪律**看住——
-`List` 是 `type mutable`，误 `push` 会静默毁掉之后所有摘要。H 初值表是模块级模板
-（`private let initial_state`），被 `state` 原地改写，所以每个 hasher 从
-`initial_state.clone()` 起步，不共享。
+K 表是模块级 `FrozenList`（`private let round_constants`），共享绑定的内容也不可变；
+不再依赖“绝不 push”的纪律。H 初值表同样是 `FrozenList` 模板，运行状态由
+`state` 原地改写，所以每个 hasher 从 `initial_state.to_list()` 起步，不共享。
 
 ### `cat`（已落地）
 
@@ -115,15 +115,15 @@ ERE 匹配 + stdin / 文件行流 + 多文件前缀。黄金参照是 **`grep -E
   `-w` 按零宽位置判界，`a  b` 夹缝成立）。`-o`×`-w`：只打印词界定界出现。
 - 与 GNU 的有意分歧记录在 `grep_j.koral` 头注（`-o`+`-v` 用法错、`-o` 按模式
   逐个打印不去重、`-m` 带末匹配的尾上下文、`-i` 仅 ASCII fold、`-j` 是扩展）。
-- worker pool **留在 sample**：分界判据的第二个用例在 `http`；compiler-runner
-  的 scheduler 是树内第三个消费者（形状同源：原子计数 + FrozenList + 事件通道），
-  三个用例聚齐后按判据再议下沉。
+- worker pool **仍是 sample 外壳而非重新实现 TaskPool**：`std/async` 已有
+  `TaskPool`，但 grep-j 的协调器还必须按文件序回放、首错截断并维持单流 stdout。
+  是否迁移由“TaskPool 是否能表达这些有序收口规则”决定，不再以“缺一个 pool”为由。
 
 ### `http`（未开工）
 
 网络 + 并发整合（`net` / `async` / `sync` 三个面在样本里的第一次合流）。
-阻塞 `net` + 线程每连接今天就能写；非阻塞 / poll 缺口只挡事件驱动规模，先不做。
-worker pool 是分界判据的第二个用例（第一个在 `grep-j`）。
+阻塞式 socket 调用由现有虚拟线程挂起，Linux/macOS/Windows 的组内 poller 处理
+epoll/kqueue/IOCP；当前缺口是 HTTP/TLS、取消与流式协议，不是 poll/reactor。
 
 ## 基名策略：有意不合并
 

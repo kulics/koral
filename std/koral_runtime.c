@@ -1210,6 +1210,149 @@ const char* __koral_strerror(int errnum) {
     return strerror(errnum);
 }
 
+// Pure classification pins for the proposed SystemError face. These do not
+// read last-error state or change the existing one-shot rendering contract;
+// callers choose the source domain and pass a code they already captured.
+int32_t __koral_system_error_kind_errno(int32_t code) {
+#ifdef ENOENT
+    if (code == ENOENT) return KORAL_SYSTEM_ERROR_NOT_FOUND;
+#endif
+#ifdef EACCES
+    if (code == EACCES) return KORAL_SYSTEM_ERROR_PERMISSION_DENIED;
+#endif
+#ifdef EPERM
+    if (code == EPERM) return KORAL_SYSTEM_ERROR_PERMISSION_DENIED;
+#endif
+#ifdef EEXIST
+    if (code == EEXIST) return KORAL_SYSTEM_ERROR_ALREADY_EXISTS;
+#endif
+#ifdef EINVAL
+    if (code == EINVAL) return KORAL_SYSTEM_ERROR_INVALID_INPUT;
+#endif
+#ifdef ENAMETOOLONG
+    if (code == ENAMETOOLONG) return KORAL_SYSTEM_ERROR_INVALID_INPUT;
+#endif
+#ifdef EISDIR
+    if (code == EISDIR) return KORAL_SYSTEM_ERROR_INVALID_INPUT;
+#endif
+#ifdef EINTR
+    if (code == EINTR) return KORAL_SYSTEM_ERROR_INTERRUPTED;
+#endif
+#ifdef ETIMEDOUT
+    if (code == ETIMEDOUT) return KORAL_SYSTEM_ERROR_TIMED_OUT;
+#endif
+#ifdef EAGAIN
+    if (code == EAGAIN) return KORAL_SYSTEM_ERROR_WOULD_BLOCK;
+#endif
+#ifdef EWOULDBLOCK
+    if (code == EWOULDBLOCK) return KORAL_SYSTEM_ERROR_WOULD_BLOCK;
+#endif
+#ifdef EINPROGRESS
+    if (code == EINPROGRESS) return KORAL_SYSTEM_ERROR_WOULD_BLOCK;
+#endif
+#ifdef EALREADY
+    if (code == EALREADY) return KORAL_SYSTEM_ERROR_WOULD_BLOCK;
+#endif
+#ifdef ECONNREFUSED
+    if (code == ECONNREFUSED) return KORAL_SYSTEM_ERROR_CONNECTION_REFUSED;
+#endif
+#ifdef ECONNRESET
+    if (code == ECONNRESET) return KORAL_SYSTEM_ERROR_CONNECTION_RESET;
+#endif
+#ifdef ECONNABORTED
+    if (code == ECONNABORTED) return KORAL_SYSTEM_ERROR_CONNECTION_RESET;
+#endif
+#ifdef EPIPE
+    if (code == EPIPE) return KORAL_SYSTEM_ERROR_BROKEN_PIPE;
+#endif
+#ifdef ENOTCONN
+    if (code == ENOTCONN) return KORAL_SYSTEM_ERROR_BROKEN_PIPE;
+#endif
+#ifdef ESHUTDOWN
+    if (code == ESHUTDOWN) return KORAL_SYSTEM_ERROR_BROKEN_PIPE;
+#endif
+#ifdef EADDRINUSE
+    if (code == EADDRINUSE) return KORAL_SYSTEM_ERROR_ADDRESS_IN_USE;
+#endif
+#ifdef EOPNOTSUPP
+    if (code == EOPNOTSUPP) return KORAL_SYSTEM_ERROR_UNSUPPORTED;
+#endif
+#ifdef ENOTSUP
+    if (code == ENOTSUP) return KORAL_SYSTEM_ERROR_UNSUPPORTED;
+#endif
+#ifdef ENOSYS
+    if (code == ENOSYS) return KORAL_SYSTEM_ERROR_UNSUPPORTED;
+#endif
+#ifdef EAFNOSUPPORT
+    if (code == EAFNOSUPPORT) return KORAL_SYSTEM_ERROR_UNSUPPORTED;
+#endif
+    return KORAL_SYSTEM_ERROR_OTHER;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+int32_t __koral_system_error_kind_win32(int32_t code) {
+    if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND
+        || code == ERROR_BAD_NETPATH || code == ERROR_BAD_NET_NAME) {
+        return KORAL_SYSTEM_ERROR_NOT_FOUND;
+    }
+    if (code == ERROR_ACCESS_DENIED || code == ERROR_PRIVILEGE_NOT_HELD
+        || code == ERROR_SHARING_VIOLATION) {
+        return KORAL_SYSTEM_ERROR_PERMISSION_DENIED;
+    }
+    if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) {
+        return KORAL_SYSTEM_ERROR_ALREADY_EXISTS;
+    }
+    if (code == ERROR_INVALID_PARAMETER || code == ERROR_INVALID_FUNCTION
+        || code == ERROR_INVALID_NAME || code == ERROR_INVALID_HANDLE) {
+        return KORAL_SYSTEM_ERROR_INVALID_INPUT;
+    }
+    if (code == ERROR_OPERATION_ABORTED) {
+        return KORAL_SYSTEM_ERROR_INTERRUPTED;
+    }
+    if (code == WAIT_TIMEOUT || code == ERROR_SEM_TIMEOUT || code == ERROR_TIMEOUT) {
+        return KORAL_SYSTEM_ERROR_TIMED_OUT;
+    }
+    if (code == ERROR_IO_PENDING || code == ERROR_LOCK_VIOLATION
+        || code == ERROR_LOCK_FAILED) {
+        return KORAL_SYSTEM_ERROR_WOULD_BLOCK;
+    }
+    if (code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA
+        || code == ERROR_PIPE_NOT_CONNECTED) {
+        return KORAL_SYSTEM_ERROR_BROKEN_PIPE;
+    }
+    if (code == ERROR_ADDRESS_ALREADY_ASSOCIATED) {
+        return KORAL_SYSTEM_ERROR_ADDRESS_IN_USE;
+    }
+    if (code == ERROR_NOT_SUPPORTED || code == ERROR_CALL_NOT_IMPLEMENTED) {
+        return KORAL_SYSTEM_ERROR_UNSUPPORTED;
+    }
+    return KORAL_SYSTEM_ERROR_OTHER;
+}
+
+int32_t __koral_system_error_kind_winsock(int32_t code) {
+    if (code == WSAEACCES) return KORAL_SYSTEM_ERROR_PERMISSION_DENIED;
+    if (code == WSAEADDRINUSE) return KORAL_SYSTEM_ERROR_ADDRESS_IN_USE;
+    if (code == WSAEINVAL || code == WSAEFAULT || code == WSAEADDRNOTAVAIL) {
+        return KORAL_SYSTEM_ERROR_INVALID_INPUT;
+    }
+    if (code == WSAEINTR) return KORAL_SYSTEM_ERROR_INTERRUPTED;
+    if (code == WSAETIMEDOUT) return KORAL_SYSTEM_ERROR_TIMED_OUT;
+    if (code == WSAEWOULDBLOCK || code == WSAEINPROGRESS || code == WSAEALREADY) {
+        return KORAL_SYSTEM_ERROR_WOULD_BLOCK;
+    }
+    if (code == WSAECONNREFUSED) return KORAL_SYSTEM_ERROR_CONNECTION_REFUSED;
+    if (code == WSAECONNRESET || code == WSAECONNABORTED || code == WSAENOTCONN) {
+        return KORAL_SYSTEM_ERROR_CONNECTION_RESET;
+    }
+    if (code == WSAESHUTDOWN) return KORAL_SYSTEM_ERROR_BROKEN_PIPE;
+    if (code == WSAEOPNOTSUPP || code == WSAEAFNOSUPPORT
+        || code == WSAEPROTONOSUPPORT || code == WSAESOCKTNOSUPPORT) {
+        return KORAL_SYSTEM_ERROR_UNSUPPORTED;
+    }
+    return KORAL_SYSTEM_ERROR_OTHER;
+}
+#endif
+
 // The `last_error_message()` surface. Windows: prefer the recorded Win32 error
 // rendered as text (the spawn/fs paths record it at the failing call); fall
 // back to `strerror(errno)` for CRT failures. POSIX: errno is the only source.
