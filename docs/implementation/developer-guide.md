@@ -216,6 +216,10 @@ Windows notes:
   an env sniff returns "no" in a stripped environment and then `.exe` naming and
   PATH splitting both come out wrong.
 - The default self-hosting compiler path is auto-selected as `bin/compiler/koralc.exe`. A compiler path written the POSIX way (`bin/compiler/koralc`, `compiler-reference/.build/release/koralc`) still resolves: the test runner tries the literal path, then `.exe`, then the SwiftPM target-triple directory.
+- Both compilers resolve clang in this order: `KORAL_CLANG`, `clang` on PATH,
+  the sibling clang next to a resolved `swift` / `swiftc`, then known platform
+  locations. Set `KORAL_CLANG` to an absolute executable path for hermetic or
+  stripped-PATH builds; an invalid override is an error, not a silent fallback.
 - Output matching normalizes CRLF to LF before evaluating `EXPECT` comments.
 - File and process APIs go through the wide Win32/CRT entry points
   (`_wsopen_s`, `_wstat64`, `CreateProcessW`, ...). Koral strings are UTF-8; the

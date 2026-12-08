@@ -53,6 +53,92 @@ else
   WIN_STACK=""
 fi
 
+resolve_executable() {
+  local value="$1"
+  local found
+  if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    case "$value" in
+      [A-Za-z]:[\\/]*)
+        value="$(cygpath -u "$value")"
+        ;;
+    esac
+  fi
+  found="$(command -v "$value" 2>/dev/null || true)"
+  if [ -n "$found" ] && [ -f "$found" ]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  if [ -f "$value" ] && [ -x "$value" ]; then
+    printf '%s\n' "$value"
+    return 0
+  fi
+  return 1
+}
+
+resolve_clang() {
+  local candidate swift_path swift_real
+  if [ -n "${KORAL_CLANG:-}" ]; then
+    candidate="$(resolve_executable "$KORAL_CLANG" || true)"
+    if [ -z "$candidate" ]; then
+      echo "error: KORAL_CLANG does not name an executable: $KORAL_CLANG" >&2
+      return 1
+    fi
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+
+  candidate="$(resolve_executable clang || true)"
+  if [ -n "$candidate" ]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+
+  for swift_tool in swift swiftc; do
+    swift_path="$(command -v "$swift_tool" 2>/dev/null || true)"
+    if [ -n "$swift_path" ]; then
+      swift_real="$(readlink -f "$swift_path" 2>/dev/null || printf '%s\n' "$swift_path")"
+      candidate="$(dirname "$swift_real")/clang${EXE}"
+      if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    fi
+  done
+
+  if [ "$WINDOWS" = "1" ]; then
+    CLANG_FALLBACKS=(
+      "/c/Program Files/LLVM/bin/clang.exe"
+      "/c/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin/clang.exe"
+    )
+  else
+    CLANG_FALLBACKS=(
+      "/usr/bin/clang"
+      "/usr/local/bin/clang"
+      "/opt/swift/usr/bin/clang"
+      "/usr/local/swift/usr/bin/clang"
+      "/opt/homebrew/opt/llvm/bin/clang"
+      "/usr/local/opt/llvm/bin/clang"
+    )
+  fi
+  for candidate in "${CLANG_FALLBACKS[@]}"; do
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  echo "error: Could not find clang. Set KORAL_CLANG, put clang on PATH, or install the Swift toolchain's clang." >&2
+  return 1
+}
+
+CLANG="$(resolve_clang)"
+export CLANG
+if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+  export KORAL_CLANG="$(cygpath -w "$CLANG")"
+else
+  export KORAL_CLANG="$CLANG"
+fi
+
 # Libraries for the hand-rolled clang LINK lines. Windows folds them into the
 # CRT; POSIX needs them spelled out (Linux in particular: the f32 math shims
 # in koral_runtime.c resolve against libm, and glibc keeps pthread separate on
@@ -181,7 +267,7 @@ say "3. main gate"
 say "4. self-host + fixed point"
 "$BOOTSTRAP" emit-c \
   --package-config compiler/koral.json --target-module koralc -o "$WORK/s2"
-clang "$WORK/s2/koralc.c" std/koral_runtime.c -I std -o "$WORK/s2/koralc$EXE" \
+"$CLANG" "$WORK/s2/koralc.c" std/koral_runtime.c -I std -o "$WORK/s2/koralc$EXE" \
   -Wno-everything -O1 $LINK_LIBS $WIN_STACK
 
 "$WORK/s2/koralc$EXE" emit-c \
@@ -201,7 +287,7 @@ PIN_KORALC="$WORK/s2/koralc$EXE"
 if cmp -s "$WORK/s2/koralc.c" "$WORK/s3/koralc.c"; then
   echo "FIXED POINT (s2 == s3)"
 else
-  clang "$WORK/s3/koralc.c" std/koral_runtime.c -I std -o "$WORK/s3/koralc$EXE" \
+  "$CLANG" "$WORK/s3/koralc.c" std/koral_runtime.c -I std -o "$WORK/s3/koralc$EXE" \
     -Wno-everything -O1 $LINK_LIBS $WIN_STACK
   PIN_KORALC="$WORK/s3/koralc$EXE"
   "$WORK/s3/koralc$EXE" emit-c \
@@ -294,7 +380,7 @@ say "6. differential oracle"
 # ── runtime stress ────────────────────────────────────────────────────────────
 say "runtime error classification pin"
 RT_LIBS="$LINK_LIBS"
-clang -I std tests/runtime-cases/system_error_classify_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/system_error_classify_pin.c std/koral_runtime.c \
   -o "$WORK/system_error_classify_pin$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
 "$WORK/system_error_classify_pin$EXE" > "$WORK/system_error_classify_pin.out"
 grep -q 'system_error_classify_ok' "$WORK/system_error_classify_pin.out" || {
@@ -310,11 +396,11 @@ echo "system error classification OK"
 # double free, and pins the codegen/runtime init contract (a fresh block
 # starts at strong = 1, weak = 1: the implicit weak) by grepping emitted C.
 say "runtime stress"
-clang -c -Dfree=koral_test_free -Dmalloc=koral_test_malloc \
+"$CLANG" -c -Dfree=koral_test_free -Dmalloc=koral_test_malloc \
   -Dcalloc=koral_test_calloc -Drealloc=koral_test_realloc \
   -I std std/koral_runtime.c \
   -o "$WORK/rt_track.o" -Wno-everything -O1
-clang -I std tests/runtime-cases/refcount_release_race.c "$WORK/rt_track.o" \
+"$CLANG" -I std tests/runtime-cases/refcount_release_race.c "$WORK/rt_track.o" \
   -o "$WORK/refcount_release_race$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
 "$WORK/refcount_release_race$EXE"
 echo "refcount protocol OK"
@@ -323,7 +409,7 @@ echo "refcount protocol OK"
 # init contract (strong = 1, weak = 1, len = 0), and the immortal empty block
 # (strong = weak = -1) whose RC/weak ops must all be no-ops -- empty owners and
 # empty windows hold it instead of NULL, so it must never reach free().
-clang -I std tests/runtime-cases/block_sentinel_pin.c "$WORK/rt_track.o" \
+"$CLANG" -I std tests/runtime-cases/block_sentinel_pin.c "$WORK/rt_track.o" \
   -o "$WORK/block_sentinel_pin$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
 "$WORK/block_sentinel_pin$EXE"
 echo "block sentinel pin OK"
@@ -333,7 +419,7 @@ echo "block sentinel pin OK"
 # -- exactly-one-free, weak upgrade/downgrade, the destructor window (retain
 # inside drop must not resurrect), immortal sentinels -- pinned through the
 # same tracked free.
-clang -I std tests/runtime-cases/nonatomic_refcount_stress.c "$WORK/rt_track.o" \
+"$CLANG" -I std tests/runtime-cases/nonatomic_refcount_stress.c "$WORK/rt_track.o" \
   -o "$WORK/nonatomic_refcount_stress$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
 "$WORK/nonatomic_refcount_stress$EXE"
 echo "nonatomic refcount protocol OK"
@@ -342,8 +428,8 @@ echo "nonatomic refcount protocol OK"
 # (concurrency-design.md §对象锁语义, 2026-11-09 redesign): mutual exclusion
 # across threads and a clean hand-off; the short-lock discipline never holds
 # two locks, so there is no owner reentry to exercise.
-clang -c -I std std/koral_runtime.c -o "$WORK/rt_plain.o" -Wno-everything -O1
-clang -I std tests/runtime-cases/object_lock_stress.c "$WORK/rt_plain.o" \
+"$CLANG" -c -I std std/koral_runtime.c -o "$WORK/rt_plain.o" -Wno-everything -O1
+"$CLANG" -I std tests/runtime-cases/object_lock_stress.c "$WORK/rt_plain.o" \
   -o "$WORK/object_lock_stress$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
 "$WORK/object_lock_stress$EXE"
 echo "object lock protocol OK"
@@ -351,11 +437,11 @@ echo "object lock protocol OK"
 # Detached concurrent bodies have no Thread handle to own their context and
 # stack. Track every VtCtx allocation and require the group loop to reclaim
 # all detached contexts after their final switch-out.
-clang -c -Dmalloc=koral_test_malloc -Dcalloc=koral_test_calloc \
+"$CLANG" -c -Dmalloc=koral_test_malloc -Dcalloc=koral_test_calloc \
   -Drealloc=koral_test_realloc -Dfree=koral_test_free \
   -I std std/koral_runtime.c -o "$WORK/rt_detached_track.o" \
   -Wno-everything -O1
-clang -I std tests/runtime-cases/detached_spawn_pin.c "$WORK/rt_detached_track.o" \
+"$CLANG" -I std tests/runtime-cases/detached_spawn_pin.c "$WORK/rt_detached_track.o" \
   -o "$WORK/detached_spawn_pin$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
 "$WORK/detached_spawn_pin$EXE" > "$WORK/detached_spawn_pin.out"
 grep -q 'detached_reclaim_ok' "$WORK/detached_spawn_pin.out" || {
@@ -374,10 +460,10 @@ echo "detached spawn protocol OK"
 # race by TSan but only probabilistically by behavior, so the sanitizer run
 # is the pin. Windows clang has no TSan -- run the plain build there.
 if [ "$WINDOWS" = "1" ]; then
-  clang -I std tests/runtime-cases/str_region_race.c "$WORK/rt_plain.o" \
+  "$CLANG" -I std tests/runtime-cases/str_region_race.c "$WORK/rt_plain.o" \
     -o "$WORK/str_region_race$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
 else
-  clang -c -I std -fsanitize=thread std/koral_runtime.c -o "$WORK/rt_tsan.o" \
+  "$CLANG" -c -I std -fsanitize=thread std/koral_runtime.c -o "$WORK/rt_tsan.o" \
     -Wno-everything -O1
   # A bare TSan link suffices on macOS and on toolchains whose TSan runtime
   # does not reference libdispatch. The Swift toolchain's clang on Linux does
@@ -386,15 +472,15 @@ else
   # The toolchain ships both libraries -- retry with them when the bare link
   # fails. Never fall back to the plain build: the sanitizer run is the pin.
   TSAN_LINK_OK=0
-  if clang -I std -fsanitize=thread tests/runtime-cases/str_region_race.c \
+  if "$CLANG" -I std -fsanitize=thread tests/runtime-cases/str_region_race.c \
       "$WORK/rt_tsan.o" -o "$WORK/str_region_race$EXE" \
       -Wno-everything -O1 $RT_LIBS $WIN_STACK 2> "$WORK/tsan_link.err"; then
     TSAN_LINK_OK=1
   else
-    CLANG_REAL="$(readlink -f "$(command -v clang)")"
+    CLANG_REAL="$(readlink -f "$CLANG")"
     SWIFT_LIB_DIR="$(cd "$(dirname "$CLANG_REAL")/../lib/swift/linux" 2>/dev/null && pwd)"
     if [ -n "$SWIFT_LIB_DIR" ] && [ -f "$SWIFT_LIB_DIR/libdispatch.so" ]; then
-      if clang -I std -fsanitize=thread tests/runtime-cases/str_region_race.c \
+      if "$CLANG" -I std -fsanitize=thread tests/runtime-cases/str_region_race.c \
           "$WORK/rt_tsan.o" -o "$WORK/str_region_race$EXE" \
           -Wno-everything -O1 $RT_LIBS $WIN_STACK \
           -L"$SWIFT_LIB_DIR" -ldispatch -lBlocksRuntime \
@@ -429,14 +515,14 @@ echo "weak init contract OK"
 # so this stage builds its own runtime with the define: emit the C and link it
 # here, exactly like the runtime-stress cases above. Release-surface negative
 # pin first: a normal runtime build must carry NO stats symbols at all.
-clang -c -I std std/koral_runtime.c -o "$WORK/rt_release_check.o" -Wno-everything -O1
+"$CLANG" -c -I std std/koral_runtime.c -o "$WORK/rt_release_check.o" -Wno-everything -O1
 if grep -a -q '__koral_rc_stats' "$WORK/rt_release_check.o"; then
   echo "release surface leak: rc stats must not exist outside KORAL_RC_STATS" >&2
   exit 1
 fi
 echo "release surface OK"
 "$BOOTSTRAP" emit-c tests/runtime-cases/rc_counter_pin.koral -o "$WORK/rc_counter_pin"
-clang -I std -DKORAL_RC_STATS "$WORK/rc_counter_pin/rc_counter_pin.c" std/koral_runtime.c   -o "$WORK/rc_counter_pin/rc_counter_pin$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
+"$CLANG" -I std -DKORAL_RC_STATS "$WORK/rc_counter_pin/rc_counter_pin.c" std/koral_runtime.c   -o "$WORK/rc_counter_pin/rc_counter_pin$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
 "$WORK/rc_counter_pin/rc_counter_pin$EXE" > "$WORK/rc_counter_pin.out"
 grep -q 'w1_alias_retains=0' "$WORK/rc_counter_pin.out" || {
   echo "rc counter pin failed: alias pair elimination" >&2; exit 1; }
@@ -511,7 +597,7 @@ echo "atomic shape pin OK"
 # Windows STACK_SIZE_PARAM_IS_A_RESERVATION (8MiB must be a reservation, not
 # committed up front).
 say "stack contract pins"
-clang -I std tests/runtime-cases/stack_contract_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/stack_contract_pin.c std/koral_runtime.c \
   -o "$WORK/stack_contract_pin$EXE" -Wno-everything -O1 $LINK_LIBS
 "$WORK/stack_contract_pin$EXE" > "$WORK/stack_contract_pin.out"
 grep -q 'default_ok' "$WORK/stack_contract_pin.out" || {
@@ -521,7 +607,7 @@ grep -q 'big_ok' "$WORK/stack_contract_pin.out" || {
 grep -q 'clamp_ok' "$WORK/stack_contract_pin.out" || {
   echo "stack pin failed: below-floor request must clamp up to the floor" >&2; exit 1; }
 
-clang -I std tests/runtime-cases/stack_overflow_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/stack_overflow_pin.c std/koral_runtime.c \
   -o "$WORK/stack_overflow_pin$EXE" -Wno-everything -O1 $LINK_LIBS
 if "$WORK/stack_overflow_pin$EXE" > "$WORK/stack_overflow_pin.out" 2> "$WORK/stack_overflow_pin.err"; then
   echo "stack pin failed: the 1-byte-stack recursion must overflow" >&2; exit 1
@@ -536,7 +622,7 @@ grep -q 'Panic: stack overflow (thread: pin-slab-overflow)' \
     "$WORK/stack_overflow_slab.err" || {
   echo "stack pin failed: slab overflow must preserve the named report" >&2; exit 1; }
 
-clang -I std tests/runtime-cases/stack_page_round_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/stack_page_round_pin.c std/koral_runtime.c \
   -o "$WORK/stack_page_round_pin$EXE" -Wno-everything -O1 $LINK_LIBS
 "$WORK/stack_page_round_pin$EXE" > "$WORK/stack_page_round_pin.out"
 grep -q 'all_ok' "$WORK/stack_page_round_pin.out" || {
@@ -545,7 +631,7 @@ if grep -q 'bounds_fail\|spawn_failed' "$WORK/stack_page_round_pin.out"; then
   echo "stack pin failed: resolved size must land on the created stack" >&2; exit 1
 fi
 
-clang -I std tests/runtime-cases/stack_reserve_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/stack_reserve_pin.c std/koral_runtime.c \
   -o "$WORK/stack_reserve_pin$EXE" -Wno-everything -O1 $LINK_LIBS
 "$WORK/stack_reserve_pin$EXE" > "$WORK/stack_reserve_pin.out"
 grep -q 'reserve_ok' "$WORK/stack_reserve_pin.out" || {
@@ -553,7 +639,7 @@ grep -q 'reserve_ok' "$WORK/stack_reserve_pin.out" || {
 grep -q 'all_ok' "$WORK/stack_reserve_pin.out" || {
   echo "stack pin failed: stack request must be a reservation on Windows" >&2; exit 1; }
 
-clang -I std tests/runtime-cases/stack_slab_reserve_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/stack_slab_reserve_pin.c std/koral_runtime.c \
   -o "$WORK/stack_slab_reserve_pin$EXE" -Wno-everything -O1 $LINK_LIBS $WIN_STACK
 "$WORK/stack_slab_reserve_pin$EXE" > "$WORK/stack_slab_reserve_pin.out"
 grep -q 'slab_reserve_ok' "$WORK/stack_slab_reserve_pin.out" || {
@@ -570,7 +656,7 @@ echo "stack contract pins OK"
 # the stack has switched -- so a runaway recursion on a virtual-thread stack
 # dies with the same one-line report a thread makes.
 say "vthread context pins"
-clang -I std tests/runtime-cases/vthread_ctx_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/vthread_ctx_pin.c std/koral_runtime.c \
   -o "$WORK/vthread_ctx_pin$EXE" -Wno-everything -O1 $LINK_LIBS
 "$WORK/vthread_ctx_pin$EXE" > "$WORK/vthread_ctx_pin.out"
 grep -q 'all_ok' "$WORK/vthread_ctx_pin.out" || {
@@ -584,7 +670,7 @@ grep -q 'Panic: stack overflow (thread: vt-overflow)' "$WORK/vthread_ctx_pin_ov.
 # Park-based sync layer (P1a): many more runnable/blocked virtual threads than
 # workers must finish promptly -- if any wait still blocked its worker OS
 # thread these shapes would hang instead.
-clang -I std tests/runtime-cases/vthread_sched_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/vthread_sched_pin.c std/koral_runtime.c \
   -o "$WORK/vthread_sched_pin$EXE" -Wno-everything -O1 $LINK_LIBS
 "$WORK/vthread_sched_pin$EXE" > "$WORK/vthread_sched_pin.out"
 grep -q 'all_ok' "$WORK/vthread_sched_pin.out" || {
@@ -592,7 +678,7 @@ grep -q 'all_ok' "$WORK/vthread_sched_pin.out" || {
 # The Windows-lost-wake guard (bug class 6): the println shape -- a mutex
 # whose critical section contains a write syscall -- hammered by pooled
 # virtual threads. The Fiber backend froze here at ~25%; asm+TEB must not.
-clang -I std tests/runtime-cases/vthread_println_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/vthread_println_pin.c std/koral_runtime.c \
   -o "$WORK/vthread_println_pin$EXE" -Wno-everything -O1 $LINK_LIBS
 "$WORK/vthread_println_pin$EXE" > "$WORK/vthread_println_pin.out" 2>&1
 grep -q 'all_ok' "$WORK/vthread_println_pin.out" || {
@@ -607,17 +693,17 @@ echo "vthread context pins OK"
 # sanitizer's stack tracking immediately.
 if [ "$WINDOWS" = "0" ]; then
   say "sanitizer fiber pins"
-  clang -c -I std -fsanitize=thread std/koral_runtime.c -o "$WORK/rt_tsan_fibers.o" \
+  "$CLANG" -c -I std -fsanitize=thread std/koral_runtime.c -o "$WORK/rt_tsan_fibers.o" \
     -Wno-everything -O1
-  clang -I std -fsanitize=thread tests/runtime-cases/vthread_sched_pin.c \
+  "$CLANG" -I std -fsanitize=thread tests/runtime-cases/vthread_sched_pin.c \
     "$WORK/rt_tsan_fibers.o" -o "$WORK/vthread_sched_tsan$EXE" \
     -Wno-everything -O1 $RT_LIBS $WIN_STACK \
-    || clang -I std -fsanitize=thread tests/runtime-cases/vthread_sched_pin.c \
+    || "$CLANG" -I std -fsanitize=thread tests/runtime-cases/vthread_sched_pin.c \
     "$WORK/rt_tsan_fibers.o" -o "$WORK/vthread_sched_tsan$EXE" \
     -Wno-everything -O1 $RT_LIBS $WIN_STACK \
-    -L"$(dirname "$(readlink -f "$(command -v clang)")")/../lib/swift/linux" \
+    -L"$(dirname "$(readlink -f "$CLANG")")/../lib/swift/linux" \
     -ldispatch -lBlocksRuntime \
-    -Wl,-rpath,"$(dirname "$(readlink -f "$(command -v clang)")")/../lib/swift/linux"
+    -Wl,-rpath,"$(dirname "$(readlink -f "$CLANG")")/../lib/swift/linux"
   "$WORK/vthread_sched_tsan$EXE" > "$WORK/vthread_sched_tsan.out" 2>&1 || {
     echo "sanitizer pin failed: vthread_sched under TSan (see $WORK/vthread_sched_tsan.out)" >&2
     exit 1; }
@@ -625,9 +711,9 @@ if [ "$WINDOWS" = "0" ]; then
     echo "sanitizer pin failed: vthread_sched under TSan did not finish" >&2
     exit 1; }
 
-  clang -c -I std -fsanitize=address std/koral_runtime.c -o "$WORK/rt_asan_fibers.o" \
+  "$CLANG" -c -I std -fsanitize=address std/koral_runtime.c -o "$WORK/rt_asan_fibers.o" \
     -Wno-everything -O1
-  clang -I std -fsanitize=address tests/runtime-cases/vthread_sched_pin.c \
+  "$CLANG" -I std -fsanitize=address tests/runtime-cases/vthread_sched_pin.c \
     "$WORK/rt_asan_fibers.o" -o "$WORK/vthread_sched_asan$EXE" \
     -Wno-everything -O1 $RT_LIBS $WIN_STACK
   "$WORK/vthread_sched_asan$EXE" > "$WORK/vthread_sched_asan.out" 2>&1 || {
@@ -648,7 +734,7 @@ fi
 # close-vs-wakeup race (deferred-close fd fence), and the 10k-connection
 # scale acceptance.
 say "net reactor pins"
-clang -I std tests/runtime-cases/net_reactor_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/net_reactor_pin.c std/koral_runtime.c \
   -o "$WORK/net_reactor_pin$EXE" -Wno-everything -O1 $LINK_LIBS
 "$WORK/net_reactor_pin$EXE" > "$WORK/net_reactor_pin.out"
 grep -q 'all_ok' "$WORK/net_reactor_pin.out" || {
@@ -674,7 +760,7 @@ echo "net reactor pins OK"
 # Group-local poller source integration: socket migration between groups,
 # park-aware pipe/process waiting, and Linux eventfd/inotify/pidfd coverage.
 say "group poller source pins"
-clang -I std tests/runtime-cases/group_poller_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/group_poller_pin.c std/koral_runtime.c \
   -o "$WORK/group_poller_pin$EXE" -Wno-everything -O1 $LINK_LIBS
 if [ "$WINDOWS" = "1" ]; then
   # The Windows IOCP/WSAEVENT hand-off used to free a registration while its
@@ -704,7 +790,7 @@ echo "group poller source pins OK"
 # cost: parallel = a new OS thread, concurrent = the spawner's own thread.
 # (pin_api_pin retired with pin_current_thread: migration is gone.)
 say "group model pin"
-clang -I std tests/runtime-cases/group_model_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/group_model_pin.c std/koral_runtime.c \
   -o "$WORK/group_model_pin$EXE" -Wno-everything -O1 $LINK_LIBS
 "$WORK/group_model_pin$EXE" > "$WORK/group_model_pin.out"
 grep -q 'all_ok' "$WORK/group_model_pin.out" || {
@@ -720,7 +806,7 @@ echo "group model pin OK"
 # preemption-dependent, so the guard is a BATTERY of concurrent churn processes
 # -- any abnormal exit is the regression. See task_churn_pin.c for the shape.
 say "task churn pin"
-clang -I std tests/runtime-cases/task_churn_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/task_churn_pin.c std/koral_runtime.c \
   -o "$WORK/task_churn_pin$EXE" -Wno-everything -O1 $LINK_LIBS
 TC_BAD=0
 for tc_round in 1 2 3 4 5; do
@@ -745,7 +831,7 @@ echo "task churn pin OK"
 # the bodies), never cry wolf on a healthy group, and the manual dump must
 # enumerate groups and bodies. Threshold is per-process env: 0 disables.
 say "watchdog + dump pins"
-clang -I std tests/runtime-cases/watchdog_stall_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/watchdog_stall_pin.c std/koral_runtime.c \
   -o "$WORK/watchdog_stall_pin$EXE" -Wno-everything -O1 $LINK_LIBS $WIN_STACK
 KORAL_STALL_REPORT_MS=100 "$WORK/watchdog_stall_pin$EXE" \
   > "$WORK/watchdog_stall_pin.out" 2> "$WORK/watchdog_stall_pin.err"
@@ -760,7 +846,7 @@ test "${reports}" = "1" || {
   echo "watchdog pin failed: one episode must report once (got ${reports} reports)" >&2
   exit 1; }
 
-clang -I std tests/runtime-cases/watchdog_quiet_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/watchdog_quiet_pin.c std/koral_runtime.c \
   -o "$WORK/watchdog_quiet_pin$EXE" -Wno-everything -O1 $LINK_LIBS $WIN_STACK
 KORAL_STALL_REPORT_MS=200 "$WORK/watchdog_quiet_pin$EXE" \
   > "$WORK/watchdog_quiet_pin.out" 2> "$WORK/watchdog_quiet_pin.err"
@@ -770,7 +856,7 @@ if grep -q 'Koral stall watchdog:' "$WORK/watchdog_quiet_pin.err"; then
 fi
 grep -q 'quiet_ok' "$WORK/watchdog_quiet_pin.out"
 
-clang -I std tests/runtime-cases/dump_state_pin.c std/koral_runtime.c \
+"$CLANG" -I std tests/runtime-cases/dump_state_pin.c std/koral_runtime.c \
   -o "$WORK/dump_state_pin$EXE" -Wno-everything -O1 $LINK_LIBS $WIN_STACK
 "$WORK/dump_state_pin$EXE" > "$WORK/dump_state_pin.out" 2> "$WORK/dump_state_pin.err"
 grep -q '\[koral-dump\] group' "$WORK/dump_state_pin.err" || {

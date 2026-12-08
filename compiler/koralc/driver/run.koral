@@ -831,28 +831,55 @@ private let run_resolve_module(options: InvocationOptions): Int = {
 
 // ── build command ─────────────────────────────────────────────────────────────
 
-// Find clang by searching PATH, mirroring Swift Driver.findExecutable("clang").
-private let find_clang(): String = {
-    let path_env = if env("PATH") is .Some(path) then path
-    else if env("Path") is .Some(path) then path
-    else {
-        return "clang";
-    };
-    let is_windows = is_windows_host();
-    let sep = if is_windows then ";" else ":";
-    // Only real executables: `CreateProcess` cannot run a `.cmd`/`.bat` shim,
-    // and one sitting in an earlier PATH directory would otherwise win over a
-    // real `clang.exe` further down and fail at spawn.
-    let exts = if is_windows then [".exe", ""] else [""];
-    for dir in path_env.split(sep) then {
-        for ext in exts then {
-            let candidate = dir.to_path().join("clang" + ext).to_string();
-            if path_exists(candidate.to_path()) then {
-                return candidate;
+// Match the Swift driver: explicit override, PATH, then clang beside a
+// resolved Swift toolchain. Returning "clang" after a failed search hides a
+// driver-configuration error until Command.spawn and breaks stripped PATHs.
+private let find_clang(): Result[String] = {
+    when env("KORAL_CLANG") in {
+        .Some(configured) then {
+            when find_program(configured) in {
+                .Some(path) then return Result[String].Ok(path.to_string()),
+                .None() then return Result[String].Error(
+                    "Error: KORAL_CLANG does not name an executable: \(configured)",
+                ),
             };
+        },
+        .None() then {},
+    };
+
+    if find_program("clang") is .Some(path) then {
+        return Result[String].Ok(path.to_string());
+    };
+
+    let clang_name = if is_windows_host() then "clang.exe" else "clang";
+    for swift_name in ["swift", "swiftc"] then {
+        let tool = find_program(swift_name) or else { continue; };
+        let resolved = canonical_path(tool) or else tool;
+        let sibling = resolved.dir_name().join(clang_name);
+        if path_exists(sibling) then {
+            return Result[String].Ok(sibling.to_string());
         };
     };
-    return "clang";
+
+    let fallbacks = if is_windows_host() then [
+        "C:/Program Files/LLVM/bin/clang.exe",
+    ] else [
+        "/usr/bin/clang",
+        "/usr/local/bin/clang",
+        "/opt/swift/usr/bin/clang",
+        "/usr/local/swift/usr/bin/clang",
+        "/opt/homebrew/opt/llvm/bin/clang",
+        "/usr/local/opt/llvm/bin/clang",
+    ];
+    for candidate in fallbacks then {
+        if path_exists(candidate.to_path()) then {
+            return Result[String].Ok(candidate);
+        };
+    };
+
+    return Result[String].Error(
+        "Error: Could not find clang. Set KORAL_CLANG, put clang on PATH, or install the Swift toolchain's clang.",
+    );
 };
 
 // The link requirements of the built-in `koral_runtime.c`, declared where the
@@ -919,7 +946,10 @@ private let run_clang(
     linked_libraries: List[String],
     optimize_args: List[String],
 ): Bool = {
-    let clang = find_clang();
+    let clang = find_clang() or let e in {
+        eprintln(e.message());
+        return false;
+    };
 
     // The generated C includes koral_runtime.h and needs koral_runtime.c at
     // link time, so a missing std is a hard error -- not a silently degraded

@@ -899,20 +899,7 @@ public class Driver {
 
     debugPhase("\(phasePrefix): clang")
     let clangStart = DispatchTime.now()
-    // PATH first. The last-resort spelling is only meaningful where a system
-    // clang lives at a fixed place; on Windows there is no such path and a
-    // hardcoded `/usr/bin/clang` would resolve to `<drive>:\usr\bin\clang`.
-    #if os(Windows)
-    guard let clangPath = findExecutable("clang") else {
-      throw NSError(
-        domain: "Driver",
-        code: 1,
-        userInfo: [NSLocalizedDescriptionKey: "Could not find clang on PATH. Install LLVM/clang and make sure it is on PATH."]
-      )
-    }
-    #else
-    let clangPath = findExecutable("clang") ?? "/usr/bin/clang"
-    #endif
+    let clangPath = try findClang()
 
     // Units: the generated C first, then the runtime, then the c_sources.
     // Each is compiled on its own, then all objects link together
@@ -1207,12 +1194,92 @@ public class Driver {
         let dirURL = URL(fileURLWithPath: path)
         for ext in extensions {
             let exeURL = dirURL.appendingPathComponent(name + ext)
-            if FileManager.default.fileExists(atPath: exeURL.path) {
-                return exeURL.path
+            if let executable = usableExecutablePath(exeURL.path) {
+                return executable
             }
         }
     }
     return nil
+  }
+
+  private func usableExecutablePath(_ path: String) -> String? {
+    let expanded = (path as NSString).expandingTildeInPath
+    let url = URL(fileURLWithPath: expanded).standardizedFileURL
+    var isDirectory: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+          !isDirectory.boolValue else {
+      return nil
+    }
+    #if os(Windows)
+    return url.path
+    #else
+    return FileManager.default.isExecutableFile(atPath: url.path)
+      ? url.resolvingSymlinksInPath().path
+      : nil
+    #endif
+  }
+
+  private func findClang() throws -> String {
+    let environment = ProcessInfo.processInfo.environment
+    if let configured = environment["KORAL_CLANG"], !configured.isEmpty {
+      if let executable = usableExecutablePath(configured)
+          ?? findExecutable(configured) {
+        return executable
+      }
+      throw NSError(
+        domain: "Driver",
+        code: 1,
+        userInfo: [
+          NSLocalizedDescriptionKey:
+            "KORAL_CLANG does not name an executable: \(configured)"
+        ]
+      )
+    }
+
+    if let direct = findExecutable("clang") {
+      return direct
+    }
+
+    #if os(Windows)
+    let clangName = "clang.exe"
+    #else
+    let clangName = "clang"
+    #endif
+
+    for swiftTool in ["swift", "swiftc"] {
+      guard let swiftPath = findExecutable(swiftTool) else { continue }
+      let sibling = URL(fileURLWithPath: swiftPath)
+        .deletingLastPathComponent()
+        .appendingPathComponent(clangName)
+      if let executable = usableExecutablePath(sibling.path) {
+        return executable
+      }
+    }
+
+    #if !os(Windows)
+    let fallbackPaths = [
+      "/usr/bin/clang",
+      "/usr/local/bin/clang",
+      "/opt/swift/usr/bin/clang",
+      "/usr/local/swift/usr/bin/clang",
+      "/opt/homebrew/opt/llvm/bin/clang",
+      "/usr/local/opt/llvm/bin/clang",
+    ]
+    for fallback in fallbackPaths {
+      if let executable = usableExecutablePath(fallback) {
+        return executable
+      }
+    }
+    #endif
+
+    throw NSError(
+      domain: "Driver",
+      code: 1,
+      userInfo: [
+        NSLocalizedDescriptionKey:
+          "Could not find clang. Set KORAL_CLANG, put clang on PATH, or install the Swift toolchain's clang."
+      ]
+    )
   }
 
   func printUsage() {
