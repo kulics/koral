@@ -1469,6 +1469,11 @@ given CstParser {
             while not self.check(.RBracket()) and not self.is_eof() then {
                 let inner = self.parse_type_node() or return;
                 let comma = self.eat_comma();
+                if not self.sep_has_comma(comma) and not self.check(.RBracket()) then {
+                    return .Error(
+                        "Parse error: Expected ',' or ']' in type argument list",
+                    );
+                };
                 args.push(CstTypeArg(inner, comma));
             };
             let rb = self.expect(.RBracket(), "']'") or return;
@@ -3684,6 +3689,11 @@ given CstParser {
                 let p = self.parse_pattern_node(true) or return;
                 arg_patterns.push(p);
                 let comma = self.eat_comma();
+                if not self.sep_has_comma(comma) and not self.check(.RParen()) then {
+                    return .Error(
+                        "Parse error: Expected ',' or ')' in enum case pattern argument list",
+                    );
+                };
                 args.push(CstPatternArg(label, colon, p, comma));
             };
             self.check_rest_slots(true, arg_patterns) or return;
@@ -3720,6 +3730,9 @@ given CstParser {
                     slot_patterns.push(p);
                     let sep = self.eat_comma();
                     items.push(CstListPatternItem(p, sep));
+                    if not self.sep_has_comma(sep) and not self.check(.RBracket()) then {
+                        return .Error("Parse error: Expected ',' or ']' in list pattern");
+                    };
                     if not self.sep_has_comma(sep) then {
                         more = false;
                     };
@@ -3792,6 +3805,11 @@ given CstParser {
                     let p = self.parse_pattern_node(true) or return;
                     arg_patterns.push(p);
                     let comma = self.eat_comma();
+                    if not self.sep_has_comma(comma) and not self.check(.RParen()) then {
+                        return .Error(
+                            "Parse error: Expected ',' or ')' in struct pattern argument list",
+                        );
+                    };
                     args.push(CstPatternArg(label, colon, p, comma));
                 };
                 self.check_rest_slots(true, arg_patterns) or return;
@@ -3803,6 +3821,35 @@ given CstParser {
                 self.eat();
                 let bound = self.parse_type_node() or return;
                 return .Ok(.TypeBinding(.None(), name, bound));
+            };
+            if CstParser.is_valid_type_name(name.to_string()) then {
+                let mutable type_test = CstType.Named(name);
+                while self.check(.LBracket()) then {
+                    let lb = self.eat();
+                    let mutable args = List[CstTypeArg].new();
+                    while not self.check(.RBracket()) and not self.is_eof() then {
+                        let arg = self.parse_type_node() or return;
+                        let comma = self.eat_comma();
+                        if not self.sep_has_comma(comma) and not self.check(.RBracket()) then {
+                            return .Error(
+                                "Parse error: Expected ',' or ']' in type argument list",
+                            );
+                        };
+                        args.push(CstTypeArg(arg, comma));
+                    };
+                    let rb = self.expect(.RBracket(), "']'") or return;
+                    when type_test in {
+                        .Named(base) then {
+                            type_test = .Generic(lb, args, rb, base);
+                        },
+                        _ then {
+                            return .Error(
+                                "Parse error: generic arguments require a named base type",
+                            );
+                        },
+                    };
+                };
+                return .Ok(.TypeTest(type_test));
             };
             return .Ok(.Variable(name));
         };

@@ -463,7 +463,7 @@ public indirect enum TypedPattern: CustomStringConvertible {
     case .booleanLiteral(let v): return "\(v)"
     case .nullLiteral: return "null"
     case .integerLiteral(let v): return "\(v)"
-    case .floatLiteral(let v): return "\(v)"
+    case .floatLiteral(let v): return Self.canonicalFloatPatternDescription(v)
     case .stringLiteral(let v): return "\"\(v)\""
     case .wildcard: return "_"
     case .variable(let s):
@@ -508,6 +508,14 @@ public indirect enum TypedPattern: CustomStringConvertible {
     case .restPattern:
       return "..."
     }
+  }
+
+  private static func canonicalFloatPatternDescription(_ value: String) -> String {
+    let spelling = value.replacingOccurrences(of: "_", with: "")
+    if let parsed = Double(spelling), parsed == 0 {
+      return "0.0"
+    }
+    return value
   }
 }
 

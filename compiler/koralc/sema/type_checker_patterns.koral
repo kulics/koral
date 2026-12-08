@@ -31,7 +31,71 @@ private let join_binding_names(names: List[String]): String = {
     return out.to_string();
 };
 
+private let pattern_binding_mutability(
+    pattern: PatternNode,
+    name: String,
+): Option[Bool] = {
+    return when pattern in {
+        .Variable(binding_name, is_mutable, _) then if binding_name == name then Option[Bool].Some(
+            is_mutable,
+        ) else Option[Bool].None(),
+        .TraitObjectTypeBinding(binding_name, is_mutable, _, _) then if binding_name == name then Option[Bool].Some(
+            is_mutable,
+        ) else Option[Bool].None(),
+        .WeakBinding(binding_name, _, _) then if binding_name == name then Option[Bool].Some(
+            false,
+        ) else Option[Bool].None(),
+        .EnumCase(_, elements, _) or .StructPattern(_, elements, _)
+        or .TuplePattern(elements, _) then {
+            for element in elements then {
+                when pattern_binding_mutability(element.pattern, name) in {
+                    .Some(found) then return Option[Bool].Some(found),
+                    .None() then {},
+                };
+            };
+            Option[Bool].None()
+        },
+        .ListPattern(elements, _) then {
+            for element in elements then {
+                when pattern_binding_mutability(element, name) in {
+                    .Some(found) then return Option[Bool].Some(found),
+                    .None() then {},
+                };
+            };
+            Option[Bool].None()
+        },
+        .AndPattern(left, right, _) or .OrPattern(left, right, _) then when pattern_binding_mutability(
+            left,
+            name,
+        ) in {
+            .Some(found) then Option[Bool].Some(found),
+            .None() then pattern_binding_mutability(right, name),
+        },
+        .NotPattern(inner, _) then pattern_binding_mutability(inner, name),
+        _ then Option[Bool].None(),
+    };
+};
+
 given TypeChecker {
+    private check_duplicate_pattern_bindings(
+        self,
+        bindings: List[Pair[String, Type]],
+        span: SourceSpan,
+    ): Void = {
+        let _ = span;
+        let mutable seen = Set[String].new();
+        for binding in bindings then {
+            if seen.contains(binding.first) then {
+                self.push_diagnostic_at_span(
+                    "Duplicate definition: \(binding.first)",
+                    unknown_span(),
+                );
+                return;
+            };
+            seen.insert(binding.first);
+        };
+    };
+
     pattern_binding_symbol(
         self,
         name: String,
@@ -1125,6 +1189,7 @@ given TypeChecker {
                         };
                     },
                 };
+                self.check_duplicate_pattern_bindings(bound, span);
             },
             .StructPattern(type_name, elements, span) then {
                 let pattern_def_id = self.struct_pattern_def_id(type_name);
@@ -1175,6 +1240,7 @@ given TypeChecker {
                         bound.push(b);
                     };
                 };
+                self.check_duplicate_pattern_bindings(bound, span);
             },
             // `(a, b, c)` -- positional destructuring. The subject decides
             // which struct this is; identity comes from the type being matched.
@@ -1204,6 +1270,7 @@ given TypeChecker {
                         bound.push(b);
                     };
                 };
+                self.check_duplicate_pattern_bindings(bound, tuple_span);
             },
             .ListPattern(elements, _) then {
                 // Slots bind elements of the subject's element type, not the
@@ -1222,6 +1289,7 @@ given TypeChecker {
                         bound.push(b);
                     };
                 };
+                self.check_duplicate_pattern_bindings(bound, pattern_span(pattern));
             },
             .RestPattern(_) then {},
             // `and` runs both sides, so a name cannot be bound by both: there
@@ -1244,6 +1312,10 @@ given TypeChecker {
                         "And pattern cannot bind the same variable in both branches: \(join_binding_names(shared))",
                         span,
                     );
+                    for b in left_bound then {
+                        bound.push(b);
+                    };
+                    return bound;
                 };
                 for b in left_bound then {
                     bound.push(b);
@@ -1296,7 +1368,25 @@ given TypeChecker {
                             "Type mismatch: expected \(found.first), got \(found.second)",
                             span,
                         ),
-                        .None() then {},
+                        .None() then {
+                            for b in left_bound then {
+                                let left_mutable = pattern_binding_mutability(
+                                    left,
+                                    b.first,
+                                );
+                                let right_mutable = pattern_binding_mutability(
+                                    right,
+                                    b.first,
+                                );
+                                if left_mutable != right_mutable then {
+                                    self.push_diagnostic_at_span(
+                                        "Or pattern binding '\(b.first)' must have the same mutability in both branches",
+                                        span,
+                                    );
+                                    break;
+                                };
+                            };
+                        },
                     };
                 } else {
                     self.push_diagnostic_at_span(

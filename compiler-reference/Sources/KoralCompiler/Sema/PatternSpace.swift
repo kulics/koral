@@ -351,8 +351,11 @@ extension PatternSpace {
                 // Partial coverage - need to track field spaces
                 var remainingCases = allCases
                 if let caseFields = remainingCases[caseName] {
+                    guard elements.filter({ !$0.isIrrefutable }).count <= 1 else {
+                        return self
+                    }
                     let newFields = subtractFromFields(caseFields, patterns: elements, context: context)
-                    if newFields.allSatisfy({ $0.isEmpty }) {
+                    if newFields.contains(where: { $0.isEmpty }) {
                         remainingCases.removeValue(forKey: caseName)
                     } else {
                         remainingCases[caseName] = newFields
@@ -374,8 +377,11 @@ extension PatternSpace {
             if coversEntireCase {
                 cases.removeValue(forKey: caseName)
             } else if let caseFields = cases[caseName] {
+                guard elements.filter({ !$0.isIrrefutable }).count <= 1 else {
+                    return self
+                }
                 let newFields = subtractFromFields(caseFields, patterns: elements, context: context)
-                if newFields.allSatisfy({ $0.isEmpty }) {
+                if newFields.contains(where: { $0.isEmpty }) {
                     cases.removeValue(forKey: caseName)
                 } else {
                     cases[caseName] = newFields
@@ -400,7 +406,7 @@ extension PatternSpace {
         guard fields.count == patterns.count else {
             return fields
         }
-        
+
         var result: [PatternSpace] = []
         for (field, pattern) in zip(fields, patterns) {
             let fieldType: Type = extractTypeFromSpace(field)

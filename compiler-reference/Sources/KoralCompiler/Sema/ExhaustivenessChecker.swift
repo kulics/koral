@@ -1,5 +1,10 @@
 /// ExhaustivenessChecker verifies that pattern matching in `when` expressions
 /// covers all possible values and detects unreachable patterns.
+private indirect enum FinitePatternWitness {
+    case boolValue(Bool)
+    case enumValue(caseName: String, fields: [FinitePatternWitness])
+}
+
 public struct ExhaustivenessChecker {
     private let subjectType: Type
     private let patterns: [TypedPattern]
@@ -30,6 +35,11 @@ public struct ExhaustivenessChecker {
     /// Perform exhaustiveness checking
     /// - Throws: SemanticError if patterns are not exhaustive or contain unreachable patterns
     public func check() throws {
+        if let witnesses = finitePatternWitnesses() {
+            try checkFinitePatternWitnesses(witnesses)
+            return
+        }
+
         // First check for unreachable patterns
         try checkUnreachablePatterns()
 
@@ -44,6 +54,11 @@ public struct ExhaustivenessChecker {
     /// subtracting the patterns; anything the space cannot describe falls
     /// back to the catchall question. Callers keep their own wording.
     public func coversFullSpace() -> Bool {
+        if let witnesses = finitePatternWitnesses() {
+            return witnesses.allSatisfy { witness in
+                patterns.contains { finitePatternWitnessMatches($0, witness) == true }
+            }
+        }
         if subjectType.isIntegerType {
             return patternsCoverIntegerDomain()
         }
@@ -55,6 +70,308 @@ public struct ExhaustivenessChecker {
             return remaining.isEmpty
         }
         return patterns.contains { isCatchallPattern($0) }
+    }
+}
+
+// MARK: - Exact Finite Domains
+
+extension ExhaustivenessChecker {
+    private static let finiteWitnessLimit = 4096
+
+    private func finitePatternWitnesses() -> [FinitePatternWitness]? {
+        guard let witnesses = rawFinitePatternWitnesses(
+            for: subjectType,
+            activeTypes: []
+        ) else {
+            return nil
+        }
+        for pattern in patterns {
+            for witness in witnesses where finitePatternWitnessMatches(pattern, witness) == nil {
+                return nil
+            }
+        }
+        return witnesses
+    }
+
+    private func rawFinitePatternWitnesses(
+        for type: Type,
+        activeTypes: Set<Type>
+    ) -> [FinitePatternWitness]? {
+        if type == .bool {
+            return [.boolValue(false), .boolValue(true)]
+        }
+        guard !activeTypes.contains(type) else {
+            return nil
+        }
+
+        var nextActive = activeTypes
+        nextActive.insert(type)
+
+        let cases: [(name: String, fields: [Type])]
+        switch type {
+        case .`enum`(let defId):
+            guard let enumCases = context.getEnumCases(defId) else {
+                return nil
+            }
+            cases = enumCases.map { ($0.name, $0.parameters.map { $0.type }) }
+        case .genericEnum(let templateDefId, let typeArgs):
+            let resolvedCases: [EnumCase]
+            if type == subjectType, let resolved = resolvedEnumCases {
+                resolvedCases = resolved
+            } else {
+                guard let info = context.defIdMap.getGenericEnumTemplateInfo(templateDefId),
+                      let declaredCases = context.getEnumCases(templateDefId) else {
+                    return nil
+                }
+                let parameterNames = info.typeParameters.map { $0.name }
+                resolvedCases = declaredCases.map { enumCase in
+                    EnumCase(
+                        name: enumCase.name,
+                        parameters: enumCase.parameters.map {
+                            (
+                                name: $0.name,
+                                type: Self.substituteFiniteWitnessType(
+                                    $0.type,
+                                    parameterNames: parameterNames,
+                                    typeArgs: typeArgs
+                                ),
+                                access: $0.access,
+                                named: $0.named,
+                                defaultValue: $0.defaultValue
+                            )
+                        }
+                    )
+                }
+            }
+            cases = resolvedCases.map { ($0.name, $0.parameters.map { $0.type }) }
+        default:
+            return nil
+        }
+
+        var values: [FinitePatternWitness] = []
+        for enumCase in cases {
+            var fieldCombinations: [[FinitePatternWitness]] = [[]]
+            for fieldType in enumCase.fields {
+                guard let fieldValues = rawFinitePatternWitnesses(
+                    for: fieldType,
+                    activeTypes: nextActive
+                ) else {
+                    return nil
+                }
+                var nextCombinations: [[FinitePatternWitness]] = []
+                for prefix in fieldCombinations {
+                    for fieldValue in fieldValues {
+                        nextCombinations.append(prefix + [fieldValue])
+                        if nextCombinations.count > Self.finiteWitnessLimit {
+                            return nil
+                        }
+                    }
+                }
+                fieldCombinations = nextCombinations
+            }
+            for fields in fieldCombinations {
+                values.append(.enumValue(caseName: enumCase.name, fields: fields))
+                if values.count > Self.finiteWitnessLimit {
+                    return nil
+                }
+            }
+        }
+        if values.isEmpty { return nil }
+        return values
+    }
+
+    private static func substituteFiniteWitnessType(
+        _ type: Type,
+        parameterNames: [String],
+        typeArgs: [Type]
+    ) -> Type {
+        switch type {
+        case .genericParameter(let name):
+            guard let index = parameterNames.firstIndex(of: name),
+                  index < typeArgs.count else {
+                return type
+            }
+            return typeArgs[index]
+        case .genericStruct(let templateDefId, let args):
+            return .genericStruct(
+                templateDefId: templateDefId,
+                args: args.map {
+                    substituteFiniteWitnessType(
+                        $0,
+                        parameterNames: parameterNames,
+                        typeArgs: typeArgs
+                    )
+                }
+            )
+        case .genericEnum(let templateDefId, let args):
+            return .genericEnum(
+                templateDefId: templateDefId,
+                args: args.map {
+                    substituteFiniteWitnessType(
+                        $0,
+                        parameterNames: parameterNames,
+                        typeArgs: typeArgs
+                    )
+                }
+            )
+        case .pointer(let inner):
+            return .pointer(element: substituteFiniteWitnessType(
+                inner,
+                parameterNames: parameterNames,
+                typeArgs: typeArgs
+            ))
+        case .mutablePointer(let inner):
+            return .mutablePointer(element: substituteFiniteWitnessType(
+                inner,
+                parameterNames: parameterNames,
+                typeArgs: typeArgs
+            ))
+        case .reference(let inner):
+            return .reference(inner: substituteFiniteWitnessType(
+                inner,
+                parameterNames: parameterNames,
+                typeArgs: typeArgs
+            ))
+        case .mutableReference(let inner):
+            return .mutableReference(inner: substituteFiniteWitnessType(
+                inner,
+                parameterNames: parameterNames,
+                typeArgs: typeArgs
+            ))
+        default:
+            return type
+        }
+    }
+
+    private func finitePatternWitnessMatches(
+        _ pattern: TypedPattern,
+        _ witness: FinitePatternWitness
+    ) -> Bool? {
+        switch pattern {
+        case .wildcard, .variable, .restPattern:
+            return true
+        case .booleanLiteral(let expected):
+            guard case .boolValue(let actual) = witness else {
+                return false
+            }
+            return expected == actual
+        case .enumCase(let expectedName, _, let elements):
+            guard case .enumValue(let actualName, let fields) = witness,
+                  expectedName == actualName,
+                  elements.count == fields.count else {
+                return false
+            }
+            for (element, field) in zip(elements, fields) {
+                guard let matches = finitePatternWitnessMatches(element, field) else {
+                    return nil
+                }
+                if !matches {
+                    return false
+                }
+            }
+            return true
+        case .andPattern(let left, let right):
+            let leftMatches = finitePatternWitnessMatches(left, witness)
+            if leftMatches == false { return false }
+            let rightMatches = finitePatternWitnessMatches(right, witness)
+            if rightMatches == false { return false }
+            return leftMatches == true && rightMatches == true ? true : nil
+        case .orPattern(let left, let right):
+            let leftMatches = finitePatternWitnessMatches(left, witness)
+            if leftMatches == true { return true }
+            let rightMatches = finitePatternWitnessMatches(right, witness)
+            if rightMatches == true { return true }
+            return leftMatches == false && rightMatches == false ? false : nil
+        case .notPattern(let inner):
+            guard let matches = finitePatternWitnessMatches(inner, witness) else {
+                return nil
+            }
+            return !matches
+        default:
+            return false
+        }
+    }
+
+    private func finitePatternWitnessDescription(
+        _ witness: FinitePatternWitness
+    ) -> String {
+        switch witness {
+        case .boolValue(let value):
+            return String(value)
+        case .enumValue(let caseName, let fields):
+            if fields.isEmpty {
+                return ".\(caseName)"
+            }
+            return ".\(caseName)(\(fields.map(finitePatternWitnessDescription).joined(separator: ", ")))"
+        }
+    }
+
+    private func checkFinitePatternWitnesses(
+        _ witnesses: [FinitePatternWitness]
+    ) throws {
+        var covered: Set<Int> = []
+        var seenPatterns: Set<String> = []
+
+        for pattern in patterns {
+            let hasBinding: Bool = {
+                switch pattern {
+                case .variable, .traitObjectType, .traitObjectTypeBinding:
+                    return true
+                default:
+                    return false
+                }
+            }()
+            if !hasBinding {
+                let description = pattern.description
+                if seenPatterns.contains(description) {
+                    throw SemanticError(
+                        .generic("Duplicate pattern: '\(description)' already matched earlier"),
+                        span: currentSpan
+                    )
+                }
+                seenPatterns.insert(description)
+            }
+
+            var added = false
+            for (index, witness) in witnesses.enumerated()
+                where finitePatternWitnessMatches(pattern, witness) == true
+                    && !covered.contains(index) {
+                covered.insert(index)
+                added = true
+            }
+            if !added {
+                throw SemanticError(
+                    .unreachablePattern(
+                        pattern: pattern.description,
+                        reason: "already covered by previous patterns"
+                    ),
+                    span: currentSpan
+                )
+            }
+        }
+
+        let missing = witnesses.enumerated().compactMap { index, witness in
+            covered.contains(index) ? nil : finitePatternWitnessDescription(witness)
+        }
+        if !missing.isEmpty {
+            throw SemanticError(
+                .nonExhaustiveMatch(type: finiteWitnessSubjectTypeName(), missing: missing),
+                span: currentSpan
+            )
+        }
+    }
+
+    private func finiteWitnessSubjectTypeName() -> String {
+        switch subjectType {
+        case .`enum`(let defId):
+            return context.getName(defId) ?? subjectType.description
+        case .genericEnum(let templateDefId, _):
+            return Type.spelling(templateDefId)
+        case .bool:
+            return "Bool"
+        default:
+            return subjectType.description
+        }
     }
 }
 
@@ -165,6 +482,9 @@ extension ExhaustivenessChecker {
             guard caseFields.count == elements.count else {
                 return false
             }
+            guard elements.filter({ !$0.isIrrefutable }).count <= 1 else {
+                return false
+            }
             for (field, element) in zip(caseFields, elements) {
                 if !canPreciselySubtract(element, space: field, type: patternSpaceType(field)) {
                     return false
@@ -203,6 +523,7 @@ extension ExhaustivenessChecker {
         var coveredTraitObjectTypes: Set<Type> = []
         var remainingFiniteSpace = initialFinitePatternSpace()
         var seenPatterns: Set<String> = []
+        var previousIntegerPatterns: [TypedPattern] = []
         
         for (index, pattern) in patterns.enumerated() {
             let hasBindingLikeIdentity: Bool = {
@@ -230,6 +551,16 @@ extension ExhaustivenessChecker {
                     .unreachablePattern(
                         pattern: pattern.description,
                         reason: "already covered by '\(catchallPattern ?? "_")' at position \(catchallIdx + 1)"
+                    ),
+                    span: currentSpan
+                )
+            }
+            if subjectType.isIntegerType,
+               integerPatternsCoverDomain(previousIntegerPatterns) {
+                throw SemanticError(
+                    .unreachablePattern(
+                        pattern: pattern.description,
+                        reason: "already covered by previous patterns"
                     ),
                     span: currentSpan
                 )
@@ -264,6 +595,7 @@ extension ExhaustivenessChecker {
                 catchallPattern = pattern.description
                 continue
             }
+            previousIntegerPatterns.append(pattern)
 
             let traitObjectTypesInPattern = collectTraitObjectTypes(pattern)
             if !traitObjectTypesInPattern.isEmpty {
@@ -427,14 +759,18 @@ extension ExhaustivenessChecker {
             return (true, 0, true, 255)
         case .uint16, .wrappingUInt16:
             return (true, 0, true, 65535)
-        case .uint32, .uint64, .uint, .wrappingUInt32, .wrappingUInt64, .wrappingUInt:
+        case .uint32, .wrappingUInt32:
+            return (true, 0, true, 4_294_967_295)
+        case .uint64, .uint, .wrappingUInt64, .wrappingUInt:
             return (true, 0, false, 0)
         case .int8, .wrappingInt8:
             return (true, -128, true, 127)
         case .int16, .wrappingInt16:
             return (true, -32768, true, 32767)
-        case .int32, .int64, .int, .wrappingInt32, .wrappingInt64, .wrappingInt:
-            return (false, 0, false, 0)
+        case .int32, .wrappingInt32:
+            return (true, Int64(Int32.min), true, Int64(Int32.max))
+        case .int64, .int, .wrappingInt64, .wrappingInt:
+            return (true, Int64.min, true, Int64.max)
         default:
             return (false, 0, false, 0)
         }
@@ -499,15 +835,22 @@ extension ExhaustivenessChecker {
     }
 
     private func patternsCoverIntegerDomain() -> Bool {
+        integerPatternsCoverDomain(patterns)
+    }
+
+    private func integerPatternsCoverDomain(_ sourcePatterns: [TypedPattern]) -> Bool {
         guard subjectType.isIntegerType else { return false }
-        if patterns.contains(where: { isCatchallPattern($0) }) {
+        if sourcePatterns.contains(where: { isCatchallPattern($0) }) {
+            return true
+        }
+        if sourcePatterns.contains(where: integerPatternIsTotal) {
             return true
         }
 
         let bounds = integerTypeBounds(subjectType)
         var intervals: [IntegerCoverage] = []
 
-        for pattern in patterns {
+        for pattern in sourcePatterns {
             for coverage in integerCoverages(for: pattern) {
                 let clamped = coverage.clamped(to: bounds)
                 if !clamped.isEmpty {
@@ -548,6 +891,44 @@ extension ExhaustivenessChecker {
         }
 
         return merged.contains { $0.coversAllIntegers(bounds: bounds) }
+    }
+
+    private func integerPatternIsTotal(_ pattern: TypedPattern) -> Bool {
+        switch pattern {
+        case .comparisonPattern(let op, let value):
+            guard op == .lessEqual else {
+                return false
+            }
+            switch subjectType {
+            case .uint, .uint64, .wrappingUInt, .wrappingUInt64:
+                return unsignedPatternLiteralValue(value) == UInt64.max
+            default:
+                return false
+            }
+        case .orPattern(let left, let right):
+            return integerPatternIsTotal(left) || integerPatternIsTotal(right)
+        case .andPattern(let left, let right):
+            return integerPatternIsTotal(left) && integerPatternIsTotal(right)
+        default:
+            return false
+        }
+    }
+
+    private func unsignedPatternLiteralValue(_ spelling: String) -> UInt64? {
+        let cleaned = spelling.replacingOccurrences(of: "_", with: "")
+        if cleaned.isEmpty || cleaned.hasPrefix("-") {
+            return nil
+        }
+        if cleaned.hasPrefix("0x") || cleaned.hasPrefix("0X") {
+            return UInt64(cleaned.dropFirst(2), radix: 16)
+        }
+        if cleaned.hasPrefix("0o") || cleaned.hasPrefix("0O") {
+            return UInt64(cleaned.dropFirst(2), radix: 8)
+        }
+        if cleaned.hasPrefix("0b") || cleaned.hasPrefix("0B") {
+            return UInt64(cleaned.dropFirst(2), radix: 2)
+        }
+        return UInt64(cleaned, radix: 10)
     }
 
     /// Check that all possible values are covered by the patterns

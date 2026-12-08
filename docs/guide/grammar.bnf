@@ -1056,7 +1056,8 @@
 // 比较界允许落在主体的域外（UInt8 上的 `>= -1` 恒真），所以这里的负号不查
 // 有无符号；等值模式的负数字面量仍然不能匹配无符号类型。
 // 浮点字面量模式按 IEEE 等值匹配（与 `==` 一致）：NaN 不匹配任何常量模式，
-// `0.0` 与 `-0.0` 互匹配；浮点常量与比较模式都不贡献穷尽性覆盖。
+// `0.0` 与 `-0.0` 互匹配；这类 IEEE 等价零共享同一个重复模式身份。
+// 浮点常量与比较模式都不贡献穷尽性覆盖。
 
 <enum-case-pattern> ::= "." <type-identifier> "(" <pattern-arg-list>? ")"
 // 模式语法独立于构造语法；即使是零字段 enum case，模式位置也写空括号，如 .None()
@@ -1064,6 +1065,8 @@
                 | <rest-pattern>                      // rest slot -- must be the element list's only slot; ignores every field
                 | <match-pattern>                      // positional pattern argument
 <pattern-arg-list> ::= <pattern-arg> ("," <pattern-arg>)* ","?
+// Written slots are comma-separated: `Point(a b)` / `.Pair(a b)` are syntax
+// errors, not implicit argument separation.
 
 <list-pattern> ::= "[" <list-slot-list>? "]"
 <list-slot-list> ::= <list-slot> ("," <list-slot>)* ","?
@@ -1097,6 +1100,12 @@
 //
 // 穷举性：固定元数里 `...` 就是整段 `_`，不改变穷举性；列表里它让长度从
 // 「恰好 k」变成「>= k」，只有当所有非剩余槽位都不可反驳时该长度才算被全覆盖。
+//
+// 绑定约束：
+// - 一条完整模式中每个名字至多绑定一次（`Point(x, x)` 是重复定义）；
+// - `and` 两侧不得共用绑定名；
+// - `or` 两侧必须绑定同名、同类型、同一 `mutable` 属性的变量；
+// - `not` 内不得绑定。
 
 // ============================================================================
 // Literals

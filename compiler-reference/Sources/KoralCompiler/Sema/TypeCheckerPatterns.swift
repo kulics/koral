@@ -504,12 +504,17 @@ extension TypeChecker {
       }
       
       // Check type consistency for bindings
-      for (name, _, leftType) in leftBindings {
-        if let (_, _, rightType) = rightBindings.first(where: { $0.0 == name }) {
+      for (name, leftMutable, leftType) in leftBindings {
+        if let (_, rightMutable, rightType) = rightBindings.first(where: { $0.0 == name }) {
           if leftType != rightType {
             throw SemanticError(.typeMismatch(
               expected: leftType.description,
               got: rightType.description
+            ), span: span)
+          }
+          if leftMutable != rightMutable {
+            throw SemanticError(.generic(
+              "Or pattern binding '\(name)' must have the same mutability in both branches"
             ), span: span)
           }
         }

@@ -52,6 +52,14 @@ private type PatternSpace {
     ListLengths(type_value: Type, covered_exact: Set[Int], covered_tail_from: Option[Int]),
 };
 
+/// A concrete value from a finite pattern domain. Keeping constructor fields
+/// together is essential: subtracting their spaces independently loses the
+/// correlation between `.Both(true, true)` and `.Both(false, false)`.
+private type FinitePatternWitness {
+    BoolValue(value: Bool),
+    EnumValue(case_name: String, fields: List[FinitePatternWitness]),
+};
+
 // Simple integer string parser for exhaustiveness checking. The magnitude
 // accumulates in UInt and the sign is applied at the end, so every Int value
 // parses -- Int.min included. The domain is exactly Swift's `Int64(String)`:
@@ -124,6 +132,48 @@ let parse_int_str(s: String): Option[Int] = {
     return Option[Int].Some(Int(magnitude));
 };
 
+private let parse_pattern_uint_literal(s: String): Option[UInt] = {
+    let mutable text = s.replace_all("_", with = "");
+    if text.is_empty() or text[0] == '-' then {
+        return Option[UInt].None();
+    };
+    let mutable radix = UInt(10);
+    let mutable index = 0;
+    if text.starts_with("0x") or text.starts_with("0X") then {
+        radix = UInt(16);
+        index = 2;
+    } else if text.starts_with("0o") or text.starts_with("0O") then {
+        radix = UInt(8);
+        index = 2;
+    } else if text.starts_with("0b") or text.starts_with("0B") then {
+        radix = UInt(2);
+        index = 2;
+    };
+    if index >= text.count() then {
+        return Option[UInt].None();
+    };
+    let mutable value = UInt(0);
+    while index < text.count() then {
+        let ch = text[index];
+        let mutable digit = UInt(0);
+        if ch >= '0' and ch <= '9' then {
+            digit = UInt(ch - '0');
+        } else if ch >= 'a' and ch <= 'f' then {
+            digit = UInt(ch - 'a') + UInt(10);
+        } else if ch >= 'A' and ch <= 'F' then {
+            digit = UInt(ch - 'A') + UInt(10);
+        } else {
+            return Option[UInt].None();
+        };
+        if digit >= radix or value > (UInt(18446744073709551615) - digit) / radix then {
+            return Option[UInt].None();
+        };
+        value = value * radix + digit;
+        index += 1;
+    };
+    return Option[UInt].Some(value);
+};
+
 given ExhaustivenessChecker {
     public new(
         subject_type: Type,
@@ -165,6 +215,13 @@ given ExhaustivenessChecker {
     // 执行穷举性检查
     // 返回 Ok 或 Error(message)
     public check(self): Result[Void] = {
+        when self.finite_pattern_witnesses() in {
+            .Some(witnesses) then {
+                return self.check_finite_pattern_witnesses(witnesses);
+            },
+            .None() then {},
+        };
+
         // 先检查不可达模式
         let _ = self.check_unreachable_patterns() or return;
 
@@ -390,6 +447,26 @@ given ExhaustivenessChecker {
     /// subtracting the patterns; anything the space cannot describe falls
     /// back to the catchall question. Callers keep their own wording.
     public covers_full_space(self): Bool = {
+        when self.finite_pattern_witnesses() in {
+            .Some(witnesses) then {
+                for witness in witnesses then {
+                    let mutable covered = false;
+                    for pattern in self.patterns then {
+                        if self.finite_pattern_witness_matches(pattern, witness) is .Some(
+                            true,
+                        ) then {
+                            covered = true;
+                            break;
+                        };
+                    };
+                    if not covered then {
+                        return false;
+                    };
+                };
+                return true;
+            },
+            .None() then {},
+        };
         if self.subject_is_integer() then {
             return self.patterns_cover_integer_domain();
         };
@@ -413,6 +490,298 @@ given ExhaustivenessChecker {
         }
     };
 
+    /// Enumerate only domains whose value set is finite, closed, and small
+    /// enough to be useful at compile time. Recursive enums, infinite payloads,
+    /// and products above the cap fall back to the older conservative model.
+    private finite_pattern_witnesses(self): Option[List[FinitePatternWitness]] = {
+        let witnesses = self.finite_pattern_witnesses_for_type(
+            self.subject_type,
+            List[String].new(),
+        ) or else {
+            return Option[List[FinitePatternWitness]].None();
+        };
+        for pattern in self.patterns then {
+            for witness in witnesses then {
+                if self.finite_pattern_witness_matches(pattern, witness) is .None() then {
+                    return Option[List[FinitePatternWitness]].None();
+                };
+            };
+        };
+        return Option[List[FinitePatternWitness]].Some(witnesses);
+    };
+
+    private finite_pattern_witnesses_for_type(
+        self,
+        value_type: Type,
+        active_types: List[String],
+    ): Option[List[FinitePatternWitness]] = {
+        if value_type is .BoolType() then {
+            let mutable out = List[FinitePatternWitness].new();
+            out.push(FinitePatternWitness.BoolValue(false));
+            out.push(FinitePatternWitness.BoolValue(true));
+            return Option[List[FinitePatternWitness]].Some(out);
+        };
+
+        let type_key = stable_type_key(value_type);
+        for active in active_types then {
+            if active == type_key then {
+                return Option[List[FinitePatternWitness]].None();
+            };
+        };
+        let mutable next_active = active_types.clone();
+        next_active.push(type_key);
+
+        let mutable enum_cases = Option[List[EnumCaseInfo]].None();
+        let mutable enum_type_args = List[Type].new();
+        let mutable enum_type_params = List[String].new();
+        when value_type in {
+            .EnumType(def_id) then {
+                enum_cases = self.context.get_enum_cases(def_id);
+            },
+            .GenericEnum(template_def_id, args) then {
+                enum_type_args = args;
+                when self.generic_templates.enum_by_def_id(template_def_id) in {
+                    .Some(template) then {
+                        for param in template.type_parameters then {
+                            enum_type_params.push(param.name);
+                        };
+                        enum_cases = self.context.get_enum_cases(template.def_id);
+                    },
+                    .None() then {},
+                };
+            },
+            _ then {
+                return Option[List[FinitePatternWitness]].None();
+            },
+        };
+
+        let cases = enum_cases or else {
+            return Option[List[FinitePatternWitness]].None();
+        };
+        if cases.is_empty() then {
+            return Option[List[FinitePatternWitness]].None();
+        };
+        let mutable values = List[FinitePatternWitness].new();
+        for case_info in cases then {
+            let mutable field_values = List[List[FinitePatternWitness]].new();
+            field_values.push(List[FinitePatternWitness].new());
+            for param in case_info.params then {
+                let field_type = self.substitute_type_args(
+                    param.param_type,
+                    enum_type_params,
+                    enum_type_args,
+                );
+                let possible = self.finite_pattern_witnesses_for_type(
+                    field_type,
+                    next_active,
+                ) or else {
+                    return Option[List[FinitePatternWitness]].None();
+                };
+                let mutable next_values = List[List[FinitePatternWitness]].new();
+                for prefix in field_values then {
+                    for value in possible then {
+                        let mutable extended = prefix.clone();
+                        extended.push(value);
+                        next_values.push(extended);
+                        if next_values.count() > 4096 then {
+                            return Option[List[FinitePatternWitness]].None();
+                        };
+                    };
+                };
+                field_values = next_values;
+            };
+            for fields in field_values then {
+                values.push(FinitePatternWitness.EnumValue(case_info.name, fields));
+                if values.count() > 4096 then {
+                    return Option[List[FinitePatternWitness]].None();
+                };
+            };
+        };
+        return Option[List[FinitePatternWitness]].Some(values);
+    };
+
+    private finite_pattern_witness_matches(
+        self,
+        pattern: TypedPattern,
+        witness: FinitePatternWitness,
+    ): Option[Bool] = {
+        return when pattern in {
+            .Wildcard() or .Variable(_) or .RestPattern() then Option[Bool].Some(true),
+            .BoolLiteral(value) then when witness in {
+                .BoolValue(actual) then Option[Bool].Some(value == actual),
+                _ then Option[Bool].Some(false),
+            },
+            .EnumCase(case_name, _, elements) then when witness in {
+                .EnumValue(actual_name, fields) then {
+                    if case_name != actual_name or elements.count() != fields.count() then {
+                        return Option[Bool].Some(false);
+                    };
+                    for pair in elements.lazy().zip[
+                        FinitePatternWitness,
+                        ListIterator[FinitePatternWitness],
+                        List[FinitePatternWitness],
+                    ](fields) then {
+                        when self.finite_pattern_witness_matches(
+                            pair.first.pattern,
+                            pair.second,
+                        ) in {
+                            .Some(matches) then {
+                                if not matches then {
+                                    return Option[Bool].Some(false);
+                                };
+                            },
+                            .None() then {
+                                return Option[Bool].None();
+                            },
+                        };
+                    };
+                    Option[Bool].Some(true)
+                },
+                _ then Option[Bool].Some(false),
+            },
+            .AndPattern(left, right) then {
+                let left_match = self.finite_pattern_witness_matches(left, witness);
+                if left_match is .Some(false) then {
+                    return Option[Bool].Some(false);
+                };
+                let right_match = self.finite_pattern_witness_matches(right, witness);
+                if right_match is .Some(false) then {
+                    return Option[Bool].Some(false);
+                };
+                if left_match is .Some(true) and right_match is .Some(true) then {
+                    Option[Bool].Some(true)
+                } else {
+                    Option[Bool].None()
+                }
+            },
+            .OrPattern(left, right) then {
+                let left_match = self.finite_pattern_witness_matches(left, witness);
+                if left_match is .Some(true) then {
+                    return Option[Bool].Some(true);
+                };
+                let right_match = self.finite_pattern_witness_matches(right, witness);
+                if right_match is .Some(true) then {
+                    return Option[Bool].Some(true);
+                };
+                if left_match is .Some(false) and right_match is .Some(false) then {
+                    Option[Bool].Some(false)
+                } else {
+                    Option[Bool].None()
+                }
+            },
+            .NotPattern(inner) then when self.finite_pattern_witness_matches(
+                inner,
+                witness,
+            ) in {
+                .Some(matches) then Option[Bool].Some(not matches),
+                .None() then Option[Bool].None(),
+            },
+            _ then Option[Bool].Some(false),
+        };
+    };
+
+    private finite_pattern_witness_description(
+        self,
+        witness: FinitePatternWitness,
+    ): String = {
+        return when witness in {
+            .BoolValue(value) then if value then "true" else "false",
+            .EnumValue(case_name, fields) then {
+                let mutable out = StringBuilder.new();
+                out.push_string(".");
+                out.push_string(case_name);
+                if fields.is_empty() then {
+                    return out.to_string();
+                };
+                out.push_byte('(');
+                let mutable first = true;
+                for field in fields then {
+                    if not first then {
+                        out.push_string(", ");
+                    };
+                    out.push_string(self.finite_pattern_witness_description(field));
+                    first = false;
+                };
+                out.push_byte(')');
+                out.to_string()
+            },
+        };
+    };
+
+    private check_finite_pattern_witnesses(
+        self,
+        witnesses: List[FinitePatternWitness],
+    ): Result[Void] = {
+        let mutable covered = Set[Int].new();
+        let mutable seen_patterns = Set[String].new();
+        for pair in self.patterns.lazy().enumerate() then {
+            let pattern_index = pair.first;
+            let pattern = pair.second;
+            if self.synthetic_indices.contains(pattern_index) then {
+                for witness_pair in witnesses.lazy().enumerate() then {
+                    if self.finite_pattern_witness_matches(
+                        pattern,
+                        witness_pair.second,
+                    ) is .Some(true) then {
+                        covered.insert(Int(witness_pair.first));
+                    };
+                };
+                continue;
+            };
+
+            let has_binding = pattern is .Variable(_) or is .TraitObjectType(_)
+                or is .TraitObjectTypeBinding(_, _);
+            if not has_binding then {
+                let description = pattern_description(pattern, self.context);
+                if seen_patterns.contains(description) then {
+                    return Result[Void].Error(
+                        "Duplicate pattern: '" + description + "' already matched earlier",
+                    );
+                };
+                seen_patterns.insert(description);
+            };
+
+            let mutable added = false;
+            for witness_pair in witnesses.lazy().enumerate() then {
+                if self.finite_pattern_witness_matches(
+                    pattern,
+                    witness_pair.second,
+                ) is .Some(true) then {
+                    let witness_index = Int(witness_pair.first);
+                    if not covered.contains(witness_index) then {
+                        covered.insert(witness_index);
+                        added = true;
+                    };
+                };
+            };
+            if not added then {
+                return Result[Void].Error(
+                    "Unreachable pattern '" +
+                        pattern_description(pattern, self.context) +
+                        "': already covered by previous patterns",
+                );
+            };
+        };
+
+        let mutable missing = List[String].new();
+        for witness_pair in witnesses.lazy().enumerate() then {
+            if not covered.contains(Int(witness_pair.first)) then {
+                missing.push(
+                    self.finite_pattern_witness_description(witness_pair.second),
+                );
+            };
+        };
+        if not missing.is_empty() then {
+            return Result[Void].Error(
+                self.non_exhaustive_match_message_from_patterns(
+                    self.exhaustiveness_type_name(),
+                    missing,
+                ),
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
     /// Whether the subject is one of the integer types.
     private subject_is_integer(self): Bool = {
         return when self.subject_type in {
@@ -421,10 +790,9 @@ given ExhaustivenessChecker {
         };
     };
 
-    /// The value bounds of the subject, as a span. Unbounded sides stand for
-    /// "the whole half-line", mirroring the reference compiler exactly: it
-    /// too treats `Int` / `Int32` / `Int64` as unbounded and `UInt` / `UInt32`
-    /// / `UInt64` as merely non-negative.
+    /// Exact type bounds wherever `Int` can carry the endpoint. `UInt64` keeps
+    /// an open upper interval because its maximum does not fit in `Int`;
+    /// `integer_pattern_is_total` recognizes that final literal separately.
     private integer_type_bounds(self): PatternSpace = {
         return when self.subject_type in {
             .UInt8Type() or .WrappingUInt8Type() then PatternSpace.IntRange(
@@ -439,7 +807,13 @@ given ExhaustivenessChecker {
                 true,
                 65535,
             ),
-            .UIntType() or .UInt32Type() or .UInt64Type() or .WrappingUIntType() or .WrappingUInt32Type() or .WrappingUInt64Type() then PatternSpace.IntRange(
+            .UInt32Type() or .WrappingUInt32Type() then PatternSpace.IntRange(
+                true,
+                0,
+                true,
+                4294967295,
+            ),
+            .UIntType() or .UInt64Type() or .WrappingUIntType() or .WrappingUInt64Type() then PatternSpace.IntRange(
                 true,
                 0,
                 false,
@@ -457,6 +831,18 @@ given ExhaustivenessChecker {
                 true,
                 32767,
             ),
+            .Int32Type() or .WrappingInt32Type() then PatternSpace.IntRange(
+                true,
+                -2147483648,
+                true,
+                2147483647,
+            ),
+            .IntType() or .Int64Type() or .WrappingIntType() or .WrappingInt64Type() then PatternSpace.IntRange(
+                true,
+                0 - 9223372036854775807 - 1,
+                true,
+                9223372036854775807,
+            ),
             _ then PatternSpace.IntRange(false, 0, false, 0),
         };
     };
@@ -472,10 +858,20 @@ given ExhaustivenessChecker {
     /// intersection) and `5 then .., <= 4` (a hole that keeps the match
     /// non-exhaustive), and on the unbounded edges of Int.
     private patterns_cover_integer_domain(self): Bool = {
+        return self.integer_patterns_cover_domain(self.patterns);
+    };
+
+    private integer_patterns_cover_domain(
+        self,
+        patterns: List[TypedPattern],
+    ): Bool = {
         let bounds = self.integer_type_bounds();
         let mutable intervals = List[PatternSpace].new();
-        for p in self.patterns.iterator() then {
+        for p in patterns.iterator() then {
             if is_catchall(p) then {
+                return true;
+            };
+            if self.integer_pattern_is_total(p) then {
                 return true;
             };
             for span in self.pattern_int_spans(p).iterator() then {
@@ -488,6 +884,7 @@ given ExhaustivenessChecker {
         if intervals.is_empty() then {
             return false;
         };
+
         self.sort_spans(intervals);
         let mutable merged = List[PatternSpace].new();
         for interval in intervals.iterator() then {
@@ -512,6 +909,23 @@ given ExhaustivenessChecker {
             };
         };
         return false;
+    };
+
+    private integer_pattern_is_total(self, pattern: TypedPattern): Bool = {
+        return when pattern in {
+            .ComparisonPattern(.LessEqual(), value) then when self.subject_type in {
+                .UIntType() or .UInt64Type() or .WrappingUIntType()
+                or .WrappingUInt64Type() then parse_pattern_uint_literal(value) == Option[UInt].Some(
+                    UInt(18446744073709551615),
+                ),
+                _ then false,
+            },
+            .OrPattern(left, right) then self.integer_pattern_is_total(left)
+                or self.integer_pattern_is_total(right),
+            .AndPattern(left, right) then self.integer_pattern_is_total(left)
+                and self.integer_pattern_is_total(right),
+            _ then false,
+        };
     };
 
     /// Order spans the way the reference compiler sorts its intervals:
@@ -825,6 +1239,7 @@ given ExhaustivenessChecker {
         catchall_pattern_desc.push_string("");
         let mutable remaining_space = self.initial_finite_pattern_space();
         let mutable seen_patterns = Set[String].new();
+        let mutable previous_integer_patterns = List[TypedPattern].new();
 
         for pair in self.patterns.lazy().enumerate() then {
             let pattern_index = pair.first;
@@ -856,6 +1271,15 @@ given ExhaustivenessChecker {
                     catchall_index,
                 );
                 return Result[Void].Error(message);
+            };
+            if self.subject_is_integer() and self.integer_patterns_cover_domain(
+                previous_integer_patterns,
+            ) then {
+                return Result[Void].Error(
+                    "Unreachable pattern '" +
+                        pattern_description(p, self.context) +
+                        "': already covered by previous patterns",
+                );
             };
 
             when remaining_space in {
@@ -895,6 +1319,7 @@ given ExhaustivenessChecker {
                 catchall_pattern_desc.push_string(pattern_description(p, self.context));
                 continue;
             };
+            previous_integer_patterns.push(p);
 
             let pattern_trait_types = collect_trait_object_types(p, self.context);
             if not pattern_trait_types.is_empty() then {
@@ -1543,6 +1968,15 @@ given ExhaustivenessChecker {
                 if case_fields.count() != elements.count() then {
                     return false;
                 };
+                let mutable refutable_fields = 0;
+                for element in elements then {
+                    if not typed_pattern_is_irrefutable(element.pattern) then {
+                        refutable_fields += 1;
+                    };
+                };
+                if refutable_fields > 1 then {
+                    return false;
+                };
                 for pair in case_fields.lazy().zip[
                     TypedPatternElement,
                     ListIterator[TypedPatternElement],
@@ -1602,8 +2036,20 @@ given ExhaustivenessChecker {
         if covers_entire_case then {
             let _ = cases.remove(case_name);
         } else {
+            let mutable refutable_fields = 0;
+            for element in elements then {
+                if not typed_pattern_is_irrefutable(element.pattern) then {
+                    refutable_fields += 1;
+                };
+            };
+            // A product of independent field spaces can safely subtract
+            // projections that constrain ONE field. Once two fields are
+            // refutable, their correlation requires the finite witness path.
+            if refutable_fields > 1 then {
+                return space;
+            };
             let new_fields = self.subtract_pattern_fields(case_fields, elements);
-            if self.pattern_space_list_all_empty(new_fields) then {
+            if self.pattern_space_list_any_empty(new_fields) then {
                 let _ = cases.remove(case_name);
             } else {
                 cases.insert(case_name, new_fields);
@@ -1691,13 +2137,13 @@ given ExhaustivenessChecker {
         return true;
     };
 
-    private pattern_space_list_all_empty(self, spaces: List[PatternSpace]): Bool = {
+    private pattern_space_list_any_empty(self, spaces: List[PatternSpace]): Bool = {
         for space in spaces then {
-            if not self.pattern_space_is_empty(space) then {
-                return false;
+            if self.pattern_space_is_empty(space) then {
+                return true;
             };
         };
-        return true;
+        return false;
     };
 
     private pattern_space_missing_cases(self, space: PatternSpace): List[String] = {
@@ -2154,7 +2600,7 @@ public let pattern_description(pattern: TypedPattern, context: CompilerContext):
             msg.push_string(value);
             msg.to_string()
         },
-        .FloatLiteral(value) then value,
+        .FloatLiteral(value) then normalize_float_pattern_description(value),
         .StringLiteral(value, _) then {
             let mutable msg = StringBuilder.new();
             msg.push_string("\"");
@@ -2262,6 +2708,34 @@ public let pattern_description(pattern: TypedPattern, context: CompilerContext):
         },
         .RestPattern() then "...",
     };
+};
+
+/// IEEE equality merges every spelling of signed zero. Canonicalizing pattern
+/// identity makes `0.0` followed by `-0.0` (including exponent spellings) a
+/// duplicate just as the runtime comparison does.
+private let normalize_float_pattern_description(value: String): String = {
+    let cleaned = value.replace_all("_", with = "");
+    let mutable index = 0;
+    if not cleaned.is_empty() and cleaned[0] == '-' then {
+        index = 1;
+    };
+    let mutable saw_digit = false;
+    while index < cleaned.count() then {
+        let ch = cleaned[index];
+        if ch == 'e' or ch == 'E' then {
+            break;
+        };
+        if ch >= '0' and ch <= '9' then {
+            saw_digit = true;
+            if ch != '0' then {
+                return value;
+            };
+        } else if ch != '.' then {
+            return value;
+        };
+        index += 1;
+    };
+    return if saw_digit then "0.0" else value;
 };
 
 /// Why this arm is dead: the pattern it matches is already handled.

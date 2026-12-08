@@ -2463,7 +2463,9 @@ integer types (`-5` never matches an unsigned type), floats against `Float32` /
 `Rune` (or an ASCII `UInt8`). A float literal matches under IEEE equality at
 the subject's width (`1.1` against `Float32` is `Float32(1.1)`), so `NaN` matches
 no literal -- catch it with a guard such as `v where v != v` -- and `0.0` matches
-`-0.0`. A comparison bound follows the same kind rule: `> 1` is an integer
+`-0.0`. IEEE-equal zero spellings such as `0.0`, `-0.0`, and `0e10` share one
+pattern identity, so an equivalent later spelling is a duplicate pattern. A
+comparison bound follows the same kind rule: `> 1` is an integer
 bound, `> 1.0` a float one, `> 'a'` a rune one (compared by code point). A
 bound may lie outside the subject's domain (`>= -1` on `UInt8` matches
 everything).
@@ -2531,8 +2533,11 @@ Logical combinators carry rules about what a pattern may bind:
 
 - `a and b` runs both sides, so the two sides must not bind the same name -- one
   name would end up with two different values.
+- A complete pattern may bind each name only once; `Point(x, x)` is a duplicate
+  definition.
 - `a or b` matches one side or the other, so both sides must bind the same names,
-  and a name must mean the same type on both sides.
+  and a name must mean the same type and have the same `mutable` status on both
+  sides.
 - `not p` matches by the absence of a shape, so `p` must not bind anything.
 
 The two sides of an `or` may still place a name differently. Each branch reads
@@ -2875,7 +2880,9 @@ The `when` expression checks that patterns are exhaustive:
 
 - For `Bool` types, both `true` and `false` must be covered (or a wildcard used).
 - For `enum` types, all cases must be covered (or a wildcard used).
-- For `Int` / `UInt` types, comparison patterns (`> 0`, `<= 0`, etc.) can establish exhaustiveness when they fully cover the integer range. A wildcard is otherwise required.
+- Integer comparison patterns use the subject's real minimum and maximum. For
+  example, `Int32 <= 2147483647` and
+  `UInt64 <= 18446744073709551615` cover their complete domains.
 - For float and `Rune` types, literal and comparison patterns contribute no coverage -- there is no finite domain to close -- so a wildcard or variable binding is required.
 - For struct types, `StructName(_, _)`-style patterns with wildcards for every field are treated as exhaustive.
 - Duplicate patterns are rejected at compile time.

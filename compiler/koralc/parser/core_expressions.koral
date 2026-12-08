@@ -1220,22 +1220,13 @@ given Parser {
                 // Type pattern binding: `mutable name: TypeName`
                 if self.current().kind is .Colon() then {
                     self.advance();
-                    if self.current().kind is .Identifier(type_name) and self.is_upper_first(
-                        type_name,
-                    ) then {
-                        self.advance();
-                        return .Ok(
-                            PatternNode.TraitObjectTypeBinding(
-                                name,
-                                true,
-                                TypeNode.Identifier(type_name, unknown_span()),
-                                self.span_from_start(start),
-                            ),
-                        );
-                    };
-                    return .Error(
-                        self.parser_error_at_current(
-                            "Expected type identifier, got: \(token_kind_description(self.current()))",
+                    let target_type = self.parse_type() or return;
+                    return .Ok(
+                        PatternNode.TraitObjectTypeBinding(
+                            name,
+                            true,
+                            target_type,
+                            self.span_from_start(start),
                         ),
                     );
                 };
@@ -1346,22 +1337,13 @@ given Parser {
                 // Type pattern binding: `name: TypeName`
                 if self.current().kind is .Colon() then {
                     self.advance();
-                    if self.current().kind is .Identifier(type_name) and self.is_upper_first(
-                        type_name,
-                    ) then {
-                        self.advance();
-                        return .Ok(
-                            PatternNode.TraitObjectTypeBinding(
-                                name,
-                                false,
-                                TypeNode.Identifier(type_name, unknown_span()),
-                                self.span_from_start(start),
-                            ),
-                        );
-                    };
-                    return .Error(
-                        self.parser_error_at_current(
-                            "Expected type identifier, got: \(token_kind_description(self.current()))",
+                    let target_type = self.parse_type() or return;
+                    return .Ok(
+                        PatternNode.TraitObjectTypeBinding(
+                            name,
+                            false,
+                            target_type,
+                            self.span_from_start(start),
                         ),
                     );
                 };
@@ -1402,7 +1384,18 @@ given Parser {
                                         break;
                                     };
                                 } else {
-                                    break;
+                                    when self.current().kind in {
+                                        .RParen() then {
+                                            break;
+                                        },
+                                        _ then {
+                                            return .Error(
+                                                self.parser_error(
+                                                    "Expected ',' or ')' in struct pattern argument list",
+                                                ),
+                                            );
+                                        },
+                                    };
                                 };
                             };
                             when self.current().kind in {
@@ -1475,7 +1468,18 @@ given Parser {
                                 break;
                             };
                         } else {
-                            break;
+                            when self.current().kind in {
+                                .RParen() then {
+                                    break;
+                                },
+                                _ then {
+                                    return .Error(
+                                        self.parser_error(
+                                            "Expected ',' or ')' in enum case pattern argument list",
+                                        ),
+                                    );
+                                },
+                            };
                         };
                     };
                     when self.current().kind in {
@@ -1511,6 +1515,12 @@ given Parser {
                     elements.push(elem);
                     if self.current().kind is .Comma() then {
                         self.advance();
+                    } else if self.current().kind is not .RBracket() then {
+                        return .Error(
+                            self.parser_error(
+                                "Expected ',' or ']' in list pattern",
+                            ),
+                        );
                     };
                 };
                 self.advance();

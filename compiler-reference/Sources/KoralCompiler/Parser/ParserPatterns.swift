@@ -271,12 +271,7 @@ extension Parser {
       // Type pattern binding: `name: TypeName`
       if currentToken === .colon {
         try match(.colon)
-        guard case .identifier(let typeName) = currentToken, isValidTypeName(typeName) else {
-          throw ParserError.expectedTypeIdentifier(span: currentSpan, got: currentToken.description)
-        }
-        let typeNameSpan = currentSpan
-        try match(.identifier(typeName))
-        let targetNode = TypeNode.identifier(typeName, span: typeNameSpan)
+        let targetNode = try parseType()
         let span = SourceSpan(start: startSpan.start, end: currentSpan.end)
         return .traitObjectTypeBinding(name: name, mutable: false, targetType: targetNode, span: span)
       }
@@ -287,7 +282,14 @@ extension Parser {
         try match(.leftParen)
         while currentToken !== .rightParen {
           args.append(try parsePatternArgument())
-          if currentToken === .comma { try match(.comma) }
+          if currentToken === .comma {
+            try match(.comma)
+          } else if currentToken !== .rightParen {
+            throw ParserError.rejectedConstruct(
+              span: currentSpan,
+              message: "Expected ',' or ')' in struct pattern argument list"
+            )
+          }
         }
         try match(.rightParen)
         try checkRestSlots(args.map { $0.pattern }, restMustStandAlone: true)
@@ -296,7 +298,16 @@ extension Parser {
 
       // Bare type name pattern (no binding): e.g., `err is ProbeIoError`
       if isValidTypeName(name) {
-        let targetNode = TypeNode.identifier(name, span: startSpan)
+        let targetNode: TypeNode
+        if currentToken === .leftBracket {
+          targetNode = .generic(
+            base: name,
+            args: try parseTypeListInBrackets(),
+            span: SourceSpan(start: startSpan.start, end: currentSpan.end)
+          )
+        } else {
+          targetNode = .identifier(name, span: startSpan)
+        }
         let span = SourceSpan(start: startSpan.start, end: currentSpan.end)
         return .traitObjectTypeBinding(name: "_", mutable: false, targetType: targetNode, span: span)
       }
@@ -335,12 +346,7 @@ extension Parser {
       // (`guide/grammar.bnf` <trait-object-type-binding-pattern>.)
       if currentToken === .colon {
         try match(.colon)
-        guard case .identifier(let typeName) = currentToken, isValidTypeName(typeName) else {
-          throw ParserError.expectedTypeIdentifier(span: currentSpan, got: currentToken.description)
-        }
-        let typeNameSpan = currentSpan
-        try match(.identifier(typeName))
-        let targetNode = TypeNode.identifier(typeName, span: typeNameSpan)
+        let targetNode = try parseType()
         let span = SourceSpan(start: startSpan.start, end: currentSpan.end)
         return .traitObjectTypeBinding(name: name, mutable: true, targetType: targetNode, span: span)
       }
@@ -362,7 +368,14 @@ extension Parser {
       try match(.leftParen)
       while currentToken !== .rightParen {
         args.append(try parsePatternArgument())
-        if currentToken === .comma { try match(.comma) }
+        if currentToken === .comma {
+          try match(.comma)
+        } else if currentToken !== .rightParen {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "Expected ',' or ')' in enum case pattern argument list"
+          )
+        }
       }
       try match(.rightParen)
       try checkRestSlots(args.map { $0.pattern }, restMustStandAlone: true)
@@ -375,7 +388,14 @@ extension Parser {
       var elements: [PatternNode] = []
       while currentToken !== .rightBracket {
         elements.append(try parsePatternSlot())
-        if currentToken === .comma { try match(.comma) }
+        if currentToken === .comma {
+          try match(.comma)
+        } else if currentToken !== .rightBracket {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "Expected ',' or ']' in list pattern"
+          )
+        }
       }
       try match(.rightBracket)
       try checkRestSlots(elements, restMustStandAlone: false)

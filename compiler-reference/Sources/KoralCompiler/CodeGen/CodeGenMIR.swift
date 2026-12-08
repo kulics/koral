@@ -869,7 +869,7 @@ final class MIRFunctionCodeEmitter {
         if let defaultBlock {
           codeGen.appendToBuffer("default: goto \(label(for: defaultBlock));\n")
         } else {
-          codeGen.appendToBuffer("default: __builtin_unreachable();\n")
+          codeGen.appendToBuffer("default: __builtin_trap();\n")
         }
       }
       codeGen.addIndent()
@@ -878,7 +878,7 @@ final class MIRFunctionCodeEmitter {
       emitReturn(operand, preserving: preservedLocal)
     case .unreachable:
       codeGen.addIndent()
-      codeGen.appendToBuffer("__builtin_unreachable();\n")
+      codeGen.appendToBuffer("__builtin_trap();\n")
     }
   }
 
