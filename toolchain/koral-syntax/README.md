@@ -62,6 +62,8 @@ verbatim, so a toolchain error and a compiler error say the same thing:
 | body-less pointer-carrying `foreign` var unmarked | `Foreign variable '<name>' must be marked 'unsafe': its type carries a raw pointer or C function pointer.` |
 | `#let` with a non-literal initializer | `#let initializer must be a single closed literal` |
 | compound foreign static initializer | `foreign variable initializer must be a constant literal (C static initializers are constant expressions)` |
+| explicit equality pattern with a non-literal | `Expected literal or #let name in equality pattern` |
+| relation pattern with an unsupported operand | `Expected integer, float, rune literal, or #let name in comparison pattern` |
 
 That last one is a *layer* rule, not a token rule: `and then` / `or else` / `or return`
 are one layer and `and` / `or` another, and an expression is a chain in one layer or

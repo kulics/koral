@@ -35,6 +35,7 @@ extension TypeChecker {
           break
         }
       }
+
       return .integerLiteral(value: value)
     case .float(let value, _):
       if !isFloatType(subjectType) {
@@ -83,6 +84,51 @@ extension TypeChecker {
           .typeMismatch(expected: subjectType.description, got: "null"),
           span: span)
       }
+    }
+  }
+
+  private func typedComparisonPattern(
+    for literal: CompileTimeLiteral,
+    named name: String,
+    operator patternOperator: ComparisonPatternOperator,
+    subjectType: Type,
+    span: SourceSpan
+  ) throws -> TypedPattern {
+    switch literal {
+    case .integer(let value, _):
+      if !subjectType.isIntegerType {
+        throw SemanticError(.typeMismatch(
+          expected: "integer type", got: subjectType.description), span: span)
+      }
+      return .comparisonPattern(operator: patternOperator, value: value)
+    case .float(let value, _):
+      if !isFloatType(subjectType) {
+        throw SemanticError(.typeMismatch(
+          expected: "Float32 or Float64", got: subjectType.description),
+          span: span)
+      }
+      return .comparisonPattern(operator: patternOperator, value: value)
+    case .rune(let scalar, _):
+      if isRuneType(subjectType) {
+        return .comparisonPattern(operator: patternOperator, value: scalar)
+      }
+      if subjectType == .uint8,
+         let codePoint = UInt32(scalar),
+         codePoint <= 127 {
+        return .comparisonPattern(operator: patternOperator, value: scalar)
+      }
+      if subjectType == .uint8 {
+        throw SemanticError(
+          .generic("Rune literal pattern must be a single ASCII character when matching UInt8"),
+          span: span)
+      }
+      throw SemanticError(.typeMismatch(
+        expected: "Rune or UInt8", got: subjectType.description), span: span)
+    case .boolean, .string, .nullPointer:
+      throw SemanticError(
+        .generic(
+          "Comparison pattern target '\(name)' must be an integer, float, or rune #let literal"),
+        span: span)
     }
   }
 
@@ -560,6 +606,18 @@ extension TypeChecker {
           return (.comparisonPattern(operator: op, value: String(cp)), [])
         }
         throw SemanticError(.typeMismatch(expected: "Rune or UInt8", got: subjectType.description), span: span)
+      case .compileTimeLiteral:
+        guard let literal = compileTimeLiteralReference(named: value) else {
+          throw SemanticError(
+            .generic("Comparison pattern target '\(value)' is not a #let literal"),
+            span: span)
+        }
+        return (
+          try typedComparisonPattern(
+            for: literal, named: value, operator: op,
+            subjectType: subjectType, span: span),
+          []
+        )
       }
       
     case .andPattern(let left, let right, let span):

@@ -1150,10 +1150,34 @@ given Parser {
                     ),
                 );
             },
+            .Identifier(name) then {
+                if is_negative then {
+                    return .Error(
+                        self.parser_error("Expected integer or float literal after '-'"),
+                    );
+                };
+                if not self.is_valid_value_name(name) then {
+                    return .Error(
+                        self.parser_error_at(
+                            self.invalid_variable_name_error(name),
+                            self.current(),
+                        ),
+                    );
+                };
+                self.advance();
+                return .Ok(
+                    PatternNode.ComparisonPattern(
+                        op,
+                        name,
+                        ComparisonPatternValueKind.CompileTimeLiteral(),
+                        self.span_from_start(start),
+                    ),
+                );
+            },
             _ then {
                 return .Error(
                     self.parser_error(
-                        "Expected integer, float, or rune literal in comparison pattern",
+                        "Expected integer, float, rune literal, or #let name in comparison pattern",
                     ),
                 );
             },
@@ -1166,23 +1190,159 @@ given Parser {
         if self.current().kind is .EqualEqual() or is .NotEqual() then {
             let is_negated = self.current().kind is .NotEqual();
             self.advance();
-            let name_token = self.current();
-            let name = self.expect_identifier("#let pattern") or return;
-            if not self.is_valid_value_name(name) then {
-                return .Error(
-                    self.parser_error_at(
-                        self.invalid_variable_name_error(name),
-                        name_token,
-                    ),
-                );
+            let mutable is_negative = false;
+            if self.current().kind is .Minus() then {
+                self.advance();
+                is_negative = true;
             };
-            return .Ok(
-                PatternNode.CompileTimeLiteral(
-                    name,
-                    is_negated,
-                    self.span_from_start(start),
-                ),
-            );
+            when self.current().kind in {
+                .Identifier(name) then {
+                    if is_negative then {
+                        return .Error(
+                            self.parser_error("Expected integer or float literal after '-'"),
+                        );
+                    };
+                    if not self.is_valid_value_name(name) then {
+                        return .Error(
+                            self.parser_error_at(
+                                self.invalid_variable_name_error(name),
+                                self.current(),
+                            ),
+                        );
+                    };
+                    self.advance();
+                    return .Ok(
+                        PatternNode.CompileTimeLiteral(
+                            name,
+                            is_negated,
+                            self.span_from_start(start),
+                        ),
+                    );
+                },
+                .IntegerLiteral(value) then {
+                    self.advance();
+                    let literal = if is_negative then PatternNode.NegativeIntegerLiteral(
+                        value,
+                        self.span_from_start(start),
+                    ) else PatternNode.IntegerLiteral(
+                        value,
+                        self.span_from_start(start),
+                    );
+                    return .Ok(
+                        if is_negated then PatternNode.NotPattern(
+                            literal,
+                            self.span_from_start(start),
+                        ) else literal,
+                    );
+                },
+                .FloatLiteral(value) then {
+                    self.advance();
+                    let literal = PatternNode.FloatLiteral(
+                        if is_negative then "-\(value)" else value,
+                        self.span_from_start(start),
+                    );
+                    return .Ok(
+                        if is_negated then PatternNode.NotPattern(
+                            literal,
+                            self.span_from_start(start),
+                        ) else literal,
+                    );
+                },
+                .KwTrue() then {
+                    if is_negative then {
+                        return .Error(
+                            self.parser_error("Expected integer or float literal after '-'"),
+                        );
+                    };
+                    self.advance();
+                    let literal = PatternNode.BoolLiteral(
+                        true,
+                        self.span_from_start(start),
+                    );
+                    return .Ok(
+                        if is_negated then PatternNode.NotPattern(
+                            literal,
+                            self.span_from_start(start),
+                        ) else literal,
+                    );
+                },
+                .KwFalse() then {
+                    if is_negative then {
+                        return .Error(
+                            self.parser_error("Expected integer or float literal after '-'"),
+                        );
+                    };
+                    self.advance();
+                    let literal = PatternNode.BoolLiteral(
+                        false,
+                        self.span_from_start(start),
+                    );
+                    return .Ok(
+                        if is_negated then PatternNode.NotPattern(
+                            literal,
+                            self.span_from_start(start),
+                        ) else literal,
+                    );
+                },
+                .StringLiteral(value) then {
+                    if is_negative then {
+                        return .Error(
+                            self.parser_error("Expected integer or float literal after '-'"),
+                        );
+                    };
+                    self.advance();
+                    let literal = PatternNode.StringLiteral(
+                        value,
+                        self.span_from_start(start),
+                    );
+                    return .Ok(
+                        if is_negated then PatternNode.NotPattern(
+                            literal,
+                            self.span_from_start(start),
+                        ) else literal,
+                    );
+                },
+                .RuneLiteral(value) then {
+                    if is_negative then {
+                        return .Error(
+                            self.parser_error("Expected integer or float literal after '-'"),
+                        );
+                    };
+                    self.advance();
+                    let literal = PatternNode.RuneLiteral(
+                        value,
+                        self.span_from_start(start),
+                    );
+                    return .Ok(
+                        if is_negated then PatternNode.NotPattern(
+                            literal,
+                            self.span_from_start(start),
+                        ) else literal,
+                    );
+                },
+                .KwNull() then {
+                    if is_negative then {
+                        return .Error(
+                            self.parser_error("Expected integer or float literal after '-'"),
+                        );
+                    };
+                    self.advance();
+                    let literal = PatternNode.NullLiteral(self.span_from_start(start));
+                    return .Ok(
+                        if is_negated then PatternNode.NotPattern(
+                            literal,
+                            self.span_from_start(start),
+                        ) else literal,
+                    );
+                },
+                _ then {
+                    return .Error(
+                        self.parser_error(
+                            "Expected literal or #let name in equality pattern",
+                        ),
+                    );
+                },
+            };
         };
 
         when self.current().kind in {

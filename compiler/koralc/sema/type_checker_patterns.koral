@@ -537,6 +537,7 @@ given TypeChecker {
         value: String,
         value_kind: ComparisonPatternValueKind,
         subject_type: Type,
+        scope: Scope,
         span: SourceSpan,
     ): TypedPattern = {
         let matched_type = self.pattern_match_subject_type(subject_type);
@@ -566,6 +567,92 @@ given TypeChecker {
                     return TypedPattern.ComparisonPattern(op, "0");
                 };
                 TypedPattern.ComparisonPattern(op, scalar)
+            },
+            .CompileTimeLiteral() then {
+                self.lower_compile_time_comparison_pattern(
+                    op,
+                    value,
+                    subject_type,
+                    scope,
+                    span,
+                )
+            },
+        };
+    };
+
+    lower_compile_time_comparison_pattern(
+        self,
+        op: ComparisonPatternOperator,
+        name: String,
+        subject_type: Type,
+        scope: Scope,
+        span: SourceSpan,
+    ): TypedPattern = {
+        let symbol = self.resolve_pattern_value_symbol(name, scope) or else {
+            self.push_diagnostic_at_span(
+                "Comparison pattern target '\(name)' is not a #let literal",
+                span,
+            );
+            return TypedPattern.ComparisonPattern(op, "0");
+        };
+        if self.pattern_value_symbol_needs_visibility_check(name, scope) then {
+            self.check_symbol_visibility(symbol, span);
+        };
+        let literal = self.context().compile_time_literal(symbol.def_id) or else {
+            self.push_diagnostic_at_span(
+                "Comparison pattern target '\(name)' is not a #let literal",
+                span,
+            );
+            return TypedPattern.ComparisonPattern(op, "0");
+        };
+        return when literal in {
+            .Integer(value, _) then self.lower_comparison_pattern(
+                op,
+                value,
+                ComparisonPatternValueKind.Integer(),
+                subject_type,
+                scope,
+                span,
+            ),
+            .Float(value, _) then self.lower_comparison_pattern(
+                op,
+                value,
+                ComparisonPatternValueKind.Float(),
+                subject_type,
+                scope,
+                span,
+            ),
+            .Rune(value, _) then {
+                let matched_type = self.pattern_match_subject_type(subject_type);
+                if self.is_rune_type(matched_type) then {
+                    return TypedPattern.ComparisonPattern(op, value);
+                };
+                if matched_type is .UInt8Type() then {
+                    when parse_int_str(value) in {
+                        .Some(code_point) where code_point >= 0 and code_point <= 127 then {
+                            return TypedPattern.ComparisonPattern(op, value);
+                        },
+                        _ then {
+                            self.push_diagnostic_at_span(
+                                "Rune literal pattern must be a single ASCII character when matching UInt8",
+                                span,
+                            );
+                            return TypedPattern.ComparisonPattern(op, "0");
+                        },
+                    };
+                };
+                self.push_diagnostic_at_span(
+                    "Type mismatch: expected Rune or UInt8, got \(type_to_string(matched_type))",
+                    span,
+                );
+                TypedPattern.ComparisonPattern(op, "0")
+            },
+            .Boolean(_) or .StringLiteral(_, _) or .NullPointer(_) then {
+                self.push_diagnostic_at_span(
+                    "Comparison pattern target '\(name)' must be an integer, float, or rune #let literal",
+                    span,
+                );
+                TypedPattern.ComparisonPattern(op, "0")
             },
         };
     };
@@ -816,7 +903,14 @@ given TypeChecker {
                 span,
             ),
             .ComparisonPattern(op, value, value_kind, span) then {
-                self.lower_comparison_pattern(op, value, value_kind, subject_type, span)
+                self.lower_comparison_pattern(
+                    op,
+                    value,
+                    value_kind,
+                    subject_type,
+                    scope,
+                    span,
+                )
             },
             .CompileTimeLiteral(name, is_negated, span) then {
                 self.lower_compile_time_literal_pattern(

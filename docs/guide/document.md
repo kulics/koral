@@ -238,6 +238,10 @@ runtime global storage, so it cannot be assigned, mutated, or addressed.
 through `using` exactly like another public value. It can be declared inside a
 `#if` branch as one of the selected global declarations.
 
+Direct literal and `#let` operands are interchangeable in patterns. `== 7`
+means the same literal pattern as bare `7`; `> limit` resolves a `#let limit`
+to the same integer, float, or rune bound as `> 5`.
+
 Use `#let` when “this public value is a closed literal” is part of the intended
 contract — in particular when code should pin it in a pattern, print it in an
 API signature, or reuse it in a C static initializer. Use ordinary `let` when
@@ -2485,7 +2489,9 @@ Supported patterns include:
 
 - Wildcard pattern: `_` (matches any value)
 - Literal patterns: `1`, `-5`, `1.5`, `-2.25`, `"abc"`, `'a'`, `true` (negative numeric literals such as `-5` are supported)
-- Compile-time literal patterns: `== name`, `!= name`, where `name` resolves to a `#let`; `!=` is the negated form
+- Explicit equality patterns: `== 7`, `!= -2`, `== "ok"`, `== null`, and the
+  corresponding `== name` / `!= name` forms where `name` resolves to a `#let`;
+  `!=` is the negated form
 - Variable binding patterns: `x` (matches any value and binds to x), `mutable x` (mutable binding)
 - Comparison patterns: `> 5`, `< 0`, `>= 10`, `<= -1`, `> 1.5`, `>= 'a'`
 - Struct destructuring patterns: `Point(x, y)`, `Rect(Point(a, b), w, h)`
@@ -2515,6 +2521,22 @@ The pin spelling disambiguates a `#let` from an ordinary binding: in
 `when value in { == x then … }`. Referencing an ordinary `let`, foreign
 variable, local, or missing name with `==` / `!=` is an error. The pinned value
 must obey the same literal kind rules as the direct literal it expands to.
+Equality operators may also carry the literal itself: `== 1` is the same typed
+pattern as `1`, and `!= 1` is the corresponding `not` pattern.
+
+The relation operators accept the same interchange:
+
+```koral
+#let minimum: Int = 5;
+
+let in_range(value: Int): Bool =
+    value is >= minimum and value is <= 10;
+```
+
+`>= minimum` and `>= 5` lower identically. A relation operand must be an
+integer, float, or rune literal, or a name resolving to a `#let` carrying one
+of those literal kinds. Bool, string, null, and ordinary runtime bindings are
+not relation bounds.
 
 Destructuring follows exactly the call rules: a field declared named must be
 matched by label, and a field declared positional must not be.

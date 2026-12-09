@@ -3480,14 +3480,23 @@ given CstParser {
         return .Ok({});
     };
 
-    /// A comparison-pattern bound: an integer, float, or rune literal. Rune
-    /// literals scan as `IntLit` tokens carrying their quoted spelling, so the
-    /// integer case already covers them.
+    /// A comparison-pattern bound: an integer, float, rune literal, or #let
+    /// name. Rune literals scan as `IntLit` tokens carrying quoted spelling,
+    /// so the integer case already covers them.
     private expect_pattern_value_cmp(self): Result[Token] = {
         return when self.peek() in {
             .IntLit(_) or .FloatLit(_) then .Ok(self.eat()),
+            .Ident(text) then {
+                if CstParser.is_valid_value_name(text) then {
+                    .Ok(self.eat())
+                } else {
+                    .Error(
+                        "Parse error: Expected integer, float, rune literal, or #let name in comparison pattern",
+                    )
+                }
+            },
             _ then .Error(
-                "Parse error: Expected integer, float, or rune literal in comparison pattern",
+                "Parse error: Expected integer, float, rune literal, or #let name in comparison pattern",
             ),
         };
     };
@@ -3551,13 +3560,43 @@ given CstParser {
     private parse_primary_pattern(self, allow_rest: Bool): Result[CstPattern] = {
         if self.check(.EqEq()) or self.check(.NotEq()) then {
             let op = self.eat();
-            let name = self.expect_ident("#let pattern name") or return;
-            if not CstParser.is_valid_value_name(name.to_string()) then {
-                return .Error(
-                    "Parse error: Variable name '\(name.to_string())' must start with a lowercase letter",
-                );
+            let mutable minus = Option[Token].None();
+            if self.check(.Minus()) then {
+                minus = .Some(self.eat());
+                when self.peek() in {
+                    .IntLit(text) then {
+                        if CstParser.text_starts_with_quote(text) then {
+                            return .Error(
+                                "Parse error: Expected integer or float literal after '-'",
+                            );
+                        };
+                    },
+                    .FloatLit(_) then {},
+                    _ then {
+                        return .Error(
+                            "Parse error: Expected integer or float literal after '-'",
+                        );
+                    },
+                };
             };
-            return .Ok(.CompileTimeLiteral(op, name));
+            let value = when self.peek() in {
+                .IntLit(_) or .FloatLit(_) or .StrLit(_) or .BoolTrue()
+                or .BoolFalse() or .NullLit() then self.eat(),
+                .Ident(text) then {
+                    if minus is .Some(_) or not CstParser.is_valid_value_name(text) then {
+                        return .Error(
+                            "Parse error: Expected literal or #let name in equality pattern",
+                        );
+                    };
+                    self.eat()
+                },
+                _ then {
+                    return .Error(
+                        "Parse error: Expected literal or #let name in equality pattern",
+                    );
+                },
+            };
+            return .Ok(.Equality(op, minus, value));
         };
 
         // A pattern that STARTS with a retired range operator: the compilers

@@ -11286,6 +11286,9 @@ extension TypeChecker {
       case .rune:
         let cp = singleRuneCodePoint(from: value).map { String($0) } ?? value
         return .comparisonPattern(operator: op, value: cp)
+      case .compileTimeLiteral:
+        let (typedPattern, _) = try checkPattern(pattern, subjectType: expectedType)
+        return typedPattern
       }
     case .traitObjectType, .traitObjectTypeBinding, .compileTimeLiteralPattern:
       let (typedPattern, _) = try checkPattern(pattern, subjectType: expectedType)

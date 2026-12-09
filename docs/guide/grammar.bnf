@@ -1011,14 +1011,20 @@
                     | <tuple-pattern>                         // positional destructuring pattern
                     | <list-pattern>                          // list destructuring pattern
                     | <comparison-pattern>                    // comparison pattern
-                    | <compile-time-pattern>                 // pin a #let literal
+                    | <equality-pattern>                      // explicit == / != literal or #let
                     | <enum-case-pattern>                    // enum case pattern
 
-<compile-time-pattern> ::= "==" <identifier>
-                        | "!=" <identifier>
-// The identifier must resolve to a #let literal. `== name` matches that value;
-// `!= name` is the existing `not` pattern over the same value. A bare lowercase
-// identifier remains a variable binding, never an implicit pin.
+<equality-pattern> ::= ("==" | "!=") <equality-pattern-value>
+<equality-pattern-value> ::= "-"? <integer-literal>
+                           | "-"? <float-literal>
+                           | <bool-literal>
+                           | <string-literal>
+                           | <rune-literal>
+                           | <null-literal>
+                           | <identifier>               // must resolve to #let
+// `==` lowers exactly like the bare literal / pinned #let value; `!=` is the
+// existing `not` pattern over that same operand. A bare lowercase identifier
+// remains a variable binding, never an implicit pin.
 
 <trait-object-type-binding-pattern> ::= "mutable"? <identifier> ":" <concrete-type-pattern>
 // Binding exact trait-object implementation type pattern.
@@ -1068,8 +1074,10 @@
 <comparison-pattern-value> ::= "-"? <integer-literal>
                              | "-"? <float-literal>
                              | <rune-literal>
+                             | <identifier>             // must resolve to a numeric/rune #let
 // 比较模式：> n、< n、>= n、<= n。值是字面量，且种类必须与主体的种类一致——
-// 与常量模式同一条规则：能匹配什么，等于该字面量与该类型做 `==` 能否通过
+// 这个值可以直接写，也可以由 #let 取值；二者归一化为同一个 typed pattern。
+// 与等值模式同一条规则：能匹配什么，等于该字面量与该类型做 `==` 能否通过
 // 类型检查。因此 `> 1` 不作用于浮点主体（写 `> 1.0`），`> 'a'` 不作用于整数
 // 主体。具体对应：
 //   整数主体   <- "-"? <integer-literal>

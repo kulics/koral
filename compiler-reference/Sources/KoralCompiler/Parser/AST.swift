@@ -620,13 +620,14 @@ public enum ComparisonPatternOperator {
   case lessEqual     // <=
 }
 
-/// Which literal kind a comparison pattern wrote (`> 5`, `> 1.5`, `> 'a'`).
-/// The value's kind must match the subject's; the type checker desugars a
-/// rune value to its code point, so the typed pattern stores only a spelling.
+/// Which operand kind a comparison pattern wrote (`> 5`, `> 1.5`, `> 'a'`,
+/// `> limit`). `compileTimeLiteral` stores the #let name in the pattern's
+/// `value` slot. Literal and #let operands lower to the same typed pattern.
 public enum ComparisonPatternValueKind {
   case integer
   case float
   case rune
+  case compileTimeLiteral
 }
 
 /// Interpolated string parts
@@ -942,6 +943,7 @@ public indirect enum PatternNode: CustomStringConvertible {
       switch valueKind {
       case .integer, .float: rendered = value
       case .rune: rendered = "'\(value)'"
+      case .compileTimeLiteral: rendered = value
       }
       return "\(opStr) \(rendered)"
     case .compileTimeLiteralPattern(let name, let negated, _):

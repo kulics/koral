@@ -322,6 +322,9 @@ P1 原记录保留当时的实现史；其中“有值 + 非 mutable = C 宏常�
   符号身份；pattern 与默认参数无需扫描初始化器或重新解析用户表达式。
 - pattern 新增 `== name` / `!= name`：前者钉住 `#let`，后者降到现有 `not`
   pattern；裸小写标识符仍是绑定。普通运行期 let、foreign 变量与局部量不是 pin。
+- 显式等值模式补齐直接字面量操作数：`== 7` / `!= "x"` 直接归到既有 literal /
+  not pattern；关系模式的 `> limit` 等操作数可解析为 `#let` 并与 `> 5` 共用同一
+  typed comparison pattern，重复模式与穷尽性计算也因此按值身份合并。
 - foreign 变量静态初值白名单增加“单个 `#let` 名”：sema 先将它内联为类型化字面量，
   codegen 仍只看到既有 literal 形态。普通全局变量在同槽位报错。
 - `std/net/ffi.koral` 的三平台 socket numeric table 改用 `#if` 内 `#let`，作为

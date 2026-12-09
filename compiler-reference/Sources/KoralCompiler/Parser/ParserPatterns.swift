@@ -130,18 +130,75 @@ extension Parser {
     if currentToken === .equalEqual || currentToken === .notEqual {
       let negated = currentToken === .notEqual
       try match(currentToken)
-      guard case .identifier(let name) = currentToken else {
-        throw ParserError.expectedIdentifier(
-          span: currentSpan, got: currentToken.description,
-          context: "#let pattern")
+      var isNegative = false
+      if currentToken === .minus {
+        try match(.minus)
+        isNegative = true
       }
-      if !isValidVariableName(name) {
-        throw ParserError.invalidVariableName(span: currentSpan, name: name)
+
+      let operand: PatternNode
+      switch currentToken {
+      case .identifier(let name):
+        if isNegative {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "Expected integer or float literal after '-'")
+        }
+        if !isValidVariableName(name) {
+          throw ParserError.invalidVariableName(span: currentSpan, name: name)
+        }
+        try match(.identifier(name))
+        return .compileTimeLiteralPattern(
+          name: name, negated: negated, span: startSpan)
+      case .integer(let value):
+        try match(.integer(value))
+        operand = isNegative
+          ? .negativeIntegerLiteral(value: value, span: startSpan)
+          : .integerLiteral(value: value, span: startSpan)
+      case .float(let value):
+        try match(.float(value))
+        operand = .floatLiteral(
+          value: isNegative ? "-\(value)" : value, span: startSpan)
+      case .bool(let value):
+        if isNegative {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "Expected integer or float literal after '-'")
+        }
+        try match(.bool(value))
+        operand = .booleanLiteral(value: value, span: startSpan)
+      case .string(let value):
+        if isNegative {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "Expected integer or float literal after '-'")
+        }
+        try match(.string(value))
+        operand = .stringLiteral(value: value, span: startSpan)
+      case .rune(let value):
+        if isNegative {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "Expected integer or float literal after '-'")
+        }
+        try match(.rune(value))
+        operand = .runeLiteral(value: value, span: startSpan)
+      case .nullLiteral:
+        if isNegative {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "Expected integer or float literal after '-'")
+        }
+        try match(.nullLiteral)
+        operand = .nullLiteral(span: startSpan)
+      default:
+        throw ParserError.rejectedConstruct(
+          span: currentSpan,
+          message: "Expected literal or #let name in equality pattern")
       }
-      try match(.identifier(name))
-      return .compileTimeLiteralPattern(
-        name: name, negated: negated,
-        span: SourceSpan(start: startSpan.start, end: currentSpan.end))
+      return negated
+        ? .notPattern(pattern: operand, span: startSpan)
+        : operand
     }
 
     // The rest marker is only ever a slot of a list / enum-case / struct /
@@ -210,10 +267,23 @@ extension Parser {
         }
         try match(.rune(v))
         return .comparisonPattern(operator: op, value: v, valueKind: .rune, span: startSpan)
+      case .identifier(let name):
+        if isNegative {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "Expected integer or float literal after '-'")
+        }
+        if !isValidVariableName(name) {
+          throw ParserError.invalidVariableName(span: currentSpan, name: name)
+        }
+        try match(.identifier(name))
+        return .comparisonPattern(
+          operator: op, value: name, valueKind: .compileTimeLiteral,
+          span: startSpan)
       default:
         throw ParserError.rejectedConstruct(
           span: currentSpan,
-          message: "Expected integer, float, or rune literal in comparison pattern"
+          message: "Expected integer, float, rune literal, or #let name in comparison pattern"
         )
       }
     }
