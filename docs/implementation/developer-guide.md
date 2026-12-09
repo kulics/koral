@@ -386,6 +386,10 @@ When checking for drift, what most often goes wrong:
 - String literals use double quotes (`"..."`); rune literals use single quotes (`'x'`).
 - Type aliases must start with an uppercase letter.
 - `[]` is builtin syntax only for `String`, `List`, `Deque`, `Dict`, `*`, and `*mutable`; custom traits do not define subscript behavior.
+- `#let` is a module-level closed literal, not a compile-time expression system.
+  `== literal` / `!= literal` lower exactly like the corresponding literal
+  pattern, and relational bounds may interchange direct integer/float/rune
+  literals with #let names.
 - `docs/guide/grammar_preview.koral` is illustrative only and may lead the parser. For grammar-sensitive work, treat `docs/guide/grammar.bnf`, parser code, and tests as authoritative.
 
 The trait / trait-object / weak rules that used to live here are design rulings; their canonical text

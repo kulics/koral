@@ -32,14 +32,24 @@ using "std/io" { Reader as PreviewReader };
 // 未选中分支仍须解析，但不做名字/类型检查；整条声明以 ; 结束。
 // 分支内可以放 using，此时整条 #if 仍属于文件顶部的 using 区。
 #if os("windows") then {
-    let preview_platform: String = "windows";
+    #let preview_platform: String = "windows";
+    #let preview_af_inet6: Int32 = 23;
 } else {
-    let preview_platform: String = "unix";
+    #let preview_platform: String = "unix";
+    #let preview_af_inet6: Int32 = 10;
 };
 
-// 全局变量必须显式类型；初始化按声明顺序进行。
+// #let 是模块级闭合字面量：显式类型、没有运行时存储，普通值位置会内联。
+// 全局 let 仍须显式类型；初始化按声明顺序进行。
+#let preview_offset: Int = 2;
+#let preview_limit: Int = 10;
+#let preview_two_digit_limit: Int = 100;
+#let preview_text: String = "ok";
+#let preview_rune_floor: Rune = 'b';
+#let preview_null_int: *Int = null;
+
 let preview_base: Int = 40;
-let preview_answer: Int = preview_base + 2;
+let preview_answer: Int = preview_base + preview_offset;
 let mutable preview_runs: Int = 0;
 
 let add(left: Int, right: Int): Int = left + right;
@@ -625,10 +635,10 @@ let alias_preview(value: PreviewInt): PreviewList[Int] = {
 
 // 字面量、绑定、比较与逻辑组合
 let classify_number(value: Int): String = when value in {
-    0 then "zero",
-    1 or 2 then "small",
-    number and > 2 and < 10 then "single digit",
-    number and >= 10 and < 100 then "\(number) has two digits",
+    == 0 then "zero",
+    == 1 or == 2 then "small",
+    number and > 2 and < preview_limit then "single digit",
+    number and >= preview_limit and < preview_two_digit_limit then "\(number) has two digits",
     _ then "large or negative",
 };
 
@@ -641,8 +651,9 @@ let literal_pattern_preview(): Void = {
     let pointer: *Int = null;
 
     when integer in {
-        -5 then println("negative integer"),
-        > 10 then println("large"),
+        == -5 then println("negative integer"),
+        != 0 then println("nonzero integer"),
+        > preview_limit then println("large"),
         _ then println("other integer"),
     };
     when floating in {
@@ -652,19 +663,19 @@ let literal_pattern_preview(): Void = {
     };
     when rune in {
         'a' then println("a"),
-        >= 'b' then println("later rune"),
+        >= preview_rune_floor then println("later rune"),
         _ then println("other rune"),
     };
     when text in {
-        "ok" then println("matched text"),
+        == preview_text then println("matched text"),
         _ then println("other text"),
     };
     when flag in {
-        true then println("true"),
+        == true then println("true"),
         false then println("false"),
     };
     when pointer in {
-        null then println("null pointer"),
+        == preview_null_int then println("null pointer"),
         _ then println("live pointer"),
     };
 };
@@ -1060,7 +1071,8 @@ let unsafe foreign "preview_external_length" preview_external_length(
 type foreign NativeStatus(code: Int32);
 type foreign OpaqueHandle {};
 
-let foreign "koral_preview_feature_level" preview_feature_level: Int32 = 10;
+#let preview_feature_level_value: Int32 = 10;
+let foreign "koral_preview_feature_level" preview_feature_level: Int32 = preview_feature_level_value;
 let foreign mutable preview_counter: Int32 = 0;
 // let foreign mutable errno: Int32;       // extern 可变 C 变量
 // let unsafe foreign stdin: *UInt8;      // extern 指针必须标 unsafe

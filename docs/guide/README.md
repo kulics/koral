@@ -27,6 +27,9 @@
 
 `grammar_preview.koral` 是 `docs/` 里唯一的 `.koral` 文件。它**不在 koralfmt 语料闸门内**
 （`corpus_roots()` 只覆盖 `std/` `compiler/` `toolchain/` `samples/`），从未被格式化验证看护。
+语法面每次变化时仍要同步修改它，并单独跑
+`bin/compiler/koralc check docs/guide/grammar_preview.koral`；用例应覆盖该语法
+的直接写法与 `#let`/pattern 等价形态。
 
 ## 英文 / 中文同步规则
 
