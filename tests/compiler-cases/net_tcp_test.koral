@@ -151,6 +151,27 @@ let main(): Void = {
     // ========================================================================
     let bad = TcpSocket.connect("127.0.0.1:1");
     assert(is_err_tcp(bad), "connect to port 1 should fail");
+    when bad in {
+        .Ok(_) then panic("port 1 should not connect"),
+        .Error(e) then {
+            if e is se: SystemError then {
+                assert(
+                    se.kind() is .ConnectionRefused(),
+                    "connect failure maps to ConnectionRefused",
+                );
+                assert(
+                    se.operation() == "connect TCP socket",
+                    "connect operation is retained",
+                );
+                assert(
+                    se.subject() == Option[String].Some("127.0.0.1:1"),
+                    "connect subject is retained",
+                );
+            } else {
+                panic("connect failure must expose SystemError");
+            };
+        },
+    };
     println("tcp_connect_fail_ok");
 
     // ========================================================================

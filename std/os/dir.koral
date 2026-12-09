@@ -1,4 +1,5 @@
 using "std" { ... };
+using "std/io" { system_error_from_crt, system_error_from_platform };
 // ============================================================================
 // std.os - Directory Operations
 // ============================================================================
@@ -205,7 +206,10 @@ public let create_dir[T: ToPath](path: T): Result[Void] = {
     let s = path.to_path().to_string();
     let cs = CString.from_string(s) or return;
     return if unsafe { __koral_mkdir(cs.borrow_ptr(), 493) } == 0 then .Ok({})
-    else .Error(last_error_message());
+    else .Error(system_error_from_platform(
+        operation = "create directory",
+        subject = Option[String].Some(s),
+    ));
 };
 
 /// Create directory recursively (creates all missing parent directories)
@@ -294,9 +298,13 @@ public let create_dir_all[T: ToPath](path: T): Result[Void] = {
         if not path_exists(current_path) then {
             let current_cs = CString.from_string(current_text) or return;
             if unsafe { __koral_mkdir(current_cs.borrow_ptr(), 493) } != 0 then {
+                let error = system_error_from_platform(
+                    operation = "create directory",
+                    subject = Option[String].Some(current_text),
+                );
                 // Another process/thread may have created the directory concurrently.
                 if not path_exists(current_path) then {
-                    return Result[Void].Error(last_error_message());
+                    return Result[Void].Error(error);
                 };
             };
         };
@@ -321,7 +329,11 @@ private let dir_all_final_check(target: Path): Result[Void] = when file_info(tar
 public let remove_dir[T: ToPath](path: T): Result[Void] = {
     let s = path.to_path().to_string();
     let cs = CString.from_string(s) or return;
-    return if unsafe { __koral_rmdir(cs.borrow_ptr()) } == 0 then .Ok({}) else .Error(last_error_message());
+    return if unsafe { __koral_rmdir(cs.borrow_ptr()) } == 0 then .Ok({})
+    else .Error(system_error_from_platform(
+        operation = "remove directory",
+        subject = Option[String].Some(s),
+    ));
 };
 
 /// Remove directory recursively (removes all contents first).
@@ -370,7 +382,10 @@ public let remove_dir_all[T: ToPath](path: T): Result[Void] = {
     let rc = unsafe { __koral_remove_dir_all(cs.borrow_ptr()) };
     return if rc == 0 then Result[Void].Ok({})
     else if rc == -2 then Result[Void].Error("remove_dir_all: not a directory")
-    else Result[Void].Error(last_error_message());
+    else Result[Void].Error(system_error_from_platform(
+        operation = "remove directory tree",
+        subject = Option[String].Some(s),
+    ));
 };
 
 /// Open a directory iterator.
@@ -380,7 +395,10 @@ private let open_dir_raw(path: Path): Result[ReadDirIterator] = {
     let cs = CString.from_string(s) or return;
     let dir = unsafe { __koral_opendir(cs.borrow_ptr()) };
     if dir == null then {
-        return Result[ReadDirIterator].Error(last_error_message());
+        return Result[ReadDirIterator].Error(system_error_from_platform(
+            operation = "open directory",
+            subject = Option[String].Some(s),
+        ));
     };
 
     return Result[ReadDirIterator].Ok(ReadDirIterator(ReadDirIteratorStorage(dir, path)));
@@ -466,7 +484,10 @@ public let create_temp_dir[T: ToPath](dir: T, prefix: String = ""): Result[Path]
     buf.push(0);
     let result = unsafe { __koral_mkdtemp(buf.borrow_mut_ptr()) };
     if result == null then {
-        return .Error(last_error_message());
+        return .Error(system_error_from_crt(
+            operation = "create temporary directory",
+            subject = Option[String].Some(template_text),
+        ));
     };
     return .Ok(unsafe { String.from_cstring_ptr_unchecked(result).to_path() });
 };

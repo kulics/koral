@@ -1,0 +1,66 @@
+// EXPECT: system_error_api_ok
+
+using "std" { ... };
+using "std/io" { SystemError, SystemErrorKind };
+
+let main(): Void = {
+    let error = SystemError.new(
+        SystemErrorKind.NotFound(),
+        operation = "open",
+        raw_code = Option[Int].Some(2),
+        subject = Option[String].Some("missing.txt"),
+        detail = "No such file or directory",
+    );
+    assert(error.operation() == "open", "operation accessor");
+    assert(error.detail() == "No such file or directory", "detail accessor");
+    assert(error.raw_code() == Option[Int].Some(2), "raw code accessor");
+    assert(error.subject() == Option[String].Some("missing.txt"), "subject accessor");
+    assert(
+        error.message() == "open missing.txt: No such file or directory",
+        "message carries operation, subject, and detail",
+    );
+    assert(not error.is_retryable(), "not-found is not retryable");
+    assert(not error.is_temporary(), "not-found is not temporary");
+    when error.kind() in {
+        .NotFound() then {},
+        _ then panic("kind accessor"),
+    };
+    when error.source() in {
+        .None() then {},
+        .Some(_) then panic("SystemError is a root error"),
+    };
+
+    let blocked = SystemError.new(
+        SystemErrorKind.WouldBlock(),
+        operation = "read",
+        raw_code = Option[Int].None(),
+        subject = Option[String].None(),
+        detail = "",
+    );
+    assert(blocked.is_retryable(), "would-block is retryable");
+    assert(blocked.is_temporary(), "would-block is temporary");
+
+    let reset = SystemError.new(
+        SystemErrorKind.ConnectionReset(),
+        operation = "recv",
+        raw_code = Option[Int].None(),
+        subject = Option[String].None(),
+        detail = "",
+    );
+    assert(reset.is_retryable(), "reset is retryable");
+    assert(not reset.is_temporary(), "reset is not merely temporary");
+
+    let wide_raw = Int64(4026531841);
+    let wide = SystemError.new(
+        SystemErrorKind.Other(),
+        operation = "platform call",
+        raw_code = Option[Int].Some(Int(wide_raw)),
+        subject = Option[String].None(),
+        detail = "high platform code",
+    );
+    assert(
+        wide.raw_code() == Option[Int].Some(4026531841),
+        "public raw code retains full 32-bit Windows range",
+    );
+    println("system_error_api_ok");
+};

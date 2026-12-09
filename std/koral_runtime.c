@@ -823,14 +823,104 @@ static void normalize_path_internal(const char* src, char* dst, size_t size) {
     dst[i] = '\0';
 }
 
+// Error snapshots are mutually exclusive per thread. Each recorder replaces
+// every earlier domain so detail and code always describe the same failure.
+static _Thread_local char s_custom_error_text[256];
+static _Thread_local int32_t s_errno_last_error = 0;
+static _Thread_local char s_errno_last_error_text[256];
+static _Thread_local int32_t s_resolver_last_error = 0;
+static _Thread_local char s_system_error_snapshot_text[512];
+
+#ifdef _WIN32
+static _Thread_local DWORD s_win32_last_error = 0;
+static _Thread_local char s_win32_last_error_detail[512];
+static _Thread_local DWORD s_winsock_last_error = 0;
+static _Thread_local char s_winsock_last_error_detail[512];
+#endif
+
+static void __koral_clear_error_snapshots(void) {
+    s_custom_error_text[0] = '\0';
+    s_errno_last_error = 0;
+    s_errno_last_error_text[0] = '\0';
+    s_resolver_last_error = 0;
+#ifdef _WIN32
+    s_win32_last_error = 0;
+    s_win32_last_error_detail[0] = '\0';
+    s_winsock_last_error = 0;
+    s_winsock_last_error_detail[0] = '\0';
+#endif
+}
+
+static void __koral_prepare_error_snapshot(void) {
+    __koral_clear_error_snapshots();
+    s_system_error_snapshot_text[0] = '\0';
+}
+
+int32_t __koral_system_error_latest_domain(void) {
+    if (s_custom_error_text[0] != '\0') {
+        return KORAL_SYSTEM_ERROR_DOMAIN_CUSTOM;
+    }
+    if (s_errno_last_error != 0) {
+        return KORAL_SYSTEM_ERROR_DOMAIN_ERRNO;
+    }
+#ifdef _WIN32
+    if (s_win32_last_error != 0) {
+        return KORAL_SYSTEM_ERROR_DOMAIN_WIN32;
+    }
+    if (s_winsock_last_error != 0) {
+        return KORAL_SYSTEM_ERROR_DOMAIN_WINSOCK;
+    }
+#endif
+    if (s_resolver_last_error != 0) {
+        return KORAL_SYSTEM_ERROR_DOMAIN_RESOLVER;
+    }
+    return KORAL_SYSTEM_ERROR_DOMAIN_NONE;
+}
+
 #ifdef _WIN32
 // The Win32 side of `last_error_message()`: a failing Win32 call records its
 // code HERE, before any later Win32 call can clobber the thread's last-error
 // slot; `__koral_last_error_text` (error-helpers section) renders it as text.
-static _Thread_local DWORD s_win32_last_error = 0;
+
+static void __koral_win_render_error(
+    DWORD code, char* out, size_t out_size) {
+    wchar_t wtext[256];
+    DWORD n = FormatMessageW(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, code, 0, wtext, (DWORD)(sizeof(wtext) / sizeof(wtext[0])), NULL);
+    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n')) {
+        wtext[--n] = L'\0';
+    }
+    if (n > 0 && WideCharToMultiByte(
+            CP_UTF8, 0, wtext, -1, out, (int)out_size, NULL, NULL) > 0) {
+        out[out_size - 1] = '\0';
+        return;
+    }
+    snprintf(
+        out, out_size, "Windows system error %lu",
+        (unsigned long)code);
+}
 
 static void __koral_win_record_error(DWORD code) {
-    if (code != 0) s_win32_last_error = code;
+    __koral_prepare_error_snapshot();
+    if (code == 0) return;
+    s_win32_last_error = code;
+    __koral_win_render_error(
+        code, s_win32_last_error_detail,
+        sizeof(s_win32_last_error_detail));
+}
+
+// Socket calls cannot use the Win32 last-error slot: WSAGetLastError owns a
+// separate namespace. Keep its value in TLS so reactor cleanup and socket
+// close calls cannot make a Winsock code look like a CRT errno.
+static void __koral_winsock_record_error(DWORD code) {
+    __koral_prepare_error_snapshot();
+    if (code == 0) return;
+    s_winsock_last_error = code;
+    errno = (int)code;
+    __koral_win_render_error(
+        code, s_winsock_last_error_detail,
+        sizeof(s_winsock_last_error_detail));
 }
 
 // Koral strings are UTF-8; the ANSI Win32/CRT entry points interpret bytes in
@@ -838,14 +928,20 @@ static void __koral_win_record_error(DWORD code) {
 // name) silently resolves to the wrong file. Every path-bearing call below goes
 // through these and then uses the W-suffixed API. Callers free the result.
 static wchar_t* __koral_utf8_to_wide(const char* s) {
-    if (!s) return NULL;
+    if (!s) {
+        __koral_win_record_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
     if (n <= 0) {
         __koral_win_record_error(GetLastError());
         return NULL;
     }
     wchar_t* w = (wchar_t*)malloc((size_t)n * sizeof(wchar_t));
-    if (!w) return NULL;
+    if (!w) {
+        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) <= 0) {
         __koral_win_record_error(GetLastError());
         free(w);
@@ -855,14 +951,20 @@ static wchar_t* __koral_utf8_to_wide(const char* s) {
 }
 
 static char* __koral_wide_to_utf8(const wchar_t* w) {
-    if (!w) return NULL;
+    if (!w) {
+        __koral_win_record_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
     if (n <= 0) {
         __koral_win_record_error(GetLastError());
         return NULL;
     }
     char* s = (char*)malloc((size_t)n);
-    if (!s) return NULL;
+    if (!s) {
+        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     if (WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL) <= 0) {
         __koral_win_record_error(GetLastError());
         free(s);
@@ -872,21 +974,45 @@ static char* __koral_wide_to_utf8(const wchar_t* w) {
 }
 #endif
 
-// 自定义错误文本槽（一次即清，两平台同契约）：没有自然错误码的拒绝面
-// （.bat 参数元字符、socket 超时等）在这里记一条可读消息，last_error_text
-// 优先取。放公共段——Win32 与 POSIX 的超时/拒绝路径都要记。
-static _Thread_local char s_custom_error_text[256];
-
 static void __koral_record_error_text(const char* msg) {
+    __koral_prepare_error_snapshot();
     size_t i = 0;
-    for (; msg[i] && i + 1 < sizeof(s_custom_error_text); i++) {
+    for (; msg && msg[i] && i + 1 < sizeof(s_custom_error_text); i++) {
         s_custom_error_text[i] = msg[i];
     }
     s_custom_error_text[i] = '\0';
-#ifdef _WIN32
-    s_win32_last_error = 0;
-#endif
 }
+
+static void __koral_errno_record_error(int code) {
+    __koral_prepare_error_snapshot();
+    s_errno_last_error = (int32_t)code;
+    const char* text = strerror(code);
+    size_t i = 0;
+    for (; text[i] && i + 1 < sizeof(s_errno_last_error_text); i++) {
+        s_errno_last_error_text[i] = text[i];
+    }
+    s_errno_last_error_text[i] = '\0';
+}
+
+#ifdef KORAL_SYSTEM_ERROR_TEST
+void __koral_system_error_test_record_custom(const char* detail) {
+    __koral_record_error_text(detail);
+}
+
+void __koral_system_error_test_record_errno(int32_t code) {
+    __koral_errno_record_error((int)code);
+}
+
+#ifdef _WIN32
+void __koral_system_error_test_record_win32(uint32_t code) {
+    __koral_win_record_error((DWORD)code);
+}
+
+void __koral_system_error_test_record_winsock(uint32_t code) {
+    __koral_winsock_record_error((DWORD)code);
+}
+#endif
+#endif
 
 int __koral_path_exists(const char* path) {
     char normalized[4096];
@@ -939,7 +1065,10 @@ CDirHandle* __koral_opendir(const char* path) {
     normalize_path_internal(path, normalized, sizeof(normalized));
 #ifdef _WIN32
     CDirHandle* dir = (CDirHandle*)malloc(sizeof(CDirHandle));
-    if (!dir) return NULL;
+    if (!dir) {
+        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
 
     wchar_t* wnormalized = __koral_utf8_to_wide(normalized);
     if (!wnormalized) {
@@ -953,6 +1082,7 @@ CDirHandle* __koral_opendir(const char* path) {
 
     dir->handle = FindFirstFileW(pattern, &dir->data);
     if (dir->handle == INVALID_HANDLE_VALUE) {
+        __koral_win_record_error(GetLastError());
         free(dir);
         return NULL;
     }
@@ -960,9 +1090,13 @@ CDirHandle* __koral_opendir(const char* path) {
     return dir;
 #else
     DIR* raw = opendir(normalized);
-    if (!raw) return NULL;
+    if (!raw) {
+        __koral_errno_record_error(errno);
+        return NULL;
+    }
     CDirHandle* dir = (CDirHandle*)malloc(sizeof(CDirHandle));
     if (!dir) {
+        __koral_errno_record_error(errno == 0 ? ENOMEM : errno);
         closedir(raw);
         return NULL;
     }
@@ -1036,10 +1170,14 @@ int __koral_mkdir(const char* path, unsigned int mode) {
     wchar_t* wpath = __koral_utf8_to_wide(normalized);
     if (!wpath) return -1;
     int rc = _wmkdir(wpath);
+    int err = rc == 0 ? 0 : errno;
     free(wpath);
+    if (rc != 0) __koral_errno_record_error(err);
     return rc;
 #else
-    return mkdir(normalized, mode);
+    int rc = mkdir(normalized, mode);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc;
 #endif
 }
 
@@ -1050,10 +1188,14 @@ int __koral_rmdir(const char* path) {
     wchar_t* wpath = __koral_utf8_to_wide(normalized);
     if (!wpath) return -1;
     int rc = _wrmdir(wpath);
+    int err = rc == 0 ? 0 : errno;
     free(wpath);
+    if (rc != 0) __koral_errno_record_error(err);
     return rc;
 #else
-    return rmdir(normalized);
+    int rc = rmdir(normalized);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc;
 #endif
 }
 
@@ -1062,19 +1204,25 @@ char* __koral_getcwd(char* buf, size_t size) {
     // _wgetcwd reports the platform spelling in UTF-16; hand back UTF-8 so the
     // rest of the runtime sees the same encoding as every other path.
     wchar_t wbuf[4096];
-    if (!_wgetcwd(wbuf, (int)(sizeof(wbuf) / sizeof(wbuf[0])))) return NULL;
+    if (!_wgetcwd(wbuf, (int)(sizeof(wbuf) / sizeof(wbuf[0])))) {
+        __koral_errno_record_error(errno);
+        return NULL;
+    }
     char* utf8 = __koral_wide_to_utf8(wbuf);
     if (!utf8) return NULL;
     size_t n = strlen(utf8);
     if (n + 1 > size) {
         free(utf8);
+        __koral_win_record_error(ERROR_INSUFFICIENT_BUFFER);
         return NULL;
     }
     memcpy(buf, utf8, n + 1);
     free(utf8);
     return buf;
 #else
-    return getcwd(buf, size);
+    char* result = getcwd(buf, size);
+    if (!result) __koral_errno_record_error(errno);
+    return result;
 #endif
 }
 
@@ -1098,9 +1246,16 @@ char* __koral_getcwd(char* buf, size_t size) {
 // contract, and what makes a lone-surrogate env entry round-trip. An encoded
 // astral code point becomes a surrogate pair.
 static wchar_t* koral_wtf8_to_wide(const char* s) {
+    if (!s) {
+        __koral_win_record_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     size_t len = strlen(s);
     wchar_t* out = (wchar_t*)malloc((len + 1) * sizeof(wchar_t));
-    if (!out) return NULL;
+    if (!out) {
+        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     size_t i = 0, j = 0;
     while (i < len) {
         unsigned char b0 = (unsigned char)s[i];
@@ -1110,16 +1265,29 @@ static wchar_t* koral_wtf8_to_wide(const char* s) {
         else if ((b0 & 0xE0) == 0xC0) { cp = b0 & 0x1F; extra = 1; }
         else if ((b0 & 0xF0) == 0xE0) { cp = b0 & 0x0F; extra = 2; }
         else if ((b0 & 0xF8) == 0xF0) { cp = b0 & 0x07; extra = 3; }
-        else { free(out); return NULL; }
-        if (extra > 0 && i + (size_t)extra >= len) { free(out); return NULL; }
+        else {
+            free(out);
+            __koral_win_record_error(ERROR_NO_UNICODE_TRANSLATION);
+            return NULL;
+        }
+        if (extra > 0 && i + (size_t)extra >= len) {
+            free(out);
+            __koral_win_record_error(ERROR_NO_UNICODE_TRANSLATION);
+            return NULL;
+        }
         for (int k = 1; k <= extra; k++) {
             unsigned char bk = (unsigned char)s[i + k];
-            if ((bk & 0xC0) != 0x80) { free(out); return NULL; }
+            if ((bk & 0xC0) != 0x80) {
+                free(out);
+                __koral_win_record_error(ERROR_NO_UNICODE_TRANSLATION);
+                return NULL;
+            }
             cp = (cp << 6) | (bk & 0x3F);
         }
         if ((extra == 1 && cp < 0x80) || (extra == 2 && cp < 0x800) ||
             (extra == 3 && cp < 0x10000) || cp > 0x10FFFF) {
             free(out);
+            __koral_win_record_error(ERROR_NO_UNICODE_TRANSLATION);
             return NULL;
         }
         i += (size_t)extra + 1;
@@ -1138,10 +1306,17 @@ static wchar_t* koral_wtf8_to_wide(const char* s) {
 // WTF-8 encode: UTF-16 code units -> byte string, keeping lone surrogates as
 // their 3-byte encodings (the raw face must not lose them).
 static char* koral_wtf8_from_wide(const wchar_t* w) {
+    if (!w) {
+        __koral_win_record_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     size_t wlen = wcslen(w);
     // Each code unit expands to at most 3 bytes.
     char* out = (char*)malloc(wlen * 3 + 1);
-    if (!out) return NULL;
+    if (!out) {
+        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     size_t j = 0;
     for (size_t i = 0; i < wlen; i++) {
         uint32_t cp = (uint32_t)w[i];
@@ -1186,11 +1361,15 @@ int __koral_setenv(const char* name, const char* value) {
         return -1;
     }
     BOOL ok = SetEnvironmentVariableW(wname, wvalue);
+    DWORD error = ok ? 0 : GetLastError();
     free(wname);
     free(wvalue);
+    if (!ok) __koral_win_record_error(error);
     return ok ? 0 : -1;
 #else
-    return setenv(name, value, 1);
+    int rc = setenv(name, value, 1);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc;
 #endif
 }
 
@@ -1353,58 +1532,174 @@ int32_t __koral_system_error_kind_winsock(int32_t code) {
 }
 #endif
 
+static void __koral_system_error_set_snapshot_text(const char* text) {
+    size_t i = 0;
+    if (text) {
+        for (; text[i] && i + 1 < sizeof(s_system_error_snapshot_text); i++) {
+            s_system_error_snapshot_text[i] = text[i];
+        }
+    }
+    s_system_error_snapshot_text[i] = '\0';
+}
+
+int64_t __koral_system_error_capture_errno(void) {
+    int has_custom = s_custom_error_text[0] != '\0';
+    int32_t code = has_custom
+        ? 0
+        : (s_errno_last_error != 0
+            ? s_errno_last_error
+            : (int32_t)errno);
+    if (has_custom) {
+        __koral_system_error_set_snapshot_text(s_custom_error_text);
+    } else if (s_errno_last_error_text[0] != '\0') {
+        __koral_system_error_set_snapshot_text(s_errno_last_error_text);
+    } else {
+        __koral_system_error_set_snapshot_text(strerror((int)code));
+    }
+    __koral_clear_error_snapshots();
+    return (int64_t)code;
+}
+
+int64_t __koral_system_error_capture_resolver(void) {
+    int has_custom = s_custom_error_text[0] != '\0';
+    int64_t code = has_custom ? 0 : (int64_t)s_resolver_last_error;
+    if (has_custom) {
+        __koral_system_error_set_snapshot_text(s_custom_error_text);
+    }
+    __koral_clear_error_snapshots();
+    return code;
+}
+
+static void __koral_system_error_record_resolver(
+    int32_t code, const char* detail) {
+    __koral_prepare_error_snapshot();
+    s_resolver_last_error = code;
+    __koral_system_error_set_snapshot_text(detail);
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static void __koral_system_error_set_win32_text(DWORD code) {
+    wchar_t wtext[256];
+    DWORD n = FormatMessageW(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, code, 0, wtext, (DWORD)(sizeof(wtext) / sizeof(wtext[0])), NULL);
+    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n')) {
+        wtext[--n] = L'\0';
+    }
+    if (n == 0) {
+        snprintf(
+            s_system_error_snapshot_text,
+            sizeof(s_system_error_snapshot_text),
+            "Windows system error %lu",
+            (unsigned long)code);
+        return;
+    }
+    s_system_error_snapshot_text[0] = '\0';
+    WideCharToMultiByte(
+        CP_UTF8, 0, wtext, -1, s_system_error_snapshot_text,
+        (int)sizeof(s_system_error_snapshot_text), NULL, NULL);
+    s_system_error_snapshot_text[sizeof(s_system_error_snapshot_text) - 1] = '\0';
+}
+
+int64_t __koral_system_error_capture_win32(void) {
+    int has_custom = s_custom_error_text[0] != '\0';
+    DWORD code = has_custom ? 0 : s_win32_last_error;
+    if (code == 0 && !has_custom) code = GetLastError();
+    if (has_custom) {
+        __koral_system_error_set_snapshot_text(s_custom_error_text);
+    } else {
+        if (s_win32_last_error_detail[0] != '\0') {
+            __koral_system_error_set_snapshot_text(
+                s_win32_last_error_detail);
+        } else {
+            __koral_system_error_set_win32_text(code);
+        }
+    }
+    __koral_clear_error_snapshots();
+    return (int64_t)(uint64_t)code;
+}
+
+int64_t __koral_system_error_capture_winsock(void) {
+    int has_custom = s_custom_error_text[0] != '\0';
+    DWORD code = has_custom ? 0 : s_winsock_last_error;
+    if (code == 0 && !has_custom) code = (DWORD)WSAGetLastError();
+    if (code == 0 && !has_custom && errno != 0) {
+        code = (DWORD)(unsigned int)errno;
+    }
+    if (has_custom) {
+        __koral_system_error_set_snapshot_text(s_custom_error_text);
+    } else {
+        if (s_winsock_last_error_detail[0] != '\0') {
+            __koral_system_error_set_snapshot_text(
+                s_winsock_last_error_detail);
+        } else {
+            __koral_system_error_set_win32_text(code);
+        }
+    }
+    __koral_clear_error_snapshots();
+    return (int64_t)(uint64_t)code;
+}
+#endif
+
+uint8_t* __koral_system_error_snapshot_text(void) {
+    return (uint8_t*)s_system_error_snapshot_text;
+}
+
 // The `last_error_message()` surface. Windows: prefer the recorded Win32 error
 // rendered as text (the spawn/fs paths record it at the failing call); fall
 // back to `strerror(errno)` for CRT failures. POSIX: errno is the only source.
 // The record is one-shot -- after a read it clears, so a later read cannot
 // repeat a stale Win32 story over a fresh errno.
 #ifdef _WIN32
-const uint8_t* __koral_last_error_text(void) {
+uint8_t* __koral_last_error_text(void) {
+    static _Thread_local char output[512];
+    const char* detail = NULL;
     if (s_custom_error_text[0] != '\0') {
-        static _Thread_local char custom_out[256];
+        detail = s_custom_error_text;
+    } else if (s_errno_last_error != 0) {
+        detail = s_errno_last_error_text[0] != '\0'
+            ? s_errno_last_error_text
+            : strerror((int)s_errno_last_error);
+    } else if (s_win32_last_error != 0) {
+        detail = s_win32_last_error_detail;
+    } else if (s_winsock_last_error != 0) {
+        detail = s_winsock_last_error_detail;
+    }
+    if (detail != NULL) {
         size_t i = 0;
-        for (; s_custom_error_text[i] && i + 1 < sizeof(custom_out); i++) {
-            custom_out[i] = s_custom_error_text[i];
+        for (; detail[i] && i + 1 < sizeof(output); i++) {
+            output[i] = detail[i];
         }
-        custom_out[i] = '\0';
-        s_custom_error_text[0] = '\0';
-        return (const uint8_t*)custom_out;
+        output[i] = '\0';
+        __koral_clear_error_snapshots();
+        return (uint8_t*)output;
     }
-    if (s_win32_last_error != 0) {
-        DWORD code = s_win32_last_error;
-        s_win32_last_error = 0;
-        static _Thread_local char text[512];
-        wchar_t wtext[256];
-        DWORD n = FormatMessageW(
-            FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-            NULL, code, 0, wtext, (DWORD)(sizeof(wtext) / sizeof(wtext[0])), NULL);
-        while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n')) {
-            wtext[--n] = L'\0';
-        }
-        if (n > 0) {
-            WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, (int)sizeof(text), NULL, NULL);
-            text[sizeof(text) - 1] = '\0';
-            return (const uint8_t*)text;
-        }
-    }
-    return (const uint8_t*)strerror(errno);
+    return (uint8_t*)strerror(errno);
 }
 #else
-const uint8_t* __koral_last_error_text(void) {
+uint8_t* __koral_last_error_text(void) {
     // Same contract as the Win32 side: a recorded custom message (socket
     // timeouts and other refusal surfaces without a natural errno) wins and
     // is cleared once read; otherwise render the C errno.
+    static _Thread_local char output[256];
+    const char* detail = NULL;
     if (s_custom_error_text[0] != '\0') {
-        static _Thread_local char custom_out[256];
-        size_t i = 0;
-        for (; s_custom_error_text[i] && i + 1 < sizeof(custom_out); i++) {
-            custom_out[i] = s_custom_error_text[i];
-        }
-        custom_out[i] = '\0';
-        s_custom_error_text[0] = '\0';
-        return (const uint8_t*)custom_out;
+        detail = s_custom_error_text;
+    } else if (s_errno_last_error != 0) {
+        detail = s_errno_last_error_text[0] != '\0'
+            ? s_errno_last_error_text
+            : strerror((int)s_errno_last_error);
     }
-    return (const uint8_t*)strerror(errno);
+    if (detail != NULL) {
+        size_t i = 0;
+        for (; detail[i] && i + 1 < sizeof(output); i++) {
+            output[i] = detail[i];
+        }
+        output[i] = '\0';
+        __koral_clear_error_snapshots();
+        return (uint8_t*)output;
+    }
+    return (uint8_t*)strerror(errno);
 }
 #endif
 
@@ -1413,11 +1708,15 @@ const uint8_t* __koral_last_error_text(void) {
 // ============================================================================
 
 int32_t __koral_remove(const uint8_t* path) {
-    return (int32_t)remove((const char*)path);
+    int32_t rc = (int32_t)remove((const char*)path);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc;
 }
 
 int32_t __koral_rename(const uint8_t* old_path, const uint8_t* new_path) {
-    return (int32_t)rename((const char*)old_path, (const char*)new_path);
+    int32_t rc = (int32_t)rename((const char*)old_path, (const char*)new_path);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc;
 }
 
 uint8_t* __koral_getenv(const uint8_t* name) {
@@ -2137,26 +2436,38 @@ static void __koral_fill_stat_result(struct _stat64* st, KoralStatResult* out) {
 /// Returns the length in WCHARs, or -1. The PrintName is the spelling the
 /// writer saw; a relative link may leave it empty, in which case the
 /// substitute name is the link text.
-static int koral_win_readlink_w(const wchar_t* wpath, wchar_t* out, int out_cap) {
+static int koral_win_readlink_w(
+    const wchar_t* wpath, wchar_t* out, int out_cap, int record_error) {
     HANDLE h = CreateFileW(wpath, GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (h == INVALID_HANDLE_VALUE) {
+        if (record_error) __koral_win_record_error(GetLastError());
+        return -1;
+    }
     unsigned char raw[16384 + 64];
     DWORD returned = 0;
     if (!DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, raw, sizeof(raw), &returned, NULL)) {
+        DWORD error = GetLastError();
         CloseHandle(h);
+        if (record_error) __koral_win_record_error(error);
         return -1;
     }
     CloseHandle(h);
-    if (returned < 16) return -1;
+    if (returned < 16) {
+        if (record_error) __koral_win_record_error(ERROR_INVALID_DATA);
+        return -1;
+    }
     DWORD tag = *(DWORD*)raw;
     USHORT sub_off = *(USHORT*)(raw + 8);
     USHORT sub_len = *(USHORT*)(raw + 10);
     USHORT print_off = *(USHORT*)(raw + 12);
     USHORT print_len = *(USHORT*)(raw + 14);
-    if (tag != IO_REPARSE_TAG_SYMLINK && tag != IO_REPARSE_TAG_MOUNT_POINT) return -1;
+    if (tag != IO_REPARSE_TAG_SYMLINK && tag != IO_REPARSE_TAG_MOUNT_POINT) {
+        if (record_error) __koral_win_record_error(ERROR_NOT_A_REPARSE_POINT);
+        return -1;
+    }
     unsigned char* names_base = raw + 8 + (tag == IO_REPARSE_TAG_SYMLINK ? 12 : 8);
     const WCHAR* name = NULL;
     int name_wchars = 0;
@@ -2167,9 +2478,13 @@ static int koral_win_readlink_w(const wchar_t* wpath, wchar_t* out, int out_cap)
         name = (const WCHAR*)(names_base + sub_off);
         name_wchars = sub_len / sizeof(WCHAR);
     } else {
+        if (record_error) __koral_win_record_error(ERROR_INVALID_DATA);
         return -1;
     }
-    if (name_wchars >= out_cap) return -1;
+    if (name_wchars >= out_cap) {
+        if (record_error) __koral_win_record_error(ERROR_MORE_DATA);
+        return -1;
+    }
     memcpy(out, name, name_wchars * sizeof(WCHAR));
     out[name_wchars] = L'\0';
     for (wchar_t* q = out; *q; q++) {
@@ -2203,7 +2518,11 @@ static size_t koral_win_path_root_len(const wchar_t* abs) {
 static wchar_t* koral_win_wcsdup(const wchar_t* s) {
     size_t n = wcslen(s);
     wchar_t* out = (wchar_t*)malloc((n + 1) * sizeof(wchar_t));
-    if (out) memcpy(out, s, (n + 1) * sizeof(wchar_t));
+    if (!out) {
+        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    memcpy(out, s, (n + 1) * sizeof(wchar_t));
     return out;
 }
 
@@ -2212,7 +2531,10 @@ static wchar_t* koral_win_join_path(const wchar_t* root, wchar_t** comps, size_t
     size_t total = wcslen(root) + 1;
     for (size_t i = 0; i < n; i++) total += wcslen(comps[i]) + 1;
     wchar_t* out = (wchar_t*)malloc(total * sizeof(wchar_t));
-    if (!out) return NULL;
+    if (!out) {
+        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     size_t len = wcslen(root);
     memcpy(out, root, len * sizeof(wchar_t));
     for (size_t i = 0; i < n; i++) {
@@ -2250,7 +2572,10 @@ static wchar_t* koral_win_resolve_dots_budget(const wchar_t* abs, int budget) {
         size_t clen = (size_t)(c - s);
         if (clen == 1 && s[0] == L'.') continue;
         wchar_t* comp = (wchar_t*)malloc((clen + 1) * sizeof(wchar_t));
-        if (!comp) break;
+        if (!comp) {
+            __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+            break;
+        }
         memcpy(comp, s, clen * sizeof(wchar_t));
         comp[clen] = L'\0';
 
@@ -2267,7 +2592,8 @@ static wchar_t* koral_win_resolve_dots_budget(const wchar_t* abs, int budget) {
             stack[st] = comp;  // temporarily, to build the candidate
             wchar_t* candidate = koral_win_join_path(root, stack, st + 1);
             wchar_t target[2048];
-            int is_link = candidate && koral_win_readlink_w(candidate, target, 2048) > 0;
+            int is_link = candidate
+                && koral_win_readlink_w(candidate, target, 2048, 0) > 0;
             wchar_t* resolved = NULL;
             if (is_link) {
                 {
@@ -2285,6 +2611,9 @@ static wchar_t* koral_win_resolve_dots_budget(const wchar_t* abs, int budget) {
                         size_t dl = dir ? wcslen(dir) : 0;
                         size_t tl = wcslen(target);
                         abs_target = (wchar_t*)malloc((dl + 1 + tl + 1) * sizeof(wchar_t));
+                        if (!abs_target) {
+                            __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+                        }
                         if (abs_target && dir) {
                             memcpy(abs_target, dir, dl * sizeof(wchar_t));
                             abs_target[dl] = L'\\';
@@ -2313,6 +2642,7 @@ static wchar_t* koral_win_resolve_dots_budget(const wchar_t* abs, int budget) {
                     memcpy(root, resolved, rroot * sizeof(wchar_t));
                     root[rroot] = L'\0';
                 } else {
+                    __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
                     root = koral_win_wcsdup(L"");
                 }
                 const wchar_t* rc = resolved + rroot;
@@ -2323,7 +2653,10 @@ static wchar_t* koral_win_resolve_dots_budget(const wchar_t* abs, int budget) {
                     while (*rc && *rc != L'\\') rc++;
                     size_t rl = (size_t)(rc - rs);
                     wchar_t* rp = (wchar_t*)malloc((rl + 1) * sizeof(wchar_t));
-                    if (!rp) break;
+                    if (!rp) {
+                        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+                        break;
+                    }
                     memcpy(rp, rs, rl * sizeof(wchar_t));
                     rp[rl] = L'\0';
                     stack[st++] = rp;
@@ -2351,7 +2684,10 @@ static wchar_t* koral_win_resolve_dots(const wchar_t* abs) {
 /// become backslashes (the prefix takes them literally) and a relative path
 /// is anchored at the current directory.
 static wchar_t* __koral_win_widen_path(const char* path) {
-    if (!path) return NULL;
+    if (!path) {
+        __koral_win_record_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     wchar_t* wpath = __koral_utf8_to_wide(path);
     if (!wpath) return NULL;
     for (wchar_t* p = wpath; *p; p++) {
@@ -2367,17 +2703,28 @@ static wchar_t* __koral_win_widen_path(const char* path) {
         DWORD need = GetCurrentDirectoryW(0, NULL);
         if (need == 0) { __koral_win_record_error(GetLastError()); free(wpath); return NULL; }
         wchar_t* cwd = (wchar_t*)malloc(need * sizeof(wchar_t));
-        if (!cwd) { free(wpath); return NULL; }
+        if (!cwd) {
+            __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+            free(wpath);
+            return NULL;
+        }
         DWORD got = GetCurrentDirectoryW(need, cwd);
         if (got == 0 || got >= need) {
-            DWORD cwd_err = GetLastError();
+            DWORD cwd_err = got == 0
+                ? GetLastError()
+                : ERROR_INSUFFICIENT_BUFFER;
             free(cwd); free(wpath);
             __koral_win_record_error(cwd_err);
             return NULL;
         }
         size_t cl = wcslen(cwd), wl = wcslen(wpath);
         joined = (wchar_t*)malloc((cl + 1 + wl + 1) * sizeof(wchar_t));
-        if (!joined) { free(cwd); free(wpath); return NULL; }
+        if (!joined) {
+            __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+            free(cwd);
+            free(wpath);
+            return NULL;
+        }
         memcpy(joined, cwd, cl * sizeof(wchar_t));
         joined[cl] = L'\\';
         memcpy(joined + cl + 1, wpath, (wl + 1) * sizeof(wchar_t));
@@ -2417,7 +2764,11 @@ static wchar_t* __koral_win_widen_path(const char* path) {
     }
     size_t pl = wcslen(prefix), il = wcslen(joined);
     wchar_t* out = (wchar_t*)malloc((pl + il - skip + 1) * sizeof(wchar_t));
-    if (!out) { free(joined); return NULL; }
+    if (!out) {
+        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+        free(joined);
+        return NULL;
+    }
     memcpy(out, prefix, pl * sizeof(wchar_t));
     memcpy(out + pl, joined + skip, (il - skip + 1) * sizeof(wchar_t));
     free(joined);
@@ -2429,8 +2780,12 @@ int32_t __koral_stat(const uint8_t* path, KoralStatResult* out) {
     if (!wpath) return -1;
     struct _stat64 st;
     int rc = _wstat64(wpath, &st);
+    int error = rc == 0 ? 0 : errno;
     free(wpath);
-    if (rc != 0) return -1;
+    if (rc != 0) {
+        __koral_errno_record_error(error);
+        return -1;
+    }
     __koral_fill_stat_result(&st, out);
     return 0;
 }
@@ -2442,7 +2797,10 @@ int32_t __koral_lstat(const uint8_t* path, KoralStatResult* out) {
 
 int32_t __koral_fstat(int32_t fd, KoralStatResult* out) {
     struct _stat64 st;
-    if (_fstat64(fd, &st) != 0) return -1;
+    if (_fstat64(fd, &st) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     __koral_fill_stat_result(&st, out);
     return 0;
 }
@@ -2451,7 +2809,9 @@ int32_t __koral_chmod(const uint8_t* path, uint32_t mode) {
     wchar_t* wpath = __koral_win_widen_path((const char*)path);
     if (!wpath) return -1;
     int rc = _wchmod(wpath, (int)(mode & 0777));
+    int error = rc == 0 ? 0 : errno;
     free(wpath);
+    if (rc != 0) __koral_errno_record_error(error);
     return rc == 0 ? 0 : -1;
 }
 
@@ -2460,11 +2820,13 @@ int32_t __koral_chmod(const uint8_t* path, uint32_t mode) {
 int32_t __koral_set_file_times(const uint8_t* path, int64_t a_secs, int64_t a_nanos,
                                int64_t m_secs, int64_t m_nanos) {
     if (a_nanos < 0 || a_nanos >= 1000000000L || m_nanos < 0 || m_nanos >= 1000000000L) {
+        __koral_win_record_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
     const ULONGLONG unix_epoch = 11644473600ULL;
     if ((a_secs < 0 && (ULONGLONG)(-a_secs) > unix_epoch) ||
         (m_secs < 0 && (ULONGLONG)(-m_secs) > unix_epoch)) {
+        __koral_win_record_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
     wchar_t* wpath = __koral_win_widen_path((const char*)path);
@@ -2499,9 +2861,15 @@ int32_t __koral_set_file_times(const uint8_t* path, int64_t a_secs, int64_t a_na
 // contract is TRANSFER, not SHARE: no concurrent user of the same fd races
 // the restore.)
 int64_t __koral_pread(int32_t fd, uint8_t* buf, uint64_t count, int64_t offset) {
-    if (offset < 0) return -1;
+    if (offset < 0) {
+        __koral_win_record_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
     intptr_t raw = _get_osfhandle(fd);
-    if (raw == -1) return -1;
+    if (raw == -1) {
+        __koral_win_record_error(ERROR_INVALID_HANDLE);
+        return -1;
+    }
     HANDLE h = (HANDLE)raw;
     __int64 saved = _lseeki64(fd, 0, SEEK_CUR);
     OVERLAPPED ov;
@@ -2521,9 +2889,15 @@ int64_t __koral_pread(int32_t fd, uint8_t* buf, uint64_t count, int64_t offset) 
 }
 
 int64_t __koral_pwrite(int32_t fd, const uint8_t* buf, uint64_t count, int64_t offset) {
-    if (offset < 0) return -1;
+    if (offset < 0) {
+        __koral_win_record_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
     intptr_t raw = _get_osfhandle(fd);
-    if (raw == -1) return -1;
+    if (raw == -1) {
+        __koral_win_record_error(ERROR_INVALID_HANDLE);
+        return -1;
+    }
     HANDLE h = (HANDLE)raw;
     __int64 saved = _lseeki64(fd, 0, SEEK_CUR);
     OVERLAPPED ov;
@@ -2550,8 +2924,10 @@ int32_t __koral_link(const uint8_t* src, const uint8_t* dst) {
         return -1;
     }
     int rc = CreateHardLinkW(wdst, wsrc, NULL) ? 0 : -1;
+    DWORD error = rc == 0 ? 0 : GetLastError();
     free(wsrc);
     free(wdst);
+    if (rc != 0) __koral_win_record_error(error);
     return rc;
 }
 
@@ -2605,11 +2981,14 @@ int32_t __koral_symlink(const uint8_t* src, const uint8_t* dst) {
     // symlinks without elevation. Older systems reject the flag outright, so
     // retry without it before giving up.
     DWORD rc = CreateSymbolicLinkW(wdst, wsrc, flags | 0x2) ? 0 : (DWORD)-1;
+    DWORD error = rc == 0 ? 0 : GetLastError();
     if (rc != 0) {
         rc = CreateSymbolicLinkW(wdst, wsrc, flags) ? 0 : (DWORD)-1;
+        error = rc == 0 ? 0 : GetLastError();
     }
     free(wsrc);
     free(wdst);
+    if (rc != 0) __koral_win_record_error(error);
     return rc;
 }
 
@@ -2619,17 +2998,29 @@ int32_t __koral_readlink(const uint8_t* path, uint8_t* buf, uint64_t buf_size) {
     wchar_t wtarget[2048];
     wchar_t* wpath = __koral_win_widen_path((const char*)path);
     if (!wpath) return -1;
-    int wlen = koral_win_readlink_w(wpath, wtarget, 2048);
+    int wlen = koral_win_readlink_w(wpath, wtarget, 2048, 1);
     free(wpath);
     if (wlen < 0) return -1;
     int needed = WideCharToMultiByte(CP_UTF8, 0, wtarget, wlen, NULL, 0, NULL, NULL);
-    if (needed <= 0) return -1;
+    if (needed <= 0) {
+        __koral_win_record_error(GetLastError());
+        return -1;
+    }
     if ((uint64_t)needed > buf_size) {
-        WideCharToMultiByte(CP_UTF8, 0, wtarget, wlen, (char*)buf, (int)buf_size, NULL, NULL);
+        if (WideCharToMultiByte(
+                CP_UTF8, 0, wtarget, wlen,
+                (char*)buf, (int)buf_size, NULL, NULL) <= 0) {
+            __koral_win_record_error(GetLastError());
+            return -1;
+        }
         return (int32_t)buf_size;
     }
     int written = WideCharToMultiByte(CP_UTF8, 0, wtarget, wlen, (char*)buf, (int)buf_size, NULL, NULL);
-    return written > 0 ? written : -1;
+    if (written <= 0) {
+        __koral_win_record_error(GetLastError());
+        return -1;
+    }
+    return written;
 }
 
 int32_t __koral_truncate(const uint8_t* path, int64_t size) {
@@ -2638,11 +3029,16 @@ int32_t __koral_truncate(const uint8_t* path, int64_t size) {
     HANDLE h = CreateFileW(wpath, GENERIC_WRITE, 0, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     free(wpath);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (h == INVALID_HANDLE_VALUE) {
+        __koral_win_record_error(GetLastError());
+        return -1;
+    }
     LARGE_INTEGER li;
     li.QuadPart = size;
     if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN) || !SetEndOfFile(h)) {
+        DWORD error = GetLastError();
         CloseHandle(h);
+        __koral_win_record_error(error);
         return -1;
     }
     CloseHandle(h);
@@ -2651,25 +3047,47 @@ int32_t __koral_truncate(const uint8_t* path, int64_t size) {
 
 int32_t __koral_fsync(int32_t fd) {
     HANDLE h = (HANDLE)_get_osfhandle(fd);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    return FlushFileBuffers(h) ? 0 : -1;
+    if (h == INVALID_HANDLE_VALUE) {
+        __koral_win_record_error(ERROR_INVALID_HANDLE);
+        return -1;
+    }
+    if (FlushFileBuffers(h)) return 0;
+    __koral_win_record_error(GetLastError());
+    return -1;
 }
 
 int32_t __koral_flock(int32_t fd, int32_t operation) {
     HANDLE h = (HANDLE)_get_osfhandle(fd);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (h == INVALID_HANDLE_VALUE) {
+        __koral_win_record_error(ERROR_INVALID_HANDLE);
+        return -1;
+    }
     OVERLAPPED ov = {0};
     if (operation & 8) { // LOCK_UN
-        return UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov) ? 0 : -1;
+        if (UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov)) return 0;
+        __koral_win_record_error(GetLastError());
+        return -1;
     }
     DWORD flags = 0;
     if (operation & 2) flags |= LOCKFILE_EXCLUSIVE_LOCK;   // LOCK_EX
     if (operation & 4) flags |= LOCKFILE_FAIL_IMMEDIATELY;  // LOCK_NB
-    return LockFileEx(h, flags, 0, MAXDWORD, MAXDWORD, &ov) ? 0 : -1;
+    if (LockFileEx(h, flags, 0, MAXDWORD, MAXDWORD, &ov)) return 0;
+    __koral_win_record_error(GetLastError());
+    return -1;
 }
 
 int32_t __koral_errno_is_wouldblock(void) {
-    return (errno == EWOULDBLOCK || errno == EAGAIN) ? 1 : 0;
+    int32_t code = s_win32_last_error != 0
+        ? (int32_t)s_win32_last_error
+        : (int32_t)errno;
+    int would_block = (
+        code == EWOULDBLOCK || code == EAGAIN
+#ifdef _WIN32
+        || code == ERROR_LOCK_VIOLATION || code == ERROR_IO_PENDING
+#endif
+    );
+    if (would_block) __koral_clear_error_snapshots();
+    return would_block ? 1 : 0;
 }
 
 int32_t __koral_realpath(const uint8_t* path, uint8_t* buf, uint64_t size) {
@@ -2679,12 +3097,17 @@ int32_t __koral_realpath(const uint8_t* path, uint8_t* buf, uint64_t size) {
     DWORD cap = (DWORD)(sizeof(wbuf) / sizeof(wbuf[0]));
     DWORD len = GetFullPathNameW(wpath, cap, wbuf, NULL);
     free(wpath);
-    if (len == 0 || len >= cap) return -1;
+    if (len == 0 || len >= cap) {
+        __koral_win_record_error(
+            len == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER);
+        return -1;
+    }
     char* utf8 = __koral_wide_to_utf8(wbuf);
     if (!utf8) return -1;
     size_t n = strlen(utf8);
     if (n + 1 > size) {
         free(utf8);
+        __koral_win_record_error(ERROR_INSUFFICIENT_BUFFER);
         return -1;
     }
     memcpy(buf, utf8, n + 1);
@@ -2694,10 +3117,15 @@ int32_t __koral_realpath(const uint8_t* path, uint8_t* buf, uint64_t size) {
 
 int32_t __koral_mkstemp(uint8_t* tmpl) {
     // Windows: use _mktemp_s + _open
-    if (_mktemp_s((char*)tmpl, strlen((char*)tmpl) + 1) != 0) return -1;
-    int fd;
-    if (_sopen_s(&fd, (const char*)tmpl, _O_CREAT | _O_EXCL | _O_RDWR, _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0)
+    if (_mktemp_s((char*)tmpl, strlen((char*)tmpl) + 1) != 0) {
+        __koral_errno_record_error(errno);
         return -1;
+    }
+    int fd;
+    if (_sopen_s(&fd, (const char*)tmpl, _O_CREAT | _O_EXCL | _O_RDWR, _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     return (int32_t)fd;
 }
 
@@ -2712,7 +3140,9 @@ int32_t __koral_unsetenv(const uint8_t* name) {
     wchar_t* wname = koral_wtf8_to_wide((const char*)name);
     if (!wname) return -1;
     BOOL ok = SetEnvironmentVariableW(wname, NULL);
+    DWORD error = ok ? 0 : GetLastError();
     free(wname);
+    if (!ok) __koral_win_record_error(error);
     return ok ? 0 : -1;
 }
 
@@ -2782,19 +3212,26 @@ uint64_t __koral_environ_count(void) {
 
 int32_t __koral_hostname(uint8_t* buf, uint64_t size) {
     DWORD sz = (DWORD)size;
-    return GetComputerNameA((char*)buf, &sz) ? 0 : -1;
+    if (GetComputerNameA((char*)buf, &sz)) return 0;
+    __koral_win_record_error(GetLastError());
+    return -1;
 }
 
 int32_t __koral_current_exe(uint8_t* buf, uint64_t size) {
     wchar_t wbuf[4096];
     DWORD cap = (DWORD)(sizeof(wbuf) / sizeof(wbuf[0]));
     DWORD len = GetModuleFileNameW(NULL, wbuf, cap);
-    if (len == 0 || len >= cap) return -1;
+    if (len == 0 || len >= cap) {
+        __koral_win_record_error(
+            len == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER);
+        return -1;
+    }
     char* utf8 = __koral_wide_to_utf8(wbuf);
     if (!utf8) return -1;
     size_t n = strlen(utf8);
     if (n + 1 > size) {
         free(utf8);
+        __koral_win_record_error(ERROR_INSUFFICIENT_BUFFER);
         return -1;
     }
     memcpy(buf, utf8, n + 1);
@@ -2813,7 +3250,9 @@ int32_t __koral_open(const uint8_t* path, int32_t open_mode, uint32_t perm) {
         case 2: access = GENERIC_WRITE; creation = CREATE_NEW; oflags |= _O_WRONLY; break;        // Create
         case 3: access = GENERIC_WRITE; creation = OPEN_ALWAYS; oflags |= _O_WRONLY | _O_APPEND; break;  // Append
         case 4: access = GENERIC_READ | GENERIC_WRITE; creation = OPEN_EXISTING; oflags |= _O_RDWR; break;  // ReadWrite
-        default: return -1;
+        default:
+            __koral_win_record_error(ERROR_INVALID_PARAMETER);
+            return -1;
     }
     wchar_t* wpath = __koral_win_widen_path((const char*)path);
     if (!wpath) return -1;
@@ -2834,18 +3273,24 @@ int32_t __koral_open(const uint8_t* path, int32_t open_mode, uint32_t perm) {
     }
     int fd = _open_osfhandle((intptr_t)h, oflags);
     if (fd < 0) {
+        DWORD error = GetLastError();
         CloseHandle(h);
+        __koral_win_record_error(error == 0 ? ERROR_TOO_MANY_OPEN_FILES : error);
         return -1;
     }
     return (int32_t)fd;
 }
 
 int64_t __koral_read(int32_t fd, uint8_t* buf, uint64_t count) {
-    return (int64_t)_read(fd, buf, (unsigned int)count);
+    int64_t result = (int64_t)_read(fd, buf, (unsigned int)count);
+    if (result < 0) __koral_errno_record_error(errno);
+    return result;
 }
 
 int64_t __koral_write(int32_t fd, const uint8_t* buf, uint64_t count) {
-    return (int64_t)_write(fd, buf, (unsigned int)count);
+    int64_t result = (int64_t)_write(fd, buf, (unsigned int)count);
+    if (result < 0) __koral_errno_record_error(errno);
+    return result;
 }
 
 int32_t __koral_isatty(int32_t fd) {
@@ -2857,7 +3302,9 @@ int32_t __koral_set_binary_mode(int32_t fd) {
 }
 
 int64_t __koral_lseek(int32_t fd, int64_t offset, int32_t whence) {
-    return (int64_t)_lseeki64(fd, offset, whence);
+    int64_t result = (int64_t)_lseeki64(fd, offset, whence);
+    if (result < 0) __koral_errno_record_error(errno);
+    return result;
 }
 
 int32_t __koral_close(int32_t fd) {
@@ -2868,14 +3315,22 @@ int32_t __koral_chdir(const uint8_t* path) {
     wchar_t* wpath = __koral_win_widen_path((const char*)path);
     if (!wpath) return -1;
     int rc = _wchdir(wpath);
+    int error = rc == 0 ? 0 : errno;
     free(wpath);
+    if (rc != 0) __koral_errno_record_error(error);
     return rc;
 }
 
 uint8_t* __koral_mkdtemp(uint8_t* tmpl) {
     // Windows: use _mktemp_s to generate unique name, then _mkdir
-    if (_mktemp_s((char*)tmpl, strlen((char*)tmpl) + 1) != 0) return NULL;
-    if (_mkdir((const char*)tmpl) != 0) return NULL;
+    if (_mktemp_s((char*)tmpl, strlen((char*)tmpl) + 1) != 0) {
+        __koral_errno_record_error(errno);
+        return NULL;
+    }
+    if (_mkdir((const char*)tmpl) != 0) {
+        __koral_errno_record_error(errno);
+        return NULL;
+    }
     return tmpl;
 }
 
@@ -2912,27 +3367,38 @@ static void __koral_fill_stat_result(struct stat* st, KoralStatResult* out) {
 
 int32_t __koral_stat(const uint8_t* path, KoralStatResult* out) {
     struct stat st;
-    if (stat((const char*)path, &st) != 0) return -1;
+    if (stat((const char*)path, &st) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     __koral_fill_stat_result(&st, out);
     return 0;
 }
 
 int32_t __koral_lstat(const uint8_t* path, KoralStatResult* out) {
     struct stat st;
-    if (lstat((const char*)path, &st) != 0) return -1;
+    if (lstat((const char*)path, &st) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     __koral_fill_stat_result(&st, out);
     return 0;
 }
 
 int32_t __koral_fstat(int32_t fd, KoralStatResult* out) {
     struct stat st;
-    if (fstat(fd, &st) != 0) return -1;
+    if (fstat(fd, &st) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     __koral_fill_stat_result(&st, out);
     return 0;
 }
 
 int32_t __koral_chmod(const uint8_t* path, uint32_t mode) {
-    return chmod((const char*)path, (mode_t)(mode & 0777)) == 0 ? 0 : -1;
+    int rc = chmod((const char*)path, (mode_t)(mode & 0777));
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 // Set both access and modification times (Go os.Chtimes shape).
@@ -2943,28 +3409,42 @@ int32_t __koral_set_file_times(const uint8_t* path, int64_t a_secs, int64_t a_na
     times[0].tv_nsec = (long)a_nanos;
     times[1].tv_sec = (time_t)m_secs;
     times[1].tv_nsec = (long)m_nanos;
-    return utimensat(AT_FDCWD, (const char*)path, times, 0) == 0 ? 0 : -1;
+    int rc = utimensat(AT_FDCWD, (const char*)path, times, 0);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 // Positioned I/O: the seek cursor is untouched (Go ReaderAt/WriterAt).
 int64_t __koral_pread(int32_t fd, uint8_t* buf, uint64_t count, int64_t offset) {
-    if (offset < 0) return -1;
+    if (offset < 0) {
+        __koral_errno_record_error(EINVAL);
+        return -1;
+    }
     ssize_t n = pread(fd, buf, (size_t)count, (off_t)offset);
+    if (n < 0) __koral_errno_record_error(errno);
     return n < 0 ? -1 : (int64_t)n;
 }
 
 int64_t __koral_pwrite(int32_t fd, const uint8_t* buf, uint64_t count, int64_t offset) {
-    if (offset < 0) return -1;
+    if (offset < 0) {
+        __koral_errno_record_error(EINVAL);
+        return -1;
+    }
     ssize_t n = pwrite(fd, buf, (size_t)count, (off_t)offset);
+    if (n < 0) __koral_errno_record_error(errno);
     return n < 0 ? -1 : (int64_t)n;
 }
 
 int32_t __koral_link(const uint8_t* src, const uint8_t* dst) {
-    return link((const char*)src, (const char*)dst) == 0 ? 0 : -1;
+    int rc = link((const char*)src, (const char*)dst);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_symlink(const uint8_t* src, const uint8_t* dst) {
-    return symlink((const char*)src, (const char*)dst) == 0 ? 0 : -1;
+    int rc = symlink((const char*)src, (const char*)dst);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_readlink(const uint8_t* path, uint8_t* buf, uint64_t buf_size) {
@@ -2972,17 +3452,24 @@ int32_t __koral_readlink(const uint8_t* path, uint8_t* buf, uint64_t buf_size) {
     // unambiguous "target truncated" signal. The NUL only fits when the
     // target fit in the buffer.
     ssize_t len = readlink((const char*)path, (char*)buf, (size_t)buf_size);
-    if (len < 0) return -1;
+    if (len < 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     if ((uint64_t)len < buf_size) buf[len] = '\0';
     return (int32_t)len;
 }
 
 int32_t __koral_truncate(const uint8_t* path, int64_t size) {
-    return truncate((const char*)path, (off_t)size) == 0 ? 0 : -1;
+    int rc = truncate((const char*)path, (off_t)size);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_fsync(int32_t fd) {
-    return fsync(fd) == 0 ? 0 : -1;
+    int rc = fsync(fd);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_flock(int32_t fd, int32_t operation) {
@@ -2991,24 +3478,37 @@ int32_t __koral_flock(int32_t fd, int32_t operation) {
     if (operation & 2) op |= LOCK_EX;
     if (operation & 4) op |= LOCK_NB;
     if (operation & 8) op |= LOCK_UN;
-    return flock(fd, op) == 0 ? 0 : -1;
+    int rc = flock(fd, op);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_errno_is_wouldblock(void) {
-    return (errno == EWOULDBLOCK || errno == EAGAIN) ? 1 : 0;
+    int code = s_errno_last_error != 0 ? s_errno_last_error : errno;
+    int would_block = code == EWOULDBLOCK || code == EAGAIN;
+    if (would_block) __koral_clear_error_snapshots();
+    return would_block ? 1 : 0;
 }
 
 int32_t __koral_realpath(const uint8_t* path, uint8_t* buf, uint64_t size) {
     char resolved[4096];
-    if (realpath((const char*)path, resolved) == NULL) return -1;
+    if (realpath((const char*)path, resolved) == NULL) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     size_t len = strlen(resolved);
-    if (len >= size) return -1;
+    if (len >= size) {
+        __koral_errno_record_error(ENAMETOOLONG);
+        return -1;
+    }
     memcpy(buf, resolved, len + 1);
     return 0;
 }
 
 int32_t __koral_mkstemp(uint8_t* tmpl) {
-    return mkstemp((char*)tmpl);
+    int fd = mkstemp((char*)tmpl);
+    if (fd < 0) __koral_errno_record_error(errno);
+    return fd;
 }
 
 int32_t __koral_dirent_type(void* entry) {
@@ -3027,7 +3527,9 @@ int32_t __koral_dirent_type(void* entry) {
 }
 
 int32_t __koral_unsetenv(const uint8_t* name) {
-    return unsetenv((const char*)name);
+    int rc = unsetenv((const char*)name);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc;
 }
 
 extern char** environ;
@@ -3045,24 +3547,33 @@ uint64_t __koral_environ_count(void) {
 }
 
 int32_t __koral_hostname(uint8_t* buf, uint64_t size) {
-    return gethostname((char*)buf, (size_t)size) == 0 ? 0 : -1;
+    int rc = gethostname((char*)buf, (size_t)size);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_current_exe(uint8_t* buf, uint64_t size) {
 #if defined(__linux__)
     ssize_t len = readlink("/proc/self/exe", (char*)buf, (size_t)size - 1);
-    if (len < 0) return -1;
+    if (len < 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     buf[len] = '\0';
     return 0;
 #elif defined(__APPLE__)
     // _NSGetExecutablePath requires <mach-o/dyld.h>
     extern int _NSGetExecutablePath(char* buf, uint32_t* bufsize);
     uint32_t sz = (uint32_t)size;
-    if (_NSGetExecutablePath((char*)buf, &sz) != 0) return -1;
+    if (_NSGetExecutablePath((char*)buf, &sz) != 0) {
+        __koral_errno_record_error(ERANGE);
+        return -1;
+    }
     return 0;
 #else
     (void)buf; (void)size;
     errno = ENOSYS;
+    __koral_errno_record_error(errno);
     return -1;
 #endif
 }
@@ -3076,13 +3587,19 @@ int32_t __koral_open(const uint8_t* path, int32_t open_mode, uint32_t perm) {
         case 2: flags = O_WRONLY | O_CREAT | O_EXCL; break;                     // Create
         case 3: flags = O_WRONLY | O_CREAT | O_APPEND; break;                   // Append
         case 4: flags = O_RDWR; mode = 0; break;                                // ReadWrite
-        default: return -1;
+        default:
+            __koral_errno_record_error(EINVAL);
+            return -1;
     }
-    return open((const char*)path, flags, mode);
+    int fd = open((const char*)path, flags, mode);
+    if (fd < 0) __koral_errno_record_error(errno);
+    return fd;
 }
 
 int64_t __koral_read(int32_t fd, uint8_t* buf, uint64_t count) {
-    return (int64_t)read(fd, buf, (size_t)count);
+    int64_t result = (int64_t)read(fd, buf, (size_t)count);
+    if (result < 0) __koral_errno_record_error(errno);
+    return result;
 }
 
 int64_t __koral_write(int32_t fd, const uint8_t* buf, uint64_t count) {
@@ -3097,6 +3614,7 @@ int64_t __koral_write(int32_t fd, const uint8_t* buf, uint64_t count) {
         signal(SIGPIPE, SIG_DFL);
         raise(SIGPIPE);
     }
+    if (n < 0) __koral_errno_record_error(errno);
     return (int64_t)n;
 }
 
@@ -3110,7 +3628,9 @@ int32_t __koral_set_binary_mode(int32_t fd) {
 }
 
 int64_t __koral_lseek(int32_t fd, int64_t offset, int32_t whence) {
-    return (int64_t)lseek(fd, (off_t)offset, whence);
+    int64_t result = (int64_t)lseek(fd, (off_t)offset, whence);
+    if (result < 0) __koral_errno_record_error(errno);
+    return result;
 }
 
 int32_t __koral_close(int32_t fd) {
@@ -3118,11 +3638,15 @@ int32_t __koral_close(int32_t fd) {
 }
 
 int32_t __koral_chdir(const uint8_t* path) {
-    return chdir((const char*)path);
+    int rc = chdir((const char*)path);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc;
 }
 
 uint8_t* __koral_mkdtemp(uint8_t* tmpl) {
-    return (uint8_t*)mkdtemp((char*)tmpl);
+    uint8_t* result = (uint8_t*)mkdtemp((char*)tmpl);
+    if (!result) __koral_errno_record_error(errno);
+    return result;
 }
 
 #endif
@@ -3151,13 +3675,14 @@ static int koral_win_delete_on_close(HANDLE h) {
     } dex;
     dex.Flags = 0x1 /* DELETE */ | 0x2 /* POSIX_SEMANTICS */;
     if (SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21 /* FileDispositionInfoEx */,
-                                   &dex, sizeof(dex))) {
-        return 0;
-    }
+                                   &dex, sizeof(dex))) return 0;
     FILE_DISPOSITION_INFO di;
     di.DeleteFile = TRUE;
     if (SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof(di))) return 0;
-    return (GetLastError() == ERROR_FILE_NOT_FOUND) ? 0 : -1;
+    DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND) return 0;
+    __koral_win_record_error(error);
+    return -1;
 }
 
 /// Open `wpath` for deletion and descent. FILE_LIST_DIRECTORY is what
@@ -3180,7 +3705,10 @@ static HANDLE koral_win_open_for_remove(const wchar_t* wpath) {
 }
 
 static int koral_win_remove_tree(HANDLE dir, const wchar_t* dir_path, int budget) {
-    if (budget <= 0) return -1;
+    if (budget <= 0) {
+        __koral_win_record_error(ERROR_INVALID_DATA);
+        return -1;
+    }
     unsigned char buf[65536];
     BOOL ok = GetFileInformationByHandleEx(
         dir, (FILE_INFO_BY_HANDLE_CLASS)10 /* FileIdBothDirectoryInfo */,
@@ -3195,7 +3723,10 @@ static int koral_win_remove_tree(HANDLE dir, const wchar_t* dir_path, int budget
             if (!is_dot && !is_dotdot) {
                 size_t dl = wcslen(dir_path);
                 wchar_t* child_path = (wchar_t*)malloc((dl + 1 + (size_t)name_wchars + 1) * sizeof(wchar_t));
-                if (!child_path) return -1;
+                if (!child_path) {
+                    __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return -1;
+                }
                 memcpy(child_path, dir_path, dl * sizeof(wchar_t));
                 child_path[dl] = L'\\';
                 memcpy(child_path + dl + 1, info->FileName, (size_t)name_wchars * sizeof(WCHAR));
@@ -3205,15 +3736,20 @@ static int koral_win_remove_tree(HANDLE dir, const wchar_t* dir_path, int budget
                 HANDLE child = koral_win_open_for_remove(child_path);
                 if (child == INVALID_HANDLE_VALUE) {
                     DWORD e = GetLastError();
-                    if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) rc = -1;
+                    if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) {
+                        __koral_win_record_error(e);
+                        rc = -1;
+                    }
                 } else {
                     BY_HANDLE_FILE_INFORMATION bh;
                     ULONGLONG listed_id = (ULONGLONG)info->FileId.QuadPart;
                     if (!GetFileInformationByHandle(child, &bh)) {
+                        __koral_win_record_error(GetLastError());
                         rc = -1;
                     } else if ((((ULONGLONG)bh.nFileIndexHigh << 32) | bh.nFileIndexLow) != listed_id) {
                         // The entry was swapped under us. Refuse to touch it:
                         // a wrong object must never be deleted.
+                        __koral_win_record_error(ERROR_INVALID_DATA);
                         rc = -1;
                     } else if (bh.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
                         // A link is deleted as a link, never descended.
@@ -3235,7 +3771,10 @@ static int koral_win_remove_tree(HANDLE dir, const wchar_t* dir_path, int budget
         ok = GetFileInformationByHandleEx(
             dir, (FILE_INFO_BY_HANDLE_CLASS)10, buf, sizeof(buf));
     }
-    return (GetLastError() == ERROR_NO_MORE_FILES) ? 0 : -1;
+    DWORD error = GetLastError();
+    if (error == ERROR_NO_MORE_FILES) return 0;
+    __koral_win_record_error(error);
+    return -1;
 }
 
 int32_t __koral_remove_dir_all(const uint8_t* path) {
@@ -3243,12 +3782,16 @@ int32_t __koral_remove_dir_all(const uint8_t* path) {
     if (!wpath) return -1;
     HANDLE root = koral_win_open_for_remove(wpath);
     if (root == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
         free(wpath);
+        __koral_win_record_error(error);
         return -1;
     }
     int rc = -1;
     BY_HANDLE_FILE_INFORMATION bh;
-    if (GetFileInformationByHandle(root, &bh)) {
+    if (!GetFileInformationByHandle(root, &bh)) {
+        __koral_win_record_error(GetLastError());
+    } else {
         if (bh.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
             // The root turned into a link after std/os looked: the contract
             // removes only the link.
@@ -3270,17 +3813,29 @@ int32_t __koral_remove_dir_all(const uint8_t* path) {
 static int koral_remove_tree_at(int dirfd, int budget) {
     if (budget <= 0) {
         errno = ELOOP;
+        __koral_errno_record_error(errno);
         return -1;
     }
     int scanfd = dup(dirfd);
-    if (scanfd < 0) return -1;
-    DIR* d = fdopendir(scanfd);
-    if (!d) {
-        close(scanfd);
+    if (scanfd < 0) {
+        __koral_errno_record_error(errno);
         return -1;
     }
-    struct dirent* e;
-    while ((e = readdir(d)) != NULL) {
+    DIR* d = fdopendir(scanfd);
+    if (!d) {
+        int error = errno;
+        close(scanfd);
+        __koral_errno_record_error(error);
+        return -1;
+    }
+    int read_error = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent* e = readdir(d);
+        if (!e) {
+            read_error = errno;
+            break;
+        }
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
         // O_NOFOLLOW refuses symlinks and O_DIRECTORY refuses files, so a
         // link or plain file falls through to unlink-as-itself below; a real
@@ -3295,17 +3850,23 @@ static int koral_remove_tree_at(int dirfd, int budget) {
                 return -1;
             }
             if (unlinkat(dirfd, e->d_name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
+                __koral_errno_record_error(errno);
                 closedir(d);
                 return -1;
             }
         } else {
             if (unlinkat(dirfd, e->d_name, 0) != 0 && errno != ENOENT) {
+                __koral_errno_record_error(errno);
                 closedir(d);
                 return -1;
             }
         }
     }
     closedir(d);
+    if (read_error != 0) {
+        __koral_errno_record_error(read_error);
+        return -1;
+    }
     return 0;
 }
 
@@ -3317,11 +3878,21 @@ int32_t __koral_remove_dir_all(const uint8_t* path) {
         // a link (the contract's root rule), a plain file is "not a
         // directory", and anything else is an error.
         struct stat st;
-        if (lstat(p, &st) != 0) return -1;
-        if (S_ISLNK(st.st_mode)) {
-            return unlink(p) == 0 ? 0 : -1;
+        int open_error = errno;
+        if (lstat(p, &st) != 0) {
+            __koral_errno_record_error(errno);
+            return -1;
         }
-        return S_ISDIR(st.st_mode) ? -1 : -2;
+        if (S_ISLNK(st.st_mode)) {
+            int unlink_rc = unlink(p);
+            if (unlink_rc != 0) __koral_errno_record_error(errno);
+            return unlink_rc == 0 ? 0 : -1;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            __koral_errno_record_error(open_error);
+            return -1;
+        }
+        return -2;
     }
     int rc = koral_remove_tree_at(root, 1024);
     close(root);
@@ -3329,7 +3900,10 @@ int32_t __koral_remove_dir_all(const uint8_t* path) {
     // Remove the root itself by name. rmdir never follows a link, so a root
     // swapped to a symlink fails here instead of deleting its target; a root
     // already gone by someone else's hand is the goal met.
-    if (rmdir(p) != 0 && errno != ENOENT) return -1;
+    if (rmdir(p) != 0 && errno != ENOENT) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     return 0;
 }
 
@@ -3430,15 +4004,22 @@ int32_t __koral_send_signal(uint32_t pid, int32_t signal) {
         // No table entry: a foreign pid through the pid-keyed free functions
         // (kill_process and friends) -- inherently racy by contract.
         HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
-        if (h == NULL) return -1;
+        if (h == NULL) {
+            __koral_win_record_error(GetLastError());
+            return -1;
+        }
         BOOL ok = TerminateProcess(h, 1);
+        DWORD error = ok ? 0 : GetLastError();
         CloseHandle(h);
+        if (!ok) __koral_win_record_error(error);
         return ok ? 0 : -1;
     }
-    errno = EINVAL;
+    __koral_win_record_error(ERROR_NOT_SUPPORTED);
     return -1;
 #else
-    return kill((pid_t)pid, signal) == 0 ? 0 : -1;
+    int rc = kill((pid_t)pid, signal);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 #endif
 }
 
@@ -3487,10 +4068,12 @@ int32_t __koral_signal_slot(int32_t signal) {
 int32_t __koral_raise_signal(int32_t signal) {
 #if defined(_WIN32) || defined(_WIN64)
     (void)signal;
-    errno = EINVAL;
+    __koral_win_record_error(ERROR_NOT_SUPPORTED);
     return -1;
 #else
-    return raise(signal) == 0 ? 0 : -1;
+    int rc = raise(signal);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 #endif
 }
 
@@ -3501,16 +4084,22 @@ int32_t __koral_raise_signal(int32_t signal) {
 int32_t __koral_send_signal_group(uint32_t pid, int32_t signal) {
 #if defined(_WIN32) || defined(_WIN64)
     (void)pid; (void)signal;
-    errno = EINVAL;
+    __koral_win_record_error(ERROR_NOT_SUPPORTED);
     return -1;
 #else
     pid_t pgid = getpgid((pid_t)pid);
-    if (pgid < 0) return -1;
-    if (pgid != (pid_t)pid) {
-        errno = EPERM;
+    if (pgid < 0) {
+        __koral_errno_record_error(errno);
         return -1;
     }
-    return kill(-pgid, signal) == 0 ? 0 : -1;
+    if (pgid != (pid_t)pid) {
+        errno = EPERM;
+        __koral_errno_record_error(errno);
+        return -1;
+    }
+    int rc = kill(-pgid, signal);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 #endif
 }
 
@@ -3663,13 +4252,21 @@ static wchar_t* koral_win_environment_value(
     wchar_t wname[64];
     int count = MultiByteToWideChar(
         CP_UTF8, 0, name, -1, wname, (int)(sizeof(wname) / sizeof(wname[0])));
-    if (count == 0) return NULL;
+    if (count == 0) {
+        __koral_win_record_error(GetLastError());
+        return NULL;
+    }
     DWORD need = GetEnvironmentVariableW(wname, NULL, 0);
     if (need == 0) return NULL;
     wchar_t* value = (wchar_t*)malloc(need * sizeof(wchar_t));
-    if (!value) return NULL;
+    if (!value) {
+        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     if (GetEnvironmentVariableW(wname, value, need) == 0) {
+        DWORD error = GetLastError();
         free(value);
+        __koral_win_record_error(error);
         return NULL;
     }
     return value;
@@ -3677,7 +4274,7 @@ static wchar_t* koral_win_environment_value(
 
 static char* __koral_resolve_program(const char* program, char* const* envp, const char* cwd) {
     if (!program || !program[0]) {
-        errno = ENOENT;
+        __koral_win_record_error(ERROR_FILE_NOT_FOUND);
         return NULL;
     }
     wchar_t* wname = __koral_utf8_to_wide(program);
@@ -3700,9 +4297,13 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
                 wcwd = __koral_utf8_to_wide(cwd);
             } else {
                 wcwd = (wchar_t*)malloc((MAX_PATH * 4) * sizeof(wchar_t));
-                if (wcwd && GetCurrentDirectoryW(MAX_PATH * 4, wcwd) == 0) {
+                if (!wcwd) {
+                    __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+                } else if (GetCurrentDirectoryW(MAX_PATH * 4, wcwd) == 0) {
+                    DWORD error = GetLastError();
                     free(wcwd);
                     wcwd = NULL;
+                    __koral_win_record_error(error);
                 }
             }
             if (wcwd) {
@@ -3725,13 +4326,20 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
         }
         if (!wpathext) {
             free(wname);
-            errno = ENOMEM;
+            if (__koral_system_error_latest_domain()
+                    == KORAL_SYSTEM_ERROR_DOMAIN_NONE) {
+                __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+            }
             return NULL;
         }
         char* result = koral_win_try_program_candidates(NULL, norm, wpathext);
         free(wpathext);
         free(wname);
-        if (!result) errno = ENOENT;
+        if (!result
+                && __koral_system_error_latest_domain()
+                    == KORAL_SYSTEM_ERROR_DOMAIN_NONE) {
+            __koral_win_record_error(ERROR_FILE_NOT_FOUND);
+        }
         return result;
     }
 
@@ -3744,7 +4352,10 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
     if (!wpathext) {
         free(wpath);
         free(wname);
-        errno = ENOMEM;
+        if (__koral_system_error_latest_domain()
+                == KORAL_SYSTEM_ERROR_DOMAIN_NONE) {
+            __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+        }
         return NULL;
     }
 
@@ -3804,7 +4415,10 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
     free(wpath);
     free(wpathext);
     free(wname);
-    errno = ENOENT;
+    if (__koral_system_error_latest_domain()
+            == KORAL_SYSTEM_ERROR_DOMAIN_NONE) {
+        __koral_win_record_error(ERROR_FILE_NOT_FOUND);
+    }
     return NULL;
 }
 
@@ -3813,6 +4427,7 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
 static char* __koral_resolve_program(const char* program, char* const* envp, const char* cwd) {
     if (!program || !program[0]) {
         errno = ENOENT;
+        __koral_errno_record_error(errno);
         return NULL;
     }
     if (strchr(program, '/')) {
@@ -3827,9 +4442,12 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
         }
         struct stat st;
         if (stat(target, &st) == 0 && !S_ISDIR(st.st_mode) && access(target, X_OK) == 0) {
-            return strdup(program);
+            char* result = strdup(program);
+            if (!result) __koral_errno_record_error(ENOMEM);
+            return result;
         }
         errno = (stat(target, &st) == 0) ? EACCES : ENOENT;
+        __koral_errno_record_error(errno);
         return NULL;
     }
 
@@ -3887,7 +4505,9 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
                     // absolute hit (or an explicitly relative direct path
                     // above) is an implicit lookup result.
                     if (candidate[0] == '/') {
-                        return strdup(candidate);
+                        char* result = strdup(candidate);
+                        if (!result) __koral_errno_record_error(ENOMEM);
+                        return result;
                     }
                     saw_eacces = 1;
                 } else {
@@ -3901,6 +4521,7 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
         p = sep + 1;
     }
     errno = saw_eacces ? EACCES : ENOENT;
+    __koral_errno_record_error(errno);
     return NULL;
 }
 
@@ -4042,6 +4663,9 @@ static int koral_process_handle_signal(DWORD pid, int signal) {
             // TerminateProcess on an already-exited process reports success,
             // which is exactly the "already exited => OK" contract.
             rc = TerminateProcess(g_koral_process_handles[i].handle, 1) ? 0 : -1;
+            if (rc < 0) {
+                __koral_win_record_error(GetLastError());
+            }
             break;
         }
     }
@@ -4120,12 +4744,17 @@ int32_t __koral_waitpid(uint32_t pid) {
         h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
     }
     if (h == NULL) {
+        __koral_win_record_error(GetLastError());
         return -1;
     }
     DWORD wait_result = WaitForSingleObject(h, 0);
+    DWORD error = wait_result == WAIT_FAILED ? GetLastError() : 0;
     CloseHandle(h);
     (void)__koral_process_release_poll_source(pid);
-    if (wait_result != WAIT_OBJECT_0) return -1;
+    if (wait_result != WAIT_OBJECT_0) {
+        __koral_win_record_error(error);
+        return -1;
+    }
     return 0;
 #else
     int status;
@@ -4135,9 +4764,11 @@ int32_t __koral_waitpid(uint32_t pid) {
     } while (waited < 0 && errno == EINTR);
     if (waited == 0) {
         errno = EAGAIN;
+        __koral_errno_record_error(errno);
         return -1;
     }
     if (waited < 0) {
+        __koral_errno_record_error(errno);
         return -1;
     }
     (void)__koral_process_release_poll_source(pid);
@@ -4154,15 +4785,22 @@ int32_t __koral_waitpid_full(uint32_t pid, int32_t* exit_code, int32_t* signal_n
     if (h == NULL) {
         h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, (DWORD)pid);
     }
-    if (h == NULL) return -1;
+    if (h == NULL) {
+        __koral_win_record_error(GetLastError());
+        return -1;
+    }
     DWORD wait_result = WaitForSingleObject(h, 0);
     if (wait_result != WAIT_OBJECT_0) {
+        DWORD error = GetLastError();
         CloseHandle(h);
+        __koral_win_record_error(error);
         return -1;
     }
     DWORD code;
     if (!GetExitCodeProcess(h, &code)) {
+        DWORD error = GetLastError();
         CloseHandle(h);
+        __koral_win_record_error(error);
         return -1;
     }
     if (out_maxrss_bytes != NULL) {
@@ -4187,9 +4825,11 @@ int32_t __koral_waitpid_full(uint32_t pid, int32_t* exit_code, int32_t* signal_n
     } while (waited < 0 && errno == EINTR);
     if (waited == 0) {
         errno = EAGAIN;
+        __koral_errno_record_error(errno);
         return -1;
     }
     if (waited < 0) {
+        __koral_errno_record_error(errno);
         return -1;
     }
     if (WIFEXITED(status)) {
@@ -4217,7 +4857,10 @@ int32_t __koral_try_waitpid(uint32_t pid, int32_t* exit_code, int32_t* signal_nu
     if (h == NULL) {
         h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, (DWORD)pid);
     }
-    if (h == NULL) return -1;
+    if (h == NULL) {
+        __koral_win_record_error(GetLastError());
+        return -1;
+    }
 
     DWORD wait_result = WaitForSingleObject(h, 0);
     if (wait_result == WAIT_TIMEOUT) {
@@ -4227,21 +4870,25 @@ int32_t __koral_try_waitpid(uint32_t pid, int32_t* exit_code, int32_t* signal_nu
         return 0;  // still running
     }
     if (wait_result != WAIT_OBJECT_0) {
+        DWORD error = GetLastError();
         if (using_registry_handle) {
             koral_process_handle_close((DWORD)pid);
         } else {
             CloseHandle(h);
         }
+        __koral_win_record_error(error);
         return -1;
     }
 
     DWORD code;
     if (!GetExitCodeProcess(h, &code)) {
+        DWORD error = GetLastError();
         if (using_registry_handle) {
             koral_process_handle_close((DWORD)pid);
         } else {
             CloseHandle(h);
         }
+        __koral_win_record_error(error);
         return -1;
     }
 
@@ -4268,7 +4915,10 @@ int32_t __koral_try_waitpid(uint32_t pid, int32_t* exit_code, int32_t* signal_nu
     int status;
     struct rusage ru;
     pid_t result = wait4((pid_t)pid, &status, WNOHANG, &ru);
-    if (result < 0) return -1;
+    if (result < 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     if (result == 0) return 0;  // still running
     if (WIFEXITED(status)) {
         *exit_code = (int32_t)WEXITSTATUS(status);
@@ -4356,6 +5006,7 @@ static int __koral_win_create_overlapped_pipe(
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
         1, 4096, 4096, 0, security);
     if (server == INVALID_HANDLE_VALUE) {
+        __koral_win_record_error(GetLastError());
         return 0;
     }
     HANDLE client = CreateFileW(
@@ -4363,18 +5014,24 @@ static int __koral_win_create_overlapped_pipe(
         0, security, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL, NULL);
     if (client == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
         CloseHandle(server);
+        __koral_win_record_error(error);
         return 0;
     }
     if (!ConnectNamedPipe(server, NULL) &&
         GetLastError() != ERROR_PIPE_CONNECTED) {
+        DWORD error = GetLastError();
         CloseHandle(client);
         CloseHandle(server);
+        __koral_win_record_error(error);
         return 0;
     }
     if (!SetHandleInformation(server, HANDLE_FLAG_INHERIT, 0)) {
+        DWORD error = GetLastError();
         CloseHandle(client);
         CloseHandle(server);
+        __koral_win_record_error(error);
         return 0;
     }
     *parent = server;
@@ -4408,28 +5065,28 @@ int32_t __koral_spawn(
     if (stdin_mode == 1) {
         if (!__koral_win_create_overlapped_pipe(
                 &stdin_write, &stdin_read, 0, &sa)) {
-            __koral_win_record_error(GetLastError());
             return -1;
         }
     }
     if (stdout_mode == 1) {
         if (!__koral_win_create_overlapped_pipe(
                 &stdout_read, &stdout_write, 1, &sa)) {
-            __koral_win_record_error(GetLastError());
             goto fail;
         }
     }
     if (stderr_mode == 1) {
         if (!__koral_win_create_overlapped_pipe(
                 &stderr_read, &stderr_write, 1, &sa)) {
-            __koral_win_record_error(GetLastError());
             goto fail;
         }
     }
     // Mode 3: DuplicateHandle from the caller-provided CRT fd (inheritable copy)
     if (stdin_mode == 3) {
         HANDLE src = (HANDLE)_get_osfhandle(stdin_fd_in);
-        if (src == INVALID_HANDLE_VALUE) goto fail;
+        if (src == INVALID_HANDLE_VALUE) {
+            __koral_win_record_error(ERROR_INVALID_HANDLE);
+            goto fail;
+        }
         if (!DuplicateHandle(GetCurrentProcess(), src,
                              GetCurrentProcess(), &stdin_file,
                              0, TRUE, DUPLICATE_SAME_ACCESS)) {
@@ -4439,7 +5096,10 @@ int32_t __koral_spawn(
     }
     if (stdout_mode == 3) {
         HANDLE src = (HANDLE)_get_osfhandle(stdout_fd_in);
-        if (src == INVALID_HANDLE_VALUE) goto fail;
+        if (src == INVALID_HANDLE_VALUE) {
+            __koral_win_record_error(ERROR_INVALID_HANDLE);
+            goto fail;
+        }
         if (!DuplicateHandle(GetCurrentProcess(), src,
                              GetCurrentProcess(), &stdout_file,
                              0, TRUE, DUPLICATE_SAME_ACCESS)) {
@@ -4449,7 +5109,10 @@ int32_t __koral_spawn(
     }
     if (stderr_mode == 3) {
         HANDLE src = (HANDLE)_get_osfhandle(stderr_fd_in);
-        if (src == INVALID_HANDLE_VALUE) goto fail;
+        if (src == INVALID_HANDLE_VALUE) {
+            __koral_win_record_error(ERROR_INVALID_HANDLE);
+            goto fail;
+        }
         if (!DuplicateHandle(GetCurrentProcess(), src,
                              GetCurrentProcess(), &stderr_file,
                              0, TRUE, DUPLICATE_SAME_ACCESS)) {
@@ -4509,6 +5172,7 @@ int32_t __koral_spawn(
         }
         env_block = (wchar_t*)malloc(total * sizeof(wchar_t));
         if (!env_block) {
+            __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
             free(wcmdline);
             free(wprogram);
             free(wwork_dir);
@@ -4598,8 +5262,28 @@ int32_t __koral_spawn(
         }
     }
     if (!wmodule) {
-        __koral_win_record_error(ERROR_FILE_NOT_FOUND);
-        win_spawn_code = -2;
+        int32_t domain = __koral_system_error_latest_domain();
+        if (domain == KORAL_SYSTEM_ERROR_DOMAIN_NONE) {
+            __koral_win_record_error(ERROR_FILE_NOT_FOUND);
+            domain = KORAL_SYSTEM_ERROR_DOMAIN_WIN32;
+        } else if (domain == KORAL_SYSTEM_ERROR_DOMAIN_ERRNO) {
+            win_spawn_code =
+                (s_errno_last_error == ENOENT) ? -2
+              : (s_errno_last_error == EACCES || s_errno_last_error == EPERM) ? -3
+              : -1;
+        } else if (domain == KORAL_SYSTEM_ERROR_DOMAIN_WIN32) {
+            win_spawn_code =
+                (s_win32_last_error == ERROR_FILE_NOT_FOUND
+                 || s_win32_last_error == ERROR_PATH_NOT_FOUND) ? -2
+              : (s_win32_last_error == ERROR_ACCESS_DENIED) ? -3
+              : -1;
+        }
+        if (domain == KORAL_SYSTEM_ERROR_DOMAIN_WIN32
+                && win_spawn_code == -1
+                && (s_win32_last_error == ERROR_FILE_NOT_FOUND
+                    || s_win32_last_error == ERROR_PATH_NOT_FOUND)) {
+            win_spawn_code = -2;
+        }
         free(wcmdline);
         free(wprogram);
         free(wwork_dir);
@@ -4635,7 +5319,14 @@ int32_t __koral_spawn(
             }
             wchar_t sysdir[MAX_PATH * 4];
             if (GetSystemDirectoryW(sysdir, MAX_PATH * 4) == 0) {
-                sysdir[0] = L'\0';
+                DWORD error = GetLastError();
+                __koral_win_record_error(error);
+                free(wcmdline);
+                free(wprogram);
+                free(wmodule);
+                free(wwork_dir);
+                if (env_block) free(env_block);
+                goto fail;
             }
             _snwprintf(wcmd_exe, MAX_PATH * 8, L"%s\\cmd.exe", sysdir);
             char body[32768];
@@ -4655,6 +5346,7 @@ int32_t __koral_spawn(
             size_t need = wcslen(wcmd_exe) + wcslen(wbody) + 16;
             wchar_t* wline = (wchar_t*)malloc(need * sizeof(wchar_t));
             if (!wline) {
+                __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
                 free(wbody);
                 free(wcmdline); free(wprogram); free(wmodule);
                 free(wwork_dir);
@@ -4699,10 +5391,44 @@ int32_t __koral_spawn(
     if (stderr_file != INVALID_HANDLE_VALUE) CloseHandle(stderr_file);
     CloseHandle(pi.hThread);
 
+    int parent_stdin_fd = -1;
+    int parent_stdout_fd = -1;
+    int parent_stderr_fd = -1;
+    int conversion_error = 0;
+    if (stdin_mode == 1) {
+        parent_stdin_fd = _open_osfhandle((intptr_t)stdin_write, 0);
+        if (parent_stdin_fd >= 0) stdin_write = INVALID_HANDLE_VALUE;
+        else conversion_error = errno == 0 ? EMFILE : errno;
+    }
+    if (!conversion_error && stdout_mode == 1) {
+        parent_stdout_fd =
+            _open_osfhandle((intptr_t)stdout_read, _O_RDONLY);
+        if (parent_stdout_fd >= 0) stdout_read = INVALID_HANDLE_VALUE;
+        else conversion_error = errno == 0 ? EMFILE : errno;
+    }
+    if (!conversion_error && stderr_mode == 1) {
+        parent_stderr_fd =
+            _open_osfhandle((intptr_t)stderr_read, _O_RDONLY);
+        if (parent_stderr_fd >= 0) stderr_read = INVALID_HANDLE_VALUE;
+        else conversion_error = errno == 0 ? EMFILE : errno;
+    }
+    if (conversion_error) {
+        __koral_errno_record_error(conversion_error);
+        if (parent_stdin_fd >= 0) _close(parent_stdin_fd);
+        if (parent_stdout_fd >= 0) _close(parent_stdout_fd);
+        if (parent_stderr_fd >= 0) _close(parent_stderr_fd);
+        if (stdin_write != INVALID_HANDLE_VALUE) CloseHandle(stdin_write);
+        if (stdout_read != INVALID_HANDLE_VALUE) CloseHandle(stdout_read);
+        if (stderr_read != INVALID_HANDLE_VALUE) CloseHandle(stderr_read);
+        (void)TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        return -1;
+    }
+
     out->pid = (uint32_t)pi.dwProcessId;
-    out->stdin_fd = (stdin_mode == 1) ? _open_osfhandle((intptr_t)stdin_write, 0) : -1;
-    out->stdout_fd = (stdout_mode == 1) ? _open_osfhandle((intptr_t)stdout_read, _O_RDONLY) : -1;
-    out->stderr_fd = (stderr_mode == 1) ? _open_osfhandle((intptr_t)stderr_read, _O_RDONLY) : -1;
+    out->stdin_fd = parent_stdin_fd;
+    out->stdout_fd = parent_stdout_fd;
+    out->stderr_fd = parent_stderr_fd;
 
     // Keep child process handles keyed by pid to avoid OpenProcess(pid) races
     // when short-lived children exit before polling observes them.
@@ -4743,10 +5469,14 @@ int32_t __koral_spawn(
     int stdout_file = -1;
     int stderr_file = -1;
     int null_fd = -1;
+    int spawn_err = 0;
 
     // Create pipes as needed
     if (stdin_mode == 1) {
-        if (pipe(stdin_pipe) < 0) return -1;
+        if (pipe(stdin_pipe) < 0) {
+            spawn_err = errno;
+            goto fail;
+        }
     }
     if (stdout_mode == 1) {
         if (pipe(stdout_pipe) < 0) goto fail;
@@ -4776,7 +5506,11 @@ int32_t __koral_spawn(
 
     // Build null-terminated argv array
     char** child_argv = (char**)malloc((argc + 1) * sizeof(char*));
-    if (!child_argv) goto fail;
+    if (!child_argv) {
+        spawn_err = ENOMEM;
+        errno = spawn_err;
+        goto fail;
+    }
     for (int i = 0; i < argc; i++) {
         child_argv[i] = (char*)argv[i];
     }
@@ -4788,7 +5522,12 @@ int32_t __koral_spawn(
     char** child_envp = NULL;
     if (envc >= 0) {
         child_envp = (char**)malloc((envc + 1) * sizeof(char*));
-        if (!child_envp) { free(child_argv); goto fail; }
+        if (!child_envp) {
+            spawn_err = ENOMEM;
+            errno = spawn_err;
+            free(child_argv);
+            goto fail;
+        }
         for (int i = 0; i < envc; i++) {
             child_envp[i] = (char*)envp[i];
         }
@@ -4811,7 +5550,6 @@ int32_t __koral_spawn(
     // Use fork+exec if cwd is set (posix_spawn_file_actions_addchdir_np
     // is not portable), otherwise use posix_spawn
     pid_t child_pid;
-    int spawn_err = 0;
 
     if (use_cwd) {
         // fork+exec approach for cwd support. A CLOEXEC error pipe carries the
@@ -4853,17 +5591,18 @@ int32_t __koral_spawn(
             signal(SIGPIPE, SIG_DFL);
             int report_fd = err_pipe[1];
             close(err_pipe[0]);
+#define KORAL_SPAWN_CHILD_FAIL(errn) \
+    do { int e_ = (errn); (void)!write(report_fd, &e_, sizeof(e_)); _exit(127); } while (0)
             // Keep the report fd clear of the stdio descriptors the code below
             // rewires, in case the parent came in with one of them closed.
             if (report_fd >= 0 && report_fd <= STDERR_FILENO) {
                 int high = fcntl(report_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-                if (high >= 0) {
-                    close(report_fd);
-                    report_fd = high;
+                if (high < 0) {
+                    KORAL_SPAWN_CHILD_FAIL(errno);
                 }
+                close(report_fd);
+                report_fd = high;
             }
-#define KORAL_SPAWN_CHILD_FAIL(errn) \
-    do { int e_ = (errn); (void)!write(report_fd, &e_, sizeof(e_)); _exit(127); } while (0)
             // No setpgid: the child stays in the parent's process group --
             // the Go/Rust default, and what the posix_spawn path above
             // already does. Kill and memory accounting walk the parent-child
@@ -4872,41 +5611,51 @@ int32_t __koral_spawn(
 
             // Set up stdin
             if (stdin_mode == 1) {
-                dup2(stdin_pipe[0], STDIN_FILENO);
+                if (dup2(stdin_pipe[0], STDIN_FILENO) < 0)
+                    KORAL_SPAWN_CHILD_FAIL(errno);
                 close(stdin_pipe[0]);
                 close(stdin_pipe[1]);
             } else if (stdin_mode == 2) {
-                dup2(null_fd, STDIN_FILENO);
+                if (dup2(null_fd, STDIN_FILENO) < 0)
+                    KORAL_SPAWN_CHILD_FAIL(errno);
             } else if (stdin_mode == 3) {
-                dup2(stdin_file, STDIN_FILENO);
+                if (dup2(stdin_file, STDIN_FILENO) < 0)
+                    KORAL_SPAWN_CHILD_FAIL(errno);
                 close(stdin_file);
             }
 
             // Set up stdout
             if (stdout_mode == 1) {
-                dup2(stdout_pipe[1], STDOUT_FILENO);
+                if (dup2(stdout_pipe[1], STDOUT_FILENO) < 0)
+                    KORAL_SPAWN_CHILD_FAIL(errno);
                 close(stdout_pipe[0]);
                 close(stdout_pipe[1]);
             } else if (stdout_mode == 2) {
-                dup2(null_fd, STDOUT_FILENO);
+                if (dup2(null_fd, STDOUT_FILENO) < 0)
+                    KORAL_SPAWN_CHILD_FAIL(errno);
             } else if (stdout_mode == 3) {
-                dup2(stdout_file, STDOUT_FILENO);
+                if (dup2(stdout_file, STDOUT_FILENO) < 0)
+                    KORAL_SPAWN_CHILD_FAIL(errno);
                 close(stdout_file);
             }
 
             // Set up stderr
             if (stderr_mode == 1) {
-                dup2(stderr_pipe[1], STDERR_FILENO);
+                if (dup2(stderr_pipe[1], STDERR_FILENO) < 0)
+                    KORAL_SPAWN_CHILD_FAIL(errno);
                 close(stderr_pipe[0]);
                 close(stderr_pipe[1]);
             } else if (stderr_mode == 2) {
-                dup2(null_fd, STDERR_FILENO);
+                if (dup2(null_fd, STDERR_FILENO) < 0)
+                    KORAL_SPAWN_CHILD_FAIL(errno);
             } else if (stderr_mode == 3) {
-                dup2(stderr_file, STDERR_FILENO);
+                if (dup2(stderr_file, STDERR_FILENO) < 0)
+                    KORAL_SPAWN_CHILD_FAIL(errno);
                 close(stderr_file);
             } else if (stderr_mode == 4) {
                 // ToStdout: 与 stdout 同管道合流。
-                dup2(STDOUT_FILENO, STDERR_FILENO);
+                if (dup2(STDOUT_FILENO, STDERR_FILENO) < 0)
+                    KORAL_SPAWN_CHILD_FAIL(errno);
             }
 
             if (null_fd >= 0) close(null_fd);
@@ -4920,7 +5669,11 @@ int32_t __koral_spawn(
         // exec closes the pipe end (CLOEXEC) and read() returns 0.
         close(err_pipe[1]);
         int child_err = 0;
-        ssize_t nread = read(err_pipe[0], &child_err, sizeof(child_err));
+        ssize_t nread;
+        do {
+            nread = read(
+                err_pipe[0], &child_err, sizeof(child_err));
+        } while (nread < 0 && errno == EINTR);
         close(err_pipe[0]);
         if (nread == (ssize_t)sizeof(child_err)) {
             spawn_err = child_err;
@@ -4930,12 +5683,27 @@ int32_t __koral_spawn(
             free(resolved_program);
             goto fail;
         }
+        if (nread != 0) {
+            spawn_err = nread < 0 ? errno : EIO;
+            (void)kill(child_pid, SIGKILL);
+            (void)waitpid(child_pid, NULL, 0);
+            free(child_argv);
+            if (child_envp) free(child_envp);
+            free(resolved_program);
+            goto fail;
+        }
     } else {
         // posix_spawn approach (more efficient, no fork overhead)
         posix_spawn_file_actions_t actions;
         posix_spawnattr_t attr;
-        posix_spawn_file_actions_init(&actions);
-        posix_spawnattr_init(&attr);
+        int actions_ready = 0;
+        int attr_ready = 0;
+        spawn_err = posix_spawn_file_actions_init(&actions);
+        if (spawn_err != 0) goto posix_spawn_fail;
+        actions_ready = 1;
+        spawn_err = posix_spawnattr_init(&attr);
+        if (spawn_err != 0) goto posix_spawn_fail;
+        attr_ready = 1;
 
         // No POSIX_SPAWN_SETPGROUP: the child stays in the parent's process
         // group (Go/Rust default; see the fork path's note).
@@ -4946,50 +5714,93 @@ int32_t __koral_spawn(
         sigset_t sigdefault;
         sigemptyset(&sigdefault);
         sigaddset(&sigdefault, SIGPIPE);
-        posix_spawnattr_setsigdefault(&attr, &sigdefault);
-        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+        spawn_err = posix_spawnattr_setsigdefault(&attr, &sigdefault);
+        if (spawn_err != 0) goto posix_spawn_fail;
+        spawn_err = posix_spawnattr_setflags(
+            &attr, POSIX_SPAWN_SETSIGDEF);
+        if (spawn_err != 0) goto posix_spawn_fail;
 
         // stdin
         if (stdin_mode == 1) {
-            posix_spawn_file_actions_adddup2(&actions, stdin_pipe[0], STDIN_FILENO);
-            posix_spawn_file_actions_addclose(&actions, stdin_pipe[0]);
-            posix_spawn_file_actions_addclose(&actions, stdin_pipe[1]);
+            spawn_err = posix_spawn_file_actions_adddup2(
+                &actions, stdin_pipe[0], STDIN_FILENO);
+            if (spawn_err != 0) goto posix_spawn_fail;
+            spawn_err = posix_spawn_file_actions_addclose(
+                &actions, stdin_pipe[0]);
+            if (spawn_err != 0) goto posix_spawn_fail;
+            spawn_err = posix_spawn_file_actions_addclose(
+                &actions, stdin_pipe[1]);
+            if (spawn_err != 0) goto posix_spawn_fail;
         } else if (stdin_mode == 2) {
-            posix_spawn_file_actions_adddup2(&actions, null_fd, STDIN_FILENO);
+            spawn_err = posix_spawn_file_actions_adddup2(
+                &actions, null_fd, STDIN_FILENO);
+            if (spawn_err != 0) goto posix_spawn_fail;
         } else if (stdin_mode == 3) {
-            posix_spawn_file_actions_adddup2(&actions, stdin_file, STDIN_FILENO);
-            posix_spawn_file_actions_addclose(&actions, stdin_file);
+            spawn_err = posix_spawn_file_actions_adddup2(
+                &actions, stdin_file, STDIN_FILENO);
+            if (spawn_err != 0) goto posix_spawn_fail;
+            spawn_err = posix_spawn_file_actions_addclose(
+                &actions, stdin_file);
+            if (spawn_err != 0) goto posix_spawn_fail;
         }
 
         // stdout
         if (stdout_mode == 1) {
-            posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
-            posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
-            posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
+            spawn_err = posix_spawn_file_actions_adddup2(
+                &actions, stdout_pipe[1], STDOUT_FILENO);
+            if (spawn_err != 0) goto posix_spawn_fail;
+            spawn_err = posix_spawn_file_actions_addclose(
+                &actions, stdout_pipe[0]);
+            if (spawn_err != 0) goto posix_spawn_fail;
+            spawn_err = posix_spawn_file_actions_addclose(
+                &actions, stdout_pipe[1]);
+            if (spawn_err != 0) goto posix_spawn_fail;
         } else if (stdout_mode == 2) {
-            posix_spawn_file_actions_adddup2(&actions, null_fd, STDOUT_FILENO);
+            spawn_err = posix_spawn_file_actions_adddup2(
+                &actions, null_fd, STDOUT_FILENO);
+            if (spawn_err != 0) goto posix_spawn_fail;
         } else if (stdout_mode == 3) {
-            posix_spawn_file_actions_adddup2(&actions, stdout_file, STDOUT_FILENO);
-            posix_spawn_file_actions_addclose(&actions, stdout_file);
+            spawn_err = posix_spawn_file_actions_adddup2(
+                &actions, stdout_file, STDOUT_FILENO);
+            if (spawn_err != 0) goto posix_spawn_fail;
+            spawn_err = posix_spawn_file_actions_addclose(
+                &actions, stdout_file);
+            if (spawn_err != 0) goto posix_spawn_fail;
         }
 
         // stderr
         if (stderr_mode == 1) {
-            posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1], STDERR_FILENO);
-            posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]);
-            posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
+            spawn_err = posix_spawn_file_actions_adddup2(
+                &actions, stderr_pipe[1], STDERR_FILENO);
+            if (spawn_err != 0) goto posix_spawn_fail;
+            spawn_err = posix_spawn_file_actions_addclose(
+                &actions, stderr_pipe[0]);
+            if (spawn_err != 0) goto posix_spawn_fail;
+            spawn_err = posix_spawn_file_actions_addclose(
+                &actions, stderr_pipe[1]);
+            if (spawn_err != 0) goto posix_spawn_fail;
         } else if (stderr_mode == 2) {
-            posix_spawn_file_actions_adddup2(&actions, null_fd, STDERR_FILENO);
+            spawn_err = posix_spawn_file_actions_adddup2(
+                &actions, null_fd, STDERR_FILENO);
+            if (spawn_err != 0) goto posix_spawn_fail;
         } else if (stderr_mode == 4) {
             // ToStdout: 与 stdout 同管道合流。
-            posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+            spawn_err = posix_spawn_file_actions_adddup2(
+                &actions, STDOUT_FILENO, STDERR_FILENO);
+            if (spawn_err != 0) goto posix_spawn_fail;
         } else if (stderr_mode == 3) {
-            posix_spawn_file_actions_adddup2(&actions, stderr_file, STDERR_FILENO);
-            posix_spawn_file_actions_addclose(&actions, stderr_file);
+            spawn_err = posix_spawn_file_actions_adddup2(
+                &actions, stderr_file, STDERR_FILENO);
+            if (spawn_err != 0) goto posix_spawn_fail;
+            spawn_err = posix_spawn_file_actions_addclose(
+                &actions, stderr_file);
+            if (spawn_err != 0) goto posix_spawn_fail;
         }
 
         if (null_fd >= 0) {
-            posix_spawn_file_actions_addclose(&actions, null_fd);
+            spawn_err = posix_spawn_file_actions_addclose(
+                &actions, null_fd);
+            if (spawn_err != 0) goto posix_spawn_fail;
         }
 
         // resolved_program always contains a '/', so posix_spawn never
@@ -4999,6 +5810,17 @@ int32_t __koral_spawn(
 
         posix_spawn_file_actions_destroy(&actions);
         posix_spawnattr_destroy(&attr);
+        goto posix_spawn_done;
+posix_spawn_fail:
+        if (attr_ready) posix_spawnattr_destroy(&attr);
+        if (actions_ready) posix_spawn_file_actions_destroy(&actions);
+        free(child_argv);
+        if (child_envp) free(child_envp);
+        free(resolved_program);
+        errno = spawn_err;
+        goto fail;
+posix_spawn_done:
+        (void)0;
     }
 
     free(child_argv);
@@ -5027,6 +5849,7 @@ int32_t __koral_spawn(
     return 0;
 
 fail:
+    int spawn_fail_errno = spawn_err != 0 ? spawn_err : errno;
     if (stdin_pipe[0] >= 0) close(stdin_pipe[0]);
     if (stdin_pipe[1] >= 0) close(stdin_pipe[1]);
     if (stdout_pipe[0] >= 0) close(stdout_pipe[0]);
@@ -5037,6 +5860,8 @@ fail:
     if (stdout_file >= 0) close(stdout_file);
     if (stderr_file >= 0) close(stderr_file);
     if (null_fd >= 0) close(null_fd);
+    errno = spawn_fail_errno;
+    __koral_errno_record_error(spawn_fail_errno);
     // Spawn error classification (Command.spawn 的 SpawnError 三分类）：
     // -2 = program not found, -3 = permission denied, -1 = other.
     if (errno == ENOENT) return -2;
@@ -5071,7 +5896,14 @@ static int dynbuf_append(DynBuf* b, const uint8_t* src, uint64_t n) {
         uint64_t new_cap = b->cap == 0 ? 4096 : b->cap;
         while (new_cap < b->len + n) new_cap *= 2;
         uint8_t* new_data = (uint8_t*)realloc(b->data, (size_t)new_cap);
-        if (!new_data) return -1;
+        if (!new_data) {
+#if defined(_WIN32) || defined(_WIN64)
+            __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+#else
+            __koral_errno_record_error(ENOMEM);
+#endif
+            return -1;
+        }
         b->data = new_data;
         b->cap = new_cap;
     }
@@ -8752,7 +9584,7 @@ int32_t __koral_spawn_concurrent(uint8_t** out_handle, uint64_t* out_tid,
 static int __koral_decode_sockaddr_portable(const uint8_t* addr, uint32_t addr_len,
                                            struct sockaddr_storage* out, socklen_t* out_len) {
     if (!addr || addr_len < 2 || !out || !out_len) {
-        errno = EINVAL;
+        __koral_winsock_record_error(WSAEINVAL);
         return -1;
     }
 
@@ -8761,7 +9593,7 @@ static int __koral_decode_sockaddr_portable(const uint8_t* addr, uint32_t addr_l
 
     if (family == (uint16_t)AF_INET) {
         if (addr_len < 8) {
-            errno = EINVAL;
+            __koral_winsock_record_error(WSAEINVAL);
             return -1;
         }
         struct sockaddr_in* sa = (struct sockaddr_in*)out;
@@ -8778,7 +9610,7 @@ static int __koral_decode_sockaddr_portable(const uint8_t* addr, uint32_t addr_l
 
     if (family == (uint16_t)AF_INET6) {
         if (addr_len < 24) {
-            errno = EINVAL;
+            __koral_winsock_record_error(WSAEINVAL);
             return -1;
         }
         struct sockaddr_in6* sa6 = (struct sockaddr_in6*)out;
@@ -8800,14 +9632,14 @@ static int __koral_decode_sockaddr_portable(const uint8_t* addr, uint32_t addr_l
         return 0;
     }
 
-    errno = EAFNOSUPPORT;
+    __koral_winsock_record_error(WSAEAFNOSUPPORT);
     return -1;
 }
 
 static int __koral_encode_sockaddr_portable(const struct sockaddr* sa, socklen_t sa_len,
                                            uint8_t* out, uint32_t* out_len) {
     if (!sa || !out_len) {
-        errno = EINVAL;
+        __koral_winsock_record_error(WSAEINVAL);
         return -1;
     }
 
@@ -8815,7 +9647,7 @@ static int __koral_encode_sockaddr_portable(const struct sockaddr* sa, socklen_t
         const struct sockaddr_in* in = (const struct sockaddr_in*)sa;
         uint32_t required = 16;
         if (*out_len < required || sa_len < (socklen_t)sizeof(struct sockaddr_in) || !out) {
-            errno = EINVAL;
+            __koral_winsock_record_error(WSAEINVAL);
             return -1;
         }
         memset(out, 0, required);
@@ -8833,7 +9665,7 @@ static int __koral_encode_sockaddr_portable(const struct sockaddr* sa, socklen_t
         const struct sockaddr_in6* in6 = (const struct sockaddr_in6*)sa;
         uint32_t required = 28;
         if (*out_len < required || sa_len < (socklen_t)sizeof(struct sockaddr_in6) || !out) {
-            errno = EINVAL;
+            __koral_winsock_record_error(WSAEINVAL);
             return -1;
         }
         memset(out, 0, required);
@@ -8852,7 +9684,7 @@ static int __koral_encode_sockaddr_portable(const struct sockaddr* sa, socklen_t
         return 0;
     }
 
-    errno = EAFNOSUPPORT;
+    __koral_winsock_record_error(WSAEAFNOSUPPORT);
     return -1;
 }
 
@@ -8874,7 +9706,7 @@ int64_t __koral_raw_socket_create(int32_t domain, int32_t type, int32_t protocol
     koral_ensure_wsa();
     SOCKET s = socket(domain, type, protocol);
     if (s == INVALID_SOCKET) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return (int64_t)s;
@@ -8882,7 +9714,7 @@ int64_t __koral_raw_socket_create(int32_t domain, int32_t type, int32_t protocol
 
 int32_t __koral_raw_socket_close(int64_t fd) {
     if (closesocket((SOCKET)fd) == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return 0;
@@ -8890,7 +9722,7 @@ int32_t __koral_raw_socket_close(int64_t fd) {
 
 int32_t __koral_socket_bind(int64_t fd, uint8_t* addr, uint32_t addr_len) {
     if (bind((SOCKET)fd, (const struct sockaddr*)addr, (int)addr_len) == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return 0;
@@ -8898,7 +9730,7 @@ int32_t __koral_socket_bind(int64_t fd, uint8_t* addr, uint32_t addr_len) {
 
 int32_t __koral_socket_listen(int64_t fd, int32_t backlog) {
     if (listen((SOCKET)fd, backlog) == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return 0;
@@ -8908,7 +9740,7 @@ int64_t __koral_raw_socket_accept(int64_t fd, uint8_t* addr_out, uint32_t* addr_
     int alen = addr_len_out ? (int)*addr_len_out : 0;
     SOCKET s = accept((SOCKET)fd, (struct sockaddr*)addr_out, addr_len_out ? &alen : NULL);
     if (s == INVALID_SOCKET) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     if (addr_len_out) *addr_len_out = (uint32_t)alen;
@@ -8917,7 +9749,7 @@ int64_t __koral_raw_socket_accept(int64_t fd, uint8_t* addr_out, uint32_t* addr_
 
 int32_t __koral_raw_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len) {
     if (connect((SOCKET)fd, (const struct sockaddr*)addr, (int)addr_len) == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return 0;
@@ -8938,7 +9770,7 @@ int64_t __koral_raw_socket_create_unix(void) {
     koral_ensure_wsa();
     SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s == INVALID_SOCKET) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return (int64_t)s;
@@ -8947,7 +9779,7 @@ int64_t __koral_raw_socket_create_unix(void) {
 static int32_t __koral_sockaddr_un(struct koral_sockaddr_un* out, int* out_len,
                                    const uint8_t* path, uint64_t path_len) {
     if (!out || !out_len || !path || path_len == 0 || path_len >= sizeof(out->sun_path)) {
-        errno = WSAENAMETOOLONG;
+        __koral_winsock_record_error(WSAENAMETOOLONG);
         return -1;
     }
     memset(out, 0, sizeof(*out));
@@ -8963,7 +9795,7 @@ int32_t __koral_socket_bind_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
     int len = 0;
     if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
     if (bind((SOCKET)fd, (const struct sockaddr*)&addr, len) == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return 0;
@@ -8974,7 +9806,7 @@ int32_t __koral_raw_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path
     int len = 0;
     if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
     if (connect((SOCKET)fd, (const struct sockaddr*)&addr, len) == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return 0;
@@ -8983,7 +9815,7 @@ int32_t __koral_raw_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path
 int64_t __koral_raw_socket_accept_unix(int64_t fd) {
     SOCKET s = accept((SOCKET)fd, NULL, NULL);
     if (s == INVALID_SOCKET) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return (int64_t)s;
@@ -8992,7 +9824,7 @@ int64_t __koral_raw_socket_accept_unix(int64_t fd) {
 int64_t __koral_raw_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
     int n = send((SOCKET)fd, (const char*)buf, (int)len, flags);
     if (n == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return (int64_t)n;
@@ -9001,7 +9833,7 @@ int64_t __koral_raw_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t 
 int64_t __koral_raw_socket_recv(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
     int n = recv((SOCKET)fd, (char*)buf, (int)len, flags);
     if (n == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return (int64_t)n;
@@ -9012,7 +9844,7 @@ int64_t __koral_raw_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
     int n = sendto((SOCKET)fd, (const char*)buf, (int)len, flags,
                    (const struct sockaddr*)addr, (int)addr_len);
     if (n == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return (int64_t)n;
@@ -9024,7 +9856,7 @@ int64_t __koral_raw_socket_recvfrom(int64_t fd, uint8_t* buf, uint64_t len,
     int n = recvfrom((SOCKET)fd, (char*)buf, (int)len, flags,
                      (struct sockaddr*)addr_out, addr_len_out ? &alen : NULL);
     if (n == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     if (addr_len_out) *addr_len_out = (uint32_t)alen;
@@ -9033,7 +9865,7 @@ int64_t __koral_raw_socket_recvfrom(int64_t fd, uint8_t* buf, uint64_t len,
 
 int32_t __koral_socket_shutdown(int64_t fd, int32_t how) {
     if (shutdown((SOCKET)fd, how) == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return 0;
@@ -9042,7 +9874,7 @@ int32_t __koral_socket_shutdown(int64_t fd, int32_t how) {
 int32_t __koral_socket_setsockopt(int64_t fd, int32_t level, int32_t optname,
                                 uint8_t* optval, uint32_t optlen) {
     if (setsockopt((SOCKET)fd, level, optname, (const char*)optval, (int)optlen) == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return 0;
@@ -9052,7 +9884,7 @@ int32_t __koral_socket_getsockopt(int64_t fd, int32_t level, int32_t optname,
                                 uint8_t* optval, uint32_t* optlen) {
     int olen = optlen ? (int)*optlen : 0;
     if (getsockopt((SOCKET)fd, level, optname, (char*)optval, &olen) == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     if (optlen) *optlen = (uint32_t)olen;
@@ -9085,59 +9917,103 @@ static int koral_keepalive_seconds(int64_t ms) {
 
 int32_t __koral_socket_set_keepalive(int64_t fd, int32_t on) {
     DWORD v = on ? 1 : 0;
-    return setsockopt((SOCKET)fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&v, sizeof(v)) == SOCKET_ERROR ? -1 : 0;
+    if (setsockopt(
+            (SOCKET)fd, SOL_SOCKET, SO_KEEPALIVE,
+            (const char*)&v, sizeof(v)) == SOCKET_ERROR) {
+        __koral_winsock_record_error(WSAGetLastError());
+        return -1;
+    }
+    return 0;
 }
 
 int32_t __koral_socket_get_keepalive(int64_t fd, int32_t* out_on) {
     DWORD v = 0;
     int l = (int)sizeof(v);
-    if (getsockopt((SOCKET)fd, SOL_SOCKET, SO_KEEPALIVE, (char*)&v, &l) == SOCKET_ERROR) return -1;
+    if (getsockopt(
+            (SOCKET)fd, SOL_SOCKET, SO_KEEPALIVE,
+            (char*)&v, &l) == SOCKET_ERROR) {
+        __koral_winsock_record_error(WSAGetLastError());
+        return -1;
+    }
     *out_on = v ? 1 : 0;
     return 0;
 }
 
 int32_t __koral_socket_set_keepalive_idle_ms(int64_t fd, int64_t ms) {
     DWORD v = (DWORD)koral_keepalive_seconds(ms);
-    return setsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPIDLE, (const char*)&v, sizeof(v)) == SOCKET_ERROR ? -1 : 0;
+    if (setsockopt(
+            (SOCKET)fd, IPPROTO_TCP, TCP_KEEPIDLE,
+            (const char*)&v, sizeof(v)) == SOCKET_ERROR) {
+        __koral_winsock_record_error(WSAGetLastError());
+        return -1;
+    }
+    return 0;
 }
 
 int32_t __koral_socket_get_keepalive_idle_ms(int64_t fd, int64_t* out_ms) {
     DWORD v = 0;
     int l = (int)sizeof(v);
-    if (getsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPIDLE, (char*)&v, &l) == SOCKET_ERROR) return -1;
+    if (getsockopt(
+            (SOCKET)fd, IPPROTO_TCP, TCP_KEEPIDLE,
+            (char*)&v, &l) == SOCKET_ERROR) {
+        __koral_winsock_record_error(WSAGetLastError());
+        return -1;
+    }
     *out_ms = (int64_t)v * 1000;
     return 0;
 }
 
 int32_t __koral_socket_set_keepalive_interval_ms(int64_t fd, int64_t ms) {
     DWORD v = (DWORD)koral_keepalive_seconds(ms);
-    return setsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPINTVL, (const char*)&v, sizeof(v)) == SOCKET_ERROR ? -1 : 0;
+    if (setsockopt(
+            (SOCKET)fd, IPPROTO_TCP, TCP_KEEPINTVL,
+            (const char*)&v, sizeof(v)) == SOCKET_ERROR) {
+        __koral_winsock_record_error(WSAGetLastError());
+        return -1;
+    }
+    return 0;
 }
 
 int32_t __koral_socket_get_keepalive_interval_ms(int64_t fd, int64_t* out_ms) {
     DWORD v = 0;
     int l = (int)sizeof(v);
-    if (getsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPINTVL, (char*)&v, &l) == SOCKET_ERROR) return -1;
+    if (getsockopt(
+            (SOCKET)fd, IPPROTO_TCP, TCP_KEEPINTVL,
+            (char*)&v, &l) == SOCKET_ERROR) {
+        __koral_winsock_record_error(WSAGetLastError());
+        return -1;
+    }
     *out_ms = (int64_t)v * 1000;
     return 0;
 }
 
 int32_t __koral_socket_set_keepalive_count(int64_t fd, int32_t count) {
     DWORD v = (count <= 0) ? 1 : (DWORD)count;
-    return setsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPCNT, (const char*)&v, sizeof(v)) == SOCKET_ERROR ? -1 : 0;
+    if (setsockopt(
+            (SOCKET)fd, IPPROTO_TCP, TCP_KEEPCNT,
+            (const char*)&v, sizeof(v)) == SOCKET_ERROR) {
+        __koral_winsock_record_error(WSAGetLastError());
+        return -1;
+    }
+    return 0;
 }
 
 int32_t __koral_socket_get_keepalive_count(int64_t fd, int32_t* out_count) {
     DWORD v = 0;
     int l = (int)sizeof(v);
-    if (getsockopt((SOCKET)fd, IPPROTO_TCP, TCP_KEEPCNT, (char*)&v, &l) == SOCKET_ERROR) return -1;
+    if (getsockopt(
+            (SOCKET)fd, IPPROTO_TCP, TCP_KEEPCNT,
+            (char*)&v, &l) == SOCKET_ERROR) {
+        __koral_winsock_record_error(WSAGetLastError());
+        return -1;
+    }
     *out_count = (int32_t)v;
     return 0;
 }
 int32_t __koral_socket_getsockname(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_out) {
     int alen = addr_len_out ? (int)*addr_len_out : 0;
     if (getsockname((SOCKET)fd, (struct sockaddr*)addr_out, &alen) == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     if (addr_len_out) *addr_len_out = (uint32_t)alen;
@@ -9147,7 +10023,7 @@ int32_t __koral_socket_getsockname(int64_t fd, uint8_t* addr_out, uint32_t* addr
 int32_t __koral_socket_getpeername(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_out) {
     int alen = addr_len_out ? (int)*addr_len_out : 0;
     if (getpeername((SOCKET)fd, (struct sockaddr*)addr_out, &alen) == SOCKET_ERROR) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     if (addr_len_out) *addr_len_out = (uint32_t)alen;
@@ -9275,12 +10151,17 @@ static int __koral_encode_sockaddr_portable(const struct sockaddr* sa, socklen_t
 
 int64_t __koral_raw_socket_create(int32_t domain, int32_t type, int32_t protocol) {
     int s = socket(domain, type, protocol);
-    if (s < 0) return -1;
+    if (s < 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     return (int64_t)s;
 }
 
 int32_t __koral_raw_socket_close(int64_t fd) {
-    return close((int)fd) == 0 ? 0 : -1;
+    int rc = close((int)fd);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_socket_bind(int64_t fd, uint8_t* addr, uint32_t addr_len) {
@@ -9289,18 +10170,26 @@ int32_t __koral_socket_bind(int64_t fd, uint8_t* addr, uint32_t addr_len) {
     if (__koral_decode_sockaddr_portable(addr, addr_len, &native_addr, &native_len) != 0) {
         return -1;
     }
-    return bind((int)fd, (const struct sockaddr*)&native_addr, native_len) == 0 ? 0 : -1;
+    int rc = bind(
+        (int)fd, (const struct sockaddr*)&native_addr, native_len);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_socket_listen(int64_t fd, int32_t backlog) {
-    return listen((int)fd, backlog) == 0 ? 0 : -1;
+    int rc = listen((int)fd, backlog);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int64_t __koral_raw_socket_accept(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_out) {
     struct sockaddr_storage native_addr;
     socklen_t alen = (socklen_t)sizeof(native_addr);
     int s = accept((int)fd, (struct sockaddr*)&native_addr, &alen);
-    if (s < 0) return -1;
+    if (s < 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     if (addr_out && addr_len_out) {
         uint32_t cap = *addr_len_out;
         if (__koral_encode_sockaddr_portable((const struct sockaddr*)&native_addr, alen, addr_out, &cap) != 0) {
@@ -9318,7 +10207,10 @@ int32_t __koral_raw_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len)
     if (__koral_decode_sockaddr_portable(addr, addr_len, &native_addr, &native_len) != 0) {
         return -1;
     }
-    return connect((int)fd, (const struct sockaddr*)&native_addr, native_len) == 0 ? 0 : -1;
+    int rc = connect(
+        (int)fd, (const struct sockaddr*)&native_addr, native_len);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 // Unix-domain stream sockets: create/bind/connect/accept over a filesystem
@@ -9326,6 +10218,7 @@ int32_t __koral_raw_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len)
 // the caller owns the socket file's lifecycle.
 int64_t __koral_raw_socket_create_unix(void) {
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0) __koral_errno_record_error(errno);
     return (int64_t)s;
 }
 
@@ -9333,6 +10226,7 @@ static int32_t __koral_sockaddr_un(struct sockaddr_un* out, socklen_t* out_len,
                                    const uint8_t* path, uint64_t path_len) {
     if (!out || !out_len || !path || path_len == 0 || path_len >= sizeof(out->sun_path)) {
         errno = ENAMETOOLONG;
+        __koral_errno_record_error(errno);
         return -1;
     }
     memset(out, 0, sizeof(*out));
@@ -9347,18 +10241,23 @@ int32_t __koral_socket_bind_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
     struct sockaddr_un addr;
     socklen_t len = 0;
     if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
-    return bind((int)fd, (const struct sockaddr*)&addr, len) == 0 ? 0 : -1;
+    int rc = bind((int)fd, (const struct sockaddr*)&addr, len);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_raw_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path_len) {
     struct sockaddr_un addr;
     socklen_t len = 0;
     if (__koral_sockaddr_un(&addr, &len, path, path_len) != 0) return -1;
-    return connect((int)fd, (const struct sockaddr*)&addr, len) == 0 ? 0 : -1;
+    int rc = connect((int)fd, (const struct sockaddr*)&addr, len);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int64_t __koral_raw_socket_accept_unix(int64_t fd) {
     int s = accept((int)fd, NULL, NULL);
+    if (s < 0) __koral_errno_record_error(errno);
     return (int64_t)s;
 }
 
@@ -9369,11 +10268,13 @@ int64_t __koral_raw_socket_send(int64_t fd, uint8_t* buf, uint64_t len, int32_t 
     flags |= MSG_NOSIGNAL;
 #endif
     ssize_t n = send((int)fd, buf, (size_t)len, flags);
+    if (n < 0) __koral_errno_record_error(errno);
     return (int64_t)n;
 }
 
 int64_t __koral_raw_socket_recv(int64_t fd, uint8_t* buf, uint64_t len, int32_t flags) {
     ssize_t n = recv((int)fd, buf, (size_t)len, flags);
+    if (n < 0) __koral_errno_record_error(errno);
     return (int64_t)n;
 }
 
@@ -9389,6 +10290,7 @@ int64_t __koral_raw_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
 #endif
     ssize_t n = sendto((int)fd, buf, (size_t)len, flags,
                        (const struct sockaddr*)&native_addr, native_len);
+    if (n < 0) __koral_errno_record_error(errno);
     return (int64_t)n;
 }
 
@@ -9398,6 +10300,10 @@ int64_t __koral_raw_socket_recvfrom(int64_t fd, uint8_t* buf, uint64_t len,
     socklen_t alen = (socklen_t)sizeof(native_addr);
     ssize_t n = recvfrom((int)fd, buf, (size_t)len, flags,
                          (struct sockaddr*)&native_addr, &alen);
+    if (n < 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     if (n >= 0 && addr_out && addr_len_out) {
         uint32_t cap = *addr_len_out;
         if (__koral_encode_sockaddr_portable((const struct sockaddr*)&native_addr, alen, addr_out, &cap) != 0) {
@@ -9415,18 +10321,25 @@ int32_t __koral_socket_shutdown(int64_t fd, int32_t how) {
     if (errno == ENOTCONN) {
         return 0;
     }
+    __koral_errno_record_error(errno);
     return -1;
 }
 
 int32_t __koral_socket_setsockopt(int64_t fd, int32_t level, int32_t optname,
                                 uint8_t* optval, uint32_t optlen) {
-    return setsockopt((int)fd, level, optname, optval, (socklen_t)optlen) == 0 ? 0 : -1;
+    int rc = setsockopt(
+        (int)fd, level, optname, optval, (socklen_t)optlen);
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_socket_getsockopt(int64_t fd, int32_t level, int32_t optname,
                                 uint8_t* optval, uint32_t* optlen) {
     socklen_t olen = optlen ? (socklen_t)*optlen : 0;
-    if (getsockopt((int)fd, level, optname, optval, &olen) != 0) return -1;
+    if (getsockopt((int)fd, level, optname, optval, &olen) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     if (optlen) *optlen = (uint32_t)olen;
     return 0;
 }
@@ -9449,13 +10362,20 @@ static int koral_keepalive_seconds(int64_t ms) {
 
 int32_t __koral_socket_set_keepalive(int64_t fd, int32_t on) {
     int v = (int)on;
-    return setsockopt((int)fd, SOL_SOCKET, SO_KEEPALIVE, (const char*)&v, sizeof(v)) == 0 ? 0 : -1;
+    int rc = setsockopt(
+        (int)fd, SOL_SOCKET, SO_KEEPALIVE,
+        (const char*)&v, sizeof(v));
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_socket_get_keepalive(int64_t fd, int32_t* out_on) {
     int v = 0;
     socklen_t l = (socklen_t)sizeof(v);
-    if (getsockopt((int)fd, SOL_SOCKET, SO_KEEPALIVE, (char*)&v, &l) != 0) return -1;
+    if (getsockopt((int)fd, SOL_SOCKET, SO_KEEPALIVE, (char*)&v, &l) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     *out_on = v ? 1 : 0;
     return 0;
 }
@@ -9464,39 +10384,66 @@ int32_t __koral_socket_set_keepalive_idle_ms(int64_t fd, int64_t ms) {
     // The sockopt unit is SECONDS (a 30s idle must not become 30000s); the
     // API unit is milliseconds, rounded up to the next whole second.
     int v = koral_keepalive_seconds(ms);
-    return setsockopt((int)fd, IPPROTO_TCP, KORAL_TCP_KEEPIDLE_OPT, (const char*)&v, sizeof(v)) == 0 ? 0 : -1;
+    int rc = setsockopt(
+        (int)fd, IPPROTO_TCP, KORAL_TCP_KEEPIDLE_OPT,
+        (const char*)&v, sizeof(v));
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_socket_get_keepalive_idle_ms(int64_t fd, int64_t* out_ms) {
     int v = 0;
     socklen_t l = (socklen_t)sizeof(v);
-    if (getsockopt((int)fd, IPPROTO_TCP, KORAL_TCP_KEEPIDLE_OPT, (char*)&v, &l) != 0) return -1;
+    if (getsockopt(
+            (int)fd, IPPROTO_TCP, KORAL_TCP_KEEPIDLE_OPT,
+            (char*)&v, &l) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     *out_ms = (int64_t)v * 1000;
     return 0;
 }
 
 int32_t __koral_socket_set_keepalive_interval_ms(int64_t fd, int64_t ms) {
     int v = koral_keepalive_seconds(ms);
-    return setsockopt((int)fd, IPPROTO_TCP, TCP_KEEPINTVL, (const char*)&v, sizeof(v)) == 0 ? 0 : -1;
+    int rc = setsockopt(
+        (int)fd, IPPROTO_TCP, TCP_KEEPINTVL,
+        (const char*)&v, sizeof(v));
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_socket_get_keepalive_interval_ms(int64_t fd, int64_t* out_ms) {
     int v = 0;
     socklen_t l = (socklen_t)sizeof(v);
-    if (getsockopt((int)fd, IPPROTO_TCP, TCP_KEEPINTVL, (char*)&v, &l) != 0) return -1;
+    if (getsockopt(
+            (int)fd, IPPROTO_TCP, TCP_KEEPINTVL,
+            (char*)&v, &l) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     *out_ms = (int64_t)v * 1000;
     return 0;
 }
 
 int32_t __koral_socket_set_keepalive_count(int64_t fd, int32_t count) {
     int v = (int)count;
-    return setsockopt((int)fd, IPPROTO_TCP, TCP_KEEPCNT, (const char*)&v, sizeof(v)) == 0 ? 0 : -1;
+    int rc = setsockopt(
+        (int)fd, IPPROTO_TCP, TCP_KEEPCNT,
+        (const char*)&v, sizeof(v));
+    if (rc != 0) __koral_errno_record_error(errno);
+    return rc == 0 ? 0 : -1;
 }
 
 int32_t __koral_socket_get_keepalive_count(int64_t fd, int32_t* out_count) {
     int v = 0;
     socklen_t l = (socklen_t)sizeof(v);
-    if (getsockopt((int)fd, IPPROTO_TCP, TCP_KEEPCNT, (char*)&v, &l) != 0) return -1;
+    if (getsockopt(
+            (int)fd, IPPROTO_TCP, TCP_KEEPCNT,
+            (char*)&v, &l) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     *out_count = (int32_t)v;
     return 0;
 }
@@ -9504,11 +10451,15 @@ int32_t __koral_socket_get_keepalive_count(int64_t fd, int32_t* out_count) {
 int32_t __koral_socket_getsockname(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_out) {
     if (!addr_out || !addr_len_out) {
         errno = EINVAL;
+        __koral_errno_record_error(errno);
         return -1;
     }
     struct sockaddr_storage native_addr;
     socklen_t alen = (socklen_t)sizeof(native_addr);
-    if (getsockname((int)fd, (struct sockaddr*)&native_addr, &alen) != 0) return -1;
+    if (getsockname((int)fd, (struct sockaddr*)&native_addr, &alen) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     uint32_t cap = *addr_len_out;
     if (__koral_encode_sockaddr_portable((const struct sockaddr*)&native_addr, alen, addr_out, &cap) != 0) {
         return -1;
@@ -9520,11 +10471,15 @@ int32_t __koral_socket_getsockname(int64_t fd, uint8_t* addr_out, uint32_t* addr
 int32_t __koral_socket_getpeername(int64_t fd, uint8_t* addr_out, uint32_t* addr_len_out) {
     if (!addr_out || !addr_len_out) {
         errno = EINVAL;
+        __koral_errno_record_error(errno);
         return -1;
     }
     struct sockaddr_storage native_addr;
     socklen_t alen = (socklen_t)sizeof(native_addr);
-    if (getpeername((int)fd, (struct sockaddr*)&native_addr, &alen) != 0) return -1;
+    if (getpeername((int)fd, (struct sockaddr*)&native_addr, &alen) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
     uint32_t cap = *addr_len_out;
     if (__koral_encode_sockaddr_portable((const struct sockaddr*)&native_addr, alen, addr_out, &cap) != 0) {
         return -1;
@@ -9561,10 +10516,14 @@ typedef WSAPOLLFD KoralPollFd;
     ((e) == WSAEWOULDBLOCK || (e) == WSAEINPROGRESS || (e) == WSAEALREADY)
 #define KORAL_EINTR(e) ((e) == WSAEINTR)
 #define KORAL_ETIMEDOUT WSAETIMEDOUT
+static void __koral_socket_record_error(int32_t code) {
+    __koral_winsock_record_error((DWORD)code);
+}
+
 static int32_t koral_poll_wait(KoralPollFd* fds, uint32_t n, int32_t timeout_ms) {
     int32_t r = (int32_t)WSAPoll(fds, (ULONG)n, (int)timeout_ms);
     if (r < 0) {
-        errno = WSAGetLastError();
+        __koral_winsock_record_error(WSAGetLastError());
     }
     return r;
 }
@@ -9576,6 +10535,7 @@ static int32_t __koral_sock_so_error(int64_t fd) {
     int soerr = 0;
     int elen = (int)sizeof(soerr);
     if (getsockopt((SOCKET)fd, SOL_SOCKET, SO_ERROR, (char*)&soerr, &elen) != 0) {
+        __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
     return soerr;
@@ -9591,8 +10551,15 @@ typedef struct pollfd KoralPollFd;
     ((e) == EWOULDBLOCK || (e) == EAGAIN || (e) == EINPROGRESS || (e) == EALREADY)
 #define KORAL_EINTR(e) ((e) == EINTR)
 #define KORAL_ETIMEDOUT ETIMEDOUT
+static void __koral_socket_record_error(int32_t code) {
+    errno = (int)code;
+    __koral_errno_record_error(code);
+}
 static int32_t koral_poll_wait(KoralPollFd* fds, uint32_t n, int32_t timeout_ms) {
-    return (int32_t)poll(fds, (nfds_t)n, (int)timeout_ms);
+    int32_t result = (int32_t)poll(
+        fds, (nfds_t)n, (int)timeout_ms);
+    if (result < 0) __koral_errno_record_error(errno);
+    return result;
 }
 static int32_t __koral_sock_set_nonblock(int64_t fd) {
     int fl = fcntl((int)fd, F_GETFL, 0);
@@ -9602,6 +10569,7 @@ static int32_t __koral_sock_so_error(int64_t fd) {
     int soerr = 0;
     socklen_t elen = (socklen_t)sizeof(soerr);
     if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &soerr, &elen) < 0) {
+        __koral_errno_record_error(errno);
         return -1;
     }
     return soerr;
@@ -9674,6 +10642,21 @@ struct __koral_SockEntry {
 #endif
     KoralPollRegistration* registrations;
 };
+
+static void __koral_io_record_wait_failure(
+    __koral_SockEntry* source, int out_of_memory) {
+#if defined(_WIN32) || defined(_WIN64)
+    if (source && source->kind == KORAL_IO_SOURCE_SOCKET) {
+        __koral_winsock_record_error(
+            out_of_memory ? WSAENOBUFS : WSAEBADF);
+        return;
+    }
+    __koral_win_record_error(
+        out_of_memory ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_HANDLE);
+#else
+    __koral_errno_record_error(out_of_memory ? ENOMEM : EBADF);
+#endif
+}
 
 typedef struct {
     __koral_Group* group;
@@ -9802,7 +10785,16 @@ static __koral_SockEntry* __koral_io_hold(int64_t id, int32_t kind) {
 }
 
 static __koral_SockEntry* __koral_sock_hold(int64_t fd) {
-    return __koral_io_hold(fd, KORAL_IO_SOURCE_SOCKET);
+    __koral_SockEntry* entry = __koral_io_hold(
+        fd, KORAL_IO_SOURCE_SOCKET);
+    if (entry == NULL) {
+#if defined(_WIN32) || defined(_WIN64)
+        __koral_winsock_record_error(WSAEBADF);
+#else
+        __koral_errno_record_error(EBADF);
+#endif
+    }
+    return entry;
 }
 
 static void __koral_io_close_native(__koral_SockEntry* e) {
@@ -10088,6 +11080,7 @@ static int32_t __koral_io_bound_wait(__koral_SockEntry* const* sources,
             wait_ms < 0 ? INFINITE : (DWORD)wait_ms);
         if (result == WAIT_OBJECT_0) return KORAL_SOCK_READY;
         if (result == WAIT_TIMEOUT) return KORAL_SOCK_TIMEOUT;
+        __koral_win_record_error(GetLastError());
         return -1;
 #elif defined(__linux__)
         struct pollfd process_fd;
@@ -10095,13 +11088,17 @@ static int32_t __koral_io_bound_wait(__koral_SockEntry* const* sources,
         process_fd.events = POLLIN;
         process_fd.revents = 0;
         int ready = poll(&process_fd, 1, wait_ms);
-        return ready > 0 ? KORAL_SOCK_READY
-             : ready == 0 ? KORAL_SOCK_TIMEOUT
-                          : -1;
+        if (ready > 0) return KORAL_SOCK_READY;
+        if (ready == 0) return KORAL_SOCK_TIMEOUT;
+        __koral_errno_record_error(errno);
+        return -1;
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
       defined(__OpenBSD__) || defined(__DragonFly__)
         int queue = kqueue();
-        if (queue < 0) return -1;
+        if (queue < 0) {
+            __koral_errno_record_error(errno);
+            return -1;
+        }
         struct kevent change;
         EV_SET(&change, (uintptr_t)sources[0]->fd, EVFILT_PROC,
                EV_ADD | EV_ENABLE, NOTE_EXIT, 0, NULL);
@@ -10114,15 +11111,17 @@ static int32_t __koral_io_bound_wait(__koral_SockEntry* const* sources,
             timeout = &duration;
         }
         int ready = kevent(queue, &change, 1, &event, 1, timeout);
+        int error = ready < 0 ? errno : 0;
         close(queue);
-        return ready > 0 ? KORAL_SOCK_READY
-             : ready == 0 ? KORAL_SOCK_TIMEOUT
-                          : -1;
+        if (ready > 0) return KORAL_SOCK_READY;
+        if (ready == 0) return KORAL_SOCK_TIMEOUT;
+        __koral_errno_record_error(error);
+        return -1;
 #endif
     }
     KoralPollFd* fds = (KoralPollFd*)calloc(count, sizeof(KoralPollFd));
     if (fds == NULL) {
-        errno = ENOMEM;
+        __koral_io_record_wait_failure(sources[0], 1);
         return -1;
     }
     for (uint32_t i = 0; i < count; i++) {
@@ -10162,7 +11161,7 @@ static int32_t __koral_io_wait_sources(__koral_SockEntry* const* sources,
     KoralIoWaitPrep* prep =
         (KoralIoWaitPrep*)calloc(count, sizeof(KoralIoWaitPrep));
     if (prep == NULL) {
-        errno = ENOMEM;
+        __koral_io_record_wait_failure(sources[0], 1);
         return -1;
     }
     __koral_Waiter* waiter = __koral_waiter_new(self, timeout_ms >= 0);
@@ -10174,6 +11173,7 @@ static int32_t __koral_io_wait_sources(__koral_SockEntry* const* sources,
         __koral_wp_lock(&g_iotab_sync);
         if (sources[i]->closed) {
             __koral_wp_unlock(&g_iotab_sync);
+            __koral_io_record_wait_failure(sources[i], 0);
             backend_failed = KORAL_SOCK_CLOSED;
             break;
         }
@@ -10260,9 +11260,10 @@ static int32_t __koral_io_wait_sources(__koral_SockEntry* const* sources,
     if (backend_failed == -1) {
         return -1;
     }
-    return (outcome == 1) ? KORAL_SOCK_READY
-         : (outcome == 2) ? KORAL_SOCK_TIMEOUT
-                          : KORAL_SOCK_CLOSED;
+    if (outcome == 1) return KORAL_SOCK_READY;
+    if (outcome == 2) return KORAL_SOCK_TIMEOUT;
+    __koral_io_record_wait_failure(sources[0], 0);
+    return KORAL_SOCK_CLOSED;
 }
 
 static int32_t __koral_sock_park(__koral_SockEntry* e, int32_t want_write,
@@ -10372,10 +11373,14 @@ static int64_t __koral_win_pipe_io(int32_t fd, uint8_t* buffer,
     __koral_SockEntry* source =
         __koral_io_hold(fd, KORAL_IO_SOURCE_PIPE);
     if (source == NULL) {
+#if defined(_WIN32) || defined(_WIN64)
+        __koral_win_record_error(ERROR_INVALID_HANDLE);
+#endif
         return -1;
     }
     intptr_t raw = _get_osfhandle(fd);
     if (raw == -1) {
+        __koral_win_record_error(ERROR_INVALID_HANDLE);
         __koral_io_drop(source);
         return -1;
     }
@@ -10413,7 +11418,7 @@ static int64_t __koral_win_pipe_io(int32_t fd, uint8_t* buffer,
             if (__koral_win_wait_handle(event, -1) != KORAL_SOCK_READY) {
                 CloseHandle(event);
                 __koral_io_drop(source);
-                errno = EBADF;
+                __koral_win_record_error(ERROR_INVALID_HANDLE);
                 return -1;
             }
             BOOL cancelled_completed = GetOverlappedResult(
@@ -10442,7 +11447,7 @@ static int64_t __koral_win_pipe_io(int32_t fd, uint8_t* buffer,
                 return 0;
             }
             if (closed) {
-                errno = EBADF;
+                __koral_win_record_error(ERROR_INVALID_HANDLE);
             } else {
                 __koral_win_record_error(error);
             }
@@ -10464,10 +11469,13 @@ static int64_t __koral_io_pipe_read_timed(
     __koral_SockEntry* source =
         __koral_io_hold(fd, KORAL_IO_SOURCE_PIPE);
     if (source == NULL) {
+        __koral_errno_record_error(EBADF);
         return -1;
     }
     if (__koral_pipe_set_nonblock(fd) != 0) {
+        int error = errno;
         __koral_io_drop(source);
+        __koral_errno_record_error(error);
         return -1;
     }
     int64_t result = -1;
@@ -10494,7 +11502,9 @@ static int64_t __koral_io_pipe_read_timed(
             break;
         }
     }
+    int pipe_result_errno = result < 0 ? errno : 0;
     __koral_io_drop(source);
+    if (result < 0) __koral_errno_record_error(pipe_result_errno);
     return result;
 #endif
 }
@@ -10513,10 +11523,13 @@ static int64_t __koral_io_pipe_write(int32_t fd, const uint8_t* buf,
     __koral_SockEntry* source =
         __koral_io_hold(fd, KORAL_IO_SOURCE_PIPE);
     if (source == NULL) {
+        __koral_errno_record_error(EBADF);
         return -1;
     }
     if (__koral_pipe_set_nonblock(fd) != 0) {
+        int error = errno;
         __koral_io_drop(source);
+        __koral_errno_record_error(error);
         return -1;
     }
     int64_t result = -1;
@@ -10538,7 +11551,9 @@ static int64_t __koral_io_pipe_write(int32_t fd, const uint8_t* buf,
             break;
         }
     }
+    int pipe_result_errno = result < 0 ? errno : 0;
     __koral_io_drop(source);
+    if (result < 0) __koral_errno_record_error(pipe_result_errno);
     return result;
 #endif
 }
@@ -10552,6 +11567,11 @@ static __koral_SockEntry* __koral_process_poll_source(uint32_t pid) {
     __koral_SockEntry* source =
         __koral_io_hold((int64_t)pid, KORAL_IO_SOURCE_PROCESS);
     if (source == NULL) {
+#if defined(_WIN32) || defined(_WIN64)
+        __koral_win_record_error(ERROR_INVALID_HANDLE);
+#else
+        __koral_errno_record_error(EBADF);
+#endif
         return NULL;
     }
 #if defined(_WIN32) || defined(_WIN64)
@@ -10562,9 +11582,10 @@ static __koral_SockEntry* __koral_process_poll_source(uint32_t pid) {
             handle = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
         }
         if (handle == NULL) {
+            DWORD error = GetLastError();
             __koral_wp_unlock(&g_iotab_sync);
+            __koral_win_record_error(error);
             __koral_io_drop(source);
-            __koral_win_record_error(GetLastError());
             return NULL;
         }
         source->wait_handle = handle;
@@ -10581,6 +11602,7 @@ static __koral_SockEntry* __koral_process_poll_source(uint32_t pid) {
         errno = ENOSYS;
 #endif
         if (pidfd < 0) {
+            __koral_errno_record_error(errno);
             __koral_io_drop(source);
             return NULL;
         }
@@ -10605,6 +11627,7 @@ static int32_t __koral_process_poll_now(uint32_t pid) {
         opened_here = handle != NULL;
     }
     if (handle == NULL) {
+        __koral_win_record_error(GetLastError());
         return -1;
     }
     DWORD result = WaitForSingleObject(handle, 0);
@@ -10626,6 +11649,7 @@ static int32_t __koral_process_poll_now(uint32_t pid) {
         }
         if (errno == EINTR) continue;
         if (errno == ECHILD) return 1;
+        __koral_errno_record_error(errno);
         return -1;
     }
 #endif
@@ -10640,7 +11664,10 @@ static int32_t __koral_process_wait(uint32_t pid, int64_t timeout_ms) {
         __koral_SockEntry* source = __koral_process_poll_source(pid);
         if (source == NULL) {
 #if defined(__linux__)
-            if (errno == ESRCH) return 1;
+            if (errno == ESRCH) {
+                __koral_clear_error_snapshots();
+                return 1;
+            }
 #endif
             return -1;
         }
@@ -10672,7 +11699,17 @@ static int32_t __koral_process_wait(uint32_t pid, int64_t timeout_ms) {
             __koral_thread_yield();
             continue;
         }
-        return waited == KORAL_SOCK_TIMEOUT ? 0 : -1;
+        if (waited == KORAL_SOCK_TIMEOUT) return 0;
+#if !defined(_WIN32) && !defined(_WIN64)
+        __koral_errno_record_error(wait_errno);
+#endif
+#if defined(_WIN32) || defined(_WIN64)
+        if (__koral_system_error_latest_domain()
+                == KORAL_SYSTEM_ERROR_DOMAIN_NONE) {
+            __koral_win_record_error(ERROR_INVALID_HANDLE);
+        }
+#endif
+        return -1;
     }
 }
 
@@ -10915,7 +11952,11 @@ static KoralGroupPoller* __koral_poller_ensure(__koral_Group* group) {
     }
     poller = (KoralGroupPoller*)calloc(1, sizeof(*poller));
     if (poller == NULL) {
-        errno = ENOMEM;
+#if defined(_WIN32) || defined(_WIN64)
+        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+#else
+        __koral_errno_record_error(ENOMEM);
+#endif
         __atomic_store_n(&group->poller_failed, 1u, __ATOMIC_RELEASE);
         return NULL;
     }
@@ -10938,7 +11979,7 @@ static KoralGroupPoller* __koral_poller_ensure(__koral_Group* group) {
         if (poller->epoll_fd >= 0) close(poller->epoll_fd);
         if (poller->kick_fd >= 0) close(poller->kick_fd);
         free(poller);
-        errno = saved;
+        __koral_errno_record_error(saved);
         __atomic_store_n(&group->poller_failed, 1u, __ATOMIC_RELEASE);
         return NULL;
     }
@@ -10952,7 +11993,7 @@ static KoralGroupPoller* __koral_poller_ensure(__koral_Group* group) {
         close(poller->epoll_fd);
         close(poller->kick_fd);
         free(poller);
-        errno = saved;
+        __koral_errno_record_error(saved);
         __atomic_store_n(&group->poller_failed, 1u, __ATOMIC_RELEASE);
         return NULL;
     }
@@ -10962,7 +12003,7 @@ static KoralGroupPoller* __koral_poller_ensure(__koral_Group* group) {
     if (poller->kqueue_fd < 0) {
         int saved = errno;
         free(poller);
-        errno = saved;
+        __koral_errno_record_error(saved);
         __atomic_store_n(&group->poller_failed, 1u, __ATOMIC_RELEASE);
         return NULL;
     }
@@ -10972,12 +12013,12 @@ static KoralGroupPoller* __koral_poller_ensure(__koral_Group* group) {
         int saved = errno;
         close(poller->kqueue_fd);
         free(poller);
-        errno = saved;
+        __koral_errno_record_error(saved);
         __atomic_store_n(&group->poller_failed, 1u, __ATOMIC_RELEASE);
         return NULL;
     }
 #else
-    errno = ENOSYS;
+    __koral_errno_record_error(ENOSYS);
     free(poller);
     __atomic_store_n(&group->poller_failed, 1u, __ATOMIC_RELEASE);
     return NULL;
@@ -11144,6 +12185,10 @@ static void __koral_win_socket_registration_detach(
 static int __koral_poller_activate(KoralPollRegistration* reg) {
     KoralGroupPoller* poller = __koral_poller_ensure(reg->group);
     if (poller == NULL) {
+        if (__koral_system_error_latest_domain()
+                == KORAL_SYSTEM_ERROR_DOMAIN_NONE) {
+            __koral_io_record_wait_failure(reg->source, 1);
+        }
         return -1;
     }
     __koral_poller_link_registration(poller, reg);
@@ -11180,7 +12225,7 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
         __koral_wp_unlock(&g_iotab_sync);
         if (active != NULL && active != reg) {
             if (!active_idle) {
-                errno = EBUSY;
+                __koral_winsock_record_error(WSAEINPROGRESS);
                 goto activate_fail;
             }
             __koral_win_socket_registration_detach(active);
@@ -11212,6 +12257,7 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
         if (reg->source->kind == KORAL_IO_SOURCE_SOCKET) {
             reg->socket_event = WSACreateEvent();
             if (reg->socket_event == WSA_INVALID_EVENT) {
+                __koral_winsock_record_error(WSAGetLastError());
                 reg->socket_event = NULL;
                 goto activate_fail;
             }
@@ -11224,8 +12270,10 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
             }
             if (WSAEventSelect((SOCKET)reg->source->fd,
                                reg->socket_event, network) != 0) {
+                DWORD error = WSAGetLastError();
                 WSACloseEvent(reg->socket_event);
                 reg->socket_event = NULL;
+                __koral_winsock_record_error(error);
                 goto activate_fail;
             }
             wait_source = (HANDLE)reg->socket_event;
@@ -11240,12 +12288,15 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
                 reg->source->kind == KORAL_IO_SOURCE_PROCESS
                     ? WT_EXECUTEONLYONCE
                     : WT_EXECUTEDEFAULT)) {
+            DWORD error = GetLastError();
             if (reg->socket_event != NULL) {
                 (void)WSAEventSelect((SOCKET)reg->source->fd,
                                      reg->socket_event, 0);
                 WSACloseEvent(reg->socket_event);
                 reg->socket_event = NULL;
             }
+            __koral_win_record_error(
+                error == 0 ? ERROR_INVALID_HANDLE : error);
             goto activate_fail;
         }
         if (reg->source->kind == KORAL_IO_SOURCE_SOCKET) {
@@ -11270,9 +12321,11 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
     if (new_mask == 0) {
         if (epoll_ctl(poller->epoll_fd, operation, fd, NULL) != 0 &&
             errno != ENOENT && errno != EBADF) {
+            __koral_errno_record_error(errno);
             return -1;
         }
     } else if (epoll_ctl(poller->epoll_fd, operation, fd, &event) != 0) {
+        __koral_errno_record_error(errno);
         return -1;
     }
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
@@ -11308,6 +12361,7 @@ static int __koral_poller_activate(KoralPollRegistration* reg) {
         kevent(poller->kqueue_fd, changes, change_count,
                NULL, 0, NULL) != 0 &&
         !(new_mask == 0 && errno == ENOENT)) {
+        __koral_errno_record_error(errno);
         return -1;
     }
 #endif
@@ -11389,12 +12443,16 @@ static int32_t __koral_win_wait_handle(HANDLE handle, int64_t timeout_ms) {
         return -1;
     }
     if (__koral_poller_ensure(group) == NULL) {
+        if (__koral_system_error_latest_domain()
+                == KORAL_SYSTEM_ERROR_DOMAIN_NONE) {
+            __koral_win_record_error(ERROR_GEN_FAILURE);
+        }
         return -1;
     }
     KoralWinAsyncWait* wait =
         (KoralWinAsyncWait*)calloc(1, sizeof(*wait));
     if (wait == NULL) {
-        errno = ENOMEM;
+        __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
         return -1;
     }
     wait->completion_kind = 2;
@@ -11428,9 +12486,10 @@ static int32_t __koral_win_wait_handle(HANDLE handle, int64_t timeout_ms) {
         __atomic_load_n(&wait->waiter->outcome, __ATOMIC_ACQUIRE);
     __koral_waiter_unref(wait->waiter);  // owner
     __koral_win_async_wait_release(wait);
-    return outcome == 1 ? KORAL_SOCK_READY
-         : outcome == 2 ? KORAL_SOCK_TIMEOUT
-                        : KORAL_SOCK_CLOSED;
+    if (outcome == 1) return KORAL_SOCK_READY;
+    if (outcome == 2) return KORAL_SOCK_TIMEOUT;
+    __koral_win_record_error(ERROR_INVALID_HANDLE);
+    return KORAL_SOCK_CLOSED;
 }
 #endif
 
@@ -11732,6 +12791,7 @@ int64_t __koral_socket_accept(int64_t fd, uint8_t* addr_out,
         }
     }
     if (s >= 0) {
+        __koral_clear_error_snapshots();
         (void)__koral_sock_set_nonblock(s);
     }
     __koral_sock_drop(e);
@@ -11762,6 +12822,7 @@ int64_t __koral_socket_accept_unix(int64_t fd) {
         }
     }
     if (s >= 0) {
+        __koral_clear_error_snapshots();
         (void)__koral_sock_set_nonblock(s);
     }
     __koral_sock_drop(e);
@@ -11787,7 +12848,7 @@ int32_t __koral_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len) {
                 break;
             }
             if (soerr != 0) {
-                errno = soerr;
+                __koral_socket_record_error(soerr);
                 break;
             }
             // Write readiness on a connecting socket means the attempt
@@ -11796,6 +12857,7 @@ int32_t __koral_socket_connect(int64_t fd, uint8_t* addr, uint32_t addr_len) {
             break;
         }
     }
+    if (r == 0) __koral_clear_error_snapshots();
     __koral_sock_drop(e);
     return r;
 }
@@ -11819,13 +12881,14 @@ int32_t __koral_socket_connect_unix(int64_t fd, uint8_t* path, uint64_t path_len
                 break;
             }
             if (soerr != 0) {
-                errno = soerr;
+                __koral_socket_record_error(soerr);
                 break;
             }
             r = 0;
             break;
         }
     }
+    if (r == 0) __koral_clear_error_snapshots();
     __koral_sock_drop(e);
     return r;
 }
@@ -11847,17 +12910,18 @@ int32_t __koral_socket_connect_timeout(int64_t fd, uint8_t* addr,
         __koral_sock_reactor_ensure();
         int32_t st = __koral_sock_park(e, 1 /* write */, timeout_ms);
         if (st == KORAL_SOCK_TIMEOUT) {
-            errno = KORAL_ETIMEDOUT;
+            __koral_socket_record_error(KORAL_ETIMEDOUT);
             r = 1;
         } else if (st == KORAL_SOCK_READY) {
             int32_t soerr = __koral_sock_so_error(fd);
             if (soerr == 0) {
                 r = 0;
             } else if (soerr > 0) {
-                errno = soerr;
+                __koral_socket_record_error(soerr);
             }
         }
     }
+    if (r == 0) __koral_clear_error_snapshots();
     __koral_sock_drop(e);
     return r;
 }
@@ -11909,16 +12973,14 @@ int64_t __koral_socket_send(int64_t fd, uint8_t* buf, uint64_t len,
             int32_t pr = __koral_sock_park(e, 1 /* write */, write_budget_ms);
             if (pr != KORAL_SOCK_READY) {
                 if (pr == KORAL_SOCK_TIMEOUT) {
-                    errno = KORAL_ETIMEDOUT;
-                    // 超时文案归到 IoError.TimedOut 家族（"operation timed
-                    // out"，同 accept 超时的契约文本）。
-                    __koral_record_error_text("operation timed out");
+                    __koral_socket_record_error(KORAL_ETIMEDOUT);
                 }
                 n = -1;
                 break;
             }
         }
     }
+    if (n >= 0) __koral_clear_error_snapshots();
     __koral_sock_drop(e);
     return n;
 }
@@ -11947,16 +13009,14 @@ int64_t __koral_socket_sendto(int64_t fd, uint8_t* buf, uint64_t len,
             int32_t pr = __koral_sock_park(e, 1 /* write */, write_budget_ms);
             if (pr != KORAL_SOCK_READY) {
                 if (pr == KORAL_SOCK_TIMEOUT) {
-                    errno = KORAL_ETIMEDOUT;
-                    // 超时文案归到 IoError.TimedOut 家族（"operation timed
-                    // out"，同 accept 超时的契约文本）。
-                    __koral_record_error_text("operation timed out");
+                    __koral_socket_record_error(KORAL_ETIMEDOUT);
                 }
                 n = -1;
                 break;
             }
         }
     }
+    if (n >= 0) __koral_clear_error_snapshots();
     __koral_sock_drop(e);
     return n;
 }
@@ -11985,16 +13045,14 @@ int64_t __koral_socket_recv(int64_t fd, uint8_t* buf, uint64_t len,
             int32_t pr = __koral_sock_park(e, 0 /* read */, read_budget_ms);
             if (pr != KORAL_SOCK_READY) {
                 if (pr == KORAL_SOCK_TIMEOUT) {
-                    errno = KORAL_ETIMEDOUT;
-                    // 超时文案归到 IoError.TimedOut 家族（"operation timed
-                    // out"，同 accept 超时的契约文本）。
-                    __koral_record_error_text("operation timed out");
+                    __koral_socket_record_error(KORAL_ETIMEDOUT);
                 }
                 n = -1;
                 break;
             }
         }
     }
+    if (n >= 0) __koral_clear_error_snapshots();
     __koral_sock_drop(e);
     return n;
 }
@@ -12024,16 +13082,14 @@ int64_t __koral_socket_recvfrom(int64_t fd, uint8_t* buf, uint64_t len,
             int32_t pr = __koral_sock_park(e, 0 /* read */, read_budget_ms);
             if (pr != KORAL_SOCK_READY) {
                 if (pr == KORAL_SOCK_TIMEOUT) {
-                    errno = KORAL_ETIMEDOUT;
-                    // 超时文案归到 IoError.TimedOut 家族（"operation timed
-                    // out"，同 accept 超时的契约文本）。
-                    __koral_record_error_text("operation timed out");
+                    __koral_socket_record_error(KORAL_ETIMEDOUT);
                 }
                 n = -1;
                 break;
             }
         }
     }
+    if (n >= 0) __koral_clear_error_snapshots();
     __koral_sock_drop(e);
     return n;
 }
@@ -12068,14 +13124,14 @@ int32_t __koral_socket_wait_readable(int64_t fd, int64_t timeout_ms) {
             break;
         }
         if (timeout_ms == 0) {
-            errno = KORAL_ETIMEDOUT;
+            __koral_socket_record_error(KORAL_ETIMEDOUT);
             r = 0;
             break;
         }
         __koral_sock_reactor_ensure();
         int32_t st = __koral_sock_park(e, 0 /* read */, timeout_ms);
         if (st == KORAL_SOCK_TIMEOUT) {
-            errno = KORAL_ETIMEDOUT;
+            __koral_socket_record_error(KORAL_ETIMEDOUT);
             r = 0;
             break;
         }
@@ -12083,6 +13139,7 @@ int32_t __koral_socket_wait_readable(int64_t fd, int64_t timeout_ms) {
             break;
         }
     }
+    if (r == 1) __koral_clear_error_snapshots();
     __koral_sock_drop(e);
     return r;
 }
@@ -12096,6 +13153,47 @@ int32_t __koral_socket_wait_readable(int64_t fd, int64_t timeout_ms) {
 #else
 #include <netdb.h>
 #endif
+
+int32_t __koral_system_error_kind_resolver(int32_t code) {
+#if defined(_WIN32) || defined(_WIN64)
+    if (code == WSAHOST_NOT_FOUND || code == WSANO_DATA) {
+        return KORAL_SYSTEM_ERROR_NOT_FOUND;
+    }
+    if (code == WSATRY_AGAIN) {
+        return KORAL_SYSTEM_ERROR_TIMED_OUT;
+    }
+    if (code == WSAEAFNOSUPPORT || code == WSAEPROTONOSUPPORT
+        || code == WSAESOCKTNOSUPPORT) {
+        return KORAL_SYSTEM_ERROR_UNSUPPORTED;
+    }
+#else
+#ifdef EAI_NONAME
+    if (code == EAI_NONAME) return KORAL_SYSTEM_ERROR_NOT_FOUND;
+#endif
+#ifdef EAI_NODATA
+    if (code == EAI_NODATA) return KORAL_SYSTEM_ERROR_NOT_FOUND;
+#endif
+#ifdef EAI_AGAIN
+    if (code == EAI_AGAIN) return KORAL_SYSTEM_ERROR_TIMED_OUT;
+#endif
+#ifdef EAI_FAMILY
+    if (code == EAI_FAMILY) return KORAL_SYSTEM_ERROR_UNSUPPORTED;
+#endif
+#ifdef EAI_SOCKTYPE
+    if (code == EAI_SOCKTYPE) return KORAL_SYSTEM_ERROR_UNSUPPORTED;
+#endif
+#ifdef EAI_PROTOCOL
+    if (code == EAI_PROTOCOL) return KORAL_SYSTEM_ERROR_UNSUPPORTED;
+#endif
+#ifdef EAI_SERVICE
+    if (code == EAI_SERVICE) return KORAL_SYSTEM_ERROR_INVALID_INPUT;
+#endif
+#ifdef EAI_BADFLAGS
+    if (code == EAI_BADFLAGS) return KORAL_SYSTEM_ERROR_INVALID_INPUT;
+#endif
+#endif
+    return KORAL_SYSTEM_ERROR_OTHER;
+}
 
 // Resolve `host` to socket addresses with `port` stamped in, writing up to
 // `max` packed records to `out`. Each record is 132 bytes: a 128-byte
@@ -12121,6 +13219,13 @@ int32_t __koral_getaddrinfo(uint8_t* host, int32_t port, uint8_t* out, int32_t m
     // worker -- the pool keeps running meanwhile.
     int gai_rc = getaddrinfo((const char*)host, service, &hints, &res);
     if (gai_rc != 0) {
+        const char* detail =
+#if defined(_WIN32) || defined(_WIN64)
+            gai_strerrorA(gai_rc);
+#else
+            gai_strerror(gai_rc);
+#endif
+        __koral_system_error_record_resolver((int32_t)gai_rc, detail);
         return -1;
     }
     int32_t n = 0;

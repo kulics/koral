@@ -44,11 +44,35 @@ extern "C" {
 #define KORAL_SYSTEM_ERROR_BROKEN_PIPE 10
 #define KORAL_SYSTEM_ERROR_ADDRESS_IN_USE 11
 #define KORAL_SYSTEM_ERROR_UNSUPPORTED 12
+#define KORAL_SYSTEM_ERROR_DOMAIN_NONE 0
+#define KORAL_SYSTEM_ERROR_DOMAIN_CUSTOM 1
+#define KORAL_SYSTEM_ERROR_DOMAIN_ERRNO 2
+#define KORAL_SYSTEM_ERROR_DOMAIN_WIN32 3
+#define KORAL_SYSTEM_ERROR_DOMAIN_WINSOCK 4
+#define KORAL_SYSTEM_ERROR_DOMAIN_RESOLVER 5
 
 int32_t __koral_system_error_kind_errno(int32_t code);
+int32_t __koral_system_error_kind_resolver(int32_t code);
 #if defined(_WIN32) || defined(_WIN64)
 int32_t __koral_system_error_kind_win32(int32_t code);
 int32_t __koral_system_error_kind_winsock(int32_t code);
+#endif
+int64_t __koral_system_error_capture_errno(void);
+int64_t __koral_system_error_capture_resolver(void);
+int32_t __koral_system_error_latest_domain(void);
+uint8_t* __koral_last_error_text(void);
+#if defined(_WIN32) || defined(_WIN64)
+int64_t __koral_system_error_capture_win32(void);
+int64_t __koral_system_error_capture_winsock(void);
+#endif
+uint8_t* __koral_system_error_snapshot_text(void);
+#ifdef KORAL_SYSTEM_ERROR_TEST
+void __koral_system_error_test_record_custom(const char* detail);
+void __koral_system_error_test_record_errno(int32_t code);
+#if defined(_WIN32) || defined(_WIN64)
+void __koral_system_error_test_record_win32(uint32_t code);
+void __koral_system_error_test_record_winsock(uint32_t code);
+#endif
 #endif
 
 struct __koral_Ref {

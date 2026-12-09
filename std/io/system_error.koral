@@ -1,0 +1,366 @@
+using "std" { ... };
+
+let foreign __koral_system_error_kind_errno(code: Int32): Int32;
+let foreign __koral_system_error_capture_errno(): Int64;
+let foreign __koral_system_error_kind_resolver(code: Int32): Int32;
+let foreign __koral_system_error_capture_resolver(): Int64;
+let foreign __koral_system_error_latest_domain(): Int32;
+let unsafe foreign __koral_system_error_snapshot_text(): *UInt8;
+
+private let system_error_domain_errno(): Int32 = 2;
+private let system_error_domain_win32(): Int32 = 3;
+private let system_error_domain_winsock(): Int32 = 4;
+
+#if os("windows") then {
+    let foreign __koral_system_error_kind_win32(code: Int32): Int32;
+    let foreign __koral_system_error_kind_winsock(code: Int32): Int32;
+    let foreign __koral_system_error_capture_win32(): Int64;
+    let foreign __koral_system_error_capture_winsock(): Int64;
+};
+
+/// Stable cross-platform classifications for operating-system failures.
+///
+/// Values that do not have a portable meaning remain `Other`; callers can
+/// inspect `SystemError.raw_code()` when they need platform-specific detail.
+public type sendable SystemErrorKind {
+    /// A required file, path, host, or resource was not found.
+    NotFound(),
+    /// The operating system denied the requested access.
+    PermissionDenied(),
+    /// The requested resource already exists.
+    AlreadyExists(),
+    /// One or more arguments or the operation state were invalid.
+    InvalidInput(),
+    /// The operation was interrupted before completion.
+    Interrupted(),
+    /// The operating system's wait or operation deadline expired.
+    TimedOut(),
+    /// The operation cannot complete immediately without blocking.
+    WouldBlock(),
+    /// A remote endpoint actively refused the connection.
+    ConnectionRefused(),
+    /// An established connection was reset or aborted.
+    ConnectionReset(),
+    /// The read or write endpoint is no longer connected.
+    BrokenPipe(),
+    /// The requested address is already in use.
+    AddressInUse(),
+    /// The platform or endpoint does not support the operation.
+    Unsupported(),
+    /// Any system failure without a stable mapping above.
+    Other(),
+};
+
+/// A structured operating-system failure with stable classification and the
+/// original platform code, operation, optional subject, and diagnostic text.
+public type sendable SystemError(
+    private _kind: SystemErrorKind,
+    private _raw_code: Option[Int],
+    private _operation: String,
+    private _subject: Option[String],
+    private _detail: String,
+);
+
+private let system_error_kind_from_tag(tag: Int32): SystemErrorKind = when tag in {
+    1 then SystemErrorKind.NotFound(),
+    2 then SystemErrorKind.PermissionDenied(),
+    3 then SystemErrorKind.AlreadyExists(),
+    4 then SystemErrorKind.InvalidInput(),
+    5 then SystemErrorKind.Interrupted(),
+    6 then SystemErrorKind.TimedOut(),
+    7 then SystemErrorKind.WouldBlock(),
+    8 then SystemErrorKind.ConnectionRefused(),
+    9 then SystemErrorKind.ConnectionReset(),
+    10 then SystemErrorKind.BrokenPipe(),
+    11 then SystemErrorKind.AddressInUse(),
+    12 then SystemErrorKind.Unsupported(),
+    _ then SystemErrorKind.Other(),
+};
+
+private let system_error_raw_code(code: Int64): Option[Int] = {
+    if code == 0 then {
+        return Option[Int].None();
+    };
+    if code < Int64(Int.min_value()) or code > Int64(Int.max_value()) then {
+        return Option[Int].None();
+    };
+    return Option[Int].Some(Int(code));
+};
+
+private let system_error_kind_code(code: Int64): Int32 =
+    if code < Int64(Int32.min_value()) or code > Int64(Int32.max_value())
+        then Int32(0)
+        else Int32(code);
+
+private let system_error_snapshot_text(): String =
+    unsafe { String.from_cstring_ptr_unchecked(__koral_system_error_snapshot_text()) };
+
+private let system_error_kind_name(kind: SystemErrorKind): String = when kind in {
+    .NotFound() then "not found",
+    .PermissionDenied() then "permission denied",
+    .AlreadyExists() then "already exists",
+    .InvalidInput() then "invalid input",
+    .Interrupted() then "interrupted",
+    .TimedOut() then "timed out",
+    .WouldBlock() then "would block",
+    .ConnectionRefused() then "connection refused",
+    .ConnectionReset() then "connection reset",
+    .BrokenPipe() then "broken pipe",
+    .AddressInUse() then "address in use",
+    .Unsupported() then "unsupported",
+    .Other() then "system error",
+};
+
+/// Construction and access to the structured fields of `SystemError`.
+given SystemError {
+
+    /// Construct a system error from explicit adapter-supplied context.
+    public new(
+        kind: SystemErrorKind,
+        operation: String =,
+        raw_code: Option[Int] =,
+        subject: Option[String] =,
+        detail: String =,
+    ): SystemError = SystemError(kind, raw_code, operation, subject, detail);
+
+    /// Return the stable cross-platform classification.
+    public kind(self): SystemErrorKind = self._kind;
+
+    /// Return the original platform code, or `None` for a code-less failure.
+    public raw_code(self): Option[Int] = self._raw_code;
+
+    /// Return the operation that failed.
+    public operation(self): String = self._operation;
+
+    /// Return the path, address, descriptor, or other failure subject.
+    public subject(self): Option[String] = self._subject;
+
+    /// Return the original human-readable platform or runtime detail.
+    public detail(self): String = self._detail;
+
+    /// Whether retrying the same operation may reasonably succeed without
+    /// changing its arguments.
+    public is_retryable(self): Bool = when self._kind in {
+        .Interrupted() then true,
+        .TimedOut() then true,
+        .WouldBlock() then true,
+        .ConnectionRefused() then true,
+        .ConnectionReset() then true,
+        _ then false,
+    };
+
+    /// Whether the condition is a temporary interruption, deadline, or
+    /// would-block state rather than a persistent input or permission error.
+    public is_temporary(self): Bool = when self._kind in {
+        .Interrupted() then true,
+        .TimedOut() then true,
+        .WouldBlock() then true,
+        _ then false,
+    };
+
+    /// Capture the current POSIX/CRT `errno` and its message as one failure.
+    protected from_errno(
+        operation: String =,
+        subject: Option[String] =,
+    ): SystemError = {
+        let code = __koral_system_error_capture_errno();
+        return SystemError(
+            system_error_kind_from_tag(
+                __koral_system_error_kind_errno(system_error_kind_code(code)),
+            ),
+            system_error_raw_code(code),
+            operation,
+            subject,
+            system_error_snapshot_text(),
+        );
+    };
+};
+
+#if os("windows") then {
+    /// Windows-specific package-protected capture constructors.
+    given SystemError {
+
+        /// Capture the recorded Win32 failure code and system message.
+        protected from_win32(
+            operation: String =,
+            subject: Option[String] =,
+        ): SystemError = {
+            let code = __koral_system_error_capture_win32();
+            return SystemError(
+                system_error_kind_from_tag(
+                    __koral_system_error_kind_win32(system_error_kind_code(code)),
+                ),
+                system_error_raw_code(code),
+                operation,
+                subject,
+                system_error_snapshot_text(),
+            );
+        };
+
+        /// Capture the recorded Winsock failure code and system message.
+        protected from_winsock(
+            operation: String =,
+            subject: Option[String] =,
+        ): SystemError = {
+            let code = __koral_system_error_capture_winsock();
+            return SystemError(
+                system_error_kind_from_tag(
+                    __koral_system_error_kind_winsock(system_error_kind_code(code)),
+                ),
+                system_error_raw_code(code),
+                operation,
+                subject,
+                system_error_snapshot_text(),
+            );
+        };
+    };
+};
+
+/// `Error` conformance for human-readable, root-cause-free reporting.
+given SystemError: Error {
+
+    /// Format the stable operation/subject context followed by platform detail.
+    public message(self): String = {
+        let detail = if self._detail.is_empty() then {
+            system_error_kind_name(self._kind)
+        } else {
+            self._detail
+        };
+        if self._operation.is_empty() then {
+            return detail;
+        };
+        return when self._subject in {
+            .Some(subject) then if subject.is_empty()
+                then "\(self._operation): \(detail)"
+                else "\(self._operation) \(subject): \(detail)",
+            .None() then "\(self._operation): \(detail)",
+        };
+    };
+
+    /// `SystemError` is already the root system failure and wraps no cause.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Capture a POSIX/CRT failure for std's C-ABI wrappers.
+#if os("windows") then {
+    private let system_error_from_crt_latest(
+        operation: String =,
+        subject: Option[String] =,
+    ): SystemError = {
+        let domain = __koral_system_error_latest_domain();
+        if domain == system_error_domain_win32() then {
+            return SystemError.from_win32(
+                operation = operation,
+                subject = subject,
+            );
+        };
+        if domain == system_error_domain_winsock() then {
+            return SystemError.from_winsock(
+                operation = operation,
+                subject = subject,
+            );
+        };
+        return SystemError.from_errno(
+            operation = operation,
+            subject = subject,
+        );
+    };
+
+    private let system_error_from_platform_latest(
+        operation: String =,
+        subject: Option[String] =,
+    ): SystemError = {
+        let domain = __koral_system_error_latest_domain();
+        if domain == system_error_domain_errno() then {
+            return SystemError.from_errno(
+                operation = operation,
+                subject = subject,
+            );
+        };
+        if domain == system_error_domain_winsock() then {
+            return SystemError.from_winsock(
+                operation = operation,
+                subject = subject,
+            );
+        };
+        return SystemError.from_win32(
+            operation = operation,
+            subject = subject,
+        );
+    };
+
+    protected let system_error_from_crt(
+        operation: String =,
+        subject: Option[String] =,
+    ): SystemError =
+        system_error_from_crt_latest(operation = operation, subject = subject);
+
+    /// Capture a native Win32-backed std/os or std/proc failure.
+    protected let system_error_from_platform(
+        operation: String =,
+        subject: Option[String] =,
+    ): SystemError =
+        system_error_from_platform_latest(
+            operation = operation,
+            subject = subject,
+        );
+
+    /// Capture the latest socket-domain failure without erasing Win32 fallbacks.
+    protected let system_error_from_socket(
+        operation: String =,
+        subject: Option[String] =,
+    ): SystemError = {
+        let domain = __koral_system_error_latest_domain();
+        if domain == system_error_domain_errno() then {
+            return SystemError.from_errno(
+                operation = operation,
+                subject = subject,
+            );
+        };
+        if domain == system_error_domain_win32() then {
+            return SystemError.from_win32(
+                operation = operation,
+                subject = subject,
+            );
+        };
+        return SystemError.from_winsock(
+            operation = operation,
+            subject = subject,
+        );
+    };
+} else {
+    protected let system_error_from_crt(
+        operation: String =,
+        subject: Option[String] =,
+    ): SystemError =
+        SystemError.from_errno(operation = operation, subject = subject);
+
+    /// Capture a POSIX-backed std/os or std/proc failure.
+    protected let system_error_from_platform(
+        operation: String =,
+        subject: Option[String] =,
+    ): SystemError = SystemError.from_errno(operation = operation, subject = subject);
+
+    /// Capture a POSIX socket failure from `errno`.
+    protected let system_error_from_socket(
+        operation: String =,
+        subject: Option[String] =,
+    ): SystemError = SystemError.from_errno(operation = operation, subject = subject);
+};
+
+/// Capture a resolver failure as a structured system error.
+protected let system_error_from_resolver(
+    operation: String =,
+    subject: Option[String] =,
+): SystemError = {
+    let code = __koral_system_error_capture_resolver();
+    return SystemError(
+        system_error_kind_from_tag(
+            __koral_system_error_kind_resolver(system_error_kind_code(code)),
+        ),
+        system_error_raw_code(code),
+        operation,
+        subject,
+        system_error_snapshot_text(),
+    );
+};

@@ -2,6 +2,7 @@
 // lookup_host：域名/名字/字面量解析（getaddrinfo），端口盖章。
 
 using "std/net" { ... };
+using "std/io" { SystemError };
 
 let main(): Void = {
     // 数字字面量（离线安全）。
@@ -23,7 +24,19 @@ let main(): Void = {
     // 解析失败走 Error 不 panic。
     when lookup_host("definitely-not-a-host.invalid", 80) in {
         .Ok(_) then assert(false, "bogus host must fail"),
-        .Error(_) then {},
+        .Error(e) then {
+            if e is se: SystemError then {
+                assert(se.kind() is .NotFound(), "resolver miss maps to NotFound");
+                assert(se.operation() == "resolve host", "resolver operation is retained");
+                assert(
+                    se.subject()
+                        == Option[String].Some("definitely-not-a-host.invalid"),
+                    "resolver subject is retained",
+                );
+            } else {
+                panic("lookup_host system failure must expose SystemError");
+            };
+        },
     };
     println("lookup_host_ok");
 };

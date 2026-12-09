@@ -7,6 +7,7 @@
 // EXPECT: fileinfo_ok
 
 using "std/os" { ... };
+using "std/io" { SystemError };
 
 let main(): Void = {
     // ========================================================================
@@ -194,6 +195,19 @@ let main(): Void = {
         dir_info.file_type().to_string() == "directory",
         "dir FileInfo type to_string",
     );
+
+    when file_info(test_dir.join("missing-system-error.txt")) in {
+        .Ok(_) then panic("missing file must fail"),
+        .Error(e) then {
+            if e is se: SystemError then {
+                assert(se.kind() is .NotFound(), "missing file maps to NotFound");
+                assert(se.operation() == "stat path", "file operation is retained");
+                assert(se.subject() is .Some(_), "file subject is retained");
+            } else {
+                panic("file_info must expose SystemError");
+            };
+        },
+    };
 
     // Cleanup
     remove_dir_all(test_dir).unwrap();

@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <winsock2.h>
@@ -12,6 +13,14 @@
 static void expect_kind(int32_t actual, int32_t expected, const char* what) {
     if (actual != expected) {
         fprintf(stderr, "FAIL: %s: expected %d, got %d\n", what, expected, actual);
+        abort();
+    }
+}
+
+static void expect_i64(int64_t actual, int64_t expected, const char* what) {
+    if (actual != expected) {
+        fprintf(stderr, "FAIL: %s: expected %lld, got %lld\n",
+                what, (long long)expected, (long long)actual);
         abort();
     }
 }
@@ -68,7 +77,64 @@ int main(void) {
     expect_kind(__koral_system_error_kind_errno(INT32_MAX),
         KORAL_SYSTEM_ERROR_OTHER, "unknown errno");
 
+    errno = ENOENT;
+    int64_t captured_errno = __koral_system_error_capture_errno();
+    if (captured_errno != ENOENT) {
+        fprintf(stderr, "FAIL: errno capture changed raw code\n");
+        abort();
+    }
+    if (__koral_system_error_snapshot_text()[0] == '\0') {
+        fprintf(stderr, "FAIL: errno capture lost system detail: %s\n",
+                (const char*)__koral_system_error_snapshot_text());
+        abort();
+    }
+
+    const char* custom_detail = "fresh custom failure";
+    errno = EACCES;
+    __koral_system_error_test_record_custom(custom_detail);
+    if (__koral_system_error_latest_domain()
+            != KORAL_SYSTEM_ERROR_DOMAIN_CUSTOM) {
+        fprintf(stderr, "FAIL: custom record did not replace errno domain\n");
+        abort();
+    }
+    expect_i64(
+        __koral_system_error_capture_errno(), 0,
+        "custom errno capture must have no ambient raw code");
+    if (strcmp((const char*)__koral_system_error_snapshot_text(),
+               custom_detail) != 0) {
+        fprintf(stderr, "FAIL: custom detail was lost by errno capture\n");
+        abort();
+    }
+
+    __koral_system_error_test_record_custom("stale custom detail");
+    __koral_system_error_test_record_errno(ENOENT);
+    if (__koral_system_error_latest_domain()
+            != KORAL_SYSTEM_ERROR_DOMAIN_ERRNO) {
+        fprintf(stderr, "FAIL: errno record did not replace custom domain\n");
+        abort();
+    }
+    if (strcmp((const char*)__koral_last_error_text(),
+               strerror(ENOENT)) != 0) {
+        fprintf(stderr, "FAIL: last_error_message ignored recorded errno\n");
+        abort();
+    }
+
 #if defined(_WIN32) || defined(_WIN64)
+extern int32_t __koral_stat(const uint8_t* path, void* out);
+
+    if (__koral_stat(NULL, NULL) == 0) {
+        fprintf(stderr, "FAIL: null path unexpectedly succeeded\n");
+        abort();
+    }
+    if (__koral_system_error_latest_domain()
+            != KORAL_SYSTEM_ERROR_DOMAIN_WIN32) {
+        fprintf(stderr, "FAIL: wrapper invalid-argument failure lost Win32 domain\n");
+        abort();
+    }
+    expect_i64(
+        __koral_system_error_capture_win32(), ERROR_INVALID_PARAMETER,
+        "wrapper invalid-argument failure preserves Win32 domain");
+
     expect_kind(__koral_system_error_kind_win32(ERROR_FILE_NOT_FOUND),
         KORAL_SYSTEM_ERROR_NOT_FOUND, "Win32 ERROR_FILE_NOT_FOUND");
     expect_kind(__koral_system_error_kind_win32(ERROR_ACCESS_DENIED),
@@ -90,6 +156,80 @@ int main(void) {
         KORAL_SYSTEM_ERROR_WOULD_BLOCK, "Winsock WSAEWOULDBLOCK");
     expect_kind(__koral_system_error_kind_winsock(WSAEADDRINUSE),
         KORAL_SYSTEM_ERROR_ADDRESS_IN_USE, "Winsock WSAEADDRINUSE");
+
+    SetLastError(ERROR_ACCESS_DENIED);
+    int64_t captured_win32 = __koral_system_error_capture_win32();
+    if (captured_win32 != ERROR_ACCESS_DENIED) {
+        fprintf(stderr, "FAIL: Win32 capture raw code\n");
+        abort();
+    }
+    if (__koral_system_error_snapshot_text()[0] == '\0') {
+        fprintf(stderr, "FAIL: Win32 capture lost system detail\n");
+        abort();
+    }
+
+    WSASetLastError(WSAECONNRESET);
+    int64_t captured_winsock = __koral_system_error_capture_winsock();
+    if (captured_winsock != WSAECONNRESET) {
+        fprintf(stderr, "FAIL: Winsock capture raw code\n");
+        abort();
+    }
+    if (__koral_system_error_snapshot_text()[0] == '\0') {
+        fprintf(stderr, "FAIL: Winsock capture lost system detail\n");
+        abort();
+    }
+
+    errno = EACCES;
+    SetLastError(ERROR_ACCESS_DENIED);
+    __koral_system_error_test_record_custom("custom before win32");
+    expect_i64(
+        __koral_system_error_capture_win32(), 0,
+        "custom Win32 capture must have no ambient raw code");
+
+    SetLastError(ERROR_ACCESS_DENIED);
+    __koral_system_error_test_record_custom("custom before winsock");
+    WSASetLastError(WSAEACCES);
+    expect_i64(
+        __koral_system_error_capture_winsock(), 0,
+        "custom Winsock capture must have no ambient raw code");
+
+    const uint32_t wide_raw = UINT32_C(0xF0000001);
+    __koral_system_error_test_record_win32(wide_raw);
+    if (__koral_system_error_latest_domain()
+            != KORAL_SYSTEM_ERROR_DOMAIN_WIN32) {
+        fprintf(stderr, "FAIL: Win32 record was not selected as latest domain\n");
+        abort();
+    }
+    expect_i64(
+        __koral_system_error_capture_win32(),
+        (int64_t)(uint64_t)wide_raw,
+        "Win32 capture preserves full unsigned raw code");
+    int32_t wide_win32_kind_input =
+        (uint64_t)wide_raw > (uint64_t)INT32_MAX
+            ? 0
+            : (int32_t)wide_raw;
+    expect_kind(
+        __koral_system_error_kind_win32(wide_win32_kind_input),
+        KORAL_SYSTEM_ERROR_OTHER,
+        "high Win32 raw code classifies as Other");
+
+    __koral_system_error_test_record_winsock(wide_raw);
+    expect_i64(
+        __koral_system_error_capture_winsock(),
+        (int64_t)(uint64_t)wide_raw,
+        "Winsock capture preserves full unsigned raw code");
+
+    __koral_system_error_test_record_custom("stale custom");
+    __koral_system_error_test_record_win32(ERROR_BROKEN_PIPE);
+    expect_i64(
+        __koral_system_error_capture_win32(), ERROR_BROKEN_PIPE,
+        "Win32 record replaces custom snapshot");
+
+    __koral_system_error_test_record_winsock(WSAECONNRESET);
+    __koral_system_error_test_record_errno(ENOENT);
+    expect_i64(
+        __koral_system_error_capture_errno(), ENOENT,
+        "errno record replaces Winsock snapshot");
 #endif
 
     puts("system_error_classify_ok");

@@ -1,5 +1,7 @@
 using "std" { ... };
-using "std/io" { IoError, Reader, Writer };
+using "std/io" {
+    IoError, Reader, Writer, system_error_from_crt, system_error_from_platform,
+};
 using "std/time" { DateTime };
 // ============================================================================
 // std.os - Convenience File System Functions
@@ -257,7 +259,10 @@ public let remove_file[T: ToPath](path: T): Result[Void] = {
     let s = path.to_path().to_string();
     let cs = CString.from_string(s) or return;
     return if unsafe { __koral_remove(cs.borrow_ptr()) } == 0 then Result[Void].Ok({})
-    else Result[Void].Error(last_error_message());
+    else Result[Void].Error(system_error_from_crt(
+        operation = "remove file",
+        subject = Option[String].Some(s),
+    ));
 };
 
 /// Rename or move a file/directory
@@ -267,7 +272,10 @@ public let rename_path[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void] 
     let src_cs = CString.from_string(src_s) or return;
     let to_cs = CString.from_string(to_s) or return;
     return if unsafe { __koral_rename(src_cs.borrow_ptr(), to_cs.borrow_ptr()) } == 0 then Result[Void].Ok({})
-    else Result[Void].Error(last_error_message());
+    else Result[Void].Error(system_error_from_crt(
+        operation = "rename path",
+        subject = Option[String].Some("\(src_s) -> \(to_s)"),
+    ));
 };
 
 /// Move `src` to `to`: rename first (atomic on one device); when the rename
@@ -333,7 +341,10 @@ public let canonical_path[T: ToPath](path: T): Result[Path] = {
     defer unsafe { dealloc_memory(buf) };
     let result = unsafe { __koral_realpath(cs.borrow_ptr(), buf, 4096) };
     if result != 0 then {
-        return Result[Path].Error(last_error_message());
+        return Result[Path].Error(system_error_from_platform(
+            operation = "canonicalize path",
+            subject = Option[String].Some(s),
+        ));
     };
     return when unsafe { String.from_cstring_ptr(buf) } in {
         .Ok(resolved) then Result[Path].Ok(resolved.to_path().normalize()),
@@ -379,7 +390,10 @@ public let open_file[T: ToPath](path: T, mode: OpenMode): Result[File] = {
     let cs = CString.from_string(s) or return;
     let fd = unsafe { __koral_open(cs.borrow_ptr(), open_mode, perm) };
     if fd < 0 then {
-        return Result[File].Error(last_error_message());
+        return Result[File].Error(system_error_from_platform(
+            operation = "open file",
+            subject = Option[String].Some(s),
+        ));
     };
     return Result[File].Ok(File(FileStorage(fd, opened)));
 };
@@ -398,7 +412,10 @@ public let file_info[T: ToPath](path: T): Result[FileInfo] = {
     let cs = CString.from_string(s) or return;
     let result = unsafe { __koral_stat(cs.borrow_ptr(), &stat_buf) };
     if result != 0 then {
-        return Result[FileInfo].Error(last_error_message());
+        return Result[FileInfo].Error(system_error_from_platform(
+            operation = "stat path",
+            subject = Option[String].Some(s),
+        ));
     };
     let ft = when stat_buf.file_type in {
         0 then FileType.RegularFile(),
@@ -425,7 +442,10 @@ public let symlink_info[T: ToPath](path: T): Result[FileInfo] = {
     let cs = CString.from_string(s) or return;
     let result = unsafe { __koral_lstat(cs.borrow_ptr(), &stat_buf) };
     if result != 0 then {
-        return Result[FileInfo].Error(last_error_message());
+        return Result[FileInfo].Error(system_error_from_platform(
+            operation = "stat symlink",
+            subject = Option[String].Some(s),
+        ));
     };
     let ft = when stat_buf.file_type in {
         0 then FileType.RegularFile(),
@@ -455,7 +475,10 @@ public let set_permissions[T: ToPath](path: T, perm: Permission): Result[Void] =
     let cs = CString.from_string(s) or return;
     let result = unsafe { __koral_chmod(cs.borrow_ptr(), perm.mode()) };
     if result != 0 then {
-        return Result[Void].Error(last_error_message());
+        return Result[Void].Error(system_error_from_platform(
+            operation = "set permissions",
+            subject = Option[String].Some(s),
+        ));
     };
     return Result[Void].Ok({});
 };
@@ -475,7 +498,11 @@ public let set_file_times[T: ToPath](
     let rc = unsafe {
         __koral_set_file_times(cs.borrow_ptr(), a.secs, a.nanos, m.secs, m.nanos)
     };
-    return if rc == 0 then Result[Void].Ok({}) else Result[Void].Error(last_error_message());
+    return if rc == 0 then Result[Void].Ok({})
+    else Result[Void].Error(system_error_from_platform(
+        operation = "set file times",
+        subject = Option[String].Some(s),
+    ));
 };
 
 /// Create a hard link at `link` pointing to `to`
@@ -489,7 +516,10 @@ public let create_hard_link[T1: ToPath, T2: ToPath](link: T1, to: T2 =): Result[
     let link_cs = CString.from_string(link_s) or return;
     let result = unsafe { __koral_link(target_cs.borrow_ptr(), link_cs.borrow_ptr()) };
     if result != 0 then {
-        return Result[Void].Error(last_error_message());
+        return Result[Void].Error(system_error_from_platform(
+            operation = "create hard link",
+            subject = Option[String].Some("\(target_s) -> \(link_s)"),
+        ));
     };
     return Result[Void].Ok({});
 };
@@ -505,7 +535,10 @@ public let create_symlink[T1: ToPath, T2: ToPath](link: T1, to: T2 =): Result[Vo
     let link_cs = CString.from_string(link_s) or return;
     let result = unsafe { __koral_symlink(target_cs.borrow_ptr(), link_cs.borrow_ptr()) };
     if result != 0 then {
-        return Result[Void].Error(last_error_message());
+        return Result[Void].Error(system_error_from_platform(
+            operation = "create symbolic link",
+            subject = Option[String].Some("\(target_s) -> \(link_s)"),
+        ));
     };
     return Result[Void].Ok({});
 };
@@ -523,8 +556,12 @@ public let read_symlink[T: ToPath](path: T): Result[Path] = {
         let buf = unsafe { alloc_memory[UInt8](UInt(buf_size)) };
         let result = unsafe { __koral_readlink(cs.borrow_ptr(), buf, UInt(buf_size)) };
         if result < 0 then {
+            let error = system_error_from_platform(
+                operation = "read symbolic link",
+                subject = Option[String].Some(s),
+            );
             unsafe { dealloc_memory(buf) };
-            return Result[Path].Error(last_error_message());
+            return Result[Path].Error(error);
         };
         if Int(result) < buf_size then {
             // symlink 目标字节不保证 UTF-8：lossy 转换（U+FFFD），不失败。
@@ -545,7 +582,10 @@ public let truncate_file[T: ToPath](path: T, size: Int): Result[Void] = {
     let cs = CString.from_string(s) or return;
     let result = unsafe { __koral_truncate(cs.borrow_ptr(), Int64(size)) };
     if result != 0 then {
-        return Result[Void].Error(last_error_message());
+        return Result[Void].Error(system_error_from_platform(
+            operation = "truncate file",
+            subject = Option[String].Some(s),
+        ));
     };
     return Result[Void].Ok({});
 };
@@ -586,7 +626,10 @@ public let create_temp_file[T: ToPath](dir: T, prefix: String = ""): Result[File
     buf.push(0);
     let fd = unsafe { __koral_mkstemp(buf.borrow_mut_ptr()) };
     if fd < 0 then {
-        return Result[File].Error(last_error_message());
+        return Result[File].Error(system_error_from_crt(
+            operation = "create temporary file",
+            subject = Option[String].Some(template_text),
+        ));
     };
     let file_path = unsafe { String.from_cstring_ptr_unchecked(buf.borrow_mut_ptr()) };
     return Result[File].Ok(File(FileStorage(fd, file_path.to_path())));

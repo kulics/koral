@@ -1,4 +1,5 @@
 using "std" { ... };
+using "std/io" { system_error_from_platform };
 using "std/sync" { Mutex };
 using "std/time" { MonoTime };
 // ============================================================================
@@ -197,7 +198,10 @@ given Process {
         let result = unsafe { __koral_send_signal(self.storage.pid, number) };
         self.storage.mutex.unlock();
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_platform(
+                operation = "kill process",
+                subject = Option[String].Some("pid \(self.storage.pid)"),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -220,7 +224,10 @@ given Process {
         let result = unsafe { __koral_send_signal(self.storage.pid, number) };
         self.storage.mutex.unlock();
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_platform(
+                operation = "send process signal",
+                subject = Option[String].Some("pid \(self.storage.pid)"),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -248,7 +255,10 @@ given Process {
         };
         self.storage.mutex.unlock();
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_platform(
+                operation = "send process-group signal",
+                subject = Option[String].Some("pid \(self.storage.pid)"),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -270,7 +280,10 @@ given Process {
         let result = unsafe { __koral_send_signal(self.storage.pid, number) };
         self.storage.mutex.unlock();
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_platform(
+                operation = "terminate process",
+                subject = Option[String].Some("pid \(self.storage.pid)"),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -339,7 +352,10 @@ given Process {
                 return Result[ExitStatus].Error("process already detached");
             };
             self.storage.mutex.unlock();
-            return Result[ExitStatus].Error(last_error_message());
+            return Result[ExitStatus].Error(system_error_from_platform(
+                operation = "wait for process",
+                subject = Option[String].Some("pid \(self.storage.pid)"),
+            ));
         };
         // 段二：加锁回收。
         self.storage.mutex.lock();
@@ -365,7 +381,10 @@ given Process {
         };
         if result != 0 then {
             self.storage.mutex.unlock();
-            return Result[ExitStatus].Error(last_error_message());
+            return Result[ExitStatus].Error(system_error_from_platform(
+                operation = "wait for process",
+                subject = Option[String].Some("pid \(self.storage.pid)"),
+            ));
         };
         self.storage.peak_rss_bytes = maxrss;
         self.storage.raw_status = if signal_num > 0 then {
@@ -466,7 +485,10 @@ given Process {
         };
 
         if read_result != 0 then {
-            return Result[Pair[CommandOutput, Bool]].Error(last_error_message());
+            return Result[Pair[CommandOutput, Bool]].Error(system_error_from_platform(
+                operation = "read process output",
+                subject = Option[String].Some("pid \(self.storage.pid)"),
+            ));
         };
 
         if timed_out != 0 then {
@@ -620,7 +642,10 @@ given Process {
         };
         if result < 0 then {
             self.storage.mutex.unlock();
-            return Result[Option[ExitStatus]].Error(last_error_message());
+            return Result[Option[ExitStatus]].Error(system_error_from_platform(
+                operation = "poll process",
+                subject = Option[String].Some("pid \(self.storage.pid)"),
+            ));
         };
         if result == 0 then {
             self.storage.mutex.unlock();

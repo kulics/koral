@@ -1,123 +1,167 @@
 # std capability implementation
 
-> **Status**：S0 审计与内部分类探针已实施；公开 API 仍保持不变。
+> **Status**：S0 审计与 API-1 `SystemError` 已实施 · 2026-12-09
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
-> **当前范围**：P0-S0 的系统错误清单、运行时分类映射、测试钉与文档基线。
+> **当前范围**：`std/io` 的公开系统错误，以及 `std/io`、`std/os`、
+> `std/net`、`std/proc` 的系统调用失败迁移。
 
 ## 摘要
 
-S0 只建立 `SystemError` 的实施证据，不暴露新的 Koral 公开声明。当前公开 `std/io`、
-`std/os`、`std/net`、`std/proc` 签名与错误传播形态不变。
+API-1 把 S0 建立的分类探针变成 `std/io` 的公开 `SystemErrorKind` /
+`SystemError`，并迁移系统标准库里所有直接返回 `last_error_message()` 的公开
+失败路径。迁移后的错误保留稳定分类、raw code、operation、subject 和原始
+诊断文本。`SystemError` 只属于 `std/io`，没有并入根 `std`。
 
-## 当前系统错误面
+S0 盘点的 112 处 `last_error_message()` 用点现为 **0**。地址/UTF-8/路径/
+大小等领域校验仍返回原来的类型化错误或 String；它们没有被伪装成系统错误。
 
-以 2026-12-08 的源码为基线，`last_error_message()` 在系统标准库面出现 112 次，其中
-89 处直接构造 `Result.Error(last_error_message())`，其余 23 处被 `IoError.Other`、更高层
-错误或中间分支包裹。
+## 公开契约
 
-| 模块 | 直接 Result 字符串错误 | `last_error_message()` 总使用 | 入口文件 |
-|---|---:|---:|---|
-| `std/io` | 3 | 3 | `stdio.koral` |
-| `std/os` | 29 | 38 | `dir.koral`, `env.koral`, `file.koral`, `fs.koral` |
-| `std/net` | 46 | 57 | `tcp_listener.koral`, `tcp_socket.koral`, `udp_socket.koral`, `unix_socket.koral` |
-| `std/proc` | 11 | 14 | `builder.koral`, `pipes.koral`, `process.koral`, `signal.koral`, `utils.koral` |
-| 合计 | 89 | 112 | 14 个实现文件 |
+`std/io` 暴露：
 
-## 每文件覆盖
+- `SystemErrorKind`：13 个稳定值，从 NotFound 到 Other；
+- `SystemError.new(kind, operation:, raw_code:, subject:, detail:)`：
+  供包外原生适配器构造结构化错误；
+- `kind`、`raw_code`、`operation`、`subject`、`detail`；
+- `is_retryable`、`is_temporary`；
+- `Error.message`、`Error.source`。
 
-| 文件 | 当前公共操作面 |
-|---|---|
-| `std/io/stdio.koral` | `Stdin.read`、`Stdout.write`、`Stderr.write` |
-| `std/os/dir.koral` | 建目、递归建目、删目录、建临时目录 |
-| `std/os/env.koral` | 环境写入、删除、CWD、hostname、current_exe |
-| `std/os/file.koral` | stat、sync、锁、pread/pwrite、Reader/Writer/Seeker |
-| `std/os/fs.koral` | 文件与路径操作、权限、时间、链接、临时文件 |
-| `std/net/tcp_listener.koral` | bind、listen、accept、local address |
-| `std/net/tcp_socket.koral` | connect、keepalive、socket option、shutdown、timeout、read/write |
-| `std/net/udp_socket.koral` | bind/send/recv、connect、地址、broadcast、timeout |
-| `std/net/unix_socket.koral` | Unix connect/bind/accept、shutdown、read/write |
-| `std/proc/builder.koral` | spawn 分类中的底层系统错误 |
-| `std/proc/pipes.koral` | StdinPipe/StdoutPipe/StderrPipe 读写 |
-| `std/proc/process.koral` | kill/signal/wait/wait_output/try_wait |
-| `std/proc/signal.koral` | raise_signal |
-| `std/proc/utils.koral` | send_process_signal |
+字段仍是私有的。`std` 包内构造器
+`from_errno` / `from_win32` / `from_winsock` 是 `protected`；Windows
+Winsock 路径不再把 WSA code 当成 CRT errno 分类。根模块的
+`last_error_message()` 保留为兼容 helper，但 `std/io` / `os` / `net` /
+`proc` 的公开系统失败不再使用它。
 
-## 错误来源域
+## 迁移清单
 
-当前消息看似统一，底层来源实际分四种：
+基线统计来自 S0，覆盖每一个 `last_error_message()` 直接调用点：
 
-1. **POSIX errno**
-   - 大多数 Unix 文件、进程、网络操作直接保留 `errno`。
-2. **Windows Win32 last error**
-   - 文件、目录、进程与转换路径在运行时记录到 TLS `s_win32_last_error`。
-   - `last_error_message()` 读取一次后清掉该记录。
-3. **Windows Winsock**
-   - socket shim 把 `WSAGetLastError()` 折进 `errno`。
-   - 调用 Koral 时已丢失“这到底是 CRT errno 还是 WSA code”的来源域。
-4. **custom text**
-   - 超时、拒绝与没有自然系统码的失败只写 `s_custom_error_text`。
-   - 它是一次性消息，没有 raw code，也无法独立分类。
+| 模块 | 文件 | 基线用点 | 当前迁移 |
+|---|---|---:|---|
+| `std/io` | `stdio.koral` | 3 | stdin read、stdout/stderr write → CRT `SystemError` |
+| `std/os` | `dir.koral` | 6 | create/remove/open/temporary directory → CRT 或 Win32 `SystemError` |
+| `std/os` | `env.koral` | 6 | env mutation、cwd、hostname、current executable |
+| `std/os` | `file.koral` | 13 | read/write、stat、sync、lock、pread/pwrite、seek |
+| `std/os` | `fs.koral` | 13 | open/stat/path/link/permission/time/truncate/temp file |
+| `std/net` | `tcp_listener.koral` | 7 | create/setopt/bind/listen/accept/address query |
+| `std/net` | `tcp_socket.koral` | 25 | connect、option、address、shutdown、read/write |
+| `std/net` | `udp_socket.koral` | 15 | bind、send/recv、connect、option、address |
+| `std/net` | `unix_socket.koral` | 10 | Unix connect/bind/listen/accept/read/write |
+| `std/proc` | `builder.koral` | 1 | spawn 的 Other；NotFound / PermissionDenied 也保留底层错误 |
+| `std/proc` | `pipes.koral` | 3 | child stdin/stdout/stderr pipe |
+| `std/proc` | `process.koral` | 8 | signal、wait、try_wait、output drain |
+| `std/proc` | `signal.koral` | 1 | raise signal |
+| `std/proc` | `utils.koral` | 1 | send process signal |
+| 合计 | 14 个文件 | 112 | **0** 处直接 `last_error_message()` |
 
-这些来源不能共用一个无域 raw code：相同整数在 Win32、Winsock 和 POSIX
-不表示相同错误。API-1 的捕获构造器必须保留来源域，且在失败 syscall 后立即调用。
+额外迁移 `net/lookup.koral`：`getaddrinfo` 失败过去只有自定义 String，
+现在是 resolver-domain `SystemError`。这不属于 S0 的 112 个 last-error 用点。
 
-## 首轮分类映射
+## 错误域与快照
 
-`std/koral_runtime.h` 现在提供 C 内部分类值；它们是实现探针，不是 Koral 公共 API。
-`std/koral_runtime.c` 提供三个纯函数：
+运行时保持四个来源域：
 
-- `__koral_system_error_kind_errno(code)`
-- `__koral_system_error_kind_win32(code)`（Windows）
-- `__koral_system_error_kind_winsock(code)`（Windows）
+| 域 | 使用面 | 构造路径 |
+|---|---|---|
+| POSIX / CRT errno | POSIX 系统调用、Windows `_read` / `_write` / `_wstat` 等 CRT 调用 | `from_errno` |
+| Win32 last error | Win32 文件、进程、环境、pipe 与 handle API | `from_win32` |
+| Winsock | socket create/connect/bind/accept/io/option | `from_winsock` |
+| resolver | POSIX `gai` / Windows Winsock resolver | 内部 resolver capture + `SystemError.new` |
 
-首轮映射只固定候选 API 中已有的稳定集合：
+`koral_runtime.c` 在失败点保存 raw code 和对应文本：
 
-| kind | POSIX errno 代表 | Win32 代表 | Winsock 代表 |
+- CRT 路径立即快照 `errno` 与 `strerror`；
+- Win32 / Winsock 路径立即快照各自 code 与 `FormatMessage` 文本；
+- custom timeout/refusal 文本仍是一次性 TLS snapshot；
+- cleanup `close`、free、锁释放不会把已保存 code/detail 换成另一条失败；
+- socket reactor 把 Windows Winsock code 保存在独立 TLS，而不是只复制进
+  CRT `errno`。
+
+纯分类函数仍是：
+
+- `__koral_system_error_kind_errno`
+- `__koral_system_error_kind_win32`
+- `__koral_system_error_kind_winsock`
+- 内部 `__koral_system_error_kind_resolver`
+
+## 分类与 retry 语义
+
+| kind | POSIX errno 代表 | Win32 代表 | Winsock / resolver 代表 |
 |---|---|---|---|
-| NotFound | `ENOENT` | `ERROR_FILE_NOT_FOUND`, `ERROR_PATH_NOT_FOUND` | 暂不映射 |
-| PermissionDenied | `EACCES`, `EPERM` | `ERROR_ACCESS_DENIED` | `WSAEACCES` |
-| AlreadyExists | `EEXIST` | `ERROR_FILE_EXISTS`, `ERROR_ALREADY_EXISTS` | 暂不映射 |
-| InvalidInput | `EINVAL`, `ENAMETOOLONG`, `EISDIR` | `ERROR_INVALID_PARAMETER`, `ERROR_INVALID_NAME` | `WSAEINVAL`, `WSAEFAULT` |
-| Interrupted | `EINTR` | `ERROR_OPERATION_ABORTED` | `WSAEINTR` |
-| TimedOut | `ETIMEDOUT` | `WAIT_TIMEOUT`, `ERROR_TIMEOUT` | `WSAETIMEDOUT` |
-| WouldBlock | `EAGAIN`, `EWOULDBLOCK`, `EINPROGRESS`, `EALREADY` | `ERROR_IO_PENDING`, `ERROR_LOCK_VIOLATION` | `WSAEWOULDBLOCK`, `WSAEINPROGRESS`, `WSAEALREADY` |
-| ConnectionRefused | `ECONNREFUSED` | 暂不映射 | `WSAECONNREFUSED` |
-| ConnectionReset | `ECONNRESET`, `ECONNABORTED` | 暂不映射 | `WSAECONNRESET`, `WSAECONNABORTED` |
-| BrokenPipe | `EPIPE`, `ENOTCONN`, `ESHUTDOWN` | `ERROR_BROKEN_PIPE`, `ERROR_PIPE_NOT_CONNECTED` | `WSAESHUTDOWN` |
-| AddressInUse | `EADDRINUSE` | `ERROR_ADDRESS_ALREADY_ASSOCIATED` | `WSAEADDRINUSE` |
-| Unsupported | `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`, `EAFNOSUPPORT` | `ERROR_NOT_SUPPORTED` | `WSAEOPNOTSUPP`, `WSAEAFNOSUPPORT` |
-| Other | 未识别或无候选稳定分类 | 未识别 | 未识别 |
+| NotFound | `ENOENT` | file/path not found | resolver host/data not found |
+| PermissionDenied | `EACCES`, `EPERM` | access denied/sharing/privilege | `WSAEACCES` |
+| AlreadyExists | `EEXIST` | file/already exists | — |
+| InvalidInput | `EINVAL`, `ENAMETOOLONG`, `EISDIR` | invalid parameter/name/handle | `WSAEINVAL`, `WSAEFAULT`, `EAI_*` bad argument |
+| Interrupted | `EINTR` | operation aborted | `WSAEINTR` |
+| TimedOut | `ETIMEDOUT` | wait/error timeout | `WSAETIMEDOUT`, resolver temporary failure |
+| WouldBlock | `EAGAIN`, `EWOULDBLOCK`, `EINPROGRESS`, `EALREADY` | I/O/lock pending | corresponding `WSAE*` |
+| ConnectionRefused | `ECONNREFUSED` | — | `WSAECONNREFUSED` |
+| ConnectionReset | `ECONNRESET`, `ECONNABORTED` | — | reset/aborted/not-connected |
+| BrokenPipe | `EPIPE`, `ENOTCONN`, `ESHUTDOWN` | broken/no-data pipe | `WSAESHUTDOWN` |
+| AddressInUse | `EADDRINUSE` | address already associated | `WSAEADDRINUSE` |
+| Unsupported | not supported / sys / address family | not supported/not implemented | unsupported option/protocol/address family |
+| Other | 未识别 | 未识别 | 未识别 |
 
-映射函数只依赖显式传入的 code，不读取 last-error TLS，不修改 `errno`，也不改变
-`last_error_message()`。API-1 可以在完成兼容评审后使用这些函数。
+`is_retryable` 覆盖 Interrupted、TimedOut、WouldBlock、ConnectionRefused 与
+ConnectionReset。`is_temporary` 收敛为 Interrupted、TimedOut、WouldBlock。
+分类之外的原始 code 仍可由 `raw_code` 判断。
 
-## 尚未冻结的边界
+## IoError 与领域错误
 
-1. `ENOTDIR`、`EISDIR`、`ENAMETOOLONG`、`ENOSPC` 等是否应得到独立 kind，还是保留
-   `InvalidInput` / `Other` 加 raw code。
-2. `Interrupted`、`WouldBlock`、`TimedOut` 的 `retryable` / `temporary` 分层还未实现；
-   S0 只映射 kind。
-3. custom text 类错误没有 raw code；API-1 要决定 `raw_code = None()` 的语义。
-4. Windows 部分 typed socket-option helper 当前只返回 `-1`；API-1 迁移时必须同时快照
-   WSA code，不能继续依赖可能过期的 last error。
-5. `SpawnError` / `RunError` 目前只保存 message；让 `source()` 返回底层
-   `SystemError` 会改变公开 enum/错误链设计，必须单独审核。
+`IoError.InvalidUtf8`、`WriteZero`、`UnexpectedEof` 保持不变。
+accept 的 deadline 仍是 `IoError.TimedOut`；socket `read` / `write` 的系统
+timeout 先捕获并耗掉 `SystemError` snapshot，再按既有公开语义返回
+`IoError.TimedOut`。其它 socket syscall 失败直接返回 `SystemError`。
+
+负 offset、非法地址、空 UDP buffer、负 timeout、路径/地址解析、glob 语法、
+进程 detached 状态与 Piped stdin 等不是系统调用错误，仍保持各自的 String /
+typed/domain error。
+
+## Error source 链
+
+`SpawnError` 保留 NotFound / PermissionDenied / Other 分类，并增加
+`SystemError` cause payload；`source()` 返回该 cause。`RunError.Other` 保留
+program wrapper 和 String/Error cause，`source()` 返回底层
+`SpawnError`、`SystemError` 或领域 String。`RunError.Timeout` 仍无 source，
+因为它是 command policy deadline，不是底层 syscall root failure。
+
+因此典型 `Command.run` spawn 失败链是：
+
+```text
+RunError -> SpawnError -> SystemError
+```
 
 ## 验证
 
-`tests/runtime-cases/system_error_classify_pin.c` 钉住：
+`tests/runtime-cases/system_error_classify_pin.c` 现在钉住：
 
-- POSIX / CRT errno 的稳定映射与 unknown fallback；
-- Windows Win32 文件/锁/管道映射；
-- Winsock connection/timeout/address mapping。
+- POSIX / CRT errno 分类和 unknown fallback；
+- errno capture 的 raw code/detail snapshot；
+- Windows Win32 文件/锁/管道分类与 capture；
+- Winsock connection/timeout/address 分类、独立域 capture；
+- Win32 / Winsock code 不交叉解释。
 
-`scripts/verify.sh` 在 runtime stress 阶段编译并运行该探针。此阶段不依赖生成 Koral
-代码，因此可在双编译器之前发现映射漂移。
+`tests/compiler-cases` 增加或扩展：
 
-## S0 不变量
+- `system_error_api_test.koral`：构造、全部 accessor、message、retryability、
+  Error source；
+- `os_file_info_test.koral`：missing file → `SystemError.NotFound` 与 context；
+- `net_tcp_test.koral` / `net_lookup_host_test.koral`：connect/resolver 映射；
+- `proc_spawn_error_test.koral` / `proc_run_error_partial_test.koral`：
+  typed wrapper、三层 source chain。
 
-- `std/koral.json` 不新增模块。
-- `std/**/*.koral` 不新增或修改公开声明。
-- `docs/api/std` 不发生签名页变化。
-- `last_error_message()` 的公开行为保持不变。
-- 新增 C 符号仅供运行时探针和未来 protected Koral 构造器使用。
+API-1 生成页为：
+
+- `docs/api/std/io.md`；
+- `docs/api/std/proc.md`；
+- `os` / `net` / root 签名页已重新生成并由 `--check` 校验无变化。
+
+## API-1 不变量
+
+- `SystemError` 只位于 `std/io`，根 `std` 不导出。
+- 未增加 manifest module。
+- validation / parse errors 不强制改为 `SystemError`。
+- timeout 的既有 `IoError.TimedOut` 语义保留。
+- raw code 保持 `Option[Int]`；错误码域不会丢失。
+- 任何公开系统失败的 `SystemError` snapshot 都在下一次 syscall 前捕获。
+- API-2 / P1 / P2 API 不包含在本次实现中。

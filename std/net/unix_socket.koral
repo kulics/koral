@@ -6,7 +6,7 @@ using "std" { ... };
 // Access via: using "std/net" { ... };
 // ============================================================================
 
-using "std/io" { Reader, Writer, IoError };
+using "std/io" { Reader, Writer, IoError, system_error_from_socket };
 using "std/os" { Path, ToPath };
 
 /// A Unix-domain stream socket (AF_UNIX) connected to a filesystem path.
@@ -38,14 +38,21 @@ given UnixSocket {
         let pstr = path.to_path().to_string();
         let fd = unsafe { __koral_socket_create_unix() };
         if fd < 0 then {
-            return Result[UnixSocket].Error(last_error_message());
+            return Result[UnixSocket].Error(system_error_from_socket(
+                operation = "create Unix socket",
+                subject = Option[String].Some(pstr),
+            ));
         };
         let rc = unsafe {
             __koral_socket_connect_unix(fd, pstr.borrow_ptr(), UInt64(pstr.count()))
         };
         if rc != 0 then {
+            let error = system_error_from_socket(
+                operation = "connect Unix socket",
+                subject = Option[String].Some(pstr),
+            );
             unsafe { __koral_socket_close(fd) };
-            return Result[UnixSocket].Error(last_error_message());
+            return Result[UnixSocket].Error(error);
         };
         return Result[UnixSocket].Ok(UnixSocket(fd));
     };
@@ -60,9 +67,16 @@ given UnixSocket {
         let result = unsafe { __koral_socket_shutdown(self.sock_fd, how_int) };
         if result != 0 then {
             if is_not_connected_error(socket_error_code()) then {
+                let _ = system_error_from_socket(
+                    operation = "shutdown Unix socket",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                );
                 return Result[Void].Ok({});
             };
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_socket(
+                operation = "shutdown Unix socket",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -84,7 +98,14 @@ given UnixSocket: Reader {
             __koral_socket_recv(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
         };
         if n < 0 then {
-            return Result[Int].Error(last_error_message());
+            let error = system_error_from_socket(
+                operation = "read Unix socket",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            );
+            if error.kind() is .TimedOut() then {
+                return Result[Int].Error(IoError.TimedOut());
+            };
+            return Result[Int].Error(error);
         };
         return Result[Int].Ok(Int(n));
     };
@@ -105,7 +126,14 @@ given UnixSocket: Writer {
             __koral_socket_send(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
         };
         if n < 0 then {
-            return Result[Int].Error(last_error_message());
+            let error = system_error_from_socket(
+                operation = "write Unix socket",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            );
+            if error.kind() is .TimedOut() then {
+                return Result[Int].Error(IoError.TimedOut());
+            };
+            return Result[Int].Error(error);
         };
         return Result[Int].Ok(Int(n));
     };
@@ -151,19 +179,30 @@ given UnixListener {
         let pstr = path.to_path().to_string();
         let fd = unsafe { __koral_socket_create_unix() };
         if fd < 0 then {
-            return Result[UnixListener].Error(last_error_message());
+            return Result[UnixListener].Error(system_error_from_socket(
+                operation = "create Unix listener",
+                subject = Option[String].Some(pstr),
+            ));
         };
         let bind_result = unsafe {
             __koral_socket_bind_unix(fd, pstr.borrow_ptr(), UInt64(pstr.count()))
         };
         if bind_result != 0 then {
+            let error = system_error_from_socket(
+                operation = "bind Unix socket",
+                subject = Option[String].Some(pstr),
+            );
             unsafe { __koral_socket_close(fd) };
-            return Result[UnixListener].Error(last_error_message());
+            return Result[UnixListener].Error(error);
         };
         let listen_result = unsafe { __koral_socket_listen(fd, 64) };
         if listen_result != 0 then {
+            let error = system_error_from_socket(
+                operation = "listen on Unix socket",
+                subject = Option[String].Some(pstr),
+            );
             unsafe { __koral_socket_close(fd) };
-            return Result[UnixListener].Error(last_error_message());
+            return Result[UnixListener].Error(error);
         };
         return Result[UnixListener].Ok(UnixListener(fd, Option[Duration].None()));
     };
@@ -196,17 +235,27 @@ given UnixListener {
                     __koral_socket_wait_readable(self.fd_raw, d.as_milliseconds())
                 };
                 if ready == 0 then {
+                    let _ = system_error_from_socket(
+                        operation = "accept Unix connection",
+                        subject = Option[String].Some("fd \(self.fd_raw)"),
+                    );
                     return Result[UnixSocket].Error(IoError.TimedOut());
                 };
                 if ready < 0 then {
-                    return Result[UnixSocket].Error(IoError.Other(last_error_message()));
+                    return Result[UnixSocket].Error(system_error_from_socket(
+                        operation = "wait for Unix connection",
+                        subject = Option[String].Some("fd \(self.fd_raw)"),
+                    ));
                 };
             },
             .None() then {},
         };
         let new_fd = unsafe { __koral_socket_accept_unix(self.fd_raw) };
         if new_fd < 0 then {
-            return Result[UnixSocket].Error(last_error_message());
+            return Result[UnixSocket].Error(system_error_from_socket(
+                operation = "accept Unix connection",
+                subject = Option[String].Some("fd \(self.fd_raw)"),
+            ));
         };
         return Result[UnixSocket].Ok(UnixSocket(new_fd));
     };

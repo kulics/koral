@@ -381,7 +381,8 @@ say "6. differential oracle"
 say "runtime error classification pin"
 RT_LIBS="$LINK_LIBS"
 "$CLANG" -I std tests/runtime-cases/system_error_classify_pin.c std/koral_runtime.c \
-  -o "$WORK/system_error_classify_pin$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
+  -o "$WORK/system_error_classify_pin$EXE" -DKORAL_SYSTEM_ERROR_TEST \
+  -Wno-everything -O1 $RT_LIBS $WIN_STACK
 "$WORK/system_error_classify_pin$EXE" > "$WORK/system_error_classify_pin.out"
 grep -q 'system_error_classify_ok' "$WORK/system_error_classify_pin.out" || {
   echo "system error classification pin failed" >&2

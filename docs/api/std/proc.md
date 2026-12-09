@@ -63,9 +63,12 @@ public let run_command_output(program: String, args: List[String]): Result[Comma
 /// `Command.spawn` 的失败分类（程序名随身）：找不到程序、无执行权限、其余
 /// 系统错误。spawn 的运行时返回码 -2/-3/-1 映射到三变体。
 public type sendable SpawnError {
-    NotFound(program: String),
-    PermissionDenied(program: String),
-    Other(program: String, message: String),
+    /// The executable could not be found; `cause` retains its system details.
+    NotFound(program: String, cause: SystemError),
+    /// The executable exists but cannot be executed; `cause` retains its system details.
+    PermissionDenied(program: String, cause: SystemError),
+    /// Another spawn system failure; `cause` retains its original system details.
+    Other(program: String, cause: SystemError),
 };
 
 /// `Command.run` / `run_output` 的失败分类（程序名随身）：`set_timeout` 的
@@ -73,8 +76,10 @@ public type sendable SpawnError {
 /// 其余失败（`Other`）。run/run_output 的失败面只有这一家（2026-12-04 规范
 /// 化：裸字符串/SpawnError 不再漏到返回面，超时不再把读到的数据扔掉）。
 public type sendable RunError {
+    /// The configured deadline expired; captured output is preserved.
     Timeout(program: String, partial_stdout: FrozenList[UInt8], partial_stderr: FrozenList[UInt8]),
-    Other(program: String, message: String),
+    /// A non-timeout failure, with its original error available as the source.
+    Other(program: String, cause: Error),
 };
 
 /// Command builder for configuring and launching child processes.
@@ -178,7 +183,7 @@ given SpawnError: Error {
     /// The failure text: `program not found: <p>` / `permission denied: <p>` /
     /// `<p>: <system message>`.
     public message(self): String;
-    /// No underlying cause: the spawn failure is terminal at this layer.
+    /// Return the captured operating-system failure.
     public source(self): Option[Error];
 };
 
@@ -186,7 +191,7 @@ given SpawnError: Error {
 given RunError: Error {
     /// The failure text: `timeout: <p>` / `<p>: <system message>`.
     public message(self): String;
-    /// No underlying cause: the run failure is terminal at this layer.
+    /// Timeout is a policy failure; other run failures retain their cause.
     public source(self): Option[Error];
 };
 

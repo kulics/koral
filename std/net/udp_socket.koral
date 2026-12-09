@@ -1,4 +1,5 @@
 using "std" { ... };
+using "std/io" { IoError, system_error_from_socket };
 // ============================================================================
 // std.net - UdpSocket Type
 // ============================================================================
@@ -52,11 +53,15 @@ given UdpSocket {
         else af_inet6;
         let sock_type: Int32 = sock_dgram;
         let protocol: Int32 = 0;
+        let addr_text = addr.to_string();
 
         // Create socket
         let fd = __koral_socket_create(domain, sock_type, protocol);
         if fd < 0 then {
-            return Result[UdpSocket].Error(last_error_message());
+            return Result[UdpSocket].Error(system_error_from_socket(
+                operation = "create UDP socket",
+                subject = Option[String].Some(addr_text),
+            ));
         };
 
         // Bind to address
@@ -65,8 +70,12 @@ given UdpSocket {
         let bind_result =
             unsafe { __koral_socket_bind(fd, addr_bytes.borrow_ptr(), addr_len) };
         if bind_result != 0 then {
+            let error = system_error_from_socket(
+                operation = "bind UDP socket",
+                subject = Option[String].Some(addr_text),
+            );
             unsafe { __koral_socket_close(fd) };
-            return Result[UdpSocket].Error(last_error_message());
+            return Result[UdpSocket].Error(error);
         };
 
         return Result[UdpSocket].Ok(UdpSocket(fd));
@@ -108,7 +117,14 @@ given UdpSocket {
             )
         };
         if n < 0 then {
-            return Result[Int].Error(last_error_message());
+            let error = system_error_from_socket(
+                operation = "send UDP datagram",
+                subject = Option[String].Some(addr.to_string()),
+            );
+            if error.kind() is .TimedOut() then {
+                return Result[Int].Error(IoError.TimedOut());
+            };
+            return Result[Int].Error(error);
         };
         return Result[Int].Ok(Int(n));
     };
@@ -149,7 +165,14 @@ given UdpSocket {
             )
         };
         if n < 0 then {
-            return Result[Pair[Int, SocketAddr]].Error(last_error_message());
+            let error = system_error_from_socket(
+                operation = "receive UDP datagram",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            );
+            if error.kind() is .TimedOut() then {
+                return Result[Pair[Int, SocketAddr]].Error(IoError.TimedOut());
+            };
+            return Result[Pair[Int, SocketAddr]].Error(error);
         };
 
         let actual_len = Int(addr_len);
@@ -189,7 +212,10 @@ given UdpSocket {
         let result =
             unsafe { __koral_socket_connect(self.sock_fd, addr_bytes.borrow_ptr(), addr_len) };
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_socket(
+                operation = "connect UDP socket",
+                subject = Option[String].Some(addr.to_string()),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -208,7 +234,14 @@ given UdpSocket {
             __koral_socket_send(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
         };
         if n < 0 then {
-            return Result[Int].Error(last_error_message());
+            let error = system_error_from_socket(
+                operation = "send UDP datagram",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            );
+            if error.kind() is .TimedOut() then {
+                return Result[Int].Error(IoError.TimedOut());
+            };
+            return Result[Int].Error(error);
         };
         return Result[Int].Ok(Int(n));
     };
@@ -227,7 +260,14 @@ given UdpSocket {
             __koral_socket_recv(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
         };
         if n < 0 then {
-            return Result[Int].Error(last_error_message());
+            let error = system_error_from_socket(
+                operation = "receive UDP datagram",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            );
+            if error.kind() is .TimedOut() then {
+                return Result[Int].Error(IoError.TimedOut());
+            };
+            return Result[Int].Error(error);
         };
         return Result[Int].Ok(Int(n));
     };
@@ -250,7 +290,10 @@ given UdpSocket {
         let result =
             unsafe { __koral_socket_getsockname(self.sock_fd, addr_buf, &addr_len) };
         if result != 0 then {
-            return Result[SocketAddr].Error(last_error_message());
+            return Result[SocketAddr].Error(system_error_from_socket(
+                operation = "get UDP local address",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ));
         };
 
         let actual_len = Int(addr_len);
@@ -277,7 +320,10 @@ given UdpSocket {
         let result =
             unsafe { __koral_socket_getpeername(self.sock_fd, addr_buf, &addr_len) };
         if result != 0 then {
-            return Result[SocketAddr].Error(last_error_message());
+            return Result[SocketAddr].Error(system_error_from_socket(
+                operation = "get UDP peer address",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ));
         };
 
         let actual_len = Int(addr_len);
@@ -315,7 +361,10 @@ given UdpSocket {
             )
         };
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_socket(
+                operation = "set UDP broadcast",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -342,7 +391,10 @@ given UdpSocket {
             )
         };
         if result != 0 then {
-            return Result[Bool].Error(last_error_message());
+            return Result[Bool].Error(system_error_from_socket(
+                operation = "get UDP broadcast",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ));
         };
         let value = unsafe { *opt_buf };
         return Result[Bool].Ok(value != UInt8(0));
@@ -371,7 +423,10 @@ given UdpSocket {
             )
         };
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_socket(
+                operation = "set UDP read timeout",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -395,7 +450,10 @@ given UdpSocket {
             )
         };
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_socket(
+                operation = "set UDP write timeout",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -422,7 +480,10 @@ given UdpSocket {
             )
         };
         if result != 0 then {
-            return Result[Option[Duration]].Error(last_error_message());
+            return Result[Option[Duration]].Error(system_error_from_socket(
+                operation = "get UDP read timeout",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ));
         };
         return Result[Option[Duration]].Ok(decode_timeout_option(tv_buf, len));
     };
@@ -449,7 +510,10 @@ given UdpSocket {
             )
         };
         if result != 0 then {
-            return Result[Option[Duration]].Error(last_error_message());
+            return Result[Option[Duration]].Error(system_error_from_socket(
+                operation = "get UDP write timeout",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ));
         };
         return Result[Option[Duration]].Ok(decode_timeout_option(tv_buf, len));
     };

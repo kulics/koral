@@ -6,7 +6,7 @@ using "std" { ... };
 // Access via: using "std/net" { ... };
 // ============================================================================
 
-using "std/io" { IoError };
+using "std/io" { IoError, system_error_from_socket };
 
 /// TCP listening socket that accepts incoming connections.
 /// Created by TcpListener.bind(); the socket is closed when the listener is dropped.
@@ -54,11 +54,15 @@ given TcpListener {
         else af_inet6;
         let sock_type: Int32 = sock_stream;
         let protocol: Int32 = 0;
+        let addr_text = addr.to_string();
 
         // Create socket
         let fd = __koral_socket_create(domain, sock_type, protocol);
         if fd < 0 then {
-            return Result[TcpListener].Error(last_error_message());
+            return Result[TcpListener].Error(system_error_from_socket(
+                operation = "create TCP socket",
+                subject = Option[String].Some(addr_text),
+            ));
         };
 
         // Set SO_REUSEADDR: level=SOL_SOCKET(1 ), optname=SO_REUSEADDR(2 )
@@ -81,8 +85,12 @@ given TcpListener {
             )
         };
         if setsock_result != 0 then {
+            let error = system_error_from_socket(
+                operation = "set reuse address",
+                subject = Option[String].Some(addr_text),
+            );
             unsafe { __koral_socket_close(fd) };
-            return Result[TcpListener].Error(last_error_message());
+            return Result[TcpListener].Error(error);
         };
 
         // Bind to address
@@ -91,15 +99,23 @@ given TcpListener {
         let bind_result =
             unsafe { __koral_socket_bind(fd, addr_bytes.borrow_ptr(), addr_len) };
         if bind_result != 0 then {
+            let error = system_error_from_socket(
+                operation = "bind TCP socket",
+                subject = Option[String].Some(addr_text),
+            );
             unsafe { __koral_socket_close(fd) };
-            return Result[TcpListener].Error(last_error_message());
+            return Result[TcpListener].Error(error);
         };
 
         // Listen with backlog=128
         let listen_result = unsafe { __koral_socket_listen(fd, Int32(128)) };
         if listen_result != 0 then {
+            let error = system_error_from_socket(
+                operation = "listen on TCP socket",
+                subject = Option[String].Some(addr_text),
+            );
             unsafe { __koral_socket_close(fd) };
-            return Result[TcpListener].Error(last_error_message());
+            return Result[TcpListener].Error(error);
         };
 
         return Result[TcpListener].Ok(TcpListener(fd, Option[Duration].None()));
@@ -134,11 +150,18 @@ given TcpListener {
                     __koral_socket_wait_readable(self.fd_raw, d.as_milliseconds())
                 };
                 if ready == 0 then {
+                    let _ = system_error_from_socket(
+                        operation = "accept TCP connection",
+                        subject = Option[String].Some("fd \(self.fd_raw)"),
+                    );
                     return Result[Pair[TcpSocket, SocketAddr]].Error(IoError.TimedOut());
                 };
                 if ready < 0 then {
                     return Result[Pair[TcpSocket, SocketAddr]].Error(
-                        IoError.Other(last_error_message()),
+                        system_error_from_socket(
+                            operation = "wait for TCP connection",
+                            subject = Option[String].Some("fd \(self.fd_raw)"),
+                        ),
                     );
                 };
             },
@@ -156,7 +179,10 @@ given TcpListener {
 
         let new_fd = unsafe { __koral_socket_accept(self.fd_raw, addr_buf, &addr_len) };
         if new_fd < 0 then {
-            return Result[Pair[TcpSocket, SocketAddr]].Error(last_error_message());
+            return Result[Pair[TcpSocket, SocketAddr]].Error(system_error_from_socket(
+                operation = "accept TCP connection",
+                subject = Option[String].Some("fd \(self.fd_raw)"),
+            ));
         };
 
         // Parse the sockaddr bytes into a SocketAddr
@@ -195,7 +221,10 @@ given TcpListener {
         let result =
             unsafe { __koral_socket_getsockname(self.fd_raw, addr_buf, &addr_len) };
         if result != 0 then {
-            return Result[SocketAddr].Error(last_error_message());
+            return Result[SocketAddr].Error(system_error_from_socket(
+                operation = "get TCP local address",
+                subject = Option[String].Some("fd \(self.fd_raw)"),
+            ));
         };
 
         // Parse the sockaddr bytes into a SocketAddr

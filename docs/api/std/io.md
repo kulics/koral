@@ -166,6 +166,43 @@ public type unsafe sendable mutable Stdout;
 /// and `panic`, is held across the call).
 public type unsafe sendable mutable Stderr;
 
+/// Stable cross-platform classifications for operating-system failures.
+///
+/// Values that do not have a portable meaning remain `Other`; callers can
+/// inspect `SystemError.raw_code()` when they need platform-specific detail.
+public type sendable SystemErrorKind {
+    /// A required file, path, host, or resource was not found.
+    NotFound(),
+    /// The operating system denied the requested access.
+    PermissionDenied(),
+    /// The requested resource already exists.
+    AlreadyExists(),
+    /// One or more arguments or the operation state were invalid.
+    InvalidInput(),
+    /// The operation was interrupted before completion.
+    Interrupted(),
+    /// The operating system's wait or operation deadline expired.
+    TimedOut(),
+    /// The operation cannot complete immediately without blocking.
+    WouldBlock(),
+    /// A remote endpoint actively refused the connection.
+    ConnectionRefused(),
+    /// An established connection was reset or aborted.
+    ConnectionReset(),
+    /// The read or write endpoint is no longer connected.
+    BrokenPipe(),
+    /// The requested address is already in use.
+    AddressInUse(),
+    /// The platform or endpoint does not support the operation.
+    Unsupported(),
+    /// Any system failure without a stable mapping above.
+    Other(),
+};
+
+/// A structured operating-system failure with stable classification and the
+/// original platform code, operation, optional subject, and diagnostic text.
+public type sendable SystemError;
+
 /// A `Reader` that tees every byte read into a `Writer` sink.
 public type mutable TeeReader[R: Reader, W: Writer];
 ```
@@ -583,6 +620,36 @@ given Stderr: Writer {
     /// flush is a no-op on the unbuffered handle (data is already in kernel
     /// buffer); it takes the write lock so flush serializes with writes.
     public flush(self): Result[Void];
+};
+
+/// Construction and access to the structured fields of `SystemError`.
+given SystemError {
+    /// Construct a system error from explicit adapter-supplied context.
+    public new(kind: SystemErrorKind, operation: String =, raw_code: Option[Int] =, subject: Option[String] =, detail: String =): SystemError;
+    /// Return the stable cross-platform classification.
+    public kind(self): SystemErrorKind;
+    /// Return the original platform code, or `None` for a code-less failure.
+    public raw_code(self): Option[Int];
+    /// Return the operation that failed.
+    public operation(self): String;
+    /// Return the path, address, descriptor, or other failure subject.
+    public subject(self): Option[String];
+    /// Return the original human-readable platform or runtime detail.
+    public detail(self): String;
+    /// Whether retrying the same operation may reasonably succeed without
+    /// changing its arguments.
+    public is_retryable(self): Bool;
+    /// Whether the condition is a temporary interruption, deadline, or
+    /// would-block state rather than a persistent input or permission error.
+    public is_temporary(self): Bool;
+};
+
+/// `Error` conformance for human-readable, root-cause-free reporting.
+given SystemError: Error {
+    /// Format the stable operation/subject context followed by platform detail.
+    public message(self): String;
+    /// `SystemError` is already the root system failure and wraps no cause.
+    public source(self): Option[Error];
 };
 
 /// Creates `TeeReader` values and reads through the tee.

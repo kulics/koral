@@ -6,7 +6,9 @@ using "std" { ... };
 // Access via: using "std/os" { ... };
 // ============================================================================
 
-using "std/io" { Reader, Writer, Seeker, SeekOrigin };
+using "std/io" {
+    Reader, Writer, Seeker, SeekOrigin, system_error_from_crt, system_error_from_platform,
+};
 
 // ============================================================================
 // FFI Declarations (forward declaration for drop semantics)
@@ -111,7 +113,10 @@ given File {
         };
         let n = unsafe { __koral_write(self.storage.fd, data, UInt(count)) };
         if n < 0 then {
-            return Result[Int].Error(last_error_message());
+            return Result[Int].Error(system_error_from_crt(
+                operation = "write file",
+                subject = Option[String].Some(self.storage.path.to_string()),
+            ));
         };
         return Result[Int].Ok(Int(n));
     };
@@ -125,7 +130,10 @@ given File {
         let mutable stat_buf = KoralStatResult(0, 0, 0, 0, 0, 0, 0, 0, 0);
         let result = unsafe { __koral_fstat(self.storage.fd, &stat_buf) };
         if result != 0 then {
-            return Result[FileInfo].Error(last_error_message());
+            return Result[FileInfo].Error(system_error_from_crt(
+                operation = "stat file",
+                subject = Option[String].Some(self.storage.path.to_string()),
+            ));
         };
         let ft = when stat_buf.file_type in {
             0 then FileType.RegularFile(),
@@ -149,7 +157,10 @@ given File {
     public sync(self): Result[Void] = {
         let result = unsafe { __koral_fsync(self.storage.fd) };
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_platform(
+                operation = "sync file",
+                subject = Option[String].Some(self.storage.path.to_string()),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -161,7 +172,10 @@ given File {
     public lock(self): Result[Void] = {
         let result = unsafe { __koral_flock(self.storage.fd, 2) }; // LOCK_EX
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_platform(
+                operation = "lock file",
+                subject = Option[String].Some(self.storage.path.to_string()),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -170,7 +184,10 @@ given File {
     public lock_shared(self): Result[Void] = {
         let result = unsafe { __koral_flock(self.storage.fd, 1) }; // LOCK_SH
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_platform(
+                operation = "lock file shared",
+                subject = Option[String].Some(self.storage.path.to_string()),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -185,7 +202,10 @@ given File {
         if __koral_errno_is_wouldblock() != 0 then {
             return Result[Bool].Ok(false);
         };
-        return Result[Bool].Error(last_error_message());
+        return Result[Bool].Error(system_error_from_platform(
+            operation = "try lock file",
+            subject = Option[String].Some(self.storage.path.to_string()),
+        ));
     };
 
     /// Try to acquire a shared lock (non-blocking)
@@ -198,14 +218,20 @@ given File {
         if __koral_errno_is_wouldblock() != 0 then {
             return Result[Bool].Ok(false);
         };
-        return Result[Bool].Error(last_error_message());
+        return Result[Bool].Error(system_error_from_platform(
+            operation = "try lock file shared",
+            subject = Option[String].Some(self.storage.path.to_string()),
+        ));
     };
 
     /// Release the lock
     public unlock(self): Result[Void] = {
         let result = unsafe { __koral_flock(self.storage.fd, 8) }; // LOCK_UN
         if result != 0 then {
-            return Result[Void].Error(last_error_message());
+            return Result[Void].Error(system_error_from_platform(
+                operation = "unlock file",
+                subject = Option[String].Some(self.storage.path.to_string()),
+            ));
         };
         return Result[Void].Ok({});
     };
@@ -225,7 +251,10 @@ given File {
             __koral_pread(self.storage.fd, into.elements(), UInt(end), offset)
         };
         if n < 0 then {
-            return Result[Int].Error(last_error_message());
+            return Result[Int].Error(system_error_from_platform(
+                operation = "read file at",
+                subject = Option[String].Some(self.storage.path.to_string()),
+            ));
         };
         return Result[Int].Ok(Int(n));
     };
@@ -245,7 +274,10 @@ given File {
             __koral_pwrite(self.storage.fd, from.elements(), UInt(end), offset)
         };
         if n < 0 then {
-            return Result[Int].Error(last_error_message());
+            return Result[Int].Error(system_error_from_platform(
+                operation = "write file at",
+                subject = Option[String].Some(self.storage.path.to_string()),
+            ));
         };
         return Result[Int].Ok(Int(n));
     };
@@ -266,7 +298,10 @@ given File: Reader {
             __koral_read(self.storage.fd, data_ptr, UInt(end - start))
         };
         if n < 0 then {
-            return Result[Int].Error(last_error_message());
+            return Result[Int].Error(system_error_from_crt(
+                operation = "read file",
+                subject = Option[String].Some(self.storage.path.to_string()),
+            ));
         };
         return Result[Int].Ok(Int(n));
     };
@@ -287,7 +322,10 @@ given File: Writer {
             __koral_write(self.storage.fd, data_ptr, UInt(end - start))
         };
         if n < 0 then {
-            return Result[Int].Error(last_error_message());
+            return Result[Int].Error(system_error_from_crt(
+                operation = "write file",
+                subject = Option[String].Some(self.storage.path.to_string()),
+            ));
         };
         return Result[Int].Ok(Int(n));
     };
@@ -319,7 +357,10 @@ given File: Seeker {
         };
         let new_pos = unsafe { __koral_lseek(self.storage.fd, offset, whence) };
         if new_pos < 0 then {
-            return Result[Int64].Error(last_error_message());
+            return Result[Int64].Error(system_error_from_crt(
+                operation = "seek file",
+                subject = Option[String].Some(self.storage.path.to_string()),
+            ));
         };
         return Result[Int64].Ok(new_pos);
     };

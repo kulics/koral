@@ -6,6 +6,7 @@
 // exit code 127, and run() must refuse Piped stdin instead of hanging forever.
 using "std/os" { ... };
 using "std/proc" { ... };
+using "std/io" { SystemError };
 
 let main(): Void = {
     // ========================================================================
@@ -24,6 +25,24 @@ let main(): Void = {
                 e.message().contains("koral_definitely_missing_program_xyz"),
                 "spawn error must carry the program name",
             );
+            let spawn_error = e.source().unwrap();
+            if spawn_error is spawned: SpawnError then {
+                assert(
+                    spawned.message().contains("program not found"),
+                    "RunError source retains SpawnError semantics",
+                );
+            } else {
+                panic("RunError source must retain the typed SpawnError");
+            };
+            let system_error = spawn_error.source().unwrap();
+            if system_error is se: SystemError then {
+                assert(
+                    se.kind() is .NotFound(),
+                    "spawn source is machine-classified as not found",
+                );
+            } else {
+                panic("SpawnError source must retain the SystemError");
+            };
         },
     };
 
