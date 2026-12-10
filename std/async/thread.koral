@@ -33,12 +33,38 @@ let unsafe foreign __koral_thread_set_name(name: *UInt8, len: UInt64): Void;
 //   3 = detached
 // A failed join releases the claim back to 0, so the handle stays retryable.
 
+/// Shared completion published by the task closure and replayed after state 2.
+/// The winning join synchronizes with the worker's write, then its seq-cst
+/// state publication lets every later waiter read this immutable result slot
+/// without a per-handle mutex.
+protected type unsafe sendable mutable ThreadCompletion[T: sendable](
+    private mutable value: Option[T],
+);
+
+given[T: sendable] ThreadCompletion[T] {
+    protected new(): ThreadCompletion[T] =
+        ThreadCompletion[T](Option[T].None());
+
+    protected publish(self, value: Option[T]): Void = {
+        self.value = value;
+    };
+
+    private take_replay(self): T = {
+        return when self.value in {
+            .Some(result) then result,
+            .None() then panic("Thread completion published before result"),
+        };
+    };
+};
+
 /// Internal constructor used by Task.spawn().
-let make_thread(
+protected let make_thread[T: sendable](
     handle: *UInt8,
     thread_id: UInt64,
     thread_name: Option[String],
-): Thread = Thread(handle, thread_id, thread_name, AtomicInt.new(0));
+    completion: ThreadCompletion[T],
+): Thread[T] =
+    Thread[T](handle, thread_id, thread_name, AtomicInt.new(0), completion);
 
 /// Handle to a spawned thread, obtained from Task.spawn().
 /// Release it with wait() or detach(); dropping it without either detaches the thread automatically.
@@ -46,15 +72,16 @@ let make_thread(
 /// is idiomatic, safe, and idempotent. The handle synchronizes its own state:
 /// exactly one thread performs the actual join (or detach), and every waiter
 /// observes the same completion outcome.
-public type unsafe sendable mutable Thread(
+public type unsafe sendable mutable Thread[T: sendable](
     handle: *UInt8,
     thread_id: UInt64,
     thread_name: Option[String],
     private state: AtomicInt,
+    private completion: ThreadCompletion[T],
 );
 
 /// Drop conformance: detaches the thread when it was neither waited nor detached.
-given Thread: Drop {
+given[T: sendable] Thread[T]: Drop {
 
     drop(self): Void = {
         // Claim the live state; only the winner detaches, exactly once.
@@ -65,7 +92,7 @@ given Thread: Drop {
 };
 
 /// Join or detach the thread, and query its id and name.
-given Thread {
+given[T: sendable] Thread[T] {
 
     /// Block until the thread finishes, and report its completion.
     /// Idempotent and thread-safe: any number of threads may call wait()
@@ -76,9 +103,9 @@ given Thread {
     /// handle open: the call stays retryable and Drop still detaches instead
     /// of leaking the OS thread resources. Returns Error("thread already
     /// detached") only while the handle is detached.
-    public wait(self): Result[Void] = {
+    public wait(self): Result[T] = {
         let mutable finished = false;
-        let mutable outcome = Result[Void].Error("failed to wait thread");
+        let mutable outcome = Result[T].Error("failed to wait thread");
         while not finished then {
             if self.state.compare_exchange(expected = 0, desired = 1) then {
                 // Claim won: this caller alone performs the join.
@@ -86,20 +113,20 @@ given Thread {
                 if result != 0 then {
                     // Release the claim: the handle stays open and retryable.
                     self.state.store(0);
-                    outcome = Result[Void].Error("failed to wait thread");
+                    outcome = Result[T].Error("failed to wait thread");
                 } else {
                     self.state.store(2);
-                    outcome = Result[Void].Ok({});
+                    outcome = Result[T].Ok(self.completion.take_replay());
                 };
                 finished = true;
             } else {
                 let state = self.state.load();
                 if state == 2 then {
-                    outcome = Result[Void].Ok({});
+                    outcome = Result[T].Ok(self.completion.take_replay());
                     finished = true;
                 } else {
                     if state == 3 then {
-                        outcome = Result[Void].Error("thread already detached");
+                        outcome = Result[T].Error("thread already detached");
                         finished = true;
                     } else {
                         if state == 1 then {
@@ -115,24 +142,27 @@ given Thread {
     };
 
     /// Wait up to `timeout` for the thread to finish. `try_` 语义 = 操作可能
-    /// 不发生：true = 到限前已结束（就地收割，后续 `wait()` 直接 Ok）；
-    /// false = 到限仍在跑（句柄留着，`wait()`/`detach()`/Drop 照常）。
+    /// 不发生：Some = 到限前已结束并返回 completion；None = 到限仍在跑。
     /// 零界轮询（"结束了吗？"）有意义，按缺省政策保留缺省（`0ms`）。对自身
-    /// 恒 false（自己的退出观测不到）；对已 detach 的线程 panic（句柄已
-    /// 释放，诚实的答只有错）。并发争用他人持有时共享本次绝对期限；
+    /// 返回 Error；对已 detach 的线程返回 Error。并发争用他人持有时共享本次绝对期限；
     /// 状态争用本身也不能把 `timeout` 延长。
-    public try_wait(self, timeout: Duration = 0ms): Bool = {
+    public try_wait(
+        self,
+        timeout: Duration = 0ms,
+    ): Result[Option[T]] = {
         if self.thread_id == current_thread_id() then {
-            return false;
+            return Result[Option[T]].Error("failed to wait thread");
         };
         let deadline = MonoTime.now().add(timeout);
         while true then {
             let state = self.state.load();
             if state == 2 then {
-                return true;
+                return Result[Option[T]].Ok(
+                    Option[T].Some(self.completion.take_replay()),
+                );
             };
             if state == 3 then {
-                panic("Thread.try_wait on a detached thread");
+                return Result[Option[T]].Error("thread already detached");
             };
             if self.state.compare_exchange(expected = 0, desired = 1) then {
                 let remaining = MonoTime.now().duration_to(deadline);
@@ -143,19 +173,25 @@ given Thread {
                     ) == 1
                 } then {
                     // 已结束：就地收割，状态机与 wait() 同轨。
-                    let _ = unsafe { __koral_thread_join(self.handle) };
+                    let joined = unsafe { __koral_thread_join(self.handle) };
+                    if joined != 0 then {
+                        self.state.store(0);
+                        return Result[Option[T]].Error("failed to wait thread");
+                    };
                     self.state.store(2);
-                    return true;
+                    return Result[Option[T]].Ok(
+                        Option[T].Some(self.completion.take_replay()),
+                    );
                 };
                 self.state.store(0);
-                return false;
+                return Result[Option[T]].Ok(Option[T].None());
             };
             if MonoTime.now() >= deadline then {
-                return false;
+                return Result[Option[T]].Ok(Option[T].None());
             };
             yield_thread();
         };
-        return false;
+        return Result[Option[T]].Error("failed to wait thread");
     };
 
     /// Detach the thread (thread continues running, resources reclaimed by OS on exit).

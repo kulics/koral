@@ -2237,6 +2237,7 @@ extension TypeChecker {
               currentScope.defineGenericParameter(
                 typeParam.name, type: .genericParameter(name: typeParam.name))
             }
+            try recordGenericTraitBounds(registeredMethod.typeParameters)
 
             try currentScope.defineType("Self", type: type)
             let receiverMutable = isMutableNominalReceiverType(type)
@@ -4369,6 +4370,7 @@ extension TypeChecker {
             currentScope.defineGenericParameter(
               typeParam.name, type: .genericParameter(name: typeParam.name))
           }
+          try recordGenericTraitBounds(method.typeParameters)
 
           try currentScope.defineType("Self", type: type)
           let receiverMutable = isMutableNominalReceiverType(type)

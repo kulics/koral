@@ -986,6 +986,14 @@ given TypeChecker {
                             bound_type,
                         ) then {
                             pinned = true;
+                        } else {
+                            for typed_arg in typed_args then {
+                                if collect_generic_parameter_names_from_type(
+                                    typed_arg.expr_type,
+                                ).contains(pair.second) then {
+                                    pinned = true;
+                                };
+                            };
                         };
                     },
                     .None() then {},
@@ -4165,6 +4173,46 @@ given TypeChecker {
                     )
                 },
             };
+            when raw_param_expected in {
+                .Some(generic_expected) then {
+                    if self.contains_generic_parameter(generic_expected)
+                        and not self.is_unresolved_expr_type(adjusted_arg.expr_type) then {
+                        let generic_sendable_shape = when generic_expected in {
+                            .FunctionType(_, _, true) then when adjusted_arg.expr_type in {
+                                .FunctionType(actual_params, actual_ret, false) then Option[Type].Some(
+                                    Type.FunctionType(
+                                        actual_params,
+                                        actual_ret,
+                                        true,
+                                    ),
+                                ),
+                                _ then Option[Type].None(),
+                            },
+                            _ then Option[Type].None(),
+                        };
+                        when generic_sendable_shape in {
+                            .Some(expected_shape) then {
+                                if not self.storage.diagnostics.has_error_at(
+                                    self.storage.file_path,
+                                    expr_span(callee),
+                                ) then {
+                                    self.push_fatal_diagnostic(
+                                        self.format_call_type_mismatch_message(
+                                            callee,
+                                            call_args,
+                                            expected_shape,
+                                            adjusted_arg.expr_type,
+                                        ),
+                                        expr_span(callee),
+                                    );
+                                };
+                            },
+                            .None() then {},
+                        };
+                    };
+                },
+                .None() then {},
+            };
             if param_expected is .Some(expected_t) then {
                 if not self.same_expr_type(adjusted_arg.expr_type, expected_t) and not self.type_matches_expected_pattern(
                     expected_t,
@@ -4246,14 +4294,67 @@ given TypeChecker {
             when sub_param in {
                 .Some(pt) then {
                     let cur_arg = typed_args[re_idx];
-                    if cur_arg.expr_type != pt and self.slice_window_narrowing_match(
-                        pt,
-                        cur_arg.expr_type,
-                    ) then {
-                        typed_args[re_idx] = make_typed_expr(
-                            TypedExprKind.CastExpr(pt, cur_arg),
-                            pt,
-                        );
+                    if cur_arg.expr_type != pt then {
+                        let sendable_shape_expected = when pt in {
+                            .FunctionType(_, _, true) then when cur_arg.expr_type in {
+                                .FunctionType(actual_params, actual_ret, false) then Option[Type].Some(
+                                    Type.FunctionType(
+                                        actual_params,
+                                        actual_ret,
+                                        true,
+                                    ),
+                                ),
+                                _ then Option[Type].None(),
+                            },
+                            _ then Option[Type].None(),
+                        };
+                        when sendable_shape_expected in {
+                            .Some(expected_shape) then {
+                                if not self.storage.diagnostics.has_error_at(
+                                    self.storage.file_path,
+                                    expr_span(callee),
+                                ) then {
+                                    self.push_fatal_diagnostic(
+                                        self.format_call_type_mismatch_message(
+                                            callee,
+                                            call_args,
+                                            expected_shape,
+                                            cur_arg.expr_type,
+                                        ),
+                                        expr_span(callee),
+                                    );
+                                };
+                            },
+                            .None() then {},
+                        };
+                        if self.slice_window_narrowing_match(pt, cur_arg.expr_type) then {
+                            typed_args[re_idx] = make_typed_expr(
+                                TypedExprKind.CastExpr(pt, cur_arg),
+                                pt,
+                            );
+                        } else if has_generic_function_bindings
+                            and not self.contains_generic_parameter(pt)
+                            and not self.is_unresolved_expr_type(pt)
+                            and not self.is_unresolved_expr_type(cur_arg.expr_type)
+                            and not self.same_expr_type(cur_arg.expr_type, pt)
+                            and not self.type_matches_expected_pattern(
+                                pt,
+                                cur_arg.expr_type,
+                            )
+                            and not self.storage.diagnostics.has_error_at(
+                                self.storage.file_path,
+                                expr_span(callee),
+                            ) then {
+                            self.push_fatal_diagnostic(
+                                self.format_call_type_mismatch_message(
+                                    callee,
+                                    call_args,
+                                    pt,
+                                    cur_arg.expr_type,
+                                ),
+                                expr_span(callee),
+                            );
+                        };
                     };
                 },
                 .None() then {},

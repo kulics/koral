@@ -1,0 +1,498 @@
+# 任务生命周期 API
+
+> **Status**：Implemented · 2026-12-09
+> **范围**：泛型 `Task[T]` / `Thread[T]` 与闭包式 TaskScope。
+> **对应实现**：[virtual-thread-implementation.md](../implementation/virtual-thread-implementation.md)
+> **非范围**：Future、JoinHandle、统一 cancel、TaskLocal、自动聚合异构结果。
+> **相关正本**：[`std-capability-design.md`](std-capability-design.md) 的 P0.2 /
+> [`concurrency-design.md`](concurrency-design.md) 的 channel-first 模型 /
+> [`virtual-thread-design.md`](virtual-thread-design.md) 的虚拟线程模型 /
+> [`std-api-design.md`](std-api-design.md)。
+
+## 摘要
+
+Koral 已经有 `Task` 负责配置创建、`Thread` 负责任务生命周期。下一步不新增第二套
+句柄，直接把这两个已有类型泛型化：
+
+```text
+Task[T] --spawn()--> Thread[T]
+```
+
+- `Task[T: sendable]` 持有返回 `T` 的闭包；
+- `Thread[T: sendable].wait()` 直接返回 `Result[T]`；
+- `Thread.try_wait()` 返回 `Result[Option[T]]`，与 Process API 对齐；
+- 重复 wait 回放共享 completion state 中的同一个结果，不新增一次性 `join`；
+- `run_task_scope` 用闭包限定一组 child 的生命周期；
+- channel 仍承担事件流、多结果、进度与跨组件协议。
+
+runtime spawn ABI 可以继续运行 `() -> Void` wrapper；用户结果缓存在 Koral 侧的
+completion state 中，不引入 async/await，也不需要额外 Future。
+
+## 为什么不新增 `join` / JoinHandle
+
+`wait` 已经是 Koral 的生命周期动词，Process 也使用同一拼写：
+
+```koral
+Process.wait(): Result[ExitStatus]
+Process.try_wait(): Result[Option[ExitStatus]]
+```
+
+泛型化 Thread 后，最一致的形状是：
+
+```koral
+Thread[T].wait(): Result[T]
+Thread[T].try_wait(): Result[Option[T]]
+```
+
+新增 `join()` 会让“等待完成”和“取得结果”分成两条动作面，却没有额外能力。
+新增 JoinHandle 更糟：它会复制 Thread 的 wait/detach/Drop/self-wait/multi-waiter 状态机。
+
+`wait` 不是 move-once join。Koral 的 Thread 是共享 mutable handle，completion 结果可从
+共享状态按值复制；因此每个 waiter 都能观察同一 `T`。这与 Process.wait 的幂等语义
+一致，也支持 TaskScope 在关闭时收口、调用方之后再次读取结果。
+
+## Public API
+
+### Task
+
+```koral
+public type unsafe sendable mutable Task[T: sendable];
+
+given[T: sendable] Task[T] {
+    public parallel(f: sendable () -> T): Task[T];
+    public concurrent(f: () -> T): Task[T];
+
+    public set_name(self, name: String): Task[T];
+    public set_stack_size(self, size: Int): Task[T];
+
+    public spawn(self): Thread[T];
+}
+```
+
+当前 `Task.parallel(() => {})` / `Task.concurrent(() => {})` 自动推断为
+`Task[Void]`，调用写法不变。
+
+`T: sendable` 是必要边界：Thread handle 本身跨线程共享，任何 waiter 都可能是返回值
+的接收者。不能只因 closure 在当前线程组运行就放宽。
+
+### Thread
+
+```koral
+public type unsafe sendable mutable Thread[T: sendable];
+
+given[T: sendable] Thread[T] {
+    public wait(self): Result[T];
+    public try_wait(
+        self,
+        timeout: Duration = 0ms,
+    ): Result[Option[T]];
+
+    public detach(self): Void;
+    public id(self): UInt64;
+    public name(self): Option[String];
+}
+```
+
+不增加 `ThreadError`。wait 的执行基础设施失败继续使用现有 Error 契约；若将来有
+多个稳定分支需要判断，再单独提案类型化错误。
+
+### wait / try_wait 语义
+
+- `wait()`：等任务结束并返回 `Ok(T)`；
+- `try_wait(0ms)`：非阻塞探测；运行中返回 `Ok(None())`；
+- `try_wait(timeout)`：期限内未完成仍返回 `Ok(None())`；
+- 完成时 `try_wait()` 返回 `Ok(Some(value))`；
+- task 自己等待自己返回 Error，不 panic；
+- detached handle 返回 Error；
+- 成功后的重复 wait / try_wait 回放同一缓存结果；
+- 任意共享 handle 的 waiter 都观察同一完成 outcome。
+
+若 `T` 是 sendable mutable 对象，重复返回的是对象引用/句柄的 Koral 值副本；并发访问
+仍受该对象的现有 sendable 锁/同步契约约束。
+
+### 业务错误
+
+业务失败仍放在 `T` 中，不增加 TaskResult / TaskError：
+
+```koral
+let task = Task.parallel(() => load_user()).spawn();
+let user = task.wait().flatten() or return;
+```
+
+closure 返回 `Result[User]` 时类型是：
+
+```text
+Result[Result[User]]
+│       └─ 业务结果
+└─ wait 基础设施失败
+```
+
+现有 `flatten()` 保留外层或内层 Error。
+
+### 快捷函数
+
+```koral
+public let run_parallel_task[T: sendable](
+    f: sendable () -> T,
+): Thread[T];
+
+public let run_concurrent_task[T: sendable](
+    f: () -> T,
+): Thread[T];
+```
+
+现有 `Void` 调用保持 source-compatible；显式注解改为 `Thread[Void]`。
+
+## 为什么 channel 仍然是主通道
+
+`Thread[T]` 只覆盖“一个任务、一个终值”：
+
+| 需求 | API |
+|---|---|
+| 单任务终值 | `Thread[T].wait()` |
+| 零终值，仅等完成 | `Thread[Void].wait()` |
+| 事件流 / 多结果 | channel |
+| 进度 / 心跳 | channel |
+| 服务组件之间的协议 | channel |
+| worker 提前发送多个结果 | channel |
+
+TaskPool 的 `run(() -> Void): Result[Void]` 保持不变。Pool 不为每个 work item 返回
+Thread，也不新增 submit/receipt。
+
+## TaskScope：词法生命周期边界
+
+`Task[T]` / `Thread[T]` 提供单任务结果；TaskScope 在它之上提供一个不能泄漏 child
+的词法边界。
+
+它直接覆盖两类形态：
+
+1. **请求式 fan-out**：同步 HTTP/业务入口并发读取用户、配置和权限；任一早退路径
+   都必须先确认 child 全部结束，父请求不能带着后台工作返回。
+2. **局部资源围栏**：child 共同使用当前函数创建的非 sendable/local 资源，调用者
+   只能在 scope 结束后释放。这里 scope 的词法边界给资源 owner 一个可见的终止点。
+
+第二类是 scope 相对手工 join list 的增量：运行时登记补在 `Task` 创建处，公开
+Thread 是否 drop/detach 都不改变 scope 的收口义务。
+
+没有自动 cancel 时，fan-out 早退仍要等 child 自然结束。因此 API-2B 不能承诺
+fail-fast latency，只能承诺“不泄漏生命周期”。若真实用例要求一个失败立即结束其它
+任务，应先定义 cancel policy，再重新讨论 scope。
+
+### Public API
+
+公开入口不是手工 `new()/close()`，而是闭包：
+
+```koral
+public type unsafe sendable mutable TaskScope;
+
+public type sendable TaskScopeError {
+    Closed(),
+};
+
+given TaskScopeError: Error {
+    public message(self): String;
+    public source(self): Option[Error];
+};
+
+given TaskScope {
+    public spawn[T: sendable](
+        self,
+        task: Task[T],
+    ): Result[Thread[T]];
+
+    public spawn_parallel[T: sendable](
+        self,
+        f: sendable () -> T,
+    ): Result[Thread[T]];
+
+    public spawn_concurrent[T: sendable](
+        self,
+        f: () -> T,
+    ): Result[Thread[T]];
+};
+
+public let run_task_scope[R: Any](
+    body: (TaskScope) -> R,
+): R;
+```
+
+`TaskScope` 不公开 constructor 和 close。它只由 `run_task_scope` 创建，scope
+自身可跨线程共享，内部用同一 mutex/condvar 保护 pending count 与关闭状态。
+scope.spawn 接收已经配置好的 `Task[T]`：
+
+```koral
+let outcome: Result[Pair[User, Config]] = run_task_scope((scope) => {
+    let user = scope.spawn(
+        Task.parallel(() => load_user())
+            .set_name("load-user"),
+    ).unwrap();
+    let config = scope.spawn(
+        Task.concurrent(() => load_config()),
+    ).unwrap();
+
+    let u = user.wait() or return;
+    let c = config.wait() or return;
+    Result[Pair[User, Config]].Ok(Pair(u, c))
+});
+```
+
+`spawn_parallel` / `spawn_concurrent` 是 `spawn(Task.parallel(...))` /
+`spawn(Task.concurrent(...))` 的便捷方法，适合不需要 name/stack 配置的常见分支。
+复杂配置仍走 `spawn(Task[T])`，所以 scope 不复制未来 Task 配置项。
+
+`body` 返回什么，`run_task_scope` 就返回什么。scope 不制造额外 Result 层；业务错误
+仍由闭包自己的 `Result[R]` 表达。
+
+### 三态关闭与动态 fan-out
+
+Scope 不能把“body 返回”和“立刻拒绝 spawn”当成同一件事，否则正在执行的 child
+不能再创建 grandchild。状态机是：
+
+```text
+Open -> Draining -> Sealed
+```
+
+- `Open`：run body 仍在，spawn 正常接受；
+- `Draining`：body 已返回，但仍有 active child；已有 child 的 descendant spawn
+  继续接受并计入 pending；
+- `Sealed`：pending 已归零，后续 spawn 返回 `TaskScopeError.Closed`。
+
+spawn 必须与 closing/完成通知使用同一个 mutex 线性化：
+
+1. spawn 在锁内检查状态；
+2. `Open` 或 `Draining + pending > 0` 时先增加 pending，再启动 task；
+3. task wrapper 在用户闭包结束后通过 defer 扣 pending；
+4. wrapper 扣到 0 时，`Draining` 转为 `Sealed` 并唤醒 waiter。
+
+因此没有“父 child 正要 spawn、计数先归零、scope 已返回”的窗口。这个三态模型既支持
+同层并发 fan-out，也支持 child 在收口阶段继续创建后代；child 不需要持有特殊
+ScopedThread。
+
+### close 的位置
+
+body 正常返回后，`run_task_scope` 自动执行以下步骤：
+
+1. 将 scope 从 `Open` 转为 `Draining`；
+2. 等待 pending 归零且状态转为 `Sealed`；
+3. 全部完成后直接返回 `body_result`。
+
+因此用户不需要看到 `close()`，也不能忘记 close。body 提前 return 时仍走同一收口
+路径。作用域返回前，仍有 pending child 时，descendant spawn 允许参与收尾；完全
+sealed 后再 spawn/spawn_parallel/spawn_concurrent，返回 `Closed`。
+
+scope 等待的不是公开 `Thread.wait()`，而是每个受管 wrapper 在用户闭包结束并发布
+`T` 后发出的内部 completion。公开 handle 即使被 drop/detach，也不会取消 scope
+对用户闭包生命周期的登记；这正是 TaskScope 相对单纯 Thread list 的必要能力。
+
+### 为什么不提供 scope.wait / try_wait
+
+TaskScope 首版只提供一个组合点：`run_task_scope` body 的结束。body 之外的
+自动 wait-all 已足够保证没有 child 逃逸；body 内需要单项完成或 typed result 时，
+直接保留 `Thread[T]` 并调用 wait/try_wait。
+
+这样能删除整组复杂度：
+
+- scope 不记录 active child thread id；
+- child 不可能等到自己的 scope；
+- 不新增 `TaskScopeError.SelfWait`；
+- 不定义“wait 当前批次后还能继续 spawn”的并发快照语义；
+- `TaskScope` 公开面只剩 spawn。
+
+能力损失只是一项便利：不能在同一 scope 内对全部 current child 做一次无结果
+barrier，尤其是 fire-and-forget child 没保存 handle 时。这个场景可用嵌套 scope
+表达：
+
+```koral
+run_task_scope((outer) => {
+    run_task_scope((batch) => {
+        batch.spawn_concurrent(() => step_a());
+        batch.spawn_concurrent(() => step_b());
+        return {};
+    });
+    // batch 的全部 child 已结束，outer 继续
+});
+```
+
+若未来多个模拟样例反复需要这种 barrier，可再单独提案；那时必须同时定义
+self-wait、并发 spawn 快照和错误面，不能隐式加回来。
+
+### “拿到结果”是谁的责任
+
+Scope 保证的是**全部 child 已经结束**，不会强行聚合异构 `T`：
+
+- body 可直接 `Thread[T].wait()` 得到每个 typed result；
+- 同构结果可以放入 `List[Thread[T]]`；
+- 事件流和动态结果继续使用 channel；
+- body 可以将完成的 handle 放进返回值 `R`；scope 已收口，之后再 wait 只回放缓存结果。
+
+这避免把 `List[Error]`、异构结果擦除、首错策略、关闭顺序或一次性结果消费塞进
+TaskScope。
+
+### 结构化并发边界
+
+`run_task_scope` 只提供**词法生命周期结构化**：
+
+- 返回前没有仍在运行的 scope child；
+- early return 也不会泄漏 child；
+- 异构 result 仍保持类型；
+- 不自动 cancel 兄弟；
+- 不自动把一个业务 `Error` 解释为关闭其它任务；
+- Koral panic 是进程终止，不承诺 recoverable cleanup。
+
+如果 body 的任务需要提早停止，关闭 channel、等待 timeout、调用 Process.kill 或
+socket shutdown 仍由业务代码显式完成。scope 只收口，不假装 cancellation 已经被解决。
+
+TaskScope 是运行时 capability。Koral 当前没有 non-escaping borrowed value
+类型，因此不能在编译期阻止 scope 被保存或传出 closure。三态状态机能保证 sealed
+后的 spawn 必然 Closed，但一个逃逸的 holder 若在 `Draining + pending > 0` 期间
+spawn，运行时无法区分它与合法 descendant，只能把新 child 纳入当前 drain。这个语义
+是安全但非静态约束；若将来必须编译期禁止 scope escape，再考虑专用
+ScopedContext/borrow token，而不是现在引入假型。
+
+这不是照搬 Go `WaitGroup`。WaitGroup 只是动态计数；`run_task_scope` 将登记关闭和
+词法返回绑定在一起。也不是 Java structured scope 全套，因为本案没有自动 cancel、
+failure policy 或结果聚合。
+
+## 为什么返回普通 Thread，而不是 ScopedThread
+
+当前不应只为“scope 专属”新增 `ScopedThread[T]`：
+
+- scope 保存内部 completion owner，返回的公开 handle 不负责维持 scope 生命周期；
+- scoped handle 即使被 drop、detach 或越过 body 返回，scope 仍等待用户闭包；
+- handle 逃逸后只是一个已完成结果的 `Thread[T]`，不会再拥有运行中的 child；
+- `ScopedThread` 会复制 wait/try_wait/detach/id/name，或被迫包装、解包 `Thread`。
+
+只有它能提供普通 Thread 做不到的类型能力时才值得新增，例如非逃逸 borrow、
+编译期禁止 detach/escape。当前 Koral 没有这类非逃逸语义，因此先返回普通
+`Thread[T]`。
+
+扩展点应放在 `TaskScope`：
+
+- `spawn(Task[T])` 承接所有 builder 配置；
+- `spawn_parallel` / `spawn_concurrent` 承接常见快路径；
+- future cancel/deadline policy 只进入 scope 状态，不复制 Thread。
+
+## when-all / when-any
+
+scope 的自动 close 已经是“隐式 when-all”，但它不聚合结果。body 可以创建若干 typed
+handle，再分别 wait；异构结果仍保持编译期类型。
+
+首轮不应在 TaskScope 上公开 `when_any`：
+
+- 异构 `Thread[T]` 没有公共 result 类型；
+- 返回“哪个结束”通常还要再查 typed result；
+- 没有 cancel 时，when-any 只能观察，无法得到常见的 fail-fast 价值；
+- channel 天然支持事件流，且 Koral 已采用 channel-first。
+
+后续可单独评估同构组合子：
+
+```koral
+wait_all[T: sendable](threads: List[Thread[T]]): Result[List[T]]
+wait_any[T: sendable](threads: List[Thread[T]]): Result[Pair[Int, T]]
+```
+
+它们只扩展既有 Thread completion，不要求 scope，也不复制 handle 类型。异构
+when-any 继续通过 channel 发送带类型标签的事件，或先把各 child 映射为公共返回类型。
+至少两处真实调用证明需要时，才公开这些 helper。
+
+## 最小实现
+
+### 2A：Task / Thread
+
+1. 泛型化 `Task` / `Thread`。
+2. wrapper closure 将 `T` 放入内部 completion state。
+3. runtime 仍传 `() -> Void`，不改 C spawn ABI。
+4. 现有 wait 状态机加入缓存读取：
+   - 一名 waiter 收割 OS thread 并发布 `T`；
+   - 其余 waiter 只等待并读取缓存。
+5. `try_wait` 改为 `Result[Option[T]]`。
+6. TaskPool 内部迁移为 `List[Thread[Void]]`。
+7. 快捷函数返回 `Thread[T]`。
+
+### 2B：TaskScope
+
+1. scope 内部保存 Open/Draining/Sealed、pending count、mutex/condvar；
+2. `spawn(Task[T])` 以同一同步区完成“检查状态 + 增加 pending + spawn”；
+3. 受管 wrapper 在 `T` 发布后通过 defer 减少 pending；
+4. body 返回后进入 Draining；pending 归零后 sealed；
+5. `run_task_scope` 直接返回 `R`；没有 scope outer Result。
+6. 不提供 TaskScope.wait；单项 timed wait 由 Thread.try_wait 表达。
+
+实现保持 runtime 平铺模型；scope 只是 std 层 ownership 协调器。
+
+## cancellation 不进入 API-2
+
+主流语言并不都提供可终止任意线程的 cancel：
+
+| 语言/运行时 | 现实形态 |
+|---|---|
+| Go goroutine | 无 kill；`context.Context` 是显式传参和合作检查 |
+| Rust `std::thread` | 无 cancellation |
+| C++ `std::thread` | 无 cancellation；`std::jthread` 只发 stop request |
+| Java thread / Future | interrupt / cancel 是请求，不保证停止阻塞 I/O |
+| Swift Task | `cancel()` 设置状态，任务与库仍需合作检查 |
+
+因此 API-2 不提供 CancellationToken，也不让 I/O 自动读取 current token。scope 的
+词法收口只保证“最终结束”，不承诺“立刻停止”。
+
+## TaskLocal 不进入 API-2
+
+TaskLocal 会隐藏 request id、logger、trace 等值的来源和继承规则。当前没有两个独立
+场景证明它值得隐藏传播路径，因此继续显式传参或传消息。
+
+## 兼容性
+
+大多数调用方式可保留：
+
+```koral
+let t = Task.parallel(() => 42).spawn();
+let value = t.wait().unwrap();
+```
+
+公开 API 变化：
+
+- `Task` → `Task[T: sendable]`；
+- `Thread` → `Thread[T: sendable]`；
+- `Thread.wait(): Result[Void]` → `Result[T]`；
+- `Thread.try_wait(): Bool` → `Result[Option[T]]`；
+- 两个快捷函数返回 `Thread[T]`；
+- 新增 `run_task_scope`、`TaskScope`、`TaskScopeError`。
+
+显式类型迁移：
+
+```koral
+List[Thread]          -> List[Thread[Void]]
+Channel[Thread]       -> Channel[Thread[Void]]
+private field: Thread -> private field: Thread[Void]
+```
+
+## 验证
+
+至少覆盖：
+
+1. `Task[Void]` 的既有调用和 TaskPool；
+2. `T = Int` / `T = String` wait；
+3. closure 返回 `Result[T]` 的 flatten；
+4. wait 后重复 wait 回放结果；
+5. 多 waiter 并发 wait；
+6. `try_wait` 未完成 / 完成 / timeout；
+7. self-wait 与 detach 后 wait；
+8. copied handle 的 Drop / wait 竞态；
+9. managed/sendable result 无泄漏；
+10. scope body 早退时等待全部 child；
+11. scope 早退、异构结果与 scoped closure 内 wait error；
+12. drop/detach 公开 Thread 后 scope 仍等待 child closure；
+13. scope spawn/close race 与逃逸 scope 的 Closed；
+14. scope drain、typed result、nested batch 与 sealed escape；
+15. Draining 中 parallel/concurrent descendant spawn；
+16. sendable scope 跨 OS thread 的 child spawn；
+17. Windows / Linux / macOS 通过现有 verify 入口。
+
+## API 审核问题
+
+1. 是否接受 `wait(): Result[T]`，并移除额外 `join`？
+2. 是否接受重复 wait 回放缓存结果，保持现有幂等性？
+3. 是否接受 `try_wait(): Result[Option[T]]` 与 Process 对齐？
+4. 是否接受 `run_task_scope` 只负责词法生命周期，不做 cancel 和结果聚合？
+5. 是否确认 TaskScope 首版不提供 wait/try_wait，batch barrier 用嵌套 scope 表达？
+6. Open/Draining/Sealed 是否允许活跃 child 在 Draining 中 spawn descendant？

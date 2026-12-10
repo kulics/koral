@@ -55,8 +55,7 @@
 
 | 缺口 | 影响 |
 |---|---|
-| **系统错误仍以消息为主** | OS/net/proc 的许多失败面只返回字符串，调用方无法稳定判断 kind、raw code 或是否可重试 |
-| **任务生命周期不完整** | 已有虚拟线程、channel、pool 和 reactor；仍缺统一 cancellation、deadline、task scope、结果型 join handle 与 task-local |
+| **任务生命周期已补齐** | Thread[T] 直接重放单任务终值；run_task_scope 提供词法 child 收口，channel 仍承接事件流 |
 | **应用网络协议缺失** | socket 层与 group poller 已具备，HTTP/TLS/MIME 仍需单独实现 |
 
 ## 各样本要点与坑

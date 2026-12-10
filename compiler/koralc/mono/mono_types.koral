@@ -708,6 +708,16 @@ public let instantiate_enum(
     let mutable concrete_type = Type.EnumType(def_id);
     mono.storage.instantiated_types.insert(cache_key, concrete_type);
 
+    // Mirror generic struct instantiations: the declaration's nominal sendable
+    // bit applies only when every concrete type argument is sendable.
+    // Without this, Result[T], Option[T], and other generic sendable enums lost
+    // their bit after monomorphization and failed a Task[T: sendable] bound.
+    let template_sendability = mono.storage.context.type_sendability(template.def_id);
+    if template_sendability is not .Unmarked()
+        and mono.storage.context.all_sendable_types(args) then {
+        mono.storage.context.set_type_sendability(def_id, template_sendability);
+    };
+
     mono.storage.context.set_enum_info(
         def_id,
         EnumTypeInfo(

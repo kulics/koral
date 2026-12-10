@@ -3,6 +3,14 @@
 
 let resolve_symbol_type(mono: Monomorphizer, symbol: Symbol): Symbol = {
     let resolved = resolve_parameterized_type(mono, symbol.symbol_type);
+    // Local and global value declarations carry the type of THIS instantiation.
+    // Their DefIds come from the generic template and are reused across
+    // specializations, so consulting a global registered type here lets the
+    // last specialization overwrite every earlier body. Lambda capture is the
+    // sharp edge: ThreadCompletion[Void] then appeared as ThreadCompletion[Result].
+    if symbol.kind is .Variable(_) and resolved is not .Unknown() then {
+        return Symbol(symbol.def_id, resolved, symbol.kind);
+    };
     let registered = when mono.storage.context.get_symbol_type(symbol.def_id) in {
         .Some(t) then resolve_parameterized_type(mono, t),
         .None() then resolved,

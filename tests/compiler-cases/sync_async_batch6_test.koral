@@ -1,7 +1,7 @@
 // EXPECT: fetch_ops_ok
 // EXPECT: thread_try_wait_ok
 // 批 6b sync/async：AtomicInt/AtomicUInt 的 fetch_and/or/xor（Go atomic 位
-// 运算族）与 Thread.try_wait（带界收割：true=已结束并就地 join，false=到限
+// 运算族）与 Thread.try_wait（带界收割：Some=已结束并就地 join，None=到限
 // 仍在跑；零界轮询有意义故保留缺省）。
 
 using "std/sync" { ... };
@@ -37,10 +37,22 @@ let main(): Void = {
             sleep(300ms);
         },
     );
-    assert(not t.try_wait(timeout = 50ms), "still running at the deadline");
-    assert(not t.try_wait(timeout = 50ms), "repeat poll stays false");
-    assert(t.try_wait(timeout = 2s), "finished within budget");
-    assert(t.try_wait(), "finished stays true on a zero poll");
+    assert(
+        t.try_wait(timeout = 50ms).unwrap() is .None(),
+        "still running at the deadline",
+    );
+    assert(
+        t.try_wait(timeout = 50ms).unwrap() is .None(),
+        "repeat poll stays false",
+    );
+    assert(
+        t.try_wait(timeout = 2s).unwrap() is .Some(_),
+        "finished within budget",
+    );
+    assert(
+        t.try_wait().unwrap() is .Some(_),
+        "finished stays present on a zero poll",
+    );
     assert(t.wait() is .Ok(_), "wait after collect joins immediately");
 
     // 到限未收割的线程句柄照常可 wait/detach
@@ -49,7 +61,10 @@ let main(): Void = {
             sleep(100ms);
         },
     );
-    assert(not t2.try_wait(timeout = 0ms), "zero poll of a live thread");
+    assert(
+        t2.try_wait(timeout = 0ms).unwrap() is .None(),
+        "zero poll of a live thread",
+    );
     assert(t2.wait() is .Ok(_), "wait collects");
     println("thread_try_wait_ok");
 };

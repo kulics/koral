@@ -1,9 +1,9 @@
 # Koral 标准库能力规划
 
-> **Status**：Draft · 2026-12-08
+> **Status**：P0 planning；API-1/API-2 implemented · 2026-12-09
 > **范围**：标准库面向 Go / Python 式“自带电池”目标的能力边界、成熟度判据与 P0–P2 顺序。
 > **对应实现**：[std-capability-implementation.md](../implementation/std-capability-implementation.md)
->（当前仅 S0；公开 API 仍待分项审核）。
+>（S0 与 API-1 已实施；API-2 及后续公开面仍独立审核）。
 > **相关约定**：API 形态与命名见 [`std-api-design.md`](std-api-design.md)，并发模型见
 > [`concurrency-design.md`](concurrency-design.md) 与
 > [`virtual-thread-design.md`](virtual-thread-design.md)。
@@ -38,8 +38,8 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 | 能力层 | 当前判断 | 主要缺口 |
 |---|---|---|
 | 核心数据与文本 | 强 | Unicode 规范化 / casefold、完整 Unicode regex 类仍有限 |
-| 系统 IO / OS / proc | 强 | 系统错误仍多以消息字符串暴露；跨平台分类不稳定 |
-| 并发运行时 | 强 | 运行模型完整，但缺取消、deadline、结果型句柄、结构化任务域与 task-local |
+| 系统 IO / OS / proc | 强 | API-1 已统一系统错误；net resolver 亦返回结构化错误 |
+| 并发运行时 | 强 | 运行模型完整，但 Task/Thread 只能返回 `Void`，且缺一组任务的结构化收口 |
 | socket 网络 | 强 | 已到可实现服务的底层；缺应用协议 |
 | 应用网络 | 缺失 | 无 URL 对象、HTTP、TLS、MIME、multipart、cookie |
 | 数据格式 | 可用但偏整块 | JSON/CSV/base64/hex 已有；流式 encode/decode 与统一资源限制不足 |
@@ -93,15 +93,15 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 
 P0 的目标不是增加应用协议，而是把已经存在的系统能力变成可长期依赖的契约。
 
-#### P0.1 统一机器可分类错误
+#### P0.1 统一机器可分类错误（API-1 已实施）
 
 **问题**
 
-当前 OS、文件与网络操作仍大量把 `last_error_message()` 直接装进 `Result.Error`。调用方可以
-显示消息，但无法稳定判断 not-found、permission-denied、timeout、connection-refused、
-interrupted 或 retryable。`SpawnError` / `RunError` 已展示了类型化方向，但系统错误尚未统一。
+API-1 前 OS、文件与网络操作大量把 `last_error_message()` 直接装进 `Result.Error`。
+这已由 `std/io.SystemErrorKind` / `SystemError` 收口：调用方现在可以稳定判断
+not-found、permission-denied、timeout、connection-refused、interrupted 与 retryable。
 
-**计划**
+**已实施契约**
 
 1. 定义跨平台 `SystemErrorKind` 与 `SystemError`，保留：
    - 稳定分类；
@@ -125,45 +125,47 @@ interrupted 或 retryable。`SpawnError` / `RunError` 已展示了类型化方�
    `SystemError`。公开面不允许直接读取/修改任一字段，也不提供从 `String` 的隐式构造。
    `raw_code` 使用 `Option[Int]`，避免用 0 模拟“没有平台错误码”。
 
-**预计修改面**
+**实际修改面**
 
-- `std/io/io_error.koral`
-- 新增根模块或 `std/io` 内的 system error 声明（位置是 P0 审核项）
+- `std/io/system_error.koral`
 - `std/os/*.koral`
 - `std/net/*.koral`
 - `std/proc/*.koral`
 - `std/koral_runtime.c` / `std/koral_runtime.h` 的错误码采集与平台映射
 - 对应编译用例与生成 API 页
 
-**完成条件**
+**完成结果**
 
 - 公开系统操作错误可用 `when` / `is` 稳定分类，不依赖消息文字。
 - 同一类错误在 Windows、Linux、macOS 上映射到相同 `kind`。
-- `message()` 保持当前诊断可读性，`source()` 形成有效错误链。
+- `message()` 保持原诊断 detail 并稳定加入 operation/subject；`source()` 形成有效错误链。
+- 所有 112 处 S0 `last_error_message()` 用点已迁移；resolver 的 bare system message
+  也改为 `SystemError`。
 
 #### P0.2 补齐任务生命周期
 
 **问题**
 
-运行时已有虚拟线程和 park/reactor，但库面缺少请求级取消、deadline、任务树、task-local
-和类型化结果句柄。`TaskPool.run` 的结果只代表“已接收”，不能代替单项完成凭证。
+运行时已有虚拟线程和 park/reactor，但 `Task` / `Thread` 仍只能返回 `Void`；单项结果
+需要手写 channel。统一 cancel 与 TaskLocal 不属于当前主线；TaskScope 缺少一个
+自然的词法入口。
 
 **计划**
 
-1. 引入 `CancellationToken`：合作式取消、可附加原因、子 token 继承、`cancel()` 幂等。
-2. 引入 deadline 视图：统一“绝对截止时间”，不在每个 API 内重复相对 timeout 状态机。
-3. 引入结构化 `TaskScope`：离开 scope 前显式 close/join；子任务不得逃逸；取消传播方向明确。
-4. 引入结果型执行句柄（候选名 `JoinHandle[T]`）：完成状态、`wait`、`try_wait`
-   与 `Result[T]` 结果同轨。
-5. 引入 task-local：保存请求 id、日志字段、当前 deadline；作用域遵循执行体生命周期，
-   同组兄弟不互相读取。
-6. 标准等待点逐项定义取消语义：channel、mutex/condvar、timer、thread join、socket、process。
+1. 泛型化 `Task[T]` / `Thread[T]`，让现有 `wait(): Result[T]` 和
+   `try_wait(): Result[Option[T]]` 直接返回完成结果。
+2. 保留 channel 作为事件流、多结果、进度与跨组件协议。
+3. `run_task_scope(body)` 为 child 提供词法生命周期边界。
+4. 统一 cancel / CancellationToken 与 TaskLocal 不进入本轮，现有
+   timeout/close/kill 继续显式使用。
+5. scope 不自动 cancel，也不聚合异构业务结果；结果仍由 body 显式 wait。
 
 **约束**
 
-- 取消是合作式，不抢占 CPU 重活，也不停止 foreign 长调用。
+- 统一 cancel 不进入本轮；现有 timeout、channel close、socket shutdown、Process kill
+  继续作为显式终止机制。
 - 不为“看起来像 async”给同步调用引入第二种拼写。
-- Koral panic 是进程终止；TaskScope 不提供 catch/recovery 语义。
+- Koral panic 是进程终止；Thread 不提供 catch/recovery 语义。
 - P0 不重做调度器拓扑；尽量建立在已有 park / timer / channel 上。
 
 **预计修改面**
@@ -171,18 +173,19 @@ interrupted 或 retryable。`SpawnError` / `RunError` 已展示了类型化方�
 - `std/async/builder.koral`
 - `std/async/thread.koral`
 - `std/async/pool.koral`
-- `std/async/timer.koral`
-- 新增 context / cancellation / scope / result-handle 文件
-- `std/sync/channel.koral` 及其他参与取消的 wait API
-- task-local 需要时，修改 `std/koral_runtime.c` / `std/koral_runtime.h`
-- 竞态、丢取消、嵌套 scope、超时与清理用例
+- 增加共享 completion state 与内部 result cache
+- `run_task_scope` / TaskScope 使用 Open/Draining/Sealed state；增加
+  `spawn_parallel` / `spawn_concurrent` 快路径；TaskScope 首版不提供
+  wait/try_wait，batch barrier 由嵌套 scope 或 Thread handle 表达。
+- runtime 需要时，修改 `std/koral_runtime.c` / `std/koral_runtime.h`
+- multi-waiter、self-wait、detach、result replay、scope close 与清理用例
 
 **完成条件**
 
-- 一个“父任务 + 多子任务 + socket/channel + deadline”的样例在三平台退出时不泄漏、不留下
-  未 join 的任务。
-- 取消可解释为稳定 `Error`，不依赖布尔或消息推断。
-- TaskPool 仍保持“入队回执”与“任务结果/完成”两条语义分离。
+- 泛型 Task/Thread 的单项结果、Void、业务 Result flatten、multi-waiter 在三平台通过。
+- `run_task_scope` 返回前没有仍运行的 child，early return、
+  异构 result 与局部资源释放顺序通过。
+- TaskPool 仍保持“入队回执”语义；未引入自动 cancel / result wrapper。
 
 #### P0.3 建立 `std/testing`
 
@@ -333,7 +336,7 @@ manifest 自动检查 prose 模块清单的门禁。生成 API 文档目前只�
 P1 只承接一条主干：
 
 ```text
-Url -> DNS/TCP -> TLS -> HTTP -> 流式 JSON -> cancellation/logging
+Url -> DNS/TCP -> TLS -> HTTP -> 流式 JSON -> timeout/logging
 ```
 
 顺序：
@@ -343,17 +346,17 @@ Url -> DNS/TCP -> TLS -> HTTP -> 流式 JSON -> cancellation/logging
 2. `std/crypto`：摘要、HMAC、常量时间比较、安全随机；首批只定义经过验证的最小集合。
 3. `std/tls`：证书链、主机校验、ALPN、Reader/Writer 组合；底层可替换。
 4. `std/http`：先 HTTP/1.1 client/server；Request/Response、headers、body Reader、
-   timeout/cancel、连接复用。
+   timeout、连接复用。
 5. `std/mime`：content type、multipart/form-data、cookie/header 编解码。
-6. `std/log`：结构化字段、级别、sink、task-local 请求上下文。
+6. `std/log`：结构化字段、级别、sink；请求上下文由字段显式传递。
 
 **P1 验收样例**
 
 仅靠 std：
 
-- 发起带 timeout/cancel 的 HTTPS JSON 请求；
+- 发起带 timeout 的 HTTPS JSON 请求；
 - 提供并发 HTTP 服务；
-- 服务端把请求字段传播给 task-local 日志；
+- 服务端显式把请求字段传给日志；
 - body 以流式方式跨大输入处理，不要求全量落内存；
 - 三平台通过同一套黄金与协议测试。
 
@@ -403,13 +406,13 @@ P0 从**非公开 API 基线**开始，先把现状变成可审查的数据，�
 - `koral_doc --check` 与现有测试全部保持通过。
 - git diff 中没有新增公开声明，没有 manifest 新模块，没有生成 API 页的 API 差异。
 
-#### API-1：`SystemError` 审核
+#### API-1：`SystemError`（已审核实施）
 
 S0 后第一份公开 API 提案只处理系统错误，不同时夹带测试框架、CLI 或任务 API。
 推荐模块归属为 `std/io`，避免扩大根 `std` prelude 的命名占用；OS/net/proc 本来已依赖
 `std/io`。
 
-候选公开构造面：
+已落地公开构造面：
 
 ```koral
 given SystemError {
@@ -423,7 +426,7 @@ given SystemError {
 };
 ```
 
-候选 `protected` 构造面只供同包 std 模块使用：
+已落地 `protected` 构造面只供同包 std 模块使用：
 
 ```koral
 given SystemError {
@@ -437,7 +440,7 @@ given SystemError {
 使用；它们同时快照 code 与 message，避免 detail 与 code 来自两个不同错误。平台不适用的
 构造器可在条件编译下不存在，因为它们不是公开 API。
 
-审核包必须包含：
+实施证据位于 `../implementation/std-capability-implementation.md`，包含：
 
 1. 候选 `SystemErrorKind` / `SystemError` 完整声明与方法签名；
 2. 将被迁移的公开调用点清单；
@@ -446,19 +449,17 @@ given SystemError {
 5. 三平台 kind 映射表；
 6. 至少一个 `os`、一个 `net`、一个 `proc` 的迁移示例。
 
-用户未批准 API-1 前，不修改任何公开错误面。
+用户批准后已按本节实施；后续 API-2 仍须独立审核。
 
-#### API-2：任务生命周期审核
+#### API-2：任务结果生命周期审核
 
 `SystemError` 迁移完成并通过验证后，再单独审核：
 
-- `CancellationToken` / deadline；
-- `TaskScope`；
-- 结果型 join handle；
-- task-local 的传播模型；
-- channel/timer/socket/process 的新增取消方法。
+- `Task[T]` / `Thread[T]`；
+- `wait` / `try_wait` 直接返回 `T` / `Option[T]`；
+- `run_task_scope` 的词法收口。
 
-每组允许拆成独立提案；不能用一份“并发大包”一次性申请新增 API。
+统一 cancel 和 TaskLocal 不属于本次审核；TaskScope 不承担自动 cancel 或结果聚合。
 
 #### API-3 与 API-4：`std/testing` / `std/cli`
 
@@ -481,41 +482,44 @@ given SystemError {
 6. **`docs/api/std/*.md` 预期 diff**；
 7. **最小实现、测试与退出条件**。
 
-## P0 修改清单（待审核）
+## P0 修改清单
 
 P0 提交前应按以下小批次进行，每批保持可回滚、可生成、可验证。
 
 ### PR-0：S0 审计与契约定位
 
-- [ ] 完成 S0，保持公开 API 与 manifest 不变。
+- [x] 完成 S0，保持当时公开 API 与 manifest 不变。
 - [ ] 审核本文的目标、非目标、P0/P1/P2。
-- [ ] 决定 `SystemError` 的归属：根 `std` 或 `std/io`。
-- [ ] 决定错误枚举粒度；至少冻结 kind、原始码与 message/source。
-- [ ] 决定 `CancellationToken` / deadline / scope 是否同属 `std/async`。
-- [ ] 决定结果型句柄名称：`JoinHandle[T]` 或替代名。
-- [ ] 决定 P0 中 `TaskLocal` 是否含隐式传播，还是只提供显式 scope 绑定。
+- [x] 决定 `SystemError` 归属 `std/io`。
+- [x] 冻结 kind、原始码与 message/source。
+- [x] `Task[T]` / `Thread[T]` 泛型化，不新增 Future / JoinHandle。
+- [x] `wait` 改为幂等 `Result[T]`，不新增一次性 join。
+- [x] `try_wait` 改为 `Result[Option[T]]`，与 Process 对齐。
+- [x] 统一 cancel / TaskLocal 推迟。
+- [x] `run_task_scope` 命名与 spawn_parallel/spawn_concurrent 快路径。
+- [x] TaskScope 首版不提供 wait/try_wait；嵌套 scope 是 batch barrier。
+- [x] scope drain、typed result 与 descendant spawn 用例覆盖生命周期边界。
+- [x] 钉住 Draining 中 descendant spawn 与 pending 归零竞态。
 - [ ] 决定新增子模块只为 `testing`、`cli`，还是同时开放其它占位模块。
-- [ ] 收到 API-1 审核结果后再进入 PR-1。
+- [x] 收到 API-1 审核结果后进入 PR-1。
 
 ### PR-1：SystemError 与运行时映射
 
-- [ ] 新增 `SystemErrorKind` / `SystemError` 与测试夹具。
-- [ ] 运行时增加跨平台 errno / Win32 / socket error 采集和分类。
-- [ ] 迁移 `std/os`、`std/net`、`std/proc` 的公开系统调用错误。
-- [ ] 保留 `SpawnError` / `RunError` 的稳定分类与 `source`。
-- [ ] 确保所有新公开错误可以 `when`，不要求比较 message。
-- [ ] 增加 Linux、macOS、Windows 分类表的黄金测试。
-- [ ] 重新生成 `docs/api/std`。
+- [x] 新增 `SystemErrorKind` / `SystemError` 与测试夹具。
+- [x] 运行时增加跨平台 errno / Win32 / socket error 采集和分类。
+- [x] 迁移 `std/os`、`std/net`、`std/proc` 的公开系统调用错误。
+- [x] 保留 `SpawnError` / `RunError` 的稳定分类与 `source`。
+- [x] 确保所有新公开错误可以 `when`，不要求比较 message。
+- [x] 增加跨平台分类探针；当前平台运行 pin，三平台入口统一。
+- [x] 重新生成 `docs/api/std`。
 
-### PR-2：取消、deadline 与任务作用域
+### PR-2：泛型 Task/Thread 与 TaskScope
 
-- [ ] 新增 `CancellationToken` 与 deadline 视图。
-- [ ] 定义子 token、取消原因、幂等取消和等待取消的行为。
-- [ ] 增加 `TaskScope` 与结果型 join handle。
-- [ ] 逐项改造 channel/timer/thread/socket/process 的可取消等待。
-- [ ] 增加 task-local 及其与 `Task.parallel` / `Task.concurrent` 的传播契约。
-- [ ] 增加丢取消、嵌套 scope、取消竞态与资源泄漏钉。
-- [ ] 更新虚拟线程设计与实现记录。
+- [x] 泛型化 `Task[T]`、`Thread[T]` 与快捷函数。
+- [x] wait/try_wait 返回 completion result；增加 Result flatten 用例。
+- [x] 增加 `run_task_scope` 的异构 child 登记、早退与 close race。
+- [x] 增加 multi-waiter、self-wait、detach、Drop 与 scope lifecycle 钉。
+- [x] 更新虚拟线程设计、实现记录与生成 API 页。
 
 ### PR-3：`std/testing`
 
@@ -583,14 +587,13 @@ Koral 应先通过 HTTP/HTTPS 纵向链路建立 API 设计反馈，再扩张 P2
 
 ## 风险与未决
 
-1. **SystemError 的归属**：放根模块可减少重复 import，放 `std/io` 可限制 prelude 面。
-   P0 第一步必须定案。
+1. **SystemError 的归属（已定案）**：放在 `std/io`，限制根 prelude 的命名占用。
 2. **错误粒度**：分类太细会锁住平台差异，太粗又无法做重试策略；P0 先覆盖可跨平台的
    稳定子集，其余保留 raw code。
-3. **TaskLocal 的实现成本**：若需要编译器自动传播，可能扩大到运行时清理与跨模块捕获；
-   P0 先决定显式 scope 绑定是否足够。
-4. **TaskScope 与 panic**：Koral panic abort，scope 只承诺正常返回和合作式取消，不承诺
-   recoverable cleanup。
+3. **泛型迁移面**：显式 `Thread` 注解必须变为 `Thread[Void]`，并同步检查跨模块
+   channel、TaskPool 与公共 docs。
+4. **结果缓存竞态**：并发 wait 必须共享同一个 completion result；发布与重放都要
+   与 wait 状态的 acquire/release 对齐。
 5. **CLI 与工具链**：迁移 `grep` 可能改变当前黄金输出；迁移时必须把业务行为与参数解析
    分开验证。
 6. **外部 crypto/TLS 后端**：许可、构建链接、证书来源和平台矩阵需要独立交付设计。
@@ -600,8 +603,8 @@ Koral 应先通过 HTTP/HTTPS 纵向链路建立 API 设计反馈，再扩张 P2
 
 ## 实施
 
-本文处于 Draft。P0 的每一项都只描述拟修改面，不代表已批准实现；用户审核通过 PR-0 的
-设计选择后，再按 PR-1–PR-6 逐项创建实现记录与代码改动。
+本文仍承载 Draft 状态的后续 P0/P1/P2 规划；API-1 与 API-2 是已批准并实施的例外。
+后续 PR-2–PR-6 仍按独立 API 审核实施，不从 API-1 隐式夹带其它公开面。
 
 每个 PR 必须同时满足：
 

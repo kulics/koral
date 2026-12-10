@@ -11,20 +11,25 @@ Import the module with `using "std/async" { ... };`.
 
 ## Free Functions
 ```koral
+/// Run `body` inside a lexical task scope. The body result is returned only
+/// after every scoped user closure has completed and published its Thread[T]
+/// result. Child results remain on their typed Thread handles.
+public let run_task_scope[R: Any](body: (TaskScope) -> R): R;
+
 /// 创建并行任务：开一条**新 OS 线程**执行闭包，返回线程句柄
 /// 等价于 Task.parallel(f).spawn()，覆盖最常见场景
 /// 承诺与调用者真并行、独占线程（线程亲和能力在闭包体内合法）
 /// 捕获必须 sendable（闭包跨线程执行）；一条命令一条线程——海量轻任务
 /// 用 run_concurrent_task 或库层池
 /// 失败时 panic
-public let run_parallel_task(f: sendable () -> Void): Thread;
+public let run_parallel_task[T: sendable](f: sendable () -> T): Thread[T];
 
 /// 创建并发任务：在**当前线程组**内新增一个执行体，返回线程句柄
 /// 等价于 Task.concurrent(f).spawn()
 /// 与同组兄弟串行交错执行（并发不并行），挂起时把线程让给兄弟
 /// 捕获可非 sendable，但组内共享的值不得离开线程组（跨界照旧查 sendable）
 /// 失败时 panic
-public let run_concurrent_task(f: () -> Void): Thread;
+public let run_concurrent_task[T: sendable](f: () -> T): Thread[T];
 
 /// 获取当前线程 ID
 public let current_thread_id(): UInt64;
@@ -48,7 +53,7 @@ public let available_parallelism(): Int;
 /// Analogous to Command builder -> Process handle pattern.
 /// Sendable contract: TRANSFER, not SHARE -- builder discipline: configure
 /// from one thread, then spawn(); a Task handle is handed off, not shared.
-public type unsafe sendable mutable Task;
+public type unsafe sendable mutable Task[T: sendable];
 
 /// Typed failures returned by `TaskPool`: submitting to a closed pool, or
 /// failing to join one of the pool's worker threads. The worker error remains
@@ -70,13 +75,22 @@ public type sendable TaskPoolError {
 /// 句柄各自幂等）。
 public type unsafe sendable mutable TaskPool;
 
+/// The only public failure from TaskScope spawn operations.
+public type sendable TaskScopeError {
+    Closed(),
+};
+
+/// Lexical task ownership handle. The shared storage is sendable; the public
+/// handle stays within the scope body and same-group concurrent captures.
+public type unsafe sendable mutable TaskScope;
+
 /// Handle to a spawned thread, obtained from Task.spawn().
 /// Release it with wait() or detach(); dropping it without either detaches the thread automatically.
 /// Sendable contract: CROSS-THREAD SHARED — `wait`/`detach` from another thread
 /// is idiomatic, safe, and idempotent. The handle synchronizes its own state:
 /// exactly one thread performs the actual join (or detach), and every waiter
 /// observes the same completion outcome.
-public type unsafe sendable mutable Thread;
+public type unsafe sendable mutable Thread[T: sendable];
 
 /// One-shot countdown timer that blocks in wait() until its duration elapses.
 /// Sendable contract: CROSS-THREAD SHARED — handoff to a worker is idiomatic and
@@ -99,22 +113,22 @@ public type unsafe sendable mutable Ticker;
 /// Build a task from a closure, configure its thread name and stack size,
 /// and spawn it. The two constructors are the two kinds (2026-12-03 model):
 /// the closure type is the gate.
-given Task {
+given[T: sendable] Task[T] {
     /// 并行任务：开一条**新 OS 线程**执行闭包（独占；与调用者真并行）。
     /// 捕获必须 sendable（闭包跨线程执行）；线程亲和的值（GL/COM 类）在
     /// 闭包**体内创建**。一条命令一条线程——海量轻任务用 Task.concurrent
     /// 或库层池。
-    public parallel(f: sendable () -> Void): Task;
+    public parallel(f: sendable () -> T): Task[T];
     /// 并发任务：在**当前线程组**内新增一个执行体（与同组兄弟串行交错，
     /// 并发不并行）。捕获可非 sendable，但组内共享的值不得离开线程组
     /// （跨界照旧查 sendable）——同线程串行，组内共享免锁。
-    public concurrent(f: () -> Void): Task;
+    public concurrent(f: () -> T): Task[T];
     /// Set the thread name (chainable). The name is what the stack-overflow
     /// report names -- `Panic: stack overflow (thread: NAME)` -- so a name is
     /// the cheapest way to tell which thread died. The runtime keeps at most
     /// 63 bytes of it (control characters become `.`); a thread with no name
     /// reports `unnamed`.
-    public set_name(self, name: String): Task;
+    public set_name(self, name: String): Task[T];
     /// Set the thread stack size in bytes (chainable). Panics when `size` is
     /// negative. Requests below the platform floor (64KB) clamp up to it.
     /// Leaving it unset gives the unified default (8MB) on every platform --
@@ -124,10 +138,10 @@ given Task {
     /// Windows it is a reservation, not commit -- many threads cannot exhaust
     /// the commit limit. A stack overflow on any thread reports
     /// `Panic: stack overflow (thread: NAME)` and aborts.
-    public set_stack_size(self, size: Int): Task;
+    public set_stack_size(self, size: Int): Task[T];
     /// Create a thread and return a Thread handle.
     /// Panics on failure.
-    public spawn(self): Thread;
+    public spawn(self): Thread[T];
 };
 
 /// Error implementation for `TaskPoolError`, preserving a worker-join cause.
@@ -203,11 +217,30 @@ given TaskPool {
 /// 自嵌死锁，故取 detach——与 Thread 的 Drop 契约同形。）
 given TaskPool: Drop {};
 
+/// Error conformance for scope closure failures.
+given TaskScopeError: Error {
+    /// Return the stable human-readable scope failure.
+    public message(self): String;
+    /// Scope closure has no wrapped root cause.
+    public source(self): Option[Error];
+};
+
+/// Construction, final drain, and typed spawn entry points for one scope.
+given TaskScope {
+    /// Spawn an already configured task and register its user closure with
+    /// this scope. A sealed scope rejects new children.
+    public spawn[T: sendable](self, task: Task[T]): Result[Thread[T]];
+    /// Spawn the common parallel case without pre-building a configured Task.
+    public spawn_parallel[T: sendable](self, f: sendable () -> T): Result[Thread[T]];
+    /// Spawn the common same-group concurrent case.
+    public spawn_concurrent[T: sendable](self, f: () -> T): Result[Thread[T]];
+};
+
 /// Drop conformance: detaches the thread when it was neither waited nor detached.
-given Thread: Drop {};
+given[T: sendable] Thread[T]: Drop {};
 
 /// Join or detach the thread, and query its id and name.
-given Thread {
+given[T: sendable] Thread[T] {
     /// Block until the thread finishes, and report its completion.
     /// Idempotent and thread-safe: any number of threads may call wait()
     /// concurrently; exactly one of them performs the actual join and every
@@ -217,15 +250,13 @@ given Thread {
     /// handle open: the call stays retryable and Drop still detaches instead
     /// of leaking the OS thread resources. Returns Error("thread already
     /// detached") only while the handle is detached.
-    public wait(self): Result[Void];
+    public wait(self): Result[T];
     /// Wait up to `timeout` for the thread to finish. `try_` 语义 = 操作可能
-    /// 不发生：true = 到限前已结束（就地收割，后续 `wait()` 直接 Ok）；
-    /// false = 到限仍在跑（句柄留着，`wait()`/`detach()`/Drop 照常）。
+    /// 不发生：Some = 到限前已结束并返回 completion；None = 到限仍在跑。
     /// 零界轮询（"结束了吗？"）有意义，按缺省政策保留缺省（`0ms`）。对自身
-    /// 恒 false（自己的退出观测不到）；对已 detach 的线程 panic（句柄已
-    /// 释放，诚实的答只有错）。并发争用他人持有时共享本次绝对期限；
+    /// 返回 Error；对已 detach 的线程返回 Error。并发争用他人持有时共享本次绝对期限；
     /// 状态争用本身也不能把 `timeout` 延长。
-    public try_wait(self, timeout: Duration = 0ms): Bool;
+    public try_wait(self, timeout: Duration = 0ms): Result[Option[T]];
     /// Detach the thread (thread continues running, resources reclaimed by OS on exit).
     /// Idempotent and thread-safe: only a still-live thread is detached, exactly
     /// once; detaching after wait() or detach() is a no-op.

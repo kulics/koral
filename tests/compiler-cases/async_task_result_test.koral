@@ -1,0 +1,71 @@
+// EXPECT: task_parallel_result_ok
+// EXPECT: task_result_replay_ok
+// EXPECT: task_concurrent_result_ok
+// EXPECT: task_result_flatten_ok
+// EXPECT: task_try_result_ok
+// EXPECT: task_result_multi_wait_ok
+
+using "std/async" { ... };
+using "std/sync" { AtomicInt };
+using "std/time" { ... };
+
+let main(): Void = {
+    let parallel = Task.parallel(() => 42).spawn();
+    assert(parallel.wait().unwrap() == 42, "parallel result");
+    println("task_parallel_result_ok");
+
+    assert(parallel.wait().unwrap() == 42, "repeat wait replays result");
+    when parallel.try_wait().unwrap() in {
+        .Some(value) then assert(value == 42, "try_wait replays result"),
+        .None() then panic("finished task reported no result"),
+    };
+    println("task_result_replay_ok");
+
+    let concurrent = Task.concurrent(() => "concurrent-result").spawn();
+    assert(
+        concurrent.wait().unwrap() == "concurrent-result",
+        "concurrent result",
+    );
+    println("task_concurrent_result_ok");
+
+    let fallible = Task.parallel(() => Result[Int].Ok(7)).spawn();
+    let flattened = fallible.wait().flatten();
+    assert(flattened.unwrap() == 7, "business result flatten");
+    println("task_result_flatten_ok");
+
+    let delayed = Task.parallel(() => {
+        sleep(80ms);
+        return 9;
+    }).spawn();
+    assert(
+        delayed.try_wait(timeout = 0ms).unwrap() is .None(),
+        "zero-bound try_wait reports no result while running",
+    );
+    when delayed.try_wait(timeout = 2s).unwrap() in {
+        .Some(value) then assert(value == 9, "bounded try_wait result"),
+        .None() then panic("task did not finish in time"),
+    };
+    assert(delayed.wait().unwrap() == 9, "wait replays try_wait result");
+    println("task_try_result_ok");
+
+    let shared = Task.parallel(() => {
+        sleep(50ms);
+        return 13;
+    }).spawn();
+    let observed = AtomicInt.new(0);
+    let waiters = List[Thread[Void]].new();
+    for i in 0..<8 then {
+        let waiter = shared;
+        waiters.push(run_parallel_task(() => {
+            if waiter.wait().unwrap() == 13 then {
+                observed.fetch_add(1);
+            };
+        }));
+    };
+    for i in 0..<waiters.count() then {
+        waiters.get(i).unwrap().wait().unwrap();
+    };
+    assert(observed.load() == 8, "all waiters replay result");
+    assert(shared.wait().unwrap() == 13, "producer handle still replays result");
+    println("task_result_multi_wait_ok");
+};

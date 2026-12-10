@@ -30,8 +30,27 @@
 
 1. **创建 intrinsic 双镜像**：parallel（新 OS 线程 + 首个执行体）/ concurrent（本线程组入队）；koralc + compiler-reference 两侧同批改（本设计唯一的编译器触点）。
 2. **调度器每线程组化**：全局队列 → 每线程组 runqueue；unpark 落本组 + 踢醒该线程；线程回收 = 组空（执行体归零）；换出协议/无隙等待不变。
-3. **API 面**：`Task.parallel` / `Task.concurrent`（函数类型门：sendable 闭包 / 普通闭包）；句柄 API 不动。
+3. **API 面**：`Task.parallel` / `Task.concurrent`（函数类型门：sendable 闭包 / 普通闭包）。2026-12-09 API-2 将 `Task` / `Thread` 泛型化为 `T`，completion 在 Koral 侧共享缓存，wait/try_wait 重放；运行时 C spawn ABI 仍为 `() -> Void` wrapper。
 4. **契约文档**：TLS 稳定但兄弟共享（每线程命名空间）；阻塞分档（parallel 随便阻塞 / concurrent 拖整组 / 可挂起照常让线程）；亲和值体内创建（v1）。
+
+## API-2：typed completion 与 TaskScope（2026-12-09）
+
+- `Task[T]` 的用户 closure 返回 `T`；spawn wrapper 发布 `Option[T]`，避免
+  `T = Void` 单态化为非法 C `void` 参数。
+- `ThreadCompletion[T]` 是写一次 slot，不为每个 Thread 分配 Mutex。worker
+  在 runtime `finished` 前发布 `Option[T]`；唯一收割 waiter acquire 观察到
+  `finished`，收割后再 seq_cst 发布 Thread state `2`，其余 waiter 只在 state
+  2 后读取同一结果。
+- `Thread.try_wait` 与 `Process.try_wait` 对齐为 `Result[Option[T]]`；self-wait
+  与 detached handle 返回 Error，不 panic。
+- `TaskScope` 用 Open/Draining/Sealed + pending count 追踪用户 closure。body
+  返回后进入 Draining；active child 在 pending 归零前仍可加入 descendant；
+  pending 归零时 sealed。公开 handle 可 detach/drop，scope observer 不依赖 handle。
+- scope 首版不提供 wait/try_wait；batch barrier 用嵌套 `run_task_scope` 或
+  `Thread[T].wait`，避免 self-wait 与 active-id 状态机。
+- method-level sendable generic 在 concrete given 的声明、预注册和 body check
+  三个阶段都要登记形状约束；两编译器同步补丁后，`TaskScope.spawn[T]` 才能
+  接受 `Task[T]`。
 
 ### 落地记录（2026-12-04：S1–S4 全部实施）
 
@@ -179,7 +198,7 @@ would-block 的 socket 操作挂起虚拟线程而不是占住承载线程；`__
 
 ## 后续未做（2026-12-03 决议后的新清单）
 
-task-local（独立排期）；捕获搬移（v2）；抢占轨道（safepoint/减量计数）；观测面；
+捕获搬移（v2）；抢占轨道（safepoint/减量计数）；观测面；
 win-arm64 后端（`#error` 留未来）；reactor 可扩展后端（epoll/kqueue/IOCP，纯性能升级）；
 **park 互斥的高争用成本**（mac 记档：短临界区高争用 ~27s，缓解已落、候选方向见
 「同步层两件」——调度锁分片/临界区自旋窗/AtomicCell 快路径）。mac 验证（Q17）已于

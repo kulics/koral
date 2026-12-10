@@ -284,7 +284,7 @@ public type unsafe sendable mutable TaskPool(
     private queue: TaskQueue,
     private pool_name: String,
     private tracker: WorkTracker,
-    private handles: List[Thread],
+    private handles: List[Thread[Void]],
     private worker_count: Int,
 );
 
@@ -339,7 +339,7 @@ given TaskPool {
             0,
         );
 
-        let handles = List[Thread].new();
+        let handles = List[Thread[Void]].new();
         let mutable i = 0;
         while i < workers then {
             let worker_name = if name == "" then {
@@ -441,7 +441,9 @@ given TaskPool {
         let mutable i = 0;
         while i < self.handles.count() then {
             let remaining = MonoTime.now().duration_to(deadline);
-            if not self.handles.get(i).unwrap().try_wait(timeout = remaining) then {
+            let completed = self.handles.get(i).unwrap()
+                .try_wait(timeout = remaining).unwrap();
+            if completed is .None() then {
                 return false;
             };
             i = i + 1;
@@ -540,7 +542,11 @@ private let spawn_item(f: () -> Void, stack_size: Int): Void = {
 
 /// 工位：一条 Task.parallel 根体（新 OS 线程 + 独占线程组），带名字
 /// （栈溢出报告里指认）。
-private let spawn_station(f: sendable () -> Void, name: String, stack_size: Int): Thread = {
+private let spawn_station(
+    f: sendable () -> Void,
+    name: String,
+    stack_size: Int,
+): Thread[Void] = {
     if stack_size != 0 then {
         return Task.parallel(f).set_name(name).set_stack_size(stack_size).spawn();
     };

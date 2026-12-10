@@ -1859,7 +1859,23 @@ private let substitute_expr_kind(
                 receiver_type,
                 substitution,
             );
-            let mutable new_method = substitute_symbol_raw(mono, method, substitution);
+            // Keep the declaration identity. The concrete receiver below is the
+            // authority for method materialization; remapping here can pin the
+            // first completed specialization (for example Block[UInt8].elements)
+            // before Block[Thread[Void]] is visible.
+            let mutable new_method = Symbol(
+                method.def_id,
+                normalize_method_symbol_type_for_base(
+                    mono,
+                    substitute_declared_callee_type(
+                        mono,
+                        method.symbol_type,
+                        substitution,
+                    ),
+                    resolve_parameterized_type(mono, new_base.expr_type),
+                ),
+                method.kind,
+            );
             let mutable new_type_args = List[Type].new();
             for type_arg in type_args then {
                 new_type_args.push(mono.substitute_type_impl(type_arg, substitution));
@@ -2052,7 +2068,18 @@ private let substitute_expr_kind(
                 receiver_type,
                 substitution,
             );
-            let mutable method_after_subst = substitute_symbol_raw(mono, method, substitution);
+            // Static calls also bind from their receiver; remapping a generic
+            // owner method by function shape before that bind reuses the first
+            // specialization (Option[Void].Some, Task[Void].parallel, ...).
+            let mutable method_after_subst = Symbol(
+                method.def_id,
+                substitute_declared_callee_type(
+                    mono,
+                    method.symbol_type,
+                    substitution,
+                ),
+                method.kind,
+            );
             let mutable new_type_args = List[Type].new();
             for type_arg in type_args then {
                 new_type_args.push(mono.substitute_type_impl(type_arg, substitution));

@@ -39,6 +39,7 @@ docs/
     name-resolution.md               名字解析与身份
     std-api-design.md                标准库 API 设计约定
     std-capability-design.md         标准库能力规划与 P0–P2 路线
+    task-lifecycle-design.md         API-2A 任务结果；2B scope 候选
     cffi-design.md                   CFFI（外部互操作与构建集成）
   implementation/              实现说明文档
     README.md                          章程 vs 记录

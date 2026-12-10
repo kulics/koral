@@ -16,8 +16,8 @@ using "std" { ... };
 /// Analogous to Command builder -> Process handle pattern.
 /// Sendable contract: TRANSFER, not SHARE -- builder discipline: configure
 /// from one thread, then spawn(); a Task handle is handed off, not shared.
-public type unsafe sendable mutable Task(
-    private func: () -> Void,
+public type unsafe sendable mutable Task[T: sendable](
+    private func: () -> T,
     private mutable name: Option[String],
     private mutable stack_size: Option[Int],
     private mutable parallel: Bool,
@@ -26,26 +26,26 @@ public type unsafe sendable mutable Task(
 /// Build a task from a closure, configure its thread name and stack size,
 /// and spawn it. The two constructors are the two kinds (2026-12-03 model):
 /// the closure type is the gate.
-given Task {
+given[T: sendable] Task[T] {
     /// 并行任务：开一条**新 OS 线程**执行闭包（独占；与调用者真并行）。
     /// 捕获必须 sendable（闭包跨线程执行）；线程亲和的值（GL/COM 类）在
     /// 闭包**体内创建**。一条命令一条线程——海量轻任务用 Task.concurrent
     /// 或库层池。
-    public parallel(f: sendable () -> Void): Task =
-        Task(f, Option[String].None(), Option[Int].None(), true);
+    public parallel(f: sendable () -> T): Task[T] =
+        Task[T](f, Option[String].None(), Option[Int].None(), true);
 
     /// 并发任务：在**当前线程组**内新增一个执行体（与同组兄弟串行交错，
     /// 并发不并行）。捕获可非 sendable，但组内共享的值不得离开线程组
     /// （跨界照旧查 sendable）——同线程串行，组内共享免锁。
-    public concurrent(f: () -> Void): Task =
-        Task(f, Option[String].None(), Option[Int].None(), false);
+    public concurrent(f: () -> T): Task[T] =
+        Task[T](f, Option[String].None(), Option[Int].None(), false);
 
     /// Set the thread name (chainable). The name is what the stack-overflow
     /// report names -- `Panic: stack overflow (thread: NAME)` -- so a name is
     /// the cheapest way to tell which thread died. The runtime keeps at most
     /// 63 bytes of it (control characters become `.`); a thread with no name
     /// reports `unnamed`.
-    public set_name(self, name: String): Task = {
+    public set_name(self, name: String): Task[T] = {
         self.name = Option[String].Some(name);
         return self;
     };
@@ -59,7 +59,7 @@ given Task {
     /// Windows it is a reservation, not commit -- many threads cannot exhaust
     /// the commit limit. A stack overflow on any thread reports
     /// `Panic: stack overflow (thread: NAME)` and aborts.
-    public set_stack_size(self, size: Int): Task = {
+    public set_stack_size(self, size: Int): Task[T] = {
         if size < 0 then {
             panic("Task.set_stack_size: negative size");
         };
@@ -69,9 +69,20 @@ given Task {
 
     /// Create a thread and return a Thread handle.
     /// Panics on failure.
-    public spawn(self): Thread = {
+    public spawn(self): Thread[T] =
+        self.spawn_internal(Option[() -> Void].None());
+
+    /// Spawn while notifying a std.async lifecycle observer on completion.
+    protected spawn_observed(self, on_done: () -> Void): Thread[T] =
+        self.spawn_internal(Option[() -> Void].Some(on_done));
+
+    private spawn_internal(
+        self,
+        on_done: Option[() -> Void],
+    ): Thread[T] = {
         let user_func = self.func;
         let task_name = self.name;
+        let completion = ThreadCompletion[T].new();
 
         // Run the user's closure under its Task name: the C layer keeps the
         // name in a per-thread buffer that the stack-overflow report reads,
@@ -87,7 +98,11 @@ given Task {
                 },
                 .None() then {},
             };
-            user_func();
+            completion.publish(Option[T].Some(user_func()));
+            when on_done in {
+                .Some(notify) then notify(),
+                .None() then {},
+            };
         };
 
         let mutable handle: *UInt8 = null;
@@ -107,6 +122,6 @@ given Task {
         if result != 0 then {
             panic("Task.spawn: failed to create thread");
         };
-        return make_thread(handle, tid, self.name);
+        return make_thread(handle, tid, self.name, completion);
     };
 };

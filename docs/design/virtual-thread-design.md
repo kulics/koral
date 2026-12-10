@@ -108,7 +108,7 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 ### CFFI 契约
 
 - **C 在真栈上跑**：递归、回调进 Koral（foreign 入口自动有虚拟线程上下文）、导出函数的 panic=abort 契约，全部无感、零配合。
-- **C TLS 是线程组的、稳定不漂移**（2026-12-03 契约换脸）：执行体终生在同一条 OS 线程上，C TLS 对它是稳定的——但**同组兄弟共享同一块 C TLS**（是「每线程命名空间」，不是「每执行体私有」）。要真隔离：`Task.parallel`（独占线程）或 Koral 侧 task-local。
+- **C TLS 是线程组的、稳定不漂移**（2026-12-03 契约换脸）：执行体终生在同一条 OS 线程上，C TLS 对它是稳定的——但**同组兄弟共享同一块 C TLS**（是「每线程命名空间」，不是「每执行体私有」）。要真隔离走 `Task.parallel`（独占线程）；组内的请求/trace 上下文继续显式传参或传消息。
 - **阻塞的 foreign 调用阻塞整个线程组**（任何一期都不透明挂起 C 调用）：contract 写明；出路 = `Task.parallel`（独占线程随便阻塞）。
 - **线程亲和的 C 库**（COM STA、GL 上下文、OpenSSL 错误队列一类）：`Task.parallel` 体内创建、体内使用——亲和值不出线程（封闭规则）。
 
@@ -127,11 +127,16 @@ L1–L5 语义与死锁责任表不变。L1 自旋退避的 `yield_thread()` = �
 
 ### API 面
 
-- **创建**：`Task.parallel(sendable fn)` / `Task.concurrent(fn)`（命名、栈配置等旋钮随 builder 链延续）。
-- **句柄**：`Thread`（wait / try_wait / detach / id / name）语义不变——join 等本人返回。
+- **创建**：`Task[T].parallel(sendable fn)` / `Task[T].concurrent(fn)`；T 为
+  sendable 的单项完成值（命名、栈配置等旋钮随 builder 链延续）。
+- **句柄**：`Thread[T]`；`wait(): Result[T]` 与
+  `try_wait(): Result[Option[T]]` 重放完成值；detach/id/name 维持既有语义。
+- **词法 scope**：`run_task_scope` 登记由它创建的异构 Thread，body 返回后进入
+  quiescent drain；不自动 cancel 或聚合 result。详见
+  [`task-lifecycle-design.md`](task-lifecycle-design.md)。
 - **退役**（2026-12-03）：`pin_current_thread` / `unpin_current_thread`（迁移没了，坑没了）、`Task.set_os_thread()`（= `Task.parallel` 的旧名）、`run_blocking`（补偿对象「共享池」不存在了）、`KORAL_WORKERS`（池配置转库层）。
 - **编译器触点**：创建 intrinsic 双镜像（parallel / concurrent），koralc + compiler-reference 两侧同批改——仍是本设计唯一的编译器触点。
-- **task-local**（独立排期，与本设计正交）：结构化上下文传播（ScopedValue/TaskLocal 同款），承接「每执行体私有上下文」的需求（TLS 兄弟共享的补位）。
+- **TaskLocal**：不在当前计划。组内兄弟共享 C TLS 和运行位置，跨请求上下文保持显式。
 
 ## 决议记录（2026-12-03，本轮设计复盘）
 
@@ -205,7 +210,7 @@ L1–L5 语义与死锁责任表不变。L1 自旋退避的 `yield_thread()` = �
 | 调度器改造 | 全局队列 → 每线程组队列 + 线程回收 | 实现记录的协议（换出/无隙等待）沿用，只换队列拓扑 |
 | macOS 实测滞后 | 提交后用户验证（Q17） | 验收项照列（arm64 asm / SIGBUS / 16KB 页） |
 
-**未决（不阻塞）**：task-local API 形态；捕获搬移（v2）；抢占轨道排期；观测面（dump/计数）；栈缓存复用。
+**未决（不阻塞）**：捕获搬移（v2）；抢占轨道排期；观测面（dump/计数）；栈缓存复用。
 
 ## 实施
 
