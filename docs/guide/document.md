@@ -214,6 +214,39 @@ Identifiers are names given to variables, functions, types, etc. The naming rule
 - Same-name declarations must be partitioned across the branches of one `#if … else …` — one per side. Two declarations that can coexist are a duplicate declaration; an unconditional declaration may never share a name with a conditional one. The check is pure syntax: no build target turns a passing file red.
 - `using` may appear inside a branch block (conditional imports). A `#if` that contains a `using` belongs to the file's using region — the same "imports first" rule as at top level.
 
+Test builds also expose the `test` atom. It is `true` only for the target module of
+`koralc test` / `koral test`; imported modules remain ordinary builds.
+
+```koral
+#if test then {
+    using "std/testing" { ... };
+};
+```
+
+### Tests and Assertions
+
+Declare a test at module scope with `#test`. A test receives one `Test` context and
+returns `Result[Void]`:
+
+```koral
+#test let parses_empty_input(t: Test): Result[Void] = {
+    t.log("checking the empty case");
+    #expect(parse("") == List[Int].new()) or return;
+    return pass();
+};
+```
+
+`#expect` is a compiler expression, not an ordinary function call. It takes a Bool
+condition and an optional `message = "..."`, returns `Result[Void]`, records the
+source file and line on failure, and is legal only in a test build. Test-only
+helpers may use it inside `#if test`.
+
+The `Test` context provides `name`, `log`, `run` for named subtests, `cleanup`, and
+`temp_dir`. `pass()`, `fail(message)`, and `skip(reason)` return typed test outcomes.
+Use `koral test` for manifest projects and `koralc test file.koral` for a bare
+source file. Detailed contracts live in
+[`testing-design.md`](../design/testing-design.md).
+
 ### Compile-Time Literals (`#let`)
 
 Koral lets a developer explicitly publish a closed literal with a module-level

@@ -10,12 +10,21 @@ public struct GlobalNodeSourceInfo {
   public let packageID: String
   /// 全局节点
   public let node: GlobalNode
+  /// Whether this source belongs to the root target's test compilation.
+  public let testMode: Bool
   
-  public init(sourceFile: String, modulePath: [String], packageID: String = "", node: GlobalNode) {
+  public init(
+    sourceFile: String,
+    modulePath: [String],
+    packageID: String = "",
+    node: GlobalNode,
+    testMode: Bool = false
+  ) {
     self.sourceFile = sourceFile
     self.modulePath = modulePath
     self.packageID = packageID
     self.node = node
+    self.testMode = testMode
   }
 }
 
@@ -257,11 +266,21 @@ struct TraitToolBlock {
 }
 
 public class TypeChecker {
+  struct TestDeclarationRecord {
+    let node: GlobalNode
+    let name: String
+    let parameters: [(name: String, mutable: Bool, type: TypeNode, named: Bool, defaultValue: ExpressionNode?)]
+    let returnType: TypeNode
+    let sourceInfo: GlobalNodeSourceInfo?
+    let span: SourceSpan
+    let nameSpan: SourceSpan
+  }
   /// The reserved name the flow payload symbol is bound under inside an
   /// `and then .member()` chain. `flowReceiver` resolves to it, so no
   /// user-visible identifier is involved -- a chain's arguments can still name
   /// anything else.
   static let flowPayloadName = "__flow_payload"
+  var currentTestMode = false
   // Store type information for variables and functions
   // Note: internal access for extension methods in TypeCheckerTypeResolution.swift
   var currentScope: UnifiedScope = UnifiedScope()
@@ -1874,17 +1893,20 @@ public class TypeChecker {
     let outerSourceFile = currentSourceFile
     let outerModulePath = currentModulePath
     let outerPackageID = currentPackageID
+    let outerTestMode = currentTestMode
     currentFileName = file
     currentSourceFile = file
     if let info = nodeSourceInfoMap.values.first(where: { $0.sourceFile == file }) {
       currentModulePath = info.modulePath
       currentPackageID = info.packageID
+      currentTestMode = info.testMode
     }
     defer {
       currentFileName = outerName
       currentSourceFile = outerSourceFile
       currentModulePath = outerModulePath
       currentPackageID = outerPackageID
+      currentTestMode = outerTestMode
     }
     return try body()
   }

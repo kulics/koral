@@ -2147,6 +2147,16 @@ extension TypeChecker {
     }
 
     switch expr {
+    case .expectExpression(let condition, let message, let file, let line, let column, let span):
+      return try inferExpectExpression(
+        condition: condition,
+        message: message,
+        file: file,
+        line: line,
+        column: column,
+        span: span
+      )
+
     case .castExpression(let typeNode, let innerExpr, _):
       return try inferAsCast(typeNode: typeNode, innerExpr: innerExpr)
 
@@ -2160,6 +2170,7 @@ extension TypeChecker {
       if expectedType == nil {
         try checkIntegerLiteralRange(value: value, targetType: .int, span: literalSpan)
       }
+
       return .integerLiteral(value: value, type: .int)
 
     case .floatLiteral(let value, _):
@@ -4755,6 +4766,78 @@ extension TypeChecker {
   ///     takes no receiver.
   ///   expr(Trait).method(args)  -- base IS the receiver; its type gives the
   ///     self type and it is not repeated in the arguments.
+  private func inferExpectExpression(
+    condition: ExpressionNode,
+    message: ExpressionNode?,
+    file: String,
+    line: Int,
+    column: Int,
+    span: SourceSpan
+  ) throws -> TypedExpressionNode {
+    guard currentTestMode else {
+      try handleError(SemanticError(
+        .generic("#expect is only available in test compilation context"),
+        span: span))
+      return failedExpression()
+    }
+
+    let typedCondition = try inferTypedExpression(condition, expectedType: .bool)
+    if typedCondition.type != .bool {
+      try handleError(SemanticError(
+        .typeMismatch(expected: "Bool", got: typedCondition.type.description),
+        span: condition.span))
+    }
+
+    let stringType = builtinStringType()
+    let typedMessage: TypedExpressionNode
+    if let message {
+      typedMessage = try inferTypedExpression(message, expectedType: stringType)
+      if typedMessage.type != stringType {
+        try handleError(SemanticError(
+          .typeMismatch(expected: "String", got: typedMessage.type.description),
+          span: message.span))
+      }
+    } else {
+      typedMessage = .stringLiteral(value: "expectation failed", type: stringType)
+    }
+
+    guard let helperDefId = defIdMap.lookup(
+      modulePath: ["Std", "Testing"], name: "__expect"
+    ),
+      let helperType = defIdMap.getSymbolType(helperDefId),
+      case .function(let helperParams, let resultType, _) = helperType
+    else {
+      try handleError(SemanticError(
+        .generic("'#expect' requires std/testing's compiler assertion support"),
+        span: span))
+      return failedExpression()
+    }
+    let expectedParameterTypes: [Type] = [.bool, stringType, stringType, .int, .int]
+    guard helperParams.count == expectedParameterTypes.count,
+          zip(helperParams, expectedParameterTypes).allSatisfy { parameter, expected in
+            parameter.type == expected
+          },
+          stdResultInner(resultType) == .void
+    else {
+      try handleError(SemanticError(
+        .generic("invalid std/testing '#expect' compiler entry signature"),
+        span: span))
+      return failedExpression()
+    }
+
+    let locationArgs: [TypedExpressionNode] = [
+      .stringLiteral(value: file, type: stringType),
+      .integerLiteral(value: String(line), type: .int),
+      .integerLiteral(value: String(column), type: .int),
+    ]
+    return .call(
+      callee: .variable(
+        identifier: Symbol(defId: helperDefId, type: helperType, kind: .function)),
+      arguments: [typedCondition, typedMessage] + locationArgs,
+      type: resultType
+    )
+  }
+
   func inferQualifiedMethodCallExpression(
     base: ExpressionNode,
     traitType: TypeNode,
@@ -4902,9 +4985,58 @@ extension TypeChecker {
     return .call(callee: callee, arguments: Array(typedArguments.dropFirst()), type: returns)
   }
 
-  
+  private func inferCompilerTestEntryCall(
+    arguments callArgs: [CallArg],
+    expectedType: Type?
+  ) throws -> TypedExpressionNode {
+    guard currentTestMode else {
+      try handleError(SemanticError(
+        .generic("compiler test entry is only available in a test build"),
+        span: currentSpan))
+      return failedExpression()
+    }
+    guard let helperDefId = defIdMap.lookup(
+      modulePath: ["Std", "Testing"], name: "__koral_run_test_entry"
+    ),
+      let helperType = defIdMap.getSymbolType(helperDefId),
+      case .function(let parameters, let resultType, _) = helperType
+    else {
+      try handleError(SemanticError(
+        .generic("test compilation requires std/testing"),
+        span: currentSpan))
+      return failedExpression()
+    }
+    guard callArgs.count == parameters.count,
+          callArgs.allSatisfy({ $0.label == nil }) else {
+      try handleError(SemanticError(
+        .generic("invalid std/testing test runner entry signature"),
+        span: currentSpan))
+      return failedExpression()
+    }
+
+    var typedArguments: [TypedExpressionNode] = []
+    for (argument, parameter) in zip(callArgs, parameters) {
+      guard let expression = argument.expression else {
+        try handleError(SemanticError(
+          .generic("invalid std/testing test runner entry argument"),
+          span: argument.span))
+        return failedExpression()
+      }
+      typedArguments.append(try inferTypedExpression(
+        expression, expectedType: parameter.type))
+    }
+    let symbol = Symbol(defId: helperDefId, type: helperType, kind: .function)
+    return .call(
+      callee: .variable(identifier: symbol),
+      arguments: typedArguments,
+      type: resultType)
+  }
+
   /// Infers the type of a call expression
   func inferCallExpression(callee: ExpressionNode, arguments callArgs: [CallArg], expectedType: Type? = nil) throws -> TypedExpressionNode {
+    if case .identifier("__koral_run_test_entry", _) = callee {
+      return try inferCompilerTestEntryCall(arguments: callArgs, expectedType: expectedType)
+    }
     if let chain = flattenDeepFluentMemberCallChain(callee: callee, callArgs: callArgs),
        let typedChain = try inferDeepFluentMemberCallChain(
         baseExpr: chain.baseExpr,
@@ -11572,6 +11704,9 @@ extension TypeChecker {
     if misplaced {
       // The construct has objected to its own placement. Desugaring it would
       // put a `return` in the same place and say the same thing again.
+      return typedOperand
+    }
+    if typedOperand.type == .error, case .expectExpression = operand {
       return typedOperand
     }
     let kind = try extractOptionResultKind(typedOperand.type, span: span, operation: "or return")

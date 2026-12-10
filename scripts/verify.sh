@@ -875,6 +875,149 @@ mkdir -p bin/samples
 "$BOOTSTRAP" build samples/grep/src/grep.koral -o bin/samples
 "$BOOTSTRAP" build samples/grep-j/src/grep_j.koral -o bin/samples
 
+say "std/testing: dual-compiler matrix"
+TEST_OUT="$WORK/testing"
+mkdir -p "$TEST_OUT/seed" "$TEST_OUT/bootstrap"
+
+# The same language surface and runtime outcome must hold under both
+# compilers. Warnings from clang live on stderr; compare stdout byte-for-byte.
+for compiler_name in seed bootstrap; do
+  if [ "$compiler_name" = "seed" ]; then
+    compiler="$SEED"
+  else
+    compiler="$BOOTSTRAP"
+  fi
+  out_dir="$TEST_OUT/$compiler_name"
+
+  "$compiler" test \
+    --package-config std/koral.json \
+    --target-module std/testing \
+    --std-config std/koral.json \
+    --verbose \
+    -o "$out_dir/std-testing" \
+    > "$out_dir/std-testing.out" 2> "$out_dir/std-testing.err"
+
+  "$compiler" test tests/testing-cases/basic.koral \
+    --std-config std/koral.json \
+    --verbose \
+    -o "$out_dir/basic" \
+    > "$out_dir/basic.out" 2> "$out_dir/basic.err"
+
+  "$compiler" test tests/testing-cases/basic.koral \
+    --std-config std/koral.json \
+    --list \
+    -o "$out_dir/basic-list" \
+    > "$out_dir/basic-list.out" 2> "$out_dir/basic-list.err"
+
+  for sample in cat sha256sum grep grep_j; do
+    case "$sample" in
+      cat) test_source="samples/cat/test/cat_test.koral" ;;
+      sha256sum) test_source="samples/sha256sum/test/sha256sum_test.koral" ;;
+      grep) test_source="samples/grep/test/grep_test.koral" ;;
+      grep_j) test_source="samples/grep-j/test/grep_j_test.koral" ;;
+    esac
+    "$compiler" test "$test_source" \
+      --std-config std/koral.json \
+      -o "$out_dir/sample-$sample" \
+      > "$out_dir/sample-$sample.out" 2> "$out_dir/sample-$sample.err"
+  done
+
+  if "$compiler" test tests/testing-cases/failure.koral \
+      --std-config std/koral.json \
+      -o "$out_dir/failure" \
+      > "$out_dir/failure.out" 2> "$out_dir/failure.err"; then
+    echo "testing pin failed: failure case unexpectedly passed ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q 'failure.koral:5:5: intentional failure' "$out_dir/failure.err"
+
+  if "$compiler" test tests/testing-cases/cleanup_failure.koral \
+      --std-config std/koral.json \
+      -o "$out_dir/cleanup-failure" \
+      > "$out_dir/cleanup-failure.out" 2> "$out_dir/cleanup-failure.err"; then
+    echo "testing pin failed: cleanup failure unexpectedly passed ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q 'cleanup failed: fixture close failed' "$out_dir/cleanup-failure.err"
+
+  if "$compiler" test tests/testing-cases/panic_and_pass.koral \
+      --std-config std/koral.json \
+      --verbose \
+      -o "$out_dir/panic-and-pass" \
+      > "$out_dir/panic-and-pass.out" 2> "$out_dir/panic-and-pass.err"; then
+    echo "testing pin failed: panic case unexpectedly passed ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q 'PASS panic_and_pass/still_runs' "$out_dir/panic-and-pass.out"
+
+  if "$compiler" test tests/testing-cases/bad_signature.koral \
+      --std-config std/koral.json \
+      -o "$out_dir/bad-signature" \
+      > "$out_dir/bad-signature.out" 2> "$out_dir/bad-signature.err"; then
+    echo "testing pin failed: invalid signature unexpectedly compiled ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q '#test.*std/testing.Test' "$out_dir/bad-signature.err"
+
+  if "$compiler" test tests/testing-cases/bad_signature.koral \
+      --std-config std/koral.json \
+      --list \
+      -o "$out_dir/bad-signature-list" \
+      > "$out_dir/bad-signature-list.out" 2> "$out_dir/bad-signature-list.err"; then
+    echo "testing pin failed: --list skipped semantic validation ($compiler_name)" >&2
+    exit 1
+  fi
+
+  "$compiler" test \
+    --package-config tests/testing-package/koral.json \
+    --module testing_package \
+    --std-config std/koral.json \
+    -o "$out_dir/module-alias" \
+    > "$out_dir/module-alias.out" 2> "$out_dir/module-alias.err"
+
+  if "$compiler" test tests/testing-cases/production_main_error.koral \
+      --std-config std/koral.json \
+      -o "$out_dir/production-main" \
+      > "$out_dir/production-main.out" 2> "$out_dir/production-main.err"; then
+    echo "testing pin failed: production main was not semantically checked ($compiler_name)" >&2
+    exit 1
+  fi
+
+  if "$compiler" check tests/testing-cases/expect_outside_test.koral \
+      --std-config std/koral.json \
+      > "$out_dir/outside.out" 2> "$out_dir/outside.err"; then
+    echo "testing pin failed: production #expect unexpectedly compiled ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q '#expect is only available in test compilation context' "$out_dir/outside.err"
+
+  if "$compiler" test tests/testing-cases/discard_expect.koral \
+      --std-config std/koral.json \
+      -o "$out_dir/discard-expect" \
+      > "$out_dir/discard-expect.out" 2> "$out_dir/discard-expect.err"; then
+    echo "testing pin failed: discarded #expect unexpectedly compiled ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q 'must be used or explicitly discarded' "$out_dir/discard-expect.err"
+
+  if "$compiler" test tests/testing-cases/cleanup_registration.koral \
+      --std-config std/koral.json \
+      -o "$out_dir/cleanup-registration" \
+      > "$out_dir/cleanup-registration.out" 2> "$out_dir/cleanup-registration.err"; then
+    echo "testing pin failed: cleanup registration during cleanup unexpectedly passed ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q 'cleanup registered another cleanup action' "$out_dir/cleanup-registration.err"
+done
+
+cmp "$TEST_OUT/seed/basic.out" "$TEST_OUT/bootstrap/basic.out"
+cmp "$TEST_OUT/seed/basic-list.out" "$TEST_OUT/bootstrap/basic-list.out"
+cmp "$TEST_OUT/seed/std-testing.out" "$TEST_OUT/bootstrap/std-testing.out"
+for sample in cat sha256sum grep grep_j; do
+  cmp "$TEST_OUT/seed/sample-$sample.out" "$TEST_OUT/bootstrap/sample-$sample.out"
+done
+echo "std/testing dual-compiler matrix OK"
+
 # Assert on captured output, not on `sample | grep -q` pipelines: `grep -q`
 # exits at the first match and the sample then dies by SIGPIPE (the shell
 # convention for writes to a closed pipe), which `set -o pipefail` reports as

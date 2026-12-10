@@ -36,9 +36,9 @@ given ModuleError {
     /// Where the failure is written, when it points at a token. A failure that
     /// names files rather than source (a missing file, a merge ring) has none.
     public span(self): Option[SourceSpan] = when self in {
-        .DuplicateUsing(_, span) or .UnknownPackageName(_, _, span) or .UnknownModule(_, _, _, span)
-        or .NoMainModule(_, _, span) or .InvalidModuleSpecifier(_, span) or .CrossPackageMerge(_, span)
-        or .MergeTargetIsRegisteredEntry(_, _, span) then Option[SourceSpan].Some(span),
+        .DuplicateUsing(_, span) or .UnknownPackageName(_, _, span) or .UnknownModule(_, _, _, span) or .NoMainModule(_, _, span) or .InvalidModuleSpecifier(_, span) or .CrossPackageMerge(_, span) or .MergeTargetIsRegisteredEntry(_, _, span) then Option[SourceSpan].Some(
+            span,
+        ),
         _ then Option[SourceSpan].None(),
     };
 
@@ -127,6 +127,9 @@ type mutable ModuleResolverStorage(
     // compiled into exactly one module; a second claim is an error rather than
     // a second copy of the same declarations under a different identity.
     mutable claimed_files: Dict[String, String],
+    // Dotted path of the one manifest/bare-file module that enters test mode.
+    // Dependencies and separately imported modules remain ordinary builds.
+    mutable test_root_path: Option[String],
 );
 
 public type mutable ModuleResolver(mutable storage: ModuleResolverStorage);
@@ -153,6 +156,7 @@ given ModuleResolver {
             Dict[String, ResolvedModuleSpec].new(),
             List[String].new(),
             Dict[String, String].new(),
+            Option[String].None(),
         );
         return ModuleResolver(s);
     };
@@ -163,6 +167,10 @@ given ModuleResolver {
     public set_packages(self, registry: PackageRegistry, root: LoadedPackage): Void = {
         self.storage.registry = Option[PackageRegistry].Some(registry);
         self.storage.root_package = Option[LoadedPackage].Some(root);
+    };
+
+    public set_test_root_path(self, path: List[String]): Void = {
+        self.storage.test_root_path = Option[String].Some(join_path(path, "."));
     };
 
     /// Load a module declared in a manifest, and everything its `using`
@@ -200,6 +208,12 @@ given ModuleResolver {
         let outcome = self.resolve_file(spec.entry_file, module, unit);
         self.storage.module_stack.pop();
         outcome or return;
+        if when self.storage.test_root_path in {
+            .Some(root_path) then module.path_string() == root_path,
+            .None() then false,
+        } then {
+            self.install_test_main(module) or return;
+        };
         return Result[ModuleInfo].Ok(module);
     };
 
@@ -338,11 +352,24 @@ given ModuleResolver {
         // The build target decides `#if` branch selection (cffi-design.md §D).
         // Target == host today; when cross-compilation arrives the atoms flow
         // from the invocation instead.
+        let module_test_context = when self.storage.test_root_path in {
+            .Some(root_path) then module.path_string() == root_path,
+            .None() then false,
+        };
+        let test_source_file = when self.storage.root_package in {
+            .Some(root) then entry_relative_path(
+                normalized_file,
+                root.manifest.package_root,
+            ),
+            .None() then normalized_file.to_path().base_name(),
+        };
         let program = parse_in_file(
             tokens,
             normalized_file,
             host_os_name(),
             host_arch_name(),
+            target_test = module_test_context,
+            test_source_file = Option[String].Some(test_source_file),
         ) or return;
         module_debug("[module] parse: done");
 
@@ -367,7 +394,23 @@ given ModuleResolver {
                     };
                 },
                 _ then {
-                    module.add_node(decl, normalized_file);
+                    let mutable is_test = false;
+                    when decl_name(decl) in {
+                        .Some(name) then {
+                            for test_name in program.test_names then {
+                                if name == test_name then {
+                                    is_test = true;
+                                };
+                            };
+                        },
+                        .None() then {},
+                    };
+                    module.add_test_aware_node(
+                        decl,
+                        normalized_file,
+                        is_test,
+                        module_test_context,
+                    );
                 },
             };
         };
@@ -377,6 +420,60 @@ given ModuleResolver {
             "[module] current module node count: \(module.global_nodes().count())",
         );
         return Result[List[PendingUsing]].Ok(pending);
+    };
+
+    public install_test_main(self, module: ModuleInfo): Result[Void] = {
+        let mutable source = StringBuilder.new();
+        source.push_string("let __koral_test_main(): Int = {\n");
+        source.push_string("    let argv = args();\n");
+        source.push_string(
+            "    let selected = if argv.count() > 1 then argv[1] else \"all\";\n",
+        );
+        source.push_string("    let verbose = argv.count() > 2 and argv[2] == \"1\";\n");
+        source.push_string("    let mutable failed = false;\n");
+        let mutable index = 0;
+        for node in module.global_nodes() then {
+            if node.is_test then {
+                let name = decl_name(node.decl) or else "";
+                let display_name = node.test_display_name or else {
+                    module.full_name() + "/" + name
+                };
+                source.push_string(
+                    "    if selected == \"all\" or selected == \"\(index)\" then {\n",
+                );
+                source.push_string(
+                    "        if not __koral_run_test_entry(\"\(display_name)\", \(name), verbose) then { failed = true; };\n",
+                );
+                source.push_string("    };\n");
+                index += 1;
+            };
+        };
+        source.push_string("    return if failed then 1 else 0;\n");
+        source.push_string("};\n");
+
+        let tokens = lex_in_file(source.to_string(), module.entry_file()) or return;
+        let program = parse_in_file(
+            tokens,
+            module.entry_file(),
+            host_os_name(),
+            host_arch_name(),
+            target_test = true,
+            test_source_file = Option[String].Some(
+                module.entry_file().to_path().base_name(),
+            ),
+        ) or return;
+        if program.declarations.count() != 1 then {
+            return Result[Void].Error(
+                "internal error: generated test main did not produce one declaration",
+            );
+        };
+        module.add_test_aware_node(
+            program.declarations[0],
+            module.entry_file(),
+            false,
+            true,
+        );
+        return Result[Void].Ok({});
     };
 
     /// Turn the specifier written in `using` into a declared module and load
@@ -478,7 +575,9 @@ given ModuleResolver {
                 };
                 cycle.push(spec.full_name);
                 return Result[ResolvedModuleSpec].Error(
-                    ModuleError.CircularDependency(cycle.to_frozen_list()).render(module.entry_file()),
+                    ModuleError.CircularDependency(cycle.to_frozen_list()).render(
+                        module.entry_file(),
+                    ),
                 );
             };
         };
@@ -928,7 +1027,9 @@ given ModuleResolver {
                 };
                 cycle.push(file_path);
                 return Result[Void].Error(
-                    ModuleError.CircularDependency(cycle.to_frozen_list()).render(module.entry_file()),
+                    ModuleError.CircularDependency(cycle.to_frozen_list()).render(
+                        module.entry_file(),
+                    ),
                 );
             };
         };

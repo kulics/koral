@@ -4,6 +4,18 @@ public func printAST(_ node: ASTNode) {
 
   func printGlobalNode(_ node: GlobalNode) {
     switch node {
+    case .testDeclaration(let declaration, let explicitAccess, let modifiers, _):
+      print("\(indent)TestDeclaration:")
+      if let explicitAccess {
+        print("\(indent)  Access: \(explicitAccess)")
+      }
+      if !modifiers.isEmpty {
+        print("\(indent)  Forbidden modifiers: \(modifiers.joined(separator: ", "))")
+      }
+      withIndent {
+        printGlobalNode(declaration)
+      }
+
     case .usingDeclaration(let decl):
       let list: String
       if let items = decl.items {
@@ -315,6 +327,18 @@ public func printAST(_ node: ASTNode) {
       }
     case .booleanLiteral(let value):
       print("\(indent)BoolLiteral: \(value)")
+    case .expectExpression(let condition, let message, let file, let line, let column, _):
+      print("\(indent)ExpectExpression:")
+      print("\(indent)  Location: \(file):\(line):\(column)")
+      withIndent {
+        printExpression(condition)
+        if let message {
+          print("\(indent)Message:")
+          withIndent {
+            printExpression(message)
+          }
+        }
+      }
     case .nullLiteral:
       print("\(indent)NullLiteral")
     case .castExpression(let type, let expr, _):

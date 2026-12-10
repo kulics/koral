@@ -1,7 +1,7 @@
 // sha256sum_test.koral: single-entry test runner for sha256sum (unit + property tests).
 // Run from the repository root:
 //   koralc build samples/sha256sum/src/sha256sum.koral -o bin/samples
-//   koralc run samples/sha256sum/test/sha256sum_test.koral
+//   koralc test samples/sha256sum/test/sha256sum_test.koral
 // Assumes the sha256sum binary is built to bin/samples/sha256sum(.exe).
 //
 // Golden reference: the NIST FIPS 180-4 test vectors. Each digest below is
@@ -9,13 +9,7 @@
 
 using "std/os" { ... };
 using "std/proc" { ... };
-
-type TestResult {
-    Pass(),
-    Fail(message: String),
-};
-
-type TestCase(name: String, result: TestResult);
+using "std/testing" { ... };
 
 type ProcessOutput(stdout: String, stderr: String, exit_code: Int);
 
@@ -24,9 +18,6 @@ given ProcessOutput {
     stdout_text_lossy(self): String = self.stdout;
     stderr_text_lossy(self): String = self.stderr;
 };
-
-let pass(): TestResult = TestResult.Pass();
-let fail(msg: String): TestResult = TestResult.Fail(msg);
 
 let create_temp_text_file(name: String, content: String): Result[String] = {
     let path = name.to_path();
@@ -50,24 +41,22 @@ let run_sha(args: List[String]): Result[ProcessOutput] = {
     let cmd = Command.new(sha_bin).args(args).set_stdin(IoRedirect.Null());
     let out = cmd.run_output() or return;
     let exit_code = out.status.code() or else 0;
-    return Result[ProcessOutput].Ok(ProcessOutput(out.stdout_text_lossy(), out.stderr_text_lossy(), exit_code));
+    return Result[ProcessOutput].Ok(
+        ProcessOutput(out.stdout_text_lossy(), out.stderr_text_lossy(), exit_code),
+    );
 };
 
-let assert_eq(actual: String, expected: String, msg: String): TestResult = {
-    if actual == expected then {
-        return pass();
-    };
-    let mutable m = StringBuilder.new();
-    m.push_string(msg);
-    m.push_string(" | expected=");
-    m.push_string(expected);
-    m.push_string(" | actual=");
-    m.push_string(actual);
-    return fail(m.to_string());
+let check_string_eq(actual: String, expected: String, msg: String): Result[Void] = {
+    #expect(
+        actual == expected,
+        message = msg + " | expected=" + expected + " | actual=" + actual,
+    ) or return;
+    return pass();
 };
 
-let assert_true(cond: Bool, msg: String): TestResult = {
-    return if cond then pass() else fail(msg);
+let check_true(cond: Bool, msg: String): Result[Void] = {
+    #expect(cond, message = msg) or return;
+    return pass();
 };
 
 /// First whitespace-delimited field of the output: the digest itself.
@@ -96,7 +85,7 @@ let nist_two_block(): String =
 let nist_million_a(): String =
     "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
 
-let hash_of_file(path: String): TestResult = {
+let hash_of_file(path: String): Result[Void] = {
     let out = run_sha([path]) or let e in {
         return fail("failed to run sha256sum: \(e.message())");
     };
@@ -110,7 +99,7 @@ let hash_of_file(path: String): TestResult = {
 // Unit: the standard's vectors
 // ---------------------------------------------------------------------------
 
-let test_nist_empty(): TestResult = {
+let test_nist_empty(): Result[Void] = {
     let name = "sha_empty.txt";
     create_temp_text_file(name, "") or let e in {
         return fail("temp file: \(e.message())");
@@ -120,11 +109,15 @@ let test_nist_empty(): TestResult = {
         return fail("run: \(e.message())");
     };
     cleanup_temp_file(name);
-    let r = assert_eq(digest_of(out.stdout_text_lossy()), nist_empty(), "NIST empty string");
+    let r = check_string_eq(
+        digest_of(out.stdout_text_lossy()),
+        nist_empty(),
+        "NIST empty string",
+    );
     return r;
 };
 
-let test_nist_abc(): TestResult = {
+let test_nist_abc(): Result[Void] = {
     let name = "sha_abc.txt";
     create_temp_text_file(name, "abc") or let e in {
         return fail("temp file: \(e.message())");
@@ -134,10 +127,10 @@ let test_nist_abc(): TestResult = {
         return fail("run: \(e.message())");
     };
     cleanup_temp_file(name);
-    return assert_eq(digest_of(out.stdout_text_lossy()), nist_abc(), "NIST 'abc'");
+    return check_string_eq(digest_of(out.stdout_text_lossy()), nist_abc(), "NIST 'abc'");
 };
 
-let test_nist_two_block(): TestResult = {
+let test_nist_two_block(): Result[Void] = {
     let name = "sha_two_block.txt";
     create_temp_text_file(
         name,
@@ -150,10 +143,14 @@ let test_nist_two_block(): TestResult = {
         return fail("run: \(e.message())");
     };
     cleanup_temp_file(name);
-    return assert_eq(digest_of(out.stdout_text_lossy()), nist_two_block(), "NIST two-block message");
+    return check_string_eq(
+        digest_of(out.stdout_text_lossy()),
+        nist_two_block(),
+        "NIST two-block message",
+    );
 };
 
-let test_nist_million_a(): TestResult = {
+let test_nist_million_a(): Result[Void] = {
     let name = "sha_million_a.txt";
     let mutable content = StringBuilder.new();
     for _ in 0..<1000000 then {
@@ -167,7 +164,11 @@ let test_nist_million_a(): TestResult = {
         return fail("run: \(e.message())");
     };
     cleanup_temp_file(name);
-    return assert_eq(digest_of(out.stdout_text_lossy()), nist_million_a(), "NIST one million 'a'");
+    return check_string_eq(
+        digest_of(out.stdout_text_lossy()),
+        nist_million_a(),
+        "NIST one million 'a'",
+    );
 };
 
 // ---------------------------------------------------------------------------
@@ -175,7 +176,7 @@ let test_nist_million_a(): TestResult = {
 // ---------------------------------------------------------------------------
 
 /// GNU coreutils prints "<digest>  <file>" with two spaces for a text-mode file.
-let test_output_format(): TestResult = {
+let test_output_format(): Result[Void] = {
     let name = "sha_fmt.txt";
     create_temp_text_file(name, "abc") or let e in {
         return fail("temp file: \(e.message())");
@@ -187,10 +188,14 @@ let test_output_format(): TestResult = {
     cleanup_temp_file(name);
 
     let expected = nist_abc() + "  " + name + "\n";
-    return assert_eq(normalize_newlines(out.stdout_text_lossy()), expected, "output format");
+    return check_string_eq(
+        normalize_newlines(out.stdout_text_lossy()),
+        expected,
+        "output format",
+    );
 };
 
-let test_multiple_files(): TestResult = {
+let test_multiple_files(): Result[Void] = {
     let a = "sha_multi_a.txt";
     let b = "sha_multi_b.txt";
     create_temp_text_file(a, "abc") or let e in {
@@ -208,50 +213,54 @@ let test_multiple_files(): TestResult = {
     cleanup_temp_files([a, b]);
 
     let expected = nist_abc() + "  " + a + "\n" + nist_empty() + "  " + b + "\n";
-    return assert_eq(normalize_newlines(out.stdout_text_lossy()), expected, "multiple files");
+    return check_string_eq(
+        normalize_newlines(out.stdout_text_lossy()),
+        expected,
+        "multiple files",
+    );
 };
 
-let test_missing_file(): TestResult = {
+let test_missing_file(): Result[Void] = {
     let out = run_sha(["sha_no_such_file.txt"]) or let e in {
         return fail("run: \(e.message())");
     };
     if out.exit_code == 0 then {
         return fail("expected non-zero exit for a missing file, got 0");
     };
-    return assert_true(
+    return check_true(
         out.stderr_text_lossy().contains("sha256sum:"),
         "error goes to stderr with a prefix",
     );
 };
 
-let test_invalid_option(): TestResult = {
+let test_invalid_option(): Result[Void] = {
     let out = run_sha(["--not-an-option"]) or let e in {
         return fail("run: \(e.message())");
     };
-    return assert_true(out.exit_code != 0, "invalid option must not exit 0");
+    return check_true(out.exit_code != 0, "invalid option must not exit 0");
 };
 
-let test_missing_operand(): TestResult = {
+let test_missing_operand(): Result[Void] = {
     let out = run_sha([]) or let e in {
         return fail("run: \(e.message())");
     };
-    return assert_true(out.exit_code != 0, "no operands must not exit 0");
+    return check_true(out.exit_code != 0, "no operands must not exit 0");
 };
 
-let test_stdin_sentinel(): TestResult = {
+let test_stdin_sentinel(): Result[Void] = {
     let out = run_sha(["-"]) or let e in {
         return fail("run: \(e.message())");
     };
     if out.exit_code == 0 then {
         return fail("'-' must be rejected before opening a file");
     };
-    return assert_true(
+    return check_true(
         out.stderr_text_lossy().contains("does not treat '-' as stdin"),
         "stdin convention must be explicit",
     );
 };
 
-let test_help_and_version(): TestResult = {
+let test_help_and_version(): Result[Void] = {
     let help = run_sha(["--help"]) or let e in {
         return fail("help: \(e.message())");
     };
@@ -268,7 +277,7 @@ let test_help_and_version(): TestResult = {
     if version.exit_code != 0 then {
         return fail("--version must exit 0");
     };
-    return assert_true(
+    return check_true(
         version.stdout_text_lossy().contains("sha256sum"),
         "--version must name the tool",
     );
@@ -280,7 +289,7 @@ let test_help_and_version(): TestResult = {
 
 /// Same bytes under a different file name must hash identically — the digest
 /// may not depend on anything but the content.
-let property_name_independent(): TestResult = {
+let property_name_independent(): Result[Void] = {
     let a = "sha_prop_a.txt";
     let b = "sha_prop_b.txt";
     create_temp_text_file(a, "koral") or let e in {
@@ -301,7 +310,7 @@ let property_name_independent(): TestResult = {
     };
     cleanup_temp_files([a, b]);
 
-    return assert_eq(
+    return check_string_eq(
         digest_of(out_a.stdout_text_lossy()),
         digest_of(out_b.stdout_text_lossy()),
         "digest ignores the file name",
@@ -310,7 +319,7 @@ let property_name_independent(): TestResult = {
 
 /// Changing a single byte must change the digest. Catches an implementation that
 /// silently stops absorbing input after the first block.
-let property_avalanche(): TestResult = {
+let property_avalanche(): Result[Void] = {
     let a = "sha_aval_a.txt";
     let b = "sha_aval_b.txt";
     create_temp_text_file(a, "aaaaaaaa") or let e in {
@@ -331,14 +340,14 @@ let property_avalanche(): TestResult = {
     };
     cleanup_temp_files([a, b]);
 
-    return assert_true(
+    return check_true(
         digest_of(out_a.stdout_text_lossy()) != digest_of(out_b.stdout_text_lossy()),
         "a one-byte change must change the digest",
     );
 };
 
 /// The digest is always 32 bytes, so always 64 lowercase hex characters.
-let property_digest_shape(): TestResult = {
+let property_digest_shape(): Result[Void] = {
     let name = "sha_shape.txt";
     create_temp_text_file(name, "shape check") or let e in {
         return fail("temp file: \(e.message())");
@@ -367,66 +376,20 @@ let property_digest_shape(): TestResult = {
 // Runner
 // ============================================================================
 
-let run_case(name: String, r: TestResult): TestCase = {
-    print(name);
-    print(" ... ");
-    when r in {
-        .Pass() then println("PASS"),
-        .Fail(msg) then {
-            println("FAIL");
-            let mutable m = StringBuilder.new();
-            m.push_string("  reason: ");
-            m.push_string(msg);
-            println(m.to_string());
-        },
-    };
-    return TestCase(name, r);
-};
-
-public let main(): Int = {
-    println("========================================");
-    println("koral-sha256sum test suite");
-    println("========================================");
-
-    let mutable tests = List[TestCase].new();
-    tests.push(run_case("nist: empty string", test_nist_empty()));
-    tests.push(run_case("nist: 'abc'", test_nist_abc()));
-    tests.push(run_case("nist: two-block message", test_nist_two_block()));
-    tests.push(run_case("nist: one million 'a'", test_nist_million_a()));
-    tests.push(run_case("unit: output format", test_output_format()));
-    tests.push(run_case("unit: multiple files", test_multiple_files()));
-    tests.push(run_case("unit: missing file", test_missing_file()));
-    tests.push(run_case("unit: invalid option", test_invalid_option()));
-    tests.push(run_case("unit: missing operand", test_missing_operand()));
-    tests.push(run_case("unit: stdin sentinel", test_stdin_sentinel()));
-    tests.push(run_case("unit: help/version", test_help_and_version()));
-    tests.push(run_case("property: name independent", property_name_independent()));
-    tests.push(run_case("property: avalanche", property_avalanche()));
-    tests.push(run_case("property: digest shape", property_digest_shape()));
-
-    let mutable passed = 0;
-    let mutable failed = 0;
-    for test in tests then {
-        when test.result in {
-            .Pass() then {
-                passed += 1;
-            },
-            .Fail(_) then {
-                failed += 1;
-            },
-        };
-    };
-
-    println("----------------------------------------");
-    let mutable summary = StringBuilder.new();
-    summary.push_string("Total: ");
-    summary.push_string((passed + failed).to_string());
-    summary.push_string(", Passed: ");
-    summary.push_string(passed.to_string());
-    summary.push_string(", Failed: ");
-    summary.push_string(failed.to_string());
-    println(summary.to_string());
-    println("========================================");
-
-    return if failed == 0 then 0 else 1;
+#test let sha256sum(t: Test): Result[Void] = {
+    let _ = t.run("nist: empty string", (child) => test_nist_empty());
+    let _ = t.run("nist: 'abc'", (child) => test_nist_abc());
+    let _ = t.run("nist: two-block message", (child) => test_nist_two_block());
+    let _ = t.run("nist: one million 'a'", (child) => test_nist_million_a());
+    let _ = t.run("unit: output format", (child) => test_output_format());
+    let _ = t.run("unit: multiple files", (child) => test_multiple_files());
+    let _ = t.run("unit: missing file", (child) => test_missing_file());
+    let _ = t.run("unit: invalid option", (child) => test_invalid_option());
+    let _ = t.run("unit: missing operand", (child) => test_missing_operand());
+    let _ = t.run("unit: stdin sentinel", (child) => test_stdin_sentinel());
+    let _ = t.run("unit: help/version", (child) => test_help_and_version());
+    let _ = t.run("property: name independent", (child) => property_name_independent());
+    let _ = t.run("property: avalanche", (child) => property_avalanche());
+    let _ = t.run("property: digest shape", (child) => property_digest_shape());
+    return pass();
 };

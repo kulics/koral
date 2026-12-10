@@ -254,6 +254,8 @@ public class NameCollector: CompilerPass {
     ///   - isStdLib: 是否是标准库定义
     private func collectDefinition(_ node: GlobalNode, isStdLib: Bool) throws {
         switch node {
+        case .testDeclaration(let declaration, _, _, _):
+            try collectDefinition(declaration, isStdLib: isStdLib)
         case .usingDeclaration:
             // Using 声明在 ModuleResolver 中处理，这里跳过
             return

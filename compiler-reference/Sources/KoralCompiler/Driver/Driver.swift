@@ -4,6 +4,7 @@ enum DriverCommand: String {
   case build
   case run
   case check
+  case test
   case emitC = "emit-c"
 }
 
@@ -20,6 +21,9 @@ public class Driver {
     var outputDir: String?
     var noStd = false
     var optimizeArgs: [String] = Driver.defaultOptimizeArgs
+    var testFilter: String?
+    var listTests = false
+    var verboseTests = false
   }
 
   /// Optimization/debug flags handed to clang for the generated C.
@@ -29,6 +33,7 @@ public class Driver {
 
   /// Active clang flags for this invocation; set by `process` from the options.
   private var optimizeArgs: [String] = Driver.defaultOptimizeArgs
+  private var activeTestOptions: InvocationOptions?
 
   public init() {}
 
@@ -119,7 +124,7 @@ public class Driver {
           writeStderr("Error: Missing path for --package-config option")
           exit(1)
         }
-      } else if arg == "--target-module" {
+      } else if arg == "--target-module" || arg == "--module" {
         if i + 1 < remainingArgs.count {
           options.targetModuleName = remainingArgs[i + 1]
           i += 2
@@ -145,6 +150,19 @@ public class Driver {
         }
       } else if arg == "--no-std" {
         options.noStd = true
+        i += 1
+      } else if arg == "--filter" {
+        guard i + 1 < remainingArgs.count else {
+          writeStderr("Error: Missing value for --filter option")
+          exit(1)
+        }
+        options.testFilter = remainingArgs[i + 1]
+        i += 2
+      } else if arg == "--list" {
+        options.listTests = true
+        i += 1
+      } else if arg == "--verbose" {
+        options.verboseTests = true
         i += 1
       } else if arg == "--debug" {
         options.optimizeArgs = ["-O0", "-g"]
@@ -198,20 +216,20 @@ public class Driver {
       // Attach source manager for rendering with code snippets
       error.sourceManager = sourceManager
       writeStderr(error.renderForCLI())
-      exit(1)
+      exit(activeTestOptions == nil ? 1 : 2)
     } catch let error as DiagnosticCollector {
       writeStderr(error.formatWithSource(sourceManager: sourceManager))
-      exit(1)
+      exit(activeTestOptions == nil ? 1 : 2)
     } catch let error as ParserError {
       writeStderr("Parser Error: \(error)")
-      exit(1)
+      exit(activeTestOptions == nil ? 1 : 2)
     } catch let error as LexerError {
       writeStderr("Lexer Error: \(error)")
-      exit(1)
+      exit(activeTestOptions == nil ? 1 : 2)
     } catch let error as SemanticError {
       // Fallback if semantic errors escape without being wrapped.
       writeStderr("\(error.fileName): Semantic Error: \(error)")
-      exit(1)
+      exit(activeTestOptions == nil ? 1 : 2)
     } catch let error as ModuleError {
       // A parse failure inside the module pipeline is still a syntax error, and
       // must be reported like one -- same location/stage/message shape as every
@@ -230,14 +248,14 @@ public class Driver {
           stage: stage, fileName: file, underlying: underlying)
         diagnostic.sourceManager = sourceManager
         writeStderr(diagnostic.renderForCLI())
-        exit(1)
+        exit(activeTestOptions == nil ? 1 : 2)
       }
       // No `Module Error:` category prefix. A module-resolution failure that
       // carries a span goes through `renderForCLI()` above like every other
       // diagnostic; this branch is the span-less remainder, and it prints its
       // message alone -- the same shape the bootstrap compiler uses.
       writeStderr("\(error)")
-      exit(1)
+      exit(activeTestOptions == nil ? 1 : 2)
     } catch {
       // The driver's own failures (a subprocess like clang) print their
       // message alone -- the bare `clang compilation failed` shape the
@@ -250,7 +268,7 @@ public class Driver {
       } else {
         writeStderr("Error: \(error)")
       }
-      exit(1)
+      exit(activeTestOptions == nil ? 1 : 2)
     }
   }
 
@@ -392,15 +410,21 @@ public class Driver {
   private func loadCompilationUnit(
     targetSpec: ResolvedModuleSpec,
     registry: PackageRegistry,
-    root: LoadedPackage
+    root: LoadedPackage,
+    testMode: Bool
   ) throws -> (unit: CompilationUnit, resolver: ModuleResolver) {
     let resolver = initializeModuleResolver()
+    resolver.testMode = testMode
+    resolver.testRootModuleName = targetSpec.fullName
     resolver.registry = registry
     resolver.rootPackage = root
     let unit = CompilationUnit()
     do {
       try loadPrelude(registry: registry, resolver: resolver, unit: unit)
-      _ = try resolver.resolveModule(spec: targetSpec, unit: unit)
+      let targetModule = try resolver.resolveModule(spec: targetSpec, unit: unit)
+      if testMode {
+        try resolver.installTestMain(targetModule)
+      }
     } catch let error as ModuleError {
       throw DiagnosticError(
         stage: error.stage,
@@ -526,7 +550,8 @@ public class Driver {
           sourceFile: sourceFile,
           modulePath: module.path,
           packageID: resolvedPackageID,
-          node: node
+          node: node,
+          testMode: module.testMode
         )
         if isStd {
           stdGlobalNodes.append(node)
@@ -542,6 +567,7 @@ public class Driver {
 
   private func process(mode: DriverCommand, options: InvocationOptions) throws {
     optimizeArgs = options.optimizeArgs
+    activeTestOptions = mode == .test ? options : nil
     if let packageConfigPath = options.packageConfigPath {
       try processPackage(
         packageConfigPath: packageConfigPath,
@@ -605,7 +631,8 @@ public class Driver {
     }
     let targetSpec = try resolveTargetSpec(named: targetFullName, root: root, registry: registry)
 
-    let (unit, _) = try loadCompilationUnit(targetSpec: targetSpec, registry: registry, root: root)
+    let (unit, _) = try loadCompilationUnit(
+      targetSpec: targetSpec, registry: registry, root: root, testMode: mode == .test)
 
     let packageRootURL = packageConfigURL.deletingLastPathComponent()
     let outputDirectory: URL
@@ -673,7 +700,8 @@ public class Driver {
         sourceTag: "single",
         entryFile: entryURL.path,
         packageRoot: entryURL.deletingLastPathComponent().path
-      )
+      ),
+      testMode: mode == .test
     )
     if let registry = resolver.registry {
       try loadPrelude(registry: registry, resolver: resolver, unit: unit)
@@ -683,6 +711,9 @@ public class Driver {
 
     do {
       try resolver.resolveSingleFile(into: entryModule, unit: unit)
+      if mode == .test {
+        try resolver.installTestMain(entryModule)
+      }
     } catch let error as ModuleError {
       throw DiagnosticError(
         stage: error.stage,
@@ -770,6 +801,21 @@ public class Driver {
       debugPhase("check: done")
       return
     }
+    if mode == .test, activeTestOptions?.listTests == true {
+      for sourceInfo in nodeSourceInfoList {
+        guard case .testDeclaration(let declaration, _, _, _) = sourceInfo.node,
+              case .globalFunctionDeclaration(let name, _, _, _, _, _, _, _, _) = declaration
+        else {
+          continue
+        }
+        let fullName = modulePathToUsingSpecifier(sourceInfo.modulePath) + "/" + name
+        if let filter = activeTestOptions?.testFilter, !fullName.contains(filter) {
+          continue
+        }
+        writeStdout(fullName)
+      }
+      return
+    }
 
     debugPhase("\(phasePrefix): monomorphize")
     let monoStart = DispatchTime.now()
@@ -810,7 +856,8 @@ public class Driver {
     let codegenStart = DispatchTime.now()
     let codeGen = CodeGen(
       mirProgram: mirProgram,
-      context: monomorphizer.context
+      context: monomorphizer.context,
+      testMode: mode == .test
     )
     let cSource = try codeGen.generate()
     profilePhase("\(phasePrefix): codegen", start: codegenStart)
@@ -991,6 +1038,54 @@ public class Driver {
       debugPhase("build: done")
       profilePhase("build: total", start: totalStart)
       writeStdout("Build successful: \(exeURL.path)")
+      return
+    }
+
+    if mode == .test {
+      debugPhase("test: done")
+      profilePhase("test: total", start: totalStart)
+      let testNames = nodeSourceInfoList.compactMap { sourceInfo -> String? in
+        guard case .testDeclaration(let declaration, _, _, _) = sourceInfo.node,
+              case .globalFunctionDeclaration(let name, _, _, _, _, _, _, _, _) = declaration
+        else {
+          return nil
+        }
+        return modulePathToUsingSpecifier(sourceInfo.modulePath) + "/" + name
+      }
+      let testCases = testNames.enumerated().map {
+        (index: $0.offset, name: $0.element)
+      }
+      let options = activeTestOptions ?? InvocationOptions()
+      let selected = testCases.filter { test in
+        guard let filter = options.testFilter else { return true }
+        return test.name.contains(filter)
+      }
+      if selected.isEmpty {
+        writeStdout("no tests discovered")
+        return
+      }
+
+      var passed = 0
+      var failed = 0
+      let verbose = options.verboseTests ? "1" : "0"
+      for test in selected {
+        let status = try runSubprocess(
+          executable: exeURL.path,
+          args: [String(test.index), verbose]
+        )
+        if status == 0 {
+          passed += 1
+        } else {
+          if status != 1 {
+            writeStderr("FAIL \(test.name)")
+          }
+          failed += 1
+        }
+      }
+      writeStdout("\(passed)/\(passed + failed) test processes passed")
+      if failed > 0 {
+        exit(1)
+      }
       return
     }
 
@@ -1292,16 +1387,21 @@ public class Driver {
         build   Compile to executable (default)
         check   Type-check only (no code generation)
         run     Compile and run
+        test    Compile the root target in test mode
         emit-c  Generate C code only
 
       Options:
         -h, --help                Show this help text
         -o, --output <path>       Output directory for generated files
         --package-config <path>   Package manifest path for manifest-driven builds
-        --target-module <name>    Target module full name, e.g. app::main
+        --target-module, --module <name>
+                                  Target module full name, e.g. app::main
         --requires-root <path>        Root directory for resolved requires
         --std-config <path>       Standard library manifest path
         --no-std                  Compile without standard library
+        --filter <pattern>        Test name filter (test mode)
+        --list                    List tests (test mode)
+        --verbose                 Verbose test reporting (test mode)
 
       Build mode (selects the clang flags used for the generated C):
         --debug                   -O0 -g   (unoptimized, debuggable)

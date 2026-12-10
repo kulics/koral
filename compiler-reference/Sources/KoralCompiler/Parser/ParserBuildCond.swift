@@ -33,10 +33,11 @@ public enum BuildTarget {
   }()
 }
 
-/// A `#if` condition — the mini-grammar of `os("...")` / `arch("...")` atoms
-/// combined with `and` / `or` / `not`. Not an expression: nothing here enters
-/// name resolution.
+/// A `#if` condition — the mini-grammar of `test`, `os("...")` and
+/// `arch("...")` atoms combined with `and` / `or` / `not`. Not an expression:
+/// nothing here enters name resolution.
 indirect enum BuildCond {
+  case test
   case osEquals(String)
   case archEquals(String)
   case and(BuildCond, BuildCond)
@@ -110,6 +111,8 @@ func collectBuildCondPlacements(
 /// under their own name.
 func buildCondPlacementName(_ node: GlobalNode) -> (String, SourceSpan)? {
   switch node {
+  case .testDeclaration(let declaration, _, _, _):
+    return buildCondPlacementName(declaration)
   case .compileTimeLetDeclaration(let name, _, _, _, _, let nameSpan),
     .globalVariableDeclaration(let name, _, _, _, _, _, let nameSpan),
     .globalFunctionDeclaration(let name, _, _, _, _, _, _, _, let nameSpan),
@@ -140,18 +143,22 @@ func buildCondPlacementsPartitioned(_ a: BuildCondPlacement, _ b: BuildCondPlace
   return false
 }
 
-func buildCondEval(_ cond: BuildCond, os: String, arch: String) -> Bool {
+func buildCondEval(_ cond: BuildCond, os: String, arch: String, testMode: Bool) -> Bool {
   switch cond {
+  case .test:
+    return testMode
   case .osEquals(let value):
     return value == os
   case .archEquals(let value):
     return value == arch
   case .and(let left, let right):
-    return buildCondEval(left, os: os, arch: arch) && buildCondEval(right, os: os, arch: arch)
+    return buildCondEval(left, os: os, arch: arch, testMode: testMode)
+      && buildCondEval(right, os: os, arch: arch, testMode: testMode)
   case .or(let left, let right):
-    return buildCondEval(left, os: os, arch: arch) || buildCondEval(right, os: os, arch: arch)
+    return buildCondEval(left, os: os, arch: arch, testMode: testMode)
+      || buildCondEval(right, os: os, arch: arch, testMode: testMode)
   case .not(let inner):
-    return !buildCondEval(inner, os: os, arch: arch)
+    return !buildCondEval(inner, os: os, arch: arch, testMode: testMode)
   }
 }
 
@@ -168,9 +175,12 @@ extension Parser {
     for item in items {
       switch item {
       case .decl(let node):
+        if case .testDeclaration = node, !testMode {
+          continue
+        }
         out.append(node)
       case .ifBuild(let node):
-        if buildCondEval(node.cond, os: targetOS, arch: targetArch) {
+        if buildCondEval(node.cond, os: targetOS, arch: targetArch, testMode: testMode) {
           collectSelectedBuildDecls(node.thenItems, into: &out)
         } else {
           collectSelectedBuildDecls(node.elseItems, into: &out)
@@ -252,7 +262,14 @@ extension Parser {
     return try parseBuildItemList(inBlock: true)
   }
 
-  private var nextTokenIsLetKeyword: Bool {
+  private enum HashItemKind {
+    case buildIf
+    case testDeclaration
+    case compileTimeLet
+    case invalid
+  }
+
+  private var nextHashItemKind: HashItemKind {
     let savedState = lexer.saveState()
     let savedToken = currentToken
     defer {
@@ -260,9 +277,12 @@ extension Parser {
       currentToken = savedToken
     }
     guard currentToken === .hash, let next = try? lexer.getNextToken() else {
-      return false
+      return .invalid
     }
-    return next === .letKeyword
+    if next === .ifKeyword { return .buildIf }
+    if next === .letKeyword { return .compileTimeLet }
+    if case .identifier("test") = next { return .testDeclaration }
+    return .invalid
   }
 
   /// The item loop shared by the file and branch blocks: declarations and
@@ -290,7 +310,7 @@ extension Parser {
         return items
       }
       let itemStart = currentSpan
-      if currentToken === .hash, !nextTokenIsLetKeyword {
+      if currentToken === .hash, case .buildIf = nextHashItemKind {
         let node = try parseIfBuildItem()
         if buildItemContainsUsing(.ifBuild(node)) {
           if hasNonUsingItem {
@@ -310,14 +330,19 @@ extension Parser {
         try requireSemicolon()
       } else {
         hasNonUsingItem = true
-        let statement = try parseGlobalDeclaration()
+        let statement: GlobalNode
+        if currentToken === .hash, case .testDeclaration = nextHashItemKind {
+          statement = try parseTestDeclaration()
+        } else {
+          statement = try parseGlobalDeclaration()
+        }
         items.append(.decl(statement))
         try requireSemicolon()
       }
     }
   }
 
-  /// The condition mini-grammar (§D) — an operator layer over atoms:
+  /// The condition mini-grammar (§D + testing-design) — an operator layer over atoms:
   /// `<cond-or> ::= <cond-and> ("or" <cond-and>)*` and friends down to
   /// `<pred-head> "(" <pred-value> ")"` and parenthesized groups.
   func parseBuildCond() throws -> BuildCond {
@@ -366,10 +391,14 @@ extension Parser {
     } else {
       head = ""
     }
+    if head == "test" {
+      try match(.identifier(head))
+      return .test
+    }
     guard head == "os" || head == "arch" else {
       throw ParserError.rejectedConstruct(
         span: headSpan,
-        message: "unknown build condition predicate '\(head)'; expected 'os' or 'arch'")
+        message: "unknown build condition predicate '\(head)'; expected 'test', 'os', or 'arch'")
     }
     try match(.identifier(head))
     guard currentToken === .leftParen else {

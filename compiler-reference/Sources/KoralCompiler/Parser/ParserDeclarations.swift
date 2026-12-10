@@ -39,6 +39,39 @@ private func isValidCName(_ s: String) -> Bool {
 /// Extension containing all declaration parsing methods
 extension Parser {
 
+  func parseTestDeclaration() throws -> GlobalNode {
+    let markerSpan = currentSpan
+    try match(.hash)
+    guard case .identifier("test") = currentToken else {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan, message: "expected 'test' after '#'")
+    }
+    try match(.identifier("test"))
+
+    let explicitAccess: AccessModifier?
+    switch currentToken {
+    case .publicKeyword: explicitAccess = .public
+    case .privateKeyword: explicitAccess = .private
+    case .internalKeyword: explicitAccess = .internal
+    case .protectedKeyword: explicitAccess = .protected
+    default: explicitAccess = nil
+    }
+    guard currentToken === .letKeyword || explicitAccess != nil else {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan, message: "'#test' must be followed by a 'let' function declaration")
+    }
+    testForbiddenModifiers = []
+    parsingTestDeclaration = true
+    defer { parsingTestDeclaration = false }
+    let declaration = try parseGlobalDeclaration()
+    return .testDeclaration(
+      declaration: declaration,
+      explicitAccess: explicitAccess,
+      forbiddenModifiers: testForbiddenModifiers,
+      span: SourceSpan(start: markerSpan.start, end: declaration.span.end)
+    )
+  }
+
   private struct TopLevelDeclFlags {
     let access: AccessModifier
     let explicitAccess: AccessModifier?
@@ -170,12 +203,15 @@ extension Parser {
       var declIsUnsafe = false
       if currentToken === .unsafeKeyword {
         declIsUnsafe = true
+        if parsingTestDeclaration { testForbiddenModifiers.append("unsafe") }
         try match(.unsafeKeyword)
       }
 
       let quals = try parseDeclQualifiers(keywordSpan: keywordSpan)
       let isIntrinsic = quals.isIntrinsic
       let isForeign = quals.isForeign
+      if parsingTestDeclaration && isIntrinsic { testForbiddenModifiers.append("intrinsic") }
+      if parsingTestDeclaration && isForeign { testForbiddenModifiers.append("foreign") }
       if currentToken === .unsafeKeyword {
         throw ParserError.rejectedConstruct(
           span: currentSpan,
@@ -201,6 +237,7 @@ extension Parser {
       if currentToken === .mutableKeyword {
         try match(.mutableKeyword)
         mutable = true
+        if parsingTestDeclaration { testForbiddenModifiers.append("mutable") }
       }
 
       guard case .identifier(let name) = currentToken else {
@@ -244,8 +281,13 @@ extension Parser {
           }
           return try foreignLetDeclaration(name: name, mutable: true, cname: cname, access: access, isUnsafe: declIsUnsafe, span: startSpan, nameSpan: nameSpan)
         }
-        if currentToken === .leftParen && !parenOpensTypeAnnotation() {
+        if currentToken === .leftParen && !parenOpensTypeAnnotation() && !parsingTestDeclaration {
           throw ParserError.rejectedConstruct(span: currentSpan, message: "Function declaration cannot use mutable before name")
+        }
+        if parsingTestDeclaration, currentToken === .leftParen && !parenOpensTypeAnnotation() {
+          return try globalFunctionDeclaration(
+            name: name, typeParams: typePrams, access: access, isIntrinsic: isIntrinsic,
+            isUnsafe: declIsUnsafe, span: startSpan, nameSpan: nameSpan)
         }
         // A plain variable carries no safety contract (unsafe-design.md §B):
         // `let unsafe x: T = v` is rejected here, at the name.

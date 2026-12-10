@@ -1,4 +1,13 @@
 // ============================================================================
+
+private let is_std_test_type(context: CompilerContext, t: Type): Bool = {
+    return when t in {
+        .StructureType(def_id) then {
+            context.get_name(def_id) is .Some("Test") and context.get_package_id(def_id) is .Some("std:std")
+        },
+        _ then false,
+    };
+};
 // `self` must not escape a `drop` body
 // ============================================================================
 //
@@ -79,16 +88,23 @@ let drop_self_escape_span_in(e: Expr, in_lambda: Bool): Option[SourceSpan] = {
         .LambdaExpr(_, _, body, _) then drop_self_escape_span_in(body, true),
         // `&self.x` 与 `*T` / `*mutable T` 成形给出指向**垂死对象内部**的裸指针，
         // 无论函数体拿它做什么，指针都活得比析构体长——按 lambda 形态严格扫。
-        .RefExpr(inner, _, _) or .PtrExpr(inner, _, _) then drop_self_escape_span_in(inner, true),
-        .CastExpr(_, inner, _) or .Unary(_, inner, _) or .WeakrefExpr(inner, _)
-        or .DerefExpr(inner, _) or .UnsafeDerefExpr(inner, _)
-        or .NamedArgument(_, inner, _) then drop_self_escape_span_in(inner, in_lambda),
+        .RefExpr(inner, _, _) or .PtrExpr(inner, _, _) then drop_self_escape_span_in(
+            inner,
+            true,
+        ),
+        .CastExpr(_, inner, _) or .Unary(_, inner, _) or .WeakrefExpr(inner, _) or .DerefExpr(inner, _) or .UnsafeDerefExpr(inner, _) or .NamedArgument(_, inner, _) then drop_self_escape_span_in(
+            inner,
+            in_lambda,
+        ),
         .TraitQualificationExpr(base, _, _) then drop_self_escape_span_in(
             base,
             in_lambda,
         ),
         .OrReturnExpr(operand, _) then drop_self_escape_span_in(operand, in_lambda),
-        .IsExpr(subject, _, _) or .IsNotExpr(subject, _, _) then drop_self_escape_span_in(subject, in_lambda),
+        .IsExpr(subject, _, _) or .IsNotExpr(subject, _, _) then drop_self_escape_span_in(
+            subject,
+            in_lambda,
+        ),
         .StaticMethodCall(_, _, _, args, _) or .TypeRefStaticMethodCall(_, _, _, args, _) then drop_self_escape_in_list(
             args,
             in_lambda,
@@ -263,7 +279,10 @@ let drop_self_escape_in_statements(
 ): Option[SourceSpan] = {
     for statement in statements then {
         let found = when statement in {
-            .LetStmt(_, _, _, value, _) or .TupleLetStmt(_, value, _) then drop_self_escape_span_in(value, in_lambda),
+            .LetStmt(_, _, _, value, _) or .TupleLetStmt(_, value, _) then drop_self_escape_span_in(
+                value,
+                in_lambda,
+            ),
             // `self.x = v` is a receiver write; anything else in the target
             // position is a use like any other.
             .AssignmentStmt(target, _, value, _) then {
@@ -419,7 +438,9 @@ given TypeChecker {
     /// This ensures the nominal layout analysis treats it as managed (ARC-backed).
     mark_explicit_drop_conformance(self, target_type: Type): Void = {
         when target_type in {
-            .StructureType(def_id) or .EnumType(def_id) then self.context().set_explicit_drop(def_id),
+            .StructureType(def_id) or .EnumType(def_id) then self.context().set_explicit_drop(
+                def_id,
+            ),
             // Identity is the carried template DefId. Going
             // DefId -> spelling -> name-keyed lookup -> `template.def_id` is a
             // round trip that can only lose: two same-named templates in
@@ -456,8 +477,8 @@ given TypeChecker {
                         let t = if self.storage.diagnostics.count() > pre_resolve_diagnostics then {
                             Type.Unknown()
                         } else resolved_ta;
-                        let variable_kind = if is_mutable then VariableKind.MutableValue()
-                        else VariableKind.Value();
+                        let variable_kind = if is_mutable then VariableKind.MutableValue(
+                        ) else VariableKind.Value();
                         let _ = self.make_top_level_symbol(
                             name,
                             t,
@@ -572,129 +593,123 @@ given TypeChecker {
         };
     };
 
-    public check_compile_time_let_decl(
-        self,
-        decl: Decl,
-    ): Void = {
-            when decl in {
-                .CompileTimeLetDecl(access, name, type_name, initializer, span, name_span) then {
-                    let resolved = self.resolve_type(type_name);
-                    self.validate_signature_type_visibility(
-                        name,
-                        access,
-                        [resolved],
-                        name_span,
+    public check_compile_time_let_decl(self, decl: Decl): Void = {
+        when decl in {
+            .CompileTimeLetDecl(access, name, type_name, initializer, span, name_span) then {
+                let resolved = self.resolve_type(type_name);
+                self.validate_signature_type_visibility(
+                    name,
+                    access,
+                    [resolved],
+                    name_span,
+                );
+                let typed = self.adapt_expr_to_expected_type_at(
+                    self.check_expr_global_ref(initializer, Option[Type].Some(resolved)),
+                    Option[Type].Some(resolved),
+                    Option[SourceSpan].Some(expr_span(initializer)),
+                );
+                let literal = self.compile_time_literal_from_expr(initializer, typed);
+                let closed_literal = literal or else {
+                    self.push_diagnostic_at_span(
+                        "#let initializer must be a single closed literal",
+                        expr_span(initializer),
                     );
-                    let typed = self.adapt_expr_to_expected_type_at(
-                        self.check_expr_global_ref(
-                            initializer,
-                            Option[Type].Some(resolved),
-                        ),
-                        Option[Type].Some(resolved),
-                        Option[SourceSpan].Some(expr_span(initializer)),
-                    );
-                    let literal = self.compile_time_literal_from_expr(initializer, typed);
-                    let closed_literal = literal or else {
-                        self.push_diagnostic_at_span(
-                            "#let initializer must be a single closed literal",
-                            expr_span(initializer),
-                        );
-                        return;
-                    };
-                    let def_id = self.get_or_allocate_top_level_def_id(
-                        name,
-                        DefKind.Variable(),
-                        access,
-                        span,
-                    );
-                    let _ = self.make_top_level_symbol(
-                        name,
-                        resolved,
-                        SymbolKind.Variable(VariableKind.Value()),
-                        access,
-                        span,
-                        false,
-                    );
-                    self.context().set_compile_time_literal(def_id, closed_literal);
-                    let _ = name_span;
-                },
-                _ then {},
-            };
+                    return;
+                };
+                let def_id = self.get_or_allocate_top_level_def_id(
+                    name,
+                    DefKind.Variable(),
+                    access,
+                    span,
+                );
+                let _ = self.make_top_level_symbol(
+                    name,
+                    resolved,
+                    SymbolKind.Variable(VariableKind.Value()),
+                    access,
+                    span,
+                    false,
+                );
+                self.context().set_compile_time_literal(def_id, closed_literal);
+                let _ = name_span;
+            },
+            _ then {},
+        };
     };
 
     compile_time_literal_from_expr(
-            self,
-            source: Expr,
-            typed: TypedExpr,
-        ): Option[CompileTimeLiteral] = {
-            return when source in {
-                .IntegerLiteral(value, _) then Option[CompileTimeLiteral].Some(
-                    CompileTimeLiteral.Integer(value, typed.expr_type),
-                ),
-                .FloatLiteral(value, _) then Option[CompileTimeLiteral].Some(
-                    CompileTimeLiteral.Float(value, typed.expr_type),
-                ),
-                .BoolLiteral(value, _) then Option[CompileTimeLiteral].Some(
-                    CompileTimeLiteral.Boolean(value),
-                ),
-                .StringLiteral(value, _) then Option[CompileTimeLiteral].Some(
-                    CompileTimeLiteral.StringLiteral(value, typed.expr_type),
-                ),
-                .RuneLiteral(value, _) then {
-                    let scalar = self.rune_literal_scalar_value(value);
-                    if typed.expr_type is .UInt8Type() then {
-                        Option[CompileTimeLiteral].Some(
-                            CompileTimeLiteral.Integer(scalar, typed.expr_type),
-                        )
-                    } else {
-                        Option[CompileTimeLiteral].Some(
-                            CompileTimeLiteral.Rune(scalar, typed.expr_type),
-                        )
-                    }
-                },
-                .NullLiteral(_) then Option[CompileTimeLiteral].Some(
-                    CompileTimeLiteral.NullPointer(typed.expr_type),
-                ),
-                _ then Option[CompileTimeLiteral].None(),
-            };
+        self,
+        source: Expr,
+        typed: TypedExpr,
+    ): Option[CompileTimeLiteral] = {
+        return when source in {
+            .IntegerLiteral(value, _) then Option[CompileTimeLiteral].Some(
+                CompileTimeLiteral.Integer(value, typed.expr_type),
+            ),
+            .FloatLiteral(value, _) then Option[CompileTimeLiteral].Some(
+                CompileTimeLiteral.Float(value, typed.expr_type),
+            ),
+            .BoolLiteral(value, _) then Option[CompileTimeLiteral].Some(
+                CompileTimeLiteral.Boolean(value),
+            ),
+            .StringLiteral(value, _) then Option[CompileTimeLiteral].Some(
+                CompileTimeLiteral.StringLiteral(value, typed.expr_type),
+            ),
+            .RuneLiteral(value, _) then {
+                let scalar = self.rune_literal_scalar_value(value);
+                if typed.expr_type is .UInt8Type() then {
+                    Option[CompileTimeLiteral].Some(
+                        CompileTimeLiteral.Integer(scalar, typed.expr_type),
+                    )
+                } else {
+                    Option[CompileTimeLiteral].Some(
+                        CompileTimeLiteral.Rune(scalar, typed.expr_type),
+                    )
+                }
+            },
+            .NullLiteral(_) then Option[CompileTimeLiteral].Some(
+                CompileTimeLiteral.NullPointer(typed.expr_type),
+            ),
+            _ then Option[CompileTimeLiteral].None(),
         };
+    };
 
     public typed_expr_from_compile_time_literal(
-            self,
-            literal: CompileTimeLiteral,
-            span: SourceSpan,
-        ): TypedExpr = {
-            return when literal in {
-                .Integer(value, literal_type) then make_typed_expr_at(
-                    TypedExprKind.IntegerLiteral(value),
-                    literal_type,
-                    span,
-                ),
-                .Float(value, literal_type) then make_typed_expr_at(
-                    TypedExprKind.FloatLiteral(value),
-                    literal_type,
-                    span,
-                ),
-                .Boolean(value) then make_typed_expr_at(
-                    TypedExprKind.BoolLiteral(value),
-                    Type.BoolType(),
-                    span,
-                ),
-                .StringLiteral(value, literal_type) then make_typed_expr_at(
-                    TypedExprKind.StringLiteral(value),
-                    literal_type,
-                    span,
-                ),
-                .Rune(value, literal_type) then self.build_rune_constructor_expr(
-                    value,
-                    literal_type,
-                ),
-                .NullPointer(literal_type) then make_typed_expr_at(
-                    TypedExprKind.IntrinsicCall(TypedIntrinsic.NullPtr(literal_type)),
-                    literal_type,
-                    span,
-                ),
-            };
+        self,
+        literal: CompileTimeLiteral,
+        span: SourceSpan,
+    ): TypedExpr = {
+        return when literal in {
+            .Integer(value, literal_type) then make_typed_expr_at(
+                TypedExprKind.IntegerLiteral(value),
+                literal_type,
+                span,
+            ),
+            .Float(value, literal_type) then make_typed_expr_at(
+                TypedExprKind.FloatLiteral(value),
+                literal_type,
+                span,
+            ),
+            .Boolean(value) then make_typed_expr_at(
+                TypedExprKind.BoolLiteral(value),
+                Type.BoolType(),
+                span,
+            ),
+            .StringLiteral(value, literal_type) then make_typed_expr_at(
+                TypedExprKind.StringLiteral(value),
+                literal_type,
+                span,
+            ),
+            .Rune(value, literal_type) then self.build_rune_constructor_expr(
+                value,
+                literal_type,
+            ),
+            .NullPointer(literal_type) then make_typed_expr_at(
+                TypedExprKind.IntrinsicCall(TypedIntrinsic.NullPtr(literal_type)),
+                literal_type,
+                span,
+            ),
+        };
     };
 
     check_decl(self, decl: Decl, retain_checked_template_bodies: Bool): TypedDecl = {
@@ -735,8 +750,8 @@ given TypeChecker {
                                             def_id,
                                             Type.Unknown(),
                                             SymbolKind.Variable(
-                                                if is_mutable then VariableKind.MutableValue()
-                                                else VariableKind.Value(),
+                                                if is_mutable then VariableKind.MutableValue(
+                                                ) else VariableKind.Value(),
                                             ),
                                         ),
                                     ),
@@ -793,8 +808,8 @@ given TypeChecker {
                 // 全局量类型必须 sendable（concurrency-design.md §跨界检查 (c)）。
                 // 与参考编译器同形：签名类检查先失败时该绑定的类型退化为错误
                 // 恢复占位、不再级联本检查，所以这里只在同一绑定安静时报告。
-                if self.storage.diagnostics.count() == pre_sendable_diagnostics
-                    and not self.context().is_sendable_type(resolved) then {
+                if self.storage.diagnostics.count() == pre_sendable_diagnostics and not self.context(
+                ).is_sendable_type(resolved) then {
                     self.push_diagnostic(
                         "Global variable '\(name)' must have a sendable type",
                         name_span,
@@ -846,7 +861,33 @@ given TypeChecker {
                 };
                 result
             },
-            .FunctionDecl(access, _, name, type_params, params, return_type, body, span, name_span) then {
+            .FunctionDecl(access, is_unsafe, name, type_params, params, return_type, body, span, name_span) then {
+                if self.storage.current_node_is_test then {
+                    if is_unsafe then {
+                        self.push_diagnostic(
+                            "'#test' function '\(name)' cannot be 'unsafe'",
+                            name_span,
+                        );
+                    };
+                    if not type_params.is_empty() then {
+                        self.push_diagnostic(
+                            "'#test' function '\(name)' cannot be generic",
+                            name_span,
+                        );
+                    };
+                    if params.count() != 1 then {
+                        self.push_diagnostic(
+                            "'#test' function '\(name)' must have exactly one parameter",
+                            name_span,
+                        );
+                    };
+                    if name == "main" then {
+                        self.push_diagnostic(
+                            "'#test' function cannot be named 'main'",
+                            name_span,
+                        );
+                    };
+                };
                 // Enter function context — cleanup via defer (Swift: withNewScope pattern)
                 let prev_function_return_context = self.clone_function_return_context();
                 let prev_in_loop = self.storage.in_loop;
@@ -904,6 +945,30 @@ given TypeChecker {
                         resolved_ret,
                     );
                     let typed_params = self.check_params(params);
+                    if self.storage.current_node_is_test then {
+                        if typed_params.count() == 1 and not is_std_test_type(
+                            self.context(),
+                            typed_params[0].param_type,
+                        ) then {
+                            self.push_diagnostic(
+                                "'#test' function '\(name)' parameter type must be 'std/testing.Test'",
+                                type_node_span(params[0].type_name),
+                            );
+                        };
+                        let valid_test_result = when resolved_ret in {
+                            .GenericEnum(_, args) then {
+                                self.is_std_flow_enum(resolved_ret, "Result") and args.count(
+                                ) == 1 and args[0] is .VoidType()
+                            },
+                            _ then false,
+                        };
+                        if not valid_test_result then {
+                            self.push_diagnostic(
+                                "'#test' function '\(name)' return type must be exactly 'Result[Void]'",
+                                type_node_span(return_type),
+                            );
+                        };
+                    };
                     let mutable signature_types = List[Type].new();
                     for param in typed_params then {
                         signature_types.push(param.param_type);
@@ -1229,7 +1294,9 @@ given TypeChecker {
                     // `Void` in a parameter slot would generate `f(void x)` --
                     // C has no void values. `Never` is owned by the
                     // contains_never_type check above.
-                    if (param_type is .VoidType()) or (not self.is_ffi_compatible_type(param_type)) then {
+                    if (param_type is .VoidType()) or (not self.is_ffi_compatible_type(
+                        param_type,
+                    )) then {
                         self.push_diagnostic(
                             "FFI incompatible type '\(self.context().type_display_name(param_type))': \(self.ffi_type_error(param_type))",
                             type_node_span(param.type_name),
@@ -1242,12 +1309,16 @@ given TypeChecker {
                 };
                 // A `let foreign` function IS a bare C function pointer: its value type
                 // is `foreign (..) -> ..`, not a Koral closure.
-                let fn_type = Type.ForeignFunctionType(types_to_param_entries(param_refs), resolved_ret);
+                let fn_type = Type.ForeignFunctionType(
+                    types_to_param_entries(param_refs),
+                    resolved_ret,
+                );
                 // 有体 = C ABI 导出定义（cffi-design.md §B）：按普通函数查体——
                 // 返回上下文 + 函数作用域，签名限制一条不松。
                 let typed_body = when body in {
                     .Some(body_expr) then {
-                        let prev_function_return_context = self.clone_function_return_context();
+                        let prev_function_return_context = self.clone_function_return_context(
+                        );
                         let prev_in_loop = self.storage.in_loop;
                         let prev_in_defer = self.storage.in_defer;
                         self.storage.in_loop = false;
@@ -1320,7 +1391,10 @@ given TypeChecker {
                 // a function parameter.
                 if not self.satisfies_foreign_constraint(resolved) then {
                     self.push_diagnostic(
-                        self.foreign_constraint_violation_message(resolved, "foreign global type"),
+                        self.foreign_constraint_violation_message(
+                            resolved,
+                            "foreign global type",
+                        ),
                         type_node_span(type_name),
                     );
                 };
@@ -1419,8 +1493,9 @@ given TypeChecker {
                             unknown_span(),
                         );
                     };
-                    if sendability is .Sendable()
-                        and not self.context().is_sendable_type(field.field_type) then {
+                    if sendability is .Sendable() and not self.context().is_sendable_type(
+                        field.field_type,
+                    ) then {
                         self.push_diagnostic(
                             "sendable type '\(name)' cannot have non-sendable field '\(field.name)'",
                             unknown_span(),
@@ -1499,8 +1574,9 @@ given TypeChecker {
                                 unknown_span(),
                             );
                         };
-                        if sendability is .Sendable()
-                            and not self.context().is_sendable_type(field.field_type) then {
+                        if sendability is .Sendable() and not self.context().is_sendable_type(
+                            field.field_type,
+                        ) then {
                             self.push_diagnostic(
                                 "sendable type '\(name)' cannot have non-sendable payload '\(enum_case.name).\(field.name)'",
                                 unknown_span(),
@@ -1555,12 +1631,7 @@ given TypeChecker {
                             "Undefined type: \(name)",
                             type_node_span(target),
                         );
-                        return TypedDecl.TypeAliasDecl(
-                            access,
-                            name,
-                            Type.Unknown(),
-                            span,
-                        );
+                        return TypedDecl.TypeAliasDecl(access, name, Type.Unknown(), span);
                     };
                     let def_id = self.lookup_current_file_def_id(name) or else def_id_invalid(
                     );
@@ -1655,8 +1726,9 @@ given TypeChecker {
                         let mutable out = List[TypedField].new();
                         for f in raw_fields then {
                             let resolved = self.resolve_type(f.type_name);
-                            if sendability is .Sendable()
-                                and not self.context().is_sendable_type(resolved) then {
+                            if sendability is .Sendable() and not self.context().is_sendable_type(
+                                resolved,
+                            ) then {
                                 self.push_diagnostic(
                                     "sendable type '\(name)' cannot have non-sendable field '\(f.name)'",
                                     unknown_span(),
@@ -1871,7 +1943,9 @@ given TypeChecker {
                     when resolved_target in {
                         .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
                             if not self.check_weak_reference_referent(inner, span) then {
-                                self.restore_generic_constraints(generic_constraint_snapshot);
+                                self.restore_generic_constraints(
+                                    generic_constraint_snapshot,
+                                );
                                 return TypedDecl.GivenDecl(
                                     Type.Unknown(),
                                     List[TypedGivenMember].new(),
@@ -2062,7 +2136,10 @@ given TypeChecker {
                     if self.is_std_drop_trait(trait_name) then {
                         // 三段检查任一段失败即止（Swift 侧 throw 短路，这里对齐
                         // 不级联）；全过才打 managed 布局标记。
-                        if self.validate_drop_member_signature(resolved_target, typed_members) then {
+                        if self.validate_drop_member_signature(
+                            resolved_target,
+                            typed_members,
+                        ) then {
                             if self.validate_drop_member_body_escape(members) then {
                                 // Mark the target type as having explicit Drop conformance.
                                 // This is needed for nominal layout analysis: types with explicit Drop
@@ -2089,7 +2166,8 @@ given TypeChecker {
                                     // （种子 resolveBound 的同款兜底：通配导入
                                     // 不逐名登记，声明处盖章可能落空）。
                                     let parent_def = if parent.def_id.is_valid() then parent.def_id
-                                    else self.trait_def_id_of(parent.name) or else def_id_invalid();
+                                    else self.trait_def_id_of(parent.name) or else def_id_invalid(
+                                    );
                                     if not self.has_direct_explicit_trait_conformance(
                                         resolved_target,
                                         parent_def,
@@ -2112,11 +2190,9 @@ given TypeChecker {
                                     ) in {
                                         .Some(ti) then {
                                             let targs = resolved_trait_args;
-                                            for pair in ti.type_params.lazy().zip[
-                                                Type,
-                                                ListIterator[Type],
-                                                List[Type],
-                                            ](targs) then {
+                                            for pair in ti.type_params.lazy().zip[Type, ListIterator[Type], List[Type]](
+                                                targs,
+                                            ) then {
                                                 parent_bindings.insert(
                                                     (pair.first),
                                                     (pair.second),
@@ -2135,7 +2211,8 @@ given TypeChecker {
                                         );
                                     };
                                     let parent_def2 = if parent.def_id.is_valid() then parent.def_id
-                                    else self.trait_def_id_of(parent.name) or else def_id_invalid();
+                                    else self.trait_def_id_of(parent.name) or else def_id_invalid(
+                                    );
                                     if not self.has_direct_explicit_trait_conformance(
                                         resolved_target,
                                         parent_def2,
@@ -2233,11 +2310,9 @@ given TypeChecker {
                             for member in members then {
                                 when trait_methods.get(member.name) in {
                                     .Some(trait_method) then {
-                                        for pair in trait_method.params.lazy().zip[
-                                            Param,
-                                            ListIterator[Param],
-                                            List[Param],
-                                        ](member.params).skip(1) then {
+                                        for pair in trait_method.params.lazy().zip[Param, ListIterator[Param], List[Param]](
+                                            member.params,
+                                        ).skip(1) then {
                                             let trait_param = pair.first;
                                             let impl_param = pair.second;
                                             if trait_param.named and impl_param.named then {
@@ -2326,14 +2401,7 @@ given TypeChecker {
                     // an enum, or a primitive -- never a generic instantiation
                     // or a modifier.
                     let intrinsic_target_supported = when resolved_target in {
-                        .StructureType(_) or .EnumType(_) or .IntType() or .Int8Type()
-                        or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType()
-                        or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type()
-                        or .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type()
-                        or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingUIntType()
-                        or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type()
-                        or .WrappingUInt64Type() or .Float32Type() or .Float64Type()
-                        or .BoolType() or .WeakReferenceType(_) then true,
+                        .StructureType(_) or .EnumType(_) or .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type() or .WrappingUInt64Type() or .Float32Type() or .Float64Type() or .BoolType() or .WeakReferenceType(_) then true,
                         _ then false,
                     };
                     if not intrinsic_target_supported then {
@@ -2494,11 +2562,9 @@ given TypeChecker {
                         );
                         return true;
                     };
-                    for pair in args.lazy().zip[
-                        TypeParameter,
-                        ListIterator[TypeParameter],
-                        List[TypeParameter],
-                    ](type_params) then {
+                    for pair in args.lazy().zip[TypeParameter, ListIterator[TypeParameter], List[TypeParameter]](
+                        type_params,
+                    ) then {
                         let arg_matches = when pair.first in {
                             .Identifier(arg_name, span) then arg_name == pair.second.name,
                             _ then false,

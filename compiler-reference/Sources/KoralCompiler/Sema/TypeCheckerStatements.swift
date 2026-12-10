@@ -47,6 +47,7 @@ extension TypeChecker {
          .collectionLiteral,
          .dictLiteral,
          .lambdaExpression,
+         .expectExpression,
          .call,
          .staticMethodCall,
          .typedStaticMethodCall,

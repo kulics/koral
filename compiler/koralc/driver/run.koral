@@ -13,6 +13,9 @@ private type InvocationOptions(
     // Clang flags for the generated C. `-O1` is the historical default;
     // `--debug` / `--release` / `--optimize` select the conventional pairs.
     optimize_args: List[String],
+    test_filter: Option[String],
+    list_tests: Bool,
+    verbose_tests: Bool,
 );
 
 private type PreparedCompilation(
@@ -60,7 +63,7 @@ public let run_driver(): Int = {
             print_usage();
             return 0;
         },
-        "check" or "build" or "emit-c" or "run" then {
+        "check" or "build" or "emit-c" or "run" or "test" then {
             command = StringBuilder.new();
             command.push_string(first);
             index = 2;
@@ -77,6 +80,9 @@ public let run_driver(): Int = {
     let mutable out_dir = Option[String].None();
     let mutable optimize_args = List[String].new();
     optimize_args.push("-O1");
+    let mutable test_filter = Option[String].None();
+    let mutable list_tests = false;
+    let mutable verbose_tests = false;
 
     let mutable i = index;
     while i < argv.count() then {
@@ -114,6 +120,20 @@ public let run_driver(): Int = {
                 optimize_args = List[String].new();
                 optimize_args.push("-O\(level)");
             },
+            "--filter" then {
+                i += 1;
+                if i >= argv.count() or argv[i].starts_with("-") then {
+                    eprintln("Error: Missing value for --filter option");
+                    return 1;
+                };
+                test_filter = Option[String].Some(argv[i]);
+            },
+            "--list" then {
+                list_tests = true;
+            },
+            "--verbose" then {
+                verbose_tests = true;
+            },
             "--package-config" then {
                 i += 1;
                 if i >= argv.count() then {
@@ -122,7 +142,7 @@ public let run_driver(): Int = {
                 };
                 package_config_path = Option[String].Some(argv[i]);
             },
-            "--target-module" then {
+            "--target-module" or "--module" then {
                 i += 1;
                 if i >= argv.count() then {
                     eprintln("Error: Missing value for --target-module option");
@@ -181,6 +201,9 @@ public let run_driver(): Int = {
         no_std,
         out_dir,
         optimize_args,
+        test_filter,
+        list_tests,
+        verbose_tests,
     );
 
     if options.package_config_path is .None() and options.entry_file_path is .None() then {
@@ -199,6 +222,7 @@ public let run_driver(): Int = {
         "check" then run_check(options),
         "build" then run_build(options),
         "run" then run_run(options),
+        "test" then run_test(options),
         _ then 1,
     };
 };
@@ -213,6 +237,7 @@ private let print_usage(): Void = {
     println("  check   Type-check only (no code generation)");
     println("  run     Compile and run");
     println("  emit-c  Generate C code only");
+    println("  test    Discover, compile and run #test functions");
     println("Options:");
     println("  -h, --help                Show this help text");
     println("  -o, --output <path>       Output directory for generated files");
@@ -220,17 +245,125 @@ private let print_usage(): Void = {
         "  --package-config <path>   Package manifest path for manifest-driven builds",
     );
     println("  --target-module <name>    Target module full name, e.g. app or std/io");
+    println("  --module <name>           Alias of --target-module");
     println(
         "  --requires-root <path>    Root directory holding fetched dependency packages (default unresolved)",
     );
     println("  --std-config <path>       Standard library manifest path");
     println("  --no-std                  Compile without standard library");
+    println("  --filter <pattern>        Keep test names containing this text");
+    println("  --list                    List discovered tests without running them");
+    println("  --verbose                 Print passing/skipped tests and buffered logs");
     println("");
     println("Build mode (selects the clang flags used for the generated C):");
     println("  --debug                   -O0 -g   (unoptimized, debuggable)");
     println("  --release                 -O2      (optimized)");
     println("  --optimize <level>        Explicit clang level: 0, 1, 2, 3, s or fast");
     println("                            Default: -O1");
+};
+
+private let run_test(options: InvocationOptions): Int = {
+    let prepared = prepare_compilation(options) or let e in {
+        eprintln(e.message());
+        return 2;
+    };
+
+    let mutable tests = List[Pair[Int, String]].new();
+    let mutable test_index = 0;
+    for pair in prepared.graph.loaded_nodes_with_path then {
+        if pair.first.is_test then {
+            let full_name = pair.first.test_display_name or else {
+                continue;
+            };
+            let selected = when options.test_filter in {
+                .Some(pattern) then full_name.contains(pattern),
+                .None() then true,
+            };
+            if selected then {
+                tests.push(Pair[Int, String](test_index, full_name));
+            };
+            test_index += 1;
+        };
+    };
+
+    let result = check_resolved_graph(prepared.graph, prepared.display_name);
+    if result.diagnostics.has_errors() then {
+        print_user_focused_diagnostic_records(result.diagnostics, prepared.display_name);
+        return 2;
+    };
+
+    if options.list_tests then {
+        for test in tests then {
+            println(test.second);
+        };
+        return 0;
+    };
+
+    if tests.is_empty() then {
+        println("no tests discovered");
+        return 0;
+    };
+
+    let output = emit_c(options, "test") or else {
+        return 2;
+    };
+    let exe_path = output.output_path.with_ext_name(
+        if is_windows_host() then ".exe" else "",
+    );
+    if not run_clang(
+        output.output_path.to_string(),
+        exe_path.to_string(),
+        output.c_sources,
+        output.linked_libraries,
+        options.optimize_args,
+    ) then {
+        eprintln("clang compilation failed");
+        return 2;
+    };
+
+    let verbose_arg = if options.verbose_tests then "1" else "0";
+    let mutable passed = 0;
+    let mutable failed = 0;
+    for test in tests then {
+        let mutable cmd = Command.new(exe_path.to_string());
+        cmd.arg(test.first.to_string());
+        cmd.arg(verbose_arg);
+        cmd.set_stdout(IoRedirect.Inherit());
+        cmd.set_stderr(IoRedirect.Inherit());
+        let status = cmd.run() or let e in {
+            eprintln("FAIL " + test.second + ": failed to run: " + e.message());
+            failed += 1;
+            continue;
+        };
+        when status.code() in {
+            .Some(code) then {
+                if code == 0 then {
+                    passed += 1;
+                } else {
+                    if code != 1 then {
+                        eprintln("FAIL " + test.second);
+                    };
+                    failed += 1;
+                };
+            },
+            .None() then {
+                let signal_text = when status.signal() in {
+                    .Some(signal) then when signal.raw_number() in {
+                        .Some(number) then "signal " + number.to_string(),
+                        .None() then "unknown signal",
+                    },
+                    .None() then "abnormal exit",
+                };
+                eprintln(
+                    "FAIL " + test.second + ": test process terminated by " + signal_text,
+                );
+                failed += 1;
+            },
+        };
+    };
+
+    println("\(passed)/\(passed + failed) test processes passed");
+    return if failed == 0 then 0 else 1;
 };
 
 // Shared: read file from disk.
@@ -279,10 +412,7 @@ private let diagnostic_record_severity_label(severity: DiagnosticSeverity): Stri
 
 /// The source snippet every located diagnostic carries -- shared with the
 /// escaped-error envelope so every path renders the same block.
-private let format_cli_diagnostic_snippet(
-    render_path: String,
-    span: SourceSpan,
-): String = {
+private let format_cli_diagnostic_snippet(render_path: String, span: SourceSpan): String = {
     return diagnostic_source_snippet(render_path, Option[SourceSpan].Some(span));
 };
 
@@ -423,7 +553,14 @@ private let make_prepared_compilation(
         else pair.first.package_id;
         all_pairs.push(
             Pair[LoadedNode, List[String]](
-                LoadedNode(pair.first.decl, pair.first.source_file, package_id),
+                LoadedNode(
+                    pair.first.decl,
+                    pair.first.source_file,
+                    package_id,
+                    pair.first.is_test,
+                    pair.first.test_display_name,
+                    pair.first.test_context,
+                ),
                 pair.second,
             ),
         );
@@ -433,7 +570,14 @@ private let make_prepared_compilation(
         else pair.first.package_id;
         all_pairs.push(
             Pair[LoadedNode, List[String]](
-                LoadedNode(pair.first.decl, pair.first.source_file, package_id),
+                LoadedNode(
+                    pair.first.decl,
+                    pair.first.source_file,
+                    package_id,
+                    pair.first.is_test,
+                    pair.first.test_display_name,
+                    pair.first.test_context,
+                ),
                 pair.second,
             ),
         );
@@ -520,11 +664,7 @@ private let c_sources_of(resolver: ModuleResolver, os_atom: String): List[String
     let mutable out = List[String].new();
     let mutable seen = Set[String].new();
     for spec in resolver.loaded_module_specs() then {
-        for source in effective_c_sources_for_os(
-            spec.c_sources,
-            spec.platform,
-            os_atom,
-        ) then {
+        for source in effective_c_sources_for_os(spec.c_sources, spec.platform, os_atom) then {
             if not seen.contains(source) then {
                 seen.insert(source);
                 out.push(source);
@@ -579,7 +719,11 @@ private let resolve_target_spec(
     let owner = registry.resolve_name(head, root) or else {
         return Result[ResolvedModuleSpec].Error(
             manifest_error_text(
-                .UnknownPackageName(head, "--target-module", registry.known_names(root).to_frozen_list()),
+                .UnknownPackageName(
+                    head,
+                    "--target-module",
+                    registry.known_names(root).to_frozen_list(),
+                ),
             ),
         );
     };
@@ -591,7 +735,10 @@ private let resolve_target_spec(
             // "not found" hides which of the two readings failed.
             return Result[ResolvedModuleSpec].Error(
                 manifest_error_text(
-                    .NoMainModule(owner.self_name, declared_module_keys(owner.manifest).to_frozen_list()),
+                    .NoMainModule(
+                        owner.self_name,
+                        declared_module_keys(owner.manifest).to_frozen_list(),
+                    ),
                 ),
             );
         };
@@ -623,10 +770,13 @@ private let prepare_package_compilation(
         resolved_std_manifest_path,
         options.requires_root,
     ) or return;
-    let root = registry.root_package or else {
-        return Result[PreparedCompilation].Error(
-            manifest_error_text(.FileNotFound(package_config_path)),
-        );
+    let root = registry.root_package or else when registry.std_package in {
+        .Some(std_package) then std_package,
+        .None() then {
+            return Result[PreparedCompilation].Error(
+                manifest_error_text(.FileNotFound(package_config_path)),
+            );
+        },
     };
 
     // The default build target is the main module -- the one declared under the
@@ -648,6 +798,9 @@ private let prepare_package_compilation(
     let target_spec = resolve_target_spec(target_full_name, root, registry) or return;
 
     let resolver = ModuleResolver.new();
+    if options.command == "test" then {
+        resolver.set_test_root_path(target_spec.path_segments);
+    };
     let unit = load_target_unit(resolver, registry, root, target_spec) or return;
 
     // Whether a `.koral` file under the package root belongs to any module is a
@@ -739,8 +892,14 @@ private let prepare_single_file_compilation(
             absolute_entry.to_path().dir_name().to_string(),
         ),
     );
+    if options.command == "test" then {
+        resolver.set_test_root_path(root_module.path());
+    };
     unit.add_module(root_module);
     resolver.resolve_single_file(root_module, unit) or return;
+    if options.command == "test" then {
+        resolver.install_test_main(root_module) or return;
+    };
 
     let pair_split = split_pairs_by_package(unit.collect_all_nodes_with_path());
     let os_atom = host_os_name();
@@ -853,7 +1012,9 @@ private let find_clang(): Result[String] = {
 
     let clang_name = if is_windows_host() then "clang.exe" else "clang";
     for swift_name in ["swift", "swiftc"] then {
-        let tool = find_program(swift_name) or else { continue; };
+        let tool = find_program(swift_name) or else {
+            continue;
+        };
         let resolved = canonical_path(tool) or else tool;
         let sibling = resolved.dir_name().join(clang_name);
         if path_exists(sibling) then {
@@ -861,16 +1022,8 @@ private let find_clang(): Result[String] = {
         };
     };
 
-    let fallbacks = if is_windows_host() then [
-        "C:/Program Files/LLVM/bin/clang.exe",
-    ] else [
-        "/usr/bin/clang",
-        "/usr/local/bin/clang",
-        "/opt/swift/usr/bin/clang",
-        "/usr/local/swift/usr/bin/clang",
-        "/opt/homebrew/opt/llvm/bin/clang",
-        "/usr/local/opt/llvm/bin/clang",
-    ];
+    let fallbacks = if is_windows_host() then ["C:/Program Files/LLVM/bin/clang.exe"]
+    else ["/usr/bin/clang", "/usr/local/bin/clang", "/opt/swift/usr/bin/clang", "/usr/local/swift/usr/bin/clang", "/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang"];
     for candidate in fallbacks then {
         if path_exists(candidate.to_path()) then {
             return Result[String].Ok(candidate);
@@ -887,7 +1040,10 @@ private let find_clang(): Result[String] = {
 // (cffi-design.md §E). Read here rather than from the program graph because
 // the runtime links even under `--no-std` -- it is the ABI base, not a package
 // feature.
-private let runtime_link_libraries(std_path: String, os_atom: String): Result[List[String]] = {
+private let runtime_link_libraries(
+    std_path: String,
+    os_atom: String,
+): Result[List[String]] = {
     let manifest_path = std_path.to_path().join("koral.json").to_string();
     let manifest = load_package_manifest(manifest_path) or let e in {
         return Result[List[String]].Error(e);
@@ -996,14 +1152,7 @@ private let run_clang(
         obj_stems.insert(stem, count + 1);
         let unique_stem = if count == 0 then stem else "\(stem)_\(count)";
         let obj_file = out_dir.to_path().join(unique_stem + ".o").to_string();
-        if not compile_c_unit(
-            clang,
-            source,
-            obj_file,
-            std_path,
-            out_dir,
-            optimize_args,
-        ) then {
+        if not compile_c_unit(clang, source, obj_file, std_path, out_dir, optimize_args) then {
             return false;
         };
         obj_files.push(obj_file);

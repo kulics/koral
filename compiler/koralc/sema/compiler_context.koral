@@ -39,6 +39,8 @@ public type mutable CompilerContext(
     // `unsafe` 标记登记（docs/design/unsafe-design.md §B）：声明处登记，调用 /
     // 访问点按 DefId 判。缺席 = 无标记（安全）。
     mutable unsafe_defs: Set[UInt],
+    // Declarations introduced by `#test`; used as codegen roots in test mode.
+    mutable test_defs: Set[UInt],
     // intrinsic 的派发按名（check_intrinsic_call_ref 的既有形状），标记登记同
     // 键一份——派发只对 std 声明生效，名字即那个声明的裁决。
     mutable unsafe_intrinsic_names: Set[String],
@@ -66,6 +68,7 @@ given CompilerContext {
             Dict[Type, List[DefId]].new(),
             Dict[UInt, Set[UInt]].new(),
             Set[UInt].new(),
+            Set[UInt].new(),
             Set[String].new(),
         );
     };
@@ -84,6 +87,7 @@ given CompilerContext {
             Dict[Type, List[DefId]].new(),
             Dict[UInt, Set[UInt]].new(),
             Set[UInt].new(),
+            Set[UInt].new(),
             Set[String].new(),
         );
     };
@@ -92,6 +96,14 @@ given CompilerContext {
     public record_unsafe_def(self, def_id: DefId): Void = {
         self.unsafe_defs.insert(def_id.id);
     };
+
+    public record_test_def(self, def_id: DefId): Void = {
+        self.test_defs.insert(def_id.id);
+    };
+
+    public is_test_def(self, def_id: DefId): Bool = self.test_defs.contains(def_id.id);
+
+    public has_test_defs(self): Bool = not self.test_defs.is_empty();
 
     /// intrinsic 名字的 `unsafe` 标记登记（派发按名，见字段注释）。
     public record_unsafe_intrinsic_name(self, name: String): Void = {
@@ -110,8 +122,7 @@ given CompilerContext {
         };
         return when self.get_original_def_id(def_id) in {
             .Some(original) then {
-                if original == def_id then false
-                else self.def_is_unsafe(original)
+                if original == def_id then false else self.def_is_unsafe(original)
             },
             .None() then false,
         };
@@ -371,14 +382,14 @@ given CompilerContext {
                 ),
             },
             _ then self.def_id_map.lookup(module_path, name, Option[String].None()) or else self.def_id_map.allocate_full(
-                    name,
-                    def_kind,
-                    module_path,
-                    source_file,
-                    "",
-                    access,
-                    span,
-                ),
+                name,
+                def_kind,
+                module_path,
+                source_file,
+                "",
+                access,
+                span,
+            ),
         };
 
         self.def_id_map.set_symbol_info(
@@ -432,14 +443,14 @@ given CompilerContext {
                 ),
             },
             _ then self.def_id_map.lookup(module_path, name, Option[String].None()) or else self.def_id_map.allocate_full(
-                    name,
-                    def_kind,
-                    module_path,
-                    source_file,
-                    package_id,
-                    access,
-                    span,
-                ),
+                name,
+                def_kind,
+                module_path,
+                source_file,
+                package_id,
+                access,
+                span,
+            ),
         };
 
         self.def_id_map.set_symbol_info(
@@ -581,7 +592,9 @@ given CompilerContext {
     public get_function_type(self, def_id: DefId): Option[Type] = {
         return when self.get_symbol_type(def_id) in {
             .Some(symbol_type) then when symbol_type in {
-                .FunctionType(...) or .ForeignFunctionType(_, _) then Option[Type].Some(symbol_type),
+                .FunctionType(...) or .ForeignFunctionType(_, _) then Option[Type].Some(
+                    symbol_type,
+                ),
                 _ then Option[Type].None(),
             },
             .None() then Option[Type].None(),
@@ -718,7 +731,9 @@ given CompilerContext {
 
     private requires_managed_nominal_layout_type(self, t: Type): Bool = {
         return when t in {
-            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then self.requires_managed_nominal_layout_def(def_id),
+            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then self.requires_managed_nominal_layout_def(
+                def_id,
+            ),
             .GenericStruct(template_def_id, _) then {
                 // Identity is the carried `template_def_id` and nothing else.
                 // An invalid one is an error state, not a cue to re-resolve by
@@ -1092,7 +1107,9 @@ given CompilerContext {
     public method_owner_of(self, t: Type): MethodOwner = {
         return when t in {
             .TraitObject(trait_def_id, _, _) then self.method_owner_decl(trait_def_id),
-            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then self.method_owner_decl(def_id),
+            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then self.method_owner_decl(
+                def_id,
+            ),
             .GenericStruct(template_def_id, _) or .GenericEnum(template_def_id, _) then self.method_owner_decl(
                 template_def_id,
             ),
@@ -1472,8 +1489,7 @@ given CompilerContext {
             .MutableBorrowedReferenceType(inner) then "ref mutable *\(self.get_debug_name(inner))",
             .PointerType(inner) then "*\(self.get_debug_name(inner))",
             .MutablePointerType(inner) then "*mutable \(self.get_debug_name(inner))",
-            .WeakReferenceType(inner) or .MutableWeakReferenceType(inner)
-                then "Weak[\(self.get_debug_name(inner))]",
+            .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then "Weak[\(self.get_debug_name(inner))]",
             .StructureType(def_id) or .EnumType(def_id) then {
                 let base_name = self.def_id_map.get_name(def_id) or else "<unknown>";
                 when self.def_id_map.get_type_arguments(def_id) in {
@@ -1547,22 +1563,22 @@ given CompilerContext {
             },
             .TypeVar(tv) then "?\(tv.id)",
             .Unknown() then "?",
-        .FixedArrayType(len, inner) then "[\(len)]\(self.get_debug_name(inner))",
-        .ForeignFunctionType(params, return_type) then {
-            let mutable out = StringBuilder.new();
-            out.push_string("foreign (");
-            let mutable first = true;
-            for p in params then {
-                if not first then {
-                    out.push_string(", ");
+            .FixedArrayType(len, inner) then "[\(len)]\(self.get_debug_name(inner))",
+            .ForeignFunctionType(params, return_type) then {
+                let mutable out = StringBuilder.new();
+                out.push_string("foreign (");
+                let mutable first = true;
+                for p in params then {
+                    if not first then {
+                        out.push_string(", ");
+                    };
+                    out.push_string(self.get_debug_name(p.param_type));
+                    first = false;
                 };
-                out.push_string(self.get_debug_name(p.param_type));
-                first = false;
-            };
-            out.push_string(") -> ");
-            out.push_string(self.get_debug_name(return_type));
-            out.to_string()
-        },
+                out.push_string(") -> ");
+                out.push_string(self.get_debug_name(return_type));
+                out.to_string()
+            },
         };
     };
 
@@ -1594,8 +1610,9 @@ given CompilerContext {
                 };
                 false
             },
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .PointerType(inner)
-            or .MutablePointerType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then self.contains_type_variable(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then self.contains_type_variable(
+                inner,
+            ),
             .GenericStruct(_, args) or .GenericEnum(_, args) then {
                 for a in args then {
                     if self.contains_type_variable(a) then {
@@ -1708,7 +1725,9 @@ given CompilerContext {
             .MutableWeakReferenceType(inner) then "MW_\(self.get_layout_key(inner))",
             .BorrowedReferenceType(inner) then "BR_\(self.get_layout_key(inner))",
             .MutableBorrowedReferenceType(inner) then "MBR_\(self.get_layout_key(inner))",
-            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then self.layout_key_for_def_id(def_id),
+            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then self.layout_key_for_def_id(
+                def_id,
+            ),
             .GenericParameter(name) then "Param_\(name)",
             .GenericStruct(template_def_id, args) then {
                 if args.is_empty() and template_def_id.is_valid() and not self.is_generic_instantiation(
@@ -1770,18 +1789,18 @@ given CompilerContext {
             .ModuleType(info) then "M_\(self.symbol_key_for_module_path(info.module_path))",
             .TypeVar(tv) then "TV_\(tv.id)",
             .Unknown() then "Unknown",
-        .FixedArrayType(len, inner) then "A\(len)_\(self.compute_layout_key(inner))",
-        .ForeignFunctionType(params, return_type) then {
-            let mutable out = StringBuilder.new();
-            out.push_string("FFn_\(params.count())");
-            for p in params then {
+            .FixedArrayType(len, inner) then "A\(len)_\(self.compute_layout_key(inner))",
+            .ForeignFunctionType(params, return_type) then {
+                let mutable out = StringBuilder.new();
+                out.push_string("FFn_\(params.count())");
+                for p in params then {
+                    out.push_string("_");
+                    out.push_string(self.compute_layout_key(p.param_type));
+                };
                 out.push_string("_");
-                out.push_string(self.compute_layout_key(p.param_type));
-            };
-            out.push_string("_");
-            out.push_string(self.compute_layout_key(return_type));
-            out.to_string()
-        },
+                out.push_string(self.compute_layout_key(return_type));
+                out.to_string()
+            },
         };
     };
 

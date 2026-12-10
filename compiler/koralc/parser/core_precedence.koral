@@ -637,7 +637,8 @@ given Parser {
     starts_flow_chain(self): Bool = {
         return when self.current().kind in {
             .KwAnd() then self.next_is_then() or self.next_is_let(),
-            .KwOr() then self.next_is_else() or self.next_is_let() or self.next_is_return(),
+            .KwOr() then self.next_is_else() or self.next_is_let() or self.next_is_return(
+            ),
             _ then false,
         };
     };
@@ -646,7 +647,8 @@ given Parser {
     starts_logical_chain(self): Bool = {
         return when self.current().kind in {
             .KwAnd() then not self.next_is_then() and not self.next_is_let(),
-            .KwOr() then not self.next_is_else() and not self.next_is_let() and not self.next_is_return(),
+            .KwOr() then not self.next_is_else() and not self.next_is_let() and not self.next_is_return(
+            ),
             _ then false,
         };
     };
@@ -808,7 +810,8 @@ given Parser {
     parse_logical_and_chain(self, operand: Expr): Result[Expr] = {
         let mutable expr = operand;
 
-        while self.current().kind is .KwAnd() and not self.next_is_then() and not self.next_is_let() then {
+        while self.current().kind is .KwAnd() and not self.next_is_then() and not self.next_is_let(
+        ) then {
             self.advance();
             let rhs = self.parse_logical_not() or return;
             expr = Expr.AndExpr(expr, rhs, self.span_from_expr_start(expr));
@@ -820,8 +823,8 @@ given Parser {
     parse_logical_tail(self, operand: Expr): Result[Expr] = {
         let mutable expr = self.parse_logical_and_chain(operand) or return;
 
-        while self.current().kind is .KwOr() and not self.next_is_else() and not self.next_is_let() and not self.next_is_return(
-        ) then {
+        while self.current().kind is .KwOr() and not self.next_is_else() and not self.next_is_let(
+        ) and not self.next_is_return() then {
             self.advance();
             let rhs_operand = self.parse_logical_not() or return;
             let rhs = self.parse_logical_and_chain(rhs_operand) or return;
@@ -834,15 +837,16 @@ given Parser {
     /// A logical operator arriving after a flow chain. The span is the operator
     /// itself, so the caret sits on the token to parenthesize around.
     reject_logical_at_flow_layer(self, expr: Expr): Result[Expr] = {
-        if self.current().kind is .KwAnd() and not self.next_is_then() and not self.next_is_let() then {
+        if self.current().kind is .KwAnd() and not self.next_is_then() and not self.next_is_let(
+        ) then {
             return .Error(
                 self.parser_error_at_current(
                     "'and' cannot be mixed with the flow operators 'and then' / 'and let' / 'or else' / 'or let' / 'or return' without parentheses",
                 ),
             );
         };
-        if self.current().kind is .KwOr() and not self.next_is_else() and not self.next_is_let() and not self.next_is_return(
-        ) then {
+        if self.current().kind is .KwOr() and not self.next_is_else() and not self.next_is_let(
+        ) and not self.next_is_return() then {
             return .Error(
                 self.parser_error_at_current(
                     "'or' cannot be mixed with the flow operators 'and then' / 'and let' / 'or else' / 'or let' / 'or return' without parentheses",
@@ -1009,10 +1013,7 @@ given Parser {
         );
     };
 
-    parse_given_member(
-        self,
-        target_type_name: String,
-    ): Result[GivenMember] = {
+    parse_given_member(self, target_type_name: String): Result[GivenMember] = {
         let access = self.parse_access_modifier(AccessModifier.Internal()) or return;
         // `unsafe` 在可见性之后、名字之前（unsafe-design.md §B）。
         let mutable is_unsafe = false;
@@ -1143,10 +1144,7 @@ given Parser {
         return .Ok(members);
     };
 
-    parse_given_members(
-        self,
-        target_type_name: String,
-    ): Result[List[GivenMember]] = {
+    parse_given_members(self, target_type_name: String): Result[List[GivenMember]] = {
         let mutable members = List[GivenMember].new();
 
         while true then {
@@ -1296,7 +1294,11 @@ given Parser {
                 .RBrace() then {},
                 _ then {
                     return .Error(
-                        self.unexpected_token_error_at(token_kind_description(self.current()), "'}'", self.current()),
+                        self.unexpected_token_error_at(
+                            token_kind_description(self.current()),
+                            "'}'",
+                            self.current(),
+                        ),
                     );
                 },
             };
@@ -1583,7 +1585,13 @@ given Parser {
                 self.advance();
             },
             _ then {
-                return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "'{'", self.current()));
+                return .Error(
+                    self.unexpected_token_error_at(
+                        token_kind_description(self.current()),
+                        "'{'",
+                        self.current(),
+                    ),
+                );
             },
         };
 
@@ -1634,7 +1642,13 @@ given Parser {
                 self.advance();
             },
             _ then {
-                return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "'{'", self.current()));
+                return .Error(
+                    self.unexpected_token_error_at(
+                        token_kind_description(self.current()),
+                        "'{'",
+                        self.current(),
+                    ),
+                );
             },
         };
 
@@ -1651,7 +1665,9 @@ given Parser {
         };
         if saw_intrinsic_member and saw_implemented_member then {
             return .Error(
-                self.parser_error("A given block cannot mix intrinsic and implemented members"),
+                self.parser_error(
+                    "A given block cannot mix intrinsic and implemented members",
+                ),
             );
         };
         if saw_intrinsic_member and trait_type is .Some(_) then {
@@ -1756,7 +1772,8 @@ given Parser {
         // (cffi-design.md §D). The public AST only ever sees the survivors.
         let items = self.parse_build_item_list(false) or return;
         self.check_build_cond_partitions(items) or return;
-        return .Ok(Program(self.select_build_decls(items)));
+        let declarations = self.select_build_decls(items);
+        return .Ok(Program(declarations, self.selected_test_names));
     };
 };
 
@@ -1831,6 +1848,8 @@ given Parser {
             self.file_path,
             self.target_os,
             self.target_arch,
+            target_test = self.target_test,
+            test_source_file = Option[String].Some(self.test_source_file),
         );
         // Propagate: the nested failure already has a span and a message of its
         // own (see the note in parse_given_member).
@@ -1973,8 +1992,17 @@ public let parse_in_file(
     file_path: String,
     target_os: String,
     target_arch: String,
+    target_test: Bool = false,
+    test_source_file: Option[String] =,
 ): Result[Program] = {
-    let mutable parser = Parser.new_in_file(tokens, file_path, target_os, target_arch);
+    let mutable parser = Parser.new_in_file(
+        tokens,
+        file_path,
+        target_os,
+        target_arch,
+        target_test = target_test,
+        test_source_file = test_source_file,
+    );
     // Pass the failure through untouched. It already carries its own stage and
     // span; re-wrapping it as a fresh `Parser` diagnostic with `unknown_span()`
     // threw the span away and flattened the message.

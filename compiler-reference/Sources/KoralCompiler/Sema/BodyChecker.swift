@@ -103,6 +103,7 @@ public class BodyChecker: CompilerPass {
             checker.currentSourceFile = sourceInfo?.sourceFile ?? checker.currentFileName
             checker.currentModulePath = sourceInfo?.modulePath ?? []
             checker.currentPackageID = sourceInfo?.packageID ?? ""
+            checker.currentTestMode = sourceInfo?.testMode ?? false
             checker.currentSpan = decl.span
             try checker.registerPendingGlobalInit(decl, isStdLib: isStdLib)
         }
@@ -179,6 +180,7 @@ public class BodyChecker: CompilerPass {
         checker.currentSourceFile = sourceInfo?.sourceFile ?? checker.currentFileName
         checker.currentModulePath = sourceInfo?.modulePath ?? []
         checker.currentPackageID = sourceInfo?.packageID ?? ""
+        checker.currentTestMode = sourceInfo?.testMode ?? false
         checker.currentSpan = decl.span
 
         // Each declaration reports its own violations. The constraint

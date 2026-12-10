@@ -336,6 +336,14 @@ extension TypeChecker {
           try collectCapturedVariables(expr: expr, localNames: localNames, captures: &captures)
         }
       }
+
+    case .expectExpression(let condition, let message, _, _, _, _):
+      try collectCapturedVariables(
+        expr: condition, localNames: localNames, captures: &captures)
+      if let message {
+        try collectCapturedVariables(
+          expr: message, localNames: localNames, captures: &captures)
+      }
       
     case .arithmeticExpression(let left, _, let right, _),
          .comparisonExpression(let left, _, let right, _),

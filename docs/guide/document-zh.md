@@ -214,6 +214,37 @@ let main(): Void = println("Hello, world!");
 - 同名声明必须在同一条 `#if … else …` 的两分支树上两两分道（一侧一条）。能共存的两条即重复声明；无条件声明与条件声明同名即冲突。检查是纯语法的：不存在「某个构建目标上才炸」的漂移错误。
 - `using` 可以出现在分支块内（条件导入）。含 `using` 的 `#if` 整条归入文件的 using 区——与顶层同一条「导入在前」规则。
 
+测试构建还提供无参数原子 `test`。它只对 `koralc test` / `koral test` 的当前目标
+模块为 true；被导入模块仍按普通构建处理。
+
+```koral
+#if test then {
+    using "std/testing" { ... };
+};
+```
+
+### 测试与断言
+
+测试在模块作用域用 `#test` 声明，接收一个 `Test` 上下文并返回
+`Result[Void]`：
+
+```koral
+#test let parses_empty_input(t: Test): Result[Void] = {
+    t.log("checking the empty case");
+    #expect(parse("") == List[Int].new()) or return;
+    return pass();
+};
+```
+
+`#expect` 是编译器表达式，不是普通函数调用。它接收 Bool 和可选的
+`message = "..."`，返回 `Result[Void]`，失败时自动记录源码文件、行、列，且只在
+测试构建上下文合法。`#if test` 内的测试 helper 也可以使用它。
+
+`Test` 提供 `name`、`log`、用于命名子测试的 `run`、`cleanup` 和 `temp_dir`。
+`pass()`、`fail(message)`、`skip(reason)` 返回类型化结果。manifest 项目使用
+`koral test`，裸文件使用 `koralc test file.koral`。完整契约见
+[`testing-design.md`](../design/testing-design.md)。
+
 ### 编译期字面量（`#let`）
 
 Koral 允许开发者在模块声明域显式发布闭合字面量。`#let` 必须写类型，右侧

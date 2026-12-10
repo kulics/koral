@@ -228,6 +228,16 @@ public indirect enum GlobalNode {
   // Using declaration (must appear at the beginning of a file)
   case usingDeclaration(UsingDeclaration)
 
+  /// A `#test`-marked top-level declaration. The wrapper is intentional:
+  /// ordinary builds discard it during `#if` selection, while test builds
+  /// retain the complete declaration long enough for signature validation.
+  case testDeclaration(
+    declaration: GlobalNode,
+    explicitAccess: AccessModifier?,
+    forbiddenModifiers: [String],
+    span: SourceSpan
+  )
+
   case compileTimeLetDeclaration(
     name: String, type: TypeNode, value: ExpressionNode, access: AccessModifier,
     span: SourceSpan, nameSpan: SourceSpan)
@@ -353,6 +363,8 @@ extension GlobalNode {
     switch self {
     case .usingDeclaration(let decl):
       return decl.span
+    case .testDeclaration(_, _, _, let span):
+      return span
     case .compileTimeLetDeclaration(_, _, _, _, let span, _):
       return span
     case .globalVariableDeclaration(_, _, _, _, _, let span, _):
@@ -393,6 +405,8 @@ extension GlobalNode {
     switch self {
     case .usingDeclaration(let decl):
       return decl.span
+    case .testDeclaration(let declaration, _, _, _):
+      return declaration.nameSpan
     case .compileTimeLetDeclaration(_, _, _, _, _, let nameSpan):
       return nameSpan
     case .globalVariableDeclaration(_, _, _, _, _, _, let nameSpan):
@@ -669,6 +683,16 @@ public indirect enum ExpressionNode {
   case runeLiteral(String, span: SourceSpan)     // Rune/byte literal, e.g.: 'A', '\n'
   case interpolatedString(parts: [InterpolatedPart], span: SourceSpan)
   case booleanLiteral(Bool, span: SourceSpan)
+  /// Compiler assertion used by the testing language surface. The source
+  /// location is materialized in the parser so monomorphization cannot lose it.
+  case expectExpression(
+    condition: ExpressionNode,
+    message: ExpressionNode?,
+    file: String,
+    line: Int,
+    column: Int,
+    span: SourceSpan
+  )
   /// Null pointer literal `null`. A pointer literal: it JOINS the expected
   /// pointer type (`*T` / `*mutable T`, any pointee) and has no type of its
   /// own -- an unconstrained `null` is an inference error.
@@ -1039,6 +1063,8 @@ extension ExpressionNode {
     case .runeLiteral(_, let span):
       return span
     case .booleanLiteral(_, let span):
+      return span
+    case .expectExpression(_, _, _, _, _, let span):
       return span
     case .nullLiteral(let span):
       return span

@@ -29,28 +29,42 @@ type mutable GlobalInitEntry(
 
 /// unsafe 操作诊断文案（`docs/design/unsafe-design.md` §F 逐字正本；跨文件共享，
 /// 故不作 `private`）。名字插值的两条在调用点合成。
-let unsafe_deref_message: String = "Cannot dereference a raw pointer outside an 'unsafe' block: raw pointer reads and writes are unchecked memory access.";
-let unsafe_subscript_message: String = "Cannot use unchecked subscript on a raw pointer outside an 'unsafe' block: pointer indexing does not check bounds.";
-let unsafe_member_message: String = "Cannot access a member through a raw pointer outside an 'unsafe' block: the access dereferences the pointer without checks.";
-let unsafe_arith_message: String = "Cannot perform pointer arithmetic outside an 'unsafe' block: an out-of-range pointer is invalid even before it is dereferenced.";
-let unsafe_fnptr_message: String = "Cannot call a C function pointer outside an 'unsafe' block: the pointer's target contract is unknown.";
+let unsafe_deref_message: String =
+    "Cannot dereference a raw pointer outside an 'unsafe' block: raw pointer reads and writes are unchecked memory access.";
+let unsafe_subscript_message: String =
+    "Cannot use unchecked subscript on a raw pointer outside an 'unsafe' block: pointer indexing does not check bounds.";
+let unsafe_member_message: String =
+    "Cannot access a member through a raw pointer outside an 'unsafe' block: the access dereferences the pointer without checks.";
+let unsafe_arith_message: String =
+    "Cannot perform pointer arithmetic outside an 'unsafe' block: an out-of-range pointer is invalid even before it is dereferenced.";
+let unsafe_fnptr_message: String =
+    "Cannot call a C function pointer outside an 'unsafe' block: the pointer's target contract is unknown.";
 
 /// 名字插值的 §F 文案（跨文件共享，trait_checker 的 R3 两条同此）。
-let unsafe_fn_as_value_message(name: String): String = "Unsafe function '\(name)' cannot be used as a value: call it directly or wrap it in a safe function.";
-let unsafe_requirement_safe_impl_message(name: String): String = "Cannot implement unsafe requirement '\(name)' with a safe method: the implementation must also be marked 'unsafe'.";
-let safe_requirement_unsafe_impl_message(name: String): String = "Cannot implement safe requirement '\(name)' with an unsafe method: the requirement is not marked 'unsafe'.";
+let unsafe_fn_as_value_message(name: String): String =
+    "Unsafe function '\(name)' cannot be used as a value: call it directly or wrap it in a safe function.";
+let unsafe_requirement_safe_impl_message(name: String): String =
+    "Cannot implement unsafe requirement '\(name)' with a safe method: the implementation must also be marked 'unsafe'.";
+let safe_requirement_unsafe_impl_message(name: String): String =
+    "Cannot implement safe requirement '\(name)' with an unsafe method: the requirement is not marked 'unsafe'.";
 
 /// conformance 成员可见性错配文案（traits-and-givens.md 正本，双编译器逐字）。
 /// 需求没有自己的可见性槽（接口件随容器）：实现的档次就是声明该需求的 trait 的
 /// 档次。写了修饰符就必须相等，偏窄偏宽都是声明处错误。
-let requirement_access_mismatch_message(name: String, actual: String, expected: String): String = "Cannot implement requirement '\(name)' with a '\(actual)' method: the requirement's access level is '\(expected)'.";
+let requirement_access_mismatch_message(
+    name: String,
+    actual: String,
+    expected: String,
+): String =
+    "Cannot implement requirement '\(name)' with a '\(actual)' method: the requirement's access level is '\(expected)'.";
 
 /// 调用点文案用的被调名：`f` / `f[T]` 取基名，`o.m` 取末段。
 let call_callee_display_name(callee: Expr): String = {
     return when callee in {
         .Identifier(name, _) then name,
         .GenericInstantiation(base, _, _) then base,
-        .MemberPath(_, path, _) then if path.is_empty() then "value" else path[path.count() - 1],
+        .MemberPath(_, path, _) then if path.is_empty() then "value"
+        else path[path.count() - 1],
         _ then "value",
     };
 };
@@ -69,6 +83,8 @@ type mutable TypeCheckerStorage(
     mutable file_path: String,
     mutable module_path: List[String],
     mutable package_id: String,
+    mutable test_context: Bool,
+    mutable current_node_is_test: Bool,
     mutable function_return_context: FunctionReturnContext,
     mutable in_loop: Bool,
     mutable in_defer: Bool,
@@ -387,6 +403,8 @@ given TypeChecker {
             file_path,
             List[String].new(),
             "",
+            false,
+            false,
             FunctionReturnContext(Option[Type].None(), Option[Type].None(), false),
             false,
             false,
@@ -549,10 +567,20 @@ given TypeChecker {
     /// with nothing: that side's own complaint is already on the record.
     /// Weak references render as `?Name`, so only a bare `?` counts.
     message_is_poisoned_mismatch(self, message: String): Bool = {
-        if not message.starts_with("Type mismatch: ") and not message.contains(" does not explicitly implement trait ") and not message.contains("Type ? does not") and not message.contains("Type Unknown does not") then {
+        if not message.starts_with("Type mismatch: ") and not message.contains(
+            " does not explicitly implement trait ",
+        ) and not message.contains("Type ? does not") and not message.contains(
+            "Type Unknown does not",
+        ) then {
             return false;
         };
-        return message.contains("expected ?,") or message.contains("expected Unknown,") or message.ends_with("got ?") or message.contains("got ?,") or message.contains("got ? ") or message.ends_with("got Unknown") or message.contains("got Unknown,") or message.contains("trait [?]") or message.contains("trait [Unknown]") or message.ends_with("trait ?") or message.ends_with("trait Unknown");
+        return message.contains("expected ?,") or message.contains("expected Unknown,") or message.ends_with(
+            "got ?",
+        ) or message.contains("got ?,") or message.contains("got ? ") or message.ends_with(
+            "got Unknown",
+        ) or message.contains("got Unknown,") or message.contains("trait [?]") or message.contains(
+            "trait [Unknown]",
+        ) or message.ends_with("trait ?") or message.ends_with("trait Unknown");
     };
 
     push_diagnostic(self, message: String, span: SourceSpan): Void = {
@@ -1062,8 +1090,7 @@ given TypeChecker {
     trait_extension_self_type(self, resolved_target: Type): Type = {
         return when resolved_target in {
             .TraitObject(...) then Type.GenericParameter("Self"),
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then when inner in {
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then when inner in {
                 .TraitObject(...) then Type.GenericParameter("Self"),
                 _ then resolved_target,
             },
@@ -1083,15 +1110,10 @@ given TypeChecker {
             trait_ref.trait_def_id,
         ) in {
             .Some(trait_info) then {
-                for pair in trait_info.type_params.lazy().zip[
-                    Type,
-                    ListIterator[Type],
-                    List[Type],
-                ](trait_ref.trait_type_args) then {
-                    substitution.insert(
-                        pair.first.name,
-                        (pair.second),
-                    );
+                for pair in trait_info.type_params.lazy().zip[Type, ListIterator[Type], List[Type]](
+                    trait_ref.trait_type_args,
+                ) then {
+                    substitution.insert(pair.first.name, (pair.second));
                 };
             },
             .None() then {},
@@ -1348,7 +1370,12 @@ given TypeChecker {
     };
 
     /// 外部全局量访问准入（unsafe-design.md §B4）。
-    require_unsafe_for_global_at(self, def_id: DefId, name: String, span: SourceSpan): Void = {
+    require_unsafe_for_global_at(
+        self,
+        def_id: DefId,
+        name: String,
+        span: SourceSpan,
+    ): Void = {
         if not self.context().def_is_unsafe(def_id) then {
             return;
         };
@@ -1613,9 +1640,7 @@ given TypeChecker {
 
     statement_span(self, stmt: Statement): SourceSpan = {
         return when stmt in {
-            .LetStmt(_, _, _, _, span) or .TupleLetStmt(_, _, span) or .AssignmentStmt(_, _, _, span)
-            or .ExprStmt(_, span) or .ReturnStmt(_, span) or .BreakStmt(span) or .ContinueStmt(span)
-            or .DeferStmt(_, span) then span,
+            .LetStmt(_, _, _, _, span) or .TupleLetStmt(_, _, span) or .AssignmentStmt(_, _, _, span) or .ExprStmt(_, span) or .ReturnStmt(_, span) or .BreakStmt(span) or .ContinueStmt(span) or .DeferStmt(_, span) then span,
         };
     };
 
@@ -1625,14 +1650,7 @@ given TypeChecker {
     /// is, so `check_decl` can record it as the place a diagnostic belongs to.
     decl_span(self, decl: Decl): SourceSpan = {
         return when decl in {
-            .CompileTimeLetDecl(_, _, _, _, span, _) or .LetDecl(_, _, _, _, _, span, _)
-            or .FunctionDecl(_, _, _, _, _, _, _, span, _)
-            or .IntrinsicFunctionDecl(_, _, _, _, _, _, span, _) or .ForeignFunctionDecl(_, _, _, _, _, _, _, span, _)
-            or .ForeignLetDecl(_, _, _, _, _, _, _, span, _) or .TypeStructDecl(_, _, _, _, _, _, span, _)
-            or .TypeEnumDecl(_, _, _, _, _, span, _) or .TypeAliasDecl(_, _, _, _, span, _)
-            or .IntrinsicTypeDecl(_, _, _, span, _) or .ForeignTypeDecl(_, _, _, _, _, span, _)
-            or .UsingDecl(_, _, _, span) or .TraitDecl(_, _, _, _, _, _, span, _) or .GivenDecl(_, _, _, span)
-            or .GivenTraitDecl(_, _, _, _, span) or .IntrinsicGivenDecl(_, _, _, span) then span,
+            .CompileTimeLetDecl(_, _, _, _, span, _) or .LetDecl(_, _, _, _, _, span, _) or .FunctionDecl(_, _, _, _, _, _, _, span, _) or .IntrinsicFunctionDecl(_, _, _, _, _, _, span, _) or .ForeignFunctionDecl(_, _, _, _, _, _, _, span, _) or .ForeignLetDecl(_, _, _, _, _, _, _, span, _) or .TypeStructDecl(_, _, _, _, _, _, span, _) or .TypeEnumDecl(_, _, _, _, _, span, _) or .TypeAliasDecl(_, _, _, _, span, _) or .IntrinsicTypeDecl(_, _, _, span, _) or .ForeignTypeDecl(_, _, _, _, _, span, _) or .UsingDecl(_, _, _, span) or .TraitDecl(_, _, _, _, _, _, span, _) or .GivenDecl(_, _, _, span) or .GivenTraitDecl(_, _, _, _, span) or .IntrinsicGivenDecl(_, _, _, span) then span,
         };
     };
 
@@ -1766,7 +1784,11 @@ given TypeChecker {
                                 trait_def_id,
                                 existing_args,
                                 self.context().is_sendable_type(resolved_type),
-                            ) else self.make_trait_object_type(trait_name, List[Type].new())
+                            )
+                            else self.make_trait_object_type(
+                                trait_name,
+                                List[Type].new(),
+                            )
                         },
                         _ then self.make_trait_object_type(trait_name, List[Type].new()),
                     }
@@ -1789,12 +1811,7 @@ given TypeChecker {
 
     is_ffi_compatible_type(self, t: Type): Bool = {
         return when t in {
-            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType()
-            or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .WrappingIntType()
-            or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type()
-            or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type()
-            or .WrappingUInt64Type() or .Float32Type() or .Float64Type() or .BoolType() or .VoidType()
-            or .NeverType() or .OpaqueType(_) then true,
+            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type() or .WrappingUInt64Type() or .Float32Type() or .Float64Type() or .BoolType() or .VoidType() or .NeverType() or .OpaqueType(_) then true,
             // std's `Rune` is a nominal like `String` and never crosses:
             // its representation is the compiler's business (guide §6).
             .StructureType(_) then false,
@@ -1821,12 +1838,12 @@ given TypeChecker {
             // A generic argument is a by-value slot in the instantiated
             // layout (`List[FILE]`'s element has no more layout than `FILE`
             // itself). An argument behind `*` is a pointer and falls through.
-            .GenericStruct(_, args) or .GenericEnum(_, args) then self
-                .opaque_in_type_arguments(args),
-            .StructureType(def_id) or .EnumType(def_id) then self
-                .opaque_in_type_arguments(
-                    self.context().get_type_arguments(def_id) or else List[Type].new(),
-                ),
+            .GenericStruct(_, args) or .GenericEnum(_, args) then self.opaque_in_type_arguments(
+                args,
+            ),
+            .StructureType(def_id) or .EnumType(def_id) then self.opaque_in_type_arguments(
+                self.context().get_type_arguments(def_id) or else List[Type].new(),
+            ),
             _ then Option[Type].None(),
         };
     };
@@ -1854,7 +1871,9 @@ given TypeChecker {
             .MutableReferenceType(inner) then self.contains_borrowed_reference_type(
                 inner,
             ),
-            .PointerType(inner) or .MutablePointerType(inner) or .WeakReferenceType(inner) then self.contains_borrowed_reference_type(inner),
+            .PointerType(inner) or .MutablePointerType(inner) or .WeakReferenceType(inner) then self.contains_borrowed_reference_type(
+                inner,
+            ),
             .MutableWeakReferenceType(inner) then self.contains_borrowed_reference_type(
                 inner,
             ),
@@ -1889,8 +1908,9 @@ given TypeChecker {
     contains_never_type(self, t: Type): Bool = {
         return when t in {
             .NeverType() then true,
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .PointerType(inner)
-            or .MutablePointerType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then self.contains_never_type(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then self.contains_never_type(
+                inner,
+            ),
             .FunctionType(params, return_type, _) then {
                 for param in params then {
                     if self.contains_never_type(param.param_type) then {
@@ -2043,11 +2063,9 @@ given TypeChecker {
                         if actual_params.count() != expected_params.count() then {
                             return false;
                         };
-                        for pair in actual_params.lazy().zip[
-                            FunctionParamEntry,
-                            ListIterator[FunctionParamEntry],
-                            List[FunctionParamEntry],
-                        ](expected_params) then {
+                        for pair in actual_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                            expected_params,
+                        ) then {
                             if not self.sendable_slots_compatible(
                                 (pair.first).param_type,
                                 (pair.second).param_type,
@@ -2072,12 +2090,13 @@ given TypeChecker {
                         if actual_args.count() != expected_args.count() then {
                             return false;
                         };
-                        for pair in actual_args.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](expected_args) then {
-                            if not self.sendable_slots_compatible(pair.first, pair.second) then {
+                        for pair in actual_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                            expected_args,
+                        ) then {
+                            if not self.sendable_slots_compatible(
+                                pair.first,
+                                pair.second,
+                            ) then {
                                 return false;
                             };
                         };
@@ -2135,12 +2154,13 @@ given TypeChecker {
                         if actual_args.count() != expected_args.count() then {
                             return false;
                         };
-                        for pair in actual_args.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](expected_args) then {
-                            if not self.sendable_slots_compatible(pair.first, pair.second) then {
+                        for pair in actual_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                            expected_args,
+                        ) then {
+                            if not self.sendable_slots_compatible(
+                                pair.first,
+                                pair.second,
+                            ) then {
                                 return false;
                             };
                         };
@@ -2162,11 +2182,9 @@ given TypeChecker {
                         if actual_params.count() != expected_params.count() then {
                             return false;
                         };
-                        for pair in actual_params.lazy().zip[
-                            FunctionParamEntry,
-                            ListIterator[FunctionParamEntry],
-                            List[FunctionParamEntry],
-                        ](expected_params) then {
+                        for pair in actual_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                            expected_params,
+                        ) then {
                             if not self.sendable_slots_compatible(
                                 (pair.first).param_type,
                                 (pair.second).param_type,
@@ -2189,14 +2207,12 @@ given TypeChecker {
         return when a in {
             .FunctionType(a_params, a_ret, _) then when b in {
                 .FunctionType(b_params, b_ret, _) then {
-                    let mutable merged_params = List[FunctionParamEntry].new(capacity = 
-                        a_params.count(),
+                    let mutable merged_params = List[FunctionParamEntry].new(
+                        capacity = a_params.count(),
                     );
-                    for pair in a_params.lazy().zip[
-                        FunctionParamEntry,
-                        ListIterator[FunctionParamEntry],
-                        List[FunctionParamEntry],
-                    ](b_params) then {
+                    for pair in a_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                        b_params,
+                    ) then {
                         merged_params.push(
                             FunctionParamEntry(
                                 self.type_with_and_sendable_slots(
@@ -2210,7 +2226,9 @@ given TypeChecker {
                     Type.FunctionType(
                         merged_params,
                         self.type_with_and_sendable_slots(a_ret, b_ret),
-                        self.context().is_sendable_type(a) and self.context().is_sendable_type(b),
+                        self.context().is_sendable_type(a) and self.context().is_sendable_type(
+                            b,
+                        ),
                     )
                 },
                 _ then a,
@@ -2218,17 +2236,19 @@ given TypeChecker {
             .TraitObject(a_trait_def_id, a_args, _) then when b in {
                 .TraitObject(_, b_args, _) then {
                     let mutable merged_args = List[Type].new(capacity = a_args.count());
-                    for pair in a_args.lazy().zip[
-                        Type,
-                        ListIterator[Type],
-                        List[Type],
-                    ](b_args) then {
-                        merged_args.push(self.type_with_and_sendable_slots(pair.first, pair.second));
+                    for pair in a_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                        b_args,
+                    ) then {
+                        merged_args.push(
+                            self.type_with_and_sendable_slots(pair.first, pair.second),
+                        );
                     };
                     Type.TraitObject(
                         a_trait_def_id,
                         merged_args,
-                        self.context().is_sendable_type(a) and self.context().is_sendable_type(b),
+                        self.context().is_sendable_type(a) and self.context().is_sendable_type(
+                            b,
+                        ),
                     )
                 },
                 _ then a,
@@ -2272,12 +2292,12 @@ given TypeChecker {
             .GenericStruct(a_def_id, a_args) then when b in {
                 .GenericStruct(_, b_args) then {
                     let mutable merged_args = List[Type].new(capacity = a_args.count());
-                    for pair in a_args.lazy().zip[
-                        Type,
-                        ListIterator[Type],
-                        List[Type],
-                    ](b_args) then {
-                        merged_args.push(self.type_with_and_sendable_slots(pair.first, pair.second));
+                    for pair in a_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                        b_args,
+                    ) then {
+                        merged_args.push(
+                            self.type_with_and_sendable_slots(pair.first, pair.second),
+                        );
                     };
                     Type.GenericStruct(a_def_id, merged_args)
                 },
@@ -2286,12 +2306,12 @@ given TypeChecker {
             .GenericEnum(a_def_id, a_args) then when b in {
                 .GenericEnum(_, b_args) then {
                     let mutable merged_args = List[Type].new(capacity = a_args.count());
-                    for pair in a_args.lazy().zip[
-                        Type,
-                        ListIterator[Type],
-                        List[Type],
-                    ](b_args) then {
-                        merged_args.push(self.type_with_and_sendable_slots(pair.first, pair.second));
+                    for pair in a_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                        b_args,
+                    ) then {
+                        merged_args.push(
+                            self.type_with_and_sendable_slots(pair.first, pair.second),
+                        );
                     };
                     Type.GenericEnum(a_def_id, merged_args)
                 },
@@ -2306,14 +2326,12 @@ given TypeChecker {
             },
             .ForeignFunctionType(a_params, a_ret) then when b in {
                 .ForeignFunctionType(b_params, b_ret) then {
-                    let mutable merged_params = List[FunctionParamEntry].new(capacity = 
-                        a_params.count(),
+                    let mutable merged_params = List[FunctionParamEntry].new(
+                        capacity = a_params.count(),
                     );
-                    for pair in a_params.lazy().zip[
-                        FunctionParamEntry,
-                        ListIterator[FunctionParamEntry],
-                        List[FunctionParamEntry],
-                    ](b_params) then {
+                    for pair in a_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                        b_params,
+                    ) then {
                         merged_params.push(
                             FunctionParamEntry(
                                 self.type_with_and_sendable_slots(
@@ -2354,15 +2372,10 @@ given TypeChecker {
                     if actual_args.count() != expected_args.count() then {
                         return false;
                     };
-                    for pair in actual_args.lazy().zip[
-                        Type,
-                        ListIterator[Type],
-                        List[Type],
-                    ](expected_args) then {
-                        if not self.same_expr_type(
-                            (pair.first),
-                            (pair.second),
-                        ) then {
+                    for pair in actual_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                        expected_args,
+                    ) then {
+                        if not self.same_expr_type((pair.first), (pair.second)) then {
                             return false;
                         };
                     };
@@ -2382,15 +2395,10 @@ given TypeChecker {
                     if actual_args.count() != expected_args.count() then {
                         return false;
                     };
-                    for pair in actual_args.lazy().zip[
-                        Type,
-                        ListIterator[Type],
-                        List[Type],
-                    ](expected_args) then {
-                        if not self.same_expr_type(
-                            (pair.first),
-                            (pair.second),
-                        ) then {
+                    for pair in actual_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                        expected_args,
+                    ) then {
+                        if not self.same_expr_type((pair.first), (pair.second)) then {
                             return false;
                         };
                     };
@@ -2404,7 +2412,8 @@ given TypeChecker {
 
     canonicalize_alias_type(self, t: Type): Type = {
         return when t in {
-            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then when self.context().lookup_type(def_id) in {
+            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then when self.context(
+            ).lookup_type(def_id) in {
                 .Some(mapped) then {
                     if mapped == t then {
                         return t;
@@ -2451,7 +2460,10 @@ given TypeChecker {
                     resolved_params.push(intern_type(self.canonicalize_alias_type(pt)));
                 };
                 let resolved_ret = self.canonicalize_alias_type(return_type);
-                Type.ForeignFunctionType(types_to_param_entries(resolved_params), resolved_ret)
+                Type.ForeignFunctionType(
+                    types_to_param_entries(resolved_params),
+                    resolved_ret,
+                )
             },
             _ then t,
         };
@@ -2527,7 +2539,11 @@ given TypeChecker {
                 for arg in args then {
                     resolved_args.push(self.concretize_default_literal_type(arg));
                 };
-                Type.TraitObject(trait_def_id, resolved_args, self.context().is_sendable_type(resolved))
+                Type.TraitObject(
+                    trait_def_id,
+                    resolved_args,
+                    self.context().is_sendable_type(resolved),
+                )
             },
             _ then resolved,
         };
@@ -2552,7 +2568,9 @@ given TypeChecker {
     /// already happened in `display_type_name`; this names what is left.
     display_type_base_name(self, resolved: Type): String = {
         return when resolved in {
-            .StructureType(def_id) or .EnumType(def_id) then when self.context().get_name(def_id) in {
+            .StructureType(def_id) or .EnumType(def_id) then when self.context().get_name(
+                def_id,
+            ) in {
                 .Some(name) then name,
                 .None() then when self.context().get_original_def_id(def_id) in {
                     .Some(original_def_id) then when self.context().get_name(
@@ -2664,7 +2682,10 @@ given TypeChecker {
 
         // 分支合流：两向都试（槽位方向只允许放宽），合流结果按位取弱者，
         // 不放大 sendability。
-        if self.same_expr_type(then_type, else_t) or self.same_expr_type(else_t, then_type) then {
+        if self.same_expr_type(then_type, else_t) or self.same_expr_type(
+            else_t,
+            then_type,
+        ) then {
             return self.type_with_and_sendable_slots(then_type, else_t);
         };
 
@@ -2891,9 +2912,9 @@ given TypeChecker {
         let _ = self;
         return when decl in {
             .CompileTimeLetDecl(_, _, _, _, _, _) or .LetDecl(_, _, _, _, _, _, _) then true,
-            .FunctionDecl(_, _, _, type_params, _, _, _, _, _) then type_params.is_empty(),
-            .GivenDecl(_, type_params, members, _) or .GivenTraitDecl(_, type_params, _, members, _)
-            or .IntrinsicGivenDecl(_, type_params, members, _) then {
+            .FunctionDecl(_, _, _, type_params, _, _, _, _, _) then type_params.is_empty(
+            ),
+            .GivenDecl(_, type_params, members, _) or .GivenTraitDecl(_, type_params, _, members, _) or .IntrinsicGivenDecl(_, type_params, members, _) then {
                 if not type_params.is_empty() then {
                     return false;
                 };
@@ -2982,6 +3003,7 @@ given TypeChecker {
                 .TraitDecl(_, _, _, _, _, _, _, _) then {
                     self.storage.file_path = pair.first.source_file;
                     self.storage.module_path = pair.second;
+                    self.storage.test_context = pair.first.test_context;
                     self.install_name_resolution_context();
                     self.storage.package_id = pair.first.package_id;
                     if debug_progress then {
@@ -3007,6 +3029,7 @@ given TypeChecker {
                 .TraitDecl(_, trait_name, trait_is_sendable, _, parents, _, span, name_span) then {
                     self.storage.file_path = pair.first.source_file;
                     self.storage.module_path = pair.second;
+                    self.storage.test_context = pair.first.test_context;
                     self.install_name_resolution_context();
                     self.storage.package_id = pair.first.package_id;
                     self.validate_trait_parent_existence(parents, span);
@@ -3026,6 +3049,7 @@ given TypeChecker {
                 _ then {
                     self.storage.file_path = pair.first.source_file;
                     self.storage.module_path = pair.second;
+                    self.storage.test_context = pair.first.test_context;
                     self.install_name_resolution_context();
                     self.storage.package_id = pair.first.package_id;
                     if debug_progress then {
@@ -3048,11 +3072,16 @@ given TypeChecker {
         for pair in nodes then {
             self.storage.file_path = pair.first.source_file;
             self.storage.module_path = pair.second;
+            self.storage.test_context = pair.first.test_context;
             self.install_name_resolution_context();
             self.storage.package_id = pair.first.package_id;
-            self.register_pending_global_init(pair.first.decl, retain_checked_template_bodies);
+            self.register_pending_global_init(
+                pair.first.decl,
+                retain_checked_template_bodies,
+            );
         };
         for pair in nodes then {
+            self.storage.test_context = pair.first.test_context;
             if pair.first.decl is .CompileTimeLetDecl(...) then {
                 self.storage.file_path = pair.first.source_file;
                 self.storage.module_path = pair.second;
@@ -3078,6 +3107,8 @@ given TypeChecker {
         let skip_call_family = self.skip_call_family_debug_enabled();
         let skip_member_path = self.skip_member_path_debug_enabled();
         for pair in nodes then {
+            self.storage.current_node_is_test = pair.first.is_test;
+            self.storage.test_context = pair.first.test_context;
             if pair.first.decl is .CompileTimeLetDecl(...) then {
                 checked_decl_count += 1;
                 continue;
@@ -3102,8 +3133,7 @@ given TypeChecker {
                     else when pair.first.decl in {
                         .FunctionDecl(_, _, _, _, _, _, _, _, _) then skip_function_decl_check,
                         .LetDecl(_, _, _, _, _, _, _) then skip_let_decl_check,
-                        .GivenDecl(_, _, _, _) or .GivenTraitDecl(_, _, _, _, _)
-                        or .IntrinsicGivenDecl(_, _, _, _) then skip_given_decl_check,
+                        .GivenDecl(_, _, _, _) or .GivenTraitDecl(_, _, _, _, _) or .IntrinsicGivenDecl(_, _, _, _) then skip_given_decl_check,
                         _ then false,
                     };
                     if not skip_this_decl then {
@@ -3243,8 +3273,7 @@ given TypeChecker {
                     .None() then {},
                 };
             },
-            .GivenDecl(_, members, _) or .GivenTraitDecl(_, _, _, members, _, _)
-            or .IntrinsicGivenDecl(_, members, _) then {
+            .GivenDecl(_, members, _) or .GivenTraitDecl(_, _, _, members, _, _) or .IntrinsicGivenDecl(_, members, _) then {
                 self.refresh_concrete_given_member_body_list(subst, members);
             },
             _ then {},
@@ -3306,11 +3335,9 @@ given TypeChecker {
                 if args.count() != type_params.count() then {
                     return Option[String].None();
                 };
-                for pair in type_params.lazy().zip[
-                    TypeNode,
-                    ListIterator[TypeNode],
-                    List[TypeNode],
-                ](args) then {
+                for pair in type_params.lazy().zip[TypeNode, ListIterator[TypeNode], List[TypeNode]](
+                    args,
+                ) then {
                     let expected_name = pair.first.name;
                     let matches = when pair.second in {
                         .Identifier(actual_name, span) then actual_name == expected_name,
@@ -3422,8 +3449,8 @@ given TypeChecker {
             };
         };
 
-        let mutable updated_blocks = List[TraitToolBlock].new(capacity = 
-            existing_blocks.count() + 1,
+        let mutable updated_blocks = List[TraitToolBlock].new(
+            capacity = existing_blocks.count() + 1,
         );
         for block in existing_blocks then {
             updated_blocks.push(block);
@@ -3453,9 +3480,17 @@ given TypeChecker {
                 tool_bound.insert(tp.name, Type.GenericParameter(tp.name));
             };
             for p in member.params then {
-                self.collect_signature_named_uses(p.type_name, tool_bound, tool_named_uses);
+                self.collect_signature_named_uses(
+                    p.type_name,
+                    tool_bound,
+                    tool_named_uses,
+                );
             };
-            self.collect_signature_named_uses(member.return_type, tool_bound, tool_named_uses);
+            self.collect_signature_named_uses(
+                member.return_type,
+                tool_bound,
+                tool_named_uses,
+            );
             self.storage.trait_signature_named_uses.insert(
                 "tool#\(member_id.id)",
                 tool_named_uses,
@@ -3657,7 +3692,9 @@ given TypeChecker {
     collect_signatures(self, program: Program): Void = {
         for decl in program.declarations then {
             when decl in {
-                .TraitDecl(_, _, _, _, _, _, _, _) then self.collect_decl_signature(decl),
+                .TraitDecl(_, _, _, _, _, _, _, _) then self.collect_decl_signature(
+                    decl,
+                ),
                 _ then {},
             };
         };
@@ -4232,7 +4269,11 @@ given TypeChecker {
                 };
                 // 顶层函数引用无环境可捕获，值类型天然 `sendable`
                 // （concurrency-design.md §派生规则 5）。
-                let mutable fn_type = make_function_type_with_flag(pt_refs, stable_ret, true);
+                let mutable fn_type = make_function_type_with_flag(
+                    pt_refs,
+                    stable_ret,
+                    true,
+                );
                 let sym = self.make_top_level_symbol(
                     name,
                     fn_type,
@@ -4519,16 +4560,24 @@ given TypeChecker {
                         .Generic(base, args, target_span) then when self.resolve_type_name_binding(
                             base,
                         ) in {
-                            .Some(base_type) then if (base == "Weak" or self.is_std_type(base_type, "Weak"))
-                                and args.count() == 1 then {
-                                let inner = self.resolve_type_with_bindings(args[0], bindings);
+                            .Some(base_type) then if (base == "Weak" or self.is_std_type(
+                                base_type,
+                                "Weak",
+                            )) and args.count() == 1 then {
+                                let inner = self.resolve_type_with_bindings(
+                                    args[0],
+                                    bindings,
+                                );
                                 not self.check_weak_reference_referent(
                                     inner,
                                     target_span,
                                 )
                             } else false,
                             .None() then if base == "Weak" and args.count() == 1 then {
-                                let inner = self.resolve_type_with_bindings(args[0], bindings);
+                                let inner = self.resolve_type_with_bindings(
+                                    args[0],
+                                    bindings,
+                                );
                                 not self.check_weak_reference_referent(
                                     inner,
                                     target_span,
@@ -4963,7 +5012,9 @@ given TypeChecker {
                                     when conflict in {
                                         .Duplicate() then {
                                             self.push_diagnostic(
-                                                self.duplicate_definition_message(member.name),
+                                                self.duplicate_definition_message(
+                                                    member.name,
+                                                ),
                                                 unknown_span(),
                                             );
                                             continue;
@@ -5180,7 +5231,9 @@ given TypeChecker {
                     // one instantiation can find that instantiation's own
                     // declaration.
                     let precise_alias_key = "\(owner_display)#\(args_key)#\(member.name)";
-                    if not self.storage.given_member_def_ids.contains_key(precise_alias_key) then {
+                    if not self.storage.given_member_def_ids.contains_key(
+                        precise_alias_key,
+                    ) then {
                         self.storage.given_member_def_ids.insert(
                             precise_alias_key,
                             allocated,
@@ -5188,10 +5241,7 @@ given TypeChecker {
                     };
                     let alias_key = "\(owner_display)#\(member.name)";
                     if not self.storage.given_member_def_ids.contains_key(alias_key) then {
-                        self.storage.given_member_def_ids.insert(
-                            alias_key,
-                            allocated,
-                        );
+                        self.storage.given_member_def_ids.insert(alias_key, allocated);
                     };
                     allocated
                 },
@@ -5268,9 +5318,18 @@ given TypeChecker {
                 pre_stamp_member.name,
                 pre_stamp_member.access,
             );
-            self.context().set_module_path(pre_stamp_member.def_id, self.storage.module_path);
-            self.context().set_source_file(pre_stamp_member.def_id, self.storage.file_path);
-            self.context().set_package_id(pre_stamp_member.def_id, self.storage.package_id);
+            self.context().set_module_path(
+                pre_stamp_member.def_id,
+                self.storage.module_path,
+            );
+            self.context().set_source_file(
+                pre_stamp_member.def_id,
+                self.storage.file_path,
+            );
+            self.context().set_package_id(
+                pre_stamp_member.def_id,
+                self.storage.package_id,
+            );
             self.context().set_access(pre_stamp_member.def_id, pre_stamp_access);
         };
         for m in id_members then {
@@ -5289,11 +5348,16 @@ given TypeChecker {
             // name and defers to one that does.
             let source_def_id = self.context().get_original_def_id(m.def_id) or else m.def_id;
             let decl_is_requirement = when conformance_trait_name in {
-                .Some(trait_name) then self.trait_declares_requirement(trait_name, m.name),
+                .Some(trait_name) then self.trait_declares_requirement(
+                    trait_name,
+                    m.name,
+                ),
                 .None() then false,
             };
             let decl_trait_def = when conformance_trait_name in {
-                .Some(trait_name) then self.trait_def_id_of(trait_name) or else DefId(UInt(0)),
+                .Some(trait_name) then self.trait_def_id_of(trait_name) or else DefId(
+                    UInt(0),
+                ),
                 .None() then DefId(UInt(0)),
             };
             let decl_kind = if conformance_trait_name is .Some(_) then {
@@ -5371,8 +5435,8 @@ given TypeChecker {
                 // elsewhere; non-conformance helpers keep their own annotation
                 // and must NOT be stamped here (stamping a private generic
                 // helper's access without its home made it read as denied).
-                if conformance_trait_name is .Some(_) and owner_type_params.is_empty()
-                    and m.type_params.is_empty() then {
+                if conformance_trait_name is .Some(_) and owner_type_params.is_empty() and m.type_params.is_empty(
+                ) then {
                     // PASS-2 CONFORMANCE REGISTRATION (mirror of
                     // `register_conformance_method_signatures_for_concrete_type`,
                     // which otherwise runs in pass 3). A `given X as T { m }` member
@@ -5397,7 +5461,8 @@ given TypeChecker {
                         type_key,
                         m.name,
                         owner_args,
-                    ) is .None() else self.lookup_method_signature(type_key, m.name) is .None();
+                    ) is .None()
+                    else self.lookup_method_signature(type_key, m.name) is .None();
                     if slot_empty then {
                         let conformance_symbol = Symbol(
                             m.def_id,
@@ -5637,13 +5702,21 @@ given TypeChecker {
                 self.copy_type_node_ref(return_type),
                 span,
             ),
-            .FixedArray(len, element, span) then TypeNode.FixedArray(len, self.copy_type_node_ref(element), span),
+            .FixedArray(len, element, span) then TypeNode.FixedArray(
+                len,
+                self.copy_type_node_ref(element),
+                span,
+            ),
             .ForeignFunction(param_types, return_type, span) then {
                 let mutable copied_params = List[TypeNode].new();
                 for pt in param_types then {
                     copied_params.push(self.copy_type_node_ref(pt));
                 };
-                TypeNode.ForeignFunction(copied_params, self.copy_type_node_ref(return_type), span)
+                TypeNode.ForeignFunction(
+                    copied_params,
+                    self.copy_type_node_ref(return_type),
+                    span,
+                )
             },
             .SendableQualified(inner) then TypeNode.SendableQualified(
                 self.copy_type_node_ref(inner),
@@ -5779,7 +5852,9 @@ given TypeChecker {
                 return Type.GenericParameter(name);
             };
         };
-        return self.storage.global_scope.lookup_type(name) or else Type.GenericParameter(name);
+        return self.storage.global_scope.lookup_type(name) or else Type.GenericParameter(
+            name,
+        );
     };
 
     /// Declaration identity of the generic template named `base`.
@@ -5860,8 +5935,8 @@ given TypeChecker {
         for tp in type_params then {
             let previous = when self.storage.generic_param_constraints.get(tp.name) in {
                 .Some(existing) then {
-                    let mutable copied = List[GenericConstraintBound].new(capacity = 
-                        existing.count(),
+                    let mutable copied = List[GenericConstraintBound].new(
+                        capacity = existing.count(),
                     );
                     for constraint in existing then {
                         copied.push(constraint);
@@ -5908,7 +5983,9 @@ given TypeChecker {
             let mutable shape_bounds = List[Bound].new();
             for constraint in tp.constraints then {
                 when constraint in {
-                    .Mutable() or .Foreign() or .Sendable() then shape_bounds.push(constraint),
+                    .Mutable() or .Foreign() or .Sendable() then shape_bounds.push(
+                        constraint,
+                    ),
                     .Trait(_, _, _) then {},
                 };
             };
@@ -5942,7 +6019,9 @@ given TypeChecker {
 
     nominal_def_id_for_type(self, t: Type): Option[DefId] = {
         return when t in {
-            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then .Some(def_id),
+            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then .Some(
+                def_id,
+            ),
             // Identity: the template's DECLARATION, not its spelling.
             .GenericStruct(template_def_id, _) then Option[DefId].Some(template_def_id),
             .GenericEnum(template_def_id, _) then Option[DefId].Some(template_def_id),

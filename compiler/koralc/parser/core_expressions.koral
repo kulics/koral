@@ -299,6 +299,12 @@ given Parser {
         let t = self.current();
 
         when t.kind in {
+            .Hash() then {
+                if self.peek_kind() is .Some(.Identifier(name)) and name == "expect" then {
+                    return self.parse_test_expect();
+                };
+                return .Error(self.parser_error_at("Unexpected token: #", t));
+            },
             .Identifier(name) then {
                 self.advance();
                 return .Ok(Expr.Identifier(name, self.token_span(t)));
@@ -435,6 +441,74 @@ given Parser {
                 );
             },
         };
+    };
+
+    private parse_test_expect(self): Result[Expr] = {
+        let start = self.current();
+        self.advance();
+        let directive = self.current();
+        let is_expect = when directive.kind in {
+            .Identifier(name) then name == "expect",
+            _ then false,
+        };
+        if not is_expect then {
+            return .Error(
+                self.parser_error_at("expected 'expect' after '#'", directive),
+            );
+        };
+        self.advance();
+        if self.current().kind is not .LParen() then {
+            return .Error(self.parser_error_at_current("expected '(' after '#expect'"));
+        };
+        self.advance();
+        let supplied_args = self.parse_argument_list_until_rparen("#expect") or return;
+        if self.current().kind is not .RParen() then {
+            return .Error(
+                self.parser_error_at_current("expected ')' after #expect arguments"),
+            );
+        };
+        self.advance();
+        if supplied_args.is_empty() or supplied_args.count() > 2 then {
+            return .Error(
+                self.parser_error_at_span(
+                    "#expect expects a Bool expression and optional message argument",
+                    self.span_from_start(start),
+                ),
+            );
+        };
+        let condition = supplied_args[0];
+        let mutable message = Expr.StringLiteral("", self.span_from_start(start));
+        if supplied_args.count() == 2 then {
+            when supplied_args[1] in {
+                .NamedArgument(label, value, _) then {
+                    if label != "message" then {
+                        return .Error(
+                            self.parser_error_at_span(
+                                "#expect second argument must be named 'message'",
+                                expr_span(supplied_args[1]),
+                            ),
+                        );
+                    };
+                    message = value;
+                },
+                _ then {
+                    return .Error(
+                        self.parser_error_at_span(
+                            "#expect second argument must be named 'message'",
+                            expr_span(supplied_args[1]),
+                        ),
+                    );
+                },
+            };
+        };
+        let span = self.span_from_start(start);
+        let mutable helper_args = List[Expr].new();
+        helper_args.push(condition);
+        helper_args.push(message);
+        helper_args.push(Expr.StringLiteral(self.test_source_file, span));
+        helper_args.push(Expr.IntegerLiteral(start.line.to_string(), span));
+        helper_args.push(Expr.IntegerLiteral(start.column.to_string(), span));
+        return .Ok(Expr.Call(Expr.Identifier("__expect", span), helper_args, span));
     };
 
     parse_bracket_leading_expression(self): Result[Expr] = {
@@ -945,9 +1019,7 @@ given Parser {
     /// `return <value>;` statement follows.
     jump_body_value_follows(self): Bool = {
         return when self.current().kind in {
-            .Semicolon() or .KwElse() or .Comma() or .RBrace() or .RParen()
-            or .RBracket() or .Eof() or .KwLet() or .KwReturn() or .KwBreak()
-            or .KwContinue() or .KwDefer() then false,
+            .Semicolon() or .KwElse() or .Comma() or .RBrace() or .RParen() or .RBracket() or .Eof() or .KwLet() or .KwReturn() or .KwBreak() or .KwContinue() or .KwDefer() then false,
             _ then true,
         };
     };
@@ -978,7 +1050,9 @@ given Parser {
                 return .Ok(t);
             },
             _ then {
-                return .Error(self.unexpected_token_error_at(token_kind_description(t), "'then'", t));
+                return .Error(
+                    self.unexpected_token_error_at(token_kind_description(t), "'then'", t),
+                );
             },
         };
     };
@@ -992,7 +1066,9 @@ given Parser {
                 return .Ok(t);
             },
             _ then {
-                return .Error(self.unexpected_token_error_at(token_kind_description(t), "'in'", t));
+                return .Error(
+                    self.unexpected_token_error_at(token_kind_description(t), "'in'", t),
+                );
             },
         };
     };
@@ -1006,7 +1082,9 @@ given Parser {
                 return .Ok(t);
             },
             _ then {
-                return .Error(self.unexpected_token_error_at(token_kind_description(t), "'{'", t));
+                return .Error(
+                    self.unexpected_token_error_at(token_kind_description(t), "'{'", t),
+                );
             },
         };
     };
@@ -1199,7 +1277,9 @@ given Parser {
                 .Identifier(name) then {
                     if is_negative then {
                         return .Error(
-                            self.parser_error("Expected integer or float literal after '-'"),
+                            self.parser_error(
+                                "Expected integer or float literal after '-'",
+                            ),
                         );
                     };
                     if not self.is_valid_value_name(name) then {
@@ -1224,10 +1304,7 @@ given Parser {
                     let literal = if is_negative then PatternNode.NegativeIntegerLiteral(
                         value,
                         self.span_from_start(start),
-                    ) else PatternNode.IntegerLiteral(
-                        value,
-                        self.span_from_start(start),
-                    );
+                    ) else PatternNode.IntegerLiteral(value, self.span_from_start(start));
                     return .Ok(
                         if is_negated then PatternNode.NotPattern(
                             literal,
@@ -1251,7 +1328,9 @@ given Parser {
                 .KwTrue() then {
                     if is_negative then {
                         return .Error(
-                            self.parser_error("Expected integer or float literal after '-'"),
+                            self.parser_error(
+                                "Expected integer or float literal after '-'",
+                            ),
                         );
                     };
                     self.advance();
@@ -1269,7 +1348,9 @@ given Parser {
                 .KwFalse() then {
                     if is_negative then {
                         return .Error(
-                            self.parser_error("Expected integer or float literal after '-'"),
+                            self.parser_error(
+                                "Expected integer or float literal after '-'",
+                            ),
                         );
                     };
                     self.advance();
@@ -1287,7 +1368,9 @@ given Parser {
                 .StringLiteral(value) then {
                     if is_negative then {
                         return .Error(
-                            self.parser_error("Expected integer or float literal after '-'"),
+                            self.parser_error(
+                                "Expected integer or float literal after '-'",
+                            ),
                         );
                     };
                     self.advance();
@@ -1305,7 +1388,9 @@ given Parser {
                 .RuneLiteral(value) then {
                     if is_negative then {
                         return .Error(
-                            self.parser_error("Expected integer or float literal after '-'"),
+                            self.parser_error(
+                                "Expected integer or float literal after '-'",
+                            ),
                         );
                     };
                     self.advance();
@@ -1323,7 +1408,9 @@ given Parser {
                 .KwNull() then {
                     if is_negative then {
                         return .Error(
-                            self.parser_error("Expected integer or float literal after '-'"),
+                            self.parser_error(
+                                "Expected integer or float literal after '-'",
+                            ),
                         );
                     };
                     self.advance();
@@ -1351,12 +1438,20 @@ given Parser {
             },
             .KwThen() then {
                 if not stop_on_in then {
-                    return .Error(self.parser_error("Unexpected token: \(token_kind_description(self.current()))"));
+                    return .Error(
+                        self.parser_error(
+                            "Unexpected token: \(token_kind_description(self.current()))",
+                        ),
+                    );
                 };
             },
             .KwIn() then {
                 if stop_on_in then {
-                    return .Error(self.parser_error("Unexpected token: \(token_kind_description(self.current()))"));
+                    return .Error(
+                        self.parser_error(
+                            "Unexpected token: \(token_kind_description(self.current()))",
+                        ),
+                    );
                 };
             },
             _ then {},
@@ -1699,9 +1794,7 @@ given Parser {
                         self.advance();
                     } else if self.current().kind is not .RBracket() then {
                         return .Error(
-                            self.parser_error(
-                                "Expected ',' or ']' in list pattern",
-                            ),
+                            self.parser_error("Expected ',' or ']' in list pattern"),
                         );
                     };
                 };
@@ -1770,7 +1863,9 @@ given Parser {
                 // and the same one the frozen reference produces here. The span
                 // already says the token is inside a pattern.
                 return .Error(
-                    self.parser_error("Unexpected token: \(token_kind_description(self.current()))"),
+                    self.parser_error(
+                        "Unexpected token: \(token_kind_description(self.current()))",
+                    ),
                 );
             },
         };
@@ -1834,7 +1929,13 @@ given Parser {
                 return .Ok(pattern);
             },
             _ then {
-                return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "'then'", self.current()));
+                return .Error(
+                    self.unexpected_token_error_at(
+                        token_kind_description(self.current()),
+                        "'then'",
+                        self.current(),
+                    ),
+                );
             },
         };
     };
@@ -1850,7 +1951,13 @@ given Parser {
                 return .Ok(pattern);
             },
             _ then {
-                return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "'then'", self.current()));
+                return .Error(
+                    self.unexpected_token_error_at(
+                        token_kind_description(self.current()),
+                        "'then'",
+                        self.current(),
+                    ),
+                );
             },
         };
     };
@@ -1862,7 +1969,13 @@ given Parser {
                 return .Ok(pattern);
             },
             _ then {
-                return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "'in'", self.current()));
+                return .Error(
+                    self.unexpected_token_error_at(
+                        token_kind_description(self.current()),
+                        "'in'",
+                        self.current(),
+                    ),
+                );
             },
         };
     };
@@ -1913,7 +2026,13 @@ given Parser {
                     self.advance();
                 },
                 _ then {
-                    return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "']'", self.current()));
+                    return .Error(
+                        self.unexpected_token_error_at(
+                            token_kind_description(self.current()),
+                            "']'",
+                            self.current(),
+                        ),
+                    );
                 },
             };
             return .Ok(Expr.DictLiteral(entries, self.span_from_start(start)));
@@ -1949,7 +2068,11 @@ given Parser {
             },
             _ then {
                 return .Error(
-                    self.unexpected_token_error_at(token_kind_description(self.current()), "']'", self.current()),
+                    self.unexpected_token_error_at(
+                        token_kind_description(self.current()),
+                        "']'",
+                        self.current(),
+                    ),
                 );
             },
         };
@@ -2229,7 +2352,13 @@ given Parser {
                 self.advance();
             },
             _ then {
-                return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "')'", self.current()));
+                return .Error(
+                    self.unexpected_token_error_at(
+                        token_kind_description(self.current()),
+                        "')'",
+                        self.current(),
+                    ),
+                );
             },
         };
         when base in {
@@ -2335,7 +2464,11 @@ given Parser {
             },
             _ then {
                 return .Error(
-                    self.unexpected_token_error_at(token_kind_description(self.current()), "']'", self.current()),
+                    self.unexpected_token_error_at(
+                        token_kind_description(self.current()),
+                        "']'",
+                        self.current(),
+                    ),
                 );
             },
         };

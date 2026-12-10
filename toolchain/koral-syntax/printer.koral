@@ -541,14 +541,22 @@ given Printer {
     // ========================================================================
 
     public print_expr(self, e: CstExpr): Void = when e in {
-        .IntLit(t) or .FloatLit(t) or .StrLit(t) or .InterpStr(t) or .BoolLit(t) or .NullLit(t) or .Ident(t)
-        or .SelfExpr(t) or .UnderscoreExpr(t) then self.write_token(t),
+        .IntLit(t) or .FloatLit(t) or .StrLit(t) or .InterpStr(t) or .BoolLit(t) or .NullLit(t) or .Ident(t) or .SelfExpr(t) or .UnderscoreExpr(t) then self.write_token(
+            t,
+        ),
         .Commented(comments, inner) then {
             for comment in comments then {
                 self.write_token(comment);
                 self.write_newline();
             };
             self.print_expr(inner);
+        },
+        .TestExpect(hash, expect_kw, lparen, args, rparen) then {
+            self.write_token(hash);
+            self.write_token(expect_kw);
+            self.write_token(lparen);
+            self.print_call_args(args, true);
+            self.write_token(rparen);
         },
         .BinaryOp(left, op, right) then {
             self.print_expr(left);
@@ -1095,6 +1103,7 @@ given Printer {
     /// The condition mini-grammar: `os("windows")`, `a and not b`, parens —
     /// no spaces inside atoms or parens, spaces around the operators.
     private print_build_cond(self, cond: CstBuildCond): Void = when cond in {
+        .Test(token) then self.write_token(token),
         .Pred(head, lparen, value, rparen) then {
             self.write_token(head);
             self.write_token(lparen);
@@ -1398,6 +1407,12 @@ given Printer {
     // ========================================================================
 
     public print_item(self, item: CstItem): Void = when item in {
+        .TestDecl(hash, test_kw, declaration) then {
+            self.write_token(hash);
+            self.write_token(test_kw);
+            self.write_space();
+            self.print_item(declaration);
+        },
         .Decl(d) then {
             // A `using` declaration is a flat token list that already carries
             // its own `;`, and may carry trailing comments after it -- an
@@ -1447,20 +1462,7 @@ given Printer {
             self.print_pre_semi_comments(comments);
             self.write(";");
         },
-        .IfBuild(
-            hash,
-            if_kw,
-            cond,
-            then_kw,
-            lbrace,
-            then_items,
-            rbrace,
-            else_kw,
-            else_lbrace,
-            else_items,
-            else_rbrace,
-            semi,
-        ) then {
+        .IfBuild(hash, if_kw, cond, then_kw, lbrace, then_items, rbrace, else_kw, else_lbrace, else_items, else_rbrace, semi) then {
             // `#if cond then {` / `} else {` / `} else {` … `};` — the
             // branch blocks lay out like any other item body.
             self.write_token(hash);
@@ -2361,7 +2363,7 @@ given Printer {
                 },
                 // A `#if` cannot appear in a case list grammatically; print
                 // it as itself if one ever reaches here.
-                .IfBuild(_, _, _, _, _, _, _, _, _, _, _, _) then {
+                .IfBuild(_, _, _, _, _, _, _, _, _, _, _, _) or .TestDecl(_, _, _) then {
                     self.print_item(cases[i]);
                     if not self.at_line_start then {
                         self.write_newline();
@@ -2533,8 +2535,8 @@ given Printer {
     // ========================================================================
 
     private estimate_expr_length(self, e: CstExpr): Int = when e in {
-        .IntLit(tok) or .FloatLit(tok) or .StrLit(tok) or .InterpStr(tok) or .BoolLit(tok) or .NullLit(tok)
-        or .Ident(tok) or .SelfExpr(tok) or .UnderscoreExpr(tok) then tok.to_string().count(),
+        .IntLit(tok) or .FloatLit(tok) or .StrLit(tok) or .InterpStr(tok) or .BoolLit(tok) or .NullLit(tok) or .Ident(tok) or .SelfExpr(tok) or .UnderscoreExpr(tok) then tok.to_string(
+        ).count(),
         .Commented(comments, inner) then {
             let mutable sum = self.estimate_expr_length(inner);
             for comment in comments then {
@@ -2544,7 +2546,9 @@ given Printer {
         },
         .BinaryOp(left, op, right) then self.estimate_expr_length(left) + 1 + op.to_string(
         ).count() + 1 + self.estimate_expr_length(right),
-        .UnaryMinus(_, operand) or .Deref(_, operand) or .Upgrade(_, operand) then 1 + self.estimate_expr_length(operand),
+        .UnaryMinus(_, operand) or .Deref(_, operand) or .Upgrade(_, operand) then 1 + self.estimate_expr_length(
+            operand,
+        ),
         .AddressOf(_, mut_kw, operand) then {
             let mutable prefix = 1;
             if mut_kw is .Some(mk) then {
@@ -2639,8 +2643,9 @@ given Printer {
         .Named(name) then name.to_string().count(),
         .ConstraintKeyword(kw) then kw.to_string().count(),
         .SelfType(_) then 4,
-        .FixedArray(_, len, _, element) then len.to_string().count()
-            + 2 + self.estimate_type_length(element),
+        .FixedArray(_, len, _, element) then len.to_string().count() + 2 + self.estimate_type_length(
+            element,
+        ),
         .Slice(_, _, element) then self.estimate_type_length(element) + 2,
         .Paren(_, inner, _) then self.estimate_type_length(inner) + 2,
         .Mutable(inner, _) then when inner in {
@@ -2924,10 +2929,36 @@ given Printer {
         },
         .Func(vis, mods, cname, let_kw, unsafe_kw, mut_kw, gp, name, lp, params, rp, ret, _, _) then {
             if not Printer.is_public(vis) then {};
-            self.print_decl_head(vis, mods, cname, let_kw, unsafe_kw, mut_kw, gp, name, lp, params, rp, ret);
+            self.print_decl_head(
+                vis,
+                mods,
+                cname,
+                let_kw,
+                unsafe_kw,
+                mut_kw,
+                gp,
+                name,
+                lp,
+                params,
+                rp,
+                ret,
+            );
         },
         .ForeignDecl(vis, mods, cname, let_kw, unsafe_kw, mut_kw, gp, name, lp, params, rp, ret) then {
-            self.print_decl_head(vis, mods, cname, let_kw, unsafe_kw, mut_kw, gp, name, lp, params, rp, ret);
+            self.print_decl_head(
+                vis,
+                mods,
+                cname,
+                let_kw,
+                unsafe_kw,
+                mut_kw,
+                gp,
+                name,
+                lp,
+                params,
+                rp,
+                ret,
+            );
         },
         .Var(vis, let_kw, mut_kw, name, var_type) then {
             if vis is .Some(v) then {
@@ -3274,9 +3305,7 @@ given Printer {
     /// the `foreign` / `intrinsic` qualifiers sit after the declaration keyword
     /// and never carry visibility.
     public decl_visibility(d: CstDecl): Option[Token] = when d in {
-        .CompileTimeLet(v, _, _, _, _, _, _) or .Func(v, _, _, _, _, _, _, _, _, _, _, _, _, _) or .ForeignDecl(v, _, _, _, _, _, _, _, _, _, _, _)
-        or .Type(v, _, _, _, _, _, _, _, _, _) or .Given(v, _, _, _, _, _, _, _, _, _) or .Var(v, _, _, _, _)
-        or .Trait(v, _, _, _, _, _, _, _, _) or .TraitMethod(v, _, _, _, _, _, _, _) then v,
+        .CompileTimeLet(v, _, _, _, _, _, _) or .Func(v, _, _, _, _, _, _, _, _, _, _, _, _, _) or .ForeignDecl(v, _, _, _, _, _, _, _, _, _, _, _) or .Type(v, _, _, _, _, _, _, _, _, _) or .Given(v, _, _, _, _, _, _, _, _, _) or .Var(v, _, _, _, _) or .Trait(v, _, _, _, _, _, _, _, _) or .TraitMethod(v, _, _, _, _, _, _, _) then v,
         .Using(_) then Option[Token].None(),
     };
 
@@ -3352,16 +3381,24 @@ private let validate_type_body(body: CstTypeBody): Result[Void] = when body in {
 
 private let validate_decl(decl: CstDecl): Result[Void] = when decl in {
     .CompileTimeLet(_, _, _, _, _, _, value) then validate_expr_usage(value, false),
-    .Func(_, _, _, _, _, _, _, _, _, _, _, _, _, body) then validate_expr_usage(body, false),
+    .Func(_, _, _, _, _, _, _, _, _, _, _, _, _, body) then validate_expr_usage(
+        body,
+        false,
+    ),
     .Type(_, _, _, _, _, _, _, _, _, body) then validate_type_body(body),
-    .Trait(_, _, _, _, _, _, _, members, _) or .Given(_, _, _, _, _, _, _, _, members, _) then validate_item_list(members),
+    .Trait(_, _, _, _, _, _, _, members, _) or .Given(_, _, _, _, _, _, _, _, members, _) then validate_item_list(
+        members,
+    ),
     .Using(_) or .ForeignDecl(_, _, _, _, _, _, _, _, _, _, _, _) or .Var(_, _, _, _, _) or .TraitMethod(_, _, _, _, _, _, _, _) then .Ok(
         {},
     ),
 };
 
 private let validate_stmt(stmt: CstStmt): Result[Void] = when stmt in {
-    .VarDecl(_, _, _, _, _, value) or .TupleVarDecl(_, _, _, _, _, value) then validate_expr_usage(value, false),
+    .VarDecl(_, _, _, _, _, value) or .TupleVarDecl(_, _, _, _, _, value) then validate_expr_usage(
+        value,
+        false,
+    ),
     .Assignment(target, _, value) then {
         validate_expr_usage(target, false) or return;
         return validate_expr_usage(value, false);
@@ -3373,6 +3410,7 @@ private let validate_stmt(stmt: CstStmt): Result[Void] = when stmt in {
 };
 
 private let validate_item(item: CstItem): Result[Void] = when item in {
+    .TestDecl(_, _, declaration) then validate_item(declaration),
     .Decl(decl) or .DeclPreSemi(_, decl) then validate_decl(decl),
     .Stmt(stmt) or .StmtPreSemi(_, stmt) then validate_stmt(stmt),
     .IfBuild(_, _, _, _, _, then_items, _, _, _, else_items, _, _) then {
@@ -3387,6 +3425,7 @@ private let validate_expr_usage(expr: CstExpr, statement_context: Bool): Result[
         {},
     ),
     .Commented(_, inner) then validate_expr_usage(inner, statement_context),
+    .TestExpect(_, _, _, args, _) then validate_call_args(args),
     .BinaryOp(left, _, right) then {
         validate_expr_usage(left, false) or return;
         return validate_expr_usage(right, false);
@@ -3397,7 +3436,10 @@ private let validate_expr_usage(expr: CstExpr, statement_context: Bool): Result[
     ),
     .AddressOf(_, _, operand) then validate_expr_usage(operand, false),
     .IsExpr(subject, _, _, _) then validate_expr_usage(subject, false),
-    .TypeCast(_, _, _, operand) or .AsCast(operand, _, _) or .QualifiedTrait(_, _, _, operand) then validate_expr_usage(operand, false),
+    .TypeCast(_, _, _, operand) or .AsCast(operand, _, _) or .QualifiedTrait(_, _, _, operand) then validate_expr_usage(
+        operand,
+        false,
+    ),
     .Paren(_, inner, _) then validate_expr_usage(inner, false),
     .FieldAccess(base, _, _) then validate_expr_usage(base, false),
     // The elided receiver carries nothing to validate; a chain's arguments and

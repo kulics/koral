@@ -50,6 +50,7 @@ public class CodeGen {
   private var userMainFunctionName: String? = nil
   /// 用户 main 函数的返回类型（用于决定 C main 的返回值）
   private var userMainReturnType: Type? = nil
+  let testMode: Bool
 
   // Lightweight type declaration wrapper used for dependency ordering before emission
   private enum TypeDeclaration {
@@ -111,10 +112,12 @@ public class CodeGen {
 
   init(
     mirProgram: MIRProgram,
-    context: CompilerContext
+    context: CompilerContext,
+    testMode: Bool = false
   ) {
     self.mirProgram = mirProgram
     self.context = context
+    self.testMode = testMode
     self.foreignFunctionDefIds = Set(mirProgram.globals.compactMap { node in
       if case .foreignFunction(let identifier, _, _) = node {
         return identifier.defId.id
@@ -1066,7 +1069,8 @@ public class CodeGen {
     let userMainScanStart = DispatchTime.now()
     for global in globals {
       if case .function(let identifier, _, .global) = global,
-         (context.getName(identifier.defId) ?? "") == "main" {
+         (context.getName(identifier.defId) ?? "")
+           == (testMode ? "__koral_test_main" : "main") {
         userMainFunctionName = cIdentifier(for: identifier)
         if case .function(_, let retType, _) = identifier.type {
           userMainReturnType = retType

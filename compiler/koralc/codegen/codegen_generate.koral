@@ -336,7 +336,9 @@ given CodeGen {
         for global in self.program.globals then {
             when global in {
                 .Given(target_type, _, _, methods, trait_def_id) then {
-                    if self.is_std_drop_impl(trait_def_id) and self.is_concrete_nominal_instance(target_type) then {
+                    if self.is_std_drop_impl(trait_def_id) and self.is_concrete_nominal_instance(
+                        target_type,
+                    ) then {
                         let key = self.user_defined_drop_type_key(target_type);
                         for method in methods then {
                             if self.context.symbol_name(method) == "drop" and not self.user_drop_fn_by_type_name.contains_key(
@@ -344,7 +346,10 @@ given CodeGen {
                             ) then {
                                 self.user_drop_fn_by_type_name.insert(
                                     key,
-                                    self.emitted_user_defined_drop_method_name(target_type, method.def_id),
+                                    self.emitted_user_defined_drop_method_name(
+                                        target_type,
+                                        method.def_id,
+                                    ),
                                 );
                             };
                         };
@@ -365,11 +370,18 @@ given CodeGen {
                             when concrete.owner_type in {
                                 .Some(owner_type) then {
                                     if self.is_concrete_nominal_instance(owner_type) then {
-                                        let key = self.user_defined_drop_type_key(owner_type);
-                                        if not self.user_drop_fn_by_type_name.contains_key(key) then {
+                                        let key = self.user_defined_drop_type_key(
+                                            owner_type,
+                                        );
+                                        if not self.user_drop_fn_by_type_name.contains_key(
+                                            key,
+                                        ) then {
                                             self.user_drop_fn_by_type_name.insert(
                                                 key,
-                                                self.emitted_user_defined_drop_method_name(owner_type, def_id),
+                                                self.emitted_user_defined_drop_method_name(
+                                                    owner_type,
+                                                    def_id,
+                                                ),
                                             );
                                         };
                                     };
@@ -390,7 +402,10 @@ given CodeGen {
             when fn_name.strip_suffix("_drop") in {
                 .Some(key) then {
                     if not self.user_drop_fn_by_type_name.contains_key(key) then {
-                        self.user_drop_fn_by_type_name.insert(key, self.callable_c_name(fn_ref.identifier));
+                        self.user_drop_fn_by_type_name.insert(
+                            key,
+                            self.callable_c_name(fn_ref.identifier),
+                        );
                     };
                 },
                 .None() then {},
@@ -405,7 +420,10 @@ given CodeGen {
                     when fn_name.strip_suffix("_drop") in {
                         .Some(key) then {
                             if not self.user_drop_fn_by_type_name.contains_key(key) then {
-                                self.user_drop_fn_by_type_name.insert(key, self.callable_c_name(symbol));
+                                self.user_drop_fn_by_type_name.insert(
+                                    key,
+                                    self.callable_c_name(symbol),
+                                );
                             };
                         },
                         .None() then {},
@@ -507,7 +525,9 @@ given CodeGen {
                 .Function(identifier, _, return_type, kind) then {
                     when kind in {
                         .Global() then {
-                            if self.context.symbol_name(identifier) == "main" then {
+                            let entry_name = if self.context.has_test_defs() then "__koral_test_main"
+                            else "main";
+                            if self.context.symbol_name(identifier) == entry_name then {
                                 self.user_main_function_name = Option[String].Some(
                                     self.callable_c_name(identifier),
                                 );
@@ -875,8 +895,9 @@ given CodeGen {
     /// group order must not follow a hash walk.
     mir_global_prototype_sort_key(self, global: MIRGlobal): String = {
         return when global in {
-            .GlobalVariable(_, initializer_function, _, _) then self
-                .c_identifier_for_symbol(initializer_function),
+            .GlobalVariable(_, initializer_function, _, _) then self.c_identifier_for_symbol(
+                initializer_function,
+            ),
             .Function(identifier, _, _, _) then self.c_identifier_for_symbol(identifier),
             .Given(_, _, _, methods, _) then {
                 let mutable first_name = "";
@@ -1078,12 +1099,16 @@ given CodeGen {
                                     value,
                                     str_type,
                                 );
-                                self.buffer.push_string("\(c_type) \(c_name) = \(init_text);\n");
+                                self.buffer.push_string(
+                                    "\(c_type) \(c_name) = \(init_text);\n",
+                                );
                                 true
                             },
                             .Integer(_, _) or .Float(_, _) or .Boolean(_) then {
                                 let text = self.global_static_constant_text(constant);
-                                self.buffer.push_string("\(c_type) \(c_name) = \(text);\n");
+                                self.buffer.push_string(
+                                    "\(c_type) \(c_name) = \(text);\n",
+                                );
                                 true
                             },
                             _ then false,
@@ -1123,24 +1148,38 @@ given CodeGen {
                         );
                     };
                     if self.global_initializer_constant(initializer_function) is .Some(_) then {
-                        self.buffer.push_string("uint8_t __koral_gstate_\(c_name) = 2;\n");
+                        self.buffer.push_string(
+                            "uint8_t __koral_gstate_\(c_name) = 2;\n",
+                        );
                         self.buffer.push_string(
                             "\(c_type)* __koral_gptr_\(c_name)(void) { return &\(c_name); }\n",
                         );
                     } else {
-                        self.buffer.push_string("uint8_t __koral_gstate_\(c_name) = 0;\n");
-                        self.buffer.push_string("\(c_type)* __koral_gptr_\(c_name)_cold(void);\n");
-                        self.buffer.push_string("\(c_type)* __koral_gptr_\(c_name)(void) {\n");
+                        self.buffer.push_string(
+                            "uint8_t __koral_gstate_\(c_name) = 0;\n",
+                        );
+                        self.buffer.push_string(
+                            "\(c_type)* __koral_gptr_\(c_name)_cold(void);\n",
+                        );
+                        self.buffer.push_string(
+                            "\(c_type)* __koral_gptr_\(c_name)(void) {\n",
+                        );
                         self.buffer.push_string(
                             "    if (__koral_global_state_ready(&__koral_gstate_\(c_name))) return &\(c_name);\n",
                         );
-                        self.buffer.push_string("    return __koral_gptr_\(c_name)_cold();\n");
+                        self.buffer.push_string(
+                            "    return __koral_gptr_\(c_name)_cold();\n",
+                        );
                         self.buffer.push_string("}\n");
                         self.buffer.push_string(
                             "KORAL_COLD \(c_type)* __koral_gptr_\(c_name)_cold(void) {\n",
                         );
-                        self.buffer.push_string("    if (__koral_global_init_claim(&__koral_gstate_\(c_name))) {\n");
-                        self.buffer.push_string("        __koral_global_init_push(\"\(display_name)\");\n");
+                        self.buffer.push_string(
+                            "    if (__koral_global_init_claim(&__koral_gstate_\(c_name))) {\n",
+                        );
+                        self.buffer.push_string(
+                            "        __koral_global_init_push(\"\(display_name)\");\n",
+                        );
                         self.buffer.push_string("        \(c_name) = \(init_name)();\n");
                         self.buffer.push_string("        __koral_global_init_pop();\n");
                         self.buffer.push_string(
@@ -1291,12 +1330,7 @@ given CodeGen {
                 let returns_int_like = when self.user_main_return_type in {
                     .Some(ret_type) then {
                         when ret_type in {
-                            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type()
-                            or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type()
-                            or .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type()
-                            or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingUIntType()
-                            or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type()
-                            or .WrappingUInt64Type() then true,
+                            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type() or .WrappingUInt64Type() then true,
                             _ then false,
                         }
                     },
@@ -1324,7 +1358,9 @@ given CodeGen {
         self.indent = StringBuilder.new();
         self.indent.push_string(" ");
         self.add_indent();
-        self.buffer.push_string("return (int)__koral_run_main((int32_t)argc, (uint8_t**)argv, __koral_main_body);\n");
+        self.buffer.push_string(
+            "return (int)__koral_run_main((int32_t)argc, (uint8_t**)argv, __koral_main_body);\n",
+        );
         self.indent = StringBuilder.new();
         self.buffer.push_string("}\n");
     };

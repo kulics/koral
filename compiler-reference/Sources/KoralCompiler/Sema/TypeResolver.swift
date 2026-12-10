@@ -135,6 +135,7 @@ public class TypeResolver: CompilerPass {
                 checker.currentSourceFile = sourceInfo?.sourceFile ?? ""
                 checker.currentModulePath = sourceInfo?.modulePath ?? []
                 checker.currentPackageID = sourceInfo?.packageID ?? ""
+                checker.currentTestMode = sourceInfo?.testMode ?? false
                 checker.currentSpan = node.span
                 checker.resetDeclarationBoundaryCaches()
                 do {
@@ -169,6 +170,8 @@ public class TypeResolver: CompilerPass {
     ///   - index: 节点索引
     private func resolveSignatures(_ node: GlobalNode, defIdMap: DefIdMap, index: Int) throws {
         switch node {
+        case .testDeclaration(let declaration, _, _, _):
+            try resolveSignatures(declaration, defIdMap: defIdMap, index: index)
         case .usingDeclaration:
             // Using 声明在 ModuleResolver 中处理，这里跳过
             return

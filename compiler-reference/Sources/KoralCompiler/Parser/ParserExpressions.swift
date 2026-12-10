@@ -1447,6 +1447,8 @@ extension Parser {
     // match is the NEXT token.
     let startSpan = currentSpan
     switch currentToken {
+    case .hash:
+      return try parseExpectExpression()
     case .identifier(let name):
       try match(.identifier(name))
       return .identifier(name, span: startSpan)
@@ -1499,6 +1501,77 @@ extension Parser {
         expected: "number, identifier, boolean literal, block expression, or collection literal"
       )
     }
+
+  }
+
+  private func parseExpectExpression() throws -> ExpressionNode {
+    let startSpan = currentSpan
+    try match(.hash)
+    guard case .identifier("expect") = currentToken else {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan, message: "unknown special expression after '#'; expected 'expect'")
+    }
+    try match(.identifier("expect"))
+    guard currentToken === .leftParen else {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan, message: "expected '(' after '#expect'")
+    }
+    try match(.leftParen)
+    guard currentToken !== .rightParen else {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan, message: "'#expect' requires a condition")
+    }
+
+    let condition = try expression()
+    var message: ExpressionNode?
+    if currentToken === .comma {
+      try match(.comma)
+      if currentToken === .rightParen {
+        try match(.rightParen)
+        let file = testSourceFile ?? startSpan.start.fileName ?? ""
+        return .expectExpression(
+          condition: condition,
+          message: nil,
+          file: file,
+          line: startSpan.start.line,
+          column: startSpan.start.column,
+          span: SourceSpan(start: startSpan.start, end: currentSpan.end)
+        )
+      }
+      guard case .identifier(let label) = currentToken else {
+        throw ParserError.rejectedConstruct(
+          span: currentSpan, message: "'#expect' second argument must use 'message ='")
+      }
+      let labelSpan = currentSpan
+      guard label == "message" else {
+        throw ParserError.rejectedConstruct(
+          span: labelSpan, message: "unknown '#expect' argument '\(label)'; expected 'message ='")
+      }
+      try match(.identifier(label))
+      guard currentToken === .equal else {
+        throw ParserError.rejectedConstruct(
+          span: currentSpan, message: "'#expect' message must be a named argument: 'message = ...'")
+      }
+      try match(.equal)
+      message = try expression()
+      if currentToken === .comma {
+        try match(.comma)
+      }
+    }
+    guard currentToken === .rightParen else {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan, message: "expected ')' after '#expect' arguments")
+    }
+    try match(.rightParen)
+    let file = testSourceFile ?? startSpan.start.fileName ?? ""
+    return .expectExpression(
+      condition: condition,
+      message: message,
+      file: file,
+      line: startSpan.start.line,
+      column: startSpan.start.column,
+      span: SourceSpan(start: startSpan.start, end: currentSpan.end)
+    )
   }
 
   private func parseCollectionLiteralExpression() throws -> ExpressionNode {

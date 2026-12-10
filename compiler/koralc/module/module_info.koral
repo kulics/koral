@@ -220,7 +220,14 @@ given ImportGraph {
 // ── LoadedFile ────────────────────────────────────────────────────────────────
 
 // A parsed global node with its source file.
-public type LoadedNode(decl: Decl, source_file: String, package_id: String);
+public type LoadedNode(
+    decl: Decl,
+    source_file: String,
+    package_id: String,
+    is_test: Bool,
+    test_display_name: Option[String],
+    test_context: Bool,
+);
 
 // ── ModuleInfo ────────────────────────────────────────────────────────────────
 
@@ -313,7 +320,37 @@ given ModuleInfo {
 
     public add_node(self, decl: Decl, source_file: String): Void = {
         self.storage.global_nodes.push(
-            LoadedNode(decl, source_file, self.storage.package_id),
+            LoadedNode(
+                decl,
+                source_file,
+                self.storage.package_id,
+                false,
+                Option[String].None(),
+                false,
+            ),
+        );
+    };
+
+    public add_test_aware_node(
+        self,
+        decl: Decl,
+        source_file: String,
+        is_test: Bool,
+        test_context: Bool,
+    ): Void = {
+        let test_display_name = if is_test then when decl_name(decl) in {
+            .Some(name) then Option[String].Some(self.storage.full_name + "/" + name),
+            .None() then Option[String].None(),
+        } else Option[String].None();
+        self.storage.global_nodes.push(
+            LoadedNode(
+                decl,
+                source_file,
+                self.storage.package_id,
+                is_test,
+                test_display_name,
+                test_context,
+            ),
         );
     };
 };
@@ -528,11 +565,7 @@ public let module_path_eq(a: List[String], b: List[String]): Bool = {
     if a.count() != b.count() then {
         return false;
     };
-    for pair in a.lazy().zip[
-        String,
-        ListIterator[String],
-        List[String],
-    ](b) then {
+    for pair in a.lazy().zip[String, ListIterator[String], List[String]](b) then {
         if not pair.first.equals_ignore_case(pair.second) then {
             return false;
         };
@@ -578,8 +611,12 @@ private let source_file_paths_equal(a: String, b: String): Bool = {
     let bp = b.borrow_ptr();
     let mutable i = 0;
     while i < len then {
-        let mutable x = unsafe { ap[i] };
-        let mutable y = unsafe { bp[i] };
+        let mutable x = unsafe {
+            ap[i]
+        };
+        let mutable y = unsafe {
+            bp[i]
+        };
         if x == UInt8(92) then {
             x = UInt8(47);
         };

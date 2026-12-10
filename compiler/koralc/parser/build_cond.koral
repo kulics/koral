@@ -10,6 +10,7 @@
 /// combined with `and` / `or` / `not`. Not an expression: nothing here enters
 /// name resolution.
 type BuildCond {
+    TestMode(),
     OsEquals(value: String),
     ArchEquals(value: String),
     And(left: BuildCond, right: BuildCond),
@@ -30,6 +31,7 @@ type IfBuildNode(
 /// File / block items as parsed, before selection.
 type BuildCondItem {
     DeclItem(decl: Decl),
+    TestDeclItem(decl: Decl),
     IfBuildItem(node: IfBuildNode),
 };
 
@@ -43,7 +45,7 @@ type BuildCondPlacement(name: String, span: SourceSpan, chain: List[Pair[String,
 /// cut — the check stays pure syntax, so no build target can flip it).
 let build_item_contains_using(item: BuildCondItem): Bool = {
     return when item in {
-        .DeclItem(decl) then decl is .UsingDecl(_, _, _, _),
+        .DeclItem(decl) or .TestDeclItem(decl) then decl is .UsingDecl(_, _, _, _),
         .IfBuildItem(node) then {
             let mutable found = false;
             for inner in node.then_items then {
@@ -69,7 +71,7 @@ let collect_build_cond_placements(
 ): Void = {
     for item in items then {
         when item in {
-            .DeclItem(decl) then {
+            .DeclItem(decl) or .TestDeclItem(decl) then {
                 when decl_name(decl) in {
                     .Some(name) then {
                         out.push(BuildCondPlacement(name, decl_name_span(decl), chain));
@@ -109,25 +111,33 @@ let build_cond_placements_partitioned(a: BuildCondPlacement, b: BuildCondPlaceme
     return false;
 };
 
-let build_cond_eval(cond: BuildCond, os_atom: String, arch_atom: String): Bool = {
+let build_cond_eval(
+    cond: BuildCond,
+    test_atom: Bool,
+    os_atom: String,
+    arch_atom: String,
+): Bool = {
     return when cond in {
+        .TestMode() then test_atom,
         .OsEquals(value) then value == os_atom,
         .ArchEquals(value) then value == arch_atom,
         .And(left, right) then {
-            build_cond_eval(left, os_atom, arch_atom) and build_cond_eval(
+            build_cond_eval(left, test_atom, os_atom, arch_atom) and build_cond_eval(
                 right,
+                test_atom,
                 os_atom,
                 arch_atom,
             )
         },
         .Or(left, right) then {
-            build_cond_eval(left, os_atom, arch_atom) or build_cond_eval(
+            build_cond_eval(left, test_atom, os_atom, arch_atom) or build_cond_eval(
                 right,
+                test_atom,
                 os_atom,
                 arch_atom,
             )
         },
-        .Not(inner) then not build_cond_eval(inner, os_atom, arch_atom),
+        .Not(inner) then not build_cond_eval(inner, test_atom, os_atom, arch_atom),
     };
 };
 
@@ -146,8 +156,22 @@ given Parser {
                 .DeclItem(decl) then {
                     out.push(decl);
                 },
+                .TestDeclItem(decl) then {
+                    if self.target_test then {
+                        out.push(decl);
+                        when decl_name(decl) in {
+                            .Some(name) then self.selected_test_names.push(name),
+                            .None() then {},
+                        };
+                    };
+                },
                 .IfBuildItem(node) then {
-                    if build_cond_eval(node.cond, self.target_os, self.target_arch) then {
+                    if build_cond_eval(
+                        node.cond,
+                        self.target_test,
+                        self.target_os,
+                        self.target_arch,
+                    ) then {
                         self.collect_selected_build_decls(node.then_items, out);
                     } else {
                         self.collect_selected_build_decls(node.else_items, out);
@@ -212,13 +236,17 @@ given Parser {
             self.advance();
             if not (self.current().kind is .LBrace()) then {
                 return .Error(
-                    self.parser_error_at_current("expected '{' to open '#else' branch block"),
+                    self.parser_error_at_current(
+                        "expected '{' to open '#else' branch block",
+                    ),
                 );
             };
             else_items = self.parse_build_cond_block() or return;
         };
         if not (self.current().kind is .Semicolon()) then {
-            return .Error(self.parser_error_at_current("expected ';' after '#if' declaration"));
+            return .Error(
+                self.parser_error_at_current("expected ';' after '#if' declaration"),
+            );
         };
         self.advance();
         return .Ok(IfBuildNode(token_id, cond, then_items, else_items));
@@ -254,7 +282,9 @@ given Parser {
                 };
                 if self.is_eof() then {
                     return .Error(
-                        self.parser_error_at_current("expected '}' to close '#if' branch block"),
+                        self.parser_error_at_current(
+                            "expected '}' to close '#if' branch block",
+                        ),
                     );
                 };
             } else {
@@ -278,6 +308,10 @@ given Parser {
                     has_non_using_item = true;
                 };
                 items.push(BuildCondItem.IfBuildItem(node));
+            } else if item_start.kind is .Hash() and self.peek_kind() is .Some(.Identifier(name)) and name == "test" then {
+                let decl = self.parse_test_decl_item(item_start) or return;
+                has_non_using_item = true;
+                items.push(BuildCondItem.TestDeclItem(decl));
             } else {
                 let decl = self.parse_top_level_decl() or return;
                 let is_using = when decl in {
@@ -339,7 +373,9 @@ given Parser {
             self.advance();
             let inner = self.parse_build_cond() or return;
             if not (self.current().kind is .RParen()) then {
-                return .Error(self.parser_error_at_current("expected ')' after build condition"));
+                return .Error(
+                    self.parser_error_at_current("expected ')' after build condition"),
+                );
             };
             self.advance();
             return .Ok(inner);
@@ -349,10 +385,14 @@ given Parser {
             .Identifier(name) then name,
             _ then "",
         };
+        if head == "test" then {
+            self.advance();
+            return .Ok(BuildCond.TestMode());
+        };
         if not (head == "os" or head == "arch") then {
             return .Error(
                 self.parser_error_at(
-                    "unknown build condition predicate '\(head)'; expected 'os' or 'arch'",
+                    "unknown build condition predicate '\(head)'; expected 'test', 'os' or 'arch'",
                     head_token,
                 ),
             );
@@ -373,7 +413,9 @@ given Parser {
         };
         self.advance();
         if not (self.current().kind is .RParen()) then {
-            return .Error(self.parser_error_at_current("expected ')' after condition value"));
+            return .Error(
+                self.parser_error_at_current("expected ')' after condition value"),
+            );
         };
         self.advance();
         if head == "os" then {
@@ -396,5 +438,52 @@ given Parser {
             );
         };
         return .Ok(BuildCond.ArchEquals(value));
+    };
+
+    private parse_test_decl_item(self, hash_token: Token): Result[Decl] = {
+        self.advance();
+        let test_token = self.current();
+        let is_test = when test_token.kind in {
+            .Identifier(name) then name == "test",
+            _ then false,
+        };
+        if not is_test then {
+            return .Error(self.parser_error_at("expected 'test' after '#'", test_token));
+        };
+        self.advance();
+        if self.current().kind is .KwPublic() or self.current().kind is .KwInternal() or self.current(
+        ).kind is .KwProtected() or self.current().kind is .KwPrivate() then {
+            if self.target_test then {
+                return .Error(
+                    self.parser_error_at_current(
+                        "#test function cannot have an access modifier",
+                    ),
+                );
+            };
+            self.advance();
+        };
+        if self.current().kind is not .KwLet() then {
+            return .Error(
+                self.parser_error_at(
+                    "#test must be followed by a 'let' function declaration",
+                    self.current(),
+                ),
+            );
+        };
+        let decl = self.parse_let_decl(AccessModifier.Internal()) or return;
+        if self.target_test then {
+            when decl in {
+                .FunctionDecl(_, _, _, _, _, _, _, _, _) then {},
+                _ then {
+                    return .Error(
+                        self.parser_error_at(
+                            "#test must declare a function, not a variable",
+                            hash_token,
+                        ),
+                    );
+                },
+            };
+        };
+        return .Ok(decl);
     };
 };

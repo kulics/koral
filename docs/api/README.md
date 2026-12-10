@@ -12,7 +12,7 @@ api/
     std.md       模块 std
     io.md        模块 std/io
     async.md     模块 std/async
-    ...          共 17 个模块
+    ...          共 18 个模块
 ```
 
 将来若有别的包的 API 页，落 `api/<包名>/`，一个包一个叶子目录。
@@ -32,7 +32,7 @@ api/
 
 ```bash
 bin/toolchain-doc-gen/koral_doc --self-test   # 生成器自检
-bin/toolchain-doc-gen/koral_doc               # 重新生成 17 页
+bin/toolchain-doc-gen/koral_doc               # 重新生成 18 页
 bin/toolchain-doc-gen/koral_doc --check       # 过期闸门
 ```
 

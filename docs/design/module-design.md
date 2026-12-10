@@ -789,9 +789,9 @@ using "koral" { ... };                  // ✗ 该包没有主模块
 
 ### 6.4 标准库 `std`
 
-[std/koral.json](../../std/koral.json) 共 17 个模块：主模块（key `"."`）+ 16 个子模块
+[std/koral.json](../../std/koral.json) 共 18 个模块：主模块（key `"."`）+ 17 个子模块
 （`container`、`base64`、`csv`、`hex`、`io`、`json`、`math`、`net`、`os`、`proc`、
-`rand`、`sync`、`text`、`time`、`url`、`async`）。源码侧的写法是包全名
+`rand`、`sync`、`text`、`testing`、`time`、`url`、`async`）。源码侧的写法是包全名
 `package[/subpath]`：
 
 | 模块全名 | manifest key | 源码 |
@@ -800,6 +800,7 @@ using "koral" { ... };                  // ✗ 该包没有主模块
 | `std/io` | `io` | `using "std/io" { Reader };` |
 | `std/json` | `json` | `using "std/json" { ... };` |
 | `std/container` | `container` | `using "std/container" { ... };` |
+| `std/testing` | `testing` | `using "std/testing" { Test };` |
 
 ```json
 {
@@ -812,6 +813,7 @@ using "koral" { ... };                  // ✗ 该包没有主模块
     "csv":       { "entry": "csv/csv.koral", "links": [] },
     "hex":       { "entry": "hex/hex.koral", "links": [] },
     "text":      { "entry": "text/text.koral", "links": [] },
+    "testing":   { "entry": "testing/testing.koral", "links": [] },
     "math":      { "entry": "math/math.koral", "links": [] },
     "io":        { "entry": "io/io.koral", "links": [] },
     "json":      { "entry": "json/json.koral", "links": [] },

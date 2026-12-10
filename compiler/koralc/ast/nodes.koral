@@ -1,4 +1,4 @@
-public type Program(declarations: List[Decl]);
+public type Program(declarations: List[Decl], test_names: List[String]);
 
 public type AccessModifier {
     Public(),
@@ -67,9 +67,7 @@ public type TypeNode {
 /// Where a type is written.
 public let type_node_span(node: TypeNode): SourceSpan = {
     return when node in {
-        .Identifier(_, span) or .Reference(_, _, span) or .BorrowedReference(_, _, span)
-        or .Pointer(_, _, span) or .Slice(_, _, span) or .WeakReference(_, _, span) or .Generic(_, _, span) or .InferredSelf(span)
-        or .FunctionType(_, _, span) or .FixedArray(_, _, span) or .ForeignFunction(_, _, span) then span,
+        .Identifier(_, span) or .Reference(_, _, span) or .BorrowedReference(_, _, span) or .Pointer(_, _, span) or .Slice(_, _, span) or .WeakReference(_, _, span) or .Generic(_, _, span) or .InferredSelf(span) or .FunctionType(_, _, span) or .FixedArray(_, _, span) or .ForeignFunction(_, _, span) then span,
         // 无独立 span 槽：锚点跟随被限定类型的 span（两侧解析路径一致）。
         .SendableQualified(inner) then type_node_span(inner),
     };
@@ -101,8 +99,14 @@ public let type_node_with_span(node: TypeNode, span: SourceSpan): TypeNode = {
             span,
         ),
         .FixedArray(len, element, _) then TypeNode.FixedArray(len, element, span),
-        .ForeignFunction(param_types, return_type, _) then TypeNode.ForeignFunction(param_types, return_type, span),
-        .SendableQualified(inner) then TypeNode.SendableQualified(type_node_with_span(inner, span)),
+        .ForeignFunction(param_types, return_type, _) then TypeNode.ForeignFunction(
+            param_types,
+            return_type,
+            span,
+        ),
+        .SendableQualified(inner) then TypeNode.SendableQualified(
+            type_node_with_span(inner, span),
+        ),
     };
 };
 
@@ -187,8 +191,9 @@ public let type_node_name(node: TypeNode): String = {
     return when node in {
         .Identifier(name, _) then name,
         .Generic(base, _, _) then base,
-        .Reference(inner, _, _) or .BorrowedReference(inner, _, _) or .Pointer(inner, _, _)
-        or .Slice(inner, _, _) or .WeakReference(inner, _, _) then type_node_name(inner),
+        .Reference(inner, _, _) or .BorrowedReference(inner, _, _) or .Pointer(inner, _, _) or .Slice(inner, _, _) or .WeakReference(inner, _, _) then type_node_name(
+            inner,
+        ),
         .InferredSelf(_) then "self",
         .FunctionType(_, _, _) then "fn",
         .FixedArray(_, element, _) then type_node_name(element),
@@ -503,27 +508,17 @@ public type Decl {
 ///
 /// `given` blocks and `using` bind nothing under their own name.
 public let decl_name(decl: Decl): Option[String] = when decl in {
-    .CompileTimeLetDecl(_, name, _, _, _, _) or .LetDecl(_, name, _, _, _, _, _)
-    or .FunctionDecl(_, _, name, _, _, _, _, _, _)
-    or .IntrinsicFunctionDecl(_, _, name, _, _, _, _, _) or .ForeignFunctionDecl(_, _, name, _, _, _, _, _, _)
-    or .ForeignLetDecl(_, _, name, _, _, _, _, _, _) or .TypeStructDecl(_, name, _, _, _, _, _, _)
-    or .TypeEnumDecl(_, name, _, _, _, _, _) or .TypeAliasDecl(_, name, _, _, _, _)
-    or .IntrinsicTypeDecl(_, name, _, _, _) or .ForeignTypeDecl(_, name, _, _, _, _, _)
-    or .TraitDecl(_, name, _, _, _, _, _, _) then Option[String].Some(name),
-    .UsingDecl(_, _, _, _) or .GivenDecl(_, _, _, _) or .GivenTraitDecl(_, _, _, _, _)
-    or .IntrinsicGivenDecl(_, _, _, _) then Option[String].None(),
+    .CompileTimeLetDecl(_, name, _, _, _, _) or .LetDecl(_, name, _, _, _, _, _) or .FunctionDecl(_, _, name, _, _, _, _, _, _) or .IntrinsicFunctionDecl(_, _, name, _, _, _, _, _) or .ForeignFunctionDecl(_, _, name, _, _, _, _, _, _) or .ForeignLetDecl(_, _, name, _, _, _, _, _, _) or .TypeStructDecl(_, name, _, _, _, _, _, _) or .TypeEnumDecl(_, name, _, _, _, _, _) or .TypeAliasDecl(_, name, _, _, _, _) or .IntrinsicTypeDecl(_, name, _, _, _) or .ForeignTypeDecl(_, name, _, _, _, _, _) or .TraitDecl(_, name, _, _, _, _, _, _) then Option[String].Some(
+        name,
+    ),
+    .UsingDecl(_, _, _, _) or .GivenDecl(_, _, _, _) or .GivenTraitDecl(_, _, _, _, _) or .IntrinsicGivenDecl(_, _, _, _) then Option[String].None(
+    ),
 };
 
 /// Where a declaration's name is written -- see `Decl`.
 public let decl_name_span(decl: Decl): SourceSpan = {
     return when decl in {
-        .CompileTimeLetDecl(_, _, _, _, _, name_span)
-        or .LetDecl(_, _, _, _, _, _, name_span) or .FunctionDecl(_, _, _, _, _, _, _, _, name_span)
-        or .IntrinsicFunctionDecl(_, _, _, _, _, _, _, name_span)
-        or .ForeignFunctionDecl(_, _, _, _, _, _, _, _, name_span) or .ForeignLetDecl(_, _, _, _, _, _, _, _, name_span)
-        or .TypeStructDecl(_, _, _, _, _, _, _, name_span) or .TypeEnumDecl(_, _, _, _, _, _, name_span)
-        or .TypeAliasDecl(_, _, _, _, _, name_span) or .IntrinsicTypeDecl(_, _, _, _, name_span)
-        or .ForeignTypeDecl(_, _, _, _, _, _, name_span) then name_span,
+        .CompileTimeLetDecl(_, _, _, _, _, name_span) or .LetDecl(_, _, _, _, _, _, name_span) or .FunctionDecl(_, _, _, _, _, _, _, _, name_span) or .IntrinsicFunctionDecl(_, _, _, _, _, _, _, name_span) or .ForeignFunctionDecl(_, _, _, _, _, _, _, _, name_span) or .ForeignLetDecl(_, _, _, _, _, _, _, _, name_span) or .TypeStructDecl(_, _, _, _, _, _, _, name_span) or .TypeEnumDecl(_, _, _, _, _, _, name_span) or .TypeAliasDecl(_, _, _, _, _, name_span) or .IntrinsicTypeDecl(_, _, _, _, name_span) or .ForeignTypeDecl(_, _, _, _, _, _, name_span) then name_span,
         .UsingDecl(_, _, _, span) then span,
         .TraitDecl(_, _, _, _, _, _, _, name_span) then name_span,
         .GivenDecl(_, _, _, span) or .GivenTraitDecl(_, _, _, _, span) or .IntrinsicGivenDecl(_, _, _, span) then span,
@@ -536,17 +531,17 @@ public let decl_name_span(decl: Decl): SourceSpan = {
 /// no level. This is what an `import` consults to decide whether a name can be
 /// brought into another file at all (§3.3).
 public let decl_access(decl: Decl): Option[AccessModifier] = when decl in {
-    .CompileTimeLetDecl(access, _, _, _, _, _) or .LetDecl(access, _, _, _, _, _, _)
-    or .FunctionDecl(access, _, _, _, _, _, _, _, _) then Option[AccessModifier].Some(access),
+    .CompileTimeLetDecl(access, _, _, _, _, _) or .LetDecl(access, _, _, _, _, _, _) or .FunctionDecl(access, _, _, _, _, _, _, _, _) then Option[AccessModifier].Some(
+        access,
+    ),
     .IntrinsicFunctionDecl(access, _, _, _, _, _, _, _) then Option[AccessModifier].Some(
         access,
     ),
-    .ForeignFunctionDecl(access, _, _, _, _, _, _, _, _) or .ForeignLetDecl(access, _, _, _, _, _, _, _, _)
-    or .TypeStructDecl(access, _, _, _, _, _, _, _) or .TypeEnumDecl(access, _, _, _, _, _, _)
-    or .TypeAliasDecl(access, _, _, _, _, _) or .IntrinsicTypeDecl(access, _, _, _, _)
-    or .ForeignTypeDecl(access, _, _, _, _, _, _) or .TraitDecl(access, _, _, _, _, _, _, _) then Option[AccessModifier].Some(access),
-    .UsingDecl(_, _, _, _) or .GivenDecl(_, _, _, _) or .GivenTraitDecl(_, _, _, _, _)
-    or .IntrinsicGivenDecl(_, _, _, _) then Option[AccessModifier].None(),
+    .ForeignFunctionDecl(access, _, _, _, _, _, _, _, _) or .ForeignLetDecl(access, _, _, _, _, _, _, _, _) or .TypeStructDecl(access, _, _, _, _, _, _, _) or .TypeEnumDecl(access, _, _, _, _, _, _) or .TypeAliasDecl(access, _, _, _, _, _) or .IntrinsicTypeDecl(access, _, _, _, _) or .ForeignTypeDecl(access, _, _, _, _, _, _) or .TraitDecl(access, _, _, _, _, _, _, _) then Option[AccessModifier].Some(
+        access,
+    ),
+    .UsingDecl(_, _, _, _) or .GivenDecl(_, _, _, _) or .GivenTraitDecl(_, _, _, _, _) or .IntrinsicGivenDecl(_, _, _, _) then Option[AccessModifier].None(
+    ),
 };
 
 /// One item of a `using` import list: `Name`, or `Name as Alias`.
@@ -792,36 +787,12 @@ public let span_across_patterns(left: PatternNode, right: PatternNode): SourceSp
 
 public let pattern_span(pattern: PatternNode): SourceSpan = {
     return when pattern in {
-        .Wildcard(span) or .Variable(_, _, span) or .BoolLiteral(_, span) or .NullLiteral(span)
-        or .IntegerLiteral(_, span) or .NegativeIntegerLiteral(_, span) or .FloatLiteral(_, span)
-        or .StringLiteral(_, span) or .RuneLiteral(_, span) or .CompileTimeLiteral(_, _, span)
-        or .TraitObjectType(_, span)
-        or .TraitObjectTypeBinding(_, _, _, span) or .EnumCase(_, _, span) or .StructPattern(_, _, span)
-        or .TuplePattern(_, span) or .ListPattern(_, span) or .RestPattern(span)
-        or .ComparisonPattern(_, _, _, span) or .AndPattern(_, _, span) or .OrPattern(_, _, span)
-        or .NotPattern(_, span) or .WeakBinding(_, _, span) then span,
+        .Wildcard(span) or .Variable(_, _, span) or .BoolLiteral(_, span) or .NullLiteral(span) or .IntegerLiteral(_, span) or .NegativeIntegerLiteral(_, span) or .FloatLiteral(_, span) or .StringLiteral(_, span) or .RuneLiteral(_, span) or .CompileTimeLiteral(_, _, span) or .TraitObjectType(_, span) or .TraitObjectTypeBinding(_, _, _, span) or .EnumCase(_, _, span) or .StructPattern(_, _, span) or .TuplePattern(_, span) or .ListPattern(_, span) or .RestPattern(span) or .ComparisonPattern(_, _, _, span) or .AndPattern(_, _, span) or .OrPattern(_, _, span) or .NotPattern(_, span) or .WeakBinding(_, _, span) then span,
     };
 };
 
 public let expr_span(expr: Expr): SourceSpan = {
     return when expr in {
-        .Identifier(_, span) or .IntegerLiteral(_, span) or .FloatLiteral(_, span) or .StringLiteral(_, span)
-        or .RuneLiteral(_, span) or .InterpolatedString(_, span) or .BoolLiteral(_, span)
-        or .NullLiteral(span) or .CastExpr(_, _, span) or .TypeRef(_, span) or .Unary(_, _, span)
-        or .RefExpr(_, _, span) or .WeakrefExpr(_, span) or .PtrExpr(_, _, span) or .UpgradeExpr(_, span)
-        or .DerefExpr(_, span) or .UnsafeDerefExpr(_, span) or .ArithmeticExpr(_, _, _, span)
-        or .ComparisonExpr(_, _, _, span) or .ComparisonChainExpr(_, _, span) or .BitwiseExpr(_, _, _, span)
-        or .AndExpr(_, _, span) or .OrExpr(_, _, span) or .RangeExpr(_, _, _, span) or .OrElseExpr(_, _, span)
-        or .OrReturnExpr(_, span) or .AndThenExpr(_, _, span) or .FlowReceiver(span)
-        or .FlowChainExpr(_, span) or .FlowBindExpr(_, _, span) or .IsExpr(_, _, span)
-        or .IsNotExpr(_, _, span) or .CollectionLiteral(_, span) or .DictLiteral(_, span)
-        or .EmptyLiteral(span) or .NamedArgument(_, _, span) or .Call(_, _, span) or .MemberPath(_, _, span)
-        or .TraitQualificationExpr(_, _, span) or .GenericMethodCall(_, _, _, _, span)
-        or .QualifiedMethodCall(_, _, _, _, span) or .QualifiedGenericMethodCall(_, _, _, _, _, span)
-        or .GenericInstantiation(_, _, span) or .StaticMethodCall(_, _, _, _, span)
-        or .TypeRefStaticMethodCall(_, _, _, _, span) or .SubscriptExpr(_, _, span) or .Block(_, _, span)
-        or .UnsafeExpr(_, span)
-        or .IfExpr(_, _, _, span) or .WhileExpr(_, _, span) or .ForExpr(_, _, _, _, span)
-        or .WhenExpr(_, _, span) or .LambdaExpr(_, _, _, span) or .ImplicitMemberExpr(_, _, span) then span,
+        .Identifier(_, span) or .IntegerLiteral(_, span) or .FloatLiteral(_, span) or .StringLiteral(_, span) or .RuneLiteral(_, span) or .InterpolatedString(_, span) or .BoolLiteral(_, span) or .NullLiteral(span) or .CastExpr(_, _, span) or .TypeRef(_, span) or .Unary(_, _, span) or .RefExpr(_, _, span) or .WeakrefExpr(_, span) or .PtrExpr(_, _, span) or .UpgradeExpr(_, span) or .DerefExpr(_, span) or .UnsafeDerefExpr(_, span) or .ArithmeticExpr(_, _, _, span) or .ComparisonExpr(_, _, _, span) or .ComparisonChainExpr(_, _, span) or .BitwiseExpr(_, _, _, span) or .AndExpr(_, _, span) or .OrExpr(_, _, span) or .RangeExpr(_, _, _, span) or .OrElseExpr(_, _, span) or .OrReturnExpr(_, span) or .AndThenExpr(_, _, span) or .FlowReceiver(span) or .FlowChainExpr(_, span) or .FlowBindExpr(_, _, span) or .IsExpr(_, _, span) or .IsNotExpr(_, _, span) or .CollectionLiteral(_, span) or .DictLiteral(_, span) or .EmptyLiteral(span) or .NamedArgument(_, _, span) or .Call(_, _, span) or .MemberPath(_, _, span) or .TraitQualificationExpr(_, _, span) or .GenericMethodCall(_, _, _, _, span) or .QualifiedMethodCall(_, _, _, _, span) or .QualifiedGenericMethodCall(_, _, _, _, _, span) or .GenericInstantiation(_, _, span) or .StaticMethodCall(_, _, _, _, span) or .TypeRefStaticMethodCall(_, _, _, _, span) or .SubscriptExpr(_, _, span) or .Block(_, _, span) or .UnsafeExpr(_, span) or .IfExpr(_, _, _, span) or .WhileExpr(_, _, span) or .ForExpr(_, _, _, _, span) or .WhenExpr(_, _, span) or .LambdaExpr(_, _, _, span) or .ImplicitMemberExpr(_, _, span) then span,
     };
 };

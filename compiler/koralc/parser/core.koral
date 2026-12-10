@@ -16,18 +16,9 @@ private type ParseDeclFlags(
 /// 常量表达式（`docs/design/cffi-design.md` §B）。
 /// C reserved words (C89 through C23, plus the standard-spelling
 /// alternatives): none of them can name a C identifier.
-private let c_reserved_words: FrozenList[String] = [
-    "auto", "break", "case", "char", "const", "constexpr", "consteval",
-    "continue", "default", "do", "double", "else", "enum", "extern", "float",
-    "for", "goto", "if", "inline", "int", "long", "register", "restrict",
-    "return", "short", "signed", "sizeof", "static", "struct", "switch",
-    "typedef", "union", "unsigned", "void", "volatile", "while", "_Alignas",
-    "_Alignof", "_Atomic", "_BitInt", "_Bool", "_Complex", "_Decimal128",
-    "_Decimal32", "_Decimal64", "_Generic", "_Imaginary", "_Noreturn",
-    "_Static_assert", "_Thread_local", "alignas", "alignof", "bool", "complex",
-    "decimal32", "decimal64", "decimal128", "false", "imaginary", "nullptr",
-    "static_assert", "thread_local", "true", "typeof", "typeof_unqual",
-].to_frozen_list();
+private let c_reserved_words: FrozenList[String] =
+    ["auto", "break", "case", "char", "const", "constexpr", "consteval", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Alignas", "_Alignof", "_Atomic", "_BitInt", "_Bool", "_Complex", "_Decimal128", "_Decimal32", "_Decimal64", "_Generic", "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local", "alignas", "alignof", "bool", "complex", "decimal32", "decimal64", "decimal128", "false", "imaginary", "nullptr", "static_assert", "thread_local", "true", "typeof", "typeof_unqual"].to_frozen_list(
+    );
 
 /// A declared C name is spelled verbatim in `extern` prototypes and export
 /// headers, so it must be a legal C identifier: the C identifier shape, and
@@ -38,14 +29,12 @@ private let is_valid_c_name(s: String): Bool = {
         return false;
     };
     let first = bytes[0];
-    if not ((first >= 'A' and first <= 'Z') or (first >= 'a' and first <= 'z')
-        or first == '_') then {
+    if not ((first >= 'A' and first <= 'Z') or (first >= 'a' and first <= 'z') or first == '_') then {
         return false;
     };
     for i in 1..<bytes.count() then {
         let b = bytes[i];
-        if not ((b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z')
-            or (b >= '0' and b <= '9') or b == '_') then {
+        if not ((b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '_') then {
             return false;
         };
     };
@@ -55,8 +44,7 @@ private let is_valid_c_name(s: String): Bool = {
 private let is_foreign_constant_initializer(expr: Expr): Bool = when expr in {
     // A rune literal is not a C constant of any foreign type: `Rune` is not
     // in the foreign set, and nothing else the set holds takes one.
-    .IntegerLiteral(_, _) or .FloatLiteral(_, _)
-    or .BoolLiteral(_, _) or .NullLiteral(_) then true,
+    .IntegerLiteral(_, _) or .FloatLiteral(_, _) or .BoolLiteral(_, _) or .NullLiteral(_) then true,
     .Identifier(_, _) then true,
     .Unary(op, inner, _) then (when op in {
         .Negate() then true,
@@ -69,8 +57,7 @@ private let is_foreign_constant_initializer(expr: Expr): Bool = when expr in {
 };
 
 private let is_compile_time_let_initializer(expr: Expr): Bool = when expr in {
-    .IntegerLiteral(_, _) or .FloatLiteral(_, _) or .BoolLiteral(_, _)
-    or .StringLiteral(_, _) or .RuneLiteral(_, _) or .NullLiteral(_) then true,
+    .IntegerLiteral(_, _) or .FloatLiteral(_, _) or .BoolLiteral(_, _) or .StringLiteral(_, _) or .RuneLiteral(_, _) or .NullLiteral(_) then true,
     _ then false,
 };
 
@@ -86,7 +73,10 @@ private let type_carries_raw_pointer(node: TypeNode): Bool = when node in {
 
 /// Whether any parameter or the return type of a signature carries a raw
 /// pointer / C function pointer — the `unsafe` obligation's signature shape.
-private let signature_carries_raw_pointer(params: List[Param], return_type: TypeNode): Bool = {
+private let signature_carries_raw_pointer(
+    params: List[Param],
+    return_type: TypeNode,
+): Bool = {
     if type_carries_raw_pointer(return_type) then {
         return true;
     };
@@ -107,6 +97,9 @@ public type mutable Parser(
     // branches are selected against. `""` matches no condition.
     target_os: String,
     target_arch: String,
+    target_test: Bool,
+    test_source_file: String,
+    mutable selected_test_names: List[String],
     // 类型形状扫描的记忆表（2026-11-12）：scan_type_shape_at 是纯前瞻，
     // 每个起点的结果只算一次。旧形在 `(` 处先试参数表、失败再整段重扫
     // 括号后缀，嵌套括号按 Θ(2^深度) 爆炸——24 层括号要 6.6s。
@@ -212,16 +205,28 @@ given Parser {
     };
 
     span_from_start(self, start: Token): SourceSpan = {
-        let start_loc = SourceLocation(start.line, start.column, Option[String].Some(self.file_path));
+        let start_loc = SourceLocation(
+            start.line,
+            start.column,
+            Option[String].Some(self.file_path),
+        );
         let end_tok = self.previous_token() or else {
             return SourceSpan(start_loc, start_loc);
         };
-        let end_loc = SourceLocation(end_tok.line, end_tok.column, Option[String].Some(self.file_path));
+        let end_loc = SourceLocation(
+            end_tok.line,
+            end_tok.column,
+            Option[String].Some(self.file_path),
+        );
         return SourceSpan(start_loc, end_loc);
     };
 
     token_span(self, token: Token): SourceSpan = {
-        let loc = SourceLocation(token.line, token.column, Option[String].Some(self.file_path));
+        let loc = SourceLocation(
+            token.line,
+            token.column,
+            Option[String].Some(self.file_path),
+        );
         return SourceSpan(loc, loc);
     };
 
@@ -231,10 +236,18 @@ given Parser {
             return expr_base_span;
         };
         if not is_known_span(expr_base_span) then {
-            let end_loc = SourceLocation(end_tok.line, end_tok.column, Option[String].Some(self.file_path));
+            let end_loc = SourceLocation(
+                end_tok.line,
+                end_tok.column,
+                Option[String].Some(self.file_path),
+            );
             return SourceSpan(end_loc, end_loc);
         };
-        let end_loc = SourceLocation(end_tok.line, end_tok.column, Option[String].Some(self.file_path));
+        let end_loc = SourceLocation(
+            end_tok.line,
+            end_tok.column,
+            Option[String].Some(self.file_path),
+        );
         return SourceSpan(expr_base_span.start, end_loc);
     };
 
@@ -346,7 +359,18 @@ given Parser {
     };
 
     public new(tokens: List[Token]): Parser = {
-        return Parser(tokens, "", 0, List[Statement].new(), "", "", Dict[Int, Option[Int]].new());
+        return Parser(
+            tokens,
+            "",
+            0,
+            List[Statement].new(),
+            "",
+            "",
+            false,
+            "",
+            List[String].new(),
+            Dict[Int, Option[Int]].new(),
+        );
     };
 
     public new_in_file(
@@ -354,6 +378,8 @@ given Parser {
         file_path: String,
         target_os: String,
         target_arch: String,
+        target_test: Bool = false,
+        test_source_file: Option[String] =,
     ): Parser = {
         return Parser(
             tokens,
@@ -362,6 +388,9 @@ given Parser {
             List[Statement].new(),
             target_os,
             target_arch,
+            target_test,
+            test_source_file or else file_path,
+            List[String].new(),
             Dict[Int, Option[Int]].new(),
         );
     };
@@ -453,10 +482,7 @@ given Parser {
     // Range bounds start at the comparison-operand layer, not the full expression grammar.
     can_start_range_bound(self, kind: TokenKind): Bool = {
         return when kind in {
-            .Identifier(_) or .IntegerLiteral(_) or .DurationLiteral(_, _) or .FloatLiteral(_)
-            or .StringLiteral(_) or .InterpolatedString(_) or .RuneLiteral(_) or .KwTrue() or .KwFalse()
-            or .KwNull() or .LParen() or .LBrace() or .LBracket() or .Minus() or .Bang() or .Star()
-            or .Ampersand() or .KwIf() or .KwWhile() or .KwFor() or .KwWhen() or .KwSelf() or .Dot() then true,
+            .Identifier(_) or .IntegerLiteral(_) or .DurationLiteral(_, _) or .FloatLiteral(_) or .StringLiteral(_) or .InterpolatedString(_) or .RuneLiteral(_) or .KwTrue() or .KwFalse() or .KwNull() or .LParen() or .LBrace() or .LBracket() or .Minus() or .Bang() or .Star() or .Ampersand() or .KwIf() or .KwWhile() or .KwFor() or .KwWhen() or .KwSelf() or .Dot() then true,
             _ then false,
         };
     };
@@ -509,7 +535,9 @@ given Parser {
         if not first.is_ascii_lowercase() then {
             return false;
         };
-        return runes.lazy().skip(1).all((c) => c.is_ascii_lowercase() or c.is_ascii_digit() or c == '_');
+        return runes.lazy().skip(1).all(
+            (c) => c.is_ascii_lowercase() or c.is_ascii_digit() or c == '_',
+        );
     };
 
     invalid_variable_name_error(self, name: String): String =
@@ -1546,7 +1574,11 @@ given Parser {
                 self.advance();
                 let return_type = self.parse_type() or return;
                 return .Ok(
-                    TypeNode.ForeignFunction(param_types, return_type, self.span_from_start(start)),
+                    TypeNode.ForeignFunction(
+                        param_types,
+                        return_type,
+                        self.span_from_start(start),
+                    ),
                 );
             },
             .LBracket() then {
@@ -1974,7 +2006,11 @@ given Parser {
         self.advance();
         let expr = when type_name in {
             .Some(qual) then Expr.Call(
-                Expr.MemberPath(Expr.Identifier(qual, start_span), [case_name], start_span),
+                Expr.MemberPath(
+                    Expr.Identifier(qual, start_span),
+                    [case_name],
+                    start_span,
+                ),
                 List[Expr].new(),
                 start_span,
             ),
@@ -2147,7 +2183,9 @@ given Parser {
         self.advance();
         let type_name = self.parse_type() or return;
         if self.current().kind is not .Assign() then {
-            return .Error(self.parser_error_at_current("Expected '=' in #let declaration"));
+            return .Error(
+                self.parser_error_at_current("Expected '=' in #let declaration"),
+            );
         };
         self.advance();
         let value_token = self.current();
@@ -2458,7 +2496,9 @@ given Parser {
             };
             // 加固判据（unsafe-design.md §E）：无值引用的类型带裸指针 / C 函数指针
             // 就必须标 `unsafe`。
-            if foreign_init is .None() and not decl_is_unsafe and type_carries_raw_pointer(foreign_type) then {
+            if foreign_init is .None() and not decl_is_unsafe and type_carries_raw_pointer(
+                foreign_type,
+            ) then {
                 return .Error(
                     self.parser_error_at(
                         "Foreign variable '\(name)' must be marked 'unsafe': its type carries a raw pointer or C function pointer.",
@@ -2500,10 +2540,22 @@ given Parser {
 
         // expect '='
         if self.current().kind is .Eof() then {
-            return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "'='", self.current()));
+            return .Error(
+                self.unexpected_token_error_at(
+                    token_kind_description(self.current()),
+                    "'='",
+                    self.current(),
+                ),
+            );
         };
         if self.current().kind is not .Assign() then {
-            return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "'='", self.current()));
+            return .Error(
+                self.unexpected_token_error_at(
+                    token_kind_description(self.current()),
+                    "'='",
+                    self.current(),
+                ),
+            );
         };
         self.advance();
         let initializer = self.parse_expression_checked("let declaration initializer") or return;
@@ -2641,9 +2693,7 @@ given Parser {
         // here, after ruling out the alias form).
         if is_nominal_mutable and decl_is_intrinsic and self.current().kind is not .Assign() then {
             return .Error(
-                self.parser_error_at_current(
-                    "intrinsic type cannot be marked mutable",
-                ),
+                self.parser_error_at_current("intrinsic type cannot be marked mutable"),
             );
         };
 
@@ -3084,7 +3134,11 @@ given Parser {
                     );
                 };
                 return .Error(
-                    self.unexpected_token_error_at(token_kind_description(self.current()), "'('", self.current()),
+                    self.unexpected_token_error_at(
+                        token_kind_description(self.current()),
+                        "'('",
+                        self.current(),
+                    ),
                 );
             },
             _ then {
@@ -3107,7 +3161,11 @@ given Parser {
                     );
                 };
                 return .Error(
-                    self.unexpected_token_error_at(token_kind_description(self.current()), "'('", self.current()),
+                    self.unexpected_token_error_at(
+                        token_kind_description(self.current()),
+                        "'('",
+                        self.current(),
+                    ),
                 );
             },
         };
@@ -3147,10 +3205,22 @@ given Parser {
 
         // skip to '='
         if self.current().kind is .Eof() then {
-            return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "'='", self.current()));
+            return .Error(
+                self.unexpected_token_error_at(
+                    token_kind_description(self.current()),
+                    "'='",
+                    self.current(),
+                ),
+            );
         };
         if self.current().kind is not .Assign() then {
-            return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "'='", self.current()));
+            return .Error(
+                self.unexpected_token_error_at(
+                    token_kind_description(self.current()),
+                    "'='",
+                    self.current(),
+                ),
+            );
         };
         self.advance();
         let value = self.parse_expression_checked("let statement value") or return;
@@ -3188,10 +3258,22 @@ given Parser {
         self.advance();
 
         if self.current().kind is .Eof() then {
-            return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "'='", self.current()));
+            return .Error(
+                self.unexpected_token_error_at(
+                    token_kind_description(self.current()),
+                    "'='",
+                    self.current(),
+                ),
+            );
         };
         if self.current().kind is not .Assign() then {
-            return .Error(self.unexpected_token_error_at(token_kind_description(self.current()), "'='", self.current()));
+            return .Error(
+                self.unexpected_token_error_at(
+                    token_kind_description(self.current()),
+                    "'='",
+                    self.current(),
+                ),
+            );
         };
         self.advance();
 
@@ -3362,9 +3444,7 @@ given Parser {
 
     is_assignment_operator(self): Bool = {
         return when self.current().kind in {
-            .Assign() or .PlusAssign() or .MinusAssign() or .StarAssign() or .SlashAssign()
-            or .PercentAssign() or .AmpersandAssign() or .PipeAssign() or .CaretAssign() or .LeftShiftAssign()
-            or .RightShiftAssign() then true,
+            .Assign() or .PlusAssign() or .MinusAssign() or .StarAssign() or .SlashAssign() or .PercentAssign() or .AmpersandAssign() or .PipeAssign() or .CaretAssign() or .LeftShiftAssign() or .RightShiftAssign() then true,
             _ then false,
         };
     };

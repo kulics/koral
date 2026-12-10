@@ -1,0 +1,153 @@
+# testing implementation
+
+> **Status**：P0 首版已实现 · 2026-12-10
+> **对应设计**：[testing-design.md](../design/testing-design.md)
+> **当前范围**：`#test`、`#if test`、`#expect`、`std/testing`、
+> `koralc test` / `koral test`、isolated top-level tests 与 sample 迁移。
+
+## 摘要
+
+测试能力由 compiler 和 `std/testing` 共同实现。compiler 保有测试声明、测试条件、
+源码位置和 runner roots；`std/testing` 只处理 test context、typed outcome、log、
+cleanup、subtest 与 temporary directory。
+
+首版不包含 golden、property、benchmark 或自动测试文件发现。
+
+## 1. 双编译器测试语法
+
+Swift compiler 和 self-hosted compiler 都实现：
+
+- `#test let ...`；
+- `#if test`；
+- `#expect(condition, message = ...)`。
+
+普通构建在进入 sema 前移除 `#test`；未选中的 `#if test` 分支只做语法解析。
+`#expect` 只对当前测试根模块合法，imported dependency 保持 ordinary context。
+
+Swift side 保留 `testDeclaration` / `expectExpression` AST 节点；self-hosted side
+在 private build-condition item 中保留 test marker，进入 normal declaration pipeline。
+两侧都把结果收口到 `std/testing.__expect`。
+
+## 2. 声明验证
+
+测试声明以 sema 验证为主，避免 ordinary build 因 test-only signature 进入类型检查。
+
+test build 要求：
+
+- 顶层 function；
+- 恰好一个 `std/testing.Test` 参数；
+- `Result[Void]` 返回；
+- 无 generic、unsafe、access modifier、foreign、intrinsic 或 mutable；
+- 名字不能是 `main`。
+
+`std/testing` 的具体 Test identity 由 declaration identity / package identity 判定，
+不是依赖 message 文本或单纯拼写。
+
+## 3. `#expect` lowering
+
+`#expect` 先保留 condition 与可选 message，然后在 parser 阶段固定 package-relative
+file、line、column。compiler 把它 lowering 到 protected `std/testing.__expect`：
+
+```text
+__expect(condition, message, file, line, column): Result[Void]
+```
+
+失败返回 `TestFailure`；true 返回 `Ok({})`。Result 在表达式语句位置不能静默丢弃，
+正常写法是 `#expect(...) or return;`。
+
+Koral 把源码位置作为编译期事实注入；没有 runtime stack walk，也不依赖 C symbol。
+
+## 4. `std/testing` outcome
+
+公开结果类型：
+
+- `TestFailure`：#expect 的 file/line/column/detail，或 `fail` 的纯 message；
+- `TestSkipped`：runner 可机器区分的 skip control。
+
+`pass` / `fail` / `skip` 都返回 `Result[Void]`。runner 不通过 Error message 判断
+skip，而是对 `Error` trait object 做类型匹配。
+
+## 5. Test context
+
+`Test` 保存：
+
+- 完整 display name；
+- buffered logs；
+- LIFO cleanup actions；
+- child-failed state；
+- verbose flag。
+
+`Test.run` 创建独立 child context。child cleanup 在 child 结束时运行，child failure
+标记 parent；skip 不标记失败。`temp_dir` 使用 `std/os.create_temp_dir` 并自动注册
+remove cleanup。
+
+Koral panic 仍是进程终止。cleanup 的 guarantee 只覆盖 Result 返回路径，不承诺 panic
+后的恢复。
+
+## 6. test main 与隔离
+
+compiler 为 test root 合成一个 compiler-owned main。production `main` 在 test mode
+不进入 codegen root。
+
+合成 main 为每个顶层 `#test` 分配稳定 index，并通过
+`__koral_run_test_entry(name, body, verbose)` 调用 protected std helper。
+`koralc test` 逐个 index 启动独立进程：
+
+- 一个测试 panic 只终止该测试进程；
+- 父 runner 继续报告其它 top-level tests；
+- subtests 在同一个 top-level process 内运行。
+
+Swift compiler 与 self-hosted compiler 都在 reachability 中保留 test roots。测试函数
+不依赖名字前缀、C symbol spelling 或用户 `main`。
+
+## 7. CLI
+
+`koralc test`：
+
+- 发现 target module 的 #test；
+- `--list` 列名而不执行；
+- `--filter <text>` 过滤完整名称；
+- `--verbose` 输出 pass/skip/log；
+- 退出 0（pass/skip）、1（test/panic fail）、2（compile/setup/CLI fail）。
+
+`koral test` 只负责 project config、layout lint、target selection、compiler lookup 和
+参数转发。它不解析 Koral 测试语法。
+
+## 8. 否决
+
+### 只按 `test_*` 名字发现
+
+否决。命名约定无法验证签名，也无法从普通 build 中稳定移除声明。
+
+### `#expect` 是普通函数
+
+否决。普通函数无法可靠注入调用点 file/line/column，也不能让忽略 Result 成为
+compile-time error。
+
+### 单进程运行全部 panic-unsafe 测试
+
+否决。Koral panic 不能恢复，单进程会让第一个 panic 中止完整报告。
+
+### 自动发现 `*_test.koral`
+
+否决。当前 manifest/project lint 已为源码归属建立闭包模型；自动 test package 会
+同时引入新的 module 和 import boundary，首版没有稳定消费者。
+
+### 在首版加入 golden / property / benchmark
+
+否决。三者需要各自独立的 update、seed/replay、shrink 或 timing contract，不能因
+公开一个 Test 方法就视为完成。
+
+## 9. 验证
+
+`scripts/verify.sh` 增加 seed/self-hosted testing matrix：
+
+- `std/testing` self-tests；
+- `basic`、failure、skip、cleanup failure、panic isolation；
+- invalid #test signature、production #expect、discarded Result；
+- `cat`、`sha256sum`、`grep`、`grep-j` migrated suites；
+- `--list` 与 verbose output；
+- 两编译器 stdout byte-for-byte comparison。
+
+全链还经过 1820/1820 differential、runtime pins、network/runtime stress、formatter
+336/336 self-test 与 286-file corpus gate。

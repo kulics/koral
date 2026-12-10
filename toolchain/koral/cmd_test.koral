@@ -1,0 +1,72 @@
+// ============================================================================
+// Koral Build System - test Command
+// ============================================================================
+
+using "std/os" { ... };
+using "std/proc" { ... };
+
+/// Build and execute the package's `#test` declarations.
+public let cmd_test(args: List[String], flags: Dict[String, String]): Int = {
+    let _ = args;
+    let config = load_config(".") or let e in {
+        error_msg(e.message());
+        return 1;
+    };
+    let target_module = target_module_for_build(config, flags) or let e in {
+        error_msg(e.message());
+        return 1;
+    };
+
+    if fail_on_layout_problem(".", config) then {
+        return 1;
+    };
+
+    let koralc = find_koralc() or else {
+        error_msg("koralc not found. Ensure koralc is in your PATH or set KORAL_HOME");
+        return 1;
+    };
+
+    create_dir_all(".build".to_path()) or let e in {
+        error_msg("failed to create .build directory: \(e.message())");
+        return 1;
+    };
+
+    status_msg("Testing", "\(config.package) v\(config.version) [\(target_module)]");
+
+    let mutable cmd = Command.new(koralc);
+    cmd.arg("test");
+    cmd.arg("--package-config");
+    cmd.arg("koral.json");
+    cmd.arg("--target-module");
+    cmd.arg(target_module);
+    cmd.arg("--requires-root");
+    cmd.arg(".requires");
+    for mode_flag in build_mode_args(flags) then {
+        cmd.arg(mode_flag);
+    };
+    cmd.args(compiler_std_args());
+    cmd.arg("-o");
+    cmd.arg(".build/");
+
+    when flags.get("--filter") in {
+        .Some(pattern) then {
+            cmd.arg("--filter");
+            cmd.arg(pattern);
+        },
+        .None() then {},
+    };
+    if flags.get("--list") is .Some(_) then {
+        cmd.arg("--list");
+    };
+    if flags.get("--verbose") is .Some(_) then {
+        cmd.arg("--verbose");
+    };
+
+    cmd.set_stdout(IoRedirect.Inherit());
+    cmd.set_stderr(IoRedirect.Inherit());
+    let status = cmd.run() or let e in {
+        error_msg("failed to run koralc test: \(e.message())");
+        return 1;
+    };
+    return status.code() or else 1;
+};

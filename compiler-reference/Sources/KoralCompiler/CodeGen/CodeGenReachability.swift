@@ -47,7 +47,11 @@ extension CodeGen {
         // A body-bearing `let foreign` is a C ABI export: the C side calls it
         // through koral_exports.h, invisible to the Koral call graph
         // (cffi-design.md §B). Always a root.
-        isRoot = declName == "main" || Self.isDropGlueName(declName)
+        let entryRoot = testMode
+          ? context.isTestRoot(function.identifier.defId)
+              || declName == "__koral_test_main"
+          : declName == "main"
+        isRoot = entryRoot || Self.isDropGlueName(declName)
           || isForeignFunctionDefId(function.identifier.defId)
       }
       if isRoot {

@@ -6,9 +6,18 @@ import Foundation
 /// on global mutable state and to support parallel compilation.
 public final class CompilerContext: @unchecked Sendable {
     public private(set) var defIdMap: DefIdMap
+    private var testRootDefIds: Set<DefId> = []
 
     public init(defIdMap: DefIdMap = DefIdMap()) {
         self.defIdMap = defIdMap
+    }
+
+    public func markTestRoot(_ defId: DefId) {
+        testRootDefIds.insert(defId)
+    }
+
+    public func isTestRoot(_ defId: DefId) -> Bool {
+        testRootDefIds.contains(defId)
     }
 
     // MARK: - DefIdMap Queries

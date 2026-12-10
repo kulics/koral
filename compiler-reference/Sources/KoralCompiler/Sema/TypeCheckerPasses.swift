@@ -315,19 +315,26 @@ extension TypeChecker {
   public func check() throws -> TypeCheckerOutput {
     switch self.ast {
     case .program(let allNodes):
+      // Enable diagnostic collection before parser-surface validation.
+      instantiationRequests.removeAll()
+      collectErrors = true
+      clearDiagnostics()
+
+      let normalized: [GlobalNode]
+      var testDeclarations: [TestDeclarationRecord] = []
+      do {
+        normalized = try normalizeTestDeclarations(
+          allNodes, records: &testDeclarations)
+      } catch let error as SemanticError {
+        try? handleError(error)
+        throw diagnosticCollector
+      }
       // 从 GlobalNode 中过滤出非 using 声明的节点
-      let declarations = allNodes.filter { node in
+      let declarations = normalized.filter { node in
         if case .usingDeclaration = node { return false }
         return true
       }
       
-      // Clear any previous state
-      instantiationRequests.removeAll()
-
-      // Enable diagnostic collection for multi-error reporting
-      collectErrors = true
-      clearDiagnostics()
-
       // === PASS 1: Collect all type definitions using NameCollector ===
       // NameCollector collects all types, traits, and function names,
       // allocates DefIds for each definition.
@@ -335,7 +342,7 @@ extension TypeChecker {
       // Run NameCollector
       var nameCollectorOutput: NameCollectorOutput?
       do {
-        let output = try runNameCollector(allNodes: allNodes, declarations: declarations)
+        let output = try runNameCollector(allNodes: normalized, declarations: declarations)
         nameCollectorOutput = output
         // Store the NameCollector output for potential use by later passes
         self.nameCollectorOutput = output
@@ -352,7 +359,7 @@ extension TypeChecker {
       if hasCollectedErrors {
         throw diagnosticCollector
       }
-      
+
       // TRAIT NAMES must be bound BEFORE TypeResolver: a signature like
       // `given[T Any] Stack[T] as Default` resolves its trait name while its
       // signature is collected. Binding afterwards is what made std's
@@ -394,6 +401,7 @@ extension TypeChecker {
         } catch let error as SemanticError {
           try? handleError(error)
         }
+        try validateTestDeclarationSignatures(testDeclarations)
         do {
           let output = try runBodyChecker(typeResolverOutput: typeResolverOutput)
           // Store the BodyChecker output for potential use by later stages
@@ -456,6 +464,134 @@ extension TypeChecker {
         conformanceWitnesses: conformanceWitnesses,
         context: context
       )
+    }
+  }
+
+  /// Strip the parser-only marker after checking every declaration constraint
+  /// that must be independent of the resolved `Test`/`Result` identities.
+  private func normalizeTestDeclarations(
+    _ nodes: [GlobalNode],
+    records: inout [TestDeclarationRecord]
+  ) throws -> [GlobalNode] {
+    var normalized: [GlobalNode] = []
+    for (index, node) in nodes.enumerated() {
+      guard case .testDeclaration(
+        let declaration, let explicitAccess, let forbiddenModifiers, let testSpan
+      ) = node else {
+        normalized.append(node)
+        continue
+      }
+
+      normalized.append(declaration)
+      if let modifier = forbiddenModifiers.first {
+        throw SemanticError(
+          .generic("'#test' function declaration cannot be '\(modifier)'"),
+          span: testSpan)
+      }
+      guard case .globalFunctionDeclaration(
+        let name, let typeParameters, let parameters, let returnType, _, _,
+        let isUnsafe, let span, let nameSpan
+      ) = declaration else {
+        throw SemanticError(
+          .generic("'#test' must be followed by a 'let' function declaration"),
+          span: testSpan)
+      }
+      if name == "main" {
+        throw SemanticError(
+          .generic("'#test' function cannot be named 'main'"),
+          span: nameSpan)
+      }
+      if let explicitAccess {
+        throw SemanticError(
+          .generic("'#test' function '\(name)' cannot have access modifier '\(explicitAccess)'"),
+          span: span)
+      }
+      if !typeParameters.isEmpty {
+        throw SemanticError(
+          .generic("'#test' function '\(name)' cannot be generic"),
+          span: nameSpan)
+      }
+      if isUnsafe {
+        throw SemanticError(
+          .generic("'#test' function '\(name)' cannot be 'unsafe'"),
+          span: nameSpan)
+      }
+      guard parameters.count == 1 else {
+        throw SemanticError(
+          .generic("'#test' function '\(name)' must have exactly one parameter"),
+          span: span)
+      }
+      records.append(TestDeclarationRecord(
+        node: declaration,
+        name: name,
+        parameters: parameters,
+        returnType: returnType,
+        sourceInfo: nodeSourceInfoMap[index],
+        span: span,
+        nameSpan: nameSpan
+      ))
+    }
+    return normalized
+  }
+
+  private func validateTestDeclarationSignatures(
+    _ declarations: [TestDeclarationRecord]
+  ) throws {
+    for declaration in declarations {
+      let info = declaration.sourceInfo
+      let oldFileName = currentFileName
+      let oldSourceFile = currentSourceFile
+      let oldModulePath = currentModulePath
+      let oldPackageID = currentPackageID
+      let oldTestMode = currentTestMode
+      currentFileName = info?.sourceFile ?? userFileName
+      currentSourceFile = info?.sourceFile ?? userFileName
+      currentModulePath = info?.modulePath ?? []
+      currentPackageID = info?.packageID ?? ""
+      currentTestMode = info?.testMode ?? false
+      defer {
+        currentFileName = oldFileName
+        currentSourceFile = oldSourceFile
+        currentModulePath = oldModulePath
+        currentPackageID = oldPackageID
+        currentTestMode = oldTestMode
+      }
+
+      let parameterType: Type
+      let returnType: Type
+      do {
+        parameterType = try resolveTypeNode(declaration.parameters[0].type)
+        returnType = try resolveTypeNode(declaration.returnType)
+      } catch {
+        continue
+      }
+
+      let isTestingType: Bool
+      if case .structure(let defId) = parameterType {
+        isTestingType = defIdMap.getModulePath(defId) == ["Std", "Testing"]
+          && defIdMap.getName(defId) == "Test"
+      } else {
+        isTestingType = false
+      }
+      if !isTestingType {
+        try handleError(SemanticError(
+          .generic("'#test' function '\(declaration.name)' parameter type must be 'std/testing.Test'"),
+          span: declaration.parameters[0].type.span))
+      }
+
+      if stdResultInner(returnType) != .void {
+        try handleError(SemanticError(
+          .generic("'#test' function '\(declaration.name)' return type must be exactly 'Result[Void]'"),
+          span: declaration.returnType.span))
+      }
+
+      let defId = defIdMap.lookup(
+        modulePath: currentModulePath,
+        name: declaration.name,
+        sourceFile: nil)
+      if let defId, isTestingType, stdResultInner(returnType) == .void {
+        context.markTestRoot(defId)
+      }
     }
   }
   
@@ -1319,6 +1455,8 @@ extension TypeChecker {
   /// - Parameter isStdLib: Whether this declaration is from the standard library
   func collectTypeDefinition(_ decl: GlobalNode, isStdLib: Bool = false) throws {
     switch decl {
+    case .testDeclaration(let declaration, _, _, _):
+      try collectTypeDefinition(declaration, isStdLib: isStdLib)
     case .usingDeclaration, .compileTimeLetDeclaration:
       // Using declarations are handled separately, skip here
       return
@@ -3442,6 +3580,8 @@ extension TypeChecker {
     }
 
     switch decl {
+    case .testDeclaration(let declaration, _, _, _):
+      return try checkGlobalDeclaration(declaration)
     case .usingDeclaration:
       // Using declarations are handled separately, skip here
       return nil

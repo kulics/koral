@@ -1,0 +1,253 @@
+using "std" { ... };
+using "std/os" { Path, create_temp_dir, path_exists, remove_dir_all };
+
+#if test then {
+    using "./testing_test.koral";
+};
+
+/// A failed `#expect` with the source location of the expectation.
+public type sendable TestFailure(
+    private file: String,
+    private line: Int,
+    private column: Int,
+    private detail: String,
+);
+
+/// Error conformance carrying a stable source location and detail.
+given TestFailure: Error {
+    /// Render the failure, including file, line and column when present.
+    public message(self): String = {
+        if self.file.is_empty() then {
+            return self.detail;
+        };
+        let mutable out = StringBuilder.new();
+        out.push_string(self.file);
+        out.push_byte(':');
+        out.push_string(self.line.to_string());
+        out.push_byte(':');
+        out.push_string(self.column.to_string());
+        out.push_string(": ");
+        out.push_string(self.detail);
+        return out.to_string();
+    };
+
+    /// Return no cause for a root expectation failure.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// A control result that tells the test runner a case was skipped.
+public type sendable TestSkipped(private reason: String);
+
+/// Error conformance used by the runner to distinguish skip from failure.
+given TestSkipped: Error {
+    /// Return the user-provided skip reason.
+    public message(self): String = self.reason;
+
+    /// Return no cause for a root skip result.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+private type mutable TestState(
+    name: String,
+    mutable logs: List[String],
+    mutable cleanups: List[() -> Result[Void]],
+    mutable child_failed: Bool,
+    mutable verbose_mode: Bool,
+    mutable cleanup_running: Bool,
+    mutable cleanup_registration_failure: Option[String],
+);
+
+/// Per-test context supplied to a `#test` function.
+public type mutable Test(private state: TestState);
+
+private type TestOutcome {
+    Pass(),
+    Skip(reason: String),
+    Fail(reason: String),
+};
+
+private let run_cleanup(test: Test): Option[String] = {
+    let mutable first_failure = Option[String].None();
+    test.state.cleanup_running = true;
+    defer {
+        test.state.cleanup_running = false;
+    };
+    while not test.state.cleanups.is_empty() then {
+        let action = test.state.cleanups.pop().unwrap();
+        when action() in {
+            .Ok(_) then {},
+            .Error(e) then {
+                if first_failure is .None() then {
+                    first_failure = Option[String].Some(
+                        "cleanup failed: " + e.message(),
+                    );
+                };
+            },
+        };
+    };
+    when test.state.cleanup_registration_failure in {
+        .Some(message) then {
+            if first_failure is .None() then {
+                first_failure = Option[String].Some(message);
+            };
+        },
+        .None() then {},
+    };
+    return first_failure;
+};
+
+private let classify_result(test: Test, result: Result[Void]): TestOutcome = {
+    let cleanup_failure = run_cleanup(test);
+    if test.state.child_failed then {
+        return when cleanup_failure in {
+            .Some(message) then TestOutcome.Fail(
+                "one or more subtests failed; " + message,
+            ),
+            .None() then TestOutcome.Fail("one or more subtests failed"),
+        };
+    };
+    return when result in {
+        .Ok(_) then when cleanup_failure in {
+            .Some(message) then TestOutcome.Fail(message),
+            .None() then TestOutcome.Pass(),
+        },
+        .Error(error) then {
+            if error is skipped: TestSkipped then {
+                return when cleanup_failure in {
+                    .Some(message) then TestOutcome.Fail(message),
+                    .None() then TestOutcome.Skip(skipped.reason),
+                };
+            };
+            let reason = when cleanup_failure in {
+                .Some(message) then error.message() + "; " + message,
+                .None() then error.message(),
+            };
+            return TestOutcome.Fail(reason);
+        },
+    };
+};
+
+private let report_outcome(test: Test, outcome: TestOutcome): Bool = {
+    when outcome in {
+        .Pass() then {
+            if test.state.verbose_mode then {
+                println("PASS " + test.name());
+                for message in test.state.logs then {
+                    println("  " + message);
+                };
+            };
+            true
+        },
+        .Skip(reason) then {
+            if test.state.verbose_mode then {
+                println("SKIP " + test.name() + ": " + reason);
+                for message in test.state.logs then {
+                    println("  " + message);
+                };
+            };
+            true
+        },
+        .Fail(reason) then {
+            eprintln("FAIL " + test.name() + ": " + reason);
+            for message in test.state.logs then {
+                eprintln("  " + message);
+            };
+            false
+        },
+    }
+};
+
+private let make_test(name: String, verbose: Bool): Test = Test(
+    TestState(
+        name,
+        List[String].new(),
+        List[() -> Result[Void]].new(),
+        false,
+        verbose,
+        false,
+        Option[String].None(),
+    ),
+);
+
+/// Compiler-facing entry used by synthesized test mains.
+protected let __koral_run_test_entry(
+    name: String,
+    body: (Test) -> Result[Void],
+    verbose: Bool,
+): Bool = {
+    let test = make_test(name, verbose);
+    let result = body(test);
+    return report_outcome(test, classify_result(test, result));
+};
+
+/// Compiler-facing lowering target for `#expect`.
+protected let __expect(
+    condition: Bool,
+    message: String,
+    file: String,
+    line: Int,
+    column: Int,
+): Result[Void] = {
+    if condition then {
+        return Result[Void].Ok({});
+    };
+    let detail = if message.is_empty() then "expectation failed" else message;
+    return Result[Void].Error(TestFailure(file, line, column, detail));
+};
+
+/// Return a passing test result.
+public let pass(): Result[Void] = Result[Void].Ok({});
+
+/// Return a failing test result.
+public let fail(message: String): Result[Void] =
+    Result[Void].Error(TestFailure("", 0, 0, message));
+
+/// Mark the current test as skipped.
+public let skip(reason: String): Result[Void] = Result[Void].Error(TestSkipped(reason));
+
+/// Per-test runner operations and fixture lifecycle.
+given Test {
+    /// Return the complete name used by the runner.
+    public name(self): String = self.state.name;
+
+    /// Add a buffered log line to this test.
+    public log(self, message: String): Void = {
+        self.state.logs.push(message);
+    };
+
+    /// Run one named subtest. A failed subtest also fails its parent.
+    public run(self, name: String, body: (Test) -> Result[Void]): Bool = {
+        let child = make_test(self.state.name + "/" + name, self.state.verbose_mode);
+        let result = body(child);
+        let passed = report_outcome(child, classify_result(child, result));
+        if not passed then {
+            self.state.child_failed = true;
+        };
+        return passed;
+    };
+
+    /// Register a LIFO cleanup action for the end of this test.
+    public cleanup(self, action: () -> Result[Void]): Void = {
+        if self.state.cleanup_running then {
+            if self.state.cleanup_registration_failure is .None() then {
+                self.state.cleanup_registration_failure = Option[String].Some(
+                    "cleanup registered another cleanup action while cleanup was running",
+                );
+            };
+            return;
+        };
+        self.state.cleanups.push(action);
+    };
+
+    /// Create a unique temporary directory owned by this test.
+    public temp_dir(self): Result[Path] = {
+        if self.state.cleanup_running then {
+            return Result[Path].Error(
+                "temporary directory cannot be created while cleanup is running",
+            );
+        };
+        let path = create_temp_dir("", prefix = "koral-test-") or return;
+        self.cleanup(() => remove_dir_all(path));
+        return Result[Path].Ok(path);
+    };
+};

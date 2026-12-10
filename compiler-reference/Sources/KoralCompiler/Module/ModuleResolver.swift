@@ -269,6 +269,9 @@ public class ModuleInfo {
     public var mergedSubmodules: [String] = []
     /// 是否为外部模块
     public let isExternal: Bool
+    /// True only for the root target of a test compilation. Merged files in
+    /// this module inherit the context; independently imported modules do not.
+    public let testMode: Bool
 
     /// 已解析的 AST 节点（来自当前模块和所有已合并子模块）
     /// 每个元组包含 (节点, 来源文件路径)
@@ -290,12 +293,14 @@ public class ModuleInfo {
         path: [String],
         entryFile: String,
         isExternal: Bool = false,
-        symbolKey: String = ""
+        symbolKey: String = "",
+        testMode: Bool = false
     ) {
         self.path = path
         self.entryFile = entryFile
         self.isExternal = isExternal
         self.symbolKey = symbolKey
+        self.testMode = testMode
     }
 
     /// 模块的完整路径字符串
@@ -386,6 +391,9 @@ public class CompilationUnit {
 /// (§5.4). Loading a module therefore means following its imports, which is
 /// also what makes a cycle detectable: the cycle is in the load stack.
 public class ModuleResolver {
+    /// Test condition is target-local rather than an ambient resolver flag.
+    public var testMode = false
+    public var testRootModuleName: String?
     /// 标准库路径
     private var stdLibPath: String?
 
@@ -454,7 +462,8 @@ public class ModuleResolver {
                 sourceTag: "single",
                 entryFile: absolutePath,
                 packageRoot: URL(fileURLWithPath: absolutePath).deletingLastPathComponent().path
-            )
+            ),
+            testMode: testMode
         )
 
         let unit = CompilationUnit()
@@ -486,7 +495,8 @@ public class ModuleResolver {
             path: spec.pathSegments,
             entryFile: spec.entryFile,
             isExternal: false,
-            symbolKey: spec.symbolKey
+            symbolKey: spec.symbolKey,
+            testMode: testMode && spec.fullName == testRootModuleName
         )
         module.spec = spec
         module.owner = spec.owner
@@ -546,7 +556,9 @@ public class ModuleResolver {
         let parser = Parser(
             lexer: lexer,
             targetOS: BuildTarget.osAtom,
-            targetArch: BuildTarget.archAtom
+            targetArch: BuildTarget.archAtom,
+            testMode: module.testMode,
+            testSourceFile: packageRelativeTestSource(file, module: module)
         )
 
         let ast: ASTNode
@@ -585,6 +597,66 @@ public class ModuleResolver {
         for node in nonUsingNodes {
             module.globalNodes.append((node: node, sourceFile: file))
         }
+    }
+
+    private func packageRelativeTestSource(_ file: String, module: ModuleInfo) -> String {
+        let absolute = URL(fileURLWithPath: file).standardizedFileURL
+        if let owner = module.owner {
+            let root = URL(fileURLWithPath: owner.manifest.packageRoot).standardizedFileURL
+            let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+            if absolute.path.hasPrefix(prefix) {
+                return String(absolute.path.dropFirst(prefix.count))
+                  .replacingOccurrences(of: "\\", with: "/")
+            }
+        }
+        return absolute.lastPathComponent.replacingOccurrences(of: "\\", with: "/")
+    }
+
+    /// Add the compiler-owned entry point for one test-mode root module.
+    public func installTestMain(_ module: ModuleInfo) throws {
+        var source = """
+        let __koral_test_main(): Int = {
+            let argv = args();
+            let selected = if argv.count() > 1 then argv[1] else "all";
+            let verbose = argv.count() > 2 and argv[2] == "1";
+            let mutable failed = false;
+
+        """
+        var index = 0
+        for (node, _) in module.globalNodes {
+            guard case .testDeclaration(let declaration, _, _, _) = node,
+                  case .globalFunctionDeclaration(let name, _, _, _, _, _, _, _, _) = declaration
+            else {
+                continue
+            }
+            let displayName = modulePathToUsingSpecifier(module.path) + "/" + name
+            source += """
+                if selected == "all" or selected == "\(index)" then {
+                    if not __koral_run_test_entry("\(displayName)", \(name), verbose) then { failed = true; };
+                };
+
+            """
+            index += 1
+        }
+        source += """
+            return if failed then 1 else 0;
+        };
+        """
+
+        let lexer = Lexer(
+            input: source,
+            start: SourceLocation(line: 1, column: 1, fileName: module.entryFile))
+        let parser = Parser(
+            lexer: lexer,
+            targetOS: BuildTarget.osAtom,
+            targetArch: BuildTarget.archAtom,
+            testMode: true,
+            testSourceFile: packageRelativeTestSource(module.entryFile, module: module))
+        let ast = try parser.parse()
+        guard case .program(let nodes) = ast, nodes.count == 1 else {
+            throw ModuleError.invalidModulePath(module.entryFile)
+        }
+        module.globalNodes.append((node: nodes[0], sourceFile: module.entryFile))
     }
 
     /// 解析 using 声明

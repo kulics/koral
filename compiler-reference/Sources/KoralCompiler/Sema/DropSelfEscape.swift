@@ -103,6 +103,12 @@ private func dropSelfEscapeSpanIn(_ expr: ExpressionNode, inLambda: Bool) -> Sou
   case .orReturnExpression(let operand, _):
     return dropSelfEscapeSpanIn(operand, inLambda: inLambda)
 
+  case .expectExpression(let condition, let message, _, _, _, _):
+    if let span = dropSelfEscapeSpanIn(condition, inLambda: inLambda) {
+      return span
+    }
+    return message.flatMap { dropSelfEscapeSpanIn($0, inLambda: inLambda) }
+
   case .isExpression(let subject, _, _),
        .isNotExpression(let subject, _, _):
     return dropSelfEscapeSpanIn(subject, inLambda: inLambda)

@@ -23,6 +23,7 @@ public type mutable NameCollector(
     mutable private_top_level_names: Dict[String, Dict[String, SourceSpan]],
     // 本次冲突的诊断锚点（check_top_level_name_conflict 置位，调用方取用）。
     mutable duplicate_anchor: Option[SourceSpan],
+    mutable current_node_is_test: Bool,
 );
 
 given NameCollector {
@@ -38,6 +39,7 @@ given NameCollector {
             Dict[String, SourceSpan].new(),
             Dict[String, Dict[String, SourceSpan]].new(),
             Option[SourceSpan].None(),
+            false,
         );
     };
 
@@ -53,6 +55,7 @@ given NameCollector {
             Dict[String, SourceSpan].new(),
             Dict[String, Dict[String, SourceSpan]].new(),
             Option[SourceSpan].None(),
+            false,
         );
     };
 
@@ -76,11 +79,13 @@ given NameCollector {
             self.module_path = pair.second;
             self.source_file = pair.first.source_file;
             self.package_id = pair.first.package_id;
+            self.current_node_is_test = pair.first.is_test;
             self.collect_decl(pair.first.decl);
         };
         self.module_path = saved_module_path;
         self.source_file = saved_source_file;
         self.package_id = saved_package_id;
+        self.current_node_is_test = false;
     };
 
     private make_var_symbol(
@@ -244,7 +249,8 @@ given NameCollector {
                         };
                         anchor = when anchor in {
                             .Some(best) then Option[SourceSpan].Some(
-                                if self.span_is_later(best, candidate) then best else candidate,
+                                if self.span_is_later(best, candidate) then best
+                                else candidate,
                             ),
                             .None() then Option[SourceSpan].Some(candidate),
                         };
@@ -484,7 +490,10 @@ given NameCollector {
                     // `*Self` fields (or mutual `*Other` pointers between
                     // foreign structs) must see it as foreign. The real field
                     // list replaces this placeholder at type-check time.
-                    self.context.set_foreign_struct_fields(def_id, List[StructField].new());
+                    self.context.set_foreign_struct_fields(
+                        def_id,
+                        List[StructField].new(),
+                    );
                 };
                 self.global_scope.define_scoped_type(self.module_path, name, t);
             },
@@ -548,6 +557,9 @@ given NameCollector {
                 );
                 if is_unsafe then {
                     context.record_unsafe_def(def_id);
+                };
+                if self.current_node_is_test then {
+                    context.record_test_def(def_id);
                 };
                 let sym = Symbol(def_id, Type.Unknown(), SymbolKind.Function());
                 self.global_scope.define(self.context, sym);

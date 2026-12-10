@@ -1,4 +1,3 @@
-
 // The reserved name the flow payload symbol is bound under inside an
 // `and then .member()` chain. `FlowReceiver` resolves to it, so no user-visible
 // identifier is involved -- a chain's arguments can still name anything else.
@@ -8,7 +7,9 @@ given TypeChecker {
     dispatches_via_trait_object(self, receiver_type: Type): Bool = {
         return when receiver_type in {
             .TraitObject(...) then true,
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.dispatches_via_trait_object(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.dispatches_via_trait_object(
+                inner,
+            ),
             .MutableBorrowedReferenceType(inner) then self.dispatches_via_trait_object(
                 inner,
             ),
@@ -19,7 +20,9 @@ given TypeChecker {
     trait_object_dispatch_type(self, receiver_type: Type): Option[Type] = {
         return when receiver_type in {
             .TraitObject(...) then Option[Type].Some(receiver_type),
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_dispatch_type(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_dispatch_type(
+                inner,
+            ),
             .MutableBorrowedReferenceType(inner) then self.trait_object_dispatch_type(
                 inner,
             ),
@@ -42,7 +45,9 @@ given TypeChecker {
         trait_name: String,
     ): Type = {
         let normalized = when receiver_type in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_dispatch_type(inner) or else inner,
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_dispatch_type(
+                inner,
+            ) or else inner,
             .MutableBorrowedReferenceType(inner) then self.trait_object_dispatch_type(
                 inner,
             ) or else inner,
@@ -51,14 +56,15 @@ given TypeChecker {
         // 身份比较用调用方携带的 DefId（2026-11-14）：名字回查在同名 trait
         // 下会比错声明。名字只作显示。
         let requested_trait_id = if trait_def_id.is_valid() then trait_def_id
-            else self.trait_def_id_by_name(trait_name);
+        else self.trait_def_id_by_name(trait_name);
         return when normalized in {
             .TraitObject(existing_trait_def_id, existing_args, _) then {
                 if existing_trait_def_id == requested_trait_id then Type.TraitObject(
                     existing_trait_def_id,
                     existing_args,
                     self.context().is_sendable_type(normalized),
-                ) else self.canonical_trait_object_type_for_id(
+                )
+                else self.canonical_trait_object_type_for_id(
                     requested_trait_id,
                     trait_name,
                 )
@@ -112,7 +118,8 @@ given TypeChecker {
                             .TypeVar(_) then "Int",
                             _ then type_to_string(typed_op.expr_type),
                         };
-                        let flow_name = if default_expr is .FlowBindExpr(_, _, _) then "or let" else "or else";
+                        let flow_name = if default_expr is .FlowBindExpr(_, _, _) then "or let"
+                        else "or else";
                         self.push_diagnostic(
                             "'\(flow_name)' can only be used with Option or Result types, got '\(operand_type_name)'",
                             span,
@@ -454,7 +461,8 @@ given TypeChecker {
                 ) then {
                     if not self.is_aborted_call_poison(typed_op) then {
                         let operand_type_name = type_to_string(typed_op.expr_type);
-                        let flow_name = if transform_expr is .FlowBindExpr(_, _, _) then "and let" else "and then";
+                        let flow_name = if transform_expr is .FlowBindExpr(_, _, _) then "and let"
+                        else "and then";
                         self.push_diagnostic(
                             "'\(flow_name)' can only be used with Option or Result types, got '\(operand_type_name)'",
                             span,
@@ -710,9 +718,7 @@ given TypeChecker {
                 let pattern_subject_type = if needs_raw_subject then {
                     typed_subj.expr_type
                 } else when typed_subj.expr_type in {
-                    .MutableReferenceType(inner) or .ReferenceType(inner) or .BorrowedReferenceType(inner)
-                    or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-                    or .MutableWeakReferenceType(inner) then inner,
+                    .MutableReferenceType(inner) or .ReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
                     .GenericParameter(name) then scope.lookup_type(name) or else typed_subj.expr_type,
                     _ then typed_subj.expr_type,
                 };
@@ -797,7 +803,8 @@ given TypeChecker {
                             arm.body,
                         ) then Option[Type].None()
                         else when result_type in {
-                            .Unknown() or .TypeVar(_) or .NeverType() then Option[Type].None(),
+                            .Unknown() or .TypeVar(_) or .NeverType() then Option[Type].None(
+                            ),
                             _ then Option[Type].Some(result_type),
                         },
                     };
@@ -1036,7 +1043,10 @@ given TypeChecker {
                         lambda_scope,
                     );
                     let inferred_return_type = self.storage.function_return_context.inferred_return_type;
-                    let captures = self.validate_lambda_captures(typed_params, typed_body);
+                    let captures = self.validate_lambda_captures(
+                        typed_params,
+                        typed_body,
+                    );
                     // 闭包 sendable 判定（concurrency-design.md §派生规则 5）。
                     let expected_sendable = when expected in {
                         .Some(et) then when et in {
@@ -1203,7 +1213,8 @@ given TypeChecker {
                 let type_name = self.context().get_template_name(def_id) or else {
                     self.context().get_name(def_id) or else ""
                 };
-                let receiver_type_args = self.context().get_type_arguments(def_id) or else List[Type].new();
+                let receiver_type_args = self.context().get_type_arguments(def_id) or else List[Type].new(
+                );
                 Pair[String, List[Type]](type_name, receiver_type_args)
             },
         };
@@ -1752,8 +1763,14 @@ given TypeChecker {
                                         ) and not self.is_unresolved_expr_type(
                                             typed_then.expr_type,
                                         ) and not self.is_unresolved_expr_type(else_t) and not then_is_never and not else_is_never then {
-                                            let then_is_ref_like = type_is_counted_handle(typed_then.expr_type) or type_is_raw_pointer(typed_then.expr_type);
-                                            let else_is_ref_like = type_is_counted_handle(else_t) or type_is_raw_pointer(else_t);
+                                            let then_is_ref_like = type_is_counted_handle(
+                                                typed_then.expr_type,
+                                            ) or type_is_raw_pointer(
+                                                typed_then.expr_type,
+                                            );
+                                            let else_is_ref_like = type_is_counted_handle(
+                                                else_t,
+                                            ) or type_is_raw_pointer(else_t);
                                             if else_is_ref_like and not then_is_ref_like then {
                                                 current_else = .Some(
                                                     self.adapt_expr_to_expected_type_at(
@@ -2021,7 +2038,11 @@ given TypeChecker {
     ): TypedExpr = {
         // 可调用值的重建可能带环境（如绑定 receiver），无法证明无捕获：
         // 按「存疑即 false」低报 sendable（concurrency-design.md §派生规则 5）。
-        let lambda_type = self.build_function_type_from_params(params, body.expr_type, false);
+        let lambda_type = self.build_function_type_from_params(
+            params,
+            body.expr_type,
+            false,
+        );
         return make_typed_expr(
             TypedExprKind.LambdaExpr(params, body.expr_type, body),
             lambda_type,
@@ -2324,7 +2345,10 @@ given TypeChecker {
                         .PointerType(inner) or .MutablePointerType(inner) then {
                             let segment_type = self.resolve_member_type_ref(inner, seg);
                             if segment_type is not .Unknown() then {
-                                self.require_unsafe_operation(expr, unsafe_member_message);
+                                self.require_unsafe_operation(
+                                    expr,
+                                    unsafe_member_message,
+                                );
                             };
                             if segment_type is .Unknown() then {
                                 // 指针自有方法（Ptr 扩展）是唯一能穿过指针的
@@ -2772,11 +2796,7 @@ given TypeChecker {
                     };
                     // 调用家族准入（unsafe-design.md §B1/B2）：被调身份在
                     // callee 上（方法符号 / 需求 DefId）。
-                    self.gate_unsafe_call_callee_at(
-                        callee,
-                        method_name,
-                        expr_span(expr),
-                    );
+                    self.gate_unsafe_call_callee_at(callee, method_name, expr_span(expr));
                     make_typed_expr(
                         TypedExprKind.Call(callee, typed_args),
                         final_ret_type,
@@ -2815,18 +2835,17 @@ given TypeChecker {
                         // 判定除签名自参外，再认「该 trait 的工具方法」——工具
                         // 方法的签名自参常写在 trait 的 Self 上，只看接收者签名
                         // 会漏判、掉进按名的静态解析（选到同名的另一把工具）。
-                        let qmc_any_trait_def = self.trait_def_id_of(trait_name) or else def_id_invalid();
+                        let qmc_any_trait_def = self.trait_def_id_of(trait_name) or else def_id_invalid(
+                        );
                         let qmc_is_tool_of_trait = self.trait_tool_method_def_id(
                             qmc_any_trait_def,
                             method_name,
                         ).is_valid();
-                        if (not args.is_empty()) and (
-                            qmc_is_tool_of_trait or self.qualified_method_has_receiver(
-                                qmc_any_trait_def,
-                                method_name,
-                                base_type,
-                            )
-                        ) then {
+                        if (not args.is_empty()) and (qmc_is_tool_of_trait or self.qualified_method_has_receiver(
+                            qmc_any_trait_def,
+                            method_name,
+                            base_type,
+                        )) then {
                             let mutable rest_args = List[Expr].new();
                             for pair in args.lazy().enumerate() then {
                                 if pair.first > 0 then {
@@ -2975,7 +2994,8 @@ given TypeChecker {
                 // 需求走需求 DefId；工具方法退到工具**源声明** DefId
                 // （type_checker_members 的同名助手）——占位符带对身份，
                 // mono 的同源偏好才能选中「指定 trait」的那把工具。
-                let qmc_trait_def_id = self.trait_def_id_of(trait_name) or else def_id_invalid();
+                let qmc_trait_def_id = self.trait_def_id_of(trait_name) or else def_id_invalid(
+                );
                 let qmc_req_def_id = self.trait_method_def_id_of(trait_type, method_name);
                 let qmc_method_def_id = if qmc_req_def_id.is_valid() then {
                     qmc_req_def_id
@@ -2994,11 +3014,7 @@ given TypeChecker {
                     method_symbol.symbol_type,
                 );
                 // 调用家族准入（unsafe-design.md §B1）：限定调用判需求 DefId。
-                self.gate_unsafe_call_callee_at(
-                    callee,
-                    method_name,
-                    expr_span(expr),
-                );
+                self.gate_unsafe_call_callee_at(callee, method_name, expr_span(expr));
                 make_typed_expr(TypedExprKind.Call(callee, typed_args), qmc_ret_type)
             },
             .QualifiedGenericMethodCall(base, trait_type_node, method_type_args, method_name, args, span) then {
@@ -3199,11 +3215,7 @@ given TypeChecker {
                     method_symbol.symbol_type,
                 );
                 // 调用家族准入（unsafe-design.md §B1）：限定泛型调用判需求 DefId。
-                self.gate_unsafe_call_callee_at(
-                    callee,
-                    method_name,
-                    expr_span(expr),
-                );
+                self.gate_unsafe_call_callee_at(callee, method_name, expr_span(expr));
                 make_typed_expr(TypedExprKind.Call(callee, typed_args), qgmc_ret_type)
             },
             .GenericInstantiation(base, type_args, inst_span) then {
@@ -3241,8 +3253,12 @@ given TypeChecker {
                 // A hidden template is undeclared here (§3.3): it must take
                 // the generic-instantiation objection below, exactly as a
                 // spelling that names nothing does.
-                let struct_tpl_id = self.storage.generic_templates.lookup_struct_def_id(base);
-                let enum_tpl_id = self.storage.generic_templates.lookup_enum_def_id(base);
+                let struct_tpl_id = self.storage.generic_templates.lookup_struct_def_id(
+                    base,
+                );
+                let enum_tpl_id = self.storage.generic_templates.lookup_enum_def_id(
+                    base,
+                );
                 let visible_struct_tpl = struct_tpl_id.is_valid() and not self.is_def_hidden_by_access(
                     struct_tpl_id,
                 );
@@ -3306,8 +3322,12 @@ given TypeChecker {
                                 Option[Type].Some(Type.IntType()),
                                 Option[SourceSpan].None(),
                             );
-                            if not self.same_expr_type(typed_index.expr_type, Type.IntType())
-                            and not self.is_unresolved_expr_type(typed_index.expr_type) then {
+                            if not self.same_expr_type(
+                                typed_index.expr_type,
+                                Type.IntType(),
+                            ) and not self.is_unresolved_expr_type(
+                                typed_index.expr_type,
+                            ) then {
                                 self.push_expr_diagnostic(
                                     expr,
                                     self.type_mismatch_message(
@@ -3492,7 +3512,8 @@ given TypeChecker {
                             let index_expr = if args.is_empty() then make_typed_expr(
                                 TypedExprKind.IntegerLiteral("0"),
                                 Type.IntType(),
-                            ) else self.check_expr_scoped_ref(
+                            )
+                            else self.check_expr_scoped_ref(
                                 (args[0]),
                                 Option[Type].Some(Type.IntType()),
                                 scope,
@@ -3515,7 +3536,11 @@ given TypeChecker {
                             let mutable typed_args = List[TypedExpr].new();
                             for a in args then {
                                 typed_args.push(
-                                    self.check_expr_scoped_ref(a, Option[Type].None(), scope),
+                                    self.check_expr_scoped_ref(
+                                        a,
+                                        Option[Type].None(),
+                                        scope,
+                                    ),
                                 );
                             };
                             if wants_ref then self.resolve_builtin_subscript_as_reference(
@@ -3565,8 +3590,7 @@ given TypeChecker {
                     return self.empty_typed_block(Type.Unknown());
                 };
                 when expected_type in {
-                    .PointerType(_) or .MutablePointerType(_) or .ForeignFunctionType(_, _)
-                    then make_typed_expr(
+                    .PointerType(_) or .MutablePointerType(_) or .ForeignFunctionType(_, _) then make_typed_expr(
                         TypedExprKind.IntrinsicCall(
                             TypedIntrinsic.NullPtr(expected_type),
                         ),
@@ -3602,12 +3626,7 @@ given TypeChecker {
             .IntegerLiteral(value, lit_span) then {
                 let t = when expected in {
                     .Some(et) then when et in {
-                        .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType()
-                        or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type()
-                        or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type()
-                        or .WrappingInt64Type() or .WrappingUIntType() or .WrappingUInt8Type()
-                        or .WrappingUInt16Type() or .WrappingUInt32Type() or .WrappingUInt64Type()
-                        or .WrappingIntType() or .IntType() then et,
+                        .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type() or .WrappingUInt64Type() or .WrappingIntType() or .IntType() then et,
                         _ then Type.IntType(),
                     },
                     .None() then Type.IntType(),
@@ -3729,8 +3748,7 @@ given TypeChecker {
                                 TypedExprKind.Unary(op, typed_inner),
                                 Type.Unknown(),
                             )
-                        }
-                        else if not self.enforce_explicit_trait_requirement_with_context(
+                        } else if not self.enforce_explicit_trait_requirement_with_context(
                             typed_inner.expr_type,
                             self.lang_trait_def_id("BitNot"),
                             "BitNot",
@@ -3744,8 +3762,7 @@ given TypeChecker {
                             // generic parameter has no methods to try -- the
                             // bound complaint above is the whole story.
                             let unwrapped = when typed_inner.expr_type in {
-                                .ReferenceType(inner)
-                                or .MutableReferenceType(inner) then inner,
+                                .ReferenceType(inner) or .MutableReferenceType(inner) then inner,
                                 _ then typed_inner.expr_type,
                             };
                             if unwrapped is .GenericParameter(_) then make_typed_expr(
@@ -3759,7 +3776,8 @@ given TypeChecker {
                                 typed_inner,
                                 "bit_not",
                                 typed_inner.expr_type,
-                            ) else {
+                            )
+                            else {
                                 self.push_diagnostic(
                                     "Member 'bit_not' not found in type '\(self.display_type_name(typed_inner.expr_type))'",
                                     unary_span,
@@ -3769,8 +3787,7 @@ given TypeChecker {
                                     Type.Unknown(),
                                 )
                             }
-                        }
-                        else self.build_unary_method_call(
+                        } else self.build_unary_method_call(
                             typed_inner,
                             "bit_not",
                             typed_inner.expr_type,
@@ -3897,7 +3914,9 @@ given TypeChecker {
     ref_expr_inner_expected(self, expected: Option[Type]): Option[Type] = {
         return when expected in {
             .Some(et) then when et in {
-                .ReferenceType(inner_t) or .MutableReferenceType(inner_t) then Option[Type].Some(inner_t),
+                .ReferenceType(inner_t) or .MutableReferenceType(inner_t) then Option[Type].Some(
+                    inner_t,
+                ),
                 _ then Option[Type].None(),
             },
             .None() then Option[Type].None(),
@@ -4023,8 +4042,7 @@ given TypeChecker {
                 };
                 let typed_inner = self.check_expr_scoped_ref(inner, .None(), scope);
                 when typed_inner.expr_type in {
-                    .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_)
-                    or .MutableBorrowedReferenceType(_) then {
+                    .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) then {
                         return typed_inner;
                     },
                     _ then {},
@@ -4202,7 +4220,9 @@ given TypeChecker {
                 // `?expr` upgrades a weak reference to `Option[T]`.
                 let typed_inner = self.check_expr_scoped_ref(inner, .None(), scope);
                 let strong_type_opt = when typed_inner.expr_type in {
-                    .WeakReferenceType(t) or .MutableWeakReferenceType(t) then Option[Type].Some(t),
+                    .WeakReferenceType(t) or .MutableWeakReferenceType(t) then Option[Type].Some(
+                        t,
+                    ),
                     _ then Option[Type].None(),
                 };
                 let strong_type = strong_type_opt or else {
@@ -4250,9 +4270,7 @@ given TypeChecker {
                     self.require_unsafe_operation(expr, unsafe_deref_message);
                 };
                 let inner_t = when typed_inner.expr_type in {
-                    .MutableReferenceType(inner_ref) or .ReferenceType(inner_ref)
-                    or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref)
-                    or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) then {
+                    .MutableReferenceType(inner_ref) or .ReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) then {
                         when inner_ref in {
                             .TraitObject(...) then {
                                 self.push_expr_diagnostic(
@@ -4380,8 +4398,16 @@ given TypeChecker {
         return when expr in {
             .RefExpr(_, _, _) then self.check_ref_expr_ref(expr, expected, scope),
             .WeakrefExpr(_, _) then self.check_weakref_expr_ref(expr, expected, scope),
-            .PtrExpr(_, _, _) or .UpgradeExpr(_, _) then self.check_ptr_expr_ref(expr, expected, scope),
-            .DerefExpr(_, _) or .UnsafeDerefExpr(_, _) then self.check_deref_expr_ref(expr, expected, scope),
+            .PtrExpr(_, _, _) or .UpgradeExpr(_, _) then self.check_ptr_expr_ref(
+                expr,
+                expected,
+                scope,
+            ),
+            .DerefExpr(_, _) or .UnsafeDerefExpr(_, _) then self.check_deref_expr_ref(
+                expr,
+                expected,
+                scope,
+            ),
             _ then self.empty_typed_block(Type.Unknown()),
         };
     };
@@ -4393,9 +4419,7 @@ given TypeChecker {
         scope: Scope,
     ): TypedExpr = {
         return when expr in {
-            .Identifier(_, _) or .IntegerLiteral(...) or .FloatLiteral(...) or .StringLiteral(...)
-            or .RuneLiteral(...) or .BoolLiteral(...) or .NullLiteral(...) or .InterpolatedString(_, _)
-            or .CastExpr(_, _, _) or .Unary(_, _, _) then self.check_literal_pattern_expr_ref(
+            .Identifier(_, _) or .IntegerLiteral(...) or .FloatLiteral(...) or .StringLiteral(...) or .RuneLiteral(...) or .BoolLiteral(...) or .NullLiteral(...) or .InterpolatedString(_, _) or .CastExpr(_, _, _) or .Unary(_, _, _) then self.check_literal_pattern_expr_ref(
                 expr,
                 expected,
                 scope,
@@ -4406,7 +4430,11 @@ given TypeChecker {
                 expected,
                 scope,
             ),
-            .RefExpr(_, _, _) or .WeakrefExpr(_, _) or .PtrExpr(_, _, _) or .DerefExpr(_, _) then self.check_reference_expr_ref(expr, expected, scope),
+            .RefExpr(_, _, _) or .WeakrefExpr(_, _) or .PtrExpr(_, _, _) or .DerefExpr(_, _) then self.check_reference_expr_ref(
+                expr,
+                expected,
+                scope,
+            ),
             .UnsafeDerefExpr(_, _) then self.check_reference_expr_ref(
                 expr,
                 expected,
@@ -4450,15 +4478,21 @@ given TypeChecker {
             self.leave_current_span(outer_span);
         };
         let result = when expr in {
-            .Identifier(_, _) or .IntegerLiteral(...) or .FloatLiteral(...) or .StringLiteral(...)
-            or .RuneLiteral(...) or .BoolLiteral(...) or .NullLiteral(...) then self.check_basic_expr_ref(expr, expected, scope),
+            .Identifier(_, _) or .IntegerLiteral(...) or .FloatLiteral(...) or .StringLiteral(...) or .RuneLiteral(...) or .BoolLiteral(...) or .NullLiteral(...) then self.check_basic_expr_ref(
+                expr,
+                expected,
+                scope,
+            ),
             .InterpolatedString(_, _) then self.check_basic_expr_ref(
                 expr,
                 expected,
                 scope,
             ),
-            .CastExpr(_, _, _) or .Unary(_, _, _) or .IsExpr(...) or .IsNotExpr(_, _, _) or .RefExpr(_, _, _)
-            or .WeakrefExpr(_, _) or .PtrExpr(_, _, _) or .DerefExpr(_, _) or .UnsafeDerefExpr(_, _) then self.check_basic_expr_ref(expr, expected, scope),
+            .CastExpr(_, _, _) or .Unary(_, _, _) or .IsExpr(...) or .IsNotExpr(_, _, _) or .RefExpr(_, _, _) or .WeakrefExpr(_, _) or .PtrExpr(_, _, _) or .DerefExpr(_, _) or .UnsafeDerefExpr(_, _) then self.check_basic_expr_ref(
+                expr,
+                expected,
+                scope,
+            ),
             .UpgradeExpr(_, _) then self.check_reference_expr_ref(expr, expected, scope),
             .UnsafeExpr(block, _) then self.check_unsafe_expr_ref(block, expected, scope),
             .ArithmeticExpr(left, op, right, _) then self.check_arithmetic_expr_ref(
@@ -4546,11 +4580,24 @@ given TypeChecker {
                 lit_span,
             ),
             .Call(callee, args, _) then {
-                self.check_call_expr_ref(callee, args, expected, scope)
+                let compiler_test_entry = when callee in {
+                    .Identifier(name, _) then if name == "__expect" or name == "__koral_run_test_entry" then Option[String].Some(
+                        name,
+                    ) else Option[String].None(),
+                    _ then Option[String].None(),
+                };
+                when compiler_test_entry in {
+                    .Some(name) then self.check_compiler_test_entry_ref(
+                        name,
+                        callee,
+                        args,
+                        expected,
+                        scope,
+                    ),
+                    .None() then self.check_call_expr_ref(callee, args, expected, scope),
+                }
             },
-            .MemberPath(_, _, _) or .GenericMethodCall(_, _, _, _, _) or .QualifiedMethodCall(_, _, _, _, _)
-            or .QualifiedGenericMethodCall(_, _, _, _, _, _) or .TraitQualificationExpr(_, _, _)
-            or .GenericInstantiation(_, _, _) or .StaticMethodCall(_, _, _, _, _) then self.check_member_dispatch_expr_ref(
+            .MemberPath(_, _, _) or .GenericMethodCall(_, _, _, _, _) or .QualifiedMethodCall(_, _, _, _, _) or .QualifiedGenericMethodCall(_, _, _, _, _, _) or .TraitQualificationExpr(_, _, _) or .GenericInstantiation(_, _, _) or .StaticMethodCall(_, _, _, _, _) then self.check_member_dispatch_expr_ref(
                 expr,
                 expected,
                 scope,
@@ -4584,8 +4631,7 @@ given TypeChecker {
                 scope,
             ),
             .WhileExpr(_, _, _) then self.check_statement_body_expr(expr, scope),
-            .ForExpr(_, _, _, _, _) or .WhenExpr(_, _, _) or .LambdaExpr(_, _, _, _)
-            or .ImplicitMemberExpr(_, _, _) or .NamedArgument(...) then self.check_control_flow_expr_ref(
+            .ForExpr(_, _, _, _, _) or .WhenExpr(_, _, _) or .LambdaExpr(_, _, _, _) or .ImplicitMemberExpr(_, _, _) or .NamedArgument(...) then self.check_control_flow_expr_ref(
                 expr,
                 expected,
                 scope,
@@ -4593,5 +4639,52 @@ given TypeChecker {
         };
 
         return result;
+    };
+
+    check_compiler_test_entry_ref(
+        self,
+        name: String,
+        callee: Expr,
+        args: List[Expr],
+        expected: Option[Type],
+        scope: Scope,
+    ): TypedExpr = {
+        if not self.storage.test_context then {
+            self.push_diagnostic_at_span(
+                if name == "__expect" then "#expect is only available in test compilation context"
+                else "compiler test entry is only available in test compilation context",
+                expr_span(callee),
+            );
+            return self.empty_typed_block(expected or else Type.Unknown());
+        };
+        if name == "__koral_run_test_entry" and self.has_errors() then {
+            return make_typed_expr(TypedExprKind.BoolLiteral(false), Type.BoolType());
+        };
+
+        let mutable def_id = self.context().lookup_def_id(
+            ["std", "testing"],
+            name,
+            Option[String].None(),
+        );
+        if def_id is .None() then {
+            def_id = self.context().lookup_def_id(
+                ["Std", "Testing"],
+                name,
+                Option[String].None(),
+            );
+        };
+        let symbol = when def_id in {
+            .Some(id) then self.context().get_symbol(id),
+            .None() then Option[Symbol].None(),
+        } or else {
+            self.push_diagnostic_at_span(
+                "test compilation requires std/testing",
+                expr_span(callee),
+            );
+            return self.empty_typed_block(expected or else Type.Unknown());
+        };
+        let synthetic_scope = Scope.new_child(scope);
+        synthetic_scope.define(self.context(), symbol);
+        return self.check_call_expr_ref(callee, args, expected, synthetic_scope);
     };
 };

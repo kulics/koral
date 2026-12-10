@@ -36,6 +36,7 @@
 | `name-resolution.md` | 符号是 `(module, name)`；解析顺序；裸名不是解析；禁止名字兜底；可见性默认值 | 模块/包设计 → `module-design.md` |
 | `std-api-design.md` | `self` 接收者规则；消耗语义；命名契约；登记在案的遗留例外 | std 具体 API → `../api/std/` |
 | `std-capability-design.md` | 标准库能力边界、成熟度闸门与 P0–P2 演进顺序 | API 形态 → `std-api-design.md`；具体 API → `../api/std/`；实现过程 → `../implementation/` |
+| `testing-design.md` | `#test` / `#if test` / `#expect`、`std/testing`、测试 runner 与 CLI 契约 | 能力顺序 → `std-capability-design.md`；API 形态 → `std-api-design.md`；实现过程 → `../implementation/` |
 | `task-lifecycle-design.md` | 泛型 Task/Thread 与 `run_task_scope`；result replay、scope state 与 when-any/all 边界 | 调度模型 → `virtual-thread-design.md`；API 约定 → `std-api-design.md` |
 | `unsafe-design.md` | `unsafe {}` 词法上下文、`let unsafe` 调用契约、不安全操作集合与 foreign 安全位 | 内存语义 → `type-semantics.md`；CFFI 声明面 → `cffi-design.md`；用户向规则 → `guide/document.md` |
 | `design-axioms.md` | 复杂度预算与拒绝清单；设计公理本身；提案过闸顺序 | 技术前提（身份）→ 本 README「共同前提」；子系统取舍 → 各子系统文档 |
@@ -79,6 +80,7 @@ field-level；为何 `Clone` 浅不深；weak 为何不用 marker trait）。这
 | [`name-resolution.md`](name-resolution.md) —— 名字解析与身份边界 | Implemented | 同上 §15–§24 | 2026-10 |
 | [`std-api-design.md`](std-api-design.md) —— 标准库 API 设计约定 | Implemented | 无单独记录（随 `std/` API 落地） | 2026-10 |
 | [`std-capability-design.md`](std-capability-design.md) —— 标准库能力规划 | Draft | [`../implementation/std-capability-implementation.md`](../implementation/std-capability-implementation.md)（API-1 已实施）；[`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)（API-2 已实施） | 2026-12-09 |
+| [`testing-design.md`](testing-design.md) —— 标准测试声明、断言、fixture 与 runner | Implemented | [`../implementation/testing-implementation.md`](../implementation/testing-implementation.md) | 2026-12-10 |
 | [`task-lifecycle-design.md`](task-lifecycle-design.md) —— 任务生命周期 API | Implemented | [`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)（API-2） | 2026-12-09 |
 | [`design-axioms.md`](design-axioms.md) —— 设计公理与复杂度预算 | Accepted | 无独立记录（贯穿性规则，由各设计文档的取舍看护） | 2026-10-24 |
 | [`numeric-families-design.md`](numeric-families-design.md) —— 数值类型家族与转换语义 | Implemented（三期已落地；饱和家族仅预留命名与语义空间，落地须单独过闸） | 无单独记录（随两编译器与 `std` 同批） | 2026-10-27 |

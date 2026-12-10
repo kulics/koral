@@ -20,14 +20,14 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 
 以 2026-12-08 的仓库为基线：
 
-- [std/koral.json](../../std/koral.json) 已声明 17 个模块入口：根模块加 16 个子模块。
+- [std/koral.json](../../std/koral.json) 已声明 18 个模块入口：根模块加 17 个子模块。
 - `std/` 有 124 个 `.koral` 源文件，约 4.1 万行实现。
 - 核心值、Option/Result、String、slice、List、Deque、Dict、Set、迭代器与可冻结快照已具备。
 - `std/io`、`std/os`、`std/proc` 已覆盖缓冲 I/O、标准流、文件/目录、路径、进程与信号。
 - `std/net` 已覆盖 DNS、TCP、UDP、Unix socket、地址与超时；`std/async` / `std/sync` 已覆盖
   足栈虚拟线程、channel、锁、原子量、并发容器与任务池。
 - `std/text`、`std/time`、`std/math`、`std/json` 已覆盖较深的文本、时间、数学与动态 JSON 能力。
-- API 文档由 `toolchain/doc` 生成，17 个模块页可以做逐字节过期检查。
+- API 文档由 `toolchain/doc` 生成，18 个模块页可以做逐字节过期检查。
 - `scripts/verify.sh` 已包含双编译器、运行时竞态、栈、调度、网络 reactor 与样例冒烟验证。
 
 这些能力意味着 Koral 已超过语言玩具标准库的阶段。当前短板不是集合、字符串或线程
@@ -192,21 +192,22 @@ not-found、permission-denied、timeout、connection-refused、interrupted 与 r
 **问题**
 
 多个样例各自实现 `TestResult`、`fail`、`assert_eq`、`run_case`。测试框架分散在样例中，
-无法形成可复用的 fixture、golden、属性测试与 benchmark 约定。
+无法形成可复用的测试声明、断言、fixture 与 runner 约定。
 
 **计划**
 
-1. 新增 `std/testing` 子模块，至少提供：
-   - 基础断言；
-   - 类型化失败与统一输出；
-   - 命名用例与顺序执行器；
-   - 测试临时目录 / 文件清理；
-   - golden 文件比较；
-   - 单参数 property 迭代与固定 seed；
-   - 基本 benchmark 计时。
-2. 迁移 `cat`、`grep`、`grep-j`、`sha256sum` 的重复测试基础设施。
-3. 保留各样例的黄金参照与业务断言，不把领域语义下沉 std。
-4. 将 `std/testing` 自测与迁移后的样例测试接入 `scripts/verify.sh`。
+详细契约由 [`testing-design.md`](testing-design.md) 单独维护。
+
+首版只新增：
+
+1. `#test` 顶层测试声明与 `#if test` 测试构建条件；
+2. 带调用点文件/行/列的 `#expect`；
+3. `std/testing.Test` 的 `name`、`log`、`run`、`cleanup`、`temp_dir`；
+4. 类型化 pass/fail/skip；
+5. `koralc test`、`koral test` 与隔离的顺序 runner。
+
+golden/snapshot、property、seed/replay、benchmark 不进入本轮设计或公开 API，待真实
+用例和失败模型独立审核。
 
 **预计修改面**
 
@@ -222,7 +223,8 @@ not-found、permission-denied、timeout、connection-refused、interrupted 与 r
 - 样例中不再保留同形 `TestResult` / `pass` / `fail` / `assert_*` / `run_case` 实现。
 - 同一测试入口在正常、断言失败、fixture/setup error 三条路径上行为可解释；panic
   仍遵守进程终止契约，不被测试框架恢复。
-- 固定 seed 的 property 用例可复现。
+- Swift compiler 与 self-hosted compiler 对测试声明、断言、输出和退出码一致。
+- `koralc test` 与 `koral test` 的行为一致并接入 `scripts/verify.sh`。
 
 #### P0.4 建立 `std/cli`
 
@@ -523,13 +525,16 @@ P0 提交前应按以下小批次进行，每批保持可回滚、可生成、�
 
 ### PR-3：`std/testing`
 
-- [ ] 新增 `std/testing` manifest / API / 入口。
-- [ ] 实现断言、用例、fixture、temp resource、golden、property、benchmark。
-- [ ] 自测 `std/testing`。
-- [ ] 迁移 `cat` 与 `sha256sum` 的简单测试。
-- [ ] 迁移 `grep` 与 `grep-j`，由后者验证并发 fixture 与失败输出。
-- [ ] 接入 `scripts/verify.sh`。
-- [ ] 重新生成 API 文档。
+- [x] 冻结 `#test`、`#if test`、`#expect` 与 `Test` 首版设计。
+- [x] 新增 `std/testing` manifest / API / 入口。
+- [x] 两编译器实现测试声明、测试条件、断言与签名诊断。
+- [x] 实现断言、测试上下文、cleanup、temp_dir 与 pass/fail/skip。
+- [x] 实现 `koralc test` / `koral test` 顺序隔离 runner。
+- [x] 自测 `std/testing`。
+- [x] 迁移 `cat` 与 `sha256sum` 的简单测试。
+- [x] 迁移 `grep` 与 `grep-j`，由后者验证并发 fixture 与失败输出。
+- [x] 接入 `scripts/verify.sh`。
+- [x] 重新生成 API 文档。
 
 ### PR-4：`std/cli`
 

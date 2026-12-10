@@ -63,6 +63,7 @@
                | <access-modifier>? <trait-decl>
                | <given-decl>
                | <build-cond-decl>
+               | <test-decl>
 // 访问修饰符至多一个：两个连写报 `Invalid access modifier order: 'a b'.`
 // （消息拼出写下的那一对，句号在消息里）。`given` 与 `using` 不收它。
 
@@ -84,12 +85,17 @@
 <cond-or>    ::= <cond-and> ("or" <cond-and>)*
 <cond-and>   ::= <cond-not> ("and" <cond-not>)*
 <cond-not>   ::= "not" <cond-not> | <cond-atom>
-<cond-atom>  ::= <pred-head> "(" <pred-value> ")" | "(" <build-cond> ")"
+<cond-atom>  ::= "test" | <pred-head> "(" <pred-value> ")" | "(" <build-cond> ")"
 <pred-head>  ::= "os" | "arch"
 <pred-value> ::= <string-literal>
 // 值是字符串字面量，按谓词头的封闭集校验：
 // os ∈ {"windows","linux","macos"}、arch ∈ {"x86_64","aarch64"}。
 // 未知谓词头 / 未知值 → 报错并列出封闭集。
+
+<test-decl> ::= "#" "test" "let" <identifier> "(" <parameter> ")" ":" "Result" "[" "Void" "]" "=" <expression> ";"
+// `#test` 只在测试构建中进入语义；只能声明一个 Test 参数，禁止 generic、
+// access modifier、mutable、unsafe、foreign、intrinsic。完整契约见
+// docs/design/testing-design.md。
 
 <access-modifier> ::= "private"
                     | "internal"
@@ -875,8 +881,12 @@
                        | <collection-literal>
                        | <block-expression>
                        | <unsafe-expression>
+                       | <test-expect-expression>
                        | <lambda-expression>
                        | "(" <expression> ")"
+<test-expect-expression> ::= "#" "expect" "(" <expression> ("," "message" "=" <expression>)? ")"
+// condition 必须是 Bool，message 必须是 String，表达式返回 Result[Void]。
+// 只在测试构建上下文合法，并自动记录调用点文件、行、列。
 // 括号类型头：表达式起首的 `(` <type> `)` 是类型头，类型位的括号则是透明分组
 // （`let p: (*Int)` ≡ `let p: *Int`）。类型头只有两个合法跟随（跟随门控）：
 <type-head-expression> ::= "(" <type> ")" <type-head-follower>

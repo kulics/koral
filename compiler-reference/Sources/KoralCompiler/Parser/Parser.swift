@@ -23,12 +23,26 @@ public class Parser {
   /// branches are selected against. `""` matches no condition.
   var targetOS: String
   var targetArch: String
+  /// Whether this file belongs to the root target of a test compilation.
+  var testMode: Bool
+  /// Stable package-relative spelling injected into `#expect`.
+  var testSourceFile: String?
+  var parsingTestDeclaration = false
+  var testForbiddenModifiers: [String] = []
 
-  public init(lexer: Lexer, targetOS: String = "", targetArch: String = "") {
+  public init(
+    lexer: Lexer,
+    targetOS: String = "",
+    targetArch: String = "",
+    testMode: Bool = false,
+    testSourceFile: String? = nil
+  ) {
     self.lexer = lexer
     self.currentToken = .bof
     self.targetOS = targetOS
     self.targetArch = targetArch
+    self.testMode = testMode
+    self.testSourceFile = testSourceFile
   }
   
   /// Get the current token's source span
