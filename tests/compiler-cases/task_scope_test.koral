@@ -3,7 +3,6 @@
 // EXPECT: task_scope_parallel_descendant_ok
 // EXPECT: task_scope_result_ok
 // EXPECT: task_scope_nested_ok
-// EXPECT: task_scope_closed_ok
 
 using "std/async" { ... };
 using "std/sync" { AtomicInt };
@@ -15,11 +14,11 @@ let main(): Void = {
         let _ = scope.spawn_parallel(() => {
             sleep(30ms);
             completed.fetch_add(1);
-        }).unwrap();
+        });
         let _ = scope.spawn_concurrent(() => {
             sleep(10ms);
             completed.fetch_add(1);
-        }).unwrap();
+        });
         11
     });
     assert(value == 11, "scope returns body value");
@@ -33,8 +32,8 @@ let main(): Void = {
             scope.spawn_concurrent(() => {
                 sleep(10ms);
                 descendant_done.store(1);
-            }).unwrap();
-        }).unwrap();
+            });
+        });
     });
     assert(descendant_done.load() == 1, "draining scope accepts descendant");
     println("task_scope_descendant_ok");
@@ -45,8 +44,8 @@ let main(): Void = {
             scope.spawn_parallel(() => {
                 sleep(10ms);
                 parallel_descendant_done.store(1);
-            }).unwrap();
-        }).unwrap();
+            });
+        });
     });
     assert(
         parallel_descendant_done.load() == 1,
@@ -55,10 +54,10 @@ let main(): Void = {
     println("task_scope_parallel_descendant_ok");
 
     let pair = run_task_scope((scope) => {
-        let number = scope.spawn_parallel(() => 8).unwrap();
+        let number = scope.spawn_parallel(() => 8);
         let text = scope.spawn(
             Task.concurrent(() => "scope").set_name("scope-result"),
-        ).unwrap();
+        );
         Pair(number.wait().unwrap(), text.wait().unwrap())
     });
     assert(pair.first == 8, "typed integer result");
@@ -71,21 +70,11 @@ let main(): Void = {
             batch.spawn_concurrent(() => {
                 sleep(10ms);
                 stage.store(1);
-            }).unwrap();
+            });
         });
         assert(stage.load() == 1, "inner scope acts as batch barrier");
-        outer.spawn_concurrent(() => stage.store(2)).unwrap();
+        outer.spawn_concurrent(() => stage.store(2));
     });
     assert(stage.load() == 2, "outer scope drains second stage");
     println("task_scope_nested_ok");
-
-    let escaped = run_task_scope((scope) => scope);
-    when escaped.spawn_concurrent(() => 1) in {
-        .Ok(_) then panic("sealed scope accepted spawn"),
-        .Error(error) then assert(
-            error.message() == "task scope closed",
-            "sealed scope reports Closed",
-        ),
-    };
-    println("task_scope_closed_ok");
 };

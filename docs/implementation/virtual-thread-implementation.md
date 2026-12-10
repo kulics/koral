@@ -45,7 +45,8 @@
   与 detached handle 返回 Error，不 panic。
 - `TaskScope` 用 Open/Draining/Sealed + pending count 追踪用户 closure。body
   返回后进入 Draining；active child 在 pending 归零前仍可加入 descendant；
-  pending 归零时 sealed。公开 handle 可 detach/drop，scope observer 不依赖 handle。
+  pending 归零时 sealed，之后 spawn 直接 panic，不保留独立错误类型。公开 handle
+  可 detach/drop，scope observer 不依赖 handle。
 - scope 首版不提供 wait/try_wait；batch barrier 用嵌套 `run_task_scope` 或
   `Thread[T].wait`，避免 self-wait 与 active-id 状态机。
 - method-level sendable generic 在 concrete given 的声明、预注册和 body check

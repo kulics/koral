@@ -75,11 +75,6 @@ public type sendable TaskPoolError {
 /// 句柄各自幂等）。
 public type unsafe sendable mutable TaskPool;
 
-/// The only public failure from TaskScope spawn operations.
-public type sendable TaskScopeError {
-    Closed(),
-};
-
 /// Lexical task ownership handle. The shared storage is sendable; the public
 /// handle stays within the scope body and same-group concurrent captures.
 public type unsafe sendable mutable TaskScope;
@@ -217,23 +212,15 @@ given TaskPool {
 /// 自嵌死锁，故取 detach——与 Thread 的 Drop 契约同形。）
 given TaskPool: Drop {};
 
-/// Error conformance for scope closure failures.
-given TaskScopeError: Error {
-    /// Return the stable human-readable scope failure.
-    public message(self): String;
-    /// Scope closure has no wrapped root cause.
-    public source(self): Option[Error];
-};
-
 /// Construction, final drain, and typed spawn entry points for one scope.
 given TaskScope {
     /// Spawn an already configured task and register its user closure with
-    /// this scope. A sealed scope rejects new children.
-    public spawn[T: sendable](self, task: Task[T]): Result[Thread[T]];
+    /// this scope. Panics if the scope is sealed.
+    public spawn[T: sendable](self, task: Task[T]): Thread[T];
     /// Spawn the common parallel case without pre-building a configured Task.
-    public spawn_parallel[T: sendable](self, f: sendable () -> T): Result[Thread[T]];
+    public spawn_parallel[T: sendable](self, f: sendable () -> T): Thread[T];
     /// Spawn the common same-group concurrent case.
-    public spawn_concurrent[T: sendable](self, f: () -> T): Result[Thread[T]];
+    public spawn_concurrent[T: sendable](self, f: () -> T): Thread[T];
 };
 
 /// Drop conformance: detaches the thread when it was neither waited nor detached.

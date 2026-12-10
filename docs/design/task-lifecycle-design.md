@@ -185,30 +185,21 @@ fail-fast latency，只能承诺“不泄漏生命周期”。若真实用例要
 ```koral
 public type unsafe sendable mutable TaskScope;
 
-public type sendable TaskScopeError {
-    Closed(),
-};
-
-given TaskScopeError: Error {
-    public message(self): String;
-    public source(self): Option[Error];
-};
-
 given TaskScope {
     public spawn[T: sendable](
         self,
         task: Task[T],
-    ): Result[Thread[T]];
+    ): Thread[T];
 
     public spawn_parallel[T: sendable](
         self,
         f: sendable () -> T,
-    ): Result[Thread[T]];
+    ): Thread[T];
 
     public spawn_concurrent[T: sendable](
         self,
         f: () -> T,
-    ): Result[Thread[T]];
+    ): Thread[T];
 };
 
 public let run_task_scope[R: Any](
@@ -225,10 +216,10 @@ let outcome: Result[Pair[User, Config]] = run_task_scope((scope) => {
     let user = scope.spawn(
         Task.parallel(() => load_user())
             .set_name("load-user"),
-    ).unwrap();
+    );
     let config = scope.spawn(
         Task.concurrent(() => load_config()),
-    ).unwrap();
+    );
 
     let u = user.wait() or return;
     let c = config.wait() or return;
@@ -241,7 +232,8 @@ let outcome: Result[Pair[User, Config]] = run_task_scope((scope) => {
 复杂配置仍走 `spawn(Task[T])`，所以 scope 不复制未来 Task 配置项。
 
 `body` 返回什么，`run_task_scope` 就返回什么。scope 不制造额外 Result 层；业务错误
-仍由闭包自己的 `Result[R]` 表达。
+仍由闭包自己的 `Result[R]` 表达。spawn 的底层创建失败本来就 panic；sealed scope
+上的逃逸调用同样直接 panic，而不为这个低概率调用约定保留一个错误类型。
 
 ### 三态关闭与动态 fan-out
 
@@ -255,7 +247,7 @@ Open -> Draining -> Sealed
 - `Open`：run body 仍在，spawn 正常接受；
 - `Draining`：body 已返回，但仍有 active child；已有 child 的 descendant spawn
   继续接受并计入 pending；
-- `Sealed`：pending 已归零，后续 spawn 返回 `TaskScopeError.Closed`。
+- `Sealed`：pending 已归零，后续 spawn panic。
 
 spawn 必须与 closing/完成通知使用同一个 mutex 线性化：
 
@@ -278,7 +270,7 @@ body 正常返回后，`run_task_scope` 自动执行以下步骤：
 
 因此用户不需要看到 `close()`，也不能忘记 close。body 提前 return 时仍走同一收口
 路径。作用域返回前，仍有 pending child 时，descendant spawn 允许参与收尾；完全
-sealed 后再 spawn/spawn_parallel/spawn_concurrent，返回 `Closed`。
+sealed 后再 spawn/spawn_parallel/spawn_concurrent，直接 panic。
 
 scope 等待的不是公开 `Thread.wait()`，而是每个受管 wrapper 在用户闭包结束并发布
 `T` 后发出的内部 completion。公开 handle 即使被 drop/detach，也不会取消 scope
@@ -294,7 +286,7 @@ TaskScope 首版只提供一个组合点：`run_task_scope` body 的结束。bod
 
 - scope 不记录 active child thread id；
 - child 不可能等到自己的 scope；
-- 不新增 `TaskScopeError.SelfWait`；
+- 不新增 scope 级 self-wait error；
 - 不定义“wait 当前批次后还能继续 spawn”的并发快照语义；
 - `TaskScope` 公开面只剩 spawn。
 
@@ -344,7 +336,7 @@ socket shutdown 仍由业务代码显式完成。scope 只收口，不假装 can
 
 TaskScope 是运行时 capability。Koral 当前没有 non-escaping borrowed value
 类型，因此不能在编译期阻止 scope 被保存或传出 closure。三态状态机能保证 sealed
-后的 spawn 必然 Closed，但一个逃逸的 holder 若在 `Draining + pending > 0` 期间
+后的 spawn 必然 panic，但一个逃逸的 holder 若在 `Draining + pending > 0` 期间
 spawn，运行时无法区分它与合法 descendant，只能把新 child 纳入当前 drain。这个语义
 是安全但非静态约束；若将来必须编译期禁止 scope escape，再考虑专用
 ScopedContext/borrow token，而不是现在引入假型。
@@ -456,7 +448,7 @@ let value = t.wait().unwrap();
 - `Thread.wait(): Result[Void]` → `Result[T]`；
 - `Thread.try_wait(): Bool` → `Result[Option[T]]`；
 - 两个快捷函数返回 `Thread[T]`；
-- 新增 `run_task_scope`、`TaskScope`、`TaskScopeError`。
+- 新增 `run_task_scope`、`TaskScope`；
 
 显式类型迁移：
 
@@ -482,8 +474,8 @@ private field: Thread -> private field: Thread[Void]
 10. scope body 早退时等待全部 child；
 11. scope 早退、异构结果与 scoped closure 内 wait error；
 12. drop/detach 公开 Thread 后 scope 仍等待 child closure；
-13. scope spawn/close race 与逃逸 scope 的 Closed；
-14. scope drain、typed result、nested batch 与 sealed escape；
+13. scope spawn/close race 与逃逸 scope 的 panic；
+14. scope drain、typed result、nested batch；
 15. Draining 中 parallel/concurrent descendant spawn；
 16. sendable scope 跨 OS thread 的 child spawn；
 17. Windows / Linux / macOS 通过现有 verify 入口。

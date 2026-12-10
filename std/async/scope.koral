@@ -8,22 +8,6 @@ private let task_scope_open(): Int = 0;
 private let task_scope_draining(): Int = 1;
 private let task_scope_sealed(): Int = 2;
 
-/// The only public failure from TaskScope spawn operations.
-public type sendable TaskScopeError {
-    Closed(),
-};
-
-/// Error conformance for scope closure failures.
-given TaskScopeError: Error {
-    /// Return the stable human-readable scope failure.
-    public message(self): String = when self in {
-        .Closed() then "task scope closed",
-    };
-
-    /// Scope closure has no wrapped root cause.
-    public source(self): Option[Error] = Option[Error].None();
-};
-
 /// Self-synchronized storage shared by one scope and its completion callbacks.
 protected type unsafe sendable mutable TaskScopeStorage(
     private mutex: Mutex,
@@ -91,31 +75,31 @@ given TaskScope {
     private begin_drain(self): Void = self.storage.begin_drain();
 
     /// Spawn an already configured task and register its user closure with
-    /// this scope. A sealed scope rejects new children.
+    /// this scope. Panics if the scope is sealed.
     public spawn[T: sendable](
         self,
         task: Task[T],
-    ): Result[Thread[T]] = {
+    ): Thread[T] = {
         if not self.storage.begin_child() then {
-            return Result[Thread[T]].Error(TaskScopeError.Closed());
+            panic("task scope closed");
         };
         let storage = self.storage;
         let on_done: () -> Void = () => storage.child_done();
-        return Result[Thread[T]].Ok(task.spawn_observed(on_done));
+        return task.spawn_observed(on_done);
     };
 
     /// Spawn the common parallel case without pre-building a configured Task.
     public spawn_parallel[T: sendable](
         self,
         f: sendable () -> T,
-    ): Result[Thread[T]] =
+    ): Thread[T] =
         self.spawn(Task.parallel(f));
 
     /// Spawn the common same-group concurrent case.
     public spawn_concurrent[T: sendable](
         self,
         f: () -> T,
-    ): Result[Thread[T]] =
+    ): Thread[T] =
         self.spawn(Task.concurrent(f));
 };
 
