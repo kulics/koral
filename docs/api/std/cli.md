@@ -10,179 +10,160 @@ This page lists the public API of module `std/cli` (declaration-only syntax), or
 Import the module with `using "std/cli" { ... };`.
 
 ## Free Functions
-(none)
+```koral
+/// Parse argv using the schema returned by a CliCommand.
+public let parse_cli[T: CliCommand](argv: List[String]): Result[T];
+```
 
 ## Traits
 ```koral
-/// A value type accepted by std/cli options and positional arguments.
-public trait CliValue {
-    /// Parse one complete command-line value token into Self.
-    parse_cli_value(token: String): Result[Self];
+/// A command type that can describe how its command-line syntax is parsed.
+public trait CliCommand {
+    /// Build the complete CLI schema for this command type.
+    cli_spec(): CliSpec[Self];
 };
 ```
 
 ## Types
 ```koral
-/// A fluent schema for a boolean command-line flag.
-public type mutable CliFlagSpec;
+/// Fully configured schema for a boolean flag.
+public type mutable CliFlagConfig;
 
-/// A fluent schema for a typed option that consumes a value.
-public type mutable CliOptionSpec[T: CliValue];
+/// Fully configured schema for an option that consumes one value.
+public type mutable CliOptionConfig;
 
-/// A fluent schema for a typed positional argument.
-public type mutable CliArgumentSpec[T: CliValue];
+/// Fully configured schema for a positional argument.
+public type mutable CliArgumentConfig;
 
-/// A type-safe handle for one registered flag or valued option.
-public type CliOption[T: Any];
+/// A complete command schema that can create a parser and reducer target.
+public type mutable CliSpec[T: Any];
 
-/// A type-safe handle for one registered positional argument.
-public type CliArgument[T: Any];
+/// A parser produced only from a CliSpec.
+public type CliParser[T: Any];
 
-/// Builds and parses one node in a command-line parser tree.
-public type mutable CliParser;
-
-/// The typed values and selected parser path from one successful parse.
-public type CliMatches;
-
-/// Stable classifications for command-line syntax and value failures.
+/// Stable classifications for CLI syntax and reducer failures.
 public type sendable CliErrorKind {
-    /// No child parser matches the supplied command name.
-    UnknownSubparser(),
-    /// No option with the supplied short or long spelling exists.
+    MissingCommand(),
+    UnknownCommand(),
     UnknownOption(),
-    /// A valued option was supplied without its token.
     MissingValue(),
-    /// A token could not be converted to the option or argument type.
     InvalidValue(),
-    /// A required positional argument was absent.
     MissingArgument(),
-    /// A token was not accepted as an option or positional argument.
     UnexpectedArgument(),
 };
 
 /// A structured command-line parse error.
 public type sendable CliError;
 
-/// The three non-side-effecting outcomes of parsing a command line.
-public type CliOutcome {
-    /// Parsing completed successfully.
-    Parsed(matches: CliMatches),
-    /// The user requested help for the selected parser.
-    Help(text: String),
-    /// Parsing failed with a structured error.
-    Error(error: CliError),
-};
+/// A requested help page carried through the Result error channel.
+public type sendable CliHelp;
 ```
 
 ## Given Implementations
 ```koral
-/// Parse String values by preserving the original token.
-given String: CliValue {
-    /// Return the token unchanged.
-    public parse_cli_value(token: String): Result[String];
+/// Builder methods for boolean flag schema.
+given CliFlagConfig {
+    /// Create a flag config with its long name.
+    public new(long: String): CliFlagConfig;
+    /// Set the one-rune short spelling.
+    public short(self, value: Rune): CliFlagConfig;
+    /// Set the text shown in generated help.
+    public help(self, text: String): CliFlagConfig;
 };
 
-/// Parse Int values with the std integer parser.
-given Int: CliValue {
-    /// Parse a signed decimal integer token.
-    public parse_cli_value(token: String): Result[Int];
+/// Builder methods for valued option schema.
+given CliOptionConfig {
+    /// Create an option config with its long name.
+    public new(long: String): CliOptionConfig;
+    /// Set the one-rune short spelling.
+    public short(self, value: Rune): CliOptionConfig;
+    /// Set the text shown in generated help.
+    public help(self, text: String): CliOptionConfig;
+    /// Preserve every occurrence in command-line order.
+    public repeatable(self): CliOptionConfig;
+    /// Require the option to appear at least once.
+    public required(self): CliOptionConfig;
 };
 
-/// Parse Path values without filesystem normalization.
-given Path: CliValue {
-    /// Wrap the token as a Path.
-    public parse_cli_value(token: String): Result[Path];
+/// Builder methods for positional argument schema.
+given CliArgumentConfig {
+    /// Create a positional argument config with its display name.
+    public new(name: String): CliArgumentConfig;
+    /// Set the text shown in generated help.
+    public help(self, text: String): CliArgumentConfig;
+    /// Consume and apply zero or more positional tokens.
+    public repeatable(self): CliArgumentConfig;
+    /// Require one token, or at least one token when repeatable.
+    public required(self): CliArgumentConfig;
+    /// Accept values only after the `--` separator.
+    public trailing(self): CliArgumentConfig;
 };
 
-/// Configure boolean flags before registering them with CliParser.
-given CliFlagSpec {
-    /// Create a flag specification with its long name.
-    public new(long: String): CliFlagSpec;
-    /// Add a one-rune short spelling for the flag.
-    public short(self, value: Rune): CliFlagSpec;
-    /// Set the flag description shown in help.
-    public help(self, text: String): CliFlagSpec;
+/// Configure complete CLI schemas.
+given[T: Any] CliSpec[T] {
+    /// Create a schema and the factory for its parsed result.
+    public new(name: String, create: () -> T =): CliSpec[T];
+    /// Set the command description shown in generated help.
+    public help(self, text: String): CliSpec[T];
+    /// Add a boolean flag using the common short/help shortcuts.
+    public flag(self, long: String, apply: (T) -> Result[T] =, short: String = "", help: String = ""): CliSpec[T];
+    /// Add a boolean flag from a fully configured schema.
+    public flag_config(self, config: CliFlagConfig, apply: (T) -> Result[T] =): CliSpec[T];
+    /// Add a valued option using the common short/help shortcuts.
+    public option(self, long: String, apply: (T, String) -> Result[T] =, short: String = "", help: String = ""): CliSpec[T];
+    /// Add a valued option from a fully configured schema.
+    public option_config(self, config: CliOptionConfig, apply: (T, String) -> Result[T] =): CliSpec[T];
+    /// Add a single optional positional argument using the common help shortcut.
+    public argument(self, name: String, apply: (T, String) -> Result[T] =, help: String = ""): CliSpec[T];
+    /// Add a positional argument from a fully configured schema.
+    public argument_config(self, config: CliArgumentConfig, apply: (T, String) -> Result[T] =): CliSpec[T];
+    /// Add a command spec and lift its parsed result into this spec's T.
+    public subspec[C: CliCommand](self, wrap: (C) -> T): CliSpec[T];
+    /// Freeze the schema into a parser. Validation remains in the parser build.
+    public to_parser(self): CliParser[T];
 };
 
-/// Configure typed options before registering them with CliParser.
-given[T: CliValue] CliOptionSpec[T] {
-    /// Create an option specification with its long name.
-    public new(long: String): CliOptionSpec[T];
-    /// Add a one-rune short spelling for the option.
-    public short(self, value: Rune): CliOptionSpec[T];
-    /// Set the option description shown in help.
-    public help(self, text: String): CliOptionSpec[T];
-    /// Retain every occurrence of this option instead of only its last value.
-    public repeatable(self): CliOptionSpec[T];
-};
-
-/// Configure positional arguments before registering them with CliParser.
-given[T: CliValue] CliArgumentSpec[T] {
-    /// Create a positional argument specification with its display name.
-    public new(name: String): CliArgumentSpec[T];
-    /// Set the argument description shown in help.
-    public help(self, text: String): CliArgumentSpec[T];
-    /// Consume zero or more positional values, retaining their order.
-    public repeatable(self): CliArgumentSpec[T];
-    /// Require one value, or one-or-more values when repeatable.
-    public required(self): CliArgumentSpec[T];
-};
-
-/// Register schema entries and parse a complete argv list.
-given CliParser {
-    /// Create a root parser with the program name.
-    public new(name: String): CliParser;
-    /// Set the parser description shown in help.
-    public description(self, text: String): CliParser;
-    /// Add and return a child parser for one subcommand.
-    public subparser(self, name: String, description: String = ""): CliParser;
-    /// Register a flag specification and return its typed handle.
-    public add_flag(self, spec: CliFlagSpec): CliOption[Bool];
-    /// Register a valued option specification and return its typed handle.
-    public add_option[T: CliValue](self, spec: CliOptionSpec[T]): CliOption[T];
-    /// Register a positional specification and return its typed handle.
-    public add_argument[T: CliValue](self, spec: CliArgumentSpec[T]): CliArgument[T];
-    /// Parse a complete argv list, including the program name at index zero.
-    public parse(self, argv: List[String]): CliOutcome;
-    /// Render help for this parser without writing output or exiting.
-    public help(self): String;
-};
-
-/// Read parsed values through handles returned while registering schema.
-given CliMatches {
-    /// Return whether a boolean flag was present.
-    public is_set(self, option: CliOption[Bool]): Bool;
-    /// Return the last value of a valued option, or None when absent.
-    public option_value[T: CliValue](self, option: CliOption[T]): Option[T];
-    /// Return every value of a valued option in command-line order.
-    public option_values[T: CliValue](self, option: CliOption[T]): List[T];
-    /// Return the argv index of the last occurrence of an option.
-    public option_position[T: CliValue](self, option: CliOption[T]): Option[Int];
-    /// Return the single value of a positional argument, or None when absent.
-    public argument_value[T: CliValue](self, argument: CliArgument[T]): Option[T];
-    /// Return all values of a positional argument in command-line order.
-    public argument_values[T: CliValue](self, argument: CliArgument[T]): List[T];
-    /// Return the selected subparser names from the root parser.
-    public subparser_path(self): List[String];
-};
-
-/// Access structured fields from a command-line parse error.
+/// Inspect structured parse errors.
 given CliError {
-    /// Return the stable error classification.
+    /// Return the stable classification.
     public kind(self): CliErrorKind;
-    /// Return the parser path at which parsing failed.
-    public parser_path(self): List[String];
+    /// Return the selected parser path without the program name.
+    public command_path(self): List[String];
     /// Return the offending token when one exists.
     public token(self): Option[String];
     /// Return the argv index of the offending token when known.
     public position(self): Option[Int];
 };
 
-/// Expose CliError through the standard Error trait.
+/// Expose CLI syntax and reducer failures through Error.
 given CliError: Error {
-    /// Return a user-facing parse diagnostic.
+    /// Render the user-facing diagnostic.
     public message(self): String;
-    /// Return None because parse errors have no wrapped cause.
+    /// Return the wrapped reducer failure when one exists.
     public source(self): Option[Error];
+};
+
+/// Inspect help control flow.
+given CliHelp {
+    /// Return the selected parser path without the program name.
+    public command_path(self): List[String];
+    /// Return the generated help text.
+    public text(self): String;
+};
+
+/// Expose help through the same Result error channel as parse failures.
+given CliHelp: Error {
+    /// Render the generated help page.
+    public message(self): String;
+    /// Help has no wrapped source.
+    public source(self): Option[Error];
+};
+
+/// Parse and reduce complete command-line argv into T.
+given[T: Any] CliParser[T] {
+    /// Parse argv including the program name at index zero.
+    public parse(self, argv: List[String]): Result[T];
+    /// Render help without parsing, printing, or exiting.
+    public help(self): String;
 };
 ```

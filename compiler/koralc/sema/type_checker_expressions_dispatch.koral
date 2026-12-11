@@ -2562,8 +2562,17 @@ given TypeChecker {
                     .Some(sig) then self.drop_receiver_param_specs(sig),
                     .None() then List[FunctionParamSpec].new(),
                 };
+                let gmc_call_args = if gmc_param_specs.is_empty() then args
+                else self.plan_call_argument_exprs(
+                    args,
+                    gmc_param_specs,
+                    method_name,
+                    expr_span(expr),
+                ) or else {
+                    return self.empty_typed_block(Type.Unknown());
+                };
                 let mutable typed_args = List[TypedExpr].new();
-                for pair in args.lazy().enumerate() then {
+                for pair in gmc_call_args.lazy().enumerate() then {
                     let gmc_arg_idx = pair.first;
                     let a = pair.second;
                     let gmc_param_expected = when gmc_param_types.get(gmc_arg_idx) in {
@@ -2583,6 +2592,11 @@ given TypeChecker {
                         ),
                     );
                 };
+                typed_args = self.hoist_written_arg_order(
+                    args,
+                    gmc_call_args,
+                    typed_args,
+                );
                 let effective_method_type_args = when source_method_signature in {
                     .Some(sig) then {
                         let inferred_method_type_args = self.resolve_method_type_args_for_call_with_expected(
@@ -3162,8 +3176,17 @@ given TypeChecker {
                     self.trait_def_id_of(trait_name) or else def_id_invalid(),
                     method_name,
                 );
+                let qgmc_call_args = if qgmc_param_specs.is_empty() then args
+                else self.plan_call_argument_exprs(
+                    args,
+                    qgmc_param_specs,
+                    method_name,
+                    expr_span(expr),
+                ) or else {
+                    return self.empty_typed_block(Type.Unknown());
+                };
                 let mutable typed_args = List[TypedExpr].new();
-                for pair in args.lazy().enumerate() then {
+                for pair in qgmc_call_args.lazy().enumerate() then {
                     let qgmc_arg_idx = pair.first;
                     let a = pair.second;
                     let qgmc_param_expected = when qgmc_param_types.get(qgmc_arg_idx) in {
@@ -3183,6 +3206,11 @@ given TypeChecker {
                         ),
                     );
                 };
+                typed_args = self.hoist_written_arg_order(
+                    args,
+                    qgmc_call_args,
+                    typed_args,
+                );
                 self.maybe_record_trait_method_instantiation(
                     typed_base.expr_type,
                     method_name,

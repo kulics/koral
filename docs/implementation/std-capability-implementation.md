@@ -3,7 +3,7 @@
 > > **Status**：S0、API-1 `SystemError` 与 P0.4 `std/cli` 已实施 · 2026-12-11
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
 > **当前范围**：`std/io` 的公开系统错误、系统调用失败迁移，以及
-> `std/cli` 的命令行 schema、解析、typed matches、help 与错误契约。
+> `std/cli` 的命令行 schema、reducer parse、help 与错误契约。
 
 ## 摘要
 
@@ -168,18 +168,21 @@ API-1 生成页为：
 
 ## API-4：`std/cli`
 
-`std/cli` 使用 spec builder 与 typed handle 分离的公开模型：
+`std/cli` 使用 reducer 风格的公开模型：
 
-- `CliFlagSpec`、`CliOptionSpec[T]`、`CliArgumentSpec[T]` 负责 schema；
-- `CliParser` 负责 subparser 注册、完整 argv 解析与 help 生成；
-- `CliOption[T]`、`CliArgument[T]` 是注册后返回的类型化读取 handle；
-- `CliMatches` 提供 `option_value` / `option_values` /
-  `argument_value` / `argument_values`，不要求消费者先建立 String Dict；
-- `CliOutcome` 区分 `Parsed`、`Help` 与 `Error`；
-- `CliError` 实现 `Error`，`CliErrorKind` 提供稳定分类。
+- `CliCommand.cli_spec()` 是命令 factory；
+- `CliSpec[T]` 通过 `flag` / `option` / `argument` 和 `subspec` 组装完整 schema；
+- 常用声明使用 `short` / `help` 默认参数；需要 repeatable、required、
+  trailing 等配置时使用 `CliFlagConfig` / `CliOptionConfig` /
+  `CliArgumentConfig` 对应的 `*_config` 入口；
+- `CliSpec[T].to_parser()` 创建 `CliParser[T]`；
+- 每次 occurrence 调用 `apply: (T, token) -> Result[T]` 生成下一状态；
+- `CliParser[T].parse(args())` 和 `parse_cli[T](args())` 直接返回 `Result[T]`；
+- `CliHelp` 与 `CliError` 都走 `Result.Error`，后者通过 `CliErrorKind`
+  提供稳定分类。
 
-`CliValue` 的 P0 conformance 仅覆盖 `String`、`Int` 与 `Path`。用户类型
-可以实现同一 trait；CLI parser 在读取结果前已经完成转换校验。
+CLI 不做隐式类型转换。消费者在 `apply` 内显式调用 `Int.parse`、`Path` 构造
+或其它业务转换；转换失败自动包装为 `CliError.InvalidValue`。
 
 公开命令行语法固定为一套可测试规则：
 
@@ -190,20 +193,29 @@ API-1 生成页为：
 - value option 终止短选项簇，簇尾剩余文本是完整 value；
 - 单值 option 重复出现采用 last-value-wins；
 - `.repeatable()` 保留全部 occurrence，顺序不变；
-- root option 仅在 subparser 名之前有效；
+- `.trailing()` 的 positional 只接受 `--` 后 token；
+- root option 仅在 subspec 名之前有效；
 - 不支持长选项缩写、自动 `--no-*`、逗号分隔多值或 response file。
 
-`CliParser.parse(args())` 不打印、不退出。help 结果交给应用输出并返回 0；
+`CliParser.parse(args())` 不打印、不退出。`CliHelp` 由应用输出并返回 0；
 parse error 的约定退出码为 2。`grep`、`koral` 与 `koralfmt` 已分别覆盖
-复杂短选项、subparser、typed value、repeatable option/argument 以及自动 help。
+复杂短选项、subspec、Reducer、repeatable option/argument、trailing argument
+以及自动 help。
 
 验证包括：
 
 - `std_cli_core_test.koral`：clusters、attached values、repeat、`--`、
-  subparser、类型转换与错误分类；
+  subspec、immutable reducer、trailing、`T = Void` 与错误分类；
 - `std_cli_help_error_test.koral`：help 和诊断文本的逐项黄金断言；
 - `samples/grep` 原有黄金测试；
 - `toolchain/koral` 9 个工具链测试；
 - `toolchain/koralfmt` 336 个 formatter 测试与 corpus gate。
+
+为支撑该 API，同时补齐了编译器的四个基础能力：
+
+- 泛型 closure 的 `Void` 参数与 `Void` 存储字段在 C lowering 中被 unit-erased；
+- lambda body 的构造器约束可反推 method-level generic 参数；
+- generic method 的显式 type arguments 保留 named-argument metadata；
+- 显式 rename import 只使原名 declaration 的 trait method face 可达。
 
 生成 API 页为 [`docs/api/std/cli.md`](../api/std/cli.md)。

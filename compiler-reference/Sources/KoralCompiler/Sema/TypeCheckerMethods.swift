@@ -1448,14 +1448,24 @@ extension TypeChecker {
     /// `traitName` is display only -- re-deriving the identity from it looks up
     /// whichever trait of that spelling is registered first.
     let traitDefId: DefId?
+    let parameterMeta: [(name: String, named: Bool, defaultValue: ExpressionNode?)]?
 
-    init(methodSymbol: Symbol, methodType: Type, typeArgs: [Type]?, methodTypeArgs: [Type], traitName: String? = nil, traitDefId: DefId? = nil) {
+    init(
+      methodSymbol: Symbol,
+      methodType: Type,
+      typeArgs: [Type]?,
+      methodTypeArgs: [Type],
+      traitName: String? = nil,
+      traitDefId: DefId? = nil,
+      parameterMeta: [(name: String, named: Bool, defaultValue: ExpressionNode?)]? = nil
+    ) {
       self.methodSymbol = methodSymbol
       self.methodType = methodType
       self.typeArgs = typeArgs
       self.methodTypeArgs = methodTypeArgs
       self.traitName = traitName
       self.traitDefId = traitDefId
+      self.parameterMeta = parameterMeta
     }
   }
 
@@ -1672,7 +1682,10 @@ extension TypeChecker {
       methodSymbol: methodSymbol,
       methodType: functionType,
       typeArgs: typeArgs.isEmpty ? nil : typeArgs,
-      methodTypeArgs: methodTypeArgs
+      methodTypeArgs: methodTypeArgs,
+      parameterMeta: method.parameters.map {
+        (name: $0.name, named: $0.named, defaultValue: $0.defaultValue)
+      }
     )
   }
   
@@ -1773,7 +1786,10 @@ extension TypeChecker {
           typeArgs: nil,
           methodTypeArgs: methodTypeArgs,
           traitName: traitName,
-          traitDefId: resolveBound(traitConstraint).defId
+          traitDefId: resolveBound(traitConstraint).defId,
+          parameterMeta: sig.parameters.map {
+            (name: $0.name, named: $0.named, defaultValue: $0.defaultValue)
+          }
         )
       }
     }

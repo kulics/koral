@@ -3959,6 +3959,15 @@ given TypeChecker {
                 _ then {},
             };
         };
+        if has_method_call_bindings then {
+            when cached_method_sig in {
+                .Some(method) then self.materialize_unbound_method_type_variables(
+                    method,
+                    method_call_bindings,
+                ),
+                .None() then {},
+            };
+        };
         // 从 callee 签名中提取参数类型，用于向调用参数传播期望类型。
         // 当 generic / method bindings 已经决定参数期望时，避免再做一轮通用 metadata 解析。
         let callee_param_types = if call_args.is_empty() or has_generic_function_bindings or has_method_call_bindings then List[Type].new(
@@ -4009,6 +4018,7 @@ given TypeChecker {
                     .None() then fallback_param_expected,
                 }
             } else if has_method_call_bindings then {
+                self.resolve_inference_bindings(method_call_bindings);
                 when method_param_types_for_inference.get(arg_idx) in {
                     .Some(raw_param_type) then Option[Type].Some(
                         self.apply_type_bindings(raw_param_type, method_call_bindings),

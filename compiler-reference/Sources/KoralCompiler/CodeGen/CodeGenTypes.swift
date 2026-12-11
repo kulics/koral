@@ -95,7 +95,7 @@ extension CodeGen {
       for param in parameters {
         addIndent()
         let paramName = context.getName(param.defId) ?? "<unknown>"
-        appendToBuffer("\(cTypeName(param.type)) \(sanitizeCIdentifier(paramName));\n")
+        appendToBuffer("\(storageCTypeName(param.type)) \(sanitizeCIdentifier(paramName));\n")
       }
     }
     appendToBuffer("};\n\n")
@@ -176,7 +176,7 @@ extension CodeGen {
       for param in parameters {
         addIndent()
         let paramName = context.getName(param.defId) ?? "<unknown>"
-        appendToBuffer("\(cTypeName(param.type)) \(sanitizeCIdentifier(paramName));\n")
+        appendToBuffer("\(storageCTypeName(param.type)) \(sanitizeCIdentifier(paramName));\n")
       }
     }
     appendToBuffer("};\n\n")
@@ -367,7 +367,7 @@ extension CodeGen {
     withIndent {
       for field in fields {
         addIndent()
-        appendToBuffer("\(cTypeName(field.type)) \(sanitizeCIdentifier(field.name));\n")
+        appendToBuffer("\(storageCTypeName(field.type)) \(sanitizeCIdentifier(field.name));\n")
       }
     }
     appendToBuffer("};\n\n")

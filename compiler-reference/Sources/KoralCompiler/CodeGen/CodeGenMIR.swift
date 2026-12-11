@@ -815,6 +815,9 @@ final class MIRFunctionCodeEmitter {
             let name = localNameByID[local] else {
         break
       }
+      if info.type == .void || info.type == .never {
+        break
+      }
       codeGen.addIndent()
       codeGen.appendToBuffer("\(codeGen.cTypeName(info.type)) \(name);\n")
     case .assign(let place, let value):
@@ -896,6 +899,16 @@ final class MIRFunctionCodeEmitter {
       valueToEmit = value
     }
     let valueEmission = emitValue(valueToEmit)
+
+    if destinationType == .void || destinationType == .never {
+      consumeMovedSource(valueToEmit)
+      emitCleanups(access.cleanups)
+      emitCleanups(residualCleanups(for: valueEmission, consumedExpression: true))
+      if let localID, initFlagByLocalID[localID] != nil {
+        setInitFlag(localID, to: true)
+      }
+      return
+    }
 
     // When MIR assigns a void constant to a struct/enum result (dead branch of when/if),
     // emit memset instead of invalid `struct_var = 0`.
@@ -1434,8 +1447,12 @@ final class MIRFunctionCodeEmitter {
     mirFunction: MIRFunction
   ) {
     let returnCType = codeGen.cTypeName(returnType)
-    let params = parameters.enumerated().map { index, parameter in
-      "\(codeGen.cTypeName(functionParameters[index].type)) \(codeGen.cIdentifier(for: parameter))"
+    let params = parameters.enumerated().filter {
+      functionParameters[$0.offset].type != .void
+        && functionParameters[$0.offset].type != .never
+    }.map { index, parameter in
+      let type = functionParameters[index].type
+      return "\(codeGen.cTypeName(type)) \(codeGen.cIdentifier(for: parameter))"
     }
     let paramsStr = params.isEmpty ? "void" : params.joined(separator: ", ")
     let nested = renderMIRFunctionBody(mirFunction)
@@ -1462,7 +1479,10 @@ final class MIRFunctionCodeEmitter {
     let returnCType = codeGen.cTypeName(returnType)
     var params = ["void* __env"]
     for (index, parameter) in parameters.enumerated() {
-      params.append("\(codeGen.cTypeName(functionParameters[index].type)) \(codeGen.cIdentifier(for: parameter))")
+      let type = functionParameters[index].type
+      if type != .void, type != .never {
+        params.append("\(codeGen.cTypeName(type)) \(codeGen.cIdentifier(for: parameter))")
+      }
     }
 
     var localNameOverridesByDefId: [UInt64: String] = [:]
@@ -1701,7 +1721,12 @@ final class MIRFunctionCodeEmitter {
       let expectedType = index < parameterTypes.count ? parameterTypes[index] : nil
       return emitDirectCallArgument(pair.0, ownership: pair.1, expectedType: expectedType)
     }
-    let argumentList = argumentEmissions.map(\.expression)
+    let argumentList = argumentEmissions.enumerated().filter { index, _ in
+      !(index < parameterTypes.count
+        && (parameterTypes[index] == .void || parameterTypes[index] == .never))
+    }.map { _, emission in
+      emission.expression
+    }
 
     let expression: String
     switch call.callee {
@@ -2697,9 +2722,10 @@ final class MIRFunctionCodeEmitter {
     arguments: [String]
   ) -> String {
     let returnCType = codeGen.cTypeName(returnType)
-    let noCaptureParams = parameters.map { codeGen.cTypeName($0.type) }.joined(separator: ", ")
+    let nonVoidParameters = parameters.filter { $0.type != .void && $0.type != .never }
+    let noCaptureParams = nonVoidParameters.map { codeGen.cTypeName($0.type) }.joined(separator: ", ")
     let noCaptureSignature = noCaptureParams.isEmpty ? "void" : noCaptureParams
-    let withCaptureSignature = (["void*"] + parameters.map { codeGen.cTypeName($0.type) }).joined(separator: ", ")
+    let withCaptureSignature = (["void*"] + nonVoidParameters.map { codeGen.cTypeName($0.type) }).joined(separator: ", ")
     let args = arguments.joined(separator: ", ")
     let argsWithEnv = args.isEmpty ? "\(closureExpr).env" : "\(closureExpr).env, \(args)"
 
@@ -3035,6 +3061,9 @@ final class MIRFunctionCodeEmitter {
   private func emitOperandExpression(_ operand: MIROperand) -> String {
     switch operand {
     case .local(let local):
+      if resolver.type(of: operand) == .void || resolver.type(of: operand) == .never {
+        return "0"
+      }
       return localName(for: local)
     case .function(let symbol):
       return codeGen.callableName(for: symbol)
@@ -3253,7 +3282,7 @@ extension CodeGen {
   ) -> String {
     let cName = cIdentifier(for: identifier)
     let returnType = getFunctionReturnType(identifier.type)
-    let paramList = params.map { getParamCDecl($0) }.joined(separator: ", ")
+    let paramList = makeCParameterList(params)
 
     let savedBuffer = buffer
     buffer = ""

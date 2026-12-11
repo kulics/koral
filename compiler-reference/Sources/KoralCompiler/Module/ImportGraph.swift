@@ -185,7 +185,7 @@ public struct ImportGraph {
         for symbolImport in symbolImports {
             if symbolImport.module == currentModulePath,
                 symbolImport.target == traitModulePath,
-                (symbolImport.symbol == traitName || symbolImport.originalSymbol == traitName),
+                symbolImport.originalSymbol == traitName,
                 (symbolImport.sourceFile == nil || symbolImport.sourceFile == currentSourceFile)
             {
                 return true

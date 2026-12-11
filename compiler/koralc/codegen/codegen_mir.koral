@@ -1539,7 +1539,14 @@ given MIRFunctionCodeEmitter {
 
     emit_operand_expression(self, operand: MIROperand): String = {
         return when operand in {
-            .Local(local) then self.local_name(local),
+            .Local(local) then {
+                when self.local_info(local) in {
+                    .Some(info) then if self.codegen.c_type_name(info.local_type) == "void"
+                        then "0"
+                        else self.local_name(local),
+                    .None() then self.local_name(local),
+                }
+            },
             .Function(symbol) then self.codegen.callable_c_name(symbol),
             .Constant(constant) then self.constant_expression(constant),
         };
@@ -1975,7 +1982,7 @@ given MIRFunctionCodeEmitter {
         };
 
         // Get function parameter types for borrowed-reference wrapping.
-        let fn_param_types = when call.callee in {
+        let mutable fn_param_types = when call.callee in {
             .Function(sym) then {
                 let mutable pts = List[Type].new();
                 let mutable function_type = self.codegen.context.get_function_type(
@@ -1997,6 +2004,21 @@ given MIRFunctionCodeEmitter {
                 pts
             },
             _ then List[Type].new(),
+        };
+        when call.callee in {
+            .Function(_) then {},
+            _ then {
+                let callee_type = self.type_of_operand(call.callee);
+                when callee_type in {
+                    .FunctionType(params, _, _) or .ForeignFunctionType(params, _) then {
+                        fn_param_types = List[Type].new();
+                        for p in params then {
+                            fn_param_types.push(p.param_type);
+                        };
+                    },
+                    _ then {},
+                };
+            },
         };
         let callee_pure = when call.callee in {
             .Function(sym) then {
@@ -2026,6 +2048,8 @@ given MIRFunctionCodeEmitter {
                 fn_param_types[arg_i],
             ) and not is_reference_like_type(arg_type)
                 and not is_borrowed_reference_like_type(arg_type);
+            let erase_void_argument = arg_i < fn_param_types.count()
+                and self.codegen.c_type_name(fn_param_types[arg_i]) == "void";
             if needs_wrap then {
                 let wrapped = self.wrap_value_as_stack_borrow(
                     emission.expression,
@@ -2033,7 +2057,9 @@ given MIRFunctionCodeEmitter {
                     fn_param_types[arg_i],
                 );
                 emissions.push(wrapped);
-                arg_values.push(wrapped.expression);
+                if not erase_void_argument then {
+                    arg_values.push(wrapped.expression);
+                };
             } else {
                 let final_emission = if arg_i < fn_param_types.count() then self.unwrap_reference_like_argument_if_needed(
                     emission,
@@ -2041,7 +2067,9 @@ given MIRFunctionCodeEmitter {
                     fn_param_types[arg_i],
                 ) else emission;
                 emissions.push(final_emission);
-                arg_values.push(final_emission.expression);
+                if not erase_void_argument then {
+                    arg_values.push(final_emission.expression);
+                };
             };
         };
         let expression = when call.callee in {
@@ -2536,10 +2564,16 @@ given MIRFunctionCodeEmitter {
         let mutable param_types = List[String].new();
         when callee_type in {
             .FunctionType(params, _, _) then for param in params then {
-                param_types.push(self.codegen.c_type_name(param.param_type));
+                let c_type = self.codegen.c_type_name(param.param_type);
+                if c_type != "void" then {
+                    param_types.push(c_type);
+                };
             },
             .ForeignFunctionType(params, _) then for param in params then {
-                param_types.push(self.codegen.c_type_name(param.param_type));
+                let c_type = self.codegen.c_type_name(param.param_type);
+                if c_type != "void" then {
+                    param_types.push(c_type);
+                };
             },
             _ then {},
         };
@@ -4227,7 +4261,9 @@ given MIRFunctionCodeEmitter {
             let param_name = if pi < parameter_local_names.count() then parameter_local_names[
                 pi
             ] else self.codegen.c_identifier_for_symbol(param);
-            param_parts.push("\(c_type) \(param_name)");
+            if c_type != "void" then {
+                param_parts.push("\(c_type) \(param_name)");
+            };
         };
         let param_str = if param_parts.is_empty() then "void"
         else join_strings(param_parts, ", ");
@@ -4296,7 +4332,9 @@ given MIRFunctionCodeEmitter {
             let param_name = if pi < parameter_local_names.count() then parameter_local_names[
                 pi
             ] else self.codegen.c_identifier_for_symbol(param);
-            param_parts.push("\(c_type) \(param_name)");
+            if c_type != "void" then {
+                param_parts.push("\(c_type) \(param_name)");
+            };
         };
         let param_str = join_strings(param_parts, ", ");
         let mutable return_c_type = self.codegen.c_type_name(return_type);

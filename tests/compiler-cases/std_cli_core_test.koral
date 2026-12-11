@@ -1,99 +1,308 @@
 // EXPECT: cli core ok
 
 using "std/cli" { ... };
-using "std/os" { Path };
+using "std/text" { Parseable };
 
-private let expect_parsed(parser: CliParser, argv: List[String]): CliMatches = {
-    return when parser.parse(argv) in {
-        .Parsed(matches) then matches,
-        .Help(_) then panic("unexpected help"),
-        .Error(error) then panic("unexpected cli error: " + error.message()),
+type DemoCli(
+    line_number: Bool,
+    verbose: Bool,
+    lambda: Bool,
+    count: Int,
+    patterns: List[String],
+    pattern: String,
+    files: List[String],
+);
+
+given DemoCli: CliCommand {
+    public cli_spec(): CliSpec[DemoCli] =
+        CliSpec[DemoCli].new(
+            "tool",
+            create = () => DemoCli(
+                false,
+                false,
+                false,
+                0,
+                List[String].new(),
+                "",
+                List[String].new(),
+            ),
+        ).flag(
+            "line-number",
+            short = "n",
+            apply = (value) => Result[DemoCli].Ok(
+                DemoCli(
+                    true,
+                    value.verbose,
+                    value.lambda,
+                    value.count,
+                    value.patterns,
+                    value.pattern,
+                    value.files,
+                ),
+            ),
+        ).flag(
+            "verbose",
+            short = "v",
+            apply = (value) => Result[DemoCli].Ok(
+                DemoCli(
+                    value.line_number,
+                    true,
+                    value.lambda,
+                    value.count,
+                    value.patterns,
+                    value.pattern,
+                    value.files,
+                ),
+            ),
+        ).flag(
+            "lambda",
+            short = "λ",
+            apply = (value) => Result[DemoCli].Ok(
+                DemoCli(
+                    value.line_number,
+                    value.verbose,
+                    true,
+                    value.count,
+                    value.patterns,
+                    value.pattern,
+                    value.files,
+                ),
+            ),
+        ).option(
+            "count",
+            short = "C",
+            apply = (value, token) => when Int.parse(token) in {
+                .Ok(count) then Result[DemoCli].Ok(
+                    DemoCli(
+                        value.line_number,
+                        value.verbose,
+                        value.lambda,
+                        count,
+                        value.patterns,
+                        value.pattern,
+                        value.files,
+                    ),
+                ),
+                .Error(error) then Result[DemoCli].Error(error),
+            },
+        ).option_config(
+            CliOptionConfig.new("regexp").short('e').repeatable(),
+            apply = (value, token) => {
+                let patterns = value.patterns.clone();
+                patterns.push(token);
+                return Result[DemoCli].Ok(
+                    DemoCli(
+                        value.line_number,
+                        value.verbose,
+                        value.lambda,
+                        value.count,
+                        patterns,
+                        value.pattern,
+                        value.files,
+                    ),
+                );
+            },
+        ).argument(
+            "pattern",
+            apply = (value, token) => Result[DemoCli].Ok(
+                DemoCli(
+                    value.line_number,
+                    value.verbose,
+                    value.lambda,
+                    value.count,
+                    value.patterns,
+                    token,
+                    value.files,
+                ),
+            ),
+        ).argument_config(
+            CliArgumentConfig.new("file").repeatable(),
+            apply = (value, token) => {
+                let files = value.files.clone();
+                files.push(token);
+                return Result[DemoCli].Ok(
+                    DemoCli(
+                        value.line_number,
+                        value.verbose,
+                        value.lambda,
+                        value.count,
+                        value.patterns,
+                        value.pattern,
+                        files,
+                    ),
+                );
+            },
+        );
+};
+
+private let expect_error_kind(argv: List[String], expected: String): Void = {
+    when parse_cli[DemoCli](argv) in {
+        .Ok(_) then panic("expected parse error"),
+        .Error(error) then {
+            if error is cli_error: CliError then {
+                let actual = when cli_error.kind() in {
+                    .MissingCommand() then "missing-command",
+                    .UnknownCommand() then "unknown-command",
+                    .UnknownOption() then "unknown-option",
+                    .MissingValue() then "missing-value",
+                    .InvalidValue() then "invalid-value",
+                    .MissingArgument() then "missing-argument",
+                    .UnexpectedArgument() then "unexpected-argument",
+                };
+                assert(actual == expected, expected + ": " + error.message());
+            } else {
+                panic("expected CliError");
+            };
+        },
     };
 };
 
-private let expect_error_kind(
-    parser: CliParser,
-    argv: List[String],
-    expected: String,
-): Void = {
-    when parser.parse(argv) in {
-        .Parsed(_) then panic("expected parse error"),
-        .Help(_) then panic("expected parse error, got help"),
-        .Error(error) then {
-            let actual = when error.kind() in {
-                .UnknownSubparser() then "unknown-subparser",
-                .UnknownOption() then "unknown-option",
-                .MissingValue() then "missing-value",
-                .InvalidValue() then "invalid-value",
-                .MissingArgument() then "missing-argument",
-                .UnexpectedArgument() then "unexpected-argument",
-            };
-            assert(actual == expected, expected + ": " + error.message());
-        },
-    };
+type BuildCli(release: Bool);
+
+given BuildCli: CliCommand {
+    public cli_spec(): CliSpec[BuildCli] =
+        CliSpec[BuildCli].new("build", create = () => BuildCli(false)).flag(
+            "release",
+            short = "r",
+            apply = (_) => Result[BuildCli].Ok(BuildCli(true)),
+        );
+};
+
+type RootCli {
+    None(),
+    Build(command: BuildCli, verbose: Bool),
+};
+
+given RootCli: CliCommand {
+    public cli_spec(): CliSpec[RootCli] =
+        CliSpec[RootCli].new("root", create = () => RootCli.None()).flag(
+            "verbose",
+            apply = (value) => when value in {
+                .Build(command, _) then Result[RootCli].Ok(RootCli.Build(command, true)),
+                .None() then Result[RootCli].Ok(RootCli.None()),
+            },
+        ).subspec[BuildCli]((command) => RootCli.Build(command, false));
+};
+
+type TrailingCli(files: List[String], arguments: List[String]);
+
+given TrailingCli: CliCommand {
+    public cli_spec(): CliSpec[TrailingCli] =
+        CliSpec[TrailingCli].new(
+            "trailing",
+            create = () => TrailingCli(List[String].new(), List[String].new()),
+        ).argument_config(
+            CliArgumentConfig.new("file").repeatable(),
+            apply = (value, token) => {
+                let files = value.files.clone();
+                files.push(token);
+                return Result[TrailingCli].Ok(TrailingCli(files, value.arguments));
+            },
+        ).argument_config(
+            CliArgumentConfig.new("argument").repeatable().required().trailing(),
+            apply = (value, token) => {
+                let arguments = value.arguments.clone();
+                arguments.push(token);
+                return Result[TrailingCli].Ok(TrailingCli(value.files, arguments));
+            },
+        );
+};
+
+type FixedTrailingCli(files: List[String], argument: String);
+
+given FixedTrailingCli: CliCommand {
+    public cli_spec(): CliSpec[FixedTrailingCli] =
+        CliSpec[FixedTrailingCli].new(
+            "fixed-trailing",
+            create = () => FixedTrailingCli(List[String].new(), ""),
+        ).argument_config(
+            CliArgumentConfig.new("file").repeatable(),
+            apply = (value, token) => {
+                let files = value.files.clone();
+                files.push(token);
+                return Result[FixedTrailingCli].Ok(
+                    FixedTrailingCli(files, value.argument),
+                );
+            },
+        ).argument_config(
+            CliArgumentConfig.new("argument").required().trailing(),
+            apply = (value, token) => Result[FixedTrailingCli].Ok(
+                FixedTrailingCli(value.files, token),
+            ),
+        );
 };
 
 let main(): Int = {
-    let parser = CliParser.new("tool");
-    let line_number = parser.add_flag(CliFlagSpec.new("line-number").short('n'));
-    let verbose = parser.add_flag(CliFlagSpec.new("verbose").short('v'));
-    let lambda = parser.add_flag(CliFlagSpec.new("lambda").short('λ'));
-    let count = parser.add_option(CliOptionSpec[Int].new("count").short('C'));
-    let pattern = parser.add_option(
-        CliOptionSpec[String].new("regexp").short('e').repeatable(),
-    );
-    let pattern_arg = parser.add_argument(
-        CliArgumentSpec[String].new("pattern").required(),
-    );
-    let files = parser.add_argument(CliArgumentSpec[Path].new("file").repeatable());
-
-    let matches = expect_parsed(
-        parser,
+    let parsed = parse_cli[DemoCli](
         ["tool", "-nvλC2", "-e", "alpha", "-ebeta", "needle", "--", "-file"],
+    ) or let error in panic(error.message());
+    assert(parsed.line_number and parsed.verbose and parsed.lambda, "flags");
+    assert(parsed.count == 2, "attached value");
+    assert(parsed.patterns == ["alpha", "beta"], "repeatable option");
+    assert(parsed.pattern == "needle", "positional");
+    assert(parsed.files == ["-file"], "end of options");
+
+    let long = parse_cli[DemoCli](["tool", "--count=7", "needle"]) or let error in panic(
+        error.message(),
     );
-    assert(matches.is_set(line_number), "line number flag");
-    assert(matches.is_set(verbose), "verbose flag");
-    assert(matches.is_set(lambda), "unicode short flag");
-    assert(matches.option_value(count).unwrap() == 2, "attached short value");
-    let patterns = matches.option_values(pattern);
-    assert(patterns.count() == 2, "repeatable count");
-    assert(patterns[0] == "alpha" and patterns[1] == "beta", "repeatable order");
-    assert(matches.argument_value(pattern_arg).unwrap() == "needle", "positional");
-    let paths = matches.argument_values(files);
-    assert(paths.count() == 1 and paths[0].to_string() == "-file", "end of options");
+    assert(long.count == 7, "long equals value");
 
-    let long = expect_parsed(parser, ["tool", "--count=7", "needle"]);
-    assert(long.option_value(count).unwrap() == 7, "long equals value");
-
-    expect_error_kind(parser, ["tool", "--wat", "needle"], "unknown-option");
-    when parser.parse(["tool", "-z", "needle"]) in {
-        .Error(error) then assert(
-            error.position().unwrap() == 1,
-            "short option error position",
-        ),
-        _ then panic("expected unknown short option"),
-    };
-    expect_error_kind(parser, ["tool", "--count"], "missing-value");
-    expect_error_kind(parser, ["tool", "--count=nope", "needle"], "invalid-value");
-    expect_error_kind(parser, ["tool"], "missing-argument");
-
-    let help_parser = CliParser.new("root");
-    let build = help_parser.subparser("build", description = "Build the project");
-    let release = build.add_flag(CliFlagSpec.new("release").short('r'));
-    let submatches = expect_parsed(help_parser, ["root", "build", "-r"]);
-    assert(submatches.subparser_path().count() == 1, "subparser path");
-    assert(submatches.is_set(release), "subparser flag");
-
-    expect_error_kind(help_parser, ["root", "deploy"], "unknown-subparser");
-    expect_error_kind(help_parser, ["root", "--"], "unknown-subparser");
-    when help_parser.parse(["root", "build", "--help"]) in {
-        .Help(text) then {
-            assert(text.starts_with("Usage: root build"), "subparser help");
-            assert(text.contains("-r, --release"), "short help rendering");
+    expect_error_kind(["tool", "--wat", "needle"], "unknown-option");
+    expect_error_kind(["tool", "--count"], "missing-value");
+    expect_error_kind(["tool", "--count=nope", "needle"], "invalid-value");
+    when parse_cli[DemoCli](["tool", "-z", "needle"]) in {
+        .Error(error) then {
+            if error is cli_error: CliError then {
+                assert(cli_error.position().unwrap() == 1, "short error position");
+            } else {
+                panic("expected cli error");
+            };
         },
-        .Parsed(_) then panic("expected help"),
+        .Ok(_) then panic("expected unknown short option"),
+    };
+
+    when parse_cli[RootCli](["root", "--verbose", "build", "--release"]) in {
+        .Ok(root) then when root in {
+            .Build(command, verbose) then assert(
+                command.release and verbose,
+                "root reducer and subspec",
+            ),
+            .None() then panic("missing subspec"),
+        },
         .Error(error) then panic(error.message()),
     };
+    when parse_cli[RootCli](["root", "--"]) in {
+        .Error(error) then {
+            if error is cli_error: CliError then {
+                assert(cli_error.kind() is .MissingCommand(), "missing command");
+            } else {
+                panic("expected CliError");
+            };
+        },
+        .Ok(_) then panic("expected missing command"),
+    };
+    when parse_cli[RootCli](["root", "build", "--help"]) in {
+        .Error(error) then {
+            assert(error is CliHelp, "help error type");
+            assert(error.message().starts_with("Usage: root build"), "subspec help");
+        },
+        .Ok(_) then panic("expected help"),
+    };
+    let trailing = parse_cli[TrailingCli](["trailing", "file", "--", "arg"]) or let error in panic(
+        error.message(),
+    );
+    assert(trailing.files == ["file"], "normal repeatable before trailing");
+    assert(trailing.arguments == ["arg"], "trailing repeatable");
+    let fixed = parse_cli[FixedTrailingCli](["fixed-trailing", "file", "--", "arg"]) or let error in panic(
+        error.message(),
+    );
+    assert(fixed.files == ["file"] and fixed.argument == "arg", "fixed trailing");
+
+    let void_parser = CliSpec[Void].new("void", create = () => {}).flag(
+        "ok",
+        apply = (value) => Result[Void].Ok(value),
+    ).to_parser();
+    let _ = void_parser.parse(["void", "--ok"]) or let error in panic(error.message());
 
     println("cli core ok");
     return 0;

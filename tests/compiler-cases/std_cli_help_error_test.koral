@@ -4,39 +4,48 @@
 // EXPECT:   -h, --help  Show this help message
 // EXPECT:   input (required)  Input file
 // EXPECT: invalid value for --jobs: invalid character
-// EXPECT: 2
 // EXPECT: unknown option: --wat
 // EXPECT: help and errors ok
 
 using "std/cli" { ... };
+using "std/text" { Parseable };
+
+type HelpCli(jobs: Int, input: String);
+
+given HelpCli: CliCommand {
+    public cli_spec(): CliSpec[HelpCli] =
+        CliSpec[HelpCli].new("demo", create = () => HelpCli(1, "")).help(
+            "A demo parser.",
+        ).option(
+            "jobs",
+            short = "j",
+            help = "Number of workers",
+            apply = (value, token) => when Int.parse(token) in {
+                .Ok(jobs) then Result[HelpCli].Ok(HelpCli(jobs, value.input)),
+                .Error(error) then Result[HelpCli].Error(error),
+            },
+        ).argument_config(
+            CliArgumentConfig.new("input").required().help("Input file"),
+            apply = (value, token) => Result[HelpCli].Ok(HelpCli(value.jobs, token)),
+        );
+};
 
 let main(): Int = {
-    let parser = CliParser.new("demo").description("A demo parser.");
-    let jobs = parser.add_option(
-        CliOptionSpec[Int].new("jobs").short('j').help("Number of workers"),
-    );
-    let input = parser.add_argument(
-        CliArgumentSpec[String].new("input").required().help("Input file"),
-    );
-    let _ = jobs;
-    let _ = input;
-
-    when parser.parse(["demo", "--help"]) in {
-        .Help(text) then println(text),
-        _ then panic("expected help"),
-    };
-    when parser.parse(["demo", "--jobs=nope", "file"]) in {
+    when parse_cli[HelpCli](["demo", "--help"]) in {
         .Error(error) then {
+            assert(error is CliHelp, "help must be an Error");
             println(error.message());
-            println(if error.kind() is .InvalidValue() then 2 else 1);
         },
-        _ then panic("expected invalid value"),
+        .Ok(_) then panic("expected help"),
     };
-    when parser.parse(["demo", "--wat", "file"]) in {
+    when parse_cli[HelpCli](["demo", "--jobs=nope", "file"]) in {
         .Error(error) then println(error.message()),
-        _ then panic("expected unknown option"),
+        .Ok(_) then panic("expected invalid value"),
     };
-
+    when parse_cli[HelpCli](["demo", "--wat", "file"]) in {
+        .Error(error) then println(error.message()),
+        .Ok(_) then panic("expected unknown option"),
+    };
     println("help and errors ok");
     return 0;
 };

@@ -1953,6 +1953,23 @@ given TypeChecker {
             if self.same_expr_type(expr.expr_type, expected_type) then {
                 return expr;
             };
+            if self.context().contains_type_variable(expr.expr_type)
+                or self.context().contains_type_variable(expected_type) then {
+                return when self.storage.constraint_solver.try_unify(
+                    expr.expr_type,
+                    expected_type,
+                    diagnostic_span,
+                ) in {
+                    .Ok(_) then make_typed_expr_ref(
+                        expr.expr_kind,
+                        self.storage.constraint_solver.resolve(expected_type),
+                    ),
+                    .Error(error) then {
+                        self.push_diagnostic_at_span(error.message(), diagnostic_span);
+                        expr
+                    },
+                };
+            };
 
             let mutable adapted = expr;
             let declared_ref_like_type_opt = when expr.expr_kind in {

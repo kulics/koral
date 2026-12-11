@@ -1460,6 +1460,17 @@ given TypeChecker {
                         // and stands.
                         if existing is .GenericParameter(existing_name) and existing_name == name then {
                             bindings.insert(name, normalized_concrete);
+                        } else if existing is .TypeVar(_) then {
+                            let resolved_existing = self.storage.constraint_solver.resolve(
+                                existing,
+                            );
+                            if not self.is_unresolved_expr_type(resolved_existing) then {
+                                bindings.insert(name, resolved_existing);
+                            } else if not self.is_unresolved_expr_type(normalized_concrete)
+                                and not self.contains_generic_parameter(normalized_concrete)
+                                then {
+                                bindings.insert(name, normalized_concrete);
+                            };
                         };
                     },
                     .None() then {
@@ -4410,6 +4421,144 @@ resolve_trait_tool_method_signature(
         ].new();
         self.bind_type_params_from_constraints(declared_params, bindings);
         return bindings;
+    };
+
+    materialize_unbound_method_type_variables(
+        self,
+        method: Symbol,
+        bindings: Dict[String, Type],
+    ): Void = {
+        let declared = self.storage.method_type_params.get(method.def_id) or else List[
+            TypeParameterDecl
+        ].new();
+        for parameter in declared then {
+            let inferable_from_callback_return = self.method_generic_parameter_in_callback_return(
+                method,
+                parameter.name,
+            );
+            let inferable_from_callback_parameter = self.method_generic_parameter_in_callback_parameter(
+                method,
+                parameter.name,
+            );
+            let needs_binding = when bindings.get(parameter.name) in {
+                .Some(value) then when value in {
+                    .GenericParameter(existing) then existing == parameter.name,
+                    _ then false,
+                },
+                .None() then true,
+            };
+            if needs_binding and inferable_from_callback_parameter
+                and not inferable_from_callback_return then {
+                bindings.insert(
+                    parameter.name,
+                    Type.TypeVar(
+                        self.fresh_type_variable(
+                            Option[String].Some(parameter.name),
+                            unknown_span(),
+                        ),
+                    ),
+                );
+            };
+        };
+    };
+
+    method_generic_parameter_in_callback_return(
+        self,
+        method: Symbol,
+        name: String,
+    ): Bool = {
+        let mutable index = 1;
+        while index < self.method_param_count(method) then {
+            let param_type = self.method_param_type(method, index) or else Type.Unknown();
+            when param_type in {
+                .FunctionType(_, return_type, _) or .ForeignFunctionType(_, return_type) then {
+                    if self.type_contains_generic_parameter_name(return_type, name) then {
+                        return true;
+                    };
+                },
+                _ then {},
+            };
+            index += 1;
+        };
+        return false;
+    };
+
+    method_generic_parameter_in_callback_parameter(
+        self,
+        method: Symbol,
+        name: String,
+    ): Bool = {
+        let mutable index = 1;
+        while index < self.method_param_count(method) then {
+            let param_type = self.method_param_type(method, index) or else Type.Unknown();
+            when param_type in {
+                .FunctionType(params, _, _) or .ForeignFunctionType(params, _) then {
+                    for param in params then {
+                        if self.type_contains_generic_parameter_name(
+                            param.param_type,
+                            name,
+                        ) then {
+                            return true;
+                        };
+                    };
+                },
+                _ then {},
+            };
+            index += 1;
+        };
+        return false;
+    };
+
+    type_contains_generic_parameter_name(self, t: Type, name: String): Bool = {
+        return when t in {
+            .GenericParameter(actual) then actual == name,
+            .ReferenceType(inner) or .MutableReferenceType(inner)
+            or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner)
+            or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner)
+            or .PointerType(inner) or .MutablePointerType(inner) then self.type_contains_generic_parameter_name(
+                inner,
+                name,
+            ),
+            .GenericStruct(_, args) or .GenericEnum(_, args)
+            or .TraitObject(_, args, _) then {
+                for arg in args then {
+                    if self.type_contains_generic_parameter_name(arg, name) then {
+                        return true;
+                    };
+                };
+                false
+            },
+            .FunctionType(params, return_type, _) or .ForeignFunctionType(params, return_type) then {
+                for param in params then {
+                    if self.type_contains_generic_parameter_name(
+                        param.param_type,
+                        name,
+                    ) then {
+                        return true;
+                    };
+                };
+                self.type_contains_generic_parameter_name(return_type, name)
+            },
+            _ then false,
+        };
+    };
+
+    resolve_inference_bindings(
+        self,
+        bindings: Dict[String, Type],
+    ): Void = {
+        let mutable resolved = List[Pair[String, Type]].new();
+        for entry in bindings then {
+            resolved.push(
+                Pair[String, Type](
+                    entry.first,
+                    self.storage.constraint_solver.resolve(entry.second),
+                ),
+            );
+        };
+        for entry in resolved then {
+            bindings.insert(entry.first, entry.second);
+        };
     };
 
     /// Bind the receiver template's type parameter NAMES to the written type

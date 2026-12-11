@@ -13,34 +13,44 @@ using "std/os" { ... };
 // CLI Entry Point
 // ============================================================================
 
+type FmtCommand(check: Bool, files: List[String]);
+
+given FmtCommand: CliCommand {
+    public cli_spec(): CliSpec[FmtCommand] =
+        CliSpec[FmtCommand].new(
+            "koral-fmt",
+            create = () => FmtCommand(false, List[String].new()),
+        ).help("Format Koral source files.").flag(
+            "check",
+            help = "Check if files are formatted",
+            apply = (command) => Result[FmtCommand].Ok(FmtCommand(true, command.files)),
+        ).argument_config(
+            CliArgumentConfig.new("file").repeatable().required().help(
+                "Koral source files",
+            ),
+            apply = (command, token) => {
+                let files = command.files.clone();
+                files.push(token);
+                return Result[FmtCommand].Ok(FmtCommand(command.check, files));
+            },
+        );
+};
+
 let main(): Void = {
-    let parser = CliParser.new("koral-fmt").description("Format Koral source files.");
-    let check = parser.add_flag(
-        CliFlagSpec.new("check").help("Check if files are formatted"),
-    );
-    let files_arg = parser.add_argument(
-        CliArgumentSpec[Path].new("file").repeatable().required().help(
-            "Koral source files",
-        ),
-    );
-    let matches = when parser.parse(args()) in {
-        .Parsed(value) then value,
-        .Help(text) then {
-            println(text);
+    let command = parse_cli[FmtCommand](args()) or let error in {
+        if error is help: CliHelp then {
+            println(help.message());
             exit(0);
-        },
-        .Error(error) then {
-            eprintln("Error: \(error.message())");
-            eprintln(parser.help());
-            exit(2);
-        },
+        };
+        eprintln("Error: \(error.message())");
+        eprintln(FmtCommand.cli_spec().to_parser().help());
+        exit(2);
     };
-    let check_mode = matches.is_set(check);
-    let files = matches.argument_values(files_arg).map((path) => path.to_string());
+    let check_mode = command.check;
 
     let mutable had_error = false;
 
-    for path in files then {
+    for path in command.files then {
         if check_mode then {
             when check_file(path) in {
                 .Ok(is_formatted) then {

@@ -6,12 +6,121 @@ import Foundation
 
 extension TypeChecker {
 
+  private func inferLambdaParameterBindings(
+    lambdaParameters: [(name: String, type: TypeNode?)],
+    expectedType: Type,
+    body: ExpressionNode,
+    bindings: inout [String: Type]
+  ) {
+    guard case .function(let expectedParams, _, _) = expectedType else { return }
+    var lambdaGenericParams: [String: String] = [:]
+    for (lambdaParam, expectedParam) in zip(lambdaParameters, expectedParams) {
+      if case .genericParameter(let name) = expectedParam.type {
+        lambdaGenericParams[lambdaParam.name] = name
+      }
+    }
+    guard !lambdaGenericParams.isEmpty else { return }
+    inferLambdaBindingsFromExpression(
+      body,
+      lambdaGenericParams: lambdaGenericParams,
+      bindings: &bindings
+    )
+  }
+
+  private func inferLambdaBindingsFromExpression(
+    _ expression: ExpressionNode,
+    lambdaGenericParams: [String: String],
+    bindings: inout [String: Type]
+  ) {
+    switch expression {
+    case .call(let callee, let arguments, _):
+      if let parameterTypes = directConstructorParameterTypes(callee) {
+        for (argument, expectedType) in zip(arguments, parameterTypes) {
+          guard let inner = argument.expression else { continue }
+          if case .identifier(let name, _) = inner,
+             let genericName = lambdaGenericParams[name],
+             !context.containsGenericParameter(expectedType),
+             bindings[genericName] == nil {
+            bindings[genericName] = expectedType
+          }
+          inferLambdaBindingsFromExpression(
+            inner,
+            lambdaGenericParams: lambdaGenericParams,
+            bindings: &bindings
+          )
+        }
+      } else {
+        for argument in arguments {
+          if let inner = argument.expression {
+            inferLambdaBindingsFromExpression(
+              inner,
+              lambdaGenericParams: lambdaGenericParams,
+              bindings: &bindings
+            )
+          }
+        }
+      }
+    case .blockExpression(_, let tail, _):
+      if let tail {
+        inferLambdaBindingsFromExpression(
+          tail,
+          lambdaGenericParams: lambdaGenericParams,
+          bindings: &bindings
+        )
+      }
+    case .ifExpression(let condition, let thenBranch, let elseBranch, _):
+      inferLambdaBindingsFromExpression(
+        condition,
+        lambdaGenericParams: lambdaGenericParams,
+        bindings: &bindings
+      )
+      inferLambdaBindingsFromExpression(
+        thenBranch,
+        lambdaGenericParams: lambdaGenericParams,
+        bindings: &bindings
+      )
+      if let elseBranch {
+        inferLambdaBindingsFromExpression(
+          elseBranch,
+          lambdaGenericParams: lambdaGenericParams,
+          bindings: &bindings
+        )
+      }
+    default:
+      break
+    }
+  }
+
+  private func directConstructorParameterTypes(_ callee: ExpressionNode) -> [Type]? {
+    switch callee {
+    case .memberPath(.identifier(let typeName, _), let path, _)
+      where path.count == 1:
+      guard let type = currentScope.lookupType(typeName, sourceFile: currentSourceFile)
+      else { return nil }
+      if case .enum(let defId) = type {
+        return context.getEnumCases(defId)?
+          .first(where: { $0.name == path[0] })?
+          .parameters.map { $0.type }
+      }
+    case .identifier(let typeName, _):
+      guard let type = currentScope.lookupType(typeName, sourceFile: currentSourceFile)
+      else { return nil }
+      if case .structure(let defId) = type {
+        return context.getStructMembers(defId)?.map { $0.type }
+      }
+    default:
+      return nil
+    }
+    return nil
+  }
+
   private func visibleGenericFunctionTemplate(_ name: String) -> GenericFunctionTemplate? {
     func template(for defId: DefId) -> GenericFunctionTemplate? {
       guard case .genericTemplate(.function)? = defIdMap.getKind(defId),
             let info = defIdMap.getGenericFunctionTemplateInfo(defId) else {
         return nil
       }
+
       return GenericFunctionTemplate(
         defId: defId,
         typeParameters: info.typeParameters,
@@ -6947,6 +7056,21 @@ extension TypeChecker {
 
       var typedArguments: [TypedExpressionNode] = []
       var methodTypeParamBindings: [String: Type] = [:]
+
+      // A lambda can be the only occurrence that constrains a method type
+      // parameter: `(child) => Parent.Build(child)`. Seed the binding from
+      // lambda parameter uses in directly inspectable constructor calls
+      // before the normal two-pass check gives the lambda its contextual type.
+      for (arg, param) in zip(arguments, params.dropFirst()) {
+        if case .lambdaExpression(let lambdaParams, _, let body, _) = arg {
+          inferLambdaParameterBindings(
+            lambdaParameters: lambdaParams,
+            expectedType: param.type,
+            body: body,
+            bindings: &methodTypeParamBindings
+          )
+        }
+      }
       
       // Two-pass inference for method-level generics:
       // Pass 1: Infer non-lambda arguments first to get initial type parameter bindings
@@ -6956,6 +7080,7 @@ extension TypeChecker {
             // Skip lambdas in first pass
             continue
           }
+
           let typedArg: TypedExpressionNode
           if case .rangeExpression(let op, let left, let right, _) = arg {
             typedArg = try inferRangeExpression(
@@ -7271,10 +7396,18 @@ extension TypeChecker {
 
     // Plan call arguments through the unified planner (labels + defaults).
     let expectedArgCount = params.count - 1
-    let paramMeta = callArgumentParamMeta(
-      defId: methodResult.methodSymbol.defId,
-      argumentCount: expectedArgCount
-    )
+    let paramMeta: (names: [String], isNamed: [Bool], defaults: [ExpressionNode?])
+    if let declaredMeta = methodResult.parameterMeta {
+      paramMeta = callParamMeta(
+        from: declaredMeta,
+        argumentCount: expectedArgCount
+      )
+    } else {
+      paramMeta = callArgumentParamMeta(
+        defId: methodResult.methodSymbol.defId,
+        argumentCount: expectedArgCount
+      )
+    }
     let arguments = try planCallArgumentExpressions(
       callArgs,
       paramNames: paramMeta.names,

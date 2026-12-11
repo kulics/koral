@@ -3,167 +3,260 @@
 // ============================================================================
 
 using "std/cli" { ... };
-using "std/os" { Path };
 
 public type CliArgs(command: String, args: List[String], flags: Dict[String, String]);
 
-/// Parse command-line arguments into the legacy dispatch shape.
-public let parse_cli_args(argv: List[String]): Result[CliArgs] = {
-    if argv.count() < 2 then {
-        return .Error("no command provided");
-    };
+private type KoralInitCommand(parsed: CliArgs);
+private type KoralBuildCommand(parsed: CliArgs);
+private type KoralCheckCommand(parsed: CliArgs);
+private type KoralLintCommand(parsed: CliArgs);
+private type KoralRunCommand(parsed: CliArgs);
+private type KoralTestCommand(parsed: CliArgs);
+private type KoralGetCommand(parsed: CliArgs);
+private type KoralFormatCommand(parsed: CliArgs);
+private type KoralCleanCommand(parsed: CliArgs);
+private type KoralVersionCommand(parsed: CliArgs);
+private type KoralHelpCommand(parsed: CliArgs);
 
-    let parser = CliParser.new("koral");
+private let empty_cli_args(command: String): CliArgs =
+    CliArgs(command, List[String].new(), Dict[String, String].new());
 
-    let init_parser = parser.subparser("init");
-    let init_args = init_parser.add_argument(
-        CliArgumentSpec[String].new("project").repeatable(),
-    );
-
-    let build_parser = parser.subparser("build");
-    let build_release = build_parser.add_flag(CliFlagSpec.new("release"));
-    let build_debug = build_parser.add_flag(CliFlagSpec.new("debug"));
-    let build_module = build_parser.add_option(CliOptionSpec[String].new("module"));
-    let build_args = build_parser.add_argument(
-        CliArgumentSpec[String].new("argument").repeatable(),
-    );
-
-    let check_parser = parser.subparser("check");
-    let check_module = check_parser.add_option(CliOptionSpec[String].new("module"));
-    let check_args = check_parser.add_argument(
-        CliArgumentSpec[String].new("argument").repeatable(),
-    );
-
-    let lint_parser = parser.subparser("lint");
-    let lint_args = lint_parser.add_argument(
-        CliArgumentSpec[String].new("directory").repeatable(),
-    );
-
-    let run_parser = parser.subparser("run");
-    let run_release = run_parser.add_flag(CliFlagSpec.new("release"));
-    let run_debug = run_parser.add_flag(CliFlagSpec.new("debug"));
-    let run_module = run_parser.add_option(CliOptionSpec[String].new("module"));
-    let run_args = run_parser.add_argument(
-        CliArgumentSpec[String].new("argument").repeatable(),
-    );
-
-    let test_parser = parser.subparser("test");
-    let test_release = test_parser.add_flag(CliFlagSpec.new("release"));
-    let test_debug = test_parser.add_flag(CliFlagSpec.new("debug"));
-    let test_module = test_parser.add_option(CliOptionSpec[String].new("module"));
-    let test_filter = test_parser.add_option(CliOptionSpec[String].new("filter"));
-    let test_list = test_parser.add_flag(CliFlagSpec.new("list"));
-    let test_verbose = test_parser.add_flag(CliFlagSpec.new("verbose"));
-    let test_args = test_parser.add_argument(
-        CliArgumentSpec[String].new("argument").repeatable(),
-    );
-
-    let get_parser = parser.subparser("get");
-    let get_args = get_parser.add_argument(
-        CliArgumentSpec[String].new("package").repeatable(),
-    );
-
-    let format_parser = parser.subparser("format");
-    let format_args = format_parser.add_argument(
-        CliArgumentSpec[Path].new("file").repeatable(),
-    );
-
-    let clean_parser = parser.subparser("clean");
-    let clean_args = clean_parser.add_argument(
-        CliArgumentSpec[String].new("argument").repeatable(),
-    );
-    let _ = parser.subparser("version");
-    let _ = parser.subparser("help");
-
-    let matches = when parser.parse(argv) in {
-        .Parsed(value) then value,
-        .Help(_) then return .Error("__CLI_HELP__"),
-        .Error(error) then return .Error(error.message()),
-    };
-    let command = matches.subparser_path()[0];
-    let mutable args = List[String].new();
-    let mutable flags = Dict[String, String].new();
-
-    when command in {
-        "init" then {
-            args = matches.argument_values(init_args);
-        },
-        "build" then {
-            args = matches.argument_values(build_args);
-            if matches.is_set(build_release) then {
-                flags.insert("--release", "");
-            };
-            if matches.is_set(build_debug) then {
-                flags.insert("--debug", "");
-            };
-            if matches.option_value(build_module) is .Some(value) then {
-                flags.insert("--module", value);
-            };
-        },
-        "check" then {
-            args = matches.argument_values(check_args);
-            if matches.option_value(check_module) is .Some(value) then {
-                flags.insert("--module", value);
-            };
-        },
-        "lint" then {
-            args = matches.argument_values(lint_args);
-        },
-        "run" then {
-            let _ = matches.argument_values(run_args);
-            let mutable after_separator = false;
-            for i in 2..<argv.count() then {
-                if after_separator then {
-                    args.push(argv[i]);
-                } else if argv[i] == "--" then {
-                    after_separator = true;
-                };
-            };
-            if matches.is_set(run_release) then {
-                flags.insert("--release", "");
-            };
-            if matches.is_set(run_debug) then {
-                flags.insert("--debug", "");
-            };
-            if matches.option_value(run_module) is .Some(value) then {
-                flags.insert("--module", value);
-            };
-        },
-        "test" then {
-            args = matches.argument_values(test_args);
-            if matches.is_set(test_release) then {
-                flags.insert("--release", "");
-            };
-            if matches.is_set(test_debug) then {
-                flags.insert("--debug", "");
-            };
-            if matches.option_value(test_module) is .Some(value) then {
-                flags.insert("--module", value);
-            };
-            if matches.option_value(test_filter) is .Some(value) then {
-                flags.insert("--filter", value);
-            };
-            if matches.is_set(test_list) then {
-                flags.insert("--list", "");
-            };
-            if matches.is_set(test_verbose) then {
-                flags.insert("--verbose", "");
-            };
-        },
-        "get" then {
-            args = matches.argument_values(get_args);
-        },
-        "format" then {
-            args = matches.argument_values(format_args).map((path) => path.to_string());
-        },
-        "clean" then {
-            args = matches.argument_values(clean_args);
-        },
-        "version" or "help" then {},
-        _ then panic("unreachable subparser"),
-    };
-    return .Ok(CliArgs(command, args, flags));
+private let apply_argument[T: Any](
+    command: T,
+    args: List[String],
+    token: String,
+): Result[T] = {
+    args.push(token);
+    return Result[T].Ok(command);
 };
+
+private let apply_flag[T: Any](
+    command: T,
+    flags: Dict[String, String],
+    name: String,
+): Result[T] = {
+    flags.insert(name, "");
+    return Result[T].Ok(command);
+};
+
+private let apply_option[T: Any](
+    command: T,
+    flags: Dict[String, String],
+    name: String,
+    value: String,
+): Result[T] = {
+    flags.insert(name, value);
+    return Result[T].Ok(command);
+};
+
+given KoralInitCommand: CliCommand {
+    public cli_spec(): CliSpec[KoralInitCommand] =
+        CliSpec[KoralInitCommand].new(
+            "init",
+            create = () => KoralInitCommand(empty_cli_args("init")),
+        ).argument_config(
+            CliArgumentConfig.new("project").repeatable(),
+            apply = (command, token) => apply_argument(
+                command,
+                command.parsed.args,
+                token,
+            ),
+        );
+};
+
+given KoralBuildCommand: CliCommand {
+    public cli_spec(): CliSpec[KoralBuildCommand] =
+        CliSpec[KoralBuildCommand].new(
+            "build",
+            create = () => KoralBuildCommand(empty_cli_args("build")),
+        ).flag(
+            "release",
+            apply = (command) => apply_flag(command, command.parsed.flags, "--release"),
+        ).flag(
+            "debug",
+            apply = (command) => apply_flag(command, command.parsed.flags, "--debug"),
+        ).option(
+            "module",
+            apply = (command, token) => apply_option(
+                command,
+                command.parsed.flags,
+                "--module",
+                token,
+            ),
+        );
+};
+
+given KoralCheckCommand: CliCommand {
+    public cli_spec(): CliSpec[KoralCheckCommand] =
+        CliSpec[KoralCheckCommand].new(
+            "check",
+            create = () => KoralCheckCommand(empty_cli_args("check")),
+        ).option(
+            "module",
+            apply = (command, token) => apply_option(
+                command,
+                command.parsed.flags,
+                "--module",
+                token,
+            ),
+        );
+};
+
+given KoralLintCommand: CliCommand {
+    public cli_spec(): CliSpec[KoralLintCommand] =
+        CliSpec[KoralLintCommand].new(
+            "lint",
+            create = () => KoralLintCommand(empty_cli_args("lint")),
+        ).argument_config(
+            CliArgumentConfig.new("directory").repeatable(),
+            apply = (command, token) => apply_argument(
+                command,
+                command.parsed.args,
+                token,
+            ),
+        );
+};
+
+given KoralRunCommand: CliCommand {
+    public cli_spec(): CliSpec[KoralRunCommand] =
+        CliSpec[KoralRunCommand].new(
+            "run",
+            create = () => KoralRunCommand(empty_cli_args("run")),
+        ).flag(
+            "release",
+            apply = (command) => apply_flag(command, command.parsed.flags, "--release"),
+        ).flag(
+            "debug",
+            apply = (command) => apply_flag(command, command.parsed.flags, "--debug"),
+        ).option(
+            "module",
+            apply = (command, token) => apply_option(
+                command,
+                command.parsed.flags,
+                "--module",
+                token,
+            ),
+        ).argument_config(
+            CliArgumentConfig.new("argument").repeatable().trailing(),
+            apply = (command, token) => apply_argument(
+                command,
+                command.parsed.args,
+                token,
+            ),
+        );
+};
+
+given KoralTestCommand: CliCommand {
+    public cli_spec(): CliSpec[KoralTestCommand] =
+        CliSpec[KoralTestCommand].new(
+            "test",
+            create = () => KoralTestCommand(empty_cli_args("test")),
+        ).flag(
+            "release",
+            apply = (command) => apply_flag(command, command.parsed.flags, "--release"),
+        ).flag(
+            "debug",
+            apply = (command) => apply_flag(command, command.parsed.flags, "--debug"),
+        ).option(
+            "module",
+            apply = (command, token) => apply_option(
+                command,
+                command.parsed.flags,
+                "--module",
+                token,
+            ),
+        ).option(
+            "filter",
+            apply = (command, token) => apply_option(
+                command,
+                command.parsed.flags,
+                "--filter",
+                token,
+            ),
+        ).flag(
+            "list",
+            apply = (command) => apply_flag(command, command.parsed.flags, "--list"),
+        ).flag(
+            "verbose",
+            apply = (command) => apply_flag(command, command.parsed.flags, "--verbose"),
+        );
+};
+
+given KoralGetCommand: CliCommand {
+    public cli_spec(): CliSpec[KoralGetCommand] =
+        CliSpec[KoralGetCommand].new(
+            "get",
+            create = () => KoralGetCommand(empty_cli_args("get")),
+        ).argument_config(
+            CliArgumentConfig.new("package").repeatable(),
+            apply = (command, token) => apply_argument(
+                command,
+                command.parsed.args,
+                token,
+            ),
+        );
+};
+
+given KoralFormatCommand: CliCommand {
+    public cli_spec(): CliSpec[KoralFormatCommand] =
+        CliSpec[KoralFormatCommand].new(
+            "format",
+            create = () => KoralFormatCommand(empty_cli_args("format")),
+        ).argument_config(
+            CliArgumentConfig.new("file").repeatable(),
+            apply = (command, token) => apply_argument(
+                command,
+                command.parsed.args,
+                token,
+            ),
+        );
+};
+
+given KoralCleanCommand: CliCommand {
+    public cli_spec(): CliSpec[KoralCleanCommand] =
+        CliSpec[KoralCleanCommand].new(
+            "clean",
+            create = () => KoralCleanCommand(empty_cli_args("clean")),
+        );
+};
+
+given KoralVersionCommand: CliCommand {
+    public cli_spec(): CliSpec[KoralVersionCommand] =
+        CliSpec[KoralVersionCommand].new(
+            "version",
+            create = () => KoralVersionCommand(empty_cli_args("version")),
+        );
+};
+
+given KoralHelpCommand: CliCommand {
+    public cli_spec(): CliSpec[KoralHelpCommand] =
+        CliSpec[KoralHelpCommand].new(
+            "help",
+            create = () => KoralHelpCommand(empty_cli_args("help")),
+        );
+};
+
+given CliArgs: CliCommand {
+    public cli_spec(): CliSpec[CliArgs] =
+        CliSpec[CliArgs].new("koral", create = () => empty_cli_args("")).subspec[KoralInitCommand](
+            (command) => command.parsed,
+        ).subspec[KoralBuildCommand]((command) => command.parsed).subspec[KoralCheckCommand](
+            (command) => command.parsed,
+        ).subspec[KoralLintCommand]((command) => command.parsed).subspec[KoralRunCommand](
+            (command) => command.parsed,
+        ).subspec[KoralTestCommand]((command) => command.parsed).subspec[KoralGetCommand](
+            (command) => command.parsed,
+        ).subspec[KoralFormatCommand]((command) => command.parsed).subspec[KoralCleanCommand](
+            (command) => command.parsed,
+        ).subspec[KoralVersionCommand]((command) => command.parsed).subspec[KoralHelpCommand](
+            (command) => command.parsed,
+        );
+};
+
+/// Parse command-line arguments into the dispatch model.
+public let parse_cli_args(argv: List[String]): Result[CliArgs] = if argv.count() < 2 then Result[CliArgs].Error(
+    "no command provided",
+) else parse_cli[CliArgs](argv);
 
 /// Dispatch to the appropriate subcommand handler
 public let dispatch(cli_args: CliArgs): Int = {

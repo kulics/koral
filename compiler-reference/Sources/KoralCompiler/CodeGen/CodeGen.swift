@@ -1341,7 +1341,7 @@ public class CodeGen {
     // (cffi-design.md §C) or the Koral name verbatim.
     let cName = qualifiedName(for: identifier)
     let returnType = getFunctionReturnType(identifier.type)
-    let paramList = params.map { getParamCDecl($0) }.joined(separator: ", ")
+    let paramList = makeCParameterList(params)
 
     if case .function(_, let ret, _) = identifier.type, ret == .never {
       buffer += "_Noreturn "
@@ -1354,7 +1354,7 @@ public class CodeGen {
   private func generateFunctionDeclaration(_ identifier: Symbol, _ params: [Symbol]) {
     let cName = cIdentifier(for: identifier)
     let returnType = getFunctionReturnType(identifier.type)
-    let paramList = params.map { getParamCDecl($0) }.joined(separator: ", ")
+    let paramList = makeCParameterList(params)
     // 与 koralc 的 emit_function_declaration 同规：Never 返回的函数声明带
     // `_Noreturn`——定义侧（generateMIRGlobalFunction）必须同缀，属性失配
     // 会让 clang 丢掉 noreturn，热循环冷路径的 Never 助手退化成全量 clobber。
@@ -1367,6 +1367,13 @@ public class CodeGen {
   // 生成参数的 C 声明：类型若为 reference(T) 则 getCType 返回 T*
   func getParamCDecl(_ param: Symbol) -> String {
     return "\(cTypeName(param.type)) \(cIdentifier(for: param))"
+  }
+
+  func makeCParameterList(_ params: [Symbol]) -> String {
+    let rendered = params.filter { $0.type != .void && $0.type != .never }.map {
+      getParamCDecl($0)
+    }
+    return rendered.isEmpty ? "void" : rendered.joined(separator: ", ")
   }
 
   func nextTemp() -> String {
@@ -1578,6 +1585,13 @@ public class CodeGen {
     return resolved
   }
 
+  func storageCTypeName(_ type: Type) -> String {
+    if type == .void || type == .never {
+      return "uint8_t"
+    }
+    return cTypeName(type)
+  }
+
   /// A fixed array is a single-field wrapper struct: `struct { T data[N]; }`.
   /// The C standard gives that exactly the layout of a bare `T[N]` (first
   /// member at offset 0, no trailing padding), so a `type foreign` field of
@@ -1587,7 +1601,10 @@ public class CodeGen {
   private func generateForeignFunctionTypedefs() -> String {
     var out = ""
     for def in TypeHandlerRegistry.shared.usedForeignFunctionTypedefs {
-      let paramStr = def.params.map { cTypeName($0.type) }.joined(separator: ", ")
+      let params = def.params.filter { $0.type != .void && $0.type != .never }.map {
+        cTypeName($0.type)
+      }
+      let paramStr = params.isEmpty ? "void" : params.joined(separator: ", ")
       out += "typedef \(cTypeName(def.returns)) (*\(def.name))(\(paramStr));\n"
     }
     return out
@@ -1732,7 +1749,10 @@ public class CodeGen {
     }
     for def in TypeHandlerRegistry.shared.usedForeignFunctionTypedefs
     where fnPtrNames.contains(def.name) {
-      let paramStr = def.params.map { cTypeName($0.type) }.joined(separator: ", ")
+      let params = def.params.filter { $0.type != .void && $0.type != .never }.map {
+        cTypeName($0.type)
+      }
+      let paramStr = params.isEmpty ? "void" : params.joined(separator: ", ")
       header += "typedef \(cTypeName(def.returns)) (*\(def.name))(\(paramStr));\n"
       wroteTypedefs = true
     }
@@ -1742,9 +1762,10 @@ public class CodeGen {
     if !exportFunctions.isEmpty {
       header += "// Exported Koral functions (C ABI).\n"
       for function in exportFunctions {
-        let paramList = function.params.isEmpty
-          ? "void"
-          : function.params.map { cTypeName($0.type) }.joined(separator: ", ")
+        let params = function.params.filter { $0.type != .void && $0.type != .never }.map {
+          cTypeName($0.type)
+        }
+        let paramList = params.isEmpty ? "void" : params.joined(separator: ", ")
         header += "\(cTypeName(function.returns)) \(function.name)(\(paramList));\n"
       }
       header += "\n"
