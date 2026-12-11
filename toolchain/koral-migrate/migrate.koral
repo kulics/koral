@@ -14,24 +14,43 @@
 
 using "koral_syntax" { ... };
 
+using "std/cli" { ... };
 using "std/os" { ... };
 
 // ============================================================================
 // CLI Entry Point
 // ============================================================================
 
-let main(): Void = {
-    let arguments = args();
+private type MigrateCommand(files: List[String]);
 
-    if arguments.count() <= 1 then {
-        eprintln("Usage: koral-migrate <file1.koral> [file2.koral ...]");
-        exit(1);
+given MigrateCommand: CliCommand {
+    public cli_spec(): CliSpec[MigrateCommand] =
+        CliSpec[MigrateCommand].new(
+            "koral-migrate",
+            create = () => MigrateCommand(List[String].new()),
+        ).help("Rewrite Koral source files to the current syntax").argument_config(
+            CliArgumentConfig.new("file").repeatable().required(),
+            apply = (command, token) => {
+                let files = command.files.clone();
+                files.push(token);
+                return Result[MigrateCommand].Ok(MigrateCommand(files));
+            },
+        );
+};
+
+let main(): Void = {
+    let command = parse_cli[MigrateCommand](args()) or let error in {
+        if error is CliHelp then {
+            println(error.message());
+            exit(0);
+        };
+        eprintln("Error: \(error.message())");
+        exit(2);
     };
 
     let mutable had_error = false;
 
-    for i in 1..<arguments.count() then {
-        let path = arguments[i];
+    for path in command.files then {
         when migrate_file(path) in {
             .Ok(_) then {},
             .Error(e) then {

@@ -12,6 +12,7 @@
 
 using "std/os" { ... };
 using "std/io" { ... };
+using "std/cli" { ... };
 using "std/hex" { ... };
 using "std/math" { ... };
 
@@ -206,23 +207,6 @@ private let hash_file(path: String): Result[List[UInt8]] = {
 // Help and Version
 // ============================================================================
 
-private let show_help(): Void = {
-    let help = """
-        Usage: sha256sum FILE...
-        Print SHA-256 (FIPS 180-4) checksums of each FILE.
-
-        Output format: <checksum>  <file>
-
-        Options:
-          -h, --help       show this help text
-          -v, --version    show version information
-
-        This sample accepts file paths only; `-` is not defined as a stdin
-        convention. Byte-oriented stdin is available through `std/io`.
-        """;
-    println(help);
-};
-
 private let show_version(): Void = {
     println("koral-sha256sum 1.0.0");
 };
@@ -231,44 +215,54 @@ private let show_version(): Void = {
 // Entry
 // ============================================================================
 
+private type SumCommand(files: List[String], version: Bool);
+
+given SumCommand: CliCommand {
+    public cli_spec(): CliSpec[SumCommand] =
+        CliSpec[SumCommand].new(
+            "sha256sum",
+            create = () => SumCommand(List[String].new(), false),
+        ).help("Print SHA-256 checksums of each file").flag(
+            "version",
+            short = "v",
+            apply = (command) => Result[SumCommand].Ok(SumCommand(command.files, true)),
+        ).argument_config(
+            CliArgumentConfig.new("file").repeatable(),
+            apply = (command, token) => {
+                if token == "-" then {
+                    return Result[SumCommand].Error(
+                        "this sample does not treat '-' as stdin",
+                    );
+                };
+                let files = command.files.clone();
+                files.push(token);
+                return Result[SumCommand].Ok(SumCommand(files, command.version));
+            },
+        );
+};
+
 public let main(): Int = {
-    let argv = args();
-
-    let mutable files = List[String].new();
-    for arg in argv.lazy().skip(1) then {
-        when arg in {
-            "-h" or "--help" then {
-                show_help();
-                return 0;
-            },
-            "-v" or "--version" then {
-                show_version();
-                return 0;
-            },
-            "-" then {
-                eprintln("sha256sum: this sample does not treat '-' as stdin");
-                eprintln("Try `sha256sum --help` for more information.");
-                return 2;
-            },
-            _ where arg.starts_with("-") and arg != "-" then {
-                eprintln("sha256sum: unrecognized option `\(arg)`");
-                eprintln("Try `sha256sum --help` for more information.");
-                return 2;
-            },
-            _ then {
-                files.push(arg);
-            },
+    let command = parse_cli[SumCommand](args()) or let error in {
+        if error is CliHelp then {
+            println(error.message());
+            return 0;
         };
+        eprintln("sha256sum: \(error.message())");
+        eprintln("Try `sha256sum --help` for more information.");
+        return 2;
     };
-
-    if files is [] then {
+    if command.version then {
+        show_version();
+        return 0;
+    };
+    if command.files.is_empty() then {
         eprintln("sha256sum: missing operand");
         eprintln("Try `sha256sum --help` for more information.");
         return 2;
     };
 
     let mutable had_error = false;
-    for file in files then {
+    for file in command.files then {
         let digest = hash_file(file) or let e in {
             eprintln("sha256sum: \(e.message())");
             had_error = true;

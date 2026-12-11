@@ -1,331 +1,385 @@
-// ============================================================================
-// Koral Build System - Command Dispatch
-// ============================================================================
-
 using "std/cli" { ... };
 
-public type CliArgs(command: String, args: List[String], flags: Dict[String, String]);
+public type KoralAction(run: () -> Int);
 
-private type KoralInitCommand(parsed: CliArgs);
-private type KoralBuildCommand(parsed: CliArgs);
-private type KoralCheckCommand(parsed: CliArgs);
-private type KoralLintCommand(parsed: CliArgs);
-private type KoralRunCommand(parsed: CliArgs);
-private type KoralTestCommand(parsed: CliArgs);
-private type KoralGetCommand(parsed: CliArgs);
-private type KoralFormatCommand(parsed: CliArgs);
-private type KoralCleanCommand(parsed: CliArgs);
-private type KoralVersionCommand(parsed: CliArgs);
-private type KoralHelpCommand(parsed: CliArgs);
+private type InitCommand(project: Option[String]);
+private type BuildCommand(release: Bool, debug: Bool, module: Option[String]);
+private type CheckCommand(module: Option[String]);
+private type LintCommand(directory: Option[String]);
+private type RunCommand(
+    release: Bool,
+    debug: Bool,
+    module: Option[String],
+    arguments: List[String],
+);
+private type TestCommand(
+    release: Bool,
+    debug: Bool,
+    module: Option[String],
+    filter: Option[String],
+    list: Bool,
+    verbose: Bool,
+);
+private type GetCommand(packages: List[String]);
+private type FormatCommand(files: List[String]);
+private type CleanCommand();
+private type VersionCommand();
+private type HelpCommand();
 
-private let empty_cli_args(command: String): CliArgs =
-    CliArgs(command, List[String].new(), Dict[String, String].new());
-
-private let apply_argument[T: Any](
-    command: T,
-    args: List[String],
-    token: String,
-): Result[T] = {
-    args.push(token);
-    return Result[T].Ok(command);
+private let build_flags(
+    module: Option[String],
+    release: Bool,
+    debug: Bool,
+): Dict[String, String] = {
+    let flags = Dict[String, String].new();
+    if module is .Some(value) then {
+        flags.insert("--module", value);
+    };
+    if release then {
+        flags.insert("--release", "");
+    };
+    if debug then {
+        flags.insert("--debug", "");
+    };
+    return flags;
 };
 
-private let apply_flag[T: Any](
-    command: T,
-    flags: Dict[String, String],
-    name: String,
-): Result[T] = {
-    flags.insert(name, "");
-    return Result[T].Ok(command);
-};
-
-private let apply_option[T: Any](
-    command: T,
-    flags: Dict[String, String],
-    name: String,
-    value: String,
-): Result[T] = {
-    flags.insert(name, value);
-    return Result[T].Ok(command);
-};
-
-given KoralInitCommand: CliCommand {
-    public cli_spec(): CliSpec[KoralInitCommand] =
-        CliSpec[KoralInitCommand].new(
+given InitCommand: CliCommand {
+    public cli_spec(): CliSpec[InitCommand] =
+        CliSpec[InitCommand].new(
             "init",
-            create = () => KoralInitCommand(empty_cli_args("init")),
-        ).argument_config(
-            CliArgumentConfig.new("project").repeatable(),
-            apply = (command, token) => apply_argument(
-                command,
-                command.parsed.args,
-                token,
+            create = () => InitCommand(Option[String].None()),
+        ).help("Create a new Koral project").argument(
+            "project",
+            apply = (_, token) => Result[InitCommand].Ok(
+                InitCommand(Option[String].Some(token)),
             ),
         );
 };
 
-given KoralBuildCommand: CliCommand {
-    public cli_spec(): CliSpec[KoralBuildCommand] =
-        CliSpec[KoralBuildCommand].new(
+given BuildCommand: CliCommand {
+    public cli_spec(): CliSpec[BuildCommand] =
+        CliSpec[BuildCommand].new(
             "build",
-            create = () => KoralBuildCommand(empty_cli_args("build")),
-        ).flag(
+            create = () => BuildCommand(false, false, Option[String].None()),
+        ).help("Build the project").flag(
             "release",
-            apply = (command) => apply_flag(command, command.parsed.flags, "--release"),
+            help = "Compile generated C with optimization",
+            apply = (command) => Result[BuildCommand].Ok(
+                BuildCommand(true, command.debug, command.module),
+            ),
         ).flag(
             "debug",
-            apply = (command) => apply_flag(command, command.parsed.flags, "--debug"),
+            help = "Compile generated C with debug information",
+            apply = (command) => Result[BuildCommand].Ok(
+                BuildCommand(command.release, true, command.module),
+            ),
         ).option(
             "module",
-            apply = (command, token) => apply_option(
-                command,
-                command.parsed.flags,
-                "--module",
-                token,
+            help = "Build the selected module from koral.json",
+            apply = (command, token) => Result[BuildCommand].Ok(
+                BuildCommand(command.release, command.debug, Option[String].Some(token)),
             ),
         );
 };
 
-given KoralCheckCommand: CliCommand {
-    public cli_spec(): CliSpec[KoralCheckCommand] =
-        CliSpec[KoralCheckCommand].new(
+given CheckCommand: CliCommand {
+    public cli_spec(): CliSpec[CheckCommand] =
+        CliSpec[CheckCommand].new(
             "check",
-            create = () => KoralCheckCommand(empty_cli_args("check")),
-        ).option(
+            create = () => CheckCommand(Option[String].None()),
+        ).help("Type-check the project").option(
             "module",
-            apply = (command, token) => apply_option(
-                command,
-                command.parsed.flags,
-                "--module",
-                token,
+            help = "Check the selected module from koral.json",
+            apply = (_, token) => Result[CheckCommand].Ok(
+                CheckCommand(Option[String].Some(token)),
             ),
         );
 };
 
-given KoralLintCommand: CliCommand {
-    public cli_spec(): CliSpec[KoralLintCommand] =
-        CliSpec[KoralLintCommand].new(
+given LintCommand: CliCommand {
+    public cli_spec(): CliSpec[LintCommand] =
+        CliSpec[LintCommand].new(
             "lint",
-            create = () => KoralLintCommand(empty_cli_args("lint")),
-        ).argument_config(
-            CliArgumentConfig.new("directory").repeatable(),
-            apply = (command, token) => apply_argument(
-                command,
-                command.parsed.args,
-                token,
+            create = () => LintCommand(Option[String].None()),
+        ).help("Review project layout").argument(
+            "directory",
+            help = "Project directory (default: current directory)",
+            apply = (_, token) => Result[LintCommand].Ok(
+                LintCommand(Option[String].Some(token)),
             ),
         );
 };
 
-given KoralRunCommand: CliCommand {
-    public cli_spec(): CliSpec[KoralRunCommand] =
-        CliSpec[KoralRunCommand].new(
+given RunCommand: CliCommand {
+    public cli_spec(): CliSpec[RunCommand] =
+        CliSpec[RunCommand].new(
             "run",
-            create = () => KoralRunCommand(empty_cli_args("run")),
-        ).flag(
+            create = () => RunCommand(
+                false,
+                false,
+                Option[String].None(),
+                List[String].new(),
+            ),
+        ).help("Build and run the project").flag(
             "release",
-            apply = (command) => apply_flag(command, command.parsed.flags, "--release"),
+            apply = (command) => Result[RunCommand].Ok(
+                RunCommand(true, command.debug, command.module, command.arguments),
+            ),
         ).flag(
             "debug",
-            apply = (command) => apply_flag(command, command.parsed.flags, "--debug"),
+            apply = (command) => Result[RunCommand].Ok(
+                RunCommand(command.release, true, command.module, command.arguments),
+            ),
         ).option(
             "module",
-            apply = (command, token) => apply_option(
-                command,
-                command.parsed.flags,
-                "--module",
-                token,
+            help = "Run the selected module from koral.json",
+            apply = (command, token) => Result[RunCommand].Ok(
+                RunCommand(
+                    command.release,
+                    command.debug,
+                    Option[String].Some(token),
+                    command.arguments,
+                ),
             ),
         ).argument_config(
             CliArgumentConfig.new("argument").repeatable().trailing(),
-            apply = (command, token) => apply_argument(
-                command,
-                command.parsed.args,
-                token,
-            ),
+            apply = (command, token) => {
+                let arguments = command.arguments.clone();
+                arguments.push(token);
+                return Result[RunCommand].Ok(
+                    RunCommand(command.release, command.debug, command.module, arguments),
+                );
+            },
         );
 };
 
-given KoralTestCommand: CliCommand {
-    public cli_spec(): CliSpec[KoralTestCommand] =
-        CliSpec[KoralTestCommand].new(
+given TestCommand: CliCommand {
+    public cli_spec(): CliSpec[TestCommand] =
+        CliSpec[TestCommand].new(
             "test",
-            create = () => KoralTestCommand(empty_cli_args("test")),
-        ).flag(
+            create = () => TestCommand(
+                false,
+                false,
+                Option[String].None(),
+                Option[String].None(),
+                false,
+                false,
+            ),
+        ).help("Discover and run #test declarations").flag(
             "release",
-            apply = (command) => apply_flag(command, command.parsed.flags, "--release"),
+            apply = (command) => Result[TestCommand].Ok(
+                TestCommand(
+                    true,
+                    command.debug,
+                    command.module,
+                    command.filter,
+                    command.list,
+                    command.verbose,
+                ),
+            ),
         ).flag(
             "debug",
-            apply = (command) => apply_flag(command, command.parsed.flags, "--debug"),
+            apply = (command) => Result[TestCommand].Ok(
+                TestCommand(
+                    command.release,
+                    true,
+                    command.module,
+                    command.filter,
+                    command.list,
+                    command.verbose,
+                ),
+            ),
         ).option(
             "module",
-            apply = (command, token) => apply_option(
-                command,
-                command.parsed.flags,
-                "--module",
-                token,
+            help = "Test the selected module from koral.json",
+            apply = (command, token) => Result[TestCommand].Ok(
+                TestCommand(
+                    command.release,
+                    command.debug,
+                    Option[String].Some(token),
+                    command.filter,
+                    command.list,
+                    command.verbose,
+                ),
             ),
         ).option(
             "filter",
-            apply = (command, token) => apply_option(
-                command,
-                command.parsed.flags,
-                "--filter",
-                token,
+            help = "Keep tests whose full name contains text",
+            apply = (command, token) => Result[TestCommand].Ok(
+                TestCommand(
+                    command.release,
+                    command.debug,
+                    command.module,
+                    Option[String].Some(token),
+                    command.list,
+                    command.verbose,
+                ),
             ),
         ).flag(
             "list",
-            apply = (command) => apply_flag(command, command.parsed.flags, "--list"),
+            help = "List discovered tests without running them",
+            apply = (command) => Result[TestCommand].Ok(
+                TestCommand(
+                    command.release,
+                    command.debug,
+                    command.module,
+                    command.filter,
+                    true,
+                    command.verbose,
+                ),
+            ),
         ).flag(
             "verbose",
-            apply = (command) => apply_flag(command, command.parsed.flags, "--verbose"),
+            help = "Show passing, skipped, and buffered test output",
+            apply = (command) => Result[TestCommand].Ok(
+                TestCommand(
+                    command.release,
+                    command.debug,
+                    command.module,
+                    command.filter,
+                    command.list,
+                    true,
+                ),
+            ),
         );
 };
 
-given KoralGetCommand: CliCommand {
-    public cli_spec(): CliSpec[KoralGetCommand] =
-        CliSpec[KoralGetCommand].new(
-            "get",
-            create = () => KoralGetCommand(empty_cli_args("get")),
+given GetCommand: CliCommand {
+    public cli_spec(): CliSpec[GetCommand] =
+        CliSpec[GetCommand].new("get", create = () => GetCommand(List[String].new())).help(
+            "Download dependencies",
         ).argument_config(
             CliArgumentConfig.new("package").repeatable(),
-            apply = (command, token) => apply_argument(
-                command,
-                command.parsed.args,
-                token,
-            ),
+            apply = (command, token) => {
+                let packages = command.packages.clone();
+                packages.push(token);
+                return Result[GetCommand].Ok(GetCommand(packages));
+            },
         );
 };
 
-given KoralFormatCommand: CliCommand {
-    public cli_spec(): CliSpec[KoralFormatCommand] =
-        CliSpec[KoralFormatCommand].new(
+given FormatCommand: CliCommand {
+    public cli_spec(): CliSpec[FormatCommand] =
+        CliSpec[FormatCommand].new(
             "format",
-            create = () => KoralFormatCommand(empty_cli_args("format")),
-        ).argument_config(
+            create = () => FormatCommand(List[String].new()),
+        ).help("Format source files").argument_config(
             CliArgumentConfig.new("file").repeatable(),
-            apply = (command, token) => apply_argument(
-                command,
-                command.parsed.args,
-                token,
+            apply = (command, token) => {
+                let files = command.files.clone();
+                files.push(token);
+                return Result[FormatCommand].Ok(FormatCommand(files));
+            },
+        );
+};
+
+given CleanCommand: CliCommand {
+    public cli_spec(): CliSpec[CleanCommand] =
+        CliSpec[CleanCommand].new("clean", create = () => CleanCommand()).help(
+            "Remove build artifacts",
+        );
+};
+
+given VersionCommand: CliCommand {
+    public cli_spec(): CliSpec[VersionCommand] =
+        CliSpec[VersionCommand].new("version", create = () => VersionCommand()).help(
+            "Show version information",
+        );
+};
+
+given HelpCommand: CliCommand {
+    public cli_spec(): CliSpec[HelpCommand] =
+        CliSpec[HelpCommand].new("help", create = () => HelpCommand()).help(
+            "Show this help message",
+        );
+};
+
+private let init_action(command: InitCommand): KoralAction = KoralAction(
+    () => cmd_init(
+        when command.project in {
+            .Some(project) then [project],
+            .None() then List[String].new(),
+        },
+    ),
+);
+
+private let build_action(command: BuildCommand): KoralAction = KoralAction(
+    () => cmd_build(
+        List[String].new(),
+        build_flags(command.module, command.release, command.debug),
+    ),
+);
+
+private let check_action(command: CheckCommand): KoralAction = KoralAction(
+    () => cmd_check(List[String].new(), build_flags(command.module, false, false)),
+);
+
+private let lint_action(command: LintCommand): KoralAction = KoralAction(
+    () => cmd_lint(
+        when command.directory in {
+            .Some(directory) then [directory],
+            .None() then List[String].new(),
+        },
+        Dict[String, String].new(),
+    ),
+);
+
+private let run_action(command: RunCommand): KoralAction = KoralAction(
+    () => cmd_run(
+        command.arguments,
+        build_flags(command.module, command.release, command.debug),
+    ),
+);
+
+private let test_action(command: TestCommand): KoralAction = {
+    let flags = build_flags(command.module, command.release, command.debug);
+    if command.filter is .Some(value) then {
+        flags.insert("--filter", value);
+    };
+    if command.list then {
+        flags.insert("--list", "");
+    };
+    if command.verbose then {
+        flags.insert("--verbose", "");
+    };
+    return KoralAction(() => cmd_test(List[String].new(), flags));
+};
+
+private let get_action(command: GetCommand): KoralAction = KoralAction(
+    () => cmd_get(command.packages, Dict[String, String].new()),
+);
+
+private let format_action(command: FormatCommand): KoralAction = KoralAction(
+    () => cmd_format(command.files, Dict[String, String].new()),
+);
+
+given KoralAction: CliCommand {
+    public cli_spec(): CliSpec[KoralAction] =
+        CliSpec[KoralAction].new("koral", create = () => KoralAction(() => 2)).help(
+            "Koral project tool",
+        ).subspec[InitCommand](init_action).subspec[BuildCommand](build_action).subspec[CheckCommand](
+            check_action,
+        ).subspec[LintCommand](lint_action).subspec[RunCommand](run_action).subspec[TestCommand](
+            test_action,
+        ).subspec[GetCommand](get_action).subspec[FormatCommand](format_action).subspec[CleanCommand](
+            (_) => KoralAction(() => cmd_clean(List[String].new())),
+        ).subspec[VersionCommand](
+            (_) => KoralAction(() => {
+                println("koral 0.1.0");
+                0
+            }),
+        ).subspec[HelpCommand](
+            (_) => KoralAction(
+                () => {
+                    println(KoralAction.cli_spec().to_parser().help());
+                    0
+                },
             ),
         );
 };
 
-given KoralCleanCommand: CliCommand {
-    public cli_spec(): CliSpec[KoralCleanCommand] =
-        CliSpec[KoralCleanCommand].new(
-            "clean",
-            create = () => KoralCleanCommand(empty_cli_args("clean")),
-        );
-};
+public let parse_cli_args(argv: List[String]): Result[KoralAction] =
+    parse_cli[KoralAction](argv);
 
-given KoralVersionCommand: CliCommand {
-    public cli_spec(): CliSpec[KoralVersionCommand] =
-        CliSpec[KoralVersionCommand].new(
-            "version",
-            create = () => KoralVersionCommand(empty_cli_args("version")),
-        );
-};
-
-given KoralHelpCommand: CliCommand {
-    public cli_spec(): CliSpec[KoralHelpCommand] =
-        CliSpec[KoralHelpCommand].new(
-            "help",
-            create = () => KoralHelpCommand(empty_cli_args("help")),
-        );
-};
-
-given CliArgs: CliCommand {
-    public cli_spec(): CliSpec[CliArgs] =
-        CliSpec[CliArgs].new("koral", create = () => empty_cli_args("")).subspec[KoralInitCommand](
-            (command) => command.parsed,
-        ).subspec[KoralBuildCommand]((command) => command.parsed).subspec[KoralCheckCommand](
-            (command) => command.parsed,
-        ).subspec[KoralLintCommand]((command) => command.parsed).subspec[KoralRunCommand](
-            (command) => command.parsed,
-        ).subspec[KoralTestCommand]((command) => command.parsed).subspec[KoralGetCommand](
-            (command) => command.parsed,
-        ).subspec[KoralFormatCommand]((command) => command.parsed).subspec[KoralCleanCommand](
-            (command) => command.parsed,
-        ).subspec[KoralVersionCommand]((command) => command.parsed).subspec[KoralHelpCommand](
-            (command) => command.parsed,
-        );
-};
-
-/// Parse command-line arguments into the dispatch model.
-public let parse_cli_args(argv: List[String]): Result[CliArgs] = if argv.count() < 2 then Result[CliArgs].Error(
-    "no command provided",
-) else parse_cli[CliArgs](argv);
-
-/// Dispatch to the appropriate subcommand handler
-public let dispatch(cli_args: CliArgs): Int = {
-    // Asking for help is not an error, whatever shape the request takes --
-    // `koral help`, `koral --help`, `koral -h`, or the same flags on a
-    // subcommand. It must exit 0 and print to stdout.
-    if cli_args.command == "help" or cli_args.command == "--help" or cli_args.command == "-h" or cli_args.flags.get(
-        "--help",
-    ) is .Some(_) or cli_args.flags.get("-h") is .Some(_) then {
-        print_help();
-        return 0;
-    };
-    return when cli_args.command in {
-        "init" then cmd_init(cli_args.args),
-        "build" then cmd_build(cli_args.args, cli_args.flags),
-        "check" then cmd_check(cli_args.args, cli_args.flags),
-        "lint" then cmd_lint(cli_args.args, cli_args.flags),
-        "run" then cmd_run(cli_args.args, cli_args.flags),
-        "test" then cmd_test(cli_args.args, cli_args.flags),
-        "get" then cmd_get(cli_args.args, cli_args.flags),
-        "format" then cmd_format(cli_args.args, cli_args.flags),
-        "clean" then cmd_clean(cli_args.args),
-        "version" then {
-            println("koral 0.1.0");
-            0
-        },
-        _ then {
-            error_msg("unknown command: \(cli_args.command)");
-            print_usage();
-            1
-        },
-    };
-};
-
-/// The help text. Spelled once; the two emitters below only choose the stream.
-public let help_text(): String = {
-    return """
-        Usage: koral <command> [args...] [flags...]
-
-        Commands:
-          init       Create a new Koral project
-          build      Build the project
-          check      Type-check the project
-          lint       Review project layout (orphan sources)
-          run        Build and run the project
-          test       Discover and run #test declarations
-          get        Download dependencies
-          format     Format source files
-          clean      Remove build artifacts
-          version    Show version information
-          help       Show this help message
-
-        Build flags:
-          --module <name>   build/check/run the selected module from koral.json
-          --debug           compile the generated C with -O0 -g
-          --release         compile the generated C with -O2
-          --filter <text>   keep tests whose full name contains text
-          --list            list discovered tests without running them
-          --verbose         show passing, skipped, and buffered test output
-        """;
-};
-
-/// Help the user asked for: stdout, exit 0.
-public let print_help(): Void = {
-    println(help_text());
-};
-
-/// Usage shown while reporting an error: stderr, so it does not pollute a
-/// piped stdout.
-public let print_usage(): Void = {
-    eprintln(help_text());
-};
+public let dispatch(action: KoralAction): Int = action.run();

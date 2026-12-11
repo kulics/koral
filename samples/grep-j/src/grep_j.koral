@@ -19,6 +19,7 @@
 // Exit codes: 0 = selected (found for -l/-L), 1 = not found, 2 = error.
 
 using "std" { ... };
+using "std/cli" { ... };
 using "std/io" { ... };
 using "std/os" { ... };
 using "std/sync" { ... };
@@ -51,6 +52,7 @@ type mutable Config(
     mutable patterns: List[String],
     mutable pattern_files: List[String],
     mutable files: List[String],
+    mutable operands: List[String],
     flags: Flags,
 );
 
@@ -145,153 +147,186 @@ let parse_count(arg: String): Option[Int] = {
     };
 };
 
-/// Parse argv (index 0 is the program name). Flags may be clustered (`-in`)
-/// and may appear anywhere; numeric flags take the rest of the cluster or the
-/// next argument (`-C2`, `-C 2`, `-j4`, `-j 4`). `-e`/`-f` consume the next
-/// argument and may repeat; `--` ends flag parsing. The first bare argument is
-/// the pattern unless `-e`/`-f` already supplied one; the rest are files.
+given Config: CliCommand {
+    public cli_spec(): CliSpec[Config] =
+        CliSpec[Config].new(
+            "grep",
+            create = () => Config(
+                List[String].new(),
+                List[String].new(),
+                List[String].new(),
+                List[String].new(),
+                new_flags(),
+            ),
+        ).flag(
+            "line-number",
+            short = "n",
+            apply = (config) => {
+                config.flags.line_numbers = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "ignore-case",
+            short = "i",
+            apply = (config) => {
+                config.flags.ignore_case = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "invert",
+            short = "v",
+            apply = (config) => {
+                config.flags.invert = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "count",
+            short = "c",
+            apply = (config) => {
+                config.flags.count_only = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "files-with-matches",
+            short = "l",
+            apply = (config) => {
+                config.flags.files_with_matches = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "files-without-matches",
+            short = "L",
+            apply = (config) => {
+                config.flags.files_without_matches = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "no-filename",
+            short = "h",
+            apply = (config) => {
+                config.flags.no_filename = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "only-matching",
+            short = "o",
+            apply = (config) => {
+                config.flags.only_matching = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "quiet",
+            short = "q",
+            apply = (config) => {
+                config.flags.quiet = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "whole-line",
+            short = "x",
+            apply = (config) => {
+                config.flags.whole_line = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "word-match",
+            short = "w",
+            apply = (config) => {
+                config.flags.word_match = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "recursive",
+            short = "r",
+            apply = (config) => {
+                config.flags.recursive = true;
+                return Result[Config].Ok(config);
+            },
+        ).option_config(
+            CliOptionConfig.new("regexp").short('e').repeatable(),
+            apply = (config, token) => {
+                config.patterns.push(token);
+                return Result[Config].Ok(config);
+            },
+        ).option_config(
+            CliOptionConfig.new("file-pattern").short('f').repeatable(),
+            apply = (config, token) => {
+                config.pattern_files.push(token);
+                return Result[Config].Ok(config);
+            },
+        ).option(
+            "after-context",
+            short = "A",
+            apply = (config, token) => {
+                let value = parse_count(token) or else {
+                    return Result[Config].Error("invalid count argument -- '\(token)'");
+                };
+                config.flags.after_context = value;
+                return Result[Config].Ok(config);
+            },
+        ).option(
+            "before-context",
+            short = "B",
+            apply = (config, token) => {
+                let value = parse_count(token) or else {
+                    return Result[Config].Error("invalid count argument -- '\(token)'");
+                };
+                config.flags.before_context = value;
+                return Result[Config].Ok(config);
+            },
+        ).option(
+            "context",
+            short = "C",
+            apply = (config, token) => {
+                let value = parse_count(token) or else {
+                    return Result[Config].Error("invalid count argument -- '\(token)'");
+                };
+                config.flags.after_context = value;
+                config.flags.before_context = value;
+                return Result[Config].Ok(config);
+            },
+        ).option(
+            "max-count",
+            short = "m",
+            apply = (config, token) => {
+                let value = parse_count(token) or else {
+                    return Result[Config].Error("invalid count argument -- '\(token)'");
+                };
+                config.flags.max_count = value;
+                return Result[Config].Ok(config);
+            },
+        ).option(
+            "jobs",
+            short = "j",
+            apply = (config, token) => {
+                let value = parse_count(token) or else {
+                    return Result[Config].Error("invalid count argument -- '\(token)'");
+                };
+                if value == 0 then {
+                    return Result[Config].Error("invalid count argument -- '\(token)'");
+                };
+                config.flags.jobs = value;
+                return Result[Config].Ok(config);
+            },
+        ).argument_config(
+            CliArgumentConfig.new("operand").repeatable(),
+            apply = (config, token) => {
+                config.operands.push(token);
+                return Result[Config].Ok(config);
+            },
+        );
+};
+
+/// Parse argv (index 0 is the program name).
 let parse_args(args: List[String]): Result[Config] = {
-    let mutable config = Config(
-        List[String].new(),
-        List[String].new(),
-        List[String].new(),
-        new_flags(),
+    let config = parse_cli[Config](args) or return;
+    let has_explicit_pattern = not config.patterns.is_empty() or not config.pattern_files.is_empty(
     );
-    let mutable have_pattern_source = false;
-    let mutable no_more_flags = false;
-    let mutable i = 1;
-    while i < args.count() then {
-        let arg = args[i];
-        i += 1;
-        if no_more_flags or not arg.starts_with("-") or arg == "-" then {
-            if not have_pattern_source and config.patterns.is_empty() and config.pattern_files.is_empty(
-            ) then {
-                config.patterns.push(arg);
-                have_pattern_source = true;
-            } else {
-                config.files.push(arg);
-            };
-            continue;
-        };
-        if arg == "--" then {
-            no_more_flags = true;
-            continue;
-        };
-        let mutable j = 1;
-        while j < arg.count() then {
-            let ch = arg.substring(j..<(j + 1));
-            j += 1;
-            when ch in {
-                "n" then {
-                    config.flags.line_numbers = true;
-                },
-                "i" then {
-                    config.flags.ignore_case = true;
-                },
-                "v" then {
-                    config.flags.invert = true;
-                },
-                "c" then {
-                    config.flags.count_only = true;
-                },
-                "l" then {
-                    config.flags.files_with_matches = true;
-                },
-                "L" then {
-                    config.flags.files_without_matches = true;
-                },
-                "h" then {
-                    config.flags.no_filename = true;
-                },
-                "o" then {
-                    config.flags.only_matching = true;
-                },
-                "q" then {
-                    config.flags.quiet = true;
-                },
-                "x" then {
-                    config.flags.whole_line = true;
-                },
-                "w" then {
-                    config.flags.word_match = true;
-                },
-                "r" then {
-                    config.flags.recursive = true;
-                },
-                "e" then {
-                    if i >= args.count() then {
-                        return Result[Config].Error(
-                            "option requires an argument -- 'e'",
-                        );
-                    };
-                    config.patterns.push(args[i]);
-                    have_pattern_source = true;
-                    i += 1;
-                },
-                "f" then {
-                    if i >= args.count() then {
-                        return Result[Config].Error(
-                            "option requires an argument -- 'f'",
-                        );
-                    };
-                    config.pattern_files.push(args[i]);
-                    have_pattern_source = true;
-                    i += 1;
-                },
-                "A" or "B" or "C" or "m" or "j" then {
-                    // A number: the rest of the cluster, or the next argument.
-                    // The arm blocks yield their TRAILING EXPRESSION (no `;`
-                    // on it) -- a block's tail is its value.
-                    let rest = arg.substring(j..<(arg.count()));
-                    let text = when rest.count() > 0 in {
-                        true then {
-                            j = arg.count();
-                            rest
-                        },
-                        false then {
-                            if i >= args.count() then {
-                                return Result[Config].Error(
-                                    "option requires an argument -- '\(ch)'",
-                                );
-                            };
-                            let value = args[i];
-                            i += 1;
-                            value
-                        },
-                    };
-                    let n = parse_count(text) or else {
-                        return Result[Config].Error(
-                            "invalid count argument -- '\(text)'",
-                        );
-                    };
-                    when ch in {
-                        "A" then {
-                            config.flags.after_context = n;
-                        },
-                        "B" then {
-                            config.flags.before_context = n;
-                        },
-                        "C" then {
-                            config.flags.after_context = n;
-                            config.flags.before_context = n;
-                        },
-                        "j" then {
-                            if n == 0 then {
-                                return Result[Config].Error(
-                                    "invalid count argument -- '\(text)'",
-                                );
-                            };
-                            config.flags.jobs = n;
-                        },
-                        _ then {
-                            config.flags.max_count = n;
-                        },
-                    };
-                },
-                _ then {
-                    return Result[Config].Error("invalid option -- '\(ch)'");
-                },
-            };
+    for pair in config.operands.lazy().enumerate() then {
+        if pair.first == 0 and not has_explicit_pattern then {
+            config.patterns.push(pair.second);
+        } else {
+            config.files.push(pair.second);
         };
     };
     if config.flags.files_with_matches and config.flags.files_without_matches then {
@@ -806,7 +841,15 @@ let main(): Int = {
         [_, ...] then parse_args(argv),
     };
     let config = parsed or let e in {
-        eprintln("grep: \(e.message())");
+        if e is CliHelp then {
+            println(e.message());
+            return 0;
+        };
+        if e is cli_error: CliError and cli_error.kind() is .MissingValue() then {
+            eprintln("grep: option requires an argument");
+        } else {
+            eprintln("grep: \(e.message())");
+        };
         usage();
         return 2;
     };

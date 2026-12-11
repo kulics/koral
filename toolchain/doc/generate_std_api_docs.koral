@@ -26,6 +26,7 @@
 
 using "koral_syntax" { ... };
 
+using "std/cli" { ... };
 using "std/os" { ... };
 
 // ============================================================================
@@ -144,9 +145,10 @@ let decl_is_shown(d: CstDecl, public_types: List[String]): Bool = when d in {
 let target_type_name(t: CstType): Option[String] = when t in {
     .Named(name) then Option[String].Some(name.to_string()),
     .Generic(_, _, _, base) then .Some(base.to_string()),
-    .Mutable(inner, _) or .Paren(_, inner, _) or .Sendable(_, inner) then target_type_name(inner),
-    .Ptr(_, _) or .Weakref(_, _) or .SelfType(_) or .ConstraintKeyword(_) or .Function(_, _, _, _)
-    or .ForeignFunction(_, _, _, _, _) or .FixedArray(_, _, _, _) or .Slice(_, _, _) then {
+    .Mutable(inner, _) or .Paren(_, inner, _) or .Sendable(_, inner) then target_type_name(
+        inner,
+    ),
+    .Ptr(_, _) or .Weakref(_, _) or .SelfType(_) or .ConstraintKeyword(_) or .Function(_, _, _, _) or .ForeignFunction(_, _, _, _, _) or .FixedArray(_, _, _, _) or .Slice(_, _, _) then {
         Option[String].None()
     },
 };
@@ -211,8 +213,8 @@ let decl_report_name(d: CstDecl): String = when d in {
             .None() then "let",
         }
     },
-    .CompileTimeLet(_, _, _, name, _, _, _) or .Type(_, _, _, _, _, _, _, _, name, _) or .Trait(_, _, _, _, name, _, _, _, _) or .Var(_, _, _, name, _)
-    or .TraitMethod(_, _, _, name, _, _, _, _) then name.to_string(),
+    .CompileTimeLet(_, _, _, name, _, _, _) or .Type(_, _, _, _, _, _, _, _, name, _) or .Trait(_, _, _, _, name, _, _, _, _) or .Var(_, _, _, name, _) or .TraitMethod(_, _, _, name, _, _, _, _) then name.to_string(
+    ),
     .Given(_, _, _, _, target, _, trait_type, _, _, _) then {
         when trait_type in {
             .Some(tt) then "given " + type_to_string(target) + ": " + type_to_string(tt),
@@ -277,8 +279,7 @@ let collect_decl(
     };
 
     when d in {
-        .Func(_, _, _, _, _, _, _, _, _, _, _, _, _, _) or .ForeignDecl(_, _, _, _, _, _, _, _, _, _, _, _)
-        or .Var(_, _, _, _, _) or .CompileTimeLet(_, _, _, _, _, _, _) then {
+        .Func(_, _, _, _, _, _, _, _, _, _, _, _, _, _) or .ForeignDecl(_, _, _, _, _, _, _, _, _, _, _, _) or .Var(_, _, _, _, _) or .CompileTimeLet(_, _, _, _, _, _, _) then {
             api.free_functions.push(Decl(docs, render_signature(d)));
         },
         .Type(_, _, _, _, _, _, _, _, _, _) then {
@@ -349,7 +350,9 @@ let render_module_doc(
 
     if not missing.is_empty() then {
         return Result[String].Error(
-            "undocumented public API in module " + module_name + ": " + missing.join_to_string(", "),
+            "undocumented public API in module " + module_name + ": " + missing.join_to_string(
+                ", ",
+            ),
         );
     };
 
@@ -529,7 +532,11 @@ let run_self_test(): Void = {
         eprintln("SELF-TEST FAIL: could not render function: \(e.message())");
         exit(1);
     };
-    t.contains("function signature", function_text, "public let add(a: Int, b: Int): Int;");
+    t.contains(
+        "function signature",
+        function_text,
+        "public let add(a: Int, b: Int): Int;",
+    );
     t.not_contains("function body is not shown", function_text, "return");
 
     let compile_time_text = render_all(
@@ -543,7 +550,11 @@ let run_self_test(): Void = {
         compile_time_text,
         "public #let answer: Int = 42;",
     );
-    t.not_contains("#let keeps private values private", compile_time_text, "private_value");
+    t.not_contains(
+        "#let keeps private values private",
+        compile_time_text,
+        "private_value",
+    );
 
     // A declaration that is not `public` is not part of the public API. A
     // `given` has no access modifier, but it is shown only for a type a
@@ -648,11 +659,7 @@ let run_self_test(): Void = {
     // Weak signatures and default values (`name: T = literal`) are part of a
     // signature's meaning. Both have been dropped here before.
     let weak_text = render_all(
-        "public type intrinsic Weak[T: mutable];\n"
-            + "given[T: mutable] Weak[T] {\n"
-            + "public intrinsic downgrade(value: T): Weak[T];\n"
-            + "public intrinsic upgrade(self): Option[T];\n"
-            + "public intrinsic empty(): Weak[T];\n};\n",
+        "public type intrinsic Weak[T: mutable];\n" + "given[T: mutable] Weak[T] {\n" + "public intrinsic downgrade(value: T): Weak[T];\n" + "public intrinsic upgrade(self): Option[T];\n" + "public intrinsic empty(): Weak[T];\n};\n",
     ) or let e in {
         eprintln("SELF-TEST FAIL: could not render weak refs: \(e.message())");
         exit(1);
@@ -673,18 +680,12 @@ let run_self_test(): Void = {
     t.contains("string default", default_text, "label: String = \"x\"");
 
     // A module is named the way `using` names it: `std/io`, never `Std.Io`.
-    if module_key_for_source(
-        "std/io/io.koral".to_path(),
-        "std".to_path(),
-    ) != "std/io" then {
+    if module_key_for_source("std/io/io.koral".to_path(), "std".to_path()) != "std/io" then {
         t.failed = true;
         eprintln("SELF-TEST FAIL: nested module key");
         eprintln("  expected: std/io");
     };
-    if module_key_for_source(
-        "std/std.koral".to_path(),
-        "std".to_path(),
-    ) != "std" then {
+    if module_key_for_source("std/std.koral".to_path(), "std".to_path()) != "std" then {
         t.failed = true;
         eprintln("SELF-TEST FAIL: root module key");
         eprintln("  expected: std");
@@ -806,17 +807,39 @@ let find_repo_root(): Result[Path] = {
 // Entry point
 // ============================================================================
 
+private type DocCommand(self_test: Bool, check_only: Bool);
+
+given DocCommand: CliCommand {
+    public cli_spec(): CliSpec[DocCommand] =
+        CliSpec[DocCommand].new("koral_doc", create = () => DocCommand(false, false)).help(
+            "Generate and verify standard library API documentation",
+        ).flag(
+            "self-test",
+            help = "Run the generator self-test",
+            apply = (command) => Result[DocCommand].Ok(
+                DocCommand(true, command.check_only),
+            ),
+        ).flag(
+            "check",
+            help = "Verify generated docs without changing them",
+            apply = (command) => Result[DocCommand].Ok(
+                DocCommand(command.self_test, true),
+            ),
+        );
+};
+
 let main(): Void = {
-    let args = args();
-    let mutable check_only = false;
-    for i in 1..<args.count() then {
-        if args[i] == "--self-test" then {
-            run_self_test();
-            return;
+    let command = parse_cli[DocCommand](args()) or let error in {
+        if error is CliHelp then {
+            println(error.message());
+            exit(0);
         };
-        if args[i] == "--check" then {
-            check_only = true;
-        };
+        eprintln("Error: \(error.message())");
+        exit(2);
+    };
+    if command.self_test then {
+        run_self_test();
+        return;
     };
 
     let repo_root = find_repo_root() or let e in {
@@ -889,14 +912,14 @@ let main(): Void = {
         exit(1);
     };
 
-    if not check_only then {
+    if not command.check_only then {
         clear_generated_docs(docs_root);
     };
 
     for idx in 0..<pending_paths.count() then {
         let output = pending_paths[idx];
         let page = pending_pages[idx];
-        if check_only then {
+        if command.check_only then {
             let existing = read_text_file(output) or let e in {
                 stale += 1;
                 eprintln("STALE: \(output.to_string()) -- \(e.message())");
@@ -916,7 +939,7 @@ let main(): Void = {
         };
     };
 
-    if check_only then {
+    if command.check_only then {
         if stale > 0 then {
             eprintln(
                 "\(stale) generated page(s) are out of date; run the generator to refresh them",

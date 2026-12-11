@@ -4,6 +4,7 @@
 
 using "std/os" { ... };
 using "std/io" { ... };
+using "std/cli" { ... };
 
 // ============================================================================
 // Core Type Definitions
@@ -21,8 +22,7 @@ public type mutable FormatOptions(
 public type mutable Config(
     mutable format_options: FormatOptions,
     mutable input_files: List[String],
-    mutable show_help: Bool,
-    mutable show_version: Bool,
+    show_version: Bool,
 );
 
 public type InputSource {
@@ -34,94 +34,83 @@ public type InputSource {
 // Help and Version
 // ============================================================================
 
-private let show_help(): Void = {
-    let help = """
-        Usage: cat [OPTION]... [FILE]...
-        Concatenate FILE(s) to standard output.
-
-        With no FILE, or when FILE is -, read standard input.
-
-        Options:
-          -n, --number             number all output lines
-          -b, --number-nonblank    number nonempty output lines
-          -s, --squeeze-blank      suppress repeated empty output lines
-          -E, --show-ends          display $ at end of each line
-          -T, --show-tabs          display TAB characters as ^I
-          -v, --show-nonprinting   use ^ and M- notation for control characters
-          -A, --show-all           equivalent to -vET
-          -h, --help               display this help and exit
-              --version            output version information and exit
-        """;
-    println(help);
-};
-
 private let show_version(): Void = {
     println("koral-cat 1.0.0");
 };
 
-// ============================================================================
-// Argument Parsing
-// ============================================================================
-
-private let apply_flag(config: Config, arg: String): Result[Void] = {
-    when arg in {
-        "-n" or "--number" then {
-            config.format_options.number_lines = true;
-        },
-        "-b" or "--number-nonblank" then {
-            config.format_options.number_nonblank = true;
-        },
-        "-s" or "--squeeze-blank" then {
-            config.format_options.squeeze_blank = true;
-        },
-        "-E" or "--show-ends" then {
-            config.format_options.show_ends = true;
-        },
-        "-T" or "--show-tabs" then {
-            config.format_options.show_tabs = true;
-        },
-        "-v" or "--show-nonprinting" then {
-            config.format_options.show_nonprinting = true;
-        },
-        "-A" then {
-            config.format_options.show_ends = true;
-            config.format_options.show_tabs = true;
-            config.format_options.show_nonprinting = true;
-        },
-        "-h" or "--help" then {
-            config.show_help = true;
-        },
-        "--version" then {
-            config.show_version = true;
-        },
-        // `--`-less flags are unknown; `-` alone is the stdin sentinel.
-        _ where arg.starts_with("-") and arg != "-" then {
-            return Result[Void].Error(arg);
-        },
-        _ then {
-            config.input_files.push(arg);
-        },
-    };
-    return Result[Void].Ok({});
-};
-
-private let parse_args(args: List[String]): Result[Config] = {
-    let mutable config = Config(
-        FormatOptions(false, false, false, false, false, false),
-        List[String].new(),
-        false,
-        false,
-    );
-
-    for i in 1..<args.count() then {
-        let _ = apply_flag(config, args[i]) or return;
-    };
-
-    if config.format_options.number_nonblank then {
-        config.format_options.number_lines = false;
-    };
-
-    return Result[Config].Ok(config);
+given Config: CliCommand {
+    public cli_spec(): CliSpec[Config] =
+        CliSpec[Config].new(
+            "cat",
+            create = () => Config(
+                FormatOptions(false, false, false, false, false, false),
+                List[String].new(),
+                false,
+            ),
+        ).help("Concatenate files to standard output. Use - for standard input.").flag(
+            "number",
+            short = "n",
+            apply = (config) => {
+                config.format_options.number_lines = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "number-nonblank",
+            short = "b",
+            apply = (config) => {
+                config.format_options.number_nonblank = true;
+                config.format_options.number_lines = false;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "squeeze-blank",
+            short = "s",
+            apply = (config) => {
+                config.format_options.squeeze_blank = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "show-ends",
+            short = "E",
+            apply = (config) => {
+                config.format_options.show_ends = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "show-tabs",
+            short = "T",
+            apply = (config) => {
+                config.format_options.show_tabs = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "show-nonprinting",
+            short = "v",
+            apply = (config) => {
+                config.format_options.show_nonprinting = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "show-all",
+            short = "A",
+            apply = (config) => {
+                config.format_options.show_ends = true;
+                config.format_options.show_tabs = true;
+                config.format_options.show_nonprinting = true;
+                return Result[Config].Ok(config);
+            },
+        ).flag(
+            "version",
+            apply = (config) => Result[Config].Ok(
+                Config(config.format_options, config.input_files, true),
+            ),
+        ).argument_config(
+            CliArgumentConfig.new("file").repeatable(),
+            apply = (config, token) => {
+                config.input_files.push(token);
+                return Result[Config].Ok(config);
+            },
+        );
 };
 
 // ============================================================================
@@ -277,17 +266,19 @@ private let process_all_inputs(sources: List[InputSource], formatter: Formatter)
 // ============================================================================
 
 public let main(): Int = {
-    let args = args();
-
-    let config = parse_args(args) or let e in {
-        eprintln("cat: invalid option: \(e.message())");
+    let config = parse_cli[Config](args()) or let error in {
+        if error is CliHelp then {
+            println(error.message());
+            return 0;
+        };
+        if error is cli_error: CliError and cli_error.kind() is .UnknownOption() then {
+            let token = cli_error.token() or else "";
+            eprintln("cat: invalid option: \(token)");
+        } else {
+            eprintln("cat: \(error.message())");
+        };
         eprintln("Try 'cat --help' for more information.");
-        return 1;
-    };
-
-    if config.show_help then {
-        show_help();
-        return 0;
+        return 2;
     };
 
     if config.show_version then {

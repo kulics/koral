@@ -200,16 +200,23 @@ CLI 不做隐式类型转换。消费者在 `apply` 内显式调用 `Int.parse`�
 `CliParser.parse(args())` 不打印、不退出。`CliHelp` 由应用输出并返回 0；
 parse error 的约定退出码为 2。`grep`、`koral` 与 `koralfmt` 已分别覆盖
 复杂短选项、subspec、Reducer、repeatable option/argument、trailing argument
-以及自动 help。
+以及自动 help。随后同一迁移面继续覆盖 `cat`、`sha256sum`、`grep-j`、
+`koral-migrate` 与 `koral_doc`。
+
+`toolchain/koral` 不再维护 `CliArgs + command string + dispatch`。根 parser
+直接返回持有业务 closure 的 `KoralAction`；每个子 spec reducer 产出结构化
+command，并在 wrap 时建立 action。`koral --help`、`koral build --help` 和
+`koral help` 都从 `CliSpec` 生成，不再维护第二份 help text。
 
 验证包括：
 
 - `std_cli_core_test.koral`：clusters、attached values、repeat、`--`、
   subspec、immutable reducer、trailing、`T = Void` 与错误分类；
 - `std_cli_help_error_test.koral`：help 和诊断文本的逐项黄金断言；
-- `samples/grep` 原有黄金测试；
+- `samples/grep`、`cat`、`sha256sum`、`grep-j` 原有黄金测试；
 - `toolchain/koral` 9 个工具链测试；
 - `toolchain/koralfmt` 336 个 formatter 测试与 corpus gate。
+- `koral-migrate` 构建、`koral_doc --self-test` 与 `--check`。
 
 为支撑该 API，同时补齐了编译器的四个基础能力：
 
