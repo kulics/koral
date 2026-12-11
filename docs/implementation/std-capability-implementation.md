@@ -1,9 +1,9 @@
 # std capability implementation
 
-> **Status**：S0 审计与 API-1 `SystemError` 已实施 · 2026-12-09
+> > **Status**：S0、API-1 `SystemError` 与 P0.4 `std/cli` 已实施 · 2026-12-11
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
-> **当前范围**：`std/io` 的公开系统错误，以及 `std/io`、`std/os`、
-> `std/net`、`std/proc` 的系统调用失败迁移。
+> **当前范围**：`std/io` 的公开系统错误、系统调用失败迁移，以及
+> `std/cli` 的命令行 schema、解析、typed matches、help 与错误契约。
 
 ## 摘要
 
@@ -165,3 +165,45 @@ API-1 生成页为：
 - raw code 保持 `Option[Int]`；错误码域不会丢失。
 - 任何公开系统失败的 `SystemError` snapshot 都在下一次 syscall 前捕获。
 - API-2 / P1 / P2 API 不包含在本次实现中。
+
+## API-4：`std/cli`
+
+`std/cli` 使用 spec builder 与 typed handle 分离的公开模型：
+
+- `CliFlagSpec`、`CliOptionSpec[T]`、`CliArgumentSpec[T]` 负责 schema；
+- `CliParser` 负责 subparser 注册、完整 argv 解析与 help 生成；
+- `CliOption[T]`、`CliArgument[T]` 是注册后返回的类型化读取 handle；
+- `CliMatches` 提供 `option_value` / `option_values` /
+  `argument_value` / `argument_values`，不要求消费者先建立 String Dict；
+- `CliOutcome` 区分 `Parsed`、`Help` 与 `Error`；
+- `CliError` 实现 `Error`，`CliErrorKind` 提供稳定分类。
+
+`CliValue` 的 P0 conformance 仅覆盖 `String`、`Int` 与 `Path`。用户类型
+可以实现同一 trait；CLI parser 在读取结果前已经完成转换校验。
+
+公开命令行语法固定为一套可测试规则：
+
+- `-x`、`-abc`、`-o value`、`-ovalue`；
+- `--flag`、`--option value`、`--option=value`；
+- `--` 结束当前 parser 的 option 解析；
+- option 可与普通 positional 交错；
+- value option 终止短选项簇，簇尾剩余文本是完整 value；
+- 单值 option 重复出现采用 last-value-wins；
+- `.repeatable()` 保留全部 occurrence，顺序不变；
+- root option 仅在 subparser 名之前有效；
+- 不支持长选项缩写、自动 `--no-*`、逗号分隔多值或 response file。
+
+`CliParser.parse(args())` 不打印、不退出。help 结果交给应用输出并返回 0；
+parse error 的约定退出码为 2。`grep`、`koral` 与 `koralfmt` 已分别覆盖
+复杂短选项、subparser、typed value、repeatable option/argument 以及自动 help。
+
+验证包括：
+
+- `std_cli_core_test.koral`：clusters、attached values、repeat、`--`、
+  subparser、类型转换与错误分类；
+- `std_cli_help_error_test.koral`：help 和诊断文本的逐项黄金断言；
+- `samples/grep` 原有黄金测试；
+- `toolchain/koral` 9 个工具链测试；
+- `toolchain/koralfmt` 336 个 formatter 测试与 corpus gate。
+
+生成 API 页为 [`docs/api/std/cli.md`](../api/std/cli.md)。

@@ -2,48 +2,167 @@
 // Koral Build System - Command Dispatch
 // ============================================================================
 
+using "std/cli" { ... };
+using "std/os" { Path };
+
 public type CliArgs(command: String, args: List[String], flags: Dict[String, String]);
 
-/// Parse command-line arguments into CliArgs
-/// argv[0] = program name, argv[1] = command, argv[2..] = args/flags
+/// Parse command-line arguments into the legacy dispatch shape.
 public let parse_cli_args(argv: List[String]): Result[CliArgs] = {
     if argv.count() < 2 then {
         return .Error("no command provided");
     };
 
-    let command = argv[1];
-    let mutable positional_args = List[String].new();
+    let parser = CliParser.new("koral");
+
+    let init_parser = parser.subparser("init");
+    let init_args = init_parser.add_argument(
+        CliArgumentSpec[String].new("project").repeatable(),
+    );
+
+    let build_parser = parser.subparser("build");
+    let build_release = build_parser.add_flag(CliFlagSpec.new("release"));
+    let build_debug = build_parser.add_flag(CliFlagSpec.new("debug"));
+    let build_module = build_parser.add_option(CliOptionSpec[String].new("module"));
+    let build_args = build_parser.add_argument(
+        CliArgumentSpec[String].new("argument").repeatable(),
+    );
+
+    let check_parser = parser.subparser("check");
+    let check_module = check_parser.add_option(CliOptionSpec[String].new("module"));
+    let check_args = check_parser.add_argument(
+        CliArgumentSpec[String].new("argument").repeatable(),
+    );
+
+    let lint_parser = parser.subparser("lint");
+    let lint_args = lint_parser.add_argument(
+        CliArgumentSpec[String].new("directory").repeatable(),
+    );
+
+    let run_parser = parser.subparser("run");
+    let run_release = run_parser.add_flag(CliFlagSpec.new("release"));
+    let run_debug = run_parser.add_flag(CliFlagSpec.new("debug"));
+    let run_module = run_parser.add_option(CliOptionSpec[String].new("module"));
+    let run_args = run_parser.add_argument(
+        CliArgumentSpec[String].new("argument").repeatable(),
+    );
+
+    let test_parser = parser.subparser("test");
+    let test_release = test_parser.add_flag(CliFlagSpec.new("release"));
+    let test_debug = test_parser.add_flag(CliFlagSpec.new("debug"));
+    let test_module = test_parser.add_option(CliOptionSpec[String].new("module"));
+    let test_filter = test_parser.add_option(CliOptionSpec[String].new("filter"));
+    let test_list = test_parser.add_flag(CliFlagSpec.new("list"));
+    let test_verbose = test_parser.add_flag(CliFlagSpec.new("verbose"));
+    let test_args = test_parser.add_argument(
+        CliArgumentSpec[String].new("argument").repeatable(),
+    );
+
+    let get_parser = parser.subparser("get");
+    let get_args = get_parser.add_argument(
+        CliArgumentSpec[String].new("package").repeatable(),
+    );
+
+    let format_parser = parser.subparser("format");
+    let format_args = format_parser.add_argument(
+        CliArgumentSpec[Path].new("file").repeatable(),
+    );
+
+    let clean_parser = parser.subparser("clean");
+    let clean_args = clean_parser.add_argument(
+        CliArgumentSpec[String].new("argument").repeatable(),
+    );
+    let _ = parser.subparser("version");
+    let _ = parser.subparser("help");
+
+    let matches = when parser.parse(argv) in {
+        .Parsed(value) then value,
+        .Help(_) then return .Error("__CLI_HELP__"),
+        .Error(error) then return .Error(error.message()),
+    };
+    let command = matches.subparser_path()[0];
+    let mutable args = List[String].new();
     let mutable flags = Dict[String, String].new();
 
-    let mutable i = 2;
-    while i < argv.count() then {
-        let arg = argv[i];
-        if arg == "--" then {
-            while i < argv.count() then {
-                positional_args.push(argv[i]);
-                i += 1;
+    when command in {
+        "init" then {
+            args = matches.argument_values(init_args);
+        },
+        "build" then {
+            args = matches.argument_values(build_args);
+            if matches.is_set(build_release) then {
+                flags.insert("--release", "");
             };
-        } else if arg.starts_with("--") or arg == "-h" then {
-            // `--release` / `--debug` / `--help` / `-h` are switches; everything
-            // else takes a value. A switch is recorded with the empty string so
-            // `flags` stays a flat map and callers test for presence, not for
-            // content.
-            if arg == "--release" or arg == "--debug" or arg == "--help" or arg == "-h" or arg == "--list" or arg == "--verbose" then {
-                flags.insert(arg, "");
-                i += 1;
-            } else if i + 1 < argv.count() then {
-                flags.insert(arg, argv[i + 1]);
-                i += 2;
-            } else {
-                return .Error("flag '\(arg)' requires a value");
+            if matches.is_set(build_debug) then {
+                flags.insert("--debug", "");
             };
-        } else {
-            positional_args.push(arg);
-            i += 1;
-        };
+            if matches.option_value(build_module) is .Some(value) then {
+                flags.insert("--module", value);
+            };
+        },
+        "check" then {
+            args = matches.argument_values(check_args);
+            if matches.option_value(check_module) is .Some(value) then {
+                flags.insert("--module", value);
+            };
+        },
+        "lint" then {
+            args = matches.argument_values(lint_args);
+        },
+        "run" then {
+            let _ = matches.argument_values(run_args);
+            let mutable after_separator = false;
+            for i in 2..<argv.count() then {
+                if after_separator then {
+                    args.push(argv[i]);
+                } else if argv[i] == "--" then {
+                    after_separator = true;
+                };
+            };
+            if matches.is_set(run_release) then {
+                flags.insert("--release", "");
+            };
+            if matches.is_set(run_debug) then {
+                flags.insert("--debug", "");
+            };
+            if matches.option_value(run_module) is .Some(value) then {
+                flags.insert("--module", value);
+            };
+        },
+        "test" then {
+            args = matches.argument_values(test_args);
+            if matches.is_set(test_release) then {
+                flags.insert("--release", "");
+            };
+            if matches.is_set(test_debug) then {
+                flags.insert("--debug", "");
+            };
+            if matches.option_value(test_module) is .Some(value) then {
+                flags.insert("--module", value);
+            };
+            if matches.option_value(test_filter) is .Some(value) then {
+                flags.insert("--filter", value);
+            };
+            if matches.is_set(test_list) then {
+                flags.insert("--list", "");
+            };
+            if matches.is_set(test_verbose) then {
+                flags.insert("--verbose", "");
+            };
+        },
+        "get" then {
+            args = matches.argument_values(get_args);
+        },
+        "format" then {
+            args = matches.argument_values(format_args).map((path) => path.to_string());
+        },
+        "clean" then {
+            args = matches.argument_values(clean_args);
+        },
+        "version" or "help" then {},
+        _ then panic("unreachable subparser"),
     };
-
-    return .Ok(CliArgs(command, positional_args, flags));
+    return .Ok(CliArgs(command, args, flags));
 };
 
 /// Dispatch to the appropriate subcommand handler

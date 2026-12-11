@@ -1,0 +1,1018 @@
+using "std" { ... };
+using "std/os" { Path, ToPath };
+
+/// A value type accepted by std/cli options and positional arguments.
+public trait CliValue {
+    /// Parse one complete command-line value token into Self.
+    parse_cli_value(token: String): Result[Self];
+};
+
+/// Parse String values by preserving the original token.
+given String: CliValue {
+    /// Return the token unchanged.
+    public parse_cli_value(token: String): Result[String] = Result[String].Ok(token);
+};
+
+/// Parse Int values with the std integer parser.
+given Int: CliValue {
+    /// Parse a signed decimal integer token.
+    public parse_cli_value(token: String): Result[Int] = Int.parse(token);
+};
+
+/// Parse Path values without filesystem normalization.
+given Path: CliValue {
+    /// Wrap the token as a Path.
+    public parse_cli_value(token: String): Result[Path] = Result[Path].Ok(
+        token.to_path(),
+    );
+};
+
+/// A fluent schema for a boolean command-line flag.
+public type mutable CliFlagSpec(
+    private long: String,
+    private mutable short: Option[Rune],
+    private mutable help: String,
+);
+
+/// Configure boolean flags before registering them with CliParser.
+given CliFlagSpec {
+    /// Create a flag specification with its long name.
+    public new(long: String): CliFlagSpec = CliFlagSpec(long, Option[Rune].None(), "");
+
+    /// Add a one-rune short spelling for the flag.
+    public short(self, value: Rune): CliFlagSpec = {
+        self.short = Option[Rune].Some(value);
+        return self;
+    };
+
+    /// Set the flag description shown in help.
+    public help(self, text: String): CliFlagSpec = {
+        self.help = text;
+        return self;
+    };
+};
+
+/// A fluent schema for a typed option that consumes a value.
+public type mutable CliOptionSpec[T: CliValue](
+    private long: String,
+    private mutable short: Option[Rune],
+    private mutable help: String,
+    private mutable repeatable: Bool,
+);
+
+/// Configure typed options before registering them with CliParser.
+given[T: CliValue] CliOptionSpec[T] {
+    /// Create an option specification with its long name.
+    public new(long: String): CliOptionSpec[T] =
+        CliOptionSpec[T](long, Option[Rune].None(), "", false);
+
+    /// Add a one-rune short spelling for the option.
+    public short(self, value: Rune): CliOptionSpec[T] = {
+        self.short = Option[Rune].Some(value);
+        return self;
+    };
+
+    /// Set the option description shown in help.
+    public help(self, text: String): CliOptionSpec[T] = {
+        self.help = text;
+        return self;
+    };
+
+    /// Retain every occurrence of this option instead of only its last value.
+    public repeatable(self): CliOptionSpec[T] = {
+        self.repeatable = true;
+        return self;
+    };
+};
+
+/// A fluent schema for a typed positional argument.
+public type mutable CliArgumentSpec[T: CliValue](
+    private name: String,
+    private mutable help: String,
+    private mutable repeatable: Bool,
+    private mutable required: Bool,
+);
+
+/// Configure positional arguments before registering them with CliParser.
+given[T: CliValue] CliArgumentSpec[T] {
+    /// Create a positional argument specification with its display name.
+    public new(name: String): CliArgumentSpec[T] =
+        CliArgumentSpec[T](name, "", false, false);
+
+    /// Set the argument description shown in help.
+    public help(self, text: String): CliArgumentSpec[T] = {
+        self.help = text;
+        return self;
+    };
+
+    /// Consume zero or more positional values, retaining their order.
+    public repeatable(self): CliArgumentSpec[T] = {
+        self.repeatable = true;
+        return self;
+    };
+
+    /// Require one value, or one-or-more values when repeatable.
+    public required(self): CliArgumentSpec[T] = {
+        self.required = true;
+        return self;
+    };
+};
+
+/// A type-safe handle for one registered flag or valued option.
+public type CliOption[T: Any](private scope: List[Int], private id: Int);
+
+/// A type-safe handle for one registered positional argument.
+public type CliArgument[T: Any](private scope: List[Int], private id: Int);
+
+private type mutable CliIdState(mutable next: Int);
+
+private type CliDefinition {
+    Flag(id: Int, long: String, short: Option[Rune], help: String),
+    Value(id: Int, long: String, short: Option[Rune], help: String, repeatable: Bool, parse: (String) -> Result[Void]),
+    Argument(id: Int, name: String, help: String, repeatable: Bool, required: Bool, parse: (String) -> Result[Void]),
+};
+
+private type mutable CliParserState(
+    name: String,
+    mutable description: String,
+    definitions: List[CliDefinition],
+    children: List[CliParser],
+    ids: CliIdState,
+    scope: List[Int],
+);
+
+/// Builds and parses one node in a command-line parser tree.
+public type mutable CliParser(private state: CliParserState);
+
+private let next_cli_id(state: CliIdState): Int = {
+    let id = state.next;
+    state.next += 1;
+    return id;
+};
+
+/// Register schema entries and parse a complete argv list.
+given CliParser {
+    /// Create a root parser with the program name.
+    public new(name: String): CliParser = CliParser(
+        CliParserState(
+            name,
+            "",
+            List[CliDefinition].new(),
+            List[CliParser].new(),
+            CliIdState(0),
+            [0],
+        ),
+    );
+
+    /// Set the parser description shown in help.
+    public description(self, text: String): CliParser = {
+        self.state.description = text;
+        return self;
+    };
+
+    /// Add and return a child parser for one subcommand.
+    public subparser(self, name: String, description: String = ""): CliParser = {
+        let child = CliParser(
+            CliParserState(
+                name,
+                description,
+                List[CliDefinition].new(),
+                List[CliParser].new(),
+                self.state.ids,
+                self.state.scope,
+            ),
+        );
+        self.state.children.push(child);
+        return child;
+    };
+
+    /// Register a flag specification and return its typed handle.
+    public add_flag(self, spec: CliFlagSpec): CliOption[Bool] = {
+        let id = next_cli_id(self.state.ids);
+        self.state.definitions.push(
+            CliDefinition.Flag(id, spec.long, spec.short, spec.help),
+        );
+        return CliOption[Bool](self.state.scope, id);
+    };
+
+    /// Register a valued option specification and return its typed handle.
+    public add_option[T: CliValue](self, spec: CliOptionSpec[T]): CliOption[T] = {
+        let id = next_cli_id(self.state.ids);
+        let parse: (String) -> Result[Void] = (token) => {
+            return when T.parse_cli_value(token) in {
+                .Ok(_) then Result[Void].Ok({}),
+                .Error(error) then Result[Void].Error(error.message()),
+            };
+        };
+        self.state.definitions.push(
+            CliDefinition.Value(id, spec.long, spec.short, spec.help, spec.repeatable, parse),
+        );
+        return CliOption[T](self.state.scope, id);
+    };
+
+    /// Register a positional specification and return its typed handle.
+    public add_argument[T: CliValue](self, spec: CliArgumentSpec[T]): CliArgument[T] = {
+        let id = next_cli_id(self.state.ids);
+        let parse: (String) -> Result[Void] = (token) => {
+            return when T.parse_cli_value(token) in {
+                .Ok(_) then Result[Void].Ok({}),
+                .Error(error) then Result[Void].Error(error.message()),
+            };
+        };
+        self.state.definitions.push(
+            CliDefinition.Argument(
+                id,
+                spec.name,
+                spec.help,
+                spec.repeatable,
+                spec.required,
+                parse,
+            ),
+        );
+        return CliArgument[T](self.state.scope, id);
+    };
+
+    /// Parse a complete argv list, including the program name at index zero.
+    public parse(self, argv: List[String]): CliOutcome = parse_cli_argv(self, argv);
+
+    /// Render help for this parser without writing output or exiting.
+    public help(self): String = render_cli_help(self, [self.state.name]);
+};
+
+private type CliOccurrence(id: Int, values: List[String], positions: List[Int]);
+
+private type CliOperand(token: String, position: Int);
+
+/// The typed values and selected parser path from one successful parse.
+public type CliMatches(
+    private occurrences: List[CliOccurrence],
+    private subparser_path: List[String],
+    private scope: List[Int],
+);
+
+private let occurrence_values(occurrences: List[CliOccurrence], id: Int): List[String] = {
+    for occurrence in occurrences then {
+        if occurrence.id == id then {
+            return occurrence.values.clone();
+        };
+    };
+    return List[String].new();
+};
+
+private let occurrence_positions(occurrences: List[CliOccurrence], id: Int): List[Int] = {
+    for occurrence in occurrences then {
+        if occurrence.id == id then {
+            return occurrence.positions.clone();
+        };
+    };
+    return List[Int].new();
+};
+
+private let ensure_cli_scope(left: List[Int], right: List[Int]): Void = {
+    let previous = left[0];
+    left[0] = previous + 1;
+    let same = right[0] == left[0];
+    left[0] = previous;
+    if not same then {
+        panic("CLI handle belongs to a different parser");
+    };
+};
+
+private let set_cli_value(
+    occurrences: List[CliOccurrence],
+    id: Int,
+    token: String,
+    append: Bool,
+    position: Int,
+): Void = {
+    for occurrence in occurrences then {
+        if occurrence.id == id then {
+            if append then {
+                occurrence.values.push(token);
+                occurrence.positions.push(position);
+            } else {
+                occurrence.values.clear();
+                occurrence.values.push(token);
+                occurrence.positions.clear();
+                occurrence.positions.push(position);
+            };
+            return;
+        };
+    };
+    occurrences.push(CliOccurrence(id, [token], [position]));
+};
+
+/// Read parsed values through handles returned while registering schema.
+given CliMatches {
+    /// Return whether a boolean flag was present.
+    public is_set(self, option: CliOption[Bool]): Bool = {
+        ensure_cli_scope(self.scope, option.scope);
+        return not occurrence_values(self.occurrences, option.id).is_empty();
+    };
+
+    /// Return the last value of a valued option, or None when absent.
+    public option_value[T: CliValue](self, option: CliOption[T]): Option[T] = {
+        ensure_cli_scope(self.scope, option.scope);
+        let values = occurrence_values(self.occurrences, option.id);
+        let token = values.last() or return;
+        return when T.parse_cli_value(token) in {
+            .Ok(value) then Option[T].Some(value),
+            .Error(_) then Option[T].None(),
+        };
+    };
+
+    /// Return every value of a valued option in command-line order.
+    public option_values[T: CliValue](self, option: CliOption[T]): List[T] = {
+        ensure_cli_scope(self.scope, option.scope);
+        let mutable result = List[T].new();
+        for token in occurrence_values(self.occurrences, option.id) then {
+            when T.parse_cli_value(token) in {
+                .Ok(value) then result.push(value),
+                .Error(_) then {},
+            };
+        };
+        return result;
+    };
+
+    /// Return the argv index of the last occurrence of an option.
+    public option_position[T: CliValue](self, option: CliOption[T]): Option[Int] = {
+        ensure_cli_scope(self.scope, option.scope);
+        return occurrence_positions(self.occurrences, option.id).last();
+    };
+
+    /// Return the single value of a positional argument, or None when absent.
+    public argument_value[T: CliValue](self, argument: CliArgument[T]): Option[T] = {
+        ensure_cli_scope(self.scope, argument.scope);
+        let values = occurrence_values(self.occurrences, argument.id);
+        let token = values.last() or return;
+        return when T.parse_cli_value(token) in {
+            .Ok(value) then Option[T].Some(value),
+            .Error(_) then Option[T].None(),
+        };
+    };
+
+    /// Return all values of a positional argument in command-line order.
+    public argument_values[T: CliValue](self, argument: CliArgument[T]): List[T] = {
+        ensure_cli_scope(self.scope, argument.scope);
+        let mutable result = List[T].new();
+        for token in occurrence_values(self.occurrences, argument.id) then {
+            when T.parse_cli_value(token) in {
+                .Ok(value) then result.push(value),
+                .Error(_) then {},
+            };
+        };
+        return result;
+    };
+
+    /// Return the selected subparser names from the root parser.
+    public subparser_path(self): List[String] = self.subparser_path.clone();
+};
+
+/// Stable classifications for command-line syntax and value failures.
+public type sendable CliErrorKind {
+    /// No child parser matches the supplied command name.
+    UnknownSubparser(),
+    /// No option with the supplied short or long spelling exists.
+    UnknownOption(),
+    /// A valued option was supplied without its token.
+    MissingValue(),
+    /// A token could not be converted to the option or argument type.
+    InvalidValue(),
+    /// A required positional argument was absent.
+    MissingArgument(),
+    /// A token was not accepted as an option or positional argument.
+    UnexpectedArgument(),
+};
+
+/// A structured command-line parse error.
+public type sendable CliError(
+    private _kind: CliErrorKind,
+    private _parser_path: FrozenList[String],
+    private _token: Option[String],
+    private _position: Option[Int],
+    private _message: String,
+);
+
+private let cli_error(
+    kind: CliErrorKind,
+    parser_path: List[String],
+    token: Option[String],
+    position: Option[Int],
+    message: String,
+): CliError =
+    CliError(kind, parser_path.to_frozen_list(), token, position, message);
+
+/// Access structured fields from a command-line parse error.
+given CliError {
+    /// Return the stable error classification.
+    public kind(self): CliErrorKind = self._kind;
+
+    /// Return the parser path at which parsing failed.
+    public parser_path(self): List[String] = self._parser_path.to_list();
+
+    /// Return the offending token when one exists.
+    public token(self): Option[String] = self._token;
+
+    /// Return the argv index of the offending token when known.
+    public position(self): Option[Int] = self._position;
+};
+
+/// Expose CliError through the standard Error trait.
+given CliError: Error {
+    /// Return a user-facing parse diagnostic.
+    public message(self): String = self._message;
+
+    /// Return None because parse errors have no wrapped cause.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// The three non-side-effecting outcomes of parsing a command line.
+public type CliOutcome {
+    /// Parsing completed successfully.
+    Parsed(matches: CliMatches),
+    /// The user requested help for the selected parser.
+    Help(text: String),
+    /// Parsing failed with a structured error.
+    Error(error: CliError),
+};
+
+private type mutable CliParseState(
+    occurrences: List[CliOccurrence],
+    operands: List[CliOperand],
+    parser_path: List[String],
+    subparser_path: List[String],
+);
+
+private type CliConsumeResult {
+    Ok(index: Int),
+    Error(error: CliError),
+};
+
+private let cli_join_path(parts: List[String]): String = {
+    let mutable result = StringBuilder.new();
+    let mutable first = true;
+    for part in parts then {
+        if not first then {
+            result.push_byte(' ');
+        };
+        result.push_string(part);
+        first = false;
+    };
+    return result.to_string();
+};
+
+private let cli_rune_suffix(runes: List[Rune], start: Int): String = {
+    let mutable result = StringBuilder.new();
+    let mutable index = start;
+    while index < runes.count() then {
+        result.push_string(runes[index].to_string());
+        index += 1;
+    };
+    return result.to_string();
+};
+
+private let cli_definition_long(definition: CliDefinition): Option[String] = when definition in {
+    .Flag(_, long, _, _) then Option[String].Some(long),
+    .Value(_, long, _, _, _, _) then Option[String].Some(long),
+    .Argument(_, _, _, _, _, _) then Option[String].None(),
+};
+
+private let cli_definition_short(definition: CliDefinition): Option[String] = when definition in {
+    .Flag(_, _, short, _) then when short in {
+        .Some(value) then Option[String].Some(value.to_string()),
+        .None() then Option[String].None(),
+    },
+    .Value(_, _, short, _, _, _) then when short in {
+        .Some(value) then Option[String].Some(value.to_string()),
+        .None() then Option[String].None(),
+    },
+    .Argument(_, _, _, _, _, _) then Option[String].None(),
+};
+
+private let find_cli_long(parser: CliParser, long: String): Option[CliDefinition] = {
+    for definition in parser.state.definitions then {
+        let candidate = cli_definition_long(definition);
+        if candidate is .Some(name) and name == long then {
+            return Option[CliDefinition].Some(definition);
+        };
+    };
+    return Option[CliDefinition].None();
+};
+
+private let find_cli_short(parser: CliParser, short: String): Option[CliDefinition] = {
+    for definition in parser.state.definitions then {
+        let candidate = cli_definition_short(definition);
+        if candidate is .Some(name) and name == short then {
+            return Option[CliDefinition].Some(definition);
+        };
+    };
+    return Option[CliDefinition].None();
+};
+
+private let find_cli_child(parser: CliParser, name: String): Option[CliParser] = {
+    for child in parser.state.children then {
+        if child.state.name == name then {
+            return Option[CliParser].Some(child);
+        };
+    };
+    return Option[CliParser].None();
+};
+
+private let cli_argument_token_error(
+    parser_path: List[String],
+    name: String,
+    token: String,
+    position: Int,
+    parse: (String) -> Result[Void],
+): Option[CliError] = {
+    return when parse(token) in {
+        .Ok(_) then Option[CliError].None(),
+        .Error(error) then Option[CliError].Some(
+            cli_error(
+                CliErrorKind.InvalidValue(),
+                parser_path,
+                Option[String].Some(token),
+                Option[Int].Some(position),
+                "invalid value for argument \(name): \(error.message())",
+            ),
+        ),
+    };
+};
+
+private let validate_cli_definition(
+    definition: CliDefinition,
+    token: String,
+    parser_path: List[String],
+    position: Int,
+): Option[CliError] = {
+    return when definition in {
+        .Value(_, long, _, _, _, parse) then when parse(token) in {
+            .Ok(_) then Option[CliError].None(),
+            .Error(error) then Option[CliError].Some(
+                cli_error(
+                    CliErrorKind.InvalidValue(),
+                    parser_path,
+                    Option[String].Some(token),
+                    Option[Int].Some(position),
+                    "invalid value for --\(long): \(error.message())",
+                ),
+            ),
+        },
+        _ then Option[CliError].None(),
+    };
+};
+
+private let consume_cli_definition(
+    parser: CliParser,
+    definition: CliDefinition,
+    argv: List[String],
+    mutable index: Int,
+    attached: Option[String],
+    parser_path: List[String],
+    state: CliParseState,
+): CliConsumeResult = {
+    return when definition in {
+        .Flag(id, _, _, _) then {
+            if attached.is_some() then {
+                return CliConsumeResult.Error(
+                    cli_error(
+                        CliErrorKind.UnexpectedArgument(),
+                        parser_path,
+                        attached,
+                        Option[Int].Some(index - 1),
+                        "flag does not accept a value",
+                    ),
+                );
+            };
+            set_cli_value(state.occurrences, id, "true", false, index - 1);
+            CliConsumeResult.Ok(index)
+        },
+        .Value(id, long, _, _, repeatable, parse) then {
+            let position = if attached.is_some() then index - 1 else index;
+            let token = when attached in {
+                .Some(value) then value,
+                .None() then {
+                    if index >= argv.count() then {
+                        return CliConsumeResult.Error(
+                            cli_error(
+                                CliErrorKind.MissingValue(),
+                                parser_path,
+                                Option[String].Some("--\(long)"),
+                                Option[Int].Some(index - 1),
+                                "option requires a value: --\(long)",
+                            ),
+                        );
+                    };
+                    index += 1;
+                    argv[index - 1]
+                },
+            };
+            let validation = when parse(token) in {
+                .Ok(_) then Option[CliError].None(),
+                .Error(error) then Option[CliError].Some(
+                    cli_error(
+                        CliErrorKind.InvalidValue(),
+                        parser_path,
+                        Option[String].Some(token),
+                        Option[Int].Some(position),
+                        "invalid value for --\(long): \(error.message())",
+                    ),
+                ),
+            };
+            if validation is .Some(error) then {
+                return CliConsumeResult.Error(error);
+            };
+            set_cli_value(state.occurrences, id, token, repeatable, position);
+            CliConsumeResult.Ok(index)
+        },
+        .Argument(_, _, _, _, _, _) then {
+            panic("positional definition used as an option");
+        },
+    };
+};
+
+private let assign_cli_operands(
+    parser: CliParser,
+    state: CliParseState,
+): Option[CliError] = {
+    let mutable operand_index = 0;
+    let mutable seen_repeatable = false;
+    for definition in parser.state.definitions then {
+        when definition in {
+            .Argument(id, name, _, repeatable, required, parse) then {
+                if repeatable then {
+                    seen_repeatable = true;
+                    let values = List[String].new();
+                    let positions = List[Int].new();
+                    while operand_index < state.operands.count() then {
+                        let operand = state.operands[operand_index];
+                        let validation = cli_argument_token_error(
+                            state.parser_path,
+                            name,
+                            operand.token,
+                            operand.position,
+                            parse,
+                        );
+                        if validation is .Some(error) then {
+                            return Option[CliError].Some(error);
+                        };
+                        values.push(operand.token);
+                        positions.push(operand.position);
+                        operand_index += 1;
+                    };
+                    if values.is_empty() and required then {
+                        return Option[CliError].Some(
+                            cli_error(
+                                CliErrorKind.MissingArgument(),
+                                state.parser_path,
+                                Option[String].None(),
+                                Option[Int].None(),
+                                "missing argument: \(name)",
+                            ),
+                        );
+                    };
+                    if not values.is_empty() then {
+                        state.occurrences.push(CliOccurrence(id, values, positions));
+                    };
+                } else {
+                    if seen_repeatable then {
+                        return Option[CliError].Some(
+                            cli_error(
+                                CliErrorKind.UnexpectedArgument(),
+                                state.parser_path,
+                                Option[String].Some(name),
+                                Option[Int].None(),
+                                "fixed argument follows repeatable argument: \(name)",
+                            ),
+                        );
+                    };
+                    if operand_index >= state.operands.count() then {
+                        if required then {
+                            return Option[CliError].Some(
+                                cli_error(
+                                    CliErrorKind.MissingArgument(),
+                                    state.parser_path,
+                                    Option[String].None(),
+                                    Option[Int].None(),
+                                    "missing argument: \(name)",
+                                ),
+                            );
+                        };
+                        continue;
+                    };
+                    let operand = state.operands[operand_index];
+                    let validation = cli_argument_token_error(
+                        state.parser_path,
+                        name,
+                        operand.token,
+                        operand.position,
+                        parse,
+                    );
+                    if validation is .Some(error) then {
+                        return Option[CliError].Some(error);
+                    };
+                    state.occurrences.push(
+                        CliOccurrence(id, [operand.token], [operand.position]),
+                    );
+                    operand_index += 1;
+                };
+            },
+            _ then {},
+        };
+    };
+    if operand_index < state.operands.count() then {
+        let operand = state.operands[operand_index];
+        return Option[CliError].Some(
+            cli_error(
+                CliErrorKind.UnexpectedArgument(),
+                state.parser_path,
+                Option[String].Some(operand.token),
+                Option[Int].Some(operand.position),
+                "unexpected argument: \(operand.token)",
+            ),
+        );
+    };
+    return Option[CliError].None();
+};
+
+private let parse_cli_argv(root: CliParser, argv: List[String]): CliOutcome = {
+    let state = CliParseState(
+        List[CliOccurrence].new(),
+        List[CliOperand].new(),
+        [root.state.name],
+        List[String].new(),
+    );
+    let mutable parser = root;
+    let mutable options_enabled = true;
+    let mutable index = 1;
+
+    while index < argv.count() then {
+        let token = argv[index];
+
+        if token == "--" and options_enabled then {
+            options_enabled = false;
+            index += 1;
+            continue;
+        };
+
+        if options_enabled and token == "--help" then {
+            return CliOutcome.Help(render_cli_help(parser, state.parser_path));
+        };
+        if options_enabled and token == "-h" and find_cli_short(parser, "h").is_none() then {
+            return CliOutcome.Help(render_cli_help(parser, state.parser_path));
+        };
+
+        if options_enabled and token.starts_with("--") then {
+            let body = token.trim_prefix("--");
+            let name_and_value = body.split_once("=");
+            let name = when name_and_value in {
+                .Some(Pair(value, _)) then value,
+                .None() then body,
+            };
+            let attached = when name_and_value in {
+                .Some(Pair(_, value)) then Option[String].Some(value),
+                .None() then Option[String].None(),
+            };
+            let definition = find_cli_long(parser, name) or else {
+                return CliOutcome.Error(
+                    cli_error(
+                        CliErrorKind.UnknownOption(),
+                        state.parser_path,
+                        Option[String].Some(token),
+                        Option[Int].Some(index),
+                        "unknown option: \(token)",
+                    ),
+                );
+            };
+            index += 1;
+            let consumed = consume_cli_definition(
+                parser,
+                definition,
+                argv,
+                index,
+                attached,
+                state.parser_path,
+                state,
+            );
+            let next = when consumed in {
+                .Ok(next_index) then next_index,
+                .Error(error) then {
+                    return CliOutcome.Error(error);
+                },
+            };
+            index = next;
+            continue;
+        };
+
+        if options_enabled and token.starts_with("-") and token != "-" then {
+            let token_position = index;
+            let cluster = token.trim_prefix("-").to_runes();
+            index += 1;
+            let mutable short_index = 0;
+            while short_index < cluster.count() then {
+                let short = cluster[short_index].to_string();
+                let definition = find_cli_short(parser, short) or else {
+                    return CliOutcome.Error(
+                        cli_error(
+                            CliErrorKind.UnknownOption(),
+                            state.parser_path,
+                            Option[String].Some("-" + short.to_string()),
+                            Option[Int].Some(token_position),
+                            "unknown option: -\(short)",
+                        ),
+                    );
+                };
+                short_index += 1;
+                let attached = if short_index < cluster.count() then {
+                    when definition in {
+                        .Value(_, _, _, _, _, _) then Option[String].Some(
+                            cli_rune_suffix(cluster, short_index),
+                        ),
+                        _ then Option[String].None(),
+                    }
+                } else {
+                    Option[String].None()
+                };
+                let consumed = consume_cli_definition(
+                    parser,
+                    definition,
+                    argv,
+                    index,
+                    attached,
+                    state.parser_path,
+                    state,
+                );
+                let next = when consumed in {
+                    .Ok(next_index) then next_index,
+                    .Error(error) then {
+                        return CliOutcome.Error(error);
+                    },
+                };
+                index = next;
+                if attached.is_some() then {
+                    break;
+                };
+            };
+            continue;
+        };
+
+        if options_enabled and not parser.state.children.is_empty() then {
+            let child = find_cli_child(parser, token) or else {
+                return CliOutcome.Error(
+                    cli_error(
+                        CliErrorKind.UnknownSubparser(),
+                        state.parser_path,
+                        Option[String].Some(token),
+                        Option[Int].Some(index),
+                        "unknown subparser: \(token)",
+                    ),
+                );
+            };
+            parser = child;
+            state.parser_path.push(child.state.name);
+            state.subparser_path.push(child.state.name);
+            options_enabled = true;
+            index += 1;
+            continue;
+        };
+
+        state.operands.push(CliOperand(token, index));
+        index += 1;
+    };
+
+    let assignment_error = assign_cli_operands(parser, state);
+    if assignment_error is .Some(error) then {
+        return CliOutcome.Error(error);
+    };
+    if not parser.state.children.is_empty() then {
+        return CliOutcome.Error(
+            cli_error(
+                CliErrorKind.UnknownSubparser(),
+                state.parser_path,
+                Option[String].None(),
+                Option[Int].None(),
+                "missing subparser",
+            ),
+        );
+    };
+    return CliOutcome.Parsed(
+        CliMatches(state.occurrences, state.subparser_path, root.state.scope),
+    );
+};
+
+private let render_cli_help(parser: CliParser, path: List[String]): String = {
+    let mutable out = StringBuilder.new();
+    out.push_string("Usage: ");
+    out.push_string(cli_join_path(path));
+    if not parser.state.children.is_empty() then {
+        out.push_string(" <subparser> [options]");
+    } else if not parser.state.definitions.is_empty() then {
+        out.push_string(" [options] [arguments]");
+    };
+    out.push_byte('\n');
+    if not parser.state.description.is_empty() then {
+        out.push_byte('\n');
+        out.push_string(parser.state.description);
+        out.push_byte('\n');
+    };
+    if not parser.state.children.is_empty() then {
+        out.push_string("\nSubparsers:\n");
+        for child in parser.state.children then {
+            out.push_string("  ");
+            out.push_string(child.state.name);
+            if not child.state.description.is_empty() then {
+                out.push_string("  ");
+                out.push_string(child.state.description);
+            };
+            out.push_byte('\n');
+        };
+    };
+    let mutable wrote_options = false;
+    for definition in parser.state.definitions then {
+        when definition in {
+            .Flag(_, long, short, help) then {
+                if not wrote_options then {
+                    out.push_string("\nOptions:\n");
+                    wrote_options = true;
+                };
+                out.push_string("  ");
+                when short in {
+                    .Some(value) then {
+                        out.push_string("-");
+                        out.push_string(value.to_string());
+                        out.push_string(", ");
+                    },
+                    .None() then {},
+                };
+                out.push_string("--");
+                out.push_string(long);
+                if not help.is_empty() then {
+                    out.push_string("  ");
+                    out.push_string(help);
+                };
+                out.push_byte('\n');
+            },
+            .Value(_, long, short, help, repeatable, _) then {
+                if not wrote_options then {
+                    out.push_string("\nOptions:\n");
+                    wrote_options = true;
+                };
+                out.push_string("  ");
+                when short in {
+                    .Some(value) then {
+                        out.push_string("-");
+                        out.push_string(value.to_string());
+                        out.push_string(", ");
+                    },
+                    .None() then {},
+                };
+                out.push_string("--");
+                out.push_string(long);
+                out.push_string(" <value>");
+                if repeatable then {
+                    out.push_string("...");
+                };
+                if not help.is_empty() then {
+                    out.push_string("  ");
+                    out.push_string(help);
+                };
+                out.push_byte('\n');
+            },
+            .Argument(_, _, _, _, _, _) then {},
+        };
+    };
+    if not wrote_options then {
+        out.push_string("\nOptions:\n");
+    };
+    if find_cli_short(parser, "h").is_some() then {
+        out.push_string("      --help  Show this help message\n");
+    } else {
+        out.push_string("  -h, --help  Show this help message\n");
+    };
+    let mutable wrote_arguments = false;
+    for definition in parser.state.definitions then {
+        when definition in {
+            .Argument(_, name, help, repeatable, required, _) then {
+                if not wrote_arguments then {
+                    out.push_string("\nArguments:\n");
+                    wrote_arguments = true;
+                };
+                out.push_string("  ");
+                out.push_string(name);
+                if repeatable then {
+                    out.push_string("...");
+                };
+                if required then {
+                    out.push_string(" (required)");
+                };
+                if not help.is_empty() then {
+                    out.push_string("  ");
+                    out.push_string(help);
+                };
+                out.push_byte('\n');
+            },
+            _ then {},
+        };
+    };
+    return out.to_string();
+};

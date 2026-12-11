@@ -11,6 +11,7 @@
 // Exit codes: 0 = selected (found for -l/-L), 1 = not found, 2 = error.
 
 using "std" { ... };
+using "std/cli" { ... };
 using "std/io" { ... };
 using "std/os" { ... };
 using "std/text" { ... };
@@ -68,147 +69,102 @@ let parse_count(arg: String): Option[Int] = {
     };
 };
 
-/// Parse argv (index 0 is the program name). Flags may be clustered (`-in`)
-/// and may appear anywhere; numeric flags take the rest of the cluster or the
-/// next argument (`-C2`, `-C 2`). `-e`/`-f` consume the next argument and may
-/// repeat; `--` ends flag parsing. The first bare argument is the pattern
-/// unless `-e`/`-f` already supplied one; the rest are files.
+private type CountValue(value: Int);
+
+given CountValue: CliValue {
+    public parse_cli_value(token: String): Result[CountValue] = when parse_count(token) in {
+        .Some(value) then Result[CountValue].Ok(CountValue(value)),
+        .None() then Result[CountValue].Error("invalid count"),
+    };
+};
+
+/// Parse argv (index 0 is the program name).
 let parse_args(args: List[String]): Result[Config] = {
+    let parser = CliParser.new("grep");
+    let line_numbers = parser.add_flag(CliFlagSpec.new("line-number").short('n'));
+    let ignore_case = parser.add_flag(CliFlagSpec.new("ignore-case").short('i'));
+    let invert = parser.add_flag(CliFlagSpec.new("invert").short('v'));
+    let count_only = parser.add_flag(CliFlagSpec.new("count").short('c'));
+    let with_matches = parser.add_flag(CliFlagSpec.new("files-with-matches").short('l'));
+    let without_matches = parser.add_flag(
+        CliFlagSpec.new("files-without-matches").short('L'),
+    );
+    let no_filename = parser.add_flag(CliFlagSpec.new("no-filename").short('h'));
+    let only_matching = parser.add_flag(CliFlagSpec.new("only-matching").short('o'));
+    let quiet = parser.add_flag(CliFlagSpec.new("quiet").short('q'));
+    let whole_line = parser.add_flag(CliFlagSpec.new("whole-line").short('x'));
+    let word_match = parser.add_flag(CliFlagSpec.new("word-match").short('w'));
+    let recursive = parser.add_flag(CliFlagSpec.new("recursive").short('r'));
+    let patterns = parser.add_option(
+        CliOptionSpec[String].new("regexp").short('e').repeatable(),
+    );
+    let pattern_files = parser.add_option(
+        CliOptionSpec[Path].new("file-pattern").short('f').repeatable(),
+    );
+    let after_context = parser.add_option(
+        CliOptionSpec[CountValue].new("after-context").short('A'),
+    );
+    let before_context = parser.add_option(
+        CliOptionSpec[CountValue].new("before-context").short('B'),
+    );
+    let both_context = parser.add_option(
+        CliOptionSpec[CountValue].new("context").short('C'),
+    );
+    let max_count = parser.add_option(
+        CliOptionSpec[CountValue].new("max-count").short('m'),
+    );
+    let positional_pattern = parser.add_argument(CliArgumentSpec[String].new("pattern"));
+    let files = parser.add_argument(CliArgumentSpec[Path].new("file").repeatable());
+
+    let matches = when parser.parse(args) in {
+        .Parsed(value) then value,
+        .Help(_) then return Result[Config].Error("__CLI_HELP__"),
+        .Error(error) then return Result[Config].Error(error.message()),
+    };
     let mutable config = Config(
-        List[String].new(),
-        List[String].new(),
-        List[String].new(),
+        matches.option_values(patterns),
+        matches.option_values(pattern_files).map((path) => path.to_string()),
+        matches.argument_values(files).map((path) => path.to_string()),
         new_flags(),
     );
-    let mutable have_pattern_source = false;
-    let mutable no_more_flags = false;
-    let mutable i = 1;
-    while i < args.count() then {
-        let arg = args[i];
-        i += 1;
-        if no_more_flags or not arg.starts_with("-") or arg == "-" then {
-            if not have_pattern_source and config.patterns.is_empty() and config.pattern_files.is_empty(
-            ) then {
-                config.patterns.push(arg);
-                have_pattern_source = true;
-            } else {
-                config.files.push(arg);
-            };
-            continue;
+    if config.patterns.is_empty() and config.pattern_files.is_empty() then {
+        let pattern = matches.argument_value(positional_pattern);
+        if pattern is .Some(value) then {
+            config.patterns.push(value);
         };
-        if arg == "--" then {
-            no_more_flags = true;
-            continue;
-        };
-        let mutable j = 1;
-        while j < arg.count() then {
-            let ch = arg.substring(j..<(j + 1));
-            j += 1;
-            when ch in {
-                "n" then {
-                    config.flags.line_numbers = true;
-                },
-                "i" then {
-                    config.flags.ignore_case = true;
-                },
-                "v" then {
-                    config.flags.invert = true;
-                },
-                "c" then {
-                    config.flags.count_only = true;
-                },
-                "l" then {
-                    config.flags.files_with_matches = true;
-                },
-                "L" then {
-                    config.flags.files_without_matches = true;
-                },
-                "h" then {
-                    config.flags.no_filename = true;
-                },
-                "o" then {
-                    config.flags.only_matching = true;
-                },
-                "q" then {
-                    config.flags.quiet = true;
-                },
-                "x" then {
-                    config.flags.whole_line = true;
-                },
-                "w" then {
-                    config.flags.word_match = true;
-                },
-                "r" then {
-                    config.flags.recursive = true;
-                },
-                "e" then {
-                    if i >= args.count() then {
-                        return Result[Config].Error(
-                            "option requires an argument -- 'e'",
-                        );
-                    };
-                    config.patterns.push(args[i]);
-                    have_pattern_source = true;
-                    i += 1;
-                },
-                "f" then {
-                    if i >= args.count() then {
-                        return Result[Config].Error(
-                            "option requires an argument -- 'f'",
-                        );
-                    };
-                    config.pattern_files.push(args[i]);
-                    have_pattern_source = true;
-                    i += 1;
-                },
-                "A" or "B" or "C" or "m" then {
-                    // A number: the rest of the cluster, or the next argument.
-                    // The arm blocks yield their TRAILING EXPRESSION (no `;`
-                    // on it) -- a block's tail is its value.
-                    let rest = arg.substring(j..<(arg.count()));
-                    let text = when rest.count() > 0 in {
-                        true then {
-                            j = arg.count();
-                            rest
-                        },
-                        false then {
-                            if i >= args.count() then {
-                                return Result[Config].Error(
-                                    "option requires an argument -- '\(ch)'",
-                                );
-                            };
-                            let value = args[i];
-                            i += 1;
-                            value
-                        },
-                    };
-                    let n = parse_count(text) or else {
-                        return Result[Config].Error(
-                            "invalid count argument -- '\(text)'",
-                        );
-                    };
-                    when ch in {
-                        "A" then {
-                            config.flags.after_context = n;
-                        },
-                        "B" then {
-                            config.flags.before_context = n;
-                        },
-                        "C" then {
-                            config.flags.after_context = n;
-                            config.flags.before_context = n;
-                        },
-                        _ then {
-                            config.flags.max_count = n;
-                        },
-                    };
-                },
-                _ then {
-                    return Result[Config].Error("invalid option -- '\(ch)'");
-                },
-            };
+    } else {
+        let extra = matches.argument_value(positional_pattern);
+        if extra is .Some(value) then {
+            config.files.insert_at(0, value);
         };
     };
+    config.flags.line_numbers = matches.is_set(line_numbers);
+    config.flags.ignore_case = matches.is_set(ignore_case);
+    config.flags.invert = matches.is_set(invert);
+    config.flags.count_only = matches.is_set(count_only);
+    config.flags.files_with_matches = matches.is_set(with_matches);
+    config.flags.files_without_matches = matches.is_set(without_matches);
+    config.flags.no_filename = matches.is_set(no_filename);
+    config.flags.only_matching = matches.is_set(only_matching);
+    config.flags.quiet = matches.is_set(quiet);
+    config.flags.whole_line = matches.is_set(whole_line);
+    config.flags.word_match = matches.is_set(word_match);
+    config.flags.recursive = matches.is_set(recursive);
+    let after_position = matches.option_position(after_context) or else -1;
+    let before_position = matches.option_position(before_context) or else -1;
+    let both_position = matches.option_position(both_context) or else -1;
+    let both_value = matches.option_value(both_context) or else CountValue(0);
+    config.flags.after_context = if after_position > both_position then {
+        (matches.option_value(after_context) or else CountValue(0)).value
+    } else {
+        both_value.value
+    };
+    config.flags.before_context = if before_position > both_position then {
+        (matches.option_value(before_context) or else CountValue(0)).value
+    } else {
+        both_value.value
+    };
+    config.flags.max_count = (matches.option_value(max_count) or else CountValue(0)).value;
     if config.flags.files_with_matches and config.flags.files_without_matches then {
         return Result[Config].Error("cannot combine -l and -L");
     };
@@ -519,6 +475,10 @@ let main(): Int = {
         [_, ...] then parse_args(argv),
     };
     let config = parsed or let e in {
+        if e.message() == "__CLI_HELP__" then {
+            usage();
+            return 0;
+        };
         eprintln("grep: \(e.message())");
         usage();
         return 2;

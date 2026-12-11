@@ -6,6 +6,7 @@
 
 using "koral_syntax" { ... };
 
+using "std/cli" { ... };
 using "std/os" { ... };
 
 // ============================================================================
@@ -13,36 +14,29 @@ using "std/os" { ... };
 // ============================================================================
 
 let main(): Void = {
-    let arguments = args();
-
-    if arguments.count() <= 1 then {
-        print_usage();
-        exit(1);
+    let parser = CliParser.new("koral-fmt").description("Format Koral source files.");
+    let check = parser.add_flag(
+        CliFlagSpec.new("check").help("Check if files are formatted"),
+    );
+    let files_arg = parser.add_argument(
+        CliArgumentSpec[Path].new("file").repeatable().required().help(
+            "Koral source files",
+        ),
+    );
+    let matches = when parser.parse(args()) in {
+        .Parsed(value) then value,
+        .Help(text) then {
+            println(text);
+            exit(0);
+        },
+        .Error(error) then {
+            eprintln("Error: \(error.message())");
+            eprintln(parser.help());
+            exit(2);
+        },
     };
-
-    let mutable check_mode = false;
-    let mutable files = List[String].new();
-    for i in 1..<arguments.count() then {
-        let arg = arguments[i];
-        when arg in {
-            "--check" then {
-                check_mode = true;
-            },
-            "--help" or "-h" then {
-                print_usage();
-                exit(0);
-            },
-            _ then {
-                files.push(arg);
-            },
-        };
-    };
-
-    if files is [] then {
-        eprintln("Error: no input files specified");
-        print_usage();
-        exit(1);
-    };
+    let check_mode = matches.is_set(check);
+    let files = matches.argument_values(files_arg).map((path) => path.to_string());
 
     let mutable had_error = false;
 
@@ -134,18 +128,3 @@ let normalize_newlines(source: String): String = {
 
     return out.to_string();
 };
-
-// ============================================================================
-// Usage
-// ============================================================================
-
-let print_usage(): Void =
-    eprintln(
-        """
-        Usage: koral-fmt [--check] <file1.koral> [file2.koral ...]
-
-        Options:
-          --check    Check if files are formatted (exit 1 if not)
-          --help     Show this help message
-        """,
-    );

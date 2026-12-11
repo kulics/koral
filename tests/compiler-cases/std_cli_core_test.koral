@@ -1,0 +1,100 @@
+// EXPECT: cli core ok
+
+using "std/cli" { ... };
+using "std/os" { Path };
+
+private let expect_parsed(parser: CliParser, argv: List[String]): CliMatches = {
+    return when parser.parse(argv) in {
+        .Parsed(matches) then matches,
+        .Help(_) then panic("unexpected help"),
+        .Error(error) then panic("unexpected cli error: " + error.message()),
+    };
+};
+
+private let expect_error_kind(
+    parser: CliParser,
+    argv: List[String],
+    expected: String,
+): Void = {
+    when parser.parse(argv) in {
+        .Parsed(_) then panic("expected parse error"),
+        .Help(_) then panic("expected parse error, got help"),
+        .Error(error) then {
+            let actual = when error.kind() in {
+                .UnknownSubparser() then "unknown-subparser",
+                .UnknownOption() then "unknown-option",
+                .MissingValue() then "missing-value",
+                .InvalidValue() then "invalid-value",
+                .MissingArgument() then "missing-argument",
+                .UnexpectedArgument() then "unexpected-argument",
+            };
+            assert(actual == expected, expected + ": " + error.message());
+        },
+    };
+};
+
+let main(): Int = {
+    let parser = CliParser.new("tool");
+    let line_number = parser.add_flag(CliFlagSpec.new("line-number").short('n'));
+    let verbose = parser.add_flag(CliFlagSpec.new("verbose").short('v'));
+    let lambda = parser.add_flag(CliFlagSpec.new("lambda").short('λ'));
+    let count = parser.add_option(CliOptionSpec[Int].new("count").short('C'));
+    let pattern = parser.add_option(
+        CliOptionSpec[String].new("regexp").short('e').repeatable(),
+    );
+    let pattern_arg = parser.add_argument(
+        CliArgumentSpec[String].new("pattern").required(),
+    );
+    let files = parser.add_argument(CliArgumentSpec[Path].new("file").repeatable());
+
+    let matches = expect_parsed(
+        parser,
+        ["tool", "-nvλC2", "-e", "alpha", "-ebeta", "needle", "--", "-file"],
+    );
+    assert(matches.is_set(line_number), "line number flag");
+    assert(matches.is_set(verbose), "verbose flag");
+    assert(matches.is_set(lambda), "unicode short flag");
+    assert(matches.option_value(count).unwrap() == 2, "attached short value");
+    let patterns = matches.option_values(pattern);
+    assert(patterns.count() == 2, "repeatable count");
+    assert(patterns[0] == "alpha" and patterns[1] == "beta", "repeatable order");
+    assert(matches.argument_value(pattern_arg).unwrap() == "needle", "positional");
+    let paths = matches.argument_values(files);
+    assert(paths.count() == 1 and paths[0].to_string() == "-file", "end of options");
+
+    let long = expect_parsed(parser, ["tool", "--count=7", "needle"]);
+    assert(long.option_value(count).unwrap() == 7, "long equals value");
+
+    expect_error_kind(parser, ["tool", "--wat", "needle"], "unknown-option");
+    when parser.parse(["tool", "-z", "needle"]) in {
+        .Error(error) then assert(
+            error.position().unwrap() == 1,
+            "short option error position",
+        ),
+        _ then panic("expected unknown short option"),
+    };
+    expect_error_kind(parser, ["tool", "--count"], "missing-value");
+    expect_error_kind(parser, ["tool", "--count=nope", "needle"], "invalid-value");
+    expect_error_kind(parser, ["tool"], "missing-argument");
+
+    let help_parser = CliParser.new("root");
+    let build = help_parser.subparser("build", description = "Build the project");
+    let release = build.add_flag(CliFlagSpec.new("release").short('r'));
+    let submatches = expect_parsed(help_parser, ["root", "build", "-r"]);
+    assert(submatches.subparser_path().count() == 1, "subparser path");
+    assert(submatches.is_set(release), "subparser flag");
+
+    expect_error_kind(help_parser, ["root", "deploy"], "unknown-subparser");
+    expect_error_kind(help_parser, ["root", "--"], "unknown-subparser");
+    when help_parser.parse(["root", "build", "--help"]) in {
+        .Help(text) then {
+            assert(text.starts_with("Usage: root build"), "subparser help");
+            assert(text.contains("-r, --release"), "short help rendering");
+        },
+        .Parsed(_) then panic("expected help"),
+        .Error(error) then panic(error.message()),
+    };
+
+    println("cli core ok");
+    return 0;
+};

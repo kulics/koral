@@ -538,12 +538,12 @@ P0 提交前应按以下小批次进行，每批保持可回滚、可生成、�
 
 ### PR-4：`std/cli`
 
-- [ ] 新增 `std/cli` manifest / API / 入口。
-- [ ] 实现 flags、values、repeated values、`--`、subcommands、help、typed errors。
-- [ ] 迁移 `grep` 或等量复杂样例作为第一消费者。
-- [ ] 迁移一个工具链 CLI 作为第二消费者。
-- [ ] 保证 help/error/exit code 有黄金测试。
-- [ ] 重新生成 API 文档。
+- [x] 新增 `std/cli` manifest / API / 入口。
+- [x] 实现 flags、values、repeated values、`--`、subcommands、help、typed errors。
+- [x] 迁移 `grep` 或等量复杂样例作为第一消费者。
+- [x] 迁移一个工具链 CLI 作为第二消费者。
+- [x] 保证 help/error/exit code 有黄金测试。
+- [x] 重新生成 API 文档。
 
 ### PR-5：codec 契约与边界回归
 
