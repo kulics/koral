@@ -1,0 +1,630 @@
+# P1 应用网络公开 API
+
+> **Status**：Approved · 2026-12-12  
+> **对应规划**：[std-capability-design.md](std-capability-design.md)  
+> **范围**：P1-A `url -> tls -> http -> streaming JSON -> log` 的首轮公开面，以及
+> P1-B `crypto` / `mime` 的延期边界。
+
+## 摘要
+
+P1 只冻结一条可验收的应用网络纵向链路。API 先保持窄面：
+
+1. URL 是不可变值，Reader/Writer 是网络流边界。
+2. TLS 首版只承诺客户端握手和安全默认值，不开放关闭验证的逃生门。
+3. HTTP 首版覆盖 HTTP/1.1 client/server、body streaming、连接复用与总 deadline。
+4. JSON 增加 token 流，不取代现有 `JsonValue` 整树 API。
+5. 日志只接收显式字段，不引入隐式 request/task context。
+6. `std/crypto` 与 `std/mime` 不作为 HTTPS JSON 验收的阻塞依赖。
+
+以下为 Koral declaration-style 语法。省略号不表示公开 API；`given` 块内以分号列出签名，
+与生成的 `docs/api/std/*.md` 采用相同形式。
+
+## 跨模块公共契约
+
+### Reader / Writer
+
+网络、TLS、HTTP body 与流式 codec 全部组合既有 `std/io.Reader` / `Writer`。实现必须循环处理
+短读与短写；结束语义与现有约定一致，`read` 返回 `Ok(0)` 表示 EOF。
+
+### timeout
+
+HTTP client 的 timeout 是从 `send` 开始计算的一个绝对 deadline。DNS、connect、TLS handshake、
+写 request、读 response headers 与 body read 共用剩余时间，不能在每阶段重新给满同一个 duration。
+单个 socket read/write timeout 仍可作为底层阶段保护。
+
+DNS 需要新增带 deadline 的公开入口：
+
+```koral
+public let try_lookup_host(
+    host: String,
+    port: UInt16,
+    timeout: Duration =,
+): Result[Option[List[SocketAddr]]];
+```
+
+`Ok(None())` 表示 deadline 前未完成。当前底层 `getaddrinfo` 不保证可中止；此 API 首版只保证
+调用方停止等待，不承诺取消 resolver 系统调用。
+
+### body ownership
+
+HTTP response body 是推进连接状态的一次性 Reader：
+
+- body 耗尽后，连接可回到 client pool；
+- 调用 `close` 但 body 未耗尽时，关闭该连接，不在连接上 drain 未受限数据；
+- body `Drop` 等价于 `close`；
+- 调用 `read_all(max_bytes:)` 前，应先检查 `Content-Length` 或 response limit。
+
+## P1-A：必需主干
+
+## `std/url`
+
+保留现有 `percent_encode`、`percent_decode`、`parse_query`、`to_query` 与 `UrlError`。
+新增不可变 URL 值：
+
+```koral
+public type sendable UrlHost {
+    Name(value: String),
+    Ip(value: IpAddr),
+}
+
+public type sendable Url;
+
+given Url {
+    public parse(input: String): Result[Url];
+
+    public from_parts(
+        scheme: Option[String] = Option[String].None(),
+        userinfo: Option[String] = Option[String].None(),
+        host: Option[UrlHost] = Option[UrlHost].None(),
+        port: Option[UInt16] = Option[UInt16].None(),
+        path: String = "",
+        query: Option[String] = Option[String].None(),
+        fragment: Option[String] = Option[String].None(),
+    ): Result[Url];
+
+    public resolve(self, reference: String): Result[Url];
+    public scheme(self): Option[String];
+    public userinfo(self): Option[String];
+    public host(self): Option[UrlHost];
+    public port(self): Option[UInt16];
+    public effective_port(self): Option[UInt16];
+    public path(self): String;
+    public query(self): Option[String];
+    public fragment(self): Option[String];
+    public request_target(self): String;
+    public origin(self): Option[Url];
+    public is_absolute(self): Bool;
+}
+
+given Url: ToString {
+    public to_string(self): String;
+}
+
+given Url: Eq {
+    public equals(self, other: Url): Bool;
+}
+```
+
+首版不做 IDNA、可变 builder 或自动 canonicalization。`path`、`query`、`fragment` 的 accessor
+返回 URL 文本中已经转义的 bytes 对应 String；percent decode 由现有显式 helper 完成。
+
+`origin` 在缺少 scheme/host 时返回 `None()`。`effective_port` 只识别已冻结的已知 scheme 默认端口，
+未知 scheme 返回 `None()`。
+
+## `std/tls`
+
+```koral
+public type sendable TlsCertificate;
+
+given TlsCertificate {
+    public from_pem(bytes: List[UInt8]): Result[TlsCertificate];
+    public from_der(bytes: List[UInt8]): Result[TlsCertificate];
+    public to_der(self): List[UInt8];
+}
+
+public type sendable TlsErrorKind {
+    Handshake(),
+    Certificate(),
+    HostMismatch(),
+    Protocol(),
+    Io(),
+    TimedOut(),
+    Unsupported(),
+    Other(),
+}
+
+public type sendable TlsError;
+
+given TlsError {
+    public kind(self): TlsErrorKind;
+    public operation(self): String;
+    public detail(self): String;
+}
+
+given TlsError: Error {
+    public message(self): String;
+    public source(self): Option[Error];
+}
+
+public type sendable TlsClientConfig;
+
+given TlsClientConfig {
+    public new(): TlsClientConfig;
+    public add_root(self, certificate: TlsCertificate): TlsClientConfig;
+    public set_alpn(self, protocols: List[String]): TlsClientConfig;
+}
+
+public type TlsConnector;
+
+given TlsConnector {
+    public new(config: TlsClientConfig): TlsConnector;
+
+    public connect[T: Reader and Writer](
+        self,
+        transport: T,
+        server_name: String,
+        timeout: Duration =,
+    ): Result[TlsStream[T]];
+}
+
+public type mutable TlsStream[T: Reader and Writer];
+
+given[T: Reader and Writer] TlsStream[T]: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int];
+}
+
+given[T: Reader and Writer] TlsStream[T]: Writer {
+    public write(self, from: []UInt8 =): Result[Int];
+    public flush(self): Result[Void];
+}
+
+given[T: Reader and Writer] TlsStream[T] {
+    public close_notify(self): Result[Void];
+    public alpn_protocol(self): Option[String];
+    public peer_certificates(self): FrozenList[TlsCertificate];
+    public into_inner(self): T;
+}
+```
+
+`TlsClientConfig.new()` 使用系统信任根并默认启用证书链、host name、有效期与签名算法验证。
+首版不公开关闭验证、InsecureSkipVerify 或 backend trait。backend 可替换性只作为内部 C shim
+与 manifest `c_sources` / `links` 边界，不进入 Koral 公开 API。
+
+TLS server、客户端证书、私钥文件与会话复用不属于 P1-A。
+
+## `std/http`
+
+### 基础类型
+
+```koral
+public type sendable HttpMethod {
+    Get(),
+    Head(),
+    Post(),
+    Put(),
+    Delete(),
+    Connect(),
+    Options(),
+    Trace(),
+    Patch(),
+    Extension(value: String),
+}
+
+given HttpMethod {
+    public parse(text: String): Result[HttpMethod];
+}
+
+given HttpMethod: ToString {
+    public to_string(self): String;
+}
+
+public type sendable HttpStatus;
+
+given HttpStatus {
+    public new(code: UInt16): Result[HttpStatus];
+    public code(self): UInt16;
+    public reason(self): String;
+    public is_informational(self): Bool;
+    public is_success(self): Bool;
+    public is_redirect(self): Bool;
+    public is_client_error(self): Bool;
+    public is_server_error(self): Bool;
+}
+
+public type mutable HttpHeaders;
+
+given HttpHeaders {
+    public new(): HttpHeaders;
+    public get(self, name: String): Option[String];
+    public get_all(self, name: String): List[String];
+    public contains(self, name: String): Bool;
+    public set(self, name: String, value: String): Result[Void];
+    public append(self, name: String, value: String): Result[Void];
+    public remove(self, name: String): Void;
+    public pairs(self): List[Pair[String, String]];
+}
+```
+
+header name 只接受 HTTP token；value 拒绝 CR/LF。`get` 对多个值返回其组合后的首个 HTTP
+语义值；`get_all` 保留原始出现顺序。`pairs` 保留输入顺序。
+
+### Body
+
+```koral
+public type mutable HttpBody;
+
+given HttpBody {
+    public from_bytes(bytes: List[UInt8]): HttpBody;
+    public from_string(text: String): HttpBody;
+
+    public from_reader[R: Reader](
+        reader: R,
+        content_length: Option[Int] = Option[Int].None(),
+    ): HttpBody;
+
+    public content_length(self): Option[Int];
+    public read_all(self, max_bytes: Int =): Result[List[UInt8]];
+    public close(self): Result[Void];
+}
+
+given HttpBody: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int];
+}
+
+given HttpBody: Drop {}
+```
+
+`content_length` 必须与 framing 判断一致；请求端 `None()` 使用 chunked transfer，响应端由
+`Content-Length` / chunked / EOF 由 parser 决定。`max_bytes` 非正数返回领域错误。
+
+### Request / response / error
+
+```koral
+public type mutable HttpRequest;
+
+given HttpRequest {
+    public new(method: HttpMethod, url: Url): HttpRequest;
+    public method(self): HttpMethod;
+    public url(self): Url;
+    public headers(self): HttpHeaders;
+    public body(self): Option[HttpBody];
+    public set_header(self, name: String, value: String): Result[Void];
+    public set_body(self, body: HttpBody): Result[HttpRequest];
+}
+
+public type mutable HttpResponse;
+
+given HttpResponse {
+    public new(status: HttpStatus): HttpResponse;
+    public status(self): HttpStatus;
+    public headers(self): HttpHeaders;
+    public body(self): HttpBody;
+    public set_header(self, name: String, value: String): Result[Void];
+    public set_body(self, body: HttpBody): HttpResponse;
+}
+
+public type sendable HttpErrorKind {
+    Dns(),
+    Connect(),
+    Tls(),
+    Timeout(),
+    Protocol(),
+    HeaderLimit(),
+    BodyLimit(),
+    ConnectionClosed(),
+    ServerClosed(),
+    Other(),
+}
+
+public type sendable HttpError;
+
+given HttpError {
+    public kind(self): HttpErrorKind;
+    public operation(self): String;
+    public detail(self): String;
+}
+
+given HttpError: Error {
+    public message(self): String;
+    public source(self): Option[Error];
+}
+```
+
+Request builder 方法返回同一个 shared handle。body 只允许设置一次；重复设置返回 `Error`，
+而不是静默丢弃旧 Reader。
+
+### Client
+
+```koral
+public type sendable HttpClientConfig;
+
+given HttpClientConfig {
+    public new(): HttpClientConfig;
+    public connect_timeout(self, timeout: Duration): HttpClientConfig;
+    public request_timeout(self, timeout: Duration): HttpClientConfig;
+    public max_connections_per_host(self, count: Int): HttpClientConfig;
+    public max_header_bytes(self, bytes: Int): HttpClientConfig;
+    public max_headers(self, count: Int): HttpClientConfig;
+    public tls_config(self, config: TlsClientConfig): HttpClientConfig;
+}
+
+public type mutable HttpClient;
+
+given HttpClient {
+    public new(config: HttpClientConfig = HttpClientConfig.new()): HttpClient;
+    public send(
+        self,
+        request: HttpRequest,
+        timeout: Option[Duration] = Option[Duration].None(),
+    ): Result[HttpResponse];
+    public close_idle(self): Void;
+}
+```
+
+`timeout = None()` 使用 client config 的 request timeout。`send` 必须支持 `http` / `https`，
+不自动 redirect，不内建 proxy、cookie jar、compression 或 content negotiation。
+
+### Server
+
+```koral
+public type sendable HttpRequestContext(
+    public peer_addr: SocketAddr,
+    public request_id: UInt64,
+);
+
+public type sendable HttpServerConfig;
+
+given HttpServerConfig {
+    public new(): HttpServerConfig;
+    public max_headers(self, count: Int): HttpServerConfig;
+    public max_header_bytes(self, bytes: Int): HttpServerConfig;
+    public request_timeout(self, timeout: Duration): HttpServerConfig;
+    public keepalive_timeout(self, timeout: Duration): HttpServerConfig;
+}
+
+public type mutable HttpServer;
+
+given HttpServer {
+    public bind[T: ToSocketAddr](
+        addr: T,
+        config: HttpServerConfig = HttpServerConfig.new(),
+    ): Result[HttpServer];
+
+    public local_addr(self): Result[SocketAddr];
+
+    public serve(
+        self,
+        handler: sendable (
+            HttpRequestContext,
+            HttpRequest,
+        ) -> Result[HttpResponse],
+    ): Result[Void];
+
+    public shutdown(self, timeout: Duration =): Result[Void];
+}
+```
+
+首版 `serve` 自己建立并发连接处理；请求 handler 可在 socket 对应线程组中运行。TLS server
+不在 P1-A。HTTP/1.1 parser 必须支持 `Content-Length`、chunked、keep-alive 与 `Connection: close`。
+
+## `std/json` 流式 API
+
+```koral
+public type sendable JsonToken {
+    Null(),
+    Bool(value: Bool),
+    Number(value: JsonNumber),
+    String(value: String),
+    ArrayStart(),
+    ArrayEnd(),
+    ObjectStart(),
+    Field(value: String),
+    ObjectEnd(),
+}
+
+public type sendable JsonDecodeOptions;
+
+given JsonDecodeOptions {
+    public new(): JsonDecodeOptions;
+    public max_depth(self, depth: Int): JsonDecodeOptions;
+    public max_bytes(self, bytes: Int): JsonDecodeOptions;
+    public max_string_bytes(self, bytes: Int): JsonDecodeOptions;
+}
+
+public type mutable JsonDecoder[R: Reader];
+
+given[R: Reader] JsonDecoder[R] {
+    public new(
+        from: R,
+        options: JsonDecodeOptions = JsonDecodeOptions.new(),
+    ): JsonDecoder[R];
+
+    public next(self): Result[Option[JsonToken]];
+    public decode_value(self): Result[JsonValue];
+    public position(self): Int;
+    public finish(self): Result[Void];
+    public into_inner(self): R;
+}
+
+public type mutable JsonEncoder[W: Writer];
+
+given[W: Writer] JsonEncoder[W] {
+    public new(into: W): JsonEncoder[W];
+    public write_token(self, token: JsonToken): Result[Void];
+    public write_value(self, value: JsonValue): Result[Void];
+    public finish(self): Result[Void];
+    public into_inner(self): Result[W];
+}
+```
+
+decoder/encoder 严格校验容器状态；错误使用现有 `JsonError(detail, position)`。`decode_value`
+只构造当前一个值，不能绕过 depth / byte limit。encoder 的 `finish` 执行结构完整性检查并 flush，
+底层 Writer 错误原样返回。
+
+## `std/log`
+
+```koral
+public type sendable LogLevel {
+    Trace(),
+    Debug(),
+    Info(),
+    Warn(),
+    Error(),
+}
+
+public type sendable LogValue {
+    String(value: String),
+    Int(value: Int64),
+    UInt(value: UInt64),
+    Float(value: Float64),
+    Bool(value: Bool),
+    Null(),
+}
+
+public type sendable LogRecord(
+    public level: LogLevel,
+    public event: String,
+    public fields: FrozenDict[String, LogValue],
+    public timestamp: DateTime,
+);
+
+public trait sendable LogSink {
+    write(self, record: LogRecord): Result[Void];
+}
+
+public type mutable Logger;
+
+given Logger {
+    public new[S: LogSink](sink: S, level: LogLevel = LogLevel.Info()): Logger;
+    public log(
+        self,
+        level: LogLevel,
+        event: String,
+        fields: Dict[String, LogValue],
+    ): Result[Void];
+}
+
+public type mutable JsonLineLogSink[W: Writer];
+
+given[W: Writer] JsonLineLogSink[W]: LogSink {
+    public write(self, record: LogRecord): Result[Void];
+}
+
+given[W: Writer] JsonLineLogSink[W] {
+    public new(into: W): JsonLineLogSink[W];
+}
+
+public type mutable StderrLogSink;
+
+given StderrLogSink: LogSink {
+    public write(self, record: LogRecord): Result[Void];
+}
+
+given StderrLogSink {
+    public new(): StderrLogSink;
+}
+```
+
+首版不做全局 logger、TaskLocal、异步日志队列、采样、动态 filter、trace/metrics 集成。请求
+context 由服务端 handler 显式转成 `fields`。
+
+## P1-B：非阻塞扩展
+
+### `std/crypto`
+
+```koral
+public type sendable Digest;
+
+given Digest {
+    public bytes(self): FrozenList[UInt8];
+    public to_hex(self): String;
+}
+
+public type mutable Sha256;
+
+given Sha256 {
+    public new(): Sha256;
+    public update(self, bytes: []UInt8): Void;
+    public finish(self): Digest;
+}
+
+public let sha256(bytes: []UInt8): Digest;
+public let hmac_sha256(key: []UInt8, message: []UInt8): Digest;
+
+public let sha256_reader[R: Reader](from: R): Result[Digest];
+public let constant_time_equal(left: []UInt8, right: []UInt8): Bool;
+```
+
+`std/rand.secure_random()` 已提供安全随机源，因此本模块不重复声明随机 API。SHA-256/HMAC
+实现必须接入经过审查的后端；`samples/sha256sum` 可验证向量，但不能把样例实现直接当作
+长期密码学实现。
+
+### `std/mime`
+
+```koral
+public type sendable MediaType;
+
+given MediaType {
+    public parse(text: String): Result[MediaType];
+    public type_name(self): String;
+    public subtype(self): String;
+    public parameter(self, name: String): Option[String];
+}
+
+given MediaType: ToString {
+    public to_string(self): String;
+}
+
+public type sendable ContentDisposition;
+public type sendable Cookie;
+public type sendable SetCookie;
+
+public type mutable MultipartPart;
+
+given MultipartPart: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int];
+}
+
+given MultipartPart {
+    public headers(self): HttpHeaders;
+    public name(self): Option[String];
+    public file_name(self): Option[String];
+    public close(self): Result[Void];
+}
+
+public type mutable MultipartReader[R: Reader];
+
+given[R: Reader] MultipartReader[R] {
+    public new(from: R, boundary: String): Result[MultipartReader[R]];
+    public next_part(self): Result[Option[MultipartPart]];
+}
+
+public type mutable MultipartWriter[W: Writer];
+
+given[W: Writer] MultipartWriter[W] {
+    public new(into: W, boundary: String): MultipartWriter[W];
+    public write_part(
+        self,
+        headers: HttpHeaders,
+        body: HttpBody,
+    ): Result[Void];
+    public finish(self): Result[Void];
+}
+```
+
+`MultipartPart` 必须流式读取；P1 不提供把整个 multipart body 读入 `Dict` 的便利函数。
+
+## 实施顺序与退出条件
+
+1. `std/url`：RFC 3986 parse/resolve/IPv6/zone 黄金向量和随机 round-trip。
+2. TLS backend spike：三平台链接、系统根、host 验证与错误映射完成后冻结 shim。
+3. `std/tls`：真实服务器握手、证书错误、ALPN、短读/短写和 timeout。
+4. `std/http` client：HTTP/1.1 framing、pool、总 deadline、未耗尽 body 关闭连接。
+5. `std/json` streaming：分块边界、状态错误、max depth/byte/string limit。
+6. HTTPS JSON 纵向样例：全部只依赖 std。
+7. `std/http` server：并发连接、keep-alive、shutdown、协议测试。
+8. `std/log`：handler 显式字段和 JSON Lines sink。
+9. `std/mime` / `std/crypto`：只在存在两个消费者或主链需用时进入实施。
+
+每一步单独审查公开 API diff；每个模块至少达到 M2。P1 整体完成门槛仍是
+“只靠 std 发起带 timeout 的 HTTPS JSON 请求，并提供带结构化日志的并发 HTTP 服务”。

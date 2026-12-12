@@ -1,6 +1,6 @@
 # Koral 标准库能力规划
 
-> **Status**：P0 completed；P1 planning · 2026-12-12
+> **Status**：P0 completed；P1 API approved · 2026-12-12
 > **范围**：标准库面向 Go / Python 式“自带电池”目标的能力边界、成熟度判据与 P0–P2 顺序。
 > **对应实现**：[std-capability-implementation.md](../implementation/std-capability-implementation.md)
 >（P0 的 PR-0–PR-6 已收口；自动 manifest/prose 校验与自动准入闸门延期，后续公开面仍独立审核）。
@@ -343,7 +343,11 @@ P1 只承接一条主干：
 Url -> DNS/TCP -> TLS -> HTTP -> 流式 JSON -> timeout/logging
 ```
 
-顺序：
+P1 的公开签名、跨模块契约、非目标与实施顺序已由
+[`p1-network-api-design.md`](p1-network-api-design.md) 冻结。该文档作为本节的
+API 审核结果；实施按其顺序推进，不把全部模块压进同一个 PR。
+
+能力顺序：
 
 1. `std/url` 完整化：scheme、authority、host/port、path、query、fragment、相对解析与
    IPv6/zone；保留当前 percent/query 函数。
@@ -353,6 +357,11 @@ Url -> DNS/TCP -> TLS -> HTTP -> 流式 JSON -> timeout/logging
    timeout、连接复用。
 5. `std/mime`：content type、multipart/form-data、cookie/header 编解码。
 6. `std/log`：结构化字段、级别、sink；请求上下文由字段显式传递。
+
+`std/crypto` 与 `std/mime` 属于 P1-B，不阻塞
+`Url -> DNS/TCP -> TLS -> HTTP -> 流式 JSON -> log` 主链。P1-A 的必做面是
+`std/url` 完整化、`std/net` deadline DNS、`std/tls` client、`std/http`
+HTTP/1.1 client/server、`std/json` token streaming 与 `std/log`。
 
 **P1 验收样例**
 
