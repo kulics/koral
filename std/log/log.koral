@@ -1,0 +1,216 @@
+using "std" { ... };
+using "std/io" { Stderr, Writer, stderr };
+using "std/sync" { Mutex };
+using "std/time" { DateTime };
+
+/// The ordered severity of a structured log event.
+public type sendable LogLevel {
+    Trace(),
+    Debug(),
+    Info(),
+    Warn(),
+    Error(),
+};
+
+/// A value supported in a structured log field.
+public type sendable LogValue {
+    String(value: String),
+    Int(value: Int64),
+    UInt(value: UInt64),
+    Float(value: Float64),
+    Bool(value: Bool),
+    Null(),
+};
+
+/// One immutable structured log event with an explicit field snapshot.
+public type sendable LogRecord(
+    public level: LogLevel,
+    public event: String,
+    public fields: FrozenDict[String, LogValue],
+    public timestamp: DateTime,
+);
+
+/// A destination for complete structured log records.
+public trait sendable LogSink {
+    /// Write one complete record, returning the underlying failure unchanged.
+    write(self, record: LogRecord): Result[Void];
+};
+
+private let log_level_rank(level: LogLevel): Int = when level in {
+    .Trace() then 0,
+    .Debug() then 1,
+    .Info() then 2,
+    .Warn() then 3,
+    .Error() then 4,
+};
+
+private let log_level_name(level: LogLevel): String = when level in {
+    .Trace() then "trace",
+    .Debug() then "debug",
+    .Info() then "info",
+    .Warn() then "warn",
+    .Error() then "error",
+};
+
+private let append_json_string(out: StringBuilder, value: String): Void = {
+    out.push_byte('"');
+    for i in 0..<value.count() then {
+        let byte = value[i];
+        if byte == '"' then {
+            out.push_string("\\\"");
+        } else if byte == '\\' then {
+            out.push_string("\\\\");
+        } else if byte == UInt8(8) then {
+            out.push_string("\\b");
+        } else if byte == UInt8(12) then {
+            out.push_string("\\f");
+        } else if byte == '\n' then {
+            out.push_string("\\n");
+        } else if byte == '\r' then {
+            out.push_string("\\r");
+        } else if byte == '\t' then {
+            out.push_string("\\t");
+        } else if byte < UInt8(32) then {
+            out.push_string("\\u00");
+            let high = UInt(byte >> 4);
+            let low = UInt(byte & UInt8(15));
+            out.push_byte(if high < 10 then UInt8(high + 48) else UInt8(high + 87));
+            out.push_byte(if low < 10 then UInt8(low + 48) else UInt8(low + 87));
+        } else {
+            out.push_byte(byte);
+        };
+    };
+    out.push_byte('"');
+};
+
+private let append_log_value(out: StringBuilder, value: LogValue): Void = when value in {
+    .String(text) then append_json_string(out, text),
+    .Int(number) then out.push_string(number.to_string()),
+    .UInt(number) then out.push_string(number.to_string()),
+    .Float(number) then {
+        out.push_string(if number.is_finite() then number.to_string() else "null");
+    },
+    .Bool(flag) then out.push_string(if flag then "true" else "false"),
+    .Null() then out.push_string("null"),
+};
+
+private let encode_log_record(record: LogRecord): String = {
+    let out = StringBuilder.new();
+    out.push_string("{\"event\":");
+    append_json_string(out, record.event);
+    out.push_string(",\"fields\":{");
+    let keys = List[String].new();
+    for entry in record.fields then {
+        keys.push(entry.first);
+    };
+    keys.sort();
+    for index in 0..<keys.count() then {
+        if index > 0 then {
+            out.push_byte(',');
+        };
+        let key = keys[index];
+        append_json_string(out, key);
+        out.push_byte(':');
+        append_log_value(out, record.fields[key]);
+    };
+    out.push_string("},\"level\":");
+    append_json_string(out, log_level_name(record.level));
+    out.push_string(",\"timestamp\":");
+    append_json_string(out, record.timestamp.to_string());
+    out.push_byte('}');
+    out.push_byte('\n');
+    return out.to_string();
+};
+
+/// A shared, serialized JSON Lines sink over a generic Writer.
+///
+/// The writer is only accessed while the sink mutex is held. All copies of a
+/// sink share the handle and therefore serialize complete lines.
+protected type unsafe sendable mutable JsonLineSinkState(
+    private writer: Writer,
+    private mutex: Mutex,
+);
+
+/// A shared, serialized JSON Lines sink with a Writer captured by type.
+public type unsafe sendable mutable JsonLineLogSink[W: Writer](
+    private state: JsonLineSinkState,
+);
+
+private let write_json_line_state(
+    state: JsonLineSinkState,
+    record: LogRecord,
+): Result[Void] = {
+    let line = encode_log_record(record);
+    state.mutex.lock();
+    defer state.mutex.unlock();
+    state.writer.write_all(from = line.as_bytes()) or return;
+    return state.writer.flush();
+};
+
+/// Constructs JSON Lines sinks.
+given[W: Writer] JsonLineLogSink[W] {
+    /// Wrap a Writer and flush it after every encoded record.
+    public new(into: W): JsonLineLogSink[W] = {
+        let erased: Writer = into;
+        return JsonLineLogSink[W](JsonLineSinkState(erased, Mutex.new()));
+    };
+};
+
+/// Encodes records as deterministic, one-record-per-line JSON objects.
+given[W: Writer and sendable] JsonLineLogSink[W]: LogSink {
+    /// Write and flush one complete line, propagating write and flush errors.
+    public write(self, record: LogRecord): Result[Void] =
+        write_json_line_state(self.state, record);
+};
+
+/// A JSON Lines sink writing to the process standard error stream.
+public type unsafe sendable mutable StderrLogSink(private stream: Stderr);
+
+/// Sends records to the process-wide serialized standard-error sink.
+given StderrLogSink: LogSink {
+    /// Write one complete record to standard error.
+    public write(self, record: LogRecord): Result[Void] = {
+        let line = encode_log_record(record);
+        self.stream.write_all_atomic(from = line.as_bytes()) or return;
+        return Result[Void].Ok({});
+    };
+};
+
+/// Constructs standard-error log sinks.
+given StderrLogSink {
+    /// Return a handle over the process-wide stderr write lock.
+    public new(): StderrLogSink = StderrLogSink(stderr());
+};
+
+/// A shared logger with a fixed minimum severity.
+///
+/// Copies share a mutex, so concurrent users of the logger serialize calls to
+/// sinks whose own behavior is not otherwise synchronized.
+public type unsafe sendable mutable Logger(
+    private sink: LogSink,
+    private level: LogLevel,
+    private mutex: Mutex,
+);
+
+/// Creates and emits through shared structured loggers.
+given Logger {
+    /// Construct a logger that emits records at `level` or a higher severity.
+    public new(sink: LogSink, level: LogLevel = .Info()): Logger =
+        Logger(sink, level, Mutex.new());
+
+    /// Snapshot explicit fields and emit one event unless filtering suppresses it.
+    public log(
+        self,
+        level: LogLevel,
+        event: String,
+        fields: Dict[String, LogValue],
+    ): Result[Void] = {
+        if log_level_rank(level) < log_level_rank(self.level) then {
+            return Result[Void].Ok({});
+        };
+        let record = LogRecord(level, event, fields.to_frozen_dict(), DateTime.now_utc());
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.sink.write(record);
+    };
+};

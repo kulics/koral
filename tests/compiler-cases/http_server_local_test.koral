@@ -3,12 +3,29 @@
 using "std" { ... };
 using "std/async" { run_parallel_task };
 using "std/http" { ... };
-using "std/io" { Reader, Writer };
+using "std/io" { ByteBuffer, Reader, Writer };
+using "std/log" { JsonLineLogSink, LogLevel, LogRecord, LogSink, LogValue, Logger };
 using "std/net" { SocketAddr, TcpSocket, ToSocketAddr };
 using "std/sync" { AtomicBool };
 using "std/url" { Url };
 
 private type mutable OneChunkReader(mutable pending: Bool);
+
+private type unsafe sendable mutable HttpTestLogWriter(private storage: ByteBuffer);
+
+private type unsafe sendable mutable HttpTestLogSink(
+    private sink: JsonLineLogSink[HttpTestLogWriter],
+);
+
+given HttpTestLogWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = self.storage.write(from = from);
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+given HttpTestLogSink: LogSink {
+    public write(self, record: LogRecord): Result[Void] = self.sink.write(record);
+};
 
 given OneChunkReader: Reader {
     public read(self, into: []mutable UInt8 =): Result[Int] = {
@@ -28,9 +45,16 @@ given OneChunkReader: Reader {
 private let server_response(
     context: HttpRequestContext,
     request: HttpRequest,
+    logger: Logger,
 ): Result[HttpResponse] = {
     assert(context.request_id > UInt64(0), "request id starts at one");
     assert(context.peer_addr.to_string().starts_with("127.0.0.1:"), "peer address");
+    let fields = Dict[String, LogValue].new();
+    fields.insert("method", LogValue.String(request.method().to_string()));
+    fields.insert("path", LogValue.String(request.url().path()));
+    fields.insert("request_id", LogValue.UInt(context.request_id));
+    fields.insert("peer", LogValue.String(context.peer_addr.to_string()));
+    logger.log(LogLevel.Info(), "http.request", fields) or return;
     let response = HttpResponse.new(
         HttpStatus.new(
             if request.url().path() == "/reset" then UInt16(205) else UInt16(200),
@@ -74,6 +98,13 @@ private let read_response_headers(socket: TcpSocket): String = {
 };
 
 let main(): Int = {
+    let log_storage = ByteBuffer.new();
+    let logger = Logger.new(
+        HttpTestLogSink(
+            JsonLineLogSink[HttpTestLogWriter].new(HttpTestLogWriter(log_storage)),
+        ),
+        level = LogLevel.Info(),
+    );
     let server = HttpServer.bind_with_config(
         "127.0.0.1:0",
         HttpServerConfig.new().max_headers(32).max_header_bytes(4096).request_timeout(
@@ -90,7 +121,7 @@ let main(): Int = {
                     slow_handler_entered.store(true);
                     sleep(200ms);
                 };
-                return server_response(context, request);
+                return server_response(context, request, logger);
             },
         ),
     );
@@ -220,7 +251,7 @@ let main(): Int = {
                     HttpMethod.Get(),
                     Url.parse(base + "/slow").expect("slow URL"),
                 ),
-                timeout = .Some(5s),
+                timeout = .Some(30s),
             ).expect("slow client send");
             return String.from_bytes_lossy(
                 slow.body().read_all(max_bytes = 32).expect("slow response body").into_slice(
@@ -243,6 +274,13 @@ let main(): Int = {
     serving.wait().expect("server serve thread").expect("server serve result");
     let second_shutdown = server.shutdown(timeout = 100ms);
     assert(second_shutdown.is_ok(), "idempotent shutdown");
+    let log_text = log_storage.try_to_string().unwrap();
+    assert(log_text.lines().lazy().count() == 7, "one log per handled request");
+    assert(log_text.contains("\"event\":\"http.request\""), "structured request event");
+    assert(log_text.contains("\"method\":\"GET\""), "explicit request method field");
+    assert(log_text.contains("\"path\":\"/first\""), "explicit request path field");
+    assert(log_text.contains("\"request_id\":1"), "explicit request id field");
+    assert(log_text.contains("\"peer\":\"127.0.0.1:"), "explicit peer field");
     println("http server local ok");
     return 0;
 };

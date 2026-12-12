@@ -1,9 +1,9 @@
 # std capability implementation
 
-> **Status**：P0 已完成；P1 `std/url`、`std/tls`、`std/http` client/server 与 JSON streaming 已实施 · 2026-12-12
+> **Status**：P0 已完成；P1 `std/url`、`std/tls`、`std/http` client/server、JSON streaming 与 structured logging 已实施 · 2026-12-12
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
 > **当前范围**：P1 `std/url` 的完整 URL 值、客户端 `std/tls`、`std/http` client/server、带 deadline 的 DNS、
-> `std/io` 的公开系统错误、系统调用失败迁移、JSON token streaming，以及
+> `std/io` 的公开系统错误、系统调用失败迁移、JSON token streaming、JSON Lines logging，以及
 > `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
 > codec 输入域、结构化错误、Base64/Hex 流式 adapter、文档与验证收口。
 
@@ -47,7 +47,7 @@ DNS helper 采用后台 OS-thread resolver；系统 `getaddrinfo` 尚不可取�
 只保证调用方停止等待。HTTPS 通过既有 `TlsConnector` 和 `TcpSocket` transport，
 强制 ALPN `http/1.1`，不增加绕过证书验证的配置。
 
-redirect、cookie、proxy、compression、TLS server、HTTP/2、middleware 与日志
+redirect、cookie、proxy、compression、TLS server、HTTP/2 与 middleware
 不在本次范围。
 
 ## P1 JSON streaming
@@ -74,6 +74,33 @@ wrapped Writer 错误原样返回。成功 `finish` 可重复调用，完成状�
 验证覆盖 arbitrary chunking、token sequence、`decode_value`、malformed /
 truncated / trailing input、UTF-8 byte position、depth/byte/string limit、short
 read/write、原始 IO error、finish/idempotence/into_inner/Drop semantics。
+
+## P1 structured logging
+
+`std/log` 冻结结构化事件值 `LogLevel`、`LogValue`、`LogRecord` 与
+sendable `LogSink`。`Logger` 使用固定最低 level，过滤发生在 timestamp 和
+field snapshot 之前；接受的事件先把传入 `Dict` 拷贝成 immutable
+`FrozenDict`，因此 sink 不保留可变调用方状态。
+
+`JsonLineLogSink[W: Writer]` 在每条 record 后 flush。编码顺序固定为
+`event`、`fields`、`level`、`timestamp`，field key 按 String 的 bytewise
+顺序排序；字符串按 JSON 规则逐 byte escape，非有限 Float64 输出 JSON
+`null`。sink 持有的 mutex 覆盖 `write_all` 的全部短写与 flush，多个
+handle 间共享状态，完整 line 不会互相穿插。底层 write/flush Error 原样
+传播，不改写成日志错误或静默丢弃。
+
+因为 `LogSink` trait 本身 sendable，泛型 `Writer` 必须同时满足 `sendable`
+才能被放入 trait object；非 sendable writer 仍可构造类型，但不能跨线程
+作为 `LogSink` 使用。`JsonLineSinkState` 是明确的 unsafe sendable 边界，
+Writer 只通过 state 内的 mutex 访问。`StderrLogSink` 的所有 `new` handle
+共享一个 process-wide state 和 lock，避免各 handle 只各自保护一次短写。
+`Logger` 另持共享 mutex，以同步任意 `LogSink` 的调用契约。
+
+HTTP server loopback test 是首个真实消费者：handler 从 `HttpRequestContext`
+和 request 显式放入 `method`、`path`、`request_id`、`peer`，不读取
+TaskLocal。并发日志测试覆盖共享 sink、短写、line 完整性、level filter、
+JSON escaping 和 write/flush error propagation。本实现不包含 global
+logger、TaskLocal、metrics、tracing、异步 queue、采样或动态 filter。
 
 ## P1 TLS 原生边界
 
