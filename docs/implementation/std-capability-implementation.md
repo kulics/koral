@@ -1,9 +1,10 @@
 # std capability implementation
 
-> **Status**：P0 已完成；P1 `std/url`、`std/tls`、`std/http` client/server、JSON streaming 与 structured logging 已实施 · 2026-12-12
+> **Status**：P0 已完成；P1 `std/url`、`std/tls`、`std/http` client/server、JSON streaming、structured logging 与 `std/crypto` 已实施 · 2026-12-12
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
 > **当前范围**：P1 `std/url` 的完整 URL 值、客户端 `std/tls`、`std/http` client/server、带 deadline 的 DNS、
 > `std/io` 的公开系统错误、系统调用失败迁移、JSON token streaming、JSON Lines logging，以及
+> SHA-256/HMAC-SHA-256 与常量时间比较，以及
 > `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
 > codec 输入域、结构化错误、Base64/Hex 流式 adapter、文档与验证收口。
 
@@ -101,6 +102,34 @@ HTTP server loopback test 是首个真实消费者：handler 从 `HttpRequestCon
 TaskLocal。并发日志测试覆盖共享 sink、短写、line 完整性、level filter、
 JSON escaping 和 write/flush error propagation。本实现不包含 global
 logger、TaskLocal、metrics、tracing、异步 queue、采样或动态 filter。
+
+## P1-B `std/crypto`
+
+`std/crypto` 冻结 immutable `Digest`、mutable streaming `Sha256`、单次
+`sha256` / `hmac_sha256`、`sha256_reader` 与 `constant_time_equal`。`Digest`
+只持有 immutable 32-byte frozen storage；`bytes` 不暴露可变状态，`to_hex`
+固定输出 64 个小写十六进制字符。`Sha256.finish` 是终结操作：释放平台
+context，并拒绝对已终结 state 再调用 `update` 或 `finish`。
+
+`sha256_reader` 在 8 KiB buffer 上循环 Reader，短读不影响结果，EOF 后 finish，
+底层 Reader `Error` 原样返回。密码学算法没有在 Koral 或项目 C shim 中重写：
+macOS 走 CommonCrypto，Linux 走 OpenSSL EVP/HMAC，Windows 走 BCrypt/CNG。
+manifest `c_sources` / `links` 只选择对应 host 的 shim；API 不暴露 backend。
+shim 仅保存 native context、复制输入/输出并映射失败。`constant_time_equal`
+只对等长输入做固定次数 byte traversal，不分支于 byte 差异；长度本身不是秘密。
+
+`std/rand.secure_random()` 继续是唯一的标准安全随机入口；`std/crypto` 不
+重复提供随机 API。`std/mime` 仍未实施。本次把 `samples/sha256sum` 改成
+`std/crypto.sha256_reader` 的消费者，使样例只保留 CLI 与 file policy；旧的
+sample 内 SHA-256 compression 逻辑已移除。
+
+验证固定 SHA-256 empty、`abc`、two-block、million-`a` vector，RFC 4231
+HMAC-SHA-256 向量，分块 streaming、1–16 byte short Reader、Reader error
+preservation 与等长/非等长 constant-time compare。macOS local backend 在
+frozen reference 与 self-hosted compiler 下通过。Linux source 已以本机
+OpenSSL headers 做 `-Wall -Wextra -Werror` syntax check；Windows source 已用
+MinGW headers 编译并链接 BCrypt。Linux/Windows 尚未运行目标平台二进制，不能
+以 cross check 替代平台 runtime CI。
 
 ## P1 TLS 原生边界
 

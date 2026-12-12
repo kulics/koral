@@ -1,0 +1,163 @@
+using "std" { ... };
+using "std/hex" { encode_hex };
+using "std/io" { Reader };
+
+let unsafe foreign __koral_sha256_new(): *UInt8;
+let unsafe foreign __koral_sha256_update(
+    state: *UInt8,
+    bytes: *UInt8,
+    length: UInt,
+): Int32;
+let unsafe foreign __koral_sha256_finish(
+    state: *UInt8,
+    out: *mutable UInt8,
+): Int32;
+let unsafe foreign __koral_sha256_free(state: *UInt8): Void;
+let unsafe foreign __koral_hmac_sha256(
+    key: *UInt8,
+    key_length: UInt,
+    message: *UInt8,
+    message_length: UInt,
+    out: *mutable UInt8,
+): Int32;
+let unsafe foreign __koral_constant_time_equal(
+    left: *UInt8,
+    left_length: UInt,
+    right: *UInt8,
+    right_length: UInt,
+): Int32;
+
+/// An immutable 32-byte SHA-256 digest.
+public type sendable Digest(private bytes_value: FrozenList[UInt8]);
+
+/// A streaming SHA-256 hash state backed by the audited platform crypto API.
+public type mutable Sha256(private mutable state: *UInt8);
+
+/// Inspect and format immutable digests.
+given Digest {
+    /// Return the digest's 32 bytes as an immutable frozen list.
+    public bytes(self): FrozenList[UInt8] = self.bytes_value;
+
+    /// Return the digest as 64 lowercase hexadecimal characters.
+    public to_hex(self): String = {
+        let bytes = self.bytes_value.to_list();
+        return bytes.borrow_slice((window) => encode_hex(window));
+    };
+};
+
+private let digest_output(): List[UInt8] = {
+    let mutable output = List[UInt8].new(capacity = 32);
+    for _ in 0..<32 then {
+        output.push(0);
+    };
+    return output;
+};
+
+private let digest_from_output(output: List[UInt8]): Digest = Digest(
+    output.into_frozen_list(),
+);
+
+/// Incrementally hash bytes with the platform SHA-256 implementation.
+given Sha256 {
+    /// Create a fresh streaming SHA-256 state.
+    public new(): Sha256 = {
+        let state = unsafe {
+            __koral_sha256_new()
+        };
+        if state == null then {
+            panic("Sha256.new: platform crypto backend failed");
+        };
+        return Sha256(state);
+    };
+
+    /// Add `bytes` to this hash state.
+    public update(self, bytes: []UInt8): Void = unsafe {
+        if self.state == null then {
+            panic("Sha256.update: state already finished");
+        };
+        if __koral_sha256_update(self.state, bytes.elements(), UInt(bytes.count())) != 0 then {
+            panic("Sha256.update: platform crypto backend failed");
+        };
+    };
+
+    /// Finalize the hash and release its native state.
+    ///
+    /// The state cannot be updated or finalized again after this call.
+    public finish(self): Digest = unsafe {
+        if self.state == null then {
+            panic("Sha256.finish: state already finished");
+        };
+        let mutable output = digest_output();
+        let status = __koral_sha256_finish(self.state, output.borrow_mut_ptr());
+        __koral_sha256_free(self.state);
+        self.state = null;
+        if status != 0 then {
+            panic("Sha256.finish: platform crypto backend failed");
+        };
+        return digest_from_output(output);
+    };
+};
+
+/// Release an unfinished native SHA-256 state when it is dropped.
+given Sha256: Drop {
+    drop(self): Void = unsafe {
+        if self.state != null then {
+            __koral_sha256_free(self.state);
+            self.state = null;
+        };
+    };
+};
+
+/// Hash one byte slice with the platform SHA-256 implementation.
+public let sha256(bytes: []UInt8): Digest = {
+    let hasher = Sha256.new();
+    hasher.update(bytes);
+    return hasher.finish();
+};
+
+/// Compute HMAC-SHA-256 with the platform crypto implementation.
+public let hmac_sha256(key: []UInt8, message: []UInt8): Digest = unsafe {
+    let mutable output = digest_output();
+    if __koral_hmac_sha256(
+        key.elements(),
+        UInt(key.count()),
+        message.elements(),
+        UInt(message.count()),
+        output.borrow_mut_ptr(),
+    ) != 0 then {
+        panic("hmac_sha256: platform crypto backend failed");
+    };
+    return digest_from_output(output);
+};
+
+/// Hash a Reader to EOF, preserving its errors and tolerating short reads.
+public let sha256_reader[R: Reader](from: R): Result[Digest] = {
+    let hasher = Sha256.new();
+    let mutable buffer = List[UInt8].new(capacity = 8192);
+    for _ in 0..<8192 then {
+        buffer.push(0);
+    };
+    while true then {
+        let count = buffer.borrow_slice((window) => from.read(into = window)) or return;
+        if count == 0 then {
+            break;
+        };
+        if count < 0 or count > buffer.count() then {
+            panic("sha256_reader: Reader returned out-of-range count");
+        };
+        buffer.borrow_slice((window) => hasher.update(window[0..<count]));
+    };
+    return Result[Digest].Ok(hasher.finish());
+};
+
+/// Compare two byte slices in a fixed traversal over equal-length inputs.
+///
+/// Different lengths are not secret and return `false` immediately.
+public let constant_time_equal(left: []UInt8, right: []UInt8): Bool = unsafe {
+    __koral_constant_time_equal(
+        left.elements(),
+        UInt(left.count()),
+        right.elements(),
+        UInt(right.count()),
+    ) == 1
+};

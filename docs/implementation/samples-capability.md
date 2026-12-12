@@ -62,11 +62,11 @@
 
 ### `sha256sum`（已落地）
 
-字节 / 位运算 / 流式。黄金参照是 NIST 向量。
+文件 CLI / 流式。黄金参照是 NIST 向量。
 
-K 表是模块级 `FrozenList`（`private let round_constants`），共享绑定的内容也不可变；
-不再依赖“绝不 push”的纪律。H 初值表同样是 `FrozenList` 模板，运行状态由
-`state` 原地改写，所以每个 hasher 从 `initial_state.to_list()` 起步，不共享。
+样例只负责打开文件、调用 `std/crypto.sha256_reader` 并格式化输出；不再携带
+SHA-256 压缩实现。这个边界让 NIST 向量同时覆盖公开 std 后端和样例的文件
+streaming，避免把 consumer 当成独立密码学实现。
 
 ### `cat`（已落地）
 

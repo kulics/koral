@@ -1,0 +1,154 @@
+// EXPECT: crypto SHA-256 vectors ok
+// EXPECT: crypto SHA-256 streaming ok
+// EXPECT: crypto SHA-256 reader ok
+// EXPECT: crypto HMAC-SHA256 vectors ok
+// EXPECT: crypto constant-time equality ok
+
+using "std" { ... };
+using "std/crypto" { ... };
+using "std/io" { IoError, Reader, Writer };
+
+type mutable CryptoShortReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given CryptoShortReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let count = min(min(self.chunk, into.count()), self.data.count() - self.cursor);
+        for index in 0..<count then {
+            into[index] = self.data[self.cursor + index];
+        };
+        self.cursor += count;
+        return Result[Int].Ok(count);
+    };
+};
+
+type CryptoFailingReader();
+
+given CryptoFailingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.Other("crypto reader failed"));
+};
+
+let bytes(text: String): List[UInt8] = {
+    let mutable result = List[UInt8].new(capacity = text.count());
+    result.push_slice(text.as_bytes());
+    return result;
+};
+
+let repeated(byte: UInt8, count: Int): List[UInt8] = {
+    let mutable result = List[UInt8].new(capacity = count);
+    for _ in 0..<count then {
+        result.push(byte);
+    };
+    return result;
+};
+
+let hash_bytes(input: List[UInt8]): String =
+    input.borrow_slice((window) => sha256(window).to_hex());
+
+let hash_reader(input: List[UInt8], chunk: Int): Result[Digest] =
+    sha256_reader(CryptoShortReader(input, 0, chunk));
+
+let main(): Int = {
+    let empty = sha256("".as_bytes()).to_hex();
+    assert(
+        empty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "SHA-256 empty vector",
+    );
+    assert(
+        sha256("abc".as_bytes()).to_hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "SHA-256 abc vector",
+    );
+    assert(
+        sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_bytes()).to_hex(
+        ) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        "SHA-256 multi-block vector",
+    );
+    assert(sha256("abc".as_bytes()).bytes().count() == 32, "digest byte length");
+    println("crypto SHA-256 vectors ok");
+
+    let input = bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    for chunk in 1..<32 then {
+        let hasher = Sha256.new();
+        let mutable cursor = 0;
+        while cursor < input.count() then {
+            let start = cursor;
+            let end = min(start + chunk, input.count());
+            input.borrow_slice((window) => hasher.update(window[start..<end]));
+            cursor = end;
+        };
+        assert(
+            hasher.finish().to_hex() == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            "streaming chunk \(chunk)",
+        );
+    };
+    let streaming_empty = Sha256.new();
+    streaming_empty.update("".as_bytes());
+    assert(streaming_empty.finish().to_hex() == empty, "streaming empty input");
+    let million_a = repeated('a', 1000000);
+    assert(
+        hash_bytes(million_a) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+        "SHA-256 million-a vector",
+    );
+    println("crypto SHA-256 streaming ok");
+
+    for chunk in 1..<17 then {
+        assert(
+            hash_reader(input, chunk).unwrap().to_hex() == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            "reader chunk \(chunk)",
+        );
+    };
+    assert(
+        sha256_reader(CryptoShortReader(List[UInt8].new(), 0, 1)).unwrap().to_hex() == empty,
+        "empty short reader",
+    );
+    when sha256_reader(CryptoFailingReader()) in {
+        .Ok(_) then assert(false, "failing reader was accepted"),
+        .Error(error) then assert(
+            error.message() == "crypto reader failed",
+            "reader error preserved",
+        ),
+    };
+    println("crypto SHA-256 reader ok");
+
+    let hmac_case_1_key = repeated(UInt8(11), 20);
+    let hmac_case_1 = hmac_case_1_key.borrow_slice(
+        (key) => hmac_sha256(key, "Hi There".as_bytes()).to_hex(),
+    );
+    assert(
+        hmac_case_1 == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+        "RFC 4231 HMAC case 1",
+    );
+    assert(
+        hmac_sha256(
+            "key".as_bytes(),
+            "The quick brown fox jumps over the lazy dog".as_bytes(),
+        ).to_hex() == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+        "RFC 4231 common HMAC vector",
+    );
+    assert(
+        hmac_sha256("Jefe".as_bytes(), "what do ya want for nothing?".as_bytes()).to_hex(
+        ) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        "RFC 4231 HMAC case 2",
+    );
+    println("crypto HMAC-SHA256 vectors ok");
+
+    assert(constant_time_equal("".as_bytes(), "".as_bytes()), "empty values equal");
+    assert(
+        constant_time_equal("same bytes".as_bytes(), "same bytes".as_bytes()),
+        "equal byte values",
+    );
+    assert(
+        not constant_time_equal("same bytes".as_bytes(), "same bytex".as_bytes()),
+        "different byte values",
+    );
+    assert(
+        not constant_time_equal("short".as_bytes(), "shorter".as_bytes()),
+        "different lengths",
+    );
+    println("crypto constant-time equality ok");
+
+    return 0;
+};

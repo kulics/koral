@@ -13,168 +13,7 @@
 using "std/os" { ... };
 using "std/io" { ... };
 using "std/cli" { ... };
-using "std/hex" { ... };
-using "std/math" { ... };
-
-// ============================================================================
-// SHA-256 core (FIPS 180-4)
-// ============================================================================
-// Every 32-bit step wraps modulo 2^32, so the word arithmetic lives on
-// `WrappingUInt32`. Plain `+` would panic on the first overflow.
-
-/// The 64 round constants K[0..63].
-///
-/// Shared by every hasher: a `FrozenList` snapshot, construction-then-immutable
-/// (and `sendable`, which is what lets a module-level binding hold it).
-private let round_constants: FrozenList[UInt32] =
-    [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
-
-/// The eight initial hash values H[0..7].
-///
-/// A template, not a shared state: `compress_block` updates `state` in place,
-/// so every hasher starts from its own copy (`initial_state.to_list()`).
-private let initial_state: FrozenList[UInt32] =
-    [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-
-/// The bit toolbox is shared across the families, so the Wrapping value
-/// rotates in place -- no same-width retype out and back.
-private let rotr32(x: WrappingUInt32, n: UInt): WrappingUInt32 = x.rotate_right(n);
-
-/// The SHA-256 streaming hasher. Feed bytes with `update`, then ask for `digest`.
-type mutable Sha256(
-    mutable state: List[UInt32],
-    mutable pending: List[UInt8],
-    mutable total: UInt64,
-);
-
-given Sha256 {
-
-    public new(): Sha256 = Sha256(initial_state.to_list(), List[UInt8].new(), 0);
-
-    /// Compress one 64-byte block starting at `offset` into `block`.
-    ///
-    /// `state` is the running H[0..7] and is updated in place.
-    private compress_block(self, block: List[UInt8], offset: Int): Void = {
-        // W[0..15]: the block as 16 big-endian 32-bit words.
-        let mutable w = List[WrappingUInt32].new(capacity = 64);
-        let mutable i = 0;
-        while i < 16 then {
-            let b = offset + i * 4;
-            let b0 = WrappingUInt32(block[b]) << 24;
-            let b1 = WrappingUInt32(block[b + 1]) << 16;
-            let b2 = WrappingUInt32(block[b + 2]) << 8;
-            let b3 = WrappingUInt32(block[b + 3]);
-            w.push(b0 | b1 | b2 | b3);
-            i += 1;
-        };
-
-        // W[16..63]: the message schedule.
-        while i < 64 then {
-            let w15 = w[i - 15];
-            let w2 = w[i - 2];
-            let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3);
-            let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10);
-            w.push(w[i - 16] + s0 + w[i - 7] + s1);
-            i += 1;
-        };
-
-        let mutable a = WrappingUInt32(self.state[0]);
-        let mutable b = WrappingUInt32(self.state[1]);
-        let mutable c = WrappingUInt32(self.state[2]);
-        let mutable d = WrappingUInt32(self.state[3]);
-        let mutable e = WrappingUInt32(self.state[4]);
-        let mutable f = WrappingUInt32(self.state[5]);
-        let mutable g = WrappingUInt32(self.state[6]);
-        let mutable h = WrappingUInt32(self.state[7]);
-
-        i = 0;
-        while i < 64 then {
-            let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h + s1 + ch + WrappingUInt32(round_constants[i]) + w[i];
-            let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0 + maj;
-
-            h = g;
-            g = f;
-            f = e;
-            e = d + temp1;
-            d = c;
-            c = b;
-            b = a;
-            a = temp1 + temp2;
-
-            i += 1;
-        };
-
-        self.state[0] = UInt32(WrappingUInt32(self.state[0]) + a);
-        self.state[1] = UInt32(WrappingUInt32(self.state[1]) + b);
-        self.state[2] = UInt32(WrappingUInt32(self.state[2]) + c);
-        self.state[3] = UInt32(WrappingUInt32(self.state[3]) + d);
-        self.state[4] = UInt32(WrappingUInt32(self.state[4]) + e);
-        self.state[5] = UInt32(WrappingUInt32(self.state[5]) + f);
-        self.state[6] = UInt32(WrappingUInt32(self.state[6]) + g);
-        self.state[7] = UInt32(WrappingUInt32(self.state[7]) + h);
-    };
-
-    /// Absorb bytes（`[]UInt8` 内容位）。Any whole block is compressed
-    /// immediately; the tail is held in `pending` until the next call or
-    /// `digest`.
-    public update(self, bytes: []UInt8): Void = {
-        let end = bytes.count();
-        let mutable i = 0;
-        while i < end then {
-            self.pending.push(bytes[i]);
-            self.total += 1;
-            if self.pending.count() == 64 then {
-                self.compress_block(self.pending, 0);
-                self.pending.clear();
-            };
-            i += 1;
-        };
-    };
-
-    /// Finish the digest: FIPS 180-4 padding, then the final block(s).
-    /// Returns the 32-byte hash.
-    public digest(self): List[UInt8] = {
-        let bit_len = self.total * 8;
-
-        // 0x80, then zeros until the length field fits in the last 8 bytes.
-        let mutable pad = List[UInt8].new();
-        pad.push(0x80);
-        while (self.pending.count() + pad.count()) % 64 != 56 then {
-            pad.push(0);
-        };
-        // Each byte is taken explicitly, high byte first. `WrappingUInt8(...)`
-        // truncates to the target width's low bits -- a checked `UInt8(...)`
-        // would panic on any shifted value still wider than a byte -- and the
-        // same-width `UInt8(...)` retypes it.
-        pad.push(UInt8(WrappingUInt8(bit_len >> 56)));
-        pad.push(UInt8(WrappingUInt8(bit_len >> 48)));
-        pad.push(UInt8(WrappingUInt8(bit_len >> 40)));
-        pad.push(UInt8(WrappingUInt8(bit_len >> 32)));
-        pad.push(UInt8(WrappingUInt8(bit_len >> 24)));
-        pad.push(UInt8(WrappingUInt8(bit_len >> 16)));
-        pad.push(UInt8(WrappingUInt8(bit_len >> 8)));
-        pad.push(UInt8(WrappingUInt8(bit_len)));
-
-        pad.borrow_slice((sl) => self.update(sl));
-
-        // The padding always lands on a block boundary, so nothing is pending.
-        let mutable out = List[UInt8].new(capacity = 32);
-        let mutable i = 0;
-        while i < 8 then {
-            let word = self.state[i];
-            out.push(UInt8(WrappingUInt8(word >> 24)));
-            out.push(UInt8(WrappingUInt8(word >> 16)));
-            out.push(UInt8(WrappingUInt8(word >> 8)));
-            out.push(UInt8(WrappingUInt8(word)));
-            i += 1;
-        };
-        return out;
-    };
-};
+using "std/crypto" { Digest, sha256_reader };
 
 // ============================================================================
 // Hashing a file
@@ -182,25 +21,11 @@ given Sha256 {
 
 /// Stream a file through SHA-256 one chunk at a time. The whole file is never
 /// held in memory — that is the point of the streaming hasher.
-private let hash_file(path: String): Result[List[UInt8]] = {
+private let hash_file(path: String): Result[Digest] = {
     let file = open_file(path.to_path(), OpenMode.Read()) or let e in {
-        return Result[List[UInt8]].Error("cannot open `\(path)`: \(e.message())");
+        return Result[Digest].Error("cannot open `\(path)`: \(e.message())");
     };
-
-    let hasher = Sha256.new();
-    let buf = make_bytes(8192);
-
-    while true then {
-        let n = file.read(into = buf) or let e in {
-            return Result[List[UInt8]].Error("cannot read `\(path)`: \(e.message())");
-        };
-        if n == 0 then {
-            break;
-        };
-        hasher.update(buf[0..<n]);
-    };
-
-    return Result[List[UInt8]].Ok(hasher.digest());
+    return sha256_reader(file);
 };
 
 // ============================================================================
@@ -272,7 +97,7 @@ public let main(): Int = {
         // GNU coreutils prints two spaces between the digest and a text-mode
         // file name; the tests assert on that exact shape.
         let mutable line = StringBuilder.new();
-        let hex = digest.borrow_slice((sl) => encode_hex(sl));
+        let hex = digest.to_hex();
         line.push_string(hex);
         line.push_string("  ");
         line.push_string(file);
