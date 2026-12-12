@@ -1,0 +1,320 @@
+// EXPECT: json stream chunking ok
+// EXPECT: json stream tokens ok
+// EXPECT: json stream strict errors ok
+// EXPECT: json stream limits ok
+// EXPECT: json stream lifecycle ok
+
+using "std" { ... };
+using "std/io" { ByteBuffer, IoError, Reader, Writer };
+using "std/json" { ... };
+
+type mutable JsonShortReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given JsonShortReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(min(self.chunk, into.count()), self.data.count() - self.cursor);
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+type mutable JsonFailingReader();
+
+given JsonFailingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.Other("json source failed"));
+};
+
+type mutable JsonShortWriter(storage: ByteBuffer, chunk: Int);
+
+given JsonShortWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(self.chunk, from.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+type JsonFailingWriter();
+
+given JsonFailingWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.Other("json sink failed"));
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+let json_bytes(text: String): List[UInt8] = {
+    let bytes = List[UInt8].new();
+    bytes.push_slice(text.as_bytes());
+    return bytes;
+};
+
+let decode_text(text: String, chunk: Int): Result[JsonValue] = {
+    let decoder = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes(text), 0, chunk),
+    );
+    let value = decoder.decode_value() or return;
+    decoder.finish() or return;
+    return Result[JsonValue].Ok(value);
+};
+
+let require_json_error(result: Result[JsonValue], detail: String): Void = {
+    when result in {
+        .Ok(_) then assert(false, "malformed JSON accepted: \(detail)"),
+        .Error(error) then assert(
+            error.message().contains(detail),
+            "missing JSON diagnostic: \(detail)",
+        ),
+    };
+};
+
+let main(): Int = {
+    let document = "{\r\n\"name\":\"雪\\uD83D\\uDE00\"," + "\"items\":[null,true,false,-12.5e2,{\"x\":\"a\\\\b\\n\"}]}";
+    let expected = JsonValue.parse(document).unwrap();
+    for chunk in 1..<12 then {
+        assert(
+            decode_text(document, chunk).unwrap() == expected,
+            "arbitrary JSON chunk round trip \(chunk)",
+        );
+    };
+    println("json stream chunking ok");
+
+    let storage = ByteBuffer.new();
+    let encoder = JsonEncoder[JsonShortWriter].new(JsonShortWriter(storage, 1));
+    encoder.write_token(JsonToken.ObjectStart()).unwrap();
+    encoder.write_token(JsonToken.Field("a")).unwrap();
+    encoder.write_token(JsonToken.ArrayStart()).unwrap();
+    encoder.write_token(JsonToken.Number(JsonNumber.from_int(7))).unwrap();
+    encoder.write_token(JsonToken.String("雪")).unwrap();
+    encoder.write_token(JsonToken.ArrayEnd()).unwrap();
+    encoder.write_token(JsonToken.Field("b")).unwrap();
+    encoder.write_token(JsonToken.Bool(false)).unwrap();
+    encoder.write_token(JsonToken.ObjectEnd()).unwrap();
+    encoder.finish().unwrap();
+    assert(
+        storage.try_to_string().unwrap() == "{\"a\":[7,\"雪\"],\"b\":false}",
+        "tokens encode",
+    );
+
+    let token_decoder = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes(storage.try_to_string().unwrap()), 0, 1),
+    );
+    assert(token_decoder.next().unwrap().unwrap() is .ObjectStart(), "object start");
+    when token_decoder.next().unwrap().unwrap() in {
+        .Field(key) then assert(key == "a", "first field"),
+        _ then assert(false, "first field token"),
+    };
+    assert(token_decoder.next().unwrap().unwrap() is .ArrayStart(), "array start");
+    when token_decoder.next().unwrap().unwrap() in {
+        .Number(value) then assert(value.as_int().unwrap() == 7, "number token"),
+        _ then assert(false, "number token"),
+    };
+    when token_decoder.next().unwrap().unwrap() in {
+        .String(value) then assert(value == "雪", "string token"),
+        _ then assert(false, "string token"),
+    };
+    assert(token_decoder.next().unwrap().unwrap() is .ArrayEnd(), "array end");
+    when token_decoder.next().unwrap().unwrap() in {
+        .Field(key) then assert(key == "b", "second field"),
+        _ then assert(false, "second field token"),
+    };
+    when token_decoder.next().unwrap().unwrap() in {
+        .Bool(value) then assert(not value, "bool token"),
+        _ then assert(false, "bool token"),
+    };
+    assert(token_decoder.next().unwrap().unwrap() is .ObjectEnd(), "object end");
+    assert(token_decoder.next().unwrap() is .None(), "token EOF");
+    assert(token_decoder.decode_value().is_error(), "decode after EOF");
+    assert(token_decoder.next().unwrap() is .None(), "EOF state retained");
+    token_decoder.finish().unwrap();
+    println("json stream tokens ok");
+
+    require_json_error(decode_text("[1,]", 1), "trailing comma");
+    require_json_error(decode_text("[1 2]", 2), "expected ',' or ']'");
+    require_json_error(decode_text("{\"a\":}", 1), "unexpected character");
+    require_json_error(decode_text("{\"a\" 1}", 2), "expected ':'");
+    require_json_error(decode_text("\"bad\\q\"", 1), "invalid escape sequence");
+    require_json_error(decode_text("\"\\uD800\"", 2), "invalid unicode escape");
+    require_json_error(decode_text("[1", 1), "unexpected end of input");
+    require_json_error(decode_text("true false", 2), "trailing characters");
+    require_json_error(decode_text("", 3), "unexpected end of input");
+    let invalid_utf8 = List[UInt8].new();
+    invalid_utf8.push('"');
+    invalid_utf8.push(UInt8(194));
+    invalid_utf8.push('x');
+    invalid_utf8.push('"');
+    let bad_utf8_decoder = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(invalid_utf8, 0, 1),
+    );
+    when bad_utf8_decoder.decode_value() in {
+        .Ok(_) then assert(false, "invalid UTF-8 accepted"),
+        .Error(error) then {
+            assert(error.message().contains("position 2"), "UTF-8 byte position");
+            assert(error.message().contains("invalid UTF-8"), "UTF-8 diagnostic");
+        },
+    };
+    let utf8_trailing = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes("\"雪\"x"), 0, 1),
+    );
+    let _ = utf8_trailing.decode_value().unwrap();
+    when utf8_trailing.finish() in {
+        .Ok(_) then assert(false, "UTF-8 trailing input accepted"),
+        .Error(error) then assert(
+            error.message().contains("position 5"),
+            "trailing UTF-8 byte position",
+        ),
+    };
+    println("json stream strict errors ok");
+
+    let depth = JsonDecoder[JsonShortReader].with_options(
+        JsonShortReader(json_bytes("[[]]"), 0, 1),
+        JsonDecodeOptions.new().max_depth(1),
+    );
+    require_json_error(
+        when depth.decode_value() in {
+            .Ok(value) then Result[JsonValue].Ok(value),
+            .Error(error) then Result[JsonValue].Error(error),
+        },
+        "maximum nesting depth",
+    );
+    let scalar_depth = JsonDecoder[JsonShortReader].with_options(
+        JsonShortReader(json_bytes("0"), 0, 1),
+        JsonDecodeOptions.new().max_depth(0),
+    );
+    assert(
+        scalar_depth.decode_value().unwrap().as_int().unwrap() == 0,
+        "zero depth scalar",
+    );
+
+    let bytes = JsonDecoder[JsonShortReader].with_options(
+        JsonShortReader(json_bytes("1 "), 0, 8),
+        JsonDecodeOptions.new().max_bytes(1),
+    );
+    let _ = bytes.decode_value().unwrap();
+    when bytes.finish() in {
+        .Ok(_) then assert(false, "byte limit ignored"),
+        .Error(error) then assert(
+            error.message().contains("maximum byte limit"),
+            "byte limit diagnostic",
+        ),
+    };
+    let strings = JsonDecoder[JsonShortReader].with_options(
+        JsonShortReader(json_bytes("\"\\u00e9\""), 0, 1),
+        JsonDecodeOptions.new().max_string_bytes(1),
+    );
+    require_json_error(
+        when strings.decode_value() in {
+            .Ok(value) then Result[JsonValue].Ok(value),
+            .Error(error) then Result[JsonValue].Error(error),
+        },
+        "maximum string byte",
+    );
+    println("json stream limits ok");
+
+    let failed_reader = JsonDecoder[JsonFailingReader].new(JsonFailingReader());
+    when failed_reader.next() in {
+        .Ok(_) then assert(false, "reader failure hidden"),
+        .Error(error) then assert(
+            error.message() == "json source failed",
+            "reader error must remain original",
+        ),
+    };
+    when failed_reader.finish() in {
+        .Ok(_) then assert(false, "reader failure disappeared"),
+        .Error(error) then assert(
+            error.message() == "json source failed",
+            "remembered reader error changed",
+        ),
+    };
+    let failed_writer = JsonEncoder[JsonFailingWriter].new(JsonFailingWriter());
+    when failed_writer.write_token(JsonToken.Null()) in {
+        .Ok(_) then assert(false, "writer failure hidden"),
+        .Error(error) then assert(
+            error.message() == "json sink failed",
+            "writer error must remain original",
+        ),
+    };
+    when failed_writer.finish() in {
+        .Ok(_) then assert(false, "writer failure disappeared"),
+        .Error(error) then assert(
+            error.message() == "json sink failed",
+            "remembered writer error changed",
+        ),
+    };
+
+    let invalid_storage = ByteBuffer.new();
+    let invalid_encoder = JsonEncoder[JsonShortWriter].new(
+        JsonShortWriter(invalid_storage, 2),
+    );
+    invalid_encoder.write_token(JsonToken.ArrayStart()).unwrap();
+    assert(
+        invalid_encoder.write_token(JsonToken.ArrayEnd()).is_ok(),
+        "empty array closes",
+    );
+    invalid_encoder.finish().unwrap();
+    invalid_encoder.finish().unwrap();
+    assert(
+        invalid_encoder.write_token(JsonToken.Null()).is_error(),
+        "write after finish",
+    );
+    invalid_encoder.finish().unwrap();
+    let _ = invalid_encoder.into_inner().unwrap();
+
+    let incomplete_storage = ByteBuffer.new();
+    let incomplete = JsonEncoder[JsonShortWriter].new(
+        JsonShortWriter(incomplete_storage, 2),
+    );
+    incomplete.write_token(JsonToken.ArrayStart()).unwrap();
+    assert(incomplete.finish().is_error(), "incomplete finish");
+
+    let value_storage = ByteBuffer.new();
+    let value_encoder = JsonEncoder[JsonShortWriter].new(
+        JsonShortWriter(value_storage, 1),
+    );
+    value_encoder.write_value(expected).unwrap();
+    value_encoder.finish().unwrap();
+    assert(
+        value_storage.try_to_string().unwrap() == expected.to_string(),
+        "write_value canonical output",
+    );
+
+    let drop_storage = ByteBuffer.new();
+    {
+        let dropping = JsonEncoder[JsonShortWriter].new(
+            JsonShortWriter(drop_storage, 1),
+        );
+        dropping.write_token(JsonToken.Null()).unwrap();
+    };
+    assert(
+        drop_storage.try_to_string().unwrap() == "null",
+        "drop finishes complete value",
+    );
+
+    let ownership_storage = ByteBuffer.new();
+    let owner = JsonEncoder[JsonShortWriter].new(JsonShortWriter(ownership_storage, 1));
+    owner.write_token(JsonToken.Null()).unwrap();
+    let _ = owner.into_inner().unwrap();
+
+    let read_owner = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes("nullx"), 0, 1),
+    );
+    assert(read_owner.next().unwrap().unwrap() is .Null(), "owned reader prefix");
+    let recovered_reader = read_owner.into_inner();
+    let remaining = make_bytes(1);
+    assert(recovered_reader.read(into = remaining).unwrap() == 1, "reader ownership");
+    assert(remaining[0] == 'x', "reader resumes after decoder handoff");
+    println("json stream lifecycle ok");
+    return 0;
+};

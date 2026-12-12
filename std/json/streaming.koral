@@ -1,0 +1,1342 @@
+using "std" { ... };
+using "std/io" { Reader, Writer };
+
+// ============================================================================
+// std.json - Streaming token API
+// ============================================================================
+
+/// One structural or scalar item emitted by `JsonDecoder` and accepted by
+/// `JsonEncoder`. Object field names are emitted separately from their values.
+public type sendable JsonToken {
+    Null(),
+    Bool(value: Bool),
+    Number(value: JsonNumber),
+    String(value: String),
+    ArrayStart(),
+    ArrayEnd(),
+    ObjectStart(),
+    Field(value: String),
+    ObjectEnd(),
+};
+
+/// Resource limits for a streaming JSON decoder.
+public type sendable JsonDecodeOptions(
+    private depth_limit: Int,
+    private byte_limit: Int,
+    private string_byte_limit: Int,
+);
+
+/// Constructs and composes streaming decoder limits.
+given JsonDecodeOptions {
+    /// Use the library nesting default and no byte or string ceilings.
+    public new(): JsonDecodeOptions =
+        JsonDecodeOptions(max_json_depth, Int.max_value(), Int.max_value());
+
+    /// Limit container nesting to `depth`.
+    public max_depth(self, depth: Int): JsonDecodeOptions = {
+        if depth < 0 then {
+            panic("JsonDecodeOptions.max_depth: negative limit");
+        };
+        return JsonDecodeOptions(depth, self.byte_limit, self.string_byte_limit);
+    };
+
+    /// Limit consumed input bytes to `bytes`.
+    public max_bytes(self, bytes: Int): JsonDecodeOptions = {
+        if bytes < 0 then {
+            panic("JsonDecodeOptions.max_bytes: negative limit");
+        };
+        return JsonDecodeOptions(self.depth_limit, bytes, self.string_byte_limit);
+    };
+
+    /// Limit each decoded field or string value to `bytes` UTF-8 bytes.
+    public max_string_bytes(self, bytes: Int): JsonDecodeOptions = {
+        if bytes < 0 then {
+            panic("JsonDecodeOptions.max_string_bytes: negative limit");
+        };
+        return JsonDecodeOptions(self.depth_limit, self.byte_limit, bytes);
+    };
+};
+
+protected type sendable JsonStreamFrame {
+    ArrayFirst(),
+    ArrayValue(),
+    ArrayComma(),
+    ArrayChild(),
+    ObjectFirst(),
+    ObjectKey(),
+    ObjectValue(),
+    ObjectComma(),
+    ObjectChild(),
+};
+
+protected type sendable JsonRootState {
+    Start(),
+    InProgress(),
+    Complete(),
+};
+
+protected type JsonFailure(error: Error);
+
+private let json_hex_digit(b: UInt8): Option[UInt] = {
+    if b >= '0' and b <= '9' then {
+        return Option[UInt].Some(UInt(b - '0'));
+    };
+    if b >= 'a' and b <= 'f' then {
+        return Option[UInt].Some(UInt(b - 'a') + UInt(10));
+    };
+    if b >= 'A' and b <= 'F' then {
+        return Option[UInt].Some(UInt(b - 'A') + UInt(10));
+    };
+    return Option[UInt].None();
+};
+
+private let json_utf8_byte(cp: UInt, bytes: List[UInt8]): Void = {
+    if cp < UInt(128) then {
+        bytes.push(UInt8(cp));
+    } else if cp < UInt(2048) then {
+        bytes.push(UInt8((cp >> 6) | UInt(192)));
+        bytes.push(UInt8((cp & UInt(63)) | UInt(128)));
+    } else if cp < UInt(65536) then {
+        bytes.push(UInt8((cp >> 12) | UInt(224)));
+        bytes.push(UInt8(((cp >> 6) & UInt(63)) | UInt(128)));
+        bytes.push(UInt8((cp & UInt(63)) | UInt(128)));
+    } else {
+        bytes.push(UInt8((cp >> 18) | UInt(240)));
+        bytes.push(UInt8(((cp >> 12) & UInt(63)) | UInt(128)));
+        bytes.push(UInt8(((cp >> 6) & UInt(63)) | UInt(128)));
+        bytes.push(UInt8((cp & UInt(63)) | UInt(128)));
+    };
+};
+
+private let streaming_json_integer(literal: String): Option[JsonNumber] = {
+    let negative = literal.count() > 0 and literal[0] == '-';
+    let digits = if negative then literal.substring(1...) else literal;
+    if digits.count() > 20 then {
+        return Option[JsonNumber].None();
+    };
+    if digits.count() == 20 and digits.compare("18446744073709551615") > 0 then {
+        return Option[JsonNumber].None();
+    };
+    let bytes = digits.as_bytes();
+    let mutable magnitude = UInt(0);
+    for byte in bytes then {
+        magnitude = magnitude * UInt(10) + UInt(byte - '0');
+    };
+    if negative then {
+        if magnitude <= UInt(9223372036854775807) then {
+            return Option[JsonNumber].Some(JsonNumber.from_int(0 - Int(magnitude)));
+        };
+        if magnitude == UInt(9223372036854775807) + UInt(1) then {
+            return Option[JsonNumber].Some(JsonNumber.from_int(Int.min_value()));
+        };
+        return Option[JsonNumber].None();
+    };
+    if magnitude <= UInt(9223372036854775807) then {
+        return Option[JsonNumber].Some(JsonNumber.from_int(Int(magnitude)));
+    };
+    return Option[JsonNumber].Some(JsonNumber.from_uint(magnitude));
+};
+
+/// A strict incremental RFC 8259 decoder. It retains only bounded read-ahead
+/// plus the current string/number token and its container-state stack.
+public type mutable JsonDecoder[R: Reader](
+    private mutable inner: Option[R],
+    private options: JsonDecodeOptions,
+    private mutable buffer: List[UInt8],
+    private mutable cursor: Int,
+    private mutable source_position: Int,
+    private mutable source_bytes_read: Int,
+    private mutable eof: Bool,
+    private mutable root: JsonRootState,
+    private mutable frames: List[JsonStreamFrame],
+    private mutable finished: Bool,
+    private mutable failure: Option[JsonFailure],
+);
+
+/// Creates and operates streaming JSON decoders.
+given[R: Reader] JsonDecoder[R] {
+    /// Decode RFC 8259 JSON using default limits.
+    public new(from: R): JsonDecoder[R] =
+        JsonDecoder[R].with_options(from, JsonDecodeOptions.new());
+
+    /// Decode RFC 8259 JSON using `options`.
+    public with_options(from: R, options: JsonDecodeOptions): JsonDecoder[R] =
+        JsonDecoder[R](
+            Option[R].Some(from),
+            options,
+            List[UInt8].new(),
+            0,
+            0,
+            0,
+            false,
+            JsonRootState.Start(),
+            List[JsonStreamFrame].new(),
+            false,
+            Option[JsonFailure].None(),
+        );
+
+    private inner_ref(self): R = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("JsonDecoder: inner already taken"),
+    };
+
+    /// Return the UTF-8 byte offset consumed from the JSON input.
+    public position(self): Int = self.source_position;
+
+    /// Return the wrapped Reader without pushing buffered look-ahead back.
+    public into_inner(self): R = {
+        let inner = self.inner_ref();
+        self.inner = Option[R].None();
+        return inner;
+    };
+
+    private remember_failure(self, error: Error): Error = {
+        self.failure = Option[JsonFailure].Some(JsonFailure(error));
+        return error;
+    };
+
+    private remembered_error(self): Error = when self.failure in {
+        .Some(error) then error.error,
+        .None() then panic("JsonDecoder: missing remembered error"),
+    };
+
+    private json_failure(self, detail: String, position: Int): Error =
+        self.remember_failure(JsonError(detail, position));
+
+    private fill_more(self): Result[Bool] = {
+        if self.eof then {
+            return Result[Bool].Ok(false);
+        };
+        if self.cursor == self.buffer.count() then {
+            self.buffer.clear();
+            self.cursor = 0;
+        };
+        let remaining = self.options.byte_limit - self.source_bytes_read;
+        let mutable want = 4096;
+        if remaining < want then {
+            want = max(1, remaining + 1);
+        };
+        let chunk = make_bytes(want);
+        let n = self.inner_ref().read(into = chunk) or let error in {
+            self.failure = Option[JsonFailure].Some(JsonFailure(error));
+            return Result[Bool].Error(error);
+        };
+        if n < 0 or n > want then {
+            panic("JsonDecoder: reader returned invalid byte count");
+        };
+        if n == 0 then {
+            self.eof = true;
+            return Result[Bool].Ok(false);
+        };
+        for i in 0..<n then {
+            self.buffer.push(chunk[i]);
+        };
+        self.source_bytes_read += n;
+        return Result[Bool].Ok(true);
+    };
+
+    private peek_offset(self, offset: Int): Result[Option[UInt8]] = {
+        while self.cursor + offset >= self.buffer.count() and not self.eof then {
+            self.fill_more() or let error in {
+                return Result[Option[UInt8]].Error(error);
+            };
+        };
+        if self.cursor + offset >= self.buffer.count() then {
+            return Result[Option[UInt8]].Ok(Option[UInt8].None());
+        };
+        return Result[Option[UInt8]].Ok(
+            Option[UInt8].Some(self.buffer[self.cursor + offset]),
+        );
+    };
+
+    private consume(self): Result[UInt8] = {
+        if self.source_position >= self.options.byte_limit then {
+            return Result[UInt8].Error(
+                self.json_failure("maximum byte limit exceeded", self.options.byte_limit),
+            );
+        };
+        when self.peek_offset(0) in {
+            .Ok(value) then when value in {
+                .Some(byte) then {
+                    self.cursor += 1;
+                    self.source_position += 1;
+                    return Result[UInt8].Ok(byte);
+                },
+                .None() then return Result[UInt8].Error(
+                    self.json_failure("unexpected end of input", self.source_position),
+                ),
+            },
+            .Error(error) then return Result[UInt8].Error(error),
+        };
+    };
+
+    private skip_whitespace(self): Result[Void] = {
+        while true then {
+            when self.peek_offset(0) or return in {
+                .Some(byte) then {
+                    if byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r' then {
+                        let _ = self.consume() or return;
+                    } else {
+                        return Result[Void].Ok({});
+                    };
+                },
+                .None() then return Result[Void].Ok({}),
+            };
+        };
+        panic("JsonDecoder.skip_whitespace: unreachable");
+    };
+
+    private expect_keyword(self, keyword: String, detail: String): Result[Void] = {
+        for i in 0..<keyword.count() then {
+            when self.peek_offset(0) or return in {
+                .Some(byte) then {
+                    if byte != keyword[i] then {
+                        return Result[Void].Error(
+                            self.json_failure(detail, self.source_position),
+                        );
+                    };
+                    let _ = self.consume() or return;
+                },
+                .None() then return Result[Void].Error(
+                    self.json_failure("unexpected end of input", self.source_position),
+                ),
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    private append_string_byte(self, out: List[UInt8]): Result[Void] = {
+        if out.count() > self.options.string_byte_limit then {
+            return Result[Void].Error(
+                self.json_failure(
+                    "maximum string byte limit exceeded",
+                    self.source_position,
+                ),
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
+    private parse_hex4(self): Result[UInt] = {
+        let mutable value = UInt(0);
+        for _ in 0..<4 then {
+            when self.peek_offset(0) or return in {
+                .Some(byte) then {
+                    let digit = json_hex_digit(byte) or else {
+                        return Result[UInt].Error(
+                            self.json_failure(
+                                "invalid unicode escape",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    value = value * UInt(16) + digit;
+                    let _ = self.consume() or return;
+                },
+                .None() then return Result[UInt].Error(
+                    self.json_failure("unexpected end of input", self.source_position),
+                ),
+            };
+        };
+        return Result[UInt].Ok(value);
+    };
+
+    private append_raw_utf8(self, out: List[UInt8]): Result[Void] = {
+        let start = self.source_position;
+        let b0 = when self.peek_offset(0) or return in {
+            .Some(byte) then byte,
+            .None() then return Result[Void].Error(
+                self.json_failure("unexpected end of input", start),
+            ),
+        };
+        let mutable width = 0;
+        if b0 < UInt8(128) then {
+            width = 1;
+        } else if b0 >= UInt8(194) and b0 <= UInt8(223) then {
+            width = 2;
+        } else if b0 >= UInt8(224) and b0 <= UInt8(239) then {
+            width = 3;
+        } else if b0 >= UInt8(240) and b0 <= UInt8(244) then {
+            width = 4;
+        } else {
+            return Result[Void].Error(
+                self.json_failure("invalid UTF-8 sequence", start),
+            );
+        };
+        for i in 1..<width then {
+            when self.peek_offset(i) or return in {
+                .Some(byte) then {
+                    let valid = if byte < UInt8(128) or byte > UInt8(191) then {
+                        false
+                    } else if i == 1 and b0 == UInt8(224) then {
+                        byte >= UInt8(160)
+                    } else if i == 1 and b0 == UInt8(237) then {
+                        byte <= UInt8(159)
+                    } else if i == 1 and b0 == UInt8(240) then {
+                        byte >= UInt8(144)
+                    } else if i == 1 and b0 == UInt8(244) then {
+                        byte <= UInt8(143)
+                    } else {
+                        true
+                    };
+                    if not valid then {
+                        return Result[Void].Error(
+                            self.json_failure("invalid UTF-8 sequence", start + i),
+                        );
+                    };
+                },
+                .None() then return Result[Void].Error(
+                    self.json_failure("invalid UTF-8 sequence", start + i),
+                ),
+            };
+        };
+        for _ in 0..<width then {
+            out.push(self.consume() or return);
+        };
+        self.append_string_byte(out) or return;
+        return Result[Void].Ok({});
+    };
+
+    private parse_string(self): Result[String] = {
+        let opening = self.consume() or return;
+        if opening != '"' then {
+            return Result[String].Error(
+                self.json_failure("expected string", self.source_position - 1),
+            );
+        };
+        let out = List[UInt8].new();
+        while true then {
+            let byte = when self.peek_offset(0) or return in {
+                .Some(value) then value,
+                .None() then return Result[String].Error(
+                    self.json_failure("unexpected end of input", self.source_position),
+                ),
+            };
+            if byte == '"' then {
+                let _ = self.consume() or return;
+                let decoded = out.borrow_slice((slice) => String.from_bytes(slice));
+                return when decoded in {
+                    .Ok(value) then Result[String].Ok(value),
+                    .Error(_) then Result[String].Error(
+                        self.json_failure("invalid UTF-8 sequence", self.source_position),
+                    ),
+                };
+            };
+            if byte < UInt8(32) then {
+                return Result[String].Error(
+                    self.json_failure(
+                        "unescaped control character",
+                        self.source_position,
+                    ),
+                );
+            };
+            if byte == '\\' then {
+                let escape_at = self.source_position;
+                let _ = self.consume() or return;
+                let escaped = when self.peek_offset(0) or return in {
+                    .Some(value) then value,
+                    .None() then return Result[String].Error(
+                        self.json_failure(
+                            "unexpected end of input",
+                            self.source_position,
+                        ),
+                    ),
+                };
+                let _ = self.consume() or return;
+                if escaped == '"' or escaped == '\\' or escaped == '/' then {
+                    out.push(escaped);
+                } else if escaped == 'b' then {
+                    out.push(UInt8(8));
+                } else if escaped == 'f' then {
+                    out.push(UInt8(12));
+                } else if escaped == 'n' then {
+                    out.push('\n');
+                } else if escaped == 'r' then {
+                    out.push('\r');
+                } else if escaped == 't' then {
+                    out.push('\t');
+                } else if escaped == 'u' then {
+                    let cp = self.parse_hex4() or return;
+                    if cp >= UInt(55296) and cp <= UInt(56319) then {
+                        let slash = self.peek_offset(0) or return;
+                        let u = self.peek_offset(1) or return;
+                        if slash is .None() or slash != Option[UInt8].Some('\\') or u != Option[UInt8].Some(
+                            'u',
+                        ) then {
+                            return Result[String].Error(
+                                self.json_failure("invalid unicode escape", escape_at),
+                            );
+                        };
+                        let _ = self.consume() or return;
+                        let _ = self.consume() or return;
+                        let low = self.parse_hex4() or return;
+                        if low < UInt(56320) or low > UInt(57343) then {
+                            return Result[String].Error(
+                                self.json_failure("invalid unicode escape", escape_at),
+                            );
+                        };
+                        json_utf8_byte(
+                            (cp - UInt(55296)) * UInt(1024) + (low - UInt(56320)) + UInt(
+                                65536,
+                            ),
+                            out,
+                        );
+                    } else if cp >= UInt(56320) and cp <= UInt(57343) then {
+                        return Result[String].Error(
+                            self.json_failure("invalid unicode escape", escape_at),
+                        );
+                    } else {
+                        json_utf8_byte(cp, out);
+                    };
+                } else {
+                    return Result[String].Error(
+                        self.json_failure("invalid escape sequence", escape_at),
+                    );
+                };
+                self.append_string_byte(out) or return;
+            } else if byte < UInt8(128) then {
+                out.push(self.consume() or return);
+                self.append_string_byte(out) or return;
+            } else {
+                self.append_raw_utf8(out) or return;
+            };
+        };
+        panic("JsonDecoder.parse_string: unreachable");
+    };
+
+    private parse_number(self): Result[JsonNumber] = {
+        let literal = List[UInt8].new();
+        let mutable integer = true;
+        when self.peek_offset(0) or return in {
+            .Some(byte) then if byte == '-' then {
+                literal.push(self.consume() or return);
+            },
+            .None() then {},
+        };
+        let first = when self.peek_offset(0) or return in {
+            .Some(byte) then byte,
+            .None() then return Result[JsonNumber].Error(
+                self.json_failure("invalid number", self.source_position),
+            ),
+        };
+        if first == '0' then {
+            literal.push(self.consume() or return);
+        } else if first >= '1' and first <= '9' then {
+            while true then {
+                when self.peek_offset(0) or return in {
+                    .Some(byte) then {
+                        if byte >= '0' and byte <= '9' then {
+                            literal.push(self.consume() or return);
+                        } else {
+                            break;
+                        };
+                    },
+                    .None() then break,
+                };
+            };
+        } else {
+            return Result[JsonNumber].Error(
+                self.json_failure("invalid number", self.source_position),
+            );
+        };
+        when self.peek_offset(0) or return in {
+            .Some(byte) then if byte == '.' then {
+                integer = false;
+                literal.push(self.consume() or return);
+                let digit = self.peek_offset(0) or return;
+                if digit is .None() or digit.unwrap() < '0' or digit.unwrap() > '9' then {
+                    return Result[JsonNumber].Error(
+                        self.json_failure("invalid number", self.source_position),
+                    );
+                };
+                while true then {
+                    when self.peek_offset(0) or return in {
+                        .Some(next) then if next >= '0' and next <= '9' then {
+                            literal.push(self.consume() or return);
+                        } else {
+                            break;
+                        },
+                        .None() then break,
+                    };
+                };
+            },
+            .None() then {},
+        };
+        when self.peek_offset(0) or return in {
+            .Some(byte) then if byte == 'e' or byte == 'E' then {
+                integer = false;
+                literal.push(self.consume() or return);
+                when self.peek_offset(0) or return in {
+                    .Some(sign) then if sign == '+' or sign == '-' then {
+                        literal.push(self.consume() or return);
+                    },
+                    .None() then {},
+                };
+                let digit = self.peek_offset(0) or return;
+                if digit is .None() or digit.unwrap() < '0' or digit.unwrap() > '9' then {
+                    return Result[JsonNumber].Error(
+                        self.json_failure("invalid number", self.source_position),
+                    );
+                };
+                while true then {
+                    when self.peek_offset(0) or return in {
+                        .Some(next) then if next >= '0' and next <= '9' then {
+                            literal.push(self.consume() or return);
+                        } else {
+                            break;
+                        },
+                        .None() then break,
+                    };
+                };
+            },
+            .None() then {},
+        };
+        let text = literal.borrow_slice((slice) => String.from_bytes(slice).unwrap());
+        if integer then {
+            when streaming_json_integer(text) in {
+                .Some(value) then return Result[JsonNumber].Ok(value),
+                .None() then {},
+            };
+        };
+        return Result[JsonNumber].Ok(
+            JsonNumber.from_float(
+                unsafe {
+                    __koral_parse_float64(text.borrow_ptr(), UInt(text.count()))
+                },
+            ),
+        );
+    };
+
+    private complete_scalar_value(self): Void = {
+        if self.frames.count() == 0 then {
+            self.root = JsonRootState.Complete();
+            return;
+        };
+        let top = self.frames.count() - 1;
+        when self.frames[top] in {
+            .ArrayFirst() or .ArrayValue() then {
+                self.frames[top] = JsonStreamFrame.ArrayComma();
+            },
+            .ObjectValue() then {
+                self.frames[top] = JsonStreamFrame.ObjectComma();
+            },
+            _ then panic("JsonDecoder: scalar in invalid state"),
+        };
+    };
+
+    private begin_container(self): Void = {
+        if self.frames.count() == 0 then {
+            self.root = JsonRootState.InProgress();
+            return;
+        };
+        let top = self.frames.count() - 1;
+        when self.frames[top] in {
+            .ArrayFirst() or .ArrayValue() then {
+                self.frames[top] = JsonStreamFrame.ArrayChild();
+            },
+            .ObjectValue() then {
+                self.frames[top] = JsonStreamFrame.ObjectChild();
+            },
+            _ then panic("JsonDecoder: container in invalid state"),
+        };
+    };
+
+    private complete_child_container(self): Void = {
+        if self.frames.count() == 0 then {
+            self.root = JsonRootState.Complete();
+            return;
+        };
+        let top = self.frames.count() - 1;
+        when self.frames[top] in {
+            .ArrayChild() then {
+                self.frames[top] = JsonStreamFrame.ArrayComma();
+            },
+            .ObjectChild() then {
+                self.frames[top] = JsonStreamFrame.ObjectComma();
+            },
+            _ then panic("JsonDecoder: completed child without parent state"),
+        };
+    };
+
+    private parse_value_token(self): Result[JsonToken] = {
+        let byte = when self.peek_offset(0) or return in {
+            .Some(value) then value,
+            .None() then return Result[JsonToken].Error(
+                self.json_failure("unexpected end of input", self.source_position),
+            ),
+        };
+        if byte == '[' then {
+            if self.frames.count() + 1 > self.options.depth_limit then {
+                return Result[JsonToken].Error(
+                    self.json_failure(
+                        "maximum nesting depth exceeded",
+                        self.source_position,
+                    ),
+                );
+            };
+            let _ = self.consume() or return;
+            self.begin_container();
+            self.frames.push(JsonStreamFrame.ArrayFirst());
+            return Result[JsonToken].Ok(JsonToken.ArrayStart());
+        };
+        if byte == '{' then {
+            if self.frames.count() + 1 > self.options.depth_limit then {
+                return Result[JsonToken].Error(
+                    self.json_failure(
+                        "maximum nesting depth exceeded",
+                        self.source_position,
+                    ),
+                );
+            };
+            let _ = self.consume() or return;
+            self.begin_container();
+            self.frames.push(JsonStreamFrame.ObjectFirst());
+            return Result[JsonToken].Ok(JsonToken.ObjectStart());
+        };
+        if byte == '"' then {
+            let value = self.parse_string() or return;
+            self.complete_scalar_value();
+            return Result[JsonToken].Ok(JsonToken.String(value));
+        };
+        if byte == 'n' then {
+            self.expect_keyword("null", "expected 'null'") or return;
+            self.complete_scalar_value();
+            return Result[JsonToken].Ok(JsonToken.Null());
+        };
+        if byte == 't' then {
+            self.expect_keyword("true", "expected 'true'") or return;
+            self.complete_scalar_value();
+            return Result[JsonToken].Ok(JsonToken.Bool(true));
+        };
+        if byte == 'f' then {
+            self.expect_keyword("false", "expected 'false'") or return;
+            self.complete_scalar_value();
+            return Result[JsonToken].Ok(JsonToken.Bool(false));
+        };
+        if byte == '-' or (byte >= '0' and byte <= '9') then {
+            let value = self.parse_number() or return;
+            self.complete_scalar_value();
+            return Result[JsonToken].Ok(JsonToken.Number(value));
+        };
+        return Result[JsonToken].Error(
+            self.json_failure("unexpected character", self.source_position),
+        );
+    };
+
+    private close_array(self): Result[JsonToken] = {
+        let _ = self.consume() or return;
+        let _ = self.frames.pop();
+        self.complete_child_container();
+        return Result[JsonToken].Ok(JsonToken.ArrayEnd());
+    };
+
+    private close_object(self): Result[JsonToken] = {
+        let _ = self.consume() or return;
+        let _ = self.frames.pop();
+        self.complete_child_container();
+        return Result[JsonToken].Ok(JsonToken.ObjectEnd());
+    };
+
+    /// Return the next token, or `None` only after one complete value and EOF.
+    public next(self): Result[Option[JsonToken]] = {
+        if self.finished then {
+            return Result[Option[JsonToken]].Ok(Option[JsonToken].None());
+        };
+        if self.failure is .Some(_) then {
+            return Result[Option[JsonToken]].Error(self.remembered_error());
+        };
+        while true then {
+            self.skip_whitespace() or return;
+            let byte = self.peek_offset(0) or return;
+            if self.root is .Complete() then {
+                if byte is .Some(_) then {
+                    return Result[Option[JsonToken]].Error(
+                        self.json_failure(
+                            "trailing characters after JSON value",
+                            self.source_position,
+                        ),
+                    );
+                };
+                self.finished = true;
+                return Result[Option[JsonToken]].Ok(Option[JsonToken].None());
+            };
+            if self.frames.count() == 0 then {
+                if byte is .None() then {
+                    return Result[Option[JsonToken]].Error(
+                        self.json_failure(
+                            "unexpected end of input",
+                            self.source_position,
+                        ),
+                    );
+                };
+                let token = self.parse_value_token() or return;
+                return Result[Option[JsonToken]].Ok(Option[JsonToken].Some(token));
+            };
+            let top = self.frames.count() - 1;
+            when self.frames[top] in {
+                .ArrayFirst() then {
+                    if byte is .None() then {
+                        return Result[Option[JsonToken]].Error(
+                            self.json_failure(
+                                "unexpected end of input",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    if byte.unwrap() == ']' then {
+                        return Result[Option[JsonToken]].Ok(
+                            Option[JsonToken].Some(self.close_array() or return),
+                        );
+                    };
+                    return Result[Option[JsonToken]].Ok(
+                        Option[JsonToken].Some(self.parse_value_token() or return),
+                    );
+                },
+                .ArrayValue() then {
+                    if byte is .None() then {
+                        return Result[Option[JsonToken]].Error(
+                            self.json_failure(
+                                "unexpected end of input",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    if byte.unwrap() == ']' then {
+                        return Result[Option[JsonToken]].Error(
+                            self.json_failure(
+                                "trailing comma in array",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    return Result[Option[JsonToken]].Ok(
+                        Option[JsonToken].Some(self.parse_value_token() or return),
+                    );
+                },
+                .ArrayComma() then {
+                    if byte is .None() then {
+                        return Result[Option[JsonToken]].Error(
+                            self.json_failure(
+                                "unexpected end of input",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    if byte.unwrap() == ']' then {
+                        return Result[Option[JsonToken]].Ok(
+                            Option[JsonToken].Some(self.close_array() or return),
+                        );
+                    };
+                    if byte.unwrap() != ',' then {
+                        return Result[Option[JsonToken]].Error(
+                            self.json_failure(
+                                "expected ',' or ']'",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    let _ = self.consume() or return;
+                    self.frames[top] = JsonStreamFrame.ArrayValue();
+                },
+                .ObjectFirst() or .ObjectKey() then {
+                    if byte is .None() then {
+                        return Result[Option[JsonToken]].Error(
+                            self.json_failure(
+                                "unexpected end of input",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    if byte.unwrap() == '}' and self.frames[top] is .ObjectFirst() then {
+                        return Result[Option[JsonToken]].Ok(
+                            Option[JsonToken].Some(self.close_object() or return),
+                        );
+                    };
+                    if byte.unwrap() != '"' then {
+                        return Result[Option[JsonToken]].Error(
+                            self.json_failure(
+                                "expected object field",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    let field = self.parse_string() or return;
+                    self.frames[top] = JsonStreamFrame.ObjectValue();
+                    return self.parse_object_colon(field);
+                },
+                .ObjectValue() then {
+                    if byte is .None() then {
+                        return Result[Option[JsonToken]].Error(
+                            self.json_failure(
+                                "unexpected end of input",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    return Result[Option[JsonToken]].Ok(
+                        Option[JsonToken].Some(self.parse_value_token() or return),
+                    );
+                },
+                .ObjectComma() then {
+                    if byte is .None() then {
+                        return Result[Option[JsonToken]].Error(
+                            self.json_failure(
+                                "unexpected end of input",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    if byte.unwrap() == '}' then {
+                        return Result[Option[JsonToken]].Ok(
+                            Option[JsonToken].Some(self.close_object() or return),
+                        );
+                    };
+                    if byte.unwrap() != ',' then {
+                        return Result[Option[JsonToken]].Error(
+                            self.json_failure(
+                                "expected ',' or '}'",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    let _ = self.consume() or return;
+                    self.frames[top] = JsonStreamFrame.ObjectKey();
+                },
+                .ArrayChild() or .ObjectChild() then {
+                    panic("JsonDecoder: child state reached without closing token");
+                },
+            };
+        };
+        panic("JsonDecoder.next: unreachable");
+    };
+
+    private parse_object_colon(self, field: String): Result[Option[JsonToken]] = {
+        self.skip_whitespace() or return;
+        when self.peek_offset(0) or return in {
+            .Some(byte) then if byte != ':' then {
+                return Result[Option[JsonToken]].Error(
+                    self.json_failure("expected ':'", self.source_position),
+                );
+            },
+            .None() then return Result[Option[JsonToken]].Error(
+                self.json_failure("unexpected end of input", self.source_position),
+            ),
+        };
+        let _ = self.consume() or return;
+        return Result[Option[JsonToken]].Ok(
+            Option[JsonToken].Some(JsonToken.Field(field)),
+        );
+    };
+
+    private token_to_value(self, token: JsonToken): Result[JsonValue] = {
+        return when token in {
+            .Null() then Result[JsonValue].Ok(JsonValue.Null()),
+            .Bool(value) then Result[JsonValue].Ok(JsonValue.Bool(value)),
+            .Number(value) then Result[JsonValue].Ok(JsonValue.Number(value)),
+            .String(value) then Result[JsonValue].Ok(JsonValue.String(value)),
+            .ArrayStart() then {
+                let values = List[JsonValue].new();
+                while true then {
+                    let next = self.next() or return;
+                    when next in {
+                        .Some(child) then {
+                            if child is .ArrayEnd() then {
+                                return Result[JsonValue].Ok(
+                                    JsonValue.Array(values.to_frozen_list()),
+                                );
+                            };
+                            values.push(self.token_to_value(child) or return);
+                        },
+                        .None() then return Result[JsonValue].Error(
+                            self.json_failure(
+                                "unexpected end of input",
+                                self.source_position,
+                            ),
+                        ),
+                    };
+                };
+                panic("JsonDecoder: unreachable array end");
+            },
+            .ObjectStart() then {
+                let entries = Dict[String, JsonValue].new();
+                while true then {
+                    let next = self.next() or return;
+                    when next in {
+                        .Some(child) then when child in {
+                            .ObjectEnd() then return Result[JsonValue].Ok(
+                                JsonValue.Object(entries.to_frozen_dict()),
+                            ),
+                            .Field(key) then {
+                                let value_token = self.next() or return;
+                                let value = when value_token in {
+                                    .Some(item) then self.token_to_value(item) or return,
+                                    .None() then return Result[JsonValue].Error(
+                                        self.json_failure(
+                                            "unexpected end of input",
+                                            self.source_position,
+                                        ),
+                                    ),
+                                };
+                                entries.insert(key, value);
+                            },
+                            _ then return Result[JsonValue].Error(
+                                self.json_failure(
+                                    "expected object field",
+                                    self.source_position,
+                                ),
+                            ),
+                        },
+                        .None() then return Result[JsonValue].Error(
+                            self.json_failure(
+                                "unexpected end of input",
+                                self.source_position,
+                            ),
+                        ),
+                    };
+                };
+                panic("JsonDecoder: unreachable object end");
+            },
+            .ArrayEnd() or .ObjectEnd() or .Field(_) then Result[JsonValue].Error(
+                self.json_failure("unexpected structural token", self.source_position),
+            ),
+        };
+    };
+
+    /// Decode one complete `JsonValue` from the current decoder position.
+    public decode_value(self): Result[JsonValue] = {
+        let token = self.next() or return;
+        return when token in {
+            .Some(value) then self.token_to_value(value),
+            .None() then Result[JsonValue].Error(
+                JsonError("unexpected end of input", self.source_position),
+            ),
+        };
+    };
+
+    /// Validate the rest of the stream, including its root and trailing EOF.
+    /// Repeated successful calls are harmless.
+    public finish(self): Result[Void] = {
+        if self.finished then {
+            return Result[Void].Ok({});
+        };
+        if self.failure is .Some(_) then {
+            return Result[Void].Error(self.remembered_error());
+        };
+        while not self.finished then {
+            let _ = self.next() or return;
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+/// A state-validating streaming RFC 8259 encoder.
+public type mutable JsonEncoder[W: Writer](
+    private mutable inner: Option[W],
+    private mutable root: JsonRootState,
+    private mutable frames: List[JsonStreamFrame],
+    private mutable output_position: Int,
+    private mutable finished: Bool,
+    private mutable failure: Option[JsonFailure],
+);
+
+/// Creates and operates streaming JSON encoders.
+given[W: Writer] JsonEncoder[W] {
+    /// Encode one compact JSON value to `into`.
+    public new(into: W): JsonEncoder[W] =
+        JsonEncoder[W](
+            Option[W].Some(into),
+            JsonRootState.Start(),
+            List[JsonStreamFrame].new(),
+            0,
+            false,
+            Option[JsonFailure].None(),
+        );
+
+    private inner_ref(self): W = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("JsonEncoder: inner already taken"),
+    };
+
+    private remember_failure(self, error: Error): Error = {
+        self.failure = Option[JsonFailure].Some(JsonFailure(error));
+        return error;
+    };
+
+    private remembered_error(self): Error = when self.failure in {
+        .Some(error) then error.error,
+        .None() then panic("JsonEncoder: missing remembered error"),
+    };
+
+    private json_failure(self, detail: String): Error =
+        self.remember_failure(JsonError(detail, self.output_position));
+
+    private ensure_writable(self): Result[Void] = {
+        if self.finished then {
+            return Result[Void].Error(
+                JsonError("write after finish", self.output_position),
+            );
+        };
+        if self.failure is .Some(_) then {
+            return Result[Void].Error(self.remembered_error());
+        };
+        return Result[Void].Ok({});
+    };
+
+    private emit(self, prefix: String, body: String): Result[Void] = {
+        let total = prefix + body;
+        self.inner_ref().write_all(from = total.as_bytes()) or let error in {
+            self.failure = Option[JsonFailure].Some(JsonFailure(error));
+            return Result[Void].Error(error);
+        };
+        self.output_position += total.count();
+        return Result[Void].Ok({});
+    };
+
+    private value_prefix(self): Result[String] = {
+        if self.root is .Complete() then {
+            return Result[String].Error(self.json_failure("trailing JSON value"));
+        };
+        if self.frames.count() == 0 then {
+            if self.root is .Start() then {
+                return Result[String].Ok("");
+            };
+            return Result[String].Error(self.json_failure("invalid encoder state"));
+        };
+        let top = self.frames.count() - 1;
+        return when self.frames[top] in {
+            .ArrayFirst() or .ArrayValue() or .ObjectValue() then Result[String].Ok(""),
+            .ArrayComma() then Result[String].Ok(","),
+            _ then Result[String].Error(
+                self.json_failure("value not expected in this state"),
+            ),
+        };
+    };
+
+    private complete_value(self): Void = {
+        if self.frames.count() == 0 then {
+            self.root = JsonRootState.Complete();
+            return;
+        };
+        let top = self.frames.count() - 1;
+        when self.frames[top] in {
+            .ArrayFirst() or .ArrayValue() or .ArrayComma() then {
+                self.frames[top] = JsonStreamFrame.ArrayComma();
+            },
+            .ObjectValue() then {
+                self.frames[top] = JsonStreamFrame.ObjectComma();
+            },
+            _ then panic("JsonEncoder: completed value in invalid state"),
+        };
+    };
+
+    private begin_container(self): Void = {
+        if self.frames.count() == 0 then {
+            self.root = JsonRootState.InProgress();
+            return;
+        };
+        let top = self.frames.count() - 1;
+        when self.frames[top] in {
+            .ArrayFirst() or .ArrayValue() or .ArrayComma() then {
+                self.frames[top] = JsonStreamFrame.ArrayChild();
+            },
+            .ObjectValue() then {
+                self.frames[top] = JsonStreamFrame.ObjectChild();
+            },
+            _ then panic("JsonEncoder: started container in invalid state"),
+        };
+    };
+
+    private finish_container_value(self): Void = {
+        if self.frames.count() == 0 then {
+            self.root = JsonRootState.Complete();
+            return;
+        };
+        let top = self.frames.count() - 1;
+        when self.frames[top] in {
+            .ArrayChild() then {
+                self.frames[top] = JsonStreamFrame.ArrayComma();
+            },
+            .ObjectChild() then {
+                self.frames[top] = JsonStreamFrame.ObjectComma();
+            },
+            _ then panic("JsonEncoder: completed container in invalid state"),
+        };
+    };
+
+    private write_scalar(self, body: String): Result[Void] = {
+        let prefix = self.value_prefix() or return;
+        self.emit(prefix, body) or return;
+        self.complete_value();
+        return Result[Void].Ok({});
+    };
+
+    /// Write one structural or scalar token after strict state validation.
+    public write_token(self, token: JsonToken): Result[Void] = {
+        self.ensure_writable() or return;
+        return when token in {
+            .Null() then self.write_scalar("null"),
+            .Bool(value) then self.write_scalar(if value then "true" else "false"),
+            .Number(value) then {
+                let text = value.to_string();
+                if text == "null" then {
+                    return Result[Void].Error(self.json_failure("number is not finite"));
+                };
+                self.write_scalar(text)
+            },
+            .String(value) then self.write_scalar(escape_json_string(value)),
+            .ArrayStart() then {
+                if self.frames.count() + 1 > max_json_depth then {
+                    return Result[Void].Error(
+                        self.json_failure("maximum nesting depth exceeded"),
+                    );
+                };
+                let prefix = self.value_prefix() or return;
+                self.emit(prefix, "[") or return;
+                self.begin_container();
+                self.frames.push(JsonStreamFrame.ArrayFirst());
+                Result[Void].Ok({})
+            },
+            .ObjectStart() then {
+                if self.frames.count() + 1 > max_json_depth then {
+                    return Result[Void].Error(
+                        self.json_failure("maximum nesting depth exceeded"),
+                    );
+                };
+                let prefix = self.value_prefix() or return;
+                self.emit(prefix, "{") or return;
+                self.begin_container();
+                self.frames.push(JsonStreamFrame.ObjectFirst());
+                Result[Void].Ok({})
+            },
+            .Field(value) then {
+                if self.frames.count() == 0 then {
+                    return Result[Void].Error(
+                        self.json_failure("object field outside object"),
+                    );
+                };
+                let top = self.frames.count() - 1;
+                let prefix = when self.frames[top] in {
+                    .ObjectFirst() then "",
+                    .ObjectComma() then ",",
+                    _ then return Result[Void].Error(
+                        self.json_failure("object field not expected"),
+                    ),
+                };
+                self.emit(prefix, escape_json_string(value) + ":") or return;
+                self.frames[top] = JsonStreamFrame.ObjectValue();
+                Result[Void].Ok({})
+            },
+            .ArrayEnd() then {
+                if self.frames.count() == 0 then {
+                    return Result[Void].Error(
+                        self.json_failure("array end outside array"),
+                    );
+                };
+                let top = self.frames.count() - 1;
+                if self.frames[top] is not .ArrayFirst() and self.frames[top] is not .ArrayComma() then {
+                    return Result[Void].Error(
+                        self.json_failure("array end not expected"),
+                    );
+                };
+                self.emit("", "]") or return;
+                let _ = self.frames.pop();
+                self.finish_container_value();
+                Result[Void].Ok({})
+            },
+            .ObjectEnd() then {
+                if self.frames.count() == 0 then {
+                    return Result[Void].Error(
+                        self.json_failure("object end outside object"),
+                    );
+                };
+                let top = self.frames.count() - 1;
+                if self.frames[top] is not .ObjectFirst() and self.frames[top] is not .ObjectComma() then {
+                    return Result[Void].Error(
+                        self.json_failure("object end not expected"),
+                    );
+                };
+                self.emit("", "}") or return;
+                let _ = self.frames.pop();
+                self.finish_container_value();
+                Result[Void].Ok({})
+            },
+        };
+    };
+
+    private write_value_inner(self, value: JsonValue): Result[Void] = {
+        return when value in {
+            .Null() then self.write_token(JsonToken.Null()),
+            .Bool(item) then self.write_token(JsonToken.Bool(item)),
+            .Number(item) then self.write_token(JsonToken.Number(item)),
+            .String(item) then self.write_token(JsonToken.String(item)),
+            .Array(items) then {
+                self.write_token(JsonToken.ArrayStart()) or return;
+                for item in items then {
+                    self.write_value_inner(item) or return;
+                };
+                self.write_token(JsonToken.ArrayEnd())
+            },
+            .Object(entries) then {
+                self.write_token(JsonToken.ObjectStart()) or return;
+                let keys = List[String].new();
+                for entry in entries then {
+                    keys.push(entry.first);
+                };
+                keys.sort();
+                for key in keys then {
+                    self.write_token(JsonToken.Field(key)) or return;
+                    self.write_value_inner(entries[key]) or return;
+                };
+                self.write_token(JsonToken.ObjectEnd())
+            },
+        };
+    };
+
+    /// Encode one complete `JsonValue` using canonical compact object order.
+    public write_value(self, value: JsonValue): Result[Void] =
+        self.write_value_inner(value);
+
+    /// Verify one complete root value and flush the wrapped Writer. Repeated
+    /// successful calls are harmless.
+    public finish(self): Result[Void] = {
+        if self.finished then {
+            return Result[Void].Ok({});
+        };
+        if self.failure is .Some(_) then {
+            return Result[Void].Error(self.remembered_error());
+        };
+        if self.root is .Start() then {
+            return Result[Void].Error(
+                self.json_failure("expected JSON value before finish"),
+            );
+        };
+        if self.root is .InProgress() or self.frames.count() != 0 then {
+            return Result[Void].Error(self.json_failure("incomplete JSON container"));
+        };
+        self.inner_ref().flush() or let error in {
+            self.failure = Option[JsonFailure].Some(JsonFailure(error));
+            return Result[Void].Error(error);
+        };
+        self.finished = true;
+        return Result[Void].Ok({});
+    };
+
+    /// Finish and return the wrapped Writer.
+    public into_inner(self): Result[W] = {
+        self.finish() or return;
+        let inner = self.inner_ref();
+        self.inner = Option[W].None();
+        return Result[W].Ok(inner);
+    };
+};
+
+/// Prevent silently dropping an incomplete or unflushed JSON encoder.
+given[W: Writer] JsonEncoder[W]: Drop {
+
+    /// Finish on drop, panicking when no caller remains to receive a failure.
+    drop(self): Void = {
+        if self.failure is .None() and not self.finished and self.inner is .Some(_) then {
+            self.finish().unwrap();
+        };
+    };
+};

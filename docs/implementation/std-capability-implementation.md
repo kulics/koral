@@ -1,9 +1,9 @@
 # std capability implementation
 
-> **Status**：P0 已完成；P1 `std/url`、客户端 `std/tls` 与客户端 `std/http` 已实施 · 2026-12-12
+> **Status**：P0 已完成；P1 `std/url`、客户端 `std/tls` / `std/http` 与 JSON streaming 已实施 · 2026-12-12
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
 > **当前范围**：P1 `std/url` 的完整 URL 值、客户端 `std/tls` / `std/http`、带 deadline 的 DNS、
-> `std/io` 的公开系统错误、系统调用失败迁移，以及
+> `std/io` 的公开系统错误、系统调用失败迁移、JSON token streaming，以及
 > `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
 > codec 输入域、结构化错误、Base64/Hex 流式 adapter、文档与验证收口。
 
@@ -37,8 +37,33 @@ DNS helper 采用后台 OS-thread resolver；系统 `getaddrinfo` 尚不可取�
 只保证调用方停止等待。HTTPS 通过既有 `TlsConnector` 和 `TcpSocket` transport，
 强制 ALPN `http/1.1`，不增加绕过证书验证的配置。
 
-HTTP server、redirect、cookie、proxy、compression、HTTP/2、middleware、日志和
-JSON streaming 不在本次范围。
+HTTP server、redirect、cookie、proxy、compression、HTTP/2、middleware 与日志
+不在本次范围。
+
+## P1 JSON streaming
+
+`std/json` 在保留既有 `JsonValue` 整树 API、Parseable、canonical printer 与
+`JsonError` 的同时新增 `JsonToken`、`JsonDecodeOptions`、`JsonDecoder[R]` 和
+`JsonEncoder[W]`。decoder 以增量 RFC 8259 字符串、number 与标点状态机工作，
+reader 每次短读、任意 chunk boundary（含 UTF-8 code point、escape、literal 与
+number 内部）都不改变结果；输入只保留有界 read-ahead、当前 token 与容器栈。
+
+decoder `next` 返回容器/field/scalar token，`decode_value` 只构造当前根值，
+`finish` 校验未闭合结构、空输入和尾随字符。depth、总输入 bytes 与解码后的
+string/field UTF-8 bytes 可分别限制。所有 JSON/domain failure 都是
+`JsonError(detail, position)`，position 为原始输入 UTF-8 byte offset；
+wrapped Reader 的错误原样返回并保留原始 `Error`。
+
+encoder 严格校验 root、array separator、object field/value 与 container close
+状态；`write_value` 继续使用 canonical object-key order。token/value 输出循环
+处理短写，`finish` 验证结构后 flush，`into_inner` finish 后移交 writer。
+wrapped Writer 错误原样返回。成功 `finish` 可重复调用，完成状态不能再写；
+未显式 finish 的 encoder 在 `Drop` 时完成，incomplete stream 或 flush failure
+在无人可接收错误时 panic，避免静默截断。
+
+验证覆盖 arbitrary chunking、token sequence、`decode_value`、malformed /
+truncated / trailing input、UTF-8 byte position、depth/byte/string limit、short
+read/write、原始 IO error、finish/idempotence/into_inner/Drop semantics。
 
 ## P1 TLS 原生边界
 
@@ -363,9 +388,10 @@ flush；`into_inner` 隐式 finish。重复成功 finish 是幂等的，finish �
 返回错误。未显式 finish 且仍持有 wrapped writer 的 encoder 在 Drop 时完成；
 若此时失败则 panic，避免静默截断。
 
-JSON 的 token/state-machine API 与 CSV 的 record reader/writer 不在 PR-5
-公开。`JsonDecoder` / `JsonEncoder` / `CsvReader` / `CsvWriter` 名称留给独立
-API 审核；`Url` 留给 P1 完整 URL 类型。P1 HTTP 类型不占用这些名称。
+CSV 的 record reader/writer 不在 PR-5 公开。`CsvReader` / `CsvWriter` 名称
+留给独立 API 审核；JSON token/state-machine API 在后续 P1
+streaming 实施中按已批准设计公开，`Url` 也已由 P1 完整 URL 类型实现。
+P1 HTTP 类型不占用这些名称。
 
 ### 验证
 
