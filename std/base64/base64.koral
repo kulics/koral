@@ -1,4 +1,5 @@
 using "std" { ... };
+using "std/io" { Reader, Writer, IoError };
 // ============================================================================
 // std.base64 - Base64 encoding
 // ============================================================================
@@ -9,13 +10,37 @@ using "std" { ... };
 // Standard encoding always pads to a multiple of four characters. URL-safe
 // encoding defaults to the padded Go `base64.URLEncoding` shape and can omit
 // padding with `padding = false`, matching `base64.RawURLEncoding`.
-// Decoding is strict like `decode_hex`: the alphabet is exactly the one the
-// called pair names, padding only where padding goes, and discarded trailing
-// bits must be zero. The URL pair accepts either padded or raw-unpadded input.
+// Decoding is strict: the alphabet is exactly the one the called pair names,
+// padding only appears where canonical RFC 4648 permits it, and discarded
+// trailing bits must be zero. The URL pair accepts either padded or raw
+// unpadded input. Decode positions are UTF-8 byte offsets in the encoded text.
 //
-// Four free functions and nothing else, mirroring the hex module's
-// bytes<->text codec family (`encode_<fmt>`/`decode_<fmt>`).
+// The module also provides streaming `Base64Decoder` / `Base64Encoder`
+// wrappers over the std.io Reader / Writer traits. Streaming APIs retain only
+// an incomplete encoded group plus their bounded decoded/output buffers.
+// Resource ceilings are therefore caller-owned; use LimitReader/LimitWriter
+// when a transfer budget is required.
 // ============================================================================
+
+/// A base64 decoding failure at an encoded-input byte offset.
+public type sendable Base64Error(public detail: String, public position: Int);
+
+/// Exposes Base64Error through the standard error surface.
+given Base64Error: Error {
+
+    /// Return the codec diagnostic.
+    public message(self): String = self.detail;
+
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Formats a base64 decoding failure.
+given Base64Error: ToString {
+
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String = self.message();
+};
 
 /// Decode one standard-alphabet character (+/). `None` for anything else.
 private let std_value(c: UInt8): Option[UInt] = {
@@ -97,10 +122,7 @@ public let encode_base64(bytes: []UInt8): String = {
 /// Encode bytes as URL-safe base64 text (alphabet `-_`). `padding = true`
 /// matches Go's `base64.URLEncoding`; `padding = false` matches
 /// `base64.RawURLEncoding`, the JOSE/JWT spelling. Never fails.
-public let encode_base64_url(
-    bytes: []UInt8,
-    padding: Bool = true,
-): String = {
+public let encode_base64_url(bytes: []UInt8, padding: Bool = true): String = {
     let count = bytes.count();
     let mutable out = StringBuilder.new();
     let mutable i = 0;
@@ -178,7 +200,10 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
     let count = input.count();
     if count % 4 != 0 then {
         return Result[List[UInt8]].Error(
-            "decode_base64: length must be a multiple of 4, got \(count)",
+            Base64Error(
+                "decode_base64: length must be a multiple of 4, got \(count)",
+                count,
+            ),
         );
     };
 
@@ -197,7 +222,7 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
     while at < count - pad then {
         if input[at] == 61 then {
             return Result[List[UInt8]].Error(
-                "decode_base64: unexpected padding '=' at offset \(at)",
+                Base64Error("decode_base64: unexpected padding '=' at offset \(at)", at),
             );
         };
         at += 1;
@@ -210,22 +235,22 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
     while i < body then {
         let a = std_value(input[i]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64: invalid character at offset \(i)",
+                Base64Error("decode_base64: invalid character at offset \(i)", i),
             );
         };
         let b = std_value(input[i + 1]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64: invalid character at offset \(i + 1)",
+                Base64Error("decode_base64: invalid character at offset \(i + 1)", i + 1),
             );
         };
         let c = std_value(input[i + 2]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64: invalid character at offset \(i + 2)",
+                Base64Error("decode_base64: invalid character at offset \(i + 2)", i + 2),
             );
         };
         let d = std_value(input[i + 3]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64: invalid character at offset \(i + 3)",
+                Base64Error("decode_base64: invalid character at offset \(i + 3)", i + 3),
             );
         };
         out[o] = UInt8((a << 2) | (b >> 4));
@@ -237,29 +262,41 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
     if pad > 0 then {
         let a = std_value(input[body]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64: invalid character at offset \(body)",
+                Base64Error("decode_base64: invalid character at offset \(body)", body),
             );
         };
         let b = std_value(input[body + 1]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64: invalid character at offset \(body + 1)",
+                Base64Error(
+                    "decode_base64: invalid character at offset \(body + 1)",
+                    body + 1,
+                ),
             );
         };
         if pad == 2 and (b & 15) != 0 then {
             return Result[List[UInt8]].Error(
-                "decode_base64: non-zero trailing bits at offset \(body + 1)",
+                Base64Error(
+                    "decode_base64: non-zero trailing bits at offset \(body + 1)",
+                    body + 1,
+                ),
             );
         };
         out[o] = UInt8((a << 2) | (b >> 4));
         if pad == 1 then {
             let c = std_value(input[body + 2]) or else {
                 return Result[List[UInt8]].Error(
-                    "decode_base64: invalid character at offset \(body + 2)",
+                    Base64Error(
+                        "decode_base64: invalid character at offset \(body + 2)",
+                        body + 2,
+                    ),
                 );
             };
             if (c & 3) != 0 then {
                 return Result[List[UInt8]].Error(
-                    "decode_base64: non-zero trailing bits at offset \(body + 2)",
+                    Base64Error(
+                        "decode_base64: non-zero trailing bits at offset \(body + 2)",
+                        body + 2,
+                    ),
                 );
             };
             out[o + 1] = UInt8(((b & 15) << 4) | (c >> 2));
@@ -285,7 +322,10 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
         };
         if count % 4 != 0 then {
             return Result[List[UInt8]].Error(
-                "decode_base64_url: padded length must be a multiple of 4, got \(count)",
+                Base64Error(
+                    "decode_base64_url: padded length must be a multiple of 4, got \(count)",
+                    count,
+                ),
             );
         };
     };
@@ -293,7 +333,10 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
     let tail = body_len % 4;
     if tail == 1 then {
         return Result[List[UInt8]].Error(
-            "decode_base64_url: invalid length \(count): tail group of 1 character",
+            Base64Error(
+                "decode_base64_url: invalid length \(count): tail group of 1 character",
+                count,
+            ),
         );
     };
     // '=' only where the padding is: the tail positions just counted. Any
@@ -302,7 +345,10 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
     while at < body_len then {
         if input[at] == 61 then {
             return Result[List[UInt8]].Error(
-                "decode_base64_url: unexpected padding '=' at offset \(at)",
+                Base64Error(
+                    "decode_base64_url: unexpected padding '=' at offset \(at)",
+                    at,
+                ),
             );
         };
         at += 1;
@@ -316,22 +362,31 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
     while i < body then {
         let a = url_value(input[i]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64_url: invalid character at offset \(i)",
+                Base64Error("decode_base64_url: invalid character at offset \(i)", i),
             );
         };
         let b = url_value(input[i + 1]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64_url: invalid character at offset \(i + 1)",
+                Base64Error(
+                    "decode_base64_url: invalid character at offset \(i + 1)",
+                    i + 1,
+                ),
             );
         };
         let c = url_value(input[i + 2]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64_url: invalid character at offset \(i + 2)",
+                Base64Error(
+                    "decode_base64_url: invalid character at offset \(i + 2)",
+                    i + 2,
+                ),
             );
         };
         let d = url_value(input[i + 3]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64_url: invalid character at offset \(i + 3)",
+                Base64Error(
+                    "decode_base64_url: invalid character at offset \(i + 3)",
+                    i + 3,
+                ),
             );
         };
         out[o] = UInt8((a << 2) | (b >> 4));
@@ -343,33 +398,623 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
     if tail > 0 then {
         let a = url_value(input[body]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64_url: invalid character at offset \(body)",
+                Base64Error(
+                    "decode_base64_url: invalid character at offset \(body)",
+                    body,
+                ),
             );
         };
         let b = url_value(input[body + 1]) or else {
             return Result[List[UInt8]].Error(
-                "decode_base64_url: invalid character at offset \(body + 1)",
+                Base64Error(
+                    "decode_base64_url: invalid character at offset \(body + 1)",
+                    body + 1,
+                ),
             );
         };
         if tail == 2 and (b & 15) != 0 then {
             return Result[List[UInt8]].Error(
-                "decode_base64_url: non-zero trailing bits at offset \(body + 1)",
+                Base64Error(
+                    "decode_base64_url: non-zero trailing bits at offset \(body + 1)",
+                    body + 1,
+                ),
             );
         };
         out[o] = UInt8((a << 2) | (b >> 4));
         if tail == 3 then {
             let c = url_value(input[body + 2]) or else {
                 return Result[List[UInt8]].Error(
-                    "decode_base64_url: invalid character at offset \(body + 2)",
+                    Base64Error(
+                        "decode_base64_url: invalid character at offset \(body + 2)",
+                        body + 2,
+                    ),
                 );
             };
             if (c & 3) != 0 then {
                 return Result[List[UInt8]].Error(
-                    "decode_base64_url: non-zero trailing bits at offset \(body + 2)",
+                    Base64Error(
+                        "decode_base64_url: non-zero trailing bits at offset \(body + 2)",
+                        body + 2,
+                    ),
                 );
             };
             out[o + 1] = UInt8(((b & 15) << 4) | (c >> 2));
         };
     };
     return Result[List[UInt8]].Ok(out);
+};
+
+/// Decode one complete four-character base64 group.
+private let decode_base64_group(
+    group: []UInt8,
+    start: Int,
+    url_safe: Bool,
+    label: String,
+): Result[List[UInt8]] = {
+    let value_at = (index: Int) => {
+        let value = if url_safe then url_value(group[index]) else std_value(
+            group[index],
+        );
+        return when value in {
+            .Some(v) then Result[UInt].Ok(v),
+            .None() then Result[UInt].Error(
+                Base64Error(
+                    "\(label): invalid character at offset \(start + index)",
+                    start + index,
+                ),
+            ),
+        };
+    };
+
+    let a = value_at(0) or return;
+    let b = value_at(1) or return;
+    let c_byte = group[2];
+    let d_byte = group[3];
+    if c_byte == 61 and d_byte != 61 then {
+        return Result[List[UInt8]].Error(
+            Base64Error(
+                "\(label): unexpected padding '=' at offset \(start + 2)",
+                start + 2,
+            ),
+        );
+    };
+    if a > 63 or b > 63 then {
+        panic("base64 decoder value outside sextet range");
+    };
+
+    let out = List[UInt8].new();
+    if c_byte == 61 and d_byte == 61 then {
+        if (b & 15) != 0 then {
+            return Result[List[UInt8]].Error(
+                Base64Error(
+                    "\(label): non-zero trailing bits at offset \(start + 1)",
+                    start + 1,
+                ),
+            );
+        };
+        out.push(UInt8((a << 2) | (b >> 4)));
+        return Result[List[UInt8]].Ok(out);
+    };
+
+    let c = value_at(2) or return;
+    if d_byte == 61 then {
+        if (c & 3) != 0 then {
+            return Result[List[UInt8]].Error(
+                Base64Error(
+                    "\(label): non-zero trailing bits at offset \(start + 2)",
+                    start + 2,
+                ),
+            );
+        };
+        out.push(UInt8((a << 2) | (b >> 4)));
+        out.push(UInt8(((b & 15) << 4) | (c >> 2)));
+        return Result[List[UInt8]].Ok(out);
+    };
+
+    let d = value_at(3) or return;
+    out.push(UInt8((a << 2) | (b >> 4)));
+    out.push(UInt8(((b & 15) << 4) | (c >> 2)));
+    out.push(UInt8(((c & 3) << 6) | d));
+    return Result[List[UInt8]].Ok(out);
+};
+
+/// Locate the failing sextet in a malformed complete group.
+private let base64_group_error_position(group: []UInt8, start: Int, url_safe: Bool): Int = {
+    let value = (b: UInt8) => if url_safe then url_value(b) else std_value(b);
+    if value(group[0]).is_none() then {
+        return start;
+    };
+    let b = value(group[1]);
+    if b.is_none() then {
+        return start + 1;
+    };
+    if group[2] == 61 then {
+        if group[3] != 61 then {
+            return start + 2;
+        };
+        let b_value = b.unwrap();
+        return if (b_value & 15) != 0 then start + 1 else start + 3;
+    };
+    let c = value(group[2]);
+    if c.is_none() then {
+        return start + 2;
+    };
+    if group[3] == 61 then {
+        return if (c.unwrap() & 3) != 0 then start + 2 else start + 3;
+    };
+    if value(group[3]).is_none() then {
+        return start + 3;
+    };
+    return start + 3;
+};
+
+/// Decode the two- or three-character unpadded base64url tail at EOF.
+private let decode_base64_url_tail(tail: []UInt8, start: Int): Result[List[UInt8]] = {
+    let a = url_value(tail[0]) or else {
+        return Result[List[UInt8]].Error(
+            Base64Error("Base64Decoder: invalid character at offset \(start)", start),
+        );
+    };
+    let b = url_value(tail[1]) or else {
+        return Result[List[UInt8]].Error(
+            Base64Error(
+                "Base64Decoder: invalid character at offset \(start + 1)",
+                start + 1,
+            ),
+        );
+    };
+    let out = List[UInt8].new();
+    if tail.count() == 2 then {
+        if (b & 15) != 0 then {
+            return Result[List[UInt8]].Error(
+                Base64Error(
+                    "Base64Decoder: non-zero trailing bits at offset \(start + 1)",
+                    start + 1,
+                ),
+            );
+        };
+        out.push(UInt8((a << 2) | (b >> 4)));
+        return Result[List[UInt8]].Ok(out);
+    };
+    let c = url_value(tail[2]) or else {
+        return Result[List[UInt8]].Error(
+            Base64Error(
+                "Base64Decoder: invalid character at offset \(start + 2)",
+                start + 2,
+            ),
+        );
+    };
+    if (c & 3) != 0 then {
+        return Result[List[UInt8]].Error(
+            Base64Error(
+                "Base64Decoder: non-zero trailing bits at offset \(start + 2)",
+                start + 2,
+            ),
+        );
+    };
+    out.push(UInt8((a << 2) | (b >> 4)));
+    out.push(UInt8(((b & 15) << 4) | (c >> 2)));
+    return Result[List[UInt8]].Ok(out);
+};
+
+/// Locate a malformed unpadded base64url tail.
+private let base64_url_tail_error_position(tail: []UInt8, start: Int): Int = {
+    let a = url_value(tail[0]);
+    if a.is_none() then {
+        return start;
+    };
+    let b = url_value(tail[1]);
+    if b.is_none() or (tail.count() == 2 and (b.unwrap() & 15) != 0) then {
+        return start + 1;
+    };
+    if tail.count() == 3 then {
+        let c = url_value(tail[2]);
+        if c.is_none() or (c.unwrap() & 3) != 0 then {
+            return start + 2;
+        };
+    };
+    return start;
+};
+
+/// A streaming base64 decoder. Each read consumes encoded bytes from the
+/// wrapped Reader and emits decoded bytes without retaining the whole input.
+public type mutable Base64Decoder[R: Reader](
+    private mutable inner: Option[R],
+    private mutable encoded: List[UInt8],
+    private mutable encoded_start: Int,
+    private mutable decoded: List[UInt8],
+    private mutable decoded_start: Int,
+    private mutable source_position: Int,
+    private url_safe: Bool,
+    private mutable eof: Bool,
+    private mutable padding_seen: Bool,
+    private mutable failed: Bool,
+    private mutable failure_detail: String,
+    private mutable failure_position: Int,
+);
+
+/// Creates standard and URL-safe Base64Decoder values.
+given[R: Reader] Base64Decoder[R] {
+
+    /// Decode canonical standard-alphabet, padded base64.
+    public new(from: R): Base64Decoder[R] =
+        Base64Decoder[R](
+            Option[R].Some(from),
+            List[UInt8].new(),
+            0,
+            List[UInt8].new(),
+            0,
+            0,
+            false,
+            false,
+            false,
+            false,
+            "",
+            0,
+        );
+
+    /// Decode URL-safe base64, accepting canonical padded or unpadded input.
+    public new_url(from: R): Base64Decoder[R] =
+        Base64Decoder[R](
+            Option[R].Some(from),
+            List[UInt8].new(),
+            0,
+            List[UInt8].new(),
+            0,
+            0,
+            true,
+            false,
+            false,
+            false,
+            "",
+            0,
+        );
+
+    private inner_ref(self): R = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("Base64Decoder: inner already taken"),
+    };
+
+    /// Return the number of encoded bytes consumed from the wrapped Reader.
+    public position(self): Int = self.source_position;
+
+    /// Return the wrapped reader. Buffered encoded bytes remain in this decoder
+    /// and are deliberately not pushed back into the wrapped reader.
+    public into_inner(self): R = {
+        let inner = self.inner_ref();
+        self.inner = Option[R].None();
+        return inner;
+    };
+
+    private remember_failure(self, detail: String, position: Int): Void = {
+        self.failed = true;
+        self.failure_detail = detail;
+        self.failure_position = position;
+    };
+
+    private failure_error(self): Error =
+        Base64Error(self.failure_detail, self.failure_position);
+
+    private append_encoded(self, b: UInt8): Result[Void] = {
+        if self.padding_seen then {
+            let error = Base64Error(
+                "Base64Decoder: unexpected data after padding at offset \(self.source_position - 1)",
+                self.source_position - 1,
+            );
+            self.remember_failure(error.message(), error.position);
+            return Result[Void].Error(error);
+        };
+        if self.encoded.count() == 0 then {
+            self.encoded_start = self.source_position - 1;
+        };
+        self.encoded.push(b);
+        if self.encoded.count() == 4 then {
+            let failure_position = self.encoded.borrow_slice(
+                (s) => base64_group_error_position(s, self.encoded_start, self.url_safe),
+            );
+            let group = self.encoded.borrow_slice(
+                (s) => decode_base64_group(
+                    s,
+                    self.encoded_start,
+                    self.url_safe,
+                    "Base64Decoder",
+                ),
+            ) or let e in {
+                self.remember_failure(e.message(), failure_position);
+                return Result[Void].Error(e);
+            };
+            self.padding_seen = self.encoded[2] == 61 or self.encoded[3] == 61;
+            self.decoded.push_list(group, ...);
+            self.encoded.clear();
+        };
+        return Result[Void].Ok({});
+    };
+
+    private finish_at_eof(self): Result[Void] = {
+        if self.encoded.count() == 0 then {
+            return Result[Void].Ok({});
+        };
+        if not self.url_safe then {
+            let error = Base64Error(
+                "Base64Decoder: length must be a multiple of 4, got \(self.source_position)",
+                self.source_position,
+            );
+            self.remember_failure(error.message(), error.position);
+            return Result[Void].Error(error);
+        };
+        if self.encoded.count() == 1 then {
+            let error = Base64Error(
+                "Base64Decoder: invalid length \(self.source_position): tail group of 1 character",
+                self.source_position,
+            );
+            self.remember_failure(error.message(), error.position);
+            return Result[Void].Error(error);
+        };
+        let failure_position = self.encoded.borrow_slice(
+            (s) => base64_url_tail_error_position(s, self.encoded_start),
+        );
+        let tail = self.encoded.borrow_slice(
+            (s) => decode_base64_url_tail(s, self.encoded_start),
+        ) or let e in {
+            self.remember_failure(e.message(), failure_position);
+            return Result[Void].Error(e);
+        };
+        self.decoded.push_list(tail, ...);
+        self.encoded.clear();
+        return Result[Void].Ok({});
+    };
+
+    private fill_decoded(self): Result[Void] = {
+        if self.eof or self.decoded.count() > self.decoded_start then {
+            return Result[Void].Ok({});
+        };
+        let chunk = make_bytes(4096);
+        let n = self.inner_ref().read(into = chunk) or return;
+        if n < 0 or n > chunk.count() then {
+            panic("Base64Decoder: reader returned invalid byte count");
+        };
+        if n == 0 then {
+            self.eof = true;
+            self.finish_at_eof() or return;
+            return Result[Void].Ok({});
+        };
+        for i in 0..<n then {
+            self.source_position += 1;
+            self.append_encoded(chunk[i]) or return;
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+/// Reads through a Base64Decoder.
+given[R: Reader] Base64Decoder[R]: Reader {
+
+    /// Fill `into` with decoded bytes.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        if self.failed and self.decoded_start >= self.decoded.count() then {
+            return Result[Int].Error(self.failure_error());
+        };
+        while self.decoded_start >= self.decoded.count() then {
+            self.decoded.clear();
+            self.decoded_start = 0;
+            when self.fill_decoded() in {
+                .Ok(_) then {},
+                .Error(error) then {
+                    if self.decoded.count() == 0 then {
+                        return Result[Int].Error(error);
+                    };
+                },
+            };
+            if self.eof and self.decoded.count() == 0 then {
+                return Result[Int].Ok(0);
+            };
+        };
+        let available = self.decoded.count() - self.decoded_start;
+        let n = min(available, into.count());
+        for i in 0..<n then {
+            into[i] = self.decoded[self.decoded_start + i];
+        };
+        self.decoded_start += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+/// Encode groups of three bytes on a base64 quartet basis.
+private let encode_base64_group(
+    bytes: []UInt8,
+    url_safe: Bool,
+    padding: Bool,
+): List[UInt8] = {
+    let char_at = (sextet: UInt) => if url_safe then url_char(sextet)
+    else std_char(sextet);
+    let out = List[UInt8].new();
+    let b0 = UInt(bytes[0]);
+    if bytes.count() == 1 then {
+        out.push(char_at(b0 >> 2));
+        out.push(char_at((b0 & 3) << 4));
+        if padding then {
+            out.push(61);
+            out.push(61);
+        };
+        return out;
+    };
+    let b1 = UInt(bytes[1]);
+    out.push(char_at(b0 >> 2));
+    out.push(char_at(((b0 & 3) << 4) | (b1 >> 4)));
+    if bytes.count() == 2 then {
+        out.push(char_at((b1 & 15) << 2));
+        if padding then {
+            out.push(61);
+        };
+        return out;
+    };
+    let b2 = UInt(bytes[2]);
+    out.push(char_at(((b1 & 15) << 2) | (b2 >> 6)));
+    out.push(char_at(b2 & 63));
+    return out;
+};
+
+/// A streaming base64 encoder. `flush` writes complete groups; `finish`
+/// emits the partial final group and then flushes the wrapped Writer.
+public type mutable Base64Encoder[W: Writer](
+    private mutable inner: Option[W],
+    private mutable pending: List[UInt8],
+    private mutable source_position: Int,
+    private url_safe: Bool,
+    private padding: Bool,
+    private mutable finished: Bool,
+    private mutable failed: Bool,
+    private mutable failure_detail: String,
+);
+
+/// Creates standard and URL-safe Base64Encoder values.
+given[W: Writer] Base64Encoder[W] {
+
+    /// Encode using the standard alphabet and required padding.
+    public new(into: W): Base64Encoder[W] =
+        Base64Encoder[W](
+            Option[W].Some(into),
+            List[UInt8].new(),
+            0,
+            false,
+            true,
+            false,
+            false,
+            "",
+        );
+
+    /// Encode using the URL-safe alphabet, optionally omitting padding.
+    public new_url(into: W, padding: Bool = true): Base64Encoder[W] =
+        Base64Encoder[W](
+            Option[W].Some(into),
+            List[UInt8].new(),
+            0,
+            true,
+            padding,
+            false,
+            false,
+            "",
+        );
+
+    private inner_ref(self): W = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("Base64Encoder: inner already taken"),
+    };
+
+    /// Return the number of original bytes accepted by this encoder.
+    public position(self): Int = self.source_position;
+
+    private ensure_writable(self): Result[Void] = {
+        if self.failed then {
+            return Result[Void].Error(
+                self.failure_error("Base64Encoder: write after error"),
+            );
+        };
+        if self.finished then {
+            return Result[Void].Error(
+                IoError.Other("Base64Encoder: write after finish"),
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
+    private remember_failure(self, error: Error): Void = {
+        self.failed = true;
+        self.failure_detail = error.message();
+    };
+
+    private failure_error(self, fallback: String): Error =
+        IoError.Other(
+            if self.failure_detail.count() > 0 then self.failure_detail else fallback,
+        );
+
+    /// Emit the final group and flush the wrapped Writer. Repeated successful
+    /// calls are harmless.
+    public finish(self): Result[Void] = {
+        if self.failed then {
+            return Result[Void].Error(
+                self.failure_error("Base64Encoder: finish after error"),
+            );
+        };
+        if self.finished then {
+            return self.inner_ref().flush();
+        };
+        if self.pending.count() > 0 then {
+            let encoded = encode_base64_group(
+                self.pending.into_slice(),
+                self.url_safe,
+                self.padding,
+            );
+            self.inner_ref().write_all(from = encoded.into_slice()) or let e in {
+                self.remember_failure(e);
+                return Result[Void].Error(e);
+            };
+            self.pending.clear();
+        };
+        self.inner_ref().flush() or let e in {
+            self.remember_failure(e);
+            return Result[Void].Error(e);
+        };
+        self.finished = true;
+        return Result[Void].Ok({});
+    };
+
+    /// Finish the stream and return the wrapped Writer.
+    public into_inner(self): Result[W] = {
+        self.finish() or return;
+        let inner = self.inner_ref();
+        self.inner = Option[W].None();
+        return Result[W].Ok(inner);
+    };
+};
+
+/// Writes through a Base64Encoder.
+given[W: Writer] Base64Encoder[W]: Writer {
+
+    /// Accept original bytes; the returned count is not the encoded byte count.
+    public write(self, from: []UInt8 =): Result[Int] = {
+        self.ensure_writable() or return;
+        for i in 0..<from.count() then {
+            self.pending.push(from[i]);
+            self.source_position += 1;
+            if self.pending.count() == 3 then {
+                let encoded = encode_base64_group(
+                    self.pending.into_slice(),
+                    self.url_safe,
+                    self.padding,
+                );
+                self.inner_ref().write_all(from = encoded.into_slice()) or let e in {
+                    self.remember_failure(e);
+                    return Result[Int].Error(e);
+                };
+                self.pending.clear();
+            };
+        };
+        return Result[Int].Ok(from.count());
+    };
+
+    /// Flush complete encoded groups without finalizing a partial input group.
+    public flush(self): Result[Void] = {
+        if self.failed then {
+            return Result[Void].Error(
+                self.failure_error("Base64Encoder: flush after error"),
+            );
+        };
+        return self.inner_ref().flush();
+    };
+};
+
+/// Prevent silently dropping a pending base64 tail.
+given[W: Writer] Base64Encoder[W]: Drop {
+
+    /// Finish pending output, panicking only when no caller remains to report
+    /// a failure.
+    drop(self): Void = {
+        if not self.failed and not self.finished and self.inner is .Some(_) then {
+            self.finish().unwrap();
+        };
+    };
 };

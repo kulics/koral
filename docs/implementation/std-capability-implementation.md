@@ -1,9 +1,10 @@
 # std capability implementation
 
-> > **Status**：S0、API-1 `SystemError` 与 P0.4 `std/cli` 已实施 · 2026-12-11
+> **Status**：S0、API-1 `SystemError`、P0.4 `std/cli` 与 PR-5 codec 契约已实施 · 2026-12-12
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
 > **当前范围**：`std/io` 的公开系统错误、系统调用失败迁移，以及
-> `std/cli` 的命令行 schema、reducer parse、help 与错误契约。
+> `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
+> codec 输入域、结构化错误、Base64/Hex 流式 adapter。
 
 ## 摘要
 
@@ -226,3 +227,73 @@ command，并在 wrap 时建立 action。`koral --help`、`koral build --help` �
 - 显式 rename import 只使原名 declaration 的 trait method face 可达。
 
 生成 API 页为 [`docs/api/std/cli.md`](../api/std/cli.md)。
+
+## PR-5：codec 契约与流式 Base64/Hex
+
+### 错误面
+
+五个 codec 共用“detail + byte position”形态：
+
+| 模块 | 错误类型 | position 含义 |
+|---|---|---|
+| JSON | `JsonError` | 原始输入 UTF-8 byte offset；JSONC 复用同一 offset 域 |
+| CSV | `CsvError` | 原始输入 UTF-8 byte offset；截断指 EOF |
+| Base64 | `Base64Error` | encoded input UTF-8 byte offset |
+| Hex | `HexError` | encoded input UTF-8 byte offset |
+| URL | `UrlError` | component/query 原始 UTF-8 byte offset |
+
+错误只包装 codec/domain 语法失败。流式 Base64/Hex 的底层 `Reader`/`Writer`
+错误直接保留为原始 `Error`，不会改写成 codec 错误。
+
+### 整块契约
+
+- **JSON**：严格 RFC 8259；top-level parse 必须消费到 EOF；duplicate key 为
+  last-value-wins；对象序列化按 key 字典序排序；array 保序；最大递归深度
+  256；没有额外 byte/string/number/item 上限。
+- **CSV**：输入接受 LF、CRLF 与裸 CR；空行跳过；strict quoting；输出统一
+  LF；字段仅在含 comma、quote、CR 或 LF 时加引号；没有 codec-specific
+  row/field/byte 上限。
+- **Base64**：standard 只接受 canonical padded；URL-safe 接受 canonical
+  padded 或 raw-unpadded；两者都拒绝字母表混用、空白、中间 padding 与
+  non-zero discarded bits；编码输出 canonical。
+- **Hex**：编码固定 lowercase；解码接受大小写、要求偶数长度，不跳过
+  whitespace 或 prefix；`dump_hex` 固定 16-byte row / lowercase offset。
+- **URL**：percent component 使用 RFC 3986 unreserved + `safe`；query 使用
+  form flavor 的 `+` space；`to_query` key 排序且 value 保序；没有额外
+  component/query 上限。
+
+### 流式 API
+
+PR-5 公开四个 adapter：
+
+```koral
+Base64Decoder[R: Reader].new(from: R)
+Base64Decoder[R: Reader].new_url(from: R)
+Base64Encoder[W: Writer].new(into: W)
+Base64Encoder[W: Writer].new_url(into: W, padding: Bool = true)
+
+HexDecoder[R: Reader].new(from: R)
+HexEncoder[W: Writer].new(into: W)
+```
+
+Decoder 实现 `Reader`，Encoder 实现 `Writer`。短读、短写必须循环处理；
+decoder 只保留未完成的 quartet/nibble，encoder 为 Base64 保留最多两字节
+原始 tail。Encoder 的 `flush` 不完成尾组；`finish` 发出 padding/tail 后再
+flush；`into_inner` 隐式 finish。重复成功 finish 是幂等的，finish 后 write
+返回错误。未显式 finish 且仍持有 wrapped writer 的 encoder 在 Drop 时完成；
+若此时失败则 panic，避免静默截断。
+
+JSON 的 token/state-machine API 与 CSV 的 record reader/writer 不在 PR-5
+公开。`JsonDecoder` / `JsonEncoder` / `CsvReader` / `CsvWriter` 名称留给独立
+API 审核；`Url` 留给 P1 完整 URL 类型。P1 HTTP 类型不占用这些名称。
+
+### 验证
+
+- Base64/Hex stream wrapper 覆盖 0–256 byte deterministic property round-trip、
+  arbitrary chunk boundaries、short reads/short writes、padded/raw URL tail、
+  malformed EOF、position、flush/finish/idempotence 与 finish 后 write。
+- CSV/URL 增加 deterministic randomized round-trip。
+- JSON 增加 canonical object-key output 回归。
+- 五个 structured error 的 payload accessor 与 source 契约单独钉住。
+
+生成 API 页覆盖 `docs/api/std/{base64,csv,hex,json,url}.md`。

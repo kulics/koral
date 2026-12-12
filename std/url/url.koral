@@ -24,7 +24,31 @@ using "std" { ... };
 // - to_query emits one `k=v` per value with keys in sorted order (the Go
 //   `url.Values.Encode` shape -- `Dict` iteration order is not stable), so
 //   its output is deterministic and re-parses to the same map.
+//
+// Decode positions are UTF-8 byte offsets in the original component/query
+// text. No whole-input or per-component codec limit is imposed; callers that
+// need a transfer budget own it outside these in-memory helpers.
 // ============================================================================
+
+/// A URL text decoding failure at an input byte offset.
+public type sendable UrlError(public detail: String, public position: Int);
+
+/// Exposes UrlError through the standard error surface.
+given UrlError: Error {
+
+    /// Return the codec diagnostic.
+    public message(self): String = self.detail;
+
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Formats a URL text decoding failure.
+given UrlError: ToString {
+
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String = self.message();
+};
 
 /// Is this byte an RFC 3986 unreserved character (ALPHA / DIGIT / - . _ ~)?
 private let percent_unreserved(b: UInt8): Bool = {
@@ -91,44 +115,122 @@ private let hex_digit(c: UInt8): Option[UInt] = {
     return Option[UInt].None();
 };
 
+private let is_utf8_continuation(b: UInt8): Bool = b >= UInt8(128) and b <= UInt8(191);
+
+/// Return the first invalid UTF-8 byte, or -1 for valid UTF-8.
+private let first_invalid_utf8(bytes: []UInt8): Int = {
+    let mutable i = 0;
+    while i < bytes.count() then {
+        let b0 = bytes[i];
+        if b0 < UInt8(128) then {
+            i += 1;
+            continue;
+        };
+        if b0 >= UInt8(194) and b0 <= UInt8(223) then {
+            if i + 1 >= bytes.count() then {
+                return i;
+            };
+            if not is_utf8_continuation(bytes[i + 1]) then {
+                return i + 1;
+            };
+            i += 2;
+            continue;
+        };
+        if b0 >= UInt8(224) and b0 <= UInt8(239) then {
+            if i + 2 >= bytes.count() then {
+                return i;
+            };
+            let b1 = bytes[i + 1];
+            let valid_second = if b0 == UInt8(224) then {
+                b1 >= UInt8(160) and b1 <= UInt8(191)
+            } else if b0 == UInt8(237) then {
+                b1 >= UInt8(128) and b1 <= UInt8(159)
+            } else {
+                is_utf8_continuation(b1)
+            };
+            if not valid_second then {
+                return i + 1;
+            };
+            if not is_utf8_continuation(bytes[i + 2]) then {
+                return i + 2;
+            };
+            i += 3;
+            continue;
+        };
+        if b0 >= UInt8(240) and b0 <= UInt8(244) then {
+            if i + 3 >= bytes.count() then {
+                return i;
+            };
+            let b1 = bytes[i + 1];
+            let valid_second = if b0 == UInt8(240) then {
+                b1 >= UInt8(144) and b1 <= UInt8(191)
+            } else if b0 == UInt8(244) then {
+                b1 >= UInt8(128) and b1 <= UInt8(143)
+            } else {
+                is_utf8_continuation(b1)
+            };
+            if not valid_second then {
+                return i + 1;
+            };
+            if not is_utf8_continuation(bytes[i + 2]) then {
+                return i + 2;
+            };
+            if not is_utf8_continuation(bytes[i + 3]) then {
+                return i + 3;
+            };
+            i += 4;
+            continue;
+        };
+        return i;
+    };
+    return 0 - 1;
+};
+
 /// Decode percent-escapes back into text (pure RFC 3986: `+` stays `+`).
 /// A `%` not followed by two hex digits is an error, and so are decoded
 /// bytes that are not UTF-8; the message says which and where.
 public let percent_decode(s: String): Result[String] = {
     let bytes = s.as_bytes();
     let mutable out = List[UInt8].new();
+    let origins = List[Int].new();
     let mutable i = 0;
     while i < bytes.count() then {
         let b = bytes[i];
         if b == 37 then {
             if i + 2 >= bytes.count() then {
                 return Result[String].Error(
-                    "percent_decode: truncated escape at offset \(i)",
+                    UrlError("percent_decode: truncated escape at offset \(i)", i),
                 );
             };
             let hi = hex_digit(bytes[i + 1]) or else {
                 return Result[String].Error(
-                    "percent_decode: invalid escape at offset \(i)",
+                    UrlError("percent_decode: invalid escape at offset \(i)", i),
                 );
             };
             let lo = hex_digit(bytes[i + 2]) or else {
                 return Result[String].Error(
-                    "percent_decode: invalid escape at offset \(i)",
+                    UrlError("percent_decode: invalid escape at offset \(i)", i),
                 );
             };
             out.push(UInt8((hi << 4) | lo));
+            origins.push(i);
             i += 3;
         } else {
             out.push(b);
+            origins.push(i);
             i += 1;
         };
     };
-    return when String.from_bytes(out.into_slice()) in {
-        .Ok(t) then Result[String].Ok(t),
-        .Error(_) then Result[String].Error(
-            "percent_decode: decoded bytes are not valid UTF-8",
-        ),
+    let invalid_at = out.borrow_slice((decoded) => first_invalid_utf8(decoded));
+    if invalid_at >= 0 then {
+        return Result[String].Error(
+            UrlError(
+                "percent_decode: decoded bytes are not valid UTF-8",
+                origins[invalid_at],
+            ),
+        );
     };
+    return Result[String].Ok(String.from_bytes(out.into_slice()).unwrap());
 };
 
 /// Query-string escaping (form flavor): a space becomes `+` and a literal
@@ -170,38 +272,42 @@ private let query_unescape(s: String, who: String, at: Int): Result[String] = {
     };
     let swapped = widened.into_slice();
     let mutable out = List[UInt8].new();
+    let origins = List[Int].new();
     i = 0;
     while i < swapped.count() then {
         let b = swapped[i];
         if b == 37 then {
             if i + 2 >= swapped.count() then {
                 return Result[String].Error(
-                    "\(who): truncated escape at offset \(at + i)",
+                    UrlError("\(who): truncated escape at offset \(at + i)", at + i),
                 );
             };
             let hi = hex_digit(swapped[i + 1]) or else {
                 return Result[String].Error(
-                    "\(who): invalid escape at offset \(at + i)",
+                    UrlError("\(who): invalid escape at offset \(at + i)", at + i),
                 );
             };
             let lo = hex_digit(swapped[i + 2]) or else {
                 return Result[String].Error(
-                    "\(who): invalid escape at offset \(at + i)",
+                    UrlError("\(who): invalid escape at offset \(at + i)", at + i),
                 );
             };
             out.push(UInt8((hi << 4) | lo));
+            origins.push(at + i);
             i += 3;
         } else {
             out.push(b);
+            origins.push(at + i);
             i += 1;
         };
     };
-    return when String.from_bytes(out.into_slice()) in {
-        .Ok(t) then Result[String].Ok(t),
-        .Error(_) then Result[String].Error(
-            "\(who): decoded bytes are not valid UTF-8",
-        ),
+    let invalid_at = out.borrow_slice((decoded) => first_invalid_utf8(decoded));
+    if invalid_at >= 0 then {
+        return Result[String].Error(
+            UrlError("\(who): decoded bytes are not valid UTF-8", origins[invalid_at]),
+        );
     };
+    return Result[String].Ok(String.from_bytes(out.into_slice()).unwrap());
 };
 
 /// Parse a query string (`a=1&b=2&b=3`) into a map. Splits on `&` then the
@@ -221,20 +327,17 @@ public let parse_query(s: String): Result[Dict[String, List[String]]] = {
                 let seg = String.from_bytes_lossy(seg_bytes);
                 let eq = seg.find("=") or else -1;
                 let key_raw = if eq >= 0 then seg.substring(0..<eq) else seg;
-                let val_raw = if eq >= 0 then seg.substring((eq + 1)..<seg.count()) else "";
-                let key = query_unescape(
-                    key_raw,
-                    "parse_query",
-                    seg_start,
-                ) or let e in {
-                    return Result[Dict[String, List[String]]].Error(e.message());
+                let val_raw = if eq >= 0 then seg.substring((eq + 1)..<seg.count())
+                else "";
+                let key = query_unescape(key_raw, "parse_query", seg_start) or let e in {
+                    return Result[Dict[String, List[String]]].Error(e);
                 };
                 let value = query_unescape(
                     val_raw,
                     "parse_query",
                     seg_start + if eq >= 0 then eq + 1 else 0,
                 ) or let e in {
-                    return Result[Dict[String, List[String]]].Error(e.message());
+                    return Result[Dict[String, List[String]]].Error(e);
                 };
                 when result.get(key) in {
                     .Some(values) then {

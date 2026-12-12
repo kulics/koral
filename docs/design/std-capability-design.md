@@ -1,9 +1,9 @@
 # Koral 标准库能力规划
 
-> **Status**：P0 planning；API-1/API-2 implemented · 2026-12-09
+> **Status**：P0 planning；API-1/API-2/PR-5 implemented · 2026-12-12
 > **范围**：标准库面向 Go / Python 式“自带电池”目标的能力边界、成熟度判据与 P0–P2 顺序。
 > **对应实现**：[std-capability-implementation.md](../implementation/std-capability-implementation.md)
->（S0 与 API-1 已实施；API-2 及后续公开面仍独立审核）。
+>（S0、API-1、API-2 与 PR-5 已实施；后续公开面仍独立审核）。
 > **相关约定**：API 形态与命名见 [`std-api-design.md`](std-api-design.md)，并发模型见
 > [`concurrency-design.md`](concurrency-design.md) 与
 > [`virtual-thread-design.md`](virtual-thread-design.md)。
@@ -547,11 +547,14 @@ P0 提交前应按以下小批次进行，每批保持可回滚、可生成、�
 
 ### PR-5：codec 契约与边界回归
 
-- [ ] 为 JSON/CSV/base64/hex/url 分别登记输入域、确定性、错误位置与资源限制。
-- [ ] 补 base64/csv/url 的边界、随机 round-trip 与 malformed 输入测试。
-- [ ] 定义流式 Reader/Writer API 是否进入 P1，以及已占用的类型名。
-- [ ] 确认 `std/url` 完整化不与 P1 HTTPS/HTTP 命名冲突。
-- [ ] 重新生成 API 文档。
+- [x] 为 JSON/CSV/base64/hex/url 分别登记输入域、确定性、错误位置与资源限制。
+- [x] 补 base64/csv/url 的边界、随机 round-trip 与 malformed 输入测试。
+- [x] 落地 Base64/Hex 的流式 Reader/Writer adapter。
+- [x] JSON 流式 API 延后到 P1；CSV 流式 API 留待独立消费者与 dialect 需求。
+- [x] 预留 `JsonDecoder` / `JsonEncoder` / `CsvReader` / `CsvWriter` / `Url`，
+  本 PR 不公开这些类型。
+- [x] 确认 `std/url` 完整化不与 P1 HTTPS/HTTP 命名冲突。
+- [x] 重新生成 API 文档。
 
 ### PR-6：文档与门禁收口
 
@@ -608,8 +611,9 @@ Koral 应先通过 HTTP/HTTPS 纵向链路建立 API 设计反馈，再扩张 P2
 
 ## 实施
 
-本文仍承载 Draft 状态的后续 P0/P1/P2 规划；API-1 与 API-2 是已批准并实施的例外。
-后续 PR-2–PR-6 仍按独立 API 审核实施，不从 API-1 隐式夹带其它公开面。
+本文仍承载 Draft 状态的后续 P0/P1/P2 规划；API-1、API-2 与 PR-5
+codec 契约是已批准并实施的例外。其余 PR 仍按独立 API 审核实施，
+不从既有 API 隐式夹带其它公开面。
 
 每个 PR 必须同时满足：
 

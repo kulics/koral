@@ -1,0 +1,200 @@
+// EXPECT: base64 stream standard ok
+// EXPECT: base64 stream url ok
+// EXPECT: base64 stream lifecycle ok
+// EXPECT: base64 stream errors ok
+
+using "std" { ... };
+using "std/io" { ByteBuffer, IoError, Reader, Writer };
+using "std/base64" { ... };
+
+type mutable ShortReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given ShortReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(min(self.chunk, into.count()), self.data.count() - self.cursor);
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+type mutable ShortWriter(storage: ByteBuffer, chunk: Int);
+
+given ShortWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(self.chunk, from.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+type FailingBase64Writer();
+
+given FailingBase64Writer: Writer {
+    public write(self, from: []UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.Other("base64 sink failed"));
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+let bytes_from_string(s: String): List[UInt8] = {
+    let out = List[UInt8].new();
+    out.push_slice(s.as_bytes());
+    return out;
+};
+
+let next_bytes(seed: UInt, length: Int): Pair[List[UInt8], UInt] = {
+    let out = List[UInt8].new();
+    let mutable state = seed;
+    for _ in 0..<length then {
+        state = (state * UInt(73) + UInt(41)) % UInt(256);
+        out.push(UInt8(state));
+    };
+    return Pair[List[UInt8], UInt](out, state);
+};
+
+let encode_standard(source: List[UInt8], step: Int): String = {
+    let storage = ByteBuffer.new();
+    let encoder = Base64Encoder[ShortWriter].new(ShortWriter(storage, max(1, step)));
+    let mutable at = 0;
+    while at < source.count() then {
+        let start = at;
+        let end = min(source.count(), start + step);
+        source.borrow_slice((bytes) => encoder.write(from = bytes[start..<end])).unwrap();
+        at = end;
+    };
+    encoder.finish().unwrap();
+    return storage.try_to_string().unwrap();
+};
+
+let encode_url(source: List[UInt8], padding: Bool, step: Int): String = {
+    let storage = ByteBuffer.new();
+    let encoder = Base64Encoder[ShortWriter].new_url(
+        ShortWriter(storage, max(1, step)),
+        padding = padding,
+    );
+    let mutable at = 0;
+    while at < source.count() then {
+        let start = at;
+        let end = min(source.count(), start + step);
+        source.borrow_slice((bytes) => encoder.write(from = bytes[start..<end])).unwrap();
+        at = end;
+    };
+    encoder.finish().unwrap();
+    return storage.try_to_string().unwrap();
+};
+
+let decode_standard(text: String, chunk: Int): List[UInt8] = {
+    let decoder = Base64Decoder[ShortReader].new(
+        ShortReader(bytes_from_string(text), 0, chunk),
+    );
+    return decoder.read_all().unwrap();
+};
+
+let decode_url(text: String, chunk: Int): List[UInt8] = {
+    let decoder = Base64Decoder[ShortReader].new_url(
+        ShortReader(bytes_from_string(text), 0, chunk),
+    );
+    return decoder.read_all().unwrap();
+};
+
+let main(): Int = {
+    let mutable state = UInt(7);
+    for length in 0..<257 then {
+        let generated = next_bytes(state, length);
+        let source = generated.first;
+        state = generated.second;
+        let standard = encode_standard(source, length % 11 + 1);
+        assert(
+            standard == source.borrow_slice((bytes) => encode_base64(bytes)),
+            "standard stream output",
+        );
+        let decoded = decode_standard(standard, length % 7 + 1);
+        assert(decoded == source, "standard stream round trip");
+    };
+    println("base64 stream standard ok");
+
+    state = UInt(19);
+    for length in 0..<257 then {
+        let generated = next_bytes(state, length);
+        let source = generated.first;
+        state = generated.second;
+        let padded = encode_url(source, true, length % 9 + 1);
+        let raw = encode_url(source, false, length % 13 + 1);
+        assert(
+            padded == source.borrow_slice((bytes) => encode_base64_url(bytes)),
+            "url padded stream output",
+        );
+        assert(
+            raw == source.borrow_slice(
+                (bytes) => encode_base64_url(bytes, padding = false),
+            ),
+            "url raw stream output",
+        );
+        assert(decode_url(padded, length % 5 + 1) == source, "url padded round trip");
+        assert(decode_url(raw, length % 6 + 1) == source, "url raw round trip");
+    };
+    println("base64 stream url ok");
+
+    let storage = ByteBuffer.new();
+    let encoder = Base64Encoder[ShortWriter].new_url(
+        ShortWriter(storage, 1),
+        padding = false,
+    );
+    assert(encoder.write(from = "f".as_bytes()).unwrap() == 1, "one source byte");
+    encoder.flush().unwrap();
+    assert(storage.try_to_string().unwrap() == "", "flush withholds raw tail");
+    encoder.finish().unwrap();
+    assert(storage.try_to_string().unwrap() == "Zg", "finish emits raw tail");
+    encoder.finish().unwrap();
+    when encoder.write(from = "x".as_bytes()) in {
+        .Ok(_) then assert(false, "write after finish"),
+        .Error(_) then {},
+    };
+    println("base64 stream lifecycle ok");
+
+    let bad_std = Base64Decoder[ShortReader].new(
+        ShortReader(bytes_from_string("Zg=A"), 0, 1),
+    );
+    when bad_std.read_all() in {
+        .Ok(_) then assert(false, "malformed standard accepted"),
+        .Error(e) then assert(
+            e.message().contains("offset 2"),
+            "malformed standard position",
+        ),
+    };
+    let bad_url = Base64Decoder[ShortReader].new_url(
+        ShortReader(bytes_from_string("Zh"), 0, 1),
+    );
+    when bad_url.read_all() in {
+        .Ok(_) then assert(false, "non-zero URL tail accepted"),
+        .Error(e) then assert(e.message().contains("offset 1"), "malformed URL position"),
+    };
+    let prefix = Base64Decoder[ShortReader].new(
+        ShortReader(bytes_from_string("QUJD!!!!"), 0, 8),
+    );
+    let prefix_buffer = make_bytes(4);
+    assert(prefix.read(into = prefix_buffer).unwrap() == 3, "valid base64 prefix");
+    when prefix.read(into = prefix_buffer) in {
+        .Ok(_) then assert(false, "terminal base64 error hidden"),
+        .Error(e) then assert(e.message().contains("offset 4"), "deferred base64 error"),
+    };
+    let failed_encoder = Base64Encoder[FailingBase64Writer].new(FailingBase64Writer());
+    assert(
+        failed_encoder.write(from = "abc".as_bytes()).is_error(),
+        "base64 write failure",
+    );
+    assert(failed_encoder.flush().is_error(), "base64 flush remembers failure");
+    println("base64 stream errors ok");
+    return 0;
+};

@@ -36,7 +36,24 @@ public let to_query(query: Dict[String, List[String]]): String;
 (none)
 
 ## Types
-(none)
+```koral
+/// A URL text decoding failure at an input byte offset.
+public type sendable UrlError(public detail: String, public position: Int);
+```
 
 ## Given Implementations
-(none)
+```koral
+/// Exposes UrlError through the standard error surface.
+given UrlError: Error {
+    /// Return the codec diagnostic.
+    public message(self): String;
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error];
+};
+
+/// Formats a URL text decoding failure.
+given UrlError: ToString {
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String;
+};
+```

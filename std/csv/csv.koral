@@ -8,8 +8,9 @@ using "std" { ... };
 // RFC 4180 with two documented relaxations on the way in and one choice on
 // the way out:
 //
-// - Input accepts either record separator (`\n` or `\r\n`); a trailing
-//   separator does not open an empty record; blank lines are skipped.
+// - Input accepts `\n`, `\r\n`, and a bare `\r`; a trailing separator does
+//   not open an empty record; blank lines are skipped. Position values in
+//   `CsvError` are UTF-8 byte offsets.
 // - Quoting is strict: inside a quoted field a `"` doubles to a literal
 //   quote and nothing else is special; outside, a `"` may only open a
 //   quoted field. Anything else says which and where.
@@ -17,8 +18,29 @@ using "std" { ... };
 //   contains a comma, a quote, CR or LF (embedded quotes double).
 //
 // Two free functions and nothing else, mirroring the codec family's
-// `parse_<fmt>`/`to_<fmt>` pair.
+// `parse_<fmt>`/`to_<fmt>` pair. There is no codec-specific row, field, or
+// byte limit; the String and List domains bound the operation.
 // ============================================================================
+
+/// A CSV decoding failure at an input byte offset.
+public type sendable CsvError(public detail: String, public position: Int);
+
+/// Exposes CsvError through the standard error surface.
+given CsvError: Error {
+
+    /// Return the parser diagnostic.
+    public message(self): String = self.detail;
+
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Formats a CSV decoding failure.
+given CsvError: ToString {
+
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String = self.message();
+};
 
 /// Parse one record starting at `start`. `None` runs out of input; a bad
 /// shape surfaces as a parse error through `csv_err`.
@@ -43,7 +65,10 @@ private let csv_parse_record(
             while not closed then {
                 if i >= count then {
                     return Result[Pair[List[String], Int]].Error(
-                        "parse_csv: unterminated quoted field starting at offset \(start)",
+                        CsvError(
+                            "parse_csv: unterminated quoted field starting at offset \(start)",
+                            count,
+                        ),
                     );
                 };
                 if input[i] == 34 then {
@@ -61,7 +86,10 @@ private let csv_parse_record(
             };
             if i < count and input[i] != 44 and input[i] != 10 and input[i] != 13 then {
                 return Result[Pair[List[String], Int]].Error(
-                    "parse_csv: unexpected character after closing quote at offset \(i)",
+                    CsvError(
+                        "parse_csv: unexpected character after closing quote at offset \(i)",
+                        i,
+                    ),
                 );
             };
         } else {
@@ -74,7 +102,10 @@ private let csv_parse_record(
                     closed = true;
                 } else if input[i] == 34 then {
                     return Result[Pair[List[String], Int]].Error(
-                        "parse_csv: unexpected quote in unquoted field at offset \(i)",
+                        CsvError(
+                            "parse_csv: unexpected quote in unquoted field at offset \(i)",
+                            i,
+                        ),
                     );
                 } else {
                     text.push_byte(input[i]);
@@ -130,7 +161,7 @@ public let parse_csv(s: String): Result[List[List[String]]] = {
                     i = pair.second;
                 },
                 .Error(e) then {
-                    return Result[List[List[String]]].Error(e.message());
+                    return Result[List[List[String]]].Error(e);
                 },
             };
         };

@@ -1,4 +1,5 @@
 using "std" { ... };
+using "std/io" { Reader, Writer, IoError };
 // ============================================================================
 // std.hex - Hexadecimal encoding
 // ============================================================================
@@ -10,11 +11,34 @@ using "std" { ... };
 // Python `bytes.hex`/`fromhex`) -- C# `Convert.ToHexString` emits uppercase and
 // .NET 9 added `ToHexStringLower` to undo it.
 //
-// Two free functions and nothing else: Koral has one byte container and no
-// fixed-size arrays, so the abstractions Rust's `hex` crate offers (`AsRef<[u8]>`,
-// `FromHex for [u8; N]`, `encode_to_slice`) have nothing here to abstract over.
-// They earn their keep when a second byte container or a `[u8; N]` appears.
+// Decode positions are UTF-8 byte offsets in the encoded text. Decoding accepts
+// only hexadecimal digits and even-length input; no whitespace or prefixes are
+// skipped. Stream wrappers retain only a pending nibble plus bounded buffers.
+// The whole-input and streaming APIs have no codec-specific byte limit.
+//
+// The module also provides streaming `HexDecoder` / `HexEncoder` wrappers
+// over the std.io Reader / Writer traits.
 // ============================================================================
+
+/// A hexadecimal decoding failure at an encoded-input byte offset.
+public type sendable HexError(public detail: String, public position: Int);
+
+/// Exposes HexError through the standard error surface.
+given HexError: Error {
+
+    /// Return the codec diagnostic.
+    public message(self): String = self.detail;
+
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Formats a hexadecimal decoding failure.
+given HexError: ToString {
+
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String = self.message();
+};
 
 /// The 16 lowercase hex digits, as a function: a module-level `let` must carry
 /// a function signature, so a constant table has nowhere to live at file scope.
@@ -60,7 +84,10 @@ public let decode_hex(s: String): Result[List[UInt8]] = {
     let runes = s.as_bytes();
     if runes.count() % 2 != 0 then {
         return Result[List[UInt8]].Error(
-            "decode_hex: odd-length input of \(runes.count()) characters",
+            HexError(
+                "decode_hex: odd-length input of \(runes.count()) characters",
+                runes.count(),
+            ),
         );
     };
 
@@ -69,12 +96,12 @@ public let decode_hex(s: String): Result[List[UInt8]] = {
     while i < runes.count() then {
         let hi = char_to_nibble(runes[i]) or else {
             return Result[List[UInt8]].Error(
-                "decode_hex: invalid hex digit at offset \(i)",
+                HexError("decode_hex: invalid hex digit at offset \(i)", i),
             );
         };
         let lo = char_to_nibble(runes[i + 1]) or else {
             return Result[List[UInt8]].Error(
-                "decode_hex: invalid hex digit at offset \(i + 1)",
+                HexError("decode_hex: invalid hex digit at offset \(i + 1)", i + 1),
             );
         };
         out[i / 2] = UInt8(((hi << 4) | lo));
@@ -156,4 +183,254 @@ public let dump_hex(bytes: []UInt8): String = {
         row += 1;
     };
     return out.to_string();
+};
+
+/// A streaming hexadecimal decoder that decodes across arbitrary Reader chunk
+/// boundaries and reports offsets in the encoded byte stream.
+public type mutable HexDecoder[R: Reader](
+    private mutable inner: Option[R],
+    private mutable pending: Option[UInt8],
+    private mutable pending_position: Int,
+    private mutable source_position: Int,
+    private mutable eof: Bool,
+    private mutable failed: Bool,
+    private mutable failure_detail: String,
+    private mutable failure_position: Int,
+);
+
+/// Creates HexDecoder values.
+given[R: Reader] HexDecoder[R] {
+
+    /// Wrap a Reader of hexadecimal ASCII bytes.
+    public new(from: R): HexDecoder[R] =
+        HexDecoder[R](Option[R].Some(from), Option[UInt8].None(), 0, 0, false, false, "", 0);
+
+    private inner_ref(self): R = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("HexDecoder: inner already taken"),
+    };
+
+    /// Return the number of encoded bytes consumed from the wrapped Reader.
+    public position(self): Int = self.source_position;
+
+    /// Return the wrapped reader. A pending high nibble is retained by this
+    /// decoder and is not pushed back into the wrapped Reader.
+    public into_inner(self): R = {
+        let inner = self.inner_ref();
+        self.inner = Option[R].None();
+        return inner;
+    };
+
+    private remember_failure(self, detail: String, position: Int): Void = {
+        self.failed = true;
+        self.failure_detail = detail;
+        self.failure_position = position;
+    };
+
+    private failure_error(self): Error =
+        HexError(self.failure_detail, self.failure_position);
+
+    private nibble(self, b: UInt8, at: Int): Result[UInt] = {
+        return when char_to_nibble(b) in {
+            .Some(v) then Result[UInt].Ok(v),
+            .None() then {
+                let error = HexError("decode_hex: invalid hex digit at offset \(at)", at);
+                self.remember_failure(error.detail, at);
+                Result[UInt].Error(error)
+            },
+        };
+    };
+};
+
+/// Reads through a HexDecoder.
+given[R: Reader] HexDecoder[R]: Reader {
+
+    /// Fill `into` with decoded bytes.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        if self.failed then {
+            return Result[Int].Error(self.failure_error());
+        };
+        if self.eof then {
+            return Result[Int].Ok(0);
+        };
+        let mutable output = 0;
+        let chunk = make_bytes(4096);
+        while output < into.count() and not self.eof then {
+            let remaining = into.count() - output;
+            let want = min(
+                chunk.count(),
+                remaining * 2 - if self.pending is .Some(_) then 1 else 0,
+            );
+            let n = self.inner_ref().read(into = chunk[0..<want]) or return;
+            if n < 0 or n > want then {
+                panic("HexDecoder: reader returned invalid byte count");
+            };
+            if n == 0 then {
+                self.eof = true;
+                if self.pending is .Some(_) then {
+                    let error = HexError(
+                        "decode_hex: odd-length input of \(self.source_position) characters at offset \(self.source_position)",
+                        self.source_position,
+                    );
+                    self.remember_failure(error.detail, self.source_position);
+                    if output > 0 then {
+                        return Result[Int].Ok(output);
+                    };
+                    return Result[Int].Error(error);
+                };
+                break;
+            };
+            let mutable i = 0;
+            while i < n and output < into.count() then {
+                let b = chunk[i];
+                let at = self.source_position;
+                self.source_position += 1;
+                when self.pending in {
+                    .Some(hi) then {
+                        let hi_value = when self.nibble(hi, self.pending_position) in {
+                            .Ok(value) then value,
+                            .Error(error) then {
+                                if output > 0 then {
+                                    return Result[Int].Ok(output);
+                                };
+                                return Result[Int].Error(error);
+                            },
+                        };
+                        let lo_value = when self.nibble(b, at) in {
+                            .Ok(value) then value,
+                            .Error(error) then {
+                                if output > 0 then {
+                                    return Result[Int].Ok(output);
+                                };
+                                return Result[Int].Error(error);
+                            },
+                        };
+                        into[output] = UInt8((hi_value << 4) | lo_value);
+                        output += 1;
+                        self.pending = Option[UInt8].None();
+                    },
+                    .None() then {
+                        self.pending = Option[UInt8].Some(b);
+                        self.pending_position = at;
+                    },
+                };
+                i += 1;
+            };
+            if i < n then {
+                panic("HexDecoder: internal over-read");
+            };
+        };
+        return Result[Int].Ok(output);
+    };
+};
+
+/// A streaming lowercase hexadecimal encoder.
+public type mutable HexEncoder[W: Writer](
+    private mutable inner: Option[W],
+    private mutable source_position: Int,
+    private mutable finished: Bool,
+    private mutable failed: Bool,
+    private mutable failure_detail: String,
+);
+
+/// Creates HexEncoder values.
+given[W: Writer] HexEncoder[W] {
+
+    /// Wrap a Writer and emit two lowercase hexadecimal characters per byte.
+    public new(into: W): HexEncoder[W] =
+        HexEncoder[W](Option[W].Some(into), 0, false, false, "");
+
+    private inner_ref(self): W = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("HexEncoder: inner already taken"),
+    };
+
+    /// Return the number of original bytes accepted by this encoder.
+    public position(self): Int = self.source_position;
+
+    private remember_failure(self, error: Error): Void = {
+        self.failed = true;
+        self.failure_detail = error.message();
+    };
+
+    private failure_error(self, fallback: String): Error =
+        IoError.Other(
+            if self.failure_detail.count() > 0 then self.failure_detail else fallback,
+        );
+
+    /// Flush the wrapped Writer. Repeated successful calls are harmless.
+    public finish(self): Result[Void] = {
+        if self.failed then {
+            return Result[Void].Error(
+                self.failure_error("HexEncoder: finish after error"),
+            );
+        };
+        self.inner_ref().flush() or let e in {
+            self.remember_failure(e);
+            return Result[Void].Error(e);
+        };
+        self.finished = true;
+        return Result[Void].Ok({});
+    };
+
+    /// Finish and return the wrapped Writer.
+    public into_inner(self): Result[W] = {
+        self.finish() or return;
+        let inner = self.inner_ref();
+        self.inner = Option[W].None();
+        return Result[W].Ok(inner);
+    };
+};
+
+/// Writes through a HexEncoder.
+given[W: Writer] HexEncoder[W]: Writer {
+
+    /// Encode original bytes; the returned count is not the encoded byte count.
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if self.failed then {
+            return Result[Int].Error(
+                self.failure_error("HexEncoder: write after error"),
+            );
+        };
+        if self.finished then {
+            return Result[Int].Error(IoError.Other("HexEncoder: write after finish"));
+        };
+        let encoded = make_byte_list(from.count() * 2);
+        for i in 0..<from.count() then {
+            let b = UInt(from[i]);
+            encoded[i * 2] = nibble_to_char(b >> 4);
+            encoded[i * 2 + 1] = nibble_to_char(b & 15);
+        };
+        self.inner_ref().write_all(from = encoded.into_slice()) or let e in {
+            self.remember_failure(e);
+            return Result[Int].Error(e);
+        };
+        self.source_position += from.count();
+        return Result[Int].Ok(from.count());
+    };
+
+    /// Flush the wrapped Writer.
+    public flush(self): Result[Void] = {
+        if self.failed then {
+            return Result[Void].Error(
+                self.failure_error("HexEncoder: flush after error"),
+            );
+        };
+        return self.inner_ref().flush();
+    };
+};
+
+/// Ensure HexEncoder completion never depends on an implicit allocation of
+/// pending codec state.
+given[W: Writer] HexEncoder[W]: Drop {
+
+    /// Flush the wrapped Writer when the encoder was not already finished.
+    drop(self): Void = {
+        if not self.failed and not self.finished and self.inner is .Some(_) then {
+            self.finish().unwrap();
+        };
+    };
 };

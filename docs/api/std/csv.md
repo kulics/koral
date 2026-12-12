@@ -26,7 +26,24 @@ public let to_csv(rows: []List[String]): String;
 (none)
 
 ## Types
-(none)
+```koral
+/// A CSV decoding failure at an input byte offset.
+public type sendable CsvError(public detail: String, public position: Int);
+```
 
 ## Given Implementations
-(none)
+```koral
+/// Exposes CsvError through the standard error surface.
+given CsvError: Error {
+    /// Return the parser diagnostic.
+    public message(self): String;
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error];
+};
+
+/// Formats a CSV decoding failure.
+given CsvError: ToString {
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String;
+};
+```

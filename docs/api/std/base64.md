@@ -38,7 +38,77 @@ public let decode_base64_url(s: String): Result[List[UInt8]];
 (none)
 
 ## Types
-(none)
+```koral
+/// A base64 decoding failure at an encoded-input byte offset.
+public type sendable Base64Error(public detail: String, public position: Int);
+
+/// A streaming base64 decoder. Each read consumes encoded bytes from the
+/// wrapped Reader and emits decoded bytes without retaining the whole input.
+public type mutable Base64Decoder[R: Reader];
+
+/// A streaming base64 encoder. `flush` writes complete groups; `finish`
+/// emits the partial final group and then flushes the wrapped Writer.
+public type mutable Base64Encoder[W: Writer];
+```
 
 ## Given Implementations
-(none)
+```koral
+/// Exposes Base64Error through the standard error surface.
+given Base64Error: Error {
+    /// Return the codec diagnostic.
+    public message(self): String;
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error];
+};
+
+/// Formats a base64 decoding failure.
+given Base64Error: ToString {
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String;
+};
+
+/// Creates standard and URL-safe Base64Decoder values.
+given[R: Reader] Base64Decoder[R] {
+    /// Decode canonical standard-alphabet, padded base64.
+    public new(from: R): Base64Decoder[R];
+    /// Decode URL-safe base64, accepting canonical padded or unpadded input.
+    public new_url(from: R): Base64Decoder[R];
+    /// Return the number of encoded bytes consumed from the wrapped Reader.
+    public position(self): Int;
+    /// Return the wrapped reader. Buffered encoded bytes remain in this decoder
+    /// and are deliberately not pushed back into the wrapped reader.
+    public into_inner(self): R;
+};
+
+/// Reads through a Base64Decoder.
+given[R: Reader] Base64Decoder[R]: Reader {
+    /// Fill `into` with decoded bytes.
+    public read(self, into: []mutable UInt8 =): Result[Int];
+};
+
+/// Creates standard and URL-safe Base64Encoder values.
+given[W: Writer] Base64Encoder[W] {
+    /// Encode using the standard alphabet and required padding.
+    public new(into: W): Base64Encoder[W];
+    /// Encode using the URL-safe alphabet, optionally omitting padding.
+    public new_url(into: W, padding: Bool = true): Base64Encoder[W];
+    /// Return the number of original bytes accepted by this encoder.
+    public position(self): Int;
+    /// Emit the final group and flush the wrapped Writer. Repeated successful
+    /// calls are harmless.
+    public finish(self): Result[Void];
+    /// Finish the stream and return the wrapped Writer.
+    public into_inner(self): Result[W];
+};
+
+/// Writes through a Base64Encoder.
+given[W: Writer] Base64Encoder[W]: Writer {
+    /// Accept original bytes; the returned count is not the encoded byte count.
+    public write(self, from: []UInt8 =): Result[Int];
+    /// Flush complete encoded groups without finalizing a partial input group.
+    public flush(self): Result[Void];
+};
+
+/// Prevent silently dropping a pending base64 tail.
+given[W: Writer] Base64Encoder[W]: Drop {};
+```

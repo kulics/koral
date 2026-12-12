@@ -35,7 +35,72 @@ public let dump_hex(bytes: []UInt8): String;
 (none)
 
 ## Types
-(none)
+```koral
+/// A hexadecimal decoding failure at an encoded-input byte offset.
+public type sendable HexError(public detail: String, public position: Int);
+
+/// A streaming hexadecimal decoder that decodes across arbitrary Reader chunk
+/// boundaries and reports offsets in the encoded byte stream.
+public type mutable HexDecoder[R: Reader];
+
+/// A streaming lowercase hexadecimal encoder.
+public type mutable HexEncoder[W: Writer];
+```
 
 ## Given Implementations
-(none)
+```koral
+/// Exposes HexError through the standard error surface.
+given HexError: Error {
+    /// Return the codec diagnostic.
+    public message(self): String;
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error];
+};
+
+/// Formats a hexadecimal decoding failure.
+given HexError: ToString {
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String;
+};
+
+/// Creates HexDecoder values.
+given[R: Reader] HexDecoder[R] {
+    /// Wrap a Reader of hexadecimal ASCII bytes.
+    public new(from: R): HexDecoder[R];
+    /// Return the number of encoded bytes consumed from the wrapped Reader.
+    public position(self): Int;
+    /// Return the wrapped reader. A pending high nibble is retained by this
+    /// decoder and is not pushed back into the wrapped Reader.
+    public into_inner(self): R;
+};
+
+/// Reads through a HexDecoder.
+given[R: Reader] HexDecoder[R]: Reader {
+    /// Fill `into` with decoded bytes.
+    public read(self, into: []mutable UInt8 =): Result[Int];
+};
+
+/// Creates HexEncoder values.
+given[W: Writer] HexEncoder[W] {
+    /// Wrap a Writer and emit two lowercase hexadecimal characters per byte.
+    public new(into: W): HexEncoder[W];
+    /// Return the number of original bytes accepted by this encoder.
+    public position(self): Int;
+    /// Flush the wrapped Writer. Repeated successful calls are harmless.
+    public finish(self): Result[Void];
+    /// Finish and return the wrapped Writer.
+    public into_inner(self): Result[W];
+};
+
+/// Writes through a HexEncoder.
+given[W: Writer] HexEncoder[W]: Writer {
+    /// Encode original bytes; the returned count is not the encoded byte count.
+    public write(self, from: []UInt8 =): Result[Int];
+    /// Flush the wrapped Writer.
+    public flush(self): Result[Void];
+};
+
+/// Ensure HexEncoder completion never depends on an implicit allocation of
+/// pending codec state.
+given[W: Writer] HexEncoder[W]: Drop {};
+```

@@ -137,9 +137,10 @@ given JsonValue {
     public get_field(self, key: String): Option[JsonValue];
     /// Return the element at `index`, or `None` when this is not an `Array` or the index is out of range.
     public get_element(self, index: Int): Option[JsonValue];
-    /// Format as JSON indented `indent` spaces per level (default 2), with
-    /// each array element and object entry on its own line. `indent` must be
-    /// at least 1 (panics otherwise). Panics with
+    /// Format as canonical JSON indented `indent` spaces per level (default 2),
+    /// with object keys lexicographically sorted and each array element or
+    /// object entry on its own line. `indent` must be at least 1 (panics
+    /// otherwise). Panics with
     /// `JSON error: maximum nesting depth exceeded` past `max_json_depth`.
     public to_string_pretty(self, indent: Int = 2): String;
 };
@@ -158,23 +159,27 @@ given JsonValue: Eq {
 given JsonValue {
     /// Parse one value from the prefix of `s`, returning the value and the
     /// byte length it occupied (whitespace after the value is NOT counted --
-    /// the caller decides what the next chunk starts at).
+    /// the caller decides what the next chunk starts at). Error positions are
+    /// UTF-8 byte offsets into `s`.
     public parse_prefix(s: String): Result[Pair[JsonValue, Int]];
     /// Parse one JSONC value: the JSON grammar plus `//` and `/* */`
     /// comments and trailing commas (the dialect is exactly those three
-    /// extensions; error positions refer to `s`).
+    /// extensions; error positions are UTF-8 byte offsets into `s`).
     public parse_jsonc(s: String): Result[JsonValue];
 };
 
 /// Implements `Parseable`, parsing one JSON value from a string.
 given JsonValue: Parseable {
-    /// Parse `s` as one JSON value, failing with a `JsonError` giving the message and position of the first problem.
+    /// Parse `s` as one complete RFC 8259 value. Duplicate object keys use
+    /// last-value-wins. Failures are `JsonError` values whose `position` is the
+    /// first problem's UTF-8 byte offset.
     public parse(s: String): Result[Self];
 };
 
-/// Implements `ToString`, formatting compact JSON.
+/// Implements `ToString`, formatting compact canonical JSON. Object keys are
+/// emitted in lexicographic order and arrays preserve their input order.
 given JsonValue: ToString {
-    /// Format as compact JSON with no whitespace.
+    /// Format compact canonical JSON with deterministic key order and no whitespace.
     public to_string(self): String;
 };
 ```

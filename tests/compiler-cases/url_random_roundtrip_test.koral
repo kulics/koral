@@ -1,0 +1,51 @@
+// EXPECT: url deterministic round trips ok
+
+using "std/url" { parse_query, to_query };
+using "std" { ... };
+
+let random_text(seed: UInt, width: Int): Pair[String, UInt] = {
+    let alphabet: List[String] = ["a", "z", "A", "Z", "0", "9", " ", "-", "_", "~", "+", "&", "=", "%", "é", "中"];
+    let mutable state = seed;
+    let out = StringBuilder.new();
+    let mutable taken = 0;
+    while taken < width then {
+        state = (state * UInt(73) + UInt(41)) % UInt(256);
+        let at = Int(state % UInt(alphabet.count()));
+        out.push_string(alphabet[at]);
+        taken += 1;
+    };
+    return Pair[String, UInt](out.to_string(), state);
+};
+
+let main(): Int = {
+    let mutable state = UInt(29);
+    for round in 0..<128 then {
+        let query = Dict[String, List[String]].new();
+        let key_count = round % 7 + 1;
+        for key_index in 0..<key_count then {
+            let generated_key = random_text(state, key_index % 5 + 1);
+            state = generated_key.second;
+            let key = "k\(round)-\(key_index)-" + generated_key.first;
+            let values = List[String].new();
+            let value_count = (round + key_index) % 4 + 1;
+            for value_index in 0..<value_count then {
+                let generated_value = random_text(
+                    state,
+                    (round + key_index + value_index) % 13,
+                );
+                values.push(generated_value.first);
+                state = generated_value.second;
+            };
+            query.insert(key, values);
+        };
+        let rendered = to_query(query);
+        let parsed = parse_query(rendered).unwrap();
+        for key in query.keys() then {
+            assert(parsed.get(key).unwrap() == query.get(key).unwrap(), "query value");
+        };
+        assert(parsed.count() == query.count(), "query key count");
+        assert(to_query(parsed) == rendered, "query canonical output");
+    };
+    println("url deterministic round trips ok");
+    return 0;
+};

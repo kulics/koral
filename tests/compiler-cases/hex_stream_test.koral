@@ -1,0 +1,124 @@
+// EXPECT: hex stream ok
+// EXPECT: hex stream lifecycle ok
+// EXPECT: hex stream errors ok
+
+using "std" { ... };
+using "std/io" { ByteBuffer, IoError, Reader, Writer };
+using "std/hex" { ... };
+
+type mutable TinyHexReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given TinyHexReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(min(self.chunk, into.count()), self.data.count() - self.cursor);
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+type mutable TinyHexWriter(storage: ByteBuffer, chunk: Int);
+
+given TinyHexWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(self.chunk, from.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+type FailingHexWriter();
+
+given FailingHexWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.Other("hex sink failed"));
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+let text_bytes(s: String): List[UInt8] = {
+    let out = List[UInt8].new();
+    out.push_slice(s.as_bytes());
+    return out;
+};
+
+let main(): Int = {
+    let mutable state = UInt(23);
+    for length in 0..<257 then {
+        let source = List[UInt8].new();
+        for _ in 0..<length then {
+            state = (state * UInt(73) + UInt(41)) % UInt(256);
+            source.push(UInt8(state));
+        };
+        let storage = ByteBuffer.new();
+        let encoder = HexEncoder[TinyHexWriter].new(
+            TinyHexWriter(storage, length % 5 + 1),
+        );
+        let mutable at = 0;
+        while at < source.count() then {
+            let start = at;
+            let end = min(source.count(), start + length % 7 + 1);
+            source.borrow_slice((bytes) => encoder.write(from = bytes[start..<end])).unwrap(
+            );
+            at = end;
+        };
+        encoder.finish().unwrap();
+        let encoded = storage.try_to_string().unwrap();
+        assert(
+            encoded == source.borrow_slice((bytes) => encode_hex(bytes)),
+            "stream encode",
+        );
+        let decoder = HexDecoder[TinyHexReader].new(
+            TinyHexReader(text_bytes(encoded), 0, length % 6 + 1),
+        );
+        let decoded = decoder.read_all().unwrap();
+        assert(decoded == source, "stream round trip");
+    };
+    println("hex stream ok");
+
+    let storage = ByteBuffer.new();
+    let encoder = HexEncoder[TinyHexWriter].new(TinyHexWriter(storage, 1));
+    encoder.write(from = "a".as_bytes()).unwrap();
+    encoder.flush().unwrap();
+    assert(storage.try_to_string().unwrap() == "61", "flush complete output");
+    encoder.finish().unwrap();
+    encoder.finish().unwrap();
+    when encoder.write(from = "b".as_bytes()) in {
+        .Ok(_) then assert(false, "write after finish"),
+        .Error(_) then {},
+    };
+    println("hex stream lifecycle ok");
+
+    let odd = HexDecoder[TinyHexReader].new(TinyHexReader(text_bytes("abc"), 0, 1));
+    when odd.read_all() in {
+        .Ok(_) then assert(false, "odd input accepted"),
+        .Error(e) then assert(e.message().contains("offset 3"), "odd tail position"),
+    };
+    let bad = HexDecoder[TinyHexReader].new(TinyHexReader(text_bytes("00g0"), 0, 1));
+    when bad.read_all() in {
+        .Ok(_) then assert(false, "bad digit accepted"),
+        .Error(e) then assert(e.message().contains("offset 2"), "bad digit position"),
+    };
+    let prefix = HexDecoder[TinyHexReader].new(TinyHexReader(text_bytes("000"), 0, 3));
+    let prefix_buffer = make_bytes(4);
+    assert(prefix.read(into = prefix_buffer).unwrap() == 1, "valid hex prefix");
+    when prefix.read(into = prefix_buffer) in {
+        .Ok(_) then assert(false, "terminal hex error hidden"),
+        .Error(e) then assert(e.message().contains("offset 3"), "deferred hex error"),
+    };
+    let failed_encoder = HexEncoder[FailingHexWriter].new(FailingHexWriter());
+    assert(failed_encoder.write(from = "a".as_bytes()).is_error(), "hex write failure");
+    assert(failed_encoder.flush().is_error(), "hex flush remembers failure");
+    println("hex stream errors ok");
+    return 0;
+};

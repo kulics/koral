@@ -38,15 +38,21 @@ private let parse_json_integer_literal(literal: String): Option[JsonValue] = {
         // arithmetic, and the one value at 2^63 is `Int.min_value()` taken
         // whole (there is no positive `Int(magnitude)` to negate there).
         if magnitude <= UInt(9223372036854775807) then {
-            return Option[JsonValue].Some(JsonValue.Number(JsonNumber.from_int(0 - Int(magnitude))));
+            return Option[JsonValue].Some(
+                JsonValue.Number(JsonNumber.from_int(0 - Int(magnitude))),
+            );
         };
         if magnitude == UInt(9223372036854775807) + UInt(1) then {
-            return Option[JsonValue].Some(JsonValue.Number(JsonNumber.from_int(Int.min_value())));
+            return Option[JsonValue].Some(
+                JsonValue.Number(JsonNumber.from_int(Int.min_value())),
+            );
         };
         return Option[JsonValue].None();
     };
     if magnitude <= UInt(9223372036854775807) then {
-        return Option[JsonValue].Some(JsonValue.Number(JsonNumber.from_int(Int(magnitude))));
+        return Option[JsonValue].Some(
+            JsonValue.Number(JsonNumber.from_int(Int(magnitude))),
+        );
     };
     return Option[JsonValue].Some(JsonValue.Number(JsonNumber.from_uint(magnitude)));
 };
@@ -522,9 +528,18 @@ given JsonParser {
                 .None() then {},
             };
         };
-        return .Ok(JsonValue.Number(JsonNumber.from_float(unsafe {
-            __koral_parse_float64(literal.borrow_ptr(), UInt(literal.count()))
-        })));
+        return .Ok(
+            JsonValue.Number(
+                JsonNumber.from_float(
+                    unsafe {
+                        __koral_parse_float64(
+                            literal.borrow_ptr(),
+                            UInt(literal.count()),
+                        )
+                    },
+                ),
+            ),
+        );
     };
 
     // --- Top-level value dispatch ---
@@ -624,7 +639,10 @@ private let strip_jsonc(input: String): Result[String] = {
             while not closed then {
                 if i >= count then {
                     return Result[String].Error(
-                        "parse_jsonc: unterminated block comment at offset \(i)",
+                        JsonError(
+                            "parse_jsonc: unterminated block comment at offset \(i)",
+                            i,
+                        ),
                     );
                 };
                 if bytes[i] == 42 and i + 1 < count and bytes[i + 1] == 47 then {
@@ -641,7 +659,9 @@ private let strip_jsonc(input: String): Result[String] = {
             // A trailing comma closes no field: `,` before only whitespace
             // and `]`/`}` becomes a space.
             let mutable j = i + 1;
-            while j < count and (bytes[j] == 32 or bytes[j] == 9 or bytes[j] == 10 or bytes[j] == 13) then {
+            while j < count and (bytes[j] == 32 or bytes[j] == 9 or bytes[j] == 10 or bytes[
+                j
+            ] == 13) then {
                 j += 1;
             };
             if j < count and (bytes[j] == 93 or bytes[j] == 125) then {
@@ -666,23 +686,22 @@ private let strip_jsonc(input: String): Result[String] = {
 given JsonValue {
     /// Parse one value from the prefix of `s`, returning the value and the
     /// byte length it occupied (whitespace after the value is NOT counted --
-    /// the caller decides what the next chunk starts at).
+    /// the caller decides what the next chunk starts at). Error positions are
+    /// UTF-8 byte offsets into `s`.
     public parse_prefix(s: String): Result[Pair[JsonValue, Int]] = {
         let mutable parser = JsonParser.new(s);
         let value = parser.parse_value(0) or let e in {
-            return Result[Pair[JsonValue, Int]].Error(e.message());
+            return Result[Pair[JsonValue, Int]].Error(e);
         };
-        return Result[Pair[JsonValue, Int]].Ok(
-            Pair[JsonValue, Int](value, parser.pos),
-        );
+        return Result[Pair[JsonValue, Int]].Ok(Pair[JsonValue, Int](value, parser.pos));
     };
 
     /// Parse one JSONC value: the JSON grammar plus `//` and `/* */`
     /// comments and trailing commas (the dialect is exactly those three
-    /// extensions; error positions refer to `s`).
+    /// extensions; error positions are UTF-8 byte offsets into `s`).
     public parse_jsonc(s: String): Result[JsonValue] = {
         let stripped = strip_jsonc(s) or let e in {
-            return Result[JsonValue].Error(e.message());
+            return Result[JsonValue].Error(e);
         };
         let mutable parser = JsonParser.new(stripped);
         let value = parser.parse_value(0) or return;
@@ -699,7 +718,9 @@ given JsonValue {
 /// Implements `Parseable`, parsing one JSON value from a string.
 given JsonValue: Parseable {
 
-    /// Parse `s` as one JSON value, failing with a `JsonError` giving the message and position of the first problem.
+    /// Parse `s` as one complete RFC 8259 value. Duplicate object keys use
+    /// last-value-wins. Failures are `JsonError` values whose `position` is the
+    /// first problem's UTF-8 byte offset.
     public parse(s: String): Result[Self] = {
         let mutable parser = JsonParser.new(s);
         let value = parser.parse_value(0) or return;

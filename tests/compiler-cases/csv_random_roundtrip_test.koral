@@ -1,0 +1,42 @@
+// EXPECT: csv deterministic round trips ok
+
+using "std/csv" { parse_csv, to_csv };
+using "std" { ... };
+
+let random_text(seed: UInt, length: Int): Pair[String, UInt] = {
+    let alphabet = "ab09 ,\"\r\n";
+    let out = StringBuilder.new();
+    let mutable state = seed;
+    for _ in 0..<length then {
+        state = (state * UInt(73) + UInt(41)) % UInt(256);
+        let at = Int(state % UInt(alphabet.count()));
+        out.push_byte(alphabet[at]);
+    };
+    return Pair[String, UInt](out.to_string(), state);
+};
+
+let main(): Int = {
+    let mutable state = UInt(11);
+    for round in 1..<129 then {
+        let rows = List[List[String]].new();
+        let row_count = round % 9;
+        for row_index in 0..<row_count then {
+            let row = List[String].new();
+            let field_count = row_index % 6 + 1;
+            for field_index in 0..<field_count then {
+                let generated = random_text(
+                    state,
+                    (round + row_index + field_index) % 17,
+                );
+                row.push(generated.first);
+                state = generated.second;
+            };
+            rows.push(row);
+        };
+        let rendered = rows.borrow_slice((records) => to_csv(records));
+        let parsed = parse_csv(rendered).unwrap();
+        assert(parsed == rows, "csv random round trip");
+    };
+    println("csv deterministic round trips ok");
+    return 0;
+};
