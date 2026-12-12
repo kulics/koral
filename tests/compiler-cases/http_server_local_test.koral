@@ -1,0 +1,248 @@
+// EXPECT: http server local ok
+
+using "std" { ... };
+using "std/async" { run_parallel_task };
+using "std/http" { ... };
+using "std/io" { Reader, Writer };
+using "std/net" { SocketAddr, TcpSocket, ToSocketAddr };
+using "std/sync" { AtomicBool };
+using "std/url" { Url };
+
+private type mutable OneChunkReader(mutable pending: Bool);
+
+given OneChunkReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if not self.pending then {
+            return Result[Int].Ok(0);
+        };
+        let bytes = "chunked upload".as_bytes();
+        let amount = min(into.count(), bytes.count());
+        for index in 0..<amount then {
+            into[index] = bytes[index];
+        };
+        self.pending = false;
+        return Result[Int].Ok(amount);
+    };
+};
+
+private let server_response(
+    context: HttpRequestContext,
+    request: HttpRequest,
+): Result[HttpResponse] = {
+    assert(context.request_id > UInt64(0), "request id starts at one");
+    assert(context.peer_addr.to_string().starts_with("127.0.0.1:"), "peer address");
+    let response = HttpResponse.new(
+        HttpStatus.new(
+            if request.url().path() == "/reset" then UInt16(205) else UInt16(200),
+        ).expect("server response status"),
+    );
+    response.set_header("X-Request-Id", context.request_id.to_string()).expect(
+        "server request id header",
+    );
+    when request.body() in {
+        .Some(body) then {
+            let bytes = body.read_all(max_bytes = 1024) or let error in {
+                return Result[HttpResponse].Error(error);
+            };
+            response.set_body(HttpBody.from_bytes(bytes));
+        },
+        .None() then {
+            response.set_body(
+                if request.url().path() == "/reset" then HttpBody.from_string("")
+                else HttpBody.from_string(request.url().path()),
+            );
+        },
+    };
+    return Result[HttpResponse].Ok(response);
+};
+
+private let read_response_headers(socket: TcpSocket): String = {
+    let buffer = make_bytes(1);
+    let out = List[UInt8].new();
+    while true then {
+        let n = socket.read(into = buffer).unwrap();
+        if n == 0 then {
+            break;
+        };
+        out.push(buffer[0]);
+        let text = out.borrow_slice((window) => String.from_bytes_lossy(window));
+        if text.contains("\r\n\r\n") then {
+            return text;
+        };
+    };
+    return out.borrow_slice((window) => String.from_bytes_lossy(window));
+};
+
+let main(): Int = {
+    let server = HttpServer.bind_with_config(
+        "127.0.0.1:0",
+        HttpServerConfig.new().max_headers(32).max_header_bytes(4096).request_timeout(
+            5s,
+        ).keepalive_timeout(500ms),
+    ).expect("bind server");
+    let addr = server.local_addr().expect("server local address");
+    assert(addr.to_string().starts_with("127.0.0.1:"), "local server address");
+    let slow_handler_entered = AtomicBool.new(false);
+    let serving = run_parallel_task(
+        () => server.serve(
+            (context, request) => {
+                if request.url().path() == "/slow" then {
+                    slow_handler_entered.store(true);
+                    sleep(200ms);
+                };
+                return server_response(context, request);
+            },
+        ),
+    );
+
+    let client = HttpClient.new();
+    let base = "http://" + addr.to_string();
+    let first = client.send(
+        HttpRequest.new(HttpMethod.Get(), Url.parse(base + "/first").expect("first URL")),
+        timeout = .Some(5s),
+    ).expect("first client send");
+    assert(
+        String.from_bytes_lossy(
+            first.body().read_all(max_bytes = 32).expect("first body").into_slice(),
+        ) == "/first",
+        "loopback response",
+    );
+    assert(first.headers().contains("X-Request-Id"), "handler context");
+
+    let fixed_upload = HttpRequest.new(
+        HttpMethod.Post(),
+        Url.parse(base + "/fixed").expect("fixed URL"),
+    );
+    fixed_upload.set_body(HttpBody.from_string("fixed upload")).expect(
+        "fixed request body",
+    );
+    fixed_upload.set_header("Expect", "100-continue").expect("expect header");
+    let fixed = client.send(fixed_upload, timeout = .Some(5s)).expect(
+        "fixed client send",
+    );
+    assert(
+        String.from_bytes_lossy(
+            fixed.body().read_all(max_bytes = 32).expect("fixed response body").into_slice(
+            ),
+        ) == "fixed upload",
+        "fixed-length request body",
+    );
+
+    let reset = client.send(
+        HttpRequest.new(HttpMethod.Get(), Url.parse(base + "/reset").expect("reset URL")),
+        timeout = .Some(5s),
+    ).expect("reset client send");
+    assert(reset.status().code() == UInt16(205), "205 final response");
+    assert(reset.headers().get("Content-Length").unwrap() == "0", "205 zero length");
+    assert(reset.body().read_all(max_bytes = 1).unwrap().is_empty(), "205 no body");
+
+    let bad_host = TcpSocket.connect(addr).expect("connect invalid host");
+    bad_host.write_all(from = "GET /bad-host HTTP/1.1\r\nHost: a b\r\n\r\n".as_bytes()).unwrap(
+    );
+    assert(
+        read_response_headers(bad_host).starts_with("HTTP/1.1 400 "),
+        "invalid Host authority rejected",
+    );
+
+    let unsupported_expect = TcpSocket.connect(addr).expect(
+        "connect unsupported expect",
+    );
+    unsupported_expect.write_all(
+        from = "POST /expect HTTP/1.1\r\nHost: \(addr)\r\nContent-Length: 0\r\nExpect: custom\r\n\r\n".as_bytes(
+        ),
+    ).unwrap();
+    assert(
+        read_response_headers(unsupported_expect).starts_with("HTTP/1.1 417 "),
+        "unsupported expectation rejected",
+    );
+
+    let upload = HttpRequest.new(
+        HttpMethod.Post(),
+        Url.parse(base + "/echo").expect("chunked URL"),
+    );
+    upload.set_body(
+        HttpBody.from_reader(OneChunkReader(true), content_length = Option[Int].None()),
+    ).expect("chunked request body");
+    let second = client.send(upload, timeout = .Some(5s)).expect("chunked client send");
+    assert(
+        String.from_bytes_lossy(
+            second.body().read_all(max_bytes = 32).expect("chunked response body").into_slice(
+            ),
+        ) == "chunked upload",
+        "streamed request body",
+    );
+
+    let pre_close_request = HttpRequest.new(
+        HttpMethod.Get(),
+        Url.parse(base + "/pre-close").expect("pre-close URL"),
+    );
+    pre_close_request.set_header("Connection", "close").expect("pre-close header");
+    let pre_closed = client.send(pre_close_request, timeout = .Some(5s)).expect(
+        "pre-close client send",
+    );
+    assert(
+        String.from_bytes_lossy(
+            pre_closed.body().read_all(max_bytes = 32).expect("pre-close response body").into_slice(
+            ),
+        ) == "/pre-close",
+        "pre-malformed connection close response",
+    );
+
+    let malformed = TcpSocket.connect(addr).expect("connect malformed request");
+    malformed.write_all(from = "GET /bad HTTP/1.1\r\nBroken Header\r\n\r\n".as_bytes()).unwrap(
+    );
+    let malformed_response = read_response_headers(malformed);
+    assert(
+        malformed_response.is_empty() or malformed_response.starts_with("HTTP/1.1 400 "),
+        "malformed connection rejected",
+    );
+
+    let close_request = HttpRequest.new(
+        HttpMethod.Get(),
+        Url.parse(base + "/close").expect("close URL"),
+    );
+    close_request.set_header("Connection", "close").expect("close header");
+    let closed = client.send(close_request, timeout = .Some(5s)).expect(
+        "close client send",
+    );
+    assert(
+        String.from_bytes_lossy(
+            closed.body().read_all(max_bytes = 32).expect("close response body").into_slice(
+            ),
+        ) == "/close",
+        "connection close response",
+    );
+
+    let slow_request = run_parallel_task[String](
+        () => {
+            let slow = HttpClient.new().send(
+                HttpRequest.new(
+                    HttpMethod.Get(),
+                    Url.parse(base + "/slow").expect("slow URL"),
+                ),
+                timeout = .Some(5s),
+            ).expect("slow client send");
+            return String.from_bytes_lossy(
+                slow.body().read_all(max_bytes = 32).expect("slow response body").into_slice(
+                ),
+            );
+        },
+    );
+    while not slow_handler_entered.load() then {
+        sleep(2ms);
+    };
+    assert(
+        server.shutdown(timeout = 10ms).is_error(),
+        "shutdown timeout while handler is active",
+    );
+    assert(
+        slow_request.wait().expect("slow request thread") == "/slow",
+        "in-flight request drains",
+    );
+    server.shutdown(timeout = 5s).expect("final server shutdown");
+    serving.wait().expect("server serve thread").expect("server serve result");
+    let second_shutdown = server.shutdown(timeout = 100ms);
+    assert(second_shutdown.is_ok(), "idempotent shutdown");
+    println("http server local ok");
+    return 0;
+};

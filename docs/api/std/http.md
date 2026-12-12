@@ -67,6 +67,16 @@ public type sendable HttpError;
 /// Immutable HTTP client policy.
 public type sendable HttpClientConfig;
 
+/// Per-request peer and monotonically increasing request identity.
+public type sendable HttpRequestContext(public peer_addr: SocketAddr, public request_id: UInt64);
+
+/// Immutable server parser and timeout policy.
+public type sendable HttpServerConfig;
+
+/// A shared HTTP/1.1 server handle. Concurrent use is synchronized by the
+/// listener, task pool, and atomic control state.
+public type unsafe sendable mutable HttpServer;
+
 /// A shared client handle with a per-origin idle connection pool.
 public type mutable HttpClient;
 ```
@@ -221,6 +231,22 @@ given HttpClientConfig {
     public tls_config(self, config: TlsClientConfig): HttpClientConfig;
 };
 
+/// Immutable HTTP server parser and connection timeout policy.
+given HttpServerConfig {
+    /// Use bounded headers, a 30-second request deadline, and a 30-second
+    /// keep-alive idle timeout.
+    public new(): HttpServerConfig;
+    /// Limit the number of request header fields.
+    public max_headers(self, count: Int): HttpServerConfig;
+    /// Limit total request-line and header bytes.
+    public max_header_bytes(self, bytes: Int): HttpServerConfig;
+    /// Bound server-owned request/response I/O. A synchronous handler or a
+    /// foreign body Reader is not preempted once already running.
+    public request_timeout(self, timeout: Duration): HttpServerConfig;
+    /// Limit the idle interval between requests on one persistent connection.
+    public keepalive_timeout(self, timeout: Duration): HttpServerConfig;
+};
+
 /// Client construction, request serialization, parsing, and pooling.
 given HttpClient {
     /// Create a client with default policy and an empty idle pool.
@@ -231,5 +257,19 @@ given HttpClient {
     public close_idle(self): Void;
     /// Send one HTTP/1.1 request under a total absolute deadline.
     public send(self, request: HttpRequest, timeout: Option[Duration] = .None()): Result[HttpResponse];
+};
+
+/// Bind, accept, route, and gracefully drain concurrent HTTP/1.1 connections.
+given HttpServer {
+    /// Bind using the default HTTP server policy.
+    public bind[T: ToSocketAddr](addr: T): Result[HttpServer];
+    /// Bind a listening socket and create its bounded concurrent worker pool.
+    public bind_with_config[T: ToSocketAddr](addr: T, config: HttpServerConfig): Result[HttpServer];
+    /// Return the bound listener address.
+    public local_addr(self): Result[SocketAddr];
+    /// Accept and concurrently serve HTTP/1.1 connections until shutdown.
+    public serve(self, handler: sendable (HttpRequestContext, HttpRequest) -> Result[HttpResponse]): Result[Void];
+    /// Stop accepting, reject further requests, and wait for active workers.
+    public shutdown(self, timeout: Duration =): Result[Void];
 };
 ```

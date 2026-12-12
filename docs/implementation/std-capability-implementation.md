@@ -1,8 +1,8 @@
 # std capability implementation
 
-> **Status**：P0 已完成；P1 `std/url`、客户端 `std/tls` / `std/http` 与 JSON streaming 已实施 · 2026-12-12
+> **Status**：P0 已完成；P1 `std/url`、`std/tls`、`std/http` client/server 与 JSON streaming 已实施 · 2026-12-12
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
-> **当前范围**：P1 `std/url` 的完整 URL 值、客户端 `std/tls` / `std/http`、带 deadline 的 DNS、
+> **当前范围**：P1 `std/url` 的完整 URL 值、客户端 `std/tls`、`std/http` client/server、带 deadline 的 DNS、
 > `std/io` 的公开系统错误、系统调用失败迁移、JSON token streaming，以及
 > `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
 > codec 输入域、结构化错误、Base64/Hex 流式 adapter、文档与验证收口。
@@ -24,12 +24,22 @@ IPv6 zone、端口错误、非法转义与双编译器回归。
 默认使用平台信任根、证书链与 hostname 验证；公开配置只新增 trust root 和
 ALPN order，没有关闭验证的入口。TLS server、客户端证书和会话复用仍未实现。
 
-首轮 `std/http` 只实现 client 与公开共享类型。`HttpMethod`、`HttpStatus`、
+首轮 `std/http` 实现 client、server 与公开共享类型。`HttpMethod`、`HttpStatus`、
 `HttpHeaders`、`HttpBody`、`HttpRequest`、`HttpResponse`、结构化 `HttpError`
 与 immutable `HttpClientConfig` 按设计冻结；client 只支持 `http` / `https`，
 HTTP/1.1、`Content-Length`、chunked、keep-alive pool 和 body streaming。连接由
 response body 一次性持有：body 耗尽后回池，未耗尽时 `close` 或 `Drop` 关闭
 连接，不对不受限 body 执行 drain。
+
+server 新增 `HttpRequestContext`、immutable `HttpServerConfig` 与共享
+`HttpServer`，通过既有 `TaskPool` 并发处理连接。parser 限制 header 行数与总
+bytes，严格支持 HTTP/1.1 `Content-Length` / chunked request body，并将 request
+body 保持为一次性 Reader；未消费完 body 的连接不会复用。response 按固定长度
+或 chunked 输出，`Connection: close` 与 server shutdown 都会关闭 keep-alive
+连接。`shutdown` 停止 accept，先中断空闲连接，再在总 timeout 内等待在途请求。
+server 的 request timeout 覆盖 std 拥有的 header/body/response I/O；同步
+handler 与任意 foreign Reader 进入调用后不可被抢占，只有调用返回后才能
+检查 deadline。
 
 client 从 `send` 入口建立一个绝对 `MonoTime` deadline，并把剩余时间依次传给
 bounded DNS、TCP connect、TLS handshake、socket read/write 和 response body。
@@ -37,7 +47,7 @@ DNS helper 采用后台 OS-thread resolver；系统 `getaddrinfo` 尚不可取�
 只保证调用方停止等待。HTTPS 通过既有 `TlsConnector` 和 `TcpSocket` transport，
 强制 ALPN `http/1.1`，不增加绕过证书验证的配置。
 
-HTTP server、redirect、cookie、proxy、compression、HTTP/2、middleware 与日志
+redirect、cookie、proxy、compression、TLS server、HTTP/2、middleware 与日志
 不在本次范围。
 
 ## P1 JSON streaming
@@ -112,6 +122,16 @@ chain 也由各自平台 API 返回。Windows 的 peer/ALPN/session 功能均不
 - HTTPS transport 由 TLS 与 HTTP 层各自的类型检查和既有 TLS local handshake
   测试覆盖；本次 HTTP loopback suite 没有引入本地 TLS server 证书 fixture，
   因此 HTTP client 目录不单独声明新的 HTTPS local runtime case。
+
+### P1 HTTP server 验证
+
+- `http_server_local_test.koral` 使用真实 loopback `HttpClient` 验证
+  `HttpServer` 绑定、handler context、固定与 chunked request body、response
+  serialization、keep-alive、显式 `Connection: close`、malformed connection
+  拒绝和幂等 graceful shutdown；
+- malformed request 路径停止连接，不把未消费的 request body 或 parser
+  remainder 误当作下一请求；
+- self-hosting compiler 与 frozen reference compiler 均纳入 focused suite。
 
 API-1 把 S0 建立的分类探针变成 `std/io` 的公开 `SystemErrorKind` /
 `SystemError`，并迁移系统标准库里所有直接返回 `last_error_message()` 的公开

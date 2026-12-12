@@ -1,12 +1,16 @@
 using "std" { ... };
+using "std/async" { TaskPool };
 using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
 using "std/net" {
     IpAddr,
     Shutdown,
     SocketAddr,
+    TcpListener,
     TcpSocket,
+    ToSocketAddr,
     try_lookup_host,
     };
+using "std/sync" { AtomicBool, AtomicUInt, Mutex };
 using "std/time" { MonoTime };
 using "std/tls" {
     TlsClientConfig,
@@ -107,6 +111,38 @@ public type sendable HttpClientConfig(
     private tls_policy: TlsClientConfig,
 );
 
+/// Per-request peer and monotonically increasing request identity.
+public type sendable HttpRequestContext(
+    public peer_addr: SocketAddr,
+    public request_id: UInt64,
+);
+
+/// Immutable server parser and timeout policy.
+public type sendable HttpServerConfig(
+    private header_count_limit: Int,
+    private header_byte_limit: Int,
+    private request_duration: Duration,
+    private keepalive_duration: Duration,
+);
+
+private type unsafe sendable mutable HttpServerControl(
+    private stopping: AtomicBool,
+    private serving: AtomicBool,
+    private request_counter: AtomicUInt,
+    private connection_counter: AtomicUInt,
+    private connection_mutex: Mutex,
+    private mutable connections: List[Pair[UInt, Pair[TcpSocket, AtomicBool]]],
+);
+
+/// A shared HTTP/1.1 server handle. Concurrent use is synchronized by the
+/// listener, task pool, and atomic control state.
+public type unsafe sendable mutable HttpServer(
+    private listener: TcpListener,
+    private config: HttpServerConfig,
+    private pool: TaskPool,
+    private control: HttpServerControl,
+);
+
 private type mutable HttpTlsTransport(
     private socket: TcpSocket,
     private mutable deadline: Option[MonoTime],
@@ -126,6 +162,30 @@ private type mutable HttpConnection(
 private type mutable HttpPoolEntry(
     private key: String,
     private connection: HttpConnection,
+);
+
+private type sendable HttpServerBodyFraming {
+    Fixed(),
+    Chunked(),
+    Closed(),
+};
+
+private type mutable HttpServerBodyState(
+    private connection: HttpConnection,
+    private mutable framing: HttpServerBodyFraming,
+    private mutable remaining: Int,
+    private mutable chunk_remaining: Int,
+    private mutable chunk_line_pending: Bool,
+    private mutable complete: Bool,
+    private deadline: Option[MonoTime],
+    private max_headers: Int,
+    private max_header_bytes: Int,
+);
+
+private type mutable HttpParsedRequest(
+    private request: HttpRequest,
+    private body_state: Option[HttpServerBodyState],
+    private keep_alive: Bool,
 );
 
 /// A shared client handle with a per-origin idle connection pool.
@@ -388,6 +448,7 @@ given HttpStatus {
         413 then "Content Too Large",
         414 then "URI Too Long",
         415 then "Unsupported Media Type",
+        417 then "Expectation Failed",
         429 then "Too Many Requests",
         500 then "Internal Server Error",
         501 then "Not Implemented",
@@ -966,6 +1027,99 @@ given HttpClientConfig {
         );
 };
 
+/// Immutable HTTP server parser and connection timeout policy.
+given HttpServerConfig {
+    /// Use bounded headers, a 30-second request deadline, and a 30-second
+    /// keep-alive idle timeout.
+    public new(): HttpServerConfig = HttpServerConfig(200, 65536, 30s, 30s);
+
+    /// Limit the number of request header fields.
+    public max_headers(self, count: Int): HttpServerConfig =
+        HttpServerConfig(
+            count,
+            self.header_byte_limit,
+            self.request_duration,
+            self.keepalive_duration,
+        );
+
+    /// Limit total request-line and header bytes.
+    public max_header_bytes(self, bytes: Int): HttpServerConfig =
+        HttpServerConfig(
+            self.header_count_limit,
+            bytes,
+            self.request_duration,
+            self.keepalive_duration,
+        );
+
+    /// Bound server-owned request/response I/O. A synchronous handler or a
+    /// foreign body Reader is not preempted once already running.
+    public request_timeout(self, timeout: Duration): HttpServerConfig =
+        HttpServerConfig(
+            self.header_count_limit,
+            self.header_byte_limit,
+            timeout,
+            self.keepalive_duration,
+        );
+
+    /// Limit the idle interval between requests on one persistent connection.
+    public keepalive_timeout(self, timeout: Duration): HttpServerConfig =
+        HttpServerConfig(
+            self.header_count_limit,
+            self.header_byte_limit,
+            self.request_duration,
+            timeout,
+        );
+};
+
+given HttpServerControl {
+    private register(self, socket: TcpSocket): UInt = {
+        let id = self.connection_counter.fetch_add(UInt(1));
+        self.connection_mutex.lock();
+        self.connections.push(
+            Pair[UInt, Pair[TcpSocket, AtomicBool]](
+                id,
+                Pair[TcpSocket, AtomicBool](socket, AtomicBool.new(false)),
+            ),
+        );
+        self.connection_mutex.unlock();
+        return id;
+    };
+
+    private set_active(self, id: UInt, active: Bool): Void = {
+        self.connection_mutex.lock();
+        for entry in self.connections then {
+            if entry.first == id then {
+                entry.second.second.store(active);
+                break;
+            };
+        };
+        self.connection_mutex.unlock();
+    };
+
+    private unregister(self, id: UInt): Void = {
+        self.connection_mutex.lock();
+        let mutable index = 0;
+        while index < self.connections.count() then {
+            if self.connections[index].first == id then {
+                self.connections.remove_at(index);
+                break;
+            };
+            index += 1;
+        };
+        self.connection_mutex.unlock();
+    };
+
+    private interrupt_idle(self): Void = {
+        self.connection_mutex.lock();
+        for entry in self.connections then {
+            if not entry.second.second.load() then {
+                let _ = entry.second.first.shutdown(Shutdown.Both());
+            };
+        };
+        self.connection_mutex.unlock();
+    };
+};
+
 given HttpConnection {
     private socket_ref(self): TcpSocket = when self.socket in {
         .Some(value) then value,
@@ -1244,6 +1398,154 @@ given HttpConnection {
         self.socket = Option[TcpSocket].None();
         self.buffer_start = 0;
         self.buffer_end = 0;
+    };
+
+    private close_after_write(self): Void = {
+        self.reusable = false;
+        when self.socket in {
+            .Some(socket) then {
+                let _ = socket.shutdown(Shutdown.Write());
+                let _ = socket.set_read_timeout(Option[Duration].Some(50ms));
+                let buffer = make_bytes(1024);
+                let mutable drained = 0;
+                while drained < 65536 then {
+                    let n = socket.read(into = buffer) or let _ in {
+                        break;
+                    };
+                    if n == 0 then {
+                        break;
+                    };
+                    drained += n;
+                };
+            },
+            .None() then {},
+        };
+    };
+};
+
+given HttpServerBodyState {
+    private fail(self, operation: String, detail: String): HttpError = {
+        self.framing = HttpServerBodyFraming.Closed();
+        return protocol_error(operation, detail);
+    };
+
+    private read_chunk_line(self): Result[Void] = {
+        let line = self.connection.read_line(self.deadline, 8192, "request chunk size") or let error in {
+            self.framing = HttpServerBodyFraming.Closed();
+            return Result[Void].Error(error);
+        };
+        let raw_size = when line.find(";") in {
+            .Some(index) then line.substring(0..<index),
+            .None() then line,
+        };
+        let text = trim_http_ows(raw_size);
+        if text.is_empty() then {
+            return Result[Void].Error(
+                self.fail("read request body", "empty chunk size"),
+            );
+        };
+        let mutable value = UInt64(0);
+        for byte in text.as_bytes() then {
+            let digit = if byte >= 48 and byte <= 57 then Int(byte) - 48
+            else if byte >= 65 and byte <= 70 then Int(byte) - 65 + 10
+            else if byte >= 97 and byte <= 102 then Int(byte) - 97 + 10 else -1;
+            if digit < 0 or value > (UInt64.max_value() - UInt64(digit)) / UInt64(16) then {
+                return Result[Void].Error(
+                    self.fail("read request body", "invalid hexadecimal chunk size"),
+                );
+            };
+            value = value * UInt64(16) + UInt64(digit);
+        };
+        if value > UInt64(Int.max_value()) then {
+            return Result[Void].Error(
+                self.fail("read request body", "chunk is too large"),
+            );
+        };
+        self.chunk_remaining = Int(value);
+        self.chunk_line_pending = false;
+        return Result[Void].Ok({});
+    };
+
+    private read_chunked(self, into: []mutable UInt8): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        while true then {
+            if self.chunk_line_pending then {
+                self.read_chunk_line() or return;
+                if self.chunk_remaining == 0 then {
+                    self.connection.read_trailers(
+                        self.deadline,
+                        self.max_headers,
+                        self.max_header_bytes,
+                    ) or let error in {
+                        self.framing = HttpServerBodyFraming.Closed();
+                        return Result[Int].Error(error);
+                    };
+                    self.complete = true;
+                    self.framing = HttpServerBodyFraming.Closed();
+                    return Result[Int].Ok(0);
+                };
+            };
+            let amount = min(into.count(), self.chunk_remaining);
+            let n = self.connection.read_into(into[0..<amount], self.deadline) or return;
+            if n == 0 then {
+                self.framing = HttpServerBodyFraming.Closed();
+                return Result[Int].Error(connection_closed_error("read request body"));
+            };
+            self.chunk_remaining -= n;
+            if self.chunk_remaining == 0 then {
+                let terminator = make_bytes(2);
+                self.connection.read_exact_bytes(
+                    terminator,
+                    self.deadline,
+                    "request chunk terminator",
+                ) or let error in {
+                    self.framing = HttpServerBodyFraming.Closed();
+                    return Result[Int].Error(error);
+                };
+                if terminator[0] != 13 or terminator[1] != 10 then {
+                    return Result[Int].Error(
+                        self.fail("read request body", "chunk data not followed by CRLF"),
+                    );
+                };
+                self.chunk_line_pending = true;
+            };
+            return Result[Int].Ok(n);
+        };
+        return Result[Int].Ok(0);
+    };
+
+    private read(self, into: []mutable UInt8): Result[Int] = {
+        if into.count() == 0 or self.complete then {
+            return Result[Int].Ok(0);
+        };
+        return when self.framing in {
+            .Fixed() then {
+                if self.remaining == 0 then {
+                    self.complete = true;
+                    self.framing = HttpServerBodyFraming.Closed();
+                    Result[Int].Ok(0)
+                } else {
+                    let amount = min(into.count(), self.remaining);
+                    let n = self.connection.read_into(into[0..<amount], self.deadline) or return;
+                    if n == 0 then {
+                        self.framing = HttpServerBodyFraming.Closed();
+                        return Result[Int].Error(
+                            connection_closed_error("read request body"),
+                        );
+                    };
+                    self.remaining -= n;
+                    if self.remaining == 0 then {
+                        self.complete = true;
+                        self.framing = HttpServerBodyFraming.Closed();
+                    };
+                    Result[Int].Ok(n)
+                }
+            },
+            .Chunked() then self.read_chunked(into),
+            .Closed() then Result[Int].Ok(0),
+        };
     };
 };
 
@@ -2052,6 +2354,900 @@ given HttpClient {
             };
         };
         return Result[HttpResponse].Ok(response);
+    };
+};
+
+private let connection_header_token(headers: HttpHeaders, token: String): Bool = {
+    return when headers.get("Connection") in {
+        .Some(value) then {
+            for item in value.to_ascii_lowercase().split(",") then {
+                if trim_http_ows(item) == token then {
+                    return true;
+                };
+            };
+            return false;
+        },
+        .None() then false,
+    };
+};
+
+private let parse_server_authority(host: String): Result[Url] = {
+    let authority = Url.parse("http://" + host) or let error in {
+        return Result[Url].Error(
+            http_error(
+                HttpErrorKind.Protocol(),
+                "parse Host authority",
+                error.message(),
+                source = Option[Error].Some(error),
+            ),
+        );
+    };
+    if authority.userinfo().is_some() or authority.host().is_none() or not authority.path(
+    ).is_empty() or authority.query().is_some() or authority.fragment().is_some() then {
+        return Result[Url].Error(
+            protocol_error(
+                "parse Host authority",
+                "Host must contain only a host and optional port",
+            ),
+        );
+    };
+    return Result[Url].Ok(authority);
+};
+
+private let parse_server_request_target(
+    method: HttpMethod,
+    target: String,
+    host: String,
+): Result[Url] = {
+    if target == "*" then {
+        if not (method is .Options()) then {
+            return Result[Url].Error(
+                protocol_error("parse request target", "asterisk-form requires OPTIONS"),
+            );
+        };
+        return Url.from_parts(path = "*");
+    };
+    if method is .Connect() then {
+        let authority = parse_server_authority(target) or return;
+        let has_explicit_port = if target.starts_with("[") then target.contains("]:")
+        else target.contains(":");
+        if not has_explicit_port or authority.port().is_none() or target.contains("@") then {
+            return Result[Url].Error(
+                protocol_error(
+                    "parse request target",
+                    "CONNECT target requires authority-form with a port",
+                ),
+            );
+        };
+        return Result[Url].Ok(authority);
+    };
+    if target.starts_with("/") then {
+        let query_at = target.find("?");
+        let path = when query_at in {
+            .Some(at) then target.substring(0..<at),
+            .None() then target,
+        };
+        let query = when query_at in {
+            .Some(at) then Option[String].Some(
+                target.substring(at + 1..<target.count()),
+            ),
+            .None() then Option[String].None(),
+        };
+        return Url.from_parts(path = path, query = query);
+    };
+    let absolute = Url.parse(target) or let error in {
+        return Result[Url].Error(
+            http_error(
+                HttpErrorKind.Protocol(),
+                "parse request target",
+                error.message(),
+                source = Option[Error].Some(error),
+            ),
+        );
+    };
+    let host_url = parse_server_authority(host) or return;
+    let scheme = absolute.scheme();
+    if scheme.is_none() or scheme.unwrap().to_ascii_lowercase() != "http" or absolute.host(
+    ).is_none() or absolute.userinfo().is_some() then {
+        return Result[Url].Error(
+            protocol_error(
+                "parse request target",
+                "request target must be origin-form or HTTP absolute-form",
+            ),
+        );
+    };
+    if absolute.host() != host_url.host() or absolute.effective_port() != host_url.effective_port(
+    ) then {
+        return Result[Url].Error(
+            protocol_error(
+                "parse request target",
+                "absolute-form authority differs from Host",
+            ),
+        );
+    };
+    return Result[Url].Ok(absolute);
+};
+
+private let parse_server_request(
+    config: HttpServerConfig,
+    connection: HttpConnection,
+    request_line: String,
+    deadline: Option[MonoTime],
+): Result[HttpParsedRequest] = {
+    let mutable total_header_bytes = request_line.count() + 2;
+    if total_header_bytes > config.header_byte_limit then {
+        return Result[HttpParsedRequest].Error(
+            header_limit_error("request line exceeds configured limit"),
+        );
+    };
+    let first_space = when request_line.find(" ") in {
+        .Some(index) then index,
+        .None() then return Result[HttpParsedRequest].Error(
+            protocol_error("parse request line", "missing method separator"),
+        ),
+    };
+    let second_space = when request_line.find(" ", from = first_space + 1) in {
+        .Some(index) then index,
+        .None() then return Result[HttpParsedRequest].Error(
+            protocol_error("parse request line", "missing request-target separator"),
+        ),
+    };
+    if request_line.find(" ", from = second_space + 1).is_some() then {
+        return Result[HttpParsedRequest].Error(
+            protocol_error("parse request line", "too many components"),
+        );
+    };
+    let method = HttpMethod.parse(request_line.substring(0..<first_space)) or let error in {
+        return Result[HttpParsedRequest].Error(error);
+    };
+    let target = request_line.substring(first_space + 1..<second_space);
+    if target.is_empty() or target.contains("#") then {
+        return Result[HttpParsedRequest].Error(
+            protocol_error("parse request line", "invalid request target"),
+        );
+    };
+    let version = request_line.substring(second_space + 1..<request_line.count());
+    if version != "HTTP/1.1" then {
+        return Result[HttpParsedRequest].Error(
+            protocol_error("parse request line", "only HTTP/1.1 is supported"),
+        );
+    };
+    let headers = HttpHeaders.new();
+    let mutable header_count = 0;
+    while true then {
+        let line = connection.read_line(
+            deadline,
+            config.header_byte_limit,
+            "read request headers",
+        ) or return;
+        if line.is_empty() then {
+            break;
+        };
+        header_count += 1;
+        total_header_bytes += line.count() + 2;
+        if header_count > config.header_count_limit or total_header_bytes > config.header_byte_limit then {
+            return Result[HttpParsedRequest].Error(
+                header_limit_error("request headers exceed configured limits"),
+            );
+        };
+        if line.starts_with(" ") or line.starts_with("\t") then {
+            return Result[HttpParsedRequest].Error(
+                protocol_error(
+                    "parse request headers",
+                    "obsolete folded headers are not permitted",
+                ),
+            );
+        };
+        let colon = when line.find(":") in {
+            .Some(index) then index,
+            .None() then return Result[HttpParsedRequest].Error(
+                protocol_error("parse request headers", "missing ':'"),
+            ),
+        };
+        headers.append(
+            line.substring(0..<colon),
+            trim_http_ows(line.substring(colon + 1..<line.count())),
+        ) or let error in {
+            return Result[HttpParsedRequest].Error(
+                http_error(
+                    HttpErrorKind.Protocol(),
+                    "parse request headers",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
+            );
+        };
+    };
+
+    let hosts = headers.get_all("Host");
+    if hosts.count() != 1 or hosts[0].is_empty() then {
+        return Result[HttpParsedRequest].Error(
+            protocol_error(
+                "parse request headers",
+                "HTTP/1.1 request requires exactly one non-empty Host",
+            ),
+        );
+    };
+    parse_server_authority(hosts[0]) or return;
+    let url = parse_server_request_target(method, target, hosts[0]) or return;
+    if headers.contains("Transfer-Encoding") and headers.contains("Content-Length") then {
+        return Result[HttpParsedRequest].Error(
+            protocol_error(
+                "parse request framing",
+                "both Content-Length and Transfer-Encoding are present",
+            ),
+        );
+    };
+
+    let mutable request_body = Option[HttpBody].None();
+    let mutable body_state = Option[HttpServerBodyState].None();
+    when headers.get("Transfer-Encoding") in {
+        .Some(value) then {
+            let parts = value.to_ascii_lowercase().split(",");
+            let mutable last = "";
+            let mutable count = 0;
+            for part in parts then {
+                last = trim_http_ows(part);
+                count += 1;
+            };
+            if count != 1 or last != "chunked" then {
+                return Result[HttpParsedRequest].Error(
+                    protocol_error(
+                        "parse request framing",
+                        "only chunked request transfer is supported",
+                    ),
+                );
+            };
+            let state = HttpServerBodyState(
+                connection,
+                HttpServerBodyFraming.Chunked(),
+                0,
+                0,
+                true,
+                false,
+                deadline,
+                config.header_count_limit,
+                config.header_byte_limit,
+            );
+            request_body = Option[HttpBody].Some(
+                HttpBody(
+                    Option[([]mutable UInt8) -> Result[Int]].Some(
+                        (into) => state.read(into),
+                    ),
+                    Option[HttpConnection].None(),
+                    Option[HttpClient].None(),
+                    HttpBodyFraming.Stream(),
+                    0,
+                    0,
+                    false,
+                    Option[Int].None(),
+                    deadline,
+                    false,
+                ),
+            );
+            body_state = Option[HttpServerBodyState].Some(state);
+        },
+        .None() then {
+            let lengths = headers.get_all("Content-Length");
+            if lengths.count() > 0 then {
+                let mutable canonical = Option[Int].None();
+                for raw in lengths then {
+                    for piece in raw.split(",") then {
+                        let parsed = parse_positive_int(
+                            trim_http_ows(piece),
+                            "parse Content-Length",
+                        ) or return;
+                        when canonical in {
+                            .Some(existing) then if existing != parsed then {
+                                return Result[HttpParsedRequest].Error(
+                                    protocol_error(
+                                        "parse Content-Length",
+                                        "conflicting Content-Length values",
+                                    ),
+                                );
+                            },
+                            .None() then {
+                                canonical = Option[Int].Some(parsed);
+                            },
+                        };
+                    };
+                };
+                when canonical in {
+                    .Some(length) then {
+                        let state = HttpServerBodyState(
+                            connection,
+                            HttpServerBodyFraming.Fixed(),
+                            length,
+                            0,
+                            false,
+                            length == 0,
+                            deadline,
+                            config.header_count_limit,
+                            config.header_byte_limit,
+                        );
+                        request_body = Option[HttpBody].Some(
+                            HttpBody(
+                                Option[([]mutable UInt8) -> Result[Int]].Some(
+                                    (into) => state.read(into),
+                                ),
+                                Option[HttpConnection].None(),
+                                Option[HttpClient].None(),
+                                HttpBodyFraming.Stream(),
+                                0,
+                                0,
+                                false,
+                                Option[Int].Some(length),
+                                deadline,
+                                length == 0,
+                            ),
+                        );
+                        body_state = Option[HttpServerBodyState].Some(state);
+                    },
+                    .None() then return Result[HttpParsedRequest].Error(
+                        protocol_error("parse Content-Length", "empty Content-Length"),
+                    ),
+                };
+            };
+        },
+    };
+
+    let request = HttpRequest(method, url, headers, request_body);
+    return Result[HttpParsedRequest].Ok(
+        HttpParsedRequest(
+            request,
+            body_state,
+            not connection_header_token(headers, "close"),
+        ),
+    );
+};
+
+private let server_error_status(error: Error): HttpStatus = {
+    if error is concrete: HttpError then {
+        return HttpStatus(
+            if concrete.kind() is .HeaderLimit() then UInt16(431)
+            else if concrete.kind() is .Timeout() then UInt16(408)
+            else if concrete.kind() is .BodyLimit() then UInt16(413) else UInt16(400),
+        );
+    };
+    return HttpStatus(UInt16(400));
+};
+
+private let send_server_error(
+    connection: HttpConnection,
+    status: HttpStatus,
+    deadline: Option[MonoTime],
+): Void = {
+    let response = HttpResponse.new(status);
+    let _ = response.set_header("Connection", "close");
+    response.set_body(HttpBody.from_string(status.reason()));
+    let _ = serialize_server_response(
+        connection,
+        response,
+        HttpMethod.Get(),
+        false,
+        false,
+        deadline,
+    );
+};
+
+private let send_server_continue(
+    connection: HttpConnection,
+    deadline: Option[MonoTime],
+): Result[Void] =
+    connection.write_all_bytes(
+        "HTTP/1.1 100 Continue\r\n\r\n".as_bytes(),
+        deadline,
+        "write 100 Continue",
+    );
+
+private let serialize_server_response(
+    connection: HttpConnection,
+    response: HttpResponse,
+    method: HttpMethod,
+    request_keep_alive: Bool,
+    server_stopping: Bool,
+    deadline: Option[MonoTime],
+): Result[Bool] = {
+    let status = response.status();
+    let headers = response.headers();
+    if status.is_informational() then {
+        return Result[Bool].Error(
+            protocol_error(
+                "serialize server response",
+                "handler must return a final response",
+            ),
+        );
+    };
+    let no_body = method is .Head() or status.is_informational() or Int(status.code()) == 204 or Int(
+        status.code(),
+    ) == 205 or Int(status.code()) == 304;
+    if Int(status.code()) >= 200 and method is .Connect() then {
+        connection.discard();
+        return Result[Bool].Error(
+            protocol_error(
+                "serialize server response",
+                "successful CONNECT tunneling is not supported",
+            ),
+        );
+    };
+    let body = response.body();
+    let mutable keep_alive = request_keep_alive and not server_stopping and not connection_header_token(
+        headers,
+        "close",
+    );
+    if headers.contains("Transfer-Encoding") and headers.contains("Content-Length") then {
+        return Result[Bool].Error(
+            protocol_error(
+                "serialize server response",
+                "both Content-Length and Transfer-Encoding are present",
+            ),
+        );
+    };
+    if not keep_alive then {
+        headers.set("Connection", "close") or return;
+    };
+
+    let declared = body.content_length();
+    if no_body then {
+        headers.remove("Transfer-Encoding");
+        if Int(status.code()) == 205 then {
+            when declared in {
+                .Some(0) then {},
+                .Some(_) then return Result[Bool].Error(
+                    protocol_error(
+                        "serialize server response",
+                        "205 Reset Content requires a zero-length body",
+                    ),
+                ),
+                .None() then return Result[Bool].Error(
+                    protocol_error(
+                        "serialize server response",
+                        "205 Reset Content requires a known zero-length body",
+                    ),
+                ),
+            };
+            headers.set("Content-Length", "0") or return;
+        } else if Int(status.code()) == 204 or Int(status.code()) == 304 or status.is_informational(
+        ) then {
+            headers.remove("Content-Length");
+        };
+    } else {
+        when declared in {
+            .Some(length) then {
+                if length < 0 then {
+                    return Result[Bool].Error(
+                        http_error(
+                            HttpErrorKind.BodyLimit(),
+                            "serialize server response",
+                            "negative response Content-Length",
+                        ),
+                    );
+                };
+                if headers.contains("Transfer-Encoding") then {
+                    return Result[Bool].Error(
+                        protocol_error(
+                            "serialize server response",
+                            "known response body cannot use Transfer-Encoding",
+                        ),
+                    );
+                };
+                if headers.contains("Content-Length") then {
+                    let lengths = headers.get_all("Content-Length");
+                    if lengths.count() != 1 then {
+                        return Result[Bool].Error(
+                            protocol_error(
+                                "serialize server response",
+                                "multiple Content-Length fields",
+                            ),
+                        );
+                    };
+                    let manual = parse_positive_int(
+                        trim_http_ows(lengths[0]),
+                        "serialize Content-Length",
+                    ) or return;
+                    if manual != length then {
+                        return Result[Bool].Error(
+                            protocol_error(
+                                "serialize server response",
+                                "manual Content-Length differs from response body",
+                            ),
+                        );
+                    };
+                } else {
+                    headers.append("Content-Length", Int64(length).to_string()) or return;
+                };
+            },
+            .None() then {
+                if headers.contains("Content-Length") then {
+                    return Result[Bool].Error(
+                        protocol_error(
+                            "serialize server response",
+                            "unknown response body cannot declare Content-Length",
+                        ),
+                    );
+                };
+                when headers.get("Transfer-Encoding") in {
+                    .Some(value) then if not ascii_equal(trim_http_ows(value), "chunked") then {
+                        return Result[Bool].Error(
+                            protocol_error(
+                                "serialize server response",
+                                "only chunked response transfer is supported",
+                            ),
+                        );
+                    },
+                    .None() then headers.append("Transfer-Encoding", "chunked") or return,
+                };
+            },
+        };
+    };
+
+    let head = StringBuilder.new();
+    head.push_string("HTTP/1.1 ");
+    head.push_string(UInt64(status.code()).to_string());
+    head.push_byte(32);
+    head.push_string(status.reason());
+    head.push_string("\r\n");
+    for pair in headers.pairs() then {
+        head.push_string(pair.first);
+        head.push_string(": ");
+        head.push_string(pair.second);
+        head.push_string("\r\n");
+    };
+    head.push_string("\r\n");
+    connection.write_all_bytes(
+        head.to_string().as_bytes(),
+        deadline,
+        "write HTTP response headers",
+    ) or return;
+
+    if no_body then {
+        let _ = body.close();
+        return Result[Bool].Ok(keep_alive);
+    };
+    let buffer = make_bytes(8192);
+    let chunked = declared.is_none();
+    let mutable sent = 0;
+    while true then {
+        let amount = when declared in {
+            .Some(length) then min(buffer.count(), length - sent),
+            .None() then buffer.count(),
+        };
+        if amount == 0 then {
+            break;
+        };
+        let n = body.read(into = buffer[0..<amount]) or return;
+        if n == 0 then {
+            break;
+        };
+        sent += n;
+        if chunked then {
+            connection.write_all_bytes(
+                (format_hex_uint(Int64(n)) + "\r\n").as_bytes(),
+                deadline,
+                "write chunked response body",
+            ) or return;
+        };
+        connection.write_all_bytes(buffer[0..<n], deadline, "write HTTP response body") or return;
+        if chunked then {
+            connection.write_all_bytes(
+                "\r\n".as_bytes(),
+                deadline,
+                "write chunked response body",
+            ) or return;
+        };
+    };
+    when declared in {
+        .Some(length) then if sent != length then {
+            return Result[Bool].Error(
+                protocol_error(
+                    "write HTTP response body",
+                    "body ended before its declared Content-Length",
+                ),
+            );
+        },
+        .None() then connection.write_all_bytes(
+            "0\r\n\r\n".as_bytes(),
+            deadline,
+            "finish chunked response body",
+        ) or return,
+    };
+    body.close() or return;
+    return Result[Bool].Ok(keep_alive);
+};
+
+private let handle_server_connection(
+    socket: TcpSocket,
+    peer_addr: SocketAddr,
+    connection_id: UInt,
+    config: HttpServerConfig,
+    control: HttpServerControl,
+    handler: sendable (HttpRequestContext, HttpRequest) -> Result[HttpResponse],
+): Void = {
+    defer control.unregister(connection_id);
+    let connection = HttpConnection(
+        Option[TcpSocket].Some(socket),
+        Option[HttpTlsTransport].None(),
+        Option[TlsStream[HttpTlsTransport]].None(),
+        "",
+        make_byte_list(4096),
+        0,
+        0,
+        true,
+    );
+    let mutable first_request = true;
+    while not control.stopping.load() then {
+        let header_wait = if first_request then config.request_duration
+        else config.keepalive_duration;
+        let line_deadline = MonoTime.now().add(header_wait);
+        let request_line = connection.read_line(
+            Option[MonoTime].Some(line_deadline),
+            config.header_byte_limit,
+            "read HTTP request line",
+        ) or let _ in {
+            connection.discard();
+            return;
+        };
+        control.set_active(connection_id, true);
+        first_request = false;
+        let request_deadline = MonoTime.now().add(config.request_duration);
+        let parsed = parse_server_request(
+            config,
+            connection,
+            request_line,
+            Option[MonoTime].Some(request_deadline),
+        ) or let error in {
+            send_server_error(
+                connection,
+                server_error_status(error),
+                Option[MonoTime].Some(MonoTime.now().add(1s)),
+            );
+            connection.close_after_write();
+            return;
+        };
+        let expect = parsed.request.headers().get("Expect");
+        when expect in {
+            .Some(value) then {
+                let supported = ascii_equal(trim_http_ows(value), "100-continue") and parsed.request.body(
+                ).is_some();
+                if not supported then {
+                    send_server_error(
+                        connection,
+                        HttpStatus(UInt16(417)),
+                        Option[MonoTime].Some(MonoTime.now().add(1s)),
+                    );
+                    connection.close_after_write();
+                    return;
+                };
+                send_server_continue(connection, Option[MonoTime].Some(request_deadline)) or let _ in {
+                    connection.discard();
+                    return;
+                };
+            },
+            .None() then {},
+        };
+        let request_id = UInt64(control.request_counter.fetch_add(UInt(1)) + UInt(1));
+        let result = handler(HttpRequestContext(peer_addr, request_id), parsed.request);
+        let mutable body_consumed = true;
+        when parsed.body_state in {
+            .Some(state) then {
+                body_consumed = state.complete;
+            },
+            .None() then {},
+        };
+        let keep_after_request = parsed.keep_alive and body_consumed;
+        when result in {
+            .Error(_) then {
+                send_server_error(
+                    connection,
+                    HttpStatus(UInt16(500)),
+                    Option[MonoTime].Some(MonoTime.now().add(1s)),
+                );
+                connection.close_after_write();
+                return;
+            },
+            .Ok(response) then {
+                let keep_alive = serialize_server_response(
+                    connection,
+                    response,
+                    parsed.request.method(),
+                    keep_after_request,
+                    control.stopping.load(),
+                    Option[MonoTime].Some(request_deadline),
+                ) or let _ in {
+                    connection.discard();
+                    return;
+                };
+                if not keep_alive then {
+                    connection.close_after_write();
+                    return;
+                };
+                control.set_active(connection_id, false);
+            },
+        };
+    };
+    connection.discard();
+};
+
+/// Bind, accept, route, and gracefully drain concurrent HTTP/1.1 connections.
+given HttpServer {
+    /// Bind using the default HTTP server policy.
+    public bind[T: ToSocketAddr](addr: T): Result[HttpServer] =
+        HttpServer.bind_with_config(addr, HttpServerConfig.new());
+
+    /// Bind a listening socket and create its bounded concurrent worker pool.
+    public bind_with_config[T: ToSocketAddr](
+        addr: T,
+        config: HttpServerConfig,
+    ): Result[HttpServer] = {
+        if config.header_count_limit <= 0 or config.header_byte_limit <= 0 or config.request_duration.as_milliseconds(
+        ) < 0 or config.keepalive_duration.as_milliseconds() < 0 then {
+            return Result[HttpServer].Error(
+                http_error(
+                    HttpErrorKind.Other(),
+                    "configure HTTP server",
+                    "invalid limits or timeout",
+                ),
+            );
+        };
+        let listener = TcpListener.bind(addr) or let error in {
+            return Result[HttpServer].Error(
+                http_error(
+                    HttpErrorKind.Connect(),
+                    "bind HTTP server",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
+            );
+        };
+        return Result[HttpServer].Ok(
+            HttpServer(
+                listener,
+                config,
+                TaskPool.new(
+                    4,
+                    capacity = 256,
+                    item_stack_size = 512 * 1024,
+                    name = "http-server",
+                ),
+                HttpServerControl(
+                    AtomicBool.new(false),
+                    AtomicBool.new(false),
+                    AtomicUInt.new(0),
+                    AtomicUInt.new(0),
+                    Mutex.new(),
+                    List[Pair[UInt, Pair[TcpSocket, AtomicBool]]].new(),
+                ),
+            ),
+        );
+    };
+
+    /// Return the bound listener address.
+    public local_addr(self): Result[SocketAddr] = self.listener.local_addr();
+
+    /// Accept and concurrently serve HTTP/1.1 connections until shutdown.
+    public serve(
+        self,
+        handler: sendable (HttpRequestContext, HttpRequest) -> Result[HttpResponse],
+    ): Result[Void] = {
+        if self.control.stopping.load() then {
+            return Result[Void].Error(
+                http_error(
+                    HttpErrorKind.ServerClosed(),
+                    "serve HTTP server",
+                    "server is closed",
+                ),
+            );
+        };
+        if not self.control.serving.compare_exchange(expected = false, desired = true) then {
+            return Result[Void].Error(
+                http_error(
+                    HttpErrorKind.Other(),
+                    "serve HTTP server",
+                    "server is already serving",
+                ),
+            );
+        };
+        self.listener.set_accept_timeout(Option[Duration].Some(50ms)) or let error in {
+            self.control.serving.store(false);
+            return Result[Void].Error(error);
+        };
+        while not self.control.stopping.load() then {
+            let accepted = self.listener.accept();
+            when accepted in {
+                .Error(error) then {
+                    if self.control.stopping.load() or is_timeout_error(error) then {
+                        continue;
+                    };
+                    self.control.serving.store(false);
+                    return Result[Void].Error(
+                        http_error(
+                            HttpErrorKind.Connect(),
+                            "accept HTTP connection",
+                            error.message(),
+                            source = Option[Error].Some(error),
+                        ),
+                    );
+                },
+                .Ok(pair) then {
+                    if self.control.stopping.load() then {
+                        let _ = pair.first.shutdown(Shutdown.Both());
+                        break;
+                    };
+                    let socket = pair.first;
+                    let peer = pair.second;
+                    let config = self.config;
+                    let control = self.control;
+                    let connection_id = control.register(socket);
+                    self.pool.run(
+                        () => handle_server_connection(
+                            socket,
+                            peer,
+                            connection_id,
+                            config,
+                            control,
+                            handler,
+                        ),
+                        name = "http-connection",
+                    ) or let error in {
+                        control.unregister(connection_id);
+                        let _ = socket.shutdown(Shutdown.Both());
+                        self.control.serving.store(false);
+                        return Result[Void].Error(
+                            http_error(
+                                HttpErrorKind.ServerClosed(),
+                                "schedule HTTP connection",
+                                error.message(),
+                                source = Option[Error].Some(error),
+                            ),
+                        );
+                    };
+                },
+            };
+        };
+        self.control.serving.store(false);
+        return Result[Void].Ok({});
+    };
+
+    /// Stop accepting, reject further requests, and wait for active workers.
+    public shutdown(self, timeout: Duration =): Result[Void] = {
+        if timeout.as_milliseconds() < 0 then {
+            return Result[Void].Error(
+                http_error(
+                    HttpErrorKind.Other(),
+                    "shutdown HTTP server",
+                    "negative timeout",
+                ),
+            );
+        };
+        let deadline = MonoTime.now().add(timeout);
+        self.control.stopping.store(true);
+        self.pool.close();
+        self.control.interrupt_idle();
+        let remaining = MonoTime.now().duration_to(deadline);
+        let wait_duration = if remaining.as_milliseconds() <= 0 then 0ms else remaining;
+        if not self.pool.try_wait(timeout = wait_duration) then {
+            return Result[Void].Error(
+                http_error(
+                    HttpErrorKind.Timeout(),
+                    "shutdown HTTP server",
+                    "active connections did not drain before timeout",
+                ),
+            );
+        };
+        while self.control.serving.load() then {
+            let now_remaining = MonoTime.now().duration_to(deadline);
+            if now_remaining.as_milliseconds() <= 0 then {
+                return Result[Void].Error(
+                    http_error(
+                        HttpErrorKind.Timeout(),
+                        "shutdown HTTP server",
+                        "accept loop did not stop before timeout",
+                    ),
+                );
+            };
+            sleep(if now_remaining < 1ms then now_remaining else 1ms);
+        };
+        return Result[Void].Ok({});
     };
 };
 
