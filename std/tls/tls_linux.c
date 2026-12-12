@@ -72,11 +72,24 @@ static X509 *certificate_from_bytes(const uint8_t *bytes, size_t length) {
 int __koral_tls_certificate_to_der(
     const uint8_t *bytes,
     size_t length,
+    int32_t encoding,
     uint8_t *out,
     size_t out_capacity,
     size_t *out_length
 ) {
-    X509 *certificate = certificate_from_bytes(bytes, length);
+    X509 *certificate = NULL;
+    BIO *bio = BIO_new_mem_buf(bytes, (int)length);
+    if (bio) {
+        if (encoding == 1) {
+            certificate = length >= 5 && memcmp(bytes, "-----", 5) == 0
+                ? PEM_read_bio_X509(bio, NULL, NULL, NULL)
+                : NULL;
+        } else if (encoding == 0) {
+            const unsigned char *cursor = bytes;
+            certificate = d2i_X509(NULL, &cursor, (long)length);
+        }
+        BIO_free(bio);
+    }
     if (!certificate) {
         set_openssl_error(NULL, 1, "OpenSSL rejected certificate");
         return -1;
@@ -369,6 +382,9 @@ int __koral_tls_session_alpn(
     size_t capacity,
     size_t *out_length
 ) {
+    if (!session) {
+        return -1;
+    }
     const unsigned char *selected = NULL;
     unsigned int length = 0;
     SSL_get0_alpn_selected(session->ssl, &selected, &length);
@@ -377,6 +393,7 @@ int __koral_tls_session_alpn(
         return 0;
     }
     if (length > capacity) {
+        set_openssl_error(session, 3, "TLS ALPN output buffer is too small");
         return -1;
     }
     memcpy(out, selected, length);
@@ -385,8 +402,15 @@ int __koral_tls_session_alpn(
 }
 
 int __koral_tls_session_peer_count(koral_tls_session *session) {
+    if (!session || !session->ssl) {
+        return -1;
+    }
     STACK_OF(X509) *certificates = SSL_get_peer_cert_chain(session->ssl);
-    return certificates ? sk_X509_num(certificates) : 0;
+    if (!certificates || sk_X509_num(certificates) == 0) {
+        set_openssl_error(session, 1, "OpenSSL did not provide a TLS peer chain");
+        return -1;
+    }
+    return sk_X509_num(certificates);
 }
 
 int __koral_tls_session_peer_der(
@@ -398,16 +422,25 @@ int __koral_tls_session_peer_der(
 ) {
     STACK_OF(X509) *certificates = SSL_get_peer_cert_chain(session->ssl);
     if (!certificates || index < 0 || index >= sk_X509_num(certificates)) {
+        set_openssl_error(session, 1, "OpenSSL returned an invalid TLS peer certificate index");
         return -1;
     }
     X509 *certificate = sk_X509_value(certificates, index);
     int required = i2d_X509(certificate, NULL);
     if (required < 0 || (size_t)required > capacity) {
+        set_openssl_error(
+            session,
+            1,
+            required > 0
+                ? "TLS peer certificate output buffer is too small"
+                : "OpenSSL could not encode the TLS peer certificate"
+        );
         return -1;
     }
     unsigned char *cursor = out;
     int encoded = i2d_X509(certificate, &cursor);
     if (encoded < 0) {
+        set_openssl_error(session, 1, "OpenSSL could not encode the TLS peer certificate");
         return -1;
     }
     *out_length = (size_t)encoded;

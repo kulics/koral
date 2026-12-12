@@ -39,22 +39,24 @@ public type sendable TlsError;
 public type sendable TlsClientConfig;
 
 /// A reusable client policy that creates TLS sessions.
-public type TlsConnector;
+public type sendable TlsConnector;
 
-/// A generic TLS byte stream over a caller-owned Reader/Writer transport.
-public type mutable TlsStream[T: Reader and Writer];
+/// A generic TLS connection over a caller-owned Reader/Writer transport.
+public type mutable TlsConnection[T: Reader and Writer];
 ```
 
 ## Given Implementations
 ```koral
 /// Parse, canonicalize, and inspect X.509 certificates.
 given TlsCertificate {
-    /// Parse one PEM-encoded X.509 certificate with the platform backend.
-    public from_pem(bytes: List[UInt8]): Result[TlsCertificate];
+    /// Parse one PEM-encoded X.509 certificate.
+    public from_pem(text: String): Result[TlsCertificate];
+    /// Parse one PEM-encoded X.509 certificate from bytes.
+    public from_pem_bytes(bytes: []UInt8): Result[TlsCertificate];
     /// Parse and canonicalize one DER-encoded X.509 certificate.
-    public from_der(bytes: List[UInt8]): Result[TlsCertificate];
-    /// Return a fresh copy of the certificate's canonical DER bytes.
-    public to_der(self): List[UInt8];
+    public from_der(bytes: []UInt8): Result[TlsCertificate];
+    /// Return the certificate's canonical DER bytes.
+    public der(self): FrozenList[UInt8];
 };
 
 /// Inspect TLS error categories and operation diagnostics.
@@ -80,46 +82,48 @@ given TlsClientConfig {
     /// Use the platform system roots with certificate and host verification enabled.
     public new(): TlsClientConfig;
     /// Add a platform-decoded trust root alongside the system roots.
-    public add_root(self, certificate: TlsCertificate): TlsClientConfig;
+    public with_root(self, certificate: TlsCertificate): TlsClientConfig;
     /// Set the offered ALPN protocols in preference order.
-    public set_alpn(self, protocols: List[String]): TlsClientConfig;
+    public with_alpn(self, protocols: []String): TlsClientConfig;
 };
 
-/// Create client TLS streams from immutable policy.
+/// Create client TLS connections from immutable policy.
 given TlsConnector {
-    /// Create a connector using the supplied policy.
-    public new(config: TlsClientConfig): TlsConnector;
+    /// Create a connector using the default client policy.
+    public new(): TlsConnector;
+    /// Create a connector using the supplied client policy.
+    public from_config(config: TlsClientConfig): TlsConnector;
     /// Handshake a TLS client session over `transport`.
     ///
     /// The deadline is checked between transport operations. It cannot cancel
     /// a native Reader/Writer call already blocked inside the supplied transport.
-    public connect[T: Reader and Writer](self, transport: T, server_name: String, timeout: Duration =): Result[TlsStream[T]];
+    public connect[T: Reader and Writer](self, transport: T, server_name: String, timeout: Duration =): Result[TlsConnection[T]];
 };
 
-/// Inspect, close, and transfer a connected TLS stream.
-given[T: Reader and Writer] TlsStream[T] {
-    /// Send TLS `close_notify` and flush ciphertext to the transport.
-    public close_notify(self): Result[Void];
+/// Inspect, close, and transfer a connected TLS connection.
+given[T: Reader and Writer] TlsConnection[T] {
+    /// Gracefully send TLS `close_notify` before the timeout expires.
+    public close(self, timeout: Duration =): Result[Void];
     /// Return the selected ALPN protocol, if any was negotiated.
     public alpn_protocol(self): Option[String];
-    /// Return the backend-reported peer certificate chain in handshake order.
+    /// Return the verified peer chain, ordered leaf first and then toward the trust anchor.
     public peer_certificates(self): FrozenList[TlsCertificate];
-    /// Transfer the underlying transport out, discarding unconsumed TLS state.
-    public into_inner(self): T;
+    /// Gracefully close TLS, then transfer the underlying transport.
+    public into_inner(self, timeout: Duration =): Result[T];
 };
 
-/// Release the native TLS session when the stream is dropped.
-given[T: Reader and Writer] TlsStream[T]: Drop {};
+/// Release the native TLS session without performing I/O when dropped.
+given[T: Reader and Writer] TlsConnection[T]: Drop {};
 
-/// Decrypt bytes from a connected TLS client stream.
-given[T: Reader and Writer] TlsStream[T]: Reader {
-    /// Read decrypted application bytes from the TLS session.
+/// Decrypt bytes from a connected TLS client connection.
+given[T: Reader and Writer] TlsConnection[T]: Reader {
+    /// Read decrypted application bytes from the TLS connection.
     public read(self, into: []mutable UInt8 =): Result[Int];
 };
 
-/// Encrypt bytes to a connected TLS client stream.
-given[T: Reader and Writer] TlsStream[T]: Writer {
-    /// Encrypt and write application bytes to the TLS session.
+/// Encrypt bytes to a connected TLS client connection.
+given[T: Reader and Writer] TlsConnection[T]: Writer {
+    /// Encrypt and write application bytes to the TLS connection.
     public write(self, from: []UInt8 =): Result[Int];
     /// Flush pending ciphertext and the wrapped transport.
     public flush(self): Result[Void];

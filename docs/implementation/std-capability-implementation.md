@@ -28,9 +28,15 @@ path/fragment 增加显式 decoded accessor，query 仍要求调用方选择 RFC
 percent 或 form `+` 语义。
 
 下一步已落地 `std/tls` 的客户端面：`TlsCertificate`、结构化 `TlsError`、
-`TlsClientConfig`、`TlsConnector` 与泛型 `TlsStream[T: Reader and Writer]`。
+immutable `TlsClientConfig`、sendable `TlsConnector` 与泛型
+`TlsConnection[T: Reader and Writer]`。
 默认使用平台信任根、证书链与 hostname 验证；公开配置只新增 trust root 和
 ALPN order，没有关闭验证的入口。TLS server、客户端证书和会话复用仍未实现。
+API 稳定化后，certificate 提供 String/byte PEM 与 DER slice 输入并返回 immutable DER；
+config 仅通过 `with_root` / `with_alpn` 组合；connector 分离 default `new` 与
+`from_config`。连接在握手时缓存 ALPN 和 leaf-first peer chain，使 metadata accessor
+不隐藏 backend error；`close` 和 `into_inner` 均要求 timeout 并执行 graceful
+`close_notify`，`Drop` 仍只释放 native state、不做 I/O。
 
 首轮 `std/http` 实现 client、server 与公开共享类型。`HttpMethod`、`HttpStatus`、
 `HttpHeaders`、`HttpBody`、`HttpRequest`、`HttpResponse`、结构化 `HttpError`
@@ -189,11 +195,15 @@ SecureTransport 默认验证路径由原生 backend 自动执行。配置 custom
 shim 开启 server-auth break，使用 `SecTrust` 将额外 root 追加到系统根集合
 并完成评估后才恢复握手；不会进入跳过验证模式。ALPN 和 peer certificate
 chain 也由各自平台 API 返回。Windows 的 peer/ALPN/session 功能均不伪装成功。
+Koral 在 handshake 成功时复制 ALPN 与 peer chain；复制失败变成明确 handshake
+错误，而不是让 accessor 静默返回缺省值。peer chain 缓存顺序为 leaf-first，
+随后逐级走向 trust anchor。
 
 ### P1 TLS 验证
 
-- `tls_api_compile_test.koral` 钉住 DER/PEM 解析错误的具体 `TlsErrorKind`、
-  immutable config 组合、`TlsConnector` 泛型 transport 单态化及 deadline；
+- `tls_api_compile_test.koral` 钉住 String/byte PEM 与 DER slice 解析、具体
+  `TlsErrorKind`、immutable fluent config、sendable connector default/config
+  constructor、`TlsConnection` 泛型 transport、deadline 与 close/transfer 生命周期；
 - C shim 以 `-Wall -Wextra -Werror` 通过 macOS 本地 SDK 语法检查、本机 OpenSSL
   3.5 头文件对应的 Linux source 语法检查，以及 Windows MinGW/clang-target
   语法与链接检查；

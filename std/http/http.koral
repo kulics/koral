@@ -14,9 +14,9 @@ using "std/sync" { AtomicBool, AtomicUInt, Mutex };
 using "std/time" { MonoTime };
 using "std/tls" {
     TlsClientConfig,
+    TlsConnection,
     TlsConnector,
     TlsError,
-    TlsStream,
     };
 using "std/url" { Url, UrlBuilder, UrlHost };
 
@@ -151,7 +151,7 @@ private type mutable HttpTlsTransport(
 private type mutable HttpConnection(
     private mutable socket: Option[TcpSocket],
     private mutable tls_transport: Option[HttpTlsTransport],
-    private mutable tls: Option[TlsStream[HttpTlsTransport]],
+    private mutable tls: Option[TlsConnection[HttpTlsTransport]],
     private key: String,
     private mutable buffer: List[UInt8],
     private mutable buffer_start: Int,
@@ -1393,7 +1393,7 @@ given HttpConnection {
             },
             .None() then {},
         };
-        self.tls = Option[TlsStream[HttpTlsTransport]].None();
+        self.tls = Option[TlsConnection[HttpTlsTransport]].None();
         self.tls_transport = Option[HttpTlsTransport].None();
         self.socket = Option[TcpSocket].None();
         self.buffer_start = 0;
@@ -1709,12 +1709,14 @@ given HttpClient {
                                 ),
                             );
                         };
-                        let tls_config = self.config.tls_policy.set_alpn(["http/1.1"]);
+                        let tls_config = self.config.tls_policy.with_alpn(
+                            ["http/1.1"].to_frozen_list().as_slice(),
+                        );
                         let tls_transport = HttpTlsTransport(
                             socket,
                             Option[MonoTime].Some(deadline),
                         );
-                        let tls = TlsConnector.new(tls_config).connect[HttpTlsTransport](
+                        let tls = TlsConnector.from_config(tls_config).connect[HttpTlsTransport](
                             tls_transport,
                             host,
                             timeout = remaining,
@@ -1733,7 +1735,7 @@ given HttpClient {
                             HttpConnection(
                                 Option[TcpSocket].Some(socket),
                                 Option[HttpTlsTransport].Some(tls_transport),
-                                Option[TlsStream[HttpTlsTransport]].Some(tls),
+                                Option[TlsConnection[HttpTlsTransport]].Some(tls),
                                 key,
                                 make_byte_list(4096),
                                 0,
@@ -1746,7 +1748,7 @@ given HttpClient {
                         HttpConnection(
                             Option[TcpSocket].Some(socket),
                             Option[HttpTlsTransport].None(),
-                            Option[TlsStream[HttpTlsTransport]].None(),
+                            Option[TlsConnection[HttpTlsTransport]].None(),
                             key,
                             make_byte_list(4096),
                             0,
@@ -2974,7 +2976,7 @@ private let handle_server_connection(
     let connection = HttpConnection(
         Option[TcpSocket].Some(socket),
         Option[HttpTlsTransport].None(),
-        Option[TlsStream[HttpTlsTransport]].None(),
+        Option[TlsConnection[HttpTlsTransport]].None(),
         "",
         make_byte_list(4096),
         0,

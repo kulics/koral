@@ -206,6 +206,7 @@ static int copy_data_out(CFDataRef data, uint8_t *out, size_t out_capacity, size
 int __koral_tls_certificate_to_der(
     const uint8_t *bytes,
     size_t length,
+    int32_t encoding,
     uint8_t *out,
     size_t out_capacity,
     size_t *out_length
@@ -248,7 +249,11 @@ int __koral_tls_certificate_to_der(
         return -1;
     }
     SecCertificateRef certificate = NULL;
-    int is_pem = length >= 5 && memcmp(bytes, "-----", 5) == 0;
+    int is_pem = encoding == 1 && length >= 5 && memcmp(bytes, "-----", 5) == 0;
+    if ((encoding != 0 && encoding != 1) || (encoding == 1 && !is_pem)) {
+        snprintf(koral_tls_global_error, sizeof(koral_tls_global_error), "expected PEM certificate");
+        return -1;
+    }
     if (is_pem) {
         SecExternalFormat format = kSecFormatUnknown;
         SecExternalItemType item_type = kSecItemTypeUnknown;
@@ -711,6 +716,9 @@ int __koral_tls_session_alpn(
     CFReleaseFn release = (CFReleaseFn)core_symbol("CFRelease");
     *out_length = 0;
     if (!session || !copy_alpn || !array_count || !array_value || !get_cstring || !release) {
+        if (session) {
+            set_error(session, 6, errSecNotAvailable);
+        }
         return -1;
     }
     CFArrayRef protocols = NULL;
@@ -718,6 +726,10 @@ int __koral_tls_session_alpn(
     if (status != errSecSuccess || !protocols || array_count(protocols) == 0) {
         if (protocols) {
             release(protocols);
+        }
+        if (status != errSecSuccess) {
+            set_error(session, 3, status);
+            return -1;
         }
         return 0;
     }
@@ -727,10 +739,15 @@ int __koral_tls_session_alpn(
         size_t length = strnlen(text, sizeof(text));
         if (length > capacity) {
             release(protocols);
+            set_error(session, 3, errSecBufferTooSmall);
             return -1;
         }
         memcpy(out, text, length);
         *out_length = length;
+    } else {
+        release(protocols);
+        set_error(session, 3, errSecDecode);
+        return -1;
     }
     release(protocols);
     return 0;
@@ -744,17 +761,25 @@ static int peer_certificates(koral_tls_session *session, CFArrayRef *out) {
     SecTrustCopyCertificateChainFn copy_chain =
         SECURITY(SecTrustCopyCertificateChainFn, SecTrustCopyCertificateChain);
     CFReleaseFn release = (CFReleaseFn)core_symbol("CFRelease");
-    if (!copy_trust || !copy_chain || !release) {
+    if (!session || !copy_trust || !copy_chain || !release) {
+        if (session) {
+            set_error(session, 6, errSecNotAvailable);
+        }
         return -1;
     }
     SecTrustRef trust = NULL;
     OSStatus status = copy_trust(session->context, &trust);
     if (status != errSecSuccess || !trust) {
+        set_error(session, 1, status);
         return -1;
     }
     *out = copy_chain(trust);
     release(trust);
-    return *out ? 0 : -1;
+    if (!*out) {
+        set_error(session, 1, errSecNoTrustSettings);
+        return -1;
+    }
+    return 0;
 }
 
 int __koral_tls_session_peer_count(koral_tls_session *session) {
@@ -762,11 +787,21 @@ int __koral_tls_session_peer_count(koral_tls_session *session) {
     typedef void (*CFReleaseFn)(CFTypeRef);
     CFArrayRef certificates = NULL;
     if (peer_certificates(session, &certificates) != 0) {
-        return 0;
+        return -1;
     }
     CFArrayGetCountFn count = CORE(CFArrayGetCountFn, CFArrayGetCount);
     CFReleaseFn release = (CFReleaseFn)core_symbol("CFRelease");
-    int result = count && release ? (int)count(certificates) : 0;
+    int result = -1;
+    if (count && release) {
+        CFIndex length = count(certificates);
+        if (length > 0 && length <= INT_MAX) {
+            result = (int)length;
+        } else {
+            set_error(session, 1, errSecNoTrustSettings);
+        }
+    } else if (session) {
+        set_error(session, 6, errSecNotAvailable);
+    }
     if (release) {
         release(certificates);
     }
@@ -796,11 +831,15 @@ int __koral_tls_session_peer_der(
         if (release) {
             release(certificates);
         }
+        set_error(session, 1, errSecParam);
         return -1;
     }
     SecCertificateRef certificate = (SecCertificateRef)value(certificates, index);
     CFDataRef data = copy(certificate);
     int result = data ? copy_data_out(data, out, capacity, out_length) : -1;
+    if (result != 0) {
+        set_error(session, 1, errSecDecode);
+    }
     if (data) {
         release(data);
     }

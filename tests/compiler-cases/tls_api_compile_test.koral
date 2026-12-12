@@ -3,12 +3,13 @@
 using "std/tls" {
     TlsCertificate,
     TlsClientConfig,
+    TlsConnection,
     TlsConnector,
     TlsError,
     TlsErrorKind,
-    TlsStream,
     };
 using "std/io" { Reader, Writer, IoError };
+using "std/hex" { encode_hex };
 
 private type mutable DummyTransport(mutable flushed: Bool);
 
@@ -36,12 +37,52 @@ private let assert_tls_error(result: Result[TlsCertificate]): Void = when result
     },
 };
 
-let main(): Int = {
-    assert_tls_error(TlsCertificate.from_der([]));
-    assert_tls_error(TlsCertificate.from_pem("not a certificate".to_list()));
+private let check_connection_api[T: Reader and Writer](
+    connection: TlsConnection[T],
+): Void = {
+    let _: Option[String] = connection.alpn_protocol();
+    let _: FrozenList[TlsCertificate] = connection.peer_certificates();
+    let _: Result[Void] = connection.close(timeout = 1ms);
+    let _: Result[T] = connection.into_inner(timeout = 1ms);
+};
 
-    let config = TlsClientConfig.new().set_alpn(["h2", "http/1.1"]);
-    let connector = TlsConnector.new(config);
+private let check_config_api(config: TlsClientConfig, certificate: TlsCertificate): Void = {
+    let _: TlsClientConfig = config.with_root(certificate);
+};
+
+private let test_certificate_pem(): String =
+    "-----BEGIN CERTIFICATE-----\n" + "MIICBDCCAW2gAwIBAgIUZKrhgbKm39hjT94yqtQpN+LAfkgwDQYJKoZIhvcNAQEL\n" + "BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxMjE2MDkwOFoXDTI2MTIx\n" + "MzE2MDkwOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIGfMA0GCSqGSIb3DQEBAQUA\n" + "A4GNADCBiQKBgQDBMN+3MoYzNNuTRa9KEqXMiefadON4dYpa6lMqStNoFgs+dlFA\n" + "TL6K5C3ZkKkk5u2WP2jb4TyyFF2oURTfBSxMD0YvmFQau8l+P9t2B88yQLws0/Mj\n" + "jubDrqyJd1aHCjeY4Pq2AcRH38TYSp7Fc39PlB/pe4/xW6jmpRdOmk/DAwIDAQAB\n" + "o1MwUTAdBgNVHQ4EFgQUfShKwhue2a4Llxyu6eGuaPAtDbswHwYDVR0jBBgwFoAU\n" + "fShKwhue2a4Llxyu6eGuaPAtDbswDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0B\n" + "AQsFAAOBgQAWBFoNAtbm2mUKAbH6/Gy3qefDZgDKE5mRXIv70ZDx/fsAB4C39xL8\n" + "hQNgEY7lEs/mcWrJuAGuTQtKiLWFhqJfLtaU1h2ZG7ZGNyijuuFK1GfZzHHITSRp\n" + "ATnRBgsDZy3i0FoWitEt4jeJZ/sUQnwm8epxLnmg/ZSGMoSjcGFZug==\n" + "-----END CERTIFICATE-----\n";
+
+let main(): Int = {
+    let empty_der: FrozenList[UInt8] = [];
+    assert_tls_error(TlsCertificate.from_der(empty_der.as_slice()));
+    assert_tls_error(TlsCertificate.from_pem("not a certificate"));
+    assert_tls_error(TlsCertificate.from_pem_bytes("not a certificate".as_bytes()));
+    let pem = test_certificate_pem();
+    let certificate = TlsCertificate.from_pem(pem).unwrap();
+    let expected_der = certificate.der().to_list().borrow_slice(
+        (bytes) => encode_hex(bytes),
+    );
+    assert(
+        TlsCertificate.from_pem_bytes(pem.as_bytes()).unwrap().der().to_list().borrow_slice(
+            (bytes) => encode_hex(bytes),
+        ) == expected_der,
+        "PEM bytes parse",
+    );
+    assert(
+        TlsCertificate.from_der(certificate.der().as_slice()).unwrap().der().to_list().borrow_slice(
+            (bytes) => encode_hex(bytes),
+        ) == expected_der,
+        "DER parse",
+    );
+    assert_tls_error(TlsCertificate.from_pem_bytes(certificate.der().as_slice()));
+    assert_tls_error(TlsCertificate.from_der(pem.as_bytes()));
+
+    let config = TlsClientConfig.new().with_root(certificate).with_alpn(
+        ["h2", "http/1.1"].to_frozen_list().as_slice(),
+    );
+    let connector = TlsConnector.from_config(config);
+    let _ = TlsConnector.new();
     when connector.connect(DummyTransport(false), "localhost", timeout = Duration.zero()) in {
         .Ok(_) then assert(false, "zero deadline unexpectedly connected"),
         .Error(error) then {

@@ -155,9 +155,10 @@ authority，`None()` authority 则表示没有 `//`。
 public type sendable TlsCertificate;
 
 given TlsCertificate {
-    public from_pem(bytes: List[UInt8]): Result[TlsCertificate];
-    public from_der(bytes: List[UInt8]): Result[TlsCertificate];
-    public to_der(self): List[UInt8];
+    public from_pem(text: String): Result[TlsCertificate];
+    public from_pem_bytes(bytes: []UInt8): Result[TlsCertificate];
+    public from_der(bytes: []UInt8): Result[TlsCertificate];
+    public der(self): FrozenList[UInt8];
 };
 
 public type sendable TlsErrorKind {
@@ -188,43 +189,49 @@ public type sendable TlsClientConfig;
 
 given TlsClientConfig {
     public new(): TlsClientConfig;
-    public add_root(self, certificate: TlsCertificate): TlsClientConfig;
-    public set_alpn(self, protocols: List[String]): TlsClientConfig;
+    public with_root(self, certificate: TlsCertificate): TlsClientConfig;
+    public with_alpn(self, protocols: []String): TlsClientConfig;
 };
 
-public type TlsConnector;
+public type sendable TlsConnector;
 
 given TlsConnector {
-    public new(config: TlsClientConfig): TlsConnector;
+    public new(): TlsConnector;
+    public from_config(config: TlsClientConfig): TlsConnector;
 
     public connect[T: Reader and Writer](
         self,
         transport: T,
         server_name: String,
         timeout: Duration =,
-    ): Result[TlsStream[T]];
+    ): Result[TlsConnection[T]];
 };
 
-public type mutable TlsStream[T: Reader and Writer];
+public type mutable TlsConnection[T: Reader and Writer];
 
-given[T: Reader and Writer] TlsStream[T]: Reader {
+given[T: Reader and Writer] TlsConnection[T]: Reader {
     public read(self, into: []mutable UInt8 =): Result[Int];
 };
 
-given[T: Reader and Writer] TlsStream[T]: Writer {
+given[T: Reader and Writer] TlsConnection[T]: Writer {
     public write(self, from: []UInt8 =): Result[Int];
     public flush(self): Result[Void];
 };
 
-given[T: Reader and Writer] TlsStream[T] {
-    public close_notify(self): Result[Void];
+given[T: Reader and Writer] TlsConnection[T] {
+    public close(self, timeout: Duration =): Result[Void];
     public alpn_protocol(self): Option[String];
     public peer_certificates(self): FrozenList[TlsCertificate];
-    public into_inner(self): T;
+    public into_inner(self, timeout: Duration =): Result[T];
 };
 ```
 
 `TlsClientConfig.new()` 使用系统信任根并默认启用证书链、host name、有效期与签名算法验证。
+`TlsConnector.new()` 使用默认 policy；`from_config` 明确使用 immutable policy。
+ALPN 选择结果与 peer chain 在握手完成时缓存；backend metadata failure 因此先作为握手错误返回，
+accessor 不会隐藏错误。`peer_certificates()` 按 leaf（peer）到 root（trust anchor）方向排序。
+`close` / `into_inner` 在 deadline 内尝试 graceful TLS `close_notify`；
+`Drop` 只释放 native state，不执行 I/O，也不暴露强制移交 API。
 首版不公开关闭验证、InsecureSkipVerify 或 backend trait。backend 可替换性只作为内部 C shim
 与 manifest `c_sources` / `links` 边界，不进入 Koral 公开 API。
 

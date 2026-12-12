@@ -263,6 +263,7 @@ static WCHAR *utf8_to_wide(
 int __koral_tls_certificate_to_der(
     const uint8_t *bytes,
     size_t length,
+    int32_t encoding,
     uint8_t *out,
     size_t out_capacity,
     size_t *out_length
@@ -273,14 +274,17 @@ int __koral_tls_certificate_to_der(
         set_text_error(NULL, TLS_ERROR_OTHER, "invalid certificate input");
         return -1;
     }
-    PCCERT_CONTEXT context = CertCreateCertificateContext(
-        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-        bytes,
-        (DWORD)length
-    );
+    PCCERT_CONTEXT context = NULL;
+    if (encoding == 0) {
+        context = CertCreateCertificateContext(
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            bytes,
+            (DWORD)length
+        );
+    }
     uint8_t *decoded = NULL;
     DWORD decoded_length = 0;
-    if (!context) {
+    if (!context && encoding == 1) {
         DWORD skipped = 0;
         DWORD flags = 0;
         if (!CryptStringToBinaryA(
@@ -332,6 +336,9 @@ int __koral_tls_certificate_to_der(
             free(decoded);
             return -1;
         }
+    } else if (!context) {
+        set_text_error(NULL, TLS_ERROR_CERTIFICATE, "expected DER certificate");
+        return -1;
     }
     size_t required = (size_t)context->cbCertEncoded;
     if (required > out_capacity) {
@@ -1350,8 +1357,16 @@ int __koral_tls_session_alpn(
 }
 
 int __koral_tls_session_peer_count(koral_tls_session *session) {
-    if (!session || session->peer_certificate_count > INT_MAX) {
-        return 0;
+    if (!session || session->peer_certificate_count == 0 ||
+        session->peer_certificate_count > INT_MAX) {
+        if (session) {
+            set_text_error(
+                session,
+                TLS_ERROR_CERTIFICATE,
+                "Schannel did not provide a TLS peer chain"
+            );
+        }
+        return -1;
     }
     return (int)session->peer_certificate_count;
 }
@@ -1371,10 +1386,22 @@ int __koral_tls_session_peer_der(
         (DWORD)index >= session->peer_certificate_count ||
         (capacity == 0 && session->peer_certificates[index].length != 0) ||
         !out) {
+        if (session) {
+            set_text_error(
+                session,
+                TLS_ERROR_CERTIFICATE,
+                "Schannel returned an invalid TLS peer certificate"
+            );
+        }
         return -1;
     }
     koral_tls_certificate *certificate = &session->peer_certificates[index];
     if (certificate->length > capacity) {
+        set_text_error(
+            session,
+            TLS_ERROR_OTHER,
+            "TLS peer certificate output buffer is too small"
+        );
         return -1;
     }
     if (certificate->length != 0) {
