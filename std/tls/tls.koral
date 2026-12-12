@@ -1,0 +1,687 @@
+using "std" { ... };
+using "std/io" { Reader, Writer };
+using "std/time" { MonoTime };
+
+// ============================================================================
+// std.tls - client-side TLS over generic Reader/Writer transports
+// ============================================================================
+
+let unsafe foreign __koral_tls_certificate_to_der(
+    bytes: *UInt8,
+    length: UInt,
+    out: *mutable UInt8,
+    out_capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_last_global_error(
+    out: *mutable UInt8,
+    capacity: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_new(
+    server_name: *UInt8,
+    server_name_length: UInt,
+): *UInt8;
+let unsafe foreign __koral_tls_session_add_root(
+    session: *UInt8,
+    bytes: *UInt8,
+    length: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_add_alpn(
+    session: *UInt8,
+    bytes: *UInt8,
+    length: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_handshake(session: *UInt8): Int32;
+let unsafe foreign __koral_tls_session_input(
+    session: *UInt8,
+    bytes: *UInt8,
+    length: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_output(
+    session: *UInt8,
+    out: *mutable UInt8,
+    capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_read(
+    session: *UInt8,
+    out: *mutable UInt8,
+    capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_write(
+    session: *UInt8,
+    bytes: *UInt8,
+    length: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_close_notify(session: *UInt8): Int32;
+let unsafe foreign __koral_tls_session_alpn(
+    session: *UInt8,
+    out: *mutable UInt8,
+    capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_peer_count(session: *UInt8): Int32;
+let unsafe foreign __koral_tls_session_peer_der(
+    session: *UInt8,
+    index: Int32,
+    out: *mutable UInt8,
+    capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_error_kind(session: *UInt8): Int32;
+let unsafe foreign __koral_tls_session_error_detail(
+    session: *UInt8,
+    out: *mutable UInt8,
+    capacity: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_free(session: *UInt8): Void;
+
+/// A parsed X.509 certificate, retained in canonical DER form.
+public type sendable TlsCertificate(private der: FrozenList[UInt8]);
+
+/// The stable TLS failure category exposed independently of the native backend.
+public type sendable TlsErrorKind {
+    Handshake(),
+    Certificate(),
+    HostMismatch(),
+    Protocol(),
+    Io(),
+    TimedOut(),
+    Unsupported(),
+    Other(),
+};
+
+/// A TLS operation failure with stable category, operation, and backend detail.
+public type sendable TlsError(
+    private _kind: TlsErrorKind,
+    private _operation: String,
+    private _detail: String,
+    private _source: Option[Error],
+);
+
+/// Immutable client policy: system trust roots, additional roots, and ALPN.
+public type sendable TlsClientConfig(
+    private roots: FrozenList[TlsCertificate],
+    private protocols: FrozenList[String],
+);
+
+/// A reusable client policy that creates TLS sessions.
+public type TlsConnector(private config: TlsClientConfig);
+
+/// A generic TLS byte stream over a caller-owned Reader/Writer transport.
+public type mutable TlsStream[T: Reader and Writer](
+    private mutable inner: Option[T],
+    private mutable session: *UInt8,
+);
+
+private let tls_global_error(operation: String, kind: TlsErrorKind): TlsError = {
+    let mutable buffer = tls_scratch(512);
+    let count = unsafe {
+        Int(
+            __koral_tls_last_global_error(buffer.borrow_mut_ptr(), UInt(buffer.count())),
+        )
+    };
+    let detail = if count > 0 then {
+        buffer.borrow_slice((window) => String.from_bytes_lossy(window[0..<count]))
+    } else {
+        "native TLS backend failed without detail"
+    };
+    return TlsError(kind, operation, detail, Option[Error].None());
+};
+
+private let tls_session_error(session: *UInt8, operation: String): TlsError = {
+    let mutable buffer = tls_scratch(512);
+    let count = unsafe {
+        Int(
+            __koral_tls_session_error_detail(
+                session,
+                buffer.borrow_mut_ptr(),
+                UInt(buffer.count()),
+            ),
+        )
+    };
+    let detail = if count > 0 then {
+        buffer.borrow_slice((window) => String.from_bytes_lossy(window[0..<count]))
+    } else {
+        "native TLS backend failed without detail"
+    };
+    let code = unsafe {
+        __koral_tls_session_error_kind(session)
+    };
+    let kind = if code == 0 then TlsErrorKind.Handshake()
+    else if code == 1 then TlsErrorKind.Certificate()
+    else if code == 2 then TlsErrorKind.HostMismatch()
+    else if code == 3 then TlsErrorKind.Protocol()
+    else if code == 4 then TlsErrorKind.Io()
+    else if code == 5 then TlsErrorKind.TimedOut()
+    else if code == 6 then TlsErrorKind.Unsupported() else TlsErrorKind.Other();
+    return TlsError(kind, operation, detail, Option[Error].None());
+};
+
+private let tls_timeout_error(operation: String, timeout: Duration): TlsError =
+    TlsError(
+        TlsErrorKind.TimedOut(),
+        operation,
+        "deadline exceeded after \(timeout.as_milliseconds()) milliseconds",
+        Option[Error].None(),
+    );
+
+private let tls_scratch(count: Int): List[UInt8] = {
+    let mutable output = List[UInt8].new(capacity = count);
+    for _ in 0..<count then {
+        output.push(UInt8(0));
+    };
+    return output;
+};
+
+/// Parse, canonicalize, and inspect X.509 certificates.
+given TlsCertificate {
+    private parse(bytes: List[UInt8]): Result[TlsCertificate] = {
+        let capacity = if bytes.count() == 0 then 1 else bytes.count();
+        let mutable output = tls_scratch(capacity);
+        let mutable length: UInt = 0;
+        let status = unsafe {
+            __koral_tls_certificate_to_der(
+                bytes.borrow_ptr(),
+                UInt(bytes.count()),
+                output.borrow_mut_ptr(),
+                UInt(output.count()),
+                &length,
+            )
+        };
+        if status != 0 then {
+            return Result[TlsCertificate].Error(
+                tls_global_error("parse X.509 certificate", TlsErrorKind.Certificate()),
+            );
+        };
+        let amount = Int(length);
+        let canonical = output.borrow_slice[List[UInt8]](
+            (window) => {
+                let mutable der = List[UInt8].new(capacity = amount);
+                der.push_slice(window[0..<amount]);
+                return der;
+            },
+        );
+        return Result[TlsCertificate].Ok(TlsCertificate(canonical.into_frozen_list()));
+    };
+
+    /// Parse one PEM-encoded X.509 certificate with the platform backend.
+    public from_pem(bytes: List[UInt8]): Result[TlsCertificate] =
+        TlsCertificate.parse(bytes);
+
+    /// Parse and canonicalize one DER-encoded X.509 certificate.
+    public from_der(bytes: List[UInt8]): Result[TlsCertificate] =
+        TlsCertificate.parse(bytes);
+
+    /// Return a fresh copy of the certificate's canonical DER bytes.
+    public to_der(self): List[UInt8] = self.der.to_list();
+};
+
+/// Inspect TLS error categories and operation diagnostics.
+given TlsError {
+    /// Return the stable failure category.
+    public kind(self): TlsErrorKind = self._kind;
+
+    /// Return the TLS operation that failed.
+    public operation(self): String = self._operation;
+
+    /// Return the backend-specific diagnostic.
+    public detail(self): String = self._detail;
+};
+
+/// Expose TLS failures through the standard error protocol.
+given TlsError: Error {
+    /// Return operation and detail as one human-readable message.
+    public message(self): String = self._operation + ": " + self._detail;
+
+    /// Transport I/O failures retain their underlying Koral error.
+    public source(self): Option[Error] = self._source;
+};
+
+/// Build immutable TLS client policy.
+given TlsClientConfig {
+    /// Use the platform system roots with certificate and host verification enabled.
+    public new(): TlsClientConfig =
+        TlsClientConfig(
+            List[TlsCertificate].new().into_frozen_list(),
+            List[String].new().into_frozen_list(),
+        );
+
+    /// Add a platform-decoded trust root alongside the system roots.
+    public add_root(self, certificate: TlsCertificate): TlsClientConfig = {
+        let mutable roots = self.roots.to_list();
+        roots.push(certificate);
+        return TlsClientConfig(roots.into_frozen_list(), self.protocols);
+    };
+
+    /// Set the offered ALPN protocols in preference order.
+    public set_alpn(self, protocols: List[String]): TlsClientConfig =
+        TlsClientConfig(self.roots, protocols.to_frozen_list());
+};
+
+private let configure_tls_session(
+    session: *UInt8,
+    config: TlsClientConfig,
+): Result[Void] = {
+    for certificate in config.roots then {
+        let der = certificate.to_der();
+        let status = unsafe {
+            __koral_tls_session_add_root(session, der.borrow_ptr(), UInt(der.count()))
+        };
+        if status != 0 then {
+            return Result[Void].Error(
+                tls_session_error(session, "configure custom trust roots"),
+            );
+        };
+    };
+    for protocol in config.protocols then {
+        let status = unsafe {
+            __koral_tls_session_add_alpn(
+                session,
+                protocol.borrow_ptr(),
+                UInt(protocol.count()),
+            )
+        };
+        if status != 0 then {
+            return Result[Void].Error(tls_session_error(session, "configure ALPN"));
+        };
+    };
+    return Result[Void].Ok({});
+};
+
+/// Create client TLS streams from immutable policy.
+given TlsConnector {
+    /// Create a connector using the supplied policy.
+    public new(config: TlsClientConfig): TlsConnector = TlsConnector(config);
+
+    /// Handshake a TLS client session over `transport`.
+    ///
+    /// The deadline is checked between transport operations. It cannot cancel
+    /// a native Reader/Writer call already blocked inside the supplied transport.
+    public connect[T: Reader and Writer](
+        self,
+        transport: T,
+        server_name: String,
+        timeout: Duration =,
+    ): Result[TlsStream[T]] = {
+        if timeout.as_milliseconds() < 0 then {
+            return Result[TlsStream[T]].Error(
+                TlsError(
+                    TlsErrorKind.Other(),
+                    "TLS handshake",
+                    "negative timeout is invalid",
+                    Option[Error].None(),
+                ),
+            );
+        };
+        let session = unsafe {
+            __koral_tls_session_new(server_name.borrow_ptr(), UInt(server_name.count()))
+        };
+        if session == null then {
+            return Result[TlsStream[T]].Error(
+                tls_global_error("create TLS client session", TlsErrorKind.Unsupported()),
+            );
+        };
+        when configure_tls_session(session, self.config) in {
+            .Ok(_) then {},
+            .Error(error) then {
+                unsafe {
+                    __koral_tls_session_free(session)
+                };
+                return Result[TlsStream[T]].Error(error);
+            },
+        };
+        let stream = TlsStream[T](Option[T].Some(transport), session);
+        when stream.handshake(timeout) in {
+            .Ok(_) then Result[TlsStream[T]].Ok(stream),
+            .Error(error) then Result[TlsStream[T]].Error(error),
+        }
+    };
+};
+
+/// Inspect, close, and transfer a connected TLS stream.
+given[T: Reader and Writer] TlsStream[T] {
+    private inner_ref(self): T = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("TlsStream: transport already taken"),
+    };
+
+    private pump_output(self): Result[Void] = {
+        let mutable buffer = tls_scratch(16384);
+        while true then {
+            let mutable count: UInt = 0;
+            let status = unsafe {
+                __koral_tls_session_output(
+                    self.session,
+                    buffer.borrow_mut_ptr(),
+                    UInt(buffer.count()),
+                    &count,
+                )
+            };
+            if status != 0 then {
+                return Result[Void].Error(
+                    tls_session_error(self.session, "drain TLS ciphertext"),
+                );
+            };
+            if count == 0 then {
+                return Result[Void].Ok({});
+            };
+            let amount = Int(count);
+            let write_result = buffer.borrow_slice(
+                (window) => self.inner_ref().write_all(from = window[0..<amount]),
+            );
+            write_result or let error in {
+                return Result[Void].Error(
+                    TlsError(
+                        TlsErrorKind.Io(),
+                        "write TLS ciphertext",
+                        error.message(),
+                        Option[Error].Some(error),
+                    ),
+                );
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    private read_ciphertext(self, operation: String): Result[Bool] = {
+        let mutable buffer = tls_scratch(16384);
+        let read_result = buffer.borrow_slice(
+            (window) => self.inner_ref().read(into = window),
+        );
+        return when read_result in {
+            .Ok(count) then {
+                if count == 0 then {
+                    Result[Bool].Ok(false)
+                } else {
+                    if count < 0 or count > buffer.count() then {
+                        panic("TlsStream: Reader returned out-of-range count");
+                    };
+                    if unsafe {
+                        __koral_tls_session_input(
+                            self.session,
+                            buffer.borrow_ptr(),
+                            UInt(count),
+                        )
+                    } != 0 then {
+                        Result[Bool].Error(tls_session_error(self.session, operation))
+                    } else {
+                        Result[Bool].Ok(true)
+                    }
+                }
+            },
+            .Error(error) then Result[Bool].Error(
+                TlsError(
+                    TlsErrorKind.Io(),
+                    operation,
+                    error.message(),
+                    Option[Error].Some(error),
+                ),
+            ),
+        };
+    };
+
+    private handshake(self, timeout: Duration): Result[Void] = {
+        let started = MonoTime.now();
+        while true then {
+            if started.elapsed() >= timeout then {
+                return Result[Void].Error(tls_timeout_error("TLS handshake", timeout));
+            };
+            let status = unsafe {
+                __koral_tls_session_handshake(self.session)
+            };
+            if status < 0 then {
+                return Result[Void].Error(
+                    tls_session_error(self.session, "TLS handshake"),
+                );
+            };
+            self.pump_output() or return;
+            if status == 1 then {
+                return Result[Void].Ok({});
+            };
+            let has_input = self.read_ciphertext("TLS handshake") or return;
+            if not has_input then {
+                return Result[Void].Error(
+                    TlsError(
+                        TlsErrorKind.Protocol(),
+                        "TLS handshake",
+                        "transport ended before handshake completed",
+                        Option[Error].None(),
+                    ),
+                );
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Send TLS `close_notify` and flush ciphertext to the transport.
+    public close_notify(self): Result[Void] = {
+        while true then {
+            let status = unsafe {
+                __koral_tls_session_close_notify(self.session)
+            };
+            if status < 0 then {
+                return Result[Void].Error(
+                    tls_session_error(self.session, "TLS close_notify"),
+                );
+            };
+            self.pump_output() or return;
+            if status == 1 then {
+                return when self.inner_ref().flush() in {
+                    .Ok(_) then Result[Void].Ok({}),
+                    .Error(error) then Result[Void].Error(
+                        TlsError(
+                            TlsErrorKind.Io(),
+                            "flush TLS close_notify",
+                            error.message(),
+                            Option[Error].Some(error),
+                        ),
+                    ),
+                };
+            };
+            let has_input = self.read_ciphertext("TLS close_notify") or return;
+            if not has_input then {
+                return Result[Void].Error(
+                    TlsError(
+                        TlsErrorKind.Protocol(),
+                        "TLS close_notify",
+                        "transport ended before close_notify completed",
+                        Option[Error].None(),
+                    ),
+                );
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Return the selected ALPN protocol, if any was negotiated.
+    public alpn_protocol(self): Option[String] = {
+        let mutable buffer = tls_scratch(255);
+        let mutable length: UInt = 0;
+        let status = unsafe {
+            __koral_tls_session_alpn(
+                self.session,
+                buffer.borrow_mut_ptr(),
+                UInt(buffer.count()),
+                &length,
+            )
+        };
+        if status != 0 or length == 0 then {
+            return Option[String].None();
+        };
+        let amount = Int(length);
+        let protocol = buffer.borrow_slice(
+            (window) => String.from_bytes_lossy(window[0..<amount]),
+        );
+        return Option[String].Some(protocol);
+    };
+
+    /// Return the backend-reported peer certificate chain in handshake order.
+    public peer_certificates(self): FrozenList[TlsCertificate] = {
+        let mutable out = List[TlsCertificate].new();
+        let count = Int(unsafe {
+            __koral_tls_session_peer_count(self.session)
+        });
+        for index in 0..<count then {
+            let mutable buffer = tls_scratch(262144);
+            let mutable length: UInt = 0;
+            if unsafe {
+                __koral_tls_session_peer_der(
+                    self.session,
+                    Int32(index),
+                    buffer.borrow_mut_ptr(),
+                    UInt(buffer.count()),
+                    &length,
+                )
+            } == 0 then {
+                let amount = Int(length);
+                let der = buffer.borrow_slice[List[UInt8]](
+                    (window) => {
+                        let mutable bytes = List[UInt8].new(capacity = amount);
+                        bytes.push_slice(window[0..<amount]);
+                        return bytes;
+                    },
+                );
+                out.push(TlsCertificate(der.into_frozen_list()));
+            };
+        };
+        return out.into_frozen_list();
+    };
+
+    /// Transfer the underlying transport out, discarding unconsumed TLS state.
+    public into_inner(self): T = {
+        let transport = when self.inner in {
+            .Some(inner) then inner,
+            .None() then panic("TlsStream.into_inner: transport already taken"),
+        };
+        self.inner = Option[T].None();
+        unsafe {
+            __koral_tls_session_free(self.session)
+        };
+        self.session = null;
+        return transport;
+    };
+};
+
+/// Release the native TLS session when the stream is dropped.
+given[T: Reader and Writer] TlsStream[T]: Drop {
+    drop(self): Void = {
+        if self.session != null then {
+            unsafe {
+                __koral_tls_session_free(self.session)
+            };
+            self.session = null;
+        };
+    };
+};
+
+/// Decrypt bytes from a connected TLS client stream.
+given[T: Reader and Writer] TlsStream[T]: Reader {
+    /// Read decrypted application bytes from the TLS session.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let mutable scratch = tls_scratch(into.count());
+        while true then {
+            let mutable count: UInt = 0;
+            let status = unsafe {
+                __koral_tls_session_read(
+                    self.session,
+                    scratch.borrow_mut_ptr(),
+                    UInt(scratch.count()),
+                    &count,
+                )
+            };
+            if status < 0 then {
+                return Result[Int].Error(
+                    tls_session_error(self.session, "read TLS stream"),
+                );
+            };
+            self.pump_output() or return;
+            if status == 1 then {
+                for index in 0..<Int(count) then {
+                    into[index] = scratch[index];
+                };
+                return Result[Int].Ok(Int(count));
+            };
+            if status == 2 then {
+                return Result[Int].Ok(0);
+            };
+            let has_input = self.read_ciphertext("read TLS stream") or return;
+            if not has_input then {
+                return Result[Int].Error(
+                    TlsError(
+                        TlsErrorKind.Protocol(),
+                        "read TLS stream",
+                        "transport ended before TLS close_notify",
+                        Option[Error].None(),
+                    ),
+                );
+            };
+        };
+        return Result[Int].Ok(0);
+    };
+};
+
+/// Encrypt bytes to a connected TLS client stream.
+given[T: Reader and Writer] TlsStream[T]: Writer {
+    /// Encrypt and write application bytes to the TLS session.
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let mutable scratch = List[UInt8].new(capacity = from.count());
+        scratch.push_slice(from);
+        while true then {
+            let mutable count: UInt = 0;
+            let status = unsafe {
+                __koral_tls_session_write(
+                    self.session,
+                    scratch.borrow_ptr(),
+                    UInt(scratch.count()),
+                    &count,
+                )
+            };
+            if status < 0 then {
+                return Result[Int].Error(
+                    tls_session_error(self.session, "write TLS stream"),
+                );
+            };
+            self.pump_output() or return;
+            if status == 1 then {
+                return Result[Int].Ok(Int(count));
+            };
+            let has_input = self.read_ciphertext("write TLS stream") or return;
+            if not has_input then {
+                return Result[Int].Error(
+                    TlsError(
+                        TlsErrorKind.Protocol(),
+                        "write TLS stream",
+                        "transport ended before encrypted write completed",
+                        Option[Error].None(),
+                    ),
+                );
+            };
+        };
+        return Result[Int].Ok(0);
+    };
+
+    /// Flush pending ciphertext and the wrapped transport.
+    public flush(self): Result[Void] = {
+        self.pump_output() or return;
+        return when self.inner_ref().flush() in {
+            .Ok(_) then Result[Void].Ok({}),
+            .Error(error) then Result[Void].Error(
+                TlsError(
+                    TlsErrorKind.Io(),
+                    "flush TLS stream",
+                    error.message(),
+                    Option[Error].Some(error),
+                ),
+            ),
+        };
+    };
+};

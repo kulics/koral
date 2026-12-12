@@ -1,0 +1,60 @@
+// EXPECT: tls api ok
+
+using "std/tls" {
+    TlsCertificate,
+    TlsClientConfig,
+    TlsConnector,
+    TlsError,
+    TlsErrorKind,
+    TlsStream,
+    };
+using "std/io" { Reader, Writer, IoError };
+
+private type mutable DummyTransport(mutable flushed: Bool);
+
+given DummyTransport: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = Result[Int].Ok(0);
+};
+
+given DummyTransport: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = Result[Int].Ok(from.count());
+
+    public flush(self): Result[Void] = {
+        self.flushed = true;
+        return Result[Void].Ok({});
+    };
+};
+
+private let assert_tls_error(result: Result[TlsCertificate]): Void = when result in {
+    .Ok(_) then assert(false, "malformed certificate accepted"),
+    .Error(error) then {
+        if error is concrete: TlsError then {
+            assert(concrete.kind() is .Certificate(), "certificate parse category");
+        } else {
+            assert(false, "missing concrete TLS error");
+        };
+    },
+};
+
+let main(): Int = {
+    assert_tls_error(TlsCertificate.from_der([]));
+    assert_tls_error(TlsCertificate.from_pem("not a certificate".to_list()));
+
+    let config = TlsClientConfig.new().set_alpn(["h2", "http/1.1"]);
+    let connector = TlsConnector.new(config);
+    when connector.connect(DummyTransport(false), "localhost", timeout = Duration.zero()) in {
+        .Ok(_) then assert(false, "zero deadline unexpectedly connected"),
+        .Error(error) then {
+            if error is concrete: TlsError then {
+                assert(
+                    concrete.kind() is .TimedOut() or concrete.kind() is .Unsupported(),
+                    "timeout or explicit platform unsupported",
+                );
+            } else {
+                assert(false, "connector error type");
+            };
+        },
+    };
+    println("tls api ok");
+    return 0;
+};

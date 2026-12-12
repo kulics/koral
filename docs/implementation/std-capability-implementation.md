@@ -1,8 +1,8 @@
 # std capability implementation
 
-> **Status**：P0 已完成；P1 `std/url` 已实施 · 2026-12-12
+> **Status**：P0 已完成；P1 `std/url` 与客户端 `std/tls` 已实施 · 2026-12-12
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
-> **当前范围**：P1 `std/url` 的完整 URL 值、`std/io` 的公开系统错误、系统调用失败迁移，以及
+> **当前范围**：P1 `std/url` 的完整 URL 值、客户端 `std/tls`、`std/io` 的公开系统错误、系统调用失败迁移，以及
 > `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
 > codec 输入域、结构化错误、Base64/Hex 流式 adapter、文档与验证收口。
 
@@ -17,6 +17,43 @@ URL 文本 component 保持 percent-escaped 形态；解码仍由现有显式 he
 IPv6 IP literal 以 `std/net.IpAddr` 保存，只有序列化时输出 RFC 6874 的
 zone `%25` 形式。测试覆盖 RFC 3986 section 5.4 normal/abnormal examples、
 IPv6 zone、端口错误、非法转义与双编译器回归。
+
+下一步已落地 `std/tls` 的客户端面：`TlsCertificate`、结构化 `TlsError`、
+`TlsClientConfig`、`TlsConnector` 与泛型 `TlsStream[T: Reader and Writer]`。
+默认使用平台信任根、证书链与 hostname 验证；公开配置只新增 trust root 和
+ALPN order，没有关闭验证的入口。TLS server、客户端证书和会话复用仍未实现。
+
+## P1 TLS 原生边界
+
+TLS 只通过审计后的平台库完成：macOS 使用 Security.framework 的 SecureTransport，
+Linux 使用 OpenSSL，Windows 使用 Schannel。C shim 只管理连接级 opaque state、
+内存 input/output BIO、证书转换和状态复制；Koral 驱动泛型 transport 的
+短读/短写，项目内没有 TLS record、握手状态机或密码学实现。
+
+macOS 的 manifest 选择 `tls_macos.c`，运行时通过 `dlopen`/`dlsym` 加载系统
+Security/CoreFoundation；这避免把现有只支持 `-l` 的 manifest link 模型错误地
+当成 framework link。Linux manifest 选择 `tls_linux.c` 并链接 `ssl` / `crypto`；
+Windows 选择 `tls_windows.c`，通过现有 Windows SDK SSPI/Crypt32 边界执行
+Schannel client handshake、系统/custom-root 验证、ALPN 与 peer chain 复制。
+
+SecureTransport 默认验证路径由原生 backend 自动执行。配置 custom root 时，
+shim 开启 server-auth break，使用 `SecTrust` 将额外 root 追加到系统根集合
+并完成评估后才恢复握手；不会进入跳过验证模式。ALPN 和 peer certificate
+chain 也由各自平台 API 返回。Windows 的 peer/ALPN/session 功能均不伪装成功。
+
+### P1 TLS 验证
+
+- `tls_api_compile_test.koral` 钉住 DER/PEM 解析错误的具体 `TlsErrorKind`、
+  immutable config 组合、`TlsConnector` 泛型 transport 单态化及 deadline；
+- C shim 以 `-Wall -Wextra -Werror` 通过 macOS 本地 SDK 语法检查、本机 OpenSSL
+  3.5 头文件对应的 Linux source 语法检查，以及 Windows MinGW/clang-target
+  语法与链接检查；
+- self-hosting compiler 与 frozen reference compiler 均编译并运行 API test；
+- macOS 本地额外以 OpenSSL `s_server` 和由测试 CA 签发的 localhost 证书验证了
+  custom root、hostname、ALPN、peer chain、HTTP 字节读写全链，结果为
+  `tls local ok`；
+- Linux 与 Windows 运行时握手未在本机执行；两者只完成对应 C source 的
+  语法/链接检查，不能替代平台 CI 的协议与验证测试。
 
 API-1 把 S0 建立的分类探针变成 `std/io` 的公开 `SystemErrorKind` /
 `SystemError`，并迁移系统标准库里所有直接返回 `last_error_message()` 的公开
