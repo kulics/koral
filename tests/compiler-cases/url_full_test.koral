@@ -1,0 +1,161 @@
+// EXPECT: url full ok
+
+using "std/url" { ... };
+using "std/net" { IpAddr };
+
+private let assert_url_error(result: Result[Url], message: String): Void = when result in {
+    .Ok(value) then assert(false, message + ": " + value.to_string()),
+    .Error(_) then {},
+};
+
+let main(): Int = {
+    let absolute = Url.parse("https://user:pass@example.com:8443/a%20b/c?x=1&x=2#part").unwrap(
+    );
+    assert(absolute.is_absolute(), "absolute URL");
+    assert(absolute.scheme() == Option[String].Some("https"), "scheme");
+    assert(absolute.userinfo() == Option[String].Some("user:pass"), "userinfo");
+    assert(absolute.host().unwrap().to_string() == "example.com", "host");
+    assert(absolute.port() == Option[UInt16].Some(UInt16(8443)), "port");
+    assert(absolute.path() == "/a%20b/c", "escaped path");
+    assert(absolute.query() == Option[String].Some("x=1&x=2"), "query");
+    assert(absolute.fragment() == Option[String].Some("part"), "fragment");
+    assert(
+        absolute.request_target() == "/a%20b/c?x=1&x=2",
+        "request target excludes fragment",
+    );
+    assert(
+        absolute.to_string() == "https://user:pass@example.com:8443/a%20b/c?x=1&x=2#part",
+        "absolute round trip",
+    );
+    assert(
+        absolute.origin().unwrap().to_string() == "https://example.com:8443",
+        "origin",
+    );
+    assert(
+        Url.parse("https://example.com").unwrap().effective_port() == Option[UInt16].Some(
+            UInt16(443),
+        ),
+        "https default port",
+    );
+    assert(
+        Url.parse("http://example.com").unwrap().effective_port() == Option[UInt16].Some(
+            UInt16(80),
+        ),
+        "http default port",
+    );
+
+    let ipv6 = Url.parse("http://[fe80::1%25eth0]:8080/p").unwrap();
+    assert(ipv6.to_string() == "http://[fe80::1%25eth0]:8080/p", "IPv6 zone round trip");
+    assert(
+        Url.parse("http://[fe80::1%25eth%2F0]/").unwrap().to_string() == "http://[fe80::1%25eth%2F0]/",
+        "IPv6 zone re-escapes delimiters",
+    );
+    when ipv6.host().unwrap() in {
+        .Ip(address) then assert(address.is_ipv6(), "IPv6 host stays typed"),
+        .Name(_) then assert(false, "IPv6 host rendered as name"),
+    };
+
+    let built = Url.from_parts(
+        scheme = Option[String].Some("http"),
+        host = Option[UrlHost].Some(UrlHost.Ip(IpAddr.parse("127.0.0.1").unwrap())),
+        port = Option[UInt16].Some(UInt16(8080)),
+        path = "/v1/items",
+        query = Option[String].Some(""),
+    ).unwrap();
+    assert(built.to_string() == "http://127.0.0.1:8080/v1/items?", "built URL");
+    assert_url_error(
+        Url.from_parts(scheme = Option[String].Some("http"), path = "//example.com"),
+        "non-authority path cannot become authority",
+    );
+
+    assert_url_error(Url.parse("1http://example.com"), "invalid scheme");
+    assert_url_error(Url.parse("http://example.com:65536"), "port overflow");
+    assert_url_error(Url.parse("http://example.com/%zz"), "bad percent escape");
+    assert_url_error(Url.parse("http://2001:db8::1/"), "unbracketed IPv6");
+    assert_url_error(Url.parse("http://[2001:db8::1"), "unterminated IPv6");
+    assert_url_error(Url.parse("http://example.com/a b"), "raw space");
+    when Url.parse("http://example.com/%zz") in {
+        .Ok(_) then assert(false, "invalid path accepted"),
+        .Error(error) then {
+            if error is concrete: UrlError then {
+                assert(concrete.position == 19, "path error byte position");
+            } else {
+                assert(false, "path error type");
+            };
+        },
+    };
+    let relative = Url.parse("../next?x=1").unwrap();
+    assert(not relative.is_absolute(), "relative URL");
+    assert(relative.to_string() == "../next?x=1", "relative round trip");
+    assert(relative.origin().is_none(), "relative has no origin");
+
+    let base = Url.parse("http://a/b/c/d;p?q").unwrap();
+    let resolutions = [Pair[String, String]("g:h", "g:h"), Pair[String, String](
+        "g",
+        "http://a/b/c/g",
+    ), Pair[String, String]("./g", "http://a/b/c/g"), Pair[String, String](
+        "g/",
+        "http://a/b/c/g/",
+    ), Pair[String, String]("/g", "http://a/g"), Pair[String, String]("//g", "http://g"), Pair[String, String](
+        "?y",
+        "http://a/b/c/d;p?y",
+    ), Pair[String, String]("g?y", "http://a/b/c/g?y"), Pair[String, String](
+        "#s",
+        "http://a/b/c/d;p?q#s",
+    ), Pair[String, String]("g#s", "http://a/b/c/g#s"), Pair[String, String](
+        "g?y#s",
+        "http://a/b/c/g?y#s",
+    ), Pair[String, String](";x", "http://a/b/c/;x"), Pair[String, String](
+        "g;x",
+        "http://a/b/c/g;x",
+    ), Pair[String, String]("g;x?y#s", "http://a/b/c/g;x?y#s"), Pair[String, String](
+        "",
+        "http://a/b/c/d;p?q",
+    ), Pair[String, String](".", "http://a/b/c/"), Pair[String, String](
+        "./",
+        "http://a/b/c/",
+    ), Pair[String, String]("..", "http://a/b/"), Pair[String, String](
+        "../",
+        "http://a/b/",
+    ), Pair[String, String]("../g", "http://a/b/g"), Pair[String, String](
+        "../..",
+        "http://a/",
+    ), Pair[String, String]("../../", "http://a/"), Pair[String, String](
+        "../../g",
+        "http://a/g",
+    ), Pair[String, String]("../../../g", "http://a/g"), Pair[String, String](
+        "../../../../g",
+        "http://a/g",
+    ), Pair[String, String]("/./g", "http://a/g"), Pair[String, String](
+        "/../g",
+        "http://a/g",
+    ), Pair[String, String]("/x//y/..", "http://a/x//"), Pair[String, String](
+        "g.",
+        "http://a/b/c/g.",
+    ), Pair[String, String](".g", "http://a/b/c/.g"), Pair[String, String](
+        "g..",
+        "http://a/b/c/g..",
+    ), Pair[String, String]("..g", "http://a/b/c/..g"), Pair[String, String](
+        "./../g",
+        "http://a/b/g",
+    ), Pair[String, String]("./g/.", "http://a/b/c/g/"), Pair[String, String](
+        "g/./h",
+        "http://a/b/c/g/h",
+    ), Pair[String, String]("g/../h", "http://a/b/c/h"), Pair[String, String](
+        "g;x=1/./y",
+        "http://a/b/c/g;x=1/y",
+    ), Pair[String, String]("g;x=1/../y", "http://a/b/c/y"), Pair[String, String](
+        "g?y/./x",
+        "http://a/b/c/g?y/./x",
+    ), Pair[String, String]("g?y/../x", "http://a/b/c/g?y/../x"), Pair[String, String](
+        "g#s/./x",
+        "http://a/b/c/g#s/./x",
+    ), Pair[String, String]("g#s/../x", "http://a/b/c/g#s/../x")];
+    for item in resolutions then {
+        let actual = base.resolve(item.first).unwrap().to_string();
+        assert(actual == item.second, "resolve \(item.first): \(actual)");
+    };
+
+    println("url full ok");
+    return 0;
+};

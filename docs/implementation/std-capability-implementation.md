@@ -1,12 +1,22 @@
 # std capability implementation
 
-> **Status**：P0 已完成，PR-0–PR-6 收口 · 2026-12-12
+> **Status**：P0 已完成；P1 `std/url` 已实施 · 2026-12-12
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
-> **当前范围**：`std/io` 的公开系统错误、系统调用失败迁移，以及
+> **当前范围**：P1 `std/url` 的完整 URL 值、`std/io` 的公开系统错误、系统调用失败迁移，以及
 > `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
 > codec 输入域、结构化错误、Base64/Hex 流式 adapter、文档与验证收口。
 
 ## 摘要
+
+P1-A 从 `std/url` 开始：新增不可变 `Url` / `UrlHost`，支持 RFC 3986
+absolute/relative 解析、authority 与 typed IP host、IPv6 zone、request target、
+origin、known-scheme default port、RFC section 5 resolve 与结构比较。现有
+percent/query helper 和 `UrlError` 保持兼容。
+
+URL 文本 component 保持 percent-escaped 形态；解码仍由现有显式 helper 完成。
+IPv6 IP literal 以 `std/net.IpAddr` 保存，只有序列化时输出 RFC 6874 的
+zone `%25` 形式。测试覆盖 RFC 3986 section 5.4 normal/abnormal examples、
+IPv6 zone、端口错误、非法转义与双编译器回归。
 
 API-1 把 S0 建立的分类探针变成 `std/io` 的公开 `SystemErrorKind` /
 `SystemError`，并迁移系统标准库里所有直接返回 `last_error_message()` 的公开

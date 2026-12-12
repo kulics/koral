@@ -65,7 +65,7 @@ HTTP response body 是推进连接状态的一次性 Reader：
 public type sendable UrlHost {
     Name(value: String),
     Ip(value: IpAddr),
-}
+};
 
 public type sendable Url;
 
@@ -73,13 +73,13 @@ given Url {
     public parse(input: String): Result[Url];
 
     public from_parts(
-        scheme: Option[String] = Option[String].None(),
-        userinfo: Option[String] = Option[String].None(),
-        host: Option[UrlHost] = Option[UrlHost].None(),
-        port: Option[UInt16] = Option[UInt16].None(),
+        scheme: Option[String] = .None(),
+        userinfo: Option[String] = .None(),
+        host: Option[UrlHost] = .None(),
+        port: Option[UInt16] = .None(),
         path: String = "",
-        query: Option[String] = Option[String].None(),
-        fragment: Option[String] = Option[String].None(),
+        query: Option[String] = .None(),
+        fragment: Option[String] = .None(),
     ): Result[Url];
 
     public resolve(self, reference: String): Result[Url];
@@ -94,15 +94,15 @@ given Url {
     public request_target(self): String;
     public origin(self): Option[Url];
     public is_absolute(self): Bool;
-}
+};
 
 given Url: ToString {
     public to_string(self): String;
-}
+};
 
 given Url: Eq {
     public equals(self, other: Url): Bool;
-}
+};
 ```
 
 首版不做 IDNA、可变 builder 或自动 canonicalization。`path`、`query`、`fragment` 的 accessor
@@ -120,7 +120,7 @@ given TlsCertificate {
     public from_pem(bytes: List[UInt8]): Result[TlsCertificate];
     public from_der(bytes: List[UInt8]): Result[TlsCertificate];
     public to_der(self): List[UInt8];
-}
+};
 
 public type sendable TlsErrorKind {
     Handshake(),
@@ -131,7 +131,7 @@ public type sendable TlsErrorKind {
     TimedOut(),
     Unsupported(),
     Other(),
-}
+};
 
 public type sendable TlsError;
 
@@ -139,12 +139,12 @@ given TlsError {
     public kind(self): TlsErrorKind;
     public operation(self): String;
     public detail(self): String;
-}
+};
 
 given TlsError: Error {
     public message(self): String;
     public source(self): Option[Error];
-}
+};
 
 public type sendable TlsClientConfig;
 
@@ -152,7 +152,7 @@ given TlsClientConfig {
     public new(): TlsClientConfig;
     public add_root(self, certificate: TlsCertificate): TlsClientConfig;
     public set_alpn(self, protocols: List[String]): TlsClientConfig;
-}
+};
 
 public type TlsConnector;
 
@@ -165,25 +165,25 @@ given TlsConnector {
         server_name: String,
         timeout: Duration =,
     ): Result[TlsStream[T]];
-}
+};
 
 public type mutable TlsStream[T: Reader and Writer];
 
 given[T: Reader and Writer] TlsStream[T]: Reader {
     public read(self, into: []mutable UInt8 =): Result[Int];
-}
+};
 
 given[T: Reader and Writer] TlsStream[T]: Writer {
     public write(self, from: []UInt8 =): Result[Int];
     public flush(self): Result[Void];
-}
+};
 
 given[T: Reader and Writer] TlsStream[T] {
     public close_notify(self): Result[Void];
     public alpn_protocol(self): Option[String];
     public peer_certificates(self): FrozenList[TlsCertificate];
     public into_inner(self): T;
-}
+};
 ```
 
 `TlsClientConfig.new()` 使用系统信任根并默认启用证书链、host name、有效期与签名算法验证。
@@ -208,15 +208,15 @@ public type sendable HttpMethod {
     Trace(),
     Patch(),
     Extension(value: String),
-}
+};
 
 given HttpMethod {
     public parse(text: String): Result[HttpMethod];
-}
+};
 
 given HttpMethod: ToString {
     public to_string(self): String;
-}
+};
 
 public type sendable HttpStatus;
 
@@ -229,7 +229,7 @@ given HttpStatus {
     public is_redirect(self): Bool;
     public is_client_error(self): Bool;
     public is_server_error(self): Bool;
-}
+};
 
 public type mutable HttpHeaders;
 
@@ -242,7 +242,7 @@ given HttpHeaders {
     public append(self, name: String, value: String): Result[Void];
     public remove(self, name: String): Void;
     public pairs(self): List[Pair[String, String]];
-}
+};
 ```
 
 header name 只接受 HTTP token；value 拒绝 CR/LF。`get` 对多个值返回其组合后的首个 HTTP
@@ -259,19 +259,19 @@ given HttpBody {
 
     public from_reader[R: Reader](
         reader: R,
-        content_length: Option[Int] = Option[Int].None(),
+        content_length: Option[Int] = .None(),
     ): HttpBody;
 
     public content_length(self): Option[Int];
     public read_all(self, max_bytes: Int =): Result[List[UInt8]];
     public close(self): Result[Void];
-}
+};
 
 given HttpBody: Reader {
     public read(self, into: []mutable UInt8 =): Result[Int];
-}
+};
 
-given HttpBody: Drop {}
+given HttpBody: Drop {};
 ```
 
 `content_length` 必须与 framing 判断一致；请求端 `None()` 使用 chunked transfer，响应端由
@@ -290,7 +290,7 @@ given HttpRequest {
     public body(self): Option[HttpBody];
     public set_header(self, name: String, value: String): Result[Void];
     public set_body(self, body: HttpBody): Result[HttpRequest];
-}
+};
 
 public type mutable HttpResponse;
 
@@ -301,7 +301,7 @@ given HttpResponse {
     public body(self): HttpBody;
     public set_header(self, name: String, value: String): Result[Void];
     public set_body(self, body: HttpBody): HttpResponse;
-}
+};
 
 public type sendable HttpErrorKind {
     Dns(),
@@ -314,7 +314,7 @@ public type sendable HttpErrorKind {
     ConnectionClosed(),
     ServerClosed(),
     Other(),
-}
+};
 
 public type sendable HttpError;
 
@@ -322,12 +322,12 @@ given HttpError {
     public kind(self): HttpErrorKind;
     public operation(self): String;
     public detail(self): String;
-}
+};
 
 given HttpError: Error {
     public message(self): String;
     public source(self): Option[Error];
-}
+};
 ```
 
 Request builder 方法返回同一个 shared handle。body 只允许设置一次；重复设置返回 `Error`，
@@ -346,19 +346,20 @@ given HttpClientConfig {
     public max_header_bytes(self, bytes: Int): HttpClientConfig;
     public max_headers(self, count: Int): HttpClientConfig;
     public tls_config(self, config: TlsClientConfig): HttpClientConfig;
-}
+};
 
 public type mutable HttpClient;
 
 given HttpClient {
-    public new(config: HttpClientConfig = HttpClientConfig.new()): HttpClient;
+    public new(): HttpClient;
+    public from_config(config: HttpClientConfig): HttpClient;
     public send(
         self,
         request: HttpRequest,
-        timeout: Option[Duration] = Option[Duration].None(),
+        timeout: Option[Duration] = .None(),
     ): Result[HttpResponse];
     public close_idle(self): Void;
-}
+};
 ```
 
 `timeout = None()` 使用 client config 的 request timeout。`send` 必须支持 `http` / `https`，
@@ -380,14 +381,16 @@ given HttpServerConfig {
     public max_header_bytes(self, bytes: Int): HttpServerConfig;
     public request_timeout(self, timeout: Duration): HttpServerConfig;
     public keepalive_timeout(self, timeout: Duration): HttpServerConfig;
-}
+};
 
 public type mutable HttpServer;
 
 given HttpServer {
-    public bind[T: ToSocketAddr](
+    public bind[T: ToSocketAddr](addr: T): Result[HttpServer];
+
+    public bind_with_config[T: ToSocketAddr](
         addr: T,
-        config: HttpServerConfig = HttpServerConfig.new(),
+        config: HttpServerConfig,
     ): Result[HttpServer];
 
     public local_addr(self): Result[SocketAddr];
@@ -401,7 +404,7 @@ given HttpServer {
     ): Result[Void];
 
     public shutdown(self, timeout: Duration =): Result[Void];
-}
+};
 ```
 
 首版 `serve` 自己建立并发连接处理；请求 handler 可在 socket 对应线程组中运行。TLS server
@@ -420,7 +423,7 @@ public type sendable JsonToken {
     ObjectStart(),
     Field(value: String),
     ObjectEnd(),
-}
+};
 
 public type sendable JsonDecodeOptions;
 
@@ -429,14 +432,15 @@ given JsonDecodeOptions {
     public max_depth(self, depth: Int): JsonDecodeOptions;
     public max_bytes(self, bytes: Int): JsonDecodeOptions;
     public max_string_bytes(self, bytes: Int): JsonDecodeOptions;
-}
+};
 
 public type mutable JsonDecoder[R: Reader];
 
 given[R: Reader] JsonDecoder[R] {
-    public new(
+    public new(from: R): JsonDecoder[R];
+    public with_options(
         from: R,
-        options: JsonDecodeOptions = JsonDecodeOptions.new(),
+        options: JsonDecodeOptions,
     ): JsonDecoder[R];
 
     public next(self): Result[Option[JsonToken]];
@@ -444,7 +448,7 @@ given[R: Reader] JsonDecoder[R] {
     public position(self): Int;
     public finish(self): Result[Void];
     public into_inner(self): R;
-}
+};
 
 public type mutable JsonEncoder[W: Writer];
 
@@ -454,7 +458,7 @@ given[W: Writer] JsonEncoder[W] {
     public write_value(self, value: JsonValue): Result[Void];
     public finish(self): Result[Void];
     public into_inner(self): Result[W];
-}
+};
 ```
 
 decoder/encoder 严格校验容器状态；错误使用现有 `JsonError(detail, position)`。`decode_value`
@@ -470,7 +474,7 @@ public type sendable LogLevel {
     Info(),
     Warn(),
     Error(),
-}
+};
 
 public type sendable LogValue {
     String(value: String),
@@ -479,7 +483,7 @@ public type sendable LogValue {
     Float(value: Float64),
     Bool(value: Bool),
     Null(),
-}
+};
 
 public type sendable LogRecord(
     public level: LogLevel,
@@ -490,39 +494,39 @@ public type sendable LogRecord(
 
 public trait sendable LogSink {
     write(self, record: LogRecord): Result[Void];
-}
+};
 
 public type mutable Logger;
 
 given Logger {
-    public new[S: LogSink](sink: S, level: LogLevel = LogLevel.Info()): Logger;
+    public new[S: LogSink](sink: S, level: LogLevel = .Info()): Logger;
     public log(
         self,
         level: LogLevel,
         event: String,
         fields: Dict[String, LogValue],
     ): Result[Void];
-}
+};
 
 public type mutable JsonLineLogSink[W: Writer];
 
 given[W: Writer] JsonLineLogSink[W]: LogSink {
     public write(self, record: LogRecord): Result[Void];
-}
+};
 
 given[W: Writer] JsonLineLogSink[W] {
     public new(into: W): JsonLineLogSink[W];
-}
+};
 
 public type mutable StderrLogSink;
 
 given StderrLogSink: LogSink {
     public write(self, record: LogRecord): Result[Void];
-}
+};
 
 given StderrLogSink {
     public new(): StderrLogSink;
-}
+};
 ```
 
 首版不做全局 logger、TaskLocal、异步日志队列、采样、动态 filter、trace/metrics 集成。请求
@@ -538,7 +542,7 @@ public type sendable Digest;
 given Digest {
     public bytes(self): FrozenList[UInt8];
     public to_hex(self): String;
-}
+};
 
 public type mutable Sha256;
 
@@ -546,7 +550,7 @@ given Sha256 {
     public new(): Sha256;
     public update(self, bytes: []UInt8): Void;
     public finish(self): Digest;
-}
+};
 
 public let sha256(bytes: []UInt8): Digest;
 public let hmac_sha256(key: []UInt8, message: []UInt8): Digest;
@@ -569,11 +573,11 @@ given MediaType {
     public type_name(self): String;
     public subtype(self): String;
     public parameter(self, name: String): Option[String];
-}
+};
 
 given MediaType: ToString {
     public to_string(self): String;
-}
+};
 
 public type sendable ContentDisposition;
 public type sendable Cookie;
@@ -583,21 +587,21 @@ public type mutable MultipartPart;
 
 given MultipartPart: Reader {
     public read(self, into: []mutable UInt8 =): Result[Int];
-}
+};
 
 given MultipartPart {
     public headers(self): HttpHeaders;
     public name(self): Option[String];
     public file_name(self): Option[String];
     public close(self): Result[Void];
-}
+};
 
 public type mutable MultipartReader[R: Reader];
 
 given[R: Reader] MultipartReader[R] {
     public new(from: R, boundary: String): Result[MultipartReader[R]];
     public next_part(self): Result[Option[MultipartPart]];
-}
+};
 
 public type mutable MultipartWriter[W: Writer];
 
@@ -609,7 +613,7 @@ given[W: Writer] MultipartWriter[W] {
         body: HttpBody,
     ): Result[Void];
     public finish(self): Result[Void];
-}
+};
 ```
 
 `MultipartPart` 必须流式读取；P1 不提供把整个 multipart body 读入 `Dict` 的便利函数。

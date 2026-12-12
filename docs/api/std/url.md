@@ -39,6 +39,18 @@ public let to_query(query: Dict[String, List[String]]): String;
 ```koral
 /// A URL text decoding failure at an input byte offset.
 public type sendable UrlError(public detail: String, public position: Int);
+
+/// A host in a parsed URL. DNS names stay as text; IP literals are stored in
+/// their typed net representation so IPv6 rendering and zone handling are
+/// never re-parsed by consumers.
+public type sendable UrlHost {
+    Name(value: String),
+    Ip(value: IpAddr),
+};
+
+/// An immutable RFC 3986 URL or relative reference. Component accessors return
+/// their escaped textual representation; percent-decoding remains explicit.
+public type sendable Url;
 ```
 
 ## Given Implementations
@@ -55,5 +67,61 @@ given UrlError: Error {
 given UrlError: ToString {
     /// Return the same diagnostic as `message`.
     public to_string(self): String;
+};
+
+/// Render a URL host, adding brackets and RFC 6874 escaping for IPv6 zones.
+given UrlHost: ToString {
+    /// Return this host in URL authority syntax.
+    public to_string(self): String;
+};
+
+/// Compare URL hosts structurally, including IPv6 zone identity.
+given UrlHost: Eq {
+    /// Return whether two parsed hosts represent the same stored value.
+    public equals(self, other: UrlHost): Bool;
+};
+
+/// Parse, construct, resolve, and inspect RFC 3986 URL values.
+given Url {
+    /// Parse one RFC 3986 URL or relative reference.
+    public parse(input: String): Result[Url];
+    /// Build a URL or relative reference from already separated components.
+    public from_parts(scheme: Option[String] = .None(), userinfo: Option[String] = .None(), host: Option[UrlHost] = .None(), port: Option[UInt16] = .None(), path: String = "", query: Option[String] = .None(), fragment: Option[String] = .None()): Result[Url];
+    /// Resolve a relative reference against this URL using RFC 3986 section 5.
+    public resolve(self, reference: String): Result[Url];
+    /// Return the scheme without the trailing colon.
+    public scheme(self): Option[String];
+    /// Return the unescaped-by-design userinfo component.
+    public userinfo(self): Option[String];
+    /// Return the typed host, if this URL has one.
+    public host(self): Option[UrlHost];
+    /// Return the explicit port, if present.
+    public port(self): Option[UInt16];
+    /// Return the explicit port or the known default for this scheme.
+    public effective_port(self): Option[UInt16];
+    /// Return the escaped path component.
+    public path(self): String;
+    /// Return the escaped query component, preserving `Some("")`.
+    public query(self): Option[String];
+    /// Return the escaped fragment component, preserving `Some("")`.
+    public fragment(self): Option[String];
+    /// Return the HTTP request target: path plus query, never fragment.
+    public request_target(self): String;
+    /// Return scheme/authority only, with userinfo, path, query, and fragment removed.
+    public origin(self): Option[Url];
+    /// Return whether this URL declares a scheme.
+    public is_absolute(self): Bool;
+};
+
+/// Render a complete URL or relative reference.
+given Url: ToString {
+    /// Serialize this URL using typed host and explicit component presence.
+    public to_string(self): String;
+};
+
+/// Compare URL values by all stored components and authority presence.
+given Url: Eq {
+    /// Return whether two URLs have identical stored components.
+    public equals(self, other: Url): Bool;
 };
 ```
