@@ -2,11 +2,14 @@
 
 using "std/url" { ... };
 using "std/net" { IpAddr };
+using "std/text" { Parseable };
 
 private let assert_url_error(result: Result[Url], message: String): Void = when result in {
     .Ok(value) then assert(false, message + ": " + value.to_string()),
     .Error(_) then {},
 };
+
+private let parse_as[T: Parseable](text: String): T = T.parse(text).unwrap();
 
 let main(): Int = {
     let absolute = Url.parse("https://user:pass@example.com:8443/a%20b/c?x=1&x=2#part").unwrap(
@@ -14,6 +17,12 @@ let main(): Int = {
     assert(absolute.is_absolute(), "absolute URL");
     assert(absolute.scheme() == Option[String].Some("https"), "scheme");
     assert(absolute.userinfo() == Option[String].Some("user:pass"), "userinfo");
+    assert(absolute.username() == Option[String].Some("user"), "username");
+    assert(absolute.password() == Option[String].Some("pass"), "password");
+    assert(
+        parse_as[Url]("https://example.com/").to_string() == "https://example.com/",
+        "Url Parseable",
+    );
     assert(absolute.host().unwrap().to_string() == "example.com", "host");
     assert(absolute.port() == Option[UInt16].Some(UInt16(8443)), "port");
     assert(absolute.path() == "/a%20b/c", "escaped path");
@@ -32,13 +41,13 @@ let main(): Int = {
         "origin",
     );
     assert(
-        Url.parse("https://example.com").unwrap().effective_port() == Option[UInt16].Some(
+        Url.parse("https://example.com").unwrap().port_or_known_default() == Option[UInt16].Some(
             UInt16(443),
         ),
         "https default port",
     );
     assert(
-        Url.parse("http://example.com").unwrap().effective_port() == Option[UInt16].Some(
+        Url.parse("http://example.com").unwrap().port_or_known_default() == Option[UInt16].Some(
             UInt16(80),
         ),
         "http default port",
@@ -55,17 +64,39 @@ let main(): Int = {
         .Name(_) then assert(false, "IPv6 host rendered as name"),
     };
 
-    let built = Url.from_parts(
-        scheme = Option[String].Some("http"),
-        host = Option[UrlHost].Some(UrlHost.Ip(IpAddr.parse("127.0.0.1").unwrap())),
+    let authority = UrlAuthority.new(
+        UrlHost.Ip(IpAddr.parse("127.0.0.1").unwrap()),
         port = Option[UInt16].Some(UInt16(8080)),
-        path = "/v1/items",
-        query = Option[String].Some(""),
     ).unwrap();
+    let built = UrlBuilder.new().set_scheme("http").set_authority(authority).set_path(
+        "/v1/items",
+    ).set_query("").build().unwrap();
     assert(built.to_string() == "http://127.0.0.1:8080/v1/items?", "built URL");
     assert_url_error(
-        Url.from_parts(scheme = Option[String].Some("http"), path = "//example.com"),
+        UrlBuilder.new().set_scheme("http").set_path("//example.com").build(),
         "non-authority path cannot become authority",
+    );
+    let empty_authority = UrlBuilder.new().set_scheme("file").set_authority(
+        UrlAuthority.empty(),
+    ).build().unwrap();
+    assert(empty_authority.to_string() == "file://", "explicit empty authority");
+    assert(empty_authority.authority().is_some(), "empty authority presence");
+    assert(empty_authority.host().is_none(), "empty authority host");
+    let with_credentials = UrlAuthority.new(
+        UrlHost.Name("example.com"),
+        username = Option[String].Some("user name"),
+        password = Option[String].Some("p@:ss"),
+    ).unwrap();
+    let credential_url = UrlBuilder.new().set_scheme("https").set_authority(
+        with_credentials,
+    ).set_path("/").build().unwrap();
+    assert(
+        credential_url.to_string() == "https://user%20name:p%40%3Ass@example.com/",
+        "authority credential encoding",
+    );
+    assert(
+        UrlBuilder.from_url(credential_url).clear_fragment().build().unwrap() == credential_url,
+        "builder from URL",
     );
 
     assert_url_error(Url.parse("1http://example.com"), "invalid scheme");
@@ -74,6 +105,27 @@ let main(): Int = {
     assert_url_error(Url.parse("http://2001:db8::1/"), "unbracketed IPv6");
     assert_url_error(Url.parse("http://[2001:db8::1"), "unterminated IPv6");
     assert_url_error(Url.parse("http://example.com/a b"), "raw space");
+    assert_url_error(Url.parse("http://user%FF@example.com/"), "invalid userinfo UTF-8");
+    let hostless = Url.parse("http://user@/").unwrap();
+    assert(
+        UrlBuilder.from_url(hostless).build().unwrap().to_string() == "http://user@/",
+        "hostless parsed authority round trip",
+    );
+    assert(
+        Url.parse("https://user%20name:p%40ss@example.com/a%2Fb#x%20y").unwrap().username(
+        ).unwrap() == "user name",
+        "decoded username",
+    );
+    let decoded = Url.parse("https://user%20name:p%40ss@example.com/a%2Fb#x%20y").unwrap(
+    );
+    assert(decoded.password().unwrap() == "p@ss", "decoded password");
+    assert(decoded.userinfo().unwrap() == "user%20name:p%40ss", "raw userinfo retained");
+    assert(decoded.decoded_path().unwrap() == "/a/b", "decoded path");
+    assert(decoded.decoded_fragment().unwrap().unwrap() == "x y", "decoded fragment");
+    assert(
+        Url.parse("https://example.com").unwrap().decoded_fragment().unwrap().is_none(),
+        "absent fragment decoded",
+    );
     when Url.parse("http://example.com/%zz") in {
         .Ok(_) then assert(false, "invalid path accepted"),
         .Error(error) then {

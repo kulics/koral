@@ -18,7 +18,7 @@ using "std/tls" {
     TlsError,
     TlsStream,
     };
-using "std/url" { Url, UrlHost };
+using "std/url" { Url, UrlBuilder, UrlHost };
 
 /// A request method, including extension methods represented by a valid HTTP token.
 public type sendable HttpMethod {
@@ -2285,7 +2285,7 @@ given HttpClient {
             ),
         };
         let host_text = url_host_text(host) or return;
-        let port = when url.effective_port() in {
+        let port = when url.port_or_known_default() in {
             .Some(value) then value,
             .None() then return Result[HttpResponse].Error(
                 protocol_error("send HTTP request", "URL has no effective port"),
@@ -2405,7 +2405,7 @@ private let parse_server_request_target(
                 protocol_error("parse request target", "asterisk-form requires OPTIONS"),
             );
         };
-        return Url.from_parts(path = "*");
+        return UrlBuilder.new().set_path("*").build();
     };
     if method is .Connect() then {
         let authority = parse_server_authority(target) or return;
@@ -2433,7 +2433,14 @@ private let parse_server_request_target(
             ),
             .None() then Option[String].None(),
         };
-        return Url.from_parts(path = path, query = query);
+        let builder = UrlBuilder.new().set_path(path);
+        when query in {
+            .Some(value) then {
+                builder.set_query(value);
+            },
+            .None() then {},
+        };
+        return builder.build();
     };
     let absolute = Url.parse(target) or let error in {
         return Result[Url].Error(
@@ -2456,7 +2463,7 @@ private let parse_server_request_target(
             ),
         );
     };
-    if absolute.host() != host_url.host() or absolute.effective_port() != host_url.effective_port(
+    if absolute.host() != host_url.host() or absolute.port_or_known_default() != host_url.port_or_known_default(
     ) then {
         return Result[Url].Error(
             protocol_error(

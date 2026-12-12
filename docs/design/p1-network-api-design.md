@@ -67,30 +67,59 @@ public type sendable UrlHost {
     Ip(value: IpAddr),
 };
 
+public type sendable UrlAuthority;
+public type mutable UrlBuilder;
 public type sendable Url;
 
-given Url {
+given Url: Parseable {
     public parse(input: String): Result[Url];
+};
 
-    public from_parts(
-        scheme: Option[String] = .None(),
-        userinfo: Option[String] = .None(),
-        host: Option[UrlHost] = .None(),
+given UrlAuthority {
+    public empty(): UrlAuthority;
+    public new(
+        host: UrlHost,
         port: Option[UInt16] = .None(),
-        path: String = "",
-        query: Option[String] = .None(),
-        fragment: Option[String] = .None(),
-    ): Result[Url];
+        username: Option[String] = .None(),
+        password: Option[String] = .None(),
+    ): Result[UrlAuthority];
+    public host(self): Option[UrlHost];
+    public port(self): Option[UInt16];
+    public username(self): Option[String];
+    public password(self): Option[String];
+    public userinfo(self): Option[String];
+};
 
+given UrlBuilder {
+    public new(): UrlBuilder;
+    public from_url(url: Url): UrlBuilder;
+    public set_scheme(self, scheme: String): UrlBuilder;
+    public clear_scheme(self): UrlBuilder;
+    public set_authority(self, authority: UrlAuthority): UrlBuilder;
+    public clear_authority(self): UrlBuilder;
+    public set_path(self, path: String): UrlBuilder;
+    public set_query(self, query: String): UrlBuilder;
+    public clear_query(self): UrlBuilder;
+    public set_fragment(self, fragment: String): UrlBuilder;
+    public clear_fragment(self): UrlBuilder;
+    public build(self): Result[Url];
+};
+
+given Url {
     public resolve(self, reference: String): Result[Url];
     public scheme(self): Option[String];
     public userinfo(self): Option[String];
+    public username(self): Option[String];
+    public password(self): Option[String];
+    public authority(self): Option[UrlAuthority];
     public host(self): Option[UrlHost];
     public port(self): Option[UInt16];
-    public effective_port(self): Option[UInt16];
+    public port_or_known_default(self): Option[UInt16];
     public path(self): String;
+    public decoded_path(self): Result[String];
     public query(self): Option[String];
     public fragment(self): Option[String];
+    public decoded_fragment(self): Result[Option[String]];
     public request_target(self): String;
     public origin(self): Option[Url];
     public is_absolute(self): Bool;
@@ -105,10 +134,19 @@ given Url: Eq {
 };
 ```
 
-首版不做 IDNA、可变 builder 或自动 canonicalization。`path`、`query`、`fragment` 的 accessor
+首版不做 IDNA 或自动 canonicalization。`path`、`query`、`fragment` 的 accessor
 返回 URL 文本中已经转义的 bytes 对应 String；percent decode 由现有显式 helper 完成。
 
-`origin` 在缺少 scheme/host 时返回 `None()`。`effective_port` 只识别已冻结的已知 scheme 默认端口，
+`userinfo` 保留 serialized raw component；`username` / `password` 返回 decoded
+text。两者按第一个 raw `:` 分割，username/password 内的 `:` 必须各自
+percent-encode。`+` 不作为空格。
+
+`UrlBuilder` 是 URL construction 的唯一公开 builder；它不改写 encoded
+component。`set_query("")` / `clear_query()` 以及 `set_fragment("")` /
+`clear_fragment()` 必须保持不同。`UrlAuthority.empty()` 可构造显式空
+authority，`None()` authority 则表示没有 `//`。
+
+`origin` 在缺少 scheme/host 时返回 `None()`。`port_or_known_default` 只识别已冻结的已知 scheme 默认端口，
 未知 scheme 返回 `None()`。
 
 ## `std/tls`

@@ -48,9 +48,16 @@ public type sendable UrlHost {
     Ip(value: IpAddr),
 };
 
+/// The optional authority portion of a URL, including an explicit empty
+/// authority (`scheme://`) and parsed or constructed userinfo, host, and port.
+public type sendable UrlAuthority;
+
 /// An immutable RFC 3986 URL or relative reference. Component accessors return
 /// their escaped textual representation; percent-decoding remains explicit.
 public type sendable Url;
+
+/// A mutable construction state that produces an immutable URL.
+public type mutable UrlBuilder;
 ```
 
 ## Given Implementations
@@ -69,6 +76,24 @@ given UrlError: ToString {
     public to_string(self): String;
 };
 
+/// Construct and inspect an RFC 3986 authority value.
+given UrlAuthority {
+    /// Construct an explicit empty authority (`scheme://`).
+    public empty(): UrlAuthority;
+    /// Construct an authority from decoded username/password text.
+    public new(host: UrlHost, port: Option[UInt16] = .None(), username: Option[String] = .None(), password: Option[String] = .None()): Result[UrlAuthority];
+    /// Return the host, or `None` for an explicit empty authority.
+    public host(self): Option[UrlHost];
+    /// Return the explicit port.
+    public port(self): Option[UInt16];
+    /// Return the decoded username, if userinfo is present.
+    public username(self): Option[String];
+    /// Return the decoded password, if userinfo has a password part.
+    public password(self): Option[String];
+    /// Return the serialized userinfo component without the trailing `@`.
+    public userinfo(self): Option[String];
+};
+
 /// Render a URL host, adding brackets and RFC 6874 escaping for IPv6 zones.
 given UrlHost: ToString {
     /// Return this host in URL authority syntax.
@@ -81,36 +106,76 @@ given UrlHost: Eq {
     public equals(self, other: UrlHost): Bool;
 };
 
-/// Parse, construct, resolve, and inspect RFC 3986 URL values.
-given Url {
+/// Parse RFC 3986 URLs and relative references through the standard trait.
+given Url: Parseable {
     /// Parse one RFC 3986 URL or relative reference.
     public parse(input: String): Result[Url];
-    /// Build a URL or relative reference from already separated components.
-    public from_parts(scheme: Option[String] = .None(), userinfo: Option[String] = .None(), host: Option[UrlHost] = .None(), port: Option[UInt16] = .None(), path: String = "", query: Option[String] = .None(), fragment: Option[String] = .None()): Result[Url];
+};
+
+/// Resolve and inspect immutable RFC 3986 URL values.
+given Url {
     /// Resolve a relative reference against this URL using RFC 3986 section 5.
     public resolve(self, reference: String): Result[Url];
     /// Return the scheme without the trailing colon.
     public scheme(self): Option[String];
-    /// Return the unescaped-by-design userinfo component.
+    /// Return the serialized userinfo component without the trailing `@`.
     public userinfo(self): Option[String];
+    /// Return decoded username text, if userinfo is present.
+    public username(self): Option[String];
+    /// Return decoded password text, if userinfo contains a password part.
+    public password(self): Option[String];
+    /// Return the explicit authority, including an authority with no host.
+    public authority(self): Option[UrlAuthority];
     /// Return the typed host, if this URL has one.
     public host(self): Option[UrlHost];
     /// Return the explicit port, if present.
     public port(self): Option[UInt16];
     /// Return the explicit port or the known default for this scheme.
-    public effective_port(self): Option[UInt16];
+    public port_or_known_default(self): Option[UInt16];
     /// Return the escaped path component.
     public path(self): String;
+    /// Percent-decode the serialized path into UTF-8 text.
+    public decoded_path(self): Result[String];
     /// Return the escaped query component, preserving `Some("")`.
     public query(self): Option[String];
     /// Return the escaped fragment component, preserving `Some("")`.
     public fragment(self): Option[String];
+    /// Percent-decode the fragment while preserving delimiter absence.
+    public decoded_fragment(self): Result[Option[String]];
     /// Return the HTTP request target: path plus query, never fragment.
     public request_target(self): String;
     /// Return scheme/authority only, with userinfo, path, query, and fragment removed.
     public origin(self): Option[Url];
     /// Return whether this URL declares a scheme.
     public is_absolute(self): Bool;
+};
+
+/// Construct URL values through explicit mutable build steps.
+given UrlBuilder {
+    /// Start with an empty relative reference.
+    public new(): UrlBuilder;
+    /// Start from a snapshot of an existing URL or relative reference.
+    public from_url(url: Url): UrlBuilder;
+    /// Set the serialized scheme text.
+    public set_scheme(self, scheme: String): UrlBuilder;
+    /// Remove the scheme.
+    public clear_scheme(self): UrlBuilder;
+    /// Set explicit authority presence and contents.
+    public set_authority(self, authority: UrlAuthority): UrlBuilder;
+    /// Remove the authority delimiter and all authority components.
+    public clear_authority(self): UrlBuilder;
+    /// Set the serialized path component.
+    public set_path(self, path: String): UrlBuilder;
+    /// Set an explicit serialized query, including `Some("")`.
+    public set_query(self, query: String): UrlBuilder;
+    /// Remove the query delimiter and contents.
+    public clear_query(self): UrlBuilder;
+    /// Set an explicit serialized fragment, including `Some("")`.
+    public set_fragment(self, fragment: String): UrlBuilder;
+    /// Remove the fragment delimiter and contents.
+    public clear_fragment(self): UrlBuilder;
+    /// Validate the accumulated components and produce an immutable URL.
+    public build(self): Result[Url];
 };
 
 /// Render a complete URL or relative reference.

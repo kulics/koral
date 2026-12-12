@@ -20,6 +20,13 @@ IPv6 IP literal 以 `std/net.IpAddr` 保存，只有序列化时输出 RFC 6874 
 zone `%25` 形式。测试覆盖 RFC 3986 section 5.4 normal/abnormal examples、
 IPv6 zone、端口错误、非法转义与双编译器回归。
 
+API 风格复核后，`Url` 加入 `Parseable`；`UrlBuilder` 取代公开
+`from_parts`，通过 `UrlAuthority` 区分没有 authority 与显式空 authority。
+URL 继续保留 raw `userinfo()`，并额外提供 decoded `username()` /
+`password()`。`effective_port()` 更名为 `port_or_known_default()`；
+path/fragment 增加显式 decoded accessor，query 仍要求调用方选择 RFC
+percent 或 form `+` 语义。
+
 下一步已落地 `std/tls` 的客户端面：`TlsCertificate`、结构化 `TlsError`、
 `TlsClientConfig`、`TlsConnector` 与泛型 `TlsStream[T: Reader and Writer]`。
 默认使用平台信任根、证书链与 hostname 验证；公开配置只新增 trust root 和
