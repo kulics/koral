@@ -1,10 +1,10 @@
 # std capability implementation
 
-> **Status**：P0 已完成；P1 `std/url`、`std/tls`、`std/http` client/server、JSON streaming、structured logging 与 `std/crypto` 已实施 · 2026-12-12
+> **Status**：P0 已完成；P1 `std/url`、`std/tls`、`std/http` client/server、JSON streaming、structured logging、`std/crypto` 与 `std/mime` 已实施 · 2026-12-12
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
 > **当前范围**：P1 `std/url` 的完整 URL 值、客户端 `std/tls`、`std/http` client/server、带 deadline 的 DNS、
 > `std/io` 的公开系统错误、系统调用失败迁移、JSON token streaming、JSON Lines logging，以及
-> SHA-256/HMAC-SHA-256 与常量时间比较，以及
+> SHA-256/HMAC-SHA-256 与常量时间比较、MIME 值与流式 multipart，以及
 > `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
 > codec 输入域、结构化错误、Base64/Hex 流式 adapter、文档与验证收口。
 
@@ -119,7 +119,7 @@ shim 仅保存 native context、复制输入/输出并映射失败。`constant_t
 只对等长输入做固定次数 byte traversal，不分支于 byte 差异；长度本身不是秘密。
 
 `std/rand.secure_random()` 继续是唯一的标准安全随机入口；`std/crypto` 不
-重复提供随机 API。`std/mime` 仍未实施。本次把 `samples/sha256sum` 改成
+重复提供随机 API。本次把 `samples/sha256sum` 改成
 `std/crypto.sha256_reader` 的消费者，使样例只保留 CLI 与 file policy；旧的
 sample 内 SHA-256 compression 逻辑已移除。
 
@@ -130,6 +130,40 @@ frozen reference 与 self-hosted compiler 下通过。Linux source 已以本机
 OpenSSL headers 做 `-Wall -Wextra -Werror` syntax check；Windows source 已用
 MinGW headers 编译并链接 BCrypt。Linux/Windows 尚未运行目标平台二进制，不能
 以 cross check 替代平台 runtime CI。
+
+## P1-B `std/mime`
+
+`std/mime` 提供 immutable `MediaType`、`ContentDisposition`、`Cookie` 与
+`SetCookie`。token、quoted-string、反斜杠 quoted-pair、参数重复、CR/LF 与其他
+control byte 都在 parser/render 边界校验。MIME 参数名与 media
+type/disposition 主 token 统一为小写；值与参数顺序保留。`Cookie` 只代表
+request header 中的单个 cookie-pair，`Cookie.parse_header` 负责有序的
+`name=value; ...` header；`SetCookie` 单独保留并验证 Domain、Path、Expires、
+Max-Age、Secure、HttpOnly、Partitioned、SameSite 与扩展属性。std/http
+不会自动读取、保存或发送 cookie。
+
+multipart parser 用固定 4 KiB source chunk、一个前向 boundary suffix
+window 和有界 header/preamble line buffer 工作；part body 只经 caller 提供的
+buffer 返回，不建立 `Dict`、临时文件或整包副本。`MultipartPart.close()` 与
+`MultipartReader.next_part()` 只按流前进到相邻 delimiter，不 rewind。
+reader 接受 RFC 允许的 delimiter transport padding，但强制 CRLF，且
+truncated body、缺失 close delimiter、不合法 suffix、bare LF、超限 header
+或 UTF-8 header 都直接失败。boundary 的 RFC 2046 长度/字符域在构造时验证。
+
+`MultipartWriter` 接收 `HttpHeaders` 与 `HttpBody`，用 `Writer.write_all`
+循环处理短写，按 part 逐段输出 delimiter、field、CRLF 与 body，最后输出
+close delimiter 后 flush。重复成功 finish 幂等；未结束 writer 在 Drop 时
+finish，不可恢复的底层失败通过 panic 防止静默截断。writer 发送前复核
+header token、值控制字符、单行与总 header bytes 上限。multipart 只与
+std/http 的共享 header/body 类型组合，不自动设置 request/response header，
+也不注册 HttpClient/Server 中间件。
+
+验证覆盖 media/disposition quoted parameter、重复参数、cookie attrs、
+header injection、1–N byte 短读短写、跨 boundary 任意 chunk、自动 drain、
+HttpBody streaming、transport padding、preamble/epilogue、空或截断 delimiter、
+malformed suffix 与 bare LF。流式 body 不依赖已知 Content-Length；调用方
+仍负责 multipart 之外的总 transfer budget。当前实现未实现 RFC 2231
+extended filename (`filename*`) 或自动 MIME sniffing。
 
 ## P1 TLS 原生边界
 

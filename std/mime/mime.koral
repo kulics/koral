@@ -1,0 +1,1511 @@
+using "std" { ... };
+using "std/http" { HttpBody, HttpHeaders };
+using "std/io" { IoError, Reader, Writer };
+
+/// A MIME value or header parsing failure.
+public type sendable MimeError(public detail: String, public position: Int);
+
+/// Exposes MIME syntax failures through the standard error surface.
+given MimeError: Error {
+    /// Return the MIME parsing diagnostic.
+    public message(self): String = self.detail;
+    /// MIME syntax failures do not wrap another error.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Formats MIME syntax failures as their diagnostic text.
+given MimeError: ToString {
+    /// Return the MIME parsing diagnostic.
+    public to_string(self): String = self.detail;
+};
+
+/// An immutable MIME media type and its case-insensitive parameters.
+public type sendable MediaType(
+    private _type_name: String,
+    private _subtype: String,
+    private _parameters: FrozenList[Pair[String, String]],
+);
+
+/// An immutable MIME Content-Disposition value.
+public type sendable ContentDisposition(
+    private _disposition: String,
+    private _parameters: FrozenList[Pair[String, String]],
+);
+
+/// A single `Cookie` request-header name/value pair.
+public type sendable Cookie(private _name: String, private _value: String);
+
+/// An immutable `Set-Cookie` response-header value.
+public type sendable SetCookie(
+    private _name: String,
+    private _value: String,
+    private _attributes: FrozenList[Pair[String, Option[String]]],
+);
+
+private let mime_error(detail: String, position: Int): MimeError =
+    MimeError(detail, position);
+
+private let is_mime_ows(value: UInt8): Bool = value == 9 or value == 32;
+
+private let trim_mime_ows(text: String): String = {
+    let bytes = text.as_bytes();
+    let mutable start = 0;
+    let mutable end = bytes.count();
+    while start < end and is_mime_ows(bytes[start]) then {
+        start += 1;
+    };
+    while end > start and is_mime_ows(bytes[end - 1]) then {
+        end -= 1;
+    };
+    return text.substring(start..<end);
+};
+
+private let is_token_byte(value: UInt8): Bool = {
+    if value >= 65 and value <= 90 then {
+        return true;
+    };
+    if value >= 97 and value <= 122 then {
+        return true;
+    };
+    if value >= 48 and value <= 57 then {
+        return true;
+    };
+    return value == 33 or value == 35 or value == 36 or value == 37 or value == 38 or value == 39 or value == 42 or value == 43 or value == 45 or value == 46 or value == 94 or value == 95 or value == 96 or value == 124 or value == 126;
+};
+
+private let valid_token(text: String): Bool = {
+    let bytes = text.as_bytes();
+    if bytes.count() == 0 then {
+        return false;
+    };
+    for value in bytes then {
+        if not is_token_byte(value) then {
+            return false;
+        };
+    };
+    return true;
+};
+
+private let valid_field_text(text: String): Bool = {
+    for value in text.as_bytes() then {
+        if (value < 32 and value != 9) or value == 127 then {
+            return false;
+        };
+    };
+    return true;
+};
+
+private let skip_ows(text: String, mutable at: Int): Int = {
+    let bytes = text.as_bytes();
+    while at < bytes.count() and is_mime_ows(bytes[at]) then {
+        at += 1;
+    };
+    return at;
+};
+
+private let token_end(text: String, at: Int): Int = {
+    let bytes = text.as_bytes();
+    let mutable end = at;
+    while end < bytes.count() and is_token_byte(bytes[end]) then {
+        end += 1;
+    };
+    return end;
+};
+
+private let parse_token_at(text: String, at: Int, what: String): Result[Pair[String, Int]] = {
+    let end = token_end(text, at);
+    if end == at then {
+        return Result[Pair[String, Int]].Error(
+            mime_error("invalid \(what): expected token", at),
+        );
+    };
+    return Result[Pair[String, Int]].Ok(
+        Pair[String, Int](text.substring(at..<end), end),
+    );
+};
+
+private let parse_quoted_at(text: String, at: Int): Result[Pair[String, Int]] = {
+    let bytes = text.as_bytes();
+    let mutable pos = at + 1;
+    let out = StringBuilder.new();
+    while pos < bytes.count() then {
+        let value = bytes[pos];
+        if value == 34 then {
+            return Result[Pair[String, Int]].Ok(
+                Pair[String, Int](out.to_string(), pos + 1),
+            );
+        };
+        if value == 92 then {
+            if pos + 1 >= bytes.count() then {
+                return Result[Pair[String, Int]].Error(
+                    mime_error("invalid quoted-string: trailing escape", pos),
+                );
+            };
+            let escaped = bytes[pos + 1];
+            if (escaped < 32 and escaped != 9) or escaped == 127 then {
+                return Result[Pair[String, Int]].Error(
+                    mime_error("invalid quoted-string escape: control byte", pos + 1),
+                );
+            };
+            out.push_byte(escaped);
+            pos += 2;
+            continue;
+        };
+        if (value < 32 and value != 9) or value == 127 then {
+            return Result[Pair[String, Int]].Error(
+                mime_error("invalid quoted-string: control byte", pos),
+            );
+        };
+        out.push_byte(value);
+        pos += 1;
+    };
+    return Result[Pair[String, Int]].Error(
+        mime_error("invalid quoted-string: missing closing quote", at),
+    );
+};
+
+private let parse_parameter_value(text: String, at: Int): Result[Pair[String, Int]] = {
+    if at >= text.count() then {
+        return Result[Pair[String, Int]].Error(
+            mime_error("invalid MIME parameter: missing value", at),
+        );
+    };
+    if text.as_bytes()[at] == 34 then {
+        return parse_quoted_at(text, at);
+    };
+    return parse_token_at(text, at, "MIME parameter value");
+};
+
+private let find_parameter(
+    parameters: List[Pair[String, String]],
+    name: String,
+): Option[String] = {
+    let lower = name.to_ascii_lowercase();
+    for pair in parameters then {
+        if pair.first.to_ascii_lowercase() == lower then {
+            return Option[String].Some(pair.second);
+        };
+    };
+    return Option[String].None();
+};
+
+private let contains_parameter(
+    parameters: List[Pair[String, String]],
+    name: String,
+): Bool =
+    find_parameter(parameters, name).is_some();
+
+private let parse_parameters(
+    text: String,
+    mutable at: Int,
+    what: String,
+): Result[List[Pair[String, String]]] = {
+    let out = List[Pair[String, String]].new();
+    let bytes = text.as_bytes();
+    while true then {
+        at = skip_ows(text, at);
+        if at == bytes.count() then {
+            return Result[List[Pair[String, String]]].Ok(out);
+        };
+        if bytes[at] != 59 then {
+            return Result[List[Pair[String, String]]].Error(
+                mime_error("invalid \(what): expected ';'", at),
+            );
+        };
+        at = skip_ows(text, at + 1);
+        let name_pair = parse_token_at(text, at, "\(what) parameter name") or let e in {
+            return Result[List[Pair[String, String]]].Error(e);
+        };
+        let name = name_pair.first.to_ascii_lowercase();
+        if contains_parameter(out, name) then {
+            return Result[List[Pair[String, String]]].Error(
+                mime_error("duplicate \(what) parameter '\(name)'", at),
+            );
+        };
+        at = skip_ows(text, name_pair.second);
+        if at >= bytes.count() or bytes[at] != 61 then {
+            return Result[List[Pair[String, String]]].Error(
+                mime_error("invalid \(what) parameter '\(name)': expected '='", at),
+            );
+        };
+        at = skip_ows(text, at + 1);
+        let value_pair = parse_parameter_value(text, at) or let e in {
+            return Result[List[Pair[String, String]]].Error(e);
+        };
+        out.push(Pair[String, String](name, value_pair.first));
+        at = value_pair.second;
+    };
+    return Result[List[Pair[String, String]]].Ok(out);
+};
+
+private let quote_parameter(value: String): String = {
+    if valid_token(value) then {
+        return value;
+    };
+    let out = StringBuilder.new();
+    out.push_byte(34);
+    for byte in value.as_bytes() then {
+        if byte == 34 or byte == 92 then {
+            out.push_byte(92);
+        };
+        out.push_byte(byte);
+    };
+    out.push_byte(34);
+    return out.to_string();
+};
+
+private let render_parameters(parameters: FrozenList[Pair[String, String]]): String = {
+    let out = StringBuilder.new();
+    let values = parameters.to_list();
+    for pair in values then {
+        out.push_string("; ");
+        out.push_string(pair.first);
+        out.push_byte(61);
+        out.push_string(quote_parameter(pair.second));
+    };
+    return out.to_string();
+};
+
+/// Parse and inspect immutable MIME media types.
+given MediaType {
+    /// Parse a `type/subtype` value with optional semicolon parameters.
+    public parse(text: String): Result[MediaType] = {
+        if not valid_field_text(text) then {
+            return Result[MediaType].Error(
+                mime_error("invalid MediaType: control byte", 0),
+            );
+        };
+        let mutable at = skip_ows(text, 0);
+        let type_pair = parse_token_at(text, at, "media type") or let e in {
+            return Result[MediaType].Error(e);
+        };
+        let type_name = type_pair.first.to_ascii_lowercase();
+        at = type_pair.second;
+        if at >= text.count() or text.as_bytes()[at] != 47 then {
+            return Result[MediaType].Error(
+                mime_error("invalid media type: expected '/'", at),
+            );
+        };
+        let subtype_pair = parse_token_at(text, at + 1, "media subtype") or let e in {
+            return Result[MediaType].Error(e);
+        };
+        let subtype = subtype_pair.first.to_ascii_lowercase();
+        let parameters = parse_parameters(text, subtype_pair.second, "media type") or let e in {
+            return Result[MediaType].Error(e);
+        };
+        return Result[MediaType].Ok(
+            MediaType(type_name, subtype, parameters.into_frozen_list()),
+        );
+    };
+
+    /// Return the normalized top-level type token.
+    public type_name(self): String = self._type_name;
+    /// Return the normalized subtype token.
+    public subtype(self): String = self._subtype;
+
+    /// Find a case-insensitive parameter value.
+    public parameter(self, name: String): Option[String] = {
+        let values = self._parameters.to_list();
+        return find_parameter(values, name);
+    };
+
+    /// Copy all parameters in appearance order.
+    public parameters(self): List[Pair[String, String]] = self._parameters.to_list();
+};
+
+/// Canonically render a media type and its parameters.
+given MediaType: ToString {
+    /// Render with lowercase tokens and safely quoted parameter values.
+    public to_string(self): String =
+        self._type_name + "/" + self._subtype + render_parameters(self._parameters);
+};
+
+/// Parse and inspect immutable Content-Disposition values.
+given ContentDisposition {
+    /// Parse a disposition token with optional parameters.
+    public parse(text: String): Result[ContentDisposition] = {
+        if not valid_field_text(text) then {
+            return Result[ContentDisposition].Error(
+                mime_error("invalid Content-Disposition: control byte", 0),
+            );
+        };
+        let at = skip_ows(text, 0);
+        let disposition_pair = parse_token_at(text, at, "content disposition") or let e in {
+            return Result[ContentDisposition].Error(e);
+        };
+        let parameters = parse_parameters(
+            text,
+            disposition_pair.second,
+            "content disposition",
+        ) or let e in {
+            return Result[ContentDisposition].Error(e);
+        };
+        return Result[ContentDisposition].Ok(
+            ContentDisposition(
+                disposition_pair.first.to_ascii_lowercase(),
+                parameters.into_frozen_list(),
+            ),
+        );
+    };
+
+    /// Return the normalized disposition token.
+    public disposition(self): String = self._disposition;
+
+    /// Find a case-insensitive disposition parameter.
+    public parameter(self, name: String): Option[String] = {
+        let values = self._parameters.to_list();
+        return find_parameter(values, name);
+    };
+
+    /// Copy all parameters in appearance order.
+    public parameters(self): List[Pair[String, String]] = self._parameters.to_list();
+
+    /// Return the `name` parameter commonly used by multipart/form-data.
+    public name(self): Option[String] = self.parameter("name");
+    /// Return the `filename` parameter, if present.
+    public file_name(self): Option[String] = self.parameter("filename");
+};
+
+/// Canonically render a Content-Disposition value.
+given ContentDisposition: ToString {
+    /// Render the disposition and safely quoted parameters.
+    public to_string(self): String =
+        self._disposition + render_parameters(self._parameters);
+};
+
+private let parse_cookie_pair_at(
+    text: String,
+    start: Int,
+    stop_at_semicolon: Bool,
+): Result[Pair[Pair[String, String], Int]] = {
+    let bytes = text.as_bytes();
+    let mutable at = skip_ows(text, start);
+    let name_pair = parse_token_at(text, at, "cookie name") or let e in {
+        return Result[Pair[Pair[String, String], Int]].Error(e);
+    };
+    at = skip_ows(text, name_pair.second);
+    if at >= bytes.count() or bytes[at] != 61 then {
+        return Result[Pair[Pair[String, String], Int]].Error(
+            mime_error("invalid cookie pair: expected '='", at),
+        );
+    };
+    at = skip_ows(text, at + 1);
+    if at >= bytes.count() then {
+        return Result[Pair[Pair[String, String], Int]].Ok(
+            Pair[Pair[String, String], Int](
+                Pair[String, String](name_pair.first, ""),
+                at,
+            ),
+        );
+    };
+    let mutable value = "";
+    if bytes[at] == 34 then {
+        let quoted = parse_quoted_at(text, at) or let e in {
+            return Result[Pair[Pair[String, String], Int]].Error(e);
+        };
+        value = quoted.first;
+        at = quoted.second;
+    } else {
+        let begin = at;
+        while at < bytes.count() and bytes[at] != 59 and not is_mime_ows(bytes[at]) then {
+            let value_byte = bytes[at];
+            if not (value_byte == 33 or (value_byte >= 35 and value_byte <= 43) or (value_byte >= 45 and value_byte <= 58) or (value_byte >= 60 and value_byte <= 91) or (value_byte >= 93 and value_byte <= 126) or value_byte >= 128) then {
+                return Result[Pair[Pair[String, String], Int]].Error(
+                    mime_error("invalid cookie value byte", at),
+                );
+            };
+            at += 1;
+        };
+        value = text.substring(begin..<at);
+    };
+    at = skip_ows(text, at);
+    if not stop_at_semicolon and at != bytes.count() then {
+        return Result[Pair[Pair[String, String], Int]].Error(
+            mime_error("unexpected data after cookie value", at),
+        );
+    };
+    return Result[Pair[Pair[String, String], Int]].Ok(
+        Pair[Pair[String, String], Int](Pair[String, String](name_pair.first, value), at),
+    );
+};
+
+private let cookie_value_needs_quotes(value: String): Bool = {
+    if value.is_empty() then {
+        return false;
+    };
+    for byte in value.as_bytes() then {
+        if byte == 44 or byte == 59 or byte == 92 or byte == 34 or byte < 33 or byte == 127 then {
+            return true;
+        };
+    };
+    return false;
+};
+
+private let render_cookie_value(value: String): String = {
+    if not cookie_value_needs_quotes(value) then {
+        return value;
+    };
+    return quote_parameter(value);
+};
+
+/// Construct and parse request-cookie pairs.
+given Cookie {
+    /// Construct and validate one request-cookie name/value pair.
+    public new(name: String, value: String): Result[Cookie] = {
+        if not valid_token(name) then {
+            return Result[Cookie].Error(mime_error("invalid cookie name", 0));
+        };
+        let rendered = render_cookie_value(value);
+        let candidate = "\(name)=\(rendered)";
+        let parsed = Cookie.parse(candidate);
+        return parsed;
+    };
+
+    /// Parse one cookie-pair; attributes and additional pairs are rejected.
+    public parse(text: String): Result[Cookie] = {
+        if not valid_field_text(text) then {
+            return Result[Cookie].Error(mime_error("invalid Cookie: control byte", 0));
+        };
+        let pair = parse_cookie_pair_at(text, 0, false) or let e in {
+            return Result[Cookie].Error(e);
+        };
+        return Result[Cookie].Ok(Cookie(pair.first.first, pair.first.second));
+    };
+
+    /// Parse an ordered `Cookie` request header.
+    public parse_header(text: String): Result[List[Cookie]] = {
+        if not valid_field_text(text) then {
+            return Result[List[Cookie]].Error(
+                mime_error("invalid Cookie header: control byte", 0),
+            );
+        };
+        let cookies = List[Cookie].new();
+        if text.trim_ascii().is_empty() then {
+            return Result[List[Cookie]].Ok(cookies);
+        };
+        let mutable at = 0;
+        while at < text.count() then {
+            let pair = parse_cookie_pair_at(text, at, true) or let e in {
+                return Result[List[Cookie]].Error(e);
+            };
+            cookies.push(Cookie(pair.first.first, pair.first.second));
+            at = pair.second;
+            if at == text.count() then {
+                break;
+            };
+            if text.as_bytes()[at] != 59 then {
+                return Result[List[Cookie]].Error(
+                    mime_error("invalid Cookie header: expected ';'", at),
+                );
+            };
+            at += 1;
+        };
+        return Result[List[Cookie]].Ok(cookies);
+    };
+
+    /// Return the cookie name.
+    public name(self): String = self._name;
+    /// Return the unquoted cookie value.
+    public value(self): String = self._value;
+};
+
+/// Render one request-cookie pair.
+given Cookie: ToString {
+    /// Render a validated cookie value, quoting it when necessary.
+    public to_string(self): String = self._name + "=" + render_cookie_value(self._value);
+};
+
+private let split_cookie_attributes(text: String): Result[List[String]] = {
+    let out = List[String].new();
+    let bytes = text.as_bytes();
+    let mutable start = 0;
+    let mutable at = 0;
+    let mutable quoted = false;
+    let mutable escaped = false;
+    while at < bytes.count() then {
+        let byte = bytes[at];
+        if quoted and escaped then {
+            escaped = false;
+        } else if quoted and byte == 92 then {
+            escaped = true;
+        } else if byte == 34 then {
+            quoted = not quoted;
+        } else if byte == 59 and not quoted then {
+            out.push(text.substring(start..<at));
+            start = at + 1;
+        };
+        at += 1;
+    };
+    if quoted or escaped then {
+        return Result[List[String]].Error(
+            mime_error("invalid Set-Cookie: unterminated quoted-string", start),
+        );
+    };
+    out.push(text.substring(start..<text.count()));
+    return Result[List[String]].Ok(out);
+};
+
+private let set_cookie_attribute_position(
+    attributes: FrozenList[Pair[String, Option[String]]],
+    name: String,
+): Option[Int] = {
+    let values = attributes.to_list();
+    let lower = name.to_ascii_lowercase();
+    let mutable at = 0;
+    for pair in values then {
+        if pair.first.to_ascii_lowercase() == lower then {
+            return Option[Int].Some(at);
+        };
+        at += 1;
+    };
+    return Option[Int].None();
+};
+
+private let list_has_set_cookie_attribute(
+    attributes: List[Pair[String, Option[String]]],
+    name: String,
+): Bool = {
+    let lower = name.to_ascii_lowercase();
+    for pair in attributes then {
+        if pair.first.to_ascii_lowercase() == lower then {
+            return true;
+        };
+    };
+    return false;
+};
+
+private let set_cookie_attribute(
+    attributes: FrozenList[Pair[String, Option[String]]],
+    name: String,
+): Option[String] = {
+    let values = attributes.to_list();
+    let lower = name.to_ascii_lowercase();
+    for pair in values then {
+        if pair.first.to_ascii_lowercase() == lower then {
+            return pair.second;
+        };
+    };
+    return Option[String].None();
+};
+
+private let parse_cookie_decimal(value: String): Result[Int] = {
+    let bytes = value.as_bytes();
+    if bytes.count() == 0 then {
+        return Result[Int].Error(mime_error("invalid Max-Age: empty value", 0));
+    };
+    let mutable at = 0;
+    let mutable negative = false;
+    if bytes[0] == 45 then {
+        negative = true;
+        at = 1;
+    };
+    if at == bytes.count() then {
+        return Result[Int].Error(mime_error("invalid Max-Age", 0));
+    };
+    let mutable number = Int(0);
+    while at < bytes.count() then {
+        if bytes[at] < 48 or bytes[at] > 57 then {
+            return Result[Int].Error(mime_error("invalid Max-Age", at));
+        };
+        let digit = Int(bytes[at]) - 48;
+        if number > (Int.max_value() - digit) / 10 then {
+            return Result[Int].Error(mime_error("Max-Age out of range", at));
+        };
+        number = number * 10 + digit;
+        at += 1;
+    };
+    return Result[Int].Ok(if negative then 0 - number else number);
+};
+
+/// Parse and inspect Set-Cookie response values.
+given SetCookie {
+    /// Parse and validate one `Set-Cookie` field value.
+    public parse(text: String): Result[SetCookie] = {
+        if not valid_field_text(text) then {
+            return Result[SetCookie].Error(
+                mime_error("invalid Set-Cookie: control byte", 0),
+            );
+        };
+        let parts = split_cookie_attributes(text) or let e in {
+            return Result[SetCookie].Error(e);
+        };
+        if parts.count() == 0 then {
+            return Result[SetCookie].Error(mime_error("empty Set-Cookie", 0));
+        };
+        let pair = parse_cookie_pair_at(parts[0], 0, false) or let e in {
+            return Result[SetCookie].Error(e);
+        };
+        let attrs = List[Pair[String, Option[String]]].new();
+        let mutable index = 1;
+        while index < parts.count() then {
+            let raw = parts[index].trim_ascii();
+            if raw.is_empty() then {
+                return Result[SetCookie].Error(
+                    mime_error("invalid Set-Cookie: empty attribute", index),
+                );
+            };
+            let equals = raw.find("=");
+            let attr_name = trim_attribute_name(
+                when equals in {
+                    .Some(at) then raw.substring(0..<at),
+                    .None() then raw,
+                },
+            );
+            if not valid_token(attr_name) then {
+                return Result[SetCookie].Error(
+                    mime_error("invalid Set-Cookie attribute name", index),
+                );
+            };
+            let lower = attr_name.to_ascii_lowercase();
+            if list_has_set_cookie_attribute(attrs, lower) then {
+                return Result[SetCookie].Error(
+                    mime_error("duplicate Set-Cookie attribute '\(attr_name)'", index),
+                );
+            };
+            let mutable attr_value = Option[String].None();
+            when equals in {
+                .Some(at) then {
+                    let raw_value = raw.substring((at + 1)...).trim_ascii();
+                    if raw_value.is_empty() then {
+                        return Result[SetCookie].Error(
+                            mime_error(
+                                "invalid Set-Cookie attribute: empty value",
+                                index,
+                            ),
+                        );
+                    };
+                    if lower == "secure" or lower == "httponly" or lower == "partitioned" then {
+                        return Result[SetCookie].Error(
+                            mime_error(
+                                "Set-Cookie flag attribute cannot have a value",
+                                index,
+                            ),
+                        );
+                    };
+                    let value_pair = if raw_value.as_bytes()[0] == 34 then {
+                        parse_quoted_at(raw_value, 0) or let e in {
+                            return Result[SetCookie].Error(e);
+                        }
+                    } else {
+                        Pair[String, Int](raw_value, raw_value.count())
+                    };
+                    if value_pair.second != raw_value.count() then {
+                        return Result[SetCookie].Error(
+                            mime_error(
+                                "trailing data after quoted cookie attribute",
+                                index,
+                            ),
+                        );
+                    };
+                    attr_value = Option[String].Some(value_pair.first);
+                },
+                .None() then {
+                    if lower != "secure" and lower != "httponly" and lower != "partitioned" then {
+                        return Result[SetCookie].Error(
+                            mime_error(
+                                "Set-Cookie attribute '\(attr_name)' needs a value",
+                                index,
+                            ),
+                        );
+                    };
+                },
+            };
+            if lower == "max-age" then {
+                parse_cookie_decimal(attr_value.unwrap()) or let e in {
+                    return Result[SetCookie].Error(e);
+                };
+            } else if lower == "samesite" then {
+                let same = attr_value.unwrap().to_ascii_lowercase();
+                if same != "strict" and same != "lax" and same != "none" then {
+                    return Result[SetCookie].Error(
+                        mime_error("invalid SameSite value", index),
+                    );
+                };
+            };
+            if attr_value.is_some() and not valid_field_text(attr_value.unwrap()) then {
+                return Result[SetCookie].Error(
+                    mime_error("invalid Set-Cookie attribute value", index),
+                );
+            };
+            attrs.push(Pair[String, Option[String]](attr_name, attr_value));
+            index += 1;
+        };
+        return Result[SetCookie].Ok(
+            SetCookie(pair.first.first, pair.first.second, attrs.into_frozen_list()),
+        );
+    };
+
+    /// Return the cookie name.
+    public name(self): String = self._name;
+    /// Return the unquoted cookie value.
+    public value(self): String = self._value;
+    /// Return the Domain attribute.
+    public domain(self): Option[String] = set_cookie_attribute(
+        self._attributes,
+        "domain",
+    );
+    /// Return the Path attribute.
+    public path(self): Option[String] = set_cookie_attribute(self._attributes, "path");
+    /// Return the Expires attribute.
+    public expires(self): Option[String] =
+        set_cookie_attribute(self._attributes, "expires");
+    /// Return Max-Age as a checked machine integer.
+    public max_age(self): Option[Int] = when self._attributes_attr("max-age") in {
+        .Some(value) then Option[Int].Some(parse_cookie_decimal(value).unwrap()),
+        .None() then Option[Int].None(),
+    };
+    /// Whether the Secure flag is present.
+    public secure(self): Bool =
+        set_cookie_attribute_position(self._attributes, "secure").is_some();
+    /// Whether the HttpOnly flag is present.
+    public http_only(self): Bool =
+        set_cookie_attribute_position(self._attributes, "httponly").is_some();
+    /// Whether the Partitioned flag is present.
+    public partitioned(self): Bool =
+        set_cookie_attribute_position(self._attributes, "partitioned").is_some();
+    /// Return the validated SameSite attribute text.
+    public same_site(self): Option[String] =
+        set_cookie_attribute(self._attributes, "samesite");
+
+    /// Return any known or extension attribute value by case-insensitive name.
+    ///
+    /// Flag attributes return `.None()` because they have no value. Use the
+    /// dedicated `secure`, `http_only`, or `partitioned` accessors to test them.
+    public attribute(self, name: String): Option[String] = self._attributes_attr(name);
+
+    private _attributes_attr(self, name: String): Option[String] =
+        set_cookie_attribute(self._attributes, name);
+};
+
+private let trim_attribute_name(text: String): String = text.trim_ascii();
+
+private let render_set_cookie_attribute(name: String, value: String): String = {
+    let lower = name.to_ascii_lowercase();
+    if lower == "max-age" or lower == "samesite" then {
+        return value;
+    };
+    if lower == "expires" and not value.contains(";") and not value.contains("\"") and not value.contains(
+        "\\",
+    ) and not value.is_empty() and not is_mime_ows(value[0]) and not is_mime_ows(
+        value[value.count() - 1],
+    ) then {
+        return value;
+    };
+    if not value.is_empty() and (is_mime_ows(value[0]) or is_mime_ows(
+        value[value.count() - 1],
+    )) then {
+        return quote_parameter(value);
+    };
+    for byte in value.as_bytes() then {
+        if byte == 59 or byte == 34 or byte == 92 or (byte < 32 and byte != 9) or byte == 127 then {
+            return quote_parameter(value);
+        };
+    };
+    return value;
+};
+
+/// Render a validated Set-Cookie field value.
+given SetCookie: ToString {
+    /// Preserve attribute order while safely rendering quoted values.
+    public to_string(self): String = {
+        let out = StringBuilder.new();
+        out.push_string(self._name);
+        out.push_byte(61);
+        out.push_string(render_cookie_value(self._value));
+        for pair in self._attributes.to_list() then {
+            out.push_string("; ");
+            out.push_string(pair.first);
+            when pair.second in {
+                .Some(value) then {
+                    out.push_byte(61);
+                    out.push_string(render_set_cookie_attribute(pair.first, value));
+                },
+                .None() then {},
+            };
+        };
+        return out.to_string();
+    };
+};
+
+/// The streaming body Reader for one multipart part.
+public type mutable MultipartPart(
+    private _headers: HttpHeaders,
+    private _name: Option[String],
+    private _file_name: Option[String],
+    private mutable read_source: Option[([]mutable UInt8) -> Result[Int]],
+    private part_id: Int,
+    private mutable closed: Bool,
+);
+
+private type mutable MultipartReaderState[R: Reader](
+    private mutable inner: Option[R],
+    private boundary: String,
+    private marker: String,
+    private opening_marker: String,
+    private mutable buffer: List[UInt8],
+    private mutable buffer_start: Int,
+    private mutable eof: Bool,
+    private mutable started: Bool,
+    private mutable finished: Bool,
+    private mutable headers_pending: Bool,
+    private mutable active_part: Int,
+    private mutable next_part_id: Int,
+    private mutable failed: Bool,
+    private mutable failure_detail: String,
+);
+
+/// A bounded, streaming multipart body reader.
+public type mutable MultipartReader[R: Reader](private state: MultipartReaderState[R]);
+
+private type mutable MultipartWriterState[W: Writer](
+    private mutable inner: Option[W],
+    private boundary: String,
+    private mutable wrote_part: Bool,
+    private mutable finished: Bool,
+    private mutable failed: Bool,
+    private mutable failure_detail: String,
+);
+
+/// A streaming multipart/form-data writer.
+public type mutable MultipartWriter[W: Writer](private state: MultipartWriterState[W]);
+
+private let max_multipart_headers(): Int = 100;
+private let max_multipart_header_bytes(): Int = 65536;
+private let max_multipart_header_line(): Int = 8192;
+
+private let valid_boundary(boundary: String): Bool = {
+    let bytes = boundary.as_bytes();
+    if bytes.count() == 0 or bytes.count() > 70 then {
+        return false;
+    };
+    for i in 0..<bytes.count() then {
+        let value = bytes[i];
+        let allowed = (value >= 65 and value <= 90) or (value >= 97 and value <= 122) or (value >= 48 and value <= 57) or value == 32 or value == 39 or value == 40 or value == 41 or value == 43 or value == 44 or value == 45 or value == 46 or value == 47 or value == 58 or value == 61 or value == 63 or value == 95;
+        if not allowed or (i == bytes.count() - 1 and value == 32) then {
+            return false;
+        };
+    };
+    return true;
+};
+
+private let boundary_mismatch(detail: String): Error = IoError.Other(detail);
+
+private let list_remove_prefix(values: List[UInt8], count: Int): Void = {
+    if count <= 0 then {
+        return;
+    };
+    let remaining = values.count() - count;
+    if remaining == 0 then {
+        values.clear();
+        return;
+    };
+    for at in 0..<remaining then {
+        values[at] = values[count + at];
+    };
+    values.truncate(remaining);
+};
+
+given[R: Reader] MultipartReaderState[R] {
+    private inner_ref(self): R = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("MultipartReader: inner already taken"),
+    };
+
+    private remember_failure(self, detail: String): Void = {
+        self.failed = true;
+        self.failure_detail = detail;
+    };
+
+    private failure(self): Error =
+        boundary_mismatch(
+            if self.failure_detail.is_empty() then "multipart stream failed"
+            else self.failure_detail,
+        );
+
+    private fill(self): Result[Int] = {
+        if self.failed then {
+            return Result[Int].Error(self.failure());
+        };
+        if self.eof then {
+            return Result[Int].Ok(0);
+        };
+        if self.buffer_start > 0 then {
+            if self.buffer_start == self.buffer.count() then {
+                self.buffer.clear();
+            } else {
+                list_remove_prefix(self.buffer, self.buffer_start);
+            };
+            self.buffer_start = 0;
+        };
+        let chunk = make_bytes(4096);
+        let n = self.inner_ref().read(into = chunk) or let error in {
+            self.remember_failure(error.message());
+            return Result[Int].Error(error);
+        };
+        if n < 0 or n > chunk.count() then {
+            panic("MultipartReader: Reader returned out-of-range count");
+        };
+        if n == 0 then {
+            self.eof = true;
+            return Result[Int].Ok(0);
+        };
+        self.buffer.push_slice(chunk[0..<n]);
+        return Result[Int].Ok(n);
+    };
+
+    private available(self): Int = self.buffer.count() - self.buffer_start;
+
+    private consume_byte(self): Result[Option[UInt8]] = {
+        while self.available() == 0 and not self.eof then {
+            self.fill() or return;
+        };
+        if self.available() == 0 then {
+            return Result[Option[UInt8]].Ok(Option[UInt8].None());
+        };
+        let value = self.buffer[self.buffer_start];
+        self.buffer_start += 1;
+        return Result[Option[UInt8]].Ok(Option[UInt8].Some(value));
+    };
+
+    private read_crlf_line(self, what: String, limit: Int): Result[String] = {
+        let out = List[UInt8].new();
+        let mutable saw_cr = false;
+        while true then {
+            let byte = self.consume_byte() or return;
+            when byte in {
+                .None() then {
+                    self.remember_failure("multipart \(what) truncated at EOF");
+                    return Result[String].Error(self.failure());
+                },
+                .Some(value) then {
+                    if saw_cr then {
+                        if value != 10 then {
+                            self.remember_failure(
+                                "multipart \(what) uses non-CRLF line ending",
+                            );
+                            return Result[String].Error(self.failure());
+                        };
+                        return when String.from_bytes(out.into_slice()) in {
+                            .Ok(text) then Result[String].Ok(text),
+                            .Error(_) then {
+                                self.remember_failure(
+                                    "multipart \(what) is not valid UTF-8",
+                                );
+                                Result[String].Error(self.failure())
+                            },
+                        };
+                    };
+                    if value == 13 then {
+                        saw_cr = true;
+                    } else {
+                        if value == 10 then {
+                            self.remember_failure(
+                                "multipart \(what) uses bare LF line ending",
+                            );
+                            return Result[String].Error(self.failure());
+                        };
+                        if out.count() >= limit then {
+                            self.remember_failure(
+                                "multipart \(what) exceeds byte limit",
+                            );
+                            return Result[String].Error(self.failure());
+                        };
+                        out.push(value);
+                    };
+                },
+            };
+        };
+        return Result[String].Error(self.failure());
+    };
+
+    private consume_opening_boundary(self): Result[Void] = {
+        while true then {
+            let line = self.read_crlf_line(
+                "preamble or opening boundary",
+                max_multipart_header_line(),
+            ) or return;
+            if line == self.opening_marker or line == self.opening_marker + "--" then {
+                if line.ends_with("--") then {
+                    self.finished = true;
+                } else {
+                    self.headers_pending = true;
+                };
+                self.started = true;
+                return Result[Void].Ok({});
+            };
+            let trimmed = trim_mime_ows(line);
+            if trimmed == self.opening_marker or trimmed == self.opening_marker + "--" then {
+                if trimmed.ends_with("--") then {
+                    self.finished = true;
+                } else {
+                    self.headers_pending = true;
+                };
+                self.started = true;
+                return Result[Void].Ok({});
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    private parse_headers(self): Result[HttpHeaders] = {
+        let headers = HttpHeaders.new();
+        let mutable total = 0;
+        let mutable count = 0;
+        while true then {
+            let line = self.read_crlf_line("part headers", max_multipart_header_line()) or return;
+            total += line.count() + 2;
+            if total > max_multipart_header_bytes() then {
+                self.remember_failure("multipart part headers exceed byte limit");
+                return Result[HttpHeaders].Error(self.failure());
+            };
+            if line.is_empty() then {
+                return Result[HttpHeaders].Ok(headers);
+            };
+            count += 1;
+            if count > max_multipart_headers() then {
+                self.remember_failure("multipart part has too many headers");
+                return Result[HttpHeaders].Error(self.failure());
+            };
+            let colon = line.find(":") or else {
+                self.remember_failure("multipart header is missing ':'");
+                return Result[HttpHeaders].Error(self.failure());
+            };
+            let name = line.substring(0..<colon);
+            if not valid_token(name) or name.is_empty() then {
+                self.remember_failure("multipart header has an invalid name");
+                return Result[HttpHeaders].Error(self.failure());
+            };
+            let value = trim_mime_ows(line.substring((colon + 1)...));
+            headers.append(name, value) or let error in {
+                self.remember_failure(error.message());
+                return Result[HttpHeaders].Error(error);
+            };
+        };
+        return Result[HttpHeaders].Error(self.failure());
+    };
+
+    private marker_match_at(self, at: Int): Bool = {
+        let bytes = self.marker.as_bytes();
+        if at + bytes.count() > self.buffer.count() then {
+            return false;
+        };
+        for i in 0..<bytes.count() then {
+            if self.buffer[at + i] != bytes[i] then {
+                return false;
+            };
+        };
+        return true;
+    };
+
+    private find_marker(self): Option[Int] = {
+        let last = self.buffer.count() - self.marker.count();
+        if last < self.buffer_start then {
+            return Option[Int].None();
+        };
+        let mutable at = self.buffer_start;
+        while at <= last then {
+            if self.marker_match_at(at) then {
+                return Option[Int].Some(at);
+            };
+            at += 1;
+        };
+        return Option[Int].None();
+    };
+
+    private boundary_candidate_here(self): Result[Option[Pair[Int, Bool]]] = {
+        let mutable offset = self.marker.count();
+        while true then {
+            while self.available() < offset + 2 and not self.eof then {
+                self.fill() or return;
+            };
+            if self.available() < offset + 2 then {
+                return Result[Option[Pair[Int, Bool]]].Ok(
+                    Option[Pair[Int, Bool]].None(),
+                );
+            };
+            let first = self.buffer[self.buffer_start + offset];
+            let second = self.buffer[self.buffer_start + offset + 1];
+            if first == 13 and second == 10 then {
+                return Result[Option[Pair[Int, Bool]]].Ok(
+                    Option[Pair[Int, Bool]].Some(Pair[Int, Bool](offset + 2, false)),
+                );
+            };
+            if first == 45 and second == 45 then {
+                offset += 2;
+                while true then {
+                    while self.available() < offset + 2 and not self.eof then {
+                        self.fill() or return;
+                    };
+                    if self.available() < offset + 2 then {
+                        return Result[Option[Pair[Int, Bool]]].Ok(
+                            Option[Pair[Int, Bool]].None(),
+                        );
+                    };
+                    let close_first = self.buffer[self.buffer_start + offset];
+                    let close_second = self.buffer[self.buffer_start + offset + 1];
+                    if close_first == 13 and close_second == 10 then {
+                        return Result[Option[Pair[Int, Bool]]].Ok(
+                            Option[Pair[Int, Bool]].Some(
+                                Pair[Int, Bool](offset + 2, true),
+                            ),
+                        );
+                    };
+                    if close_first != 32 and close_first != 9 then {
+                        return Result[Option[Pair[Int, Bool]]].Ok(
+                            Option[Pair[Int, Bool]].None(),
+                        );
+                    };
+                    offset += 1;
+                };
+            };
+            if first != 32 and first != 9 then {
+                return Result[Option[Pair[Int, Bool]]].Ok(
+                    Option[Pair[Int, Bool]].None(),
+                );
+            };
+            offset += 1;
+        };
+        return Result[Option[Pair[Int, Bool]]].Error(self.failure());
+    };
+
+    private consume_boundary_candidate(self, consumed: Int, closing: Bool): Void = {
+        self.buffer_start += consumed;
+        self.active_part = 0;
+        if closing then {
+            self.finished = true;
+        } else {
+            self.headers_pending = true;
+        };
+    };
+
+    private read_part_bytes(self, part_id: Int, into: []mutable UInt8): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        if self.failed then {
+            return Result[Int].Error(self.failure());
+        };
+        if self.active_part != part_id or self.headers_pending or self.finished then {
+            return Result[Int].Ok(0);
+        };
+        while true then {
+            let marker_at = self.find_marker();
+            when marker_at in {
+                .Some(at) then {
+                    if at > self.buffer_start then {
+                        let amount = min(into.count(), at - self.buffer_start);
+                        for i in 0..<amount then {
+                            into[i] = self.buffer[self.buffer_start + i];
+                        };
+                        self.buffer_start += amount;
+                        return Result[Int].Ok(amount);
+                    };
+                    let candidate = self.boundary_candidate_here() or return;
+                    when candidate in {
+                        .Some(value) then {
+                            self.consume_boundary_candidate(value.first, value.second);
+                            return Result[Int].Ok(0);
+                        },
+                        .None() then {
+                            into[0] = self.buffer[self.buffer_start];
+                            self.buffer_start += 1;
+                            return Result[Int].Ok(1);
+                        },
+                    };
+                },
+                .None() then {},
+            };
+            let marker_length = self.marker.count();
+            let safe = self.available() - marker_length + 1;
+            if safe > 0 then {
+                let amount = min(into.count(), safe);
+                for i in 0..<amount then {
+                    into[i] = self.buffer[self.buffer_start + i];
+                };
+                self.buffer_start += amount;
+                return Result[Int].Ok(amount);
+            };
+            let before = self.available();
+            self.fill() or return;
+            if self.eof and self.available() == before then {
+                self.remember_failure(
+                    "multipart body truncated before closing boundary",
+                );
+                return Result[Int].Error(self.failure());
+            };
+        };
+        return Result[Int].Error(self.failure());
+    };
+
+    private drain_part(self, part_id: Int): Result[Void] = {
+        if self.active_part != part_id then {
+            return Result[Void].Ok({});
+        };
+        let buffer = make_bytes(8192);
+        while true then {
+            let n = self.read_part_bytes(part_id, buffer) or return;
+            if n == 0 then {
+                return Result[Void].Ok({});
+            };
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+/// Multipart parts expose only their remaining body bytes as a Reader.
+given MultipartPart: Reader {
+    /// Read the current part without crossing its delimiter.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.closed or into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        return when self.read_source in {
+            .Some(read) then read(into),
+            .None() then Result[Int].Ok(0),
+        };
+    };
+};
+
+/// Access multipart part metadata and drain lifecycle.
+given MultipartPart {
+    /// Return the shared, order-preserving part headers.
+    public headers(self): HttpHeaders = self._headers;
+    /// Return the form-data `name` parameter, if present.
+    public name(self): Option[String] = self._name;
+    /// Return the form-data `filename` parameter, if present.
+    public file_name(self): Option[String] = self._file_name;
+
+    /// Drain this part to its boundary. The consumed Reader position is shared
+    /// with the MultipartReader.
+    public close(self): Result[Void] = {
+        if self.closed then {
+            return Result[Void].Ok({});
+        };
+        let chunk = make_bytes(8192);
+        while true then {
+            let n = self.read(into = chunk) or return;
+            if n == 0 then {
+                self.closed = true;
+                self.read_source = Option[([]mutable UInt8) -> Result[Int]].None();
+                return Result[Void].Ok({});
+            };
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+/// Construct and advance a streaming multipart body reader.
+given[R: Reader] MultipartReader[R] {
+    /// Validate the boundary and wrap a streaming source.
+    public new(from: R, boundary: String): Result[MultipartReader[R]] = {
+        if not valid_boundary(boundary) then {
+            return Result[MultipartReader[R]].Error(
+                boundary_mismatch("invalid multipart boundary"),
+            );
+        };
+        let state = MultipartReaderState[R](
+            Option[R].Some(from),
+            boundary,
+            "\r\n--" + boundary,
+            "--" + boundary,
+            List[UInt8].new(),
+            0,
+            false,
+            false,
+            false,
+            false,
+            0,
+            0,
+            false,
+            "",
+        );
+        return Result[MultipartReader[R]].Ok(MultipartReader[R](state));
+    };
+
+    /// Return the next part. The previous part is drained when still open.
+    public next_part(self): Result[Option[MultipartPart]] = {
+        if self.state.failed then {
+            return Result[Option[MultipartPart]].Error(self.state.failure());
+        };
+        if self.state.active_part != 0 then {
+            self.state.drain_part(self.state.active_part) or return;
+        };
+        if self.state.finished then {
+            return Result[Option[MultipartPart]].Ok(Option[MultipartPart].None());
+        };
+        if not self.state.started then {
+            self.state.consume_opening_boundary() or return;
+            if self.state.finished then {
+                return Result[Option[MultipartPart]].Ok(Option[MultipartPart].None());
+            };
+        };
+        if not self.state.headers_pending then {
+            self.state.remember_failure(
+                "multipart reader is not positioned at a part header",
+            );
+            return Result[Option[MultipartPart]].Error(self.state.failure());
+        };
+        let headers = self.state.parse_headers() or return;
+        self.state.headers_pending = false;
+        self.state.next_part_id += 1;
+        let part_id = self.state.next_part_id;
+        self.state.active_part = part_id;
+        let disposition = when headers.get("Content-Disposition") in {
+            .Some(value) then ContentDisposition.parse(value),
+            .None() then Result[ContentDisposition].Error(
+                mime_error("missing Content-Disposition", 0),
+            ),
+        };
+        let mutable part_name = Option[String].None();
+        let mutable file_name = Option[String].None();
+        when disposition in {
+            .Ok(value) then {
+                part_name = value.name();
+                file_name = value.file_name();
+            },
+            .Error(_) then {},
+        };
+        let read_part = (into: []mutable UInt8) => self.state.read_part_bytes(
+            part_id,
+            into,
+        );
+        return Result[Option[MultipartPart]].Ok(
+            Option[MultipartPart].Some(
+                MultipartPart(
+                    headers,
+                    part_name,
+                    file_name,
+                    Option[([]mutable UInt8) -> Result[Int]].Some(read_part),
+                    part_id,
+                    false,
+                ),
+            ),
+        );
+    };
+};
+
+/// Construct and complete a streaming multipart/form-data writer.
+given[W: Writer] MultipartWriter[W] {
+    /// Wrap a Writer. The boundary is validated immediately and invalid values
+    /// panic because this constructor has no Result in the P1 public API.
+    public new(into: W, boundary: String): MultipartWriter[W] = {
+        if not valid_boundary(boundary) then {
+            panic("MultipartWriter.new: invalid multipart boundary");
+        };
+        return MultipartWriter[W](
+            MultipartWriterState[W](Option[W].Some(into), boundary, false, false, false, ""),
+        );
+    };
+
+    private inner_ref(self): W = when self.state.inner in {
+        .Some(inner) then inner,
+        .None() then panic("MultipartWriter: inner already taken"),
+    };
+
+    private fail(self, error: Error): Error = {
+        self.state.failed = true;
+        self.state.failure_detail = error.message();
+        return error;
+    };
+
+    private state_failure(self): Error =
+        IoError.Other(
+            if self.state.failure_detail.is_empty() then "multipart writer failed"
+            else self.state.failure_detail,
+        );
+
+    private write_all_bytes(self, bytes: []UInt8): Result[Void] = {
+        if self.state.failed then {
+            return Result[Void].Error(self.state_failure());
+        };
+        self.inner_ref().write_all(from = bytes) or let error in {
+            self.fail(error);
+            return Result[Void].Error(error);
+        };
+        return Result[Void].Ok({});
+    };
+
+    private write_text(self, text: String): Result[Void] =
+        self.write_all_bytes(text.as_bytes());
+
+    /// Stream one part's HttpHeaders and HttpBody.
+    public write_part(self, headers: HttpHeaders, body: HttpBody): Result[Void] = {
+        if self.state.failed then {
+            return Result[Void].Error(self.state_failure());
+        };
+        if self.state.finished then {
+            return Result[Void].Error(
+                IoError.Other("MultipartWriter: write after finish"),
+            );
+        };
+        let pairs = headers.pairs();
+        if pairs.count() > max_multipart_headers() then {
+            let error = IoError.Other("MultipartWriter: too many part headers");
+            self.fail(error);
+            return Result[Void].Error(error);
+        };
+        let mutable total = 2;
+        for pair in pairs then {
+            let line_bytes = pair.first.count() + 2 + pair.second.count() + 2;
+            total += line_bytes;
+            if line_bytes > max_multipart_header_line() or total > max_multipart_header_bytes(
+            ) or not valid_token(pair.first) or not valid_field_text(pair.second) then {
+                let error = IoError.Other("MultipartWriter: unsafe part header");
+                self.fail(error);
+                return Result[Void].Error(error);
+            };
+        };
+        if self.state.wrote_part then {
+            self.write_text("\r\n--" + self.state.boundary + "\r\n") or return;
+        } else {
+            self.write_text("--" + self.state.boundary + "\r\n") or return;
+        };
+        for pair in pairs then {
+            self.write_text(pair.first) or return;
+            self.write_text(": ") or return;
+            self.write_text(pair.second) or return;
+            self.write_text("\r\n") or return;
+        };
+        self.write_text("\r\n") or return;
+        self.state.wrote_part = true;
+        body.copy_all(into = self.inner_ref()) or let error in {
+            self.fail(error);
+            return Result[Void].Error(error);
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Emit the closing delimiter and flush the wrapped Writer. Repeated
+    /// successful calls are idempotent.
+    public finish(self): Result[Void] = {
+        if self.state.failed then {
+            return Result[Void].Error(self.state_failure());
+        };
+        if not self.state.finished then {
+            let prefix = if self.state.wrote_part then "\r\n" else "";
+            self.write_text(prefix + "--" + self.state.boundary + "--\r\n") or return;
+            self.inner_ref().flush() or let error in {
+                self.fail(error);
+                return Result[Void].Error(error);
+            };
+            self.state.finished = true;
+        } else {
+            self.inner_ref().flush() or let error in {
+                self.fail(error);
+                return Result[Void].Error(error);
+            };
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+/// Prevent silently dropping an unfinished multipart stream.
+given[W: Writer] MultipartWriter[W]: Drop {
+    /// Finish a still-live writer, panicking if no caller can receive failure.
+    drop(self): Void = {
+        if not self.state.failed and not self.state.finished and self.state.inner.is_some(
+        ) then {
+            self.finish().unwrap();
+        };
+    };
+};

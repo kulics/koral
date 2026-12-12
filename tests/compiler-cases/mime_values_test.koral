@@ -1,0 +1,74 @@
+// EXPECT: mime values ok
+
+using "std" { ... };
+using "std/mime" {
+    ContentDisposition,
+    Cookie,
+    MediaType,
+    SetCookie,
+    };
+
+let main(): Int = {
+    let media = MediaType.parse(" Text/Plain ; Charset=\"utf-8\"; boundary=\"a b\" ").unwrap(
+    );
+    assert(media.type_name() == "text", "media type");
+    assert(media.subtype() == "plain", "media subtype");
+    assert(media.parameter("CHARSET").unwrap() == "utf-8", "media parameter");
+    assert(
+        media.to_string() == "text/plain; charset=utf-8; boundary=\"a b\"",
+        "media render",
+    );
+    assert(MediaType.parse("text/plain; charset=a; CHARSET=b").is_error(), "duplicate");
+    assert(MediaType.parse("text/plain; x=\"unterminated").is_error(), "quoted EOF");
+    assert(MediaType.parse("text/plain\r\nX:y").is_error(), "media injection");
+
+    let disposition = ContentDisposition.parse(
+        " form-data; name=\"field\"; filename=\"a\\\\b\\\"c.txt\" ",
+    ).unwrap();
+    assert(disposition.disposition() == "form-data", "disposition");
+    assert(disposition.name().unwrap() == "field", "disposition name");
+    assert(disposition.file_name().unwrap() == "a\\b\"c.txt", "quoted escape");
+    assert(
+        disposition.to_string().contains("filename=\"a\\\\b\\\"c.txt\""),
+        "disposition render",
+    );
+    assert(
+        ContentDisposition.parse("inline; filename=a b").is_error(),
+        "unquoted whitespace",
+    );
+
+    let cookies = Cookie.parse_header("a=1; quoted=\"x; y\"; empty=").unwrap();
+    assert(cookies.count() == 3, "cookie count");
+    assert(cookies[1].value() == "x; y", "quoted cookie");
+    assert(cookies[0].to_string() == "a=1", "cookie render");
+    assert(Cookie.parse("bad name=x").is_error(), "cookie token");
+    assert(Cookie.parse("a=1; b=2").is_error(), "one cookie pair");
+    let tab_cookie = Cookie.parse("a=\"\t\"").unwrap();
+    assert(
+        Cookie.parse(tab_cookie.to_string()).unwrap().value() == "\t",
+        "quoted tab round trip",
+    );
+
+    let set = SetCookie.parse(
+        "sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60; Domain=example.test",
+    ).unwrap();
+    assert(set.path().unwrap() == "/", "cookie path");
+    assert(set.http_only(), "http only");
+    assert(set.secure(), "secure");
+    assert(set.max_age().unwrap() == 60, "max age");
+    assert(set.same_site().unwrap() == "Lax", "same site");
+    assert(set.domain().unwrap() == "example.test", "domain");
+    assert(SetCookie.parse("sid=x; Max-Age=no").is_error(), "invalid max age");
+    assert(SetCookie.parse("sid=x\r\nX: y").is_error(), "set-cookie injection");
+    assert(SetCookie.parse("sid=x; Secure; SECURE").is_error(), "duplicate flag");
+    let rendered = set.to_string();
+    assert(SetCookie.parse(rendered).unwrap().secure(), "set cookie round trip");
+    let spaced = SetCookie.parse("sid=x; Path=\" / \"").unwrap();
+    assert(
+        SetCookie.parse(spaced.to_string()).unwrap().path().unwrap() == " / ",
+        "quoted attribute whitespace round trip",
+    );
+
+    println("mime values ok");
+    return 0;
+};

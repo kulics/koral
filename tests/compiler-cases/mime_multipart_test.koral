@@ -1,0 +1,209 @@
+// EXPECT: mime multipart chunked ok
+// EXPECT: mime multipart writer ok
+// EXPECT: mime multipart malformed ok
+
+using "std" { ... };
+using "std/http" { HttpBody, HttpHeaders };
+using "std/io" { ByteBuffer, IoError, Reader, Writer };
+using "std/mime" { MultipartPart, MultipartReader, MultipartWriter };
+
+type mutable ChunkReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given ChunkReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.cursor >= self.data.count() or into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(
+            min(max(1, self.chunk), into.count()),
+            self.data.count() - self.cursor,
+        );
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+type mutable ShortWriter(storage: ByteBuffer, chunk: Int);
+
+given ShortWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(max(1, self.chunk), from.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+let bytes(text: String): List[UInt8] = text.to_list();
+
+let body_text(part: MultipartPart, read_chunk: Int): Result[String] = {
+    let out = List[UInt8].new();
+    let chunk = make_bytes(read_chunk);
+    while true then {
+        let n = part.read(into = chunk) or return;
+        if n == 0 then {
+            return String.from_bytes(out.into_slice());
+        };
+        out.push_slice(chunk[0..<n]);
+    };
+    return Result[String].Error("unreachable");
+};
+
+let reader_for(text: String, chunk: Int): MultipartReader[ChunkReader] =
+    MultipartReader[ChunkReader].new(ChunkReader(bytes(text), 0, chunk), "boundary-42").unwrap(
+    );
+
+let sample(): String =
+    "ignored preamble\r\n--boundary-42X\r\nstill preamble\r\n" + "--boundary-42\r\n" + "Content-Disposition: form-data; name=\"alpha\"; filename=\"a.txt\"\r\n" + "Content-Type: text/plain\r\n" + "\r\n" + "abc\r\n--boundary-42X\nstill body\r\n--not-the-boundaryX\nstill body\r\n" + "--boundary-42 \r\n" + "Content-Disposition: form-data; name=\"beta\"\r\n" + "\r\n" + "second body" + "\r\n--boundary-42--\r\n" + "ignored epilogue";
+
+let main(): Int = {
+    for source_chunk in 1..<9 then {
+        for part_chunk in 1..<7 then {
+            let reader = reader_for(sample(), source_chunk);
+            let first = reader.next_part().unwrap().unwrap();
+            assert(first.name().unwrap() == "alpha", "part name");
+            assert(first.file_name().unwrap() == "a.txt", "file name");
+            assert(
+                first.headers().get("content-type").unwrap() == "text/plain",
+                "part header",
+            );
+            assert(
+                body_text(first, part_chunk).unwrap() == "abc\r\n--boundary-42X\nstill body\r\n--not-the-boundaryX\nstill body",
+                "streamed first body",
+            );
+            let second = reader.next_part().unwrap().unwrap();
+            assert(second.name().unwrap() == "beta", "second name");
+            assert(
+                body_text(second, part_chunk).unwrap() == "second body",
+                "streamed second body",
+            );
+            assert(reader.next_part().unwrap().is_none(), "final boundary");
+        };
+    };
+    println("mime multipart chunked ok");
+
+    for write_chunk in 1..<8 then {
+        let storage = ByteBuffer.new();
+        let sink = ShortWriter(storage, write_chunk);
+        let writer = MultipartWriter[ShortWriter].new(sink, "boundary-42");
+        let first_headers = HttpHeaders.new();
+        first_headers.set(
+            "Content-Disposition",
+            "form-data; name=\"upload\"; filename=\"x.txt\"",
+        ).unwrap();
+        first_headers.set("X-Part", "one").unwrap();
+        writer.write_part(first_headers, HttpBody.from_string("payload")).unwrap();
+        let second_headers = HttpHeaders.new();
+        second_headers.set("Content-Disposition", "form-data; name=\"plain\"").unwrap();
+        writer.write_part(
+            second_headers,
+            HttpBody.from_reader(
+                ChunkReader(bytes("short source"), 0, write_chunk),
+                content_length = Option[Int].None(),
+            ),
+        ).unwrap();
+        writer.finish().unwrap();
+        writer.finish().unwrap();
+
+        let encoded = storage.try_to_string().unwrap();
+        assert(encoded.starts_with("--boundary-42\r\n"), "writer opening");
+        assert(encoded.ends_with("\r\n--boundary-42--\r\n"), "writer closing");
+        let parsed = MultipartReader[ChunkReader].new(
+            ChunkReader(bytes(encoded), 0, write_chunk),
+            "boundary-42",
+        ).unwrap();
+        let upload = parsed.next_part().unwrap().unwrap();
+        assert(upload.file_name().unwrap() == "x.txt", "writer filename");
+        assert(body_text(upload, 2).unwrap() == "payload", "writer body");
+        let plain = parsed.next_part().unwrap().unwrap();
+        plain.close().unwrap();
+        assert(plain.name().unwrap() == "plain", "writer drain");
+        assert(parsed.next_part().unwrap().is_none(), "writer parse end");
+    };
+    println("mime multipart writer ok");
+
+    let missing_close = MultipartReader[ChunkReader].new(
+        ChunkReader(
+            bytes(
+                "--boundary-42\r\n" + "Content-Disposition: form-data; name=x\r\n\r\nbody",
+            ),
+            0,
+            1,
+        ),
+        "boundary-42",
+    ).unwrap();
+    assert(missing_close.next_part().unwrap().unwrap().close().is_error(), "truncated");
+
+    let malformed = MultipartReader[ChunkReader].new(
+        ChunkReader(
+            bytes(
+                "--boundary-42\r\n" + "Content-Disposition: form-data; name=x\r\n\r\nbody" + "\r\n--boundary-42XX\r\n",
+            ),
+            0,
+            2,
+        ),
+        "boundary-42",
+    ).unwrap();
+    let bad = malformed.next_part().unwrap().unwrap();
+    assert(bad.read_all().is_error(), "malformed delimiter");
+
+    let bare_lf = MultipartReader[ChunkReader].new(
+        ChunkReader(bytes("--boundary-42\n"), 0, 1),
+        "boundary-42",
+    ).unwrap();
+    assert(bare_lf.next_part().is_error(), "bare LF");
+    let vertical_tab = MultipartReader[ChunkReader].new(
+        ChunkReader(bytes("--boundary-42\u{000b}\r\n"), 0, 1),
+        "boundary-42",
+    ).unwrap();
+    assert(vertical_tab.next_part().is_error(), "vertical-tab boundary padding");
+    let many = StringBuilder.new();
+    many.push_string("--boundary-42\r\n");
+    for i in 0..<101 then {
+        many.push_string("X-Field-\(i): value\r\n");
+    };
+    many.push_string("\r\nbody\r\n--boundary-42--\r\n");
+    let header_count = MultipartReader[ChunkReader].new(
+        ChunkReader(bytes(many.to_string()), 0, 17),
+        "boundary-42",
+    ).unwrap();
+    assert(header_count.next_part().is_error(), "part header count limit");
+
+    let overlong_line = "--boundary-42\r\nX-Too-Long: " + "x".repeat(8192) + "\r\n\r\nbody\r\n--boundary-42--\r\n";
+    let line_limit = MultipartReader[ChunkReader].new(
+        ChunkReader(bytes(overlong_line), 0, 29),
+        "boundary-42",
+    ).unwrap();
+    assert(line_limit.next_part().is_error(), "part header line limit");
+
+    let limited_storage = ByteBuffer.new();
+    let limited_writer = MultipartWriter[ShortWriter].new(
+        ShortWriter(limited_storage, 3),
+        "boundary-42",
+    );
+    let excessive_headers = HttpHeaders.new();
+    for i in 0..<101 then {
+        excessive_headers.append("X-Field-\(i)", "v").unwrap();
+    };
+    assert(
+        limited_writer.write_part(excessive_headers, HttpBody.from_string("body")).is_error(
+        ),
+        "writer header count limit",
+    );
+    assert(
+        MultipartReader[ChunkReader].new(
+            ChunkReader(List[UInt8].new(), 0, 1),
+            "bad\r\nboundary",
+        ).is_error(),
+        "invalid boundary",
+    );
+    println("mime multipart malformed ok");
+    return 0;
+};
