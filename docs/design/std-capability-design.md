@@ -1,9 +1,9 @@
 # Koral 标准库能力规划
 
-> **Status**：P0 planning；API-1/API-2/PR-5 implemented · 2026-12-12
+> **Status**：P0 completed；P1 planning · 2026-12-12
 > **范围**：标准库面向 Go / Python 式“自带电池”目标的能力边界、成熟度判据与 P0–P2 顺序。
 > **对应实现**：[std-capability-implementation.md](../implementation/std-capability-implementation.md)
->（S0、API-1、API-2 与 PR-5 已实施；后续公开面仍独立审核）。
+>（P0 的 PR-0–PR-6 已收口；自动 manifest/prose 校验与自动准入闸门延期，后续公开面仍独立审核）。
 > **相关约定**：API 形态与命名见 [`std-api-design.md`](std-api-design.md)，并发模型见
 > [`concurrency-design.md`](concurrency-design.md) 与
 > [`virtual-thread-design.md`](virtual-thread-design.md)。
@@ -20,14 +20,14 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 
 以 2026-12-08 的仓库为基线：
 
-- [std/koral.json](../../std/koral.json) 已声明 18 个模块入口：根模块加 17 个子模块。
+- [std/koral.json](../../std/koral.json) 已声明 19 个模块入口：根模块加 18 个子模块。
 - `std/` 有 124 个 `.koral` 源文件，约 4.1 万行实现。
 - 核心值、Option/Result、String、slice、List、Deque、Dict、Set、迭代器与可冻结快照已具备。
 - `std/io`、`std/os`、`std/proc` 已覆盖缓冲 I/O、标准流、文件/目录、路径、进程与信号。
 - `std/net` 已覆盖 DNS、TCP、UDP、Unix socket、地址与超时；`std/async` / `std/sync` 已覆盖
   足栈虚拟线程、channel、锁、原子量、并发容器与任务池。
 - `std/text`、`std/time`、`std/math`、`std/json` 已覆盖较深的文本、时间、数学与动态 JSON 能力。
-- API 文档由 `toolchain/doc` 生成，18 个模块页可以做逐字节过期检查。
+- API 文档由 `toolchain/doc` 生成，19 个模块页可以做逐字节过期检查。
 - `scripts/verify.sh` 已包含双编译器、运行时竞态、栈、调度、网络 reactor 与样例冒烟验证。
 
 这些能力意味着 Koral 已超过语言玩具标准库的阶段。当前短板不是集合、字符串或线程
@@ -294,28 +294,30 @@ Writer 抽象，但没有统一的流式编解码、错误位置与资源限制�
 - base64/csv/url 不再只有两个主路径用例；关键边界都直接回归。
 - JSON 与 CSV 的流式方案在 API 文档中有明确入口或明确延期理由。
 
-#### P0.6 文档、manifest 与验证治理
+#### P0.6 文档与验证治理
 
 **问题**
 
 P0 启动时手写文档仍写 14 个模块，`sha256sum` 仍把已存在的 stdin Reader 描述为缺口，
-样本能力记录也保留了 reactor 落地前的“无 poll”描述。S0 已修正这些现状；仍缺从
-manifest 自动检查 prose 模块清单的门禁。生成 API 文档目前只检查签名。
+样本能力记录也保留了 reactor 落地前的“无 poll”描述。P0 已修正这些现状，并把
+19 个模块页的生成检查接入全链验证。自动从 manifest 校验 prose 模块清单，以及
+自动化新模块准入闸门，明确延后，不作为 P0 完成前置条件。
 
 **计划**
 
-1. 由 `std/koral.json` 派生：
+1. 保留 `std/koral.json` 作为模块入口的结构化真相来源；自动由 manifest 派生
+   prose 清单的工作延期到 P1/P2：
    - 模块数量；
    - 模块入口表；
    - 模块依赖方向。
-2. 为手写 prose 增加过期闸门，至少覆盖 README、设计图和 API 目录概述。
+2. 更新 README、设计图和 API 目录概述；prose 自动过期闸门延期。
 3. 修正样本与能力记录中的旧缺口说明。
-4. 给每个新 std 模块定义必备证据：
+4. 给每个新 std 模块保留人工审核必备证据：
    - API 文档；
    - 单元 / 属性测试；
    - 一个组合样例；
    - Windows / Linux / macOS 语义说明。
-5. 在模块新增时检查“谁使用它”，防止只有两个函数与一组直接测试却被标成 M2。
+5. 模块新增仍由审核检查“谁使用它”，自动准入闸门延期。
 
 **预计修改面**
 
@@ -329,9 +331,9 @@ manifest 自动检查 prose 模块清单的门禁。生成 API 文档目前只�
 
 **完成条件**
 
-- `koral_doc --check` 不只比较生成签名页，也能发现 std 模块清单与手写文档不一致。
+- 19 个生成 API 页通过 `koral_doc --self-test` / `--check`，手写模块数量人工核对。
 - 样本头注、能力记录与当前 reactor / stdin 能力一致。
-- 每个 M2 模块都能追到组合样例与跨平台验证。
+- 新模块的 API、组合样例与跨平台语义作为人工 API 审核项；自动闸门延期。
 
 ### P1：应用网络纵向链路
 
@@ -559,11 +561,12 @@ P0 提交前应按以下小批次进行，每批保持可回滚、可生成、�
 ### PR-6：文档与门禁收口
 
 - [x] 修正 14 个模块的旧手写计数及模块图。
-- [ ] 让 doc tool 从 manifest 生成或验证模块清单。
+- [x] 确认当前 manifest/prose 自动同步超出 P0；延期到后续独立文档治理工作。
 - [x] 修正 `sha256sum` 的 stdin 过时说明。
 - [x] 修正 `samples-capability` 的 reactor / blocking-network 过时说明。
-- [ ] 给新模块增加 API、组合样例、跨平台语义三项准入闸门。
-- [ ] 分别跑 `koral_doc --self-test`、`koral_doc --check` 与完整
+- [x] 明确新模块保留 API、组合样例、跨平台语义三项人工准入要求；
+  自动闸门延期。
+- [x] 分别跑 `koral_doc --self-test`、`koral_doc --check` 与完整
   `scripts/verify.sh`。
 
 ## 替代方案
@@ -611,9 +614,8 @@ Koral 应先通过 HTTP/HTTPS 纵向链路建立 API 设计反馈，再扩张 P2
 
 ## 实施
 
-本文仍承载 Draft 状态的后续 P0/P1/P2 规划；API-1、API-2 与 PR-5
-codec 契约是已批准并实施的例外。其余 PR 仍按独立 API 审核实施，
-不从既有 API 隐式夹带其它公开面。
+P0 已完成；本文继续承载后续 P1/P2 规划。PR-0–PR-6 是已实施或已明确延期
+并收口的 P0 项，后续公开面仍按独立 API 审核实施，不从既有 API 隐式夹带其它公开面。
 
 每个 PR 必须同时满足：
 
@@ -623,5 +625,6 @@ codec 契约是已批准并实施的例外。其余 PR 仍按独立 API 审核�
 - `scripts/verify.sh` 全链通过；
 - 没有把 P1/P2 范围隐式塞入当前 PR。
 
-当某阶段完成时，把本文对应项改为当前设计与结果链接，但过程细节、踩坑与验收数字记录到
-`docs/implementation/`。
+P0 的两项自动化（manifest/prose 生成或校验、新模块自动准入闸门）不再视为
+P0 阻塞，留待后续文档治理或具体模块需求驱动。阶段完成时，把对应项改为
+当前设计与结果链接，过程细节、踩坑与验收数字记录到 `docs/implementation/`。

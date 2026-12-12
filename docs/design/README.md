@@ -79,7 +79,7 @@ field-level；为何 `Clone` 浅不深；weak 为何不用 marker trait）。这
 | [`method-namespace.md`](method-namespace.md) —— 方法声明命名空间 | Implemented（2026-11-24 冲突代数 + 注册漏斗；2026-12-05 拒绝裸泛型 `given`；派生索引写入收拢未尽） | [`../implementation/method-namespace-implementation.md`](../implementation/method-namespace-implementation.md) | 2026-12-05 |
 | [`name-resolution.md`](name-resolution.md) —— 名字解析与身份边界 | Implemented | 同上 §15–§24 | 2026-10 |
 | [`std-api-design.md`](std-api-design.md) —— 标准库 API 设计约定 | Implemented | 无单独记录（随 `std/` API 落地） | 2026-10 |
-| [`std-capability-design.md`](std-capability-design.md) —— 标准库能力规划 | Draft | [`../implementation/std-capability-implementation.md`](../implementation/std-capability-implementation.md)（API-1 已实施）；[`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)（API-2 已实施） | 2026-12-09 |
+| [`std-capability-design.md`](std-capability-design.md) —— 标准库能力规划 | P0 completed；P1/P2 planning | [`../implementation/std-capability-implementation.md`](../implementation/std-capability-implementation.md)（P0 PR-0–PR-6 已收口）；[`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)（任务生命周期） | 2026-12-12 |
 | [`testing-design.md`](testing-design.md) —— 标准测试声明、断言、fixture 与 runner | Implemented | [`../implementation/testing-implementation.md`](../implementation/testing-implementation.md) | 2026-12-10 |
 | [`task-lifecycle-design.md`](task-lifecycle-design.md) —— 任务生命周期 API | Implemented | [`../implementation/virtual-thread-implementation.md`](../implementation/virtual-thread-implementation.md)（API-2） | 2026-12-09 |
 | [`design-axioms.md`](design-axioms.md) —— 设计公理与复杂度预算 | Accepted | 无独立记录（贯穿性规则，由各设计文档的取舍看护） | 2026-10-24 |

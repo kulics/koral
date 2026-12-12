@@ -789,9 +789,9 @@ using "koral" { ... };                  // ✗ 该包没有主模块
 
 ### 6.4 标准库 `std`
 
-[std/koral.json](../../std/koral.json) 共 18 个模块：主模块（key `"."`）+ 17 个子模块
-（`container`、`base64`、`csv`、`hex`、`io`、`json`、`math`、`net`、`os`、`proc`、
-`rand`、`sync`、`text`、`testing`、`time`、`url`、`async`）。源码侧的写法是包全名
+[std/koral.json](../../std/koral.json) 共 19 个模块：主模块（key `"."`）+ 18 个子模块
+（`container`、`base64`、`csv`、`cli`、`hex`、`io`、`json`、`math`、`net`、`os`、
+`proc`、`rand`、`sync`、`text`、`testing`、`time`、`url`、`async`）。源码侧的写法是包全名
 `package[/subpath]`：
 
 | 模块全名 | manifest key | 源码 |

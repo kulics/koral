@@ -1,10 +1,10 @@
 # std capability implementation
 
-> **Status**：S0、API-1 `SystemError`、P0.4 `std/cli` 与 PR-5 codec 契约已实施 · 2026-12-12
+> **Status**：P0 已完成，PR-0–PR-6 收口 · 2026-12-12
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
 > **当前范围**：`std/io` 的公开系统错误、系统调用失败迁移，以及
 > `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
-> codec 输入域、结构化错误、Base64/Hex 流式 adapter。
+> codec 输入域、结构化错误、Base64/Hex 流式 adapter、文档与验证收口。
 
 ## 摘要
 
@@ -297,3 +297,20 @@ API 审核；`Url` 留给 P1 完整 URL 类型。P1 HTTP 类型不占用这些�
 - 五个 structured error 的 payload accessor 与 source 契约单独钉住。
 
 生成 API 页覆盖 `docs/api/std/{base64,csv,hex,json,url}.md`。
+
+## PR-6：P0 文档与验证收口
+
+P0 启动时的 14/17/18 页计数漂移已统一为 `std/koral.json` 当前的
+19 个模块（根模块加 18 个子模块）。`sha256sum` stdin、reactor 与
+blocking-network 的过时说明已修正。
+
+验证入口已收敛为：
+
+- `koral_doc --self-test`；
+- `koral_doc --check`；
+- `scripts/verify.sh` 的 seed / bootstrap / stage2 / differential 全链。
+
+P0 不实现 manifest/prose 自动同步，也不实现新模块自动准入脚本。这两项
+需要独立的结构化文档 schema 与模块证据模型，人工审核成本低于首版自动化
+误报成本。它们被明确延期，不影响 P0 完成；新模块仍由 API 审核人工检查
+API 文档、组合样例和 Windows / Linux / macOS 语义。
