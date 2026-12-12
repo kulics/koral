@@ -1,0 +1,105 @@
+// EXPECT: http client api ok
+
+using "std/http" {
+    HttpBody,
+    HttpClient,
+    HttpClientConfig,
+    HttpError,
+    HttpErrorKind,
+    HttpHeaders,
+    HttpMethod,
+    HttpRequest,
+    HttpResponse,
+    HttpStatus,
+    };
+using "std/url" { Url, UrlError };
+using "std/io" { ByteBuffer, IoError, Reader, Writer };
+
+private type mutable CountingReader(mutable remaining: Int);
+
+given CountingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.remaining == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let amount = min(into.count(), self.remaining);
+        for index in 0..<amount then {
+            into[index] = UInt8(97 + index % 26);
+        };
+        self.remaining -= amount;
+        return Result[Int].Ok(amount);
+    };
+};
+
+private let assert_http_error(result: Result[HttpResponse], operation: String): Void = when result in {
+    .Ok(_) then assert(false, operation + ": unexpectedly accepted"),
+    .Error(error) then {
+        if error is concrete: HttpError then {
+            let _ = concrete.kind();
+        } else {
+            assert(false, operation + ": concrete HTTP error missing");
+        };
+    },
+};
+
+let main(): Int = {
+    let method = HttpMethod.parse("PROPFIND").unwrap();
+    assert(method.to_string() == "PROPFIND", "extension method");
+    assert(HttpMethod.parse("bad method").is_error(), "invalid method token");
+    assert(HttpMethod.parse("get").unwrap().to_string() == "get", "method case retained");
+
+    let status = HttpStatus.new(UInt16(418)).unwrap();
+    assert(status.code() == UInt16(418), "status code");
+    assert(status.is_client_error(), "status class");
+    assert(HttpStatus.new(UInt16(99)).is_error(), "invalid status");
+
+    let headers = HttpHeaders.new();
+    headers.append("X-Test", "one").unwrap();
+    headers.append("x-test", "two").unwrap();
+    assert(headers.get("X-TEST").unwrap() == "one, two", "combined header");
+    assert(headers.get_all("x-test").count() == 2, "ordered values");
+    assert(headers.set("Bad Name", "x").is_error(), "invalid field name");
+    assert(headers.append("Good", "a\r\nb").is_error(), "header injection");
+    assert(headers.append("Control", "a\u{0000}b").is_error(), "NUL header");
+    assert(headers.append("Control", "a\u{007f}b").is_error(), "DEL header");
+    headers.remove("X-test");
+    assert(not headers.contains("x-test"), "case-insensitive remove");
+
+    let bytes_body = HttpBody.from_string("abc");
+    assert(bytes_body.content_length().unwrap() == 3, "byte body length");
+    assert(bytes_body.read_all(max_bytes = 3).unwrap().count() == 3, "byte body read");
+    assert(
+        HttpBody.from_string("abc").read_all(max_bytes = 0).is_error(),
+        "body limit sign",
+    );
+    assert(HttpBody.from_string("abcd").read_all(max_bytes = 3).is_error(), "body limit");
+
+    let stream_body = HttpBody.from_reader(
+        CountingReader(9),
+        content_length = Option[Int].Some(9),
+    );
+    assert(stream_body.read_all(max_bytes = 9).unwrap().count() == 9, "generic reader");
+
+    let url = Url.parse("http://example.test/a").unwrap();
+    let request = HttpRequest.new(HttpMethod.Get(), url);
+    request.set_header("X-Test", "value").unwrap();
+    assert(request.set_body(HttpBody.from_string("x")).is_ok(), "first body");
+    assert(request.set_body(HttpBody.from_string("y")).is_error(), "duplicate body");
+    let response = HttpResponse.new(HttpStatus.new(UInt16(204)).unwrap());
+    assert(response.status().code() == UInt16(204), "response status");
+    response.set_header("X", "y").unwrap();
+    response.set_body(HttpBody.from_string("ignored"));
+
+    let client = HttpClient.from_config(
+        HttpClientConfig.new().connect_timeout(1s).request_timeout(2s).max_connections_per_host(
+            1,
+        ).max_header_bytes(1024).max_headers(16),
+    );
+    client.close_idle();
+
+    let _ = IoError.TimedOut();
+    let _ = HttpErrorKind.Protocol();
+    let _ = UrlError("unused", 0);
+    println("http client api ok");
+    return 0;
+};

@@ -1,0 +1,348 @@
+// EXPECT: http client local ok
+
+using "std" { ... };
+using "std/http" { ... };
+using "std/url" { Url };
+using "std/net" { ... };
+using "std/io" { Reader, Writer };
+using "std/async" { run_parallel_task };
+
+private type mutable UnknownReader(mutable consumed: Bool);
+
+given UnknownReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.consumed or into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        into[0] = UInt8(120);
+        self.consumed = true;
+        return Result[Int].Ok(1);
+    };
+};
+
+private let read_request_headers(socket: TcpSocket): Result[String] = {
+    let buffer = make_bytes(1);
+    let collected = List[UInt8].new();
+    while true then {
+        let n = socket.read(into = buffer) or return;
+        if n == 0 then {
+            return Result[String].Error("client closed while reading request");
+        };
+        collected.push(buffer[0]);
+        let text = collected.borrow_slice((window) => String.from_bytes_lossy(window));
+        if text.contains("\r\n\r\n") then {
+            return Result[String].Ok(text);
+        };
+    };
+    return Result[String].Error("unreachable");
+};
+
+private let assert_concrete_http_error(result: Result[HttpResponse]): Void = when result in {
+    .Ok(_) then assert(false, "malformed response accepted"),
+    .Error(error) then {
+        if error is concrete: HttpError then {
+            let _ = concrete.kind();
+        } else {
+            assert(false, "malformed response should retain HttpError");
+        };
+    },
+};
+
+private let assert_timeout_error(result: Result[HttpResponse]): Void = when result in {
+    .Ok(_) then assert(false, "delayed response unexpectedly succeeded"),
+    .Error(error) then {
+        if error is concrete: HttpError then {
+            assert(concrete.kind() is .Timeout(), "total deadline kind");
+        } else {
+            assert(false, "timeout should retain HttpError");
+        };
+    },
+};
+
+let main(): Int = {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = run_parallel_task(
+        () => {
+            let socket = listener.accept().unwrap().first;
+            let first = read_request_headers(socket).unwrap();
+            assert(first.starts_with("GET /first HTTP/1.1\r\n"), "first request line");
+            assert(first.contains("\r\nHost: 127.0.0.1:"), "automatic host");
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".as_bytes(),
+            ).unwrap();
+
+            let second = read_request_headers(socket).unwrap();
+            assert(
+                second.starts_with("GET /chunked HTTP/1.1\r\n"),
+                "reused request line",
+            );
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n5\r\npedia\r\n0\r\nX-Trailer: ok\r\n\r\n".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let client = HttpClient.new();
+    let base = "http://" + addr.to_string();
+    let first_response = client.send(
+        HttpRequest.new(HttpMethod.Get(), Url.parse(base + "/first").unwrap()),
+        timeout = .Some(3s),
+    ) or let error in {
+        panic(error.message());
+    };
+    assert(first_response.status().code() == UInt16(200), "fixed status");
+    let first_bytes = first_response.body().read_all(max_bytes = 5).unwrap();
+    assert(String.from_bytes_lossy(first_bytes.into_slice()) == "hello", "fixed body");
+
+    let second_response = client.send(
+        HttpRequest.new(HttpMethod.Get(), Url.parse(base + "/chunked").unwrap()),
+        timeout = .Some(3s),
+    ).unwrap();
+    let second_bytes = second_response.body().read_all(max_bytes = 32).unwrap();
+    assert(
+        String.from_bytes_lossy(second_bytes.into_slice()) == "wikipedia",
+        "chunked body",
+    );
+    server.wait().unwrap();
+
+    let malformed_listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let malformed_addr = malformed_listener.local_addr().unwrap();
+    let malformed_server = run_parallel_task(
+        () => {
+            let socket = malformed_listener.accept().unwrap().first;
+            let _ = read_request_headers(socket);
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nBroken Header\r\n\r\n".as_bytes(),
+            ).unwrap();
+        },
+    );
+    assert_concrete_http_error(
+        client.send(
+            HttpRequest.new(
+                HttpMethod.Get(),
+                Url.parse("http://" + malformed_addr.to_string() + "/").unwrap(),
+            ),
+            timeout = .Some(2s),
+        ),
+    );
+    malformed_server.wait().unwrap();
+
+    let short_listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let short_addr = short_listener.local_addr().unwrap();
+    let short_server = run_parallel_task(
+        () => {
+            let socket = short_listener.accept().unwrap().first;
+            let _ = read_request_headers(socket);
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab".as_bytes(),
+            ).unwrap();
+            socket.shutdown(Shutdown.Both()).unwrap();
+        },
+    );
+    let short_response = client.send(
+        HttpRequest.new(
+            HttpMethod.Get(),
+            Url.parse("http://" + short_addr.to_string() + "/").unwrap(),
+        ),
+        timeout = .Some(2s),
+    ).unwrap();
+    assert(
+        short_response.body().read_all(max_bytes = 8).is_error(),
+        "short body rejected",
+    );
+    assert(
+        short_response.body().read(into = make_bytes(1)).unwrap() == 0,
+        "failed body becomes terminal",
+    );
+    short_server.wait().unwrap();
+
+    let chunk_error_listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let chunk_error_addr = chunk_error_listener.local_addr().unwrap();
+    let chunk_error_server = run_parallel_task(
+        () => {
+            let socket = chunk_error_listener.accept().unwrap().first;
+            let _ = read_request_headers(socket);
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let chunk_error_response = client.send(
+        HttpRequest.new(
+            HttpMethod.Get(),
+            Url.parse("http://" + chunk_error_addr.to_string() + "/").unwrap(),
+        ),
+        timeout = .Some(2s),
+    ).unwrap();
+    assert(
+        chunk_error_response.body().read_all(max_bytes = 8).is_error(),
+        "invalid chunk size rejected",
+    );
+    chunk_error_server.wait().unwrap();
+
+    let missing_body_listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let missing_body_addr = missing_body_listener.local_addr().unwrap();
+    let missing_body_server = run_parallel_task(
+        () => {
+            let socket = missing_body_listener.accept().unwrap().first;
+            assert(
+                read_request_headers(socket).is_error(),
+                "invalid request is not sent",
+            );
+        },
+    );
+    let missing_body_request = HttpRequest.new(
+        HttpMethod.Post(),
+        Url.parse("http://" + missing_body_addr.to_string() + "/").unwrap(),
+    );
+    missing_body_request.set_header("Content-Length", "5").unwrap();
+    assert_concrete_http_error(
+        HttpClient.new().send(missing_body_request, timeout = .Some(2s)),
+    );
+    missing_body_server.wait().unwrap();
+
+    let obs_listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let obs_addr = obs_listener.local_addr().unwrap();
+    let obs_server = run_parallel_task(
+        () => {
+            let socket = obs_listener.accept().unwrap().first;
+            let _ = read_request_headers(socket);
+            let response = "HTTP/1.1 200 OK\r\nX-Raw: ".to_list();
+            response.push(UInt8(255));
+            response.push_slice("\r\nContent-Length: 0\r\n\r\n".as_bytes());
+            socket.write_all(from = response.into_slice()).unwrap();
+        },
+    );
+    let obs_response = HttpClient.new().send(
+        HttpRequest.new(
+            HttpMethod.Get(),
+            Url.parse("http://" + obs_addr.to_string() + "/").unwrap(),
+        ),
+        timeout = .Some(2s),
+    ).unwrap();
+    assert(obs_response.headers().get("X-Raw").unwrap() == "ÿ", "obs-text mapping");
+    obs_server.wait().unwrap();
+
+    let request_listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let request_addr = request_listener.local_addr().unwrap();
+    let request_server = run_parallel_task(
+        () => {
+            let socket = request_listener.accept().unwrap().first;
+            let fixed = read_request_headers(socket).unwrap();
+            assert(fixed.starts_with("POST /fixed HTTP/1.1\r\n"), "fixed request");
+            assert(fixed.contains("\r\nContent-Length: 3\r\n"), "fixed request length");
+            let fixed_body = make_bytes(3);
+            socket.read_exact(into = fixed_body).unwrap();
+            assert(String.from_bytes_lossy(fixed_body) == "abc", "fixed upload");
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_bytes(),
+            ).unwrap();
+
+            let chunked = read_request_headers(socket).unwrap();
+            assert(chunked.starts_with("POST /upload HTTP/1.1\r\n"), "chunked request");
+            assert(
+                chunked.contains("\r\nTransfer-Encoding: chunked\r\n"),
+                "chunked request coding",
+            );
+            let chunked_body = make_bytes(11);
+            socket.read_exact(into = chunked_body).unwrap();
+            assert(
+                String.from_bytes_lossy(chunked_body) == "1\r\nx\r\n0\r\n\r\n",
+                "chunked upload bytes",
+            );
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let request_client = HttpClient.new();
+    let request_base = "http://" + request_addr.to_string();
+    let fixed_request = HttpRequest.new(
+        HttpMethod.Post(),
+        Url.parse(request_base + "/fixed").unwrap(),
+    );
+    fixed_request.set_body(HttpBody.from_string("abc")).unwrap();
+    let fixed_response = request_client.send(fixed_request, timeout = .Some(2s)).unwrap();
+    let _ = fixed_response.body().read_all(max_bytes = 1);
+    let chunked_request = HttpRequest.new(
+        HttpMethod.Post(),
+        Url.parse(request_base + "/upload").unwrap(),
+    );
+    chunked_request.set_body(
+        HttpBody.from_reader(UnknownReader(false), content_length = Option[Int].None()),
+    ).unwrap();
+    let chunked_response = request_client.send(chunked_request, timeout = .Some(2s)).unwrap(
+    );
+    let _ = chunked_response.body().read_all(max_bytes = 1);
+    request_server.wait().unwrap();
+
+    let deadline_listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let deadline_addr = deadline_listener.local_addr().unwrap();
+    let deadline_server = run_parallel_task(
+        () => {
+            let socket = deadline_listener.accept().unwrap().first;
+            let _ = read_request_headers(socket);
+            let buffer = make_bytes(1);
+            assert(
+                socket.read(into = buffer).unwrap() == 0,
+                "deadline closes connection",
+            );
+        },
+    );
+    assert_timeout_error(
+        HttpClient.new().send(
+            HttpRequest.new(
+                HttpMethod.Get(),
+                Url.parse("http://" + deadline_addr.to_string() + "/slow").unwrap(),
+            ),
+            timeout = .Some(100ms),
+        ),
+    );
+    deadline_server.wait().unwrap();
+
+    let ownership_listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let ownership_addr = ownership_listener.local_addr().unwrap();
+    let ownership_server = run_parallel_task(
+        () => {
+            let first_socket = ownership_listener.accept().unwrap().first;
+            let _ = read_request_headers(first_socket);
+            first_socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nunread".as_bytes(),
+            ).unwrap();
+            let buffer = make_bytes(1);
+            let eof = first_socket.read(into = buffer).unwrap();
+            assert(eof == 0, "closing response body closes borrowed connection");
+
+            let second_socket = ownership_listener.accept().unwrap().first;
+            let _ = read_request_headers(second_socket);
+            second_socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let ownership_client = HttpClient.new();
+    let ownership_url = "http://" + ownership_addr.to_string() + "/owned";
+    {
+        let unread = ownership_client.send(
+            HttpRequest.new(HttpMethod.Get(), Url.parse(ownership_url).unwrap()),
+            timeout = .Some(2s),
+        ).unwrap();
+        let _ = unread;
+    };
+    let replacement = ownership_client.send(
+        HttpRequest.new(HttpMethod.Get(), Url.parse(ownership_url).unwrap()),
+        timeout = .Some(2s),
+    ).unwrap();
+    assert(
+        replacement.body().read_all(max_bytes = 2).unwrap().count() == 2,
+        "new connection",
+    );
+    ownership_server.wait().unwrap();
+
+    println("http client local ok");
+    return 0;
+};

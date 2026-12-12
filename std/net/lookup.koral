@@ -1,4 +1,5 @@
 using "std" { ... };
+using "std/async" { Task };
 using "std/io" { system_error_from_resolver };
 // ============================================================================
 // std.net - Host resolution
@@ -18,23 +19,28 @@ public let lookup_host(host: String, port: UInt16): Result[List[SocketAddr]] = {
     let name = CString.from_string(host) or let e in {
         return Result[List[SocketAddr]].Error(e);
     };
-    let n = Int(unsafe {
-        __koral_getaddrinfo(name.borrow_ptr(), Int32(port), buf.elements(), Int32(max))
-    });
+    let n = Int(
+        unsafe {
+            __koral_getaddrinfo(name.borrow_ptr(), Int32(port), buf.elements(), Int32(
+                max,
+            ))
+        },
+    );
     if n < 0 then {
-        return Result[List[SocketAddr]].Error(system_error_from_resolver(
-            operation = "resolve host",
-            subject = Option[String].Some(host),
-        ));
+        return Result[List[SocketAddr]].Error(
+            system_error_from_resolver(
+                operation = "resolve host",
+                subject = Option[String].Some(host),
+            ),
+        );
     };
     let out = List[SocketAddr].new();
     let mutable i = 0;
     while i < n then {
         let off = i * record_size;
-        let len = Int(buf[off + 128])
-            | (Int(buf[off + 129]) << 8)
-            | (Int(buf[off + 130]) << 16)
-            | (Int(buf[off + 131]) << 24);
+        let len = Int(buf[off + 128]) | (Int(buf[off + 129]) << 8) | (Int(
+            buf[off + 130],
+        ) << 16) | (Int(buf[off + 131]) << 24);
         when SocketAddr.from_sockaddr_bytes(buf[off..<off + len]) in {
             .Ok(addr) then {
                 out.push(addr);
@@ -46,4 +52,45 @@ public let lookup_host(host: String, port: UInt16): Result[List[SocketAddr]] = {
         i += 1;
     };
     return Result[List[SocketAddr]].Ok(out);
+};
+
+private type sendable LookupHostOutcome {
+    Resolved(values: FrozenList[SocketAddr]),
+    Failed(error: Error),
+};
+
+/// Resolve `host` while waiting no longer than `timeout`.
+///
+/// The resolver itself is not cancellable on every platform. When the
+/// deadline expires, the detached resolver may finish in the background but
+/// this function returns `Ok(None())` promptly, so the HTTP deadline never
+/// waits for the operating-system lookup to unwind.
+public let try_lookup_host(
+    host: String,
+    port: UInt16,
+    timeout: Duration =,
+): Result[Option[List[SocketAddr]]] = {
+    if timeout.as_milliseconds() < 0 then {
+        return Result[Option[List[SocketAddr]]].Error(
+            "try_lookup_host negative timeout",
+        );
+    };
+    let worker = Task.parallel(
+        () => {
+            return when lookup_host(host, port) in {
+                .Ok(values) then LookupHostOutcome.Resolved(values.into_frozen_list()),
+                .Error(error) then LookupHostOutcome.Failed(error),
+            };
+        },
+    ).spawn();
+    let completed = worker.try_wait(timeout = timeout) or return;
+    return when completed in {
+        .None() then Result[Option[List[SocketAddr]]].Ok(
+            Option[List[SocketAddr]].None(),
+        ),
+        .Some(.Resolved(values)) then Result[Option[List[SocketAddr]]].Ok(
+            Option[List[SocketAddr]].Some(values.to_list()),
+        ),
+        .Some(.Failed(error)) then Result[Option[List[SocketAddr]]].Error(error),
+    };
 };

@@ -10,6 +10,15 @@ let main(): Void = {
     assert(v4.count() >= 1, "literal resolves");
     assert(v4.get(0).unwrap().port() == UInt16(8080), "port stamped");
     assert(v4.get(0).unwrap().ip().to_string() == "127.0.0.1", "ip preserved");
+    let bounded = try_lookup_host("127.0.0.1", 8080, timeout = 2s).unwrap();
+    when bounded in {
+        .Some(values) then assert(values.count() >= 1, "bounded literal resolves"),
+        .None() then assert(false, "bounded literal timed out"),
+    };
+    assert(
+        try_lookup_host("127.0.0.1", 8080, timeout = 0s - 1s).is_error(),
+        "bounded lookup rejects negative timeout",
+    );
     // 主机名走系统解析器（localhost 在任何机器都有 hosts 兜底）。
     let local = lookup_host("localhost", 80).unwrap();
     assert(local.count() >= 1, "localhost resolves");
@@ -27,10 +36,12 @@ let main(): Void = {
         .Error(e) then {
             if e is se: SystemError then {
                 assert(se.kind() is .NotFound(), "resolver miss maps to NotFound");
-                assert(se.operation() == "resolve host", "resolver operation is retained");
                 assert(
-                    se.subject()
-                        == Option[String].Some("definitely-not-a-host.invalid"),
+                    se.operation() == "resolve host",
+                    "resolver operation is retained",
+                );
+                assert(
+                    se.subject() == Option[String].Some("definitely-not-a-host.invalid"),
                     "resolver subject is retained",
                 );
             } else {

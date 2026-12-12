@@ -16,6 +16,14 @@ Import the module with `using "std/net" { ... };`.
 /// (round-robin pools); both IPv4 and IPv6 come back when the resolver has
 /// them. Panics-free: an unresolvable name is `Error`.
 public let lookup_host(host: String, port: UInt16): Result[List[SocketAddr]];
+
+/// Resolve `host` while waiting no longer than `timeout`.
+///
+/// The resolver itself is not cancellable on every platform. When the
+/// deadline expires, the detached resolver may finish in the background but
+/// this function returns `Ok(None())` promptly, so the HTTP deadline never
+/// waits for the operating-system lookup to unwind.
+public let try_lookup_host(host: String, port: UInt16, timeout: Duration =): Result[Option[List[SocketAddr]]];
 ```
 
 ## Traits

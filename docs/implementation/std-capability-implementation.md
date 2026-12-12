@@ -1,8 +1,9 @@
 # std capability implementation
 
-> **Status**：P0 已完成；P1 `std/url` 与客户端 `std/tls` 已实施 · 2026-12-12
+> **Status**：P0 已完成；P1 `std/url`、客户端 `std/tls` 与客户端 `std/http` 已实施 · 2026-12-12
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
-> **当前范围**：P1 `std/url` 的完整 URL 值、客户端 `std/tls`、`std/io` 的公开系统错误、系统调用失败迁移，以及
+> **当前范围**：P1 `std/url` 的完整 URL 值、客户端 `std/tls` / `std/http`、带 deadline 的 DNS、
+> `std/io` 的公开系统错误、系统调用失败迁移，以及
 > `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
 > codec 输入域、结构化错误、Base64/Hex 流式 adapter、文档与验证收口。
 
@@ -22,6 +23,22 @@ IPv6 zone、端口错误、非法转义与双编译器回归。
 `TlsClientConfig`、`TlsConnector` 与泛型 `TlsStream[T: Reader and Writer]`。
 默认使用平台信任根、证书链与 hostname 验证；公开配置只新增 trust root 和
 ALPN order，没有关闭验证的入口。TLS server、客户端证书和会话复用仍未实现。
+
+首轮 `std/http` 只实现 client 与公开共享类型。`HttpMethod`、`HttpStatus`、
+`HttpHeaders`、`HttpBody`、`HttpRequest`、`HttpResponse`、结构化 `HttpError`
+与 immutable `HttpClientConfig` 按设计冻结；client 只支持 `http` / `https`，
+HTTP/1.1、`Content-Length`、chunked、keep-alive pool 和 body streaming。连接由
+response body 一次性持有：body 耗尽后回池，未耗尽时 `close` 或 `Drop` 关闭
+连接，不对不受限 body 执行 drain。
+
+client 从 `send` 入口建立一个绝对 `MonoTime` deadline，并把剩余时间依次传给
+bounded DNS、TCP connect、TLS handshake、socket read/write 和 response body。
+DNS helper 采用后台 OS-thread resolver；系统 `getaddrinfo` 尚不可取消，timeout
+只保证调用方停止等待。HTTPS 通过既有 `TlsConnector` 和 `TcpSocket` transport，
+强制 ALPN `http/1.1`，不增加绕过证书验证的配置。
+
+HTTP server、redirect、cookie、proxy、compression、HTTP/2、middleware、日志和
+JSON streaming 不在本次范围。
 
 ## P1 TLS 原生边界
 
@@ -54,6 +71,22 @@ chain 也由各自平台 API 返回。Windows 的 peer/ALPN/session 功能均不
   `tls local ok`；
 - Linux 与 Windows 运行时握手未在本机执行；两者只完成对应 C source 的
   语法/链接检查，不能替代平台 CI 的协议与验证测试。
+
+### P1 HTTP client 验证
+
+- `http_client_api_test.koral` 覆盖 method/status/header 校验、组合 header、
+  request body 单设语义、generic Reader、known/unknown content length 和 body
+  byte limit；
+- `http_client_local_test.koral` 使用真实 loopback `TcpListener` 验证请求行 /
+  Host serialization、同连接的 `Content-Length` 与 chunked response、trailer
+  终止、短 body / bad header / bad chunk failure，以及未读 response body 的
+  `Drop` 关闭连接和下一请求重新建连；
+- `net_lookup_host_test.koral` 固定 deadline DNS 的 literal success 与负
+  timeout；测试不依赖外部 DNS；
+- self-hosting compiler 与 frozen reference compiler 均运行上述 focused suite；
+- HTTPS transport 由 TLS 与 HTTP 层各自的类型检查和既有 TLS local handshake
+  测试覆盖；本次 HTTP loopback suite 没有引入本地 TLS server 证书 fixture，
+  因此 HTTP client 目录不单独声明新的 HTTPS local runtime case。
 
 API-1 把 S0 建立的分类探针变成 `std/io` 的公开 `SystemErrorKind` /
 `SystemError`，并迁移系统标准库里所有直接返回 `last_error_message()` 的公开
