@@ -218,7 +218,10 @@ chain 也由各自平台 API 返回。Windows 的 peer/ALPN/session 功能均不
 - `http_server_local_test.koral` 使用真实 loopback `HttpClient` 验证
   `HttpServer` 绑定、handler context、固定与 chunked request body、response
   serialization、keep-alive、显式 `Connection: close`、malformed connection
-  拒绝和幂等 graceful shutdown；
+  拒绝、`Expect: 100-continue`、205 framing 与幂等 graceful shutdown；
+- 同一测试走通 `HttpClient -> HttpServer -> JsonDecoder/JsonValue -> LogRecord`
+  的流式 JSON/body 纵向链路，handler 显式记录 method/path/peer/
+  request id；
 - malformed request 路径停止连接，不把未消费的 request body 或 parser
   remainder 误当作下一请求；
 - self-hosting compiler 与 frozen reference compiler 均纳入 focused suite。

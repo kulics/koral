@@ -1,6 +1,6 @@
 # P1 应用网络公开 API
 
-> **Status**：Approved · 2026-12-12  
+> **Status**：Implemented · 2026-12-12
 > **对应规划**：[std-capability-design.md](std-capability-design.md)  
 > **范围**：P1-A `url -> tls -> http -> streaming JSON -> log` 的首轮公开面，以及
 > P1-B `crypto` / `mime` 的延期边界。

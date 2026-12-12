@@ -4,6 +4,7 @@ using "std" { ... };
 using "std/async" { run_parallel_task };
 using "std/http" { ... };
 using "std/io" { ByteBuffer, Reader, Writer };
+using "std/json" { JsonDecoder, JsonValue };
 using "std/log" { JsonLineLogSink, LogLevel, LogRecord, LogSink, LogValue, Logger };
 using "std/net" { SocketAddr, TcpSocket, ToSocketAddr };
 using "std/sync" { AtomicBool };
@@ -55,6 +56,22 @@ private let server_response(
     fields.insert("request_id", LogValue.UInt(context.request_id));
     fields.insert("peer", LogValue.String(context.peer_addr.to_string()));
     logger.log(LogLevel.Info(), "http.request", fields) or return;
+    if request.url().path() == "/json" then {
+        let request_body = when request.body() in {
+            .Some(body) then body,
+            .None() then return Result[HttpResponse].Error("missing JSON body"),
+        };
+        let decoder = JsonDecoder[HttpBody].new(request_body);
+        let value = decoder.decode_value() or return;
+        decoder.finish() or return;
+        let response = HttpResponse.new(
+            HttpStatus.new(UInt16(200)).expect("JSON response status"),
+        );
+        response.set_body(HttpBody.from_string(value.to_string()));
+        response.set_header("Content-Type", "application/json").unwrap();
+        response.set_header("X-Request-Id", context.request_id.to_string()).unwrap();
+        return Result[HttpResponse].Ok(response);
+    };
     let response = HttpResponse.new(
         HttpStatus.new(
             if request.url().path() == "/reset" then UInt16(205) else UInt16(200),
@@ -167,6 +184,28 @@ let main(): Int = {
     assert(reset.headers().get("Content-Length").unwrap() == "0", "205 zero length");
     assert(reset.body().read_all(max_bytes = 1).unwrap().is_empty(), "205 no body");
 
+    let json_request = HttpRequest.new(
+        HttpMethod.Post(),
+        Url.parse(base + "/json").expect("JSON URL"),
+    );
+    json_request.set_body(
+        HttpBody.from_string("{\"message\":\"hello\",\"items\":[1,2,3]}"),
+    ).expect("JSON request body");
+    let json_response = client.send(json_request, timeout = .Some(5s)).expect(
+        "JSON client send",
+    );
+    assert(
+        json_response.headers().get("Content-Type").unwrap() == "application/json",
+        "JSON response type",
+    );
+    let json_decoder = JsonDecoder[HttpBody].new(json_response.body());
+    let json_value = json_decoder.decode_value().expect("streaming JSON response");
+    json_decoder.finish().expect("JSON response EOF");
+    assert(
+        json_value.get_field("message").unwrap().as_string().unwrap() == "hello",
+        "vertical JSON value",
+    );
+
     let bad_host = TcpSocket.connect(addr).expect("connect invalid host");
     bad_host.write_all(from = "GET /bad-host HTTP/1.1\r\nHost: a b\r\n\r\n".as_bytes()).unwrap(
     );
@@ -275,7 +314,7 @@ let main(): Int = {
     let second_shutdown = server.shutdown(timeout = 100ms);
     assert(second_shutdown.is_ok(), "idempotent shutdown");
     let log_text = log_storage.try_to_string().unwrap();
-    assert(log_text.lines().lazy().count() == 7, "one log per handled request");
+    assert(log_text.lines().lazy().count() == 8, "one log per handled request");
     assert(log_text.contains("\"event\":\"http.request\""), "structured request event");
     assert(log_text.contains("\"method\":\"GET\""), "explicit request method field");
     assert(log_text.contains("\"path\":\"/first\""), "explicit request path field");

@@ -1,6 +1,6 @@
 # Koral 标准库能力规划
 
-> **Status**：P0 completed；P1 API approved · 2026-12-12
+> **Status**：P0 completed；P1 implemented · 2026-12-12
 > **范围**：标准库面向 Go / Python 式“自带电池”目标的能力边界、成熟度判据与 P0–P2 顺序。
 > **对应实现**：[std-capability-implementation.md](../implementation/std-capability-implementation.md)
 >（P0 的 PR-0–PR-6 已收口；自动 manifest/prose 校验与自动准入闸门延期，后续公开面仍独立审核）。
