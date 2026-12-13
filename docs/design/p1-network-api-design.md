@@ -1,9 +1,9 @@
 # P1 应用网络公开 API
 
-> **Status**：Implemented · 2026-12-12
+> **Status**：Implemented and API-stabilized · 2026-12-13
 > **对应规划**：[std-capability-design.md](std-capability-design.md)  
 > **范围**：P1-A `url -> tls -> http -> streaming JSON -> log` 的首轮公开面，以及
-> P1-B `crypto` / `mime` 的延期边界。
+> P1-B `crypto` / `mime` 的非阻塞扩展边界。
 
 ## 摘要
 
@@ -762,5 +762,7 @@ failure 统一返回 `MimeError(detail, position)`，其中 reader position 是�
 8. `std/log`：handler 显式字段和 JSON Lines sink。
 9. `std/mime` / `std/crypto`：只在存在两个消费者或主链需用时进入实施。
 
-每一步单独审查公开 API diff；每个模块至少达到 M2。P1 整体完成门槛仍是
-“只靠 std 发起带 timeout 的 HTTPS JSON 请求，并提供带结构化日志的并发 HTTP 服务”。
+每一步已经单独审查公开 API diff，各模块已达到对应 P1 验收范围。P1 的完成门槛是
+“只靠 std 发起带 timeout 的 HTTPS JSON 请求，并提供带结构化日志的并发 HTTP 服务”；
+该链路已经由 API、组合样例与测试收口。P1 后续功能的当前处置统一记录在
+[`std-capability-design.md`](std-capability-design.md) 的“P1 收口与后续处置”。

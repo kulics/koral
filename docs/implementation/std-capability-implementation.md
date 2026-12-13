@@ -1,6 +1,6 @@
 # std capability implementation
 
-> **Status**：P0 已完成；P1 `std/url`、`std/tls`、`std/http` client/server、JSON streaming、structured logging、`std/crypto` 与 `std/mime` 已实施 · 2026-12-12
+> **Status**：P0 已完成；P1 `std/url`、`std/tls`、`std/http` client/server、JSON streaming、structured logging、`std/crypto` 与 `std/mime` 已实施并完成 API stabilization · 2026-12-13
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
 > **当前范围**：P1 `std/url` 的完整 URL 值、客户端 `std/tls`、`std/http` client/server、带 deadline 的 DNS、
 > `std/io` 的公开系统错误、系统调用失败迁移、JSON token streaming、JSON Lines logging，以及
@@ -576,8 +576,8 @@ flush；`into_inner` 隐式 finish。重复成功 finish 是幂等的，finish �
 若此时失败则 panic，避免静默截断。
 
 CSV 的 record reader/writer 不在 PR-5 公开。`CsvReader` / `CsvWriter` 名称
-留给独立 API 审核；JSON token/state-machine API 在后续 P1
-streaming 实施中按已批准设计公开，`Url` 也已由 P1 完整 URL 类型实现。
+留给独立 API 审核；JSON token/state-machine API 已在 P1 streaming 中按已批准
+设计公开，`Url` 也已由 P1 完整 URL 类型实现。
 P1 HTTP 类型不占用这些名称。
 
 ### 验证

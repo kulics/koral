@@ -473,6 +473,31 @@ HTTP/1.1 client/server、`std/json` token streaming 与 `std/log`。
 - 三平台源码构建/语义入口一致；当前机器运行与 cross-platform syntax/link/runtime
   边界以 implementation note 中的记录为准。
 
+#### P1 收口与后续处置
+
+上一轮建议补充的 P1 功能按当前实现收口如下；没有列入 P1 验收主链的能力不视为
+遗漏，必须等独立消费者和 API 审核成立后再推进。
+
+| 能力 | 当前结果 | 后续处置 |
+|---|---|---|
+| HTTPS JSON client | 已满足 | `HttpClient` 已组合 deadline DNS、TLS client、HTTP body 与 JSON streaming |
+| 并发 HTTP server + 结构化日志 | 已满足 | `HttpServer` / `HttpRouter` 已提供并发 HTTP/1.1 服务，日志字段由 handler 显式传入 |
+| HTTP redirect response | 已满足 | `HttpResponse.redirect` 可构造合法 Location/3xx response |
+| HTTP client 自动 redirect | 明确未进入 P1 | 需要独立设计 `RedirectPolicy`，包括跨 origin、method/body 变化、循环和最大跳转 |
+| Cookie / Set-Cookie value | 已满足 | `std/mime` 已实现值解析与渲染 |
+| CookieJar / 自动读写 cookie | 明确未进入 P1 | 需要独立 policy、origin 匹配、过期与安全属性语义 |
+| gzip/deflate HTTP decoding | 明确未进入 P1 | 先在 P2 的 `std/compress` 建立 Reader/Writer API，再由 HTTP 组合 |
+| TLS server / HTTPS server / mTLS | 明确未进入 P1 | P1 只承诺 TLS client；服务端需独立的证书、私钥、acceptor 与客户端认证 API |
+| TLS client certificate / session reuse | 明确未进入 P1 | 不隐式并入 client API，后续由具体消费者与平台 backend 能力驱动 |
+| CSV streaming | 明确延期 | `parse_csv` / `to_csv` 已可用；`CsvReader` / `CsvWriter` 等待 dialect 与大输入消费者 |
+| path parameter / wildcard / middleware | 明确未进入 P1 | `HttpRouter` 只冻结 exact method + exact literal path，避免提前框架化 |
+| proxy | 明确未进入 P1 | `HttpClientConfig` 当前不承诺 proxy discovery、auth 或 bypass policy |
+| MIME RFC 2231 / MIME sniffing | 明确延期 | 当前 value parser 与 multipart 已完成；extended parameter/sniffing 等独立标准需求再审查 |
+| URL IDNA / 自动 canonicalization | 明确未进入 P1 | URL 首版保留 encoded component；IDNA 与 canonicalization 不做隐式转换 |
+
+因此，P1 当前需要收口的是实现记录与状态同步，不再把上述明确延期项反复列为“P1
+缺失”。P1 API 的下一次扩展必须按单项公开 API 提案处理，而不是从既有模块名隐式扩面。
+
 #### 模块源码组织
 
 公开 module root 保持不变，但大型 P1 模块已按职责拆分：URL
