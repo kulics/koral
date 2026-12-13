@@ -100,6 +100,17 @@ wrapped Writer 错误原样返回。成功 `finish` 可重复调用，完成状�
 未显式 finish 的 encoder 在 `Drop` 时完成，incomplete stream 或 flush failure
 在无人可接收错误时 panic，避免静默截断。
 
+2026-12-13 API stabilization：`JsonNumber.from_float` 改为
+`Result[JsonNumber]`，拒绝 NaN/±Inf；整树与 streaming parser 均以 token 起点的
+`JsonError` 拒绝 conversion 结果为非有限 `Float64` 的 number。精确整数域为
+`Int.min..UInt.max`；其外整数与 fraction/exponent 使用 binary64 correct
+rounding，有限浮点范围为 ±1.7976931348623157e308、最小非零幅度为
+4.9406564584124654e-324；overflow 拒绝、underflow 可舍入至 signed zero，
+序列化为最短 round-trip decimal。decoder options 改名为
+`with_max_depth` / `with_max_bytes` / `with_max_string_bytes`。decoder
+`into_inner` 返回 `Result[R]`，只在 `finish` 成功且 buffer 无 unread look-ahead
+时移交；尾随输入因此不会被静默丢弃。
+
 验证覆盖 arbitrary chunking、token sequence、`decode_value`、malformed /
 truncated / trailing input、UTF-8 byte position、depth/byte/string limit、short
 read/write、原始 IO error、finish/idempotence/into_inner/Drop semantics。

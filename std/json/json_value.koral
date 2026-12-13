@@ -38,9 +38,17 @@ private type sendable JsonNumberRep {
     FloatRep(value: Float64),
 };
 
-/// A JSON number as ONE opaque type. 构造走 `from_int` / `from_uint` /
-/// `from_float`，读取走 `as_int` / `as_uint` / `as_float`；相等按数值
-/// （`1` 与 `1.0` 相等，传递性见 `equals`），序列化保构造/解析形式。
+/// A JSON number as ONE opaque type. Integer-form tokens from `Int.min`
+/// through `UInt.max` retain their exact value; other integer tokens and all
+/// fraction/exponent tokens use finite IEEE-754 binary64 (`Float64`). Decimal
+/// conversion is correctly rounded to binary64. The finite float range is
+/// ±1.7976931348623157e308, with smallest non-zero magnitude
+/// 4.9406564584124654e-324; overflow to infinity is rejected and underflow
+/// may round to zero, including signed zero. `from_float` rejects NaN and
+/// both infinities. Construction uses `from_int` / `from_uint` / `from_float`;
+/// extraction uses `as_int` / `as_uint` / `as_float`. Equality is numeric
+/// (`1` equals `1.0`) and serialization preserves the integer versus float
+/// representation, not the input token spelling.
 public type sendable JsonNumber(private rep: JsonNumberRep);
 
 /// Construction from the three numeric forms and extraction back out.
@@ -52,10 +60,14 @@ given JsonNumber {
     /// Build a number from an exact `UInt`.
     public from_uint(value: UInt): JsonNumber = JsonNumber(JsonNumberRep.UIntRep(value));
 
-    /// Build a number from a `Float64`.
-    public from_float(value: Float64): JsonNumber = JsonNumber(
-        JsonNumberRep.FloatRep(value),
-    );
+    /// Build a number from a finite `Float64`. NaN and either infinity are
+    /// outside the JSON number domain and return a positioned `JsonError`.
+    public from_float(value: Float64): Result[JsonNumber] = {
+        if value.is_nan() or value.is_inf() then {
+            return Result[JsonNumber].Error(JsonError("number is not finite", 0));
+        };
+        return Result[JsonNumber].Ok(JsonNumber(JsonNumberRep.FloatRep(value)));
+    };
 
     /// The exact `Int` value of an integer form (`UInt` converts when it
     /// fits). A float form is not an integer -- `None`（Option 访问器全函数）.
@@ -137,11 +149,13 @@ given JsonNumber: Eq {
     };
 };
 
-/// `ToString` for `JsonNumber`: the construction/parse form is preserved
-/// (integer forms print exact decimals, floats the shortest round-trip).
+/// `ToString` for `JsonNumber`: integer forms print exact decimals and finite
+/// float forms print the shortest correctly rounded round-trip spelling.
 given JsonNumber: ToString {
 
-    /// Print the number in its original form.
+    /// Print the number without changing its numeric value. Integer
+    /// representations are exact; float representations are shortest
+    /// round-trip decimals.
     public to_string(self): String = when self.rep in {
         .IntRep(v) then v.to_string(),
         .UIntRep(v) then v.to_string(),
@@ -220,11 +234,8 @@ let escape_json_string(s: String): String = {
 };
 
 let format_json_number(f: Float64): String = {
-    if f.is_nan() then {
-        return "null";
-    };
-    if f.is_inf() then {
-        return "null";
+    if f.is_nan() or f.is_inf() then {
+        panic("JSON error: number is not finite");
     };
 
     // Shortest round-trip decimal via trial precision: for each significant
@@ -260,7 +271,7 @@ let format_json_number(f: Float64): String = {
         };
     };
     if best.contains("inf") or best.contains("nan") then {
-        return "null";
+        panic("JSON error: number is not finite");
     };
     return best;
 };

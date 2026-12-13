@@ -150,6 +150,7 @@ let main(): Int = {
     require_json_error(decode_text("[1", 1), "unexpected end of input");
     require_json_error(decode_text("true false", 2), "trailing characters");
     require_json_error(decode_text("", 3), "unexpected end of input");
+    require_json_error(decode_text("1e999", 2), "number is not finite");
     let invalid_utf8 = List[UInt8].new();
     invalid_utf8.push('"');
     invalid_utf8.push(UInt8(194));
@@ -180,7 +181,7 @@ let main(): Int = {
 
     let depth = JsonDecoder[JsonShortReader].with_options(
         JsonShortReader(json_bytes("[[]]"), 0, 1),
-        JsonDecodeOptions.new().max_depth(1),
+        JsonDecodeOptions.new().with_max_depth(1),
     );
     require_json_error(
         when depth.decode_value() in {
@@ -191,7 +192,7 @@ let main(): Int = {
     );
     let scalar_depth = JsonDecoder[JsonShortReader].with_options(
         JsonShortReader(json_bytes("0"), 0, 1),
-        JsonDecodeOptions.new().max_depth(0),
+        JsonDecodeOptions.new().with_max_depth(0),
     );
     assert(
         scalar_depth.decode_value().unwrap().as_int().unwrap() == 0,
@@ -200,7 +201,7 @@ let main(): Int = {
 
     let bytes = JsonDecoder[JsonShortReader].with_options(
         JsonShortReader(json_bytes("1 "), 0, 8),
-        JsonDecodeOptions.new().max_bytes(1),
+        JsonDecodeOptions.new().with_max_bytes(1),
     );
     let _ = bytes.decode_value().unwrap();
     when bytes.finish() in {
@@ -212,7 +213,7 @@ let main(): Int = {
     };
     let strings = JsonDecoder[JsonShortReader].with_options(
         JsonShortReader(json_bytes("\"\\u00e9\""), 0, 1),
-        JsonDecodeOptions.new().max_string_bytes(1),
+        JsonDecodeOptions.new().with_max_string_bytes(1),
     );
     require_json_error(
         when strings.decode_value() in {
@@ -307,14 +308,25 @@ let main(): Int = {
     owner.write_token(JsonToken.Null()).unwrap();
     let _ = owner.into_inner().unwrap();
 
-    let read_owner = JsonDecoder[JsonShortReader].new(
+    let blocked_owner = JsonDecoder[JsonShortReader].new(
         JsonShortReader(json_bytes("nullx"), 0, 1),
     );
-    assert(read_owner.next().unwrap().unwrap() is .Null(), "owned reader prefix");
-    let recovered_reader = read_owner.into_inner();
+    assert(blocked_owner.next().unwrap().unwrap() is .Null(), "owned reader prefix");
+    assert(
+        blocked_owner.into_inner().is_error(),
+        "decoder cannot transfer with unread look-ahead",
+    );
+
+    let read_owner = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes("null"), 0, 1),
+    );
+    assert(read_owner.next().unwrap().unwrap() is .Null(), "owned reader complete");
+    let recovered_reader = read_owner.into_inner().unwrap();
     let remaining = make_bytes(1);
-    assert(recovered_reader.read(into = remaining).unwrap() == 1, "reader ownership");
-    assert(remaining[0] == 'x', "reader resumes after decoder handoff");
+    assert(
+        recovered_reader.read(into = remaining).unwrap() == 0,
+        "finished reader remains at EOF",
+    );
     println("json stream lifecycle ok");
     return 0;
 };

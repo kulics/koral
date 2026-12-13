@@ -45,11 +45,21 @@ given[R: Reader] JsonDecoder[R] {
     /// Return the UTF-8 byte offset consumed from the JSON input.
     public position(self): Int = self.source_position;
 
-    /// Return the wrapped Reader without pushing buffered look-ahead back.
-    public into_inner(self): R = {
+    /// Finish successfully, verify that no buffered input is unread, and
+    /// return the wrapped Reader without silently discarding look-ahead.
+    public into_inner(self): Result[R] = {
+        self.finish() or return;
+        if self.cursor != self.buffer.count() then {
+            return Result[R].Error(
+                self.json_failure(
+                    "buffered input remains after finish",
+                    self.source_position,
+                ),
+            );
+        };
         let inner = self.inner_ref();
         self.inner = Option[R].None();
-        return inner;
+        return Result[R].Ok(inner);
     };
 
     protected remember_failure(self, error: Error): Error = {
@@ -367,6 +377,7 @@ given[R: Reader] JsonDecoder[R] {
     };
 
     protected parse_number(self): Result[JsonNumber] = {
+        let start = self.source_position;
         let literal = List[UInt8].new();
         let mutable integer = true;
         when self.peek_offset(0) or return in {
@@ -460,13 +471,15 @@ given[R: Reader] JsonDecoder[R] {
                 .None() then {},
             };
         };
-        return Result[JsonNumber].Ok(
-            JsonNumber.from_float(
-                unsafe {
-                    __koral_parse_float64(text.borrow_ptr(), UInt(text.count()))
-                },
+        let parsed = unsafe {
+            __koral_parse_float64(text.borrow_ptr(), UInt(text.count()))
+        };
+        return when JsonNumber.from_float(parsed) in {
+            .Ok(value) then Result[JsonNumber].Ok(value),
+            .Error(_) then Result[JsonNumber].Error(
+                self.json_failure("number is not finite", start),
             ),
-        );
+        };
     };
 
     protected complete_scalar_value(self): Void = {

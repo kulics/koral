@@ -22,9 +22,17 @@ Import the module with `using "std/json" { ... };`.
 /// matching `IoError.Other(detail: String)`.
 public type sendable JsonError(public detail: String, public position: Int);
 
-/// A JSON number as ONE opaque type. 构造走 `from_int` / `from_uint` /
-/// `from_float`，读取走 `as_int` / `as_uint` / `as_float`；相等按数值
-/// （`1` 与 `1.0` 相等，传递性见 `equals`），序列化保构造/解析形式。
+/// A JSON number as ONE opaque type. Integer-form tokens from `Int.min`
+/// through `UInt.max` retain their exact value; other integer tokens and all
+/// fraction/exponent tokens use finite IEEE-754 binary64 (`Float64`). Decimal
+/// conversion is correctly rounded to binary64. The finite float range is
+/// ±1.7976931348623157e308, with smallest non-zero magnitude
+/// 4.9406564584124654e-324; overflow to infinity is rejected and underflow
+/// may round to zero, including signed zero. `from_float` rejects NaN and
+/// both infinities. Construction uses `from_int` / `from_uint` / `from_float`;
+/// extraction uses `as_int` / `as_uint` / `as_float`. Equality is numeric
+/// (`1` equals `1.0`) and serialization preserves the integer versus float
+/// representation, not the input token spelling.
 public type sendable JsonNumber;
 
 /// A JSON value: `Null`, `Bool`, `Number`, `String`, `Array`, or `Object`.
@@ -90,8 +98,9 @@ given JsonNumber {
     public from_int(value: Int): JsonNumber;
     /// Build a number from an exact `UInt`.
     public from_uint(value: UInt): JsonNumber;
-    /// Build a number from a `Float64`.
-    public from_float(value: Float64): JsonNumber;
+    /// Build a number from a finite `Float64`. NaN and either infinity are
+    /// outside the JSON number domain and return a positioned `JsonError`.
+    public from_float(value: Float64): Result[JsonNumber];
     /// The exact `Int` value of an integer form (`UInt` converts when it
     /// fits). A float form is not an integer -- `None`（Option 访问器全函数）.
     public as_int(self): Option[Int];
@@ -113,10 +122,12 @@ given JsonNumber: Eq {
     public equals(self, other: JsonNumber): Bool;
 };
 
-/// `ToString` for `JsonNumber`: the construction/parse form is preserved
-/// (integer forms print exact decimals, floats the shortest round-trip).
+/// `ToString` for `JsonNumber`: integer forms print exact decimals and finite
+/// float forms print the shortest correctly rounded round-trip spelling.
 given JsonNumber: ToString {
-    /// Print the number in its original form.
+    /// Print the number without changing its numeric value. Integer
+    /// representations are exact; float representations are shortest
+    /// round-trip decimals.
     public to_string(self): String;
 };
 
@@ -214,8 +225,9 @@ given[R: Reader] JsonDecoder[R] {
     public with_options(from: R, options: JsonDecodeOptions): JsonDecoder[R];
     /// Return the UTF-8 byte offset consumed from the JSON input.
     public position(self): Int;
-    /// Return the wrapped Reader without pushing buffered look-ahead back.
-    public into_inner(self): R;
+    /// Finish successfully, verify that no buffered input is unread, and
+    /// return the wrapped Reader without silently discarding look-ahead.
+    public into_inner(self): Result[R];
     /// Return the next token, or `None` only after one complete value and EOF.
     public next(self): Result[Option[JsonToken]];
     /// Decode one complete `JsonValue` from the current decoder position.
@@ -248,10 +260,10 @@ given JsonDecodeOptions {
     /// Use the library nesting default and no byte or string ceilings.
     public new(): JsonDecodeOptions;
     /// Limit container nesting to `depth`.
-    public max_depth(self, depth: Int): JsonDecodeOptions;
+    public with_max_depth(self, depth: Int): JsonDecodeOptions;
     /// Limit consumed input bytes to `bytes`.
-    public max_bytes(self, bytes: Int): JsonDecodeOptions;
+    public with_max_bytes(self, bytes: Int): JsonDecodeOptions;
     /// Limit each decoded field or string value to `bytes` UTF-8 bytes.
-    public max_string_bytes(self, bytes: Int): JsonDecodeOptions;
+    public with_max_string_bytes(self, bytes: Int): JsonDecodeOptions;
 };
 ```

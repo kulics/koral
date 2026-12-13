@@ -518,9 +518,9 @@ given JsonParser {
         // and JSON integers carry IDs that must survive a round trip --
         // falling back to `Float64` only past `UInt`. Everything else goes
         // to strtod: that is correctly rounded (so "0.3" parses to exactly
-        // the 0.3 double and "-0.0" keeps its sign) and it clamps
-        // out-of-range exponents to +/-inf or 0.0 instead of accumulating
-        // them in checked integer arithmetic.
+        // the 0.3 double and "-0.0" keeps its sign). Overflow to +/-inf is
+        // rejected, while underflow follows Float64 rounding and may become
+        // signed zero instead of accumulating in checked integer arithmetic.
         let literal = self.input.substring(start..<self.pos);
         if is_integer then {
             when parse_json_integer_literal(literal) in {
@@ -528,18 +528,18 @@ given JsonParser {
                 .None() then {},
             };
         };
-        return .Ok(
-            JsonValue.Number(
-                JsonNumber.from_float(
-                    unsafe {
-                        __koral_parse_float64(
-                            literal.borrow_ptr(),
-                            UInt(literal.count()),
-                        )
-                    },
-                ),
-            ),
-        );
+        let parsed = unsafe {
+            __koral_parse_float64(literal.borrow_ptr(), UInt(literal.count()))
+        };
+        let number = when JsonNumber.from_float(parsed) in {
+            .Ok(value) then value,
+            .Error(_) then {
+                self.pos = start;
+                return self.make_error("number is not finite");
+            },
+        };
+        self.pos = start + literal.count();
+        return .Ok(JsonValue.Number(number));
     };
 
     // --- Top-level value dispatch ---

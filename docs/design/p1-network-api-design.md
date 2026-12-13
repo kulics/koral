@@ -518,9 +518,9 @@ public type sendable JsonDecodeOptions;
 
 given JsonDecodeOptions {
     public new(): JsonDecodeOptions;
-    public max_depth(self, depth: Int): JsonDecodeOptions;
-    public max_bytes(self, bytes: Int): JsonDecodeOptions;
-    public max_string_bytes(self, bytes: Int): JsonDecodeOptions;
+    public with_max_depth(self, depth: Int): JsonDecodeOptions;
+    public with_max_bytes(self, bytes: Int): JsonDecodeOptions;
+    public with_max_string_bytes(self, bytes: Int): JsonDecodeOptions;
 };
 
 public type mutable JsonDecoder[R: Reader];
@@ -536,7 +536,7 @@ given[R: Reader] JsonDecoder[R] {
     public decode_value(self): Result[JsonValue];
     public position(self): Int;
     public finish(self): Result[Void];
-    public into_inner(self): R;
+    public into_inner(self): Result[R];
 };
 
 public type mutable JsonEncoder[W: Writer];
@@ -552,7 +552,16 @@ given[W: Writer] JsonEncoder[W] {
 
 decoder/encoder 严格校验容器状态；错误使用现有 `JsonError(detail, position)`。`decode_value`
 只构造当前一个值，不能绕过 depth / byte limit。encoder 的 `finish` 执行结构完整性检查并 flush，
-底层 Writer 错误原样返回。
+底层 Writer 错误原样返回。decoder `into_inner` 必须先成功 `finish`，并确认 buffer
+中不存在未消费的 read-ahead 后才移交 Reader；尾随非 whitespace 不会被静默丢弃。
+
+JSON number domain 为语法合法且结果可表示的有限数字：`Int.min..UInt.max` 的整数 token
+保留精确表示；其他整数 token、fraction/exponent token 通过 `Float64` 按 binary64
+correct rounding 转换，有限值范围为 ±1.7976931348623157e308，最小非零幅度为
+4.9406564584124654e-324。conversion overflow 为 ±Inf 时返回 token 起点的
+`JsonError`；underflow 可舍入到 0（负值可保留 `-0.0`）。`JsonNumber.from_float`
+只接受有限 `Float64`，NaN 与 ±Inf 返回 `JsonError`。浮点序列化使用能 round-trip
+回相同 binary64 bits 的最短 decimal。
 
 ## `std/log`
 
