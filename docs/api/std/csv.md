@@ -28,13 +28,13 @@ public let to_csv(rows: []List[String]): String;
 public type sendable CsvError(public detail: String, public position: Int);
 
 /// The punctuation and record terminator used by a CSV stream.
-public type sendable CsvDialect(public delimiter: String, public quote: String, public line_ending: String);
+public type sendable CsvDialect;
 
 /// Resource ceilings for a streaming CSV reader.
-public type sendable CsvReadOptions(public dialect: CsvDialect, public max_record_bytes: Int, public max_field_bytes: Int, public max_fields: Int, public max_records: Int);
+public type sendable CsvReadOptions;
 
 /// Resource ceilings for a streaming CSV writer.
-public type sendable CsvWriteOptions(public dialect: CsvDialect, public max_record_bytes: Int, public max_field_bytes: Int, public max_fields: Int, public max_records: Int);
+public type sendable CsvWriteOptions;
 
 /// A streaming CSV reader. It retains only the current logical record.
 public type mutable CsvReader[R: Reader];

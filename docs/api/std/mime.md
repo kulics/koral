@@ -60,7 +60,7 @@ public type sendable MimeSniffConfidence {
 };
 
 /// The deterministic result of inspecting a byte prefix.
-public type sendable MimeSniffResult(public media_type: MediaType, public confidence: MimeSniffConfidence);
+public type sendable MimeSniffResult;
 
 /// A single `Cookie` request-header name/value pair.
 public type sendable Cookie;
@@ -133,7 +133,9 @@ given[W: Writer] MultipartWriter[W]: Drop {};
 /// Convenience accessors for content-sniffing results.
 given MimeSniffResult {
     /// Return the detected MIME type.
-    public to_media_type(self): MediaType;
+    public media_type(self): MediaType;
+    /// Return the confidence assigned to the detected MIME type.
+    public confidence(self): MimeSniffConfidence;
 };
 
 /// Render MIME sniffing confidence values.
