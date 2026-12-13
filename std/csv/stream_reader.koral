@@ -1,0 +1,418 @@
+using "std" { ... };
+using "std/io" { Reader };
+
+protected let csv_continuation_byte(value: UInt8): Bool =
+    UInt(value) >= UInt(128) and UInt(value) <= UInt(191);
+
+/// Return the original source position of the first invalid UTF-8 byte, or -1.
+protected let csv_invalid_utf8_position(
+    bytes: []UInt8,
+    positions: []Int,
+): Int = {
+    let mutable i = 0;
+    let count = bytes.count();
+    while i < count then {
+        let first = UInt(bytes[i]);
+        if first < UInt(128) then {
+            i += 1;
+            continue;
+        };
+        let mutable width = 0;
+        if first >= UInt(194) and first <= UInt(223) then {
+            width = 2;
+        } else if first >= UInt(224) and first <= UInt(239) then {
+            width = 3;
+        } else if first >= UInt(240) and first <= UInt(244) then {
+            width = 4;
+        } else {
+            return positions[i];
+        };
+        if i + width > count then {
+            return positions[i];
+        };
+        let second = bytes[i + 1];
+        let second_value = UInt(second);
+        if first == UInt(224) and (second_value < UInt(160) or second_value > UInt(191)) then {
+            return positions[i + 1];
+        };
+        if first == UInt(237) and (second_value < UInt(128) or second_value > UInt(159)) then {
+            return positions[i + 1];
+        };
+        if first == UInt(240) and (second_value < UInt(144) or second_value > UInt(191)) then {
+            return positions[i + 1];
+        };
+        if first == UInt(244) and (second_value < UInt(128) or second_value > UInt(143)) then {
+            return positions[i + 1];
+        };
+        let mutable j = 1;
+        while j < width then {
+            if not csv_continuation_byte(bytes[i + j]) then {
+                return positions[i + j];
+            };
+            j += 1;
+        };
+        i += width;
+    };
+    return -1;
+};
+
+/// Streaming CSV reader operations.
+given[R: Reader] CsvReader[R] {
+
+    /// Wrap a byte reader with the standard CSV dialect and unlimited ceilings.
+    public new(from: R): CsvReader[R] =
+        CsvReader[R].with_options(from, CsvReadOptions.new());
+
+    /// Wrap a byte reader with explicit dialect and resource ceilings.
+    public with_options(from: R, options: CsvReadOptions): CsvReader[R] = {
+        csv_validate_limits(
+            options.max_record_bytes,
+            options.max_field_bytes,
+            options.max_fields,
+            options.max_records,
+        );
+        csv_validate_dialect(
+            options.dialect.delimiter,
+            options.dialect.quote,
+            options.dialect.line_ending,
+        );
+        return CsvReader[R](
+            Option[R].Some(from),
+            options,
+            List[UInt8].new(),
+            0,
+            false,
+            0,
+            0,
+            0,
+            false,
+            0,
+            List[String].new(),
+            List[UInt8].new(),
+            List[Int].new(),
+            false,
+            false,
+            0,
+            0,
+            false,
+            Option[CsvFailure].None(),
+            "CsvReader",
+        );
+    };
+
+    /// Internal constructor used by `parse_csv` to preserve its diagnostics.
+    protected from_string_prefix(from: R, prefix: String): CsvReader[R] = {
+        let reader = CsvReader[R].with_options(from, CsvReadOptions.new());
+        reader.diagnostic_prefix = prefix;
+        return reader;
+    };
+
+    protected inner_ref(self): R = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("CsvReader: inner already taken"),
+    };
+
+    /// Return the original UTF-8 byte position consumed from the source.
+    public position(self): Int = self.source_position;
+
+    /// Return the wrapped reader. Any internally buffered unread bytes are not
+    /// pushed back into the underlying stream.
+    public into_inner(self): R = {
+        let inner = self.inner_ref();
+        self.inner = Option[R].None();
+        return inner;
+    };
+
+    protected remember_failure(self, error: Error): Error = {
+        self.failure = Option[CsvFailure].Some(CsvFailure(error));
+        return error;
+    };
+
+    protected remembered_error(self): Error = when self.failure in {
+        .Some(failure) then failure.error,
+        .None() then panic("CsvReader: missing remembered failure"),
+    };
+
+    protected syntax_failure(self, detail: String, position: Int): Error =
+        self.remember_failure(
+            CsvError("\(self.diagnostic_prefix): \(detail)", position),
+        );
+
+    protected fill(self): Result[Void] = {
+        if self.eof or self.buffer_at < self.buffer.count() then {
+            return Result[Void].Ok({});
+        };
+        let chunk = make_bytes(4096);
+        let n = self.inner_ref().read(into = chunk) or let error in {
+            self.remember_failure(error);
+            return Result[Void].Error(error);
+        };
+        if n < 0 or n > chunk.count() then {
+            panic("CsvReader: Reader returned out-of-range count");
+        };
+        self.buffer.clear();
+        self.buffer_at = 0;
+        if n == 0 then {
+            self.eof = true;
+            return Result[Void].Ok({});
+        };
+        self.buffer.push_slice(chunk[0..<n]);
+        return Result[Void].Ok({});
+    };
+
+    protected next_byte(self): Result[Option[UInt8]] = {
+        if self.failure.is_some() then {
+            return Result[Option[UInt8]].Error(self.remembered_error());
+        };
+        self.fill() or return;
+        if self.eof then {
+            return Result[Option[UInt8]].Ok(Option[UInt8].None());
+        };
+        let value = self.buffer[self.buffer_at];
+        self.buffer_at += 1;
+        self.source_position += 1;
+        return Result[Option[UInt8]].Ok(Option[UInt8].Some(value));
+    };
+
+    protected consume_cr_following_lf(self, count_record_byte: Bool): Result[Void] = {
+        let next = self.next_byte() or return;
+        when next in {
+            .Some(value) then {
+                if value == 10 then {
+                    if count_record_byte then {
+                        self.consume_record_byte() or return;
+                    };
+                } else {
+                    self.buffer_at -= 1;
+                    self.source_position -= 1;
+                };
+            },
+            .None() then {},
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected begin_record(self): Void = {
+        self.record_started = true;
+        self.record_position = self.source_position - 1;
+        self.record_bytes = 0;
+    };
+
+    protected consume_record_byte(self): Result[Void] = {
+        self.record_bytes += 1;
+        if self.record_bytes > self.options.max_record_bytes then {
+            return Result[Void].Error(
+                self.syntax_failure(
+                    "record exceeds \(self.options.max_record_bytes) byte limit",
+                    self.source_position - 1,
+                ),
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected append_field_byte(self, value: UInt8, position: Int): Result[Void] = {
+        if self.field_bytes.count() + 1 > self.options.max_field_bytes then {
+            return Result[Void].Error(
+                self.syntax_failure(
+                    "field exceeds \(self.options.max_field_bytes) byte limit",
+                    position,
+                ),
+            );
+        };
+        self.field_bytes.push(value);
+        self.field_positions.push(position);
+        return Result[Void].Ok({});
+    };
+
+    protected finish_field(self): Result[Void] = {
+        if self.fields.count() + 1 > self.options.max_fields then {
+            return Result[Void].Error(
+                self.syntax_failure(
+                    "record exceeds \(self.options.max_fields) field limit",
+                    self.source_position - 1,
+                ),
+            );
+        };
+        let invalid = self.field_bytes.borrow_slice(
+            (bytes) => self.field_positions.borrow_slice(
+                (positions) => csv_invalid_utf8_position(bytes, positions),
+            ),
+        );
+        if invalid >= 0 then {
+            return Result[Void].Error(
+                self.syntax_failure("invalid UTF-8 at offset \(invalid)", invalid),
+            );
+        };
+        let text = self.field_bytes.borrow_slice(
+            (bytes) => String.from_bytes(bytes).unwrap(),
+        );
+        self.fields.push(text);
+        self.field_bytes.clear();
+        self.field_positions.clear();
+        return Result[Void].Ok({});
+    };
+
+    protected finish_record(self): Result[List[String]] = {
+        self.finish_field() or return;
+        if self.records_read >= self.options.max_records then {
+            return Result[List[String]].Error(
+                self.syntax_failure(
+                    "stream exceeds \(self.options.max_records) record limit",
+                    self.record_position,
+                ),
+            );
+        };
+        let record = self.fields;
+        self.fields = List[String].new();
+        self.records_read += 1;
+        self.record_started = false;
+        self.record_bytes = 0;
+        self.quoted = false;
+        self.quote_pending = false;
+        return Result[List[String]].Ok(record);
+    };
+
+    protected delimiter_byte(self): UInt8 = self.options.dialect.delimiter.as_bytes()[0];
+    protected quote_byte(self): UInt8 = self.options.dialect.quote.as_bytes()[0];
+
+    /// Read and decode the next logical CSV record, or `None` at clean EOF.
+    public next_record(self): Result[Option[List[String]]] = {
+        if self.failure.is_some() then {
+            return Result[Option[List[String]]].Error(self.remembered_error());
+        };
+        if self.eof and not self.record_started then {
+            self.finished = true;
+            return Result[Option[List[String]]].Ok(
+                Option[List[String]].None(),
+            );
+        };
+        let delimiter = self.delimiter_byte();
+        let quote = self.quote_byte();
+        while true then {
+            let byte = self.next_byte() or return;
+            when byte in {
+                .None() then {
+                    if not self.record_started then {
+                        self.finished = true;
+                        return Result[Option[List[String]]].Ok(
+                            Option[List[String]].None(),
+                        );
+                    };
+                    if self.quoted and not self.quote_pending then {
+                        return Result[Option[List[String]]].Error(
+                            self.syntax_failure(
+                                "unterminated quoted field starting at offset \(self.quote_position)",
+                                self.source_position,
+                            ),
+                        );
+                    };
+                    self.quote_pending = false;
+                    self.quoted = false;
+                    let record = self.finish_record() or return;
+                    self.finished = true;
+                    return Result[Option[List[String]]].Ok(
+                        Option[List[String]].Some(record),
+                    );
+                },
+                .Some(value) then {
+                    let at = self.source_position - 1;
+                    if not self.record_started then {
+                        if value == 10 then {
+                            continue;
+                        };
+                        if value == 13 then {
+                            self.consume_cr_following_lf(false) or return;
+                            continue;
+                        };
+                        self.begin_record();
+                    };
+                    self.consume_record_byte() or return;
+                    if self.quote_pending then {
+                        if value == quote then {
+                            self.append_field_byte(quote, self.quote_pending_position) or return;
+                            self.quote_pending = false;
+                            continue;
+                        };
+                        self.quoted = false;
+                        self.quote_pending = false;
+                        if value == delimiter then {
+                            self.finish_field() or return;
+                            continue;
+                        };
+                        if value == 10 then {
+                            let record = self.finish_record() or return;
+                            return Result[Option[List[String]]].Ok(
+                                Option[List[String]].Some(record),
+                            );
+                        };
+                        if value == 13 then {
+                            self.consume_cr_following_lf(true) or return;
+                            let record = self.finish_record() or return;
+                            return Result[Option[List[String]]].Ok(
+                                Option[List[String]].Some(record),
+                            );
+                        };
+                        return Result[Option[List[String]]].Error(
+                            self.syntax_failure(
+                                "unexpected character after closing quote at offset \(at)",
+                                at,
+                            ),
+                        );
+                    };
+                    if self.quoted then {
+                        if value == quote then {
+                            self.quote_pending = true;
+                            self.quote_pending_position = at;
+                        } else {
+                            self.append_field_byte(value, at) or return;
+                        };
+                        continue;
+                    };
+                    if value == delimiter then {
+                        self.finish_field() or return;
+                    } else if value == 10 then {
+                        let record = self.finish_record() or return;
+                        return Result[Option[List[String]]].Ok(
+                            Option[List[String]].Some(record),
+                        );
+                    } else if value == 13 then {
+                        self.consume_cr_following_lf(true) or return;
+                        let record = self.finish_record() or return;
+                        return Result[Option[List[String]]].Ok(
+                            Option[List[String]].Some(record),
+                        );
+                    } else if value == quote then {
+                        if self.field_bytes.count() != 0 then {
+                            return Result[Option[List[String]]].Error(
+                                self.syntax_failure(
+                                    "unexpected quote in unquoted field at offset \(at)",
+                                    at,
+                                ),
+                            );
+                        };
+                        self.quoted = true;
+                        self.quote_position = at;
+                    } else {
+                        self.append_field_byte(value, at) or return;
+                    };
+                },
+            };
+        };
+        panic("unreachable CsvReader.next_record");
+    };
+
+    /// Consume through clean EOF, validating records that the caller did not read.
+    public finish(self): Result[Void] = {
+        if self.failure.is_some() then {
+            return Result[Void].Error(self.remembered_error());
+        };
+        if self.finished then {
+            return Result[Void].Ok({});
+        };
+        while not self.finished then {
+            let _ = self.next_record() or return;
+        };
+        return Result[Void].Ok({});
+    };
+};

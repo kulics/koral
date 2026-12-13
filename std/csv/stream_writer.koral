@@ -1,0 +1,211 @@
+using "std" { ... };
+using "std/io" { IoError, Writer };
+
+/// Encode one field with the configured dialect.
+protected let csv_encode_field(field: String, dialect: CsvDialect): String = {
+    let delimiter = dialect.delimiter.as_bytes()[0];
+    let quote = dialect.quote.as_bytes()[0];
+    let bytes = field.as_bytes();
+    let mutable needs_quote = false;
+    for byte in bytes then {
+        if byte == delimiter or byte == quote or byte == 10 or byte == 13 then {
+            needs_quote = true;
+        };
+    };
+    if not needs_quote then {
+        return field;
+    };
+    let out = StringBuilder.new();
+    out.push_byte(quote);
+    for byte in bytes then {
+        if byte == quote then {
+            out.push_byte(quote);
+            out.push_byte(quote);
+        } else {
+            out.push_byte(byte);
+        };
+    };
+    out.push_byte(quote);
+    return out.to_string();
+};
+
+/// Encode one complete record, including its configured line ending.
+protected let csv_encode_record(record: []String, dialect: CsvDialect): String = {
+    let out = StringBuilder.new();
+    if record.count() == 0 or (
+        record.count() == 1 and record[0].count() == 0
+    ) then {
+        out.push_string(dialect.quote);
+        out.push_string(dialect.quote);
+    } else {
+        let mutable index = 0;
+        while index < record.count() then {
+            if index > 0 then {
+                out.push_string(dialect.delimiter);
+            };
+            out.push_string(csv_encode_field(record[index], dialect));
+            index += 1;
+        };
+    };
+    out.push_string(dialect.line_ending);
+    return out.to_string();
+};
+
+/// Streaming CSV writer operations.
+given[W: Writer] CsvWriter[W] {
+
+    /// Wrap a byte writer with the standard CSV dialect and unlimited ceilings.
+    public new(into: W): CsvWriter[W] =
+        CsvWriter[W].with_options(into, CsvWriteOptions.new());
+
+    /// Wrap a byte writer with explicit dialect and resource ceilings.
+    public with_options(into: W, options: CsvWriteOptions): CsvWriter[W] = {
+        csv_validate_limits(
+            options.max_record_bytes,
+            options.max_field_bytes,
+            options.max_fields,
+            options.max_records,
+        );
+        csv_validate_dialect(
+            options.dialect.delimiter,
+            options.dialect.quote,
+            options.dialect.line_ending,
+        );
+        return CsvWriter[W](
+            Option[W].Some(into),
+            options,
+            0,
+            0,
+            false,
+            Option[CsvFailure].None(),
+        );
+    };
+
+    protected inner_ref(self): W = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("CsvWriter: inner already taken"),
+    };
+
+    /// Return the number of encoded UTF-8 bytes accepted by the wrapped Writer.
+    public position(self): Int = self.output_position;
+
+    protected remember_failure(self, error: Error): Error = {
+        self.failure = Option[CsvFailure].Some(CsvFailure(error));
+        return error;
+    };
+
+    protected remembered_error(self): Error = when self.failure in {
+        .Some(failure) then failure.error,
+        .None() then panic("CsvWriter: missing remembered failure"),
+    };
+
+    protected syntax_failure(self, detail: String): Error =
+        self.remember_failure(CsvError(detail, self.output_position));
+
+    protected ensure_writable(self): Result[Void] = {
+        if self.failure.is_some() then {
+            return Result[Void].Error(self.remembered_error());
+        };
+        if self.finished then {
+            return Result[Void].Error(
+                CsvError("CsvWriter: write after finish", self.output_position),
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected write_all_bytes(self, bytes: []UInt8): Result[Void] = {
+        let mutable start = 0;
+        while start < bytes.count() then {
+            let n = self.inner_ref().write(from = bytes[start..<bytes.count()]) or let error in {
+                self.remember_failure(error);
+                return Result[Void].Error(error);
+            };
+            if n < 0 or n > bytes.count() - start then {
+                panic("CsvWriter: Writer returned out-of-range count");
+            };
+            if n == 0 then {
+                let error = IoError.WriteZero();
+                self.remember_failure(error);
+                return Result[Void].Error(error);
+            };
+            start += n;
+            self.output_position += n;
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Encode and write one complete record.
+    public write_record(self, record: []String =): Result[Void] = {
+        self.ensure_writable() or return;
+        if record.count() > self.options.max_fields then {
+            return Result[Void].Error(
+                self.syntax_failure(
+                    "CsvWriter: record exceeds \(self.options.max_fields) field limit",
+                ),
+            );
+        };
+        for field in record then {
+            if field.count() > self.options.max_field_bytes then {
+                return Result[Void].Error(
+                    self.syntax_failure(
+                        "CsvWriter: field exceeds \(self.options.max_field_bytes) byte limit",
+                    ),
+                );
+            };
+        };
+        if self.records_written >= self.options.max_records then {
+            return Result[Void].Error(
+                self.syntax_failure(
+                    "CsvWriter: stream exceeds \(self.options.max_records) record limit",
+                ),
+            );
+        };
+        let encoded = csv_encode_record(record, self.options.dialect);
+        if encoded.count() > self.options.max_record_bytes then {
+            return Result[Void].Error(
+                self.syntax_failure(
+                    "CsvWriter: record exceeds \(self.options.max_record_bytes) byte limit",
+                ),
+            );
+        };
+        self.write_all_bytes(encoded.as_bytes()) or return;
+        self.records_written += 1;
+        return Result[Void].Ok({});
+    };
+
+    /// Flush the wrapped Writer. Repeated successful calls are harmless.
+    public finish(self): Result[Void] = {
+        if self.failure.is_some() then {
+            return Result[Void].Error(self.remembered_error());
+        };
+        if self.finished then {
+            return Result[Void].Ok({});
+        };
+        self.inner_ref().flush() or let error in {
+            self.remember_failure(error);
+            return Result[Void].Error(error);
+        };
+        self.finished = true;
+        return Result[Void].Ok({});
+    };
+
+    /// Finish the stream and return the wrapped Writer.
+    public into_inner(self): Result[W] = {
+        self.finish() or return;
+        let inner = self.inner_ref();
+        self.inner = Option[W].None();
+        return Result[W].Ok(inner);
+    };
+};
+
+/// Prevent silently dropping unflushed CSV output.
+given[W: Writer] CsvWriter[W]: Drop {
+
+    /// Finish on drop, panicking only when failure has no caller left.
+    drop(self): Void = {
+        if self.failure.is_none() and not self.finished and self.inner.is_some() then {
+            self.finish().unwrap();
+        };
+    };
+};

@@ -1,0 +1,277 @@
+// EXPECT: csv stream chunks ok
+// EXPECT: csv stream dialect ok
+// EXPECT: csv stream limits ok
+// EXPECT: csv stream io ok
+// EXPECT: csv stream lifecycle ok
+
+using "std" { ... };
+using "std/io" { ByteBuffer, Reader, Writer };
+using "std/csv" { ... };
+
+type mutable CsvChunkReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given CsvChunkReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.cursor >= self.data.count() or into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(
+            self.chunk,
+            min(into.count(), self.data.count() - self.cursor),
+        );
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+type mutable CsvShortWriter(storage: ByteBuffer, chunk: Int);
+
+given CsvShortWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(self.chunk, from.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+type mutable CsvFailingReader(
+    data: List[UInt8],
+    mutable cursor: Int,
+    fail_at: Int,
+);
+
+given CsvFailingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.cursor >= self.fail_at then {
+            return Result[Int].Error(CsvIoFailure("reader failed"));
+        };
+        if self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(into.count(), min(1, self.fail_at - self.cursor));
+        into[0] = self.data[self.cursor];
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+type mutable CsvFailingWriter(storage: ByteBuffer, limit: Int);
+
+given CsvFailingWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if self.storage.count() >= self.limit then {
+            return Result[Int].Error(CsvIoFailure("writer failed"));
+        };
+        let n = min(from.count(), self.limit - self.storage.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] =
+        Result[Void].Error(CsvIoFailure("flush failed"));
+};
+
+type sendable CsvIoFailure(public detail: String);
+
+given CsvIoFailure: Error {
+    public message(self): String = self.detail;
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+let bytes(text: String): List[UInt8] = {
+    let out = List[UInt8].new();
+    out.push_slice(text.as_bytes());
+    return out;
+};
+
+let record(a: String, b: String): List[String] = {
+    let out = List[String].new();
+    out.push(a);
+    out.push(b);
+    return out;
+};
+
+let one(value: String): List[String] = {
+    let out = List[String].new();
+    out.push(value);
+    return out;
+};
+
+let expect_csv_error[T: Any](result: Result[T], needle: String, position: Int): Void = {
+    when result in {
+        .Ok(_) then assert(false, "expected CSV error"),
+        .Error(error) then {
+            assert(error.message().contains(needle), "CSV detail");
+            if error is concrete: CsvError then {
+                assert(concrete.position == position, "CSV position");
+            } else {
+                assert(false, "CSV concrete error");
+            };
+        },
+    };
+};
+
+let main(): Int = {
+    let text = "\"a;好\",\"b\"\"c\"\r\nlast,\"line1\nline2\"\n";
+    let reader = CsvReader[CsvChunkReader].new(
+        CsvChunkReader(bytes(text), 0, 1),
+    );
+    let first = reader.next_record().unwrap().unwrap();
+    assert(first[0] == "a;好", "multibyte chunk field");
+    assert(first[1] == "b\"c", "escaped quote split");
+    let second = reader.next_record().unwrap().unwrap();
+    assert(second[1] == "line1\nline2", "quoted newline split");
+    assert(reader.next_record().unwrap().is_none(), "stream EOF");
+    assert(reader.position() == text.count(), "source byte position");
+    println("csv stream chunks ok");
+
+    let dialect = CsvDialect.new().with_delimiter(";").with_line_ending("\r\n");
+    let options = CsvReadOptions.new().with_dialect(dialect);
+    let dialect_reader = CsvReader[CsvChunkReader].with_options(
+        CsvChunkReader(bytes("a;b\r\n\"c;d\";e"), 0, 2),
+        options,
+    );
+    assert(dialect_reader.next_record().unwrap().unwrap()[1] == "b", "dialect read");
+    assert(dialect_reader.next_record().unwrap().unwrap()[0] == "c;d", "quoted delimiter");
+    let sink = ByteBuffer.new();
+    let writer = CsvWriter[CsvShortWriter].with_options(
+        CsvShortWriter(sink, 1),
+        CsvWriteOptions.new().with_dialect(dialect),
+    );
+    record("a", "b;c").borrow_slice(
+        (fields) => writer.write_record(record = fields).unwrap(),
+    );
+    writer.finish().unwrap();
+    assert(sink.try_to_string().unwrap() == "a;\"b;c\"\r\n", "dialect write");
+    println("csv stream dialect ok");
+
+    let record_limited = CsvReader[CsvChunkReader].with_options(
+        CsvChunkReader(bytes("abc,x\n"), 0, 1),
+        CsvReadOptions.new().with_max_record_bytes(4),
+    );
+    expect_csv_error(
+        record_limited.next_record(),
+        "record exceeds",
+        4,
+    );
+    let field_limited = CsvReader[CsvChunkReader].with_options(
+        CsvChunkReader(bytes("ab,x\n"), 0, 1),
+        CsvReadOptions.new().with_max_field_bytes(1),
+    );
+    expect_csv_error(field_limited.next_record(), "field exceeds", 1);
+    let count_limited = CsvReader[CsvChunkReader].with_options(
+        CsvChunkReader(bytes("a,b,c\n"), 0, 1),
+        CsvReadOptions.new().with_max_fields(2),
+    );
+    expect_csv_error(count_limited.next_record(), "field limit", 5);
+    let rows_limited = CsvReader[CsvChunkReader].with_options(
+        CsvChunkReader(bytes("a\nb\n"), 0, 1),
+        CsvReadOptions.new().with_max_records(1),
+    );
+    let _ = rows_limited.next_record().unwrap();
+    expect_csv_error(rows_limited.next_record(), "record limit", 2);
+    let invalid = List[UInt8].new();
+    invalid.push(97);
+    invalid.push(UInt8(255));
+    let utf8_limited = CsvReader[CsvChunkReader].new(
+        CsvChunkReader(invalid, 0, 1),
+    );
+    expect_csv_error(utf8_limited.next_record(), "invalid UTF-8", 1);
+    let late_junk = CsvReader[CsvChunkReader].new(
+        CsvChunkReader(bytes("\"中\"x"), 0, 1),
+    );
+    expect_csv_error(late_junk.next_record(), "after closing quote", 5);
+    println("csv stream limits ok");
+
+    let io_reader = CsvReader[CsvFailingReader].new(
+        CsvFailingReader(bytes("abc"), 0, 2),
+    );
+    when io_reader.next_record() in {
+        .Ok(_) then assert(false, "reader failure hidden"),
+        .Error(error) then {
+            if error is concrete: CsvIoFailure then {
+                assert(concrete.detail == "reader failed", "reader identity");
+            } else {
+                assert(false, "reader concrete identity");
+            };
+        },
+    };
+    let io_sink = ByteBuffer.new();
+    let io_writer = CsvWriter[CsvFailingWriter].new(
+        CsvFailingWriter(io_sink, 2),
+    );
+    one("long").borrow_slice((fields) => {
+        when io_writer.write_record(record = fields) in {
+            .Ok(_) then assert(false, "writer failure hidden"),
+            .Error(error) then {
+                if error is concrete: CsvIoFailure then {
+                    assert(concrete.detail == "writer failed", "writer identity");
+                } else {
+                    assert(false, "writer concrete identity");
+                };
+            },
+        };
+    });
+    assert(io_sink.try_to_string().unwrap() == "lo", "short writes retried");
+    let flush_sink = ByteBuffer.new();
+    let flush_writer = CsvWriter[CsvFailingWriter].new(
+        CsvFailingWriter(flush_sink, 100),
+    );
+    one("x").borrow_slice(
+        (fields) => flush_writer.write_record(record = fields).unwrap(),
+    );
+    when flush_writer.finish() in {
+        .Ok(_) then assert(false, "flush failure hidden"),
+        .Error(error) then {
+            if error is concrete: CsvIoFailure then {
+                assert(concrete.detail == "flush failed", "flush identity");
+            } else {
+                assert(false, "flush concrete identity");
+            };
+        },
+    };
+    println("csv stream io ok");
+
+    let lifecycle_sink = ByteBuffer.new();
+    let lifecycle_writer = CsvWriter[CsvShortWriter].new(
+        CsvShortWriter(lifecycle_sink, 1),
+    );
+    lifecycle_writer.finish().unwrap();
+    lifecycle_writer.finish().unwrap();
+    one("x").borrow_slice((fields) => {
+        assert(
+            lifecycle_writer.write_record(record = fields).is_error(),
+            "write after finish",
+        );
+    });
+    let taken = lifecycle_writer.into_inner().unwrap();
+    taken.write(from = "z".as_bytes()).unwrap();
+    let writer_limit = CsvWriter[CsvShortWriter].with_options(
+        CsvShortWriter(ByteBuffer.new(), 2),
+        CsvWriteOptions.new()
+            .with_max_record_bytes(2)
+            .with_max_field_bytes(1)
+            .with_max_fields(1)
+            .with_max_records(1),
+    );
+    one("x").borrow_slice(
+        (fields) => writer_limit.write_record(record = fields).unwrap(),
+    );
+    one("y").borrow_slice(
+        (fields) => expect_csv_error(
+            writer_limit.write_record(record = fields),
+            "record limit",
+            2,
+        ),
+    );
+    println("csv stream lifecycle ok");
+    return 0;
+};

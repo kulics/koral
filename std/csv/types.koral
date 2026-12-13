@@ -1,0 +1,294 @@
+using "std" { ... };
+using "std/io" { Reader, Writer };
+
+/// The punctuation and record terminator used by a CSV stream.
+public type sendable CsvDialect(
+    public delimiter: String,
+    public quote: String,
+    public line_ending: String,
+);
+
+/// Construct and customize CSV dialects.
+given CsvDialect {
+
+    /// Use RFC 4180 punctuation and LF record terminators.
+    public new(
+        delimiter: String = ",",
+        quote: String = "\"",
+        line_ending: String = "\n",
+    ): CsvDialect = {
+        csv_validate_dialect(delimiter, quote, line_ending);
+        return CsvDialect(delimiter, quote, line_ending);
+    };
+
+    /// Select a different one-byte field delimiter.
+    public with_delimiter(self, delimiter: String): CsvDialect = {
+        csv_validate_dialect(delimiter, self.quote, self.line_ending);
+        return CsvDialect(delimiter, self.quote, self.line_ending);
+    };
+
+    /// Select a different one-byte quote character.
+    public with_quote(self, quote: String): CsvDialect = {
+        csv_validate_dialect(self.delimiter, quote, self.line_ending);
+        return CsvDialect(self.delimiter, quote, self.line_ending);
+    };
+
+    /// Select LF, CRLF, or CR output record terminators.
+    public with_line_ending(self, line_ending: String): CsvDialect = {
+        csv_validate_dialect(self.delimiter, self.quote, line_ending);
+        return CsvDialect(self.delimiter, self.quote, line_ending);
+    };
+};
+
+/// Resource ceilings for a streaming CSV reader.
+public type sendable CsvReadOptions(
+    public dialect: CsvDialect,
+    public max_record_bytes: Int,
+    public max_field_bytes: Int,
+    public max_fields: Int,
+    public max_records: Int,
+);
+
+/// Construct and compose streaming CSV reader ceilings.
+given CsvReadOptions {
+
+    /// Use the standard dialect and no effective resource ceilings.
+    public new(): CsvReadOptions =
+        CsvReadOptions(
+            CsvDialect.new(),
+            Int.max_value(),
+            Int.max_value(),
+            Int.max_value(),
+            Int.max_value(),
+        );
+
+    /// Select the CSV punctuation and output terminator.
+    public with_dialect(self, dialect: CsvDialect): CsvReadOptions = {
+        csv_validate_dialect(
+            dialect.delimiter,
+            dialect.quote,
+            dialect.line_ending,
+        );
+        return CsvReadOptions(
+            dialect,
+            self.max_record_bytes,
+            self.max_field_bytes,
+            self.max_fields,
+            self.max_records,
+        );
+    };
+
+    /// Limit the original source bytes occupied by one logical record.
+    public with_max_record_bytes(self, limit: Int): CsvReadOptions = {
+        if limit < 0 then {
+            panic("CsvReadOptions.with_max_record_bytes: negative limit");
+        };
+        return CsvReadOptions(
+            self.dialect,
+            limit,
+            self.max_field_bytes,
+            self.max_fields,
+            self.max_records,
+        );
+    };
+
+    /// Limit decoded UTF-8 bytes in each field.
+    public with_max_field_bytes(self, limit: Int): CsvReadOptions = {
+        if limit < 0 then {
+            panic("CsvReadOptions.with_max_field_bytes: negative limit");
+        };
+        return CsvReadOptions(
+            self.dialect,
+            self.max_record_bytes,
+            limit,
+            self.max_fields,
+            self.max_records,
+        );
+    };
+
+    /// Limit fields in each record.
+    public with_max_fields(self, limit: Int): CsvReadOptions = {
+        if limit < 0 then {
+            panic("CsvReadOptions.with_max_fields: negative limit");
+        };
+        return CsvReadOptions(
+            self.dialect,
+            self.max_record_bytes,
+            self.max_field_bytes,
+            limit,
+            self.max_records,
+        );
+    };
+
+    /// Limit records consumed from the stream.
+    public with_max_records(self, limit: Int): CsvReadOptions = {
+        if limit < 0 then {
+            panic("CsvReadOptions.with_max_records: negative limit");
+        };
+        return CsvReadOptions(
+            self.dialect,
+            self.max_record_bytes,
+            self.max_field_bytes,
+            self.max_fields,
+            limit,
+        );
+    };
+};
+
+/// Resource ceilings for a streaming CSV writer.
+public type sendable CsvWriteOptions(
+    public dialect: CsvDialect,
+    public max_record_bytes: Int,
+    public max_field_bytes: Int,
+    public max_fields: Int,
+    public max_records: Int,
+);
+
+/// Construct and compose streaming CSV writer ceilings.
+given CsvWriteOptions {
+
+    /// Use the standard dialect and no effective resource ceilings.
+    public new(): CsvWriteOptions =
+        CsvWriteOptions(
+            CsvDialect.new(),
+            Int.max_value(),
+            Int.max_value(),
+            Int.max_value(),
+            Int.max_value(),
+        );
+
+    /// Select the CSV punctuation and record terminator.
+    public with_dialect(self, dialect: CsvDialect): CsvWriteOptions = {
+        csv_validate_dialect(
+            dialect.delimiter,
+            dialect.quote,
+            dialect.line_ending,
+        );
+        return CsvWriteOptions(
+            dialect,
+            self.max_record_bytes,
+            self.max_field_bytes,
+            self.max_fields,
+            self.max_records,
+        );
+    };
+
+    /// Limit bytes emitted for one complete record, including its terminator.
+    public with_max_record_bytes(self, limit: Int): CsvWriteOptions = {
+        if limit < 0 then {
+            panic("CsvWriteOptions.with_max_record_bytes: negative limit");
+        };
+        return CsvWriteOptions(
+            self.dialect,
+            limit,
+            self.max_field_bytes,
+            self.max_fields,
+            self.max_records,
+        );
+    };
+
+    /// Limit UTF-8 bytes in each field before escaping.
+    public with_max_field_bytes(self, limit: Int): CsvWriteOptions = {
+        if limit < 0 then {
+            panic("CsvWriteOptions.with_max_field_bytes: negative limit");
+        };
+        return CsvWriteOptions(
+            self.dialect,
+            self.max_record_bytes,
+            limit,
+            self.max_fields,
+            self.max_records,
+        );
+    };
+
+    /// Limit fields in each record.
+    public with_max_fields(self, limit: Int): CsvWriteOptions = {
+        if limit < 0 then {
+            panic("CsvWriteOptions.with_max_fields: negative limit");
+        };
+        return CsvWriteOptions(
+            self.dialect,
+            self.max_record_bytes,
+            self.max_field_bytes,
+            limit,
+            self.max_records,
+        );
+    };
+
+    /// Limit records written to the stream.
+    public with_max_records(self, limit: Int): CsvWriteOptions = {
+        if limit < 0 then {
+            panic("CsvWriteOptions.with_max_records: negative limit");
+        };
+        return CsvWriteOptions(
+            self.dialect,
+            self.max_record_bytes,
+            self.max_field_bytes,
+            self.max_fields,
+            limit,
+        );
+    };
+};
+
+protected let csv_validate_dialect(
+    delimiter: String,
+    quote: String,
+    line_ending: String,
+): Void = {
+    if delimiter.count() != 1 or quote.count() != 1 or delimiter == quote then {
+        panic("CSV dialect delimiters must be distinct one-byte characters");
+    };
+    if delimiter == "\r" or delimiter == "\n" or quote == "\r" or quote == "\n" then {
+        panic("CSV dialect delimiters cannot be record terminators");
+    };
+    if line_ending != "\n" and line_ending != "\r\n" and line_ending != "\r" then {
+        panic("CSV line ending must be LF, CRLF, or CR");
+    };
+};
+
+protected let csv_validate_limits(
+    max_record_bytes: Int,
+    max_field_bytes: Int,
+    max_fields: Int,
+    max_records: Int,
+): Void = {
+    if max_record_bytes < 0 or max_field_bytes < 0 or max_fields < 0 or max_records < 0 then {
+        panic("CSV limits must be non-negative");
+    };
+};
+
+protected type CsvFailure(error: Error);
+
+/// A streaming CSV reader. It retains only the current logical record.
+public type mutable CsvReader[R: Reader](
+    protected mutable inner: Option[R],
+    protected options: CsvReadOptions,
+    protected mutable buffer: List[UInt8],
+    protected mutable buffer_at: Int,
+    protected mutable eof: Bool,
+    protected mutable source_position: Int,
+    protected mutable record_position: Int,
+    protected mutable records_read: Int,
+    protected mutable record_started: Bool,
+    protected mutable record_bytes: Int,
+    protected mutable fields: List[String],
+    protected mutable field_bytes: List[UInt8],
+    protected mutable field_positions: List[Int],
+    protected mutable quoted: Bool,
+    protected mutable quote_pending: Bool,
+    protected mutable quote_position: Int,
+    protected mutable quote_pending_position: Int,
+    protected mutable finished: Bool,
+    protected mutable failure: Option[CsvFailure],
+    protected mutable diagnostic_prefix: String,
+);
+
+/// A streaming CSV writer.
+public type mutable CsvWriter[W: Writer](
+    protected mutable inner: Option[W],
+    protected options: CsvWriteOptions,
+    protected mutable output_position: Int,
+    protected mutable records_written: Int,
+    protected mutable finished: Bool,
+    protected mutable failure: Option[CsvFailure],
+);

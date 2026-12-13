@@ -26,6 +26,21 @@ public let to_csv(rows: []List[String]): String;
 ```koral
 /// A CSV decoding failure at an input byte offset.
 public type sendable CsvError(public detail: String, public position: Int);
+
+/// The punctuation and record terminator used by a CSV stream.
+public type sendable CsvDialect(public delimiter: String, public quote: String, public line_ending: String);
+
+/// Resource ceilings for a streaming CSV reader.
+public type sendable CsvReadOptions(public dialect: CsvDialect, public max_record_bytes: Int, public max_field_bytes: Int, public max_fields: Int, public max_records: Int);
+
+/// Resource ceilings for a streaming CSV writer.
+public type sendable CsvWriteOptions(public dialect: CsvDialect, public max_record_bytes: Int, public max_field_bytes: Int, public max_fields: Int, public max_records: Int);
+
+/// A streaming CSV reader. It retains only the current logical record.
+public type mutable CsvReader[R: Reader];
+
+/// A streaming CSV writer.
+public type mutable CsvWriter[W: Writer];
 ```
 
 ## Given Implementations
@@ -42,5 +57,85 @@ given CsvError: Error {
 given CsvError: ToString {
     /// Return the same diagnostic as `message`.
     public to_string(self): String;
+};
+
+/// Streaming CSV reader operations.
+given[R: Reader] CsvReader[R] {
+    /// Wrap a byte reader with the standard CSV dialect and unlimited ceilings.
+    public new(from: R): CsvReader[R];
+    /// Wrap a byte reader with explicit dialect and resource ceilings.
+    public with_options(from: R, options: CsvReadOptions): CsvReader[R];
+    /// Return the original UTF-8 byte position consumed from the source.
+    public position(self): Int;
+    /// Return the wrapped reader. Any internally buffered unread bytes are not
+    /// pushed back into the underlying stream.
+    public into_inner(self): R;
+    /// Read and decode the next logical CSV record, or `None` at clean EOF.
+    public next_record(self): Result[Option[List[String]]];
+    /// Consume through clean EOF, validating records that the caller did not read.
+    public finish(self): Result[Void];
+};
+
+/// Streaming CSV writer operations.
+given[W: Writer] CsvWriter[W] {
+    /// Wrap a byte writer with the standard CSV dialect and unlimited ceilings.
+    public new(into: W): CsvWriter[W];
+    /// Wrap a byte writer with explicit dialect and resource ceilings.
+    public with_options(into: W, options: CsvWriteOptions): CsvWriter[W];
+    /// Return the number of encoded UTF-8 bytes accepted by the wrapped Writer.
+    public position(self): Int;
+    /// Encode and write one complete record.
+    public write_record(self, record: []String =): Result[Void];
+    /// Flush the wrapped Writer. Repeated successful calls are harmless.
+    public finish(self): Result[Void];
+    /// Finish the stream and return the wrapped Writer.
+    public into_inner(self): Result[W];
+};
+
+/// Prevent silently dropping unflushed CSV output.
+given[W: Writer] CsvWriter[W]: Drop {};
+
+/// Construct and customize CSV dialects.
+given CsvDialect {
+    /// Use RFC 4180 punctuation and LF record terminators.
+    public new(delimiter: String = ",", quote: String = "\"", line_ending: String = "\n"): CsvDialect;
+    /// Select a different one-byte field delimiter.
+    public with_delimiter(self, delimiter: String): CsvDialect;
+    /// Select a different one-byte quote character.
+    public with_quote(self, quote: String): CsvDialect;
+    /// Select LF, CRLF, or CR output record terminators.
+    public with_line_ending(self, line_ending: String): CsvDialect;
+};
+
+/// Construct and compose streaming CSV reader ceilings.
+given CsvReadOptions {
+    /// Use the standard dialect and no effective resource ceilings.
+    public new(): CsvReadOptions;
+    /// Select the CSV punctuation and output terminator.
+    public with_dialect(self, dialect: CsvDialect): CsvReadOptions;
+    /// Limit the original source bytes occupied by one logical record.
+    public with_max_record_bytes(self, limit: Int): CsvReadOptions;
+    /// Limit decoded UTF-8 bytes in each field.
+    public with_max_field_bytes(self, limit: Int): CsvReadOptions;
+    /// Limit fields in each record.
+    public with_max_fields(self, limit: Int): CsvReadOptions;
+    /// Limit records consumed from the stream.
+    public with_max_records(self, limit: Int): CsvReadOptions;
+};
+
+/// Construct and compose streaming CSV writer ceilings.
+given CsvWriteOptions {
+    /// Use the standard dialect and no effective resource ceilings.
+    public new(): CsvWriteOptions;
+    /// Select the CSV punctuation and record terminator.
+    public with_dialect(self, dialect: CsvDialect): CsvWriteOptions;
+    /// Limit bytes emitted for one complete record, including its terminator.
+    public with_max_record_bytes(self, limit: Int): CsvWriteOptions;
+    /// Limit UTF-8 bytes in each field before escaping.
+    public with_max_field_bytes(self, limit: Int): CsvWriteOptions;
+    /// Limit fields in each record.
+    public with_max_fields(self, limit: Int): CsvWriteOptions;
+    /// Limit records written to the stream.
+    public with_max_records(self, limit: Int): CsvWriteOptions;
 };
 ```
