@@ -3,7 +3,7 @@
 
 #include <windows.h>
 #include <wincrypt.h>
-#include <ntdef.h>
+#include <winternl.h>
 #include <schannel.h>
 #include <security.h>
 #include <bcrypt.h>
@@ -575,7 +575,7 @@ static int save_peer_chain(koral_tls_session *session, PCCERT_CHAIN_CONTEXT chai
 }
 
 static int chain_policy_status_kind(LONG error) {
-    return ((DWORD)error & (DWORD)CERT_E_CN_NO_MATCH) != 0
+    return (DWORD)error == (DWORD)CERT_E_CN_NO_MATCH
         ? TLS_ERROR_HOST_MISMATCH
         : TLS_ERROR_CERTIFICATE;
 }
@@ -589,12 +589,19 @@ static int build_and_verify_chain(
 ) {
     PCCERT_CHAIN_CONTEXT chain = NULL;
     HCERTSTORE additional = leaf->hCertStore;
+    LPSTR server_auth_usage = (LPSTR)szOID_PKIX_KP_SERVER_AUTH;
+    CERT_CHAIN_PARA chain_parameters;
+    memset(&chain_parameters, 0, sizeof(chain_parameters));
+    chain_parameters.cbSize = sizeof(chain_parameters);
+    chain_parameters.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    chain_parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
+    chain_parameters.RequestedUsage.Usage.rgpszUsageIdentifier = &server_auth_usage;
     if (!CertGetCertificateChain(
             engine,
             leaf,
             NULL,
             additional,
-            NULL,
+            &chain_parameters,
             0,
             NULL,
             &chain
@@ -1532,6 +1539,26 @@ static int continue_renegotiation(koral_tls_session *session) {
     return initialize_security_context(session, &session->renegotiation_input, 1);
 }
 
+static int requeue_renegotiation_remainder(koral_tls_session *session) {
+    if (session->renegotiation_input.length == 0) {
+        return 1;
+    }
+    if (!buffer_append(
+            &session->input,
+            session->renegotiation_input.data,
+            session->renegotiation_input.length
+        )) {
+        set_text_error(
+            session,
+            TLS_ERROR_OTHER,
+            "out of memory buffering TLS record remainder"
+        );
+        return 0;
+    }
+    buffer_release(&session->renegotiation_input);
+    return 1;
+}
+
 int __koral_tls_session_read(
     koral_tls_session *session,
     uint8_t *out,
@@ -1553,7 +1580,13 @@ int __koral_tls_session_read(
         if (continuation < 0) {
             return -1;
         }
-        if (session->renegotiation_input.length != 0 || continuation == 1) {
+        if (continuation == 1) {
+            if (!requeue_renegotiation_remainder(session)) {
+                return -1;
+            }
+            return __koral_tls_session_read(session, out, capacity, out_length);
+        }
+        if (session->renegotiation_input.length != 0) {
             return 0;
         }
     }
@@ -1614,22 +1647,64 @@ int __koral_tls_session_read(
                         buffer->pvBuffer,
                         buffer->cbBuffer
                     )) {
-                    set_text_error(session, TLS_ERROR_OTHER, "out of memory during TLS renegotiation");
+                    set_text_error(
+                        session,
+                        TLS_ERROR_OTHER,
+                        "out of memory during TLS renegotiation"
+                    );
                     return -1;
                 }
                 copied_token = 1;
             }
         }
+        size_t consumed = original_length - extra;
+        if (!copied_token && extra != 0) {
+            if (extra > original_length ||
+                !buffer_append(
+                    &session->renegotiation_input,
+                    session->input.data + original_length - extra,
+                    extra
+                )) {
+                set_text_error(session, TLS_ERROR_OTHER, "out of memory during TLS renegotiation");
+                return -1;
+            }
+            consumed = original_length;
+            copied_token = 1;
+        }
         if (!copied_token) {
-            set_text_error(
-                session,
-                TLS_ERROR_PROTOCOL,
-                "Schannel requested TLS renegotiation without an input token"
-            );
-            return -1;
+            if (session->plaintext.length != 0) {
+                session->renegotiating = 0;
+            } else {
+                set_text_error(
+                    session,
+                    TLS_ERROR_PROTOCOL,
+                    "Schannel requested TLS renegotiation without an input token"
+                );
+                return -1;
+            }
+        }
+        buffer_consume(&session->input, consumed);
+        if (session->renegotiating) {
+            int continuation = continue_renegotiation(session);
+            if (continuation < 0) {
+                return -1;
+            }
+            if (continuation == 1) {
+                if (!requeue_renegotiation_remainder(session)) {
+                    return -1;
+                }
+                return __koral_tls_session_read(
+                    session,
+                    out,
+                    capacity,
+                    out_length
+                );
+            }
         }
     }
-    buffer_consume(&session->input, original_length - extra);
+    if (status != SEC_I_RENEGOTIATE) {
+        buffer_consume(&session->input, original_length - extra);
+    }
     if (status == SEC_E_OK || status == SEC_I_RENEGOTIATE) {
         if (session->plaintext.length != 0) {
             drain_plaintext(session, out, capacity, out_length);

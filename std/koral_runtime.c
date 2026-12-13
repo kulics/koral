@@ -11029,20 +11029,22 @@ static void __koral_io_close_idle_registrations(
         }
         if (reg == NULL) {
             int32_t close_native =
-            __koral_io_mark_native_close_locked(source);
+                __koral_io_mark_native_close_locked(source);
             source->cleanup_running = 0;
             source->refs--;
             int32_t dispose =
-            source->refs == 0 && source->registrations == NULL;
-            if (dispose) {
-            __koral_io_unlink_locked(source);
+                source->refs == 0 && source->registrations == NULL;
+            // Retired registrations can still outlive the native handle.
+            // Unlink before close so Winsock handle reuse cannot find this entry.
+            if (close_native || dispose) {
+                __koral_io_unlink_locked(source);
             }
             __koral_wp_unlock(&g_iotab_sync);
             if (close_native) {
-            __koral_io_close_native(source);
+                __koral_io_close_native(source);
             }
             if (dispose) {
-            free(source);
+                free(source);
             }
             return;
         }
