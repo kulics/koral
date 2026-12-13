@@ -6,6 +6,7 @@
 #include <ntdef.h>
 #include <schannel.h>
 #include <security.h>
+#include <bcrypt.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,15 @@ typedef struct koral_tls_session {
     int renegotiating;
     int closing;
     int closed;
+    int server;
+    int client_auth_mode;
+    int system_roots;
+    int session_reused;
+    HCERTSTORE identity_store;
+    PCCERT_CONTEXT identity_certificate;
+    NCRYPT_PROV_HANDLE key_provider;
+    NCRYPT_KEY_HANDLE private_key_handle;
+    uint64_t cache_id;
     koral_tls_buffer input;
     koral_tls_buffer output;
     koral_tls_buffer plaintext;
@@ -356,6 +366,136 @@ int __koral_tls_certificate_to_der(
     return 0;
 }
 
+int __koral_tls_private_key_to_der(
+    const uint8_t *bytes,
+    size_t length,
+    int32_t encoding,
+    uint8_t *out,
+    size_t out_capacity,
+    size_t *out_length
+) {
+    if (!valid_abi_output(out_length, out, out_capacity) ||
+        (length != 0 && !bytes) || length > UINT32_MAX) {
+        set_text_error(NULL, TLS_ERROR_OTHER, "invalid private-key input");
+        return -1;
+    }
+    uint8_t *decoded = NULL;
+    DWORD decoded_length = (DWORD)length;
+    const uint8_t *encoded = bytes;
+    if (encoding == 1) {
+        DWORD skipped = 0;
+        DWORD flags = 0;
+        if (!CryptStringToBinaryA(
+                (const char *)bytes, (DWORD)length, CRYPT_STRING_BASE64HEADER,
+                NULL, &decoded_length, &skipped, &flags
+            )) {
+            set_error(NULL, TLS_ERROR_CERTIFICATE,
+                "Windows rejected private-key PEM", GetLastError());
+            return -1;
+        }
+        decoded = (uint8_t *)malloc(decoded_length);
+        if (!decoded || !CryptStringToBinaryA(
+                (const char *)bytes, (DWORD)length, CRYPT_STRING_BASE64HEADER,
+                decoded, &decoded_length, &skipped, &flags
+            )) {
+            free(decoded);
+            set_error(NULL, TLS_ERROR_CERTIFICATE,
+                "Windows rejected private-key PEM", GetLastError());
+            return -1;
+        }
+        encoded = decoded;
+    } else if (encoding != 0) {
+        set_text_error(NULL, TLS_ERROR_CERTIFICATE, "expected DER private key");
+        return -1;
+    }
+    DWORD parsed = 0;
+    CRYPT_PRIVATE_KEY_INFO *info = NULL;
+    BOOL valid = CryptDecodeObjectEx(
+        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+        PKCS_PRIVATE_KEY_INFO,
+        encoded,
+        decoded_length,
+        CRYPT_DECODE_ALLOC_FLAG,
+        NULL,
+        &info,
+        &parsed
+    );
+    if (!valid || !info) {
+        set_error(NULL, TLS_ERROR_CERTIFICATE,
+            "Windows rejected unencrypted PKCS#8 private key", GetLastError());
+        free(decoded);
+        return -1;
+    }
+    DWORD required = 0;
+    if (!CryptEncodeObjectEx(
+            X509_ASN_ENCODING, PKCS_PRIVATE_KEY_INFO, info, 0,
+            NULL, NULL, &required
+        ) || required > out_capacity) {
+        *out_length = required;
+        LocalFree(info);
+        free(decoded);
+        set_text_error(NULL, TLS_ERROR_OTHER, "private-key output buffer is too small");
+        return -1;
+    }
+    DWORD produced = required;
+    BOOL encoded_ok = CryptEncodeObjectEx(
+        X509_ASN_ENCODING, PKCS_PRIVATE_KEY_INFO, info, 0,
+        NULL, out, &produced
+    );
+    LocalFree(info);
+    free(decoded);
+    if (!encoded_ok) {
+        set_error(NULL, TLS_ERROR_CERTIFICATE,
+            "Windows could not canonicalize private key", GetLastError());
+        return -1;
+    }
+    *out_length = produced;
+    return 0;
+}
+
+int __koral_tls_private_key_pem_to_der_with_password(
+    const uint8_t *bytes,
+    size_t length,
+    const uint8_t *password,
+    size_t password_length,
+    uint8_t *out,
+    size_t out_capacity,
+    size_t *out_length
+) {
+    (void)bytes;
+    (void)length;
+    (void)password;
+    (void)password_length;
+    (void)out;
+    (void)out_capacity;
+    (void)out_length;
+    set_text_error(
+        NULL,
+        TLS_ERROR_UNSUPPORTED,
+        "Schannel cannot import password-protected PEM private keys"
+    );
+    return -1;
+}
+
+uint64_t __koral_tls_session_cache_new(void) {
+    set_text_error(
+        NULL,
+        TLS_ERROR_UNSUPPORTED,
+        "Schannel does not expose a bounded controllable session cache"
+    );
+    return 0;
+}
+
+int __koral_tls_session_cache_count(uint64_t cache_id) {
+    (void)cache_id;
+    return -1;
+}
+
+int __koral_tls_session_cache_clear(uint64_t cache_id) {
+    (void)cache_id;
+    return -1;
+}
+
 int __koral_tls_last_global_error(char *out, size_t capacity) {
     size_t length = bounded_string_length(
         koral_tls_global_error,
@@ -471,8 +611,8 @@ static int build_and_verify_chain(
     policy_parameters.cbSize = sizeof(policy_parameters);
     policy_parameters.pvExtraPolicyPara = &ssl_parameters;
     ssl_parameters.cbSize = sizeof(ssl_parameters);
-    ssl_parameters.dwAuthType = AUTHTYPE_SERVER;
-    ssl_parameters.pwszServerName = session->server_name;
+    ssl_parameters.dwAuthType = session->server ? AUTHTYPE_CLIENT : AUTHTYPE_SERVER;
+    ssl_parameters.pwszServerName = session->server ? NULL : session->server_name;
     policy_status.cbSize = sizeof(policy_status);
     if (CertVerifyCertificateChainPolicy(
             CERT_CHAIN_POLICY_SSL,
@@ -501,6 +641,10 @@ static int verify_peer(koral_tls_session *session) {
         &leaf
     );
     if (status != SEC_E_OK || !leaf) {
+        if (session->server && session->client_auth_mode == 1 &&
+            status == SEC_E_NO_CREDENTIALS) {
+            return 1;
+        }
         set_error(
             session,
             TLS_ERROR_CERTIFICATE,
@@ -512,13 +656,15 @@ static int verify_peer(koral_tls_session *session) {
 
     PCCERT_CHAIN_CONTEXT verified_chain = NULL;
     LONG verification_error = 0;
-    int verified = build_and_verify_chain(
-        session,
-        leaf,
-        NULL,
-        &verified_chain,
-        &verification_error
-    );
+    int verified = session->server && !session->system_roots
+        ? 0
+        : build_and_verify_chain(
+              session,
+              leaf,
+              NULL,
+              &verified_chain,
+              &verification_error
+          );
 
     int system_policy_kind = chain_policy_status_kind(verification_error);
     if (!verified &&
@@ -576,13 +722,17 @@ static int verify_peer(koral_tls_session *session) {
 
 koral_tls_session *__koral_tls_session_new(
     const uint8_t *server_name,
-    size_t server_name_length
+    size_t server_name_length,
+    uint64_t cache_id,
+    size_t cache_capacity
 ) {
+    (void)cache_capacity;
     koral_tls_session *session = (koral_tls_session *)calloc(1, sizeof(*session));
     if (!session) {
         set_text_error(NULL, TLS_ERROR_OTHER, "out of memory");
         return NULL;
     }
+    session->cache_id = cache_id;
     session->server_name = utf8_to_wide(server_name, server_name_length, session);
     if (!session->server_name) {
         memcpy(
@@ -609,6 +759,26 @@ koral_tls_session *__koral_tls_session_new(
     return session;
 }
 
+koral_tls_session *__koral_tls_server_session_new(void) {
+    koral_tls_session *session = (koral_tls_session *)calloc(1, sizeof(*session));
+    if (!session) {
+        set_text_error(NULL, TLS_ERROR_OTHER, "out of memory");
+        return NULL;
+    }
+    session->server = 1;
+    session->roots = CertOpenStore(
+        CERT_STORE_PROV_MEMORY, 0, (HCRYPTPROV_LEGACY)0,
+        CERT_STORE_CREATE_NEW_FLAG, NULL
+    );
+    if (!session->roots) {
+        set_error(NULL, TLS_ERROR_OTHER,
+            "Windows could not create a custom client root store", GetLastError());
+        free(session);
+        return NULL;
+    }
+    return session;
+}
+
 static int acquire_credentials(koral_tls_session *session) {
     TLS_PARAMETERS parameters;
     SCH_CREDENTIALS credentials;
@@ -617,15 +787,31 @@ static int acquire_credentials(koral_tls_session *session) {
     parameters.cAlpnIds = session->alpn_count;
     parameters.rgstrAlpnIds = session->alpn_count ? session->alpn : NULL;
     parameters.grbitDisabledProtocols =
-        SP_PROT_SSL2_CLIENT |
-        SP_PROT_SSL3_CLIENT |
-        SP_PROT_TLS1_0_CLIENT |
-        SP_PROT_TLS1_1_CLIENT;
+        (session->server
+            ? (SP_PROT_SSL2_SERVER | SP_PROT_SSL3_SERVER |
+               SP_PROT_TLS1_0_SERVER | SP_PROT_TLS1_1_SERVER)
+            : (SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT |
+               SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT));
     credentials.dwVersion = SCH_CREDENTIALS_VERSION;
-    credentials.dwFlags =
-        SCH_CRED_MANUAL_CRED_VALIDATION |
-        SCH_CRED_NO_DEFAULT_CREDS |
-        SCH_USE_STRONG_CRYPTO;
+    credentials.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_USE_STRONG_CRYPTO;
+    if (session->server) {
+        if (!session->identity_certificate) {
+            set_text_error(session, TLS_ERROR_CERTIFICATE,
+                "TLS server identity is not configured");
+            return 0;
+        }
+        credentials.cCreds = 1;
+        credentials.paCred = &session->identity_certificate;
+        credentials.dwFlags |= SCH_CRED_DISABLE_RECONNECTS;
+    } else if (session->identity_certificate) {
+        credentials.cCreds = 1;
+        credentials.paCred = &session->identity_certificate;
+    } else {
+        credentials.dwFlags |= SCH_CRED_NO_DEFAULT_CREDS;
+    }
+    if (!session->server && !session->cache_id) {
+        credentials.dwFlags |= SCH_CRED_DISABLE_RECONNECTS;
+    }
     credentials.cTlsParameters = 1;
     credentials.pTlsParameters = &parameters;
 
@@ -633,7 +819,7 @@ static int acquire_credentials(koral_tls_session *session) {
     SECURITY_STATUS status = AcquireCredentialsHandleW(
         NULL,
         UNISP_NAME_W,
-        SECPKG_CRED_OUTBOUND,
+        session->server ? SECPKG_CRED_INBOUND : SECPKG_CRED_OUTBOUND,
         NULL,
         &credentials,
         NULL,
@@ -646,11 +832,209 @@ static int acquire_credentials(koral_tls_session *session) {
         if (status == SEC_E_UNSUPPORTED_FUNCTION || status == SEC_E_SECPKG_NOT_FOUND) {
             kind = TLS_ERROR_UNSUPPORTED;
         }
+
         set_error(session, kind, "Schannel could not acquire client credentials", (DWORD)status);
         return 0;
     }
     session->credentials_valid = 1;
     return 1;
+}
+
+int __koral_tls_session_set_identity(
+    koral_tls_session *session,
+    const uint8_t *certificate_bytes,
+    size_t certificate_length,
+    const uint8_t *key_bytes,
+    size_t key_length
+) {
+    if (!session || session->configured || !certificate_bytes ||
+        certificate_length == 0 || certificate_length > UINT32_MAX ||
+        !key_bytes || key_length == 0 || key_length > UINT32_MAX) {
+        set_text_error(session, TLS_ERROR_CERTIFICATE, "invalid TLS identity");
+        return -1;
+    }
+
+    int __koral_tls_identity_validate(
+        const uint8_t *certificate_bytes,
+        size_t certificate_length,
+        const uint8_t *key_bytes,
+        size_t key_length
+    ) {
+        PCCERT_CONTEXT certificate = CertCreateCertificateContext(
+            X509_ASN_ENCODING, certificate_bytes, (DWORD)certificate_length);
+        NCRYPT_PROV_HANDLE provider = 0;
+        NCRYPT_KEY_HANDLE private_key = 0;
+        BCRYPT_KEY_HANDLE certificate_key = NULL;
+        uint8_t *private_public = NULL;
+        uint8_t *certificate_public = NULL;
+        DWORD private_public_length = 0;
+        DWORD certificate_public_length = 0;
+        SECURITY_STATUS status = NCryptOpenStorageProvider(
+            &provider, MS_KEY_STORAGE_PROVIDER, 0);
+        if (status == SEC_E_OK) {
+            status = NCryptImportKey(
+                provider, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL,
+                &private_key, (PBYTE)key_bytes, (DWORD)key_length,
+                NCRYPT_SILENT_FLAG
+            );
+        }
+        LPCWSTR public_blob = BCRYPT_RSAPUBLIC_BLOB;
+        if (certificate &&
+            strcmp(certificate->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId,
+                   szOID_ECC_PUBLIC_KEY) == 0) {
+            public_blob = BCRYPT_ECCPUBLIC_BLOB;
+        }
+        if (status == SEC_E_OK) {
+            status = NCryptExportKey(
+                private_key, 0, public_blob, NULL,
+                NULL, 0, &private_public_length, 0
+            );
+        }
+        if (status == SEC_E_OK && private_public_length != 0) {
+            private_public = (uint8_t *)malloc(private_public_length);
+            status = private_public ? NCryptExportKey(
+                private_key, 0, public_blob, NULL,
+                private_public, private_public_length,
+                &private_public_length, 0
+            ) : NTE_NO_MEMORY;
+        }
+        BOOL imported = certificate && status == SEC_E_OK &&
+            CryptImportPublicKeyInfoEx2(
+                X509_ASN_ENCODING,
+                &certificate->pCertInfo->SubjectPublicKeyInfo,
+                0,
+                NULL,
+                &certificate_key
+            );
+        NTSTATUS bcrypt_status = imported
+            ? BCryptExportKey(
+                certificate_key, NULL, public_blob, NULL, 0,
+                &certificate_public_length, 0
+            )
+            : STATUS_INVALID_PARAMETER;
+        if (bcrypt_status == 0 && certificate_public_length != 0) {
+            certificate_public = (uint8_t *)malloc(certificate_public_length);
+            bcrypt_status = certificate_public
+                ? BCryptExportKey(
+                      certificate_key, NULL, public_blob,
+                      certificate_public, certificate_public_length,
+                      &certificate_public_length, 0
+                  )
+                : STATUS_NO_MEMORY;
+        }
+        int matches = bcrypt_status == 0 &&
+            private_public_length == certificate_public_length &&
+            memcmp(
+                private_public,
+                certificate_public,
+                private_public_length
+            ) == 0;
+        if (!matches) {
+            set_text_error(
+                NULL, TLS_ERROR_CERTIFICATE,
+                "TLS certificate and private key do not match"
+            );
+        }
+        free(private_public);
+        free(certificate_public);
+        if (certificate_key) BCryptDestroyKey(certificate_key);
+        if (private_key) NCryptFreeObject(private_key);
+        if (provider) NCryptFreeObject(provider);
+        if (certificate) CertFreeCertificateContext(certificate);
+        return matches ? 0 : -1;
+    }
+    HCERTSTORE identity_store = CertOpenStore(
+        CERT_STORE_PROV_MEMORY, 0, (HCRYPTPROV_LEGACY)0,
+        CERT_STORE_CREATE_NEW_FLAG, NULL);
+    PCCERT_CONTEXT source = CertCreateCertificateContext(
+        X509_ASN_ENCODING, certificate_bytes, (DWORD)certificate_length);
+    PCCERT_CONTEXT certificate = NULL;
+    BOOL stored = identity_store && source &&
+        CertAddCertificateContextToStore(
+            identity_store, source, CERT_STORE_ADD_ALWAYS, &certificate);
+    if (source) CertFreeCertificateContext(source);
+    if (!stored || !certificate) {
+        if (identity_store) CertCloseStore(identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
+        set_error(session, TLS_ERROR_CERTIFICATE,
+            "Windows rejected TLS leaf certificate", GetLastError());
+        return -1;
+    }
+    SECURITY_STATUS key_status = NCryptOpenStorageProvider(
+        &session->key_provider, MS_KEY_STORAGE_PROVIDER, 0);
+    if (key_status != SEC_E_OK) {
+        CertFreeCertificateContext(certificate);
+        CertCloseStore(identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
+        set_error(session, TLS_ERROR_CERTIFICATE,
+            "Windows could not open key storage provider", (DWORD)key_status);
+        return -1;
+    }
+    key_status = NCryptImportKey(
+        session->key_provider, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL,
+        &session->private_key_handle, (PBYTE)key_bytes, (DWORD)key_length, NCRYPT_SILENT_FLAG
+    );
+    if (key_status != SEC_E_OK || !CertSetCertificateContextProperty(
+            certificate, CERT_NCRYPT_KEY_HANDLE_PROP_ID,
+            0, &session->private_key_handle
+        )) {
+        NCryptFreeObject(session->key_provider);
+        session->key_provider = 0;
+        CertFreeCertificateContext(certificate);
+        CertCloseStore(identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
+        set_error(session, TLS_ERROR_CERTIFICATE,
+            "Windows could not attach private key to certificate",
+            key_status != SEC_E_OK ? (DWORD)key_status : GetLastError());
+        return -1;
+    }
+    session->identity_store = identity_store;
+    session->identity_certificate = certificate;
+    return 0;
+}
+
+int __koral_tls_session_add_identity_chain_certificate(
+    koral_tls_session *session,
+    const uint8_t *bytes,
+    size_t length
+) {
+    if (!session || !session->identity_certificate || !bytes ||
+        length == 0 || length > UINT32_MAX) {
+        set_text_error(session, TLS_ERROR_CERTIFICATE, "invalid TLS chain certificate");
+        return -1;
+    }
+    PCCERT_CONTEXT certificate = CertCreateCertificateContext(
+        X509_ASN_ENCODING, bytes, (DWORD)length);
+    if (!certificate) return -1;
+    BOOL added = CertAddCertificateContextToStore(
+        session->identity_store, certificate, CERT_STORE_ADD_ALWAYS, NULL);
+    CertFreeCertificateContext(certificate);
+    if (!added) return -1;
+    return 0;
+}
+
+int __koral_tls_session_set_client_auth(
+    koral_tls_session *session,
+    int32_t mode,
+    int32_t system_roots
+) {
+    if (!session || !session->server || mode < 0 || mode > 2) return -1;
+    session->client_auth_mode = mode;
+    session->system_roots = system_roots;
+    return 0;
+}
+
+int __koral_tls_session_set_server_tickets(
+    koral_tls_session *session,
+    int32_t enabled
+) {
+    if (!session || !session->server) return -1;
+    if (enabled) {
+        set_text_error(
+            session,
+            TLS_ERROR_UNSUPPORTED,
+            "Schannel does not expose a controllable server ticket policy"
+        );
+        return -1;
+    }
+    return 0;
 }
 
 int __koral_tls_session_add_root(
@@ -943,6 +1327,19 @@ static int initialize_security_context(
         if (!verify_peer(session)) {
             return -1;
         }
+        #ifdef SECPKG_ATTR_SESSION_INFO
+        SecPkgContext_SessionInfo session_info;
+        memset(&session_info, 0, sizeof(session_info));
+        SECURITY_STATUS session_status = QueryContextAttributesW(
+            &session->context,
+            SECPKG_ATTR_SESSION_INFO,
+            &session_info
+        );
+        if (session_status == SEC_E_OK) {
+            session->session_reused =
+                (session_info.dwFlags & SSL_SESSION_RECONNECT) != 0;
+        }
+        #endif
         session->established = 1;
         session->renegotiating = 0;
         return 1;
@@ -978,7 +1375,73 @@ int __koral_tls_session_handshake(koral_tls_session *session) {
         }
         session->configured = 1;
     }
-    return initialize_security_context(session, &session->input, 0);
+    if (!session->server) {
+        return initialize_security_context(session, &session->input, 0);
+    }
+    SecBuffer input_buffers[2];
+    SecBuffer output_buffers[2];
+    SecBufferDesc input_description;
+    SecBufferDesc output_description;
+    memset(input_buffers, 0, sizeof(input_buffers));
+    memset(output_buffers, 0, sizeof(output_buffers));
+    memset(&input_description, 0, sizeof(input_description));
+    memset(&output_description, 0, sizeof(output_description));
+    input_buffers[0].BufferType = SECBUFFER_TOKEN;
+    input_buffers[0].pvBuffer = session->input.data;
+    input_buffers[0].cbBuffer = (ULONG)session->input.length;
+    input_buffers[1].BufferType = SECBUFFER_EMPTY;
+    output_buffers[0].BufferType = SECBUFFER_TOKEN;
+    output_buffers[1].BufferType = SECBUFFER_EMPTY;
+    input_description.ulVersion = output_description.ulVersion = SECBUFFER_VERSION;
+    input_description.cBuffers = output_description.cBuffers = 2;
+    input_description.pBuffers = input_buffers;
+    output_description.pBuffers = output_buffers;
+    ULONG attributes = 0;
+    TimeStamp lifetime;
+    ULONG request = ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_CONFIDENTIALITY |
+        ASC_REQ_STREAM | ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT |
+        ASC_REQ_EXTENDED_ERROR;
+    if (session->client_auth_mode > 0) request |= ASC_REQ_MUTUAL_AUTH;
+    SECURITY_STATUS status = AcceptSecurityContext(
+        &session->credentials,
+        session->context_valid ? &session->context : NULL,
+        &input_description,
+        request,
+        SECURITY_NATIVE_DREP,
+        &session->context,
+        &output_description,
+        &attributes,
+        &lifetime
+    );
+    if (status != SEC_E_INCOMPLETE_MESSAGE) session->context_valid = 1;
+    if (status == SEC_I_COMPLETE_NEEDED || status == SEC_I_COMPLETE_AND_CONTINUE) {
+        SECURITY_STATUS complete = CompleteAuthToken(&session->context, &output_description);
+        if (complete != SEC_E_OK) {
+            free_sspi_output(&output_description);
+            return map_initialize_failure(session, complete);
+        }
+        status = status == SEC_I_COMPLETE_NEEDED ? SEC_E_OK : SEC_I_CONTINUE_NEEDED;
+    }
+    if (!append_output_buffers(session, &output_description, SECBUFFER_TOKEN)) {
+        free_sspi_output(&output_description);
+        return -1;
+    }
+    free_sspi_output(&output_description);
+    if (status == SEC_E_INCOMPLETE_MESSAGE) return 0;
+    size_t extra = sspi_extra(&input_description);
+    if (extra > session->input.length) {
+        set_text_error(session, TLS_ERROR_PROTOCOL,
+            "Schannel reported invalid unconsumed handshake data");
+        return -1;
+    }
+    buffer_consume(&session->input, session->input.length - extra);
+    if (status == SEC_E_OK) {
+        if (session->client_auth_mode > 0 && !verify_peer(session)) return -1;
+        session->established = 1;
+        return 1;
+    }
+    if (status == SEC_I_CONTINUE_NEEDED || status == SEC_I_RENEGOTIATE) return 0;
+    return map_initialize_failure(session, status);
 }
 
 int __koral_tls_session_input(
@@ -1313,6 +1776,13 @@ int __koral_tls_session_close_notify(koral_tls_session *session) {
         }
         session->closing = 1;
     }
+    if (session->server) {
+        int status = __koral_tls_session_handshake(session);
+        if (status == 1) {
+            session->closed = 1;
+        }
+        return status;
+    }
     return initialize_security_context(session, &session->input, 1);
 }
 
@@ -1325,6 +1795,7 @@ int __koral_tls_session_alpn(
     if (!session || !valid_abi_output(out_length, out, capacity)) {
         return -1;
     }
+
     SecPkgContext_ApplicationProtocol protocol;
     memset(&protocol, 0, sizeof(protocol));
     SECURITY_STATUS status = QueryContextAttributesW(
@@ -1356,8 +1827,19 @@ int __koral_tls_session_alpn(
     return 0;
 }
 
+int __koral_tls_session_reused(koral_tls_session *session) {
+    return session ? session->session_reused : 0;
+}
+
 int __koral_tls_session_peer_count(koral_tls_session *session) {
-    if (!session || session->peer_certificate_count == 0 ||
+    if (!session) {
+        return -1;
+    }
+    if (session->peer_certificate_count == 0 && session->server &&
+        session->client_auth_mode != 2) {
+        return 0;
+    }
+    if (session->peer_certificate_count == 0 ||
         session->peer_certificate_count > INT_MAX) {
         if (session) {
             set_text_error(
@@ -1446,6 +1928,18 @@ void __koral_tls_session_free(koral_tls_session *session) {
     }
     if (session->roots) {
         CertCloseStore(session->roots, 0);
+    }
+    if (session->identity_certificate) {
+        CertFreeCertificateContext(session->identity_certificate);
+    }
+    if (session->identity_store) {
+        CertCloseStore(session->identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
+    }
+    if (session->private_key_handle) {
+        NCryptFreeObject(session->private_key_handle);
+    }
+    if (session->key_provider) {
+        NCryptFreeObject(session->key_provider);
     }
     for (DWORD index = 0; index < session->alpn_count; ++index) {
         free(session->alpn_storage[index]);

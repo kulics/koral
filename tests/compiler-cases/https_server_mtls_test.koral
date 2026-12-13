@@ -1,0 +1,263 @@
+// EXPECT: https mtls ok
+
+using "std" { ... };
+using "std/async" { run_parallel_task };
+using "std/io" { Reader, Writer };
+using "std/http" {
+    HttpResponse,
+    HttpBody,
+    HttpRouter,
+    HttpServer,
+    HttpServerConfig,
+    HttpServerRequest,
+    HttpStatus,
+};
+using "std/net" { TcpSocket };
+using "std/tls" {
+    TlsCertificate,
+    TlsClientAuth,
+    TlsClientConfig,
+    TlsClientTrust,
+    TlsConnector,
+    TlsConnection,
+    TlsError,
+    TlsIdentity,
+    TlsPrivateKey,
+    TlsServerConfig,
+    TlsSessionCache,
+};
+
+private let certificate_pem(): String =
+    "-----BEGIN CERTIFICATE-----
+" +
+    "MIIDVTCCAj2gAwIBAgIUY78tB7T0xVvmrqfr714abfphrsYwDQYJKoZIhvcNAQEL
+" +
+    "BQAwHDEaMBgGA1UEAwwRS29yYWwgVExTIFRlc3QgQ0EwHhcNMjYxMjEzMDg0MjAy
+" +
+    "WhcNMjYxMjE1MDg0MjAyWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqG
+" +
+    "SIb3DQEBAQUAA4IBDwAwggEKAoIBAQC/j7ZL6A872vGpGWW7Nwcduudh2vuiCG8P
+" +
+    "psf5mBfGxsvt2xJKjXieaoDSq6o0CU6AvETimSBKNtMPxy1549oyK046paAwKuNh
+" +
+    "QDRUm7dwdSCbPsu1dndPuBveoV5YdyFVA1WCxX7MPEwoRYCVp+X9uRQkBl8/kwGL
+" +
+    "89pbUSHJJeY9WL2u/kpF1Bl6BbOapWTVwe2LGISWFsRB2fqb5PdIMsV7B832+9nv
+" +
+    "DSJtPzMU+j4baKH2fnmAqBQgukEd1wabmqsnjSdjckF3qPNxM6cxdogeZdZpdMb+
+" +
+    "/nq3JRPYpw+ORLoszVKv/PEptjTIWGND5kQlPiBiXib9iqcgWJhzAgMBAAGjgZYw
+" +
+    "gZMwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCBaAwHQYDVR0lBBYwFAYIKwYB
+" +
+    "BQUHAwEGCCsGAQUFBwMCMBQGA1UdEQQNMAuCCWxvY2FsaG9zdDAdBgNVHQ4EFgQU
+" +
+    "DA4RjPce6XzqWxoMhsI1aQyyi6IwHwYDVR0jBBgwFoAUSJeHXTjdgW6bzSVvfvVy
+" +
+    "r+J7tX4wDQYJKoZIhvcNAQELBQADggEBAIgWtiqpLmazwboTD3jW7g/2O4VS4JuQ
+" +
+    "CfMFiDagjt4QKIpXWhW6HPxf+RCuapzxU53sZiLTI8CuvjrieUkPVtrgcAP+lqPb
+" +
+    "ozrpCVFo6PdFGsKOiw9a/927tMeJOkdqVBhOJBs1Euw9Xq39ANavvAW8A4h+HiyI
+" +
+    "98HRXv2EkAkIMRWu1R3irmEHl+9cUtA3AOGLpI1oogmRt1W1w1u9K+7Om+B4hPz0
+" +
+    "lpNkKPFZkVrGL/pFWMvZ63n9nnFsNwagekNSNuQbuCNnh0y48dFGjjD80kBqUNof
+" +
+    "Z/QwX6hnKrR7529a6IlBbyfS8rgJa+YSznxgptp7D5F9J+kTEWzocIA=
+" +
+    "-----END CERTIFICATE-----
+";
+
+private let private_key_pem(): String =
+    "-----BEGIN PRIVATE KEY-----
+" +
+    "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC/j7ZL6A872vGp
+" +
+    "GWW7Nwcduudh2vuiCG8Ppsf5mBfGxsvt2xJKjXieaoDSq6o0CU6AvETimSBKNtMP
+" +
+    "xy1549oyK046paAwKuNhQDRUm7dwdSCbPsu1dndPuBveoV5YdyFVA1WCxX7MPEwo
+" +
+    "RYCVp+X9uRQkBl8/kwGL89pbUSHJJeY9WL2u/kpF1Bl6BbOapWTVwe2LGISWFsRB
+" +
+    "2fqb5PdIMsV7B832+9nvDSJtPzMU+j4baKH2fnmAqBQgukEd1wabmqsnjSdjckF3
+" +
+    "qPNxM6cxdogeZdZpdMb+/nq3JRPYpw+ORLoszVKv/PEptjTIWGND5kQlPiBiXib9
+" +
+    "iqcgWJhzAgMBAAECggEAL6MD4N19CFP6m6QatdNJ3D1R8/Y6dEFnqPs/KJUHeKGQ
+" +
+    "Lf64Dj0fHTn7/ie9ZEJaOM5YzQbqTjpTA03zQ6gDZ014n0H303Ke59zJBq9Qj1E5
+" +
+    "QhH8I4ypv/PXTmZPqW06p0L0fVgyn4RxJeSexNija5SeaxUAk7UxgcWq6+GBptzs
+" +
+    "ahrM18m8iW8mWyZHZVEM8MVJeZ0dewRH9nOFXeLGsEnhYSyjYyKsnlnt4m+eLT6l
+" +
+    "/Rxg1IcrmvHQQILYDLaL4TT5EDPYlY559FQyw2trGlX0LFBuQ/CmAC8nhga+KsL5
+" +
+    "BkJR0fHDf4eN8GqxSdSNTJzczoMPJm3I9epB/LNKTQKBgQD6el5rNlt8dhXHYbO4
+" +
+    "xj4CjsNthBbjaCjz8yjMzN1NiYO2rS/H6d+KW40Px34WD4fM3cTPYe7g5xzH2Io5
+" +
+    "QbVtMFHmnA8GyCabL/mG5ezA5WYyRMLIQLGHJn8OS19oZOBKb01r8/UKG3wQKk2v
+" +
+    "/72Lmoa1RApY+5nsEw/wUz/VjwKBgQDDyNVgv5RfAUyNKvajMZOG6TjZ6OKOzpHi
+" +
+    "I91cQCwCknsJ0uTHCtsET6w1WzRYUCIVsuDPPm0tjGXa46G9TSHxg1XdKhDPtln5
+" +
+    "mRLQgemD/i7ZDeVFVdqJjssv/V9kccmFslEVPsf4w3Qf4oTyYqWtyh8sLk6G56Ss
+" +
+    "tXo0gSkE3QKBgAKYV/gWZRZCBvG84mbMrwHJxt6QmsgaYSo937NXgAd4oEO5QaB5
+" +
+    "nNZLIogCUh0aZhbKSWq4ogf0fQjZBn2XX7DU6lRQU5uHYVcERTqPkUdiWQ+2RKpc
+" +
+    "eTpkPLbCMyfau7QpuQygR26mYD+uoIVtSeJzZGfmX5ESckLO48BirGujAoGBAI1c
+" +
+    "OayERwWds38N8Ux9ZC55wEGeI87GmZB1IsQT1XL5/npmWibY0LA5MnbH5nCJU0Ll
+" +
+    "h+o7AatsfrJfvw0mXwa5NErer4q5+Bb+jhYcZtWVto+jt9GrHoJJpq18vN6SRdYR
+" +
+    "nPfA/7O+s969uA4macekc4N739kJ8d19nsHALDTFAoGBAM12ajjKE3hvOKtPeMXn
+" +
+    "CEllHmjMIer8r6qwNAqdz9Rfpt2GZVN8lIpYwPQEOdOl3PTuQdUHFp8uWVPMbTUf
+" +
+    "xfD63KKaH/nsc7UjkADHmEakjYELETdc1gSn1NqtFv3v5d1m0lF9oobrxFBMlfdz
+" +
+    "2KFp4t04OqrRz3oDZ30A2u8u
+" +
+    "-----END PRIVATE KEY-----
+";
+
+private let root_certificate_pem(): String =
+    "-----BEGIN CERTIFICATE-----\n" +
+    "MIIDKTCCAhGgAwIBAgIUH3S84fwtzX+S3FNvjUZcYCpjnQIwDQYJKoZIhvcNAQEL\n" +
+    "BQAwHDEaMBgGA1UEAwwRS29yYWwgVExTIFRlc3QgQ0EwHhcNMjYxMjEzMDg0MjAy\n" +
+    "WhcNMjYxMjE1MDg0MjAyWjAcMRowGAYDVQQDDBFLb3JhbCBUTFMgVGVzdCBDQTCC\n" +
+    "ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKFH+4lyd8RvSNkqu6hxl/1D\n" +
+    "dKH52O2XORfPlrFEjCNsYLs2uF121v29NV8qk3SG8lEuHsEir4q9olHVs7uFB3Gp\n" +
+    "gxwJJC89foZMdWRXkmCeTtygVSDTiDJZICJh2Au+B/7c1MZT5Oi9kXSdGKbs11h0\n" +
+    "J5HD3Qq+v+LO2kqT/DnHgS0gYbRZWCxUZK5V4BfkmXdOZ0Fg8glIm3M8JtNuFZhS\n" +
+    "G+PugaBLjDHpBJr+1yuuJK9DBhU6zgna3w0NbeaAkTymKl6bdAI9LOv8Yn+2POKh\n" +
+    "stgeDp9298kMyywvdjkLPdsj0O4rT2u7J7d0KDyWi0buIByOK+IkwcSIRiyMJOkC\n" +
+    "AwEAAaNjMGEwHQYDVR0OBBYEFEiXh1043YFum80lb371cq/ie7V+MB8GA1UdIwQY\n" +
+    "MBaAFEiXh1043YFum80lb371cq/ie7V+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P\n" +
+    "AQH/BAQDAgEGMA0GCSqGSIb3DQEBCwUAA4IBAQBlmsYJzDQQwpaQj72Meh2fm9b1\n" +
+    "xw9MqOqAd+ywWajkmKvlsY5lF55CCl+swCKwQkfXMkEmIf4/2W2bPzqZ0Ni0EbyN\n" +
+    "d0BFTM5cOXAxVNNntERH/FPhU8qbMKDmuSuaz3A4oov+A0AZvEbVJvGr56kfci/1\n" +
+    "rL1H1OUab0xgiuMMJnAPnrqL9WWH7fsE4dZr7SFqIOlAeuZJZ7NqUImYFs/Hl7Gn\n" +
+    "mSLVBG1bqnr3FFIGb7HyofnOo1fxoroaBumm43tg7Y0XY7Eeyhp29EzeGv+iqPcz\n" +
+    "uBn/ewLN219O9E7pwnCy5xqCG5B5srV9HA5cuydDXRx/4Zm+YCjVB2I5mmmV\n" +
+    "-----END CERTIFICATE-----\n";
+
+private let read_headers_and_body(connection: TlsConnection[TcpSocket]): String = {
+    connection.write_all(
+        from = "GET /tls HTTP/1.1\r\nHost: localhost\r\n\r\n".as_bytes(),
+    ).expect("write HTTPS request");
+    connection.flush().expect("flush HTTPS request");
+    let buffer = make_bytes(4096);
+    let out = List[UInt8].new();
+    while not out.borrow_slice(
+        (window) => String.from_bytes_lossy(window).contains("\r\n\r\nok"),
+    ) then {
+        let count = connection.read(into = buffer).expect("read HTTPS response");
+        assert(count > 0, "HTTPS response bytes");
+        out.push_slice(buffer[0..<count]);
+    };
+    return out.borrow_slice((window) => String.from_bytes_lossy(window));
+};
+
+let main(): Int = {
+    let certificate = TlsCertificate.from_pem(certificate_pem()).expect("parse test cert");
+    let root = TlsCertificate.from_pem(root_certificate_pem()).expect("parse test root");
+    let key = TlsPrivateKey.from_pem(private_key_pem()).expect("parse matching test key");
+    let identity = TlsIdentity.new(certificate, key).expect(
+        "validate TLS identity",
+    ).with_chain_certificate(root);
+    let roots = [root].to_frozen_list();
+    let server = HttpServer.bind_tls_from_config(
+        "127.0.0.1:0",
+        TlsServerConfig.new(identity).with_alpn(
+            ["http/1.1"].to_frozen_list().as_slice(),
+        ).with_client_auth(
+            TlsClientAuth.Required(TlsClientTrust.Roots(roots)),
+        ),
+        HttpServerConfig.new().with_request_io_timeout(5s),
+    ).expect("bind HTTPS server");
+    let addr = server.local_addr().unwrap();
+    let router = HttpRouter.new();
+    router.route_any(
+        "/tls",
+        (context: HttpServerRequest) => {
+            assert(context.is_tls(), "HTTPS request metadata");
+            when context.alpn() in {
+                .Some(protocol) then assert(protocol == "http/1.1", "enforced HTTP/1.1 ALPN"),
+                .None() then assert(false, "missing HTTP/1.1 ALPN metadata"),
+            };
+            assert(context.peer_certificates().count() > 0, "mTLS peer chain");
+            let response = HttpResponse.new(HttpStatus.new(UInt16(200)).unwrap());
+            response.set_body(HttpBody.from_string("ok"));
+            return Result[HttpResponse].Ok(response);
+        },
+    ).expect("first TLS connect");
+    let serving = run_parallel_task(() => server.serve(router.handler()));
+    let stalled_handshake = TcpSocket.connect(addr).expect("open stalled TLS handshake");
+    sleep(10ms);
+    let base_connector = TlsConnector.from_config(
+        TlsClientConfig.new().with_root(root).with_client_identity(identity)
+            .with_alpn(["http/1.1"].to_frozen_list().as_slice()),
+    );
+    let initial = base_connector.connect(
+        TcpSocket.connect(addr).unwrap(),
+        "localhost",
+        timeout = 5s,
+    ).expect("initial HTTPS connect");
+    assert(not initial.session_reused(), "uncached TLS session is fresh");
+    assert(
+        read_headers_and_body(initial).starts_with("HTTP/1.1 200 "),
+        "initial HTTPS response",
+    );
+    initial.close(timeout = 2s).expect("close initial HTTPS connection");
+
+    let cache = TlsSessionCache.new(max_entries = 2) or let error in {
+        if error is concrete: TlsError then {
+            assert(concrete.kind() is .Unsupported(), "cache support category");
+        } else {
+            assert(false, "cache support error type");
+        };
+        sleep(20ms);
+        server.shutdown(timeout = 5s).expect("shutdown unsupported-cache server");
+        let _ = serving.wait().expect("join unsupported-cache server");
+        println("https mtls ok");
+        return 0;
+    };
+    let connector = TlsConnector.from_config(
+        TlsClientConfig.new().with_root(root).with_client_identity(identity)
+            .with_session_cache(cache).with_alpn(
+                ["http/1.1"].to_frozen_list().as_slice(),
+            ),
+    );
+    let first = connector.connect(
+        TcpSocket.connect(addr).unwrap(),
+        "localhost",
+        timeout = 5s,
+    ).expect("first cached TLS connect");
+    assert(not first.session_reused(), "first TLS session is not resumed");
+    assert(read_headers_and_body(first).starts_with("HTTP/1.1 200 "), "first HTTPS response");
+    first.close(timeout = 2s).unwrap();
+    let second = connector.connect(
+        TcpSocket.connect(addr).unwrap(),
+        "localhost",
+        timeout = 5s,
+    ).expect("resumed TLS connect");
+    assert(second.session_reused(), "cached TLS session was reused");
+    assert(
+        read_headers_and_body(second).starts_with("HTTP/1.1 200 "),
+        "resumed HTTPS response",
+    );
+    second.close(timeout = 2s).expect("close resumed HTTPS connection");
+    server.shutdown(timeout = 5s).expect("shutdown HTTPS server");
+    serving.wait().expect("join HTTPS server").expect("serve HTTPS server");
+    let _ = stalled_handshake;
+
+    println("https mtls ok");
+    return 0;
+};

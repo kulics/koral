@@ -163,6 +163,12 @@ given HttpServerRequest {
     public request_id(self): UInt64;
     /// Return the parsed one-use request.
     public request(self): HttpRequest;
+    /// Whether this request arrived over TLS.
+    public is_tls(self): Bool;
+    /// Return the negotiated ALPN protocol, or none for plain HTTP.
+    public alpn(self): Option[String];
+    /// Return the verified peer/client certificate chain, leaf first.
+    public peer_certificates(self): FrozenList[TlsCertificate];
 };
 
 /// Response inspection and construction.
@@ -256,8 +262,14 @@ given HttpRouter {
 given HttpServer {
     /// Bind using the default HTTP server policy.
     public bind[T: ToSocketAddr](addr: T): Result[HttpServer];
+    /// Bind an HTTP/1.1 HTTPS listener using the default HTTP policy.
+    public bind_tls[T: ToSocketAddr](addr: T, tls_config: TlsServerConfig): Result[HttpServer];
+    /// Bind an HTTP/1.1 HTTPS listener from a validated identity.
+    public bind_tls_identity[T: ToSocketAddr](addr: T, identity: TlsIdentity): Result[HttpServer];
     /// Bind a listening socket and create its bounded concurrent worker pool.
     public bind_from_config[T: ToSocketAddr](addr: T, config: HttpServerConfig): Result[HttpServer];
+    /// Bind an HTTPS listener using explicit TLS and HTTP server policies.
+    public bind_tls_from_config[T: ToSocketAddr](addr: T, tls_config: TlsServerConfig, config: HttpServerConfig): Result[HttpServer];
     /// Return the bound listener address.
     public local_addr(self): Result[SocketAddr];
     /// Accept and concurrently serve HTTP/1.1 connections until shutdown.

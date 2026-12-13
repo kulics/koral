@@ -13,6 +13,32 @@ let unsafe foreign __koral_tls_certificate_to_der(
     out_capacity: UInt,
     out_length: *UInt,
 ): Int32;
+let unsafe foreign __koral_tls_private_key_to_der(
+    bytes: *UInt8,
+    length: UInt,
+    encoding: Int32,
+    out: *mutable UInt8,
+    out_capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_private_key_pem_to_der_with_password(
+    bytes: *UInt8,
+    length: UInt,
+    password: *UInt8,
+    password_length: UInt,
+    out: *mutable UInt8,
+    out_capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_cache_new(): UInt64;
+let unsafe foreign __koral_tls_session_cache_count(cache_id: UInt64): Int32;
+let unsafe foreign __koral_tls_session_cache_clear(cache_id: UInt64): Int32;
+let unsafe foreign __koral_tls_identity_validate(
+    certificate: *UInt8,
+    certificate_length: UInt,
+    private_key: *UInt8,
+    private_key_length: UInt,
+): Int32;
 let unsafe foreign __koral_tls_last_global_error(
     out: *mutable UInt8,
     capacity: UInt,
@@ -20,7 +46,10 @@ let unsafe foreign __koral_tls_last_global_error(
 let unsafe foreign __koral_tls_session_new(
     server_name: *UInt8,
     server_name_length: UInt,
+    cache_id: UInt64,
+    cache_capacity: UInt,
 ): *UInt8;
+let unsafe foreign __koral_tls_server_session_new(): *UInt8;
 let unsafe foreign __koral_tls_session_add_root(
     session: *UInt8,
     bytes: *UInt8,
@@ -30,6 +59,27 @@ let unsafe foreign __koral_tls_session_add_alpn(
     session: *UInt8,
     bytes: *UInt8,
     length: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_set_identity(
+    session: *UInt8,
+    certificate: *UInt8,
+    certificate_length: UInt,
+    private_key: *UInt8,
+    private_key_length: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_add_identity_chain_certificate(
+    session: *UInt8,
+    certificate: *UInt8,
+    certificate_length: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_set_client_auth(
+    session: *UInt8,
+    mode: Int32,
+    system_roots: Int32,
+): Int32;
+let unsafe foreign __koral_tls_session_set_server_tickets(
+    session: *UInt8,
+    enabled: Int32,
 ): Int32;
 let unsafe foreign __koral_tls_session_handshake(session: *UInt8): Int32;
 let unsafe foreign __koral_tls_session_input(
@@ -70,6 +120,7 @@ let unsafe foreign __koral_tls_session_peer_der(
     capacity: UInt,
     out_length: *UInt,
 ): Int32;
+let unsafe foreign __koral_tls_session_reused(session: *UInt8): Int32;
 let unsafe foreign __koral_tls_session_error_kind(session: *UInt8): Int32;
 let unsafe foreign __koral_tls_session_error_detail(
     session: *UInt8,
@@ -80,6 +131,18 @@ let unsafe foreign __koral_tls_session_free(session: *UInt8): Void;
 
 /// A parsed X.509 certificate, retained in canonical DER form.
 public type sendable TlsCertificate(protected der: FrozenList[UInt8]);
+
+/// A parsed private key retained in a backend-importable opaque form.
+///
+/// The representation is intentionally opaque: there is no public export API.
+public type sendable TlsPrivateKey(protected der: FrozenList[UInt8]);
+
+/// A leaf certificate, its private key, and optional intermediate chain.
+public type sendable TlsIdentity(
+    protected certificate: TlsCertificate,
+    protected private_key: TlsPrivateKey,
+    protected chain: FrozenList[TlsCertificate],
+);
 
 /// The stable TLS failure category exposed independently of the native backend.
 public type sendable TlsErrorKind {
@@ -105,6 +168,39 @@ public type sendable TlsError(
 public type sendable TlsClientConfig(
     protected roots: FrozenList[TlsCertificate],
     protected protocols: FrozenList[String],
+    protected client_identity: Option[TlsIdentity],
+    protected session_cache: Option[TlsSessionCache],
+);
+
+/// The trust policy used to verify TLS client certificates.
+public type sendable TlsClientTrust {
+    System(),
+    AdditionalRoots(roots: FrozenList[TlsCertificate]),
+    Roots(roots: FrozenList[TlsCertificate]),
+};
+
+/// Whether an accepted TLS connection requires a verified client certificate.
+public type sendable TlsClientAuth {
+    None(),
+    Optional(trust: TlsClientTrust),
+    Required(trust: TlsClientTrust),
+};
+
+/// Immutable server identity, ALPN, and client-authentication policy.
+public type sendable TlsServerConfig(
+    protected identity: TlsIdentity,
+    protected protocols: FrozenList[String],
+    protected client_auth: TlsClientAuth,
+    protected session_tickets: Bool,
+);
+
+/// A reusable server policy that creates inbound TLS sessions.
+public type sendable TlsAcceptor(protected config: TlsServerConfig);
+
+/// A bounded TLS client-session cache shared by derived client policies.
+public type sendable TlsSessionCache(
+    protected cache_id: UInt64,
+    protected capacity: Int,
 );
 
 /// A reusable client policy that creates TLS sessions.
@@ -116,4 +212,5 @@ public type mutable TlsConnection[T: Reader and Writer](
     protected mutable session: *UInt8,
     protected mutable negotiated_protocol: Option[String],
     protected mutable peer_chain: FrozenList[TlsCertificate],
+    protected mutable reused: Bool,
 );

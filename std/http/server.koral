@@ -5,21 +5,60 @@ using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocket
 using "std/sync" { AtomicBool, AtomicUInt, Mutex };
 using "std/text" { Parseable };
 using "std/time" { MonoTime };
-using "std/tls" { TlsClientConfig, TlsConnection, TlsConnector, TlsError };
+using "std/tls" {
+    TlsCertificate,
+    TlsClientConfig,
+    TlsConnection,
+    TlsConnector,
+    TlsError,
+    TlsIdentity,
+    TlsAcceptor,
+    TlsServerConfig,
+};
 using "std/url" { Url, UrlBuilder, UrlHost };
 protected let handle_server_connection(
     socket: TcpSocket,
     peer_addr: SocketAddr,
     connection_id: UInt,
     config: HttpServerConfig,
+    tls_config: Option[TlsServerConfig],
     control: HttpServerControl,
     handler: sendable (HttpServerRequest) -> Result[HttpResponse],
 ): Void = {
     defer control.unregister(connection_id);
+    let mutable tls_transport = Option[HttpTlsTransport].None();
+    let mutable tls_connection = Option[TlsConnection[HttpTlsTransport]].None();
+    when tls_config in {
+        .Some(value) then {
+            let transport = HttpTlsTransport(
+                socket,
+                Option[MonoTime].Some(MonoTime.now().add(config.request_duration)),
+            );
+            let accepted = TlsAcceptor.from_config(value).accept(
+                transport,
+                timeout = config.request_duration,
+            ) or let _ in {
+                let _ = socket.shutdown(Shutdown.Both());
+                return;
+            };
+            tls_transport = Option[HttpTlsTransport].Some(transport);
+            tls_connection = Option[TlsConnection[HttpTlsTransport]].Some(accepted);
+        },
+        .None() then {},
+    };
+    let tls_enabled = tls_connection.is_some();
+    let selected_alpn = when tls_connection in {
+        .Some(value) then value.alpn_protocol(),
+        .None() then Option[String].None(),
+    };
+    let peer_certificates = when tls_connection in {
+        .Some(value) then value.peer_certificates(),
+        .None() then List[TlsCertificate].new().into_frozen_list(),
+    };
     let connection = HttpConnection(
         Option[TcpSocket].Some(socket),
-        Option[HttpTlsTransport].None(),
-        Option[TlsConnection[HttpTlsTransport]].None(),
+        tls_transport,
+        tls_connection,
         "",
         make_byte_list(4096),
         0,
@@ -77,7 +116,16 @@ protected let handle_server_connection(
             };
         };
         let request_id = UInt64(control.request_counter.fetch_add(UInt(1)) + UInt(1));
-        let result = handler(HttpServerRequest(peer_addr, request_id, parsed.request));
+        let result = handler(
+            HttpServerRequest(
+                peer_addr,
+                request_id,
+                parsed.request,
+                tls_enabled,
+                selected_alpn,
+                peer_certificates,
+            ),
+        );
         let mutable body_consumed = true;
         when parsed.body_state in {
             .Some(state) then {
@@ -126,6 +174,24 @@ given HttpServer {
     public bind[T: ToSocketAddr](addr: T): Result[HttpServer] =
         HttpServer.bind_from_config(addr, HttpServerConfig.new());
 
+    /// Bind an HTTP/1.1 HTTPS listener using the default HTTP policy.
+    public bind_tls[T: ToSocketAddr](
+        addr: T,
+        tls_config: TlsServerConfig,
+    ): Result[HttpServer] =
+        HttpServer.bind_tls_from_config(
+            addr,
+            tls_config,
+            HttpServerConfig.new(),
+        );
+
+    /// Bind an HTTP/1.1 HTTPS listener from a validated identity.
+    public bind_tls_identity[T: ToSocketAddr](
+        addr: T,
+        identity: TlsIdentity,
+    ): Result[HttpServer] =
+        HttpServer.bind_tls(addr, TlsServerConfig.new(identity));
+
     /// Bind a listening socket and create its bounded concurrent worker pool.
     public bind_from_config[T: ToSocketAddr](
         addr: T,
@@ -155,6 +221,7 @@ given HttpServer {
             HttpServer(
                 listener,
                 config,
+                Option[TlsServerConfig].None(),
                 TaskPool.new(
                     4,
                     capacity = 256,
@@ -169,6 +236,27 @@ given HttpServer {
                     Mutex.new(),
                     List[Pair[UInt, Pair[TcpSocket, AtomicBool]]].new(),
                 ),
+            ),
+        );
+    };
+
+    /// Bind an HTTPS listener using explicit TLS and HTTP server policies.
+    public bind_tls_from_config[T: ToSocketAddr](
+        addr: T,
+        tls_config: TlsServerConfig,
+        config: HttpServerConfig,
+    ): Result[HttpServer] = {
+        let server = HttpServer.bind_from_config(addr, config) or return;
+        let http_tls_config = tls_config.with_alpn(
+            ["http/1.1"].to_frozen_list().as_slice(),
+        );
+        return Result[HttpServer].Ok(
+            HttpServer(
+                server.listener,
+                server.config,
+                Option[TlsServerConfig].Some(http_tls_config),
+                server.pool,
+                server.control,
             ),
         );
     };
@@ -228,6 +316,7 @@ given HttpServer {
                     let socket = pair.first;
                     let peer = pair.second;
                     let config = self.config;
+                    let tls_config = self.tls_config;
                     let control = self.control;
                     let connection_id = control.register(socket);
                     self.pool.run(
@@ -236,6 +325,7 @@ given HttpServer {
                             peer,
                             connection_id,
                             config,
+                            tls_config,
                             control,
                             handler,
                         ),

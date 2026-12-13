@@ -1,0 +1,80 @@
+// EXPECT: https server default ok
+
+using "std" { ... };
+using "std/async" { run_parallel_task };
+using "std/http" {
+    HttpBody,
+    HttpClient,
+    HttpClientConfig,
+    HttpResponse,
+    HttpRouter,
+    HttpServer,
+    HttpServerRequest,
+    HttpStatus,
+};
+using "std/tls" {
+    TlsCertificate,
+    TlsClientConfig,
+    TlsIdentity,
+    TlsPrivateKey,
+    TlsServerConfig,
+};
+using "std/url" { Url };
+
+private let certificate_pem(): String =
+    "-----BEGIN CERTIFICATE-----\nMIIDVTCCAj2gAwIBAgIUY78tB7T0xVvmrqfr714abfphrsYwDQYJKoZIhvcNAQEL\nBQAwHDEaMBgGA1UEAwwRS29yYWwgVExTIFRlc3QgQ0EwHhcNMjYxMjEzMDg0MjAy\nWhcNMjYxMjE1MDg0MjAyWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqG\nSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC/j7ZL6A872vGpGWW7Nwcduudh2vuiCG8P\npsf5mBfGxsvt2xJKjXieaoDSq6o0CU6AvETimSBKNtMPxy1549oyK046paAwKuNh\nQDRUm7dwdSCbPsu1dndPuBveoV5YdyFVA1WCxX7MPEwoRYCVp+X9uRQkBl8/kwGL\n89pbUSHJJeY9WL2u/kpF1Bl6BbOapWTVwe2LGISWFsRB2fqb5PdIMsV7B832+9nv\nDSJtPzMU+j4baKH2fnmAqBQgukEd1wabmqsnjSdjckF3qPNxM6cxdogeZdZpdMb+\n/nq3JRPYpw+ORLoszVKv/PEptjTIWGND5kQlPiBiXib9iqcgWJhzAgMBAAGjgZYw\ngZMwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCBaAwHQYDVR0lBBYwFAYIKwYB\nBQUHAwEGCCsGAQUFBwMCMBQGA1UdEQQNMAuCCWxvY2FsaG9zdDAdBgNVHQ4EFgQU\nDA4RjPce6XzqWxoMhsI1aQyyi6IwHwYDVR0jBBgwFoAUSJeHXTjdgW6bzSVvfvVy\nr+J7tX4wDQYJKoZIhvcNAQELBQADggEBAIgWtiqpLmazwboTD3jW7g/2O4VS4JuQ\nCfMFiDagjt4QKIpXWhW6HPxf+RCuapzxU53sZiLTI8CuvjrieUkPVtrgcAP+lqPb\nozrpCVFo6PdFGsKOiw9a/927tMeJOkdqVBhOJBs1Euw9Xq39ANavvAW8A4h+HiyI\n98HRXv2EkAkIMRWu1R3irmEHl+9cUtA3AOGLpI1oogmRt1W1w1u9K+7Om+B4hPz0\nlpNkKPFZkVrGL/pFWMvZ63n9nnFsNwagekNSNuQbuCNnh0y48dFGjjD80kBqUNof\nZ/QwX6hnKrR7529a6IlBbyfS8rgJa+YSznxgptp7D5F9J+kTEWzocIA=\n-----END CERTIFICATE-----\n";
+
+private let root_certificate_pem(): String =
+    "-----BEGIN CERTIFICATE-----\nMIIDKTCCAhGgAwIBAgIUH3S84fwtzX+S3FNvjUZcYCpjnQIwDQYJKoZIhvcNAQEL\nBQAwHDEaMBgGA1UEAwwRS29yYWwgVExTIFRlc3QgQ0EwHhcNMjYxMjEzMDg0MjAy\nWhcNMjYxMjE1MDg0MjAyWjAcMRowGAYDVQQDDBFLb3JhbCBUTFMgVGVzdCBDQTCC\nASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKFH+4lyd8RvSNkqu6hxl/1D\ndKH52O2XORfPlrFEjCNsYLs2uF121v29NV8qk3SG8lEuHsEir4q9olHVs7uFB3Gp\ngxwJJC89foZMdWRXkmCeTtygVSDTiDJZICJh2Au+B/7c1MZT5Oi9kXSdGKbs11h0\nJ5HD3Qq+v+LO2kqT/DnHgS0gYbRZWCxUZK5V4BfkmXdOZ0Fg8glIm3M8JtNuFZhS\nG+PugaBLjDHpBJr+1yuuJK9DBhU6zgna3w0NbeaAkTymKl6bdAI9LOv8Yn+2POKh\nstgeDp9298kMyywvdjkLPdsj0O4rT2u7J7d0KDyWi0buIByOK+IkwcSIRiyMJOkC\nAwEAAaNjMGEwHQYDVR0OBBYEFEiXh1043YFum80lb371cq/ie7V+MB8GA1UdIwQY\nMBaAFEiXh1043YFum80lb371cq/ie7V+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P\nAQH/BAQDAgEGMA0GCSqGSIb3DQEBCwUAA4IBAQBlmsYJzDQQwpaQj72Meh2fm9b1\nxw9MqOqAd+ywWajkmKvlsY5lF55CCl+swCKwQkfXMkEmIf4/2W2bPzqZ0Ni0EbyN\nd0BFTM5cOXAxVNNntERH/FPhU8qbMKDmuSuaz3A4oov+A0AZvEbVJvGr56kfci/1\nrL1H1OUab0xgiuMMJnAPnrqL9WWH7fsE4dZr7SFqIOlAeuZJZ7NqUImYFs/Hl7Gn\nmSLVBG1bqnr3FFIGb7HyofnOo1fxoroaBumm43tg7Y0XY7Eeyhp29EzeGv+iqPcz\nuBn/ewLN219O9E7pwnCy5xqCG5B5srV9HA5cuydDXRx/4Zm+YCjVB2I5mmmV\n-----END CERTIFICATE-----\n";
+
+private let private_key_pem(): String =
+    "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC/j7ZL6A872vGp\nGWW7Nwcduudh2vuiCG8Ppsf5mBfGxsvt2xJKjXieaoDSq6o0CU6AvETimSBKNtMP\nxy1549oyK046paAwKuNhQDRUm7dwdSCbPsu1dndPuBveoV5YdyFVA1WCxX7MPEwo\nRYCVp+X9uRQkBl8/kwGL89pbUSHJJeY9WL2u/kpF1Bl6BbOapWTVwe2LGISWFsRB\n2fqb5PdIMsV7B832+9nvDSJtPzMU+j4baKH2fnmAqBQgukEd1wabmqsnjSdjckF3\nqPNxM6cxdogeZdZpdMb+/nq3JRPYpw+ORLoszVKv/PEptjTIWGND5kQlPiBiXib9\niqcgWJhzAgMBAAECggEAL6MD4N19CFP6m6QatdNJ3D1R8/Y6dEFnqPs/KJUHeKGQ\nLf64Dj0fHTn7/ie9ZEJaOM5YzQbqTjpTA03zQ6gDZ014n0H303Ke59zJBq9Qj1E5\nQhH8I4ypv/PXTmZPqW06p0L0fVgyn4RxJeSexNija5SeaxUAk7UxgcWq6+GBptzs\nahrM18m8iW8mWyZHZVEM8MVJeZ0dewRH9nOFXeLGsEnhYSyjYyKsnlnt4m+eLT6l\n/Rxg1IcrmvHQQILYDLaL4TT5EDPYlY559FQyw2trGlX0LFBuQ/CmAC8nhga+KsL5\nBkJR0fHDf4eN8GqxSdSNTJzczoMPJm3I9epB/LNKTQKBgQD6el5rNlt8dhXHYbO4\nxj4CjsNthBbjaCjz8yjMzN1NiYO2rS/H6d+KW40Px34WD4fM3cTPYe7g5xzH2Io5\nQbVtMFHmnA8GyCabL/mG5ezA5WYyRMLIQLGHJn8OS19oZOBKb01r8/UKG3wQKk2v\n/72Lmoa1RApY+5nsEw/wUz/VjwKBgQDDyNVgv5RfAUyNKvajMZOG6TjZ6OKOzpHi\nI91cQCwCknsJ0uTHCtsET6w1WzRYUCIVsuDPPm0tjGXa46G9TSHxg1XdKhDPtln5\nmRLQgemD/i7ZDeVFVdqJjssv/V9kccmFslEVPsf4w3Qf4oTyYqWtyh8sLk6G56Ss\ntXo0gSkE3QKBgAKYV/gWZRZCBvG84mbMrwHJxt6QmsgaYSo937NXgAd4oEO5QaB5\nnNZLIogCUh0aZhbKSWq4ogf0fQjZBn2XX7DU6lRQU5uHYVcERTqPkUdiWQ+2RKpc\neTpkPLbCMyfau7QpuQygR26mYD+uoIVtSeJzZGfmX5ESckLO48BirGujAoGBAI1c\nOayERwWds38N8Ux9ZC55wEGeI87GmZB1IsQT1XL5/npmWibY0LA5MnbH5nCJU0Ll\nh+o7AatsfrJfvw0mXwa5NErer4q5+Bb+jhYcZtWVto+jt9GrHoJJpq18vN6SRdYR\nnPfA/7O+s969uA4macekc4N739kJ8d19nsHALDTFAoGBAM12ajjKE3hvOKtPeMXn\nCEllHmjMIer8r6qwNAqdz9Rfpt2GZVN8lIpYwPQEOdOl3PTuQdUHFp8uWVPMbTUf\nxfD63KKaH/nsc7UjkADHmEakjYELETdc1gSn1NqtFv3v5d1m0lF9oobrxFBMlfdz\n2KFp4t04OqrRz3oDZ30A2u8u\n-----END PRIVATE KEY-----\n";
+
+let main(): Int = {
+    let certificate = TlsCertificate.from_pem(certificate_pem()).unwrap();
+    let root = TlsCertificate.from_pem(root_certificate_pem()).unwrap();
+    let key = TlsPrivateKey.from_pem(private_key_pem()).unwrap();
+    let identity = TlsIdentity.new(certificate, key).expect("valid server identity")
+        .with_chain_certificate(root);
+    let server = HttpServer.bind_tls(
+        "127.0.0.1:0",
+        TlsServerConfig.new(identity),
+    ).unwrap();
+    let addr = server.local_addr().unwrap();
+    let router = HttpRouter.new();
+    router.route_any(
+        "/tls",
+        (context: HttpServerRequest) => {
+            assert(context.is_tls(), "default HTTPS TLS metadata");
+            when context.alpn() in {
+                .Some(protocol) then assert(
+                    protocol == "http/1.1",
+                    "default HTTPS ALPN metadata",
+                ),
+                .None() then assert(false, "default HTTPS missing ALPN"),
+            };
+            assert(
+                context.peer_certificates().is_empty(),
+                "default HTTPS has no client certificate",
+            );
+            return Result[HttpResponse].Ok(
+                HttpResponse.new(HttpStatus.new(UInt16(200)).unwrap()),
+            );
+        },
+    ).unwrap();
+    let serving = run_parallel_task(() => server.serve(router.handler()));
+    let client = HttpClient.from_config(
+        HttpClientConfig.new().with_tls_config(
+            TlsClientConfig.new().with_root(root),
+        ),
+    );
+    let response = client.get_with_timeout(
+        Url.parse("https://localhost:\(addr.port())/tls").unwrap(),
+        timeout = 5s,
+    ).expect("default HTTPS request");
+    assert(response.status().code() == UInt16(200), "default HTTPS response");
+    server.shutdown(timeout = 5s).expect("shutdown default HTTPS server");
+    serving.wait().expect("join default HTTPS server").expect("serve default HTTPS server");
+    println("https server default ok");
+    return 0;
+};

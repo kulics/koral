@@ -8,18 +8,81 @@ given TlsClientConfig {
         TlsClientConfig(
             List[TlsCertificate].new().into_frozen_list(),
             List[String].new().into_frozen_list(),
+            Option[TlsIdentity].None(),
+            Option[TlsSessionCache].None(),
         );
 
     /// Add a platform-decoded trust root alongside the system roots.
     public with_root(self, certificate: TlsCertificate): TlsClientConfig = {
         let mutable roots = self.roots.to_list();
         roots.push(certificate);
-        return TlsClientConfig(roots.into_frozen_list(), self.protocols);
+        return TlsClientConfig(
+            roots.into_frozen_list(),
+            self.protocols,
+            self.client_identity,
+            self.session_cache,
+        );
     };
 
     /// Set the offered ALPN protocols in preference order.
     public with_alpn(self, protocols: []String): TlsClientConfig =
-        TlsClientConfig(self.roots, protocols.to_frozen_list());
+        TlsClientConfig(
+            self.roots,
+            protocols.to_frozen_list(),
+            self.client_identity,
+            self.session_cache,
+        );
+
+    /// Present this certificate identity when requested by the server.
+    public with_client_identity(self, identity: TlsIdentity): TlsClientConfig =
+        TlsClientConfig(
+            self.roots,
+            self.protocols,
+            Option[TlsIdentity].Some(identity),
+            self.session_cache,
+        );
+
+    /// Enable TLS session resumption through the supplied bounded cache.
+    public with_session_cache(self, cache: TlsSessionCache): TlsClientConfig =
+        TlsClientConfig(
+            self.roots,
+            self.protocols,
+            self.client_identity,
+            Option[TlsSessionCache].Some(cache),
+        );
+};
+
+/// Construct and share bounded TLS session caches.
+given TlsSessionCache {
+    /// Create a cache retaining at most `max_entries` sessions.
+    ///
+    /// Backends without a bounded controllable cache return `.Unsupported()`.
+    public new(max_entries: Int = 64): Result[TlsSessionCache] = {
+        if max_entries <= 0 then {
+            return Result[TlsSessionCache].Error("TLS session cache capacity must be positive");
+        };
+        let id = unsafe {
+            __koral_tls_session_cache_new()
+        };
+        if id == 0 then {
+            return Result[TlsSessionCache].Error(
+                tls_global_error("create TLS session cache", TlsErrorKind.Unsupported()),
+            );
+        };
+        return Result[TlsSessionCache].Ok(TlsSessionCache(id, max_entries));
+    };
+
+    /// Return the number of resumable entries currently retained.
+    public count(self): Int = Int(unsafe {
+        __koral_tls_session_cache_count(self.cache_id)
+    });
+
+    /// Discard every entry retained by this cache.
+    public clear(self): Void = {
+        let _ = unsafe {
+            __koral_tls_session_cache_clear(self.cache_id)
+        };
+    };
 };
 
 protected let configure_tls_session(
@@ -48,6 +111,155 @@ protected let configure_tls_session(
         if status != 0 then {
             return Result[Void].Error(tls_session_error(session, "configure ALPN"));
         };
+    };
+    when config.client_identity in {
+        .Some(identity) then configure_tls_identity(session, identity) or return,
+        .None() then {},
+    };
+    return Result[Void].Ok({});
+};
+
+protected let configure_tls_identity(
+    session: *UInt8,
+    identity: TlsIdentity,
+): Result[Void] = {
+    let certificate = identity.certificate.der().to_list();
+    let private_key = identity.private_key.der.to_list();
+    if unsafe {
+        __koral_tls_session_set_identity(
+            session,
+            certificate.borrow_ptr(),
+            UInt(certificate.count()),
+            private_key.borrow_ptr(),
+            UInt(private_key.count()),
+        )
+    } != 0 then {
+        return Result[Void].Error(tls_session_error(session, "configure TLS identity"));
+    };
+    for intermediate in identity.chain then {
+        let der = intermediate.der().to_list();
+        if unsafe {
+            __koral_tls_session_add_identity_chain_certificate(
+                session,
+                der.borrow_ptr(),
+                UInt(der.count()),
+            )
+        } != 0 then {
+            return Result[Void].Error(
+                tls_session_error(session, "configure TLS certificate chain"),
+            );
+        };
+    };
+    return Result[Void].Ok({});
+};
+
+/// Build immutable TLS server policies.
+given TlsServerConfig {
+    /// Use the supplied identity, TLS 1.2+, and no client-certificate request.
+    public new(identity: TlsIdentity): TlsServerConfig =
+        TlsServerConfig(
+            identity,
+            List[String].new().into_frozen_list(),
+            TlsClientAuth.None(),
+            false,
+        );
+
+    /// Set the server's offered ALPN protocols in preference order.
+    public with_alpn(self, protocols: []String): TlsServerConfig =
+        TlsServerConfig(
+            self.identity,
+            protocols.to_frozen_list(),
+            self.client_auth,
+            self.session_tickets,
+        );
+
+    /// Require or permit verified client certificates under `auth`.
+    public with_client_auth(self, auth: TlsClientAuth): TlsServerConfig =
+        TlsServerConfig(self.identity, self.protocols, auth, self.session_tickets);
+
+    /// Enable or disable resumable server session tickets.
+    public with_session_tickets(self, enabled: Bool): TlsServerConfig =
+        TlsServerConfig(self.identity, self.protocols, self.client_auth, enabled);
+};
+
+protected let configure_tls_server_session(
+    session: *UInt8,
+    config: TlsServerConfig,
+): Result[Void] = {
+    configure_tls_identity(session, config.identity) or return;
+    for protocol in config.protocols then {
+        if unsafe {
+            __koral_tls_session_add_alpn(
+                session,
+                protocol.borrow_ptr(),
+                UInt(protocol.count()),
+            )
+        } != 0 then {
+            return Result[Void].Error(tls_session_error(session, "configure ALPN"));
+        };
+    };
+    let mutable roots = List[TlsCertificate].new();
+    let mutable mode: Int32 = 0;
+    let mutable system_roots: Int32 = 0;
+    when config.client_auth in {
+        .None() then {},
+        .Optional(trust) then {
+            mode = 1;
+            when trust in {
+                .System() then { system_roots = 1; },
+                .AdditionalRoots(certificates) then {
+                    system_roots = 1;
+                    for certificate in certificates then roots.push(certificate);
+                },
+                .Roots(certificates) then {
+                    for certificate in certificates then roots.push(certificate);
+                },
+            };
+        },
+        .Required(trust) then {
+            mode = 2;
+            when trust in {
+                .System() then { system_roots = 1; },
+                .AdditionalRoots(certificates) then {
+                    system_roots = 1;
+                    for certificate in certificates then roots.push(certificate);
+                },
+                .Roots(certificates) then {
+                    for certificate in certificates then roots.push(certificate);
+                },
+            };
+        },
+    };
+    for certificate in roots then {
+        let der = certificate.der().to_list();
+        if unsafe {
+            __koral_tls_session_add_root(
+                session,
+                der.borrow_ptr(),
+                UInt(der.count()),
+            )
+        } != 0 then {
+            return Result[Void].Error(
+                tls_session_error(session, "configure client trust roots"),
+            );
+        };
+    };
+    if unsafe {
+        __koral_tls_session_set_client_auth(session, mode, system_roots)
+    } != 0 then {
+        return Result[Void].Error(
+            tls_session_error(session, "configure TLS client authentication"),
+        );
+    };
+    if unsafe {
+        __koral_tls_session_set_server_tickets(
+            session,
+            if config.session_tickets then 1 else 0,
+        )
+    } != 0 then {
+        return Result[Void].Error(
+            tls_session_error(session, "configure TLS session tickets"),
+        );
     };
     return Result[Void].Ok({});
 };

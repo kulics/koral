@@ -30,7 +30,18 @@ given TlsConnector {
             );
         };
         let session = unsafe {
-            __koral_tls_session_new(server_name.borrow_ptr(), UInt(server_name.count()))
+            __koral_tls_session_new(
+                server_name.borrow_ptr(),
+                UInt(server_name.count()),
+                when self.config.session_cache in {
+                    .Some(cache) then cache.cache_id,
+                    .None() then UInt64(0),
+                },
+                when self.config.session_cache in {
+                    .Some(cache) then UInt(cache.capacity),
+                    .None() then UInt(0),
+                },
+            )
         };
         if session == null then {
             return Result[TlsConnection[T]].Error(
@@ -51,6 +62,7 @@ given TlsConnector {
             session,
             Option[String].None(),
             List[TlsCertificate].new().into_frozen_list(),
+            false,
         );
         when connection.handshake(timeout) in {
             .Ok(_) then Result[TlsConnection[T]].Ok(connection),

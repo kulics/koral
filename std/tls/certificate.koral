@@ -50,4 +50,155 @@ given TlsCertificate {
     public der(self): FrozenList[UInt8] = self.der;
 };
 
+/// Parse private keys without exposing their encoded representation.
+given TlsPrivateKey {
+    protected parse(bytes: []UInt8, encoding: Int32): Result[TlsPrivateKey] = {
+        let input = bytes.to_list();
+        let mutable capacity = if bytes.count() == 0 then 1 else bytes.count();
+        let mutable output = tls_scratch(capacity);
+        let mutable length: UInt = 0;
+        let mutable status = unsafe {
+            __koral_tls_private_key_to_der(
+                input.borrow_ptr(),
+                UInt(input.count()),
+                encoding,
+                output.borrow_mut_ptr(),
+                UInt(output.count()),
+                &length,
+            )
+        };
+        if status < 0 and length > 0 and length > UInt(output.count()) then {
+            capacity = Int(length);
+            output = tls_scratch(capacity);
+            status = unsafe {
+                __koral_tls_private_key_to_der(
+                    input.borrow_ptr(),
+                    UInt(input.count()),
+                    encoding,
+                    output.borrow_mut_ptr(),
+                    UInt(output.count()),
+                    &length,
+                )
+            };
+        };
+        if status != 0 then {
+            return Result[TlsPrivateKey].Error(
+                tls_global_error("parse private key", TlsErrorKind.Certificate()),
+            );
+        };
+        let amount = Int(length);
+        let canonical = output.borrow_slice[List[UInt8]](
+            (window) => {
+                let mutable key = List[UInt8].new(capacity = amount);
+                key.push_slice(window[0..<amount]);
+                return key;
+            },
+        );
+        return Result[TlsPrivateKey].Ok(TlsPrivateKey(canonical.into_frozen_list()));
+    };
+
+    /// Parse an unencrypted PKCS#8 PEM private key.
+    public from_pem(text: String): Result[TlsPrivateKey] =
+        TlsPrivateKey.parse(text.as_bytes(), Int32(1));
+
+    /// Parse an unencrypted PKCS#8 PEM private key from bytes.
+    public from_pem_bytes(bytes: []UInt8): Result[TlsPrivateKey] =
+        TlsPrivateKey.parse(bytes, Int32(1));
+
+    /// Parse a password-protected PEM private key.
+    ///
+    /// Backends which cannot decrypt PEM keys return `.Unsupported()`.
+    public from_pem_with_password(
+        text: String,
+        password: String,
+    ): Result[TlsPrivateKey] = {
+        let input = text.as_bytes().to_list();
+        let password_bytes = password.as_bytes().to_list();
+        let mutable output = tls_scratch(max(input.count(), 1));
+        let mutable length: UInt = 0;
+        let mutable status = unsafe {
+            __koral_tls_private_key_pem_to_der_with_password(
+                input.borrow_ptr(),
+                UInt(input.count()),
+                password_bytes.borrow_ptr(),
+                UInt(password_bytes.count()),
+                output.borrow_mut_ptr(),
+                UInt(output.count()),
+                &length,
+            )
+        };
+        if status < 0 and length > 0 and length > UInt(output.count()) then {
+            output = tls_scratch(Int(length));
+            status = unsafe {
+                __koral_tls_private_key_pem_to_der_with_password(
+                    input.borrow_ptr(),
+                    UInt(input.count()),
+                    password_bytes.borrow_ptr(),
+                    UInt(password_bytes.count()),
+                    output.borrow_mut_ptr(),
+                    UInt(output.count()),
+                    &length,
+                )
+            };
+        };
+        if status != 0 then {
+            return Result[TlsPrivateKey].Error(
+                tls_global_error("parse password-protected private key", TlsErrorKind.Unsupported()),
+            );
+        };
+        let amount = Int(length);
+        let canonical = output.borrow_slice[List[UInt8]](
+            (window) => {
+                let mutable key = List[UInt8].new(capacity = amount);
+                key.push_slice(window[0..<amount]);
+                return key;
+            },
+        );
+        return Result[TlsPrivateKey].Ok(TlsPrivateKey(canonical.into_frozen_list()));
+    };
+
+    /// Parse and canonicalize an unencrypted PKCS#8 DER private key.
+    public from_der(bytes: []UInt8): Result[TlsPrivateKey] =
+        TlsPrivateKey.parse(bytes, Int32(0));
+};
+
+/// Bind a leaf certificate to its opaque private key.
+given TlsIdentity {
+    /// Validate and bind a leaf certificate to its matching opaque private key.
+    public new(
+        certificate: TlsCertificate,
+        private_key: TlsPrivateKey,
+    ): Result[TlsIdentity] = {
+        let cert_der = certificate.der().to_list();
+        let key_der = private_key.der.to_list();
+        let status = unsafe {
+            __koral_tls_identity_validate(
+                cert_der.borrow_ptr(),
+                UInt(cert_der.count()),
+                key_der.borrow_ptr(),
+                UInt(key_der.count()),
+            )
+        };
+        if status != 0 then {
+            return Result[TlsIdentity].Error(
+                tls_global_error("validate TLS identity", TlsErrorKind.Certificate()),
+            );
+        };
+        return Result[TlsIdentity].Ok(
+            TlsIdentity(
+                certificate,
+                private_key,
+                List[TlsCertificate].new().into_frozen_list(),
+            ),
+        );
+    };
+
+    /// Add an intermediate certificate, ordered from leaf toward root.
+    public with_chain_certificate(self, certificate: TlsCertificate): TlsIdentity = {
+        let mutable chain = self.chain.to_list();
+        chain.push(certificate);
+        return TlsIdentity(self.certificate, self.private_key, chain.into_frozen_list());
+    };
+};
+
 /// Inspect TLS error categories and operation diagnostics.
