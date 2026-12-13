@@ -1,0 +1,1169 @@
+using "std" { ... };
+using "std/text" { ... };
+
+private type mutable TomlBuildNode(
+    kind: Int,
+    mutable definition: Int,
+    entries: Dict[String, TomlBuildNode],
+    elements: List[TomlBuildNode],
+    mutable value: Option[TomlValue],
+);
+
+private let toml_table(definition: Int = 0): TomlBuildNode =
+    TomlBuildNode(
+        0,
+        definition,
+        Dict[String, TomlBuildNode].new(),
+        List[TomlBuildNode].new(),
+        Option[TomlValue].None(),
+    );
+
+private let toml_array_table(): TomlBuildNode =
+    TomlBuildNode(
+        2,
+        1,
+        Dict[String, TomlBuildNode].new(),
+        List[TomlBuildNode].new(),
+        Option[TomlValue].None(),
+    );
+
+private let toml_scalar(value: TomlValue): TomlBuildNode =
+    TomlBuildNode(
+        1,
+        1,
+        Dict[String, TomlBuildNode].new(),
+        List[TomlBuildNode].new(),
+        Option[TomlValue].Some(value),
+    );
+
+private let is_toml_digit(b: UInt8): Bool = b >= '0' and b <= '9';
+private let is_toml_alpha(b: UInt8): Bool =
+    (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z');
+protected let is_toml_bare_key_byte(b: UInt8): Bool =
+    is_toml_alpha(b) or is_toml_digit(b) or b == '_' or b == '-';
+private let is_toml_hex_digit(b: UInt8): Bool =
+    is_toml_digit(b) or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F');
+
+private let toml_two_digits(text: String, at: Int): Int =
+    Int(text[at] - '0') * 10 + Int(text[at + 1] - '0');
+
+private let toml_four_digits(text: String, at: Int): Int =
+    toml_two_digits(text, at) * 100 + toml_two_digits(text, at + 2);
+
+private let toml_leap_year(year: Int): Bool =
+    year % 4 == 0 and (year % 100 != 0 or year % 400 == 0);
+
+private let toml_valid_date(text: String): Bool = {
+    if text.count() < 10 or text[4] != '-' or text[7] != '-' then {
+        return false;
+    };
+    if not is_toml_digit(text[0]) or not is_toml_digit(text[1])
+        or not is_toml_digit(text[2]) or not is_toml_digit(text[3])
+        or not is_toml_digit(text[5]) or not is_toml_digit(text[6])
+        or not is_toml_digit(text[8]) or not is_toml_digit(text[9]) then {
+        return false;
+    };
+    let year = toml_four_digits(text, 0);
+    let month = toml_two_digits(text, 5);
+    let day = toml_two_digits(text, 8);
+    let days = if month == 2 then {
+        if toml_leap_year(year) then 29 else 28
+    } else if month == 4 or month == 6 or month == 9 or month == 11 then {
+        30
+    } else if month >= 1 and month <= 12 then {
+        31
+    } else {
+        0
+    };
+    return days != 0 and day >= 1 and day <= days;
+};
+
+private let toml_time_body_length(text: String, at: Int): Int = {
+    if text.count() < at + 8 or text[at + 2] != ':' or text[at + 5] != ':'
+        or not is_toml_digit(text[at])
+        or not is_toml_digit(text[at + 1])
+        or not is_toml_digit(text[at + 3])
+        or not is_toml_digit(text[at + 4])
+        or not is_toml_digit(text[at + 6])
+        or not is_toml_digit(text[at + 7]) then {
+        return 0;
+    };
+    let hour = toml_two_digits(text, at);
+    let minute = toml_two_digits(text, at + 3);
+    let second = toml_two_digits(text, at + 6);
+    if hour > 23 or minute > 59 or second > 60 then {
+        return 0;
+    };
+    let mutable end = at + 8;
+    if end < text.count() and text[end] == '.' then {
+        end += 1;
+        let fraction_start = end;
+        while end < text.count() and is_toml_digit(text[end]) then {
+            end += 1;
+        };
+        if end == fraction_start then {
+            return 0;
+        };
+    };
+    return end - at;
+};
+
+private let toml_valid_offset(text: String, at: Int): Bool = {
+    if at >= text.count() then {
+        return false;
+    };
+    if text[at] == 'Z' or text[at] == 'z' then {
+        return at + 1 == text.count();
+    };
+    if text[at] != '+' and text[at] != '-' then {
+        return false;
+    };
+    if at + 6 != text.count() or text[at + 3] != ':' then {
+        return false;
+    };
+    for i in at + 1..at + 6 then {
+        if i != at + 3 and not is_toml_digit(text[i]) then {
+            return false;
+        };
+    };
+    return toml_two_digits(text, at + 1) <= 23
+        and toml_two_digits(text, at + 4) <= 59;
+};
+
+private let toml_normalize_datetime(text: String): String = {
+    let mutable out = StringBuilder.new(capacity = text.count());
+    for i in 0..<text.count() then {
+        let b = text[i];
+        if i == 10 and (b == 't' or b == ' ') then {
+            out.push_byte('T');
+        } else if b == 'z' and i + 1 == text.count() then {
+            out.push_byte('Z');
+        } else {
+            out.push_byte(b);
+        };
+    };
+    return out.to_string();
+};
+
+protected let parse_toml_datetime_value(
+    text: String,
+    position: Int,
+): Result[TomlDateTime] = {
+    if toml_valid_date(text) and text.count() == 10 then {
+        return Result[TomlDateTime].Ok(
+            TomlDateTime(TomlDateTimeRep.LocalDate(text)),
+        );
+    };
+    let local_time_length = toml_time_body_length(text, 0);
+    if local_time_length > 0 and local_time_length == text.count() then {
+        return Result[TomlDateTime].Ok(
+            TomlDateTime(TomlDateTimeRep.LocalTime(text)),
+        );
+    };
+    if toml_valid_date(text) and text.count() > 11
+        and (text[10] == 'T' or text[10] == 't' or text[10] == ' ') then {
+        let time_length = toml_time_body_length(text, 11);
+        if time_length > 0 then {
+            let end = 11 + time_length;
+            if end == text.count() then {
+                return Result[TomlDateTime].Ok(
+                    TomlDateTime(
+                        TomlDateTimeRep.LocalDateTime(
+                            toml_normalize_datetime(text),
+                        ),
+                    ),
+                );
+            };
+            if toml_valid_offset(text, end) then {
+                return Result[TomlDateTime].Ok(
+                    TomlDateTime(
+                        TomlDateTimeRep.OffsetDateTime(
+                            toml_normalize_datetime(text),
+                        ),
+                    ),
+                );
+            };
+        };
+    };
+    return Result[TomlDateTime].Error(
+        toml_syntax_error(position, "invalid TOML date or time"),
+    );
+};
+
+private type mutable TomlParser(
+    input: String,
+    mutable pos: Int,
+    len: Int,
+    options: TomlOptions,
+);
+
+given TomlParser {
+    new(input: String, options: TomlOptions): TomlParser =
+        TomlParser(input, 0, input.count(), options);
+
+    syntax[T: Any](self, position: Int, detail: String): Result[T] =
+        toml_error_result[T](toml_syntax_error(position, detail));
+
+    limit[T: Any](self, position: Int, detail: String): Result[T] =
+        toml_error_result[T](toml_limit_error(position, detail));
+
+    peek(self): Option[UInt8] =
+        if self.pos < self.len then Option[UInt8].Some(self.input[self.pos])
+        else Option[UInt8].None();
+
+    skip_horizontal(self): Void = {
+        while self.pos < self.len and (self.input[self.pos] == ' '
+            or self.input[self.pos] == '\t') then {
+            self.pos += 1;
+        };
+    };
+
+    skip_comment(self): Result[Void] = {
+        if self.pos < self.len and self.input[self.pos] == '#' then {
+            while self.pos < self.len and self.input[self.pos] != '\n'
+                and self.input[self.pos] != '\r' then {
+                let b = self.input[self.pos];
+                if b < UInt8(32) and b != '\t' or b == UInt8(127) then {
+                    return self.syntax[Void](self.pos, "control byte in comment");
+                };
+                self.pos += 1;
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    skip_document_space(self): Result[Void] = {
+        while self.pos < self.len then {
+            self.skip_horizontal();
+            if self.pos < self.len and self.input[self.pos] == '#' then {
+                when self.skip_comment() in {
+                    .Ok(_) then {},
+                    .Error(e) then return Result[Void].Error(e),
+                };
+                continue;
+            };
+            if self.pos < self.len and self.input[self.pos] == '\n' then {
+                self.pos += 1;
+                continue;
+            };
+            if self.pos < self.len and self.input[self.pos] == '\r' then {
+                if self.pos + 1 >= self.len or self.input[self.pos + 1] != '\n' then {
+                    return self.syntax[Void](self.pos, "bare carriage return");
+                };
+                self.pos += 2;
+                continue;
+            };
+            break;
+        };
+        return Result[Void].Ok({});
+    };
+
+    skip_value_space(self): Result[Void] = {
+        while self.pos < self.len then {
+            self.skip_horizontal();
+            if self.pos < self.len and self.input[self.pos] == '#' then {
+                when self.skip_comment() in {
+                    .Ok(_) then {},
+                    .Error(e) then return Result[Void].Error(e),
+                };
+            };
+            if self.pos < self.len and self.input[self.pos] == '\n' then {
+                self.pos += 1;
+                continue;
+            };
+            if self.pos < self.len and self.input[self.pos] == '\r' then {
+                if self.pos + 1 >= self.len or self.input[self.pos + 1] != '\n' then {
+                    return self.syntax[Void](self.pos, "bare carriage return");
+                };
+                self.pos += 2;
+                continue;
+            };
+            break;
+        };
+        return Result[Void].Ok({});
+    };
+
+    finish_line(self): Result[Void] = {
+        self.skip_horizontal();
+        if self.pos < self.len and self.input[self.pos] == '#' then {
+            when self.skip_comment() in {
+                .Ok(_) then {},
+                .Error(e) then return Result[Void].Error(e),
+            };
+        };
+        if self.pos == self.len then {
+            return Result[Void].Ok({});
+        };
+        if self.input[self.pos] == '\n' then {
+            self.pos += 1;
+            return Result[Void].Ok({});
+        };
+        if self.input[self.pos] == '\r' and self.pos + 1 < self.len
+            and self.input[self.pos + 1] == '\n' then {
+            self.pos += 2;
+            return Result[Void].Ok({});
+        };
+        return self.syntax[Void](self.pos, "unexpected characters after value");
+    };
+
+    append_utf8(self, out: StringBuilder, cp: UInt): Result[Void] = {
+        if cp > UInt(0x10FFFF) or (cp >= UInt(0xD800) and cp <= UInt(0xDFFF)) then {
+            return self.syntax[Void](self.pos, "invalid Unicode scalar escape");
+        };
+        if cp < UInt(128) then {
+            out.push_byte(UInt8(cp));
+        } else if cp < UInt(2048) then {
+            out.push_byte(UInt8((cp >> 6) | UInt(192)));
+            out.push_byte(UInt8((cp & UInt(63)) | UInt(128)));
+        } else if cp < UInt(65536) then {
+            out.push_byte(UInt8((cp >> 12) | UInt(224)));
+            out.push_byte(UInt8(((cp >> 6) & UInt(63)) | UInt(128)));
+            out.push_byte(UInt8((cp & UInt(63)) | UInt(128)));
+        } else {
+            out.push_byte(UInt8((cp >> 18) | UInt(240)));
+            out.push_byte(UInt8(((cp >> 12) & UInt(63)) | UInt(128)));
+            out.push_byte(UInt8(((cp >> 6) & UInt(63)) | UInt(128)));
+            out.push_byte(UInt8((cp & UInt(63)) | UInt(128)));
+        };
+        return Result[Void].Ok({});
+    };
+
+    parse_unicode_escape(self, width: Int, out: StringBuilder): Result[Void] = {
+        let start = self.pos;
+        if self.pos + width > self.len then {
+            return self.syntax[Void](start, "truncated Unicode escape");
+        };
+        let mutable cp: UInt = 0;
+        for _ in 0..<width then {
+            let b = self.input[self.pos];
+            if not is_toml_hex_digit(b) then {
+                return self.syntax[Void](self.pos, "invalid Unicode escape");
+            };
+            let digit = if b <= '9' then UInt(b - '0')
+            else if b <= 'F' then UInt(b - 'A') + 10
+            else UInt(b - 'a') + 10;
+            cp = cp * 16 + digit;
+            self.pos += 1;
+        };
+        return self.append_utf8(out, cp);
+    };
+
+    consume_multiline_initial_newline(self): Result[Void] = {
+        if self.pos < self.len and self.input[self.pos] == '\n' then {
+            self.pos += 1;
+        } else if self.pos < self.len and self.input[self.pos] == '\r' then {
+            if self.pos + 1 >= self.len or self.input[self.pos + 1] != '\n' then {
+                return self.syntax[Void](self.pos, "bare carriage return");
+            };
+            self.pos += 2;
+        };
+        return Result[Void].Ok({});
+    };
+
+    parse_basic_string(self, multiline: Bool): Result[String] = {
+        let mutable out = StringBuilder.new();
+        if multiline then {
+            self.pos += 3;
+            when self.consume_multiline_initial_newline() in {
+                .Ok(_) then {},
+                .Error(e) then return Result[String].Error(e),
+            };
+        } else {
+            self.pos += 1;
+        };
+        while self.pos < self.len then {
+            let b = self.input[self.pos];
+            if b == '"' then {
+                if multiline then {
+                    let mutable quotes = 0;
+                    while self.pos + quotes < self.len
+                        and self.input[self.pos + quotes] == '"' and quotes < 5 then {
+                        quotes += 1;
+                    };
+                    if quotes >= 3 then {
+                        for _ in 3..<quotes then {
+                            out.push_byte('"');
+                        };
+                        self.pos += quotes;
+                        return Result[String].Ok(out.to_string());
+                    };
+                    out.push_byte(b);
+                    self.pos += 1;
+                } else {
+                    self.pos += 1;
+                    return Result[String].Ok(out.to_string());
+                };
+                continue;
+            };
+            if b == '\\' then {
+                let escape_at = self.pos;
+                self.pos += 1;
+                if self.pos >= self.len then {
+                    return self.syntax[String](escape_at, "truncated escape");
+                };
+                let esc = self.input[self.pos];
+                self.pos += 1;
+                if esc == '"' then {
+                    out.push_byte('"');
+                } else if esc == '\\' then {
+                    out.push_byte('\\');
+                } else if esc == 'b' then {
+                    out.push_byte(UInt8(8));
+                } else if esc == 't' then {
+                    out.push_byte('\t');
+                } else if esc == 'n' then {
+                    out.push_byte('\n');
+                } else if esc == 'f' then {
+                    out.push_byte(UInt8(12));
+                } else if esc == 'r' then {
+                    out.push_byte('\r');
+                } else if esc == 'u' then {
+                    when self.parse_unicode_escape(4, out) in {
+                        .Ok(_) then {},
+                        .Error(e) then return Result[String].Error(e),
+                    };
+                } else if esc == 'U' then {
+                    when self.parse_unicode_escape(8, out) in {
+                        .Ok(_) then {},
+                        .Error(e) then return Result[String].Error(e),
+                    };
+                } else if multiline and (esc == '\n' or esc == '\r') then {
+                    if esc == '\r' then {
+                        if self.pos >= self.len or self.input[self.pos] != '\n' then {
+                            return self.syntax[String](self.pos - 1, "bare carriage return");
+                        };
+                        self.pos += 1;
+                    };
+                    while self.pos < self.len and (self.input[self.pos] == ' '
+                        or self.input[self.pos] == '\t'
+                        or self.input[self.pos] == '\n'
+                        or self.input[self.pos] == '\r') then {
+                        if self.input[self.pos] == '\r' then {
+                            if self.pos + 1 >= self.len
+                                or self.input[self.pos + 1] != '\n' then {
+                                return self.syntax[String](
+                                    self.pos,
+                                    "bare carriage return",
+                                );
+                            };
+                            self.pos += 2;
+                        } else {
+                            self.pos += 1;
+                        };
+                    };
+                } else {
+                    return self.syntax[String](escape_at, "invalid string escape");
+                };
+                continue;
+            };
+            if b == '\n' then {
+                if not multiline then {
+                    return self.syntax[String](self.pos, "newline in basic string");
+                };
+                out.push_byte('\n');
+                self.pos += 1;
+                continue;
+            };
+            if b == '\r' then {
+                if not multiline or self.pos + 1 >= self.len
+                    or self.input[self.pos + 1] != '\n' then {
+                    return self.syntax[String](self.pos, "invalid carriage return");
+                };
+                out.push_byte('\n');
+                self.pos += 2;
+                continue;
+            };
+            if b < UInt8(32) and b != '\t' or b == UInt8(127) then {
+                return self.syntax[String](self.pos, "control byte in string");
+            };
+            out.push_byte(b);
+            self.pos += 1;
+        };
+        return self.syntax[String](self.pos, "unterminated basic string");
+    };
+
+    parse_literal_string(self, multiline: Bool): Result[String] = {
+        let mutable out = StringBuilder.new();
+        if multiline then {
+            self.pos += 3;
+            when self.consume_multiline_initial_newline() in {
+                .Ok(_) then {},
+                .Error(e) then return Result[String].Error(e),
+            };
+        } else {
+            self.pos += 1;
+        };
+        while self.pos < self.len then {
+            let b = self.input[self.pos];
+            if b == '\'' then {
+                if multiline then {
+                    let mutable quotes = 0;
+                    while self.pos + quotes < self.len
+                        and self.input[self.pos + quotes] == '\'' and quotes < 5 then {
+                        quotes += 1;
+                    };
+                    if quotes >= 3 then {
+                        for _ in 3..<quotes then {
+                            out.push_byte('\'');
+                        };
+                        self.pos += quotes;
+                        return Result[String].Ok(out.to_string());
+                    };
+                    out.push_byte('\'');
+                    self.pos += 1;
+                } else {
+                    self.pos += 1;
+                    return Result[String].Ok(out.to_string());
+                };
+                continue;
+            };
+            if b == '\n' then {
+                if not multiline then {
+                    return self.syntax[String](self.pos, "newline in literal string");
+                };
+                out.push_byte('\n');
+                self.pos += 1;
+                continue;
+            };
+            if b == '\r' then {
+                if not multiline or self.pos + 1 >= self.len
+                    or self.input[self.pos + 1] != '\n' then {
+                    return self.syntax[String](self.pos, "invalid carriage return");
+                };
+                out.push_byte('\n');
+                self.pos += 2;
+                continue;
+            };
+            if b < UInt8(32) and b != '\t' or b == UInt8(127) then {
+                return self.syntax[String](self.pos, "control byte in string");
+            };
+            out.push_byte(b);
+            self.pos += 1;
+        };
+        return self.syntax[String](self.pos, "unterminated literal string");
+    };
+
+    parse_key_part(self): Result[String] = {
+        let start = self.pos;
+        let text = if self.pos + 2 < self.len and self.input[self.pos] == '"' then {
+            self.parse_basic_string(false)
+        } else if self.pos < self.len and self.input[self.pos] == '\'' then {
+            self.parse_literal_string(false)
+        } else {
+            while self.pos < self.len and is_toml_bare_key_byte(self.input[self.pos]) then {
+                self.pos += 1;
+            };
+            if self.pos == start then {
+                return self.syntax[String](start, "expected key");
+            };
+            Result[String].Ok(self.input.substring(start..<self.pos))
+        };
+        return when text in {
+            .Ok(key) then {
+                if key.count() > self.options.max_key_bytes() then {
+                    self.limit[String](start, "maximum key byte length exceeded")
+                } else if key.count() == 0 then {
+                    Result[String].Ok(key)
+                } else {
+                    Result[String].Ok(key)
+                }
+            },
+            .Error(e) then Result[String].Error(e),
+        };
+    };
+
+    parse_dotted_key(self): Result[List[String]] = {
+        let parts = List[String].new();
+        while true then {
+            self.skip_horizontal();
+            let part = self.parse_key_part() or return;
+            parts.push(part);
+            self.skip_horizontal();
+            if self.pos < self.len and self.input[self.pos] == '.' then {
+                self.pos += 1;
+                continue;
+            };
+            break;
+        };
+        return Result[List[String]].Ok(parts);
+    };
+
+    parse_integer(self, token: String, start: Int): Result[Int64] = {
+        let negative = token.count() > 0 and token[0] == '-';
+        let positive_sign = token.count() > 0 and token[0] == '+';
+        let body_start = if negative or positive_sign then 1 else 0;
+        if body_start == token.count() then {
+            return self.syntax[Int64](start, "invalid integer");
+        };
+        let mutable base: UInt64 = 10;
+        let mutable digit_start = body_start;
+        if not negative and not positive_sign and token.count() >= body_start + 2
+            and token[body_start] == '0' then {
+            let prefix = token[body_start + 1];
+            if prefix == 'x' or prefix == 'X' then {
+                base = 16;
+                digit_start += 2;
+            } else if prefix == 'o' or prefix == 'O' then {
+                base = 8;
+                digit_start += 2;
+            } else if prefix == 'b' or prefix == 'B' then {
+                base = 2;
+                digit_start += 2;
+            };
+        };
+        if digit_start == token.count() then {
+            return self.syntax[Int64](start, "invalid integer");
+        };
+        let mutable magnitude: UInt64 = 0;
+        let mutable previous_underscore = false;
+        let mutable digits = 0;
+        for i in digit_start..<token.count() then {
+            let b = token[i];
+            if b == '_' then {
+                if previous_underscore or digits == 0 or i + 1 == token.count() then {
+                    return self.syntax[Int64](start + i, "invalid integer underscore");
+                };
+                previous_underscore = true;
+                continue;
+            };
+            previous_underscore = false;
+            let digit = if is_toml_digit(b) then {
+                UInt64(b - '0')
+            } else if base == 16 and b >= 'a' and b <= 'f' then {
+                UInt64(b - 'a') + 10
+            } else if base == 16 and b >= 'A' and b <= 'F' then {
+                UInt64(b - 'A') + 10
+            } else {
+                return self.syntax[Int64](start + i, "invalid integer digit");
+            };
+            if digit >= base then {
+                return self.syntax[Int64](start + i, "integer digit outside base");
+            };
+            if magnitude > (UInt64.max_value() - digit) / base then {
+                return self.syntax[Int64](start, "integer outside signed 64-bit range");
+            };
+            magnitude = magnitude * base + digit;
+            digits += 1;
+        };
+        if base == 10 and digits > 1 and token[digit_start] == '0' then {
+            return self.syntax[Int64](start, "leading zero in decimal integer");
+        };
+        let limit = if negative then UInt64(Int64.max_value()) + UInt64(1)
+        else UInt64(Int64.max_value());
+        if magnitude > limit then {
+            return self.syntax[Int64](start, "integer outside signed 64-bit range");
+        };
+        if negative then {
+            if magnitude == UInt64(Int64.max_value()) + UInt64(1) then {
+                return Result[Int64].Ok(Int64.min_value());
+            };
+            return Result[Int64].Ok(0 - Int64(magnitude));
+        };
+        return Result[Int64].Ok(Int64(magnitude));
+    };
+
+    parse_float_token(self, token: String, start: Int): Result[Float64] = {
+        let mutable clean = StringBuilder.new(capacity = token.count());
+        let mutable previous_underscore = false;
+        let mutable digits_before = 0;
+        let mutable digits_after = 0;
+        let mutable exponent = false;
+        let mutable decimal = false;
+        let mutable exponent_digits = false;
+        for i in 0..<token.count() then {
+            let b = token[i];
+            if b == '_' then {
+                if previous_underscore or i == 0 or i + 1 == token.count() then {
+                    return self.syntax[Float64](start + i, "invalid float underscore");
+                };
+                let prev = token[i - 1];
+                let next = token[i + 1];
+                if not is_toml_digit(prev) or not is_toml_digit(next) then {
+                    return self.syntax[Float64](start + i, "invalid float underscore");
+                };
+                previous_underscore = true;
+                continue;
+            };
+            previous_underscore = false;
+            if is_toml_digit(b) then {
+                if exponent then {
+                    exponent_digits = true;
+                } else if decimal then {
+                    digits_after += 1;
+                } else {
+                    digits_before += 1;
+                };
+            } else if b == '.' then {
+                if decimal or exponent or i == 0 or i + 1 == token.count() then {
+                    return self.syntax[Float64](start + i, "invalid decimal point");
+                };
+                decimal = true;
+            } else if b == 'e' or b == 'E' then {
+                if exponent or digits_before == 0 then {
+                    return self.syntax[Float64](start + i, "invalid float exponent");
+                };
+                exponent = true;
+            } else if b == '+' or b == '-' then {
+                if i == 0 then {
+                    if token.count() == 1 then {
+                        return self.syntax[Float64](start, "invalid float sign");
+                    };
+                } else if not (token[i - 1] == 'e' or token[i - 1] == 'E') then {
+                    return self.syntax[Float64](start + i, "invalid float sign");
+                };
+            } else {
+                return self.syntax[Float64](start + i, "invalid float character");
+            };
+            clean.push_byte(b);
+        };
+        if not decimal and not exponent then {
+            return self.syntax[Float64](start, "expected float point or exponent");
+        };
+        if decimal and digits_before == 0 or decimal and digits_after == 0 then {
+            return self.syntax[Float64](start, "float requires digits around decimal point");
+        };
+        if exponent and not exponent_digits then {
+            return self.syntax[Float64](start, "float exponent requires digits");
+        };
+        let first_digit = if token[0] == '+' or token[0] == '-' then 1 else 0;
+        if digits_before > 1 and token[first_digit] == '0' then {
+            return self.syntax[Float64](start, "leading zero in float");
+        };
+        return when Float64.parse(clean.to_string()) in {
+            .Ok(value) then Result[Float64].Ok(value),
+            .Error(_) then self.syntax[Float64](start, "invalid TOML float"),
+        };
+    };
+
+    read_value_token(self): String = {
+        let start = self.pos;
+        while self.pos < self.len then {
+            let b = self.input[self.pos];
+            if b == ' ' and self.pos == start + 10 and self.pos + 8 < self.len
+                and self.input[start + 4] == '-' and self.input[start + 7] == '-'
+                and is_toml_digit(self.input[self.pos + 1])
+                and is_toml_digit(self.input[self.pos + 2])
+                and self.input[self.pos + 3] == ':' then {
+                self.pos += 1;
+                continue;
+            };
+            if b == ' ' or b == '\t' or b == '\n' or b == '\r'
+                or b == '#' or b == ',' or b == ']' or b == '}' then {
+                break;
+            };
+            self.pos += 1;
+        };
+        return self.input.substring(start..<self.pos);
+    };
+
+    parse_bare_value(self): Result[TomlValue] = {
+        let start = self.pos;
+        let token = self.read_value_token();
+        if token == "true" then {
+            return Result[TomlValue].Ok(TomlValue.Bool(true));
+        };
+        if token == "false" then {
+            return Result[TomlValue].Ok(TomlValue.Bool(false));
+        };
+        if token == "inf" or token == "+inf" then {
+            return Result[TomlValue].Ok(TomlValue.Float(Float64.inf()));
+        };
+        if token == "-inf" then {
+            return Result[TomlValue].Ok(TomlValue.Float(0.0 - Float64.inf()));
+        };
+        if token == "nan" or token == "+nan" then {
+            return Result[TomlValue].Ok(TomlValue.Float(Float64.nan()));
+        };
+        if token == "-nan" then {
+            let nan = Float64.nan();
+            return Result[TomlValue].Ok(
+                TomlValue.Float(Float64.from_bits(
+                    nan.to_bits() | (UInt64(1) << 63),
+                )),
+            );
+        };
+        if token.count() > 0 and is_toml_digit(token[0])
+            and (token.contains("-") or token.contains(":")) then {
+            return when parse_toml_datetime_value(token, start) in {
+                .Ok(value) then Result[TomlValue].Ok(TomlValue.DateTime(value)),
+                .Error(e) then Result[TomlValue].Error(e),
+            };
+        };
+        let base_integer = token.count() >= 2 and token[0] == '0'
+            and (token[1] == 'x' or token[1] == 'X'
+                or token[1] == 'o' or token[1] == 'O'
+                or token[1] == 'b' or token[1] == 'B');
+        if not base_integer and (token.contains(".") or token.contains("e")
+            or token.contains("E")) then {
+            return when self.parse_float_token(token, start) in {
+                .Ok(value) then Result[TomlValue].Ok(TomlValue.Float(value)),
+                .Error(e) then Result[TomlValue].Error(e),
+            };
+        };
+        return when self.parse_integer(token, start) in {
+            .Ok(value) then Result[TomlValue].Ok(TomlValue.Integer(value)),
+            .Error(e) then Result[TomlValue].Error(e),
+        };
+    };
+
+    parse_array(self, depth: Int): Result[TomlValue] = {
+        self.pos += 1;
+        let elements = List[TomlValue].new();
+        when self.skip_value_space() in {
+            .Ok(_) then {},
+            .Error(e) then return Result[TomlValue].Error(e),
+        };
+        if self.pos < self.len and self.input[self.pos] == ']' then {
+            self.pos += 1;
+            return Result[TomlValue].Ok(
+                TomlValue.Array(elements.to_frozen_list()),
+            );
+        };
+        while true then {
+            let value = self.parse_value(depth + 1) or return;
+            elements.push(value);
+            when self.skip_value_space() in {
+                .Ok(_) then {},
+                .Error(e) then return Result[TomlValue].Error(e),
+            };
+            if self.pos >= self.len then {
+                return self.syntax[TomlValue](self.pos, "unterminated array");
+            };
+            if self.input[self.pos] == ']' then {
+                self.pos += 1;
+                return Result[TomlValue].Ok(
+                    TomlValue.Array(elements.to_frozen_list()),
+                );
+            };
+            if self.input[self.pos] != ',' then {
+                return self.syntax[TomlValue](self.pos, "expected comma or ']'");
+            };
+            self.pos += 1;
+            when self.skip_value_space() in {
+                .Ok(_) then {},
+                .Error(e) then return Result[TomlValue].Error(e),
+            };
+            if self.pos < self.len and self.input[self.pos] == ']' then {
+                self.pos += 1;
+                return Result[TomlValue].Ok(
+                    TomlValue.Array(elements.to_frozen_list()),
+                );
+            };
+        };
+        return self.syntax[TomlValue](self.pos, "unterminated array");
+    };
+
+    parse_inline_table(self, depth: Int): Result[TomlValue] = {
+        self.pos += 1;
+        let root = toml_table(definition = 1);
+        self.skip_horizontal();
+        if self.pos < self.len and self.input[self.pos] == '}' then {
+            self.pos += 1;
+            return Result[TomlValue].Ok(freeze_toml_node(root));
+        };
+        while true then {
+            let key_position = self.pos;
+            let key = self.parse_dotted_key() or return;
+            self.skip_horizontal();
+            if self.pos >= self.len or self.input[self.pos] != '=' then {
+                return self.syntax[TomlValue](self.pos, "expected '='");
+            };
+            self.pos += 1;
+            self.skip_horizontal();
+            let value_start = self.pos;
+            let value = self.parse_value(depth + 1) or return;
+            for i in value_start..<self.pos then {
+                if self.input[i] == '\n' or self.input[i] == '\r' then {
+                    return self.syntax[TomlValue](i, "newline in inline table");
+                };
+            };
+            when self.insert_assignment(root, key, value, key_position) in {
+                .Ok(_) then {},
+                .Error(e) then return Result[TomlValue].Error(e),
+            };
+            self.skip_horizontal();
+            if self.pos >= self.len then {
+                return self.syntax[TomlValue](self.pos, "unterminated inline table");
+            };
+            if self.input[self.pos] == '}' then {
+                self.pos += 1;
+                return Result[TomlValue].Ok(freeze_toml_node(root));
+            };
+            if self.input[self.pos] != ',' then {
+                return self.syntax[TomlValue](self.pos, "expected comma or '}'");
+            };
+            self.pos += 1;
+            self.skip_horizontal();
+            if self.pos < self.len and self.input[self.pos] == '}' then {
+                return self.syntax[TomlValue](self.pos, "trailing comma in inline table");
+            };
+        };
+        return self.syntax[TomlValue](self.pos, "unterminated inline table");
+    };
+
+    parse_value(self, depth: Int): Result[TomlValue] = {
+        if depth > self.options.max_depth() then {
+            return self.limit[TomlValue](self.pos, "maximum nesting depth exceeded");
+        };
+        if self.pos >= self.len then {
+            return self.syntax[TomlValue](self.pos, "expected value");
+        };
+        let b = self.input[self.pos];
+        if b == '"' then {
+            let multiline = self.pos + 2 < self.len
+                and self.input[self.pos + 1] == '"' and self.input[self.pos + 2] == '"';
+            return when self.parse_basic_string(multiline) in {
+                .Ok(value) then Result[TomlValue].Ok(TomlValue.String(value)),
+                .Error(e) then Result[TomlValue].Error(e),
+            };
+        };
+        if b == '\'' then {
+            let multiline = self.pos + 2 < self.len
+                and self.input[self.pos + 1] == '\'' and self.input[self.pos + 2] == '\'';
+            return when self.parse_literal_string(multiline) in {
+                .Ok(value) then Result[TomlValue].Ok(TomlValue.String(value)),
+                .Error(e) then Result[TomlValue].Error(e),
+            };
+        };
+        if b == '[' then {
+            return self.parse_array(depth);
+        };
+        if b == '{' then {
+            return self.parse_inline_table(depth);
+        };
+        return self.parse_bare_value();
+    };
+
+    descend(
+        self,
+        current: TomlBuildNode,
+        path: List[String],
+        end: Int,
+        create_definition: Int,
+        position: Int,
+    ): Result[TomlBuildNode] = {
+        let mutable node = current;
+        for i in 0..<end then {
+            let key = path[i];
+            let child = when node.entries.get(key) in {
+                .Some(found) then found,
+                .None() then {
+                    let made = toml_table(definition = create_definition);
+                    node.entries.insert(key, made);
+                    made
+                },
+            };
+            if child.kind == 2 then {
+                when child.elements.last() in {
+                    .Some(last) then {
+                        node = last;
+                    },
+                    .None() then {
+                        return self.syntax[TomlBuildNode](
+                            position,
+                            "array-of-tables has no active element",
+                        );
+                    },
+                };
+            } else if child.kind == 0 then {
+                node = child;
+            } else {
+                return Result[TomlBuildNode].Error(
+                    TomlError(
+                        TomlErrorKind.TableConflict(),
+                        "key conflicts with an existing value",
+                        position,
+                    ),
+                );
+            };
+        };
+        return Result[TomlBuildNode].Ok(node);
+    };
+
+    insert_assignment(
+        self,
+        current: TomlBuildNode,
+        path: List[String],
+        value: TomlValue,
+        position: Int,
+    ): Result[Void] = {
+        if path.count() == 0 then {
+            return self.syntax[Void](position, "empty key");
+        };
+        if path.count() - 1 > self.options.max_depth() then {
+            return self.limit[Void](position, "maximum nesting depth exceeded");
+        };
+        let parent = self.descend(current, path, path.count() - 1, 2, position) or return;
+        let key = path[path.count() - 1];
+        if parent.entries.contains_key(key) then {
+            return Result[Void].Error(
+                TomlError(
+                    TomlErrorKind.DuplicateKey(),
+                    "key is already defined",
+                    position,
+                ),
+            );
+        };
+        parent.entries.insert(key, toml_scalar(value));
+        return Result[Void].Ok({});
+    };
+
+    select_table(
+        self,
+        root: TomlBuildNode,
+        path: List[String],
+        array_table: Bool,
+        position: Int,
+    ): Result[TomlBuildNode] = {
+        if path.count() == 0 or path.count() > self.options.max_depth() + 1 then {
+            return self.limit[TomlBuildNode](position, "maximum table depth exceeded");
+        };
+        let parent = self.descend(root, path, path.count() - 1, 0, position) or return;
+        let key = path[path.count() - 1];
+        if array_table then {
+            let array = when parent.entries.get(key) in {
+                .Some(existing) then {
+                    if existing.kind != 2 then {
+                        return Result[TomlBuildNode].Error(
+                            TomlError(
+                                TomlErrorKind.TableConflict(),
+                                "table conflicts with an existing value",
+                                position,
+                            ),
+                        );
+                    };
+                    existing
+                },
+                .None() then {
+                    let made = toml_array_table();
+                    parent.entries.insert(key, made);
+                    made
+                },
+            };
+            let item = toml_table(definition = 1);
+            array.elements.push(item);
+            return Result[TomlBuildNode].Ok(item);
+        };
+        return when parent.entries.get(key) in {
+            .Some(existing) then {
+                if existing.kind != 0 or existing.definition != 0 then {
+                    Result[TomlBuildNode].Error(
+                        TomlError(
+                            TomlErrorKind.TableConflict(),
+                            "table is already defined",
+                            position,
+                        ),
+                    )
+                } else {
+                    existing.definition = 1;
+                    Result[TomlBuildNode].Ok(existing)
+                }
+            },
+            .None() then {
+                let made = toml_table(definition = 1);
+                parent.entries.insert(key, made);
+                Result[TomlBuildNode].Ok(made)
+            },
+        };
+    };
+
+    parse_header(
+        self,
+        root: TomlBuildNode,
+    ): Result[TomlBuildNode] = {
+        let start = self.pos;
+        let array_table = self.pos + 1 < self.len and self.input[self.pos + 1] == '[';
+        self.pos += if array_table then 2 else 1;
+        let path = self.parse_dotted_key() or return;
+        self.skip_horizontal();
+        let needed = if array_table then 2 else 1;
+        if self.pos + needed > self.len then {
+            return self.syntax[TomlBuildNode](self.pos, "unterminated table header");
+        };
+        if self.input[self.pos] != ']' then {
+            return self.syntax[TomlBuildNode](self.pos, "expected ']'");
+        };
+        self.pos += 1;
+        if array_table then {
+            if self.pos >= self.len or self.input[self.pos] != ']' then {
+                return self.syntax[TomlBuildNode](self.pos, "expected ']]'");
+            };
+            self.pos += 1;
+        };
+        when self.finish_line() in {
+            .Ok(_) then {},
+            .Error(e) then return Result[TomlBuildNode].Error(e),
+        };
+        return self.select_table(root, path, array_table, start);
+    };
+
+    parse_document(self): Result[TomlValue] = {
+        if self.len > self.options.max_bytes() then {
+            return self.limit[TomlValue](0, "maximum document byte length exceeded");
+        };
+        let root = toml_table(definition = 1);
+        let mutable current = root;
+        when self.skip_document_space() in {
+            .Ok(_) then {},
+            .Error(e) then return Result[TomlValue].Error(e),
+        };
+        while self.pos < self.len then {
+            if self.input[self.pos] == '[' then {
+                current = self.parse_header(root) or return;
+            } else {
+                let key_position = self.pos;
+                let path = self.parse_dotted_key() or return;
+                self.skip_horizontal();
+                if self.pos >= self.len or self.input[self.pos] != '=' then {
+                    return self.syntax[TomlValue](self.pos, "expected '=' after key");
+                };
+                self.pos += 1;
+                self.skip_horizontal();
+                let value = self.parse_value(0) or return;
+                when self.finish_line() in {
+                    .Ok(_) then {},
+                    .Error(e) then return Result[TomlValue].Error(e),
+                };
+                when self.insert_assignment(current, path, value, key_position) in {
+                    .Ok(_) then {},
+                    .Error(e) then return Result[TomlValue].Error(e),
+                };
+            };
+            when self.skip_document_space() in {
+                .Ok(_) then {},
+                .Error(e) then return Result[TomlValue].Error(e),
+            };
+        };
+        return Result[TomlValue].Ok(freeze_toml_node(root));
+    };
+};
+
+private let freeze_toml_node(node: TomlBuildNode): TomlValue = {
+    if node.kind == 1 then {
+        return node.value.unwrap();
+    };
+    if node.kind == 2 then {
+        let values = List[TomlValue].new();
+        for item in node.elements then {
+            values.push(freeze_toml_node(item));
+        };
+        return TomlValue.Array(values.to_frozen_list());
+    };
+    let entries = Dict[String, TomlValue].new();
+    for pair in node.entries then {
+        entries.insert(pair.first, freeze_toml_node(pair.second));
+    };
+    return TomlValue.Table(entries.to_frozen_dict());
+};
+
+/// Parse a complete TOML document using the safe default resource ceilings.
+public let parse_toml(input: String): Result[TomlValue] = {
+    let options = TomlOptions.new() or return;
+    return parse_with_options(input, options);
+};
+
+/// Parse a complete TOML document with caller-selected resource ceilings.
+public let parse_with_options(input: String, options: TomlOptions): Result[TomlValue] = {
+    let parser = TomlParser.new(input, options);
+    return parser.parse_document();
+};

@@ -1,0 +1,166 @@
+using "std" { ... };
+
+/// Stable classifications for TOML failures.
+public type sendable TomlErrorKind {
+    InvalidOptions(),
+    InvalidSyntax(),
+    DuplicateKey(),
+    TableConflict(),
+    InvalidValue(),
+    LimitExceeded(),
+};
+
+/// A TOML failure with an immutable input position and diagnostic.
+public type sendable TomlError(
+    protected _kind: TomlErrorKind,
+    protected _detail: String,
+    protected _position: Int,
+);
+
+/// Construct and inspect TOML diagnostics.
+given TomlError {
+    /// Return the stable failure classification.
+    public kind(self): TomlErrorKind = self._kind;
+
+    /// Return the format-specific diagnostic.
+    public detail(self): String = self._detail;
+
+    /// Return the UTF-8 byte offset at which the failure occurred.
+    public position(self): Int = self._position;
+};
+
+/// Expose TOML failures through the standard error interface.
+given TomlError: Error {
+    /// Render the diagnostic with its UTF-8 byte position.
+    public message(self): String =
+        "TOML error at position \(self._position): \(self._detail)";
+
+    /// TOML errors do not wrap another error.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Expose the rendered TOML diagnostic as text.
+given TomlError: ToString {
+    /// Return the same text as `message`.
+    public to_string(self): String = self.message();
+};
+
+protected type sendable TomlDateTimeRep {
+    OffsetDateTime(text: String),
+    LocalDateTime(text: String),
+    LocalDate(text: String),
+    LocalTime(text: String),
+};
+
+/// A validated TOML offset date-time, local date-time, local date, or local time.
+public type sendable TomlDateTime(protected rep: TomlDateTimeRep);
+
+/// Validate and inspect TOML date-time values.
+given TomlDateTime {
+    /// Parse exactly one TOML date-time, local date, or local time value.
+    public parse(text: String): Result[TomlDateTime] =
+        parse_toml_datetime_value(text, 0);
+
+    /// Return the canonical TOML spelling of this value.
+    public to_string(self): String = when self.rep in {
+        .OffsetDateTime(text) then text,
+        .LocalDateTime(text) then text,
+        .LocalDate(text) then text,
+        .LocalTime(text) then text,
+    };
+
+    /// Return whether this value has an RFC 3339 UTC offset.
+    public is_offset_date_time(self): Bool = self.rep is .OffsetDateTime(_);
+
+    /// Return whether this is a local date-time without an offset.
+    public is_local_date_time(self): Bool = self.rep is .LocalDateTime(_);
+
+    /// Return whether this is a local calendar date.
+    public is_local_date(self): Bool = self.rep is .LocalDate(_);
+
+    /// Return whether this is a local time of day.
+    public is_local_time(self): Bool = self.rep is .LocalTime(_);
+};
+
+/// A frozen TOML value tree. A parsed document root is always a `Table`.
+public type sendable TomlValue {
+    String(value: String),
+    Integer(value: Int64),
+    Float(value: Float64),
+    Bool(value: Bool),
+    DateTime(value: TomlDateTime),
+    Array(elements: FrozenList[TomlValue]),
+    Table(entries: FrozenDict[String, TomlValue]),
+};
+
+/// Immutable resource ceilings for whole-document parsing.
+public type sendable TomlOptions(
+    protected _max_bytes: Int,
+    protected _max_depth: Int,
+    protected _max_key_bytes: Int,
+);
+
+/// Construct and inspect TOML parser ceilings.
+given TomlOptions {
+    /// Use finite defaults suitable for whole-document configuration parsing.
+    public new(
+        max_bytes: Int = 16777216,
+        max_depth: Int = 256,
+        max_key_bytes: Int = 1024,
+    ): Result[TomlOptions] = {
+        if max_bytes < 0 or max_depth < 0 or max_key_bytes < 0 then {
+            return Result[TomlOptions].Error(
+                TomlError(
+                    TomlErrorKind.InvalidOptions(),
+                    "TOML limits must be non-negative",
+                    0,
+                ),
+            );
+        };
+        return Result[TomlOptions].Ok(
+            TomlOptions(max_bytes, max_depth, max_key_bytes),
+        );
+    };
+
+    /// Return the maximum original UTF-8 document bytes.
+    public max_bytes(self): Int = self._max_bytes;
+
+    /// Return the maximum nested value depth.
+    public max_depth(self): Int = self._max_depth;
+
+    /// Return the maximum UTF-8 bytes in one decoded key segment.
+    public max_key_bytes(self): Int = self._max_key_bytes;
+
+    /// Select a different document byte ceiling.
+    public with_max_bytes(self, bytes: Int): Result[TomlOptions] =
+        TomlOptions.new(
+            max_bytes = bytes,
+            max_depth = self._max_depth,
+            max_key_bytes = self._max_key_bytes,
+        );
+
+    /// Select a different nested value depth ceiling.
+    public with_max_depth(self, depth: Int): Result[TomlOptions] =
+        TomlOptions.new(
+            max_bytes = self._max_bytes,
+            max_depth = depth,
+            max_key_bytes = self._max_key_bytes,
+        );
+
+    /// Select a different decoded key-segment byte ceiling.
+    public with_max_key_bytes(self, bytes: Int): Result[TomlOptions] =
+        TomlOptions.new(
+            max_bytes = self._max_bytes,
+            max_depth = self._max_depth,
+            max_key_bytes = bytes,
+        );
+};
+
+protected let toml_syntax_error(position: Int, detail: String): TomlError =
+    TomlError(TomlErrorKind.InvalidSyntax(), detail, position);
+
+protected let toml_limit_error(position: Int, detail: String): TomlError =
+    TomlError(TomlErrorKind.LimitExceeded(), detail, position);
+
+protected let toml_error_result[T: Any](error: TomlError): Result[T] =
+    Result[T].Error(error);

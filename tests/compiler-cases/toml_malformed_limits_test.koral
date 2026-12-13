@@ -1,0 +1,72 @@
+// EXPECT: duplicate_ok
+// EXPECT: conflict_ok
+// EXPECT: syntax_ok
+// EXPECT: bytes_ok
+// EXPECT: depth_ok
+// EXPECT: key_ok
+// EXPECT: options_ok
+// EXPECT: error_api_ok
+
+using "std/toml" { ... };
+using "std" { ... };
+
+let main(): Int = {
+    when parse_toml("a = 1\na = 2\n") in {
+        .Error(e) then if e is concrete: TomlError then {
+            if concrete.kind() is .DuplicateKey() then println("duplicate_ok")
+            else println("FAIL duplicate kind");
+        } else println("FAIL duplicate type"),
+        .Ok(_) then println("FAIL duplicate"),
+    };
+    when parse_toml("[a]\nx = 1\n[a]\ny = 2\n") in {
+        .Error(e) then if e is concrete: TomlError then {
+            if concrete.kind() is .TableConflict() then println("conflict_ok")
+            else println("FAIL conflict kind");
+        } else println("FAIL conflict type"),
+        .Ok(_) then println("FAIL conflict"),
+    };
+    when parse_toml("a = 01\n") in {
+        .Error(_) then println("syntax_ok"),
+        .Ok(_) then println("FAIL syntax"),
+    };
+    let small_bytes = TomlOptions.new(max_bytes = 2).unwrap();
+    when parse_with_options("a=1", small_bytes) in {
+        .Error(e) then if e is concrete: TomlError then {
+            if concrete.kind() is .LimitExceeded() then println("bytes_ok")
+            else println("FAIL bytes kind");
+        } else println("FAIL bytes type"),
+        .Ok(_) then println("FAIL bytes"),
+    };
+    let small_depth = TomlOptions.new(max_depth = 0).unwrap();
+    when parse_with_options("a = [[1]]\n", small_depth) in {
+        .Error(e) then if e is concrete: TomlError then {
+            if concrete.kind() is .LimitExceeded() then println("depth_ok")
+            else println("FAIL depth kind");
+        } else println("FAIL depth type"),
+        .Ok(_) then println("FAIL depth"),
+    };
+    let small_key = TomlOptions.new(max_key_bytes = 2).unwrap();
+    when parse_with_options("long = 1\n", small_key) in {
+        .Error(e) then if e is concrete: TomlError then {
+            if concrete.kind() is .LimitExceeded() then println("key_ok")
+            else println("FAIL key kind");
+        } else println("FAIL key type"),
+        .Ok(_) then println("FAIL key"),
+    };
+    when TomlOptions.new(max_bytes = -1) in {
+        .Error(e) then if e is concrete: TomlError then {
+            if concrete.kind() is .InvalidOptions() then println("options_ok")
+            else println("FAIL options kind");
+        } else println("FAIL options type"),
+        .Ok(_) then println("FAIL options"),
+    };
+    when parse_toml("a = nope\n") in {
+        .Error(e) then if e is concrete: TomlError then {
+            if concrete.position() >= 4 and concrete.detail().count() > 0
+                and concrete.to_string().contains("TOML error at position")
+                then println("error_api_ok") else println("FAIL error api");
+        } else println("FAIL error type"),
+        .Ok(_) then println("FAIL error api parse"),
+    };
+    return 0;
+};

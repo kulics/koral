@@ -1,0 +1,42 @@
+// EXPECT: values_ok
+// EXPECT: canonical_ok
+// EXPECT: roundtrip_ok
+// EXPECT: special_float_ok
+
+using "std/toml" { ... };
+using "std/math" { ... };
+using "std" { ... };
+
+let main(): Int = {
+    let text = "z = 9\nname = \"demo\"\nwhen = 1979-05-27T07:32:00Z\nvalues = [1, 2.5, true]\n[server]\nport = 80\n";
+    let value = parse_toml(text).unwrap();
+    when value in {
+        .Table(entries) then {
+            if entries.contains_key("z") and entries.contains_key("server")
+                and entries.contains_key("values") then {
+                println("values_ok");
+            } else {
+                println("FAIL values");
+            };
+        },
+        _ then println("FAIL root"),
+    };
+    let rendered = to_toml(value).unwrap();
+    if rendered == "name = \"demo\"\nvalues = [1, 2.5, true]\nwhen = 1979-05-27T07:32:00Z\nz = 9\n\n[server]\nport = 80\n" then {
+        println("canonical_ok");
+    } else {
+        println("FAIL canonical: " + rendered);
+    };
+    let again = to_toml(parse_toml(rendered).unwrap()).unwrap();
+    if again == rendered then println("roundtrip_ok") else println("FAIL roundtrip");
+
+    let specials = parse_toml("p = inf\nn = -inf\nq = nan\nr = -nan\n").unwrap();
+    let special_text = to_toml(specials).unwrap();
+    if special_text == "n = -inf\np = inf\nq = nan\nr = -nan\n" then {
+        println("special_float_ok");
+    } else {
+        println("FAIL special: " + special_text);
+    };
+    return 0;
+};
+
