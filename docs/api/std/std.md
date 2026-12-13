@@ -4038,12 +4038,37 @@ given Rune {
     public is_alphabetic(self): Bool;
     /// Unicode number predicate (Python `str.isnumeric`: the `N*` categories).
     public is_numeric(self): Bool;
+    /// Return whether the rune is in a Unicode Letter (`L*`) category.
+    /// Equivalent to `is_alphabetic`.
+    public is_letter(self): Bool;
+    /// Return whether the rune is in a Unicode Mark (`M*`) category.
+    public is_mark(self): Bool;
+    /// Return whether the rune is in a Unicode Number (`N*`) category.
+    /// Equivalent to `is_numeric`.
+    public is_number(self): Bool;
+    /// Return whether the rune is in a Unicode Punctuation (`P*`) category.
+    public is_punctuation(self): Bool;
+    /// Return whether the rune is in a Unicode Symbol (`S*`) category.
+    public is_symbol(self): Bool;
+    /// Return whether the rune is in a Unicode Separator (`Z*`) category.
+    public is_separator(self): Bool;
+    /// Return whether the rune is in the Unicode Titlecase Letter (`Lt`)
+    /// category.
+    public is_titlecase(self): Bool;
     /// Unicode letter-or-number predicate (Python `str.isalnum`).
     public is_alphanumeric(self): Bool;
     /// Unicode uppercase predicate (Python `str.isupper`: cased and upper).
     public is_uppercase(self): Bool;
     /// Unicode lowercase predicate (Python `str.islower`: cased and lower).
     public is_lowercase(self): Bool;
+    /// Return whether the rune has Unicode cased-letter behavior (uppercase,
+    /// lowercase, or titlecase), including cased derived-property letters
+    /// outside the `L*` categories.
+    public is_cased(self): Bool;
+    /// Return whether the rune is printable according to the Unicode
+    /// character database: controls, formatting characters, unassigned
+    /// scalars, and separators other than ASCII space are not printable.
+    public is_printable(self): Bool;
     /// Return whether the code point is a valid Unicode scalar value: at most
     /// U+10FFFF and not a surrogate.
     public is_valid(self): Bool;
@@ -4356,6 +4381,9 @@ given String {
     public count(self): Int;
     /// Whether the string is empty.
     public is_empty(self): Bool;
+    /// Whether the string is empty or consists entirely of Unicode
+    /// `White_Space` runes. This is the all-whitespace counterpart of `trim`.
+    public is_blank(self): Bool;
     /// Borrow the window's bytes; `count()` bytes are readable from the
     /// returned pointer. NOT null-terminated -- pass a `CString` when the C
     /// side expects a NUL-terminated `char*`. Valid while the string lives.

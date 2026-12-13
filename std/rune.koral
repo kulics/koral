@@ -16,6 +16,7 @@ let unsafe foreign __koral_rune_is_alpha(cp: UInt32): Int32;
 let unsafe foreign __koral_rune_is_numeric(cp: UInt32): Int32;
 let unsafe foreign __koral_rune_is_upper(cp: UInt32): Int32;
 let unsafe foreign __koral_rune_is_lower(cp: UInt32): Int32;
+let unsafe foreign __koral_rune_properties(cp: UInt32): UInt32;
 
 /// A Unicode code point from U+0000 to U+10FFFF, possibly invalid when built
 /// with `from_uint32_unchecked`.
@@ -72,15 +73,8 @@ given Rune {
 
     /// Return whether the rune has the Unicode `White_Space` property
     /// (the set behind `String.trim`/`trim_start`/`trim_end`).
-    public is_whitespace(self): Bool = {
-        let cp = self.value;
-        if cp < 128 then {
-            return cp == 32 or (cp >= 9 and cp <= 13); // Space, TAB..CR
-        };
-        return cp == 133 or cp == 160 or cp == 5760
-            or (cp >= 8192 and cp <= 8202)
-            or cp == 8232 or cp == 8233 or cp == 8239 or cp == 8287
-            or cp == 12288;
+    public is_whitespace(self): Bool = unsafe {
+        (__koral_rune_properties(self.value) & UInt32(2048)) != UInt32(0)
     };
 
     /// Return whether the rune is an ASCII letter (A-Z, a-z).
@@ -178,6 +172,44 @@ given Rune {
     /// Unicode number predicate (Python `str.isnumeric`: the `N*` categories).
     public is_numeric(self): Bool = unsafe { __koral_rune_is_numeric(self.value) == 1 };
 
+    /// Return whether the rune is in a Unicode Letter (`L*`) category.
+    /// Equivalent to `is_alphabetic`.
+    public is_letter(self): Bool = unsafe {
+        (__koral_rune_properties(self.value) & UInt32(1)) != UInt32(0)
+    };
+
+    /// Return whether the rune is in a Unicode Mark (`M*`) category.
+    public is_mark(self): Bool = unsafe {
+        (__koral_rune_properties(self.value) & UInt32(2)) != UInt32(0)
+    };
+
+    /// Return whether the rune is in a Unicode Number (`N*`) category.
+    /// Equivalent to `is_numeric`.
+    public is_number(self): Bool = unsafe {
+        (__koral_rune_properties(self.value) & UInt32(4)) != UInt32(0)
+    };
+
+    /// Return whether the rune is in a Unicode Punctuation (`P*`) category.
+    public is_punctuation(self): Bool = unsafe {
+        (__koral_rune_properties(self.value) & UInt32(8)) != UInt32(0)
+    };
+
+    /// Return whether the rune is in a Unicode Symbol (`S*`) category.
+    public is_symbol(self): Bool = unsafe {
+        (__koral_rune_properties(self.value) & UInt32(16)) != UInt32(0)
+    };
+
+    /// Return whether the rune is in a Unicode Separator (`Z*`) category.
+    public is_separator(self): Bool = unsafe {
+        (__koral_rune_properties(self.value) & UInt32(32)) != UInt32(0)
+    };
+
+    /// Return whether the rune is in the Unicode Titlecase Letter (`Lt`)
+    /// category.
+    public is_titlecase(self): Bool = unsafe {
+        (__koral_rune_properties(self.value) & UInt32(64)) != UInt32(0)
+    };
+
     /// Unicode letter-or-number predicate (Python `str.isalnum`).
     public is_alphanumeric(self): Bool = self.is_alphabetic() or self.is_numeric();
 
@@ -186,6 +218,20 @@ given Rune {
 
     /// Unicode lowercase predicate (Python `str.islower`: cased and lower).
     public is_lowercase(self): Bool = unsafe { __koral_rune_is_lower(self.value) == 1 };
+
+    /// Return whether the rune has Unicode cased-letter behavior (uppercase,
+    /// lowercase, or titlecase), including cased derived-property letters
+    /// outside the `L*` categories.
+    public is_cased(self): Bool = unsafe {
+        (__koral_rune_properties(self.value) & UInt32(512)) != UInt32(0)
+    };
+
+    /// Return whether the rune is printable according to the Unicode
+    /// character database: controls, formatting characters, unassigned
+    /// scalars, and separators other than ASCII space are not printable.
+    public is_printable(self): Bool = unsafe {
+        (__koral_rune_properties(self.value) & UInt32(1024)) != UInt32(0)
+    };
 
     /// Return whether the code point is a valid Unicode scalar value: at most
     /// U+10FFFF and not a surrogate.
