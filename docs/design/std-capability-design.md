@@ -1,6 +1,6 @@
 # Koral 标准库能力规划
 
-> **Status**：P0 completed；P1-A / P1-B implemented and API-stabilized · 2026-12-13
+> **Status**：P0/P1 completed；post-P1 API extensions implemented and stabilized；P2 in progress · 2026-12-13
 > **范围**：标准库面向 Go / Python 式“自带电池”目标的能力边界、成熟度判据与 P0–P2 顺序。
 > **对应实现**：[std-capability-implementation.md](../implementation/std-capability-implementation.md)
 >（P0 的 PR-0–PR-6 已收口；自动 manifest/prose 校验与自动准入闸门延期，后续公开面仍独立审核）。
@@ -28,10 +28,16 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
   的 P1/A-B 主干已实施；原始公开 API 设计继续记录在
   [`p1-network-api-design.md`](p1-network-api-design.md)，实施/验收细节记录在
   [`std-capability-implementation.md`](../implementation/std-capability-implementation.md)。
-- 已完成的跨模块纵向链路覆盖 deadline DNS、TLS、HTTP client/server、HTTP router、
+- 已完成的 P1 跨模块纵向链路覆盖 deadline DNS、TLS client、HTTP/1.1 client/server、
   response convenience factory、流式 JSON/body 与显式结构化日志字段。
-- HTTP/2、WebSocket、gRPC、cookie jar、自动 redirect/proxy/compression、TLS server、
-  以及 P2 数据与开发工具面仍明确不在当前实现范围。
+- P1 原始验收范围已经收口。原 P1 之外的 redirect、CookieJar、proxy、TLS/HTTPS
+  server、mTLS、client certificate、session policy、router pattern/middleware、
+  CSV streaming、IDNA、MIME extended/sniff 与 `std/compress` 也已实现并完成 API
+  stabilization；它们在成熟度与平台状态上仍按独立能力核验。
+- P1 的三平台 runtime 验证与这些扩展的跨平台 parity 继续独立跟踪。当前 `std/compress`
+  在 Windows、部分 TLS session/cache 能力在 macOS/Windows 明确返回
+  `Unsupported`，不伪装成功。
+- HTTP/2、WebSocket、gRPC、ORM/数据库、GUI、邮件/FTP 等仍不属于当前计划。
 
 ## 背景
 
@@ -63,11 +69,11 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 | 系统 IO / OS / proc | 强 | API-1 已统一系统错误；net resolver 亦返回结构化错误 |
 | 并发运行时 | 强 | `Task[T]` / `Thread[T]`、typed result、multi-waiter 与 `TaskScope` 已完成；统一 cancel/TaskLocal 仍未纳入 |
 | socket 网络 | 强 | deadline DNS、TCP/Unix/UDP 与 reactor 已可组合 |
-| 应用网络 | P1 已实施 | URL、TLS client、HTTP/1.1 client/server/router、MIME/multipart 已落地；仍不含 HTTP/2、WebSocket 等 |
-| 数据格式 | P1 已增强 | JSON token streaming、Base64/Hex streaming 与统一错误位置/限额已落地；CSV streaming 仍按消费者需求延期 |
+| 应用网络 | P1 + 扩展已实施 | URL/IDNA、TLS client/server、HTTP/1.1 client/server、redirect/cookie/proxy、router/middleware、MIME/multipart 已落地；HTTP/2、WebSocket 等仍暂缓 |
+| 数据格式 | P1/P2 已增强 | JSON、CSV、Base64、Hex streaming 与统一错误位置/限额已落地；gzip/deflate 已落地，归档与配置格式仍缺 |
 | 密码学 | P1 最小集合已实施 | SHA-256、HMAC-SHA-256、常量时间比较与安全 TLS backend；其余算法暂不扩面 |
 | 开发者体验 | 已补齐核心 | `std/testing`、`std/cli`、结构化日志与全链验证已落地；benchmark/trace/metrics 仍属 P2 |
-| 扩展类型 | 部分缺失 | BigInt / Decimal / Rational、压缩与归档、配置格式尚无 |
+| 扩展类型 | 部分缺失 | `std/compress` 已落地；BigInt / Decimal / Rational、归档与配置格式仍缺 |
 
 ## 目标
 
@@ -394,8 +400,10 @@ API 审核结果；实施已按独立小批次完成并继续通过 API stabiliz
    - generic `TlsConnection[T: Reader and Writer]` 支持短读/短写、deadline handshake、
      ALPN 与 leaf-first peer chain cache。`close` / `into_inner` 要求 timeout，
      graceful `close_notify`；Drop 仅释放 native state。
-   - macOS、Linux、Windows 分别接入平台 TLS backend；公开 API 不提供关闭验证、
-     insecure escape hatch、TLS server、client certificate 或 session reuse。
+   - P1 公开 API 不提供关闭验证或 insecure escape hatch；后续扩展已加入
+     `TlsIdentity` / `TlsPrivateKey`、`TlsAcceptor`、mTLS client auth、client
+     certificate、session cache/ticket policy。backend 不支持的 session/cache 功能
+     返回 `Unsupported`。
 
 4. **`std/http`**
    - `HttpMethod` 实现 `Parseable`；`HttpHeaders.get` 固定首个 match，
@@ -408,8 +416,10 @@ API 审核结果；实施已按独立小批次完成并继续通过 API stabiliz
    - server 覆盖 fixed/chunked request/response、Expect、205 framing、keep-alive、
      `Connection: close` 与 graceful shutdown。请求 handler 只能显式使用
      `HttpServerRequest` 的 peer、request id 与 request accessors。
-   - `HttpRouter` 是独立 transport-neutral router，支持 exact method/literal route、
-     `route_any`、404 与带 `Allow` 的 405；不含 wildcard、regex 或 path parameter。
+   - P1 的 `HttpRouter` 覆盖 exact method/literal route、404 与 405；post-P1 已扩展
+     `:param`、terminal `*wildcard`、immutable middleware snapshot。regex 路由仍不做。
+   - post-P1 client API 已增加显式 redirect policy、CookieJar、HTTP/HTTPS proxy、
+     memory-body replay 与 opt-in gzip/deflate response decoding。
 
 5. **`std/json`**
    - 保留 `JsonValue` / `Parseable` 整树 API，新增 token streaming
@@ -438,13 +448,14 @@ API 审核结果；实施已按独立小批次完成并继续通过 API stabiliz
      safe random 继续只由 `std/rand.secure_random` 提供。
 
 8. **`std/mime`**
-   - `MediaType`、`ContentDisposition`、`Cookie`、`SetCookie` 都实现
-     `std/text.Parseable`，继续复用既有 parse method。
+   - `MediaType`、`ContentDisposition` 实现 `std/text.Parseable`；`Cookie` /
+     `SetCookie` 是 HTTP 语义值，canonical type 与唯一 parser 已归 `std/http`。
    - multipart reader/writer 保持 4 KiB chunk、固定 header/preamble limits、
      one-active-part、`next_part` drain、close/finish 幂等与 Drop contract。
    - reader 与 writer 的 `new(..., boundary)` 都返回 `Result`；非法 boundary 返回
      position 0 的 `MimeError`。syntax/framing/header/delimiter failure 返回累计 consumed
      input position 的 `MimeError`，wrapped Reader/Writer error 原样保留。
+   - post-P1 已增加 RFC 2231 extended/continuation parameter 与 MIME sniff API。
 
 原始实施能力顺序：
 
@@ -454,7 +465,8 @@ API 审核结果；实施已按独立小批次完成并继续通过 API stabiliz
 3. `std/tls`：证书链、主机校验、ALPN、Reader/Writer 组合；底层可替换。
 4. `std/http`：先 HTTP/1.1 client/server；Request/Response、headers、body Reader、
    timeout、连接复用。
-5. `std/mime`：content type、multipart/form-data、cookie/header 编解码。
+5. `std/mime`：content type、multipart/form-data；Cookie / Set-Cookie 由
+   `std/http` 作为 HTTP 语义值拥有并解析。
 6. `std/log`：结构化字段、级别、sink；请求上下文由字段显式传递。
 
 `std/crypto` 与 `std/mime` 属于 P1-B，不阻塞
@@ -475,8 +487,8 @@ HTTP/1.1 client/server、`std/json` token streaming 与 `std/log`。
 
 #### P1 收口与后续处置
 
-上一轮建议补充的 P1 功能按当前实现收口如下；没有列入 P1 验收主链的能力不视为
-遗漏，必须等独立消费者和 API 审核成立后再推进。
+P1 原始范围与后续补充能力按当前实现收口如下；post-P1 能力已经实施的不再写作
+“未来缺口”，但仍以各自的成熟度和平台 parity 独立记录。
 
 | 能力 | 当前结果 | 后续处置 |
 |---|---|---|
@@ -495,8 +507,10 @@ HTTP/1.1 client/server、`std/json` token streaming 与 `std/log`。
 | MIME RFC 2231 / MIME sniffing | 已实施（post-P1） | extended/continuation parameter 与 byte-sniff API |
 | URL IDNA / 自动 canonicalization | IDNA 已实施；自动 canonicalization 仍舍弃 | IDNA conversion 保持显式，不改变 URL equality 或存储 spelling |
 
-因此，P1 当前需要收口的是实现记录与状态同步，不再把上述明确延期项反复列为“P1
-缺失”。P1 API 的下一次扩展必须按单项公开 API 提案处理，而不是从既有模块名隐式扩面。
+P1 的原始完成门槛已经满足，公开 API 已完成 stabilization；当前收尾工作只剩
+平台 runtime 验证与实现记录同步，不再存在 P1 公开签名缺口。上表中的 post-P1
+能力有独立设计与 API 稳定化结果，但仍需分别判断其 M2/M3 成熟度，不能因为实现
+存在就自动宣布三平台电池级完成。
 
 #### 模块源码组织
 
@@ -512,15 +526,25 @@ entry file 负责完整 local closure；package-local sharing 使用 `protected`
 
 ### P2：日常开发电池
 
-在 P1 纵向链路稳定后补充：
+P1 纵向链路已稳定，P2 按下面的组合价值和依赖顺序推进：
 
-- gzip/deflate 已实施；继续补 tar、zip；
-- TOML 优先，随后按真实需求评估 YAML / XML；
-- BigInt、Decimal / Rational；
-- Unicode normalization / casefold、regex Unicode property、locale；
-- metrics hook、trace span 与日志导出接口；
-- 小型文件监听 / 事件通知的统一面（已有 runtime poller 时再评估公开 API）；
-- 标准 benchmark 报告与比较工具。
+| 优先级 | 能力 | 当前状态 | 下一步 / 成熟度要求 |
+|---|---|---|---|
+| P2-A | TOML | 缺失 | 最小 `TomlValue` / `TomlError(position)` / parse-render API；先找到两个真实配置消费者 |
+| P2-A | tar / zip | 缺失 | 先 tar，zip 复用 `std/compress`；冻结路径穿越、权限、symlink、总输出限额 |
+| P2-A | BigInt | 缺失 | 先加入精确整数与 Parseable/ToString/arith/bitwise；再由真实场景决定 Decimal/Rational |
+| P2-B | Unicode normalization / casefold / regex properties | 缺失 | 建立 `std/text` Unicode policy 与稳定 Unicode version；locale 单独审查 |
+| P2-B | metrics / trace span / exporter | 缺失 | 复用显式 sink/exporter 模式，不引入隐式 global/TaskLocal context |
+| P2-C | benchmark report / comparison | 当前跳过 | 性能基线决定后再设计结构化结果与跨运行比较；当前不启动该 API |
+| P2-C | file watch / event notification | 待需求 | 仅在现有 poller 可复用且有跨平台事件语义时设计；包含 overflow/rename/close |
+| P2-C | Decimal / Rational | 待需求 | 依赖精度、scale、rounding、转换与真实消费者，不与 BigInt 同 PR 冻结 |
+| P2-C | YAML / XML / locale | 暂缓 | 只在工具链或样例出现至少两个独立需求后审查 |
+
+`std/compress` 已完成 API 与 macOS/Linux zlib 实现，但 Windows 目前显式
+`Unsupported`；因此 gzip/deflate 不计为三平台 M2，tar/zip 的跨平台规划也不能绕开
+这一边界。`std/tls` server/client-certificate API 同理按当前 backend parity 判断，
+不能仅以类型可编译替代目标平台 runtime 验证。性能基线与 benchmark API 在当前阶段
+均不阻塞 P2-A 的 TOML、归档、BigInt。
 
 P2 不按包名照搬 Python。一个包只有在 Koral 的真实样例或工具链至少形成两个使用场景后，
 才提升到 std。
@@ -760,7 +784,8 @@ Koral 应先通过 HTTP/HTTPS 纵向链路建立 API 设计反馈，再扩张 P2
 
 ## 实施
 
-P0 与 P1-A/P1-B 已完成；本文继续承载后续 P2 规划与已完成阶段的状态入口。
+P0 与 P1-A/P1-B 已完成；post-P1 TLS/HTTP/codec/URL/MIME 扩展也已完成 API
+stabilization。本文继续承载 P2 状态与已完成阶段的入口。
 PR-0–PR-6 是已实施或已明确延期并收口的 P0 项；P1 的 URL、TLS、HTTP、JSON、
 log、crypto 与 MIME 已通过独立 API 审核、实现、stabilization 与验证。
 后续公开面仍按独立 API 审核实施，不从既有 API 隐式夹带其它公开面。
