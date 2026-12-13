@@ -11,8 +11,7 @@ Import the module with `using "std/base64" { ... };`.
 
 ## Free Functions
 ```koral
-/// Encode bytes as standard base64 text (alphabet `+/`, `=` padded to a
-/// multiple of four characters). Never fails.
+/// Encode bytes with the standard padded RFC 4648 alphabet.
 public let encode_base64(bytes: []UInt8): String;
 
 /// Encode bytes as URL-safe base64 text (alphabet `-_`). `padding = true`
@@ -20,10 +19,7 @@ public let encode_base64(bytes: []UInt8): String;
 /// `base64.RawURLEncoding`, the JOSE/JWT spelling. Never fails.
 public let encode_base64_url(bytes: []UInt8, padding: Bool = true): String;
 
-/// Decode standard base64 text (alphabet `+/`) back to bytes. Strict: the
-/// length must be a multiple of four, padding only at the tail, every other
-/// character must be in the alphabet, and the discarded bits before padding
-/// must be zero (RFC 4648 §3.5 canonical form).
+/// Decode standard padded RFC 4648 base64 text.
 public let decode_base64(s: String): Result[List[UInt8]];
 
 /// Decode URL-safe base64 text (alphabet `-_`) back to bytes. Strict, the
@@ -39,34 +35,19 @@ public let decode_base64_url(s: String): Result[List[UInt8]];
 
 ## Types
 ```koral
-/// A base64 decoding failure at an encoded-input byte offset.
-public type sendable Base64Error(public detail: String, public position: Int);
-
-/// A streaming base64 decoder. Each read consumes encoded bytes from the
-/// wrapped Reader and emits decoded bytes without retaining the whole input.
+/// A streaming base64 decoder over a byte reader.
 public type mutable Base64Decoder[R: Reader];
 
 /// A streaming base64 encoder. `flush` writes complete groups; `finish`
 /// emits the partial final group and then flushes the wrapped Writer.
 public type mutable Base64Encoder[W: Writer];
+
+/// A base64 decoding failure at an encoded-input byte offset.
+public type sendable Base64Error(public detail: String, public position: Int);
 ```
 
 ## Given Implementations
 ```koral
-/// Exposes Base64Error through the standard error surface.
-given Base64Error: Error {
-    /// Return the codec diagnostic.
-    public message(self): String;
-    /// A syntax error has no wrapped cause.
-    public source(self): Option[Error];
-};
-
-/// Formats a base64 decoding failure.
-given Base64Error: ToString {
-    /// Return the same diagnostic as `message`.
-    public to_string(self): String;
-};
-
 /// Creates standard and URL-safe Base64Decoder values.
 given[R: Reader] Base64Decoder[R] {
     /// Decode canonical standard-alphabet, padded base64.
@@ -111,4 +92,18 @@ given[W: Writer] Base64Encoder[W]: Writer {
 
 /// Prevent silently dropping a pending base64 tail.
 given[W: Writer] Base64Encoder[W]: Drop {};
+
+/// Exposes Base64Error through the standard error surface.
+given Base64Error: Error {
+    /// Return the codec diagnostic.
+    public message(self): String;
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error];
+};
+
+/// Formats a base64 decoding failure.
+given Base64Error: ToString {
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String;
+};
 ```

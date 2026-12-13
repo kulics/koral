@@ -1,0 +1,272 @@
+using "std" { ... };
+using "std/http" { HttpBody, HttpHeaders };
+using "std/io" { IoError, Reader, Writer };
+/// A MIME value or header parsing failure.
+public type sendable MimeError(public detail: String, public position: Int);
+
+/// Exposes MIME syntax failures through the standard error surface.
+given MimeError: Error {
+    /// Return the MIME parsing diagnostic.
+    public message(self): String = self.detail;
+    /// MIME syntax failures do not wrap another error.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Formats MIME syntax failures as their diagnostic text.
+given MimeError: ToString {
+    /// Return the MIME parsing diagnostic.
+    public to_string(self): String = self.detail;
+};
+
+/// An immutable MIME media type and its case-insensitive parameters.
+public type sendable MediaType(
+    protected _type_name: String,
+    protected _subtype: String,
+    protected _parameters: FrozenList[Pair[String, String]],
+);
+
+/// An immutable MIME Content-Disposition value.
+public type sendable ContentDisposition(
+    protected _disposition: String,
+    protected _parameters: FrozenList[Pair[String, String]],
+);
+
+/// A single `Cookie` request-header name/value pair.
+public type sendable Cookie(protected _name: String, protected _value: String);
+
+/// An immutable `Set-Cookie` response-header value.
+public type sendable SetCookie(
+    protected _name: String,
+    protected _value: String,
+    protected _attributes: FrozenList[Pair[String, Option[String]]],
+);
+
+protected let mime_error(detail: String, position: Int): MimeError =
+    MimeError(detail, position);
+
+protected let is_mime_ows(value: UInt8): Bool = value == 9 or value == 32;
+
+protected let trim_mime_ows(text: String): String = {
+    let bytes = text.as_bytes();
+    let mutable start = 0;
+    let mutable end = bytes.count();
+    while start < end and is_mime_ows(bytes[start]) then {
+        start += 1;
+    };
+    while end > start and is_mime_ows(bytes[end - 1]) then {
+        end -= 1;
+    };
+    return text.substring(start..<end);
+};
+
+protected let is_token_byte(value: UInt8): Bool = {
+    if value >= 65 and value <= 90 then {
+        return true;
+    };
+    if value >= 97 and value <= 122 then {
+        return true;
+    };
+    if value >= 48 and value <= 57 then {
+        return true;
+    };
+    return value == 33 or value == 35 or value == 36 or value == 37 or value == 38 or value == 39 or value == 42 or value == 43 or value == 45 or value == 46 or value == 94 or value == 95 or value == 96 or value == 124 or value == 126;
+};
+
+protected let valid_token(text: String): Bool = {
+    let bytes = text.as_bytes();
+    if bytes.count() == 0 then {
+        return false;
+    };
+    for value in bytes then {
+        if not is_token_byte(value) then {
+            return false;
+        };
+    };
+    return true;
+};
+
+protected let valid_field_text(text: String): Bool = {
+    for value in text.as_bytes() then {
+        if (value < 32 and value != 9) or value == 127 then {
+            return false;
+        };
+    };
+    return true;
+};
+
+protected let skip_ows(text: String, mutable at: Int): Int = {
+    let bytes = text.as_bytes();
+    while at < bytes.count() and is_mime_ows(bytes[at]) then {
+        at += 1;
+    };
+    return at;
+};
+
+protected let token_end(text: String, at: Int): Int = {
+    let bytes = text.as_bytes();
+    let mutable end = at;
+    while end < bytes.count() and is_token_byte(bytes[end]) then {
+        end += 1;
+    };
+    return end;
+};
+
+protected let parse_token_at(
+    text: String,
+    at: Int,
+    what: String,
+): Result[Pair[String, Int]] = {
+    let end = token_end(text, at);
+    if end == at then {
+        return Result[Pair[String, Int]].Error(
+            mime_error("invalid \(what): expected token", at),
+        );
+    };
+    return Result[Pair[String, Int]].Ok(
+        Pair[String, Int](text.substring(at..<end), end),
+    );
+};
+
+protected let parse_quoted_at(text: String, at: Int): Result[Pair[String, Int]] = {
+    let bytes = text.as_bytes();
+    let mutable pos = at + 1;
+    let out = StringBuilder.new();
+    while pos < bytes.count() then {
+        let value = bytes[pos];
+        if value == 34 then {
+            return Result[Pair[String, Int]].Ok(
+                Pair[String, Int](out.to_string(), pos + 1),
+            );
+        };
+        if value == 92 then {
+            if pos + 1 >= bytes.count() then {
+                return Result[Pair[String, Int]].Error(
+                    mime_error("invalid quoted-string: trailing escape", pos),
+                );
+            };
+            let escaped = bytes[pos + 1];
+            if (escaped < 32 and escaped != 9) or escaped == 127 then {
+                return Result[Pair[String, Int]].Error(
+                    mime_error("invalid quoted-string escape: control byte", pos + 1),
+                );
+            };
+            out.push_byte(escaped);
+            pos += 2;
+            continue;
+        };
+        if (value < 32 and value != 9) or value == 127 then {
+            return Result[Pair[String, Int]].Error(
+                mime_error("invalid quoted-string: control byte", pos),
+            );
+        };
+        out.push_byte(value);
+        pos += 1;
+    };
+    return Result[Pair[String, Int]].Error(
+        mime_error("invalid quoted-string: missing closing quote", at),
+    );
+};
+
+protected let parse_parameter_value(text: String, at: Int): Result[Pair[String, Int]] = {
+    if at >= text.count() then {
+        return Result[Pair[String, Int]].Error(
+            mime_error("invalid MIME parameter: missing value", at),
+        );
+    };
+    if text.as_bytes()[at] == 34 then {
+        return parse_quoted_at(text, at);
+    };
+    return parse_token_at(text, at, "MIME parameter value");
+};
+
+protected let find_parameter(
+    parameters: List[Pair[String, String]],
+    name: String,
+): Option[String] = {
+    let lower = name.to_ascii_lowercase();
+    for pair in parameters then {
+        if pair.first.to_ascii_lowercase() == lower then {
+            return Option[String].Some(pair.second);
+        };
+    };
+    return Option[String].None();
+};
+
+protected let contains_parameter(
+    parameters: List[Pair[String, String]],
+    name: String,
+): Bool =
+    find_parameter(parameters, name).is_some();
+
+protected let parse_parameters(
+    text: String,
+    mutable at: Int,
+    what: String,
+): Result[List[Pair[String, String]]] = {
+    let out = List[Pair[String, String]].new();
+    let bytes = text.as_bytes();
+    while true then {
+        at = skip_ows(text, at);
+        if at == bytes.count() then {
+            return Result[List[Pair[String, String]]].Ok(out);
+        };
+        if bytes[at] != 59 then {
+            return Result[List[Pair[String, String]]].Error(
+                mime_error("invalid \(what): expected ';'", at),
+            );
+        };
+        at = skip_ows(text, at + 1);
+        let name_pair = parse_token_at(text, at, "\(what) parameter name") or let e in {
+            return Result[List[Pair[String, String]]].Error(e);
+        };
+        let name = name_pair.first.to_ascii_lowercase();
+        if contains_parameter(out, name) then {
+            return Result[List[Pair[String, String]]].Error(
+                mime_error("duplicate \(what) parameter '\(name)'", at),
+            );
+        };
+        at = skip_ows(text, name_pair.second);
+        if at >= bytes.count() or bytes[at] != 61 then {
+            return Result[List[Pair[String, String]]].Error(
+                mime_error("invalid \(what) parameter '\(name)': expected '='", at),
+            );
+        };
+        at = skip_ows(text, at + 1);
+        let value_pair = parse_parameter_value(text, at) or let e in {
+            return Result[List[Pair[String, String]]].Error(e);
+        };
+        out.push(Pair[String, String](name, value_pair.first));
+        at = value_pair.second;
+    };
+    return Result[List[Pair[String, String]]].Ok(out);
+};
+
+protected let quote_parameter(value: String): String = {
+    if valid_token(value) then {
+        return value;
+    };
+    let out = StringBuilder.new();
+    out.push_byte(34);
+    for byte in value.as_bytes() then {
+        if byte == 34 or byte == 92 then {
+            out.push_byte(92);
+        };
+        out.push_byte(byte);
+    };
+    out.push_byte(34);
+    return out.to_string();
+};
+
+protected let render_parameters(parameters: FrozenList[Pair[String, String]]): String = {
+    let out = StringBuilder.new();
+    let values = parameters.to_list();
+    for pair in values then {
+        out.push_string("; ");
+        out.push_string(pair.first);
+        out.push_byte(61);
+        out.push_string(quote_parameter(pair.second));
+    };
+    return out.to_string();
+};
+
+/// Parse and inspect immutable MIME media types.

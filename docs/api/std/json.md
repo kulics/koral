@@ -44,6 +44,12 @@ public type sendable JsonValue {
     Object(entries: FrozenDict[String, JsonValue]),
 };
 
+/// A strict incremental RFC 8259 token and value decoder.
+public type mutable JsonDecoder[R: Reader];
+
+/// A state-validating streaming RFC 8259 encoder.
+public type mutable JsonEncoder[W: Writer];
+
 /// One structural or scalar item emitted by `JsonDecoder` and accepted by
 /// `JsonEncoder`. Object field names are emitted separately from their values.
 public type sendable JsonToken {
@@ -60,13 +66,6 @@ public type sendable JsonToken {
 
 /// Resource limits for a streaming JSON decoder.
 public type sendable JsonDecodeOptions;
-
-/// A strict incremental RFC 8259 decoder. It retains only bounded read-ahead
-/// plus the current string/number token and its container-state stack.
-public type mutable JsonDecoder[R: Reader];
-
-/// A state-validating streaming RFC 8259 encoder.
-public type mutable JsonEncoder[W: Writer];
 ```
 
 ## Given Implementations
@@ -207,18 +206,6 @@ given JsonValue: ToString {
     public to_string(self): String;
 };
 
-/// Constructs and composes streaming decoder limits.
-given JsonDecodeOptions {
-    /// Use the library nesting default and no byte or string ceilings.
-    public new(): JsonDecodeOptions;
-    /// Limit container nesting to `depth`.
-    public max_depth(self, depth: Int): JsonDecodeOptions;
-    /// Limit consumed input bytes to `bytes`.
-    public max_bytes(self, bytes: Int): JsonDecodeOptions;
-    /// Limit each decoded field or string value to `bytes` UTF-8 bytes.
-    public max_string_bytes(self, bytes: Int): JsonDecodeOptions;
-};
-
 /// Creates and operates streaming JSON decoders.
 given[R: Reader] JsonDecoder[R] {
     /// Decode RFC 8259 JSON using default limits.
@@ -255,4 +242,16 @@ given[W: Writer] JsonEncoder[W] {
 
 /// Prevent silently dropping an incomplete or unflushed JSON encoder.
 given[W: Writer] JsonEncoder[W]: Drop {};
+
+/// Constructs and composes streaming decoder limits.
+given JsonDecodeOptions {
+    /// Use the library nesting default and no byte or string ceilings.
+    public new(): JsonDecodeOptions;
+    /// Limit container nesting to `depth`.
+    public max_depth(self, depth: Int): JsonDecodeOptions;
+    /// Limit consumed input bytes to `bytes`.
+    public max_bytes(self, bytes: Int): JsonDecodeOptions;
+    /// Limit each decoded field or string value to `bytes` UTF-8 bytes.
+    public max_string_bytes(self, bytes: Int): JsonDecodeOptions;
+};
 ```

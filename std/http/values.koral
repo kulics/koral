@@ -1,0 +1,187 @@
+using "std" { ... };
+using "std/async" { TaskPool };
+using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
+using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/sync" { AtomicBool, AtomicUInt, Mutex };
+using "std/text" { Parseable };
+using "std/time" { MonoTime };
+using "std/tls" { TlsClientConfig, TlsConnection, TlsConnector, TlsError };
+using "std/url" { Url, UrlBuilder, UrlHost };
+/// Parse and render HTTP request methods.
+given HttpMethod: Parseable {
+    /// Parse a case-sensitive HTTP token as a method.
+    public parse(text: String): Result[HttpMethod] = {
+        if not valid_http_token(text) then {
+            return Result[HttpMethod].Error("invalid HTTP method token");
+        };
+        return Result[HttpMethod].Ok(
+            if text == "GET" then HttpMethod.Get()
+            else if text == "HEAD" then HttpMethod.Head()
+            else if text == "POST" then HttpMethod.Post()
+            else if text == "PUT" then HttpMethod.Put()
+            else if text == "DELETE" then HttpMethod.Delete()
+            else if text == "CONNECT" then HttpMethod.Connect()
+            else if text == "OPTIONS" then HttpMethod.Options()
+            else if text == "TRACE" then HttpMethod.Trace()
+            else if text == "PATCH" then HttpMethod.Patch()
+            else HttpMethod.Extension(text),
+        );
+    };
+};
+
+/// Render request methods as protocol tokens.
+given HttpMethod: ToString {
+    /// Render the method exactly as it appears on the request line.
+    public to_string(self): String = when self in {
+        .Get() then "GET",
+        .Head() then "HEAD",
+        .Post() then "POST",
+        .Put() then "PUT",
+        .Delete() then "DELETE",
+        .Connect() then "CONNECT",
+        .Options() then "OPTIONS",
+        .Trace() then "TRACE",
+        .Patch() then "PATCH",
+        .Extension(value) then value,
+    };
+};
+
+/// Inspect validated HTTP status codes.
+given HttpStatus {
+    /// Construct a valid three-digit status in the HTTP 100..599 range.
+    public new(code: UInt16): Result[HttpStatus] = if code >= UInt16(100) and code <= UInt16(
+        599,
+    ) then Result[HttpStatus].Ok(HttpStatus(code))
+    else Result[HttpStatus].Error("HTTP status must be between 100 and 599");
+
+    /// Return the numeric status code.
+    public code(self): UInt16 = self._code;
+
+    /// Return the standard English reason phrase, or an empty string for an
+    /// extension status.
+    public reason(self): String = when Int(self._code) in {
+        100 then "Continue",
+        101 then "Switching Protocols",
+        200 then "OK",
+        201 then "Created",
+        202 then "Accepted",
+        204 then "No Content",
+        205 then "Reset Content",
+        206 then "Partial Content",
+        301 then "Moved Permanently",
+        302 then "Found",
+        303 then "See Other",
+        304 then "Not Modified",
+        307 then "Temporary Redirect",
+        308 then "Permanent Redirect",
+        400 then "Bad Request",
+        401 then "Unauthorized",
+        403 then "Forbidden",
+        404 then "Not Found",
+        405 then "Method Not Allowed",
+        408 then "Request Timeout",
+        409 then "Conflict",
+        410 then "Gone",
+        411 then "Length Required",
+        413 then "Content Too Large",
+        414 then "URI Too Long",
+        415 then "Unsupported Media Type",
+        417 then "Expectation Failed",
+        429 then "Too Many Requests",
+        500 then "Internal Server Error",
+        501 then "Not Implemented",
+        502 then "Bad Gateway",
+        503 then "Service Unavailable",
+        504 then "Gateway Timeout",
+        _ then "",
+    };
+
+    /// Whether this is a 1xx informational status.
+    public is_informational(self): Bool = self._code >= 100 and self._code < 200;
+    /// Whether this is a 2xx success status.
+    public is_success(self): Bool = self._code >= 200 and self._code < 300;
+    /// Whether this is a 3xx redirect status.
+    public is_redirect(self): Bool = self._code >= 300 and self._code < 400;
+    /// Whether this is a 4xx client-error status.
+    public is_client_error(self): Bool = self._code >= 400 and self._code < 500;
+    /// Whether this is a 5xx server-error status.
+    public is_server_error(self): Bool = self._code >= 500 and self._code < 600;
+};
+
+/// Order-preserving, case-insensitive HTTP header operations.
+given HttpHeaders {
+    /// Create an empty order-preserving header collection.
+    public new(): HttpHeaders = HttpHeaders(List[Pair[String, String]].new());
+
+    /// Return the first matching field, if present.
+    public get(self, name: String): Option[String] = {
+        for pair in self.entries then {
+            if ascii_equal(pair.first, name) then {
+                return Option[String].Some(pair.second);
+            };
+        };
+        return Option[String].None();
+    };
+
+    /// Return every matching field in original appearance order.
+    public get_all(self, name: String): List[String] = {
+        let out = List[String].new();
+        for pair in self.entries then {
+            if ascii_equal(pair.first, name) then {
+                out.push(pair.second);
+            };
+        };
+        return out;
+    };
+
+    /// Whether a case-insensitive field name is present.
+    public contains(self, name: String): Bool = self.get(name).is_some();
+
+    /// Replace every matching field with one validated field line.
+    public set(self, name: String, value: String): Result[Void] = {
+        if not valid_http_token(name) then {
+            return Result[Void].Error("invalid HTTP header name");
+        };
+        if not valid_header_value(value) then {
+            return Result[Void].Error("HTTP header value contains CR or LF");
+        };
+        self.remove(name);
+        self.entries.push(Pair[String, String](name, value));
+        return Result[Void].Ok({});
+    };
+
+    /// Append one validated field line.
+    public append(self, name: String, value: String): Result[Void] = {
+        if not valid_http_token(name) then {
+            return Result[Void].Error("invalid HTTP header name");
+        };
+        if not valid_header_value(value) then {
+            return Result[Void].Error("HTTP header value contains CR or LF");
+        };
+        self.entries.push(Pair[String, String](name, value));
+        return Result[Void].Ok({});
+    };
+
+    /// Remove all fields matching a case-insensitive name.
+    public remove(self, name: String): Void = {
+        let mutable index = 0;
+        while index < self.entries.count() then {
+            if ascii_equal(self.entries[index].first, name) then {
+                self.entries.remove_at(index);
+            } else {
+                index += 1;
+            };
+        };
+    };
+
+    /// Copy field pairs in appearance order.
+    public pairs(self): List[Pair[String, String]] = {
+        let out = List[Pair[String, String]].new();
+        for pair in self.entries then {
+            out.push(pair);
+        };
+        return out;
+    };
+};
+
+/// Construct, consume, and close streaming bodies.

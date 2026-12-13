@@ -44,17 +44,17 @@ given OneChunkReader: Reader {
 };
 
 private let server_response(
-    context: HttpRequestContext,
-    request: HttpRequest,
+    context: HttpServerRequest,
     logger: Logger,
 ): Result[HttpResponse] = {
-    assert(context.request_id > UInt64(0), "request id starts at one");
-    assert(context.peer_addr.to_string().starts_with("127.0.0.1:"), "peer address");
+    let request = context.request();
+    assert(context.request_id() > UInt64(0), "request id starts at one");
+    assert(context.peer_addr().to_string().starts_with("127.0.0.1:"), "peer address");
     let fields = Dict[String, LogValue].new();
     fields.insert("method", LogValue.String(request.method().to_string()));
     fields.insert("path", LogValue.String(request.url().path()));
-    fields.insert("request_id", LogValue.UInt(context.request_id));
-    fields.insert("peer", LogValue.String(context.peer_addr.to_string()));
+    fields.insert("request_id", LogValue.UInt(context.request_id()));
+    fields.insert("peer", LogValue.String(context.peer_addr().to_string()));
     logger.log(LogLevel.Info(), "http.request", fields) or return;
     if request.url().path() == "/json" then {
         let request_body = when request.body() in {
@@ -69,7 +69,7 @@ private let server_response(
         );
         response.set_body(HttpBody.from_string(value.to_string()));
         response.set_header("Content-Type", "application/json").unwrap();
-        response.set_header("X-Request-Id", context.request_id.to_string()).unwrap();
+        response.set_header("X-Request-Id", context.request_id().to_string()).unwrap();
         return Result[HttpResponse].Ok(response);
     };
     let response = HttpResponse.new(
@@ -77,15 +77,15 @@ private let server_response(
             if request.url().path() == "/reset" then UInt16(205) else UInt16(200),
         ).expect("server response status"),
     );
-    response.set_header("X-Request-Id", context.request_id.to_string()).expect(
+    response.set_header("X-Request-Id", context.request_id().to_string()).expect(
         "server request id header",
     );
     when request.body() in {
         .Some(body) then {
-            let bytes = body.read_all(max_bytes = 1024) or let error in {
+            let bytes = body.read_all_limited(max_bytes = 1024) or let error in {
                 return Result[HttpResponse].Error(error);
             };
-            response.set_body(HttpBody.from_bytes(bytes));
+            response.set_body(HttpBody.from_bytes(bytes.into_slice()));
         },
         .None() then {
             response.set_body(
@@ -122,40 +122,80 @@ let main(): Int = {
         ),
         level = LogLevel.Info(),
     );
-    let server = HttpServer.bind_with_config(
+    let server = HttpServer.bind_from_config(
         "127.0.0.1:0",
-        HttpServerConfig.new().max_headers(32).max_header_bytes(4096).request_timeout(
-            5s,
-        ).keepalive_timeout(500ms),
+        HttpServerConfig.new().with_max_request_headers(32).with_max_request_header_bytes(
+            4096,
+        ).with_request_io_timeout(5s).with_keepalive_timeout(500ms),
     ).expect("bind server");
     let addr = server.local_addr().expect("server local address");
     assert(addr.to_string().starts_with("127.0.0.1:"), "local server address");
     let slow_handler_entered = AtomicBool.new(false);
-    let serving = run_parallel_task(
-        () => server.serve(
-            (context, request) => {
-                if request.url().path() == "/slow" then {
-                    slow_handler_entered.store(true);
-                    sleep(200ms);
-                };
-                return server_response(context, request, logger);
-            },
-        ),
+    let router = HttpRouter.new();
+    let app_handler = (context: HttpServerRequest) => {
+        if context.request().url().path() == "/slow" then {
+            slow_handler_entered.store(true);
+            sleep(200ms);
+        };
+        return server_response(context, logger);
+    };
+    router.route(HttpMethod.Get(), "/first", app_handler).unwrap();
+    router.route(HttpMethod.Post(), "/fixed", app_handler).unwrap();
+    router.route(HttpMethod.Get(), "/reset", app_handler).unwrap();
+    router.route(HttpMethod.Post(), "/json", app_handler).unwrap();
+    router.route(HttpMethod.Post(), "/echo", app_handler).unwrap();
+    router.route(HttpMethod.Get(), "/pre-close", app_handler).unwrap();
+    router.route(HttpMethod.Get(), "/close", app_handler).unwrap();
+    router.route(HttpMethod.Get(), "/slow", app_handler).unwrap();
+    assert(
+        router.route(HttpMethod.Get(), "/slow", app_handler).is_error(),
+        "duplicate route rejected",
     );
+    assert(
+        router.route_any("relative", app_handler).is_error(),
+        "invalid route pattern rejected",
+    );
+    router.route_any(
+        "/any",
+        (_) => Result[HttpResponse].Ok(
+            HttpResponse.error(HttpStatus.new(UInt16(200)).unwrap(), "any"),
+        ),
+    ).unwrap();
+    let serving = run_parallel_task(() => server.serve(router.handler()));
 
     let client = HttpClient.new();
     let base = "http://" + addr.to_string();
-    let first = client.send(
-        HttpRequest.new(HttpMethod.Get(), Url.parse(base + "/first").expect("first URL")),
-        timeout = .Some(5s),
+    let first = client.get_with_timeout(
+        Url.parse(base + "/first").expect("first URL"),
+        timeout = 5s,
     ).expect("first client send");
     assert(
         String.from_bytes_lossy(
-            first.body().read_all(max_bytes = 32).expect("first body").into_slice(),
+            first.body().read_all_limited(max_bytes = 32).expect("first body").into_slice(
+            ),
         ) == "/first",
         "loopback response",
     );
     assert(first.headers().contains("X-Request-Id"), "handler context");
+
+    let missing = client.get_with_timeout(
+        Url.parse(base + "/missing").expect("missing URL"),
+        timeout = 5s,
+    ).expect("missing route");
+    assert(missing.status().code() == UInt16(404), "router unmatched 404");
+    let wrong_method = client.post_with_timeout(
+        Url.parse(base + "/first").expect("wrong-method URL"),
+        "application/octet-stream",
+        HttpBody.from_string("x"),
+        timeout = 5s,
+    ).expect("wrong method");
+    assert(wrong_method.status().code() == UInt16(405), "router wrong method 405");
+    assert(wrong_method.headers().get("Allow").unwrap() == "GET", "router Allow field");
+    let any = client.head_with_timeout(
+        Url.parse(base + "/any").expect("route-any URL"),
+        timeout = 5s,
+    ).expect("route-any HEAD");
+    assert(any.status().code() == UInt16(200), "route-any match");
 
     let fixed_upload = HttpRequest.new(
         HttpMethod.Post(),
@@ -165,24 +205,27 @@ let main(): Int = {
         "fixed request body",
     );
     fixed_upload.set_header("Expect", "100-continue").expect("expect header");
-    let fixed = client.send(fixed_upload, timeout = .Some(5s)).expect(
+    let fixed = client.send_with_timeout(fixed_upload, timeout = 5s).expect(
         "fixed client send",
     );
     assert(
         String.from_bytes_lossy(
-            fixed.body().read_all(max_bytes = 32).expect("fixed response body").into_slice(
+            fixed.body().read_all_limited(max_bytes = 32).expect("fixed response body").into_slice(
             ),
         ) == "fixed upload",
         "fixed-length request body",
     );
 
-    let reset = client.send(
+    let reset = client.send_with_timeout(
         HttpRequest.new(HttpMethod.Get(), Url.parse(base + "/reset").expect("reset URL")),
-        timeout = .Some(5s),
+        timeout = 5s,
     ).expect("reset client send");
     assert(reset.status().code() == UInt16(205), "205 final response");
     assert(reset.headers().get("Content-Length").unwrap() == "0", "205 zero length");
-    assert(reset.body().read_all(max_bytes = 1).unwrap().is_empty(), "205 no body");
+    assert(
+        reset.body().read_all_limited(max_bytes = 1).unwrap().is_empty(),
+        "205 no body",
+    );
 
     let json_request = HttpRequest.new(
         HttpMethod.Post(),
@@ -191,7 +234,7 @@ let main(): Int = {
     json_request.set_body(
         HttpBody.from_string("{\"message\":\"hello\",\"items\":[1,2,3]}"),
     ).expect("JSON request body");
-    let json_response = client.send(json_request, timeout = .Some(5s)).expect(
+    let json_response = client.send_with_timeout(json_request, timeout = 5s).expect(
         "JSON client send",
     );
     assert(
@@ -233,11 +276,14 @@ let main(): Int = {
     upload.set_body(
         HttpBody.from_reader(OneChunkReader(true), content_length = Option[Int].None()),
     ).expect("chunked request body");
-    let second = client.send(upload, timeout = .Some(5s)).expect("chunked client send");
+    let second = client.send_with_timeout(upload, timeout = 5s).expect(
+        "chunked client send",
+    );
     assert(
         String.from_bytes_lossy(
-            second.body().read_all(max_bytes = 32).expect("chunked response body").into_slice(
-            ),
+            second.body().read_all_limited(max_bytes = 32).expect(
+                "chunked response body",
+            ).into_slice(),
         ) == "chunked upload",
         "streamed request body",
     );
@@ -247,13 +293,14 @@ let main(): Int = {
         Url.parse(base + "/pre-close").expect("pre-close URL"),
     );
     pre_close_request.set_header("Connection", "close").expect("pre-close header");
-    let pre_closed = client.send(pre_close_request, timeout = .Some(5s)).expect(
+    let pre_closed = client.send_with_timeout(pre_close_request, timeout = 5s).expect(
         "pre-close client send",
     );
     assert(
         String.from_bytes_lossy(
-            pre_closed.body().read_all(max_bytes = 32).expect("pre-close response body").into_slice(
-            ),
+            pre_closed.body().read_all_limited(max_bytes = 32).expect(
+                "pre-close response body",
+            ).into_slice(),
         ) == "/pre-close",
         "pre-malformed connection close response",
     );
@@ -272,12 +319,12 @@ let main(): Int = {
         Url.parse(base + "/close").expect("close URL"),
     );
     close_request.set_header("Connection", "close").expect("close header");
-    let closed = client.send(close_request, timeout = .Some(5s)).expect(
+    let closed = client.send_with_timeout(close_request, timeout = 5s).expect(
         "close client send",
     );
     assert(
         String.from_bytes_lossy(
-            closed.body().read_all(max_bytes = 32).expect("close response body").into_slice(
+            closed.body().read_all_limited(max_bytes = 32).expect("close response body").into_slice(
             ),
         ) == "/close",
         "connection close response",
@@ -285,16 +332,17 @@ let main(): Int = {
 
     let slow_request = run_parallel_task[String](
         () => {
-            let slow = HttpClient.new().send(
+            let slow = HttpClient.new().send_with_timeout(
                 HttpRequest.new(
                     HttpMethod.Get(),
                     Url.parse(base + "/slow").expect("slow URL"),
                 ),
-                timeout = .Some(30s),
+                timeout = 30s,
             ).expect("slow client send");
             return String.from_bytes_lossy(
-                slow.body().read_all(max_bytes = 32).expect("slow response body").into_slice(
-                ),
+                slow.body().read_all_limited(max_bytes = 32).expect(
+                    "slow response body",
+                ).into_slice(),
             );
         },
     );

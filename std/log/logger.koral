@@ -1,0 +1,33 @@
+using "std" { ... };
+using "std/io" { Stderr, Writer, stderr };
+using "std/sync" { Mutex };
+using "std/time" { DateTime };
+/// A level-filtering logger that snapshots structured fields.
+public type unsafe sendable mutable Logger(
+    protected sink: LogSink,
+    protected level: LogLevel,
+    protected mutex: Mutex,
+);
+
+/// Creates and emits through shared structured loggers.
+given Logger {
+    /// Construct a logger that emits records at `level` or a higher severity.
+    public new(sink: LogSink, level: LogLevel = .Info()): Logger =
+        Logger(sink, level, Mutex.new());
+
+    /// Snapshot explicit fields and emit one event unless filtering suppresses it.
+    public log(
+        self,
+        level: LogLevel,
+        event: String,
+        fields: Dict[String, LogValue],
+    ): Result[Void] = {
+        if log_level_rank(level) < log_level_rank(self.level) then {
+            return Result[Void].Ok({});
+        };
+        let record = LogRecord(level, event, fields.to_frozen_dict(), DateTime.now_utc());
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.sink.write(record);
+    };
+};

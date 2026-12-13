@@ -1,0 +1,208 @@
+using "std" { ... };
+using "std/io" { Reader, Writer, IoError };
+/// A streaming base64 decoder over a byte reader.
+public type mutable Base64Decoder[R: Reader](
+    protected mutable inner: Option[R],
+    protected mutable encoded: List[UInt8],
+    protected mutable encoded_start: Int,
+    protected mutable decoded: List[UInt8],
+    protected mutable decoded_start: Int,
+    protected mutable source_position: Int,
+    protected url_safe: Bool,
+    protected mutable eof: Bool,
+    protected mutable padding_seen: Bool,
+    protected mutable failed: Bool,
+    protected mutable failure_detail: String,
+    protected mutable failure_position: Int,
+);
+
+/// Creates standard and URL-safe Base64Decoder values.
+given[R: Reader] Base64Decoder[R] {
+
+    /// Decode canonical standard-alphabet, padded base64.
+    public new(from: R): Base64Decoder[R] =
+        Base64Decoder[R](
+            Option[R].Some(from),
+            List[UInt8].new(),
+            0,
+            List[UInt8].new(),
+            0,
+            0,
+            false,
+            false,
+            false,
+            false,
+            "",
+            0,
+        );
+
+    /// Decode URL-safe base64, accepting canonical padded or unpadded input.
+    public new_url(from: R): Base64Decoder[R] =
+        Base64Decoder[R](
+            Option[R].Some(from),
+            List[UInt8].new(),
+            0,
+            List[UInt8].new(),
+            0,
+            0,
+            true,
+            false,
+            false,
+            false,
+            "",
+            0,
+        );
+
+    protected inner_ref(self): R = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("Base64Decoder: inner already taken"),
+    };
+
+    /// Return the number of encoded bytes consumed from the wrapped Reader.
+    public position(self): Int = self.source_position;
+
+    /// Return the wrapped reader. Buffered encoded bytes remain in this decoder
+    /// and are deliberately not pushed back into the wrapped reader.
+    public into_inner(self): R = {
+        let inner = self.inner_ref();
+        self.inner = Option[R].None();
+        return inner;
+    };
+
+    protected remember_failure(self, detail: String, position: Int): Void = {
+        self.failed = true;
+        self.failure_detail = detail;
+        self.failure_position = position;
+    };
+
+    protected failure_error(self): Error =
+        Base64Error(self.failure_detail, self.failure_position);
+
+    protected append_encoded(self, b: UInt8): Result[Void] = {
+        if self.padding_seen then {
+            let error = Base64Error(
+                "Base64Decoder: unexpected data after padding at offset \(self.source_position - 1)",
+                self.source_position - 1,
+            );
+            self.remember_failure(error.message(), error.position);
+            return Result[Void].Error(error);
+        };
+        if self.encoded.count() == 0 then {
+            self.encoded_start = self.source_position - 1;
+        };
+        self.encoded.push(b);
+        if self.encoded.count() == 4 then {
+            let failure_position = self.encoded.borrow_slice(
+                (s) => base64_group_error_position(s, self.encoded_start, self.url_safe),
+            );
+            let group = self.encoded.borrow_slice(
+                (s) => decode_base64_group(
+                    s,
+                    self.encoded_start,
+                    self.url_safe,
+                    "Base64Decoder",
+                ),
+            ) or let e in {
+                self.remember_failure(e.message(), failure_position);
+                return Result[Void].Error(e);
+            };
+            self.padding_seen = self.encoded[2] == 61 or self.encoded[3] == 61;
+            self.decoded.push_list(group, ...);
+            self.encoded.clear();
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected finish_at_eof(self): Result[Void] = {
+        if self.encoded.count() == 0 then {
+            return Result[Void].Ok({});
+        };
+        if not self.url_safe then {
+            let error = Base64Error(
+                "Base64Decoder: length must be a multiple of 4, got \(self.source_position)",
+                self.source_position,
+            );
+            self.remember_failure(error.message(), error.position);
+            return Result[Void].Error(error);
+        };
+        if self.encoded.count() == 1 then {
+            let error = Base64Error(
+                "Base64Decoder: invalid length \(self.source_position): tail group of 1 character",
+                self.source_position,
+            );
+            self.remember_failure(error.message(), error.position);
+            return Result[Void].Error(error);
+        };
+        let failure_position = self.encoded.borrow_slice(
+            (s) => base64_url_tail_error_position(s, self.encoded_start),
+        );
+        let tail = self.encoded.borrow_slice(
+            (s) => decode_base64_url_tail(s, self.encoded_start),
+        ) or let e in {
+            self.remember_failure(e.message(), failure_position);
+            return Result[Void].Error(e);
+        };
+        self.decoded.push_list(tail, ...);
+        self.encoded.clear();
+        return Result[Void].Ok({});
+    };
+
+    protected fill_decoded(self): Result[Void] = {
+        if self.eof or self.decoded.count() > self.decoded_start then {
+            return Result[Void].Ok({});
+        };
+        let chunk = make_bytes(4096);
+        let n = self.inner_ref().read(into = chunk) or return;
+        if n < 0 or n > chunk.count() then {
+            panic("Base64Decoder: reader returned invalid byte count");
+        };
+        if n == 0 then {
+            self.eof = true;
+            self.finish_at_eof() or return;
+            return Result[Void].Ok({});
+        };
+        for i in 0..<n then {
+            self.source_position += 1;
+            self.append_encoded(chunk[i]) or return;
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+/// Reads through a Base64Decoder.
+given[R: Reader] Base64Decoder[R]: Reader {
+
+    /// Fill `into` with decoded bytes.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        if self.failed and self.decoded_start >= self.decoded.count() then {
+            return Result[Int].Error(self.failure_error());
+        };
+        while self.decoded_start >= self.decoded.count() then {
+            self.decoded.clear();
+            self.decoded_start = 0;
+            when self.fill_decoded() in {
+                .Ok(_) then {},
+                .Error(error) then {
+                    if self.decoded.count() == 0 then {
+                        return Result[Int].Error(error);
+                    };
+                },
+            };
+            if self.eof and self.decoded.count() == 0 then {
+                return Result[Int].Ok(0);
+            };
+        };
+        let available = self.decoded.count() - self.decoded_start;
+        let n = min(available, into.count());
+        for i in 0..<n then {
+            into[i] = self.decoded[self.decoded_start + i];
+        };
+        self.decoded_start += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+/// Encode groups of three bytes on a base64 quartet basis.

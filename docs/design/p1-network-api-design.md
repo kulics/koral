@@ -52,7 +52,9 @@ HTTP response body 是推进连接状态的一次性 Reader：
 - body 耗尽后，连接可回到 client pool；
 - 调用 `close` 但 body 未耗尽时，关闭该连接，不在连接上 drain 未受限数据；
 - body `Drop` 等价于 `close`；
-- 调用 `read_all(max_bytes:)` 前，应先检查 `Content-Length` 或 response limit。
+- 有界读取统一使用 `Reader.read_all_limited(max_bytes:)`。它在读到
+  `max_bytes + 1`（可行时）后返回 `IoError.LimitExceeded`，并原样保留
+  source Reader 的错误；helper 不关闭 caller-owned Reader。
 
 ## P1-A：必需主干
 
@@ -255,7 +257,7 @@ public type sendable HttpMethod {
     Extension(value: String),
 };
 
-given HttpMethod {
+given HttpMethod: Parseable {
     public parse(text: String): Result[HttpMethod];
 };
 
@@ -290,8 +292,9 @@ given HttpHeaders {
 };
 ```
 
-header name 只接受 HTTP token；value 拒绝 CR/LF。`get` 对多个值返回其组合后的首个 HTTP
-语义值；`get_all` 保留原始出现顺序。`pairs` 保留输入顺序。
+header name 只接受 HTTP token；value 拒绝 CR/LF。`get` 返回大小写不敏感匹配的第一个
+field；`get_all` 保留原始出现顺序和所有 field。`pairs` 保留输入顺序。不存在
+公开 `get_combined`；调用方需要组合语义时自行遍历 `get_all`。
 
 ### Body
 
@@ -299,7 +302,7 @@ header name 只接受 HTTP token；value 拒绝 CR/LF。`get` 对多个值返回
 public type mutable HttpBody;
 
 given HttpBody {
-    public from_bytes(bytes: List[UInt8]): HttpBody;
+    public from_bytes(bytes: []UInt8): HttpBody;
     public from_string(text: String): HttpBody;
 
     public from_reader[R: Reader](
@@ -308,7 +311,6 @@ given HttpBody {
     ): HttpBody;
 
     public content_length(self): Option[Int];
-    public read_all(self, max_bytes: Int =): Result[List[UInt8]];
     public close(self): Result[Void];
 };
 
@@ -320,7 +322,9 @@ given HttpBody: Drop {};
 ```
 
 `content_length` 必须与 framing 判断一致；请求端 `None()` 使用 chunked transfer，响应端由
-`Content-Length` / chunked / EOF 由 parser 决定。`max_bytes` 非正数返回领域错误。
+`Content-Length` / chunked / EOF 由 parser 决定。
+`from_bytes` 在构造时复制借用 slice，所以返回的 body 独立拥有 bytes。
+通用和限额读取只通过 `std/io.Reader` 完成；`HttpBody` 不重复公开 `read_all`。
 
 ### Request / response / error
 
@@ -346,6 +350,9 @@ given HttpResponse {
     public body(self): HttpBody;
     public set_header(self, name: String, value: String): Result[Void];
     public set_body(self, body: HttpBody): HttpResponse;
+    public error(status: HttpStatus, text: String): HttpResponse;
+    public not_found(detail: String = "Not Found"): HttpResponse;
+    public redirect(location: String, status: HttpStatus): Result[HttpResponse];
 };
 
 public type sendable HttpErrorKind {
@@ -385,12 +392,12 @@ public type sendable HttpClientConfig;
 
 given HttpClientConfig {
     public new(): HttpClientConfig;
-    public connect_timeout(self, timeout: Duration): HttpClientConfig;
-    public request_timeout(self, timeout: Duration): HttpClientConfig;
-    public max_connections_per_host(self, count: Int): HttpClientConfig;
-    public max_header_bytes(self, bytes: Int): HttpClientConfig;
-    public max_headers(self, count: Int): HttpClientConfig;
-    public tls_config(self, config: TlsClientConfig): HttpClientConfig;
+    public with_connect_timeout(self, timeout: Duration): HttpClientConfig;
+    public with_request_timeout(self, timeout: Duration): HttpClientConfig;
+    public with_max_idle_connections_per_host(self, count: Int): HttpClientConfig;
+    public with_max_response_header_bytes(self, bytes: Int): HttpClientConfig;
+    public with_max_response_headers(self, count: Int): HttpClientConfig;
+    public with_tls_config(self, config: TlsClientConfig): HttpClientConfig;
 };
 
 public type mutable HttpClient;
@@ -398,34 +405,49 @@ public type mutable HttpClient;
 given HttpClient {
     public new(): HttpClient;
     public from_config(config: HttpClientConfig): HttpClient;
-    public send(
+    public send(self, request: HttpRequest): Result[HttpResponse];
+    public send_with_timeout(self, request: HttpRequest, timeout: Duration =): Result[HttpResponse];
+    public get(self, url: Url): Result[HttpResponse];
+    public get_with_timeout(self, url: Url, timeout: Duration =): Result[HttpResponse];
+    public head(self, url: Url): Result[HttpResponse];
+    public head_with_timeout(self, url: Url, timeout: Duration =): Result[HttpResponse];
+    public post(self, url: Url, content_type: String, body: HttpBody): Result[HttpResponse];
+    public post_with_timeout(
         self,
-        request: HttpRequest,
-        timeout: Option[Duration] = .None(),
+        url: Url,
+        content_type: String,
+        body: HttpBody,
+        timeout: Duration =,
     ): Result[HttpResponse];
     public close_idle(self): Void;
 };
 ```
 
-`timeout = None()` 使用 client config 的 request timeout。`send` 必须支持 `http` / `https`，
-不自动 redirect，不内建 proxy、cookie jar、compression 或 content negotiation。
+`send` 使用 client config 的 request timeout；显式 timeout 使用独立
+`send_with_timeout`，不会用 `Option[Duration]` 复用默认值与覆盖值。
+client 必须支持 `http` / `https`，HTTPS 走既有 `TlsConnection`。不自动 redirect，
+不内建 proxy、cookie jar、compression 或 content negotiation。POST 不做 MIME
+推断，调用方必须显式提供 `content_type`。
 
 ### Server
 
 ```koral
-public type sendable HttpRequestContext(
-    public peer_addr: SocketAddr,
-    public request_id: UInt64,
-);
+public type mutable HttpServerRequest;
+
+given HttpServerRequest {
+    public peer_addr(self): SocketAddr;
+    public request_id(self): UInt64;
+    public request(self): HttpRequest;
+};
 
 public type sendable HttpServerConfig;
 
 given HttpServerConfig {
     public new(): HttpServerConfig;
-    public max_headers(self, count: Int): HttpServerConfig;
-    public max_header_bytes(self, bytes: Int): HttpServerConfig;
-    public request_timeout(self, timeout: Duration): HttpServerConfig;
-    public keepalive_timeout(self, timeout: Duration): HttpServerConfig;
+    public with_max_request_headers(self, count: Int): HttpServerConfig;
+    public with_max_request_header_bytes(self, bytes: Int): HttpServerConfig;
+    public with_request_io_timeout(self, timeout: Duration): HttpServerConfig;
+    public with_keepalive_timeout(self, timeout: Duration): HttpServerConfig;
 };
 
 public type mutable HttpServer;
@@ -433,7 +455,7 @@ public type mutable HttpServer;
 given HttpServer {
     public bind[T: ToSocketAddr](addr: T): Result[HttpServer];
 
-    public bind_with_config[T: ToSocketAddr](
+    public bind_from_config[T: ToSocketAddr](
         addr: T,
         config: HttpServerConfig,
     ): Result[HttpServer];
@@ -442,18 +464,40 @@ given HttpServer {
 
     public serve(
         self,
-        handler: sendable (
-            HttpRequestContext,
-            HttpRequest,
-        ) -> Result[HttpResponse],
+        handler: sendable (HttpServerRequest) -> Result[HttpResponse],
     ): Result[Void];
 
     public shutdown(self, timeout: Duration =): Result[Void];
+};
+
+public type mutable HttpRouter;
+
+given HttpRouter {
+    public new(): HttpRouter;
+    public route(
+        self,
+        method: HttpMethod,
+        pattern: String,
+        handler: sendable (HttpServerRequest) -> Result[HttpResponse],
+    ): HttpRouter;
+    public route_any(
+        self,
+        pattern: String,
+        handler: sendable (HttpServerRequest) -> Result[HttpResponse],
+    ): HttpRouter;
+    public handler(self): sendable (HttpServerRequest) -> Result[HttpResponse];
 };
 ```
 
 首版 `serve` 自己建立并发连接处理；请求 handler 可在 socket 对应线程组中运行。TLS server
 不在 P1-A。HTTP/1.1 parser 必须支持 `Content-Length`、chunked、keep-alive 与 `Connection: close`。
+`HttpRouter` 独立于 transport，只提供 exact literal path + exact `HttpMethod` 路由。
+未匹配返回 404；同路径存在其他 method 时返回带 `Allow` 的 405。暂不支持 wildcard、
+regex 或 path parameter。`handler()` 捕获 immutable route snapshot，避免 route mutation
+与并发 handler race。language 已允许 sendable function type，因此公开 handler signature
+直接使用该函数类型，不新增仅包装函数的 nominal type。
+当前 transport 和 framing 仍固定为 HTTP/1.1；未来 HTTP/2 应扩展现有
+`std/http` module，而不是拆成新的 package/API root。
 
 ## `std/json` 流式 API
 

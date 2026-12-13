@@ -1,0 +1,290 @@
+using "std" { ... };
+/// A command type that can describe how its command-line syntax is parsed.
+public trait CliCommand {
+    /// Build the complete CLI schema for this command type.
+    cli_spec(): CliSpec[Self];
+};
+
+/// Fully configured schema for a boolean flag.
+public type mutable CliFlagConfig(
+    protected long: String,
+    protected mutable short: Option[Rune],
+    protected mutable help: String,
+);
+
+/// Builder methods for boolean flag schema.
+given CliFlagConfig {
+    /// Create a flag config with its long name.
+    public new(long: String): CliFlagConfig = CliFlagConfig(long, Option[Rune].None(), "");
+
+    /// Set the one-rune short spelling.
+    public short(self, value: Rune): CliFlagConfig = {
+        self.short = Option[Rune].Some(value);
+        return self;
+    };
+
+    /// Set the text shown in generated help.
+    public help(self, text: String): CliFlagConfig = {
+        self.help = text;
+        return self;
+    };
+};
+
+/// Fully configured schema for an option that consumes one value.
+public type mutable CliOptionConfig(
+    protected long: String,
+    protected mutable short: Option[Rune],
+    protected mutable help: String,
+    protected mutable repeatable: Bool,
+    protected mutable required: Bool,
+);
+
+/// Builder methods for valued option schema.
+given CliOptionConfig {
+    /// Create an option config with its long name.
+    public new(long: String): CliOptionConfig =
+        CliOptionConfig(long, Option[Rune].None(), "", false, false);
+
+    /// Set the one-rune short spelling.
+    public short(self, value: Rune): CliOptionConfig = {
+        self.short = Option[Rune].Some(value);
+        return self;
+    };
+
+    /// Set the text shown in generated help.
+    public help(self, text: String): CliOptionConfig = {
+        self.help = text;
+        return self;
+    };
+
+    /// Preserve every occurrence in command-line order.
+    public repeatable(self): CliOptionConfig = {
+        self.repeatable = true;
+        return self;
+    };
+
+    /// Require the option to appear at least once.
+    public required(self): CliOptionConfig = {
+        self.required = true;
+        return self;
+    };
+};
+
+/// Fully configured schema for a positional argument.
+public type mutable CliArgumentConfig(
+    protected name: String,
+    protected mutable help: String,
+    protected mutable repeatable: Bool,
+    protected mutable required: Bool,
+    protected mutable trailing: Bool,
+);
+
+/// Builder methods for positional argument schema.
+given CliArgumentConfig {
+    /// Create a positional argument config with its display name.
+    public new(name: String): CliArgumentConfig =
+        CliArgumentConfig(name, "", false, false, false);
+
+    /// Set the text shown in generated help.
+    public help(self, text: String): CliArgumentConfig = {
+        self.help = text;
+        return self;
+    };
+
+    /// Consume and apply zero or more positional tokens.
+    public repeatable(self): CliArgumentConfig = {
+        self.repeatable = true;
+        return self;
+    };
+
+    /// Require one token, or at least one token when repeatable.
+    public required(self): CliArgumentConfig = {
+        self.required = true;
+        return self;
+    };
+
+    /// Accept values only after the `--` separator.
+    public trailing(self): CliArgumentConfig = {
+        self.trailing = true;
+        return self;
+    };
+};
+
+protected type CliSpecItem[T: Any] {
+    Flag(id: Int, long: String, short: Option[Rune], help: String, apply: (T) -> Result[T]),
+    Option(id: Int, long: String, short: Option[Rune], help: String, repeatable: Bool, required: Bool, apply: (T, String) -> Result[T]),
+    Argument(id: Int, name: String, help: String, repeatable: Bool, required: Bool, trailing: Bool, apply: (T, String) -> Result[T]),
+};
+
+protected type CliSubspec[T: Any](
+    name: String,
+    help: String,
+    parse: (List[String], List[String], Int) -> Result[T],
+);
+
+protected type mutable CliSpecState[T: Any](
+    name: String,
+    mutable help: String,
+    create: () -> T,
+    items: List[CliSpecItem[T]],
+    subspecs: List[CliSubspec[T]],
+    mutable next_id: Int,
+);
+
+/// A complete command schema that can create a parser and reducer target.
+public type mutable CliSpec[T: Any](protected state: CliSpecState[T]);
+
+protected let cli_short(short: String): Option[Rune] = {
+    if short.is_empty() then {
+        return Option[Rune].None();
+    };
+    let runes = short.to_runes();
+    if runes.count() != 1 then {
+        panic("CLI short spelling must contain exactly one rune: \(short)");
+    };
+    return runes.first();
+};
+
+protected let cli_next_id[T: Any](spec: CliSpec[T]): Int = {
+    let id = spec.state.next_id;
+    spec.state.next_id += 1;
+    return id;
+};
+
+/// Configure complete CLI schemas.
+given[T: Any] CliSpec[T] {
+    /// Create a schema and the factory for its parsed result.
+    public new(name: String, create: () -> T =): CliSpec[T] = CliSpec[T](
+        CliSpecState[T](
+            name,
+            "",
+            create,
+            List[CliSpecItem[T]].new(),
+            List[CliSubspec[T]].new(),
+            0,
+        ),
+    );
+
+    /// Set the command description shown in generated help.
+    public help(self, text: String): CliSpec[T] = {
+        self.state.help = text;
+        return self;
+    };
+
+    /// Add a boolean flag using the common short/help shortcuts.
+    public flag(
+        self,
+        long: String,
+        apply: (T) -> Result[T] =,
+        short: String = "",
+        help: String = "",
+    ): CliSpec[T] =
+        self.flag_config(CliFlagConfig(long, cli_short(short), help), apply = apply);
+
+    /// Add a boolean flag from a fully configured schema.
+    public flag_config(
+        self,
+        config: CliFlagConfig,
+        apply: (T) -> Result[T] =,
+    ): CliSpec[T] = {
+        self.state.items.push(
+            CliSpecItem[T].Flag(
+                cli_next_id(self),
+                config.long,
+                config.short,
+                config.help,
+                apply,
+            ),
+        );
+        return self;
+    };
+
+    /// Add a valued option using the common short/help shortcuts.
+    public option(
+        self,
+        long: String,
+        apply: (T, String) -> Result[T] =,
+        short: String = "",
+        help: String = "",
+    ): CliSpec[T] =
+        self.option_config(
+            CliOptionConfig(long, cli_short(short), help, false, false),
+            apply = apply,
+        );
+
+    /// Add a valued option from a fully configured schema.
+    public option_config(
+        self,
+        config: CliOptionConfig,
+        apply: (T, String) -> Result[T] =,
+    ): CliSpec[T] = {
+        self.state.items.push(
+            CliSpecItem[T].Option(
+                cli_next_id(self),
+                config.long,
+                config.short,
+                config.help,
+                config.repeatable,
+                config.required,
+                apply,
+            ),
+        );
+        return self;
+    };
+
+    /// Add a single optional positional argument using the common help shortcut.
+    public argument(
+        self,
+        name: String,
+        apply: (T, String) -> Result[T] =,
+        help: String = "",
+    ): CliSpec[T] =
+        self.argument_config(
+            CliArgumentConfig(name, help, false, false, false),
+            apply = apply,
+        );
+
+    /// Add a positional argument from a fully configured schema.
+    public argument_config(
+        self,
+        config: CliArgumentConfig,
+        apply: (T, String) -> Result[T] =,
+    ): CliSpec[T] = {
+        self.state.items.push(
+            CliSpecItem[T].Argument(
+                cli_next_id(self),
+                config.name,
+                config.help,
+                config.repeatable,
+                config.required,
+                config.trailing,
+                apply,
+            ),
+        );
+        return self;
+    };
+
+    /// Add a command spec and lift its parsed result into this spec's T.
+    public subspec[C: CliCommand](self, wrap: (C) -> T): CliSpec[T] = {
+        let child_spec = C.cli_spec();
+        let child_name = child_spec.state.name;
+        let parse_child = (argv: List[String], path: List[String], start: Int) => {
+            let child_result = when child_spec.to_parser().parse_from(argv, path, start) in {
+                .Ok(value) then value,
+                .Error(error) then {
+                    return Result[T].Error(error);
+                },
+            };
+            return Result[T].Ok(wrap(child_result));
+        };
+        self.state.subspecs.push(
+            CliSubspec[T](child_name, child_spec.state.help, parse_child),
+        );
+        return self;
+    };
+
+    /// Freeze the schema into a parser. Validation remains in the parser build.
+    public to_parser(self): CliParser[T] = CliParser[T](self);
+};
+
+/// A parser produced only from a CliSpec.

@@ -1,0 +1,68 @@
+using "std" { ... };
+using "std/net" { IpAddr };
+using "std/text" { Parseable };
+/// A URL text decoding failure at an input byte offset.
+public type sendable UrlError(public detail: String, public position: Int);
+
+/// A host in a parsed URL. DNS names stay as text; IP literals are stored in
+/// their typed net representation so IPv6 rendering and zone handling are
+/// never re-parsed by consumers.
+public type sendable UrlHost {
+    Name(value: String),
+    Ip(value: IpAddr),
+};
+
+/// The optional authority portion of a URL, including an explicit empty
+/// authority (`scheme://`) and parsed or constructed userinfo, host, and port.
+public type sendable UrlAuthority(
+    protected userinfo_value: Option[String],
+    protected host_value: Option[UrlHost],
+    protected port_value: Option[UInt16],
+);
+
+/// An immutable RFC 3986 URL or relative reference. Component accessors return
+/// their escaped textual representation; percent-decoding remains explicit.
+public type sendable Url(
+    protected _scheme: Option[String],
+    protected _has_authority: Bool,
+    protected _userinfo: Option[String],
+    protected _host: Option[UrlHost],
+    protected _port: Option[UInt16],
+    protected _path: String,
+    protected _query: Option[String],
+    protected _fragment: Option[String],
+);
+
+/// A mutable construction state that produces an immutable URL.
+public type mutable UrlBuilder(
+    protected mutable scheme_value: Option[String],
+    protected mutable authority_value: Option[UrlAuthority],
+    protected mutable path_value: String,
+    protected mutable query_value: Option[String],
+    protected mutable fragment_value: Option[String],
+);
+
+protected type sendable ParsedUrlAuthority(
+    userinfo: Option[String],
+    host: Option[UrlHost],
+    port: Option[UInt16],
+);
+
+/// Exposes UrlError through the standard error surface.
+given UrlError: Error {
+
+    /// Return the codec diagnostic.
+    public message(self): String = self.detail;
+
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Formats a URL text decoding failure.
+given UrlError: ToString {
+
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String = self.message();
+};
+
+/// Is this byte an RFC 3986 unreserved character (ALPHA / DIGIT / - . _ ~)?

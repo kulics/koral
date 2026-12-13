@@ -1,0 +1,88 @@
+using "std" { ... };
+using "std/io" { Reader, Writer, IoError };
+// ============================================================================
+// std.base64 - Base64 encoding
+// ============================================================================
+// Provides: encode_base64, decode_base64, encode_base64_url, decode_base64_url
+// Access via: using "std/base64" { ... };
+//
+// Two alphabets: the standard RFC 4648 one (+/) and the URL-safe one (-_).
+// Standard encoding always pads to a multiple of four characters. URL-safe
+// encoding defaults to the padded Go `base64.URLEncoding` shape and can omit
+// padding with `padding = false`, matching `base64.RawURLEncoding`.
+// Decoding is strict: the alphabet is exactly the one the called pair names,
+// padding only appears where canonical RFC 4648 permits it, and discarded
+// trailing bits must be zero. The URL pair accepts either padded or raw
+// unpadded input. Decode positions are UTF-8 byte offsets in the encoded text.
+//
+// The module also provides streaming `Base64Decoder` / `Base64Encoder`
+// wrappers over the std.io Reader / Writer traits. Streaming APIs retain only
+// an incomplete encoded group plus their bounded decoded/output buffers.
+// Resource ceilings are therefore caller-owned; use LimitReader/LimitWriter
+// when a transfer budget is required.
+// ============================================================================
+
+/// A base64 decoding failure at an encoded-input byte offset.
+public type sendable Base64Error(public detail: String, public position: Int);
+
+/// Exposes Base64Error through the standard error surface.
+given Base64Error: Error {
+
+    /// Return the codec diagnostic.
+    public message(self): String = self.detail;
+
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Formats a base64 decoding failure.
+given Base64Error: ToString {
+
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String = self.message();
+};
+
+/// Decode one standard-alphabet character (+/). `None` for anything else.
+protected let std_value(c: UInt8): Option[UInt] = {
+    let v = UInt(c);
+    if v >= 65 and v <= 90 then {
+        return Option[UInt].Some(v - 65);
+    };
+    if v >= 97 and v <= 122 then {
+        return Option[UInt].Some(v - 97 + 26);
+    };
+    if v >= 48 and v <= 57 then {
+        return Option[UInt].Some(v - 48 + 52);
+    };
+    if v == 43 then {
+        return Option[UInt].Some(62);
+    };
+    if v == 47 then {
+        return Option[UInt].Some(63);
+    };
+    return Option[UInt].None();
+};
+
+/// Decode one URL-safe-alphabet character (-_). `None` for anything else.
+protected let url_value(c: UInt8): Option[UInt] = {
+    let v = UInt(c);
+    if v >= 65 and v <= 90 then {
+        return Option[UInt].Some(v - 65);
+    };
+    if v >= 97 and v <= 122 then {
+        return Option[UInt].Some(v - 97 + 26);
+    };
+    if v >= 48 and v <= 57 then {
+        return Option[UInt].Some(v - 48 + 52);
+    };
+    if v == 45 then {
+        return Option[UInt].Some(62);
+    };
+    if v == 95 then {
+        return Option[UInt].Some(63);
+    };
+    return Option[UInt].None();
+};
+
+/// Encode bytes as standard base64 text (alphabet `+/`, `=` padded to a
+/// multiple of four characters). Never fails.

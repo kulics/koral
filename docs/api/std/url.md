@@ -62,18 +62,32 @@ public type mutable UrlBuilder;
 
 ## Given Implementations
 ```koral
-/// Exposes UrlError through the standard error surface.
-given UrlError: Error {
-    /// Return the codec diagnostic.
-    public message(self): String;
-    /// A syntax error has no wrapped cause.
-    public source(self): Option[Error];
-};
-
-/// Formats a URL text decoding failure.
-given UrlError: ToString {
-    /// Return the same diagnostic as `message`.
-    public to_string(self): String;
+/// Build immutable URL values from mutable construction state.
+given UrlBuilder {
+    /// Start with an empty relative reference.
+    public new(): UrlBuilder;
+    /// Start from a snapshot of an existing URL or relative reference.
+    public from_url(url: Url): UrlBuilder;
+    /// Set the serialized scheme text.
+    public set_scheme(self, scheme: String): UrlBuilder;
+    /// Remove the scheme.
+    public clear_scheme(self): UrlBuilder;
+    /// Set explicit authority presence and contents.
+    public set_authority(self, authority: UrlAuthority): UrlBuilder;
+    /// Remove the authority delimiter and all authority components.
+    public clear_authority(self): UrlBuilder;
+    /// Set the serialized path component.
+    public set_path(self, path: String): UrlBuilder;
+    /// Set an explicit serialized query, including `Some("")`.
+    public set_query(self, query: String): UrlBuilder;
+    /// Remove the query delimiter and contents.
+    public clear_query(self): UrlBuilder;
+    /// Set an explicit serialized fragment, including `Some("")`.
+    public set_fragment(self, fragment: String): UrlBuilder;
+    /// Remove the fragment delimiter and contents.
+    public clear_fragment(self): UrlBuilder;
+    /// Validate the accumulated components and produce an immutable URL.
+    public build(self): Result[Url];
 };
 
 /// Construct and inspect an RFC 3986 authority value.
@@ -106,7 +120,33 @@ given UrlHost: Eq {
     public equals(self, other: UrlHost): Bool;
 };
 
-/// Parse RFC 3986 URLs and relative references through the standard trait.
+/// Render a URL as RFC 3986 text.
+given Url: ToString {
+    /// Serialize this URL using typed host and explicit component presence.
+    public to_string(self): String;
+};
+
+/// Compare URL values by all stored components and authority presence.
+given Url: Eq {
+    /// Return whether two URLs have identical stored components.
+    public equals(self, other: Url): Bool;
+};
+
+/// Exposes UrlError through the standard error surface.
+given UrlError: Error {
+    /// Return the codec diagnostic.
+    public message(self): String;
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error];
+};
+
+/// Formats a URL text decoding failure.
+given UrlError: ToString {
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String;
+};
+
+/// Parse RFC 3986 URL values.
 given Url: Parseable {
     /// Parse one RFC 3986 URL or relative reference.
     public parse(input: String): Result[Url];
@@ -148,45 +188,5 @@ given Url {
     public origin(self): Option[Url];
     /// Return whether this URL declares a scheme.
     public is_absolute(self): Bool;
-};
-
-/// Construct URL values through explicit mutable build steps.
-given UrlBuilder {
-    /// Start with an empty relative reference.
-    public new(): UrlBuilder;
-    /// Start from a snapshot of an existing URL or relative reference.
-    public from_url(url: Url): UrlBuilder;
-    /// Set the serialized scheme text.
-    public set_scheme(self, scheme: String): UrlBuilder;
-    /// Remove the scheme.
-    public clear_scheme(self): UrlBuilder;
-    /// Set explicit authority presence and contents.
-    public set_authority(self, authority: UrlAuthority): UrlBuilder;
-    /// Remove the authority delimiter and all authority components.
-    public clear_authority(self): UrlBuilder;
-    /// Set the serialized path component.
-    public set_path(self, path: String): UrlBuilder;
-    /// Set an explicit serialized query, including `Some("")`.
-    public set_query(self, query: String): UrlBuilder;
-    /// Remove the query delimiter and contents.
-    public clear_query(self): UrlBuilder;
-    /// Set an explicit serialized fragment, including `Some("")`.
-    public set_fragment(self, fragment: String): UrlBuilder;
-    /// Remove the fragment delimiter and contents.
-    public clear_fragment(self): UrlBuilder;
-    /// Validate the accumulated components and produce an immutable URL.
-    public build(self): Result[Url];
-};
-
-/// Render a complete URL or relative reference.
-given Url: ToString {
-    /// Serialize this URL using typed host and explicit component presence.
-    public to_string(self): String;
-};
-
-/// Compare URL values by all stored components and authority presence.
-given Url: Eq {
-    /// Return whether two URLs have identical stored components.
-    public equals(self, other: Url): Bool;
 };
 ```

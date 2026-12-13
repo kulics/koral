@@ -1,0 +1,278 @@
+using "std" { ... };
+using "std/async" { TaskPool };
+using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
+using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/sync" { AtomicBool, AtomicUInt, Mutex };
+using "std/text" { Parseable };
+using "std/time" { MonoTime };
+using "std/tls" { TlsClientConfig, TlsConnection, TlsConnector, TlsError };
+using "std/url" { Url, UrlBuilder, UrlHost };
+/// Construct, consume, and close streaming HTTP bodies.
+given HttpBody {
+    /// Create a body with a known length from an owned copy of borrowed bytes.
+    public from_bytes(bytes: []UInt8): HttpBody = {
+        let length = bytes.count();
+        let buffer = ByteBuffer.from_bytes(bytes);
+        return HttpBody(
+            Option[([]mutable UInt8) -> Result[Int]].Some(
+                (into) => buffer.read(into = into),
+            ),
+            Option[HttpConnection].None(),
+            Option[HttpClient].None(),
+            HttpBodyFraming.Stream(),
+            0,
+            0,
+            false,
+            Option[Int].Some(length),
+            Option[MonoTime].None(),
+            false,
+        );
+    };
+
+    /// Create a UTF-8 body with its byte length as `Content-Length`.
+    public from_string(text: String): HttpBody = HttpBody.from_bytes(text.as_bytes());
+
+    /// Wrap a generic Reader, optionally declaring its exact byte length.
+    public from_reader[R: Reader](
+        reader: R,
+        content_length: Option[Int] = .None(),
+    ): HttpBody = {
+        return HttpBody(
+            Option[([]mutable UInt8) -> Result[Int]].Some(
+                (into) => reader.read(into = into),
+            ),
+            Option[HttpConnection].None(),
+            Option[HttpClient].None(),
+            HttpBodyFraming.Stream(),
+            0,
+            0,
+            false,
+            content_length,
+            Option[MonoTime].None(),
+            false,
+        );
+    };
+
+    /// Return the declared or parsed body length, when framing provides one.
+    public content_length(self): Option[Int] = self.length_value;
+
+    /// Close the body; an unconsumed response connection is discarded.
+    public close(self): Result[Void] = {
+        if self.closed then {
+            return Result[Void].Ok({});
+        };
+        self.closed = true;
+        self.framing = HttpBodyFraming.Closed();
+        self.source = Option[([]mutable UInt8) -> Result[Int]].None();
+        self.close_connection();
+        return Result[Void].Ok({});
+    };
+
+    protected close_connection(self): Void = {
+        self.closed = true;
+        self.framing = HttpBodyFraming.Closed();
+        self.source = Option[([]mutable UInt8) -> Result[Int]].None();
+        when self.connection in {
+            .Some(connection) then connection.discard(),
+            .None() then {},
+        };
+        self.connection = Option[HttpConnection].None();
+        self.pool_owner = Option[HttpClient].None();
+    };
+
+    protected finish(self, reusable: Bool): Void = {
+        if self.closed then {
+            return;
+        };
+        self.closed = true;
+        self.framing = HttpBodyFraming.Closed();
+        self.source = Option[([]mutable UInt8) -> Result[Int]].None();
+        if reusable then {
+            when self.connection in {
+                .Some(connection) then when self.pool_owner in {
+                    .Some(client) then client.release(connection),
+                    .None() then connection.discard(),
+                },
+                .None() then {},
+            };
+        } else {
+            self.close_connection();
+        };
+        self.connection = Option[HttpConnection].None();
+        self.pool_owner = Option[HttpClient].None();
+    };
+
+    protected conn(self): HttpConnection = when self.connection in {
+        .Some(connection) then connection,
+        .None() then panic("HTTP body has no connection"),
+    };
+
+    protected read_fixed(self, into: []mutable UInt8): Result[Int] = {
+        if self.remaining == 0 then {
+            self.finish(self.conn().reusable);
+            return Result[Int].Ok(0);
+        };
+        let amount = min(into.count(), self.remaining);
+        if amount == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = self.conn().read_into(into[0..<amount], self.deadline) or let error in {
+            self.close_connection();
+            return Result[Int].Error(error);
+        };
+        if n == 0 then {
+            self.close_connection();
+            return Result[Int].Error(
+                connection_closed_error("read fixed-length HTTP body"),
+            );
+        };
+        self.remaining -= n;
+        if self.remaining == 0 then {
+            self.finish(self.conn().reusable);
+        };
+        return Result[Int].Ok(n);
+    };
+
+    protected read_chunk_line(self): Result[Void] = {
+        let line = self.conn().read_line(self.deadline, 8192, "chunk size") or let error in {
+            self.close_connection();
+            return Result[Void].Error(error);
+        };
+        let raw_size_text = when line.find(";") in {
+            .Some(index) then line.substring(0..<index),
+            .None() then line,
+        };
+        let size_text = trim_http_ows(raw_size_text);
+        if size_text.is_empty() then {
+            self.close_connection();
+            return Result[Void].Error(
+                protocol_error("read chunked body", "empty chunk size"),
+            );
+        };
+        let bytes = size_text.as_bytes();
+        let mutable hex = UInt64(0);
+        for value in bytes then {
+            let digit = if value >= 48 and value <= 57 then Int(value) - 48
+            else if value >= 65 and value <= 70 then Int(value) - 65 + 10
+            else if value >= 97 and value <= 102 then Int(value) - 97 + 10 else -1;
+            if digit < 0 or hex > (UInt64.max_value() - UInt64(digit)) / UInt64(16) then {
+                self.close_connection();
+                return Result[Void].Error(
+                    protocol_error("read chunked body", "invalid hexadecimal chunk size"),
+                );
+            };
+            hex = hex * UInt64(16) + UInt64(digit);
+        };
+        if hex > UInt64(Int.max_value()) then {
+            self.close_connection();
+            return Result[Void].Error(
+                protocol_error("read chunked body", "chunk is too large"),
+            );
+        };
+        self.chunk_remaining = Int(hex);
+        self.chunk_line_pending = false;
+        return Result[Void].Ok({});
+    };
+
+    protected read_chunked(self, into: []mutable UInt8): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        while true then {
+            if self.chunk_line_pending then {
+                self.read_chunk_line() or return;
+                if self.chunk_remaining == 0 then {
+                    self.conn().read_trailers(self.deadline, 100, 65536) or let error in {
+                        self.close_connection();
+                        return Result[Int].Error(error);
+                    };
+                    self.finish(self.conn().reusable);
+                    return Result[Int].Ok(0);
+                };
+            };
+            if self.chunk_remaining > 0 then {
+                let amount = min(into.count(), self.chunk_remaining);
+                let n = self.conn().read_into(into[0..<amount], self.deadline) or let error in {
+                    self.close_connection();
+                    return Result[Int].Error(error);
+                };
+                if n == 0 then {
+                    self.close_connection();
+                    return Result[Int].Error(
+                        connection_closed_error("read chunked HTTP body"),
+                    );
+                };
+                self.chunk_remaining -= n;
+                if self.chunk_remaining == 0 then {
+                    let crlf = make_bytes(2);
+                    self.conn().read_exact_bytes(crlf, self.deadline, "chunk terminator") or let error in {
+                        self.close_connection();
+                        return Result[Int].Error(error);
+                    };
+                    if crlf[0] != 13 or crlf[1] != 10 then {
+                        self.close_connection();
+                        return Result[Int].Error(
+                            protocol_error(
+                                "read chunked HTTP body",
+                                "chunk data not followed by CRLF",
+                            ),
+                        );
+                    };
+                    self.chunk_line_pending = true;
+                };
+                return Result[Int].Ok(n);
+            };
+        };
+        return Result[Int].Ok(0);
+    };
+};
+
+/// Decode HTTP framing through the standard Reader boundary.
+given HttpBody: Reader {
+    /// Stream decoded body bytes according to its selected framing state.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        if self.closed then {
+            return Result[Int].Ok(0);
+        };
+        if deadline_expired(self.deadline) then {
+            self.close_connection();
+            return Result[Int].Error(timeout_error("read response body"));
+        };
+        return when self.framing in {
+            .Stream() then when self.source in {
+                .Some(read) then read(into),
+                .None() then Result[Int].Ok(0),
+            },
+            .Fixed() then self.read_fixed(into),
+            .Chunked() then self.read_chunked(into),
+            .Eof() then {
+                let n = self.conn().read_into(into, self.deadline) or let error in {
+                    self.close_connection();
+                    return Result[Int].Error(error);
+                };
+                if n == 0 then {
+                    self.finish(false);
+                };
+                Result[Int].Ok(n)
+            },
+            .NoBody() then Result[Int].Ok(0),
+            .Closed() then Result[Int].Ok(0),
+        };
+    };
+};
+
+/// Response ownership closes the connection unless framing has completed.
+given HttpBody: Drop {
+    /// Dropping an unconsumed response body is equivalent to `close`.
+    drop(self): Void = {
+        self.source = Option[([]mutable UInt8) -> Result[Int]].None();
+        if not self.closed and self.connection.is_some() then {
+            self.close_connection();
+        };
+    };
+};
+
+/// Shared request builder operations.

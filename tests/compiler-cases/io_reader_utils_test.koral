@@ -2,6 +2,7 @@
 // EXPECT: skip_until_ok
 // EXPECT: split_ok
 // EXPECT: read_string_buf_ok
+// EXPECT: read_all_limited_ok
 // io 完成件/文本层补角：copy_n（Go CopyN，短拷 Ok(实际值)）+
 // skip_until（read_until 的吞掉形）+ split（lines() 的字节推广，
 // 无幻影尾段）+ BufReader.read_string（固有优化形）。
@@ -9,6 +10,8 @@
 using "std/io" { ... };
 
 type mutable TestSink(buf: List[UInt8]);
+
+type mutable FailingReader(mutable remaining: Int);
 
 given TestSink: Writer {
     public write(self, from: []UInt8 =): Result[Int] = {
@@ -19,7 +22,23 @@ given TestSink: Writer {
     public flush(self): Result[Void] = Result[Void].Ok({});
 };
 
-let wstr(p: List[UInt8]): String = p.borrow_slice((sl) => String.from_bytes(sl).unwrap());
+given FailingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.remaining == 0 then {
+            return Result[Int].Error(IoError.Other("source failure"));
+        };
+        let amount = min(into.count(), self.remaining);
+        for index in 0..<amount then {
+            into[index] = UInt8(120);
+        };
+        self.remaining -= amount;
+        return Result[Int].Ok(amount);
+    };
+};
+
+let wstr(p: List[UInt8]): String = p.borrow_slice(
+    (sl) => String.from_bytes(sl).unwrap(),
+);
 
 let piece_str(p: List[UInt8]): String = wstr(p);
 
@@ -80,7 +99,10 @@ let test_split(): Void = {
     while it2.next() is .Some(item) then {
         parts2.push(piece_str(item.unwrap()));
     };
-    assert(parts2.join_to_string("|") == "x|y", "unterminated remainder is its own piece");
+    assert(
+        parts2.join_to_string("|") == "x|y",
+        "unterminated remainder is its own piece",
+    );
 
     // 无分隔符：整段一块。
     let src3 = ByteBuffer.from_string("solo");
@@ -117,9 +139,35 @@ let test_read_string(): Void = {
     println("read_string_buf_ok");
 };
 
+let test_read_all_limited(): Void = {
+    assert(
+        wstr(ByteBuffer.from_string("abc").read_all_limited(max_bytes = 3).unwrap()) == "abc",
+        "exact read limit",
+    );
+    when ByteBuffer.from_string("abcd").read_all_limited(max_bytes = 3) in {
+        .Error(error) then {
+            if error is concrete: IoError then {
+                assert(concrete is .LimitExceeded(3), "explicit limit error");
+            } else {
+                assert(false, "limit error should be IoError");
+            };
+        },
+        .Ok(_) then assert(false, "oversized read accepted"),
+    };
+    when FailingReader(3).read_all_limited(max_bytes = 3) in {
+        .Error(error) then assert(
+            error.message() == "source failure",
+            "source error preserved",
+        ),
+        .Ok(_) then assert(false, "source probe error hidden"),
+    };
+    println("read_all_limited_ok");
+};
+
 let main(): Void = {
     test_copy_n();
     test_skip_until();
     test_split();
     test_read_string();
+    test_read_all_limited();
 };

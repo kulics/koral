@@ -1,0 +1,82 @@
+using "std" { ... };
+/// A reusable parser built from a command schema.
+public type CliParser[T: Any](protected spec: CliSpec[T]);
+
+/// Stable classifications for CLI syntax and reducer failures.
+public type sendable CliErrorKind {
+    MissingCommand(),
+    UnknownCommand(),
+    UnknownOption(),
+    MissingValue(),
+    InvalidValue(),
+    MissingArgument(),
+    UnexpectedArgument(),
+};
+
+/// A structured command-line parse error.
+public type sendable CliError(
+    protected kind: CliErrorKind,
+    protected parser_path: FrozenList[String],
+    protected token: Option[String],
+    protected position: Option[Int],
+    protected detail: String,
+    protected cause: Option[Error],
+);
+
+protected let cli_error(
+    kind: CliErrorKind,
+    parser_path: List[String],
+    token: Option[String],
+    position: Option[Int],
+    detail: String,
+    cause: Option[Error],
+): CliError =
+    CliError(kind, parser_path.to_frozen_list(), token, position, detail, cause);
+
+/// Inspect structured parse errors.
+given CliError {
+    /// Return the stable classification.
+    public kind(self): CliErrorKind = self.kind;
+
+    /// Return the selected parser path without the program name.
+    public command_path(self): List[String] = self.parser_path.to_list();
+
+    /// Return the offending token when one exists.
+    public token(self): Option[String] = self.token;
+
+    /// Return the argv index of the offending token when known.
+    public position(self): Option[Int] = self.position;
+};
+
+/// Expose CLI syntax and reducer failures through Error.
+given CliError: Error {
+    /// Render the user-facing diagnostic.
+    public message(self): String = self.detail;
+
+    /// Return the wrapped reducer failure when one exists.
+    public source(self): Option[Error] = self.cause;
+};
+
+/// A requested help page carried through the Result error channel.
+public type sendable CliHelp(
+    protected parser_path: FrozenList[String],
+    protected text: String,
+);
+
+/// Inspect help control flow.
+given CliHelp {
+    /// Return the selected parser path without the program name.
+    public command_path(self): List[String] = self.parser_path.to_list();
+
+    /// Return the generated help text.
+    public text(self): String = self.text;
+};
+
+/// Expose help through the same Result error channel as parse failures.
+given CliHelp: Error {
+    /// Render the generated help page.
+    public message(self): String = self.text;
+
+    /// Help has no wrapped source.
+    public source(self): Option[Error] = Option[Error].None();
+};

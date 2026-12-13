@@ -1,0 +1,459 @@
+using "std" { ... };
+using "std/net" { IpAddr };
+using "std/text" { Parseable };
+protected let url_syntax_error(detail: String, position: Int): Result[Url] =
+    Result[Url].Error(UrlError(detail, position));
+
+protected let is_ascii_alpha(b: UInt8): Bool =
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122);
+
+protected let is_ascii_digit(b: UInt8): Bool = b >= 48 and b <= 57;
+
+protected let is_url_unreserved(b: UInt8): Bool =
+    is_ascii_alpha(b) or is_ascii_digit(b) or b == 45 or b == 46 or b == 95 or b == 126;
+
+protected let is_url_sub_delim(b: UInt8): Bool =
+    b == 33 or b == 36 or b == 38 or b == 39 or b == 40 or b == 41 or b == 42 or b == 43 or b == 44 or b == 59 or b == 61;
+
+protected let is_scheme_tail(b: UInt8): Bool =
+    is_ascii_alpha(b) or is_ascii_digit(b) or b == 43 or b == 45 or b == 46;
+
+protected let validate_scheme(s: String, offset: Int): Result[Void] = {
+    if s.is_empty() or not is_ascii_alpha(s[0]) then {
+        return Result[Void].Error(UrlError("URL parse: invalid scheme", offset));
+    };
+    let mutable i = 1;
+    while i < s.count() then {
+        if not is_scheme_tail(s[i]) then {
+            return Result[Void].Error(UrlError("URL parse: invalid scheme", offset + i));
+        };
+        i += 1;
+    };
+    return Result[Void].Ok({});
+};
+
+/// Validate a component in RFC 3986 syntax. `kind` is:
+/// 0 = userinfo, 1 = reg-name, 2 = path, 3 = query/fragment.
+protected let validate_url_component(text: String, kind: Int, offset: Int): Result[Void] = {
+    let mutable i = 0;
+    while i < text.count() then {
+        let b = text[i];
+        if b == 37 then {
+            if i + 2 >= text.count() or hex_digit(text[i + 1]) is .None() or hex_digit(
+                text[i + 2],
+            ) is .None() then {
+                return Result[Void].Error(
+                    UrlError(
+                        "URL parse: invalid percent escape at offset \(offset + i)",
+                        offset + i,
+                    ),
+                );
+            };
+            i += 3;
+            continue;
+        };
+        let mutable valid = is_url_unreserved(b) or is_url_sub_delim(b);
+        if kind == 0 then {
+            valid = valid or b == 58;
+        } else if kind == 2 then {
+            valid = valid or b == 58 or b == 64 or b == 47;
+        } else if kind == 3 then {
+            valid = valid or b == 58 or b == 64 or b == 47 or b == 63;
+        };
+        if not valid then {
+            return Result[Void].Error(
+                UrlError(
+                    "URL parse: invalid character in component at offset \(offset + i)",
+                    offset + i,
+                ),
+            );
+        };
+        i += 1;
+    };
+    return Result[Void].Ok({});
+};
+
+protected let parse_url_port(text: String, offset: Int): Result[Option[UInt16]] = {
+    if text.is_empty() then {
+        return Result[Option[UInt16]].Error(UrlError("URL parse: empty port", offset));
+    };
+    return when UInt16.parse(text) in {
+        .Ok(port) then Result[Option[UInt16]].Ok(Option[UInt16].Some(port)),
+        .Error(_) then Result[Option[UInt16]].Error(
+            UrlError("URL parse: invalid port", offset),
+        ),
+    };
+};
+
+protected let parse_url_host(host_text: String, offset: Int): Result[UrlHost] = {
+    if host_text.is_empty() then {
+        return Result[UrlHost].Error(UrlError("URL parse: empty host", offset));
+    };
+
+    when IpAddr.parse(host_text) in {
+        .Ok(address) then {
+            return when address in {
+                .V4(_) then Result[UrlHost].Ok(UrlHost.Ip(address)),
+                .V6(_) then Result[UrlHost].Error(
+                    UrlError("URL parse: IPv6 host must be bracketed", offset),
+                ),
+            };
+        },
+        .Error(_) then {},
+    };
+
+    validate_url_component(host_text, 1, offset) or let error in {
+        return Result[UrlHost].Error(error);
+    };
+    return Result[UrlHost].Ok(UrlHost.Name(host_text));
+};
+
+protected let parse_url_authority(
+    authority: String,
+    offset: Int,
+): Result[ParsedUrlAuthority] = {
+    let mutable host_port = authority;
+    let mutable userinfo = Option[String].None();
+    when authority.split_last_once("@") in {
+        .Some(parts) then {
+            userinfo = Option[String].Some(parts.first);
+            host_port = parts.second;
+            validate_url_component(parts.first, 0, offset) or let error in {
+                return Result[ParsedUrlAuthority].Error(error);
+            };
+            decode_url_userinfo(parts.first, offset) or let error in {
+                return Result[ParsedUrlAuthority].Error(error);
+            };
+        },
+        .None() then {},
+    };
+
+    if host_port.contains("@") then {
+        let at = host_port.find("@").unwrap();
+        return Result[ParsedUrlAuthority].Error(
+            UrlError(
+                "URL parse: invalid '@' in host",
+                offset + authority.count() - host_port.count() + at,
+            ),
+        );
+    };
+
+    let host_port_offset = offset + authority.count() - host_port.count();
+    if host_port.starts_with("[") then {
+        let close = host_port.find("]") or else -1;
+        if close < 0 then {
+            return Result[ParsedUrlAuthority].Error(
+                UrlError("URL parse: unterminated IPv6 host", host_port_offset),
+            );
+        };
+        let encoded_address = host_port.substring(1..<close);
+        let decoded_address = percent_decode(encoded_address) or else {
+            return Result[ParsedUrlAuthority].Error(
+                UrlError("URL parse: invalid IPv6 zone", host_port_offset + 1),
+            );
+        };
+        let address = when IpAddr.parse(decoded_address) in {
+            .Ok(value) then value,
+            .Error(_) then {
+                return Result[ParsedUrlAuthority].Error(
+                    UrlError("URL parse: invalid IPv6 host", host_port_offset + 1),
+                );
+            },
+        };
+        if not address.is_ipv6() then {
+            return Result[ParsedUrlAuthority].Error(
+                UrlError("URL parse: bracketed host is not IPv6", host_port_offset + 1),
+            );
+        };
+
+        let suffix = host_port.substring((close + 1)..<host_port.count());
+        let port = if suffix.is_empty() then {
+            Option[UInt16].None()
+        } else if suffix.starts_with(":") then {
+            let parsed = parse_url_port(
+                suffix.substring(1..<suffix.count()),
+                host_port_offset + close + 2,
+            ) or let error in {
+                return Result[ParsedUrlAuthority].Error(error);
+            };
+            parsed
+        } else {
+            return Result[ParsedUrlAuthority].Error(
+                UrlError(
+                    "URL parse: invalid authority suffix",
+                    host_port_offset + close + 1,
+                ),
+            );
+        };
+        return Result[ParsedUrlAuthority].Ok(
+            ParsedUrlAuthority(userinfo, Option[UrlHost].Some(UrlHost.Ip(address)), port),
+        );
+    };
+
+    if host_port.contains("[") or host_port.contains("]") then {
+        return Result[ParsedUrlAuthority].Error(
+            UrlError("URL parse: invalid bracket in host", host_port_offset),
+        );
+    };
+
+    let mutable host_text = host_port;
+    let mutable port = Option[UInt16].None();
+    when host_port.split_last_once(":") in {
+        .Some(parts) then {
+            host_text = parts.first;
+            if host_text.contains(":") then {
+                return Result[ParsedUrlAuthority].Error(
+                    UrlError("URL parse: IPv6 host must be bracketed", host_port_offset),
+                );
+            };
+            port = parse_url_port(parts.second, host_port_offset + host_text.count() + 1) or let error in {
+                return Result[ParsedUrlAuthority].Error(error);
+            };
+        },
+        .None() then {},
+    };
+
+    let host = if host_text.is_empty() then {
+        Option[UrlHost].None()
+    } else {
+        let parsed = parse_url_host(host_text, host_port_offset) or let error in {
+            return Result[ParsedUrlAuthority].Error(error);
+        };
+        Option[UrlHost].Some(parsed)
+    };
+    return Result[ParsedUrlAuthority].Ok(ParsedUrlAuthority(userinfo, host, port));
+};
+
+protected let url_path_without_authority_is_valid(path: String): Bool = {
+    if path.is_empty() or path.starts_with("/") then {
+        return true;
+    };
+    let colon = path.find(":");
+    let slash = path.find("/");
+    return when colon in {
+        .None() then true,
+        .Some(c) then when slash in {
+            .None() then false,
+            .Some(s) then s < c,
+        },
+    };
+};
+
+protected let validate_url_host(host: UrlHost): Result[Void] = when host in {
+    .Name(name) then {
+        if name.is_empty() then {
+            return Result[Void].Error(UrlError("URL build: empty host", 0));
+        };
+        validate_url_component(name, 1, 0)
+    },
+    .Ip(_) then Result[Void].Ok({}),
+};
+
+protected let decode_userinfo_component(
+    value: String,
+    offset: Int,
+    who: String,
+): Result[String] = {
+    return when percent_decode(value) in {
+        .Ok(decoded) then Result[String].Ok(decoded),
+        .Error(error) then {
+            if error is concrete: UrlError then {
+                Result[String].Error(
+                    UrlError("URL parse: invalid \(who)", offset + concrete.position),
+                )
+            } else {
+                Result[String].Error(UrlError("URL parse: invalid \(who)", offset))
+            }
+        },
+    };
+};
+
+protected let decode_url_userinfo(
+    raw: String,
+    offset: Int,
+): Result[Pair[Option[String], Option[String]]] = {
+    return when raw.split_once(":") in {
+        .Some(parts) then {
+            let username = decode_userinfo_component(parts.first, offset, "username") or let error in {
+                return Result[Pair[Option[String], Option[String]]].Error(error);
+            };
+            let password = decode_userinfo_component(
+                parts.second,
+                offset + parts.first.count() + 1,
+                "password",
+            ) or let error in {
+                return Result[Pair[Option[String], Option[String]]].Error(error);
+            };
+            Result[Pair[Option[String], Option[String]]].Ok(
+                Pair[Option[String], Option[String]](
+                    Option[String].Some(username),
+                    Option[String].Some(password),
+                ),
+            )
+        },
+        .None() then {
+            let username = decode_userinfo_component(raw, offset, "username") or let error in {
+                return Result[Pair[Option[String], Option[String]]].Error(error);
+            };
+            Result[Pair[Option[String], Option[String]]].Ok(
+                Pair[Option[String], Option[String]](
+                    Option[String].Some(username),
+                    Option[String].None(),
+                ),
+            )
+        },
+    };
+};
+
+/// Construct and inspect an RFC 3986 authority value.
+given UrlAuthority {
+    /// Construct an explicit empty authority (`scheme://`).
+    public empty(): UrlAuthority =
+        UrlAuthority(Option[String].None(), Option[UrlHost].None(), Option[UInt16].None());
+
+    /// Construct an authority from decoded username/password text.
+    public new(
+        host: UrlHost,
+        port: Option[UInt16] = .None(),
+        username: Option[String] = .None(),
+        password: Option[String] = .None(),
+    ): Result[UrlAuthority] = {
+        validate_url_host(host) or let error in {
+            return Result[UrlAuthority].Error(error);
+        };
+        if password.is_some() and username.is_none() then {
+            return Result[UrlAuthority].Error(
+                UrlError("URL build: password requires username", 0),
+            );
+        };
+        let userinfo = when username in {
+            .Some(value) then {
+                let mutable raw = percent_encode(value, safe = "!$&'()*+,;=");
+                when password in {
+                    .Some(secret) then {
+                        raw = raw + ":" + percent_encode(secret, safe = "!$&'()*+,;=");
+                    },
+                    .None() then {},
+                };
+                Option[String].Some(raw)
+            },
+            .None() then Option[String].None(),
+        };
+        return Result[UrlAuthority].Ok(
+            UrlAuthority(userinfo, Option[UrlHost].Some(host), port),
+        );
+    };
+
+    /// Return the host, or `None` for an explicit empty authority.
+    public host(self): Option[UrlHost] = self.host_value;
+    /// Return the explicit port.
+    public port(self): Option[UInt16] = self.port_value;
+    /// Return the decoded username, if userinfo is present.
+    public username(self): Option[String] = when self.userinfo_value in {
+        .Some(raw) then decode_url_userinfo(raw, 0).unwrap().first,
+        .None() then Option[String].None(),
+    };
+    /// Return the decoded password, if userinfo has a password part.
+    public password(self): Option[String] = when self.userinfo_value in {
+        .Some(raw) then decode_url_userinfo(raw, 0).unwrap().second,
+        .None() then Option[String].None(),
+    };
+    /// Return the serialized userinfo component without the trailing `@`.
+    public userinfo(self): Option[String] = self.userinfo_value;
+};
+
+protected let render_url_host(host: UrlHost): String = when host in {
+    .Name(name) then name,
+    .Ip(address) then when address in {
+        .V6(ipv6) then {
+            let plain = ipv6.with_zone(Option[String].None()).to_string();
+            let zone = when ipv6.zone() in {
+                .Some(value) then "%25" + percent_encode(value),
+                .None() then "",
+            };
+            "[" + plain + zone + "]"
+        },
+        .V4(_) then address.to_string(),
+    },
+};
+
+/// Render a URL host, adding brackets and RFC 6874 escaping for IPv6 zones.
+given UrlHost: ToString {
+    /// Return this host in URL authority syntax.
+    public to_string(self): String = render_url_host(self);
+};
+
+/// Compare URL hosts structurally, including IPv6 zone identity.
+given UrlHost: Eq {
+    /// Return whether two parsed hosts represent the same stored value.
+    public equals(self, other: UrlHost): Bool = when self in {
+        .Name(left) then when other in {
+            .Name(right) then left == right,
+            .Ip(_) then false,
+        },
+        .Ip(left) then when other in {
+            .Ip(right) then left == right,
+            .Name(_) then false,
+        },
+    };
+};
+
+protected let remove_last_url_path_segment(path: String): String = {
+    let first = path.find("/");
+    if first.is_none() then {
+        return "";
+    };
+    let mutable last = first.unwrap();
+    let mutable from = last + 1;
+    while path.find("/", from = from) is .Some(at) then {
+        last = at;
+        from = at + 1;
+    };
+    return path.substring(0..<last);
+};
+
+protected let remove_dot_segments(path: String): String = {
+    let mutable input = path;
+    let mutable output = "";
+    while not input.is_empty() then {
+        if input.starts_with("../") then {
+            input = input.substring(3..<input.count());
+        } else if input.starts_with("./") then {
+            input = input.substring(2..<input.count());
+        } else if input.starts_with("/./") then {
+            input = "/" + input.substring(3..<input.count());
+        } else if input == "/." then {
+            input = "/";
+        } else if input.starts_with("/../") then {
+            input = "/" + input.substring(4..<input.count());
+            output = remove_last_url_path_segment(output);
+        } else if input == "/.." then {
+            input = "/";
+            output = remove_last_url_path_segment(output);
+        } else if input == "." or input == ".." then {
+            input = "";
+        } else {
+            let from = if input.starts_with("/") then 1 else 0;
+            let end = when input.find("/", from = from) in {
+                .Some(at) then at,
+                .None() then input.count(),
+            };
+            output = output + input.substring(0..<end);
+            input = input.substring(end..<input.count());
+        };
+    };
+    return output;
+};
+
+protected let merge_url_paths(base: Url, reference_path: String): String = {
+    if base._has_authority and base._path.is_empty() then {
+        return "/" + reference_path;
+    };
+    let slash = base._path.split_last_once("/");
+    return when slash in {
+        .Some(parts) then parts.first + "/" + reference_path,
+        .None() then reference_path,
+    };
+};
+
+/// Parse RFC 3986 URLs and relative references through the standard trait.

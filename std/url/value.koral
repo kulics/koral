@@ -1,0 +1,262 @@
+using "std" { ... };
+using "std/net" { IpAddr };
+using "std/text" { Parseable };
+/// Parse RFC 3986 URL values.
+given Url: Parseable {
+    /// Parse one RFC 3986 URL or relative reference.
+    public parse(input: String): Result[Url] = {
+        let mutable scheme = Option[String].None();
+        let mutable rest = input;
+        let mutable rest_offset = 0;
+
+        let mutable i = 0;
+        while i < input.count() then {
+            let b = input[i];
+            if b == 47 or b == 63 or b == 35 then {
+                break;
+            };
+            if b == 58 then {
+                let text = input.substring(0..<i);
+                validate_scheme(text, 0) or let error in {
+                    return Result[Url].Error(error);
+                };
+                scheme = Option[String].Some(text);
+                rest = input.substring((i + 1)..<input.count());
+                rest_offset = i + 1;
+                break;
+            };
+            i += 1;
+        };
+
+        let fragment = when rest.find("#") in {
+            .Some(at) then {
+                let value = rest.substring((at + 1)..<rest.count());
+                validate_url_component(value, 3, rest_offset + at + 1) or let error in {
+                    return Result[Url].Error(error);
+                };
+                rest = rest.substring(0..<at);
+                Option[String].Some(value)
+            },
+            .None() then Option[String].None(),
+        };
+
+        let query = when rest.find("?") in {
+            .Some(at) then {
+                let value = rest.substring((at + 1)..<rest.count());
+                validate_url_component(value, 3, rest_offset + at + 1) or let error in {
+                    return Result[Url].Error(error);
+                };
+                rest = rest.substring(0..<at);
+                Option[String].Some(value)
+            },
+            .None() then Option[String].None(),
+        };
+
+        let mutable has_authority = false;
+        let mutable userinfo = Option[String].None();
+        let mutable host = Option[UrlHost].None();
+        let mutable port = Option[UInt16].None();
+        let mutable path = rest;
+        let mutable path_offset = rest_offset;
+        if rest.starts_with("//") then {
+            has_authority = true;
+            let after_slashes = rest.substring(2..<rest.count());
+            let path_at = when after_slashes.find("/") in {
+                .Some(at) then at,
+                .None() then after_slashes.count(),
+            };
+            let authority_text = after_slashes.substring(0..<path_at);
+            let authority = parse_url_authority(authority_text, rest_offset + 2) or let error in {
+                return Result[Url].Error(error);
+            };
+            userinfo = authority.userinfo;
+            host = authority.host;
+            port = authority.port;
+            path = after_slashes.substring(path_at..<after_slashes.count());
+            path_offset = rest_offset + 2 + authority_text.count();
+        } else if scheme.is_none() and not url_path_without_authority_is_valid(path) then {
+            return url_syntax_error(
+                "URL parse: relative path first segment contains ':'",
+                rest_offset,
+            );
+        };
+
+        validate_url_component(path, 2, path_offset) or let error in {
+            return Result[Url].Error(error);
+        };
+        if has_authority and not path.is_empty() and not path.starts_with("/") then {
+            return url_syntax_error(
+                "URL parse: authority path must start with '/'",
+                rest_offset,
+            );
+        };
+
+        return Result[Url].Ok(
+            Url(scheme, has_authority, userinfo, host, port, path, query, fragment),
+        );
+    };
+};
+
+/// Resolve and inspect immutable RFC 3986 URL values.
+given Url {
+    /// Resolve a relative reference against this URL using RFC 3986 section 5.
+    public resolve(self, reference: String): Result[Url] = {
+        let ref = Url.parse(reference) or return;
+        if ref._scheme.is_some() then {
+            return Result[Url].Ok(
+                Url(
+                    ref._scheme,
+                    ref._has_authority,
+                    ref._userinfo,
+                    ref._host,
+                    ref._port,
+                    remove_dot_segments(ref._path),
+                    ref._query,
+                    ref._fragment,
+                ),
+            );
+        };
+
+        if ref._has_authority then {
+            return Result[Url].Ok(
+                Url(
+                    self._scheme,
+                    true,
+                    ref._userinfo,
+                    ref._host,
+                    ref._port,
+                    remove_dot_segments(ref._path),
+                    ref._query,
+                    ref._fragment,
+                ),
+            );
+        };
+
+        let resolved_path = if ref._path.is_empty() then self._path
+        else if ref._path.starts_with("/") then remove_dot_segments(ref._path)
+        else remove_dot_segments(merge_url_paths(self, ref._path));
+        let resolved_query = if not ref._path.is_empty() or ref._has_authority then {
+            ref._query
+        } else if ref._query.is_some() then {
+            ref._query
+        } else {
+            self._query
+        };
+        return Result[Url].Ok(
+            Url(
+                self._scheme,
+                self._has_authority,
+                self._userinfo,
+                self._host,
+                self._port,
+                resolved_path,
+                resolved_query,
+                ref._fragment,
+            ),
+        );
+    };
+
+    /// Return the scheme without the trailing colon.
+    public scheme(self): Option[String] = self._scheme;
+    /// Return the serialized userinfo component without the trailing `@`.
+    public userinfo(self): Option[String] = self._userinfo;
+    /// Return decoded username text, if userinfo is present.
+    public username(self): Option[String] = when self._userinfo in {
+        .Some(raw) then decode_url_userinfo(raw, 0).unwrap().first,
+        .None() then Option[String].None(),
+    };
+    /// Return decoded password text, if userinfo contains a password part.
+    public password(self): Option[String] = when self._userinfo in {
+        .Some(raw) then decode_url_userinfo(raw, 0).unwrap().second,
+        .None() then Option[String].None(),
+    };
+    /// Return the explicit authority, including an authority with no host.
+    public authority(self): Option[UrlAuthority] = if self._has_authority then {
+        Option[UrlAuthority].Some(UrlAuthority(self._userinfo, self._host, self._port))
+    } else {
+        Option[UrlAuthority].None()
+    };
+    /// Return the typed host, if this URL has one.
+    public host(self): Option[UrlHost] = self._host;
+    /// Return the explicit port, if present.
+    public port(self): Option[UInt16] = self._port;
+
+    /// Return the explicit port or the known default for this scheme.
+    public port_or_known_default(self): Option[UInt16] = when self._port in {
+        .Some(port) then Option[UInt16].Some(port),
+        .None() then when self._scheme in {
+            .None() then Option[UInt16].None(),
+            .Some(scheme) then {
+                let lower = scheme.to_ascii_lowercase();
+                if lower == "http" or lower == "ws" then {
+                    Option[UInt16].Some(UInt16(80))
+                } else if lower == "https" or lower == "wss" then {
+                    Option[UInt16].Some(UInt16(443))
+                } else if lower == "ftp" then {
+                    Option[UInt16].Some(UInt16(21))
+                } else {
+                    Option[UInt16].None()
+                }
+            },
+        },
+    };
+
+    /// Return the escaped path component.
+    public path(self): String = self._path;
+    /// Percent-decode the serialized path into UTF-8 text.
+    public decoded_path(self): Result[String] = percent_decode(self._path);
+    /// Return the escaped query component, preserving `Some("")`.
+    public query(self): Option[String] = self._query;
+    /// Return the escaped fragment component, preserving `Some("")`.
+    public fragment(self): Option[String] = self._fragment;
+    /// Percent-decode the fragment while preserving delimiter absence.
+    public decoded_fragment(self): Result[Option[String]] = when self._fragment in {
+        .Some(raw) then when percent_decode(raw) in {
+            .Ok(value) then Result[Option[String]].Ok(Option[String].Some(value)),
+            .Error(error) then Result[Option[String]].Error(error),
+        },
+        .None() then Result[Option[String]].Ok(Option[String].None()),
+    };
+
+    /// Return the HTTP request target: path plus query, never fragment.
+    public request_target(self): String = {
+        let target = StringBuilder.new();
+        if self._path.is_empty() then {
+            target.push_byte('/');
+        } else {
+            target.push_string(self._path);
+        };
+        when self._query in {
+            .Some(value) then {
+                target.push_byte('?');
+                target.push_string(value);
+            },
+            .None() then {},
+        };
+        return target.to_string();
+    };
+
+    /// Return scheme/authority only, with userinfo, path, query, and fragment removed.
+    public origin(self): Option[Url] = {
+        if self._scheme.is_none() or not self._has_authority or self._host.is_none() then {
+            return Option[Url].None();
+        };
+        return Option[Url].Some(
+            Url(
+                self._scheme,
+                true,
+                Option[String].None(),
+                self._host,
+                self._port,
+                "",
+                Option[String].None(),
+                Option[String].None(),
+            ),
+        );
+    };
+
+    /// Return whether this URL declares a scheme.
+    public is_absolute(self): Bool = self._scheme.is_some();
+};
+
+/// Construct URL values through explicit mutable build steps.

@@ -1,0 +1,313 @@
+using "std" { ... };
+using "std/io" { Reader, Writer };
+/// A state-validating streaming RFC 8259 encoder.
+public type mutable JsonEncoder[W: Writer](
+    protected mutable inner: Option[W],
+    protected mutable root: JsonRootState,
+    protected mutable frames: List[JsonStreamFrame],
+    protected mutable output_position: Int,
+    protected mutable finished: Bool,
+    protected mutable failure: Option[JsonFailure],
+);
+
+/// Creates and operates streaming JSON encoders.
+given[W: Writer] JsonEncoder[W] {
+    /// Encode one compact JSON value to `into`.
+    public new(into: W): JsonEncoder[W] =
+        JsonEncoder[W](
+            Option[W].Some(into),
+            JsonRootState.Start(),
+            List[JsonStreamFrame].new(),
+            0,
+            false,
+            Option[JsonFailure].None(),
+        );
+
+    protected inner_ref(self): W = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("JsonEncoder: inner already taken"),
+    };
+
+    protected remember_failure(self, error: Error): Error = {
+        self.failure = Option[JsonFailure].Some(JsonFailure(error));
+        return error;
+    };
+
+    protected remembered_error(self): Error = when self.failure in {
+        .Some(error) then error.error,
+        .None() then panic("JsonEncoder: missing remembered error"),
+    };
+
+    protected json_failure(self, detail: String): Error =
+        self.remember_failure(JsonError(detail, self.output_position));
+
+    protected ensure_writable(self): Result[Void] = {
+        if self.finished then {
+            return Result[Void].Error(
+                JsonError("write after finish", self.output_position),
+            );
+        };
+        if self.failure is .Some(_) then {
+            return Result[Void].Error(self.remembered_error());
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected emit(self, prefix: String, body: String): Result[Void] = {
+        let total = prefix + body;
+        self.inner_ref().write_all(from = total.as_bytes()) or let error in {
+            self.failure = Option[JsonFailure].Some(JsonFailure(error));
+            return Result[Void].Error(error);
+        };
+        self.output_position += total.count();
+        return Result[Void].Ok({});
+    };
+
+    protected value_prefix(self): Result[String] = {
+        if self.root is .Complete() then {
+            return Result[String].Error(self.json_failure("trailing JSON value"));
+        };
+        if self.frames.count() == 0 then {
+            if self.root is .Start() then {
+                return Result[String].Ok("");
+            };
+            return Result[String].Error(self.json_failure("invalid encoder state"));
+        };
+        let top = self.frames.count() - 1;
+        return when self.frames[top] in {
+            .ArrayFirst() or .ArrayValue() or .ObjectValue() then Result[String].Ok(""),
+            .ArrayComma() then Result[String].Ok(","),
+            _ then Result[String].Error(
+                self.json_failure("value not expected in this state"),
+            ),
+        };
+    };
+
+    protected complete_value(self): Void = {
+        if self.frames.count() == 0 then {
+            self.root = JsonRootState.Complete();
+            return;
+        };
+        let top = self.frames.count() - 1;
+        when self.frames[top] in {
+            .ArrayFirst() or .ArrayValue() or .ArrayComma() then {
+                self.frames[top] = JsonStreamFrame.ArrayComma();
+            },
+            .ObjectValue() then {
+                self.frames[top] = JsonStreamFrame.ObjectComma();
+            },
+            _ then panic("JsonEncoder: completed value in invalid state"),
+        };
+    };
+
+    protected begin_container(self): Void = {
+        if self.frames.count() == 0 then {
+            self.root = JsonRootState.InProgress();
+            return;
+        };
+        let top = self.frames.count() - 1;
+        when self.frames[top] in {
+            .ArrayFirst() or .ArrayValue() or .ArrayComma() then {
+                self.frames[top] = JsonStreamFrame.ArrayChild();
+            },
+            .ObjectValue() then {
+                self.frames[top] = JsonStreamFrame.ObjectChild();
+            },
+            _ then panic("JsonEncoder: started container in invalid state"),
+        };
+    };
+
+    protected finish_container_value(self): Void = {
+        if self.frames.count() == 0 then {
+            self.root = JsonRootState.Complete();
+            return;
+        };
+        let top = self.frames.count() - 1;
+        when self.frames[top] in {
+            .ArrayChild() then {
+                self.frames[top] = JsonStreamFrame.ArrayComma();
+            },
+            .ObjectChild() then {
+                self.frames[top] = JsonStreamFrame.ObjectComma();
+            },
+            _ then panic("JsonEncoder: completed container in invalid state"),
+        };
+    };
+
+    protected write_scalar(self, body: String): Result[Void] = {
+        let prefix = self.value_prefix() or return;
+        self.emit(prefix, body) or return;
+        self.complete_value();
+        return Result[Void].Ok({});
+    };
+
+    /// Write one structural or scalar token after strict state validation.
+    public write_token(self, token: JsonToken): Result[Void] = {
+        self.ensure_writable() or return;
+        return when token in {
+            .Null() then self.write_scalar("null"),
+            .Bool(value) then self.write_scalar(if value then "true" else "false"),
+            .Number(value) then {
+                let text = value.to_string();
+                if text == "null" then {
+                    return Result[Void].Error(self.json_failure("number is not finite"));
+                };
+                self.write_scalar(text)
+            },
+            .String(value) then self.write_scalar(escape_json_string(value)),
+            .ArrayStart() then {
+                if self.frames.count() + 1 > max_json_depth then {
+                    return Result[Void].Error(
+                        self.json_failure("maximum nesting depth exceeded"),
+                    );
+                };
+                let prefix = self.value_prefix() or return;
+                self.emit(prefix, "[") or return;
+                self.begin_container();
+                self.frames.push(JsonStreamFrame.ArrayFirst());
+                Result[Void].Ok({})
+            },
+            .ObjectStart() then {
+                if self.frames.count() + 1 > max_json_depth then {
+                    return Result[Void].Error(
+                        self.json_failure("maximum nesting depth exceeded"),
+                    );
+                };
+                let prefix = self.value_prefix() or return;
+                self.emit(prefix, "{") or return;
+                self.begin_container();
+                self.frames.push(JsonStreamFrame.ObjectFirst());
+                Result[Void].Ok({})
+            },
+            .Field(value) then {
+                if self.frames.count() == 0 then {
+                    return Result[Void].Error(
+                        self.json_failure("object field outside object"),
+                    );
+                };
+                let top = self.frames.count() - 1;
+                let prefix = when self.frames[top] in {
+                    .ObjectFirst() then "",
+                    .ObjectComma() then ",",
+                    _ then return Result[Void].Error(
+                        self.json_failure("object field not expected"),
+                    ),
+                };
+                self.emit(prefix, escape_json_string(value) + ":") or return;
+                self.frames[top] = JsonStreamFrame.ObjectValue();
+                Result[Void].Ok({})
+            },
+            .ArrayEnd() then {
+                if self.frames.count() == 0 then {
+                    return Result[Void].Error(
+                        self.json_failure("array end outside array"),
+                    );
+                };
+                let top = self.frames.count() - 1;
+                if self.frames[top] is not .ArrayFirst() and self.frames[top] is not .ArrayComma() then {
+                    return Result[Void].Error(
+                        self.json_failure("array end not expected"),
+                    );
+                };
+                self.emit("", "]") or return;
+                let _ = self.frames.pop();
+                self.finish_container_value();
+                Result[Void].Ok({})
+            },
+            .ObjectEnd() then {
+                if self.frames.count() == 0 then {
+                    return Result[Void].Error(
+                        self.json_failure("object end outside object"),
+                    );
+                };
+                let top = self.frames.count() - 1;
+                if self.frames[top] is not .ObjectFirst() and self.frames[top] is not .ObjectComma() then {
+                    return Result[Void].Error(
+                        self.json_failure("object end not expected"),
+                    );
+                };
+                self.emit("", "}") or return;
+                let _ = self.frames.pop();
+                self.finish_container_value();
+                Result[Void].Ok({})
+            },
+        };
+    };
+
+    protected write_value_inner(self, value: JsonValue): Result[Void] = {
+        return when value in {
+            .Null() then self.write_token(JsonToken.Null()),
+            .Bool(item) then self.write_token(JsonToken.Bool(item)),
+            .Number(item) then self.write_token(JsonToken.Number(item)),
+            .String(item) then self.write_token(JsonToken.String(item)),
+            .Array(items) then {
+                self.write_token(JsonToken.ArrayStart()) or return;
+                for item in items then {
+                    self.write_value_inner(item) or return;
+                };
+                self.write_token(JsonToken.ArrayEnd())
+            },
+            .Object(entries) then {
+                self.write_token(JsonToken.ObjectStart()) or return;
+                let keys = List[String].new();
+                for entry in entries then {
+                    keys.push(entry.first);
+                };
+                keys.sort();
+                for key in keys then {
+                    self.write_token(JsonToken.Field(key)) or return;
+                    self.write_value_inner(entries[key]) or return;
+                };
+                self.write_token(JsonToken.ObjectEnd())
+            },
+        };
+    };
+
+    /// Encode one complete `JsonValue` using canonical compact object order.
+    public write_value(self, value: JsonValue): Result[Void] =
+        self.write_value_inner(value);
+
+    /// Verify one complete root value and flush the wrapped Writer. Repeated
+    /// successful calls are harmless.
+    public finish(self): Result[Void] = {
+        if self.finished then {
+            return Result[Void].Ok({});
+        };
+        if self.failure is .Some(_) then {
+            return Result[Void].Error(self.remembered_error());
+        };
+        if self.root is .Start() then {
+            return Result[Void].Error(
+                self.json_failure("expected JSON value before finish"),
+            );
+        };
+        if self.root is .InProgress() or self.frames.count() != 0 then {
+            return Result[Void].Error(self.json_failure("incomplete JSON container"));
+        };
+        self.inner_ref().flush() or let error in {
+            self.failure = Option[JsonFailure].Some(JsonFailure(error));
+            return Result[Void].Error(error);
+        };
+        self.finished = true;
+        return Result[Void].Ok({});
+    };
+
+    /// Finish and return the wrapped Writer.
+    public into_inner(self): Result[W] = {
+        self.finish() or return;
+        let inner = self.inner_ref();
+        self.inner = Option[W].None();
+        return Result[W].Ok(inner);
+    };
+};
+
+/// Prevent silently dropping an incomplete or unflushed JSON encoder.
+given[W: Writer] JsonEncoder[W]: Drop {
+
+    /// Finish on drop, panicking when no caller remains to receive a failure.
+    drop(self): Void = {
+        if self.failure is .None() and not self.finished and self.inner is .Some(_) then {
+            self.finish().unwrap();
+        };
+    };
+};

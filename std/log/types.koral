@@ -1,0 +1,133 @@
+using "std" { ... };
+using "std/io" { Stderr, Writer, stderr };
+using "std/sync" { Mutex };
+using "std/time" { DateTime };
+/// The ordered severity of a structured log event.
+public type sendable LogLevel {
+    Trace(),
+    Debug(),
+    Info(),
+    Warn(),
+    Error(),
+};
+
+/// A value supported in a structured log field.
+public type sendable LogValue {
+    String(value: String),
+    Int(value: Int64),
+    UInt(value: UInt64),
+    Float(value: Float64),
+    Bool(value: Bool),
+    Null(),
+};
+
+/// One immutable structured log event with an explicit field snapshot.
+public type sendable LogRecord(
+    public level: LogLevel,
+    public event: String,
+    public fields: FrozenDict[String, LogValue],
+    public timestamp: DateTime,
+);
+
+/// A destination for complete structured log records.
+public trait sendable LogSink {
+    /// Write one complete record, returning the underlying failure unchanged.
+    write(self, record: LogRecord): Result[Void];
+};
+
+protected let log_level_rank(level: LogLevel): Int = when level in {
+    .Trace() then 0,
+    .Debug() then 1,
+    .Info() then 2,
+    .Warn() then 3,
+    .Error() then 4,
+};
+
+protected let log_level_name(level: LogLevel): String = when level in {
+    .Trace() then "trace",
+    .Debug() then "debug",
+    .Info() then "info",
+    .Warn() then "warn",
+    .Error() then "error",
+};
+
+protected let append_json_string(out: StringBuilder, value: String): Void = {
+    out.push_byte('"');
+    for i in 0..<value.count() then {
+        let byte = value[i];
+        if byte == '"' then {
+            out.push_string("\\\"");
+        } else if byte == '\\' then {
+            out.push_string("\\\\");
+        } else if byte == UInt8(8) then {
+            out.push_string("\\b");
+        } else if byte == UInt8(12) then {
+            out.push_string("\\f");
+        } else if byte == '\n' then {
+            out.push_string("\\n");
+        } else if byte == '\r' then {
+            out.push_string("\\r");
+        } else if byte == '\t' then {
+            out.push_string("\\t");
+        } else if byte < UInt8(32) then {
+            out.push_string("\\u00");
+            let high = UInt(byte >> 4);
+            let low = UInt(byte & UInt8(15));
+            out.push_byte(if high < 10 then UInt8(high + 48) else UInt8(high + 87));
+            out.push_byte(if low < 10 then UInt8(low + 48) else UInt8(low + 87));
+        } else {
+            out.push_byte(byte);
+        };
+    };
+    out.push_byte('"');
+};
+
+protected let append_log_value(out: StringBuilder, value: LogValue): Void = when value in {
+    .String(text) then append_json_string(out, text),
+    .Int(number) then out.push_string(number.to_string()),
+    .UInt(number) then out.push_string(number.to_string()),
+    .Float(number) then {
+        out.push_string(if number.is_finite() then number.to_string() else "null");
+    },
+    .Bool(flag) then out.push_string(if flag then "true" else "false"),
+    .Null() then out.push_string("null"),
+};
+
+protected let encode_log_record(record: LogRecord): String = {
+    let out = StringBuilder.new();
+    out.push_string("{\"event\":");
+    append_json_string(out, record.event);
+    out.push_string(",\"fields\":{");
+    let keys = List[String].new();
+    for entry in record.fields then {
+        keys.push(entry.first);
+    };
+    keys.sort();
+    for index in 0..<keys.count() then {
+        if index > 0 then {
+            out.push_byte(',');
+        };
+        let key = keys[index];
+        append_json_string(out, key);
+        out.push_byte(':');
+        append_log_value(out, record.fields[key]);
+    };
+    out.push_string("},\"level\":");
+    append_json_string(out, log_level_name(record.level));
+    out.push_string(",\"timestamp\":");
+    append_json_string(out, record.timestamp.to_string());
+    out.push_byte('}');
+    out.push_byte('\n');
+    return out.to_string();
+};
+
+/// A shared, serialized JSON Lines sink over a generic Writer.
+///
+/// The writer is only accessed while the sink mutex is held. All copies of a
+/// sink share the handle and therefore serialize complete lines.
+protected type unsafe sendable mutable JsonLineSinkState(
+    protected writer: Writer,
+    protected mutex: Mutex,
+);
+
+/// A shared, serialized JSON Lines sink with a Writer captured by type.

@@ -1,0 +1,140 @@
+using "std" { ... };
+using "std/io" { Reader, Writer };
+// ============================================================================
+// std.json - Streaming token API
+// ============================================================================
+
+/// One structural or scalar item emitted by `JsonDecoder` and accepted by
+/// `JsonEncoder`. Object field names are emitted separately from their values.
+public type sendable JsonToken {
+    Null(),
+    Bool(value: Bool),
+    Number(value: JsonNumber),
+    String(value: String),
+    ArrayStart(),
+    ArrayEnd(),
+    ObjectStart(),
+    Field(value: String),
+    ObjectEnd(),
+};
+
+/// Resource limits for a streaming JSON decoder.
+public type sendable JsonDecodeOptions(
+    protected depth_limit: Int,
+    protected byte_limit: Int,
+    protected string_byte_limit: Int,
+);
+
+/// Constructs and composes streaming decoder limits.
+given JsonDecodeOptions {
+    /// Use the library nesting default and no byte or string ceilings.
+    public new(): JsonDecodeOptions =
+        JsonDecodeOptions(max_json_depth, Int.max_value(), Int.max_value());
+
+    /// Limit container nesting to `depth`.
+    public max_depth(self, depth: Int): JsonDecodeOptions = {
+        if depth < 0 then {
+            panic("JsonDecodeOptions.max_depth: negative limit");
+        };
+        return JsonDecodeOptions(depth, self.byte_limit, self.string_byte_limit);
+    };
+
+    /// Limit consumed input bytes to `bytes`.
+    public max_bytes(self, bytes: Int): JsonDecodeOptions = {
+        if bytes < 0 then {
+            panic("JsonDecodeOptions.max_bytes: negative limit");
+        };
+        return JsonDecodeOptions(self.depth_limit, bytes, self.string_byte_limit);
+    };
+
+    /// Limit each decoded field or string value to `bytes` UTF-8 bytes.
+    public max_string_bytes(self, bytes: Int): JsonDecodeOptions = {
+        if bytes < 0 then {
+            panic("JsonDecodeOptions.max_string_bytes: negative limit");
+        };
+        return JsonDecodeOptions(self.depth_limit, self.byte_limit, bytes);
+    };
+};
+
+protected type sendable JsonStreamFrame {
+    ArrayFirst(),
+    ArrayValue(),
+    ArrayComma(),
+    ArrayChild(),
+    ObjectFirst(),
+    ObjectKey(),
+    ObjectValue(),
+    ObjectComma(),
+    ObjectChild(),
+};
+
+protected type sendable JsonRootState {
+    Start(),
+    InProgress(),
+    Complete(),
+};
+
+protected type JsonFailure(error: Error);
+
+protected let json_hex_digit(b: UInt8): Option[UInt] = {
+    if b >= '0' and b <= '9' then {
+        return Option[UInt].Some(UInt(b - '0'));
+    };
+    if b >= 'a' and b <= 'f' then {
+        return Option[UInt].Some(UInt(b - 'a') + UInt(10));
+    };
+    if b >= 'A' and b <= 'F' then {
+        return Option[UInt].Some(UInt(b - 'A') + UInt(10));
+    };
+    return Option[UInt].None();
+};
+
+protected let json_utf8_byte(cp: UInt, bytes: List[UInt8]): Void = {
+    if cp < UInt(128) then {
+        bytes.push(UInt8(cp));
+    } else if cp < UInt(2048) then {
+        bytes.push(UInt8((cp >> 6) | UInt(192)));
+        bytes.push(UInt8((cp & UInt(63)) | UInt(128)));
+    } else if cp < UInt(65536) then {
+        bytes.push(UInt8((cp >> 12) | UInt(224)));
+        bytes.push(UInt8(((cp >> 6) & UInt(63)) | UInt(128)));
+        bytes.push(UInt8((cp & UInt(63)) | UInt(128)));
+    } else {
+        bytes.push(UInt8((cp >> 18) | UInt(240)));
+        bytes.push(UInt8(((cp >> 12) & UInt(63)) | UInt(128)));
+        bytes.push(UInt8(((cp >> 6) & UInt(63)) | UInt(128)));
+        bytes.push(UInt8((cp & UInt(63)) | UInt(128)));
+    };
+};
+
+protected let streaming_json_integer(literal: String): Option[JsonNumber] = {
+    let negative = literal.count() > 0 and literal[0] == '-';
+    let digits = if negative then literal.substring(1...) else literal;
+    if digits.count() > 20 then {
+        return Option[JsonNumber].None();
+    };
+    if digits.count() == 20 and digits.compare("18446744073709551615") > 0 then {
+        return Option[JsonNumber].None();
+    };
+    let bytes = digits.as_bytes();
+    let mutable magnitude = UInt(0);
+    for byte in bytes then {
+        magnitude = magnitude * UInt(10) + UInt(byte - '0');
+    };
+    if negative then {
+        if magnitude <= UInt(9223372036854775807) then {
+            return Option[JsonNumber].Some(JsonNumber.from_int(0 - Int(magnitude)));
+        };
+        if magnitude == UInt(9223372036854775807) + UInt(1) then {
+            return Option[JsonNumber].Some(JsonNumber.from_int(Int.min_value()));
+        };
+        return Option[JsonNumber].None();
+    };
+    if magnitude <= UInt(9223372036854775807) then {
+        return Option[JsonNumber].Some(JsonNumber.from_int(Int(magnitude)));
+    };
+    return Option[JsonNumber].Some(JsonNumber.from_uint(magnitude));
+};
+
+/// A strict incremental RFC 8259 decoder. It retains only bounded read-ahead
+/// plus the current string/number token and its container-state stack.

@@ -1,0 +1,66 @@
+using "std" { ... };
+using "std/io" { Reader, Writer, IoError };
+// ============================================================================
+// std.hex - Hexadecimal encoding
+// ============================================================================
+// Provides: encode_hex, decode_hex, dump_hex
+// Access via: using "std/hex" { ... };
+//
+// Encoding always produces lowercase; decoding accepts either case. That is
+// the shape every mainstream library settled on (Rust `hex`, Go `encoding/hex`,
+// Python `bytes.hex`/`fromhex`) -- C# `Convert.ToHexString` emits uppercase and
+// .NET 9 added `ToHexStringLower` to undo it.
+//
+// Decode positions are UTF-8 byte offsets in the encoded text. Decoding accepts
+// only hexadecimal digits and even-length input; no whitespace or prefixes are
+// skipped. Stream wrappers retain only a pending nibble plus bounded buffers.
+// The whole-input and streaming APIs have no codec-specific byte limit.
+//
+// The module also provides streaming `HexDecoder` / `HexEncoder` wrappers
+// over the std.io Reader / Writer traits.
+// ============================================================================
+
+/// A hexadecimal decoding failure at an encoded-input byte offset.
+public type sendable HexError(public detail: String, public position: Int);
+
+/// Exposes HexError through the standard error surface.
+given HexError: Error {
+
+    /// Return the codec diagnostic.
+    public message(self): String = self.detail;
+
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Formats a hexadecimal decoding failure.
+given HexError: ToString {
+
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String = self.message();
+};
+
+/// The 16 lowercase hex digits, as a function: a module-level `let` must carry
+/// a function signature, so a constant table has nowhere to live at file scope.
+protected let nibble_to_char(n: UInt): UInt8 = {
+    return if n < 10 then UInt8((48 + n)) else UInt8((97 + n - 10));
+};
+
+/// Decode one ASCII hex digit, either case. `None` for anything else.
+protected let char_to_nibble(c: UInt8): Option[UInt] = {
+    let v = UInt(c);
+    if v >= 48 and v <= 57 then {
+        return Option[UInt].Some(v - 48);
+    };
+    if v >= 97 and v <= 102 then {
+        return Option[UInt].Some(v - 97 + 10);
+    };
+    if v >= 65 and v <= 70 then {
+        return Option[UInt].Some(v - 65 + 10);
+    };
+    return Option[UInt].None();
+};
+
+/// Encode bytes as lowercase hexadecimal text. Two characters per byte, so the
+/// result is always `bytes.count() * 2` long. Never fails（bytes = `[]UInt8`
+/// 内容位）。

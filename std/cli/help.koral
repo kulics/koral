@@ -1,0 +1,108 @@
+using "std" { ... };
+protected let render_help[T: Any](spec: CliSpec[T], full_path: List[String]): String = {
+    let mutable out = StringBuilder.new();
+    out.push_string("Usage: ");
+    out.push_string(cli_join(full_path, " "));
+    if not spec.state.subspecs.is_empty() then {
+        out.push_string(" <command> [options]");
+    } else if not spec.state.items.is_empty() then {
+        out.push_string(" [options] [arguments]");
+    };
+    out.push_byte('\n');
+    if not spec.state.help.is_empty() then {
+        out.push_byte('\n');
+        out.push_string(spec.state.help);
+        out.push_byte('\n');
+    };
+    if not spec.state.subspecs.is_empty() then {
+        out.push_string("\nCommands:\n");
+        for child in spec.state.subspecs then {
+            out.push_string("  ");
+            out.push_string(child.name);
+            if not child.help.is_empty() then {
+                out.push_string("  ");
+                out.push_string(child.help);
+            };
+            out.push_byte('\n');
+        };
+    };
+    let mutable options_started = false;
+    for item in spec.state.items then {
+        when item in {
+            .Flag(_, long, short, help, _) or .Option(_, long, short, help, _, _, _) then {
+                if not options_started then {
+                    out.push_string("\nOptions:\n");
+                    options_started = true;
+                };
+                out.push_string("  ");
+                when short in {
+                    .Some(value) then {
+                        out.push_byte('-');
+                        out.push_string(value.to_string());
+                        out.push_string(", ");
+                    },
+                    .None() then {},
+                };
+                out.push_string("--");
+                out.push_string(long);
+                if item is .Option(...) then {
+                    out.push_string(" <value>");
+                };
+                if not help.is_empty() then {
+                    out.push_string("  ");
+                    out.push_string(help);
+                };
+                out.push_byte('\n');
+            },
+            .Argument(_, _, _, _, _, _, _) then {},
+        };
+    };
+    if options_started then {
+        if find_short_item(spec, "h").is_some() then {
+            out.push_string("      --help  Show this help message\n");
+        } else {
+            out.push_string("  -h, --help  Show this help message\n");
+        };
+    } else {
+        out.push_string("\nOptions:\n  -h, --help  Show this help message\n");
+    };
+    let mutable arguments_started = false;
+    for item in spec.state.items then {
+        when item in {
+            .Argument(_, name, help, repeatable, required, trailing, _) then {
+                if not arguments_started then {
+                    out.push_string("\nArguments:\n");
+                    arguments_started = true;
+                };
+                out.push_string("  ");
+                out.push_string(name);
+                if repeatable then {
+                    out.push_string("...");
+                };
+                if trailing then {
+                    out.push_string(" (after --)");
+                };
+                if required then {
+                    out.push_string(" (required)");
+                };
+                if not help.is_empty() then {
+                    out.push_string("  ");
+                    out.push_string(help);
+                };
+                out.push_byte('\n');
+            },
+            _ then {},
+        };
+    };
+    return out.to_string();
+};
+
+protected let cli_rune_suffix(runes: List[Rune], start: Int): String = {
+    let mutable out = StringBuilder.new();
+    let mutable index = start;
+    while index < runes.count() then {
+        out.push_string(runes[index].to_string());
+        index += 1;
+    };
+    return out.to_string();
+};

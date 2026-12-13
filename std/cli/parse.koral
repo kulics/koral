@@ -1,0 +1,163 @@
+using "std" { ... };
+protected let parse_spec[T: Any](
+    spec: CliSpec[T],
+    argv: List[String],
+    start: Int,
+    full_path: List[String],
+): Result[T] = {
+    let state = CliParseState(
+        List[CliOccurrence].new(),
+        List[CliOperand].new(),
+        full_path.sublist(1..<full_path.count()),
+    );
+    let mutable options_enabled = true;
+    let mutable index = start;
+    while index < argv.count() then {
+        let token = argv[index];
+        if options_enabled and token == "--" then {
+            options_enabled = false;
+            index += 1;
+            continue;
+        };
+        if options_enabled and token == "--help" then {
+            return Result[T].Error(
+                CliHelp(state.parser_path.to_frozen_list(), render_help(spec, full_path)),
+            );
+        };
+        if options_enabled and token == "-h" and find_short_item(spec, "h").is_none() then {
+            return Result[T].Error(
+                CliHelp(state.parser_path.to_frozen_list(), render_help(spec, full_path)),
+            );
+        };
+        if options_enabled and token.starts_with("--") then {
+            let body = token.trim_prefix("--");
+            let split = body.split_once("=");
+            let name = when split in {
+                .Some(Pair(value, _)) then value,
+                .None() then body,
+            };
+            let attached = when split in {
+                .Some(Pair(_, value)) then Option[String].Some(value),
+                .None() then Option[String].None(),
+            };
+            let item = find_long_item(spec, name) or else {
+                return Result[T].Error(
+                    cli_error(
+                        CliErrorKind.UnknownOption(),
+                        state.parser_path,
+                        Option[String].Some(token),
+                        Option[Int].Some(index),
+                        "unknown option: \(token)",
+                        Option[Error].None(),
+                    ),
+                );
+            };
+            index += 1;
+            index = consume_item(spec, item, argv, index, attached, state) or return;
+            continue;
+        };
+        if options_enabled and token.starts_with("-") and token != "-" then {
+            let token_position = index;
+            let cluster = token.trim_prefix("-").to_runes();
+            index += 1;
+            let mutable short_index = 0;
+            while short_index < cluster.count() then {
+                let short = cluster[short_index].to_string();
+                let item = find_short_item(spec, short) or else {
+                    return Result[T].Error(
+                        cli_error(
+                            CliErrorKind.UnknownOption(),
+                            state.parser_path,
+                            Option[String].Some("-" + short),
+                            Option[Int].Some(token_position),
+                            "unknown option: -\(short)",
+                            Option[Error].None(),
+                        ),
+                    );
+                };
+                short_index += 1;
+                let attached = if short_index < cluster.count() then {
+                    when item in {
+                        .Option(_, _, _, _, _, _, _) then Option[String].Some(
+                            cli_rune_suffix(cluster, short_index),
+                        ),
+                        _ then Option[String].None(),
+                    }
+                } else {
+                    Option[String].None()
+                };
+                index = consume_item(spec, item, argv, index, attached, state) or return;
+                if attached.is_some() then {
+                    break;
+                };
+            };
+            continue;
+        };
+        if not spec.state.subspecs.is_empty() then {
+            let child = find_subspec(spec, token) or else {
+                return Result[T].Error(
+                    cli_error(
+                        CliErrorKind.UnknownCommand(),
+                        state.parser_path,
+                        Option[String].Some(token),
+                        Option[Int].Some(index),
+                        "unknown command: \(token)",
+                        Option[Error].None(),
+                    ),
+                );
+            };
+            let child_path = full_path.clone();
+            child_path.push(child.name);
+            let child_value = child.parse(argv, child_path, index + 1) or return;
+            let missing_option = required_option_missing(spec, state);
+            if missing_option is .Some(error) then {
+                return Result[T].Error(error);
+            };
+            return assign_operands(spec, state, child_value);
+        };
+        state.operands.push(CliOperand(token, index, not options_enabled));
+        index += 1;
+    };
+    if not spec.state.subspecs.is_empty() then {
+        return Result[T].Error(
+            cli_error(
+                CliErrorKind.MissingCommand(),
+                state.parser_path,
+                Option[String].None(),
+                Option[Int].None(),
+                "missing command",
+                Option[Error].None(),
+            ),
+        );
+    };
+    let missing_option = required_option_missing(spec, state);
+    if missing_option is .Some(error) then {
+        return Result[T].Error(error);
+    };
+    return assign_operands(spec, state, spec.state.create());
+};
+
+/// Parse and reduce complete command-line argv into T.
+given[T: Any] CliParser[T] {
+    /// Parse argv including the program name at index zero.
+    public parse(self, argv: List[String]): Result[T] = {
+        let path = List[String].new();
+        path.push(self.spec.state.name);
+        return self.parse_from(argv, path, 1);
+    };
+
+    protected parse_from(
+        self,
+        argv: List[String],
+        full_path: List[String],
+        start: Int,
+    ): Result[T] =
+        parse_spec(self.spec, argv, start, full_path);
+
+    /// Render help without parsing, printing, or exiting.
+    public help(self): String = render_help(self.spec, [self.spec.state.name]);
+};
+
+/// Parse argv using the schema returned by a CliCommand.
+public let parse_cli[T: CliCommand](argv: List[String]): Result[T] =
+    T.cli_spec().to_parser().parse(argv);

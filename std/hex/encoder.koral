@@ -1,0 +1,109 @@
+using "std" { ... };
+using "std/io" { Reader, Writer, IoError };
+/// A streaming hexadecimal encoder over a byte writer.
+public type mutable HexEncoder[W: Writer](
+    protected mutable inner: Option[W],
+    protected mutable source_position: Int,
+    protected mutable finished: Bool,
+    protected mutable failed: Bool,
+    protected mutable failure_detail: String,
+);
+
+/// Creates HexEncoder values.
+given[W: Writer] HexEncoder[W] {
+
+    /// Wrap a Writer and emit two lowercase hexadecimal characters per byte.
+    public new(into: W): HexEncoder[W] =
+        HexEncoder[W](Option[W].Some(into), 0, false, false, "");
+
+    protected inner_ref(self): W = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("HexEncoder: inner already taken"),
+    };
+
+    /// Return the number of original bytes accepted by this encoder.
+    public position(self): Int = self.source_position;
+
+    protected remember_failure(self, error: Error): Void = {
+        self.failed = true;
+        self.failure_detail = error.message();
+    };
+
+    protected failure_error(self, fallback: String): Error =
+        IoError.Other(
+            if self.failure_detail.count() > 0 then self.failure_detail else fallback,
+        );
+
+    /// Flush the wrapped Writer. Repeated successful calls are harmless.
+    public finish(self): Result[Void] = {
+        if self.failed then {
+            return Result[Void].Error(
+                self.failure_error("HexEncoder: finish after error"),
+            );
+        };
+        self.inner_ref().flush() or let e in {
+            self.remember_failure(e);
+            return Result[Void].Error(e);
+        };
+        self.finished = true;
+        return Result[Void].Ok({});
+    };
+
+    /// Finish and return the wrapped Writer.
+    public into_inner(self): Result[W] = {
+        self.finish() or return;
+        let inner = self.inner_ref();
+        self.inner = Option[W].None();
+        return Result[W].Ok(inner);
+    };
+};
+
+/// Writes through a HexEncoder.
+given[W: Writer] HexEncoder[W]: Writer {
+
+    /// Encode original bytes; the returned count is not the encoded byte count.
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if self.failed then {
+            return Result[Int].Error(
+                self.failure_error("HexEncoder: write after error"),
+            );
+        };
+        if self.finished then {
+            return Result[Int].Error(IoError.Other("HexEncoder: write after finish"));
+        };
+        let encoded = make_byte_list(from.count() * 2);
+        for i in 0..<from.count() then {
+            let b = UInt(from[i]);
+            encoded[i * 2] = nibble_to_char(b >> 4);
+            encoded[i * 2 + 1] = nibble_to_char(b & 15);
+        };
+        self.inner_ref().write_all(from = encoded.into_slice()) or let e in {
+            self.remember_failure(e);
+            return Result[Int].Error(e);
+        };
+        self.source_position += from.count();
+        return Result[Int].Ok(from.count());
+    };
+
+    /// Flush the wrapped Writer.
+    public flush(self): Result[Void] = {
+        if self.failed then {
+            return Result[Void].Error(
+                self.failure_error("HexEncoder: flush after error"),
+            );
+        };
+        return self.inner_ref().flush();
+    };
+};
+
+/// Ensure HexEncoder completion never depends on an implicit allocation of
+/// pending codec state.
+given[W: Writer] HexEncoder[W]: Drop {
+
+    /// Flush the wrapped Writer when the encoder was not already finished.
+    drop(self): Void = {
+        if not self.failed and not self.finished and self.inner is .Some(_) then {
+            self.finish().unwrap();
+        };
+    };
+};

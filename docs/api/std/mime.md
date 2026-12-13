@@ -17,6 +17,15 @@ Import the module with `using "std/mime" { ... };`.
 
 ## Types
 ```koral
+/// The streaming body reader for one multipart part.
+public type mutable MultipartPart;
+
+/// A bounded, streaming multipart body reader.
+public type mutable MultipartReader[R: Reader];
+
+/// A streaming multipart/form-data writer.
+public type mutable MultipartWriter[W: Writer];
+
 /// A MIME value or header parsing failure.
 public type sendable MimeError(public detail: String, public position: Int);
 
@@ -31,19 +40,52 @@ public type sendable Cookie;
 
 /// An immutable `Set-Cookie` response-header value.
 public type sendable SetCookie;
-
-/// The streaming body Reader for one multipart part.
-public type mutable MultipartPart;
-
-/// A bounded, streaming multipart body reader.
-public type mutable MultipartReader[R: Reader];
-
-/// A streaming multipart/form-data writer.
-public type mutable MultipartWriter[W: Writer];
 ```
 
 ## Given Implementations
 ```koral
+/// Multipart parts expose only their remaining body bytes as a Reader.
+given MultipartPart: Reader {
+    /// Read the current part without crossing its delimiter.
+    public read(self, into: []mutable UInt8 =): Result[Int];
+};
+
+/// Access multipart part metadata and drain lifecycle.
+given MultipartPart {
+    /// Return the shared, order-preserving part headers.
+    public headers(self): HttpHeaders;
+    /// Return the form-data `name` parameter, if present.
+    public name(self): Option[String];
+    /// Return the form-data `filename` parameter, if present.
+    public file_name(self): Option[String];
+    /// Drain this part to its boundary. The consumed Reader position is shared
+    /// with the MultipartReader.
+    public close(self): Result[Void];
+};
+
+/// Construct and advance a streaming multipart body reader.
+given[R: Reader] MultipartReader[R] {
+    /// Validate the boundary and wrap a streaming source.
+    public new(from: R, boundary: String): Result[MultipartReader[R]];
+    /// Return the next part. The previous part is drained when still open.
+    public next_part(self): Result[Option[MultipartPart]];
+};
+
+/// Construct and finish a streaming multipart body writer.
+given[W: Writer] MultipartWriter[W] {
+    /// Wrap a Writer. The boundary is validated immediately and invalid values
+    /// panic because this constructor has no Result in the P1 public API.
+    public new(into: W, boundary: String): MultipartWriter[W];
+    /// Stream one part's HttpHeaders and HttpBody.
+    public write_part(self, headers: HttpHeaders, body: HttpBody): Result[Void];
+    /// Emit the closing delimiter and flush the wrapped Writer. Repeated
+    /// successful calls are idempotent.
+    public finish(self): Result[Void];
+};
+
+/// Prevent silently dropping an unfinished multipart stream.
+given[W: Writer] MultipartWriter[W]: Drop {};
+
 /// Exposes MIME syntax failures through the standard error surface.
 given MimeError: Error {
     /// Return the MIME parsing diagnostic.
@@ -58,7 +100,7 @@ given MimeError: ToString {
     public to_string(self): String;
 };
 
-/// Parse and inspect immutable MIME media types.
+/// Parse, inspect, and validate immutable MIME media types.
 given MediaType {
     /// Parse a `type/subtype` value with optional semicolon parameters.
     public parse(text: String): Result[MediaType];
@@ -156,46 +198,4 @@ given SetCookie: ToString {
     /// Preserve attribute order while safely rendering quoted values.
     public to_string(self): String;
 };
-
-/// Multipart parts expose only their remaining body bytes as a Reader.
-given MultipartPart: Reader {
-    /// Read the current part without crossing its delimiter.
-    public read(self, into: []mutable UInt8 =): Result[Int];
-};
-
-/// Access multipart part metadata and drain lifecycle.
-given MultipartPart {
-    /// Return the shared, order-preserving part headers.
-    public headers(self): HttpHeaders;
-    /// Return the form-data `name` parameter, if present.
-    public name(self): Option[String];
-    /// Return the form-data `filename` parameter, if present.
-    public file_name(self): Option[String];
-    /// Drain this part to its boundary. The consumed Reader position is shared
-    /// with the MultipartReader.
-    public close(self): Result[Void];
-};
-
-/// Construct and advance a streaming multipart body reader.
-given[R: Reader] MultipartReader[R] {
-    /// Validate the boundary and wrap a streaming source.
-    public new(from: R, boundary: String): Result[MultipartReader[R]];
-    /// Return the next part. The previous part is drained when still open.
-    public next_part(self): Result[Option[MultipartPart]];
-};
-
-/// Construct and complete a streaming multipart/form-data writer.
-given[W: Writer] MultipartWriter[W] {
-    /// Wrap a Writer. The boundary is validated immediately and invalid values
-    /// panic because this constructor has no Result in the P1 public API.
-    public new(into: W, boundary: String): MultipartWriter[W];
-    /// Stream one part's HttpHeaders and HttpBody.
-    public write_part(self, headers: HttpHeaders, body: HttpBody): Result[Void];
-    /// Emit the closing delimiter and flush the wrapped Writer. Repeated
-    /// successful calls are idempotent.
-    public finish(self): Result[Void];
-};
-
-/// Prevent silently dropping an unfinished multipart stream.
-given[W: Writer] MultipartWriter[W]: Drop {};
 ```

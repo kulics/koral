@@ -1,0 +1,196 @@
+using "std" { ... };
+using "std/async" { TaskPool };
+using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
+using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/sync" { AtomicBool, AtomicUInt, Mutex };
+using "std/text" { Parseable };
+using "std/time" { MonoTime };
+using "std/tls" { TlsClientConfig, TlsConnection, TlsConnector, TlsError };
+using "std/url" { Url, UrlBuilder, UrlHost };
+/// A request method, including extension methods represented by a valid HTTP token.
+public type sendable HttpMethod {
+    Get(),
+    Head(),
+    Post(),
+    Put(),
+    Delete(),
+    Connect(),
+    Options(),
+    Trace(),
+    Patch(),
+    Extension(value: String),
+};
+
+/// A validated three-digit HTTP response status.
+public type sendable HttpStatus(protected _code: UInt16);
+
+/// A mutable, order-preserving collection of HTTP field lines.
+public type mutable HttpHeaders(protected mutable entries: List[Pair[String, String]]);
+
+protected type sendable HttpBodyFraming {
+    Stream(),
+    Fixed(),
+    Chunked(),
+    NoBody(),
+    Eof(),
+    Closed(),
+};
+
+/// One-use request or response body. Request bodies stream from their source;
+/// response bodies also own progress toward returning a connection to its pool.
+public type mutable HttpBody(
+    protected mutable source: Option[([]mutable UInt8) -> Result[Int]],
+    protected mutable connection: Option[HttpConnection],
+    protected mutable pool_owner: Option[HttpClient],
+    protected mutable framing: HttpBodyFraming,
+    protected mutable remaining: Int,
+    protected mutable chunk_remaining: Int,
+    protected mutable chunk_line_pending: Bool,
+    protected mutable length_value: Option[Int],
+    protected mutable deadline: Option[MonoTime],
+    protected mutable closed: Bool,
+);
+
+/// Shared, mutable HTTP request builder.
+public type mutable HttpRequest(
+    protected mutable _method: HttpMethod,
+    protected mutable _url: Url,
+    protected mutable _headers: HttpHeaders,
+    protected mutable _body: Option[HttpBody],
+);
+
+/// Mutable response carrying status, headers, and its one-use body.
+public type mutable HttpResponse(
+    protected mutable _status: HttpStatus,
+    protected mutable _headers: HttpHeaders,
+    protected mutable _body: HttpBody,
+);
+
+/// Stable HTTP client failure categories.
+public type sendable HttpErrorKind {
+    Dns(),
+    Connect(),
+    Tls(),
+    Timeout(),
+    Protocol(),
+    HeaderLimit(),
+    BodyLimit(),
+    ConnectionClosed(),
+    ServerClosed(),
+    Other(),
+};
+
+/// HTTP operation failure with stable classification and diagnostic text.
+public type sendable HttpError(
+    protected _kind: HttpErrorKind,
+    protected _operation: String,
+    protected _detail: String,
+    protected _source: Option[Error],
+);
+
+/// Immutable HTTP client policy.
+public type sendable HttpClientConfig(
+    protected connect_duration: Duration,
+    protected request_duration: Duration,
+    protected per_host_limit: Int,
+    protected header_byte_limit: Int,
+    protected header_count_limit: Int,
+    protected tls_policy: TlsClientConfig,
+);
+
+/// Public mutable per-request state supplied to an HTTP server handler.
+public type mutable HttpServerRequest(
+    protected peer_addr_value: SocketAddr,
+    protected request_id_value: UInt64,
+    protected _request: HttpRequest,
+);
+
+protected type sendable HttpRoute(
+    method: Option[HttpMethod],
+    pattern: String,
+    handler: sendable (HttpServerRequest) -> Result[HttpResponse],
+);
+
+/// Exact literal-path, exact-method request router. Route registration is
+/// synchronized; `handler()` captures an immutable route snapshot.
+public type unsafe sendable mutable HttpRouter(
+    protected routes_mutex: Mutex,
+    protected mutable routes: List[HttpRoute],
+);
+
+/// Immutable server parser and timeout policy.
+public type sendable HttpServerConfig(
+    protected header_count_limit: Int,
+    protected header_byte_limit: Int,
+    protected request_duration: Duration,
+    protected keepalive_duration: Duration,
+);
+
+protected type unsafe sendable mutable HttpServerControl(
+    protected stopping: AtomicBool,
+    protected serving: AtomicBool,
+    protected request_counter: AtomicUInt,
+    protected connection_counter: AtomicUInt,
+    protected connection_mutex: Mutex,
+    protected mutable connections: List[Pair[UInt, Pair[TcpSocket, AtomicBool]]],
+);
+
+/// A shared HTTP/1.1 server handle. Concurrent use is synchronized by the
+/// listener, task pool, and atomic control state.
+public type unsafe sendable mutable HttpServer(
+    protected listener: TcpListener,
+    protected config: HttpServerConfig,
+    protected pool: TaskPool,
+    protected control: HttpServerControl,
+);
+
+protected type mutable HttpTlsTransport(
+    protected socket: TcpSocket,
+    protected mutable deadline: Option[MonoTime],
+);
+
+protected type mutable HttpConnection(
+    protected mutable socket: Option[TcpSocket],
+    protected mutable tls_transport: Option[HttpTlsTransport],
+    protected mutable tls: Option[TlsConnection[HttpTlsTransport]],
+    protected key: String,
+    protected mutable buffer: List[UInt8],
+    protected mutable buffer_start: Int,
+    protected mutable buffer_end: Int,
+    protected mutable reusable: Bool,
+);
+
+protected type mutable HttpPoolEntry(
+    protected key: String,
+    protected connection: HttpConnection,
+);
+
+protected type sendable HttpServerBodyFraming {
+    Fixed(),
+    Chunked(),
+    Closed(),
+};
+
+protected type mutable HttpServerBodyState(
+    protected connection: HttpConnection,
+    protected mutable framing: HttpServerBodyFraming,
+    protected mutable remaining: Int,
+    protected mutable chunk_remaining: Int,
+    protected mutable chunk_line_pending: Bool,
+    protected mutable complete: Bool,
+    protected deadline: Option[MonoTime],
+    protected max_headers: Int,
+    protected max_header_bytes: Int,
+);
+
+protected type mutable HttpParsedRequest(
+    protected request: HttpRequest,
+    protected body_state: Option[HttpServerBodyState],
+    protected keep_alive: Bool,
+);
+
+/// A shared client handle with a per-origin idle connection pool.
+public type mutable HttpClient(
+    protected config: HttpClientConfig,
+    protected mutable pool: List[HttpPoolEntry],
+);

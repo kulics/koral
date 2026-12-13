@@ -1,0 +1,144 @@
+using "std" { ... };
+using "std/io" { Reader, Writer, IoError };
+/// A streaming hexadecimal decoder over a byte reader.
+public type mutable HexDecoder[R: Reader](
+    protected mutable inner: Option[R],
+    protected mutable pending: Option[UInt8],
+    protected mutable pending_position: Int,
+    protected mutable source_position: Int,
+    protected mutable eof: Bool,
+    protected mutable failed: Bool,
+    protected mutable failure_detail: String,
+    protected mutable failure_position: Int,
+);
+
+/// Creates HexDecoder values.
+given[R: Reader] HexDecoder[R] {
+
+    /// Wrap a Reader of hexadecimal ASCII bytes.
+    public new(from: R): HexDecoder[R] =
+        HexDecoder[R](Option[R].Some(from), Option[UInt8].None(), 0, 0, false, false, "", 0);
+
+    protected inner_ref(self): R = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("HexDecoder: inner already taken"),
+    };
+
+    /// Return the number of encoded bytes consumed from the wrapped Reader.
+    public position(self): Int = self.source_position;
+
+    /// Return the wrapped reader. A pending high nibble is retained by this
+    /// decoder and is not pushed back into the wrapped Reader.
+    public into_inner(self): R = {
+        let inner = self.inner_ref();
+        self.inner = Option[R].None();
+        return inner;
+    };
+
+    protected remember_failure(self, detail: String, position: Int): Void = {
+        self.failed = true;
+        self.failure_detail = detail;
+        self.failure_position = position;
+    };
+
+    protected failure_error(self): Error =
+        HexError(self.failure_detail, self.failure_position);
+
+    protected nibble(self, b: UInt8, at: Int): Result[UInt] = {
+        return when char_to_nibble(b) in {
+            .Some(v) then Result[UInt].Ok(v),
+            .None() then {
+                let error = HexError("decode_hex: invalid hex digit at offset \(at)", at);
+                self.remember_failure(error.detail, at);
+                Result[UInt].Error(error)
+            },
+        };
+    };
+};
+
+/// Reads through a HexDecoder.
+given[R: Reader] HexDecoder[R]: Reader {
+
+    /// Fill `into` with decoded bytes.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        if self.failed then {
+            return Result[Int].Error(self.failure_error());
+        };
+        if self.eof then {
+            return Result[Int].Ok(0);
+        };
+        let mutable output = 0;
+        let chunk = make_bytes(4096);
+        while output < into.count() and not self.eof then {
+            let remaining = into.count() - output;
+            let want = min(
+                chunk.count(),
+                remaining * 2 - if self.pending is .Some(_) then 1 else 0,
+            );
+            let n = self.inner_ref().read(into = chunk[0..<want]) or return;
+            if n < 0 or n > want then {
+                panic("HexDecoder: reader returned invalid byte count");
+            };
+            if n == 0 then {
+                self.eof = true;
+                if self.pending is .Some(_) then {
+                    let error = HexError(
+                        "decode_hex: odd-length input of \(self.source_position) characters at offset \(self.source_position)",
+                        self.source_position,
+                    );
+                    self.remember_failure(error.detail, self.source_position);
+                    if output > 0 then {
+                        return Result[Int].Ok(output);
+                    };
+                    return Result[Int].Error(error);
+                };
+                break;
+            };
+            let mutable i = 0;
+            while i < n and output < into.count() then {
+                let b = chunk[i];
+                let at = self.source_position;
+                self.source_position += 1;
+                when self.pending in {
+                    .Some(hi) then {
+                        let hi_value = when self.nibble(hi, self.pending_position) in {
+                            .Ok(value) then value,
+                            .Error(error) then {
+                                if output > 0 then {
+                                    return Result[Int].Ok(output);
+                                };
+                                return Result[Int].Error(error);
+                            },
+                        };
+                        let lo_value = when self.nibble(b, at) in {
+                            .Ok(value) then value,
+                            .Error(error) then {
+                                if output > 0 then {
+                                    return Result[Int].Ok(output);
+                                };
+                                return Result[Int].Error(error);
+                            },
+                        };
+                        into[output] = UInt8((hi_value << 4) | lo_value);
+                        output += 1;
+                        self.pending = Option[UInt8].None();
+                    },
+                    .None() then {
+                        self.pending = Option[UInt8].Some(b);
+                        self.pending_position = at;
+                    },
+                };
+                i += 1;
+            };
+            if i < n then {
+                panic("HexDecoder: internal over-read");
+            };
+        };
+        return Result[Int].Ok(output);
+    };
+};
+
+/// A streaming lowercase hexadecimal encoder.

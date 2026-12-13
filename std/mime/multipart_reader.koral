@@ -1,0 +1,483 @@
+using "std" { ... };
+using "std/http" { HttpBody, HttpHeaders };
+using "std/io" { IoError, Reader, Writer };
+given[R: Reader] MultipartReaderState[R] {
+    protected inner_ref(self): R = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("MultipartReader: inner already taken"),
+    };
+
+    protected remember_failure(self, detail: String): Void = {
+        self.failed = true;
+        self.failure_detail = detail;
+    };
+
+    protected failure(self): Error =
+        boundary_mismatch(
+            if self.failure_detail.is_empty() then "multipart stream failed"
+            else self.failure_detail,
+        );
+
+    protected fill(self): Result[Int] = {
+        if self.failed then {
+            return Result[Int].Error(self.failure());
+        };
+        if self.eof then {
+            return Result[Int].Ok(0);
+        };
+        if self.buffer_start > 0 then {
+            if self.buffer_start == self.buffer.count() then {
+                self.buffer.clear();
+            } else {
+                list_remove_prefix(self.buffer, self.buffer_start);
+            };
+            self.buffer_start = 0;
+        };
+        let chunk = make_bytes(4096);
+        let n = self.inner_ref().read(into = chunk) or let error in {
+            self.remember_failure(error.message());
+            return Result[Int].Error(error);
+        };
+        if n < 0 or n > chunk.count() then {
+            panic("MultipartReader: Reader returned out-of-range count");
+        };
+        if n == 0 then {
+            self.eof = true;
+            return Result[Int].Ok(0);
+        };
+        self.buffer.push_slice(chunk[0..<n]);
+        return Result[Int].Ok(n);
+    };
+
+    protected available(self): Int = self.buffer.count() - self.buffer_start;
+
+    protected consume_byte(self): Result[Option[UInt8]] = {
+        while self.available() == 0 and not self.eof then {
+            self.fill() or return;
+        };
+        if self.available() == 0 then {
+            return Result[Option[UInt8]].Ok(Option[UInt8].None());
+        };
+        let value = self.buffer[self.buffer_start];
+        self.buffer_start += 1;
+        return Result[Option[UInt8]].Ok(Option[UInt8].Some(value));
+    };
+
+    protected read_crlf_line(self, what: String, limit: Int): Result[String] = {
+        let out = List[UInt8].new();
+        let mutable saw_cr = false;
+        while true then {
+            let byte = self.consume_byte() or return;
+            when byte in {
+                .None() then {
+                    self.remember_failure("multipart \(what) truncated at EOF");
+                    return Result[String].Error(self.failure());
+                },
+                .Some(value) then {
+                    if saw_cr then {
+                        if value != 10 then {
+                            self.remember_failure(
+                                "multipart \(what) uses non-CRLF line ending",
+                            );
+                            return Result[String].Error(self.failure());
+                        };
+                        return when String.from_bytes(out.into_slice()) in {
+                            .Ok(text) then Result[String].Ok(text),
+                            .Error(_) then {
+                                self.remember_failure(
+                                    "multipart \(what) is not valid UTF-8",
+                                );
+                                Result[String].Error(self.failure())
+                            },
+                        };
+                    };
+                    if value == 13 then {
+                        saw_cr = true;
+                    } else {
+                        if value == 10 then {
+                            self.remember_failure(
+                                "multipart \(what) uses bare LF line ending",
+                            );
+                            return Result[String].Error(self.failure());
+                        };
+                        if out.count() >= limit then {
+                            self.remember_failure(
+                                "multipart \(what) exceeds byte limit",
+                            );
+                            return Result[String].Error(self.failure());
+                        };
+                        out.push(value);
+                    };
+                },
+            };
+        };
+        return Result[String].Error(self.failure());
+    };
+
+    protected consume_opening_boundary(self): Result[Void] = {
+        while true then {
+            let line = self.read_crlf_line(
+                "preamble or opening boundary",
+                max_multipart_header_line(),
+            ) or return;
+            if line == self.opening_marker or line == self.opening_marker + "--" then {
+                if line.ends_with("--") then {
+                    self.finished = true;
+                } else {
+                    self.headers_pending = true;
+                };
+                self.started = true;
+                return Result[Void].Ok({});
+            };
+            let trimmed = trim_mime_ows(line);
+            if trimmed == self.opening_marker or trimmed == self.opening_marker + "--" then {
+                if trimmed.ends_with("--") then {
+                    self.finished = true;
+                } else {
+                    self.headers_pending = true;
+                };
+                self.started = true;
+                return Result[Void].Ok({});
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected parse_headers(self): Result[HttpHeaders] = {
+        let headers = HttpHeaders.new();
+        let mutable total = 0;
+        let mutable count = 0;
+        while true then {
+            let line = self.read_crlf_line("part headers", max_multipart_header_line()) or return;
+            total += line.count() + 2;
+            if total > max_multipart_header_bytes() then {
+                self.remember_failure("multipart part headers exceed byte limit");
+                return Result[HttpHeaders].Error(self.failure());
+            };
+            if line.is_empty() then {
+                return Result[HttpHeaders].Ok(headers);
+            };
+            count += 1;
+            if count > max_multipart_headers() then {
+                self.remember_failure("multipart part has too many headers");
+                return Result[HttpHeaders].Error(self.failure());
+            };
+            let colon = line.find(":") or else {
+                self.remember_failure("multipart header is missing ':'");
+                return Result[HttpHeaders].Error(self.failure());
+            };
+            let name = line.substring(0..<colon);
+            if not valid_token(name) or name.is_empty() then {
+                self.remember_failure("multipart header has an invalid name");
+                return Result[HttpHeaders].Error(self.failure());
+            };
+            let value = trim_mime_ows(line.substring((colon + 1)...));
+            headers.append(name, value) or let error in {
+                self.remember_failure(error.message());
+                return Result[HttpHeaders].Error(error);
+            };
+        };
+        return Result[HttpHeaders].Error(self.failure());
+    };
+
+    protected marker_match_at(self, at: Int): Bool = {
+        let bytes = self.marker.as_bytes();
+        if at + bytes.count() > self.buffer.count() then {
+            return false;
+        };
+        for i in 0..<bytes.count() then {
+            if self.buffer[at + i] != bytes[i] then {
+                return false;
+            };
+        };
+        return true;
+    };
+
+    protected find_marker(self): Option[Int] = {
+        let last = self.buffer.count() - self.marker.count();
+        if last < self.buffer_start then {
+            return Option[Int].None();
+        };
+        let mutable at = self.buffer_start;
+        while at <= last then {
+            if self.marker_match_at(at) then {
+                return Option[Int].Some(at);
+            };
+            at += 1;
+        };
+        return Option[Int].None();
+    };
+
+    protected boundary_candidate_here(self): Result[Option[Pair[Int, Bool]]] = {
+        let mutable offset = self.marker.count();
+        while true then {
+            while self.available() < offset + 2 and not self.eof then {
+                self.fill() or return;
+            };
+            if self.available() < offset + 2 then {
+                return Result[Option[Pair[Int, Bool]]].Ok(
+                    Option[Pair[Int, Bool]].None(),
+                );
+            };
+            let first = self.buffer[self.buffer_start + offset];
+            let second = self.buffer[self.buffer_start + offset + 1];
+            if first == 13 and second == 10 then {
+                return Result[Option[Pair[Int, Bool]]].Ok(
+                    Option[Pair[Int, Bool]].Some(Pair[Int, Bool](offset + 2, false)),
+                );
+            };
+            if first == 45 and second == 45 then {
+                offset += 2;
+                while true then {
+                    while self.available() < offset + 2 and not self.eof then {
+                        self.fill() or return;
+                    };
+                    if self.available() < offset + 2 then {
+                        return Result[Option[Pair[Int, Bool]]].Ok(
+                            Option[Pair[Int, Bool]].None(),
+                        );
+                    };
+                    let close_first = self.buffer[self.buffer_start + offset];
+                    let close_second = self.buffer[self.buffer_start + offset + 1];
+                    if close_first == 13 and close_second == 10 then {
+                        return Result[Option[Pair[Int, Bool]]].Ok(
+                            Option[Pair[Int, Bool]].Some(
+                                Pair[Int, Bool](offset + 2, true),
+                            ),
+                        );
+                    };
+                    if close_first != 32 and close_first != 9 then {
+                        return Result[Option[Pair[Int, Bool]]].Ok(
+                            Option[Pair[Int, Bool]].None(),
+                        );
+                    };
+                    offset += 1;
+                };
+            };
+            if first != 32 and first != 9 then {
+                return Result[Option[Pair[Int, Bool]]].Ok(
+                    Option[Pair[Int, Bool]].None(),
+                );
+            };
+            offset += 1;
+        };
+        return Result[Option[Pair[Int, Bool]]].Error(self.failure());
+    };
+
+    protected consume_boundary_candidate(self, consumed: Int, closing: Bool): Void = {
+        self.buffer_start += consumed;
+        self.active_part = 0;
+        if closing then {
+            self.finished = true;
+        } else {
+            self.headers_pending = true;
+        };
+    };
+
+    protected read_part_bytes(self, part_id: Int, into: []mutable UInt8): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        if self.failed then {
+            return Result[Int].Error(self.failure());
+        };
+        if self.active_part != part_id or self.headers_pending or self.finished then {
+            return Result[Int].Ok(0);
+        };
+        while true then {
+            let marker_at = self.find_marker();
+            when marker_at in {
+                .Some(at) then {
+                    if at > self.buffer_start then {
+                        let amount = min(into.count(), at - self.buffer_start);
+                        for i in 0..<amount then {
+                            into[i] = self.buffer[self.buffer_start + i];
+                        };
+                        self.buffer_start += amount;
+                        return Result[Int].Ok(amount);
+                    };
+                    let candidate = self.boundary_candidate_here() or return;
+                    when candidate in {
+                        .Some(value) then {
+                            self.consume_boundary_candidate(value.first, value.second);
+                            return Result[Int].Ok(0);
+                        },
+                        .None() then {
+                            into[0] = self.buffer[self.buffer_start];
+                            self.buffer_start += 1;
+                            return Result[Int].Ok(1);
+                        },
+                    };
+                },
+                .None() then {},
+            };
+            let marker_length = self.marker.count();
+            let safe = self.available() - marker_length + 1;
+            if safe > 0 then {
+                let amount = min(into.count(), safe);
+                for i in 0..<amount then {
+                    into[i] = self.buffer[self.buffer_start + i];
+                };
+                self.buffer_start += amount;
+                return Result[Int].Ok(amount);
+            };
+            let before = self.available();
+            self.fill() or return;
+            if self.eof and self.available() == before then {
+                self.remember_failure(
+                    "multipart body truncated before closing boundary",
+                );
+                return Result[Int].Error(self.failure());
+            };
+        };
+        return Result[Int].Error(self.failure());
+    };
+
+    protected drain_part(self, part_id: Int): Result[Void] = {
+        if self.active_part != part_id then {
+            return Result[Void].Ok({});
+        };
+        let buffer = make_bytes(8192);
+        while true then {
+            let n = self.read_part_bytes(part_id, buffer) or return;
+            if n == 0 then {
+                return Result[Void].Ok({});
+            };
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+/// Multipart parts expose only their remaining body bytes as a Reader.
+given MultipartPart: Reader {
+    /// Read the current part without crossing its delimiter.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.closed or into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        return when self.read_source in {
+            .Some(read) then read(into),
+            .None() then Result[Int].Ok(0),
+        };
+    };
+};
+
+/// Access multipart part metadata and drain lifecycle.
+given MultipartPart {
+    /// Return the shared, order-preserving part headers.
+    public headers(self): HttpHeaders = self._headers;
+    /// Return the form-data `name` parameter, if present.
+    public name(self): Option[String] = self._name;
+    /// Return the form-data `filename` parameter, if present.
+    public file_name(self): Option[String] = self._file_name;
+
+    /// Drain this part to its boundary. The consumed Reader position is shared
+    /// with the MultipartReader.
+    public close(self): Result[Void] = {
+        if self.closed then {
+            return Result[Void].Ok({});
+        };
+        let chunk = make_bytes(8192);
+        while true then {
+            let n = self.read(into = chunk) or return;
+            if n == 0 then {
+                self.closed = true;
+                self.read_source = Option[([]mutable UInt8) -> Result[Int]].None();
+                return Result[Void].Ok({});
+            };
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+/// Construct and advance a streaming multipart body reader.
+given[R: Reader] MultipartReader[R] {
+    /// Validate the boundary and wrap a streaming source.
+    public new(from: R, boundary: String): Result[MultipartReader[R]] = {
+        if not valid_boundary(boundary) then {
+            return Result[MultipartReader[R]].Error(
+                boundary_mismatch("invalid multipart boundary"),
+            );
+        };
+        let state = MultipartReaderState[R](
+            Option[R].Some(from),
+            boundary,
+            "\r\n--" + boundary,
+            "--" + boundary,
+            List[UInt8].new(),
+            0,
+            false,
+            false,
+            false,
+            false,
+            0,
+            0,
+            false,
+            "",
+        );
+        return Result[MultipartReader[R]].Ok(MultipartReader[R](state));
+    };
+
+    /// Return the next part. The previous part is drained when still open.
+    public next_part(self): Result[Option[MultipartPart]] = {
+        if self.state.failed then {
+            return Result[Option[MultipartPart]].Error(self.state.failure());
+        };
+        if self.state.active_part != 0 then {
+            self.state.drain_part(self.state.active_part) or return;
+        };
+        if self.state.finished then {
+            return Result[Option[MultipartPart]].Ok(Option[MultipartPart].None());
+        };
+        if not self.state.started then {
+            self.state.consume_opening_boundary() or return;
+            if self.state.finished then {
+                return Result[Option[MultipartPart]].Ok(Option[MultipartPart].None());
+            };
+        };
+        if not self.state.headers_pending then {
+            self.state.remember_failure(
+                "multipart reader is not positioned at a part header",
+            );
+            return Result[Option[MultipartPart]].Error(self.state.failure());
+        };
+        let headers = self.state.parse_headers() or return;
+        self.state.headers_pending = false;
+        self.state.next_part_id += 1;
+        let part_id = self.state.next_part_id;
+        self.state.active_part = part_id;
+        let disposition = when headers.get("Content-Disposition") in {
+            .Some(value) then ContentDisposition.parse(value),
+            .None() then Result[ContentDisposition].Error(
+                mime_error("missing Content-Disposition", 0),
+            ),
+        };
+        let mutable part_name = Option[String].None();
+        let mutable file_name = Option[String].None();
+        when disposition in {
+            .Ok(value) then {
+                part_name = value.name();
+                file_name = value.file_name();
+            },
+            .Error(_) then {},
+        };
+        let read_part = (into: []mutable UInt8) => self.state.read_part_bytes(
+            part_id,
+            into,
+        );
+        return Result[Option[MultipartPart]].Ok(
+            Option[MultipartPart].Some(
+                MultipartPart(
+                    headers,
+                    part_name,
+                    file_name,
+                    Option[([]mutable UInt8) -> Result[Int]].Some(read_part),
+                    part_id,
+                    false,
+                ),
+            ),
+        );
+    };
+};
+
+/// Construct and complete a streaming multipart/form-data writer.

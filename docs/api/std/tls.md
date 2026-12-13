@@ -47,7 +47,7 @@ public type mutable TlsConnection[T: Reader and Writer];
 
 ## Given Implementations
 ```koral
-/// Parse, canonicalize, and inspect X.509 certificates.
+/// Parse certificates and expose their canonical DER representation.
 given TlsCertificate {
     /// Parse one PEM-encoded X.509 certificate.
     public from_pem(text: String): Result[TlsCertificate];
@@ -59,25 +59,7 @@ given TlsCertificate {
     public der(self): FrozenList[UInt8];
 };
 
-/// Inspect TLS error categories and operation diagnostics.
-given TlsError {
-    /// Return the stable failure category.
-    public kind(self): TlsErrorKind;
-    /// Return the TLS operation that failed.
-    public operation(self): String;
-    /// Return the backend-specific diagnostic.
-    public detail(self): String;
-};
-
-/// Expose TLS failures through the standard error protocol.
-given TlsError: Error {
-    /// Return operation and detail as one human-readable message.
-    public message(self): String;
-    /// Transport I/O failures retain their underlying Koral error.
-    public source(self): Option[Error];
-};
-
-/// Build immutable TLS client policy.
+/// Build immutable TLS client policies.
 given TlsClientConfig {
     /// Use the platform system roots with certificate and host verification enabled.
     public new(): TlsClientConfig;
@@ -85,19 +67,6 @@ given TlsClientConfig {
     public with_root(self, certificate: TlsCertificate): TlsClientConfig;
     /// Set the offered ALPN protocols in preference order.
     public with_alpn(self, protocols: []String): TlsClientConfig;
-};
-
-/// Create client TLS connections from immutable policy.
-given TlsConnector {
-    /// Create a connector using the default client policy.
-    public new(): TlsConnector;
-    /// Create a connector using the supplied client policy.
-    public from_config(config: TlsClientConfig): TlsConnector;
-    /// Handshake a TLS client session over `transport`.
-    ///
-    /// The deadline is checked between transport operations. It cannot cancel
-    /// a native Reader/Writer call already blocked inside the supplied transport.
-    public connect[T: Reader and Writer](self, transport: T, server_name: String, timeout: Duration =): Result[TlsConnection[T]];
 };
 
 /// Inspect, close, and transfer a connected TLS connection.
@@ -127,5 +96,36 @@ given[T: Reader and Writer] TlsConnection[T]: Writer {
     public write(self, from: []UInt8 =): Result[Int];
     /// Flush pending ciphertext and the wrapped transport.
     public flush(self): Result[Void];
+};
+
+/// Create client TLS connections from immutable policy.
+given TlsConnector {
+    /// Create a connector using the default client policy.
+    public new(): TlsConnector;
+    /// Create a connector using the supplied client policy.
+    public from_config(config: TlsClientConfig): TlsConnector;
+    /// Handshake a TLS client session over `transport`.
+    ///
+    /// The deadline is checked between transport operations. It cannot cancel
+    /// a native Reader/Writer call already blocked inside the supplied transport.
+    public connect[T: Reader and Writer](self, transport: T, server_name: String, timeout: Duration =): Result[TlsConnection[T]];
+};
+
+/// Parse, canonicalize, and inspect X.509 certificates.
+given TlsError {
+    /// Return the stable failure category.
+    public kind(self): TlsErrorKind;
+    /// Return the TLS operation that failed.
+    public operation(self): String;
+    /// Return the backend-specific diagnostic.
+    public detail(self): String;
+};
+
+/// Expose TLS failures through the standard error protocol.
+given TlsError: Error {
+    /// Return operation and detail as one human-readable message.
+    public message(self): String;
+    /// Transport I/O failures retain their underlying Koral error.
+    public source(self): Option[Error];
 };
 ```

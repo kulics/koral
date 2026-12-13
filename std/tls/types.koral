@@ -1,0 +1,119 @@
+using "std" { ... };
+using "std/io" { Reader, Writer };
+using "std/time" { MonoTime };
+// ============================================================================
+// std.tls - client-side TLS over generic Reader/Writer transports
+// ============================================================================
+
+let unsafe foreign __koral_tls_certificate_to_der(
+    bytes: *UInt8,
+    length: UInt,
+    encoding: Int32,
+    out: *mutable UInt8,
+    out_capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_last_global_error(
+    out: *mutable UInt8,
+    capacity: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_new(
+    server_name: *UInt8,
+    server_name_length: UInt,
+): *UInt8;
+let unsafe foreign __koral_tls_session_add_root(
+    session: *UInt8,
+    bytes: *UInt8,
+    length: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_add_alpn(
+    session: *UInt8,
+    bytes: *UInt8,
+    length: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_handshake(session: *UInt8): Int32;
+let unsafe foreign __koral_tls_session_input(
+    session: *UInt8,
+    bytes: *UInt8,
+    length: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_output(
+    session: *UInt8,
+    out: *mutable UInt8,
+    capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_read(
+    session: *UInt8,
+    out: *mutable UInt8,
+    capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_write(
+    session: *UInt8,
+    bytes: *UInt8,
+    length: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_close_notify(session: *UInt8): Int32;
+let unsafe foreign __koral_tls_session_alpn(
+    session: *UInt8,
+    out: *mutable UInt8,
+    capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_peer_count(session: *UInt8): Int32;
+let unsafe foreign __koral_tls_session_peer_der(
+    session: *UInt8,
+    index: Int32,
+    out: *mutable UInt8,
+    capacity: UInt,
+    out_length: *UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_error_kind(session: *UInt8): Int32;
+let unsafe foreign __koral_tls_session_error_detail(
+    session: *UInt8,
+    out: *mutable UInt8,
+    capacity: UInt,
+): Int32;
+let unsafe foreign __koral_tls_session_free(session: *UInt8): Void;
+
+/// A parsed X.509 certificate, retained in canonical DER form.
+public type sendable TlsCertificate(protected der: FrozenList[UInt8]);
+
+/// The stable TLS failure category exposed independently of the native backend.
+public type sendable TlsErrorKind {
+    Handshake(),
+    Certificate(),
+    HostMismatch(),
+    Protocol(),
+    Io(),
+    TimedOut(),
+    Unsupported(),
+    Other(),
+};
+
+/// A TLS operation failure with stable category, operation, and backend detail.
+public type sendable TlsError(
+    protected _kind: TlsErrorKind,
+    protected _operation: String,
+    protected _detail: String,
+    protected _source: Option[Error],
+);
+
+/// Immutable client policy: system trust roots, additional roots, and ALPN.
+public type sendable TlsClientConfig(
+    protected roots: FrozenList[TlsCertificate],
+    protected protocols: FrozenList[String],
+);
+
+/// A reusable client policy that creates TLS sessions.
+public type sendable TlsConnector(protected config: TlsClientConfig);
+
+/// A generic TLS connection over a caller-owned Reader/Writer transport.
+public type mutable TlsConnection[T: Reader and Writer](
+    protected mutable inner: Option[T],
+    protected mutable session: *UInt8,
+    protected mutable negotiated_protocol: Option[String],
+    protected mutable peer_chain: FrozenList[TlsCertificate],
+);

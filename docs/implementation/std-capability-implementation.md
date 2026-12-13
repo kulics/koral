@@ -38,15 +38,25 @@ config 仅通过 `with_root` / `with_alpn` 组合；connector 分离 default `ne
 不隐藏 backend error；`close` 和 `into_inner` 均要求 timeout 并执行 graceful
 `close_notify`，`Drop` 仍只释放 native state、不做 I/O。
 
-首轮 `std/http` 实现 client、server 与公开共享类型。`HttpMethod`、`HttpStatus`、
+首轮 `std/http` 实现 client、server 与公开共享类型。API 稳定化后
+`HttpMethod` 实现 `Parseable`；`HttpHeaders.get` 返回首个 field，
+`get_all` 保留全部 field，不提供 `get_combined`。`HttpStatus`、
 `HttpHeaders`、`HttpBody`、`HttpRequest`、`HttpResponse`、结构化 `HttpError`
-与 immutable `HttpClientConfig` 按设计冻结；client 只支持 `http` / `https`，
+与 immutable `HttpClientConfig` 按设计冻结。immutable config derivation
+统一使用 `with_*`；client `send` 与 `send_with_timeout` 分离，
+并提供 `get` / `head` / `post` 及各自 timeout 变体。client 只支持 `http` / `https`，
 HTTP/1.1、`Content-Length`、chunked、keep-alive pool 和 body streaming。连接由
 response body 一次性持有：body 耗尽后回池，未耗尽时 `close` 或 `Drop` 关闭
 连接，不对不受限 body 执行 drain。
 
-server 新增 `HttpRequestContext`、immutable `HttpServerConfig` 与共享
-`HttpServer`，通过既有 `TaskPool` 并发处理连接。parser 限制 header 行数与总
+`HttpBody.from_bytes` 接受借用 slice 并在内部复制；限额读取改由
+`std/io.Reader.read_all_limited` 提供，超限返回显式
+`IoError.LimitExceeded`，source error 原样传播，helper 不接管 close。
+response factory 位于 `HttpResponse`：`error`、`not_found`、`redirect`。
+
+server 公开 mutable `HttpServerRequest`（peer、monotonic request id 与
+request accessor）、immutable `HttpServerConfig` 与共享 `HttpServer`，通过
+既有 `TaskPool` 并发处理连接。parser 限制 header 行数与总
 bytes，严格支持 HTTP/1.1 `Content-Length` / chunked request body，并将 request
 body 保持为一次性 Reader；未消费完 body 的连接不会复用。response 按固定长度
 或 chunked 输出，`Connection: close` 与 server shutdown 都会关闭 keep-alive
@@ -55,14 +65,19 @@ server 的 request timeout 覆盖 std 拥有的 header/body/response I/O；同�
 handler 与任意 foreign Reader 进入调用后不可被抢占，只有调用返回后才能
 检查 deadline。
 
+独立 `HttpRouter` 提供 exact literal path + exact method route、
+`route_any` 与 sendable handler snapshot。首版 unmatched 返回 404，路径存在但
+method 不匹配时返回 405 与 `Allow`；不含 wildcard、regex 或 path parameter。
+
 client 从 `send` 入口建立一个绝对 `MonoTime` deadline，并把剩余时间依次传给
 bounded DNS、TCP connect、TLS handshake、socket read/write 和 response body。
 DNS helper 采用后台 OS-thread resolver；系统 `getaddrinfo` 尚不可取消，timeout
 只保证调用方停止等待。HTTPS 通过既有 `TlsConnector` 和 `TcpSocket` transport，
 强制 ALPN `http/1.1`，不增加绕过证书验证的配置。
 
-redirect、cookie、proxy、compression、TLS server、HTTP/2 与 middleware
-不在本次范围。
+自动 redirect、cookie、proxy、compression、CookieJar、TLS server、静态文件服务
+与 middleware 不在本次范围。当前 transport 仍为 HTTP/1.1；未来 HTTP/2
+必须作为 `std/http` 当前 module 的 transport extension 演进，不新增 API package。
 
 ## P1 JSON streaming
 
@@ -110,8 +125,8 @@ Writer 只通过 state 内的 mutex 访问。`StderrLogSink` 的所有 `new` han
 共享一个 process-wide state 和 lock，避免各 handle 只各自保护一次短写。
 `Logger` 另持共享 mutex，以同步任意 `LogSink` 的调用契约。
 
-HTTP server loopback test 是首个真实消费者：handler 从 `HttpRequestContext`
-和 request 显式放入 `method`、`path`、`request_id`、`peer`，不读取
+HTTP server loopback test 是首个真实消费者：handler 从 `HttpServerRequest`
+和其 request accessor 显式放入 `method`、`path`、`request_id`、`peer`，不读取
 TaskLocal。并发日志测试覆盖共享 sink、短写、line 完整性、level filter、
 JSON escaping 和 write/flush error propagation。本实现不包含 global
 logger、TaskLocal、metrics、tracing、异步 queue、采样或动态 filter。
@@ -216,9 +231,9 @@ Koral 在 handshake 成功时复制 ALPN 与 peer chain；复制失败变成明�
 
 ### P1 HTTP client 验证
 
-- `http_client_api_test.koral` 覆盖 method/status/header 校验、组合 header、
-  request body 单设语义、generic Reader、known/unknown content length 和 body
-  byte limit；
+- `http_client_api_test.koral` 覆盖 `Parseable` method、status、首个/全部
+  header 语义、response factory、borrowed-byte ownership、request body 单设语义、
+  generic Reader、known/unknown content length 和 `std/io` byte limit；
 - `http_client_local_test.koral` 使用真实 loopback `TcpListener` 验证请求行 /
   Host serialization、同连接的 `Content-Length` 与 chunked response、trailer
   终止、短 body / bad header / bad chunk failure，以及未读 response body 的
@@ -233,7 +248,8 @@ Koral 在 handshake 成功时复制 ALPN 与 peer chain；复制失败变成明�
 ### P1 HTTP server 验证
 
 - `http_server_local_test.koral` 使用真实 loopback `HttpClient` 验证
-  `HttpServer` 绑定、handler context、固定与 chunked request body、response
+  `HttpServer` 绑定、`HttpServerRequest` handler context、`HttpRouter`
+  exact route / route-any / 404 / 405+Allow、固定与 chunked request body、response
   serialization、keep-alive、显式 `Connection: close`、malformed connection
   拒绝、`Expect: 100-continue`、205 framing 与幂等 graceful shutdown；
 - 同一测试走通 `HttpClient -> HttpServer -> JsonDecoder/JsonValue -> LogRecord`
@@ -242,6 +258,27 @@ Koral 在 handshake 成功时复制 ALPN 与 peer chain；复制失败变成明�
 - malformed request 路径停止连接，不把未消费的 request body 或 parser
   remainder 误当作下一请求；
 - self-hosting compiler 与 frozen reference compiler 均纳入 focused suite。
+
+## Standard module source organization
+
+The large P1 application modules are split by responsibility while their
+existing package entries remain the public module roots:
+
+- URL: types, component codecs, parser/core, URL value, builder, rendering;
+- TLS: types, errors, certificates, config, connector, connection;
+- HTTP: types, helpers, values, body, request/response, connection, client,
+  server framing, router, server lifecycle;
+- JSON streaming: shared stream types, decoder, encoder;
+- MIME: value parser/renderer, multipart types, reader, writer;
+- logging: values, sinks, logger;
+- hex/base64: errors/types, whole-value codecs, streaming adapters;
+- CSV: error, parser, writer;
+- CLI: specification, errors/help, parser core, help renderer, entry parser.
+
+Entry files own the complete local closure, so no implementation file is left
+unowned. Splitting changes no public declaration or behavior; package-local
+symbols use `protected` only where sibling implementation files must share
+state or helpers.
 
 API-1 把 S0 建立的分类探针变成 `std/io` 的公开 `SystemErrorKind` /
 `SystemError`，并迁移系统标准库里所有直接返回 `last_error_message()` 的公开

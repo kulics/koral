@@ -67,8 +67,12 @@ public type sendable HttpError;
 /// Immutable HTTP client policy.
 public type sendable HttpClientConfig;
 
-/// Per-request peer and monotonically increasing request identity.
-public type sendable HttpRequestContext(public peer_addr: SocketAddr, public request_id: UInt64);
+/// Public mutable per-request state supplied to an HTTP server handler.
+public type mutable HttpServerRequest;
+
+/// Exact literal-path, exact-method request router. Route registration is
+/// synchronized; `handler()` captures an immutable route snapshot.
+public type unsafe sendable mutable HttpRouter;
 
 /// Immutable server parser and timeout policy.
 public type sendable HttpServerConfig;
@@ -83,8 +87,187 @@ public type mutable HttpClient;
 
 ## Given Implementations
 ```koral
-/// Parse and render request methods.
-given HttpMethod {
+/// Construct, consume, and close streaming HTTP bodies.
+given HttpBody {
+    /// Create a body with a known length from an owned copy of borrowed bytes.
+    public from_bytes(bytes: []UInt8): HttpBody;
+    /// Create a UTF-8 body with its byte length as `Content-Length`.
+    public from_string(text: String): HttpBody;
+    /// Wrap a generic Reader, optionally declaring its exact byte length.
+    public from_reader[R: Reader](reader: R, content_length: Option[Int] = .None()): HttpBody;
+    /// Return the declared or parsed body length, when framing provides one.
+    public content_length(self): Option[Int];
+    /// Close the body; an unconsumed response connection is discarded.
+    public close(self): Result[Void];
+};
+
+/// Decode HTTP framing through the standard Reader boundary.
+given HttpBody: Reader {
+    /// Stream decoded body bytes according to its selected framing state.
+    public read(self, into: []mutable UInt8 =): Result[Int];
+};
+
+/// Response ownership closes the connection unless framing has completed.
+given HttpBody: Drop {};
+
+/// Client construction, request serialization, parsing, and pooling.
+given HttpClient {
+    /// Create a client with default policy and an empty idle pool.
+    public new(): HttpClient;
+    /// Create a client using an immutable policy value.
+    public from_config(config: HttpClientConfig): HttpClient;
+    /// Close and remove every idle pooled connection.
+    public close_idle(self): Void;
+    /// Send one HTTP/1.1 request using the configured total request timeout.
+    public send(self, request: HttpRequest): Result[HttpResponse];
+    /// Send one HTTP/1.1 request with an explicit total request timeout.
+    public send_with_timeout(self, request: HttpRequest, timeout: Duration =): Result[HttpResponse];
+    /// Send a GET request using the configured total request timeout.
+    public get(self, url: Url): Result[HttpResponse];
+    /// Send a GET request with an explicit total request timeout.
+    public get_with_timeout(self, url: Url, timeout: Duration =): Result[HttpResponse];
+    /// Send a HEAD request using the configured total request timeout.
+    public head(self, url: Url): Result[HttpResponse];
+    /// Send a HEAD request with an explicit total request timeout.
+    public head_with_timeout(self, url: Url, timeout: Duration =): Result[HttpResponse];
+    /// Send a POST request with an explicitly supplied media type and body.
+    public post(self, url: Url, content_type: String, body: HttpBody): Result[HttpResponse];
+    /// Send a POST request with an explicitly supplied media type, body, and
+    /// total request timeout.
+    public post_with_timeout(self, url: Url, content_type: String, body: HttpBody, timeout: Duration =): Result[HttpResponse];
+};
+
+/// Inspect and mutate shared HTTP messages.
+given HttpRequest {
+    /// Create an empty mutable request value.
+    public new(method: HttpMethod, url: Url): HttpRequest;
+    /// Return the request method.
+    public method(self): HttpMethod;
+    /// Return the immutable request URL.
+    public url(self): Url;
+    /// Return the shared request headers.
+    public headers(self): HttpHeaders;
+    /// Return the shared one-use body, if set.
+    public body(self): Option[HttpBody];
+    /// Set or replace a request header after validation.
+    public set_header(self, name: String, value: String): Result[Void];
+    /// Set the body once, preserving the original Reader on duplicate attempts.
+    public set_body(self, body: HttpBody): Result[HttpRequest];
+};
+
+/// Access public server request state.
+given HttpServerRequest {
+    /// Return the connected peer address.
+    public peer_addr(self): SocketAddr;
+    /// Return the monotonically increasing request identity.
+    public request_id(self): UInt64;
+    /// Return the parsed one-use request.
+    public request(self): HttpRequest;
+};
+
+/// Response inspection and construction.
+given HttpResponse {
+    /// Create a response with an empty no-body framing state.
+    public new(status: HttpStatus): HttpResponse;
+    /// Return the parsed response status.
+    public status(self): HttpStatus;
+    /// Return the shared response headers.
+    public headers(self): HttpHeaders;
+    /// Return the one-use streaming response body.
+    public body(self): HttpBody;
+    /// Set or replace a response header after validation.
+    public set_header(self, name: String, value: String): Result[Void];
+    /// Replace the response body and return the shared response.
+    public set_body(self, body: HttpBody): HttpResponse;
+    /// Create a plain-text error response with defensive browser headers.
+    public error(status: HttpStatus, detail: String): HttpResponse;
+    /// Create a plain-text 404 response.
+    public not_found(detail: String = "Not Found"): HttpResponse;
+    /// Create a redirect response with a validated `Location` field.
+    public redirect(location: String, status: HttpStatus): Result[HttpResponse];
+};
+
+/// Expose HTTP failures as standard errors.
+given HttpError {
+    /// Return the stable failure category.
+    public kind(self): HttpErrorKind;
+    /// Return the failed HTTP operation.
+    public operation(self): String;
+    /// Return the operation-specific diagnostic.
+    public detail(self): String;
+};
+
+/// Implement the standard Error protocol for HTTP failures.
+given HttpError: Error {
+    /// Render operation and detail as one diagnostic.
+    public message(self): String;
+    /// Return the wrapped DNS, TLS, or I/O error when one exists.
+    public source(self): Option[Error];
+};
+
+/// Immutable client configuration.
+given HttpClientConfig {
+    /// Use 10-second connect, 30-second request, and conservative parser limits.
+    public new(): HttpClientConfig;
+    /// Set the per-address TCP connect budget.
+    public with_connect_timeout(self, timeout: Duration): HttpClientConfig;
+    /// Set the absolute total request deadline by default.
+    public with_request_timeout(self, timeout: Duration): HttpClientConfig;
+    /// Limit retained idle connections for each origin.
+    public with_max_idle_connections_per_host(self, count: Int): HttpClientConfig;
+    /// Limit total response-header bytes.
+    public with_max_response_header_bytes(self, bytes: Int): HttpClientConfig;
+    /// Limit response-header field lines.
+    public with_max_response_headers(self, count: Int): HttpClientConfig;
+    /// Replace the TLS client policy used by HTTPS requests.
+    public with_tls_config(self, config: TlsClientConfig): HttpClientConfig;
+};
+
+/// Immutable HTTP server parser and connection timeout policy.
+given HttpServerConfig {
+    /// Use bounded headers, a 30-second request deadline, and a 30-second
+    /// keep-alive idle timeout.
+    public new(): HttpServerConfig;
+    /// Limit the number of request header fields.
+    public with_max_request_headers(self, count: Int): HttpServerConfig;
+    /// Limit total request-line and header bytes.
+    public with_max_request_header_bytes(self, bytes: Int): HttpServerConfig;
+    /// Bound server-owned request/response I/O. A synchronous handler or a
+    /// foreign body Reader is not preempted once already running.
+    public with_request_io_timeout(self, timeout: Duration): HttpServerConfig;
+    /// Limit the idle interval between requests on one persistent connection.
+    public with_keepalive_timeout(self, timeout: Duration): HttpServerConfig;
+};
+
+/// Exact literal-path and exact-method HTTP request routing.
+given HttpRouter {
+    /// Create an empty router.
+    public new(): HttpRouter;
+    /// Route one exact method and exact literal path.
+    public route(self, method: HttpMethod, pattern: String, handler: sendable (HttpServerRequest) -> Result[HttpResponse]): Result[Void];
+    /// Route every method for one exact literal path.
+    public route_any(self, pattern: String, handler: sendable (HttpServerRequest) -> Result[HttpResponse]): Result[Void];
+    /// Return a sendable server handler over an immutable route snapshot.
+    public handler(self): sendable (HttpServerRequest) -> Result[HttpResponse];
+};
+
+/// Exact literal-path and exact-method request routing independent of the
+/// HTTP/1.1 transport.
+given HttpServer {
+    /// Bind using the default HTTP server policy.
+    public bind[T: ToSocketAddr](addr: T): Result[HttpServer];
+    /// Bind a listening socket and create its bounded concurrent worker pool.
+    public bind_from_config[T: ToSocketAddr](addr: T, config: HttpServerConfig): Result[HttpServer];
+    /// Return the bound listener address.
+    public local_addr(self): Result[SocketAddr];
+    /// Accept and concurrently serve HTTP/1.1 connections until shutdown.
+    public serve(self, handler: sendable (HttpServerRequest) -> Result[HttpResponse]): Result[Void];
+    /// Stop accepting, reject further requests, and wait for active workers.
+    public shutdown(self, timeout: Duration =): Result[Void];
+};
+
+/// Parse and render HTTP request methods.
+given HttpMethod: Parseable {
     /// Parse a case-sensitive HTTP token as a method.
     public parse(text: String): Result[HttpMethod];
 };
@@ -120,7 +303,7 @@ given HttpStatus {
 given HttpHeaders {
     /// Create an empty order-preserving header collection.
     public new(): HttpHeaders;
-    /// Return all matching fields combined with comma-space, if present.
+    /// Return the first matching field, if present.
     public get(self, name: String): Option[String];
     /// Return every matching field in original appearance order.
     public get_all(self, name: String): List[String];
@@ -134,142 +317,5 @@ given HttpHeaders {
     public remove(self, name: String): Void;
     /// Copy field pairs in appearance order.
     public pairs(self): List[Pair[String, String]];
-};
-
-/// Construct, consume, and close streaming bodies.
-given HttpBody {
-    /// Create a body with a known length from an owned byte snapshot.
-    public from_bytes(bytes: List[UInt8]): HttpBody;
-    /// Create a UTF-8 body with its byte length as `Content-Length`.
-    public from_string(text: String): HttpBody;
-    /// Wrap a generic Reader, optionally declaring its exact byte length.
-    public from_reader[R: Reader](reader: R, content_length: Option[Int] = .None()): HttpBody;
-    /// Return the declared or parsed body length, when framing provides one.
-    public content_length(self): Option[Int];
-    /// Read the body through EOF, rejecting non-positive or exceeded limits.
-    public read_all(self, max_bytes: Int =): Result[List[UInt8]];
-    /// Close the body; an unconsumed response connection is discarded.
-    public close(self): Result[Void];
-};
-
-/// Decode HTTP framing through the standard Reader boundary.
-given HttpBody: Reader {
-    /// Stream decoded body bytes according to its selected framing state.
-    public read(self, into: []mutable UInt8 =): Result[Int];
-};
-
-/// Response ownership closes the connection unless framing has completed.
-given HttpBody: Drop {};
-
-/// Shared request builder operations.
-given HttpRequest {
-    /// Create an empty shared request builder.
-    public new(method: HttpMethod, url: Url): HttpRequest;
-    /// Return the request method.
-    public method(self): HttpMethod;
-    /// Return the immutable request URL.
-    public url(self): Url;
-    /// Return the shared request headers.
-    public headers(self): HttpHeaders;
-    /// Return the shared one-use body, if set.
-    public body(self): Option[HttpBody];
-    /// Set or replace a request header after validation.
-    public set_header(self, name: String, value: String): Result[Void];
-    /// Set the body once, preserving the original Reader on duplicate attempts.
-    public set_body(self, body: HttpBody): Result[HttpRequest];
-};
-
-/// Response inspection and construction.
-given HttpResponse {
-    /// Create a response with an empty no-body framing state.
-    public new(status: HttpStatus): HttpResponse;
-    /// Return the parsed response status.
-    public status(self): HttpStatus;
-    /// Return the shared response headers.
-    public headers(self): HttpHeaders;
-    /// Return the one-use streaming response body.
-    public body(self): HttpBody;
-    /// Set or replace a response header after validation.
-    public set_header(self, name: String, value: String): Result[Void];
-    /// Replace the response body and return the shared response.
-    public set_body(self, body: HttpBody): HttpResponse;
-};
-
-/// Expose HTTP failures as standard errors.
-given HttpError {
-    /// Return the stable failure category.
-    public kind(self): HttpErrorKind;
-    /// Return the failed HTTP operation.
-    public operation(self): String;
-    /// Return the operation-specific diagnostic.
-    public detail(self): String;
-};
-
-/// Implement the standard Error protocol for HTTP failures.
-given HttpError: Error {
-    /// Render operation and detail as one diagnostic.
-    public message(self): String;
-    /// Return the wrapped DNS, TLS, or I/O error when one exists.
-    public source(self): Option[Error];
-};
-
-/// Immutable client configuration.
-given HttpClientConfig {
-    /// Use 10-second connect, 30-second request, and conservative parser limits.
-    public new(): HttpClientConfig;
-    /// Set the per-address TCP connect budget.
-    public connect_timeout(self, timeout: Duration): HttpClientConfig;
-    /// Set the absolute total request deadline by default.
-    public request_timeout(self, timeout: Duration): HttpClientConfig;
-    /// Limit retained idle connections for each origin.
-    public max_connections_per_host(self, count: Int): HttpClientConfig;
-    /// Limit total response-header bytes.
-    public max_header_bytes(self, bytes: Int): HttpClientConfig;
-    /// Limit response-header field lines.
-    public max_headers(self, count: Int): HttpClientConfig;
-    /// Replace the TLS client policy used by HTTPS requests.
-    public tls_config(self, config: TlsClientConfig): HttpClientConfig;
-};
-
-/// Immutable HTTP server parser and connection timeout policy.
-given HttpServerConfig {
-    /// Use bounded headers, a 30-second request deadline, and a 30-second
-    /// keep-alive idle timeout.
-    public new(): HttpServerConfig;
-    /// Limit the number of request header fields.
-    public max_headers(self, count: Int): HttpServerConfig;
-    /// Limit total request-line and header bytes.
-    public max_header_bytes(self, bytes: Int): HttpServerConfig;
-    /// Bound server-owned request/response I/O. A synchronous handler or a
-    /// foreign body Reader is not preempted once already running.
-    public request_timeout(self, timeout: Duration): HttpServerConfig;
-    /// Limit the idle interval between requests on one persistent connection.
-    public keepalive_timeout(self, timeout: Duration): HttpServerConfig;
-};
-
-/// Client construction, request serialization, parsing, and pooling.
-given HttpClient {
-    /// Create a client with default policy and an empty idle pool.
-    public new(): HttpClient;
-    /// Create a client using an immutable policy value.
-    public from_config(config: HttpClientConfig): HttpClient;
-    /// Close and remove every idle pooled connection.
-    public close_idle(self): Void;
-    /// Send one HTTP/1.1 request under a total absolute deadline.
-    public send(self, request: HttpRequest, timeout: Option[Duration] = .None()): Result[HttpResponse];
-};
-
-/// Bind, accept, route, and gracefully drain concurrent HTTP/1.1 connections.
-given HttpServer {
-    /// Bind using the default HTTP server policy.
-    public bind[T: ToSocketAddr](addr: T): Result[HttpServer];
-    /// Bind a listening socket and create its bounded concurrent worker pool.
-    public bind_with_config[T: ToSocketAddr](addr: T, config: HttpServerConfig): Result[HttpServer];
-    /// Return the bound listener address.
-    public local_addr(self): Result[SocketAddr];
-    /// Accept and concurrently serve HTTP/1.1 connections until shutdown.
-    public serve(self, handler: sendable (HttpRequestContext, HttpRequest) -> Result[HttpResponse]): Result[Void];
-    /// Stop accepting, reject further requests, and wait for active workers.
-    public shutdown(self, timeout: Duration =): Result[Void];
 };
 ```

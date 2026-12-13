@@ -1,0 +1,126 @@
+using "std" { ... };
+using "std/async" { TaskPool };
+using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
+using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/sync" { AtomicBool, AtomicUInt, Mutex };
+using "std/text" { Parseable };
+using "std/time" { MonoTime };
+using "std/tls" { TlsClientConfig, TlsConnection, TlsConnector, TlsError };
+using "std/url" { Url, UrlBuilder, UrlHost };
+/// Exact literal-path and exact-method HTTP request routing.
+given HttpRouter {
+    /// Create an empty router.
+    public new(): HttpRouter = HttpRouter(Mutex.new(), List[HttpRoute].new());
+
+    /// Route one exact method and exact literal path.
+    public route(
+        self,
+        method: HttpMethod,
+        pattern: String,
+        handler: sendable (HttpServerRequest) -> Result[HttpResponse],
+    ): Result[Void] = {
+        if not pattern.starts_with("/") or pattern.contains("?") or pattern.contains(
+            "#",
+        ) then {
+            return Result[Void].Error("invalid HTTP route pattern");
+        };
+        self.routes_mutex.lock();
+        for route in self.routes then {
+            if route.pattern == pattern and route.method is .Some(expected) and expected.to_string(
+            ) == method.to_string() then {
+                self.routes_mutex.unlock();
+                return Result[Void].Error("duplicate HTTP route");
+            };
+        };
+        self.routes.push(HttpRoute(Option[HttpMethod].Some(method), pattern, handler));
+        self.routes_mutex.unlock();
+        return Result[Void].Ok({});
+    };
+
+    /// Route every method for one exact literal path.
+    public route_any(
+        self,
+        pattern: String,
+        handler: sendable (HttpServerRequest) -> Result[HttpResponse],
+    ): Result[Void] = {
+        if not pattern.starts_with("/") or pattern.contains("?") or pattern.contains(
+            "#",
+        ) then {
+            return Result[Void].Error("invalid HTTP route pattern");
+        };
+        self.routes_mutex.lock();
+        for route in self.routes then {
+            if route.pattern == pattern and route.method is .None() then {
+                self.routes_mutex.unlock();
+                return Result[Void].Error("duplicate HTTP route");
+            };
+        };
+        self.routes.push(HttpRoute(Option[HttpMethod].None(), pattern, handler));
+        self.routes_mutex.unlock();
+        return Result[Void].Ok({});
+    };
+
+    /// Return a sendable server handler over an immutable route snapshot.
+    public handler(self): sendable (HttpServerRequest) -> Result[HttpResponse] = {
+        self.routes_mutex.lock();
+        let routes = self.routes.to_frozen_list();
+        self.routes_mutex.unlock();
+        return (server_request) => {
+            let request = server_request.request();
+            let path = request.url().path();
+            let method = request.method().to_string();
+            for route in routes then {
+                if route.pattern == path then {
+                    when route.method in {
+                        .Some(expected) then {
+                            if expected.to_string() == method then {
+                                return route.handler(server_request);
+                            };
+                        },
+                        .None() then return route.handler(server_request),
+                    };
+                };
+            };
+
+            let allowed = List[String].new();
+            for route in routes then {
+                if route.pattern == path then {
+                    when route.method in {
+                        .Some(value) then {
+                            let text = value.to_string();
+                            let mutable seen = false;
+                            for existing in allowed then {
+                                if existing == text then {
+                                    seen = true;
+                                    break;
+                                };
+                            };
+                            if not seen then {
+                                allowed.push(text);
+                            };
+                        },
+                        .None() then {},
+                    };
+                };
+            };
+            if allowed.is_empty() then {
+                return Result[HttpResponse].Ok(HttpResponse.not_found());
+            };
+            let builder = StringBuilder.new();
+            for value in allowed then {
+                if builder.count() > 0 then {
+                    builder.push_string(", ");
+                };
+                builder.push_string(value);
+            };
+            let response = HttpResponse.error(
+                HttpStatus(UInt16(405)),
+                "method not allowed\n",
+            );
+            let _ = response.set_header("Allow", builder.to_string());
+            return Result[HttpResponse].Ok(response);
+        };
+    };
+};
+
+/// Bind, accept, route, and gracefully drain concurrent HTTP/1.1 connections.

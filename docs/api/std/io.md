@@ -98,12 +98,14 @@ public type sendable Discard;
 
 /// IO failure: `InvalidUtf8` for bad UTF-8, `WriteZero` for an empty write,
 /// `UnexpectedEof` for a stream ending mid-read, `TimedOut` for a deadline
-/// expiring, or `Other` with a detail message.
+/// expiring, `LimitExceeded` for a configured byte limit, or `Other` with a
+/// detail message.
 public type sendable IoError {
     InvalidUtf8(),
     WriteZero(),
     UnexpectedEof(),
     TimedOut(),
+    LimitExceeded(max_bytes: Int),
     Other(detail: String),
 };
 
@@ -670,6 +672,10 @@ given[R: Reader, W: Writer] TeeReader[R, W]: Reader {
 given Reader {
     /// Read all bytes from self until EOF. Returns all bytes as a list.
     public read_all(self): Result[List[UInt8]];
+    /// Read through EOF while enforcing a maximum byte count. Reads one byte
+    /// beyond the limit to distinguish an exact-length stream from an
+    /// oversized one, and otherwise preserves the source Reader's errors.
+    public read_all_limited(self, max_bytes: Int =): Result[List[UInt8]];
     /// Copy all bytes from self into `into`（`into:` 方向标签同 `read`）。
     /// Returns total bytes copied.
     public copy_all[W: Writer](self, into: W =): Result[Int];

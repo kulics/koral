@@ -1,0 +1,486 @@
+using "std" { ... };
+using "std/async" { TaskPool };
+using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
+using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/sync" { AtomicBool, AtomicUInt, Mutex };
+using "std/text" { Parseable };
+using "std/time" { MonoTime };
+using "std/tls" { TlsClientConfig, TlsConnection, TlsConnector, TlsError };
+using "std/url" { Url, UrlBuilder, UrlHost };
+given HttpServerControl {
+    protected register(self, socket: TcpSocket): UInt = {
+        let id = self.connection_counter.fetch_add(UInt(1));
+        self.connection_mutex.lock();
+        self.connections.push(
+            Pair[UInt, Pair[TcpSocket, AtomicBool]](
+                id,
+                Pair[TcpSocket, AtomicBool](socket, AtomicBool.new(false)),
+            ),
+        );
+        self.connection_mutex.unlock();
+        return id;
+    };
+
+    protected set_active(self, id: UInt, active: Bool): Void = {
+        self.connection_mutex.lock();
+        for entry in self.connections then {
+            if entry.first == id then {
+                entry.second.second.store(active);
+                break;
+            };
+        };
+        self.connection_mutex.unlock();
+    };
+
+    protected unregister(self, id: UInt): Void = {
+        self.connection_mutex.lock();
+        let mutable index = 0;
+        while index < self.connections.count() then {
+            if self.connections[index].first == id then {
+                self.connections.remove_at(index);
+                break;
+            };
+            index += 1;
+        };
+        self.connection_mutex.unlock();
+    };
+
+    protected interrupt_idle(self): Void = {
+        self.connection_mutex.lock();
+        for entry in self.connections then {
+            if not entry.second.second.load() then {
+                let _ = entry.second.first.shutdown(Shutdown.Both());
+            };
+        };
+        self.connection_mutex.unlock();
+    };
+};
+
+given HttpConnection {
+    protected socket_ref(self): TcpSocket = when self.socket in {
+        .Some(value) then value,
+        .None() then panic("HTTP connection is closed"),
+    };
+
+    protected raw_read(self, into: []mutable UInt8): Result[Int] = when self.tls in {
+        .Some(value) then value.read(into = into),
+        .None() then self.socket_ref().read(into = into),
+    };
+
+    protected read_buffered(self, into: []mutable UInt8): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        if self.buffer_start < self.buffer_end then {
+            let amount = min(into.count(), self.buffer_end - self.buffer_start);
+            unsafe {
+                copy_memory(
+                    into.elements(),
+                    self.buffer.borrow_ptr() + self.buffer_start,
+                    UInt(amount),
+                );
+            };
+            self.buffer_start += amount;
+            return Result[Int].Ok(amount);
+        };
+        return self.raw_read(into);
+    };
+
+    protected read_into(self, into: []mutable UInt8, deadline: Option[MonoTime]): Result[Int] = {
+        if deadline_expired(deadline) then {
+            return Result[Int].Error(timeout_error("read HTTP connection"));
+        };
+        self.set_deadline(deadline) or return;
+        return when self.read_buffered(into) in {
+            .Ok(count) then Result[Int].Ok(count),
+            .Error(error) then Result[Int].Error(
+                if is_timeout_error(error) then http_error(
+                    HttpErrorKind.Timeout(),
+                    "read HTTP connection",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                )
+                else http_error(
+                    HttpErrorKind.ConnectionClosed(),
+                    "read HTTP connection",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
+            ),
+        };
+    };
+
+    protected fill_buffer(
+        self,
+        deadline: Option[MonoTime],
+        operation: String,
+    ): Result[Int] = {
+        if self.buffer_start < self.buffer_end then {
+            return Result[Int].Ok(self.buffer_end - self.buffer_start);
+        };
+        self.buffer_start = 0;
+        self.buffer_end = 0;
+        let n = self.buffer.borrow_slice((window) => self.read_into(window, deadline)) or let error in {
+            return Result[Int].Error(error);
+        };
+        if n < 0 or n > self.buffer.count() then {
+            panic("HTTP connection returned out-of-range byte count");
+        };
+        self.buffer_end = n;
+        return Result[Int].Ok(n);
+    };
+
+    protected read_byte(
+        self,
+        deadline: Option[MonoTime],
+        operation: String,
+    ): Result[Option[UInt8]] = {
+        let amount = self.fill_buffer(deadline, operation) or return;
+        if amount == 0 then {
+            return Result[Option[UInt8]].Ok(Option[UInt8].None());
+        };
+        let value = self.buffer[self.buffer_start];
+        self.buffer_start += 1;
+        return Result[Option[UInt8]].Ok(Option[UInt8].Some(value));
+    };
+
+    protected read_line(
+        self,
+        deadline: Option[MonoTime],
+        limit: Int,
+        operation: String,
+    ): Result[String] = {
+        let out = List[UInt8].new();
+        let mutable saw_cr = false;
+        while true then {
+            let value = self.read_byte(deadline, operation) or return;
+            when value in {
+                .None() then return Result[String].Error(
+                    connection_closed_error(operation),
+                ),
+                .Some(byte) then {
+                    if out.count() >= limit then {
+                        return Result[String].Error(
+                            header_limit_error(
+                                "\(operation) exceeded the configured line limit",
+                            ),
+                        );
+                    };
+                    if saw_cr then {
+                        if byte != 10 then {
+                            return Result[String].Error(
+                                protocol_error(
+                                    operation,
+                                    "bare CR is not valid in HTTP line",
+                                ),
+                            );
+                        };
+                        return Result[String].Ok(http_bytes_to_string(out.into_slice()));
+                    };
+                    if byte == 13 then {
+                        saw_cr = true;
+                    } else if byte == 10 then {
+                        return Result[String].Error(
+                            protocol_error(
+                                operation,
+                                "bare LF is not valid in HTTP line",
+                            ),
+                        );
+                    } else {
+                        out.push(byte);
+                    };
+                },
+            };
+        };
+        return Result[String].Error(protocol_error(operation, "unreachable"));
+    };
+
+    protected read_exact_bytes(
+        self,
+        into: []mutable UInt8,
+        deadline: Option[MonoTime],
+        operation: String,
+    ): Result[Void] = {
+        let mutable offset = 0;
+        while offset < into.count() then {
+            let n = self.read_into(into[offset..<into.count()], deadline) or return;
+            if n == 0 then {
+                return Result[Void].Error(connection_closed_error(operation));
+            };
+            offset += n;
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected read_trailers(
+        self,
+        deadline: Option[MonoTime],
+        max_headers: Int,
+        max_bytes: Int,
+    ): Result[Void] = {
+        let headers = HttpHeaders.new();
+        let mutable count = 0;
+        let mutable bytes = 0;
+        while true then {
+            let line = self.read_line(deadline, max_bytes, "chunk trailers") or return;
+            if line.is_empty() then {
+                return Result[Void].Ok({});
+            };
+            count += 1;
+            bytes += line.count() + 2;
+            if count > max_headers or bytes > max_bytes then {
+                return Result[Void].Error(
+                    header_limit_error("chunk trailers exceed limits"),
+                );
+            };
+            let colon = when line.find(":") in {
+                .Some(index) then index,
+                .None() then return Result[Void].Error(
+                    protocol_error("parse chunk trailers", "missing ':'"),
+                ),
+            };
+            let name = line.substring(0..<colon);
+            let value = trim_http_ows(line.substring(colon + 1..<line.count()));
+            headers.append(name, value) or return;
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected set_deadline(self, deadline: Option[MonoTime]): Result[Void] = {
+        let duration = when deadline in {
+            .Some(value) then duration_until(value),
+            .None() then Duration.zero(),
+        };
+        if deadline.is_some() and duration.as_milliseconds() <= 0 then {
+            return Result[Void].Error(timeout_error("HTTP network operation"));
+        };
+        if deadline.is_some() then {
+            self.socket_ref().set_read_timeout(Option[Duration].Some(duration)) or return;
+            self.socket_ref().set_write_timeout(Option[Duration].Some(duration)) or return;
+            when self.tls_transport in {
+                .Some(transport) then {
+                    transport.deadline = deadline;
+                },
+                .None() then {},
+            };
+        } else {
+            self.socket_ref().set_read_timeout(Option[Duration].None()) or return;
+            self.socket_ref().set_write_timeout(Option[Duration].None()) or return;
+            when self.tls_transport in {
+                .Some(transport) then {
+                    transport.deadline = Option[MonoTime].None();
+                },
+                .None() then {},
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected write_all_bytes(
+        self,
+        bytes: []UInt8,
+        deadline: Option[MonoTime],
+        operation: String,
+    ): Result[Void] = {
+        if deadline_expired(deadline) then {
+            return Result[Void].Error(timeout_error(operation));
+        };
+        self.set_deadline(deadline) or return;
+        let mutable offset = 0;
+        while offset < bytes.count() then {
+            let n = when self.tls in {
+                .Some(value) then value.write(from = bytes[offset..<bytes.count()]),
+                .None() then self.socket_ref().write(
+                    from = bytes[offset..<bytes.count()],
+                ),
+            } or let error in {
+                return Result[Void].Error(
+                    if is_timeout_error(error) then http_error(
+                        HttpErrorKind.Timeout(),
+                        operation,
+                        error.message(),
+                        source = Option[Error].Some(error),
+                    )
+                    else http_error(
+                        HttpErrorKind.ConnectionClosed(),
+                        operation,
+                        error.message(),
+                        source = Option[Error].Some(error),
+                    ),
+                );
+            };
+            if n == 0 then {
+                return Result[Void].Error(IoError.WriteZero());
+            };
+            offset += n;
+            if deadline_expired(deadline) then {
+                return Result[Void].Error(timeout_error(operation));
+            };
+            self.set_deadline(deadline) or return;
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected discard(self): Void = {
+        self.reusable = false;
+        when self.socket in {
+            .Some(socket) then {
+                let _ = socket.shutdown(Shutdown.Both());
+            },
+            .None() then {},
+        };
+        self.tls = Option[TlsConnection[HttpTlsTransport]].None();
+        self.tls_transport = Option[HttpTlsTransport].None();
+        self.socket = Option[TcpSocket].None();
+        self.buffer_start = 0;
+        self.buffer_end = 0;
+    };
+
+    protected close_after_write(self): Void = {
+        self.reusable = false;
+        when self.socket in {
+            .Some(socket) then {
+                let _ = socket.shutdown(Shutdown.Write());
+                let _ = socket.set_read_timeout(Option[Duration].Some(50ms));
+                let buffer = make_bytes(1024);
+                let mutable drained = 0;
+                while drained < 65536 then {
+                    let n = socket.read(into = buffer) or let _ in {
+                        break;
+                    };
+                    if n == 0 then {
+                        break;
+                    };
+                    drained += n;
+                };
+            },
+            .None() then {},
+        };
+    };
+};
+
+given HttpServerBodyState {
+    protected fail(self, operation: String, detail: String): HttpError = {
+        self.framing = HttpServerBodyFraming.Closed();
+        return protocol_error(operation, detail);
+    };
+
+    protected read_chunk_line(self): Result[Void] = {
+        let line = self.connection.read_line(self.deadline, 8192, "request chunk size") or let error in {
+            self.framing = HttpServerBodyFraming.Closed();
+            return Result[Void].Error(error);
+        };
+        let raw_size = when line.find(";") in {
+            .Some(index) then line.substring(0..<index),
+            .None() then line,
+        };
+        let text = trim_http_ows(raw_size);
+        if text.is_empty() then {
+            return Result[Void].Error(
+                self.fail("read request body", "empty chunk size"),
+            );
+        };
+        let mutable value = UInt64(0);
+        for byte in text.as_bytes() then {
+            let digit = if byte >= 48 and byte <= 57 then Int(byte) - 48
+            else if byte >= 65 and byte <= 70 then Int(byte) - 65 + 10
+            else if byte >= 97 and byte <= 102 then Int(byte) - 97 + 10 else -1;
+            if digit < 0 or value > (UInt64.max_value() - UInt64(digit)) / UInt64(16) then {
+                return Result[Void].Error(
+                    self.fail("read request body", "invalid hexadecimal chunk size"),
+                );
+            };
+            value = value * UInt64(16) + UInt64(digit);
+        };
+        if value > UInt64(Int.max_value()) then {
+            return Result[Void].Error(
+                self.fail("read request body", "chunk is too large"),
+            );
+        };
+        self.chunk_remaining = Int(value);
+        self.chunk_line_pending = false;
+        return Result[Void].Ok({});
+    };
+
+    protected read_chunked(self, into: []mutable UInt8): Result[Int] = {
+        if into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        while true then {
+            if self.chunk_line_pending then {
+                self.read_chunk_line() or return;
+                if self.chunk_remaining == 0 then {
+                    self.connection.read_trailers(
+                        self.deadline,
+                        self.max_headers,
+                        self.max_header_bytes,
+                    ) or let error in {
+                        self.framing = HttpServerBodyFraming.Closed();
+                        return Result[Int].Error(error);
+                    };
+                    self.complete = true;
+                    self.framing = HttpServerBodyFraming.Closed();
+                    return Result[Int].Ok(0);
+                };
+            };
+            let amount = min(into.count(), self.chunk_remaining);
+            let n = self.connection.read_into(into[0..<amount], self.deadline) or return;
+            if n == 0 then {
+                self.framing = HttpServerBodyFraming.Closed();
+                return Result[Int].Error(connection_closed_error("read request body"));
+            };
+            self.chunk_remaining -= n;
+            if self.chunk_remaining == 0 then {
+                let terminator = make_bytes(2);
+                self.connection.read_exact_bytes(
+                    terminator,
+                    self.deadline,
+                    "request chunk terminator",
+                ) or let error in {
+                    self.framing = HttpServerBodyFraming.Closed();
+                    return Result[Int].Error(error);
+                };
+                if terminator[0] != 13 or terminator[1] != 10 then {
+                    return Result[Int].Error(
+                        self.fail("read request body", "chunk data not followed by CRLF"),
+                    );
+                };
+                self.chunk_line_pending = true;
+            };
+            return Result[Int].Ok(n);
+        };
+        return Result[Int].Ok(0);
+    };
+
+    protected read(self, into: []mutable UInt8): Result[Int] = {
+        if into.count() == 0 or self.complete then {
+            return Result[Int].Ok(0);
+        };
+        return when self.framing in {
+            .Fixed() then {
+                if self.remaining == 0 then {
+                    self.complete = true;
+                    self.framing = HttpServerBodyFraming.Closed();
+                    Result[Int].Ok(0)
+                } else {
+                    let amount = min(into.count(), self.remaining);
+                    let n = self.connection.read_into(into[0..<amount], self.deadline) or return;
+                    if n == 0 then {
+                        self.framing = HttpServerBodyFraming.Closed();
+                        return Result[Int].Error(
+                            connection_closed_error("read request body"),
+                        );
+                    };
+                    self.remaining -= n;
+                    if self.remaining == 0 then {
+                        self.complete = true;
+                        self.framing = HttpServerBodyFraming.Closed();
+                    };
+                    Result[Int].Ok(n)
+                }
+            },
+            .Chunked() then self.read_chunked(into),
+            .Closed() then Result[Int].Ok(0),
+        };
+    };
+};

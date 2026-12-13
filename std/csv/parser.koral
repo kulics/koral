@@ -1,0 +1,130 @@
+using "std" { ... };
+protected let csv_parse_record(
+    input: []UInt8,
+    start: Int,
+): Result[Pair[List[String], Int]] = {
+    let count = input.count();
+    let mutable fields = List[String].new();
+    let mutable i = start;
+    if i >= count then {
+        return Result[Pair[List[String], Int]].Error("csv: no input at \(start)");
+    };
+    let mutable done = false;
+    while not done then {
+        let mutable text = StringBuilder.new();
+        let mutable closed = false;
+        if i < count and input[i] == 34 then {
+            // Quoted field: `""` is a literal quote; the field closes at the
+            // next lone `"` and the next byte must be a separator.
+            i += 1;
+            while not closed then {
+                if i >= count then {
+                    return Result[Pair[List[String], Int]].Error(
+                        CsvError(
+                            "parse_csv: unterminated quoted field starting at offset \(start)",
+                            count,
+                        ),
+                    );
+                };
+                if input[i] == 34 then {
+                    if i + 1 < count and input[i + 1] == 34 then {
+                        text.push_byte(34);
+                        i += 2;
+                    } else {
+                        closed = true;
+                        i += 1;
+                    };
+                } else {
+                    text.push_byte(input[i]);
+                    i += 1;
+                };
+            };
+            if i < count and input[i] != 44 and input[i] != 10 and input[i] != 13 then {
+                return Result[Pair[List[String], Int]].Error(
+                    CsvError(
+                        "parse_csv: unexpected character after closing quote at offset \(i)",
+                        i,
+                    ),
+                );
+            };
+        } else {
+            // Unquoted field: ends at a comma or a record separator. A quote
+            // inside is a strict-mode error.
+            while not closed then {
+                if i >= count then {
+                    closed = true;
+                } else if input[i] == 44 or input[i] == 10 or input[i] == 13 then {
+                    closed = true;
+                } else if input[i] == 34 then {
+                    return Result[Pair[List[String], Int]].Error(
+                        CsvError(
+                            "parse_csv: unexpected quote in unquoted field at offset \(i)",
+                            i,
+                        ),
+                    );
+                } else {
+                    text.push_byte(input[i]);
+                    i += 1;
+                };
+            };
+        };
+        fields.push(text.to_string());
+        // Separator after the field: comma continues the record, CR/LF/EOF
+        // closes it.
+        if i >= count then {
+            done = true;
+        } else if input[i] == 44 then {
+            i += 1;
+            if i >= count then {
+                // A trailing comma opens one more (empty) field.
+                fields.push(String.new());
+                done = true;
+            };
+        } else {
+            if input[i] == 13 then {
+                i += 1;
+            };
+            if i < count and input[i] == 10 then {
+                i += 1;
+            };
+            done = true;
+        };
+    };
+    return Result[Pair[List[String], Int]].Ok(Pair[List[String], Int](fields, i));
+};
+
+/// Parse CSV text into records of fields (RFC 4180; `\n` or `\r\n` records,
+/// blank lines skipped, quoting strict -- the message says which and where).
+public let parse_csv(s: String): Result[List[List[String]]] = {
+    let input = s.as_bytes();
+    let count = input.count();
+    let mutable rows = List[List[String]].new();
+    let mutable i = 0;
+    while i < count then {
+        // Skip blank lines: a record separator here opens no record.
+        if input[i] == 10 or input[i] == 13 then {
+            if input[i] == 13 then {
+                i += 1;
+            };
+            if i < count and input[i] == 10 then {
+                i += 1;
+            };
+        } else {
+            when csv_parse_record(input, i) in {
+                .Ok(pair) then {
+                    rows.push(pair.first);
+                    i = pair.second;
+                },
+                .Error(e) then {
+                    return Result[List[List[String]]].Error(e);
+                },
+            };
+        };
+    };
+    return Result[List[List[String]]].Ok(rows);
+};
+
+/// Render records as CSV text. A field is quoted exactly when it contains a
+/// comma, a quote, CR or LF; embedded quotes double. Every record ends with
+/// `\n` (RFC 4180 shape: the text carries a trailing newline; zero records
+/// render as the empty text).

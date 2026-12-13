@@ -1,0 +1,60 @@
+using "std" { ... };
+using "std/io" { Reader, Writer };
+using "std/time" { MonoTime };
+/// Create client TLS connections from immutable policy.
+given TlsConnector {
+    /// Create a connector using the default client policy.
+    public new(): TlsConnector = TlsConnector(TlsClientConfig.new());
+
+    /// Create a connector using the supplied client policy.
+    public from_config(config: TlsClientConfig): TlsConnector = TlsConnector(config);
+
+    /// Handshake a TLS client session over `transport`.
+    ///
+    /// The deadline is checked between transport operations. It cannot cancel
+    /// a native Reader/Writer call already blocked inside the supplied transport.
+    public connect[T: Reader and Writer](
+        self,
+        transport: T,
+        server_name: String,
+        timeout: Duration =,
+    ): Result[TlsConnection[T]] = {
+        if timeout.as_milliseconds() < 0 then {
+            return Result[TlsConnection[T]].Error(
+                TlsError(
+                    TlsErrorKind.Other(),
+                    "TLS handshake",
+                    "negative timeout is invalid",
+                    Option[Error].None(),
+                ),
+            );
+        };
+        let session = unsafe {
+            __koral_tls_session_new(server_name.borrow_ptr(), UInt(server_name.count()))
+        };
+        if session == null then {
+            return Result[TlsConnection[T]].Error(
+                tls_global_error("create TLS client session", TlsErrorKind.Unsupported()),
+            );
+        };
+        when configure_tls_session(session, self.config) in {
+            .Ok(_) then {},
+            .Error(error) then {
+                unsafe {
+                    __koral_tls_session_free(session)
+                };
+                return Result[TlsConnection[T]].Error(error);
+            },
+        };
+        let connection = TlsConnection[T](
+            Option[T].Some(transport),
+            session,
+            Option[String].None(),
+            List[TlsCertificate].new().into_frozen_list(),
+        );
+        when connection.handshake(timeout) in {
+            .Ok(_) then Result[TlsConnection[T]].Ok(connection),
+            .Error(error) then Result[TlsConnection[T]].Error(error),
+        }
+    };
+};

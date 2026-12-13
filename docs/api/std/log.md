@@ -23,6 +23,15 @@ public trait sendable LogSink {
 
 ## Types
 ```koral
+/// A level-filtering logger that snapshots structured fields.
+public type unsafe sendable mutable Logger;
+
+/// A synchronized JSON Lines sink over a caller-provided writer.
+public type unsafe sendable mutable JsonLineLogSink[W: Writer];
+
+/// A JSON Lines sink writing to the process standard error stream.
+public type unsafe sendable mutable StderrLogSink;
+
 /// The ordered severity of a structured log event.
 public type sendable LogLevel {
     Trace(),
@@ -44,22 +53,18 @@ public type sendable LogValue {
 
 /// One immutable structured log event with an explicit field snapshot.
 public type sendable LogRecord(public level: LogLevel, public event: String, public fields: FrozenDict[String, LogValue], public timestamp: DateTime);
-
-/// A shared, serialized JSON Lines sink with a Writer captured by type.
-public type unsafe sendable mutable JsonLineLogSink[W: Writer];
-
-/// A JSON Lines sink writing to the process standard error stream.
-public type unsafe sendable mutable StderrLogSink;
-
-/// A shared logger with a fixed minimum severity.
-///
-/// Copies share a mutex, so concurrent users of the logger serialize calls to
-/// sinks whose own behavior is not otherwise synchronized.
-public type unsafe sendable mutable Logger;
 ```
 
 ## Given Implementations
 ```koral
+/// Creates and emits through shared structured loggers.
+given Logger {
+    /// Construct a logger that emits records at `level` or a higher severity.
+    public new(sink: LogSink, level: LogLevel = .Info()): Logger;
+    /// Snapshot explicit fields and emit one event unless filtering suppresses it.
+    public log(self, level: LogLevel, event: String, fields: Dict[String, LogValue]): Result[Void];
+};
+
 /// Constructs JSON Lines sinks.
 given[W: Writer] JsonLineLogSink[W] {
     /// Wrap a Writer and flush it after every encoded record.
@@ -82,13 +87,5 @@ given StderrLogSink: LogSink {
 given StderrLogSink {
     /// Return a handle over the process-wide stderr write lock.
     public new(): StderrLogSink;
-};
-
-/// Creates and emits through shared structured loggers.
-given Logger {
-    /// Construct a logger that emits records at `level` or a higher severity.
-    public new(sink: LogSink, level: LogLevel = .Info()): Logger;
-    /// Snapshot explicit fields and emit one event unless filtering suppresses it.
-    public log(self, level: LogLevel, event: String, fields: Dict[String, LogValue]): Result[Void];
 };
 ```

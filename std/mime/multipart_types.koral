@@ -1,0 +1,80 @@
+using "std" { ... };
+using "std/http" { HttpBody, HttpHeaders };
+using "std/io" { IoError, Reader, Writer };
+/// The streaming body reader for one multipart part.
+public type mutable MultipartPart(
+    protected _headers: HttpHeaders,
+    protected _name: Option[String],
+    protected _file_name: Option[String],
+    protected mutable read_source: Option[([]mutable UInt8) -> Result[Int]],
+    protected part_id: Int,
+    protected mutable closed: Bool,
+);
+
+protected type mutable MultipartReaderState[R: Reader](
+    protected mutable inner: Option[R],
+    protected boundary: String,
+    protected marker: String,
+    protected opening_marker: String,
+    protected mutable buffer: List[UInt8],
+    protected mutable buffer_start: Int,
+    protected mutable eof: Bool,
+    protected mutable started: Bool,
+    protected mutable finished: Bool,
+    protected mutable headers_pending: Bool,
+    protected mutable active_part: Int,
+    protected mutable next_part_id: Int,
+    protected mutable failed: Bool,
+    protected mutable failure_detail: String,
+);
+
+/// A bounded, streaming multipart body reader.
+public type mutable MultipartReader[R: Reader](protected state: MultipartReaderState[R]);
+
+protected type mutable MultipartWriterState[W: Writer](
+    protected mutable inner: Option[W],
+    protected boundary: String,
+    protected mutable wrote_part: Bool,
+    protected mutable finished: Bool,
+    protected mutable failed: Bool,
+    protected mutable failure_detail: String,
+);
+
+/// A streaming multipart/form-data writer.
+public type mutable MultipartWriter[W: Writer](protected state: MultipartWriterState[W]);
+
+protected let max_multipart_headers(): Int = 100;
+protected let max_multipart_header_bytes(): Int = 65536;
+protected let max_multipart_header_line(): Int = 8192;
+
+protected let valid_boundary(boundary: String): Bool = {
+    let bytes = boundary.as_bytes();
+    if bytes.count() == 0 or bytes.count() > 70 then {
+        return false;
+    };
+    for i in 0..<bytes.count() then {
+        let value = bytes[i];
+        let allowed = (value >= 65 and value <= 90) or (value >= 97 and value <= 122) or (value >= 48 and value <= 57) or value == 32 or value == 39 or value == 40 or value == 41 or value == 43 or value == 44 or value == 45 or value == 46 or value == 47 or value == 58 or value == 61 or value == 63 or value == 95;
+        if not allowed or (i == bytes.count() - 1 and value == 32) then {
+            return false;
+        };
+    };
+    return true;
+};
+
+protected let boundary_mismatch(detail: String): Error = IoError.Other(detail);
+
+protected let list_remove_prefix(values: List[UInt8], count: Int): Void = {
+    if count <= 0 then {
+        return;
+    };
+    let remaining = values.count() - count;
+    if remaining == 0 then {
+        values.clear();
+        return;
+    };
+    for at in 0..<remaining then {
+        values[at] = values[count + at];
+    };
+    values.truncate(remaining);
+};

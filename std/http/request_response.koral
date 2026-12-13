@@ -1,0 +1,247 @@
+using "std" { ... };
+using "std/async" { TaskPool };
+using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
+using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/sync" { AtomicBool, AtomicUInt, Mutex };
+using "std/text" { Parseable };
+using "std/time" { MonoTime };
+using "std/tls" { TlsClientConfig, TlsConnection, TlsConnector, TlsError };
+using "std/url" { Url, UrlBuilder, UrlHost };
+/// Inspect and mutate shared HTTP messages.
+given HttpRequest {
+    /// Create an empty mutable request value.
+    public new(method: HttpMethod, url: Url): HttpRequest =
+        HttpRequest(method, url, HttpHeaders.new(), Option[HttpBody].None());
+
+    /// Return the request method.
+    public method(self): HttpMethod = self._method;
+    /// Return the immutable request URL.
+    public url(self): Url = self._url;
+    /// Return the shared request headers.
+    public headers(self): HttpHeaders = self._headers;
+    /// Return the shared one-use body, if set.
+    public body(self): Option[HttpBody] = self._body;
+
+    /// Set or replace a request header after validation.
+    public set_header(self, name: String, value: String): Result[Void] =
+        self._headers.set(name, value);
+
+    /// Set the body once, preserving the original Reader on duplicate attempts.
+    public set_body(self, body: HttpBody): Result[HttpRequest] = {
+        if self._body.is_some() then {
+            return Result[HttpRequest].Error(
+                http_error(HttpErrorKind.Other(), "set request body", "body already set"),
+            );
+        };
+        self._body = Option[HttpBody].Some(body);
+        return Result[HttpRequest].Ok(self);
+    };
+};
+
+/// Access public server request state.
+given HttpServerRequest {
+    /// Return the connected peer address.
+    public peer_addr(self): SocketAddr = self.peer_addr_value;
+    /// Return the monotonically increasing request identity.
+    public request_id(self): UInt64 = self.request_id_value;
+    /// Return the parsed one-use request.
+    public request(self): HttpRequest = self._request;
+};
+
+/// Response inspection and construction.
+given HttpResponse {
+    /// Create a response with an empty no-body framing state.
+    public new(status: HttpStatus): HttpResponse =
+        HttpResponse(
+            status,
+            HttpHeaders.new(),
+            HttpBody(
+                Option[([]mutable UInt8) -> Result[Int]].None(),
+                Option[HttpConnection].None(),
+                Option[HttpClient].None(),
+                HttpBodyFraming.NoBody(),
+                0,
+                0,
+                false,
+                Option[Int].Some(0),
+                Option[MonoTime].None(),
+                false,
+            ),
+        );
+
+    /// Return the parsed response status.
+    public status(self): HttpStatus = self._status;
+    /// Return the shared response headers.
+    public headers(self): HttpHeaders = self._headers;
+    /// Return the one-use streaming response body.
+    public body(self): HttpBody = self._body;
+
+    /// Set or replace a response header after validation.
+    public set_header(self, name: String, value: String): Result[Void] =
+        self._headers.set(name, value);
+
+    /// Replace the response body and return the shared response.
+    public set_body(self, body: HttpBody): HttpResponse = {
+        self._body = body;
+        return self;
+    };
+
+    /// Create a plain-text error response with defensive browser headers.
+    public error(status: HttpStatus, detail: String): HttpResponse = {
+        let response = HttpResponse.new(status);
+        let _ = response.set_header("Content-Type", "text/plain; charset=utf-8");
+        let _ = response.set_header("X-Content-Type-Options", "nosniff");
+        return response.set_body(HttpBody.from_string(detail));
+    };
+
+    /// Create a plain-text 404 response.
+    public not_found(detail: String = "Not Found"): HttpResponse =
+        HttpResponse.error(HttpStatus(UInt16(404)), detail);
+
+    /// Create a redirect response with a validated `Location` field.
+    public redirect(location: String, status: HttpStatus): Result[HttpResponse] = {
+        if not status.is_redirect() then {
+            return Result[HttpResponse].Error(
+                "redirect status must be in the 300..399 range",
+            );
+        };
+        let response = HttpResponse.error(status, "");
+        response.set_header("Location", location) or return;
+        return Result[HttpResponse].Ok(response);
+    };
+};
+
+/// Expose HTTP failures as standard errors.
+given HttpError {
+    /// Return the stable failure category.
+    public kind(self): HttpErrorKind = self._kind;
+    /// Return the failed HTTP operation.
+    public operation(self): String = self._operation;
+    /// Return the operation-specific diagnostic.
+    public detail(self): String = self._detail;
+};
+
+/// Implement the standard Error protocol for HTTP failures.
+given HttpError: Error {
+    /// Render operation and detail as one diagnostic.
+    public message(self): String = self._operation + ": " + self._detail;
+    /// Return the wrapped DNS, TLS, or I/O error when one exists.
+    public source(self): Option[Error] = self._source;
+};
+
+/// Immutable client configuration.
+given HttpClientConfig {
+    /// Use 10-second connect, 30-second request, and conservative parser limits.
+    public new(): HttpClientConfig =
+        HttpClientConfig(10s, 30s, 2, 65536, 200, TlsClientConfig.new());
+
+    /// Set the per-address TCP connect budget.
+    public with_connect_timeout(self, timeout: Duration): HttpClientConfig =
+        HttpClientConfig(
+            timeout,
+            self.request_duration,
+            self.per_host_limit,
+            self.header_byte_limit,
+            self.header_count_limit,
+            self.tls_policy,
+        );
+
+    /// Set the absolute total request deadline by default.
+    public with_request_timeout(self, timeout: Duration): HttpClientConfig =
+        HttpClientConfig(
+            self.connect_duration,
+            timeout,
+            self.per_host_limit,
+            self.header_byte_limit,
+            self.header_count_limit,
+            self.tls_policy,
+        );
+
+    /// Limit retained idle connections for each origin.
+    public with_max_idle_connections_per_host(self, count: Int): HttpClientConfig =
+        HttpClientConfig(
+            self.connect_duration,
+            self.request_duration,
+            count,
+            self.header_byte_limit,
+            self.header_count_limit,
+            self.tls_policy,
+        );
+
+    /// Limit total response-header bytes.
+    public with_max_response_header_bytes(self, bytes: Int): HttpClientConfig =
+        HttpClientConfig(
+            self.connect_duration,
+            self.request_duration,
+            self.per_host_limit,
+            bytes,
+            self.header_count_limit,
+            self.tls_policy,
+        );
+
+    /// Limit response-header field lines.
+    public with_max_response_headers(self, count: Int): HttpClientConfig =
+        HttpClientConfig(
+            self.connect_duration,
+            self.request_duration,
+            self.per_host_limit,
+            self.header_byte_limit,
+            count,
+            self.tls_policy,
+        );
+
+    /// Replace the TLS client policy used by HTTPS requests.
+    public with_tls_config(self, config: TlsClientConfig): HttpClientConfig =
+        HttpClientConfig(
+            self.connect_duration,
+            self.request_duration,
+            self.per_host_limit,
+            self.header_byte_limit,
+            self.header_count_limit,
+            config,
+        );
+};
+
+/// Immutable HTTP server parser and connection timeout policy.
+given HttpServerConfig {
+    /// Use bounded headers, a 30-second request deadline, and a 30-second
+    /// keep-alive idle timeout.
+    public new(): HttpServerConfig = HttpServerConfig(200, 65536, 30s, 30s);
+
+    /// Limit the number of request header fields.
+    public with_max_request_headers(self, count: Int): HttpServerConfig =
+        HttpServerConfig(
+            count,
+            self.header_byte_limit,
+            self.request_duration,
+            self.keepalive_duration,
+        );
+
+    /// Limit total request-line and header bytes.
+    public with_max_request_header_bytes(self, bytes: Int): HttpServerConfig =
+        HttpServerConfig(
+            self.header_count_limit,
+            bytes,
+            self.request_duration,
+            self.keepalive_duration,
+        );
+
+    /// Bound server-owned request/response I/O. A synchronous handler or a
+    /// foreign body Reader is not preempted once already running.
+    public with_request_io_timeout(self, timeout: Duration): HttpServerConfig =
+        HttpServerConfig(
+            self.header_count_limit,
+            self.header_byte_limit,
+            timeout,
+            self.keepalive_duration,
+        );
+
+    /// Limit the idle interval between requests on one persistent connection.
+    public with_keepalive_timeout(self, timeout: Duration): HttpServerConfig =
+        HttpServerConfig(
+            self.header_count_limit,
+            self.header_byte_limit,
+            self.request_duration,
+            timeout,
+        );
+};

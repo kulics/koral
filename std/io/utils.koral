@@ -35,6 +35,39 @@ given Reader {
         return .Ok(out);
     };
 
+    /// Read through EOF while enforcing a maximum byte count. Reads one byte
+    /// beyond the limit to distinguish an exact-length stream from an
+    /// oversized one, and otherwise preserves the source Reader's errors.
+    public read_all_limited(self, max_bytes: Int =): Result[List[UInt8]] = {
+        if max_bytes < 0 then {
+            return .Error(IoError.LimitExceeded(max_bytes));
+        };
+        let out = List[UInt8].new();
+        let chunk = make_bytes(4096);
+        while out.count() < max_bytes then {
+            let want = min(chunk.count(), max_bytes - out.count());
+            when self.read(into = chunk[0..<want]) in {
+                .Ok(n) then {
+                    if n == 0 then {
+                        return .Ok(out);
+                    };
+                    out.push_slice(chunk[0..<n]);
+                },
+                .Error(e) then return .Error(e),
+            };
+        };
+        let extra = make_bytes(1);
+        when self.read(into = extra) in {
+            .Ok(n) then {
+                if n == 0 then {
+                    return .Ok(out);
+                };
+                return .Error(IoError.LimitExceeded(max_bytes));
+            },
+            .Error(e) then return .Error(e),
+        };
+    };
+
     /// Copy all bytes from self into `into`（`into:` 方向标签同 `read`）。
     /// Returns total bytes copied.
     public copy_all[W: Writer](self, into: W =): Result[Int] = {
@@ -120,7 +153,8 @@ given Writer {
     /// Write all bytes in `from[span]` to self, looping on short writes. `span`
     /// defaults to the whole buffer, like `Writer.write`.
     public write_all(self, from: []UInt8 =): Result[Void] = {
-        let mutable start = 0;        let end = from.count();
+        let mutable start = 0;
+        let end = from.count();
         if end <= start then {
             return .Ok({});
         };

@@ -1,0 +1,180 @@
+using "std" { ... };
+using "std/async" { TaskPool };
+using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
+using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/sync" { AtomicBool, AtomicUInt, Mutex };
+using "std/text" { Parseable };
+using "std/time" { MonoTime };
+using "std/tls" { TlsClientConfig, TlsConnection, TlsConnector, TlsError };
+using "std/url" { Url, UrlBuilder, UrlHost };
+protected let http_error(
+    kind: HttpErrorKind,
+    operation: String,
+    detail: String,
+    source: Option[Error] = .None(),
+): HttpError =
+    HttpError(kind, operation, detail, source);
+
+protected let protocol_error(operation: String, detail: String): HttpError =
+    http_error(HttpErrorKind.Protocol(), operation, detail);
+
+protected let header_limit_error(detail: String): HttpError =
+    http_error(HttpErrorKind.HeaderLimit(), "parse response headers", detail);
+
+protected let timeout_error(operation: String): HttpError =
+    http_error(HttpErrorKind.Timeout(), operation, "total request deadline exceeded");
+
+protected let connection_closed_error(operation: String): HttpError =
+    http_error(
+        HttpErrorKind.ConnectionClosed(),
+        operation,
+        "HTTP peer closed the connection early",
+    );
+
+protected let is_token_byte(value: UInt8): Bool = {
+    if value >= 65 and value <= 90 then {
+        return true;
+    };
+    if value >= 97 and value <= 122 then {
+        return true;
+    };
+    if value >= 48 and value <= 57 then {
+        return true;
+    };
+    return value == 33 or value == 35 or value == 36 or value == 37 or value == 38 or value == 39 or value == 42 or value == 43 or value == 45 or value == 46 or value == 94 or value == 95 or value == 96 or value == 124 or value == 126;
+};
+
+protected let valid_http_token(text: String): Bool = {
+    let bytes = text.as_bytes();
+    if bytes.count() == 0 then {
+        return false;
+    };
+    for value in bytes then {
+        if not is_token_byte(value) then {
+            return false;
+        };
+    };
+    return true;
+};
+
+protected let valid_header_value(text: String): Bool = {
+    for value in text.as_bytes() then {
+        if (value < 32 and value != 9) or value == 127 then {
+            return false;
+        };
+    };
+    return true;
+};
+
+protected let ascii_equal(left: String, right: String): Bool =
+    left.to_ascii_lowercase() == right.to_ascii_lowercase();
+
+protected let http_bytes_to_string(bytes: []UInt8): String = {
+    let out = List[UInt8].new(capacity = bytes.count() * 2);
+    for value in bytes then {
+        if value < 128 then {
+            out.push(value);
+        } else if value < 192 then {
+            out.push(194);
+            out.push(value);
+        } else {
+            out.push(195);
+            out.push(value - 64);
+        };
+    };
+    return String.from_bytes(out.into_slice()).unwrap();
+};
+
+protected let trim_http_ows(text: String): String = {
+    let bytes = text.as_bytes();
+    let mutable start = 0;
+    let mutable end = bytes.count();
+    while start < end and (bytes[start] == 32 or bytes[start] == 9) then {
+        start += 1;
+    };
+    while end > start and (bytes[end - 1] == 32 or bytes[end - 1] == 9) then {
+        end -= 1;
+    };
+    return text.substring(start..<end);
+};
+
+protected let is_timeout_error(error: Error): Bool = {
+    if error is concrete: IoError and concrete is .TimedOut() then {
+        return true;
+    };
+    if error is concrete: SystemError and concrete.kind() is .TimedOut() then {
+        return true;
+    };
+    if error is concrete: TlsError and concrete.kind() is .TimedOut() then {
+        return true;
+    };
+    return when error.source() in {
+        .Some(source) then is_timeout_error(source),
+        .None() then false,
+    };
+};
+
+given HttpTlsTransport {
+    protected configure(self, operation: String): Result[Void] = {
+        when self.deadline in {
+            .Some(value) then {
+                if MonoTime.now() >= value then {
+                    return Result[Void].Error(timeout_error(operation));
+                };
+                let remaining = duration_until(value);
+                self.socket.set_read_timeout(Option[Duration].Some(remaining)) or return;
+                self.socket.set_write_timeout(Option[Duration].Some(remaining)) or return;
+            },
+            .None() then {},
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+given HttpTlsTransport: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        self.configure("read HTTPS transport") or return;
+        return self.socket.read(into = into);
+    };
+};
+
+given HttpTlsTransport: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        self.configure("write HTTPS transport") or return;
+        return self.socket.write(from = from);
+    };
+
+    public flush(self): Result[Void] = self.socket.flush();
+};
+
+protected let parse_positive_int(text: String, operation: String): Result[Int] = {
+    if text.is_empty() then {
+        return Result[Int].Error(protocol_error(operation, "empty decimal length"));
+    };
+    for byte in text.as_bytes() then {
+        if byte < 48 or byte > 57 then {
+            return Result[Int].Error(
+                protocol_error(operation, "length contains a non-decimal byte"),
+            );
+        };
+    };
+    let value = UInt64.parse(text) or let error in {
+        return Result[Int].Error(
+            protocol_error(operation, "invalid decimal length: \(error.message())"),
+        );
+    };
+    if value > UInt64(Int.max_value()) then {
+        return Result[Int].Error(protocol_error(operation, "length is too large"));
+    };
+    return Result[Int].Ok(Int(value));
+};
+
+protected let duration_until(deadline: MonoTime): Duration =
+    MonoTime.now().duration_to(deadline);
+
+protected let deadline_expired(deadline: Option[MonoTime]): Bool = when deadline in {
+    .Some(value) then MonoTime.now() >= value,
+    .None() then false,
+};
+
+/// Parse and render request methods.

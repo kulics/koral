@@ -26,19 +26,7 @@ public trait CliCommand {
 
 ## Types
 ```koral
-/// Fully configured schema for a boolean flag.
-public type mutable CliFlagConfig;
-
-/// Fully configured schema for an option that consumes one value.
-public type mutable CliOptionConfig;
-
-/// Fully configured schema for a positional argument.
-public type mutable CliArgumentConfig;
-
-/// A complete command schema that can create a parser and reducer target.
-public type mutable CliSpec[T: Any];
-
-/// A parser produced only from a CliSpec.
+/// A reusable parser built from a command schema.
 public type CliParser[T: Any];
 
 /// Stable classifications for CLI syntax and reducer failures.
@@ -57,10 +45,66 @@ public type sendable CliError;
 
 /// A requested help page carried through the Result error channel.
 public type sendable CliHelp;
+
+/// Fully configured schema for a boolean flag.
+public type mutable CliFlagConfig;
+
+/// Fully configured schema for an option that consumes one value.
+public type mutable CliOptionConfig;
+
+/// Fully configured schema for a positional argument.
+public type mutable CliArgumentConfig;
+
+/// A complete command schema that can create a parser and reducer target.
+public type mutable CliSpec[T: Any];
 ```
 
 ## Given Implementations
 ```koral
+/// Inspect structured parse errors.
+given CliError {
+    /// Return the stable classification.
+    public kind(self): CliErrorKind;
+    /// Return the selected parser path without the program name.
+    public command_path(self): List[String];
+    /// Return the offending token when one exists.
+    public token(self): Option[String];
+    /// Return the argv index of the offending token when known.
+    public position(self): Option[Int];
+};
+
+/// Expose CLI syntax and reducer failures through Error.
+given CliError: Error {
+    /// Render the user-facing diagnostic.
+    public message(self): String;
+    /// Return the wrapped reducer failure when one exists.
+    public source(self): Option[Error];
+};
+
+/// Inspect help control flow.
+given CliHelp {
+    /// Return the selected parser path without the program name.
+    public command_path(self): List[String];
+    /// Return the generated help text.
+    public text(self): String;
+};
+
+/// Expose help through the same Result error channel as parse failures.
+given CliHelp: Error {
+    /// Render the generated help page.
+    public message(self): String;
+    /// Help has no wrapped source.
+    public source(self): Option[Error];
+};
+
+/// Parse and reduce complete command-line argv into T.
+given[T: Any] CliParser[T] {
+    /// Parse argv including the program name at index zero.
+    public parse(self, argv: List[String]): Result[T];
+    /// Render help without parsing, printing, or exiting.
+    public help(self): String;
+};
+
 /// Builder methods for boolean flag schema.
 given CliFlagConfig {
     /// Create a flag config with its long name.
@@ -121,49 +165,5 @@ given[T: Any] CliSpec[T] {
     public subspec[C: CliCommand](self, wrap: (C) -> T): CliSpec[T];
     /// Freeze the schema into a parser. Validation remains in the parser build.
     public to_parser(self): CliParser[T];
-};
-
-/// Inspect structured parse errors.
-given CliError {
-    /// Return the stable classification.
-    public kind(self): CliErrorKind;
-    /// Return the selected parser path without the program name.
-    public command_path(self): List[String];
-    /// Return the offending token when one exists.
-    public token(self): Option[String];
-    /// Return the argv index of the offending token when known.
-    public position(self): Option[Int];
-};
-
-/// Expose CLI syntax and reducer failures through Error.
-given CliError: Error {
-    /// Render the user-facing diagnostic.
-    public message(self): String;
-    /// Return the wrapped reducer failure when one exists.
-    public source(self): Option[Error];
-};
-
-/// Inspect help control flow.
-given CliHelp {
-    /// Return the selected parser path without the program name.
-    public command_path(self): List[String];
-    /// Return the generated help text.
-    public text(self): String;
-};
-
-/// Expose help through the same Result error channel as parse failures.
-given CliHelp: Error {
-    /// Render the generated help page.
-    public message(self): String;
-    /// Help has no wrapped source.
-    public source(self): Option[Error];
-};
-
-/// Parse and reduce complete command-line argv into T.
-given[T: Any] CliParser[T] {
-    /// Parse argv including the program name at index zero.
-    public parse(self, argv: List[String]): Result[T];
-    /// Render help without parsing, printing, or exiting.
-    public help(self): String;
 };
 ```

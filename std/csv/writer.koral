@@ -1,0 +1,60 @@
+using "std" { ... };
+/// Render rows as RFC 4180-style comma-separated records.
+public let to_csv(rows: []List[String]): String = {
+    let mutable out = StringBuilder.new();
+    let mutable r = 0;
+    while r < rows.count() then {
+        let row = rows[r];
+        // 会渲染成零字节的记录（`[""]`、`[]`）写成 `""`——裸空行会被
+        // parse_csv 的跳行规则吃掉，roundtrip 丢行（2026-12-04）。
+        if row.count() == 0 or (row.count() == 1 and row[0].count() == 0) then {
+            out.push_byte(34);
+            out.push_byte(34);
+            out.push_byte(10);
+            r += 1;
+            continue;
+        };
+        let mutable f = 0;
+        while f < row.count() then {
+            if f > 0 then {
+                out.push_byte(44);
+            };
+            out.push_string(csv_quote_field(row[f]));
+            f += 1;
+        };
+        out.push_byte(10);
+        r += 1;
+    };
+    return out.to_string();
+};
+
+/// One field, quoted when its content demands it.
+protected let csv_quote_field(field: String): String = {
+    let bytes = field.as_bytes();
+    let mutable needs = false;
+    let mutable i = 0;
+    while i < bytes.count() then {
+        let b = bytes[i];
+        if b == 44 or b == 34 or b == 10 or b == 13 then {
+            needs = true;
+        };
+        i += 1;
+    };
+    if not needs then {
+        return field;
+    };
+    let mutable out = StringBuilder.new();
+    out.push_byte(34);
+    i = 0;
+    while i < bytes.count() then {
+        if bytes[i] == 34 then {
+            out.push_byte(34);
+            out.push_byte(34);
+        } else {
+            out.push_byte(bytes[i]);
+        };
+        i += 1;
+    };
+    out.push_byte(34);
+    return out.to_string();
+};

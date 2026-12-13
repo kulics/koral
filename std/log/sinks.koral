@@ -1,0 +1,59 @@
+using "std" { ... };
+using "std/io" { Stderr, Writer, stderr };
+using "std/sync" { Mutex };
+using "std/time" { DateTime };
+/// A synchronized JSON Lines sink over a caller-provided writer.
+public type unsafe sendable mutable JsonLineLogSink[W: Writer](
+    protected state: JsonLineSinkState,
+);
+
+protected let write_json_line_state(
+    state: JsonLineSinkState,
+    record: LogRecord,
+): Result[Void] = {
+    let line = encode_log_record(record);
+    state.mutex.lock();
+    defer state.mutex.unlock();
+    state.writer.write_all(from = line.as_bytes()) or return;
+    return state.writer.flush();
+};
+
+/// Constructs JSON Lines sinks.
+given[W: Writer] JsonLineLogSink[W] {
+    /// Wrap a Writer and flush it after every encoded record.
+    public new(into: W): JsonLineLogSink[W] = {
+        let erased: Writer = into;
+        return JsonLineLogSink[W](JsonLineSinkState(erased, Mutex.new()));
+    };
+};
+
+/// Encodes records as deterministic, one-record-per-line JSON objects.
+given[W: Writer and sendable] JsonLineLogSink[W]: LogSink {
+    /// Write and flush one complete line, propagating write and flush errors.
+    public write(self, record: LogRecord): Result[Void] =
+        write_json_line_state(self.state, record);
+};
+
+/// A JSON Lines sink writing to the process standard error stream.
+public type unsafe sendable mutable StderrLogSink(protected stream: Stderr);
+
+/// Sends records to the process-wide serialized standard-error sink.
+given StderrLogSink: LogSink {
+    /// Write one complete record to standard error.
+    public write(self, record: LogRecord): Result[Void] = {
+        let line = encode_log_record(record);
+        self.stream.write_all_atomic(from = line.as_bytes()) or return;
+        return Result[Void].Ok({});
+    };
+};
+
+/// Constructs standard-error log sinks.
+given StderrLogSink {
+    /// Return a handle over the process-wide stderr write lock.
+    public new(): StderrLogSink = StderrLogSink(stderr());
+};
+
+/// A shared logger with a fixed minimum severity.
+///
+/// Copies share a mutex, so concurrent users of the logger serialize calls to
+/// sinks whose own behavior is not otherwise synchronized.

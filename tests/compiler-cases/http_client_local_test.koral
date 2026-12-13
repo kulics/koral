@@ -85,21 +85,21 @@ let main(): Int = {
     );
     let client = HttpClient.new();
     let base = "http://" + addr.to_string();
-    let first_response = client.send(
+    let first_response = client.send_with_timeout(
         HttpRequest.new(HttpMethod.Get(), Url.parse(base + "/first").unwrap()),
-        timeout = .Some(3s),
+        timeout = 3s,
     ) or let error in {
         panic(error.message());
     };
     assert(first_response.status().code() == UInt16(200), "fixed status");
-    let first_bytes = first_response.body().read_all(max_bytes = 5).unwrap();
+    let first_bytes = first_response.body().read_all_limited(max_bytes = 5).unwrap();
     assert(String.from_bytes_lossy(first_bytes.into_slice()) == "hello", "fixed body");
 
-    let second_response = client.send(
+    let second_response = client.send_with_timeout(
         HttpRequest.new(HttpMethod.Get(), Url.parse(base + "/chunked").unwrap()),
-        timeout = .Some(3s),
+        timeout = 3s,
     ).unwrap();
-    let second_bytes = second_response.body().read_all(max_bytes = 32).unwrap();
+    let second_bytes = second_response.body().read_all_limited(max_bytes = 32).unwrap();
     assert(
         String.from_bytes_lossy(second_bytes.into_slice()) == "wikipedia",
         "chunked body",
@@ -118,12 +118,12 @@ let main(): Int = {
         },
     );
     assert_concrete_http_error(
-        client.send(
+        client.send_with_timeout(
             HttpRequest.new(
                 HttpMethod.Get(),
                 Url.parse("http://" + malformed_addr.to_string() + "/").unwrap(),
             ),
-            timeout = .Some(2s),
+            timeout = 2s,
         ),
     );
     malformed_server.wait().unwrap();
@@ -140,15 +140,15 @@ let main(): Int = {
             socket.shutdown(Shutdown.Both()).unwrap();
         },
     );
-    let short_response = client.send(
+    let short_response = client.send_with_timeout(
         HttpRequest.new(
             HttpMethod.Get(),
             Url.parse("http://" + short_addr.to_string() + "/").unwrap(),
         ),
-        timeout = .Some(2s),
+        timeout = 2s,
     ).unwrap();
     assert(
-        short_response.body().read_all(max_bytes = 8).is_error(),
+        short_response.body().read_all_limited(max_bytes = 8).is_error(),
         "short body rejected",
     );
     assert(
@@ -169,15 +169,15 @@ let main(): Int = {
             ).unwrap();
         },
     );
-    let chunk_error_response = client.send(
+    let chunk_error_response = client.send_with_timeout(
         HttpRequest.new(
             HttpMethod.Get(),
             Url.parse("http://" + chunk_error_addr.to_string() + "/").unwrap(),
         ),
-        timeout = .Some(2s),
+        timeout = 2s,
     ).unwrap();
     assert(
-        chunk_error_response.body().read_all(max_bytes = 8).is_error(),
+        chunk_error_response.body().read_all_limited(max_bytes = 8).is_error(),
         "invalid chunk size rejected",
     );
     chunk_error_server.wait().unwrap();
@@ -199,7 +199,7 @@ let main(): Int = {
     );
     missing_body_request.set_header("Content-Length", "5").unwrap();
     assert_concrete_http_error(
-        HttpClient.new().send(missing_body_request, timeout = .Some(2s)),
+        HttpClient.new().send_with_timeout(missing_body_request, timeout = 2s),
     );
     missing_body_server.wait().unwrap();
 
@@ -215,12 +215,12 @@ let main(): Int = {
             socket.write_all(from = response.into_slice()).unwrap();
         },
     );
-    let obs_response = HttpClient.new().send(
+    let obs_response = HttpClient.new().send_with_timeout(
         HttpRequest.new(
             HttpMethod.Get(),
             Url.parse("http://" + obs_addr.to_string() + "/").unwrap(),
         ),
-        timeout = .Some(2s),
+        timeout = 2s,
     ).unwrap();
     assert(obs_response.headers().get("X-Raw").unwrap() == "ÿ", "obs-text mapping");
     obs_server.wait().unwrap();
@@ -233,6 +233,10 @@ let main(): Int = {
             let fixed = read_request_headers(socket).unwrap();
             assert(fixed.starts_with("POST /fixed HTTP/1.1\r\n"), "fixed request");
             assert(fixed.contains("\r\nContent-Length: 3\r\n"), "fixed request length");
+            assert(
+                fixed.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
+                "explicit post content type",
+            );
             let fixed_body = make_bytes(3);
             socket.read_exact(into = fixed_body).unwrap();
             assert(String.from_bytes_lossy(fixed_body) == "abc", "fixed upload");
@@ -260,13 +264,13 @@ let main(): Int = {
     );
     let request_client = HttpClient.new();
     let request_base = "http://" + request_addr.to_string();
-    let fixed_request = HttpRequest.new(
-        HttpMethod.Post(),
+    let fixed_response = request_client.post_with_timeout(
         Url.parse(request_base + "/fixed").unwrap(),
-    );
-    fixed_request.set_body(HttpBody.from_string("abc")).unwrap();
-    let fixed_response = request_client.send(fixed_request, timeout = .Some(2s)).unwrap();
-    let _ = fixed_response.body().read_all(max_bytes = 1);
+        "text/plain; charset=utf-8",
+        HttpBody.from_string("abc"),
+        timeout = 2s,
+    ).unwrap();
+    let _ = fixed_response.body().read_all_limited(max_bytes = 1);
     let chunked_request = HttpRequest.new(
         HttpMethod.Post(),
         Url.parse(request_base + "/upload").unwrap(),
@@ -274,9 +278,11 @@ let main(): Int = {
     chunked_request.set_body(
         HttpBody.from_reader(UnknownReader(false), content_length = Option[Int].None()),
     ).unwrap();
-    let chunked_response = request_client.send(chunked_request, timeout = .Some(2s)).unwrap(
-    );
-    let _ = chunked_response.body().read_all(max_bytes = 1);
+    let chunked_response = request_client.send_with_timeout(
+        chunked_request,
+        timeout = 2s,
+    ).unwrap();
+    let _ = chunked_response.body().read_all_limited(max_bytes = 1);
     request_server.wait().unwrap();
 
     let deadline_listener = TcpListener.bind("127.0.0.1:0").unwrap();
@@ -293,12 +299,12 @@ let main(): Int = {
         },
     );
     assert_timeout_error(
-        HttpClient.new().send(
+        HttpClient.new().send_with_timeout(
             HttpRequest.new(
                 HttpMethod.Get(),
                 Url.parse("http://" + deadline_addr.to_string() + "/slow").unwrap(),
             ),
-            timeout = .Some(100ms),
+            timeout = 100ms,
         ),
     );
     deadline_server.wait().unwrap();
@@ -327,18 +333,18 @@ let main(): Int = {
     let ownership_client = HttpClient.new();
     let ownership_url = "http://" + ownership_addr.to_string() + "/owned";
     {
-        let unread = ownership_client.send(
+        let unread = ownership_client.send_with_timeout(
             HttpRequest.new(HttpMethod.Get(), Url.parse(ownership_url).unwrap()),
-            timeout = .Some(2s),
+            timeout = 2s,
         ).unwrap();
         let _ = unread;
     };
-    let replacement = ownership_client.send(
+    let replacement = ownership_client.send_with_timeout(
         HttpRequest.new(HttpMethod.Get(), Url.parse(ownership_url).unwrap()),
-        timeout = .Some(2s),
+        timeout = 2s,
     ).unwrap();
     assert(
-        replacement.body().read_all(max_bytes = 2).unwrap().count() == 2,
+        replacement.body().read_all_limited(max_bytes = 2).unwrap().count() == 2,
         "new connection",
     );
     ownership_server.wait().unwrap();

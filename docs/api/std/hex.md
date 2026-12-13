@@ -11,9 +11,7 @@ Import the module with `using "std/hex" { ... };`.
 
 ## Free Functions
 ```koral
-/// Encode bytes as lowercase hexadecimal text. Two characters per byte, so the
-/// result is always `bytes.count() * 2` long. Never fails（bytes = `[]UInt8`
-/// 内容位）。
+/// Encode bytes as lowercase hexadecimal text.
 public let encode_hex(bytes: []UInt8): String;
 
 /// Decode hexadecimal text back to bytes. Accepts uppercase and lowercase.
@@ -36,33 +34,18 @@ public let dump_hex(bytes: []UInt8): String;
 
 ## Types
 ```koral
-/// A hexadecimal decoding failure at an encoded-input byte offset.
-public type sendable HexError(public detail: String, public position: Int);
-
-/// A streaming hexadecimal decoder that decodes across arbitrary Reader chunk
-/// boundaries and reports offsets in the encoded byte stream.
+/// A streaming hexadecimal decoder over a byte reader.
 public type mutable HexDecoder[R: Reader];
 
-/// A streaming lowercase hexadecimal encoder.
+/// A streaming hexadecimal encoder over a byte writer.
 public type mutable HexEncoder[W: Writer];
+
+/// A hexadecimal decoding failure at an encoded-input byte offset.
+public type sendable HexError(public detail: String, public position: Int);
 ```
 
 ## Given Implementations
 ```koral
-/// Exposes HexError through the standard error surface.
-given HexError: Error {
-    /// Return the codec diagnostic.
-    public message(self): String;
-    /// A syntax error has no wrapped cause.
-    public source(self): Option[Error];
-};
-
-/// Formats a hexadecimal decoding failure.
-given HexError: ToString {
-    /// Return the same diagnostic as `message`.
-    public to_string(self): String;
-};
-
 /// Creates HexDecoder values.
 given[R: Reader] HexDecoder[R] {
     /// Wrap a Reader of hexadecimal ASCII bytes.
@@ -103,4 +86,18 @@ given[W: Writer] HexEncoder[W]: Writer {
 /// Ensure HexEncoder completion never depends on an implicit allocation of
 /// pending codec state.
 given[W: Writer] HexEncoder[W]: Drop {};
+
+/// Exposes HexError through the standard error surface.
+given HexError: Error {
+    /// Return the codec diagnostic.
+    public message(self): String;
+    /// A syntax error has no wrapped cause.
+    public source(self): Option[Error];
+};
+
+/// Formats a hexadecimal decoding failure.
+given HexError: ToString {
+    /// Return the same diagnostic as `message`.
+    public to_string(self): String;
+};
 ```

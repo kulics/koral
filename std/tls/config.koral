@@ -1,0 +1,55 @@
+using "std" { ... };
+using "std/io" { Reader, Writer };
+using "std/time" { MonoTime };
+/// Build immutable TLS client policies.
+given TlsClientConfig {
+    /// Use the platform system roots with certificate and host verification enabled.
+    public new(): TlsClientConfig =
+        TlsClientConfig(
+            List[TlsCertificate].new().into_frozen_list(),
+            List[String].new().into_frozen_list(),
+        );
+
+    /// Add a platform-decoded trust root alongside the system roots.
+    public with_root(self, certificate: TlsCertificate): TlsClientConfig = {
+        let mutable roots = self.roots.to_list();
+        roots.push(certificate);
+        return TlsClientConfig(roots.into_frozen_list(), self.protocols);
+    };
+
+    /// Set the offered ALPN protocols in preference order.
+    public with_alpn(self, protocols: []String): TlsClientConfig =
+        TlsClientConfig(self.roots, protocols.to_frozen_list());
+};
+
+protected let configure_tls_session(
+    session: *UInt8,
+    config: TlsClientConfig,
+): Result[Void] = {
+    for certificate in config.roots then {
+        let der = certificate.der().to_list();
+        let status = unsafe {
+            __koral_tls_session_add_root(session, der.borrow_ptr(), UInt(der.count()))
+        };
+        if status != 0 then {
+            return Result[Void].Error(
+                tls_session_error(session, "configure custom trust roots"),
+            );
+        };
+    };
+    for protocol in config.protocols then {
+        let status = unsafe {
+            __koral_tls_session_add_alpn(
+                session,
+                protocol.borrow_ptr(),
+                UInt(protocol.count()),
+            )
+        };
+        if status != 0 then {
+            return Result[Void].Error(tls_session_error(session, "configure ALPN"));
+        };
+    };
+    return Result[Void].Ok({});
+};
+
+/// Create client TLS connections from immutable policy.

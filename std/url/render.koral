@@ -1,0 +1,61 @@
+using "std" { ... };
+using "std/net" { IpAddr };
+using "std/text" { Parseable };
+/// Render a URL as RFC 3986 text.
+given Url: ToString {
+    /// Serialize this URL using typed host and explicit component presence.
+    public to_string(self): String = {
+        let out = StringBuilder.new();
+        when self._scheme in {
+            .Some(scheme) then {
+                out.push_string(scheme);
+                out.push_byte(':');
+            },
+            .None() then {},
+        };
+        if self._has_authority then {
+            out.push_string("//");
+            when self._userinfo in {
+                .Some(userinfo) then {
+                    out.push_string(userinfo);
+                    out.push_byte('@');
+                },
+                .None() then {},
+            };
+            when self._host in {
+                .Some(host) then out.push_string(host.to_string()),
+                .None() then {},
+            };
+            when self._port in {
+                .Some(port) then {
+                    out.push_byte(':');
+                    out.push_string(port.to_string());
+                },
+                .None() then {},
+            };
+        };
+        out.push_string(self._path);
+        when self._query in {
+            .Some(query) then {
+                out.push_byte('?');
+                out.push_string(query);
+            },
+            .None() then {},
+        };
+        when self._fragment in {
+            .Some(fragment) then {
+                out.push_byte('#');
+                out.push_string(fragment);
+            },
+            .None() then {},
+        };
+        return out.to_string();
+    };
+};
+
+/// Compare URL values by all stored components and authority presence.
+given Url: Eq {
+    /// Return whether two URLs have identical stored components.
+    public equals(self, other: Url): Bool =
+        self._scheme == other._scheme and self._has_authority == other._has_authority and self._userinfo == other._userinfo and self._host == other._host and self._port == other._port and self._path == other._path and self._query == other._query and self._fragment == other._fragment;
+};

@@ -1,0 +1,85 @@
+using "std" { ... };
+using "std/io" { Reader, Writer };
+using "std/time" { MonoTime };
+protected let tls_global_error(operation: String, kind: TlsErrorKind): TlsError = {
+    let mutable buffer = tls_scratch(512);
+    let count = unsafe {
+        Int(
+            __koral_tls_last_global_error(buffer.borrow_mut_ptr(), UInt(buffer.count())),
+        )
+    };
+    let detail = if count > 0 then {
+        buffer.borrow_slice((window) => String.from_bytes_lossy(window[0..<count]))
+    } else {
+        "native TLS backend failed without detail"
+    };
+    return TlsError(kind, operation, detail, Option[Error].None());
+};
+
+protected let tls_session_error(session: *UInt8, operation: String): TlsError = {
+    let mutable buffer = tls_scratch(512);
+    let count = unsafe {
+        Int(
+            __koral_tls_session_error_detail(
+                session,
+                buffer.borrow_mut_ptr(),
+                UInt(buffer.count()),
+            ),
+        )
+    };
+    let detail = if count > 0 then {
+        buffer.borrow_slice((window) => String.from_bytes_lossy(window[0..<count]))
+    } else {
+        "native TLS backend failed without detail"
+    };
+    let code = unsafe {
+        __koral_tls_session_error_kind(session)
+    };
+    let kind = if code == 0 then TlsErrorKind.Handshake()
+    else if code == 1 then TlsErrorKind.Certificate()
+    else if code == 2 then TlsErrorKind.HostMismatch()
+    else if code == 3 then TlsErrorKind.Protocol()
+    else if code == 4 then TlsErrorKind.Io()
+    else if code == 5 then TlsErrorKind.TimedOut()
+    else if code == 6 then TlsErrorKind.Unsupported() else TlsErrorKind.Other();
+    return TlsError(kind, operation, detail, Option[Error].None());
+};
+
+protected let tls_timeout_error(operation: String, timeout: Duration): TlsError =
+    TlsError(
+        TlsErrorKind.TimedOut(),
+        operation,
+        "deadline exceeded after \(timeout.as_milliseconds()) milliseconds",
+        Option[Error].None(),
+    );
+
+protected let tls_scratch(count: Int): List[UInt8] = {
+    let mutable output = List[UInt8].new(capacity = count);
+    for _ in 0..<count then {
+        output.push(UInt8(0));
+    };
+    return output;
+};
+
+/// Parse, canonicalize, and inspect X.509 certificates.
+given TlsError {
+    /// Return the stable failure category.
+    public kind(self): TlsErrorKind = self._kind;
+
+    /// Return the TLS operation that failed.
+    public operation(self): String = self._operation;
+
+    /// Return the backend-specific diagnostic.
+    public detail(self): String = self._detail;
+};
+
+/// Expose TLS failures through the standard error protocol.
+given TlsError: Error {
+    /// Return operation and detail as one human-readable message.
+    public message(self): String = self._operation + ": " + self._detail;
+
+    /// Transport I/O failures retain their underlying Koral error.
+    public source(self): Option[Error] = self._source;
+};
+
+/// Build immutable TLS client policy.

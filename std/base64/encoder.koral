@@ -1,0 +1,197 @@
+using "std" { ... };
+using "std/io" { Reader, Writer, IoError };
+protected let encode_base64_group(
+    bytes: []UInt8,
+    url_safe: Bool,
+    padding: Bool,
+): List[UInt8] = {
+    let char_at = (sextet: UInt) => if url_safe then url_char(sextet)
+    else std_char(sextet);
+    let out = List[UInt8].new();
+    let b0 = UInt(bytes[0]);
+    if bytes.count() == 1 then {
+        out.push(char_at(b0 >> 2));
+        out.push(char_at((b0 & 3) << 4));
+        if padding then {
+            out.push(61);
+            out.push(61);
+        };
+        return out;
+    };
+    let b1 = UInt(bytes[1]);
+    out.push(char_at(b0 >> 2));
+    out.push(char_at(((b0 & 3) << 4) | (b1 >> 4)));
+    if bytes.count() == 2 then {
+        out.push(char_at((b1 & 15) << 2));
+        if padding then {
+            out.push(61);
+        };
+        return out;
+    };
+    let b2 = UInt(bytes[2]);
+    out.push(char_at(((b1 & 15) << 2) | (b2 >> 6)));
+    out.push(char_at(b2 & 63));
+    return out;
+};
+
+/// A streaming base64 encoder. `flush` writes complete groups; `finish`
+/// emits the partial final group and then flushes the wrapped Writer.
+public type mutable Base64Encoder[W: Writer](
+    protected mutable inner: Option[W],
+    protected mutable pending: List[UInt8],
+    protected mutable source_position: Int,
+    protected url_safe: Bool,
+    protected padding: Bool,
+    protected mutable finished: Bool,
+    protected mutable failed: Bool,
+    protected mutable failure_detail: String,
+);
+
+/// Creates standard and URL-safe Base64Encoder values.
+given[W: Writer] Base64Encoder[W] {
+
+    /// Encode using the standard alphabet and required padding.
+    public new(into: W): Base64Encoder[W] =
+        Base64Encoder[W](
+            Option[W].Some(into),
+            List[UInt8].new(),
+            0,
+            false,
+            true,
+            false,
+            false,
+            "",
+        );
+
+    /// Encode using the URL-safe alphabet, optionally omitting padding.
+    public new_url(into: W, padding: Bool = true): Base64Encoder[W] =
+        Base64Encoder[W](
+            Option[W].Some(into),
+            List[UInt8].new(),
+            0,
+            true,
+            padding,
+            false,
+            false,
+            "",
+        );
+
+    protected inner_ref(self): W = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("Base64Encoder: inner already taken"),
+    };
+
+    /// Return the number of original bytes accepted by this encoder.
+    public position(self): Int = self.source_position;
+
+    protected ensure_writable(self): Result[Void] = {
+        if self.failed then {
+            return Result[Void].Error(
+                self.failure_error("Base64Encoder: write after error"),
+            );
+        };
+        if self.finished then {
+            return Result[Void].Error(
+                IoError.Other("Base64Encoder: write after finish"),
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected remember_failure(self, error: Error): Void = {
+        self.failed = true;
+        self.failure_detail = error.message();
+    };
+
+    protected failure_error(self, fallback: String): Error =
+        IoError.Other(
+            if self.failure_detail.count() > 0 then self.failure_detail else fallback,
+        );
+
+    /// Emit the final group and flush the wrapped Writer. Repeated successful
+    /// calls are harmless.
+    public finish(self): Result[Void] = {
+        if self.failed then {
+            return Result[Void].Error(
+                self.failure_error("Base64Encoder: finish after error"),
+            );
+        };
+        if self.finished then {
+            return self.inner_ref().flush();
+        };
+        if self.pending.count() > 0 then {
+            let encoded = encode_base64_group(
+                self.pending.into_slice(),
+                self.url_safe,
+                self.padding,
+            );
+            self.inner_ref().write_all(from = encoded.into_slice()) or let e in {
+                self.remember_failure(e);
+                return Result[Void].Error(e);
+            };
+            self.pending.clear();
+        };
+        self.inner_ref().flush() or let e in {
+            self.remember_failure(e);
+            return Result[Void].Error(e);
+        };
+        self.finished = true;
+        return Result[Void].Ok({});
+    };
+
+    /// Finish the stream and return the wrapped Writer.
+    public into_inner(self): Result[W] = {
+        self.finish() or return;
+        let inner = self.inner_ref();
+        self.inner = Option[W].None();
+        return Result[W].Ok(inner);
+    };
+};
+
+/// Writes through a Base64Encoder.
+given[W: Writer] Base64Encoder[W]: Writer {
+
+    /// Accept original bytes; the returned count is not the encoded byte count.
+    public write(self, from: []UInt8 =): Result[Int] = {
+        self.ensure_writable() or return;
+        for i in 0..<from.count() then {
+            self.pending.push(from[i]);
+            self.source_position += 1;
+            if self.pending.count() == 3 then {
+                let encoded = encode_base64_group(
+                    self.pending.into_slice(),
+                    self.url_safe,
+                    self.padding,
+                );
+                self.inner_ref().write_all(from = encoded.into_slice()) or let e in {
+                    self.remember_failure(e);
+                    return Result[Int].Error(e);
+                };
+                self.pending.clear();
+            };
+        };
+        return Result[Int].Ok(from.count());
+    };
+
+    /// Flush complete encoded groups without finalizing a partial input group.
+    public flush(self): Result[Void] = {
+        if self.failed then {
+            return Result[Void].Error(
+                self.failure_error("Base64Encoder: flush after error"),
+            );
+        };
+        return self.inner_ref().flush();
+    };
+};
+
+/// Prevent silently dropping a pending base64 tail.
+given[W: Writer] Base64Encoder[W]: Drop {
+
+    /// Finish pending output, panicking only when no caller remains to report
+    /// a failure.
+    drop(self): Void = {
+        if not self.failed and not self.finished and self.inner is .Some(_) then {
+            self.finish().unwrap();
+        };
+    };
+};

@@ -1,0 +1,161 @@
+using "std" { ... };
+using "std/net" { IpAddr };
+using "std/text" { Parseable };
+/// Build immutable URL values from mutable construction state.
+given UrlBuilder {
+    /// Start with an empty relative reference.
+    public new(): UrlBuilder =
+        UrlBuilder(
+            Option[String].None(),
+            Option[UrlAuthority].None(),
+            "",
+            Option[String].None(),
+            Option[String].None(),
+        );
+
+    /// Start from a snapshot of an existing URL or relative reference.
+    public from_url(url: Url): UrlBuilder =
+        UrlBuilder(url._scheme, url.authority(), url._path, url._query, url._fragment);
+
+    /// Set the serialized scheme text.
+    public set_scheme(self, scheme: String): UrlBuilder = {
+        self.scheme_value = Option[String].Some(scheme);
+        return self;
+    };
+
+    /// Remove the scheme.
+    public clear_scheme(self): UrlBuilder = {
+        self.scheme_value = Option[String].None();
+        return self;
+    };
+
+    /// Set explicit authority presence and contents.
+    public set_authority(self, authority: UrlAuthority): UrlBuilder = {
+        self.authority_value = Option[UrlAuthority].Some(authority);
+        return self;
+    };
+
+    /// Remove the authority delimiter and all authority components.
+    public clear_authority(self): UrlBuilder = {
+        self.authority_value = Option[UrlAuthority].None();
+        return self;
+    };
+
+    /// Set the serialized path component.
+    public set_path(self, path: String): UrlBuilder = {
+        self.path_value = path;
+        return self;
+    };
+
+    /// Set an explicit serialized query, including `Some("")`.
+    public set_query(self, query: String): UrlBuilder = {
+        self.query_value = Option[String].Some(query);
+        return self;
+    };
+
+    /// Remove the query delimiter and contents.
+    public clear_query(self): UrlBuilder = {
+        self.query_value = Option[String].None();
+        return self;
+    };
+
+    /// Set an explicit serialized fragment, including `Some("")`.
+    public set_fragment(self, fragment: String): UrlBuilder = {
+        self.fragment_value = Option[String].Some(fragment);
+        return self;
+    };
+
+    /// Remove the fragment delimiter and contents.
+    public clear_fragment(self): UrlBuilder = {
+        self.fragment_value = Option[String].None();
+        return self;
+    };
+
+    /// Validate the accumulated components and produce an immutable URL.
+    public build(self): Result[Url] = {
+        when self.scheme_value in {
+            .Some(value) then {
+                validate_scheme(value, 0) or let error in {
+                    return Result[Url].Error(error);
+                };
+            },
+            .None() then {},
+        };
+        let authority = when self.authority_value in {
+            .Some(value) then value,
+            .None() then UrlAuthority.empty(),
+        };
+        let has_authority = self.authority_value.is_some();
+        if has_authority and not self.path_value.is_empty() and not self.path_value.starts_with(
+            "/",
+        ) then {
+            return url_syntax_error("URL build: authority path must start with '/'", 0);
+        };
+        if not has_authority and self.scheme_value.is_none() and not url_path_without_authority_is_valid(
+            self.path_value,
+        ) then {
+            return url_syntax_error(
+                "URL build: relative path first segment contains ':'",
+                0,
+            );
+        };
+        if not has_authority and self.path_value.starts_with("//") then {
+            return url_syntax_error(
+                "URL build: non-authority path cannot start with '//'",
+                0,
+            );
+        };
+        when authority.host_value in {
+            .Some(host) then {
+                validate_url_host(host) or let error in {
+                    return Result[Url].Error(error);
+                };
+            },
+            .None() then {},
+        };
+        when authority.userinfo_value in {
+            .Some(raw) then {
+                validate_url_component(raw, 0, 0) or let error in {
+                    return Result[Url].Error(error);
+                };
+                decode_url_userinfo(raw, 0) or let error in {
+                    return Result[Url].Error(error);
+                };
+            },
+            .None() then {},
+        };
+        validate_url_component(self.path_value, 2, 0) or let error in {
+            return Result[Url].Error(error);
+        };
+        when self.query_value in {
+            .Some(value) then {
+                validate_url_component(value, 3, 0) or let error in {
+                    return Result[Url].Error(error);
+                };
+            },
+            .None() then {},
+        };
+        when self.fragment_value in {
+            .Some(value) then {
+                validate_url_component(value, 3, 0) or let error in {
+                    return Result[Url].Error(error);
+                };
+            },
+            .None() then {},
+        };
+        return Result[Url].Ok(
+            Url(
+                self.scheme_value,
+                has_authority,
+                authority.userinfo_value,
+                authority.host_value,
+                authority.port_value,
+                self.path_value,
+                self.query_value,
+                self.fragment_value,
+            ),
+        );
+    };
+};
+
+/// Render a complete URL or relative reference.

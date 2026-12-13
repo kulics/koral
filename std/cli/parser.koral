@@ -1,0 +1,403 @@
+using "std" { ... };
+protected type CliOccurrence(id: Int, token: Option[String], position: Int);
+
+protected type CliOperand(token: String, position: Int, trailing: Bool);
+
+protected type mutable CliParseState(
+    occurrences: List[CliOccurrence],
+    operands: List[CliOperand],
+    parser_path: List[String],
+);
+
+protected let cli_join(parts: List[String], separator: String): String = {
+    let mutable out = StringBuilder.new();
+    let mutable first = true;
+    for part in parts then {
+        if not first then {
+            out.push_string(separator);
+        };
+        out.push_string(part);
+        first = false;
+    };
+    return out.to_string();
+};
+
+protected let item_long[T: Any](item: CliSpecItem[T]): Option[String] = when item in {
+    .Flag(_, long, _, _, _) then Option[String].Some(long),
+    .Option(_, long, _, _, _, _, _) then Option[String].Some(long),
+    .Argument(_, _, _, _, _, _, _) then Option[String].None(),
+};
+
+protected let item_short[T: Any](item: CliSpecItem[T]): Option[String] = when item in {
+    .Flag(_, _, short, _, _) then when short in {
+        .Some(value) then Option[String].Some(value.to_string()),
+        .None() then Option[String].None(),
+    },
+    .Option(_, _, short, _, _, _, _) then when short in {
+        .Some(value) then Option[String].Some(value.to_string()),
+        .None() then Option[String].None(),
+    },
+    .Argument(_, _, _, _, _, _, _) then Option[String].None(),
+};
+
+protected let find_long_item[T: Any](
+    spec: CliSpec[T],
+    name: String,
+): Option[CliSpecItem[T]] = {
+    for item in spec.state.items then {
+        if item_long(item) is .Some(long) and long == name then {
+            return Option[CliSpecItem[T]].Some(item);
+        };
+    };
+    return Option[CliSpecItem[T]].None();
+};
+
+protected let find_short_item[T: Any](
+    spec: CliSpec[T],
+    short: String,
+): Option[CliSpecItem[T]] = {
+    for item in spec.state.items then {
+        if item_short(item) is .Some(value) and value == short then {
+            return Option[CliSpecItem[T]].Some(item);
+        };
+    };
+    return Option[CliSpecItem[T]].None();
+};
+
+protected let remove_previous_occurrence(occurrences: List[CliOccurrence], id: Int): Void = {
+    let mutable index = 0;
+    while index < occurrences.count() then {
+        if occurrences[index].id == id then {
+            let _ = occurrences.remove_at(index);
+        } else {
+            index += 1;
+        };
+    };
+};
+
+protected let apply_occurrence[T: Any](
+    value: T,
+    occurrence: CliOccurrence,
+    item: CliSpecItem[T],
+    parser_path: List[String],
+): Result[T] = {
+    return when item in {
+        .Flag(_, long, _, _, apply) then {
+            when apply(value) in {
+                .Ok(next) then Result[T].Ok(next),
+                .Error(error) then Result[T].Error(
+                    cli_error(
+                        CliErrorKind.InvalidValue(),
+                        parser_path,
+                        Option[String].Some("--\(long)"),
+                        Option[Int].Some(occurrence.position),
+                        "invalid value for --\(long): \(error.message())",
+                        Option[Error].Some(error),
+                    ),
+                ),
+            }
+        },
+        .Option(_, long, _, _, _, _, apply) then {
+            let token = occurrence.token or else {
+                return Result[T].Error(
+                    cli_error(
+                        CliErrorKind.MissingValue(),
+                        parser_path,
+                        Option[String].Some("--\(long)"),
+                        Option[Int].Some(occurrence.position),
+                        "option requires a value: --\(long)",
+                        Option[Error].None(),
+                    ),
+                );
+            };
+            when apply(value, token) in {
+                .Ok(next) then Result[T].Ok(next),
+                .Error(error) then Result[T].Error(
+                    cli_error(
+                        CliErrorKind.InvalidValue(),
+                        parser_path,
+                        Option[String].Some(token),
+                        Option[Int].Some(occurrence.position),
+                        "invalid value for --\(long): \(error.message())",
+                        Option[Error].Some(error),
+                    ),
+                ),
+            }
+        },
+        .Argument(_, name, _, _, _, _, apply) then {
+            let token = occurrence.token or else {
+                return Result[T].Error(
+                    cli_error(
+                        CliErrorKind.MissingArgument(),
+                        parser_path,
+                        Option[String].None(),
+                        Option[Int].None(),
+                        "missing argument: \(name)",
+                        Option[Error].None(),
+                    ),
+                );
+            };
+            when apply(value, token) in {
+                .Ok(next) then Result[T].Ok(next),
+                .Error(error) then Result[T].Error(
+                    cli_error(
+                        CliErrorKind.InvalidValue(),
+                        parser_path,
+                        Option[String].Some(token),
+                        Option[Int].Some(occurrence.position),
+                        "invalid value for argument \(name): \(error.message())",
+                        Option[Error].Some(error),
+                    ),
+                ),
+            }
+        },
+    };
+};
+
+protected let item_by_id[T: Any](spec: CliSpec[T], id: Int): CliSpecItem[T] = {
+    for item in spec.state.items then {
+        let current = when item in {
+            .Flag(item_id, _, _, _, _) or .Option(item_id, _, _, _, _, _, _) or .Argument(item_id, _, _, _, _, _, _) then item_id,
+        };
+        if current == id then {
+            return item;
+        };
+    };
+    panic("unknown internal CLI item");
+};
+
+protected let consume_item[T: Any](
+    spec: CliSpec[T],
+    item: CliSpecItem[T],
+    argv: List[String],
+    start: Int,
+    attached: Option[String],
+    state: CliParseState,
+): Result[Int] = {
+    return when item in {
+        .Flag(id, _, _, _, _) then {
+            if attached.is_some() then {
+                return Result[Int].Error(
+                    cli_error(
+                        CliErrorKind.UnexpectedArgument(),
+                        state.parser_path,
+                        attached,
+                        Option[Int].Some(start - 1),
+                        "flag does not accept a value",
+                        Option[Error].None(),
+                    ),
+                );
+            };
+            remove_previous_occurrence(state.occurrences, id);
+            state.occurrences.push(CliOccurrence(id, Option[String].None(), start - 1));
+            Result[Int].Ok(start)
+        },
+        .Option(id, long, _, _, repeatable, _, _) then {
+            let position = if attached.is_some() then start - 1 else start;
+            let token = when attached in {
+                .Some(value) then value,
+                .None() then {
+                    if start >= argv.count() then {
+                        return Result[Int].Error(
+                            cli_error(
+                                CliErrorKind.MissingValue(),
+                                state.parser_path,
+                                Option[String].Some("--\(long)"),
+                                Option[Int].Some(start - 1),
+                                "option requires a value: --\(long)",
+                                Option[Error].None(),
+                            ),
+                        );
+                    };
+                    argv[start]
+                },
+            };
+            if not repeatable then {
+                remove_previous_occurrence(state.occurrences, id);
+            };
+            state.occurrences.push(
+                CliOccurrence(id, Option[String].Some(token), position),
+            );
+            Result[Int].Ok(if attached.is_some() then start else start + 1)
+        },
+        .Argument(_, _, _, _, _, _, _) then {
+            panic("positional item used as option");
+        },
+    };
+};
+
+protected let find_subspec[T: Any](spec: CliSpec[T], name: String): Option[CliSubspec[T]] = {
+    for child in spec.state.subspecs then {
+        if child.name == name then {
+            return Option[CliSubspec[T]].Some(child);
+        };
+    };
+    return Option[CliSubspec[T]].None();
+};
+
+protected let has_trailing_argument[T: Any](spec: CliSpec[T]): Bool = {
+    for item in spec.state.items then {
+        if item is .Argument(_, _, _, _, _, true, _) then {
+            return true;
+        };
+    };
+    return false;
+};
+
+protected let assign_operands[T: Any](
+    spec: CliSpec[T],
+    state: CliParseState,
+    initial: T,
+): Result[T] = {
+    let mutable operand_index = 0;
+    let mutable seen_repeatable = false;
+    let mutable seen_trailing_repeatable = false;
+    for item in spec.state.items then {
+        when item in {
+            .Argument(id, name, _, repeatable, required, trailing, _) then {
+                if repeatable then {
+                    if trailing then {
+                        seen_trailing_repeatable = true;
+                    } else {
+                        seen_repeatable = true;
+                    };
+                    let start = operand_index;
+                    let trailing_reserved = has_trailing_argument(spec);
+                    while operand_index < state.operands.count() then {
+                        let operand = state.operands[operand_index];
+                        if trailing and not operand.trailing then {
+                            break;
+                        };
+                        if not trailing and trailing_reserved and operand.trailing then {
+                            break;
+                        };
+                        state.occurrences.push(
+                            CliOccurrence(
+                                id,
+                                Option[String].Some(operand.token),
+                                operand.position,
+                            ),
+                        );
+                        operand_index += 1;
+                    };
+                    if required and start == operand_index then {
+                        return Result[T].Error(
+                            cli_error(
+                                CliErrorKind.MissingArgument(),
+                                state.parser_path,
+                                Option[String].None(),
+                                Option[Int].None(),
+                                "missing argument: \(name)",
+                                Option[Error].None(),
+                            ),
+                        );
+                    };
+                } else {
+                    let prior_repeatable = if trailing then seen_trailing_repeatable
+                    else seen_repeatable;
+                    if prior_repeatable then {
+                        return Result[T].Error(
+                            cli_error(
+                                CliErrorKind.UnexpectedArgument(),
+                                state.parser_path,
+                                Option[String].Some(name),
+                                Option[Int].None(),
+                                "fixed argument follows repeatable argument: \(name)",
+                                Option[Error].None(),
+                            ),
+                        );
+                    };
+                    if operand_index >= state.operands.count() then {
+                        if required then {
+                            return Result[T].Error(
+                                cli_error(
+                                    CliErrorKind.MissingArgument(),
+                                    state.parser_path,
+                                    Option[String].None(),
+                                    Option[Int].None(),
+                                    "missing argument: \(name)",
+                                    Option[Error].None(),
+                                ),
+                            );
+                        };
+                        continue;
+                    };
+                    let operand = state.operands[operand_index];
+                    if not trailing and has_trailing_argument(spec) and operand.trailing then {
+                        continue;
+                    };
+                    if trailing and not operand.trailing then {
+                        continue;
+                    };
+                    state.occurrences.push(
+                        CliOccurrence(
+                            id,
+                            Option[String].Some(operand.token),
+                            operand.position,
+                        ),
+                    );
+                    operand_index += 1;
+                };
+            },
+            _ then {},
+        };
+    };
+    if operand_index < state.operands.count() then {
+        let operand = state.operands[operand_index];
+        return Result[T].Error(
+            cli_error(
+                CliErrorKind.UnexpectedArgument(),
+                state.parser_path,
+                Option[String].Some(operand.token),
+                Option[Int].Some(operand.position),
+                "unexpected argument: \(operand.token)",
+                Option[Error].None(),
+            ),
+        );
+    };
+    state.occurrences.sort_by((occurrence) => occurrence.position);
+    let mutable value = initial;
+    for occurrence in state.occurrences then {
+        value = apply_occurrence(
+            value,
+            occurrence,
+            item_by_id(spec, occurrence.id),
+            state.parser_path,
+        ) or return;
+    };
+    return Result[T].Ok(value);
+};
+
+protected let required_option_missing[T: Any](
+    spec: CliSpec[T],
+    state: CliParseState,
+): Option[CliError] = {
+    for item in spec.state.items then {
+        when item in {
+            .Option(id, long, _, _, _, required, _) then {
+                if required then {
+                    let mutable found = false;
+                    for occurrence in state.occurrences then {
+                        if occurrence.id == id then {
+                            found = true;
+                        };
+                    };
+                    if not found then {
+                        return Option[CliError].Some(
+                            cli_error(
+                                CliErrorKind.MissingValue(),
+                                state.parser_path,
+                                Option[String].Some("--\(long)"),
+                                Option[Int].None(),
+                                "missing required option: --\(long)",
+                                Option[Error].None(),
+                            ),
+                        );
+                    };
+                };
+            },
+            _ then {},
+        };
+    };
+    return Option[CliError].None();
+};

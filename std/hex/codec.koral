@@ -1,0 +1,126 @@
+using "std" { ... };
+using "std/io" { Reader, Writer, IoError };
+/// Encode bytes as lowercase hexadecimal text.
+public let encode_hex(bytes: []UInt8): String = {
+    let mutable out = StringBuilder.new();
+    let mutable i = 0;
+    while i < bytes.count() then {
+        let b = UInt(bytes[i]);
+        out.push_byte(nibble_to_char(b >> 4));
+        out.push_byte(nibble_to_char(b & 15));
+        i += 1;
+    };
+    return out.to_string();
+};
+
+/// Decode hexadecimal text back to bytes. Accepts uppercase and lowercase.
+///
+/// Fails on an odd number of characters, or on a character that is not a hex
+/// digit; the message says which and where.
+public let decode_hex(s: String): Result[List[UInt8]] = {
+    let runes = s.as_bytes();
+    if runes.count() % 2 != 0 then {
+        return Result[List[UInt8]].Error(
+            HexError(
+                "decode_hex: odd-length input of \(runes.count()) characters",
+                runes.count(),
+            ),
+        );
+    };
+
+    let mutable out = make_byte_list(runes.count() / 2);
+    let mutable i = 0;
+    while i < runes.count() then {
+        let hi = char_to_nibble(runes[i]) or else {
+            return Result[List[UInt8]].Error(
+                HexError("decode_hex: invalid hex digit at offset \(i)", i),
+            );
+        };
+        let lo = char_to_nibble(runes[i + 1]) or else {
+            return Result[List[UInt8]].Error(
+                HexError("decode_hex: invalid hex digit at offset \(i + 1)", i + 1),
+            );
+        };
+        out[i / 2] = UInt8(((hi << 4) | lo));
+        i += 2;
+    };
+    return Result[List[UInt8]].Ok(out);
+};
+
+/// Hex dump of `bytes` in the Go `hex.Dump` / `xxd` debugging layout: an
+/// 8-digit lowercase offset starting at 0, two spaces, 16 bytes as hex
+/// pairs separated by spaces (an extra column gap after the 8th byte), then
+/// `|ascii|` with non-printable bytes as `.`. Every line ends with a newline;
+/// the empty input dumps as the empty string. 切片窗自带起点（`s[a..<b]`），
+/// 不设 base 参数。
+public let dump_hex(bytes: []UInt8): String = {
+    let count = bytes.count();
+    if count == 0 then {
+        return String.new();
+    };
+    let mutable out = StringBuilder.new();
+    let mutable row = 0;
+    while row * 16 < count then {
+        // Offset: zero-padded to 8 lowercase hex digits (wider only when the
+        // value itself needs more than 8).
+        let mutable nibs = List[UInt8].new();
+        let mutable x = row * 16;
+        if x == 0 then {
+            nibs.push(nibble_to_char(0));
+        };
+        while x > 0 then {
+            nibs.push(nibble_to_char(UInt(x & 15)));
+            x = x >> 4;
+        };
+        while nibs.count() < 8 then {
+            nibs.push(nibble_to_char(0));
+        };
+        let mutable k = nibs.count() - 1;
+        while k >= 0 then {
+            out.push_byte(nibs[k]);
+            k -= 1;
+        };
+        out.push_byte(' ');
+        out.push_byte(' ');
+
+        // 16 byte columns, padded with spaces on the short tail row.
+        let mutable j = 0;
+        while j < 16 then {
+            let idx = row * 16 + j;
+            if idx < count then {
+                let b = UInt(bytes[idx]);
+                out.push_byte(nibble_to_char(b >> 4));
+                out.push_byte(nibble_to_char(b & 15));
+                out.push_byte(' ');
+            } else {
+                out.push_byte(' ');
+                out.push_byte(' ');
+                out.push_byte(' ');
+            };
+            if j == 7 then {
+                out.push_byte(' ');
+            };
+            j += 1;
+        };
+
+        // ASCII gutter: printable ASCII as-is, everything else as `.`.
+        out.push_byte(' ');
+        out.push_byte('|');
+        let mutable a = 0;
+        while a < 16 then {
+            let idx = row * 16 + a;
+            if idx < count then {
+                let b = bytes[idx];
+                out.push_byte(if b >= 32 and b < 127 then b else 46);
+            };
+            a += 1;
+        };
+        out.push_byte('|');
+        out.push_byte('\n');
+        row += 1;
+    };
+    return out.to_string();
+};
+
+/// A streaming hexadecimal decoder that decodes across arbitrary Reader chunk
+/// boundaries and reports offsets in the encoded byte stream.
