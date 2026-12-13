@@ -21,6 +21,7 @@ docs/
     document.md                语言参考（en，解释性）
     document-zh.md             语言参考（zh，解释性）
     grammar.bnf                ★ 规范性文法
+    testing.md                 #test / #expect / koral test 使用说明
     grammar_preview.koral         非权威示例
   api/                         API 文档（生成物）
     README.md                  手写，其余是生成物
@@ -95,5 +96,6 @@ bin/toolchain-doc-gen/koral_doc --check       # 过期闸门：与磁盘上的�
 ## 相关
 
 - 语言入口：[`guide/document.md`](guide/document.md) · [语言文档（中文）](guide/document-zh.md)
+- 测试入口：[`guide/testing.md`](guide/testing.md)
 - 贡献者必读：[`implementation/developer-guide.md`](implementation/developer-guide.md)
 - 标准库 API：[`api/std/`](api/std/)

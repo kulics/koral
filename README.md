@@ -102,7 +102,7 @@ compiler-reference/.build/release/koralc build \
 bin/compiler/koralc run hello.koral
 ```
 
-`koralc` also offers `build`, `check` and `emit-c`. A project tool (`koral init`, `build`, `check`, `run`, `get`, `format`, `clean`, …) lives in `toolchain/koral/`, and `bash scripts/verify.sh` runs the full verification chain.
+`koralc` also offers `test`, `build`, `check` and `emit-c`. A project tool (`koral init`, `build`, `check`, `run`, `test`, `get`, `format`, `clean`, …) lives in `toolchain/koral/`, and `bash scripts/verify.sh` runs the full verification chain. See the [test guide](docs/guide/testing.md) for the default single-process behavior and `--isolate`.
 
 ## Repository layout
 
@@ -117,5 +117,6 @@ This README is an overview. The normative grammar is [`docs/guide/grammar.bnf`](
 
 - [Language Guide (English)](docs/guide/document.md) · [语言文档（中文）](docs/guide/document-zh.md)
 - [Grammar (BNF)](docs/guide/grammar.bnf) — normative
+- [Testing with Koral](docs/guide/testing.md)
 - [Standard Library API](docs/api/std/) — generated
 - [Design Documents](docs/design/) · [Compiler Developer Guide](docs/implementation/developer-guide.md)

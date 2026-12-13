@@ -930,6 +930,23 @@ for compiler_name in seed bootstrap; do
     exit 1
   fi
   grep -q 'failure.koral:5:5: intentional failure' "$out_dir/failure.err"
+  grep -q '  left: 1' "$out_dir/failure.err"
+  grep -q '  right: 2' "$out_dir/failure.err"
+
+  if "$compiler" test tests/testing-cases/expect_values.koral \
+      --std-config std/koral.json \
+      -o "$out_dir/expect-values" \
+      > "$out_dir/expect-values.out" 2> "$out_dir/expect-values.err"; then
+    echo "testing pin failed: value-reporting case unexpectedly passed ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q '  left: 1' "$out_dir/expect-values.err"
+  grep -q '  right: 2' "$out_dir/expect-values.err"
+
+  "$compiler" test tests/testing-cases/relative_path.koral \
+    --std-config std/koral.json \
+    -o "$out_dir/relative-path" \
+    > "$out_dir/relative-path.out" 2> "$out_dir/relative-path.err"
 
   if "$compiler" test tests/testing-cases/cleanup_failure.koral \
       --std-config std/koral.json \
@@ -948,7 +965,21 @@ for compiler_name in seed bootstrap; do
     echo "testing pin failed: panic case unexpectedly passed ($compiler_name)" >&2
     exit 1
   fi
-  grep -q 'PASS panic_and_pass/still_runs' "$out_dir/panic-and-pass.out"
+  if grep -q 'PASS panic_and_pass/still_runs' "$out_dir/panic-and-pass.out"; then
+    echo "testing pin failed: default mode continued after panic ($compiler_name)" >&2
+    exit 1
+  fi
+
+  if "$compiler" test tests/testing-cases/panic_and_pass.koral \
+      --std-config std/koral.json \
+      --verbose \
+      --isolate \
+      -o "$out_dir/panic-isolated" \
+      > "$out_dir/panic-isolated.out" 2> "$out_dir/panic-isolated.err"; then
+    echo "testing pin failed: isolated panic case unexpectedly passed ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q 'PASS panic_and_pass/still_runs' "$out_dir/panic-isolated.out"
 
   if "$compiler" test tests/testing-cases/bad_signature.koral \
       --std-config std/koral.json \

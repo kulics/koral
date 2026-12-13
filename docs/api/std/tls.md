@@ -10,7 +10,13 @@ This page lists the public API of module `std/tls` (declaration-only syntax), or
 Import the module with `using "std/tls" { ... };`.
 
 ## Free Functions
-(none)
+```koral
+/// Handshake a TLS server session over `transport`.
+///
+/// The deadline is checked between transport operations. A native
+/// Reader/Writer call already in progress cannot be interrupted.
+public let tls_accept[T: Reader and Writer](acceptor: TlsAcceptor, transport: T, timeout: Duration =): Result[TlsConnection[T]];
+```
 
 ## Traits
 (none)
@@ -84,11 +90,6 @@ given TlsAcceptor {
     public new(config: TlsServerConfig): TlsAcceptor;
     /// Create an acceptor using the supplied server identity and policy.
     public from_config(config: TlsServerConfig): TlsAcceptor;
-    /// Handshake a TLS server session over `transport`.
-    ///
-    /// The deadline is checked between transport operations. A native
-    /// Reader/Writer call already in progress cannot be interrupted.
-    public accept[T: Reader and Writer](self, transport: T, timeout: Duration =): Result[TlsConnection[T]];
 };
 
 /// Parse certificates and expose their canonical DER representation.

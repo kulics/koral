@@ -24,6 +24,7 @@ public class Driver {
     var testFilter: String?
     var listTests = false
     var verboseTests = false
+    var isolateTests = false
   }
 
   /// Optimization/debug flags handed to clang for the generated C.
@@ -34,6 +35,7 @@ public class Driver {
   /// Active clang flags for this invocation; set by `process` from the options.
   private var optimizeArgs: [String] = Driver.defaultOptimizeArgs
   private var activeTestOptions: InvocationOptions?
+  private var activeTestWorkingDirectory: URL?
 
   public init() {}
 
@@ -163,6 +165,9 @@ public class Driver {
         i += 1
       } else if arg == "--verbose" {
         options.verboseTests = true
+        i += 1
+      } else if arg == "--isolate" {
+        options.isolateTests = true
         i += 1
       } else if arg == "--debug" {
         options.optimizeArgs = ["-O0", "-g"]
@@ -568,6 +573,7 @@ public class Driver {
   private func process(mode: DriverCommand, options: InvocationOptions) throws {
     optimizeArgs = options.optimizeArgs
     activeTestOptions = mode == .test ? options : nil
+    activeTestWorkingDirectory = nil
     if let packageConfigPath = options.packageConfigPath {
       try processPackage(
         packageConfigPath: packageConfigPath,
@@ -645,6 +651,11 @@ public class Driver {
     let baseName = sanitizeModuleArtifactName(targetFullName)
     let parts = collectNodes(from: unit)
     registerLoadedSources(unit: unit)
+    if mode == .test {
+      activeTestWorkingDirectory = URL(fileURLWithPath: targetSpec.entryFile)
+        .deletingLastPathComponent()
+        .standardized
+    }
 
     try performCompilation(
       baseName: baseName,
@@ -729,6 +740,9 @@ public class Driver {
     let outputDirectory = outputDir.map { URL(fileURLWithPath: $0).standardized }
       ?? entryURL.deletingLastPathComponent()
     let baseName = entryURL.deletingPathExtension().lastPathComponent
+    if mode == .test {
+      activeTestWorkingDirectory = entryURL.deletingLastPathComponent().standardized
+    }
 
     try performCompilation(
       baseName: baseName,
@@ -1068,10 +1082,22 @@ public class Driver {
       var passed = 0
       var failed = 0
       let verbose = options.verboseTests ? "1" : "0"
+      if !options.isolateTests {
+        let status = try runSubprocess(
+          executable: exeURL.path,
+          args: ["all", verbose, options.testFilter ?? ""],
+          currentDirectory: activeTestWorkingDirectory
+        )
+        if status != 0 {
+          exit(status)
+        }
+        return
+      }
       for test in selected {
         let status = try runSubprocess(
           executable: exeURL.path,
-          args: [String(test.index), verbose]
+          args: [String(test.index), verbose],
+          currentDirectory: activeTestWorkingDirectory
         )
         if status == 0 {
           passed += 1
@@ -1243,10 +1269,15 @@ public class Driver {
     return nil
   }
 
-  func runSubprocess(executable: String, args: [String]) throws -> Int32 {
+  func runSubprocess(
+    executable: String,
+    args: [String],
+    currentDirectory: URL? = nil
+  ) throws -> Int32 {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = args
+    process.currentDirectoryURL = currentDirectory
 
     process.standardOutput = FileHandle.standardOutput
     process.standardError = FileHandle.standardError
@@ -1402,6 +1433,7 @@ public class Driver {
         --filter <pattern>        Test name filter (test mode)
         --list                    List tests (test mode)
         --verbose                 Verbose test reporting (test mode)
+        --isolate                 Run each test in a separate process (test mode)
 
       Build mode (selects the clang flags used for the generated C):
         --debug                   -O0 -g   (unoptimized, debuggable)

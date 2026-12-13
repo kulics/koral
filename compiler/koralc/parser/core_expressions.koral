@@ -503,12 +503,29 @@ given Parser {
         };
         let span = self.span_from_start(start);
         let mutable helper_args = List[Expr].new();
-        helper_args.push(condition);
+        let mutable helper_name = "__expect";
+        when condition in {
+            .ComparisonExpr(left, op, right, _) then {
+                helper_name = when op in {
+                    .Equal() then "__expect_equal",
+                    .NotEqual() then "__expect_not_equal",
+                    .Greater() then "__expect_greater",
+                    .GreaterEqual() then "__expect_greater_equal",
+                    .Less() then "__expect_less",
+                    .LessEqual() then "__expect_less_equal",
+                };
+                helper_args.push(left);
+                helper_args.push(right);
+            },
+            _ then {
+                helper_args.push(condition);
+            },
+        };
         helper_args.push(message);
         helper_args.push(Expr.StringLiteral(self.test_source_file, span));
         helper_args.push(Expr.IntegerLiteral(start.line.to_string(), span));
         helper_args.push(Expr.IntegerLiteral(start.column.to_string(), span));
-        return .Ok(Expr.Call(Expr.Identifier("__expect", span), helper_args, span));
+        return .Ok(Expr.Call(Expr.Identifier(helper_name, span), helper_args, span));
     };
 
     parse_bracket_leading_expression(self): Result[Expr] = {

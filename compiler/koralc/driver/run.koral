@@ -16,6 +16,7 @@ private type InvocationOptions(
     test_filter: Option[String],
     list_tests: Bool,
     verbose_tests: Bool,
+    isolate_tests: Bool,
 );
 
 private type PreparedCompilation(
@@ -25,6 +26,7 @@ private type PreparedCompilation(
     linked_libraries: List[String],
     c_sources: List[String],
     default_output_dir: Path,
+    test_work_dir: Path,
 );
 
 /// Everything the C pipeline works from after emission.
@@ -83,6 +85,7 @@ public let run_driver(): Int = {
     let mutable test_filter = Option[String].None();
     let mutable list_tests = false;
     let mutable verbose_tests = false;
+    let mutable isolate_tests = false;
 
     let mutable i = index;
     while i < argv.count() then {
@@ -133,6 +136,9 @@ public let run_driver(): Int = {
             },
             "--verbose" then {
                 verbose_tests = true;
+            },
+            "--isolate" then {
+                isolate_tests = true;
             },
             "--package-config" then {
                 i += 1;
@@ -204,6 +210,7 @@ public let run_driver(): Int = {
         test_filter,
         list_tests,
         verbose_tests,
+        isolate_tests,
     );
 
     if options.package_config_path is .None() and options.entry_file_path is .None() then {
@@ -254,6 +261,7 @@ private let print_usage(): Void = {
     println("  --filter <pattern>        Keep test names containing this text");
     println("  --list                    List discovered tests without running them");
     println("  --verbose                 Print passing/skipped tests and buffered logs");
+    println("  --isolate                 Run each test in a separate process");
     println("");
     println("Build mode (selects the clang flags used for the generated C):");
     println("  --debug                   -O0 -g   (unoptimized, debuggable)");
@@ -321,13 +329,35 @@ private let run_test(options: InvocationOptions): Int = {
         return 2;
     };
 
+    let test_exe_path = absolute_path(exe_path) or let e in {
+        eprintln("failed to resolve test executable: " + e.message());
+        return 2;
+    };
     let verbose_arg = if options.verbose_tests then "1" else "0";
+    if not options.isolate_tests then {
+        let mutable cmd = Command.new(test_exe_path.to_string());
+        cmd.arg("all");
+        cmd.arg(verbose_arg);
+        cmd.arg(options.test_filter or else "");
+        cmd.set_current_dir(prepared.test_work_dir);
+        cmd.set_stdout(IoRedirect.Inherit());
+        cmd.set_stderr(IoRedirect.Inherit());
+        let status = cmd.run() or let e in {
+            eprintln("failed to run tests: " + e.message());
+            return 2;
+        };
+        return when status.code() in {
+            .Some(code) then code,
+            .None() then 1,
+        };
+    };
     let mutable passed = 0;
     let mutable failed = 0;
     for test in tests then {
-        let mutable cmd = Command.new(exe_path.to_string());
+        let mutable cmd = Command.new(test_exe_path.to_string());
         cmd.arg(test.first.to_string());
         cmd.arg(verbose_arg);
+        cmd.set_current_dir(prepared.test_work_dir);
         cmd.set_stdout(IoRedirect.Inherit());
         cmd.set_stderr(IoRedirect.Inherit());
         let status = cmd.run() or let e in {
@@ -544,6 +574,7 @@ private let make_prepared_compilation(
     linked_libraries: List[String],
     c_sources: List[String],
     default_output_dir: Path,
+    test_work_dir: Path,
     root_module_path: String,
     module_symbol_keys: Dict[String, String],
 ): PreparedCompilation = {
@@ -608,6 +639,7 @@ private let make_prepared_compilation(
         linked_libraries,
         c_sources,
         default_output_dir,
+        test_work_dir,
     );
 };
 
@@ -824,6 +856,7 @@ private let prepare_package_compilation(
             linked_libraries,
             c_sources,
             default_output_dir,
+            target_spec.entry_file.to_path().dir_name(),
             target_spec.path_segments.join_to_string("."),
             unit.module_symbol_keys(),
         ),
@@ -914,6 +947,7 @@ private let prepare_single_file_compilation(
             linked_libraries_of(resolver, os_atom),
             c_sources_of(resolver, os_atom),
             default_output_dir,
+            absolute_entry.to_path().dir_name(),
             root_module.path_string(),
             unit.module_symbol_keys(),
         ),

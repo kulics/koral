@@ -8,53 +8,53 @@ given TlsAcceptor {
 
     /// Create an acceptor using the supplied server identity and policy.
     public from_config(config: TlsServerConfig): TlsAcceptor = TlsAcceptor.new(config);
+};
 
-    /// Handshake a TLS server session over `transport`.
-    ///
-    /// The deadline is checked between transport operations. A native
-    /// Reader/Writer call already in progress cannot be interrupted.
-    public accept[T: Reader and Writer](
-        self,
-        transport: T,
-        timeout: Duration =,
-    ): Result[TlsConnection[T]] = {
-        if timeout.as_milliseconds() < 0 then {
-            return Result[TlsConnection[T]].Error(
-                TlsError(
-                    TlsErrorKind.Other(),
-                    "TLS server handshake",
-                    "negative timeout is invalid",
-                    Option[Error].None(),
-                ),
-            );
-        };
-        let session = unsafe {
-            __koral_tls_server_session_new()
-        };
-        if session == null then {
-            return Result[TlsConnection[T]].Error(
-                tls_global_error("create TLS server session", TlsErrorKind.Unsupported()),
-            );
-        };
-        when configure_tls_server_session(session, self.config) in {
-            .Ok(_) then {},
-            .Error(error) then {
-                unsafe {
-                    __koral_tls_session_free(session)
-                };
-                return Result[TlsConnection[T]].Error(error);
-            },
-        };
-        let connection = TlsConnection[T](
-            Option[T].Some(transport),
-            session,
-            Option[String].None(),
-            List[TlsCertificate].new().into_frozen_list(),
-            false,
+/// Handshake a TLS server session over `transport`.
+///
+/// The deadline is checked between transport operations. A native
+/// Reader/Writer call already in progress cannot be interrupted.
+public let tls_accept[T: Reader and Writer](
+    acceptor: TlsAcceptor,
+    transport: T,
+    timeout: Duration =,
+): Result[TlsConnection[T]] = {
+    if timeout.as_milliseconds() < 0 then {
+        return Result[TlsConnection[T]].Error(
+            TlsError(
+                TlsErrorKind.Other(),
+                "TLS server handshake",
+                "negative timeout is invalid",
+                Option[Error].None(),
+            ),
         );
-        return when connection.handshake(timeout) in {
-            .Ok(_) then Result[TlsConnection[T]].Ok(connection),
-            .Error(error) then Result[TlsConnection[T]].Error(error),
-        };
+    };
+    let session = unsafe {
+        __koral_tls_server_session_new()
+    };
+    if session == null then {
+        return Result[TlsConnection[T]].Error(
+            tls_global_error("create TLS server session", TlsErrorKind.Unsupported()),
+        );
+    };
+    when configure_tls_server_session(session, acceptor.config) in {
+        .Ok(_) then {},
+        .Error(error) then {
+            unsafe {
+                __koral_tls_session_free(session)
+            };
+            return Result[TlsConnection[T]].Error(error);
+        },
+    };
+    let connection = TlsConnection[T](
+        Option[T].Some(transport),
+        session,
+        Option[String].None(),
+        List[TlsCertificate].new().into_frozen_list(),
+        false,
+    );
+    return when connection.handshake(timeout) in {
+        .Ok(_) then Result[TlsConnection[T]].Ok(connection),
+        .Error(error) then Result[TlsConnection[T]].Error(error),
     };
 };

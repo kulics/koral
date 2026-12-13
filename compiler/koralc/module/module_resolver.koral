@@ -430,7 +430,12 @@ given ModuleResolver {
             "    let selected = if argv.count() > 1 then argv[1] else \"all\";\n",
         );
         source.push_string("    let verbose = argv.count() > 2 and argv[2] == \"1\";\n");
+        source.push_string(
+            "    let filter = if argv.count() > 3 then argv[3] else \"\";\n",
+        );
         source.push_string("    let mutable failed = false;\n");
+        source.push_string("    let mutable passed = 0;\n");
+        source.push_string("    let mutable executed = 0;\n");
         let mutable index = 0;
         for node in module.global_nodes() then {
             if node.is_test then {
@@ -439,15 +444,21 @@ given ModuleResolver {
                     module.full_name() + "/" + name
                 };
                 source.push_string(
-                    "    if selected == \"all\" or selected == \"\(index)\" then {\n",
+                    "    if (selected == \"all\" or selected == \"\(index)\") and (filter.is_empty() or \"\(display_name)\".contains(filter)) then {\n",
                 );
+                source.push_string("        executed += 1;\n");
                 source.push_string(
-                    "        if not __koral_run_test_entry(\"\(display_name)\", \(name), verbose) then { failed = true; };\n",
+                    "        if __koral_run_test_entry(\"\(display_name)\", \(name), verbose) then { passed += 1; } else { failed = true; };\n",
                 );
                 source.push_string("    };\n");
                 index += 1;
             };
         };
+        source.push_string("    if selected == \"all\" then {\n");
+        source.push_string(
+            "        println(\"\\(passed)/\\(executed) tests passed\");\n",
+        );
+        source.push_string("    };\n");
         source.push_string("    return if failed then 1 else 0;\n");
         source.push_string("};\n");
 

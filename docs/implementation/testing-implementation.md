@@ -91,11 +91,13 @@ compiler 为 test root 合成一个 compiler-owned main。production `main` 在 
 
 合成 main 为每个顶层 `#test` 分配稳定 index，并通过
 `__koral_run_test_entry(name, body, verbose)` 调用 protected std helper。
-`koralc test` 逐个 index 启动独立进程：
+默认模式一次运行全部已选测试：
 
-- 一个测试 panic 只终止该测试进程；
-- 父 runner 继续报告其它 top-level tests；
+- 一个测试 panic 直接终止测试进程，runner 不处理并退出；
+- `--isolate` 时逐个 index 启动独立进程并继续报告其它 top-level tests；
 - subtests 在同一个 top-level process 内运行。
+
+测试进程的工作目录自动设置为目标模块入口文件所在目录；bare file 使用测试文件目录。
 
 Swift compiler 与 self-hosted compiler 都在 reachability 中保留 test roots。测试函数
 不依赖名字前缀、C symbol spelling 或用户 `main`。
@@ -108,6 +110,7 @@ Swift compiler 与 self-hosted compiler 都在 reachability 中保留 test roots
 - `--list` 列名而不执行；
 - `--filter <text>` 过滤完整名称；
 - `--verbose` 输出 pass/skip/log；
+- `--isolate` 为每个 top-level test 使用独立进程；默认单进程；
 - 退出 0（pass/skip）、1（test/panic fail）、2（compile/setup/CLI fail）。
 
 `koral test` 只负责 project config、layout lint、target selection、compiler lookup 和
@@ -124,9 +127,10 @@ Swift compiler 与 self-hosted compiler 都在 reachability 中保留 test roots
 否决。普通函数无法可靠注入调用点 file/line/column，也不能让忽略 Result 成为
 compile-time error。
 
-### 单进程运行全部 panic-unsafe 测试
+### 必须隔离每个 panic-unsafe 测试
 
-否决。Koral panic 不能恢复，单进程会让第一个 panic 中止完整报告。
+否决。默认 runner 使用单进程快速失败；Koral panic 不能恢复时直接退出。需要 panic
+之后继续报告时调用方可显式使用 `--isolate`。
 
 ### 自动发现 `*_test.koral`
 

@@ -619,7 +619,10 @@ public class ModuleResolver {
             let argv = args();
             let selected = if argv.count() > 1 then argv[1] else "all";
             let verbose = argv.count() > 2 and argv[2] == "1";
+            let filter = if argv.count() > 3 then argv[3] else "";
             let mutable failed = false;
+            let mutable passed = 0;
+            let mutable executed = 0;
 
         """
         var index = 0
@@ -631,14 +634,18 @@ public class ModuleResolver {
             }
             let displayName = modulePathToUsingSpecifier(module.path) + "/" + name
             source += """
-                if selected == "all" or selected == "\(index)" then {
-                    if not __koral_run_test_entry("\(displayName)", \(name), verbose) then { failed = true; };
+                if (selected == "all" or selected == "\(index)") and (filter.is_empty() or "\(displayName)".contains(filter)) then {
+                    executed += 1;
+                    if __koral_run_test_entry("\(displayName)", \(name), verbose) then { passed += 1; } else { failed = true; };
                 };
 
             """
             index += 1
         }
         source += """
+            if selected == "all" then {
+                println("\\(passed)/\\(executed) tests passed");
+            };
             return if failed then 1 else 0;
         };
         """

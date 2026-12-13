@@ -8,7 +8,8 @@
    语言基本元素 → 控制流 → 自定义类型 → 模式匹配 → 抽象设计 → 外部互操作。
    中文读者从 [`document-zh.md`](document-zh.md) 开始。
 2. **[`grammar.bnf`](grammar.bnf)** —— 规范性文法。涉及语法细节、要判断写法对不对时看它。
-3. **[`grammar_preview.koral`](grammar_preview.koral)** —— 语法示例。**非权威**，只是便于对照阅读。
+3. **[`testing.md`](testing.md)** —— `#test`、`#expect` 与 `koral test` 使用说明。
+4. **[`grammar_preview.koral`](grammar_preview.koral)** —— 语法示例。**非权威**，只是便于对照阅读。
 
 ## 三份材料的权威性不一样
 

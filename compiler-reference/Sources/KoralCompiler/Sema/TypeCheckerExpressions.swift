@@ -4890,6 +4890,33 @@ extension TypeChecker {
       return failedExpression()
     }
 
+    if case .comparisonExpression(let left, let op, let right, _) = condition {
+      let helperName: String
+      switch op {
+      case .equal: helperName = "__expect_equal"
+      case .notEqual: helperName = "__expect_not_equal"
+      case .greater: helperName = "__expect_greater"
+      case .greaterEqual: helperName = "__expect_greater_equal"
+      case .less: helperName = "__expect_less"
+      case .lessEqual: helperName = "__expect_less_equal"
+      }
+      let messageExpression = message
+        ?? .stringLiteral("expectation failed", span: span)
+      let locationSpan = condition.span
+      let helperArguments = [
+        CallArg(expression: left),
+        CallArg(expression: right),
+        CallArg(expression: messageExpression),
+        CallArg(expression: .stringLiteral(file, span: locationSpan)),
+        CallArg(expression: .integerLiteral(String(line), span: locationSpan)),
+        CallArg(expression: .integerLiteral(String(column), span: locationSpan)),
+      ]
+      return try inferCompilerExpectComparisonCall(
+        name: helperName,
+        arguments: helperArguments,
+        expectedType: nil)
+    }
+
     let typedCondition = try inferTypedExpression(condition, expectedType: .bool)
     if typedCondition.type != .bool {
       try handleError(SemanticError(
@@ -5139,6 +5166,40 @@ extension TypeChecker {
       callee: .variable(identifier: symbol),
       arguments: typedArguments,
       type: resultType)
+  }
+
+  private func inferCompilerExpectComparisonCall(
+    name: String,
+    arguments: [CallArg],
+    expectedType: Type?
+  ) throws -> TypedExpressionNode {
+    guard let helperDefId = defIdMap.lookup(
+      modulePath: ["Std", "Testing"], name: name
+    ),
+      case .genericTemplate(.function)? = defIdMap.getKind(helperDefId),
+      let info = defIdMap.getGenericFunctionTemplateInfo(helperDefId)
+    else {
+      try handleError(SemanticError(
+        .generic("invalid std/testing '#expect' comparison entry"),
+        span: currentSpan))
+      return failedExpression()
+    }
+    let template = GenericFunctionTemplate(
+      defId: helperDefId,
+      typeParameters: info.typeParameters,
+      parameters: info.parameters,
+      returnType: info.returnType,
+      body: info.body,
+      checkedBody: info.checkedBody,
+      checkedParameters: info.checkedParameters,
+      checkedReturnType: info.checkedReturnType
+    )
+    return try inferImplicitGenericFunctionCall(
+      template: template,
+      name: name,
+      callArgs: arguments,
+      expectedReturnType: expectedType
+    )
   }
 
   /// Infers the type of a call expression

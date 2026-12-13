@@ -18,7 +18,7 @@ Koral 首版测试能力由五层组成：
 2. `#if test` 保留只在测试构建中需要的 helper、fixture 和 import；
 3. `#expect` 在失败时生成带源码位置的类型化 `Result[Void]`；
 4. `std/testing` 提供 `Test` 上下文以及 pass/fail/skip；
-5. `koralc test` 与 `koral test` 发现、编译、隔离运行和报告测试。
+5. `koralc test` 与 `koral test` 发现、编译、运行和报告测试。
 
 首版采用显式测试上下文和 `Result` 流程。断言不 panic；测试函数返回 `Result[Void]`，
 runner 通过 Result 区分通过、失败和跳过。
@@ -47,7 +47,8 @@ sample 的领域逻辑。
 4. **源码位置可稳定诊断。** `#expect` 的失败自动携带文件、行和列。
 5. **fixture 生命周期局部可见。** cleanup 是当前测试拥有的 LIFO 行为，不引入全局
    setup/teardown。
-6. **测试进程隔离 panic。** 一个顶层测试 panic 不阻止 runner 报告其他顶层测试。
+6. **默认快速失败，可选 panic 隔离。** 默认单进程运行；`--isolate` 才为每个
+   顶层测试启动独立进程。
 
 ## 非目标
 
@@ -295,7 +296,7 @@ return pass();
 
 ### 执行
 
-首版顺序执行测试。每个顶层测试在独立子进程运行：
+首版顺序执行测试。默认所有顶层测试在一个进程运行：
 
 1. 构造 `Test`；
 2. 调用测试函数；
@@ -304,8 +305,9 @@ return pass();
 5. 输出 pass/fail/skip；
 6. 将进程结果返回父 runner。
 
-独立进程让一个 panic 只终止当前顶层测试，父 runner 仍可报告其它测试。子测试在所属
-顶层测试进程内执行。
+默认模式下 panic 直接终止测试进程，runner 不恢复或继续。`--isolate` 时每个顶层测试
+使用独立进程，父 runner 可继续报告其它测试。子测试始终在所属顶层测试进程内执行。
+测试进程的工作目录是目标模块入口文件目录。
 
 ### 输出
 
@@ -338,6 +340,7 @@ koral test [options]
 - `--filter <pattern>`；
 - `--list`；
 - `--verbose`；
+- `--isolate`；
 
 `koral test` 负责：
 
@@ -347,7 +350,7 @@ koral test [options]
 4. 找到 `koralc`；
 5. 转发参数并运行测试。
 
-`koralc test` 负责测试模式解析、编译、发现、隔离运行与报告。tooling 层不重新解析
+`koralc test` 负责测试模式解析、编译、发现、运行与报告。tooling 层不重新解析
 `#test` 或 `#expect`。
 
 ## 公开 API 闸门
@@ -399,8 +402,8 @@ typed skip 和 continue-reporting 更难收口。
 
 ### 单进程执行全部测试
 
-否定。Koral 的 panic 契约无法恢复；单进程会让一个 panic 中止整轮。首版以每个顶层
-测试一个子进程换取完整报告。
+默认采用。Koral panic 不能恢复，因此 panic 会直接中止整轮。`--isolate` 为需要完整
+报告的调用方保留逐测试子进程模式。
 
 ## 风险与未决
 
