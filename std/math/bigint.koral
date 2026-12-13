@@ -1,0 +1,820 @@
+using "std" { ... };
+using "std/text" { Parseable, RadixParseable };
+
+// ============================================================================
+// std.math - Arbitrary-precision signed integers
+// ============================================================================
+
+/// An arbitrary-precision signed integer.
+///
+/// The value is immutable and safe to move between tasks. Its little-endian
+/// magnitude limbs are protected implementation storage and are never exposed.
+public type sendable BigInt(protected negative: Bool, protected limbs: FrozenList[UInt32]);
+
+private let bigint_limb_bits(): Int = 30;
+private let bigint_limb_base(): UInt = UInt(1) << 30;
+private let bigint_limb_mask(): UInt32 = UInt32(bigint_limb_base() - 1);
+
+private let bigint_normalize(value: List[UInt32]): List[UInt32] = {
+    while value.count() > 1 and value.last().unwrap() == 0 then {
+        let _ = value.pop();
+    };
+    if value.is_empty() then {
+        value.push(0);
+    };
+    return value;
+};
+
+private let bigint_make(negative: Bool, limbs: List[UInt32]): BigInt = {
+    let normalized = bigint_normalize(limbs);
+    let is_zero = normalized.count() == 1 and normalized[0] == 0;
+    return BigInt(negative and not is_zero, normalized.into_frozen_list());
+};
+
+private let bigint_zero_limbs(): List[UInt32] = {
+    let result = List[UInt32].new(capacity = 1);
+    result.push(0);
+    return result;
+};
+
+private let bigint_one_limbs(): List[UInt32] = {
+    let result = List[UInt32].new(capacity = 1);
+    result.push(1);
+    return result;
+};
+
+private let bigint_mag_compare(a: List[UInt32], b: List[UInt32]): Int = {
+    if a.count() != b.count() then {
+        return if a.count() < b.count() then -1 else 1;
+    };
+    let mutable i = Int(a.count()) - 1;
+    while i >= 0 then {
+        if a[i] != b[i] then {
+            return if a[i] < b[i] then -1 else 1;
+        };
+        i -= 1;
+    };
+    return 0;
+};
+
+private let bigint_mag_add(a: List[UInt32], b: List[UInt32]): List[UInt32] = {
+    let size = if a.count() > b.count() then a.count() else b.count();
+    let out = List[UInt32].new(capacity = size + 1);
+    let mutable carry: UInt = 0;
+    for i in 0..<size then {
+        let av = if i < a.count() then UInt(a[i]) else 0;
+        let bv = if i < b.count() then UInt(b[i]) else 0;
+        let sum = av + bv + carry;
+        out.push(UInt32(sum & UInt(bigint_limb_mask())));
+        carry = sum >> 30;
+    };
+    if carry != 0 then {
+        out.push(UInt32(carry));
+    };
+    return bigint_normalize(out);
+};
+
+private let bigint_mag_sub(a: List[UInt32], b: List[UInt32]): List[UInt32] = {
+    let out = List[UInt32].new(capacity = a.count());
+    let mutable borrow: UInt = 0;
+    for i in 0..<a.count() then {
+        let av = UInt(a[i]);
+        let bv = if i < b.count() then UInt(b[i]) + borrow else borrow;
+        if av >= bv then {
+            out.push(UInt32(av - bv));
+            borrow = 0;
+        } else {
+            out.push(UInt32(av + bigint_limb_base() - bv));
+            borrow = 1;
+        };
+    };
+    return bigint_normalize(out);
+};
+
+private let bigint_mag_mul_small(a: List[UInt32], factor: UInt): List[UInt32] = {
+    if factor == 0 then {
+        return bigint_zero_limbs();
+    };
+    let out = List[UInt32].new(capacity = a.count() + 1);
+    let mutable carry: UInt = 0;
+    for part in a then {
+        let product = UInt(part) * factor + carry;
+        out.push(UInt32(product & UInt(bigint_limb_mask())));
+        carry = product >> 30;
+    };
+    if carry != 0 then {
+        out.push(UInt32(carry));
+    };
+    return bigint_normalize(out);
+};
+
+private let bigint_mag_add_small(a: List[UInt32], addend: UInt): List[UInt32] = {
+    let out = List[UInt32].new(capacity = a.count() + 1);
+    let mutable carry = addend;
+    for part in a then {
+        let sum = UInt(part) + carry;
+        out.push(UInt32(sum & UInt(bigint_limb_mask())));
+        carry = sum >> 30;
+        if carry == 0 then {
+            let mutable remaining_index = out.count();
+            while remaining_index < a.count() then {
+                let remaining = a[remaining_index];
+                out.push(remaining);
+                remaining_index += 1;
+            };
+            return bigint_normalize(out);
+        };
+    };
+    while carry != 0 then {
+        out.push(UInt32(carry & UInt(bigint_limb_mask())));
+        carry = carry >> 30;
+    };
+    return bigint_normalize(out);
+};
+
+private let bigint_mag_mul(a: List[UInt32], b: List[UInt32]): List[UInt32] = {
+    if (a.count() == 1 and a[0] == 0) or (b.count() == 1 and b[0] == 0) then {
+        return bigint_zero_limbs();
+    };
+    let out = List[UInt32].new(capacity = a.count() + b.count());
+    for _ in 0..<(a.count() + b.count()) then {
+        out.push(0);
+    };
+    for i in 0..<a.count() then {
+        let mutable carry: UInt = 0;
+        for j in 0..<b.count() then {
+            let at = i + j;
+            let value = UInt(out[at]) + UInt(a[i]) * UInt(b[j]) + carry;
+            out[at] = UInt32(value & UInt(bigint_limb_mask()));
+            carry = value >> 30;
+        };
+        let at = i + b.count();
+        out[at] = UInt32(carry);
+    };
+    return bigint_normalize(out);
+};
+
+private let bigint_mag_dec(a: List[UInt32]): List[UInt32] = {
+    let out = a.clone();
+    let mutable i = 0;
+    while i < out.count() and out[i] == 0 then {
+        out[i] = bigint_limb_mask();
+        i += 1;
+    };
+    if i < out.count() then {
+        out[i] = out[i] - 1;
+    };
+    return bigint_normalize(out);
+};
+
+private let bigint_bit_length_mag(a: List[UInt32]): Int = {
+    if a.count() == 1 and a[0] == 0 then {
+        return 0;
+    };
+    let mutable top = a[a.count() - 1];
+    let mutable top_bits = 0;
+    while top != 0 then {
+        top = top >> UInt32(1);
+        top_bits += 1;
+    };
+    return (a.count() - 1) * bigint_limb_bits() + top_bits;
+};
+
+private let bigint_mag_shift_left(a: List[UInt32], shift: UInt): List[UInt32] = {
+    if a.count() == 1 and a[0] == 0 then {
+        return bigint_zero_limbs();
+    };
+    let word_shift = Int(shift / 30);
+    let bit_shift = UInt32(shift % 30);
+    let extra = if bit_shift == 0 then 0 else 1;
+    let out = List[UInt32].new(capacity = a.count() + word_shift + extra);
+    for _ in 0..<word_shift then {
+        out.push(0);
+    };
+    if bit_shift == 0 then {
+        for part in a then {
+            out.push(part);
+        };
+        return bigint_normalize(out);
+    };
+    let mutable carry: UInt32 = 0;
+    for part in a then {
+        let shifted = (part << bit_shift) & bigint_limb_mask();
+        out.push(shifted | carry);
+        carry = part >> (UInt32(30) - bit_shift);
+    };
+    if carry != 0 then {
+        out.push(carry);
+    };
+    return bigint_normalize(out);
+};
+
+private let bigint_mag_shift_right(a: List[UInt32], shift: UInt): List[UInt32] = {
+    let bits = bigint_bit_length_mag(a);
+    if bits == 0 or shift >= UInt(bits) then {
+        return bigint_zero_limbs();
+    };
+    let word_shift = Int(shift / 30);
+    let bit_shift = UInt32(shift % 30);
+    let remaining = a.count() - word_shift;
+    let out = List[UInt32].new(capacity = remaining);
+    for i in 0..<remaining then {
+        let source = i + word_shift;
+        let mutable part = a[source] >> bit_shift;
+        if bit_shift != 0 and source + 1 < a.count() then {
+            part = part | ((a[source + 1] << (UInt32(30) - bit_shift)) & bigint_limb_mask(
+            ));
+        };
+        out.push(part);
+    };
+    return bigint_normalize(out);
+};
+
+private let bigint_mag_shift_right_nonzero(a: List[UInt32], shift: UInt): Bool = {
+    if shift == 0 or a.count() == 1 and a[0] == 0 then {
+        return false;
+    };
+    let full_words = Int(
+        if shift / 30 < UInt(a.count()) then shift / 30 else UInt(a.count()),
+    );
+    for i in 0..<full_words then {
+        if a[i] != 0 then {
+            return true;
+        };
+    };
+    let tail = UInt32(shift % 30);
+    if tail == 0 or full_words >= a.count() then {
+        return false;
+    };
+    let mask = (UInt32(1) << tail) - 1;
+    return (a[full_words] & mask) != 0;
+};
+
+private let bigint_mag_get_bit(a: List[UInt32], bit: Int): Bool = {
+    let word = bit / bigint_limb_bits();
+    if word >= a.count() then {
+        return false;
+    };
+    let offset = UInt32(bit % bigint_limb_bits());
+    return ((a[word] >> offset) & 1) != 0;
+};
+
+private let bigint_mag_set_bit(a: List[UInt32], bit: Int): Void = {
+    let word = bit / bigint_limb_bits();
+    while a.count() <= word then {
+        a.push(0);
+    };
+    a[word] = a[word] | (UInt32(1) << UInt32(bit % bigint_limb_bits()));
+};
+
+private type BigIntDivMod(mag_quotient: List[UInt32], mag_remainder: List[UInt32]);
+
+private let bigint_mag_divmod(a: List[UInt32], b: List[UInt32]): BigIntDivMod = {
+    if bigint_mag_compare(a, b) < 0 then {
+        return BigIntDivMod(bigint_zero_limbs(), a.clone());
+    };
+    let mutable remainder = bigint_zero_limbs();
+    let quotient = bigint_zero_limbs();
+    let mutable bit = bigint_bit_length_mag(a) - 1;
+    while bit >= 0 then {
+        remainder = bigint_mag_shift_left(remainder, 1);
+        if bigint_mag_get_bit(a, bit) then {
+            remainder = bigint_mag_add_small(remainder, 1);
+        };
+        if bigint_mag_compare(remainder, b) >= 0 then {
+            remainder = bigint_mag_sub(remainder, b);
+            bigint_mag_set_bit(quotient, bit);
+        };
+        bit -= 1;
+    };
+    return BigIntDivMod(bigint_normalize(quotient), bigint_normalize(remainder));
+};
+
+private let bigint_digit_value(ch: UInt8): Int = if ch >= '0' and ch <= '9' then Int(
+    ch - '0',
+)
+else if ch >= 'a' and ch <= 'z' then Int(ch - 'a') + 10
+else if ch >= 'A' and ch <= 'Z' then Int(ch - 'A') + 10 else -1;
+
+private let bigint_parse_digits(text: String, radix: UInt): Result[BigInt] = {
+    if radix < 2 or radix > 36 then {
+        return Result[BigInt].Error("radix must be in range 2..36");
+    };
+    let trimmed = text.trim_ascii();
+    if trimmed.is_empty() then {
+        return Result[BigInt].Error("empty string");
+    };
+    let mutable i = 0;
+    let negative = trimmed[0] == '-';
+    if negative or trimmed[0] == '+' then {
+        i += 1;
+    };
+    let after_sign = i;
+    if i + 1 < trimmed.count() and trimmed[i] == '0' then {
+        let prefix = trimmed[i + 1];
+        if radix == 2 and (prefix == 'b' or prefix == 'B') then {
+            i += 2;
+        } else if radix == 8 and (prefix == 'o' or prefix == 'O') then {
+            i += 2;
+        } else if radix == 16 and (prefix == 'x' or prefix == 'X') then {
+            i += 2;
+        };
+    };
+    let prefix_consumed = i > after_sign;
+    if i >= trimmed.count() then {
+        return Result[BigInt].Error("no digits");
+    };
+    let mutable magnitude = bigint_zero_limbs();
+    let mutable saw_digit = false;
+    let mutable previous_separator = false;
+    while i < trimmed.count() then {
+        let ch = trimmed[i];
+        if ch == '_' then {
+            if previous_separator or (not saw_digit and not prefix_consumed) or i + 1 >= trimmed.count(
+            ) then {
+                return Result[BigInt].Error("invalid digit separator");
+            };
+            previous_separator = true;
+            i += 1;
+            continue;
+        };
+        let digit = bigint_digit_value(ch);
+        if digit < 0 or UInt(digit) >= radix then {
+            return Result[BigInt].Error("invalid digit");
+        };
+        magnitude = bigint_mag_mul_small(magnitude, radix);
+        magnitude = bigint_mag_add_small(magnitude, UInt(digit));
+        saw_digit = true;
+        previous_separator = false;
+        i += 1;
+    };
+    if not saw_digit then {
+        return Result[BigInt].Error("no digits");
+    };
+    return Result[BigInt].Ok(bigint_make(negative, magnitude));
+};
+
+private let bigint_digit_char(digit: UInt): UInt8 = if digit < 10 then UInt8(48 + digit)
+else UInt8(87 + digit);
+
+private let bigint_format_magnitude(
+    magnitude: List[UInt32],
+    radix: UInt,
+): Result[String] = {
+    if radix < 2 or radix > 36 then {
+        return Result[String].Error("radix must be in range 2..36");
+    };
+    if magnitude.count() == 1 and magnitude[0] == 0 then {
+        return Result[String].Ok("0");
+    };
+    let mutable value = magnitude.clone();
+    let bytes = List[UInt8].new();
+    while not (value.count() == 1 and value[0] == 0) then {
+        let mutable carry: UInt = 0;
+        let next = List[UInt32].new(capacity = value.count());
+        let mutable i = value.count() - 1;
+        while i >= 0 then {
+            let current = (carry << 30) + UInt(value[i]);
+            next.push(UInt32(current / radix));
+            carry = current % radix;
+            i -= 1;
+        };
+        next.reverse();
+        value = bigint_normalize(next);
+        bytes.push(bigint_digit_char(carry));
+    };
+    bytes.reverse();
+    let out = StringBuilder.new(capacity = bytes.count());
+    for byte in bytes then {
+        out.push_byte(byte);
+    };
+    return Result[String].Ok(out.into_string());
+};
+
+private let bigint_twos_word(value: BigInt, width: Int, at: Int): UInt32 = {
+    if not value.negative then {
+        return if at < value.limbs.count() then value.limbs[at] else 0;
+    };
+    let mutable magnitude_minus_one = bigint_mag_dec(value.limbs.to_list());
+    while magnitude_minus_one.count() < width then {
+        magnitude_minus_one.push(0);
+    };
+    let part = if at < magnitude_minus_one.count() then magnitude_minus_one[at] else 0;
+    return (!part) & bigint_limb_mask();
+};
+
+private let bigint_from_twos(words: List[UInt32]): BigInt = {
+    let top_negative = words.count() > 0 and (words[words.count() - 1] & (UInt32(1) << UInt32(
+        29,
+    ))) != 0;
+    if not top_negative then {
+        return bigint_make(false, words);
+    };
+    let magnitude = List[UInt32].new(capacity = words.count());
+    for part in words then {
+        magnitude.push((!part) & bigint_limb_mask());
+    };
+    let incremented = bigint_mag_add_small(magnitude, 1);
+    return bigint_make(true, incremented);
+};
+
+/// Construction, conversion, and observation operations for `BigInt`.
+given BigInt {
+
+    /// Construct a `BigInt` from a signed `Int`.
+    public from_int(value: Int): BigInt = {
+        let negative = value < 0;
+        let magnitude = if negative then UInt(0 - (value + 1)) + 1 else UInt(value);
+        return BigInt.from_uint(magnitude).with_sign(negative);
+    };
+
+    /// Construct a `BigInt` from an unsigned `UInt`.
+    public from_uint(value: UInt): BigInt = {
+        if value == 0 then {
+            return bigint_make(false, bigint_zero_limbs());
+        };
+        let limbs = List[UInt32].new();
+        let mutable remaining = value;
+        while remaining != 0 then {
+            limbs.push(UInt32(remaining & UInt(bigint_limb_mask())));
+            remaining = remaining >> 30;
+        };
+        return bigint_make(false, limbs);
+    };
+
+    private with_sign(self, negative: Bool): BigInt = if self.limbs.count() == 1 and self.limbs[
+        0
+    ] == 0 then self else BigInt(negative, self.limbs);
+
+    private is_zero(self): Bool = self.limbs.count() == 1 and self.limbs[0] == 0;
+
+    /// Convert this value to an `Int`, returning `None` when it is out of range.
+    public as_int(self): Option[Int] = {
+        let bits = self.bit_length();
+        if bits > 64 then {
+            return Option[Int].None();
+        };
+        let limit = if self.negative then UInt(1) << 63 else (UInt(1) << 63) - 1;
+        let mutable magnitude: UInt = 0;
+        let mutable i = self.limbs.count() - 1;
+        while i >= 0 then {
+            magnitude = (magnitude << 30) | UInt(self.limbs[i]);
+            i -= 1;
+        };
+        if magnitude > limit then {
+            return Option[Int].None();
+        };
+        if not self.negative then {
+            return Option[Int].Some(Int(magnitude));
+        };
+        if magnitude == UInt(1) << 63 then {
+            return Option[Int].Some(Int(WrappingInt(magnitude)));
+        };
+        return Option[Int].Some(0 - Int(magnitude));
+    };
+
+    /// Convert this value to a `UInt`, returning `None` for negatives or overflow.
+    public as_uint(self): Option[UInt] = {
+        if self.negative then {
+            return Option[UInt].None();
+        };
+        if self.bit_length() > 64 then {
+            return Option[UInt].None();
+        };
+        let mutable value: UInt = 0;
+        let mutable i = self.limbs.count() - 1;
+        while i >= 0 then {
+            value = (value << 30) | UInt(self.limbs[i]);
+            i -= 1;
+        };
+        return Option[UInt].Some(value);
+    };
+
+    /// Return -1, 0, or 1 according to the sign.
+    public signum(self): Int = if self.limbs.count() == 1 and self.limbs[0] == 0 then 0
+    else if self.negative then -1 else 1;
+
+    /// Return the number of bits in the absolute value, or zero for zero.
+    public bit_length(self): UInt = UInt(bigint_bit_length_mag(self.limbs.to_list()));
+
+    /// Return this value in radix `radix` (2..36), using lowercase digits.
+    public to_string_radix(self, radix: UInt): Result[String] = {
+        let formatted = bigint_format_magnitude(self.limbs.to_list(), radix);
+        return when formatted in {
+            .Ok(value) then Result[String].Ok(
+                if self.negative then "-" + value else value,
+            ),
+            .Error(error) then Result[String].Error(error),
+        };
+    };
+
+    private bitwise(self, other: BigInt, operation: Int): BigInt = {
+        let self_width = self.limbs.count();
+        let other_width = other.limbs.count();
+        let width = (if self_width > other_width then self_width else other_width) + 1;
+        let words = List[UInt32].new(capacity = width);
+        for i in 0..<width then {
+            let a = bigint_twos_word(self, width, i);
+            let b = bigint_twos_word(other, width, i);
+            let word = if operation == 0 then a & b
+            else if operation == 1 then a | b else a ^ b;
+            words.push(word & bigint_limb_mask());
+        };
+        return bigint_from_twos(words);
+    };
+};
+
+/// Equality for arbitrary-precision integers.
+given BigInt: Eq {
+
+    /// Returns whether the values are equal.
+    public equals(self, other: BigInt): Bool =
+        self.negative == other.negative and bigint_mag_compare(
+            self.limbs.to_list(),
+            other.limbs.to_list(),
+        ) == 0;
+};
+
+/// Numeric ordering for arbitrary-precision integers.
+given BigInt: Ord {
+
+    /// Compares two arbitrary-precision integers.
+    public compare(self, other: BigInt): Int = {
+        if self.negative != other.negative then {
+            return if self.negative then -1 else 1;
+        };
+        let magnitude = bigint_mag_compare(self.limbs.to_list(), other.limbs.to_list());
+        return if self.negative then 0 - magnitude else magnitude;
+    };
+};
+
+/// Hashing for arbitrary-precision integers.
+given BigInt: Hash {
+
+    /// Hash the sign and magnitude limbs.
+    public hash(self): UInt = {
+        let mutable result = WrappingUInt(UInt(1469598103934665603));
+        for limb in self.limbs then {
+            result = (result ^ WrappingUInt(UInt(limb))) * WrappingUInt(
+                UInt(1099511628211),
+            );
+        };
+        result = (result ^ WrappingUInt(if self.negative then UInt(1) else UInt(0))) * WrappingUInt(
+            UInt(1099511628211),
+        );
+        return UInt(result);
+    };
+};
+
+/// Additive identity for arbitrary-precision integers.
+given BigInt: Zero {
+
+    /// Return zero.
+    public zero(): BigInt = bigint_make(false, bigint_zero_limbs());
+};
+
+/// Multiplicative identity for arbitrary-precision integers.
+given BigInt: One {
+
+    /// Return one.
+    public one(): BigInt = bigint_make(false, bigint_one_limbs());
+};
+
+/// Addition for arbitrary-precision integers.
+given BigInt: Add[BigInt] {
+
+    /// Return the sum.
+    public add(self, other: BigInt): BigInt = {
+        if self.negative == other.negative then {
+            return bigint_make(
+                self.negative,
+                bigint_mag_add(self.limbs.to_list(), other.limbs.to_list()),
+            );
+        };
+        let order = bigint_mag_compare(self.limbs.to_list(), other.limbs.to_list());
+        if order == 0 then {
+            return BigInt.zero();
+        };
+        if order > 0 then {
+            return bigint_make(
+                self.negative,
+                bigint_mag_sub(self.limbs.to_list(), other.limbs.to_list()),
+            );
+        };
+        return bigint_make(
+            other.negative,
+            bigint_mag_sub(other.limbs.to_list(), self.limbs.to_list()),
+        );
+    };
+};
+
+/// Subtraction for arbitrary-precision integers.
+given BigInt: Sub[BigInt] {
+
+    /// Return the difference.
+    public sub(self, other: BigInt): BigInt = {
+        if other.is_zero() then {
+            return self;
+        };
+        return self + BigInt(other.negative == false, other.limbs);
+    };
+};
+
+/// Multiplication for arbitrary-precision integers.
+given BigInt: Mul[BigInt] {
+
+    /// Return the product.
+    public mul(self, other: BigInt): BigInt =
+        bigint_make(
+            self.negative != other.negative,
+            bigint_mag_mul(self.limbs.to_list(), other.limbs.to_list()),
+        );
+};
+
+/// Truncating division for arbitrary-precision integers.
+given BigInt: Div[BigInt] {
+
+    /// Divide by `other`, truncating toward zero and panicking on division by zero.
+    public div(self, other: BigInt): BigInt = {
+        if other.is_zero() then {
+            let zero = 0;
+            let _ = 1 / zero;
+        };
+        let parts = bigint_mag_divmod(self.limbs.to_list(), other.limbs.to_list());
+        return bigint_make(self.negative != other.negative, parts.mag_quotient);
+    };
+};
+
+/// Signed remainder for arbitrary-precision integers.
+given BigInt: Rem[BigInt] {
+
+    /// Return the remainder with the sign of `self`, panicking for a zero divisor.
+    public rem(self, other: BigInt): BigInt = {
+        if other.is_zero() then {
+            let zero = 0;
+            let _ = 1 % zero;
+        };
+        let parts = bigint_mag_divmod(self.limbs.to_list(), other.limbs.to_list());
+        return bigint_make(self.negative, parts.mag_remainder);
+    };
+};
+
+/// Negation for arbitrary-precision integers.
+given BigInt: Neg {
+
+    /// Return the additive inverse.
+    public neg(self): BigInt = if self.is_zero() then self
+    else BigInt(not self.negative, self.limbs);
+};
+
+/// Bitwise AND for arbitrary-precision integers.
+given BigInt: BitAnd[BigInt] {
+
+    /// Return the infinite-two's-complement bitwise AND.
+    public bit_and(self, other: BigInt): BigInt = self.bitwise(other, 0);
+};
+
+/// Bitwise OR for arbitrary-precision integers.
+given BigInt: BitOr[BigInt] {
+
+    /// Return the infinite-two's-complement bitwise OR.
+    public bit_or(self, other: BigInt): BigInt = self.bitwise(other, 1);
+};
+
+/// Bitwise XOR for arbitrary-precision integers.
+given BigInt: BitXor[BigInt] {
+
+    /// Return the infinite-two's-complement bitwise XOR.
+    public bit_xor(self, other: BigInt): BigInt = self.bitwise(other, 2);
+};
+
+/// Bitwise NOT for arbitrary-precision integers.
+given BigInt: BitNot {
+
+    /// Return the infinite-two's-complement bitwise NOT.
+    public bit_not(self): BigInt = -self - BigInt.one();
+};
+
+/// Logical left shift for arbitrary-precision integers.
+given BigInt: ShiftLeft[UInt] {
+
+    /// Shift left by `shift` bits.
+    public shift_left(self, shift: UInt): BigInt = if self.is_zero() then self
+    else bigint_make(self.negative, bigint_mag_shift_left(self.limbs.to_list(), shift));
+};
+
+/// Arithmetic right shift for arbitrary-precision integers.
+given BigInt: ShiftRight[UInt] {
+
+    /// Arithmetic-shift right by `shift` bits, rounding negative values down.
+    public shift_right(self, shift: UInt): BigInt = {
+        if shift == 0 or self.is_zero() then {
+            return self;
+        };
+        let mutable magnitude = bigint_mag_shift_right(self.limbs.to_list(), shift);
+        if self.negative and bigint_mag_shift_right_nonzero(self.limbs.to_list(), shift) then {
+            magnitude = bigint_mag_add_small(magnitude, 1);
+        };
+        return bigint_make(
+            self.negative and not (magnitude.count() == 1 and magnitude[0] == 0),
+            magnitude,
+        );
+    };
+};
+
+/// Numeric absolute value for arbitrary-precision integers.
+given BigInt: Numeric {
+
+    /// Return the absolute value.
+    public abs(self): BigInt = if self.negative then BigInt(false, self.limbs) else self;
+};
+
+/// Integer algorithms for arbitrary-precision integers.
+given BigInt: Integer {
+
+    /// Return `self` raised to `exp`.
+    public pow(self, exp: UInt): BigInt = {
+        let mutable result = BigInt.one();
+        let mutable base = self;
+        let mutable remaining = exp;
+        while remaining != 0 then {
+            if remaining % 2 == 1 then {
+                result = result * base;
+            };
+            remaining = remaining / 2;
+            if remaining != 0 then {
+                base = base * base;
+            };
+        };
+        return result;
+    };
+
+    /// Return the non-negative greatest common divisor.
+    public gcd(a: BigInt, b: BigInt): BigInt = {
+        let mutable x = a.abs();
+        let mutable y = b.abs();
+        while not y.is_zero() then {
+            let next = x % y;
+            x = y;
+            y = next;
+        };
+        return x;
+    };
+
+    /// Return the non-negative least common multiple, or zero if either is zero.
+    public lcm(a: BigInt, b: BigInt): BigInt = {
+        if a.is_zero() or b.is_zero() then {
+            return BigInt.zero();
+        };
+        let x = a.abs();
+        return (x / BigInt.gcd(x, b.abs())) * b.abs();
+    };
+
+    /// Return the floor of the base-2 logarithm of the absolute value.
+    public ilog2(x: BigInt): UInt = {
+        if x.is_zero() then {
+            panic("ilog2: argument is zero");
+        };
+        return x.bit_length() - 1;
+    };
+
+    /// Return the floor of the base-10 logarithm of the absolute value.
+    public ilog10(x: BigInt): UInt = {
+        if x.is_zero() then {
+            panic("ilog10: argument is zero");
+        };
+        let ten = BigInt.from_uint(10);
+        let mutable value = x.abs();
+        let mutable result: UInt = 0;
+        while value >= ten then {
+            value = value / ten;
+            result += 1;
+        };
+        return result;
+    };
+};
+
+/// Decimal parsing for arbitrary-precision integers.
+given BigInt: Parseable {
+
+    /// Parse a decimal integer, accepting signs and digit separators.
+    public parse(s: String): Result[BigInt] = BigInt.parse_radix(s, 10);
+};
+
+/// Radix parsing for arbitrary-precision integers.
+given BigInt: RadixParseable {
+
+    /// Parse `s` in radix 2..36.
+    public parse_radix(s: String, radix: UInt): Result[BigInt] =
+        bigint_parse_digits(s, radix);
+};
+
+/// Decimal formatting for arbitrary-precision integers.
+given BigInt: ToString {
+
+    /// Return the canonical lowercase decimal representation.
+    public to_string(self): String = when self.to_string_radix(10) in {
+        .Ok(value) then value,
+        .Error(_) then panic("BigInt decimal formatting failed"),
+    };
+};

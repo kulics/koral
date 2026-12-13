@@ -1,0 +1,123 @@
+// std.math BigInt deterministic vectors
+// EXPECT: bigint_ok
+
+using "std/math" { ... };
+
+private let bigint(s: String): BigInt = BigInt.parse(s).unwrap();
+
+private let integer_square[T: Integer](value: T): T = value * value;
+
+let main(): Int = {
+    let a = bigint("1234567890123456789012345678901234567890");
+    let b = bigint("987654321098765432109876543210987654321");
+    let negative_a = -a;
+    let positive = BigInt.from_int(5);
+    let negative = BigInt.from_int(-3);
+
+    assert(
+        (a + b).to_string() == "2222222211222222221122222222112222222211",
+        "huge addition",
+    );
+    assert(
+        (a * b).to_string() == "1219326311370217952261850327338667885944871208653362292333223746380111126352690",
+        "huge multiplication",
+    );
+    assert(
+        (a.pow(3)).to_string() == "1881676372353657772546716040595286755373973700255343476997709998147026668834432100633207693797722198701224860897069000",
+        "huge power",
+    );
+    assert(
+        (a / BigInt.from_int(97)).to_string() == "12727504021891307103220058545373552246",
+        "division",
+    );
+    assert((a % BigInt.from_int(97)).to_string() == "28", "remainder");
+    assert(
+        (negative_a / BigInt.from_int(97)).to_string() == "-12727504021891307103220058545373552246",
+        "negative division truncates zero",
+    );
+    assert(
+        (negative_a % BigInt.from_int(97)).to_string() == "-28",
+        "negative remainder sign",
+    );
+    assert((a / b).to_string() == "1", "large divisor quotient");
+    assert(
+        (a % b).to_string() == "246913569024691356902469135690246913569",
+        "large divisor remainder",
+    );
+    assert(integer_square(b) == b * b, "Integer conformance");
+
+    assert((positive & negative).to_string() == "5", "bitwise and");
+    assert((positive | negative).to_string() == "-3", "bitwise or");
+    assert((positive ^ negative).to_string() == "-8", "bitwise xor");
+    assert((!BigInt.from_int(0)).to_string() == "-1", "bitwise not zero");
+    assert((!BigInt.from_int(-1)).to_string() == "0", "bitwise not negative one");
+    assert((positive << UInt(67)).to_string() == "737869762948382064640", "left shift");
+    assert(
+        (BigInt.from_int(-5) >> UInt(1)).to_string() == "-3",
+        "arithmetic right shift",
+    );
+    assert(
+        (BigInt.from_int(-1) >> UInt(200)).to_string() == "-1",
+        "negative large right shift",
+    );
+    let high = (BigInt.one() << UInt(130)) + BigInt.from_int(5);
+    let higher = (BigInt.one() << UInt(200)) + BigInt.from_int(3);
+    assert((high & higher) == BigInt.one(), "multi-limb bitwise and");
+    assert(
+        (high | higher) == (BigInt.one() << UInt(200)) + (BigInt.one() << UInt(130)) + BigInt.from_int(
+            7,
+        ),
+        "multi-limb bitwise or",
+    );
+    assert((high ^ (!high)) == BigInt.from_int(-1), "multi-limb complement");
+
+    let binary = BigInt.parse_radix("0b_1010_1100", 2).unwrap();
+    let base36 = BigInt.parse_radix("-zZ", 36).unwrap();
+    assert(binary.to_string_radix(16).unwrap() == "ac", "binary to hexadecimal");
+    assert(base36.to_string_radix(36).unwrap() == "-zz", "base36 round trip");
+    assert(
+        a.to_string_radix(2).unwrap() == "1110100000110010010010000001110101110000001101101111110011101110001010110010111100010111111001011011001110001111110000101011010010",
+        "huge binary formatting",
+    );
+    assert(
+        BigInt.parse("  +1_2_3  ").unwrap().to_string() == "123",
+        "decimal separators",
+    );
+    assert(BigInt.parse("-0x10").is_error(), "decimal rejects prefix");
+    assert(BigInt.parse_radix("0x_", 16).is_error(), "invalid separator");
+    assert(BigInt.parse_radix("123", 1).is_error(), "invalid input radix");
+    assert(a.to_string_radix(37).is_error(), "invalid output radix");
+
+    assert(
+        BigInt.from_uint(UInt(18446744073709551615)).as_uint().unwrap() == UInt(
+            18446744073709551615,
+        ),
+        "uint round trip",
+    );
+    assert(
+        BigInt.from_int(Int.min_value()).as_int().unwrap() == Int.min_value(),
+        "int minimum round trip",
+    );
+    assert(BigInt.from_int(123).as_uint().unwrap() == UInt(123), "int to uint");
+    assert(BigInt.from_int(-1).as_uint().is_none(), "negative to uint");
+    assert(bigint("18446744073709551616").as_uint().is_none(), "uint overflow");
+    assert(bigint("9223372036854775808").as_int().is_none(), "int overflow");
+    assert(
+        BigInt.from_int(-7).signum() == -1 and BigInt.zero().signum() == 0 and BigInt.one(
+        ).signum() == 1,
+        "signum",
+    );
+    assert((BigInt.one() << UInt(200)).bit_length() == 201, "bit length");
+
+    assert(gcd(BigInt.from_int(-48), BigInt.from_int(18)) == BigInt.from_int(6), "gcd");
+    assert(lcm(BigInt.from_int(-21), BigInt.from_int(6)) == BigInt.from_int(42), "lcm");
+    assert(
+        ilog2(BigInt.from_int(-1025)) == 10 and ilog10(BigInt.from_int(-999)) == 2,
+        "integer logarithms",
+    );
+    assert(BigInt.from_int(42).hash() == BigInt.from_int(42).hash(), "hash consistency");
+    assert(a.compare(a) == 0 and negative_a < a and a > b, "ordering");
+
+    println("bigint_ok");
+    return 0;
+};

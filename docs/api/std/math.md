@@ -295,10 +295,174 @@ public trait BinaryInteger: Integer and BitAnd[Self] and BitOr[Self] and BitXor[
 ```
 
 ## Types
-(none)
+```koral
+/// An arbitrary-precision signed integer.
+///
+/// The value is immutable and safe to move between tasks. Its little-endian
+/// magnitude limbs are protected implementation storage and are never exposed.
+public type sendable BigInt;
+```
 
 ## Given Implementations
 ```koral
+/// Construction, conversion, and observation operations for `BigInt`.
+given BigInt {
+    /// Construct a `BigInt` from a signed `Int`.
+    public from_int(value: Int): BigInt;
+    /// Construct a `BigInt` from an unsigned `UInt`.
+    public from_uint(value: UInt): BigInt;
+    /// Convert this value to an `Int`, returning `None` when it is out of range.
+    public as_int(self): Option[Int];
+    /// Convert this value to a `UInt`, returning `None` for negatives or overflow.
+    public as_uint(self): Option[UInt];
+    /// Return -1, 0, or 1 according to the sign.
+    public signum(self): Int;
+    /// Return the number of bits in the absolute value, or zero for zero.
+    public bit_length(self): UInt;
+    /// Return this value in radix `radix` (2..36), using lowercase digits.
+    public to_string_radix(self, radix: UInt): Result[String];
+};
+
+/// Equality for arbitrary-precision integers.
+given BigInt: Eq {
+    /// Returns whether the values are equal.
+    public equals(self, other: BigInt): Bool;
+};
+
+/// Numeric ordering for arbitrary-precision integers.
+given BigInt: Ord {
+    /// Compares two arbitrary-precision integers.
+    public compare(self, other: BigInt): Int;
+};
+
+/// Hashing for arbitrary-precision integers.
+given BigInt: Hash {
+    /// Hash the sign and magnitude limbs.
+    public hash(self): UInt;
+};
+
+/// Additive identity for arbitrary-precision integers.
+given BigInt: Zero {
+    /// Return zero.
+    public zero(): BigInt;
+};
+
+/// Multiplicative identity for arbitrary-precision integers.
+given BigInt: One {
+    /// Return one.
+    public one(): BigInt;
+};
+
+/// Addition for arbitrary-precision integers.
+given BigInt: Add[BigInt] {
+    /// Return the sum.
+    public add(self, other: BigInt): BigInt;
+};
+
+/// Subtraction for arbitrary-precision integers.
+given BigInt: Sub[BigInt] {
+    /// Return the difference.
+    public sub(self, other: BigInt): BigInt;
+};
+
+/// Multiplication for arbitrary-precision integers.
+given BigInt: Mul[BigInt] {
+    /// Return the product.
+    public mul(self, other: BigInt): BigInt;
+};
+
+/// Truncating division for arbitrary-precision integers.
+given BigInt: Div[BigInt] {
+    /// Divide by `other`, truncating toward zero and panicking on division by zero.
+    public div(self, other: BigInt): BigInt;
+};
+
+/// Signed remainder for arbitrary-precision integers.
+given BigInt: Rem[BigInt] {
+    /// Return the remainder with the sign of `self`, panicking for a zero divisor.
+    public rem(self, other: BigInt): BigInt;
+};
+
+/// Negation for arbitrary-precision integers.
+given BigInt: Neg {
+    /// Return the additive inverse.
+    public neg(self): BigInt;
+};
+
+/// Bitwise AND for arbitrary-precision integers.
+given BigInt: BitAnd[BigInt] {
+    /// Return the infinite-two's-complement bitwise AND.
+    public bit_and(self, other: BigInt): BigInt;
+};
+
+/// Bitwise OR for arbitrary-precision integers.
+given BigInt: BitOr[BigInt] {
+    /// Return the infinite-two's-complement bitwise OR.
+    public bit_or(self, other: BigInt): BigInt;
+};
+
+/// Bitwise XOR for arbitrary-precision integers.
+given BigInt: BitXor[BigInt] {
+    /// Return the infinite-two's-complement bitwise XOR.
+    public bit_xor(self, other: BigInt): BigInt;
+};
+
+/// Bitwise NOT for arbitrary-precision integers.
+given BigInt: BitNot {
+    /// Return the infinite-two's-complement bitwise NOT.
+    public bit_not(self): BigInt;
+};
+
+/// Logical left shift for arbitrary-precision integers.
+given BigInt: ShiftLeft[UInt] {
+    /// Shift left by `shift` bits.
+    public shift_left(self, shift: UInt): BigInt;
+};
+
+/// Arithmetic right shift for arbitrary-precision integers.
+given BigInt: ShiftRight[UInt] {
+    /// Arithmetic-shift right by `shift` bits, rounding negative values down.
+    public shift_right(self, shift: UInt): BigInt;
+};
+
+/// Numeric absolute value for arbitrary-precision integers.
+given BigInt: Numeric {
+    /// Return the absolute value.
+    public abs(self): BigInt;
+};
+
+/// Integer algorithms for arbitrary-precision integers.
+given BigInt: Integer {
+    /// Return `self` raised to `exp`.
+    public pow(self, exp: UInt): BigInt;
+    /// Return the non-negative greatest common divisor.
+    public gcd(a: BigInt, b: BigInt): BigInt;
+    /// Return the non-negative least common multiple, or zero if either is zero.
+    public lcm(a: BigInt, b: BigInt): BigInt;
+    /// Return the floor of the base-2 logarithm of the absolute value.
+    public ilog2(x: BigInt): UInt;
+    /// Return the floor of the base-10 logarithm of the absolute value.
+    public ilog10(x: BigInt): UInt;
+};
+
+/// Decimal parsing for arbitrary-precision integers.
+given BigInt: Parseable {
+    /// Parse a decimal integer, accepting signs and digit separators.
+    public parse(s: String): Result[BigInt];
+};
+
+/// Radix parsing for arbitrary-precision integers.
+given BigInt: RadixParseable {
+    /// Parse `s` in radix 2..36.
+    public parse_radix(s: String, radix: UInt): Result[BigInt];
+};
+
+/// Decimal formatting for arbitrary-precision integers.
+given BigInt: ToString {
+    /// Return the canonical lowercase decimal representation.
+    public to_string(self): String;
+};
+
 /// `Numeric` for `Float64`: absolute value by clearing the sign bit.
 given Float64: Numeric {};
 
