@@ -1,6 +1,6 @@
 # Koral 标准库能力规划
 
-> **Status**：P0/P1 completed；post-P1 API extensions implemented and stabilized；P2 in progress · 2026-12-13
+> **Status**：P0/P1 completed；post-P1 extensions stabilized；P2 core completed · 2026-12-13
 > **范围**：标准库面向 Go / Python 式“自带电池”目标的能力边界、成熟度判据与 P0–P2 顺序。
 > **对应实现**：[std-capability-implementation.md](../implementation/std-capability-implementation.md)
 >（P0 的 PR-0–PR-6 已收口；自动 manifest/prose 校验与自动准入闸门延期，后续公开面仍独立审核）。
@@ -18,8 +18,8 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 
 本页保留 P0/P1 的规划依据，但状态已经从提案变为实施记录：
 
-- `std` manifest 当前有 25 个 module entry，`std/` 有 197 个 `.koral` 源文件；
-  25 个生成 API 页均由 `koral_doc --check` 钉住。
+- `std` manifest 当前有 26 个 module entry，`std/` 有 202 个 `.koral` 源文件；
+  26 个生成 API 页均由 `koral_doc --check` 钉住。
 - P0 API-1 至 P0.6 已完成：系统错误统一、泛型 `Task[T]` / `Thread[T]`、
   `TaskScope`、`std/testing`、`std/cli`、codec 契约审计、文档与验证治理。
 - `std/io.Reader.read_all_limited(max_bytes:)` 提供统一的有界读取语义：超过限额返回
@@ -54,7 +54,7 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 - `std/net` 已覆盖 DNS、TCP、UDP、Unix socket、地址与超时；`std/async` / `std/sync` 已覆盖
   足栈虚拟线程、channel、锁、原子量、并发容器与任务池。
 - `std/text`、`std/time`、`std/math`、`std/json` 已覆盖较深的文本、时间、数学与动态 JSON 能力。
-- 历史基线时 API 文档有 19 个模块页；当前 25 个页面仍由
+- 历史基线时 API 文档有 19 个模块页；当前 26 个页面仍由
   `toolchain/doc --check` 做逐字节过期检查。
 - `scripts/verify.sh` 已包含双编译器、运行时竞态、栈、调度、网络 reactor 与样例冒烟验证。
 
@@ -65,15 +65,15 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 
 | 能力层 | 当前判断 | 主要缺口 |
 |---|---|---|
-| 核心数据与文本 | 强 | Unicode 规范化 / casefold、完整 Unicode regex 类仍有限 |
+| 核心数据与文本 | 强 | root std 已补齐高频 Rune 分类与 `String.is_blank`；normalization/casefold/Unicode regex property 暂缓 |
 | 系统 IO / OS / proc | 强 | API-1 已统一系统错误；net resolver 亦返回结构化错误 |
 | 并发运行时 | 强 | `Task[T]` / `Thread[T]`、typed result、multi-waiter 与 `TaskScope` 已完成；统一 cancel/TaskLocal 仍未纳入 |
 | socket 网络 | 强 | deadline DNS、TCP/Unix/UDP 与 reactor 已可组合 |
 | 应用网络 | P1 + 扩展已实施 | URL/IDNA、TLS client/server、HTTP/1.1 client/server、redirect/cookie/proxy、router/middleware、MIME/multipart 已落地；HTTP/2、WebSocket 等仍暂缓 |
-| 数据格式 | P1/P2 已增强 | JSON、CSV、Base64、Hex streaming 与统一错误位置/限额已落地；gzip/deflate 已落地，归档与配置格式仍缺 |
+| 数据格式 | P1/P2 已增强 | JSON、CSV、Base64、Hex streaming 与 gzip/deflate 已落地；窄面 TOML 已落地；归档暂缓 |
 | 密码学 | P1 最小集合已实施 | SHA-256、HMAC-SHA-256、常量时间比较与安全 TLS backend；其余算法暂不扩面 |
 | 开发者体验 | 已补齐核心 | `std/testing`、`std/cli`、结构化日志与全链验证已落地；benchmark/trace/metrics 仍属 P2 |
-| 扩展类型 | 部分缺失 | `std/compress` 已落地；BigInt / Decimal / Rational、归档与配置格式仍缺 |
+| 扩展类型 | P2 收口 | `std/compress`、BigInt、TOML 与 root Unicode 高频面已落地；Decimal/Rational/归档不进当前 std |
 
 ## 目标
 
@@ -360,7 +360,7 @@ P0 启动时手写文档仍写 14 个模块，`sha256sum` 仍把已存在的 std
 **完成条件**
 
 - P0 当时的 19 个生成 API 页通过 `koral_doc --self-test` / `--check`；
-  P1 及后续扩展增加模块后，当前 25 个生成 API 页继续通过同一门禁并由 manifest 人工核对。
+  P1、post-P1 与 P2 增量完成后，当前 26 个生成 API 页继续通过同一门禁并由 manifest 人工核对。
 - 样本头注、能力记录与当前 reactor / stdin 能力一致。
 - 新模块的 API、组合样例与跨平台语义作为人工 API 审核项；自动闸门延期。
 
@@ -530,21 +530,21 @@ P1 纵向链路已稳定，P2 按下面的组合价值和依赖顺序推进：
 
 | 优先级 | 能力 | 当前状态 | 下一步 / 成熟度要求 |
 |---|---|---|---|
-| P2-A | TOML | 缺失 | 最小 `TomlValue` / `TomlError(position)` / parse-render API；先找到两个真实配置消费者 |
-| P2-A | tar / zip | 缺失 | 先 tar，zip 复用 `std/compress`；冻结路径穿越、权限、symlink、总输出限额 |
-| P2-A | BigInt | 缺失 | 先加入精确整数与 Parseable/ToString/arith/bitwise；再由真实场景决定 Decimal/Rational |
-| P2-B | Unicode normalization / casefold / regex properties | 缺失 | 建立 `std/text` Unicode policy 与稳定 Unicode version；locale 单独审查 |
-| P2-B | metrics / trace span / exporter | 缺失 | 复用显式 sink/exporter 模式，不引入隐式 global/TaskLocal context |
+| P2-A | BigInt | 已实施 | `std/math.BigInt`：Parse/Radix、arith/bitwise、Integer/Hash/Ord、checked native conversion |
+| P2-A | TOML | 已实施 | 独立 `std/toml`；整块 parse/render、typed error、limits，无 builder/streaming |
+| P2-A | root Unicode 高频面 | 已实施 | Rune category-group predicates 与 `String.is_blank`；保持 simple case mapping |
+| P2-B | Unicode normalization / casefold / regex properties | 暂缓 | 只有真实 normalization/search consumer 出现后再设计 `std/unicode` |
+| P2-C | tar / zip / archive | 不进当前 std | 依赖路径安全、权限、symlink、Zip64/encryption 等专门归档域；优先外部包 |
+| P2-C | metrics / trace span / exporter | 不进当前 std | 属 observability 生态协议；现有 `LogSink` / `Writer` 可作实现边界 |
 | P2-C | benchmark report / comparison | 当前跳过 | 性能基线决定后再设计结构化结果与跨运行比较；当前不启动该 API |
 | P2-C | file watch / event notification | 待需求 | 仅在现有 poller 可复用且有跨平台事件语义时设计；包含 overflow/rename/close |
-| P2-C | Decimal / Rational | 待需求 | 依赖精度、scale、rounding、转换与真实消费者，不与 BigInt 同 PR 冻结 |
+| P2-C | Decimal / Rational | 暂缓 | 不是通用 std 基础；只有业务精度/rounding consumer 明确后再议 |
 | P2-C | YAML / XML / locale | 暂缓 | 只在工具链或样例出现至少两个独立需求后审查 |
 
-`std/compress` 已完成 API 与 macOS/Linux zlib 实现，但 Windows 目前显式
-`Unsupported`；因此 gzip/deflate 不计为三平台 M2，tar/zip 的跨平台规划也不能绕开
-这一边界。`std/tls` server/client-certificate API 同理按当前 backend parity 判断，
-不能仅以类型可编译替代目标平台 runtime 验证。性能基线与 benchmark API 在当前阶段
-均不阻塞 P2-A 的 TOML、归档、BigInt。
+P2 的当前公开实施已收口为 BigInt、TOML 与 root Unicode 高频面。`std/compress`
+仍按 Windows `Unsupported` 单独判断平台成熟度；`std/tls` server/client-certificate
+API 同理需要目标平台 runtime 验证。性能基线与 benchmark API 不阻塞已完成的
+P2 实施。archive、Decimal/Rational、observability 不再占用当前 std 规划位。
 
 P2 不按包名照搬 Python。一个包只有在 Koral 的真实样例或工具链至少形成两个使用场景后，
 才提升到 std。
@@ -785,7 +785,8 @@ Koral 应先通过 HTTP/HTTPS 纵向链路建立 API 设计反馈，再扩张 P2
 ## 实施
 
 P0 与 P1-A/P1-B 已完成；post-P1 TLS/HTTP/codec/URL/MIME 扩展也已完成 API
-stabilization。本文继续承载 P2 状态与已完成阶段的入口。
+stabilization；收缩后的 P2（BigInt、TOML、root Unicode 高频面）已实施并完成
+API stabilization。本文继续承载 P2 状态与后续需求驱动提案入口。
 PR-0–PR-6 是已实施或已明确延期并收口的 P0 项；P1 的 URL、TLS、HTTP、JSON、
 log、crypto 与 MIME 已通过独立 API 审核、实现、stabilization 与验证。
 后续公开面仍按独立 API 审核实施，不从既有 API 隐式夹带其它公开面。

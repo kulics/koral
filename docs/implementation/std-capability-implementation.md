@@ -140,6 +140,54 @@ rounding，有限浮点范围为 ±1.7976931348623157e308、最小非零幅度�
 truncated / trailing input、UTF-8 byte position、depth/byte/string limit、short
 read/write、原始 IO error、finish/idempotence/into_inner/Drop semantics。
 
+## P2 `std/toml`
+
+`std/toml` 提供窄的 whole-document API：immutable `TomlValue`、
+validated `TomlDateTime`、结构化 `TomlError` / `TomlErrorKind`、immutable
+`TomlOptions` 与 `parse_toml` / `parse_with_options` / `to_toml`。公开构造或
+解析可能失败的配置与日期时间只通过 `Result` 入口；错误字段为 protected，
+只暴露只读 accessor。值树使用 `FrozenList` / `FrozenDict`，解析结果始终是
+table root；不提供 builder、Reader/Writer 或增量 stream API。
+
+parser 按 TOML v1 value grammar 处理 basic/literal/multiline string、array、
+inline table、signed 64-bit integer、IEEE-754 float、四种 date/time 形式、
+dotted key、table 与 array-of-tables。重复 key、dotted definition 与 table /
+value / array-table 冲突不会被合并或覆盖。选项分别限制整包 UTF-8 bytes、
+结构深度和单段 decoded key bytes；所有格式与限额错误保留原始 byte
+position。渲染器只接受 table root，按 key 的 bytewise lexicographic order
+输出 canonical TOML；`inf` / `nan` 及其有符号形式按 TOML spelling 保留。
+
+当前没有把 TOML 接入任何 toolchain consumer。manifest/config consumer
+迁移与第二个真实消费者仍是后续工作，不属于本次 API。
+
+## P2 `std/math.BigInt`
+
+`std/math` 增加 immutable sendable `BigInt`。内部 little-endian 30-bit limb
+storage 保持 protected，不暴露 byte/limb 表示。公开面覆盖
+`from_int` / `from_uint`、`Parseable`、`RadixParseable`、radix 2–36 rendering、
+`Option[Int]` / `Option[UInt]` checked conversion、sign/bit length、精确
+`Eq` / `Ord` / `Hash`、`Zero` / `One`、Integer arithmetic、GCD/LCM/pow/log、
+以及 infinite two's-complement `& | ^ !`、shift 语义。
+
+BigInt 不实现 `BinaryInteger`：rotate、fixed-width zero count、byte swap 等要求
+固定宽度，任意精度整数没有稳定定义。`/` 向零截断，`%` 与被除数同号；零
+除数沿用 primitive integer 的 panic 契约。out-of-range native conversion 返回
+`None`，不把值域不匹配伪装成可包装 error。
+
+## P2 root Unicode 高频面
+
+root `std` 只扩高频分类，不新建 `std/unicode`。`Rune` 增加 `is_letter` /
+`is_mark` / `is_number` / `is_punctuation` / `is_symbol` /
+`is_separator` / `is_titlecase` / `is_cased` / `is_printable`，`String`
+增加 `is_blank`。所有 predicate 共用同一 runtime-generated Unicode property
+table，与既有 `is_alphabetic` / `is_numeric` / `is_uppercase` /
+`is_lowercase` 保持一致。
+
+现有 `to_lowercase` / `to_uppercase` 继续是 simple one-codepoint mapping，
+不改变兼容性。normalization、case fold、script/category/property data API、
+regex `\\p{...}` / `\\P{...}`、segmentation、locale/collation 明确保留为
+future `std/unicode` / consumer-driven extension，不进入本次 root API。
+
 ## P1 structured logging
 
 `std/log` 冻结结构化事件值 `LogLevel`、`LogValue`、`LogRecord` 与
