@@ -594,10 +594,11 @@ public trait sendable LogSink {
     write(self, record: LogRecord): Result[Void];
 };
 
-public type mutable Logger;
+public type unsafe sendable mutable Logger;
 
 given Logger {
-    public new[S: LogSink](sink: S, level: LogLevel = .Info()): Logger;
+    public new(sink: LogSink, level: LogLevel = .Info()): Logger;
+    public is_enabled(self, level: LogLevel): Bool;
     public log(
         self,
         level: LogLevel,
@@ -606,9 +607,9 @@ given Logger {
     ): Result[Void];
 };
 
-public type mutable JsonLineLogSink[W: Writer];
+public type unsafe sendable mutable JsonLineLogSink[W: Writer];
 
-given[W: Writer] JsonLineLogSink[W]: LogSink {
+given[W: Writer and sendable] JsonLineLogSink[W]: LogSink {
     public write(self, record: LogRecord): Result[Void];
 };
 
@@ -616,7 +617,7 @@ given[W: Writer] JsonLineLogSink[W] {
     public new(into: W): JsonLineLogSink[W];
 };
 
-public type mutable StderrLogSink;
+public type unsafe sendable mutable StderrLogSink;
 
 given StderrLogSink: LogSink {
     public write(self, record: LogRecord): Result[Void];
@@ -627,8 +628,21 @@ given StderrLogSink {
 };
 ```
 
-首版不做全局 logger、TaskLocal、异步日志队列、采样、动态 filter、trace/metrics 集成。请求
-context 由服务端 handler 显式转成 `fields`。
+`Logger` 保持非泛型，构造参数持有 sendable `LogSink` trait object；`JsonLineLogSink`
+要求 writer 本身也 sendable，constructor 与 `LogSink` conformance 保持同一约束。
+`Logger.is_enabled` 使用固定最低
+level；`log` 在生成 timestamp、冻结 `fields` 或调用 sink/serialization 之前应用同一
+filter。
+
+P1 logging wire format 在此冻结：`Logger.log` 生成的 record timestamp 使用
+`DateTime.now_utc()`；sink 只编码 record 中已提供的 timestamp，不修改或重新生成它。JSON object
+顶层顺序固定为 `event`、`fields`、`level`、`timestamp`；field key 按 String bytewise
+顺序排序；非有限 `Float64`（NaN、±Infinity）编码为 JSON `null`；每条 JSONL record
+由且仅由一个 LF byte 结束。
+
+首版不提供 global logger、TaskLocal logger、async sink/queue、text sink、scope、
+采样、动态 filter 或 trace/metrics 集成。请求 context 由服务端 handler 显式转成
+`fields`。
 
 ## P1-B：非阻塞扩展
 

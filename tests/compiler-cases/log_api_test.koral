@@ -64,6 +64,14 @@ let main(): Int = {
         ),
         level = LogLevel.Warn(),
     );
+    assert(not filtered_logger.is_enabled(LogLevel.Trace()), "trace filter");
+    assert(not filtered_logger.is_enabled(LogLevel.Debug()), "debug filter");
+    assert(not filtered_logger.is_enabled(LogLevel.Info()), "info filter");
+    assert(filtered_logger.is_enabled(LogLevel.Warn()), "warn minimum enabled");
+    assert(filtered_logger.is_enabled(LogLevel.Error()), "error enabled");
+    if filtered_logger.is_enabled(LogLevel.Debug()) then {
+        assert(false, "disabled branch must skip field snapshot work");
+    };
     filtered_logger.log(LogLevel.Debug(), "hidden", Dict[String, LogValue].new()).unwrap(
     );
     filtered_logger.log(LogLevel.Error(), "visible", Dict[String, LogValue].new()).unwrap(
@@ -81,6 +89,26 @@ let main(): Int = {
         "stderr filtered",
         Dict[String, LogValue].new(),
     ).unwrap();
+
+    let filtered_failure = Logger.new(
+        JsonLineLogSink[TestLogWriter].new(
+            TestLogWriter(ByteBuffer.new(), 4096, true, false),
+        ),
+        level = LogLevel.Warn(),
+    );
+    filtered_failure.log(
+        LogLevel.Info(),
+        "must not serialize or write",
+        Dict[String, LogValue].new(),
+    ).unwrap();
+    assert(
+        filtered_failure.log(
+            LogLevel.Warn(),
+            "enabled event reaches sink",
+            Dict[String, LogValue].new(),
+        ).unwrap_error().message() == "log write failed",
+        "enabled event retains sink failure",
+    );
     println("log filtering ok");
 
     let shared_storage = ByteBuffer.new();

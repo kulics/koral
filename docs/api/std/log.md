@@ -24,9 +24,17 @@ public trait sendable LogSink {
 ## Types
 ```koral
 /// A level-filtering logger that snapshots structured fields.
+///
+/// Logger is non-generic and holds a sendable LogSink trait object. Filtering
+/// precedes UTC timestamp creation and field snapshotting. This P1 API provides
+/// no global or TaskLocal logger, async sink or queue, text sink, or scope.
 public type unsafe sendable mutable Logger;
 
 /// A synchronized JSON Lines sink over a caller-provided writer.
+///
+/// JSON encoding uses deterministic `event`, `fields`, `level`, `timestamp`
+/// order. Field keys are bytewise sorted, non-finite Float64 values become JSON
+/// `null`, and exactly one LF terminates each record.
 public type unsafe sendable mutable JsonLineLogSink[W: Writer];
 
 /// A JSON Lines sink writing to the process standard error stream.
@@ -61,12 +69,14 @@ public type sendable LogRecord(public level: LogLevel, public event: String, pub
 given Logger {
     /// Construct a logger that emits records at `level` or a higher severity.
     public new(sink: LogSink, level: LogLevel = .Info()): Logger;
+    /// Return whether `level` meets this logger's fixed minimum severity.
+    public is_enabled(self, level: LogLevel): Bool;
     /// Snapshot explicit fields and emit one event unless filtering suppresses it.
     public log(self, level: LogLevel, event: String, fields: Dict[String, LogValue]): Result[Void];
 };
 
 /// Constructs JSON Lines sinks.
-given[W: Writer] JsonLineLogSink[W] {
+given[W: Writer and sendable] JsonLineLogSink[W] {
     /// Wrap a Writer and flush it after every encoded record.
     public new(into: W): JsonLineLogSink[W];
 };

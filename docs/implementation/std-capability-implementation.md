@@ -118,14 +118,17 @@ read/write、原始 IO error、finish/idempotence/into_inner/Drop semantics。
 ## P1 structured logging
 
 `std/log` 冻结结构化事件值 `LogLevel`、`LogValue`、`LogRecord` 与
-sendable `LogSink`。`Logger` 使用固定最低 level，过滤发生在 timestamp 和
-field snapshot 之前；接受的事件先把传入 `Dict` 拷贝成 immutable
-`FrozenDict`，因此 sink 不保留可变调用方状态。
+sendable `LogSink`。`Logger` 保持非泛型并持有 sendable `LogSink` trait
+object，使用固定最低 level。`Logger.is_enabled` 对外复用同一
+level predicate，`log` 在 UTC timestamp、field snapshot 或 sink/serialization
+之前过滤；接受的事件先把传入 `Dict` 拷贝成 immutable `FrozenDict`，
+因此 sink 不保留可变调用方状态。
 
 `JsonLineLogSink[W: Writer]` 在每条 record 后 flush。编码顺序固定为
 `event`、`fields`、`level`、`timestamp`，field key 按 String 的 bytewise
 顺序排序；字符串按 JSON 规则逐 byte escape，非有限 Float64 输出 JSON
-`null`。sink 持有的 mutex 覆盖 `write_all` 的全部短写与 flush，多个
+`null`，每条 JSONL record 精确追加一个 LF。timestamp 由
+`DateTime.now_utc()` 生成。sink 持有的 mutex 覆盖 `write_all` 的全部短写与 flush，多个
 handle 间共享状态，完整 line 不会互相穿插。底层 write/flush Error 原样
 传播，不改写成日志错误或静默丢弃。
 
@@ -139,8 +142,8 @@ Writer 只通过 state 内的 mutex 访问。`StderrLogSink` 的所有 `new` han
 HTTP server loopback test 是首个真实消费者：handler 从 `HttpServerRequest`
 和其 request accessor 显式放入 `method`、`path`、`request_id`、`peer`，不读取
 TaskLocal。并发日志测试覆盖共享 sink、短写、line 完整性、level filter、
-JSON escaping 和 write/flush error propagation。本实现不包含 global
-logger、TaskLocal、metrics、tracing、异步 queue、采样或动态 filter。
+JSON escaping 和 write/flush error propagation。P1 不包含 global logger、TaskLocal、async sink/queue、text sink、logging
+scope、metrics、tracing、采样或动态 filter。
 
 ## P1-B `std/crypto`
 

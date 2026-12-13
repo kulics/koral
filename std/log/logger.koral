@@ -3,6 +3,10 @@ using "std/io" { Stderr, Writer, stderr };
 using "std/sync" { Mutex };
 using "std/time" { DateTime };
 /// A level-filtering logger that snapshots structured fields.
+///
+/// Logger is non-generic and holds a sendable LogSink trait object. Filtering
+/// precedes UTC timestamp creation and field snapshotting. This P1 API provides
+/// no global or TaskLocal logger, async sink or queue, text sink, or scope.
 public type unsafe sendable mutable Logger(
     protected sink: LogSink,
     protected level: LogLevel,
@@ -15,6 +19,10 @@ given Logger {
     public new(sink: LogSink, level: LogLevel = .Info()): Logger =
         Logger(sink, level, Mutex.new());
 
+    /// Return whether `level` meets this logger's fixed minimum severity.
+    public is_enabled(self, level: LogLevel): Bool =
+        log_level_rank(level) >= log_level_rank(self.level);
+
     /// Snapshot explicit fields and emit one event unless filtering suppresses it.
     public log(
         self,
@@ -22,7 +30,7 @@ given Logger {
         event: String,
         fields: Dict[String, LogValue],
     ): Result[Void] = {
-        if log_level_rank(level) < log_level_rank(self.level) then {
+        if not self.is_enabled(level) then {
             return Result[Void].Ok({});
         };
         let record = LogRecord(level, event, fields.to_frozen_dict(), DateTime.now_utc());
