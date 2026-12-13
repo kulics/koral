@@ -1,0 +1,210 @@
+using "std" { ... };
+using "std/compress" {
+    CompressionErrorKind,
+    CompressionOptions,
+    DeflateDecoder,
+    DecompressionOptions,
+    GzipDecoder,
+};
+using "std/io" { Reader };
+using "std/text" { Parseable };
+
+/// A supported HTTP Content-Encoding token.
+public type sendable ContentEncoding {
+    Gzip(),
+    Deflate(),
+    Identity(),
+};
+
+/// Compatibility name for the HTTP-specific content-coding type.
+public type HttpContentEncoding = ContentEncoding;
+
+/// Parse one HTTP Content-Encoding token without silently accepting aliases.
+given ContentEncoding: Parseable {
+    /// Parse an exact supported HTTP content-coding token.
+    public parse(value: String): Result[ContentEncoding] = {
+        let normalized = trim_http_ows(value).to_ascii_lowercase();
+        if normalized == "gzip" then {
+            return Result[ContentEncoding].Ok(ContentEncoding.Gzip());
+        };
+        if normalized == "deflate" then {
+            return Result[ContentEncoding].Ok(ContentEncoding.Deflate());
+        };
+        if normalized == "identity" then {
+            return Result[ContentEncoding].Ok(ContentEncoding.Identity());
+        };
+        return Result[ContentEncoding].Error(
+            compression_http_error(
+                "unsupported HTTP Content-Encoding: " + normalized,
+            ),
+        );
+    };
+};
+
+/// Render a supported content-coding as its HTTP token.
+given ContentEncoding: ToString {
+    /// Return the canonical lowercase HTTP content-coding token.
+    public to_string(self): String = when self in {
+        .Gzip() then "gzip",
+        .Deflate() then "deflate",
+        .Identity() then "identity",
+    };
+};
+
+/// Immutable response-decompression and output-ceiling policy.
+public type sendable HttpDecompressionConfig(
+    protected enabled_value: Bool,
+    protected max_decoded_bytes_value: Int,
+);
+
+/// Build immutable HTTP response-decompression policies.
+given HttpDecompressionConfig {
+    /// Opt in to transparent gzip/deflate decoding with a bounded output size.
+    public new(
+        max_decoded_bytes: Int = 67108864,
+    ): Result[HttpDecompressionConfig] = if max_decoded_bytes < 0 then
+        Result[HttpDecompressionConfig].Error(
+            http_error(
+                HttpErrorKind.BodyLimit(),
+                "configure response decompression",
+                "decoded byte limit cannot be negative",
+            ),
+        )
+    else Result[HttpDecompressionConfig].Ok(
+        HttpDecompressionConfig(true, max_decoded_bytes),
+    );
+
+    /// Whether transparent response decoding is enabled.
+    public enabled(self): Bool = self.enabled_value;
+    /// Return the maximum decoded response bytes.
+    public max_decoded_bytes(self): Int = self.max_decoded_bytes_value;
+
+    /// Disable transparent decoding without changing the limit.
+    public with_enabled(self, enabled: Bool): HttpDecompressionConfig =
+        HttpDecompressionConfig(enabled, self.max_decoded_bytes_value);
+
+    /// Set the maximum bytes returned after all Content-Encoding layers.
+    public with_max_decoded_bytes(self, bytes: Int): Result[HttpDecompressionConfig] = {
+        if bytes < 0 then {
+            return Result[HttpDecompressionConfig].Error(
+                http_error(
+                    HttpErrorKind.BodyLimit(),
+                    "configure response decompression",
+                    "decoded byte limit cannot be negative",
+                ),
+            );
+        };
+        return Result[HttpDecompressionConfig].Ok(
+            HttpDecompressionConfig(self.enabled_value, bytes),
+        );
+    };
+
+    /// Value used for the automatic Accept-Encoding request field.
+    public accept_encoding(self): String =
+        if self.enabled_value then "gzip, deflate" else "identity";
+};
+
+protected let compression_http_error(detail: String): HttpError =
+    http_error(HttpErrorKind.BodyLimit(), "decode response body", detail);
+
+/// Adapt an owned read closure to the generic compression Reader APIs.
+protected type mutable HttpCompressedReader(
+    protected read_fn: ([]mutable UInt8) -> Result[Int],
+);
+
+given HttpCompressedReader: Reader {
+    /// Read the next bytes from the owned HTTP decoding closure.
+    public read(self, into: []mutable UInt8 =): Result[Int] = self.read_fn(into);
+};
+
+/// Parse every Content-Encoding field, preserving application order.
+protected let http_content_encodings(
+    headers: HttpHeaders,
+): Result[List[ContentEncoding]] = {
+    let encodings = List[ContentEncoding].new();
+    for value in headers.get_all("Content-Encoding") then {
+        for raw in value.split(",") then {
+            let token = trim_http_ows(raw);
+            if token.is_empty() then {
+                return Result[List[HttpContentEncoding]].Error(
+                    compression_http_error("empty HTTP Content-Encoding token"),
+                );
+            };
+            encodings.push(ContentEncoding.parse(token) or return);
+        };
+    };
+    return Result[List[ContentEncoding]].Ok(encodings);
+};
+
+/// HTTP message body content-decoding operations.
+given HttpBody {
+    /// Decode all supported Content-Encoding layers in reverse application order.
+    ///
+    /// The returned body owns the complete reader chain and therefore retains
+    /// the source connection until decoding reaches EOF. Unknown encodings and
+    /// malformed or trailing compressed data are errors, never passthrough.
+    public compressed(
+        self,
+        headers: HttpHeaders,
+        config: HttpDecompressionConfig,
+    ): Result[HttpBody] = {
+        if not config.enabled() then {
+            return Result[HttpBody].Ok(self);
+        };
+        let encodings = http_content_encodings(headers) or return;
+        if encodings.is_empty() then {
+            return Result[HttpBody].Ok(self);
+        };
+        let mutable read_fn: ([]mutable UInt8) -> Result[Int] =
+            (into) => self.read(into = into);
+        let mutable mutable_layers = 0;
+        let mutable first_decoding_index = -1;
+        let mutable encoding_index = 0;
+        for encoding in encodings then {
+            if not encoding is .Identity() then {
+                mutable_layers += 1;
+                if first_decoding_index < 0 then {
+                    first_decoding_index = encoding_index;
+                };
+            };
+            encoding_index += 1;
+        };
+        if mutable_layers == 0 then {
+            return Result[HttpBody].Ok(self);
+        };
+        let mutable index = encodings.count();
+        while index > 0 then {
+            index -= 1;
+            let limit = if index == first_decoding_index
+                then config.max_decoded_bytes()
+                else Int.max_value();
+            let options = DecompressionOptions.new(
+                max_output_bytes = limit,
+            ) or return;
+            let current = HttpCompressedReader(read_fn);
+            when encodings[index] in {
+                .Gzip() then {
+                    let decoder = GzipDecoder[HttpCompressedReader].new(
+                        current,
+                        options = options,
+                    ) or return;
+                    read_fn = (into) => decoder.read(into = into);
+                },
+                .Deflate() then {
+                    let decoder = DeflateDecoder[HttpCompressedReader].new(
+                        current,
+                        options = options,
+                    ) or return;
+                    read_fn = (into) => decoder.read(into = into);
+                },
+                .Identity() then {},
+            };
+        };
+        return Result[HttpBody].Ok(
+            HttpBody.from_reader(
+                HttpCompressedReader(read_fn),
+                content_length = Option[Int].None(),
+            ),
+        );
+    };
+};

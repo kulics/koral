@@ -18,8 +18,8 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 
 本页保留 P0/P1 的规划依据，但状态已经从提案变为实施记录：
 
-- `std` manifest 当前有 24 个 module entry，`std/` 有 184 个 `.koral` 源文件；
-  24 个生成 API 页均由 `koral_doc --check` 钉住。
+- `std` manifest 当前有 25 个 module entry，`std/` 有 197 个 `.koral` 源文件；
+  25 个生成 API 页均由 `koral_doc --check` 钉住。
 - P0 API-1 至 P0.6 已完成：系统错误统一、泛型 `Task[T]` / `Thread[T]`、
   `TaskScope`、`std/testing`、`std/cli`、codec 契约审计、文档与验证治理。
 - `std/io.Reader.read_all_limited(max_bytes:)` 提供统一的有界读取语义：超过限额返回
@@ -48,7 +48,7 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 - `std/net` 已覆盖 DNS、TCP、UDP、Unix socket、地址与超时；`std/async` / `std/sync` 已覆盖
   足栈虚拟线程、channel、锁、原子量、并发容器与任务池。
 - `std/text`、`std/time`、`std/math`、`std/json` 已覆盖较深的文本、时间、数学与动态 JSON 能力。
-- 历史基线时 API 文档有 19 个模块页；当前 24 个页面仍由
+- 历史基线时 API 文档有 19 个模块页；当前 25 个页面仍由
   `toolchain/doc --check` 做逐字节过期检查。
 - `scripts/verify.sh` 已包含双编译器、运行时竞态、栈、调度、网络 reactor 与样例冒烟验证。
 
@@ -354,7 +354,7 @@ P0 启动时手写文档仍写 14 个模块，`sha256sum` 仍把已存在的 std
 **完成条件**
 
 - P0 当时的 19 个生成 API 页通过 `koral_doc --self-test` / `--check`；
-  P1 增加模块后，当前 24 个生成 API 页继续通过同一门禁并由 manifest 人工核对。
+  P1 及后续扩展增加模块后，当前 25 个生成 API 页继续通过同一门禁并由 manifest 人工核对。
 - 样本头注、能力记录与当前 reactor / stdin 能力一致。
 - 新模块的 API、组合样例与跨平台语义作为人工 API 审核项；自动闸门延期。
 
@@ -483,17 +483,17 @@ HTTP/1.1 client/server、`std/json` token streaming 与 `std/log`。
 | HTTPS JSON client | 已满足 | `HttpClient` 已组合 deadline DNS、TLS client、HTTP body 与 JSON streaming |
 | 并发 HTTP server + 结构化日志 | 已满足 | `HttpServer` / `HttpRouter` 已提供并发 HTTP/1.1 服务，日志字段由 handler 显式传入 |
 | HTTP redirect response | 已满足 | `HttpResponse.redirect` 可构造合法 Location/3xx response |
-| HTTP client 自动 redirect | 明确未进入 P1 | 需要独立设计 `RedirectPolicy`，包括跨 origin、method/body 变化、循环和最大跳转 |
-| Cookie / Set-Cookie value | 已满足 | `std/mime` 已实现值解析与渲染 |
-| CookieJar / 自动读写 cookie | 明确未进入 P1 | 需要独立 policy、origin 匹配、过期与安全属性语义 |
-| gzip/deflate HTTP decoding | 明确未进入 P1 | 先在 P2 的 `std/compress` 建立 Reader/Writer API，再由 HTTP 组合 |
-| TLS server / HTTPS server / mTLS | 明确未进入 P1 | P1 只承诺 TLS client；服务端需独立的证书、私钥、acceptor 与客户端认证 API |
-| TLS client certificate / session reuse | 明确未进入 P1 | 不隐式并入 client API，后续由具体消费者与平台 backend 能力驱动 |
-| CSV streaming | 明确延期 | `parse_csv` / `to_csv` 已可用；`CsvReader` / `CsvWriter` 等待 dialect 与大输入消费者 |
-| path parameter / wildcard / middleware | 明确未进入 P1 | `HttpRouter` 只冻结 exact method + exact literal path，避免提前框架化 |
-| proxy | 明确未进入 P1 | `HttpClientConfig` 当前不承诺 proxy discovery、auth 或 bypass policy |
-| MIME RFC 2231 / MIME sniffing | 明确延期 | 当前 value parser 与 multipart 已完成；extended parameter/sniffing 等独立标准需求再审查 |
-| URL IDNA / 自动 canonicalization | 明确未进入 P1 | URL 首版保留 encoded component；IDNA 与 canonicalization 不做隐式转换 |
+| HTTP client 自动 redirect | 已实施（post-P1） | `RedirectPolicy` 固定 Disabled / SameOrigin / CrossOrigin、body replay 与 secret stripping |
+| Cookie / Set-Cookie value | 已实施（归属调整） | canonical type 与唯一 parser 归 `std/http`；`std/mime` 不再重复导出 |
+| CookieJar / 自动读写 cookie | 已实施（post-P1） | bounded jar、domain/path/secure/expiry/SameSite、显式 site URL |
+| gzip/deflate HTTP decoding | 已实施（post-P1） | `std/compress` streaming codec 与 explicit-opt-in HTTP decoding |
+| TLS server / HTTPS server / mTLS | 已实施（post-P1） | `TlsAcceptor`、identity、mTLS、`HttpServer.bind_tls` |
+| TLS client certificate / session reuse | 已实施（post-P1） | client identity、cache/ticket policy；不支持的平台显式返回 `Unsupported` |
+| CSV streaming | 已实施（post-P1） | `CsvReader` / `CsvWriter`、dialect、limits、stream lifecycle |
+| path parameter / wildcard / middleware | 已实施（post-P1） | pattern routing 与 immutable middleware snapshot |
+| proxy | 已实施（post-P1） | explicit HTTP/HTTPS proxy、Basic/Bearer、TLS policy、bypass |
+| MIME RFC 2231 / MIME sniffing | 已实施（post-P1） | extended/continuation parameter 与 byte-sniff API |
+| URL IDNA / 自动 canonicalization | IDNA 已实施；自动 canonicalization 仍舍弃 | IDNA conversion 保持显式，不改变 URL equality 或存储 spelling |
 
 因此，P1 当前需要收口的是实现记录与状态同步，不再把上述明确延期项反复列为“P1
 缺失”。P1 API 的下一次扩展必须按单项公开 API 提案处理，而不是从既有模块名隐式扩面。
@@ -514,7 +514,7 @@ entry file 负责完整 local closure；package-local sharing 使用 `protected`
 
 在 P1 纵向链路稳定后补充：
 
-- gzip/deflate、tar、zip；
+- gzip/deflate 已实施；继续补 tar、zip；
 - TOML 优先，随后按真实需求评估 YAML / XML；
 - BigInt、Decimal / Rational；
 - Unicode normalization / casefold、regex Unicode property、locale；

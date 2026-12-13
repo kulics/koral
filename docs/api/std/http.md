@@ -17,6 +17,22 @@ Import the module with `using "std/http" { ... };`.
 
 ## Types
 ```koral
+/// A structured Cookie or Set-Cookie parsing failure.
+public type sendable CookieError;
+
+/// A supported HTTP Content-Encoding token.
+public type sendable ContentEncoding {
+    Gzip(),
+    Deflate(),
+    Identity(),
+};
+
+/// Compatibility name for the HTTP-specific content-coding type.
+public type HttpContentEncoding = ContentEncoding;
+
+/// Immutable response-decompression and output-ceiling policy.
+public type sendable HttpDecompressionConfig;
+
 /// A request method, including extension methods represented by a valid HTTP token.
 public type sendable HttpMethod {
     Get(),
@@ -37,6 +53,12 @@ public type sendable HttpStatus;
 /// A mutable, order-preserving collection of HTTP field lines.
 public type mutable HttpHeaders;
 
+/// A single `Cookie` request-header name/value pair.
+public type sendable Cookie;
+
+/// An immutable parsed `Set-Cookie` response-header value.
+public type sendable SetCookie;
+
 /// One-use request or response body. Request bodies stream from their source;
 /// response bodies also own progress toward returning a connection to its pool.
 public type mutable HttpBody;
@@ -56,6 +78,9 @@ public type sendable HttpErrorKind {
     Protocol(),
     HeaderLimit(),
     BodyLimit(),
+    Redirect(),
+    Proxy(),
+    ProxyAuth(),
     ConnectionClosed(),
     ServerClosed(),
     Other(),
@@ -64,14 +89,51 @@ public type sendable HttpErrorKind {
 /// HTTP operation failure with stable classification and diagnostic text.
 public type sendable HttpError;
 
+/// Immutable automatic redirect scope and hop policy.
+public type sendable RedirectPolicy {
+    Disabled(),
+    SameOrigin(max_redirects: Int),
+    CrossOrigin(max_redirects: Int, allow_https_to_http: Bool),
+};
+
+/// Compatibility name for the HTTP redirect policy.
+public type HttpRedirectPolicy = RedirectPolicy;
+
+/// Credentials attached only to an explicitly configured HTTP proxy.
+public type sendable HttpProxyAuth {
+    None(),
+    Basic(username: String, password: String),
+    Bearer(token: String),
+};
+
+/// Immutable HTTP proxy endpoint and authentication policy.
+public type sendable HttpProxyConfig;
+
+/// A bounded, synchronized cookie store suitable for sharing through a client
+/// configuration.
+public type unsafe sendable mutable CookieJar;
+
 /// Immutable HTTP client policy.
 public type sendable HttpClientConfig;
 
 /// Public mutable per-request state supplied to an HTTP server handler.
 public type mutable HttpServerRequest;
 
-/// Exact literal-path, exact-method request router. Route registration is
-/// synchronized; `handler()` captures an immutable route snapshot.
+/// Sendable function used as an HTTP request handler.
+public type HttpHandler = sendable (HttpServerRequest) -> Result[HttpResponse];
+
+/// Sendable middleware wrapping the next handler in the chain.
+public type HttpMiddleware = sendable (HttpHandler, HttpServerRequest) -> Result[HttpResponse];
+
+/// Immutable parsed HTTP route pattern supporting parameters and a terminal
+/// wildcard.
+public type sendable HttpRoutePattern;
+
+/// Immutable path-parameter result produced by matching a route pattern.
+public type sendable HttpRouteMatch;
+
+/// Synchronized request router for exact, parameterized, and wildcard paths.
+/// `handler()` captures immutable route and middleware snapshots.
 public type unsafe sendable mutable HttpRouter;
 
 /// Immutable server parser and timeout policy.
@@ -97,6 +159,10 @@ given HttpBody {
     public from_reader[R: Reader](reader: R, content_length: Option[Int] = .None()): HttpBody;
     /// Return the declared or parsed body length, when framing provides one.
     public content_length(self): Option[Int];
+    /// Whether this body can be recreated without consuming another source.
+    public is_replayable(self): Bool;
+    /// Return a fresh body over the same memory-backed bytes.
+    public replay(self): Result[HttpBody];
     /// Close the body; an unconsumed response connection is discarded.
     public close(self): Result[Void];
 };
@@ -137,6 +203,153 @@ given HttpClient {
     public post_with_timeout(self, url: Url, content_type: String, body: HttpBody, timeout: Duration =): Result[HttpResponse];
 };
 
+/// Inspect cookie parsing diagnostics and source positions.
+given CookieError {
+    /// Return the validation diagnostic.
+    public detail(self): String;
+    /// Return the original header byte offset.
+    public position(self): Int;
+};
+
+/// Expose cookie parsing failures through the standard Error interface.
+given CookieError: Error {
+    /// Return the parsing diagnostic.
+    public message(self): String;
+    /// Cookie syntax failures do not wrap another error.
+    public source(self): Option[Error];
+};
+
+/// Render cookie parsing failures as their diagnostic text.
+given CookieError: ToString {
+    /// Return the parsing diagnostic.
+    public to_string(self): String;
+};
+
+/// Construct and parse request-cookie pairs.
+given Cookie: Parseable {
+    /// Parse one cookie-pair; attributes and additional pairs are rejected.
+    public parse(text: String): Result[Cookie];
+};
+
+/// Construct and inspect request-cookie pairs.
+given Cookie {
+    /// Construct and validate one request-cookie name/value pair.
+    public new(name: String, value: String): Result[Cookie];
+    /// Parse an ordered `Cookie` request header.
+    public parse_header(text: String): Result[List[Cookie]];
+    /// Return the cookie name.
+    public name(self): String;
+    /// Return the unquoted cookie value.
+    public value(self): String;
+};
+
+/// Render one request-cookie pair.
+given Cookie: ToString {
+    /// Render a validated cookie value, quoting it when necessary.
+    public to_string(self): String;
+};
+
+/// Parse and inspect Set-Cookie response values.
+given SetCookie: Parseable {
+    /// Parse and validate one `Set-Cookie` field value.
+    public parse(text: String): Result[SetCookie];
+};
+
+/// Inspect validated Set-Cookie response values.
+given SetCookie {
+    /// Return the cookie name.
+    public name(self): String;
+    /// Return the unquoted cookie value.
+    public value(self): String;
+    /// Return the Domain attribute.
+    public domain(self): Option[String];
+    /// Return the Path attribute.
+    public path(self): Option[String];
+    /// Return the Expires attribute.
+    public expires(self): Option[String];
+    /// Return Max-Age as a checked machine integer.
+    public max_age(self): Option[Int];
+    /// Whether the Secure flag is present.
+    public secure(self): Bool;
+    /// Whether the HttpOnly flag is present.
+    public http_only(self): Bool;
+    /// Whether the Partitioned flag is present.
+    public partitioned(self): Bool;
+    /// Return the validated SameSite attribute text.
+    public same_site(self): Option[String];
+    /// Return any known or extension attribute value by case-insensitive name.
+    ///
+    /// Flag attributes return `.None()` because they have no value. Use the
+    /// dedicated `secure`, `http_only`, or `partitioned` accessors to test them.
+    public attribute(self, name: String): Option[String];
+};
+
+/// Render a validated Set-Cookie field value.
+given SetCookie: ToString {
+    /// Preserve attribute order while safely rendering quoted values.
+    public to_string(self): String;
+};
+
+/// Construct and use a bounded concurrent cookie store.
+given CookieJar {
+    /// Create an empty jar retaining at most `max_cookies` entries.
+    public new(max_cookies: Int = 1024, max_cookies_per_domain: Int = 128): Result[CookieJar];
+    /// Return the number of currently retained cookies after pruning expiry.
+    public count(self): Int;
+    /// Discard all retained cookies.
+    public clear(self): Void;
+    /// Store one `Set-Cookie` value. Invalid or inapplicable values are rejected.
+    public store(self, url: Url, set_cookie: SetCookie): Result[Void];
+    /// Store every `Set-Cookie` field in a response header snapshot.
+    public store_from_headers(self, url: Url, headers: HttpHeaders): Void;
+    /// Store every `Set-Cookie` field in an HTTP response.
+    public store_from_response(self, url: Url, response: HttpResponse): Void;
+    /// Return the Cookie field value for a top-level request.
+    public cookie_header(self, url: Url, site_url: Option[Url] = .None()): Option[String];
+    /// Return cookies as a renderable request-field value.
+    public cookies_for(self, url: Url, site_url: Option[Url] = .None()): String;
+    /// Add a Cookie field when the request does not already provide one.
+    public add_to_request(self, request: HttpRequest): Result[Void];
+};
+
+/// Parse one HTTP Content-Encoding token without silently accepting aliases.
+given ContentEncoding: Parseable {
+    /// Parse an exact supported HTTP content-coding token.
+    public parse(value: String): Result[ContentEncoding];
+};
+
+/// Render a supported content-coding as its HTTP token.
+given ContentEncoding: ToString {
+    /// Return the canonical lowercase HTTP content-coding token.
+    public to_string(self): String;
+};
+
+/// Build immutable HTTP response-decompression policies.
+given HttpDecompressionConfig {
+    /// Opt in to transparent gzip/deflate decoding with a bounded output size.
+    public new(max_decoded_bytes: Int = 67108864): Result[HttpDecompressionConfig];
+    /// Whether transparent response decoding is enabled.
+    public enabled(self): Bool;
+    /// Return the maximum decoded response bytes.
+    public max_decoded_bytes(self): Int;
+    /// Disable transparent decoding without changing the limit.
+    public with_enabled(self, enabled: Bool): HttpDecompressionConfig;
+    /// Set the maximum bytes returned after all Content-Encoding layers.
+    public with_max_decoded_bytes(self, bytes: Int): Result[HttpDecompressionConfig];
+    /// Value used for the automatic Accept-Encoding request field.
+    public accept_encoding(self): String;
+};
+
+/// HTTP message body content-decoding operations.
+given HttpBody {
+    /// Decode all supported Content-Encoding layers in reverse application order.
+    ///
+    /// The returned body owns the complete reader chain and therefore retains
+    /// the source connection until decoding reaches EOF. Unknown encodings and
+    /// malformed or trailing compressed data are errors, never passthrough.
+    public compressed(self, headers: HttpHeaders, config: HttpDecompressionConfig): Result[HttpBody];
+};
+
 /// Inspect and mutate shared HTTP messages.
 given HttpRequest {
     /// Create an empty mutable request value.
@@ -169,6 +382,10 @@ given HttpServerRequest {
     public alpn(self): Option[String];
     /// Return the verified peer/client certificate chain, leaf first.
     public peer_certificates(self): FrozenList[TlsCertificate];
+    /// Return the immutable path-parameter table populated by the router.
+    public path_params(self): FrozenDict[String, String];
+    /// Return one decoded path parameter, if present.
+    public path_param(self, name: String): Option[String];
 };
 
 /// Response inspection and construction.
@@ -227,6 +444,45 @@ given HttpClientConfig {
     public with_max_response_headers(self, count: Int): HttpClientConfig;
     /// Replace the TLS client policy used by HTTPS requests.
     public with_tls_config(self, config: TlsClientConfig): HttpClientConfig;
+    /// Replace the automatic redirect policy.
+    public with_redirect_policy(self, policy: HttpRedirectPolicy): HttpClientConfig;
+    /// Share a bounded cookie jar with this client. No jar is configured by default.
+    public with_cookie_jar(self, jar: CookieJar): HttpClientConfig;
+    /// Route requests through one explicit proxy. Environment proxy variables
+    /// are never consulted.
+    public with_proxy(self, proxy: HttpProxyConfig): HttpClientConfig;
+    /// Replace the transparent response Content-Encoding policy.
+    public with_decompression(self, policy: HttpDecompressionConfig): HttpClientConfig;
+    /// Return the immutable transparent response-decompression policy.
+    public decompression_policy(self): HttpDecompressionConfig;
+};
+
+/// Construct and inspect automatic redirect policies.
+given RedirectPolicy {
+    /// Create a same-origin policy with a validated hop limit.
+    public new(max_redirects: Int = 10): Result[RedirectPolicy];
+    /// Create a same-origin policy with a validated hop limit.
+    public same_origin(max_redirects: Int = 10): Result[RedirectPolicy];
+    /// Create a cross-origin policy with explicit HTTPS downgrade control.
+    public cross_origin(max_redirects: Int = 10, allow_https_to_http: Bool = false): Result[RedirectPolicy];
+    /// Return the configured redirect-hop limit.
+    public max_redirects(self): Int;
+};
+
+/// Construct immutable explicit proxy policies.
+given HttpProxyConfig {
+    /// Use an explicitly configured HTTP or HTTPS proxy URL.
+    public new(url: Url, auth: HttpProxyAuth = HttpProxyAuth.None()): Result[HttpProxyConfig];
+    /// Replace the proxy authentication policy.
+    public with_auth(self, auth: HttpProxyAuth): Result[HttpProxyConfig];
+    /// Replace the TLS policy used for an HTTPS proxy connection.
+    public with_tls_config(self, config: TlsClientConfig): HttpProxyConfig;
+    /// Add one exact host, `*`, or leading-dot suffix to the bypass list.
+    public with_bypass(self, host: String): Result[HttpProxyConfig];
+    /// Return the configured proxy URL.
+    public url(self): Url;
+    /// Return the proxy-only authentication policy.
+    public auth(self): HttpProxyAuth;
 };
 
 /// Immutable HTTP server parser and connection timeout policy.
@@ -245,20 +501,51 @@ given HttpServerConfig {
     public with_keepalive_timeout(self, timeout: Duration): HttpServerConfig;
 };
 
-/// Exact literal-path and exact-method HTTP request routing.
+/// Parse HTTP route patterns and inspect path matches.
+given HttpRoutePattern: Parseable {
+    /// Parse `/users/:id` parameters and one terminal `/files/*path` wildcard.
+    public parse(source: String): Result[HttpRoutePattern];
+};
+
+/// Render a route pattern using its validated source spelling.
+given HttpRoutePattern: ToString {
+    /// Return the validated route pattern string.
+    public to_string(self): String;
+};
+
+/// Pattern accessors and path matching.
+given HttpRoutePattern {
+    /// Match an absolute path and return decoded captures.
+    public match_path(self, path: String): Option[HttpRouteMatch];
+};
+
+/// Read decoded path captures from a successful match.
+given HttpRouteMatch {
+    /// Return all decoded path parameters.
+    public path_params(self): FrozenDict[String, String];
+    /// Return one decoded path parameter, if present.
+    public path_param(self, name: String): Option[String];
+};
+
+/// Exact, parameterized, and wildcard HTTP request routing.
 given HttpRouter {
     /// Create an empty router.
     public new(): HttpRouter;
     /// Route one exact method and exact literal path.
-    public route(self, method: HttpMethod, pattern: String, handler: sendable (HttpServerRequest) -> Result[HttpResponse]): Result[Void];
+    public route(self, method: HttpMethod, pattern: String, handler: HttpHandler): Result[Void];
     /// Route every method for one exact literal path.
-    public route_any(self, pattern: String, handler: sendable (HttpServerRequest) -> Result[HttpResponse]): Result[Void];
-    /// Return a sendable server handler over an immutable route snapshot.
-    public handler(self): sendable (HttpServerRequest) -> Result[HttpResponse];
+    public route_any(self, pattern: String, handler: HttpHandler): Result[Void];
+    /// Route one exact method using a parsed parameter or wildcard pattern.
+    public route_pattern(self, method: HttpMethod, pattern: String, handler: HttpHandler): Result[Void];
+    /// Route every method using a parsed parameter or wildcard pattern.
+    public route_any_pattern(self, pattern: String, handler: HttpHandler): Result[Void];
+    /// Append middleware. The first registration is outermost.
+    public use(self, middleware: HttpMiddleware): Result[Void];
+    /// Return a sendable handler over immutable route and middleware snapshots.
+    public handler(self): HttpHandler;
 };
 
-/// Exact literal-path and exact-method request routing independent of the
-/// HTTP/1.1 transport.
+/// Bind and serve HTTP/1.1 connections with shared request handlers.
 given HttpServer {
     /// Bind using the default HTTP server policy.
     public bind[T: ToSocketAddr](addr: T): Result[HttpServer];
@@ -273,7 +560,7 @@ given HttpServer {
     /// Return the bound listener address.
     public local_addr(self): Result[SocketAddr];
     /// Accept and concurrently serve HTTP/1.1 connections until shutdown.
-    public serve(self, handler: sendable (HttpServerRequest) -> Result[HttpResponse]): Result[Void];
+    public serve(self, handler: HttpHandler): Result[Void];
     /// Stop accepting, reject further requests, and wait for active workers.
     public shutdown(self, timeout: Duration =): Result[Void];
 };

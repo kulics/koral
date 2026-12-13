@@ -1,5 +1,6 @@
 using "std" { ... };
 using "std/async" { TaskPool };
+using "std/base64" { encode_base64 };
 using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
 using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocketAddr, try_lookup_host };
 using "std/sync" { AtomicBool, AtomicUInt, Mutex };
@@ -15,6 +16,104 @@ protected let url_host_text(host: UrlHost): Result[String] = when host in {
     .Name(value) then Result[String].Ok(value),
     .Ip(value) then Result[String].Ok(value.to_string()),
 };
+
+protected let http_request_url_origin(url: Url): Result[Url] = when url.origin() in {
+        .Some(value) then Result[Url].Ok(value),
+        .None() then Result[Url].Error(
+            protocol_error("configure HTTP proxy", "URL has no origin"),
+        ),
+    };
+
+protected let http_proxy_authorization(auth: HttpProxyAuth): Option[String] = when auth in {
+    .None() then Option[String].None(),
+    .Basic(username, password) then Option[String].Some(
+        "Basic " + encode_base64((username + ":" + password).as_bytes()),
+    ),
+    .Bearer(token) then Option[String].Some("Bearer " + token),
+};
+
+protected let http_same_origin(left: Url, right: Url): Bool = {
+    let left_origin = http_request_url_origin(left) or let _ in {
+        return false;
+    };
+    let right_origin = http_request_url_origin(right) or let _ in {
+        return false;
+    };
+    return left_origin.to_string().to_ascii_lowercase() == right_origin.to_string().to_ascii_lowercase();
+};
+
+protected let http_scheme(url: Url): String = when url.scheme() in {
+    .Some(value) then value.to_ascii_lowercase(),
+    .None() then "",
+};
+
+protected let redirect_allowed(
+    policy: HttpRedirectPolicy,
+    from: Url,
+    to: Url,
+): Bool = {
+    let to_scheme = http_scheme(to);
+    if to_scheme != "http" and to_scheme != "https" then {
+        return false;
+    };
+    return when policy in {
+        .Disabled() then false,
+        .SameOrigin(_) then http_same_origin(from, to),
+        .CrossOrigin(_, allow_https_to_http) then if http_scheme(from) == "https"
+            and to_scheme == "http" then allow_https_to_http else true,
+    };
+};
+
+protected let proxy_bypass(url: Url, proxy: HttpProxyConfig): Bool = {
+    let host = when cookie_host(url) in {
+        .Some(value) then value,
+        .None() then return false,
+    };
+    for pattern in proxy.bypass_hosts then {
+        if pattern == "*" or pattern == host then {
+            return true;
+        };
+        if pattern.starts_with(".") and host.ends_with(pattern) then {
+            return true;
+        };
+    };
+    return false;
+};
+
+protected let redirect_status_follows(status: HttpStatus): Bool = {
+        let code = Int(status.code());
+        return code == 301 or code == 302 or code == 303 or code == 307 or code == 308;
+    };
+
+protected let copy_http_request(
+        method: HttpMethod,
+        url: Url,
+        headers: HttpHeaders,
+        body: Option[HttpBody],
+    ): HttpRequest = {
+        let request = HttpRequest.new(method, url);
+        for pair in headers.pairs() then {
+            request.headers().append(pair.first, pair.second).unwrap();
+        };
+        when body in {
+            .Some(value) then request.set_body(value).unwrap(),
+            .None() then {},
+        };
+        return request;
+    };
+
+protected let strip_entity_headers(headers: HttpHeaders): Void = {
+        headers.remove("Content-Length");
+        headers.remove("Transfer-Encoding");
+        headers.remove("Content-Type");
+        headers.remove("Content-Encoding");
+    };
+
+protected let strip_cross_origin_headers(headers: HttpHeaders): Void = {
+        headers.remove("Authorization");
+        headers.remove("Proxy-Authorization");
+        headers.remove("Cookie");
+    };
 
 protected let request_host_header(url: Url, host: String, port: UInt16): String = {
     let lower_scheme = when url.scheme() in {
@@ -87,6 +186,81 @@ given HttpClient {
         return Option[HttpConnection].None();
     };
 
+    protected enable_tls(
+        self,
+        connection: HttpConnection,
+        host: String,
+        deadline: MonoTime,
+        policy: TlsClientConfig,
+    ): Result[Void] = {
+        let remaining = duration_until(deadline);
+        if remaining.as_milliseconds() <= 0 then {
+            return Result[Void].Error(timeout_error("HTTP TLS handshake"));
+        };
+        connection.socket_ref().set_read_timeout(
+            Option[Duration].Some(remaining),
+        ) or let error in {
+            return Result[Void].Error(
+                classify_io_error(
+                    "configure HTTP TLS timeout",
+                    error,
+                    HttpErrorKind.Tls(),
+                ),
+            );
+        };
+        connection.socket_ref().set_write_timeout(
+            Option[Duration].Some(remaining),
+        ) or let error in {
+            return Result[Void].Error(
+                classify_io_error(
+                    "configure HTTP TLS timeout",
+                    error,
+                    HttpErrorKind.Tls(),
+                ),
+            );
+        };
+        let tls_config = policy.with_alpn(
+            ["http/1.1"].to_frozen_list().as_slice(),
+        );
+        let read_source = when connection.client_tls in {
+            .Some(underlying) then (into: []mutable UInt8) => underlying.read(
+                into = into,
+            ),
+            .None() then (into: []mutable UInt8) => connection.socket_ref().read(
+                into = into,
+            ),
+        };
+        let write_source = when connection.client_tls in {
+            .Some(underlying) then (from: []UInt8) => underlying.write(from = from),
+            .None() then (from: []UInt8) => connection.socket_ref().write(from = from),
+        };
+        let tls_transport = HttpClientTlsTransport(
+            read_source,
+            write_source,
+            Option[MonoTime].Some(deadline),
+        );
+        let tls = TlsConnector.from_config(tls_config).connect[HttpClientTlsTransport](
+            tls_transport,
+            host,
+            timeout = remaining,
+        ) or let error in {
+            return Result[Void].Error(
+                http_error(
+                    if is_timeout_error(error) then HttpErrorKind.Timeout(
+                    ) else HttpErrorKind.Tls(),
+                    "HTTP TLS handshake",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
+            );
+        };
+        connection.client_tls_transport = Option[HttpClientTlsTransport].Some(
+            tls_transport,
+        );
+        connection.client_tls = Option[TlsConnection[HttpClientTlsTransport]].Some(tls);
+        return Result[Void].Ok({});
+    };
+
     protected connect_new(
         self,
         host: String,
@@ -95,6 +269,7 @@ given HttpClient {
         key: String,
         deadline: MonoTime,
         dns_deadline: Duration,
+        tls_policy: TlsClientConfig,
     ): Result[HttpConnection] = {
         let resolved = try_lookup_host(host, port, timeout = dns_deadline) or let error in {
             return Result[HttpConnection].Error(
@@ -143,70 +318,31 @@ given HttpClient {
                 },
                 .Some(socket) then {
                     if secure then {
-                        let remaining = duration_until(deadline);
-                        if remaining.as_milliseconds() <= 0 then {
-                            return Result[HttpConnection].Error(
-                                timeout_error("HTTP TLS handshake"),
-                            );
-                        };
-                        socket.set_read_timeout(Option[Duration].Some(remaining)) or let error in {
-                            return Result[HttpConnection].Error(
-                                classify_io_error(
-                                    "configure HTTP TLS timeout",
-                                    error,
-                                    HttpErrorKind.Tls(),
-                                ),
-                            );
-                        };
-                        socket.set_write_timeout(Option[Duration].Some(remaining)) or let error in {
-                            return Result[HttpConnection].Error(
-                                classify_io_error(
-                                    "configure HTTP TLS timeout",
-                                    error,
-                                    HttpErrorKind.Tls(),
-                                ),
-                            );
-                        };
-                        let tls_config = self.config.tls_policy.with_alpn(
-                            ["http/1.1"].to_frozen_list().as_slice(),
+                        let connection = HttpConnection(
+                            Option[TcpSocket].Some(socket),
+                            Option[HttpTlsTransport].None(),
+                            Option[TlsConnection[HttpTlsTransport]].None(),
+                            Option[HttpClientTlsTransport].None(),
+                            Option[TlsConnection[HttpClientTlsTransport]].None(),
+                            key,
+                            make_byte_list(4096),
+                            0,
+                            0,
+                            true,
                         );
-                        let tls_transport = HttpTlsTransport(
-                            socket,
-                            Option[MonoTime].Some(deadline),
-                        );
-                        let tls = TlsConnector.from_config(tls_config).connect[HttpTlsTransport](
-                            tls_transport,
-                            host,
-                            timeout = remaining,
-                        ) or let error in {
-                            return Result[HttpConnection].Error(
-                                http_error(
-                                    if is_timeout_error(error) then HttpErrorKind.Timeout(
-                                    ) else HttpErrorKind.Tls(),
-                                    "HTTP TLS handshake",
-                                    error.message(),
-                                    source = Option[Error].Some(error),
-                                ),
-                            );
+                        self.enable_tls(connection, host, deadline, tls_policy) or let error in {
+                            connection.discard();
+                            return Result[HttpConnection].Error(error);
                         };
-                        return Result[HttpConnection].Ok(
-                            HttpConnection(
-                                Option[TcpSocket].Some(socket),
-                                Option[HttpTlsTransport].Some(tls_transport),
-                                Option[TlsConnection[HttpTlsTransport]].Some(tls),
-                                key,
-                                make_byte_list(4096),
-                                0,
-                                0,
-                                true,
-                            ),
-                        );
+                        return Result[HttpConnection].Ok(connection);
                     };
                     return Result[HttpConnection].Ok(
                         HttpConnection(
                             Option[TcpSocket].Some(socket),
                             Option[HttpTlsTransport].None(),
                             Option[TlsConnection[HttpTlsTransport]].None(),
+                            Option[HttpClientTlsTransport].None(),
+                            Option[TlsConnection[HttpClientTlsTransport]].None(),
                             key,
                             make_byte_list(4096),
                             0,
@@ -238,13 +374,18 @@ given HttpClient {
         self,
         request: HttpRequest,
         host_header: String,
+        target: String,
+        proxy_authorization: Option[String],
     ): Result[List[UInt8]] = {
         let out = StringBuilder.new();
         out.push_string(request.method().to_string());
         out.push_byte(32);
-        out.push_string(request.url().request_target());
+        out.push_string(target);
         out.push_string(" HTTP/1.1\r\n");
-        let headers = request.headers();
+        let headers = HttpHeaders.new();
+        for pair in request.headers().pairs() then {
+            headers.append(pair.first, pair.second) or return;
+        };
         let supplied_hosts = headers.get_all("Host");
         if supplied_hosts.count() > 1 then {
             return Result[List[UInt8]].Error(
@@ -261,6 +402,20 @@ given HttpClient {
         };
         if supplied_hosts.is_empty() then {
             headers.append("Host", host_header) or return;
+        };
+        if self.config.decompression_policy().enabled()
+            and not headers.contains("Accept-Encoding") then {
+            headers.append(
+                "Accept-Encoding",
+                self.config.decompression_policy().accept_encoding(),
+            ) or return;
+        };
+        when proxy_authorization in {
+            .Some(value) then {
+                headers.remove("Proxy-Authorization");
+                headers.append("Proxy-Authorization", value) or return;
+            },
+            .None() then {},
         };
         let body = request.body();
         when body in {
@@ -563,6 +718,7 @@ given HttpClient {
                     headers,
                     HttpBody(
                         Option[([]mutable UInt8) -> Result[Int]].None(),
+                        Option[FrozenList[UInt8]].None(),
                         Option[HttpConnection].None(),
                         Option[HttpClient].None(),
                         HttpBodyFraming.NoBody(),
@@ -676,6 +832,7 @@ given HttpClient {
             headers,
             HttpBody(
                 Option[([]mutable UInt8) -> Result[Int]].None(),
+                Option[FrozenList[UInt8]].None(),
                 Option[HttpConnection].Some(connection),
                 Option[HttpClient].Some(self),
                 body_framing,
@@ -696,14 +853,172 @@ given HttpClient {
         return Result[HttpResponse].Ok(response);
     };
 
-    protected send_with_duration(
+    protected proxy_endpoint(
+        self,
+        proxy: HttpProxyConfig,
+    ): Result[Pair[Pair[String, UInt16], Bool]] = {
+        let url = proxy.url();
+        let scheme = when url.scheme() in {
+            .Some(value) then value.to_ascii_lowercase(),
+            .None() then return Result[Pair[Pair[String, UInt16], Bool]].Error(
+                http_error(
+                    HttpErrorKind.Proxy(),
+                    "configure HTTP proxy",
+                    "proxy URL has no scheme",
+                ),
+            ),
+        };
+        if scheme != "http" and scheme != "https" then {
+            return Result[Pair[Pair[String, UInt16], Bool]].Error(
+                http_error(
+                    HttpErrorKind.Proxy(),
+                    "configure HTTP proxy",
+                    "only HTTP and HTTPS proxy URLs are supported",
+                ),
+            );
+        };
+        let host = when url.host() in {
+            .Some(value) then url_host_text(value) or return,
+            .None() then return Result[Pair[Pair[String, UInt16], Bool]].Error(
+                http_error(
+                    HttpErrorKind.Proxy(),
+                    "configure HTTP proxy",
+                    "proxy URL has no host",
+                ),
+            ),
+        };
+        let port = when url.port_or_known_default() in {
+            .Some(value) then value,
+            .None() then return Result[Pair[Pair[String, UInt16], Bool]].Error(
+                http_error(
+                    HttpErrorKind.Proxy(),
+                    "configure HTTP proxy",
+                    "proxy URL has no port",
+                ),
+            ),
+        };
+        return Result[Pair[Pair[String, UInt16], Bool]].Ok(
+            Pair[Pair[String, UInt16], Bool](
+                Pair[String, UInt16](host, port),
+                scheme == "https",
+            ),
+        );
+    };
+
+    protected establish_connect_tunnel(
+        self,
+        connection: HttpConnection,
+        target_host: String,
+        target_port: UInt16,
+        proxy: HttpProxyConfig,
+        deadline: MonoTime,
+    ): Result[Void] = {
+        let rendered_host = if target_host.contains(":") and not target_host.starts_with(
+            "[",
+        ) then "[" + target_host + "]" else target_host;
+        let authority = rendered_host + ":" + UInt64(target_port).to_string();
+        let out = StringBuilder.new();
+        out.push_string("CONNECT ");
+        out.push_string(authority);
+        out.push_string(" HTTP/1.1\r\nHost: ");
+        out.push_string(authority);
+        out.push_string("\r\n");
+        when http_proxy_authorization(proxy.auth()) in {
+            .Some(value) then {
+                out.push_string("Proxy-Authorization: ");
+                out.push_string(value);
+                out.push_string("\r\n");
+            },
+            .None() then {},
+        };
+        out.push_string("\r\n");
+        connection.write_all_bytes(
+            out.to_string().as_bytes(),
+            Option[MonoTime].Some(deadline),
+            "write HTTP CONNECT request",
+        ) or let error in {
+            return Result[Void].Error(
+                http_error(
+                    HttpErrorKind.Proxy(),
+                    error.message(),
+                    "could not write proxy CONNECT request",
+                    source = Option[Error].Some(error),
+                ),
+            );
+        };
+        while true then {
+            let status = self.parse_status_line(
+                connection,
+                Option[MonoTime].Some(deadline),
+            ) or return;
+            let headers = HttpHeaders.new();
+            while true then {
+                let line = connection.read_line(
+                    Option[MonoTime].Some(deadline),
+                    self.config.header_byte_limit,
+                    "read proxy CONNECT headers",
+                ) or return;
+                if line.is_empty() then {
+                    break;
+                };
+                let colon = when line.find(":") in {
+                    .Some(at) then at,
+                    .None() then return Result[Void].Error(
+                        http_error(
+                            HttpErrorKind.Proxy(),
+                            "parse proxy CONNECT response",
+                            "proxy response header is missing ':'",
+                        ),
+                    ),
+                };
+                headers.append(
+                    line.substring(0..<colon),
+                    trim_http_ows(line.substring(colon + 1..<line.count())),
+                ) or let error in {
+                    return Result[Void].Error(
+                        http_error(
+                            HttpErrorKind.Proxy(),
+                            "parse proxy CONNECT response",
+                            error.message(),
+                            source = Option[Error].Some(error),
+                        ),
+                    );
+                };
+            };
+            let code = Int(status.first.code());
+            if status.first.is_informational() and code != 101 then {
+                continue;
+            };
+            if code == 407 then {
+                return Result[Void].Error(
+                    http_error(
+                        HttpErrorKind.ProxyAuth(),
+                        "establish HTTP CONNECT tunnel",
+                        "proxy authentication required",
+                    ),
+                );
+            };
+            if code < 200 or code >= 300 then {
+                return Result[Void].Error(
+                    http_error(
+                        HttpErrorKind.Proxy(),
+                        "establish HTTP CONNECT tunnel",
+                        "proxy returned status \(code)",
+                    ),
+                );
+            };
+            return Result[Void].Ok({});
+        };
+        return Result[Void].Error(
+            http_error(HttpErrorKind.Proxy(), "establish HTTP CONNECT tunnel", "unreachable"),
+        );
+    };
+
+    protected send_once(
         self,
         request: HttpRequest,
-        duration: Duration,
+        deadline: MonoTime,
     ): Result[HttpResponse] = {
-        if duration.as_milliseconds() < 0 then {
-            return Result[HttpResponse].Error(timeout_error("HTTP send"));
-        };
         if self.config.connect_duration.as_milliseconds() < 0 or self.config.header_byte_limit <= 0 or self.config.header_count_limit <= 0 then {
             return Result[HttpResponse].Error(
                 http_error(
@@ -743,13 +1058,82 @@ given HttpClient {
             ),
         };
         let key = origin_key(secure, host_text, port);
-        let deadline = MonoTime.now().add(duration);
         let deadline_opt = Option[MonoTime].Some(deadline);
-        let mutable connection = when self.take_connection(key) in {
+        let mutable proxy_auth = Option[String].None();
+        let mutable target = url.request_target();
+        let mutable connect_host = host_text;
+        let mutable connect_port = port;
+        let mutable connect_secure = secure;
+        let mutable connect_key = key;
+        let mutable needs_connect = false;
+        let mutable using_proxy = false;
+        let mutable connection_tls_policy = self.config.tls_policy;
+        when self.config.proxy_config in {
+            .Some(proxy) then {
+                if not proxy_bypass(url, proxy) then {
+                    using_proxy = true;
+                    let endpoint = self.proxy_endpoint(proxy) or return;
+                    connect_host = endpoint.first.first;
+                    connect_port = endpoint.first.second;
+                    connect_secure = endpoint.second;
+                    connection_tls_policy = proxy.tls_policy;
+                    if secure then {
+                        connect_key = "tunnel:" + (if connect_secure then "https://" else "http://") + connect_host + ":" + UInt64(
+                            connect_port,
+                        ).to_string() + "->" + key;
+                        needs_connect = true;
+                    } else {
+                        let origin = http_request_url_origin(url) or return;
+                        target = origin.to_string() + url.request_target();
+                        proxy_auth = http_proxy_authorization(proxy.auth());
+                        connect_key = (if connect_secure then "https-proxy://" else "proxy://") + connect_host + ":" + UInt64(
+                            connect_port,
+                        ).to_string();
+                    };
+                };
+            },
+            .None() then {},
+        };
+        let mutable connection = when self.take_connection(connect_key) in {
             .Some(existing) then existing,
             .None() then {
                 let remaining = duration_until(deadline);
-                self.connect_new(host_text, port, secure, key, deadline, remaining) or return
+                let established = self.connect_new(
+                    connect_host,
+                    connect_port,
+                    connect_secure,
+                    connect_key,
+                    deadline,
+                    remaining,
+                    connection_tls_policy,
+                ) or return;
+                if needs_connect then {
+                    when self.config.proxy_config in {
+                        .Some(proxy) then {
+                            self.establish_connect_tunnel(
+                                established,
+                                host_text,
+                                port,
+                                proxy,
+                                deadline,
+                            ) or let error in {
+                                established.discard();
+                                return Result[HttpResponse].Error(error);
+                            };
+                            self.enable_tls(
+                                established,
+                                host_text,
+                                deadline,
+                                self.config.tls_policy,
+                            ) or let error in {
+                                established.discard();
+                                return Result[HttpResponse].Error(error);
+                            };
+                        },
+                        .None() then {},
+                    };
+                };
+                established
             },
         };
         if deadline_expired(deadline_opt) then {
@@ -762,6 +1146,8 @@ given HttpClient {
         let serialized = self.serialize_headers(
             request,
             request_host_header(url, host_text, port),
+            target,
+            proxy_auth,
         ) or let error in {
             connection.discard();
             return Result[HttpResponse].Error(error);
@@ -797,7 +1183,180 @@ given HttpClient {
                 return Result[HttpResponse].Error(error);
             };
         };
+        if Int(response.status().code()) == 407 and using_proxy then {
+            let detail = when response.headers().get("Proxy-Authenticate") in {
+                .Some(value) then value,
+                .None() then "proxy authentication required",
+            };
+            let _ = response.body().close();
+            return Result[HttpResponse].Error(
+                http_error(
+                    HttpErrorKind.ProxyAuth(),
+                    "send request through HTTP proxy",
+                    detail,
+                ),
+            );
+        };
+        let response_has_no_body = request.method() is .Head()
+            or Int(response.status().code()) == 204
+            or Int(response.status().code()) == 205
+            or Int(response.status().code()) == 304;
+        if not response_has_no_body
+            and self.config.decompression_policy().enabled()
+            and response.headers().contains("Content-Encoding") then {
+            let decoded = response.body().compressed(
+                response.headers(),
+                self.config.decompression_policy(),
+            ) or let error in {
+                let _ = response.body().close();
+                return Result[HttpResponse].Error(error);
+            };
+            response.set_body(decoded);
+            response.headers().remove("Content-Encoding");
+            response.headers().remove("Content-Length");
+        };
         return Result[HttpResponse].Ok(response);
+    };
+
+    protected send_with_duration(
+        self,
+        request: HttpRequest,
+        duration: Duration,
+    ): Result[HttpResponse] = {
+        if duration.as_milliseconds() < 0 then {
+            return Result[HttpResponse].Error(timeout_error("HTTP send"));
+        };
+        let deadline = MonoTime.now().add(duration);
+        let visited = List[String].new();
+        let mutable current = request;
+        let mutable redirects = 0;
+        let mutable navigation = Option[Url].None();
+        let mutable automatic_cookie = not current.headers().contains("Cookie");
+        while true then {
+            if deadline_expired(Option[MonoTime].Some(deadline)) then {
+                return Result[HttpResponse].Error(timeout_error("HTTP redirect chain"));
+            };
+            let url_text = current.url().to_string();
+            for prior in visited then {
+                if prior == url_text then {
+                    return Result[HttpResponse].Error(
+                        http_error(
+                            HttpErrorKind.Redirect(),
+                            "follow HTTP redirect",
+                            "redirect loop detected",
+                        ),
+                    );
+                };
+            };
+            visited.push(url_text);
+            current.headers().remove("Proxy-Authorization");
+            when self.config.cookie_jar in {
+                .Some(jar) then {
+                    if automatic_cookie then {
+                        current.headers().remove("Cookie");
+                    };
+                    jar.add_to_request_from(current, navigation) or return;
+                },
+                .None() then {},
+            };
+            let response = self.send_once(current, deadline) or return;
+            when self.config.cookie_jar in {
+                .Some(jar) then jar.store_from_response(current.url(), response),
+                .None() then {},
+            };
+            if not redirect_status_follows(response.status()) then {
+                return Result[HttpResponse].Ok(response);
+            };
+            let location = when response.headers().get("Location") in {
+                .Some(value) then value,
+                .None() then return Result[HttpResponse].Ok(response),
+            };
+            let next_url = current.url().resolve(location) or let error in {
+                let _ = response.body().close();
+                return Result[HttpResponse].Error(
+                    http_error(
+                        HttpErrorKind.Redirect(),
+                        "resolve HTTP redirect",
+                        error.message(),
+                        source = Option[Error].Some(error),
+                    ),
+                );
+            };
+            if next_url.fragment().is_some() then {
+                // Fragments never affect HTTP request targets.
+            };
+            let previous_url = current.url();
+            if not redirect_allowed(self.config.redirect_policy, previous_url, next_url) then {
+                return Result[HttpResponse].Ok(response);
+            };
+            let max_redirects = self.config.redirect_policy.max_redirects();
+            if max_redirects < 0 then {
+                let _ = response.body().close();
+                return Result[HttpResponse].Error(
+                    http_error(
+                        HttpErrorKind.Redirect(),
+                        "follow HTTP redirect",
+                        "redirect limit cannot be negative",
+                    ),
+                );
+            };
+            if redirects >= max_redirects then {
+                let _ = response.body().close();
+                return Result[HttpResponse].Error(
+                    http_error(
+                        HttpErrorKind.Redirect(),
+                        "follow HTTP redirect",
+                        "maximum redirect count exceeded",
+                    ),
+                );
+            };
+            let same_origin = http_same_origin(previous_url, next_url);
+            let headers = HttpHeaders.new();
+            for pair in current.headers().pairs() then {
+                headers.append(pair.first, pair.second).unwrap();
+            };
+            if not same_origin then {
+                strip_cross_origin_headers(headers);
+                headers.remove("Host");
+            };
+            if self.config.cookie_jar.is_some() and automatic_cookie then {
+                headers.remove("Cookie");
+            };
+            let code = Int(response.status().code());
+            let mutable next_method = current.method();
+            let mutable next_body = Option[HttpBody].None();
+            let make_get = (code == 303 and not current.method() is .Head()) or (
+                (code == 301 or code == 302) and current.method() is .Post()
+            );
+            if make_get then {
+                next_method = HttpMethod.Get();
+                strip_entity_headers(headers);
+            } else {
+                when current.body() in {
+                    .Some(body) then {
+                        if not body.is_replayable() then {
+                            let _ = response.body().close();
+                            return Result[HttpResponse].Error(
+                                http_error(
+                                    HttpErrorKind.Redirect(),
+                                    "follow HTTP redirect",
+                                    "redirect requires replay of a non-replayable body",
+                                ),
+                            );
+                        };
+                        next_body = Option[HttpBody].Some(body.replay() or return);
+                    },
+                    .None() then {},
+                };
+            };
+            let _ = response.body().close();
+            navigation = Option[Url].Some(previous_url);
+            current = copy_http_request(next_method, next_url, headers, next_body);
+            redirects += 1;
+        };
+        return Result[HttpResponse].Error(
+            http_error(HttpErrorKind.Redirect(), "follow HTTP redirect", "unreachable"),
+        );
     };
 
     /// Send one HTTP/1.1 request using the configured total request timeout.

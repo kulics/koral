@@ -1,8 +1,8 @@
 # std capability implementation
 
-> **Status**：P0 已完成；P1 `std/url`、`std/tls`、`std/http` client/server、JSON streaming、structured logging、`std/crypto` 与 `std/mime` 已实施并完成 API stabilization · 2026-12-13
+> **Status**：P0/P1 已完成；TLS/HTTP 扩展、`std/compress`、CSV streaming、router、IDNA 与 MIME 扩展已实施并完成 API stabilization · 2026-12-13
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
-> **当前范围**：P1 `std/url` 的完整 URL 值、客户端 `std/tls`、`std/http` client/server、带 deadline 的 DNS、
+> **当前范围**：P1 `std/url` 的完整 URL 值、`std/tls` client/server、`std/http` client/server、带 deadline 的 DNS、
 > `std/io` 的公开系统错误、系统调用失败迁移、JSON token streaming、JSON Lines logging，以及
 > SHA-256/HMAC-SHA-256 与常量时间比较、MIME 值与流式 multipart，以及
 > `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
@@ -31,7 +31,9 @@ percent 或 form `+` 语义。
 immutable `TlsClientConfig`、sendable `TlsConnector` 与泛型
 `TlsConnection[T: Reader and Writer]`。
 默认使用平台信任根、证书链与 hostname 验证；公开配置只新增 trust root 和
-ALPN order，没有关闭验证的入口。TLS server、客户端证书和会话复用仍未实现。
+ALPN order，没有关闭验证的入口。后续扩展已加入服务端 `TlsAcceptor`、
+certificate/private-key identity、client certificate、mTLS policy、bounded session
+cache 与 server ticket policy；不支持时返回结构化 `Unsupported`。
 API 稳定化后，certificate 提供 String/byte PEM 与 DER slice 输入并返回 immutable DER；
 config 仅通过 `with_root` / `with_alpn` 组合；connector 分离 default `new` 与
 `from_config`。连接在握手时缓存 ALPN 和 leaf-first peer chain，使 metadata accessor
@@ -54,8 +56,9 @@ response body 一次性持有：body 耗尽后回池，未耗尽时 `close` 或 
 `IoError.LimitExceeded`，source error 原样传播，helper 不接管 close。
 response factory 位于 `HttpResponse`：`error`、`not_found`、`redirect`。
 
-server 公开 mutable `HttpServerRequest`（peer、monotonic request id 与
-request accessor）、immutable `HttpServerConfig` 与共享 `HttpServer`，通过
+server 公开 mutable `HttpServerRequest`（peer、monotonic request id、
+request accessor 与 decoded path parameter）、immutable `HttpServerConfig`
+与共享 `HttpServer`，通过
 既有 `TaskPool` 并发处理连接。parser 限制 header 行数与总
 bytes，严格支持 HTTP/1.1 `Content-Length` / chunked request body，并将 request
 body 保持为一次性 Reader；未消费完 body 的连接不会复用。response 按固定长度
@@ -65,9 +68,15 @@ server 的 request timeout 覆盖 std 拥有的 header/body/response I/O；同�
 handler 与任意 foreign Reader 进入调用后不可被抢占，只有调用返回后才能
 检查 deadline。
 
-独立 `HttpRouter` 提供 exact literal path + exact method route、
-`route_any` 与 sendable handler snapshot。首版 unmatched 返回 404，路径存在但
-method 不匹配时返回 405 与 `Allow`；不含 wildcard、regex 或 path parameter。
+独立 `HttpRouter` 保留 exact literal path 的 `route` / `route_any`，并新增
+`HttpRoutePattern` 的 `:param`、terminal `*wildcard`、`route_pattern` /
+`route_any_pattern`。pattern string 由注册入口解析并实现 `ToString`；route
+match 参数表保持 protected，handler 只能通过 immutable accessor 读取按 URL
+component 解码的结果；exact > param > wildcard。`HttpMiddleware` 接收 next
+handler 与 request 并返回 `Result[HttpResponse]`，`use` 返回 `Result[Void]`，
+以 first-registered outermost 组装。`handler` 捕获 immutable route 与
+middleware snapshot。unmatched 返回 404，路径存在但 method 不匹配时返回 405
+与 `Allow`；不提供 regex 路由。
 
 client 从 `send` 入口建立一个绝对 `MonoTime` deadline，并把剩余时间依次传给
 bounded DNS、TCP connect、TLS handshake、socket read/write 和 response body。
@@ -75,8 +84,24 @@ DNS helper 采用后台 OS-thread resolver；系统 `getaddrinfo` 尚不可取�
 只保证调用方停止等待。HTTPS 通过既有 `TlsConnector` 和 `TcpSocket` transport，
 强制 ALPN `http/1.1`，不增加绕过证书验证的配置。
 
-自动 redirect、cookie、proxy、compression、CookieJar、TLS server、静态文件服务
-与 middleware 不在本次范围。当前 transport 仍为 HTTP/1.1；未来 HTTP/2
+`std/compress` 提供 streaming gzip 与 zlib-wrapped DEFLATE Reader/Writer。
+codec 构造统一返回 `Result`，`CompressionLevel.Fixed` 与 decoder output/buffer
+limit 的非法值归类为 `InvalidOptions`；Windows 缺少 zlib 时返回
+`Unsupported`。HTTP response decompression 为 client 的 explicit opt-in：启用后
+自动协商 gzip/deflate、按 Content-Encoding 逆序解码，并在所有层完成后的总输出
+上限处停止；默认不发送自动 `Accept-Encoding`。
+
+client 的 redirect 默认 `Disabled`；same-origin / explicit cross-origin policy
+带 hop limit，cross-origin 时移除 Authorization、Cookie 等敏感字段，非 replayable
+body 的 307/308 返回 typed redirect error。`CookieJar` 接受已解析的 `SetCookie`
+并提供 `store_from_headers`、per-domain / total eviction 与 site URL 感知选择。
+`Cookie` / `SetCookie` 的 declaration、唯一 parser 与 storage normalization 归
+`std/http` 所有，`std/mime` 不再复制或导出 cookie parser；原 MIME cookie
+调用方显式改为 `using "std/http" { Cookie, SetCookie };`。
+
+proxy 仅接受显式 HTTP/HTTPS URL、Result-validated Basic/Bearer auth、proxy TLS
+policy 与 exact / suffix bypass。HTTP proxy 使用 absolute-form，HTTPS target
+使用 CONNECT 后再建立 endpoint TLS。当前 transport 仍为 HTTP/1.1；未来 HTTP/2
 必须作为 `std/http` 当前 module 的 transport extension 演进，不新增 API package。
 
 ## P1 JSON streaming
@@ -175,9 +200,9 @@ MinGW headers 编译并链接 BCrypt。Linux/Windows 尚未运行目标平台二
 
 ## P1-B `std/mime`
 
-`std/mime` 提供 immutable `MediaType`、`ContentDisposition`、`Cookie` 与
-`SetCookie`，四者都实现 `std/text.Parseable` 并复用各自现有 `parse`
-method。token、quoted-string、反斜杠 quoted-pair、参数重复、CR/LF 与其他
+`std/mime` 提供 immutable `MediaType`、`ContentDisposition` 与流式 multipart。
+Cookie / Set-Cookie 是 HTTP 语义值，现由 `std/http` 单独拥有，仍实现
+`std/text.Parseable`。token、quoted-string、反斜杠 quoted-pair、参数重复、CR/LF 与其他
 control byte 都在 parser/render 边界校验。MIME 参数名与 media
 type/disposition 主 token 统一为小写；值与参数顺序保留。`Cookie` 只代表
 request header 中的单个 cookie-pair，`Cookie.parse_header` 负责有序的
@@ -210,8 +235,9 @@ std/http 的共享 header/body 类型组合，不自动设置 request/response h
 header injection、1–N byte 短读短写、跨 boundary 任意 chunk、自动 drain、
 HttpBody streaming、transport padding、preamble/epilogue、空或截断 delimiter、
 malformed suffix 与 bare LF。流式 body 不依赖已知 Content-Length；调用方
-仍负责 multipart 之外的总 transfer budget。当前实现未实现 RFC 2231
-extended filename (`filename*`) 或自动 MIME sniffing。
+仍负责 multipart 之外的总 transfer budget。RFC 2231 extended/continuation
+parameter 与 `sniff_media_type` 已由后续扩展实现；`std/mime` 不再重复 Cookie
+类型或 parser。
 
 ## P1 TLS 原生边界
 
@@ -261,9 +287,9 @@ Koral 在 handshake 成功时复制 ALPN 与 peer chain；复制失败变成明�
 - `net_lookup_host_test.koral` 固定 deadline DNS 的 literal success 与负
   timeout；测试不依赖外部 DNS；
 - self-hosting compiler 与 frozen reference compiler 均运行上述 focused suite；
-- HTTPS transport 由 TLS 与 HTTP 层各自的类型检查和既有 TLS local handshake
-  测试覆盖；本次 HTTP loopback suite 没有引入本地 TLS server 证书 fixture，
-  因此 HTTP client 目录不单独声明新的 HTTPS local runtime case。
+- HTTPS transport 由 TLS 与 HTTP 层的类型检查、TLS local handshake，以及
+  `https_server_default_test.koral` / `https_server_mtls_test.koral` 的服务端
+  HTTPS、ALPN 与 client-certificate 验证覆盖。
 
 ### P1 HTTP server 验证
 
@@ -286,8 +312,10 @@ existing package entries remain the public module roots:
 
 - URL: types, component codecs, parser/core, URL value, builder, rendering;
 - TLS: types, errors, certificates, config, connector, connection;
-- HTTP: types, helpers, values, body, request/response, connection, client,
-  server framing, router, server lifecycle;
+- HTTP: types, cookie value/store, helpers, values, body, compression adapter,
+  redirect/proxy policy, request/response, connection, client, server framing,
+  route pattern/middleware, server lifecycle;
+- Compression: zlib bridge, options/errors, gzip/deflate streaming encoder/decoder;
 - JSON streaming: shared stream types, decoder, encoder;
 - MIME: value parser/renderer, multipart types, reader, writer;
 - logging: values, sinks, logger;

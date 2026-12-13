@@ -147,6 +147,26 @@ given HttpTlsTransport: Writer {
     public flush(self): Result[Void] = self.socket.flush();
 };
 
+given HttpClientTlsTransport: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if deadline_expired(self.deadline) then {
+            return Result[Int].Error(timeout_error("read HTTP TLS transport"));
+        };
+        return self.read_source(into);
+    };
+};
+
+given HttpClientTlsTransport: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if deadline_expired(self.deadline) then {
+            return Result[Int].Error(timeout_error("write HTTP TLS transport"));
+        };
+        return self.write_source(from);
+    };
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
 protected let parse_positive_int(text: String, operation: String): Result[Int] = {
     if text.is_empty() then {
         return Result[Int].Error(protocol_error(operation, "empty decimal length"));

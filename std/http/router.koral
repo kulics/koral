@@ -6,88 +6,442 @@ using "std/sync" { AtomicBool, AtomicUInt, Mutex };
 using "std/text" { Parseable };
 using "std/time" { MonoTime };
 using "std/tls" { TlsClientConfig, TlsConnection, TlsConnector, TlsError };
-using "std/url" { Url, UrlBuilder, UrlHost };
-/// Exact literal-path and exact-method HTTP request routing.
+using "std/url" { Url, UrlBuilder, UrlHost, percent_decode };
+
+protected let http_route_pattern_rank(pattern: HttpRoutePattern): Int = when pattern.specificity in {
+    .Wildcard() then 0,
+    .Param() then 1,
+    .Exact() then 2,
+};
+
+protected let valid_http_path_parameter_name(name: String): Bool = {
+    let bytes = name.as_bytes();
+    if bytes.count() == 0 then {
+        return false;
+    };
+    let first = bytes[0];
+    if not ((first >= UInt8(65) and first <= UInt8(90)) or (first >= UInt8(97) and first <= UInt8(
+        122,
+    )) or first == UInt8(95)) then {
+        return false;
+    };
+    let mutable index = 1;
+    while index < bytes.count() then {
+        let byte = bytes[index];
+        if not ((byte >= UInt8(65) and byte <= UInt8(90)) or (byte >= UInt8(97) and byte <= UInt8(
+            122,
+        )) or (byte >= UInt8(48) and byte <= UInt8(57)) or byte == UInt8(95)) then {
+            return false;
+        };
+        index += 1;
+    };
+    return true;
+};
+
+protected let exact_http_route_pattern(source: String): HttpRoutePattern =
+    HttpRoutePattern(
+        source,
+        List[HttpRouteSegment].new().into_frozen_list(),
+        HttpRouteSpecificity.Exact(),
+    );
+
+protected let empty_http_path_params(): FrozenDict[String, String] =
+    Dict[String, String].new().into_frozen_dict();
+
+protected let http_route_patterns_conflict(
+    left: HttpRoutePattern,
+    right: HttpRoutePattern,
+): Bool = {
+    if http_route_pattern_rank(left) != http_route_pattern_rank(right) then {
+        return false;
+    };
+    if left.specificity is .Exact() then {
+        return left.source == right.source;
+    };
+    if left.specificity is .Param() then {
+        if left.segments.count() != right.segments.count() then {
+            return false;
+        };
+        let mutable index = 0;
+        while index < left.segments.count() then {
+            let compatible = when left.segments[index] in {
+                .Literal(value) then when right.segments[index] in {
+                    .Literal(other) then value == other,
+                    .Param(_) then true,
+                    .Wildcard(_) then true,
+                },
+                .Param(_) then right.segments[index] is not .Wildcard(_),
+                .Wildcard(_) then true,
+            };
+            if not compatible then {
+                return false;
+            };
+            index += 1;
+        };
+        return true;
+    };
+
+    let compared = min(left.segments.count(), right.segments.count()) - 1;
+    let mutable index = 0;
+    while index < compared then {
+        let compatible = when left.segments[index] in {
+            .Literal(value) then when right.segments[index] in {
+                .Literal(other) then value == other,
+                _ then true,
+            },
+            _ then true,
+        };
+        if not compatible then {
+            return false;
+        };
+        index += 1;
+    };
+    return true;
+};
+
+protected let same_http_route_method(
+    left: Option[HttpMethod],
+    right: Option[HttpMethod],
+): Bool = when left in {
+    .None() then right.is_none(),
+    .Some(value) then when right in {
+        .None() then false,
+        .Some(other) then value.to_string() == other.to_string(),
+    },
+};
+
+protected let split_http_route_path(path: String): List[String] = {
+    let parts = List[String].new();
+    if path == "/" then {
+        return parts;
+    };
+    for part in path.substring(1..<path.count()).split("/") then {
+        parts.push(part);
+    };
+    return parts;
+};
+
+protected let match_http_route_path(
+    pattern: HttpRoutePattern,
+    path: String,
+): Option[HttpRouteMatch] = {
+    if not path.starts_with("/") or path.contains("?") or path.contains("#") then {
+        return Option[HttpRouteMatch].None();
+    };
+    if pattern.specificity is .Exact() then {
+        return if pattern.source == path then Option[HttpRouteMatch].Some(
+            HttpRouteMatch(empty_http_path_params()),
+        ) else Option[HttpRouteMatch].None();
+    };
+
+    let path_segments = split_http_route_path(path);
+    let params = Dict[String, String].new();
+    let mutable segment_index = 0;
+    for segment in pattern.segments then {
+        when segment in {
+            .Literal(value) then {
+                if path_segments.get(segment_index) != Option[String].Some(value) then {
+                    return Option[HttpRouteMatch].None();
+                };
+                segment_index += 1;
+            },
+            .Param(name) then {
+                let raw = when path_segments.get(segment_index) in {
+                    .Some(value) then value,
+                    .None() then return Option[HttpRouteMatch].None(),
+                };
+                if raw.is_empty() then {
+                    return Option[HttpRouteMatch].None();
+                };
+                let decoded = percent_decode(raw) or else {
+                    return Option[HttpRouteMatch].None();
+                };
+                params.insert(name, decoded);
+                segment_index += 1;
+            },
+            .Wildcard(name) then {
+                let remainder = StringBuilder.new();
+                let mutable first_remainder = true;
+                while segment_index < path_segments.count() then {
+                    if not first_remainder then {
+                        remainder.push_string("/");
+                    };
+                    remainder.push_string(path_segments[segment_index]);
+                    segment_index += 1;
+                    first_remainder = false;
+                };
+                let decoded = percent_decode(remainder.to_string()) or else {
+                    return Option[HttpRouteMatch].None();
+                };
+                params.insert(name, decoded);
+            },
+        };
+    };
+    if segment_index != path_segments.count() then {
+        return Option[HttpRouteMatch].None();
+    };
+    return Option[HttpRouteMatch].Some(HttpRouteMatch(params.into_frozen_dict()));
+};
+
+/// Parse HTTP route patterns and inspect path matches.
+given HttpRoutePattern: Parseable {
+    /// Parse `/users/:id` parameters and one terminal `/files/*path` wildcard.
+    public parse(source: String): Result[HttpRoutePattern] = {
+        if not source.starts_with("/") or source.contains("?") or source.contains("#") then {
+            return Result[HttpRoutePattern].Error("invalid HTTP route pattern");
+        };
+        if source == "/" then {
+            return Result[HttpRoutePattern].Ok(
+                HttpRoutePattern(
+                    source,
+                    List[HttpRouteSegment].new().into_frozen_list(),
+                    HttpRouteSpecificity.Exact(),
+                ),
+            );
+        };
+
+        let segments = List[HttpRouteSegment].new();
+        let names = List[String].new();
+        let mutable has_param = false;
+        let mutable has_wildcard = false;
+        let parts = split_http_route_path(source);
+        let mutable index = 0;
+        for part in parts then {
+            if part.is_empty() then {
+                return Result[HttpRoutePattern].Error(
+                    "invalid HTTP route pattern: empty segment",
+                );
+            };
+            if part.starts_with(":") then {
+                let name = part.substring(1..<part.count());
+                if not valid_http_path_parameter_name(name) then {
+                    return Result[HttpRoutePattern].Error(
+                        "invalid HTTP route parameter name",
+                    );
+                };
+                for existing in names then {
+                    if existing == name then {
+                        return Result[HttpRoutePattern].Error(
+                            "duplicate HTTP route parameter",
+                        );
+                    };
+                };
+                names.push(name);
+                segments.push(HttpRouteSegment.Param(name));
+                has_param = true;
+            } else if part.starts_with("*") then {
+                let name = part.substring(1..<part.count());
+                if index != parts.count() - 1 then {
+                    return Result[HttpRoutePattern].Error(
+                        "HTTP route wildcard must be terminal",
+                    );
+                };
+                if not valid_http_path_parameter_name(name) then {
+                    return Result[HttpRoutePattern].Error(
+                        "invalid HTTP route wildcard name",
+                    );
+                };
+                for existing in names then {
+                    if existing == name then {
+                        return Result[HttpRoutePattern].Error(
+                            "duplicate HTTP route parameter",
+                        );
+                    };
+                };
+                names.push(name);
+                segments.push(HttpRouteSegment.Wildcard(name));
+                has_wildcard = true;
+            } else {
+                segments.push(HttpRouteSegment.Literal(part));
+            };
+            index += 1;
+        };
+        return Result[HttpRoutePattern].Ok(
+            HttpRoutePattern(
+                source,
+                segments.into_frozen_list(),
+                if has_wildcard then HttpRouteSpecificity.Wildcard()
+                else if has_param then HttpRouteSpecificity.Param()
+                else HttpRouteSpecificity.Exact(),
+            ),
+        );
+    };
+};
+
+/// Render a route pattern using its validated source spelling.
+given HttpRoutePattern: ToString {
+    /// Return the validated route pattern string.
+    public to_string(self): String = self.source;
+};
+
+/// Pattern accessors and path matching.
+given HttpRoutePattern {
+    /// Match an absolute path and return decoded captures.
+    public match_path(self, path: String): Option[HttpRouteMatch] =
+        match_http_route_path(self, path);
+};
+
+/// Read decoded path captures from a successful match.
+given HttpRouteMatch {
+    /// Return all decoded path parameters.
+    public path_params(self): FrozenDict[String, String] = self.path_params_value;
+
+    /// Return one decoded path parameter, if present.
+    public path_param(self, name: String): Option[String] =
+        self.path_params_value.get(name);
+};
+
+protected let wrap_http_middleware(
+    middleware: HttpMiddleware,
+    next: HttpHandler,
+): HttpHandler =
+    (request) => middleware(next, request);
+
+protected let not_found_http_handler(): HttpHandler = (_: HttpServerRequest) => Result[HttpResponse].Ok(
+    HttpResponse.not_found(),
+);
+
+protected let method_not_allowed_http_handler(allow: String): HttpHandler = (_: HttpServerRequest) => {
+    let response = HttpResponse.error(HttpStatus(UInt16(405)), "method not allowed\n");
+    let _ = response.set_header("Allow", allow);
+    return Result[HttpResponse].Ok(response);
+};
+
+/// Exact, parameterized, and wildcard HTTP request routing.
 given HttpRouter {
     /// Create an empty router.
-    public new(): HttpRouter = HttpRouter(Mutex.new(), List[HttpRoute].new());
+    public new(): HttpRouter =
+        HttpRouter(Mutex.new(), List[HttpRoute].new(), List[HttpMiddleware].new());
+
+    protected register_route(
+        self,
+        method: Option[HttpMethod],
+        pattern: HttpRoutePattern,
+        handler: HttpHandler,
+    ): Result[Void] = {
+        self.routes_mutex.lock();
+        for route in self.routes then {
+            if same_http_route_method(route.method, method) and http_route_patterns_conflict(
+                route.pattern,
+                pattern,
+            ) then {
+                self.routes_mutex.unlock();
+                return Result[Void].Error("duplicate or conflicting HTTP route");
+            };
+        };
+        self.routes.push(HttpRoute(method, pattern, handler));
+        self.routes_mutex.unlock();
+        return Result[Void].Ok({});
+    };
 
     /// Route one exact method and exact literal path.
     public route(
         self,
         method: HttpMethod,
         pattern: String,
-        handler: sendable (HttpServerRequest) -> Result[HttpResponse],
+        handler: HttpHandler,
     ): Result[Void] = {
         if not pattern.starts_with("/") or pattern.contains("?") or pattern.contains(
             "#",
         ) then {
             return Result[Void].Error("invalid HTTP route pattern");
         };
-        self.routes_mutex.lock();
-        for route in self.routes then {
-            if route.pattern == pattern and route.method is .Some(expected) and expected.to_string(
-            ) == method.to_string() then {
-                self.routes_mutex.unlock();
-                return Result[Void].Error("duplicate HTTP route");
-            };
-        };
-        self.routes.push(HttpRoute(Option[HttpMethod].Some(method), pattern, handler));
-        self.routes_mutex.unlock();
-        return Result[Void].Ok({});
+        return self.register_route(
+            Option[HttpMethod].Some(method),
+            exact_http_route_pattern(pattern),
+            handler,
+        );
     };
 
     /// Route every method for one exact literal path.
-    public route_any(
-        self,
-        pattern: String,
-        handler: sendable (HttpServerRequest) -> Result[HttpResponse],
-    ): Result[Void] = {
+    public route_any(self, pattern: String, handler: HttpHandler): Result[Void] = {
         if not pattern.starts_with("/") or pattern.contains("?") or pattern.contains(
             "#",
         ) then {
             return Result[Void].Error("invalid HTTP route pattern");
         };
+        return self.register_route(
+            Option[HttpMethod].None(),
+            exact_http_route_pattern(pattern),
+            handler,
+        );
+    };
+
+    /// Route one exact method using a parsed parameter or wildcard pattern.
+    public route_pattern(
+        self,
+        method: HttpMethod,
+        pattern: String,
+        handler: HttpHandler,
+    ): Result[Void] = {
+        let parsed = HttpRoutePattern.parse(pattern) or return;
+        return self.register_route(Option[HttpMethod].Some(method), parsed, handler);
+    };
+
+    /// Route every method using a parsed parameter or wildcard pattern.
+    public route_any_pattern(self, pattern: String, handler: HttpHandler): Result[Void] = {
+        let parsed = HttpRoutePattern.parse(pattern) or return;
+        return self.register_route(Option[HttpMethod].None(), parsed, handler);
+    };
+
+    /// Append middleware. The first registration is outermost.
+    public use(self, middleware: HttpMiddleware): Result[Void] = {
         self.routes_mutex.lock();
-        for route in self.routes then {
-            if route.pattern == pattern and route.method is .None() then {
-                self.routes_mutex.unlock();
-                return Result[Void].Error("duplicate HTTP route");
-            };
-        };
-        self.routes.push(HttpRoute(Option[HttpMethod].None(), pattern, handler));
+        self.middlewares.push(middleware);
         self.routes_mutex.unlock();
         return Result[Void].Ok({});
     };
 
-    /// Return a sendable server handler over an immutable route snapshot.
-    public handler(self): sendable (HttpServerRequest) -> Result[HttpResponse] = {
+    /// Return a sendable handler over immutable route and middleware snapshots.
+    public handler(self): HttpHandler = {
         self.routes_mutex.lock();
         let routes = self.routes.to_frozen_list();
+        let middlewares = self.middlewares.to_frozen_list();
         self.routes_mutex.unlock();
         return (server_request) => {
             let request = server_request.request();
             let path = request.url().path();
             let method = request.method().to_string();
+            let mutable best_rank = 0 - 1;
             for route in routes then {
-                if route.pattern == path then {
-                    when route.method in {
-                        .Some(expected) then {
-                            if expected.to_string() == method then {
-                                return route.handler(server_request);
-                            };
-                        },
-                        .None() then return route.handler(server_request),
-                    };
+                when route.pattern.match_path(path) in {
+                    .Some(_) then {
+                        let rank = http_route_pattern_rank(route.pattern);
+                        if rank > best_rank then {
+                            best_rank = rank;
+                        };
+                    },
+                    .None() then {},
                 };
             };
 
             let allowed = List[String].new();
-            for route in routes then {
-                if route.pattern == path then {
+            let mutable first_match = Option[HttpRouteMatch].None();
+            let mutable selected_route = Option[HttpRoute].None();
+            let mutable selected_match = Option[HttpRouteMatch].None();
+            let mutable fallback_route = Option[HttpRoute].None();
+            let mutable fallback_match = Option[HttpRouteMatch].None();
+            if best_rank >= 0 then {
+                for route in routes then {
+                    if http_route_pattern_rank(route.pattern) != best_rank then {
+                        continue;
+                    };
+                    let route_match = when route.pattern.match_path(path) in {
+                        .Some(value) then value,
+                        .None() then continue,
+                    };
+                    if first_match.is_none() then {
+                        first_match = Option[HttpRouteMatch].Some(route_match);
+                    };
                     when route.method in {
-                        .Some(value) then {
-                            let text = value.to_string();
+                        .Some(expected) then {
+                            let text = expected.to_string();
+                            if selected_route.is_none() and text == method then {
+                                selected_route = Option[HttpRoute].Some(route);
+                                selected_match = Option[HttpRouteMatch].Some(
+                                    route_match,
+                                );
+                            };
                             let mutable seen = false;
                             for existing in allowed then {
                                 if existing == text then {
@@ -99,26 +453,56 @@ given HttpRouter {
                                 allowed.push(text);
                             };
                         },
-                        .None() then {},
+                        .None() then {
+                            if fallback_route.is_none() then {
+                                fallback_route = Option[HttpRoute].Some(route);
+                                fallback_match = Option[HttpRouteMatch].Some(
+                                    route_match,
+                                );
+                            };
+                        },
                     };
                 };
             };
-            if allowed.is_empty() then {
-                return Result[HttpResponse].Ok(HttpResponse.not_found());
+            if selected_route.is_none() then {
+                selected_route = fallback_route;
+                selected_match = fallback_match;
             };
-            let builder = StringBuilder.new();
-            for value in allowed then {
-                if builder.count() > 0 then {
-                    builder.push_string(", ");
-                };
-                builder.push_string(value);
+
+            let terminal: HttpHandler = when selected_route in {
+                .Some(route) then route.handler,
+                .None() then if allowed.is_empty() then not_found_http_handler()
+                else {
+                    let builder = StringBuilder.new();
+                    for value in allowed then {
+                        if builder.count() > 0 then {
+                            builder.push_string(", ");
+                        };
+                        builder.push_string(value);
+                    };
+                    let allow = builder.to_string();
+                    method_not_allowed_http_handler(allow)
+                },
             };
-            let response = HttpResponse.error(
-                HttpStatus(UInt16(405)),
-                "method not allowed\n",
-            );
-            let _ = response.set_header("Allow", builder.to_string());
-            return Result[HttpResponse].Ok(response);
+            when selected_match in {
+                .Some(value) then server_request.set_path_params(value.path_params()),
+                .None() then when first_match in {
+                    .Some(value) then server_request.set_path_params(
+                        value.path_params(),
+                    ),
+                    .None() then server_request.set_path_params(
+                        empty_http_path_params(),
+                    ),
+                },
+            };
+
+            let mutable wrapped = terminal;
+            let mutable index = middlewares.count();
+            while index > 0 then {
+                index -= 1;
+                wrapped = wrap_http_middleware(middlewares[index], wrapped);
+            };
+            return wrapped(server_request);
         };
     };
 };

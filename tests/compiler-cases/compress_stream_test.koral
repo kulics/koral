@@ -1,0 +1,262 @@
+// EXPECT: compress stream gzip ok
+// EXPECT: compress stream deflate ok
+// EXPECT: compress stream errors ok
+
+using "std" { ... };
+using "std/compress" { ... };
+using "std/io" { ByteBuffer, IoError, Reader, Writer };
+
+private type mutable ShortReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given ShortReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(min(self.chunk, into.count()), self.data.count() - self.cursor);
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+private type mutable ShortWriter(storage: ByteBuffer, chunk: Int);
+
+given ShortWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(self.chunk, from.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+private type ZeroWriter();
+
+given ZeroWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = Result[Int].Ok(0);
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+private let generated(length: Int): List[UInt8] = {
+    let out = List[UInt8].new();
+    let mutable state = UInt(11);
+    for _ in 0..<length then {
+        state = (state * UInt(109) + UInt(17)) % UInt(251);
+        out.push(UInt8(state));
+    };
+    return out;
+};
+
+private let copy_bytes(source: List[UInt8]): List[UInt8] = {
+    let out = List[UInt8].new();
+    source.borrow_slice((bytes) => out.push_slice(bytes));
+    return out;
+};
+
+private let gzip_bytes(source: List[UInt8], write_chunk: Int): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = GzipEncoder[ShortWriter].new(
+        ShortWriter(storage, 1),
+        options = CompressionOptions.new().unwrap().with_level(
+            CompressionLevel.Best(),
+        ).unwrap().with_buffer_size(7).unwrap(),
+    ).unwrap();
+    let mutable at = 0;
+    while at < source.count() then {
+        let start = at;
+        let end = min(source.count(), at + write_chunk);
+        source.borrow_slice((bytes) => encoder.write(from = bytes[start..<end])).unwrap();
+        at = end;
+    };
+    assert(encoder.position() == source.count(), "gzip accepted position");
+    let _ = encoder.into_inner().unwrap();
+    return storage.to_list();
+};
+
+private let deflate_bytes(source: List[UInt8], write_chunk: Int): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = DeflateEncoder[ShortWriter].new(
+        ShortWriter(storage, 2),
+        options = CompressionOptions.new().unwrap(),
+    ).unwrap();
+    let mutable at = 0;
+    while at < source.count() then {
+        let start = at;
+        let end = min(source.count(), at + write_chunk);
+        source.borrow_slice((bytes) => encoder.write(from = bytes[start..<end])).unwrap();
+        at = end;
+    };
+    encoder.finish().unwrap();
+    encoder.finish().unwrap();
+    when encoder.write(from = "x".as_bytes()) in {
+        .Ok(_) then assert(false, "deflate write after finish accepted"),
+        .Error(_) then {},
+    };
+    return storage.to_list();
+};
+
+private let assert_compression_error(
+    error: Error,
+    kind_expected: CompressionErrorKind,
+): Void = {
+    if error is concrete: CompressionError then {
+        when kind_expected in {
+            .InvalidData() then assert(concrete.kind() is .InvalidData(), "invalid-data kind"),
+            .Truncated() then assert(concrete.kind() is .Truncated(), "truncated kind"),
+            .DecodedLimit() then assert(
+                concrete.kind() is .DecodedLimit(),
+                "decoded-limit kind",
+            ),
+            .Io() then assert(concrete.kind() is .Io(), "I/O kind"),
+            .InvalidOptions() then assert(
+                concrete.kind() is .InvalidOptions(),
+                "options kind",
+            ),
+            .Unsupported() then assert(
+                concrete.kind() is .Unsupported(),
+                "unsupported kind",
+            ),
+            .Backend() then assert(concrete.kind() is .Backend(), "backend kind"),
+            .Lifecycle() then assert(concrete.kind() is .Lifecycle(), "lifecycle kind"),
+        };
+    } else {
+        assert(false, "compression error lost concrete type");
+    };
+};
+
+let main(): Int = {
+    for length in 0..<257 then {
+        let source = generated(length);
+        let encoded = gzip_bytes(source, length % 13 + 1);
+        let decoder = GzipDecoder[ShortReader].new(
+            ShortReader(encoded, 0, length % 5 + 1),
+            options = DecompressionOptions.new(
+                max_output_bytes = Int.max_value(),
+                buffer_size = 9,
+            ).unwrap(),
+        ).unwrap();
+        let decoded = decoder.read_all().unwrap();
+        assert(decoded == source, "gzip round trip \(length)");
+        assert(decoder.decoded_position() == length, "gzip decoded position");
+        assert(decoder.position() == encoded.count(), "gzip compressed position");
+    };
+    println("compress stream gzip ok");
+
+    for length in 0..<129 then {
+        let source = generated(length);
+        let encoded = deflate_bytes(source, length % 11 + 1);
+        let decoder = DeflateDecoder[ShortReader].new(
+            ShortReader(encoded, 0, length % 7 + 1),
+            options = DecompressionOptions.new(
+                max_output_bytes = Int.max_value(),
+            ).unwrap(),
+        ).unwrap();
+        assert(decoder.read_all().unwrap() == source, "deflate round trip \(length)");
+    };
+    println("compress stream deflate ok");
+
+    let source = generated(128);
+    let encoded = gzip_bytes(source, 3);
+    let malformed = copy_bytes(encoded);
+    malformed[10] = malformed[10] ^ UInt8(255);
+    let bad = GzipDecoder[ShortReader].new(
+        ShortReader(malformed, 0, 2),
+        options = DecompressionOptions.new(
+            max_output_bytes = Int.max_value(),
+        ).unwrap(),
+    ).unwrap();
+    when bad.read_all() in {
+        .Ok(_) then assert(false, "malformed gzip accepted"),
+        .Error(error) then assert_compression_error(
+            error,
+            CompressionErrorKind.InvalidData(),
+        ),
+    };
+
+    let truncated = copy_bytes(encoded);
+    for _ in 0..<5 then {
+        let _ = truncated.pop();
+    };
+    let short = GzipDecoder[ShortReader].new(
+        ShortReader(truncated, 0, 1),
+        options = DecompressionOptions.new(
+            max_output_bytes = Int.max_value(),
+        ).unwrap(),
+    ).unwrap();
+    when short.read_all() in {
+        .Ok(_) then assert(false, "truncated gzip accepted"),
+        .Error(error) then assert_compression_error(
+            error,
+            CompressionErrorKind.Truncated(),
+        ),
+    };
+
+    let trailing = copy_bytes(encoded);
+    trailing.push(123);
+    let extra = GzipDecoder[ShortReader].new(
+        ShortReader(trailing, 0, 100),
+        options = DecompressionOptions.new(
+            max_output_bytes = Int.max_value(),
+        ).unwrap(),
+    ).unwrap();
+    when extra.read_all() in {
+        .Ok(_) then assert(false, "gzip trailing data accepted"),
+        .Error(error) then assert_compression_error(
+            error,
+            CompressionErrorKind.InvalidData(),
+        ),
+    };
+
+    let limited = GzipDecoder[ShortReader].new(
+        ShortReader(encoded, 0, 4),
+        options = DecompressionOptions.new(
+            max_output_bytes = 127,
+        ).unwrap(),
+    ).unwrap();
+    when limited.read_all() in {
+        .Ok(_) then assert(false, "gzip decoded limit ignored"),
+        .Error(error) then assert_compression_error(
+            error,
+            CompressionErrorKind.DecodedLimit(),
+        ),
+    };
+
+    when CompressionOptions.new(
+        level = CompressionLevel.Fixed(10),
+    ) in {
+        .Ok(_) then assert(false, "invalid fixed compression level accepted"),
+        .Error(error) then assert_compression_error(
+            error,
+            CompressionErrorKind.InvalidOptions(),
+        ),
+    };
+    assert(
+        DecompressionOptions.new(max_output_bytes = -1).is_error(),
+        "negative decoded limit",
+    );
+    assert(
+        CompressionOptions.new(buffer_size = 0).is_error(),
+        "zero compression buffer",
+    );
+    assert(
+        CompressionOptions.new().unwrap().with_buffer_size(0).is_error(),
+        "invalid compression buffer update",
+    );
+    let zero = GzipEncoder[ZeroWriter].new(
+        ZeroWriter(),
+        options = CompressionOptions.new().unwrap(),
+    ).unwrap();
+    when zero.write(from = generated(100).into_slice()) in {
+        .Ok(_) then {},
+        .Error(error) then assert_compression_error(error, CompressionErrorKind.Io()),
+    };
+    assert(zero.flush().is_error(), "encoder sink failure remembered");
+    println("compress stream errors ok");
+    return 0;
+};

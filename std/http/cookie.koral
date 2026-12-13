@@ -1,0 +1,971 @@
+using "std" { ... };
+using "std/sync" { Mutex };
+using "std/time" { DateTime };
+using "std/url" { Url, UrlHost };
+
+/// A structured Cookie or Set-Cookie parsing failure.
+public type sendable CookieError(
+    protected detail: String,
+    protected position: Int,
+);
+
+/// Inspect cookie parsing diagnostics and source positions.
+given CookieError {
+    /// Return the validation diagnostic.
+    public detail(self): String = self.detail;
+    /// Return the original header byte offset.
+    public position(self): Int = self.position;
+};
+
+/// Expose cookie parsing failures through the standard Error interface.
+given CookieError: Error {
+    /// Return the parsing diagnostic.
+    public message(self): String = self.detail;
+    /// Cookie syntax failures do not wrap another error.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Render cookie parsing failures as their diagnostic text.
+given CookieError: ToString {
+    /// Return the parsing diagnostic.
+    public to_string(self): String = self.detail;
+};
+
+protected let mime_error(detail: String, position: Int): CookieError =
+    CookieError(detail, position);
+
+protected let is_mime_ows(value: UInt8): Bool = value == 9 or value == 32;
+
+protected let skip_ows(text: String, mutable at: Int): Int = {
+    while at < text.count() and is_mime_ows(text.as_bytes()[at]) then {
+        at += 1;
+    };
+    return at;
+};
+
+protected let valid_token(text: String): Bool = {
+    if text.count() == 0 then { return false; };
+    for value in text.as_bytes() then {
+        if not is_token_byte(value) then { return false; };
+    };
+    return true;
+};
+
+protected let valid_field_text(text: String): Bool = {
+    for value in text.as_bytes() then {
+        if (value < 32 and value != 9) or value == 127 then { return false; };
+    };
+    return true;
+};
+
+protected let token_end(text: String, at: Int): Int = {
+    let mutable end = at;
+    while end < text.count() and is_token_byte(text.as_bytes()[end]) then {
+        end += 1;
+    };
+    return end;
+};
+
+protected let parse_token_at(text: String, at: Int, what: String): Result[Pair[String, Int]] = {
+    let end = token_end(text, at);
+    if end == at then {
+        return Result[Pair[String, Int]].Error(mime_error("invalid " + what + ": expected token", at));
+    };
+    return Result[Pair[String, Int]].Ok(Pair[String, Int](text.substring(at..<end), end));
+};
+
+protected let parse_quoted_at(text: String, at: Int): Result[Pair[String, Int]] = {
+    let bytes = text.as_bytes();
+    let mutable pos = at + 1;
+    let out = StringBuilder.new();
+    while pos < bytes.count() then {
+        let value = bytes[pos];
+        if value == 34 then {
+            return Result[Pair[String, Int]].Ok(Pair[String, Int](out.to_string(), pos + 1));
+        };
+        if value == 92 then {
+            if pos + 1 >= bytes.count() then {
+                return Result[Pair[String, Int]].Error(mime_error("invalid quoted-string: trailing escape", pos));
+            };
+            let escaped = bytes[pos + 1];
+            if (escaped < 32 and escaped != 9) or escaped == 127 then {
+                return Result[Pair[String, Int]].Error(mime_error("invalid quoted-string escape: control byte", pos + 1));
+            };
+            out.push_byte(escaped);
+            pos += 2;
+            continue;
+        };
+        if (value < 32 and value != 9) or value == 127 then {
+            return Result[Pair[String, Int]].Error(mime_error("invalid quoted-string: control byte", pos));
+        };
+        out.push_byte(value);
+        pos += 1;
+    };
+    return Result[Pair[String, Int]].Error(mime_error("invalid quoted-string: missing closing quote", at));
+};
+
+protected let quote_parameter(value: String): String = {
+    if valid_token(value) then { return value; };
+    let out = StringBuilder.new();
+    out.push_byte(34);
+    for byte in value.as_bytes() then {
+        if byte == 34 or byte == 92 then { out.push_byte(92); };
+        out.push_byte(byte);
+    };
+    out.push_byte(34);
+    return out.to_string();
+};
+
+protected let parse_cookie_pair_at(
+    text: String,
+    start: Int,
+    stop_at_semicolon: Bool,
+): Result[Pair[Pair[String, String], Int]] = {
+    let bytes = text.as_bytes();
+    let mutable at = skip_ows(text, start);
+    let name_pair = parse_token_at(text, at, "cookie name") or let e in {
+        return Result[Pair[Pair[String, String], Int]].Error(e);
+    };
+    at = skip_ows(text, name_pair.second);
+    if at >= bytes.count() or bytes[at] != 61 then {
+        return Result[Pair[Pair[String, String], Int]].Error(
+            mime_error("invalid cookie pair: expected '='", at),
+        );
+    };
+    at = skip_ows(text, at + 1);
+    if at >= bytes.count() then {
+        return Result[Pair[Pair[String, String], Int]].Ok(
+            Pair[Pair[String, String], Int](
+                Pair[String, String](name_pair.first, ""),
+                at,
+            ),
+        );
+    };
+    let mutable value = "";
+    if bytes[at] == 34 then {
+        let quoted = parse_quoted_at(text, at) or let e in {
+            return Result[Pair[Pair[String, String], Int]].Error(e);
+        };
+        value = quoted.first;
+        at = quoted.second;
+    } else {
+        let begin = at;
+        while at < bytes.count() and bytes[at] != 59 and not is_mime_ows(bytes[at]) then {
+            let value_byte = bytes[at];
+            if not (value_byte == 33 or (value_byte >= 35 and value_byte <= 43) or (value_byte >= 45 and value_byte <= 58) or (value_byte >= 60 and value_byte <= 91) or (value_byte >= 93 and value_byte <= 126) or value_byte >= 128) then {
+                return Result[Pair[Pair[String, String], Int]].Error(
+                    mime_error("invalid cookie value byte", at),
+                );
+            };
+            at += 1;
+        };
+        value = text.substring(begin..<at);
+    };
+    at = skip_ows(text, at);
+    if not stop_at_semicolon and at != bytes.count() then {
+        return Result[Pair[Pair[String, String], Int]].Error(
+            mime_error("unexpected data after cookie value", at),
+        );
+    };
+    return Result[Pair[Pair[String, String], Int]].Ok(
+        Pair[Pair[String, String], Int](Pair[String, String](name_pair.first, value), at),
+    );
+};
+
+protected let cookie_value_needs_quotes(value: String): Bool = {
+    if value.is_empty() then {
+        return false;
+    };
+    for byte in value.as_bytes() then {
+        if byte == 44 or byte == 59 or byte == 92 or byte == 34 or byte < 33 or byte == 127 then {
+            return true;
+        };
+    };
+    return false;
+};
+
+protected let render_cookie_value(value: String): String = {
+    if not cookie_value_needs_quotes(value) then {
+        return value;
+    };
+    return quote_parameter(value);
+};
+
+/// Construct and parse request-cookie pairs.
+given Cookie: Parseable {
+    /// Parse one cookie-pair; attributes and additional pairs are rejected.
+    public parse(text: String): Result[Cookie] = {
+        if not valid_field_text(text) then {
+            return Result[Cookie].Error(mime_error("invalid Cookie: control byte", 0));
+        };
+        let pair = parse_cookie_pair_at(text, 0, false) or let e in {
+            return Result[Cookie].Error(e);
+        };
+        return Result[Cookie].Ok(Cookie(pair.first.first, pair.first.second));
+    };
+};
+
+/// Construct and inspect request-cookie pairs.
+given Cookie {
+    /// Construct and validate one request-cookie name/value pair.
+    public new(name: String, value: String): Result[Cookie] = {
+        if not valid_token(name) then {
+            return Result[Cookie].Error(mime_error("invalid cookie name", 0));
+        };
+        let rendered = render_cookie_value(value);
+        let candidate = "\(name)=\(rendered)";
+        let parsed = Cookie.parse(candidate);
+        return parsed;
+    };
+
+    /// Parse an ordered `Cookie` request header.
+    public parse_header(text: String): Result[List[Cookie]] = {
+        if not valid_field_text(text) then {
+            return Result[List[Cookie]].Error(
+                mime_error("invalid Cookie header: control byte", 0),
+            );
+        };
+        let cookies = List[Cookie].new();
+        if text.trim_ascii().is_empty() then {
+            return Result[List[Cookie]].Ok(cookies);
+        };
+        let mutable at = 0;
+        while at < text.count() then {
+            let pair = parse_cookie_pair_at(text, at, true) or let e in {
+                return Result[List[Cookie]].Error(e);
+            };
+            cookies.push(Cookie(pair.first.first, pair.first.second));
+            at = pair.second;
+            if at == text.count() then {
+                break;
+            };
+            if text.as_bytes()[at] != 59 then {
+                return Result[List[Cookie]].Error(
+                    mime_error("invalid Cookie header: expected ';'", at),
+                );
+            };
+            at += 1;
+        };
+        return Result[List[Cookie]].Ok(cookies);
+    };
+
+    /// Return the cookie name.
+    public name(self): String = self._name;
+    /// Return the unquoted cookie value.
+    public value(self): String = self._value;
+};
+
+/// Render one request-cookie pair.
+given Cookie: ToString {
+    /// Render a validated cookie value, quoting it when necessary.
+    public to_string(self): String = self._name + "=" + render_cookie_value(self._value);
+};
+
+protected let split_cookie_attributes(text: String): Result[List[String]] = {
+    let out = List[String].new();
+    let bytes = text.as_bytes();
+    let mutable start = 0;
+    let mutable at = 0;
+    let mutable quoted = false;
+    let mutable escaped = false;
+    while at < bytes.count() then {
+        let byte = bytes[at];
+        if quoted and escaped then {
+            escaped = false;
+        } else if quoted and byte == 92 then {
+            escaped = true;
+        } else if byte == 34 then {
+            quoted = not quoted;
+        } else if byte == 59 and not quoted then {
+            out.push(text.substring(start..<at));
+            start = at + 1;
+        };
+        at += 1;
+    };
+    if quoted or escaped then {
+        return Result[List[String]].Error(
+            mime_error("invalid Set-Cookie: unterminated quoted-string", start),
+        );
+    };
+    out.push(text.substring(start..<text.count()));
+    return Result[List[String]].Ok(out);
+};
+
+protected let set_cookie_attribute_position(
+    attributes: FrozenList[Pair[String, Option[String]]],
+    name: String,
+): Option[Int] = {
+    let values = attributes.to_list();
+    let lower = name.to_ascii_lowercase();
+    let mutable at = 0;
+    for pair in values then {
+        if pair.first.to_ascii_lowercase() == lower then {
+            return Option[Int].Some(at);
+        };
+        at += 1;
+    };
+    return Option[Int].None();
+};
+
+protected let list_has_set_cookie_attribute(
+    attributes: List[Pair[String, Option[String]]],
+    name: String,
+): Bool = {
+    let lower = name.to_ascii_lowercase();
+    for pair in attributes then {
+        if pair.first.to_ascii_lowercase() == lower then {
+            return true;
+        };
+    };
+    return false;
+};
+
+protected let set_cookie_attribute(
+    attributes: FrozenList[Pair[String, Option[String]]],
+    name: String,
+): Option[String] = {
+    let values = attributes.to_list();
+    let lower = name.to_ascii_lowercase();
+    for pair in values then {
+        if pair.first.to_ascii_lowercase() == lower then {
+            return pair.second;
+        };
+    };
+    return Option[String].None();
+};
+
+protected let parse_cookie_decimal(value: String): Result[Int] = {
+    let bytes = value.as_bytes();
+    if bytes.count() == 0 then {
+        return Result[Int].Error(mime_error("invalid Max-Age: empty value", 0));
+    };
+    let mutable at = 0;
+    let mutable negative = false;
+    if bytes[0] == 45 then {
+        negative = true;
+        at = 1;
+    };
+    if at == bytes.count() then {
+        return Result[Int].Error(mime_error("invalid Max-Age", 0));
+    };
+    let mutable number = Int(0);
+    while at < bytes.count() then {
+        if bytes[at] < 48 or bytes[at] > 57 then {
+            return Result[Int].Error(mime_error("invalid Max-Age", at));
+        };
+        let digit = Int(bytes[at]) - 48;
+        if number > (Int.max_value() - digit) / 10 then {
+            return Result[Int].Error(mime_error("Max-Age out of range", at));
+        };
+        number = number * 10 + digit;
+        at += 1;
+    };
+    return Result[Int].Ok(if negative then 0 - number else number);
+};
+
+/// Parse and inspect Set-Cookie response values.
+given SetCookie: Parseable {
+    /// Parse and validate one `Set-Cookie` field value.
+    public parse(text: String): Result[SetCookie] = {
+        if not valid_field_text(text) then {
+            return Result[SetCookie].Error(
+                mime_error("invalid Set-Cookie: control byte", 0),
+            );
+        };
+        let parts = split_cookie_attributes(text) or let e in {
+            return Result[SetCookie].Error(e);
+        };
+        if parts.count() == 0 then {
+            return Result[SetCookie].Error(mime_error("empty Set-Cookie", 0));
+        };
+        let pair = parse_cookie_pair_at(parts[0], 0, false) or let e in {
+            return Result[SetCookie].Error(e);
+        };
+        let attrs = List[Pair[String, Option[String]]].new();
+        let mutable index = 1;
+        while index < parts.count() then {
+            let raw = parts[index].trim_ascii();
+            if raw.is_empty() then {
+                return Result[SetCookie].Error(
+                    mime_error("invalid Set-Cookie: empty attribute", index),
+                );
+            };
+            let equals = raw.find("=");
+            let attr_name = trim_attribute_name(
+                when equals in {
+                    .Some(at) then raw.substring(0..<at),
+                    .None() then raw,
+                },
+            );
+            if not valid_token(attr_name) then {
+                return Result[SetCookie].Error(
+                    mime_error("invalid Set-Cookie attribute name", index),
+                );
+            };
+            let lower = attr_name.to_ascii_lowercase();
+            if list_has_set_cookie_attribute(attrs, lower) then {
+                return Result[SetCookie].Error(
+                    mime_error("duplicate Set-Cookie attribute '\(attr_name)'", index),
+                );
+            };
+            let mutable attr_value = Option[String].None();
+            when equals in {
+                .Some(at) then {
+                    let raw_value = raw.substring((at + 1)...).trim_ascii();
+                    if raw_value.is_empty() then {
+                        return Result[SetCookie].Error(
+                            mime_error(
+                                "invalid Set-Cookie attribute: empty value",
+                                index,
+                            ),
+                        );
+                    };
+                    if lower == "secure" or lower == "httponly" or lower == "partitioned" then {
+                        return Result[SetCookie].Error(
+                            mime_error(
+                                "Set-Cookie flag attribute cannot have a value",
+                                index,
+                            ),
+                        );
+                    };
+                    let value_pair = if raw_value.as_bytes()[0] == 34 then {
+                        parse_quoted_at(raw_value, 0) or let e in {
+                            return Result[SetCookie].Error(e);
+                        }
+                    } else {
+                        Pair[String, Int](raw_value, raw_value.count())
+                    };
+                    if value_pair.second != raw_value.count() then {
+                        return Result[SetCookie].Error(
+                            mime_error(
+                                "trailing data after quoted cookie attribute",
+                                index,
+                            ),
+                        );
+                    };
+                    attr_value = Option[String].Some(value_pair.first);
+                },
+                .None() then {
+                    if lower != "secure" and lower != "httponly" and lower != "partitioned" then {
+                        return Result[SetCookie].Error(
+                            mime_error(
+                                "Set-Cookie attribute '\(attr_name)' needs a value",
+                                index,
+                            ),
+                        );
+                    };
+                },
+            };
+            if lower == "max-age" then {
+                parse_cookie_decimal(attr_value.unwrap()) or let e in {
+                    return Result[SetCookie].Error(e);
+                };
+            } else if lower == "samesite" then {
+                let same = attr_value.unwrap().to_ascii_lowercase();
+                if same != "strict" and same != "lax" and same != "none" then {
+                    return Result[SetCookie].Error(
+                        mime_error("invalid SameSite value", index),
+                    );
+                };
+            };
+            if attr_value.is_some() and not valid_field_text(attr_value.unwrap()) then {
+                return Result[SetCookie].Error(
+                    mime_error("invalid Set-Cookie attribute value", index),
+                );
+            };
+            attrs.push(Pair[String, Option[String]](attr_name, attr_value));
+            index += 1;
+        };
+        return Result[SetCookie].Ok(
+            SetCookie(pair.first.first, pair.first.second, attrs.into_frozen_list()),
+        );
+    };
+};
+
+/// Inspect validated Set-Cookie response values.
+given SetCookie {
+    /// Return the cookie name.
+    public name(self): String = self._name;
+    /// Return the unquoted cookie value.
+    public value(self): String = self._value;
+    /// Return the Domain attribute.
+    public domain(self): Option[String] = set_cookie_attribute(
+        self._attributes,
+        "domain",
+    );
+    /// Return the Path attribute.
+    public path(self): Option[String] = set_cookie_attribute(self._attributes, "path");
+    /// Return the Expires attribute.
+    public expires(self): Option[String] =
+        set_cookie_attribute(self._attributes, "expires");
+    /// Return Max-Age as a checked machine integer.
+    public max_age(self): Option[Int] = when self._attributes_attr("max-age") in {
+        .Some(value) then Option[Int].Some(parse_cookie_decimal(value).unwrap()),
+        .None() then Option[Int].None(),
+    };
+    /// Whether the Secure flag is present.
+    public secure(self): Bool =
+        set_cookie_attribute_position(self._attributes, "secure").is_some();
+    /// Whether the HttpOnly flag is present.
+    public http_only(self): Bool =
+        set_cookie_attribute_position(self._attributes, "httponly").is_some();
+    /// Whether the Partitioned flag is present.
+    public partitioned(self): Bool =
+        set_cookie_attribute_position(self._attributes, "partitioned").is_some();
+    /// Return the validated SameSite attribute text.
+    public same_site(self): Option[String] =
+        set_cookie_attribute(self._attributes, "samesite");
+
+    /// Return any known or extension attribute value by case-insensitive name.
+    ///
+    /// Flag attributes return `.None()` because they have no value. Use the
+    /// dedicated `secure`, `http_only`, or `partitioned` accessors to test them.
+    public attribute(self, name: String): Option[String] = self._attributes_attr(name);
+
+    protected _attributes_attr(self, name: String): Option[String] =
+        set_cookie_attribute(self._attributes, name);
+};
+
+protected let trim_attribute_name(text: String): String = text.trim_ascii();
+
+protected let render_set_cookie_attribute(name: String, value: String): String = {
+    let lower = name.to_ascii_lowercase();
+    if lower == "max-age" or lower == "samesite" then {
+        return value;
+    };
+    if lower == "expires" and not value.contains(";") and not value.contains("\"") and not value.contains(
+        "\\",
+    ) and not value.is_empty() and not is_mime_ows(value[0]) and not is_mime_ows(
+        value[value.count() - 1],
+    ) then {
+        return value;
+    };
+    if not value.is_empty() and (is_mime_ows(value[0]) or is_mime_ows(
+        value[value.count() - 1],
+    )) then {
+        return quote_parameter(value);
+    };
+    for byte in value.as_bytes() then {
+        if byte == 59 or byte == 34 or byte == 92 or (byte < 32 and byte != 9) or byte == 127 then {
+            return quote_parameter(value);
+        };
+    };
+    return value;
+};
+
+/// Render a validated Set-Cookie field value.
+given SetCookie: ToString {
+    /// Preserve attribute order while safely rendering quoted values.
+    public to_string(self): String = {
+        let out = StringBuilder.new();
+        out.push_string(self._name);
+        out.push_byte(61);
+        out.push_string(render_cookie_value(self._value));
+        for pair in self._attributes.to_list() then {
+            out.push_string("; ");
+            out.push_string(pair.first);
+            when pair.second in {
+                .Some(value) then {
+                    out.push_byte(61);
+                    out.push_string(render_set_cookie_attribute(pair.first, value));
+                },
+                .None() then {},
+            };
+        };
+        return out.to_string();
+    };
+};
+
+protected let cookie_host(url: Url): Option[String] = when url.host() in {
+    .Some(value) then Option[String].Some(
+        url_host_text(value).unwrap().to_ascii_lowercase(),
+    ),
+    .None() then Option[String].None(),
+};
+
+protected let cookie_secure_url(url: Url): Bool = when url.scheme() in {
+    .Some(value) then value.to_ascii_lowercase() == "https",
+    .None() then false,
+};
+
+protected let cookie_domain_match(host: String, domain: String): Bool =
+    host == domain or host.ends_with("." + domain);
+
+protected let cookie_default_path(request_path: String): String = {
+    let path = if request_path.is_empty() or not request_path.starts_with("/") then "/"
+    else request_path;
+    if path == "/" or not path.starts_with("/") then {
+        return "/";
+    };
+    let bytes = path.as_bytes();
+    let mutable slash = 0;
+    let mutable index = 0;
+    while index < bytes.count() then {
+        if bytes[index] == 47 then {
+            slash = index;
+        };
+        index += 1;
+    };
+    return if slash <= 0 then "/" else path.substring(0..<slash);
+};
+
+protected let cookie_path_match(request_path: String, cookie_path: String): Bool = {
+    if request_path == cookie_path then {
+        return true;
+    };
+    if not request_path.starts_with(cookie_path) then {
+        return false;
+    };
+    return cookie_path.ends_with("/") or request_path[cookie_path.count()] == UInt8(47);
+};
+
+protected let parse_cookie_date(text: String): Option[Int64] = {
+    let formats = [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%A, %d-%b-%Y %H:%M:%S GMT",
+        "%a %b %d %H:%M:%S %Y",
+    ];
+    for format in formats then {
+        when DateTime.parse_formatted(text, with = format) in {
+            .Ok(value) then return Option[Int64].Some(value.to_unix_seconds()),
+            .Error(_) then {},
+        };
+    };
+    return Option[Int64].None();
+};
+
+protected let parse_cookie_for_jar(
+    url: Url,
+    set_cookie: SetCookie,
+    sequence: UInt64,
+): Result[Option[HttpCookie]] = {
+    let host = when cookie_host(url) in {
+        .Some(value) then value,
+        .None() then return Result[Option[HttpCookie]].Error("cookie URL has no host"),
+    };
+    let mutable domain = host;
+    let mutable host_only = true;
+    let mutable path = cookie_default_path(url.path());
+    when set_cookie.domain() in {
+        .Some(raw_domain) then {
+            let raw = raw_domain.to_ascii_lowercase();
+            let normalized = if raw.starts_with(".") then raw.substring(1..<raw.count())
+            else raw;
+            if normalized.is_empty() or normalized.ends_with(".") or not cookie_domain_match(
+                host,
+                normalized,
+            ) then {
+                return Result[Option[HttpCookie]].Ok(Option[HttpCookie].None());
+            };
+            domain = normalized;
+            host_only = false;
+        },
+        .None() then {},
+    };
+    when set_cookie.path() in {
+        .Some(value) then if value.starts_with("/") then {
+            path = value;
+        },
+        .None() then {},
+    };
+    let secure = set_cookie.secure();
+    let same_site = when set_cookie.same_site() in {
+        .Some(value) then Option[String].Some(value.to_ascii_lowercase()),
+        .None() then Option[String].None(),
+    };
+    if same_site is .Some("none") and not secure then {
+        return Result[Option[HttpCookie]].Ok(Option[HttpCookie].None());
+    };
+    let now = DateTime.now_utc().to_unix_seconds();
+    let expiry = when set_cookie.max_age() in {
+        .Some(value) then {
+            let age = Int64(value);
+            if age <= 0 then Option[Int64].Some(0) else if age > Int64.max_value() - now then Option[Int64].Some(Int64.max_value()) else Option[Int64].Some(now + age)
+        },
+        .None() then when set_cookie.expires() in {
+            .Some(value) then parse_cookie_date(value),
+            .None() then Option[Int64].None(),
+        },
+    };
+    return Result[Option[HttpCookie]].Ok(
+        Option[HttpCookie].Some(
+            HttpCookie(
+                set_cookie.name(),
+                set_cookie.value(),
+                domain,
+                path,
+                host_only,
+                secure,
+                set_cookie.http_only(),
+                same_site,
+                expiry,
+                sequence,
+            ),
+        ),
+    );
+};
+
+protected let same_site_request(
+    cookie_url: Url,
+    request_url: Url,
+): Bool = {
+    let first = cookie_host(cookie_url);
+    let second = cookie_host(request_url);
+    return when first in {
+        .Some(left) then when second in {
+            .Some(right) then cookie_domain_match(left, right) or cookie_domain_match(
+                right,
+                left,
+            ),
+            .None() then false,
+        },
+        .None() then false,
+    };
+};
+
+/// Construct and use a bounded concurrent cookie store.
+given CookieJar {
+    /// Create an empty jar retaining at most `max_cookies` entries.
+    public new(
+        max_cookies: Int = 1024,
+        max_cookies_per_domain: Int = 128,
+    ): Result[CookieJar] = {
+        if max_cookies <= 0 or max_cookies_per_domain <= 0 then {
+            return Result[CookieJar].Error("cookie jar capacity must be positive");
+        };
+        return Result[CookieJar].Ok(
+            CookieJar(
+                Mutex.new(),
+                List[HttpCookie].new(),
+                max_cookies,
+                max_cookies_per_domain,
+                UInt64(0),
+            ),
+        );
+    };
+
+    /// Return the number of currently retained cookies after pruning expiry.
+    public count(self): Int = {
+        self.mutex.lock();
+        let now = DateTime.now_utc().to_unix_seconds();
+        let mutable index = 0;
+        while index < self.entries.count() then {
+            when self.entries[index].expires_at in {
+                .Some(expires_at) then if expires_at <= now then {
+                    self.entries.remove_at(index);
+                    continue;
+                },
+                .None() then {},
+            };
+            index += 1;
+        };
+        let count = self.entries.count();
+        self.mutex.unlock();
+        return count;
+    };
+
+    /// Discard all retained cookies.
+    public clear(self): Void = {
+        self.mutex.lock();
+        self.entries.clear();
+        self.mutex.unlock();
+    };
+
+    /// Store one `Set-Cookie` value. Invalid or inapplicable values are rejected.
+    public store(self, url: Url, set_cookie: SetCookie): Result[Void] = {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.next_sequence += UInt64(1);
+        let parsed = parse_cookie_for_jar(url, set_cookie, self.next_sequence) or return;
+        when parsed in {
+            .None() then return Result[Void].Ok({}),
+            .Some(cookie) then {
+                let now = DateTime.now_utc().to_unix_seconds();
+                let mutable index = 0;
+                while index < self.entries.count() then {
+                    let existing = self.entries[index];
+                    let expired = when existing.expires_at in {
+                        .Some(expires_at) then expires_at <= now,
+                        .None() then false,
+                    };
+                    if expired or existing.name == cookie.name
+                        and existing.domain == cookie.domain
+                        and existing.path == cookie.path then {
+                        self.entries.remove_at(index);
+                    } else {
+                        index += 1;
+                    };
+                };
+                when cookie.expires_at in {
+                    .Some(expires_at) then if expires_at <= now then {
+                        return Result[Void].Ok({});
+                    },
+                    .None() then {},
+                };
+                let mutable domain_count = 0;
+                for existing in self.entries then {
+                    if existing.domain == cookie.domain then {
+                        domain_count += 1;
+                    };
+                };
+                if domain_count >= self.max_cookies_per_domain then {
+                    let mutable oldest = Option[Int].None();
+                    let mutable at = 0;
+                    while at < self.entries.count() then {
+                        if self.entries[at].domain == cookie.domain and when oldest in {
+                            .Some(index) then self.entries[at].sequence < self.entries[index].sequence,
+                            .None() then true,
+                        } then {
+                            oldest = Option[Int].Some(at);
+                        };
+                        at += 1;
+                    };
+                    when oldest in {
+                        .Some(index) then self.entries.remove_at(index),
+                        .None() then {},
+                    };
+                };
+                if self.entries.count() >= self.max_cookies then {
+                    let mutable oldest = 0;
+                    let mutable at = 1;
+                    while at < self.entries.count() then {
+                        if self.entries[at].sequence < self.entries[oldest].sequence then {
+                            oldest = at;
+                        };
+                        at += 1;
+                    };
+                    self.entries.remove_at(oldest);
+                };
+                self.entries.push(cookie);
+            },
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Store every `Set-Cookie` field in a response header snapshot.
+    public store_from_headers(self, url: Url, headers: HttpHeaders): Void = {
+        for value in headers.get_all("Set-Cookie") then {
+            when SetCookie.parse(value) in {
+                .Ok(cookie) then {
+                    let _ = self.store(url, cookie);
+                },
+                .Error(_) then {},
+            };
+        };
+    };
+
+    /// Store every `Set-Cookie` field in an HTTP response.
+    public store_from_response(self, url: Url, response: HttpResponse): Void =
+        self.store_from_headers(url, response.headers());
+
+    protected cookie_header_for(
+        self,
+        url: Url,
+        navigation: Option[Url],
+        method: HttpMethod,
+    ): String = {
+        let host = when cookie_host(url) in {
+            .Some(value) then value,
+            .None() then return "",
+        };
+        let request_path = if url.path().is_empty() then "/" else url.path();
+        let secure = cookie_secure_url(url);
+        let safe_method = method is .Get() or method is .Head();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        let now = DateTime.now_utc().to_unix_seconds();
+        let selected = List[HttpCookie].new();
+        let mutable index = 0;
+        while index < self.entries.count() then {
+            let cookie = self.entries[index];
+            let mutable expired = false;
+            when cookie.expires_at in {
+                .Some(value) then {
+                    expired = value <= now;
+                },
+                .None() then {},
+            };
+            if expired then {
+                self.entries.remove_at(index);
+                continue;
+            };
+            let host_matches = if cookie.host_only then host == cookie.domain
+            else cookie_domain_match(host, cookie.domain);
+            let mutable same_site = true;
+            when cookie.same_site in {
+                .Some(value) then when navigation in {
+                    .Some(previous) then {
+                        let cross_site = not same_site_request(previous, url);
+                        if value == "strict" then {
+                            same_site = not cross_site;
+                        } else if value == "lax" then {
+                            same_site = not cross_site or safe_method;
+                        };
+                    },
+                    .None() then {},
+                },
+                .None() then {},
+            };
+            if host_matches and cookie_path_match(request_path, cookie.path) and (
+                not cookie.secure or secure
+            ) and same_site then {
+                selected.push(cookie);
+            };
+            index += 1;
+        };
+        selected.sort_by((cookie) => 0 - cookie.path.count());
+        let out = StringBuilder.new();
+        let mutable first = true;
+        for cookie in selected then {
+            if not first then {
+                out.push_string("; ");
+            };
+            out.push_string(cookie.name);
+            out.push_byte(61);
+            out.push_string(cookie.value);
+            first = false;
+        };
+        return out.to_string();
+    };
+
+    /// Return the Cookie field value for a top-level request.
+    public cookie_header(
+        self,
+        url: Url,
+        site_url: Option[Url] = .None(),
+    ): Option[String] = {
+        let value = self.cookie_header_for(url, site_url, HttpMethod.Get());
+        return if value.is_empty() then Option[String].None()
+        else Option[String].Some(value);
+    };
+
+    /// Return cookies as a renderable request-field value.
+    public cookies_for(
+        self,
+        url: Url,
+        site_url: Option[Url] = .None(),
+    ): String =
+        when self.cookie_header(url, site_url = site_url) in {
+            .Some(value) then value,
+            .None() then "",
+        };
+
+    /// Add a Cookie field when the request does not already provide one.
+    public add_to_request(self, request: HttpRequest): Result[Void] =
+        self.add_to_request_from(request, Option[Url].None());
+
+    protected add_to_request_from(
+        self,
+        request: HttpRequest,
+        navigation: Option[Url],
+    ): Result[Void] = {
+        if request.headers().contains("Cookie") then {
+            return Result[Void].Ok({});
+        };
+        let value = self.cookie_header_for(request.url(), navigation, request.method());
+        if not value.is_empty() then {
+            request.headers().append("Cookie", value) or return;
+        };
+        return Result[Void].Ok({});
+    };
+};

@@ -35,6 +35,16 @@ public type sendable HttpStatus(protected _code: UInt16);
 /// A mutable, order-preserving collection of HTTP field lines.
 public type mutable HttpHeaders(protected mutable entries: List[Pair[String, String]]);
 
+/// A single `Cookie` request-header name/value pair.
+public type sendable Cookie(protected _name: String, protected _value: String);
+
+/// An immutable parsed `Set-Cookie` response-header value.
+public type sendable SetCookie(
+    protected _name: String,
+    protected _value: String,
+    protected _attributes: FrozenList[Pair[String, Option[String]]],
+);
+
 protected type sendable HttpBodyFraming {
     Stream(),
     Fixed(),
@@ -48,6 +58,7 @@ protected type sendable HttpBodyFraming {
 /// response bodies also own progress toward returning a connection to its pool.
 public type mutable HttpBody(
     protected mutable source: Option[([]mutable UInt8) -> Result[Int]],
+    protected replay_bytes: Option[FrozenList[UInt8]],
     protected mutable connection: Option[HttpConnection],
     protected mutable pool_owner: Option[HttpClient],
     protected mutable framing: HttpBodyFraming,
@@ -83,6 +94,9 @@ public type sendable HttpErrorKind {
     Protocol(),
     HeaderLimit(),
     BodyLimit(),
+    Redirect(),
+    Proxy(),
+    ProxyAuth(),
     ConnectionClosed(),
     ServerClosed(),
     Other(),
@@ -96,6 +110,54 @@ public type sendable HttpError(
     protected _source: Option[Error],
 );
 
+/// Immutable automatic redirect scope and hop policy.
+public type sendable RedirectPolicy {
+    Disabled(),
+    SameOrigin(max_redirects: Int),
+    CrossOrigin(max_redirects: Int, allow_https_to_http: Bool),
+};
+
+/// Compatibility name for the HTTP redirect policy.
+public type HttpRedirectPolicy = RedirectPolicy;
+
+/// Credentials attached only to an explicitly configured HTTP proxy.
+public type sendable HttpProxyAuth {
+    None(),
+    Basic(username: String, password: String),
+    Bearer(token: String),
+};
+
+/// Immutable HTTP proxy endpoint and authentication policy.
+public type sendable HttpProxyConfig(
+    protected proxy_url: Url,
+    protected auth: HttpProxyAuth,
+    protected tls_policy: TlsClientConfig,
+    protected bypass_hosts: FrozenList[String],
+);
+
+protected type sendable HttpCookie(
+    protected name: String,
+    protected value: String,
+    protected domain: String,
+    protected path: String,
+    protected host_only: Bool,
+    protected secure: Bool,
+    protected http_only: Bool,
+    protected same_site: Option[String],
+    protected expires_at: Option[Int64],
+    protected sequence: UInt64,
+);
+
+/// A bounded, synchronized cookie store suitable for sharing through a client
+/// configuration.
+public type unsafe sendable mutable CookieJar(
+    protected mutex: Mutex,
+    protected mutable entries: List[HttpCookie],
+    protected max_cookies: Int,
+    protected max_cookies_per_domain: Int,
+    protected mutable next_sequence: UInt64,
+);
+
 /// Immutable HTTP client policy.
 public type sendable HttpClientConfig(
     protected connect_duration: Duration,
@@ -104,6 +166,10 @@ public type sendable HttpClientConfig(
     protected header_byte_limit: Int,
     protected header_count_limit: Int,
     protected tls_policy: TlsClientConfig,
+    protected redirect_policy: HttpRedirectPolicy,
+    protected cookie_jar: Option[CookieJar],
+    protected proxy_config: Option[HttpProxyConfig],
+    protected decompression_policy: HttpDecompressionConfig,
 );
 
 /// Public mutable per-request state supplied to an HTTP server handler.
@@ -114,19 +180,52 @@ public type mutable HttpServerRequest(
     protected tls_value: Bool,
     protected alpn_value: Option[String],
     protected peer_certificates_value: FrozenList[TlsCertificate],
+    protected mutable path_params_value: FrozenDict[String, String],
+);
+
+/// Sendable function used as an HTTP request handler.
+public type HttpHandler = sendable (HttpServerRequest) -> Result[HttpResponse];
+
+/// Sendable middleware wrapping the next handler in the chain.
+public type HttpMiddleware = sendable (HttpHandler, HttpServerRequest) -> Result[HttpResponse];
+
+protected type sendable HttpRouteSegment {
+    Literal(value: String),
+    Param(name: String),
+    Wildcard(name: String),
+};
+
+protected type sendable HttpRouteSpecificity {
+    Wildcard(),
+    Param(),
+    Exact(),
+};
+
+/// Immutable parsed HTTP route pattern supporting parameters and a terminal
+/// wildcard.
+public type sendable HttpRoutePattern(
+    protected source: String,
+    protected segments: FrozenList[HttpRouteSegment],
+    protected specificity: HttpRouteSpecificity,
+);
+
+/// Immutable path-parameter result produced by matching a route pattern.
+public type sendable HttpRouteMatch(
+    protected path_params_value: FrozenDict[String, String],
 );
 
 protected type sendable HttpRoute(
-    method: Option[HttpMethod],
-    pattern: String,
-    handler: sendable (HttpServerRequest) -> Result[HttpResponse],
+    protected method: Option[HttpMethod],
+    protected pattern: HttpRoutePattern,
+    protected handler: HttpHandler,
 );
 
-/// Exact literal-path, exact-method request router. Route registration is
-/// synchronized; `handler()` captures an immutable route snapshot.
+/// Synchronized request router for exact, parameterized, and wildcard paths.
+/// `handler()` captures immutable route and middleware snapshots.
 public type unsafe sendable mutable HttpRouter(
     protected routes_mutex: Mutex,
     protected mutable routes: List[HttpRoute],
+    protected mutable middlewares: List[HttpMiddleware],
 );
 
 /// Immutable server parser and timeout policy.
@@ -161,10 +260,18 @@ protected type mutable HttpTlsTransport(
     protected mutable deadline: Option[MonoTime],
 );
 
+protected type mutable HttpClientTlsTransport(
+    protected read_source: ([]mutable UInt8) -> Result[Int],
+    protected write_source: ([]UInt8) -> Result[Int],
+    protected mutable deadline: Option[MonoTime],
+);
+
 protected type mutable HttpConnection(
     protected mutable socket: Option[TcpSocket],
     protected mutable tls_transport: Option[HttpTlsTransport],
     protected mutable tls: Option[TlsConnection[HttpTlsTransport]],
+    protected mutable client_tls_transport: Option[HttpClientTlsTransport],
+    protected mutable client_tls: Option[TlsConnection[HttpClientTlsTransport]],
     protected key: String,
     protected mutable buffer: List[UInt8],
     protected mutable buffer_start: Int,

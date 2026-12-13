@@ -59,6 +59,15 @@ given HttpServerRequest {
     /// Return the verified peer/client certificate chain, leaf first.
     public peer_certificates(self): FrozenList[TlsCertificate] =
         self.peer_certificates_value;
+    /// Return the immutable path-parameter table populated by the router.
+    public path_params(self): FrozenDict[String, String] = self.path_params_value;
+    /// Return one decoded path parameter, if present.
+    public path_param(self, name: String): Option[String] =
+        self.path_params_value.get(name);
+
+    protected set_path_params(self, value: FrozenDict[String, String]): Void = {
+        self.path_params_value = value;
+    };
 };
 
 /// Response inspection and construction.
@@ -70,6 +79,7 @@ given HttpResponse {
             HttpHeaders.new(),
             HttpBody(
                 Option[([]mutable UInt8) -> Result[Int]].None(),
+                Option[FrozenList[UInt8]].None(),
                 Option[HttpConnection].None(),
                 Option[HttpClient].None(),
                 HttpBodyFraming.NoBody(),
@@ -146,7 +156,18 @@ given HttpError: Error {
 given HttpClientConfig {
     /// Use 10-second connect, 30-second request, and conservative parser limits.
     public new(): HttpClientConfig =
-        HttpClientConfig(10s, 30s, 2, 65536, 200, TlsClientConfig.new());
+        HttpClientConfig(
+            10s,
+            30s,
+            2,
+            65536,
+            200,
+            TlsClientConfig.new(),
+            HttpRedirectPolicy.Disabled(),
+            Option[CookieJar].None(),
+            Option[HttpProxyConfig].None(),
+            HttpDecompressionConfig(false, 64 * 1024 * 1024),
+        );
 
     /// Set the per-address TCP connect budget.
     public with_connect_timeout(self, timeout: Duration): HttpClientConfig =
@@ -157,6 +178,10 @@ given HttpClientConfig {
             self.header_byte_limit,
             self.header_count_limit,
             self.tls_policy,
+            self.redirect_policy,
+            self.cookie_jar,
+            self.proxy_config,
+            self.decompression_policy,
         );
 
     /// Set the absolute total request deadline by default.
@@ -168,6 +193,10 @@ given HttpClientConfig {
             self.header_byte_limit,
             self.header_count_limit,
             self.tls_policy,
+            self.redirect_policy,
+            self.cookie_jar,
+            self.proxy_config,
+            self.decompression_policy,
         );
 
     /// Limit retained idle connections for each origin.
@@ -179,6 +208,10 @@ given HttpClientConfig {
             self.header_byte_limit,
             self.header_count_limit,
             self.tls_policy,
+            self.redirect_policy,
+            self.cookie_jar,
+            self.proxy_config,
+            self.decompression_policy,
         );
 
     /// Limit total response-header bytes.
@@ -190,6 +223,10 @@ given HttpClientConfig {
             bytes,
             self.header_count_limit,
             self.tls_policy,
+            self.redirect_policy,
+            self.cookie_jar,
+            self.proxy_config,
+            self.decompression_policy,
         );
 
     /// Limit response-header field lines.
@@ -201,6 +238,10 @@ given HttpClientConfig {
             self.header_byte_limit,
             count,
             self.tls_policy,
+            self.redirect_policy,
+            self.cookie_jar,
+            self.proxy_config,
+            self.decompression_policy,
         );
 
     /// Replace the TLS client policy used by HTTPS requests.
@@ -212,7 +253,250 @@ given HttpClientConfig {
             self.header_byte_limit,
             self.header_count_limit,
             config,
+            self.redirect_policy,
+            self.cookie_jar,
+            self.proxy_config,
+            self.decompression_policy,
         );
+
+    /// Replace the automatic redirect policy.
+    public with_redirect_policy(self, policy: HttpRedirectPolicy): HttpClientConfig =
+        HttpClientConfig(
+            self.connect_duration,
+            self.request_duration,
+            self.per_host_limit,
+            self.header_byte_limit,
+            self.header_count_limit,
+            self.tls_policy,
+            policy,
+            self.cookie_jar,
+            self.proxy_config,
+            self.decompression_policy,
+        );
+
+    /// Share a bounded cookie jar with this client. No jar is configured by default.
+    public with_cookie_jar(self, jar: CookieJar): HttpClientConfig =
+        HttpClientConfig(
+            self.connect_duration,
+            self.request_duration,
+            self.per_host_limit,
+            self.header_byte_limit,
+            self.header_count_limit,
+            self.tls_policy,
+            self.redirect_policy,
+            Option[CookieJar].Some(jar),
+            self.proxy_config,
+            self.decompression_policy,
+        );
+
+    /// Route requests through one explicit proxy. Environment proxy variables
+    /// are never consulted.
+    public with_proxy(self, proxy: HttpProxyConfig): HttpClientConfig =
+        HttpClientConfig(
+            self.connect_duration,
+            self.request_duration,
+            self.per_host_limit,
+            self.header_byte_limit,
+            self.header_count_limit,
+            self.tls_policy,
+            self.redirect_policy,
+            self.cookie_jar,
+            Option[HttpProxyConfig].Some(proxy),
+            self.decompression_policy,
+        );
+
+    /// Replace the transparent response Content-Encoding policy.
+    public with_decompression(
+        self,
+        policy: HttpDecompressionConfig,
+    ): HttpClientConfig =
+        HttpClientConfig(
+            self.connect_duration,
+            self.request_duration,
+            self.per_host_limit,
+            self.header_byte_limit,
+            self.header_count_limit,
+            self.tls_policy,
+            self.redirect_policy,
+            self.cookie_jar,
+            self.proxy_config,
+            policy,
+        );
+
+    /// Return the immutable transparent response-decompression policy.
+    public decompression_policy(self): HttpDecompressionConfig =
+        self.decompression_policy;
+};
+
+/// Construct and inspect automatic redirect policies.
+given RedirectPolicy {
+    /// Create a same-origin policy with a validated hop limit.
+    public new(max_redirects: Int = 10): Result[RedirectPolicy] =
+        RedirectPolicy.same_origin(max_redirects = max_redirects);
+
+    /// Create a same-origin policy with a validated hop limit.
+    public same_origin(max_redirects: Int = 10): Result[RedirectPolicy] = {
+        if max_redirects < 0 then {
+            return Result[RedirectPolicy].Error(
+                "HTTP redirect limit cannot be negative",
+            );
+        };
+        return Result[RedirectPolicy].Ok(
+            RedirectPolicy.SameOrigin(max_redirects),
+        );
+    };
+
+    /// Create a cross-origin policy with explicit HTTPS downgrade control.
+    public cross_origin(
+        max_redirects: Int = 10,
+        allow_https_to_http: Bool = false,
+    ): Result[RedirectPolicy] = {
+        if max_redirects < 0 then {
+            return Result[RedirectPolicy].Error(
+                "HTTP redirect limit cannot be negative",
+            );
+        };
+        return Result[RedirectPolicy].Ok(
+            RedirectPolicy.CrossOrigin(
+                max_redirects,
+                allow_https_to_http,
+            ),
+        );
+    };
+
+    /// Return the configured redirect-hop limit.
+    public max_redirects(self): Int = when self in {
+        .Disabled() then 0,
+        .SameOrigin(max_redirects) then max_redirects,
+        .CrossOrigin(max_redirects, _) then max_redirects,
+    };
+};
+
+protected let valid_http_proxy_bearer(token: String): Bool = {
+    if token.is_empty() then {
+        return false;
+    };
+    let mutable padding = false;
+    for byte in token.as_bytes() then {
+        if padding and byte != 61 then {
+            return false;
+        };
+        if byte == 61 then {
+            padding = true;
+        } else if not (
+            (byte >= 65 and byte <= 90)
+            or (byte >= 97 and byte <= 122)
+            or (byte >= 48 and byte <= 57)
+            or byte == 45
+            or byte == 46
+            or byte == 95
+            or byte == 126
+            or byte == 43
+            or byte == 47
+        ) then {
+            return false;
+        };
+    };
+    return true;
+};
+
+protected let valid_http_proxy_auth(auth: HttpProxyAuth): Result[Void] =
+    when auth in {
+        .None() then Result[Void].Ok({}),
+        .Basic(_, _) then Result[Void].Ok({}),
+        .Bearer(token) then if valid_http_proxy_bearer(token) then Result[Void].Ok(
+            {},
+        ) else Result[Void].Error("invalid HTTP proxy bearer token"),
+    };
+
+/// Construct immutable explicit proxy policies.
+given HttpProxyConfig {
+    /// Use an explicitly configured HTTP or HTTPS proxy URL.
+    public new(
+        url: Url,
+        auth: HttpProxyAuth = HttpProxyAuth.None(),
+    ): Result[HttpProxyConfig] = {
+        let scheme = when url.scheme() in {
+            .Some(value) then value.to_ascii_lowercase(),
+            .None() then return Result[HttpProxyConfig].Error(
+                "HTTP proxy URL has no scheme",
+            ),
+        };
+        if scheme != "http" and scheme != "https" then {
+            return Result[HttpProxyConfig].Error(
+                "HTTP proxy URL must use http or https",
+            );
+        };
+        if url.host().is_none() or url.port_or_known_default().is_none() then {
+            return Result[HttpProxyConfig].Error(
+                "HTTP proxy URL must include a host and port",
+            );
+        };
+        if url.userinfo().is_some() or (
+            not url.path().is_empty() and url.path() != "/"
+        ) or url.query().is_some() or url.fragment().is_some() then {
+            return Result[HttpProxyConfig].Error(
+                "HTTP proxy URL must contain only scheme, host, and port",
+            );
+        };
+        valid_http_proxy_auth(auth) or let error in {
+            return Result[HttpProxyConfig].Error(error);
+        };
+        return Result[HttpProxyConfig].Ok(
+            HttpProxyConfig(
+                url,
+                auth,
+                TlsClientConfig.new(),
+                List[String].new().into_frozen_list(),
+            ),
+        );
+    };
+
+    /// Replace the proxy authentication policy.
+    public with_auth(self, auth: HttpProxyAuth): Result[HttpProxyConfig] = {
+        valid_http_proxy_auth(auth) or return;
+        return Result[HttpProxyConfig].Ok(
+            HttpProxyConfig(
+                self.proxy_url,
+                auth,
+                self.tls_policy,
+                self.bypass_hosts,
+            ),
+        );
+    };
+
+    /// Replace the TLS policy used for an HTTPS proxy connection.
+    public with_tls_config(self, config: TlsClientConfig): HttpProxyConfig =
+        HttpProxyConfig(self.proxy_url, self.auth, config, self.bypass_hosts);
+
+    /// Add one exact host, `*`, or leading-dot suffix to the bypass list.
+    public with_bypass(self, host: String): Result[HttpProxyConfig] = {
+        let normalized = host.to_ascii_lowercase();
+        if normalized.is_empty()
+            or normalized == "."
+            or normalized.starts_with("..")
+            or normalized.ends_with("..")
+            or normalized.contains("*") and normalized != "*" then {
+            return Result[HttpProxyConfig].Error(
+                "invalid HTTP proxy bypass host",
+            );
+        };
+        let mutable hosts = self.bypass_hosts.to_list();
+        hosts.push(normalized);
+        return Result[HttpProxyConfig].Ok(
+            HttpProxyConfig(
+                self.proxy_url,
+                self.auth,
+                self.tls_policy,
+                hosts.into_frozen_list(),
+            ),
+        );
+    };
+
+    /// Return the configured proxy URL.
+    public url(self): Url = self.proxy_url;
+    /// Return the proxy-only authentication policy.
+    public auth(self): HttpProxyAuth = self.auth;
 };
 
 /// Immutable HTTP server parser and connection timeout policy.

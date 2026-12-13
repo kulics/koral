@@ -4,6 +4,11 @@ using "std/http" {
     HttpBody,
     HttpClient,
     HttpClientConfig,
+    HttpRedirectPolicy,
+    HttpProxyAuth,
+    HttpProxyConfig,
+    RedirectPolicy,
+    CookieJar,
     HttpError,
     HttpErrorKind,
     HttpHeaders,
@@ -11,7 +16,9 @@ using "std/http" {
     HttpRequest,
     HttpResponse,
     HttpStatus,
+    SetCookie,
     };
+using "std/tls" { TlsClientConfig };
 using "std/url" { Url, UrlError };
 using "std/io" { ByteBuffer, IoError, Reader, Writer };
 
@@ -79,6 +86,20 @@ let main(): Int = {
         HttpBody.from_string("").read_all_limited(max_bytes = 0).unwrap().is_empty(),
         "zero-byte limit permits exact EOF",
     );
+    let replay_source = HttpBody.from_string("replay");
+    assert(replay_source.is_replayable(), "memory body replayable");
+    assert(replay_source.read_all_limited(max_bytes = 8).unwrap().count() == 6, "consume body");
+    assert(
+        replay_source.replay().unwrap().read_all_limited(max_bytes = 8).unwrap().count() == 6,
+        "replay consumed memory body",
+    );
+    assert(
+        HttpBody.from_reader(
+            CountingReader(1),
+            content_length = Option[Int].Some(1),
+        ).replay().is_error(),
+        "reader body is not replayable",
+    );
     when HttpBody.from_string("abcd").read_all_limited(max_bytes = 3) in {
         .Error(error) then assert(
             error.message().contains("3 bytes"),
@@ -132,9 +153,115 @@ let main(): Int = {
         ).with_max_response_header_bytes(1024).with_max_response_headers(16),
     );
     client.close_idle();
+    let redirect_policy = HttpRedirectPolicy.same_origin(max_redirects = 3).unwrap();
+    assert(redirect_policy.max_redirects() == 3, "redirect policy limit");
+    assert(
+        HttpRedirectPolicy.cross_origin(
+            max_redirects = 3,
+            allow_https_to_http = true,
+        ).unwrap().max_redirects() == 3,
+        "cross-origin policy limit",
+    );
+    assert(HttpRedirectPolicy.same_origin(max_redirects = -1).is_error(), "negative redirect limit");
+    assert(
+        RedirectPolicy.cross_origin(max_redirects = 1).unwrap().max_redirects() == 1,
+        "canonical redirect policy name",
+    );
+    let jar = CookieJar.new(
+        max_cookies = 2,
+        max_cookies_per_domain = 1,
+    ).unwrap();
+    let cookie_url = Url.parse("https://example.test/account/login").unwrap();
+    jar.store(
+        cookie_url,
+        SetCookie.parse(
+            "sid=one; Domain=example.test; Path=/account; Secure; HttpOnly; SameSite=Lax",
+        ).unwrap(),
+    ).unwrap();
+    assert(
+        jar.cookie_header(
+            Url.parse("https://sub.example.test/account/profile").unwrap(),
+        ).unwrap() == "sid=one",
+        "domain path secure cookie",
+    );
+    assert(
+        jar.cookie_header(
+            Url.parse("http://example.test/account/profile").unwrap(),
+        ).is_none(),
+        "secure cookie omitted from HTTP",
+    );
+    jar.cookie_header(
+        Url.parse("https://example.test/account/profile").unwrap(),
+        site_url = Option[Url].Some(
+            Url.parse("https://example.test/account/home").unwrap(),
+        ),
+    ).unwrap();
+    jar.store(
+        cookie_url,
+        SetCookie.parse("ephemeral=yes; Max-Age=0; Path=/").unwrap(),
+    ).unwrap();
+    assert(jar.count() == 1, "expired cookie removed");
+    let bounded = CookieJar.new(max_cookies = 1).unwrap();
+    bounded.store(cookie_url, SetCookie.parse("one=1; Path=/").unwrap()).unwrap();
+    bounded.store(cookie_url, SetCookie.parse("two=2; Path=/").unwrap()).unwrap();
+    assert(
+        bounded.cookies_for(cookie_url) == "two=2",
+        "cookie jar evicts oldest entry",
+    );
+    let strict = CookieJar.new().unwrap();
+    strict.store(
+        cookie_url,
+        SetCookie.parse("strict=yes; Path=/; SameSite=Strict").unwrap(),
+    ).unwrap();
+    assert(
+        strict.cookie_header(
+            cookie_url,
+            site_url = Option[Url].Some(
+                Url.parse("https://other.test/").unwrap(),
+            ),
+        ).is_none(),
+        "SameSite uses site_url",
+    );
+    let cookie_headers = HttpHeaders.new();
+    cookie_headers.append("Set-Cookie", "from_headers=yes; Path=/").unwrap();
+    strict.store_from_headers(cookie_url, cookie_headers);
+    let strict_header = strict.cookies_for(cookie_url);
+    assert(strict_header.contains("strict=yes"), "strict cookie retained");
+    assert(strict_header.contains("from_headers=yes"), "store_from_headers");
+    let proxy = HttpProxyConfig.new(
+        Url.parse("http://proxy.test:8080").unwrap(),
+        auth = HttpProxyAuth.Basic("user", "pass"),
+    ).unwrap().with_tls_config(TlsClientConfig.new()).with_bypass(".example.test").unwrap();
+    assert(
+        HttpProxyConfig.new(
+            Url.parse("ftp://proxy.test:8080").unwrap(),
+        ).is_error(),
+        "proxy scheme validation",
+    );
+    assert(
+        HttpProxyConfig.new(
+            Url.parse("http://proxy.test/path").unwrap(),
+        ).is_error(),
+        "proxy endpoint path validation",
+    );
+    assert(
+        HttpProxyConfig.new(
+            Url.parse("http://proxy.test").unwrap(),
+            auth = HttpProxyAuth.Bearer("bad token"),
+        ).is_error(),
+        "proxy bearer validation",
+    );
+    assert(proxy.with_bypass("").is_error(), "proxy bypass validation");
+    let configured = HttpClientConfig.new().with_redirect_policy(
+        redirect_policy,
+    ).with_cookie_jar(jar).with_proxy(proxy);
+    HttpClient.from_config(configured).close_idle();
 
     let _ = IoError.TimedOut();
     let _ = HttpErrorKind.Protocol();
+    let _ = HttpErrorKind.Redirect();
+    let _ = HttpErrorKind.Proxy();
+    let _ = HttpErrorKind.ProxyAuth();
     let _ = UrlError("unused", 0);
     println("http client api ok");
     return 0;

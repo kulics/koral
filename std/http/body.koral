@@ -11,12 +11,14 @@ using "std/url" { Url, UrlBuilder, UrlHost };
 given HttpBody {
     /// Create a body with a known length from an owned copy of borrowed bytes.
     public from_bytes(bytes: []UInt8): HttpBody = {
-        let length = bytes.count();
-        let buffer = ByteBuffer.from_bytes(bytes);
+        let replay = bytes.to_frozen_list();
+        let length = replay.count();
+        let buffer = ByteBuffer.from_bytes(replay.as_slice());
         return HttpBody(
             Option[([]mutable UInt8) -> Result[Int]].Some(
                 (into) => buffer.read(into = into),
             ),
+            Option[FrozenList[UInt8]].Some(replay),
             Option[HttpConnection].None(),
             Option[HttpClient].None(),
             HttpBodyFraming.Stream(),
@@ -41,6 +43,7 @@ given HttpBody {
             Option[([]mutable UInt8) -> Result[Int]].Some(
                 (into) => reader.read(into = into),
             ),
+            Option[FrozenList[UInt8]].None(),
             Option[HttpConnection].None(),
             Option[HttpClient].None(),
             HttpBodyFraming.Stream(),
@@ -55,6 +58,23 @@ given HttpBody {
 
     /// Return the declared or parsed body length, when framing provides one.
     public content_length(self): Option[Int] = self.length_value;
+
+    /// Whether this body can be recreated without consuming another source.
+    public is_replayable(self): Bool = self.replay_bytes.is_some();
+
+    /// Return a fresh body over the same memory-backed bytes.
+    public replay(self): Result[HttpBody] = when self.replay_bytes in {
+        .Some(bytes) then Result[HttpBody].Ok(
+            HttpBody.from_bytes(bytes.as_slice()),
+        ),
+        .None() then Result[HttpBody].Error(
+            http_error(
+                HttpErrorKind.Redirect(),
+                "replay HTTP request body",
+                "body is not replayable",
+            ),
+        ),
+    };
 
     /// Close the body; an unconsumed response connection is discarded.
     public close(self): Result[Void] = {

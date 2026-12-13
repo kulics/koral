@@ -64,7 +64,10 @@ given HttpConnection {
 
     protected raw_read(self, into: []mutable UInt8): Result[Int] = when self.tls in {
         .Some(value) then value.read(into = into),
-        .None() then self.socket_ref().read(into = into),
+        .None() then when self.client_tls in {
+            .Some(value) then value.read(into = into),
+            .None() then self.socket_ref().read(into = into),
+        },
     };
 
     protected read_buffered(self, into: []mutable UInt8): Result[Int] = {
@@ -263,10 +266,22 @@ given HttpConnection {
                 },
                 .None() then {},
             };
+            when self.client_tls_transport in {
+                .Some(transport) then {
+                    transport.deadline = deadline;
+                },
+                .None() then {},
+            };
         } else {
             self.socket_ref().set_read_timeout(Option[Duration].None()) or return;
             self.socket_ref().set_write_timeout(Option[Duration].None()) or return;
             when self.tls_transport in {
+                .Some(transport) then {
+                    transport.deadline = Option[MonoTime].None();
+                },
+                .None() then {},
+            };
+            when self.client_tls_transport in {
                 .Some(transport) then {
                     transport.deadline = Option[MonoTime].None();
                 },
@@ -290,9 +305,14 @@ given HttpConnection {
         while offset < bytes.count() then {
             let n = when self.tls in {
                 .Some(value) then value.write(from = bytes[offset..<bytes.count()]),
-                .None() then self.socket_ref().write(
-                    from = bytes[offset..<bytes.count()],
-                ),
+                .None() then when self.client_tls in {
+                    .Some(value) then value.write(
+                        from = bytes[offset..<bytes.count()],
+                    ),
+                    .None() then self.socket_ref().write(
+                        from = bytes[offset..<bytes.count()],
+                    ),
+                },
             } or let error in {
                 return Result[Void].Error(
                     if is_timeout_error(error) then http_error(
@@ -331,6 +351,8 @@ given HttpConnection {
         };
         self.tls = Option[TlsConnection[HttpTlsTransport]].None();
         self.tls_transport = Option[HttpTlsTransport].None();
+        self.client_tls = Option[TlsConnection[HttpClientTlsTransport]].None();
+        self.client_tls_transport = Option[HttpClientTlsTransport].None();
         self.socket = Option[TcpSocket].None();
         self.buffer_start = 0;
         self.buffer_end = 0;

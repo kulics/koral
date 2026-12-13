@@ -1,0 +1,188 @@
+// EXPECT: http compression decoding ok
+// EXPECT: http compression errors ok
+
+using "std" { ... };
+using "std/compress" { CompressionOptions, DeflateEncoder, GzipEncoder };
+using "std/http" { ... };
+using "std/io" { ByteBuffer, Reader, Writer };
+using "std/net" { SocketAddr, TcpListener, TcpSocket };
+using "std/url" { Url };
+using "std/async" { run_parallel_task };
+
+private let gzip_bytes(bytes: []UInt8): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = GzipEncoder[ByteBuffer].new(
+        storage,
+        options = CompressionOptions.new().unwrap(),
+    ).unwrap();
+    encoder.write_all(from = bytes).unwrap();
+    encoder.finish().unwrap();
+    return storage.to_list();
+};
+
+private let deflate_bytes(bytes: []UInt8): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = DeflateEncoder[ByteBuffer].new(
+        storage,
+        options = CompressionOptions.new().unwrap(),
+    ).unwrap();
+    encoder.write_all(from = bytes).unwrap();
+    encoder.finish().unwrap();
+    return storage.to_list();
+};
+
+private let read_headers(socket: TcpSocket): String = {
+    let collected = List[UInt8].new();
+    let byte = make_bytes(1);
+    while true then {
+        let n = socket.read(into = byte).unwrap();
+        assert(n == 1, "HTTP request read");
+        collected.push(byte[0]);
+        let text = collected.borrow_slice((window) => String.from_bytes_lossy(window));
+        if text.contains("\r\n\r\n") then {
+            return text;
+        };
+    };
+    return "";
+};
+
+private let response(prefix: String, body: FrozenList[UInt8]): List[UInt8] = {
+    let bytes = (prefix + "Content-Length: " + body.count().to_string()
+        + "\r\nConnection: close\r\n\r\n").to_list();
+    bytes.push_slice(body.as_slice());
+    return bytes;
+};
+
+let main(): Int = {
+    let payload = "hello compressed HTTP response";
+    let gzip = gzip_bytes(payload.as_bytes()).into_frozen_list();
+    let gzip_then_deflate = deflate_bytes(gzip.as_slice()).into_frozen_list();
+    let deflate = deflate_bytes(payload.as_bytes()).into_frozen_list();
+    assert(
+        not HttpClientConfig.new().decompression_policy().enabled(),
+        "HTTP decompression is opt-in",
+    );
+    assert(
+        ContentEncoding.parse("GZIP").unwrap().to_string() == "gzip",
+        "HTTP Content-Encoding parse and render",
+    );
+    assert(ContentEncoding.parse("x-gzip").is_error(), "encoding aliases rejected");
+    assert(
+        HttpDecompressionConfig.new(max_decoded_bytes = -1).is_error(),
+        "negative HTTP decoded limit",
+    );
+
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = run_parallel_task(
+        () => {
+            let first = listener.accept().unwrap().first;
+            let request = read_headers(first);
+            assert(request.contains("\r\nAccept-Encoding: gzip, deflate\r\n"),
+                "automatic accept-encoding");
+            first.write_all(from = response(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n",
+                gzip,
+            ).into_slice()).unwrap();
+
+            let second = listener.accept().unwrap().first;
+            let request2 = read_headers(second);
+            assert(request2.contains("\r\nAccept-Encoding: identity\r\n"),
+                "explicit accept-encoding preserved");
+            second.write_all(from = response(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, deflate\r\n",
+                gzip_then_deflate,
+            ).into_slice()).unwrap();
+
+            let third = listener.accept().unwrap().first;
+            let _ = read_headers(third);
+            third.write_all(from = response(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n",
+                deflate,
+            ).into_slice()).unwrap();
+
+            let fourth = listener.accept().unwrap().first;
+            let _ = read_headers(fourth);
+            fourth.write_all(from = "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".as_bytes()
+            ).unwrap();
+
+            let fifth = listener.accept().unwrap().first;
+            let _ = read_headers(fifth);
+            fifth.write_all(from = response(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n",
+                gzip_bytes(payload.as_bytes()).into_frozen_list(),
+            ).into_slice()).unwrap();
+        },
+    );
+
+    let base = "http://" + address.to_string();
+    let client = HttpClient.from_config(
+        HttpClientConfig.new().with_decompression(
+            HttpDecompressionConfig.new().unwrap(),
+        ),
+    );
+    let first = client.get_with_timeout(Url.parse(base + "/gzip").unwrap(), timeout = 2s)
+        .unwrap();
+    assert(
+        first.body().read_all_limited(max_bytes = 128).unwrap().borrow_slice(
+            (bytes) => String.from_bytes_lossy(bytes),
+        ) == payload,
+        "gzip HTTP body",
+    );
+    assert(not first.headers().contains("Content-Encoding"), "encoding header removed");
+    assert(not first.headers().contains("Content-Length"), "encoded length removed");
+
+    let explicit = HttpRequest.new(
+        HttpMethod.Get(),
+        Url.parse(base + "/multiple").unwrap(),
+    );
+    explicit.set_header("Accept-Encoding", "identity").unwrap();
+    let second = client.send_with_timeout(explicit, timeout = 2s).unwrap();
+    assert(
+        String.from_bytes_lossy(second.body().read_all().unwrap().into_slice()) == payload,
+        "multiple HTTP encodings",
+    );
+
+    let plain_client = HttpClient.from_config(
+        HttpClientConfig.new().with_decompression(
+            HttpDecompressionConfig.new().unwrap().with_enabled(false),
+        ),
+    );
+    let third = plain_client.get_with_timeout(
+        Url.parse(base + "/disabled").unwrap(),
+        timeout = 2s,
+    ).unwrap();
+    assert(
+        third.headers().get("Content-Encoding").unwrap() == "deflate",
+        "disabled preserves header",
+    );
+    assert(
+        third.body().read_all().unwrap() == deflate.to_list(),
+        "disabled preserves bytes",
+    );
+    println("http compression decoding ok");
+
+    assert(
+        client.get_with_timeout(
+            Url.parse(base + "/unknown").unwrap(),
+            timeout = 2s,
+        ).is_error(),
+        "unknown HTTP encoding is rejected",
+    );
+    let limited_client = HttpClient.from_config(
+        HttpClientConfig.new().with_decompression(
+            HttpDecompressionConfig.new(max_decoded_bytes = 10).unwrap(),
+        ),
+    );
+    let limited = limited_client.get_with_timeout(
+        Url.parse(base + "/limit").unwrap(),
+        timeout = 2s,
+    ).unwrap();
+    assert(
+        limited.body().read_all().is_error(),
+        "decoded HTTP body limit enforced",
+    );
+    server.wait().unwrap();
+    println("http compression errors ok");
+    return 0;
+};

@@ -23,7 +23,7 @@ protected let handle_server_connection(
     config: HttpServerConfig,
     tls_config: Option[TlsServerConfig],
     control: HttpServerControl,
-    handler: sendable (HttpServerRequest) -> Result[HttpResponse],
+    handler: HttpHandler,
 ): Void = {
     defer control.unregister(connection_id);
     let mutable tls_transport = Option[HttpTlsTransport].None();
@@ -59,6 +59,8 @@ protected let handle_server_connection(
         Option[TcpSocket].Some(socket),
         tls_transport,
         tls_connection,
+        Option[HttpClientTlsTransport].None(),
+        Option[TlsConnection[HttpClientTlsTransport]].None(),
         "",
         make_byte_list(4096),
         0,
@@ -124,6 +126,7 @@ protected let handle_server_connection(
                 tls_enabled,
                 selected_alpn,
                 peer_certificates,
+                Dict[String, String].new().into_frozen_dict(),
             ),
         );
         let mutable body_consumed = true;
@@ -167,8 +170,7 @@ protected let handle_server_connection(
     connection.discard();
 };
 
-/// Exact literal-path and exact-method request routing independent of the
-/// HTTP/1.1 transport.
+/// Bind and serve HTTP/1.1 connections with shared request handlers.
 given HttpServer {
     /// Bind using the default HTTP server policy.
     public bind[T: ToSocketAddr](addr: T): Result[HttpServer] =
@@ -267,7 +269,7 @@ given HttpServer {
     /// Accept and concurrently serve HTTP/1.1 connections until shutdown.
     public serve(
         self,
-        handler: sendable (HttpServerRequest) -> Result[HttpResponse],
+        handler: HttpHandler,
     ): Result[Void] = {
         if self.control.stopping.load() then {
             return Result[Void].Error(
@@ -364,30 +366,23 @@ given HttpServer {
         let deadline = MonoTime.now().add(timeout);
         self.control.stopping.store(true);
         self.pool.close();
-        self.control.interrupt_idle();
-        let remaining = MonoTime.now().duration_to(deadline);
-        let wait_duration = if remaining.as_milliseconds() <= 0 then 0ms else remaining;
-        if not self.pool.try_wait(timeout = wait_duration) then {
-            return Result[Void].Error(
-                http_error(
-                    HttpErrorKind.Timeout(),
-                    "shutdown HTTP server",
-                    "active connections did not drain before timeout",
-                ),
-            );
-        };
-        while self.control.serving.load() then {
-            let now_remaining = MonoTime.now().duration_to(deadline);
-            if now_remaining.as_milliseconds() <= 0 then {
+        while true then {
+            self.control.interrupt_idle();
+            let remaining = MonoTime.now().duration_to(deadline);
+            if remaining.as_milliseconds() <= 0 then {
                 return Result[Void].Error(
                     http_error(
                         HttpErrorKind.Timeout(),
                         "shutdown HTTP server",
-                        "accept loop did not stop before timeout",
+                        "HTTP server did not drain before timeout",
                     ),
                 );
             };
-            sleep(if now_remaining < 1ms then now_remaining else 1ms);
+            let wait = if remaining < 10ms then remaining else 10ms;
+            let drained = self.pool.try_wait(timeout = wait);
+            if drained and not self.control.serving.load() then {
+                break;
+            };
         };
         return Result[Void].Ok({});
     };

@@ -1,0 +1,240 @@
+using "std" { ... };
+using "std/io" { IoError };
+
+let unsafe foreign __koral_zlib_new(
+    format: Int32,
+    compressing: Int32,
+    level: Int32,
+): *UInt8;
+let unsafe foreign __koral_zlib_available(): Int32;
+let unsafe foreign __koral_zlib_process(
+    state: *UInt8,
+    input: *UInt8,
+    input_length: UInt,
+    output: *mutable UInt8,
+    output_length: UInt,
+    consumed: *mutable UInt,
+    produced: *mutable UInt,
+    flush: Int32,
+): Int32;
+let unsafe foreign __koral_zlib_free(state: *UInt8, compressing: Int32): Void;
+
+/// Stable compression failure classifications.
+public type sendable CompressionErrorKind {
+    InvalidOptions(),
+    /// The requested native compression backend is unavailable on this platform.
+    /// On Windows, codecs return this category because zlib is not bundled.
+    Unsupported(),
+    Backend(),
+    InvalidData(),
+    Truncated(),
+    DecodedLimit(),
+    Lifecycle(),
+    Io(),
+};
+
+/// A compression or decompression failure with a stable category.
+public type sendable CompressionError(
+    protected _kind: CompressionErrorKind,
+    protected _operation: String,
+    protected _detail: String,
+    protected _source: Option[Error],
+);
+
+/// Expose compression diagnostics through the standard Error interface.
+given CompressionError: Error {
+    /// Render operation and diagnostic detail as one message.
+    public message(self): String = self._operation + ": " + self._detail;
+    /// Return the wrapped I/O cause when present.
+    public source(self): Option[Error] = self._source;
+};
+
+/// Read compression failure details.
+given CompressionError {
+    /// Return the stable failure classification.
+    public kind(self): CompressionErrorKind = self._kind;
+    /// Return the failed compression operation.
+    public operation(self): String = self._operation;
+    /// Return the backend- or format-specific detail.
+    public detail(self): String = self._detail;
+};
+
+protected let compression_error(
+    kind: CompressionErrorKind,
+    operation: String,
+    detail: String,
+): CompressionError =
+    CompressionError(kind, operation, detail, Option[Error].None());
+
+protected let compression_io_error(
+    operation: String,
+    error: Error,
+): CompressionError =
+    CompressionError(
+        CompressionErrorKind.Io(),
+        operation,
+        error.message(),
+        Option[Error].Some(error),
+    );
+
+/// zlib compression levels exposed as stable, backend-independent choices.
+public type sendable CompressionLevel {
+    Fastest(),
+    Default(),
+    Best(),
+    Fixed(value: Int),
+};
+
+/// Convert a stable compression level to zlib configuration.
+given CompressionLevel {
+    /// Return the corresponding zlib level.
+    protected zlib_level(self): Int32 = when self in {
+        .Fastest() then Int32(1),
+        .Default() then Int32(-1),
+        .Best() then Int32(9),
+        .Fixed(value) then Int32(value),
+    };
+};
+
+/// Immutable encoder policy.
+public type sendable CompressionOptions(
+    protected level_value: CompressionLevel,
+    protected buffer_size_value: Int,
+);
+
+/// Build immutable encoder policies.
+given CompressionOptions {
+    /// Use a validated level and bounded 16 KiB working buffer by default.
+    public new(
+        level: CompressionLevel = CompressionLevel.Default(),
+        buffer_size: Int = 16384,
+    ): Result[CompressionOptions] = {
+        when level in {
+            .Fixed(value) then {
+                if value < 0 or value > 9 then {
+                    return Result[CompressionOptions].Error(
+                        compression_error(
+                            CompressionErrorKind.InvalidOptions(),
+                            "configure compression",
+                            "fixed compression level must be between 0 and 9",
+                        ),
+                    );
+                };
+            },
+            _ then {},
+        };
+        if buffer_size < 1 then {
+            return Result[CompressionOptions].Error(
+                compression_error(
+                    CompressionErrorKind.InvalidOptions(),
+                    "configure compression",
+                    "buffer size must be positive",
+                ),
+            );
+        };
+        return Result[CompressionOptions].Ok(
+            CompressionOptions(level, buffer_size),
+        );
+    };
+
+    /// Return the configured compression level.
+    public level(self): CompressionLevel = self.level_value;
+    /// Return the internal I/O buffer size.
+    public buffer_size(self): Int = self.buffer_size_value;
+
+    /// Select a compression level.
+    public with_level(self, level: CompressionLevel): Result[CompressionOptions] =
+        CompressionOptions.new(
+            level = level,
+            buffer_size = self.buffer_size_value,
+        );
+
+    /// Set the internal I/O buffer size. The minimum is one byte.
+    public with_buffer_size(self, bytes: Int): Result[CompressionOptions] =
+        CompressionOptions.new(
+            level = self.level_value,
+            buffer_size = bytes,
+        );
+};
+
+/// Immutable decoder policy, including an output bomb ceiling.
+public type sendable DecompressionOptions(
+    protected max_output_bytes_value: Int,
+    protected buffer_size_value: Int,
+);
+
+/// Build immutable decoder policies.
+given DecompressionOptions {
+    /// Decode with an Int-sized byte ceiling and 16 KiB working buffers.
+    public new(
+        max_output_bytes: Int =,
+        buffer_size: Int = 16384,
+    ): Result[DecompressionOptions] = {
+        if max_output_bytes < 0 then {
+            return Result[DecompressionOptions].Error(
+                compression_error(
+                    CompressionErrorKind.InvalidOptions(),
+                    "configure decompression",
+                    "decoded output limit cannot be negative",
+                ),
+            );
+        };
+        if buffer_size < 1 then {
+            return Result[DecompressionOptions].Error(
+                compression_error(
+                    CompressionErrorKind.InvalidOptions(),
+                    "configure decompression",
+                    "buffer size must be positive",
+                ),
+            );
+        };
+        return Result[DecompressionOptions].Ok(
+            DecompressionOptions(max_output_bytes, buffer_size),
+        );
+    };
+
+    /// Return the decoded-byte ceiling.
+    public max_output_bytes(self): Int = self.max_output_bytes_value;
+    /// Return the internal I/O buffer size.
+    public buffer_size(self): Int = self.buffer_size_value;
+
+    /// Bound decoded bytes; use zero to permit only the empty stream.
+    public with_max_output_bytes(self, bytes: Int): Result[DecompressionOptions] = {
+        if bytes < 0 then {
+            return Result[DecompressionOptions].Error(
+                compression_error(
+                    CompressionErrorKind.InvalidOptions(),
+                    "configure decompression",
+                    "decoded output limit cannot be negative",
+                ),
+            );
+        };
+        return Result[DecompressionOptions].Ok(
+            DecompressionOptions(bytes, self.buffer_size_value),
+        );
+    };
+
+    /// Set the internal I/O buffer size. The minimum is one byte.
+    public with_buffer_size(self, bytes: Int): Result[DecompressionOptions] = {
+        if bytes < 1 then {
+            return Result[DecompressionOptions].Error(
+                compression_error(
+                    CompressionErrorKind.InvalidOptions(),
+                    "configure decompression",
+                    "buffer size must be positive",
+                ),
+            );
+        };
+        return Result[DecompressionOptions].Ok(
+            DecompressionOptions(self.max_output_bytes_value, bytes),
+        );
+    };
+};
+
+protected let compression_buffer(bytes: Int): List[UInt8] = {
+    let buffer = List[UInt8].new(capacity = bytes);
+    for _ in 0..<bytes then {
+        buffer.push(0);
+    };
+    return buffer;
+};

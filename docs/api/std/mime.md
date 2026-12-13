@@ -61,12 +61,6 @@ public type sendable MimeSniffConfidence {
 
 /// The deterministic result of inspecting a byte prefix.
 public type sendable MimeSniffResult;
-
-/// A single `Cookie` request-header name/value pair.
-public type sendable Cookie;
-
-/// An immutable `Set-Cookie` response-header value.
-public type sendable SetCookie;
 ```
 
 ## Given Implementations
@@ -205,71 +199,6 @@ given ContentDisposition {
 /// Canonically render a Content-Disposition value.
 given ContentDisposition: ToString {
     /// Render the disposition and safely quoted parameters.
-    public to_string(self): String;
-};
-
-/// Construct and parse request-cookie pairs.
-given Cookie: Parseable {
-    /// Parse one cookie-pair; attributes and additional pairs are rejected.
-    public parse(text: String): Result[Cookie];
-};
-
-/// Construct and inspect request-cookie pairs.
-given Cookie {
-    /// Construct and validate one request-cookie name/value pair.
-    public new(name: String, value: String): Result[Cookie];
-    /// Parse an ordered `Cookie` request header.
-    public parse_header(text: String): Result[List[Cookie]];
-    /// Return the cookie name.
-    public name(self): String;
-    /// Return the unquoted cookie value.
-    public value(self): String;
-};
-
-/// Render one request-cookie pair.
-given Cookie: ToString {
-    /// Render a validated cookie value, quoting it when necessary.
-    public to_string(self): String;
-};
-
-/// Parse and inspect Set-Cookie response values.
-given SetCookie: Parseable {
-    /// Parse and validate one `Set-Cookie` field value.
-    public parse(text: String): Result[SetCookie];
-};
-
-/// Inspect validated Set-Cookie response values.
-given SetCookie {
-    /// Return the cookie name.
-    public name(self): String;
-    /// Return the unquoted cookie value.
-    public value(self): String;
-    /// Return the Domain attribute.
-    public domain(self): Option[String];
-    /// Return the Path attribute.
-    public path(self): Option[String];
-    /// Return the Expires attribute.
-    public expires(self): Option[String];
-    /// Return Max-Age as a checked machine integer.
-    public max_age(self): Option[Int];
-    /// Whether the Secure flag is present.
-    public secure(self): Bool;
-    /// Whether the HttpOnly flag is present.
-    public http_only(self): Bool;
-    /// Whether the Partitioned flag is present.
-    public partitioned(self): Bool;
-    /// Return the validated SameSite attribute text.
-    public same_site(self): Option[String];
-    /// Return any known or extension attribute value by case-insensitive name.
-    ///
-    /// Flag attributes return `.None()` because they have no value. Use the
-    /// dedicated `secure`, `http_only`, or `partitioned` accessors to test them.
-    public attribute(self, name: String): Option[String];
-};
-
-/// Render a validated Set-Cookie field value.
-given SetCookie: ToString {
-    /// Preserve attribute order while safely rendering quoted values.
     public to_string(self): String;
 };
 ```
