@@ -1,0 +1,153 @@
+// EXPECT: url idna ok
+
+using "std/url" { ... };
+
+private let expect_idna_kind(
+    result: Result[String],
+    kind: IdnaErrorKind,
+    message: String,
+): Void = when result in {
+    .Ok(value) then assert(false, message + ": unexpectedly accepted " + value),
+    .Error(error) then {
+        if error is concrete: IdnaError then {
+            assert(
+                when concrete.kind() in {
+                    .EmptyLabel() then when kind in { .EmptyLabel() then true, _ then false },
+                    .LabelTooLong() then when kind in { .LabelTooLong() then true, _ then false },
+                    .DomainTooLong() then when kind in { .DomainTooLong() then true, _ then false },
+                    .InvalidHyphen() then when kind in { .InvalidHyphen() then true, _ then false },
+                    .LeadingCombiningMark() then when kind in {
+                        .LeadingCombiningMark() then true,
+                        _ then false,
+                    },
+                    .InvalidCodePoint() then when kind in {
+                        .InvalidCodePoint() then true,
+                        _ then false,
+                    },
+                    .InvalidPunycode() then when kind in {
+                        .InvalidPunycode() then true,
+                        _ then false,
+                    },
+                    .Bidi() then when kind in { .Bidi() then true, _ then false },
+                    .InvalidContext() then when kind in {
+                        .InvalidContext() then true,
+                        _ then false,
+                    },
+                    .BackendFailure() then when kind in {
+                        .BackendFailure() then true,
+                        _ then false,
+                    },
+                },
+                message + ": " + concrete.detail(),
+            );
+        } else {
+            assert(false, message + ": wrong error type");
+        };
+    },
+};
+
+let main(): Int = {
+    assert(domain_to_ascii("example.COM").unwrap() == "example.com", "ASCII fold");
+    assert(
+        domain_to_ascii("mañana.com").unwrap() == "xn--maana-pta.com",
+        "Unicode to Punycode",
+    );
+    assert(
+        domain_to_unicode("xn--maana-pta.com").unwrap() == "mañana.com",
+        "Punycode to Unicode",
+    );
+    assert(
+        domain_to_ascii("faß.de").unwrap() == "xn--fa-hia.de",
+        "UTS #46 non-transitional",
+    );
+    assert(
+        domain_to_unicode("xn--fa-hia.de").unwrap() == "faß.de",
+        "non-transitional ACE decode",
+    );
+    assert(
+        domain_to_ascii("例え。テスト").unwrap() == "xn--r8jz45g.xn--zckzah",
+        "Unicode dot variant",
+    );
+    assert(
+        domain_to_ascii("ｅｘａｍｐｌｅ．ｃｏｍ").unwrap() == "example.com",
+        "width and dot mappings",
+    );
+    assert(
+        domain_to_ascii("example.com.").unwrap() == "example.com.",
+        "root dot preserved",
+    );
+
+    assert(domain_to_ascii("a".repeat(63)).unwrap().count() == 63, "63-byte label");
+    assert(
+        domain_to_ascii(
+            "a".repeat(63) + "." + "b".repeat(63) + "." + "c".repeat(63) + "."
+                + "d".repeat(61),
+        ).unwrap().count() == 253,
+        "253-byte domain",
+    );
+    expect_idna_kind(
+        domain_to_ascii("a".repeat(64)),
+        IdnaErrorKind.LabelTooLong(),
+        "64-byte label",
+    );
+    expect_idna_kind(domain_to_ascii(""), IdnaErrorKind.EmptyLabel(), "empty domain");
+    expect_idna_kind(domain_to_ascii("a..com"), IdnaErrorKind.EmptyLabel(), "empty label");
+    expect_idna_kind(domain_to_ascii("-bad.com"), IdnaErrorKind.InvalidHyphen(), "hyphen");
+    expect_idna_kind(
+        domain_to_ascii("\u{0301}bad.com"),
+        IdnaErrorKind.LeadingCombiningMark(),
+        "leading combining mark",
+    );
+    expect_idna_kind(
+        domain_to_ascii("ab\u{200c}cd.com"),
+        IdnaErrorKind.InvalidContext(),
+        "context joiner",
+    );
+    expect_idna_kind(
+        domain_to_ascii("a\u{05d0}b.com"),
+        IdnaErrorKind.Bidi(),
+        "Bidi ordering",
+    );
+    expect_idna_kind(
+        domain_to_ascii("bad\u{e000}.com"),
+        IdnaErrorKind.InvalidCodePoint(),
+        "disallowed code point",
+    );
+    expect_idna_kind(
+        domain_to_unicode("xn--a.com"),
+        IdnaErrorKind.InvalidPunycode(),
+        "invalid Punycode",
+    );
+    expect_idna_kind(
+        domain_to_ascii("a\u{0000}b.com"),
+        IdnaErrorKind.InvalidCodePoint(),
+        "embedded NUL",
+    );
+    expect_idna_kind(
+        domain_to_ascii(
+            "a".repeat(63) + "." + "b".repeat(63) + "." + "c".repeat(63) + "."
+                + "d".repeat(63),
+        ),
+        IdnaErrorKind.DomainTooLong(),
+        "domain name limit",
+    );
+
+    let international = UrlHost.from_international_name("mañana.com").unwrap();
+    assert(international.to_string() == "xn--maana-pta.com", "explicit host conversion");
+    assert(international.unicode_name().unwrap() == "mañana.com", "host Unicode name");
+    assert(
+        UrlHost.from_international_name("EXAMPLE.com").unwrap() == UrlHost.Name("example.com"),
+        "conversion is explicit",
+    );
+    assert(
+        UrlHost.Name("EXAMPLE.com") != UrlHost.Name("example.com"),
+        "stored Name values retain exact equality",
+    );
+    assert(
+        UrlHost.Name("mañana.com").unicode_name().unwrap() == "mañana.com",
+        "Name values are not rewritten in place",
+    );
+
+    println("url idna ok");
+    return 0;
+};

@@ -30,6 +30,18 @@ public let parse_query(s: String): Result[Dict[String, List[String]]];
 /// order (deterministic -- `Dict` iteration order is not stable). Keys and
 /// values escape with the query flavor; the text carries no leading `?`.
 public let to_query(query: Dict[String, List[String]]): String;
+
+/// Convert a domain name to its DNS ASCII (Punycode) form.
+///
+/// UTS #46 dot variants are mapped to `.`. Conversion is always explicit:
+/// parsing and constructing URLs never invokes this function implicitly.
+public let domain_to_ascii(domain: String): Result[String];
+
+/// Convert a domain name to its Unicode presentation form.
+///
+/// ACE labels are decoded and UTS #46 dot variants are rendered as `.`.
+/// The ASCII form is validated first so DNS label and name limits apply.
+public let domain_to_unicode(domain: String): Result[String];
 ```
 
 ## Traits
@@ -37,6 +49,38 @@ public let to_query(query: Dict[String, List[String]]): String;
 
 ## Types
 ```koral
+/// Stable categories for domain-name conversion failures.
+///
+/// Conversion uses the platform IDNA backend with non-transitional UTS #46
+/// behavior, STD3 ASCII rules, and bidirectional/context checks where the
+/// backend exposes them.
+public type sendable IdnaErrorKind {
+    /// One or more interior labels is empty.
+    EmptyLabel(),
+    /// An ASCII output label exceeds the DNS 63-byte limit.
+    LabelTooLong(),
+    /// The ASCII output name exceeds the DNS 255-byte storage limit.
+    DomainTooLong(),
+    /// A label starts or ends with a hyphen, or violates the UTS #46
+    /// third/fourth-position hyphen rule.
+    InvalidHyphen(),
+    /// A label begins with a combining mark.
+    LeadingCombiningMark(),
+    /// The domain contains a code point disallowed by the IDNA rules.
+    InvalidCodePoint(),
+    /// An `xn--` label contains invalid Punycode or an invalid ACE label.
+    InvalidPunycode(),
+    /// The label violates IDNA's bidirectional ordering rules.
+    Bidi(),
+    /// A joiner or contextual character is used outside its permitted context.
+    InvalidContext(),
+    /// The native IDNA backend could not perform the operation.
+    BackendFailure(),
+};
+
+/// A structured UTS #46 domain-name conversion failure.
+public type sendable IdnaError;
+
 /// A URL text decoding failure at an input byte offset.
 public type sendable UrlError(public detail: String, public position: Int);
 
@@ -88,6 +132,41 @@ given UrlBuilder {
     public clear_fragment(self): UrlBuilder;
     /// Validate the accumulated components and produce an immutable URL.
     public build(self): Result[Url];
+};
+
+/// Inspect structured domain conversion failures.
+given IdnaError {
+    /// Return the stable failure category.
+    public kind(self): IdnaErrorKind;
+    /// Return the operation-specific diagnostic.
+    public detail(self): String;
+};
+
+/// Expose IDNA failures through the standard error surface.
+given IdnaError: Error {
+    /// Return the diagnostic text.
+    public message(self): String;
+    /// IDNA processing has no wrapped source.
+    public source(self): Option[Error];
+};
+
+/// Format an IDNA failure as its diagnostic text.
+given IdnaError: ToString {
+    /// Return the diagnostic text.
+    public to_string(self): String;
+};
+
+/// Explicit IDNA conversion for stored URL host name values.
+given UrlHost {
+    /// Convert an international domain name to ASCII and store it as a `Name`.
+    ///
+    /// The input is never silently substituted during URL parsing or building.
+    public from_international_name(name: String): Result[UrlHost];
+    /// Return the Unicode presentation of this host.
+    ///
+    /// Name values are decoded explicitly; IP values are rendered in their
+    /// existing typed textual form.
+    public unicode_name(self): Result[String];
 };
 
 /// Construct and inspect an RFC 3986 authority value.

@@ -1,0 +1,185 @@
+using "std" { ... };
+
+let unsafe foreign __koral_idna_to_ascii(
+    input: *UInt8,
+    input_length: UInt,
+    output: *mutable *mutable UInt8,
+    output_length: *mutable UInt64,
+): Int32;
+let unsafe foreign __koral_idna_to_unicode(
+    input: *UInt8,
+    input_length: UInt,
+    output: *mutable *mutable UInt8,
+    output_length: *mutable UInt64,
+): Int32;
+let unsafe foreign __koral_idna_release(output: *mutable UInt8): Void;
+
+/// Stable categories for domain-name conversion failures.
+///
+/// Conversion uses the platform IDNA backend with non-transitional UTS #46
+/// behavior, STD3 ASCII rules, and bidirectional/context checks where the
+/// backend exposes them.
+public type sendable IdnaErrorKind {
+    /// One or more interior labels is empty.
+    EmptyLabel(),
+    /// An ASCII output label exceeds the DNS 63-byte limit.
+    LabelTooLong(),
+    /// The ASCII output name exceeds the DNS 255-byte storage limit.
+    DomainTooLong(),
+    /// A label starts or ends with a hyphen, or violates the UTS #46
+    /// third/fourth-position hyphen rule.
+    InvalidHyphen(),
+    /// A label begins with a combining mark.
+    LeadingCombiningMark(),
+    /// The domain contains a code point disallowed by the IDNA rules.
+    InvalidCodePoint(),
+    /// An `xn--` label contains invalid Punycode or an invalid ACE label.
+    InvalidPunycode(),
+    /// The label violates IDNA's bidirectional ordering rules.
+    Bidi(),
+    /// A joiner or contextual character is used outside its permitted context.
+    InvalidContext(),
+    /// The native IDNA backend could not perform the operation.
+    BackendFailure(),
+};
+
+/// A structured UTS #46 domain-name conversion failure.
+public type sendable IdnaError(
+    protected _kind: IdnaErrorKind,
+    protected _detail: String,
+);
+
+private let idna_error_kind(tag: Int32): IdnaErrorKind = when tag in {
+    1 then IdnaErrorKind.EmptyLabel(),
+    2 then IdnaErrorKind.LabelTooLong(),
+    3 then IdnaErrorKind.DomainTooLong(),
+    4 then IdnaErrorKind.InvalidHyphen(),
+    5 then IdnaErrorKind.LeadingCombiningMark(),
+    6 then IdnaErrorKind.InvalidCodePoint(),
+    7 then IdnaErrorKind.InvalidPunycode(),
+    8 then IdnaErrorKind.Bidi(),
+    9 then IdnaErrorKind.InvalidContext(),
+    _ then IdnaErrorKind.BackendFailure(),
+};
+
+private let idna_error_name(kind: IdnaErrorKind): String = when kind in {
+    .EmptyLabel() then "empty label",
+    .LabelTooLong() then "label exceeds 63 bytes",
+    .DomainTooLong() then "domain exceeds 255 bytes",
+    .InvalidHyphen() then "invalid hyphen placement",
+    .LeadingCombiningMark() then "label starts with a combining mark",
+    .InvalidCodePoint() then "disallowed code point",
+    .InvalidPunycode() then "invalid ACE/Punycode label",
+    .Bidi() then "bidirectional rule violation",
+    .InvalidContext() then "invalid contextual code point",
+    .BackendFailure() then "native IDNA backend failure",
+};
+
+private let idna_error_from_tag(tag: Int32): IdnaError = {
+    let kind = idna_error_kind(tag);
+    return IdnaError(kind, idna_error_name(kind));
+};
+
+private let idna_convert(domain: String, to_ascii: Bool): Result[String] = unsafe {
+    if domain.contains("\u{0000}") then {
+        return Result[String].Error(
+            IdnaError(IdnaErrorKind.InvalidCodePoint(), "NUL is not permitted in a domain name"),
+        );
+    };
+    let mutable output: *mutable UInt8 = null;
+    let mutable output_length = UInt64(0);
+    defer {
+        if output != null then {
+            __koral_idna_release(output);
+        };
+    };
+    let status = if to_ascii then {
+        __koral_idna_to_ascii(
+            domain.borrow_ptr(),
+            UInt(domain.count()),
+            &mutable output,
+            &mutable output_length,
+        )
+    } else {
+        __koral_idna_to_unicode(
+            domain.borrow_ptr(),
+            UInt(domain.count()),
+            &mutable output,
+            &mutable output_length,
+        )
+    };
+    if status != 0 then {
+        return Result[String].Error(idna_error_from_tag(status));
+    };
+    if output == null or output_length > UInt64(Int.max_value()) then {
+        return Result[String].Error(
+            IdnaError(
+                IdnaErrorKind.BackendFailure(),
+                "native IDNA backend returned an invalid output buffer",
+            ),
+        );
+    };
+    return when String.from_utf8_ptr(output, Int(output_length)) in {
+        .Ok(value) then Result[String].Ok(value),
+        .Error(_) then Result[String].Error(
+            IdnaError(
+                IdnaErrorKind.BackendFailure(),
+                "native IDNA backend returned invalid UTF-8",
+            ),
+        ),
+    };
+};
+
+/// Convert a domain name to its DNS ASCII (Punycode) form.
+///
+/// UTS #46 dot variants are mapped to `.`. Conversion is always explicit:
+/// parsing and constructing URLs never invokes this function implicitly.
+public let domain_to_ascii(domain: String): Result[String] = idna_convert(domain, true);
+
+/// Convert a domain name to its Unicode presentation form.
+///
+/// ACE labels are decoded and UTS #46 dot variants are rendered as `.`.
+/// The ASCII form is validated first so DNS label and name limits apply.
+public let domain_to_unicode(domain: String): Result[String] = idna_convert(domain, false);
+
+/// Inspect structured domain conversion failures.
+given IdnaError {
+    /// Return the stable failure category.
+    public kind(self): IdnaErrorKind = self._kind;
+    /// Return the operation-specific diagnostic.
+    public detail(self): String = self._detail;
+};
+
+/// Expose IDNA failures through the standard error surface.
+given IdnaError: Error {
+    /// Return the diagnostic text.
+    public message(self): String = self._detail;
+    /// IDNA processing has no wrapped source.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Format an IDNA failure as its diagnostic text.
+given IdnaError: ToString {
+    /// Return the diagnostic text.
+    public to_string(self): String = self._detail;
+};
+
+/// Explicit IDNA conversion for stored URL host name values.
+given UrlHost {
+    /// Convert an international domain name to ASCII and store it as a `Name`.
+    ///
+    /// The input is never silently substituted during URL parsing or building.
+    public from_international_name(name: String): Result[UrlHost] = {
+        let ascii = domain_to_ascii(name) or return;
+        return Result[UrlHost].Ok(UrlHost.Name(ascii));
+    };
+
+    /// Return the Unicode presentation of this host.
+    ///
+    /// Name values are decoded explicitly; IP values are rendered in their
+    /// existing typed textual form.
+    public unicode_name(self): Result[String] = when self in {
+        .Name(name) then domain_to_unicode(name),
+        .Ip(address) then Result[String].Ok(address.to_string()),
+    };
+};
