@@ -800,7 +800,8 @@ static int acquire_credentials(koral_tls_session *session) {
             : (SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT |
                SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT));
     credentials.dwVersion = SCH_CREDENTIALS_VERSION;
-    credentials.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_USE_STRONG_CRYPTO;
+    credentials.dwFlags =
+        SCH_CRED_MANUAL_CRED_VALIDATION | SCH_USE_STRONG_CRYPTO;
     if (session->server) {
         if (!session->identity_certificate) {
             set_text_error(session, TLS_ERROR_CERTIFICATE,
@@ -847,174 +848,168 @@ static int acquire_credentials(koral_tls_session *session) {
     return 1;
 }
 
-int __koral_tls_session_set_identity(
-    koral_tls_session *session,
-    const uint8_t *certificate_bytes,
-    size_t certificate_length,
-    const uint8_t *key_bytes,
-    size_t key_length
-) {
-    if (!session || session->configured || !certificate_bytes ||
-        certificate_length == 0 || certificate_length > UINT32_MAX ||
-        !key_bytes || key_length == 0 || key_length > UINT32_MAX) {
-        set_text_error(session, TLS_ERROR_CERTIFICATE, "invalid TLS identity");
-        return -1;
-    }
+int __koral_tls_identity_validate(const uint8_t *certificate_bytes,
+                                  size_t certificate_length,
+                                  const uint8_t *key_bytes, size_t key_length) {
+  if (!certificate_bytes || certificate_length == 0 ||
+      certificate_length > UINT32_MAX || !key_bytes || key_length == 0 ||
+      key_length > UINT32_MAX) {
+    set_text_error(NULL, TLS_ERROR_CERTIFICATE, "invalid TLS identity");
+    return -1;
+  }
 
-    int __koral_tls_identity_validate(
-        const uint8_t *certificate_bytes,
-        size_t certificate_length,
-        const uint8_t *key_bytes,
-        size_t key_length
-    ) {
-        PCCERT_CONTEXT certificate = CertCreateCertificateContext(
-            X509_ASN_ENCODING, certificate_bytes, (DWORD)certificate_length);
-        NCRYPT_PROV_HANDLE provider = 0;
-        NCRYPT_KEY_HANDLE private_key = 0;
-        BCRYPT_KEY_HANDLE certificate_key = NULL;
-        uint8_t *private_public = NULL;
-        uint8_t *certificate_public = NULL;
-        DWORD private_public_length = 0;
-        DWORD certificate_public_length = 0;
-        SECURITY_STATUS status = NCryptOpenStorageProvider(
-            &provider, MS_KEY_STORAGE_PROVIDER, 0);
-        if (status == SEC_E_OK) {
-            status = NCryptImportKey(
-                provider, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL,
-                &private_key, (PBYTE)key_bytes, (DWORD)key_length,
-                NCRYPT_SILENT_FLAG
-            );
-        }
-        LPCWSTR public_blob = BCRYPT_RSAPUBLIC_BLOB;
-        if (certificate &&
-            strcmp(certificate->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId,
-                   szOID_ECC_PUBLIC_KEY) == 0) {
-            public_blob = BCRYPT_ECCPUBLIC_BLOB;
-        }
-        if (status == SEC_E_OK) {
-            status = NCryptExportKey(
-                private_key, 0, public_blob, NULL,
-                NULL, 0, &private_public_length, 0
-            );
-        }
-        if (status == SEC_E_OK && private_public_length != 0) {
-            private_public = (uint8_t *)malloc(private_public_length);
-            status = private_public ? NCryptExportKey(
-                private_key, 0, public_blob, NULL,
-                private_public, private_public_length,
-                &private_public_length, 0
-            ) : NTE_NO_MEMORY;
-        }
-        BOOL imported = certificate && status == SEC_E_OK &&
-            CryptImportPublicKeyInfoEx2(
-                X509_ASN_ENCODING,
-                &certificate->pCertInfo->SubjectPublicKeyInfo,
-                0,
-                NULL,
-                &certificate_key
-            );
-        NTSTATUS bcrypt_status = imported
-            ? BCryptExportKey(
-                certificate_key, NULL, public_blob, NULL, 0,
-                &certificate_public_length, 0
-            )
-            : STATUS_INVALID_PARAMETER;
-        if (bcrypt_status == 0 && certificate_public_length != 0) {
-            certificate_public = (uint8_t *)malloc(certificate_public_length);
-            bcrypt_status = certificate_public
-                ? BCryptExportKey(
-                      certificate_key, NULL, public_blob,
-                      certificate_public, certificate_public_length,
-                      &certificate_public_length, 0
-                  )
-                : STATUS_NO_MEMORY;
-        }
-        int matches = bcrypt_status == 0 &&
-            private_public_length == certificate_public_length &&
-            memcmp(
-                private_public,
-                certificate_public,
-                private_public_length
-            ) == 0;
-        if (!matches) {
-            set_text_error(
-                NULL, TLS_ERROR_CERTIFICATE,
-                "TLS certificate and private key do not match"
-            );
-        }
-        free(private_public);
-        free(certificate_public);
-        if (certificate_key) BCryptDestroyKey(certificate_key);
-        if (private_key) NCryptFreeObject(private_key);
-        if (provider) NCryptFreeObject(provider);
-        if (certificate) CertFreeCertificateContext(certificate);
-        return matches ? 0 : -1;
-    }
-    HCERTSTORE identity_store = CertOpenStore(
-        CERT_STORE_PROV_MEMORY, 0, (HCRYPTPROV_LEGACY)0,
-        CERT_STORE_CREATE_NEW_FLAG, NULL);
-    PCCERT_CONTEXT source = CertCreateCertificateContext(
-        X509_ASN_ENCODING, certificate_bytes, (DWORD)certificate_length);
-    PCCERT_CONTEXT certificate = NULL;
-    BOOL stored = identity_store && source &&
-        CertAddCertificateContextToStore(
-            identity_store, source, CERT_STORE_ADD_ALWAYS, &certificate);
-    if (source) CertFreeCertificateContext(source);
-    if (!stored || !certificate) {
-        if (identity_store) CertCloseStore(identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
-        set_error(session, TLS_ERROR_CERTIFICATE,
-            "Windows rejected TLS leaf certificate", GetLastError());
-        return -1;
-    }
-    SECURITY_STATUS key_status = NCryptOpenStorageProvider(
-        &session->key_provider, MS_KEY_STORAGE_PROVIDER, 0);
-    if (key_status != SEC_E_OK) {
-        CertFreeCertificateContext(certificate);
-        CertCloseStore(identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
-        set_error(session, TLS_ERROR_CERTIFICATE,
-            "Windows could not open key storage provider", (DWORD)key_status);
-        return -1;
-    }
-    key_status = NCryptImportKey(
-        session->key_provider, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL,
-        &session->private_key_handle, (PBYTE)key_bytes, (DWORD)key_length, NCRYPT_SILENT_FLAG
-    );
-    if (key_status != SEC_E_OK || !CertSetCertificateContextProperty(
-            certificate, CERT_NCRYPT_KEY_HANDLE_PROP_ID,
-            0, &session->private_key_handle
-        )) {
-        NCryptFreeObject(session->key_provider);
-        session->key_provider = 0;
-        CertFreeCertificateContext(certificate);
-        CertCloseStore(identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
-        set_error(session, TLS_ERROR_CERTIFICATE,
-            "Windows could not attach private key to certificate",
-            key_status != SEC_E_OK ? (DWORD)key_status : GetLastError());
-        return -1;
-    }
-    session->identity_store = identity_store;
-    session->identity_certificate = certificate;
-    return 0;
+  PCCERT_CONTEXT certificate = CertCreateCertificateContext(
+      X509_ASN_ENCODING, certificate_bytes, (DWORD)certificate_length);
+  NCRYPT_PROV_HANDLE provider = 0;
+  NCRYPT_KEY_HANDLE private_key = 0;
+  BCRYPT_KEY_HANDLE certificate_key = NULL;
+  uint8_t *private_public = NULL;
+  uint8_t *certificate_public = NULL;
+  DWORD private_public_length = 0;
+  DWORD certificate_public_length = 0;
+  SECURITY_STATUS status =
+      NCryptOpenStorageProvider(&provider, MS_KEY_STORAGE_PROVIDER, 0);
+  if (status == SEC_E_OK) {
+    status = NCryptImportKey(provider, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL,
+                             &private_key, (PBYTE)key_bytes, (DWORD)key_length,
+                             NCRYPT_SILENT_FLAG);
+  }
+  LPCWSTR public_blob = BCRYPT_RSAPUBLIC_BLOB;
+  if (certificate &&
+      strcmp(certificate->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId,
+             szOID_ECC_PUBLIC_KEY) == 0) {
+    public_blob = BCRYPT_ECCPUBLIC_BLOB;
+  }
+  if (status == SEC_E_OK) {
+    status = NCryptExportKey(private_key, 0, public_blob, NULL, NULL, 0,
+                             &private_public_length, 0);
+  }
+  if (status == SEC_E_OK && private_public_length != 0) {
+    private_public = (uint8_t *)malloc(private_public_length);
+    status =
+        private_public
+            ? NCryptExportKey(private_key, 0, public_blob, NULL, private_public,
+                              private_public_length, &private_public_length, 0)
+            : NTE_NO_MEMORY;
+  }
+  BOOL imported =
+      certificate && status == SEC_E_OK &&
+      CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING,
+                                  &certificate->pCertInfo->SubjectPublicKeyInfo,
+                                  0, NULL, &certificate_key);
+  NTSTATUS bcrypt_status =
+      imported ? BCryptExportKey(certificate_key, NULL, public_blob, NULL, 0,
+                                 &certificate_public_length, 0)
+               : STATUS_INVALID_PARAMETER;
+  if (bcrypt_status == 0 && certificate_public_length != 0) {
+    certificate_public = (uint8_t *)malloc(certificate_public_length);
+    bcrypt_status =
+        certificate_public
+            ? BCryptExportKey(certificate_key, NULL, public_blob,
+                              certificate_public, certificate_public_length,
+                              &certificate_public_length, 0)
+            : STATUS_NO_MEMORY;
+  }
+  int matches =
+      bcrypt_status == 0 &&
+      private_public_length == certificate_public_length &&
+      memcmp(private_public, certificate_public, private_public_length) == 0;
+  if (!matches) {
+    set_text_error(NULL, TLS_ERROR_CERTIFICATE,
+                   "TLS certificate and private key do not match");
+  }
+  free(private_public);
+  free(certificate_public);
+  if (certificate_key)
+    BCryptDestroyKey(certificate_key);
+  if (private_key)
+    NCryptFreeObject(private_key);
+  if (provider)
+    NCryptFreeObject(provider);
+  if (certificate)
+    CertFreeCertificateContext(certificate);
+  return matches ? 0 : -1;
+}
+
+int __koral_tls_session_set_identity(koral_tls_session *session,
+                                     const uint8_t *certificate_bytes,
+                                     size_t certificate_length,
+                                     const uint8_t *key_bytes,
+                                     size_t key_length) {
+  if (!session || session->configured || !certificate_bytes ||
+      certificate_length == 0 || certificate_length > UINT32_MAX ||
+      !key_bytes || key_length == 0 || key_length > UINT32_MAX) {
+    set_text_error(session, TLS_ERROR_CERTIFICATE, "invalid TLS identity");
+    return -1;
+  }
+
+  HCERTSTORE identity_store =
+      CertOpenStore(CERT_STORE_PROV_MEMORY, 0, (HCRYPTPROV_LEGACY)0,
+                    CERT_STORE_CREATE_NEW_FLAG, NULL);
+  PCCERT_CONTEXT source = CertCreateCertificateContext(
+      X509_ASN_ENCODING, certificate_bytes, (DWORD)certificate_length);
+  PCCERT_CONTEXT certificate = NULL;
+  BOOL stored =
+      identity_store && source &&
+      CertAddCertificateContextToStore(identity_store, source,
+                                       CERT_STORE_ADD_ALWAYS, &certificate);
+  if (source)
+    CertFreeCertificateContext(source);
+  if (!stored || !certificate) {
+    if (identity_store)
+      CertCloseStore(identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
+    set_error(session, TLS_ERROR_CERTIFICATE,
+              "Windows rejected TLS leaf certificate", GetLastError());
+    return -1;
+  }
+  SECURITY_STATUS key_status = NCryptOpenStorageProvider(
+      &session->key_provider, MS_KEY_STORAGE_PROVIDER, 0);
+  if (key_status != SEC_E_OK) {
+    CertFreeCertificateContext(certificate);
+    CertCloseStore(identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
+    set_error(session, TLS_ERROR_CERTIFICATE,
+              "Windows could not open key storage provider", (DWORD)key_status);
+    return -1;
+  }
+  key_status =
+      NCryptImportKey(session->key_provider, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB,
+                      NULL, &session->private_key_handle, (PBYTE)key_bytes,
+                      (DWORD)key_length, NCRYPT_SILENT_FLAG);
+  if (key_status != SEC_E_OK || !CertSetCertificateContextProperty(
+                                    certificate, CERT_NCRYPT_KEY_HANDLE_PROP_ID,
+                                    0, &session->private_key_handle)) {
+    NCryptFreeObject(session->key_provider);
+    session->key_provider = 0;
+    CertFreeCertificateContext(certificate);
+    CertCloseStore(identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
+    set_error(session, TLS_ERROR_CERTIFICATE,
+              "Windows could not attach private key to certificate",
+              key_status != SEC_E_OK ? (DWORD)key_status : GetLastError());
+    return -1;
+  }
+  session->identity_store = identity_store;
+  session->identity_certificate = certificate;
+  return 0;
 }
 
 int __koral_tls_session_add_identity_chain_certificate(
-    koral_tls_session *session,
-    const uint8_t *bytes,
-    size_t length
-) {
-    if (!session || !session->identity_certificate || !bytes ||
-        length == 0 || length > UINT32_MAX) {
-        set_text_error(session, TLS_ERROR_CERTIFICATE, "invalid TLS chain certificate");
-        return -1;
-    }
-    PCCERT_CONTEXT certificate = CertCreateCertificateContext(
-        X509_ASN_ENCODING, bytes, (DWORD)length);
-    if (!certificate) return -1;
-    BOOL added = CertAddCertificateContextToStore(
-        session->identity_store, certificate, CERT_STORE_ADD_ALWAYS, NULL);
-    CertFreeCertificateContext(certificate);
-    if (!added) return -1;
-    return 0;
+    koral_tls_session *session, const uint8_t *bytes, size_t length) {
+  if (!session || !session->identity_certificate || !bytes || length == 0 ||
+      length > UINT32_MAX) {
+    set_text_error(session, TLS_ERROR_CERTIFICATE,
+                   "invalid TLS chain certificate");
+    return -1;
+  }
+  PCCERT_CONTEXT certificate =
+      CertCreateCertificateContext(X509_ASN_ENCODING, bytes, (DWORD)length);
+  if (!certificate)
+    return -1;
+  BOOL added = CertAddCertificateContextToStore(
+      session->identity_store, certificate, CERT_STORE_ADD_ALWAYS, NULL);
+  CertFreeCertificateContext(certificate);
+  if (!added)
+    return -1;
+  return 0;
 }
 
 int __koral_tls_session_set_client_auth(
@@ -1033,7 +1028,7 @@ int __koral_tls_session_set_server_tickets(
     int32_t enabled
 ) {
     if (!session || !session->server) return -1;
-    if (enabled) {
+    if (!enabled) {
         set_text_error(
             session,
             TLS_ERROR_UNSUPPORTED,

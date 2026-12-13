@@ -50,8 +50,10 @@ static size_t koral_tls_cache_length;
 static pthread_once_t koral_tls_ticket_once = PTHREAD_ONCE_INIT;
 static unsigned char koral_tls_ticket_key[48];
 static int koral_tls_ticket_key_valid;
+static const unsigned char koral_tls_session_id_context[] = "koral-tls-server";
 
 void __koral_tls_session_free(koral_tls_session *session);
+static int cache_new_session(SSL *ssl, SSL_SESSION *new_session);
 
 static void set_openssl_error(koral_tls_session *session, int kind, const char *prefix) {
     char errors[256] = "";
@@ -398,7 +400,15 @@ static koral_tls_session *new_tls_session(int server) {
         return NULL;
     }
     SSL_CTX_set_min_proto_version(session->context, TLS1_2_VERSION);
+    if (!server) {
+        SSL_CTX_set_session_cache_mode(session->context, SSL_SESS_CACHE_CLIENT);
+    }
     if (server) {
+        SSL_CTX_set_session_id_context(
+            session->context,
+            koral_tls_session_id_context,
+            (unsigned int)(sizeof(koral_tls_session_id_context) - 1)
+        );
         SSL_CTX_set_tlsext_ticket_key_cb(session->context, ticket_key_callback);
         SSL_CTX_set_session_cache_mode(
             session->context, SSL_SESS_CACHE_SERVER | SSL_SESS_CACHE_NO_INTERNAL
@@ -462,6 +472,10 @@ koral_tls_session *__koral_tls_session_new(
         set_openssl_error(NULL, 2, "OpenSSL could not configure host verification");
         __koral_tls_session_free(session);
         return NULL;
+    }
+    if (session->cache_id) {
+        SSL_CTX_sess_set_new_cb(session->context, cache_new_session);
+        SSL_set_app_data(session->ssl, session);
     }
     return session;
 }
@@ -637,8 +651,10 @@ int __koral_tls_session_set_server_tickets(koral_tls_session *session, int32_t e
     if (!session || !session->server) return -1;
     if (!enabled) {
         SSL_CTX_set_options(session->context, SSL_OP_NO_TICKET);
+        SSL_CTX_set_num_tickets(session->context, 0);
     } else {
         SSL_CTX_clear_options(session->context, SSL_OP_NO_TICKET);
+        SSL_CTX_set_num_tickets(session->context, 2);
     }
     return 0;
 }
@@ -787,8 +803,10 @@ int __koral_tls_session_handshake(koral_tls_session *session) {
         return -1;
     }
     if (!session->configured) {
-        if (session->server && session->alpn_length > 0) {
-            SSL_CTX_set_alpn_select_cb(session->context, select_alpn, session);
+        if (session->server) {
+            if (session->alpn_length > 0) {
+                SSL_CTX_set_alpn_select_cb(session->context, select_alpn, session);
+            }
         } else if (!session->server && session->alpn_length > 0 &&
                    SSL_set_alpn_protos(
                        session->ssl, session->alpn, (unsigned int)session->alpn_length
@@ -797,8 +815,6 @@ int __koral_tls_session_handshake(koral_tls_session *session) {
             return -1;
         }
         if (!session->server && session->cache_id) {
-            SSL_CTX_sess_set_new_cb(session->context, cache_new_session);
-            SSL_set_app_data(session->ssl, session);
             SSL_SESSION *cached = load_cached_session(session);
             if (cached) {
                 SSL_set_session(session->ssl, cached);
@@ -959,10 +975,15 @@ int __koral_tls_session_peer_count(koral_tls_session *session) {
         return -1;
     }
     STACK_OF(X509) *certificates = SSL_get_peer_cert_chain(session->ssl);
-    if (!certificates) {
+    if (certificates) {
+        return sk_X509_num(certificates);
+    }
+    X509 *peer = SSL_get1_peer_certificate(session->ssl);
+    if (!peer) {
         return 0;
     }
-    return sk_X509_num(certificates);
+    X509_free(peer);
+    return 1;
 }
 
 int __koral_tls_session_reused(koral_tls_session *session) {
@@ -977,13 +998,21 @@ int __koral_tls_session_peer_der(
     size_t *out_length
 ) {
     STACK_OF(X509) *certificates = SSL_get_peer_cert_chain(session->ssl);
-    if (!certificates || index < 0 || index >= sk_X509_num(certificates)) {
+    X509 *peer = NULL;
+    X509 *certificate = NULL;
+    if (certificates && index >= 0 && index < sk_X509_num(certificates)) {
+        certificate = sk_X509_value(certificates, index);
+    } else if (index == 0) {
+        peer = SSL_get1_peer_certificate(session->ssl);
+        certificate = peer;
+    }
+    if (!certificate) {
         set_openssl_error(session, 1, "OpenSSL returned an invalid TLS peer certificate index");
         return -1;
     }
-    X509 *certificate = sk_X509_value(certificates, index);
     int required = i2d_X509(certificate, NULL);
     if (required < 0 || (size_t)required > capacity) {
+        X509_free(peer);
         set_openssl_error(
             session,
             1,
@@ -995,6 +1024,7 @@ int __koral_tls_session_peer_der(
     }
     unsigned char *cursor = out;
     int encoded = i2d_X509(certificate, &cursor);
+    X509_free(peer);
     if (encoded < 0) {
         set_openssl_error(session, 1, "OpenSSL could not encode the TLS peer certificate");
         return -1;
