@@ -23,12 +23,29 @@ public type sendable MediaType(
     protected _type_name: String,
     protected _subtype: String,
     protected _parameters: FrozenList[Pair[String, String]],
+    protected _parameter_positions: FrozenList[Int],
 );
 
 /// An immutable MIME Content-Disposition value.
 public type sendable ContentDisposition(
     protected _disposition: String,
     protected _parameters: FrozenList[Pair[String, String]],
+    protected _parameter_positions: FrozenList[Int],
+);
+
+/// Confidence assigned to a content-sniffing result.
+public type sendable MimeSniffConfidence {
+    Exact(),
+    High(),
+    Medium(),
+    Low(),
+    Fallback(),
+};
+
+/// The deterministic result of inspecting a byte prefix.
+public type sendable MimeSniffResult(
+    public media_type: MediaType,
+    public confidence: MimeSniffConfidence,
 );
 
 /// A single `Cookie` request-header name/value pair.
@@ -204,43 +221,50 @@ protected let parse_parameters(
     text: String,
     mutable at: Int,
     what: String,
-): Result[List[Pair[String, String]]] = {
+): Result[Pair[List[Pair[String, String]], List[Int]]] = {
     let out = List[Pair[String, String]].new();
+    let positions = List[Int].new();
     let bytes = text.as_bytes();
     while true then {
         at = skip_ows(text, at);
         if at == bytes.count() then {
-            return Result[List[Pair[String, String]]].Ok(out);
+            return Result[Pair[List[Pair[String, String]], List[Int]]].Ok(
+                Pair[List[Pair[String, String]], List[Int]](out, positions),
+            );
         };
         if bytes[at] != 59 then {
-            return Result[List[Pair[String, String]]].Error(
+            return Result[Pair[List[Pair[String, String]], List[Int]]].Error(
                 mime_error("invalid \(what): expected ';'", at),
             );
         };
         at = skip_ows(text, at + 1);
         let name_pair = parse_token_at(text, at, "\(what) parameter name") or let e in {
-            return Result[List[Pair[String, String]]].Error(e);
+            return Result[Pair[List[Pair[String, String]], List[Int]]].Error(e);
         };
         let name = name_pair.first.to_ascii_lowercase();
         if contains_parameter(out, name) then {
-            return Result[List[Pair[String, String]]].Error(
+            return Result[Pair[List[Pair[String, String]], List[Int]]].Error(
                 mime_error("duplicate \(what) parameter '\(name)'", at),
             );
         };
         at = skip_ows(text, name_pair.second);
         if at >= bytes.count() or bytes[at] != 61 then {
-            return Result[List[Pair[String, String]]].Error(
+            return Result[Pair[List[Pair[String, String]], List[Int]]].Error(
                 mime_error("invalid \(what) parameter '\(name)': expected '='", at),
             );
         };
         at = skip_ows(text, at + 1);
+        let value_position = if at < bytes.count() and bytes[at] == 34 then at + 1 else at;
         let value_pair = parse_parameter_value(text, at) or let e in {
-            return Result[List[Pair[String, String]]].Error(e);
+            return Result[Pair[List[Pair[String, String]], List[Int]]].Error(e);
         };
         out.push(Pair[String, String](name, value_pair.first));
+        positions.push(value_position);
         at = value_pair.second;
     };
-    return Result[List[Pair[String, String]]].Ok(out);
+    return Result[Pair[List[Pair[String, String]], List[Int]]].Ok(
+        Pair[List[Pair[String, String]], List[Int]](out, positions),
+    );
 };
 
 protected let quote_parameter(value: String): String = {

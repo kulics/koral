@@ -10,7 +10,22 @@ This page lists the public API of module `std/mime` (declaration-only syntax), o
 Import the module with `using "std/mime" { ... };`.
 
 ## Free Functions
-(none)
+```koral
+/// Encode text as an RFC 2231/RFC 5987 `charset'language'encoded-value`.
+///
+/// UTF-8, US-ASCII, and ISO-8859-1 are supported. Text is percent-encoded in
+/// the named output charset using uppercase hexadecimal escapes.
+public let encode_mime_extended_value(value: String, charset: String = "UTF-8", language: String = ""): Result[String];
+
+/// Decode one RFC 2231/RFC 5987 extended value.
+public let decode_mime_extended_value(value: String): Result[String];
+
+/// Inspect at most `max_prefix_bytes` bytes and return a deterministic MIME
+/// guess. Fixed signatures take precedence; conservative text/JSON/markup
+/// checks follow, and unknown binary data falls back to `application/octet-stream`.
+/// A negative prefix limit is reported as a structured `MimeError`.
+public let sniff_media_type(bytes: []UInt8, max_prefix_bytes: Int = 8192): Result[MimeSniffResult];
+```
 
 ## Traits
 (none)
@@ -35,6 +50,18 @@ public type sendable MediaType;
 /// An immutable MIME Content-Disposition value.
 public type sendable ContentDisposition;
 
+/// Confidence assigned to a content-sniffing result.
+public type sendable MimeSniffConfidence {
+    Exact(),
+    High(),
+    Medium(),
+    Low(),
+    Fallback(),
+};
+
+/// The deterministic result of inspecting a byte prefix.
+public type sendable MimeSniffResult(public media_type: MediaType, public confidence: MimeSniffConfidence);
+
 /// A single `Cookie` request-header name/value pair.
 public type sendable Cookie;
 
@@ -44,6 +71,24 @@ public type sendable SetCookie;
 
 ## Given Implementations
 ```koral
+/// Decode RFC 2231 extended media-type parameters.
+given MediaType {
+    /// Return the raw RFC 2231 `name*` parameter value, without decoding.
+    public extended_parameter(self, name: String): Option[String];
+    /// Decode `name*` or numbered continuations, falling back to raw `name`.
+    public decoded_parameter(self, name: String): Result[Option[String]];
+};
+
+/// Decode RFC 2231 extended disposition parameters and filenames.
+given ContentDisposition {
+    /// Return the raw RFC 2231 `name*` parameter value, without decoding.
+    public extended_parameter(self, name: String): Option[String];
+    /// Decode `name*` or numbered continuations, falling back to raw `name`.
+    public decoded_parameter(self, name: String): Result[Option[String]];
+    /// Prefer a decoded RFC 2231 filename, falling back to the raw filename.
+    public decoded_file_name(self): Result[Option[String]];
+};
+
 /// Multipart parts expose only their remaining body bytes as a Reader.
 given MultipartPart: Reader {
     /// Read the current part without crossing its delimiter.
@@ -84,6 +129,18 @@ given[W: Writer] MultipartWriter[W] {
 
 /// Prevent silently dropping an unfinished multipart stream.
 given[W: Writer] MultipartWriter[W]: Drop {};
+
+/// Convenience accessors for content-sniffing results.
+given MimeSniffResult {
+    /// Return the detected MIME type.
+    public to_media_type(self): MediaType;
+};
+
+/// Render MIME sniffing confidence values.
+given MimeSniffConfidence: ToString {
+    /// Return the stable confidence name.
+    public to_string(self): String;
+};
 
 /// Exposes MIME syntax failures through the standard error surface.
 given MimeError: Error {

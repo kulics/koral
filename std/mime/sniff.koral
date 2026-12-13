@@ -1,0 +1,212 @@
+using "std" { ... };
+
+protected let mime_sniff_limit(count: Int, max_prefix_bytes: Int): Int = {
+    if max_prefix_bytes <= 0 then {
+        return 0;
+    };
+    return min(count, max_prefix_bytes);
+};
+
+protected let mime_matches_at(
+    bytes: []UInt8,
+    at: Int,
+    signature: List[UInt8],
+): Bool = {
+    if at + signature.count() > bytes.count() then {
+        return false;
+    };
+    for i in 0..<signature.count() then {
+        if bytes[at + i] != signature[i] then {
+            return false;
+        };
+    };
+    return true;
+};
+
+protected let mime_matches_ascii(
+    bytes: []UInt8,
+    at: Int,
+    text: String,
+): Bool = {
+    let signature = text.as_bytes();
+    if at + signature.count() > bytes.count() then {
+        return false;
+    };
+    for i in 0..<signature.count() then {
+        if bytes[at + i].to_ascii_lowercase() != signature[i].to_ascii_lowercase() then {
+            return false;
+        };
+    };
+    return true;
+};
+
+protected let mime_sniff_whitespace(value: UInt8): Bool =
+    value == 9 or value == 10 or value == 12 or value == 13 or value == 32;
+
+protected let mime_skip_sniff_whitespace(
+    bytes: []UInt8,
+    mutable at: Int,
+): Int = {
+    while at < bytes.count() and mime_sniff_whitespace(bytes[at]) then {
+        at += 1;
+    };
+    return at;
+};
+
+protected let mime_markup_tag(
+    bytes: []UInt8,
+    at: Int,
+    marker: String,
+): Bool = {
+    if not mime_matches_ascii(bytes, at, marker) then {
+        return false;
+    };
+    let after = at + marker.count();
+    if after >= bytes.count() then {
+        return false;
+    };
+    return mime_sniff_whitespace(bytes[after])
+        or bytes[after] == 47
+        or bytes[after] == 62;
+};
+
+protected let mime_is_json_value_start(value: UInt8): Bool =
+    value == 34
+    or value == 45
+    or (value >= 48 and value <= 57)
+    or value == 91
+    or value == 123
+    or value == 116
+    or value == 102
+    or value == 110;
+
+protected let mime_looks_like_json(bytes: []UInt8, at: Int): Bool = {
+    if at >= bytes.count() then {
+        return false;
+    };
+    let first = bytes[at];
+    if first == 123 then {
+        let after = mime_skip_sniff_whitespace(bytes, at + 1);
+        return after < bytes.count()
+            and (bytes[after] == 34 or bytes[after] == 125);
+    };
+    if first == 91 then {
+        let after = mime_skip_sniff_whitespace(bytes, at + 1);
+        return after < bytes.count()
+            and (bytes[after] == 93 or mime_is_json_value_start(bytes[after]));
+    };
+    return false;
+};
+
+protected let mime_looks_like_text(bytes: []UInt8): Bool = {
+    if bytes.count() == 0 then {
+        return false;
+    };
+    for byte in bytes then {
+        if byte == 0 or (byte < 32 and not mime_sniff_whitespace(byte)) or byte == 127 then {
+            return false;
+        };
+    };
+    return String.from_bytes(bytes).is_ok();
+};
+
+protected let mime_result(
+    media_type: String,
+    confidence: MimeSniffConfidence,
+): Result[MimeSniffResult] = {
+    let parsed = MediaType.parse(media_type) or let e in {
+        return Result[MimeSniffResult].Error(e);
+    };
+    return Result[MimeSniffResult].Ok(MimeSniffResult(parsed, confidence));
+};
+
+/// Inspect at most `max_prefix_bytes` bytes and return a deterministic MIME
+/// guess. Fixed signatures take precedence; conservative text/JSON/markup
+/// checks follow, and unknown binary data falls back to `application/octet-stream`.
+/// A negative prefix limit is reported as a structured `MimeError`.
+public let sniff_media_type(
+    bytes: []UInt8,
+    max_prefix_bytes: Int = 8192,
+): Result[MimeSniffResult] = {
+    if max_prefix_bytes < 0 then {
+        return Result[MimeSniffResult].Error(
+            mime_error("invalid MIME sniff prefix limit: negative value", 0),
+        );
+    };
+    let limit = mime_sniff_limit(bytes.count(), max_prefix_bytes);
+    let prefix = bytes[0..<limit];
+
+    if mime_matches_at(prefix, 0, [UInt8(137), UInt8(80), UInt8(78), UInt8(71), UInt8(13), UInt8(10), UInt8(26), UInt8(10)]) then {
+        return mime_result("image/png", MimeSniffConfidence.Exact());
+    };
+    if mime_matches_at(prefix, 0, [UInt8(255), UInt8(216), UInt8(255)]) then {
+        return mime_result("image/jpeg", MimeSniffConfidence.Exact());
+    };
+    if mime_matches_ascii(prefix, 0, "GIF87a") or mime_matches_ascii(prefix, 0, "GIF89a") then {
+        return mime_result("image/gif", MimeSniffConfidence.Exact());
+    };
+    if mime_matches_ascii(prefix, 0, "RIFF")
+        and mime_matches_ascii(prefix, 8, "WEBP") then {
+        return mime_result("image/webp", MimeSniffConfidence.Exact());
+    };
+    if mime_matches_ascii(prefix, 0, "%PDF-") then {
+        return mime_result("application/pdf", MimeSniffConfidence.Exact());
+    };
+    if mime_matches_at(prefix, 0, [UInt8(80), UInt8(75), UInt8(3), UInt8(4)])
+        or mime_matches_at(prefix, 0, [UInt8(80), UInt8(75), UInt8(5), UInt8(6)])
+        or mime_matches_at(prefix, 0, [UInt8(80), UInt8(75), UInt8(7), UInt8(8)]) then {
+        return mime_result("application/zip", MimeSniffConfidence.Exact());
+    };
+    if mime_matches_at(prefix, 0, [UInt8(31), UInt8(139), UInt8(8)]) then {
+        return mime_result("application/gzip", MimeSniffConfidence.Exact());
+    };
+
+    let mutable start = 0;
+    if mime_matches_at(prefix, 0, [UInt8(239), UInt8(187), UInt8(191)]) then {
+        start = 3;
+    } else if mime_matches_at(prefix, 0, [UInt8(255), UInt8(254)])
+        or mime_matches_at(prefix, 0, [UInt8(254), UInt8(255)]) then {
+        return mime_result("text/plain", MimeSniffConfidence.Low());
+    };
+    start = mime_skip_sniff_whitespace(prefix, start);
+    if mime_markup_tag(prefix, start, "<?xml") then {
+        return mime_result("application/xml", MimeSniffConfidence.High());
+    };
+    if mime_markup_tag(prefix, start, "<!doctype html")
+        or mime_markup_tag(prefix, start, "<html")
+        or mime_markup_tag(prefix, start, "<head")
+        or mime_markup_tag(prefix, start, "<body")
+        or mime_markup_tag(prefix, start, "<title")
+        or mime_markup_tag(prefix, start, "<script")
+        or mime_markup_tag(prefix, start, "<iframe")
+        or mime_markup_tag(prefix, start, "<h1")
+        or mime_markup_tag(prefix, start, "<h2")
+        or mime_markup_tag(prefix, start, "<div") then {
+        return mime_result("text/html", MimeSniffConfidence.High());
+    };
+    if mime_looks_like_json(prefix, start) then {
+        return mime_result("application/json", MimeSniffConfidence.High());
+    };
+    if mime_looks_like_text(prefix) then {
+        return mime_result("text/plain", MimeSniffConfidence.Low());
+    };
+    return mime_result("application/octet-stream", MimeSniffConfidence.Fallback());
+};
+
+/// Convenience accessors for content-sniffing results.
+given MimeSniffResult {
+    /// Return the detected MIME type.
+    public to_media_type(self): MediaType = self.media_type;
+};
+
+/// Render MIME sniffing confidence values.
+given MimeSniffConfidence: ToString {
+    /// Return the stable confidence name.
+    public to_string(self): String = when self in {
+        .Exact() then "exact",
+        .High() then "high",
+        .Medium() then "medium",
+        .Low() then "low",
+        .Fallback() then "fallback",
+    };
+};

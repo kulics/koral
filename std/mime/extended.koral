@@ -1,0 +1,602 @@
+using "std" { ... };
+
+protected let mime_hex_digit(value: UInt8): Option[UInt] = {
+    if value >= 48 and value <= 57 then {
+        return Option[UInt].Some(UInt(value) - 48);
+    };
+    if value >= 65 and value <= 70 then {
+        return Option[UInt].Some(UInt(value) - 65 + 10);
+    };
+    if value >= 97 and value <= 102 then {
+        return Option[UInt].Some(UInt(value) - 97 + 10);
+    };
+    return Option[UInt].None();
+};
+
+protected let mime_hex_byte(nibble: UInt): UInt8 =
+    if nibble < 10 then UInt8(48 + nibble) else UInt8(65 + nibble - 10);
+
+protected let mime_attr_char(value: UInt8): Bool =
+    (value >= 65 and value <= 90)
+    or (value >= 97 and value <= 122)
+    or (value >= 48 and value <= 57)
+    or value == 33
+    or value == 35
+    or value == 36
+    or value == 38
+    or value == 43
+    or value == 45
+    or value == 46
+    or value == 94
+    or value == 95
+    or value == 96
+    or value == 124
+    or value == 126;
+
+protected let mime_charset_name(charset: String): Result[String] = {
+    if not valid_token(charset) then {
+        return Result[String].Error(
+            mime_error("invalid MIME extended charset", 0),
+        );
+    };
+    let lower = charset.to_ascii_lowercase();
+    if lower == "utf-8" or lower == "utf8" then {
+        return Result[String].Ok("UTF-8");
+    };
+    if lower == "us-ascii" or lower == "ascii" then {
+        return Result[String].Ok("US-ASCII");
+    };
+    if lower == "iso-8859-1" or lower == "latin1" or lower == "latin-1" then {
+        return Result[String].Ok("ISO-8859-1");
+    };
+    return Result[String].Error(
+        mime_error("unsupported MIME extended charset '\(charset)'", 0),
+    );
+};
+
+protected let mime_valid_language(language: String): Bool = {
+    if language.is_empty() then {
+        return true;
+    };
+    let bytes = language.as_bytes();
+    let mutable need_letter = true;
+    for byte in bytes then {
+        if byte == 45 then {
+            if need_letter then {
+                return false;
+            };
+            need_letter = true;
+        } else if (byte >= 65 and byte <= 90)
+            or (byte >= 97 and byte <= 122)
+            or (byte >= 48 and byte <= 57 and not need_letter) then {
+            need_letter = false;
+        } else {
+            return false;
+        };
+    };
+    return not need_letter;
+};
+
+protected let mime_encode_value_bytes(value: String, charset: String): Result[List[UInt8]] = {
+    let out = List[UInt8].new();
+    if charset == "UTF-8" then {
+        out.push_slice(value.as_bytes());
+        return Result[List[UInt8]].Ok(out);
+    };
+    for rune in value.runes() then {
+        let scalar = rune.to_uint32();
+        if charset == "US-ASCII" and scalar > UInt32(127) then {
+            return Result[List[UInt8]].Error(
+                mime_error("MIME value is not representable in US-ASCII", 0),
+            );
+        };
+        if charset == "ISO-8859-1" and scalar > UInt32(255) then {
+            return Result[List[UInt8]].Error(
+                mime_error("MIME value is not representable in ISO-8859-1", 0),
+            );
+        };
+        out.push(UInt8(scalar));
+    };
+    return Result[List[UInt8]].Ok(out);
+};
+
+protected let mime_percent_encode_bytes(bytes: []UInt8): String = {
+    let out = StringBuilder.new();
+    for byte in bytes then {
+        if mime_attr_char(byte) then {
+            out.push_byte(byte);
+        } else {
+            out.push_byte(37);
+            out.push_byte(mime_hex_byte(UInt(byte) >> 4));
+            out.push_byte(mime_hex_byte(UInt(byte) & 15));
+        };
+    };
+    return out.to_string();
+};
+
+/// Encode text as an RFC 2231/RFC 5987 `charset'language'encoded-value`.
+///
+/// UTF-8, US-ASCII, and ISO-8859-1 are supported. Text is percent-encoded in
+/// the named output charset using uppercase hexadecimal escapes.
+public let encode_mime_extended_value(
+    value: String,
+    charset: String = "UTF-8",
+    language: String = "",
+): Result[String] = {
+    let normalized = mime_charset_name(charset) or let e in {
+        return Result[String].Error(e);
+    };
+    if not mime_valid_language(language) then {
+        return Result[String].Error(
+            mime_error("invalid MIME extended language", charset.count() + 1),
+        );
+    };
+    let bytes = mime_encode_value_bytes(value, normalized) or let e in {
+        return Result[String].Error(e);
+    };
+    return Result[String].Ok(
+        normalized + "'" + language + "'" + mime_percent_encode_bytes(bytes.into_slice()),
+    );
+};
+
+protected let mime_decode_attr_bytes(
+    text: String,
+    start: Int,
+    base_position: Int,
+): Result[List[UInt8]] = {
+    let bytes = text.as_bytes();
+    let out = List[UInt8].new();
+    let origins = List[Int].new();
+    let mutable at = start;
+    while at < bytes.count() then {
+        let byte = bytes[at];
+        if byte == 37 then {
+            if at + 2 >= bytes.count() then {
+                return Result[List[UInt8]].Error(
+                    mime_error(
+                        "invalid MIME extended value: truncated percent escape",
+                        base_position + at,
+                    ),
+                );
+            };
+            let high = mime_hex_digit(bytes[at + 1]) or else {
+                return Result[List[UInt8]].Error(
+                    mime_error(
+                        "invalid MIME extended value: bad percent escape",
+                        base_position + at,
+                    ),
+                );
+            };
+            let low = mime_hex_digit(bytes[at + 2]) or else {
+                return Result[List[UInt8]].Error(
+                    mime_error(
+                        "invalid MIME extended value: bad percent escape",
+                        base_position + at,
+                    ),
+                );
+            };
+            out.push(UInt8((high << 4) | low));
+            origins.push(base_position + at);
+            at += 3;
+        } else {
+            if not mime_attr_char(byte) then {
+                return Result[List[UInt8]].Error(
+                    mime_error(
+                        "invalid MIME extended value: unescaped byte",
+                        base_position + at,
+                    ),
+                );
+            };
+            out.push(byte);
+            origins.push(base_position + at);
+            at += 1;
+        };
+    };
+    return Result[List[UInt8]].Ok(out);
+};
+
+protected let mime_decode_bytes_as_charset(
+    bytes: List[UInt8],
+    charset: String,
+    position: Int,
+): Result[String] = {
+    if charset == "UTF-8" then {
+        when bytes.borrow_slice((slice) => String.from_bytes(slice)) in {
+            .Ok(value) then return Result[String].Ok(value),
+            .Error(_) then {
+                let mutable at = 0;
+                while at < bytes.count() and bytes[at] < 128 then {
+                    at += 1;
+                };
+                return Result[String].Error(
+                    mime_error(
+                        "invalid MIME extended value: bytes are not valid UTF-8",
+                        position + at,
+                    ),
+                );
+            },
+        };
+    };
+    if charset == "US-ASCII" then {
+        for at in 0..<bytes.count() then {
+            if bytes[at] > 127 then {
+                return Result[String].Error(
+                    mime_error(
+                        "invalid MIME extended value: non-ASCII byte",
+                        position + at,
+                    ),
+                );
+            };
+        };
+        return Result[String].Ok(
+            bytes.borrow_slice((slice) => String.from_bytes(slice).unwrap()),
+        );
+    };
+    let out = StringBuilder.new();
+    for byte in bytes then {
+        out.push_rune(Rune.from_uint8(byte));
+    };
+    return Result[String].Ok(out.to_string());
+};
+
+protected let mime_decode_extended_at(
+    value: String,
+    base_position: Int,
+): Result[String] = {
+    let bytes = value.as_bytes();
+    let first_quote = value.find("'") or else {
+        return Result[String].Error(
+            mime_error(
+                "invalid MIME extended value: missing charset separator",
+                base_position,
+            ),
+        );
+    };
+    let second_search = value.substring((first_quote + 1)...).find("'") or else {
+        return Result[String].Error(
+            mime_error(
+                "invalid MIME extended value: missing language separator",
+                base_position + first_quote + 1,
+            ),
+        );
+    };
+    let second_quote = first_quote + 1 + second_search;
+    if first_quote == 0 then {
+        return Result[String].Error(
+            mime_error("invalid MIME extended value: empty charset", base_position),
+        );
+    };
+    let charset_raw = value.substring(0..<first_quote);
+    let language = value.substring((first_quote + 1)..<second_quote);
+    let charset = mime_charset_name(charset_raw) or let e in {
+        return Result[String].Error(
+            mime_error(e.message(), base_position),
+        );
+    };
+    if not mime_valid_language(language) then {
+        return Result[String].Error(
+            mime_error(
+                "invalid MIME extended language",
+                base_position + first_quote + 1,
+            ),
+        );
+    };
+    let decoded = mime_decode_attr_bytes(value, second_quote + 1, base_position) or let e in {
+        return Result[String].Error(e);
+    };
+    return mime_decode_bytes_as_charset(
+        decoded,
+        charset,
+        base_position + second_quote + 1,
+    );
+};
+
+/// Decode one RFC 2231/RFC 5987 extended value.
+public let decode_mime_extended_value(value: String): Result[String] =
+    mime_decode_extended_at(value, 0);
+
+protected let mime_extended_parameter_position(
+    parameters: List[Pair[String, String]],
+    positions: List[Int],
+    target: String,
+): Option[Int] = {
+    let target_name = target.to_ascii_lowercase() + "*";
+    let mutable at = 0;
+    while at < parameters.count() then {
+        if parameters[at].first == target_name then {
+            return Option[Int].Some(positions[at]);
+        };
+        at += 1;
+    };
+    return Option[Int].None();
+};
+
+protected let mime_find_raw_parameter(
+    parameters: List[Pair[String, String]],
+    target: String,
+): Option[String] = find_parameter(parameters, target);
+
+protected let mime_continuation_suffix(
+    parameter: String,
+    target: String,
+): Option[Pair[Int, Bool]] = {
+    let prefix = target.to_ascii_lowercase() + "*";
+    let bytes = parameter.as_bytes();
+    if not parameter.starts_with(prefix) or bytes.count() <= prefix.count() then {
+        return Option[Pair[Int, Bool]].None();
+    };
+    let mutable at = prefix.count();
+    let start = at;
+    let mutable index = 0;
+    while at < bytes.count() and bytes[at] >= 48 and bytes[at] <= 57 then {
+        let digit = Int(bytes[at]) - 48;
+        if index > (Int.max_value() - digit) / 10 then {
+            return Option[Pair[Int, Bool]].None();
+        };
+        index = index * 10 + digit;
+        at += 1;
+    };
+    if at == start then {
+        return Option[Pair[Int, Bool]].None();
+    };
+    let mutable encoded = false;
+    if at < bytes.count() and bytes[at] == 42 then {
+        encoded = true;
+        at += 1;
+    };
+    if at != bytes.count() then {
+        return Option[Pair[Int, Bool]].None();
+    };
+    return Option[Pair[Int, Bool]].Some(Pair[Int, Bool](index, encoded));
+};
+
+protected let mime_decode_continuations(
+    parameters: List[Pair[String, String]],
+    positions: List[Int],
+    target: String,
+): Result[Option[String]] = {
+    let indexes = List[Int].new();
+    let values = List[String].new();
+    let encoded_flags = List[Bool].new();
+    let segment_positions = List[Int].new();
+    let mutable i = 0;
+    while i < parameters.count() then {
+        when mime_continuation_suffix(parameters[i].first, target) in {
+            .Some(part) then {
+                indexes.push(part.first);
+                values.push(parameters[i].second);
+                encoded_flags.push(part.second);
+                segment_positions.push(positions[i]);
+            },
+            .None() then {},
+        };
+        i += 1;
+    };
+    if indexes.is_empty() then {
+        return Result[Option[String]].Ok(Option[String].None());
+    };
+
+    let mutable max_index = 0 - 1;
+    let mutable segment_at = 0;
+    for segment_index in indexes then {
+        let mutable previous = 0;
+        while previous < segment_at then {
+            if indexes[previous] == segment_index then {
+                return Result[Option[String]].Error(
+                    mime_error(
+                        "duplicate MIME extended parameter segment '\(target)*\(segment_index)'",
+                        segment_positions[segment_at],
+                    ),
+                );
+            };
+            previous += 1;
+        };
+        if segment_index > max_index then {
+            max_index = segment_index;
+        };
+        segment_at += 1;
+    };
+    if max_index < 0 then {
+        return Result[Option[String]].Error(
+            mime_error("invalid MIME extended continuation", segment_positions[0]),
+        );
+    };
+
+    let combined = List[UInt8].new();
+    let mutable charset = "";
+    let mutable has_charset = false;
+    let mutable expected = 0;
+    while expected <= max_index then {
+        let mutable found = 0 - 1;
+        let mutable scan = 0;
+        while scan < indexes.count() then {
+            if indexes[scan] == expected then {
+                found = scan;
+                break;
+            };
+            scan += 1;
+        };
+        if found < 0 then {
+            return Result[Option[String]].Error(
+                mime_error(
+                    "missing MIME extended parameter segment '\(target)*\(expected)'",
+                    segment_positions[0],
+                ),
+            );
+        };
+        let segment = values[found];
+        let segment_encoded = encoded_flags[found];
+        let segment_position = segment_positions[found];
+        if expected == 0 and segment_encoded then {
+            let bytes = segment.as_bytes();
+            let first_quote = segment.find("'") or else {
+                return Result[Option[String]].Error(
+                    mime_error(
+                        "invalid MIME extended continuation: missing charset separator",
+                        segment_position,
+                    ),
+                );
+            };
+            let second_search = segment.substring((first_quote + 1)...).find("'") or else {
+                return Result[Option[String]].Error(
+                    mime_error(
+                        "invalid MIME extended continuation: missing language separator",
+                        segment_position + first_quote + 1,
+                    ),
+                );
+            };
+            let second_quote = first_quote + 1 + second_search;
+            if first_quote == 0 then {
+                return Result[Option[String]].Error(
+                    mime_error(
+                        "invalid MIME extended continuation: empty charset",
+                        segment_position,
+                    ),
+                );
+            };
+            let language = segment.substring((first_quote + 1)..<second_quote);
+            if not mime_valid_language(language) then {
+                return Result[Option[String]].Error(
+                    mime_error(
+                        "invalid MIME extended language",
+                        segment_position + first_quote + 1,
+                    ),
+                );
+            };
+            charset = mime_charset_name(segment.substring(0..<first_quote)) or let e in {
+                return Result[Option[String]].Error(
+                    mime_error(e.message(), segment_position),
+                );
+            };
+            has_charset = true;
+            let decoded = mime_decode_attr_bytes(
+                segment,
+                second_quote + 1,
+                segment_position,
+            ) or let e in {
+                return Result[Option[String]].Error(e);
+            };
+            combined.push_slice(decoded.into_slice());
+        } else if segment_encoded then {
+            if not has_charset then {
+                return Result[Option[String]].Error(
+                    mime_error(
+                        "encoded MIME continuation without segment zero charset",
+                        segment_position,
+                    ),
+                );
+            };
+            let decoded = mime_decode_attr_bytes(segment, 0, segment_position) or let e in {
+                return Result[Option[String]].Error(e);
+            };
+            combined.push_slice(decoded.into_slice());
+        } else {
+            if has_charset and expected > 0 then {
+                combined.push_slice(segment.as_bytes());
+            } else if expected == 0 then {
+                combined.push_slice(segment.as_bytes());
+            } else {
+                combined.push_slice(segment.as_bytes());
+            };
+        };
+        expected += 1;
+    };
+
+    if has_charset then {
+        let value = mime_decode_bytes_as_charset(
+            combined,
+            charset,
+            segment_positions[0],
+        ) or let e in {
+            return Result[Option[String]].Error(e);
+        };
+        return Result[Option[String]].Ok(Option[String].Some(value));
+    };
+    return Result[Option[String]].Ok(
+        Option[String].Some(
+            combined.borrow_slice((bytes) => String.from_bytes_lossy(bytes)),
+        ),
+    );
+};
+
+protected let mime_decoded_parameter(
+    parameters: List[Pair[String, String]],
+    positions: List[Int],
+    name: String,
+): Result[Option[String]] = {
+    let starred = mime_extended_parameter_position(parameters, positions, name);
+    let has_continuation = {
+        let mutable found = false;
+        for parameter in parameters then {
+            if mime_continuation_suffix(parameter.first, name).is_some() then {
+                found = true;
+                break;
+            };
+        };
+        found
+    };
+    if starred.is_some() and has_continuation then {
+        return Result[Option[String]].Error(
+            mime_error(
+                "duplicate extended forms for MIME parameter '\(name)'",
+                starred.unwrap(),
+            ),
+        );
+    };
+    if starred.is_some() then {
+        let star_name = name.to_ascii_lowercase() + "*";
+        for at in 0..<parameters.count() then {
+            if parameters[at].first == star_name then {
+                let decoded = mime_decode_extended_at(
+                    parameters[at].second,
+                    positions[at],
+                ) or let e in {
+                    return Result[Option[String]].Error(e);
+                };
+                return Result[Option[String]].Ok(Option[String].Some(decoded));
+            };
+        };
+    };
+    let continued = mime_decode_continuations(parameters, positions, name) or let e in {
+        return Result[Option[String]].Error(e);
+    };
+    if continued.is_some() then {
+        return Result[Option[String]].Ok(continued);
+    };
+    let ordinary = mime_find_raw_parameter(parameters, name);
+    return Result[Option[String]].Ok(ordinary);
+};
+
+/// Decode RFC 2231 extended media-type parameters.
+given MediaType {
+    /// Return the raw RFC 2231 `name*` parameter value, without decoding.
+    public extended_parameter(self, name: String): Option[String] =
+        find_parameter(self._parameters.to_list(), name + "*");
+
+    /// Decode `name*` or numbered continuations, falling back to raw `name`.
+    public decoded_parameter(self, name: String): Result[Option[String]] =
+        mime_decoded_parameter(
+            self._parameters.to_list(),
+            self._parameter_positions.to_list(),
+            name,
+        );
+};
+
+/// Decode RFC 2231 extended disposition parameters and filenames.
+given ContentDisposition {
+    /// Return the raw RFC 2231 `name*` parameter value, without decoding.
+    public extended_parameter(self, name: String): Option[String] =
+        find_parameter(self._parameters.to_list(), name + "*");
+
+    /// Decode `name*` or numbered continuations, falling back to raw `name`.
+    public decoded_parameter(self, name: String): Result[Option[String]] =
+        mime_decoded_parameter(
+            self._parameters.to_list(),
+            self._parameter_positions.to_list(),
+            name,
+        );
+
+    /// Prefer a decoded RFC 2231 filename, falling back to the raw filename.
+    public decoded_file_name(self): Result[Option[String]] =
+        self.decoded_parameter("filename");
+};
