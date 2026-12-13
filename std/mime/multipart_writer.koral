@@ -3,14 +3,24 @@ using "std/http" { HttpBody, HttpHeaders };
 using "std/io" { IoError, Reader, Writer };
 /// Construct and finish a streaming multipart body writer.
 given[W: Writer] MultipartWriter[W] {
-    /// Wrap a Writer. The boundary is validated immediately and invalid values
-    /// panic because this constructor has no Result in the P1 public API.
-    public new(into: W, boundary: String): MultipartWriter[W] = {
+    /// Validate the boundary and wrap a streaming sink.
+    public new(into: W, boundary: String): Result[MultipartWriter[W]] = {
         if not valid_boundary(boundary) then {
-            panic("MultipartWriter.new: invalid multipart boundary");
+            return Result[MultipartWriter[W]].Error(
+                mime_error("invalid multipart boundary", 0),
+            );
         };
-        return MultipartWriter[W](
-            MultipartWriterState[W](Option[W].Some(into), boundary, false, false, false, ""),
+        return Result[MultipartWriter[W]].Ok(
+            MultipartWriter[W](
+                MultipartWriterState[W](
+                    Option[W].Some(into),
+                    boundary,
+                    false,
+                    false,
+                    0,
+                    Option[MimeFailure].None(),
+                ),
+            ),
         );
     };
 
@@ -19,46 +29,68 @@ given[W: Writer] MultipartWriter[W] {
         .None() then panic("MultipartWriter: inner already taken"),
     };
 
-    protected fail(self, error: Error): Error = {
-        self.state.failed = true;
-        self.state.failure_detail = error.message();
+    protected remember_failure(self, error: Error): Error = {
+        self.state.failure = Option[MimeFailure].Some(MimeFailure(error));
         return error;
     };
 
-    protected state_failure(self): Error =
-        IoError.Other(
-            if self.state.failure_detail.is_empty() then "multipart writer failed"
-            else self.state.failure_detail,
-        );
+    protected state_failure(self): Error = when self.state.failure in {
+        .Some(error) then error.error,
+        .None() then panic("MultipartWriter: missing remembered error"),
+    };
+
+    protected syntax_failure(self, detail: String): Error =
+        self.remember_failure(mime_error(detail, self.state.output_position));
 
     protected write_all_bytes(self, bytes: []UInt8): Result[Void] = {
-        if self.state.failed then {
+        if self.state.failure.is_some() then {
             return Result[Void].Error(self.state_failure());
         };
         self.inner_ref().write_all(from = bytes) or let error in {
-            self.fail(error);
+            self.remember_failure(error);
             return Result[Void].Error(error);
         };
+        self.state.output_position += bytes.count();
         return Result[Void].Ok({});
     };
 
     protected write_text(self, text: String): Result[Void] =
         self.write_all_bytes(text.as_bytes());
 
+    protected copy_body(self, body: HttpBody): Result[Void] = {
+        let chunk = make_bytes(8192);
+        while true then {
+            let n = body.read(into = chunk) or let error in {
+                self.remember_failure(error);
+                return Result[Void].Error(error);
+            };
+            if n < 0 or n > chunk.count() then {
+                panic("MultipartWriter: HttpBody returned out-of-range count");
+            };
+            if n == 0 then {
+                return Result[Void].Ok({});
+            };
+            self.write_all_bytes(chunk[0..<n]) or return;
+        };
+        return Result[Void].Ok({});
+    };
+
     /// Stream one part's HttpHeaders and HttpBody.
     public write_part(self, headers: HttpHeaders, body: HttpBody): Result[Void] = {
-        if self.state.failed then {
+        if self.state.failure.is_some() then {
             return Result[Void].Error(self.state_failure());
         };
         if self.state.finished then {
             return Result[Void].Error(
-                IoError.Other("MultipartWriter: write after finish"),
+                mime_error(
+                    "MultipartWriter: write after finish",
+                    self.state.output_position,
+                ),
             );
         };
         let pairs = headers.pairs();
         if pairs.count() > max_multipart_headers() then {
-            let error = IoError.Other("MultipartWriter: too many part headers");
-            self.fail(error);
+            let error = self.syntax_failure("MultipartWriter: too many part headers");
             return Result[Void].Error(error);
         };
         let mutable total = 2;
@@ -67,8 +99,7 @@ given[W: Writer] MultipartWriter[W] {
             total += line_bytes;
             if line_bytes > max_multipart_header_line() or total > max_multipart_header_bytes(
             ) or not valid_token(pair.first) or not valid_field_text(pair.second) then {
-                let error = IoError.Other("MultipartWriter: unsafe part header");
-                self.fail(error);
+                let error = self.syntax_failure("MultipartWriter: unsafe part header");
                 return Result[Void].Error(error);
             };
         };
@@ -85,30 +116,27 @@ given[W: Writer] MultipartWriter[W] {
         };
         self.write_text("\r\n") or return;
         self.state.wrote_part = true;
-        body.copy_all(into = self.inner_ref()) or let error in {
-            self.fail(error);
-            return Result[Void].Error(error);
-        };
+        self.copy_body(body) or return;
         return Result[Void].Ok({});
     };
 
     /// Emit the closing delimiter and flush the wrapped Writer. Repeated
     /// successful calls are idempotent.
     public finish(self): Result[Void] = {
-        if self.state.failed then {
+        if self.state.failure.is_some() then {
             return Result[Void].Error(self.state_failure());
         };
         if not self.state.finished then {
             let prefix = if self.state.wrote_part then "\r\n" else "";
             self.write_text(prefix + "--" + self.state.boundary + "--\r\n") or return;
             self.inner_ref().flush() or let error in {
-                self.fail(error);
+                self.remember_failure(error);
                 return Result[Void].Error(error);
             };
             self.state.finished = true;
         } else {
             self.inner_ref().flush() or let error in {
-                self.fail(error);
+                self.remember_failure(error);
                 return Result[Void].Error(error);
             };
         };
@@ -120,7 +148,7 @@ given[W: Writer] MultipartWriter[W] {
 given[W: Writer] MultipartWriter[W]: Drop {
     /// Finish a still-live writer, panicking if no caller can receive failure.
     drop(self): Void = {
-        if not self.state.failed and not self.state.finished and self.state.inner.is_some(
+        if self.state.failure.is_none() and not self.state.finished and self.state.inner.is_some(
         ) then {
             self.finish().unwrap();
         };

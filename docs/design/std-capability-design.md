@@ -1,6 +1,6 @@
 # Koral 标准库能力规划
 
-> **Status**：P0 completed；P1 implemented · 2026-12-12
+> **Status**：P0 completed；P1-A / P1-B implemented and API-stabilized · 2026-12-13
 > **范围**：标准库面向 Go / Python 式“自带电池”目标的能力边界、成熟度判据与 P0–P2 顺序。
 > **对应实现**：[std-capability-implementation.md](../implementation/std-capability-implementation.md)
 >（P0 的 PR-0–PR-6 已收口；自动 manifest/prose 校验与自动准入闸门延期，后续公开面仍独立审核）。
@@ -14,37 +14,59 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 **应用级纵向链路能否只靠 std 打通**为目标：先收口错误、任务生命周期、测试与 CLI 等
 跨模块契约，再补 HTTPS/HTTP、流式数据和密码学，最后扩大日常开发覆盖面。
 
+## 当前实现状态（2026-12-13）
+
+本页保留 P0/P1 的规划依据，但状态已经从提案变为实施记录：
+
+- `std` manifest 当前有 24 个 module entry，`std/` 有 184 个 `.koral` 源文件；
+  24 个生成 API 页均由 `koral_doc --check` 钉住。
+- P0 API-1 至 P0.6 已完成：系统错误统一、泛型 `Task[T]` / `Thread[T]`、
+  `TaskScope`、`std/testing`、`std/cli`、codec 契约审计、文档与验证治理。
+- `std/io.Reader.read_all_limited(max_bytes:)` 提供统一的有界读取语义：超过限额返回
+  `IoError.LimitExceeded`，source error 原样传播，helper 不关闭 caller-owned Reader。
+- `std/url`、`std/tls`、`std/http`、`std/json`、`std/log`、`std/crypto` 与 `std/mime`
+  的 P1/A-B 主干已实施；原始公开 API 设计继续记录在
+  [`p1-network-api-design.md`](p1-network-api-design.md)，实施/验收细节记录在
+  [`std-capability-implementation.md`](../implementation/std-capability-implementation.md)。
+- 已完成的跨模块纵向链路覆盖 deadline DNS、TLS、HTTP client/server、HTTP router、
+  response convenience factory、流式 JSON/body 与显式结构化日志字段。
+- HTTP/2、WebSocket、gRPC、cookie jar、自动 redirect/proxy/compression、TLS server、
+  以及 P2 数据与开发工具面仍明确不在当前实现范围。
+
 ## 背景
 
 ### 已具备的底座
 
-以 2026-12-08 的仓库为基线：
+以 2026-12-08 的仓库为历史基线；后续 P0/P1 增量已增加模块入口与源码文件：
 
-- [std/koral.json](../../std/koral.json) 已声明 19 个模块入口：根模块加 18 个子模块。
-- `std/` 有 124 个 `.koral` 源文件，约 4.1 万行实现。
+- 历史基线时，[std/koral.json](../../std/koral.json) 声明 19 个模块入口：
+  根模块加 18 个子模块；当前数字见上方“当前实现状态”。
+- 历史基线时，`std/` 有 124 个 `.koral` 源文件，约 4.1 万行实现；
+  当前文件已因模块拆分增加。
 - 核心值、Option/Result、String、slice、List、Deque、Dict、Set、迭代器与可冻结快照已具备。
 - `std/io`、`std/os`、`std/proc` 已覆盖缓冲 I/O、标准流、文件/目录、路径、进程与信号。
 - `std/net` 已覆盖 DNS、TCP、UDP、Unix socket、地址与超时；`std/async` / `std/sync` 已覆盖
   足栈虚拟线程、channel、锁、原子量、并发容器与任务池。
 - `std/text`、`std/time`、`std/math`、`std/json` 已覆盖较深的文本、时间、数学与动态 JSON 能力。
-- API 文档由 `toolchain/doc` 生成，19 个模块页可以做逐字节过期检查。
+- 历史基线时 API 文档有 19 个模块页；当前 24 个页面仍由
+  `toolchain/doc --check` 做逐字节过期检查。
 - `scripts/verify.sh` 已包含双编译器、运行时竞态、栈、调度、网络 reactor 与样例冒烟验证。
 
-这些能力意味着 Koral 已超过语言玩具标准库的阶段。当前短板不是集合、字符串或线程
-原语，而是应用协议、开发工具与跨模块稳定契约。
+这些能力意味着 Koral 已超过语言玩具标准库的阶段。当前 P0/P1 已完成主要的应用
+协议、开发工具与跨模块稳定契约；剩余工作集中在 P2 电池面和明确延期的高级协议。
 
-### 仍缺的关键闭环
+### 当前剩余扩展方向
 
 | 能力层 | 当前判断 | 主要缺口 |
 |---|---|---|
 | 核心数据与文本 | 强 | Unicode 规范化 / casefold、完整 Unicode regex 类仍有限 |
 | 系统 IO / OS / proc | 强 | API-1 已统一系统错误；net resolver 亦返回结构化错误 |
-| 并发运行时 | 强 | 运行模型完整，但 Task/Thread 只能返回 `Void`，且缺一组任务的结构化收口 |
-| socket 网络 | 强 | 已到可实现服务的底层；缺应用协议 |
-| 应用网络 | 缺失 | 无 URL 对象、HTTP、TLS、MIME、multipart、cookie |
-| 数据格式 | 可用但偏整块 | JSON/CSV/base64/hex 已有；流式 encode/decode 与统一资源限制不足 |
-| 密码学 | 缺失 | 只有安全随机源；哈希、HMAC、证书与 TLS 不在 std 中 |
-| 开发者体验 | 明显不足 | 无 std 测试框架、CLI 参数解析、结构化日志与标准 benchmark 面 |
+| 并发运行时 | 强 | `Task[T]` / `Thread[T]`、typed result、multi-waiter 与 `TaskScope` 已完成；统一 cancel/TaskLocal 仍未纳入 |
+| socket 网络 | 强 | deadline DNS、TCP/Unix/UDP 与 reactor 已可组合 |
+| 应用网络 | P1 已实施 | URL、TLS client、HTTP/1.1 client/server/router、MIME/multipart 已落地；仍不含 HTTP/2、WebSocket 等 |
+| 数据格式 | P1 已增强 | JSON token streaming、Base64/Hex streaming 与统一错误位置/限额已落地；CSV streaming 仍按消费者需求延期 |
+| 密码学 | P1 最小集合已实施 | SHA-256、HMAC-SHA-256、常量时间比较与安全 TLS backend；其余算法暂不扩面 |
+| 开发者体验 | 已补齐核心 | `std/testing`、`std/cli`、结构化日志与全链验证已落地；benchmark/trace/metrics 仍属 P2 |
 | 扩展类型 | 部分缺失 | BigInt / Decimal / Rational、压缩与归档、配置格式尚无 |
 
 ## 目标
@@ -142,7 +164,7 @@ not-found、permission-denied、timeout、connection-refused、interrupted 与 r
 - 所有 112 处 S0 `last_error_message()` 用点已迁移；resolver 的 bare system message
   也改为 `SystemError`。
 
-#### P0.2 补齐任务生命周期
+#### P0.2 补齐任务生命周期（已实施）
 
 **问题**
 
@@ -187,7 +209,7 @@ not-found、permission-denied、timeout、connection-refused、interrupted 与 r
   异构 result 与局部资源释放顺序通过。
 - TaskPool 仍保持“入队回执”语义；未引入自动 cancel / result wrapper。
 
-#### P0.3 建立 `std/testing`
+#### P0.3 建立 `std/testing`（已实施）
 
 **问题**
 
@@ -226,7 +248,7 @@ golden/snapshot、property、seed/replay、benchmark 不进入本轮设计或公
 - Swift compiler 与 self-hosted compiler 对测试声明、断言、输出和退出码一致。
 - `koralc test` 与 `koral test` 的行为一致并接入 `scripts/verify.sh`。
 
-#### P0.4 建立 `std/cli`
+#### P0.4 建立 `std/cli`（已实施）
 
 **问题**
 
@@ -259,7 +281,7 @@ golden/snapshot、property、seed/replay、benchmark 不进入本轮设计或公
 - 解析器不要求 sample 将业务参数模型转换成字符串字典再手工二次解析。
 - help 与 parse error 文本有逐字节或规范化测试。
 
-#### P0.5 流式与 codec 契约审计
+#### P0.5 流式与 codec 契约审计（已实施）
 
 **问题**
 
@@ -294,7 +316,7 @@ Writer 抽象，但没有统一的流式编解码、错误位置与资源限制�
 - base64/csv/url 不再只有两个主路径用例；关键边界都直接回归。
 - JSON 与 CSV 的流式方案在 API 文档中有明确入口或明确延期理由。
 
-#### P0.6 文档与验证治理
+#### P0.6 文档与验证治理（已实施）
 
 **问题**
 
@@ -331,23 +353,100 @@ P0 启动时手写文档仍写 14 个模块，`sha256sum` 仍把已存在的 std
 
 **完成条件**
 
-- 19 个生成 API 页通过 `koral_doc --self-test` / `--check`，手写模块数量人工核对。
+- P0 当时的 19 个生成 API 页通过 `koral_doc --self-test` / `--check`；
+  P1 增加模块后，当前 24 个生成 API 页继续通过同一门禁并由 manifest 人工核对。
 - 样本头注、能力记录与当前 reactor / stdin 能力一致。
 - 新模块的 API、组合样例与跨平台语义作为人工 API 审核项；自动闸门延期。
 
 ### P1：应用网络纵向链路
 
-P1 只承接一条主干：
+P1 只承接一条主干；以下链路已完成并进入稳定 API：
 
 ```text
 Url -> DNS/TCP -> TLS -> HTTP -> 流式 JSON -> timeout/logging
 ```
 
-P1 的公开签名、跨模块契约、非目标与实施顺序已由
+P1 的公开签名、跨模块契约、非目标与实施顺序曾由
 [`p1-network-api-design.md`](p1-network-api-design.md) 冻结。该文档作为本节的
-API 审核结果；实施按其顺序推进，不把全部模块压进同一个 PR。
+API 审核结果；实施已按独立小批次完成并继续通过 API stabilization。
 
-能力顺序：
+#### 已实施模块与稳定化结果
+
+1. **`std/io` / deadline transport**
+   - `Reader.read_all_limited` 固定读 `max_bytes + 1`（可行时），超限返回
+     `IoError.LimitExceeded`，wrapped Reader error 原样返回且不接管 close。
+   - deadline DNS 从 `HttpClient.send` 建立单一绝对 deadline；剩余时间传递给
+     DNS、connect、TLS、socket read/write 和 response body。
+
+2. **`std/url`**
+   - `Url` 实现 `Parseable`；immutable value 支持 scheme、authority、typed
+     IPv4/IPv6/zone host、port、path/query/fragment、origin 与 resolve。
+   - `UrlBuilder` 取代公开 `from_parts`；`UrlAuthority` 区分缺少 authority 与显式空
+     authority。raw `userinfo` 与 decoded `username` / `password` 分开。
+   - `effective_port` 稳定为 `port_or_known_default`；decoded path/fragment 为显式
+     accessor，query 保留调用方可选择 RFC percent 或 form `+` 的语义。
+
+3. **`std/tls`**
+   - certificate 支持 String/byte PEM 与 DER slice，内部保存 immutable DER；
+     `TlsError` 保存 kind、operation、detail 与 source chain。
+   - immutable `TlsClientConfig` 只通过 `with_root` / `with_alpn` 派生；
+     connector 分为 default `new` 与 `from_config`。
+   - generic `TlsConnection[T: Reader and Writer]` 支持短读/短写、deadline handshake、
+     ALPN 与 leaf-first peer chain cache。`close` / `into_inner` 要求 timeout，
+     graceful `close_notify`；Drop 仅释放 native state。
+   - macOS、Linux、Windows 分别接入平台 TLS backend；公开 API 不提供关闭验证、
+     insecure escape hatch、TLS server、client certificate 或 session reuse。
+
+4. **`std/http`**
+   - `HttpMethod` 实现 `Parseable`；`HttpHeaders.get` 固定首个 match，
+     `get_all` 保留全部 field，不公开隐含 combined semantics。
+   - `HttpBody.from_bytes` 拷贝借用 slice；body 是一次性 Reader。耗尽后连接回池，
+     未耗尽时 close/Drop 关闭连接，不对不受限 body 隐式 drain。
+   - immutable client/server config 统一 `with_*`；client 分离 `send` 与
+     `send_with_timeout`，并提供 `get` / `head` / `post` 的 timeout 变体。
+     `error`、`not_found`、`redirect` 位于 `HttpResponse`。
+   - server 覆盖 fixed/chunked request/response、Expect、205 framing、keep-alive、
+     `Connection: close` 与 graceful shutdown。请求 handler 只能显式使用
+     `HttpServerRequest` 的 peer、request id 与 request accessors。
+   - `HttpRouter` 是独立 transport-neutral router，支持 exact method/literal route、
+     `route_any`、404 与带 `Allow` 的 405；不含 wildcard、regex 或 path parameter。
+
+5. **`std/json`**
+   - 保留 `JsonValue` / `Parseable` 整树 API，新增 token streaming
+     `JsonDecoder[R]` / `JsonEncoder[W]`。
+   - options 命名稳定为 `with_max_depth` / `with_max_bytes` /
+     `with_max_string_bytes`；domain/position 失败使用 `JsonError`，wrapped I/O
+     error 原样返回。
+   - `JsonNumber.from_float` 返回 `Result` 并拒绝 NaN/Inf；整树与 streaming number
+     overflow 使用 token 起点 `JsonError`。有限 float 以最短 round-trip decimal
+     序列化。
+   - decoder `into_inner` 返回 `Result[R]`，只在 finish 成功且无 unread look-ahead
+     时移交，避免静默丢弃 trailing input；encoder finish/Drop 生命周期已冻结。
+
+6. **`std/log`**
+   - immutable `LogRecord` / `LogLevel` / `LogValue`、sendable `LogSink`、固定 level
+     的 `Logger` 与 JSON Lines sink 已实施。
+   - logger 在 timestamp、field snapshot 与 sink/serialization 前过滤；sink 通过共享
+     mutex 保证短写、flush 与整行非交错，wrapped Writer error 原样返回。
+   - 真实 HTTP server handler 已验证 method/path/request id/peer 显式字段链路；
+     global logger、TaskLocal、queue、metrics/tracing 仍不属于 P1。
+
+7. **`std/crypto`**
+   - immutable `Digest`、streaming `Sha256`、单次 `sha256` / `hmac_sha256`、
+     `sha256_reader` 与 `constant_time_equal` 已实施。
+   - SHA-256/HMAC 使用 macOS CommonCrypto、Linux OpenSSL、Windows BCrypt/CNG；
+     safe random 继续只由 `std/rand.secure_random` 提供。
+
+8. **`std/mime`**
+   - `MediaType`、`ContentDisposition`、`Cookie`、`SetCookie` 都实现
+     `std/text.Parseable`，继续复用既有 parse method。
+   - multipart reader/writer 保持 4 KiB chunk、固定 header/preamble limits、
+     one-active-part、`next_part` drain、close/finish 幂等与 Drop contract。
+   - reader 与 writer 的 `new(..., boundary)` 都返回 `Result`；非法 boundary 返回
+     position 0 的 `MimeError`。syntax/framing/header/delimiter failure 返回累计 consumed
+     input position 的 `MimeError`，wrapped Reader/Writer error 原样保留。
+
+原始实施能力顺序：
 
 1. `std/url` 完整化：scheme、authority、host/port、path、query、fragment、相对解析与
    IPv6/zone；保留当前 percent/query 函数。
@@ -365,13 +464,26 @@ HTTP/1.1 client/server、`std/json` token streaming 与 `std/log`。
 
 **P1 验收样例**
 
-仅靠 std：
+以下链路已由 loopback、协议、错误传播与双编译器测试覆盖，仅靠 std：
 
 - 发起带 timeout 的 HTTPS JSON 请求；
 - 提供并发 HTTP 服务；
 - 服务端显式把请求字段传给日志；
 - body 以流式方式跨大输入处理，不要求全量落内存；
-- 三平台通过同一套黄金与协议测试。
+- 三平台源码构建/语义入口一致；当前机器运行与 cross-platform syntax/link/runtime
+  边界以 implementation note 中的记录为准。
+
+#### 模块源码组织
+
+公开 module root 保持不变，但大型 P1 模块已按职责拆分：URL
+（types/codec/parser/value/builder/render）、TLS
+（types/error/certificate/config/connector/connection）、HTTP
+（types/helper/value/body/request-response/connection/client/server-framing/router/server）、
+JSON streaming（shared stream types/decoder/encoder）、MIME
+（values/multipart types/reader/writer）、log（values/sinks/logger），以及
+Base64/Hex/CSV/CLI 的 error/value/codec/CLI responsibilities。
+entry file 负责完整 local closure；package-local sharing 使用 `protected`。
+拆分不改变公开 declaration 或 module API。
 
 ### P2：日常开发电池
 
@@ -623,8 +735,10 @@ Koral 应先通过 HTTP/HTTPS 纵向链路建立 API 设计反馈，再扩张 P2
 
 ## 实施
 
-P0 已完成；本文继续承载后续 P1/P2 规划。PR-0–PR-6 是已实施或已明确延期
-并收口的 P0 项，后续公开面仍按独立 API 审核实施，不从既有 API 隐式夹带其它公开面。
+P0 与 P1-A/P1-B 已完成；本文继续承载后续 P2 规划与已完成阶段的状态入口。
+PR-0–PR-6 是已实施或已明确延期并收口的 P0 项；P1 的 URL、TLS、HTTP、JSON、
+log、crypto 与 MIME 已通过独立 API 审核、实现、stabilization 与验证。
+后续公开面仍按独立 API 审核实施，不从既有 API 隐式夹带其它公开面。
 
 每个 PR 必须同时满足：
 
@@ -637,3 +751,6 @@ P0 已完成；本文继续承载后续 P1/P2 规划。PR-0–PR-6 是已实施�
 P0 的两项自动化（manifest/prose 生成或校验、新模块自动准入闸门）不再视为
 P0 阻塞，留待后续文档治理或具体模块需求驱动。阶段完成时，把对应项改为
 当前设计与结果链接，过程细节、踩坑与验收数字记录到 `docs/implementation/`。
+当前状态与 API stabilization 已链接到
+[`p1-network-api-design.md`](p1-network-api-design.md) 和
+[`std-capability-implementation.md`](../implementation/std-capability-implementation.md)。

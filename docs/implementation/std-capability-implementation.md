@@ -176,7 +176,8 @@ MinGW headers 编译并链接 BCrypt。Linux/Windows 尚未运行目标平台二
 ## P1-B `std/mime`
 
 `std/mime` 提供 immutable `MediaType`、`ContentDisposition`、`Cookie` 与
-`SetCookie`。token、quoted-string、反斜杠 quoted-pair、参数重复、CR/LF 与其他
+`SetCookie`，四者都实现 `std/text.Parseable` 并复用各自现有 `parse`
+method。token、quoted-string、反斜杠 quoted-pair、参数重复、CR/LF 与其他
 control byte 都在 parser/render 边界校验。MIME 参数名与 media
 type/disposition 主 token 统一为小写；值与参数顺序保留。`Cookie` 只代表
 request header 中的单个 cookie-pair，`Cookie.parse_header` 负责有序的
@@ -190,13 +191,18 @@ buffer 返回，不建立 `Dict`、临时文件或整包副本。`MultipartPart.
 `MultipartReader.next_part()` 只按流前进到相邻 delimiter，不 rewind。
 reader 接受 RFC 允许的 delimiter transport padding，但强制 CRLF，且
 truncated body、缺失 close delimiter、不合法 suffix、bare LF、超限 header
-或 UTF-8 header 都直接失败。boundary 的 RFC 2046 长度/字符域在构造时验证。
+或 UTF-8 header 都直接失败。boundary 的 RFC 2046 长度/字符域在构造时验证。`MultipartReader.new` 与 `MultipartWriter.new` 都返回
+`Result`，非法 boundary 统一为 position 0 的 `MimeError`，不再通过 panic。
 
 `MultipartWriter` 接收 `HttpHeaders` 与 `HttpBody`，用 `Writer.write_all`
 循环处理短写，按 part 逐段输出 delimiter、field、CRLF 与 body，最后输出
 close delimiter 后 flush。重复成功 finish 幂等；未结束 writer 在 Drop 时
 finish，不可恢复的底层失败通过 panic 防止静默截断。writer 发送前复核
-header token、值控制字符、单行与总 header bytes 上限。multipart 只与
+header token、值控制字符、单行与总 header bytes 上限。multipart 自身的
+syntax、framing、header 与 delimiter failure 返回
+`MimeError(detail, position)`；reader 的 position 随任意短读跨 chunk 累计已消费
+的输入 bytes。wrapped Reader/Writer failure 原样保留，重复 lifecycle
+调用返回同一个 remembered error。multipart 只与
 std/http 的共享 header/body 类型组合，不自动设置 request/response header，
 也不注册 HttpClient/Server 中间件。
 

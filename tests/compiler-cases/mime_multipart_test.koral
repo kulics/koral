@@ -5,7 +5,7 @@
 using "std" { ... };
 using "std/http" { HttpBody, HttpHeaders };
 using "std/io" { ByteBuffer, IoError, Reader, Writer };
-using "std/mime" { MultipartPart, MultipartReader, MultipartWriter };
+using "std/mime" { MimeError, MultipartPart, MultipartReader, MultipartWriter };
 
 type mutable ChunkReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
 
@@ -39,6 +39,22 @@ given ShortWriter: Writer {
     };
 
     public flush(self): Result[Void] = self.storage.flush();
+};
+
+type mutable FailingReader();
+
+given FailingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.Other("multipart source failed"));
+};
+
+type mutable FailingWriter();
+
+given FailingWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.Other("multipart sink failed"));
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
 };
 
 let bytes(text: String): List[UInt8] = text.to_list();
@@ -92,7 +108,7 @@ let main(): Int = {
     for write_chunk in 1..<8 then {
         let storage = ByteBuffer.new();
         let sink = ShortWriter(storage, write_chunk);
-        let writer = MultipartWriter[ShortWriter].new(sink, "boundary-42");
+        let writer = MultipartWriter[ShortWriter].new(sink, "boundary-42").unwrap();
         let first_headers = HttpHeaders.new();
         first_headers.set(
             "Content-Disposition",
@@ -139,7 +155,21 @@ let main(): Int = {
         ),
         "boundary-42",
     ).unwrap();
-    assert(missing_close.next_part().unwrap().unwrap().close().is_error(), "truncated");
+    let missing_text = "--boundary-42\r\n" + "Content-Disposition: form-data; name=x\r\n\r\nbody";
+    let missing_close_error = missing_close.next_part().unwrap().unwrap().close();
+    when missing_close_error in {
+        .Ok(_) then assert(false, "truncated body accepted"),
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                assert(
+                    concrete.position == missing_text.count(),
+                    "truncated cumulative position",
+                );
+            } else {
+                assert(false, "truncated error type");
+            };
+        },
+    };
 
     let malformed = MultipartReader[ChunkReader].new(
         ChunkReader(
@@ -152,13 +182,31 @@ let main(): Int = {
         "boundary-42",
     ).unwrap();
     let bad = malformed.next_part().unwrap().unwrap();
-    assert(bad.read_all().is_error(), "malformed delimiter");
+    when bad.read_all() in {
+        .Ok(_) then assert(false, "malformed delimiter accepted"),
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                assert(concrete.position > 0, "malformed delimiter cumulative position");
+            } else {
+                assert(false, "malformed delimiter error type");
+            };
+        },
+    };
 
     let bare_lf = MultipartReader[ChunkReader].new(
         ChunkReader(bytes("--boundary-42\n"), 0, 1),
         "boundary-42",
     ).unwrap();
-    assert(bare_lf.next_part().is_error(), "bare LF");
+    when bare_lf.next_part() in {
+        .Ok(_) then assert(false, "bare LF accepted"),
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                assert(concrete.position == 14, "bare LF cumulative position");
+            } else {
+                assert(false, "bare LF error type");
+            };
+        },
+    };
     let vertical_tab = MultipartReader[ChunkReader].new(
         ChunkReader(bytes("--boundary-42\u{000b}\r\n"), 0, 1),
         "boundary-42",
@@ -187,23 +235,87 @@ let main(): Int = {
     let limited_writer = MultipartWriter[ShortWriter].new(
         ShortWriter(limited_storage, 3),
         "boundary-42",
-    );
+    ).unwrap();
     let excessive_headers = HttpHeaders.new();
     for i in 0..<101 then {
         excessive_headers.append("X-Field-\(i)", "v").unwrap();
     };
-    assert(
-        limited_writer.write_part(excessive_headers, HttpBody.from_string("body")).is_error(
+    when limited_writer.write_part(excessive_headers, HttpBody.from_string("body")) in {
+        .Ok(_) then assert(false, "writer header count accepted"),
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                assert(concrete.position == 0, "writer header position");
+            } else {
+                assert(false, "writer header error type");
+            };
+        },
+    };
+    when MultipartReader[ChunkReader].new(
+        ChunkReader(List[UInt8].new(), 0, 1),
+        "bad\r\nboundary",
+    ) in {
+        .Ok(_) then assert(false, "reader invalid boundary accepted"),
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                assert(concrete.position == 0, "reader boundary position");
+            } else {
+                assert(false, "reader boundary error type");
+            };
+        },
+    };
+    when MultipartWriter[ShortWriter].new(
+        ShortWriter(ByteBuffer.new(), 1),
+        "bad\r\nboundary",
+    ) in {
+        .Ok(_) then assert(false, "writer invalid boundary accepted"),
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                assert(concrete.position == 0, "writer boundary position");
+            } else {
+                assert(false, "writer boundary error type");
+            };
+        },
+    };
+
+    let failed_reader = MultipartReader[FailingReader].new(
+        FailingReader(),
+        "boundary-42",
+    ).unwrap();
+    when failed_reader.next_part() in {
+        .Ok(_) then assert(false, "reader failure hidden"),
+        .Error(error) then assert(
+            error.message() == "multipart source failed",
+            "reader failure preserved",
         ),
-        "writer header count limit",
-    );
-    assert(
-        MultipartReader[ChunkReader].new(
-            ChunkReader(List[UInt8].new(), 0, 1),
-            "bad\r\nboundary",
-        ).is_error(),
-        "invalid boundary",
-    );
+    };
+    when failed_reader.next_part() in {
+        .Ok(_) then assert(false, "remembered reader failure hidden"),
+        .Error(error) then assert(
+            error.message() == "multipart source failed",
+            "remembered reader failure preserved",
+        ),
+    };
+
+    let failed_writer = MultipartWriter[FailingWriter].new(
+        FailingWriter(),
+        "boundary-42",
+    ).unwrap();
+    let failed_headers = HttpHeaders.new();
+    failed_headers.set("Content-Disposition", "form-data; name=x").unwrap();
+    when failed_writer.write_part(failed_headers, HttpBody.from_string("body")) in {
+        .Ok(_) then assert(false, "writer failure hidden"),
+        .Error(error) then assert(
+            error.message() == "multipart sink failed",
+            "writer failure preserved",
+        ),
+    };
+    when failed_writer.finish() in {
+        .Ok(_) then assert(false, "remembered writer failure hidden"),
+        .Error(error) then assert(
+            error.message() == "multipart sink failed",
+            "remembered writer failure preserved",
+        ),
+    };
     println("mime multipart malformed ok");
     return 0;
 };

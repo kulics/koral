@@ -479,12 +479,12 @@ given HttpRouter {
         method: HttpMethod,
         pattern: String,
         handler: sendable (HttpServerRequest) -> Result[HttpResponse],
-    ): HttpRouter;
+    ): Result[Void];
     public route_any(
         self,
         pattern: String,
         handler: sendable (HttpServerRequest) -> Result[HttpResponse],
-    ): HttpRouter;
+    ): Result[Void];
     public handler(self): sendable (HttpServerRequest) -> Result[HttpResponse];
 };
 ```
@@ -680,8 +680,11 @@ public let constant_time_equal(left: []UInt8, right: []UInt8): Bool;
 ```koral
 public type sendable MediaType;
 
-given MediaType {
+given MediaType: Parseable {
     public parse(text: String): Result[MediaType];
+};
+
+given MediaType {
     public type_name(self): String;
     public subtype(self): String;
     public parameter(self, name: String): Option[String];
@@ -694,6 +697,18 @@ given MediaType: ToString {
 public type sendable ContentDisposition;
 public type sendable Cookie;
 public type sendable SetCookie;
+
+given ContentDisposition: Parseable {
+    public parse(text: String): Result[ContentDisposition];
+};
+
+given Cookie: Parseable {
+    public parse(text: String): Result[Cookie];
+};
+
+given SetCookie: Parseable {
+    public parse(text: String): Result[SetCookie];
+};
 
 public type mutable MultipartPart;
 
@@ -718,7 +733,7 @@ given[R: Reader] MultipartReader[R] {
 public type mutable MultipartWriter[W: Writer];
 
 given[W: Writer] MultipartWriter[W] {
-    public new(into: W, boundary: String): MultipartWriter[W];
+    public new(into: W, boundary: String): Result[MultipartWriter[W]];
     public write_part(
         self,
         headers: HttpHeaders,
@@ -729,6 +744,11 @@ given[W: Writer] MultipartWriter[W] {
 ```
 
 `MultipartPart` 必须流式读取；P1 不提供把整个 multipart body 读入 `Dict` 的便利函数。
+四个 MIME 值类型实现 `std/text.Parseable` 并复用现有 `parse` method。
+multipart boundary 在构造时验证；`MultipartReader` 与 `MultipartWriter` 的非法 boundary
+都返回 position 0 的 `MimeError`。multipart 自身的 syntax、framing、header 与 delimiter
+failure 统一返回 `MimeError(detail, position)`，其中 reader position 是已累计消费的原始
+输入 byte 数；wrapped Reader/Writer 的 error 保持原类型、message 与 source。
 
 ## 实施顺序与退出条件
 

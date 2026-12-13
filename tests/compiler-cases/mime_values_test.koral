@@ -1,12 +1,15 @@
 // EXPECT: mime values ok
 
 using "std" { ... };
+using "std/text" { Parseable };
 using "std/mime" {
     ContentDisposition,
     Cookie,
     MediaType,
     SetCookie,
     };
+
+let parse_mime[T: Parseable](text: String): Result[T] = T.parse(text);
 
 let main(): Int = {
     let media = MediaType.parse(" Text/Plain ; Charset=\"utf-8\"; boundary=\"a b\" ").unwrap(
@@ -21,6 +24,10 @@ let main(): Int = {
     assert(MediaType.parse("text/plain; charset=a; CHARSET=b").is_error(), "duplicate");
     assert(MediaType.parse("text/plain; x=\"unterminated").is_error(), "quoted EOF");
     assert(MediaType.parse("text/plain\r\nX:y").is_error(), "media injection");
+    assert(
+        parse_mime[MediaType]("application/json").unwrap().to_string() == "application/json",
+        "media Parseable",
+    );
 
     let disposition = ContentDisposition.parse(
         " form-data; name=\"field\"; filename=\"a\\\\b\\\"c.txt\" ",
@@ -36,6 +43,10 @@ let main(): Int = {
         ContentDisposition.parse("inline; filename=a b").is_error(),
         "unquoted whitespace",
     );
+    assert(
+        parse_mime[ContentDisposition]("inline").unwrap().disposition() == "inline",
+        "disposition Parseable",
+    );
 
     let cookies = Cookie.parse_header("a=1; quoted=\"x; y\"; empty=").unwrap();
     assert(cookies.count() == 3, "cookie count");
@@ -43,6 +54,7 @@ let main(): Int = {
     assert(cookies[0].to_string() == "a=1", "cookie render");
     assert(Cookie.parse("bad name=x").is_error(), "cookie token");
     assert(Cookie.parse("a=1; b=2").is_error(), "one cookie pair");
+    assert(parse_mime[Cookie]("a=1").unwrap().value() == "1", "cookie Parseable");
     let tab_cookie = Cookie.parse("a=\"\t\"").unwrap();
     assert(
         Cookie.parse(tab_cookie.to_string()).unwrap().value() == "\t",
@@ -67,6 +79,10 @@ let main(): Int = {
     assert(
         SetCookie.parse(spaced.to_string()).unwrap().path().unwrap() == " / ",
         "quoted attribute whitespace round trip",
+    );
+    assert(
+        parse_mime[SetCookie]("sid=x").unwrap().name() == "sid",
+        "set-cookie Parseable",
     );
 
     println("mime values ok");

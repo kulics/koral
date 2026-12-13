@@ -7,19 +7,26 @@ given[R: Reader] MultipartReaderState[R] {
         .None() then panic("MultipartReader: inner already taken"),
     };
 
-    protected remember_failure(self, detail: String): Void = {
-        self.failed = true;
-        self.failure_detail = detail;
+    protected remember_failure(self, error: Error): Error = {
+        self.failure = Option[MimeFailure].Some(MimeFailure(error));
+        return error;
     };
 
-    protected failure(self): Error =
-        boundary_mismatch(
-            if self.failure_detail.is_empty() then "multipart stream failed"
-            else self.failure_detail,
-        );
+    protected failure(self): Error = when self.failure in {
+        .Some(error) then error.error,
+        .None() then panic("MultipartReader: missing remembered error"),
+    };
+
+    protected syntax_failure(self, detail: String): Error =
+        self.remember_failure(multipart_syntax_error(detail, self.source_position));
+
+    protected consume_buffer(self, count: Int): Void = {
+        self.buffer_start += count;
+        self.source_position += count;
+    };
 
     protected fill(self): Result[Int] = {
-        if self.failed then {
+        if self.failure.is_some() then {
             return Result[Int].Error(self.failure());
         };
         if self.eof then {
@@ -35,7 +42,7 @@ given[R: Reader] MultipartReaderState[R] {
         };
         let chunk = make_bytes(4096);
         let n = self.inner_ref().read(into = chunk) or let error in {
-            self.remember_failure(error.message());
+            self.remember_failure(error);
             return Result[Int].Error(error);
         };
         if n < 0 or n > chunk.count() then {
@@ -59,7 +66,7 @@ given[R: Reader] MultipartReaderState[R] {
             return Result[Option[UInt8]].Ok(Option[UInt8].None());
         };
         let value = self.buffer[self.buffer_start];
-        self.buffer_start += 1;
+        self.consume_buffer(1);
         return Result[Option[UInt8]].Ok(Option[UInt8].Some(value));
     };
 
@@ -70,24 +77,27 @@ given[R: Reader] MultipartReaderState[R] {
             let byte = self.consume_byte() or return;
             when byte in {
                 .None() then {
-                    self.remember_failure("multipart \(what) truncated at EOF");
-                    return Result[String].Error(self.failure());
+                    return Result[String].Error(
+                        self.syntax_failure("multipart \(what) truncated at EOF"),
+                    );
                 },
                 .Some(value) then {
                     if saw_cr then {
                         if value != 10 then {
-                            self.remember_failure(
-                                "multipart \(what) uses non-CRLF line ending",
+                            return Result[String].Error(
+                                self.syntax_failure(
+                                    "multipart \(what) uses non-CRLF line ending",
+                                ),
                             );
-                            return Result[String].Error(self.failure());
                         };
                         return when String.from_bytes(out.into_slice()) in {
                             .Ok(text) then Result[String].Ok(text),
                             .Error(_) then {
-                                self.remember_failure(
-                                    "multipart \(what) is not valid UTF-8",
-                                );
-                                Result[String].Error(self.failure())
+                                Result[String].Error(
+                                    self.syntax_failure(
+                                        "multipart \(what) is not valid UTF-8",
+                                    ),
+                                )
                             },
                         };
                     };
@@ -95,16 +105,18 @@ given[R: Reader] MultipartReaderState[R] {
                         saw_cr = true;
                     } else {
                         if value == 10 then {
-                            self.remember_failure(
-                                "multipart \(what) uses bare LF line ending",
+                            return Result[String].Error(
+                                self.syntax_failure(
+                                    "multipart \(what) uses bare LF line ending",
+                                ),
                             );
-                            return Result[String].Error(self.failure());
                         };
                         if out.count() >= limit then {
-                            self.remember_failure(
-                                "multipart \(what) exceeds byte limit",
+                            return Result[String].Error(
+                                self.syntax_failure(
+                                    "multipart \(what) exceeds byte limit",
+                                ),
                             );
-                            return Result[String].Error(self.failure());
                         };
                         out.push(value);
                     };
@@ -151,30 +163,33 @@ given[R: Reader] MultipartReaderState[R] {
             let line = self.read_crlf_line("part headers", max_multipart_header_line()) or return;
             total += line.count() + 2;
             if total > max_multipart_header_bytes() then {
-                self.remember_failure("multipart part headers exceed byte limit");
-                return Result[HttpHeaders].Error(self.failure());
+                return Result[HttpHeaders].Error(
+                    self.syntax_failure("multipart part headers exceed byte limit"),
+                );
             };
             if line.is_empty() then {
                 return Result[HttpHeaders].Ok(headers);
             };
             count += 1;
             if count > max_multipart_headers() then {
-                self.remember_failure("multipart part has too many headers");
-                return Result[HttpHeaders].Error(self.failure());
+                return Result[HttpHeaders].Error(
+                    self.syntax_failure("multipart part has too many headers"),
+                );
             };
             let colon = line.find(":") or else {
-                self.remember_failure("multipart header is missing ':'");
-                return Result[HttpHeaders].Error(self.failure());
+                return Result[HttpHeaders].Error(
+                    self.syntax_failure("multipart header is missing ':'"),
+                );
             };
             let name = line.substring(0..<colon);
             if not valid_token(name) or name.is_empty() then {
-                self.remember_failure("multipart header has an invalid name");
-                return Result[HttpHeaders].Error(self.failure());
+                return Result[HttpHeaders].Error(
+                    self.syntax_failure("multipart header has an invalid name"),
+                );
             };
             let value = trim_mime_ows(line.substring((colon + 1)...));
             headers.append(name, value) or let error in {
-                self.remember_failure(error.message());
-                return Result[HttpHeaders].Error(error);
+                return Result[HttpHeaders].Error(self.syntax_failure(error.message()));
             };
         };
         return Result[HttpHeaders].Error(self.failure());
@@ -265,7 +280,7 @@ given[R: Reader] MultipartReaderState[R] {
     };
 
     protected consume_boundary_candidate(self, consumed: Int, closing: Bool): Void = {
-        self.buffer_start += consumed;
+        self.consume_buffer(consumed);
         self.active_part = 0;
         if closing then {
             self.finished = true;
@@ -278,7 +293,7 @@ given[R: Reader] MultipartReaderState[R] {
         if into.count() == 0 then {
             return Result[Int].Ok(0);
         };
-        if self.failed then {
+        if self.failure.is_some() then {
             return Result[Int].Error(self.failure());
         };
         if self.active_part != part_id or self.headers_pending or self.finished then {
@@ -293,7 +308,7 @@ given[R: Reader] MultipartReaderState[R] {
                         for i in 0..<amount then {
                             into[i] = self.buffer[self.buffer_start + i];
                         };
-                        self.buffer_start += amount;
+                        self.consume_buffer(amount);
                         return Result[Int].Ok(amount);
                     };
                     let candidate = self.boundary_candidate_here() or return;
@@ -304,7 +319,7 @@ given[R: Reader] MultipartReaderState[R] {
                         },
                         .None() then {
                             into[0] = self.buffer[self.buffer_start];
-                            self.buffer_start += 1;
+                            self.consume_buffer(1);
                             return Result[Int].Ok(1);
                         },
                     };
@@ -318,16 +333,25 @@ given[R: Reader] MultipartReaderState[R] {
                 for i in 0..<amount then {
                     into[i] = self.buffer[self.buffer_start + i];
                 };
-                self.buffer_start += amount;
+                self.consume_buffer(amount);
                 return Result[Int].Ok(amount);
             };
             let before = self.available();
             self.fill() or return;
             if self.eof and self.available() == before then {
-                self.remember_failure(
-                    "multipart body truncated before closing boundary",
+                if self.available() > 0 then {
+                    let amount = min(into.count(), self.available());
+                    for i in 0..<amount then {
+                        into[i] = self.buffer[self.buffer_start + i];
+                    };
+                    self.consume_buffer(amount);
+                    return Result[Int].Ok(amount);
+                };
+                return Result[Int].Error(
+                    self.syntax_failure(
+                        "multipart body truncated before closing boundary",
+                    ),
                 );
-                return Result[Int].Error(self.failure());
             };
         };
         return Result[Int].Error(self.failure());
@@ -396,7 +420,7 @@ given[R: Reader] MultipartReader[R] {
     public new(from: R, boundary: String): Result[MultipartReader[R]] = {
         if not valid_boundary(boundary) then {
             return Result[MultipartReader[R]].Error(
-                boundary_mismatch("invalid multipart boundary"),
+                multipart_syntax_error("invalid multipart boundary", 0),
             );
         };
         let state = MultipartReaderState[R](
@@ -406,21 +430,21 @@ given[R: Reader] MultipartReader[R] {
             "--" + boundary,
             List[UInt8].new(),
             0,
+            0,
             false,
             false,
             false,
             false,
             0,
             0,
-            false,
-            "",
+            Option[MimeFailure].None(),
         );
         return Result[MultipartReader[R]].Ok(MultipartReader[R](state));
     };
 
     /// Return the next part. The previous part is drained when still open.
     public next_part(self): Result[Option[MultipartPart]] = {
-        if self.state.failed then {
+        if self.state.failure.is_some() then {
             return Result[Option[MultipartPart]].Error(self.state.failure());
         };
         if self.state.active_part != 0 then {
@@ -436,10 +460,11 @@ given[R: Reader] MultipartReader[R] {
             };
         };
         if not self.state.headers_pending then {
-            self.state.remember_failure(
-                "multipart reader is not positioned at a part header",
+            return Result[Option[MultipartPart]].Error(
+                self.state.syntax_failure(
+                    "multipart reader is not positioned at a part header",
+                ),
             );
-            return Result[Option[MultipartPart]].Error(self.state.failure());
         };
         let headers = self.state.parse_headers() or return;
         self.state.headers_pending = false;

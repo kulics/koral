@@ -1,8 +1,9 @@
 using "std" { ... };
 using "std/http" { HttpBody, HttpHeaders };
 using "std/io" { IoError, Reader, Writer };
-/// Parse, inspect, and validate immutable MIME media types.
-given MediaType {
+using "std/text" { Parseable };
+/// Parse immutable MIME media types.
+given MediaType: Parseable {
     /// Parse a `type/subtype` value with optional semicolon parameters.
     public parse(text: String): Result[MediaType] = {
         if not valid_field_text(text) then {
@@ -32,7 +33,10 @@ given MediaType {
             MediaType(type_name, subtype, parameters.into_frozen_list()),
         );
     };
+};
 
+/// Inspect validated immutable MIME media types.
+given MediaType {
     /// Return the normalized top-level type token.
     public type_name(self): String = self._type_name;
     /// Return the normalized subtype token.
@@ -56,7 +60,7 @@ given MediaType: ToString {
 };
 
 /// Parse and inspect immutable Content-Disposition values.
-given ContentDisposition {
+given ContentDisposition: Parseable {
     /// Parse a disposition token with optional parameters.
     public parse(text: String): Result[ContentDisposition] = {
         if not valid_field_text(text) then {
@@ -82,7 +86,10 @@ given ContentDisposition {
             ),
         );
     };
+};
 
+/// Inspect validated immutable Content-Disposition values.
+given ContentDisposition {
     /// Return the normalized disposition token.
     public disposition(self): String = self._disposition;
 
@@ -184,6 +191,20 @@ protected let render_cookie_value(value: String): String = {
 };
 
 /// Construct and parse request-cookie pairs.
+given Cookie: Parseable {
+    /// Parse one cookie-pair; attributes and additional pairs are rejected.
+    public parse(text: String): Result[Cookie] = {
+        if not valid_field_text(text) then {
+            return Result[Cookie].Error(mime_error("invalid Cookie: control byte", 0));
+        };
+        let pair = parse_cookie_pair_at(text, 0, false) or let e in {
+            return Result[Cookie].Error(e);
+        };
+        return Result[Cookie].Ok(Cookie(pair.first.first, pair.first.second));
+    };
+};
+
+/// Construct and inspect request-cookie pairs.
 given Cookie {
     /// Construct and validate one request-cookie name/value pair.
     public new(name: String, value: String): Result[Cookie] = {
@@ -194,17 +215,6 @@ given Cookie {
         let candidate = "\(name)=\(rendered)";
         let parsed = Cookie.parse(candidate);
         return parsed;
-    };
-
-    /// Parse one cookie-pair; attributes and additional pairs are rejected.
-    public parse(text: String): Result[Cookie] = {
-        if not valid_field_text(text) then {
-            return Result[Cookie].Error(mime_error("invalid Cookie: control byte", 0));
-        };
-        let pair = parse_cookie_pair_at(text, 0, false) or let e in {
-            return Result[Cookie].Error(e);
-        };
-        return Result[Cookie].Ok(Cookie(pair.first.first, pair.first.second));
     };
 
     /// Parse an ordered `Cookie` request header.
@@ -353,7 +363,7 @@ protected let parse_cookie_decimal(value: String): Result[Int] = {
 };
 
 /// Parse and inspect Set-Cookie response values.
-given SetCookie {
+given SetCookie: Parseable {
     /// Parse and validate one `Set-Cookie` field value.
     public parse(text: String): Result[SetCookie] = {
         if not valid_field_text(text) then {
@@ -469,7 +479,10 @@ given SetCookie {
             SetCookie(pair.first.first, pair.first.second, attrs.into_frozen_list()),
         );
     };
+};
 
+/// Inspect validated Set-Cookie response values.
+given SetCookie {
     /// Return the cookie name.
     public name(self): String = self._name;
     /// Return the unquoted cookie value.

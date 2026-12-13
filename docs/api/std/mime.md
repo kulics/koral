@@ -73,9 +73,8 @@ given[R: Reader] MultipartReader[R] {
 
 /// Construct and finish a streaming multipart body writer.
 given[W: Writer] MultipartWriter[W] {
-    /// Wrap a Writer. The boundary is validated immediately and invalid values
-    /// panic because this constructor has no Result in the P1 public API.
-    public new(into: W, boundary: String): MultipartWriter[W];
+    /// Validate the boundary and wrap a streaming sink.
+    public new(into: W, boundary: String): Result[MultipartWriter[W]];
     /// Stream one part's HttpHeaders and HttpBody.
     public write_part(self, headers: HttpHeaders, body: HttpBody): Result[Void];
     /// Emit the closing delimiter and flush the wrapped Writer. Repeated
@@ -100,10 +99,14 @@ given MimeError: ToString {
     public to_string(self): String;
 };
 
-/// Parse, inspect, and validate immutable MIME media types.
-given MediaType {
+/// Parse immutable MIME media types.
+given MediaType: Parseable {
     /// Parse a `type/subtype` value with optional semicolon parameters.
     public parse(text: String): Result[MediaType];
+};
+
+/// Inspect validated immutable MIME media types.
+given MediaType {
     /// Return the normalized top-level type token.
     public type_name(self): String;
     /// Return the normalized subtype token.
@@ -121,9 +124,13 @@ given MediaType: ToString {
 };
 
 /// Parse and inspect immutable Content-Disposition values.
-given ContentDisposition {
+given ContentDisposition: Parseable {
     /// Parse a disposition token with optional parameters.
     public parse(text: String): Result[ContentDisposition];
+};
+
+/// Inspect validated immutable Content-Disposition values.
+given ContentDisposition {
     /// Return the normalized disposition token.
     public disposition(self): String;
     /// Find a case-insensitive disposition parameter.
@@ -143,11 +150,15 @@ given ContentDisposition: ToString {
 };
 
 /// Construct and parse request-cookie pairs.
+given Cookie: Parseable {
+    /// Parse one cookie-pair; attributes and additional pairs are rejected.
+    public parse(text: String): Result[Cookie];
+};
+
+/// Construct and inspect request-cookie pairs.
 given Cookie {
     /// Construct and validate one request-cookie name/value pair.
     public new(name: String, value: String): Result[Cookie];
-    /// Parse one cookie-pair; attributes and additional pairs are rejected.
-    public parse(text: String): Result[Cookie];
     /// Parse an ordered `Cookie` request header.
     public parse_header(text: String): Result[List[Cookie]];
     /// Return the cookie name.
@@ -163,9 +174,13 @@ given Cookie: ToString {
 };
 
 /// Parse and inspect Set-Cookie response values.
-given SetCookie {
+given SetCookie: Parseable {
     /// Parse and validate one `Set-Cookie` field value.
     public parse(text: String): Result[SetCookie];
+};
+
+/// Inspect validated Set-Cookie response values.
+given SetCookie {
     /// Return the cookie name.
     public name(self): String;
     /// Return the unquoted cookie value.

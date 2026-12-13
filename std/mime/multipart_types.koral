@@ -18,14 +18,14 @@ protected type mutable MultipartReaderState[R: Reader](
     protected opening_marker: String,
     protected mutable buffer: List[UInt8],
     protected mutable buffer_start: Int,
+    protected mutable source_position: Int,
     protected mutable eof: Bool,
     protected mutable started: Bool,
     protected mutable finished: Bool,
     protected mutable headers_pending: Bool,
     protected mutable active_part: Int,
     protected mutable next_part_id: Int,
-    protected mutable failed: Bool,
-    protected mutable failure_detail: String,
+    protected mutable failure: Option[MimeFailure],
 );
 
 /// A bounded, streaming multipart body reader.
@@ -36,8 +36,8 @@ protected type mutable MultipartWriterState[W: Writer](
     protected boundary: String,
     protected mutable wrote_part: Bool,
     protected mutable finished: Bool,
-    protected mutable failed: Bool,
-    protected mutable failure_detail: String,
+    protected mutable output_position: Int,
+    protected mutable failure: Option[MimeFailure],
 );
 
 /// A streaming multipart/form-data writer.
@@ -62,7 +62,8 @@ protected let valid_boundary(boundary: String): Bool = {
     return true;
 };
 
-protected let boundary_mismatch(detail: String): Error = IoError.Other(detail);
+protected let multipart_syntax_error(detail: String, position: Int): Error =
+    mime_error(detail, position);
 
 protected let list_remove_prefix(values: List[UInt8], count: Int): Void = {
     if count <= 0 then {
