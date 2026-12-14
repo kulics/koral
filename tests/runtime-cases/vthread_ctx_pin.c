@@ -19,7 +19,7 @@
 // Mode 2 runs the recursion and MUST die; scripts/verify.sh greps the line.
 //
 // Build (see the "vthread context pins" stage in scripts/verify.sh):
-//   clang vthread_ctx_pin.c std/koral_runtime.c -I std -o vthread_ctx_pin
+//   clang vthread_ctx_pin.c std/koral_runtime.c std/runtime/*.c -I std -o vthread_ctx_pin
 
 #include "koral_runtime.h"
 

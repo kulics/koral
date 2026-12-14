@@ -1,5 +1,5 @@
 // Pins the unified thread stack contract (2026-11-13 batch). The policy in
-// std/koral_runtime.c:
+// std/koral_runtime.c std/runtime/*.c:
 //   * stack_size = 0 selects KORAL_DEFAULT_STACK_SIZE (8MB) on every
 //     platform -- the probe eats ~4MB on a default-stack thread and requires
 //     it to survive. macOS pthreads default to 512KB and would die; so would
@@ -20,7 +20,7 @@
 //     position (-O1 must not turn it into a loop).
 //
 // Build (see the "stack contract pins" stage in scripts/verify.sh):
-//   clang stack_contract_pin.c std/koral_runtime.c -I std -o stack_contract_pin
+//   clang stack_contract_pin.c std/koral_runtime.c std/runtime/*.c -I std -o stack_contract_pin
 
 #include "koral_runtime.h"
 

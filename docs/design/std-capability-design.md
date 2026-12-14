@@ -159,7 +159,7 @@ not-found、permission-denied、timeout、connection-refused、interrupted 与 r
 - `std/os/*.koral`
 - `std/net/*.koral`
 - `std/proc/*.koral`
-- `std/koral_runtime.c` / `std/koral_runtime.h` 的错误码采集与平台映射
+- `std/runtime/` runtime C 单元 / `std/koral_runtime.h` 的错误码采集与平台映射
 - 对应编译用例与生成 API 页
 
 **完成结果**
@@ -205,7 +205,7 @@ not-found、permission-denied、timeout、connection-refused、interrupted 与 r
 - `run_task_scope` / TaskScope 使用 Open/Draining/Sealed state；增加
   `spawn_parallel` / `spawn_concurrent` 快路径；TaskScope 首版不提供
   wait/try_wait，batch barrier 由嵌套 scope 或 Thread handle 表达。
-- runtime 需要时，修改 `std/koral_runtime.c` / `std/koral_runtime.h`
+- runtime 需要时，修改对应的 `std/runtime/*.c` 或 `std/koral_runtime.h`
 - multi-waiter、self-wait、detach、result replay、scope close 与清理用例
 
 **完成条件**

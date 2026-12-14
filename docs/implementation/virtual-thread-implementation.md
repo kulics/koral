@@ -56,7 +56,7 @@
 ### 落地记录（2026-12-04：S1–S4 全部实施）
 
 **S1 模型翻转（一体落）——已实施**
-- 运行时（`std/koral_runtime.c`）：每线程组队列（`__koral_Group`：本组 runqueue + 活体计数 + 组条件变量 + 惰性 poller；`__koral_VtCtx.home` 挂组，`home == NULL` = foreign 入口）；`__koral_spawn_parallel`（新 OS 线程 + 组循环 + 首体，线程栈与体栈同策略大小）/ `__koral_spawn_concurrent`（本组入队）；`__koral_group_loop`（组空回收线程；main 形态 = entry 完成即回、硬截止）；unpark 落本组并同时踢 condvar/poller；空队列时组线程直接等待本组 poller，park 协议不变。worker 池、全局队列、全局 reactor、迁移、temp worker、`KORAL_WORKERS` 全数移除。
+- 运行时（`std/runtime/koral_runtime_thread.c` + `std/runtime/koral_runtime_net.c`）：每线程组队列（`__koral_Group`：本组 runqueue + 活体计数 + 组条件变量 + 惰性 poller；`__koral_VtCtx.home` 挂组，`home == NULL` = foreign 入口）；`__koral_spawn_parallel`（新 OS 线程 + 组循环 + 首体，线程栈与体栈同策略大小）/ `__koral_spawn_concurrent`（本组入队）；`__koral_group_loop`（组空回收线程；main 形态 = entry 完成即回、硬截止）；unpark 落本组并同时踢 condvar/poller；空队列时组线程直接等待本组 poller，park 协议不变。worker 池、全局队列、全局 reactor、迁移、temp worker、`KORAL_WORKERS` 全数移除。
 - **main 入口统一为「组建组 + 派体 + 组循环」**（in-place 特例随之消失；main 体恒跑足栈）。foreign/ad-hoc 入口保持承载阻塞等待路径，`Task.concurrent` 从无组上下文调用 = panic（出路 `Task.parallel`）——裸 C main 之于测试同理（钉用组根包装承载整测）。
 - 编译器双镜像：`spawn_thread`/`spawn_vthread` intrinsic → `spawn_parallel`/`spawn_concurrent`（MIR/TypedIntrinsic 节点、名称表、emit C 符号全链同批，两侧零残留）。
 - std/async：`Task.parallel(f: sendable () -> Void)` / `Task.concurrent(f: () -> Void)` 类函数构造器（kind 在构造处由**参数类型**区分，`Task.new`/`set_os_thread` 退役）；`run_parallel_task` / `run_concurrent_task`（`run_task` 退役）；`pin_current_thread`/`unpin_current_thread` 退役。**类型门零新检查**：门 = 参数类型（现有 run_task 调用点本就过 sendable 门，纯改名迁移）；管道内部统一普通闭包（sendable→普通逐宽安全），门在公开构造器一处。
@@ -85,7 +85,7 @@
 
 ### P0（2026-12-02，已落地）
 
-- `__koral_VtCtx` 切换核心进 `std/koral_runtime.c`：POSIX per-arch asm（x86_64/arm64，文件内 `__asm__`，构建线保持「clang 直编 koral_runtime.c 单文件」零改动）；Windows 后端 P0 为 Fiber，P1b 换 Win64 asm + 手工 TEB（见 bug 类 6）。
+- `__koral_VtCtx` 切换核心进 `std/runtime/koral_runtime_thread.c`：POSIX per-arch asm（x86_64/arm64，文件内 `__asm__`）；Windows 后端 P0 为 Fiber，P1b 换 Win64 asm + 手工 TEB（见 bug 类 6）。driver 与 hand-rolled verify 线都编译全部 runtime C 单元。
 - 溢出分类改查上下文栈界登记（pthread 回退保留给承载线程）。
 - 钉：`tests/runtime-cases/vthread_ctx_pin.c`（机制 + 成本 + 溢出两模式）。实测 Windows 切换 24ns / 创建 4.8µs；WSL Linux（x86_64 asm）9.4ns / 4.1µs。
 - Windows 溢出后 abort 退出码随死亡路径 3 或 139（报告行恒一致）；CET 影子栈与 ret 式切换不兼容（构建未启用，已注释在案）。

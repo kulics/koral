@@ -8,7 +8,7 @@
 // not exercised here: it would spin forever by contract.
 //
 // Build (see the "runtime stress" stage in scripts/verify.sh):
-//   clang -c std/koral_runtime.c -o rt.o
+//   See scripts/verify.sh for the multi-unit tracked runtime build.
 //   clang object_lock_stress.c rt.o -o lock_stress
 
 #include "koral_runtime.h"

@@ -26,7 +26,7 @@
 // guard/TEB path as well as the standalone growable-stack path above.
 //
 // Build (see the "stack contract pins" stage in scripts/verify.sh):
-//   clang stack_overflow_pin.c std/koral_runtime.c -I std -o stack_overflow_pin
+//   clang stack_overflow_pin.c std/koral_runtime.c std/runtime/*.c -I std -o stack_overflow_pin
 
 #include "koral_runtime.h"
 

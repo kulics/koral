@@ -22,7 +22,7 @@
 // participates in is pinned by refcount_release_race.c.
 //
 // Build (see the "runtime stress" stage in scripts/verify.sh):
-//   clang -c std/koral_runtime.c -o rt.o
+//   See scripts/verify.sh for the multi-unit tracked runtime build.
 //   clang str_region_race.c rt.o -o race -lpthread
 
 #include "koral_runtime.h"

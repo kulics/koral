@@ -4,7 +4,7 @@
 // "Koral stall watchdog:" line here is a false positive and the pin fails.
 //
 // Build (see "watchdog + dump pins" in scripts/verify.sh):
-//   clang watchdog_quiet_pin.c std/koral_runtime.c -I std -o watchdog_quiet_pin
+//   clang watchdog_quiet_pin.c std/koral_runtime.c std/runtime/*.c -I std -o watchdog_quiet_pin
 // Run with KORAL_STALL_REPORT_MS=200; the runner greps stderr and requires
 // the report prefix to be ABSENT.
 

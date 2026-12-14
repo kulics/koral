@@ -16,9 +16,9 @@
 // runtime behavior; the C side only guarantees the constant never needs one.
 //
 // Build (see the "runtime stress" stage in scripts/verify.sh):
-//   clang -c -Dfree=koral_test_free std/koral_runtime.c -o rt.o
+//   See scripts/verify.sh for the multi-unit tracked runtime build.
 //   clang block_sentinel_pin.c rt.o -o pin
-// `-Dfree=koral_test_free` routes every free() inside the runtime TU through
+// `-Dfree=koral_test_free` routes every free() inside the runtime units through
 // the tracker below, so a free of the immortal block aborts the test on any
 // platform, without sanitizers.
 
@@ -41,7 +41,7 @@ static void track_register(void* p) {
     atomic_store(&g_reused, 0);
 }
 
-// Renamed allocators/free of the runtime TU. The wrappers make the tracker
+// Renamed allocators/free of the runtime units. The wrappers make the tracker
 // ADDRESS-REUSE AWARE: once a new allocation lands on the registered address
 // (the block was freed and the slot got handed to a younger object), frees at
 // that address belong to the new occupant -- an address-based tracker without

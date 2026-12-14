@@ -4,7 +4,7 @@
 // "koral-dump" group line and a body line naming both states.
 //
 // Build (see "watchdog + dump pins" in scripts/verify.sh):
-//   clang dump_state_pin.c std/koral_runtime.c -I std -o dump_state_pin
+//   clang dump_state_pin.c std/koral_runtime.c std/runtime/*.c -I std -o dump_state_pin
 
 #include "koral_runtime.h"
 

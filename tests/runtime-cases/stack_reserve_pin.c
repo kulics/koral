@@ -18,7 +18,7 @@
 // `reserve_ok` on creation alone. N=8 threads at the 8MB default.
 //
 // Build (see the "stack contract pins" stage in scripts/verify.sh):
-//   clang stack_reserve_pin.c std/koral_runtime.c -I std -o stack_reserve_pin
+//   clang stack_reserve_pin.c std/koral_runtime.c std/runtime/*.c -I std -o stack_reserve_pin
 
 #include "koral_runtime.h"
 

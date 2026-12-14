@@ -34,8 +34,8 @@ Koral 编译到 C，CFFI 是它与 C 世界的全部接口。设计目标从项�
 |---|---|
 | 导出 | `let foreign` 只有无体形态（`foreign function cannot have a body`）；Koral 函数是闭包盒，进不了 C 指针槽 |
 | C 名 | C 符号 = Koral 名逐字照抄；codegen 的 `cname_map` 机制已在（注释原话「a declared cname is used verbatim: it exists to spell the real symbol」）但**源码没有语法写它**；大写名 parse error；C 关键字撞名静默炸 C 编译 |
-| 按目标存在 | 语言零条件编译；平台差异躲在 `koral_runtime.c` 的 `#if`、`is_windows_host()` 运行时判、driver 硬编码平台库里 |
-| 原生源文件 | `modules[*] = { entry, links }`；一次 clang = `生成.c + std/koral_runtime.c -I std …`；C 文件无处声明，`koral_runtime.c` 是 driver 硬编码特例 |
+| 按目标存在 | 语言零条件编译；平台差异躲在 runtime C 单元的 `#if`、`is_windows_host()` 运行时判、driver 硬编码平台库里 |
+| 原生源文件 | `modules[*] = { entry, links }`；一次 clang = `生成.c + std/koral_runtime.c + std/runtime/*.c -I std …`；C 文件无处声明，runtime 文件集合是 driver 硬编码特例 |
 
 ### 提案过闸
 
@@ -297,11 +297,11 @@ let foreign "koral_feature_level" feature_level: Int32 = 10;
   增量叠加。它收编 driver 今天硬编码的平台库（Windows `-lbcrypt -lws2_32 -lpsapi`、
   POSIX `-lm -lpthread` 迁入 std 的 manifest），driver 硬编码删除——条件词汇与源码侧一套。
 - **同一条 C 管线**：`run_clang` 从「一条平铺命令」重构为「编译 C 单元 + 链接」：生成 `.c`、
-  `koral_runtime.c`（内置）、各包 `c_sources` 先各自编译再统一链接，`-O` 级别随构建模式。
+  runtime C 单元（内置）、各包 `c_sources` 先各自编译再统一链接，`-O` 级别随构建模式。
 - **导出头**：按有体 `let foreign`（与导出全局量）生成 `koral_exports.h`，挂到各 `c_sources`
   的 include path——C 文件回叫 Koral 的原型不靠手抄；`type foreign` 以不透明前向声明出现
   （带 C 名的不透明类型除外——那是 C 侧的类型，导出头不代为声明，shim 先 include 属主头）。
-- **`koral_runtime.c` 保持内置**：它是 ABI 基座（`koral_runtime.h` 带 ABI 版本号，`--no-std`
+- **runtime 保持内置**：它是 ABI 基座（`koral_runtime.h` 带 ABI 版本号，`--no-std`
   也要链），不是包特性；被替换的是「硬编码单文件」这条通路本身——同一条管线，runtime 是
   第一个常客（公理 7 的替换项）。
 - 单文件模式（无 manifest）无 `c_sources`；`check` / `emit-c` 不动编译 / 链接步。

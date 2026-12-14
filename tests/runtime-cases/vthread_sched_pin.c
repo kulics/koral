@@ -19,7 +19,7 @@
 //   8. blocking        -- an unparkable body honestly blocks its group
 //
 // Build (see "vthread context pins" in scripts/verify.sh):
-//   clang vthread_sched_pin.c std/koral_runtime.c -I std -o vthread_sched_pin
+//   clang vthread_sched_pin.c std/koral_runtime.c std/runtime/*.c -I std -o vthread_sched_pin
 
 #include "koral_runtime.h"
 

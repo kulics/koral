@@ -1,5 +1,5 @@
 // Pins the NON-ATOMIC strong/weak lifetime protocol (concurrency-design.md
-// §RC 分流): the `*_nonatomic` family in std/koral_runtime.c must behave
+// §RC 分流): the `*_nonatomic` family in std/koral_runtime.c std/runtime/*.c must behave
 // exactly like the atomic one single-threaded -- exactly-one-free under every
 // release ordering, weak upgrade/downgrade round trips, the destructor window
 // (a retain inside drop must not resurrect the object), and the immortal
@@ -12,9 +12,9 @@
 // zero crossing), same sentinels.
 //
 // Build (see the "runtime stress" stage in scripts/verify.sh):
-//   clang -c -Dfree=koral_test_free std/koral_runtime.c -o rt_track.o
+//   See scripts/verify.sh for the multi-unit tracked runtime build.
 //   clang nonatomic_refcount_stress.c rt_track.o -o stress
-// `-Dfree=koral_test_free` routes every free() inside the runtime TU through
+// `-Dfree=koral_test_free` routes every free() inside the runtime units through
 // the tracker below, so a double free aborts the test on any platform,
 // without sanitizers. Unregistered pointers pass straight through to libc.
 
@@ -37,7 +37,7 @@ static void track_register(void* p) {
     g_reused = 0;
 }
 
-// Renamed allocators/free of the runtime TU (single-threaded stress, plain
+// Renamed allocators/free of the runtime units (single-threaded stress, plain
 // ints). The wrappers make the tracker ADDRESS-REUSE AWARE: once a new
 // allocation lands on the registered address, frees at that address belong to
 // the new occupant -- an address-based tracker without this reports them as
@@ -66,7 +66,7 @@ void* koral_test_realloc(void* q, size_t n) {
     return p;
 }
 
-// The renamed free() of the runtime TU. Registered blocks must be freed
+// The renamed free() of the runtime units. Registered blocks must be freed
 // exactly once; anything else aborts.
 void koral_test_free(void* p) {
     if (!p) return;

@@ -6,7 +6,7 @@
 // cooperative-scheduling starvation the watchdog must catch.
 //
 // Build (see "watchdog + dump pins" in scripts/verify.sh):
-//   clang watchdog_stall_pin.c std/koral_runtime.c -I std -o watchdog_stall_pin
+//   clang watchdog_stall_pin.c std/koral_runtime.c std/runtime/*.c -I std -o watchdog_stall_pin
 // Run with KORAL_STALL_REPORT_MS=100; the runner greps stderr for
 // "Koral stall watchdog:".
 

@@ -920,9 +920,9 @@ public class Driver {
     let exeURL = outputDirectory.appendingPathComponent(baseName)
     #endif
 
-    // The generated C includes koral_runtime.h and needs koral_runtime.c at
-    // link time. A missing std is a hard error here -- proceeding without it
-    // produces an unreadable clang failure instead of a diagnosis.
+    // The generated C includes koral_runtime.h and needs every runtime C unit
+    // at link time. A missing std is a hard error here -- proceeding without
+    // it produces an unreadable clang failure instead of a diagnosis.
     guard let stdPath = getStdLibPath() else {
       throw NSError(
         domain: "Driver",
@@ -930,13 +930,25 @@ public class Driver {
         userInfo: [NSLocalizedDescriptionKey: "Could not locate the standard library (std/). Set KORAL_HOME to the koral repository root, or run from inside it."]
       )
     }
-    let runtimeURL = URL(fileURLWithPath: stdPath).appendingPathComponent("koral_runtime.c")
-    guard FileManager.default.fileExists(atPath: runtimeURL.path) else {
-      throw NSError(
-        domain: "Driver",
-        code: 1,
-        userInfo: [NSLocalizedDescriptionKey: "Standard library runtime not found: \(runtimeURL.path)"]
-      )
+    let runtimeRelativePaths = [
+      "koral_runtime.c",
+      "runtime/koral_runtime_os.c",
+      "runtime/koral_runtime_process.c",
+      "runtime/koral_runtime_thread.c",
+      "runtime/koral_runtime_net.c",
+      "runtime/koral_runtime_unicode.c",
+    ]
+    let runtimeURLs = runtimeRelativePaths.map {
+      URL(fileURLWithPath: stdPath).appendingPathComponent($0)
+    }
+    for runtimeURL in runtimeURLs {
+      guard FileManager.default.fileExists(atPath: runtimeURL.path) else {
+        throw NSError(
+          domain: "Driver",
+          code: 1,
+          userInfo: [NSLocalizedDescriptionKey: "Standard library runtime not found: \(runtimeURL.path)"]
+        )
+      }
     }
     // The runtime's own link requirements travel with its manifest: std's
     // main-module `platform` overlay (cffi-design.md §E). Read here rather
@@ -967,8 +979,15 @@ public class Driver {
     // (cffi-design.md §E -- the same C pipeline for every native unit).
     var units: [(source: URL, stem: String)] = [
       (source: cFileURL, stem: baseName),
-      (source: runtimeURL, stem: "koral_runtime"),
     ]
+    for runtimeURL in runtimeURLs {
+      units.append(
+        (
+          source: runtimeURL,
+          stem: runtimeURL.deletingPathExtension().lastPathComponent
+        )
+      )
+    }
     for source in extraCSources {
       let sourceURL = URL(fileURLWithPath: source)
       units.append(

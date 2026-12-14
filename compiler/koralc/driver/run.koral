@@ -1141,18 +1141,36 @@ private let run_clang(
         return false;
     };
 
-    // The generated C includes koral_runtime.h and needs koral_runtime.c at
-    // link time, so a missing std is a hard error -- not a silently degraded
+    // The generated C includes koral_runtime.h and needs every runtime C unit
+    // at link time, so a missing std is a hard error -- not a silently degraded
     // command line that surfaces later as an unreadable clang failure.
     let std_path = find_std_lib_path() or else {
         eprintln("Error: Could not locate the standard library (std/).");
         eprintln("Set KORAL_HOME to the koral repository root, or run from inside it.");
         return false;
     };
-    let runtime_c = std_path.to_path().join("koral_runtime.c").to_string();
-    if not path_exists(runtime_c.to_path()) then {
-        eprintln("Error: standard library runtime not found: \(runtime_c)");
-        return false;
+    let mutable runtime_sources = List[String].new();
+    runtime_sources.push(std_path.to_path().join("koral_runtime.c").to_string());
+    runtime_sources.push(
+        std_path.to_path().join("runtime/koral_runtime_os.c").to_string(),
+    );
+    runtime_sources.push(
+        std_path.to_path().join("runtime/koral_runtime_process.c").to_string(),
+    );
+    runtime_sources.push(
+        std_path.to_path().join("runtime/koral_runtime_thread.c").to_string(),
+    );
+    runtime_sources.push(
+        std_path.to_path().join("runtime/koral_runtime_net.c").to_string(),
+    );
+    runtime_sources.push(
+        std_path.to_path().join("runtime/koral_runtime_unicode.c").to_string(),
+    );
+    for runtime_source in runtime_sources then {
+        if not path_exists(runtime_source.to_path()) then {
+            eprintln("Error: standard library runtime not found: \(runtime_source)");
+            return false;
+        };
     };
 
     let os_atom = host_os_name();
@@ -1165,7 +1183,9 @@ private let run_clang(
     let out_dir = c_file.to_path().dir_name().to_string();
     let mutable units = List[String].new();
     units.push(c_file);
-    units.push(runtime_c);
+    for runtime_source in runtime_sources then {
+        units.push(runtime_source);
+    };
     for source in c_sources then {
         units.push(source);
     };

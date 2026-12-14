@@ -1,4 +1,4 @@
-// Pins the strong/weak lifetime protocol in std/koral_runtime.c: the free of a
+// Pins the strong/weak lifetime protocol in std/koral_runtime.c std/runtime/*.c: the free of a
 // [Control | payload] block must happen exactly once, no matter how the last
 // strong release and the last weak release interleave.
 //
@@ -9,9 +9,9 @@
 // while the strong path was still running its destructor.
 //
 // Build (see the "runtime stress" stage in scripts/verify.sh):
-//   clang -c -Dfree=koral_test_free std/koral_runtime.c -o rt.o
+//   See scripts/verify.sh for the multi-unit tracked runtime build.
 //   clang refcount_release_race.c rt.o -o race
-// `-Dfree=koral_test_free` routes every free() inside the runtime TU through
+// `-Dfree=koral_test_free` routes every free() inside the runtime units through
 // the tracker below, so a double free aborts the test on any platform,
 // without sanitizers. Unregistered pointers (thread trampoline args, format
 // buffers) pass straight through to libc.
@@ -35,7 +35,7 @@ static void track_register(void* p) {
     atomic_store(&g_reused, 0);
 }
 
-// The renamed allocators/free of the runtime TU. A registered block must be
+// The renamed allocators/free of the runtime units. A registered block must be
 // freed exactly once. The allocator wrappers make the tracker ADDRESS-REUSE
 // AWARE: once a NEW allocation lands on the registered address (the block was
 // freed and the 24-byte size class hands the slot to a waiter node or the

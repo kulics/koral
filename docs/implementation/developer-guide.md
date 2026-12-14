@@ -400,6 +400,29 @@ is [`../design/traits-and-givens.md`](../design/traits-and-givens.md). What drif
 - trait objects — has an `Object` marker trait been reintroduced?
 - weak capability — has it been turned into a marker trait instead of a constraint?
 
+## C Runtime Source Organization
+
+The C runtime is built from independent translation units. `std/koral_runtime.c`
+keeps allocation, RC, panic, formatting, and ABI-core helpers; the remaining
+sources are grouped under `std/runtime/` as OS/filesystem, process, thread and
+scheduler, network, and Unicode modules. The driver compiles each source to its
+own object before linking.
+
+`std/runtime/internal.h` is the private dependency boundary between those
+units. Public ABI declarations remain in `std/koral_runtime.h`; only symbols
+shared by runtime units belong in the internal header. Architecture-specific
+assembly and C implementation details stay in the owning `.c` file. A new
+independent native implementation outside the runtime should instead be
+declared through `std/koral.json` as a package `c_sources` entry.
+
+Generated Unicode property data lives separately in
+`std/runtime/unicode_properties_data.h`. It is a checked-in Unicode 13.0.0
+snapshot rather than runtime-generated data. A property row stores the inclusive
+range as a start code point plus a 16-bit end delta, reducing the compiled
+constant-data cost without changing binary-search lookup behavior. Case
+mapping remains a separate generated snapshot because it represents
+one-code-point Unicode simple mappings rather than property membership.
+
 ## Type Semantics and Drop Semantics
 
 The declaration-site mutability model, the memory-model contract, `Clone` shallow-copy semantics and
@@ -422,11 +445,12 @@ compiler-reference/.build/release/koralc build --package-config compiler/koral.j
 ./bin/compiler/koralc emit-c --package-config compiler/koral.json --target-module koralc -o bin/compiler-stage2
 
 # 3) Compile stage2
-clang bin/compiler-stage2/koralc.c std/koral_runtime.c -I std -o bin/compiler-stage2/koralc -Wno-everything -O1
+RUNTIME_C_SOURCES=(std/koral_runtime.c std/runtime/*.c)
+clang bin/compiler-stage2/koralc.c "${RUNTIME_C_SOURCES[@]}" -I std -o bin/compiler-stage2/koralc -Wno-everything -O1
 
 # 4) Generate later stages one step at a time
 ./bin/compiler-stage2/koralc emit-c --package-config compiler/koral.json --target-module koralc -o bin/compiler-stage3
-clang bin/compiler-stage3/koralc.c std/koral_runtime.c -I std -o bin/compiler-stage3/koralc -Wno-everything -O1
+clang bin/compiler-stage3/koralc.c "${RUNTIME_C_SOURCES[@]}" -I std -o bin/compiler-stage3/koralc -Wno-everything -O1
 ./bin/compiler-stage3/koralc emit-c --package-config compiler/koral.json --target-module koralc -o bin/compiler-stage4
 ```
 
@@ -642,7 +666,7 @@ agree. Walk this list for each side (koralc file · seed file):
 | Monomorphization | `mono/mono_type_identity.koral` / `mono_type_resolution.koral` / `mono_type_node.koral` / `mono_conformance.koral` / `mono_receiver_match.koral` / `mono_type_construction.koral` / `mono_method_helpers.koral` / `mono_call_resolution.koral` / `mono_expr_resolution.koral` / `mono_generic_binding.koral` / `mono_expr_kind.koral` / `mono_generic_method.koral` / `mono_static_call.koral` / `mono_global_node.koral` (resolution split by theme), `mono_expr_substitution.koral`, `mono_functions.koral`, `mono_types.koral` | `Monomorphization/MonomorphizerTypeResolution.swift`, `MonomorphizerExpressionSubstitution.swift` |
 | MIR | `mir/mir.koral`, `mir_function_builder.koral` + `mir_lowering_core.koral` / `mir_lowering_control_flow.koral` / `mir_pattern_lowering.koral` / `mir_receiver_lookup.koral` / `mir_method_types.koral` / `mir_lowering_values.koral` / `mir_capture_helpers.koral` (builder split by theme), `mir_verifier.koral` | `MIR/MIR.swift`, `MIRLowerer.swift`, `MIRTypeResolver.swift`, `MIRVerifier.swift` |
 | Codegen | `codegen/codegen.koral`, `codegen/codegen_mir.koral` (type names, copy/drop glue, managed payload, control-block init) | `CodeGen/CodeGen.swift`, `CodeGenMIR.swift` + the `TypeHandler` cluster (steps 2–4) |
-| Runtime | `std/koral_runtime.c` / `std/koral_runtime.h` (representation helpers, refcount protocol) | same files (shared) |
+| Runtime | `std/koral_runtime.c`, `std/runtime/*.c`, and `std/koral_runtime.h` (representation, RC, platform, scheduler, and Unicode) | same sources (shared) |
 
 The cost is real: type classification is re-derived per phase wherever a
 decision re-lists Type cases. Until that duplication is collapsed everywhere,

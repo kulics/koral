@@ -32,7 +32,7 @@
 // stack_contract_pin.c).
 //
 // Build (see the "stack contract pins" stage in scripts/verify.sh):
-//   clang stack_page_round_pin.c std/koral_runtime.c -I std -o stack_page_round_pin
+//   clang stack_page_round_pin.c std/koral_runtime.c std/runtime/*.c -I std -o stack_page_round_pin
 
 #include "koral_runtime.h"
 
