@@ -23,7 +23,7 @@ public type mutable GzipDecoder[R: Reader];
 /// A streaming RFC 1950 zlib-wrapped DEFLATE decoder.
 public type mutable DeflateDecoder[R: Reader];
 
-/// A streaming RFC 1952 gzip encoder.
+/// A streaming RFC 1952 gzip encoder implemented in Koral.
 public type mutable GzipEncoder[W: Writer];
 
 /// A streaming RFC 1950 zlib-wrapped DEFLATE encoder.
@@ -32,8 +32,7 @@ public type mutable DeflateEncoder[W: Writer];
 /// Stable compression failure classifications.
 public type sendable CompressionErrorKind {
     InvalidOptions(),
-    /// The requested native compression backend is unavailable on this platform.
-    /// On Windows, codecs return this category because zlib is not bundled.
+    /// The requested compression backend is unavailable on this platform.
     Unsupported(),
     Backend(),
     InvalidData(),
@@ -46,7 +45,7 @@ public type sendable CompressionErrorKind {
 /// A compression or decompression failure with a stable category.
 public type sendable CompressionError;
 
-/// zlib compression levels exposed as stable, backend-independent choices.
+/// Compression levels exposed as stable, backend-independent choices.
 public type sendable CompressionLevel {
     Fastest(),
     Default(),
@@ -79,7 +78,7 @@ given[R: Reader] GzipDecoder[R] {
 
 /// Decode gzip input through the standard Reader boundary.
 given[R: Reader] GzipDecoder[R]: Reader {
-    /// Read decoded gzip bytes, preserving terminal errors from format validation.
+    /// Read decoded gzip bytes, preserving terminal format errors.
     public read(self, into: []mutable UInt8 =): Result[Int];
 };
 
@@ -117,7 +116,7 @@ given[W: Writer] GzipEncoder[W] {
 
 /// Expose gzip encoding through the standard Writer boundary.
 given[W: Writer] GzipEncoder[W]: Writer {
-    /// Compress and write uncompressed bytes, returning the source byte count.
+    /// Write and encode uncompressed bytes.
     public write(self, from: []UInt8 =): Result[Int];
     /// Flush complete compressed data without finishing the stream.
     public flush(self): Result[Void];
@@ -140,7 +139,7 @@ given[W: Writer] DeflateEncoder[W] {
 
 /// Expose zlib/DEFLATE encoding through the standard Writer boundary.
 given[W: Writer] DeflateEncoder[W]: Writer {
-    /// Compress and write uncompressed bytes, returning the source byte count.
+    /// Write and encode uncompressed bytes.
     public write(self, from: []UInt8 =): Result[Int];
     /// Flush complete compressed data without finishing the stream.
     public flush(self): Result[Void];
@@ -166,9 +165,6 @@ given CompressionError {
     /// Return the backend- or format-specific detail.
     public detail(self): String;
 };
-
-/// Convert a stable compression level to zlib configuration.
-given CompressionLevel {};
 
 /// Build immutable encoder policies.
 given CompressionOptions {

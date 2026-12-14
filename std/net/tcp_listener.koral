@@ -14,7 +14,7 @@ using "std/io" { IoError, system_error_from_socket };
 /// accept-loop handoff); concurrent use of one listener is the caller's
 /// framing responsibility.
 public type unsafe sendable mutable TcpListener(
-    private fd_raw: Int64,
+    private mutable fd_raw: Int64,
     // `set_accept_timeout` 的截止时长；`None` = 无限等待。
     mutable accept_deadline: Option[Duration],
 );
@@ -35,6 +35,23 @@ given TcpListener: Drop {
 // ============================================================================
 /// Create a listener with bind(), accept connections, and query the bound address.
 given TcpListener {
+    /// Close the listener and wake any parked accept operation.
+    protected close(self): Result[Void] = {
+        if self.fd_raw < 0 then {
+            return Result[Void].Ok({});
+        };
+        let result = unsafe { __koral_socket_close(self.fd_raw) };
+        if result != 0 then {
+            return Result[Void].Error(
+                system_error_from_socket(
+                    operation = "close TCP listener",
+                    subject = Option[String].Some("fd \(self.fd_raw)"),
+                ),
+            );
+        };
+        self.fd_raw = -1;
+        return Result[Void].Ok({});
+    };
 
     /// Returns the underlying OS socket file descriptor.
     public fd(self): Int = Int(self.fd_raw);

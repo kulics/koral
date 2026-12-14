@@ -17,7 +17,7 @@ using "std/io" { Reader, Writer, IoError, system_error_from_socket };
 /// Implements Reader and Writer traits for use with BufReader/BufWriter.
 /// Sendable contract: handoff to a worker thread is idiomatic; concurrent use
 /// of one socket is the caller's framing responsibility.
-public type unsafe sendable mutable TcpSocket(sock_fd: Int64);
+public type unsafe sendable mutable TcpSocket(mutable sock_fd: Int64);
 
 /// Drop conformance: closes the socket when the connection is dropped.
 given TcpSocket: Drop {
@@ -35,6 +35,23 @@ given TcpSocket: Drop {
 // ============================================================================
 /// Connect to a remote address, query the connection's addresses, and manage shutdown and socket options.
 given TcpSocket {
+    /// Close the socket and wake any parked operation on this handle.
+    protected close(self): Result[Void] = {
+        if self.sock_fd < 0 then {
+            return Result[Void].Ok({});
+        };
+        let result = unsafe { __koral_socket_close(self.sock_fd) };
+        if result != 0 then {
+            return Result[Void].Error(
+                system_error_from_socket(
+                    operation = "close TCP socket",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
+        };
+        self.sock_fd = -1;
+        return Result[Void].Ok({});
+    };
 
     /// Returns the underlying OS socket file descriptor.
     public fd(self): Int = Int(self.sock_fd);

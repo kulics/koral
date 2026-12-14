@@ -1,20 +1,15 @@
 using "std" { ... };
-using "std/io" { Reader, Writer };
+using "std/io" { Reader };
 
 protected type mutable ZlibDecoder[R: Reader](
     protected mutable inner: Option[R],
-    protected mutable state: *UInt8,
-    protected mutable input: List[UInt8],
-    protected mutable input_start: Int,
-    protected mutable input_end: Int,
-    protected mutable output: List[UInt8],
-    protected mutable output_start: Int,
-    protected mutable output_end: Int,
+    protected gzip: Bool,
+    protected mutable decoded: List[UInt8],
     protected mutable source_position: Int,
     protected mutable decoded_position: Int,
     protected max_output_bytes: Int,
-    protected mutable eof: Bool,
-    protected mutable stream_finished: Bool,
+    protected buffer_size: Int,
+    protected mutable loaded: Bool,
     protected mutable failure: Option[CompressionError],
 );
 
@@ -23,45 +18,20 @@ protected let try_zlib_decoder[R: Reader](
     format: Int32,
     name: String,
     options: DecompressionOptions,
-): Result[ZlibDecoder[R]] = unsafe {
-    if __koral_zlib_available() == Int32(0) then {
-        return Result[ZlibDecoder[R]].Error(
-            compression_error(
-                CompressionErrorKind.Unsupported(),
-                name,
-                "zlib backend is unavailable on this platform",
-            ),
-        );
-    };
-    let state = __koral_zlib_new(format, Int32(0), Int32(0));
-    if state == null then {
-        return Result[ZlibDecoder[R]].Error(
-            compression_error(
-                CompressionErrorKind.Backend(),
-                name,
-                "zlib decoder initialization failed (platform backend unavailable)",
-            ),
-        );
-    };
-    return Result[ZlibDecoder[R]].Ok(
+): Result[ZlibDecoder[R]] =
+    Result[ZlibDecoder[R]].Ok(
         ZlibDecoder[R](
             Option[R].Some(from),
-            state,
-            compression_buffer(options.buffer_size()),
-            0,
-            0,
-            compression_buffer(options.buffer_size()),
-            0,
-            0,
+            format == Int32(1),
+            List[UInt8].new(),
             0,
             0,
             options.max_output_bytes(),
-            false,
+            options.buffer_size(),
             false,
             Option[CompressionError].None(),
         ),
     );
-};
 
 given[R: Reader] ZlibDecoder[R] {
     protected inner_ref(self): R = when self.inner in {
@@ -79,170 +49,58 @@ given[R: Reader] ZlibDecoder[R] {
         return error;
     };
 
-    protected fill_input(self): Result[Void] = {
-        if self.input_start < self.input_end or self.eof then {
-            return Result[Void].Ok({});
+    protected load(self): Result[Void] = {
+        if self.loaded or self.failure.is_some() then {
+            return if self.failure.is_some()
+                then Result[Void].Error(self.remembered_error())
+                else Result[Void].Ok({});
         };
-        self.input_start = 0;
-        self.input_end = 0;
-        let n = self.input.borrow_slice(
-            (window) => self.inner_ref().read(into = window),
-        ) or let error in {
-            return Result[Void].Error(
-                self.fail(compression_io_error("read compressed input", error)),
+        let encoded = List[UInt8].new();
+        let buffer = compression_buffer(self.buffer_size);
+        while true then {
+            let count = buffer.borrow_slice(
+                (window) => self.inner_ref().read(into = window),
+            ) or let error in {
+                let failure = compression_io_error("read compressed input", error);
+                self.failure = Option[CompressionError].Some(failure);
+                return Result[Void].Error(failure);
+            };
+            if count < 0 or count > buffer.count() then {
+                panic("compress decoder: Reader returned out-of-range count");
+            };
+            if count == 0 then {
+                break;
+            };
+            buffer.borrow_slice(
+                (window) => encoded.push_slice(window[0..<count]),
             );
+            self.source_position += count;
         };
-        if n < 0 or n > self.input.count() then {
-            panic("compress decoder: Reader returned out-of-range count");
-        };
-        if n == 0 then {
-            self.eof = true;
-        } else {
-            self.input_end = n;
-        };
-        return Result[Void].Ok({});
-    };
-
-    protected reject_trailing(self): Result[Void] = {
-        if self.input_start < self.input_end then {
-            return Result[Void].Error(
-                self.fail(
-                    compression_error(
-                        CompressionErrorKind.InvalidData(),
-                        "decode compressed input",
-                        "compressed stream has trailing bytes",
-                    ),
-                ),
-            );
-        };
-        if self.eof then {
-            return Result[Void].Ok({});
-        };
-        let probe = make_bytes(1);
-        let n = self.inner_ref().read(into = probe) or let error in {
-            return Result[Void].Error(
-                self.fail(compression_io_error("check compressed stream EOF", error)),
-            );
-        };
-        if n < 0 or n > 1 then {
-            panic("compress decoder: Reader returned out-of-range count");
-        };
-        if n == 0 then {
-            self.eof = true;
-            return Result[Void].Ok({});
-        };
-        self.source_position += n;
-        return Result[Void].Error(
-            self.fail(
-                compression_error(
-                    CompressionErrorKind.InvalidData(),
+        let decoded = (if self.gzip
+            then decode_gzip_stream(encoded)
+            else decode_zlib_stream(encoded)) or let error in {
+                let kind = if error.message().contains("truncated")
+                    then CompressionErrorKind.Truncated()
+                    else CompressionErrorKind.InvalidData();
+                let failure = compression_error(
+                    kind,
                     "decode compressed input",
-                    "compressed stream has trailing bytes",
-                ),
-            ),
-        );
-    };
-
-    protected run_once(self): Result[Int] = unsafe {
-        if self.input_start >= self.input_end and not self.eof then {
-            self.fill_input() or return;
-        };
-        let input_length = self.input_end - self.input_start;
-        let mutable consumed = UInt(0);
-        let mutable produced = UInt(0);
-        let status = __koral_zlib_process(
-            self.state,
-            self.input.borrow_ptr() + self.input_start,
-            UInt(input_length),
-            self.output.borrow_mut_ptr(),
-            UInt(self.output.count()),
-            &mutable consumed,
-            &mutable produced,
-            Int32(0),
-        );
-        let consumed_count = Int(consumed);
-        let produced_count = Int(produced);
-        self.input_start += consumed_count;
-        self.source_position += consumed_count;
-
-        if produced_count > 0 then {
-            let remaining = self.max_output_bytes - self.decoded_position;
-            if remaining < produced_count then {
-                let allowed = if remaining < 0 then 0 else remaining;
-                self.output_start = 0;
-                self.output_end = allowed;
-                self.decoded_position += allowed;
-                self.fail(
-                    compression_error(
-                        CompressionErrorKind.DecodedLimit(),
-                        "decode compressed input",
-                        "decoded output exceeds \(self.max_output_bytes) byte limit",
-                    ),
+                    error.message(),
                 );
-            } else {
-                self.output_start = 0;
-                self.output_end = produced_count;
-                self.decoded_position += produced_count;
+                self.failure = Option[CompressionError].Some(failure);
+                return Result[Void].Error(failure);
             };
-        };
-
-        if status == Int32(1) then {
-            self.stream_finished = true;
-            if self.input_start < self.input_end then {
-                self.fail(
-                    compression_error(
-                        CompressionErrorKind.InvalidData(),
-                        "decode compressed input",
-                        "compressed stream has trailing bytes",
-                    ),
-                );
-            };
-            return Result[Int].Ok(produced_count);
-        };
-        if status < 0 then {
-            self.fail(
-                compression_error(
-                    CompressionErrorKind.InvalidData(),
-                    "decode compressed input",
-                    "invalid compressed stream (zlib status \(status))",
-                ),
+        if decoded.count() > self.max_output_bytes then {
+            let failure = compression_error(
+                CompressionErrorKind.DecodedLimit(),
+                "decode compressed input",
+                "decoded output exceeds \(self.max_output_bytes) byte limit",
             );
-            return Result[Int].Ok(produced_count);
+            self.failure = Option[CompressionError].Some(failure);
+            return Result[Void].Error(failure);
         };
-        if self.eof and consumed_count == 0 and produced_count == 0 and not self.stream_finished then {
-            self.fail(
-                compression_error(
-                    CompressionErrorKind.Truncated(),
-                    "decode compressed input",
-                    "compressed stream ended before its trailer",
-                ),
-            );
-        };
-        return Result[Int].Ok(produced_count);
-    };
-
-    protected fill_output(self): Result[Void] = {
-        while self.output_start >= self.output_end then {
-            self.output_start = 0;
-            self.output_end = 0;
-            if self.failure.is_some() then {
-                return Result[Void].Error(self.remembered_error());
-            };
-            if self.stream_finished then {
-                self.reject_trailing() or return;
-                return Result[Void].Ok({});
-            };
-            self.run_once() or return;
-            if self.output_end > 0 then {
-                return Result[Void].Ok({});
-            };
-            if self.failure.is_some() then {
-                return Result[Void].Error(self.remembered_error());
-            };
-            if self.eof and self.input_start >= self.input_end then {
-                continue;
-            };
-        };
+        self.decoded = decoded;
+        self.loaded = true;
         return Result[Void].Ok({});
     };
 
@@ -250,41 +108,25 @@ given[R: Reader] ZlibDecoder[R] {
         if into.count() == 0 then {
             return Result[Int].Ok(0);
         };
-        self.fill_output() or let error in {
-            if self.output_start >= self.output_end then {
-                return Result[Int].Error(error);
-            };
-        };
-        if self.output_start >= self.output_end then {
+        self.load() or return;
+        if self.decoded_position >= self.decoded.count() then {
             return Result[Int].Ok(0);
         };
-        let amount = min(into.count(), self.output_end - self.output_start);
-        for i in 0..<amount then {
-            into[i] = self.output[self.output_start + i];
+        let count = min(
+            into.count(),
+            self.decoded.count() - self.decoded_position,
+        );
+        for index in 0..<count then {
+            into[index] = self.decoded[self.decoded_position + index];
         };
-        self.output_start += amount;
-        return Result[Int].Ok(amount);
+        self.decoded_position += count;
+        return Result[Int].Ok(count);
     };
 
     protected release(self): R = {
         let inner = self.inner_ref();
         self.inner = Option[R].None();
-        unsafe {
-            if self.state != null then {
-                __koral_zlib_free(self.state, Int32(0));
-                self.state = null;
-            };
-        };
         return inner;
-    };
-};
-
-given[R: Reader] ZlibDecoder[R]: Drop {
-    drop(self): Void = unsafe {
-        if self.state != null then {
-            __koral_zlib_free(self.state, Int32(0));
-            self.state = null;
-        };
     };
 };
 
@@ -305,7 +147,6 @@ given[R: Reader] GzipDecoder[R] {
 
     /// Return compressed bytes consumed from the wrapped Reader.
     public position(self): Int = self.decoder.source_position;
-
     /// Return decoded bytes delivered by the stream so far.
     public decoded_position(self): Int = self.decoder.decoded_position;
 
@@ -313,8 +154,8 @@ given[R: Reader] GzipDecoder[R] {
     public finish(self): Result[Void] = {
         let buffer = make_bytes(4096);
         while true then {
-            let n = self.read(into = buffer) or return;
-            if n == 0 then {
+            let count = self.read(into = buffer) or return;
+            if count == 0 then {
                 return Result[Void].Ok({});
             };
         };
@@ -330,7 +171,7 @@ given[R: Reader] GzipDecoder[R] {
 
 /// Decode gzip input through the standard Reader boundary.
 given[R: Reader] GzipDecoder[R]: Reader {
-    /// Read decoded gzip bytes, preserving terminal errors from format validation.
+    /// Read decoded gzip bytes, preserving terminal format errors.
     public read(self, into: []mutable UInt8 =): Result[Int] =
         self.decoder.read_bytes(into);
 };
@@ -352,7 +193,6 @@ given[R: Reader] DeflateDecoder[R] {
 
     /// Return compressed bytes consumed from the wrapped Reader.
     public position(self): Int = self.decoder.source_position;
-
     /// Return decoded bytes delivered by the stream so far.
     public decoded_position(self): Int = self.decoder.decoded_position;
 
@@ -360,8 +200,8 @@ given[R: Reader] DeflateDecoder[R] {
     public finish(self): Result[Void] = {
         let buffer = make_bytes(4096);
         while true then {
-            let n = self.read(into = buffer) or return;
-            if n == 0 then {
+            let count = self.read(into = buffer) or return;
+            if count == 0 then {
                 return Result[Void].Ok({});
             };
         };

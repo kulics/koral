@@ -59,6 +59,12 @@ private let copy_bytes(source: List[UInt8]): List[UInt8] = {
     return out;
 };
 
+private let byte_list(values: List[Int]): List[UInt8] = {
+    let out = List[UInt8].new(capacity = values.count());
+    for value in values then out.push(UInt8(value));
+    return out;
+};
+
 private let gzip_bytes(source: List[UInt8], write_chunk: Int): List[UInt8] = {
     let storage = ByteBuffer.new();
     let encoder = GzipEncoder[ShortWriter].new(
@@ -148,6 +154,34 @@ let main(): Int = {
     };
     println("compress stream gzip ok");
 
+    let metadata_source = generated(37);
+    let metadata_encoded = gzip_bytes(metadata_source, 3);
+    let metadata_gzip = List[UInt8].new();
+    for index in 0..<3 then metadata_gzip.push(metadata_encoded[index]);
+    metadata_gzip.push(metadata_encoded[3] | UInt8(4 + 8 + 16));
+    for index in 4..<10 then metadata_gzip.push(metadata_encoded[index]);
+    metadata_gzip.push_slice(
+        [UInt8(3), UInt8(0), UInt8(1), UInt8(2), UInt8(3)].to_frozen_list().as_slice(),
+    );
+    metadata_gzip.push_slice("test.bin".as_bytes());
+    metadata_gzip.push(UInt8(0));
+    metadata_gzip.push_slice("koral".as_bytes());
+    metadata_gzip.push(UInt8(0));
+    for index in 10..<metadata_encoded.count() then {
+        metadata_gzip.push(metadata_encoded[index]);
+    };
+    let metadata_decoder = GzipDecoder[ShortReader].new(
+        ShortReader(metadata_gzip, 0, 1),
+        options = DecompressionOptions.new(
+            max_output_bytes = Int.max_value(),
+            buffer_size = 5,
+        ).unwrap(),
+    ).unwrap();
+    assert(
+        metadata_decoder.read_all().unwrap() == metadata_source,
+        "gzip optional metadata",
+    );
+
     for length in 0..<129 then {
         let source = generated(length);
         let encoded = deflate_bytes(source, length % 11 + 1);
@@ -160,6 +194,41 @@ let main(): Int = {
         assert(decoder.read_all().unwrap() == source, "deflate round trip \(length)");
     };
     println("compress stream deflate ok");
+
+    let external_payload = ("abaca".repeat(21) + "defghijklmnopqrstuvwxyz").repeat(20);
+    let external_gzip = byte_list([
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 205, 185, 1, 128, 32, 0, 4, 193,
+        90, 15, 65, 17, 124, 145, 79, 171, 183, 11, 162, 77, 38, 29, 25, 77, 210,
+        0, 172, 155, 23, 191, 134, 184, 237, 199, 121, 221, 233, 201, 165, 182,
+        254, 126, 226, 231, 231, 231, 231, 231, 231, 231, 231, 31, 250, 255, 16,
+        241, 233, 252, 0, 10, 0, 0,
+    ]);
+    let external_zlib = byte_list([
+        120, 218, 237, 205, 185, 1, 128, 32, 0, 4, 193, 90, 15, 65, 17, 124,
+        145, 79, 171, 183, 11, 162, 77, 38, 29, 25, 77, 210, 0, 172, 155, 23,
+        191, 134, 184, 237, 199, 121, 221, 233, 201, 165, 182, 254, 126, 226,
+        231, 231, 231, 231, 231, 231, 231, 231, 31, 250, 255, 70, 22, 232, 66,
+    ]);
+    assert(
+        GzipDecoder[ShortReader].new(
+            ShortReader(external_gzip, 0, 3),
+            options = DecompressionOptions.new(
+                max_output_bytes = Int.max_value(),
+                buffer_size = 3,
+            ).unwrap(),
+        ).unwrap().read_all().unwrap() == external_payload.as_bytes().to_list(),
+        "external dynamic gzip",
+    );
+    assert(
+        DeflateDecoder[ShortReader].new(
+            ShortReader(external_zlib, 0, 2),
+            options = DecompressionOptions.new(
+                max_output_bytes = Int.max_value(),
+                buffer_size = 2,
+            ).unwrap(),
+        ).unwrap().read_all().unwrap() == external_payload.as_bytes().to_list(),
+        "external dynamic zlib",
+    );
 
     let source = generated(128);
     let encoded = gzip_bytes(source, 3);

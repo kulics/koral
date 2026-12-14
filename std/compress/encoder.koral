@@ -3,76 +3,52 @@ using "std/io" { IoError, Writer };
 
 protected type mutable ZlibEncoder[W: Writer](
     protected mutable inner: Option[W],
-    protected mutable state: *UInt8,
-    protected mutable output: List[UInt8],
+    protected gzip: Bool,
+    protected mutable header_written: Bool,
     protected mutable input_position: Int,
+    protected mutable crc: UInt32,
+    protected mutable adler_first: UInt32,
+    protected mutable adler_second: UInt32,
     protected mutable finished: Bool,
+    protected buffer_size: Int,
     protected mutable failure: Option[CompressionError],
 );
 
 protected let try_zlib_encoder[W: Writer](
     into: W,
     format: Int32,
-    name: String,
     options: CompressionOptions,
-): Result[ZlibEncoder[W]] = unsafe {
-    when options.level() in {
-        .Fixed(value) then {
-            if value < 0 or value > 9 then {
-                return Result[ZlibEncoder[W]].Error(
-                    compression_error(
-                        CompressionErrorKind.InvalidOptions(),
-                        name,
-                        "fixed compression level must be between 0 and 9",
-                    ),
-                );
-            };
-        },
-        _ then {},
-    };
-    if options.buffer_size() < 1 then {
-        return Result[ZlibEncoder[W]].Error(
-            compression_error(
-                CompressionErrorKind.InvalidOptions(),
-                name,
-                "buffer size must be positive",
-            ),
-        );
-    };
-    if __koral_zlib_available() == Int32(0) then {
-        return Result[ZlibEncoder[W]].Error(
-            compression_error(
-                CompressionErrorKind.Unsupported(),
-                name,
-                "zlib backend is unavailable on this platform",
-            ),
-        );
-    };
-    let state = __koral_zlib_new(
-        format,
-        Int32(1),
-        options.level().zlib_level(),
-    );
-    if state == null then {
-        return Result[ZlibEncoder[W]].Error(
-            compression_error(
-                CompressionErrorKind.Backend(),
-                name,
-                "zlib encoder initialization failed (platform backend unavailable)",
-            ),
-        );
-    };
-    return Result[ZlibEncoder[W]].Ok(
+): Result[ZlibEncoder[W]] =
+    Result[ZlibEncoder[W]].Ok(
         ZlibEncoder[W](
             Option[W].Some(into),
-            state,
-            compression_buffer(options.buffer_size()),
-            0,
+            format == Int32(1),
             false,
+            0,
+            UInt32(0xffffffff),
+            UInt32(1),
+            UInt32(0),
+            false,
+            min(options.buffer_size(), 65535),
             Option[CompressionError].None(),
         ),
     );
-};
+
+protected let store_u32_le(value: UInt32): FrozenList[UInt8] =
+    [
+        UInt8(value & UInt32(255)),
+        UInt8((value >> UInt32(8)) & UInt32(255)),
+        UInt8((value >> UInt32(16)) & UInt32(255)),
+        UInt8((value >> UInt32(24)) & UInt32(255)),
+    ].to_frozen_list();
+
+protected let store_u32_be(value: UInt32): FrozenList[UInt8] =
+    [
+        UInt8((value >> UInt32(24)) & UInt32(255)),
+        UInt8((value >> UInt32(16)) & UInt32(255)),
+        UInt8((value >> UInt32(8)) & UInt32(255)),
+        UInt8(value & UInt32(255)),
+    ].to_frozen_list();
 
 given[W: Writer] ZlibEncoder[W] {
     protected inner_ref(self): W = when self.inner in {
@@ -90,21 +66,19 @@ given[W: Writer] ZlibEncoder[W] {
         return error;
     };
 
-    protected write_output(self, count: Int): Result[Void] = {
+    protected write_bytes_all(self, bytes: []UInt8): Result[Void] = {
         let mutable at = 0;
-        while at < count then {
-            let start = at;
-            let n = self.output.borrow_slice(
-                (window) => self.inner_ref().write(from = window[start..<count]),
-            ) or let error in {
-                let failure = compression_io_error("write compressed output", error);
-                self.failure = Option[CompressionError].Some(failure);
-                return Result[Void].Error(failure);
-            };
-            if n < 0 or n > count - at then {
+        while at < bytes.count() then {
+            let count = self.inner_ref().write(from = bytes[at..<bytes.count()]) or
+                let error in {
+                    let failure = compression_io_error("write compressed output", error);
+                    self.failure = Option[CompressionError].Some(failure);
+                    return Result[Void].Error(failure);
+                };
+            if count < 0 or count > bytes.count() - at then {
                 panic("compress encoder: Writer returned out-of-range count");
             };
-            if n == 0 then {
+            if count == 0 then {
                 let failure = compression_io_error(
                     "write compressed output",
                     IoError.WriteZero(),
@@ -112,50 +86,65 @@ given[W: Writer] ZlibEncoder[W] {
                 self.failure = Option[CompressionError].Some(failure);
                 return Result[Void].Error(failure);
             };
-            at += n;
+            at += count;
         };
         return Result[Void].Ok({});
     };
 
-    protected process(
+    protected write_header(self): Result[Void] = {
+        if self.header_written then {
+            return Result[Void].Ok({});
+        };
+        let header = if self.gzip then
+            [UInt8(0x1f), UInt8(0x8b), UInt8(8), UInt8(0), UInt8(0),
+             UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(255)].to_frozen_list()
+        else [UInt8(0x78), UInt8(0x01)].to_frozen_list();
+        self.write_bytes_all(header.as_slice()) or return;
+        self.header_written = true;
+        return Result[Void].Ok({});
+    };
+
+    protected update_checksum(self, bytes: []UInt8): Void = {
+        for byte in bytes then {
+            self.crc = crc32_byte(self.crc, byte);
+            self.adler_first =
+                (self.adler_first + UInt32(byte)) % UInt32(65521);
+            self.adler_second =
+                (self.adler_second + self.adler_first) % UInt32(65521);
+        };
+    };
+
+    protected write_stored_block(
         self,
-        input: []UInt8,
-        flush: Int32,
-        finishing: Bool,
-    ): Result[Pair[Int, Int]] = unsafe {
-        let mutable consumed = UInt(0);
-        let mutable produced = UInt(0);
-        let output = self.output.borrow_mut_ptr();
-        let status = __koral_zlib_process(
-            self.state,
-            input.elements(),
-            UInt(input.count()),
-            output,
-            UInt(self.output.count()),
-            &mutable consumed,
-            &mutable produced,
-            flush,
-        );
-        if status < 0 then {
-            return Result[Pair[Int, Int]].Error(
+        bytes: []UInt8,
+        final: Bool,
+    ): Result[Void] = {
+        if bytes.count() > 65535 then {
+            return Result[Void].Error(
                 self.fail(
                     compression_error(
                         CompressionErrorKind.Backend(),
-                        "compress input",
-                        "zlib encoder rejected the stream (status \(status))",
+                        "compress stored block",
+                        "DEFLATE stored block is too large",
                     ),
                 ),
             );
         };
-        self.write_output(Int(produced)) or return;
-        self.input_position += Int(consumed);
-        if finishing and status == Int32(1) then {
-            self.finished = true;
-        };
-        return Result[Pair[Int, Int]].Ok(Pair[Int, Int](Int(consumed), Int(produced)));
+        let length = bytes.count();
+        let complement = length ^ 65535;
+        let header = [
+            UInt8(if final then 1 else 0),
+            UInt8(length & 255),
+            UInt8((length >> 8) & 255),
+            UInt8(complement & 255),
+            UInt8((complement >> 8) & 255),
+        ].to_frozen_list();
+        self.write_bytes_all(header.as_slice()) or return;
+        self.write_bytes_all(bytes) or return;
+        return Result[Void].Ok({});
     };
 
-    protected write_bytes(self, from: []UInt8): Result[Int] = {
+    protected write_bytes(self, bytes: []UInt8): Result[Int] = {
         if self.failure.is_some() then {
             return Result[Int].Error(self.remembered_error());
         };
@@ -170,68 +159,26 @@ given[W: Writer] ZlibEncoder[W] {
                 ),
             );
         };
+        self.write_header() or return;
         let mutable at = 0;
-        while at < from.count() then {
-            let progress = self.process(from[at..<from.count()], Int32(0), false) or return;
-            if progress.first == 0 and progress.second == 0 then {
-                return Result[Int].Error(
-                    self.fail(
-                        compression_error(
-                            CompressionErrorKind.Backend(),
-                            "compress input",
-                            "zlib encoder made no progress",
-                        ),
-                    ),
-                );
-            };
-            at += progress.first;
+        while at < bytes.count() then {
+            let end = min(bytes.count(), at + self.buffer_size);
+            let chunk = bytes[at..<end];
+            self.write_stored_block(chunk, false) or return;
+            self.update_checksum(chunk);
+            at = end;
         };
-        return Result[Int].Ok(from.count());
+        self.input_position += bytes.count();
+        return Result[Int].Ok(bytes.count());
     };
 
     protected flush_stream(self): Result[Void] = {
         if self.failure.is_some() then {
             return Result[Void].Error(self.remembered_error());
         };
-        if self.finished then {
-            self.inner_ref().flush() or let error in {
-                return Result[Void].Error(
-                    self.fail(compression_io_error("flush compressed output", error)),
-                );
-            };
-            return Result[Void].Ok({});
-        };
-        while true then {
-            let empty = make_bytes(0);
-            let mutable consumed = UInt(0);
-            let mutable produced = UInt(0);
-            let status = unsafe {
-                __koral_zlib_process(
-                    self.state,
-                    empty.elements(),
-                    UInt(0),
-                    self.output.borrow_mut_ptr(),
-                    UInt(self.output.count()),
-                    &mutable consumed,
-                    &mutable produced,
-                    Int32(1),
-                )
-            };
-            if status < 0 then {
-                return Result[Void].Error(
-                    self.fail(
-                        compression_error(
-                            CompressionErrorKind.Backend(),
-                            "flush compressed output",
-                            "zlib sync flush failed (status \(status))",
-                        ),
-                    ),
-                );
-            };
-            self.write_output(Int(produced)) or return;
-            if Int(produced) < self.output.count() then {
-                break;
-            };
+        if not self.finished then {
+            self.write_header() or return;
+            self.write_stored_block(make_bytes(0), false) or return;
         };
         self.inner_ref().flush() or let error in {
             return Result[Void].Error(
@@ -248,26 +195,26 @@ given[W: Writer] ZlibEncoder[W] {
         if self.finished then {
             return Result[Void].Ok({});
         };
-        while not self.finished then {
-            let empty = make_bytes(0);
-            let progress = self.process(empty, Int32(2), true) or return;
-            if progress.first != 0 then {
-                return Result[Void].Error(
-                    self.fail(
-                        compression_error(
-                            CompressionErrorKind.Backend(),
-                            "finish compressed output",
-                            "zlib consumed input while finishing an empty stream",
-                        ),
-                    ),
-                );
-            };
+        self.write_header() or return;
+        self.write_stored_block(make_bytes(0), true) or return;
+        if self.gzip then {
+            self.write_bytes_all(
+                store_u32_le(self.crc ^ UInt32(0xffffffff)).as_slice(),
+            ) or return;
+            self.write_bytes_all(
+                store_u32_le(UInt32(self.input_position)).as_slice(),
+            ) or return;
+        } else {
+            let adler = (self.adler_second << UInt32(16)) | self.adler_first;
+            let trailer = store_u32_be(adler);
+            self.write_bytes_all(trailer.as_slice()) or return;
         };
         self.inner_ref().flush() or let error in {
             return Result[Void].Error(
-                self.fail(compression_io_error("flush compressed output", error)),
+                self.fail(compression_io_error("finish compressed output", error)),
             );
         };
+        self.finished = true;
         return Result[Void].Ok({});
     };
 
@@ -279,15 +226,14 @@ given[W: Writer] ZlibEncoder[W] {
 };
 
 given[W: Writer] ZlibEncoder[W]: Drop {
-    drop(self): Void = unsafe {
-        if self.state != null then {
-            __koral_zlib_free(self.state, Int32(1));
-            self.state = null;
+    drop(self): Void = {
+        if self.failure.is_none() and not self.finished and self.inner.is_some() then {
+            let _ = self.finish_stream();
         };
     };
 };
 
-/// A streaming RFC 1952 gzip encoder.
+/// A streaming RFC 1952 gzip encoder implemented in Koral.
 public type mutable GzipEncoder[W: Writer](protected encoder: ZlibEncoder[W]);
 
 /// Construct and finalize gzip encoders.
@@ -297,17 +243,13 @@ given[W: Writer] GzipEncoder[W] {
         into: W,
         options: CompressionOptions =,
     ): Result[GzipEncoder[W]] = {
-        let encoder = try_zlib_encoder[W](into, Int32(1), "GzipEncoder", options)
-            or return;
+        let encoder = try_zlib_encoder[W](into, Int32(1), options) or return;
         return Result[GzipEncoder[W]].Ok(GzipEncoder[W](encoder));
     };
-
     /// Return original, uncompressed bytes accepted so far.
     public position(self): Int = self.encoder.input_position;
-
     /// Emit the gzip trailer and flush the wrapped Writer.
     public finish(self): Result[Void] = self.encoder.finish_stream();
-
     /// Finish and return the wrapped Writer.
     public into_inner(self): Result[W] = {
         self.finish() or return;
@@ -317,7 +259,7 @@ given[W: Writer] GzipEncoder[W] {
 
 /// Expose gzip encoding through the standard Writer boundary.
 given[W: Writer] GzipEncoder[W]: Writer {
-    /// Compress and write uncompressed bytes, returning the source byte count.
+    /// Write and encode uncompressed bytes.
     public write(self, from: []UInt8 =): Result[Int] = self.encoder.write_bytes(from);
     /// Flush complete compressed data without finishing the stream.
     public flush(self): Result[Void] = self.encoder.flush_stream();
@@ -343,17 +285,13 @@ given[W: Writer] DeflateEncoder[W] {
         into: W,
         options: CompressionOptions =,
     ): Result[DeflateEncoder[W]] = {
-        let encoder = try_zlib_encoder[W](into, Int32(0), "DeflateEncoder", options)
-            or return;
+        let encoder = try_zlib_encoder[W](into, Int32(0), options) or return;
         return Result[DeflateEncoder[W]].Ok(DeflateEncoder[W](encoder));
     };
-
     /// Return original, uncompressed bytes accepted so far.
     public position(self): Int = self.encoder.input_position;
-
     /// Emit the zlib trailer and flush the wrapped Writer.
     public finish(self): Result[Void] = self.encoder.finish_stream();
-
     /// Finish and return the wrapped Writer.
     public into_inner(self): Result[W] = {
         self.finish() or return;
@@ -363,7 +301,7 @@ given[W: Writer] DeflateEncoder[W] {
 
 /// Expose zlib/DEFLATE encoding through the standard Writer boundary.
 given[W: Writer] DeflateEncoder[W]: Writer {
-    /// Compress and write uncompressed bytes, returning the source byte count.
+    /// Write and encode uncompressed bytes.
     public write(self, from: []UInt8 =): Result[Int] = self.encoder.write_bytes(from);
     /// Flush complete compressed data without finishing the stream.
     public flush(self): Result[Void] = self.encoder.flush_stream();

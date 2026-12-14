@@ -162,6 +162,7 @@ protected let handle_server_connection(
                     return;
                 };
                 if not keep_alive then {
+                    control.set_active(connection_id, false);
                     connection.close_after_write();
                     return;
                 };
@@ -368,23 +369,40 @@ given HttpServer {
         let deadline = MonoTime.now().add(timeout);
         self.control.stopping.store(true);
         self.pool.close();
-        while true then {
-            self.control.interrupt_idle();
-            let remaining = MonoTime.now().duration_to(deadline);
-            if remaining.as_milliseconds() <= 0 then {
+        self.listener.close() or let error in {
+            return Result[Void].Error(
+                http_error(
+                    HttpErrorKind.ServerClosed(),
+                    "close HTTP listener",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
+            );
+        };
+        self.control.interrupt_idle();
+        while self.control.serving.load() then {
+            let serving_remaining = MonoTime.now().duration_to(deadline);
+            if serving_remaining.as_milliseconds() <= 0 then {
                 return Result[Void].Error(
                     http_error(
                         HttpErrorKind.Timeout(),
                         "shutdown HTTP server",
-                        "HTTP server did not drain before timeout",
+                        "accept loop did not stop before timeout",
                     ),
                 );
             };
-            let wait = if remaining < 10ms then remaining else 10ms;
-            let drained = self.pool.try_wait(timeout = wait);
-            if drained and not self.control.serving.load() then {
-                break;
-            };
+            sleep(if serving_remaining < 1ms then serving_remaining else 1ms);
+        };
+        let remaining = MonoTime.now().duration_to(deadline);
+        let wait = if remaining.as_milliseconds() <= 0 then 0ms else remaining;
+        if not self.pool.try_wait(timeout = wait) then {
+            return Result[Void].Error(
+                http_error(
+                    HttpErrorKind.Timeout(),
+                    "shutdown HTTP server",
+                    "HTTP server did not drain before timeout",
+                ),
+            );
         };
         return Result[Void].Ok({});
     };

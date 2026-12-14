@@ -33,6 +33,8 @@ typedef struct koral_tls_session {
     HCERTSTORE roots;
     UNICODE_STRING *alpn;
     WCHAR **alpn_storage;
+    uint8_t *alpn_wire;
+    size_t alpn_length;
     DWORD alpn_count;
     DWORD alpn_capacity;
     CredHandle credentials;
@@ -48,8 +50,12 @@ typedef struct koral_tls_session {
     int client_auth_mode;
     int system_roots;
     int session_reused;
+    uint8_t selected_alpn[255];
+    size_t selected_alpn_length;
     HCERTSTORE identity_store;
     PCCERT_CONTEXT identity_certificate;
+    HCRYPTPROV legacy_key_provider;
+    WCHAR legacy_key_container[96];
     NCRYPT_PROV_HANDLE key_provider;
     NCRYPT_KEY_HANDLE private_key_handle;
     uint64_t cache_id;
@@ -69,6 +75,7 @@ static __declspec(thread) char koral_tls_global_error[512];
 #else
 static __thread char koral_tls_global_error[512];
 #endif
+static volatile LONG koral_tls_key_counter = 0;
 
 enum {
     TLS_ERROR_HANDSHAKE = 0,
@@ -791,8 +798,9 @@ static int acquire_credentials(koral_tls_session *session) {
     SCH_CREDENTIALS credentials;
     memset(&parameters, 0, sizeof(parameters));
     memset(&credentials, 0, sizeof(credentials));
-    parameters.cAlpnIds = session->alpn_count;
-    parameters.rgstrAlpnIds = session->alpn_count ? session->alpn : NULL;
+    parameters.cAlpnIds = session->server ? session->alpn_count : 0;
+    parameters.rgstrAlpnIds =
+        session->server && session->alpn_count ? session->alpn : NULL;
     parameters.grbitDisabledProtocols =
         (session->server
             ? (SP_PROT_SSL2_SERVER | SP_PROT_SSL3_SERVER |
@@ -800,8 +808,9 @@ static int acquire_credentials(koral_tls_session *session) {
             : (SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT |
                SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT));
     credentials.dwVersion = SCH_CREDENTIALS_VERSION;
-    credentials.dwFlags =
-        SCH_CRED_MANUAL_CRED_VALIDATION | SCH_USE_STRONG_CRYPTO;
+    credentials.dwFlags = session->server
+        ? SCH_USE_STRONG_CRYPTO
+        : (SCH_CRED_MANUAL_CRED_VALIDATION | SCH_USE_STRONG_CRYPTO);
     if (session->server) {
         if (!session->identity_certificate) {
             set_text_error(session, TLS_ERROR_CERTIFICATE,
@@ -810,7 +819,6 @@ static int acquire_credentials(koral_tls_session *session) {
         }
         credentials.cCreds = 1;
         credentials.paCred = &session->identity_certificate;
-        credentials.dwFlags |= SCH_CRED_DISABLE_RECONNECTS;
     } else if (session->identity_certificate) {
         credentials.cCreds = 1;
         credentials.paCred = &session->identity_certificate;
@@ -820,8 +828,8 @@ static int acquire_credentials(koral_tls_session *session) {
     if (!session->server && !session->cache_id) {
         credentials.dwFlags |= SCH_CRED_DISABLE_RECONNECTS;
     }
-    credentials.cTlsParameters = 1;
-    credentials.pTlsParameters = &parameters;
+    credentials.cTlsParameters = session->server ? 1 : 0;
+    credentials.pTlsParameters = session->server ? &parameters : NULL;
 
     TimeStamp lifetime;
     SECURITY_STATUS status = AcquireCredentialsHandleW(
@@ -931,6 +939,16 @@ int __koral_tls_identity_validate(const uint8_t *certificate_bytes,
   return matches ? 0 : -1;
 }
 
+static BOOL CALLBACK resolve_schannel_provider(
+    CRYPT_PRIVATE_KEY_INFO *private_key_info,
+    HCRYPTPROV *provider,
+    void *argument
+) {
+    (void)private_key_info;
+    *provider = *(HCRYPTPROV *)argument;
+    return TRUE;
+}
+
 int __koral_tls_session_set_identity(koral_tls_session *session,
                                      const uint8_t *certificate_bytes,
                                      size_t certificate_length,
@@ -961,6 +979,86 @@ int __koral_tls_session_set_identity(koral_tls_session *session,
     set_error(session, TLS_ERROR_CERTIFICATE,
               "Windows rejected TLS leaf certificate", GetLastError());
     return -1;
+  }
+  if (strcmp(
+          certificate->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId,
+          szOID_RSA_RSA
+      ) == 0) {
+    LONG key_number = InterlockedIncrement(&koral_tls_key_counter);
+    _snwprintf(
+        session->legacy_key_container,
+        ARRAYSIZE(session->legacy_key_container),
+        L"KoralTLS-%lx-%lx",
+        (unsigned long)GetCurrentProcessId(),
+        (unsigned long)key_number
+    );
+    session->legacy_key_container[
+        ARRAYSIZE(session->legacy_key_container) - 1
+    ] = L'\0';
+    if (!CryptAcquireContextW(
+            &session->legacy_key_provider,
+            session->legacy_key_container,
+            MS_DEF_RSA_SCHANNEL_PROV_W,
+            PROV_RSA_SCHANNEL,
+            CRYPT_NEWKEYSET | CRYPT_SILENT
+        )) {
+      CertFreeCertificateContext(certificate);
+      CertCloseStore(identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
+      set_error(
+          session,
+          TLS_ERROR_CERTIFICATE,
+          "Windows could not create a Schannel key container",
+          GetLastError()
+      );
+      return -1;
+    }
+
+    CRYPT_PKCS8_IMPORT_PARAMS import;
+    memset(&import, 0, sizeof(import));
+    import.PrivateKey.cbData = (DWORD)key_length;
+    import.PrivateKey.pbData = (BYTE *)key_bytes;
+    import.pResolvehCryptProvFunc = resolve_schannel_provider;
+    import.pVoidResolveFunc = &session->legacy_key_provider;
+    CRYPT_KEY_PROV_INFO provider_info;
+    memset(&provider_info, 0, sizeof(provider_info));
+    provider_info.pwszContainerName = session->legacy_key_container;
+    provider_info.pwszProvName = MS_DEF_RSA_SCHANNEL_PROV_W;
+    provider_info.dwProvType = PROV_RSA_SCHANNEL;
+    provider_info.dwKeySpec = AT_KEYEXCHANGE;
+    if (!CryptImportPKCS8(import, 0, NULL, NULL) ||
+        !CertSetCertificateContextProperty(
+            certificate,
+            CERT_KEY_PROV_INFO_PROP_ID,
+            0,
+            &provider_info
+        )) {
+      DWORD error = GetLastError();
+      HCRYPTPROV provider = session->legacy_key_provider;
+      session->legacy_key_provider = 0;
+      CertFreeCertificateContext(certificate);
+      CertCloseStore(identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
+      if (provider) {
+        CryptReleaseContext(provider, 0);
+        CryptAcquireContextW(
+            &provider,
+            session->legacy_key_container,
+            MS_DEF_RSA_SCHANNEL_PROV_W,
+            PROV_RSA_SCHANNEL,
+            CRYPT_DELETEKEYSET
+        );
+      }
+      session->legacy_key_container[0] = L'\0';
+      set_error(
+          session,
+          TLS_ERROR_CERTIFICATE,
+          "Windows could not import the Schannel private key",
+          error
+      );
+      return -1;
+    }
+    session->identity_store = identity_store;
+    session->identity_certificate = certificate;
+    return 0;
   }
   SECURITY_STATUS key_status = NCryptOpenStorageProvider(
       &session->key_provider, MS_KEY_STORAGE_PROVIDER, 0);
@@ -1166,6 +1264,19 @@ int __koral_tls_session_add_alpn(
         storage[index] = (WCHAR)bytes[index];
     }
     storage[length] = L'\0';
+    uint8_t *wire = (uint8_t *)realloc(
+        session->alpn_wire,
+        session->alpn_length + length + 1
+    );
+    if (!wire) {
+        free(storage);
+        set_text_error(session, TLS_ERROR_OTHER, "out of memory");
+        return -1;
+    }
+    session->alpn_wire = wire;
+    session->alpn_wire[session->alpn_length++] = (uint8_t)length;
+    memcpy(session->alpn_wire + session->alpn_length, bytes, length);
+    session->alpn_length += length;
     DWORD index = session->alpn_count++;
     session->alpn_storage[index] = storage;
     session->alpn[index].Length = (USHORT)(length * sizeof(WCHAR));
@@ -1214,6 +1325,156 @@ static size_t sspi_extra(const SecBufferDesc *description) {
     return 0;
 }
 
+static void capture_server_alpn(
+    koral_tls_session *session
+) {
+    if (!session->server ||
+        session->selected_alpn_length != 0 ||
+        session->input.length < 9) {
+        return;
+    }
+    const uint8_t *record = session->input.data;
+    size_t record_length =
+        5 + ((size_t)record[3] << 8) + record[4];
+    if (record[0] != 22 ||
+        record_length > session->input.length ||
+        record[5] != 1) {
+        return;
+    }
+    size_t handshake_length =
+        ((size_t)record[6] << 16) +
+        ((size_t)record[7] << 8) +
+        record[8];
+    size_t at = 9;
+    size_t end = at + handshake_length;
+    if (handshake_length < 34 || end > record_length) {
+        return;
+    }
+    at += 34;
+    if (at >= end) {
+        return;
+    }
+    size_t session_id_length = record[at++];
+    if (session_id_length > end - at) {
+        return;
+    }
+    at += session_id_length;
+    if (end - at < 2) {
+        return;
+    }
+    size_t cipher_length = ((size_t)record[at] << 8) + record[at + 1];
+    at += 2;
+    if (cipher_length > end - at) {
+        return;
+    }
+    at += cipher_length;
+    if (at >= end) {
+        return;
+    }
+    size_t compression_length = record[at++];
+    if (compression_length > end - at || end - at < 2) {
+        return;
+    }
+    at += compression_length;
+    size_t extensions_length = ((size_t)record[at] << 8) + record[at + 1];
+    at += 2;
+    if (extensions_length > end - at) {
+        return;
+    }
+    size_t extensions_end = at + extensions_length;
+    while (extensions_end - at >= 4) {
+        uint16_t extension =
+            ((uint16_t)record[at] << 8) | record[at + 1];
+        size_t extension_length =
+            ((size_t)record[at + 2] << 8) + record[at + 3];
+        at += 4;
+        if (extension_length > extensions_end - at) {
+            return;
+        }
+        if (extension == 16 && extension_length >= 2) {
+            size_t protocols_length =
+                ((size_t)record[at] << 8) + record[at + 1];
+            size_t protocols_at = at + 2;
+            size_t protocols_end = protocols_at + protocols_length;
+            if (protocols_length + 2 != extension_length ||
+                protocols_end > extensions_end) {
+                return;
+            }
+            for (size_t server_at = 0;
+                 server_at < session->alpn_length;) {
+                size_t server_length = session->alpn_wire[server_at++];
+                for (size_t client_at = protocols_at;
+                     client_at < protocols_end;) {
+                    size_t client_length = record[client_at++];
+                    if (client_length > protocols_end - client_at) {
+                        return;
+                    }
+                    if (server_length == client_length &&
+                        memcmp(
+                            session->alpn_wire + server_at,
+                            record + client_at,
+                            client_length
+                        ) == 0) {
+                        session->selected_alpn_length = server_length;
+                        memcpy(
+                            session->selected_alpn,
+                            session->alpn_wire + server_at,
+                            server_length
+                        );
+                        return;
+                    }
+                    client_at += client_length;
+                }
+                server_at += server_length;
+            }
+            return;
+        }
+        at += extension_length;
+    }
+}
+
+static uint8_t *application_protocol_buffer(
+    koral_tls_session *session,
+    size_t *length
+) {
+    if (!length || !session || session->alpn_length == 0) {
+        if (length) {
+            *length = 0;
+        }
+        return NULL;
+    }
+    const size_t list_header = offsetof(
+        SEC_APPLICATION_PROTOCOL_LIST,
+        ProtocolList
+    );
+    const size_t lists_length = list_header + session->alpn_length;
+    const size_t protocols_length =
+        offsetof(SEC_APPLICATION_PROTOCOLS, ProtocolLists) + lists_length;
+    if (lists_length > USHRT_MAX || protocols_length > ULONG_MAX) {
+        set_text_error(session, TLS_ERROR_PROTOCOL, "ALPN list is too large");
+        return NULL;
+    }
+    uint8_t *bytes = (uint8_t *)calloc(protocols_length, 1);
+    if (!bytes) {
+        set_text_error(session, TLS_ERROR_OTHER, "out of memory");
+        return NULL;
+    }
+    SEC_APPLICATION_PROTOCOLS *protocols =
+        (SEC_APPLICATION_PROTOCOLS *)bytes;
+    protocols->ProtocolListsSize = (unsigned long)lists_length;
+    protocols->ProtocolLists[0].ProtoNegoExt =
+        SecApplicationProtocolNegotiationExt_ALPN;
+    protocols->ProtocolLists[0].ProtocolListSize =
+        (unsigned short)session->alpn_length;
+    memcpy(
+        protocols->ProtocolLists[0].ProtocolList,
+        session->alpn_wire,
+        session->alpn_length
+    );
+    *length = protocols_length;
+    return bytes;
+}
+
 static int map_initialize_failure(koral_tls_session *session, SECURITY_STATUS status) {
     int kind = TLS_ERROR_HANDSHAKE;
     if (status == SEC_E_WRONG_PRINCIPAL) {
@@ -1249,17 +1510,34 @@ static int initialize_security_context(
     SecBufferDesc output_description;
     memset(input_buffers, 0, sizeof(input_buffers));
     memset(output_buffers, 0, sizeof(output_buffers));
-    input_buffers[0].BufferType = SECBUFFER_TOKEN;
-    input_buffers[0].pvBuffer = source->data;
-    input_buffers[0].cbBuffer = (ULONG)source->length;
-    input_buffers[1].BufferType = SECBUFFER_EMPTY;
-    output_buffers[0].BufferType = SECBUFFER_TOKEN;
+    uint8_t *protocols = NULL;
+    size_t protocols_length = 0;
+    if (!session->context_valid &&
+        !session->server &&
+        session->alpn_length > 0) {
+        protocols = application_protocol_buffer(session, &protocols_length);
+        if (!protocols) {
+            return -1;
+        }
+        input_buffers[0].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+        input_buffers[0].pvBuffer = protocols;
+        input_buffers[0].cbBuffer = (ULONG)protocols_length;
+        input_buffers[1].BufferType = SECBUFFER_EMPTY;
+    } else {
+        input_buffers[0].BufferType = SECBUFFER_TOKEN;
+        input_buffers[0].pvBuffer = source->data;
+        input_buffers[0].cbBuffer = (ULONG)source->length;
+        input_buffers[1].BufferType = SECBUFFER_EMPTY;
+    }
+    output_buffers[0].BufferType =
+        session->context_valid ? SECBUFFER_TOKEN : SECBUFFER_EMPTY;
     output_buffers[1].BufferType = SECBUFFER_EMPTY;
     input_description.ulVersion = SECBUFFER_VERSION;
-    input_description.cBuffers = 2;
+    input_description.cBuffers = protocols ? 1 : 2;
     input_description.pBuffers = input_buffers;
     output_description.ulVersion = SECBUFFER_VERSION;
-    output_description.cBuffers = 2;
+    output_description.cBuffers =
+        session->context_valid ? 2 : 1;
     output_description.pBuffers = output_buffers;
 
     ULONG attributes = 0;
@@ -1272,6 +1550,13 @@ static int initialize_security_context(
         ISC_REQ_REPLAY_DETECT |
         ISC_REQ_EXTENDED_ERROR |
         ISC_REQ_MANUAL_CRED_VALIDATION;
+    SecBufferDesc *security_input = protocols
+        ? &input_description
+        : (!session->context_valid
+            ? NULL
+            : (source->length == 0 && !session->closing
+                ? NULL
+                : &input_description));
     SECURITY_STATUS status = InitializeSecurityContextW(
         &session->credentials,
         session->context_valid ? &session->context : NULL,
@@ -1279,15 +1564,14 @@ static int initialize_security_context(
         request,
         0,
         SECURITY_NATIVE_DREP,
-        !session->context_valid ? NULL :
-            (source->length == 0 && !session->closing ? NULL :
-                &input_description),
+        security_input,
         0,
         &session->context,
         &output_description,
         &attributes,
         &lifetime
     );
+    free(protocols);
     if (status != SEC_E_INCOMPLETE_MESSAGE && !session->context_valid) {
         session->context_valid = 1;
     }
@@ -1380,6 +1664,7 @@ int __koral_tls_session_handshake(koral_tls_session *session) {
     if (!session->server) {
         return initialize_security_context(session, &session->input, 0);
     }
+    capture_server_alpn(session);
     SecBuffer input_buffers[2];
     SecBuffer output_buffers[2];
     SecBufferDesc input_description;
@@ -1886,6 +2171,19 @@ int __koral_tls_session_alpn(
         return -1;
     }
     if (protocol.ProtocolIdSize == 0) {
+        if (session->selected_alpn_length == 0) {
+            return 0;
+        }
+        if (session->selected_alpn_length > capacity) {
+            set_text_error(
+                session,
+                TLS_ERROR_OTHER,
+                "ALPN output buffer is too small"
+            );
+            return -1;
+        }
+        memcpy(out, session->selected_alpn, session->selected_alpn_length);
+        *out_length = session->selected_alpn_length;
         return 0;
     }
     if ((size_t)protocol.ProtocolIdSize > capacity) {
@@ -2005,6 +2303,19 @@ void __koral_tls_session_free(koral_tls_session *session) {
     if (session->identity_store) {
         CertCloseStore(session->identity_store, CERT_CLOSE_STORE_FORCE_FLAG);
     }
+    if (session->legacy_key_provider) {
+        CryptReleaseContext(session->legacy_key_provider, 0);
+    }
+    if (session->legacy_key_container[0] != L'\0') {
+        HCRYPTPROV discarded = 0;
+        CryptAcquireContextW(
+            &discarded,
+            session->legacy_key_container,
+            MS_DEF_RSA_SCHANNEL_PROV_W,
+            PROV_RSA_SCHANNEL,
+            CRYPT_DELETEKEYSET
+        );
+    }
     if (session->private_key_handle) {
         NCryptFreeObject(session->private_key_handle);
     }
@@ -2016,6 +2327,7 @@ void __koral_tls_session_free(koral_tls_session *session) {
     }
     free(session->alpn_storage);
     free(session->alpn);
+    free(session->alpn_wire);
     free(session->server_name);
     buffer_release(&session->input);
     buffer_release(&session->output);
