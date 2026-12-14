@@ -23,7 +23,7 @@ public type mutable GzipDecoder[R: Reader];
 /// A streaming RFC 1950 zlib-wrapped DEFLATE decoder.
 public type mutable DeflateDecoder[R: Reader];
 
-/// A streaming RFC 1952 gzip encoder implemented in Koral.
+/// A streaming RFC 1952 gzip encoder.
 public type mutable GzipEncoder[W: Writer];
 
 /// A streaming RFC 1950 zlib-wrapped DEFLATE encoder.
@@ -31,27 +31,38 @@ public type mutable DeflateEncoder[W: Writer];
 
 /// Stable compression failure classifications.
 public type sendable CompressionErrorKind {
-    InvalidOptions(),
-    /// The requested compression backend is unavailable on this platform.
+    /// The requested platform does not provide this format.
     Unsupported(),
+    /// A codec backend or operation failed.
     Backend(),
+    /// The compressed bytes violate their format.
     InvalidData(),
+    /// The compressed stream ended before its required terminator.
     Truncated(),
+    /// Decoding exceeded its configured output ceiling.
     DecodedLimit(),
+    /// The operation is not valid in the stream's current lifecycle state.
     Lifecycle(),
+    /// An underlying Reader or Writer failed.
     Io(),
 };
 
 /// A compression or decompression failure with a stable category.
 public type sendable CompressionError;
 
-/// Compression levels exposed as stable, backend-independent choices.
-public type sendable CompressionLevel {
+/// Stable categories available for matching an opaque compression level.
+public type sendable CompressionLevelKind {
     Fastest(),
     Default(),
     Best(),
-    Fixed(value: Int),
+    Fixed(),
 };
+
+/// An opaque, validated RFC 1951 compression level.
+///
+/// Named policies preserve their semantic meaning while fixed levels expose
+/// a validated 0 through 9 setting.
+public type sendable CompressionLevel;
 
 /// Immutable encoder policy.
 public type sendable CompressionOptions;
@@ -62,135 +73,204 @@ public type sendable DecompressionOptions;
 
 ## Given Implementations
 ```koral
-/// Construct gzip decoders and inspect or release their position.
+/// Construct, inspect, and finish streaming gzip decoders.
 given[R: Reader] GzipDecoder[R] {
-    /// Create a gzip decoder with an explicit validated decoder policy.
+    /// Create a gzip decoder without consuming input.
+    ///
+    /// Format, checksum, I/O, truncation, and output-limit failures are
+    /// reported by later reads or `finish`.
     public new(from: R, options: DecompressionOptions =): Result[GzipDecoder[R]];
-    /// Return compressed bytes consumed from the wrapped Reader.
+    /// Return the compressed bytes consumed from the wrapped reader.
     public position(self): Int;
-    /// Return decoded bytes delivered by the stream so far.
+    /// Return the decoded bytes produced from the stream so far.
     public decoded_position(self): Int;
-    /// Drain and validate the complete gzip stream, including its trailer.
+    /// Drain and validate the remaining gzip stream, including its trailer.
+    ///
+    /// Returns success only after complete end-of-stream and CRC/size checks.
+    /// Format, limit, truncation, and I/O failures are returned without
+    /// unwrapping the underlying reader.
     public finish(self): Result[Void];
-    /// Finish validation and return the wrapped Reader.
+    /// Finish validation, then detach and return the wrapped reader.
+    ///
+    /// On any decoding failure, return the error and leave the reader owned.
     public into_inner(self): Result[R];
 };
 
-/// Decode gzip input through the standard Reader boundary.
+/// Read decoded gzip bytes through the standard Reader interface.
 given[R: Reader] GzipDecoder[R]: Reader {
-    /// Read decoded gzip bytes, preserving terminal format errors.
+    /// Return up to the requested number of decoded bytes.
+    ///
+    /// Returns zero after valid EOF; terminal format, checksum, truncation,
+    /// output-limit, or source I/O failures are returned as errors.
     public read(self, into: []mutable UInt8 =): Result[Int];
 };
 
-/// Construct zlib/DEFLATE decoders and inspect or release their position.
+/// Construct, inspect, and finish streaming zlib/DEFLATE decoders.
 given[R: Reader] DeflateDecoder[R] {
-    /// Create a zlib/DEFLATE decoder with an explicit validated decoder policy.
+    /// Create a zlib-wrapped DEFLATE decoder without consuming input.
+    ///
+    /// Format, checksum, I/O, truncation, and output-limit failures are
+    /// reported by later reads or `finish`.
     public new(from: R, options: DecompressionOptions =): Result[DeflateDecoder[R]];
-    /// Return compressed bytes consumed from the wrapped Reader.
+    /// Return the compressed bytes consumed from the wrapped reader.
     public position(self): Int;
-    /// Return decoded bytes delivered by the stream so far.
+    /// Return the decoded bytes produced from the stream so far.
     public decoded_position(self): Int;
-    /// Drain and validate the complete zlib/DEFLATE stream, including its trailer.
+    /// Drain and validate the remaining stream, including its Adler-32 trailer.
+    ///
+    /// Returns success only after complete end-of-stream and checksum checks.
+    /// Format, limit, truncation, and I/O failures are returned without
+    /// unwrapping the underlying reader.
     public finish(self): Result[Void];
-    /// Finish validation and return the wrapped Reader.
+    /// Finish validation, then detach and return the wrapped reader.
+    ///
+    /// On any decoding failure, return the error and leave the reader owned.
     public into_inner(self): Result[R];
 };
 
-/// Decode zlib/DEFLATE input through the standard Reader boundary.
+/// Read decoded zlib/DEFLATE bytes through the standard Reader interface.
 given[R: Reader] DeflateDecoder[R]: Reader {
-    /// Read decoded zlib/DEFLATE bytes, preserving terminal format errors.
+    /// Return up to the requested number of decoded bytes.
+    ///
+    /// Returns zero after valid EOF; terminal format, checksum, truncation,
+    /// output-limit, or source I/O failures are returned as errors.
     public read(self, into: []mutable UInt8 =): Result[Int];
 };
 
-/// Construct and finalize gzip encoders.
+/// Construct and finalize streaming gzip encoders.
 given[W: Writer] GzipEncoder[W] {
-    /// Create a gzip encoder with an explicit validated encoder policy.
+    /// Create an encoder that writes an RFC 1952 stream into `into`.
+    ///
+    /// Returns the encoder on success. Actual output failures are reported by
+    /// later writes, flushes, or `finish`, and remain remembered.
     public new(into: W, options: CompressionOptions =): Result[GzipEncoder[W]];
-    /// Return original, uncompressed bytes accepted so far.
+    /// Return the number of uncompressed bytes accepted by `write`.
     public position(self): Int;
-    /// Emit the gzip trailer and flush the wrapped Writer.
+    /// Emit the final DEFLATE block and gzip trailer, then flush the writer.
+    ///
+    /// This is idempotent after success. After finishing, writes fail with
+    /// `Lifecycle`; I/O and codec failures are returned and remembered.
     public finish(self): Result[Void];
-    /// Finish and return the wrapped Writer.
+    /// Finish and flush the stream, then detach and return the wrapped writer.
+    ///
+    /// On failure the writer remains owned and the error is remembered.
     public into_inner(self): Result[W];
 };
 
-/// Expose gzip encoding through the standard Writer boundary.
+/// Write and flush gzip payload bytes through the standard Writer interface.
 given[W: Writer] GzipEncoder[W]: Writer {
-    /// Write and encode uncompressed bytes.
+    /// Accept all source bytes or return the remembered compression/I/O error.
     public write(self, from: []UInt8 =): Result[Int];
-    /// Flush complete compressed data without finishing the stream.
+    /// Render complete pending stored blocks and flush without finishing.
     public flush(self): Result[Void];
 };
 
-/// Finish an unfinished gzip stream when no caller remains to report errors.
+/// Release a gzip encoder without implicitly completing its stream.
 given[W: Writer] GzipEncoder[W]: Drop {};
 
-/// Construct and finalize zlib/DEFLATE encoders.
+/// Construct and finalize streaming zlib-wrapped DEFLATE encoders.
 given[W: Writer] DeflateEncoder[W] {
-    /// Create a zlib/DEFLATE encoder with an explicit validated encoder policy.
+    /// Create an encoder that writes an RFC 1950 stream into `into`.
+    ///
+    /// Returns the encoder on success. Actual output failures are reported by
+    /// later writes, flushes, or `finish`, and remain remembered.
     public new(into: W, options: CompressionOptions =): Result[DeflateEncoder[W]];
-    /// Return original, uncompressed bytes accepted so far.
+    /// Return the number of uncompressed bytes accepted by `write`.
     public position(self): Int;
-    /// Emit the zlib trailer and flush the wrapped Writer.
+    /// Emit the final DEFLATE block and Adler-32 trailer, then flush.
+    ///
+    /// This is idempotent after success. After finishing, writes fail with
+    /// `Lifecycle`; I/O and codec failures are returned and remembered.
     public finish(self): Result[Void];
-    /// Finish and return the wrapped Writer.
+    /// Finish and flush the stream, then detach and return the wrapped writer.
+    ///
+    /// On failure the writer remains owned and the error is remembered.
     public into_inner(self): Result[W];
 };
 
-/// Expose zlib/DEFLATE encoding through the standard Writer boundary.
+/// Write and flush zlib payload bytes through the standard Writer interface.
 given[W: Writer] DeflateEncoder[W]: Writer {
-    /// Write and encode uncompressed bytes.
+    /// Accept all source bytes or return the remembered compression/I/O error.
     public write(self, from: []UInt8 =): Result[Int];
-    /// Flush complete compressed data without finishing the stream.
+    /// Render complete pending stored blocks and flush without finishing.
     public flush(self): Result[Void];
 };
 
-/// Finish an unfinished DEFLATE stream when no caller remains to report errors.
+/// Release a zlib encoder without implicitly completing its stream.
 given[W: Writer] DeflateEncoder[W]: Drop {};
 
-/// Expose compression diagnostics through the standard Error interface.
+/// Expose compression diagnostics through the standard error interface.
 given CompressionError: Error {
-    /// Render operation and diagnostic detail as one message.
+    /// Return the operation name followed by the format- or I/O-specific detail.
     public message(self): String;
-    /// Return the wrapped I/O cause when present.
+    /// Return the wrapped I/O source, or no source for codec and lifecycle errors.
     public source(self): Option[Error];
 };
 
-/// Read compression failure details.
+/// Inspect the stable fields of a compression failure.
 given CompressionError {
     /// Return the stable failure classification.
     public kind(self): CompressionErrorKind;
-    /// Return the failed compression operation.
+    /// Return the operation that detected the failure.
     public operation(self): String;
-    /// Return the backend- or format-specific detail.
+    /// Return the format-specific diagnostic detail.
     public detail(self): String;
 };
 
-/// Build immutable encoder policies.
-given CompressionOptions {
-    /// Use a validated level and bounded 16 KiB working buffer by default.
-    public new(level: CompressionLevel = CompressionLevel.Default(), buffer_size: Int = 16384): Result[CompressionOptions];
-    /// Return the configured compression level.
-    public level(self): CompressionLevel;
-    /// Return the internal I/O buffer size.
-    public buffer_size(self): Int;
-    /// Select a compression level.
-    public with_level(self, level: CompressionLevel): Result[CompressionOptions];
-    /// Set the internal I/O buffer size. The minimum is one byte.
-    public with_buffer_size(self, bytes: Int): Result[CompressionOptions];
+/// Construct and inspect opaque compression levels.
+given CompressionLevel {
+    /// Prefer compression speed.
+    public fastest(): CompressionLevel;
+    /// Use the balanced default policy.
+    public default(): CompressionLevel;
+    /// Prefer compression ratio.
+    public best(): CompressionLevel;
+    /// Use an exact validated level from 0 through 9.
+    public fixed(value: Int): CompressionLevel;
+    /// Return the stable policy category without exposing associated storage.
+    public kind(self): CompressionLevelKind;
+    /// Return the validated numeric level used by the encoder.
+    public level(self): Int;
 };
 
-/// Build immutable decoder policies.
-given DecompressionOptions {
-    /// Decode with an Int-sized byte ceiling and 16 KiB working buffers.
-    public new(max_output_bytes: Int =, buffer_size: Int = 16384): Result[DecompressionOptions];
-    /// Return the decoded-byte ceiling.
-    public max_output_bytes(self): Int;
-    /// Return the internal I/O buffer size.
+/// Construct and update immutable encoder policies.
+given CompressionOptions {
+    /// Return default-level options with the requested bounded input buffer.
+    ///
+    /// The default buffer is 16 KiB. A non-positive buffer size is a
+    /// programmer error and panics.
+    public new(buffer_size: Int = 16384): CompressionOptions;
+    /// Return the validated compression level.
+    public level(self): CompressionLevel;
+    /// Return the maximum pending input-block size in bytes.
     public buffer_size(self): Int;
-    /// Bound decoded bytes; use zero to permit only the empty stream.
-    public with_max_output_bytes(self, bytes: Int): Result[DecompressionOptions];
-    /// Set the internal I/O buffer size. The minimum is one byte.
-    public with_buffer_size(self, bytes: Int): Result[DecompressionOptions];
+    /// Return equivalent options using the supplied validated level.
+    public with_level(self, level: CompressionLevel): CompressionOptions;
+    /// Return equivalent options with the given positive input-buffer size.
+    ///
+    /// A non-positive size is a programmer error and panics.
+    public with_buffer_size(self, bytes: Int): CompressionOptions;
+};
+
+/// Construct and update immutable decoder policies.
+given DecompressionOptions {
+    /// Return options with a finite 64 MiB output ceiling and 16 KiB buffers.
+    ///
+    /// The ceiling matches the adjacent HTTP decompression default. A negative
+    /// ceiling or non-positive buffer size is a programmer error and panics.
+    public new(max_output_bytes: Int = 67108864, buffer_size: Int = 16384): DecompressionOptions;
+    /// Return the decoded-byte ceiling enforced across the whole stream.
+    public max_output_bytes(self): Int;
+    /// Return the bounded input and decoded working-buffer size.
+    public buffer_size(self): Int;
+    /// Return equivalent options with the given decoded-byte ceiling.
+    ///
+    /// Zero permits only an empty stream. A negative ceiling is a programmer
+    /// error and panics.
+    public with_max_output_bytes(self, bytes: Int): DecompressionOptions;
+    /// Return equivalent options with the given positive working-buffer size.
+    ///
+    /// A non-positive size is a programmer error and panics.
+    public with_buffer_size(self, bytes: Int): DecompressionOptions;
 };
 ```

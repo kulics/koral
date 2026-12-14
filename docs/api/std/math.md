@@ -312,15 +312,13 @@ given BigInt {
     /// Construct a `BigInt` from an unsigned `UInt`.
     public from_uint(value: UInt): BigInt;
     /// Convert this value to an `Int`, returning `None` when it is out of range.
-    public as_int(self): Option[Int];
+    public to_int(self): Option[Int];
     /// Convert this value to a `UInt`, returning `None` for negatives or overflow.
-    public as_uint(self): Option[UInt];
+    public to_uint(self): Option[UInt];
     /// Return -1, 0, or 1 according to the sign.
     public signum(self): Int;
     /// Return the number of bits in the absolute value, or zero for zero.
     public bit_length(self): UInt;
-    /// Return this value in radix `radix` (2..36), using lowercase digits.
-    public to_string_radix(self, radix: UInt): Result[String];
 };
 
 /// Equality for arbitrary-precision integers.
@@ -461,6 +459,14 @@ given BigInt: RadixParseable {
 given BigInt: ToString {
     /// Return the canonical lowercase decimal representation.
     public to_string(self): String;
+};
+
+/// Integer formatting for arbitrary-precision values.
+given BigInt: Formattable {
+    /// Format with the integer subset of the Python-style format mini-language.
+    /// Type characters `b`, `o`, `d`, `x`, and `X` select binary through
+    /// hexadecimal output. Invalid specifications and precision panic.
+    public format(self, spec: String): String;
 };
 
 /// `Numeric` for `Float64`: absolute value by clearing the sign bit.

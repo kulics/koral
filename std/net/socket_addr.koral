@@ -191,8 +191,9 @@ given SocketAddr {
         return Result[UInt16].Ok(UInt16(value));
     };
 
-    /// Convert a SocketAddr to a sockaddr_in (16 bytes) or sockaddr_in6 (28 bytes) byte array.
-    /// Used by the FFI layer for bind/connect/sendto operations.
+    /// Convert a SocketAddr to an owned read-only sockaddr_in (16 bytes) or
+    /// sockaddr_in6 (28 bytes) window. Used by the FFI layer for
+    /// bind/connect/sendto operations.
     ///
     /// IPv4 sockaddr_in layout (16 bytes):
     ///   [0..1]  = sin_family (AF_INET = 2, little-endian on most platforms)
@@ -206,7 +207,7 @@ given SocketAddr {
     ///   [4..7]  = sin6_flowinfo (zeros)
     ///   [8..23] = sin6_addr (16 bytes, network byte order)
     ///   [24..27] = sin6_scope_id (zone mapped to an interface index)
-    public to_sockaddr_bytes(self): List[UInt8] = {
+    public to_sockaddr_bytes(self): []UInt8 = {
         when self.addr in {
             .V4(v4) then {
                 let mutable buf = List[UInt8].new(capacity = 16);
@@ -230,7 +231,7 @@ given SocketAddr {
                     buf.push(UInt8(0));
                     i += 1;
                 };
-                return buf;
+                return buf.into_slice();
             },
             .V6(v6) then {
                 let mutable buf = List[UInt8].new(capacity = 28);
@@ -262,7 +263,7 @@ given SocketAddr {
                 buf.push(UInt8(((scope >> 8) & 255)));
                 buf.push(UInt8(((scope >> 16) & 255)));
                 buf.push(UInt8(((scope >> 24) & 255)));
-                return buf;
+                return buf.into_slice();
             },
         };
     };

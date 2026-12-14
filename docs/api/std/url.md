@@ -14,22 +14,22 @@ Import the module with `using "std/url" { ... };`.
 /// Percent-encode text for a URL component. The unreserved set passes
 /// through untouched, as does anything named in `safe`; every other byte
 /// becomes `%XX` (uppercase hex).
-public let percent_encode(s: String, safe: String = ""): String;
+public let encode_percent(s: String, safe: String = ""): String;
 
 /// Decode percent-escapes back into text (pure RFC 3986: `+` stays `+`).
 /// A `%` not followed by two hex digits is an error, and so are decoded
 /// bytes that are not UTF-8; the message says which and where.
-public let percent_decode(s: String): Result[String];
+public let decode_percent(s: String): Result[String];
 
 /// Parse a query string (`a=1&b=2&b=3`) into a map. Splits on `&` then the
 /// first `=`; both sides unescape (form flavor: `+` is a space); a repeated
 /// key collects values in order. A pair with no `=` has an empty value.
-public let parse_query(s: String): Result[Dict[String, List[String]]];
+public let parse_url_query(s: String): Result[Dict[String, List[String]]];
 
 /// Render a query map as `a=1&b=2&b=3`. One `k=v` per value, keys in sorted
 /// order (deterministic -- `Dict` iteration order is not stable). Keys and
 /// values escape with the query flavor; the text carries no leading `?`.
-public let to_query(query: Dict[String, List[String]]): String;
+public let to_url_query(query: Dict[String, List[String]]): String;
 
 /// Convert a domain name to its DNS ASCII (Punycode) form.
 ///
@@ -82,15 +82,16 @@ public type sendable IdnaErrorKind {
 public type sendable IdnaError;
 
 /// A URL text decoding failure at an input byte offset.
-public type sendable UrlError(public detail: String, public position: Int);
+public type sendable UrlError;
 
-/// A host in a parsed URL. DNS names stay as text; IP literals are stored in
-/// their typed net representation so IPv6 rendering and zone handling are
-/// never re-parsed by consumers.
-public type sendable UrlHost {
-    Name(value: String),
-    Ip(value: IpAddr),
+/// Stable categories available for matching an opaque URL host.
+public type sendable UrlHostKind {
+    Name(),
+    Ip(),
 };
+
+/// An opaque validated URL host.
+public type sendable UrlHost;
 
 /// The optional authority portion of a URL, including an explicit empty
 /// authority (`scheme://`) and parsed or constructed userinfo, host, and port.
@@ -166,7 +167,7 @@ given UrlHost {
     ///
     /// Name values are decoded explicitly; IP values are rendered in their
     /// existing typed textual form.
-    public unicode_name(self): Result[String];
+    public to_unicode_name(self): Result[String];
 };
 
 /// Construct and inspect an RFC 3986 authority value.
@@ -185,6 +186,26 @@ given UrlAuthority {
     public password(self): Option[String];
     /// Return the serialized userinfo component without the trailing `@`.
     public userinfo(self): Option[String];
+};
+
+/// Construct and inspect opaque URL hosts.
+given UrlHost {
+    /// Construct a validated registered-name host.
+    public name(name: String): Result[UrlHost];
+    /// Construct a host from a typed IP address.
+    public ip(address: IpAddr): UrlHost;
+    /// Return the registered name, when this host is a name.
+    public as_name(self): Option[String];
+    /// Return the typed IP address, when this host is an IP literal.
+    public as_ip(self): Option[IpAddr];
+    /// Return the stable category without exposing stored host data.
+    public kind(self): UrlHostKind;
+};
+
+/// Parse a host component into its validated opaque value.
+given UrlHost: Parseable {
+    /// Parse an IP literal or registered-name host.
+    public parse(text: String): Result[UrlHost];
 };
 
 /// Render a URL host, adding brackets and RFC 6874 escaping for IPv6 zones.
@@ -209,6 +230,14 @@ given Url: ToString {
 given Url: Eq {
     /// Return whether two URLs have identical stored components.
     public equals(self, other: Url): Bool;
+};
+
+/// Inspect URL decoding diagnostics.
+given UrlError {
+    /// Return the codec diagnostic.
+    public detail(self): String;
+    /// Return the input byte offset.
+    public position(self): Int;
 };
 
 /// Exposes UrlError through the standard error surface.

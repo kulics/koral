@@ -42,7 +42,7 @@ type FailingBase64Writer();
 
 given FailingBase64Writer: Writer {
     public write(self, from: []UInt8 =): Result[Int] =
-        Result[Int].Error(IoError.Other("base64 sink failed"));
+        Result[Int].Error(IoError.other("base64 sink failed"));
 
     public flush(self): Result[Void] = Result[Void].Ok({});
 };
@@ -94,14 +94,14 @@ let encode_url(source: List[UInt8], padding: Bool, step: Int): String = {
     return storage.try_to_string().unwrap();
 };
 
-let decode_standard(text: String, chunk: Int): List[UInt8] = {
+let decode_standard(text: String, chunk: Int): []UInt8 = {
     let decoder = Base64Decoder[ShortReader].new(
         ShortReader(bytes_from_string(text), 0, chunk),
     );
     return decoder.read_all().unwrap();
 };
 
-let decode_url(text: String, chunk: Int): List[UInt8] = {
+let decode_url(text: String, chunk: Int): []UInt8 = {
     let decoder = Base64Decoder[ShortReader].new_url(
         ShortReader(bytes_from_string(text), 0, chunk),
     );
@@ -120,7 +120,7 @@ let main(): Int = {
             "standard stream output",
         );
         let decoded = decode_standard(standard, length % 7 + 1);
-        assert(decoded == source, "standard stream round trip");
+        assert(decoded.to_list() == source, "standard stream round trip");
     };
     println("base64 stream standard ok");
 
@@ -141,8 +141,14 @@ let main(): Int = {
             ),
             "url raw stream output",
         );
-        assert(decode_url(padded, length % 5 + 1) == source, "url padded round trip");
-        assert(decode_url(raw, length % 6 + 1) == source, "url raw round trip");
+        assert(
+            decode_url(padded, length % 5 + 1).to_list() == source,
+            "url padded round trip",
+        );
+        assert(
+            decode_url(raw, length % 6 + 1).to_list() == source,
+            "url raw round trip",
+        );
     };
     println("base64 stream url ok");
 
@@ -161,6 +167,15 @@ let main(): Int = {
         .Ok(_) then assert(false, "write after finish"),
         .Error(_) then {},
     };
+    let pending_storage = ByteBuffer.new();
+    {
+        let dropping = Base64Encoder[ShortWriter].new_url(
+            ShortWriter(pending_storage, 1),
+            padding = false,
+        );
+        dropping.write(from = "f".as_bytes()).unwrap();
+    };
+    assert(pending_storage.try_to_string().unwrap() == "", "drop withholds raw tail");
     println("base64 stream lifecycle ok");
 
     let bad_std = Base64Decoder[ShortReader].new(
@@ -181,7 +196,7 @@ let main(): Int = {
         .Error(e) then assert(e.message().contains("offset 1"), "malformed URL position"),
     };
     let prefix = Base64Decoder[ShortReader].new(
-        ShortReader(bytes_from_string("QUJD!!!!"), 0, 8),
+        ShortReader(bytes_from_string("QUJD!!!!TAIL"), 0, 12),
     );
     let prefix_buffer = make_bytes(4);
     assert(prefix.read(into = prefix_buffer).unwrap() == 3, "valid base64 prefix");
@@ -189,12 +204,27 @@ let main(): Int = {
         .Ok(_) then assert(false, "terminal base64 error hidden"),
         .Error(e) then assert(e.message().contains("offset 4"), "deferred base64 error"),
     };
+    let prefix_parts = prefix.into_parts();
+    assert(
+        prefix_parts.second == bytes_from_string("!!!!TAIL"),
+        "base64 parts recover invalid quartet and read-ahead",
+    );
+    assert(prefix_parts.first.read_all().unwrap().count() == 0, "base64 parts EOF");
     let failed_encoder = Base64Encoder[FailingBase64Writer].new(FailingBase64Writer());
     assert(
         failed_encoder.write(from = "abc".as_bytes()).is_error(),
         "base64 write failure",
     );
     assert(failed_encoder.flush().is_error(), "base64 flush remembers failure");
+    let owned = Base64Decoder[ShortReader].new(
+        ShortReader(bytes_from_string("QUJDREVG"), 0, 8),
+    );
+    let one = make_bytes(3);
+    assert(owned.read(into = one).unwrap() == 3, "owned base64 prefix");
+    assert(owned.into_inner().is_error(), "base64 buffered output blocks inner");
+    let owned_parts = owned.into_parts();
+    assert(owned_parts.second == bytes_from_string("DEF"), "base64 parts recover output");
+    assert(owned_parts.first.read_all().unwrap().count() == 0, "base64 parts reader");
     println("base64 stream errors ok");
     return 0;
 };

@@ -503,6 +503,11 @@ int __koral_tls_session_cache_clear(uint64_t cache_id) {
     return -1;
 }
 
+int __koral_tls_session_cache_free(uint64_t cache_id) {
+    (void)cache_id;
+    return 0;
+}
+
 int __koral_tls_last_global_error(char *out, size_t capacity) {
     size_t length = bounded_string_length(
         koral_tls_global_error,

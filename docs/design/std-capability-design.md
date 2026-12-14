@@ -23,7 +23,8 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 - P0 API-1 至 P0.6 已完成：系统错误统一、泛型 `Task[T]` / `Thread[T]`、
   `TaskScope`、`std/testing`、`std/cli`、codec 契约审计、文档与验证治理。
 - `std/io.Reader.read_all_limited(max_bytes:)` 提供统一的有界读取语义：超过限额返回
-  `IoError.LimitExceeded`，source error 原样传播，helper 不关闭 caller-owned Reader。
+  `IoError.limit_exceeded(max_bytes)`，source error 原样传播，helper 不关闭
+  caller-owned Reader。
 - `std/url`、`std/tls`、`std/http`、`std/json`、`std/log`、`std/crypto` 与 `std/mime`
   的 P1/A-B 主干已实施；原始公开 API 设计继续记录在
   [`p1-network-api-design.md`](p1-network-api-design.md)，实施/验收细节记录在
@@ -380,7 +381,8 @@ API 审核结果；实施已按独立小批次完成并继续通过 API stabiliz
 
 1. **`std/io` / deadline transport**
    - `Reader.read_all_limited` 固定读 `max_bytes + 1`（可行时），超限返回
-     `IoError.LimitExceeded`，wrapped Reader error 原样返回且不接管 close。
+     `IoError.limit_exceeded(max_bytes)`，wrapped Reader error 原样返回且不接管
+     close。
    - deadline DNS 从 `HttpClient.send` 建立单一绝对 deadline；剩余时间传递给
      DNS、connect、TLS、socket read/write 和 response body。
 
@@ -443,7 +445,7 @@ API 审核结果；实施已按独立小批次完成并继续通过 API stabiliz
 
 7. **`std/crypto`**
    - immutable `Digest`、streaming `Sha256`、单次 `sha256` / `hmac_sha256`、
-     `sha256_reader` 与 `constant_time_equal` 已实施。
+     `sha256_from_reader` 与 `constant_time_equal` 已实施。
    - SHA-256/HMAC 使用 macOS CommonCrypto、Linux OpenSSL、Windows BCrypt/CNG；
      safe random 继续只由 `std/rand.secure_random` 提供。
 
@@ -495,7 +497,7 @@ P1 原始范围与后续补充能力按当前实现收口如下；post-P1 能力
 | HTTPS JSON client | 已满足 | `HttpClient` 已组合 deadline DNS、TLS client、HTTP body 与 JSON streaming |
 | 并发 HTTP server + 结构化日志 | 已满足 | `HttpServer` / `HttpRouter` 已提供并发 HTTP/1.1 服务，日志字段由 handler 显式传入 |
 | HTTP redirect response | 已满足 | `HttpResponse.redirect` 可构造合法 Location/3xx response |
-| HTTP client 自动 redirect | 已实施（post-P1） | `RedirectPolicy` 固定 Disabled / SameOrigin / CrossOrigin、body replay 与 secret stripping |
+| HTTP client 自动 redirect | 已实施（post-P1） | `HttpRedirectPolicy` 固定 Disabled / SameOrigin / CrossOrigin、body replay 与 secret stripping |
 | Cookie / Set-Cookie value | 已实施（归属调整） | canonical type 与唯一 parser 归 `std/http`；`std/mime` 不再重复导出 |
 | CookieJar / 自动读写 cookie | 已实施（post-P1） | bounded jar、domain/path/secure/expiry/SameSite、显式 site URL |
 | gzip/deflate HTTP decoding | 已实施（post-P1） | `std/compress` streaming codec 与 explicit-opt-in HTTP decoding |

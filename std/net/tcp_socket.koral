@@ -86,7 +86,7 @@ given TcpSocket {
         let addr_bytes = addr.to_sockaddr_bytes();
         let addr_len = UInt32(addr_bytes.count());
         let connect_result =
-            unsafe { __koral_socket_connect(fd, addr_bytes.borrow_ptr(), addr_len) };
+            unsafe { __koral_socket_connect(fd, addr_bytes.elements(), addr_len) };
         if connect_result != 0 then {
             let error = system_error_from_socket(
                 operation = "connect TCP socket",
@@ -110,12 +110,12 @@ given TcpSocket {
         timeout: Duration =,
     ): Result[Option[TcpSocket]] = {
         if timeout.as_milliseconds() < 0 then {
-            return Result[Option[TcpSocket]].Error(IoError.Other("try_connect negative timeout"));
+            return Result[Option[TcpSocket]].Error(IoError.other("try_connect negative timeout"));
         };
         let addr = when addr.to_socket_addr() in {
             .Ok(value) then value,
             .Error(_) then {
-                return Result[Option[TcpSocket]].Error(IoError.Other("invalid socket address"));
+                return Result[Option[TcpSocket]].Error(IoError.other("invalid socket address"));
             },
         };
         // Determine address family from SocketAddr
@@ -140,7 +140,7 @@ given TcpSocket {
         let connect_result = unsafe {
             __koral_socket_connect_timeout(
                 fd,
-                addr_bytes.borrow_ptr(),
+                addr_bytes.elements(),
                 addr_len,
                 timeout.as_milliseconds(),
             )
@@ -289,7 +289,8 @@ given TcpSocket {
 
     /// Read a raw socket option (getsockopt 逃生门). `level` and `option` are
     /// platform constants;两个同型 Int 全命名（`level =`/`option =`）防互换。
-    public socket_option(self, level: Int =, option: Int =): Result[List[UInt8]] = {
+    /// The result is an owned read-only snapshot of the platform byte value.
+    public socket_option(self, level: Int =, option: Int =): Result[[]UInt8] = {
         let opt_buf = unsafe { alloc_memory[UInt8](256) };
         defer unsafe { dealloc_memory(opt_buf) };
         let mutable opt_len: UInt32 = UInt32(256);
@@ -303,7 +304,7 @@ given TcpSocket {
             )
         };
         if result != 0 then {
-            return Result[List[UInt8]].Error(system_error_from_socket(
+            return Result[[]UInt8].Error(system_error_from_socket(
                 operation = "get socket option",
                 subject = Option[String].Some("fd \(self.sock_fd)"),
             ));
@@ -314,7 +315,7 @@ given TcpSocket {
             out.push(unsafe { (opt_buf + i)[0] });
             i += 1;
         };
-        return Result[List[UInt8]].Ok(out);
+        return Result[[]UInt8].Ok(out.into_slice());
     };
 
     /// Write a raw socket option (setsockopt 逃生门). 全命名参数（`level =`/
@@ -638,7 +639,7 @@ given TcpSocket: Reader {
                 subject = Option[String].Some("fd \(self.sock_fd)"),
             );
             if error.kind() is .TimedOut() then {
-                return Result[Int].Error(IoError.TimedOut());
+                return Result[Int].Error(IoError.timed_out());
             };
             return Result[Int].Error(error);
         };
@@ -665,7 +666,7 @@ given TcpSocket: Writer {
                 subject = Option[String].Some("fd \(self.sock_fd)"),
             );
             if error.kind() is .TimedOut() then {
-                return Result[Int].Error(IoError.TimedOut());
+                return Result[Int].Error(IoError.timed_out());
             };
             return Result[Int].Error(error);
         };

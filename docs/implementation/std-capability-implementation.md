@@ -53,7 +53,8 @@ response body 一次性持有：body 耗尽后回池，未耗尽时 `close` 或 
 
 `HttpBody.from_bytes` 接受借用 slice 并在内部复制；限额读取改由
 `std/io.Reader.read_all_limited` 提供，超限返回显式
-`IoError.LimitExceeded`，source error 原样传播，helper 不接管 close。
+kind 为 `IoErrorKind.LimitExceeded` 的 `IoError`，source error 原样传播，
+helper 不接管 close。
 response factory 位于 `HttpResponse`：`error`、`not_found`、`redirect`。
 
 server 公开 mutable `HttpServerRequest`（peer、monotonic request id、
@@ -66,11 +67,10 @@ body 保持为一次性 Reader；未消费完 body 的连接不会复用。respo
 连接。`shutdown` 停止 accept，先中断空闲连接，再在总 timeout 内等待在途请求。
 server 的 request timeout 覆盖 std 拥有的 header/body/response I/O；同步
 handler 与任意 foreign Reader 进入调用后不可被抢占，只有调用返回后才能
-检查 deadline。
+检查 deadline。middleware 的 `use` 直接返回 `Void`。
 
-独立 `HttpRouter` 保留 exact literal path 的 `route` / `route_any`，并新增
-`HttpRoutePattern` 的 `:param`、terminal `*wildcard`、`route_pattern` /
-`route_any_pattern`。pattern string 由注册入口解析并实现 `ToString`；route
+独立 `HttpRouter` 的 `route` / `route_any` 同时支持 exact literal path、
+`HttpRoutePattern` 的 `:param` 和 terminal `*wildcard`。pattern string 由注册入口解析并实现 `ToString`；route
 match 参数表保持 protected，handler 只能通过 immutable accessor 读取按 URL
 component 解码的结果；exact > param > wildcard。`HttpMiddleware` 接收 next
 handler 与 request 并返回 `Result[HttpResponse]`，`use` 返回 `Result[Void]`，
@@ -84,17 +84,17 @@ DNS helper 采用后台 OS-thread resolver；系统 `getaddrinfo` 尚不可取�
 只保证调用方停止等待。HTTPS 通过既有 `TlsConnector` 和 `TcpSocket` transport，
 强制 ALPN `http/1.1`，不增加绕过证书验证的配置。
 
-`std/compress` 提供 streaming gzip 与 zlib-wrapped DEFLATE Reader/Writer。
-codec 构造统一返回 `Result`，`CompressionLevel.Fixed` 与 decoder output/buffer
-limit 的非法值归类为 `InvalidOptions`；Windows 缺少 zlib 时返回
-`Unsupported`。HTTP response decompression 为 client 的 explicit opt-in：启用后
+`std/compress` 提供自举实现的 streaming gzip 与 zlib-wrapped DEFLATE Reader/Writer。
+codec 构造和配置保持不透明，非法 level、buffer 和 output limit 属于调用方
+编程错误并 panic。HTTP response decompression 为 client 的 explicit opt-in：启用后
 自动协商 gzip/deflate、按 Content-Encoding 逆序解码，并在所有层完成后的总输出
 上限处停止；默认不发送自动 `Accept-Encoding`。
 
 client 的 redirect 默认 `Disabled`；same-origin / explicit cross-origin policy
 带 hop limit，cross-origin 时移除 Authorization、Cookie 等敏感字段，非 replayable
 body 的 307/308 返回 typed redirect error。`CookieJar` 接受已解析的 `SetCookie`
-并提供 `store_from_headers`、per-domain / total eviction 与 site URL 感知选择。
+并提供 `store_from_headers` / `store_from_response`、per-domain / total eviction
+与 site URL 感知选择。
 `Cookie` / `SetCookie` 的 declaration、唯一 parser 与 storage normalization 归
 `std/http` 所有，`std/mime` 不再复制或导出 cookie parser；原 MIME cookie
 调用方显式改为 `using "std/http" { Cookie, SetCookie };`。
@@ -115,18 +115,19 @@ number 内部）都不改变结果；输入只保留有界 read-ahead、当前 t
 decoder `next` 返回容器/field/scalar token，`decode_value` 只构造当前根值，
 `finish` 校验未闭合结构、空输入和尾随字符。depth、总输入 bytes 与解码后的
 string/field UTF-8 bytes 可分别限制。所有 JSON/domain failure 都是
-`JsonError(detail, position)`，position 为原始输入 UTF-8 byte offset；
+opaque `JsonError`（通过 `detail()` / `position()` 访问），position 为原始输入
+UTF-8 byte offset；
 wrapped Reader 的错误原样返回并保留原始 `Error`。
 
 encoder 严格校验 root、array separator、object field/value 与 container close
-状态；`write_value` 继续使用 canonical object-key order。token/value 输出循环
+状态；`encode_value` 继续使用 canonical object-key order。token/value 输出循环
 处理短写，`finish` 验证结构后 flush，`into_inner` finish 后移交 writer。
 wrapped Writer 错误原样返回。成功 `finish` 可重复调用，完成状态不能再写；
-未显式 finish 的 encoder 在 `Drop` 时完成，incomplete stream 或 flush failure
+`Drop` 只 flush 已渲染的 bytes，不生成新内容也不调用 `finish`；flush failure
 在无人可接收错误时 panic，避免静默截断。
 
-2026-12-13 API stabilization：`JsonNumber.from_float` 改为
-`Result[JsonNumber]`，拒绝 NaN/±Inf；整树与 streaming parser 均以 token 起点的
+2026-12-13 API stabilization：`JsonNumber.from_float` 对 NaN/±Inf panic；
+整树与 streaming parser 均以 token 起点的
 `JsonError` 拒绝 conversion 结果为非有限 `Float64` 的 number。精确整数域为
 `Int.min..UInt.max`；其外整数与 fraction/exponent 使用 binary64 correct
 rounding，有限浮点范围为 ±1.7976931348623157e308、最小非零幅度为
@@ -144,7 +145,8 @@ read/write、原始 IO error、finish/idempotence/into_inner/Drop semantics。
 
 `std/toml` 提供窄的 whole-document API：immutable `TomlValue`、
 validated `TomlDateTime`、结构化 `TomlError` / `TomlErrorKind`、immutable
-`TomlOptions` 与 `parse_toml` / `parse_with_options` / `to_toml`。公开构造或
+`TomlOptions` 与 `TomlValue.parse_with_options` / `Parseable.parse` /
+`ToString`。公开构造或
 解析可能失败的配置与日期时间只通过 `Result` 入口；错误字段为 protected，
 只暴露只读 accessor。值树使用 `FrozenList` / `FrozenDict`，解析结果始终是
 table root；不提供 builder、Reader/Writer 或增量 stream API。
@@ -221,12 +223,12 @@ scope、metrics、tracing、采样或动态 filter。
 ## P1-B `std/crypto`
 
 `std/crypto` 冻结 immutable `Digest`、mutable streaming `Sha256`、单次
-`sha256` / `hmac_sha256`、`sha256_reader` 与 `constant_time_equal`。`Digest`
+`sha256` / `hmac_sha256`、`sha256_from_reader` 与 `constant_time_equal`。`Digest`
 只持有 immutable 32-byte frozen storage；`bytes` 不暴露可变状态，`to_hex`
 固定输出 64 个小写十六进制字符。`Sha256.finish` 是终结操作：释放平台
 context，并拒绝对已终结 state 再调用 `update` 或 `finish`。
 
-`sha256_reader` 在 8 KiB buffer 上循环 Reader，短读不影响结果，EOF 后 finish，
+`sha256_from_reader` 在 8 KiB buffer 上循环 Reader，短读不影响结果，EOF 后 finish，
 底层 Reader `Error` 原样返回。密码学算法没有在 Koral 或项目 C shim 中重写：
 macOS 走 CommonCrypto，Linux 走 OpenSSL EVP/HMAC，Windows 走 BCrypt/CNG。
 manifest `c_sources` / `links` 只选择对应 host 的 shim；API 不暴露 backend。
@@ -235,7 +237,7 @@ shim 仅保存 native context、复制输入/输出并映射失败。`constant_t
 
 `std/rand.secure_random()` 继续是唯一的标准安全随机入口；`std/crypto` 不
 重复提供随机 API。本次把 `samples/sha256sum` 改成
-`std/crypto.sha256_reader` 的消费者，使样例只保留 CLI 与 file policy；旧的
+`std/crypto.sha256_from_reader` 的消费者，使样例只保留 CLI 与 file policy；旧的
 sample 内 SHA-256 compression 逻辑已移除。
 
 验证固定 SHA-256 empty、`abc`、two-block、million-`a` vector，RFC 4231
@@ -272,9 +274,9 @@ truncated body、缺失 close delimiter、不合法 suffix、bare LF、超限 he
 close delimiter 后 flush。重复成功 finish 幂等；未结束 writer 在 Drop 时
 finish，不可恢复的底层失败通过 panic 防止静默截断。writer 发送前复核
 header token、值控制字符、单行与总 header bytes 上限。multipart 自身的
-syntax、framing、header 与 delimiter failure 返回
-`MimeError(detail, position)`；reader 的 position 随任意短读跨 chunk 累计已消费
-的输入 bytes。wrapped Reader/Writer failure 原样保留，重复 lifecycle
+syntax、framing、header 与 delimiter failure 返回 opaque `MimeError`（通过
+`detail()` / `position()` 访问）；reader 的 position 随任意短读跨 chunk
+累计已消费的输入 bytes。wrapped Reader/Writer failure 原样保留，重复 lifecycle
 调用返回同一个 remembered error。multipart 只与
 std/http 的共享 header/body 类型组合，不自动设置 request/response header，
 也不注册 HttpClient/Server 中间件。
@@ -477,10 +479,10 @@ ConnectionReset。`is_temporary` 收敛为 Interrupted、TimedOut、WouldBlock�
 
 ## IoError 与领域错误
 
-`IoError.InvalidUtf8`、`WriteZero`、`UnexpectedEof` 保持不变。
-accept 的 deadline 仍是 `IoError.TimedOut`；socket `read` / `write` 的系统
+`IoError.invalid_utf8()`、`write_zero()`、`unexpected_eof()` 保持不变。
+accept 的 deadline 仍是 `IoError.timed_out()`；socket `read` / `write` 的系统
 timeout 先捕获并耗掉 `SystemError` snapshot，再按既有公开语义返回
-`IoError.TimedOut`。其它 socket syscall 失败直接返回 `SystemError`。
+`IoError.timed_out()`。其它 socket syscall 失败直接返回 `SystemError`。
 
 负 offset、非法地址、空 UDP buffer、负 timeout、路径/地址解析、glob 语法、
 进程 detached 状态与 Piped stdin 等不是系统调用错误，仍保持各自的 String /
@@ -488,10 +490,11 @@ typed/domain error。
 
 ## Error source 链
 
-`SpawnError` 保留 NotFound / PermissionDenied / Other 分类，并增加
-`SystemError` cause payload；`source()` 返回该 cause。`RunError.Other` 保留
-program wrapper 和 String/Error cause，`source()` 返回底层
-`SpawnError`、`SystemError` 或领域 String。`RunError.Timeout` 仍无 source，
+`SpawnError` 保留 `SpawnErrorKind.NotFound` / `PermissionDenied` / `Other`
+分类，并增加 `SystemError` cause payload；`source()` 返回该 cause。
+`RunErrorKind.Other` 保留 program wrapper 和 String/Error cause，`source()`
+返回底层 `SpawnError`、`SystemError` 或领域 String。`RunErrorKind.Timeout`
+仍无 source，
 因为它是 command policy deadline，不是底层 syscall root failure。
 
 因此典型 `Command.run` spawn 失败链是：
@@ -530,7 +533,7 @@ API-1 生成页为：
 - `SystemError` 只位于 `std/io`，根 `std` 不导出。
 - 未增加 manifest module。
 - validation / parse errors 不强制改为 `SystemError`。
-- timeout 的既有 `IoError.TimedOut` 语义保留。
+- timeout 的既有 `IoError.timed_out()` 语义保留。
 - raw code 保持 `Option[Int]`；错误码域不会丢失。
 - 任何公开系统失败的 `SystemError` snapshot 都在下一次 syscall 前捕获。
 - API-2 / P1 / P2 API 不包含在本次实现中。
@@ -627,7 +630,7 @@ command，并在 wrap 时建立 action。`koral --help`、`koral build --help` �
 - **Hex**：编码固定 lowercase；解码接受大小写、要求偶数长度，不跳过
   whitespace 或 prefix；`dump_hex` 固定 16-byte row / lowercase offset。
 - **URL**：percent component 使用 RFC 3986 unreserved + `safe`；query 使用
-  form flavor 的 `+` space；`to_query` key 排序且 value 保序；没有额外
+  form flavor 的 `+` space；`to_url_query` key 排序且 value 保序；没有额外
   component/query 上限。
 
 ### 流式 API

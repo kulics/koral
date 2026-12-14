@@ -12,9 +12,12 @@ protected let origin_key(secure: Bool, host: String, port: UInt16): String = if 
     port,
 ).to_string() else "http://" + host + ":" + UInt64(port).to_string();
 
-protected let url_host_text(host: UrlHost): Result[String] = when host in {
-    .Name(value) then Result[String].Ok(value),
-    .Ip(value) then Result[String].Ok(value.to_string()),
+protected let url_host_text(host: UrlHost): Result[String] = when host.as_name() in {
+    .Some(value) then Result[String].Ok(value),
+    .None() then when host.as_ip() in {
+        .Some(value) then Result[String].Ok(value.to_string()),
+        .None() then Result[String].Error("URL host has no value"),
+    },
 };
 
 protected let http_request_url_origin(url: Url): Result[Url] = when url.origin() in {
@@ -24,7 +27,7 @@ protected let http_request_url_origin(url: Url): Result[Url] = when url.origin()
         ),
     };
 
-protected let http_proxy_authorization(auth: HttpProxyAuth): Option[String] = when auth in {
+protected let http_proxy_authorization(auth: HttpProxyAuth): Option[String] = when auth.value in {
     .None() then Option[String].None(),
     .Basic(username, password) then Option[String].Some(
         "Basic " + encode_base64((username + ":" + password).as_bytes()),
@@ -56,7 +59,7 @@ protected let redirect_allowed(
     if to_scheme != "http" and to_scheme != "https" then {
         return false;
     };
-    return when policy in {
+    return when policy.value in {
         .Disabled() then false,
         .SameOrigin(_) then http_same_origin(from, to),
         .CrossOrigin(_, allow_https_to_http) then if http_scheme(from) == "https"
@@ -96,7 +99,7 @@ protected let copy_http_request(
             request.headers().append(pair.first, pair.second).unwrap();
         };
         when body in {
-            .Some(value) then request.set_body(value).unwrap(),
+            .Some(value) then request.set_body(value),
             .None() then {},
         };
         return request;
@@ -219,7 +222,7 @@ given HttpClient {
                 ),
             );
         };
-        let tls_config = policy.with_alpn(
+        let tls_config = policy.with_alpn_protocols(
             ["http/1.1"].to_frozen_list().as_slice(),
         );
         let read_source = when connection.client_tls in {
@@ -376,7 +379,7 @@ given HttpClient {
         host_header: String,
         target: String,
         proxy_authorization: Option[String],
-    ): Result[List[UInt8]] = {
+    ): Result[[]UInt8] = {
         let out = StringBuilder.new();
         out.push_string(request.method().to_string());
         out.push_byte(32);
@@ -388,7 +391,7 @@ given HttpClient {
         };
         let supplied_hosts = headers.get_all("Host");
         if supplied_hosts.count() > 1 then {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 protocol_error(
                     "serialize request",
                     "request contains multiple Host fields",
@@ -396,7 +399,7 @@ given HttpClient {
             );
         };
         if supplied_hosts.count() == 1 and supplied_hosts[0].is_empty() then {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 protocol_error("serialize request", "request Host field is empty"),
             );
         };
@@ -423,7 +426,7 @@ given HttpClient {
                 when value.content_length() in {
                     .Some(length) then {
                         if length < 0 then {
-                            return Result[List[UInt8]].Error(
+                            return Result[[]UInt8].Error(
                                 http_error(
                                     HttpErrorKind.BodyLimit(),
                                     "serialize request",
@@ -432,7 +435,7 @@ given HttpClient {
                             );
                         };
                         if headers.contains("Transfer-Encoding") then {
-                            return Result[List[UInt8]].Error(
+                            return Result[[]UInt8].Error(
                                 protocol_error(
                                     "serialize request",
                                     "both Content-Length and Transfer-Encoding",
@@ -444,7 +447,7 @@ given HttpClient {
                         } else {
                             let declared_values = headers.get_all("Content-Length");
                             if declared_values.count() != 1 then {
-                                return Result[List[UInt8]].Error(
+                                return Result[[]UInt8].Error(
                                     protocol_error(
                                         "serialize request",
                                         "request contains multiple Content-Length fields",
@@ -457,7 +460,7 @@ given HttpClient {
                                 "serialize Content-Length",
                             ) or return;
                             if parsed != length then {
-                                return Result[List[UInt8]].Error(
+                                return Result[[]UInt8].Error(
                                     protocol_error(
                                         "serialize request",
                                         "manual Content-Length differs from body",
@@ -475,7 +478,7 @@ given HttpClient {
                                 trim_http_ows(values[0]),
                                 "chunked",
                             ) then {
-                                return Result[List[UInt8]].Error(
+                                return Result[[]UInt8].Error(
                                     protocol_error(
                                         "serialize request",
                                         "only one chunked request transfer is supported",
@@ -484,7 +487,7 @@ given HttpClient {
                             };
                         };
                         if headers.contains("Content-Length") then {
-                            return Result[List[UInt8]].Error(
+                            return Result[[]UInt8].Error(
                                 protocol_error(
                                     "serialize request",
                                     "both Content-Length and Transfer-Encoding",
@@ -496,7 +499,7 @@ given HttpClient {
             },
             .None() then {
                 if headers.contains("Transfer-Encoding") then {
-                    return Result[List[UInt8]].Error(
+                    return Result[[]UInt8].Error(
                         protocol_error(
                             "serialize request",
                             "Transfer-Encoding requires a request body",
@@ -506,7 +509,7 @@ given HttpClient {
                 if headers.contains("Content-Length") then {
                     let lengths = headers.get_all("Content-Length");
                     if lengths.count() != 1 then {
-                        return Result[List[UInt8]].Error(
+                        return Result[[]UInt8].Error(
                             protocol_error(
                                 "serialize request",
                                 "request without body has duplicate Content-Length",
@@ -518,7 +521,7 @@ given HttpClient {
                         "serialize Content-Length",
                     ) or return;
                     if declared != 0 then {
-                        return Result[List[UInt8]].Error(
+                        return Result[[]UInt8].Error(
                             protocol_error(
                                 "serialize request",
                                 "Content-Length is positive without a request body",
@@ -535,7 +538,7 @@ given HttpClient {
             out.push_string("\r\n");
         };
         out.push_string("\r\n");
-        return Result[List[UInt8]].Ok(out.to_string().to_list());
+        return Result[[]UInt8].Ok(http_string_to_bytes(out.to_string()));
     };
 
     protected send_request_body(
@@ -585,7 +588,7 @@ given HttpClient {
             };
             when expected in {
                 .Some(length) then if sent != length then {
-                    let _ = body.close();
+                    body.close();
                     return Result[Void].Error(
                         protocol_error(
                             "write request body",
@@ -602,7 +605,7 @@ given HttpClient {
                     "finish chunked request body",
                 ) or return;
             };
-            body.close() or return;
+            body.close();
             return Result[Void].Ok({});
         },
     };
@@ -682,7 +685,7 @@ given HttpClient {
                 break;
             };
             count += 1;
-            bytes += line.count() + 2;
+            bytes += http_string_to_bytes(line).count() + 2;
             if count > self.config.header_count_limit or bytes > self.config.header_byte_limit then {
                 return Result[HttpResponse].Error(
                     header_limit_error("response headers exceed configured limits"),
@@ -726,6 +729,8 @@ given HttpClient {
                         0,
                         false,
                         Option[Int].Some(0),
+                        0,
+                        self.config.body_byte_limit,
                         deadline,
                         true,
                     ),
@@ -736,7 +741,7 @@ given HttpClient {
         let close_token = connection_header_token(headers, "close");
         let keep_alive_token = connection_header_token(headers, "keep-alive");
         connection.reusable = connection.reusable and not close_token and (version == "HTTP/1.1" or keep_alive_token);
-        let method_has_no_body = request_method is .Head();
+        let method_has_no_body = request_method.to_string() == "HEAD";
         let status_has_no_body = Int(status.code()) == 204 or Int(status.code()) == 205 or Int(
             status.code(),
         ) == 304;
@@ -810,6 +815,16 @@ given HttpClient {
             };
             when canonical in {
                 .Some(value) then {
+                    if not (method_has_no_body or status_has_no_body)
+                        and value > self.config.body_byte_limit then {
+                        return Result[HttpResponse].Error(
+                            http_error(
+                                HttpErrorKind.BodyLimit(),
+                                "parse Content-Length",
+                                "response body exceeds configured limit",
+                            ),
+                        );
+                    };
                     length_value = Option[Int].Some(value);
                     body_remaining = value;
                     body_framing = HttpBodyFraming.Fixed();
@@ -840,6 +855,8 @@ given HttpClient {
                 0,
                 true,
                 length_value,
+                0,
+                self.config.body_byte_limit,
                 deadline,
                 false,
             ),
@@ -1019,7 +1036,7 @@ given HttpClient {
         request: HttpRequest,
         deadline: MonoTime,
     ): Result[HttpResponse] = {
-        if self.config.connect_duration.as_milliseconds() < 0 or self.config.header_byte_limit <= 0 or self.config.header_count_limit <= 0 then {
+        if self.config.connect_duration.as_milliseconds() < 0 or self.config.header_byte_limit <= 0 or self.config.header_count_limit <= 0 or self.config.body_byte_limit <= 0 then {
             return Result[HttpResponse].Error(
                 http_error(
                     HttpErrorKind.Other(),
@@ -1153,7 +1170,7 @@ given HttpClient {
             return Result[HttpResponse].Error(error);
         };
         connection.write_all_bytes(
-            serialized.into_slice(),
+            serialized,
             deadline_opt,
             "write HTTP request headers",
         ) or let error in {
@@ -1173,7 +1190,7 @@ given HttpClient {
             return Result[HttpResponse].Error(error);
         };
         while response.status().is_informational() and Int(response.status().code()) != 101 then {
-            let _ = response.body().close();
+            response.body().close();
             response = self.parse_response_headers(
                 connection,
                 deadline_opt,
@@ -1188,7 +1205,7 @@ given HttpClient {
                 .Some(value) then value,
                 .None() then "proxy authentication required",
             };
-            let _ = response.body().close();
+            response.body().close();
             return Result[HttpResponse].Error(
                 http_error(
                     HttpErrorKind.ProxyAuth(),
@@ -1197,18 +1214,18 @@ given HttpClient {
                 ),
             );
         };
-        let response_has_no_body = request.method() is .Head()
+        let response_has_no_body = request.method().to_string() == "HEAD"
             or Int(response.status().code()) == 204
             or Int(response.status().code()) == 205
             or Int(response.status().code()) == 304;
         if not response_has_no_body
             and self.config.decompression_policy().enabled()
             and response.headers().contains("Content-Encoding") then {
-            let decoded = response.body().compressed(
+            let decoded = response.body().into_decompressed(
                 response.headers(),
                 self.config.decompression_policy(),
             ) or let error in {
-                let _ = response.body().close();
+                response.body().close();
                 return Result[HttpResponse].Error(error);
             };
             response.set_body(decoded);
@@ -1272,7 +1289,7 @@ given HttpClient {
                 .None() then return Result[HttpResponse].Ok(response),
             };
             let next_url = current.url().resolve(location) or let error in {
-                let _ = response.body().close();
+                response.body().close();
                 return Result[HttpResponse].Error(
                     http_error(
                         HttpErrorKind.Redirect(),
@@ -1291,7 +1308,7 @@ given HttpClient {
             };
             let max_redirects = self.config.redirect_policy.max_redirects();
             if max_redirects < 0 then {
-                let _ = response.body().close();
+                response.body().close();
                 return Result[HttpResponse].Error(
                     http_error(
                         HttpErrorKind.Redirect(),
@@ -1301,7 +1318,7 @@ given HttpClient {
                 );
             };
             if redirects >= max_redirects then {
-                let _ = response.body().close();
+                response.body().close();
                 return Result[HttpResponse].Error(
                     http_error(
                         HttpErrorKind.Redirect(),
@@ -1325,17 +1342,17 @@ given HttpClient {
             let code = Int(response.status().code());
             let mutable next_method = current.method();
             let mutable next_body = Option[HttpBody].None();
-            let make_get = (code == 303 and not current.method() is .Head()) or (
-                (code == 301 or code == 302) and current.method() is .Post()
+            let make_get = (code == 303 and current.method().to_string() != "HEAD") or (
+                (code == 301 or code == 302) and current.method().to_string() == "POST"
             );
             if make_get then {
-                next_method = HttpMethod.Get();
+                next_method = HttpMethod.get();
                 strip_entity_headers(headers);
             } else {
                 when current.body() in {
                     .Some(body) then {
                         if not body.is_replayable() then {
-                            let _ = response.body().close();
+                            response.body().close();
                             return Result[HttpResponse].Error(
                                 http_error(
                                     HttpErrorKind.Redirect(),
@@ -1349,7 +1366,7 @@ given HttpClient {
                     .None() then {},
                 };
             };
-            let _ = response.body().close();
+            response.body().close();
             navigation = Option[Url].Some(previous_url);
             current = copy_http_request(next_method, next_url, headers, next_body);
             redirects += 1;
@@ -1373,20 +1390,20 @@ given HttpClient {
 
     /// Send a GET request using the configured total request timeout.
     public get(self, url: Url): Result[HttpResponse] =
-        self.send(HttpRequest.new(HttpMethod.Get(), url));
+        self.send(HttpRequest.new(HttpMethod.get(), url));
 
     /// Send a GET request with an explicit total request timeout.
     public get_with_timeout(self, url: Url, timeout: Duration =): Result[HttpResponse] =
-        self.send_with_timeout(HttpRequest.new(HttpMethod.Get(), url), timeout = timeout);
+        self.send_with_timeout(HttpRequest.new(HttpMethod.get(), url), timeout = timeout);
 
     /// Send a HEAD request using the configured total request timeout.
     public head(self, url: Url): Result[HttpResponse] =
-        self.send(HttpRequest.new(HttpMethod.Head(), url));
+        self.send(HttpRequest.new(HttpMethod.head(), url));
 
     /// Send a HEAD request with an explicit total request timeout.
     public head_with_timeout(self, url: Url, timeout: Duration =): Result[HttpResponse] =
         self.send_with_timeout(
-            HttpRequest.new(HttpMethod.Head(), url),
+            HttpRequest.new(HttpMethod.head(), url),
             timeout = timeout,
         );
 
@@ -1397,9 +1414,9 @@ given HttpClient {
         content_type: String,
         body: HttpBody,
     ): Result[HttpResponse] = {
-        let request = HttpRequest.new(HttpMethod.Post(), url);
-        request.set_header("Content-Type", content_type) or return;
-        request.set_body(body) or return;
+        let request = HttpRequest.new(HttpMethod.post(), url);
+        request.headers().set("Content-Type", content_type) or return;
+        request.set_body(body);
         return self.send(request);
     };
 
@@ -1412,9 +1429,9 @@ given HttpClient {
         body: HttpBody,
         timeout: Duration =,
     ): Result[HttpResponse] = {
-        let request = HttpRequest.new(HttpMethod.Post(), url);
-        request.set_header("Content-Type", content_type) or return;
-        request.set_body(body) or return;
+        let request = HttpRequest.new(HttpMethod.post(), url);
+        request.headers().set("Content-Type", content_type) or return;
+        request.set_body(body);
         return self.send_with_timeout(request, timeout = timeout);
     };
 };

@@ -63,8 +63,9 @@ let unsafe foreign __koral_mkstemp(template: *UInt8): Int32;
 // Byte-Oriented File Operations
 // ============================================================================
 
-/// Read file content as a byte list (binary)
-public let read_file[T: ToPath](path: T): Result[List[UInt8]] = {
+/// Read the complete binary file into an owned read-only window.
+/// The result retains its storage after the file is closed.
+public let read_file[T: ToPath](path: T): Result[[]UInt8] = {
     return when open_file(path.to_path(), OpenMode.Read()) in {
         .Ok(f) then {
             let out: List[UInt8] = [];
@@ -73,16 +74,16 @@ public let read_file[T: ToPath](path: T): Result[List[UInt8]] = {
                 when f.read(into = chunk) in {
                     .Ok(n) then {
                         if n == 0 then {
-                            return Result[List[UInt8]].Ok(out);
+                            return Result[[]UInt8].Ok(out.into_slice());
                         };
                         out.push_slice(chunk[0..<n]);
                     },
                     .Error(e) then {
-                        return Result[List[UInt8]].Error(e);
+                        return Result[[]UInt8].Error(e);
                     },
                 };
             };
-            Result[List[UInt8]].Ok(out)
+            Result[[]UInt8].Ok(out.into_slice())
         },
         .Error(e) then .Error(e),
     };
@@ -99,7 +100,7 @@ public let write_file[T: ToPath](path: T, content: []UInt8 =): Result[Void] = {
                 when f.write(from = content[start..<end]) in {
                     .Ok(n) then {
                         if n == 0 then {
-                            return Result[Void].Error(IoError.WriteZero());
+                            return Result[Void].Error(IoError.write_zero());
                         };
                         start += n;
                     },
@@ -126,7 +127,7 @@ public let append_file[T: ToPath](path: T, content: []UInt8 =): Result[Void] = {
                 when f.write(from = content[start..<end]) in {
                     .Ok(n) then {
                         if n == 0 then {
-                            return Result[Void].Error(IoError.WriteZero());
+                            return Result[Void].Error(IoError.write_zero());
                         };
                         start += n;
                     },
@@ -150,7 +151,7 @@ public let append_file[T: ToPath](path: T, content: []UInt8 =): Result[Void] = {
 /// Read file content as a string (UTF-8 text)
 public let read_text_file[T: ToPath](path: T): Result[String] = {
     return when read_file(path) in {
-        .Ok(bytes) then bytes.borrow_slice((s) => String.from_bytes(s)),
+        .Ok(bytes) then String.from_bytes(bytes),
         .Error(e) then Result[String].Error(e),
     };
 };
@@ -166,7 +167,7 @@ private let write_all_text(f: File, content: String): Result[Void] = {
         when f.write_some(unsafe { data + start }, end - start) in {
             .Ok(n) then {
                 if n == 0 then {
-                    return Result[Void].Error(IoError.WriteZero());
+                    return Result[Void].Error(IoError.write_zero());
                 };
                 start += n;
             },
@@ -210,7 +211,7 @@ public let append_text_file[T: ToPath](path: T, content: String =): Result[Void]
 public let copy_file[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void] = {
     let info = file_info(src) or return;
     let bytes = read_file(src) or return;
-    bytes.borrow_slice((s) => write_file(to, content = s)) or return;
+    write_file(to, content = bytes) or return;
     return set_permissions(to, info.permissions());
 };
 

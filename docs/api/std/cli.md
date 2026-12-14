@@ -71,6 +71,8 @@ given CliError {
     public token(self): Option[String];
     /// Return the argv index of the offending token when known.
     public position(self): Option[Int];
+    /// Return the user-facing diagnostic detail.
+    public detail(self): String;
 };
 
 /// Expose CLI syntax and reducer failures through Error.

@@ -3,14 +3,19 @@ using "std/io" { IoError };
 
 /// Stable compression failure classifications.
 public type sendable CompressionErrorKind {
-    InvalidOptions(),
-    /// The requested compression backend is unavailable on this platform.
+    /// The requested platform does not provide this format.
     Unsupported(),
+    /// A codec backend or operation failed.
     Backend(),
+    /// The compressed bytes violate their format.
     InvalidData(),
+    /// The compressed stream ended before its required terminator.
     Truncated(),
+    /// Decoding exceeded its configured output ceiling.
     DecodedLimit(),
+    /// The operation is not valid in the stream's current lifecycle state.
     Lifecycle(),
+    /// An underlying Reader or Writer failed.
     Io(),
 };
 
@@ -22,21 +27,21 @@ public type sendable CompressionError(
     protected _source: Option[Error],
 );
 
-/// Expose compression diagnostics through the standard Error interface.
+/// Expose compression diagnostics through the standard error interface.
 given CompressionError: Error {
-    /// Render operation and diagnostic detail as one message.
+    /// Return the operation name followed by the format- or I/O-specific detail.
     public message(self): String = self._operation + ": " + self._detail;
-    /// Return the wrapped I/O cause when present.
+    /// Return the wrapped I/O source, or no source for codec and lifecycle errors.
     public source(self): Option[Error] = self._source;
 };
 
-/// Read compression failure details.
+/// Inspect the stable fields of a compression failure.
 given CompressionError {
     /// Return the stable failure classification.
     public kind(self): CompressionErrorKind = self._kind;
-    /// Return the failed compression operation.
+    /// Return the operation that detected the failure.
     public operation(self): String = self._operation;
-    /// Return the backend- or format-specific detail.
+    /// Return the format-specific diagnostic detail.
     public detail(self): String = self._detail;
 };
 
@@ -58,12 +63,66 @@ protected let compression_io_error(
         Option[Error].Some(error),
     );
 
-/// Compression levels exposed as stable, backend-independent choices.
-public type sendable CompressionLevel {
+protected type sendable CompressionLevelValue {
     Fastest(),
     Default(),
     Best(),
     Fixed(value: Int),
+};
+
+/// Stable categories available for matching an opaque compression level.
+public type sendable CompressionLevelKind {
+    Fastest(),
+    Default(),
+    Best(),
+    Fixed(),
+};
+
+/// An opaque, validated RFC 1951 compression level.
+///
+/// Named policies preserve their semantic meaning while fixed levels expose
+/// a validated 0 through 9 setting.
+public type sendable CompressionLevel(protected value: CompressionLevelValue);
+
+/// Construct and inspect opaque compression levels.
+given CompressionLevel {
+    /// Prefer compression speed.
+    public fastest(): CompressionLevel =
+        CompressionLevel(CompressionLevelValue.Fastest());
+
+    /// Use the balanced default policy.
+    public default(): CompressionLevel =
+        CompressionLevel(CompressionLevelValue.Default());
+
+    /// Prefer compression ratio.
+    public best(): CompressionLevel =
+        CompressionLevel(CompressionLevelValue.Best());
+
+    /// Use an exact validated level from 0 through 9.
+    public fixed(value: Int): CompressionLevel = {
+        if value < 0 or value > 9 then {
+            panic("CompressionLevel.fixed: level must be between 0 and 9");
+        };
+        return CompressionLevel(CompressionLevelValue.Fixed(value));
+    };
+
+    /// Return the stable policy category without exposing associated storage.
+    public kind(self): CompressionLevelKind = when self.value in {
+        .Fastest() then CompressionLevelKind.Fastest(),
+        .Default() then CompressionLevelKind.Default(),
+        .Best() then CompressionLevelKind.Best(),
+        .Fixed(_) then CompressionLevelKind.Fixed(),
+    };
+
+    /// Return the validated numeric level used by the encoder.
+    public level(self): Int = when self.value in {
+        .Fastest() then 1,
+        .Default() then 6,
+        .Best() then 9,
+        .Fixed(value) then value,
+    };
+
+    protected native_level(self): Int = self.level();
 };
 
 /// Immutable encoder policy.
@@ -72,59 +131,37 @@ public type sendable CompressionOptions(
     protected buffer_size_value: Int,
 );
 
-/// Build immutable encoder policies.
+/// Construct and update immutable encoder policies.
 given CompressionOptions {
-    /// Use a validated level and bounded 16 KiB working buffer by default.
-    public new(
-        level: CompressionLevel = CompressionLevel.Default(),
-        buffer_size: Int = 16384,
-    ): Result[CompressionOptions] = {
-        when level in {
-            .Fixed(value) then {
-                if value < 0 or value > 9 then {
-                    return Result[CompressionOptions].Error(
-                        compression_error(
-                            CompressionErrorKind.InvalidOptions(),
-                            "configure compression",
-                            "fixed compression level must be between 0 and 9",
-                        ),
-                    );
-                };
-            },
-            _ then {},
-        };
+    /// Return default-level options with the requested bounded input buffer.
+    ///
+    /// The default buffer is 16 KiB. A non-positive buffer size is a
+    /// programmer error and panics.
+    public new(buffer_size: Int = 16384): CompressionOptions = {
         if buffer_size < 1 then {
-            return Result[CompressionOptions].Error(
-                compression_error(
-                    CompressionErrorKind.InvalidOptions(),
-                    "configure compression",
-                    "buffer size must be positive",
-                ),
-            );
+            panic("CompressionOptions.new: buffer size must be positive");
         };
-        return Result[CompressionOptions].Ok(
-            CompressionOptions(level, buffer_size),
-        );
+        return CompressionOptions(CompressionLevel.default(), buffer_size);
     };
 
-    /// Return the configured compression level.
+    /// Return the validated compression level.
     public level(self): CompressionLevel = self.level_value;
-    /// Return the internal I/O buffer size.
+    /// Return the maximum pending input-block size in bytes.
     public buffer_size(self): Int = self.buffer_size_value;
 
-    /// Select a compression level.
-    public with_level(self, level: CompressionLevel): Result[CompressionOptions] =
-        CompressionOptions.new(
-            level = level,
-            buffer_size = self.buffer_size_value,
-        );
+    /// Return equivalent options using the supplied validated level.
+    public with_level(self, level: CompressionLevel): CompressionOptions =
+        CompressionOptions(level, self.buffer_size_value);
 
-    /// Set the internal I/O buffer size. The minimum is one byte.
-    public with_buffer_size(self, bytes: Int): Result[CompressionOptions] =
-        CompressionOptions.new(
-            level = self.level_value,
-            buffer_size = bytes,
-        );
+    /// Return equivalent options with the given positive input-buffer size.
+    ///
+    /// A non-positive size is a programmer error and panics.
+    public with_buffer_size(self, bytes: Int): CompressionOptions = {
+        if bytes < 1 then {
+            panic("CompressionOptions.with_buffer_size: buffer size must be positive");
+        };
+        return CompressionOptions(self.level_value, bytes);
+    };
 };
 
 /// Immutable decoder policy, including an output bomb ceiling.
@@ -133,71 +170,54 @@ public type sendable DecompressionOptions(
     protected buffer_size_value: Int,
 );
 
-/// Build immutable decoder policies.
+/// Construct and update immutable decoder policies.
 given DecompressionOptions {
-    /// Decode with an Int-sized byte ceiling and 16 KiB working buffers.
+    /// Return options with a finite 64 MiB output ceiling and 16 KiB buffers.
+    ///
+    /// The ceiling matches the adjacent HTTP decompression default. A negative
+    /// ceiling or non-positive buffer size is a programmer error and panics.
     public new(
-        max_output_bytes: Int =,
+        max_output_bytes: Int = 67108864,
         buffer_size: Int = 16384,
-    ): Result[DecompressionOptions] = {
+    ): DecompressionOptions = {
         if max_output_bytes < 0 then {
-            return Result[DecompressionOptions].Error(
-                compression_error(
-                    CompressionErrorKind.InvalidOptions(),
-                    "configure decompression",
-                    "decoded output limit cannot be negative",
-                ),
-            );
+            panic("DecompressionOptions.new: decoded output limit cannot be negative");
         };
         if buffer_size < 1 then {
-            return Result[DecompressionOptions].Error(
-                compression_error(
-                    CompressionErrorKind.InvalidOptions(),
-                    "configure decompression",
-                    "buffer size must be positive",
-                ),
-            );
+            panic("DecompressionOptions.new: buffer size must be positive");
         };
-        return Result[DecompressionOptions].Ok(
-            DecompressionOptions(max_output_bytes, buffer_size),
-        );
+        return DecompressionOptions(max_output_bytes, buffer_size);
     };
 
-    /// Return the decoded-byte ceiling.
+    /// Return the decoded-byte ceiling enforced across the whole stream.
     public max_output_bytes(self): Int = self.max_output_bytes_value;
-    /// Return the internal I/O buffer size.
+    /// Return the bounded input and decoded working-buffer size.
     public buffer_size(self): Int = self.buffer_size_value;
 
-    /// Bound decoded bytes; use zero to permit only the empty stream.
-    public with_max_output_bytes(self, bytes: Int): Result[DecompressionOptions] = {
+    /// Return equivalent options with the given decoded-byte ceiling.
+    ///
+    /// Zero permits only an empty stream. A negative ceiling is a programmer
+    /// error and panics.
+    public with_max_output_bytes(
+        self,
+        bytes: Int,
+    ): DecompressionOptions = {
         if bytes < 0 then {
-            return Result[DecompressionOptions].Error(
-                compression_error(
-                    CompressionErrorKind.InvalidOptions(),
-                    "configure decompression",
-                    "decoded output limit cannot be negative",
-                ),
+            panic(
+                "DecompressionOptions.with_max_output_bytes: decoded output limit cannot be negative",
             );
         };
-        return Result[DecompressionOptions].Ok(
-            DecompressionOptions(bytes, self.buffer_size_value),
-        );
+        return DecompressionOptions(bytes, self.buffer_size_value);
     };
 
-    /// Set the internal I/O buffer size. The minimum is one byte.
-    public with_buffer_size(self, bytes: Int): Result[DecompressionOptions] = {
+    /// Return equivalent options with the given positive working-buffer size.
+    ///
+    /// A non-positive size is a programmer error and panics.
+    public with_buffer_size(self, bytes: Int): DecompressionOptions = {
         if bytes < 1 then {
-            return Result[DecompressionOptions].Error(
-                compression_error(
-                    CompressionErrorKind.InvalidOptions(),
-                    "configure decompression",
-                    "buffer size must be positive",
-                ),
-            );
+            panic("DecompressionOptions.with_buffer_size: buffer size must be positive");
         };
-        return Result[DecompressionOptions].Ok(
-            DecompressionOptions(self.max_output_bytes_value, bytes),
-        );
+        return DecompressionOptions(self.max_output_bytes_value, bytes);
     };
 };
 

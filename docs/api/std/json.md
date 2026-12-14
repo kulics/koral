@@ -18,9 +18,8 @@ Import the module with `using "std/json" { ... };`.
 ## Types
 ```koral
 /// JSON parse failure with the failure `detail` text and the `position` in
-/// the input where parsing stopped. The payload field is named `detail`,
-/// matching `IoError.Other(detail: String)`.
-public type sendable JsonError(public detail: String, public position: Int);
+/// the input where parsing stopped.
+public type sendable JsonError;
 
 /// A JSON number as ONE opaque type. Integer-form tokens from `Int.min`
 /// through `UInt.max` retain their exact value; other integer tokens and all
@@ -78,6 +77,14 @@ public type sendable JsonDecodeOptions;
 
 ## Given Implementations
 ```koral
+/// Inspect JSON parsing diagnostics.
+given JsonError {
+    /// Return the parser diagnostic.
+    public detail(self): String;
+    /// Return the input byte offset.
+    public position(self): Int;
+};
+
 /// Implements `Error`, reporting the message and its input position.
 given JsonError: Error {
     /// Return the failure text, including the input position.
@@ -98,18 +105,18 @@ given JsonNumber {
     public from_int(value: Int): JsonNumber;
     /// Build a number from an exact `UInt`.
     public from_uint(value: UInt): JsonNumber;
-    /// Build a number from a finite `Float64`. NaN and either infinity are
-    /// outside the JSON number domain and return a positioned `JsonError`.
-    public from_float(value: Float64): Result[JsonNumber];
+    /// Build a number from a finite `Float64`. Passing NaN or either infinity
+    /// is a programming error and panics.
+    public from_float(value: Float64): JsonNumber;
     /// The exact `Int` value of an integer form (`UInt` converts when it
     /// fits). A float form is not an integer -- `None`（Option 访问器全函数）.
     public as_int(self): Option[Int];
     /// The exact `UInt` value of an integer form (`Int` converts when it is
     /// non-negative). A float form is not an integer -- `None`.
     public as_uint(self): Option[UInt];
-    /// The value as `Float64` (an integer beyond 2^53 rounds -- read the
-    /// integer form with `as_int` / `as_uint` for the exact value).
-    public as_float(self): Float64;
+    /// Return the value as `Float64` (an integer beyond 2^53 rounds -- read
+    /// the integer form with `as_int` / `as_uint` for the exact value).
+    public as_float(self): Option[Float64];
 };
 
 /// `Eq` for `JsonNumber`: numeric equality across forms (`1` equals `1.0`),
@@ -205,7 +212,7 @@ given JsonValue {
 /// Implements `Parseable`, parsing one JSON value from a string.
 given JsonValue: Parseable {
     /// Parse `s` as one complete RFC 8259 value. Duplicate object keys use
-    /// last-value-wins. Failures are `JsonError` values whose `position` is the
+    /// last-value-wins. Failures are `JsonError` values whose `position()` is the
     /// first problem's UTF-8 byte offset.
     public parse(s: String): Result[Self];
 };
@@ -222,7 +229,7 @@ given[R: Reader] JsonDecoder[R] {
     /// Decode RFC 8259 JSON using default limits.
     public new(from: R): JsonDecoder[R];
     /// Decode RFC 8259 JSON using `options`.
-    public with_options(from: R, options: JsonDecodeOptions): JsonDecoder[R];
+    public new_with_options(from: R, options: JsonDecodeOptions): JsonDecoder[R];
     /// Return the UTF-8 byte offset consumed from the JSON input.
     public position(self): Int;
     /// Finish successfully, verify that no buffered input is unread, and
@@ -237,14 +244,22 @@ given[R: Reader] JsonDecoder[R] {
     public finish(self): Result[Void];
 };
 
+/// Parse complete JSON values with explicit decoder resource ceilings.
+given JsonValue {
+    /// Parse one complete RFC 8259 value using caller-selected decoder limits.
+    public parse_with_options(s: String, options: JsonDecodeOptions): Result[JsonValue];
+};
+
 /// Creates and operates streaming JSON encoders.
 given[W: Writer] JsonEncoder[W] {
     /// Encode one compact JSON value to `into`.
     public new(into: W): JsonEncoder[W];
+    /// Return the number of UTF-8 bytes accepted by the wrapped Writer.
+    public position(self): Int;
     /// Write one structural or scalar token after strict state validation.
     public write_token(self, token: JsonToken): Result[Void];
     /// Encode one complete `JsonValue` using canonical compact object order.
-    public write_value(self, value: JsonValue): Result[Void];
+    public encode_value(self, value: JsonValue): Result[Void];
     /// Verify one complete root value and flush the wrapped Writer. Repeated
     /// successful calls are harmless.
     public finish(self): Result[Void];

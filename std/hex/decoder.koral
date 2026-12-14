@@ -5,11 +5,11 @@ public type mutable HexDecoder[R: Reader](
     protected mutable inner: Option[R],
     protected mutable pending: Option[UInt8],
     protected mutable pending_position: Int,
+    protected mutable input: List[UInt8],
+    protected mutable input_at: Int,
     protected mutable source_position: Int,
     protected mutable eof: Bool,
-    protected mutable failed: Bool,
-    protected mutable failure_detail: String,
-    protected mutable failure_position: Int,
+    protected mutable failure: Option[HexFailure],
 );
 
 /// Creates HexDecoder values.
@@ -17,7 +17,16 @@ given[R: Reader] HexDecoder[R] {
 
     /// Wrap a Reader of hexadecimal ASCII bytes.
     public new(from: R): HexDecoder[R] =
-        HexDecoder[R](Option[R].Some(from), Option[UInt8].None(), 0, 0, false, false, "", 0);
+        HexDecoder[R](
+            Option[R].Some(from),
+            Option[UInt8].None(),
+            0,
+            List[UInt8].new(),
+            0,
+            0,
+            false,
+            Option[HexFailure].None(),
+        );
 
     protected inner_ref(self): R = when self.inner in {
         .Some(inner) then inner,
@@ -27,30 +36,58 @@ given[R: Reader] HexDecoder[R] {
     /// Return the number of encoded bytes consumed from the wrapped Reader.
     public position(self): Int = self.source_position;
 
-    /// Return the wrapped reader. A pending high nibble is retained by this
-    /// decoder and is not pushed back into the wrapped Reader.
-    public into_inner(self): R = {
+    /// Return the wrapped reader after rejecting a retained high nibble.
+    public into_inner(self): Result[R] = {
+        if self.failure is .Some(failure) then {
+            return Result[R].Error(failure.error);
+        };
+        if self.pending is .Some(_)
+            or self.input_at < self.input.count() then {
+            return Result[R].Error(
+                HexError(
+                    "HexDecoder: buffered data remains",
+                    self.source_position,
+                ),
+            );
+        };
         let inner = self.inner_ref();
         self.inner = Option[R].None();
-        return inner;
+        return Result[R].Ok(inner);
     };
 
-    protected remember_failure(self, detail: String, position: Int): Void = {
-        self.failed = true;
-        self.failure_detail = detail;
-        self.failure_position = position;
+    /// Return the wrapped reader, a retained high nibble, and all unread
+    /// source read-ahead in delivery order.
+    public into_parts(self): Pair[R, List[UInt8]] = {
+        let inner = self.inner_ref();
+        let remaining = List[UInt8].new();
+        when self.pending in {
+            .Some(byte) then remaining.push(byte),
+            .None() then {},
+        };
+        remaining.push_list(
+            self.input.sublist(self.input_at..<self.input.count()),
+            ...,
+        );
+        self.inner = Option[R].None();
+        return Pair[R, List[UInt8]](inner, remaining);
     };
 
-    protected failure_error(self): Error =
-        HexError(self.failure_detail, self.failure_position);
+    protected remember_failure(self, error: Error): Error = {
+        self.failure = Option[HexFailure].Some(HexFailure(error));
+        return error;
+    };
+
+    protected failure_error(self): Error = when self.failure in {
+        .Some(failure) then failure.error,
+        .None() then panic("HexDecoder: missing remembered failure"),
+    };
 
     protected nibble(self, b: UInt8, at: Int): Result[UInt] = {
         return when char_to_nibble(b) in {
             .Some(v) then Result[UInt].Ok(v),
             .None() then {
                 let error = HexError("decode_hex: invalid hex digit at offset \(at)", at);
-                self.remember_failure(error.detail, at);
-                Result[UInt].Error(error)
+                Result[UInt].Error(self.remember_failure(error))
             },
         };
     };
@@ -64,44 +101,50 @@ given[R: Reader] HexDecoder[R]: Reader {
         if into.count() == 0 then {
             return Result[Int].Ok(0);
         };
-        if self.failed then {
+        if self.failure is .Some(_) then {
             return Result[Int].Error(self.failure_error());
         };
         if self.eof then {
             return Result[Int].Ok(0);
         };
         let mutable output = 0;
-        let chunk = make_bytes(4096);
         while output < into.count() and not self.eof then {
-            let remaining = into.count() - output;
-            let want = min(
-                chunk.count(),
-                remaining * 2 - if self.pending is .Some(_) then 1 else 0,
-            );
-            let n = self.inner_ref().read(into = chunk[0..<want]) or return;
-            if n < 0 or n > want then {
-                panic("HexDecoder: reader returned invalid byte count");
-            };
-            if n == 0 then {
-                self.eof = true;
-                if self.pending is .Some(_) then {
-                    let error = HexError(
-                        "decode_hex: odd-length input of \(self.source_position) characters at offset \(self.source_position)",
-                        self.source_position,
-                    );
-                    self.remember_failure(error.detail, self.source_position);
-                    if output > 0 then {
-                        return Result[Int].Ok(output);
-                    };
+            if self.input_at >= self.input.count() then {
+                self.input.clear();
+                self.input_at = 0;
+                let remaining = into.count() - output;
+                let want = min(
+                    4096,
+                    remaining * 2 - if self.pending is .Some(_) then 1 else 0,
+                );
+                let chunk = make_bytes(want);
+                let n = self.inner_ref().read(into = chunk) or let error in {
+                    self.remember_failure(error);
                     return Result[Int].Error(error);
                 };
-                break;
+                if n < 0 or n > want then {
+                    panic("HexDecoder: reader returned invalid byte count");
+                };
+                if n == 0 then {
+                    self.eof = true;
+                    if self.pending is .Some(_) then {
+                        let error = HexError(
+                            "decode_hex: odd-length input of \(self.source_position) characters at offset \(self.source_position)",
+                            self.source_position,
+                        );
+                        let failure = self.remember_failure(error);
+                        if output > 0 then {
+                            return Result[Int].Ok(output);
+                        };
+                        return Result[Int].Error(failure);
+                    };
+                    break;
+                };
+                self.input.push_slice(chunk[0..<n]);
             };
-            let mutable i = 0;
-            while i < n and output < into.count() then {
-                let b = chunk[i];
+            while self.input_at < self.input.count() and output < into.count() then {
+                let b = self.input[self.input_at];
                 let at = self.source_position;
-                self.source_position += 1;
                 when self.pending in {
                     .Some(hi) then {
                         let hi_value = when self.nibble(hi, self.pending_position) in {
@@ -123,18 +166,18 @@ given[R: Reader] HexDecoder[R]: Reader {
                             },
                         };
                         into[output] = UInt8((hi_value << 4) | lo_value);
+                        self.input_at += 1;
+                        self.source_position += 1;
                         output += 1;
                         self.pending = Option[UInt8].None();
                     },
                     .None() then {
                         self.pending = Option[UInt8].Some(b);
                         self.pending_position = at;
+                        self.input_at += 1;
+                        self.source_position += 1;
                     },
                 };
-                i += 1;
-            };
-            if i < n then {
-                panic("HexDecoder: internal over-read");
             };
         };
         return Result[Int].Ok(output);

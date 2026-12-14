@@ -31,7 +31,7 @@ public let stderr(): Stderr;
 
 /// Read all bytes from `r` and decode them as UTF-8 (Rust
 /// `Read::read_string`): the text-layer counterpart of `write_string`.
-/// Invalid UTF-8 reports `IoError.InvalidUtf8`.
+/// Invalid UTF-8 reports `IoError.invalid_utf8()`.
 public let read_string[R: Reader](r: R): Result[String];
 
 /// Write the UTF-8 bytes of `s` to `w`.
@@ -96,18 +96,19 @@ public type mutable ByteBuffer;
 /// A `Writer` that accepts and drops every byte (Go `io.Discard`).
 public type sendable Discard;
 
-/// IO failure: `InvalidUtf8` for bad UTF-8, `WriteZero` for an empty write,
-/// `UnexpectedEof` for a stream ending mid-read, `TimedOut` for a deadline
-/// expiring, `LimitExceeded` for a configured byte limit, or `Other` with a
-/// detail message.
-public type sendable IoError {
+/// Stable classifications for I/O failures.
+public type sendable IoErrorKind {
     InvalidUtf8(),
     WriteZero(),
     UnexpectedEof(),
     TimedOut(),
-    LimitExceeded(max_bytes: Int),
-    Other(detail: String),
+    LimitExceeded(),
+    Other(),
 };
+
+/// An opaque I/O failure. Use the named factories and accessors rather than
+/// matching or constructing the storage representation directly.
+public type sendable IoError;
 
 /// A `Reader` that yields at most `limit` bytes from the wrapped reader, then reports EOF.
 public type mutable LimitReader[R: Reader];
@@ -267,7 +268,7 @@ given[R: Reader] BufReader[R] {
     /// Read to end and decode UTF-8 in one pass (the free `read_string`'s
     /// optimized form on a `BufReader`): the buffered bytes flow straight into
     /// the accumulator, no intermediate chunk hop. Invalid UTF-8 reports
-    /// `IoError.InvalidUtf8`.
+    /// `IoError.invalid_utf8()`.
     public read_string(self): Result[String];
     /// A one-shot cursor over the pieces between `delim` occurrences (the raw
     /// generalization of `lines()`): byte copies, delimiter removed, no
@@ -298,14 +299,15 @@ given[R: Reader] BufLinesIterator[R]: Iterator[Result[String]] {
     public next(self): Option[Result[String]];
 };
 
-/// `Iterator[Result[List[UInt8]]]` for `BufSplitIterator`: one byte-copy
+/// `Iterator[Result[[]UInt8]]` for `BufSplitIterator`: one owned byte window
 /// piece per delimiter-terminated span.
-given[R: Reader] BufSplitIterator[R]: Iterator[Result[List[UInt8]]] {
+given[R: Reader] BufSplitIterator[R]: Iterator[Result[[]UInt8]] {
     /// Return the next piece (delimiter removed), or `None` at end of input.
     /// A read failure surfaces once as `Some(Error(...))`; after it (or at
     /// EOF) the cursor is spent. The un-delimited remainder comes out as the
     /// final piece; a trailing delimiter does NOT open an empty phantom piece.
-    public next(self): Option[Result[List[UInt8]]];
+    /// Every successful item owns a read-only window independent of the cursor.
+    public next(self): Option[Result[[]UInt8]];
 };
 
 /// Creates `BufWriter` values and provides byte, string, line, and rune writes.
@@ -435,6 +437,28 @@ given Discard: Writer {
     public write(self, from: []UInt8 =): Result[Int];
     /// Nothing buffered, nothing to flush.
     public flush(self): Result[Void];
+};
+
+/// Construct and inspect I/O failures without exposing their storage.
+given IoError {
+    /// Construct an invalid-UTF-8 failure.
+    public invalid_utf8(): IoError;
+    /// Construct a zero-length-write failure.
+    public write_zero(): IoError;
+    /// Construct an unexpected-end-of-stream failure.
+    public unexpected_eof(): IoError;
+    /// Construct an operation-timeout failure.
+    public timed_out(): IoError;
+    /// Construct a configured byte-limit failure.
+    public limit_exceeded(max_bytes: Int): IoError;
+    /// Construct an I/O failure with a diagnostic supplied by the caller.
+    public other(detail: String): IoError;
+    /// Return the stable failure classification.
+    public kind(self): IoErrorKind;
+    /// Return the caller-supplied diagnostic for an `Other` failure.
+    public detail(self): Option[String];
+    /// Return the configured byte ceiling for a `LimitExceeded` failure.
+    public max_bytes(self): Option[Int];
 };
 
 /// Implements `Error`, giving each case a human-readable message.
@@ -670,12 +694,15 @@ given[R: Reader, W: Writer] TeeReader[R, W]: Reader {
 
 /// Adds whole-stream reads to every `Reader`.
 given Reader {
-    /// Read all bytes from self until EOF. Returns all bytes as a list.
-    public read_all(self): Result[List[UInt8]];
+    /// Read all bytes from self until EOF into an owned read-only window.
+    /// The window retains its storage after the Reader and this call go away.
+    public read_all(self): Result[[]UInt8];
     /// Read through EOF while enforcing a maximum byte count. Reads one byte
     /// beyond the limit to distinguish an exact-length stream from an
     /// oversized one, and otherwise preserves the source Reader's errors.
-    public read_all_limited(self, max_bytes: Int =): Result[List[UInt8]];
+    /// A negative limit is a programming error and panics. The returned
+    /// read-only window owns its backing storage.
+    public read_all_limited(self, max_bytes: Int =): Result[[]UInt8];
     /// Copy all bytes from self into `into`（`into:` 方向标签同 `read`）。
     /// Returns total bytes copied.
     public copy_all[W: Writer](self, into: W =): Result[Int];

@@ -47,14 +47,14 @@ protected let parse_server_request_target(
     host: String,
 ): Result[Url] = {
     if target == "*" then {
-        if not (method is .Options()) then {
+        if method.to_string() != "OPTIONS" then {
             return Result[Url].Error(
                 protocol_error("parse request target", "asterisk-form requires OPTIONS"),
             );
         };
         return UrlBuilder.new().set_path("*").build();
     };
-    if method is .Connect() then {
+    if method.to_string() == "CONNECT" then {
         let authority = parse_server_authority(target) or return;
         let has_explicit_port = if target.starts_with("[") then target.contains("]:")
         else target.contains(":");
@@ -178,7 +178,7 @@ protected let parse_server_request(
             break;
         };
         header_count += 1;
-        total_header_bytes += line.count() + 2;
+        total_header_bytes += http_string_to_bytes(line).count() + 2;
         if header_count > config.header_count_limit or total_header_bytes > config.header_byte_limit then {
             return Result[HttpParsedRequest].Error(
                 header_limit_error("request headers exceed configured limits"),
@@ -268,6 +268,8 @@ protected let parse_server_request(
             0,
             true,
             false,
+            0,
+            config.body_byte_limit,
             deadline,
             config.header_count_limit,
             config.header_byte_limit,
@@ -285,6 +287,8 @@ protected let parse_server_request(
                 0,
                 false,
                 Option[Int].None(),
+                0,
+                Int.max_value(),
                 deadline,
                 false,
             ),
@@ -317,6 +321,15 @@ protected let parse_server_request(
             };
             when canonical in {
                 .Some(length) then {
+                    if length > config.body_byte_limit then {
+                        return Result[HttpParsedRequest].Error(
+                            http_error(
+                                HttpErrorKind.BodyLimit(),
+                                "parse Content-Length",
+                                "request body exceeds configured limit",
+                            ),
+                        );
+                    };
                     let state = HttpServerBodyState(
                         connection,
                         HttpServerBodyFraming.Fixed(),
@@ -324,6 +337,8 @@ protected let parse_server_request(
                         0,
                         false,
                         length == 0,
+                        0,
+                        config.body_byte_limit,
                         deadline,
                         config.header_count_limit,
                         config.header_byte_limit,
@@ -341,6 +356,8 @@ protected let parse_server_request(
                             0,
                             false,
                             Option[Int].Some(length),
+                            0,
+                            Int.max_value(),
                             deadline,
                             length == 0,
                         ),
@@ -381,12 +398,12 @@ protected let send_server_error(
     deadline: Option[MonoTime],
 ): Void = {
     let response = HttpResponse.new(status);
-    let _ = response.set_header("Connection", "close");
+    let _ = response.headers().set("Connection", "close");
     response.set_body(HttpBody.from_string(status.reason()));
     let _ = serialize_server_response(
         connection,
         response,
-        HttpMethod.Get(),
+        HttpMethod.get(),
         false,
         false,
         deadline,
@@ -421,10 +438,10 @@ protected let serialize_server_response(
             ),
         );
     };
-    let no_body = method is .Head() or status.is_informational() or Int(status.code()) == 204 or Int(
+    let no_body = method.to_string() == "HEAD" or status.is_informational() or Int(
         status.code(),
-    ) == 205 or Int(status.code()) == 304;
-    if Int(status.code()) >= 200 and method is .Connect() then {
+    ) == 204 or Int(status.code()) == 205 or Int(status.code()) == 304;
+    if Int(status.code()) >= 200 and method.to_string() == "CONNECT" then {
         connection.discard();
         return Result[Bool].Error(
             protocol_error(
@@ -563,13 +580,13 @@ protected let serialize_server_response(
     };
     head.push_string("\r\n");
     connection.write_all_bytes(
-        head.to_string().as_bytes(),
+        http_string_to_bytes(head.to_string()),
         deadline,
         "write HTTP response headers",
     ) or return;
 
     if no_body then {
-        let _ = body.close();
+        body.close();
         return Result[Bool].Ok(keep_alive);
     };
     let buffer = make_bytes(8192);
@@ -619,6 +636,6 @@ protected let serialize_server_response(
             "finish chunked response body",
         ) or return,
     };
-    body.close() or return;
+    body.close();
     return Result[Bool].Ok(keep_alive);
 };

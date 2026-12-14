@@ -250,21 +250,46 @@ given BatchCompletion {
 /// Typed failures returned by `TaskPool`: submitting to a closed pool, or
 /// failing to join one of the pool's worker threads. The worker error remains
 /// available through `Error.source`.
-public type sendable TaskPoolError {
+protected type sendable TaskPoolErrorValue {
     Closed(),
     WorkerWaitFailed(cause: Error),
+};
+
+/// Stable classifications for task-pool failures.
+public type sendable TaskPoolErrorKind {
+    Closed(),
+    WorkerWaitFailed(),
+};
+
+/// An opaque task-pool failure.
+public type sendable TaskPoolError(protected value: TaskPoolErrorValue);
+
+/// Construct and inspect task-pool failures.
+given TaskPoolError {
+    /// Construct a failure for submitting work to a closed pool.
+    public closed(): TaskPoolError = TaskPoolError(TaskPoolErrorValue.Closed());
+
+    /// Construct a worker-join failure while preserving its cause.
+    public worker_wait_failed(cause: Error): TaskPoolError =
+        TaskPoolError(TaskPoolErrorValue.WorkerWaitFailed(cause));
+
+    /// Return the stable failure classification.
+    public kind(self): TaskPoolErrorKind = when self.value in {
+        .Closed() then TaskPoolErrorKind.Closed(),
+        .WorkerWaitFailed(_) then TaskPoolErrorKind.WorkerWaitFailed(),
+    };
 };
 
 /// Error implementation for `TaskPoolError`, preserving a worker-join cause.
 given TaskPoolError: Error {
     /// Stable human-readable text for the failing operation.
-    public message(self): String = when self in {
+    public message(self): String = when self.value in {
         .Closed() then "task pool closed",
         .WorkerWaitFailed(_) then "failed to wait task pool worker",
     };
 
     /// Closed pools have no wrapped cause; worker join failures retain it.
-    public source(self): Option[Error] = when self in {
+    public source(self): Option[Error] = when self.value in {
         .Closed() then Option[Error].None(),
         .WorkerWaitFailed(cause) then Option[Error].Some(cause),
     };
@@ -378,7 +403,7 @@ given TaskPool {
         self.tracker.enter();
         if not self.queue.begin_submission() then {
             self.tracker.leave();
-            return Result[Void].Error(TaskPoolError.Closed());
+            return Result[Void].Error(TaskPoolError.closed());
         };
         self.queue.send(item);
         self.queue.end_submission();
@@ -423,7 +448,7 @@ given TaskPool {
                 .Ok(_) then {},
                 .Error(cause) then {
                     outcome = Result[Void].Error(
-                        TaskPoolError.WorkerWaitFailed(cause),
+                        TaskPoolError.worker_wait_failed(cause),
                     );
                 },
             };

@@ -21,20 +21,17 @@ Import the module with `using "std/http" { ... };`.
 public type sendable CookieError;
 
 /// A supported HTTP Content-Encoding token.
-public type sendable ContentEncoding {
+public type sendable HttpContentEncoding {
     Gzip(),
     Deflate(),
     Identity(),
 };
 
-/// Compatibility name for the HTTP-specific content-coding type.
-public type HttpContentEncoding = ContentEncoding;
-
 /// Immutable response-decompression and output-ceiling policy.
 public type sendable HttpDecompressionConfig;
 
-/// A request method, including extension methods represented by a valid HTTP token.
-public type sendable HttpMethod {
+/// Stable categories available for matching an opaque HTTP method.
+public type sendable HttpMethodKind {
     Get(),
     Head(),
     Post(),
@@ -44,8 +41,11 @@ public type sendable HttpMethod {
     Options(),
     Trace(),
     Patch(),
-    Extension(value: String),
+    Extension(),
 };
+
+/// A request method, including extension methods represented by a valid HTTP token.
+public type sendable HttpMethod;
 
 /// A validated three-digit HTTP response status.
 public type sendable HttpStatus;
@@ -89,22 +89,25 @@ public type sendable HttpErrorKind {
 /// HTTP operation failure with stable classification and diagnostic text.
 public type sendable HttpError;
 
-/// Immutable automatic redirect scope and hop policy.
-public type sendable RedirectPolicy {
+/// Stable categories available for matching an opaque redirect policy.
+public type sendable HttpRedirectPolicyKind {
     Disabled(),
-    SameOrigin(max_redirects: Int),
-    CrossOrigin(max_redirects: Int, allow_https_to_http: Bool),
+    SameOrigin(),
+    CrossOrigin(),
 };
 
-/// Compatibility name for the HTTP redirect policy.
-public type HttpRedirectPolicy = RedirectPolicy;
+/// Immutable validated automatic redirect scope and hop policy.
+public type sendable HttpRedirectPolicy;
 
-/// Credentials attached only to an explicitly configured HTTP proxy.
-public type sendable HttpProxyAuth {
+/// Stable categories available for matching opaque proxy authentication.
+public type sendable HttpProxyAuthKind {
     None(),
-    Basic(username: String, password: String),
-    Bearer(token: String),
+    Basic(),
+    Bearer(),
 };
+
+/// Validated credentials attached only to an explicitly configured HTTP proxy.
+public type sendable HttpProxyAuth;
 
 /// Immutable HTTP proxy endpoint and authentication policy.
 public type sendable HttpProxyConfig;
@@ -164,7 +167,7 @@ given HttpBody {
     /// Return a fresh body over the same memory-backed bytes.
     public replay(self): Result[HttpBody];
     /// Close the body; an unconsumed response connection is discarded.
-    public close(self): Result[Void];
+    public close(self): Void;
 };
 
 /// Decode HTTP framing through the standard Reader boundary.
@@ -293,7 +296,7 @@ given SetCookie: ToString {
 /// Construct and use a bounded concurrent cookie store.
 given CookieJar {
     /// Create an empty jar retaining at most `max_cookies` entries.
-    public new(max_cookies: Int = 1024, max_cookies_per_domain: Int = 128): Result[CookieJar];
+    public new(max_cookies: Int = 1024, max_cookies_per_domain: Int = 128): CookieJar;
     /// Return the number of currently retained cookies after pruning expiry.
     public count(self): Int;
     /// Discard all retained cookies.
@@ -302,24 +305,22 @@ given CookieJar {
     public store(self, url: Url, set_cookie: SetCookie): Result[Void];
     /// Store every `Set-Cookie` field in a response header snapshot.
     public store_from_headers(self, url: Url, headers: HttpHeaders): Void;
-    /// Store every `Set-Cookie` field in an HTTP response.
+    /// Store every `Set-Cookie` field in a complete response.
     public store_from_response(self, url: Url, response: HttpResponse): Void;
     /// Return the Cookie field value for a top-level request.
     public cookie_header(self, url: Url, site_url: Option[Url] = .None()): Option[String];
-    /// Return cookies as a renderable request-field value.
-    public cookies_for(self, url: Url, site_url: Option[Url] = .None()): String;
     /// Add a Cookie field when the request does not already provide one.
     public add_to_request(self, request: HttpRequest): Result[Void];
 };
 
 /// Parse one HTTP Content-Encoding token without silently accepting aliases.
-given ContentEncoding: Parseable {
+given HttpContentEncoding: Parseable {
     /// Parse an exact supported HTTP content-coding token.
-    public parse(value: String): Result[ContentEncoding];
+    public parse(value: String): Result[HttpContentEncoding];
 };
 
 /// Render a supported content-coding as its HTTP token.
-given ContentEncoding: ToString {
+given HttpContentEncoding: ToString {
     /// Return the canonical lowercase HTTP content-coding token.
     public to_string(self): String;
 };
@@ -327,7 +328,7 @@ given ContentEncoding: ToString {
 /// Build immutable HTTP response-decompression policies.
 given HttpDecompressionConfig {
     /// Opt in to transparent gzip/deflate decoding with a bounded output size.
-    public new(max_decoded_bytes: Int = 67108864): Result[HttpDecompressionConfig];
+    public new(max_decoded_bytes: Int = 67108864): HttpDecompressionConfig;
     /// Whether transparent response decoding is enabled.
     public enabled(self): Bool;
     /// Return the maximum decoded response bytes.
@@ -335,7 +336,7 @@ given HttpDecompressionConfig {
     /// Disable transparent decoding without changing the limit.
     public with_enabled(self, enabled: Bool): HttpDecompressionConfig;
     /// Set the maximum bytes returned after all Content-Encoding layers.
-    public with_max_decoded_bytes(self, bytes: Int): Result[HttpDecompressionConfig];
+    public with_max_decoded_bytes(self, bytes: Int): HttpDecompressionConfig;
     /// Value used for the automatic Accept-Encoding request field.
     public accept_encoding(self): String;
 };
@@ -347,7 +348,9 @@ given HttpBody {
     /// The returned body owns the complete reader chain and therefore retains
     /// the source connection until decoding reaches EOF. Unknown encodings and
     /// malformed or trailing compressed data are errors, never passthrough.
-    public compressed(self, headers: HttpHeaders, config: HttpDecompressionConfig): Result[HttpBody];
+    /// The configured ceiling and the client response-body ceiling both apply
+    /// to final decoded output; intermediate layers use a separate finite bound.
+    public into_decompressed(self, headers: HttpHeaders, config: HttpDecompressionConfig): Result[HttpBody];
 };
 
 /// Inspect and mutate shared HTTP messages.
@@ -360,12 +363,12 @@ given HttpRequest {
     public url(self): Url;
     /// Return the shared request headers.
     public headers(self): HttpHeaders;
+    /// Replace one request header by name, validating the field and value.
+    public set_header(self, name: String, value: String): Result[Void];
     /// Return the shared one-use body, if set.
     public body(self): Option[HttpBody];
-    /// Set or replace a request header after validation.
-    public set_header(self, name: String, value: String): Result[Void];
     /// Set the body once, preserving the original Reader on duplicate attempts.
-    public set_body(self, body: HttpBody): Result[HttpRequest];
+    public set_body(self, body: HttpBody): HttpRequest;
 };
 
 /// Access public server request state.
@@ -396,10 +399,10 @@ given HttpResponse {
     public status(self): HttpStatus;
     /// Return the shared response headers.
     public headers(self): HttpHeaders;
+    /// Replace one response header by name, validating the field and value.
+    public set_header(self, name: String, value: String): Result[Void];
     /// Return the one-use streaming response body.
     public body(self): HttpBody;
-    /// Set or replace a response header after validation.
-    public set_header(self, name: String, value: String): Result[Void];
     /// Replace the response body and return the shared response.
     public set_body(self, body: HttpBody): HttpResponse;
     /// Create a plain-text error response with defensive browser headers.
@@ -441,7 +444,9 @@ given HttpClientConfig {
     /// Limit total response-header bytes.
     public with_max_response_header_bytes(self, bytes: Int): HttpClientConfig;
     /// Limit response-header field lines.
-    public with_max_response_headers(self, count: Int): HttpClientConfig;
+    public with_max_response_header_count(self, count: Int): HttpClientConfig;
+    /// Limit raw and, when enabled, final decoded bytes from one response body.
+    public with_max_response_body_bytes(self, bytes: Int): HttpClientConfig;
     /// Replace the TLS client policy used by HTTPS requests.
     public with_tls_config(self, config: TlsClientConfig): HttpClientConfig;
     /// Replace the automatic redirect policy.
@@ -458,27 +463,51 @@ given HttpClientConfig {
 };
 
 /// Construct and inspect automatic redirect policies.
-given RedirectPolicy {
+given HttpRedirectPolicy {
+    /// Disable automatic redirects.
+    public disabled(): HttpRedirectPolicy;
     /// Create a same-origin policy with a validated hop limit.
-    public new(max_redirects: Int = 10): Result[RedirectPolicy];
-    /// Create a same-origin policy with a validated hop limit.
-    public same_origin(max_redirects: Int = 10): Result[RedirectPolicy];
+    public same_origin(max_redirects: Int = 10): Result[HttpRedirectPolicy];
     /// Create a cross-origin policy with explicit HTTPS downgrade control.
-    public cross_origin(max_redirects: Int = 10, allow_https_to_http: Bool = false): Result[RedirectPolicy];
+    public cross_origin(max_redirects: Int = 10, allow_https_to_http: Bool = false): Result[HttpRedirectPolicy];
+    /// Return the stable category without exposing associated policy fields.
+    public kind(self): HttpRedirectPolicyKind;
     /// Return the configured redirect-hop limit.
     public max_redirects(self): Int;
+    /// Return whether this policy permits an HTTPS-to-HTTP redirect.
+    public allows_https_to_http(self): Bool;
+};
+
+/// Construct validated opaque proxy authentication values.
+given HttpProxyAuth {
+    /// Do not send proxy authentication.
+    public none(): HttpProxyAuth;
+    /// Send Basic authentication whose credentials are encoded as Base64.
+    public basic(username: String, password: String): HttpProxyAuth;
+    /// Send a validated bearer token.
+    public bearer(token: String): Result[HttpProxyAuth];
+    /// Return the stable category without exposing credential storage.
+    public kind(self): HttpProxyAuthKind;
+    /// Return the Basic username when this is Basic authentication.
+    public username(self): Option[String];
+    /// Return the Basic password when this is Basic authentication.
+    public password(self): Option[String];
+    /// Return the token when this is Bearer authentication.
+    public token(self): Option[String];
 };
 
 /// Construct immutable explicit proxy policies.
 given HttpProxyConfig {
     /// Use an explicitly configured HTTP or HTTPS proxy URL.
-    public new(url: Url, auth: HttpProxyAuth = HttpProxyAuth.None()): Result[HttpProxyConfig];
+    public new(url: Url, auth: Option[HttpProxyAuth] = .None()): Result[HttpProxyConfig];
     /// Replace the proxy authentication policy.
-    public with_auth(self, auth: HttpProxyAuth): Result[HttpProxyConfig];
+    public with_auth(self, auth: HttpProxyAuth): HttpProxyConfig;
     /// Replace the TLS policy used for an HTTPS proxy connection.
     public with_tls_config(self, config: TlsClientConfig): HttpProxyConfig;
-    /// Add one exact host, `*`, or leading-dot suffix to the bypass list.
-    public with_bypass(self, host: String): Result[HttpProxyConfig];
+    /// Append one exact host, `*`, or leading-dot suffix to the bypass list.
+    public with_bypass_host(self, host: String): Result[HttpProxyConfig];
+    /// Replace the bypass list with validated hosts, `*`, or leading-dot suffixes.
+    public with_bypass_hosts(self, bypass_hosts: []String): Result[HttpProxyConfig];
     /// Return the configured proxy URL.
     public url(self): Url;
     /// Return the proxy-only authentication policy.
@@ -499,6 +528,8 @@ given HttpServerConfig {
     public with_request_io_timeout(self, timeout: Duration): HttpServerConfig;
     /// Limit the idle interval between requests on one persistent connection.
     public with_keepalive_timeout(self, timeout: Duration): HttpServerConfig;
+    /// Limit bytes accepted from one server request body.
+    public with_max_request_body_bytes(self, bytes: Int): HttpServerConfig;
 };
 
 /// Parse HTTP route patterns and inspect path matches.
@@ -531,16 +562,12 @@ given HttpRouteMatch {
 given HttpRouter {
     /// Create an empty router.
     public new(): HttpRouter;
-    /// Route one exact method and exact literal path.
+    /// Route one method using an exact, parameterized, or wildcard path pattern.
     public route(self, method: HttpMethod, pattern: String, handler: HttpHandler): Result[Void];
-    /// Route every method for one exact literal path.
+    /// Route every method using an exact, parameterized, or wildcard path pattern.
     public route_any(self, pattern: String, handler: HttpHandler): Result[Void];
-    /// Route one exact method using a parsed parameter or wildcard pattern.
-    public route_pattern(self, method: HttpMethod, pattern: String, handler: HttpHandler): Result[Void];
-    /// Route every method using a parsed parameter or wildcard pattern.
-    public route_any_pattern(self, pattern: String, handler: HttpHandler): Result[Void];
     /// Append middleware. The first registration is outermost.
-    public use(self, middleware: HttpMiddleware): Result[Void];
+    public use(self, middleware: HttpMiddleware): Void;
     /// Return a sendable handler over immutable route and middleware snapshots.
     public handler(self): HttpHandler;
 };
@@ -551,8 +578,6 @@ given HttpServer {
     public bind[T: ToSocketAddr](addr: T): Result[HttpServer];
     /// Bind an HTTP/1.1 HTTPS listener using the default HTTP policy.
     public bind_tls[T: ToSocketAddr](addr: T, tls_config: TlsServerConfig): Result[HttpServer];
-    /// Bind an HTTP/1.1 HTTPS listener from a validated identity.
-    public bind_tls_identity[T: ToSocketAddr](addr: T, identity: TlsIdentity): Result[HttpServer];
     /// Bind a listening socket and create its bounded concurrent worker pool.
     public bind_from_config[T: ToSocketAddr](addr: T, config: HttpServerConfig): Result[HttpServer];
     /// Bind an HTTPS listener using explicit TLS and HTTP server policies.
@@ -569,6 +594,32 @@ given HttpServer {
 given HttpMethod: Parseable {
     /// Parse a case-sensitive HTTP token as a method.
     public parse(text: String): Result[HttpMethod];
+};
+
+/// Construct validated request methods without exposing their representation.
+given HttpMethod {
+    /// Construct the `GET` method.
+    public get(): HttpMethod;
+    /// Construct the `HEAD` method.
+    public head(): HttpMethod;
+    /// Construct the `POST` method.
+    public post(): HttpMethod;
+    /// Construct the `PUT` method.
+    public put(): HttpMethod;
+    /// Construct the `DELETE` method.
+    public delete(): HttpMethod;
+    /// Construct the `CONNECT` method.
+    public connect(): HttpMethod;
+    /// Construct the `OPTIONS` method.
+    public options(): HttpMethod;
+    /// Construct the `TRACE` method.
+    public trace(): HttpMethod;
+    /// Construct the `PATCH` method.
+    public patch(): HttpMethod;
+    /// Return the stable category without exposing extension storage.
+    public kind(self): HttpMethodKind;
+    /// Return the extension token for an extension method.
+    public extension(self): Option[String];
 };
 
 /// Render request methods as protocol tokens.

@@ -60,13 +60,13 @@ given JsonNumber {
     /// Build a number from an exact `UInt`.
     public from_uint(value: UInt): JsonNumber = JsonNumber(JsonNumberRep.UIntRep(value));
 
-    /// Build a number from a finite `Float64`. NaN and either infinity are
-    /// outside the JSON number domain and return a positioned `JsonError`.
-    public from_float(value: Float64): Result[JsonNumber] = {
+    /// Build a number from a finite `Float64`. Passing NaN or either infinity
+    /// is a programming error and panics.
+    public from_float(value: Float64): JsonNumber = {
         if value.is_nan() or value.is_inf() then {
-            return Result[JsonNumber].Error(JsonError("number is not finite", 0));
+            panic("JsonNumber.from_float: number is not finite");
         };
-        return Result[JsonNumber].Ok(JsonNumber(JsonNumberRep.FloatRep(value)));
+        return JsonNumber(JsonNumberRep.FloatRep(value));
     };
 
     /// The exact `Int` value of an integer form (`UInt` converts when it
@@ -97,12 +97,12 @@ given JsonNumber {
         .FloatRep(_) then Option[UInt].None(),
     };
 
-    /// The value as `Float64` (an integer beyond 2^53 rounds -- read the
-    /// integer form with `as_int` / `as_uint` for the exact value).
-    public as_float(self): Float64 = when self.rep in {
-        .IntRep(v) then Float64(v),
-        .UIntRep(v) then Float64(v),
-        .FloatRep(v) then v,
+    /// Return the value as `Float64` (an integer beyond 2^53 rounds -- read
+    /// the integer form with `as_int` / `as_uint` for the exact value).
+    public as_float(self): Option[Float64] = when self.rep in {
+        .IntRep(v) then Option[Float64].Some(Float64(v)),
+        .UIntRep(v) then Option[Float64].Some(Float64(v)),
+        .FloatRep(v) then Option[Float64].Some(v),
     };
 
     // 精确桥：只在 |n| <= 2^53 的安全整数域内做浮点-整数相等（该域内
@@ -412,7 +412,7 @@ given JsonValue {
     /// a number. An integer payload converts (and can round past 2^53 --
     /// read `as_number` and its `as_int` / `as_uint` for the exact value).
     public as_float(self): Option[Float64] = when self in {
-        .Number(v) then Option[Float64].Some(v.as_float()),
+        .Number(v) then v.as_float(),
         _ then Option[Float64].None(),
     };
 

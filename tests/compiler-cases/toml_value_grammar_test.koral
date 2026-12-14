@@ -9,31 +9,28 @@ using "std/toml" { ... };
 using "std" { ... };
 
 let main(): Int = {
-    let numbers_result = parse_toml(
+    let numbers_result = TomlValue.parse(
         "min = -9223372036854775808\nmax = 9223372036854775807\nhex = 0xDEAD_BEEF\noct = 0o755\nbin = 0b1010\nfloat = 1_2.5e+1\n",
     );
     let numbers = when numbers_result in {
         .Ok(value) then value,
         .Error(error) then panic("numbers: " + error.message()),
     };
-    when to_toml(numbers) in {
-        .Ok(text) then if text.contains("-9223372036854775808")
-            and text.contains("3735928559") and text.contains("float = 125.0")
-            then println("integers_ok") else println("FAIL integers: " + text),
-        .Error(e) then println("FAIL integers: " + e.message()),
-    };
+    let number_text = numbers.to_string();
+    if number_text.contains("-9223372036854775808")
+        and number_text.contains("3735928559")
+        and number_text.contains("float = 125.0")
+        then println("integers_ok") else println("FAIL integers: " + number_text);
 
-    let strings = parse_toml(
+    let strings = TomlValue.parse(
         "basic = \"a\\tb\\n\\u20AC\"\nliteral = 'c:\\path'\nmultiline = \"\"\"first\nsecond\"\"\"\nliteral_multi = '''one\ntwo'''\n",
     ).unwrap();
-    when to_toml(strings) in {
-        .Ok(text) then if text.contains("\\t") and text.contains("\\n")
-            and text.contains("€") and text.contains("c:\\\\path")
-            then println("strings_ok") else println("FAIL strings: " + text),
-        .Error(e) then println("FAIL strings: " + e.message()),
-    };
+    let string_text = strings.to_string();
+    if string_text.contains("\\t") and string_text.contains("\\n")
+        and string_text.contains("€") and string_text.contains("c:\\\\path")
+        then println("strings_ok") else println("FAIL strings: " + string_text);
 
-    let dates = parse_toml(
+    let dates = TomlValue.parse(
         "date = 1979-05-27\ntime = 07:32:00.100\nlocal = 1979-05-27 07:32:00\noffset = 1979-05-27t07:32:00z\n",
     ).unwrap();
     when dates in {
@@ -46,10 +43,10 @@ let main(): Int = {
         _ then println("FAIL dates root"),
     };
 
-    let structures = parse_toml(
+    let structures = TomlValue.parse(
         "a.b = 1\ninline = { x.y = 2, z = [3, 4] }\n[[products]]\nname = \"one\"\n[[products.details]]\nkind = \"first\"\n",
     ).unwrap();
-    let canonical = to_toml(structures).unwrap();
+    let canonical = structures.to_string();
     if canonical.contains("[a]") and canonical.contains("[inline.x]")
         and canonical.contains("products = [") then println("structures_ok")
     else println("FAIL structures: " + canonical);
@@ -69,7 +66,7 @@ let main(): Int = {
     malformed.push("x = { a = 1, }\n");
     let mutable all_invalid = true;
     for text in malformed then {
-        when parse_toml(text) in {
+        when TomlValue.parse(text) in {
             .Ok(_) then {
                 all_invalid = false;
             },
@@ -78,9 +75,9 @@ let main(): Int = {
     };
     if all_invalid then println("malformed_ok") else println("FAIL malformed");
 
-    let rendered = to_toml(structures).unwrap();
-    let reparsed = parse_toml(rendered).unwrap();
-    let rerendered = to_toml(reparsed).unwrap();
+    let rendered = structures.to_string();
+    let reparsed = TomlValue.parse(rendered).unwrap();
+    let rerendered = reparsed.to_string();
     if rerendered == rendered then println("render_roundtrip_ok")
     else println("FAIL render roundtrip");
     return 0;

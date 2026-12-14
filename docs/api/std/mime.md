@@ -23,7 +23,7 @@ public let decode_mime_extended_value(value: String): Result[String];
 /// Inspect at most `max_prefix_bytes` bytes and return a deterministic MIME
 /// guess. Fixed signatures take precedence; conservative text/JSON/markup
 /// checks follow, and unknown binary data falls back to `application/octet-stream`.
-/// A negative prefix limit is reported as a structured `MimeError`.
+/// A negative prefix limit is a programming error and panics.
 public let sniff_media_type(bytes: []UInt8, max_prefix_bytes: Int = 8192): Result[MimeSniffResult];
 ```
 
@@ -42,7 +42,7 @@ public type mutable MultipartReader[R: Reader];
 public type mutable MultipartWriter[W: Writer];
 
 /// A MIME value or header parsing failure.
-public type sendable MimeError(public detail: String, public position: Int);
+public type sendable MimeError;
 
 /// An immutable MIME media type and its case-insensitive parameters.
 public type sendable MediaType;
@@ -121,7 +121,7 @@ given[W: Writer] MultipartWriter[W] {
     public finish(self): Result[Void];
 };
 
-/// Prevent silently dropping an unfinished multipart stream.
+/// Flush already-rendered multipart bytes without generating a closing delimiter.
 given[W: Writer] MultipartWriter[W]: Drop {};
 
 /// Convenience accessors for content-sniffing results.
@@ -136,6 +136,14 @@ given MimeSniffResult {
 given MimeSniffConfidence: ToString {
     /// Return the stable confidence name.
     public to_string(self): String;
+};
+
+/// Inspect MIME parsing diagnostics.
+given MimeError {
+    /// Return the parser diagnostic.
+    public detail(self): String;
+    /// Return the input byte offset.
+    public position(self): Int;
 };
 
 /// Exposes MIME syntax failures through the standard error surface.

@@ -697,6 +697,11 @@ int __koral_tls_session_cache_clear(uint64_t cache_id) {
     return -1;
 }
 
+int __koral_tls_session_cache_free(uint64_t cache_id) {
+    (void)cache_id;
+    return 0;
+}
+
 int __koral_tls_last_global_error(char *out, size_t capacity) {
     size_t length = strnlen(koral_tls_global_error, sizeof(koral_tls_global_error) - 1);
     size_t count = length < capacity ? length : capacity;

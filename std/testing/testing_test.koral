@@ -22,3 +22,30 @@ using "std/os" { path_exists };
     #expect(path_exists(dir)) or return;
     return pass();
 };
+
+#test let error_accessors(t: Test): Result[Void] = {
+    when fail("intentional probe") in {
+        .Ok(_) then return fail("failure result unexpectedly passed"),
+        .Error(error) then {
+            if error is failure: TestFailure then {
+                #expect(failure.file().is_empty()) or return;
+                #expect(failure.line() == 0) or return;
+                #expect(failure.column() == 0) or return;
+                #expect(failure.detail() == "intentional probe") or return;
+            } else {
+                return fail("fail() did not preserve TestFailure");
+            };
+        },
+    };
+    when skip("intentional skip") in {
+        .Ok(_) then return fail("skip result unexpectedly passed"),
+        .Error(error) then {
+            if error is skipped: TestSkipped then {
+                #expect(skipped.reason() == "intentional skip") or return;
+            } else {
+                return fail("skip() did not preserve TestSkipped");
+            };
+        },
+    };
+    return pass();
+};

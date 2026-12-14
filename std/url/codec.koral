@@ -18,7 +18,7 @@ protected let percent_unreserved(b: UInt8): Bool = {
 /// Percent-encode text for a URL component. The unreserved set passes
 /// through untouched, as does anything named in `safe`; every other byte
 /// becomes `%XX` (uppercase hex).
-public let percent_encode(s: String, safe: String = ""): String = {
+public let encode_percent(s: String, safe: String = ""): String = {
     let safe_bytes = safe.as_bytes();
     let bytes = s.as_bytes();
     let mutable out = StringBuilder.new();
@@ -139,7 +139,7 @@ protected let first_invalid_utf8(bytes: []UInt8): Int = {
 /// Decode percent-escapes back into text (pure RFC 3986: `+` stays `+`).
 /// A `%` not followed by two hex digits is an error, and so are decoded
 /// bytes that are not UTF-8; the message says which and where.
-public let percent_decode(s: String): Result[String] = {
+public let decode_percent(s: String): Result[String] = {
     let bytes = s.as_bytes();
     let mutable out = List[UInt8].new();
     let origins = List[Int].new();
@@ -149,17 +149,17 @@ public let percent_decode(s: String): Result[String] = {
         if b == 37 then {
             if i + 2 >= bytes.count() then {
                 return Result[String].Error(
-                    UrlError("percent_decode: truncated escape at offset \(i)", i),
+                    UrlError("decode_percent: truncated escape at offset \(i)", i),
                 );
             };
             let hi = hex_digit(bytes[i + 1]) or else {
                 return Result[String].Error(
-                    UrlError("percent_decode: invalid escape at offset \(i)", i),
+                    UrlError("decode_percent: invalid escape at offset \(i)", i),
                 );
             };
             let lo = hex_digit(bytes[i + 2]) or else {
                 return Result[String].Error(
-                    UrlError("percent_decode: invalid escape at offset \(i)", i),
+                    UrlError("decode_percent: invalid escape at offset \(i)", i),
                 );
             };
             out.push(UInt8((hi << 4) | lo));
@@ -175,7 +175,7 @@ public let percent_decode(s: String): Result[String] = {
     if invalid_at >= 0 then {
         return Result[String].Error(
             UrlError(
-                "percent_decode: decoded bytes are not valid UTF-8",
+                "decode_percent: decoded bytes are not valid UTF-8",
                 origins[invalid_at],
             ),
         );
@@ -206,7 +206,7 @@ protected let query_escape(s: String): String = {
 };
 
 /// Query-string unescaping: `+` is a space and `%XX` decodes; a bad escape
-/// is an error (the `percent_decode` messages, with `+` handling in front).
+/// is an error (the `decode_percent` messages, with `+` handling in front).
 protected let query_unescape(s: String, who: String, at: Int): Result[String] = {
     let bytes = s.as_bytes();
     let mutable widened = List[UInt8].new();
@@ -263,7 +263,7 @@ protected let query_unescape(s: String, who: String, at: Int): Result[String] = 
 /// Parse a query string (`a=1&b=2&b=3`) into a map. Splits on `&` then the
 /// first `=`; both sides unescape (form flavor: `+` is a space); a repeated
 /// key collects values in order. A pair with no `=` has an empty value.
-public let parse_query(s: String): Result[Dict[String, List[String]]] = {
+public let parse_url_query(s: String): Result[Dict[String, List[String]]] = {
     let raw = s.as_bytes();
     let mutable result = Dict[String, List[String]].new();
     let mutable seg_start = 0;
@@ -279,12 +279,12 @@ public let parse_query(s: String): Result[Dict[String, List[String]]] = {
                 let key_raw = if eq >= 0 then seg.substring(0..<eq) else seg;
                 let val_raw = if eq >= 0 then seg.substring((eq + 1)..<seg.count())
                 else "";
-                let key = query_unescape(key_raw, "parse_query", seg_start) or let e in {
+                let key = query_unescape(key_raw, "parse_url_query", seg_start) or let e in {
                     return Result[Dict[String, List[String]]].Error(e);
                 };
                 let value = query_unescape(
                     val_raw,
-                    "parse_query",
+                    "parse_url_query",
                     seg_start + if eq >= 0 then eq + 1 else 0,
                 ) or let e in {
                     return Result[Dict[String, List[String]]].Error(e);
@@ -310,7 +310,7 @@ public let parse_query(s: String): Result[Dict[String, List[String]]] = {
 /// Render a query map as `a=1&b=2&b=3`. One `k=v` per value, keys in sorted
 /// order (deterministic -- `Dict` iteration order is not stable). Keys and
 /// values escape with the query flavor; the text carries no leading `?`.
-public let to_query(query: Dict[String, List[String]]): String = {
+public let to_url_query(query: Dict[String, List[String]]): String = {
     let mutable keys = List[String].new();
     for k in query.keys() then {
         keys.push(k);

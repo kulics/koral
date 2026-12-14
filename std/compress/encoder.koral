@@ -1,56 +1,295 @@
 using "std" { ... };
 using "std/io" { IoError, Writer };
 
-protected type mutable ZlibEncoder[W: Writer](
+protected type mutable DeflateBitWriter(
+    protected mutable bytes: List[UInt8],
+    protected mutable bits: Int,
+    protected mutable bit_count: Int,
+);
+
+given DeflateBitWriter {
+    protected write_bits(self, value: Int, count: Int): Void = {
+        if count == 0 then {
+            return;
+        };
+        self.bits = self.bits | ((value & ((1 << count) - 1)) << self.bit_count);
+        self.bit_count += count;
+        while self.bit_count >= 8 then {
+            self.bytes.push(UInt8(self.bits & 255));
+            self.bits = self.bits >> 8;
+            self.bit_count -= 8;
+        };
+    };
+
+    protected write_huffman(self, code: Int, length: Int): Void = {
+        for bit in 0..<length then {
+            self.write_bits((code >> (length - bit - 1)) & 1, 1);
+        };
+    };
+
+    protected finish(self): List[UInt8] = {
+        if self.bit_count > 0 then {
+            self.bytes.push(UInt8(self.bits & 255));
+            self.bits = 0;
+            self.bit_count = 0;
+        };
+        return self.bytes;
+    };
+};
+
+protected let deflate_hash(data: List[UInt8], position: Int): Int = {
+    let a = Int(data[position]);
+    let b = Int(data[position + 1]);
+    let c = Int(data[position + 2]);
+    return ((a * 251 + b) * 251 + c) & 32767;
+};
+
+protected let deflate_length_fields(length: Int): Pair[Int, Int] = {
+    let base = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27,
+        31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    ];
+    for i in 0..<base.count() then {
+        if length < base[i] then {
+            continue;
+        };
+        let at = if i + 1 < base.count() then base[i + 1] else 259;
+        if length < at then {
+            return Pair[Int, Int](257 + i, length - base[i]);
+        };
+    };
+    return Pair[Int, Int](285, 0);
+};
+
+protected let deflate_distance_fields(distance: Int): Pair[Int, Int] = {
+    let base = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129,
+        193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097,
+        6145, 8193, 12289, 16385, 24577,
+    ];
+    for i in 0..<base.count() then {
+        let at = if i + 1 < base.count() then base[i + 1] else 32769;
+        if distance >= base[i] and distance < at then {
+            return Pair[Int, Int](i, distance - base[i]);
+        };
+    };
+    return Pair[Int, Int](29, 0);
+};
+
+protected let fixed_literal_code(symbol: Int): Pair[Int, Int] = {
+    if symbol <= 143 then {
+        return Pair[Int, Int](0x30 + symbol, 8);
+    };
+    if symbol <= 255 then {
+        return Pair[Int, Int](0x190 + symbol - 144, 9);
+    };
+    if symbol <= 279 then {
+        return Pair[Int, Int](symbol - 256, 7);
+    };
+    return Pair[Int, Int](0xc0 + symbol - 280, 8);
+};
+
+protected let deflate_find_match(
+    data: List[UInt8],
+    position: Int,
+    candidate: Int,
+    previous: List[Int],
+    max_chain: Int,
+): Pair[Int, Int] = {
+    let mutable at = candidate;
+    let mutable searched = 0;
+    let mutable best_length = 0;
+    let mutable best_distance = 0;
+    let maximum = min(258, data.count() - position);
+    while at >= 0 and searched < max_chain then {
+        let distance = position - at;
+        if distance > 32768 then {
+            break;
+        };
+        if data[at] == data[position]
+            and data[at + 1] == data[position + 1]
+            and data[at + 2] == data[position + 2] then {
+            let mutable length = 3;
+            while length < maximum and data[at + length] == data[position + length] then {
+                length += 1;
+            };
+            if length > best_length then {
+                best_length = length;
+                best_distance = distance;
+                if length == maximum then {
+                    break;
+                };
+            };
+        };
+        at = previous[at];
+        searched += 1;
+    };
+    return Pair[Int, Int](best_length, best_distance);
+};
+
+protected let deflate_fixed_block(
+    data: List[UInt8],
+    final: Bool,
+    level: Int,
+): List[UInt8] = {
+    let writer = DeflateBitWriter(List[UInt8].new(), 0, 0);
+    writer.write_bits(if final then 1 else 0, 1);
+    writer.write_bits(1, 2);
+    let heads = List[Int].new(capacity = 32768);
+    for _ in 0..<32768 then {
+        heads.push(-1);
+    };
+    let previous = List[Int].new(capacity = data.count());
+    for _ in 0..<data.count() then {
+        previous.push(-1);
+    };
+    let max_chain = if level <= 1 then 4
+        else if level <= 3 then 8
+        else if level <= 6 then 24
+        else if level <= 8 then 64
+        else 128;
+    let length_extra = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+        2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    let distance_extra = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+        6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ];
+    let mutable position = 0;
+    while position < data.count() then {
+        let mutable match_length = 0;
+        let mutable match_distance = 0;
+        if position + 3 <= data.count() then {
+            let hash = deflate_hash(data, position);
+            let candidate = heads[hash];
+            previous[position] = candidate;
+            heads[hash] = position;
+            let found = deflate_find_match(
+                data,
+                position,
+                candidate,
+                previous,
+                max_chain,
+            );
+            match_length = found.first;
+            match_distance = found.second;
+        };
+        if match_length >= 4 then {
+            let length_field = deflate_length_fields(match_length);
+            let literal_code = fixed_literal_code(length_field.first);
+            writer.write_huffman(literal_code.first, literal_code.second);
+            writer.write_bits(
+                length_field.second,
+                length_extra[length_field.first - 257],
+            );
+            let distance_field = deflate_distance_fields(match_distance);
+            writer.write_huffman(distance_field.first, 5);
+            writer.write_bits(
+                distance_field.second,
+                distance_extra[distance_field.first],
+            );
+            let end = position + match_length;
+            position += 1;
+            while position < end then {
+                if position + 3 <= data.count() then {
+                    let hash = deflate_hash(data, position);
+                    previous[position] = heads[hash];
+                    heads[hash] = position;
+                };
+                position += 1;
+            };
+        } else {
+            let literal_code = fixed_literal_code(Int(data[position]));
+            writer.write_huffman(literal_code.first, literal_code.second);
+            position += 1;
+        };
+    };
+    writer.write_huffman(0, 7);
+    if not final then {
+        // End at a byte boundary through a valid empty stored block so the
+        // encoder can hand off bytes to a Writer without retaining partial bits.
+        writer.write_bits(0, 1);
+        writer.write_bits(0, 2);
+        let mutable block = writer.finish();
+        block.push(UInt8(0));
+        block.push(UInt8(0));
+        block.push(UInt8(255));
+        block.push(UInt8(255));
+        return block;
+    };
+    return writer.finish();
+};
+
+protected type mutable DeflateWriter[W: Writer](
     protected mutable inner: Option[W],
-    protected gzip: Bool,
-    protected mutable header_written: Bool,
+    protected format: Int,
+    protected name: String,
+    protected block_limit: Int,
+    protected level: Int,
+    protected mutable pending: List[UInt8],
     protected mutable input_position: Int,
-    protected mutable crc: UInt32,
-    protected mutable adler_first: UInt32,
-    protected mutable adler_second: UInt32,
+    protected mutable crc: WrappingUInt32,
+    protected mutable adler_a: Int,
+    protected mutable adler_b: Int,
+    protected mutable size: WrappingUInt32,
+    protected mutable header_written: Bool,
     protected mutable finished: Bool,
-    protected buffer_size: Int,
     protected mutable failure: Option[CompressionError],
 );
 
-protected let try_zlib_encoder[W: Writer](
+protected let compression_short_header(format: Int, level: Int): List[UInt8] = {
+    let header = List[UInt8].new();
+    if format == 1 then {
+        header.push(UInt8(0x1f));
+        header.push(UInt8(0x8b));
+        header.push(UInt8(8));
+        header.push(UInt8(0));
+        header.push(UInt8(0));
+        header.push(UInt8(0));
+        header.push(UInt8(0));
+        header.push(UInt8(0));
+        header.push(UInt8(if level >= 9 then 2 else if level == 1 then 4 else 0));
+        header.push(UInt8(255));
+    } else {
+        let flevel = if level >= 9 then 3
+            else if level >= 6 then 2
+            else if level >= 2 then 1
+            else 0;
+        let cmf = 0x78;
+        let flg = flevel * 64;
+        header.push(UInt8(cmf));
+        header.push(UInt8(flg + (31 - ((cmf * 256 + flg) % 31))));
+    };
+    return header;
+};
+
+protected let try_deflate_writer[W: Writer](
     into: W,
-    format: Int32,
+    format: Int,
+    name: String,
     options: CompressionOptions,
-): Result[ZlibEncoder[W]] =
-    Result[ZlibEncoder[W]].Ok(
-        ZlibEncoder[W](
-            Option[W].Some(into),
-            format == Int32(1),
-            false,
-            0,
-            UInt32(0xffffffff),
-            UInt32(1),
-            UInt32(0),
-            false,
-            min(options.buffer_size(), 65535),
-            Option[CompressionError].None(),
-        ),
+): Result[DeflateWriter[W]] = {
+    let writer = DeflateWriter[W](
+        Option[W].Some(into),
+        format,
+        name,
+        min(options.buffer_size(), 65535),
+        options.level().native_level(),
+        List[UInt8].new(capacity = min(options.buffer_size(), 65535)),
+        0,
+        WrappingUInt32(0xffffffff),
+        1,
+        0,
+        WrappingUInt32(0),
+        false,
+        false,
+        Option[CompressionError].None(),
     );
+    return Result[DeflateWriter[W]].Ok(writer);
+};
 
-protected let store_u32_le(value: UInt32): FrozenList[UInt8] =
-    [
-        UInt8(value & UInt32(255)),
-        UInt8((value >> UInt32(8)) & UInt32(255)),
-        UInt8((value >> UInt32(16)) & UInt32(255)),
-        UInt8((value >> UInt32(24)) & UInt32(255)),
-    ].to_frozen_list();
-
-protected let store_u32_be(value: UInt32): FrozenList[UInt8] =
-    [
-        UInt8((value >> UInt32(24)) & UInt32(255)),
-        UInt8((value >> UInt32(16)) & UInt32(255)),
-        UInt8((value >> UInt32(8)) & UInt32(255)),
-        UInt8(value & UInt32(255)),
-    ].to_frozen_list();
-
-given[W: Writer] ZlibEncoder[W] {
+given[W: Writer] DeflateWriter[W] {
     protected inner_ref(self): W = when self.inner in {
         .Some(inner) then inner,
         .None() then panic("compress encoder: inner already taken"),
@@ -66,85 +305,87 @@ given[W: Writer] ZlibEncoder[W] {
         return error;
     };
 
-    protected write_bytes_all(self, bytes: []UInt8): Result[Void] = {
+    protected write_all_output(self, from: []UInt8): Result[Void] = {
         let mutable at = 0;
-        while at < bytes.count() then {
-            let count = self.inner_ref().write(from = bytes[at..<bytes.count()]) or
-                let error in {
-                    let failure = compression_io_error("write compressed output", error);
-                    self.failure = Option[CompressionError].Some(failure);
-                    return Result[Void].Error(failure);
-                };
-            if count < 0 or count > bytes.count() - at then {
+        while at < from.count() then {
+            let n = self.inner_ref().write(from = from[at..<from.count()]) or let error in {
+                return Result[Void].Error(
+                    self.fail(compression_io_error("write compressed output", error)),
+                );
+            };
+            if n < 0 or n > from.count() - at then {
                 panic("compress encoder: Writer returned out-of-range count");
             };
-            if count == 0 then {
-                let failure = compression_io_error(
-                    "write compressed output",
-                    IoError.WriteZero(),
+            if n == 0 then {
+                return Result[Void].Error(
+                    self.fail(
+                        compression_io_error(
+                            "write compressed output",
+                            IoError.write_zero(),
+                        ),
+                    ),
                 );
-                self.failure = Option[CompressionError].Some(failure);
-                return Result[Void].Error(failure);
             };
-            at += count;
+            at += n;
         };
         return Result[Void].Ok({});
     };
 
-    protected write_header(self): Result[Void] = {
-        if self.header_written then {
+    protected ensure_header(self): Result[Void] = {
+        if not self.header_written then {
+            let header = compression_short_header(self.format, self.level);
+            self.write_all_output(header.into_slice()) or return;
+            self.header_written = true;
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected update_checksum(self, byte: UInt8): Void = {
+        if self.format == 1 then {
+            self.crc = self.crc ^ WrappingUInt32(UInt32(byte));
+            for _ in 0..<8 then {
+                self.crc = if (UInt32(self.crc) & UInt32(1)) != UInt32(0)
+                    then (self.crc >> 1) ^ WrappingUInt32(0xedb88320)
+                    else self.crc >> 1;
+            };
+        } else {
+            self.adler_a = (self.adler_a + Int(byte)) % 65521;
+            self.adler_b = (self.adler_b + self.adler_a) % 65521;
+        };
+        self.size = self.size + WrappingUInt32(1);
+        self.input_position += 1;
+    };
+
+    protected emit_pending(self, final: Bool): Result[Void] = {
+        let length = self.pending.count();
+        if self.level > 0 and length > 0 then {
+            let fixed = deflate_fixed_block(self.pending, final, self.level);
+            if fixed.count() < length + 5 then {
+                self.write_all_output(fixed.into_slice()) or return;
+                self.pending.clear();
+                return Result[Void].Ok({});
+            };
+        };
+        if self.level > 0 and length == 0 and final then {
+            let fixed = deflate_fixed_block(self.pending, true, self.level);
+            self.write_all_output(fixed.into_slice()) or return;
             return Result[Void].Ok({});
         };
-        let header = if self.gzip then
-            [UInt8(0x1f), UInt8(0x8b), UInt8(8), UInt8(0), UInt8(0),
-             UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(255)].to_frozen_list()
-        else [UInt8(0x78), UInt8(0x01)].to_frozen_list();
-        self.write_bytes_all(header.as_slice()) or return;
-        self.header_written = true;
-        return Result[Void].Ok({});
-    };
-
-    protected update_checksum(self, bytes: []UInt8): Void = {
-        for byte in bytes then {
-            self.crc = crc32_byte(self.crc, byte);
-            self.adler_first =
-                (self.adler_first + UInt32(byte)) % UInt32(65521);
-            self.adler_second =
-                (self.adler_second + self.adler_first) % UInt32(65521);
-        };
-    };
-
-    protected write_stored_block(
-        self,
-        bytes: []UInt8,
-        final: Bool,
-    ): Result[Void] = {
-        if bytes.count() > 65535 then {
-            return Result[Void].Error(
-                self.fail(
-                    compression_error(
-                        CompressionErrorKind.Backend(),
-                        "compress stored block",
-                        "DEFLATE stored block is too large",
-                    ),
-                ),
-            );
-        };
-        let length = bytes.count();
+        let header = make_bytes(5);
+        header[0] = UInt8(if final then 1 else 0);
+        header[1] = UInt8(length & 255);
+        header[2] = UInt8((length >> 8) & 255);
         let complement = length ^ 65535;
-        let header = [
-            UInt8(if final then 1 else 0),
-            UInt8(length & 255),
-            UInt8((length >> 8) & 255),
-            UInt8(complement & 255),
-            UInt8((complement >> 8) & 255),
-        ].to_frozen_list();
-        self.write_bytes_all(header.as_slice()) or return;
-        self.write_bytes_all(bytes) or return;
+        header[3] = UInt8(complement & 255);
+        header[4] = UInt8((complement >> 8) & 255);
+        self.write_all_output(header) or return;
+        self.pending.borrow_slice((bytes) => self.write_all_output(bytes))
+            or return;
+        self.pending.clear();
         return Result[Void].Ok({});
     };
 
-    protected write_bytes(self, bytes: []UInt8): Result[Int] = {
+    protected write_bytes(self, from: []UInt8): Result[Int] = {
         if self.failure.is_some() then {
             return Result[Int].Error(self.remembered_error());
         };
@@ -159,26 +400,31 @@ given[W: Writer] ZlibEncoder[W] {
                 ),
             );
         };
-        self.write_header() or return;
+        self.ensure_header() or return;
         let mutable at = 0;
-        while at < bytes.count() then {
-            let end = min(bytes.count(), at + self.buffer_size);
-            let chunk = bytes[at..<end];
-            self.write_stored_block(chunk, false) or return;
-            self.update_checksum(chunk);
-            at = end;
+        while at < from.count() then {
+            let room = self.block_limit - self.pending.count();
+            let amount = min(room, from.count() - at);
+            for i in 0..<amount then {
+                let byte = from[at + i];
+                self.pending.push(byte);
+                self.update_checksum(byte);
+            };
+            at += amount;
+            if self.pending.count() == self.block_limit then {
+                self.emit_pending(false) or return;
+            };
         };
-        self.input_position += bytes.count();
-        return Result[Int].Ok(bytes.count());
+        return Result[Int].Ok(from.count());
     };
 
     protected flush_stream(self): Result[Void] = {
         if self.failure.is_some() then {
             return Result[Void].Error(self.remembered_error());
         };
-        if not self.finished then {
-            self.write_header() or return;
-            self.write_stored_block(make_bytes(0), false) or return;
+        self.ensure_header() or return;
+        if not self.finished and self.pending.count() > 0 then {
+            self.emit_pending(false) or return;
         };
         self.inner_ref().flush() or let error in {
             return Result[Void].Error(
@@ -188,6 +434,24 @@ given[W: Writer] ZlibEncoder[W] {
         return Result[Void].Ok({});
     };
 
+    protected append_u32_le(self, value: UInt32): Result[Void] = {
+        let bytes = make_bytes(4);
+        bytes[0] = UInt8(value & UInt32(255));
+        bytes[1] = UInt8((value >> 8) & UInt32(255));
+        bytes[2] = UInt8((value >> 16) & UInt32(255));
+        bytes[3] = UInt8((value >> 24) & UInt32(255));
+        return self.write_all_output(bytes);
+    };
+
+    protected append_u32_be(self, value: UInt32): Result[Void] = {
+        let bytes = make_bytes(4);
+        bytes[0] = UInt8((value >> 24) & UInt32(255));
+        bytes[1] = UInt8((value >> 16) & UInt32(255));
+        bytes[2] = UInt8((value >> 8) & UInt32(255));
+        bytes[3] = UInt8(value & UInt32(255));
+        return self.write_all_output(bytes);
+    };
+
     protected finish_stream(self): Result[Void] = {
         if self.failure.is_some() then {
             return Result[Void].Error(self.remembered_error());
@@ -195,26 +459,21 @@ given[W: Writer] ZlibEncoder[W] {
         if self.finished then {
             return Result[Void].Ok({});
         };
-        self.write_header() or return;
-        self.write_stored_block(make_bytes(0), true) or return;
-        if self.gzip then {
-            self.write_bytes_all(
-                store_u32_le(self.crc ^ UInt32(0xffffffff)).as_slice(),
-            ) or return;
-            self.write_bytes_all(
-                store_u32_le(UInt32(self.input_position)).as_slice(),
-            ) or return;
+        self.ensure_header() or return;
+        self.emit_pending(true) or return;
+        if self.format == 1 then {
+            self.append_u32_le(UInt32(self.crc ^ WrappingUInt32(0xffffffff))) or return;
+            self.append_u32_le(UInt32(self.size)) or return;
         } else {
-            let adler = (self.adler_second << UInt32(16)) | self.adler_first;
-            let trailer = store_u32_be(adler);
-            self.write_bytes_all(trailer.as_slice()) or return;
-        };
-        self.inner_ref().flush() or let error in {
-            return Result[Void].Error(
-                self.fail(compression_io_error("finish compressed output", error)),
-            );
+            let adler = (UInt32(self.adler_b) << 16) | UInt32(self.adler_a);
+            self.append_u32_be(adler) or return;
         };
         self.finished = true;
+        self.inner_ref().flush() or let error in {
+            return Result[Void].Error(
+                self.fail(compression_io_error("flush compressed output", error)),
+            );
+        };
         return Result[Void].Ok({});
     };
 
@@ -223,96 +482,114 @@ given[W: Writer] ZlibEncoder[W] {
         self.inner = Option[W].None();
         return inner;
     };
-};
 
-given[W: Writer] ZlibEncoder[W]: Drop {
-    drop(self): Void = {
-        if self.failure.is_none() and not self.finished and self.inner.is_some() then {
-            let _ = self.finish_stream();
+    protected drop_flush(self): Void = {
+        if self.inner.is_some() then {
+            let _ = self.inner_ref().flush();
         };
     };
 };
 
-/// A streaming RFC 1952 gzip encoder implemented in Koral.
-public type mutable GzipEncoder[W: Writer](protected encoder: ZlibEncoder[W]);
+/// A streaming RFC 1952 gzip encoder.
+public type mutable GzipEncoder[W: Writer](protected encoder: DeflateWriter[W]);
 
-/// Construct and finalize gzip encoders.
+/// Construct and finalize streaming gzip encoders.
 given[W: Writer] GzipEncoder[W] {
-    /// Create a gzip encoder with an explicit validated encoder policy.
+    /// Create an encoder that writes an RFC 1952 stream into `into`.
+    ///
+    /// Returns the encoder on success. Actual output failures are reported by
+    /// later writes, flushes, or `finish`, and remain remembered.
     public new(
         into: W,
         options: CompressionOptions =,
     ): Result[GzipEncoder[W]] = {
-        let encoder = try_zlib_encoder[W](into, Int32(1), options) or return;
+        let encoder = try_deflate_writer[W](into, 1, "GzipEncoder", options)
+            or return;
         return Result[GzipEncoder[W]].Ok(GzipEncoder[W](encoder));
     };
-    /// Return original, uncompressed bytes accepted so far.
+
+    /// Return the number of uncompressed bytes accepted by `write`.
     public position(self): Int = self.encoder.input_position;
-    /// Emit the gzip trailer and flush the wrapped Writer.
+    /// Emit the final DEFLATE block and gzip trailer, then flush the writer.
+    ///
+    /// This is idempotent after success. After finishing, writes fail with
+    /// `Lifecycle`; I/O and codec failures are returned and remembered.
     public finish(self): Result[Void] = self.encoder.finish_stream();
-    /// Finish and return the wrapped Writer.
+    /// Finish and flush the stream, then detach and return the wrapped writer.
+    ///
+    /// On failure the writer remains owned and the error is remembered.
     public into_inner(self): Result[W] = {
         self.finish() or return;
         return Result[W].Ok(self.encoder.take_inner());
     };
 };
 
-/// Expose gzip encoding through the standard Writer boundary.
+/// Write and flush gzip payload bytes through the standard Writer interface.
 given[W: Writer] GzipEncoder[W]: Writer {
-    /// Write and encode uncompressed bytes.
-    public write(self, from: []UInt8 =): Result[Int] = self.encoder.write_bytes(from);
-    /// Flush complete compressed data without finishing the stream.
+    /// Accept all source bytes or return the remembered compression/I/O error.
+    public write(self, from: []UInt8 =): Result[Int] =
+        self.encoder.write_bytes(from);
+    /// Render complete pending stored blocks and flush without finishing.
     public flush(self): Result[Void] = self.encoder.flush_stream();
 };
 
-/// Finish an unfinished gzip stream when no caller remains to report errors.
+/// Release a gzip encoder without implicitly completing its stream.
 given[W: Writer] GzipEncoder[W]: Drop {
-    drop(self): Void = {
-        if self.encoder.failure.is_none() and not self.encoder.finished
-            and self.encoder.inner.is_some() then {
-            let _ = self.encoder.finish_stream();
-        };
-    };
+    /// Flush only bytes already rendered to the Writer.
+    ///
+    /// Drop never emits a final block, trailer, or buffered payload, never
+    /// unwraps the writer, and silently discards any flush error.
+    drop(self): Void = self.encoder.drop_flush();
 };
 
 /// A streaming RFC 1950 zlib-wrapped DEFLATE encoder.
-public type mutable DeflateEncoder[W: Writer](protected encoder: ZlibEncoder[W]);
+public type mutable DeflateEncoder[W: Writer](protected encoder: DeflateWriter[W]);
 
-/// Construct and finalize zlib/DEFLATE encoders.
+/// Construct and finalize streaming zlib-wrapped DEFLATE encoders.
 given[W: Writer] DeflateEncoder[W] {
-    /// Create a zlib/DEFLATE encoder with an explicit validated encoder policy.
+    /// Create an encoder that writes an RFC 1950 stream into `into`.
+    ///
+    /// Returns the encoder on success. Actual output failures are reported by
+    /// later writes, flushes, or `finish`, and remain remembered.
     public new(
         into: W,
         options: CompressionOptions =,
     ): Result[DeflateEncoder[W]] = {
-        let encoder = try_zlib_encoder[W](into, Int32(0), options) or return;
+        let encoder = try_deflate_writer[W](into, 0, "DeflateEncoder", options)
+            or return;
         return Result[DeflateEncoder[W]].Ok(DeflateEncoder[W](encoder));
     };
-    /// Return original, uncompressed bytes accepted so far.
+
+    /// Return the number of uncompressed bytes accepted by `write`.
     public position(self): Int = self.encoder.input_position;
-    /// Emit the zlib trailer and flush the wrapped Writer.
+    /// Emit the final DEFLATE block and Adler-32 trailer, then flush.
+    ///
+    /// This is idempotent after success. After finishing, writes fail with
+    /// `Lifecycle`; I/O and codec failures are returned and remembered.
     public finish(self): Result[Void] = self.encoder.finish_stream();
-    /// Finish and return the wrapped Writer.
+    /// Finish and flush the stream, then detach and return the wrapped writer.
+    ///
+    /// On failure the writer remains owned and the error is remembered.
     public into_inner(self): Result[W] = {
         self.finish() or return;
         return Result[W].Ok(self.encoder.take_inner());
     };
 };
 
-/// Expose zlib/DEFLATE encoding through the standard Writer boundary.
+/// Write and flush zlib payload bytes through the standard Writer interface.
 given[W: Writer] DeflateEncoder[W]: Writer {
-    /// Write and encode uncompressed bytes.
-    public write(self, from: []UInt8 =): Result[Int] = self.encoder.write_bytes(from);
-    /// Flush complete compressed data without finishing the stream.
+    /// Accept all source bytes or return the remembered compression/I/O error.
+    public write(self, from: []UInt8 =): Result[Int] =
+        self.encoder.write_bytes(from);
+    /// Render complete pending stored blocks and flush without finishing.
     public flush(self): Result[Void] = self.encoder.flush_stream();
 };
 
-/// Finish an unfinished DEFLATE stream when no caller remains to report errors.
+/// Release a zlib encoder without implicitly completing its stream.
 given[W: Writer] DeflateEncoder[W]: Drop {
-    drop(self): Void = {
-        if self.encoder.failure.is_none() and not self.encoder.finished
-            and self.encoder.inner.is_some() then {
-            let _ = self.encoder.finish_stream();
-        };
-    };
+    /// Flush only bytes already rendered to the Writer.
+    ///
+    /// Drop never emits a final block, trailer, or buffered payload, never
+    /// unwraps the writer, and silently discards any flush error.
+    drop(self): Void = self.encoder.drop_flush();
 };

@@ -93,7 +93,7 @@ protected let parse_url_host(host_text: String, offset: Int): Result[UrlHost] = 
     when IpAddr.parse(host_text) in {
         .Ok(address) then {
             return when address in {
-                .V4(_) then Result[UrlHost].Ok(UrlHost.Ip(address)),
+                .V4(_) then Result[UrlHost].Ok(UrlHost.ip(address)),
                 .V6(_) then Result[UrlHost].Error(
                     UrlError("URL parse: IPv6 host must be bracketed", offset),
                 ),
@@ -105,7 +105,7 @@ protected let parse_url_host(host_text: String, offset: Int): Result[UrlHost] = 
     validate_url_component(host_text, 1, offset) or let error in {
         return Result[UrlHost].Error(error);
     };
-    return Result[UrlHost].Ok(UrlHost.Name(host_text));
+    return Result[UrlHost].Ok(UrlHost(UrlHostValue.Name(host_text)));
 };
 
 protected let parse_url_authority(
@@ -147,7 +147,7 @@ protected let parse_url_authority(
             );
         };
         let encoded_address = host_port.substring(1..<close);
-        let decoded_address = percent_decode(encoded_address) or else {
+        let decoded_address = decode_percent(encoded_address) or else {
             return Result[ParsedUrlAuthority].Error(
                 UrlError("URL parse: invalid IPv6 zone", host_port_offset + 1),
             );
@@ -186,7 +186,7 @@ protected let parse_url_authority(
             );
         };
         return Result[ParsedUrlAuthority].Ok(
-            ParsedUrlAuthority(userinfo, Option[UrlHost].Some(UrlHost.Ip(address)), port),
+            ParsedUrlAuthority(userinfo, Option[UrlHost].Some(UrlHost.ip(address)), port),
         );
     };
 
@@ -239,7 +239,7 @@ protected let url_path_without_authority_is_valid(path: String): Bool = {
     };
 };
 
-protected let validate_url_host(host: UrlHost): Result[Void] = when host in {
+protected let validate_url_host(host: UrlHost): Result[Void] = when host.value in {
     .Name(name) then {
         if name.is_empty() then {
             return Result[Void].Error(UrlError("URL build: empty host", 0));
@@ -254,12 +254,12 @@ protected let decode_userinfo_component(
     offset: Int,
     who: String,
 ): Result[String] = {
-    return when percent_decode(value) in {
+    return when decode_percent(value) in {
         .Ok(decoded) then Result[String].Ok(decoded),
         .Error(error) then {
             if error is concrete: UrlError then {
                 Result[String].Error(
-                    UrlError("URL parse: invalid \(who)", offset + concrete.position),
+                    UrlError("URL parse: invalid \(who)", offset + concrete.position()),
                 )
             } else {
                 Result[String].Error(UrlError("URL parse: invalid \(who)", offset))
@@ -322,16 +322,14 @@ given UrlAuthority {
             return Result[UrlAuthority].Error(error);
         };
         if password.is_some() and username.is_none() then {
-            return Result[UrlAuthority].Error(
-                UrlError("URL build: password requires username", 0),
-            );
+            panic("URL authority password requires username");
         };
         let userinfo = when username in {
             .Some(value) then {
-                let mutable raw = percent_encode(value, safe = "!$&'()*+,;=");
+                let mutable raw = encode_percent(value, safe = "!$&'()*+,;=");
                 when password in {
                     .Some(secret) then {
-                        raw = raw + ":" + percent_encode(secret, safe = "!$&'()*+,;=");
+                        raw = raw + ":" + encode_percent(secret, safe = "!$&'()*+,;=");
                     },
                     .None() then {},
                 };
@@ -362,19 +360,60 @@ given UrlAuthority {
     public userinfo(self): Option[String] = self.userinfo_value;
 };
 
-protected let render_url_host(host: UrlHost): String = when host in {
+protected let render_url_host(host: UrlHost): String = when host.value in {
     .Name(name) then name,
     .Ip(address) then when address in {
         .V6(ipv6) then {
             let plain = ipv6.with_zone(Option[String].None()).to_string();
             let zone = when ipv6.zone() in {
-                .Some(value) then "%25" + percent_encode(value),
+                .Some(value) then "%25" + encode_percent(value),
                 .None() then "",
             };
             "[" + plain + zone + "]"
         },
         .V4(_) then address.to_string(),
     },
+};
+
+/// Construct and inspect opaque URL hosts.
+given UrlHost {
+    /// Construct a validated registered-name host.
+    public name(name: String): Result[UrlHost] = {
+        if name.is_empty() then {
+            return Result[UrlHost].Error(UrlError("URL build: empty host", 0));
+        };
+        validate_url_component(name, 1, 0) or let error in {
+            return Result[UrlHost].Error(error);
+        };
+        return Result[UrlHost].Ok(UrlHost(UrlHostValue.Name(name)));
+    };
+
+    /// Construct a host from a typed IP address.
+    public ip(address: IpAddr): UrlHost = UrlHost(UrlHostValue.Ip(address));
+
+    /// Return the registered name, when this host is a name.
+    public as_name(self): Option[String] = when self.value in {
+        .Name(value) then Option[String].Some(value),
+        .Ip(_) then Option[String].None(),
+    };
+
+    /// Return the typed IP address, when this host is an IP literal.
+    public as_ip(self): Option[IpAddr] = when self.value in {
+        .Name(_) then Option[IpAddr].None(),
+        .Ip(value) then Option[IpAddr].Some(value),
+    };
+
+    /// Return the stable category without exposing stored host data.
+    public kind(self): UrlHostKind = when self.value in {
+        .Name(_) then UrlHostKind.Name(),
+        .Ip(_) then UrlHostKind.Ip(),
+    };
+};
+
+/// Parse a host component into its validated opaque value.
+given UrlHost: Parseable {
+    /// Parse an IP literal or registered-name host.
+    public parse(text: String): Result[UrlHost] = parse_url_host(text, 0);
 };
 
 /// Render a URL host, adding brackets and RFC 6874 escaping for IPv6 zones.
@@ -386,12 +425,12 @@ given UrlHost: ToString {
 /// Compare URL hosts structurally, including IPv6 zone identity.
 given UrlHost: Eq {
     /// Return whether two parsed hosts represent the same stored value.
-    public equals(self, other: UrlHost): Bool = when self in {
-        .Name(left) then when other in {
+    public equals(self, other: UrlHost): Bool = when self.value in {
+        .Name(left) then when other.value in {
             .Name(right) then left == right,
             .Ip(_) then false,
         },
-        .Ip(left) then when other in {
+        .Ip(left) then when other.value in {
             .Ip(right) then left == right,
             .Name(_) then false,
         },

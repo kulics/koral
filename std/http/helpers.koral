@@ -58,8 +58,21 @@ protected let valid_http_token(text: String): Bool = {
 };
 
 protected let valid_header_value(text: String): Bool = {
-    for value in text.as_bytes() then {
-        if (value < 32 and value != 9) or value == 127 then {
+    let bytes = text.as_bytes();
+    let mutable index = 0;
+    while index < bytes.count() then {
+        let value = bytes[index];
+        if value < 128 then {
+            if (value < 32 and value != 9) or value == 127 then {
+                return false;
+            };
+            index += 1;
+        } else if (value == 194 or value == 195)
+            and index + 1 < bytes.count()
+            and bytes[index + 1] >= 128
+            and bytes[index + 1] <= 191 then {
+            index += 2;
+        } else {
             return false;
         };
     };
@@ -85,6 +98,32 @@ protected let http_bytes_to_string(bytes: []UInt8): String = {
     return String.from_bytes(out.into_slice()).unwrap();
 };
 
+protected let http_string_to_bytes(text: String): []UInt8 = {
+    let bytes = text.as_bytes();
+    let out = List[UInt8].new(capacity = bytes.count());
+    let mutable index = 0;
+    while index < bytes.count() then {
+        let first = bytes[index];
+        if first == UInt8(194) and index + 1 < bytes.count() and bytes[index + 1] >= UInt8(
+            128,
+        ) and bytes[index + 1] <= UInt8(191) then {
+            out.push(bytes[index + 1]);
+            index += 2;
+        } else if first == UInt8(195) and index + 1 < bytes.count() and bytes[index + 1] >= UInt8(
+            128,
+        ) and bytes[index + 1] <= UInt8(191) then {
+            out.push(bytes[index + 1] + UInt8(64));
+            index += 2;
+        } else if first < 128 then {
+            out.push(first);
+            index += 1;
+        } else {
+            panic("HTTP header text contains a rune outside Latin-1");
+        };
+    };
+    return out.into_slice();
+};
+
 protected let trim_http_ows(text: String): String = {
     let bytes = text.as_bytes();
     let mutable start = 0;
@@ -99,7 +138,7 @@ protected let trim_http_ows(text: String): String = {
 };
 
 protected let is_timeout_error(error: Error): Bool = {
-    if error is concrete: IoError and concrete is .TimedOut() then {
+    if error is concrete: IoError and concrete.kind() is .TimedOut() then {
         return true;
     };
     if error is concrete: SystemError and concrete.kind() is .TimedOut() then {

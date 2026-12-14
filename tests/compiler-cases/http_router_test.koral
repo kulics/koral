@@ -14,9 +14,7 @@ private let text_response(text: String): Result[HttpResponse] = {
 };
 
 private let response_text(response: HttpResponse): String =
-    String.from_bytes_lossy(
-        response.body().read_all_limited(max_bytes = 128).unwrap().into_slice(),
-    );
+    String.from_bytes_lossy(response.body().read_all_limited(max_bytes = 128).unwrap());
 
 let main(): Int = {
     let parameter_pattern = HttpRoutePattern.parse("/users/:id").unwrap();
@@ -53,37 +51,35 @@ let main(): Int = {
     let parameter_handler = (request: HttpServerRequest) => text_response(
         "parameter=" + request.path_param("id").unwrap(),
     );
-    router.route_pattern(HttpMethod.Get(), "/files/*path", wildcard_handler).unwrap();
-    router.route_pattern(
-        HttpMethod.Get(),
+    router.route(HttpMethod.get(), "/files/*path", wildcard_handler).unwrap();
+    router.route(
+        HttpMethod.get(),
         "/users/*tail",
         (request) => text_response(
             "user-wildcard=" + request.path_param("tail").unwrap(),
         ),
     ).unwrap();
-    router.route_pattern(HttpMethod.Get(), "/users/:id", parameter_handler).unwrap();
-    router.route_pattern(HttpMethod.Post(), "/users/:name", (_) => text_response("post")).unwrap(
+    router.route(HttpMethod.get(), "/users/:id", parameter_handler).unwrap();
+    router.route(HttpMethod.post(), "/users/:name", (_) => text_response("post")).unwrap(
     );
     assert(
-        router.route_pattern(HttpMethod.Get(), "/users/:other", parameter_handler).is_error(
-        ),
+        router.route(HttpMethod.get(), "/users/:other", parameter_handler).is_error(),
         "equivalent parameter route conflict",
     );
     assert(
-        router.route_pattern(HttpMethod.Get(), "/:kind/bob", parameter_handler).is_error(
-        ),
+        router.route(HttpMethod.get(), "/:kind/bob", parameter_handler).is_error(),
         "overlapping parameter route conflict",
     );
-    router.route(HttpMethod.Get(), "/users/me", (_) => text_response("exact")).unwrap();
-    router.route_any_pattern(
+    router.route(HttpMethod.get(), "/users/me", (_) => text_response("exact")).unwrap();
+    router.route_any(
         "/things/:id",
         (request) => text_response("any=" + request.path_param("id").unwrap()),
     ).unwrap();
     router.route_any("/priority", (_) => text_response("any-exact")).unwrap();
-    router.route(HttpMethod.Get(), "/priority", (_) => text_response("method-exact")).unwrap(
+    router.route(HttpMethod.get(), "/priority", (_) => text_response("method-exact")).unwrap(
     );
     router.route(
-        HttpMethod.Get(),
+        HttpMethod.get(),
         "/stop",
         (_) => {
             invoked.store(true);
@@ -98,25 +94,25 @@ let main(): Int = {
                     HttpStatus.new(UInt16(209)).unwrap(),
                     "short",
                 );
-                response.set_header("X-Short-Circuit", "yes").unwrap();
+                response.headers().set("X-Short-Circuit", "yes").unwrap();
                 return Result[HttpResponse].Ok(response);
             };
-            request.request().set_header("X-Middleware", "outer").unwrap();
+            request.request().headers().set("X-Middleware", "outer").unwrap();
             let response = next(request) or return;
-            response.set_header("X-Outer-After", "yes").unwrap();
+            response.headers().set("X-Outer-After", "yes").unwrap();
             return Result[HttpResponse].Ok(response);
         },
-    ).unwrap();
+    );
     router.use(
         (next, request) => {
             assert(
                 request.request().headers().get("X-Middleware").unwrap() == "outer",
                 "first middleware is outermost",
             );
-            request.request().set_header("X-Middleware", "inner").unwrap();
+            request.request().headers().set("X-Middleware", "inner").unwrap();
             return next(request);
         },
-    ).unwrap();
+    );
 
     let snapshot = router.handler();
     let late_middleware_invoked = AtomicBool.new(false);
@@ -125,8 +121,8 @@ let main(): Int = {
             late_middleware_invoked.store(true);
             return next(request);
         },
-    ).unwrap();
-    router.route(HttpMethod.Get(), "/late", (_) => text_response("late")).unwrap();
+    );
+    router.route(HttpMethod.get(), "/late", (_) => text_response("late")).unwrap();
     let server = HttpServer.bind("127.0.0.1:0").unwrap();
     let address = server.local_addr().unwrap();
     let serving = run_parallel_task(() => server.serve(snapshot));
@@ -172,11 +168,11 @@ let main(): Int = {
     assert(exact_wrong_method.headers().get("Allow").unwrap() == "GET", "405 Allow");
 
     let any_request = HttpRequest.new(
-        HttpMethod.Head(),
+        HttpMethod.head(),
         Url.parse(base + "/things/7").unwrap(),
     );
     let any = client.send_with_timeout(any_request, timeout = 5s).unwrap();
-    assert(any.status().code() == UInt16(200), "route_any_pattern match");
+    assert(any.status().code() == UInt16(200), "route_any pattern match");
 
     let missing = client.get_with_timeout(
         Url.parse(base + "/missing").unwrap(),

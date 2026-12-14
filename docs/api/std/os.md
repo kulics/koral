@@ -119,8 +119,9 @@ public let hostname(): Result[String];
 /// Returned in the canonical `/` form.
 public let current_exe(): Result[Path];
 
-/// Read file content as a byte list (binary)
-public let read_file[T: ToPath](path: T): Result[List[UInt8]];
+/// Read the complete binary file into an owned read-only window.
+/// The result retains its storage after the file is closed.
+public let read_file[T: ToPath](path: T): Result[[]UInt8];
 
 /// Write bytes to file (binary, overwrite)（content = `[]UInt8` 内容位：
 /// String 源 `s.as_bytes()`，List 源 `borrow_slice` 借出）。

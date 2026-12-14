@@ -28,7 +28,7 @@ type mutable JsonFailingReader();
 
 given JsonFailingReader: Reader {
     public read(self, into: []mutable UInt8 =): Result[Int] =
-        Result[Int].Error(IoError.Other("json source failed"));
+        Result[Int].Error(IoError.other("json source failed"));
 };
 
 type mutable JsonShortWriter(storage: ByteBuffer, chunk: Int);
@@ -50,7 +50,7 @@ type JsonFailingWriter();
 
 given JsonFailingWriter: Writer {
     public write(self, from: []UInt8 =): Result[Int] =
-        Result[Int].Error(IoError.Other("json sink failed"));
+        Result[Int].Error(IoError.other("json sink failed"));
 
     public flush(self): Result[Void] = Result[Void].Ok({});
 };
@@ -102,6 +102,10 @@ let main(): Int = {
     encoder.write_token(JsonToken.Field("b")).unwrap();
     encoder.write_token(JsonToken.Bool(false)).unwrap();
     encoder.write_token(JsonToken.ObjectEnd()).unwrap();
+    assert(
+        encoder.position() == storage.try_to_string().unwrap().count(),
+        "encoder UTF-8 position",
+    );
     encoder.finish().unwrap();
     assert(
         storage.try_to_string().unwrap() == "{\"a\":[7,\"雪\"],\"b\":false}",
@@ -166,6 +170,19 @@ let main(): Int = {
             assert(error.message().contains("invalid UTF-8"), "UTF-8 diagnostic");
         },
     };
+    let invalid_value_utf8 = List[UInt8].new();
+    invalid_value_utf8.push(UInt8(194));
+    invalid_value_utf8.push('x');
+    let bad_value_decoder = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(invalid_value_utf8, 0, 1),
+    );
+    when bad_value_decoder.decode_value() in {
+        .Ok(_) then assert(false, "invalid UTF-8 value accepted"),
+        .Error(error) then {
+            assert(error.message().contains("position 1"), "UTF-8 value byte position");
+            assert(error.message().contains("invalid UTF-8"), "UTF-8 value diagnostic");
+        },
+    };
     let utf8_trailing = JsonDecoder[JsonShortReader].new(
         JsonShortReader(json_bytes("\"雪\"x"), 0, 1),
     );
@@ -179,7 +196,13 @@ let main(): Int = {
     };
     println("json stream strict errors ok");
 
-    let depth = JsonDecoder[JsonShortReader].with_options(
+    let parsed_options = JsonValue.parse_with_options(
+        "{\"x\":1}",
+        JsonDecodeOptions.new().with_max_depth(1).with_max_bytes(7),
+    ).unwrap();
+    assert(parsed_options.get_field("x").unwrap().as_int().unwrap() == 1, "parse options");
+
+    let depth = JsonDecoder[JsonShortReader].new_with_options(
         JsonShortReader(json_bytes("[[]]"), 0, 1),
         JsonDecodeOptions.new().with_max_depth(1),
     );
@@ -190,7 +213,7 @@ let main(): Int = {
         },
         "maximum nesting depth",
     );
-    let scalar_depth = JsonDecoder[JsonShortReader].with_options(
+    let scalar_depth = JsonDecoder[JsonShortReader].new_with_options(
         JsonShortReader(json_bytes("0"), 0, 1),
         JsonDecodeOptions.new().with_max_depth(0),
     );
@@ -199,7 +222,7 @@ let main(): Int = {
         "zero depth scalar",
     );
 
-    let bytes = JsonDecoder[JsonShortReader].with_options(
+    let bytes = JsonDecoder[JsonShortReader].new_with_options(
         JsonShortReader(json_bytes("1 "), 0, 8),
         JsonDecodeOptions.new().with_max_bytes(1),
     );
@@ -211,7 +234,7 @@ let main(): Int = {
             "byte limit diagnostic",
         ),
     };
-    let strings = JsonDecoder[JsonShortReader].with_options(
+    let strings = JsonDecoder[JsonShortReader].new_with_options(
         JsonShortReader(json_bytes("\"\\u00e9\""), 0, 1),
         JsonDecodeOptions.new().with_max_string_bytes(1),
     );
@@ -284,7 +307,11 @@ let main(): Int = {
     let value_encoder = JsonEncoder[JsonShortWriter].new(
         JsonShortWriter(value_storage, 1),
     );
-    value_encoder.write_value(expected).unwrap();
+    value_encoder.encode_value(expected).unwrap();
+    assert(
+        value_encoder.position() == expected.to_string().count(),
+        "encode_value position",
+    );
     value_encoder.finish().unwrap();
     assert(
         value_storage.try_to_string().unwrap() == expected.to_string(),
@@ -301,6 +328,18 @@ let main(): Int = {
     assert(
         drop_storage.try_to_string().unwrap() == "null",
         "drop finishes complete value",
+    );
+
+    let incomplete_drop_storage = ByteBuffer.new();
+    {
+        let dropping = JsonEncoder[JsonShortWriter].new(
+            JsonShortWriter(incomplete_drop_storage, 1),
+        );
+        dropping.write_token(JsonToken.ArrayStart()).unwrap();
+    };
+    assert(
+        incomplete_drop_storage.try_to_string().unwrap() == "[",
+        "drop does not finalize incomplete JSON",
     );
 
     let ownership_storage = ByteBuffer.new();

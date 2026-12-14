@@ -114,10 +114,7 @@ let main(): Void = {
         .Error(e) then {
             assert(e.message() == "task pool closed", "typed error text");
             if e is pool_error: TaskPoolError then {
-                when pool_error in {
-                    .Closed() then {},
-                    .WorkerWaitFailed(_) then panic("closed pool must classify Closed"),
-                };
+                assert(pool_error.kind() is .Closed(), "closed pool classification");
             } else {
                 panic("TaskPool.run must return TaskPoolError");
             };
@@ -125,6 +122,15 @@ let main(): Void = {
     };
     let _ = pool.wait().unwrap();
     assert(drained.load() == 10, "close drains queued work before termination");
+    let worker_failure = TaskPoolError.worker_wait_failed("worker wait failed");
+    assert(
+        worker_failure.kind() is .WorkerWaitFailed(),
+        "worker wait failure classification",
+    );
+    assert(
+        worker_failure.source().unwrap().message() == "worker wait failed",
+        "worker wait source accessor",
+    );
     // 二次 close / 二次 wait 幂等。
     pool.close();
     let _ = pool.wait().unwrap();

@@ -83,7 +83,10 @@ private let idna_error_from_tag(tag: Int32): IdnaError = {
 private let idna_convert(domain: String, to_ascii: Bool): Result[String] = unsafe {
     if domain.contains("\u{0000}") then {
         return Result[String].Error(
-            IdnaError(IdnaErrorKind.InvalidCodePoint(), "NUL is not permitted in a domain name"),
+            IdnaError(
+                IdnaErrorKind.InvalidCodePoint(),
+                "NUL is not permitted in a domain name",
+            ),
         );
     };
     let mutable output: *mutable UInt8 = null;
@@ -140,7 +143,10 @@ public let domain_to_ascii(domain: String): Result[String] = idna_convert(domain
 ///
 /// ACE labels are decoded and UTS #46 dot variants are rendered as `.`.
 /// The ASCII form is validated first so DNS label and name limits apply.
-public let domain_to_unicode(domain: String): Result[String] = idna_convert(domain, false);
+public let domain_to_unicode(domain: String): Result[String] = idna_convert(
+    domain,
+    false,
+);
 
 /// Inspect structured domain conversion failures.
 given IdnaError {
@@ -171,14 +177,14 @@ given UrlHost {
     /// The input is never silently substituted during URL parsing or building.
     public from_international_name(name: String): Result[UrlHost] = {
         let ascii = domain_to_ascii(name) or return;
-        return Result[UrlHost].Ok(UrlHost.Name(ascii));
+        return UrlHost.name(ascii);
     };
 
     /// Return the Unicode presentation of this host.
     ///
     /// Name values are decoded explicitly; IP values are rendered in their
     /// existing typed textual form.
-    public unicode_name(self): Result[String] = when self in {
+    public to_unicode_name(self): Result[String] = when self.value in {
         .Name(name) then domain_to_unicode(name),
         .Ip(address) then Result[String].Ok(address.to_string()),
     };

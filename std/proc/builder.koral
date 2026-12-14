@@ -188,22 +188,56 @@ private let env_strs_to_ptrs(strs: List[CString]): **UInt8 = {
 // SpawnError — Command.spawn 的失败分类
 // ============================================================================
 
-/// `Command.spawn` 的失败分类（程序名随身）：找不到程序、无执行权限、其余
-/// 系统错误。spawn 的运行时返回码 -2/-3/-1 映射到三变体。
-public type sendable SpawnError {
-    /// The executable could not be found; `cause` retains its system details.
+protected type sendable SpawnErrorValue {
     NotFound(program: String, cause: SystemError),
-    /// The executable exists but cannot be executed; `cause` retains its system details.
     PermissionDenied(program: String, cause: SystemError),
-    /// Another spawn system failure; `cause` retains its original system details.
     Other(program: String, cause: SystemError),
+};
+
+/// Stable classifications for process-spawn failures.
+public type sendable SpawnErrorKind {
+    NotFound(),
+    PermissionDenied(),
+    Other(),
+};
+
+/// `Command.spawn` failure with an opaque category and preserved source.
+public type sendable SpawnError(protected value: SpawnErrorValue);
+
+/// Construct and inspect process-spawn failures.
+given SpawnError {
+    /// Construct a failure for an executable that could not be found.
+    public not_found(program: String, cause: SystemError): SpawnError =
+        SpawnError(SpawnErrorValue.NotFound(program, cause));
+
+    /// Construct a failure for an executable that cannot be run.
+    public permission_denied(program: String, cause: SystemError): SpawnError =
+        SpawnError(SpawnErrorValue.PermissionDenied(program, cause));
+
+    /// Construct an otherwise uncategorized spawn failure.
+    public other(program: String, cause: SystemError): SpawnError =
+        SpawnError(SpawnErrorValue.Other(program, cause));
+
+    /// Return the stable failure classification.
+    public kind(self): SpawnErrorKind = when self.value in {
+        .NotFound(_, _) then SpawnErrorKind.NotFound(),
+        .PermissionDenied(_, _) then SpawnErrorKind.PermissionDenied(),
+        .Other(_, _) then SpawnErrorKind.Other(),
+    };
+
+    /// Return the program whose spawn operation failed.
+    public program(self): String = when self.value in {
+        .NotFound(program, _) then program,
+        .PermissionDenied(program, _) then program,
+        .Other(program, _) then program,
+    };
 };
 
 /// `Error` for `SpawnError`: the message names the program and the class.
 given SpawnError: Error {
     /// The failure text: `program not found: <p>` / `permission denied: <p>` /
     /// `<p>: <system message>`.
-    public message(self): String = when self in {
+    public message(self): String = when self.value in {
         .NotFound(p, _) then "program not found: \(p)",
         .PermissionDenied(p, _) then "permission denied: \(p)",
         .Other(p, cause) then {
@@ -217,7 +251,7 @@ given SpawnError: Error {
     };
 
     /// Return the captured operating-system failure.
-    public source(self): Option[Error] = when self in {
+    public source(self): Option[Error] = when self.value in {
         .NotFound(_, cause) then Option[Error].Some(cause),
         .PermissionDenied(_, cause) then Option[Error].Some(cause),
         .Other(_, cause) then Option[Error].Some(cause),
@@ -228,40 +262,82 @@ given SpawnError: Error {
 // RunError — Command.run / run_output 的失败分类
 // ============================================================================
 
-/// `Command.run` / `run_output` 的失败分类（程序名随身）：`set_timeout` 的
-/// 到期被杀（`Timeout`，**带死前读到的输出**——`run()` 不捕获输出恒空）与
-/// 其余失败（`Other`）。run/run_output 的失败面只有这一家（2026-12-04 规范
-/// 化：裸字符串/SpawnError 不再漏到返回面，超时不再把读到的数据扔掉）。
-public type sendable RunError {
-    /// The configured deadline expired; captured output is preserved.
+protected type sendable RunErrorValue {
     Timeout(
         program: String,
         partial_stdout: FrozenList[UInt8],
         partial_stderr: FrozenList[UInt8],
     ),
-    /// A non-timeout failure, with its original error available as the source.
     Other(program: String, cause: Error),
+};
+
+/// Stable classifications for command-run failures.
+public type sendable RunErrorKind {
+    Timeout(),
+    Other(),
+};
+
+/// `Command.run` / `run_output` failure with an opaque representation.
+public type sendable RunError(protected value: RunErrorValue);
+
+/// Construct and inspect command-run failures.
+given RunError {
+    /// Construct a timeout while preserving any captured output.
+    public timeout(
+        program: String,
+        partial_stdout: FrozenList[UInt8],
+        partial_stderr: FrozenList[UInt8],
+    ): RunError =
+        RunError(RunErrorValue.Timeout(program, partial_stdout, partial_stderr));
+
+    /// Construct a non-timeout run failure while preserving its cause.
+    public other(program: String, cause: Error): RunError =
+        RunError(RunErrorValue.Other(program, cause));
+
+    /// Return the stable failure classification.
+    public kind(self): RunErrorKind = when self.value in {
+        .Timeout(_, _, _) then RunErrorKind.Timeout(),
+        .Other(_, _) then RunErrorKind.Other(),
+    };
+
+    /// Return the program whose run operation failed.
+    public program(self): String = when self.value in {
+        .Timeout(program, _, _) then program,
+        .Other(program, _) then program,
+    };
+
+    /// Return output captured before a timeout, or `None` for another failure.
+    public partial_stdout(self): Option[FrozenList[UInt8]] = when self.value in {
+        .Timeout(_, output, _) then Option[FrozenList[UInt8]].Some(output),
+        .Other(_, _) then Option[FrozenList[UInt8]].None(),
+    };
+
+    /// Return error output captured before a timeout, or `None` for another failure.
+    public partial_stderr(self): Option[FrozenList[UInt8]] = when self.value in {
+        .Timeout(_, _, output) then Option[FrozenList[UInt8]].Some(output),
+        .Other(_, _) then Option[FrozenList[UInt8]].None(),
+    };
 };
 
 /// `Error` for `RunError`: the message names the program and the class.
 given RunError: Error {
     /// The failure text: `timeout: <p>` / `<p>: <system message>`.
-    public message(self): String = when self in {
+    public message(self): String = when self.value in {
         .Timeout(p, _, _) then "timeout: \(p)",
         .Other(p, cause) then "\(p): \(cause.message())",
     };
 
     /// Timeout is a policy failure; other run failures retain their cause.
-    public source(self): Option[Error] = when self in {
+    public source(self): Option[Error] = when self.value in {
         .Timeout(_, _, _) then Option[Error].None(),
         .Other(_, cause) then Option[Error].Some(cause),
     };
 };
 
-/// run()/run_output() 的非超时失败统一包成 `RunError.Other`（超时由调用点
+/// run()/run_output() 的非超时失败统一包成 `RunErrorKind.Other`（超时由调用点
 /// 自己分类成 `Timeout`）——返回面不再混裸字符串/SpawnError。
 private let run_error_wrap(program: String, e: Error): RunError =
-    RunError.Other(program, e);
+    RunError.other(program, e);
 
 /// `run()` 限时形的空输出占位（run 不捕获 stdout/stderr）。
 private let run_empty_partial(): FrozenList[UInt8] =
@@ -379,13 +455,13 @@ given Command {
         return self;
     };
 
-    /// 为 `run` / `run_output` 设超时（位置参数 `Option[Duration]`：`Some`
+    /// 为 `run` / `run_output` 设超时（位置参数 `timeout: Option[Duration]`：`Some`
     /// 设限时、`None` 清除）。到限先杀根进程
     /// （SIGKILL；**孙进程不杀**——超时杀只作用于直接子进程，孙进程的
     /// 生命周期归其父），读管道给宽限期（内部固定 1s），到点关闭读端，
-    /// 返回类型化的 `RunError.Timeout`（消息 "timeout: <program>"）。
-    public set_timeout(self, duration: Option[Duration]): Command = {
-        self.storage.timeout = duration;
+    /// 返回类型化的 `RunErrorKind.Timeout`（消息 "timeout: <program>"）。
+    public set_timeout(self, timeout: Option[Duration]): Command = {
+        self.storage.timeout = timeout;
         return self;
     };
 
@@ -506,15 +582,15 @@ given Command {
                 subject = Option[String].Some(program),
             );
             if result == Int32(0 - 2) then {
-                return Result[Process].Error(SpawnError.NotFound(program, cause));
+                return Result[Process].Error(SpawnError.not_found(program, cause));
             };
             if result == Int32(0 - 3) then {
                 return Result[Process].Error(
-                    SpawnError.PermissionDenied(program, cause),
+                    SpawnError.permission_denied(program, cause),
                 );
             };
             return Result[Process].Error(
-                SpawnError.Other(program, cause),
+                SpawnError.other(program, cause),
             );
         };
 
@@ -551,7 +627,7 @@ given Command {
     /// with take_stdin_pipe() when the child should read a stdin feed.
     public run(self): Result[ExitStatus] = {
         if self.storage.stdin_cfg is .Piped() then {
-            return Result[ExitStatus].Error(RunError.Other(
+            return Result[ExitStatus].Error(RunError.other(
                 self.storage.program,
                 "run() does not support Piped stdin; use spawn() and take_stdin_pipe()",
             ));
@@ -580,7 +656,7 @@ given Command {
                             if start.elapsed() >= t then {
                                 let _ = child.kill();
                                 return Result[ExitStatus].Error(
-                                    RunError.Timeout(
+                                    RunError.timeout(
                                         self.storage.program,
                                         run_empty_partial(),
                                         run_empty_partial(),
@@ -589,7 +665,7 @@ given Command {
                             };
                             proc_poll_sleep();
                         };
-                        Result[ExitStatus].Error(RunError.Timeout(
+                        Result[ExitStatus].Error(RunError.timeout(
                             self.storage.program,
                             run_empty_partial(),
                             run_empty_partial(),
@@ -631,7 +707,7 @@ given Command {
                                     // （2026-12-04；此前连数据一起扔、调用方只
                                     // 剩 "timeout" 字符串可比对）。
                                     Result[CommandOutput].Error(
-                                        RunError.Timeout(
+                                        RunError.timeout(
                                             self.storage.program,
                                             pair.first.stdout,
                                             pair.first.stderr,

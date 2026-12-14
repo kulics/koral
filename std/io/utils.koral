@@ -15,15 +15,16 @@ using "std" { ... };
 /// Adds whole-stream reads to every `Reader`.
 given Reader {
 
-    /// Read all bytes from self until EOF. Returns all bytes as a list.
-    public read_all(self): Result[List[UInt8]] = {
+    /// Read all bytes from self until EOF into an owned read-only window.
+    /// The window retains its storage after the Reader and this call go away.
+    public read_all(self): Result[[]UInt8] = {
         let out: List[UInt8] = [];
         let chunk = make_bytes(4096);
         while true then {
             when self.read(into = chunk) in {
                 .Ok(n) then {
                     if n == 0 then {
-                        return .Ok(out);
+                        return .Ok(out.into_slice());
                     };
                     out.push_slice(chunk[0..<n]);
                 },
@@ -32,15 +33,17 @@ given Reader {
                 },
             };
         };
-        return .Ok(out);
+        return .Ok(out.into_slice());
     };
 
     /// Read through EOF while enforcing a maximum byte count. Reads one byte
     /// beyond the limit to distinguish an exact-length stream from an
     /// oversized one, and otherwise preserves the source Reader's errors.
-    public read_all_limited(self, max_bytes: Int =): Result[List[UInt8]] = {
+    /// A negative limit is a programming error and panics. The returned
+    /// read-only window owns its backing storage.
+    public read_all_limited(self, max_bytes: Int =): Result[[]UInt8] = {
         if max_bytes < 0 then {
-            return .Error(IoError.LimitExceeded(max_bytes));
+            panic("read_all_limited: negative max_bytes");
         };
         let out = List[UInt8].new();
         let chunk = make_bytes(4096);
@@ -49,7 +52,7 @@ given Reader {
             when self.read(into = chunk[0..<want]) in {
                 .Ok(n) then {
                     if n == 0 then {
-                        return .Ok(out);
+                        return .Ok(out.into_slice());
                     };
                     out.push_slice(chunk[0..<n]);
                 },
@@ -60,9 +63,9 @@ given Reader {
         when self.read(into = extra) in {
             .Ok(n) then {
                 if n == 0 then {
-                    return .Ok(out);
+                    return .Ok(out.into_slice());
                 };
-                return .Error(IoError.LimitExceeded(max_bytes));
+                return .Error(IoError.limit_exceeded(max_bytes));
             },
             .Error(e) then return .Error(e),
         };
@@ -100,7 +103,7 @@ given Reader {
             when self.read(into = into[start..<end]) in {
                 .Ok(n) then {
                     if n == 0 then {
-                        return .Error(IoError.UnexpectedEof());
+                        return .Error(IoError.unexpected_eof());
                     };
                     start += n;
                 },
@@ -162,7 +165,7 @@ given Writer {
             when self.write(from = from[start..<end]) in {
                 .Ok(n) then {
                     if n == 0 then {
-                        return .Error(IoError.WriteZero());
+                        return .Error(IoError.write_zero());
                     };
                     start += n;
                 },
@@ -187,12 +190,12 @@ given Writer {
 
 /// Read all bytes from `r` and decode them as UTF-8 (Rust
 /// `Read::read_string`): the text-layer counterpart of `write_string`.
-/// Invalid UTF-8 reports `IoError.InvalidUtf8`.
+/// Invalid UTF-8 reports `IoError.invalid_utf8()`.
 public let read_string[R: Reader](r: R): Result[String] = {
     let bytes = r.read_all() or return;
-    return when String.from_bytes(bytes.into_slice()) in {
+    return when String.from_bytes(bytes) in {
         .Ok(s) then Result[String].Ok(s),
-        .Error(_) then Result[String].Error(IoError.InvalidUtf8()),
+        .Error(_) then Result[String].Error(IoError.invalid_utf8()),
     };
 };
 

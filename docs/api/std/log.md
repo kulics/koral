@@ -72,7 +72,9 @@ given Logger {
     /// Return whether `level` meets this logger's fixed minimum severity.
     public is_enabled(self, level: LogLevel): Bool;
     /// Snapshot explicit fields and emit one event unless filtering suppresses it.
-    public log(self, level: LogLevel, event: String, fields: Dict[String, LogValue]): Result[Void];
+    /// Logging is best-effort: sink write and flush failures are deliberately
+    /// ignored so application control flow is never coupled to log I/O.
+    public log(self, level: LogLevel, event: String, fields: Dict[String, LogValue]): Void;
 };
 
 /// Constructs JSON Lines sinks.

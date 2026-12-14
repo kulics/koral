@@ -68,7 +68,7 @@ private let toml_render_float(value: Float64): String = {
 private let toml_render_inline_table(
     entries: FrozenDict[String, TomlValue],
     depth: Int,
-): Result[String] = {
+): String = {
     let keys = List[String].new();
     for pair in entries then {
         keys.push(pair.first);
@@ -83,30 +83,26 @@ private let toml_render_inline_table(
         let key = keys[i];
         out.push_string(toml_render_key(key));
         out.push_string(" = ");
-        let value = toml_render_value(entries[key], depth + 1) or return;
+        let value = toml_render_value(entries[key], depth + 1);
         out.push_string(value);
     };
     if keys.count() != 0 then {
         out.push_byte(' ');
     };
     out.push_byte('}');
-    return Result[String].Ok(out.to_string());
+    return out.to_string();
 };
 
-private let toml_render_value(value: TomlValue, depth: Int): Result[String] = {
-    if depth > 256 then {
-        return Result[String].Error(
-            toml_limit_error(0, "maximum render nesting depth exceeded"),
-        );
+private let toml_render_value(value: TomlValue, depth: Int): String = {
+    if depth > toml_max_depth then {
+        panic("to_toml: maximum render nesting depth exceeded");
     };
     return when value in {
-        .String(text) then Result[String].Ok(toml_quote_basic(text)),
-        .Integer(number) then Result[String].Ok(number.to_string()),
-        .Float(number) then Result[String].Ok(toml_render_float(number)),
-        .Bool(boolean) then Result[String].Ok(
-            if boolean then "true" else "false",
-        ),
-        .DateTime(datetime) then Result[String].Ok(datetime.to_string()),
+        .String(text) then toml_quote_basic(text),
+        .Integer(number) then number.to_string(),
+        .Float(number) then toml_render_float(number),
+        .Bool(boolean) then if boolean then "true" else "false",
+        .DateTime(datetime) then datetime.to_string(),
         .Array(elements) then {
             let mutable out = StringBuilder.new();
             out.push_byte('[');
@@ -114,11 +110,11 @@ private let toml_render_value(value: TomlValue, depth: Int): Result[String] = {
                 if i != 0 then {
                     out.push_string(", ");
                 };
-                let item = toml_render_value(elements[i], depth + 1) or return;
+                let item = toml_render_value(elements[i], depth + 1);
                 out.push_string(item);
             };
             out.push_byte(']');
-            Result[String].Ok(out.to_string())
+            out.to_string()
         },
         .Table(entries) then toml_render_inline_table(entries, depth),
     };
@@ -143,11 +139,9 @@ private let toml_render_table(
     depth: Int,
     root: Bool,
     out: StringBuilder,
-): Result[Void] = {
-    if depth > 256 then {
-        return Result[Void].Error(
-            toml_limit_error(0, "maximum render nesting depth exceeded"),
-        );
+): Void = {
+    if depth > toml_max_depth then {
+        panic("to_toml: maximum render nesting depth exceeded");
     };
     if not root then {
         out.push_byte('[');
@@ -164,7 +158,7 @@ private let toml_render_table(
         if not toml_is_table(value) then {
             out.push_string(toml_render_key(key));
             out.push_string(" = ");
-            let text = toml_render_value(value, depth + 1) or return;
+            let text = toml_render_value(value, depth + 1);
             out.push_string(text);
             out.push_byte('\n');
         };
@@ -181,39 +175,30 @@ private let toml_render_table(
                     child_path.push(part);
                 };
                 child_path.push(key);
-                when toml_render_table(child, child_path, depth + 1, false, out) in {
-                    .Ok(_) then {},
-                    .Error(e) then return Result[Void].Error(e),
-                };
+                toml_render_table(child, child_path, depth + 1, false, out);
             },
             _ then {},
         };
     };
-    return Result[Void].Ok({});
+    return;
 };
 
-/// Render a table-rooted frozen TOML value in deterministic canonical form.
-public let to_toml(value: TomlValue): Result[String] = {
-    return when value in {
+/// Render a table-rooted TOML value through the standard `ToString` interface.
+given TomlValue: ToString {
+
+    /// Render compact deterministic canonical TOML.
+    public to_string(self): String = when self in {
         .Table(entries) then {
             let out = StringBuilder.new();
-            when toml_render_table(
+            toml_render_table(
                 entries,
                 List[String].new(),
                 0,
                 true,
                 out,
-            ) in {
-                .Ok(_) then Result[String].Ok(out.to_string()),
-                .Error(e) then Result[String].Error(e),
-            }
+            );
+            out.to_string()
         },
-        _ then Result[String].Error(
-            TomlError(
-                TomlErrorKind.InvalidValue(),
-                "the TOML document root must be a table",
-                0,
-            ),
-        ),
+        _ then panic("to_toml: TOML document root must be a table"),
     };
 };

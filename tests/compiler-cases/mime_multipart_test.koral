@@ -45,14 +45,14 @@ type mutable FailingReader();
 
 given FailingReader: Reader {
     public read(self, into: []mutable UInt8 =): Result[Int] =
-        Result[Int].Error(IoError.Other("multipart source failed"));
+        Result[Int].Error(IoError.other("multipart source failed"));
 };
 
 type mutable FailingWriter();
 
 given FailingWriter: Writer {
     public write(self, from: []UInt8 =): Result[Int] =
-        Result[Int].Error(IoError.Other("multipart sink failed"));
+        Result[Int].Error(IoError.other("multipart sink failed"));
 
     public flush(self): Result[Void] = Result[Void].Ok({});
 };
@@ -78,6 +78,16 @@ let reader_for(text: String, chunk: Int): MultipartReader[ChunkReader] =
 
 let sample(): String =
     "ignored preamble\r\n--boundary-42X\r\nstill preamble\r\n" + "--boundary-42\r\n" + "Content-Disposition: form-data; name=\"alpha\"; filename=\"a.txt\"\r\n" + "Content-Type: text/plain\r\n" + "\r\n" + "abc\r\n--boundary-42X\nstill body\r\n--not-the-boundaryX\nstill body\r\n" + "--boundary-42 \r\n" + "Content-Disposition: form-data; name=\"beta\"\r\n" + "\r\n" + "second body" + "\r\n--boundary-42--\r\n" + "ignored epilogue";
+
+let drop_unfinished_writer(storage: ByteBuffer): Void = {
+    let writer = MultipartWriter[ShortWriter].new(
+        ShortWriter(storage, 3),
+        "boundary-42",
+    ).unwrap();
+    let headers = HttpHeaders.new();
+    headers.set("Content-Disposition", "form-data; name=\"abandoned\"").unwrap();
+    writer.write_part(headers, HttpBody.from_string("rendered")).unwrap();
+};
 
 let main(): Int = {
     for source_chunk in 1..<9 then {
@@ -145,6 +155,12 @@ let main(): Int = {
     };
     println("mime multipart writer ok");
 
+    let abandoned_storage = ByteBuffer.new();
+    drop_unfinished_writer(abandoned_storage);
+    let abandoned = abandoned_storage.try_to_string().unwrap();
+    assert(abandoned.starts_with("--boundary-42\r\n"), "drop flushes rendered multipart");
+    assert(not abandoned.contains("--boundary-42--"), "drop does not finish multipart");
+
     let missing_close = MultipartReader[ChunkReader].new(
         ChunkReader(
             bytes(
@@ -162,7 +178,7 @@ let main(): Int = {
         .Error(error) then {
             if error is concrete: MimeError then {
                 assert(
-                    concrete.position == missing_text.count(),
+                    concrete.position() == missing_text.count(),
                     "truncated cumulative position",
                 );
             } else {
@@ -186,7 +202,7 @@ let main(): Int = {
         .Ok(_) then assert(false, "malformed delimiter accepted"),
         .Error(error) then {
             if error is concrete: MimeError then {
-                assert(concrete.position > 0, "malformed delimiter cumulative position");
+                assert(concrete.position() > 0, "malformed delimiter cumulative position");
             } else {
                 assert(false, "malformed delimiter error type");
             };
@@ -201,7 +217,7 @@ let main(): Int = {
         .Ok(_) then assert(false, "bare LF accepted"),
         .Error(error) then {
             if error is concrete: MimeError then {
-                assert(concrete.position == 14, "bare LF cumulative position");
+                assert(concrete.position() == 14, "bare LF cumulative position");
             } else {
                 assert(false, "bare LF error type");
             };
@@ -244,7 +260,7 @@ let main(): Int = {
         .Ok(_) then assert(false, "writer header count accepted"),
         .Error(error) then {
             if error is concrete: MimeError then {
-                assert(concrete.position == 0, "writer header position");
+                assert(concrete.position() == 0, "writer header position");
             } else {
                 assert(false, "writer header error type");
             };
@@ -257,7 +273,7 @@ let main(): Int = {
         .Ok(_) then assert(false, "reader invalid boundary accepted"),
         .Error(error) then {
             if error is concrete: MimeError then {
-                assert(concrete.position == 0, "reader boundary position");
+                assert(concrete.position() == 0, "reader boundary position");
             } else {
                 assert(false, "reader boundary error type");
             };
@@ -270,7 +286,7 @@ let main(): Int = {
         .Ok(_) then assert(false, "writer invalid boundary accepted"),
         .Error(error) then {
             if error is concrete: MimeError then {
-                assert(concrete.position == 0, "writer boundary position");
+                assert(concrete.position() == 0, "writer boundary position");
             } else {
                 assert(false, "writer boundary error type");
             };

@@ -60,27 +60,24 @@ public let run_command_output(program: String, args: List[String]): Result[Comma
 
 ## Types
 ```koral
-/// `Command.spawn` 的失败分类（程序名随身）：找不到程序、无执行权限、其余
-/// 系统错误。spawn 的运行时返回码 -2/-3/-1 映射到三变体。
-public type sendable SpawnError {
-    /// The executable could not be found; `cause` retains its system details.
-    NotFound(program: String, cause: SystemError),
-    /// The executable exists but cannot be executed; `cause` retains its system details.
-    PermissionDenied(program: String, cause: SystemError),
-    /// Another spawn system failure; `cause` retains its original system details.
-    Other(program: String, cause: SystemError),
+/// Stable classifications for process-spawn failures.
+public type sendable SpawnErrorKind {
+    NotFound(),
+    PermissionDenied(),
+    Other(),
 };
 
-/// `Command.run` / `run_output` 的失败分类（程序名随身）：`set_timeout` 的
-/// 到期被杀（`Timeout`，**带死前读到的输出**——`run()` 不捕获输出恒空）与
-/// 其余失败（`Other`）。run/run_output 的失败面只有这一家（2026-12-04 规范
-/// 化：裸字符串/SpawnError 不再漏到返回面，超时不再把读到的数据扔掉）。
-public type sendable RunError {
-    /// The configured deadline expired; captured output is preserved.
-    Timeout(program: String, partial_stdout: FrozenList[UInt8], partial_stderr: FrozenList[UInt8]),
-    /// A non-timeout failure, with its original error available as the source.
-    Other(program: String, cause: Error),
+/// `Command.spawn` failure with an opaque category and preserved source.
+public type sendable SpawnError;
+
+/// Stable classifications for command-run failures.
+public type sendable RunErrorKind {
+    Timeout(),
+    Other(),
 };
+
+/// `Command.run` / `run_output` failure with an opaque representation.
+public type sendable RunError;
 
 /// Command builder for configuring and launching child processes.
 /// Provides a fluent API for setting program, arguments, environment variables,
@@ -178,6 +175,20 @@ public type sendable IoRedirect {
 
 ## Given Implementations
 ```koral
+/// Construct and inspect process-spawn failures.
+given SpawnError {
+    /// Construct a failure for an executable that could not be found.
+    public not_found(program: String, cause: SystemError): SpawnError;
+    /// Construct a failure for an executable that cannot be run.
+    public permission_denied(program: String, cause: SystemError): SpawnError;
+    /// Construct an otherwise uncategorized spawn failure.
+    public other(program: String, cause: SystemError): SpawnError;
+    /// Return the stable failure classification.
+    public kind(self): SpawnErrorKind;
+    /// Return the program whose spawn operation failed.
+    public program(self): String;
+};
+
 /// `Error` for `SpawnError`: the message names the program and the class.
 given SpawnError: Error {
     /// The failure text: `program not found: <p>` / `permission denied: <p>` /
@@ -185,6 +196,22 @@ given SpawnError: Error {
     public message(self): String;
     /// Return the captured operating-system failure.
     public source(self): Option[Error];
+};
+
+/// Construct and inspect command-run failures.
+given RunError {
+    /// Construct a timeout while preserving any captured output.
+    public timeout(program: String, partial_stdout: FrozenList[UInt8], partial_stderr: FrozenList[UInt8]): RunError;
+    /// Construct a non-timeout run failure while preserving its cause.
+    public other(program: String, cause: Error): RunError;
+    /// Return the stable failure classification.
+    public kind(self): RunErrorKind;
+    /// Return the program whose run operation failed.
+    public program(self): String;
+    /// Return output captured before a timeout, or `None` for another failure.
+    public partial_stdout(self): Option[FrozenList[UInt8]];
+    /// Return error output captured before a timeout, or `None` for another failure.
+    public partial_stderr(self): Option[FrozenList[UInt8]];
 };
 
 /// `Error` for `RunError`: the message names the program and the class.
@@ -217,12 +244,12 @@ given Command {
     public set_stdout(self, cfg: IoRedirect): Command;
     /// Configure stderr redirection (chainable).
     public set_stderr(self, cfg: IoRedirect): Command;
-    /// 为 `run` / `run_output` 设超时（位置参数 `Option[Duration]`：`Some`
+    /// 为 `run` / `run_output` 设超时（位置参数 `timeout: Option[Duration]`：`Some`
     /// 设限时、`None` 清除）。到限先杀根进程
     /// （SIGKILL；**孙进程不杀**——超时杀只作用于直接子进程，孙进程的
     /// 生命周期归其父），读管道给宽限期（内部固定 1s），到点关闭读端，
-    /// 返回类型化的 `RunError.Timeout`（消息 "timeout: <program>"）。
-    public set_timeout(self, duration: Option[Duration]): Command;
+    /// 返回类型化的 `RunErrorKind.Timeout`（消息 "timeout: <program>"）。
+    public set_timeout(self, timeout: Option[Duration]): Command;
     /// The configured `run` / `run_output` timeout (`None` = untimed).
     public timeout(self): Option[Duration];
     /// The program this command runs.

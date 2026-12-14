@@ -26,6 +26,8 @@ given HttpBody {
             0,
             false,
             Option[Int].Some(length),
+            0,
+            Int.max_value(),
             Option[MonoTime].None(),
             false,
         );
@@ -39,6 +41,12 @@ given HttpBody {
         reader: R,
         content_length: Option[Int] = .None(),
     ): HttpBody = {
+        when content_length in {
+            .Some(length) then if length < 0 then {
+                panic("HTTP body content length cannot be negative");
+            },
+            .None() then {},
+        };
         return HttpBody(
             Option[([]mutable UInt8) -> Result[Int]].Some(
                 (into) => reader.read(into = into),
@@ -51,6 +59,8 @@ given HttpBody {
             0,
             false,
             content_length,
+            0,
+            Int.max_value(),
             Option[MonoTime].None(),
             false,
         );
@@ -64,9 +74,7 @@ given HttpBody {
 
     /// Return a fresh body over the same memory-backed bytes.
     public replay(self): Result[HttpBody] = when self.replay_bytes in {
-        .Some(bytes) then Result[HttpBody].Ok(
-            HttpBody.from_bytes(bytes.as_slice()),
-        ),
+        .Some(bytes) then Result[HttpBody].Ok(HttpBody.from_bytes(bytes.as_slice())),
         .None() then Result[HttpBody].Error(
             http_error(
                 HttpErrorKind.Redirect(),
@@ -77,15 +85,15 @@ given HttpBody {
     };
 
     /// Close the body; an unconsumed response connection is discarded.
-    public close(self): Result[Void] = {
+    public close(self): Void = {
         if self.closed then {
-            return Result[Void].Ok({});
+            return;
         };
         self.closed = true;
         self.framing = HttpBodyFraming.Closed();
         self.source = Option[([]mutable UInt8) -> Result[Int]].None();
         self.close_connection();
-        return Result[Void].Ok({});
+        return;
     };
 
     protected close_connection(self): Void = {
@@ -147,6 +155,17 @@ given HttpBody {
             );
         };
         self.remaining -= n;
+        self.body_bytes_read += n;
+        if self.body_bytes_read > self.body_byte_limit then {
+            self.close_connection();
+            return Result[Int].Error(
+                http_error(
+                    HttpErrorKind.BodyLimit(),
+                    "read fixed-length HTTP body",
+                    "response body exceeds configured limit",
+                ),
+            );
+        };
         if self.remaining == 0 then {
             self.finish(self.conn().reusable);
         };
@@ -223,6 +242,17 @@ given HttpBody {
                     );
                 };
                 self.chunk_remaining -= n;
+                self.body_bytes_read += n;
+                if self.body_bytes_read > self.body_byte_limit then {
+                    self.close_connection();
+                    return Result[Int].Error(
+                        http_error(
+                            HttpErrorKind.BodyLimit(),
+                            "read chunked HTTP body",
+                            "response body exceeds configured limit",
+                        ),
+                    );
+                };
                 if self.chunk_remaining == 0 then {
                     let crlf = make_bytes(2);
                     self.conn().read_exact_bytes(crlf, self.deadline, "chunk terminator") or let error in {
@@ -272,6 +302,17 @@ given HttpBody: Reader {
                 let n = self.conn().read_into(into, self.deadline) or let error in {
                     self.close_connection();
                     return Result[Int].Error(error);
+                };
+                self.body_bytes_read += n;
+                if self.body_bytes_read > self.body_byte_limit then {
+                    self.close_connection();
+                    return Result[Int].Error(
+                        http_error(
+                            HttpErrorKind.BodyLimit(),
+                            "read close-delimited HTTP body",
+                            "response body exceeds configured limit",
+                        ),
+                    );
                 };
                 if n == 0 then {
                     self.finish(false);

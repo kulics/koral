@@ -730,18 +730,16 @@ given CookieJar {
     public new(
         max_cookies: Int = 1024,
         max_cookies_per_domain: Int = 128,
-    ): Result[CookieJar] = {
+    ): CookieJar = {
         if max_cookies <= 0 or max_cookies_per_domain <= 0 then {
-            return Result[CookieJar].Error("cookie jar capacity must be positive");
+            panic("cookie jar capacity must be positive");
         };
-        return Result[CookieJar].Ok(
-            CookieJar(
-                Mutex.new(),
-                List[HttpCookie].new(),
-                max_cookies,
-                max_cookies_per_domain,
-                UInt64(0),
-            ),
+        return CookieJar(
+            Mutex.new(),
+            List[HttpCookie].new(),
+            max_cookies,
+            max_cookies_per_domain,
+            UInt64(0),
         );
     };
 
@@ -855,7 +853,7 @@ given CookieJar {
         };
     };
 
-    /// Store every `Set-Cookie` field in an HTTP response.
+    /// Store every `Set-Cookie` field in a complete response.
     public store_from_response(self, url: Url, response: HttpResponse): Void =
         self.store_from_headers(url, response.headers());
 
@@ -871,7 +869,7 @@ given CookieJar {
         };
         let request_path = if url.path().is_empty() then "/" else url.path();
         let secure = cookie_secure_url(url);
-        let safe_method = method is .Get() or method is .Head();
+        let safe_method = method.to_string() == "GET" or method.to_string() == "HEAD";
         self.mutex.lock();
         defer self.mutex.unlock();
         let now = DateTime.now_utc().to_unix_seconds();
@@ -935,21 +933,10 @@ given CookieJar {
         url: Url,
         site_url: Option[Url] = .None(),
     ): Option[String] = {
-        let value = self.cookie_header_for(url, site_url, HttpMethod.Get());
+        let value = self.cookie_header_for(url, site_url, HttpMethod.get());
         return if value.is_empty() then Option[String].None()
         else Option[String].Some(value);
     };
-
-    /// Return cookies as a renderable request-field value.
-    public cookies_for(
-        self,
-        url: Url,
-        site_url: Option[Url] = .None(),
-    ): String =
-        when self.cookie_header(url, site_url = site_url) in {
-            .Some(value) then value,
-            .None() then "",
-        };
 
     /// Add a Cookie field when the request does not already provide one.
     public add_to_request(self, request: HttpRequest): Result[Void] =

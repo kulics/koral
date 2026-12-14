@@ -1,8 +1,9 @@
 using "std" { ... };
 
+protected let toml_max_depth: Int = 256;
+
 /// Stable classifications for TOML failures.
 public type sendable TomlErrorKind {
-    InvalidOptions(),
     InvalidSyntax(),
     DuplicateKey(),
     TableConflict(),
@@ -107,19 +108,14 @@ given TomlOptions {
         max_bytes: Int = 16777216,
         max_depth: Int = 256,
         max_key_bytes: Int = 1024,
-    ): Result[TomlOptions] = {
+    ): TomlOptions = {
         if max_bytes < 0 or max_depth < 0 or max_key_bytes < 0 then {
-            return Result[TomlOptions].Error(
-                TomlError(
-                    TomlErrorKind.InvalidOptions(),
-                    "TOML limits must be non-negative",
-                    0,
-                ),
-            );
+            panic("TomlOptions.new: limits must be non-negative");
         };
-        return Result[TomlOptions].Ok(
-            TomlOptions(max_bytes, max_depth, max_key_bytes),
-        );
+        if max_depth > toml_max_depth then {
+            panic("TomlOptions.new: depth exceeds hard nesting limit");
+        };
+        return TomlOptions(max_bytes, max_depth, max_key_bytes);
     };
 
     /// Return the maximum original UTF-8 document bytes.
@@ -132,7 +128,7 @@ given TomlOptions {
     public max_key_bytes(self): Int = self._max_key_bytes;
 
     /// Select a different document byte ceiling.
-    public with_max_bytes(self, bytes: Int): Result[TomlOptions] =
+    public with_max_bytes(self, bytes: Int): TomlOptions =
         TomlOptions.new(
             max_bytes = bytes,
             max_depth = self._max_depth,
@@ -140,7 +136,7 @@ given TomlOptions {
         );
 
     /// Select a different nested value depth ceiling.
-    public with_max_depth(self, depth: Int): Result[TomlOptions] =
+    public with_max_depth(self, depth: Int): TomlOptions =
         TomlOptions.new(
             max_bytes = self._max_bytes,
             max_depth = depth,
@@ -148,7 +144,7 @@ given TomlOptions {
         );
 
     /// Select a different decoded key-segment byte ceiling.
-    public with_max_key_bytes(self, bytes: Int): Result[TomlOptions] =
+    public with_max_key_bytes(self, bytes: Int): TomlOptions =
         TomlOptions.new(
             max_bytes = self._max_bytes,
             max_depth = self._max_depth,

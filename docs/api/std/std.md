@@ -4038,14 +4038,8 @@ given Rune {
     public is_alphabetic(self): Bool;
     /// Unicode number predicate (Python `str.isnumeric`: the `N*` categories).
     public is_numeric(self): Bool;
-    /// Return whether the rune is in a Unicode Letter (`L*`) category.
-    /// Equivalent to `is_alphabetic`.
-    public is_letter(self): Bool;
     /// Return whether the rune is in a Unicode Mark (`M*`) category.
     public is_mark(self): Bool;
-    /// Return whether the rune is in a Unicode Number (`N*`) category.
-    /// Equivalent to `is_numeric`.
-    public is_number(self): Bool;
     /// Return whether the rune is in a Unicode Punctuation (`P*`) category.
     public is_punctuation(self): Bool;
     /// Return whether the rune is in a Unicode Symbol (`S*`) category.
@@ -4896,6 +4890,10 @@ given String: Error {
 given WrappedError {
     /// Wrap `cause` under a context line.
     public new(context: String, cause: Error =): WrappedError;
+    /// Return the context line.
+    public context(self): String;
+    /// Return the wrapped failure.
+    public cause(self): Error;
 };
 
 /// `Error` for `WrappedError`: the context is the message, the cause is the

@@ -59,13 +59,18 @@ let main(): Int = {
         Url.parse("http://[fe80::1%25eth%2F0]/").unwrap().to_string() == "http://[fe80::1%25eth%2F0]/",
         "IPv6 zone re-escapes delimiters",
     );
-    when ipv6.host().unwrap() in {
-        .Ip(address) then assert(address.is_ipv6(), "IPv6 host stays typed"),
-        .Name(_) then assert(false, "IPv6 host rendered as name"),
+    when ipv6.host().unwrap().as_ip() in {
+        .Some(address) then assert(address.is_ipv6(), "IPv6 host stays typed"),
+        .None() then assert(false, "IPv6 host rendered as name"),
     };
+    assert(ipv6.host().unwrap().kind() is .Ip(), "URL host IP kind");
+    assert(
+        UrlHost.name("example.com").unwrap().kind() is .Name(),
+        "URL host name kind",
+    );
 
     let authority = UrlAuthority.new(
-        UrlHost.Ip(IpAddr.parse("127.0.0.1").unwrap()),
+        UrlHost.ip(IpAddr.parse("127.0.0.1").unwrap()),
         port = Option[UInt16].Some(UInt16(8080)),
     ).unwrap();
     let built = UrlBuilder.new().set_scheme("http").set_authority(authority).set_path(
@@ -83,7 +88,7 @@ let main(): Int = {
     assert(empty_authority.authority().is_some(), "empty authority presence");
     assert(empty_authority.host().is_none(), "empty authority host");
     let with_credentials = UrlAuthority.new(
-        UrlHost.Name("example.com"),
+        UrlHost.name("example.com").unwrap(),
         username = Option[String].Some("user name"),
         password = Option[String].Some("p@:ss"),
     ).unwrap();
@@ -130,7 +135,7 @@ let main(): Int = {
         .Ok(_) then assert(false, "invalid path accepted"),
         .Error(error) then {
             if error is concrete: UrlError then {
-                assert(concrete.position == 19, "path error byte position");
+                assert(concrete.position() == 19, "path error byte position");
             } else {
                 assert(false, "path error type");
             };

@@ -29,6 +29,7 @@ typedef struct koral_tls_session {
     int closed;
     int server;
     uint64_t cache_id;
+    uint64_t cache_generation;
     size_t cache_capacity;
     char *server_name;
     SHA256_CTX config_digest;
@@ -47,6 +48,12 @@ typedef struct koral_tls_cached_session {
 
 static koral_tls_cached_session *koral_tls_cache;
 static size_t koral_tls_cache_length;
+typedef struct koral_tls_cache_state {
+    uint64_t cache_id;
+    uint64_t generation;
+} koral_tls_cache_state;
+static koral_tls_cache_state *koral_tls_cache_states;
+static size_t koral_tls_cache_state_length;
 static pthread_once_t koral_tls_ticket_once = PTHREAD_ONCE_INIT;
 static unsigned char koral_tls_ticket_key[48];
 static int koral_tls_ticket_key_valid;
@@ -313,8 +320,28 @@ int __koral_tls_private_key_pem_to_der_with_password(
 }
 
 uint64_t __koral_tls_session_cache_new(void) {
-    return atomic_fetch_add_explicit(
+    uint64_t cache_id = atomic_fetch_add_explicit(
         &koral_tls_next_cache_id, 1, memory_order_relaxed);
+    pthread_mutex_lock(&koral_tls_cache_mutex);
+    koral_tls_cache_state *expanded = realloc(
+        koral_tls_cache_states,
+        (koral_tls_cache_state_length + 1) * sizeof(*expanded)
+    );
+    if (!expanded) {
+        pthread_mutex_unlock(&koral_tls_cache_mutex);
+        snprintf(
+            koral_tls_global_error,
+            sizeof(koral_tls_global_error),
+            "out of memory creating TLS session cache"
+        );
+        return 0;
+    }
+    koral_tls_cache_states = expanded;
+    koral_tls_cache_states[koral_tls_cache_state_length].cache_id = cache_id;
+    koral_tls_cache_states[koral_tls_cache_state_length].generation = 1;
+    ++koral_tls_cache_state_length;
+    pthread_mutex_unlock(&koral_tls_cache_mutex);
+    return cache_id;
 }
 
 int __koral_tls_session_cache_count(uint64_t cache_id) {
@@ -349,6 +376,49 @@ int __koral_tls_session_cache_clear(uint64_t cache_id) {
             (koral_tls_cache_length - index - 1) * sizeof(*koral_tls_cache)
         );
         --koral_tls_cache_length;
+    }
+    for (size_t state_index = 0;
+         state_index < koral_tls_cache_state_length;
+         ++state_index) {
+        if (koral_tls_cache_states[state_index].cache_id == cache_id) {
+            ++koral_tls_cache_states[state_index].generation;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&koral_tls_cache_mutex);
+    return 0;
+}
+
+int __koral_tls_session_cache_free(uint64_t cache_id) {
+    pthread_mutex_lock(&koral_tls_cache_mutex);
+    size_t index = 0;
+    while (index < koral_tls_cache_length) {
+        if (koral_tls_cache[index].cache_id != cache_id) {
+            ++index;
+            continue;
+        }
+        SSL_SESSION_free(koral_tls_cache[index].session);
+        free(koral_tls_cache[index].server_name);
+        memmove(
+            &koral_tls_cache[index],
+            &koral_tls_cache[index + 1],
+            (koral_tls_cache_length - index - 1) * sizeof(*koral_tls_cache)
+        );
+        --koral_tls_cache_length;
+    }
+    for (size_t state_index = 0;
+         state_index < koral_tls_cache_state_length;
+         ++state_index) {
+        if (koral_tls_cache_states[state_index].cache_id == cache_id) {
+            memmove(
+                &koral_tls_cache_states[state_index],
+                &koral_tls_cache_states[state_index + 1],
+                (koral_tls_cache_state_length - state_index - 1) *
+                    sizeof(*koral_tls_cache_states)
+            );
+            --koral_tls_cache_state_length;
+            break;
+        }
     }
     pthread_mutex_unlock(&koral_tls_cache_mutex);
     return 0;
@@ -446,8 +516,21 @@ koral_tls_session *__koral_tls_session_new(
         __koral_tls_session_free(session);
         return NULL;
     }
-    session->cache_id = cache_id;
-    session->cache_capacity = cache_capacity;
+    if (cache_id) {
+        pthread_mutex_lock(&koral_tls_cache_mutex);
+        for (size_t state_index = 0;
+             state_index < koral_tls_cache_state_length;
+             ++state_index) {
+            if (koral_tls_cache_states[state_index].cache_id == cache_id) {
+                session->cache_id = cache_id;
+                session->cache_generation =
+                    koral_tls_cache_states[state_index].generation;
+                session->cache_capacity = cache_capacity;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&koral_tls_cache_mutex);
+    }
     session->server_name = malloc(server_name_length + 1);
     if (!session->server_name) {
         snprintf(koral_tls_global_error, sizeof(koral_tls_global_error), "out of memory");
@@ -696,6 +779,21 @@ static SSL_SESSION *load_cached_session(koral_tls_session *session) {
     }
     SSL_SESSION *found = NULL;
     pthread_mutex_lock(&koral_tls_cache_mutex);
+    int generation_matches = 0;
+    for (size_t state_index = 0;
+         state_index < koral_tls_cache_state_length;
+         ++state_index) {
+        if (koral_tls_cache_states[state_index].cache_id == session->cache_id &&
+            koral_tls_cache_states[state_index].generation ==
+                session->cache_generation) {
+            generation_matches = 1;
+            break;
+        }
+    }
+    if (!generation_matches) {
+        pthread_mutex_unlock(&koral_tls_cache_mutex);
+        return NULL;
+    }
     for (size_t index = 0; index < koral_tls_cache_length; ++index) {
         koral_tls_cached_session *entry = &koral_tls_cache[index];
         char *cache_key = session_cache_key(session);
@@ -725,6 +823,22 @@ static void store_cached_session(koral_tls_session *owner, SSL_SESSION *cached) 
         return;
     }
     pthread_mutex_lock(&koral_tls_cache_mutex);
+    int generation_matches = 0;
+    for (size_t state_index = 0;
+         state_index < koral_tls_cache_state_length;
+         ++state_index) {
+        if (koral_tls_cache_states[state_index].cache_id == owner->cache_id &&
+            koral_tls_cache_states[state_index].generation ==
+                owner->cache_generation) {
+            generation_matches = 1;
+            break;
+        }
+    }
+    if (!generation_matches) {
+        pthread_mutex_unlock(&koral_tls_cache_mutex);
+        SSL_SESSION_free(replacement_session);
+        return;
+    }
     char *cache_key = session_cache_key(owner);
     if (!cache_key) {
         pthread_mutex_unlock(&koral_tls_cache_mutex);

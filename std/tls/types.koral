@@ -33,6 +33,7 @@ let unsafe foreign __koral_tls_private_key_pem_to_der_with_password(
 let unsafe foreign __koral_tls_session_cache_new(): UInt64;
 let unsafe foreign __koral_tls_session_cache_count(cache_id: UInt64): Int32;
 let unsafe foreign __koral_tls_session_cache_clear(cache_id: UInt64): Int32;
+let unsafe foreign __koral_tls_session_cache_free(cache_id: UInt64): Int32;
 let unsafe foreign __koral_tls_identity_validate(
     certificate: *UInt8,
     certificate_length: UInt,
@@ -198,7 +199,7 @@ public type sendable TlsServerConfig(
 public type sendable TlsAcceptor(protected config: TlsServerConfig);
 
 /// A bounded TLS client-session cache shared by derived client policies.
-public type sendable TlsSessionCache(
+public type unsafe sendable mutable TlsSessionCache(
     protected cache_id: UInt64,
     protected capacity: Int,
 );
@@ -207,9 +208,13 @@ public type sendable TlsSessionCache(
 public type sendable TlsConnector(protected config: TlsClientConfig);
 
 /// A generic TLS connection over a caller-owned Reader/Writer transport.
+///
+/// Client connections retain their configured cache handle until the native
+/// session and any late ticket callback have finished.
 public type mutable TlsConnection[T: Reader and Writer](
     protected mutable inner: Option[T],
     protected mutable session: *UInt8,
+    protected cache: Option[TlsSessionCache],
     protected mutable negotiated_protocol: Option[String],
     protected mutable peer_chain: FrozenList[TlsCertificate],
     protected mutable reused: Bool,

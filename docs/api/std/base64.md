@@ -19,15 +19,16 @@ public let encode_base64(bytes: []UInt8): String;
 /// `base64.RawURLEncoding`, the JOSE/JWT spelling. Never fails.
 public let encode_base64_url(bytes: []UInt8, padding: Bool = true): String;
 
-/// Decode standard padded RFC 4648 base64 text.
-public let decode_base64(s: String): Result[List[UInt8]];
+/// Decode standard padded RFC 4648 base64 text into an owned read-only window.
+public let decode_base64(s: String): Result[[]UInt8];
 
 /// Decode URL-safe base64 text (alphabet `-_`) back to bytes. Strict, the
 /// same rules as `decode_base64`, except that the `=` padding may be omitted
 /// (RFC 4648 §5 -- the JWT/JOSE shape never pads): a tail group of 2 or 3
 /// characters decodes with 2 or 1 implied `=`. Both padded and unpadded input
 /// round-trip the corresponding `padding` choice of `encode_base64_url`.
-public let decode_base64_url(s: String): Result[List[UInt8]];
+/// The successful result owns a read-only byte window.
+public let decode_base64_url(s: String): Result[[]UInt8];
 ```
 
 ## Traits
@@ -43,7 +44,7 @@ public type mutable Base64Decoder[R: Reader];
 public type mutable Base64Encoder[W: Writer];
 
 /// A base64 decoding failure at an encoded-input byte offset.
-public type sendable Base64Error(public detail: String, public position: Int);
+public type sendable Base64Error;
 ```
 
 ## Given Implementations
@@ -56,9 +57,13 @@ given[R: Reader] Base64Decoder[R] {
     public new_url(from: R): Base64Decoder[R];
     /// Return the number of encoded bytes consumed from the wrapped Reader.
     public position(self): Int;
-    /// Return the wrapped reader. Buffered encoded bytes remain in this decoder
-    /// and are deliberately not pushed back into the wrapped reader.
-    public into_inner(self): R;
+    /// Return the wrapped reader after rejecting any retained encoded or
+    /// decoded bytes.
+    public into_inner(self): Result[R];
+    /// Return the wrapped reader plus all retained bytes in delivery order:
+    /// unread decoded output, the current encoded group, then unread source
+    /// read-ahead. Parse failures do not discard the malformed source tail.
+    public into_parts(self): Pair[R, List[UInt8]];
 };
 
 /// Reads through a Base64Decoder.
@@ -92,6 +97,14 @@ given[W: Writer] Base64Encoder[W]: Writer {
 
 /// Prevent silently dropping a pending base64 tail.
 given[W: Writer] Base64Encoder[W]: Drop {};
+
+/// Inspect base64 decoding diagnostics.
+given Base64Error {
+    /// Return the codec diagnostic.
+    public detail(self): String;
+    /// Return the encoded-input byte offset.
+    public position(self): Int;
+};
 
 /// Exposes Base64Error through the standard error surface.
 given Base64Error: Error {

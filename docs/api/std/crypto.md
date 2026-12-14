@@ -15,10 +15,10 @@ Import the module with `using "std/crypto" { ... };`.
 public let sha256(bytes: []UInt8): Digest;
 
 /// Compute HMAC-SHA-256 with the platform crypto implementation.
-public let hmac_sha256(key: []UInt8, message: []UInt8): Digest;
+public let hmac_sha256(key: []UInt8, message: []UInt8 =): Digest;
 
 /// Hash a Reader to EOF, preserving its errors and tolerating short reads.
-public let sha256_reader[R: Reader](from: R): Result[Digest];
+public let sha256_from_reader[R: Reader](from: R): Result[Digest];
 
 /// Compare two byte slices in a fixed traversal over equal-length inputs.
 ///

@@ -11,10 +11,8 @@ using "std/tls" {
     TlsConnection,
     TlsConnector,
     TlsError,
-    TlsIdentity,
     TlsAcceptor,
     TlsServerConfig,
-    tls_accept,
 };
 using "std/url" { Url, UrlBuilder, UrlHost };
 protected let handle_server_connection(
@@ -35,8 +33,7 @@ protected let handle_server_connection(
                 socket,
                 Option[MonoTime].Some(MonoTime.now().add(config.request_duration)),
             );
-            let accepted = tls_accept(
-                TlsAcceptor.from_config(value),
+            let accepted = TlsAcceptor.new(value).accept[HttpTlsTransport](
                 transport,
                 timeout = config.request_duration,
             ) or let _ in {
@@ -184,25 +181,14 @@ given HttpServer {
         addr: T,
         tls_config: TlsServerConfig,
     ): Result[HttpServer] =
-        HttpServer.bind_tls_from_config(
-            addr,
-            tls_config,
-            HttpServerConfig.new(),
-        );
-
-    /// Bind an HTTP/1.1 HTTPS listener from a validated identity.
-    public bind_tls_identity[T: ToSocketAddr](
-        addr: T,
-        identity: TlsIdentity,
-    ): Result[HttpServer] =
-        HttpServer.bind_tls(addr, TlsServerConfig.new(identity));
+        HttpServer.bind_tls_from_config(addr, tls_config, HttpServerConfig.new());
 
     /// Bind a listening socket and create its bounded concurrent worker pool.
     public bind_from_config[T: ToSocketAddr](
         addr: T,
         config: HttpServerConfig,
     ): Result[HttpServer] = {
-        if config.header_count_limit <= 0 or config.header_byte_limit <= 0 or config.request_duration.as_milliseconds(
+        if config.header_count_limit <= 0 or config.header_byte_limit <= 0 or config.body_byte_limit <= 0 or config.request_duration.as_milliseconds(
         ) < 0 or config.keepalive_duration.as_milliseconds() < 0 then {
             return Result[HttpServer].Error(
                 http_error(
@@ -252,7 +238,7 @@ given HttpServer {
         config: HttpServerConfig,
     ): Result[HttpServer] = {
         let server = HttpServer.bind_from_config(addr, config) or return;
-        let http_tls_config = tls_config.with_alpn(
+        let http_tls_config = tls_config.with_alpn_protocols(
             ["http/1.1"].to_frozen_list().as_slice(),
         );
         return Result[HttpServer].Ok(
@@ -270,10 +256,7 @@ given HttpServer {
     public local_addr(self): Result[SocketAddr] = self.listener.local_addr();
 
     /// Accept and concurrently serve HTTP/1.1 connections until shutdown.
-    public serve(
-        self,
-        handler: HttpHandler,
-    ): Result[Void] = {
+    public serve(self, handler: HttpHandler): Result[Void] = {
         if self.control.stopping.load() then {
             return Result[Void].Error(
                 http_error(

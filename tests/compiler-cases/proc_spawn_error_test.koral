@@ -21,6 +21,17 @@ let main(): Void = {
                 e.message().contains("program not found"),
                 "missing program must classify as not found, got: \(e.message())",
             );
+            if e is run_error: RunError then {
+                assert(run_error.kind() is .Other(), "run wrapper classification");
+                assert(
+                    run_error.program() == "koral_definitely_missing_program_xyz",
+                    "run error program accessor",
+                );
+                assert(run_error.partial_stdout().is_none(), "non-timeout stdout is absent");
+                assert(run_error.partial_stderr().is_none(), "non-timeout stderr is absent");
+            } else {
+                panic("run failure must retain RunError");
+            };
             assert(
                 e.message().contains("koral_definitely_missing_program_xyz"),
                 "spawn error must carry the program name",
@@ -30,6 +41,11 @@ let main(): Void = {
                 assert(
                     spawned.message().contains("program not found"),
                     "RunError source retains SpawnError semantics",
+                );
+                assert(spawned.kind() is .NotFound(), "spawn error classification");
+                assert(
+                    spawned.program() == "koral_definitely_missing_program_xyz",
+                    "spawn error program accessor",
                 );
             } else {
                 panic("RunError source must retain the typed SpawnError");
@@ -92,7 +108,14 @@ let main(): Void = {
     let r4 = Command.new("cat").set_stdin(IoRedirect.Piped()).run();
     when r4 in {
         .Ok(_) then panic("run() with Piped stdin must error"),
-        .Error(_) then {},
+        .Error(error) then {
+            if error is run_error: RunError then {
+                assert(run_error.kind() is .Other(), "piped stdin run classification");
+                assert(run_error.source().is_some(), "piped stdin preserves source");
+            } else {
+                panic("piped stdin failure must retain RunError");
+            };
+        },
     };
     println("proc_run_piped_stdin_error_ok");
 };

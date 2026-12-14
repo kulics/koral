@@ -184,7 +184,7 @@ given[R: Reader] BufReader[R] {
             self.unread_byte_credit = false;
             self.last_rune_len = 0;
             return Result[Void].Error(
-                IoError.Other("BufReader.unread_byte: no byte to unread"),
+                IoError.other("BufReader.unread_byte: no byte to unread"),
             );
         };
         self.start -= 1;
@@ -198,7 +198,7 @@ given[R: Reader] BufReader[R] {
     public unread_rune(self): Result[Void] = {
         if self.last_rune_len == 0 then {
             return Result[Void].Error(
-                IoError.Other("BufReader.unread_rune: last read was not a read_rune"),
+                IoError.other("BufReader.unread_rune: last read was not a read_rune"),
             );
         };
         self.start -= self.last_rune_len;
@@ -528,7 +528,7 @@ given[R: Reader] BufReader[R] {
     /// Read to end and decode UTF-8 in one pass (the free `read_string`'s
     /// optimized form on a `BufReader`): the buffered bytes flow straight into
     /// the accumulator, no intermediate chunk hop. Invalid UTF-8 reports
-    /// `IoError.InvalidUtf8`.
+    /// `IoError.invalid_utf8()`.
     public read_string(self): Result[String] = {
         self.unread_byte_credit = false;
         self.last_rune_len = 0;
@@ -555,7 +555,7 @@ given[R: Reader] BufReader[R] {
             String.from_utf8_ptr(acc.borrow_ptr(), acc.count())
         } in {
             .Ok(s) then Result[String].Ok(s),
-            .Error(_) then Result[String].Error(IoError.InvalidUtf8()),
+            .Error(_) then Result[String].Error(IoError.invalid_utf8()),
         };
     };
 
@@ -625,7 +625,7 @@ given[R: Reader and Seeker] BufReader[R]: Seeker {
             .Current(offset) then {
                 if offset < Int64.min_value() + compensation then {
                     return Result[Int64].Error(
-                        IoError.Other("invalid seek to negative or out-of-range offset"),
+                        IoError.other("invalid seek to negative or out-of-range offset"),
                     );
                 };
                 SeekOrigin.Current(offset - compensation)
@@ -678,17 +678,18 @@ given[R: Reader] BufLinesIterator[R]: Iterator[Result[String]] {
     };
 };
 
-/// `Iterator[Result[List[UInt8]]]` for `BufSplitIterator`: one byte-copy
+/// `Iterator[Result[[]UInt8]]` for `BufSplitIterator`: one owned byte window
 /// piece per delimiter-terminated span.
-given[R: Reader] BufSplitIterator[R]: Iterator[Result[List[UInt8]]] {
+given[R: Reader] BufSplitIterator[R]: Iterator[Result[[]UInt8]] {
 
     /// Return the next piece (delimiter removed), or `None` at end of input.
     /// A read failure surfaces once as `Some(Error(...))`; after it (or at
     /// EOF) the cursor is spent. The un-delimited remainder comes out as the
     /// final piece; a trailing delimiter does NOT open an empty phantom piece.
-    public next(self): Option[Result[List[UInt8]]] = {
+    /// Every successful item owns a read-only window independent of the cursor.
+    public next(self): Option[Result[[]UInt8]] = {
         if self.done then {
-            return Option[Result[List[UInt8]]].None();
+            return Option[Result[[]UInt8]].None();
         };
         let piece = List[UInt8].new();
         while true then {
@@ -697,28 +698,28 @@ given[R: Reader] BufSplitIterator[R]: Iterator[Result[List[UInt8]]] {
                     if n == 0 then {
                         self.done = true;
                         if piece.count() == 0 then {
-                            return Option[Result[List[UInt8]]].None();
+                            return Option[Result[[]UInt8]].None();
                         };
-                        return Option[Result[List[UInt8]]].Some(
-                            Result[List[UInt8]].Ok(piece),
+                        return Option[Result[[]UInt8]].Some(
+                            Result[[]UInt8].Ok(piece.into_slice()),
                         );
                     };
                     if self.tmp[n - 1] == self.delim then {
                         piece.push_slice(self.tmp[0..<n - 1]);
-                        return Option[Result[List[UInt8]]].Some(
-                            Result[List[UInt8]].Ok(piece),
+                        return Option[Result[[]UInt8]].Some(
+                            Result[[]UInt8].Ok(piece.into_slice()),
                         );
                     };
                     piece.push_slice(self.tmp[0..<n]);
                 },
                 .Error(e) then {
                     self.done = true;
-                    return Option[Result[List[UInt8]]].Some(
-                        Result[List[UInt8]].Error(e),
+                    return Option[Result[[]UInt8]].Some(
+                        Result[[]UInt8].Error(e),
                     );
                 },
             };
         };
-        return Option[Result[List[UInt8]]].None();
+        return Option[Result[[]UInt8]].None();
     };
 };

@@ -61,10 +61,10 @@ given[R: Reader] CsvReader[R] {
 
     /// Wrap a byte reader with the standard CSV dialect and unlimited ceilings.
     public new(from: R): CsvReader[R] =
-        CsvReader[R].with_options(from, CsvReadOptions.new());
+        CsvReader[R].new_with_options(from, CsvReadOptions.new());
 
     /// Wrap a byte reader with explicit dialect and resource ceilings.
-    public with_options(from: R, options: CsvReadOptions): CsvReader[R] = {
+    public new_with_options(from: R, options: CsvReadOptions): CsvReader[R] = {
         csv_validate_limits(
             options.max_record_bytes,
             options.max_field_bytes,
@@ -87,6 +87,7 @@ given[R: Reader] CsvReader[R] {
             0,
             false,
             0,
+            List[UInt8].new(),
             List[String].new(),
             List[UInt8].new(),
             List[Int].new(),
@@ -102,7 +103,7 @@ given[R: Reader] CsvReader[R] {
 
     /// Internal constructor used by `parse_csv` to preserve its diagnostics.
     protected from_string_prefix(from: R, prefix: String): CsvReader[R] = {
-        let reader = CsvReader[R].with_options(from, CsvReadOptions.new());
+        let reader = CsvReader[R].new_with_options(from, CsvReadOptions.new());
         reader.diagnostic_prefix = prefix;
         return reader;
     };
@@ -115,12 +116,35 @@ given[R: Reader] CsvReader[R] {
     /// Return the original UTF-8 byte position consumed from the source.
     public position(self): Int = self.source_position;
 
-    /// Return the wrapped reader. Any internally buffered unread bytes are not
-    /// pushed back into the underlying stream.
-    public into_inner(self): R = {
+    /// Return the wrapped reader when the CSV wrapper has no buffered state.
+    public into_inner(self): Result[R] = {
+        if self.failure.is_some() then {
+            return Result[R].Error(self.remembered_error());
+        };
+        if self.buffer_at != self.buffer.count() or self.record_raw.count() != 0 then {
+            return Result[R].Error(
+                CsvError(
+                    "CsvReader: buffered input remains",
+                    self.source_position,
+                ),
+            );
+        };
         let inner = self.inner_ref();
         self.inner = Option[R].None();
-        return inner;
+        return Result[R].Ok(inner);
+    };
+
+    /// Return the wrapped reader and bytes retained for an incomplete record
+    /// or read-ahead. The returned bytes precede the reader's next byte.
+    public into_parts(self): Pair[R, List[UInt8]] = {
+        let inner = self.inner_ref();
+        let remaining = self.record_raw;
+        remaining.push_list(
+            self.buffer.sublist(self.buffer_at..<self.buffer.count()),
+            ...,
+        );
+        self.inner = Option[R].None();
+        return Pair[R, List[UInt8]](inner, remaining);
     };
 
     protected remember_failure(self, error: Error): Error = {
@@ -181,6 +205,7 @@ given[R: Reader] CsvReader[R] {
                 if value == 10 then {
                     if count_record_byte then {
                         self.consume_record_byte() or return;
+                        self.record_raw.push(value);
                     };
                 } else {
                     self.buffer_at -= 1;
@@ -270,6 +295,7 @@ given[R: Reader] CsvReader[R] {
         self.record_bytes = 0;
         self.quoted = false;
         self.quote_pending = false;
+        self.record_raw.clear();
         return Result[List[String]].Ok(record);
     };
 
@@ -328,6 +354,7 @@ given[R: Reader] CsvReader[R] {
                         self.begin_record();
                     };
                     self.consume_record_byte() or return;
+                    self.record_raw.push(value);
                     if self.quote_pending then {
                         if value == quote then {
                             self.append_field_byte(quote, self.quote_pending_position) or return;

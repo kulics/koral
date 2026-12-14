@@ -6,7 +6,7 @@ using "std/mime" {
     ContentDisposition,
     MediaType,
     };
-using "std/http" { Cookie, SetCookie };
+using "std/http" { Cookie, CookieError, SetCookie };
 
 let parse_mime[T: Parseable](text: String): Result[T] = T.parse(text);
 
@@ -51,7 +51,17 @@ let main(): Int = {
     assert(cookies.count() == 3, "cookie count");
     assert(cookies[1].value() == "x; y", "quoted cookie");
     assert(cookies[0].to_string() == "a=1", "cookie render");
-    assert(Cookie.parse("bad name=x").is_error(), "cookie token");
+    when Cookie.parse("bad name=x") in {
+        .Ok(_) then panic("cookie token accepted"),
+        .Error(error) then {
+            if error is cookie_error: CookieError then {
+                assert(cookie_error.detail().count() > 0, "cookie detail accessor");
+                assert(cookie_error.position() >= 0, "cookie position accessor");
+            } else {
+                panic("cookie parse must retain CookieError");
+            };
+        },
+    };
     assert(Cookie.parse("a=1; b=2").is_error(), "one cookie pair");
     assert(parse_mime[Cookie]("a=1").unwrap().value() == "1", "cookie Parseable");
     let tab_cookie = Cookie.parse("a=\"\t\"").unwrap();
@@ -69,6 +79,9 @@ let main(): Int = {
     assert(set.max_age().unwrap() == 60, "max age");
     assert(set.same_site().unwrap() == "Lax", "same site");
     assert(set.domain().unwrap() == "example.test", "domain");
+    assert(set.attribute("x-missing").is_none(), "raw extension attribute absent");
+    assert(set.attribute("Path").unwrap() == "/", "raw attribute accessor");
+    assert(set.attribute("Max-Age").unwrap() == "60", "raw max-age attribute");
     assert(SetCookie.parse("sid=x; Max-Age=no").is_error(), "invalid max age");
     assert(SetCookie.parse("sid=x\r\nX: y").is_error(), "set-cookie injection");
     assert(SetCookie.parse("sid=x; Secure; SECURE").is_error(), "duplicate flag");

@@ -53,14 +53,16 @@ HTTP response body 是推进连接状态的一次性 Reader：
 - 调用 `close` 但 body 未耗尽时，关闭该连接，不在连接上 drain 未受限数据；
 - body `Drop` 等价于 `close`；
 - 有界读取统一使用 `Reader.read_all_limited(max_bytes:)`。它在读到
-  `max_bytes + 1`（可行时）后返回 `IoError.LimitExceeded`，并原样保留
-  source Reader 的错误；helper 不关闭 caller-owned Reader。
+  `max_bytes + 1`（可行时）后返回
+  `IoError.limit_exceeded(max_bytes)`，并原样保留 source Reader 的错误；
+  helper 不关闭 caller-owned Reader。
 
 ## P1-A：必需主干
 
 ## `std/url`
 
-保留现有 `percent_encode`、`percent_decode`、`parse_query`、`to_query` 与 `UrlError`。
+保留格式语义，并统一命名为 `encode_percent`、`decode_percent`、
+`parse_url_query`、`to_url_query` 与 `UrlError`。
 新增不可变 URL 值：
 
 ```koral
@@ -157,8 +159,8 @@ authority，`None()` authority 则表示没有 `//`。
 public type sendable TlsCertificate;
 
 given TlsCertificate {
-    public from_pem(text: String): Result[TlsCertificate];
-    public from_pem_bytes(bytes: []UInt8): Result[TlsCertificate];
+    public from_pem(bytes: []UInt8): Result[TlsCertificate];
+    public from_pem_all(bytes: []UInt8): Result[List[TlsCertificate]];
     public from_der(bytes: []UInt8): Result[TlsCertificate];
     public der(self): FrozenList[UInt8];
 };
@@ -544,14 +546,15 @@ public type mutable JsonEncoder[W: Writer];
 given[W: Writer] JsonEncoder[W] {
     public new(into: W): JsonEncoder[W];
     public write_token(self, token: JsonToken): Result[Void];
-    public write_value(self, value: JsonValue): Result[Void];
+    public encode_value(self, value: JsonValue): Result[Void];
     public finish(self): Result[Void];
     public into_inner(self): Result[W];
 };
 ```
 
-decoder/encoder 严格校验容器状态；错误使用现有 `JsonError(detail, position)`。`decode_value`
-只构造当前一个值，不能绕过 depth / byte limit。encoder 的 `finish` 执行结构完整性检查并 flush，
+decoder/encoder 严格校验容器状态；错误使用 opaque `JsonError`，由 `detail()` /
+`position()` 访问。`decode_value` 只构造当前一个值，不能绕过 depth / byte
+limit。encoder 的 `finish` 执行结构完整性检查并 flush，
 底层 Writer 错误原样返回。decoder `into_inner` 必须先成功 `finish`，并确认 buffer
 中不存在未消费的 read-ahead 后才移交 Reader；尾随非 whitespace 不会被静默丢弃。
 
@@ -667,7 +670,7 @@ given Sha256 {
 public let sha256(bytes: []UInt8): Digest;
 public let hmac_sha256(key: []UInt8, message: []UInt8): Digest;
 
-public let sha256_reader[R: Reader](from: R): Result[Digest];
+public let sha256_from_reader[R: Reader](from: R): Result[Digest];
 public let constant_time_equal(left: []UInt8, right: []UInt8): Bool;
 ```
 
@@ -747,8 +750,9 @@ given[W: Writer] MultipartWriter[W] {
 四个 MIME 值类型实现 `std/text.Parseable` 并复用现有 `parse` method。
 multipart boundary 在构造时验证；`MultipartReader` 与 `MultipartWriter` 的非法 boundary
 都返回 position 0 的 `MimeError`。multipart 自身的 syntax、framing、header 与 delimiter
-failure 统一返回 `MimeError(detail, position)`，其中 reader position 是已累计消费的原始
-输入 byte 数；wrapped Reader/Writer 的 error 保持原类型、message 与 source。
+failure 统一返回 opaque `MimeError`（由 `detail()` / `position()` 访问），其中
+reader position 是已累计消费的原始输入 byte 数；wrapped Reader/Writer 的
+error 保持原类型、message 与 source。
 
 ## 实施顺序与退出条件
 

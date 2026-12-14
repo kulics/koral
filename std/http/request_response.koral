@@ -25,22 +25,19 @@ given HttpRequest {
     public url(self): Url = self._url;
     /// Return the shared request headers.
     public headers(self): HttpHeaders = self._headers;
+    /// Replace one request header by name, validating the field and value.
+    public set_header(self, name: String, value: String): Result[Void] =
+        self._headers.set(name, value);
     /// Return the shared one-use body, if set.
     public body(self): Option[HttpBody] = self._body;
 
-    /// Set or replace a request header after validation.
-    public set_header(self, name: String, value: String): Result[Void] =
-        self._headers.set(name, value);
-
     /// Set the body once, preserving the original Reader on duplicate attempts.
-    public set_body(self, body: HttpBody): Result[HttpRequest] = {
+    public set_body(self, body: HttpBody): HttpRequest = {
         if self._body.is_some() then {
-            return Result[HttpRequest].Error(
-                http_error(HttpErrorKind.Other(), "set request body", "body already set"),
-            );
+            panic("HTTP request body already set");
         };
         self._body = Option[HttpBody].Some(body);
-        return Result[HttpRequest].Ok(self);
+        return self;
     };
 };
 
@@ -87,6 +84,8 @@ given HttpResponse {
                 0,
                 false,
                 Option[Int].Some(0),
+                0,
+                Int.max_value(),
                 Option[MonoTime].None(),
                 false,
             ),
@@ -96,12 +95,11 @@ given HttpResponse {
     public status(self): HttpStatus = self._status;
     /// Return the shared response headers.
     public headers(self): HttpHeaders = self._headers;
-    /// Return the one-use streaming response body.
-    public body(self): HttpBody = self._body;
-
-    /// Set or replace a response header after validation.
+    /// Replace one response header by name, validating the field and value.
     public set_header(self, name: String, value: String): Result[Void] =
         self._headers.set(name, value);
+    /// Return the one-use streaming response body.
+    public body(self): HttpBody = self._body;
 
     /// Replace the response body and return the shared response.
     public set_body(self, body: HttpBody): HttpResponse = {
@@ -162,87 +160,135 @@ given HttpClientConfig {
             2,
             65536,
             200,
+            64 * 1024 * 1024,
             TlsClientConfig.new(),
-            HttpRedirectPolicy.Disabled(),
+            HttpRedirectPolicy.disabled(),
             Option[CookieJar].None(),
             Option[HttpProxyConfig].None(),
-            HttpDecompressionConfig(false, 64 * 1024 * 1024),
+            HttpDecompressionConfig.new(max_decoded_bytes = 64 * 1024 * 1024).with_enabled(
+                false,
+            ),
         );
 
     /// Set the per-address TCP connect budget.
-    public with_connect_timeout(self, timeout: Duration): HttpClientConfig =
-        HttpClientConfig(
+    public with_connect_timeout(self, timeout: Duration): HttpClientConfig = {
+        if timeout.as_milliseconds() < 0 then {
+            panic("HTTP connect timeout cannot be negative");
+        };
+        return HttpClientConfig(
             timeout,
             self.request_duration,
             self.per_host_limit,
             self.header_byte_limit,
             self.header_count_limit,
+            self.body_byte_limit,
             self.tls_policy,
             self.redirect_policy,
             self.cookie_jar,
             self.proxy_config,
             self.decompression_policy,
         );
+    };
 
     /// Set the absolute total request deadline by default.
-    public with_request_timeout(self, timeout: Duration): HttpClientConfig =
-        HttpClientConfig(
+    public with_request_timeout(self, timeout: Duration): HttpClientConfig = {
+        if timeout.as_milliseconds() < 0 then {
+            panic("HTTP request timeout cannot be negative");
+        };
+        return HttpClientConfig(
             self.connect_duration,
             timeout,
             self.per_host_limit,
             self.header_byte_limit,
             self.header_count_limit,
+            self.body_byte_limit,
             self.tls_policy,
             self.redirect_policy,
             self.cookie_jar,
             self.proxy_config,
             self.decompression_policy,
         );
+    };
 
     /// Limit retained idle connections for each origin.
-    public with_max_idle_connections_per_host(self, count: Int): HttpClientConfig =
-        HttpClientConfig(
+    public with_max_idle_connections_per_host(self, count: Int): HttpClientConfig = {
+        if count < 0 then {
+            panic("HTTP idle connection limit cannot be negative");
+        };
+        return HttpClientConfig(
             self.connect_duration,
             self.request_duration,
             count,
             self.header_byte_limit,
             self.header_count_limit,
+            self.body_byte_limit,
             self.tls_policy,
             self.redirect_policy,
             self.cookie_jar,
             self.proxy_config,
             self.decompression_policy,
         );
+    };
 
     /// Limit total response-header bytes.
-    public with_max_response_header_bytes(self, bytes: Int): HttpClientConfig =
-        HttpClientConfig(
+    public with_max_response_header_bytes(self, bytes: Int): HttpClientConfig = {
+        if bytes <= 0 then {
+            panic("HTTP response header byte limit must be positive");
+        };
+        return HttpClientConfig(
             self.connect_duration,
             self.request_duration,
             self.per_host_limit,
             bytes,
             self.header_count_limit,
+            self.body_byte_limit,
             self.tls_policy,
             self.redirect_policy,
             self.cookie_jar,
             self.proxy_config,
             self.decompression_policy,
         );
+    };
 
     /// Limit response-header field lines.
-    public with_max_response_headers(self, count: Int): HttpClientConfig =
-        HttpClientConfig(
+    public with_max_response_header_count(self, count: Int): HttpClientConfig = {
+        if count <= 0 then {
+            panic("HTTP response header count limit must be positive");
+        };
+        return HttpClientConfig(
             self.connect_duration,
             self.request_duration,
             self.per_host_limit,
             self.header_byte_limit,
             count,
+            self.body_byte_limit,
             self.tls_policy,
             self.redirect_policy,
             self.cookie_jar,
             self.proxy_config,
             self.decompression_policy,
         );
+    };
+
+    /// Limit raw and, when enabled, final decoded bytes from one response body.
+    public with_max_response_body_bytes(self, bytes: Int): HttpClientConfig = {
+        if bytes <= 0 then {
+            panic("HTTP response body byte limit must be positive");
+        };
+        return HttpClientConfig(
+            self.connect_duration,
+            self.request_duration,
+            self.per_host_limit,
+            self.header_byte_limit,
+            self.header_count_limit,
+            bytes,
+            self.tls_policy,
+            self.redirect_policy,
+            self.cookie_jar,
+            self.proxy_config,
+            self.decompression_policy,
+        );
+    };
 
     /// Replace the TLS client policy used by HTTPS requests.
     public with_tls_config(self, config: TlsClientConfig): HttpClientConfig =
@@ -252,6 +298,7 @@ given HttpClientConfig {
             self.per_host_limit,
             self.header_byte_limit,
             self.header_count_limit,
+            self.body_byte_limit,
             config,
             self.redirect_policy,
             self.cookie_jar,
@@ -267,6 +314,7 @@ given HttpClientConfig {
             self.per_host_limit,
             self.header_byte_limit,
             self.header_count_limit,
+            self.body_byte_limit,
             self.tls_policy,
             policy,
             self.cookie_jar,
@@ -282,6 +330,7 @@ given HttpClientConfig {
             self.per_host_limit,
             self.header_byte_limit,
             self.header_count_limit,
+            self.body_byte_limit,
             self.tls_policy,
             self.redirect_policy,
             Option[CookieJar].Some(jar),
@@ -298,6 +347,7 @@ given HttpClientConfig {
             self.per_host_limit,
             self.header_byte_limit,
             self.header_count_limit,
+            self.body_byte_limit,
             self.tls_policy,
             self.redirect_policy,
             self.cookie_jar,
@@ -316,6 +366,7 @@ given HttpClientConfig {
             self.per_host_limit,
             self.header_byte_limit,
             self.header_count_limit,
+            self.body_byte_limit,
             self.tls_policy,
             self.redirect_policy,
             self.cookie_jar,
@@ -329,20 +380,20 @@ given HttpClientConfig {
 };
 
 /// Construct and inspect automatic redirect policies.
-given RedirectPolicy {
-    /// Create a same-origin policy with a validated hop limit.
-    public new(max_redirects: Int = 10): Result[RedirectPolicy] =
-        RedirectPolicy.same_origin(max_redirects = max_redirects);
+given HttpRedirectPolicy {
+    /// Disable automatic redirects.
+    public disabled(): HttpRedirectPolicy =
+        HttpRedirectPolicy(HttpRedirectPolicyValue.Disabled());
 
     /// Create a same-origin policy with a validated hop limit.
-    public same_origin(max_redirects: Int = 10): Result[RedirectPolicy] = {
+    public same_origin(max_redirects: Int = 10): Result[HttpRedirectPolicy] = {
         if max_redirects < 0 then {
-            return Result[RedirectPolicy].Error(
+            return Result[HttpRedirectPolicy].Error(
                 "HTTP redirect limit cannot be negative",
             );
         };
-        return Result[RedirectPolicy].Ok(
-            RedirectPolicy.SameOrigin(max_redirects),
+        return Result[HttpRedirectPolicy].Ok(
+            HttpRedirectPolicy(HttpRedirectPolicyValue.SameOrigin(max_redirects)),
         );
     };
 
@@ -350,25 +401,40 @@ given RedirectPolicy {
     public cross_origin(
         max_redirects: Int = 10,
         allow_https_to_http: Bool = false,
-    ): Result[RedirectPolicy] = {
+    ): Result[HttpRedirectPolicy] = {
         if max_redirects < 0 then {
-            return Result[RedirectPolicy].Error(
+            return Result[HttpRedirectPolicy].Error(
                 "HTTP redirect limit cannot be negative",
             );
         };
-        return Result[RedirectPolicy].Ok(
-            RedirectPolicy.CrossOrigin(
-                max_redirects,
-                allow_https_to_http,
+        return Result[HttpRedirectPolicy].Ok(
+            HttpRedirectPolicy(
+                HttpRedirectPolicyValue.CrossOrigin(
+                    max_redirects,
+                    allow_https_to_http,
+                ),
             ),
         );
     };
 
+    /// Return the stable category without exposing associated policy fields.
+    public kind(self): HttpRedirectPolicyKind = when self.value in {
+        .Disabled() then HttpRedirectPolicyKind.Disabled(),
+        .SameOrigin(_) then HttpRedirectPolicyKind.SameOrigin(),
+        .CrossOrigin(_, _) then HttpRedirectPolicyKind.CrossOrigin(),
+    };
+
     /// Return the configured redirect-hop limit.
-    public max_redirects(self): Int = when self in {
+    public max_redirects(self): Int = when self.value in {
         .Disabled() then 0,
         .SameOrigin(max_redirects) then max_redirects,
         .CrossOrigin(max_redirects, _) then max_redirects,
+    };
+
+    /// Return whether this policy permits an HTTPS-to-HTTP redirect.
+    public allows_https_to_http(self): Bool = when self.value in {
+        .CrossOrigin(_, allowed) then allowed,
+        _ then false,
     };
 };
 
@@ -400,21 +466,54 @@ protected let valid_http_proxy_bearer(token: String): Bool = {
     return true;
 };
 
-protected let valid_http_proxy_auth(auth: HttpProxyAuth): Result[Void] =
-    when auth in {
-        .None() then Result[Void].Ok({}),
-        .Basic(_, _) then Result[Void].Ok({}),
-        .Bearer(token) then if valid_http_proxy_bearer(token) then Result[Void].Ok(
-            {},
-        ) else Result[Void].Error("invalid HTTP proxy bearer token"),
+/// Construct validated opaque proxy authentication values.
+given HttpProxyAuth {
+    /// Do not send proxy authentication.
+    public none(): HttpProxyAuth = HttpProxyAuth(HttpProxyAuthValue.None());
+
+    /// Send Basic authentication whose credentials are encoded as Base64.
+    public basic(username: String, password: String): HttpProxyAuth =
+        HttpProxyAuth(HttpProxyAuthValue.Basic(username, password));
+
+    /// Send a validated bearer token.
+    public bearer(token: String): Result[HttpProxyAuth] = if valid_http_proxy_bearer(
+        token,
+    ) then Result[HttpProxyAuth].Ok(
+        HttpProxyAuth(HttpProxyAuthValue.Bearer(token)),
+    ) else Result[HttpProxyAuth].Error("invalid HTTP proxy bearer token");
+
+    /// Return the stable category without exposing credential storage.
+    public kind(self): HttpProxyAuthKind = when self.value in {
+        .None() then HttpProxyAuthKind.None(),
+        .Basic(_, _) then HttpProxyAuthKind.Basic(),
+        .Bearer(_) then HttpProxyAuthKind.Bearer(),
     };
+
+    /// Return the Basic username when this is Basic authentication.
+    public username(self): Option[String] = when self.value in {
+        .Basic(username, _) then Option[String].Some(username),
+        _ then Option[String].None(),
+    };
+
+    /// Return the Basic password when this is Basic authentication.
+    public password(self): Option[String] = when self.value in {
+        .Basic(_, password) then Option[String].Some(password),
+        _ then Option[String].None(),
+    };
+
+    /// Return the token when this is Bearer authentication.
+    public token(self): Option[String] = when self.value in {
+        .Bearer(token) then Option[String].Some(token),
+        _ then Option[String].None(),
+    };
+};
 
 /// Construct immutable explicit proxy policies.
 given HttpProxyConfig {
     /// Use an explicitly configured HTTP or HTTPS proxy URL.
     public new(
         url: Url,
-        auth: HttpProxyAuth = HttpProxyAuth.None(),
+        auth: Option[HttpProxyAuth] = .None(),
     ): Result[HttpProxyConfig] = {
         let scheme = when url.scheme() in {
             .Some(value) then value.to_ascii_lowercase(),
@@ -439,13 +538,14 @@ given HttpProxyConfig {
                 "HTTP proxy URL must contain only scheme, host, and port",
             );
         };
-        valid_http_proxy_auth(auth) or let error in {
-            return Result[HttpProxyConfig].Error(error);
+        let proxy_auth = when auth in {
+            .Some(value) then value,
+            .None() then HttpProxyAuth.none(),
         };
         return Result[HttpProxyConfig].Ok(
             HttpProxyConfig(
                 url,
-                auth,
+                proxy_auth,
                 TlsClientConfig.new(),
                 List[String].new().into_frozen_list(),
             ),
@@ -453,36 +553,57 @@ given HttpProxyConfig {
     };
 
     /// Replace the proxy authentication policy.
-    public with_auth(self, auth: HttpProxyAuth): Result[HttpProxyConfig] = {
-        valid_http_proxy_auth(auth) or return;
-        return Result[HttpProxyConfig].Ok(
-            HttpProxyConfig(
-                self.proxy_url,
-                auth,
-                self.tls_policy,
-                self.bypass_hosts,
-            ),
+    public with_auth(self, auth: HttpProxyAuth): HttpProxyConfig =
+        HttpProxyConfig(
+            self.proxy_url,
+            auth,
+            self.tls_policy,
+            self.bypass_hosts,
         );
-    };
 
     /// Replace the TLS policy used for an HTTPS proxy connection.
     public with_tls_config(self, config: TlsClientConfig): HttpProxyConfig =
         HttpProxyConfig(self.proxy_url, self.auth, config, self.bypass_hosts);
 
-    /// Add one exact host, `*`, or leading-dot suffix to the bypass list.
-    public with_bypass(self, host: String): Result[HttpProxyConfig] = {
+    /// Validate and normalize one exact host, `*`, or leading-dot suffix.
+    protected normalize_bypass_host(host: String): Result[String] = {
         let normalized = host.to_ascii_lowercase();
         if normalized.is_empty()
             or normalized == "."
             or normalized.starts_with("..")
             or normalized.ends_with("..")
             or normalized.contains("*") and normalized != "*" then {
-            return Result[HttpProxyConfig].Error(
+            return Result[String].Error(
                 "invalid HTTP proxy bypass host",
             );
         };
+        return Result[String].Ok(normalized);
+    };
+
+    /// Append one exact host, `*`, or leading-dot suffix to the bypass list.
+    public with_bypass_host(self, host: String): Result[HttpProxyConfig] = {
+        let normalized = HttpProxyConfig.normalize_bypass_host(host) or return;
         let mutable hosts = self.bypass_hosts.to_list();
         hosts.push(normalized);
+        return Result[HttpProxyConfig].Ok(
+            HttpProxyConfig(
+                self.proxy_url,
+                self.auth,
+                self.tls_policy,
+                hosts.into_frozen_list(),
+            ),
+        );
+    };
+
+    /// Replace the bypass list with validated hosts, `*`, or leading-dot suffixes.
+    public with_bypass_hosts(
+        self,
+        bypass_hosts: []String,
+    ): Result[HttpProxyConfig] = {
+        let hosts = List[String].new(capacity = bypass_hosts.count());
+        for host in bypass_hosts then {
+            hosts.push(HttpProxyConfig.normalize_bypass_host(host) or return);
+        };
         return Result[HttpProxyConfig].Ok(
             HttpProxyConfig(
                 self.proxy_url,
@@ -503,42 +624,77 @@ given HttpProxyConfig {
 given HttpServerConfig {
     /// Use bounded headers, a 30-second request deadline, and a 30-second
     /// keep-alive idle timeout.
-    public new(): HttpServerConfig = HttpServerConfig(200, 65536, 30s, 30s);
+    public new(): HttpServerConfig =
+        HttpServerConfig(200, 65536, 30s, 30s, 64 * 1024 * 1024);
 
     /// Limit the number of request header fields.
-    public with_max_request_headers(self, count: Int): HttpServerConfig =
-        HttpServerConfig(
+    public with_max_request_headers(self, count: Int): HttpServerConfig = {
+        if count <= 0 then {
+            panic("HTTP request header count limit must be positive");
+        };
+        return HttpServerConfig(
             count,
             self.header_byte_limit,
             self.request_duration,
             self.keepalive_duration,
+            self.body_byte_limit,
         );
+    };
 
     /// Limit total request-line and header bytes.
-    public with_max_request_header_bytes(self, bytes: Int): HttpServerConfig =
-        HttpServerConfig(
+    public with_max_request_header_bytes(self, bytes: Int): HttpServerConfig = {
+        if bytes <= 0 then {
+            panic("HTTP request header byte limit must be positive");
+        };
+        return HttpServerConfig(
             self.header_count_limit,
             bytes,
             self.request_duration,
             self.keepalive_duration,
+            self.body_byte_limit,
         );
+    };
 
     /// Bound server-owned request/response I/O. A synchronous handler or a
     /// foreign body Reader is not preempted once already running.
-    public with_request_io_timeout(self, timeout: Duration): HttpServerConfig =
-        HttpServerConfig(
+    public with_request_io_timeout(self, timeout: Duration): HttpServerConfig = {
+        if timeout.as_milliseconds() < 0 then {
+            panic("HTTP request I/O timeout cannot be negative");
+        };
+        return HttpServerConfig(
             self.header_count_limit,
             self.header_byte_limit,
             timeout,
             self.keepalive_duration,
+            self.body_byte_limit,
         );
+    };
 
     /// Limit the idle interval between requests on one persistent connection.
-    public with_keepalive_timeout(self, timeout: Duration): HttpServerConfig =
-        HttpServerConfig(
+    public with_keepalive_timeout(self, timeout: Duration): HttpServerConfig = {
+        if timeout.as_milliseconds() < 0 then {
+            panic("HTTP keepalive timeout cannot be negative");
+        };
+        return HttpServerConfig(
             self.header_count_limit,
             self.header_byte_limit,
             self.request_duration,
             timeout,
+            self.body_byte_limit,
         );
+    };
+
+    /// Limit bytes accepted from one server request body.
+    public with_max_request_body_bytes(self, bytes: Int): HttpServerConfig = {
+        if bytes <= 0 then {
+            panic("HTTP request body byte limit must be positive");
+        };
+        return HttpServerConfig(
+            self.header_count_limit,
+            self.header_byte_limit,
+            self.request_duration,
+            self.keepalive_duration,
+            bytes,
+        );
+    };
 };

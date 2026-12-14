@@ -1,11 +1,11 @@
 using "std" { ... };
 using "std/io" { Reader, Writer, IoError };
-/// Decode standard padded RFC 4648 base64 text.
-public let decode_base64(s: String): Result[List[UInt8]] = {
+/// Decode standard padded RFC 4648 base64 text into an owned read-only window.
+public let decode_base64(s: String): Result[[]UInt8] = {
     let input = s.as_bytes();
     let count = input.count();
     if count % 4 != 0 then {
-        return Result[List[UInt8]].Error(
+        return Result[[]UInt8].Error(
             Base64Error(
                 "decode_base64: length must be a multiple of 4, got \(count)",
                 count,
@@ -27,7 +27,7 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
     let mutable at = 0;
     while at < count - pad then {
         if input[at] == 61 then {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error("decode_base64: unexpected padding '=' at offset \(at)", at),
             );
         };
@@ -40,22 +40,22 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
     let mutable i = 0;
     while i < body then {
         let a = std_value(input[i]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error("decode_base64: invalid character at offset \(i)", i),
             );
         };
         let b = std_value(input[i + 1]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error("decode_base64: invalid character at offset \(i + 1)", i + 1),
             );
         };
         let c = std_value(input[i + 2]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error("decode_base64: invalid character at offset \(i + 2)", i + 2),
             );
         };
         let d = std_value(input[i + 3]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error("decode_base64: invalid character at offset \(i + 3)", i + 3),
             );
         };
@@ -67,12 +67,12 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
     };
     if pad > 0 then {
         let a = std_value(input[body]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error("decode_base64: invalid character at offset \(body)", body),
             );
         };
         let b = std_value(input[body + 1]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error(
                     "decode_base64: invalid character at offset \(body + 1)",
                     body + 1,
@@ -80,7 +80,7 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
             );
         };
         if pad == 2 and (b & 15) != 0 then {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error(
                     "decode_base64: non-zero trailing bits at offset \(body + 1)",
                     body + 1,
@@ -90,7 +90,7 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
         out[o] = UInt8((a << 2) | (b >> 4));
         if pad == 1 then {
             let c = std_value(input[body + 2]) or else {
-                return Result[List[UInt8]].Error(
+                return Result[[]UInt8].Error(
                     Base64Error(
                         "decode_base64: invalid character at offset \(body + 2)",
                         body + 2,
@@ -98,7 +98,7 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
                 );
             };
             if (c & 3) != 0 then {
-                return Result[List[UInt8]].Error(
+                return Result[[]UInt8].Error(
                     Base64Error(
                         "decode_base64: non-zero trailing bits at offset \(body + 2)",
                         body + 2,
@@ -108,7 +108,7 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
             out[o + 1] = UInt8(((b & 15) << 4) | (c >> 2));
         };
     };
-    return Result[List[UInt8]].Ok(out);
+    return Result[[]UInt8].Ok(out.into_slice());
 };
 
 /// Decode URL-safe base64 text (alphabet `-_`) back to bytes. Strict, the
@@ -116,7 +116,8 @@ public let decode_base64(s: String): Result[List[UInt8]] = {
 /// (RFC 4648 §5 -- the JWT/JOSE shape never pads): a tail group of 2 or 3
 /// characters decodes with 2 or 1 implied `=`. Both padded and unpadded input
 /// round-trip the corresponding `padding` choice of `encode_base64_url`.
-public let decode_base64_url(s: String): Result[List[UInt8]] = {
+/// The successful result owns a read-only byte window.
+public let decode_base64_url(s: String): Result[[]UInt8] = {
     let input = s.as_bytes();
     let count = input.count();
 
@@ -127,7 +128,7 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
             pad += 1;
         };
         if count % 4 != 0 then {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error(
                     "decode_base64_url: padded length must be a multiple of 4, got \(count)",
                     count,
@@ -138,7 +139,7 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
     let body_len = count - pad;
     let tail = body_len % 4;
     if tail == 1 then {
-        return Result[List[UInt8]].Error(
+        return Result[[]UInt8].Error(
             Base64Error(
                 "decode_base64_url: invalid length \(count): tail group of 1 character",
                 count,
@@ -150,7 +151,7 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
     let mutable at = 0;
     while at < body_len then {
         if input[at] == 61 then {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error(
                     "decode_base64_url: unexpected padding '=' at offset \(at)",
                     at,
@@ -167,12 +168,12 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
     let mutable i = 0;
     while i < body then {
         let a = url_value(input[i]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error("decode_base64_url: invalid character at offset \(i)", i),
             );
         };
         let b = url_value(input[i + 1]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error(
                     "decode_base64_url: invalid character at offset \(i + 1)",
                     i + 1,
@@ -180,7 +181,7 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
             );
         };
         let c = url_value(input[i + 2]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error(
                     "decode_base64_url: invalid character at offset \(i + 2)",
                     i + 2,
@@ -188,7 +189,7 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
             );
         };
         let d = url_value(input[i + 3]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error(
                     "decode_base64_url: invalid character at offset \(i + 3)",
                     i + 3,
@@ -203,7 +204,7 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
     };
     if tail > 0 then {
         let a = url_value(input[body]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error(
                     "decode_base64_url: invalid character at offset \(body)",
                     body,
@@ -211,7 +212,7 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
             );
         };
         let b = url_value(input[body + 1]) or else {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error(
                     "decode_base64_url: invalid character at offset \(body + 1)",
                     body + 1,
@@ -219,7 +220,7 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
             );
         };
         if tail == 2 and (b & 15) != 0 then {
-            return Result[List[UInt8]].Error(
+            return Result[[]UInt8].Error(
                 Base64Error(
                     "decode_base64_url: non-zero trailing bits at offset \(body + 1)",
                     body + 1,
@@ -229,7 +230,7 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
         out[o] = UInt8((a << 2) | (b >> 4));
         if tail == 3 then {
             let c = url_value(input[body + 2]) or else {
-                return Result[List[UInt8]].Error(
+                return Result[[]UInt8].Error(
                     Base64Error(
                         "decode_base64_url: invalid character at offset \(body + 2)",
                         body + 2,
@@ -237,7 +238,7 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
                 );
             };
             if (c & 3) != 0 then {
-                return Result[List[UInt8]].Error(
+                return Result[[]UInt8].Error(
                     Base64Error(
                         "decode_base64_url: non-zero trailing bits at offset \(body + 2)",
                         body + 2,
@@ -247,7 +248,7 @@ public let decode_base64_url(s: String): Result[List[UInt8]] = {
             out[o + 1] = UInt8(((b & 15) << 4) | (c >> 2));
         };
     };
-    return Result[List[UInt8]].Ok(out);
+    return Result[[]UInt8].Ok(out.into_slice());
 };
 
 /// Decode one complete four-character base64 group.

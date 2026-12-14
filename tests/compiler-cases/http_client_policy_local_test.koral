@@ -24,14 +24,13 @@ private let read_headers(socket: TcpSocket): Result[String] = {
     return Result[String].Error("unreachable");
 };
 
-private let assert_kind(result: Result[HttpResponse], expected: String): Void =
-    when result in {
+private let assert_kind(result: Result[HttpResponse], expected: String): Void = when result in {
         .Ok(_) then assert(false, expected + ": unexpectedly succeeded"),
         .Error(error) then {
             if error is concrete: HttpError then {
                 assert(
-                    expected == "redirect" and concrete.kind() is .Redirect()
-                    or expected == "proxy-auth" and concrete.kind() is .ProxyAuth(),
+                expected == "redirect" and concrete.kind() is .Redirect() or expected == "proxy-auth" and concrete.kind(
+                ) is .ProxyAuth(),
                     expected + " kind",
                 );
             } else {
@@ -47,23 +46,34 @@ let main(): Int = {
         () => {
             let first = replay_listener.accept().unwrap().first;
             let first_headers = read_headers(first).unwrap();
-            assert(first_headers.starts_with("POST /start HTTP/1.1\r\n"), "307 first method");
-            assert(first_headers.contains("\r\nContent-Length: 4\r\n"), "307 first length");
+            assert(
+                first_headers.starts_with("POST /start HTTP/1.1\r\n"),
+                "307 first method",
+            );
+            assert(
+                first_headers.contains("\r\nContent-Length: 4\r\n"),
+                "307 first length",
+            );
             let first_body = make_bytes(4);
             first.read_exact(into = first_body).unwrap();
             assert(String.from_bytes_lossy(first_body) == "data", "307 first body");
             first.write_all(
-                from = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(),
+                from = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
+                ),
             ).unwrap();
 
             let second = replay_listener.accept().unwrap().first;
             let second_headers = read_headers(second).unwrap();
-            assert(second_headers.starts_with("POST /end HTTP/1.1\r\n"), "307 replay method");
+            assert(
+                second_headers.starts_with("POST /end HTTP/1.1\r\n"),
+                "307 replay method",
+            );
             let second_body = make_bytes(4);
             second.read_exact(into = second_body).unwrap();
             assert(String.from_bytes_lossy(second_body) == "data", "307 replay body");
             second.write_all(
-                from = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes(),
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes(
+                ),
             ).unwrap();
         },
     );
@@ -73,13 +83,14 @@ let main(): Int = {
         ),
     );
     let replay_request = HttpRequest.new(
-        HttpMethod.Post(),
+        HttpMethod.post(),
         Url.parse("http://" + replay_addr.to_string() + "/start").unwrap(),
     );
-    replay_request.set_body(HttpBody.from_string("data")).unwrap();
-    let replay_response = replay_client.send_with_timeout(replay_request, timeout = 3s).unwrap();
+    replay_request.set_body(HttpBody.from_string("data"));
+    let replay_response = replay_client.send_with_timeout(replay_request, timeout = 3s).unwrap(
+    );
     assert(replay_response.status().code() == UInt16(200), "307 final status");
-    let _ = replay_response.body().close();
+    replay_response.body().close();
     replay_server.wait().unwrap();
 
     let loop_listener = TcpListener.bind("127.0.0.1:0").unwrap();
@@ -91,7 +102,8 @@ let main(): Int = {
                 let socket = loop_listener.accept().unwrap().first;
                 let _ = read_headers(socket);
                 socket.write_all(
-                    from = ("HTTP/1.1 302 Found\r\nLocation: /loop" + count.to_string() + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+                    from = ("HTTP/1.1 302 Found\r\nLocation: /loop" + count.to_string() + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(
+                    ),
                 ).unwrap();
                 count += 1;
             };
@@ -121,7 +133,9 @@ let main(): Int = {
             let headers = read_headers(socket).unwrap();
             assert(headers.contains("\r\nAuthorization: secret\r\n"), "origin auth");
             socket.write_all(
-                from = ("HTTP/1.1 302 Found\r\nLocation: http://" + target_addr.to_string() + "/target\r\nSet-Cookie: token=first; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+                from = ("HTTP/1.1 302 Found\r\nLocation: http://" + target_addr.to_string(
+                ) + "/target\r\nSet-Cookie: token=first; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(
+                ),
             ).unwrap();
         },
     );
@@ -129,31 +143,35 @@ let main(): Int = {
         () => {
             let socket = target_listener.accept().unwrap().first;
             let headers = read_headers(socket).unwrap();
-            assert(not headers.contains("\r\nAuthorization:"), "cross-origin auth stripped");
+            assert(
+                not headers.contains("\r\nAuthorization:"),
+                "cross-origin auth stripped",
+            );
             assert(not headers.contains("\r\nCookie:"), "cross-origin cookie stripped");
-            assert(headers.starts_with("GET /target HTTP/1.1\r\n"), "cross-origin request");
+            assert(
+                headers.starts_with("GET /target HTTP/1.1\r\n"),
+                "cross-origin request",
+            );
             socket.write_all(
-                from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(),
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
+                ),
             ).unwrap();
         },
     );
     let cross_request = HttpRequest.new(
-        HttpMethod.Post(),
+        HttpMethod.post(),
         Url.parse("http://" + cross_addr.to_string() + "/from").unwrap(),
     );
-    cross_request.set_header("Authorization", "secret").unwrap();
-    cross_request.set_header("Cookie", "private=secret").unwrap();
-    cross_request.set_body(HttpBody.from_string("payload")).unwrap();
+    cross_request.headers().set("Authorization", "secret").unwrap();
+    cross_request.headers().set("Cookie", "private=secret").unwrap();
+    cross_request.set_body(HttpBody.from_string("payload"));
     let cross_response = HttpClient.from_config(
         HttpClientConfig.new().with_redirect_policy(
             HttpRedirectPolicy.cross_origin(max_redirects = 1).unwrap(),
         ),
-    ).send_with_timeout(
-        cross_request,
-        timeout = 3s,
-    ).unwrap();
+    ).send_with_timeout(cross_request, timeout = 3s).unwrap();
     assert(cross_response.status().code() == UInt16(200), "cross-origin redirect status");
-    let _ = cross_response.body().close();
+    cross_response.body().close();
     cross_server.wait().unwrap();
     target_server.wait().unwrap();
 
@@ -164,17 +182,19 @@ let main(): Int = {
             let first = cookie_listener.accept().unwrap().first;
             let _ = read_headers(first);
             first.write_all(
-                from = "HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: a=one; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(),
+                from = "HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: a=one; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
+                ),
             ).unwrap();
             let second = cookie_listener.accept().unwrap().first;
             let headers = read_headers(second).unwrap();
             assert(headers.contains("\r\nCookie: a=one\r\n"), "redirect stored cookie");
             second.write_all(
-                from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(),
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
+                ),
             ).unwrap();
         },
     );
-    let jar = CookieJar.new(max_cookies = 4).unwrap();
+    let jar = CookieJar.new(max_cookies = 4);
     let cookie_client = HttpClient.from_config(
         HttpClientConfig.new().with_redirect_policy(
             HttpRedirectPolicy.same_origin(max_redirects = 1).unwrap(),
@@ -184,11 +204,14 @@ let main(): Int = {
         Url.parse("http://" + cookie_addr.to_string() + "/first").unwrap(),
         timeout = 3s,
     ).unwrap();
-    let _ = cookie_response.body().close();
+    cookie_response.body().close();
     cookie_server.wait().unwrap();
-    assert(jar.cookie_header(
+    assert(
+        jar.cookie_header(
         Url.parse("http://" + cookie_addr.to_string() + "/outside").unwrap(),
-    ).unwrap() == "a=one", "jar cookie header");
+        ).unwrap() == "a=one",
+        "jar cookie header",
+    );
 
     let proxy_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();
@@ -196,13 +219,17 @@ let main(): Int = {
         () => {
             let socket = proxy_listener.accept().unwrap().first;
             let headers = read_headers(socket).unwrap();
-            assert(headers.starts_with("GET http://example.test/absolute HTTP/1.1\r\n"), "proxy absolute form");
+            assert(
+                headers.starts_with("GET http://example.test/absolute HTTP/1.1\r\n"),
+                "proxy absolute form",
+            );
             assert(
                 headers.contains("\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
                 "proxy basic auth",
             );
             socket.write_all(
-                from = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes(),
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes(
+                ),
             ).unwrap();
         },
     );
@@ -210,7 +237,7 @@ let main(): Int = {
         HttpClientConfig.new().with_proxy(
             HttpProxyConfig.new(
                 Url.parse("http://" + proxy_addr.to_string()).unwrap(),
-                auth = HttpProxyAuth.Basic("user", "pass"),
+                auth = Option[HttpProxyAuth].Some(HttpProxyAuth.basic("user", "pass")),
             ).unwrap(),
         ),
     );
@@ -218,7 +245,7 @@ let main(): Int = {
         Url.parse("http://example.test/absolute").unwrap(),
         timeout = 3s,
     ).unwrap();
-    let _ = proxy_response.body().close();
+    proxy_response.body().close();
     proxy_server.wait().unwrap();
 
     let tunnel_listener = TcpListener.bind("127.0.0.1:0").unwrap();
@@ -227,17 +254,20 @@ let main(): Int = {
         () => {
             let socket = tunnel_listener.accept().unwrap().first;
             let headers = read_headers(socket).unwrap();
-            assert(headers.starts_with("CONNECT example.test:443 HTTP/1.1\r\n"), "CONNECT authority");
+            assert(
+                headers.starts_with("CONNECT example.test:443 HTTP/1.1\r\n"),
+                "CONNECT authority",
+            );
             socket.write_all(
-                from = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n".as_bytes(),
+                from = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n".as_bytes(
+                ),
             ).unwrap();
         },
     );
     let tunnel_client = HttpClient.from_config(
         HttpClientConfig.new().with_proxy(
-            HttpProxyConfig.new(
-                Url.parse("http://" + tunnel_addr.to_string()).unwrap(),
-            ).unwrap(),
+            HttpProxyConfig.new(Url.parse("http://" + tunnel_addr.to_string()).unwrap()).unwrap(
+            ),
         ),
     );
     assert_kind(

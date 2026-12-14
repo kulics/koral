@@ -74,9 +74,9 @@ given RandomSource {
     /// non-positive `rate`. Inverse-transform over the uniform draw.
     public next_exponential(self, rate: Float64 = 1.0): Float64;
     /// Draw `k` distinct elements in random order (reservoir sampling; Python
-    /// `random.sample` shape). Errors when `k` is negative or larger than the
-    /// window; `k == 0` yields the empty list. The source is a read-only
-    /// window (类型即不可修改).
+    /// `random.sample` shape). Panics when `k` is negative and returns an
+    /// error when it is larger than the window; `k == 0` yields the empty
+    /// list. The source is a read-only window (类型即不可修改).
     public sample[T: Any](self, list: []T, k: Int): Result[List[T]];
     /// Draw one element with probability proportional to `weights` (one per
     /// element). The pair is one fixed table（并行数组同生共死），both are

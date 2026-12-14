@@ -340,8 +340,9 @@ given SocketAddr {
     public is_ipv4(self): Bool;
     /// Check if this is an IPv6 socket address.
     public is_ipv6(self): Bool;
-    /// Convert a SocketAddr to a sockaddr_in (16 bytes) or sockaddr_in6 (28 bytes) byte array.
-    /// Used by the FFI layer for bind/connect/sendto operations.
+    /// Convert a SocketAddr to an owned read-only sockaddr_in (16 bytes) or
+    /// sockaddr_in6 (28 bytes) window. Used by the FFI layer for
+    /// bind/connect/sendto operations.
     ///
     /// IPv4 sockaddr_in layout (16 bytes):
     ///   [0..1]  = sin_family (AF_INET = 2, little-endian on most platforms)
@@ -355,7 +356,7 @@ given SocketAddr {
     ///   [4..7]  = sin6_flowinfo (zeros)
     ///   [8..23] = sin6_addr (16 bytes, network byte order)
     ///   [24..27] = sin6_scope_id (zone mapped to an interface index)
-    public to_sockaddr_bytes(self): List[UInt8];
+    public to_sockaddr_bytes(self): []UInt8;
     /// Convert a sockaddr byte array (from accept/recvfrom/getsockname/getpeername)
     /// back to a SocketAddr. Examines the family field to determine IPv4 or IPv6
     /// （buf = `[]UInt8` 内容位）。
@@ -403,7 +404,7 @@ given TcpListener {
     /// On any failure, closes the fd and returns Error.
     public bind[T: ToSocketAddr](addr: T): Result[TcpListener];
     /// Set the accept deadline: `accept` gives up after `timeout` and reports
-    /// `IoError.TimedOut()`. `None` restores the blocking accept.
+    /// `IoError.timed_out()`. `None` restores the blocking accept.
     public set_accept_timeout(self, timeout: Option[Duration]): Result[Void];
     /// The accept deadline set by `set_accept_timeout`, or `None` when accept
     /// blocks without one.
@@ -458,7 +459,8 @@ given TcpSocket {
     public set_keepalive_count(self, count: Int): Result[Void];
     /// Read a raw socket option (getsockopt 逃生门). `level` and `option` are
     /// platform constants;两个同型 Int 全命名（`level =`/`option =`）防互换。
-    public socket_option(self, level: Int =, option: Int =): Result[List[UInt8]];
+    /// The result is an owned read-only snapshot of the platform byte value.
+    public socket_option(self, level: Int =, option: Int =): Result[[]UInt8];
     /// Write a raw socket option (setsockopt 逃生门). 全命名参数（`level =`/
     /// `option =`/`value =`），两个同型 Int 防互换。
     public set_socket_option(self, level: Int =, option: Int =, value: []UInt8 =): Result[Void];
@@ -611,7 +613,7 @@ given UnixListener {
     /// caller may still own. Remove a stale socket file before rebinding.
     public bind[T: ToPath](path: T): Result[UnixListener];
     /// Set the accept deadline: `accept` gives up after `timeout` and reports
-    /// `IoError.TimedOut()`. `None` restores the blocking accept.
+    /// `IoError.timed_out()`. `None` restores the blocking accept.
     public set_accept_timeout(self, timeout: Option[Duration]): Result[Void];
     /// The accept deadline set by `set_accept_timeout`, or `None` when accept
     /// blocks without one.

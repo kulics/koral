@@ -10,16 +10,7 @@ This page lists the public API of module `std/toml` (declaration-only syntax), o
 Import the module with `using "std/toml" { ... };`.
 
 ## Free Functions
-```koral
-/// Parse a complete TOML document using the safe default resource ceilings.
-public let parse_toml(input: String): Result[TomlValue];
-
-/// Parse a complete TOML document with caller-selected resource ceilings.
-public let parse_with_options(input: String, options: TomlOptions): Result[TomlValue];
-
-/// Render a table-rooted frozen TOML value in deterministic canonical form.
-public let to_toml(value: TomlValue): Result[String];
-```
+(none)
 
 ## Traits
 (none)
@@ -28,7 +19,6 @@ public let to_toml(value: TomlValue): Result[String];
 ```koral
 /// Stable classifications for TOML failures.
 public type sendable TomlErrorKind {
-    InvalidOptions(),
     InvalidSyntax(),
     DuplicateKey(),
     TableConflict(),
@@ -59,6 +49,24 @@ public type sendable TomlOptions;
 
 ## Given Implementations
 ```koral
+/// Parse complete TOML documents.
+given TomlValue {
+    /// Parse a complete TOML document with caller-selected resource ceilings.
+    public parse_with_options(input: String, options: TomlOptions): Result[TomlValue];
+};
+
+/// Parse a complete TOML document through the standard `Parseable` interface.
+given TomlValue: Parseable {
+    /// Parse `input` as one complete TOML document with safe defaults.
+    public parse(input: String): Result[Self];
+};
+
+/// Render a table-rooted TOML value through the standard `ToString` interface.
+given TomlValue: ToString {
+    /// Render compact deterministic canonical TOML.
+    public to_string(self): String;
+};
+
 /// Construct and inspect TOML diagnostics.
 given TomlError {
     /// Return the stable failure classification.
@@ -102,7 +110,7 @@ given TomlDateTime {
 /// Construct and inspect TOML parser ceilings.
 given TomlOptions {
     /// Use finite defaults suitable for whole-document configuration parsing.
-    public new(max_bytes: Int = 16777216, max_depth: Int = 256, max_key_bytes: Int = 1024): Result[TomlOptions];
+    public new(max_bytes: Int = 16777216, max_depth: Int = 256, max_key_bytes: Int = 1024): TomlOptions;
     /// Return the maximum original UTF-8 document bytes.
     public max_bytes(self): Int;
     /// Return the maximum nested value depth.
@@ -110,10 +118,10 @@ given TomlOptions {
     /// Return the maximum UTF-8 bytes in one decoded key segment.
     public max_key_bytes(self): Int;
     /// Select a different document byte ceiling.
-    public with_max_bytes(self, bytes: Int): Result[TomlOptions];
+    public with_max_bytes(self, bytes: Int): TomlOptions;
     /// Select a different nested value depth ceiling.
-    public with_max_depth(self, depth: Int): Result[TomlOptions];
+    public with_max_depth(self, depth: Int): TomlOptions;
     /// Select a different decoded key-segment byte ceiling.
-    public with_max_key_bytes(self, bytes: Int): Result[TomlOptions];
+    public with_max_key_bytes(self, bytes: Int): TomlOptions;
 };
 ```

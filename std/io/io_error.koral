@@ -6,11 +6,7 @@ using "std" { ... };
 // Implements the Error trait for use with Result.
 // ============================================================================
 
-/// IO failure: `InvalidUtf8` for bad UTF-8, `WriteZero` for an empty write,
-/// `UnexpectedEof` for a stream ending mid-read, `TimedOut` for a deadline
-/// expiring, `LimitExceeded` for a configured byte limit, or `Other` with a
-/// detail message.
-public type sendable IoError {
+protected type sendable IoErrorValue {
     InvalidUtf8(),
     WriteZero(),
     UnexpectedEof(),
@@ -19,11 +15,69 @@ public type sendable IoError {
     Other(detail: String),
 };
 
+/// Stable classifications for I/O failures.
+public type sendable IoErrorKind {
+    InvalidUtf8(),
+    WriteZero(),
+    UnexpectedEof(),
+    TimedOut(),
+    LimitExceeded(),
+    Other(),
+};
+
+/// An opaque I/O failure. Use the named factories and accessors rather than
+/// matching or constructing the storage representation directly.
+public type sendable IoError(protected value: IoErrorValue);
+
+/// Construct and inspect I/O failures without exposing their storage.
+given IoError {
+    /// Construct an invalid-UTF-8 failure.
+    public invalid_utf8(): IoError = IoError(IoErrorValue.InvalidUtf8());
+
+    /// Construct a zero-length-write failure.
+    public write_zero(): IoError = IoError(IoErrorValue.WriteZero());
+
+    /// Construct an unexpected-end-of-stream failure.
+    public unexpected_eof(): IoError = IoError(IoErrorValue.UnexpectedEof());
+
+    /// Construct an operation-timeout failure.
+    public timed_out(): IoError = IoError(IoErrorValue.TimedOut());
+
+    /// Construct a configured byte-limit failure.
+    public limit_exceeded(max_bytes: Int): IoError =
+        IoError(IoErrorValue.LimitExceeded(max_bytes));
+
+    /// Construct an I/O failure with a diagnostic supplied by the caller.
+    public other(detail: String): IoError = IoError(IoErrorValue.Other(detail));
+
+    /// Return the stable failure classification.
+    public kind(self): IoErrorKind = when self.value in {
+        .InvalidUtf8() then IoErrorKind.InvalidUtf8(),
+        .WriteZero() then IoErrorKind.WriteZero(),
+        .UnexpectedEof() then IoErrorKind.UnexpectedEof(),
+        .TimedOut() then IoErrorKind.TimedOut(),
+        .LimitExceeded(_) then IoErrorKind.LimitExceeded(),
+        .Other(_) then IoErrorKind.Other(),
+    };
+
+    /// Return the caller-supplied diagnostic for an `Other` failure.
+    public detail(self): Option[String] = when self.value in {
+        .Other(detail) then Option[String].Some(detail),
+        _ then Option[String].None(),
+    };
+
+    /// Return the configured byte ceiling for a `LimitExceeded` failure.
+    public max_bytes(self): Option[Int] = when self.value in {
+        .LimitExceeded(max_bytes) then Option[Int].Some(max_bytes),
+        _ then Option[Int].None(),
+    };
+};
+
 /// Implements `Error`, giving each case a human-readable message.
 given IoError: Error {
 
     /// Return the human-readable description of this failure.
-    public message(self): String = when self in {
+    public message(self): String = when self.value in {
         .InvalidUtf8() then "invalid UTF-8 sequence",
         .WriteZero() then "write returned zero bytes",
         .UnexpectedEof() then "unexpected end of stream",

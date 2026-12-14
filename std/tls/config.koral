@@ -25,7 +25,7 @@ given TlsClientConfig {
     };
 
     /// Set the offered ALPN protocols in preference order.
-    public with_alpn(self, protocols: []String): TlsClientConfig =
+    public with_alpn_protocols(self, protocols: []String): TlsClientConfig =
         TlsClientConfig(
             self.roots,
             protocols.to_frozen_list(),
@@ -59,7 +59,9 @@ given TlsSessionCache {
     /// Backends without a bounded controllable cache return `.Unsupported()`.
     public new(max_entries: Int = 64): Result[TlsSessionCache] = {
         if max_entries <= 0 then {
-            return Result[TlsSessionCache].Error("TLS session cache capacity must be positive");
+            return Result[TlsSessionCache].Error(
+                "TLS session cache capacity must be positive",
+            );
         };
         let id = unsafe {
             __koral_tls_session_cache_new()
@@ -73,14 +75,27 @@ given TlsSessionCache {
     };
 
     /// Return the number of resumable entries currently retained.
-    public count(self): Int = Int(unsafe {
+    public count(self): Int = Int(
+        unsafe {
         __koral_tls_session_cache_count(self.cache_id)
-    });
+        },
+    );
 
-    /// Discard every entry retained by this cache.
+    /// Discard every retained entry and invalidate ticket callbacks from
+    /// connections created before this clear operation.
     public clear(self): Void = {
         let _ = unsafe {
             __koral_tls_session_cache_clear(self.cache_id)
+        };
+    };
+};
+
+/// Release the backend-owned cache when the last shared reference is dropped.
+given TlsSessionCache: Drop {
+    /// Release the native handle. Active connections retain the cache until drop.
+    drop(self): Void = {
+        let _ = unsafe {
+            __koral_tls_session_cache_free(self.cache_id)
         };
     };
 };
@@ -165,7 +180,7 @@ given TlsServerConfig {
         );
 
     /// Set the server's offered ALPN protocols in preference order.
-    public with_alpn(self, protocols: []String): TlsServerConfig =
+    public with_alpn_protocols(self, protocols: []String): TlsServerConfig =
         TlsServerConfig(
             self.identity,
             protocols.to_frozen_list(),
@@ -206,7 +221,9 @@ protected let configure_tls_server_session(
         .Optional(trust) then {
             mode = 1;
             when trust in {
-                .System() then { system_roots = 1; },
+                .System() then {
+                    system_roots = 1;
+                },
                 .AdditionalRoots(certificates) then {
                     system_roots = 1;
                     for certificate in certificates then roots.push(certificate);
@@ -219,7 +236,9 @@ protected let configure_tls_server_session(
         .Required(trust) then {
             mode = 2;
             when trust in {
-                .System() then { system_roots = 1; },
+                .System() then {
+                    system_roots = 1;
+                },
                 .AdditionalRoots(certificates) then {
                     system_roots = 1;
                     for certificate in certificates then roots.push(certificate);
@@ -233,11 +252,7 @@ protected let configure_tls_server_session(
     for certificate in roots then {
         let der = certificate.der().to_list();
         if unsafe {
-            __koral_tls_session_add_root(
-                session,
-                der.borrow_ptr(),
-                UInt(der.count()),
-            )
+            __koral_tls_session_add_root(session, der.borrow_ptr(), UInt(der.count()))
         } != 0 then {
             return Result[Void].Error(
                 tls_session_error(session, "configure client trust roots"),

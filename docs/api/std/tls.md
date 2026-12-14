@@ -10,13 +10,7 @@ This page lists the public API of module `std/tls` (declaration-only syntax), or
 Import the module with `using "std/tls" { ... };`.
 
 ## Free Functions
-```koral
-/// Handshake a TLS server session over `transport`.
-///
-/// The deadline is checked between transport operations. A native
-/// Reader/Writer call already in progress cannot be interrupted.
-public let tls_accept[T: Reader and Writer](acceptor: TlsAcceptor, transport: T, timeout: Duration =): Result[TlsConnection[T]];
-```
+(none)
 
 ## Traits
 (none)
@@ -73,12 +67,15 @@ public type sendable TlsServerConfig;
 public type sendable TlsAcceptor;
 
 /// A bounded TLS client-session cache shared by derived client policies.
-public type sendable TlsSessionCache;
+public type unsafe sendable mutable TlsSessionCache;
 
 /// A reusable client policy that creates TLS sessions.
 public type sendable TlsConnector;
 
 /// A generic TLS connection over a caller-owned Reader/Writer transport.
+///
+/// Client connections retain their configured cache handle until the native
+/// session and any late ticket callback have finished.
 public type mutable TlsConnection[T: Reader and Writer];
 ```
 
@@ -88,16 +85,19 @@ public type mutable TlsConnection[T: Reader and Writer];
 given TlsAcceptor {
     /// Create an acceptor using the supplied server policy.
     public new(config: TlsServerConfig): TlsAcceptor;
-    /// Create an acceptor using the supplied server identity and policy.
-    public from_config(config: TlsServerConfig): TlsAcceptor;
+    /// Handshake a TLS server session over `transport`.
+    ///
+    /// The deadline is checked between transport operations. A native
+    /// Reader/Writer call already in progress cannot be interrupted.
+    public accept[T: Reader and Writer](self, transport: T, timeout: Duration =): Result[TlsConnection[T]];
 };
 
 /// Parse certificates and expose their canonical DER representation.
 given TlsCertificate {
     /// Parse one PEM-encoded X.509 certificate.
-    public from_pem(text: String): Result[TlsCertificate];
-    /// Parse one PEM-encoded X.509 certificate from bytes.
-    public from_pem_bytes(bytes: []UInt8): Result[TlsCertificate];
+    public from_pem(bytes: []UInt8): Result[TlsCertificate];
+    /// Parse every certificate in a PEM chain in appearance order.
+    public from_pem_all(bytes: []UInt8): Result[List[TlsCertificate]];
     /// Parse and canonicalize one DER-encoded X.509 certificate.
     public from_der(bytes: []UInt8): Result[TlsCertificate];
     /// Return the certificate's canonical DER bytes.
@@ -106,14 +106,10 @@ given TlsCertificate {
 
 /// Parse private keys without exposing their encoded representation.
 given TlsPrivateKey {
-    /// Parse an unencrypted PKCS#8 PEM private key.
-    public from_pem(text: String): Result[TlsPrivateKey];
-    /// Parse an unencrypted PKCS#8 PEM private key from bytes.
-    public from_pem_bytes(bytes: []UInt8): Result[TlsPrivateKey];
-    /// Parse a password-protected PEM private key.
+    /// Parse a PEM private key, using `password` when it is non-empty.
     ///
-    /// Backends which cannot decrypt PEM keys return `.Unsupported()`.
-    public from_pem_with_password(text: String, password: String): Result[TlsPrivateKey];
+    /// Backends which cannot decrypt encrypted PEM keys return `.Unsupported()`.
+    public from_pem(bytes: []UInt8, password: String = ""): Result[TlsPrivateKey];
     /// Parse and canonicalize an unencrypted PKCS#8 DER private key.
     public from_der(bytes: []UInt8): Result[TlsPrivateKey];
 };
@@ -133,7 +129,7 @@ given TlsClientConfig {
     /// Add a platform-decoded trust root alongside the system roots.
     public with_root(self, certificate: TlsCertificate): TlsClientConfig;
     /// Set the offered ALPN protocols in preference order.
-    public with_alpn(self, protocols: []String): TlsClientConfig;
+    public with_alpn_protocols(self, protocols: []String): TlsClientConfig;
     /// Present this certificate identity when requested by the server.
     public with_client_identity(self, identity: TlsIdentity): TlsClientConfig;
     /// Enable TLS session resumption through the supplied bounded cache.
@@ -148,16 +144,20 @@ given TlsSessionCache {
     public new(max_entries: Int = 64): Result[TlsSessionCache];
     /// Return the number of resumable entries currently retained.
     public count(self): Int;
-    /// Discard every entry retained by this cache.
+    /// Discard every retained entry and invalidate ticket callbacks from
+    /// connections created before this clear operation.
     public clear(self): Void;
 };
+
+/// Release the backend-owned cache when the last shared reference is dropped.
+given TlsSessionCache: Drop {};
 
 /// Build immutable TLS server policies.
 given TlsServerConfig {
     /// Use the supplied identity, TLS 1.2+, and no client-certificate request.
     public new(identity: TlsIdentity): TlsServerConfig;
     /// Set the server's offered ALPN protocols in preference order.
-    public with_alpn(self, protocols: []String): TlsServerConfig;
+    public with_alpn_protocols(self, protocols: []String): TlsServerConfig;
     /// Require or permit verified client certificates under `auth`.
     public with_client_auth(self, auth: TlsClientAuth): TlsServerConfig;
     /// Enable or disable resumable server session tickets.

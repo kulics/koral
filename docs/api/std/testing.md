@@ -38,12 +38,30 @@ public type mutable Test;
 
 ## Given Implementations
 ```koral
+/// Inspect an expectation failure without exposing its storage.
+given TestFailure {
+    /// Return the source file containing the failed expectation.
+    public file(self): String;
+    /// Return the source line containing the failed expectation.
+    public line(self): Int;
+    /// Return the source column containing the failed expectation.
+    public column(self): Int;
+    /// Return the expectation failure detail.
+    public detail(self): String;
+};
+
 /// Error conformance carrying a stable source location and detail.
 given TestFailure: Error {
     /// Render the failure, including file, line and column when present.
     public message(self): String;
     /// Return no cause for a root expectation failure.
     public source(self): Option[Error];
+};
+
+/// Inspect a requested test skip without exposing its storage.
+given TestSkipped {
+    /// Return the caller-supplied skip reason.
+    public reason(self): String;
 };
 
 /// Error conformance used by the runner to distinguish skip from failure.

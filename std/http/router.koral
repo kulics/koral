@@ -6,7 +6,7 @@ using "std/sync" { AtomicBool, AtomicUInt, Mutex };
 using "std/text" { Parseable };
 using "std/time" { MonoTime };
 using "std/tls" { TlsClientConfig, TlsConnection, TlsConnector, TlsError };
-using "std/url" { Url, UrlBuilder, UrlHost, percent_decode };
+using "std/url" { Url, UrlBuilder, UrlHost, decode_percent };
 
 protected let http_route_pattern_rank(pattern: HttpRoutePattern): Int = when pattern.specificity in {
     .Wildcard() then 0,
@@ -37,13 +37,6 @@ protected let valid_http_path_parameter_name(name: String): Bool = {
     };
     return true;
 };
-
-protected let exact_http_route_pattern(source: String): HttpRoutePattern =
-    HttpRoutePattern(
-        source,
-        List[HttpRouteSegment].new().into_frozen_list(),
-        HttpRouteSpecificity.Exact(),
-    );
 
 protected let empty_http_path_params(): FrozenDict[String, String] =
     Dict[String, String].new().into_frozen_dict();
@@ -153,7 +146,7 @@ protected let match_http_route_path(
                 if raw.is_empty() then {
                     return Option[HttpRouteMatch].None();
                 };
-                let decoded = percent_decode(raw) or else {
+                let decoded = decode_percent(raw) or else {
                     return Option[HttpRouteMatch].None();
                 };
                 params.insert(name, decoded);
@@ -170,7 +163,7 @@ protected let match_http_route_path(
                     segment_index += 1;
                     first_remainder = false;
                 };
-                let decoded = percent_decode(remainder.to_string()) or else {
+                let decoded = decode_percent(remainder.to_string()) or else {
                     return Option[HttpRouteMatch].None();
                 };
                 params.insert(name, decoded);
@@ -303,7 +296,7 @@ protected let not_found_http_handler(): HttpHandler = (_: HttpServerRequest) => 
 
 protected let method_not_allowed_http_handler(allow: String): HttpHandler = (_: HttpServerRequest) => {
     let response = HttpResponse.error(HttpStatus(UInt16(405)), "method not allowed\n");
-    let _ = response.set_header("Allow", allow);
+    let _ = response.headers().set("Allow", allow);
     return Result[HttpResponse].Ok(response);
 };
 
@@ -334,41 +327,8 @@ given HttpRouter {
         return Result[Void].Ok({});
     };
 
-    /// Route one exact method and exact literal path.
+    /// Route one method using an exact, parameterized, or wildcard path pattern.
     public route(
-        self,
-        method: HttpMethod,
-        pattern: String,
-        handler: HttpHandler,
-    ): Result[Void] = {
-        if not pattern.starts_with("/") or pattern.contains("?") or pattern.contains(
-            "#",
-        ) then {
-            return Result[Void].Error("invalid HTTP route pattern");
-        };
-        return self.register_route(
-            Option[HttpMethod].Some(method),
-            exact_http_route_pattern(pattern),
-            handler,
-        );
-    };
-
-    /// Route every method for one exact literal path.
-    public route_any(self, pattern: String, handler: HttpHandler): Result[Void] = {
-        if not pattern.starts_with("/") or pattern.contains("?") or pattern.contains(
-            "#",
-        ) then {
-            return Result[Void].Error("invalid HTTP route pattern");
-        };
-        return self.register_route(
-            Option[HttpMethod].None(),
-            exact_http_route_pattern(pattern),
-            handler,
-        );
-    };
-
-    /// Route one exact method using a parsed parameter or wildcard pattern.
-    public route_pattern(
         self,
         method: HttpMethod,
         pattern: String,
@@ -378,18 +338,18 @@ given HttpRouter {
         return self.register_route(Option[HttpMethod].Some(method), parsed, handler);
     };
 
-    /// Route every method using a parsed parameter or wildcard pattern.
-    public route_any_pattern(self, pattern: String, handler: HttpHandler): Result[Void] = {
+    /// Route every method using an exact, parameterized, or wildcard path pattern.
+    public route_any(self, pattern: String, handler: HttpHandler): Result[Void] = {
         let parsed = HttpRoutePattern.parse(pattern) or return;
         return self.register_route(Option[HttpMethod].None(), parsed, handler);
     };
 
     /// Append middleware. The first registration is outermost.
-    public use(self, middleware: HttpMiddleware): Result[Void] = {
+    public use(self, middleware: HttpMiddleware): Void = {
         self.routes_mutex.lock();
         self.middlewares.push(middleware);
         self.routes_mutex.unlock();
-        return Result[Void].Ok({});
+        return;
     };
 
     /// Return a sendable handler over immutable route and middleware snapshots.

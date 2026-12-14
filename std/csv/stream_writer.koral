@@ -56,10 +56,10 @@ given[W: Writer] CsvWriter[W] {
 
     /// Wrap a byte writer with the standard CSV dialect and unlimited ceilings.
     public new(into: W): CsvWriter[W] =
-        CsvWriter[W].with_options(into, CsvWriteOptions.new());
+        CsvWriter[W].new_with_options(into, CsvWriteOptions.new());
 
     /// Wrap a byte writer with explicit dialect and resource ceilings.
-    public with_options(into: W, options: CsvWriteOptions): CsvWriter[W] = {
+    public new_with_options(into: W, options: CsvWriteOptions): CsvWriter[W] = {
         csv_validate_limits(
             options.max_record_bytes,
             options.max_field_bytes,
@@ -125,7 +125,7 @@ given[W: Writer] CsvWriter[W] {
                 panic("CsvWriter: Writer returned out-of-range count");
             };
             if n == 0 then {
-                let error = IoError.WriteZero();
+                let error = IoError.write_zero();
                 self.remember_failure(error);
                 return Result[Void].Error(error);
             };
@@ -202,10 +202,15 @@ given[W: Writer] CsvWriter[W] {
 /// Prevent silently dropping unflushed CSV output.
 given[W: Writer] CsvWriter[W]: Drop {
 
-    /// Finish on drop, panicking only when failure has no caller left.
+    /// Flush records already rendered without generating final output.
     drop(self): Void = {
         if self.failure.is_none() and not self.finished and self.inner.is_some() then {
-            self.finish().unwrap();
+            when self.inner_ref().flush() in {
+                .Ok(_) then {},
+                .Error(error) then panic(
+                    "CsvWriter dropped with unflushed data: \(error.message())",
+                ),
+            };
         };
     };
 };

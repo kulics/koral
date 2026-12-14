@@ -25,7 +25,7 @@ given TestSink: Writer {
 given FailingReader: Reader {
     public read(self, into: []mutable UInt8 =): Result[Int] = {
         if self.remaining == 0 then {
-            return Result[Int].Error(IoError.Other("source failure"));
+            return Result[Int].Error(IoError.other("source failure"));
         };
         let amount = min(into.count(), self.remaining);
         for index in 0..<amount then {
@@ -36,22 +36,20 @@ given FailingReader: Reader {
     };
 };
 
-let wstr(p: List[UInt8]): String = p.borrow_slice(
-    (sl) => String.from_bytes(sl).unwrap(),
-);
+let wstr(p: []UInt8): String = String.from_bytes(p).unwrap();
 
-let piece_str(p: List[UInt8]): String = wstr(p);
+let piece_str(p: []UInt8): String = wstr(p);
 
 let test_copy_n(): Void = {
     let src = ByteBuffer.from_string("abcdef");
     let sink = TestSink(List[UInt8].new());
     let n = src.copy_n(3, into = sink).unwrap();
     assert(n == 3, "copy_n exact");
-    assert(wstr(sink.buf) == "abc", "copied content");
+    assert(sink.buf.borrow_slice((slice) => wstr(slice)) == "abc", "copied content");
     // 短拷：预算超过余量 = Ok(实际值)。
     let n2 = src.copy_n(10, into = sink).unwrap();
     assert(n2 == 3, "short copy reports actual");
-    assert(wstr(sink.buf) == "abcdef", "rest landed");
+    assert(sink.buf.borrow_slice((slice) => wstr(slice)) == "abcdef", "rest landed");
     // n = 0 空预算。
     let n3 = src.copy_n(0, into = sink).unwrap();
     assert(n3 == 0, "zero budget");
@@ -123,7 +121,7 @@ let test_read_string(): Void = {
     // 空输入。
     let r2 = BufReader[ByteBuffer].new(ByteBuffer.new());
     assert(r2.read_string().unwrap() == "", "empty input");
-    // 非法 UTF-8 → IoError.InvalidUtf8。
+    // 非法 UTF-8 → IoError.invalid_utf8()。
     let bad = ByteBuffer.new();
     let mutable one = make_bytes(1);
     one[0] = UInt8(255);
@@ -147,7 +145,8 @@ let test_read_all_limited(): Void = {
     when ByteBuffer.from_string("abcd").read_all_limited(max_bytes = 3) in {
         .Error(error) then {
             if error is concrete: IoError then {
-                assert(concrete is .LimitExceeded(3), "explicit limit error");
+                assert(concrete.kind() is .LimitExceeded(), "explicit limit error");
+                assert(concrete.max_bytes() == Option[Int].Some(3), "limit accessor");
             } else {
                 assert(false, "limit error should be IoError");
             };

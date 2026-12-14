@@ -55,13 +55,14 @@ public let available_parallelism(): Int;
 /// from one thread, then spawn(); a Task handle is handed off, not shared.
 public type unsafe sendable mutable Task[T: sendable];
 
-/// Typed failures returned by `TaskPool`: submitting to a closed pool, or
-/// failing to join one of the pool's worker threads. The worker error remains
-/// available through `Error.source`.
-public type sendable TaskPoolError {
+/// Stable classifications for task-pool failures.
+public type sendable TaskPoolErrorKind {
     Closed(),
-    WorkerWaitFailed(cause: Error),
+    WorkerWaitFailed(),
 };
+
+/// An opaque task-pool failure.
+public type sendable TaskPoolError;
 
 /// 任务池：N 个工位线程 + 全局工作队列——海量并发的标准形态（经典 thread
 /// pool 的 Koral 形态；池住的是工位 OS 线程，旅行的是工作项）。工位 =
@@ -137,6 +138,16 @@ given[T: sendable] Task[T] {
     /// Create a thread and return a Thread handle.
     /// Panics on failure.
     public spawn(self): Thread[T];
+};
+
+/// Construct and inspect task-pool failures.
+given TaskPoolError {
+    /// Construct a failure for submitting work to a closed pool.
+    public closed(): TaskPoolError;
+    /// Construct a worker-join failure while preserving its cause.
+    public worker_wait_failed(cause: Error): TaskPoolError;
+    /// Return the stable failure classification.
+    public kind(self): TaskPoolErrorKind;
 };
 
 /// Error implementation for `TaskPoolError`, preserving a worker-join cause.

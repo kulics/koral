@@ -1,5 +1,5 @@
 using "std" { ... };
-using "std/text" { Parseable, RadixParseable };
+using "std/text" { Formattable, Parseable, RadixParseable };
 
 // ============================================================================
 // std.math - Arbitrary-precision signed integers
@@ -354,18 +354,17 @@ private let bigint_parse_digits(text: String, radix: UInt): Result[BigInt] = {
     return Result[BigInt].Ok(bigint_make(negative, magnitude));
 };
 
-private let bigint_digit_char(digit: UInt): UInt8 = if digit < 10 then UInt8(48 + digit)
-else UInt8(87 + digit);
+private let bigint_digit_char(digit: UInt, uppercase: Bool): UInt8 = if digit < 10
+then UInt8(48 + digit)
+else UInt8((if uppercase then UInt(55) else UInt(87)) + digit);
 
 private let bigint_format_magnitude(
     magnitude: List[UInt32],
     radix: UInt,
-): Result[String] = {
-    if radix < 2 or radix > 36 then {
-        return Result[String].Error("radix must be in range 2..36");
-    };
+    uppercase: Bool,
+): String = {
     if magnitude.count() == 1 and magnitude[0] == 0 then {
-        return Result[String].Ok("0");
+        return "0";
     };
     let mutable value = magnitude.clone();
     let bytes = List[UInt8].new();
@@ -381,14 +380,231 @@ private let bigint_format_magnitude(
         };
         next.reverse();
         value = bigint_normalize(next);
-        bytes.push(bigint_digit_char(carry));
+        bytes.push(bigint_digit_char(carry, uppercase));
     };
     bytes.reverse();
     let out = StringBuilder.new(capacity = bytes.count());
     for byte in bytes then {
         out.push_byte(byte);
     };
-    return Result[String].Ok(out.into_string());
+    return out.into_string();
+};
+
+private type mutable BigIntFormatSpec(
+    mutable fill: Rune,
+    mutable align: UInt8,
+    mutable sign: UInt8,
+    mutable fill_explicit: Bool,
+    mutable align_explicit: Bool,
+    mutable alt_form: Bool,
+    mutable zero_pad: Bool,
+    mutable width: Int,
+    mutable grouping: UInt8,
+    mutable precision: Int,
+    mutable type_char: UInt8,
+);
+
+private let bigint_is_align_char(ch: UInt8): Bool =
+    ch == '<' or ch == '>' or ch == '^' or ch == '=';
+
+private let bigint_utf8_sequence_len(lead: UInt8): Int = if lead < 128 then 1
+else if lead < 192 then 1 else if lead < 224 then 2 else if lead < 240 then 3 else 4;
+
+private let bigint_parse_format_spec(spec: String): BigIntFormatSpec = {
+    let mutable result = BigIntFormatSpec(
+        unsafe { Rune.from_uint32_unchecked(32) },
+        '>',
+        '-',
+        false,
+        false,
+        false,
+        false,
+        0,
+        0,
+        -1,
+        0,
+    );
+    if spec.is_empty() then {
+        return result;
+    };
+    let mutable i = 0;
+    let fill_bytes = bigint_utf8_sequence_len(spec[i]);
+    if fill_bytes + 1 <= spec.count() and bigint_is_align_char(spec[i + fill_bytes]) then {
+        result.fill = spec.to_runes()[0];
+        result.fill_explicit = true;
+        result.align = spec[i + fill_bytes];
+        result.align_explicit = true;
+        i += fill_bytes + 1;
+    } else if bigint_is_align_char(spec[i]) then {
+        result.align = spec[i];
+        result.align_explicit = true;
+        i += 1;
+    };
+    if i < spec.count() and (spec[i] == '+' or spec[i] == '-' or spec[i] == ' ') then {
+        result.sign = spec[i];
+        i += 1;
+    };
+    if i < spec.count() and spec[i] == '#' then {
+        result.alt_form = true;
+        i += 1;
+    };
+    if i < spec.count() and spec[i] == '0' then {
+        result.zero_pad = true;
+        i += 1;
+    };
+    while i < spec.count() and spec[i] >= '0' and spec[i] <= '9' then {
+        result.width = result.width * 10 + Int(spec[i] - '0');
+        i += 1;
+    };
+    if i < spec.count() and (spec[i] == ',' or spec[i] == '_') then {
+        result.grouping = spec[i];
+        i += 1;
+    };
+    if i < spec.count() and spec[i] == '.' then {
+        i += 1;
+        result.precision = 0;
+        let mutable has_digit = false;
+        while i < spec.count() and spec[i] >= '0' and spec[i] <= '9' then {
+            result.precision = result.precision * 10 + Int(spec[i] - '0');
+            has_digit = true;
+            i += 1;
+        };
+        if not has_digit then {
+            panic("invalid format spec: missing precision digits after '.'");
+        };
+    };
+    if i < spec.count() then {
+        result.type_char = spec[i];
+        i += 1;
+    };
+    if i < spec.count() then {
+        panic("invalid format spec: unexpected characters after type");
+    };
+    return result;
+};
+
+private let bigint_insert_grouping(
+    digits: String,
+    grouping: UInt8,
+    group_size: Int,
+): String = {
+    if grouping == 0 or group_size == 0 or digits.count() <= group_size then {
+        return digits;
+    };
+    let separator = if grouping == ',' then "," else "_";
+    let first_group = digits.count() % group_size;
+    let result = StringBuilder.new(
+        capacity = digits.count() + (digits.count() / group_size) * separator.count(),
+    );
+    if first_group > 0 then {
+        for i in 0..<first_group then {
+            result.push_byte(digits[i]);
+        };
+    };
+    let mutable position = first_group;
+    while position < digits.count() then {
+        if position > 0 then {
+            result.push_string(separator);
+        };
+        for i in 0..<group_size then {
+            result.push_byte(digits[position + i]);
+        };
+        position += group_size;
+    };
+    return result.to_string();
+};
+
+private let bigint_apply_numeric_padding(
+    prefix: String,
+    body: String,
+    spec: BigIntFormatSpec,
+): String = {
+    let content_len = prefix.count() + body.count();
+    if content_len >= spec.width then {
+        return prefix + body;
+    };
+    let zero_effective = spec.zero_pad and not spec.fill_explicit;
+    let fill = if zero_effective then unsafe { Rune.from_uint32_unchecked(48) } else spec.fill;
+    let align = if zero_effective and not spec.align_explicit then '=' else spec.align;
+    let padding = spec.width - content_len;
+    if align == '<' then {
+        let result = StringBuilder.new(capacity = spec.width);
+        result.push_string(prefix);
+        result.push_string(body);
+        for _ in 0..<padding then {
+            result.push_rune(fill);
+        };
+        return result.to_string();
+    };
+    if align == '^' then {
+        let left = padding / 2;
+        let result = StringBuilder.new(capacity = spec.width);
+        for _ in 0..<left then {
+            result.push_rune(fill);
+        };
+        result.push_string(prefix);
+        result.push_string(body);
+        for _ in 0..<(padding - left) then {
+            result.push_rune(fill);
+        };
+        return result.to_string();
+    };
+    if align == '=' then {
+        let result = StringBuilder.new(capacity = spec.width);
+        result.push_string(prefix);
+        for _ in 0..<padding then {
+            result.push_rune(fill);
+        };
+        result.push_string(body);
+        return result.to_string();
+    };
+    let result = StringBuilder.new(capacity = spec.width);
+    for _ in 0..<padding then {
+        result.push_rune(fill);
+    };
+    result.push_string(prefix);
+    result.push_string(body);
+    return result.to_string();
+};
+
+private let bigint_format(value: BigInt, spec_text: String): String = {
+    let spec = bigint_parse_format_spec(spec_text);
+    let type_char = spec.type_char;
+    if type_char != 0 and type_char != 'b' and type_char != 'o' and type_char != 'd'
+        and type_char != 'x' and type_char != 'X' then {
+        panic("unsupported format type '" + type_char.to_string() + "' for BigInt");
+    };
+    if spec.grouping == ',' and type_char != 0 and type_char != 'd' then {
+        panic("comma grouping only supported for decimal integer format");
+    };
+    if spec.precision >= 0 then {
+        panic("precision not allowed for integer format");
+    };
+    let radix = if type_char == 'b' then UInt(2)
+    else if type_char == 'o' then UInt(8)
+    else if type_char == 'x' or type_char == 'X' then UInt(16)
+    else UInt(10);
+    let digits = bigint_format_magnitude(
+        value.limbs.to_list(),
+        radix,
+        type_char == 'X',
+    );
+    let group_size = if spec.grouping == 0 then 0
+    else if spec.grouping == ',' then 3
+    else if radix == 10 then 3
+    else 4;
+    let grouped = bigint_insert_grouping(digits, spec.grouping, group_size);
+    let sign = if value.negative then "-"
+    else if spec.sign == '+' then "+"
+    else if spec.sign == ' ' then " "
+    else "";
+    let radix_prefix = if not spec.alt_form then ""
+    else if type_char == 'b' then "0b"
+    else if type_char == 'o' then "0o"
+    else if type_char == 'x' then "0x"
+    else if type_char == 'X' then "0X"
+    else "";
+    return bigint_apply_numeric_padding(sign + radix_prefix, grouped, spec);
 };
 
 private let bigint_twos_word(value: BigInt, width: Int, at: Int): UInt32 = {
@@ -449,7 +665,7 @@ given BigInt {
     private is_zero(self): Bool = self.limbs.count() == 1 and self.limbs[0] == 0;
 
     /// Convert this value to an `Int`, returning `None` when it is out of range.
-    public as_int(self): Option[Int] = {
+    public to_int(self): Option[Int] = {
         let bits = self.bit_length();
         if bits > 64 then {
             return Option[Int].None();
@@ -474,7 +690,7 @@ given BigInt {
     };
 
     /// Convert this value to a `UInt`, returning `None` for negatives or overflow.
-    public as_uint(self): Option[UInt] = {
+    public to_uint(self): Option[UInt] = {
         if self.negative then {
             return Option[UInt].None();
         };
@@ -496,17 +712,6 @@ given BigInt {
 
     /// Return the number of bits in the absolute value, or zero for zero.
     public bit_length(self): UInt = UInt(bigint_bit_length_mag(self.limbs.to_list()));
-
-    /// Return this value in radix `radix` (2..36), using lowercase digits.
-    public to_string_radix(self, radix: UInt): Result[String] = {
-        let formatted = bigint_format_magnitude(self.limbs.to_list(), radix);
-        return when formatted in {
-            .Ok(value) then Result[String].Ok(
-                if self.negative then "-" + value else value,
-            ),
-            .Error(error) then Result[String].Error(error),
-        };
-    };
 
     private bitwise(self, other: BigInt, operation: Int): BigInt = {
         let self_width = self.limbs.count();
@@ -813,8 +1018,14 @@ given BigInt: RadixParseable {
 given BigInt: ToString {
 
     /// Return the canonical lowercase decimal representation.
-    public to_string(self): String = when self.to_string_radix(10) in {
-        .Ok(value) then value,
-        .Error(_) then panic("BigInt decimal formatting failed"),
-    };
+    public to_string(self): String = bigint_format(self, "");
+};
+
+/// Integer formatting for arbitrary-precision values.
+given BigInt: Formattable {
+
+    /// Format with the integer subset of the Python-style format mini-language.
+    /// Type characters `b`, `o`, `d`, `x`, and `X` select binary through
+    /// hexadecimal output. Invalid specifications and precision panic.
+    public format(self, spec: String): String = bigint_format(self, spec);
 };

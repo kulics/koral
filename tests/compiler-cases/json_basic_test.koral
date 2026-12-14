@@ -32,6 +32,10 @@
 using "std/json" { ... };
 
 let main(): Int = {
+    let free_value = JsonValue.parse("{\"x\":1}").unwrap();
+    assert(free_value == JsonValue.parse("{\"x\":1}").unwrap(), "Parseable parity");
+    assert(free_value.to_string() == "{\"x\":1}", "ToString parity");
+
     // === Parse six top-level types ===
 
     // null
@@ -298,7 +302,8 @@ let main(): Int = {
         .Ok(v) then {
             when v in {
                 .Number(n) then {
-                    if n.as_float() > (0.0 - 2.6) and n.as_float() < (0.0 - 2.4) then println(
+                    if n.as_float().unwrap() > (0.0 - 2.6)
+                        and n.as_float().unwrap() < (0.0 - 2.4) then println(
                         "num_neg_frac_ok",
                     ) else println("FAIL num_neg_frac");
                 },
@@ -313,7 +318,8 @@ let main(): Int = {
         .Ok(v) then {
             when v in {
                 .Number(n) then {
-                    if n.as_float() > 2.9e10 and n.as_float() < 3.1e10 then println("num_sci_ok")
+                    if n.as_float().unwrap() > 2.9e10
+                        and n.as_float().unwrap() < 3.1e10 then println("num_sci_ok")
                     else println("FAIL num_sci");
                 },
                 _ then println("FAIL num_sci: not Number"),
@@ -327,7 +333,8 @@ let main(): Int = {
         .Ok(v) then {
             when v in {
                 .Number(n) then {
-                    if n.as_float() > (0.0 - 1201.0) and n.as_float() < (0.0 - 1199.0) then println(
+                    if n.as_float().unwrap() > (0.0 - 1201.0)
+                        and n.as_float().unwrap() < (0.0 - 1199.0) then println(
                         "num_sci_upper_ok",
                     ) else println("FAIL num_sci_upper");
                 },
@@ -405,13 +412,21 @@ let main(): Int = {
         },
     };
 
-    // to_string() should equal message() — test on JsonError directly
-    let test_err = JsonError("test msg", 5);
-    let err_msg = test_err.message();
-    let err_str = test_err.to_string();
-    if err_msg == err_str and err_msg == "JSON error at position 5: test msg" then println(
-        "err_tostring_ok",
-    ) else println("FAIL err_tostring: " + err_msg + " vs " + err_str);
+    // to_string() should equal message() on the concrete parser error.
+    when JsonValue.parse("") in {
+        .Ok(_) then println("FAIL err_tostring"),
+        .Error(error) then {
+            if error is test_err: JsonError then {
+                let err_msg = test_err.message();
+                let err_str = test_err.to_string();
+                if err_msg == err_str and test_err.position() == 0 then println(
+                    "err_tostring_ok",
+                ) else println("FAIL err_tostring: " + err_msg + " vs " + err_str);
+            } else {
+                println("FAIL err_tostring type");
+            };
+        },
+    };
 
     return 0;
 };

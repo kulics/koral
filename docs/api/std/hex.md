@@ -14,11 +14,12 @@ Import the module with `using "std/hex" { ... };`.
 /// Encode bytes as lowercase hexadecimal text.
 public let encode_hex(bytes: []UInt8): String;
 
-/// Decode hexadecimal text back to bytes. Accepts uppercase and lowercase.
+/// Decode hexadecimal text into an owned read-only byte window. Accepts
+/// uppercase and lowercase.
 ///
 /// Fails on an odd number of characters, or on a character that is not a hex
 /// digit; the message says which and where.
-public let decode_hex(s: String): Result[List[UInt8]];
+public let decode_hex(s: String): Result[[]UInt8];
 
 /// Hex dump of `bytes` in the Go `hex.Dump` / `xxd` debugging layout: an
 /// 8-digit lowercase offset starting at 0, two spaces, 16 bytes as hex
@@ -41,7 +42,7 @@ public type mutable HexDecoder[R: Reader];
 public type mutable HexEncoder[W: Writer];
 
 /// A hexadecimal decoding failure at an encoded-input byte offset.
-public type sendable HexError(public detail: String, public position: Int);
+public type sendable HexError;
 ```
 
 ## Given Implementations
@@ -52,9 +53,11 @@ given[R: Reader] HexDecoder[R] {
     public new(from: R): HexDecoder[R];
     /// Return the number of encoded bytes consumed from the wrapped Reader.
     public position(self): Int;
-    /// Return the wrapped reader. A pending high nibble is retained by this
-    /// decoder and is not pushed back into the wrapped Reader.
-    public into_inner(self): R;
+    /// Return the wrapped reader after rejecting a retained high nibble.
+    public into_inner(self): Result[R];
+    /// Return the wrapped reader, a retained high nibble, and all unread
+    /// source read-ahead in delivery order.
+    public into_parts(self): Pair[R, List[UInt8]];
 };
 
 /// Reads through a HexDecoder.
@@ -86,6 +89,14 @@ given[W: Writer] HexEncoder[W]: Writer {
 /// Ensure HexEncoder completion never depends on an implicit allocation of
 /// pending codec state.
 given[W: Writer] HexEncoder[W]: Drop {};
+
+/// Inspect hexadecimal decoding diagnostics.
+given HexError {
+    /// Return the codec diagnostic.
+    public detail(self): String;
+    /// Return the encoded-input byte offset.
+    public position(self): Int;
+};
 
 /// Exposes HexError through the standard error surface.
 given HexError: Error {

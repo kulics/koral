@@ -111,7 +111,7 @@ let expect_csv_error[T: Any](result: Result[T], needle: String, position: Int): 
         .Error(error) then {
             assert(error.message().contains(needle), "CSV detail");
             if error is concrete: CsvError then {
-                assert(concrete.position == position, "CSV position");
+                assert(concrete.position() == position, "CSV position");
             } else {
                 assert(false, "CSV concrete error");
             };
@@ -131,18 +131,29 @@ let main(): Int = {
     assert(second[1] == "line1\nline2", "quoted newline split");
     assert(reader.next_record().unwrap().is_none(), "stream EOF");
     assert(reader.position() == text.count(), "source byte position");
+    let _ = reader.into_inner().unwrap();
+
+    let buffered = CsvReader[CsvChunkReader].new(
+        CsvChunkReader(bytes("a\nb\n"), 0, 8),
+    );
+    assert(buffered.next_record().unwrap().unwrap()[0] == "a", "buffer prefix");
+    assert(buffered.into_inner().is_error(), "buffer blocks inner");
+    let parts = buffered.into_parts();
+    assert(parts.second == bytes("b\n"), "buffered CSV bytes recovered");
+    let rest = parts.first.read_all().unwrap();
+    assert(rest.count() == 0, "CSV parts reader follows buffer");
     println("csv stream chunks ok");
 
     let dialect = CsvDialect.new().with_delimiter(";").with_line_ending("\r\n");
     let options = CsvReadOptions.new().with_dialect(dialect);
-    let dialect_reader = CsvReader[CsvChunkReader].with_options(
+    let dialect_reader = CsvReader[CsvChunkReader].new_with_options(
         CsvChunkReader(bytes("a;b\r\n\"c;d\";e"), 0, 2),
         options,
     );
     assert(dialect_reader.next_record().unwrap().unwrap()[1] == "b", "dialect read");
     assert(dialect_reader.next_record().unwrap().unwrap()[0] == "c;d", "quoted delimiter");
     let sink = ByteBuffer.new();
-    let writer = CsvWriter[CsvShortWriter].with_options(
+    let writer = CsvWriter[CsvShortWriter].new_with_options(
         CsvShortWriter(sink, 1),
         CsvWriteOptions.new().with_dialect(dialect),
     );
@@ -151,9 +162,21 @@ let main(): Int = {
     );
     writer.finish().unwrap();
     assert(sink.try_to_string().unwrap() == "a;\"b;c\"\r\n", "dialect write");
+    let rows = parse_csv_with_options(
+        "a;b\r\n",
+        CsvReadOptions.new().with_dialect(dialect),
+    ).unwrap();
+    assert(rows[0][1] == "b", "parse CSV options");
+    let rendered = rows.borrow_slice(
+        (all) => to_csv_with_options(
+            all,
+            CsvWriteOptions.new().with_dialect(dialect),
+        ),
+    ).unwrap();
+    assert(rendered == "a;b\r\n", "to CSV options");
     println("csv stream dialect ok");
 
-    let record_limited = CsvReader[CsvChunkReader].with_options(
+    let record_limited = CsvReader[CsvChunkReader].new_with_options(
         CsvChunkReader(bytes("abc,x\n"), 0, 1),
         CsvReadOptions.new().with_max_record_bytes(4),
     );
@@ -162,17 +185,17 @@ let main(): Int = {
         "record exceeds",
         4,
     );
-    let field_limited = CsvReader[CsvChunkReader].with_options(
+    let field_limited = CsvReader[CsvChunkReader].new_with_options(
         CsvChunkReader(bytes("ab,x\n"), 0, 1),
         CsvReadOptions.new().with_max_field_bytes(1),
     );
     expect_csv_error(field_limited.next_record(), "field exceeds", 1);
-    let count_limited = CsvReader[CsvChunkReader].with_options(
+    let count_limited = CsvReader[CsvChunkReader].new_with_options(
         CsvChunkReader(bytes("a,b,c\n"), 0, 1),
         CsvReadOptions.new().with_max_fields(2),
     );
     expect_csv_error(count_limited.next_record(), "field limit", 5);
-    let rows_limited = CsvReader[CsvChunkReader].with_options(
+    let rows_limited = CsvReader[CsvChunkReader].new_with_options(
         CsvChunkReader(bytes("a\nb\n"), 0, 1),
         CsvReadOptions.new().with_max_records(1),
     );
@@ -254,7 +277,7 @@ let main(): Int = {
     });
     let taken = lifecycle_writer.into_inner().unwrap();
     taken.write(from = "z".as_bytes()).unwrap();
-    let writer_limit = CsvWriter[CsvShortWriter].with_options(
+    let writer_limit = CsvWriter[CsvShortWriter].new_with_options(
         CsvShortWriter(ByteBuffer.new(), 2),
         CsvWriteOptions.new()
             .with_max_record_bytes(2)

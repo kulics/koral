@@ -231,7 +231,7 @@ given HttpConnection {
                 return Result[Void].Ok({});
             };
             count += 1;
-            bytes += line.count() + 2;
+            bytes += http_string_to_bytes(line).count() + 2;
             if count > max_headers or bytes > max_bytes then {
                 return Result[Void].Error(
                     header_limit_error("chunk trailers exceed limits"),
@@ -307,9 +307,7 @@ given HttpConnection {
             let n = when self.tls in {
                 .Some(value) then value.write(from = bytes[offset..<bytes.count()]),
                 .None() then when self.client_tls in {
-                    .Some(value) then value.write(
-                        from = bytes[offset..<bytes.count()],
-                    ),
+                    .Some(value) then value.write(from = bytes[offset..<bytes.count()]),
                     .None() then self.socket_ref().write(
                         from = bytes[offset..<bytes.count()],
                     ),
@@ -331,7 +329,7 @@ given HttpConnection {
                 );
             };
             if n == 0 then {
-                return Result[Void].Error(IoError.WriteZero());
+                return Result[Void].Error(IoError.write_zero());
             };
             offset += n;
             if deadline_expired(deadline) then {
@@ -452,6 +450,17 @@ given HttpServerBodyState {
                 self.framing = HttpServerBodyFraming.Closed();
                 return Result[Int].Error(connection_closed_error("read request body"));
             };
+            self.body_bytes_read += n;
+            if self.body_bytes_read > self.body_byte_limit then {
+                self.framing = HttpServerBodyFraming.Closed();
+                return Result[Int].Error(
+                    http_error(
+                        HttpErrorKind.BodyLimit(),
+                        "read request body",
+                        "request body exceeds configured limit",
+                    ),
+                );
+            };
             self.chunk_remaining -= n;
             if self.chunk_remaining == 0 then {
                 let terminator = make_bytes(2);
@@ -494,6 +503,7 @@ given HttpServerBodyState {
                             connection_closed_error("read request body"),
                         );
                     };
+                    self.body_bytes_read += n;
                     self.remaining -= n;
                     if self.remaining == 0 then {
                         self.complete = true;

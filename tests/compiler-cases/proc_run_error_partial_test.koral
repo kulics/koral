@@ -1,5 +1,5 @@
 // EXPECT: run_error_partial_ok
-// RunError.Timeout 携带死前读到的输出（2026-12-04 规范化）：run_output 到限
+// RunErrorKind.Timeout 携带死前读到的输出（2026-12-04 规范化）：run_output 到限
 // 后 partial stdout 非空（此前数据被扔、只剩 "timeout" 字符串可比对）；
 // run/run_output 的失败面统一 RunError（Other 有构造点、无裸字符串漏出）。
 
@@ -21,14 +21,11 @@ let main(): Int = {
         .Error(e) then {
             assert(e.message().contains("timeout:"), "timeout message names the program");
             if e is r: RunError then {
-                when r in {
-                    .Timeout(_, out, _err) then {
-                        assert(out.count() > 0, "partial stdout carried, got \(out.count()) bytes");
-                    },
-                    .Other(_, cause) then panic(
-                        "expected Timeout, got Other: \(cause.message())",
-                    ),
-                };
+                assert(r.kind() is .Timeout(), "timeout classification");
+                assert(r.program().count() > 0, "program accessor");
+                let out = r.partial_stdout().unwrap();
+                assert(out.count() > 0, "partial stdout carried, got \(out.count()) bytes");
+                assert(r.partial_stderr().is_some(), "partial stderr accessor");
             } else {
                 panic("run_output failure must be RunError");
             };

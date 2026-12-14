@@ -1,15 +1,23 @@
 // EXPECT: json_error_ok
-// JsonError 的载荷字段统一命名 `detail`（与 IoError.Other(detail) 同名）。
+// JsonError exposes diagnostic and position accessors while hiding storage.
 
-using "std/json" { JsonError };
+using "std/json" { JsonError, JsonValue };
 
 let main(): Int = {
-    let e = JsonError("bad token", 7);
-    assert(e.detail == "bad token", "detail field");
-    assert(e.position == 7, "position field");
-    assert(e.message().contains("7"), "message includes position");
-    assert(e.message().contains("bad token"), "message includes detail");
-    assert(e.to_string() == e.message(), "to_string matches message");
+    when JsonValue.parse("") in {
+        .Ok(_) then panic("empty input must fail"),
+        .Error(error) then {
+            if error is e: JsonError then {
+                assert(e.detail() == "unexpected end of input", "detail accessor");
+                assert(e.position() == 0, "position accessor");
+                assert(e.message().contains("0"), "message includes position");
+                assert(e.message().contains("unexpected end"), "message includes detail");
+                assert(e.to_string() == e.message(), "to_string matches message");
+            } else {
+                panic("parse failure must be JsonError");
+            };
+        },
+    };
 
     println("json_error_ok");
     return 0;

@@ -12,7 +12,7 @@ using "std/http" {
     HttpServerRequest,
     HttpStatus,
 };
-using "std/net" { TcpSocket, ToSocketAddr };
+using "std/net" { SocketAddr, TcpSocket, ToSocketAddr };
 using "std/tls" {
     TlsCertificate,
     TlsClientAuth,
@@ -165,17 +165,35 @@ private let read_headers_and_body(connection: TlsConnection[TcpSocket]): String 
     return out.borrow_slice((window) => String.from_bytes_lossy(window));
 };
 
+private let connect_with_ephemeral_cache(
+    addr: SocketAddr,
+    root: TlsCertificate,
+    identity: TlsIdentity,
+): TlsConnection[TcpSocket] = {
+    let cache = TlsSessionCache.new(max_entries = 2).expect(
+        "ephemeral TLS session cache",
+    );
+    return TlsConnector.from_config(
+        TlsClientConfig.new().with_root(root).with_client_identity(identity)
+            .with_session_cache(cache).with_alpn_protocols(
+                ["http/1.1"].to_frozen_list().as_slice(),
+            ),
+    ).connect(TcpSocket.connect(addr).unwrap(), "localhost", timeout = 5s).expect(
+        "live connection retains ephemeral cache",
+    );
+};
+
 let main(): Int = {
-    let certificate = TlsCertificate.from_pem(certificate_pem()).expect("parse test cert");
-    let root = TlsCertificate.from_pem(root_certificate_pem()).expect("parse test root");
-    let key = TlsPrivateKey.from_pem(private_key_pem()).expect("parse matching test key");
+    let certificate = TlsCertificate.from_pem(certificate_pem().as_bytes()).expect("parse test cert");
+    let root = TlsCertificate.from_pem(root_certificate_pem().as_bytes()).expect("parse test root");
+    let key = TlsPrivateKey.from_pem(private_key_pem().as_bytes()).expect("parse matching test key");
     let identity = TlsIdentity.new(certificate, key).expect(
         "validate TLS identity",
     ).with_chain_certificate(root);
     let roots = [root].to_frozen_list();
     let server = HttpServer.bind_tls_from_config(
         "127.0.0.1:0",
-        TlsServerConfig.new(identity).with_alpn(
+        TlsServerConfig.new(identity).with_alpn_protocols(
             ["http/1.1"].to_frozen_list().as_slice(),
         ).with_client_auth(
             TlsClientAuth.Required(TlsClientTrust.Roots(roots)),
@@ -203,7 +221,7 @@ let main(): Int = {
     sleep(10ms);
     let base_connector = TlsConnector.from_config(
         TlsClientConfig.new().with_root(root).with_client_identity(identity)
-            .with_alpn(["http/1.1"].to_frozen_list().as_slice()),
+            .with_alpn_protocols(["http/1.1"].to_frozen_list().as_slice()),
     );
     let initial = base_connector.connect(
         TcpSocket.connect(addr).unwrap(),
@@ -231,7 +249,7 @@ let main(): Int = {
     };
     let connector = TlsConnector.from_config(
         TlsClientConfig.new().with_root(root).with_client_identity(identity)
-            .with_session_cache(cache).with_alpn(
+            .with_session_cache(cache).with_alpn_protocols(
                 ["http/1.1"].to_frozen_list().as_slice(),
             ),
     );
@@ -253,7 +271,19 @@ let main(): Int = {
         read_headers_and_body(second).starts_with("HTTP/1.1 200 "),
         "resumed HTTPS response",
     );
+    cache.clear();
+    assert(cache.count() == 0, "cache clear during live connection");
     second.close(timeout = 2s).expect("close resumed HTTPS connection");
+    assert(cache.count() == 0, "late activity cannot repopulate cleared cache");
+
+    let live_after_cache_drop = connect_with_ephemeral_cache(addr, root, identity);
+    assert(
+        read_headers_and_body(live_after_cache_drop).starts_with("HTTP/1.1 200 "),
+        "ephemeral cache survives with live connection",
+    );
+    live_after_cache_drop.close(timeout = 2s).expect(
+        "close connection retained cache",
+    );
     server.shutdown(timeout = 5s).expect("shutdown HTTPS server");
     serving.wait().expect("join HTTPS server").expect("serve HTTPS server");
     let _ = stalled_handshake;

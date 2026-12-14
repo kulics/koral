@@ -144,13 +144,18 @@ given[W: Writer] MultipartWriter[W] {
     };
 };
 
-/// Prevent silently dropping an unfinished multipart stream.
+/// Flush already-rendered multipart bytes without generating a closing delimiter.
 given[W: Writer] MultipartWriter[W]: Drop {
-    /// Finish a still-live writer, panicking if no caller can receive failure.
+    /// Flush the wrapped Writer and panic if an unflushed write fails.
     drop(self): Void = {
         if self.state.failure.is_none() and not self.state.finished and self.state.inner.is_some(
         ) then {
-            self.finish().unwrap();
+            when self.inner_ref().flush() in {
+                .Ok(_) then {},
+                .Error(error) then panic(
+                    "MultipartWriter dropped with unflushed data: \(error.message())",
+                ),
+            };
         };
     };
 };

@@ -1,5 +1,5 @@
 using "std" { ... };
-using "std/io" { Reader, Writer };
+using "std/io" { ByteBuffer, Reader, Writer };
 /// A strict incremental RFC 8259 token and value decoder.
 public type mutable JsonDecoder[R: Reader](
     protected mutable inner: Option[R],
@@ -19,10 +19,10 @@ public type mutable JsonDecoder[R: Reader](
 given[R: Reader] JsonDecoder[R] {
     /// Decode RFC 8259 JSON using default limits.
     public new(from: R): JsonDecoder[R] =
-        JsonDecoder[R].with_options(from, JsonDecodeOptions.new());
+        JsonDecoder[R].new_with_options(from, JsonDecodeOptions.new());
 
     /// Decode RFC 8259 JSON using `options`.
-    public with_options(from: R, options: JsonDecodeOptions): JsonDecoder[R] =
+    public new_with_options(from: R, options: JsonDecodeOptions): JsonDecoder[R] =
         JsonDecoder[R](
             Option[R].Some(from),
             options,
@@ -269,6 +269,61 @@ given[R: Reader] JsonDecoder[R] {
         return Result[Void].Ok({});
     };
 
+    protected current_character(self): Result[String] = {
+        let b0 = when self.peek_offset(0) or return in {
+            .Some(byte) then byte,
+            .None() then return Result[String].Error(
+                self.json_failure("unexpected end of input", self.source_position),
+            ),
+        };
+        let width = if b0 < UInt8(128) then 1
+        else if b0 >= UInt8(194) and b0 <= UInt8(223) then 2
+        else if b0 >= UInt8(224) and b0 <= UInt8(239) then 3
+        else if b0 >= UInt8(240) and b0 <= UInt8(244) then 4
+        else return Result[String].Error(
+            self.json_failure("invalid UTF-8 sequence", self.source_position),
+        );
+        let bytes = List[UInt8].new(capacity = width);
+        bytes.push(b0);
+        for i in 1..<width then {
+            when self.peek_offset(i) or return in {
+                .Some(byte) then {
+                    let valid = if byte < UInt8(128) or byte > UInt8(191) then {
+                        false
+                    } else if i == 1 and b0 == UInt8(224) then {
+                        byte >= UInt8(160)
+                    } else if i == 1 and b0 == UInt8(237) then {
+                        byte <= UInt8(159)
+                    } else if i == 1 and b0 == UInt8(240) then {
+                        byte >= UInt8(144)
+                    } else if i == 1 and b0 == UInt8(244) then {
+                        byte <= UInt8(143)
+                    } else {
+                        true
+                    };
+                    if not valid then {
+                        return Result[String].Error(
+                            self.json_failure(
+                                "invalid UTF-8 sequence",
+                                self.source_position + i,
+                            ),
+                        );
+                    };
+                    bytes.push(byte);
+                },
+                .None() then return Result[String].Error(
+                    self.json_failure("invalid UTF-8 sequence", self.source_position + i),
+                ),
+            };
+        };
+        return when String.from_bytes(bytes.into_slice()) in {
+            .Ok(value) then Result[String].Ok(value),
+            .Error(_) then Result[String].Error(
+                self.json_failure("invalid UTF-8 sequence", self.source_position),
+            ),
+        };
+    };
+
     protected parse_string(self): Result[String] = {
         let opening = self.consume() or return;
         if opening != '"' then {
@@ -314,6 +369,7 @@ given[R: Reader] JsonDecoder[R] {
                         ),
                     ),
                 };
+                let escaped_character = self.current_character() or return;
                 let _ = self.consume() or return;
                 if escaped == '"' or escaped == '\\' or escaped == '/' then {
                     out.push(escaped);
@@ -362,7 +418,10 @@ given[R: Reader] JsonDecoder[R] {
                     };
                 } else {
                     return Result[String].Error(
-                        self.json_failure("invalid escape sequence", escape_at),
+                        self.json_failure(
+                            "invalid escape sequence '\\" + escaped_character + "'",
+                            escape_at,
+                        ),
                     );
                 };
                 self.append_string_byte(out) or return;
@@ -474,12 +533,12 @@ given[R: Reader] JsonDecoder[R] {
         let parsed = unsafe {
             __koral_parse_float64(text.borrow_ptr(), UInt(text.count()))
         };
-        return when JsonNumber.from_float(parsed) in {
-            .Ok(value) then Result[JsonNumber].Ok(value),
-            .Error(_) then Result[JsonNumber].Error(
+        if parsed.is_nan() or parsed.is_inf() then {
+            return Result[JsonNumber].Error(
                 self.json_failure("number is not finite", start),
-            ),
+            );
         };
+        return Result[JsonNumber].Ok(JsonNumber.from_float(parsed));
     };
 
     protected complete_scalar_value(self): Void = {
@@ -593,8 +652,12 @@ given[R: Reader] JsonDecoder[R] {
             self.complete_scalar_value();
             return Result[JsonToken].Ok(JsonToken.Number(value));
         };
+        let detail = self.current_character() or return;
         return Result[JsonToken].Error(
-            self.json_failure("unexpected character", self.source_position),
+            self.json_failure(
+                "unexpected character '\(detail)'",
+                self.source_position,
+            ),
         );
     };
 
@@ -728,9 +791,10 @@ given[R: Reader] JsonDecoder[R] {
                         );
                     };
                     if byte.unwrap() != '"' then {
+                        let detail = self.current_character() or return;
                         return Result[Option[JsonToken]].Error(
                             self.json_failure(
-                                "expected object field",
+                                "expected '\"', found '\(detail)'",
                                 self.source_position,
                             ),
                         );
@@ -901,6 +965,23 @@ given[R: Reader] JsonDecoder[R] {
             let _ = self.next() or return;
         };
         return Result[Void].Ok({});
+    };
+};
+
+/// Parse complete JSON values with explicit decoder resource ceilings.
+given JsonValue {
+    /// Parse one complete RFC 8259 value using caller-selected decoder limits.
+    public parse_with_options(
+        s: String,
+        options: JsonDecodeOptions,
+    ): Result[JsonValue] = {
+        let decoder = JsonDecoder[ByteBuffer].new_with_options(
+            ByteBuffer.from_string(s),
+            options,
+        );
+        let value = decoder.decode_value() or return;
+        decoder.finish() or return;
+        return Result[JsonValue].Ok(value);
     };
 };
 

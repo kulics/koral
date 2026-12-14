@@ -1,7 +1,7 @@
 // EXPECT: log encoding ok
 // EXPECT: log filtering ok
 // EXPECT: log shared sink ok
-// EXPECT: log error propagation ok
+// EXPECT: log failure handling ok
 
 using "std" { ... };
 using "std/async" { run_parallel_task };
@@ -72,10 +72,8 @@ let main(): Int = {
     if filtered_logger.is_enabled(LogLevel.Debug()) then {
         assert(false, "disabled branch must skip field snapshot work");
     };
-    filtered_logger.log(LogLevel.Debug(), "hidden", Dict[String, LogValue].new()).unwrap(
-    );
-    filtered_logger.log(LogLevel.Error(), "visible", Dict[String, LogValue].new()).unwrap(
-    );
+    filtered_logger.log(LogLevel.Debug(), "hidden", Dict[String, LogValue].new());
+    filtered_logger.log(LogLevel.Error(), "visible", Dict[String, LogValue].new());
     let filtered_text = filtered_storage.try_to_string().unwrap();
     assert(not filtered_text.contains("hidden"), "minimum level filters");
     assert(
@@ -88,7 +86,7 @@ let main(): Int = {
         LogLevel.Debug(),
         "stderr filtered",
         Dict[String, LogValue].new(),
-    ).unwrap();
+    );
 
     let filtered_failure = Logger.new(
         JsonLineLogSink[TestLogWriter].new(
@@ -100,14 +98,15 @@ let main(): Int = {
         LogLevel.Info(),
         "must not serialize or write",
         Dict[String, LogValue].new(),
-    ).unwrap();
+    );
+    filtered_failure.log(
+        LogLevel.Warn(),
+        "enabled event reaches sink silently",
+        Dict[String, LogValue].new(),
+    );
     assert(
-        filtered_failure.log(
-            LogLevel.Warn(),
-            "enabled event reaches sink",
-            Dict[String, LogValue].new(),
-        ).unwrap_error().message() == "log write failed",
-        "enabled event retains sink failure",
+        filtered_failure.is_enabled(LogLevel.Warn()),
+        "enabled logging remains best-effort",
     );
     println("log filtering ok");
 
@@ -122,7 +121,7 @@ let main(): Int = {
                 let task_fields = Dict[String, LogValue].new();
                 task_fields.insert("worker", LogValue.String("left"));
                 task_fields.insert("sequence", LogValue.Int(Int64(index)));
-                shared_logger.log(LogLevel.Info(), "shared", task_fields).unwrap();
+                shared_logger.log(LogLevel.Info(), "shared", task_fields);
             };
         },
     );
@@ -132,7 +131,7 @@ let main(): Int = {
                 let task_fields = Dict[String, LogValue].new();
                 task_fields.insert("worker", LogValue.String("right"));
                 task_fields.insert("sequence", LogValue.Int(Int64(index)));
-                shared_logger.log(LogLevel.Info(), "shared", task_fields).unwrap();
+                shared_logger.log(LogLevel.Info(), "shared", task_fields);
             };
         },
     );
@@ -169,15 +168,31 @@ let main(): Int = {
         ),
         level = LogLevel.Info(),
     );
-    let propagated = failing_logger.log(
+    failing_logger.log(
         LogLevel.Info(),
         "failed",
         Dict[String, LogValue].new(),
     );
     assert(
-        propagated.unwrap_error().message() == "log write failed",
-        "logger propagates sink error",
+        failing_storage.try_to_string().unwrap().is_empty(),
+        "logger silently ignores sink failure",
     );
-    println("log error propagation ok");
+    let flush_storage = ByteBuffer.new();
+    let flush_failing_logger = Logger.new(
+        JsonLineLogSink[TestLogWriter].new(
+            TestLogWriter(flush_storage, 4096, false, true),
+        ),
+        level = LogLevel.Info(),
+    );
+    flush_failing_logger.log(
+        LogLevel.Info(),
+        "flush failed",
+        Dict[String, LogValue].new(),
+    );
+    assert(
+        flush_storage.try_to_string().unwrap().contains("\"event\":\"flush failed\""),
+        "logger silently ignores flush failure after the write",
+    );
+    println("log failure handling ok");
     return 0;
 };

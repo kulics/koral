@@ -28,7 +28,7 @@ type CryptoFailingReader();
 
 given CryptoFailingReader: Reader {
     public read(self, into: []mutable UInt8 =): Result[Int] =
-        Result[Int].Error(IoError.Other("crypto reader failed"));
+        Result[Int].Error(IoError.other("crypto reader failed"));
 };
 
 let bytes(text: String): List[UInt8] = {
@@ -49,7 +49,7 @@ let hash_bytes(input: List[UInt8]): String =
     input.borrow_slice((window) => sha256(window).to_hex());
 
 let hash_reader(input: List[UInt8], chunk: Int): Result[Digest] =
-    sha256_reader(CryptoShortReader(input, 0, chunk));
+    sha256_from_reader(CryptoShortReader(input, 0, chunk));
 
 let main(): Int = {
     let empty = sha256("".as_bytes()).to_hex();
@@ -101,10 +101,10 @@ let main(): Int = {
         );
     };
     assert(
-        sha256_reader(CryptoShortReader(List[UInt8].new(), 0, 1)).unwrap().to_hex() == empty,
+        sha256_from_reader(CryptoShortReader(List[UInt8].new(), 0, 1)).unwrap().to_hex() == empty,
         "empty short reader",
     );
-    when sha256_reader(CryptoFailingReader()) in {
+    when sha256_from_reader(CryptoFailingReader()) in {
         .Ok(_) then assert(false, "failing reader was accepted"),
         .Error(error) then assert(
             error.message() == "crypto reader failed",
@@ -115,7 +115,7 @@ let main(): Int = {
 
     let hmac_case_1_key = repeated(UInt8(11), 20);
     let hmac_case_1 = hmac_case_1_key.borrow_slice(
-        (key) => hmac_sha256(key, "Hi There".as_bytes()).to_hex(),
+        (key) => hmac_sha256(key, message = "Hi There".as_bytes()).to_hex(),
     );
     assert(
         hmac_case_1 == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
@@ -124,12 +124,15 @@ let main(): Int = {
     assert(
         hmac_sha256(
             "key".as_bytes(),
-            "The quick brown fox jumps over the lazy dog".as_bytes(),
+            message = "The quick brown fox jumps over the lazy dog".as_bytes(),
         ).to_hex() == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
         "RFC 4231 common HMAC vector",
     );
     assert(
-        hmac_sha256("Jefe".as_bytes(), "what do ya want for nothing?".as_bytes()).to_hex(
+        hmac_sha256(
+            "Jefe".as_bytes(),
+            message = "what do ya want for nothing?".as_bytes(),
+        ).to_hex(
         ) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
         "RFC 4231 HMAC case 2",
     );

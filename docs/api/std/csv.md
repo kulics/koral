@@ -15,8 +15,14 @@ Import the module with `using "std/csv" { ... };`.
 /// blank lines skipped, quoting strict -- the message says which and where).
 public let parse_csv(s: String): Result[List[List[String]]];
 
+/// Parse CSV text with caller-selected dialect and resource ceilings.
+public let parse_csv_with_options(s: String, options: CsvReadOptions): Result[List[List[String]]];
+
 /// Render rows as RFC 4180-style comma-separated records.
 public let to_csv(rows: []List[String]): String;
+
+/// Render CSV rows with caller-selected dialect and resource ceilings.
+public let to_csv_with_options(rows: []List[String], options: CsvWriteOptions): Result[String];
 ```
 
 ## Traits
@@ -25,7 +31,7 @@ public let to_csv(rows: []List[String]): String;
 ## Types
 ```koral
 /// A CSV decoding failure at an input byte offset.
-public type sendable CsvError(public detail: String, public position: Int);
+public type sendable CsvError;
 
 /// The punctuation and record terminator used by a CSV stream.
 public type sendable CsvDialect;
@@ -45,6 +51,14 @@ public type mutable CsvWriter[W: Writer];
 
 ## Given Implementations
 ```koral
+/// Inspect CSV decoding diagnostics.
+given CsvError {
+    /// Return the parser diagnostic.
+    public detail(self): String;
+    /// Return the input byte offset.
+    public position(self): Int;
+};
+
 /// Exposes CsvError through the standard error surface.
 given CsvError: Error {
     /// Return the parser diagnostic.
@@ -64,12 +78,14 @@ given[R: Reader] CsvReader[R] {
     /// Wrap a byte reader with the standard CSV dialect and unlimited ceilings.
     public new(from: R): CsvReader[R];
     /// Wrap a byte reader with explicit dialect and resource ceilings.
-    public with_options(from: R, options: CsvReadOptions): CsvReader[R];
+    public new_with_options(from: R, options: CsvReadOptions): CsvReader[R];
     /// Return the original UTF-8 byte position consumed from the source.
     public position(self): Int;
-    /// Return the wrapped reader. Any internally buffered unread bytes are not
-    /// pushed back into the underlying stream.
-    public into_inner(self): R;
+    /// Return the wrapped reader when the CSV wrapper has no buffered state.
+    public into_inner(self): Result[R];
+    /// Return the wrapped reader and bytes retained for an incomplete record
+    /// or read-ahead. The returned bytes precede the reader's next byte.
+    public into_parts(self): Pair[R, List[UInt8]];
     /// Read and decode the next logical CSV record, or `None` at clean EOF.
     public next_record(self): Result[Option[List[String]]];
     /// Consume through clean EOF, validating records that the caller did not read.
@@ -81,7 +97,7 @@ given[W: Writer] CsvWriter[W] {
     /// Wrap a byte writer with the standard CSV dialect and unlimited ceilings.
     public new(into: W): CsvWriter[W];
     /// Wrap a byte writer with explicit dialect and resource ceilings.
-    public with_options(into: W, options: CsvWriteOptions): CsvWriter[W];
+    public new_with_options(into: W, options: CsvWriteOptions): CsvWriter[W];
     /// Return the number of encoded UTF-8 bytes accepted by the wrapped Writer.
     public position(self): Int;
     /// Encode and write one complete record.

@@ -15,24 +15,68 @@ given HttpMethod: Parseable {
             return Result[HttpMethod].Error("invalid HTTP method token");
         };
         return Result[HttpMethod].Ok(
-            if text == "GET" then HttpMethod.Get()
-            else if text == "HEAD" then HttpMethod.Head()
-            else if text == "POST" then HttpMethod.Post()
-            else if text == "PUT" then HttpMethod.Put()
-            else if text == "DELETE" then HttpMethod.Delete()
-            else if text == "CONNECT" then HttpMethod.Connect()
-            else if text == "OPTIONS" then HttpMethod.Options()
-            else if text == "TRACE" then HttpMethod.Trace()
-            else if text == "PATCH" then HttpMethod.Patch()
-            else HttpMethod.Extension(text),
+            HttpMethod(
+                if text == "GET" then HttpMethodValue.Get()
+                else if text == "HEAD" then HttpMethodValue.Head()
+                else if text == "POST" then HttpMethodValue.Post()
+                else if text == "PUT" then HttpMethodValue.Put()
+                else if text == "DELETE" then HttpMethodValue.Delete()
+                else if text == "CONNECT" then HttpMethodValue.Connect()
+                else if text == "OPTIONS" then HttpMethodValue.Options()
+                else if text == "TRACE" then HttpMethodValue.Trace()
+                else if text == "PATCH" then HttpMethodValue.Patch()
+                else HttpMethodValue.Extension(text),
+            ),
         );
+    };
+};
+
+/// Construct validated request methods without exposing their representation.
+given HttpMethod {
+    /// Construct the `GET` method.
+    public get(): HttpMethod = HttpMethod(HttpMethodValue.Get());
+    /// Construct the `HEAD` method.
+    public head(): HttpMethod = HttpMethod(HttpMethodValue.Head());
+    /// Construct the `POST` method.
+    public post(): HttpMethod = HttpMethod(HttpMethodValue.Post());
+    /// Construct the `PUT` method.
+    public put(): HttpMethod = HttpMethod(HttpMethodValue.Put());
+    /// Construct the `DELETE` method.
+    public delete(): HttpMethod = HttpMethod(HttpMethodValue.Delete());
+    /// Construct the `CONNECT` method.
+    public connect(): HttpMethod = HttpMethod(HttpMethodValue.Connect());
+    /// Construct the `OPTIONS` method.
+    public options(): HttpMethod = HttpMethod(HttpMethodValue.Options());
+    /// Construct the `TRACE` method.
+    public trace(): HttpMethod = HttpMethod(HttpMethodValue.Trace());
+    /// Construct the `PATCH` method.
+    public patch(): HttpMethod = HttpMethod(HttpMethodValue.Patch());
+
+    /// Return the stable category without exposing extension storage.
+    public kind(self): HttpMethodKind = when self.value in {
+        .Get() then HttpMethodKind.Get(),
+        .Head() then HttpMethodKind.Head(),
+        .Post() then HttpMethodKind.Post(),
+        .Put() then HttpMethodKind.Put(),
+        .Delete() then HttpMethodKind.Delete(),
+        .Connect() then HttpMethodKind.Connect(),
+        .Options() then HttpMethodKind.Options(),
+        .Trace() then HttpMethodKind.Trace(),
+        .Patch() then HttpMethodKind.Patch(),
+        .Extension(_) then HttpMethodKind.Extension(),
+    };
+
+    /// Return the extension token for an extension method.
+    public extension(self): Option[String] = when self.value in {
+        .Extension(value) then Option[String].Some(value),
+        _ then Option[String].None(),
     };
 };
 
 /// Render request methods as protocol tokens.
 given HttpMethod: ToString {
     /// Render the method exactly as it appears on the request line.
-    public to_string(self): String = when self in {
+    public to_string(self): String = when self.value in {
         .Get() then "GET",
         .Head() then "HEAD",
         .Post() then "POST",
@@ -143,7 +187,9 @@ given HttpHeaders {
             return Result[Void].Error("invalid HTTP header name");
         };
         if not valid_header_value(value) then {
-            return Result[Void].Error("HTTP header value contains CR or LF");
+            return Result[Void].Error(
+                "HTTP header value contains a control or non-Latin-1 rune",
+            );
         };
         self.remove(name);
         self.entries.push(Pair[String, String](name, value));
@@ -156,7 +202,9 @@ given HttpHeaders {
             return Result[Void].Error("invalid HTTP header name");
         };
         if not valid_header_value(value) then {
-            return Result[Void].Error("HTTP header value contains CR or LF");
+            return Result[Void].Error(
+                "HTTP header value contains a control or non-Latin-1 rune",
+            );
         };
         self.entries.push(Pair[String, String](name, value));
         return Result[Void].Ok({});

@@ -28,6 +28,9 @@ given[W: Writer] JsonEncoder[W] {
         .None() then panic("JsonEncoder: inner already taken"),
     };
 
+    /// Return the number of UTF-8 bytes accepted by the wrapped Writer.
+    public position(self): Int = self.output_position;
+
     protected remember_failure(self, error: Error): Error = {
         self.failure = Option[JsonFailure].Some(JsonFailure(error));
         return error;
@@ -228,7 +231,7 @@ given[W: Writer] JsonEncoder[W] {
         };
     };
 
-    protected write_value_inner(self, value: JsonValue): Result[Void] = {
+    protected encode_value_inner(self, value: JsonValue): Result[Void] = {
         return when value in {
             .Null() then self.write_token(JsonToken.Null()),
             .Bool(item) then self.write_token(JsonToken.Bool(item)),
@@ -237,7 +240,7 @@ given[W: Writer] JsonEncoder[W] {
             .Array(items) then {
                 self.write_token(JsonToken.ArrayStart()) or return;
                 for item in items then {
-                    self.write_value_inner(item) or return;
+                    self.encode_value_inner(item) or return;
                 };
                 self.write_token(JsonToken.ArrayEnd())
             },
@@ -250,7 +253,7 @@ given[W: Writer] JsonEncoder[W] {
                 keys.sort();
                 for key in keys then {
                     self.write_token(JsonToken.Field(key)) or return;
-                    self.write_value_inner(entries[key]) or return;
+                    self.encode_value_inner(entries[key]) or return;
                 };
                 self.write_token(JsonToken.ObjectEnd())
             },
@@ -258,8 +261,8 @@ given[W: Writer] JsonEncoder[W] {
     };
 
     /// Encode one complete `JsonValue` using canonical compact object order.
-    public write_value(self, value: JsonValue): Result[Void] =
-        self.write_value_inner(value);
+    public encode_value(self, value: JsonValue): Result[Void] =
+        self.encode_value_inner(value);
 
     /// Verify one complete root value and flush the wrapped Writer. Repeated
     /// successful calls are harmless.
@@ -298,10 +301,15 @@ given[W: Writer] JsonEncoder[W] {
 /// Prevent silently dropping an incomplete or unflushed JSON encoder.
 given[W: Writer] JsonEncoder[W]: Drop {
 
-    /// Finish on drop, panicking when no caller remains to receive a failure.
+    /// Flush already-rendered bytes without finalizing an incomplete value.
     drop(self): Void = {
         if self.failure is .None() and not self.finished and self.inner is .Some(_) then {
-            self.finish().unwrap();
+            when self.inner_ref().flush() in {
+                .Ok(_) then {},
+                .Error(error) then panic(
+                    "JsonEncoder dropped with unflushed data: \(error.message())",
+                ),
+            };
         };
     };
 };

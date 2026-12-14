@@ -41,7 +41,7 @@ type FailingHexWriter();
 
 given FailingHexWriter: Writer {
     public write(self, from: []UInt8 =): Result[Int] =
-        Result[Int].Error(IoError.Other("hex sink failed"));
+        Result[Int].Error(IoError.other("hex sink failed"));
 
     public flush(self): Result[Void] = Result[Void].Ok({});
 };
@@ -82,7 +82,7 @@ let main(): Int = {
             TinyHexReader(text_bytes(encoded), 0, length % 6 + 1),
         );
         let decoded = decoder.read_all().unwrap();
-        assert(decoded == source, "stream round trip");
+        assert(decoded.to_list() == source, "stream round trip");
     };
     println("hex stream ok");
 
@@ -116,6 +116,31 @@ let main(): Int = {
         .Ok(_) then assert(false, "terminal hex error hidden"),
         .Error(e) then assert(e.message().contains("offset 3"), "deferred hex error"),
     };
+    assert(prefix.into_inner().is_error(), "hex pending nibble blocks inner");
+    let prefix_parts = prefix.into_parts();
+    assert(prefix_parts.second == text_bytes("0"), "hex parts recover high nibble");
+    assert(prefix_parts.first.read_all().unwrap().count() == 0, "hex parts reader");
+    let recovery = HexDecoder[TinyHexReader].new(
+        TinyHexReader(text_bytes("00g0TAIL"), 0, 8),
+    );
+    let recovery_buffer = make_bytes(8);
+    assert(
+        recovery.read(into = recovery_buffer).unwrap() == 1,
+        "hex valid prefix before read-ahead error",
+    );
+    when recovery.read(into = recovery_buffer) in {
+        .Ok(_) then assert(false, "hex remembered error hidden"),
+        .Error(e) then assert(
+            e.message().contains("offset 2"),
+            "hex remembered error position",
+        ),
+    };
+    let recovery_parts = recovery.into_parts();
+    assert(
+        recovery_parts.second == text_bytes("g0TAIL"),
+        "hex parts recover invalid pair and read-ahead",
+    );
+    assert(recovery_parts.first.read_all().unwrap().count() == 0, "hex recovery EOF");
     let failed_encoder = HexEncoder[FailingHexWriter].new(FailingHexWriter());
     assert(failed_encoder.write(from = "a".as_bytes()).is_error(), "hex write failure");
     assert(failed_encoder.flush().is_error(), "hex flush remembers failure");

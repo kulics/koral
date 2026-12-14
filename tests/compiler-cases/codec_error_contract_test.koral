@@ -5,29 +5,16 @@ using "std/base64" { Base64Error, decode_base64 };
 using "std/csv" { CsvError, parse_csv };
 using "std/hex" { HexError, decode_hex };
 using "std/json" { JsonError, JsonValue };
-using "std/url" { UrlError, percent_decode };
+using "std/url" { UrlError, decode_percent };
 
 let main(): Int = {
-    let b64 = Base64Error("bad", 4);
-    let csv = CsvError("bad", 5);
-    let hex = HexError("bad", 6);
-    let json = JsonError("bad", 7);
-    let url = UrlError("bad", 8);
-    assert(b64.detail == "bad" and b64.position == 4, "base64 fields");
-    assert(csv.detail == "bad" and csv.position == 5, "csv fields");
-    assert(hex.detail == "bad" and hex.position == 6, "hex fields");
-    assert(json.detail == "bad" and json.position == 7, "json fields");
-    assert(url.detail == "bad" and url.position == 8, "url fields");
-    assert(b64.source().is_none(), "base64 source");
-    assert(csv.source().is_none(), "csv source");
-    assert(hex.source().is_none(), "hex source");
-    assert(json.source().is_none(), "json source");
-    assert(url.source().is_none(), "url source");
     when decode_base64("!") in {
         .Ok(_) then assert(false, "base64 accepted"),
         .Error(e) then {
             if e is concrete: Base64Error then {
-                assert(concrete.position == 1, "base64 length position");
+                assert(concrete.position() == 1, "base64 length position");
+                assert(concrete.detail().count() > 0, "base64 detail");
+                assert(concrete.source().is_none(), "base64 source");
             } else {
                 assert(false, "base64 error type");
             };
@@ -37,7 +24,9 @@ let main(): Int = {
         .Ok(_) then assert(false, "csv accepted"),
         .Error(e) then {
             if e is concrete: CsvError then {
-                assert(concrete.position == 2, "csv eof position");
+                assert(concrete.position() == 2, "csv eof position");
+                assert(concrete.detail().count() > 0, "csv detail");
+                assert(concrete.source().is_none(), "csv source");
             } else {
                 assert(false, "csv error type");
             };
@@ -47,7 +36,9 @@ let main(): Int = {
         .Ok(_) then assert(false, "hex accepted"),
         .Error(e) then {
             if e is concrete: HexError then {
-                assert(concrete.position == 0, "hex digit position");
+                assert(concrete.position() == 0, "hex digit position");
+                assert(concrete.detail().count() > 0, "hex detail");
+                assert(concrete.source().is_none(), "hex source");
             } else {
                 assert(false, "hex error type");
             };
@@ -55,13 +46,23 @@ let main(): Int = {
     };
     when JsonValue.parse("{") in {
         .Ok(_) then assert(false, "json accepted"),
-        .Error(e) then assert(e is JsonError, "json error type"),
+        .Error(e) then {
+            if e is concrete: JsonError then {
+                assert(concrete.position() == 1, "json eof position");
+                assert(concrete.detail().count() > 0, "json detail");
+                assert(concrete.source().is_none(), "json source");
+            } else {
+                assert(false, "json error type");
+            };
+        },
     };
-    when percent_decode("x%FF") in {
+    when decode_percent("x%FF") in {
         .Ok(_) then assert(false, "url accepted"),
         .Error(e) then {
             if e is concrete: UrlError then {
-                assert(concrete.position == 1, "url utf8 position");
+                assert(concrete.position() == 1, "url utf8 position");
+                assert(concrete.detail().count() > 0, "url detail");
+                assert(concrete.source().is_none(), "url source");
             } else {
                 assert(false, "url error type");
             };

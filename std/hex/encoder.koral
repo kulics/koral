@@ -5,8 +5,7 @@ public type mutable HexEncoder[W: Writer](
     protected mutable inner: Option[W],
     protected mutable source_position: Int,
     protected mutable finished: Bool,
-    protected mutable failed: Bool,
-    protected mutable failure_detail: String,
+    protected mutable failure: Option[HexFailure],
 );
 
 /// Creates HexEncoder values.
@@ -14,7 +13,7 @@ given[W: Writer] HexEncoder[W] {
 
     /// Wrap a Writer and emit two lowercase hexadecimal characters per byte.
     public new(into: W): HexEncoder[W] =
-        HexEncoder[W](Option[W].Some(into), 0, false, false, "");
+        HexEncoder[W](Option[W].Some(into), 0, false, Option[HexFailure].None());
 
     protected inner_ref(self): W = when self.inner in {
         .Some(inner) then inner,
@@ -25,21 +24,24 @@ given[W: Writer] HexEncoder[W] {
     public position(self): Int = self.source_position;
 
     protected remember_failure(self, error: Error): Void = {
-        self.failed = true;
-        self.failure_detail = error.message();
+        self.failure = Option[HexFailure].Some(HexFailure(error));
     };
 
     protected failure_error(self, fallback: String): Error =
-        IoError.Other(
-            if self.failure_detail.count() > 0 then self.failure_detail else fallback,
-        );
+        when self.failure in {
+            .Some(failure) then failure.error,
+            .None() then IoError.other(fallback),
+        };
 
     /// Flush the wrapped Writer. Repeated successful calls are harmless.
     public finish(self): Result[Void] = {
-        if self.failed then {
+        if self.failure is .Some(_) then {
             return Result[Void].Error(
                 self.failure_error("HexEncoder: finish after error"),
             );
+        };
+        if self.finished then {
+            return Result[Void].Ok({});
         };
         self.inner_ref().flush() or let e in {
             self.remember_failure(e);
@@ -63,13 +65,13 @@ given[W: Writer] HexEncoder[W]: Writer {
 
     /// Encode original bytes; the returned count is not the encoded byte count.
     public write(self, from: []UInt8 =): Result[Int] = {
-        if self.failed then {
+        if self.failure is .Some(_) then {
             return Result[Int].Error(
                 self.failure_error("HexEncoder: write after error"),
             );
         };
         if self.finished then {
-            return Result[Int].Error(IoError.Other("HexEncoder: write after finish"));
+            return Result[Int].Error(IoError.other("HexEncoder: write after finish"));
         };
         let encoded = make_byte_list(from.count() * 2);
         for i in 0..<from.count() then {
@@ -87,7 +89,7 @@ given[W: Writer] HexEncoder[W]: Writer {
 
     /// Flush the wrapped Writer.
     public flush(self): Result[Void] = {
-        if self.failed then {
+        if self.failure is .Some(_) then {
             return Result[Void].Error(
                 self.failure_error("HexEncoder: flush after error"),
             );
@@ -100,10 +102,15 @@ given[W: Writer] HexEncoder[W]: Writer {
 /// pending codec state.
 given[W: Writer] HexEncoder[W]: Drop {
 
-    /// Flush the wrapped Writer when the encoder was not already finished.
+    /// Flush already-encoded bytes without generating additional output.
     drop(self): Void = {
-        if not self.failed and not self.finished and self.inner is .Some(_) then {
-            self.finish().unwrap();
+        if self.failure is .None() and not self.finished and self.inner is .Some(_) then {
+            when self.inner_ref().flush() in {
+                .Ok(_) then {},
+                .Error(error) then panic(
+                    "HexEncoder dropped with unflushed data: \(error.message())",
+                ),
+            };
         };
     };
 };
