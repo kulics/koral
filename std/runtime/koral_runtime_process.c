@@ -410,7 +410,7 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
         wchar_t* wpathext = koral_win_environment_value(envp, "PATHEXT");
         if (!wpathext || !wpathext[0]) {
             free(wpathext);
-            wpathext = koral_win_wcsdup(L".COM;.EXE;.BAT;.CMD");
+            wpathext = __koral_win_wcsdup(L".COM;.EXE;.BAT;.CMD");
         }
         if (!wpathext) {
             free(wname);
@@ -435,7 +435,7 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
     wchar_t* wpathext = koral_win_environment_value(envp, "PATHEXT");
     if (!wpathext || !wpathext[0]) {
         free(wpathext);
-        wpathext = koral_win_wcsdup(L".COM;.EXE;.BAT;.CMD");
+        wpathext = __koral_win_wcsdup(L".COM;.EXE;.BAT;.CMD");
     }
     if (!wpathext) {
         free(wpath);
@@ -692,7 +692,7 @@ static HANDLE koral_process_handle_peek(DWORD pid) {
     return result;
 }
 
-static HANDLE koral_process_handle_duplicate(DWORD pid) {
+HANDLE __koral_process_handle_duplicate(DWORD pid) {
     if (pid == 0) return NULL;
     HANDLE duplicate = NULL;
     AcquireSRWLockShared(&g_koral_process_handle_lock);
@@ -1248,7 +1248,7 @@ int32_t __koral_spawn(
         for (int i = 0; i < envc; i++) {
             // WTF-8, not strict UTF-8: the byte-faithful raw env face can
             // carry a lone-surrogate entry into the child's block unchanged.
-            wchar_t* wentry = koral_wtf8_to_wide((const char*)envp[i]);
+            wchar_t* wentry = __koral_utf8_to_wide((const char*)envp[i]);
             if (!wentry) {
                 free(wcmdline);
                 free(wprogram);
@@ -1270,7 +1270,7 @@ int32_t __koral_spawn(
         for (int i = 0; i < envc; i++) {
             // WTF-8, not strict UTF-8: the byte-faithful raw env face can
             // carry a lone-surrogate entry into the child's block unchanged.
-            wchar_t* wentry = koral_wtf8_to_wide((const char*)envp[i]);
+            wchar_t* wentry = __koral_utf8_to_wide((const char*)envp[i]);
             if (!wentry) {
                 free(env_block);
                 free(wcmdline);
@@ -1355,21 +1355,23 @@ int32_t __koral_spawn(
             __koral_win_record_error(ERROR_FILE_NOT_FOUND);
             domain = KORAL_SYSTEM_ERROR_DOMAIN_WIN32;
         } else if (domain == KORAL_SYSTEM_ERROR_DOMAIN_ERRNO) {
+            int32_t code = __koral_errno_snapshot_code();
             win_spawn_code =
-                (s_errno_last_error == ENOENT) ? -2
-              : (s_errno_last_error == EACCES || s_errno_last_error == EPERM) ? -3
+                (code == ENOENT) ? -2
+              : (code == EACCES || code == EPERM) ? -3
               : -1;
         } else if (domain == KORAL_SYSTEM_ERROR_DOMAIN_WIN32) {
+            DWORD code = __koral_win32_snapshot_code();
             win_spawn_code =
-                (s_win32_last_error == ERROR_FILE_NOT_FOUND
-                 || s_win32_last_error == ERROR_PATH_NOT_FOUND) ? -2
-              : (s_win32_last_error == ERROR_ACCESS_DENIED) ? -3
+                (code == ERROR_FILE_NOT_FOUND
+                 || code == ERROR_PATH_NOT_FOUND) ? -2
+              : (code == ERROR_ACCESS_DENIED) ? -3
               : -1;
         }
         if (domain == KORAL_SYSTEM_ERROR_DOMAIN_WIN32
                 && win_spawn_code == -1
-                && (s_win32_last_error == ERROR_FILE_NOT_FOUND
-                    || s_win32_last_error == ERROR_PATH_NOT_FOUND)) {
+                && (__koral_win32_snapshot_code() == ERROR_FILE_NOT_FOUND
+                    || __koral_win32_snapshot_code() == ERROR_PATH_NOT_FOUND)) {
             win_spawn_code = -2;
         }
         free(wcmdline);

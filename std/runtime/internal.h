@@ -38,6 +38,7 @@
 #include <net/if.h>
 #include <poll.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <pthread.h>
 #if defined(__linux__)
 #include <sys/epoll.h>
@@ -146,6 +147,10 @@ void __koral_system_error_record_resolver(int32_t code, const char* detail);
 void __koral_win_record_error(DWORD code);
 void __koral_winsock_record_error(DWORD code);
 wchar_t* __koral_utf8_to_wide(const char* text);
+char* __koral_wide_to_utf8(const wchar_t* text);
+wchar_t* __koral_win_wcsdup(const wchar_t* text);
+int32_t __koral_errno_snapshot_code(void);
+DWORD __koral_win32_snapshot_code(void);
 #endif
 
 uint64_t __koral_now_ms(void);
@@ -174,6 +179,7 @@ void __koral_group_poller_poll(__koral_Group* group);
 void __koral_group_poller_destroy(__koral_Group* group);
 
 #if defined(_WIN32) || defined(_WIN64)
+HANDLE __koral_process_handle_duplicate(DWORD pid);
 int __koral_win_wait_handle(HANDLE handle, int64_t timeout_ms);
 #endif
 

@@ -2007,7 +2007,7 @@ static __koral_SockEntry* __koral_process_poll_source(uint32_t pid) {
 #if defined(_WIN32) || defined(_WIN64)
     __koral_wp_lock(&g_iotab_sync);
     if (source->wait_handle == NULL) {
-        HANDLE handle = koral_process_handle_duplicate((DWORD)pid);
+        HANDLE handle = __koral_process_handle_duplicate((DWORD)pid);
         if (handle == NULL) {
             handle = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
         }
@@ -2050,7 +2050,7 @@ static __koral_SockEntry* __koral_process_poll_source(uint32_t pid) {
 
 static int32_t __koral_process_poll_now(uint32_t pid) {
 #if defined(_WIN32) || defined(_WIN64)
-    HANDLE handle = koral_process_handle_duplicate((DWORD)pid);
+    HANDLE handle = __koral_process_handle_duplicate((DWORD)pid);
     int opened_here = handle != NULL;
     if (handle == NULL) {
         handle = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);

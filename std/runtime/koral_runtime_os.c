@@ -179,6 +179,10 @@ void __koral_win_record_error(DWORD code) {
         sizeof(s_win32_last_error_detail));
 }
 
+DWORD __koral_win32_snapshot_code(void) {
+    return s_win32_last_error;
+}
+
 // Socket calls cannot use the Win32 last-error slot: WSAGetLastError owns a
 // separate namespace. Keep its value in TLS so reactor cleanup and socket
 // close calls cannot make a Winsock code look like a CRT errno.
@@ -219,7 +223,7 @@ wchar_t* __koral_utf8_to_wide(const char* s) {
     return w;
 }
 
-static char* __koral_wide_to_utf8(const wchar_t* w) {
+char* __koral_wide_to_utf8(const wchar_t* w) {
     if (!w) {
         __koral_win_record_error(ERROR_INVALID_PARAMETER);
         return NULL;
@@ -262,6 +266,12 @@ void __koral_errno_record_error(int code) {
     }
     s_errno_last_error_text[i] = '\0';
 }
+
+#ifdef _WIN32
+int32_t __koral_errno_snapshot_code(void) {
+    return s_errno_last_error;
+}
+#endif
 
 #ifdef KORAL_SYSTEM_ERROR_TEST
 void __koral_system_error_test_record_custom(const char* detail) {
@@ -1784,7 +1794,7 @@ static size_t koral_win_path_root_len(const wchar_t* abs) {
     return 0;
 }
 
-static wchar_t* koral_win_wcsdup(const wchar_t* s) {
+wchar_t* __koral_win_wcsdup(const wchar_t* s) {
     size_t n = wcslen(s);
     wchar_t* out = (wchar_t*)malloc((n + 1) * sizeof(wchar_t));
     if (!out) {
@@ -1819,17 +1829,17 @@ static wchar_t* koral_win_resolve_dots_budget(const wchar_t* abs, int budget);
 
 static wchar_t* koral_win_resolve_dots_budget(const wchar_t* abs, int budget) {
     size_t root_len = koral_win_path_root_len(abs);
-    if (root_len == 0) return koral_win_wcsdup(abs);
+    if (root_len == 0) return __koral_win_wcsdup(abs);
 
     wchar_t* root = (wchar_t*)malloc((root_len + 1) * sizeof(wchar_t));
-    if (!root) return koral_win_wcsdup(abs);
+    if (!root) return __koral_win_wcsdup(abs);
     memcpy(root, abs, root_len * sizeof(wchar_t));
     root[root_len] = L'\0';
 
     // The stack owns every component it holds; `..` frees the top.
     size_t cap = wcslen(abs) + 2;
     wchar_t** stack = (wchar_t**)malloc(cap * sizeof(wchar_t*));
-    if (!stack) { free(root); return koral_win_wcsdup(abs); }
+    if (!stack) { free(root); return __koral_win_wcsdup(abs); }
     size_t st = 0;
 
     const wchar_t* c = abs + root_len;
@@ -1874,7 +1884,7 @@ static wchar_t* koral_win_resolve_dots_budget(const wchar_t* abs, int budget) {
                     wchar_t* abs_target = NULL;
                     if ((target[0] && target[1] == L':')
                         || (target[0] == L'\\' && target[1] == L'\\')) {
-                        abs_target = koral_win_wcsdup(target);
+                        abs_target = __koral_win_wcsdup(target);
                     } else {
                         wchar_t* dir = koral_win_join_path(root, stack, st);
                         size_t dl = dir ? wcslen(dir) : 0;
@@ -1912,7 +1922,7 @@ static wchar_t* koral_win_resolve_dots_budget(const wchar_t* abs, int budget) {
                     root[rroot] = L'\0';
                 } else {
                     __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
-                    root = koral_win_wcsdup(L"");
+                    root = __koral_win_wcsdup(L"");
                 }
                 const wchar_t* rc = resolved + rroot;
                 while (*rc && st < cap) {
@@ -1941,7 +1951,7 @@ static wchar_t* koral_win_resolve_dots_budget(const wchar_t* abs, int budget) {
     for (size_t i = 0; i < st; i++) free(stack[i]);
     free(stack);
     free(root);
-    return out ? out : koral_win_wcsdup(abs);
+    return out ? out : __koral_win_wcsdup(abs);
 }
 
 static wchar_t* koral_win_resolve_dots(const wchar_t* abs) {
