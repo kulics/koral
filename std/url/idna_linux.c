@@ -31,12 +31,16 @@ static int classify_idn2_error(int code) {
         case IDN2_DISALLOWED:
         case IDN2_ENCODING_ERROR:
         case IDN2_NOT_NFC:
+        case IDN2_UNASSIGNED:
             return KORAL_IDNA_INVALID_CODE_POINT;
         case IDN2_PUNYCODE_BAD_INPUT:
         case IDN2_PUNYCODE_BIG_OUTPUT:
         case IDN2_PUNYCODE_OVERFLOW:
         case IDN2_INVALID_ALABEL:
         case IDN2_UALABEL_MISMATCH:
+        case IDN2_INVALID_TRANSITIONAL:
+        case IDN2_INVALID_NONTRANSITIONAL:
+        case IDN2_ALABEL_ROUNDTRIP_FAILED:
             return KORAL_IDNA_INVALID_PUNYCODE;
         case IDN2_BIDI:
             return KORAL_IDNA_BIDI;
