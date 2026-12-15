@@ -620,12 +620,23 @@ given HttpProxyConfig {
     public auth(self): HttpProxyAuth = self.auth;
 };
 
-/// Immutable HTTP server parser and connection timeout policy.
+/// Immutable HTTP server parser, connection, and concurrency policy.
 given HttpServerConfig {
-    /// Use bounded headers, a 30-second request deadline, and a 30-second
-    /// keep-alive idle timeout.
+    /// Use bounded headers, four worker threads, at most 256 active
+    /// connections, a 256-item task queue, and the listener's historical
+    /// backlog of 128.
     public new(): HttpServerConfig =
-        HttpServerConfig(200, 65536, 30s, 30s, 64 * 1024 * 1024);
+        HttpServerConfig(
+            200,
+            65536,
+            30s,
+            30s,
+            64 * 1024 * 1024,
+            4,
+            256,
+            256,
+            128,
+        );
 
     /// Limit the number of request header fields.
     public with_max_request_headers(self, count: Int): HttpServerConfig = {
@@ -638,6 +649,10 @@ given HttpServerConfig {
             self.request_duration,
             self.keepalive_duration,
             self.body_byte_limit,
+            self.worker_threads,
+            self.max_connections,
+            self.task_queue_capacity,
+            self.listen_backlog,
         );
     };
 
@@ -652,6 +667,10 @@ given HttpServerConfig {
             self.request_duration,
             self.keepalive_duration,
             self.body_byte_limit,
+            self.worker_threads,
+            self.max_connections,
+            self.task_queue_capacity,
+            self.listen_backlog,
         );
     };
 
@@ -667,6 +686,10 @@ given HttpServerConfig {
             timeout,
             self.keepalive_duration,
             self.body_byte_limit,
+            self.worker_threads,
+            self.max_connections,
+            self.task_queue_capacity,
+            self.listen_backlog,
         );
     };
 
@@ -681,6 +704,10 @@ given HttpServerConfig {
             self.request_duration,
             timeout,
             self.body_byte_limit,
+            self.worker_threads,
+            self.max_connections,
+            self.task_queue_capacity,
+            self.listen_backlog,
         );
     };
 
@@ -695,6 +722,85 @@ given HttpServerConfig {
             self.request_duration,
             self.keepalive_duration,
             bytes,
+            self.worker_threads,
+            self.max_connections,
+            self.task_queue_capacity,
+            self.listen_backlog,
+        );
+    };
+
+    /// Set the number of persistent TaskPool worker threads.
+    public with_worker_threads(self, count: Int): HttpServerConfig = {
+        if count <= 0 then {
+            panic("HTTP server worker thread count must be positive");
+        };
+        return HttpServerConfig(
+            self.header_count_limit,
+            self.header_byte_limit,
+            self.request_duration,
+            self.keepalive_duration,
+            self.body_byte_limit,
+            count,
+            self.max_connections,
+            self.task_queue_capacity,
+            self.listen_backlog,
+        );
+    };
+
+    /// Limit connections accepted but not yet fully closed by the server.
+    public with_max_connections(self, count: Int): HttpServerConfig = {
+        if count <= 0 then {
+            panic("HTTP server connection limit must be positive");
+        };
+        return HttpServerConfig(
+            self.header_count_limit,
+            self.header_byte_limit,
+            self.request_duration,
+            self.keepalive_duration,
+            self.body_byte_limit,
+            self.worker_threads,
+            count,
+            self.task_queue_capacity,
+            self.listen_backlog,
+        );
+    };
+
+    /// Bound the HTTP worker pool's pending task queue.
+    public with_task_queue_capacity(self, capacity: Int): HttpServerConfig = {
+        if capacity <= 0 then {
+            panic("HTTP server task queue capacity must be positive");
+        };
+        return HttpServerConfig(
+            self.header_count_limit,
+            self.header_byte_limit,
+            self.request_duration,
+            self.keepalive_duration,
+            self.body_byte_limit,
+            self.worker_threads,
+            self.max_connections,
+            capacity,
+            self.listen_backlog,
+        );
+    };
+
+    /// Set the operating-system TCP listener backlog.
+    public with_listen_backlog(self, backlog: Int): HttpServerConfig = {
+        if backlog <= 0 then {
+            panic("HTTP server listen backlog must be positive");
+        };
+        if backlog > Int(Int32.max_value()) then {
+            panic("HTTP server listen backlog is out of range");
+        };
+        return HttpServerConfig(
+            self.header_count_limit,
+            self.header_byte_limit,
+            self.request_duration,
+            self.keepalive_duration,
+            self.body_byte_limit,
+            self.worker_threads,
+            self.max_connections,
+            self.task_queue_capacity,
+            backlog,
         );
     };
 };

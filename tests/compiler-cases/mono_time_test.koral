@@ -2,7 +2,9 @@
 // EXPECT: elapsed_ok
 // EXPECT: equals_ok
 // EXPECT: compare_ok
-// EXPECT: duration_to_ok
+// EXPECT: until_now_ok
+// EXPECT: since_ok
+// EXPECT: backward_equal_nano_ok
 // EXPECT: add_ok
 // EXPECT: sub_ok
 
@@ -38,20 +40,37 @@ let main(): Int = {
     assert(a.compare(b) <= 0, "a <= b");
     println("compare_ok");
 
-    // duration_to: b - a >= 0
-    let diff = a.duration_to(b);
-    assert(diff.as_seconds() >= Int64(0), "duration_to secs");
-    assert(diff.as_nanoseconds() >= Int64(0), "duration_to nanos");
-    println("duration_to_ok");
+    // Forward intervals are non-negative.
+    let diff = a.until(b);
+    assert(diff.as_seconds() >= Int64(0), "until secs");
+    assert(diff.as_nanoseconds() >= Int64(0), "until nanos");
+    println("until_now_ok");
 
-    // add: t + d then duration_to gives back d
+    let elapsed = b.since(a);
+    assert(elapsed.as_seconds() >= Int64(0), "since secs");
+    assert(elapsed.as_nanoseconds() >= Int64(0), "since nanos");
+    println("since_ok");
+
+    // Backward intervals clamp to zero; equal and nanosecond intervals are exact.
     let t = MonoTime.now();
     let d = 500ms;
     let t_plus = t + d;
-    let got = t.duration_to(t_plus);
+    assert(t.since(t_plus).as_nanoseconds() == Int64(0), "backward since");
+    assert(t_plus.until(t).as_nanoseconds() == Int64(0), "backward until");
+    assert(t.since(t).as_nanoseconds() == Int64(0), "equal since");
+    assert(t.until(t).as_nanoseconds() == Int64(0), "equal until");
+    let nano_plus = t + 1ns;
+    assert(nano_plus.since(t).as_nanoseconds() == Int64(1), "nano since");
+    assert(t.until(nano_plus).as_nanoseconds() == Int64(1), "nano until");
+    println("backward_equal_nano_ok");
+
+    // add: t + d then until gives back d
+    let got = t.until(t_plus);
     assert(got.as_seconds() == d.as_seconds(), "add secs");
     assert(got.as_nanoseconds() == d.as_nanoseconds(), "add nanos");
     println("add_ok");
+
+    assert(t_plus.since(t).as_nanoseconds() == d.as_nanoseconds(), "since add");
 
     // sub: (t + d) - d == t
     let t_back = t_plus - d;

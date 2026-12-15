@@ -476,12 +476,32 @@ int __koral_tls_private_key_pem_to_der_with_password(
     (void)out;
     (void)out_capacity;
     (void)out_length;
+    DWORD decoded_length = 0;
+    DWORD skipped = 0;
+    DWORD flags = 0;
+    if (length > UINT32_MAX ||
+        !CryptStringToBinaryA(
+            (const char *)bytes,
+            (DWORD)length,
+            CRYPT_STRING_BASE64HEADER,
+            NULL,
+            &decoded_length,
+            &skipped,
+            &flags
+        )) {
+        set_text_error(
+            NULL,
+            TLS_ERROR_CERTIFICATE,
+            "Schannel rejected malformed password-protected PEM private key"
+        );
+        return -1;
+    }
     set_text_error(
         NULL,
         TLS_ERROR_UNSUPPORTED,
         "Schannel cannot import password-protected PEM private keys"
     );
-    return -1;
+    return -2;
 }
 
 uint64_t __koral_tls_session_cache_new(void) {

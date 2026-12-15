@@ -172,13 +172,13 @@ public type sendable DecompressionOptions(
 
 /// Construct and update immutable decoder policies.
 given DecompressionOptions {
-    /// Return options with a finite 64 MiB output ceiling and 16 KiB buffers.
+    /// Return options with a finite 64 MiB output ceiling and 64 KiB buffers.
     ///
     /// The ceiling matches the adjacent HTTP decompression default. A negative
     /// ceiling or non-positive buffer size is a programmer error and panics.
     public new(
         max_output_bytes: Int = 67108864,
-        buffer_size: Int = 16384,
+        buffer_size: Int = 65536,
     ): DecompressionOptions = {
         if max_output_bytes < 0 then {
             panic("DecompressionOptions.new: decoded output limit cannot be negative");
@@ -227,4 +227,18 @@ protected let compression_buffer(bytes: Int): List[UInt8] = {
         buffer.push(0);
     };
     return buffer;
+};
+
+protected let compression_crc_table(): List[UInt32] = {
+    let table = List[UInt32].new(capacity = 256);
+    for value in 0..<256 then {
+        let mutable crc = WrappingUInt32(value);
+        for _ in 0..<8 then {
+            crc = if (UInt32(crc) & UInt32(1)) != UInt32(0)
+                then (crc >> 1) ^ WrappingUInt32(0xedb88320)
+                else crc >> 1;
+        };
+        table.push(UInt32(crc));
+    };
+    return table;
 };

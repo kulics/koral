@@ -83,9 +83,10 @@ given[R: Reader] CsvReader[R] {
     public position(self): Int;
     /// Return the wrapped reader when the CSV wrapper has no buffered state.
     public into_inner(self): Result[R];
-    /// Return the wrapped reader and bytes retained for an incomplete record
-    /// or read-ahead. The returned bytes precede the reader's next byte.
-    public into_parts(self): Pair[R, List[UInt8]];
+    /// Return the wrapped reader and an owned read-only slice of bytes retained
+    /// for an incomplete record or read-ahead. The returned bytes precede the
+    /// reader's next byte.
+    public into_parts(self): Pair[R, []UInt8];
     /// Read and decode the next logical CSV record, or `None` at clean EOF.
     public next_record(self): Result[Option[List[String]]];
     /// Consume through clean EOF, validating records that the caller did not read.

@@ -69,6 +69,33 @@ let main(): Int = {
         Cookie.parse(tab_cookie.to_string()).unwrap().value() == "\t",
         "quoted tab round trip",
     );
+    let escaped_cookie = Cookie.parse("a=\"x; y\\\\z\\\"q\"").unwrap();
+    assert(escaped_cookie.value() == "x; y\\z\"q", "quoted-pair cookie decoding");
+    assert(
+        escaped_cookie.to_string() == "a=\"x; y\\\\z\\\"q\"",
+        "quoted-pair cookie encoding",
+    );
+    assert(
+        Cookie.parse(escaped_cookie.to_string()).unwrap().value() == escaped_cookie.value(),
+        "quoted cookie round trip",
+    );
+    assert(Cookie.parse("a=\"unterminated").is_error(), "unterminated cookie quote");
+    assert(Cookie.parse("a=\"trailing\\").is_error(), "trailing cookie escape");
+    assert(Cookie.parse("a=\"ok\"tail").is_error(), "data after cookie quote");
+    assert(Cookie.parse("a=bad\"quote").is_error(), "DQUOTE in unquoted cookie");
+    assert(Cookie.parse("a=bad\\slash").is_error(), "backslash in unquoted cookie");
+    assert(
+        Cookie.parse("a=x\r\nInjected: yes").is_error(),
+        "cookie request injection",
+    );
+    assert(
+        Cookie.new("a", "x\r\nInjected: yes").is_error(),
+        "cookie constructor injection",
+    );
+    assert(
+        Cookie.parse_header("a=1; injected").is_error(),
+        "malformed Cookie header pair",
+    );
 
     let set = SetCookie.parse(
         "sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60; Domain=example.test",
@@ -84,6 +111,10 @@ let main(): Int = {
     assert(set.attribute("Max-Age").unwrap() == "60", "raw max-age attribute");
     assert(SetCookie.parse("sid=x; Max-Age=no").is_error(), "invalid max age");
     assert(SetCookie.parse("sid=x\r\nX: y").is_error(), "set-cookie injection");
+    assert(
+        SetCookie.parse("sid=\"unterminated; Path=/").is_error(),
+        "unterminated set-cookie quote",
+    );
     assert(SetCookie.parse("sid=x; Secure; SECURE").is_error(), "duplicate flag");
     let rendered = set.to_string();
     assert(SetCookie.parse(rendered).unwrap().secure(), "set cookie round trip");

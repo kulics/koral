@@ -1,5 +1,13 @@
 using "std" { ... };
-using "std/io" { Reader };
+using "std/io" { ByteBuffer, Reader };
+
+private let csv_reader_buffer(): List[UInt8] = {
+    let bytes = List[UInt8].new(capacity = 4096);
+    for _ in 0..<4096 then {
+        bytes.push(0);
+    };
+    return bytes;
+};
 
 protected let csv_continuation_byte(value: UInt8): Bool =
     UInt(value) >= UInt(128) and UInt(value) <= UInt(191);
@@ -79,7 +87,8 @@ given[R: Reader] CsvReader[R] {
         return CsvReader[R](
             Option[R].Some(from),
             options,
-            List[UInt8].new(),
+            csv_reader_buffer(),
+            0,
             0,
             false,
             0,
@@ -121,7 +130,7 @@ given[R: Reader] CsvReader[R] {
         if self.failure.is_some() then {
             return Result[R].Error(self.remembered_error());
         };
-        if self.buffer_at != self.buffer.count() or self.record_raw.count() != 0 then {
+        if self.buffer_at != self.buffer_end or self.record_raw.count() != 0 then {
             return Result[R].Error(
                 CsvError(
                     "CsvReader: buffered input remains",
@@ -134,17 +143,29 @@ given[R: Reader] CsvReader[R] {
         return Result[R].Ok(inner);
     };
 
-    /// Return the wrapped reader and bytes retained for an incomplete record
-    /// or read-ahead. The returned bytes precede the reader's next byte.
-    public into_parts(self): Pair[R, List[UInt8]] = {
+    /// Return the wrapped reader and an owned read-only slice of bytes retained
+    /// for an incomplete record or read-ahead. The returned bytes precede the
+    /// reader's next byte.
+    public into_parts(self): Pair[R, []UInt8] = {
         let inner = self.inner_ref();
-        let remaining = self.record_raw;
-        remaining.push_list(
-            self.buffer.sublist(self.buffer_at..<self.buffer.count()),
-            ...,
+        let input_count = self.buffer_end - self.buffer_at;
+        let remaining = ByteBuffer.new(
+            capacity = self.record_raw.count() + input_count,
         );
+        unsafe {
+            remaining.append_from_ptr(
+                self.record_raw.borrow_ptr(),
+                self.record_raw.count(),
+            );
+            if input_count > 0 then {
+                remaining.append_from_ptr(
+                    self.buffer.borrow_ptr() + self.buffer_at,
+                    input_count,
+                );
+            };
+        };
         self.inner = Option[R].None();
-        return Pair[R, List[UInt8]](inner, remaining);
+        return Pair[R, []UInt8](inner, remaining.into_slice());
     };
 
     protected remember_failure(self, error: Error): Error = {
@@ -163,24 +184,24 @@ given[R: Reader] CsvReader[R] {
         );
 
     protected fill(self): Result[Void] = {
-        if self.eof or self.buffer_at < self.buffer.count() then {
+        if self.eof or self.buffer_at < self.buffer_end then {
             return Result[Void].Ok({});
         };
-        let chunk = make_bytes(4096);
-        let n = self.inner_ref().read(into = chunk) or let error in {
+        let n = self.buffer.borrow_slice(
+            (window) => self.inner_ref().read(into = window),
+        ) or let error in {
             self.remember_failure(error);
             return Result[Void].Error(error);
         };
-        if n < 0 or n > chunk.count() then {
+        if n < 0 or n > self.buffer.count() then {
             panic("CsvReader: Reader returned out-of-range count");
         };
-        self.buffer.clear();
         self.buffer_at = 0;
+        self.buffer_end = n;
         if n == 0 then {
             self.eof = true;
             return Result[Void].Ok({});
         };
-        self.buffer.push_slice(chunk[0..<n]);
         return Result[Void].Ok({});
     };
 

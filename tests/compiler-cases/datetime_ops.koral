@@ -3,7 +3,9 @@
 // EXPECT: add_duration_ok
 // EXPECT: add_sub_roundtrip_ok
 // EXPECT: eq_across_tz_ok
-// EXPECT: duration_to_ok
+// EXPECT: since_until_ok
+// EXPECT: signed_intervals_ok
+// EXPECT: equal_nano_interval_ok
 // EXPECT: from_unix_roundtrip_ok
 
 using "std/time" { ... };
@@ -53,12 +55,29 @@ let main(): Int = {
     };
     println("eq_across_tz_ok");
 
-    // duration_to: DateTime.duration_to(other) = other - self
+    // since = self - other; until = other - self
     let a = DateTime.from_unix_seconds(1000);
     let b = DateTime.from_unix_seconds(500);
-    let diff = b.duration_to(a);
-    assert(diff.as_seconds() == Int64(500), "duration_to secs");
-    println("duration_to_ok");
+    assert(a.since(b).as_seconds() == Int64(500), "since secs");
+    assert(b.until(a).as_seconds() == Int64(500), "until secs");
+    println("since_until_ok");
+
+    // Intervals retain their sign and nanosecond precision.
+    let early = DateTime.from_unix_timestamp(500s + 900_000_000ns);
+    let late = DateTime.from_unix_timestamp(1000s + 100_000_000ns);
+    let forward_nanos = Int64(499_200_000_000);
+    assert(late.since(early).as_nanoseconds() == forward_nanos, "signed since");
+    assert(early.until(late).as_nanoseconds() == forward_nanos, "signed until");
+    assert(early.since(late).as_nanoseconds() == 0 - forward_nanos, "negative since");
+    assert(late.until(early).as_nanoseconds() == 0 - forward_nanos, "negative until");
+    println("signed_intervals_ok");
+
+    assert(a.since(a).as_nanoseconds() == Int64(0), "equal since");
+    assert(a.until(a).as_nanoseconds() == Int64(0), "equal until");
+    let nano_later = b + 1ns;
+    assert(nano_later.since(b).as_nanoseconds() == Int64(1), "nano since");
+    assert(b.until(nano_later).as_nanoseconds() == Int64(1), "nano until");
+    println("equal_nano_interval_ok");
 
     // from_unix_timestamp roundtrip
     let ts = 1_700_000_000s + 123_456_789ns;

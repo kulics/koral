@@ -92,6 +92,14 @@ let bytes(text: String): List[UInt8] = {
     return out;
 };
 
+let csv_remaining_after_drop(): []UInt8 = {
+    let reader = CsvReader[CsvChunkReader].new(
+        CsvChunkReader(bytes("a\nb\n"), 0, 8),
+    );
+    let _ = reader.next_record().unwrap();
+    return reader.into_parts().second;
+};
+
 let record(a: String, b: String): List[String] = {
     let out = List[String].new();
     out.push(a);
@@ -139,9 +147,16 @@ let main(): Int = {
     assert(buffered.next_record().unwrap().unwrap()[0] == "a", "buffer prefix");
     assert(buffered.into_inner().is_error(), "buffer blocks inner");
     let parts = buffered.into_parts();
-    assert(parts.second == bytes("b\n"), "buffered CSV bytes recovered");
+    assert(
+        String.from_bytes(parts.second).unwrap() == "b\n",
+        "buffered CSV bytes recovered",
+    );
     let rest = parts.first.read_all().unwrap();
     assert(rest.count() == 0, "CSV parts reader follows buffer");
+    assert(
+        String.from_bytes(csv_remaining_after_drop()).unwrap() == "b\n",
+        "CSV parts bytes outlive reader",
+    );
     println("csv stream chunks ok");
 
     let dialect = CsvDialect.new().with_delimiter(";").with_line_ending("\r\n");

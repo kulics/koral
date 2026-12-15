@@ -7,6 +7,7 @@ using "std/http" {
     HttpProxyAuth,
     HttpProxyConfig,
     HttpRedirectPolicy,
+    Cookie,
     CookieJar,
     HttpError,
     HttpErrorKind,
@@ -221,6 +222,25 @@ let main(): Int = {
     assert(
         bounded.cookie_header(cookie_url).unwrap() == "two=2",
         "cookie jar evicts oldest entry",
+    );
+    let quoted_jar = CookieJar.new();
+    quoted_jar.store(
+        cookie_url,
+        SetCookie.parse(
+            "special=\"a; b\\\\c\\\"d\"; Path=/account; Secure; HttpOnly; SameSite=Lax",
+        ).unwrap(),
+    ).unwrap();
+    let quoted_header = quoted_jar.cookie_header(cookie_url).unwrap();
+    assert(
+        quoted_header == "special=\"a; b\\\\c\\\"d\"",
+        "cookie jar safely escapes decoded Set-Cookie values",
+    );
+    let round_trip = Cookie.parse_header(quoted_header).unwrap();
+    assert(round_trip.count() == 1, "escaped semicolon remains one cookie");
+    assert(round_trip[0].value() == "a; b\\c\"d", "Cookie header value round trip");
+    assert(
+        round_trip[0].to_string() == quoted_header,
+        "Cookie serialization is canonical and reversible",
     );
     let strict = CookieJar.new();
     strict.store(

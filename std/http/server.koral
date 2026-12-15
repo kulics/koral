@@ -189,7 +189,7 @@ given HttpServer {
         config: HttpServerConfig,
     ): Result[HttpServer] = {
         if config.header_count_limit <= 0 or config.header_byte_limit <= 0 or config.body_byte_limit <= 0 or config.request_duration.as_milliseconds(
-        ) < 0 or config.keepalive_duration.as_milliseconds() < 0 then {
+        ) < 0 or config.keepalive_duration.as_milliseconds() < 0 or config.worker_threads <= 0 or config.max_connections <= 0 or config.task_queue_capacity <= 0 or config.listen_backlog <= 0 then {
             return Result[HttpServer].Error(
                 http_error(
                     HttpErrorKind.Other(),
@@ -198,7 +198,10 @@ given HttpServer {
                 ),
             );
         };
-        let listener = TcpListener.bind(addr) or let error in {
+        let listener = TcpListener.bind_with_backlog(
+            addr,
+            config.listen_backlog,
+        ) or let error in {
             return Result[HttpServer].Error(
                 http_error(
                     HttpErrorKind.Connect(),
@@ -214,8 +217,8 @@ given HttpServer {
                 config,
                 Option[TlsServerConfig].None(),
                 TaskPool.new(
-                    4,
-                    capacity = 256,
+                    config.worker_threads,
+                    capacity = config.task_queue_capacity,
                     item_stack_size = 512 * 1024,
                     name = "http-server",
                 ),
@@ -306,7 +309,16 @@ given HttpServer {
                     let config = self.config;
                     let tls_config = self.tls_config;
                     let control = self.control;
-                    let connection_id = control.register(socket);
+                    let connection_id = when control.try_register(
+                        socket,
+                        config.max_connections,
+                    ) in {
+                        .Some(id) then id,
+                        .None() then {
+                            let _ = socket.shutdown(Shutdown.Both());
+                            continue;
+                        },
+                    };
                     self.pool.run(
                         () => handle_server_connection(
                             socket,
@@ -364,7 +376,7 @@ given HttpServer {
         };
         self.control.interrupt_idle();
         while self.control.serving.load() then {
-            let serving_remaining = MonoTime.now().duration_to(deadline);
+            let serving_remaining = MonoTime.now().until(deadline);
             if serving_remaining.as_milliseconds() <= 0 then {
                 return Result[Void].Error(
                     http_error(
@@ -376,7 +388,7 @@ given HttpServer {
             };
             sleep(if serving_remaining < 1ms then serving_remaining else 1ms);
         };
-        let remaining = MonoTime.now().duration_to(deadline);
+        let remaining = MonoTime.now().until(deadline);
         let wait = if remaining.as_milliseconds() <= 0 then 0ms else remaining;
         if not self.pool.try_wait(timeout = wait) then {
             return Result[Void].Error(

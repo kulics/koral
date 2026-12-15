@@ -1,6 +1,29 @@
 using "std" { ... };
 using "std/io" { Reader, Writer };
 using "std/time" { MonoTime };
+
+private let find_pem_boundary(
+    bytes: []UInt8,
+    marker: []UInt8,
+    from: Int,
+): Option[Int] = {
+    let mutable offset = from;
+    while true then {
+        let at = when bytes.find_slice(marker, from = offset) in {
+            .Some(value) then value,
+            .None() then return Option[Int].None(),
+        };
+        let after = at + marker.count();
+        if (at == 0 or bytes[at - 1] != UInt8(45)) and (
+            after == bytes.count() or bytes[after] != UInt8(45)
+        ) then {
+            return Option[Int].Some(at);
+        };
+        offset = at + 1;
+    };
+    return Option[Int].None();
+};
+
 /// Parse certificates and expose their canonical DER representation.
 given TlsCertificate {
     protected parse(bytes: []UInt8, encoding: Int32): Result[TlsCertificate] = {
@@ -38,57 +61,49 @@ given TlsCertificate {
     public from_pem(bytes: []UInt8): Result[TlsCertificate] =
         TlsCertificate.parse(bytes, Int32(1));
 
-    /// Parse every certificate in a PEM chain in appearance order.
-    public from_pem_all(bytes: []UInt8): Result[List[TlsCertificate]] = {
-        let text = String.from_bytes_lossy(bytes);
-        let begin_marker = "-----BEGIN CERTIFICATE-----";
-        let end_marker = "-----END CERTIFICATE-----";
+    /// Parse multiple PEM-encoded X.509 certificates in appearance order.
+    ///
+    /// Bytes outside certificate encapsulation boundaries are ignored.
+    public from_pem_all(bytes: []UInt8): Result[FrozenList[TlsCertificate]] = {
+        let begin_marker = "-----BEGIN CERTIFICATE-----".as_bytes();
+        let end_marker = "-----END CERTIFICATE-----".as_bytes();
         let certificates = List[TlsCertificate].new();
         let mutable offset = 0;
         while true then {
-            let begin = when text.find(begin_marker, from = offset) in {
+            let begin = when find_pem_boundary(bytes, begin_marker, offset) in {
                 .Some(value) then value,
                 .None() then break,
             };
-            if not text.substring(offset..<begin).trim_ascii().is_empty() then {
-                return Result[List[TlsCertificate]].Error(
-                    TlsError(
-                        TlsErrorKind.Certificate(),
-                        "parse X.509 certificate chain",
-                        "unexpected data outside PEM certificate",
-                        Option[Error].None(),
-                    ),
-                );
-            };
-            let end = when text.find(end_marker, from = begin + begin_marker.count()) in {
+            let end = when find_pem_boundary(
+                bytes,
+                end_marker,
+                begin + begin_marker.count(),
+            ) in {
                 .Some(value) then value + end_marker.count(),
-                .None() then return Result[List[TlsCertificate]].Error(
+                .None() then return Result[FrozenList[TlsCertificate]].Error(
                     TlsError(
                         TlsErrorKind.Certificate(),
-                        "parse X.509 certificate chain",
+                        "parse multiple X.509 certificates",
                         "unterminated PEM certificate",
                         Option[Error].None(),
                     ),
                 ),
             };
-            let certificate = TlsCertificate.from_pem(
-                text.substring(begin..<end).as_bytes(),
-            ) or return;
+            let certificate = TlsCertificate.from_pem(bytes[begin..<end]) or return;
             certificates.push(certificate);
             offset = end;
         };
-        if certificates.is_empty() or not text.substring(offset..<text.count()).trim_ascii(
-        ).is_empty() then {
-            return Result[List[TlsCertificate]].Error(
+        if certificates.is_empty() then {
+            return Result[FrozenList[TlsCertificate]].Error(
                 TlsError(
                     TlsErrorKind.Certificate(),
-                    "parse X.509 certificate chain",
-                    "no complete PEM certificate chain",
+                    "parse multiple X.509 certificates",
+                    "no complete PEM certificate",
                     Option[Error].None(),
                 ),
             );
         };
-        return Result[List[TlsCertificate]].Ok(certificates);
+        return Result[FrozenList[TlsCertificate]].Ok(certificates.into_frozen_list());
     };
 
     /// Parse and canonicalize one DER-encoded X.509 certificate.
@@ -146,15 +161,19 @@ given TlsPrivateKey {
         return Result[TlsPrivateKey].Ok(TlsPrivateKey(canonical.into_frozen_list()));
     };
 
-    /// Parse a PEM private key, using `password` when it is non-empty.
+    /// Parse a PEM private key, using `password` when one is provided.
     ///
     /// Backends which cannot decrypt encrypted PEM keys return `.Unsupported()`.
-    public from_pem(bytes: []UInt8, password: String = ""): Result[TlsPrivateKey] = {
-        if password.is_empty() then {
-            return TlsPrivateKey.parse(bytes, Int32(1));
+    public from_pem(
+        bytes: []UInt8,
+        password: Option[String] = .None(),
+    ): Result[TlsPrivateKey] = {
+        let passphrase = when password in {
+            .Some(value) then value,
+            .None() then return TlsPrivateKey.parse(bytes, Int32(1)),
         };
         let input = bytes.to_list();
-        let password_bytes = password.as_bytes().to_list();
+        let password_bytes = passphrase.as_bytes().to_list();
         let mutable output = tls_scratch(max(input.count(), 1));
         let mutable length: UInt = 0;
         let mutable status = unsafe {
@@ -183,10 +202,15 @@ given TlsPrivateKey {
             };
         };
         if status != 0 then {
+            let kind = if status == -2 then {
+                TlsErrorKind.Unsupported()
+            } else {
+                TlsErrorKind.Certificate()
+            };
             return Result[TlsPrivateKey].Error(
                 tls_global_error(
                     "parse password-protected private key",
-                    TlsErrorKind.Unsupported(),
+                    kind,
                 ),
             );
         };

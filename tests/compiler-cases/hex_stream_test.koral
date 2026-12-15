@@ -52,6 +52,15 @@ let text_bytes(s: String): List[UInt8] = {
     return out;
 };
 
+let hex_remaining_after_drop(): []UInt8 = {
+    let decoder = HexDecoder[TinyHexReader].new(
+        TinyHexReader(text_bytes("000"), 0, 3),
+    );
+    let buffer = make_bytes(4);
+    assert(decoder.read(into = buffer).unwrap() == 1, "lifetime hex prefix");
+    return decoder.into_parts().second;
+};
+
 let main(): Int = {
     let mutable state = UInt(23);
     for length in 0..<257 then {
@@ -118,7 +127,10 @@ let main(): Int = {
     };
     assert(prefix.into_inner().is_error(), "hex pending nibble blocks inner");
     let prefix_parts = prefix.into_parts();
-    assert(prefix_parts.second == text_bytes("0"), "hex parts recover high nibble");
+    assert(
+        String.from_bytes(prefix_parts.second).unwrap() == "0",
+        "hex parts recover high nibble",
+    );
     assert(prefix_parts.first.read_all().unwrap().count() == 0, "hex parts reader");
     let recovery = HexDecoder[TinyHexReader].new(
         TinyHexReader(text_bytes("00g0TAIL"), 0, 8),
@@ -137,10 +149,14 @@ let main(): Int = {
     };
     let recovery_parts = recovery.into_parts();
     assert(
-        recovery_parts.second == text_bytes("g0TAIL"),
+        String.from_bytes(recovery_parts.second).unwrap() == "g0TAIL",
         "hex parts recover invalid pair and read-ahead",
     );
     assert(recovery_parts.first.read_all().unwrap().count() == 0, "hex recovery EOF");
+    assert(
+        String.from_bytes(hex_remaining_after_drop()).unwrap() == "0",
+        "hex parts bytes outlive decoder",
+    );
     let failed_encoder = HexEncoder[FailingHexWriter].new(FailingHexWriter());
     assert(failed_encoder.write(from = "a".as_bytes()).is_error(), "hex write failure");
     assert(failed_encoder.flush().is_error(), "hex flush remembers failure");

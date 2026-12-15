@@ -37,7 +37,7 @@ given MonoTime {
     };
 };
 
-// Trait Implementations: Add, Sub, duration_to, Eq, Ord
+// Trait Implementations: Add, Sub, since, until, Eq, Ord
 
 /// Add conformance shifting the monotonic instant forward.
 given MonoTime: Add[Duration] {
@@ -77,12 +77,24 @@ given MonoTime: Sub[Duration] {
     };
 };
 
-/// Duration measurement to another monotonic instant.
+/// Non-negative interval measurement between monotonic instants.
 given MonoTime {
 
-    /// Computes the Duration from self to other (returns other - self).
-    /// If the result would be negative, returns Duration.zero().
-    public duration_to(self, other: MonoTime): Duration = {
+    /// Returns the elapsed interval from other to self (`self - other`).
+    /// A backward interval is clamped to Duration.zero().
+    public since(self, other: MonoTime): Duration = {
+        let mutable diff_secs = self.secs - other.secs;
+        let mutable diff_nanos = self.nanos - other.nanos;
+        if diff_nanos < 0 then {
+            diff_secs = diff_secs - 1;
+            diff_nanos = diff_nanos + 1_000_000_000;
+        };
+        return if diff_secs < 0 then Duration.zero() else Duration(diff_secs, diff_nanos);
+    };
+
+    /// Returns the elapsed interval from self to other (`other - self`).
+    /// A backward interval is clamped to Duration.zero().
+    public until(self, other: MonoTime): Duration = {
         let mutable diff_secs = other.secs - self.secs;
         let mutable diff_nanos = other.nanos - self.nanos;
         if diff_nanos < 0 then {

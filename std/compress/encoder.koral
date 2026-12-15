@@ -22,9 +22,13 @@ given DeflateBitWriter {
     };
 
     protected write_huffman(self, code: Int, length: Int): Void = {
-        for bit in 0..<length then {
-            self.write_bits((code >> (length - bit - 1)) & 1, 1);
+        let mutable input = code;
+        let mutable reversed = 0;
+        for _ in 0..<length then {
+            reversed = (reversed << 1) | (input & 1);
+            input = input >> 1;
         };
+        self.write_bits(reversed, length);
     };
 
     protected finish(self): List[UInt8] = {
@@ -110,8 +114,21 @@ protected let deflate_find_match(
             and data[at + 1] == data[position + 1]
             and data[at + 2] == data[position + 2] then {
             let mutable length = 3;
-            while length < maximum and data[at + length] == data[position + length] then {
-                length += 1;
+            let a = data.borrow_ptr();
+            let b = data.borrow_ptr();
+            if unsafe {
+                compare_memory(
+                    a + at + 3,
+                    b + position + 3,
+                    UInt(maximum - 3),
+                ) == 0
+            } then {
+                length = maximum;
+            } else {
+                while length < maximum
+                    and data[at + length] == data[position + length] then {
+                    length += 1;
+                };
             };
             if length > best_length then {
                 best_length = length;
@@ -132,7 +149,11 @@ protected let deflate_fixed_block(
     final: Bool,
     level: Int,
 ): List[UInt8] = {
-    let writer = DeflateBitWriter(List[UInt8].new(), 0, 0);
+    let writer = DeflateBitWriter(
+        List[UInt8].new(capacity = data.count() + 64),
+        0,
+        0,
+    );
     writer.write_bits(if final then 1 else 0, 1);
     writer.write_bits(1, 2);
     let heads = List[Int].new(capacity = 32768);
@@ -189,16 +210,7 @@ protected let deflate_fixed_block(
                 distance_field.second,
                 distance_extra[distance_field.first],
             );
-            let end = position + match_length;
-            position += 1;
-            while position < end then {
-                if position + 3 <= data.count() then {
-                    let hash = deflate_hash(data, position);
-                    previous[position] = heads[hash];
-                    heads[hash] = position;
-                };
-                position += 1;
-            };
+            position += match_length;
         } else {
             let literal_code = fixed_literal_code(Int(data[position]));
             writer.write_huffman(literal_code.first, literal_code.second);
@@ -229,6 +241,7 @@ protected type mutable DeflateWriter[W: Writer](
     protected level: Int,
     protected mutable pending: List[UInt8],
     protected mutable input_position: Int,
+    protected crc_table: List[UInt32],
     protected mutable crc: WrappingUInt32,
     protected mutable adler_a: Int,
     protected mutable adler_b: Int,
@@ -278,6 +291,7 @@ protected let try_deflate_writer[W: Writer](
         options.level().native_level(),
         List[UInt8].new(capacity = min(options.buffer_size(), 65535)),
         0,
+        compression_crc_table(),
         WrappingUInt32(0xffffffff),
         1,
         0,
@@ -340,20 +354,55 @@ given[W: Writer] DeflateWriter[W] {
         return Result[Void].Ok({});
     };
 
-    protected update_checksum(self, byte: UInt8): Void = {
+    protected update_checksum_range(
+        self,
+        from: *UInt8,
+        count: Int,
+    ): Void = {
         if self.format == 1 then {
-            self.crc = self.crc ^ WrappingUInt32(UInt32(byte));
-            for _ in 0..<8 then {
-                self.crc = if (UInt32(self.crc) & UInt32(1)) != UInt32(0)
-                    then (self.crc >> 1) ^ WrappingUInt32(0xedb88320)
-                    else self.crc >> 1;
+            for i in 0..<count then {
+                let byte = UInt8(unsafe { from[i] });
+                let index = Int(
+                    UInt32(self.crc ^ WrappingUInt32(UInt32(byte)))
+                        & UInt32(255),
+                );
+                self.crc = (self.crc >> 8)
+                    ^ WrappingUInt32(self.crc_table[index]);
             };
         } else {
-            self.adler_a = (self.adler_a + Int(byte)) % 65521;
-            self.adler_b = (self.adler_b + self.adler_a) % 65521;
+            let old_a = self.adler_a;
+            let mutable sum = 0;
+            let mutable weighted = 0;
+            let mutable i = 0;
+            let end4 = count - count % 4;
+            while i < end4 then {
+                let b0 = Int(unsafe { from[i] });
+                let b1 = Int(unsafe { from[i + 1] });
+                let b2 = Int(unsafe { from[i + 2] });
+                let b3 = Int(unsafe { from[i + 3] });
+                sum += b0;
+                weighted += sum;
+                sum += b1;
+                weighted += sum;
+                sum += b2;
+                weighted += sum;
+                sum += b3;
+                weighted += sum;
+                i += 4;
+            };
+            while i < count then {
+                let byte = Int(unsafe { from[i] });
+                sum += byte;
+                weighted += sum;
+                i += 1;
+            };
+            self.adler_a = (old_a + sum) % 65521;
+            self.adler_b = (
+                self.adler_b + count * old_a + weighted
+            ) % 65521;
         };
-        self.size = self.size + WrappingUInt32(1);
-        self.input_position += 1;
+        self.size = self.size + WrappingUInt32(count);
+        self.input_position += count;
     };
 
     protected emit_pending(self, final: Bool): Result[Void] = {
@@ -402,14 +451,13 @@ given[W: Writer] DeflateWriter[W] {
         };
         self.ensure_header() or return;
         let mutable at = 0;
+        let from_ptr = from.elements();
         while at < from.count() then {
             let room = self.block_limit - self.pending.count();
             let amount = min(room, from.count() - at);
-            for i in 0..<amount then {
-                let byte = from[at + i];
-                self.pending.push(byte);
-                self.update_checksum(byte);
-            };
+            let chunk_ptr = unsafe { from_ptr + at };
+            push_byte_slice(self.pending, chunk_ptr, amount);
+            self.update_checksum_range(chunk_ptr, amount);
             at += amount;
             if self.pending.count() == self.block_limit then {
                 self.emit_pending(false) or return;

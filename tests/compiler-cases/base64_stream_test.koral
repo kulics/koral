@@ -53,6 +53,15 @@ let bytes_from_string(s: String): List[UInt8] = {
     return out;
 };
 
+let base64_remaining_after_drop(): []UInt8 = {
+    let decoder = Base64Decoder[ShortReader].new(
+        ShortReader(bytes_from_string("QUJDREVG"), 0, 8),
+    );
+    let buffer = make_bytes(3);
+    assert(decoder.read(into = buffer).unwrap() == 3, "lifetime base64 prefix");
+    return decoder.into_parts().second;
+};
+
 let next_bytes(seed: UInt, length: Int): Pair[List[UInt8], UInt] = {
     let out = List[UInt8].new();
     let mutable state = seed;
@@ -206,7 +215,7 @@ let main(): Int = {
     };
     let prefix_parts = prefix.into_parts();
     assert(
-        prefix_parts.second == bytes_from_string("!!!!TAIL"),
+        String.from_bytes(prefix_parts.second).unwrap() == "!!!!TAIL",
         "base64 parts recover invalid quartet and read-ahead",
     );
     assert(prefix_parts.first.read_all().unwrap().count() == 0, "base64 parts EOF");
@@ -223,8 +232,15 @@ let main(): Int = {
     assert(owned.read(into = one).unwrap() == 3, "owned base64 prefix");
     assert(owned.into_inner().is_error(), "base64 buffered output blocks inner");
     let owned_parts = owned.into_parts();
-    assert(owned_parts.second == bytes_from_string("DEF"), "base64 parts recover output");
+    assert(
+        String.from_bytes(owned_parts.second).unwrap() == "DEF",
+        "base64 parts recover output",
+    );
     assert(owned_parts.first.read_all().unwrap().count() == 0, "base64 parts reader");
+    assert(
+        String.from_bytes(base64_remaining_after_drop()).unwrap() == "DEF",
+        "base64 parts bytes outlive decoder",
+    );
     println("base64 stream errors ok");
     return 0;
 };

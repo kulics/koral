@@ -55,9 +55,10 @@ given[R: Reader] HexDecoder[R] {
     public position(self): Int;
     /// Return the wrapped reader after rejecting a retained high nibble.
     public into_inner(self): Result[R];
-    /// Return the wrapped reader, a retained high nibble, and all unread
-    /// source read-ahead in delivery order.
-    public into_parts(self): Pair[R, List[UInt8]];
+    /// Return the wrapped reader and an owned read-only slice containing a
+    /// retained high nibble followed by all unread source read-ahead in
+    /// delivery order.
+    public into_parts(self): Pair[R, []UInt8];
 };
 
 /// Reads through a HexDecoder.

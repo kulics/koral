@@ -1,5 +1,14 @@
 using "std" { ... };
 using "std/io" { ByteBuffer, Reader, Writer };
+
+private let json_read_scratch(): List[UInt8] = {
+    let bytes = List[UInt8].new(capacity = 4096);
+    for _ in 0..<4096 then {
+        bytes.push(0);
+    };
+    return bytes;
+};
+
 /// A strict incremental RFC 8259 token and value decoder.
 public type mutable JsonDecoder[R: Reader](
     protected mutable inner: Option[R],
@@ -12,6 +21,8 @@ public type mutable JsonDecoder[R: Reader](
     protected mutable root: JsonRootState,
     protected mutable frames: List[JsonStreamFrame],
     protected mutable finished: Bool,
+    protected mutable read_scratch: List[UInt8],
+    protected mutable operation_depth: Int,
     protected mutable failure: Option[JsonFailure],
 );
 
@@ -34,6 +45,8 @@ given[R: Reader] JsonDecoder[R] {
             JsonRootState.Start(),
             List[JsonStreamFrame].new(),
             false,
+            json_read_scratch(),
+            0,
             Option[JsonFailure].None(),
         );
 
@@ -62,6 +75,15 @@ given[R: Reader] JsonDecoder[R] {
         return Result[R].Ok(inner);
     };
 
+    /// Return the wrapped reader plus an owned read-only slice of bytes not
+    /// handed off as a token or value. Unread source bytes follow retained
+    /// bytes in wire order.
+    public into_parts(self): Pair[R, []UInt8] = {
+        let inner = self.inner_ref();
+        self.inner = Option[R].None();
+        return Pair[R, []UInt8](inner, self.buffer.into_slice());
+    };
+
     protected remember_failure(self, error: Error): Error = {
         self.failure = Option[JsonFailure].Some(JsonFailure(error));
         return error;
@@ -79,32 +101,45 @@ given[R: Reader] JsonDecoder[R] {
         if self.eof then {
             return Result[Bool].Ok(false);
         };
-        if self.cursor == self.buffer.count() then {
-            self.buffer.clear();
-            self.cursor = 0;
-        };
         let remaining = self.options.byte_limit - self.source_bytes_read;
         let mutable want = 4096;
         if remaining < want then {
             want = max(1, remaining + 1);
         };
-        let chunk = make_bytes(want);
-        let n = self.inner_ref().read(into = chunk) or let error in {
+        let amount = want;
+        let n = self.read_scratch.borrow_slice(
+            (window) => self.inner_ref().read(into = window[0..<amount]),
+        ) or let error in {
             self.failure = Option[JsonFailure].Some(JsonFailure(error));
             return Result[Bool].Error(error);
         };
-        if n < 0 or n > want then {
+        if n < 0 or n > amount then {
             panic("JsonDecoder: reader returned invalid byte count");
         };
         if n == 0 then {
             self.eof = true;
             return Result[Bool].Ok(false);
         };
-        for i in 0..<n then {
-            self.buffer.push(chunk[i]);
-        };
+        push_byte_slice(self.buffer, self.read_scratch.borrow_ptr(), n);
         self.source_bytes_read += n;
         return Result[Bool].Ok(true);
+    };
+
+    protected commit_consumed(self): Void = {
+        if self.cursor == 0 then {
+            return;
+        };
+        let remaining = self.buffer.count() - self.cursor;
+        if remaining == 0 then {
+            self.buffer.clear();
+        } else {
+            let pointer = self.buffer.borrow_mut_ptr();
+            unsafe {
+                move_memory(pointer, pointer + self.cursor, UInt(remaining));
+            };
+            self.buffer.truncate(remaining);
+        };
+        self.cursor = 0;
     };
 
     protected peek_offset(self, offset: Int): Result[Option[UInt8]] = {
@@ -677,6 +712,14 @@ given[R: Reader] JsonDecoder[R] {
 
     /// Return the next token, or `None` only after one complete value and EOF.
     public next(self): Result[Option[JsonToken]] = {
+        let result = self.next_impl();
+        if self.operation_depth == 0 and result.is_ok() then {
+            self.commit_consumed();
+        };
+        return result;
+    };
+
+    protected next_impl(self): Result[Option[JsonToken]] = {
         if self.finished then {
             return Result[Option[JsonToken]].Ok(Option[JsonToken].None());
         };
@@ -941,8 +984,7 @@ given[R: Reader] JsonDecoder[R] {
         };
     };
 
-    /// Decode one complete `JsonValue` from the current decoder position.
-    public decode_value(self): Result[JsonValue] = {
+    protected decode_value_impl(self): Result[JsonValue] = {
         let token = self.next() or return;
         return when token in {
             .Some(value) then self.token_to_value(value),
@@ -952,9 +994,23 @@ given[R: Reader] JsonDecoder[R] {
         };
     };
 
-    /// Validate the rest of the stream, including its root and trailing EOF.
-    /// Repeated successful calls are harmless.
-    public finish(self): Result[Void] = {
+    /// Decode one complete `JsonValue` from the current decoder position.
+    public decode_value(self): Result[JsonValue] = {
+        self.operation_depth += 1;
+        let result = self.decode_value_impl();
+        self.operation_depth -= 1;
+        when result in {
+            .Ok(value) then {
+                if self.operation_depth == 0 then {
+                    self.commit_consumed();
+                };
+                return Result[JsonValue].Ok(value);
+            },
+            .Error(error) then return Result[JsonValue].Error(error),
+        };
+    };
+
+    protected finish_impl(self): Result[Void] = {
         if self.finished then {
             return Result[Void].Ok({});
         };
@@ -965,6 +1021,23 @@ given[R: Reader] JsonDecoder[R] {
             let _ = self.next() or return;
         };
         return Result[Void].Ok({});
+    };
+
+    /// Validate the rest of the stream, including its root and trailing EOF.
+    /// Repeated successful calls are harmless.
+    public finish(self): Result[Void] = {
+        self.operation_depth += 1;
+        let result = self.finish_impl();
+        self.operation_depth -= 1;
+        when result in {
+            .Ok(_) then {
+                if self.operation_depth == 0 then {
+                    self.commit_consumed();
+                };
+                return Result[Void].Ok({});
+            },
+            .Error(error) then return Result[Void].Error(error),
+        };
     };
 };
 

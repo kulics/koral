@@ -60,10 +60,11 @@ given[R: Reader] Base64Decoder[R] {
     /// Return the wrapped reader after rejecting any retained encoded or
     /// decoded bytes.
     public into_inner(self): Result[R];
-    /// Return the wrapped reader plus all retained bytes in delivery order:
-    /// unread decoded output, the current encoded group, then unread source
-    /// read-ahead. Parse failures do not discard the malformed source tail.
-    public into_parts(self): Pair[R, List[UInt8]];
+    /// Return the wrapped reader plus an owned read-only slice of all retained
+    /// bytes in delivery order: unread decoded output, the current encoded
+    /// group, then unread source read-ahead. Parse failures do not discard the
+    /// malformed source tail.
+    public into_parts(self): Pair[R, []UInt8];
 };
 
 /// Reads through a Base64Decoder.

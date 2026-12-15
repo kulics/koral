@@ -57,9 +57,20 @@ given TcpListener {
     public fd(self): Int = Int(self.fd_raw);
 
     /// Bind to a socket address and start listening.
-    /// Flow: create socket → set SO_REUSEADDR → bind → listen(128)
-    /// On any failure, closes the fd and returns Error.
-    public bind[T: ToSocketAddr](addr: T): Result[TcpListener] = {
+    /// Flow: create socket → set SO_REUSEADDR → bind → listen(128).
+    public bind[T: ToSocketAddr](addr: T): Result[TcpListener] =
+        TcpListener.bind_with_backlog(addr, 128);
+
+    /// Bind to a socket address and start listening with an explicit backlog.
+    /// HTTP uses this protected entry point so its server configuration owns
+    /// the socket capacity without expanding the public generic net API.
+    protected bind_with_backlog[T: ToSocketAddr](
+        addr: T,
+        backlog: Int,
+    ): Result[TcpListener] = {
+        if backlog <= 0 or backlog > Int(Int32.max_value()) then {
+            return Result[TcpListener].Error("invalid TCP listener backlog");
+        };
         let addr = when addr.to_socket_addr() in {
             .Ok(value) then value,
             .Error(_) then {
@@ -124,8 +135,7 @@ given TcpListener {
             return Result[TcpListener].Error(error);
         };
 
-        // Listen with backlog=128
-        let listen_result = unsafe { __koral_socket_listen(fd, Int32(128)) };
+        let listen_result = unsafe { __koral_socket_listen(fd, Int32(backlog)) };
         if listen_result != 0 then {
             let error = system_error_from_socket(
                 operation = "listen on TCP socket",

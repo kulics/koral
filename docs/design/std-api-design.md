@@ -253,9 +253,9 @@ Apply that rule to API design as follows:
 - for heavier values or handle-adjacent types such as `DateTime`, follow the type's own `type` or `type mutable` semantics when the method is observational or derived
 - for heap-owning containers (typically `type mutable`), set algebra operations such as `union`, `intersection`, `difference`, and `symmetric_difference` follow the container's own semantics even though they are mathematically operator-like
 
-`duration_to` should be classified by type semantics, not by name alone:
+`since` and `until` should be classified by type semantics, not by name alone:
 
-- on scalar-like time values (typically `type`), `duration_to(self, other)` is naturally value-style
+- on scalar-like time values (typically `type`), `since(self, other)` and `until(self, other)` are naturally value-style
 - on heavier timestamp-like types, follow the type's own declaration semantics
 
 Likewise, predicates such as `is_subset_of` and `is_superset_of` are observational set queries, not arithmetic consumption. They should follow the normal observation semantics for containers.

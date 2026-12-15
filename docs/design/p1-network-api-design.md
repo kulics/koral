@@ -160,9 +160,19 @@ public type sendable TlsCertificate;
 
 given TlsCertificate {
     public from_pem(bytes: []UInt8): Result[TlsCertificate];
-    public from_pem_all(bytes: []UInt8): Result[List[TlsCertificate]];
+    public from_pem_all(bytes: []UInt8): Result[FrozenList[TlsCertificate]];
     public from_der(bytes: []UInt8): Result[TlsCertificate];
     public der(self): FrozenList[UInt8];
+};
+
+public type sendable TlsPrivateKey;
+
+given TlsPrivateKey {
+    public from_pem(
+        bytes: []UInt8,
+        password: Option[String] = .None(),
+    ): Result[TlsPrivateKey];
+    public from_der(bytes: []UInt8): Result[TlsPrivateKey];
 };
 
 public type sendable TlsErrorKind {
@@ -450,6 +460,11 @@ given HttpServerConfig {
     public with_max_request_header_bytes(self, bytes: Int): HttpServerConfig;
     public with_request_io_timeout(self, timeout: Duration): HttpServerConfig;
     public with_keepalive_timeout(self, timeout: Duration): HttpServerConfig;
+    public with_max_request_body_bytes(self, bytes: Int): HttpServerConfig;
+    public with_worker_threads(self, count: Int): HttpServerConfig;
+    public with_max_connections(self, count: Int): HttpServerConfig;
+    public with_task_queue_capacity(self, capacity: Int): HttpServerConfig;
+    public with_listen_backlog(self, backlog: Int): HttpServerConfig;
 };
 
 public type mutable HttpServer;

@@ -6,7 +6,9 @@
 // EXPECT: add_ok
 // EXPECT: sub_ok
 // EXPECT: wrap_around_ok
-// EXPECT: duration_to_ok
+// EXPECT: since_until_ok
+// EXPECT: cross_midnight_ok
+// EXPECT: equal_nano_interval_ok
 // EXPECT: eq_ord_ok
 // EXPECT: to_string_ok
 // EXPECT: parse_ok
@@ -96,12 +98,48 @@ let main(): Int = {
     assert(t7.minute() == 30, "wrap back min");
     println("wrap_around_ok");
 
-    // duration_to: duration from self to other (forward)
+    // until moves forward; since moves backward around the clock.
     let ta = ClockTime.new(hour = 10, minute = 0, second = 0).unwrap();
     let tb = ClockTime.new(hour = 12, minute = 0, second = 0).unwrap();
-    let diff = ta.duration_to(tb);
-    assert(diff.as_seconds() == Int64(7200), "duration_to 2h");
-    println("duration_to_ok");
+    assert(ta.until(tb).as_seconds() == Int64(7200), "until 2h");
+    assert(tb.since(ta).as_seconds() == Int64(7200), "since 2h");
+    assert(tb.until(ta).as_seconds() == Int64(79200), "until wrap 22h");
+    assert(ta.since(tb).as_seconds() == Int64(79200), "since wrap 22h");
+    println("since_until_ok");
+
+    let before_midnight = ClockTime.new(
+        hour = 23,
+        minute = 59,
+        second = 59,
+        nanosecond = 999_999_999,
+    ).unwrap();
+    let after_midnight = ClockTime.new(
+        hour = 0,
+        minute = 0,
+        second = 0,
+        nanosecond = 1,
+    ).unwrap();
+    assert(
+        before_midnight.until(after_midnight).as_nanoseconds() == Int64(2),
+        "until cross midnight",
+    );
+    assert(
+        after_midnight.since(before_midnight).as_nanoseconds() == Int64(2),
+        "since cross midnight",
+    );
+    println("cross_midnight_ok");
+
+    assert(ta.since(ta).as_nanoseconds() == Int64(0), "equal since");
+    assert(ta.until(ta).as_nanoseconds() == Int64(0), "equal until");
+    let nano_after = ClockTime.new(
+        hour = 10,
+        minute = 0,
+        second = 0,
+        nanosecond = 1,
+    ).unwrap();
+    assert(ta.until(nano_after).as_nanoseconds() == Int64(1), "nano until");
+    assert(nano_after.since(ta).as_nanoseconds() == Int64(1), "nano since");
+    println("equal_nano_interval_ok");
 
     // eq and ord
     let x = ClockTime.new(hour = 10, minute = 30, second = 0).unwrap();

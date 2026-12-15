@@ -60,7 +60,10 @@ response factory 位于 `HttpResponse`：`error`、`not_found`、`redirect`。
 server 公开 mutable `HttpServerRequest`（peer、monotonic request id、
 request accessor 与 decoded path parameter）、immutable `HttpServerConfig`
 与共享 `HttpServer`，通过
-既有 `TaskPool` 并发处理连接。parser 限制 header 行数与总
+既有 `TaskPool` 并发处理连接。server config 独立限制 worker thread、
+accepted/open connection、TaskPool pending queue 与 TCP listen backlog；默认值保留
+既有 4 workers、256 queue slots、128 backlog，并将 connection ceiling 设为 256。
+parser 限制 header 行数与总
 bytes，严格支持 HTTP/1.1 `Content-Length` / chunked request body，并将 request
 body 保持为一次性 Reader；未消费完 body 的连接不会复用。response 按固定长度
 或 chunked 输出，`Connection: close` 与 server shutdown 都会关闭 keep-alive
@@ -257,7 +260,10 @@ control byte 都在 parser/render 边界校验。MIME 参数名与 media
 type/disposition 主 token 统一为小写；值与参数顺序保留。`Cookie` 只代表
 request header 中的单个 cookie-pair，`Cookie.parse_header` 负责有序的
 `name=value; ...` header；`SetCookie` 单独保留并验证 Domain、Path、Expires、
-Max-Age、Secure、HttpOnly、Partitioned、SameSite 与扩展属性。std/http
+Max-Age、Secure、HttpOnly、Partitioned、SameSite 与扩展属性。parser 将
+quoted-string / quoted-pair cookie value 规范化为未引用值；request
+`Cookie` header 每次序列化时重新 quote/escape DQUOTE、backslash 与分隔符，
+因此从 `CookieJar` 发送始终可逆且不会把已解码的分号当成新 cookie。std/http
 不会自动读取、保存或发送 cookie。
 
 multipart parser 用固定 4 KiB source chunk、一个前向 boundary suffix

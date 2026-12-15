@@ -1,5 +1,14 @@
 using "std" { ... };
-using "std/io" { Reader, Writer, IoError };
+using "std/io" { ByteBuffer, Reader, Writer, IoError };
+
+private let hex_decoder_input(): List[UInt8] = {
+    let bytes = List[UInt8].new(capacity = 4096);
+    for _ in 0..<4096 then {
+        bytes.push(0);
+    };
+    return bytes;
+};
+
 /// A streaming hexadecimal decoder over a byte reader.
 public type mutable HexDecoder[R: Reader](
     protected mutable inner: Option[R],
@@ -7,6 +16,7 @@ public type mutable HexDecoder[R: Reader](
     protected mutable pending_position: Int,
     protected mutable input: List[UInt8],
     protected mutable input_at: Int,
+    protected mutable input_end: Int,
     protected mutable source_position: Int,
     protected mutable eof: Bool,
     protected mutable failure: Option[HexFailure],
@@ -21,7 +31,8 @@ given[R: Reader] HexDecoder[R] {
             Option[R].Some(from),
             Option[UInt8].None(),
             0,
-            List[UInt8].new(),
+            hex_decoder_input(),
+            0,
             0,
             0,
             false,
@@ -42,7 +53,7 @@ given[R: Reader] HexDecoder[R] {
             return Result[R].Error(failure.error);
         };
         if self.pending is .Some(_)
-            or self.input_at < self.input.count() then {
+            or self.input_at < self.input_end then {
             return Result[R].Error(
                 HexError(
                     "HexDecoder: buffered data remains",
@@ -55,21 +66,33 @@ given[R: Reader] HexDecoder[R] {
         return Result[R].Ok(inner);
     };
 
-    /// Return the wrapped reader, a retained high nibble, and all unread
-    /// source read-ahead in delivery order.
-    public into_parts(self): Pair[R, List[UInt8]] = {
+    /// Return the wrapped reader and an owned read-only slice containing a
+    /// retained high nibble followed by all unread source read-ahead in
+    /// delivery order.
+    public into_parts(self): Pair[R, []UInt8] = {
         let inner = self.inner_ref();
-        let remaining = List[UInt8].new();
+        let input_count = self.input_end - self.input_at;
+        let pending_count = if self.pending is .Some(_) then 1 else 0;
+        let remaining = ByteBuffer.new(capacity = pending_count + input_count);
         when self.pending in {
-            .Some(byte) then remaining.push(byte),
+            .Some(byte) then {
+                let pending = UInt8(byte);
+                unsafe {
+                    remaining.append_from_ptr(&pending as *UInt8, 1);
+                };
+            },
             .None() then {},
         };
-        remaining.push_list(
-            self.input.sublist(self.input_at..<self.input.count()),
-            ...,
-        );
+        unsafe {
+            if input_count > 0 then {
+                remaining.append_from_ptr(
+                    self.input.borrow_ptr() + self.input_at,
+                    input_count,
+                );
+            };
+        };
         self.inner = Option[R].None();
-        return Pair[R, List[UInt8]](inner, remaining);
+        return Pair[R, []UInt8](inner, remaining.into_slice());
     };
 
     protected remember_failure(self, error: Error): Error = {
@@ -109,16 +132,17 @@ given[R: Reader] HexDecoder[R]: Reader {
         };
         let mutable output = 0;
         while output < into.count() and not self.eof then {
-            if self.input_at >= self.input.count() then {
-                self.input.clear();
+            if self.input_at >= self.input_end then {
                 self.input_at = 0;
+                self.input_end = 0;
                 let remaining = into.count() - output;
                 let want = min(
                     4096,
                     remaining * 2 - if self.pending is .Some(_) then 1 else 0,
                 );
-                let chunk = make_bytes(want);
-                let n = self.inner_ref().read(into = chunk) or let error in {
+                let n = self.input.borrow_slice(
+                    (window) => self.inner_ref().read(into = window[0..<want]),
+                ) or let error in {
                     self.remember_failure(error);
                     return Result[Int].Error(error);
                 };
@@ -140,9 +164,9 @@ given[R: Reader] HexDecoder[R]: Reader {
                     };
                     break;
                 };
-                self.input.push_slice(chunk[0..<n]);
+                self.input_end = n;
             };
-            while self.input_at < self.input.count() and output < into.count() then {
+            while self.input_at < self.input_end and output < into.count() then {
                 let b = self.input[self.input_at];
                 let at = self.source_position;
                 when self.pending in {

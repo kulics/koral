@@ -637,14 +637,38 @@ int __koral_tls_private_key_pem_to_der_with_password(
         !array_value || !copy_external || !release) {
         snprintf(koral_tls_global_error, sizeof(koral_tls_global_error),
             "password-protected private keys are unsupported");
-        return -1;
+        return -2;
     }
     CFDataRef encoded = data_create(NULL, bytes, (CFIndex)length);
     CFStringRef passphrase = string_create(
         NULL, password, (CFIndex)password_length, kCFStringEncodingUTF8, false
     );
     CFArrayRef imported = NULL;
-    SecExternalFormat format = kSecFormatUnknown;
+    SecExternalFormat format = kSecFormatOpenSSL;
+    static const uint8_t encrypted_pkcs8_marker[] =
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----";
+    static const uint8_t encrypted_openssl_marker[] =
+        "Proc-Type: 4,ENCRYPTED";
+    if (length >= sizeof(encrypted_pkcs8_marker) - 1 &&
+        memcmp(
+            bytes,
+            encrypted_pkcs8_marker,
+            sizeof(encrypted_pkcs8_marker) - 1
+        ) == 0) {
+        format = kSecFormatWrappedPKCS8;
+    } else {
+        size_t marker_length = sizeof(encrypted_openssl_marker) - 1;
+        for (size_t index = 0; index + marker_length <= length; ++index) {
+            if (memcmp(
+                    bytes + index,
+                    encrypted_openssl_marker,
+                    marker_length
+                ) == 0) {
+                format = kSecFormatWrappedOpenSSL;
+                break;
+            }
+        }
+    }
     SecExternalItemType item_type = kSecItemTypePrivateKey;
     SecItemImportExportKeyParameters parameters;
     memset(&parameters, 0, sizeof(parameters));
@@ -665,6 +689,11 @@ int __koral_tls_private_key_pem_to_der_with_password(
     int result = -1;
     if (external) {
         result = copy_data_out(external, out, out_capacity, out_length);
+    } else if (key) {
+        snprintf(koral_tls_global_error, sizeof(koral_tls_global_error),
+            "password-protected private-key export is unsupported (OSStatus %d)",
+            (int)status);
+        result = -2;
     } else {
         snprintf(koral_tls_global_error, sizeof(koral_tls_global_error),
             "Security.framework rejected password-protected private key (OSStatus %d)",

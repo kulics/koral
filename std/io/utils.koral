@@ -12,21 +12,32 @@ using "std" { ... };
 // Reader extensions
 // ============================================================================
 
+private let reader_scratch(count: Int): List[UInt8] = {
+    let bytes = List[UInt8].new(capacity = count);
+    for _ in 0..<count then {
+        bytes.push(0);
+    };
+    return bytes;
+};
+
 /// Adds whole-stream reads to every `Reader`.
 given Reader {
 
     /// Read all bytes from self until EOF into an owned read-only window.
     /// The window retains its storage after the Reader and this call go away.
     public read_all(self): Result[[]UInt8] = {
-        let out: List[UInt8] = [];
-        let chunk = make_bytes(4096);
+        let out = ByteBuffer.new();
+        let chunk = reader_scratch(65536);
         while true then {
-            when self.read(into = chunk) in {
+            when chunk.borrow_slice((window) => self.read(into = window)) in {
                 .Ok(n) then {
+                    if n < 0 or n > chunk.count() then {
+                        panic("Reader.read_all: reader returned invalid byte count");
+                    };
                     if n == 0 then {
                         return .Ok(out.into_slice());
                     };
-                    out.push_slice(chunk[0..<n]);
+                    unsafe { out.append_from_ptr(chunk.borrow_ptr(), n); };
                 },
                 .Error(e) then {
                     return .Error(e);
@@ -45,22 +56,30 @@ given Reader {
         if max_bytes < 0 then {
             panic("read_all_limited: negative max_bytes");
         };
-        let out = List[UInt8].new();
-        let chunk = make_bytes(4096);
+        let out = ByteBuffer.new();
+        let chunk = reader_scratch(65536);
         while out.count() < max_bytes then {
             let want = min(chunk.count(), max_bytes - out.count());
-            when self.read(into = chunk[0..<want]) in {
+            when chunk.borrow_slice(
+                (window) => self.read(into = window[0..<want]),
+            ) in {
                 .Ok(n) then {
+                    if n < 0 or n > want then {
+                        panic(
+                            "Reader.read_all_limited: reader returned invalid byte count",
+                        );
+                    };
                     if n == 0 then {
                         return .Ok(out.into_slice());
                     };
-                    out.push_slice(chunk[0..<n]);
+                    unsafe { out.append_from_ptr(chunk.borrow_ptr(), n); };
                 },
                 .Error(e) then return .Error(e),
             };
         };
-        let extra = make_bytes(1);
-        when self.read(into = extra) in {
+        when chunk.borrow_slice(
+            (window) => self.read(into = window[0..<1]),
+        ) in {
             .Ok(n) then {
                 if n == 0 then {
                     return .Ok(out.into_slice());

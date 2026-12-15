@@ -96,8 +96,10 @@ given TlsAcceptor {
 given TlsCertificate {
     /// Parse one PEM-encoded X.509 certificate.
     public from_pem(bytes: []UInt8): Result[TlsCertificate];
-    /// Parse every certificate in a PEM chain in appearance order.
-    public from_pem_all(bytes: []UInt8): Result[List[TlsCertificate]];
+    /// Parse multiple PEM-encoded X.509 certificates in appearance order.
+    ///
+    /// Bytes outside certificate encapsulation boundaries are ignored.
+    public from_pem_all(bytes: []UInt8): Result[FrozenList[TlsCertificate]];
     /// Parse and canonicalize one DER-encoded X.509 certificate.
     public from_der(bytes: []UInt8): Result[TlsCertificate];
     /// Return the certificate's canonical DER bytes.
@@ -106,10 +108,10 @@ given TlsCertificate {
 
 /// Parse private keys without exposing their encoded representation.
 given TlsPrivateKey {
-    /// Parse a PEM private key, using `password` when it is non-empty.
+    /// Parse a PEM private key, using `password` when one is provided.
     ///
     /// Backends which cannot decrypt encrypted PEM keys return `.Unsupported()`.
-    public from_pem(bytes: []UInt8, password: String = ""): Result[TlsPrivateKey];
+    public from_pem(bytes: []UInt8, password: Option[String] = .None()): Result[TlsPrivateKey];
     /// Parse and canonicalize an unencrypted PKCS#8 DER private key.
     public from_der(bytes: []UInt8): Result[TlsPrivateKey];
 };

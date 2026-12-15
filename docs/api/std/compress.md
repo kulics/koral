@@ -94,6 +94,12 @@ given[R: Reader] GzipDecoder[R] {
     ///
     /// On any decoding failure, return the error and leave the reader owned.
     public into_inner(self): Result[R];
+    /// Validate the stream through its trailer, then return the wrapped reader
+    /// and an owned read-only slice of compressed bytes retained by read-ahead.
+    ///
+    /// Unread decoded output, a remembered failure, a partial decode, or
+    /// non-byte-aligned state prevents handoff and leaves the reader owned.
+    public into_parts(self): Result[Pair[R, []UInt8]];
 };
 
 /// Read decoded gzip bytes through the standard Reader interface.
@@ -126,6 +132,12 @@ given[R: Reader] DeflateDecoder[R] {
     ///
     /// On any decoding failure, return the error and leave the reader owned.
     public into_inner(self): Result[R];
+    /// Validate the stream through its trailer, then return the wrapped reader
+    /// and an owned read-only slice of compressed bytes retained by read-ahead.
+    ///
+    /// Unread decoded output, a remembered failure, a partial decode, or
+    /// non-byte-aligned state prevents handoff and leaves the reader owned.
+    public into_parts(self): Result[Pair[R, []UInt8]];
 };
 
 /// Read decoded zlib/DEFLATE bytes through the standard Reader interface.
@@ -254,11 +266,11 @@ given CompressionOptions {
 
 /// Construct and update immutable decoder policies.
 given DecompressionOptions {
-    /// Return options with a finite 64 MiB output ceiling and 16 KiB buffers.
+    /// Return options with a finite 64 MiB output ceiling and 64 KiB buffers.
     ///
     /// The ceiling matches the adjacent HTTP decompression default. A negative
     /// ceiling or non-positive buffer size is a programmer error and panics.
-    public new(max_output_bytes: Int = 67108864, buffer_size: Int = 16384): DecompressionOptions;
+    public new(max_output_bytes: Int = 67108864, buffer_size: Int = 65536): DecompressionOptions;
     /// Return the decoded-byte ceiling enforced across the whole stream.
     public max_output_bytes(self): Int;
     /// Return the bounded input and decoded working-buffer size.

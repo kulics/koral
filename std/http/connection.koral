@@ -8,17 +8,20 @@ using "std/time" { MonoTime };
 using "std/tls" { TlsClientConfig, TlsConnection, TlsConnector, TlsError };
 using "std/url" { Url, UrlBuilder, UrlHost };
 given HttpServerControl {
-    protected register(self, socket: TcpSocket): UInt = {
-        let id = self.connection_counter.fetch_add(UInt(1));
+    protected try_register(self, socket: TcpSocket, limit: Int): Option[UInt] = {
         self.connection_mutex.lock();
+        defer self.connection_mutex.unlock();
+        if self.connections.count() >= limit then {
+            return Option[UInt].None();
+        };
+        let id = self.connection_counter.fetch_add(UInt(1));
         self.connections.push(
             Pair[UInt, Pair[TcpSocket, AtomicBool]](
                 id,
                 Pair[TcpSocket, AtomicBool](socket, AtomicBool.new(false)),
             ),
         );
-        self.connection_mutex.unlock();
-        return id;
+        return Option[UInt].Some(id);
     };
 
     protected set_active(self, id: UInt, active: Bool): Void = {
@@ -252,7 +255,7 @@ given HttpConnection {
 
     protected set_deadline(self, deadline: Option[MonoTime]): Result[Void] = {
         let duration = when deadline in {
-            .Some(value) then duration_until(value),
+            .Some(value) then remaining_until(value),
             .None() then Duration.zero(),
         };
         if deadline.is_some() and duration.as_milliseconds() <= 0 then {

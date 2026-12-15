@@ -1,5 +1,14 @@
 using "std" { ... };
-using "std/io" { Reader, Writer, IoError };
+using "std/io" { ByteBuffer, Reader, Writer, IoError };
+
+private let base64_decoder_input(): List[UInt8] = {
+    let bytes = List[UInt8].new(capacity = 4096);
+    for _ in 0..<4096 then {
+        bytes.push(0);
+    };
+    return bytes;
+};
+
 /// A streaming base64 decoder over a byte reader.
 public type mutable Base64Decoder[R: Reader](
     protected mutable inner: Option[R],
@@ -9,6 +18,7 @@ public type mutable Base64Decoder[R: Reader](
     protected mutable decoded_start: Int,
     protected mutable input: List[UInt8],
     protected mutable input_at: Int,
+    protected mutable input_end: Int,
     protected mutable source_position: Int,
     protected url_safe: Bool,
     protected mutable eof: Bool,
@@ -27,7 +37,8 @@ given[R: Reader] Base64Decoder[R] {
             0,
             List[UInt8].new(),
             0,
-            List[UInt8].new(),
+            base64_decoder_input(),
+            0,
             0,
             0,
             false,
@@ -44,7 +55,8 @@ given[R: Reader] Base64Decoder[R] {
             0,
             List[UInt8].new(),
             0,
-            List[UInt8].new(),
+            base64_decoder_input(),
+            0,
             0,
             0,
             true,
@@ -69,7 +81,7 @@ given[R: Reader] Base64Decoder[R] {
         };
         if self.decoded_start < self.decoded.count()
             or self.encoded.count() != 0
-            or self.input_at < self.input.count() then {
+            or self.input_at < self.input_end then {
             return Result[R].Error(
                 Base64Error(
                     "Base64Decoder: buffered data remains",
@@ -82,23 +94,37 @@ given[R: Reader] Base64Decoder[R] {
         return Result[R].Ok(inner);
     };
 
-    /// Return the wrapped reader plus all retained bytes in delivery order:
-    /// unread decoded output, the current encoded group, then unread source
-    /// read-ahead. Parse failures do not discard the malformed source tail.
-    public into_parts(self): Pair[R, List[UInt8]] = {
+    /// Return the wrapped reader plus an owned read-only slice of all retained
+    /// bytes in delivery order: unread decoded output, the current encoded
+    /// group, then unread source read-ahead. Parse failures do not discard the
+    /// malformed source tail.
+    public into_parts(self): Pair[R, []UInt8] = {
         let inner = self.inner_ref();
-        let remaining = List[UInt8].new();
-        remaining.push_list(
-            self.decoded.sublist(self.decoded_start..<self.decoded.count()),
-            ...,
+        let decoded_count = self.decoded.count() - self.decoded_start;
+        let input_count = self.input_end - self.input_at;
+        let remaining = ByteBuffer.new(
+            capacity = decoded_count + self.encoded.count() + input_count,
         );
-        remaining.push_list(self.encoded, ...);
-        remaining.push_list(
-            self.input.sublist(self.input_at..<self.input.count()),
-            ...,
-        );
+        unsafe {
+            if decoded_count > 0 then {
+                remaining.append_from_ptr(
+                    self.decoded.borrow_ptr() + self.decoded_start,
+                    decoded_count,
+                );
+            };
+            remaining.append_from_ptr(
+                self.encoded.borrow_ptr(),
+                self.encoded.count(),
+            );
+            if input_count > 0 then {
+                remaining.append_from_ptr(
+                    self.input.borrow_ptr() + self.input_at,
+                    input_count,
+                );
+            };
+        };
         self.inner = Option[R].None();
-        return Pair[R, List[UInt8]](inner, remaining);
+        return Pair[R, []UInt8](inner, remaining.into_slice());
     };
 
     protected remember_failure(self, error: Error): Error = {
@@ -176,15 +202,16 @@ given[R: Reader] Base64Decoder[R] {
         if self.eof or self.decoded.count() > self.decoded_start then {
             return Result[Void].Ok({});
         };
-        if self.input_at >= self.input.count() then {
-            self.input.clear();
+        if self.input_at >= self.input_end then {
             self.input_at = 0;
-            let chunk = make_bytes(4096);
-            let n = self.inner_ref().read(into = chunk) or let error in {
+            self.input_end = 0;
+            let n = self.input.borrow_slice(
+                (window) => self.inner_ref().read(into = window),
+            ) or let error in {
                 self.remember_failure(error);
                 return Result[Void].Error(error);
             };
-            if n < 0 or n > chunk.count() then {
+            if n < 0 or n > self.input.count() then {
                 panic("Base64Decoder: reader returned invalid byte count");
             };
             if n == 0 then {
@@ -192,9 +219,9 @@ given[R: Reader] Base64Decoder[R] {
                 self.finish_at_eof() or return;
                 return Result[Void].Ok({});
             };
-            self.input.push_slice(chunk[0..<n]);
+            self.input_end = n;
         };
-        while self.input_at < self.input.count() then {
+        while self.input_at < self.input_end then {
             let b = self.input[self.input_at];
             self.input_at += 1;
             self.source_position += 1;

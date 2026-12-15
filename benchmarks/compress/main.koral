@@ -1,0 +1,161 @@
+using "std" { ... };
+using "std/compress" {
+    CompressionOptions,
+    DecompressionOptions,
+    DeflateEncoder,
+    DeflateDecoder,
+};
+using "std/io" { ByteBuffer, Reader, Seeker, SeekOrigin, Writer };
+using "std/time" { MonoTime };
+
+private let payload_size: Int = 1024 * 1024;
+
+private let append_repeating(
+    output: List[UInt8],
+    pattern: *UInt8,
+    pattern_count: Int,
+    count: Int,
+): Void = {
+    let mutable written = 0;
+    output.reserve(count);
+    while written < count then {
+        let amount = min(pattern_count, count - written);
+        for i in 0..<amount then {
+            output.push(unsafe { pattern[i] });
+        };
+        written += amount;
+    };
+};
+
+private let random_byte_stream(
+    output: List[UInt8],
+    count: Int,
+    initial: UInt,
+): UInt = {
+    let mutable state = initial;
+    for _ in 0..<count then {
+        state = (state * UInt(1664525) + UInt(1013904223)) % UInt(4294967296);
+        output.push(UInt8(state >> UInt(24)));
+    };
+    return state;
+};
+
+private let payload(kind: Int): List[UInt8] = {
+    let output = List[UInt8].new(capacity = payload_size);
+    let repetitive =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n";
+    let repetitive_bytes = repetitive.borrow_ptr();
+    let repetitive_count = repetitive.count();
+    let text =
+        "Koral streams compress reproducible text while preserving checksums and bounded memory.\n";
+    let text_bytes = text.borrow_ptr();
+    let text_count = text.count();
+    if kind == 0 then {
+        append_repeating(
+            output,
+            repetitive_bytes,
+            repetitive_count,
+            payload_size,
+        );
+    } else if kind == 1 then {
+        append_repeating(output, text_bytes, text_count, payload_size);
+    } else if kind == 2 then {
+        let _ = random_byte_stream(output, payload_size, UInt(0x13579bdf));
+    } else {
+        let mutable at = 0;
+        let mutable state = UInt(0x2468ace0);
+        while at < payload_size then {
+            let amount = min(4096, payload_size - at);
+            when (at / 4096) % 4 in {
+                0 then append_repeating(
+                    output,
+                    repetitive_bytes,
+                    repetitive_count,
+                    amount,
+                ),
+                1 then append_repeating(
+                    output,
+                    text_bytes,
+                    text_count,
+                    amount,
+                ),
+                2 then {
+                    state = random_byte_stream(output, amount, state);
+                },
+                _ then {
+                    let start = at % 4096;
+                    for i in 0..<amount then {
+                        output.push(UInt8((i * 37 + start) & 255));
+                    };
+                },
+            };
+            at += amount;
+        };
+    };
+    return output;
+};
+
+private let checksum(bytes: []UInt8): UInt = {
+    let mutable hash = UInt(2166136261);
+    for byte in bytes then {
+        hash = (hash ^ UInt(byte))
+            * UInt(16777619)
+            % UInt(4294967296);
+    };
+    return hash;
+};
+
+private let run_case(name: String, kind: Int): Void = {
+    let source = payload(kind);
+    let source_hash = source.borrow_slice((bytes) => checksum(bytes));
+    let storage = ByteBuffer.new(capacity = source.count());
+    let encoder = DeflateEncoder[ByteBuffer].new(
+        storage,
+        options = CompressionOptions.new().with_buffer_size(32768),
+    ).unwrap();
+    let encode_start = MonoTime.now();
+    source.borrow_slice((bytes) => encoder.write_all(from = bytes)).unwrap();
+    let compressed_input = encoder.into_inner().unwrap();
+    compressed_input.seek(SeekOrigin.Start(0)).unwrap();
+    let encode_ns = encode_start.elapsed().as_nanoseconds();
+    let compressed_size = compressed_input.count();
+    let decoder = DeflateDecoder[ByteBuffer].new(
+        compressed_input,
+        options = DecompressionOptions.new(),
+    ).unwrap();
+    let decode_start = MonoTime.now();
+    let decoded = decoder.read_all().unwrap();
+    let decode_ns = decode_start.elapsed().as_nanoseconds();
+    assert(
+        checksum(decoded) == source_hash,
+        "benchmark round trip",
+    );
+    println(
+        "RESULT \(name) \(encode_ns) \(decode_ns) \(compressed_size) \(source_hash)",
+    );
+};
+
+private let run_read_all_baseline(name: String, kind: Int): Void = {
+    let source = payload(kind);
+    let source_hash = source.borrow_slice((bytes) => checksum(bytes));
+    source.borrow_slice((bytes) => {
+        let reader = ByteBuffer.from_bytes(bytes);
+        let started = MonoTime.now();
+        let copied = reader.read_all().unwrap();
+        let elapsed = started.elapsed().as_nanoseconds();
+        assert(
+            checksum(copied) == source_hash,
+            "read_all baseline",
+        );
+        println("BASELINE \(name) \(elapsed)");
+    });
+};
+
+let main(): Int = {
+    run_case("repetitive", 0);
+    run_case("text", 1);
+    run_case("random", 2);
+    run_case("mixed", 3);
+    run_read_all_baseline("random-read-all", 2);
+    return 0;
+};

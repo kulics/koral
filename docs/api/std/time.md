@@ -75,10 +75,12 @@ given ClockTime: Sub[Duration] {
     public sub(self, v: Duration): ClockTime;
 };
 
-/// Forward duration measurement between two times of day.
+/// Wrapped interval measurement between two times of day.
 given ClockTime {
-    /// Computes the Duration from self to other (returns other - self, wraps forward).
-    public duration_to(self, other: ClockTime): Duration;
+    /// Returns the backward wrapped distance from self to other, in [0, 24h).
+    public since(self, other: ClockTime): Duration;
+    /// Returns the forward wrapped distance from self to other, in [0, 24h).
+    public until(self, other: ClockTime): Duration;
 };
 
 /// Eq conformance over the nanoseconds since midnight.
@@ -307,10 +309,12 @@ given DateTime: Sub[Duration] {
     public sub(self, v: Duration): DateTime;
 };
 
-/// Duration measurement between two instants.
+/// Signed interval measurement between two instants.
 given DateTime {
-    /// Computes the Duration from self to other (returns other - self).
-    public duration_to(self, other: DateTime): Duration;
+    /// Returns the signed interval from other to self (`self - other`).
+    public since(self, other: DateTime): Duration;
+    /// Returns the signed interval from self to other (`other - self`).
+    public until(self, other: DateTime): Duration;
 };
 
 /// Eq conformance over the UTC instant, independent of timezone.
@@ -393,11 +397,14 @@ given MonoTime: Sub[Duration] {
     public sub(self, v: Duration): MonoTime;
 };
 
-/// Duration measurement to another monotonic instant.
+/// Non-negative interval measurement between monotonic instants.
 given MonoTime {
-    /// Computes the Duration from self to other (returns other - self).
-    /// If the result would be negative, returns Duration.zero().
-    public duration_to(self, other: MonoTime): Duration;
+    /// Returns the elapsed interval from other to self (`self - other`).
+    /// A backward interval is clamped to Duration.zero().
+    public since(self, other: MonoTime): Duration;
+    /// Returns the elapsed interval from self to other (`other - self`).
+    /// A backward interval is clamped to Duration.zero().
+    public until(self, other: MonoTime): Duration;
 };
 
 /// Eq conformance over the monotonic clock reading.

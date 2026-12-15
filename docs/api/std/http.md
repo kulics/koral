@@ -514,10 +514,11 @@ given HttpProxyConfig {
     public auth(self): HttpProxyAuth;
 };
 
-/// Immutable HTTP server parser and connection timeout policy.
+/// Immutable HTTP server parser, connection, and concurrency policy.
 given HttpServerConfig {
-    /// Use bounded headers, a 30-second request deadline, and a 30-second
-    /// keep-alive idle timeout.
+    /// Use bounded headers, four worker threads, at most 256 active
+    /// connections, a 256-item task queue, and the listener's historical
+    /// backlog of 128.
     public new(): HttpServerConfig;
     /// Limit the number of request header fields.
     public with_max_request_headers(self, count: Int): HttpServerConfig;
@@ -530,6 +531,14 @@ given HttpServerConfig {
     public with_keepalive_timeout(self, timeout: Duration): HttpServerConfig;
     /// Limit bytes accepted from one server request body.
     public with_max_request_body_bytes(self, bytes: Int): HttpServerConfig;
+    /// Set the number of persistent TaskPool worker threads.
+    public with_worker_threads(self, count: Int): HttpServerConfig;
+    /// Limit connections accepted but not yet fully closed by the server.
+    public with_max_connections(self, count: Int): HttpServerConfig;
+    /// Bound the HTTP worker pool's pending task queue.
+    public with_task_queue_capacity(self, capacity: Int): HttpServerConfig;
+    /// Set the operating-system TCP listener backlog.
+    public with_listen_backlog(self, backlog: Int): HttpServerConfig;
 };
 
 /// Parse HTTP route patterns and inspect path matches.
