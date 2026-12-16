@@ -8,7 +8,7 @@ using "std" { ... };
 
 using "std/os" { Path, ToPath, env_all_raw };
 using "std/time" { MonoTime };
-using "std/async" { Timer, run_parallel_task };
+using "std/async" { Timer, spawn_parallel_task };
 using "std/io" { Writer, SystemError, system_error_from_platform };
 
 // ============================================================================
@@ -78,16 +78,20 @@ private let proc_poll_sleep(): Void = {
         .Error(_) then return,
     };
     let t = Timer.new(d);
-    t.wait();
+    let _ = t.wait();
 };
 
 /// Convert a list of C strings to an array of NUL-terminated UInt8 pointers
 /// for FFI. The `CString` values must outlive the FFI call.
 private let argv_to_ptrs(argv: List[CString]): **UInt8 = {
     let count = argv.count();
-    let ptrs = unsafe { alloc_memory[*UInt8](UInt(count)) };
+    let ptrs = unsafe {
+        alloc_memory[*UInt8](UInt(count))
+    };
     for i in 0..<count then {
-        unsafe { init_memory(ptrs + i, argv[i].borrow_ptr()) };
+        unsafe {
+            init_memory(ptrs + i, argv[i].borrow_ptr())
+        };
     };
     return ptrs;
 };
@@ -97,7 +101,9 @@ private let env_entry_name_len(entry: CString): Int = {
     let p = entry.borrow_ptr();
     let mutable i = 0;
     while i < entry.count() then {
-        if unsafe { p[i] } == UInt8(61) then {
+        if unsafe {
+            p[i]
+        } == UInt8(61) then {
             return i;
         };
         i += 1;
@@ -115,7 +121,9 @@ private let env_entry_named(entry: CString, name: String): Bool = {
     let np = name.borrow_ptr();
     let mutable i = 0;
     while i < nlen then {
-        if unsafe { ep[i] != np[i] } then {
+        if unsafe {
+            ep[i] != np[i]
+        } then {
             return false;
         };
         i += 1;
@@ -176,11 +184,17 @@ private let env_strs_to_ptrs(strs: List[CString]): **UInt8 = {
     };
     // 表要带 NULL 终止符：运行时的 PATH 提取按「走到 null」遍历（POSIX
     // envp 惯例），缺终止符会在只落 PATH 的解析里越界读（2026-12-04 修）。
-    let ptrs = unsafe { alloc_memory[*UInt8](UInt(count + 1)) };
-    for i in 0..<count then {
-        unsafe { init_memory(ptrs + i, strs[i].borrow_ptr()) };
+    let ptrs = unsafe {
+        alloc_memory[*UInt8](UInt(count + 1))
     };
-    unsafe { init_memory(ptrs + count, null) };
+    for i in 0..<count then {
+        unsafe {
+            init_memory(ptrs + i, strs[i].borrow_ptr())
+        };
+    };
+    unsafe {
+        init_memory(ptrs + count, null)
+    };
     return ptrs;
 };
 
@@ -207,16 +221,19 @@ public type sendable SpawnError(protected value: SpawnErrorValue);
 /// Construct and inspect process-spawn failures.
 given SpawnError {
     /// Construct a failure for an executable that could not be found.
-    public not_found(program: String, cause: SystemError): SpawnError =
-        SpawnError(SpawnErrorValue.NotFound(program, cause));
+    public not_found(program: String, cause: SystemError): SpawnError = SpawnError(
+        SpawnErrorValue.NotFound(program, cause),
+    );
 
     /// Construct a failure for an executable that cannot be run.
-    public permission_denied(program: String, cause: SystemError): SpawnError =
-        SpawnError(SpawnErrorValue.PermissionDenied(program, cause));
+    public permission_denied(program: String, cause: SystemError): SpawnError = SpawnError(
+        SpawnErrorValue.PermissionDenied(program, cause),
+    );
 
     /// Construct an otherwise uncategorized spawn failure.
-    public other(program: String, cause: SystemError): SpawnError =
-        SpawnError(SpawnErrorValue.Other(program, cause));
+    public other(program: String, cause: SystemError): SpawnError = SpawnError(
+        SpawnErrorValue.Other(program, cause),
+    );
 
     /// Return the stable failure classification.
     public kind(self): SpawnErrorKind = when self.value in {
@@ -263,11 +280,7 @@ given SpawnError: Error {
 // ============================================================================
 
 protected type sendable RunErrorValue {
-    Timeout(
-        program: String,
-        partial_stdout: FrozenList[UInt8],
-        partial_stderr: FrozenList[UInt8],
-    ),
+    Timeout(program: String, partial_stdout: FrozenList[UInt8], partial_stderr: FrozenList[UInt8]),
     Other(program: String, cause: Error),
 };
 
@@ -291,8 +304,9 @@ given RunError {
         RunError(RunErrorValue.Timeout(program, partial_stdout, partial_stderr));
 
     /// Construct a non-timeout run failure while preserving its cause.
-    public other(program: String, cause: Error): RunError =
-        RunError(RunErrorValue.Other(program, cause));
+    public other(program: String, cause: Error): RunError = RunError(
+        RunErrorValue.Other(program, cause),
+    );
 
     /// Return the stable failure classification.
     public kind(self): RunErrorKind = when self.value in {
@@ -340,8 +354,7 @@ private let run_error_wrap(program: String, e: Error): RunError =
     RunError.other(program, e);
 
 /// `run()` 限时形的空输出占位（run 不捕获 stdout/stderr）。
-private let run_empty_partial(): FrozenList[UInt8] =
-    List[UInt8].new().into_frozen_list();
+private let run_empty_partial(): FrozenList[UInt8] = List[UInt8].new().into_frozen_list();
 
 // ============================================================================
 // EnvAction (internal)
@@ -414,7 +427,7 @@ given Command {
     };
 
     /// Set an environment variable (chainable).
-    public set_env(self, name: String, value: String): Command = {
+    public with_env(self, name: String, value: String): Command = {
         self.storage.env_actions.push(EnvAction.Set(name, value));
         return self;
     };
@@ -432,25 +445,25 @@ given Command {
     };
 
     /// Set the child process working directory (chainable).
-    public set_current_dir[T: ToPath](self, path: T): Command = {
+    public with_current_dir[T: ToPath](self, path: T): Command = {
         self.storage.work_dir = Option[Path].Some(path.to_path());
         return self;
     };
 
     /// Configure stdin redirection (chainable).
-    public set_stdin(self, cfg: IoRedirect): Command = {
+    public with_stdin(self, cfg: IoRedirect): Command = {
         self.storage.stdin_cfg = cfg;
         return self;
     };
 
     /// Configure stdout redirection (chainable).
-    public set_stdout(self, cfg: IoRedirect): Command = {
+    public with_stdout(self, cfg: IoRedirect): Command = {
         self.storage.stdout_cfg = cfg;
         return self;
     };
 
     /// Configure stderr redirection (chainable).
-    public set_stderr(self, cfg: IoRedirect): Command = {
+    public with_stderr(self, cfg: IoRedirect): Command = {
         self.storage.stderr_cfg = cfg;
         return self;
     };
@@ -460,7 +473,7 @@ given Command {
     /// （SIGKILL；**孙进程不杀**——超时杀只作用于直接子进程，孙进程的
     /// 生命周期归其父），读管道给宽限期（内部固定 1s），到点关闭读端，
     /// 返回类型化的 `RunErrorKind.Timeout`（消息 "timeout: <program>"）。
-    public set_timeout(self, timeout: Option[Duration]): Command = {
+    public with_timeout(self, timeout: Option[Duration]): Command = {
         self.storage.timeout = timeout;
         return self;
     };
@@ -558,9 +571,13 @@ given Command {
         };
 
         // Free the per-spawn pointer arrays on every path out of here.
-        unsafe { dealloc_memory(argv_ptrs) };
+        unsafe {
+            dealloc_memory(argv_ptrs)
+        };
         if env_ptrs != null then {
-            unsafe { dealloc_memory(env_ptrs) };
+            unsafe {
+                dealloc_memory(env_ptrs)
+            };
         };
 
         // spawn 之后释放本 builder 持有的管道/文件重定向：fd 已 dup 进子进
@@ -589,18 +606,11 @@ given Command {
                     SpawnError.permission_denied(program, cause),
                 );
             };
-            return Result[Process].Error(
-                SpawnError.other(program, cause),
-            );
+            return Result[Process].Error(SpawnError.other(program, cause));
         };
 
         let child = Process(
-            make_process_storage(
-                proc.pid,
-                proc.stdin_fd,
-                proc.stdout_fd,
-                proc.stderr_fd,
-            ),
+            make_process_storage(proc.pid, proc.stdin_fd, proc.stdout_fd, proc.stderr_fd),
         );
 
         // stdin 喂字节（IoRedirect.Bytes）：库内边读边写——管道先同步取走
@@ -610,9 +620,11 @@ given Command {
             if child.take_stdin_pipe() is .Some(pipe) then {
                 let payload = data;
                 let writer = pipe;
-                let _ = run_parallel_task(() => {
-                    let _ = writer.write(from = payload.as_slice());
-                });
+                let _ = spawn_parallel_task(
+                    () => {
+                        let _ = writer.write(from = payload.as_slice());
+                    },
+                );
             };
         };
 
@@ -627,10 +639,12 @@ given Command {
     /// with take_stdin_pipe() when the child should read a stdin feed.
     public run(self): Result[ExitStatus] = {
         if self.storage.stdin_cfg is .Piped() then {
-            return Result[ExitStatus].Error(RunError.other(
-                self.storage.program,
-                "run() does not support Piped stdin; use spawn() and take_stdin_pipe()",
-            ));
+            return Result[ExitStatus].Error(
+                RunError.other(
+                    self.storage.program,
+                    "run() does not support Piped stdin; use spawn() and take_stdin_pipe()",
+                ),
+            );
         };
         let timeout = self.storage.timeout;
         return when self.spawn() in {
@@ -665,15 +679,19 @@ given Command {
                             };
                             proc_poll_sleep();
                         };
-                        Result[ExitStatus].Error(RunError.timeout(
-                            self.storage.program,
-                            run_empty_partial(),
-                            run_empty_partial(),
-                        ))
+                        Result[ExitStatus].Error(
+                            RunError.timeout(
+                                self.storage.program,
+                                run_empty_partial(),
+                                run_empty_partial(),
+                            ),
+                        )
                     },
                 }
             },
-            .Error(e) then Result[ExitStatus].Error(run_error_wrap(self.storage.program, e)),
+            .Error(e) then Result[ExitStatus].Error(
+                run_error_wrap(self.storage.program, e),
+            ),
         };
     };
 
@@ -724,7 +742,9 @@ given Command {
                     },
                 }
             },
-            .Error(e) then Result[CommandOutput].Error(run_error_wrap(self.storage.program, e)),
+            .Error(e) then Result[CommandOutput].Error(
+                run_error_wrap(self.storage.program, e),
+            ),
         };
     };
 };

@@ -66,9 +66,9 @@ private let gzip_bytes(source: List[UInt8], write_chunk: Int): List[UInt8] = {
     let storage = ByteBuffer.new();
     let encoder = GzipEncoder[ShortWriter].new(
         ShortWriter(storage, 1),
-        options = CompressionOptions.new().with_level(
-            CompressionLevel.best(),
-        ).with_buffer_size(7),
+        options = CompressionOptions.new().with_level(CompressionLevel.best()).with_buffer_size(
+            7,
+        ),
     ).unwrap();
     let mutable at = 0;
     while at < source.count() then {
@@ -92,11 +92,9 @@ private let deflate_bytes_at_level(
     level: Int,
 ): List[UInt8] = {
     let storage = ByteBuffer.new();
-    let encoder = DeflateEncoder[ShortWriter].new(
+    let encoder = ZlibEncoder[ShortWriter].new(
         ShortWriter(storage, 2),
-        options = CompressionOptions.new().with_level(
-            CompressionLevel.fixed(level),
-        ),
+        options = CompressionOptions.new().with_level(CompressionLevel.fixed(level)),
     ).unwrap();
     let mutable at = 0;
     while at < source.count() then {
@@ -119,7 +117,7 @@ private let deflate_bytes_with_block_size(
     block_size: Int,
 ): List[UInt8] = {
     let storage = ByteBuffer.new();
-    let encoder = DeflateEncoder[ByteBuffer].new(
+    let encoder = ZlibEncoder[ByteBuffer].new(
         storage,
         options = CompressionOptions.new(buffer_size = block_size),
     ).unwrap();
@@ -172,10 +170,7 @@ private let crafted_zlib_window_stream(distance: Int): List[UInt8] = {
     return bytes;
 };
 
-private let gzip_bytes_at_default(
-    source: List[UInt8],
-    write_chunk: Int,
-): List[UInt8] = {
+private let gzip_bytes_at_default(source: List[UInt8], write_chunk: Int): List[UInt8] = {
     let storage = ByteBuffer.new();
     let encoder = GzipEncoder[ShortWriter].new(
         ShortWriter(storage, 3),
@@ -185,9 +180,8 @@ private let gzip_bytes_at_default(
     while at < source.count() then {
         let start = at;
         let end = min(source.count(), at + write_chunk);
-        source.borrow_slice(
-            (bytes) => encoder.write_all(from = bytes[start..<end]),
-        ).unwrap();
+        source.borrow_slice((bytes) => encoder.write_all(from = bytes[start..<end])).unwrap(
+        );
         at = end;
     };
     encoder.finish().unwrap();
@@ -209,9 +203,7 @@ private let dropped_unfinished_gzip(): List[UInt8] = {
 private let detached_gzip_tail(encoded: List[UInt8]): []UInt8 = {
     let decoder = GzipDecoder[ShortReader].new(
         ShortReader(encoded, 0, 4096),
-        options = DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-        ),
+        options = DecompressionOptions.new(max_output_bytes = Int.max_value()),
     ).unwrap();
     let output = make_bytes(128);
     assert(
@@ -222,11 +214,9 @@ private let detached_gzip_tail(encoded: List[UInt8]): []UInt8 = {
 };
 
 private let detached_deflate_tail(encoded: List[UInt8]): []UInt8 = {
-    let decoder = DeflateDecoder[ShortReader].new(
+    let decoder = ZlibDecoder[ShortReader].new(
         ShortReader(encoded, 0, 4096),
-        options = DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-        ),
+        options = DecompressionOptions.new(max_output_bytes = Int.max_value()),
     ).unwrap();
     let output = make_bytes(128);
     assert(
@@ -244,7 +234,10 @@ private let assert_compression_error(
         assert(concrete.operation().count() > 0, "compression operation accessor");
         assert(concrete.detail().count() > 0, "compression detail accessor");
         when kind_expected in {
-            .InvalidData() then assert(concrete.kind() is .InvalidData(), "invalid-data kind"),
+            .InvalidData() then assert(
+                concrete.kind() is .InvalidData(),
+                "invalid-data kind",
+            ),
             .Truncated() then assert(concrete.kind() is .Truncated(), "truncated kind"),
             .DecodedLimit() then assert(
                 concrete.kind() is .DecodedLimit(),
@@ -292,11 +285,9 @@ let main(): Int = {
     for length in 0..<129 then {
         let source = generated(length);
         let encoded = deflate_bytes(source, length % 11 + 1);
-        let decoder = DeflateDecoder[ShortReader].new(
+        let decoder = ZlibDecoder[ShortReader].new(
             ShortReader(encoded, 0, length % 7 + 1),
-            options = DecompressionOptions.new(
-                max_output_bytes = Int.max_value(),
-            ),
+            options = DecompressionOptions.new(max_output_bytes = Int.max_value()),
         ).unwrap();
         let deflate_decoded = decoder.read_all() or let error in {
             panic("deflate length \(length): " + error.message());
@@ -305,23 +296,19 @@ let main(): Int = {
     };
     println("compress stream deflate ok");
 
-    let encoded_vector = deflate_bytes(
-        "hello".as_bytes().to_list(),
-        2,
-    );
+    let encoded_vector = deflate_bytes("hello".as_bytes().to_list(), 2);
     assert(
         encoded_vector == decode_hex("789ccb48cdc9c90700062c0215").unwrap().to_list(),
         "fixed-Huffman zlib encoder vector",
     );
     assert(
-        deflate_bytes("abcabcabcabc".as_bytes().to_list(), 1)
-            == decode_hex("789c4b4c4a8623001de00499").unwrap().to_list(),
+        deflate_bytes("abcabcabcabc".as_bytes().to_list(), 1) == decode_hex(
+            "789c4b4c4a8623001de00499",
+        ).unwrap().to_list(),
         "LZ77 zlib encoder vector",
     );
 
-    let external_zlib_fixed = decode_hex(
-        "789ccb48cdc9c90700062c0215",
-    ).unwrap();
+    let external_zlib_fixed = decode_hex("789ccb48cdc9c90700062c0215").unwrap();
     let external_zlib_dynamic = decode_hex(
         "78daedca591640200040d12d2192e56408659621abb78fcebbdf57d74ddb997e18ad9be665ddf6e3f4d7fdbce14bd24ce4852c55a5391c0e87c3e170381c0e8713ddf9012ca1257c",
     ).unwrap();
@@ -331,7 +318,7 @@ let main(): Int = {
     let external_zlib_multiblock = decode_hex(
         "789c4a4c4a4e4944c215e800000000ffff33343236310513007cfb101f",
     ).unwrap();
-    let fixed_decoded = DeflateDecoder[ShortReader].new(
+    let fixed_decoded = ZlibDecoder[ShortReader].new(
         ShortReader(external_zlib_fixed.to_list(), 0, 1),
         options = DecompressionOptions.new(),
     ).unwrap().read_all() or let error in {
@@ -342,7 +329,7 @@ let main(): Int = {
         "fixed Huffman interoperability vector",
     );
     let dynamic_expected = repeated_payload();
-    let zlib_dynamic_decoded = DeflateDecoder[ShortReader].new(
+    let zlib_dynamic_decoded = ZlibDecoder[ShortReader].new(
         ShortReader(external_zlib_dynamic.to_list(), 0, 3),
         options = DecompressionOptions.new(),
     ).unwrap().read_all() or let error in {
@@ -362,19 +349,18 @@ let main(): Int = {
         gzip_dynamic_decoded.to_list() == dynamic_expected,
         "dynamic Huffman gzip interoperability vector",
     );
-    let multiblock_decoded = DeflateDecoder[ShortReader].new(
+    let multiblock_decoded = ZlibDecoder[ShortReader].new(
         ShortReader(external_zlib_multiblock.to_list(), 0, 1),
         options = DecompressionOptions.new(),
     ).unwrap().read_all() or let error in {
         panic("multiblock vector: " + error.message());
     };
     assert(
-        String.from_bytes_lossy(multiblock_decoded)
-            == "abcdabcdabcdabcdxxxxxxxxxxxxxxxxx1234512345",
+        String.from_bytes_lossy(multiblock_decoded) == "abcdabcdabcdabcdxxxxxxxxxxxxxxxxx1234512345",
         "non-byte-aligned multi-block zlib interoperability vector",
     );
     let valid_window_boundary = crafted_zlib_window_stream(256);
-    let boundary_decoder = DeflateDecoder[ShortReader].new(
+    let boundary_decoder = ZlibDecoder[ShortReader].new(
         ShortReader(valid_window_boundary, 0, 1),
         options = DecompressionOptions.new(max_output_bytes = 260),
     ).unwrap();
@@ -390,7 +376,7 @@ let main(): Int = {
         "zlib exact output limit position",
     );
     let invalid_window = crafted_zlib_window_stream(257);
-    let invalid_window_decoder = DeflateDecoder[ShortReader].new(
+    let invalid_window_decoder = ZlibDecoder[ShortReader].new(
         ShortReader(invalid_window, 0, 1),
         options = DecompressionOptions.new(max_output_bytes = 261),
     ).unwrap();
@@ -415,16 +401,11 @@ let main(): Int = {
         compressed_megabyte.count() < 1024 * 64,
         "one MiB repetitive input fixed-Huffman ratio",
     );
-    let expanded_megabyte = DeflateDecoder[ShortReader].new(
+    let expanded_megabyte = ZlibDecoder[ShortReader].new(
         ShortReader(compressed_megabyte, 0, 17),
-        options = DecompressionOptions.new(
-            max_output_bytes = 1024 * 1024,
-        ),
+        options = DecompressionOptions.new(max_output_bytes = 1024 * 1024),
     ).unwrap().read_all().unwrap().to_list();
-    assert(
-        expanded_megabyte == one_megabyte,
-        "one MiB compressed chunking round trip",
-    );
+    assert(expanded_megabyte == one_megabyte, "one MiB compressed chunking round trip");
     let gzip_megabyte = gzip_bytes_at_default(one_megabyte, 1009);
     assert(
         gzip_megabyte.count() < 1024 * 64,
@@ -432,30 +413,21 @@ let main(): Int = {
     );
     let gzip_expanded_megabyte = GzipDecoder[ShortReader].new(
         ShortReader(gzip_megabyte, 0, 19),
-        options = DecompressionOptions.new(
-            max_output_bytes = 1024 * 1024,
-        ),
+        options = DecompressionOptions.new(max_output_bytes = 1024 * 1024),
     ).unwrap().read_all().unwrap().to_list();
     assert(
         gzip_expanded_megabyte == one_megabyte,
         "one MiB gzip compressed chunking round trip",
     );
     for level in 1..<10 then {
-        let at_level = deflate_bytes_at_level(
-            repeated_payload(),
-            level * 7 + 1,
-            level,
-        );
-        assert(
-            at_level.count() < 512,
-            "compression level \(level) uses LZ77",
-        );
+        let at_level = deflate_bytes_at_level(repeated_payload(), level * 7 + 1, level);
+        assert(at_level.count() < 512, "compression level \(level) uses LZ77");
     };
     println("compress stream vectors ok");
 
     let large_source = generated(70000);
     let large_encoded = deflate_bytes(large_source, 8192);
-    let large_decoder = DeflateDecoder[ShortReader].new(
+    let large_decoder = ZlibDecoder[ShortReader].new(
         ShortReader(large_encoded, 0, 997),
         options = DecompressionOptions.new(
             max_output_bytes = Int.max_value(),
@@ -487,9 +459,7 @@ let main(): Int = {
 
     let untouched_gzip = GzipDecoder[ShortReader].new(
         ShortReader(copy_bytes(encoded), 0, 7),
-        options = DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-        ),
+        options = DecompressionOptions.new(max_output_bytes = Int.max_value()),
     ).unwrap();
     when untouched_gzip.into_parts() in {
         .Ok(_) then assert(false, "untouched gzip decoder detached"),
@@ -505,11 +475,9 @@ let main(): Int = {
     );
 
     let deflate_encoded = deflate_bytes(source, 5);
-    let untouched_deflate = DeflateDecoder[ShortReader].new(
+    let untouched_deflate = ZlibDecoder[ShortReader].new(
         ShortReader(copy_bytes(deflate_encoded), 0, 11),
-        options = DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-        ),
+        options = DecompressionOptions.new(max_output_bytes = Int.max_value()),
     ).unwrap();
     when untouched_deflate.into_parts() in {
         .Ok(_) then assert(false, "untouched deflate decoder detached"),
@@ -518,10 +486,7 @@ let main(): Int = {
             CompressionErrorKind.Lifecycle(),
         ),
     };
-    assert(
-        untouched_deflate.position() == 0,
-        "untouched deflate position preserved",
-    );
+    assert(untouched_deflate.position() == 0, "untouched deflate position preserved");
     assert(
         untouched_deflate.read_all().unwrap().to_list() == source,
         "untouched deflate remains reusable",
@@ -552,7 +517,7 @@ let main(): Int = {
         "full-buffer gzip later detach",
     );
 
-    let full_deflate = DeflateDecoder[ShortReader].new(
+    let full_deflate = ZlibDecoder[ShortReader].new(
         ShortReader(copy_bytes(deflate_encoded), 0, 4096),
         options = DecompressionOptions.new(
             max_output_bytes = Int.max_value(),
@@ -571,17 +536,11 @@ let main(): Int = {
             CompressionErrorKind.Lifecycle(),
         ),
     };
-    assert(
-        full_deflate.read_all().unwrap().count() == 0,
-        "full-buffer deflate reusable",
-    );
+    assert(full_deflate.read_all().unwrap().count() == 0, "full-buffer deflate reusable");
 
     let nonfinal_source = generated(96);
-    let nonfinal_encoded = deflate_bytes_with_block_size(
-        nonfinal_source,
-        64,
-    );
-    let nonfinal = DeflateDecoder[ShortReader].new(
+    let nonfinal_encoded = deflate_bytes_with_block_size(nonfinal_source, 64);
+    let nonfinal = ZlibDecoder[ShortReader].new(
         ShortReader(nonfinal_encoded, 0, 4096),
         options = DecompressionOptions.new(
             max_output_bytes = Int.max_value(),
@@ -593,10 +552,7 @@ let main(): Int = {
         nonfinal.read(into = first_block).unwrap() == 64,
         "exact non-final block output",
     );
-    assert(
-        nonfinal.decoded_position() == 64,
-        "exact non-final decoded position",
-    );
+    assert(nonfinal.decoded_position() == 64, "exact non-final decoded position");
     when nonfinal.into_parts() in {
         .Ok(_) then assert(false, "exact non-final decoder detached"),
         .Error(error) then assert_compression_error(
@@ -605,8 +561,7 @@ let main(): Int = {
         ),
     };
     assert(
-        nonfinal.read_all().unwrap().to_list()
-            == nonfinal_source.sublist(64..<96),
+        nonfinal.read_all().unwrap().to_list() == nonfinal_source.sublist(64..<96),
         "exact non-final decoder reusable",
     );
 
@@ -614,9 +569,7 @@ let main(): Int = {
     malformed[10] = malformed[10] ^ UInt8(255);
     let bad = GzipDecoder[ShortReader].new(
         ShortReader(malformed, 0, 2),
-        options = DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-        ),
+        options = DecompressionOptions.new(max_output_bytes = Int.max_value()),
     ).unwrap();
     when bad.read_all() in {
         .Ok(_) then assert(false, "malformed gzip accepted"),
@@ -639,9 +592,7 @@ let main(): Int = {
     };
     let short = GzipDecoder[ShortReader].new(
         ShortReader(truncated, 0, 1),
-        options = DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-        ),
+        options = DecompressionOptions.new(max_output_bytes = Int.max_value()),
     ).unwrap();
     when short.read_all() in {
         .Ok(_) then assert(false, "truncated gzip accepted"),
@@ -662,9 +613,7 @@ let main(): Int = {
     trailing.push(123);
     let gzip_handoff = GzipDecoder[ShortReader].new(
         ShortReader(trailing, 0, 100),
-        options = DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-        ),
+        options = DecompressionOptions.new(max_output_bytes = Int.max_value()),
     ).unwrap();
     let gzip_handoff_output = make_bytes(source.count());
     assert(
@@ -687,9 +636,7 @@ let main(): Int = {
     );
     let extra = GzipDecoder[ShortReader].new(
         ShortReader(trailing, 0, 100),
-        options = DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-        ),
+        options = DecompressionOptions.new(max_output_bytes = Int.max_value()),
     ).unwrap();
     when extra.read_all() in {
         .Ok(_) then assert(false, "gzip trailing data accepted"),
@@ -699,21 +646,16 @@ let main(): Int = {
         ),
     };
 
-    let deflate_trailing = copy_bytes(
-        deflate_bytes(source, 5),
-    );
+    let deflate_trailing = copy_bytes(deflate_bytes(source, 5));
     deflate_trailing.push(UInt8(77));
     deflate_trailing.push(UInt8(88));
-    let deflate_handoff = DeflateDecoder[ShortReader].new(
+    let deflate_handoff = ZlibDecoder[ShortReader].new(
         ShortReader(deflate_trailing, 0, 200),
-        options = DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-        ),
+        options = DecompressionOptions.new(max_output_bytes = Int.max_value()),
     ).unwrap();
     let deflate_handoff_output = make_bytes(source.count());
     assert(
-        deflate_handoff.read(into = deflate_handoff_output).unwrap()
-            == source.count(),
+        deflate_handoff.read(into = deflate_handoff_output).unwrap() == source.count(),
         "deflate handoff decoded bytes",
     );
     let deflate_handoff_parts = deflate_handoff.into_parts().unwrap();
@@ -729,9 +671,7 @@ let main(): Int = {
 
     let unsafe_handoff = GzipDecoder[ShortReader].new(
         ShortReader(encoded, 0, 3),
-        options = DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-        ),
+        options = DecompressionOptions.new(max_output_bytes = Int.max_value()),
     ).unwrap();
     assert(
         unsafe_handoff.read(into = make_bytes(1)).unwrap() == 1,
@@ -751,9 +691,7 @@ let main(): Int = {
 
     let limited = GzipDecoder[ShortReader].new(
         ShortReader(encoded, 0, 4),
-        options = DecompressionOptions.new(
-            max_output_bytes = 127,
-        ),
+        options = DecompressionOptions.new(max_output_bytes = 127),
     ).unwrap();
     when limited.read_all() in {
         .Ok(_) then assert(false, "gzip decoded limit ignored"),

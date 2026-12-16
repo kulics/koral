@@ -11,8 +11,17 @@ Import the module with `using "std" { ... };`.
 
 ## Free Functions
 ```koral
+/// Return whether the current virtual thread has received cancellation.
+public let cancellation_requested(): Bool;
+
+/// Return the current virtual thread's cancellation reason.
+public let cancellation_reason(): Option[CancellationReason];
+
+/// Return a cancellation error unless the current task is still live.
+public let check_cancellation(): Result[Void];
+
 /// 休眠指定时间
-public let sleep(d: Duration): Void;
+public let sleep(d: Duration): Result[Void];
 
 /// A `count`-byte window of zeros（工厂窗：`[]mutable UInt8` 无主窗，出生
 /// 即属调用方——读/写暂存的常形，`read(into = chunk)` 直传无需借出闭包；
@@ -55,6 +64,9 @@ public let unsafe intrinsic deinit_memory[T: Any](p: *mutable T): Void;
 
 /// Moves the value out of `p` and leaves the memory uninitialized.
 public let unsafe intrinsic take_memory[T: Any](p: *mutable T): T;
+
+/// Return the Unicode Character Database version behind the standard library.
+public let unicode_version(): String;
 
 /// Return the larger of `a` and `b`.
 public let max[T: Ord](a: T, b: T): T;
@@ -286,6 +298,15 @@ public trait Clone {
 
 ## Types
 ```koral
+/// Stable reason published by cooperative cancellation.
+public type sendable CancellationReason {
+    Requested(),
+    DeadlineExceeded(),
+};
+
+/// A cooperative cancellation failure.
+public type sendable CancellationError;
+
 /// A NUL-terminated byte string for handing text to C APIs that take `char*`.
 ///
 /// `String` promises no trailing NUL (its window may end anywhere in its
@@ -575,6 +596,18 @@ public type mutable RangeIterator[T: Step];
 public type sendable Result[T: Any] {
     Ok(value: T),
     Error(error: Error),
+};
+
+/// Unicode normalization forms supported by the root standard library.
+public type sendable UnicodeNormalizationForm {
+    /// Canonical composition.
+    Nfc(),
+    /// Canonical decomposition.
+    Nfd(),
+    /// Compatibility composition.
+    Nfkc(),
+    /// Compatibility decomposition.
+    Nfkd(),
 };
 
 /// A Unicode code point from U+0000 to U+10FFFF, possibly invalid when built
@@ -2291,6 +2324,20 @@ given WrappingUInt64: ShiftLeft[WrappingUInt64] {
 given WrappingUInt64: ShiftRight[WrappingUInt64] {
     /// Returns `self` shifted right by `other` bits, zero-filling and masking `other` modulo the width in bits.
     public shift_right(self, other: WrappingUInt64): WrappingUInt64;
+};
+
+/// Expose cancellation failures through the standard Error interface.
+given CancellationError: Error {
+    /// Return a stable human-readable cancellation diagnostic.
+    public message(self): String;
+    /// Cancellation failures do not wrap another error.
+    public source(self): Option[Error];
+};
+
+/// Inspect cooperative cancellation failures.
+given CancellationError {
+    /// Return the requested or deadline reason.
+    public reason(self): CancellationReason;
 };
 
 /// `Eq` for `Bool`: compares by value.
@@ -4034,6 +4081,10 @@ given Rune {
     /// which would render `STRAßE`; full-mapping expansions (`ß` → `SS`)
     /// never happen.
     public to_uppercase(self): Rune;
+    /// Return the Unicode simple case-folding mapping. Multi-codepoint
+    /// full-fold mappings are not applied, so the rune is returned unchanged
+    /// when Unicode defines no one-codepoint fold for it.
+    public simple_case_fold(self): Rune;
     /// Unicode letter predicate (Python `str.isalpha`: the `L*` categories).
     public is_alphabetic(self): Bool;
     /// Unicode number predicate (Python `str.isnumeric`: the `N*` categories).
@@ -4493,6 +4544,24 @@ given String {
     /// folding: rune by rune, two runes match when equal, or their simple
     /// lowercase forms match, or their simple uppercase forms match.
     public equals_ignore_case(self, other: String): Bool;
+    /// Return the full default Unicode case fold. Unlike `to_lowercase`,
+    /// mappings may expand to multiple runes, as in `ß` → `ss`.
+    public case_fold(self): String;
+    /// Return the canonical caseless form: normalize to NFD, apply full
+    /// default case folding, then normalize the result to NFD.
+    public canonical_case_fold(self): String;
+    /// Return whether the strings are equal under full default Unicode
+    /// case folding, without canonical or compatibility normalization.
+    public equals_case_fold(self, other: String): Bool;
+    /// Return whether the strings are canonically equivalent under NFC.
+    public equals_canonical(self, other: String): Bool;
+    /// Return whether the strings have the same canonical caseless form.
+    public equals_canonical_case_fold(self, other: String): Bool;
+    /// Normalize the string with the requested Unicode 13.0.0 form.
+    public normalize(self, form: UnicodeNormalizationForm = .Nfc()): String;
+    /// Return whether the string already has the requested Unicode
+    /// normalization form.
+    public is_normalized(self, form: UnicodeNormalizationForm = .Nfc()): Bool;
     /// Return the byte index of the first occurrence of `pat`, or `None` when
     /// absent; `from` names the byte index to search from (default 0). An
     /// empty pattern matches at `from` itself (so `find("")` is `Some(0)`),

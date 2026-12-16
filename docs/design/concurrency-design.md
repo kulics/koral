@@ -69,7 +69,7 @@ safe `sendable` 承诺**数据竞争自由**：跨线程共享该类型（及其
 2. **名义类型**：按声明。safe 形态编译器**验证**字段全部 `sendable`——标注写错是编译错，不是洞。`type mutable` 不标 `sendable` 即非 `sendable`，即便字段全 `sendable`：声明处定，不做推断。
 3. **泛型（条件 sendable）**：`X[A, B]` 是 `sendable` ⟺ `X` 声明了 `sendable`（含 `unsafe`）**且**全部实参 `sendable`。**这条对 safe/unsafe 统一执行**——`unsafe` 只免字段/payload 检查，不免实参条件，否则 `Channel[非sendable]` 能把非 sendable 值夹带走私（见「跨界检查」）。注意与 `Mutable` / `Foreign` 的恒等判定不同，本条需要对实参结构递归。
 4. **枚举**：`sendable` ⟺ 声明 + 全部 payload 类型 `sendable`（`unsafe` 免检查）。
-5. **函数/闭包类型**：`sendable (A) -> R` 是独立形态（前缀位，类型位仅存此形）。**形成处**检查：无捕获的函数值自然满足；lambda 只有全部捕获 `sendable` 才得 `sendable` 函数类型。放宽转换 `sendable (A) -> R` → `(A) -> R` 合法，反向拒绝。捕获判定走**约束查询**（`satisfies_sendable_constraint`）：裸泛型参数不免费——`f[T: Any]` 里 `Task.parallel` / `run_parallel_task` 捕获 `T` 被拒，`T: sendable` / `T: P`（`trait sendable`）才过；数组/弱引用等结构同样严格递归，不再穿透自由通行证（2026-11-09 裁定，堵泛型捕获洗白）。
+5. **函数/闭包类型**：`sendable (A) -> R` 是独立形态（前缀位，类型位仅存此形）。**形成处**检查：无捕获的函数值自然满足；lambda 只有全部捕获 `sendable` 才得 `sendable` 函数类型。放宽转换 `sendable (A) -> R` → `(A) -> R` 合法，反向拒绝。捕获判定走**约束查询**（`satisfies_sendable_constraint`）：裸泛型参数不免费——`f[T: Any]` 里 `Task.parallel` / `spawn_parallel_task` / `run_parallel_task` 捕获 `T` 被拒，`T: sendable` / `T: P`（`trait sendable`）才过；数组/弱引用等结构同样严格递归，不再穿透自由通行证（2026-11-09 裁定，堵泛型捕获洗白）。
 6. **trait object**：共享性**跟 trait 声明走**（2026-11-08 重设计）——`trait sendable Foo` 的对象恒 `sendable`，其余 trait 的对象不跨界。类型位的 `sendable Trait` 限定**已删除**（见「替代方案」）。
 7. **`Weak[T]` 弱句柄**：`sendable` ⟺ `T` 是 `sendable`。升级走强计数 CAS，原子 RC 下跨线程升级安全。
 8. **裸指针** `*T` / `*mutable T`、`foreign (A) -> R` 函数指针：**非 `sendable`**。跨 FFI 的共享内存由 `unsafe` 形态覆盖。
@@ -111,8 +111,8 @@ type sendable Box[T: mutable and sendable](inner: T);
 
 | 检查点 | 规则 | 时机 |
 |---|---|---|
-| `Task.parallel` / `run_parallel_task` / `TaskPool` 提交 | 参数类型是 `sendable () -> Void` | 形成/提交处 |
-| `Task.concurrent` / `run_concurrent_task` | 普通 `() -> Void`，仅留在当前线程组，不跨 OS 线程 | 形成处 |
+| `Task.parallel` / `spawn_parallel_task` / `run_parallel_task` / `TaskPool.spawn` | 参数类型是 `sendable () -> T` | 形成/提交处 |
+| `Task.concurrent` / `spawn_concurrent_task` / `run_concurrent_task` | 普通 `() -> T`，仅留在当前线程组，不跨 OS 线程 | 形成处 |
 | 闭包 | `sendable` 函数类型只收 `sendable` 捕获（判定走约束查询：裸泛型参数须带 `sendable` 约束才过） | lambda 形成处 |
 | 共享对象字段 | 字段类型必须 `sendable`（safe 形态） | 类型声明处 |
 | 全局量 / 静态量 | 类型必须 `sendable`；`let mutable` 全局的**绑定槽**与字段同协议（标量槽原子读写、引用/多字长短锁、RHS 锁外、旧值解锁后放） | 声明处 |
@@ -282,8 +282,8 @@ sendable 类型的析构在**最后句柄死亡的那个线程**执行，析构�
 | `Atomic*` | `unsafe sendable mutable`（自带原子操作，FFI 内变路径不走对象锁） |
 | `AtomicCell[T]` | `unsafe sendable mutable`（条件于 `T: sendable`；L2 单步 + L3 组合，形态见「同步原语的形状」）——`op=` 两步解糖之后，跨访问原子递增等场景的显式工具；`compare_exchange` 的 `Eq` 在锁内（L2 范围），纯函数契约写在手册 |
 | `Lazy[T]` | `unsafe sendable mutable`（条件于 `T: sendable`，与 `AtomicCell` 同形的约束位：值要发布给每个 `get` 的调用线程；L4，状态机 + 原子 `init_owner` + 条件变量自管，形态见「同步原语的形状」） |
-| `Task.parallel` / `run_parallel_task` / `TaskPool.run` | `sendable () -> Void` 跨组参数位 |
-| `Task.concurrent` / `run_concurrent_task` | 普通 `() -> Void`，仅当前线程组 |
+| `Task.parallel` / `spawn_parallel_task` / `run_parallel_task` / `TaskPool.spawn` | `sendable () -> T` 跨组参数位 |
+| `Task.concurrent` / `spawn_concurrent_task` / `run_concurrent_task` | 普通 `() -> T`，仅当前线程组 |
 
 **错误侧裁定（2026-11-08，随 trait 重设计收编）**：`Error` 是 `trait sendable`——错误类型**单一形态**，必须自行声明 `sendable` / `unsafe sendable` 才能实现它（`given` 处检查，与 Swift `Error: Sendable` 对齐）。`Result[T]` 的错误载荷是普通 `Error`（声明已携带共享性），Result 因此是 safe `sendable`。
 

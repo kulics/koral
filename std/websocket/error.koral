@@ -1,0 +1,116 @@
+using "std" { ... };
+
+protected let websocket_error(
+    kind: WebSocketErrorKind,
+    operation: String,
+    detail: String,
+    source: Option[Error] = .None(),
+): WebSocketError =
+    WebSocketError(kind, operation, detail, source);
+
+/// Inspect structured WebSocket failures.
+given WebSocketError {
+    /// Return the stable failure category.
+    public kind(self): WebSocketErrorKind = self.kind_value;
+
+    /// Return the operation that failed.
+    public operation(self): String = self.operation_value;
+
+    /// Return the operation-specific diagnostic.
+    public detail(self): String = self.detail_value;
+};
+
+/// Expose WebSocket failures through the standard Error interface.
+given WebSocketError: Error {
+    /// Render the operation and diagnostic as one message.
+    public message(self): String = self.operation_value + ": " + self.detail_value;
+
+    /// Return a wrapped URL, DNS, TLS, cancellation, or I/O failure.
+    public source(self): Option[Error] = self.source_value;
+};
+
+/// Render a WebSocket failure as its Error message.
+given WebSocketError: ToString {
+    /// Return the same text as `message()`.
+    public to_string(self): String = self.message();
+};
+
+/// Construct and inspect close status codes.
+given WebSocketCloseCode {
+    /// Validate an application close code permitted on the wire.
+    public new(code: UInt16): Result[WebSocketCloseCode] = if valid_close_code(
+        Int(code),
+    ) then Result[WebSocketCloseCode].Ok(WebSocketCloseCode(code))
+    else Result[WebSocketCloseCode].Error(
+        websocket_error(
+            WebSocketErrorKind.Protocol(),
+            "create WebSocket close code",
+            "close code \(code) is not valid on the wire",
+        ),
+    );
+
+    /// Normal closure (`1000`).
+    public normal(): WebSocketCloseCode = WebSocketCloseCode(UInt16(1000));
+
+    /// Endpoint is going away (`1001`).
+    public going_away(): WebSocketCloseCode = WebSocketCloseCode(UInt16(1001));
+
+    /// Protocol failure (`1002`).
+    public protocol_error(): WebSocketCloseCode = WebSocketCloseCode(UInt16(1002));
+
+    /// Unsupported data type (`1003`).
+    public unsupported_data(): WebSocketCloseCode = WebSocketCloseCode(UInt16(1003));
+
+    /// Invalid UTF-8 payload (`1007`).
+    public invalid_payload(): WebSocketCloseCode = WebSocketCloseCode(UInt16(1007));
+
+    /// Policy violation (`1008`).
+    public policy_violation(): WebSocketCloseCode = WebSocketCloseCode(UInt16(1008));
+
+    /// Message exceeded a configured limit (`1009`).
+    public message_too_big(): WebSocketCloseCode = WebSocketCloseCode(UInt16(1009));
+
+    /// Unexpected endpoint failure (`1011`).
+    public internal_error(): WebSocketCloseCode = WebSocketCloseCode(UInt16(1011));
+
+    /// Return the numeric close status.
+    public value(self): UInt16 = self.value;
+};
+
+protected let valid_close_code(code: Int): Bool =
+    code == 1000 or code == 1001 or code == 1002 or code == 1003 or code == 1007 or code == 1008 or code == 1009 or code == 1010 or code == 1011 or (code >= 3000 and code <= 4999);
+
+/// Construct and inspect close frames.
+given WebSocketClose {
+    /// Create a close value with no status code or reason.
+    public empty(): WebSocketClose = WebSocketClose(
+        Option[WebSocketCloseCode].None(),
+        "",
+    );
+
+    /// Create a validated close value.
+    public new(code: WebSocketCloseCode, reason: String = ""): Result[WebSocketClose] = {
+        if reason.as_bytes().count() > 123 then {
+            return Result[WebSocketClose].Error(
+                websocket_error(
+                    WebSocketErrorKind.Protocol(),
+                    "create WebSocket close",
+                    "close reason is longer than 123 UTF-8 bytes",
+                ),
+            );
+        };
+        return Result[WebSocketClose].Ok(
+            WebSocketClose(Option[WebSocketCloseCode].Some(code), reason),
+        );
+    };
+
+    /// Create a normal closure (`1000`) with an optional reason.
+    public normal(reason: String = ""): Result[WebSocketClose] =
+        WebSocketClose.new(WebSocketCloseCode.normal(), reason = reason);
+
+    /// Return the close status, if the peer supplied one.
+    public code(self): Option[WebSocketCloseCode] = self.code_value;
+
+    /// Return the UTF-8 close reason (empty when omitted).
+    public reason(self): String = self.reason_value;
+};

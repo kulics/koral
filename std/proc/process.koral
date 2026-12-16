@@ -105,18 +105,9 @@ let make_process_storage(
     stdin_fd: Int32,
     stdout_fd: Int32,
     stderr_fd: Int32,
-): ProcessStorage = ProcessStorage(
-    pid,
-    stdin_fd,
-    stdout_fd,
-    stderr_fd,
-    false,
-    0,
-    false,
-    0,
-    false,
-    Mutex.new(),
-);
+): ProcessStorage =
+    ProcessStorage(pid, stdin_fd, stdout_fd, stderr_fd, false, 0, false, 0, false, Mutex.new(
+    ));
 
 given ProcessStorage: Drop {
 
@@ -195,13 +186,17 @@ given Process {
             self.storage.mutex.unlock();
             return Result[Void].Ok({});
         };
-        let result = unsafe { __koral_send_signal(self.storage.pid, number) };
+        let result = unsafe {
+            __koral_send_signal(self.storage.pid, number)
+        };
         self.storage.mutex.unlock();
         if result != 0 then {
-            return Result[Void].Error(system_error_from_platform(
-                operation = "kill process",
-                subject = Option[String].Some("pid \(self.storage.pid)"),
-            ));
+            return Result[Void].Error(
+                system_error_from_platform(
+                    operation = "kill process",
+                    subject = Option[String].Some("pid \(self.storage.pid)"),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -221,13 +216,17 @@ given Process {
             self.storage.mutex.unlock();
             return Result[Void].Ok({});
         };
-        let result = unsafe { __koral_send_signal(self.storage.pid, number) };
+        let result = unsafe {
+            __koral_send_signal(self.storage.pid, number)
+        };
         self.storage.mutex.unlock();
         if result != 0 then {
-            return Result[Void].Error(system_error_from_platform(
-                operation = "send process signal",
-                subject = Option[String].Some("pid \(self.storage.pid)"),
-            ));
+            return Result[Void].Error(
+                system_error_from_platform(
+                    operation = "send process signal",
+                    subject = Option[String].Some("pid \(self.storage.pid)"),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -255,10 +254,12 @@ given Process {
         };
         self.storage.mutex.unlock();
         if result != 0 then {
-            return Result[Void].Error(system_error_from_platform(
-                operation = "send process-group signal",
-                subject = Option[String].Some("pid \(self.storage.pid)"),
-            ));
+            return Result[Void].Error(
+                system_error_from_platform(
+                    operation = "send process-group signal",
+                    subject = Option[String].Some("pid \(self.storage.pid)"),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -277,13 +278,17 @@ given Process {
             self.storage.mutex.unlock();
             return Result[Void].Ok({});
         };
-        let result = unsafe { __koral_send_signal(self.storage.pid, number) };
+        let result = unsafe {
+            __koral_send_signal(self.storage.pid, number)
+        };
         self.storage.mutex.unlock();
         if result != 0 then {
-            return Result[Void].Error(system_error_from_platform(
-                operation = "terminate process",
-                subject = Option[String].Some("pid \(self.storage.pid)"),
-            ));
+            return Result[Void].Error(
+                system_error_from_platform(
+                    operation = "terminate process",
+                    subject = Option[String].Some("pid \(self.storage.pid)"),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -326,6 +331,7 @@ given Process {
     /// 释放后的句柄（`detach`/drop）报 `process already detached`：回收已
     /// 归后台回收者，本句柄不再有可读的退出记录。
     public wait(self): Result[ExitStatus] = {
+        check_cancellation() or return;
         self.storage.mutex.lock();
         if self.storage.waited then {
             let status = self.stored_status();
@@ -338,8 +344,11 @@ given Process {
         };
         self.storage.mutex.unlock();
         // 段一：阻塞到退出，不消费（可重复观察）。
-        let w = unsafe { __koral_waitpid_wnowait(self.storage.pid) };
+        let w = unsafe {
+            __koral_waitpid_wnowait(self.storage.pid)
+        };
         if w != 0 then {
+            check_cancellation() or return;
             // 已被别处回收（ECHILD）仍走加锁读记录；真错误报错。
             self.storage.mutex.lock();
             if self.storage.waited then {
@@ -352,10 +361,12 @@ given Process {
                 return Result[ExitStatus].Error("process already detached");
             };
             self.storage.mutex.unlock();
-            return Result[ExitStatus].Error(system_error_from_platform(
-                operation = "wait for process",
-                subject = Option[String].Some("pid \(self.storage.pid)"),
-            ));
+            return Result[ExitStatus].Error(
+                system_error_from_platform(
+                    operation = "wait for process",
+                    subject = Option[String].Some("pid \(self.storage.pid)"),
+                ),
+            );
         };
         // 段二：加锁回收。
         self.storage.mutex.lock();
@@ -372,19 +383,16 @@ given Process {
         let mutable signal_num: Int32 = 0;
         let mutable maxrss: UInt64 = 0;
         let result = unsafe {
-            __koral_waitpid_full(
-                self.storage.pid,
-                &exit_code,
-                &signal_num,
-                &maxrss,
-            )
+            __koral_waitpid_full(self.storage.pid, &exit_code, &signal_num, &maxrss)
         };
         if result != 0 then {
             self.storage.mutex.unlock();
-            return Result[ExitStatus].Error(system_error_from_platform(
-                operation = "wait for process",
-                subject = Option[String].Some("pid \(self.storage.pid)"),
-            ));
+            return Result[ExitStatus].Error(
+                system_error_from_platform(
+                    operation = "wait for process",
+                    subject = Option[String].Some("pid \(self.storage.pid)"),
+                ),
+            );
         };
         self.storage.peak_rss_bytes = maxrss;
         self.storage.raw_status = if signal_num > 0 then {
@@ -421,13 +429,21 @@ given Process {
     /// 是**死前读到的全部输出**（主读 + 宽限读拼接）+ 被杀根进程的真实退出
     /// 状态；到限不再只回一个 "timeout" 字符串把数据扔掉（2026-12-04）。
     /// 超时语义留给调用方（builder 把它分类成 `RunErrorKind.Timeout`）。
-    protected wait_output_within(self, timeout: Duration, grace: Duration): Result[Pair[CommandOutput, Bool]] = {
+    protected wait_output_within(
+        self,
+        timeout: Duration,
+        grace: Duration,
+    ): Result[Pair[CommandOutput, Bool]] = {
         let timeout_ms = timeout.as_nanoseconds() / 1000000;
         let grace_ms = grace.as_nanoseconds() / 1000000;
         return self.wait_output_impl(timeout_ms, grace_ms);
     };
 
-    private wait_output_impl(self, timeout_ms: Int64, grace_ms: Int64): Result[Pair[CommandOutput, Bool]] = {
+    private wait_output_impl(
+        self,
+        timeout_ms: Int64,
+        grace_ms: Int64,
+    ): Result[Pair[CommandOutput, Bool]] = {
         // Claim the pipe fds under the lock; displaced fds are closed after
         // the lock is released.
         self.storage.mutex.lock();
@@ -445,7 +461,9 @@ given Process {
 
         // Close un-taken stdin to send EOF to child
         if stdin_fd >= 0 then {
-            unsafe { __koral_pipe_close(stdin_fd) };
+            unsafe {
+                __koral_pipe_close(stdin_fd)
+            };
         };
 
         let mutable out_stdout: *mutable UInt8 = null;
@@ -456,18 +474,26 @@ given Process {
 
         defer {
             if stdout_fd >= 0 then {
-                unsafe { __koral_pipe_close(stdout_fd) };
+                unsafe {
+                    __koral_pipe_close(stdout_fd)
+                };
             };
             if stderr_fd >= 0 then {
-                unsafe { __koral_pipe_close(stderr_fd) };
+                unsafe {
+                    __koral_pipe_close(stderr_fd)
+                };
             };
         };
         defer {
             if out_stdout != null then {
-                unsafe { dealloc_memory(out_stdout) };
+                unsafe {
+                    dealloc_memory(out_stdout)
+                };
             };
             if out_stderr != null then {
-                unsafe { dealloc_memory(out_stderr) };
+                unsafe {
+                    dealloc_memory(out_stderr)
+                };
             };
         };
 
@@ -485,10 +511,12 @@ given Process {
         };
 
         if read_result != 0 then {
-            return Result[Pair[CommandOutput, Bool]].Error(system_error_from_platform(
-                operation = "read process output",
-                subject = Option[String].Some("pid \(self.storage.pid)"),
-            ));
+            return Result[Pair[CommandOutput, Bool]].Error(
+                system_error_from_platform(
+                    operation = "read process output",
+                    subject = Option[String].Some("pid \(self.storage.pid)"),
+                ),
+            );
         };
 
         if timed_out != 0 then {
@@ -516,23 +544,35 @@ given Process {
             };
             let stdout_list = List[UInt8].new();
             if out_stdout_len > 0 then {
-                unsafe { push_byte_slice(stdout_list, out_stdout, out_stdout_len) };
+                unsafe {
+                    push_byte_slice(stdout_list, out_stdout, out_stdout_len)
+                };
             };
             if g_out_len > 0 then {
-                unsafe { push_byte_slice(stdout_list, g_out, g_out_len) };
+                unsafe {
+                    push_byte_slice(stdout_list, g_out, g_out_len)
+                };
             };
             let stderr_list = List[UInt8].new();
             if out_stderr_len > 0 then {
-                unsafe { push_byte_slice(stderr_list, out_stderr, out_stderr_len) };
+                unsafe {
+                    push_byte_slice(stderr_list, out_stderr, out_stderr_len)
+                };
             };
             if g_err_len > 0 then {
-                unsafe { push_byte_slice(stderr_list, g_err, g_err_len) };
+                unsafe {
+                    push_byte_slice(stderr_list, g_err, g_err_len)
+                };
             };
             if g_out != null then {
-                unsafe { dealloc_memory(g_out) };
+                unsafe {
+                    dealloc_memory(g_out)
+                };
             };
             if g_err != null then {
-                unsafe { dealloc_memory(g_err) };
+                unsafe {
+                    dealloc_memory(g_err)
+                };
             };
             let partial_out = stdout_list.into_frozen_list();
             let partial_err = stderr_list.into_frozen_list();
@@ -553,12 +593,16 @@ given Process {
         // 不要把指针置空伪造交接——那会泄漏两块读缓冲。
         let stdout_list = List[UInt8].new();
         if out_stdout_len > 0 then {
-            unsafe { push_byte_slice(stdout_list, out_stdout, out_stdout_len) };
+            unsafe {
+                push_byte_slice(stdout_list, out_stdout, out_stdout_len)
+            };
         };
         let stdout_content = stdout_list.into_frozen_list();
         let stderr_list = List[UInt8].new();
         if out_stderr_len > 0 then {
-            unsafe { push_byte_slice(stderr_list, out_stderr, out_stderr_len) };
+            unsafe {
+                push_byte_slice(stderr_list, out_stderr, out_stderr_len)
+            };
         };
         let stderr_content = stderr_list.into_frozen_list();
 
@@ -587,6 +631,7 @@ given Process {
     public try_wait(self, timeout: Duration = 0ms): Result[Option[ExitStatus]] = {
         let deadline = MonoTime.now().add(timeout);
         while true then {
+            check_cancellation() or return;
             let polled = self.try_wait_once() or return;
             when polled in {
                 .Some(s) then {
@@ -604,7 +649,7 @@ given Process {
                     return Result[Option[ExitStatus]].Ok(Option[ExitStatus].None());
                 },
             };
-            sleep(pause);
+            sleep(pause) or return;
         };
         return Result[Option[ExitStatus]].Ok(Option[ExitStatus].None());
     };
@@ -633,19 +678,16 @@ given Process {
         let mutable signal_num: Int32 = 0;
         let mutable maxrss: UInt64 = 0;
         let result = unsafe {
-            __koral_try_waitpid(
-                self.storage.pid,
-                &exit_code,
-                &signal_num,
-                &maxrss,
-            )
+            __koral_try_waitpid(self.storage.pid, &exit_code, &signal_num, &maxrss)
         };
         if result < 0 then {
             self.storage.mutex.unlock();
-            return Result[Option[ExitStatus]].Error(system_error_from_platform(
-                operation = "poll process",
-                subject = Option[String].Some("pid \(self.storage.pid)"),
-            ));
+            return Result[Option[ExitStatus]].Error(
+                system_error_from_platform(
+                    operation = "poll process",
+                    subject = Option[String].Some("pid \(self.storage.pid)"),
+                ),
+            );
         };
         if result == 0 then {
             self.storage.mutex.unlock();

@@ -5,7 +5,7 @@ using "std/http" { ... };
 using "std/url" { Url };
 using "std/net" { ... };
 using "std/io" { Reader, Writer };
-using "std/async" { run_parallel_task };
+using "std/async" { spawn_parallel_task };
 
 private let read_headers(socket: TcpSocket): Result[String] = {
     let buffer = make_bytes(1);
@@ -25,24 +25,24 @@ private let read_headers(socket: TcpSocket): Result[String] = {
 };
 
 private let assert_kind(result: Result[HttpResponse], expected: String): Void = when result in {
-        .Ok(_) then assert(false, expected + ": unexpectedly succeeded"),
-        .Error(error) then {
-            if error is concrete: HttpError then {
-                assert(
+    .Ok(_) then assert(false, expected + ": unexpectedly succeeded"),
+    .Error(error) then {
+        if error is concrete: HttpError then {
+            assert(
                 expected == "redirect" and concrete.kind() is .Redirect() or expected == "proxy-auth" and concrete.kind(
                 ) is .ProxyAuth(),
-                    expected + " kind",
-                );
-            } else {
-                assert(false, expected + ": concrete HttpError missing");
-            };
-        },
-    };
+                expected + " kind",
+            );
+        } else {
+            assert(false, expected + ": concrete HttpError missing");
+        };
+    },
+};
 
 let main(): Int = {
     let replay_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let replay_addr = replay_listener.local_addr().unwrap();
-    let replay_server = run_parallel_task(
+    let replay_server = spawn_parallel_task(
         () => {
             let first = replay_listener.accept().unwrap().first;
             let first_headers = read_headers(first).unwrap();
@@ -95,7 +95,7 @@ let main(): Int = {
 
     let loop_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let loop_addr = loop_listener.local_addr().unwrap();
-    let loop_server = run_parallel_task(
+    let loop_server = spawn_parallel_task(
         () => {
             let mutable count = 0;
             while count < 3 then {
@@ -127,7 +127,7 @@ let main(): Int = {
     let cross_addr = cross_listener.local_addr().unwrap();
     let target_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let target_addr = target_listener.local_addr().unwrap();
-    let cross_server = run_parallel_task(
+    let cross_server = spawn_parallel_task(
         () => {
             let socket = cross_listener.accept().unwrap().first;
             let headers = read_headers(socket).unwrap();
@@ -139,7 +139,7 @@ let main(): Int = {
             ).unwrap();
         },
     );
-    let target_server = run_parallel_task(
+    let target_server = spawn_parallel_task(
         () => {
             let socket = target_listener.accept().unwrap().first;
             let headers = read_headers(socket).unwrap();
@@ -177,7 +177,7 @@ let main(): Int = {
 
     let cookie_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let cookie_addr = cookie_listener.local_addr().unwrap();
-    let cookie_server = run_parallel_task(
+    let cookie_server = spawn_parallel_task(
         () => {
             let first = cookie_listener.accept().unwrap().first;
             let _ = read_headers(first);
@@ -208,14 +208,14 @@ let main(): Int = {
     cookie_server.wait().unwrap();
     assert(
         jar.cookie_header(
-        Url.parse("http://" + cookie_addr.to_string() + "/outside").unwrap(),
+            Url.parse("http://" + cookie_addr.to_string() + "/outside").unwrap(),
         ).unwrap() == "a=one",
         "jar cookie header",
     );
 
     let proxy_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();
-    let proxy_server = run_parallel_task(
+    let proxy_server = spawn_parallel_task(
         () => {
             let socket = proxy_listener.accept().unwrap().first;
             let headers = read_headers(socket).unwrap();
@@ -250,7 +250,7 @@ let main(): Int = {
 
     let tunnel_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let tunnel_addr = tunnel_listener.local_addr().unwrap();
-    let tunnel_server = run_parallel_task(
+    let tunnel_server = spawn_parallel_task(
         () => {
             let socket = tunnel_listener.accept().unwrap().first;
             let headers = read_headers(socket).unwrap();

@@ -28,7 +28,7 @@ let main(): Void = {
     let mu2 = Mutex.new();
     assert(mu2.try_lock(), "try_lock on free mutex should return true");
     let held_result = AtomicBool.new(false);
-    let t = run_parallel_task(
+    let t = spawn_parallel_task(
         () => {
             let got = mu2.try_lock();
             if got then {
@@ -54,7 +54,7 @@ let main(): Void = {
         let m = counter_mu;
         let c = counter;
         threads.push(
-            run_parallel_task(
+            spawn_parallel_task(
                 () => {
                     let mutable j = 0;
                     while j < 1000 then {
@@ -87,12 +87,12 @@ let main(): Void = {
     let done = AtomicBool.new(false);
     let waiter_ready = AtomicBool.new(false);
 
-    let waiter = run_parallel_task(
+    let waiter = spawn_parallel_task(
         () => {
             cv_mu.lock();
             waiter_ready.store(true);
             while not ready.load() then {
-                cv.wait();
+                let _ = cv.wait();
             };
             done.store(true);
             cv_mu.unlock();
@@ -100,7 +100,7 @@ let main(): Void = {
     );
 
     while not waiter_ready.load() then {
-        sleep(1ms);
+        let _ = sleep(1ms);
     };
     cv_mu.lock();
     ready.store(true);
@@ -125,12 +125,12 @@ let main(): Void = {
     let mutable ni = 0;
     while ni < 3 then {
         na_threads.push(
-            run_parallel_task(
+            spawn_parallel_task(
                 () => {
                     na_mu.lock();
                     let _ = waiter_count.fetch_add(1);
                     while not na_ready.load() then {
-                        na_cv.wait();
+                        let _ = na_cv.wait();
                     };
                     let _ = na_count.fetch_add(1);
                     na_mu.unlock();
@@ -141,7 +141,7 @@ let main(): Void = {
     };
 
     while waiter_count.load() < 3 then {
-        sleep(1ms);
+        let _ = sleep(1ms);
     };
     na_mu.lock();
     na_ready.store(true);
@@ -167,15 +167,21 @@ let main(): Void = {
     // A zero timeout never blocks and reports false.
     tw_mu.lock();
     let zero_start = MonoTime.now();
-    assert(not tw_cv.try_wait(timeout = 0ms), "zero try_wait reports false");
+    assert(not tw_cv.try_wait(timeout = 0ms).unwrap(), "zero try_wait reports false");
     assert(zero_start.elapsed().as_milliseconds() < 100, "zero try_wait does not block");
     tw_mu.unlock();
 
     // With no notification the wait reports false after about the budget.
     tw_mu.lock();
     let wait_start = MonoTime.now();
-    assert(not tw_cv.try_wait(timeout = 50ms), "unnotified try_wait reports false");
-    assert(wait_start.elapsed().as_milliseconds() >= 30, "try_wait waits about the budget");
+    assert(
+        not tw_cv.try_wait(timeout = 50ms).unwrap(),
+        "unnotified try_wait reports false",
+    );
+    assert(
+        wait_start.elapsed().as_milliseconds() >= 30,
+        "try_wait waits about the budget",
+    );
     tw_mu.unlock();
 
     // A notification reports true through the caller's predicate loop.
@@ -183,7 +189,7 @@ let main(): Void = {
     let tw_ready = AtomicBool.new(false);
     let tw_woken = AtomicBool.new(false);
     let tw_satisfied = AtomicBool.new(false);
-    let tw_waiter = run_parallel_task(
+    let tw_waiter = spawn_parallel_task(
         () => {
             tw_mu.lock();
             tw_ready.store(true);
@@ -193,7 +199,7 @@ let main(): Void = {
                 if remaining.as_milliseconds() <= 0 then {
                     break;
                 };
-                if tw_cv.try_wait(timeout = remaining) then {
+                if tw_cv.try_wait(timeout = remaining).unwrap() then {
                     tw_woken.store(true);
                 };
             };
@@ -202,7 +208,7 @@ let main(): Void = {
         },
     );
     while not tw_ready.load() then {
-        sleep(1ms);
+        let _ = sleep(1ms);
     };
     tw_mu.lock();
     tw_signal.store(true);

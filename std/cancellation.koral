@@ -1,0 +1,128 @@
+let unsafe foreign __koral_cancel_create(): *UInt8;
+let unsafe foreign __koral_cancel_create_child(parent: *UInt8): *UInt8;
+let unsafe foreign __koral_cancel_retain(state: *UInt8): Void;
+let unsafe foreign __koral_cancel_release(state: *UInt8): Void;
+let unsafe foreign __koral_cancel_bind(state: *UInt8): Void;
+let unsafe foreign __koral_cancel_unbind(): Void;
+let unsafe foreign __koral_cancel_request(state: *UInt8, reason: Int32): Void;
+let unsafe foreign __koral_cancel_current_requested(): Int32;
+let unsafe foreign __koral_cancel_current_reason(): Int32;
+let unsafe foreign __koral_cancel_requested(state: *UInt8): Int32;
+let unsafe foreign __koral_cancel_reason(state: *UInt8): Int32;
+
+/// Stable reason published by cooperative cancellation.
+public type sendable CancellationReason {
+    Requested(),
+    DeadlineExceeded(),
+};
+
+private let cancellation_reason_from_raw(value: Int32): Option[CancellationReason] = if value == Int32(
+    1,
+) then Option[CancellationReason].Some(CancellationReason.Requested())
+else if value == Int32(2) then Option[CancellationReason].Some(
+    CancellationReason.DeadlineExceeded(),
+) else Option[CancellationReason].None();
+
+/// A cooperative cancellation failure.
+public type sendable CancellationError(protected _reason: CancellationReason);
+
+/// Expose cancellation failures through the standard Error interface.
+given CancellationError: Error {
+    /// Return a stable human-readable cancellation diagnostic.
+    public message(self): String = when self._reason in {
+        .Requested() then "operation cancelled",
+        .DeadlineExceeded() then "operation deadline exceeded",
+    };
+
+    /// Cancellation failures do not wrap another error.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// Inspect cooperative cancellation failures.
+given CancellationError {
+    /// Construct an internal cancellation failure.
+    protected new(reason: CancellationReason): CancellationError = CancellationError(
+        reason,
+    );
+
+    /// Return the requested or deadline reason.
+    public reason(self): CancellationReason = self._reason;
+};
+
+/// Internal shared cancellation state owned by task/scope/PoolThread handles.
+protected type unsafe sendable mutable CancellationState(protected handle: *UInt8);
+
+given CancellationState: Drop {
+    drop(self): Void = unsafe {
+        __koral_cancel_release(self.handle);
+    };
+};
+
+given CancellationState {
+    /// Link a fresh state to the caller's current task.
+    protected new(): CancellationState = CancellationState(
+        unsafe {
+            __koral_cancel_create()
+        },
+    );
+
+    /// Create a root state not inherited from the current task.
+    protected root(): CancellationState = CancellationState(
+        unsafe {
+            __koral_cancel_create_child(null)
+        },
+    );
+
+    /// Link a fresh state to an explicit parent scope/task state.
+    protected child(parent: CancellationState): CancellationState = CancellationState(
+        unsafe {
+            __koral_cancel_create_child(parent.handle)
+        },
+    );
+
+    protected bind(self): Void = unsafe {
+        __koral_cancel_bind(self.handle);
+    };
+
+    protected unbind(self): Void = unsafe {
+        __koral_cancel_unbind();
+    };
+
+    protected request(self, reason: CancellationReason = .Requested()): Void = {
+        let raw = when reason in {
+            .Requested() then Int32(1),
+            .DeadlineExceeded() then Int32(2),
+        };
+        unsafe {
+            __koral_cancel_request(self.handle, raw)
+        };
+    };
+
+    protected reason(self): Option[CancellationReason] =
+        cancellation_reason_from_raw(unsafe {
+            __koral_cancel_reason(self.handle)
+        });
+
+    protected requested(self): Bool = unsafe {
+        __koral_cancel_requested(self.handle) != Int32(0)
+    };
+};
+
+/// Return whether the current virtual thread has received cancellation.
+public let cancellation_requested(): Bool = unsafe {
+    __koral_cancel_current_requested() != Int32(0)
+};
+
+/// Return the current virtual thread's cancellation reason.
+public let cancellation_reason(): Option[CancellationReason] =
+    cancellation_reason_from_raw(unsafe {
+        __koral_cancel_current_reason()
+    });
+
+/// Return a cancellation error unless the current task is still live.
+public let check_cancellation(): Result[Void] = {
+    return when cancellation_reason() in {
+        .Some(reason) then Result[Void].Error(CancellationError.new(reason)),
+        .None() then Result[Void].Ok({}),
+    };
+};

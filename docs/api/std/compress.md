@@ -21,12 +21,24 @@ Import the module with `using "std/compress" { ... };`.
 public type mutable GzipDecoder[R: Reader];
 
 /// A streaming RFC 1950 zlib-wrapped DEFLATE decoder.
+public type mutable ZlibDecoder[R: Reader];
+
+/// A streaming raw RFC 1951 DEFLATE decoder.
+///
+/// Raw streams have no zlib/gzip wrapper and therefore no embedded checksum;
+/// enclosing formats such as ZIP validate the decoded payload independently.
 public type mutable DeflateDecoder[R: Reader];
 
 /// A streaming RFC 1952 gzip encoder.
 public type mutable GzipEncoder[W: Writer];
 
 /// A streaming RFC 1950 zlib-wrapped DEFLATE encoder.
+public type mutable ZlibEncoder[W: Writer];
+
+/// A streaming raw RFC 1951 DEFLATE encoder.
+///
+/// Unlike `ZlibEncoder`, this type emits no zlib wrapper or Adler-32
+/// trailer, which is the representation used by ZIP method 8.
 public type mutable DeflateEncoder[W: Writer];
 
 /// Stable compression failure classifications.
@@ -112,12 +124,12 @@ given[R: Reader] GzipDecoder[R]: Reader {
 };
 
 /// Construct, inspect, and finish streaming zlib/DEFLATE decoders.
-given[R: Reader] DeflateDecoder[R] {
+given[R: Reader] ZlibDecoder[R] {
     /// Create a zlib-wrapped DEFLATE decoder without consuming input.
     ///
     /// Format, checksum, I/O, truncation, and output-limit failures are
     /// reported by later reads or `finish`.
-    public new(from: R, options: DecompressionOptions =): Result[DeflateDecoder[R]];
+    public new(from: R, options: DecompressionOptions =): Result[ZlibDecoder[R]];
     /// Return the compressed bytes consumed from the wrapped reader.
     public position(self): Int;
     /// Return the decoded bytes produced from the stream so far.
@@ -141,11 +153,33 @@ given[R: Reader] DeflateDecoder[R] {
 };
 
 /// Read decoded zlib/DEFLATE bytes through the standard Reader interface.
-given[R: Reader] DeflateDecoder[R]: Reader {
+given[R: Reader] ZlibDecoder[R]: Reader {
     /// Return up to the requested number of decoded bytes.
     ///
     /// Returns zero after valid EOF; terminal format, checksum, truncation,
     /// output-limit, or source I/O failures are returned as errors.
+    public read(self, into: []mutable UInt8 =): Result[Int];
+};
+
+/// Construct, inspect, and finish raw DEFLATE decoders.
+given[R: Reader] DeflateDecoder[R] {
+    /// Create a raw decoder without consuming input.
+    public new(from: R, options: DecompressionOptions =): Result[DeflateDecoder[R]];
+    /// Return the compressed bytes consumed from the wrapped reader.
+    public position(self): Int;
+    /// Return the decoded bytes produced so far.
+    public decoded_position(self): Int;
+    /// Drain and validate the remaining raw stream.
+    public finish(self): Result[Void];
+    /// Validate the stream and detach the wrapped reader.
+    public into_inner(self): Result[R];
+    /// Validate and return the wrapped reader plus owned read-ahead bytes.
+    public into_parts(self): Result[Pair[R, []UInt8]];
+};
+
+/// Read decoded raw DEFLATE bytes through the standard Reader interface.
+given[R: Reader] DeflateDecoder[R]: Reader {
+    /// Return decoded bytes, or zero after the validated raw stream ends.
     public read(self, into: []mutable UInt8 =): Result[Int];
 };
 
@@ -181,12 +215,12 @@ given[W: Writer] GzipEncoder[W]: Writer {
 given[W: Writer] GzipEncoder[W]: Drop {};
 
 /// Construct and finalize streaming zlib-wrapped DEFLATE encoders.
-given[W: Writer] DeflateEncoder[W] {
+given[W: Writer] ZlibEncoder[W] {
     /// Create an encoder that writes an RFC 1950 stream into `into`.
     ///
     /// Returns the encoder on success. Actual output failures are reported by
     /// later writes, flushes, or `finish`, and remain remembered.
-    public new(into: W, options: CompressionOptions =): Result[DeflateEncoder[W]];
+    public new(into: W, options: CompressionOptions =): Result[ZlibEncoder[W]];
     /// Return the number of uncompressed bytes accepted by `write`.
     public position(self): Int;
     /// Emit the final DEFLATE block and Adler-32 trailer, then flush.
@@ -201,7 +235,7 @@ given[W: Writer] DeflateEncoder[W] {
 };
 
 /// Write and flush zlib payload bytes through the standard Writer interface.
-given[W: Writer] DeflateEncoder[W]: Writer {
+given[W: Writer] ZlibEncoder[W]: Writer {
     /// Accept all source bytes or return the remembered compression/I/O error.
     public write(self, from: []UInt8 =): Result[Int];
     /// Render complete pending stored blocks and flush without finishing.
@@ -209,6 +243,29 @@ given[W: Writer] DeflateEncoder[W]: Writer {
 };
 
 /// Release a zlib encoder without implicitly completing its stream.
+given[W: Writer] ZlibEncoder[W]: Drop {};
+
+/// Construct and finalize raw DEFLATE encoders.
+given[W: Writer] DeflateEncoder[W] {
+    /// Create an encoder that writes raw RFC 1951 DEFLATE bytes into `into`.
+    public new(into: W, options: CompressionOptions =): Result[DeflateEncoder[W]];
+    /// Return the number of uncompressed bytes accepted by `write`.
+    public position(self): Int;
+    /// Emit the final raw DEFLATE block and flush the wrapped writer.
+    public finish(self): Result[Void];
+    /// Finish and detach the wrapped writer.
+    public into_inner(self): Result[W];
+};
+
+/// Write raw DEFLATE payload bytes through the standard Writer interface.
+given[W: Writer] DeflateEncoder[W]: Writer {
+    /// Accept uncompressed input or return the remembered compression error.
+    public write(self, from: []UInt8 =): Result[Int];
+    /// Render pending complete blocks and flush the wrapped writer.
+    public flush(self): Result[Void];
+};
+
+/// Flush only already-rendered raw DEFLATE output when dropped.
 given[W: Writer] DeflateEncoder[W]: Drop {};
 
 /// Expose compression diagnostics through the standard error interface.

@@ -1,5 +1,5 @@
 using "std" { ... };
-using "std/async" { TaskPool, available_parallelism, run_parallel_task };
+using "std/async" { TaskPool, available_parallelism, spawn_parallel_task };
 using "std/io" { Reader, Writer };
 using "std/net" { Shutdown, TcpListener, TcpSocket, ToSocketAddr };
 using "std/sync" { LatchGate, Semaphore };
@@ -10,7 +10,7 @@ using "std/time" { MonoTime, sleep };
 // idiomatic shape is a TaskPool -- handlers AND clients are work items
 // (parked items release their station, so 10k connections ride W threads);
 // Go's is a goroutine per connection over the same GOMAXPROCS budget. The
-// old shape (run_concurrent_task in one group per side) was a cooperative
+// old shape (spawn_concurrent_task in one group per side) was a cooperative
 // 2-thread server against a full-core Go and measured nothing.
 // argv[1]=conns, argv[2]=msgs.
 let read_full(sock: TcpSocket, buf: []mutable UInt8): Void = {
@@ -35,7 +35,7 @@ let dial(addr: String): TcpSocket = {
         if attempt > 2000 then {
             panic("echo: connect failed after retries");
         };
-        sleep(5ms);
+        let _ = sleep(5ms);
     };
     panic("echo: unreachable");
 };
@@ -61,13 +61,13 @@ let main(): Int = {
     // The accept loop is one serial body by nature; each accepted connection
     // becomes a work item. Backpressure (queue full) parks it -- fine, the
     // TCP backlog absorbs the pause.
-    let acceptor = run_parallel_task(
+    let acceptor = spawn_parallel_task(
         () => {
             let mutable i = 0;
             while i < conns then {
                 let pair = listener.accept().expect("echo accept");
                 let sock = pair.first;
-                let _ = pool.run(
+                let _ = pool.spawn(
                     () => {
                         let mutable buf = make_bytes(msg_size);
                         let mutable m = 0;
@@ -87,9 +87,9 @@ let main(): Int = {
 
     let mutable c = 0;
     while c < conns then {
-        let _ = pool.run(
+        let _ = pool.spawn(
             () => {
-                window.acquire();
+                let _ = window.acquire();
                 let sock = dial(addr.to_string());
                 window.release();
                 let wbuf = make_bytes(msg_size);
@@ -107,7 +107,7 @@ let main(): Int = {
         c = c + 1;
     };
 
-    done.wait();
+    let _ = done.wait();
     acceptor.wait().unwrap();
     pool.close();
     let _ = pool.wait();

@@ -424,10 +424,17 @@ given File {
     public try_lock_shared(self): Result[Bool];
     /// Release the lock
     public unlock(self): Result[Void];
-    /// Read bytes at `offset` into `into` without touching the seek cursor
-    /// (Go `ReaderAt` / pread). Returns how many were read (0 at end of
-    /// file); a negative `offset` is an error.
+};
+
+/// Random-access reads without changing the file's shared seek cursor.
+given File: ReaderAt {
+    /// Read bytes at `offset`; a negative offset is an I/O error and end of
+    /// file returns `Ok(0)`.
     public read_at(self, offset: Int64, into: []mutable UInt8 =): Result[Int];
+};
+
+/// Positioned writes that leave the shared seek cursor unchanged.
+given File {
     /// Write bytes from `from` at `offset` without touching the seek cursor
     /// (Go `WriterAt` / pwrite). Returns how many were written; a negative
     /// `offset` is an error.

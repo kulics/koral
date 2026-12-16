@@ -1,9 +1,9 @@
 using "std" { ... };
 using "std/compress" {
-    DeflateDecoder,
+    ZlibDecoder,
     DecompressionOptions,
     GzipDecoder,
-};
+    };
 using "std/io" { Reader, Writer };
 using "std/text" { Parseable };
 
@@ -156,17 +156,13 @@ given HttpBody {
         if mutable_layers == 0 then {
             return Result[HttpBody].Ok(self);
         };
-        let final_output_limit = min(
-            config.max_decoded_bytes(),
-            self.body_byte_limit,
-        );
+        let final_output_limit = min(config.max_decoded_bytes(), self.body_byte_limit);
         let mutable index = encodings.count();
         while index > 0 then {
             index -= 1;
             let options = DecompressionOptions.new(
-                max_output_bytes = if index == final_decoding_index
-                    then final_output_limit
-                    else http_intermediate_decode_limit(),
+                max_output_bytes = if index == final_decoding_index then final_output_limit
+                else http_intermediate_decode_limit(),
             );
             let current = HttpCompressedReader(read_fn);
             when encodings[index] in {
@@ -178,7 +174,7 @@ given HttpBody {
                     read_fn = (into) => decoder.read(into = into);
                 },
                 .Deflate() then {
-                    let decoder = DeflateDecoder[HttpCompressedReader].new(
+                    let decoder = ZlibDecoder[HttpCompressedReader].new(
                         current,
                         options = options,
                     ) or return;

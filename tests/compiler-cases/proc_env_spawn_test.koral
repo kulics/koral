@@ -34,7 +34,7 @@ let main(): Void = {
     // ========================================================================
     // Bare program name + env actions: PATH search still applies.
     // ========================================================================
-    let r1 = sh_echo("echo hi").set_env("X", "1").run_output();
+    let r1 = sh_echo("echo hi").with_env("X", "1").run_output();
     when r1 in {
         .Ok(o) then {
             assert(o.is_success(), "path search exit");
@@ -49,7 +49,7 @@ let main(): Void = {
     // ========================================================================
     // Set keeps the inherited variables (HOME on POSIX, USERNAME on Windows
     // must survive).
-    let r2 = env_probe("set KORAL_PVAR", "echo $KORAL_PVAR:$HOME").set_env(
+    let r2 = env_probe("set KORAL_PVAR", "echo $KORAL_PVAR:$HOME").with_env(
         "KORAL_PVAR",
         "v",
     ).run_output();
@@ -69,7 +69,10 @@ let main(): Void = {
     when r2b in {
         .Ok(o) then {
             if is_windows_host() then {
-                assert(o.stdout_text_lossy().trim_ascii().starts_with("USERNAME="), "set_env keeps inherited env");
+                assert(
+                    o.stdout_text_lossy().trim_ascii().starts_with("USERNAME="),
+                    "set_env keeps inherited env",
+                );
             };
         },
         .Error(e) then panic("set_env inherit probe failed: " + e.message()),
@@ -112,10 +115,10 @@ let main(): Void = {
     };
 
     // Last Set on one name wins.
-    let r5 = env_probe("set KORAL_PVAR", "echo $KORAL_PVAR").set_env(
+    let r5 = env_probe("set KORAL_PVAR", "echo $KORAL_PVAR").with_env(
         "KORAL_PVAR",
         "first",
-    ).set_env("KORAL_PVAR", "second").run_output();
+    ).with_env("KORAL_PVAR", "second").run_output();
     when r5 in {
         .Ok(o) then {
             let s = o.stdout_text_lossy().trim_ascii();
@@ -134,9 +137,12 @@ let main(): Void = {
     // ========================================================================
     let mutable i = 0;
     while i < 30 then {
-        let rr = sh_echo("echo x").set_env("KORAL_LOOP", "1").run_output();
+        let rr = sh_echo("echo x").with_env("KORAL_LOOP", "1").run_output();
         when rr in {
-            .Ok(o) then assert(o.stdout_text_lossy().trim_ascii() == "x", "loop spawn output"),
+            .Ok(o) then assert(
+                o.stdout_text_lossy().trim_ascii() == "x",
+                "loop spawn output",
+            ),
             .Error(e) then panic("loop spawn failed: " + e.message()),
         };
         i += 1;

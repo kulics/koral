@@ -49,7 +49,7 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 
 两者的执行体**同权重**：都是足栈虚拟线程、同一套句柄（`Thread`：wait/try_wait/detach）、同一套身份（id/名字）、同一套挂起机制。`Task.concurrent` 就是「往本组再放一体」，`Task.parallel` 就是「开条线程放一体」——创建点一眼辨 kind，零运行时旗标、零函数级染色。
 
-**海量并发的形态 = 库层池**（原三档里「池化 Parallel」降级为库模式）：N 个 `Task.parallel` 工位 + 各自组内 `Task.concurrent` 子体 + 全局工作队列（sendable 闭包 = 数据，谁拉到谁在自己组内创建）——拉取式派发即负载均衡，工作项旅行而非执行体迁移。**已收编 std/async**（`TaskPool`，2026-12-04）：`new(workers, capacity, item_stack_size, worker_stack_size, name)` + `run(name = "")`（纯入队：Ok/Err = 接受与否，不发执行凭证；失败下转为 `TaskPoolError`）/ `try_run` / `close` / `wait` / `try_wait` / `Drop`（后台排干）。公开 `capacity` 语义仍是全局有界队列深度；内部批量取队、原子在途计数、batch 完成归并和 detached concurrent 入口只删逐项句柄与锁开销，不引入新 API、迁移或大小栈模型。要控住在途上限，就在 `run` 前 `Semaphore.acquire`、工作体末尾 `defer release`，且提交失败补偿释放。等完成走现成件（批次 = `LatchGate`、单件/结果 = 闭包自捕获通道）；`item_stack_size` 是并发密度旋钮（小栈 + 诚实溢出 panic，不拷贝增长栈——指针稳定是 CFFI 契约）。
+**海量并发的形态 = 库层池**（原三档里「池化 Parallel」降级为库模式）：N 个 `Task.parallel` 工位 + 各自组内 `Task.concurrent` 子体 + 全局工作队列（sendable 闭包 = 数据）——工作项旅行而非执行体迁移。`TaskPool.spawn` 返回可 wait/cancel 的 `PoolThread[T]`，`try_spawn` 区分队满与 pool closed，`run` 是 spawn + wait。公开 `capacity` 仍是有界队列深度；所有 work item 都持有统一 completion/cancel state，Drop 后 detached 不取消。`item_stack_size` 是并发密度旋钮（小栈 + 诚实溢出 panic）。
 
 ### 平铺线程组（无树）
 
@@ -130,13 +130,15 @@ L1–L5 语义与死锁责任表不变。L1 自旋退避的 `yield_thread()` = �
 - **创建**：`Task[T].parallel(sendable fn)` / `Task[T].concurrent(fn)`；T 为
   sendable 的单项完成值（命名、栈配置等旋钮随 builder 链延续）。
 - **句柄**：`Thread[T]`；`wait(): Result[T]` 与
-  `try_wait(): Result[Option[T]]` 重放完成值；detach/id/name 维持既有语义。
+  `try_wait(): Result[Option[T]]` 重放完成值；detach/id/name 维持既有语义；
+  `cancel` / `cancel_after` 请求 cooperative cancellation。
 - **词法 scope**：`run_task_scope` 登记由它创建的异构 Thread，body 返回后进入
-  quiescent drain；不自动 cancel 或聚合 result。详见
+  quiescent drain；body Result.Error 自动 cancel sibling，但不聚合异构 result。详见
   [`task-lifecycle-design.md`](task-lifecycle-design.md)。
 - **退役**（2026-12-03）：`pin_current_thread` / `unpin_current_thread`（迁移没了，坑没了）、`Task.set_os_thread()`（= `Task.parallel` 的旧名）、`run_blocking`（补偿对象「共享池」不存在了）、`KORAL_WORKERS`（池配置转库层）。
 - **编译器触点**：创建 intrinsic 双镜像（parallel / concurrent），koralc + compiler-reference 两侧同批改——仍是本设计唯一的编译器触点。
-- **TaskLocal**：不在当前计划。组内兄弟共享 C TLS 和运行位置，跨请求上下文保持显式。
+- **Cancellation state 是运行时专用字段，不是 TaskLocal**。它只承载取消原因与
+  parent link；组内 C TLS 仍不存请求上下文。
 
 ## 决议记录（2026-12-03，本轮设计复盘）
 

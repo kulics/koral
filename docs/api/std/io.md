@@ -51,6 +51,12 @@ public trait Reader {
     read(self, into: []mutable UInt8 =): Result[Int];
 };
 
+/// A random-access byte source whose reads do not change a shared stream cursor.
+public trait ReaderAt {
+    /// Fill `into` with bytes beginning at the absolute, non-negative `offset`.
+    read_at(self, offset: Int64, into: []mutable UInt8 =): Result[Int];
+};
+
 /// A byte sink that consumes caller-provided buffers.
 public trait Writer {
     /// Write bytes from `from[span]` and return the count written.
@@ -410,6 +416,12 @@ given ByteBuffer {
 given ByteBuffer: Reader {
     /// Read bytes at the cursor into `into[span]`, returning the count read and stopping at the end of the buffer.
     public read(self, into: []mutable UInt8 =): Result[Int];
+};
+
+/// Random-access reads over the accumulated byte content.
+given ByteBuffer: ReaderAt {
+    /// Read from `offset` without moving the buffer's shared cursor.
+    public read_at(self, offset: Int64, into: []mutable UInt8 =): Result[Int];
 };
 
 /// Implements `Writer`, writing at the buffer's cursor and growing the buffer as needed.

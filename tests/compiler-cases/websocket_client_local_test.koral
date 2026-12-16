@@ -1,0 +1,332 @@
+// EXPECT: websocket client local ok
+
+using "std" { ... };
+using "std/async" { spawn_parallel_task };
+using "std/base64" { encode_base64 };
+using "std/io" { Reader, Writer };
+using "std/net" { Shutdown, TcpListener, TcpSocket, ToSocketAddr };
+using "std/websocket" {
+    WebSocketClientConfig,
+    WebSocketError,
+    WebSocketErrorKind,
+    WebSocketMessage,
+    connect_from_config,
+    };
+
+private type TestFrame(fin: Bool, opcode: Int, payload: List[UInt8]);
+
+private let rotate(value: UInt32, amount: Int): UInt32 =
+    (value << UInt32(amount)) | (value >> UInt32(32 - amount));
+
+private let add32(a: UInt32, b: UInt32, c: UInt32, d: UInt32, e: UInt32): UInt32 =
+    UInt32(
+        (UInt64(a) + UInt64(b) + UInt64(c) + UInt64(d) + UInt64(e)) & UInt64(4294967295),
+    );
+
+private let sha1(bytes: []UInt8): List[UInt8] = {
+    let input = List[UInt8].new(capacity = bytes.count() + 72);
+    input.push_slice(bytes);
+    let length = UInt64(bytes.count()) * UInt64(8);
+    input.push(UInt8(128));
+    while input.count() % 64 != 56 then {
+        input.push(UInt8(0));
+    };
+    for shift in [56, 48, 40, 32, 24, 16, 8, 0] then {
+        input.push(UInt8((length >> UInt64(shift)) & UInt64(255)));
+    };
+    let mutable h0 = UInt32(1732584193);
+    let mutable h1 = UInt32(4023233417);
+    let mutable h2 = UInt32(2562383102);
+    let mutable h3 = UInt32(271733878);
+    let mutable h4 = UInt32(3285377520);
+    let mutable offset = 0;
+    while offset < input.count() then {
+        let words = List[UInt32].new(capacity = 80);
+        for index in 0..<16 then {
+            let at = offset + index * 4;
+            words.push(
+                (UInt32(input[at]) << UInt32(24)) | (UInt32(input[at + 1]) << UInt32(16)) | (UInt32(
+                    input[at + 2],
+                ) << UInt32(8)) | UInt32(input[at + 3]),
+            );
+        };
+        for index in 16..<80 then {
+            words.push(
+                rotate(
+                    words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[
+                        index - 16
+                    ],
+                    1,
+                ),
+            );
+        };
+        let mutable a = h0;
+        let mutable b = h1;
+        let mutable c = h2;
+        let mutable d = h3;
+        let mutable e = h4;
+        for index in 0..<80 then {
+            let mutable f = UInt32(0);
+            let mutable k = UInt32(0);
+            if index < 20 then {
+                f = (b & c) | ((!b) & d);
+                k = UInt32(1518500249);
+            } else if index < 40 then {
+                f = b ^ c ^ d;
+                k = UInt32(1859775393);
+            } else if index < 60 then {
+                f = (b & c) | (b & d) | (c & d);
+                k = UInt32(2400959708);
+            } else {
+                f = b ^ c ^ d;
+                k = UInt32(3395469782);
+            };
+            let next = add32(rotate(a, 5), f, e, k, words[index]);
+            e = d;
+            d = c;
+            c = rotate(b, 30);
+            b = a;
+            a = next;
+        };
+        h0 = add32(h0, a, UInt32(0), UInt32(0), UInt32(0));
+        h1 = add32(h1, b, UInt32(0), UInt32(0), UInt32(0));
+        h2 = add32(h2, c, UInt32(0), UInt32(0), UInt32(0));
+        h3 = add32(h3, d, UInt32(0), UInt32(0), UInt32(0));
+        h4 = add32(h4, e, UInt32(0), UInt32(0), UInt32(0));
+        offset += 64;
+    };
+    let digest = List[UInt8].new(capacity = 20);
+    for word in [h0, h1, h2, h3, h4] then {
+        digest.push(UInt8((word >> UInt32(24)) & UInt32(255)));
+        digest.push(UInt8((word >> UInt32(16)) & UInt32(255)));
+        digest.push(UInt8((word >> UInt32(8)) & UInt32(255)));
+        digest.push(UInt8(word & UInt32(255)));
+    };
+    return digest;
+};
+
+private let read_headers(socket: TcpSocket): Result[String] = {
+    let bytes = List[UInt8].new();
+    let one = make_bytes(1);
+    while true then {
+        let count = socket.read(into = one) or return;
+        if count == 0 then {
+            return Result[String].Error("peer closed during handshake");
+        };
+        bytes.push(one[0]);
+        if bytes.count() >= 4 and bytes[bytes.count() - 4] == UInt8(13) and bytes[
+            bytes.count() - 3
+        ] == UInt8(10) and bytes[bytes.count() - 2] == UInt8(13) and bytes[
+            bytes.count() - 1
+        ] == UInt8(10) then {
+            return bytes.borrow_slice((window) => String.from_bytes(window));
+        };
+    };
+    return Result[String].Error("unreachable");
+};
+
+private let send_server_frame(
+    socket: TcpSocket,
+    fin: Bool,
+    opcode: Int,
+    payload: []UInt8,
+): Result[Void] = {
+    assert(payload.count() <= 125, "test server frame payload");
+    let header = List[UInt8].new();
+    header.push(UInt8((if fin then Int(128) else Int(0)) + opcode));
+    header.push(UInt8(payload.count()));
+    header.push_slice(payload);
+    return header.borrow_slice((window) => socket.write_all(from = window));
+};
+
+private let read_client_frame(socket: TcpSocket): Result[TestFrame] = {
+    let header = make_bytes(2);
+    socket.read_exact(into = header) or return;
+    let fin = (header[0] & UInt8(128)) != UInt8(0);
+    assert((header[0] & UInt8(112)) == UInt8(0), "client RSV bits");
+    assert((header[1] & UInt8(128)) != UInt8(0), "client frame masked");
+    let length = Int(header[1] & UInt8(127));
+    assert(length <= 125, "test client payload size");
+    let mask = make_bytes(4);
+    socket.read_exact(into = mask) or return;
+    let payload = make_bytes(length);
+    if length > 0 then {
+        socket.read_exact(into = payload) or return;
+    };
+    for index in 0..<length then {
+        payload[index] = payload[index] ^ mask[index % 4];
+    };
+    let owned = List[UInt8].new();
+    owned.push_slice(payload);
+    return Result[TestFrame].Ok(TestFrame(fin, Int(header[0] & UInt8(15)), owned));
+};
+
+let main(): Int = {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = spawn_parallel_task(
+        () => {
+            let socket = listener.accept().unwrap().first;
+            let request = read_headers(socket).unwrap();
+            assert(
+                request.starts_with("GET /echo?room=1 HTTP/1.1\r\n"),
+                "request target",
+            );
+            assert(request.contains("\r\nOrigin: https://client.example\r\n"), "origin");
+            assert(
+                request.contains("\r\nSec-WebSocket-Protocol: chat, superchat\r\n"),
+                "protocol offer",
+            );
+            let key_prefix = "Sec-WebSocket-Key: ";
+            let key_at = request.find(key_prefix).unwrap();
+            let key_start = key_at + key_prefix.count();
+            let key_end = request.find("\r\n", from = key_start).unwrap();
+            let key = request.substring(key_start..<key_end);
+            let source = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+            let digest = sha1(source.as_bytes());
+            let accept = digest.borrow_slice((window) => encode_base64(window));
+            socket.write_all(
+                from = ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\nSec-WebSocket-Protocol: chat\r\n\r\n").as_bytes(
+                ),
+            ).unwrap();
+            send_server_frame(socket, true, 9, "p".as_bytes()).unwrap();
+            socket.write_all(from = [UInt8(1)].to_frozen_list().as_slice()).unwrap();
+            let _ = sleep(100ms);
+            socket.write_all(
+                from = [UInt8(3), UInt8(104), UInt8(101), UInt8(108)].to_frozen_list().as_slice(
+                ),
+            ).unwrap();
+            send_server_frame(socket, true, 0, "lo".as_bytes()).unwrap();
+            send_server_frame(socket, true, 2, "bin".as_bytes()).unwrap();
+
+            let pong = read_client_frame(socket).unwrap();
+            assert(pong.fin and pong.opcode == 10, "automatic pong");
+            assert(
+                String.from_bytes(pong.payload.into_slice()).unwrap() == "p",
+                "pong payload",
+            );
+
+            let first = read_client_frame(socket).unwrap();
+            let second = read_client_frame(socket).unwrap();
+            assert(not first.fin and first.opcode == 1, "client fragmented first frame");
+            assert(second.fin and second.opcode == 0, "client continuation frame");
+            let combined = List[UInt8].new();
+            combined.push_slice(first.payload.into_slice());
+            combined.push_slice(second.payload.into_slice());
+            assert(
+                String.from_bytes(combined.into_slice()).unwrap() == "abcdef",
+                "client text reassembly",
+            );
+
+            let binary = read_client_frame(socket).unwrap();
+            assert(binary.fin and binary.opcode == 2, "client binary frame");
+            assert(
+                String.from_bytes(binary.payload.into_slice()).unwrap() == "xyz",
+                "client binary payload",
+            );
+
+            let close = read_client_frame(socket).unwrap();
+            assert(close.fin and close.opcode == 8, "client close frame");
+            close.payload.borrow_slice(
+                (window) => {
+                    send_server_frame(socket, true, 8, window).unwrap();
+                },
+            );
+        },
+    );
+
+    let config = WebSocketClientConfig.new().with_connect_timeout(2s).with_handshake_timeout(2s).with_max_frame_bytes(
+        4,
+    ).with_max_message_bytes(64).with_subprotocols(
+        ["chat", "superchat"].to_frozen_list().as_slice(),
+    ).with_origin("https://client.example");
+    let websocket = connect_from_config(
+        "ws://" + address.to_string() + "/echo?room=1",
+        config,
+    ).unwrap();
+    assert(websocket.negotiated_subprotocol().unwrap() == "chat", "selected protocol");
+    assert(websocket.try_recv().unwrap().is_none(), "try receive does not wait");
+    let text = websocket.recv().unwrap();
+    assert(text.as_text().unwrap() == "hello", "fragmented text message");
+    let binary = websocket.recv().unwrap();
+    assert(
+        String.from_bytes(binary.as_binary().unwrap().as_slice()).unwrap() == "bin",
+        "binary message",
+    );
+    websocket.send_text("abcdef").unwrap();
+    websocket.send(WebSocketMessage.binary("xyz".as_bytes())).unwrap();
+    websocket.close().unwrap();
+    server.wait().unwrap();
+
+    let invalid_listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let invalid_address = invalid_listener.local_addr().unwrap();
+    let invalid_server = spawn_parallel_task(
+        () => {
+            let socket = invalid_listener.accept().unwrap().first;
+            let request = read_headers(socket).unwrap();
+            let key_prefix = "Sec-WebSocket-Key: ";
+            let key_at = request.find(key_prefix).unwrap();
+            let key_start = key_at + key_prefix.count();
+            let key_end = request.find("\r\n", from = key_start).unwrap();
+            let key = request.substring(key_start..<key_end);
+            let digest = sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
+            let accept = digest.borrow_slice((window) => encode_base64(window));
+            socket.write_all(
+                from = ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n").as_bytes(
+                ),
+            ).unwrap();
+            send_server_frame(socket, true, 1, [UInt8(255)].to_frozen_list().as_slice()).unwrap(
+            );
+            let close = read_client_frame(socket).unwrap();
+            assert(close.fin and close.opcode == 8, "invalid text close reply");
+            assert(close.payload.count() == 2, "invalid text close payload");
+            assert(
+                close.payload[0] == UInt8(3) and close.payload[1] == UInt8(239),
+                "close 1007",
+            );
+        },
+    );
+    let invalid_socket = connect_from_config(
+        "ws://" + invalid_address.to_string() + "/invalid",
+        WebSocketClientConfig.new().with_handshake_timeout(2s),
+    ).unwrap();
+    when invalid_socket.recv() in {
+        .Ok(_) then assert(false, "invalid UTF-8 accepted"),
+        .Error(error) then if error is concrete: WebSocketError then {
+            assert(concrete.kind() is .InvalidUtf8(), "invalid UTF-8 category");
+        } else {
+            assert(false, "invalid UTF-8 WebSocketError");
+        },
+    };
+    invalid_socket.abort();
+    invalid_server.wait().unwrap();
+
+    let tls_listener = TcpListener.bind("127.0.0.1:0").unwrap();
+    let tls_address = tls_listener.local_addr().unwrap();
+    let tls_server = spawn_parallel_task(
+        () => {
+            let socket = tls_listener.accept().unwrap().first;
+            let byte = make_bytes(1);
+            assert(socket.read(into = byte).unwrap() > 0, "TLS ClientHello");
+            socket.shutdown(Shutdown.Both()).unwrap();
+        },
+    );
+    let tls_result = connect_from_config(
+        "wss://" + tls_address.to_string() + "/tls",
+        WebSocketClientConfig.new().with_connect_timeout(2s).with_handshake_timeout(2s),
+    );
+    when tls_result in {
+        .Ok(_) then assert(false, "plain server accepted as TLS"),
+        .Error(error) then if error is concrete: WebSocketError then {
+            assert(
+                concrete.kind() is .Tls() or concrete.kind() is .Timeout(),
+                "TLS handshake category",
+            );
+        } else {
+            assert(false, "TLS failure should retain WebSocketError");
+        },
+    };
+    tls_server.wait().unwrap();
+    println("websocket client local ok");
+    return 0;
+};

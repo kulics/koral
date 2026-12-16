@@ -12,26 +12,38 @@ using "std/sync" { ... };
 let main(): Void = {
     let done = AtomicInt.new(0);
     let ok_count = AtomicInt.new(0);
-    let target = run_parallel_task(() => {
-        sleep(50ms);
-        done.store(1);
-    });
-    let w1 = run_parallel_task(() => {
-        when target.wait() in {
-            .Ok(_) then {
-                let _ = ok_count.fetch_add(1);
-            },
-            .Error(e) then assert(false, "w1 wait should succeed, got " + e.message()),
-        };
-    });
-    let w2 = run_parallel_task(() => {
-        when target.wait() in {
-            .Ok(_) then {
-                let _ = ok_count.fetch_add(1);
-            },
-            .Error(e) then assert(false, "w2 wait should succeed, got " + e.message()),
-        };
-    });
+    let target = spawn_parallel_task(
+        () => {
+            let _ = sleep(50ms);
+            done.store(1);
+        },
+    );
+    let w1 = spawn_parallel_task(
+        () => {
+            when target.wait() in {
+                .Ok(_) then {
+                    let _ = ok_count.fetch_add(1);
+                },
+                .Error(e) then assert(
+                    false,
+                    "w1 wait should succeed, got " + e.message(),
+                ),
+            };
+        },
+    );
+    let w2 = spawn_parallel_task(
+        () => {
+            when target.wait() in {
+                .Ok(_) then {
+                    let _ = ok_count.fetch_add(1);
+                },
+                .Error(e) then assert(
+                    false,
+                    "w2 wait should succeed, got " + e.message(),
+                ),
+            };
+        },
+    );
     let _ = w1.wait();
     let _ = w2.wait();
     assert(ok_count.load() == 2, "both concurrent waiters should succeed");

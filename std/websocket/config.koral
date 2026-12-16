@@ -1,0 +1,196 @@
+using "std" { ... };
+using "std/tls" { TlsClientConfig };
+
+protected let websocket_header_token(text: String): Bool = {
+    if text.is_empty() then {
+        return false;
+    };
+    for byte in text.as_bytes() then {
+        let alpha = (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122);
+        let digit = byte >= 48 and byte <= 57;
+        if not (alpha or digit or byte == 33 or byte == 35 or byte == 36 or byte == 37 or byte == 38 or byte == 39 or byte == 42 or byte == 43 or byte == 45 or byte == 46 or byte == 94 or byte == 95 or byte == 96 or byte == 124 or byte == 126) then {
+            return false;
+        };
+    };
+    return true;
+};
+
+/// Build immutable WebSocket client policy values.
+given WebSocketClientConfig {
+    /// Use 10-second connect and handshake budgets with 16 MiB frame/message limits.
+    public new(): WebSocketClientConfig =
+        WebSocketClientConfig(
+            10s,
+            10s,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+            List[String].new().into_frozen_list(),
+            Option[String].None(),
+            TlsClientConfig.new(),
+        );
+
+    /// Set the total TCP/DNS connection budget.
+    public with_connect_timeout(self, timeout: Duration): WebSocketClientConfig = {
+        if timeout.as_milliseconds() < 0 then {
+            panic("WebSocket connect timeout cannot be negative");
+        };
+        return WebSocketClientConfig(
+            timeout,
+            self.handshake_duration,
+            self.frame_limit,
+            self.message_limit,
+            self.protocol_values,
+            self.origin_value,
+            self.tls_policy_value,
+        );
+    };
+
+    /// Set the HTTP Upgrade and, for `wss`, TLS handshake budget.
+    public with_handshake_timeout(self, timeout: Duration): WebSocketClientConfig = {
+        if timeout.as_milliseconds() < 0 then {
+            panic("WebSocket handshake timeout cannot be negative");
+        };
+        return WebSocketClientConfig(
+            self.connect_duration,
+            timeout,
+            self.frame_limit,
+            self.message_limit,
+            self.protocol_values,
+            self.origin_value,
+            self.tls_policy_value,
+        );
+    };
+
+    /// Set the maximum payload bytes accepted in one frame.
+    public with_max_frame_bytes(self, bytes: Int): WebSocketClientConfig = {
+        if bytes <= 0 then {
+            panic("WebSocket frame limit must be positive");
+        };
+        return WebSocketClientConfig(
+            self.connect_duration,
+            self.handshake_duration,
+            bytes,
+            self.message_limit,
+            self.protocol_values,
+            self.origin_value,
+            self.tls_policy_value,
+        );
+    };
+
+    /// Set the maximum complete text or binary message size.
+    public with_max_message_bytes(self, bytes: Int): WebSocketClientConfig = {
+        if bytes <= 0 then {
+            panic("WebSocket message limit must be positive");
+        };
+        return WebSocketClientConfig(
+            self.connect_duration,
+            self.handshake_duration,
+            self.frame_limit,
+            bytes,
+            self.protocol_values,
+            self.origin_value,
+            self.tls_policy_value,
+        );
+    };
+
+    /// Offer subprotocol tokens in preference order.
+    public with_subprotocols(self, protocols: []String): WebSocketClientConfig = {
+        let mutable normalized = List[String].new();
+        for protocol in protocols then {
+            if not websocket_header_token(protocol) then {
+                panic("WebSocket subprotocol is not a valid HTTP token");
+            };
+            for prior in normalized then {
+                if prior.to_ascii_lowercase() == protocol.to_ascii_lowercase() then {
+                    panic("WebSocket subprotocol list contains a duplicate");
+                };
+            };
+            normalized.push(protocol);
+        };
+        return WebSocketClientConfig(
+            self.connect_duration,
+            self.handshake_duration,
+            self.frame_limit,
+            self.message_limit,
+            normalized.into_frozen_list(),
+            self.origin_value,
+            self.tls_policy_value,
+        );
+    };
+
+    /// Set the Origin request-field value.
+    public with_origin(self, origin: String): WebSocketClientConfig = {
+        if origin.is_empty() then {
+            panic("WebSocket Origin cannot be empty");
+        };
+        let bytes = origin.as_bytes();
+        let mutable index = 0;
+        while index < bytes.count() then {
+            let byte = bytes[index];
+            if (byte < 32 and byte != 9) or byte == 127 then {
+                panic("WebSocket Origin is not a valid HTTP field value");
+            };
+            if byte < 128 or (byte == 194 or byte == 195) then {
+                index += if byte < 128 then 1 else 2;
+                if byte >= 194 and (index > bytes.count() or bytes[index - 1] < 128 or bytes[
+                    index - 1
+                ] > 191) then {
+                    panic("WebSocket Origin is not a valid HTTP field value");
+                };
+            } else {
+                panic("WebSocket Origin contains a non-Latin-1 rune");
+            };
+        };
+        return WebSocketClientConfig(
+            self.connect_duration,
+            self.handshake_duration,
+            self.frame_limit,
+            self.message_limit,
+            self.protocol_values,
+            Option[String].Some(origin),
+            self.tls_policy_value,
+        );
+    };
+
+    /// Remove the Origin request field.
+    public without_origin(self): WebSocketClientConfig =
+        WebSocketClientConfig(
+            self.connect_duration,
+            self.handshake_duration,
+            self.frame_limit,
+            self.message_limit,
+            self.protocol_values,
+            Option[String].None(),
+            self.tls_policy_value,
+        );
+
+    /// Use a custom TLS client policy for `wss` URLs.
+    public with_tls_config(self, policy: TlsClientConfig): WebSocketClientConfig =
+        WebSocketClientConfig(
+            self.connect_duration,
+            self.handshake_duration,
+            self.frame_limit,
+            self.message_limit,
+            self.protocol_values,
+            self.origin_value,
+            policy,
+        );
+
+    /// Return the configured TCP/DNS timeout.
+    public connect_timeout(self): Duration = self.connect_duration;
+
+    /// Return the configured TLS/HTTP Upgrade timeout.
+    public handshake_timeout(self): Duration = self.handshake_duration;
+
+    /// Return the maximum individual frame payload size.
+    public max_frame_bytes(self): Int = self.frame_limit;
+
+    /// Return the maximum complete message size.
+    public max_message_bytes(self): Int = self.message_limit;
+
+    /// Return the offered subprotocols in preference order.
+    public subprotocols(self): FrozenList[String] = self.protocol_values;
+
+    /// Return the configured Origin request value.
+    public origin(self): Option[String] = self.origin_value;
+};

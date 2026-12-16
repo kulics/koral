@@ -97,14 +97,14 @@ given UrlAuthority {
 given UrlBuilder {
     public new(): UrlBuilder;
     public from_url(url: Url): UrlBuilder;
-    public set_scheme(self, scheme: String): UrlBuilder;
+    public with_scheme(self, scheme: String): UrlBuilder;
     public clear_scheme(self): UrlBuilder;
-    public set_authority(self, authority: UrlAuthority): UrlBuilder;
+    public with_authority(self, authority: UrlAuthority): UrlBuilder;
     public clear_authority(self): UrlBuilder;
-    public set_path(self, path: String): UrlBuilder;
-    public set_query(self, query: String): UrlBuilder;
+    public with_path(self, path: String): UrlBuilder;
+    public with_query(self, query: String): UrlBuilder;
     public clear_query(self): UrlBuilder;
-    public set_fragment(self, fragment: String): UrlBuilder;
+    public with_fragment(self, fragment: String): UrlBuilder;
     public clear_fragment(self): UrlBuilder;
     public build(self): Result[Url];
 };
@@ -146,7 +146,7 @@ text。两者按第一个 raw `:` 分割，username/password 内的 `:` 必须�
 percent-encode。`+` 不作为空格。
 
 `UrlBuilder` 是 URL construction 的唯一公开 builder；它不改写 encoded
-component。`set_query("")` / `clear_query()` 以及 `set_fragment("")` /
+component。`with_query("")` / `clear_query()` 以及 `with_fragment("")` /
 `clear_fragment()` 必须保持不同。`UrlAuthority.empty()` 可构造显式空
 authority，`None()` authority 则表示没有 `//`。
 

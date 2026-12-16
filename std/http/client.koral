@@ -21,11 +21,11 @@ protected let url_host_text(host: UrlHost): Result[String] = when host.as_name()
 };
 
 protected let http_request_url_origin(url: Url): Result[Url] = when url.origin() in {
-        .Some(value) then Result[Url].Ok(value),
-        .None() then Result[Url].Error(
-            protocol_error("configure HTTP proxy", "URL has no origin"),
-        ),
-    };
+    .Some(value) then Result[Url].Ok(value),
+    .None() then Result[Url].Error(
+        protocol_error("configure HTTP proxy", "URL has no origin"),
+    ),
+};
 
 protected let http_proxy_authorization(auth: HttpProxyAuth): Option[String] = when auth.value in {
     .None() then Option[String].None(),
@@ -42,7 +42,8 @@ protected let http_same_origin(left: Url, right: Url): Bool = {
     let right_origin = http_request_url_origin(right) or let _ in {
         return false;
     };
-    return left_origin.to_string().to_ascii_lowercase() == right_origin.to_string().to_ascii_lowercase();
+    return left_origin.to_string().to_ascii_lowercase() == right_origin.to_string().to_ascii_lowercase(
+    );
 };
 
 protected let http_scheme(url: Url): String = when url.scheme() in {
@@ -50,11 +51,7 @@ protected let http_scheme(url: Url): String = when url.scheme() in {
     .None() then "",
 };
 
-protected let redirect_allowed(
-    policy: HttpRedirectPolicy,
-    from: Url,
-    to: Url,
-): Bool = {
+protected let redirect_allowed(policy: HttpRedirectPolicy, from: Url, to: Url): Bool = {
     let to_scheme = http_scheme(to);
     if to_scheme != "http" and to_scheme != "https" then {
         return false;
@@ -62,8 +59,8 @@ protected let redirect_allowed(
     return when policy.value in {
         .Disabled() then false,
         .SameOrigin(_) then http_same_origin(from, to),
-        .CrossOrigin(_, allow_https_to_http) then if http_scheme(from) == "https"
-            and to_scheme == "http" then allow_https_to_http else true,
+        .CrossOrigin(_, allow_https_to_http) then if http_scheme(from) == "https" and to_scheme == "http" then allow_https_to_http
+        else true,
     };
 };
 
@@ -84,39 +81,39 @@ protected let proxy_bypass(url: Url, proxy: HttpProxyConfig): Bool = {
 };
 
 protected let redirect_status_follows(status: HttpStatus): Bool = {
-        let code = Int(status.code());
-        return code == 301 or code == 302 or code == 303 or code == 307 or code == 308;
-    };
+    let code = Int(status.code());
+    return code == 301 or code == 302 or code == 303 or code == 307 or code == 308;
+};
 
 protected let copy_http_request(
-        method: HttpMethod,
-        url: Url,
-        headers: HttpHeaders,
-        body: Option[HttpBody],
-    ): HttpRequest = {
-        let request = HttpRequest.new(method, url);
-        for pair in headers.pairs() then {
-            request.headers().append(pair.first, pair.second).unwrap();
-        };
-        when body in {
-            .Some(value) then request.set_body(value),
-            .None() then {},
-        };
-        return request;
+    method: HttpMethod,
+    url: Url,
+    headers: HttpHeaders,
+    body: Option[HttpBody],
+): HttpRequest = {
+    let request = HttpRequest.new(method, url);
+    for pair in headers.pairs() then {
+        request.headers().append(pair.first, pair.second).unwrap();
     };
+    when body in {
+        .Some(value) then request.set_body(value),
+        .None() then {},
+    };
+    return request;
+};
 
 protected let strip_entity_headers(headers: HttpHeaders): Void = {
-        headers.remove("Content-Length");
-        headers.remove("Transfer-Encoding");
-        headers.remove("Content-Type");
-        headers.remove("Content-Encoding");
-    };
+    headers.remove("Content-Length");
+    headers.remove("Transfer-Encoding");
+    headers.remove("Content-Type");
+    headers.remove("Content-Encoding");
+};
 
 protected let strip_cross_origin_headers(headers: HttpHeaders): Void = {
-        headers.remove("Authorization");
-        headers.remove("Proxy-Authorization");
-        headers.remove("Cookie");
-    };
+    headers.remove("Authorization");
+    headers.remove("Proxy-Authorization");
+    headers.remove("Cookie");
+};
 
 protected let request_host_header(url: Url, host: String, port: UInt16): String = {
     let lower_scheme = when url.scheme() in {
@@ -200,9 +197,7 @@ given HttpClient {
         if remaining.as_milliseconds() <= 0 then {
             return Result[Void].Error(timeout_error("HTTP TLS handshake"));
         };
-        connection.socket_ref().set_read_timeout(
-            Option[Duration].Some(remaining),
-        ) or let error in {
+        connection.socket_ref().set_read_timeout(Option[Duration].Some(remaining)) or let error in {
             return Result[Void].Error(
                 classify_io_error(
                     "configure HTTP TLS timeout",
@@ -211,9 +206,7 @@ given HttpClient {
                 ),
             );
         };
-        connection.socket_ref().set_write_timeout(
-            Option[Duration].Some(remaining),
-        ) or let error in {
+        connection.socket_ref().set_write_timeout(Option[Duration].Some(remaining)) or let error in {
             return Result[Void].Error(
                 classify_io_error(
                     "configure HTTP TLS timeout",
@@ -249,8 +242,8 @@ given HttpClient {
         ) or let error in {
             return Result[Void].Error(
                 http_error(
-                    if is_timeout_error(error) then HttpErrorKind.Timeout(
-                    ) else HttpErrorKind.Tls(),
+                    if is_timeout_error(error) then HttpErrorKind.Timeout()
+                    else HttpErrorKind.Tls(),
                     "HTTP TLS handshake",
                     error.message(),
                     source = Option[Error].Some(error),
@@ -406,8 +399,9 @@ given HttpClient {
         if supplied_hosts.is_empty() then {
             headers.append("Host", host_header) or return;
         };
-        if self.config.decompression_policy().enabled()
-            and not headers.contains("Accept-Encoding") then {
+        if self.config.decompression_policy().enabled() and not headers.contains(
+            "Accept-Encoding",
+        ) then {
             headers.append(
                 "Accept-Encoding",
                 self.config.decompression_policy().accept_encoding(),
@@ -815,8 +809,7 @@ given HttpClient {
             };
             when canonical in {
                 .Some(value) then {
-                    if not (method_has_no_body or status_has_no_body)
-                        and value > self.config.body_byte_limit then {
+                    if not (method_has_no_body or status_has_no_body) and value > self.config.body_byte_limit then {
                         return Result[HttpResponse].Error(
                             http_error(
                                 HttpErrorKind.BodyLimit(),
@@ -1027,7 +1020,11 @@ given HttpClient {
             return Result[Void].Ok({});
         };
         return Result[Void].Error(
-            http_error(HttpErrorKind.Proxy(), "establish HTTP CONNECT tunnel", "unreachable"),
+            http_error(
+                HttpErrorKind.Proxy(),
+                "establish HTTP CONNECT tunnel",
+                "unreachable",
+            ),
         );
     };
 
@@ -1095,17 +1092,17 @@ given HttpClient {
                     connect_secure = endpoint.second;
                     connection_tls_policy = proxy.tls_policy;
                     if secure then {
-                        connect_key = "tunnel:" + (if connect_secure then "https://" else "http://") + connect_host + ":" + UInt64(
-                            connect_port,
-                        ).to_string() + "->" + key;
+                        connect_key = "tunnel:" + (if connect_secure then "https://"
+                        else "http://") + connect_host + ":" + UInt64(connect_port).to_string(
+                        ) + "->" + key;
                         needs_connect = true;
                     } else {
                         let origin = http_request_url_origin(url) or return;
                         target = origin.to_string() + url.request_target();
                         proxy_auth = http_proxy_authorization(proxy.auth());
-                        connect_key = (if connect_secure then "https-proxy://" else "proxy://") + connect_host + ":" + UInt64(
-                            connect_port,
-                        ).to_string();
+                        connect_key = (if connect_secure then "https-proxy://"
+                        else "proxy://") + connect_host + ":" + UInt64(connect_port).to_string(
+                        );
                     };
                 };
             },
@@ -1169,11 +1166,7 @@ given HttpClient {
             connection.discard();
             return Result[HttpResponse].Error(error);
         };
-        connection.write_all_bytes(
-            serialized,
-            deadline_opt,
-            "write HTTP request headers",
-        ) or let error in {
+        connection.write_all_bytes(serialized, deadline_opt, "write HTTP request headers") or let error in {
             connection.discard();
             return Result[HttpResponse].Error(error);
         };
@@ -1214,13 +1207,13 @@ given HttpClient {
                 ),
             );
         };
-        let response_has_no_body = request.method().to_string() == "HEAD"
-            or Int(response.status().code()) == 204
-            or Int(response.status().code()) == 205
-            or Int(response.status().code()) == 304;
-        if not response_has_no_body
-            and self.config.decompression_policy().enabled()
-            and response.headers().contains("Content-Encoding") then {
+        let response_has_no_body = request.method().to_string() == "HEAD" or Int(
+            response.status().code(),
+        ) == 204 or Int(response.status().code()) == 205 or Int(
+            response.status().code(),
+        ) == 304;
+        if not response_has_no_body and self.config.decompression_policy().enabled() and response.headers(
+        ).contains("Content-Encoding") then {
             let decoded = response.body().into_decompressed(
                 response.headers(),
                 self.config.decompression_policy(),
@@ -1342,9 +1335,8 @@ given HttpClient {
             let code = Int(response.status().code());
             let mutable next_method = current.method();
             let mutable next_body = Option[HttpBody].None();
-            let make_get = (code == 303 and current.method().to_string() != "HEAD") or (
-                (code == 301 or code == 302) and current.method().to_string() == "POST"
-            );
+            let make_get = (code == 303 and current.method().to_string() != "HEAD") or ((code == 301 or code == 302) and current.method(
+            ).to_string() == "POST");
             if make_get then {
                 next_method = HttpMethod.get();
                 strip_entity_headers(headers);
@@ -1377,16 +1369,34 @@ given HttpClient {
     };
 
     /// Send one HTTP/1.1 request using the configured total request timeout.
-    public send(self, request: HttpRequest): Result[HttpResponse] =
-        self.send_with_duration(request, self.config.request_duration);
+    public send(self, request: HttpRequest): Result[HttpResponse] = {
+        check_cancellation() or return;
+        let result = self.send_with_duration(request, self.config.request_duration);
+        return when result in {
+            .Ok(response) then Result[HttpResponse].Ok(response),
+            .Error(error) then {
+                check_cancellation() or return;
+                Result[HttpResponse].Error(error)
+            },
+        };
+    };
 
     /// Send one HTTP/1.1 request with an explicit total request timeout.
     public send_with_timeout(
         self,
         request: HttpRequest,
         timeout: Duration =,
-    ): Result[HttpResponse] =
-        self.send_with_duration(request, timeout);
+    ): Result[HttpResponse] = {
+        check_cancellation() or return;
+        let result = self.send_with_duration(request, timeout);
+        return when result in {
+            .Ok(response) then Result[HttpResponse].Ok(response),
+            .Error(error) then {
+                check_cancellation() or return;
+                Result[HttpResponse].Error(error)
+            },
+        };
+    };
 
     /// Send a GET request using the configured total request timeout.
     public get(self, url: Url): Result[HttpResponse] =

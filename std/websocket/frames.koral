@@ -1,0 +1,704 @@
+using "std" { ... };
+using "std/net" { Shutdown, TcpSocket };
+using "std/rand" { secure_random };
+using "std/time" { MonoTime };
+using "std/tls" { TlsConnection };
+
+private let websocket_masked_frame(
+    fin: Bool,
+    opcode: Int,
+    payload: []UInt8,
+): List[UInt8] = {
+    let mask = List[UInt8].new(capacity = 4);
+    for _ in 0..<4 then {
+        mask.push(UInt8(0));
+    };
+    mask.borrow_slice((window) => secure_random().fill_bytes(into = window));
+    let length = payload.count();
+    let out = List[UInt8].new(capacity = length + 14);
+    let first_value = if fin then Int(128) else Int(0);
+    out.push(UInt8(first_value + opcode));
+    if length <= 125 then {
+        out.push(UInt8(128 | length));
+    } else if length <= 65535 then {
+        out.push(UInt8(128 | 126));
+        out.push(UInt8((length >> 8) & 255));
+        out.push(UInt8(length & 255));
+    } else {
+        out.push(UInt8(128 | 127));
+        let wide = UInt64(length);
+        for shift in [56, 48, 40, 32, 24, 16, 8, 0] then {
+            out.push(UInt8((wide >> UInt64(shift)) & UInt64(255)));
+        };
+    };
+    for index in 0..<4 then {
+        out.push(mask[index]);
+    };
+    for index in 0..<length then {
+        out.push(payload[index] ^ mask[index % 4]);
+    };
+    return out;
+};
+
+private let websocket_parse_close(payload: List[UInt8]): Result[WebSocketClose] = {
+    if payload.count() == 1 then {
+        return Result[WebSocketClose].Error(
+            websocket_error(
+                WebSocketErrorKind.Protocol(),
+                "parse WebSocket close frame",
+                "one-byte close payload is invalid",
+            ),
+        );
+    };
+    if payload.count() == 0 then {
+        return Result[WebSocketClose].Ok(WebSocketClose.empty());
+    };
+    let value = Int(payload[0]) * 256 + Int(payload[1]);
+    if not valid_close_code(value) then {
+        return Result[WebSocketClose].Error(
+            websocket_error(
+                WebSocketErrorKind.Protocol(),
+                "parse WebSocket close frame",
+                "reserved close status \(value) is invalid",
+            ),
+        );
+    };
+    let reason = when payload.borrow_slice(
+        (window) => String.from_bytes(window[2..<window.count()]),
+    ) in {
+        .Ok(text) then text,
+        .Error(_) then return Result[WebSocketClose].Error(
+            websocket_error(
+                WebSocketErrorKind.InvalidUtf8(),
+                "parse WebSocket close frame",
+                "close reason is not valid UTF-8",
+            ),
+        ),
+    };
+    return Result[WebSocketClose].Ok(
+        WebSocketClose(
+            Option[WebSocketCloseCode].Some(WebSocketCloseCode(UInt16(value))),
+            reason,
+        ),
+    );
+};
+
+private let websocket_close_payload(close: WebSocketClose): List[UInt8] = {
+    let payload = List[UInt8].new(capacity = close.reason_value.as_bytes().count() + 2);
+    when close.code_value in {
+        .Some(code) then {
+            payload.push(UInt8(Int(code.value) >> 8));
+            payload.push(UInt8(Int(code.value) & 255));
+        },
+        .None() then return payload,
+    };
+    payload.push_slice(close.reason_value.as_bytes());
+    return payload;
+};
+
+/// Construct and inspect typed messages.
+given WebSocketMessage {
+    /// Copy text into a typed text message.
+    public text(text: String): WebSocketMessage = WebSocketMessage.Text(text);
+
+    /// Copy borrowed bytes into a typed binary message.
+    public binary(bytes: []UInt8): WebSocketMessage =
+        WebSocketMessage.Binary(bytes.to_frozen_list());
+
+    /// Wrap a close value in a typed close message.
+    public close(close: WebSocketClose): WebSocketMessage = WebSocketMessage.Close(
+        close,
+    );
+
+    /// Return text when this is a text message.
+    public as_text(self): Option[String] = when self in {
+        .Text(text) then Option[String].Some(text),
+        .Binary(_) then Option[String].None(),
+        .Close(_) then Option[String].None(),
+    };
+
+    /// Return owned binary bytes when this is a binary message.
+    public as_binary(self): Option[FrozenList[UInt8]] = when self in {
+        .Text(_) then Option[FrozenList[UInt8]].None(),
+        .Binary(bytes) then Option[FrozenList[UInt8]].Some(bytes),
+        .Close(_) then Option[FrozenList[UInt8]].None(),
+    };
+
+    /// Return the close value when this is a close message.
+    public as_close(self): Option[WebSocketClose] = when self in {
+        .Text(_) then Option[WebSocketClose].None(),
+        .Binary(_) then Option[WebSocketClose].None(),
+        .Close(close) then Option[WebSocketClose].Some(close),
+    };
+};
+
+/// RFC 6455 framing, control handling, receive, and lifecycle operations.
+given WebSocket {
+    private ensure_open_for_send(self): Result[Void] = {
+        if self.closed or self.socket.is_none() then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Closed(),
+                    "send WebSocket frame",
+                    "WebSocket is closed",
+                ),
+            );
+        };
+        if self.close_sent or self.close_received then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Closed(),
+                    "send WebSocket frame",
+                    "WebSocket close handshake is already in progress",
+                ),
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
+    private send_frame(
+        self,
+        fin: Bool,
+        opcode: Int,
+        payload: []UInt8,
+        closing: Bool = false,
+    ): Result[Void] = {
+        check_cancellation() or let error in {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Cancelled(),
+                    "send WebSocket frame",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
+            );
+        };
+        if self.socket.is_none() or self.closed then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Closed(),
+                    "send WebSocket frame",
+                    "WebSocket is closed",
+                ),
+            );
+        };
+        if not closing then {
+            self.ensure_open_for_send() or return;
+        };
+        let frame = websocket_masked_frame(fin, opcode, payload);
+        frame.borrow_slice(
+            (window) => self.raw_write_all(
+                window,
+                Option[MonoTime].None(),
+                "send WebSocket frame",
+            ),
+        ) or return;
+        return Result[Void].Ok({});
+    };
+
+    private send_data_message(self, opcode: Int, payload: []UInt8): Result[Void] = {
+        self.ensure_open_for_send() or return;
+        if payload.count() > self.config_value.message_limit then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.MessageLimit(),
+                    "send WebSocket message",
+                    "message exceeds configured \(self.config_value.message_limit)-byte limit",
+                ),
+            );
+        };
+        let frame_limit = min(self.config_value.frame_limit, 16384);
+        if payload.count() == 0 then {
+            return self.send_frame(true, opcode, payload);
+        };
+        let mutable offset = 0;
+        let mutable first_opcode = opcode;
+        while offset < payload.count() then {
+            let end = min(payload.count(), offset + frame_limit);
+            self.send_frame(end == payload.count(), first_opcode, payload[offset..<end]) or return;
+            first_opcode = 0;
+            offset = end;
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Send a complete UTF-8 text message, fragmenting at configured frame limits.
+    public send_text(self, text: String): Result[Void] =
+        self.send_data_message(1, text.as_bytes());
+
+    /// Send a complete binary message, fragmenting at configured frame limits.
+    public send_binary(self, bytes: []UInt8): Result[Void] =
+        self.send_data_message(2, bytes);
+
+    /// Send one typed text, binary, or close message.
+    public send(self, message: WebSocketMessage): Result[Void] = when message in {
+        .Text(text) then self.send_text(text),
+        .Binary(bytes) then self.send_binary(bytes.as_slice()),
+        .Close(close) then {
+            let result = self.send_close(close);
+            when result in {
+                .Ok(_) then Result[Void].Ok({}),
+                .Error(error) then Result[Void].Error(error),
+            }
+        },
+    };
+
+    /// Send a ping control frame; payloads are limited to 125 bytes by RFC 6455.
+    public ping(self, payload: []UInt8 =): Result[Void] = {
+        if payload.count() > 125 then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.FrameLimit(),
+                    "send WebSocket ping",
+                    "control payload exceeds 125 bytes",
+                ),
+            );
+        };
+        return self.send_frame(true, 9, payload);
+    };
+
+    /// Send a pong control frame; payloads are limited to 125 bytes by RFC 6455.
+    public pong(self, payload: []UInt8 =): Result[Void] = {
+        if payload.count() > 125 then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.FrameLimit(),
+                    "send WebSocket pong",
+                    "control payload exceeds 125 bytes",
+                ),
+            );
+        };
+        return self.send_frame(true, 10, payload);
+    };
+
+    private send_close(self, close: WebSocketClose): Result[Void] = {
+        if self.close_sent then {
+            return Result[Void].Ok({});
+        };
+        if self.socket.is_none() or self.closed then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Closed(),
+                    "send WebSocket close",
+                    "WebSocket is closed",
+                ),
+            );
+        };
+        let payload = websocket_close_payload(close);
+        payload.borrow_slice(
+            (window) => self.send_frame(true, 8, window, closing = true),
+        ) or return;
+        self.close_sent = true;
+        return Result[Void].Ok({});
+    };
+
+    private frame_available(self): Result[Option[WebSocketFrame]] = {
+        let available = self.available_input();
+        if available < 2 then {
+            return Result[Option[WebSocketFrame]].Ok(Option[WebSocketFrame].None());
+        };
+        let first = self.input[self.input_start];
+        let second = self.input[self.input_start + 1];
+        let fin = (first & UInt8(128)) != UInt8(0);
+        if (first & UInt8(112)) != UInt8(0) then {
+            return Result[Option[WebSocketFrame]].Error(
+                websocket_error(
+                    WebSocketErrorKind.Protocol(),
+                    "parse WebSocket frame",
+                    "RSV bits must be clear",
+                ),
+            );
+        };
+        if (second & UInt8(128)) != UInt8(0) then {
+            return Result[Option[WebSocketFrame]].Error(
+                websocket_error(
+                    WebSocketErrorKind.Protocol(),
+                    "parse WebSocket frame",
+                    "server frames must not be masked",
+                ),
+            );
+        };
+        let opcode = Int(first & UInt8(15));
+        let marker = Int(second & UInt8(127));
+        let mutable length = UInt64(marker);
+        let mutable header = 2;
+        if marker == 126 then {
+            if available < 4 then {
+                return Result[Option[WebSocketFrame]].Ok(Option[WebSocketFrame].None());
+            };
+            length = UInt64(self.input[self.input_start + 2]) * UInt64(256) + UInt64(
+                self.input[self.input_start + 3],
+            );
+            header = 4;
+            if length < UInt64(126) then {
+                return Result[Option[WebSocketFrame]].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Protocol(),
+                        "parse WebSocket frame",
+                        "non-minimal 16-bit frame length",
+                    ),
+                );
+            };
+        } else if marker == 127 then {
+            if available < 10 then {
+                return Result[Option[WebSocketFrame]].Ok(Option[WebSocketFrame].None());
+            };
+            length = UInt64(0);
+            for index in 0..<8 then {
+                length = (length << UInt64(8)) | UInt64(
+                    self.input[self.input_start + 2 + index],
+                );
+            };
+            header = 10;
+            if (length & (UInt64(1) << UInt64(63))) != UInt64(0) or length < UInt64(
+                65536,
+            ) then {
+                return Result[Option[WebSocketFrame]].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Protocol(),
+                        "parse WebSocket frame",
+                        "invalid 64-bit frame length",
+                    ),
+                );
+            };
+        };
+        if opcode >= 8 and (not fin or length > UInt64(125)) then {
+            return Result[Option[WebSocketFrame]].Error(
+                websocket_error(
+                    WebSocketErrorKind.Protocol(),
+                    "parse WebSocket frame",
+                    "control frame must be final and at most 125 bytes",
+                ),
+            );
+        };
+        if opcode != 0 and opcode != 1 and opcode != 2 and opcode != 8 and opcode != 9 and opcode != 10 then {
+            return Result[Option[WebSocketFrame]].Error(
+                websocket_error(
+                    WebSocketErrorKind.Protocol(),
+                    "parse WebSocket frame",
+                    "reserved opcode \(opcode)",
+                ),
+            );
+        };
+        if length > UInt64(Int.max_value()) then {
+            return Result[Option[WebSocketFrame]].Error(
+                websocket_error(
+                    WebSocketErrorKind.FrameLimit(),
+                    "parse WebSocket frame",
+                    "frame length cannot be represented",
+                ),
+            );
+        };
+        if Int(length) > self.config_value.frame_limit then {
+            return Result[Option[WebSocketFrame]].Error(
+                websocket_error(
+                    WebSocketErrorKind.FrameLimit(),
+                    "parse WebSocket frame",
+                    "frame exceeds configured \(self.config_value.frame_limit)-byte limit",
+                ),
+            );
+        };
+        let total = header + Int(length);
+        if available < total then {
+            return Result[Option[WebSocketFrame]].Ok(Option[WebSocketFrame].None());
+        };
+        let payload = List[UInt8].new(capacity = Int(length));
+        let payload_start = self.input_start + header;
+        let payload_end = payload_start + Int(length);
+        self.input.borrow_slice(
+            (window) => payload.push_slice(window[payload_start..<payload_end]),
+        );
+        self.consume_input(total);
+        return Result[Option[WebSocketFrame]].Ok(
+            Option[WebSocketFrame].Some(WebSocketFrame(fin, opcode, payload)),
+        );
+    };
+
+    private fail_and_close(
+        self,
+        kind: WebSocketErrorKind,
+        detail: String,
+    ): WebSocketError = {
+        let code = if kind is .FrameLimit() or kind is .MessageLimit() then WebSocketCloseCode.message_too_big(
+        )
+        else if kind is .InvalidUtf8() then WebSocketCloseCode.invalid_payload()
+        else WebSocketCloseCode.protocol_error();
+        let close = WebSocketClose(Option[WebSocketCloseCode].Some(code), "");
+        let _ = self.send_close(close);
+        return websocket_error(kind, "receive WebSocket message", detail);
+    };
+
+    private accept_close(self, close: WebSocketClose): Result[Void] = {
+        if not self.close_sent then {
+            self.send_close(close) or let _ in {};
+        };
+        self.close_received = true;
+        self.close_message = Option[WebSocketClose].Some(close);
+        self.closed = true;
+        when self.socket in {
+            .Some(socket) then {
+                let _ = socket.shutdown(Shutdown.Both());
+            },
+            .None() then {},
+        };
+        self.tls = Option[TlsConnection[WebSocketTlsTransport]].None();
+        self.tls_transport = Option[WebSocketTlsTransport].None();
+        self.socket = Option[TcpSocket].None();
+        return Result[Void].Ok({});
+    };
+
+    private receive_message(
+        self,
+        blocking: Bool,
+        deadline: Option[MonoTime],
+    ): Result[Option[WebSocketMessage]] = {
+        check_cancellation() or let error in {
+            return Result[Option[WebSocketMessage]].Error(
+                websocket_error(
+                    WebSocketErrorKind.Cancelled(),
+                    "receive WebSocket message",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
+            );
+        };
+        when self.close_message in {
+            .Some(close) then return Result[Option[WebSocketMessage]].Ok(
+                Option[WebSocketMessage].Some(WebSocketMessage.Close(close)),
+            ),
+            .None() then {},
+        };
+        if self.closed or self.socket.is_none() then {
+            return Result[Option[WebSocketMessage]].Error(
+                websocket_error(
+                    WebSocketErrorKind.Closed(),
+                    "receive WebSocket message",
+                    "WebSocket is closed without a close frame",
+                ),
+            );
+        };
+        while true then {
+            let maybe_frame = self.frame_available() or let error in {
+                let kind = if error is concrete: WebSocketError then concrete.kind()
+                else WebSocketErrorKind.Protocol();
+                return Result[Option[WebSocketMessage]].Error(
+                    self.fail_and_close(kind, error.message()),
+                );
+            };
+            when maybe_frame in {
+                .Some(frame) then {
+                    if frame.opcode == 8 then {
+                        let close = websocket_parse_close(frame.payload) or let error in {
+                            let kind = if error is concrete: WebSocketError then concrete.kind(
+                            ) else WebSocketErrorKind.Protocol();
+                            return Result[Option[WebSocketMessage]].Error(
+                                self.fail_and_close(kind, error.message()),
+                            );
+                        };
+                        self.accept_close(close) or return;
+                        return Result[Option[WebSocketMessage]].Ok(
+                            Option[WebSocketMessage].Some(WebSocketMessage.Close(close)),
+                        );
+                    };
+                    if frame.opcode == 9 then {
+                        frame.payload.borrow_slice(
+                            (window) => self.pong(payload = window),
+                        ) or let error in {
+                            self.abort();
+                            return Result[Option[WebSocketMessage]].Error(error);
+                        };
+                        continue;
+                    };
+                    if frame.opcode == 10 then {
+                        continue;
+                    };
+                    if frame.opcode == 0 then {
+                        if self.fragment_opcode < 0 then {
+                            return Result[Option[WebSocketMessage]].Error(
+                                self.fail_and_close(
+                                    WebSocketErrorKind.Protocol(),
+                                    "continuation frame without fragmented message",
+                                ),
+                            );
+                        };
+                        if self.fragment_payload.count() + frame.payload.count() > self.config_value.message_limit then {
+                            return Result[Option[WebSocketMessage]].Error(
+                                self.fail_and_close(
+                                    WebSocketErrorKind.MessageLimit(),
+                                    "fragmented message exceeds configured limit",
+                                ),
+                            );
+                        };
+                        self.fragment_payload.push_slice(frame.payload.into_slice());
+                        if not frame.fin then {
+                            continue;
+                        };
+                    } else {
+                        if self.fragment_opcode >= 0 then {
+                            return Result[Option[WebSocketMessage]].Error(
+                                self.fail_and_close(
+                                    WebSocketErrorKind.Protocol(),
+                                    "new data frame during fragmented message",
+                                ),
+                            );
+                        };
+                        if frame.payload.count() > self.config_value.message_limit then {
+                            return Result[Option[WebSocketMessage]].Error(
+                                self.fail_and_close(
+                                    WebSocketErrorKind.MessageLimit(),
+                                    "message exceeds configured limit",
+                                ),
+                            );
+                        };
+                        if not frame.fin then {
+                            self.fragment_opcode = frame.opcode;
+                            self.fragment_payload.push_slice(frame.payload.into_slice());
+                            continue;
+                        };
+                        self.fragment_opcode = frame.opcode;
+                        self.fragment_payload.push_slice(frame.payload.into_slice());
+                    };
+
+                    let opcode = self.fragment_opcode;
+                    let payload = self.fragment_payload;
+                    self.fragment_payload = List[UInt8].new();
+                    self.fragment_opcode = -1;
+                    if opcode == 1 then {
+                        let text = when payload.borrow_slice(
+                            (window) => String.from_bytes(window),
+                        ) in {
+                            .Ok(value) then value,
+                            .Error(_) then return Result[Option[WebSocketMessage]].Error(
+                                self.fail_and_close(
+                                    WebSocketErrorKind.InvalidUtf8(),
+                                    "text message is not valid UTF-8",
+                                ),
+                            ),
+                        };
+                        return Result[Option[WebSocketMessage]].Ok(
+                            Option[WebSocketMessage].Some(WebSocketMessage.Text(text)),
+                        );
+                    };
+                    return Result[Option[WebSocketMessage]].Ok(
+                        Option[WebSocketMessage].Some(
+                            WebSocketMessage.Binary(payload.into_frozen_list()),
+                        ),
+                    );
+                },
+                .None() then {
+                    if websocket_deadline_expired(deadline) then {
+                        return Result[Option[WebSocketMessage]].Error(
+                            websocket_timeout_error("receive WebSocket message"),
+                        );
+                    };
+                    if not blocking and self.tls.is_none() then {
+                        if self.socket.is_some() then {
+                            let ready = unsafe {
+                                __koral_socket_wait_readable(
+                                    Int64(self.socket_ref().fd()),
+                                    Int64(0),
+                                )
+                            };
+                            if ready == 0 then {
+                                return Result[Option[WebSocketMessage]].Ok(
+                                    Option[WebSocketMessage].None(),
+                                );
+                            };
+                            if ready < 0 then {
+                                return Result[Option[WebSocketMessage]].Error(
+                                    websocket_error(
+                                        WebSocketErrorKind.Io(),
+                                        "poll WebSocket socket",
+                                        "socket readiness probe failed",
+                                    ),
+                                );
+                            };
+                        } else {
+                            return Result[Option[WebSocketMessage]].Ok(
+                                Option[WebSocketMessage].None(),
+                            );
+                        };
+                    };
+                    let read_deadline = if blocking then deadline
+                    else Option[MonoTime].Some(MonoTime.now().add(1ms));
+                    let did_read = self.fill_input(read_deadline) or let error in {
+                        if not blocking and websocket_is_timeout(error) then {
+                            return Result[Option[WebSocketMessage]].Ok(
+                                Option[WebSocketMessage].None(),
+                            );
+                        };
+                        return Result[Option[WebSocketMessage]].Error(error);
+                    };
+                    if not did_read then {
+                        self.abort();
+                        return Result[Option[WebSocketMessage]].Error(
+                            websocket_error(
+                                WebSocketErrorKind.Closed(),
+                                "receive WebSocket message",
+                                "peer closed the transport without a close frame",
+                            ),
+                        );
+                    };
+                },
+            };
+        };
+        return Result[Option[WebSocketMessage]].Ok(Option[WebSocketMessage].None());
+    };
+
+    /// Block until one text, binary, or close message is available.
+    public recv(self): Result[WebSocketMessage] = {
+        let message = self.receive_message(true, Option[MonoTime].None()) or return;
+        return Result[WebSocketMessage].Ok(message.unwrap());
+    };
+
+    /// Return a complete available message without waiting for new network bytes.
+    public try_recv(self): Result[Option[WebSocketMessage]] =
+        self.receive_message(false, Option[MonoTime].None());
+
+    /// Send a normal close and wait up to the configured handshake timeout for its reply.
+    public close(self): Result[Void] =
+        self.close_with(
+            WebSocketClose(
+                Option[WebSocketCloseCode].Some(WebSocketCloseCode.normal()),
+                "",
+            ),
+        );
+
+    /// Send a custom close and wait for the peer's reply.
+    public close_with(self, close: WebSocketClose): Result[Void] = {
+        if self.closed and self.close_received then {
+            return Result[Void].Ok({});
+        };
+        self.send_close(close) or return;
+        let deadline = MonoTime.now().add(self.config_value.handshake_duration);
+        while not self.close_received then {
+            let _ = self.receive_message(true, Option[MonoTime].Some(deadline)) or let error in {
+                self.abort();
+                return Result[Void].Error(error);
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Immediately discard the WebSocket transport without a close handshake.
+    public abort(self): Void = {
+        if self.closed and self.socket.is_none() then {
+            return;
+        };
+        when self.socket in {
+            .Some(socket) then {
+                let _ = socket.shutdown(Shutdown.Both());
+            },
+            .None() then {},
+        };
+        self.tls = Option[TlsConnection[WebSocketTlsTransport]].None();
+        self.tls_transport = Option[WebSocketTlsTransport].None();
+        self.socket = Option[TcpSocket].None();
+        self.closed = true;
+    };
+};
+
+/// Dropping a connected WebSocket aborts pending transport I/O.
+given WebSocket: Drop {
+    drop(self): Void = self.abort();
+};

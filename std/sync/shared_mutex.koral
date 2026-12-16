@@ -38,7 +38,11 @@ let unsafe foreign __koral_shared_mutex_try_write_lock(shared_mutex: *UInt8): In
 let unsafe foreign __koral_condvar_wait_shared_mutex(
     cv: *UInt8,
     shared_mutex: *UInt8,
-): Void;
+): Int32;
+let unsafe foreign __koral_condvar_wait_shared_mutex_unchecked(
+    cv: *UInt8,
+    shared_mutex: *UInt8,
+): Int32;
 let unsafe foreign __koral_condvar_wait_shared_mutex_timeout(
     cv: *UInt8,
     shared_mutex: *UInt8,
@@ -53,43 +57,62 @@ public type unsafe sendable mutable SharedMutex(private handle: *UInt8);
 /// Implements `Drop`, destroying the underlying lock.
 given SharedMutex: Drop {
 
-    drop(self): Void = unsafe { __koral_shared_mutex_destroy(self.handle) };
+    drop(self): Void = unsafe {
+        __koral_shared_mutex_destroy(self.handle)
+    };
 };
 
 /// Acquires and releases exclusive and shared locks and creates condition variables.
 given SharedMutex {
 
     /// 创建共享互斥锁
-    public new(): SharedMutex = SharedMutex(unsafe { __koral_shared_mutex_create() });
+    public new(): SharedMutex = SharedMutex(
+        unsafe {
+            __koral_shared_mutex_create()
+        },
+    );
 
     // ---- 独占锁（与 Mutex 接口一致）----
 
     /// 获取独占锁（阻塞直到所有共享锁和独占锁都释放）
-    public lock(self): Void = unsafe { __koral_shared_mutex_write_lock(self.handle) };
+    public lock(self): Void = unsafe {
+        __koral_shared_mutex_write_lock(self.handle)
+    };
 
     /// 释放独占锁
-    public unlock(self): Void = unsafe { __koral_shared_mutex_write_unlock(self.handle) };
+    public unlock(self): Void = unsafe {
+        __koral_shared_mutex_write_unlock(self.handle)
+    };
 
     /// 尝试获取独占锁（非阻塞），成功返回 true
-    public try_lock(self): Bool = unsafe { __koral_shared_mutex_try_write_lock(self.handle) == 1 };
+    public try_lock(self): Bool = unsafe {
+        __koral_shared_mutex_try_write_lock(self.handle) == 1
+    };
 
     // ---- 共享锁 ----
 
     /// 获取共享锁（阻塞直到成功，多个线程可并发持有共享锁）
-    public lock_shared(self): Void = unsafe { __koral_shared_mutex_read_lock(self.handle) };
+    public lock_shared(self): Void = unsafe {
+        __koral_shared_mutex_read_lock(self.handle)
+    };
 
     /// 释放共享锁
-    public unlock_shared(self): Void = unsafe { __koral_shared_mutex_read_unlock(self.handle) };
+    public unlock_shared(self): Void = unsafe {
+        __koral_shared_mutex_read_unlock(self.handle)
+    };
 
     /// 尝试获取共享锁（非阻塞），成功返回 true
-    public try_lock_shared(self): Bool =
-        unsafe { __koral_shared_mutex_try_read_lock(self.handle) == 1 };
+    public try_lock_shared(self): Bool = unsafe {
+        __koral_shared_mutex_try_read_lock(self.handle) == 1
+    };
 
     // ---- 条件变量（配合独占锁使用）----
 
     /// 创建绑定到此共享互斥锁独占模式的条件变量
     public new_condvar(self): SharedMutexCondvar =
-        SharedMutexCondvar(unsafe { __koral_condvar_create() }, self);
+        SharedMutexCondvar(unsafe {
+            __koral_condvar_create()
+        }, self);
 };
 
 // ============================================================================
@@ -105,7 +128,9 @@ public type unsafe sendable mutable SharedMutexCondvar(
 /// Implements `Drop`, destroying the underlying condition variable.
 given SharedMutexCondvar: Drop {
 
-    drop(self): Void = unsafe { __koral_condvar_destroy(self.handle) };
+    drop(self): Void = unsafe {
+        __koral_condvar_destroy(self.handle)
+    };
 };
 
 /// Waits for and sends notifications while holding the bound exclusive lock.
@@ -114,8 +139,23 @@ given SharedMutexCondvar {
     /// 释放绑定的独占锁并等待通知，被唤醒后重新获取独占锁
     /// 调用前必须持有绑定的独占锁，否则行为未定义
     /// 注意：必须在 while 循环中检查条件谓词（防止虚假唤醒）
-    public wait(self): Void = unsafe {
-        __koral_condvar_wait_shared_mutex(self.handle, self.shared_mutex.handle);
+    public wait(self): Result[Void] = {
+        let result = unsafe {
+            __koral_condvar_wait_shared_mutex(self.handle, self.shared_mutex.handle)
+        };
+        if result < Int32(0) then {
+            return Result[Void].Error(
+                CancellationError.new(cancellation_reason().unwrap()),
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected wait_unchecked(self): Void = unsafe {
+        let _ = __koral_condvar_wait_shared_mutex_unchecked(
+            self.handle,
+            self.shared_mutex.handle,
+        );
     };
 
     /// 释放绑定的独占锁并等待通知，至多 `timeout`，被唤醒后重新获取独占锁。
@@ -124,17 +164,29 @@ given SharedMutexCondvar {
     /// 唤醒，条件谓词必须在 while 循环里自查）；false = 到限未醒。零/负界不
     /// 释放锁、不等待，恒报 false。跨多次等待的累计预算由调用方用自己的截止
     /// 时刻计算（`MonoTime`），返回值只回答「醒没醒」。
-    public try_wait(self, timeout: Duration =): Bool = unsafe {
-        __koral_condvar_wait_shared_mutex_timeout(
-            self.handle,
-            self.shared_mutex.handle,
-            timeout.as_milliseconds(),
-        ) == 1
+    public try_wait(self, timeout: Duration =): Result[Bool] = {
+        let result = unsafe {
+            __koral_condvar_wait_shared_mutex_timeout(
+                self.handle,
+                self.shared_mutex.handle,
+                timeout.as_milliseconds(),
+            )
+        };
+        if result < Int32(0) then {
+            return Result[Bool].Error(
+                CancellationError.new(cancellation_reason().unwrap()),
+            );
+        };
+        return Result[Bool].Ok(result == Int32(1));
     };
 
     /// 唤醒一个等待中的线程
-    public notify(self): Void = unsafe { __koral_condvar_signal(self.handle) };
+    public notify(self): Void = unsafe {
+        __koral_condvar_signal(self.handle)
+    };
 
     /// 唤醒所有等待中的线程
-    public notify_all(self): Void = unsafe { __koral_condvar_broadcast(self.handle) };
+    public notify_all(self): Void = unsafe {
+        __koral_condvar_broadcast(self.handle)
+    };
 };

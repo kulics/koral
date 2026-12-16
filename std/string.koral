@@ -29,7 +29,11 @@
 /// carries the construction-then-immutable promise (and the atomic RC) for
 /// the shared block, `off`/`len` are scalars -- so string values cross
 /// threads freely.
-public type sendable String(protected bytes: Block[UInt8], protected off: UInt32, protected len: UInt32);
+public type sendable String(
+    protected bytes: Block[UInt8],
+    protected off: UInt32,
+    protected len: UInt32,
+);
 
 /// The managed byte block behind a `String`. The bytes live in the same heap
 /// block as this object -- one allocation -- and `data` points at the inline
@@ -56,6 +60,14 @@ public type sendable String(protected bytes: Block[UInt8], protected off: UInt32
 /// `__koral_string_alloc` (see std/koral_runtime.h for the ABI note).
 let intrinsic alloc_bytes(len: UInt): Block[UInt8];
 
+let unsafe foreign __koral_unicode_transform(
+    input: *UInt8,
+    input_length: UInt,
+    mode: Int32,
+    output: *mutable *mutable UInt8,
+    output_length: *mutable UInt64,
+): Int32;
+let unsafe foreign __koral_unicode_release(output: *mutable UInt8): Void;
 
 /// Mutable builder for incremental string construction without relying on
 /// String alias mutation. The bytes accumulate inside a `Bytes` block from
@@ -76,11 +88,7 @@ public type mutable StringSplitAsciiWhitespaceIterator(
 );
 
 /// Iterator over the parts of a string separated by a fixed separator.
-public type mutable StringSplitIterator(
-    source: String,
-    sep: String,
-    mutable index: Int,
-);
+public type mutable StringSplitIterator(source: String, sep: String, mutable index: Int);
 
 /// Iterator over the parts of a string split at most `n` times.
 public type mutable StringSplitNIterator(
@@ -429,7 +437,9 @@ given StringBuilder: ToString {
     /// `to_string_unchecked`.
     public to_string(self): String = {
         if String.validate_utf8(self.data, self.len) then {
-            return unsafe { String.from_utf8_ptr_unchecked(self.data, self.len) };
+            return unsafe {
+                String.from_utf8_ptr_unchecked(self.data, self.len)
+            };
         };
         panic("StringBuilder.to_string: invalid UTF-8");
     };
@@ -440,6 +450,29 @@ given StringBuilder: ToString {
 // ============================================================================
 /// Construction, inspection, searching, and transformation of `String` values.
 given String {
+
+    private unicode_transform(self, mode: Int32): String = unsafe {
+        let mutable output: *mutable UInt8 = null;
+        let mutable output_length = UInt64(0);
+        defer {
+            if output != null then {
+                __koral_unicode_release(output);
+            };
+        };
+        let status = __koral_unicode_transform(
+            self.borrow_ptr(),
+            UInt(self.len),
+            mode,
+            &mutable output,
+            &mutable output_length,
+        );
+        if status != 0 or output == null or output_length > UInt64(
+            string_length_limit(),
+        ) then {
+            panic("String Unicode transform failed");
+        };
+        return String.from_utf8_ptr_unchecked(output, Int(output_length));
+    };
 
     /// Unsafe constructor: copy `len` bytes without validating UTF-8.
     /// Behavior is undefined when those bytes are not valid UTF-8.
@@ -467,8 +500,16 @@ given String {
             panic_string_capacity_exceeded(total);
         };
         let result = alloc_bytes(UInt(total));
-        copy_memory(result.elements(), self.bytes.elements() + Int(self.off), UInt(left_len));
-        copy_memory(result.elements() + left_len, other.bytes.elements() + Int(other.off), UInt(right_len));
+        copy_memory(
+            result.elements(),
+            self.bytes.elements() + Int(self.off),
+            UInt(left_len),
+        );
+        copy_memory(
+            result.elements() + left_len,
+            other.bytes.elements() + Int(other.off),
+            UInt(right_len),
+        );
         return String(result, UInt32(0), UInt32(total));
     };
 
@@ -647,9 +688,11 @@ given String {
         if not String.validate_utf8(bytes, len) then {
             return Result[String].Error("Invalid UTF-8");
         };
-        return Result[String].Ok(unsafe {
-            String.from_utf8_ptr_unchecked(bytes, len)
-        });
+        return Result[String].Ok(
+            unsafe {
+                String.from_utf8_ptr_unchecked(bytes, len)
+            },
+        );
     };
 
     /// Copy `bytes` into a string, returning an error when they are not valid
@@ -742,7 +785,8 @@ given String {
             let mutable stopped = false;
             while j < need and i + 1 + j < len and not stopped then {
                 let b = bytes[i + 1 + j];
-                let fits = if j == 0 then (b >= lo1 and b <= hi1) else (b >= 128 and b <= 191);
+                let fits = if j == 0 then (b >= lo1 and b <= hi1)
+                else (b >= 128 and b <= 191);
                 if not fits then {
                     stopped = true;
                 } else {
@@ -771,8 +815,12 @@ given String {
     /// The caller guarantees `bytes`/`len` point at `len` readable bytes.
     public unsafe from_utf8_ptr_lossy(bytes: *UInt8, len: Int): String = {
         let acc = StringBuilder.new();
-        unsafe { String.decode_lossy_into(acc, bytes, len) };
-        return unsafe { acc.into_string_unchecked() };
+        unsafe {
+            String.decode_lossy_into(acc, bytes, len)
+        };
+        return unsafe {
+            acc.into_string_unchecked()
+        };
     };
 
     /// Copy `bytes` into a string, replacing each maximal ill-formed UTF-8
@@ -845,7 +893,9 @@ given String {
     /// Borrow the window's bytes; `count()` bytes are readable from the
     /// returned pointer. NOT null-terminated -- pass a `CString` when the C
     /// side expects a NUL-terminated `char*`. Valid while the string lives.
-    public borrow_ptr(self): *UInt8 = unsafe { self.bytes.elements() + Int(self.off) };
+    public borrow_ptr(self): *UInt8 = unsafe {
+        self.bytes.elements() + Int(self.off)
+    };
 
     /// 字节内容视图（`[]UInt8`）：零拷贝（写死块生而不可变），可逃逸。
     /// u32→Int 加宽直通。拷贝出口见 `to_list`（名字报 owner 形）。
@@ -856,8 +906,9 @@ given String {
     /// The writable byte tail of a just-`alloc_bytes`-ed value. Only std's
     /// constructors and the compiler's interpolation lowering fill through it
     /// -- writing into a published string breaks the immutability contract.
-    protected mutable_bytes(self): *mutable UInt8 =
-        unsafe { self.bytes.elements() + Int(self.off) };
+    protected mutable_bytes(self): *mutable UInt8 = unsafe {
+        self.bytes.elements() + Int(self.off)
+    };
 
     /// Return the UTF-8 bytes copied into a new `List[UInt8]`（to_ 拷贝 ⇒
     /// owner 形；零拷贝视图走 `as_bytes`）。
@@ -867,7 +918,11 @@ given String {
         if len == 0 then {
             return bytes;
         };
-        copy_memory(bytes.borrow_mut_ptr(), self.bytes.elements() + Int(self.off), UInt(len));
+        copy_memory(
+            bytes.borrow_mut_ptr(),
+            self.bytes.elements() + Int(self.off),
+            UInt(len),
+        );
         return bytes;
     };
 
@@ -918,7 +973,6 @@ given String {
         return true;
     };
 
-
     /// Return the byte index of the last occurrence of `pat`, or `None` when
     /// absent; an empty pattern matches at the end (the byte length).
     public find_last(self, pat: String): Option[Int] = {
@@ -957,30 +1011,28 @@ given String {
         if b0 < 128 then {
             return Pair(Rune(UInt32(b0)), 1);
         };
-        if b0 >= 192 and b0 < 224 and i + 1 < Int(self.len)
-            and String.is_utf8_continuation_byte(data[i + 1])
-        then {
+        if b0 >= 192 and b0 < 224 and i + 1 < Int(self.len) and String.is_utf8_continuation_byte(
+            data[i + 1],
+        ) then {
             let cp = ((UInt32(b0) & 31) << 6) | (UInt32(data[i + 1]) & 63);
             return Pair(Rune(cp), 2);
         };
-        if b0 >= 224 and b0 < 240 and i + 2 < Int(self.len)
-            and String.is_utf8_continuation_byte(data[i + 1])
-            and String.is_utf8_continuation_byte(data[i + 2])
-        then {
-            let cp = ((UInt32(b0) & 15) << 12)
-                | ((UInt32(data[i + 1]) & 63) << 6)
-                | (UInt32(data[i + 2]) & 63);
+        if b0 >= 224 and b0 < 240 and i + 2 < Int(self.len) and String.is_utf8_continuation_byte(
+            data[i + 1],
+        ) and String.is_utf8_continuation_byte(data[i + 2]) then {
+            let cp = ((UInt32(b0) & 15) << 12) | ((UInt32(data[i + 1]) & 63) << 6) | (UInt32(
+                data[i + 2],
+            ) & 63);
             return Pair(Rune(cp), 3);
         };
-        if b0 >= 240 and i + 3 < Int(self.len)
-            and String.is_utf8_continuation_byte(data[i + 1])
-            and String.is_utf8_continuation_byte(data[i + 2])
-            and String.is_utf8_continuation_byte(data[i + 3])
-        then {
-            let cp = ((UInt32(b0) & 7) << 18)
-                | ((UInt32(data[i + 1]) & 63) << 12)
-                | ((UInt32(data[i + 2]) & 63) << 6)
-                | (UInt32(data[i + 3]) & 63);
+        if b0 >= 240 and i + 3 < Int(self.len) and String.is_utf8_continuation_byte(
+            data[i + 1],
+        ) and String.is_utf8_continuation_byte(data[i + 2]) and String.is_utf8_continuation_byte(
+            data[i + 3],
+        ) then {
+            let cp = ((UInt32(b0) & 7) << 18) | ((UInt32(data[i + 1]) & 63) << 12) | ((UInt32(
+                data[i + 2],
+            ) & 63) << 6) | (UInt32(data[i + 3]) & 63);
             return Pair(Rune(cp), 4);
         };
         return Pair(Rune.replacement_char(), 1);
@@ -1070,11 +1122,9 @@ given String {
         while end > 0 then {
             // Walk back over continuation bytes to the last rune's start.
             let mutable start = end - 1;
-            while start > 0
-                and String.is_utf8_continuation_byte(
-                    self.bytes.elements()[Int(self.off) + start],
-                )
-            then {
+            while start > 0 and String.is_utf8_continuation_byte(
+                self.bytes.elements()[Int(self.off) + start],
+            ) then {
                 start -= 1;
             };
             let r = self.decode_rune_at(start);
@@ -1371,7 +1421,9 @@ given String {
         let runes = self.to_runes();
         let n = runes.count();
         if n < 2 or runes[0].to_uint32() != 34 or runes[n - 1].to_uint32() != 34 then {
-            return Result[String].Error("String.to_unquoted: missing surrounding quotes");
+            return Result[String].Error(
+                "String.to_unquoted: missing surrounding quotes",
+            );
         };
         let mutable out = StringBuilder.new();
         let mutable i = 1;
@@ -1383,7 +1435,9 @@ given String {
             } else {
                 i += 1;
                 if i >= n - 1 then {
-                    return Result[String].Error("String.to_unquoted: trailing backslash");
+                    return Result[String].Error(
+                        "String.to_unquoted: trailing backslash",
+                    );
                 };
                 let e = runes[i].to_uint32();
                 if e == 110 then {
@@ -1398,12 +1452,16 @@ given String {
                     out.push_byte('\\');
                 } else if e == 120 then {
                     if i + 2 >= n - 1 then {
-                        return Result[String].Error("String.to_unquoted: short \\x escape");
+                        return Result[String].Error(
+                            "String.to_unquoted: short \\x escape",
+                        );
                     };
                     let hi = string_hex_value(runes[i + 1].to_uint32());
                     let lo = string_hex_value(runes[i + 2].to_uint32());
                     if hi < 0 or lo < 0 then {
-                        return Result[String].Error("String.to_unquoted: bad \\x escape");
+                        return Result[String].Error(
+                            "String.to_unquoted: bad \\x escape",
+                        );
                     };
                     out.push_byte(UInt8(UInt(hi * 16 + lo)));
                     i += 2;
@@ -1462,11 +1520,15 @@ given String {
                 return Result[String].Error("String.from_utf16: unpaired low surrogate");
             } else {
                 if i + 1 >= n then {
-                    return Result[String].Error("String.from_utf16: unpaired high surrogate");
+                    return Result[String].Error(
+                        "String.from_utf16: unpaired high surrogate",
+                    );
                 };
                 let u2 = UInt32(UInt(units[i + 1]));
                 if u2 < 0xDC00 or u2 > 0xDFFF then {
-                    return Result[String].Error("String.from_utf16: unpaired high surrogate");
+                    return Result[String].Error(
+                        "String.from_utf16: unpaired high surrogate",
+                    );
                 };
                 let cp = 0x10000 + ((u - 0xD800) << 10) + (u2 - 0xDC00);
                 when Rune.from_uint32(cp) in {
@@ -1597,10 +1659,8 @@ given String {
             let rb = other.decode_rune_at(j);
             let a = ra.first;
             let b = rb.first;
-            if not (a == b
-                or a.to_lowercase() == b.to_lowercase()
-                or a.to_uppercase() == b.to_uppercase())
-            then {
+            if not (a == b or a.to_lowercase() == b.to_lowercase() or a.to_uppercase() == b.to_uppercase(
+            )) then {
                 return false;
             };
             i = i + ra.second;
@@ -1608,6 +1668,43 @@ given String {
         };
         return i == len_a and j == len_b;
     };
+
+    /// Return the full default Unicode case fold. Unlike `to_lowercase`,
+    /// mappings may expand to multiple runes, as in `ß` → `ss`.
+    public case_fold(self): String = self.unicode_transform(Int32(1));
+
+    /// Return the canonical caseless form: normalize to NFD, apply full
+    /// default case folding, then normalize the result to NFD.
+    public canonical_case_fold(self): String = self.unicode_transform(Int32(6));
+
+    /// Return whether the strings are equal under full default Unicode
+    /// case folding, without canonical or compatibility normalization.
+    public equals_case_fold(self, other: String): Bool =
+        self.case_fold() == other.case_fold();
+
+    /// Return whether the strings are canonically equivalent under NFC.
+    public equals_canonical(self, other: String): Bool =
+        self.normalize(form = .Nfc()) == other.normalize(form = .Nfc());
+
+    /// Return whether the strings have the same canonical caseless form.
+    public equals_canonical_case_fold(self, other: String): Bool =
+        self.canonical_case_fold() == other.canonical_case_fold();
+
+    /// Normalize the string with the requested Unicode 13.0.0 form.
+    public normalize(self, form: UnicodeNormalizationForm = .Nfc()): String = {
+        let mode = when form in {
+            .Nfc() then Int32(2),
+            .Nfd() then Int32(3),
+            .Nfkc() then Int32(4),
+            .Nfkd() then Int32(5),
+        };
+        return self.unicode_transform(mode);
+    };
+
+    /// Return whether the string already has the requested Unicode
+    /// normalization form.
+    public is_normalized(self, form: UnicodeNormalizationForm = .Nfc()): Bool =
+        self == self.normalize(form = form);
 
     /// Return the byte index of the first occurrence of `pat`, or `None` when
     /// absent; `from` names the byte index to search from (default 0). An
@@ -1694,7 +1791,11 @@ given String {
         let s = alloc_bytes(UInt(total));
         let mutable offset = 0;
         for _ in 0..<times then {
-            copy_memory(s.elements() + offset, self.bytes.elements() + Int(self.off), UInt(len));
+            copy_memory(
+                s.elements() + offset,
+                self.bytes.elements() + Int(self.off),
+                UInt(len),
+            );
             offset += len;
         };
         return String(s, UInt32(0), UInt32(total));
@@ -1810,8 +1911,9 @@ given String {
     /// leading and trailing whitespace produce no empty words. The view is
     /// `Iterable` (`for`, and `lazy()` for pipelines); it hands out a fresh
     /// cursor per `iterator()` and is never spent.
-    public split_ascii_whitespace(self): StringSplitAsciiWhitespaceView =
-        StringSplitAsciiWhitespaceView(self);
+    public split_ascii_whitespace(self): StringSplitAsciiWhitespaceView = StringSplitAsciiWhitespaceView(
+        self,
+    );
 
     /// Return a view over the parts between occurrences of `sep`.
     /// With no match the whole string is one part; an empty `sep` yields it once.
@@ -2192,9 +2294,9 @@ given StringRSplitNIterator: Iterator[String] {
         self.produced += 1;
         // 非末尾段的终点 = 下一段 start 再退掉一个分隔符（下一段 start 是
         // 分隔符后的第一个字节；不退就把分隔符算进前一段的尾巴）。
-        let end = if self.produced < self.starts.count() then
-            self.starts[self.produced] - Int(self.sep.len)
-        else len;
+        let end = if self.produced < self.starts.count() then self.starts[self.produced] - Int(
+            self.sep.len,
+        ) else len;
         return Option[String].Some(self.source.make_substring(start, end - start));
     };
 };
@@ -2494,12 +2596,10 @@ private let string_leading_ws(runes: List[Rune]): Int = {
 };
 
 /// Lowercase hex digit byte for 0..15.
-private let string_hex_digit(n: UInt32): UInt8 =
-    if n < 10 then UInt8(48 + UInt(n)) else UInt8(97 + UInt(n) - 10);
+private let string_hex_digit(n: UInt32): UInt8 = if n < 10 then UInt8(48 + UInt(n))
+else UInt8(97 + UInt(n) - 10);
 
 /// Hex digit value for a rune, or -1 when it is not a hex digit.
 private let string_hex_value(cp: UInt32): Int = if cp >= 48 and cp <= 57 then Int(cp) - 48
 else if cp >= 97 and cp <= 102 then Int(cp) - 97 + 10
-else if cp >= 65 and cp <= 70 then Int(cp) - 65 + 10
-else 0 - 1;
-
+else if cp >= 65 and cp <= 70 then Int(cp) - 65 + 10 else 0 - 1;

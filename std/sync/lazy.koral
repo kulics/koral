@@ -78,7 +78,10 @@ given[T: sendable] Lazy[T] {
         if self.state.load() == lazy_state_done then {
             return self.value.unwrap();
         };
-        if self.state.compare_exchange(expected = lazy_state_uninitialized, desired = lazy_state_initializing) then {
+        if self.state.compare_exchange(
+            expected = lazy_state_uninitialized,
+            desired = lazy_state_initializing,
+        ) then {
             self.init_owner.store(UInt(__koral_thread_current_id()));
             // 取出即置 None：闭包所有权转到本局部，调用后随作用域析构
             // （初始化后不再占内存）。
@@ -98,13 +101,14 @@ given[T: sendable] Lazy[T] {
             return self.value.unwrap();
         };
         // Someone else claimed initialization (or has just finished).
-        if self.state.load() == lazy_state_initializing
-            and self.init_owner.load() == UInt(__koral_thread_current_id()) then {
+        if self.state.load() == lazy_state_initializing and self.init_owner.load() == UInt(
+            __koral_thread_current_id(),
+        ) then {
             panic("Lazy.get: the initializer called get() on the same Lazy");
         };
         self.mutex.lock();
         while self.state.load() != lazy_state_done then {
-            self.condvar.wait();
+            self.condvar.wait_unchecked();
         };
         self.mutex.unlock();
         return self.value.unwrap();

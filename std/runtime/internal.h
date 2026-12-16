@@ -130,6 +130,7 @@ typedef struct __koral_Waiter {
     struct __koral_Waiter* context_next;
     __koral_VtCtx* vt;
     uint32_t outcome;
+    uint32_t cancellable;
     uint32_t refs;
     uint64_t enqueued_ms;
 } __koral_Waiter;

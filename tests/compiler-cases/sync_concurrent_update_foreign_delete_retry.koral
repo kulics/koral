@@ -16,22 +16,27 @@ let main(): Void = {
     let f_entered = ConcurrentDict[String, Int].new();
     let deleted = ConcurrentDict[String, Int].new();
 
-    let h = run_parallel_task(() => {
-        while f_entered.get("go") is .None() then {
-            yield_thread();
-        };
-        let _ = d.remove("target");
-        deleted.insert("done", 1);
-    });
+    let h = spawn_parallel_task(
+        () => {
+            while f_entered.get("go") is .None() then {
+                yield_thread();
+            };
+            let _ = d.remove("target");
+            deleted.insert("done", 1);
+        },
+    );
 
-    let r = d.update_and_get("target", (v: Option[Int]): Option[Int] => {
-        f_entered.insert("go", 1);
-        while deleted.get("done") is .None() then {
-            yield_thread();
-        };
-        d.insert("other", 99);
-        return Option[Int].Some(7);
-    });
+    let r = d.update_and_get(
+        "target",
+        (v: Option[Int]): Option[Int] => {
+            f_entered.insert("go", 1);
+            while deleted.get("done") is .None() then {
+                yield_thread();
+            };
+            d.insert("other", 99);
+            return Option[Int].Some(7);
+        },
+    );
     h.wait().unwrap();
     when r in {
         .Some(x) then assert(x == 7, "update must commit after the retry"),

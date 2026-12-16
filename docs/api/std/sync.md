@@ -415,9 +415,9 @@ given LatchGate {
     /// Remove one latch, waking all waiters when the last is removed and panicking when none remain.
     public unlatch(self): Void;
     /// Remove one latch, then block until the gate opens; panics when no latch remains.
-    public unlatch_and_wait(self): Void;
+    public unlatch_and_wait(self): Result[Void];
     /// Block until every latch has been removed.
-    public wait(self): Void;
+    public wait(self): Result[Void];
 };
 
 /// Creates the lazy value and reads it once initialized.
@@ -467,14 +467,14 @@ given MutexCondvar {
     /// 调用前必须持有绑定的 Mutex，否则行为未定义
     /// 返回前重新获取的仍是同一把非递归锁：等待期间不要再以其它途径持有它
     /// 注意：必须在 while 循环中检查条件谓词（防止虚假唤醒）
-    public wait(self): Void;
+    public wait(self): Result[Void];
     /// 释放绑定的 Mutex 并等待通知，至多 `timeout`，被唤醒后重新获取 Mutex。
     /// 动作面命名法：`try_` 动词 + `timeout =` 必填标签（配置面才是 `*_timeout`
     /// 名词）。`try_` 语义 = 操作可能不发生：返回 true = 超时前被唤醒（含虚假
     /// 唤醒，条件谓词必须在 while 循环里自查）；false = 到限未醒。零/负界不
     /// 释放锁、不等待，恒报 false。跨多次等待的累计预算由调用方用自己的截止
     /// 时刻计算（`MonoTime`），返回值只回答「醒没醒」。
-    public try_wait(self, timeout: Duration =): Bool;
+    public try_wait(self, timeout: Duration =): Result[Bool];
     /// 唤醒一个等待中的线程
     public notify(self): Void;
     /// 唤醒所有等待中的线程
@@ -486,7 +486,7 @@ given Semaphore {
     /// Create a semaphore with `permits` permits available. Panics when `permits` is negative.
     public new(permits: Int): Semaphore;
     /// Take a permit, blocking until one is available.
-    public acquire(self): Void;
+    public acquire(self): Result[Void];
     /// Take a permit only if one is immediately available.
     public try_acquire(self): Bool;
     /// Return a permit and wake one waiting thread.
@@ -526,14 +526,14 @@ given SharedMutexCondvar {
     /// 释放绑定的独占锁并等待通知，被唤醒后重新获取独占锁
     /// 调用前必须持有绑定的独占锁，否则行为未定义
     /// 注意：必须在 while 循环中检查条件谓词（防止虚假唤醒）
-    public wait(self): Void;
+    public wait(self): Result[Void];
     /// 释放绑定的独占锁并等待通知，至多 `timeout`，被唤醒后重新获取独占锁。
     /// 动作面命名法：`try_` 动词 + `timeout =` 必填标签（配置面才是 `*_timeout`
     /// 名词）。`try_` 语义 = 操作可能不发生：返回 true = 超时前被唤醒（含虚假
     /// 唤醒，条件谓词必须在 while 循环里自查）；false = 到限未醒。零/负界不
     /// 释放锁、不等待，恒报 false。跨多次等待的累计预算由调用方用自己的截止
     /// 时刻计算（`MonoTime`），返回值只回答「醒没醒」。
-    public try_wait(self, timeout: Duration =): Bool;
+    public try_wait(self, timeout: Duration =): Result[Bool];
     /// 唤醒一个等待中的线程
     public notify(self): Void;
     /// 唤醒所有等待中的线程

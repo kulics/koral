@@ -414,6 +414,20 @@ uint64_t __koral_thread_current_id(void);
 void __koral_thread_yield(void);
 uint32_t __koral_hardware_concurrency(void);
 
+// Cooperative cancellation state. Each execution owns one state; child
+// states link to their creator so scope/request cancellation propagates.
+uint8_t* __koral_cancel_create(void);
+uint8_t* __koral_cancel_create_child(uint8_t* parent);
+void __koral_cancel_retain(uint8_t* state);
+void __koral_cancel_release(uint8_t* state);
+void __koral_cancel_bind(uint8_t* state);
+void __koral_cancel_unbind(void);
+void __koral_cancel_request(uint8_t* state, int32_t reason);
+int32_t __koral_cancel_current_requested(void);
+int32_t __koral_cancel_current_reason(void);
+int32_t __koral_cancel_requested(uint8_t* state);
+int32_t __koral_cancel_reason(uint8_t* state);
+
 // ---- Virtual-thread execution contexts (virtual-thread-design.md P0 core) --
 // One virtual thread = one full policy-sized stack + a saved register context;
 // parking/resuming lands at blocking points (the P0 core here is just the
@@ -464,6 +478,8 @@ typedef struct __koral_VtCtx {
     void* asan_fake_stack;            // ASan fake-stack save across a swap
     // ---- P1b identity (carried by the fixed-home body) ----
     char name[64];                    // thread name for the overflow report
+    void* cancellation;               // task-local cancellation state
+    void* cancellation_binding_top;   // stack for nested structured scopes
     void* ginit_stack;                // global-init chain (was thread-local)
     uint32_t ginit_depth;
     uint32_t ginit_cap;
@@ -754,11 +770,20 @@ uint8_t* __koral_format_float64(double value, uint8_t type_char, intptr_t precis
 /* Unicode case mapping and character classification (generated range tables). */
 uint32_t __koral_rune_upper(uint32_t cp);
 uint32_t __koral_rune_lower(uint32_t cp);
+uint32_t __koral_rune_simple_case_fold(uint32_t cp);
 uint32_t __koral_rune_properties(uint32_t cp);
 int32_t __koral_rune_is_alpha(uint32_t cp);
 int32_t __koral_rune_is_numeric(uint32_t cp);
 int32_t __koral_rune_is_upper(uint32_t cp);
 int32_t __koral_rune_is_lower(uint32_t cp);
+int32_t __koral_unicode_transform(
+    uint8_t* input,
+    size_t input_length,
+    int32_t mode,
+    uint8_t** output,
+    uint64_t* output_length
+);
+void __koral_unicode_release(uint8_t* output);
 
 #ifdef __cplusplus
 }

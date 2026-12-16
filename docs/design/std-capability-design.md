@@ -18,8 +18,8 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 
 本页保留 P0/P1 的规划依据，但状态已经从提案变为实施记录：
 
-- `std` manifest 当前有 26 个 module entry，`std/` 有 202 个 `.koral` 源文件；
-  26 个生成 API 页均由 `koral_doc --check` 钉住。
+- `std` manifest 当前有 28 个 module entry；28 个生成 API 页均由
+  `koral_doc --check` 钉住。
 - P0 API-1 至 P0.6 已完成：系统错误统一、泛型 `Task[T]` / `Thread[T]`、
   `TaskScope`、`std/testing`、`std/cli`、codec 契约审计、文档与验证治理。
 - `std/io.Reader.read_all_limited(max_bytes:)` 提供统一的有界读取语义：超过限额返回
@@ -38,7 +38,7 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 - P1 的三平台 runtime 验证与这些扩展的跨平台 parity 继续独立跟踪。当前 `std/compress`
   在 Windows、部分 TLS session/cache 能力在 macOS/Windows 明确返回
   `Unsupported`，不伪装成功。
-- HTTP/2、WebSocket、gRPC、ORM/数据库、GUI、邮件/FTP 等仍不属于当前计划。
+- HTTP/2、gRPC、ORM/数据库、GUI、邮件/FTP 等仍不属于当前计划。
 
 ## 背景
 
@@ -55,7 +55,7 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 - `std/net` 已覆盖 DNS、TCP、UDP、Unix socket、地址与超时；`std/async` / `std/sync` 已覆盖
   足栈虚拟线程、channel、锁、原子量、并发容器与任务池。
 - `std/text`、`std/time`、`std/math`、`std/json` 已覆盖较深的文本、时间、数学与动态 JSON 能力。
-- 历史基线时 API 文档有 19 个模块页；当前 26 个页面仍由
+- 历史基线时 API 文档有 19 个模块页；当前 28 个页面仍由
   `toolchain/doc --check` 做逐字节过期检查。
 - `scripts/verify.sh` 已包含双编译器、运行时竞态、栈、调度、网络 reactor 与样例冒烟验证。
 
@@ -66,15 +66,15 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 
 | 能力层 | 当前判断 | 主要缺口 |
 |---|---|---|
-| 核心数据与文本 | 强 | root std 已补齐高频 Rune 分类与 `String.is_blank`；normalization/casefold/Unicode regex property 暂缓 |
+| 核心数据与文本 | 强 | root std 已补齐高频 Rune 分类、full case fold 与 NFC/NFD/NFKC/NFKD normalization；regex property/segmentation 暂缓 |
 | 系统 IO / OS / proc | 强 | API-1 已统一系统错误；net resolver 亦返回结构化错误 |
-| 并发运行时 | 强 | `Task[T]` / `Thread[T]`、typed result、multi-waiter 与 `TaskScope` 已完成；统一 cancel/TaskLocal 仍未纳入 |
+| 并发运行时 | 强 | `Task[T]` / `Thread[T]`、typed result、multi-waiter、TaskScope fail-fast 与 ambient cooperative cancel 已完成；任意 TaskLocal 仍不纳入 |
 | socket 网络 | 强 | deadline DNS、TCP/Unix/UDP 与 reactor 已可组合 |
-| 应用网络 | P1 + 扩展已实施 | URL/IDNA、TLS client/server、HTTP/1.1 client/server、redirect/cookie/proxy、router/middleware、MIME/multipart 已落地；HTTP/2、WebSocket 等仍暂缓 |
-| 数据格式 | P1/P2 已增强 | JSON、CSV、Base64、Hex streaming 与 gzip/deflate 已落地；窄面 TOML 已落地；归档暂缓 |
+| 应用网络 | P1 + 扩展已实施 | URL/IDNA、TLS client/server、HTTP/1.1 client/server、redirect/cookie/proxy、router/middleware、MIME/multipart 与 WebSocket client 已落地；HTTP/2 暂缓 |
+| 数据格式 | P1/P2 已增强 | JSON、CSV、Base64、Hex streaming、gzip/deflate 与 tar/ZIP archive core 已落地；filesystem extraction 仍不纳入 |
 | 密码学 | P1 最小集合已实施 | SHA-256、HMAC-SHA-256、常量时间比较与安全 TLS backend；其余算法暂不扩面 |
 | 开发者体验 | 已补齐核心 | `std/testing`、`std/cli`、结构化日志与全链验证已落地；benchmark/trace/metrics 仍属 P2 |
-| 扩展类型 | P2 收口 | `std/compress`、BigInt、TOML 与 root Unicode 高频面已落地；Decimal/Rational/归档不进当前 std |
+| 扩展类型 | P2 收口 | `std/compress`、BigInt、TOML、root Unicode identity API 与 `std/archive` 已落地；Decimal/Rational 仍不进当前 std |
 
 ## 目标
 
@@ -96,7 +96,7 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 - 不追求与 Python 逐模块同名、同覆盖面。
 - 不引入 `async/await`、actor 语义或第二套调度模型；Koral 继续使用显式的
   `Task.parallel` / `Task.concurrent` 与可 park 阻塞调用。
-- 不在 P0 同时设计 HTTP/2、WebSocket、gRPC、ORM、数据库驱动、GUI 或邮件客户端。
+- 不在 P0 同时设计 HTTP/2、gRPC、ORM、数据库驱动、GUI 或邮件客户端。
 - 不在 std 内自行实现 TLS、证书验证、现代密码算法或随机数算法；这些区域必须接入
   经过审计的后端并保留可替换边界。
 - 不用模块数量、公开函数数量或文档页数量作为完成指标。
@@ -185,14 +185,14 @@ not-found、permission-denied、timeout、connection-refused、interrupted 与 r
    `try_wait(): Result[Option[T]]` 直接返回完成结果。
 2. 保留 channel 作为事件流、多结果、进度与跨组件协议。
 3. `run_task_scope(body)` 为 child 提供词法生命周期边界。
-4. 统一 cancel / CancellationToken 与 TaskLocal 不进入本轮，现有
-   timeout/close/kill 继续显式使用。
-5. scope 不自动 cancel，也不聚合异构业务结果；结果仍由 body 显式 wait。
+4. runtime cancellation state 隐式传播；Thread/TaskScope/PoolThread 作为 owner 暴露 cancel，
+   不公开 CancellationToken。
+5. scope body 的 `Result.Error` 自动 cancel sibling；未观察 child 结果不参与 policy。
 
 **约束**
 
-- 统一 cancel 不进入本轮；现有 timeout、channel close、socket shutdown、Process kill
-  继续作为显式终止机制。
+- cancel 是 cooperative request；现有 socket/condvar/timer 等 park point 返回
+  `CancellationError`，不可中断 foreign 调用仍由调用方切分 checkpoint。
 - 不为“看起来像 async”给同步调用引入第二种拼写。
 - Koral panic 是进程终止；Thread 不提供 catch/recovery 语义。
 - P0 不重做调度器拓扑；尽量建立在已有 park / timer / channel 上。
@@ -214,7 +214,8 @@ not-found、permission-denied、timeout、connection-refused、interrupted 与 r
 - 泛型 Task/Thread 的单项结果、Void、业务 Result flatten、multi-waiter 在三平台通过。
 - `run_task_scope` 返回前没有仍运行的 child，early return、
   异构 result 与局部资源释放顺序通过。
-- TaskPool 仍保持“入队回执”语义；未引入自动 cancel / result wrapper。
+- TaskPool 提供 `spawn -> PoolThread[T]`，取消前保留 queued/running 的 cooperative 语义；
+  业务 Result 仍由 `T` 自己表达。
 
 #### P0.3 建立 `std/testing`（已实施）
 
@@ -361,7 +362,7 @@ P0 启动时手写文档仍写 14 个模块，`sha256sum` 仍把已存在的 std
 **完成条件**
 
 - P0 当时的 19 个生成 API 页通过 `koral_doc --self-test` / `--check`；
-  P1、post-P1 与 P2 增量完成后，当前 26 个生成 API 页继续通过同一门禁并由 manifest 人工核对。
+  P1、post-P1 与 P2 增量完成后，当前 28 个生成 API 页继续通过同一门禁并由 manifest 人工核对。
 - 样本头注、能力记录与当前 reactor / stdin 能力一致。
 - 新模块的 API、组合样例与跨平台语义作为人工 API 审核项；自动闸门延期。
 
@@ -534,26 +535,26 @@ P1 纵向链路已稳定，P2 按下面的组合价值和依赖顺序推进：
 |---|---|---|---|
 | P2-A | BigInt | 已实施 | `std/math.BigInt`：Parse/Radix、arith/bitwise、Integer/Hash/Ord、checked native conversion |
 | P2-A | TOML | 已实施 | 独立 `std/toml`；整块 parse/render、typed error、limits，无 builder/streaming |
-| P2-A | root Unicode 高频面 | 已实施 | Rune category-group predicates 与 `String.is_blank`；保持 simple case mapping |
-| P2-B | Unicode normalization / casefold / regex properties | 暂缓 | 只有真实 normalization/search consumer 出现后再设计 `std/unicode` |
-| P2-C | tar / zip / archive | 不进当前 std | 依赖路径安全、权限、symlink、Zip64/encryption 等专门归档域；优先外部包 |
+| P2-A | root Unicode 高频面 | 已实施 | Rune category-group predicates、`String.is_blank`、full case fold 与 canonical/compatibility normalization |
+| P2-B | Unicode segmentation / regex properties | 暂缓 | 只在真实 grapheme/search consumer 出现后扩展 |
+| P2-B | tar / zip / archive core | 已实施 | `std/archive` 只提供 bounded Reader/Writer 格式核心；filesystem extraction 留给独立安全策略 |
 | P2-C | metrics / trace span / exporter | 不进当前 std | 属 observability 生态协议；现有 `LogSink` / `Writer` 可作实现边界 |
 | P2-C | benchmark report / comparison | 当前跳过 | 性能基线决定后再设计结构化结果与跨运行比较；当前不启动该 API |
 | P2-C | file watch / event notification | 待需求 | 仅在现有 poller 可复用且有跨平台事件语义时设计；包含 overflow/rename/close |
 | P2-C | Decimal / Rational | 暂缓 | 不是通用 std 基础；只有业务精度/rounding consumer 明确后再议 |
 | P2-C | YAML / XML / locale | 暂缓 | 只在工具链或样例出现至少两个独立需求后审查 |
 
-P2 的当前公开实施已收口为 BigInt、TOML 与 root Unicode 高频面。`std/compress`
+P2 的当前公开实施已收口为 BigInt、TOML、root Unicode identity API 与 `std/archive`。`std/compress`
 仍按 Windows `Unsupported` 单独判断平台成熟度；`std/tls` server/client-certificate
 API 同理需要目标平台 runtime 验证。性能基线与 benchmark API 不阻塞已完成的
-P2 实施。archive、Decimal/Rational、observability 不再占用当前 std 规划位。
+P2 实施。Decimal/Rational 与 observability 不占用当前 std 规划位。
 
 P2 不按包名照搬 Python。一个包只有在 Koral 的真实样例或工具链至少形成两个使用场景后，
 才提升到 std。
 
 ### 暂缓
 
-- HTTP/2、WebSocket、gRPC；
+- HTTP/2、gRPC；
 - ORM、数据库驱动、数据库连接池；
 - 完整邮件、FTP 等传统协议；
 - GUI、机器学习、科学计算大包；

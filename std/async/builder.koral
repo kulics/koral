@@ -45,7 +45,7 @@ given[T: sendable] Task[T] {
     /// the cheapest way to tell which thread died. The runtime keeps at most
     /// 63 bytes of it (control characters become `.`); a thread with no name
     /// reports `unnamed`.
-    public set_name(self, name: String): Task[T] = {
+    public with_name(self, name: String): Task[T] = {
         self.name = Option[String].Some(name);
         return self;
     };
@@ -59,9 +59,9 @@ given[T: sendable] Task[T] {
     /// Windows it is a reservation, not commit -- many threads cannot exhaust
     /// the commit limit. A stack overflow on any thread reports
     /// `Panic: stack overflow (thread: NAME)` and aborts.
-    public set_stack_size(self, size: Int): Task[T] = {
+    public with_stack_size(self, size: Int): Task[T] = {
         if size < 0 then {
-            panic("Task.set_stack_size: negative size");
+            panic("Task.with_stack_size: negative size");
         };
         self.stack_size = Option[Int].Some(size);
         return self;
@@ -70,19 +70,34 @@ given[T: sendable] Task[T] {
     /// Create a thread and return a Thread handle.
     /// Panics on failure.
     public spawn(self): Thread[T] =
-        self.spawn_internal(Option[() -> Void].None());
+        self.spawn_internal(Option[CancellationState].None(), Option[() -> Void].None());
+
+    /// Create, wait, and return the task completion.
+    public run(self): Result[T] = self.spawn().wait();
 
     /// Spawn while notifying a std.async lifecycle observer on completion.
-    protected spawn_observed(self, on_done: () -> Void): Thread[T] =
-        self.spawn_internal(Option[() -> Void].Some(on_done));
+    protected spawn_observed(
+        self,
+        parent: CancellationState,
+        on_done: () -> Void,
+    ): Thread[T] =
+        self.spawn_internal(
+            Option[CancellationState].Some(parent),
+            Option[() -> Void].Some(on_done),
+        );
 
     private spawn_internal(
         self,
+        parent: Option[CancellationState],
         on_done: Option[() -> Void],
     ): Thread[T] = {
         let user_func = self.func;
         let task_name = self.name;
         let completion = ThreadCompletion[T].new();
+        let cancellation = when parent in {
+            .Some(value) then CancellationState.child(value),
+            .None() then CancellationState.new(),
+        };
 
         // Run the user's closure under its Task name: the C layer keeps the
         // name in a per-thread buffer that the stack-overflow report reads,
@@ -90,6 +105,8 @@ given[T: sendable] Task[T] {
         // first instruction -- needs no extra intrinsic plumbing. An unnamed
         // Task leaves the buffer empty and the report says `unnamed`.
         let wrapped: () -> Void = () => {
+            cancellation.bind();
+            defer cancellation.unbind();
             when task_name in {
                 .Some(name) then {
                     unsafe {
@@ -122,6 +139,6 @@ given[T: sendable] Task[T] {
         if result != 0 then {
             panic("Task.spawn: failed to create thread");
         };
-        return make_thread(handle, tid, self.name, completion);
+        return make_thread(handle, tid, self.name, completion, cancellation);
     };
 };

@@ -14,22 +14,28 @@ Import the module with `using "std/async" { ... };`.
 /// Run `body` inside a lexical task scope. The body result is returned only
 /// after every scoped user closure has completed and published its Thread[T]
 /// result. Child results remain on their typed Thread handles.
-public let run_task_scope[R: Any](body: (TaskScope) -> R): R;
+public let run_task_scope[T: Any](body: (TaskScope) -> Result[T]): Result[T];
 
 /// 创建并行任务：开一条**新 OS 线程**执行闭包，返回线程句柄
 /// 等价于 Task.parallel(f).spawn()，覆盖最常见场景
 /// 承诺与调用者真并行、独占线程（线程亲和能力在闭包体内合法）
 /// 捕获必须 sendable（闭包跨线程执行）；一条命令一条线程——海量轻任务
-/// 用 run_concurrent_task 或库层池
+/// 用 spawn_concurrent_task 或任务池
 /// 失败时 panic
-public let run_parallel_task[T: sendable](f: sendable () -> T): Thread[T];
+public let spawn_parallel_task[T: sendable](f: sendable () -> T): Thread[T];
 
 /// 创建并发任务：在**当前线程组**内新增一个执行体，返回线程句柄
 /// 等价于 Task.concurrent(f).spawn()
 /// 与同组兄弟串行交错执行（并发不并行），挂起时把线程让给兄弟
 /// 捕获可非 sendable，但组内共享的值不得离开线程组（跨界照旧查 sendable）
 /// 失败时 panic
-public let run_concurrent_task[T: sendable](f: () -> T): Thread[T];
+public let spawn_concurrent_task[T: sendable](f: () -> T): Thread[T];
+
+/// 创建并等待并行任务。
+public let run_parallel_task[T: sendable](f: sendable () -> T): Result[T];
+
+/// 创建并等待同组并发任务。
+public let run_concurrent_task[T: sendable](f: () -> T): Result[T];
 
 /// 获取当前线程 ID
 public let current_thread_id(): UInt64;
@@ -55,6 +61,9 @@ public let available_parallelism(): Int;
 /// from one thread, then spawn(); a Task handle is handed off, not shared.
 public type unsafe sendable mutable Task[T: sendable];
 
+/// A cancellable, typed completion handle for one TaskPool work item.
+public type unsafe sendable mutable PoolThread[T: sendable];
+
 /// Stable classifications for task-pool failures.
 public type sendable TaskPoolErrorKind {
     Closed(),
@@ -71,7 +80,7 @@ public type sendable TaskPoolError;
 /// 执行——拉取式派发即负载均衡。挂起不占线程：工作项阻塞于 IO/锁/定时器
 /// 时，同工位其它工作项继续跑。等完成走现成件：批次 = LatchGate，单件/
 /// 结果 = 闭包自捕获通道。
-/// Sendable contract: CROSS-THREAD SHARED —— run/close/wait 跨线程调用惯用
+/// Sendable contract: CROSS-THREAD SHARED —— spawn/close/wait 跨线程调用惯用
 /// 且安全；内部状态自同步（队列短自旋锁、原子在途计数、工位
 /// 句柄各自幂等）。
 public type unsafe sendable mutable TaskPool;
@@ -124,7 +133,7 @@ given[T: sendable] Task[T] {
     /// the cheapest way to tell which thread died. The runtime keeps at most
     /// 63 bytes of it (control characters become `.`); a thread with no name
     /// reports `unnamed`.
-    public set_name(self, name: String): Task[T];
+    public with_name(self, name: String): Task[T];
     /// Set the thread stack size in bytes (chainable). Panics when `size` is
     /// negative. Requests below the platform floor (64KB) clamp up to it.
     /// Leaving it unset gives the unified default (8MB) on every platform --
@@ -134,11 +143,32 @@ given[T: sendable] Task[T] {
     /// Windows it is a reservation, not commit -- many threads cannot exhaust
     /// the commit limit. A stack overflow on any thread reports
     /// `Panic: stack overflow (thread: NAME)` and aborts.
-    public set_stack_size(self, size: Int): Task[T];
+    public with_stack_size(self, size: Int): Task[T];
     /// Create a thread and return a Thread handle.
     /// Panics on failure.
     public spawn(self): Thread[T];
+    /// Create, wait, and return the task completion.
+    public run(self): Result[T];
 };
+
+/// Cancel, inspect, and await one submitted pool work item.
+given[T: sendable] PoolThread[T] {
+    /// Request cancellation; queued work is guaranteed not to start.
+    public cancel(self): Bool;
+    /// Request deadline cancellation after `timeout`.
+    public cancel_after(self, timeout: Duration): Bool;
+    /// Return whether this work item has received cancellation.
+    public cancellation_requested(self): Bool;
+    /// Return this work item's first cancellation reason, if any.
+    public cancellation_reason(self): Option[CancellationReason];
+    /// Wait for a typed result, or cancellation of queued work.
+    public wait(self): Result[T];
+    /// Wait up to `timeout` for a result or queued-work cancellation.
+    public try_wait(self, timeout: Duration = 0ms): Result[Option[T]];
+};
+
+/// Dropping a pool handle detaches ownership without cancelling work.
+given[T: sendable] PoolThread[T]: Drop {};
 
 /// Construct and inspect task-pool failures.
 given TaskPoolError {
@@ -159,10 +189,10 @@ given TaskPoolError: Error {
 };
 
 /// 建池、提交工作项、收口与收尾：kind = 工位（new 时定死），工作项 = sendable
-/// 闭包（run 的参数类型是门）。
+/// 闭包（spawn 的参数类型是门）。
 given TaskPool {
     /// 建池：`workers` 条工位线程常驻（池的固定成本，文档写死）；工作队列
-    /// 容量 `capacity`（满则 run 挂起 = 背压）。`item_stack_size` = 工作项
+    /// 容量 `capacity`（满则 spawn 挂起 = 背压）。`item_stack_size` = 工作项
     /// 栈（并发密度的旋钮），0 = 统一默认 8MB——IO 型处理体可调 256KB–1MB
     /// 走更密的并发；`worker_stack_size` = 工位栈，0 = 统一默认。低于 64KB
     /// 下限钳到下限；workers / capacity 非正或栈长为负时 panic。小栈工作项
@@ -171,12 +201,12 @@ given TaskPool {
     ///
     /// `capacity` 只限定等待入队的有界队列深度，不是「最多多少项在途」：
     /// 工位拉走后，已派发/运行/挂起的工作项不再占队列位。需要限制某项资源的
-    /// 在途工作数时，在 `run` 前独立申请 Semaphore 许可；提交失败须同步
+    /// 在途工作数时，在 `spawn` 前独立申请 Semaphore 许可；提交失败须同步
     /// 归还，工作项末尾正常归还：
     /// ```koral
     /// let permits = Semaphore.new(8);
-    /// permits.acquire();
-    /// when pool.run(() => {
+    /// let _ = permits.acquire();
+    /// when pool.spawn(() => {
     ///     defer permits.release();
     ///     use_resource();
     /// }) in {
@@ -185,29 +215,22 @@ given TaskPool {
     /// };
     /// ```
     public new(workers: Int, capacity: Int = 1024, item_stack_size: Int = 0, worker_stack_size: Int = 0, name: String = "task-pool"): TaskPool;
-    /// 提交工作项（纯入队）：Ok = 已接受排队，Err = 池已 close。闭包是
-    /// sendable（工作项跨线程组旅行 = 跨界四条路之「闭包捕获」，既有
-    /// sendable 门原样适用）。不发执行凭证、不等派发——工作项 = 数据，
-    /// 接受与否就是全部回执；阻塞契约只剩「队列满则挂起（背压）」。
-    /// 工作项之间无序：跨工位真并行、同工位串行交错；单项不重复执行。
-    /// 在工作项内提交工作项（fan-out）合法。等完成走现成件：批次 =
-    /// LatchGate（每项 unlatch + 主方 wait），单件/结果 = 闭包自捕获通道
-    /// （send 发生在计算完成后，recv 到即完成信号——结果本来就要走通道，
-    /// 零额外仪式）。阻塞契约与 Task.concurrent 同款：工作项做不可挂起的
-    /// 阻塞（同步 IO / DNS / foreign 长调用）拖住该工位整组。
-    public run(self, f: sendable () -> Void, name: String = ""): Result[Void];
-    /// 非阻塞提交工作项：队列有位且池未 close 时返回 true；队列满或池已
-    /// close 时返回 false。与 run 共用 close 线性化点：先登记 active
-    /// submission，再于锁外入队；已登记提交即使随后 close 也照常完成，
-    /// 满队列或关闭前未登记的项回滚 WorkTracker。
-    public try_run(self, f: sendable () -> Void, name: String = ""): Bool;
+    /// Submit one typed work item and return its cancellable completion handle.
+    public spawn[T: sendable](self, f: sendable () -> T, name: String = ""): Result[PoolThread[T]];
+    /// Non-blocking typed submission. Queue full returns Ok(None), while a
+    /// closed pool remains an Error.
+    public try_spawn[T: sendable](self, f: sendable () -> T, name: String = ""): Result[Option[PoolThread[T]]];
+    /// Submit and wait for one typed work item.
+    public run[T: sendable](self, f: sendable () -> T, name: String = ""): Result[T];
+    /// Cancel every item that is still queued.
+    public cancel_pending(self): Int;
     /// 停止接收新工作项（幂等、线程安全）；已登记的提交和已入队项照常
-    /// 排干执行。此后 run 返回 Err、try_run 返回 false。
+    /// 排干执行。此后 spawn/try_spawn 拒绝新工作。
     public close(self): Void;
     /// 阻塞到池终止：全部工作项跑完 + 全部工位线程退出。幂等、跨线程安全。
     /// 终止以 close 为前提——未 close 调用即挂到别处 close 为止；在本池
     /// 工作项内调用 = 自等待死锁（契约：禁止）。批次级「等这批跑完」用
-    /// LatchGate / 捕获通道（见 run 的契约），不走这里。
+    /// LatchGate / PoolThread handle，不走这里。
     public wait(self): Result[Void];
     /// 至多等待 `timeout`，全部工位线程已终止时返回 true，否则 false。
     /// true 会像 `Thread.try_wait` 一样就地收割全部工位，之后 `wait()` 可重播
@@ -225,6 +248,14 @@ given TaskPool: Drop {};
 
 /// Construction, final drain, and typed spawn entry points for one scope.
 given TaskScope {
+    /// Request cancellation of this scope and every child task.
+    public cancel(self): Void;
+    /// Request deadline cancellation after `timeout`.
+    public cancel_after(self, timeout: Duration): Void;
+    /// Return whether this scope has been cancelled.
+    public cancellation_requested(self): Bool;
+    /// Return this scope's first cancellation reason, if any.
+    public cancellation_reason(self): Option[CancellationReason];
     /// Spawn an already configured task and register its user closure with
     /// this scope. Panics if the scope is sealed.
     public spawn[T: sendable](self, task: Task[T]): Thread[T];
@@ -239,6 +270,14 @@ given[T: sendable] Thread[T]: Drop {};
 
 /// Join or detach the thread, and query its id and name.
 given[T: sendable] Thread[T] {
+    /// Request cooperative cancellation. Repeated requests are idempotent.
+    public cancel(self): Void;
+    /// Request deadline cancellation after `timeout`.
+    public cancel_after(self, timeout: Duration): Void;
+    /// Return whether this task has received a cancellation request.
+    public cancellation_requested(self): Bool;
+    /// Return the first cancellation reason, if any.
+    public cancellation_reason(self): Option[CancellationReason];
     /// Block until the thread finishes, and report its completion.
     /// Idempotent and thread-safe: any number of threads may call wait()
     /// concurrently; exactly one of them performs the actual join and every
@@ -277,7 +316,7 @@ given Timer {
     /// cut short by cancel() leaves the timer unfired.
     /// 契约：wait 期间持有本句柄的 retain 副本——睡眠中别的线程放手也不会
     /// 让 drop 销毁 timer 上下文（否则睡眠中的 ctx 悬垂）。
-    public wait(self): Void;
+    public wait(self): Result[Void];
     /// Reset the timer: clears fired state and sets a new duration.
     /// The next wait() will block for the new duration.
     /// Re-arms the timer with a fresh generation. Reset can race a blocked
@@ -300,7 +339,7 @@ given Ticker {
     /// Block until the next tick. Returns immediately if cancelled.
     /// 契约：wait 期间持有本句柄的 retain 副本（同 `Timer.wait`）——睡眠中
     /// 别的线程放手也不会让 drop 销毁计时器上下文。
-    public wait(self): Void;
+    public wait(self): Result[Void];
     /// Change the interval. Takes effect on the next wait() call.
     /// Re-arms the ticker with a fresh generation. Reset can race a blocked
     /// wait: the old generation is retained and cancelled while the

@@ -15,7 +15,11 @@ let unsafe foreign __koral_timer_context_retain(ctx: *UInt8): Void;
 let unsafe foreign __koral_timer_context_release(ctx: *UInt8): Void;
 let unsafe foreign __koral_timer_context_cancel(ctx: *UInt8): Void;
 let unsafe foreign __koral_timer_context_destroy(ctx: *UInt8): Void;
-let unsafe foreign __koral_timer_sleep(ctx: *UInt8, secs: Int64, nanos: Int64): Int32;
+let unsafe foreign __koral_timer_sleep(
+    ctx: *UInt8,
+    secs: Int64,
+    nanos: Int64,
+): Int32;
 
 /// Sleep for (secs, nanos) on a timer context, in bounded chunks.
 /// The runtime's Windows path keeps the timeout in a 32-bit DWORD of
@@ -26,13 +30,17 @@ private let timer_sleep(ctx: *UInt8, secs: Int64, nanos: Int64): Int32 = {
     let chunk_secs: Int64 = 86400;
     let mutable rest = secs;
     while rest > chunk_secs then {
-        let rc = unsafe { __koral_timer_sleep(ctx, chunk_secs, Int64(0)) };
+        let rc = unsafe {
+            __koral_timer_sleep(ctx, chunk_secs, Int64(0))
+        };
         if rc != 0 then {
             return rc;
         };
         rest = rest - chunk_secs;
     };
-    return unsafe { __koral_timer_sleep(ctx, rest, nanos) };
+    return unsafe {
+        __koral_timer_sleep(ctx, rest, nanos)
+    };
 };
 
 /// One-shot countdown timer that blocks in wait() until its duration elapses.
@@ -73,7 +81,9 @@ given Timer {
             panic("Timer.new: duration must not be negative");
         };
         return Timer(
-            unsafe { __koral_timer_context_create() },
+            unsafe {
+                __koral_timer_context_create()
+            },
             d.secs,
             d.nanos,
             false,
@@ -87,17 +97,22 @@ given Timer {
     /// cut short by cancel() leaves the timer unfired.
     /// 契约：wait 期间持有本句柄的 retain 副本——睡眠中别的线程放手也不会
     /// 让 drop 销毁 timer 上下文（否则睡眠中的 ctx 悬垂）。
-    public wait(self): Void = {
+    public wait(self): Result[Void] = {
         let _ = self;
         self.mutex.lock();
         if self.fired or self.cancelled then {
+            let cancelled = self.cancelled;
             self.mutex.unlock();
-            return;
+            return if cancelled then Result[Void].Error(
+                CancellationError.new(.Requested()),
+            ) else Result[Void].Ok({});
         };
         let ctx = self.ctx;
         let secs = self.d_secs;
         let nanos = self.d_nanos;
-        unsafe { __koral_timer_context_retain(ctx) };
+        unsafe {
+            __koral_timer_context_retain(ctx)
+        };
         self.mutex.unlock();
         // Sleep outside the lock so cancel() can interrupt the sleep.
         let rc = timer_sleep(ctx, secs, nanos);
@@ -108,7 +123,19 @@ given Timer {
             };
             self.mutex.unlock();
         };
-        unsafe { __koral_timer_context_release(ctx) };
+        unsafe {
+            __koral_timer_context_release(ctx)
+        };
+        if rc < 0 then {
+            return when cancellation_reason() in {
+                .Some(reason) then Result[Void].Error(CancellationError.new(reason)),
+                .None() then Result[Void].Error(CancellationError.new(.Requested())),
+            };
+        };
+        if rc != 0 then {
+            return Result[Void].Error(CancellationError.new(.Requested()));
+        };
+        return Result[Void].Ok({});
     };
 
     /// Reset the timer: clears fired state and sets a new duration.
@@ -138,7 +165,9 @@ given Timer {
     public cancel(self): Void = {
         self.mutex.lock();
         if not self.cancelled then {
-            unsafe { __koral_timer_context_cancel(self.ctx) };
+            unsafe {
+                __koral_timer_context_cancel(self.ctx)
+            };
             self.cancelled = true;
         };
         self.mutex.unlock();
@@ -183,7 +212,9 @@ given Ticker {
             panic("Ticker.new: interval must be positive");
         };
         return Ticker(
-            unsafe { __koral_timer_context_create() },
+            unsafe {
+                __koral_timer_context_create()
+            },
             interval.secs,
             interval.nanos,
             false,
@@ -194,21 +225,35 @@ given Ticker {
     /// Block until the next tick. Returns immediately if cancelled.
     /// 契约：wait 期间持有本句柄的 retain 副本（同 `Timer.wait`）——睡眠中
     /// 别的线程放手也不会让 drop 销毁计时器上下文。
-    public wait(self): Void = {
+    public wait(self): Result[Void] = {
         let _ = self;
         self.mutex.lock();
         if self.cancelled then {
             self.mutex.unlock();
-            return;
+            return Result[Void].Error(CancellationError.new(.Requested()));
         };
         let ctx = self.ctx;
         let secs = self.i_secs;
         let nanos = self.i_nanos;
-        unsafe { __koral_timer_context_retain(ctx) };
+        unsafe {
+            __koral_timer_context_retain(ctx)
+        };
         self.mutex.unlock();
         // Sleep outside the lock so cancel() can interrupt the sleep.
-        timer_sleep(ctx, secs, nanos);
-        unsafe { __koral_timer_context_release(ctx) };
+        let rc = timer_sleep(ctx, secs, nanos);
+        unsafe {
+            __koral_timer_context_release(ctx)
+        };
+        if rc < 0 then {
+            return when cancellation_reason() in {
+                .Some(reason) then Result[Void].Error(CancellationError.new(reason)),
+                .None() then Result[Void].Error(CancellationError.new(.Requested())),
+            };
+        };
+        if rc != 0 then {
+            return Result[Void].Error(CancellationError.new(.Requested()));
+        };
+        return Result[Void].Ok({});
     };
 
     /// Change the interval. Takes effect on the next wait() call.
@@ -236,7 +281,9 @@ given Ticker {
     public cancel(self): Void = {
         self.mutex.lock();
         if not self.cancelled then {
-            unsafe { __koral_timer_context_cancel(self.ctx) };
+            unsafe {
+                __koral_timer_context_cancel(self.ctx)
+            };
             self.cancelled = true;
         };
         self.mutex.unlock();

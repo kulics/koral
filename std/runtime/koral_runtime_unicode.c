@@ -1,6 +1,6 @@
 #include "internal.h"
 
-/* ---- Unicode simple case mapping (generated from UCD UnicodeData.txt
+/* ---- Unicode 13.0.0 simple case mapping (generated from UCD UnicodeData.txt
    fields 12/13; range+delta runs, binary searched). Simple mapping only:
    one codepoint in, one codepoint out (no full-mapping expansions). ---- */
 struct __koral_case_range { uint32_t start; uint32_t end; int32_t delta; };
@@ -1498,4 +1498,523 @@ int32_t __koral_rune_is_upper(uint32_t cp) {
 
 int32_t __koral_rune_is_lower(uint32_t cp) {
     return (__koral_rune_properties(cp) & KORAL_RUNE_PROP_LOWER) != 0;
+}
+
+/* ---- Unicode normalization and full case folding (Unicode 13.0.0) --------
+   These algorithms and their generated tables are self-contained: no locale,
+   platform normalization service, or dynamically discovered UCD version is
+   involved. ----------------------------------------------------------------- */
+#include "unicode_normalization_data.h"
+
+#define KORAL_UNICODE_MAX_STRING_BYTES UINT32_C(2147483647)
+#define KORAL_UNICODE_CASE_FOLD 1
+#define KORAL_UNICODE_NFC 2
+#define KORAL_UNICODE_NFD 3
+#define KORAL_UNICODE_NFKC 4
+#define KORAL_UNICODE_NFKD 5
+#define KORAL_UNICODE_CANONICAL_CASE_FOLD 6
+
+#define KORAL_HANGUL_SBASE UINT32_C(0xAC00)
+#define KORAL_HANGUL_LBASE UINT32_C(0x1100)
+#define KORAL_HANGUL_VBASE UINT32_C(0x1161)
+#define KORAL_HANGUL_TBASE UINT32_C(0x11A7)
+#define KORAL_HANGUL_LCOUNT 19u
+#define KORAL_HANGUL_VCOUNT 21u
+#define KORAL_HANGUL_TCOUNT 28u
+#define KORAL_HANGUL_NCOUNT (KORAL_HANGUL_VCOUNT * KORAL_HANGUL_TCOUNT)
+#define KORAL_HANGUL_SCOUNT \
+    (KORAL_HANGUL_LCOUNT * KORAL_HANGUL_NCOUNT)
+
+struct __koral_unicode_codepoints {
+    uint32_t* values;
+    size_t length;
+    size_t capacity;
+};
+
+static void __koral_unicode_codepoints_release(
+    struct __koral_unicode_codepoints* list
+) {
+    free(list->values);
+    list->values = NULL;
+    list->length = 0;
+    list->capacity = 0;
+}
+
+static int __koral_unicode_codepoints_reserve(
+    struct __koral_unicode_codepoints* list,
+    size_t additional
+) {
+    if (additional > SIZE_MAX - list->length) {
+        return 0;
+    }
+    size_t needed = list->length + additional;
+    if (needed <= list->capacity) {
+        return 1;
+    }
+    size_t capacity = list->capacity == 0 ? 16 : list->capacity;
+    while (capacity < needed) {
+        if (capacity > SIZE_MAX / 2) {
+            capacity = needed;
+            break;
+        }
+        capacity *= 2;
+    }
+    if (capacity > SIZE_MAX / sizeof(uint32_t)) {
+        return 0;
+    }
+    uint32_t* grown = (uint32_t*)realloc(
+        list->values,
+        capacity * sizeof(uint32_t)
+    );
+    if (grown == NULL) {
+        return 0;
+    }
+    list->values = grown;
+    list->capacity = capacity;
+    return 1;
+}
+
+static int __koral_unicode_codepoints_push(
+    struct __koral_unicode_codepoints* list,
+    uint32_t cp
+) {
+    if (!__koral_unicode_codepoints_reserve(list, 1)) {
+        return 0;
+    }
+    list->values[list->length++] = cp;
+    return 1;
+}
+
+static const struct __koral_unicode_sequence_entry*
+__koral_unicode_sequence_find(
+    uint32_t cp,
+    const struct __koral_unicode_sequence_entry* entries,
+    size_t count
+) {
+    size_t lo = 0;
+    size_t hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cp < entries[mid].cp) {
+            hi = mid;
+        } else if (cp > entries[mid].cp) {
+            lo = mid + 1;
+        } else {
+            return &entries[mid];
+        }
+    }
+    return NULL;
+}
+
+#define KORAL_UNICODE_SEQUENCE_COUNT(entries) \
+    (sizeof(entries) / sizeof((entries)[0]))
+
+static int __koral_unicode_append_sequence(
+    struct __koral_unicode_codepoints* out,
+    uint32_t cp,
+    const struct __koral_unicode_sequence_entry* entries,
+    size_t entry_count,
+    const uint32_t* values
+) {
+    const struct __koral_unicode_sequence_entry* entry =
+        __koral_unicode_sequence_find(cp, entries, entry_count);
+    if (entry == NULL) {
+        return __koral_unicode_codepoints_push(out, cp);
+    }
+    if (!__koral_unicode_codepoints_reserve(out, entry->length)) {
+        return 0;
+    }
+    for (uint8_t i = 0; i < entry->length; ++i) {
+        out->values[out->length++] = values[entry->offset + i];
+    }
+    return 1;
+}
+
+static int __koral_unicode_decode_utf8(
+    const uint8_t* input,
+    size_t input_length,
+    struct __koral_unicode_codepoints* output
+) {
+    if (!__koral_unicode_codepoints_reserve(output, input_length)) {
+        return 0;
+    }
+    size_t i = 0;
+    while (i < input_length) {
+        uint8_t b0 = input[i++];
+        uint32_t cp;
+        size_t continuation_count;
+        uint32_t minimum;
+        if (b0 < 0x80u) {
+            cp = b0;
+            continuation_count = 0;
+            minimum = 0;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            cp = b0 & 0x1Fu;
+            continuation_count = 1;
+            minimum = 0x80u;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            cp = b0 & 0x0Fu;
+            continuation_count = 2;
+            minimum = 0x800u;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            cp = b0 & 0x07u;
+            continuation_count = 3;
+            minimum = 0x10000u;
+        } else {
+            return 0;
+        }
+        if (continuation_count > input_length - i) {
+            return 0;
+        }
+        for (size_t n = 0; n < continuation_count; ++n) {
+            uint8_t continuation = input[i++];
+            if ((continuation & 0xC0u) != 0x80u) {
+                return 0;
+            }
+            cp = (cp << 6) | (continuation & 0x3Fu);
+        }
+        if (cp < minimum || cp > 0x10FFFFu ||
+            (cp >= 0xD800u && cp <= 0xDFFFu)) {
+            return 0;
+        }
+        if (!__koral_unicode_codepoints_push(output, cp)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static uint8_t __koral_unicode_combining_class(uint32_t cp) {
+    size_t lo = 0;
+    size_t hi = KORAL_UNICODE_SEQUENCE_COUNT(koral_unicode_ccc_ranges);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const struct __koral_unicode_ccc_range* range =
+            &koral_unicode_ccc_ranges[mid];
+        if (cp < range->start) {
+            hi = mid;
+        } else if (cp > range->end) {
+            lo = mid + 1;
+        } else {
+            return range->ccc;
+        }
+    }
+    return 0;
+}
+
+static void __koral_unicode_canonical_order(
+    struct __koral_unicode_codepoints* list
+) {
+    size_t segment_start = 0;
+    for (size_t i = 0; i < list->length; ++i) {
+        uint8_t ccc = __koral_unicode_combining_class(list->values[i]);
+        if (ccc == 0) {
+            segment_start = i + 1;
+            continue;
+        }
+        uint32_t value = list->values[i];
+        size_t insert = i;
+        while (insert > segment_start &&
+               __koral_unicode_combining_class(list->values[insert - 1]) > ccc) {
+            list->values[insert] = list->values[insert - 1];
+            --insert;
+        }
+        list->values[insert] = value;
+    }
+}
+
+static int __koral_unicode_append_decomposition(
+    struct __koral_unicode_codepoints* output,
+    uint32_t cp,
+    int compatibility
+) {
+    if (cp >= KORAL_HANGUL_SBASE &&
+        cp < KORAL_HANGUL_SBASE + KORAL_HANGUL_SCOUNT) {
+        uint32_t index = cp - KORAL_HANGUL_SBASE;
+        uint32_t leading = KORAL_HANGUL_LBASE +
+                           index / KORAL_HANGUL_NCOUNT;
+        uint32_t vowel = KORAL_HANGUL_VBASE +
+                         (index % KORAL_HANGUL_NCOUNT) /
+                             KORAL_HANGUL_TCOUNT;
+        uint32_t trailing = KORAL_HANGUL_TBASE +
+                            index % KORAL_HANGUL_TCOUNT;
+        if (!__koral_unicode_codepoints_push(output, leading) ||
+            !__koral_unicode_codepoints_push(output, vowel)) {
+            return 0;
+        }
+        return trailing == KORAL_HANGUL_TBASE ||
+               __koral_unicode_codepoints_push(output, trailing);
+    }
+    if (compatibility) {
+        return __koral_unicode_append_sequence(
+            output,
+            cp,
+            koral_unicode_compatibility_decomposition_entries,
+            KORAL_UNICODE_SEQUENCE_COUNT(
+                koral_unicode_compatibility_decomposition_entries
+            ),
+            koral_unicode_compatibility_decomposition_values
+        );
+    }
+    return __koral_unicode_append_sequence(
+        output,
+        cp,
+        koral_unicode_canonical_decomposition_entries,
+        KORAL_UNICODE_SEQUENCE_COUNT(
+            koral_unicode_canonical_decomposition_entries
+        ),
+        koral_unicode_canonical_decomposition_values
+    );
+}
+
+static int __koral_unicode_decompose(
+    const struct __koral_unicode_codepoints* input,
+    int compatibility,
+    struct __koral_unicode_codepoints* output
+) {
+    if (!__koral_unicode_codepoints_reserve(output, input->length)) {
+        return 0;
+    }
+    for (size_t i = 0; i < input->length; ++i) {
+        if (!__koral_unicode_append_decomposition(
+                output,
+                input->values[i],
+                compatibility
+            )) {
+            return 0;
+        }
+    }
+    __koral_unicode_canonical_order(output);
+    return 1;
+}
+
+static int __koral_unicode_casefold(
+    const struct __koral_unicode_codepoints* input,
+    struct __koral_unicode_codepoints* output
+) {
+    if (!__koral_unicode_codepoints_reserve(output, input->length)) {
+        return 0;
+    }
+    for (size_t i = 0; i < input->length; ++i) {
+        if (!__koral_unicode_append_sequence(
+                output,
+                input->values[i],
+                koral_unicode_casefold_entries,
+                KORAL_UNICODE_SEQUENCE_COUNT(koral_unicode_casefold_entries),
+                koral_unicode_casefold_values
+            )) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static uint32_t __koral_unicode_compose_pair(uint32_t first, uint32_t second) {
+    if (first >= KORAL_HANGUL_LBASE &&
+        first < KORAL_HANGUL_LBASE + KORAL_HANGUL_LCOUNT &&
+        second >= KORAL_HANGUL_VBASE &&
+        second < KORAL_HANGUL_VBASE + KORAL_HANGUL_VCOUNT) {
+        return KORAL_HANGUL_SBASE +
+               (first - KORAL_HANGUL_LBASE) * KORAL_HANGUL_NCOUNT +
+               (second - KORAL_HANGUL_VBASE) * KORAL_HANGUL_TCOUNT;
+    }
+    if (first >= KORAL_HANGUL_SBASE &&
+        first < KORAL_HANGUL_SBASE + KORAL_HANGUL_SCOUNT &&
+        (first - KORAL_HANGUL_SBASE) % KORAL_HANGUL_TCOUNT == 0 &&
+        second > KORAL_HANGUL_TBASE &&
+        second < KORAL_HANGUL_TBASE + KORAL_HANGUL_TCOUNT) {
+        return first + (second - KORAL_HANGUL_TBASE);
+    }
+
+    size_t lo = 0;
+    size_t hi = KORAL_UNICODE_SEQUENCE_COUNT(koral_unicode_compositions);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const struct __koral_unicode_composition_entry* entry =
+            &koral_unicode_compositions[mid];
+        if (first < entry->first ||
+            (first == entry->first && second < entry->second)) {
+            hi = mid;
+        } else if (first > entry->first ||
+                   (first == entry->first && second > entry->second)) {
+            lo = mid + 1;
+        } else {
+            return entry->composite;
+        }
+    }
+    return 0;
+}
+
+static int __koral_unicode_compose(
+    const struct __koral_unicode_codepoints* input,
+    struct __koral_unicode_codepoints* output
+) {
+    if (!__koral_unicode_codepoints_reserve(output, input->length)) {
+        return 0;
+    }
+    size_t starter = SIZE_MAX;
+    uint8_t last_class = 0;
+    for (size_t i = 0; i < input->length; ++i) {
+        uint32_t cp = input->values[i];
+        uint8_t ccc = __koral_unicode_combining_class(cp);
+        if (starter != SIZE_MAX) {
+            uint32_t composite =
+                __koral_unicode_compose_pair(output->values[starter], cp);
+            if (composite != 0 && (last_class < ccc || last_class == 0)) {
+                output->values[starter] = composite;
+                continue;
+            }
+        }
+        if (!__koral_unicode_codepoints_push(output, cp)) {
+            return 0;
+        }
+        last_class = ccc;
+        if (ccc == 0) {
+            starter = output->length - 1;
+        }
+    }
+    return 1;
+}
+
+static int __koral_unicode_encode_utf8(
+    const struct __koral_unicode_codepoints* input,
+    uint8_t** output,
+    uint64_t* output_length
+) {
+    size_t byte_count = 0;
+    for (size_t i = 0; i < input->length; ++i) {
+        uint32_t cp = input->values[i];
+        size_t width = cp < 0x80u ? 1 :
+                       cp < 0x800u ? 2 :
+                       cp < 0x10000u ? 3 : 4;
+        if (width > SIZE_MAX - byte_count) {
+            return 0;
+        }
+        byte_count += width;
+    }
+    if (byte_count > KORAL_UNICODE_MAX_STRING_BYTES) {
+        return 0;
+    }
+    uint8_t* bytes = (uint8_t*)malloc(byte_count == 0 ? 1 : byte_count);
+    if (bytes == NULL) {
+        return 0;
+    }
+    size_t at = 0;
+    for (size_t i = 0; i < input->length; ++i) {
+        uint32_t cp = input->values[i];
+        if (cp < 0x80u) {
+            bytes[at++] = (uint8_t)cp;
+        } else if (cp < 0x800u) {
+            bytes[at++] = (uint8_t)(0xC0u | (cp >> 6));
+            bytes[at++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            bytes[at++] = (uint8_t)(0xE0u | (cp >> 12));
+            bytes[at++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+            bytes[at++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        } else {
+            bytes[at++] = (uint8_t)(0xF0u | (cp >> 18));
+            bytes[at++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+            bytes[at++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+            bytes[at++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    *output = bytes;
+    *output_length = (uint64_t)byte_count;
+    return 1;
+}
+
+uint32_t __koral_rune_simple_case_fold(uint32_t cp) {
+    const struct __koral_unicode_sequence_entry* entry =
+        __koral_unicode_sequence_find(
+            cp,
+            koral_unicode_casefold_entries,
+            KORAL_UNICODE_SEQUENCE_COUNT(koral_unicode_casefold_entries)
+        );
+    if (entry != NULL && entry->length == 1) {
+        return koral_unicode_casefold_values[entry->offset];
+    }
+    return cp;
+}
+
+int32_t __koral_unicode_transform(
+    uint8_t* input,
+    size_t input_length,
+    int32_t mode,
+    uint8_t** output,
+    uint64_t* output_length
+) {
+    if (output == NULL || output_length == NULL) {
+        return -1;
+    }
+    *output = NULL;
+    *output_length = 0;
+
+    struct __koral_unicode_codepoints source = {0};
+    struct __koral_unicode_codepoints decomposed = {0};
+    struct __koral_unicode_codepoints folded = {0};
+    struct __koral_unicode_codepoints result = {0};
+    const struct __koral_unicode_codepoints* final = NULL;
+    int32_t status = -1;
+
+    if (!__koral_unicode_decode_utf8(input, input_length, &source)) {
+        goto done;
+    }
+
+    switch (mode) {
+        case KORAL_UNICODE_CASE_FOLD:
+            if (!__koral_unicode_casefold(&source, &result)) {
+                goto done;
+            }
+            final = &result;
+            break;
+        case KORAL_UNICODE_NFC:
+        case KORAL_UNICODE_NFD:
+        case KORAL_UNICODE_NFKC:
+        case KORAL_UNICODE_NFKD: {
+            int compatibility =
+                mode == KORAL_UNICODE_NFKC || mode == KORAL_UNICODE_NFKD;
+            if (!__koral_unicode_decompose(
+                    &source,
+                    compatibility,
+                    &decomposed
+                )) {
+                goto done;
+            }
+            if (mode == KORAL_UNICODE_NFC || mode == KORAL_UNICODE_NFKC) {
+                if (!__koral_unicode_compose(&decomposed, &result)) {
+                    goto done;
+                }
+                final = &result;
+            } else {
+                final = &decomposed;
+            }
+            break;
+        }
+        case KORAL_UNICODE_CANONICAL_CASE_FOLD:
+            if (!__koral_unicode_decompose(&source, 0, &decomposed) ||
+                !__koral_unicode_casefold(&decomposed, &folded) ||
+                !__koral_unicode_decompose(&folded, 0, &result)) {
+                goto done;
+            }
+            final = &result;
+            break;
+        default:
+            goto done;
+    }
+
+    if (!__koral_unicode_encode_utf8(final, output, output_length)) {
+        goto done;
+    }
+    status = 0;
+
+done:
+    __koral_unicode_codepoints_release(&result);
+    __koral_unicode_codepoints_release(&folded);
+    __koral_unicode_codepoints_release(&decomposed);
+    __koral_unicode_codepoints_release(&source);
+    return status;
+}
+
+void __koral_unicode_release(uint8_t* output) {
+    free(output);
 }

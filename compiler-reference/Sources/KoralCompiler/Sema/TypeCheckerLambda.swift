@@ -169,9 +169,11 @@ extension TypeChecker {
           try handleError(SemanticError(.typeMismatch(expected: actualReturnType.description, got: typedBody.type.description), span: blame))
         }
       } else if let expected = expectedReturnType {
-        // If expected return type is a generic parameter, infer from body instead
-        // This allows method-level type parameters to be inferred from lambda return types
-        if case .genericParameter(_) = expected {
+        // A lambda return shape may contain generic parameters (for example
+        // `Result[T]`). Keep the concrete body shape so the call-site unifier
+        // can infer those nested parameters, instead of preserving an unresolved
+        // expected type on the lambda itself.
+        if context.containsGenericParameter(expected) {
           actualReturnType = typedBody.type
         } else {
           actualReturnType = expected

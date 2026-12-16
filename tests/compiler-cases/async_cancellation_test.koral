@@ -1,0 +1,96 @@
+// EXPECT: thread_cancel_ok
+// EXPECT: scope_cancel_ok
+// EXPECT: pool_queued_cancel_ok
+// EXPECT: pool_running_cancel_ok
+// EXPECT: semaphore_cancel_ok
+
+using "std" { ... };
+using "std/async" { ... };
+using "std/sync" { ... };
+
+let main(): Void = {
+    let thread = spawn_parallel_task(
+        () => {
+            when sleep(5s) in {
+                .Error(error) then error is CancellationError,
+                .Ok(_) then false,
+            }
+        },
+    );
+    let _ = sleep(20ms);
+    thread.cancel();
+    assert(thread.wait().unwrap(), "thread cancellation interrupts sleep");
+    println("thread_cancel_ok");
+
+    let sibling_done = AtomicBool.new(false);
+    let outcome = run_task_scope[Void](
+        (scope) => {
+            let slow = scope.spawn_parallel(
+                () => {
+                    when sleep(5s) in {
+                        .Error(_) then sibling_done.store(true),
+                        .Ok(_) then {},
+                    };
+                },
+            );
+            let failing = scope.spawn_parallel(
+                () => Result[Void].Error("scope failure"),
+            );
+            let _ = failing.wait().flatten() or return;
+            let _ = slow.wait() or return;
+            Result[Void].Ok({})
+        },
+    );
+    assert(outcome.is_error(), "scope propagates the body error");
+    assert(sibling_done.load(), "scope error cancels sibling sleep");
+    println("scope_cancel_ok");
+
+    let pool = TaskPool.new(1, capacity = 1);
+    assert(pool.run(() => 42).unwrap() == 42, "pool run waits for typed result");
+    let holder_started = AtomicBool.new(false);
+    let release_holder = AtomicBool.new(false);
+    let holder = pool.spawn(
+        () => {
+            holder_started.store(true);
+            let mutable spins = 0;
+            while not release_holder.load() then {
+                spins += 1;
+            };
+        },
+    ).unwrap();
+    while not holder_started.load() then {
+        yield_thread();
+    };
+    let queued_ran = AtomicBool.new(false);
+    let queued = pool.spawn(() => {
+        queued_ran.store(true);
+    }).unwrap();
+    assert(queued.cancel(), "queued pool work is cancelled");
+    let queued_wait = queued.wait();
+    assert(queued_wait.is_error(), "queued pool wait reports cancellation");
+    assert(not queued_ran.load(), "cancelled queued work never runs");
+    release_holder.store(true);
+    let _ = holder.wait();
+    println("pool_queued_cancel_ok");
+
+    let running = pool.spawn[Bool](
+        () => {
+            let result = sleep(5s);
+            return result.is_error();
+        },
+    ).unwrap();
+    let _ = sleep(20ms);
+    running.cancel();
+    assert(running.wait().unwrap(), "running pool work receives cancellation");
+    println("pool_running_cancel_ok");
+    pool.close();
+    let _ = pool.wait();
+
+    let semaphore = Semaphore.new(0);
+    let waiter = spawn_parallel_task(() => semaphore.acquire());
+    let _ = sleep(20ms);
+    waiter.cancel();
+    let acquired = waiter.wait().unwrap();
+    assert(acquired.is_error(), "cancelled semaphore acquire stays unacquired");
+    println("semaphore_cancel_ok");
+};

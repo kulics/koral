@@ -2,12 +2,12 @@
 // EXPECT: http compression errors ok
 
 using "std" { ... };
-using "std/compress" { CompressionOptions, DeflateEncoder, GzipEncoder };
+using "std/compress" { CompressionOptions, ZlibEncoder, GzipEncoder };
 using "std/http" { ... };
 using "std/io" { ByteBuffer, Reader, Writer };
 using "std/net" { SocketAddr, TcpListener, TcpSocket, ToSocketAddr };
 using "std/url" { Url };
-using "std/async" { run_parallel_task };
+using "std/async" { spawn_parallel_task };
 
 private let gzip_bytes(bytes: []UInt8): List[UInt8] = {
     let storage = ByteBuffer.new();
@@ -22,7 +22,7 @@ private let gzip_bytes(bytes: []UInt8): List[UInt8] = {
 
 private let deflate_bytes(bytes: []UInt8): List[UInt8] = {
     let storage = ByteBuffer.new();
-    let encoder = DeflateEncoder[ByteBuffer].new(
+    let encoder = ZlibEncoder[ByteBuffer].new(
         storage,
         options = CompressionOptions.new(),
     ).unwrap();
@@ -69,7 +69,7 @@ let main(): Int = {
     assert(HttpContentEncoding.parse("x-gzip").is_error(), "encoding aliases rejected");
     let listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let server = run_parallel_task(
+    let server = spawn_parallel_task(
         () => {
             let first = listener.accept().unwrap().first;
             let request = read_headers(first);
@@ -90,8 +90,8 @@ let main(): Int = {
             );
             second.write_all(
                 from = response(
-                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, deflate\r\n",
-                gzip_then_deflate,
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, deflate\r\n",
+                    gzip_then_deflate,
                 ).into_slice(),
             ).unwrap();
 
@@ -99,8 +99,8 @@ let main(): Int = {
             let _ = read_headers(third);
             third.write_all(
                 from = response(
-                "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n",
-                deflate,
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n",
+                    deflate,
                 ).into_slice(),
             ).unwrap();
 
@@ -115,8 +115,8 @@ let main(): Int = {
             let _ = read_headers(fifth);
             fifth.write_all(
                 from = response(
-                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n",
-                gzip_bytes(payload.as_bytes()).into_frozen_list(),
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n",
+                    gzip_bytes(payload.as_bytes()).into_frozen_list(),
                 ).into_slice(),
             ).unwrap();
 
@@ -125,7 +125,8 @@ let main(): Int = {
             sixth.write_all(
                 from = response(
                     "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n",
-                    [UInt8(115), UInt8(116), UInt8(164), UInt8(61), UInt8(0), UInt8(0)].to_frozen_list(),
+                    [UInt8(115), UInt8(116), UInt8(164), UInt8(61), UInt8(0), UInt8(0)].to_frozen_list(
+                    ),
                 ).into_slice(),
             ).unwrap();
         },
@@ -195,10 +196,7 @@ let main(): Int = {
         HttpClientConfig.new().with_max_response_body_bytes(16).with_decompression(
             HttpDecompressionConfig.new(max_decoded_bytes = 1024),
         ),
-    ).get_with_timeout(
-        Url.parse(base + "/client-limit").unwrap(),
-        timeout = 2s,
-    ).unwrap();
+    ).get_with_timeout(Url.parse(base + "/client-limit").unwrap(), timeout = 2s).unwrap();
     assert(
         client_limited.body().read_all().is_error(),
         "client response body limit applies after decompression",

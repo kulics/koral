@@ -1,0 +1,92 @@
+using "std" { ... };
+using "std/io" { Reader, Writer };
+using "std/net" { TcpSocket };
+using "std/time" { MonoTime };
+using "std/tls" { TlsClientConfig, TlsConnection };
+
+/// A received WebSocket message.
+public type sendable WebSocketMessage {
+    /// One complete UTF-8 text message.
+    Text(text: String),
+    /// One complete binary message with owned immutable bytes.
+    Binary(bytes: FrozenList[UInt8]),
+    /// A close frame received from the peer.
+    Close(close: WebSocketClose),
+};
+
+/// A validated RFC 6455 close status code.
+public type sendable WebSocketCloseCode(protected value: UInt16);
+
+/// A close-frame status and optional UTF-8 reason.
+public type sendable WebSocketClose(
+    protected code_value: Option[WebSocketCloseCode],
+    protected reason_value: String,
+);
+
+/// Stable categories for WebSocket client failures.
+public type sendable WebSocketErrorKind {
+    Url(),
+    Dns(),
+    Connect(),
+    Tls(),
+    Timeout(),
+    Handshake(),
+    Protocol(),
+    FrameLimit(),
+    MessageLimit(),
+    InvalidUtf8(),
+    Closed(),
+    Io(),
+    Cancelled(),
+    Other(),
+};
+
+/// A WebSocket operation failure with stable classification and diagnostic context.
+public type sendable WebSocketError(
+    protected kind_value: WebSocketErrorKind,
+    protected operation_value: String,
+    protected detail_value: String,
+    protected source_value: Option[Error],
+);
+
+/// Immutable WebSocket client connection and parser policy.
+public type sendable WebSocketClientConfig(
+    protected connect_duration: Duration,
+    protected handshake_duration: Duration,
+    protected frame_limit: Int,
+    protected message_limit: Int,
+    protected protocol_values: FrozenList[String],
+    protected origin_value: Option[String],
+    protected tls_policy_value: TlsClientConfig,
+);
+
+protected type mutable WebSocketTlsTransport(
+    protected socket: TcpSocket,
+    protected mutable deadline: Option[MonoTime],
+);
+
+protected type mutable WebSocketFrame(
+    protected fin: Bool,
+    protected opcode: Int,
+    protected payload: List[UInt8],
+);
+
+/// An opaque sendable, mutable WebSocket client handle.
+///
+/// The handle can be transferred between tasks, but concurrent frame
+/// operations on one handle must be serialized by its owner.
+public type unsafe sendable mutable WebSocket(
+    protected mutable socket: Option[TcpSocket],
+    protected mutable tls_transport: Option[WebSocketTlsTransport],
+    protected mutable tls: Option[TlsConnection[WebSocketTlsTransport]],
+    protected config_value: WebSocketClientConfig,
+    protected mutable input: List[UInt8],
+    protected mutable input_start: Int,
+    protected mutable fragment_opcode: Int,
+    protected mutable fragment_payload: List[UInt8],
+    protected mutable close_sent: Bool,
+    protected mutable close_received: Bool,
+    protected mutable closed: Bool,
+    protected mutable close_message: Option[WebSocketClose],
+    protected mutable negotiated_protocol: Option[String],
+);

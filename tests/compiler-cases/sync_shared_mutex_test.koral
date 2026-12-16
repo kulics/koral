@@ -35,12 +35,12 @@ let main(): Void = {
     let mutable i = 0;
     while i < 5 then {
         threads.push(
-            run_parallel_task(
+            spawn_parallel_task(
                 () => {
                     sm2.lock_shared();
                     let _ = shared_count.fetch_add(1);
                     while not all_in.load() then {
-                        sleep(5ms);
+                        let _ = sleep(5ms);
                     };
                     sm2.unlock_shared();
                 },
@@ -50,7 +50,7 @@ let main(): Void = {
     };
 
     while shared_count.load() < 5 then {
-        sleep(5ms);
+        let _ = sleep(5ms);
     };
     assert(shared_count.load() == 5, "all 5 threads should hold shared lock");
     all_in.store(true);
@@ -71,18 +71,18 @@ let main(): Void = {
     let cv_ready = AtomicBool.new(false);
     let cv_done = AtomicBool.new(false);
 
-    let waiter = run_parallel_task(
+    let waiter = spawn_parallel_task(
         () => {
             sm3.lock();
             while not cv_ready.load() then {
-                cv3.wait();
+                let _ = cv3.wait();
             };
             cv_done.store(true);
             sm3.unlock();
         },
     );
 
-    sleep(30ms);
+    let _ = sleep(30ms);
     sm3.lock();
     cv_ready.store(true);
     cv3.notify();
@@ -102,14 +102,23 @@ let main(): Void = {
 
     // A zero timeout never blocks and reports false.
     sm4.lock();
-    assert(not cv4.try_wait(timeout = 0ms), "zero shared try_wait reports false");
+    assert(
+        not cv4.try_wait(timeout = 0ms).unwrap(),
+        "zero shared try_wait reports false",
+    );
     sm4.unlock();
 
     // With no notification the wait reports false after about the budget.
     sm4.lock();
     let wait_start = MonoTime.now();
-    assert(not cv4.try_wait(timeout = 50ms), "unnotified shared try_wait reports false");
-    assert(wait_start.elapsed().as_milliseconds() >= 30, "shared try_wait waits about the budget");
+    assert(
+        not cv4.try_wait(timeout = 50ms).unwrap(),
+        "unnotified shared try_wait reports false",
+    );
+    assert(
+        wait_start.elapsed().as_milliseconds() >= 30,
+        "shared try_wait waits about the budget",
+    );
     sm4.unlock();
 
     // A notification reports true through the caller's predicate loop.
@@ -117,7 +126,7 @@ let main(): Void = {
     let sw_ready = AtomicBool.new(false);
     let sw_woken = AtomicBool.new(false);
     let sw_satisfied = AtomicBool.new(false);
-    let sw_waiter = run_parallel_task(
+    let sw_waiter = spawn_parallel_task(
         () => {
             sm4.lock();
             sw_ready.store(true);
@@ -127,7 +136,7 @@ let main(): Void = {
                 if remaining.as_milliseconds() <= 0 then {
                     break;
                 };
-                if cv4.try_wait(timeout = remaining) then {
+                if cv4.try_wait(timeout = remaining).unwrap() then {
                     sw_woken.store(true);
                 };
             };
@@ -136,7 +145,7 @@ let main(): Void = {
         },
     );
     while not sw_ready.load() then {
-        sleep(1ms);
+        let _ = sleep(1ms);
     };
     sm4.lock();
     sw_signal.store(true);

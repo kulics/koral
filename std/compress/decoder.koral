@@ -28,10 +28,7 @@ protected let filled_ints(length: Int, value: Int): List[Int] = {
 };
 
 given HuffmanTree {
-    protected fast_decode[R: Reader](
-        self,
-        decoder: DeflateReaderState[R],
-    ): Int = {
+    protected fast_decode[R: Reader](self, decoder: DeflateReaderState[R]): Int = {
         if self.table_bits == 0 then {
             return -1;
         };
@@ -52,12 +49,7 @@ given HuffmanTree {
         return entry >> 4;
     };
 
-    protected insert(
-        self,
-        symbol: Int,
-        code: Int,
-        length: Int,
-    ): Result[Void] = {
+    protected insert(self, symbol: Int, code: Int, length: Int): Result[Void] = {
         if length == 0 then {
             return Result[Void].Error(
                 compression_error(
@@ -99,41 +91,37 @@ given HuffmanTree {
         return Result[Void].Ok({});
     };
 
-    protected decode[R: Reader](
-        self,
-        decoder: DeflateReaderState[R],
-    ): Result[Int] =
-        {
-            let mutable node = 0;
-            let fast = self.fast_decode(decoder);
-            if fast >= 0 then {
-                return Result[Int].Ok(fast);
-            };
-            while true then {
-                let bit = decoder.read_bits(1) or return;
-                let next = if bit == 0 then self.left[node] else self.right[node];
-                if next < 0 then {
-                    return Result[Int].Error(
-                        compression_error(
-                            CompressionErrorKind.InvalidData(),
-                            "decode DEFLATE block",
-                            "invalid Huffman code",
-                        ),
-                    );
-                };
-                node = next;
-                if self.symbol[node] >= 0 then {
-                    return Result[Int].Ok(self.symbol[node]);
-                };
-            };
-            return Result[Int].Error(
-                compression_error(
-                    CompressionErrorKind.Backend(),
-                    "decode DEFLATE block",
-                    "unreachable Huffman decoder state",
-                ),
-            );
+    protected decode[R: Reader](self, decoder: DeflateReaderState[R]): Result[Int] = {
+        let mutable node = 0;
+        let fast = self.fast_decode(decoder);
+        if fast >= 0 then {
+            return Result[Int].Ok(fast);
         };
+        while true then {
+            let bit = decoder.read_bits(1) or return;
+            let next = if bit == 0 then self.left[node] else self.right[node];
+            if next < 0 then {
+                return Result[Int].Error(
+                    compression_error(
+                        CompressionErrorKind.InvalidData(),
+                        "decode DEFLATE block",
+                        "invalid Huffman code",
+                    ),
+                );
+            };
+            node = next;
+            if self.symbol[node] >= 0 then {
+                return Result[Int].Ok(self.symbol[node]);
+            };
+        };
+        return Result[Int].Error(
+            compression_error(
+                CompressionErrorKind.Backend(),
+                "decode DEFLATE block",
+                "unreachable Huffman decoder state",
+            ),
+        );
+    };
 };
 
 protected let make_huffman_tree(lengths: List[Int]): Result[HuffmanTree] = {
@@ -216,9 +204,7 @@ protected let fixed_literal_tree(): Result[HuffmanTree] = {
     for symbol in 0..<288 then {
         lengths.push(
             if symbol <= 143 then 8
-            else if symbol <= 255 then 9
-            else if symbol <= 279 then 7
-            else 8,
+            else if symbol <= 255 then 9 else if symbol <= 279 then 7 else 8,
         );
     };
     return make_huffman_tree(lengths);
@@ -234,36 +220,89 @@ protected let fixed_distance_tree(): Result[HuffmanTree] = {
 
 protected let deflate_length_base(symbol: Int): Int = {
     return when symbol in {
-        257 then 3, 258 then 4, 259 then 5, 260 then 6,
-        261 then 7, 262 then 8, 263 then 9, 264 then 10,
-        265 then 11, 266 then 13, 267 then 15, 268 then 17,
-        269 then 19, 270 then 23, 271 then 27, 272 then 31,
-        273 then 35, 274 then 43, 275 then 51, 276 then 59,
-        277 then 67, 278 then 83, 279 then 99, 280 then 115,
-        281 then 131, 282 then 163, 283 then 195, 284 then 227,
+        257 then 3,
+        258 then 4,
+        259 then 5,
+        260 then 6,
+        261 then 7,
+        262 then 8,
+        263 then 9,
+        264 then 10,
+        265 then 11,
+        266 then 13,
+        267 then 15,
+        268 then 17,
+        269 then 19,
+        270 then 23,
+        271 then 27,
+        272 then 31,
+        273 then 35,
+        274 then 43,
+        275 then 51,
+        276 then 59,
+        277 then 67,
+        278 then 83,
+        279 then 99,
+        280 then 115,
+        281 then 131,
+        282 then 163,
+        283 then 195,
+        284 then 227,
         _ then 258,
     };
 };
 
 protected let deflate_length_extra(symbol: Int): Int = {
-    if symbol >= 281 and symbol <= 284 then { return 5; };
-    if symbol >= 277 and symbol <= 280 then { return 4; };
-    if symbol >= 273 and symbol <= 276 then { return 3; };
-    if symbol >= 269 and symbol <= 272 then { return 2; };
-    if symbol >= 265 and symbol <= 268 then { return 1; };
+    if symbol >= 281 and symbol <= 284 then {
+        return 5;
+    };
+    if symbol >= 277 and symbol <= 280 then {
+        return 4;
+    };
+    if symbol >= 273 and symbol <= 276 then {
+        return 3;
+    };
+    if symbol >= 269 and symbol <= 272 then {
+        return 2;
+    };
+    if symbol >= 265 and symbol <= 268 then {
+        return 1;
+    };
     return 0;
 };
 
 protected let deflate_distance_base(symbol: Int): Int = {
     return when symbol in {
-        0 then 1, 1 then 2, 2 then 3, 3 then 4,
-        4 then 5, 5 then 7, 6 then 9, 7 then 13,
-        8 then 17, 9 then 25, 10 then 33, 11 then 49,
-        12 then 65, 13 then 97, 14 then 129, 15 then 193,
-        16 then 257, 17 then 385, 18 then 513, 19 then 769,
-        20 then 1025, 21 then 1537, 22 then 2049, 23 then 3073,
-        24 then 4097, 25 then 6145, 26 then 8193, 27 then 12289,
-        28 then 16385, _ then 24577,
+        0 then 1,
+        1 then 2,
+        2 then 3,
+        3 then 4,
+        4 then 5,
+        5 then 7,
+        6 then 9,
+        7 then 13,
+        8 then 17,
+        9 then 25,
+        10 then 33,
+        11 then 49,
+        12 then 65,
+        13 then 97,
+        14 then 129,
+        15 then 193,
+        16 then 257,
+        17 then 385,
+        18 then 513,
+        19 then 769,
+        20 then 1025,
+        21 then 1537,
+        22 then 2049,
+        23 then 3073,
+        24 then 4097,
+        25 then 6145,
+        26 then 8193,
+        27 then 12289,
+        28 then 16385,
+        _ then 24577,
     };
 };
 
@@ -481,15 +520,9 @@ given[R: Reader] DeflateReaderState[R] {
         self.bit_count = 0;
     };
 
-    protected crc_update(
-        self,
-        header_crc: WrappingUInt32,
-        byte: Int,
-    ): WrappingUInt32 = {
-        let index = Int(UInt32(header_crc ^ WrappingUInt32(UInt32(byte)))
-            & UInt32(255));
-        return (header_crc >> 8)
-            ^ WrappingUInt32(self.crc_table[index]);
+    protected crc_update(self, header_crc: WrappingUInt32, byte: Int): WrappingUInt32 = {
+        let index = Int(UInt32(header_crc ^ WrappingUInt32(UInt32(byte))) & UInt32(255));
+        return (header_crc >> 8) ^ WrappingUInt32(self.crc_table[index]);
     };
 
     protected parse_gzip_header(self): Result[Void] = {
@@ -501,7 +534,9 @@ given[R: Reader] DeflateReaderState[R] {
             return Result[Void].Error(self.format_error("invalid gzip header"));
         };
         if (flags & 0xe0) != 0 then {
-            return Result[Void].Error(self.format_error("gzip header has reserved flags"));
+            return Result[Void].Error(
+                self.format_error("gzip header has reserved flags"),
+            );
         };
         let mutable header_crc = WrappingUInt32(0xffffffff);
         header_crc = self.crc_update(header_crc, id1);
@@ -543,8 +578,9 @@ given[R: Reader] DeflateReaderState[R] {
         if (flags & 2) != 0 then {
             let expected = self.read_byte() or return;
             let expected_high = self.read_byte() or return;
-            let actual = Int(UInt32(header_crc ^ WrappingUInt32(0xffffffff))
-                & UInt32(0xffff));
+            let actual = Int(
+                UInt32(header_crc ^ WrappingUInt32(0xffffffff)) & UInt32(0xffff),
+            );
             if expected + (expected_high << 8) != actual then {
                 return Result[Void].Error(
                     self.format_error("gzip header checksum mismatch"),
@@ -577,7 +613,7 @@ given[R: Reader] DeflateReaderState[R] {
     protected parse_wrapper(self): Result[Void] = {
         if self.format == 1 then {
             self.parse_gzip_header() or return;
-        } else {
+        } else if self.format == 0 then {
             self.parse_zlib_header() or return;
         };
         self.phase = 1;
@@ -617,9 +653,8 @@ given[R: Reader] DeflateReaderState[R] {
                     all_lengths.push(previous);
                 };
             } else {
-                let amount = if code_length_symbol == 17
-                    then (self.read_bits(3) or return) + 3
-                    else (self.read_bits(7) or return) + 11;
+                let amount = if code_length_symbol == 17 then (self.read_bits(3) or return) + 3
+                else (self.read_bits(7) or return) + 11;
                 if all_lengths.count() + amount > total then {
                     return Result[Void].Error(
                         self.format_error("zero code length run exceeds table"),
@@ -672,25 +707,25 @@ given[R: Reader] DeflateReaderState[R] {
             self.phase = 2;
         } else if block_type == 1 then {
             self.literal_tree = Option[HuffmanTree].Some(fixed_literal_tree() or return);
-            self.distance_tree = Option[HuffmanTree].Some(fixed_distance_tree() or return);
+            self.distance_tree = Option[HuffmanTree].Some(
+                fixed_distance_tree() or return,
+            );
             self.phase = 3;
         } else if block_type == 2 then {
             self.parse_dynamic_trees() or return;
             self.phase = 3;
         } else {
-            return Result[Void].Error(
-                self.format_error("reserved DEFLATE block type"),
-            );
+            return Result[Void].Error(self.format_error("reserved DEFLATE block type"));
         };
         return Result[Void].Ok({});
     };
 
     protected update_checksum(self, byte: Int): Void = {
         if self.format == 1 then {
-            let index = Int(UInt32(self.crc ^ WrappingUInt32(UInt32(byte)))
-                & UInt32(255));
-            self.crc = (self.crc >> 8)
-                ^ WrappingUInt32(self.crc_table[index]);
+            let index = Int(
+                UInt32(self.crc ^ WrappingUInt32(UInt32(byte))) & UInt32(255),
+            );
+            self.crc = (self.crc >> 8) ^ WrappingUInt32(self.crc_table[index]);
         } else {
             self.adler_a += byte;
             if self.adler_a >= 65521 then {
@@ -711,8 +746,7 @@ given[R: Reader] DeflateReaderState[R] {
                     compression_error(
                         CompressionErrorKind.DecodedLimit(),
                         "decode " + self.name,
-                        "decoded output exceeds " + self.max_output_bytes.to_string()
-                            + " byte limit",
+                        "decoded output exceeds " + self.max_output_bytes.to_string() + " byte limit",
                     ),
                 ),
             );
@@ -735,60 +769,73 @@ given[R: Reader] DeflateReaderState[R] {
                     self.output.borrow_ptr()[start + i]
                 });
                 let index = Int(
-                    UInt32(self.crc ^ WrappingUInt32(UInt32(byte)))
-                        & UInt32(255),
+                    UInt32(self.crc ^ WrappingUInt32(UInt32(byte))) & UInt32(255),
                 );
-                self.crc = (self.crc >> 8)
-                    ^ WrappingUInt32(self.crc_table[index]);
+                self.crc = (self.crc >> 8) ^ WrappingUInt32(self.crc_table[index]);
             };
         } else {
             let modulus = UInt32(65521);
             let mutable at = 0;
-            let bytes = unsafe { self.output.borrow_ptr() + start };
+            let bytes = unsafe {
+                self.output.borrow_ptr() + start
+            };
             while at < count then {
                 let amount = min(count - at, 4096);
                 let old_a = UInt32(self.adler_a);
-                let mutable cursor = unsafe { bytes + at };
+                let mutable cursor = unsafe {
+                    bytes + at
+                };
                 let mutable left = amount;
                 let mutable sum = UInt32(0);
                 let mutable weighted = UInt32(0);
                 while left >= 8 then {
-                    let b0 = UInt32(unsafe { cursor[0] });
-                    let b1 = UInt32(unsafe { cursor[1] });
-                    let b2 = UInt32(unsafe { cursor[2] });
-                    let b3 = UInt32(unsafe { cursor[3] });
-                    let b4 = UInt32(unsafe { cursor[4] });
-                    let b5 = UInt32(unsafe { cursor[5] });
-                    let b6 = UInt32(unsafe { cursor[6] });
-                    let b7 = UInt32(unsafe { cursor[7] });
+                    let b0 = UInt32(unsafe {
+                        cursor[0]
+                    });
+                    let b1 = UInt32(unsafe {
+                        cursor[1]
+                    });
+                    let b2 = UInt32(unsafe {
+                        cursor[2]
+                    });
+                    let b3 = UInt32(unsafe {
+                        cursor[3]
+                    });
+                    let b4 = UInt32(unsafe {
+                        cursor[4]
+                    });
+                    let b5 = UInt32(unsafe {
+                        cursor[5]
+                    });
+                    let b6 = UInt32(unsafe {
+                        cursor[6]
+                    });
+                    let b7 = UInt32(unsafe {
+                        cursor[7]
+                    });
                     sum += b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7;
-                    weighted += b0 * UInt32(8)
-                        + b1 * UInt32(7)
-                        + b2 * UInt32(6)
-                        + b3 * UInt32(5)
-                        + b4 * UInt32(4)
-                        + b5 * UInt32(3)
-                        + b6 * UInt32(2)
-                        + b7;
-                    weighted += UInt32(8) * (sum - (
-                        b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
-                    ));
-                    unsafe { cursor = cursor + 8; };
+                    weighted += b0 * UInt32(8) + b1 * UInt32(7) + b2 * UInt32(6) + b3 * UInt32(
+                        5,
+                    ) + b4 * UInt32(4) + b5 * UInt32(3) + b6 * UInt32(2) + b7;
+                    weighted += UInt32(8) * (sum - (b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7));
+                    unsafe {
+                        cursor = cursor + 8;
+                    };
                     left -= 8;
                 };
                 while left > 0 then {
-                    sum += UInt32(unsafe { cursor[0] });
+                    sum += UInt32(unsafe {
+                        cursor[0]
+                    });
                     weighted += sum;
-                    unsafe { cursor = cursor + 1; };
+                    unsafe {
+                        cursor = cursor + 1;
+                    };
                     left -= 1;
                 };
-                self.adler_a = Int(
-                    (UInt32(self.adler_a) + sum) % modulus,
-                );
+                self.adler_a = Int((UInt32(self.adler_a) + sum) % modulus);
                 self.adler_b = Int(
-                    (UInt32(self.adler_b)
-                        + UInt32(amount) * old_a
-                        + weighted) % modulus,
+                    (UInt32(self.adler_b) + UInt32(amount) * old_a + weighted) % modulus,
                 );
                 at += amount;
             };
@@ -830,13 +877,12 @@ given[R: Reader] DeflateReaderState[R] {
                     self.format_error("invalid DEFLATE distance symbol"),
                 );
             };
-            self.copy_distance = deflate_distance_base(distance_symbol)
-                + (self.read_bits(deflate_distance_extra(distance_symbol)) or return);
+            self.copy_distance = deflate_distance_base(distance_symbol) + (self.read_bits(
+                deflate_distance_extra(distance_symbol),
+            ) or return);
             if self.format == 0 and self.copy_distance > self.zlib_window_size then {
                 return Result[Void].Error(
-                    self.format_error(
-                        "DEFLATE distance exceeds advertised zlib window",
-                    ),
+                    self.format_error("DEFLATE distance exceeds advertised zlib window"),
                 );
             };
             if self.copy_distance > self.history_size then {
@@ -884,12 +930,11 @@ given[R: Reader] DeflateReaderState[R] {
         let batch_history_start = history_at;
         let batch_output_limit = min(output_end, batch_output_start + 32768);
         let mutable processed = 0;
-        while processed < 4096
-            and self.phase == 3
-            and output_at < batch_output_limit
-            and decoded_at < self.max_output_bytes then {
+        while processed < 4096 and self.phase == 3 and output_at < batch_output_limit and decoded_at < self.max_output_bytes then {
             while bit_count < literal_bits and input_at < self.input_end then {
-                let byte = unsafe { input[input_at] };
+                let byte = unsafe {
+                    input[input_at]
+                };
                 bit_buffer = bit_buffer | (UInt(byte) << UInt(bit_count));
                 bit_count += 8;
                 input_at += 1;
@@ -956,20 +1001,18 @@ given[R: Reader] DeflateReaderState[R] {
                     bit_count = self.bit_count;
                     input_at = self.input_start;
                 };
-                let extra = Int(
-                    bit_buffer & UInt((1 << length_extra_bits) - 1),
-                );
+                let extra = Int(bit_buffer & UInt((1 << length_extra_bits) - 1));
                 bit_buffer = bit_buffer >> UInt(length_extra_bits);
                 bit_count -= length_extra_bits;
                 let mutable distance_symbol = -1;
                 let distance_bits = distance_tree.table_bits;
                 let distance_mask = UInt((1 << distance_bits) - 1);
                 let distance_table = distance_tree.table.borrow_ptr();
-                while bit_count < distance_bits
-                    and input_at < self.input_end then {
-                    let byte = unsafe { input[input_at] };
-                    bit_buffer = bit_buffer
-                        | (UInt(byte) << UInt(bit_count));
+                while bit_count < distance_bits and input_at < self.input_end then {
+                    let byte = unsafe {
+                        input[input_at]
+                    };
+                    bit_buffer = bit_buffer | (UInt(byte) << UInt(bit_count));
                     bit_count += 8;
                     input_at += 1;
                     self.source_position += 1;
@@ -1004,9 +1047,7 @@ given[R: Reader] DeflateReaderState[R] {
                         self.format_error("invalid DEFLATE distance symbol"),
                     );
                 };
-                let distance_extra_bits = deflate_distance_extra(
-                    distance_symbol,
-                );
+                let distance_extra_bits = deflate_distance_extra(distance_symbol);
                 if bit_count < distance_extra_bits then {
                     self.bits = bit_buffer;
                     self.bit_count = bit_count;
@@ -1021,8 +1062,7 @@ given[R: Reader] DeflateReaderState[R] {
                 );
                 bit_buffer = bit_buffer >> UInt(distance_extra_bits);
                 bit_count -= distance_extra_bits;
-                let copy_distance = deflate_distance_base(distance_symbol)
-                    + distance_extra;
+                let copy_distance = deflate_distance_base(distance_symbol) + distance_extra;
                 if self.format == 0 and copy_distance > self.zlib_window_size then {
                     return Result[Int].Error(
                         self.format_error(
@@ -1032,9 +1072,7 @@ given[R: Reader] DeflateReaderState[R] {
                 };
                 if copy_distance > history_size then {
                     return Result[Int].Error(
-                        self.format_error(
-                            "DEFLATE distance exceeds available history",
-                        ),
+                        self.format_error("DEFLATE distance exceeds available history"),
                     );
                 };
                 let mutable remaining = deflate_length_base(symbol) + extra;
@@ -1047,17 +1085,12 @@ given[R: Reader] DeflateReaderState[R] {
                 );
                 let mutable copied = 0;
                 while copied < copied_limit then {
-                    let source_at = (
-                        history_at + 32768 - copy_distance
-                    ) % 32768;
+                    let source_at = (history_at + 32768 - copy_distance) % 32768;
                     let chunk = min(
                         copy_distance,
                         min(
                             copied_limit - copied,
-                            min(
-                                32768 - source_at,
-                                32768 - history_at,
-                            ),
+                            min(32768 - source_at, 32768 - history_at),
                         ),
                     );
                     unsafe {
@@ -1076,10 +1109,7 @@ given[R: Reader] DeflateReaderState[R] {
                     copied += chunk;
                     remaining -= chunk;
                     if history_size < 32768 then {
-                        history_size = min(
-                            32768,
-                            history_size + chunk,
-                        );
+                        history_size = min(32768, history_size + chunk);
                     };
                 };
                 processed += 1;
@@ -1123,8 +1153,7 @@ given[R: Reader] DeflateReaderState[R] {
         self.history_position = history_at;
         self.history_size = history_size;
         self.decoded_position = decoded_at;
-        if self.phase == 3
-            and processed == 0 then {
+        if self.phase == 3 and processed == 0 then {
             self.literal() or return;
             return Result[Int].Ok(1);
         };
@@ -1152,9 +1181,7 @@ given[R: Reader] DeflateReaderState[R] {
                     compression_error(
                         CompressionErrorKind.DecodedLimit(),
                         "decode " + self.name,
-                        "decoded output exceeds "
-                            + self.max_output_bytes.to_string()
-                            + " byte limit",
+                        "decoded output exceeds " + self.max_output_bytes.to_string() + " byte limit",
                     ),
                 ),
             );
@@ -1204,9 +1231,7 @@ given[R: Reader] DeflateReaderState[R] {
                     compression_error(
                         CompressionErrorKind.DecodedLimit(),
                         "decode " + self.name,
-                        "decoded output exceeds "
-                            + self.max_output_bytes.to_string()
-                            + " byte limit",
+                        "decoded output exceeds " + self.max_output_bytes.to_string() + " byte limit",
                     ),
                 ),
             );
@@ -1214,17 +1239,12 @@ given[R: Reader] DeflateReaderState[R] {
         let output_start = self.output_end;
         let mutable copied = 0;
         while copied < amount then {
-            let source_at = (
-                self.history_position + 32768 - self.copy_distance
-            ) % 32768;
+            let source_at = (self.history_position + 32768 - self.copy_distance) % 32768;
             let chunk = min(
                 self.copy_distance,
                 min(
                     amount - copied,
-                    min(
-                        32768 - source_at,
-                        32768 - self.history_position,
-                    ),
+                    min(32768 - source_at, 32768 - self.history_position),
                 ),
             );
             unsafe {
@@ -1291,6 +1311,11 @@ given[R: Reader] DeflateReaderState[R] {
     };
 
     protected reject_trailing(self): Result[Void] = {
+        if self.input_replay_start < self.input_replay.count() then {
+            return Result[Void].Error(
+                self.format_error("compressed stream has trailing bytes"),
+            );
+        };
         if self.input_start < self.input_end then {
             return Result[Void].Error(
                 self.format_error("compressed stream has trailing bytes"),
@@ -1333,7 +1358,7 @@ given[R: Reader] DeflateReaderState[R] {
                     self.format_error("gzip payload size mismatch"),
                 );
             };
-        } else {
+        } else if self.format == 0 then {
             let expected = self.read_u32_be() or return;
             let actual = (UInt32(self.adler_b) << 16) | UInt32(self.adler_a);
             if expected != actual then {
@@ -1347,13 +1372,13 @@ given[R: Reader] DeflateReaderState[R] {
     };
 
     protected fill_output(self): Result[Void] = {
-        while self.output_start >= self.output_end and not self.done
-            and self.failure.is_none() then {
+        while self.output_start >= self.output_end and not self.done and self.failure.is_none(
+        ) then {
             self.output_start = 0;
             self.output_end = 0;
             self.checksum_output_start = 0;
-            while self.output_end < self.output.count() and not self.done
-                and self.failure.is_none() then {
+            while self.output_end < self.output.count() and not self.done and self.failure.is_none(
+            ) then {
                 self.inflate_step() or let error in {
                     if self.output_end > 0 then {
                         break;
@@ -1376,10 +1401,7 @@ given[R: Reader] DeflateReaderState[R] {
     protected flush_output_checksum(self): Void = {
         let amount = self.output_end - self.checksum_output_start;
         if amount > 0 then {
-            self.update_checksum_chunk(
-                self.checksum_output_start,
-                amount,
-            );
+            self.update_checksum_chunk(self.checksum_output_start, amount);
             self.checksum_output_start = self.output_end;
         };
     };
@@ -1451,18 +1473,13 @@ given[R: Reader] DeflateReaderState[R] {
         self.input_start = 0;
         self.input_end = 0;
         let remaining = remaining_storage.into_slice()[input_start..<input_end];
-        let parts = Pair[R, []UInt8](
-            self.release(),
-            remaining,
-        );
+        let parts = Pair[R, []UInt8](self.release(), remaining);
         return Result[Pair[R, []UInt8]].Ok(parts);
     };
 };
 
 /// A streaming RFC 1952 gzip decoder.
-public type mutable GzipDecoder[R: Reader](
-    protected decoder: DeflateReaderState[R],
-);
+public type mutable GzipDecoder[R: Reader](protected decoder: DeflateReaderState[R]);
 
 /// Construct, inspect, and finish streaming gzip decoders.
 given[R: Reader] GzipDecoder[R] {
@@ -1470,10 +1487,7 @@ given[R: Reader] GzipDecoder[R] {
     ///
     /// Format, checksum, I/O, truncation, and output-limit failures are
     /// reported by later reads or `finish`.
-    public new(
-        from: R,
-        options: DecompressionOptions =,
-    ): Result[GzipDecoder[R]] = {
+    public new(from: R, options: DecompressionOptions =): Result[GzipDecoder[R]] = {
         let decoder = try_deflate_reader[R](from, 1, "gzip", options) or return;
         return Result[GzipDecoder[R]].Ok(GzipDecoder[R](decoder));
     };
@@ -1512,8 +1526,7 @@ given[R: Reader] GzipDecoder[R] {
     ///
     /// Unread decoded output, a remembered failure, a partial decode, or
     /// non-byte-aligned state prevents handoff and leaves the reader owned.
-    public into_parts(self): Result[Pair[R, []UInt8]] =
-        self.decoder.handoff_parts();
+    public into_parts(self): Result[Pair[R, []UInt8]] = self.decoder.handoff_parts();
 };
 
 /// Read decoded gzip bytes through the standard Reader interface.
@@ -1522,27 +1535,23 @@ given[R: Reader] GzipDecoder[R]: Reader {
     ///
     /// Returns zero after valid EOF; terminal format, checksum, truncation,
     /// output-limit, or source I/O failures are returned as errors.
-    public read(self, into: []mutable UInt8 =): Result[Int] =
-        self.decoder.read_bytes(into);
+    public read(self, into: []mutable UInt8 =): Result[Int] = self.decoder.read_bytes(
+        into,
+    );
 };
 
 /// A streaming RFC 1950 zlib-wrapped DEFLATE decoder.
-public type mutable DeflateDecoder[R: Reader](
-    protected decoder: DeflateReaderState[R],
-);
+public type mutable ZlibDecoder[R: Reader](protected decoder: DeflateReaderState[R]);
 
 /// Construct, inspect, and finish streaming zlib/DEFLATE decoders.
-given[R: Reader] DeflateDecoder[R] {
+given[R: Reader] ZlibDecoder[R] {
     /// Create a zlib-wrapped DEFLATE decoder without consuming input.
     ///
     /// Format, checksum, I/O, truncation, and output-limit failures are
     /// reported by later reads or `finish`.
-    public new(
-        from: R,
-        options: DecompressionOptions =,
-    ): Result[DeflateDecoder[R]] = {
+    public new(from: R, options: DecompressionOptions =): Result[ZlibDecoder[R]] = {
         let decoder = try_deflate_reader[R](from, 0, "zlib/DEFLATE", options) or return;
-        return Result[DeflateDecoder[R]].Ok(DeflateDecoder[R](decoder));
+        return Result[ZlibDecoder[R]].Ok(ZlibDecoder[R](decoder));
     };
 
     /// Return the compressed bytes consumed from the wrapped reader.
@@ -1579,16 +1588,65 @@ given[R: Reader] DeflateDecoder[R] {
     ///
     /// Unread decoded output, a remembered failure, a partial decode, or
     /// non-byte-aligned state prevents handoff and leaves the reader owned.
-    public into_parts(self): Result[Pair[R, []UInt8]] =
-        self.decoder.handoff_parts();
+    public into_parts(self): Result[Pair[R, []UInt8]] = self.decoder.handoff_parts();
 };
 
 /// Read decoded zlib/DEFLATE bytes through the standard Reader interface.
-given[R: Reader] DeflateDecoder[R]: Reader {
+given[R: Reader] ZlibDecoder[R]: Reader {
     /// Return up to the requested number of decoded bytes.
     ///
     /// Returns zero after valid EOF; terminal format, checksum, truncation,
     /// output-limit, or source I/O failures are returned as errors.
-    public read(self, into: []mutable UInt8 =): Result[Int] =
-        self.decoder.read_bytes(into);
+    public read(self, into: []mutable UInt8 =): Result[Int] = self.decoder.read_bytes(
+        into,
+    );
+};
+
+/// A streaming raw RFC 1951 DEFLATE decoder.
+///
+/// Raw streams have no zlib/gzip wrapper and therefore no embedded checksum;
+/// enclosing formats such as ZIP validate the decoded payload independently.
+public type mutable DeflateDecoder[R: Reader](protected decoder: DeflateReaderState[R]);
+
+/// Construct, inspect, and finish raw DEFLATE decoders.
+given[R: Reader] DeflateDecoder[R] {
+    /// Create a raw decoder without consuming input.
+    public new(from: R, options: DecompressionOptions =): Result[DeflateDecoder[R]] = {
+        let decoder = try_deflate_reader[R](from, 2, "raw DEFLATE", options) or return;
+        return Result[DeflateDecoder[R]].Ok(DeflateDecoder[R](decoder));
+    };
+
+    /// Return the compressed bytes consumed from the wrapped reader.
+    public position(self): Int = self.decoder.source_position;
+    /// Return the decoded bytes produced so far.
+    public decoded_position(self): Int = self.decoder.decoded_position;
+
+    /// Drain and validate the remaining raw stream.
+    public finish(self): Result[Void] = {
+        let buffer = make_bytes(min(4096, self.decoder.output.count()));
+        while true then {
+            let n = self.read(into = buffer) or return;
+            if n == 0 then {
+                return Result[Void].Ok({});
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Validate the stream and detach the wrapped reader.
+    public into_inner(self): Result[R] = {
+        self.finish() or return;
+        return Result[R].Ok(self.decoder.release());
+    };
+
+    /// Validate and return the wrapped reader plus owned read-ahead bytes.
+    public into_parts(self): Result[Pair[R, []UInt8]] = self.decoder.handoff_parts();
+};
+
+/// Read decoded raw DEFLATE bytes through the standard Reader interface.
+given[R: Reader] DeflateDecoder[R]: Reader {
+    /// Return decoded bytes, or zero after the validated raw stream ends.
+    public read(self, into: []mutable UInt8 =): Result[Int] = self.decoder.read_bytes(
+        into,
+    );
 };

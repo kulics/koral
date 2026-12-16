@@ -24,7 +24,9 @@ given UdpSocket: Drop {
     /// Automatically close the socket when UdpSocket is dropped.
     drop(self): Void = {
         if self.sock_fd >= 0 then {
-            unsafe { __koral_socket_close(self.sock_fd) };
+            unsafe {
+                __koral_socket_close(self.sock_fd)
+            };
         };
     };
 };
@@ -49,8 +51,7 @@ given UdpSocket {
             },
         };
         // Determine address family from SocketAddr
-        let domain: Int32 = if addr.is_ipv4() then af_inet
-        else af_inet6;
+        let domain: Int32 = if addr.is_ipv4() then af_inet else af_inet6;
         let sock_type: Int32 = sock_dgram;
         let protocol: Int32 = 0;
         let addr_text = addr.to_string();
@@ -58,23 +59,28 @@ given UdpSocket {
         // Create socket
         let fd = __koral_socket_create(domain, sock_type, protocol);
         if fd < 0 then {
-            return Result[UdpSocket].Error(system_error_from_socket(
-                operation = "create UDP socket",
-                subject = Option[String].Some(addr_text),
-            ));
+            return Result[UdpSocket].Error(
+                system_error_from_socket(
+                    operation = "create UDP socket",
+                    subject = Option[String].Some(addr_text),
+                ),
+            );
         };
 
         // Bind to address
         let addr_bytes = addr.to_sockaddr_bytes();
         let addr_len = UInt32(addr_bytes.count());
-        let bind_result =
-            unsafe { __koral_socket_bind(fd, addr_bytes.elements(), addr_len) };
+        let bind_result = unsafe {
+            __koral_socket_bind(fd, addr_bytes.elements(), addr_len)
+        };
         if bind_result != 0 then {
             let error = system_error_from_socket(
                 operation = "bind UDP socket",
                 subject = Option[String].Some(addr_text),
             );
-            unsafe { __koral_socket_close(fd) };
+            unsafe {
+                __koral_socket_close(fd)
+            };
             return Result[UdpSocket].Error(error);
         };
 
@@ -88,18 +94,16 @@ given UdpSocket {
     /// Send a datagram to the specified address.
     /// Returns the number of bytes sent.
     // `span` defaults to the whole buffer, like `UdpSocket.send`.
-    public send_to[T: ToSocketAddr](
-        self,
-        addr: T,
-        from: []UInt8 =,
-    ): Result[Int] = {
+    public send_to[T: ToSocketAddr](self, addr: T, from: []UInt8 =): Result[Int] = {
+        check_cancellation() or return;
         let addr = when addr.to_socket_addr() in {
             .Ok(value) then value,
             .Error(_) then {
                 return Result[Int].Error("invalid socket address");
             },
         };
-        let start = 0;        let end = from.count();
+        let start = 0;
+        let end = from.count();
         if end <= start then {
             return Result[Int].Ok(0);
         };
@@ -117,6 +121,7 @@ given UdpSocket {
             )
         };
         if n < 0 then {
+            check_cancellation() or return;
             let error = system_error_from_socket(
                 operation = "send UDP datagram",
                 subject = Option[String].Some(addr.to_string()),
@@ -133,19 +138,22 @@ given UdpSocket {
     /// Returns Error when the target span is empty: no datagram is received and
     /// reporting a fabricated sender would be wrong.
     // `span` defaults to the whole buffer, like `UdpSocket.recv`.
-    public recv_from(
-        self,
-        into: []mutable UInt8 =,
-    ): Result[Pair[Int, SocketAddr]] = {
-        let start = 0;        let end = into.count();
+    public recv_from(self, into: []mutable UInt8 =): Result[Pair[Int, SocketAddr]] = {
+        check_cancellation() or return;
+        let start = 0;
+        let end = into.count();
         if end <= start then {
             return Result[Pair[Int, SocketAddr]].Error(
                 "recv_from: buffer span is empty",
             );
         };
 
-        let addr_buf = unsafe { alloc_memory[UInt8](128) };
-        defer unsafe { dealloc_memory(addr_buf) };
+        let addr_buf = unsafe {
+            alloc_memory[UInt8](128)
+        };
+        defer unsafe {
+            dealloc_memory(addr_buf)
+        };
         unsafe {
             for i in 0..<128 then {
                 init_memory(addr_buf + i, UInt8(0));
@@ -165,6 +173,7 @@ given UdpSocket {
             )
         };
         if n < 0 then {
+            check_cancellation() or return;
             let error = system_error_from_socket(
                 operation = "receive UDP datagram",
                 subject = Option[String].Some("fd \(self.sock_fd)"),
@@ -178,7 +187,9 @@ given UdpSocket {
         let actual_len = Int(addr_len);
         let mutable addr_list = List[UInt8].new(capacity = actual_len);
         for j in 0..<actual_len then {
-            addr_list.push(unsafe { addr_buf[j] });
+            addr_list.push(unsafe {
+                addr_buf[j]
+            });
         };
 
         let sa_result = addr_list.borrow_slice((w) => SocketAddr.from_sockaddr_bytes(w));
@@ -201,6 +212,7 @@ given UdpSocket {
     /// Associate this socket with a remote socket address (connected mode).
     /// After calling connect, use send/recv instead of send_to/recv_from.
     public connect[T: ToSocketAddr](self, addr: T): Result[Void] = {
+        check_cancellation() or return;
         let addr = when addr.to_socket_addr() in {
             .Ok(value) then value,
             .Error(_) then {
@@ -209,13 +221,17 @@ given UdpSocket {
         };
         let addr_bytes = addr.to_sockaddr_bytes();
         let addr_len = UInt32(addr_bytes.count());
-        let result =
-            unsafe { __koral_socket_connect(self.sock_fd, addr_bytes.elements(), addr_len) };
+        let result = unsafe {
+            __koral_socket_connect(self.sock_fd, addr_bytes.elements(), addr_len)
+        };
         if result != 0 then {
-            return Result[Void].Error(system_error_from_socket(
-                operation = "connect UDP socket",
-                subject = Option[String].Some(addr.to_string()),
-            ));
+            check_cancellation() or return;
+            return Result[Void].Error(
+                system_error_from_socket(
+                    operation = "connect UDP socket",
+                    subject = Option[String].Some(addr.to_string()),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -225,7 +241,9 @@ given UdpSocket {
     /// Returns Error if the socket is not connected.
     // `span` defaults to the whole buffer, like `Writer.write`.
     public send(self, from: []UInt8 =): Result[Int] = {
-        let start = 0;        let end = from.count();
+        check_cancellation() or return;
+        let start = 0;
+        let end = from.count();
         if end <= start then {
             return Result[Int].Ok(0);
         };
@@ -234,6 +252,7 @@ given UdpSocket {
             __koral_socket_send(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
         };
         if n < 0 then {
+            check_cancellation() or return;
             let error = system_error_from_socket(
                 operation = "send UDP datagram",
                 subject = Option[String].Some("fd \(self.sock_fd)"),
@@ -251,7 +270,9 @@ given UdpSocket {
     /// Returns Error if the socket is not connected.
     // `span` defaults to the whole buffer, like `Reader.read`.
     public recv(self, into: []mutable UInt8 =): Result[Int] = {
-        let start = 0;        let end = into.count();
+        check_cancellation() or return;
+        let start = 0;
+        let end = into.count();
         if end <= start then {
             return Result[Int].Ok(0);
         };
@@ -260,6 +281,7 @@ given UdpSocket {
             __koral_socket_recv(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
         };
         if n < 0 then {
+            check_cancellation() or return;
             let error = system_error_from_socket(
                 operation = "receive UDP datagram",
                 subject = Option[String].Some("fd \(self.sock_fd)"),
@@ -278,8 +300,12 @@ given UdpSocket {
 
     /// Get the local address this socket is bound to.
     public local_addr(self): Result[SocketAddr] = {
-        let addr_buf = unsafe { alloc_memory[UInt8](128) };
-        defer unsafe { dealloc_memory(addr_buf) };
+        let addr_buf = unsafe {
+            alloc_memory[UInt8](128)
+        };
+        defer unsafe {
+            dealloc_memory(addr_buf)
+        };
         unsafe {
             for i in 0..<128 then {
                 init_memory(addr_buf + i, UInt8(0));
@@ -287,19 +313,24 @@ given UdpSocket {
         };
         let mutable addr_len: UInt32 = UInt32(128);
 
-        let result =
-            unsafe { __koral_socket_getsockname(self.sock_fd, addr_buf, &addr_len) };
+        let result = unsafe {
+            __koral_socket_getsockname(self.sock_fd, addr_buf, &addr_len)
+        };
         if result != 0 then {
-            return Result[SocketAddr].Error(system_error_from_socket(
-                operation = "get UDP local address",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[SocketAddr].Error(
+                system_error_from_socket(
+                    operation = "get UDP local address",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
 
         let actual_len = Int(addr_len);
         let mutable addr_list = List[UInt8].new(capacity = actual_len);
         for j in 0..<actual_len then {
-            addr_list.push(unsafe { addr_buf[j] });
+            addr_list.push(unsafe {
+                addr_buf[j]
+            });
         };
 
         return addr_list.borrow_slice((w) => SocketAddr.from_sockaddr_bytes(w));
@@ -308,8 +339,12 @@ given UdpSocket {
     /// Get the peer address of this socket (connected mode only).
     /// Returns Error if the socket is not connected.
     public peer_addr(self): Result[SocketAddr] = {
-        let addr_buf = unsafe { alloc_memory[UInt8](128) };
-        defer unsafe { dealloc_memory(addr_buf) };
+        let addr_buf = unsafe {
+            alloc_memory[UInt8](128)
+        };
+        defer unsafe {
+            dealloc_memory(addr_buf)
+        };
         unsafe {
             for i in 0..<128 then {
                 init_memory(addr_buf + i, UInt8(0));
@@ -317,19 +352,24 @@ given UdpSocket {
         };
         let mutable addr_len: UInt32 = UInt32(128);
 
-        let result =
-            unsafe { __koral_socket_getpeername(self.sock_fd, addr_buf, &addr_len) };
+        let result = unsafe {
+            __koral_socket_getpeername(self.sock_fd, addr_buf, &addr_len)
+        };
         if result != 0 then {
-            return Result[SocketAddr].Error(system_error_from_socket(
-                operation = "get UDP peer address",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[SocketAddr].Error(
+                system_error_from_socket(
+                    operation = "get UDP peer address",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
 
         let actual_len = Int(addr_len);
         let mutable addr_list = List[UInt8].new(capacity = actual_len);
         for j in 0..<actual_len then {
-            addr_list.push(unsafe { addr_buf[j] });
+            addr_list.push(unsafe {
+                addr_buf[j]
+            });
         };
 
         return addr_list.borrow_slice((w) => SocketAddr.from_sockaddr_bytes(w));
@@ -342,8 +382,12 @@ given UdpSocket {
     /// Set SO_BROADCAST option.
     /// level=1 (SOL_SOCKET), optname=6 (SO_BROADCAST)
     public set_broadcast(self, broadcast: Bool): Result[Void] = {
-        let opt_buf = unsafe { alloc_memory[UInt8](4) };
-        defer unsafe { dealloc_memory(opt_buf) };
+        let opt_buf = unsafe {
+            alloc_memory[UInt8](4)
+        };
+        defer unsafe {
+            dealloc_memory(opt_buf)
+        };
         let value: UInt8 = if broadcast then UInt8(1) else UInt8(0);
         unsafe {
             init_memory(opt_buf + 0, value);
@@ -361,10 +405,12 @@ given UdpSocket {
             )
         };
         if result != 0 then {
-            return Result[Void].Error(system_error_from_socket(
-                operation = "set UDP broadcast",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Void].Error(
+                system_error_from_socket(
+                    operation = "set UDP broadcast",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -372,8 +418,12 @@ given UdpSocket {
     /// Get SO_BROADCAST option.
     /// level=1 (SOL_SOCKET), optname=6 (SO_BROADCAST)
     public broadcast(self): Result[Bool] = {
-        let opt_buf = unsafe { alloc_memory[UInt8](4) };
-        defer unsafe { dealloc_memory(opt_buf) };
+        let opt_buf = unsafe {
+            alloc_memory[UInt8](4)
+        };
+        defer unsafe {
+            dealloc_memory(opt_buf)
+        };
         unsafe {
             init_memory(opt_buf + 0, UInt8(0));
             init_memory(opt_buf + 1, UInt8(0));
@@ -391,12 +441,16 @@ given UdpSocket {
             )
         };
         if result != 0 then {
-            return Result[Bool].Error(system_error_from_socket(
-                operation = "get UDP broadcast",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Bool].Error(
+                system_error_from_socket(
+                    operation = "get UDP broadcast",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
-        let value = unsafe { *opt_buf };
+        let value = unsafe {
+            *opt_buf
+        };
         return Result[Bool].Ok(value != UInt8(0));
     };
 
@@ -410,8 +464,12 @@ given UdpSocket {
     /// Windows, a struct timeval (8 bytes on 32-bit, 16 bytes on 64-bit) elsewhere.
     public set_read_timeout(self, timeout: Option[Duration]): Result[Void] = {
         let opt_len = timeout_option_len(self.sock_fd);
-        let tv_buf = unsafe { alloc_memory[UInt8](16) };
-        defer unsafe { dealloc_memory(tv_buf) };
+        let tv_buf = unsafe {
+            alloc_memory[UInt8](16)
+        };
+        defer unsafe {
+            dealloc_memory(tv_buf)
+        };
         encode_timeout_option(timeout, tv_buf, opt_len);
         let result = unsafe {
             __koral_socket_setsockopt(
@@ -423,10 +481,12 @@ given UdpSocket {
             )
         };
         if result != 0 then {
-            return Result[Void].Error(system_error_from_socket(
-                operation = "set UDP read timeout",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Void].Error(
+                system_error_from_socket(
+                    operation = "set UDP read timeout",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -437,8 +497,12 @@ given UdpSocket {
     /// Windows, a struct timeval (8 bytes on 32-bit, 16 bytes on 64-bit) elsewhere.
     public set_write_timeout(self, timeout: Option[Duration]): Result[Void] = {
         let opt_len = timeout_option_len(self.sock_fd);
-        let tv_buf = unsafe { alloc_memory[UInt8](16) };
-        defer unsafe { dealloc_memory(tv_buf) };
+        let tv_buf = unsafe {
+            alloc_memory[UInt8](16)
+        };
+        defer unsafe {
+            dealloc_memory(tv_buf)
+        };
         encode_timeout_option(timeout, tv_buf, opt_len);
         let result = unsafe {
             __koral_socket_setsockopt(
@@ -450,10 +514,12 @@ given UdpSocket {
             )
         };
         if result != 0 then {
-            return Result[Void].Error(system_error_from_socket(
-                operation = "set UDP write timeout",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Void].Error(
+                system_error_from_socket(
+                    operation = "set UDP write timeout",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -462,8 +528,12 @@ given UdpSocket {
     /// SO_RCVTIMEO: level=1 (SOL_SOCKET), optname=20.
     public read_timeout(self): Result[Option[Duration]] = {
         let opt_len = timeout_option_len(self.sock_fd);
-        let tv_buf = unsafe { alloc_memory[UInt8](16) };
-        defer unsafe { dealloc_memory(tv_buf) };
+        let tv_buf = unsafe {
+            alloc_memory[UInt8](16)
+        };
+        defer unsafe {
+            dealloc_memory(tv_buf)
+        };
         unsafe {
             for i in 0..<16 then {
                 init_memory(tv_buf + i, UInt8(0));
@@ -471,19 +541,15 @@ given UdpSocket {
         };
         let mutable len = opt_len;
         let result = unsafe {
-            __koral_socket_getsockopt(
-                self.sock_fd,
-                sol_socket,
-                so_rcvtimeo,
-                tv_buf,
-                &len,
-            )
+            __koral_socket_getsockopt(self.sock_fd, sol_socket, so_rcvtimeo, tv_buf, &len)
         };
         if result != 0 then {
-            return Result[Option[Duration]].Error(system_error_from_socket(
-                operation = "get UDP read timeout",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Option[Duration]].Error(
+                system_error_from_socket(
+                    operation = "get UDP read timeout",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Option[Duration]].Ok(decode_timeout_option(tv_buf, len));
     };
@@ -492,8 +558,12 @@ given UdpSocket {
     /// SO_SNDTIMEO: level=1 (SOL_SOCKET), optname=21.
     public write_timeout(self): Result[Option[Duration]] = {
         let opt_len = timeout_option_len(self.sock_fd);
-        let tv_buf = unsafe { alloc_memory[UInt8](16) };
-        defer unsafe { dealloc_memory(tv_buf) };
+        let tv_buf = unsafe {
+            alloc_memory[UInt8](16)
+        };
+        defer unsafe {
+            dealloc_memory(tv_buf)
+        };
         unsafe {
             for i in 0..<16 then {
                 init_memory(tv_buf + i, UInt8(0));
@@ -501,19 +571,15 @@ given UdpSocket {
         };
         let mutable len = opt_len;
         let result = unsafe {
-            __koral_socket_getsockopt(
-                self.sock_fd,
-                sol_socket,
-                so_sndtimeo,
-                tv_buf,
-                &len,
-            )
+            __koral_socket_getsockopt(self.sock_fd, sol_socket, so_sndtimeo, tv_buf, &len)
         };
         if result != 0 then {
-            return Result[Option[Duration]].Error(system_error_from_socket(
-                operation = "get UDP write timeout",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Option[Duration]].Error(
+                system_error_from_socket(
+                    operation = "get UDP write timeout",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Option[Duration]].Ok(decode_timeout_option(tv_buf, len));
     };

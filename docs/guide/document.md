@@ -2271,8 +2271,8 @@ value is declared or formed, never in ordinary function signatures:
 
 | Checked at | Rule |
 |---|---|
-| `Task.parallel` / `run_parallel_task` / `TaskPool` submission | the closure is `sendable () -> Void`; non-`sendable` captures are refused where the task is formed |
-| `Task.concurrent` / `run_concurrent_task` | no OS-thread boundary — the ordinary closure stays in the current thread group and may capture thread-confined state |
+| `Task.parallel` / `spawn_parallel_task` / `TaskPool` submission | the closure is `sendable () -> Void`; non-`sendable` captures are refused where the task is formed |
+| `Task.concurrent` / `spawn_concurrent_task` | no OS-thread boundary — the ordinary closure stays in the current thread group and may capture thread-confined state |
 | closure formation | a `sendable` function type accepts only `sendable` captures |
 | shared object fields | safe `sendable` forms verify every field at the declaration |
 | globals | the type must be `sendable`; a `let mutable` global's slot locks per variable (see [Object Locks](#object-locks)) |
@@ -2390,7 +2390,7 @@ let main(): Void = {
     let frozen = source.to_frozen_list();
 
     let (sender, receiver) = make_channel[FrozenList[Int]](1);
-    let worker = run_parallel_task(() => {
+    let worker = spawn_parallel_task(() => {
         let got = receiver.recv().unwrap();
         println("worker got \(got.count()) \(got[0])");
     });
@@ -2418,7 +2418,7 @@ let main(): Void = {
     let (sender, receiver) = make_channel[Msg](16);
 
     // The tally is thread-confined; only `Msg` crosses threads.
-    let worker = run_parallel_task(
+    let worker = spawn_parallel_task(
         () => {
             let mutable total = 0;
             while true then {
@@ -2464,8 +2464,8 @@ body runs on a full stack:
 
 | Constructor | Execution | Closure gate | Use for |
 |---|---|---|---|
-| `Task.parallel(f)` / `run_parallel_task(f)` | a new OS thread and its own thread group | `sendable () -> Void` | true parallelism, thread-affine C state, or an unparkable blocking call |
-| `Task.concurrent(f)` / `run_concurrent_task(f)` | another body in the caller's current thread group | `() -> Void` | many interleaving, cooperatively parked bodies that share thread-confined state |
+| `Task.parallel(f)` / `spawn_parallel_task(f)` | a new OS thread and its own thread group | `sendable () -> T` | true parallelism, thread-affine C state, or an unparkable blocking call |
+| `Task.concurrent(f)` / `spawn_concurrent_task(f)` | another body in the caller's current thread group | `() -> T` | many interleaving, cooperatively parked bodies that share thread-confined state |
 
 `Task.concurrent` does not migrate and does not cross an OS-thread boundary.
 Its siblings run one at a time on the same carrier thread and share the same
@@ -2473,12 +2473,15 @@ thread-local namespace. Parkable waits yield to siblings; an unparkable foreign
 call, synchronous file operation, or CPU-heavy loop stalls the whole group, so
 those shapes belong in `Task.parallel`.
 
-`TaskPool` is the standard shape for many short or IO-bound jobs. Its fixed
-workers are `Task.parallel` roots; each submitted `sendable` work item becomes a
-`Task.concurrent` body in whichever worker group dequeues it. The queue applies
-bounded backpressure, and `run` acknowledges acceptance rather than returning
-one completion handle. Use `LatchGate` or a result channel when a caller needs a
-completion/barrier signal.
+`TaskPool` is the standard shape for many short or IO-bound jobs. `spawn`
+returns a `PoolThread[T]` that can be awaited or cancelled, while `run` means
+`spawn + wait`. Dropping a PoolThread detaches ownership without cancelling it.
+The queue applies bounded backpressure and typed results remain on the handle.
+
+Cancellation is cooperative. `Thread` and `TaskScope` carry cancel state;
+parked channel, timer, sleep, and socket waits return `CancellationError` when
+interrupted. CPU-only loops call `check_cancellation()` explicitly. No public
+cancellation token or general task-local bag is introduced.
 
 #### Thread Names and Stack Policy
 
@@ -2490,14 +2493,14 @@ using "std/async" { ... };
 let main(): Void = {
     let worker = Task
         .parallel(() => { println("parsing"); })
-        .set_name("parser")
-        .set_stack_size(2 * 1024 * 1024)
+        .with_name("parser")
+        .with_stack_size(2 * 1024 * 1024)
         .spawn();
     let _ = worker.wait();
 };
 ```
 
-**`set_stack_size(bytes)` follows one policy on every platform.** An unset (or zero) size is the unified default — 8MB — not the platform's own idea of one (macOS pthreads 512KB, Linux 8MB, Windows 1MB); a request below the 64KB floor clamps **up** to it. The resolved size then **rounds up to the system page size** — macOS thread creation fails outright on a non-page-multiple stack, so an unrounded request would die as a spawn failure. On Windows the size is a **reservation, not commit** (`STACK_SIZE_PARAM_IS_A_RESERVATION`): 8MB committed per thread times many threads exhausts the commit limit, while a reservation commits pages only as the thread touches them.
+**`with_stack_size(bytes)` follows one policy on every platform.** An unset (or zero) size is the unified default — 8MB — not the platform's own idea of one (macOS pthreads 512KB, Linux 8MB, Windows 1MB); a request below the 64KB floor clamps **up** to it. The resolved size then **rounds up to the system page size** — macOS thread creation fails outright on a non-page-multiple stack, so an unrounded request would die as a spawn failure. On Windows the size is a **reservation, not commit** (`STACK_SIZE_PARAM_IS_A_RESERVATION`): 8MB committed per thread times many threads exhausts the commit limit, while a reservation commits pages only as the thread touches them.
 
 **The program's main body gets the same policy.** Koral does not expose the
 platform process stack as the user stack. Global initializers and `main` run as
@@ -2510,7 +2513,7 @@ recursion has the same 8MB default under `ulimit -s 256` as under a default shel
 Panic: stack overflow (thread: parser)
 ```
 
-The name is the one from `Task.set_name` — so a name is the cheapest way to tell which worker died. A thread with no name reports `unnamed`; the thread running the program's main body reports `main`. At most 63 bytes of a name are kept, and control characters become `.` so the report is always exactly one line. The line is written with a single allocation-free write — the only shape that is safe on an overflowed stack.
+The name is the one from `Task.with_name` — so a name is the cheapest way to tell which worker died. A thread with no name reports `unnamed`; the thread running the program's main body reports `main`. At most 63 bytes of a name are kept, and control characters become `.` so the report is always exactly one line. The line is written with a single allocation-free write — the only shape that is safe on an overflowed stack.
 
 ## 4. Pattern Matching
 

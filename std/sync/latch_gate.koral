@@ -55,7 +55,7 @@ given LatchGate {
     };
 
     /// Remove one latch, then block until the gate opens; panics when no latch remains.
-    public unlatch_and_wait(self): Void = {
+    public unlatch_and_wait(self): Result[Void] = {
         self.mutex.lock();
         if self.counter == 0 then {
             self.mutex.unlock();
@@ -65,19 +65,21 @@ given LatchGate {
         self.counter = self.counter - 1;
         if self.counter == 0 then {
             self.condvar.notify_all();
-            return;
+            return Result[Void].Ok({});
         };
         while self.counter > 0 then {
-            self.condvar.wait();
+            self.condvar.wait() or return;
         };
+        return Result[Void].Ok({});
     };
 
     /// Block until every latch has been removed.
-    public wait(self): Void = {
+    public wait(self): Result[Void] = {
         self.mutex.lock();
         defer self.mutex.unlock();
         while self.counter > 0 then {
-            self.condvar.wait();
+            self.condvar.wait() or return;
         };
+        return Result[Void].Ok({});
     };
 };

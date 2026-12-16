@@ -5,7 +5,7 @@ using "std/http" { ... };
 using "std/url" { Url };
 using "std/net" { ... };
 using "std/io" { Reader, Writer };
-using "std/async" { run_parallel_task };
+using "std/async" { spawn_parallel_task };
 
 private type mutable UnknownReader(mutable consumed: Bool);
 
@@ -94,7 +94,7 @@ private let send_trailer_response(
 let main(): Int = {
     let listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = run_parallel_task(
+    let server = spawn_parallel_task(
         () => {
             let socket = listener.accept().unwrap().first;
             let first = read_request_headers(socket).unwrap();
@@ -137,7 +137,7 @@ let main(): Int = {
 
     let malformed_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let malformed_addr = malformed_listener.local_addr().unwrap();
-    let malformed_server = run_parallel_task(
+    let malformed_server = spawn_parallel_task(
         () => {
             let socket = malformed_listener.accept().unwrap().first;
             let _ = read_request_headers(socket);
@@ -159,7 +159,7 @@ let main(): Int = {
 
     let short_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let short_addr = short_listener.local_addr().unwrap();
-    let short_server = run_parallel_task(
+    let short_server = spawn_parallel_task(
         () => {
             let socket = short_listener.accept().unwrap().first;
             let _ = read_request_headers(socket);
@@ -188,7 +188,7 @@ let main(): Int = {
 
     let chunk_error_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let chunk_error_addr = chunk_error_listener.local_addr().unwrap();
-    let chunk_error_server = run_parallel_task(
+    let chunk_error_server = spawn_parallel_task(
         () => {
             let socket = chunk_error_listener.accept().unwrap().first;
             let _ = read_request_headers(socket);
@@ -213,7 +213,7 @@ let main(): Int = {
 
     let missing_body_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let missing_body_addr = missing_body_listener.local_addr().unwrap();
-    let missing_body_server = run_parallel_task(
+    let missing_body_server = spawn_parallel_task(
         () => {
             let socket = missing_body_listener.accept().unwrap().first;
             assert(
@@ -234,15 +234,12 @@ let main(): Int = {
 
     let obs_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let obs_addr = obs_listener.local_addr().unwrap();
-    let obs_server = run_parallel_task(
+    let obs_server = spawn_parallel_task(
         () => {
             let socket = obs_listener.accept().unwrap().first;
             let request = read_request_headers(socket).unwrap();
             assert(request.contains("\r\nX-Echo: ÿ\r\n"), "obs-text request round trip");
-            assert(
-                request.contains("\r\nX-C1: \u{0080}\r\n"),
-                "0x80 request round trip",
-            );
+            assert(request.contains("\r\nX-C1: \u{0080}\r\n"), "0x80 request round trip");
             let response = "HTTP/1.1 200 OK\r\nX-Raw: ".to_list();
             response.push(UInt8(255));
             response.push_slice("\r\nX-C1-Response: ".as_bytes());
@@ -253,7 +250,7 @@ let main(): Int = {
     );
     let obs_request = HttpRequest.new(
         HttpMethod.get(),
-            Url.parse("http://" + obs_addr.to_string() + "/").unwrap(),
+        Url.parse("http://" + obs_addr.to_string() + "/").unwrap(),
     );
     obs_request.headers().set("X-Echo", "ÿ").unwrap();
     obs_request.headers().set("X-C1", "\u{0080}").unwrap();
@@ -268,7 +265,7 @@ let main(): Int = {
 
     let limited_body_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let limited_body_addr = limited_body_listener.local_addr().unwrap();
-    let limited_body_server = run_parallel_task(
+    let limited_body_server = spawn_parallel_task(
         () => {
             let socket = limited_body_listener.accept().unwrap().first;
             let _ = read_request_headers(socket);
@@ -298,7 +295,7 @@ let main(): Int = {
 
     let no_body_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let no_body_addr = no_body_listener.local_addr().unwrap();
-    let no_body_server = run_parallel_task(
+    let no_body_server = spawn_parallel_task(
         () => {
             for index in 0..<3 then {
                 let socket = no_body_listener.accept().unwrap().first;
@@ -311,11 +308,10 @@ let main(): Int = {
                     assert(request.starts_with("GET /304 HTTP/1.1\r\n"), "large 304");
                 };
                 let status = if index == 0 then "200 OK"
-                    else if index == 1 then "204 No Content"
-                    else "304 Not Modified";
+                else if index == 1 then "204 No Content" else "304 Not Modified";
                 socket.write_all(
-                    from = ("HTTP/1.1 " + status
-                        + "\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n").as_bytes(),
+                    from = ("HTTP/1.1 " + status + "\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n").as_bytes(
+                    ),
                 ).unwrap();
             };
 
@@ -345,7 +341,10 @@ let main(): Int = {
         Url.parse(no_body_base + "/304").unwrap(),
         timeout = 2s,
     ).unwrap();
-    assert(not_modified.body().read_all().unwrap().is_empty(), "304 ignores advertised payload");
+    assert(
+        not_modified.body().read_all().unwrap().is_empty(),
+        "304 ignores advertised payload",
+    );
     assert(
         no_body_client.head_with_timeout(
             Url.parse(no_body_base + "/invalid").unwrap(),
@@ -357,7 +356,7 @@ let main(): Int = {
 
     let trailer_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let trailer_addr = trailer_listener.local_addr().unwrap();
-    let trailer_server = run_parallel_task(
+    let trailer_server = spawn_parallel_task(
         () => {
             for byte in [UInt8(128), UInt8(255)] then {
                 let exact_socket = trailer_listener.accept().unwrap().first;
@@ -393,7 +392,7 @@ let main(): Int = {
 
     let request_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let request_addr = request_listener.local_addr().unwrap();
-    let request_server = run_parallel_task(
+    let request_server = spawn_parallel_task(
         () => {
             let socket = request_listener.accept().unwrap().first;
             let fixed = read_request_headers(socket).unwrap();
@@ -453,7 +452,7 @@ let main(): Int = {
 
     let deadline_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let deadline_addr = deadline_listener.local_addr().unwrap();
-    let deadline_server = run_parallel_task(
+    let deadline_server = spawn_parallel_task(
         () => {
             let socket = deadline_listener.accept().unwrap().first;
             let _ = read_request_headers(socket);
@@ -477,7 +476,7 @@ let main(): Int = {
 
     let ownership_listener = TcpListener.bind("127.0.0.1:0").unwrap();
     let ownership_addr = ownership_listener.local_addr().unwrap();
-    let ownership_server = run_parallel_task(
+    let ownership_server = spawn_parallel_task(
         () => {
             let first_socket = ownership_listener.accept().unwrap().first;
             let _ = read_request_headers(first_socket);

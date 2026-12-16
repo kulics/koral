@@ -42,14 +42,13 @@ protected type unsafe sendable mutable ThreadCompletion[T: sendable](
 );
 
 given[T: sendable] ThreadCompletion[T] {
-    protected new(): ThreadCompletion[T] =
-        ThreadCompletion[T](Option[T].None());
+    protected new(): ThreadCompletion[T] = ThreadCompletion[T](Option[T].None());
 
     protected publish(self, value: Option[T]): Void = {
         self.value = value;
     };
 
-    private take_replay(self): T = {
+    protected take_replay(self): T = {
         return when self.value in {
             .Some(result) then result,
             .None() then panic("Thread completion published before result"),
@@ -63,8 +62,9 @@ protected let make_thread[T: sendable](
     thread_id: UInt64,
     thread_name: Option[String],
     completion: ThreadCompletion[T],
+    cancellation: CancellationState,
 ): Thread[T] =
-    Thread[T](handle, thread_id, thread_name, AtomicInt.new(0), completion);
+    Thread[T](handle, thread_id, thread_name, AtomicInt.new(0), completion, cancellation);
 
 /// Handle to a spawned thread, obtained from Task.spawn().
 /// Release it with wait() or detach(); dropping it without either detaches the thread automatically.
@@ -78,6 +78,7 @@ public type unsafe sendable mutable Thread[T: sendable](
     thread_name: Option[String],
     private state: AtomicInt,
     private completion: ThreadCompletion[T],
+    private cancellation: CancellationState,
 );
 
 /// Drop conformance: detaches the thread when it was neither waited nor detached.
@@ -86,13 +87,43 @@ given[T: sendable] Thread[T]: Drop {
     drop(self): Void = {
         // Claim the live state; only the winner detaches, exactly once.
         if self.state.compare_exchange(expected = 0, desired = 3) then {
-            unsafe { __koral_thread_detach(self.handle) };
+            unsafe {
+                __koral_thread_detach(self.handle)
+            };
         };
     };
 };
 
 /// Join or detach the thread, and query its id and name.
 given[T: sendable] Thread[T] {
+
+    /// Request cooperative cancellation. Repeated requests are idempotent.
+    public cancel(self): Void = {
+        self.cancellation.request();
+    };
+
+    /// Request deadline cancellation after `timeout`.
+    public cancel_after(self, timeout: Duration): Void = {
+        if timeout < Duration.zero() then {
+            panic("Thread.cancel_after: negative duration");
+        };
+        let cancellation = self.cancellation;
+        let _ = Task.parallel(
+            () => {
+                when sleep(timeout) in {
+                    .Ok(_) then cancellation.request(reason = .DeadlineExceeded()),
+                    .Error(_) then {},
+                };
+            },
+        ).spawn();
+    };
+
+    /// Return whether this task has received a cancellation request.
+    public cancellation_requested(self): Bool = self.cancellation.requested();
+
+    /// Return the first cancellation reason, if any.
+    public cancellation_reason(self): Option[CancellationReason] =
+        self.cancellation.reason();
 
     /// Block until the thread finishes, and report its completion.
     /// Idempotent and thread-safe: any number of threads may call wait()
@@ -109,11 +140,19 @@ given[T: sendable] Thread[T] {
         while not finished then {
             if self.state.compare_exchange(expected = 0, desired = 1) then {
                 // Claim won: this caller alone performs the join.
-                let result = unsafe { __koral_thread_join(self.handle) };
+                let result = unsafe {
+                    __koral_thread_join(self.handle)
+                };
                 if result != 0 then {
                     // Release the claim: the handle stays open and retryable.
                     self.state.store(0);
-                    outcome = Result[T].Error("failed to wait thread");
+                    if result == -2 then {
+                        outcome = Result[T].Error(
+                            CancellationError.new(cancellation_reason().unwrap()),
+                        );
+                    } else {
+                        outcome = Result[T].Error("failed to wait thread");
+                    };
                 } else {
                     self.state.store(2);
                     outcome = Result[T].Ok(self.completion.take_replay());
@@ -146,10 +185,7 @@ given[T: sendable] Thread[T] {
     /// 零界轮询（"结束了吗？"）有意义，按缺省政策保留缺省（`0ms`）。对自身
     /// 返回 Error；对已 detach 的线程返回 Error。并发争用他人持有时共享本次绝对期限；
     /// 状态争用本身也不能把 `timeout` 延长。
-    public try_wait(
-        self,
-        timeout: Duration = 0ms,
-    ): Result[Option[T]] = {
+    public try_wait(self, timeout: Duration = 0ms): Result[Option[T]] = {
         if self.thread_id == current_thread_id() then {
             return Result[Option[T]].Error("failed to wait thread");
         };
@@ -166,14 +202,20 @@ given[T: sendable] Thread[T] {
             };
             if self.state.compare_exchange(expected = 0, desired = 1) then {
                 let remaining = MonoTime.now().until(deadline);
-                if unsafe {
-                    __koral_thread_try_wait_ms(
-                        self.handle,
-                        remaining.as_milliseconds(),
-                    ) == 1
-                } then {
+                let wait_result = unsafe {
+                    __koral_thread_try_wait_ms(self.handle, remaining.as_milliseconds())
+                };
+                if wait_result == -2 then {
+                    self.state.store(0);
+                    return Result[Option[T]].Error(
+                        CancellationError.new(cancellation_reason().unwrap()),
+                    );
+                };
+                if wait_result == 1 then {
                     // 已结束：就地收割，状态机与 wait() 同轨。
-                    let joined = unsafe { __koral_thread_join(self.handle) };
+                    let joined = unsafe {
+                        __koral_thread_join(self.handle)
+                    };
                     if joined != 0 then {
                         self.state.store(0);
                         return Result[Option[T]].Error("failed to wait thread");
@@ -199,7 +241,9 @@ given[T: sendable] Thread[T] {
     /// once; detaching after wait() or detach() is a no-op.
     public detach(self): Void = {
         if self.state.compare_exchange(expected = 0, desired = 3) then {
-            unsafe { __koral_thread_detach(self.handle) };
+            unsafe {
+                __koral_thread_detach(self.handle)
+            };
         };
     };
 

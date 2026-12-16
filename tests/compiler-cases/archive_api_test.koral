@@ -1,0 +1,295 @@
+// EXPECT: archive API ok
+
+using "std" { ... };
+using "std/archive" {
+    ArchiveError, ArchiveReadLimits, TarFormat, TarHeader, TarReader, TarWriter,
+    ZipCompression, ZipEntry, ZipReader, ZipWriter,
+    };
+using "std/hex" { decode_hex };
+using "std/io" { ByteBuffer, Reader, ReaderAt, Seeker, SeekOrigin, Writer };
+using "std/time" { ClockTime, Date, DateTime, TimeZone };
+
+private let round_trip_tar(): Void = {
+    let storage = ByteBuffer.new();
+    let writer = TarWriter[ByteBuffer].new(storage);
+    let name_builder = StringBuilder.new();
+    name_builder.push_string("dir/");
+    for _ in 0..<120 then {
+        name_builder.push_byte('x');
+    };
+    let long_name = name_builder.to_string();
+    let header = TarHeader.file(long_name, 5).with_format(TarFormat.Pax());
+    writer.write_header(header).expect("write tar header");
+    writer.write_all(from = "hello".as_bytes()).expect("write tar payload");
+    writer.finish().expect("finish tar writer");
+    storage.seek(SeekOrigin.Start(0)).unwrap();
+    let reader = TarReader[ByteBuffer].new_with_limits(storage, ArchiveReadLimits.new());
+    let first = reader.next().expect("read tar entry").unwrap();
+    assert(first.name() == long_name, "PAX tar name round trip");
+    assert(first.format() is .Pax(), "PAX tar format");
+    assert(first.kind() is .RegularFile(), "tar kind");
+    let payload = reader.read_all().expect("read tar payload");
+    assert(String.from_bytes(payload).unwrap() == "hello", "tar payload round trip");
+    reader.finish().expect("finish tar reader");
+};
+
+private let round_trip_zip(): Void = {
+    let storage = ByteBuffer.new();
+    let writer = ZipWriter[ByteBuffer].new(storage);
+    let modified = DateTime.from_parts(
+        Date.new(year = 2024, month = 6, day = 15).unwrap(),
+        ClockTime.new(hour = 12, minute = 34, second = 56).unwrap(),
+        TimeZone.utc(),
+    );
+    writer.add_bytes(
+        ZipEntry.new("hello.txt").with_modified_time(modified),
+        "hello ZIP".as_bytes(),
+        compression = ZipCompression.Deflate(),
+    ).expect("open zip writer 1");
+    writer.add_bytes(
+        ZipEntry.new("stored.txt"),
+        "store me".as_bytes(),
+        compression = ZipCompression.Store(),
+    ).expect("open zip writer 2");
+    writer.finish().expect("finish zip writer");
+
+    let reader = ZipReader[ByteBuffer].new(storage, Int64(storage.count())).expect(
+        "open zip reader",
+    );
+    assert(reader.count() == 2, "zip entry count");
+    assert(
+        reader.entry(0).expect("zip entry 0").compression() is .Deflate(),
+        "deflate entry",
+    );
+    assert(
+        reader.entry(0).expect("zip entry 0").modified_time().unwrap() == modified,
+        "ZIP DOS timestamp round trip",
+    );
+    let first = reader.open_entry(0).expect("open zip entry 0");
+    assert(
+        String.from_bytes(first.read_all().expect("read zip entry 0")).unwrap() == "hello ZIP",
+        "deflated zip payload",
+    );
+    first.finish().expect("finish zip entry 0");
+    let second = reader.open_entry(1).expect("open zip entry 1");
+    assert(
+        String.from_bytes(second.read_all().expect("read zip entry 1")).unwrap() == "store me",
+        "stored zip payload",
+    );
+    second.finish().expect("finish zip entry 1");
+};
+
+private let external_zip_vectors(): Void = {
+    let stored = decode_hex(
+        "504b03041400000000002723905d2f1b62080a0000000a000000060000006f6b2e7478" + "7473746f726564207a6970504b010214031400000000002723905d2f1b62080a0000" + "000a0000000600000000000000000000008001000000006f6b2e747874504b050600" + "00000001000100340000002e0000000000",
+    ).unwrap();
+    let stored_reader = ZipReader[ByteBuffer].new(
+        ByteBuffer.from_bytes(stored),
+        Int64(stored.count()),
+    ).expect("read external stored ZIP");
+    let stored_entry = stored_reader.open_entry(0).unwrap();
+    assert(
+        String.from_bytes(stored_entry.read_all().unwrap()).unwrap() == "stored zip",
+        "external stored ZIP payload",
+    );
+    stored_entry.finish().expect("stored ZIP CRC");
+
+    let deflated = decode_hex(
+        "504b03041400000008002723905d8dbc97950600000064000000050000007a2e7478" + "747374a43d0000504b010214031400000008002723905d8dbc9795060000006400" + "00000500000000000000000000008001000000007a2e747874504b05060000000001" + "00010033000000290000000000",
+    ).unwrap();
+    let deflated_reader = ZipReader[ByteBuffer].new(
+        ByteBuffer.from_bytes(deflated),
+        Int64(deflated.count()),
+    ).expect("read external deflated ZIP");
+    let deflated_entry = deflated_reader.open_entry(0).unwrap();
+    let payload = deflated_entry.read_all().unwrap();
+    assert(payload.count() == 100, "external raw DEFLATE size");
+    for byte in payload then {
+        assert(byte == 65, "external raw DEFLATE payload");
+    };
+    deflated_entry.finish().expect("deflated ZIP CRC");
+
+    let mutable corrupt = List[UInt8].new();
+    corrupt.push_slice(stored);
+    corrupt[36] ^= UInt8(1);
+    let corrupt_size = corrupt.count();
+    let corrupt_reader = ZipReader[ByteBuffer].new(
+        ByteBuffer.from_bytes(corrupt.into_slice()),
+        Int64(corrupt_size),
+    ).expect("open corrupt ZIP");
+    let corrupt_entry = corrupt_reader.open_entry(0).unwrap();
+    corrupt_entry.read_all().unwrap();
+    when corrupt_entry.finish() in {
+        .Ok(_) then assert(false, "corrupt ZIP CRC accepted"),
+        .Error(error) then {
+            if error is concrete: ArchiveError then {
+                assert(concrete.kind() is .Checksum(), "ZIP CRC classification");
+            } else {
+                assert(false, "typed ZIP error");
+            };
+        },
+    };
+
+    when ZipReader[ByteBuffer].new_with_limits(
+        ByteBuffer.from_bytes(stored),
+        Int64(stored.count()),
+        ArchiveReadLimits.new().with_max_entries(0),
+    ) in {
+        .Ok(_) then assert(false, "ZIP entry limit not enforced"),
+        .Error(error) then {
+            if error is concrete: ArchiveError then {
+                assert(concrete.kind() is .LimitExceeded(), "ZIP limit error kind");
+            } else {
+                assert(false, "ZIP limit error");
+            };
+        },
+    };
+};
+
+private let push_u16_le(out: List[UInt8], value: Int): Void = {
+    out.push(UInt8(value & 255));
+    out.push(UInt8((value >> 8) & 255));
+};
+
+private let push_u32_le(out: List[UInt8], value: UInt32): Void = {
+    for shift in 0..<4 then {
+        out.push(UInt8((value >> UInt32(shift * 8)) & UInt32(255)));
+    };
+};
+
+private let push_u64_le(out: List[UInt8], value: Int64): Void = {
+    let mutable current = UInt64(value);
+    for _ in 0..<8 then {
+        out.push(UInt8(current & UInt64(255)));
+        current = current >> 8;
+    };
+};
+
+private let zip64_vector(base: []UInt8): List[UInt8] = {
+    let out = List[UInt8].new();
+    for index in 0..<98 then {
+        out.push(base[index]);
+    };
+    // Central-directory size and offset fields become sentinel values and the
+    // per-entry ZIP64 extra field carries the original small sizes.
+    for index in 66..<74 then {
+        out[index] = 255;
+    };
+    out[76] = 20;
+    out[77] = 0;
+    push_u16_le(out, 1);
+    push_u16_le(out, 16);
+    push_u64_le(out, 10);
+    push_u64_le(out, 10);
+
+    push_u32_le(out, UInt32(0x06064b50));
+    push_u64_le(out, 44);
+    push_u16_le(out, 45);
+    push_u16_le(out, 45);
+    push_u32_le(out, UInt32(0));
+    push_u32_le(out, UInt32(0));
+    push_u64_le(out, 1);
+    push_u64_le(out, 1);
+    push_u64_le(out, 72);
+    push_u64_le(out, 46);
+
+    push_u32_le(out, UInt32(0x07064b50));
+    push_u32_le(out, UInt32(0));
+    push_u64_le(out, 118);
+    push_u32_le(out, UInt32(1));
+
+    push_u32_le(out, UInt32(0x06054b50));
+    push_u16_le(out, 0);
+    push_u16_le(out, 0);
+    push_u16_le(out, 65535);
+    push_u16_le(out, 65535);
+    push_u32_le(out, UInt32(0xffffffff));
+    push_u32_le(out, UInt32(0xffffffff));
+    push_u16_le(out, 0);
+    return out;
+};
+
+private let zip64_round_trip(): Void = {
+    let stored = decode_hex(
+        "504b03041400000000002723905d2f1b62080a0000000a000000060000006f6b2e7478" + "7473746f726564207a6970504b010214031400000000002723905d2f1b62080a0000" + "000a0000000600000000000000000000008001000000006f6b2e747874504b050600" + "00000001000100340000002e0000000000",
+    ).unwrap();
+    let archive = zip64_vector(stored);
+    let size = archive.count();
+    let reader = ZipReader[ByteBuffer].new(
+        ByteBuffer.from_bytes(archive.into_slice()),
+        Int64(size),
+    ).expect("open ZIP64 vector");
+    assert(reader.count() == 1, "ZIP64 entry count");
+    let entry = reader.open_entry(0).unwrap();
+    assert(
+        String.from_bytes(entry.read_all().unwrap()).unwrap() == "stored zip",
+        "ZIP64 payload",
+    );
+    entry.finish().expect("ZIP64 CRC");
+};
+
+private let gnu_tar_header(): Void = {
+    let storage = ByteBuffer.new();
+    let writer = TarWriter[ByteBuffer].new(storage);
+    writer.write_header(TarHeader.file("gnu.txt", 3)).unwrap();
+    writer.write_all(from = "gnu".as_bytes()).unwrap();
+    writer.finish().unwrap();
+    let bytes = storage.to_list();
+    bytes[262] = 32;
+    bytes[263] = 32;
+    bytes[264] = 0;
+    for index in 148..<156 then {
+        bytes[index] = 32;
+    };
+    let mutable checksum = 0;
+    for index in 0..<512 then {
+        checksum += Int(bytes[index]);
+    };
+    for index in 0..<6 then {
+        bytes[153 - index] = UInt8(48 + checksum % 8);
+        checksum = checksum / 8;
+    };
+    bytes[154] = 0;
+    bytes[155] = 32;
+    let reader = TarReader[ByteBuffer].new(ByteBuffer.from_bytes(bytes.into_slice()));
+    let header = reader.next().unwrap().unwrap();
+    assert(header.format() is .Gnu(), "GNU tar header detected");
+    assert(
+        String.from_bytes(reader.read_all().unwrap()).unwrap() == "gnu",
+        "GNU tar payload",
+    );
+};
+
+private let truncated_tar_rejected(): Void = {
+    let storage = ByteBuffer.new();
+    let writer = TarWriter[ByteBuffer].new(storage);
+    writer.write_header(TarHeader.file("short.txt", 1)).unwrap();
+    writer.write_all(from = "x".as_bytes()).unwrap();
+    writer.finish().unwrap();
+    let bytes = storage.to_list();
+    let truncated_count = bytes.count() - 1024;
+    let truncated = bytes.into_slice()[0..<truncated_count];
+    let reader = TarReader[ByteBuffer].new(ByteBuffer.from_bytes(truncated));
+    let _ = reader.next().unwrap().unwrap();
+    let _ = reader.read_all().unwrap();
+    when reader.next() in {
+        .Ok(_) then assert(false, "truncated tar terminator accepted"),
+        .Error(error) then if error is concrete: ArchiveError then {
+            assert(concrete.kind() is .Truncated(), "tar truncation classification")
+        } else {
+            assert(false, "typed tar truncation error")
+        },
+    };
+};
+
+let main(): Void = {
+    round_trip_tar();
+    round_trip_zip();
+    external_zip_vectors();
+    zip64_round_trip();
+    gnu_tar_header();
+    truncated_tar_rejected();
+    assert(ArchiveReadLimits.new().max_entries() > 0, "finite archive defaults");
+    assert(not ZipEntry.new("../escape").has_safe_relative_name(), "unsafe names");
+    println("archive API ok");
+};

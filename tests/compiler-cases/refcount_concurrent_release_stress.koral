@@ -25,22 +25,26 @@ let spawn_round(): Handles = {
     let gate = LatchGate.new(2);
     let obj = Node(42);
     let w = Weak[Node].downgrade(obj);
-    let a = run_parallel_task(() => {
-        if obj.value == 42 then {} else {
-            assert(false, "node payload");
-        };
-        gate.unlatch_and_wait();
-    });
-    let b = run_parallel_task(() => {
-        if w.upgrade() is .Some(v) then {
-            if v.value == 42 then {} else {
-                assert(false, "upgraded payload");
+    let a = spawn_parallel_task(
+        () => {
+            if obj.value == 42 then {} else {
+                assert(false, "node payload");
             };
-        } else {
-            assert(false, "weak must upgrade while the strong handle lives");
-        };
-        gate.unlatch_and_wait();
-    });
+            let _ = gate.unlatch_and_wait();
+        },
+    );
+    let b = spawn_parallel_task(
+        () => {
+            if w.upgrade() is .Some(v) then {
+                if v.value == 42 then {} else {
+                    assert(false, "upgraded payload");
+                };
+            } else {
+                assert(false, "weak must upgrade while the strong handle lives");
+            };
+            let _ = gate.unlatch_and_wait();
+        },
+    );
     return Handles(a, b);
 };
 

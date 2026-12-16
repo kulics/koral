@@ -60,6 +60,201 @@ static uint64_t __koral_resolve_stack_size(uint64_t requested) {
 // the pthread query answers for the CARRIER thread's stack, not the running
 // one, so the overflow classifier consults the current context first.
 static _Thread_local __koral_VtCtx* g_vt_current = NULL;
+static void __koral_vt_unpark(__koral_VtCtx* vt);
+
+typedef struct KoralCancelState {
+    int32_t refs;
+    uint32_t reason;
+    struct __koral_Lock lock;
+    struct KoralCancelState* parent;
+    struct KoralCancelState* children;
+    struct KoralCancelState* siblings;
+    __koral_VtCtx* owner;
+} KoralCancelState;
+
+typedef struct KoralCancelBinding {
+    KoralCancelState* previous;
+    KoralCancelState* state;
+    struct KoralCancelBinding* next;
+} KoralCancelBinding;
+
+static uint32_t __koral_cancel_reason_inner(KoralCancelState* state) {
+    uint32_t reason = 0;
+    for (KoralCancelState* at = state; at != NULL; at = at->parent) {
+        reason = __atomic_load_n(&at->reason, __ATOMIC_ACQUIRE);
+        if (reason != 0) {
+            break;
+        }
+    }
+    return reason;
+}
+
+static void __koral_cancel_request_inner(KoralCancelState* state,
+                                         uint32_t reason) {
+    if (state == NULL) {
+        return;
+    }
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&state->reason, &expected, reason, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        reason = expected;
+    }
+    __koral_lock_acquire(&state->lock);
+    __koral_VtCtx* owner = state->owner;
+    for (KoralCancelState* child = state->children; child != NULL;
+         child = child->siblings) {
+        __koral_cancel_request_inner(child, reason);
+    }
+    if (owner != NULL) {
+        __koral_vt_unpark(owner);
+    }
+    __koral_lock_release(&state->lock);
+}
+
+uint8_t* __koral_cancel_create_child(uint8_t* raw_parent) {
+    KoralCancelState* parent = (KoralCancelState*)raw_parent;
+    KoralCancelState* state =
+        (KoralCancelState*)calloc(1, sizeof(KoralCancelState));
+    if (state == NULL) {
+        __koral_panic_print("oom", NULL);
+    }
+    state->refs = 1;
+    __koral_lock_init(&state->lock);
+    if (parent != NULL) {
+        __atomic_fetch_add(&parent->refs, 1, __ATOMIC_ACQ_REL);
+        state->parent = parent;
+        __koral_lock_acquire(&parent->lock);
+        uint32_t reason = __atomic_load_n(&parent->reason, __ATOMIC_ACQUIRE);
+        if (reason != 0) {
+            __atomic_store_n(&state->reason, reason, __ATOMIC_RELEASE);
+        }
+        state->siblings = parent->children;
+        parent->children = state;
+        __koral_lock_release(&parent->lock);
+    }
+    return (uint8_t*)state;
+}
+
+uint8_t* __koral_cancel_create(void) {
+    uint8_t* parent = NULL;
+    if (g_vt_current != NULL) {
+        parent = (uint8_t*)g_vt_current->cancellation;
+    }
+    return __koral_cancel_create_child(parent);
+}
+
+void __koral_cancel_retain(uint8_t* raw) {
+    KoralCancelState* state = (KoralCancelState*)raw;
+    if (state != NULL) {
+        __atomic_fetch_add(&state->refs, 1, __ATOMIC_ACQ_REL);
+    }
+}
+
+void __koral_cancel_release(uint8_t* raw) {
+    KoralCancelState* state = (KoralCancelState*)raw;
+    if (state == NULL ||
+        __atomic_fetch_sub(&state->refs, 1, __ATOMIC_ACQ_REL) != 1) {
+        return;
+    }
+    KoralCancelState* parent = state->parent;
+    if (parent != NULL) {
+        __koral_lock_acquire(&parent->lock);
+        KoralCancelState** slot = &parent->children;
+        while (*slot != NULL && *slot != state) {
+            slot = &(*slot)->siblings;
+        }
+        if (*slot == state) {
+            *slot = state->siblings;
+        }
+        __koral_lock_release(&parent->lock);
+        __koral_cancel_release((uint8_t*)parent);
+    }
+    free(state);
+}
+
+void __koral_cancel_bind(uint8_t* raw) {
+    KoralCancelState* state = (KoralCancelState*)raw;
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    if (state == NULL) {
+        return;
+    }
+    KoralCancelState* previous = (KoralCancelState*)self->cancellation;
+    if (previous != NULL) {
+        __koral_lock_acquire(&previous->lock);
+        if (previous->owner == self) {
+            previous->owner = NULL;
+        }
+        __koral_lock_release(&previous->lock);
+    }
+    KoralCancelBinding* binding =
+        (KoralCancelBinding*)malloc(sizeof(KoralCancelBinding));
+    if (binding == NULL) {
+        __koral_panic_print("oom", NULL);
+    }
+    binding->previous = previous;
+    binding->state = state;
+    binding->next = (KoralCancelBinding*)self->cancellation_binding_top;
+    self->cancellation_binding_top = binding;
+    __koral_cancel_retain((uint8_t*)state);
+    self->cancellation = state;
+    __koral_lock_acquire(&state->lock);
+    state->owner = self;
+    __koral_lock_release(&state->lock);
+}
+
+void __koral_cancel_unbind(void) {
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    KoralCancelBinding* binding =
+        (KoralCancelBinding*)self->cancellation_binding_top;
+    if (binding == NULL) {
+        return;
+    }
+    KoralCancelState* state = binding->state;
+    KoralCancelState* previous = binding->previous;
+    self->cancellation_binding_top = binding->next;
+    free(binding);
+    __koral_lock_acquire(&state->lock);
+    if (state->owner == self) {
+        state->owner = NULL;
+    }
+    __koral_lock_release(&state->lock);
+    self->cancellation = previous;
+    __koral_cancel_release((uint8_t*)state);
+    if (previous != NULL) {
+        __koral_lock_acquire(&previous->lock);
+        previous->owner = self;
+        __koral_lock_release(&previous->lock);
+    }
+}
+
+void __koral_cancel_request(uint8_t* raw, int32_t reason) {
+    if (raw == NULL || reason <= 0) {
+        return;
+    }
+    __koral_cancel_request_inner((KoralCancelState*)raw, (uint32_t)reason);
+}
+
+int32_t __koral_cancel_current_requested(void) {
+    return g_vt_current != NULL &&
+           __koral_cancel_reason_inner(
+               (KoralCancelState*)g_vt_current->cancellation) != 0;
+}
+
+int32_t __koral_cancel_current_reason(void) {
+    if (g_vt_current == NULL) {
+        return 0;
+    }
+    return (int32_t)__koral_cancel_reason_inner(
+        (KoralCancelState*)g_vt_current->cancellation);
+}
+
+int32_t __koral_cancel_requested(uint8_t* raw) {
+    return __koral_cancel_reason_inner((KoralCancelState*)raw) != 0;
+}
+
+int32_t __koral_cancel_reason(uint8_t* raw) {
+    return (int32_t)__koral_cancel_reason_inner((KoralCancelState*)raw);
+}
 
 __koral_VtCtx* __koral_vt_current(void) {
     return g_vt_current;
@@ -1472,6 +1667,7 @@ __koral_Waiter* __koral_waiter_new(__koral_VtCtx* vt, int timed) {
     w->context_next = NULL;
     w->vt = vt;
     w->outcome = 0;
+    w->cancellable = 1;
     w->refs = 1;  // owner; queue and timer heap add their own
     w->enqueued_ms = __koral_now_ms();
     return w;
@@ -1755,6 +1951,10 @@ void __koral_waiter_wait_claimed(__koral_Waiter* w) {
             if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
                 return;
             }
+            if (w->cancellable && __koral_cancel_current_requested()) {
+                __koral_waiter_claim_locked(w, 4);
+                return;
+            }
             uint32_t old = __atomic_exchange_n(&self->park_state,
                                                KORAL_PARK_PARKED,
                                                __ATOMIC_ACQ_REL);
@@ -1787,6 +1987,10 @@ void __koral_waiter_wait_claimed(__koral_Waiter* w) {
     // siblings and swaps back when the claim lands.
     for (;;) {
         if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
+            return;
+        }
+        if (w->cancellable && __koral_cancel_current_requested()) {
+            __koral_waiter_claim_locked(w, 4);
             return;
         }
         if (!__koral_vt_park_switch(self)) {
@@ -2439,6 +2643,9 @@ int32_t __koral_timer_sleep(void* raw, int64_t secs, int64_t nanos) {
     __koral_wp_unlock(&g_timer_sync);
     __koral_waiter_unref(w);  // owner ref (atomic)
     __koral_timer_ctx_unref(ctx);
+    if (__koral_cancel_current_requested()) {
+        return -1;
+    }
     return (outcome == 1) ? 1 : 0;
 }
 
@@ -2603,6 +2810,7 @@ void __koral_mutex_lock(void* mutex) {
 static void __koral_mutex_lock_slow(KoralMutexImpl* mi) {
     __koral_VtCtx* self = __koral_vt_ensure_bound();
     __koral_Waiter* w = __koral_waiter_new(self, 0);
+    w->cancellable = 0;
     int queued = 0;
     for (;;) {
         uint32_t st = __atomic_load_n(&mi->state, __ATOMIC_RELAXED);
@@ -2651,6 +2859,7 @@ static void __koral_mutex_lock_slow(KoralMutexImpl* mi) {
         // drop the owner ref and start a fresh round.
         __koral_waiter_unref(w);
         w = __koral_waiter_new(self, 0);
+        w->cancellable = 0;
         queued = 0;
     }
 }
@@ -2747,7 +2956,8 @@ void __koral_condvar_destroy(void* raw) {
     free(raw);
 }
 
-static int32_t __koral_condvar_wait_inner(void* raw, void* mutex, int64_t budget_ms) {
+static int32_t __koral_condvar_wait_inner(
+    void* raw, void* mutex, int64_t budget_ms, int cancellable) {
     // budget_ms < 0 = untimed. Returns 1 = woken (possibly spurious), 0 = timed
     // out. budget_ms == 0 never blocks and never releases the lock (contract).
     KoralCondvarImpl* cv = (KoralCondvarImpl*)raw;
@@ -2757,6 +2967,7 @@ static int32_t __koral_condvar_wait_inner(void* raw, void* mutex, int64_t budget
     __koral_VtCtx* self = __koral_vt_ensure_bound();
     int timed = (budget_ms > 0);
     __koral_Waiter* w = __koral_waiter_new(self, timed);
+    w->cancellable = cancellable;
     __koral_lock_acquire(&cv->qlock);
     __koral_wq_push(&cv->q, w);
     __koral_lock_release(&cv->qlock);
@@ -2770,13 +2981,28 @@ static int32_t __koral_condvar_wait_inner(void* raw, void* mutex, int64_t budget
     __koral_mutex_release_inner((KoralMutexImpl*)mutex);
     __koral_waiter_wait_claimed(w);
     uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
+    if (outcome == 4) {
+        __koral_lock_acquire(&cv->qlock);
+        int removed = __koral_wq_remove(&cv->q, w);
+        __koral_lock_release(&cv->qlock);
+        if (removed) {
+            __koral_waiter_unref(w);
+        }
+    }
     __koral_waiter_unref(w);  // owner ref (atomic)
     __koral_mutex_lock(mutex);
+    if (cancellable && __koral_cancel_current_requested()) {
+        return -1;
+    }
     return (outcome == 1) ? 1 : 0;
 }
 
-void __koral_condvar_wait(void* raw, void* mutex) {
-    (void)__koral_condvar_wait_inner(raw, mutex, -1);
+int32_t __koral_condvar_wait(void* raw, void* mutex) {
+    return __koral_condvar_wait_inner(raw, mutex, -1, 1);
+}
+
+int32_t __koral_condvar_wait_unchecked(void* raw, void* mutex) {
+    return __koral_condvar_wait_inner(raw, mutex, -1, 0);
 }
 
 // Wait at most `budget_ms`: 1 = woken before the deadline passed (possibly
@@ -2788,7 +3014,7 @@ int32_t __koral_condvar_wait_timeout(void* raw, void* mutex, int64_t budget_ms) 
     if (budget_ms <= 0) {
         return 0;
     }
-    return __koral_condvar_wait_inner(raw, mutex, budget_ms);
+    return __koral_condvar_wait_inner(raw, mutex, budget_ms, 1);
 }
 
 void __koral_condvar_signal(void* raw) {
@@ -2951,6 +3177,7 @@ void __koral_shared_mutex_read_lock(void* shared_mutex) {
     }
     __koral_VtCtx* self = __koral_vt_ensure_bound();
     __koral_Waiter* w = __koral_waiter_new(self, 0);
+    w->cancellable = 0;
     __koral_rwq_push(rw, w, 0);
     __koral_lock_release(&rw->qlock);
     __koral_waiter_wait_claimed(w);
@@ -2980,6 +3207,7 @@ void __koral_shared_mutex_write_lock(void* shared_mutex) {
     }
     __koral_VtCtx* self = __koral_vt_ensure_bound();
     __koral_Waiter* w = __koral_waiter_new(self, 0);
+    w->cancellable = 0;
     __koral_rwq_push(rw, w, 1);
     __koral_lock_release(&rw->qlock);
     __koral_waiter_wait_claimed(w);
@@ -3018,8 +3246,8 @@ int32_t __koral_shared_mutex_try_write_lock(void* shared_mutex) {
 // Shared-lock condvar waits: the contract releases the WRITE lock before
 // waiting and re-acquires the WRITE lock afterwards (unchanged from the
 // generation-counter emulation this replaces).
-static int32_t __koral_condvar_wait_shared_inner(void* raw, void* shared_mutex,
-                                                 int64_t budget_ms) {
+static int32_t __koral_condvar_wait_shared_inner(
+    void* raw, void* shared_mutex, int64_t budget_ms, int cancellable) {
     KoralCondvarImpl* cv = (KoralCondvarImpl*)raw;
     if (budget_ms == 0) {
         return 0;
@@ -3027,6 +3255,7 @@ static int32_t __koral_condvar_wait_shared_inner(void* raw, void* shared_mutex,
     __koral_VtCtx* self = __koral_vt_ensure_bound();
     int timed = (budget_ms > 0);
     __koral_Waiter* w = __koral_waiter_new(self, timed);
+    w->cancellable = cancellable;
     __koral_lock_acquire(&cv->qlock);
     __koral_wq_push(&cv->q, w);
     __koral_lock_release(&cv->qlock);
@@ -3038,13 +3267,28 @@ static int32_t __koral_condvar_wait_shared_inner(void* raw, void* shared_mutex,
     }
     __koral_waiter_wait_claimed(w);
     uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
+    if (outcome == 4) {
+        __koral_lock_acquire(&cv->qlock);
+        int removed = __koral_wq_remove(&cv->q, w);
+        __koral_lock_release(&cv->qlock);
+        if (removed) {
+            __koral_waiter_unref(w);
+        }
+    }
     __koral_waiter_unref(w);  // owner ref (atomic)
     __koral_shared_mutex_write_lock(shared_mutex);
+    if (cancellable && __koral_cancel_current_requested()) {
+        return -1;
+    }
     return (outcome == 1) ? 1 : 0;
 }
 
-void __koral_condvar_wait_shared_mutex(void* raw, void* shared_mutex) {
-    (void)__koral_condvar_wait_shared_inner(raw, shared_mutex, -1);
+int32_t __koral_condvar_wait_shared_mutex(void* raw, void* shared_mutex) {
+    return __koral_condvar_wait_shared_inner(raw, shared_mutex, -1, 1);
+}
+
+int32_t __koral_condvar_wait_shared_mutex_unchecked(void* raw, void* shared_mutex) {
+    return __koral_condvar_wait_shared_inner(raw, shared_mutex, -1, 0);
 }
 
 // The shared-lock variant of __koral_condvar_wait_timeout (same contract).
@@ -3053,7 +3297,7 @@ int32_t __koral_condvar_wait_shared_mutex_timeout(void* raw, void* shared_mutex,
     if (budget_ms <= 0) {
         return 0;
     }
-    return __koral_condvar_wait_shared_inner(raw, shared_mutex, budget_ms);
+    return __koral_condvar_wait_shared_inner(raw, shared_mutex, budget_ms, 1);
 }
 
 // ============================================================================
@@ -3156,6 +3400,16 @@ static void __koral_handle_wait(KoralThreadHandle* h) {
         __koral_waiter_wait_claimed(w);
     }
     __koral_lock_acquire(&h->wq_lock);
+    if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) == 4) {
+        __koral_Waiter** slot = (__koral_Waiter**)&h->waiters;
+        while (*slot != NULL && *slot != w) {
+            slot = &(*slot)->next;
+        }
+        if (*slot == w) {
+            *slot = w->next;
+            __koral_waiter_unref(w);
+        }
+    }
     __koral_waiter_unref(w);  // owner ref
     __koral_lock_release(&h->wq_lock);
 }
@@ -3168,6 +3422,10 @@ int32_t __koral_thread_join(uint8_t* handle) {
         return -1;
     }
     __koral_handle_wait(h);
+    if (__atomic_load_n(&h->finished, __ATOMIC_ACQUIRE) == 0 &&
+        __koral_cancel_current_requested()) {
+        return -2;
+    }
     __koral_handle_release(h);
     return 0;
 }
@@ -3199,6 +3457,21 @@ int32_t __koral_thread_try_wait_ms(uint8_t* handle, int64_t ms) {
     __koral_lock_release(&h->wq_lock);
     if (!done) {
         __koral_waiter_wait_claimed(w);
+    }
+    if (__atomic_load_n(&h->finished, __ATOMIC_ACQUIRE) == 0 &&
+        __koral_cancel_current_requested()) {
+        __koral_lock_acquire(&h->wq_lock);
+        __koral_Waiter** slot = (__koral_Waiter**)&h->waiters;
+        while (*slot != NULL && *slot != w) {
+            slot = &(*slot)->next;
+        }
+        if (*slot == w) {
+            *slot = w->next;
+            __koral_waiter_unref(w);
+        }
+        __koral_waiter_unref(w);
+        __koral_lock_release(&h->wq_lock);
+        return -2;
     }
     uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
     __koral_lock_acquire(&h->wq_lock);

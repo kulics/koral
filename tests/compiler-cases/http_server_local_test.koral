@@ -1,7 +1,7 @@
 // EXPECT: http server local ok
 
 using "std" { ... };
-using "std/async" { run_parallel_task };
+using "std/async" { spawn_parallel_task };
 using "std/http" { ... };
 using "std/io" { ByteBuffer, Reader, Writer };
 using "std/json" { JsonDecoder, JsonValue };
@@ -134,9 +134,9 @@ let main(): Int = {
             4096,
         ).with_max_request_body_bytes(4096).with_request_io_timeout(5s).with_keepalive_timeout(
             500ms,
-        ).with_worker_threads(2).with_max_connections(16).with_task_queue_capacity(
-            8,
-        ).with_listen_backlog(32),
+        ).with_worker_threads(2).with_max_connections(16).with_task_queue_capacity(8).with_listen_backlog(
+            32,
+        ),
     ).expect("bind server");
     let addr = server.local_addr().expect("server local address");
     assert(addr.to_string().starts_with("127.0.0.1:"), "local server address");
@@ -145,7 +145,7 @@ let main(): Int = {
     let app_handler = (context: HttpServerRequest) => {
         if context.request().url().path() == "/slow" then {
             slow_handler_entered.store(true);
-            sleep(200ms);
+            let _ = sleep(200ms);
         };
         return server_response(context, logger);
     };
@@ -171,7 +171,7 @@ let main(): Int = {
             HttpResponse.error(HttpStatus.new(UInt16(200)).unwrap(), "any"),
         ),
     ).unwrap();
-    let serving = run_parallel_task(() => server.serve(router.handler()));
+    let serving = spawn_parallel_task(() => server.serve(router.handler()));
 
     let client = HttpClient.new();
     let base = "http://" + addr.to_string();
@@ -345,7 +345,7 @@ let main(): Int = {
         "connection close response",
     );
 
-    let slow_request = run_parallel_task[String](
+    let slow_request = spawn_parallel_task[String](
         () => {
             let slow = HttpClient.new().send_with_timeout(
                 HttpRequest.new(
@@ -362,7 +362,7 @@ let main(): Int = {
         },
     );
     while not slow_handler_entered.load() then {
-        sleep(2ms);
+        let _ = sleep(2ms);
     };
     assert(
         server.shutdown(timeout = 10ms).is_error(),

@@ -76,7 +76,7 @@ Common consumption cases:
 
 - terminal extraction such as `unwrap`, `expect`
 - transforming combinators on ownership-carrying enums such as `Option.map` and `Result.map`
-- linear builders such as `Task.set_name(...).set_stack_size(...).spawn()`
+- linear builders such as `Task.with_name(...).with_stack_size(...).spawn()`
 - explicit ownership-conversion methods with `into_*` naming
 
 Lazy pipeline adapters and terminals are NOT in this list. A `LazyView` is a
@@ -90,6 +90,20 @@ Builder-style APIs need one extra distinction:
 - keep `self` when the builder is intentionally modeled as a linear fluent pipeline whose chained calls conceptually move from one configuration stage to the next
 - on `type mutable`, builders naturally support chaining via the shared handle, so methods that configure and return the same handle are idiomatic
 - on `type`, a builder that needs repeated configuration should use a consuming `self` pipeline if the chaining behavior is part of the public contract
+
+Configuration verbs follow the receiver's semantic category:
+
+- immutable configuration values and fluent builders use `with_*` when the
+  operation returns a replacement/configured value (`HttpClientConfig`, `Task`,
+  `Command`, `UrlBuilder`);
+- already-live resources and mutable domain objects use `set_*` when the call
+  immediately changes observable state (`TcpSocket.set_read_timeout`,
+  `HttpRequest.set_header`);
+- additive/list/DSL builder operations keep action verbs (`arg`, `args`,
+  `add`, `remove`, `clear`, `required`, `repeatable`) rather than adding `with_`.
+
+`with_*` therefore signals configuration, not mutability by itself. It may
+mutate a linear builder handle or return an immutable replacement value.
 
 ### Returned New Values Do Not Consume the Receiver
 

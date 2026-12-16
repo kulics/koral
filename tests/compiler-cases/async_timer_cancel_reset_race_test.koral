@@ -12,15 +12,17 @@ using "std/sync" { ... };
 let main(): Void = {
     let t = Timer.new(30ms);
     let stop = AtomicInt.new(0);
-    let canceller = run_parallel_task(() => {
-        while stop.load() == 0 then {
-            t.cancel();
-            yield_thread();
-        };
-    });
+    let canceller = spawn_parallel_task(
+        () => {
+            while stop.load() == 0 then {
+                t.cancel();
+                yield_thread();
+            };
+        },
+    );
     for i in 0..<300 then {
         t.reset(1ms);
-        t.wait();
+        let _ = t.wait();
     };
     stop.store(1);
     let _ = canceller.wait();
@@ -29,15 +31,17 @@ let main(): Void = {
 
     let tk = Ticker.new(5ms);
     let stop2 = AtomicInt.new(0);
-    let canceller2 = run_parallel_task(() => {
-        while stop2.load() == 0 then {
-            tk.cancel();
-            yield_thread();
-        };
-    });
+    let canceller2 = spawn_parallel_task(
+        () => {
+            while stop2.load() == 0 then {
+                tk.cancel();
+                yield_thread();
+            };
+        },
+    );
     for i in 0..<200 then {
         tk.reset(1ms);
-        tk.wait();
+        let _ = tk.wait();
     };
     stop2.store(1);
     let _ = canceller2.wait();
@@ -52,15 +56,19 @@ let main(): Void = {
         let entered = AtomicInt.new(0);
         let waiters = List[Thread[Void]].new();
         for _ in 0..<3 then {
-            waiters.push(run_parallel_task(() => {
-                entered.fetch_add(1);
-                shared.wait();
-            }));
+            waiters.push(
+                spawn_parallel_task(
+                    () => {
+                        entered.fetch_add(1);
+                        let _ = shared.wait();
+                    },
+                ),
+            );
         };
         while entered.load() != 3 then {
             yield_thread();
         };
-        sleep(10ms);
+        let _ = sleep(10ms);
         shared.reset(1ms);
         for waiter in waiters then {
             let _ = waiter.wait();

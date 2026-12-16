@@ -1,4 +1,4 @@
-// EXPECT: run_parallel_task_ok
+// EXPECT: spawn_parallel_task_ok
 // EXPECT: task_builder_ok
 // EXPECT: thread_id_ok
 // EXPECT: thread_wait_twice_ok
@@ -17,21 +17,22 @@ using "std/time" { ... };
 
 let main(): Void = {
     // ========================================================================
-    // 1. run_parallel_task + wait
+    // 1. spawn_parallel_task + wait
     // ========================================================================
 
-    let t1 = run_parallel_task(() => {});
+    let t1 = spawn_parallel_task(() => {});
     when t1.wait() in {
         .Ok(_) then {},
-        .Error(_) then assert(false, "run_parallel_task wait should succeed"),
+        .Error(_) then assert(false, "spawn_parallel_task wait should succeed"),
     };
-    println("run_parallel_task_ok");
+    println("spawn_parallel_task_ok");
 
     // ========================================================================
-    // 2. Task builder (set_name, set_stack_size)
+    // 2. Task builder (with_name, with_stack_size)
     // ========================================================================
 
-    let t3 = Task.parallel(() => {}).set_name("test-worker").set_stack_size(1048576).spawn();
+    let t3 = Task.parallel(() => {}).with_name("test-worker").with_stack_size(1048576).spawn(
+    );
     when t3.name() in {
         .Some(n) then assert(n == "test-worker", "task builder name"),
         .None() then assert(false, "task builder name should be Some"),
@@ -43,14 +44,14 @@ let main(): Void = {
     // 3. Thread.id, Thread.wait repeated, Thread.detach
     // ========================================================================
 
-    let t4 = run_parallel_task(() => {});
+    let t4 = spawn_parallel_task(() => {});
     assert(t4.id() > 0, "thread id should be positive");
     let _ = t4.wait();
     println("thread_id_ok");
 
     // Thread.wait is idempotent: a second wait() reports the same success
     // without joining again.
-    let t5 = run_parallel_task(() => {});
+    let t5 = spawn_parallel_task(() => {});
     when t5.wait() in {
         .Ok(_) then {},
         .Error(_) then assert(false, "first wait should succeed"),
@@ -62,7 +63,7 @@ let main(): Void = {
     println("thread_wait_twice_ok");
 
     // Thread.detach then wait should return Error
-    let t6 = run_parallel_task(() => {});
+    let t6 = spawn_parallel_task(() => {});
     t6.detach();
     when t6.wait() in {
         .Ok(_) then assert(false, "wait after detach should fail"),
@@ -88,18 +89,18 @@ let main(): Void = {
     // ========================================================================
 
     let t_once = Timer.new(10ms);
-    t_once.wait();
+    let _ = t_once.wait();
     println("timer_once_ok");
 
     let t_fired = Timer.new(10ms);
-    t_fired.wait();
-    t_fired.wait();
+    let _ = t_fired.wait();
+    let _ = t_fired.wait();
     println("timer_cancel_ok");
 
     let t_reset = Timer.new(10ms);
-    t_reset.wait();
+    let _ = t_reset.wait();
     t_reset.reset(10ms);
-    t_reset.wait();
+    let _ = t_reset.wait();
     println("timer_reset_ok");
 
     // ========================================================================
@@ -108,22 +109,24 @@ let main(): Void = {
 
     let tk = Ticker.new(10ms);
     for i in 0..<3 then {
-        tk.wait();
+        let _ = tk.wait();
     };
     println("ticker_ok");
 
     let tk_cancel = Ticker.new(500ms);
-    let th_cancel = run_parallel_task(() => {
-        sleep(20ms);
-        tk_cancel.cancel();
-    });
-    tk_cancel.wait();
+    let th_cancel = spawn_parallel_task(
+        () => {
+            let _ = sleep(20ms);
+            tk_cancel.cancel();
+        },
+    );
+    let _ = tk_cancel.wait();
     let _ = th_cancel.wait();
     println("ticker_cancel_ok");
 
     let tk_reset = Ticker.new(10ms);
-    tk_reset.wait();
+    let _ = tk_reset.wait();
     tk_reset.reset(20ms);
-    tk_reset.wait();
+    let _ = tk_reset.wait();
     println("ticker_reset_ok");
 };

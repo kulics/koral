@@ -6876,6 +6876,7 @@ extension TypeChecker {
         typedArg = try inferTypedExpression(argExpr, expectedType: expectedType)
       }
       typedArg = try coerceLiteral(typedArg, to: expectedType, span: argExpr.span)
+      _ = unifyTypes(expectedType, typedArg.type, bindings: &inferred)
       typedArguments.append(typedArg)
     }
 

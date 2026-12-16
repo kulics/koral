@@ -25,7 +25,9 @@ given TcpSocket: Drop {
     /// Automatically close the socket when TcpSocket is dropped.
     drop(self): Void = {
         if self.sock_fd >= 0 then {
-            unsafe { __koral_socket_close(self.sock_fd) };
+            unsafe {
+                __koral_socket_close(self.sock_fd)
+            };
         };
     };
 };
@@ -40,7 +42,9 @@ given TcpSocket {
         if self.sock_fd < 0 then {
             return Result[Void].Ok({});
         };
-        let result = unsafe { __koral_socket_close(self.sock_fd) };
+        let result = unsafe {
+            __koral_socket_close(self.sock_fd)
+        };
         if result != 0 then {
             return Result[Void].Error(
                 system_error_from_socket(
@@ -60,6 +64,7 @@ given TcpSocket {
     /// Flow: create socket → connect
     /// On any failure, closes the fd and returns Error.
     public connect[T: ToSocketAddr](addr: T): Result[TcpSocket] = {
+        check_cancellation() or return;
         let addr = when addr.to_socket_addr() in {
             .Ok(value) then value,
             .Error(_) then {
@@ -67,8 +72,7 @@ given TcpSocket {
             },
         };
         // Determine address family from SocketAddr
-        let domain: Int32 = if addr.is_ipv4() then af_inet
-        else af_inet6;
+        let domain: Int32 = if addr.is_ipv4() then af_inet else af_inet6;
         let sock_type: Int32 = sock_stream;
         let protocol: Int32 = 0;
         let addr_text = addr.to_string();
@@ -76,23 +80,29 @@ given TcpSocket {
         // Create socket
         let fd = __koral_socket_create(domain, sock_type, protocol);
         if fd < 0 then {
-            return Result[TcpSocket].Error(system_error_from_socket(
-                operation = "create TCP socket",
-                subject = Option[String].Some(addr_text),
-            ));
+            return Result[TcpSocket].Error(
+                system_error_from_socket(
+                    operation = "create TCP socket",
+                    subject = Option[String].Some(addr_text),
+                ),
+            );
         };
 
         // Connect to address
         let addr_bytes = addr.to_sockaddr_bytes();
         let addr_len = UInt32(addr_bytes.count());
-        let connect_result =
-            unsafe { __koral_socket_connect(fd, addr_bytes.elements(), addr_len) };
+        let connect_result = unsafe {
+            __koral_socket_connect(fd, addr_bytes.elements(), addr_len)
+        };
         if connect_result != 0 then {
+            check_cancellation() or return;
             let error = system_error_from_socket(
                 operation = "connect TCP socket",
                 subject = Option[String].Some(addr_text),
             );
-            unsafe { __koral_socket_close(fd) };
+            unsafe {
+                __koral_socket_close(fd)
+            };
             return Result[TcpSocket].Error(error);
         };
 
@@ -109,18 +119,22 @@ given TcpSocket {
         addr: T,
         timeout: Duration =,
     ): Result[Option[TcpSocket]] = {
+        check_cancellation() or return;
         if timeout.as_milliseconds() < 0 then {
-            return Result[Option[TcpSocket]].Error(IoError.other("try_connect negative timeout"));
+            return Result[Option[TcpSocket]].Error(
+                IoError.other("try_connect negative timeout"),
+            );
         };
         let addr = when addr.to_socket_addr() in {
             .Ok(value) then value,
             .Error(_) then {
-                return Result[Option[TcpSocket]].Error(IoError.other("invalid socket address"));
+                return Result[Option[TcpSocket]].Error(
+                    IoError.other("invalid socket address"),
+                );
             },
         };
         // Determine address family from SocketAddr
-        let domain: Int32 = if addr.is_ipv4() then af_inet
-        else af_inet6;
+        let domain: Int32 = if addr.is_ipv4() then af_inet else af_inet6;
         let sock_type: Int32 = sock_stream;
         let protocol: Int32 = 0;
         let addr_text = addr.to_string();
@@ -128,10 +142,12 @@ given TcpSocket {
         // Create socket
         let fd = __koral_socket_create(domain, sock_type, protocol);
         if fd < 0 then {
-            return Result[Option[TcpSocket]].Error(system_error_from_socket(
-                operation = "create TCP socket",
-                subject = Option[String].Some(addr_text),
-            ));
+            return Result[Option[TcpSocket]].Error(
+                system_error_from_socket(
+                    operation = "create TCP socket",
+                    subject = Option[String].Some(addr_text),
+                ),
+            );
         };
 
         // Connect to address under a deadline
@@ -146,11 +162,14 @@ given TcpSocket {
             )
         };
         if connect_result != 0 then {
+            check_cancellation() or return;
             let error = system_error_from_socket(
                 operation = "connect TCP socket",
                 subject = Option[String].Some(addr_text),
             );
-            unsafe { __koral_socket_close(fd) };
+            unsafe {
+                __koral_socket_close(fd)
+            };
             return if connect_result == 1 then {
                 Result[Option[TcpSocket]].Ok(Option[TcpSocket].None())
             } else {
@@ -173,10 +192,12 @@ given TcpSocket {
             __koral_socket_get_keepalive(self.sock_fd, &on)
         };
         if result != 0 then {
-            return Result[Bool].Error(system_error_from_socket(
-                operation = "get TCP keepalive",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Bool].Error(
+                system_error_from_socket(
+                    operation = "get TCP keepalive",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Bool].Ok(on == 1);
     };
@@ -187,10 +208,12 @@ given TcpSocket {
             __koral_socket_set_keepalive(self.sock_fd, if on then 1 else 0)
         };
         return if result == 0 then Result[Void].Ok({})
-        else Result[Void].Error(system_error_from_socket(
-            operation = "set TCP keepalive",
-            subject = Option[String].Some("fd \(self.sock_fd)"),
-        ));
+        else Result[Void].Error(
+            system_error_from_socket(
+                operation = "set TCP keepalive",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ),
+        );
     };
 
     /// The idle time before the first keepalive probe (TCP_KEEPIDLE /
@@ -202,10 +225,12 @@ given TcpSocket {
             __koral_socket_get_keepalive_idle_ms(self.sock_fd, &ms)
         };
         if result != 0 then {
-            return Result[Duration].Error(system_error_from_socket(
-                operation = "get TCP keepalive idle",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Duration].Error(
+                system_error_from_socket(
+                    operation = "get TCP keepalive idle",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Duration].Ok(Duration(ms / 1000, (ms % 1000) * 1_000_000));
     };
@@ -217,10 +242,12 @@ given TcpSocket {
             __koral_socket_set_keepalive_idle_ms(self.sock_fd, idle.as_milliseconds())
         };
         return if result == 0 then Result[Void].Ok({})
-        else Result[Void].Error(system_error_from_socket(
-            operation = "set TCP keepalive idle",
-            subject = Option[String].Some("fd \(self.sock_fd)"),
-        ));
+        else Result[Void].Error(
+            system_error_from_socket(
+                operation = "set TCP keepalive idle",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ),
+        );
     };
 
     /// The interval between keepalive probes (TCP_KEEPINTVL). 粒度同
@@ -231,10 +258,12 @@ given TcpSocket {
             __koral_socket_get_keepalive_interval_ms(self.sock_fd, &ms)
         };
         if result != 0 then {
-            return Result[Duration].Error(system_error_from_socket(
-                operation = "get TCP keepalive interval",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Duration].Error(
+                system_error_from_socket(
+                    operation = "get TCP keepalive interval",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Duration].Ok(Duration(ms / 1000, (ms % 1000) * 1_000_000));
     };
@@ -248,10 +277,12 @@ given TcpSocket {
             )
         };
         return if result == 0 then Result[Void].Ok({})
-        else Result[Void].Error(system_error_from_socket(
-            operation = "set TCP keepalive interval",
-            subject = Option[String].Some("fd \(self.sock_fd)"),
-        ));
+        else Result[Void].Error(
+            system_error_from_socket(
+                operation = "set TCP keepalive interval",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ),
+        );
     };
 
     /// The unanswered-probe count before the connection is declared dead
@@ -262,10 +293,12 @@ given TcpSocket {
             __koral_socket_get_keepalive_count(self.sock_fd, &count)
         };
         if result != 0 then {
-            return Result[Int].Error(system_error_from_socket(
-                operation = "get TCP keepalive count",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Int].Error(
+                system_error_from_socket(
+                    operation = "get TCP keepalive count",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Int].Ok(Int(count));
     };
@@ -277,10 +310,12 @@ given TcpSocket {
             __koral_socket_set_keepalive_count(self.sock_fd, Int32(count))
         };
         return if result == 0 then Result[Void].Ok({})
-        else Result[Void].Error(system_error_from_socket(
-            operation = "set TCP keepalive count",
-            subject = Option[String].Some("fd \(self.sock_fd)"),
-        ));
+        else Result[Void].Error(
+            system_error_from_socket(
+                operation = "set TCP keepalive count",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ),
+        );
     };
 
     // ========================================================================
@@ -291,8 +326,12 @@ given TcpSocket {
     /// platform constants;两个同型 Int 全命名（`level =`/`option =`）防互换。
     /// The result is an owned read-only snapshot of the platform byte value.
     public socket_option(self, level: Int =, option: Int =): Result[[]UInt8] = {
-        let opt_buf = unsafe { alloc_memory[UInt8](256) };
-        defer unsafe { dealloc_memory(opt_buf) };
+        let opt_buf = unsafe {
+            alloc_memory[UInt8](256)
+        };
+        defer unsafe {
+            dealloc_memory(opt_buf)
+        };
         let mutable opt_len: UInt32 = UInt32(256);
         let result = unsafe {
             __koral_socket_getsockopt(
@@ -304,15 +343,19 @@ given TcpSocket {
             )
         };
         if result != 0 then {
-            return Result[[]UInt8].Error(system_error_from_socket(
-                operation = "get socket option",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[[]UInt8].Error(
+                system_error_from_socket(
+                    operation = "get socket option",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         let mutable out = List[UInt8].new();
         let mutable i = 0;
         while i < Int(opt_len) then {
-            out.push(unsafe { (opt_buf + i)[0] });
+            out.push(unsafe {
+                (opt_buf + i)[0]
+            });
             i += 1;
         };
         return Result[[]UInt8].Ok(out.into_slice());
@@ -336,10 +379,12 @@ given TcpSocket {
             )
         };
         return if result == 0 then Result[Void].Ok({})
-        else Result[Void].Error(system_error_from_socket(
-            operation = "set socket option",
-            subject = Option[String].Some("fd \(self.sock_fd)"),
-        ));
+        else Result[Void].Error(
+            system_error_from_socket(
+                operation = "set socket option",
+                subject = Option[String].Some("fd \(self.sock_fd)"),
+            ),
+        );
     };
 
     // ========================================================================
@@ -348,8 +393,12 @@ given TcpSocket {
 
     /// Get the local address of this socket.
     public local_addr(self): Result[SocketAddr] = {
-        let addr_buf = unsafe { alloc_memory[UInt8](128) };
-        defer unsafe { dealloc_memory(addr_buf) };
+        let addr_buf = unsafe {
+            alloc_memory[UInt8](128)
+        };
+        defer unsafe {
+            dealloc_memory(addr_buf)
+        };
         unsafe {
             for i in 0..<128 then {
                 init_memory(addr_buf + i, UInt8(0));
@@ -357,19 +406,24 @@ given TcpSocket {
         };
         let mutable addr_len: UInt32 = UInt32(128);
 
-        let result =
-            unsafe { __koral_socket_getsockname(self.sock_fd, addr_buf, &addr_len) };
+        let result = unsafe {
+            __koral_socket_getsockname(self.sock_fd, addr_buf, &addr_len)
+        };
         if result != 0 then {
-            return Result[SocketAddr].Error(system_error_from_socket(
-                operation = "get TCP local address",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[SocketAddr].Error(
+                system_error_from_socket(
+                    operation = "get TCP local address",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
 
         let actual_len = Int(addr_len);
         let mutable addr_list = List[UInt8].new(capacity = actual_len);
         for j in 0..<actual_len then {
-            addr_list.push(unsafe { addr_buf[j] });
+            addr_list.push(unsafe {
+                addr_buf[j]
+            });
         };
 
         return addr_list.borrow_slice((w) => SocketAddr.from_sockaddr_bytes(w));
@@ -377,8 +431,12 @@ given TcpSocket {
 
     /// Get the peer address of this socket.
     public peer_addr(self): Result[SocketAddr] = {
-        let addr_buf = unsafe { alloc_memory[UInt8](128) };
-        defer unsafe { dealloc_memory(addr_buf) };
+        let addr_buf = unsafe {
+            alloc_memory[UInt8](128)
+        };
+        defer unsafe {
+            dealloc_memory(addr_buf)
+        };
         unsafe {
             for i in 0..<128 then {
                 init_memory(addr_buf + i, UInt8(0));
@@ -386,19 +444,24 @@ given TcpSocket {
         };
         let mutable addr_len: UInt32 = UInt32(128);
 
-        let result =
-            unsafe { __koral_socket_getpeername(self.sock_fd, addr_buf, &addr_len) };
+        let result = unsafe {
+            __koral_socket_getpeername(self.sock_fd, addr_buf, &addr_len)
+        };
         if result != 0 then {
-            return Result[SocketAddr].Error(system_error_from_socket(
-                operation = "get TCP peer address",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[SocketAddr].Error(
+                system_error_from_socket(
+                    operation = "get TCP peer address",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
 
         let actual_len = Int(addr_len);
         let mutable addr_list = List[UInt8].new(capacity = actual_len);
         for j in 0..<actual_len then {
-            addr_list.push(unsafe { addr_buf[j] });
+            addr_list.push(unsafe {
+                addr_buf[j]
+            });
         };
 
         return addr_list.borrow_slice((w) => SocketAddr.from_sockaddr_bytes(w));
@@ -418,7 +481,9 @@ given TcpSocket {
             .Write() then Int32(1),
             .Both() then Int32(2),
         };
-        let result = unsafe { __koral_socket_shutdown(self.sock_fd, how_int) };
+        let result = unsafe {
+            __koral_socket_shutdown(self.sock_fd, how_int)
+        };
         if result != 0 then {
             if is_not_connected_error(socket_error_code()) then {
                 let _ = system_error_from_socket(
@@ -427,10 +492,12 @@ given TcpSocket {
                 );
                 return Result[Void].Ok({});
             };
-            return Result[Void].Error(system_error_from_socket(
-                operation = "shutdown TCP socket",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Void].Error(
+                system_error_from_socket(
+                    operation = "shutdown TCP socket",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -442,8 +509,12 @@ given TcpSocket {
     /// Set TCP_NODELAY option (disable Nagle's algorithm).
     /// level=6 (IPPROTO_TCP), optname=1 (TCP_NODELAY)
     public set_nodelay(self, nodelay: Bool): Result[Void] = {
-        let opt_buf = unsafe { alloc_memory[UInt8](4) };
-        defer unsafe { dealloc_memory(opt_buf) };
+        let opt_buf = unsafe {
+            alloc_memory[UInt8](4)
+        };
+        defer unsafe {
+            dealloc_memory(opt_buf)
+        };
         let value: UInt8 = if nodelay then UInt8(1) else UInt8(0);
         unsafe {
             init_memory(opt_buf + 0, value);
@@ -461,10 +532,12 @@ given TcpSocket {
             )
         };
         if result != 0 then {
-            return Result[Void].Error(system_error_from_socket(
-                operation = "set TCP_NODELAY",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Void].Error(
+                system_error_from_socket(
+                    operation = "set TCP_NODELAY",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -472,8 +545,12 @@ given TcpSocket {
     /// Get TCP_NODELAY option.
     /// level=6 (IPPROTO_TCP), optname=1 (TCP_NODELAY)
     public nodelay(self): Result[Bool] = {
-        let opt_buf = unsafe { alloc_memory[UInt8](4) };
-        defer unsafe { dealloc_memory(opt_buf) };
+        let opt_buf = unsafe {
+            alloc_memory[UInt8](4)
+        };
+        defer unsafe {
+            dealloc_memory(opt_buf)
+        };
         unsafe {
             init_memory(opt_buf + 0, UInt8(0));
             init_memory(opt_buf + 1, UInt8(0));
@@ -491,12 +568,16 @@ given TcpSocket {
             )
         };
         if result != 0 then {
-            return Result[Bool].Error(system_error_from_socket(
-                operation = "get TCP_NODELAY",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Bool].Error(
+                system_error_from_socket(
+                    operation = "get TCP_NODELAY",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
-        let value = unsafe { *opt_buf };
+        let value = unsafe {
+            *opt_buf
+        };
         return Result[Bool].Ok(value != UInt8(0));
     };
 
@@ -510,8 +591,12 @@ given TcpSocket {
     /// Windows, a struct timeval (8 bytes on 32-bit, 16 bytes on 64-bit) elsewhere.
     public set_read_timeout(self, timeout: Option[Duration]): Result[Void] = {
         let opt_len = timeout_option_len(self.sock_fd);
-        let tv_buf = unsafe { alloc_memory[UInt8](16) };
-        defer unsafe { dealloc_memory(tv_buf) };
+        let tv_buf = unsafe {
+            alloc_memory[UInt8](16)
+        };
+        defer unsafe {
+            dealloc_memory(tv_buf)
+        };
         encode_timeout_option(timeout, tv_buf, opt_len);
         let result = unsafe {
             __koral_socket_setsockopt(
@@ -523,10 +608,12 @@ given TcpSocket {
             )
         };
         if result != 0 then {
-            return Result[Void].Error(system_error_from_socket(
-                operation = "set TCP read timeout",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Void].Error(
+                system_error_from_socket(
+                    operation = "set TCP read timeout",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -537,8 +624,12 @@ given TcpSocket {
     /// Windows, a struct timeval (8 bytes on 32-bit, 16 bytes on 64-bit) elsewhere.
     public set_write_timeout(self, timeout: Option[Duration]): Result[Void] = {
         let opt_len = timeout_option_len(self.sock_fd);
-        let tv_buf = unsafe { alloc_memory[UInt8](16) };
-        defer unsafe { dealloc_memory(tv_buf) };
+        let tv_buf = unsafe {
+            alloc_memory[UInt8](16)
+        };
+        defer unsafe {
+            dealloc_memory(tv_buf)
+        };
         encode_timeout_option(timeout, tv_buf, opt_len);
         let result = unsafe {
             __koral_socket_setsockopt(
@@ -550,10 +641,12 @@ given TcpSocket {
             )
         };
         if result != 0 then {
-            return Result[Void].Error(system_error_from_socket(
-                operation = "set TCP write timeout",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Void].Error(
+                system_error_from_socket(
+                    operation = "set TCP write timeout",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Void].Ok({});
     };
@@ -562,8 +655,12 @@ given TcpSocket {
     /// SO_RCVTIMEO: level=1 (SOL_SOCKET), optname=20.
     public read_timeout(self): Result[Option[Duration]] = {
         let opt_len = timeout_option_len(self.sock_fd);
-        let tv_buf = unsafe { alloc_memory[UInt8](16) };
-        defer unsafe { dealloc_memory(tv_buf) };
+        let tv_buf = unsafe {
+            alloc_memory[UInt8](16)
+        };
+        defer unsafe {
+            dealloc_memory(tv_buf)
+        };
         unsafe {
             for i in 0..<16 then {
                 init_memory(tv_buf + i, UInt8(0));
@@ -571,19 +668,15 @@ given TcpSocket {
         };
         let mutable len = opt_len;
         let result = unsafe {
-            __koral_socket_getsockopt(
-                self.sock_fd,
-                sol_socket,
-                so_rcvtimeo,
-                tv_buf,
-                &len,
-            )
+            __koral_socket_getsockopt(self.sock_fd, sol_socket, so_rcvtimeo, tv_buf, &len)
         };
         if result != 0 then {
-            return Result[Option[Duration]].Error(system_error_from_socket(
-                operation = "get TCP read timeout",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Option[Duration]].Error(
+                system_error_from_socket(
+                    operation = "get TCP read timeout",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Option[Duration]].Ok(decode_timeout_option(tv_buf, len));
     };
@@ -592,8 +685,12 @@ given TcpSocket {
     /// SO_SNDTIMEO: level=1 (SOL_SOCKET), optname=21.
     public write_timeout(self): Result[Option[Duration]] = {
         let opt_len = timeout_option_len(self.sock_fd);
-        let tv_buf = unsafe { alloc_memory[UInt8](16) };
-        defer unsafe { dealloc_memory(tv_buf) };
+        let tv_buf = unsafe {
+            alloc_memory[UInt8](16)
+        };
+        defer unsafe {
+            dealloc_memory(tv_buf)
+        };
         unsafe {
             for i in 0..<16 then {
                 init_memory(tv_buf + i, UInt8(0));
@@ -601,19 +698,15 @@ given TcpSocket {
         };
         let mutable len = opt_len;
         let result = unsafe {
-            __koral_socket_getsockopt(
-                self.sock_fd,
-                sol_socket,
-                so_sndtimeo,
-                tv_buf,
-                &len,
-            )
+            __koral_socket_getsockopt(self.sock_fd, sol_socket, so_sndtimeo, tv_buf, &len)
         };
         if result != 0 then {
-            return Result[Option[Duration]].Error(system_error_from_socket(
-                operation = "get TCP write timeout",
-                subject = Option[String].Some("fd \(self.sock_fd)"),
-            ));
+            return Result[Option[Duration]].Error(
+                system_error_from_socket(
+                    operation = "get TCP write timeout",
+                    subject = Option[String].Some("fd \(self.sock_fd)"),
+                ),
+            );
         };
         return Result[Option[Duration]].Ok(decode_timeout_option(tv_buf, len));
     };
@@ -625,7 +718,9 @@ given TcpSocket: Reader {
     /// Reader trait: read bytes into into[range].
     /// Returns Ok(0) on EOF (peer closed connection).
     public read(self, into: []mutable UInt8 =): Result[Int] = {
-        let start = 0;        let end = into.count();
+        check_cancellation() or return;
+        let start = 0;
+        let end = into.count();
         if end <= start then {
             return Result[Int].Ok(0);
         };
@@ -634,6 +729,7 @@ given TcpSocket: Reader {
             __koral_socket_recv(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
         };
         if n < 0 then {
+            check_cancellation() or return;
             let error = system_error_from_socket(
                 operation = "read TCP socket",
                 subject = Option[String].Some("fd \(self.sock_fd)"),
@@ -652,7 +748,9 @@ given TcpSocket: Writer {
 
     /// Writer trait: write bytes from from[range] into the connection.
     public write(self, from: []UInt8 =): Result[Int] = {
-        let start = 0;        let end = from.count();
+        check_cancellation() or return;
+        let start = 0;
+        let end = from.count();
         if end <= start then {
             return Result[Int].Ok(0);
         };
@@ -661,6 +759,7 @@ given TcpSocket: Writer {
             __koral_socket_send(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
         };
         if n < 0 then {
+            check_cancellation() or return;
             let error = system_error_from_socket(
                 operation = "write TCP socket",
                 subject = Option[String].Some("fd \(self.sock_fd)"),

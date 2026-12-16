@@ -1,0 +1,1468 @@
+using "std" { ... };
+using "std/compress" {
+    CompressionError, CompressionErrorKind, CompressionOptions, DecompressionOptions,
+    DeflateDecoder, DeflateEncoder,
+    };
+using "std/io" { ByteBuffer, IoError, Reader, ReaderAt, Writer };
+using "std/os" { Permission };
+using "std/time" { ClockTime, Date, DateTime, TimeZone };
+
+/// ZIP member data representations supported by this module.
+public type sendable ZipCompression {
+    Store(),
+    Deflate(),
+};
+
+/// Metadata for one ZIP member.
+public type sendable ZipEntry(
+    protected entry_name: String,
+    protected entry_kind: ArchiveEntryKind,
+    protected uncomp_size: Int64,
+    protected comp_size: Int64,
+    protected entry_compression: ZipCompression,
+    protected entry_crc: UInt32,
+    protected entry_permissions: Option[Permission],
+    protected entry_modified: Option[DateTime],
+    protected data_offset: Int64,
+    protected entry_flags: Int,
+    protected zip_version: Int,
+);
+
+/// Construct and inspect ZIP members.
+given ZipEntry {
+    /// Create regular-file metadata; `add_*` replaces its byte accounting.
+    public new(name: String): ZipEntry = ZipEntry.file(name, 0);
+
+    /// Create regular-file metadata with a declared size.
+    public file(name: String, size: Int64): ZipEntry = {
+        if size < 0 then {
+            panic("ZipEntry.file: negative size");
+        };
+        return ZipEntry(
+            name,
+            ArchiveEntryKind.RegularFile(),
+            size,
+            0,
+            ZipCompression.Store(),
+            UInt32(0),
+            Option[Permission].None(),
+            Option[DateTime].None(),
+            0,
+            0,
+            20,
+        );
+    };
+
+    /// Create directory metadata.
+    public directory(name: String): ZipEntry =
+        ZipEntry(
+            if name.ends_with("/") then name else name + "/",
+            ArchiveEntryKind.Directory(),
+            0,
+            0,
+            ZipCompression.Store(),
+            UInt32(0),
+            Option[Permission].None(),
+            Option[DateTime].None(),
+            0,
+            0,
+            20,
+        );
+
+    /// Return the UTF-8 member name.
+    public name(self): String = self.entry_name;
+    /// Return the stable member kind.
+    public kind(self): ArchiveEntryKind = self.entry_kind;
+    /// Return the uncompressed byte count.
+    public uncompressed_size(self): Int64 = self.uncomp_size;
+    /// Return the compressed byte count.
+    public compressed_size(self): Int64 = self.comp_size;
+    /// Return Store or raw Deflate compression.
+    public compression(self): ZipCompression = self.entry_compression;
+    /// Return the central-directory CRC32 value.
+    public crc32(self): UInt32 = self.entry_crc;
+    /// Return Unix-style permissions when present.
+    public permissions(self): Option[Permission] = self.entry_permissions;
+    /// Return the modification timestamp when present.
+    public modified_time(self): Option[DateTime] = self.entry_modified;
+
+    /// Check a portable relative name without filesystem access.
+    public has_safe_relative_name(self): Bool =
+        archive_safe_relative_name(self.entry_name);
+
+    /// Return equivalent metadata with Unix-style permissions.
+    public with_permissions(self, value: Permission): ZipEntry =
+        ZipEntry(
+            self.entry_name,
+            self.entry_kind,
+            self.uncomp_size,
+            self.comp_size,
+            self.entry_compression,
+            self.entry_crc,
+            Option[Permission].Some(value),
+            self.entry_modified,
+            self.data_offset,
+            self.entry_flags,
+            self.zip_version,
+        );
+
+    /// Return equivalent metadata with a modification timestamp.
+    public with_modified_time(self, value: DateTime): ZipEntry =
+        ZipEntry(
+            self.entry_name,
+            self.entry_kind,
+            self.uncomp_size,
+            self.comp_size,
+            self.entry_compression,
+            self.entry_crc,
+            self.entry_permissions,
+            Option[DateTime].Some(value),
+            self.data_offset,
+            self.entry_flags,
+            self.zip_version,
+        );
+
+    /// Convert the shared fields to format-independent metadata.
+    public entry(self): ArchiveEntry =
+        ArchiveEntry(
+            self.entry_name,
+            self.entry_kind,
+            self.uncomp_size,
+            self.entry_permissions,
+            self.entry_modified,
+            Option[String].None(),
+        );
+};
+
+/// Random-access ZIP central-directory and entry reader.
+public type mutable ZipReader[R: ReaderAt](
+    protected source: R,
+    protected size: Int64,
+    protected limits: ArchiveReadLimits,
+    protected entries: List[ZipEntry],
+    protected archive_comment: String,
+);
+
+/// Open, inspect, and create independent readers over a ZIP file.
+given[R: ReaderAt] ZipReader[R] {
+    /// Open a ZIP using finite safe defaults.
+    public new(from: R, size: Int64): Result[ZipReader[R]] =
+        ZipReader[R].new_with_limits(from, size, ArchiveReadLimits.new());
+
+    /// Open a ZIP with explicit metadata and member ceilings.
+    public new_with_limits(
+        from: R,
+        size: Int64,
+        limits: ArchiveReadLimits,
+    ): Result[ZipReader[R]] =
+        zip_open[R](from, size, limits);
+
+    /// Return the number of central-directory entries.
+    public count(self): Int = self.entries.count();
+
+    /// Copy the metadata at `index`.
+    public entry(self, index: Int): Result[ZipEntry] = {
+        if index < 0 or index >= self.entries.count() then {
+            return Result[ZipEntry].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "read ZIP entry",
+                    "entry index is out of range",
+                ),
+            );
+        };
+        return Result[ZipEntry].Ok(self.entries[index]);
+    };
+
+    /// Open an independent bounded reader for the entry at `index`.
+    public open_entry(self, index: Int): Result[ZipEntryReader[R]] = {
+        let entry = self.entry(index) or return;
+        return zip_open_entry(self.source, entry, self.size);
+    };
+
+    /// Return the UTF-8 archive comment.
+    public comment(self): String = self.archive_comment;
+};
+
+protected type mutable ZipSectionReader[R: ReaderAt](
+    source: R,
+    start: Int64,
+    length: Int64,
+    mutable position: Int64,
+);
+
+/// Read one bounded byte range through ReaderAt.
+given[R: ReaderAt] ZipSectionReader[R]: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        check_cancellation() or return;
+        if self.position >= self.length or into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let amount = Int(min(Int64(into.count()), self.length - self.position));
+        let n = self.source.read_at(self.start + self.position, into = into[0..<amount]) or return;
+        if n < 0 or n > amount then {
+            panic("ZipSectionReader: ReaderAt returned out-of-range count");
+        };
+        self.position += Int64(n);
+        return Result[Int].Ok(n);
+    };
+};
+
+protected type ZipPayload[R: ReaderAt] {
+    Store(reader: ZipSectionReader[R]),
+    Deflate(decoder: DeflateDecoder[ZipSectionReader[R]]),
+};
+
+/// A bounded payload reader with ZIP CRC and uncompressed-size validation.
+public type mutable ZipEntryReader[R: ReaderAt](
+    protected payload: ZipPayload[R],
+    protected entry_value: ZipEntry,
+    protected crc_table: List[UInt32],
+    protected mutable crc: WrappingUInt32,
+    protected mutable produced: Int64,
+    protected mutable done: Bool,
+    protected mutable failure: Option[ArchiveError],
+);
+
+/// Read and validate a ZIP member payload.
+given[R: ReaderAt] ZipEntryReader[R] {
+    /// Drain the member and validate its size and CRC32.
+    public finish(self): Result[ZipEntry] = {
+        check_cancellation() or return;
+        if self.failure.is_some() then {
+            return Result[ZipEntry].Error(
+                when self.failure in {
+                    .Some(error) then error,
+                    .None() then panic("ZipEntryReader: missing failure"),
+                },
+            );
+        };
+        let buffer = make_bytes(16384);
+        while not self.done then {
+            self.read(into = buffer) or return;
+        };
+        if self.produced != self.entry_value.uncomp_size then {
+            return Result[ZipEntry].Error(
+                self.remember(
+                    archive_error(
+                        ArchiveErrorKind.Checksum(),
+                        "finish ZIP entry",
+                        "uncompressed size does not match central directory",
+                    ),
+                ),
+            );
+        };
+        let actual = UInt32(self.crc ^ WrappingUInt32(0xffffffff));
+        if actual != self.entry_value.entry_crc then {
+            return Result[ZipEntry].Error(
+                self.remember(
+                    archive_error(
+                        ArchiveErrorKind.Checksum(),
+                        "finish ZIP entry",
+                        "CRC32 does not match central directory",
+                    ),
+                ),
+            );
+        };
+        return Result[ZipEntry].Ok(self.entry_value);
+    };
+
+    protected remember(self, error: ArchiveError): ArchiveError = {
+        self.failure = Option[ArchiveError].Some(error);
+        return error;
+    };
+};
+
+/// Stream ZIP payload bytes through the Reader interface.
+given[R: ReaderAt] ZipEntryReader[R]: Reader {
+    /// Read validated payload bytes; `Ok(0)` marks member EOF.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        check_cancellation() or return;
+        if self.failure.is_some() then {
+            return Result[Int].Error(
+                when self.failure in {
+                    .Some(error) then error,
+                    .None() then panic("ZipEntryReader: missing failure"),
+                },
+            );
+        };
+        if self.done or into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n_result = when self.payload in {
+            .Store(reader) then reader.read(into = into),
+            .Deflate(decoder) then decoder.read(into = into),
+        };
+        let n = n_result or let error in {
+            let mutable kind = ArchiveErrorKind.Io();
+            if error is concrete: CompressionError then {
+                kind = when concrete.kind() in {
+                    .Io() then ArchiveErrorKind.Io(),
+                    .Truncated() then ArchiveErrorKind.Truncated(),
+                    .DecodedLimit() then ArchiveErrorKind.LimitExceeded(),
+                    _ then ArchiveErrorKind.InvalidFormat(),
+                };
+            };
+            return Result[Int].Error(
+                self.remember(
+                    archive_wrapped_error(kind, "read ZIP payload", error.message(), error),
+                ),
+            );
+        };
+        if n < 0 or n > into.count() then {
+            panic("ZipEntryReader: Reader returned out-of-range count");
+        };
+        if n == 0 then {
+            self.done = true;
+            return Result[Int].Ok(0);
+        };
+        self.produced += Int64(n);
+        if self.produced > self.entry_value.uncomp_size then {
+            return Result[Int].Error(
+                self.remember(
+                    archive_error(
+                        ArchiveErrorKind.LimitExceeded(),
+                        "read ZIP payload",
+                        "decoded payload exceeds central-directory size",
+                    ),
+                ),
+            );
+        };
+        self.crc = archive_crc_update(self.crc, into[0..<n], self.crc_table);
+        return Result[Int].Ok(n);
+    };
+};
+
+/// A sequential ZIP writer with Store and raw Deflate members.
+public type mutable ZipWriter[W: Writer](
+    protected mutable inner: Option[W],
+    protected mutable position: Int64,
+    protected written_entries: List[ZipEntry],
+    protected mutable finished: Bool,
+    protected mutable failure: Option[ArchiveError],
+);
+
+/// Construct and populate a ZIP archive without requiring seekable output.
+given[W: Writer] ZipWriter[W] {
+    /// Wrap a sequential byte writer.
+    public new(into: W): ZipWriter[W] =
+        ZipWriter[W](
+            Option[W].Some(into),
+            0,
+            List[ZipEntry].new(),
+            false,
+            Option[ArchiveError].None(),
+        );
+
+    protected inner_ref(self): W = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("ZipWriter: inner already taken"),
+    };
+
+    protected remember(self, error: ArchiveError): ArchiveError = {
+        self.failure = Option[ArchiveError].Some(error);
+        return error;
+    };
+
+    protected ensure_open(self, operation: String): Result[Void] = {
+        if self.failure.is_some() then {
+            return Result[Void].Error(
+                when self.failure in {
+                    .Some(error) then error,
+                    .None() then panic("ZipWriter: missing failure"),
+                },
+            );
+        };
+        if self.finished then {
+            return Result[Void].Error(
+                archive_error(
+                    ArchiveErrorKind.Lifecycle(),
+                    operation,
+                    "ZIP writer is finished",
+                ),
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected write_bytes(self, bytes: []UInt8, operation: String): Result[Void] = {
+        self.inner_ref().write_all(from = bytes) or let error in {
+            return Result[Void].Error(self.remember(archive_io_error(operation, error)));
+        };
+        self.position += Int64(bytes.count());
+        return Result[Void].Ok({});
+    };
+
+    /// Read and add one in-memory member with the selected compression.
+    public add_bytes(
+        self,
+        entry: ZipEntry,
+        bytes: []UInt8,
+        compression: ZipCompression = .Deflate(),
+    ): Result[Void] = {
+        let source = ByteBuffer.from_bytes(bytes);
+        return self.add_from_reader(entry, source, compression = compression);
+    };
+
+    /// Stream one Reader into the archive with the selected compression.
+    public add_from_reader[R: Reader](
+        self,
+        entry: ZipEntry,
+        from: R,
+        compression: ZipCompression = .Deflate(),
+    ): Result[Void] = {
+        self.ensure_open("add ZIP entry") or return;
+        let name_bytes = entry.entry_name.as_bytes();
+        if name_bytes.count() == 0 or name_bytes.count() > 65535 then {
+            return Result[Void].Error(
+                self.remember(
+                    archive_error(
+                        ArchiveErrorKind.InvalidFormat(),
+                        "add ZIP entry",
+                        "UTF-8 name length is outside ZIP field range",
+                    ),
+                ),
+            );
+        };
+        for byte in name_bytes then {
+            if byte == 0 then {
+                return Result[Void].Error(
+                    self.remember(
+                        archive_error(
+                            ArchiveErrorKind.InvalidFormat(),
+                            "add ZIP entry",
+                            "entry name contains NUL",
+                        ),
+                    ),
+                );
+            };
+        };
+        let method = when compression in {
+            .Store() then 0,
+            .Deflate() then 8,
+        };
+        let local = zip_make_local_header(entry, method) or return;
+        let local_offset = self.position;
+        self.write_bytes(local.into_slice(), "write ZIP local header") or return;
+        self.write_bytes(name_bytes, "write ZIP entry name") or return;
+
+        let chunk = make_bytes(16384);
+        let table = archive_crc_table();
+        let mutable crc = WrappingUInt32(0xffffffff);
+        let mutable uncomp: Int64 = 0;
+        let mutable comp: Int64 = 0;
+        if compression is .Store() then {
+            while true then {
+                let n = from.read(into = chunk) or let error in {
+                    return Result[Void].Error(
+                        self.remember(archive_io_error("read ZIP input", error)),
+                    );
+                };
+                if n < 0 or n > chunk.count() then {
+                    panic("ZipWriter: Reader returned out-of-range count");
+                };
+                if n == 0 then {
+                    break;
+                };
+                crc = archive_crc_update(crc, chunk[0..<n], table);
+                uncomp += Int64(n);
+                self.write_bytes(chunk[0..<n], "write ZIP payload") or return;
+                comp += Int64(n);
+            };
+        } else {
+            let counter = ZipCountingWriter[W](self.inner_ref(), 0);
+            let encoder = DeflateEncoder[ZipCountingWriter[W]].new(
+                counter,
+                options = CompressionOptions.new(),
+            ) or let error in {
+                return Result[Void].Error(
+                    self.remember(
+                        archive_wrapped_error(
+                            ArchiveErrorKind.Io(),
+                            "create ZIP deflater",
+                            error.message(),
+                            error,
+                        ),
+                    ),
+                );
+            };
+            while true then {
+                let n = from.read(into = chunk) or let error in {
+                    return Result[Void].Error(
+                        self.remember(archive_io_error("read ZIP input", error)),
+                    );
+                };
+                if n < 0 or n > chunk.count() then {
+                    panic("ZipWriter: Reader returned out-of-range count");
+                };
+                if n == 0 then {
+                    break;
+                };
+                crc = archive_crc_update(crc, chunk[0..<n], table);
+                uncomp += Int64(n);
+                encoder.write_all(from = chunk[0..<n]) or let error in {
+                    return Result[Void].Error(
+                        self.remember(
+                            archive_wrapped_error(
+                                ArchiveErrorKind.Io(),
+                                "compress ZIP payload",
+                                error.message(),
+                                error,
+                            ),
+                        ),
+                    );
+                };
+            };
+            let output = encoder.into_inner() or let error in {
+                return Result[Void].Error(
+                    self.remember(
+                        archive_wrapped_error(
+                            ArchiveErrorKind.Io(),
+                            "finish ZIP compression",
+                            error.message(),
+                            error,
+                        ),
+                    ),
+                );
+            };
+            comp = output.count_value;
+            self.position += comp;
+        };
+
+        let actual_crc = UInt32(crc ^ WrappingUInt32(0xffffffff));
+        let descriptor = zip_data_descriptor(actual_crc, comp, uncomp);
+        self.write_bytes(descriptor.into_slice(), "write ZIP data descriptor") or return;
+        let version = if comp > Int64(0xffffffff) or uncomp > Int64(0xffffffff) or local_offset > Int64(
+            0xffffffff,
+        ) then 45 else 20;
+        let actual = ZipEntry(
+            entry.entry_name,
+            entry.entry_kind,
+            uncomp,
+            comp,
+            compression,
+            actual_crc,
+            entry.entry_permissions,
+            entry.entry_modified,
+            local_offset,
+            0x808,
+            version,
+        );
+        self.written_entries.push(actual);
+        return Result[Void].Ok({});
+    };
+
+    /// Write the central directory and end records, then flush.
+    public finish(self): Result[Void] = {
+        check_cancellation() or return;
+        self.ensure_open("finish ZIP archive") or return;
+        let central_offset = self.position;
+        for entry in self.written_entries then {
+            let central = zip_central_directory(entry) or let error in {
+                return Result[Void].Error(
+                    self.remember(
+                        if error is concrete: ArchiveError then concrete
+                        else archive_io_error("write ZIP central directory", error),
+                    ),
+                );
+            };
+            self.write_bytes(central.into_slice(), "write ZIP central directory") or return;
+        };
+        let central_size = self.position - central_offset;
+        let count = self.written_entries.count();
+        if count >= 65535 or central_offset > Int64(0xffffffff) or central_size > Int64(
+            0xffffffff,
+        ) then {
+            let record_offset = self.position;
+            self.write_bytes(
+                zip64_eocd(count, central_size, central_offset).into_slice(),
+                "write ZIP64 end record",
+            ) or return;
+            self.write_bytes(
+                zip64_locator(record_offset).into_slice(),
+                "write ZIP64 locator",
+            ) or return;
+        };
+        let end = zip_eocd(
+            if count >= 65535 then 65535 else count,
+            if central_size > Int64(0xffffffff) then Int64(0xffffffff) else central_size,
+            if central_offset > Int64(0xffffffff) then Int64(0xffffffff)
+            else central_offset,
+        );
+        self.write_bytes(end.into_slice(), "write ZIP end record") or return;
+        self.inner_ref().flush() or let error in {
+            return Result[Void].Error(
+                self.remember(archive_io_error("finish ZIP archive", error)),
+            );
+        };
+        self.finished = true;
+        return Result[Void].Ok({});
+    };
+
+    /// Finish the archive and detach the wrapped writer.
+    public into_inner(self): Result[W] = {
+        self.finish() or return;
+        let inner = self.inner_ref();
+        self.inner = Option[W].None();
+        return Result[W].Ok(inner);
+    };
+};
+
+protected type mutable ZipCountingWriter[W: Writer](
+    inner: W,
+    mutable count_value: Int64,
+);
+
+given[W: Writer] ZipCountingWriter[W]: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        let n = self.inner.write(from = from) or return;
+        if n < 0 or n > from.count() then {
+            panic("ZipCountingWriter: Writer returned out-of-range count");
+        };
+        self.count_value += Int64(n);
+        return Result[Int].Ok(n);
+    };
+    public flush(self): Result[Void] = self.inner.flush();
+};
+
+protected let zip_read_exact_at[R: ReaderAt](
+    source: R,
+    offset: Int64,
+    into: []mutable UInt8,
+    operation: String,
+): Result[Void] = {
+    let mutable at = 0;
+    while at < into.count() then {
+        let n = source.read_at(offset + Int64(at), into = into[at..<into.count()]) or let error in {
+            return Result[Void].Error(archive_io_error(operation, error));
+        };
+        if n < 0 or n > into.count() - at then {
+            panic("ZipReader: ReaderAt returned out-of-range count");
+        };
+        if n == 0 then {
+            return Result[Void].Error(
+                archive_error(
+                    ArchiveErrorKind.Truncated(),
+                    operation,
+                    "byte range ended before the requested length",
+                ),
+            );
+        };
+        at += n;
+    };
+    return Result[Void].Ok({});
+};
+
+protected let zip_u64_le(bytes: []UInt8, at: Int): Result[Int64] = {
+    if bytes[at + 7] > 127 then {
+        return Result[Int64].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "read ZIP64 field",
+                "value exceeds signed Int64 range",
+            ),
+        );
+    };
+    let mutable value: Int64 = 0;
+    let mutable index = 7;
+    while index >= 0 then {
+        value = value * 256 + Int64(bytes[at + index]);
+        index -= 1;
+    };
+    return Result[Int64].Ok(value);
+};
+
+protected let zip_open[R: ReaderAt](
+    source: R,
+    size: Int64,
+    limits: ArchiveReadLimits,
+): Result[ZipReader[R]] = {
+    if size < 22 then {
+        return Result[ZipReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.Truncated(),
+                "open ZIP",
+                "archive is too small to contain an end record",
+            ),
+        );
+    };
+    let scan_size = Int(min(size, 65557));
+    let scan = make_bytes(scan_size);
+    let scan_offset = size - Int64(scan_size);
+    zip_read_exact_at[R](source, scan_offset, scan, "find ZIP end record") or return;
+    let mutable eocd_at = -1;
+    let mutable candidate = scan_size - 22;
+    while candidate >= 0 then {
+        if archive_u32_le(scan, candidate) == UInt32(0x06054b50) and candidate + 22 + archive_u16_le(
+            scan,
+            candidate + 20,
+        ) == scan_size then {
+            eocd_at = candidate;
+            break;
+        };
+        candidate -= 1;
+    };
+    if eocd_at < 0 then {
+        return Result[ZipReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "open ZIP",
+                "end-of-central-directory record was not found",
+            ),
+        );
+    };
+    if archive_u16_le(scan, eocd_at + 4) != 0 or archive_u16_le(scan, eocd_at + 6) != 0 or archive_u16_le(
+        scan,
+        eocd_at + 8,
+    ) != archive_u16_le(scan, eocd_at + 10) then {
+        return Result[ZipReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.UnsupportedFormat(),
+                "open ZIP",
+                "multi-disk ZIP archives are unsupported",
+            ),
+        );
+    };
+    let comment_length = archive_u16_le(scan, eocd_at + 20);
+    let comment = String.from_bytes(scan[eocd_at + 22..<eocd_at + 22 + comment_length]) or else {
+        return Result[ZipReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "open ZIP",
+                "archive comment is not UTF-8",
+            ),
+        );
+    };
+    let mutable entry_count = Int64(archive_u16_le(scan, eocd_at + 10));
+    let mutable central_size = Int64(archive_u32_le(scan, eocd_at + 12));
+    let mutable central_offset = Int64(archive_u32_le(scan, eocd_at + 16));
+    if entry_count == 65535 or central_size == Int64(0xffffffff) or central_offset == Int64(
+        0xffffffff,
+    ) then {
+        let locator_offset = scan_offset + Int64(eocd_at) - 20;
+        if locator_offset < 0 then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.Truncated(),
+                    "open ZIP64",
+                    "missing ZIP64 locator",
+                ),
+            );
+        };
+        let locator = make_bytes(20);
+        zip_read_exact_at[R](source, locator_offset, locator, "read ZIP64 locator") or return;
+        if archive_u32_le(locator, 0) != UInt32(0x07064b50) or archive_u32_le(locator, 4) != UInt32(
+            0,
+        ) or archive_u32_le(locator, 16) != UInt32(1) then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.UnsupportedFormat(),
+                    "open ZIP64",
+                    "invalid or multi-disk ZIP64 locator",
+                ),
+            );
+        };
+        let record_offset = zip_u64_le(locator, 8) or return;
+        let record = make_bytes(56);
+        zip_read_exact_at[R](source, record_offset, record, "read ZIP64 end record") or return;
+        if archive_u32_le(record, 0) != UInt32(0x06064b50) or archive_u32_le(record, 16) != UInt32(
+            0,
+        ) or archive_u32_le(record, 20) != UInt32(0) then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "open ZIP64",
+                    "invalid ZIP64 end record",
+                ),
+            );
+        };
+        let disk_entries = zip_u64_le(record, 24) or return;
+        entry_count = zip_u64_le(record, 32) or return;
+        if disk_entries != entry_count then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.UnsupportedFormat(),
+                    "open ZIP64",
+                    "multi-disk entry counts are unsupported",
+                ),
+            );
+        };
+        central_size = zip_u64_le(record, 40) or return;
+        central_offset = zip_u64_le(record, 48) or return;
+    };
+    if entry_count < 0 or entry_count > Int64(limits.max_entries()) then {
+        return Result[ZipReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.LimitExceeded(),
+                "open ZIP",
+                "entry count limit exceeded",
+            ),
+        );
+    };
+    if central_size < 0 or central_size > Int64(limits.max_header_bytes()) or central_offset < 0 or central_offset > size or central_size > size - central_offset then {
+        return Result[ZipReader[R]].Error(
+            if central_size > Int64(limits.max_header_bytes()) then archive_error(
+                ArchiveErrorKind.LimitExceeded(),
+                "open ZIP",
+                "central-directory byte limit exceeded",
+            )
+            else archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "open ZIP",
+                "central-directory range is invalid",
+            ),
+        );
+    };
+    let entries = List[ZipEntry].new(capacity = Int(entry_count));
+    let mutable at = central_offset;
+    let end = central_offset + central_size;
+    let mutable total_bytes: Int64 = 0;
+    while Int64(entries.count()) < entry_count then {
+        if at < 0 or at > end - 46 then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.Truncated(),
+                    "read ZIP central directory",
+                    "entry header is outside the central-directory range",
+                ),
+            );
+        };
+        let header = make_bytes(46);
+        zip_read_exact_at[R](source, at, header, "read ZIP central-directory header") or return;
+        if archive_u32_le(header, 0) != UInt32(0x02014b50) then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "read ZIP central directory",
+                    "central-directory signature mismatch",
+                ),
+            );
+        };
+        let flags = archive_u16_le(header, 8);
+        if (flags & 1) != 0 then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.Encrypted(),
+                    "read ZIP central directory",
+                    "encrypted entries are unsupported",
+                ),
+            );
+        };
+        let method = archive_u16_le(header, 10);
+        if method != 0 and method != 8 then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.UnsupportedCompression(),
+                    "read ZIP central directory",
+                    "ZIP compression method is unsupported",
+                ),
+            );
+        };
+        let disk_start = archive_u16_le(header, 34);
+        if disk_start != 0 then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.UnsupportedFormat(),
+                    "read ZIP central directory",
+                    "entries stored on another disk are unsupported",
+                ),
+            );
+        };
+        let name_length = archive_u16_le(header, 28);
+        let extra_length = archive_u16_le(header, 30);
+        let comment_length = archive_u16_le(header, 32);
+        let variable_length = name_length + extra_length + comment_length;
+        let next_at = at + Int64(46 + variable_length);
+        if next_at > end then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.Truncated(),
+                    "read ZIP central directory",
+                    "variable fields exceed central-directory size",
+                ),
+            );
+        };
+        let variable = make_bytes(variable_length);
+        zip_read_exact_at[R](source, at + 46, variable, "read ZIP variable fields") or return;
+        let name = String.from_bytes(variable[0..<name_length]) or else {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "read ZIP entry",
+                    "entry name is not valid UTF-8",
+                ),
+            );
+        };
+        let extra = variable[name_length..<name_length + extra_length];
+        let raw_uncomp = Int64(archive_u32_le(header, 24));
+        let raw_comp = Int64(archive_u32_le(header, 20));
+        let raw_offset = Int64(archive_u32_le(header, 42));
+        let parsed = zip_parse_extra(extra, raw_uncomp, raw_comp, raw_offset) or return;
+        let uncomp = parsed.first;
+        let rest = parsed.second;
+        let comp = rest.first;
+        let local_offset = rest.second;
+        if uncomp < 0 or comp < 0 or local_offset < 0 then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "read ZIP entry",
+                    "negative ZIP64 metadata",
+                ),
+            );
+        };
+        if uncomp > limits.max_entry_bytes() then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.LimitExceeded(),
+                    "read ZIP entry",
+                    "entry byte limit exceeded",
+                ),
+            );
+        };
+        if total_bytes > limits.max_total_bytes() - uncomp or uncomp > limits.max_total_bytes(
+        ) then {
+            return Result[ZipReader[R]].Error(
+                archive_error(
+                    ArchiveErrorKind.LimitExceeded(),
+                    "read ZIP entry",
+                    "total byte limit exceeded",
+                ),
+            );
+        };
+        total_bytes += uncomp;
+        let version_made = archive_u16_le(header, 4);
+        let unix_attrs = archive_u32_le(header, 38);
+        let unix_mode = UInt32(unix_attrs >> 16);
+        let kind = zip_entry_kind(name, version_made, unix_mode);
+        let permissions = if (version_made >> 8) == 3 and unix_mode != UInt32(0) then Option[Permission].Some(
+            Permission.from_mode(unix_mode),
+        ) else Option[Permission].None();
+        let modified = when zip_extra_modified(extra) in {
+            .Some(value) then Option[DateTime].Some(value),
+            .None() then zip_dos_modified(
+                archive_u16_le(header, 12),
+                archive_u16_le(header, 14),
+            ),
+        };
+        entries.push(
+            ZipEntry(
+                name,
+                kind,
+                uncomp,
+                comp,
+                if method == 0 then ZipCompression.Store() else ZipCompression.Deflate(),
+                archive_u32_le(header, 16),
+                permissions,
+                modified,
+                local_offset,
+                flags,
+                archive_u16_le(header, 6),
+            ),
+        );
+        at = next_at;
+    };
+    if at != end then {
+        return Result[ZipReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "read ZIP central directory",
+                "entry count does not match directory size",
+            ),
+        );
+    };
+    return Result[ZipReader[R]].Ok(ZipReader[R](source, size, limits, entries, comment));
+};
+
+protected let zip_parse_extra(
+    extra: []UInt8,
+    sentinel_size: Int64,
+    sentinel_compressed: Int64,
+    sentinel_offset: Int64,
+): Result[Pair[Int64, Pair[Int64, Int64]]] = {
+    let mutable size = sentinel_size;
+    let mutable compressed = sentinel_compressed;
+    let mutable offset = sentinel_offset;
+    let mutable at = 0;
+    while at < extra.count() then {
+        if extra.count() - at < 4 then {
+            return Result[Pair[Int64, Pair[Int64, Int64]]].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "read ZIP extra field",
+                    "truncated extra-field header",
+                ),
+            );
+        };
+        let id = archive_u16_le(extra, at);
+        let length = archive_u16_le(extra, at + 2);
+        let start = at + 4;
+        let end = start + length;
+        if end > extra.count() then {
+            return Result[Pair[Int64, Pair[Int64, Int64]]].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "read ZIP extra field",
+                    "extra-field length is out of range",
+                ),
+            );
+        };
+        if id == 1 then {
+            let mutable cursor = start;
+            if sentinel_size == Int64(0xffffffff) then {
+                if cursor + 8 > end then {
+                    return zip_extra_truncated();
+                };
+                size = zip_u64_le(extra, cursor) or return;
+                cursor += 8;
+            };
+            if sentinel_compressed == Int64(0xffffffff) then {
+                if cursor + 8 > end then {
+                    return zip_extra_truncated();
+                };
+                compressed = zip_u64_le(extra, cursor) or return;
+                cursor += 8;
+            };
+            if sentinel_offset == Int64(0xffffffff) then {
+                if cursor + 8 > end then {
+                    return zip_extra_truncated();
+                };
+                offset = zip_u64_le(extra, cursor) or return;
+                cursor += 8;
+            };
+        };
+        at = end;
+    };
+    if size == Int64(0xffffffff) or compressed == Int64(0xffffffff) or offset == Int64(
+        0xffffffff,
+    ) then {
+        return Result[Pair[Int64, Pair[Int64, Int64]]].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "read ZIP64 entry",
+                "required ZIP64 extra values are missing",
+            ),
+        );
+    };
+    return Result[Pair[Int64, Pair[Int64, Int64]]].Ok(
+        Pair[Int64, Pair[Int64, Int64]](size, Pair[Int64, Int64](compressed, offset)),
+    );
+};
+
+protected let zip_extra_truncated(): Result[Pair[Int64, Pair[Int64, Int64]]] =
+    Result[Pair[Int64, Pair[Int64, Int64]]].Error(
+        archive_error(
+            ArchiveErrorKind.InvalidFormat(),
+            "read ZIP64 extra field",
+            "ZIP64 values are truncated",
+        ),
+    );
+
+protected let zip_dos_modified(time: Int, date: Int): Option[DateTime] = {
+    if date == 0 then {
+        return Option[DateTime].None();
+    };
+    let date_result = Date.new(
+        year = 1980 + ((date >> 9) & 127),
+        month = (date >> 5) & 15,
+        day = date & 31,
+    );
+    let time_result = ClockTime.new(
+        hour = (time >> 11) & 31,
+        minute = (time >> 5) & 63,
+        second = (time & 31) * 2,
+    );
+    return when date_result in {
+        .Error(_) then Option[DateTime].None(),
+        .Ok(calendar) then when time_result in {
+            .Error(_) then Option[DateTime].None(),
+            .Ok(clock) then Option[DateTime].Some(
+                DateTime.from_parts(calendar, clock, TimeZone.utc()),
+            ),
+        },
+    };
+};
+
+protected let zip_extra_modified(extra: []UInt8): Option[DateTime] = {
+    let mutable at = 0;
+    while at + 4 <= extra.count() then {
+        let id = archive_u16_le(extra, at);
+        let length = archive_u16_le(extra, at + 2);
+        let end = at + 4 + length;
+        if end > extra.count() then {
+            return Option[DateTime].None();
+        };
+        if id == 0x5455 and length >= 5 and (Int(extra[at + 4]) & 1) != 0 then {
+            let seconds = Int64(archive_u32_le(extra, at + 5));
+            return Option[DateTime].Some(DateTime.from_unix_seconds(seconds));
+        };
+        at = end;
+    };
+    return Option[DateTime].None();
+};
+
+protected let zip_entry_kind(
+    name: String,
+    version_made: Int,
+    unix_mode: UInt32,
+): ArchiveEntryKind = {
+    if (version_made >> 8) == 3 then {
+        let type_bits = UInt32(unix_mode & UInt32(0xf000));
+        if type_bits == UInt32(0xa000) then {
+            return ArchiveEntryKind.Symlink();
+        };
+        if type_bits == UInt32(0x4000) then {
+            return ArchiveEntryKind.Directory();
+        };
+        if type_bits == UInt32(0x8000) then {
+            return ArchiveEntryKind.RegularFile();
+        };
+    };
+    return if name.ends_with("/") then ArchiveEntryKind.Directory()
+    else ArchiveEntryKind.RegularFile();
+};
+
+protected let zip_open_entry[R: ReaderAt](
+    source: R,
+    entry: ZipEntry,
+    archive_size: Int64,
+): Result[ZipEntryReader[R]] = {
+    if entry.data_offset < 0 or entry.data_offset > archive_size - 30 then {
+        return Result[ZipEntryReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.Truncated(),
+                "open ZIP entry",
+                "local header is outside the archive",
+            ),
+        );
+    };
+    let local = make_bytes(30);
+    zip_read_exact_at[R](source, entry.data_offset, local, "read ZIP local header") or return;
+    if archive_u32_le(local, 0) != UInt32(0x04034b50) then {
+        return Result[ZipEntryReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "open ZIP entry",
+                "local-header signature mismatch",
+            ),
+        );
+    };
+    let flags = archive_u16_le(local, 6);
+    let method = archive_u16_le(local, 8);
+    if (flags & 1) != 0 then {
+        return Result[ZipEntryReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.Encrypted(),
+                "open ZIP entry",
+                "encrypted entries are unsupported",
+            ),
+        );
+    };
+    let expected_method = when entry.entry_compression in {
+        .Store() then 0,
+        .Deflate() then 8,
+    };
+    if method != expected_method then {
+        return Result[ZipEntryReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "open ZIP entry",
+                "local and central compression methods differ",
+            ),
+        );
+    };
+    let local_name_length = archive_u16_le(local, 26);
+    let local_extra_length = archive_u16_le(local, 28);
+    let local_name = make_bytes(local_name_length);
+    zip_read_exact_at[R](
+        source,
+        entry.data_offset + 30,
+        local_name,
+        "read ZIP local entry name",
+    ) or return;
+    let decoded_name = String.from_bytes(local_name) or else {
+        return Result[ZipEntryReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "open ZIP entry",
+                "local entry name is not valid UTF-8",
+            ),
+        );
+    };
+    if decoded_name != entry.entry_name then {
+        return Result[ZipEntryReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "open ZIP entry",
+                "local and central entry names differ",
+            ),
+        );
+    };
+    let variable = local_name_length + local_extra_length;
+    let data_offset = entry.data_offset + Int64(30 + variable);
+    if data_offset < 0 or data_offset > archive_size or entry.comp_size > archive_size - data_offset then {
+        return Result[ZipEntryReader[R]].Error(
+            archive_error(
+                ArchiveErrorKind.Truncated(),
+                "open ZIP entry",
+                "compressed byte range is outside the archive",
+            ),
+        );
+    };
+    let section = ZipSectionReader[R](source, data_offset, entry.comp_size, 0);
+    let payload = when entry.entry_compression in {
+        .Store() then ZipPayload[R].Store(section),
+        .Deflate() then {
+            let decoder = DeflateDecoder[ZipSectionReader[R]].new(
+                section,
+                options = DecompressionOptions.new(
+                    max_output_bytes = if entry.uncomp_size > Int64.max_value() then Int.max_value(
+                    ) else Int(entry.uncomp_size),
+                ),
+            ) or let error in {
+                return Result[ZipEntryReader[R]].Error(
+                    archive_wrapped_error(
+                        ArchiveErrorKind.InvalidFormat(),
+                        "open ZIP entry",
+                        error.message(),
+                        error,
+                    ),
+                );
+            };
+            ZipPayload[R].Deflate(decoder)
+        },
+    };
+    return Result[ZipEntryReader[R]].Ok(
+        ZipEntryReader[R](
+            payload,
+            entry,
+            archive_crc_table(),
+            WrappingUInt32(0xffffffff),
+            0,
+            false,
+            Option[ArchiveError].None(),
+        ),
+    );
+};
+
+protected let zip_make_local_header(entry: ZipEntry, method: Int): Result[List[UInt8]] = {
+    let header = make_bytes(30);
+    archive_put_u32_le(header, 0, UInt32(0x04034b50));
+    archive_put_u16_le(header, 4, 45);
+    archive_put_u16_le(header, 6, 0x808);
+    archive_put_u16_le(header, 8, method);
+    let dos = zip_dos_datetime(entry.entry_modified);
+    archive_put_u16_le(header, 10, dos.first);
+    archive_put_u16_le(header, 12, dos.second);
+    archive_put_u16_le(header, 26, entry.entry_name.count());
+    let out = List[UInt8].new(capacity = header.count());
+    out.push_slice(header);
+    return Result[List[UInt8]].Ok(out);
+};
+
+protected let zip_data_descriptor(
+    crc: UInt32,
+    compressed: Int64,
+    uncompressed: Int64,
+): List[UInt8] = {
+    let zip64 = compressed > Int64(0xffffffff) or uncompressed > Int64(0xffffffff);
+    let bytes = make_bytes(if zip64 then 20 else 16);
+    archive_put_u32_le(bytes, 0, UInt32(0x08074b50));
+    archive_put_u32_le(bytes, 4, crc);
+    if zip64 then {
+        zip_put_u64_le(bytes, 8, compressed);
+        zip_put_u64_le(bytes, 16, uncompressed);
+    } else {
+        archive_put_u32_le(bytes, 8, UInt32(compressed));
+        archive_put_u32_le(bytes, 12, UInt32(uncompressed));
+    };
+    return {
+        let out = List[UInt8].new(capacity = bytes.count());
+        out.push_slice(bytes);
+        out
+    };
+};
+
+protected let zip_put_u64_le(bytes: []mutable UInt8, at: Int, value: Int64): Void = {
+    let mutable current = UInt64(value);
+    for index in 0..<8 then {
+        bytes[at + index] = UInt8(current & UInt64(255));
+        current = current >> UInt64(8);
+    };
+};
+
+protected let zip_zip64_extra(entry: ZipEntry): List[UInt8] = {
+    let values = List[UInt8].new();
+    if entry.uncomp_size > Int64(0xffffffff) then {
+        let bytes = make_bytes(8);
+        zip_put_u64_le(bytes, 0, entry.uncomp_size);
+        values.push_slice(bytes);
+    };
+    if entry.comp_size > Int64(0xffffffff) then {
+        let bytes = make_bytes(8);
+        zip_put_u64_le(bytes, 0, entry.comp_size);
+        values.push_slice(bytes);
+    };
+    if entry.data_offset > Int64(0xffffffff) then {
+        let bytes = make_bytes(8);
+        zip_put_u64_le(bytes, 0, entry.data_offset);
+        values.push_slice(bytes);
+    };
+    if values.is_empty() then {
+        return values;
+    };
+    let out = List[UInt8].new();
+    out.push(UInt8(1));
+    out.push(UInt8(0));
+    out.push(UInt8(values.count()));
+    out.push(UInt8(0));
+    out.push_slice(values.into_slice());
+    return out;
+};
+
+protected let zip_central_directory(entry: ZipEntry): Result[List[UInt8]] = {
+    let extra = zip_zip64_extra(entry);
+    when entry.entry_modified in {
+        .Some(value) then {
+            extra.push(UInt8(0x55));
+            extra.push(UInt8(0x54));
+            extra.push(UInt8(5));
+            extra.push(UInt8(0));
+            extra.push(UInt8(1));
+            let timestamp = make_bytes(4);
+            archive_put_u32_le(timestamp, 0, UInt32(value.to_unix_seconds()));
+            extra.push_slice(timestamp);
+        },
+        .None() then {},
+    };
+    let name = entry.entry_name.as_bytes();
+    if name.count() > 65535 or extra.count() > 65535 then {
+        return Result[List[UInt8]].Error(
+            archive_error(
+                ArchiveErrorKind.LimitExceeded(),
+                "write ZIP entry",
+                "central-directory field exceeds 16-bit range",
+            ),
+        );
+    };
+    let bytes = make_bytes(46 + name.count() + extra.count());
+    archive_put_u32_le(bytes, 0, UInt32(0x02014b50));
+    archive_put_u16_le(bytes, 4, (3 << 8) | entry.zip_version);
+    archive_put_u16_le(bytes, 6, entry.zip_version);
+    archive_put_u16_le(bytes, 8, entry.entry_flags);
+    archive_put_u16_le(
+        bytes,
+        10,
+        when entry.entry_compression in {
+            .Store() then 0,
+            .Deflate() then 8,
+        },
+    );
+    let dos = zip_dos_datetime(entry.entry_modified);
+    archive_put_u16_le(bytes, 12, dos.first);
+    archive_put_u16_le(bytes, 14, dos.second);
+    archive_put_u32_le(bytes, 16, entry.entry_crc);
+    archive_put_u32_le(
+        bytes,
+        20,
+        if entry.comp_size > Int64(0xffffffff) then UInt32(0xffffffff)
+        else UInt32(entry.comp_size),
+    );
+    archive_put_u32_le(
+        bytes,
+        24,
+        if entry.uncomp_size > Int64(0xffffffff) then UInt32(0xffffffff)
+        else UInt32(entry.uncomp_size),
+    );
+    archive_put_u16_le(bytes, 28, name.count());
+    archive_put_u16_le(bytes, 30, extra.count());
+    let mode = when entry.entry_permissions in {
+        .Some(value) then value.mode(),
+        .None() then if entry.entry_kind is .Directory() then UInt32(0o755)
+        else UInt32(0o644),
+    };
+    let kind_bits = when entry.entry_kind in {
+        .Directory() then UInt32(0x4000),
+        .Symlink() then UInt32(0xa000),
+        _ then UInt32(0x8000),
+    };
+    archive_put_u32_le(bytes, 38, (kind_bits | mode) << 16);
+    archive_put_u32_le(
+        bytes,
+        42,
+        if entry.data_offset > Int64(0xffffffff) then UInt32(0xffffffff)
+        else UInt32(entry.data_offset),
+    );
+    for index in 0..<name.count() then {
+        bytes[46 + index] = name[index];
+    };
+    for index in 0..<extra.count() then {
+        bytes[46 + name.count() + index] = extra[index];
+    };
+    let out = List[UInt8].new(capacity = bytes.count());
+    out.push_slice(bytes);
+    return Result[List[UInt8]].Ok(out);
+};
+
+protected let zip_dos_datetime(value: Option[DateTime]): Pair[Int, Int] = {
+    return when value in {
+        .None() then Pair[Int, Int](0, 33),
+        .Some(date) then {
+            if date.year() < 1980 or date.year() > 2107 then {
+                Pair[Int, Int](0, 33)
+            } else {
+                let time = ((date.hour() << 11) | (date.minute() << 5) | (date.second() / 2));
+                let day = (((date.year() - 1980) << 9) | (date.month() << 5) | date.day());
+                Pair[Int, Int](time, day)
+            }
+        },
+    };
+};
+
+protected let zip64_eocd(
+    count: Int,
+    central_size: Int64,
+    central_offset: Int64,
+): List[UInt8] = {
+    let bytes = make_bytes(56);
+    archive_put_u32_le(bytes, 0, UInt32(0x06064b50));
+    zip_put_u64_le(bytes, 4, 44);
+    archive_put_u16_le(bytes, 12, 45);
+    archive_put_u16_le(bytes, 14, 45);
+    archive_put_u32_le(bytes, 16, UInt32(0));
+    archive_put_u32_le(bytes, 20, UInt32(0));
+    zip_put_u64_le(bytes, 24, Int64(count));
+    zip_put_u64_le(bytes, 32, Int64(count));
+    zip_put_u64_le(bytes, 40, central_size);
+    zip_put_u64_le(bytes, 48, central_offset);
+    let out = List[UInt8].new(capacity = bytes.count());
+    out.push_slice(bytes);
+    return out;
+};
+
+protected let zip64_locator(offset: Int64): List[UInt8] = {
+    let bytes = make_bytes(20);
+    archive_put_u32_le(bytes, 0, UInt32(0x07064b50));
+    archive_put_u32_le(bytes, 4, UInt32(0));
+    zip_put_u64_le(bytes, 8, offset);
+    archive_put_u32_le(bytes, 16, UInt32(1));
+    let out = List[UInt8].new(capacity = bytes.count());
+    out.push_slice(bytes);
+    return out;
+};
+
+protected let zip_eocd(
+    count: Int,
+    central_size: Int64,
+    central_offset: Int64,
+): List[UInt8] = {
+    let bytes = make_bytes(22);
+    archive_put_u32_le(bytes, 0, UInt32(0x06054b50));
+    archive_put_u16_le(bytes, 8, count);
+    archive_put_u16_le(bytes, 10, count);
+    archive_put_u32_le(bytes, 12, UInt32(central_size));
+    archive_put_u32_le(bytes, 16, UInt32(central_offset));
+    let out = List[UInt8].new(capacity = bytes.count());
+    out.push_slice(bytes);
+    return out;
+};

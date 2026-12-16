@@ -26,7 +26,8 @@ private type unsafe sendable mutable ChannelStorage[T: sendable](
     mutex: Mutex,
     not_empty: MutexCondvar, // notify consumer: new message available
     not_full: MutexCondvar, // notify producer: space available (or hand-off done)
-    mutable queue: Deque[T], // message queue
+    mutable queue: Deque[Pair[Int, T]], // ticketed message queue
+    mutable cancelled_sends: Set[Int],
     capacity: Int, // buffer size; 0 = rendezvous
     mutable sent: Int, // values ever pushed (ticket counter)
     mutable received: Int, // values ever taken
@@ -36,7 +37,9 @@ private type unsafe sendable mutable ChannelStorage[T: sendable](
 );
 
 /// The sending half of a bounded channel; dropping it closes the channel for receivers.
-public type unsafe sendable mutable SendChannel[T: sendable](private channel: ChannelStorage[T]);
+public type unsafe sendable mutable SendChannel[T: sendable](
+    private channel: ChannelStorage[T],
+);
 
 /// Implements `Drop`, closing the send side and waking waiting receivers.
 given[T: sendable] SendChannel[T]: Drop {
@@ -50,7 +53,9 @@ given[T: sendable] SendChannel[T]: Drop {
 };
 
 /// The receiving half of a bounded channel; dropping it closes the channel for senders.
-public type unsafe sendable mutable RecvChannel[T: sendable](private channel: ChannelStorage[T]);
+public type unsafe sendable mutable RecvChannel[T: sendable](
+    private channel: ChannelStorage[T],
+);
 
 /// Implements `Drop`, closing the receive side and waking waiting senders.
 given[T: sendable] RecvChannel[T]: Drop {
@@ -76,10 +81,20 @@ given[T: sendable] SendChannel[T] {
             // exactly this value (the ticket is its FIFO position).
             let ticket = channel.sent;
             channel.sent = channel.sent + 1;
-            channel.queue.push_back(value);
+            channel.queue.push_back(Pair[Int, T](ticket, value));
             channel.not_empty.notify();
             while channel.received <= ticket and not channel.receiver_closed then {
-                channel.not_full.wait();
+                let waited = channel.not_full.wait();
+                if waited is .Error(_) then {
+                    if channel.received <= ticket then {
+                        channel.cancelled_sends.insert(ticket);
+                    };
+                    channel.not_empty.notify_all();
+                    if channel.received <= ticket then {
+                        return waited;
+                    };
+                    return Result[Void].Ok({});
+                };
             };
             if channel.received <= ticket then {
                 // Closed before the hand-off: the value stays queued and is
@@ -89,13 +104,13 @@ given[T: sendable] SendChannel[T] {
             return Result[Void].Ok({});
         };
         while channel.queue.count() >= channel.capacity and not channel.receiver_closed then {
-            channel.not_full.wait();
+            channel.not_full.wait() or return;
         };
         if channel.receiver_closed then {
             return Result[Void].Error("channel closed");
         };
         channel.sent = channel.sent + 1;
-        channel.queue.push_back(value);
+        channel.queue.push_back(Pair[Int, T](channel.sent - 1, value));
         channel.not_empty.notify();
         return Result[Void].Ok({});
     };
@@ -128,11 +143,11 @@ given[T: sendable] SendChannel[T] {
                 if remaining.as_milliseconds() <= 0 then {
                     return Result[Bool].Ok(false);
                 };
-                let _ = channel.not_full.try_wait(timeout = remaining);
+                let _ = channel.not_full.try_wait(timeout = remaining) or return;
             };
         };
         channel.sent = channel.sent + 1;
-        channel.queue.push_back(value);
+        channel.queue.push_back(Pair[Int, T](channel.sent - 1, value));
         channel.not_empty.notify();
         return Result[Bool].Ok(true);
     };
@@ -147,26 +162,34 @@ given[T: sendable] RecvChannel[T] {
         defer channel.mutex.unlock();
         // A Deque keeps the take O(1): the queue is drained one message per
         // recv, and a List's front removal shifts the rest every time.
-        let mutable value_opt = channel.queue.pop_front();
-        while value_opt is .None() and not channel.sender_closed then {
+        while true then {
+            let value_opt = channel.queue.pop_front();
+            if value_opt is .Some(message) then {
+                let ticket = message.first;
+                if channel.cancelled_sends.contains(ticket) then {
+                    channel.cancelled_sends.remove(ticket);
+                    channel.received = ticket + 1;
+                    channel.not_full.notify_all();
+                    continue;
+                };
+                channel.received = ticket + 1;
+                if channel.capacity == 0 then {
+                    channel.not_full.notify_all();
+                } else {
+                    channel.not_full.notify();
+                };
+                return Result[T].Ok(message.second);
+            };
+            if channel.sender_closed then {
+                return Result[T].Error("channel closed");
+            };
             channel.waiting_receivers = channel.waiting_receivers + 1;
             // Announce the parked receiver: a rendezvous try_send only
             // hands its value over once a receiver is waiting.
             channel.not_full.notify_all();
-            channel.not_empty.wait();
+            let waited = channel.not_empty.wait();
             channel.waiting_receivers = channel.waiting_receivers - 1;
-            value_opt = channel.queue.pop_front();
-        };
-        if value_opt is .Some(value) then {
-            channel.received = channel.received + 1;
-            if channel.capacity == 0 then {
-                // Wake every parked sender: the satisfied ticket is not
-                // necessarily the one an arbitrary single wake-up would pick.
-                channel.not_full.notify_all();
-            } else {
-                channel.not_full.notify();
-            };
-            return Result[T].Ok(value);
+            waited or return;
         };
         return Result[T].Error("channel closed");
     };
@@ -181,29 +204,36 @@ given[T: sendable] RecvChannel[T] {
         channel.mutex.lock();
         defer channel.mutex.unlock();
         let deadline = MonoTime.now().add(timeout);
-        let mutable value_opt = channel.queue.pop_front();
-        while value_opt is .None() and not channel.sender_closed then {
+        while true then {
+            let value_opt = channel.queue.pop_front();
+            if value_opt is .Some(message) then {
+                let ticket = message.first;
+                if channel.cancelled_sends.contains(ticket) then {
+                    channel.cancelled_sends.remove(ticket);
+                    channel.received = ticket + 1;
+                    channel.not_full.notify_all();
+                    continue;
+                };
+                channel.received = ticket + 1;
+                if channel.capacity == 0 then {
+                    channel.not_full.notify_all();
+                } else {
+                    channel.not_full.notify();
+                };
+                return Result[Option[T]].Ok(Option[T].Some(message.second));
+            };
+            if channel.sender_closed then {
+                return Result[Option[T]].Error("channel closed");
+            };
             let remaining = MonoTime.now().until(deadline);
             if remaining.as_milliseconds() <= 0 then {
                 return Result[Option[T]].Ok(Option[T].None());
             };
             channel.waiting_receivers = channel.waiting_receivers + 1;
             channel.not_full.notify_all();
-            let _ = channel.not_empty.try_wait(timeout = remaining);
+            let waited = channel.not_empty.try_wait(timeout = remaining);
             channel.waiting_receivers = channel.waiting_receivers - 1;
-            value_opt = channel.queue.pop_front();
-        };
-        if value_opt is .Some(value) then {
-            channel.received = channel.received + 1;
-            if channel.capacity == 0 then {
-                channel.not_full.notify_all();
-            } else {
-                channel.not_full.notify();
-            };
-            return Result[Option[T]].Ok(Option[T].Some(value));
-        };
-        if channel.sender_closed then {
-            return Result[Option[T]].Error("channel closed");
+            let _ = waited or return;
         };
         return Result[Option[T]].Ok(Option[T].None());
     };
@@ -230,7 +260,8 @@ public let make_channel[T: sendable](capacity: Int): Pair[SendChannel[T], RecvCh
         mu,
         not_empty,
         not_full,
-        Deque[T].new(),
+        Deque[Pair[Int, T]].new(),
+        Set[Int].new(),
         capacity,
         0,
         0,

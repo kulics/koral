@@ -9,18 +9,22 @@ using "std/time" { MonoTime };
 // ============================================================================
 // Design: N 个工位（Task.parallel 根体，一工位一线程组）+ 一条全局工作队列
 // （有界通道，满则背压）。工作项 = sendable 闭包，被工位拉取后在其线程组内
-// 以 Task.concurrent 体执行——工作项旅行，执行体不迁移。公共模型仍是
-// 纯 std 组装；内部用 detached concurrent 入口省掉每项 Thread 句柄。
+// 以 Task.concurrent 体执行——工作项旅行，执行体不迁移。每项公开
+// PoolThread completion/cancel 状态；station 本身不拥有业务结果。
 // ============================================================================
 
 // ============================================================================
 // WorkItem —— 一项旅行中的工作
 // ============================================================================
-// sendable 门在 TaskPool.run 的参数类型上；管道内部统一普通闭包
+// sendable 门在 TaskPool.spawn 的参数类型上；管道内部统一普通闭包
 // （sendable→普通逐宽安全），与 Task.spawn 的 wrapper 同型。工作项 = 数据：
 // 不发执行凭证，接受与否就是全部回执。
 /// Sendable contract: TRANSFER —— 工作项随队列单向旅行到某个工位。
-private type unsafe sendable mutable WorkItem(func: () -> Void, name: String);
+private type unsafe sendable mutable WorkItem(
+    func: () -> Void,
+    cancel_queued: () -> Bool,
+    name: String,
+);
 
 let unsafe foreign __koral_atomic_load_iptr(value: *Int): Int;
 let unsafe foreign __koral_atomic_fetch_add_iptr(value: *Int, delta: Int): Int;
@@ -36,12 +40,18 @@ private type unsafe sendable mutable PoolSpinLock(
 given PoolSpinLock {
     new(): PoolSpinLock = {
         let lock = PoolSpinLock(0, 0);
-        unsafe { __koral_spin_init(&lock.held) };
+        unsafe {
+            __koral_spin_init(&lock.held)
+        };
         return lock;
     };
 
-    lock(self): Void = unsafe { __koral_spin_acquire(&self.held) };
-    unlock(self): Void = unsafe { __koral_spin_release(&self.held) };
+    lock(self): Void = unsafe {
+        __koral_spin_acquire(&self.held)
+    };
+    unlock(self): Void = unsafe {
+        __koral_spin_release(&self.held)
+    };
 };
 
 /// One bounded queue for all stations. Queue mutation is a short spin critical
@@ -95,7 +105,7 @@ given TaskQueue {
         };
     };
 
-    send(self, item: WorkItem): Void = {
+    send(self, item: WorkItem): Result[Void] = {
         while true then {
             self.queue_lock.lock();
             if self.items.count() < self.capacity then {
@@ -107,7 +117,7 @@ given TaskQueue {
                     self.not_empty.notify_all();
                     self.wait_mutex.unlock();
                 };
-                return;
+                return Result[Void].Ok({});
             };
             self.queue_lock.unlock();
 
@@ -116,10 +126,15 @@ given TaskQueue {
             let still_full = self.items.count() >= self.capacity;
             self.queue_lock.unlock();
             if still_full then {
-                self.not_full.wait();
+                let waited = self.not_full.wait();
+                if waited is .Error(_) then {
+                    self.wait_mutex.unlock();
+                    return waited;
+                };
             };
             self.wait_mutex.unlock();
         };
+        return Result[Void].Ok({});
     };
 
     try_send(self, item: WorkItem): Bool = {
@@ -167,11 +182,10 @@ given TaskQueue {
 
             self.wait_mutex.lock();
             self.queue_lock.lock();
-            let should_wait = self.items.count() == 0 and
-                (not self.closed or self.active_submissions > 0);
+            let should_wait = self.items.count() == 0 and (not self.closed or self.active_submissions > 0);
             self.queue_lock.unlock();
             if should_wait then {
-                self.not_empty.wait();
+                self.not_empty.wait_unchecked();
             };
             self.wait_mutex.unlock();
         };
@@ -185,6 +199,22 @@ given TaskQueue {
         self.wait_mutex.lock();
         self.not_empty.notify_all();
         self.wait_mutex.unlock();
+    };
+
+    cancel_pending(self): Int = {
+        self.queue_lock.lock();
+        let items = List[WorkItem].new();
+        for item in self.items then {
+            items.push(item);
+        };
+        self.queue_lock.unlock();
+        let mutable count = 0;
+        for item in items then {
+            if item.cancel_queued() then {
+                count += 1;
+            };
+        };
+        return count;
     };
 };
 
@@ -201,7 +231,9 @@ private type unsafe sendable mutable WorkTracker(
 
 given WorkTracker {
     enter(self): Void = {
-        let _ = unsafe { __koral_atomic_fetch_add_iptr(&self.pending, 1) };
+        let _ = unsafe {
+            __koral_atomic_fetch_add_iptr(&self.pending, 1)
+        };
     };
 
     leave(self): Void = {
@@ -221,8 +253,10 @@ given WorkTracker {
 
     wait_drained(self): Void = {
         self.mu.lock();
-        while unsafe { __koral_atomic_load_iptr(&self.pending) } > 0 then {
-            self.cv.wait();
+        while unsafe {
+            __koral_atomic_load_iptr(&self.pending)
+        } > 0 then {
+            self.cv.wait_unchecked();
         };
         self.mu.unlock();
     };
@@ -241,6 +275,176 @@ given BatchCompletion {
             self.tracker.leave_many(self.size);
         };
     };
+};
+
+private let pool_thread_queued(): Int = 0;
+private let pool_thread_running(): Int = 1;
+private let pool_thread_completed(): Int = 2;
+private let pool_thread_cancelled(): Int = 3;
+
+private type unsafe sendable mutable PoolThreadStorage[T: sendable](
+    private mutex: Mutex,
+    private changed: MutexCondvar,
+    private mutable state: Int,
+    private completion: ThreadCompletion[T],
+    private cancellation: CancellationState,
+);
+
+given[T: sendable] PoolThreadStorage[T] {
+    private new(): PoolThreadStorage[T] = {
+        let mutex = Mutex.new();
+        return PoolThreadStorage[T](
+            mutex,
+            mutex.new_condvar(),
+            pool_thread_queued(),
+            ThreadCompletion[T].new(),
+            CancellationState.new(),
+        );
+    };
+
+    private begin_running(self): Bool = {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if self.state == pool_thread_queued() and self.cancellation.requested() then {
+            self.state = pool_thread_cancelled();
+            self.changed.notify_all();
+        };
+        if self.state != pool_thread_queued() then {
+            return false;
+        };
+        self.state = pool_thread_running();
+        return true;
+    };
+
+    private publish(self, f: () -> T): Void = {
+        self.completion.publish(Option[T].Some(f()));
+        self.mutex.lock();
+        self.state = pool_thread_completed();
+        self.changed.notify_all();
+        self.mutex.unlock();
+    };
+
+    private cancel(self, reason: CancellationReason = .Requested()): Bool = {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if self.state == pool_thread_completed() or self.state == pool_thread_cancelled() then {
+            return false;
+        };
+        if self.cancellation.requested() then {
+            if self.state == pool_thread_queued() then {
+                self.state = pool_thread_cancelled();
+                self.changed.notify_all();
+            };
+            return false;
+        };
+        self.cancellation.request(reason = reason);
+        if self.state == pool_thread_queued() then {
+            self.state = pool_thread_cancelled();
+            self.changed.notify_all();
+        };
+        return true;
+    };
+
+    private wait(self): Result[T] = {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while self.state != pool_thread_completed() and self.state != pool_thread_cancelled(
+        ) then {
+            if self.state == pool_thread_queued() and self.cancellation.requested() then {
+                self.state = pool_thread_cancelled();
+                self.changed.notify_all();
+                break;
+            };
+            self.changed.wait() or return;
+        };
+        return if self.state == pool_thread_completed() then Result[T].Ok(
+            self.completion.take_replay(),
+        )
+        else Result[T].Error(
+            CancellationError.new(self.cancellation.reason().unwrap_or(.Requested())),
+        );
+    };
+
+    private try_wait(self, timeout: Duration): Result[Option[T]] = {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        let deadline = MonoTime.now().add(timeout);
+        while self.state != pool_thread_completed() and self.state != pool_thread_cancelled(
+        ) then {
+            if self.state == pool_thread_queued() and self.cancellation.requested() then {
+                self.state = pool_thread_cancelled();
+                self.changed.notify_all();
+                break;
+            };
+            let remaining = MonoTime.now().until(deadline);
+            if remaining.as_milliseconds() <= 0 then {
+                return Result[Option[T]].Ok(Option[T].None());
+            };
+            let woke = self.changed.try_wait(timeout = remaining) or return;
+            if not woke then {
+                return Result[Option[T]].Ok(Option[T].None());
+            };
+        };
+        return if self.state == pool_thread_completed() then Result[Option[T]].Ok(
+            Option[T].Some(self.completion.take_replay()),
+        )
+        else Result[Option[T]].Error(
+            CancellationError.new(self.cancellation.reason().unwrap_or(.Requested())),
+        );
+    };
+};
+
+/// A cancellable, typed completion handle for one TaskPool work item.
+public type unsafe sendable mutable PoolThread[T: sendable](
+    private storage: PoolThreadStorage[T],
+);
+
+/// Cancel, inspect, and await one submitted pool work item.
+given[T: sendable] PoolThread[T] {
+    /// Request cancellation; queued work is guaranteed not to start.
+    public cancel(self): Bool = self.storage.cancel();
+
+    /// Request deadline cancellation after `timeout`.
+    public cancel_after(self, timeout: Duration): Bool = {
+        if self.cancellation_requested() then {
+            return false;
+        };
+        if timeout < Duration.zero() then {
+            panic("PoolThread.cancel_after: negative duration");
+        };
+        let storage = self.storage;
+        let _ = Task.parallel(
+            () => {
+                when sleep(timeout) in {
+                    .Ok(_) then {
+                        let _ = storage.cancel(reason = .DeadlineExceeded());
+                    },
+                    .Error(_) then {},
+                };
+            },
+        ).spawn();
+        return true;
+    };
+
+    /// Return whether this work item has received cancellation.
+    public cancellation_requested(self): Bool = self.storage.cancellation.requested();
+
+    /// Return this work item's first cancellation reason, if any.
+    public cancellation_reason(self): Option[CancellationReason] =
+        self.storage.cancellation.reason();
+
+    /// Wait for a typed result, or cancellation of queued work.
+    public wait(self): Result[T] = self.storage.wait();
+
+    /// Wait up to `timeout` for a result or queued-work cancellation.
+    public try_wait(self, timeout: Duration = 0ms): Result[Option[T]] =
+        self.storage.try_wait(timeout);
+};
+
+/// Dropping a pool handle detaches ownership without cancelling work.
+given[T: sendable] PoolThread[T]: Drop {
+    /// Release the handle while leaving submitted work running.
+    drop(self): Void = {};
 };
 
 // ============================================================================
@@ -270,8 +474,9 @@ given TaskPoolError {
     public closed(): TaskPoolError = TaskPoolError(TaskPoolErrorValue.Closed());
 
     /// Construct a worker-join failure while preserving its cause.
-    public worker_wait_failed(cause: Error): TaskPoolError =
-        TaskPoolError(TaskPoolErrorValue.WorkerWaitFailed(cause));
+    public worker_wait_failed(cause: Error): TaskPoolError = TaskPoolError(
+        TaskPoolErrorValue.WorkerWaitFailed(cause),
+    );
 
     /// Return the stable failure classification.
     public kind(self): TaskPoolErrorKind = when self.value in {
@@ -302,7 +507,7 @@ given TaskPoolError: Error {
 /// 执行——拉取式派发即负载均衡。挂起不占线程：工作项阻塞于 IO/锁/定时器
 /// 时，同工位其它工作项继续跑。等完成走现成件：批次 = LatchGate，单件/
 /// 结果 = 闭包自捕获通道。
-/// Sendable contract: CROSS-THREAD SHARED —— run/close/wait 跨线程调用惯用
+/// Sendable contract: CROSS-THREAD SHARED —— spawn/close/wait 跨线程调用惯用
 /// 且安全；内部状态自同步（队列短自旋锁、原子在途计数、工位
 /// 句柄各自幂等）。
 public type unsafe sendable mutable TaskPool(
@@ -314,10 +519,10 @@ public type unsafe sendable mutable TaskPool(
 );
 
 /// 建池、提交工作项、收口与收尾：kind = 工位（new 时定死），工作项 = sendable
-/// 闭包（run 的参数类型是门）。
+/// 闭包（spawn 的参数类型是门）。
 given TaskPool {
     /// 建池：`workers` 条工位线程常驻（池的固定成本，文档写死）；工作队列
-    /// 容量 `capacity`（满则 run 挂起 = 背压）。`item_stack_size` = 工作项
+    /// 容量 `capacity`（满则 spawn 挂起 = 背压）。`item_stack_size` = 工作项
     /// 栈（并发密度的旋钮），0 = 统一默认 8MB——IO 型处理体可调 256KB–1MB
     /// 走更密的并发；`worker_stack_size` = 工位栈，0 = 统一默认。低于 64KB
     /// 下限钳到下限；workers / capacity 非正或栈长为负时 panic。小栈工作项
@@ -326,12 +531,12 @@ given TaskPool {
     ///
     /// `capacity` 只限定等待入队的有界队列深度，不是「最多多少项在途」：
     /// 工位拉走后，已派发/运行/挂起的工作项不再占队列位。需要限制某项资源的
-    /// 在途工作数时，在 `run` 前独立申请 Semaphore 许可；提交失败须同步
+    /// 在途工作数时，在 `spawn` 前独立申请 Semaphore 许可；提交失败须同步
     /// 归还，工作项末尾正常归还：
     /// ```koral
     /// let permits = Semaphore.new(8);
-    /// permits.acquire();
-    /// when pool.run(() => {
+    /// let _ = permits.acquire();
+    /// when pool.spawn(() => {
     ///     defer permits.release();
     ///     use_resource();
     /// }) in {
@@ -358,11 +563,7 @@ given TaskPool {
 
         let queue = TaskQueue.new(capacity);
         let mu = Mutex.new();
-        let tracker = WorkTracker(
-            mu,
-            mu.new_condvar(),
-            0,
-        );
+        let tracker = WorkTracker(mu, mu.new_condvar(), 0);
 
         let handles = List[Thread[Void]].new();
         let mutable i = 0;
@@ -379,58 +580,91 @@ given TaskPool {
             i = i + 1;
         };
 
-        return TaskPool(
-            queue,
-            name,
-            tracker,
-            handles,
-            workers,
-        );
+        return TaskPool(queue, name, tracker, handles, workers);
     };
 
-    /// 提交工作项（纯入队）：Ok = 已接受排队，Err = 池已 close。闭包是
-    /// sendable（工作项跨线程组旅行 = 跨界四条路之「闭包捕获」，既有
-    /// sendable 门原样适用）。不发执行凭证、不等派发——工作项 = 数据，
-    /// 接受与否就是全部回执；阻塞契约只剩「队列满则挂起（背压）」。
-    /// 工作项之间无序：跨工位真并行、同工位串行交错；单项不重复执行。
-    /// 在工作项内提交工作项（fan-out）合法。等完成走现成件：批次 =
-    /// LatchGate（每项 unlatch + 主方 wait），单件/结果 = 闭包自捕获通道
-    /// （send 发生在计算完成后，recv 到即完成信号——结果本来就要走通道，
-    /// 零额外仪式）。阻塞契约与 Task.concurrent 同款：工作项做不可挂起的
-    /// 阻塞（同步 IO / DNS / foreign 长调用）拖住该工位整组。
-    public run(self, f: sendable () -> Void, name: String = ""): Result[Void] = {
-        let item = WorkItem(f, name);
-        self.tracker.enter();
-        if not self.queue.begin_submission() then {
-            self.tracker.leave();
-            return Result[Void].Error(TaskPoolError.closed());
+    /// Submit one typed work item and return its cancellable completion handle.
+    public spawn[T: sendable](
+        self,
+        f: sendable () -> T,
+        name: String = "",
+    ): Result[PoolThread[T]] = {
+        let storage = PoolThreadStorage[T].new();
+        let run: () -> Void = () => {
+            storage.cancellation.bind();
+            defer storage.cancellation.unbind();
+            if storage.begin_running() then {
+                storage.publish(f);
+            };
         };
-        self.queue.send(item);
-        self.queue.end_submission();
-        return Result[Void].Ok({});
-    };
-
-    /// 非阻塞提交工作项：队列有位且池未 close 时返回 true；队列满或池已
-    /// close 时返回 false。与 run 共用 close 线性化点：先登记 active
-    /// submission，再于锁外入队；已登记提交即使随后 close 也照常完成，
-    /// 满队列或关闭前未登记的项回滚 WorkTracker。
-    public try_run(self, f: sendable () -> Void, name: String = ""): Bool = {
-        let item = WorkItem(f, name);
+        let cancel_queued: () -> Bool = () => storage.cancel();
+        let item = WorkItem(run, cancel_queued, name);
         self.tracker.enter();
         if not self.queue.begin_submission() then {
             self.tracker.leave();
-            return false;
+            let _ = storage.cancel();
+            return Result[PoolThread[T]].Error(TaskPoolError.closed());
+        };
+        let sent = self.queue.send(item);
+        self.queue.end_submission();
+        when sent in {
+            .Ok(_) then Result[PoolThread[T]].Ok(PoolThread[T](storage)),
+            .Error(error) then {
+                self.tracker.leave();
+                let _ = storage.cancel();
+                Result[PoolThread[T]].Error(error)
+            },
+        }
+    };
+
+    /// Non-blocking typed submission. Queue full returns Ok(None), while a
+    /// closed pool remains an Error.
+    public try_spawn[T: sendable](
+        self,
+        f: sendable () -> T,
+        name: String = "",
+    ): Result[Option[PoolThread[T]]] = {
+        let storage = PoolThreadStorage[T].new();
+        let run: () -> Void = () => {
+            storage.cancellation.bind();
+            defer storage.cancellation.unbind();
+            if storage.begin_running() then {
+                storage.publish(f);
+            };
+        };
+        let cancel_queued: () -> Bool = () => storage.cancel();
+        let item = WorkItem(run, cancel_queued, name);
+        self.tracker.enter();
+        if not self.queue.begin_submission() then {
+            self.tracker.leave();
+            let _ = storage.cancel();
+            return Result[Option[PoolThread[T]]].Error(TaskPoolError.closed());
         };
         let accepted = self.queue.try_send(item);
         self.queue.end_submission();
         if not accepted then {
             self.tracker.leave();
+            let _ = storage.cancel();
+            return Result[Option[PoolThread[T]]].Ok(Option[PoolThread[T]].None());
         };
-        return accepted;
+        return Result[Option[PoolThread[T]]].Ok(
+            Option[PoolThread[T]].Some(PoolThread[T](storage)),
+        );
+    };
+
+    /// Submit and wait for one typed work item.
+    public run[T: sendable](self, f: sendable () -> T, name: String = ""): Result[T] = {
+        let thread = self.spawn(f, name = name) or return;
+        return thread.wait();
+    };
+
+    /// Cancel every item that is still queued.
+    public cancel_pending(self): Int = {
+        return self.queue.cancel_pending();
     };
 
     /// 停止接收新工作项（幂等、线程安全）；已登记的提交和已入队项照常
-    /// 排干执行。此后 run 返回 Err、try_run 返回 false。
+    /// 排干执行。此后 spawn/try_spawn 拒绝新工作。
     public close(self): Void = {
         self.queue.close();
     };
@@ -438,7 +672,7 @@ given TaskPool {
     /// 阻塞到池终止：全部工作项跑完 + 全部工位线程退出。幂等、跨线程安全。
     /// 终止以 close 为前提——未 close 调用即挂到别处 close 为止；在本池
     /// 工作项内调用 = 自等待死锁（契约：禁止）。批次级「等这批跑完」用
-    /// LatchGate / 捕获通道（见 run 的契约），不走这里。
+    /// LatchGate / PoolThread handle，不走这里。
     public wait(self): Result[Void] = {
         let mutable outcome = Result[Void].Ok({});
         let mutable i = 0;
@@ -466,8 +700,12 @@ given TaskPool {
         let mutable i = 0;
         while i < self.handles.count() then {
             let remaining = MonoTime.now().until(deadline);
-            let completed = self.handles.get(i).unwrap()
-                .try_wait(timeout = remaining).unwrap();
+            let completed = when self.handles.get(i).unwrap().try_wait(
+                timeout = remaining,
+            ) in {
+                .Ok(value) then value,
+                .Error(_) then return false,
+            };
             if completed is .None() then {
                 return false;
             };
@@ -504,17 +742,16 @@ private let station_loop(
     pool_name: String,
     item_stack_size: Int,
 ): Void = {
+    let station_cancellation = CancellationState.root();
+    station_cancellation.bind();
+    defer station_cancellation.unbind();
     // Small enough to preserve bounded cooperative dispatch, large enough to
     // amortize the global queue lock across one station's cold spawn burst.
     let batch_limit = 16;
     let batch = Deque[WorkItem].new(capacity = batch_limit);
     while queue.recv_batch(batch, batch_limit) then {
         let batch_size = batch.count();
-        let completion = BatchCompletion(
-            tracker,
-            batch_size,
-            batch_size,
-        );
+        let completion = BatchCompletion(tracker, batch_size, batch_size);
         while batch.count() > 0 then {
             let item = batch.pop_front().unwrap();
             let func = item.func;
@@ -573,7 +810,7 @@ private let spawn_station(
     stack_size: Int,
 ): Thread[Void] = {
     if stack_size != 0 then {
-        return Task.parallel(f).set_name(name).set_stack_size(stack_size).spawn();
+        return Task.parallel(f).with_name(name).with_stack_size(stack_size).spawn();
     };
-    return Task.parallel(f).set_name(name).spawn();
+    return Task.parallel(f).with_name(name).spawn();
 };

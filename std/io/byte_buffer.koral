@@ -85,7 +85,10 @@ given ByteBuffer {
         if self.block.len == 0 then {
             return "";
         };
-        let result = String.from_utf8_ptr_unchecked(self.block.elements(), self.block.len);
+        let result = String.from_utf8_ptr_unchecked(
+            self.block.elements(),
+            self.block.len,
+        );
         self.block.len = 0;
         self.cursor = 0;
         return result;
@@ -100,7 +103,9 @@ given ByteBuffer {
     public into_list(self): List[UInt8] = unsafe {
         let out = make_byte_list(self.block.len);
         if self.block.len > 0 then {
-            copy_memory(out.borrow_mut_ptr(), self.block.elements(), UInt(self.block.len));
+            copy_memory(out.borrow_mut_ptr(), self.block.elements(), UInt(
+                self.block.len,
+            ));
         };
         self.block.len = 0;
         self.cursor = 0;
@@ -117,7 +122,9 @@ given ByteBuffer {
         };
         return when String.from_utf8_ptr(self.block.elements(), self.block.len) in {
             .Ok(s) then Result[String].Ok(s),
-            .Error(_) then Result[String].Error("ByteBuffer.try_to_string: invalid UTF-8"),
+            .Error(_) then Result[String].Error(
+                "ByteBuffer.try_to_string: invalid UTF-8",
+            ),
         };
     };
 
@@ -137,7 +144,9 @@ given ByteBuffer {
     public to_list(self): List[UInt8] = unsafe {
         let out = make_byte_list(self.block.len);
         if self.block.len > 0 then {
-            copy_memory(out.borrow_mut_ptr(), self.block.elements(), UInt(self.block.len));
+            copy_memory(out.borrow_mut_ptr(), self.block.elements(), UInt(
+                self.block.len,
+            ));
         };
         return out;
     };
@@ -179,11 +188,7 @@ given ByteBuffer {
 
     /// Append `count` bytes from a raw buffer and advance the cursor to the end.
     /// The caller must keep `from` valid for the duration of the call.
-    public unsafe append_from_ptr(
-        self,
-        from: *UInt8,
-        count: Int,
-    ): Void = unsafe {
+    public unsafe append_from_ptr(self, from: *UInt8, count: Int): Void = unsafe {
         if count < 0 then {
             panic("ByteBuffer append_from_ptr negative count");
         };
@@ -211,7 +216,6 @@ given ByteBuffer {
     private unlock(self): Void = {
         self.lock_depth = self.lock_depth - 1;
     };
-
 
     private with_locked[R: Any](self, body: () -> R): R = {
         self.lock();
@@ -247,7 +251,10 @@ given ByteBuffer {
         // 移出式交接（同 List.into_frozen_list）：零 retain。
         let block = take_memory[Block[UInt8]](&self.block as *mutable Block[UInt8]);
         let len = block.len;
-        init_memory[Block[UInt8]](&self.block as *mutable Block[UInt8], empty_block[UInt8]());
+        init_memory[Block[UInt8]](
+            &self.block as *mutable Block[UInt8],
+            empty_block[UInt8](),
+        );
         self.cursor = 0;
         return MutSlice[UInt8](block, 0, len);
     };
@@ -258,7 +265,8 @@ given ByteBuffer: Reader {
 
     /// Read bytes at the cursor into `into[span]`, returning the count read and stopping at the end of the buffer.
     public read(self, into: []mutable UInt8 =): Result[Int] = {
-        let start = 0;        let end = into.count();
+        let start = 0;
+        let end = into.count();
         if end <= start then {
             return Result[Int].Ok(0);
         };
@@ -280,6 +288,25 @@ given ByteBuffer: Reader {
     };
 };
 
+/// Random-access reads over the accumulated byte content.
+given ByteBuffer: ReaderAt {
+    /// Read from `offset` without moving the buffer's shared cursor.
+    public read_at(self, offset: Int64, into: []mutable UInt8 =): Result[Int] = {
+        if offset < 0 then {
+            return .Error(IoError.other("ByteBuffer.read_at negative offset"));
+        };
+        if offset >= Int64(self.block.len) or into.count() == 0 then {
+            return .Ok(0);
+        };
+        let start = Int(offset);
+        let count = min(into.count(), self.block.len - start);
+        unsafe {
+            copy_memory(into.elements(), self.block.elements() + start, UInt(count));
+        };
+        return .Ok(count);
+    };
+};
+
 /// Implements `Writer`, writing at the buffer's cursor and growing the buffer as needed.
 given ByteBuffer: Writer {
 
@@ -290,7 +317,8 @@ given ByteBuffer: Writer {
         if self.lock_depth != 0 then {
             panic_modified_during("write");
         };
-        let start = 0;        let end = from.count();
+        let start = 0;
+        let end = from.count();
         if end <= start then {
             return Result[Int].Ok(0);
         };
@@ -300,7 +328,13 @@ given ByteBuffer: Writer {
         let write_end = write_start + n;
         let new_len = if write_end > self.block.len then write_end else self.block.len;
         self.ensure_capacity(new_len);
-        unsafe { copy_memory(self.block.elements() + write_start, from.elements() + start, UInt(n)) };
+        unsafe {
+            copy_memory(
+                self.block.elements() + write_start,
+                from.elements() + start,
+                UInt(n),
+            )
+        };
         self.block.len = new_len;
         self.cursor = write_end;
         return Result[Int].Ok(n);
@@ -332,14 +366,18 @@ given ByteBuffer: Seeker {
                 if offset < 0 then {
                     if offset < 0 - base then {
                         return Result[Int64].Error(
-                            IoError.other("invalid seek to negative or out-of-range offset"),
+                            IoError.other(
+                                "invalid seek to negative or out-of-range offset",
+                            ),
                         );
                     };
                     target = base + offset;
                 } else {
                     if offset > len - base then {
                         return Result[Int64].Error(
-                            IoError.other("invalid seek to negative or out-of-range offset"),
+                            IoError.other(
+                                "invalid seek to negative or out-of-range offset",
+                            ),
                         );
                     };
                     target = base + offset;

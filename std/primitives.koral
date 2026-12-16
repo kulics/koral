@@ -100,7 +100,11 @@ public let unsafe intrinsic move_memory[T: Any](
 /// equal to, or after `b`; the magnitude is unspecified. For element types
 /// holding managed handles the comparison sees handle bits, not pointed-to
 /// data.
-public let unsafe intrinsic compare_memory[T: Any](a: *T, b: *T, count: UInt): Int;
+public let unsafe intrinsic compare_memory[T: Any](
+    a: *T,
+    b: *T,
+    count: UInt,
+): Int;
 
 // ============================================================================
 // SECTION 3: Pointer Operations
@@ -125,7 +129,7 @@ public let unsafe intrinsic take_memory[T: Any](p: *mutable T): T;
 /// Returns 0 on success, non-zero on failure.
 /// The closure is passed by value to the C runtime which invokes and releases
 /// it. The sendable gate lives on the public constructors (Task.parallel /
-/// run_parallel_task); the plumbing here is type-erased.
+/// spawn_parallel_task); the plumbing here is type-erased.
 protected let intrinsic spawn_parallel(
     out_handle: *mutable *mutable UInt8,
     out_tid: *mutable UInt64,
@@ -137,7 +141,7 @@ protected let intrinsic spawn_parallel(
 /// (Task.concurrent's runtime face). Bodies never migrate; the returned handle
 /// joins/try_waits by parking. Stack policy, failure contract and closure
 /// passing are identical to spawn_parallel. The non-sendable-capture gate
-/// lives on the public constructors (Task.concurrent / run_concurrent_task).
+/// lives on the public constructors (Task.concurrent / spawn_concurrent_task).
 /// Internal callers that pass `null` for both output pointers get a detached
 /// body with no join handle; it is reclaimed by the group loop at completion.
 protected let intrinsic spawn_concurrent(
@@ -172,14 +176,18 @@ given Float32 {
     public to_bits(self): UInt32 = {
         let slot = self;
         let mutable bits: UInt32 = 0;
-        unsafe { copy_memory[UInt8](&mutable bits as *mutable UInt8, &slot as *UInt8, 4) };
+        unsafe {
+            copy_memory[UInt8](&mutable bits as *mutable UInt8, &slot as *UInt8, 4)
+        };
         return bits;
     };
     /// Builds a `Float32` from a raw IEEE 754 bit pattern.
     public from_bits(bits: UInt32): Float32 = {
         let src = bits;
         let mutable out: Float32 = 0.0;
-        unsafe { copy_memory[UInt8](&mutable out as *mutable UInt8, &src as *UInt8, 4) };
+        unsafe {
+            copy_memory[UInt8](&mutable out as *mutable UInt8, &src as *UInt8, 4)
+        };
         return out;
     };
 };
@@ -190,14 +198,18 @@ given Float64 {
     public to_bits(self): UInt64 = {
         let slot = self;
         let mutable bits: UInt64 = 0;
-        unsafe { copy_memory[UInt8](&mutable bits as *mutable UInt8, &slot as *UInt8, 8) };
+        unsafe {
+            copy_memory[UInt8](&mutable bits as *mutable UInt8, &slot as *UInt8, 8)
+        };
         return bits;
     };
     /// Builds a `Float64` from a raw IEEE 754 bit pattern.
     public from_bits(bits: UInt64): Float64 = {
         let src = bits;
         let mutable out: Float64 = 0.0;
-        unsafe { copy_memory[UInt8](&mutable out as *mutable UInt8, &src as *UInt8, 8) };
+        unsafe {
+            copy_memory[UInt8](&mutable out as *mutable UInt8, &src as *UInt8, 8)
+        };
         return out;
     };
 };
@@ -330,8 +342,8 @@ given Float32 {
 // 在本模块声明，这里直接使用。）
 
 /// One lowercase hex digit for a nibble value 0..15.
-private let f64_hex_digit(n: UInt64): UInt8 =
-    if n < UInt64(10) then UInt8(48 + n) else UInt8(97 + n - UInt64(10));
+private let f64_hex_digit(n: UInt64): UInt8 = if n < UInt64(10) then UInt8(48 + n)
+else UInt8(97 + n - UInt64(10));
 
 /// Is `c` an ASCII hex digit?
 private let f64_is_hex(c: UInt8): Bool =
@@ -369,9 +381,7 @@ given Float64 {
         let biased = Int((bits >> 52) & 2047);
         let frac = bits & 4503599627370495;
         if biased == 2047 then {
-            return if frac != 0 then "NaN"
-            else if sign then "-Inf"
-            else "Inf";
+            return if frac != 0 then "NaN" else if sign then "-Inf" else "Inf";
         };
         let prefix = if sign then "-0x" else "0x";
         if biased == 0 and frac == 0 then {
@@ -427,7 +437,9 @@ given Float64 {
             return Result[Float64].Ok(Float64.nan());
         };
         if i + 2 > len or t[i] != '0' or (t[i + 1] != 'x' and t[i + 1] != 'X') then {
-            return Result[Float64].Error("Float64.from_hex_float: expected 0x hex float");
+            return Result[Float64].Error(
+                "Float64.from_hex_float: expected 0x hex float",
+            );
         };
         i += 2;
         let int_start = i;
@@ -448,7 +460,9 @@ given Float64 {
             return Result[Float64].Error("Float64.from_hex_float: no mantissa digits");
         };
         if i >= len or (t[i] != 'p' and t[i] != 'P') then {
-            return Result[Float64].Error("Float64.from_hex_float: expected binary exponent");
+            return Result[Float64].Error(
+                "Float64.from_hex_float: expected binary exponent",
+            );
         };
         i += 1;
         if i < len and (t[i] == '+' or t[i] == '-') then {
@@ -459,14 +473,18 @@ given Float64 {
             i += 1;
         };
         if i == exp_start then {
-            return Result[Float64].Error("Float64.from_hex_float: missing exponent digits");
+            return Result[Float64].Error(
+                "Float64.from_hex_float: missing exponent digits",
+            );
         };
         if i != len then {
             return Result[Float64].Error("Float64.from_hex_float: trailing characters");
         };
         // The scan accepted the whole literal, so `t` is exactly a valid hex
         // float; strtod supplies correct rounding and keeps the sign of -0.0.
-        let v = unsafe { __koral_parse_float64(t.borrow_ptr(), UInt(t.count())) };
+        let v = unsafe {
+            __koral_parse_float64(t.borrow_ptr(), UInt(t.count()))
+        };
         if not v.is_finite() then {
             return Result[Float64].Error("Float64.from_hex_float: overflow");
         };

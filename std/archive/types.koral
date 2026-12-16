@@ -1,0 +1,309 @@
+using "std" { ... };
+using "std/os" { Permission };
+using "std/time" { DateTime };
+
+/// The stable kind of an archived filesystem entry.
+public type sendable ArchiveEntryKind {
+    RegularFile(),
+    Directory(),
+    Symlink(),
+    HardLink(),
+    Other(),
+};
+
+/// Stable archive failure classifications.
+public type sendable ArchiveErrorKind {
+    InvalidFormat(),
+    Truncated(),
+    Checksum(),
+    UnsupportedFormat(),
+    UnsupportedCompression(),
+    Encrypted(),
+    LimitExceeded(),
+    Lifecycle(),
+    Io(),
+};
+
+/// A tar/ZIP failure carrying a stable category and optional underlying error.
+public type sendable ArchiveError(
+    protected _kind: ArchiveErrorKind,
+    protected _operation: String,
+    protected _detail: String,
+    protected _source: Option[Error],
+);
+
+/// Expose archive failures through the standard error interface.
+given ArchiveError: Error {
+    /// Return the operation followed by the format- or I/O-specific detail.
+    public message(self): String = self._operation + ": " + self._detail;
+    /// Return the wrapped underlying error, when one exists.
+    public source(self): Option[Error] = self._source;
+};
+
+/// Inspect archive failure categories and diagnostics.
+given ArchiveError {
+    /// Return the stable failure classification.
+    public kind(self): ArchiveErrorKind = self._kind;
+    /// Return the operation that detected the failure.
+    public operation(self): String = self._operation;
+    /// Return the format-specific diagnostic detail.
+    public detail(self): String = self._detail;
+};
+
+/// Metadata shared by archive formats.
+public type sendable ArchiveEntry(
+    protected entry_name: String,
+    protected entry_kind: ArchiveEntryKind,
+    protected entry_size: Int64,
+    protected entry_permissions: Option[Permission],
+    protected entry_modified: Option[DateTime],
+    protected entry_link_target: Option[String],
+);
+
+/// Construct and inspect format-independent archive metadata.
+given ArchiveEntry {
+    /// Create regular-file metadata.
+    public file(name: String, size: Int64): ArchiveEntry =
+        ArchiveEntry(
+            name,
+            ArchiveEntryKind.RegularFile(),
+            size,
+            Option[Permission].None(),
+            Option[DateTime].None(),
+            Option[String].None(),
+        );
+
+    /// Create directory metadata.
+    public directory(name: String): ArchiveEntry =
+        ArchiveEntry(
+            name,
+            ArchiveEntryKind.Directory(),
+            0,
+            Option[Permission].None(),
+            Option[DateTime].None(),
+            Option[String].None(),
+        );
+
+    /// Return the archived relative name.
+    public name(self): String = self.entry_name;
+    /// Return the entry's stable kind.
+    public kind(self): ArchiveEntryKind = self.entry_kind;
+    /// Return the uncompressed payload size.
+    public size(self): Int64 = self.entry_size;
+    /// Return Unix-style permissions when supplied by the archive.
+    public permissions(self): Option[Permission] = self.entry_permissions;
+    /// Return the modification timestamp when supplied by the archive.
+    public modified_time(self): Option[DateTime] = self.entry_modified;
+    /// Return a symlink or hardlink target when present.
+    public link_target(self): Option[String] = self.entry_link_target;
+
+    /// Check a portable relative archive name without touching the filesystem.
+    public has_safe_relative_name(self): Bool =
+        archive_safe_relative_name(self.entry_name);
+
+    /// Return equivalent metadata with Unix-style permissions.
+    public with_permissions(self, value: Permission): ArchiveEntry =
+        ArchiveEntry(
+            self.entry_name,
+            self.entry_kind,
+            self.entry_size,
+            Option[Permission].Some(value),
+            self.entry_modified,
+            self.entry_link_target,
+        );
+
+    /// Return equivalent metadata with a modification timestamp.
+    public with_modified_time(self, value: DateTime): ArchiveEntry =
+        ArchiveEntry(
+            self.entry_name,
+            self.entry_kind,
+            self.entry_size,
+            self.entry_permissions,
+            Option[DateTime].Some(value),
+            self.entry_link_target,
+        );
+};
+
+/// Finite defaults used while reading untrusted tar and ZIP metadata.
+public type sendable ArchiveReadLimits(
+    protected entries_limit: Int,
+    protected entry_bytes_limit: Int64,
+    protected total_bytes_limit: Int64,
+    protected header_bytes_limit: Int,
+);
+
+/// Construct safe archive limits and derive stricter immutable policies.
+given ArchiveReadLimits {
+    /// Use safe finite defaults suitable for general archive inspection.
+    public new(): ArchiveReadLimits = ArchiveReadLimits(100000, 4294967296, 16106127360, 1048576);
+
+    /// Return the maximum number of entries accepted in one archive.
+    public max_entries(self): Int = self.entries_limit;
+    /// Return the maximum uncompressed bytes accepted per entry.
+    public max_entry_bytes(self): Int64 = self.entry_bytes_limit;
+    /// Return the maximum total uncompressed bytes accepted across entries.
+    public max_total_bytes(self): Int64 = self.total_bytes_limit;
+    /// Return the maximum aggregate metadata/header bytes accepted.
+    public max_header_bytes(self): Int = self.header_bytes_limit;
+
+    /// Return equivalent limits with the supplied non-negative entry ceiling.
+    public with_max_entries(self, count: Int): ArchiveReadLimits = {
+        if count < 0 then {
+            panic("ArchiveReadLimits.with_max_entries: negative limit");
+        };
+        return ArchiveReadLimits(
+            count,
+            self.entry_bytes_limit,
+            self.total_bytes_limit,
+            self.header_bytes_limit,
+        );
+    };
+
+    /// Return equivalent limits with the supplied per-entry byte ceiling.
+    public with_max_entry_bytes(self, bytes: Int64): ArchiveReadLimits = {
+        if bytes < 0 then {
+            panic("ArchiveReadLimits.with_max_entry_bytes: negative limit");
+        };
+        return ArchiveReadLimits(
+            self.entries_limit,
+            bytes,
+            self.total_bytes_limit,
+            self.header_bytes_limit,
+        );
+    };
+
+    /// Return equivalent limits with the supplied total byte ceiling.
+    public with_max_total_bytes(self, bytes: Int64): ArchiveReadLimits = {
+        if bytes < 0 then {
+            panic("ArchiveReadLimits.with_max_total_bytes: negative limit");
+        };
+        return ArchiveReadLimits(
+            self.entries_limit,
+            self.entry_bytes_limit,
+            bytes,
+            self.header_bytes_limit,
+        );
+    };
+
+    /// Return equivalent limits with the supplied metadata byte ceiling.
+    public with_max_header_bytes(self, bytes: Int): ArchiveReadLimits = {
+        if bytes < 0 then {
+            panic("ArchiveReadLimits.with_max_header_bytes: negative limit");
+        };
+        return ArchiveReadLimits(
+            self.entries_limit,
+            self.entry_bytes_limit,
+            self.total_bytes_limit,
+            bytes,
+        );
+    };
+};
+
+protected let archive_error(
+    kind: ArchiveErrorKind,
+    operation: String,
+    detail: String,
+): ArchiveError =
+    ArchiveError(kind, operation, detail, Option[Error].None());
+
+protected let archive_io_error(operation: String, error: Error): ArchiveError =
+    ArchiveError(
+        ArchiveErrorKind.Io(),
+        operation,
+        error.message(),
+        Option[Error].Some(error),
+    );
+
+protected let archive_wrapped_error(
+    kind: ArchiveErrorKind,
+    operation: String,
+    detail: String,
+    error: Error,
+): ArchiveError =
+    ArchiveError(kind, operation, detail, Option[Error].Some(error));
+
+protected let archive_safe_relative_name(name: String): Bool = {
+    if name.count() == 0 or name.count() > 1048576 then {
+        return false;
+    };
+    let bytes = name.as_bytes();
+    if bytes[0] == 47 then {
+        return false;
+    };
+    let mutable component_start = 0;
+    for index in 0..<bytes.count() then {
+        let byte = bytes[index];
+        if byte == 0 or byte == 92 or byte == 58 then {
+            return false;
+        };
+        if byte == 47 then {
+            if index == component_start then {
+                return false;
+            };
+            let length = index - component_start;
+            if (length == 1 and bytes[component_start] == 46) or (length == 2 and bytes[
+                component_start
+            ] == 46 and bytes[component_start + 1] == 46) then {
+                return false;
+            };
+            component_start = index + 1;
+        };
+    };
+    let length = bytes.count() - component_start;
+    if length == 0 then {
+        return true;
+    };
+    if (length == 1 and bytes[component_start] == 46) or (length == 2 and bytes[
+        component_start
+    ] == 46 and bytes[component_start + 1] == 46) then {
+        return false;
+    };
+    return true;
+};
+
+protected let archive_crc_table(): List[UInt32] = {
+    let table = List[UInt32].new(capacity = 256);
+    for value in 0..<256 then {
+        let mutable crc = WrappingUInt32(value);
+        for _ in 0..<8 then {
+            crc = if (UInt32(crc) & UInt32(1)) != UInt32(0) then (crc >> 1) ^ WrappingUInt32(
+                0xedb88320,
+            ) else crc >> 1;
+        };
+        table.push(UInt32(crc));
+    };
+    return table;
+};
+
+protected let archive_crc_update(
+    state: WrappingUInt32,
+    bytes: []UInt8,
+    table: List[UInt32],
+): WrappingUInt32 = {
+    let mutable crc = state;
+    for byte in bytes then {
+        let index = Int(UInt32(crc ^ WrappingUInt32(UInt32(byte))) & UInt32(255));
+        crc = (crc >> 8) ^ WrappingUInt32(table[index]);
+    };
+    return crc;
+};
+
+protected let archive_u32_le(bytes: []UInt8, at: Int): UInt32 =
+    UInt32(bytes[at]) | (UInt32(bytes[at + 1]) << 8) | (UInt32(bytes[at + 2]) << 16) | (UInt32(
+        bytes[at + 3],
+    ) << 24);
+
+protected let archive_u16_le(bytes: []UInt8, at: Int): Int =
+    Int(bytes[at]) | (Int(bytes[at + 1]) << 8);
+
+protected let archive_put_u16_le(bytes: []mutable UInt8, at: Int, value: Int): Void = {
+    bytes[at] = UInt8(value & 255);
+    bytes[at + 1] = UInt8((value >> 8) & 255);
+};
+
+protected let archive_put_u32_le(bytes: []mutable UInt8, at: Int, value: UInt32): Void = {
+    bytes[at] = UInt8(value & UInt32(255));
+    bytes[at + 1] = UInt8((value >> 8) & UInt32(255));
+    bytes[at + 2] = UInt8((value >> 16) & UInt32(255));
+    bytes[at + 3] = UInt8((value >> 24) & UInt32(255));
+};

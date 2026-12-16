@@ -4,6 +4,7 @@
 // EXPECT: task_result_flatten_ok
 // EXPECT: task_try_result_ok
 // EXPECT: task_result_multi_wait_ok
+// EXPECT: task_run_result_ok
 
 using "std/async" { ... };
 using "std/sync" { AtomicInt };
@@ -22,10 +23,7 @@ let main(): Void = {
     println("task_result_replay_ok");
 
     let concurrent = Task.concurrent(() => "concurrent-result").spawn();
-    assert(
-        concurrent.wait().unwrap() == "concurrent-result",
-        "concurrent result",
-    );
+    assert(concurrent.wait().unwrap() == "concurrent-result", "concurrent result");
     println("task_concurrent_result_ok");
 
     let fallible = Task.parallel(() => Result[Int].Ok(7)).spawn();
@@ -34,7 +32,7 @@ let main(): Void = {
     println("task_result_flatten_ok");
 
     let delayed = Task.parallel(() => {
-        sleep(80ms);
+        let _ = sleep(80ms);
         return 9;
     }).spawn();
     assert(
@@ -49,18 +47,22 @@ let main(): Void = {
     println("task_try_result_ok");
 
     let shared = Task.parallel(() => {
-        sleep(50ms);
+        let _ = sleep(50ms);
         return 13;
     }).spawn();
     let observed = AtomicInt.new(0);
     let waiters = List[Thread[Void]].new();
     for i in 0..<8 then {
         let waiter = shared;
-        waiters.push(run_parallel_task(() => {
-            if waiter.wait().unwrap() == 13 then {
-                observed.fetch_add(1);
-            };
-        }));
+        waiters.push(
+            spawn_parallel_task(
+                () => {
+                    if waiter.wait().unwrap() == 13 then {
+                        observed.fetch_add(1);
+                    };
+                },
+            ),
+        );
     };
     for i in 0..<waiters.count() then {
         waiters.get(i).unwrap().wait().unwrap();
@@ -68,4 +70,9 @@ let main(): Void = {
     assert(observed.load() == 8, "all waiters replay result");
     assert(shared.wait().unwrap() == 13, "producer handle still replays result");
     println("task_result_multi_wait_ok");
+
+    assert(Task.parallel(() => 21).run().unwrap() == 21, "Task.run result");
+    assert(run_parallel_task(() => 34).unwrap() == 34, "parallel run shortcut");
+    assert(run_concurrent_task(() => 55).unwrap() == 55, "concurrent run shortcut");
+    println("task_run_result_ok");
 };

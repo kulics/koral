@@ -114,21 +114,21 @@ given UrlBuilder {
     /// Start from a snapshot of an existing URL or relative reference.
     public from_url(url: Url): UrlBuilder;
     /// Set the serialized scheme text.
-    public set_scheme(self, scheme: String): UrlBuilder;
+    public with_scheme(self, scheme: String): UrlBuilder;
     /// Remove the scheme.
     public clear_scheme(self): UrlBuilder;
     /// Set explicit authority presence and contents.
-    public set_authority(self, authority: UrlAuthority): UrlBuilder;
+    public with_authority(self, authority: UrlAuthority): UrlBuilder;
     /// Remove the authority delimiter and all authority components.
     public clear_authority(self): UrlBuilder;
     /// Set the serialized path component.
-    public set_path(self, path: String): UrlBuilder;
+    public with_path(self, path: String): UrlBuilder;
     /// Set an explicit serialized query, including `Some("")`.
-    public set_query(self, query: String): UrlBuilder;
+    public with_query(self, query: String): UrlBuilder;
     /// Remove the query delimiter and contents.
     public clear_query(self): UrlBuilder;
     /// Set an explicit serialized fragment, including `Some("")`.
-    public set_fragment(self, fragment: String): UrlBuilder;
+    public with_fragment(self, fragment: String): UrlBuilder;
     /// Remove the fragment delimiter and contents.
     public clear_fragment(self): UrlBuilder;
     /// Validate the accumulated components and produce an immutable URL.

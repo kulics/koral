@@ -2183,8 +2183,8 @@ type unsafe sendable SharedReader(inner: Reader);
 
 | 检查点 | 规则 |
 |---|---|
-| `Task.parallel` / `run_parallel_task` / `TaskPool` 提交 | 闭包是 `sendable () -> Void`；非 `sendable` 捕获在任务形成处拒绝 |
-| `Task.concurrent` / `run_concurrent_task` | 不跨 OS 线程——普通闭包留在当前线程组，可以捕获线程内状态 |
+| `Task.parallel` / `spawn_parallel_task` / `TaskPool` 提交 | 闭包是 `sendable () -> Void`；非 `sendable` 捕获在任务形成处拒绝 |
+| `Task.concurrent` / `spawn_concurrent_task` | 不跨 OS 线程——普通闭包留在当前线程组，可以捕获线程内状态 |
 | 闭包形成 | `sendable` 函数类型只收 `sendable` 捕获 |
 | 共享对象字段 | 安全 `sendable` 形态在声明处验证每个字段 |
 | 全局量 | 类型必须是 `sendable`；`let mutable` 全局的槽位按变量上锁（见[对象锁](#对象锁)） |
@@ -2302,7 +2302,7 @@ let main(): Void = {
     let frozen = source.to_frozen_list();
 
     let (sender, receiver) = make_channel[FrozenList[Int]](1);
-    let worker = run_parallel_task(() => {
+    let worker = spawn_parallel_task(() => {
         let got = receiver.recv().unwrap();
         println("worker got \(got.count()) \(got[0])");
     });
@@ -2330,7 +2330,7 @@ let main(): Void = {
     let (sender, receiver) = make_channel[Msg](16);
 
     // 计数留在本线程内；跨线程的只有 `Msg`。
-    let worker = run_parallel_task(
+    let worker = spawn_parallel_task(
         () => {
             let mutable total = 0;
             while true then {
@@ -2373,18 +2373,21 @@ Koral 有两类任务。构造器就是选择 kind 的地方，每个用户执�
 
 | 构造器 | 执行位置 | 闭包门 | 适用场景 |
 |---|---|---|---|
-| `Task.parallel(f)` / `run_parallel_task(f)` | 新 OS 线程及独立线程组 | `sendable () -> Void` | 真并行、线程亲和 C 状态、不可挂起的阻塞 |
-| `Task.concurrent(f)` / `run_concurrent_task(f)` | 当前线程组里的另一个执行体 | `() -> Void` | 大量串行交错、可挂起、共享线程内状态的工作 |
+| `Task.parallel(f)` / `spawn_parallel_task(f)` | 新 OS 线程及独立线程组 | `sendable () -> T` | 真并行、线程亲和 C 状态、不可挂起的阻塞 |
+| `Task.concurrent(f)` / `spawn_concurrent_task(f)` | 当前线程组里的另一个执行体 | `() -> T` | 大量串行交错、可挂起、共享线程内状态的工作 |
 
 `Task.concurrent` 不迁移，也不跨 OS 线程边界。组内兄弟在同一条承载线程上
 逐个运行，共享同一个线程局部命名空间。可挂起等待会让出线程给兄弟；
 不可挂起的 foreign 调用、同步文件 IO 或长计算会拖住整组，这类形态应走
 `Task.parallel`。
 
-`TaskPool` 是大量短任务或 IO 型工作的标准形态。固定工位是
-`Task.parallel` 根体；提交的 `sendable` 工作项在某个工位拉取后，作为该组内的
-`Task.concurrent` 执行体运行。队列有界并提供背压，`run` 只确认“已入队”，
-不发逐项完成句柄；需要等一批或一个结果时，使用 `LatchGate` 或结果通道。
+`TaskPool` 是大量短任务或 IO 型工作的标准形态。`spawn` 返回
+`PoolThread[T]`，可等待或取消；`run` 是 `spawn + wait`。丢弃
+PoolThread 表示 detach，不会取消工作。队列保持有界背压。
+
+取消是合作式的。Thread 与 TaskScope 携带取消状态；sleep、channel、timer
+和 socket 等 park 等待被中断时返回 `CancellationError`。纯 CPU 循环显式调用
+`check_cancellation()`。不引入公开 CancellationToken 或通用 TaskLocal。
 
 #### 线程名与栈策略
 
@@ -2396,14 +2399,14 @@ using "std/async" { ... };
 let main(): Void = {
     let worker = Task
         .parallel(() => { println("parsing"); })
-        .set_name("parser")
-        .set_stack_size(2 * 1024 * 1024)
+        .with_name("parser")
+        .with_stack_size(2 * 1024 * 1024)
         .spawn();
     let _ = worker.wait();
 };
 ```
 
-**`set_stack_size(bytes)` 在所有平台遵循同一套策略。** 未设（或 0）就是统一默认 8MB——而不是平台各自的默认（macOS pthread 512KB、Linux 8MB、Windows 1MB）；低于 64KB 下限的请求**上钳**到下限。解析出的大小随后**向上取整到系统页大小**——macOS 遇到非页整数倍的栈大小会直接创建失败，不取整的请求会死在 spawn 上。在 Windows 上该大小是**预留（reservation）而非提交（commit）**（`STACK_SIZE_PARAM_IS_A_RESERVATION`）：每线程提交 8MB 乘以大量线程会耗尽提交限额，而预留只在线程触碰页面时才逐页提交。
+**`with_stack_size(bytes)` 在所有平台遵循同一套策略。** 未设（或 0）就是统一默认 8MB——而不是平台各自的默认（macOS pthread 512KB、Linux 8MB、Windows 1MB）；低于 64KB 下限的请求**上钳**到下限。解析出的大小随后**向上取整到系统页大小**——macOS 遇到非页整数倍的栈大小会直接创建失败，不取整的请求会死在 spawn 上。在 Windows 上该大小是**预留（reservation）而非提交（commit）**（`STACK_SIZE_PARAM_IS_A_RESERVATION`）：每线程提交 8MB 乘以大量线程会耗尽提交限额，而预留只在线程触碰页面时才逐页提交。
 
 **程序的 main 体同样享受这套策略。** Koral 不把平台进程栈直接暴露成用户栈。
 全局初始化与 `main` 作为虚拟线程工作体运行在运行时创建的线程组内，因此
@@ -2415,7 +2418,7 @@ let main(): Void = {
 Panic: stack overflow (thread: parser)
 ```
 
-名字就是 `Task.set_name` 设的那个——名字是分辨哪个 worker 死掉的最廉价手段。未命名的线程报 `unnamed`；执行程序 main 体的线程报 `main`。名字最多保留 63 字节，控制字符替换为 `.`，保证报告恒为整一行。这一行用单次无分配的 write 写出——这是溢出栈上唯一安全的形态。
+名字就是 `Task.with_name` 设的那个——名字是分辨哪个 worker 死掉的最廉价手段。未命名的线程报 `unnamed`；执行程序 main 体的线程报 `main`。名字最多保留 63 字节，控制字符替换为 `.`，保证报告恒为整一行。这一行用单次无分配的 write 写出——这是溢出栈上唯一安全的形态。
 
 ## 4. 模式匹配
 

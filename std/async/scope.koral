@@ -14,6 +14,7 @@ protected type unsafe sendable mutable TaskScopeStorage(
     private drained: MutexCondvar,
     private mutable state: Int,
     private mutable pending: Int,
+    private cancellation: CancellationState,
 );
 
 given TaskScopeStorage {
@@ -24,16 +25,13 @@ given TaskScopeStorage {
             mutex.new_condvar(),
             task_scope_open(),
             0,
+            CancellationState.new(),
         );
     };
 
     protected begin_child(self): Bool = {
         self.mutex.lock();
-        if self.state == task_scope_sealed()
-                or (
-                    self.state == task_scope_draining()
-                    and self.pending == 0
-                ) then {
+        if self.state == task_scope_sealed() or (self.state == task_scope_draining() and self.pending == 0) then {
             self.state = task_scope_sealed();
             self.mutex.unlock();
             return false;
@@ -57,7 +55,7 @@ given TaskScopeStorage {
         self.mutex.lock();
         self.state = task_scope_draining();
         while self.pending > 0 then {
-            self.drained.wait();
+            self.drained.wait_unchecked();
         };
         self.state = task_scope_sealed();
         self.mutex.unlock();
@@ -74,41 +72,63 @@ given TaskScope {
 
     private begin_drain(self): Void = self.storage.begin_drain();
 
+    /// Request cancellation of this scope and every child task.
+    public cancel(self): Void = self.storage.cancellation.request();
+
+    /// Request deadline cancellation after `timeout`.
+    public cancel_after(self, timeout: Duration): Void = {
+        if timeout < Duration.zero() then {
+            panic("TaskScope.cancel_after: negative duration");
+        };
+        let cancellation = self.storage.cancellation;
+        let _ = Task.parallel(
+            () => {
+                when sleep(timeout) in {
+                    .Ok(_) then cancellation.request(reason = .DeadlineExceeded()),
+                    .Error(_) then {},
+                };
+            },
+        ).spawn();
+    };
+
+    /// Return whether this scope has been cancelled.
+    public cancellation_requested(self): Bool = self.storage.cancellation.requested();
+
+    /// Return this scope's first cancellation reason, if any.
+    public cancellation_reason(self): Option[CancellationReason] =
+        self.storage.cancellation.reason();
+
     /// Spawn an already configured task and register its user closure with
     /// this scope. Panics if the scope is sealed.
-    public spawn[T: sendable](
-        self,
-        task: Task[T],
-    ): Thread[T] = {
+    public spawn[T: sendable](self, task: Task[T]): Thread[T] = {
         if not self.storage.begin_child() then {
             panic("task scope closed");
         };
         let storage = self.storage;
         let on_done: () -> Void = () => storage.child_done();
-        return task.spawn_observed(on_done);
+        return task.spawn_observed(storage.cancellation, on_done);
     };
 
     /// Spawn the common parallel case without pre-building a configured Task.
-    public spawn_parallel[T: sendable](
-        self,
-        f: sendable () -> T,
-    ): Thread[T] =
+    public spawn_parallel[T: sendable](self, f: sendable () -> T): Thread[T] =
         self.spawn(Task.parallel(f));
 
     /// Spawn the common same-group concurrent case.
-    public spawn_concurrent[T: sendable](
-        self,
-        f: () -> T,
-    ): Thread[T] =
+    public spawn_concurrent[T: sendable](self, f: () -> T): Thread[T] =
         self.spawn(Task.concurrent(f));
 };
 
 /// Run `body` inside a lexical task scope. The body result is returned only
 /// after every scoped user closure has completed and published its Thread[T]
 /// result. Child results remain on their typed Thread handles.
-public let run_task_scope[R: Any](body: (TaskScope) -> R): R = {
+public let run_task_scope[T: Any](body: (TaskScope) -> Result[T]): Result[T] = {
     let scope = TaskScope.new();
+    scope.storage.cancellation.bind();
+    defer scope.storage.cancellation.unbind();
     let result = body(scope);
+    if result is .Error(_) then {
+        scope.cancel();
+    };
     scope.begin_drain();
     return result;
 };

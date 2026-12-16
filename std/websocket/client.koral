@@ -1,0 +1,956 @@
+using "std" { ... };
+using "std/base64" { encode_base64 };
+using "std/http" { HttpHeaders, HttpMethod, HttpRequest };
+using "std/io" { IoError, Reader, SystemError, Writer };
+using "std/net" { Shutdown, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/rand" { secure_random };
+using "std/text" { Parseable };
+using "std/time" { MonoTime };
+using "std/tls" { TlsConnection, TlsConnector, TlsError };
+using "std/url" { Url, UrlHost };
+
+let unsafe foreign __koral_socket_wait_readable(fd: Int64, timeout_ms: Int64): Int32;
+
+/// Values accepted by `connect` and `connect_from_config`.
+///
+/// Strings are parsed as RFC 3986 URLs; parsed URLs and HTTP requests retain
+/// their existing validated values. An HTTP request contributes only a GET
+/// URL and its additional request fields.
+public trait WebSocketTarget {
+    /// Convert this target into a URL and optional additional HTTP request fields.
+    websocket_request(self): Result[HttpRequest];
+};
+
+/// Parse a URL string as a WebSocket target.
+given String: WebSocketTarget {
+    /// Parse the string and create an empty GET request.
+    public websocket_request(self): Result[HttpRequest] = {
+        let url = Url.parse(self) or return;
+        return Result[HttpRequest].Ok(HttpRequest.new(HttpMethod.get(), url));
+    };
+};
+
+/// Use a parsed URL as a WebSocket target.
+given Url: WebSocketTarget {
+    /// Create an empty GET request from this parsed URL.
+    public websocket_request(self): Result[HttpRequest] =
+        Result[HttpRequest].Ok(HttpRequest.new(HttpMethod.get(), self));
+};
+
+/// Reuse a GET HTTP request's URL and additional headers.
+given HttpRequest: WebSocketTarget {
+    /// Copy this GET request's URL and headers, rejecting a body.
+    public websocket_request(self): Result[HttpRequest] = {
+        if self.method().to_string().to_ascii_lowercase() != "get" then {
+            return Result[HttpRequest].Error(
+                websocket_error(
+                    WebSocketErrorKind.Handshake(),
+                    "configure WebSocket request",
+                    "WebSocket Upgrade request method must be GET",
+                ),
+            );
+        };
+        if self.body().is_some() then {
+            return Result[HttpRequest].Error(
+                websocket_error(
+                    WebSocketErrorKind.Handshake(),
+                    "configure WebSocket request",
+                    "WebSocket Upgrade request cannot contain a body",
+                ),
+            );
+        };
+        let copy = HttpRequest.new(HttpMethod.get(), self.url());
+        for pair in self.headers().pairs() then {
+            copy.headers().append(pair.first, pair.second) or let error in {
+                return Result[HttpRequest].Error(error);
+            };
+        };
+        return Result[HttpRequest].Ok(copy);
+    };
+};
+
+protected let websocket_timeout_error(operation: String): WebSocketError =
+    websocket_error(
+        WebSocketErrorKind.Timeout(),
+        operation,
+        "WebSocket operation deadline exceeded",
+    );
+
+protected let websocket_is_timeout(error: Error): Bool = {
+    if error is concrete: IoError and concrete.kind() is .TimedOut() then {
+        return true;
+    };
+    if error is concrete: SystemError and concrete.kind() is .TimedOut() then {
+        return true;
+    };
+    if error is concrete: TlsError and concrete.kind() is .TimedOut() then {
+        return true;
+    };
+    if error is concrete: WebSocketError and concrete.kind() is .Timeout() then {
+        return true;
+    };
+    return when error.source() in {
+        .Some(source) then websocket_is_timeout(source),
+        .None() then false,
+    };
+};
+
+protected let websocket_is_cancelled(error: Error): Bool = {
+    if error is concrete: CancellationError then {
+        return true;
+    };
+    if error is concrete: WebSocketError and concrete.kind() is .Cancelled() then {
+        return true;
+    };
+    return when error.source() in {
+        .Some(source) then websocket_is_cancelled(source),
+        .None() then false,
+    };
+};
+
+protected let websocket_deadline_expired(deadline: Option[MonoTime]): Bool = when deadline in {
+    .Some(value) then MonoTime.now() >= value,
+    .None() then false,
+};
+
+private let websocket_host_text(host: UrlHost): String = when host.as_name() in {
+    .Some(name) then name,
+    .None() then host.as_ip().unwrap().to_string(),
+};
+
+private let websocket_host_header(host: String, port: UInt16, secure: Bool): String = {
+    let rendered = if host.contains(":") and not host.starts_with("[") then "[" + host + "]"
+    else host;
+    let default_port = if secure then 443 else 80;
+    return if Int(port) == default_port then rendered
+    else rendered + ":" + UInt64(port).to_string();
+};
+
+private let websocket_latin1(text: String): Result[[]UInt8] = {
+    let bytes = text.as_bytes();
+    let mutable out = List[UInt8].new(capacity = bytes.count());
+    let mutable index = 0;
+    while index < bytes.count() then {
+        let first = bytes[index];
+        if first < 128 then {
+            out.push(first);
+            index += 1;
+        } else if first == UInt8(194) and index + 1 < bytes.count() and bytes[index + 1] >= UInt8(
+            128,
+        ) and bytes[index + 1] <= UInt8(191) then {
+            out.push(bytes[index + 1]);
+            index += 2;
+        } else if first == UInt8(195) and index + 1 < bytes.count() and bytes[index + 1] >= UInt8(
+            128,
+        ) and bytes[index + 1] <= UInt8(191) then {
+            out.push(bytes[index + 1] + UInt8(64));
+            index += 2;
+        } else {
+            return Result[[]UInt8].Error(
+                websocket_error(
+                    WebSocketErrorKind.Handshake(),
+                    "serialize WebSocket request",
+                    "HTTP header value contains a rune outside Latin-1",
+                ),
+            );
+        };
+    };
+    return Result[[]UInt8].Ok(out.into_slice());
+};
+
+private let websocket_text_from_latin1(bytes: []UInt8): String = {
+    let mutable utf8 = List[UInt8].new(capacity = bytes.count() * 2);
+    for byte in bytes then {
+        if byte < UInt8(128) then {
+            utf8.push(byte);
+        } else if byte < UInt8(192) then {
+            utf8.push(UInt8(194));
+            utf8.push(byte);
+        } else {
+            utf8.push(UInt8(195));
+            utf8.push(byte - UInt8(64));
+        };
+    };
+    return String.from_bytes(utf8.into_slice()).unwrap();
+};
+
+private let websocket_reserved_request_header(name: String): Bool = {
+    let lower = name.to_ascii_lowercase();
+    return lower == "host" or lower == "upgrade" or lower == "connection" or lower == "sec-websocket-key" or lower == "sec-websocket-version" or lower == "sec-websocket-protocol" or lower == "sec-websocket-extensions" or lower == "content-length" or lower == "transfer-encoding";
+};
+
+private let websocket_header_values(
+    headers: List[Pair[String, String]],
+    name: String,
+): List[String] = {
+    let values = List[String].new();
+    for pair in headers then {
+        if pair.first.to_ascii_lowercase() == name.to_ascii_lowercase() then {
+            values.push(pair.second);
+        };
+    };
+    return values;
+};
+
+private let websocket_header_contains_token(text: String, token: String): Bool = {
+    for part in text.split(",") then {
+        if part.trim().to_ascii_lowercase() == token.to_ascii_lowercase() then {
+            return true;
+        };
+    };
+    return false;
+};
+
+private let valid_websocket_field_value(text: String): Bool = {
+    for byte in text.as_bytes() then {
+        if (byte < 32 and byte != 9) or byte == 127 then {
+            return false;
+        };
+    };
+    return true;
+};
+
+private let websocket_protocol_value(protocols: FrozenList[String]): String = {
+    let mutable value = "";
+    let mutable first = true;
+    for protocol in protocols then {
+        if not first then {
+            value += ", ";
+        };
+        value += protocol;
+        first = false;
+    };
+    return value;
+};
+
+/// Network deadline adaptation for the TLS backend.
+given WebSocketTlsTransport {
+    private configure(self, operation: String): Result[Void] = {
+        when self.deadline in {
+            .Some(value) then {
+                let remaining = MonoTime.now().until(value);
+                if remaining.as_milliseconds() <= 0 then {
+                    return Result[Void].Error(websocket_timeout_error(operation));
+                };
+                self.socket.set_read_timeout(Option[Duration].Some(remaining)) or return;
+                self.socket.set_write_timeout(Option[Duration].Some(remaining)) or return;
+            },
+            .None() then {
+                self.socket.set_read_timeout(Option[Duration].None()) or return;
+                self.socket.set_write_timeout(Option[Duration].None()) or return;
+            },
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+given WebSocketTlsTransport: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        self.configure("read WebSocket TLS transport") or return;
+        return self.socket.read(into = into);
+    };
+};
+
+given WebSocketTlsTransport: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        self.configure("write WebSocket TLS transport") or return;
+        return self.socket.write(from = from);
+    };
+
+    public flush(self): Result[Void] = self.socket.flush();
+};
+
+private let websocket_socket_error(
+    operation: String,
+    error: Error,
+    kind: WebSocketErrorKind,
+): WebSocketError = if error is concrete: WebSocketError then concrete
+else websocket_error(
+    if websocket_is_cancelled(error) then WebSocketErrorKind.Cancelled()
+    else if websocket_is_timeout(error) then WebSocketErrorKind.Timeout() else kind,
+    operation,
+    error.message(),
+    source = Option[Error].Some(error),
+);
+
+/// Raw input/output, handshake, and connection setup.
+given WebSocket {
+    protected socket_ref(self): TcpSocket = when self.socket in {
+        .Some(socket) then socket,
+        .None() then panic("WebSocket is closed"),
+    };
+
+    protected set_deadline(self, deadline: Option[MonoTime]): Result[Void] = {
+        when self.tls_transport in {
+            .Some(transport) then {
+                transport.deadline = deadline;
+            },
+            .None() then {},
+        };
+        let timeout = when deadline in {
+            .Some(value) then {
+                let remaining = MonoTime.now().until(value);
+                if remaining.as_milliseconds() <= 0 then {
+                    return Result[Void].Error(
+                        websocket_timeout_error("WebSocket network operation"),
+                    );
+                };
+                Option[Duration].Some(remaining)
+            },
+            .None() then Option[Duration].None(),
+        };
+        self.socket_ref().set_read_timeout(timeout) or let error in {
+            return Result[Void].Error(
+                websocket_socket_error(
+                    "configure WebSocket read timeout",
+                    error,
+                    WebSocketErrorKind.Io(),
+                ),
+            );
+        };
+        self.socket_ref().set_write_timeout(timeout) or let error in {
+            return Result[Void].Error(
+                websocket_socket_error(
+                    "configure WebSocket write timeout",
+                    error,
+                    WebSocketErrorKind.Io(),
+                ),
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected raw_read(self, into: []mutable UInt8, deadline: Option[MonoTime]): Result[Int] = {
+        check_cancellation() or let error in {
+            return Result[Int].Error(
+                websocket_error(
+                    WebSocketErrorKind.Cancelled(),
+                    "read WebSocket",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
+            );
+        };
+        self.set_deadline(deadline) or return;
+        return when self.tls in {
+            .Some(connection) then connection.read(into = into),
+            .None() then self.socket_ref().read(into = into),
+        };
+    };
+
+    protected raw_write_all(
+        self,
+        bytes: []UInt8,
+        deadline: Option[MonoTime],
+        operation: String,
+    ): Result[Void] = {
+        check_cancellation() or let error in {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Cancelled(),
+                    operation,
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
+            );
+        };
+        self.set_deadline(deadline) or return;
+        let mutable offset = 0;
+        while offset < bytes.count() then {
+            let count = when self.tls in {
+                .Some(connection) then connection.write(
+                    from = bytes[offset..<bytes.count()],
+                ),
+                .None() then self.socket_ref().write(
+                    from = bytes[offset..<bytes.count()],
+                ),
+            } or let error in {
+                return Result[Void].Error(
+                    websocket_socket_error(operation, error, WebSocketErrorKind.Io()),
+                );
+            };
+            if count <= 0 then {
+                return Result[Void].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Io(),
+                        operation,
+                        "transport made no write progress",
+                    ),
+                );
+            };
+            offset += count;
+            if websocket_deadline_expired(deadline) then {
+                return Result[Void].Error(websocket_timeout_error(operation));
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected fill_input(self, deadline: Option[MonoTime]): Result[Bool] = {
+        let mutable buffer = List[UInt8].new(capacity = 16384);
+        for _ in 0..<16384 then {
+            buffer.push(UInt8(0));
+        };
+        let count = buffer.borrow_slice((window) => self.raw_read(window, deadline)) or let error in {
+            return Result[Bool].Error(
+                websocket_socket_error(
+                    "read WebSocket connection",
+                    error,
+                    WebSocketErrorKind.Io(),
+                ),
+            );
+        };
+        if count < 0 or count > buffer.count() then {
+            panic("WebSocket transport returned out-of-range byte count");
+        };
+        if count == 0 then {
+            return Result[Bool].Ok(false);
+        };
+        buffer.borrow_slice((window) => self.input.push_slice(window[0..<count]));
+        return Result[Bool].Ok(true);
+    };
+
+    protected compact_input(self): Void = {
+        if self.input_start == 0 then {
+            return;
+        };
+        if self.input_start == self.input.count() then {
+            self.input.clear();
+            self.input_start = 0;
+            return;
+        };
+        let next = List[UInt8].new(capacity = self.input.count() - self.input_start);
+        self.input.borrow_slice(
+            (window) => next.push_slice(window[self.input_start..<self.input.count()]),
+        );
+        self.input = next;
+        self.input_start = 0;
+    };
+
+    protected available_input(self): Int = self.input.count() - self.input_start;
+
+    protected consume_input(self, amount: Int): Void = {
+        self.input_start += amount;
+        if self.input_start >= 8192 and self.input_start >= self.input.count() / 2 then {
+            self.compact_input();
+        };
+    };
+
+    private read_handshake_line(self, deadline: Option[MonoTime]): Result[String] = {
+        while true then {
+            let amount = self.available_input();
+            let mutable index = 0;
+            while index + 1 < amount then {
+                let first = self.input[self.input_start + index];
+                let second = self.input[self.input_start + index + 1];
+                if first == UInt8(13) and second == UInt8(10) then {
+                    let line_bytes = List[UInt8].new(capacity = index);
+                    for byte_index in 0..<index then {
+                        line_bytes.push(self.input[self.input_start + byte_index]);
+                    };
+                    let line = line_bytes.borrow_slice(
+                        (window) => websocket_text_from_latin1(window),
+                    );
+                    self.consume_input(index + 2);
+                    return Result[String].Ok(line);
+                };
+                if first == UInt8(10) or (first == UInt8(13) and second != UInt8(10)) then {
+                    return Result[String].Error(
+                        websocket_error(
+                            WebSocketErrorKind.Handshake(),
+                            "parse WebSocket handshake",
+                            "bare CR or LF in HTTP line",
+                        ),
+                    );
+                };
+                index += 1;
+            };
+            if amount > 65536 then {
+                return Result[String].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Handshake(),
+                        "parse WebSocket handshake",
+                        "HTTP line exceeds 64 KiB",
+                    ),
+                );
+            };
+            let did_read = self.fill_input(deadline) or return;
+            if not did_read then {
+                return Result[String].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Handshake(),
+                        "parse WebSocket handshake",
+                        "peer closed before complete HTTP headers",
+                    ),
+                );
+            };
+        };
+        return Result[String].Error(
+            websocket_error(
+                WebSocketErrorKind.Handshake(),
+                "parse WebSocket handshake",
+                "unreachable",
+            ),
+        );
+    };
+
+    private enable_tls(
+        self,
+        host: String,
+        deadline: MonoTime,
+        config: WebSocketClientConfig,
+    ): Result[Void] = {
+        let transport = WebSocketTlsTransport(
+            self.socket_ref(),
+            Option[MonoTime].Some(deadline),
+        );
+        let remaining = MonoTime.now().until(deadline);
+        let tls = TlsConnector.from_config(config.tls_policy_value).connect[WebSocketTlsTransport](
+            transport,
+            host,
+            timeout = remaining,
+        ) or let error in {
+            return Result[Void].Error(
+                websocket_error(
+                    if websocket_is_cancelled(error) then WebSocketErrorKind.Cancelled()
+                    else if websocket_is_timeout(error) then WebSocketErrorKind.Timeout()
+                    else WebSocketErrorKind.Tls(),
+                    "WebSocket TLS handshake",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
+            );
+        };
+        self.tls_transport = Option[WebSocketTlsTransport].Some(transport);
+        self.tls = Option[TlsConnection[WebSocketTlsTransport]].Some(tls);
+        return Result[Void].Ok({});
+    };
+
+    private handshake(
+        self,
+        request: HttpRequest,
+        url: Url,
+        host: String,
+        port: UInt16,
+        secure: Bool,
+        config: WebSocketClientConfig,
+        deadline: MonoTime,
+    ): Result[Void] = {
+        let key_bytes = List[UInt8].new(capacity = 16);
+        for _ in 0..<16 then {
+            key_bytes.push(UInt8(0));
+        };
+        key_bytes.borrow_slice((window) => secure_random().fill_bytes(into = window));
+        let key = key_bytes.borrow_slice((window) => encode_base64(window));
+
+        let builder = StringBuilder.new();
+        builder.push_string("GET ");
+        builder.push_string(url.request_target());
+        builder.push_string(" HTTP/1.1\r\nHost: ");
+        builder.push_string(websocket_host_header(host, port, secure));
+        builder.push_string(
+            "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ",
+        );
+        builder.push_string(key);
+        builder.push_string("\r\nSec-WebSocket-Version: 13\r\n");
+        if not config.protocol_values.is_empty() then {
+            builder.push_string("Sec-WebSocket-Protocol: ");
+            builder.push_string(websocket_protocol_value(config.protocol_values));
+            builder.push_string("\r\n");
+        };
+        when config.origin_value in {
+            .Some(origin) then {
+                builder.push_string("Origin: ");
+                builder.push_string(origin);
+                builder.push_string("\r\n");
+            },
+            .None() then {},
+        };
+        let mutable saw_origin = false;
+        for pair in request.headers().pairs() then {
+            if websocket_reserved_request_header(pair.first) then {
+                return Result[Void].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Handshake(),
+                        "serialize WebSocket request",
+                        "request supplies reserved field '\(pair.first)'",
+                    ),
+                );
+            };
+            if pair.first.to_ascii_lowercase() == "origin" then {
+                if saw_origin or config.origin_value.is_some() then {
+                    return Result[Void].Error(
+                        websocket_error(
+                            WebSocketErrorKind.Handshake(),
+                            "serialize WebSocket request",
+                            "multiple or conflicting Origin fields",
+                        ),
+                    );
+                };
+                saw_origin = true;
+            };
+            builder.push_string(pair.first);
+            builder.push_string(": ");
+            builder.push_string(pair.second);
+            builder.push_string("\r\n");
+        };
+        builder.push_string("\r\n");
+        let request_bytes = websocket_latin1(builder.to_string()) or return;
+        self.raw_write_all(
+            request_bytes,
+            Option[MonoTime].Some(deadline),
+            "send WebSocket Upgrade request",
+        ) or return;
+
+        let status_line = self.read_handshake_line(Option[MonoTime].Some(deadline)) or return;
+        if not valid_websocket_field_value(status_line) or not status_line.starts_with(
+            "HTTP/1.1 101",
+        ) or (status_line.count() > 12 and status_line[12] != UInt8(32)) then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Handshake(),
+                    "parse WebSocket handshake",
+                    "peer did not return HTTP/1.1 101 Switching Protocols: \(status_line)",
+                ),
+            );
+        };
+        let headers = List[Pair[String, String]].new();
+        let mutable header_bytes = status_line.count() + 2;
+        while true then {
+            let line = self.read_handshake_line(Option[MonoTime].Some(deadline)) or return;
+            if line.is_empty() then {
+                break;
+            };
+            header_bytes += line.count() + 2;
+            if headers.count() >= 200 or header_bytes > 65536 then {
+                return Result[Void].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Handshake(),
+                        "parse WebSocket handshake",
+                        "upgrade response headers exceed limits",
+                    ),
+                );
+            };
+            let colon = when line.find(":") in {
+                .Some(at) then at,
+                .None() then return Result[Void].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Handshake(),
+                        "parse WebSocket handshake",
+                        "response field is missing ':'",
+                    ),
+                ),
+            };
+            let name = line.substring(0..<colon);
+            if not websocket_header_token(name) then {
+                return Result[Void].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Handshake(),
+                        "parse WebSocket handshake",
+                        "invalid response field name",
+                    ),
+                );
+            };
+            let value = line.substring(colon + 1..<line.count()).trim();
+            if not valid_websocket_field_value(value) then {
+                return Result[Void].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Handshake(),
+                        "parse WebSocket handshake",
+                        "invalid control byte in response field value",
+                    ),
+                );
+            };
+            headers.push(Pair[String, String](name, value));
+        };
+
+        let upgrade_values = websocket_header_values(headers, "Upgrade");
+        let connection_values = websocket_header_values(headers, "Connection");
+        if upgrade_values.count() != 1 or not websocket_header_contains_token(
+            upgrade_values[0],
+            "websocket",
+        ) then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Handshake(),
+                    "validate WebSocket handshake",
+                    "missing or invalid Upgrade: websocket field",
+                ),
+            );
+        };
+        let mutable saw_connection_upgrade = false;
+        for value in connection_values then {
+            if websocket_header_contains_token(value, "upgrade") then {
+                saw_connection_upgrade = true;
+            };
+        };
+        if not saw_connection_upgrade then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Handshake(),
+                    "validate WebSocket handshake",
+                    "missing Upgrade token in Connection field",
+                ),
+            );
+        };
+
+        let accept_values = websocket_header_values(headers, "Sec-WebSocket-Accept");
+        if accept_values.count() != 1 then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Handshake(),
+                    "validate WebSocket handshake",
+                    "response must contain exactly one Sec-WebSocket-Accept field",
+                ),
+            );
+        };
+        let accept_source = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        let digest = websocket_sha1(accept_source.as_bytes());
+        let expected_accept = digest.borrow_slice((window) => encode_base64(window));
+        if accept_values[0] != expected_accept then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Handshake(),
+                    "validate WebSocket handshake",
+                    "Sec-WebSocket-Accept does not match the request key",
+                ),
+            );
+        };
+
+        let selected_values = websocket_header_values(headers, "Sec-WebSocket-Protocol");
+        if selected_values.count() > 1 then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Handshake(),
+                    "validate WebSocket handshake",
+                    "multiple Sec-WebSocket-Protocol fields",
+                ),
+            );
+        };
+        if selected_values.count() == 1 then {
+            let selected = selected_values[0].trim();
+            let mutable offered = false;
+            for protocol in config.protocol_values then {
+                if protocol == selected then {
+                    offered = true;
+                };
+            };
+            if not offered or not websocket_header_token(selected) then {
+                return Result[Void].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Handshake(),
+                        "validate WebSocket handshake",
+                        "server selected an unoffered subprotocol",
+                    ),
+                );
+            };
+            self.negotiated_protocol = Option[String].Some(selected);
+        } else {
+            self.negotiated_protocol = Option[String].None();
+        };
+        if not websocket_header_values(headers, "Sec-WebSocket-Extensions").is_empty() then {
+            return Result[Void].Error(
+                websocket_error(
+                    WebSocketErrorKind.Handshake(),
+                    "validate WebSocket handshake",
+                    "server selected an unoffered WebSocket extension",
+                ),
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Return the subprotocol selected during the handshake, if any.
+    public negotiated_subprotocol(self): Option[String] = self.negotiated_protocol;
+};
+
+/// Connect a URL or GET HTTP request using default client policy.
+public let connect[T: WebSocketTarget](target: T): Result[WebSocket] =
+    connect_from_config(target, WebSocketClientConfig.new());
+
+/// Connect a URL or GET HTTP request using an immutable client policy.
+public let connect_from_config[T: WebSocketTarget](
+    target: T,
+    config: WebSocketClientConfig,
+): Result[WebSocket] = {
+    check_cancellation() or let error in {
+        return Result[WebSocket].Error(
+            websocket_error(
+                WebSocketErrorKind.Cancelled(),
+                "connect WebSocket",
+                error.message(),
+                source = Option[Error].Some(error),
+            ),
+        );
+    };
+    let request = target.websocket_request() or let error in {
+        return Result[WebSocket].Error(
+            if error is concrete: WebSocketError then error
+            else websocket_error(
+                WebSocketErrorKind.Url(),
+                "parse WebSocket URL",
+                error.message(),
+                source = Option[Error].Some(error),
+            ),
+        );
+    };
+    let url = request.url();
+    let scheme = when url.scheme() in {
+        .Some(value) then value.to_ascii_lowercase(),
+        .None() then return Result[WebSocket].Error(
+            websocket_error(
+                WebSocketErrorKind.Url(),
+                "parse WebSocket URL",
+                "URL must include ws or wss scheme",
+            ),
+        ),
+    };
+    if scheme != "ws" and scheme != "wss" then {
+        return Result[WebSocket].Error(
+            websocket_error(
+                WebSocketErrorKind.Url(),
+                "parse WebSocket URL",
+                "unsupported WebSocket URL scheme '\(scheme)'",
+            ),
+        );
+    };
+    if url.fragment().is_some() then {
+        return Result[WebSocket].Error(
+            websocket_error(
+                WebSocketErrorKind.Url(),
+                "parse WebSocket URL",
+                "WebSocket URL cannot contain a fragment",
+            ),
+        );
+    };
+    if url.userinfo().is_some() then {
+        return Result[WebSocket].Error(
+            websocket_error(
+                WebSocketErrorKind.Url(),
+                "parse WebSocket URL",
+                "WebSocket URL userinfo is not supported",
+            ),
+        );
+    };
+    let host_value = when url.host() in {
+        .Some(value) then value,
+        .None() then return Result[WebSocket].Error(
+            websocket_error(
+                WebSocketErrorKind.Url(),
+                "parse WebSocket URL",
+                "WebSocket URL must contain a host",
+            ),
+        ),
+    };
+    let host = websocket_host_text(host_value);
+    let secure = scheme == "wss";
+    let port = url.port_or_known_default().unwrap();
+    let connect_deadline = MonoTime.now().add(config.connect_duration);
+    let addresses = try_lookup_host(host, port, timeout = config.connect_duration) or let error in {
+        return Result[WebSocket].Error(
+            websocket_error(
+                if websocket_is_cancelled(error) then WebSocketErrorKind.Cancelled()
+                else if websocket_is_timeout(error) then WebSocketErrorKind.Timeout()
+                else WebSocketErrorKind.Dns(),
+                "resolve WebSocket host",
+                error.message(),
+                source = Option[Error].Some(error),
+            ),
+        );
+    };
+    let resolved = when addresses in {
+        .Some(values) then values,
+        .None() then return Result[WebSocket].Error(
+            websocket_timeout_error("resolve WebSocket host"),
+        ),
+    };
+    if resolved.is_empty() then {
+        return Result[WebSocket].Error(
+            websocket_error(
+                WebSocketErrorKind.Dns(),
+                "resolve WebSocket host",
+                "resolver returned no addresses",
+            ),
+        );
+    };
+    let mutable last_error = Option[Error].None();
+    let mutable socket = Option[TcpSocket].None();
+    for address in resolved then {
+        if MonoTime.now() >= connect_deadline then {
+            return Result[WebSocket].Error(
+                websocket_timeout_error("connect WebSocket socket"),
+            );
+        };
+        let remaining = MonoTime.now().until(connect_deadline);
+        let wait = if remaining <= config.connect_duration then remaining
+        else config.connect_duration;
+        let result = TcpSocket.try_connect(address, timeout = wait) or let error in {
+            last_error = Option[Error].Some(error);
+            continue;
+        };
+        when result in {
+            .Some(connected) then {
+                socket = Option[TcpSocket].Some(connected);
+                break;
+            },
+            .None() then continue,
+        };
+    };
+    let connected = when socket in {
+        .Some(value) then value,
+        .None() then when last_error in {
+            .Some(error) then return Result[WebSocket].Error(
+                websocket_socket_error(
+                    "connect WebSocket socket",
+                    error,
+                    WebSocketErrorKind.Connect(),
+                ),
+            ),
+            .None() then return Result[WebSocket].Error(
+                websocket_error(
+                    WebSocketErrorKind.Timeout(),
+                    "connect WebSocket socket",
+                    "no address connected before the deadline",
+                ),
+            ),
+        },
+    };
+    let websocket = WebSocket(
+        Option[TcpSocket].Some(connected),
+        Option[WebSocketTlsTransport].None(),
+        Option[TlsConnection[WebSocketTlsTransport]].None(),
+        config,
+        List[UInt8].new(),
+        0,
+        -1,
+        List[UInt8].new(),
+        false,
+        false,
+        false,
+        Option[WebSocketClose].None(),
+        Option[String].None(),
+    );
+    let handshake_deadline = MonoTime.now().add(config.handshake_duration);
+    if secure then {
+        websocket.enable_tls(host, handshake_deadline, config) or let error in {
+            websocket.abort();
+            return Result[WebSocket].Error(error);
+        };
+    };
+    websocket.handshake(request, url, host, port, secure, config, handshake_deadline) or let error in {
+        websocket.abort();
+        return Result[WebSocket].Error(error);
+    };
+    websocket.set_deadline(Option[MonoTime].None()) or let error in {
+        websocket.abort();
+        return Result[WebSocket].Error(error);
+    };
+    return Result[WebSocket].Ok(websocket);
+};
+
+/// Connect using a policy as the receiver.
+given WebSocketClientConfig {
+    /// Connect a URL or GET request using this policy.
+    public connect[T: WebSocketTarget](self, target: T): Result[WebSocket] =
+        connect_from_config(target, self);
+};

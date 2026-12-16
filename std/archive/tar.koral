@@ -1,0 +1,1177 @@
+using "std" { ... };
+using "std/io" { Reader, Writer, IoError };
+using "std/os" { Permission };
+using "std/time" { DateTime };
+
+/// The tar dialect identified while reading a header.
+public type sendable TarFormat {
+    Ustar(),
+    Pax(),
+    Gnu(),
+    Unknown(),
+};
+
+/// Metadata for one tar member.
+public type sendable TarHeader(
+    protected header_name: String,
+    protected header_kind: ArchiveEntryKind,
+    protected header_size: Int64,
+    protected header_permissions: Option[Permission],
+    protected header_modified: Option[DateTime],
+    protected header_link: Option[String],
+    protected header_format: TarFormat,
+);
+
+/// Construct, inspect, and customize tar members.
+given TarHeader {
+    /// Create a regular-file header with a declared payload size.
+    public file(name: String, size: Int64): TarHeader = {
+        if size < 0 then {
+            panic("TarHeader.file: negative size");
+        };
+        return TarHeader(
+            name,
+            ArchiveEntryKind.RegularFile(),
+            size,
+            Option[Permission].None(),
+            Option[DateTime].None(),
+            Option[String].None(),
+            TarFormat.Ustar(),
+        );
+    };
+
+    /// Create a directory header.
+    public directory(name: String): TarHeader =
+        TarHeader(
+            name,
+            ArchiveEntryKind.Directory(),
+            0,
+            Option[Permission].None(),
+            Option[DateTime].None(),
+            Option[String].None(),
+            TarFormat.Ustar(),
+        );
+
+    /// Create a symbolic-link header.
+    public symlink(name: String, target: String): TarHeader =
+        TarHeader(
+            name,
+            ArchiveEntryKind.Symlink(),
+            0,
+            Option[Permission].None(),
+            Option[DateTime].None(),
+            Option[String].Some(target),
+            TarFormat.Ustar(),
+        );
+
+    /// Create a hard-link header.
+    public hardlink(name: String, target: String): TarHeader =
+        TarHeader(
+            name,
+            ArchiveEntryKind.HardLink(),
+            0,
+            Option[Permission].None(),
+            Option[DateTime].None(),
+            Option[String].Some(target),
+            TarFormat.Ustar(),
+        );
+
+    /// Return the archived member name.
+    public name(self): String = self.header_name;
+    /// Return the stable member kind.
+    public kind(self): ArchiveEntryKind = self.header_kind;
+    /// Return the declared payload size.
+    public size(self): Int64 = self.header_size;
+    /// Return Unix-style permissions when present.
+    public permissions(self): Option[Permission] = self.header_permissions;
+    /// Return the modification timestamp when present.
+    public modified_time(self): Option[DateTime] = self.header_modified;
+    /// Return the link target when present.
+    public link_target(self): Option[String] = self.header_link;
+    /// Return the detected or requested tar dialect.
+    public format(self): TarFormat = self.header_format;
+
+    /// Return an equivalent header with Unix-style permissions.
+    public with_permissions(self, value: Permission): TarHeader =
+        TarHeader(
+            self.header_name,
+            self.header_kind,
+            self.header_size,
+            Option[Permission].Some(value),
+            self.header_modified,
+            self.header_link,
+            self.header_format,
+        );
+
+    /// Return an equivalent header with a modification timestamp.
+    public with_modified_time(self, value: DateTime): TarHeader =
+        TarHeader(
+            self.header_name,
+            self.header_kind,
+            self.header_size,
+            self.header_permissions,
+            Option[DateTime].Some(value),
+            self.header_link,
+            self.header_format,
+        );
+
+    /// Return an equivalent header using the requested tar dialect.
+    public with_format(self, value: TarFormat): TarHeader =
+        TarHeader(
+            self.header_name,
+            self.header_kind,
+            self.header_size,
+            self.header_permissions,
+            self.header_modified,
+            self.header_link,
+            value,
+        );
+
+    /// Convert the shared fields to format-independent metadata.
+    public entry(self): ArchiveEntry =
+        ArchiveEntry(
+            self.header_name,
+            self.header_kind,
+            self.header_size,
+            self.header_permissions,
+            self.header_modified,
+            self.header_link,
+        );
+};
+
+protected type mutable TarPaxValues(
+    mutable path: Option[String],
+    mutable link_path: Option[String],
+    mutable size: Option[Int64],
+    mutable mtime: Option[Int64],
+    mutable mode: Option[Int64],
+);
+
+protected let tar_pax_empty(): TarPaxValues =
+    TarPaxValues(
+        Option[String].None(),
+        Option[String].None(),
+        Option[Int64].None(),
+        Option[Int64].None(),
+        Option[Int64].None(),
+    );
+
+/// A bounded sequential reader over USTAR, POSIX PAX, and GNU tar streams.
+public type mutable TarReader[R: Reader](
+    protected mutable inner: Option[R],
+    protected limits: ArchiveReadLimits,
+    protected mutable remaining: Int64,
+    protected mutable padding: Int,
+    protected mutable header_bytes: Int,
+    protected mutable entries_seen: Int,
+    protected mutable total_bytes: Int64,
+    protected mutable finished: Bool,
+    protected mutable zero_blocks: Int,
+    protected mutable global_pax: TarPaxValues,
+    protected mutable next_pax: TarPaxValues,
+    protected mutable long_name: Option[String],
+    protected mutable long_link: Option[String],
+);
+
+/// Construct and drive a bounded tar reader.
+given[R: Reader] TarReader[R] {
+    /// Read a tar stream with finite safe defaults.
+    public new(from: R): TarReader[R] =
+        TarReader[R].new_with_limits(from, ArchiveReadLimits.new());
+
+    /// Read a tar stream under explicit resource ceilings.
+    public new_with_limits(from: R, limits: ArchiveReadLimits): TarReader[R] =
+        TarReader[R](
+            Option[R].Some(from),
+            limits,
+            0,
+            0,
+            0,
+            0,
+            0,
+            false,
+            0,
+            tar_pax_empty(),
+            tar_pax_empty(),
+            Option[String].None(),
+            Option[String].None(),
+        );
+
+    protected inner_ref(self): R = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("TarReader: inner already taken"),
+    };
+
+    /// Skip unread payload bytes and padding for the current member.
+    public skip_current(self): Result[Void] = {
+        let chunk = make_bytes(16384);
+        while self.remaining > 0 then {
+            let amount = Int(min(self.remaining, Int64(chunk.count())));
+            self.read(into = chunk[0..<amount]) or return;
+        };
+        while self.padding > 0 then {
+            let amount = min(self.padding, chunk.count());
+            tar_read_exact[R](self.inner_ref(), chunk[0..<amount], "skip tar padding") or return;
+            self.padding -= amount;
+        };
+        return Result[Void].Ok({});
+    };
+
+    protected read_extension(self, size: Int64, label: String): Result[List[UInt8]] = {
+        if size < 0 or size > Int64(self.limits.header_bytes_limit) then {
+            return Result[List[UInt8]].Error(
+                archive_error(
+                    ArchiveErrorKind.LimitExceeded(),
+                    label,
+                    "tar metadata exceeds header byte limit",
+                ),
+            );
+        };
+        if Int(size) > self.limits.header_bytes_limit - self.header_bytes then {
+            return Result[List[UInt8]].Error(
+                archive_error(
+                    ArchiveErrorKind.LimitExceeded(),
+                    label,
+                    "aggregate tar metadata exceeds header byte limit",
+                ),
+            );
+        };
+        let count = Int(size);
+        let data = make_bytes(count);
+        tar_read_exact[R](self.inner_ref(), data, label) or return;
+        self.padding = (512 - count % 512) % 512;
+        self.remaining = 0;
+        self.skip_current() or return;
+        self.header_bytes += count;
+        let out = List[UInt8].new(capacity = data.count());
+        out.push_slice(data);
+        return Result[List[UInt8]].Ok(out);
+    };
+
+    /// Return the next member header, consuming intervening PAX/GNU records.
+    public next(self): Result[Option[TarHeader]] = {
+        check_cancellation() or return;
+        if self.finished then {
+            return Result[Option[TarHeader]].Ok(Option[TarHeader].None());
+        };
+        self.skip_current() or return;
+        self.next_pax = self.global_pax;
+        while true then {
+            let block = make_bytes(512);
+            let n = tar_read_up_to_block[R](self.inner_ref(), block) or return;
+            if n == 0 then {
+                return Result[Option[TarHeader]].Error(
+                    archive_error(
+                        ArchiveErrorKind.Truncated(),
+                        "read tar terminator",
+                        "tar stream ended before two zero blocks",
+                    ),
+                );
+            };
+            if n != 512 then {
+                return Result[Option[TarHeader]].Error(
+                    archive_error(
+                        ArchiveErrorKind.Truncated(),
+                        "read tar header",
+                        "partial 512-byte header",
+                    ),
+                );
+            };
+            if tar_block_zero(block) then {
+                self.zero_blocks += 1;
+                if self.zero_blocks >= 2 then {
+                    self.finished = true;
+                    return Result[Option[TarHeader]].Ok(Option[TarHeader].None());
+                };
+                continue;
+            };
+            self.zero_blocks = 0;
+            let raw = tar_parse_header(block) or let error in {
+                return Result[Option[TarHeader]].Error(error);
+            };
+            if raw.typeflag == 120 or raw.typeflag == 103 or raw.typeflag == 76 or raw.typeflag == 75 then {
+                let data = self.read_extension(raw.size, "read tar extension header") or return;
+                if raw.typeflag == 120 then {
+                    self.next_pax = tar_apply_pax(self.next_pax, data.into_slice(), false) or let error in {
+                        return Result[Option[TarHeader]].Error(error);
+                    };
+                } else if raw.typeflag == 103 then {
+                    self.global_pax = tar_apply_pax(
+                        self.global_pax,
+                        data.into_slice(),
+                        true,
+                    ) or let error in {
+                        return Result[Option[TarHeader]].Error(error);
+                    };
+                    self.next_pax = self.global_pax;
+                } else {
+                    let text = tar_decode_string(
+                        data.into_slice(),
+                        "GNU long-name record",
+                    ) or let error in {
+                        return Result[Option[TarHeader]].Error(error);
+                    };
+                    if raw.typeflag == 76 then {
+                        self.long_name = Option[String].Some(text);
+                    } else {
+                        self.long_link = Option[String].Some(text);
+                    };
+                };
+                continue;
+            };
+
+            let header = tar_finish_header(
+                raw,
+                self.next_pax,
+                self.long_name,
+                self.long_link,
+            ) or let error in {
+                return Result[Option[TarHeader]].Error(error);
+            };
+            self.long_name = Option[String].None();
+            self.long_link = Option[String].None();
+            self.next_pax = self.global_pax;
+            if self.entries_seen >= self.limits.max_entries() then {
+                return Result[Option[TarHeader]].Error(
+                    archive_error(
+                        ArchiveErrorKind.LimitExceeded(),
+                        "read tar header",
+                        "entry count limit exceeded",
+                    ),
+                );
+            };
+            if header.header_size > self.limits.max_entry_bytes() then {
+                return Result[Option[TarHeader]].Error(
+                    archive_error(
+                        ArchiveErrorKind.LimitExceeded(),
+                        "read tar header",
+                        "entry byte limit exceeded",
+                    ),
+                );
+            };
+            if self.total_bytes > self.limits.max_total_bytes() - header.header_size or header.header_size > self.limits.max_total_bytes(
+            ) then {
+                return Result[Option[TarHeader]].Error(
+                    archive_error(
+                        ArchiveErrorKind.LimitExceeded(),
+                        "read tar header",
+                        "total byte limit exceeded",
+                    ),
+                );
+            };
+            self.entries_seen += 1;
+            self.total_bytes += header.header_size;
+            self.remaining = header.header_size;
+            self.padding = Int((512 - self.remaining % 512) % 512);
+            return Result[Option[TarHeader]].Ok(Option[TarHeader].Some(header));
+        };
+        return Result[Option[TarHeader]].Ok(Option[TarHeader].None());
+    };
+
+    /// Read through the end marker, validating the remaining stream.
+    public finish(self): Result[Void] = {
+        check_cancellation() or return;
+        if self.finished then {
+            return Result[Void].Ok({});
+        };
+        while true then {
+            let next = self.next() or return;
+            if next.is_none() then {
+                return Result[Void].Ok({});
+            };
+            self.skip_current() or return;
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Detach the wrapped reader.
+    public into_inner(self): R = {
+        let inner = self.inner_ref();
+        self.inner = Option[R].None();
+        return inner;
+    };
+};
+
+/// Read the current tar member payload.
+given[R: Reader] TarReader[R]: Reader {
+    /// Read bytes from the current member; `Ok(0)` marks member EOF.
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        check_cancellation() or return;
+        if self.remaining == 0 or into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let amount = Int(min(self.remaining, Int64(into.count())));
+        let n = self.inner_ref().read(into = into[0..<amount]) or let error in {
+            return Result[Int].Error(archive_io_error("read tar payload", error));
+        };
+        if n < 0 or n > amount then {
+            panic("TarReader: Reader returned out-of-range count");
+        };
+        if n == 0 then {
+            return Result[Int].Error(
+                archive_error(
+                    ArchiveErrorKind.Truncated(),
+                    "read tar payload",
+                    "member ended before its declared size",
+                ),
+            );
+        };
+        self.remaining -= Int64(n);
+        return Result[Int].Ok(n);
+    };
+};
+
+/// A sequential tar writer using USTAR or PAX metadata as needed.
+public type mutable TarWriter[W: Writer](
+    protected mutable inner: Option[W],
+    protected mutable remaining: Int64,
+    protected mutable active: Bool,
+    protected mutable padding: Int,
+    protected mutable finished: Bool,
+);
+
+/// Construct and drive a tar writer.
+given[W: Writer] TarWriter[W] {
+    /// Wrap a sequential byte writer.
+    public new(into: W): TarWriter[W] =
+        TarWriter[W](Option[W].Some(into), 0, false, 0, false);
+
+    protected inner_ref(self): W = when self.inner in {
+        .Some(inner) then inner,
+        .None() then panic("TarWriter: inner already taken"),
+    };
+
+    protected write_bytes(self, bytes: []UInt8, operation: String): Result[Void] = {
+        self.inner_ref().write_all(from = bytes) or let error in {
+            return Result[Void].Error(archive_io_error(operation, error));
+        };
+        return Result[Void].Ok({});
+    };
+
+    /// Write a USTAR/PAX header and begin its payload.
+    public write_header(self, header: TarHeader): Result[Void] = {
+        if self.finished then {
+            return Result[Void].Error(
+                archive_error(
+                    ArchiveErrorKind.Lifecycle(),
+                    "write tar header",
+                    "writer is finished",
+                ),
+            );
+        };
+        if self.active then {
+            return Result[Void].Error(
+                archive_error(
+                    ArchiveErrorKind.Lifecycle(),
+                    "write tar header",
+                    "previous entry is not finished",
+                ),
+            );
+        };
+        let blocks = tar_encode_header(header) or return;
+        self.write_bytes(blocks.into_slice(), "write tar header") or return;
+        self.remaining = header.header_size;
+        self.padding = Int((512 - self.remaining % 512) % 512);
+        self.active = true;
+        return Result[Void].Ok({});
+    };
+
+    /// Finish the current payload and write its block padding.
+    public finish_entry(self): Result[Void] = {
+        if not self.active then {
+            return Result[Void].Ok({});
+        };
+        if self.remaining != 0 then {
+            return Result[Void].Error(
+                archive_error(
+                    ArchiveErrorKind.Lifecycle(),
+                    "finish tar entry",
+                    "declared payload is incomplete",
+                ),
+            );
+        };
+        if self.padding > 0 then {
+            self.write_bytes(make_bytes(self.padding), "pad tar entry") or return;
+        };
+        self.padding = 0;
+        self.active = false;
+        return Result[Void].Ok({});
+    };
+
+    /// Finish the active member and append the two zero end blocks.
+    public finish(self): Result[Void] = {
+        check_cancellation() or return;
+        if self.finished then {
+            return Result[Void].Ok({});
+        };
+        self.finish_entry() or return;
+        self.write_bytes(make_bytes(1024), "finish tar archive") or return;
+        self.inner_ref().flush() or let error in {
+            return Result[Void].Error(archive_io_error("finish tar archive", error));
+        };
+        self.finished = true;
+        return Result[Void].Ok({});
+    };
+
+    /// Finish the archive and detach the wrapped writer.
+    public into_inner(self): Result[W] = {
+        self.finish() or return;
+        let inner = self.inner_ref();
+        self.inner = Option[W].None();
+        return Result[W].Ok(inner);
+    };
+};
+
+/// Write the current tar member payload.
+given[W: Writer] TarWriter[W]: Writer {
+    /// Write current-member payload bytes.
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if self.finished or not self.active then {
+            return Result[Int].Error(
+                archive_error(
+                    ArchiveErrorKind.Lifecycle(),
+                    "write tar payload",
+                    "no active entry",
+                ),
+            );
+        };
+        if Int64(from.count()) > self.remaining then {
+            return Result[Int].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "write tar payload",
+                    "payload exceeds declared entry size",
+                ),
+            );
+        };
+        let n = self.inner_ref().write(from = from) or let error in {
+            return Result[Int].Error(archive_io_error("write tar payload", error));
+        };
+        if n < 0 or n > from.count() then {
+            panic("TarWriter: Writer returned out-of-range count");
+        };
+        if n == 0 and from.count() > 0 then {
+            return Result[Int].Error(IoError.write_zero());
+        };
+        self.remaining -= Int64(n);
+        return Result[Int].Ok(n);
+    };
+
+    /// Flush bytes already written to the wrapped Writer.
+    public flush(self): Result[Void] = {
+        self.inner_ref().flush() or let error in {
+            return Result[Void].Error(archive_io_error("flush tar output", error));
+        };
+        return Result[Void].Ok({});
+    };
+};
+
+protected type TarRawHeader(
+    name: String,
+    link: String,
+    size: Int64,
+    mode: Int64,
+    mtime: Int64,
+    typeflag: Int,
+    format: TarFormat,
+);
+
+protected let tar_block_zero(bytes: []UInt8): Bool = {
+    for byte in bytes then {
+        if byte != 0 then {
+            return false;
+        };
+    };
+    return true;
+};
+
+protected let tar_read_up_to_block[R: Reader](from: R, into: []mutable UInt8): Result[Int] = {
+    let mutable at = 0;
+    while at < into.count() then {
+        let n = from.read(into = into[at..<into.count()]) or let error in {
+            return Result[Int].Error(archive_io_error("read tar header", error));
+        };
+        if n < 0 or n > into.count() - at then {
+            panic("TarReader: Reader returned out-of-range count");
+        };
+        if n == 0 then {
+            return Result[Int].Ok(at);
+        };
+        at += n;
+    };
+    return Result[Int].Ok(at);
+};
+
+protected let tar_read_exact[R: Reader](
+    from: R,
+    into: []mutable UInt8,
+    operation: String,
+): Result[Void] = {
+    let mutable at = 0;
+    while at < into.count() then {
+        let n = from.read(into = into[at..<into.count()]) or let error in {
+            return Result[Void].Error(archive_io_error(operation, error));
+        };
+        if n < 0 or n > into.count() - at then {
+            panic("TarReader: Reader returned out-of-range count");
+        };
+        if n == 0 then {
+            return Result[Void].Error(
+                archive_error(
+                    ArchiveErrorKind.Truncated(),
+                    operation,
+                    "unexpected end of tar stream",
+                ),
+            );
+        };
+        at += n;
+    };
+    return Result[Void].Ok({});
+};
+
+protected let tar_decode_string(bytes: []UInt8, operation: String): Result[String] = {
+    let mutable end = bytes.count();
+    while end > 0 and (bytes[end - 1] == 0 or bytes[end - 1] == 10) then {
+        end -= 1;
+    };
+    let text = String.from_bytes(bytes[0..<end]) or else {
+        return Result[String].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                operation,
+                "metadata is not valid UTF-8",
+            ),
+        );
+    };
+    return Result[String].Ok(text);
+};
+
+protected let tar_parse_decimal(bytes: []UInt8, start: Int, end: Int): Result[Int64] = {
+    let mutable at = start;
+    let mutable negative = false;
+    if at < end and bytes[at] == 45 then {
+        negative = true;
+        at += 1;
+    };
+    let mutable value: Int64 = 0;
+    let first = at;
+    while at < end and bytes[at] >= 48 and bytes[at] <= 57 then {
+        let digit = Int64(bytes[at] - 48);
+        if value > (Int64.max_value() - digit) / 10 then {
+            return Result[Int64].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "parse tar number",
+                    "numeric field overflow",
+                ),
+            );
+        };
+        value = value * 10 + digit;
+        at += 1;
+    };
+    if at == first or at != end then {
+        return Result[Int64].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "parse tar number",
+                "invalid decimal field",
+            ),
+        );
+    };
+    return Result[Int64].Ok(if negative then 0 - value else value);
+};
+
+protected let tar_parse_octal_or_binary(bytes: []UInt8): Result[Int64] = {
+    if bytes.count() > 0 and (bytes[0] & 128) != 0 then {
+        let mutable value: Int64 = Int64(bytes[0] & 127);
+        for index in 1..<bytes.count() then {
+            if value > (Int64.max_value() - Int64(bytes[index])) / 256 then {
+                return Result[Int64].Error(
+                    archive_error(
+                        ArchiveErrorKind.InvalidFormat(),
+                        "parse tar number",
+                        "base-256 field overflow",
+                    ),
+                );
+            };
+            value = value * 256 + Int64(bytes[index]);
+        };
+        return Result[Int64].Ok(value);
+    };
+    let mutable start = 0;
+    let mutable end = bytes.count();
+    while start < end and (bytes[start] == 0 or bytes[start] == 32) then {
+        start += 1;
+    };
+    while end > start and (bytes[end - 1] == 0 or bytes[end - 1] == 32) then {
+        end -= 1;
+    };
+    if start == end then {
+        return Result[Int64].Ok(0);
+    };
+    let mutable value: Int64 = 0;
+    for index in start..<end then {
+        if bytes[index] < 48 or bytes[index] > 55 then {
+            return Result[Int64].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "parse tar number",
+                    "invalid octal field",
+                ),
+            );
+        };
+        let digit = Int64(bytes[index] - 48);
+        if value > (Int64.max_value() - digit) / 8 then {
+            return Result[Int64].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "parse tar number",
+                    "octal field overflow",
+                ),
+            );
+        };
+        value = value * 8 + digit;
+    };
+    return Result[Int64].Ok(value);
+};
+
+protected let tar_parse_header(bytes: []UInt8): Result[TarRawHeader] = {
+    let name = tar_decode_string(bytes[0..<100], "read tar name") or return;
+    let mode = tar_parse_octal_or_binary(bytes[100..<108]) or return;
+    let size = tar_parse_octal_or_binary(bytes[124..<136]) or return;
+    let mtime = tar_parse_octal_or_binary(bytes[136..<148]) or return;
+    let expected = tar_parse_octal_or_binary(bytes[148..<156]) or return;
+    let mutable unsigned_sum: Int64 = 0;
+    let mutable signed_sum: Int64 = 0;
+    for index in 0..<512 then {
+        let byte = if index >= 148 and index < 156 then Int64(32)
+        else Int64(bytes[index]);
+        unsigned_sum += byte;
+        signed_sum += if bytes[index] >= 128 and not (index >= 148 and index < 156) then Int64(
+            bytes[index],
+        ) - 256 else byte;
+    };
+    if expected != unsigned_sum and expected != signed_sum then {
+        return Result[TarRawHeader].Error(
+            archive_error(
+                ArchiveErrorKind.Checksum(),
+                "read tar header",
+                "header checksum mismatch: stored " + expected.to_string() + ", computed " + unsigned_sum.to_string(
+                ),
+            ),
+        );
+    };
+    if size < 0 then {
+        return Result[TarRawHeader].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "read tar header",
+                "negative member size",
+            ),
+        );
+    };
+    let typeflag = Int(bytes[156]);
+    let link = tar_decode_string(bytes[157..<257], "read tar link name") or return;
+    let magic = bytes[257..<263];
+    let format = if magic.count() >= 6 and magic[0] == 117 and magic[1] == 115 and magic[
+        2
+    ] == 116 and magic[3] == 97 and magic[4] == 114 and magic[5] == 32 then TarFormat.Gnu(
+    )
+    else if magic.count() >= 6 and magic[0] == 117 and magic[1] == 115 and magic[2] == 116 and magic[
+        3
+    ] == 97 and magic[4] == 114 then TarFormat.Ustar() else TarFormat.Unknown();
+    let prefix = tar_decode_string(bytes[345..<500], "read tar prefix") or return;
+    let full_name = if prefix.count() > 0 and format is .Ustar() then prefix + "/" + name
+    else name;
+    return Result[TarRawHeader].Ok(
+        TarRawHeader(full_name, link, size, mode, mtime, typeflag, format),
+    );
+};
+
+protected let tar_apply_pax(
+    base: TarPaxValues,
+    bytes: []UInt8,
+    _global: Bool,
+): Result[TarPaxValues] = {
+    let result = TarPaxValues(base.path, base.link_path, base.size, base.mtime, base.mode);
+    let mutable at = 0;
+    while at < bytes.count() then {
+        let length_start = at;
+        while at < bytes.count() and bytes[at] != 32 then {
+            at += 1;
+        };
+        if at >= bytes.count() then {
+            return Result[TarPaxValues].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "read PAX record",
+                    "record length has no separator",
+                ),
+            );
+        };
+        let length = Int(tar_parse_decimal(bytes, length_start, at) or return);
+        if length < at - length_start + 2 or length > bytes.count() - length_start then {
+            return Result[TarPaxValues].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "read PAX record",
+                    "invalid record length",
+                ),
+            );
+        };
+        let record_end = length_start + length;
+        let content_start = at + 1;
+        let value_end = record_end - 1;
+        if bytes[value_end] != 10 then {
+            return Result[TarPaxValues].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "read PAX record",
+                    "record lacks newline",
+                ),
+            );
+        };
+        let mutable equals = content_start;
+        while equals < value_end and bytes[equals] != 61 then {
+            equals += 1;
+        };
+        if equals == content_start or equals >= value_end then {
+            return Result[TarPaxValues].Error(
+                archive_error(
+                    ArchiveErrorKind.InvalidFormat(),
+                    "read PAX record",
+                    "record lacks key/value separator",
+                ),
+            );
+        };
+        let key = tar_decode_string(bytes[content_start..<equals], "read PAX key") or return;
+        let value = tar_decode_string(bytes[equals + 1..<value_end], "read PAX value") or return;
+        if key == "path" then {
+            result.path = Option[String].Some(value);
+        } else if key == "linkpath" then {
+            result.link_path = Option[String].Some(value);
+        } else if key == "size" then {
+            result.size = Option[Int64].Some(
+                tar_parse_decimal(value.as_bytes(), 0, value.count()) or return,
+            );
+        } else if key == "mtime" then {
+            let mutable end = 0;
+            while end < value.count() and value.as_bytes()[end] != 46 then {
+                end += 1;
+            };
+            result.mtime = Option[Int64].Some(
+                tar_parse_decimal(value.as_bytes(), 0, end) or return,
+            );
+        } else if key == "mode" then {
+            result.mode = Option[Int64].Some(
+                tar_parse_decimal(value.as_bytes(), 0, value.count()) or return,
+            );
+        };
+        at = record_end;
+    };
+    return Result[TarPaxValues].Ok(result);
+};
+
+protected let tar_finish_header(
+    raw: TarRawHeader,
+    pax: TarPaxValues,
+    long_name: Option[String],
+    long_link: Option[String],
+): Result[TarHeader] = {
+    let name = when long_name in {
+        .Some(value) then value,
+        .None() then when pax.path in {
+            .Some(value) then value,
+            .None() then raw.name,
+        },
+    };
+    let link = when long_link in {
+        .Some(value) then Option[String].Some(value),
+        .None() then when pax.link_path in {
+            .Some(value) then Option[String].Some(value),
+            .None() then if raw.link.count() > 0 then Option[String].Some(raw.link)
+            else Option[String].None(),
+        },
+    };
+    let size = when pax.size in {
+        .Some(value) then value,
+        .None() then raw.size,
+    };
+    if size < 0 then {
+        return Result[TarHeader].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "read tar header",
+                "PAX size is negative",
+            ),
+        );
+    };
+    let mode_value = when pax.mode in {
+        .Some(value) then value,
+        .None() then raw.mode,
+    };
+    if mode_value < 0 or mode_value > Int64(UInt32.max_value()) then {
+        return Result[TarHeader].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "read tar header",
+                "invalid permission mode",
+            ),
+        );
+    };
+    let mtime_value = when pax.mtime in {
+        .Some(value) then value,
+        .None() then raw.mtime,
+    };
+    let kind = if raw.typeflag == 0 or raw.typeflag == 48 or raw.typeflag == 55 then ArchiveEntryKind.RegularFile(
+    )
+    else if raw.typeflag == 53 then ArchiveEntryKind.Directory()
+    else if raw.typeflag == 50 then ArchiveEntryKind.Symlink()
+    else if raw.typeflag == 49 then ArchiveEntryKind.HardLink()
+    else ArchiveEntryKind.Other();
+    let format = if pax.path.is_some() or pax.link_path.is_some() or pax.size.is_some() or pax.mtime.is_some(
+    ) or pax.mode.is_some() then TarFormat.Pax() else raw.format;
+    return Result[TarHeader].Ok(
+        TarHeader(
+            name,
+            kind,
+            if kind is .RegularFile() then size else 0,
+            Option[Permission].Some(Permission.from_mode(UInt32(mode_value))),
+            Option[DateTime].Some(DateTime.from_unix_seconds(mtime_value)),
+            link,
+            format,
+        ),
+    );
+};
+
+protected let tar_fits_octal(value: Int64, width: Int): Bool =
+    value >= 0 and value < (Int64(1) << Int64((width - 1) * 3));
+
+protected let tar_put_octal(block: []mutable UInt8, at: Int, width: Int, value: Int64): Void = {
+    let digits = width - 1;
+    for index in 0..<width then {
+        block[at + index] = 48;
+    };
+    let mutable cursor = digits - 1;
+    let mutable current = value;
+    while current > 0 and cursor >= 0 then {
+        block[at + cursor] = UInt8(48 + Int(current % 8));
+        current = current / 8;
+        cursor -= 1;
+    };
+    block[at + digits] = 0;
+};
+
+protected let tar_copy_field(
+    block: []mutable UInt8,
+    at: Int,
+    width: Int,
+    text: String,
+): Void = {
+    let bytes = text.as_bytes();
+    let count = min(bytes.count(), width);
+    for index in 0..<count then {
+        block[at + index] = bytes[index];
+    };
+};
+
+protected let tar_split_name(name: String): Option[Pair[String, String]] = {
+    let bytes = name.as_bytes();
+    if bytes.count() <= 100 then {
+        return Option[Pair[String, String]].Some(Pair[String, String](name, ""));
+    };
+    let mutable split = bytes.count();
+    while split > 0 then {
+        split -= 1;
+        if bytes[split] == 47 then {
+            let prefix_length = split;
+            let name_length = bytes.count() - split - 1;
+            if prefix_length <= 155 and name_length <= 100 then {
+                let prefix = unsafe {
+                    String.from_bytes(bytes[0..<split]).unwrap()
+                };
+                let base = unsafe {
+                    String.from_bytes(bytes[split + 1..<bytes.count()]).unwrap()
+                };
+                return Option[Pair[String, String]].Some(
+                    Pair[String, String](base, prefix),
+                );
+            };
+        };
+    };
+    return Option[Pair[String, String]].None();
+};
+
+protected let tar_pax_record(key: String, value: String): List[UInt8] = {
+    let payload = key + "=" + value + "\n";
+    let mutable length = payload.count() + 3;
+    while true then {
+        let candidate = payload.count() + length.to_string().count() + 1;
+        if candidate == length then {
+            break;
+        };
+        length = candidate;
+    };
+    let out = List[UInt8].new();
+    out.push_slice((length.to_string() + " " + payload).as_bytes());
+    return out;
+};
+
+protected let tar_encode_header(header: TarHeader): Result[List[UInt8]] = {
+    let split = tar_split_name(header.header_name);
+    let link_fits = when header.header_link in {
+        .Some(link) then link.count() <= 100,
+        .None() then true,
+    };
+    let mutable pax = List[UInt8].new();
+    if split.is_none() then {
+        pax.push_slice(tar_pax_record("path", header.header_name).into_slice());
+    };
+    if not link_fits then {
+        pax.push_slice(
+            tar_pax_record("linkpath", header.header_link.unwrap()).into_slice(),
+        );
+    };
+    if not tar_fits_octal(header.header_size, 12) then {
+        pax.push_slice(
+            tar_pax_record("size", header.header_size.to_string()).into_slice(),
+        );
+    };
+    let force_pax = header.header_format is .Pax();
+    if header.header_format is .Gnu() then {
+        return Result[List[UInt8]].Error(
+            archive_error(
+                ArchiveErrorKind.UnsupportedFormat(),
+                "write tar header",
+                "GNU tar writing is not supported; use PAX",
+            ),
+        );
+    };
+    if force_pax and pax.is_empty() then {
+        pax.push_slice(tar_pax_record("comment", "Koral PAX").into_slice());
+    };
+    let out = List[UInt8].new();
+    if pax.count() > 0 then {
+        let extension = TarHeader(
+            "PaxHeaders.0/" + header.header_name,
+            ArchiveEntryKind.RegularFile(),
+            Int64(pax.count()),
+            Option[Permission].Some(Permission.from_mode(0o644)),
+            Option[DateTime].None(),
+            Option[String].None(),
+            TarFormat.Pax(),
+        );
+        let extension_block = tar_encode_raw_header(
+            extension,
+            Int64(pax.count()),
+            "PaxHeaders.0",
+            120,
+            true,
+        ) or return;
+        out.push_slice(extension_block.into_slice());
+        let pax_length = pax.count();
+        out.push_slice(pax.into_slice());
+        let padding = (512 - pax_length % 512) % 512;
+        for _ in 0..<padding then {
+            out.push(0);
+        };
+    };
+    let parts = when split in {
+        .Some(value) then value,
+        .None() then Pair[String, String](tar_name_fallback(header.header_name), ""),
+    };
+    let size = if tar_fits_octal(header.header_size, 12) then header.header_size else 0;
+    let typeflag = when header.header_kind in {
+        .RegularFile() then 48,
+        .Directory() then 53,
+        .Symlink() then 50,
+        .HardLink() then 49,
+        .Other() then 48,
+    };
+    out.push_slice(
+        (tar_encode_raw_header(header, size, parts.first, typeflag, false) or return).into_slice(
+        ),
+    );
+    return Result[List[UInt8]].Ok(out);
+};
+
+protected let tar_name_fallback(name: String): String = {
+    let bytes = name.as_bytes();
+    if bytes.count() <= 100 then {
+        return name;
+    };
+    return "PaxFallback";
+};
+
+protected let tar_encode_raw_header(
+    header: TarHeader,
+    size: Int64,
+    name: String,
+    typeflag: Int,
+    is_pax: Bool,
+): Result[List[UInt8]] = {
+    if name.count() > 100 then {
+        return Result[List[UInt8]].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "write tar header",
+                "header name does not fit USTAR",
+            ),
+        );
+    };
+    let mutable link = when header.header_link in {
+        .Some(value) then value,
+        .None() then "",
+    };
+    if link.count() > 100 and not is_pax then {
+        link = tar_name_fallback(link);
+    };
+    let mode = when header.header_permissions in {
+        .Some(value) then Int64(value.mode()),
+        .None() then if header.header_kind is .Directory() then Int64(0o755)
+        else Int64(0o644),
+    };
+    let mtime = when header.header_modified in {
+        .Some(value) then value.to_unix_seconds(),
+        .None() then 0,
+    };
+    if not tar_fits_octal(size, 12) or not tar_fits_octal(mode, 8) or not tar_fits_octal(
+        mtime,
+        12,
+    ) then {
+        return Result[List[UInt8]].Error(
+            archive_error(
+                ArchiveErrorKind.InvalidFormat(),
+                "write tar header",
+                "numeric field cannot be represented",
+            ),
+        );
+    };
+    let block = make_bytes(512);
+    tar_copy_field(block, 0, 100, name);
+    tar_put_octal(block, 100, 8, mode);
+    tar_put_octal(block, 108, 8, 0);
+    tar_put_octal(block, 116, 8, 0);
+    tar_put_octal(block, 124, 12, size);
+    tar_put_octal(block, 136, 12, mtime);
+    for index in 148..<156 then {
+        block[index] = 32;
+    };
+    block[156] = UInt8(typeflag);
+    tar_copy_field(block, 157, 100, link);
+    let magic = "ustar\0";
+    tar_copy_field(block, 257, 6, magic);
+    tar_copy_field(block, 263, 2, "00");
+    let split = tar_split_name(header.header_name);
+    if not is_pax and split.is_some() then {
+        tar_copy_field(block, 345, 155, split.unwrap().second);
+    };
+    let mutable sum: Int64 = 0;
+    for byte in block then {
+        sum += Int64(byte);
+    };
+    tar_put_octal(block, 148, 8, sum);
+    let out = List[UInt8].new(capacity = block.count());
+    out.push_slice(block);
+    return Result[List[UInt8]].Ok(out);
+};
