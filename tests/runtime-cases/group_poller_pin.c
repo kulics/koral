@@ -429,6 +429,94 @@ static void socket_migration_case(void) {
     __koral_socket_close(listener);
 }
 
+static int64_t g_shared_listener = -1;
+static int g_shared_accept_entered = 0;
+static int g_shared_accept_release = 0;
+static int64_t g_shared_accepted[2] = {-1, -1};
+
+static void shared_accept_group(int index) {
+    __atomic_fetch_add(&g_shared_accept_entered, 1, __ATOMIC_ACQ_REL);
+    while (!__atomic_load_n(
+            &g_shared_accept_release, __ATOMIC_ACQUIRE)) {
+        __koral_vt_yield_now();
+    }
+    g_shared_accepted[index] =
+        __koral_socket_accept(g_shared_listener, NULL, NULL);
+}
+
+static void shared_accept_group_zero(void) {
+    shared_accept_group(0);
+}
+
+static void shared_accept_group_one(void) {
+    shared_accept_group(1);
+}
+
+static void shared_listener_accept_case(void) {
+    g_shared_listener = __koral_socket_create(2, 1, 0);
+    uint8_t addr[16];
+    uint32_t length = 0;
+    fill_loopback(addr, &length, 0);
+    if (g_shared_listener < 0 ||
+        __koral_socket_bind(g_shared_listener, addr, length) != 0 ||
+        __koral_socket_listen(g_shared_listener, 4) != 0) {
+        mark_failure("shared_listener_setup_fail");
+        return;
+    }
+    fill_loopback(addr, &length, bound_port(g_shared_listener));
+
+    uint8_t* handles[2] = {NULL, NULL};
+    uint64_t tids[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        struct __koral_Closure closure;
+        closure.fn = (void*)(i == 0
+            ? shared_accept_group_zero
+            : shared_accept_group_one);
+        closure.env = NULL;
+        closure.drop = NULL;
+        if (__koral_spawn_parallel(
+                &handles[i], &tids[i], closure, 0) != 0) {
+            mark_failure("shared_listener_spawn_fail");
+            return;
+        }
+    }
+    for (int i = 0; i < 1000 &&
+         __atomic_load_n(
+             &g_shared_accept_entered, __ATOMIC_ACQUIRE) != 2; i++) {
+        raw_sleep_ms(1);
+    }
+    if (__atomic_load_n(
+            &g_shared_accept_entered, __ATOMIC_ACQUIRE) != 2) {
+        mark_failure("shared_listener_enter_fail");
+    }
+    __atomic_store_n(&g_shared_accept_release, 1, __ATOMIC_RELEASE);
+    raw_sleep_ms(60);
+
+    int64_t peers[2] = {-1, -1};
+    for (int i = 0; i < 2; i++) {
+        peers[i] = __koral_socket_create(2, 1, 0);
+        if (peers[i] < 0 ||
+            __koral_socket_connect(peers[i], addr, length) != 0) {
+            mark_failure("shared_listener_connect_fail");
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (handles[i] != NULL && __koral_thread_join(handles[i]) != 0) {
+            mark_failure("shared_listener_join_fail");
+        }
+        if (g_shared_accepted[i] < 0) {
+            mark_failure("shared_listener_accept_fail");
+        }
+        if (g_shared_accepted[i] >= 0) {
+            __koral_socket_close(g_shared_accepted[i]);
+        }
+        if (peers[i] >= 0) {
+            __koral_socket_close(peers[i]);
+        }
+    }
+    __koral_socket_close(g_shared_listener);
+}
+
 static void test_root(void* arg) {
     (void)arg;
     process_pipe_case();
@@ -451,6 +539,7 @@ int main(int argc, char** argv) {
     g_program = argv[0];
 
     socket_migration_case();
+    shared_listener_accept_case();
     uint8_t* handle = NULL;
     uint64_t tid = 0;
     struct __koral_Closure closure;
