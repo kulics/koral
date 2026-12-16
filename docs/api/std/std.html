@@ -19,6 +19,7 @@
             <h2>Modules</h2>
             <a class="" href="index.html">Overview</a>
             <a class="active" href="std.html">std</a>
+            <a href="archive.html">std/archive</a>
             <a href="async.html">std/async</a>
             <a href="base64.html">std/base64</a>
             <a href="cli.html">std/cli</a>
@@ -44,6 +45,7 @@
             <a href="tls.html">std/tls</a>
             <a href="toml.html">std/toml</a>
             <a href="url.html">std/url</a>
+            <a href="websocket.html">std/websocket</a>
         </nav>
     </aside>
     <main class="content" id="content">
@@ -59,10 +61,22 @@
             <a href="#givens">Given implementations</a>
         </nav>
         <section class="api-section" id="functions">
-            <h2>Free Functions <span class="count">24</span></h2>
+            <h2>Free Functions <span class="count">28</span></h2>
+            <article class="api-item">
+                <p class="api-doc">Return whether the current virtual thread has received cancellation.</p>
+                <pre><code>public let cancellation_requested(): Bool;</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">Return the current virtual thread&#39;s cancellation reason.</p>
+                <pre><code>public let cancellation_reason(): Option[CancellationReason];</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">Return a cancellation error unless the current task is still live.</p>
+                <pre><code>public let check_cancellation(): Result[Void];</code></pre>
+            </article>
             <article class="api-item">
                 <p class="api-doc">休眠指定时间</p>
-                <pre><code>public let sleep(d: Duration): Void;</code></pre>
+                <pre><code>public let sleep(d: Duration): Result[Void];</code></pre>
             </article>
             <article class="api-item">
                 <p class="api-doc">A `count`-byte window of zeros（工厂窗：`[]mutable UInt8` 无主窗，出生</p>
@@ -115,6 +129,10 @@
             <article class="api-item">
                 <p class="api-doc">Moves the value out of `p` and leaves the memory uninitialized.</p>
                 <pre><code>public let unsafe intrinsic take_memory[T: Any](p: *mutable T): T;</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">Return the Unicode Character Database version behind the standard library.</p>
+                <pre><code>public let unicode_version(): String;</code></pre>
             </article>
             <article class="api-item">
                 <p class="api-doc">Return the larger of `a` and `b`.</p>
@@ -384,7 +402,18 @@
             </article>
         </section>
         <section class="api-section" id="types">
-            <h2>Types <span class="count">90</span></h2>
+            <h2>Types <span class="count">93</span></h2>
+            <article class="api-item">
+                <p class="api-doc">Stable reason published by cooperative cancellation.</p>
+                <pre><code>public type sendable CancellationReason {
+    Requested(),
+    DeadlineExceeded(),
+};</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">A cooperative cancellation failure.</p>
+                <pre><code>public type sendable CancellationError;</code></pre>
+            </article>
             <article class="api-item">
                 <p class="api-doc">A NUL-terminated byte string for handing text to C APIs that take `char*`.</p>
                 <p class="api-doc"></p>
@@ -743,6 +772,19 @@
 };</code></pre>
             </article>
             <article class="api-item">
+                <p class="api-doc">Unicode normalization forms supported by the root standard library.</p>
+                <pre><code>public type sendable UnicodeNormalizationForm {
+    /// Canonical composition.
+    Nfc(),
+    /// Canonical decomposition.
+    Nfd(),
+    /// Compatibility composition.
+    Nfkc(),
+    /// Compatibility decomposition.
+    Nfkd(),
+};</code></pre>
+            </article>
+            <article class="api-item">
                 <p class="api-doc">A Unicode code point from U+0000 to U+10FFFF, possibly invalid when built</p>
                 <p class="api-doc">with `from_uint32_unchecked`.</p>
                 <pre><code>public type sendable Rune;</code></pre>
@@ -885,7 +927,7 @@
             </article>
         </section>
         <section class="api-section" id="givens">
-            <h2>Given Implementations <span class="count">583</span></h2>
+            <h2>Given Implementations <span class="count">585</span></h2>
             <article class="api-item">
                 <p class="api-doc">`Zero` for `Int`: returns zero.</p>
                 <pre><code>given Int: Zero {
@@ -2746,6 +2788,22 @@
                 <pre><code>given WrappingUInt64: ShiftRight[WrappingUInt64] {
     /// Returns `self` shifted right by `other` bits, zero-filling and masking `other` modulo the width in bits.
     public shift_right(self, other: WrappingUInt64): WrappingUInt64;
+};</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">Expose cancellation failures through the standard Error interface.</p>
+                <pre><code>given CancellationError: Error {
+    /// Return a stable human-readable cancellation diagnostic.
+    public message(self): String;
+    /// Cancellation failures do not wrap another error.
+    public source(self): Option[Error];
+};</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">Inspect cooperative cancellation failures.</p>
+                <pre><code>given CancellationError {
+    /// Return the requested or deadline reason.
+    public reason(self): CancellationReason;
 };</code></pre>
             </article>
             <article class="api-item">
@@ -4670,6 +4728,10 @@
     /// which would render `STRAßE`; full-mapping expansions (`ß` → `SS`)
     /// never happen.
     public to_uppercase(self): Rune;
+    /// Return the Unicode simple case-folding mapping. Multi-codepoint
+    /// full-fold mappings are not applied, so the rune is returned unchanged
+    /// when Unicode defines no one-codepoint fold for it.
+    public simple_case_fold(self): Rune;
     /// Unicode letter predicate (Python `str.isalpha`: the `L*` categories).
     public is_alphabetic(self): Bool;
     /// Unicode number predicate (Python `str.isnumeric`: the `N*` categories).
@@ -5155,6 +5217,24 @@
     /// folding: rune by rune, two runes match when equal, or their simple
     /// lowercase forms match, or their simple uppercase forms match.
     public equals_ignore_case(self, other: String): Bool;
+    /// Return the full default Unicode case fold. Unlike `to_lowercase`,
+    /// mappings may expand to multiple runes, as in `ß` → `ss`.
+    public case_fold(self): String;
+    /// Return the canonical caseless form: normalize to NFD, apply full
+    /// default case folding, then normalize the result to NFD.
+    public canonical_case_fold(self): String;
+    /// Return whether the strings are equal under full default Unicode
+    /// case folding, without canonical or compatibility normalization.
+    public equals_case_fold(self, other: String): Bool;
+    /// Return whether the strings are canonically equivalent under NFC.
+    public equals_canonical(self, other: String): Bool;
+    /// Return whether the strings have the same canonical caseless form.
+    public equals_canonical_case_fold(self, other: String): Bool;
+    /// Normalize the string with the requested Unicode 13.0.0 form.
+    public normalize(self, form: UnicodeNormalizationForm = .Nfc()): String;
+    /// Return whether the string already has the requested Unicode
+    /// normalization form.
+    public is_normalized(self, form: UnicodeNormalizationForm = .Nfc()): Bool;
     /// Return the byte index of the first occurrence of `pat`, or `None` when
     /// absent; `from` names the byte index to search from (default 0). An
     /// empty pattern matches at `from` itself (so `find(&quot;&quot;)` is `Some(0)`),

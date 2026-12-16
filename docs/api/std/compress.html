@@ -19,6 +19,7 @@
             <h2>Modules</h2>
             <a class="" href="index.html">Overview</a>
             <a href="std.html">std</a>
+            <a href="archive.html">std/archive</a>
             <a href="async.html">std/async</a>
             <a href="base64.html">std/base64</a>
             <a href="cli.html">std/cli</a>
@@ -44,6 +45,7 @@
             <a href="tls.html">std/tls</a>
             <a href="toml.html">std/toml</a>
             <a href="url.html">std/url</a>
+            <a href="websocket.html">std/websocket</a>
         </nav>
     </aside>
     <main class="content" id="content">
@@ -67,13 +69,20 @@
             <p class="empty">No public entries.</p>
         </section>
         <section class="api-section" id="types">
-            <h2>Types <span class="count">10</span></h2>
+            <h2>Types <span class="count">12</span></h2>
             <article class="api-item">
                 <p class="api-doc">A streaming RFC 1952 gzip decoder.</p>
                 <pre><code>public type mutable GzipDecoder[R: Reader];</code></pre>
             </article>
             <article class="api-item">
                 <p class="api-doc">A streaming RFC 1950 zlib-wrapped DEFLATE decoder.</p>
+                <pre><code>public type mutable ZlibDecoder[R: Reader];</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">A streaming raw RFC 1951 DEFLATE decoder.</p>
+                <p class="api-doc"></p>
+                <p class="api-doc">Raw streams have no zlib/gzip wrapper and therefore no embedded checksum;</p>
+                <p class="api-doc">enclosing formats such as ZIP validate the decoded payload independently.</p>
                 <pre><code>public type mutable DeflateDecoder[R: Reader];</code></pre>
             </article>
             <article class="api-item">
@@ -82,6 +91,13 @@
             </article>
             <article class="api-item">
                 <p class="api-doc">A streaming RFC 1950 zlib-wrapped DEFLATE encoder.</p>
+                <pre><code>public type mutable ZlibEncoder[W: Writer];</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">A streaming raw RFC 1951 DEFLATE encoder.</p>
+                <p class="api-doc"></p>
+                <p class="api-doc">Unlike `ZlibEncoder`, this type emits no zlib wrapper or Adler-32</p>
+                <p class="api-doc">trailer, which is the representation used by ZIP method 8.</p>
                 <pre><code>public type mutable DeflateEncoder[W: Writer];</code></pre>
             </article>
             <article class="api-item">
@@ -133,7 +149,7 @@
             </article>
         </section>
         <section class="api-section" id="givens">
-            <h2>Given Implementations <span class="count">15</span></h2>
+            <h2>Given Implementations <span class="count">20</span></h2>
             <article class="api-item">
                 <p class="api-doc">Construct, inspect, and finish streaming gzip decoders.</p>
                 <pre><code>given[R: Reader] GzipDecoder[R] {
@@ -176,12 +192,12 @@
             </article>
             <article class="api-item">
                 <p class="api-doc">Construct, inspect, and finish streaming zlib/DEFLATE decoders.</p>
-                <pre><code>given[R: Reader] DeflateDecoder[R] {
+                <pre><code>given[R: Reader] ZlibDecoder[R] {
     /// Create a zlib-wrapped DEFLATE decoder without consuming input.
     ///
     /// Format, checksum, I/O, truncation, and output-limit failures are
     /// reported by later reads or `finish`.
-    public new(from: R, options: DecompressionOptions =): Result[DeflateDecoder[R]];
+    public new(from: R, options: DecompressionOptions =): Result[ZlibDecoder[R]];
     /// Return the compressed bytes consumed from the wrapped reader.
     public position(self): Int;
     /// Return the decoded bytes produced from the stream so far.
@@ -206,11 +222,35 @@
             </article>
             <article class="api-item">
                 <p class="api-doc">Read decoded zlib/DEFLATE bytes through the standard Reader interface.</p>
-                <pre><code>given[R: Reader] DeflateDecoder[R]: Reader {
+                <pre><code>given[R: Reader] ZlibDecoder[R]: Reader {
     /// Return up to the requested number of decoded bytes.
     ///
     /// Returns zero after valid EOF; terminal format, checksum, truncation,
     /// output-limit, or source I/O failures are returned as errors.
+    public read(self, into: []mutable UInt8 =): Result[Int];
+};</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">Construct, inspect, and finish raw DEFLATE decoders.</p>
+                <pre><code>given[R: Reader] DeflateDecoder[R] {
+    /// Create a raw decoder without consuming input.
+    public new(from: R, options: DecompressionOptions =): Result[DeflateDecoder[R]];
+    /// Return the compressed bytes consumed from the wrapped reader.
+    public position(self): Int;
+    /// Return the decoded bytes produced so far.
+    public decoded_position(self): Int;
+    /// Drain and validate the remaining raw stream.
+    public finish(self): Result[Void];
+    /// Validate the stream and detach the wrapped reader.
+    public into_inner(self): Result[R];
+    /// Validate and return the wrapped reader plus owned read-ahead bytes.
+    public into_parts(self): Result[Pair[R, []UInt8]];
+};</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">Read decoded raw DEFLATE bytes through the standard Reader interface.</p>
+                <pre><code>given[R: Reader] DeflateDecoder[R]: Reader {
+    /// Return decoded bytes, or zero after the validated raw stream ends.
     public read(self, into: []mutable UInt8 =): Result[Int];
 };</code></pre>
             </article>
@@ -250,12 +290,12 @@
             </article>
             <article class="api-item">
                 <p class="api-doc">Construct and finalize streaming zlib-wrapped DEFLATE encoders.</p>
-                <pre><code>given[W: Writer] DeflateEncoder[W] {
+                <pre><code>given[W: Writer] ZlibEncoder[W] {
     /// Create an encoder that writes an RFC 1950 stream into `into`.
     ///
     /// Returns the encoder on success. Actual output failures are reported by
     /// later writes, flushes, or `finish`, and remain remembered.
-    public new(into: W, options: CompressionOptions =): Result[DeflateEncoder[W]];
+    public new(into: W, options: CompressionOptions =): Result[ZlibEncoder[W]];
     /// Return the number of uncompressed bytes accepted by `write`.
     public position(self): Int;
     /// Emit the final DEFLATE block and Adler-32 trailer, then flush.
@@ -271,7 +311,7 @@
             </article>
             <article class="api-item">
                 <p class="api-doc">Write and flush zlib payload bytes through the standard Writer interface.</p>
-                <pre><code>given[W: Writer] DeflateEncoder[W]: Writer {
+                <pre><code>given[W: Writer] ZlibEncoder[W]: Writer {
     /// Accept all source bytes or return the remembered compression/I/O error.
     public write(self, from: []UInt8 =): Result[Int];
     /// Render complete pending stored blocks and flush without finishing.
@@ -280,6 +320,32 @@
             </article>
             <article class="api-item">
                 <p class="api-doc">Release a zlib encoder without implicitly completing its stream.</p>
+                <pre><code>given[W: Writer] ZlibEncoder[W]: Drop {};</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">Construct and finalize raw DEFLATE encoders.</p>
+                <pre><code>given[W: Writer] DeflateEncoder[W] {
+    /// Create an encoder that writes raw RFC 1951 DEFLATE bytes into `into`.
+    public new(into: W, options: CompressionOptions =): Result[DeflateEncoder[W]];
+    /// Return the number of uncompressed bytes accepted by `write`.
+    public position(self): Int;
+    /// Emit the final raw DEFLATE block and flush the wrapped writer.
+    public finish(self): Result[Void];
+    /// Finish and detach the wrapped writer.
+    public into_inner(self): Result[W];
+};</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">Write raw DEFLATE payload bytes through the standard Writer interface.</p>
+                <pre><code>given[W: Writer] DeflateEncoder[W]: Writer {
+    /// Accept uncompressed input or return the remembered compression error.
+    public write(self, from: []UInt8 =): Result[Int];
+    /// Render pending complete blocks and flush the wrapped writer.
+    public flush(self): Result[Void];
+};</code></pre>
+            </article>
+            <article class="api-item">
+                <p class="api-doc">Flush only already-rendered raw DEFLATE output when dropped.</p>
                 <pre><code>given[W: Writer] DeflateEncoder[W]: Drop {};</code></pre>
             </article>
             <article class="api-item">
