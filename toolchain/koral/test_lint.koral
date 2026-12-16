@@ -10,7 +10,12 @@
 // ============================================================================
 
 using "koral/lint" { find_orphan_sources, lint_orphans, render_layout_problem };
+using "koral" {
+    load_config,
+    target_module_for_test,
+};
 using "std/os" { ... };
+using "std/testing" { ... };
 
 type mutable TestRunner(mutable pass_count: Int, mutable fail_count: Int);
 
@@ -28,6 +33,28 @@ given TestRunner {
             println("  expected: [" + expected_text + "]");
             println("  got:      [" + got_text + "]");
         };
+    };
+
+    check_target(
+        self,
+        name: String,
+        got: Result[String],
+        expected: String,
+    ): Void = when got in {
+        .Ok(value) then {
+            if value == expected then {
+                self.pass_count += 1;
+            } else {
+                self.fail_count += 1;
+                println("FAIL: " + name);
+                println("  expected: " + expected);
+                println("  got:      " + value);
+            };
+        },
+        .Error(error) then {
+            self.fail_count += 1;
+            println("FAIL: " + name + " - " + error.message());
+        },
     };
 
     check_clean(
@@ -96,7 +123,7 @@ let make_case(root: String, files: List[Pair[String, String]]): Void = {
     };
 };
 
-let main(): Void = {
+let run_project_layout_tests(): Void = {
     let runner = TestRunner.new();
     let scratch = temp_dir().join("koral_project_lint_test").to_string();
 
@@ -248,6 +275,47 @@ let main(): Void = {
         },
     };
 
+    make_case(
+        scratch,
+        [Pair(
+            "koral.json",
+            "{\"package\":\"demo\",\"version\":\"0.1.0\",\"modules\":{\".\":{\"entry\":\"src/main.koral\",\"links\":[]}}}\n",
+        )],
+    );
+    let without_test = load_config(scratch) or let error in {
+        println("FAIL: load config without test module - " + error.message());
+        exit(1);
+    };
+    runner.check_target(
+        "packages without a test module keep the main target",
+        target_module_for_test(without_test, Dict[String, String].new()),
+        "demo",
+    );
+
+    make_case(
+        scratch,
+        [Pair(
+            "koral.json",
+            "{\"package\":\"demo\",\"version\":\"0.1.0\",\"modules\":{\".\":{\"entry\":\"src/main.koral\",\"links\":[]},\"test\":{\"entry\":\"test/main_test.koral\",\"links\":[]}}}\n",
+        )],
+    );
+    let with_test = load_config(scratch) or let error in {
+        println("FAIL: load config with test module - " + error.message());
+        exit(1);
+    };
+    runner.check_target(
+        "the conventional test module is the default test target",
+        target_module_for_test(with_test, Dict[String, String].new()),
+        "demo/test",
+    );
+    let mutable explicit_test_flags = Dict[String, String].new();
+    explicit_test_flags.insert("--module", "demo");
+    runner.check_target(
+        "an explicit module overrides the conventional test target",
+        target_module_for_test(with_test, explicit_test_flags),
+        "demo",
+    );
+
     if path_exists(scratch) then {
         remove_dir_all(scratch) or let e in {
             println("cleanup failed: " + e.message());
@@ -260,4 +328,10 @@ let main(): Void = {
     if runner.fail_count > 0 then {
         exit(1);
     };
+};
+
+#test let project_layout_and_test_target(t: Test): Result[Void] = {
+    let _ = t;
+    run_project_layout_tests();
+    return pass();
 };

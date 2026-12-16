@@ -1052,14 +1052,20 @@ in the same seed-first order:
 
 ### Samples verification
 
-After compiler/runtime changes, build representative samples to catch compilation regressions outside the test suite.
+After compiler/runtime changes, build and test every sample package. The sample
+directories own their manifests and `koral test` entrypoints; no direct `koralc`
+or shell acceptance harness is needed.
 
 ```bash
-# Example: build a sample with the primary compiler
-bin/compiler/koralc build samples/expr-eval/expr_eval.koral -o bin/samples
+export KORAL_HOME="$(git rev-parse --show-toplevel)"
+KORAL="$KORAL_HOME/bin/koral-tool/koral"
+for project in cat grep grep-j sha256sum expr-eval; do
+  (cd "$KORAL_HOME/samples/$project" &&
+    "$KORAL" check &&
+    "$KORAL" build &&
+    "$KORAL" test)
+done
 ```
-
-Use the repository's sample build/package targets if the sample uses a manifest.
 
 ### Toolchain verification
 
@@ -1069,25 +1075,31 @@ contract. Neither tool scans raw text for declarations. If a change touches how
 Koral is parsed or spelled, it lands there first and both consumers follow.
 
 ```bash
-# Formatter: language assertions + a corpus gate over every real .koral file
-bin/compiler/koralc build --package-config toolchain/koralfmt/koral.json --target-module koralfmt/test -o bin/koralfmt-test
-bin/koralfmt-test/koralfmt__test
+for project in koral koral-syntax koralfmt doc koral-migrate; do
+  (cd "$KORAL_HOME/toolchain/$project" &&
+    "$KORAL" lint . &&
+    "$KORAL" check &&
+    "$KORAL" build &&
+    "$KORAL" test)
+done
 
-# Std API docs: extraction self-test, then "are the checked-in pages current?"
-bin/compiler/koralc build --package-config toolchain/doc/koral.json --target-module koral_doc -o bin/toolchain-doc-gen
-bin/toolchain-doc-gen/koral_doc --self-test
-bin/toolchain-doc-gen/koral_doc --check
-
-# Regenerate the pages after a change to std's public surface
-bin/toolchain-doc-gen/koral_doc
+# Std API site: rebuild through Koral, then check or regenerate.
+(
+  cd "$KORAL_HOME/toolchain/doc"
+  "$KORAL" run -- --check
+)
+# Regenerate after a public std change:
+(
+  cd "$KORAL_HOME/toolchain/doc"
+  "$KORAL" run
+)
 ```
 
 The formatter's contract is why its gate can be a gate. The canonical text is
 [`../../toolchain/koral-syntax/README.md`](../../toolchain/koral-syntax/README.md); this guide does
 not restate it. That is also where the product-binary rebuild lives — the two
-targets above are the *gate*, not `bin/koralfmt` itself, and running a stale
-formatter is how a rejected spelling silently survives in a tree that passes
-every assertion here.
+targets above are the *gate*, not a stale binary in `bin/`. Running the package
+through `koral` keeps the production and test targets on the same source graph.
 
 ### PR/change checklist
 

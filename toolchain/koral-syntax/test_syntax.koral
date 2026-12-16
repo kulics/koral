@@ -1,0 +1,28 @@
+using "koral_syntax" { CstParser, Tokenizer, format_source_checked };
+using "std/testing" { ... };
+
+#test let parser_and_contract(t: Test): Result[Void] = {
+    let source = "public let add(a: Int,b: Int): Int=a+b;\n";
+    let mutable tokenizer = Tokenizer.new(source);
+    let tokens = tokenizer.tokenize() or let e in {
+        return fail("tokenize: \(e.message())");
+    };
+    let mutable parser = CstParser.new(tokens);
+    let file = parser.parse() or let e in {
+        return fail("parse: \(e.message())");
+    };
+    #expect(file.items.count() > 0, message = "CST has no declarations") or return;
+
+    let formatted = format_source_checked(source) or let e in {
+        return fail("format contract: \(e.message())");
+    };
+    #expect(
+        formatted == "public let add(a: Int, b: Int): Int = a + b;\n",
+        message = formatted,
+    ) or return;
+    #expect(
+        format_source_checked(formatted).unwrap() == formatted,
+        message = "formatter did not reach a fixed point",
+    ) or return;
+    return pass();
+};

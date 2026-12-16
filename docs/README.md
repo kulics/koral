@@ -9,7 +9,7 @@
 | 目录 | 收什么 | 读者 | 状态语义 |
 |---|---|---|---|
 | [`guide/`](guide/) | **学会这门语言**；含规范性文法 | 语言使用者 | 手册随实现走；文法是规范 |
-| [`api/`](api/) | **机器生成**的 API 签名页 | 查「这个函数长什么样」 | 永远由工具写，禁止手改 |
+| [`api/`](api/) | **机器生成**的静态 HTML API 站点 | 浏览模块、类型和签名 | 永远由工具写，禁止手改 |
 | [`design/`](design/) | 某个子系统**为什么这样设计** | 想理解 / 评审决策 | 有 Status：Draft / Accepted / Implemented / Superseded |
 | [`implementation/`](implementation/) | **怎么参与实现** + 落地记录 | 贡献者 / 审计历史 | 章程持续维护；记录只追加 |
 
@@ -25,7 +25,7 @@ docs/
     grammar_preview.koral         非权威示例
   api/                         API 文档（生成物）
     README.md                  手写，其余是生成物
-    std/                       19 页 std 模块 API
+    std/                       自包含静态 HTML API 站点
   design/                      设计文档（记「为什么这样设计」）
     README.md                        共同前提 / 分工边界 / 状态登记表
     design-axioms.md                 复杂度预算与设计公理（跨主题判据）
@@ -82,15 +82,17 @@ docs/
 
 ## 生成物
 
-`api/std/` 下的 19 页由 `toolchain/doc` 从 `std/` 源码生成：
+`api/std/index.html` 及其模块页由 `toolchain/doc` 从 `std/` 源码生成：
 
 ```bash
-bin/toolchain-doc-gen/koral_doc --self-test   # 生成器自检
-bin/toolchain-doc-gen/koral_doc               # 重新生成
-bin/toolchain-doc-gen/koral_doc --check       # 过期闸门：与磁盘上的页逐字节比对
+export KORAL_HOME="$(git rev-parse --show-toplevel)"
+cd toolchain/doc
+"$KORAL_HOME/bin/koral-tool/koral" test
+"$KORAL_HOME/bin/koral-tool/koral" run
+"$KORAL_HOME/bin/koral-tool/koral" run -- --check
 ```
 
-生成器会**递归删掉输出目录下所有 `.md`** 再写入，所以 `api/std/` 里只能放生成页。
+生成器会先清空 `api/std/` 再写入本地 HTML/CSS，所以该目录只允许生成文件。
 详见 [`api/README.md`](api/README.md)。
 
 ## 相关
@@ -98,4 +100,4 @@ bin/toolchain-doc-gen/koral_doc --check       # 过期闸门：与磁盘上的�
 - 语言入口：[`guide/document.md`](guide/document.md) · [语言文档（中文）](guide/document-zh.md)
 - 测试入口：[`guide/testing.md`](guide/testing.md)
 - 贡献者必读：[`implementation/developer-guide.md`](implementation/developer-guide.md)
-- 标准库 API：[`api/std/`](api/std/)
+- 标准库 API：[`api/std/index.html`](api/std/index.html)

@@ -1,0 +1,37 @@
+using "std/os" { ... };
+using "std/proc" { ... };
+using "std/testing" { ... };
+
+private let executable_path(): String =
+    if env("OS") is .Some(os) and os.contains("Windows") then "../.build/expr_eval.exe"
+    else "../.build/expr_eval";
+
+#test let repl_acceptance(t: Test): Result[Void] = {
+    let input_path = "tmp_expr_eval_input.txt";
+    write_text_file(input_path, content = "1+2*3\nquit\n") or let e in {
+        return fail("write input: \(e.message())");
+    };
+    defer {
+        let _ = remove_file(input_path.to_path());
+    };
+
+    let input = open_file(input_path, OpenMode.Read()) or let e in {
+        return fail("open input: \(e.message())");
+    };
+    let output = Command.new(executable_path()).set_stdin(IoRedirect.File(input)).run_output(
+    ) or let e in {
+        return fail("run expr-eval: \(e.message())");
+    };
+    let stdout = output.stdout_text_lossy().replace_all("\r\n", with = "\n");
+
+    #expect(output.status.is_success(), message = output.stderr_text_lossy()) or return;
+    #expect(
+        stdout.contains("> 7\n"),
+        message = "expression result missing: " + stdout,
+    ) or return;
+    #expect(
+        stdout.contains("Goodbye!"),
+        message = "quit acknowledgement missing: " + stdout,
+    ) or return;
+    return pass();
+};

@@ -118,5 +118,5 @@ This README is an overview. The normative grammar is [`docs/guide/grammar.bnf`](
 - [Language Guide (English)](docs/guide/document.md) · [语言文档（中文）](docs/guide/document-zh.md)
 - [Grammar (BNF)](docs/guide/grammar.bnf) — normative
 - [Testing with Koral](docs/guide/testing.md)
-- [Standard Library API](docs/api/std/) — generated
+- [Standard Library API](docs/api/std/index.html) — generated static HTML
 - [Design Documents](docs/design/) · [Compiler Developer Guide](docs/implementation/developer-guide.md)

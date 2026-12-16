@@ -140,15 +140,15 @@ rewrites source into a shape the compiler will then refuse — silently, because
 the running binary simply predates the fix, and `--check` still exits 0.
 
 ```bash
-# the formatter people actually run
-bin/compiler/koralc build --package-config toolchain/koralfmt/koral.json --target-module koralfmt -o bin/koralfmt
+export KORAL_HOME="$(git rev-parse --show-toplevel)"
+KORAL="$KORAL_HOME/bin/koral-tool/koral"
+
+# syntax package itself
+(cd toolchain/koral-syntax && "$KORAL" build && "$KORAL" test)
 
 # formatter: language assertions + every real .koral file in the repo
-bin/compiler/koralc build --package-config toolchain/koralfmt/koral.json --target-module koralfmt/test -o bin/koralfmt-test
-bin/koralfmt-test/koralfmt__test
+(cd toolchain/koralfmt && "$KORAL" build && "$KORAL" test)
 
-# doc generator: extraction self-test, then "are the checked-in pages current?"
-bin/compiler/koralc build --package-config toolchain/doc/koral.json --target-module koral_doc -o bin/toolchain-doc-gen
-bin/toolchain-doc-gen/koral_doc --self-test
-bin/toolchain-doc-gen/koral_doc --check
+# doc generator: extraction self-test, then static-site freshness
+(cd toolchain/doc && "$KORAL" test && "$KORAL" run -- --check)
 ```

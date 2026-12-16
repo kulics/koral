@@ -1,7 +1,7 @@
 # samples 能力验证 —— 判据、缺口与被否的下沉
 
 > **状态**：`cat`、`sha256sum`、`expr-eval`、`grep`、`grep-j` 已落地；`http` 未开工。
-> `cat`、`sha256sum`、`grep`、`grep-j` 有黄金参照；`expr-eval` 是登记在案的例外（见「验证」）。
+> 五个样例都有独立清单、构建目标与 `koral test` 验收。
 > `grep` 的 stdin/stdout 流句柄与 `grep-j` 的 sendable 并发面均已落地并入 std；
 > 当前未决只剩 `http` 样本与 grep-j 有序收口是否迁移到 `TaskPool`。
 > 本文记**当前**的判据与裁定。
@@ -27,16 +27,16 @@
 ## 验证
 
 每个样本必须有**黄金参照**（golden reference）并**逐字节对拍**，不能只看退出码。
-布局：`samples/<name>/src/` 放实现，`samples/<name>/test/` 放带黄金参照的测试。
-构建产物统一进仓库根 `bin/`（`bin/samples/<name>`），样本目录不带自己的 `bin/`；
-测试从仓库根跑，参照同目录下 `bin/samples/` 的二进制。
-`scripts/verify.sh` 的样例闸门只做**构建 + 冒烟**；黄金对拍在各样本 `test/` 入口里单独跑。
+每个目录都是独立 Koral 包：
 
-> **登记在案的例外**：`expr-eval` 不满足上述布局——它是扁平多模块布局
-> （`expr_eval.koral` + `frontend/` / `backend/` / `types/`，无 `test/` 目录），验证方式是
-> `scripts/verify.sh` 的编译 + 冒烟管道（`expr_eval.koral` 进样例闸门，无黄金对拍）。
-> 它的价值在撞抽象边界（多模块、递归下降、AST），不按「黄金参照」验收。
-> 新样本仍按上面两条做；要给 expr-eval 补黄金测试时再撤销本例外。
+- `koral.json` 声明生产模块 `"."` 与测试模块 `"test"`；
+- `koral build` 把被测程序写入该包的 `.build/`；
+- `koral test` 自动选择 `"test"` 模块，产物和测试都不依赖仓库根的 `bin/`；
+- 测试进程由 Koral 写入/读取输入并启动被测程序，不再依赖 `printf`、管道或 shell
+  `grep` 做验收。
+
+`scripts/verify.sh` 逐包执行 `koral check`、`koral build` 和 `koral test`。
+`expr-eval` 也用进程级测试喂入 `1+2*3` 与 `quit`，不再把样例冒烟留在 shell 中。
 
 ## 被否掉的下沉
 
@@ -117,6 +117,11 @@ ERE 匹配 + stdin / 文件行流 + 多文件前缀。黄金参照是 **`grep -E
 - worker pool **仍是 sample 外壳而非重新实现 TaskPool**：`std/async` 已有
   `TaskPool`，但 grep-j 的协调器还必须按文件序回放、首错截断并维持单流 stdout。
   是否迁移由“TaskPool 是否能表达这些有序收口规则”决定，不再以“缺一个 pool”为由。
+
+### `expr-eval`（已落地）
+
+多模块 REPL，覆盖词法分析、递归下降、AST 和求值环境。`test/expr_eval_test.koral`
+以真实进程方式验证表达式结果与退出握手；仍保留扁平多模块源码布局。
 
 ### `http`（未开工）
 

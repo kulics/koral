@@ -6,8 +6,9 @@
 ## 运行
 
 ```bash
-bin/compiler/koralc build --package-config toolchain/koralfmt/koral.json --target-module koralfmt/test -o bin/koralfmt-test
-bin/koralfmt-test/koralfmt__test
+export KORAL_HOME="$(git rev-parse --show-toplevel)"
+cd "$KORAL_HOME/toolchain/koralfmt"
+"$KORAL_HOME/bin/koral-tool/koral" test --verbose
 ```
 
 输出形如：

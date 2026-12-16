@@ -4306,4 +4306,4 @@ let counter = Cell(0);
 counter.value = counter.value + 1;
 ```
 
-For complete API reference, see docs under `docs/api/std/`.
+For the complete API reference, open `docs/api/std/index.html`.

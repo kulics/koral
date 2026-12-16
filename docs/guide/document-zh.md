@@ -4049,4 +4049,4 @@ let counter = Cell(0);
 counter.value = counter.value + 1;
 ```
 
-完整 API 参考见 `docs/api/std/` 下的文档。
+完整 API 参考见 `docs/api/std/index.html` 静态站点。

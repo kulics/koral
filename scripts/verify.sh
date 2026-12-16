@@ -177,6 +177,21 @@ fi
 SEED="compiler-reference/.build/release/koralc$EXE"
 BOOTSTRAP="bin/compiler/koralc$EXE"
 RUNNER="bin/compiler-test-runner/compiler_runner$EXE"
+KORAL_TOOL="$ROOT/bin/koral-tool/koral$EXE"
+if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+  export KORAL_HOME="$(cygpath -w "$ROOT")"
+else
+  export KORAL_HOME="$ROOT"
+fi
+
+pin_koral_compiler() {
+  local path="$1"
+  if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    export KORAL_KORALC="$(cygpath -w "$path")"
+  else
+    export KORAL_KORALC="$path"
+  fi
+}
 
 # Per-command hang-detector budget (compile and program runs each get this
 # much wall). Calibrated 2026-12-04 from measured case times at -j 8: p50 6.5s,
@@ -217,18 +232,37 @@ fi
 # SEED (fast) and run before every heavy stage so a stale docs/api page
 # or a stray .koral file fails the chain in the first minutes instead of
 # the last.
-# ── toolchain ─────────────────────────────────────────────────────────────────
-say "0b. repo hygiene: toolchain"
+# Build the project tool itself with the frozen seed, then use that tool for
+# every non-bootstrap toolchain package. Pin the child compiler so a stale
+# bin/compiler cannot influence these cheap gates.
+say "0b. build project tool (with the seed)"
 "$SEED" build \
-  --package-config toolchain/koralfmt/koral.json \
-  --target-module koralfmt/test -o bin/koralfmt-test
-"bin/koralfmt-test/koralfmt__test$EXE"
+  --package-config toolchain/koral/koral.json \
+  --target-module koral -o bin/koral-tool
+pin_koral_compiler "$ROOT/$SEED"
 
-"$SEED" build \
-  --package-config toolchain/doc/koral.json \
-  --target-module koral_doc -o bin/toolchain-doc-gen
-"bin/toolchain-doc-gen/koral_doc$EXE" --self-test
-"bin/toolchain-doc-gen/koral_doc$EXE" --check
+say "0b. repo hygiene: toolchain"
+for pkg in \
+  toolchain/koral \
+  toolchain/koral-syntax \
+  toolchain/koralfmt \
+  toolchain/doc \
+  toolchain/koral-migrate
+do
+  (
+    cd "$pkg"
+    "$KORAL_TOOL" lint .
+    "$KORAL_TOOL" check
+    "$KORAL_TOOL" build
+    "$KORAL_TOOL" test --verbose
+  )
+done
+
+# The API generator's operational check is separate from its #test suite.
+(
+  cd toolchain/doc
+  "$KORAL_TOOL" run -- --check
+)
 
 # ── project layout (koral lint) ──────────────────────────────────────────────
 # Ownership of a `.koral` file is checked here, not in `koralc`: a file outside
@@ -236,24 +270,8 @@ say "0b. repo hygiene: toolchain"
 # it. Whether it was MEANT to be in the program is a question about the
 # repository (design `module-design.md` §7).
 say "0b. repo hygiene: project layout"
-"$SEED" build \
-  --package-config toolchain/koral/koral.json \
-  --target-module koral -o bin/koral-tool
-"$SEED" build \
-  --package-config toolchain/koral/koral.json \
-  --target-module koral/test -o bin/koral-tool-test
-"bin/koral-tool-test/koral__test$EXE"
-
-for pkg in \
-  compiler \
-  std \
-  toolchain/koral \
-  toolchain/koral-syntax \
-  toolchain/koralfmt \
-  toolchain/doc \
-  tests/compiler-runner
-do
-  "bin/koral-tool/koral$EXE" lint "$pkg"
+for pkg in compiler std tests/compiler-runner; do
+  "$KORAL_TOOL" lint "$pkg"
 done
 echo "project layout OK"
 
@@ -891,12 +909,24 @@ grep -q 'dump_ok' "$WORK/dump_state_pin.out"
 echo "watchdog + dump pins OK"
 
 say "samples"
-mkdir -p bin/samples
-"$BOOTSTRAP" build samples/expr-eval/expr_eval.koral -o bin/samples
-"$BOOTSTRAP" build samples/cat/src/cat.koral -o bin/samples
-"$BOOTSTRAP" build samples/sha256sum/src/sha256sum.koral -o bin/samples
-"$BOOTSTRAP" build samples/grep/src/grep.koral -o bin/samples
-"$BOOTSTRAP" build samples/grep-j/src/grep_j.koral -o bin/samples
+pin_koral_compiler "$ROOT/$BOOTSTRAP"
+for sample in \
+  samples/cat \
+  samples/grep \
+  samples/grep-j \
+  samples/sha256sum \
+  samples/expr-eval
+do
+  (
+    cd "$sample"
+    "$KORAL_TOOL" lint .
+    "$KORAL_TOOL" check
+    "$KORAL_TOOL" clean
+    "$KORAL_TOOL" build
+    "$KORAL_TOOL" test --verbose
+  )
+done
+echo "samples OK"
 
 say "std/testing: dual-compiler matrix"
 TEST_OUT="$WORK/testing"
@@ -931,19 +961,6 @@ for compiler_name in seed bootstrap; do
     --list \
     -o "$out_dir/basic-list" \
     > "$out_dir/basic-list.out" 2> "$out_dir/basic-list.err"
-
-  for sample in cat sha256sum grep grep_j; do
-    case "$sample" in
-      cat) test_source="samples/cat/test/cat_test.koral" ;;
-      sha256sum) test_source="samples/sha256sum/test/sha256sum_test.koral" ;;
-      grep) test_source="samples/grep/test/grep_test.koral" ;;
-      grep_j) test_source="samples/grep-j/test/grep_j_test.koral" ;;
-    esac
-    "$compiler" test "$test_source" \
-      --std-config std/koral.json \
-      -o "$out_dir/sample-$sample" \
-      > "$out_dir/sample-$sample.out" 2> "$out_dir/sample-$sample.err"
-  done
 
   if "$compiler" test tests/testing-cases/failure.koral \
       --std-config std/koral.json \
@@ -1067,28 +1084,6 @@ done
 cmp "$TEST_OUT/seed/basic.out" "$TEST_OUT/bootstrap/basic.out"
 cmp "$TEST_OUT/seed/basic-list.out" "$TEST_OUT/bootstrap/basic-list.out"
 cmp "$TEST_OUT/seed/std-testing.out" "$TEST_OUT/bootstrap/std-testing.out"
-for sample in cat sha256sum grep grep_j; do
-  cmp "$TEST_OUT/seed/sample-$sample.out" "$TEST_OUT/bootstrap/sample-$sample.out"
-done
 echo "std/testing dual-compiler matrix OK"
-
-# Assert on captured output, not on `sample | grep -q` pipelines: `grep -q`
-# exits at the first match and the sample then dies by SIGPIPE (the shell
-# convention for writes to a closed pipe), which `set -o pipefail` reports as
-# a pipeline failure even though every check passed.
-echo "hello koral" > "$WORK/sample_in.txt"
-"bin/samples/cat$EXE" "$WORK/sample_in.txt" > "$WORK/sample_cat.out"
-grep -q "hello koral" "$WORK/sample_cat.out"
-"bin/samples/sha256sum$EXE" "$WORK/sample_in.txt" > "$WORK/sample_sha.out"
-grep -q "  " "$WORK/sample_sha.out"
-printf '1+2*3\nquit\n' | "bin/samples/expr_eval$EXE" > "$WORK/sample_expr.out"
-grep -q "^> 7$" "$WORK/sample_expr.out"
-printf 'apple\nbanana\n' | "bin/samples/grep$EXE" 'an' > "$WORK/sample_grep.out"
-grep -q "^banana$" "$WORK/sample_grep.out"
-printf 'apple\nbanana\n' | "bin/samples/grep_j$EXE" 'an' > "$WORK/sample_grepj.out"
-grep -q "^banana$" "$WORK/sample_grepj.out"
-"bin/samples/grep_j$EXE" -j 2 -h 'koral' "$WORK/sample_in.txt" "$WORK/sample_in.txt" > "$WORK/sample_grepj2.out"
-grep -q "^hello koral$" "$WORK/sample_grepj2.out"
-echo "samples OK"
 
 say "ALL GREEN"

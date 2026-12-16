@@ -49,6 +49,11 @@ Code imported only by test builds can live in:
 Production builds remove `#test` declarations and select the non-test
 `#if test` branch, when present.
 
+For a package, reserve manifest module key `"test"` for the conventional test
+target. When that key exists, a plain `koral test` selects
+`<package>/test`; `--module` remains available for an explicit override or for
+packages whose tests are merged into the main module.
+
 ## Module working directory
 
 Each test process starts with the target module's entry directory as its working
@@ -87,4 +92,4 @@ Subtests always run in their parent top-level test process.
 | 2 | The CLI, setup, or compilation failed |
 
 The public `std/testing` signatures are in
-[`docs/api/std/testing.md`](../api/std/testing.md).
+[`docs/api/std/testing.html`](../api/std/testing.html).
