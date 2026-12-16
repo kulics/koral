@@ -92,4 +92,4 @@ Subtests always run in their parent top-level test process.
 | 2 | The CLI, setup, or compilation failed |
 
 The public `std/testing` signatures are in
-[`docs/api/std/testing.html`](../api/std/testing.html).
+[`docs/api/std/modules/testing/index.html`](../api/std/modules/testing/index.html).

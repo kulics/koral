@@ -17,7 +17,7 @@ P1 只冻结一条可验收的应用网络纵向链路。API 先保持窄面：
 6. `std/crypto` 与 `std/mime` 不作为 HTTPS JSON 验收的阻塞依赖。
 
 以下为 Koral declaration-style 语法。省略号不表示公开 API；`given` 块内以分号列出签名，
-与生成的 `docs/api/std/*.html` 采用相同形式。
+与生成的 `docs/api/std/modules/<module>/` 聚类页面采用相同形式。
 
 ## 跨模块公共契约
 

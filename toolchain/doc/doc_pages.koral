@@ -1,0 +1,294 @@
+// Static module overview and category pages.
+
+using "std/os" { ... };
+
+let render_module_overview(
+    module: ModuleApi,
+    module_keys: List[String],
+): String = {
+    let page_path = module_index_path(module.key);
+    let mutable lines = List[String].new();
+    append_page_start(
+        lines,
+        module.key + " module | Koral",
+        module.key,
+        "overview",
+        module_keys,
+        page_path,
+    );
+    append_module_header(
+        lines,
+        module.key,
+        module.key,
+        "Module overview",
+        "Import with <code>using &quot;" + html_escape(
+            module.key,
+        ) + "&quot; { ... };</code>. Browse one focused API category at a time.",
+        page_path,
+    );
+    lines.push("        <div class=\"category-grid\">");
+    let categories = [
+        CategoryCard("types", "Types", module.api.types.count()),
+        CategoryCard("functions", "Functions", module.api.free_functions.count()),
+        CategoryCard("variables", "Variables", module.api.variables.count()),
+        CategoryCard("traits", "Traits", module.api.traits.count()),
+    ];
+    for category in categories then {
+        lines.push(
+            "            <a class=\"category-card\" href=\"" + site_href(
+                page_path,
+                module_category_path(module.key, category.key),
+            ) + "\"><span>" + category.label + "</span><strong>" + category.count.to_string(
+            ) + "</strong><small>Open grouped reference</small></a>",
+        );
+    };
+    lines.push("        </div>");
+    append_overview_group(
+        lines,
+        module,
+        module.api.types,
+        "types",
+        "Types",
+        page_path,
+    );
+    append_overview_group(
+        lines,
+        module,
+        module.api.free_functions,
+        "functions",
+        "Functions",
+        page_path,
+    );
+    append_overview_group(
+        lines,
+        module,
+        module.api.variables,
+        "variables",
+        "Variables",
+        page_path,
+    );
+    append_overview_group(
+        lines,
+        module,
+        module.api.traits,
+        "traits",
+        "Traits",
+        page_path,
+    );
+    append_page_end(lines);
+    return lines.join_to_string("\n") + "\n";
+};
+
+let render_functions_page(
+    module: ModuleApi,
+    modules: List[ModuleApi],
+    module_keys: List[String],
+): String = {
+    let page_path = module_category_path(module.key, "functions");
+    let mutable lines = List[String].new();
+    append_page_start(
+        lines,
+        "Functions in " + module.key + " | Koral",
+        module.key,
+        "functions",
+        module_keys,
+        page_path,
+    );
+    append_module_header(
+        lines,
+        module.key,
+        "Functions",
+        "Functions",
+        "Module-level functions and foreign callable declarations.",
+        page_path,
+    );
+    append_symbol_index(lines, module.api.free_functions, "functions");
+    lines.push("        <section class=\"api-section\">");
+    if module.api.free_functions.is_empty() then {
+        lines.push("            <p class=\"empty\">No public functions.</p>");
+    } else {
+        for pair in module.api.free_functions.lazy().enumerate() then {
+            append_declaration_card(
+                lines,
+                pair.second,
+                category_anchor("functions", pair.second, pair.first),
+                page_path,
+                modules,
+                module.key,
+            );
+        };
+    };
+    lines.push("        </section>");
+    append_page_end(lines);
+    return lines.join_to_string("\n") + "\n";
+};
+
+let render_variables_page(
+    module: ModuleApi,
+    modules: List[ModuleApi],
+    module_keys: List[String],
+): String = {
+    let page_path = module_category_path(module.key, "variables");
+    let mutable lines = List[String].new();
+    append_page_start(
+        lines,
+        "Variables in " + module.key + " | Koral",
+        module.key,
+        "variables",
+        module_keys,
+        page_path,
+    );
+    append_module_header(
+        lines,
+        module.key,
+        "Variables",
+        "Variables",
+        "Module-level public values, variables, and compile-time constants.",
+        page_path,
+    );
+    append_symbol_index(lines, module.api.variables, "variables");
+    lines.push("        <section class=\"api-section\">");
+    if module.api.variables.is_empty() then {
+        lines.push("            <p class=\"empty\">No public variables.</p>");
+    } else {
+        for pair in module.api.variables.lazy().enumerate() then {
+            append_declaration_card(
+                lines,
+                pair.second,
+                category_anchor("variables", pair.second, pair.first),
+                page_path,
+                modules,
+                module.key,
+            );
+        };
+    };
+    lines.push("        </section>");
+    append_page_end(lines);
+    return lines.join_to_string("\n") + "\n";
+};
+
+let render_types_page(
+    module: ModuleApi,
+    modules: List[ModuleApi],
+    module_keys: List[String],
+): String = {
+    let page_path = module_category_path(module.key, "types");
+    let mutable lines = List[String].new();
+    append_page_start(
+        lines,
+        "Types in " + module.key + " | Koral",
+        module.key,
+        "types",
+        module_keys,
+        page_path,
+    );
+    append_module_header(
+        lines,
+        module.key,
+        "Types",
+        "Types",
+        "Public nominal types with their inherent methods and trait implementations.",
+        page_path,
+    );
+    append_symbol_index(lines, module.api.types, "types");
+    lines.push("        <section class=\"api-section\">");
+    if module.api.types.is_empty() then {
+        lines.push("            <p class=\"empty\">No public types.</p>");
+    } else {
+        for declaration in module.api.types then {
+            let anchor = type_anchor(declaration.name);
+            lines.push("            <details class=\"api-item top-level-item\" id=\"" + anchor + "\" open>");
+            lines.push(
+                "                <summary class=\"signature-title\"><span>" + html_escape(
+                    type_signature_heading(declaration.text),
+                ) + "</span> <a class=\"permalink\" href=\"#" + anchor + "\" aria-label=\"Permalink\">¶</a></summary>",
+            );
+            lines.push("                <div class=\"item-body\">");
+            append_declaration_body(lines, declaration);
+            append_type_details(
+                lines,
+                declaration.detail_label,
+                declaration.details,
+                page_path,
+                modules,
+                module.key,
+            );
+            append_related_types_html(
+                lines,
+                declaration.related_types,
+                page_path,
+                modules,
+                module.key,
+            );
+            append_type_relationships(
+                lines,
+                module,
+                declaration,
+                modules,
+                page_path,
+            );
+            lines.push("                </div>");
+            lines.push("            </details>");
+        };
+    };
+    lines.push("        </section>");
+    append_page_end(lines);
+    return lines.join_to_string("\n") + "\n";
+};
+
+let render_traits_page(
+    module: ModuleApi,
+    modules: List[ModuleApi],
+    module_keys: List[String],
+): String = {
+    let page_path = module_category_path(module.key, "traits");
+    let mutable lines = List[String].new();
+    append_page_start(
+        lines,
+        "Traits in " + module.key + " | Koral",
+        module.key,
+        "traits",
+        module_keys,
+        page_path,
+    );
+    append_module_header(
+        lines,
+        module.key,
+        "Traits",
+        "Traits",
+        "Trait contracts with every visible implementation and trait-level helper.",
+        page_path,
+    );
+    append_symbol_index(lines, module.api.traits, "traits");
+    lines.push("        <section class=\"api-section\">");
+    if module.api.traits.is_empty() then {
+        lines.push("            <p class=\"empty\">No public traits.</p>");
+    } else {
+        for declaration in module.api.traits then {
+            let anchor = trait_anchor(declaration.name);
+            lines.push("            <details class=\"api-item top-level-item\" id=\"" + anchor + "\" open>");
+            lines.push(
+                "                <summary class=\"signature-title\"><span>" + html_escape(
+                    signature_heading(declaration.text),
+                ) + "</span> <a class=\"permalink\" href=\"#" + anchor + "\" aria-label=\"Permalink\">¶</a></summary>",
+            );
+            lines.push("                <div class=\"item-body\">");
+            append_declaration_body(lines, declaration);
+            append_api_members(lines, declaration.members, "Required methods");
+            append_trait_relationships(
+                lines,
+                module,
+                declaration,
+                modules,
+                page_path,
+            );
+            lines.push("                </div>");
+            lines.push("            </details>");
+        };
+    };
+    lines.push("        </section>");
+    append_page_end(lines);
+    return lines.join_to_string("\n") + "\n";
+};
+
+// ============================================================================

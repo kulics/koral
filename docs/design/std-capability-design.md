@@ -656,7 +656,7 @@ given SystemError {
 3. **模块归属与 import 影响**；
 4. **兼容性与迁移成本**；
 5. **三平台行为与错误模型**；
-6. **`docs/api/std/*.html` 预期 diff**；
+6. **`docs/api/std/modules/<module>/*.html` 预期 diff**；
 7. **最小实现、测试与退出条件**。
 
 ## P0 修改清单

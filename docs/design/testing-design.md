@@ -357,7 +357,7 @@ koral test [options]
 
 首版公开 API 只新增一个 manifest module：`std/testing`。
 
-公开声明以 `docs/api/std/testing.html` 为准，至少包含：
+公开声明以 `docs/api/std/modules/testing/index.html` 为准，至少包含：
 
 - `Test`；
 - `Test.name/log/run/cleanup/temp_dir`；

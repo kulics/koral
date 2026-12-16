@@ -3575,9 +3575,32 @@ public let doc_comments_above(items: List[CstItem], index: Int): List[String] = 
 
 public let format_source(source: String): Result[String] = {
     let mutable tokenizer = Tokenizer.new(source);
-    let tokens = tokenizer.tokenize() or return;
+    let tokens = when tokenizer.tokenize() in {
+        .Ok(value) then value,
+        .Error(error) then {
+            let position = source_position_at_rune(
+                source,
+                tokenizer.error_offset(),
+            );
+            return .Error(
+                position.line.to_string() + ":" + position.column.to_string() + ": " + error.message(),
+            );
+        },
+    };
     let mutable parser = CstParser.new(tokens);
-    let file = parser.parse() or return;
+    let file = when parser.parse() in {
+        .Ok(value) then value,
+        .Error(error) then {
+            let position = source_position_at_token(
+                source,
+                tokens,
+                parser.error_offset(),
+            );
+            return .Error(
+                position.line.to_string() + ":" + position.column.to_string() + ": " + error.message(),
+            );
+        },
+    };
     validate_item_list(file.items) or return;
     let mutable printer = Printer.new();
     printer.print_file(file.items);

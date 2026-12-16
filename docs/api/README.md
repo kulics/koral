@@ -14,9 +14,14 @@ api/
   std/           生成器独占目录
     index.html   模块索引
     style.css    本地响应式样式（含深色模式与打印样式）
-    std.html     模块 std
-    io.html      模块 std/io
-    ...          每个公开模块一页
+    modules/
+      io/
+        index.html       模块概览与分类索引
+        types.html       类型 + inherent given / trait 实现
+        functions.html   模块函数
+        variables.html   模块变量与编译期常量
+        traits.html      trait + 反向实现者列表
+      ...                每个公开模块相同结构
 ```
 
 将来若有别的包的 API 页，落 `api/<包名>/`，一个包一个叶子目录。
@@ -40,6 +45,15 @@ cd toolchain/doc
 "$KORAL_HOME/bin/koral-tool/koral" run             # 重新生成静态站点
 "$KORAL_HOME/bin/koral-tool/koral" run -- --check   # 逐字节 + 额外文件闸门
 ```
+
+每个类型会列出其固有 `given` 与实现的 trait；每个 trait 反向列出所有实现类型。
+顶层类型、函数、变量、trait、`given` 与 `given` 中的公开方法都可折叠。
+顶层项与 `given` 默认展开，单个方法默认折叠，
+不再把整个实现块塞进一个代码框。
+struct 的公开字段单独显示在 **Fields**，enum 的关联值单独显示在
+**Variants**；类型标题不再内联字段列表。
+`given` 不再生成独立分类页；它只出现在对应类型页和 trait 页的关联区。
+同名类型通过“当前模块优先、全局唯一”规则解析，歧义时只显示名称而不制造错误链接。
 
 `--check` 把磁盘上的页与生成器当前输出**逐字节**比对，不一致就报
 `STALE: <path> does not match what the generator would write` 并退出非零。

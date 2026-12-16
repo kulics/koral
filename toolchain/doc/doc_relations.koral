@@ -1,0 +1,402 @@
+// Module API relationship model and cross-page navigation.
+
+using "std/os" { ... };
+
+let parse_module_api(
+    module_key: String,
+    source_files: List[String],
+    public_types: List[String],
+): Result[ParsedApi] = {
+    let module_name = module_key;
+    let module_stem = last_segment(module_key);
+    let mutable stem_first = List[String].new();
+    let mutable rest = List[String].new();
+    for source_str in source_files then {
+        if file_stem(source_str.to_path()) == module_stem then {
+            stem_first.push(source_str);
+        } else {
+            rest.push(source_str);
+        };
+    };
+    stem_first.sort();
+    rest.sort();
+
+    let mutable ordered_sources = stem_first;
+    ordered_sources.push_list(rest, ...);
+
+    let mutable missing = List[String].new();
+    let mutable parsed_all = empty_parsed_api();
+    for source_str in ordered_sources then {
+        merge_parsed(
+            parsed_all,
+            parse_public_api(source_str.to_path(), public_types, missing),
+        );
+    };
+
+    if not missing.is_empty() then {
+        return Result[ParsedApi].Error(
+            "undocumented public API in module " + module_name + ": " + missing.join_to_string(
+                ", ",
+            ),
+        );
+    };
+    return Result[ParsedApi].Ok(parsed_all);
+};
+
+let category_anchor(category: String, declaration: Decl, index: Int): String = {
+    if category == "types" then {
+        return type_anchor(declaration.name);
+    };
+    if category == "traits" then {
+        return trait_anchor(declaration.name);
+    };
+    if category == "functions" then {
+        return "function-" + index.to_string();
+    };
+    if category == "variables" then {
+        return "variable-" + index.to_string();
+    };
+    return "given-" + index.to_string();
+};
+
+let append_breadcrumb(
+    lines: List[String],
+    page_path: String,
+    module_key: String,
+    category_label: String,
+): Void = {
+    lines.push("        <nav class=\"breadcrumbs\" aria-label=\"Breadcrumb\">");
+    lines.push(
+        "            <a href=\"" + site_href(
+            page_path,
+            "index.html",
+        ) + "\">Koral API</a><span>/</span>" + module_link_html(
+            page_path,
+            module_key,
+        ) + "<span>/</span><span>" + html_escape(category_label) + "</span>",
+    );
+    lines.push("        </nav>");
+};
+
+let append_module_header(
+    lines: List[String],
+    module_key: String,
+    heading: String,
+    category_label: String,
+    description: String,
+    page_path: String,
+): Void = {
+    append_breadcrumb(lines, page_path, module_key, category_label);
+    lines.push("        <header class=\"page-title\">");
+    lines.push("            <p class=\"eyebrow\">Module " + html_escape(
+        module_key,
+    ) + "</p>");
+    lines.push("            <h1>" + html_escape(heading) + "</h1>");
+    lines.push("            <p class=\"lede\">" + description + "</p>");
+    lines.push("        </header>");
+};
+
+let append_symbol_index(
+    lines: List[String],
+    declarations: List[Decl],
+    category: String,
+): Void = {
+    if declarations.is_empty() then {
+        return;
+    };
+    lines.push("        <nav class=\"symbol-index\" aria-label=\"On this page\">");
+    lines.push("            <strong>On this page</strong>");
+    for pair in declarations.lazy().enumerate() then {
+        let anchor = category_anchor(category, pair.second, pair.first);
+        lines.push(
+            "            <a href=\"#" + anchor + "\"><code>" + html_escape(
+                pair.second.name,
+            ) + "</code></a>",
+        );
+    };
+    lines.push("        </nav>");
+};
+
+let first_doc_text(declaration: Decl): String = {
+    if declaration.docs.is_empty() then {
+        return "";
+    };
+    return doc_text(declaration.docs[0]);
+};
+
+let target_link_html(
+    page_path: String,
+    modules: List[ModuleApi],
+    preferred: String,
+    name: String,
+): String = when find_type_module(modules, preferred, name) in {
+    .Some(module_key) then {
+        "<a href=\"" + site_href(
+            page_path,
+            module_category_path(module_key, "types") + "#" + type_anchor(name),
+        ) + "\"><code>" + html_escape(name) + "</code></a>"
+    },
+    .None() then when find_trait_module(modules, preferred, name) in {
+        .Some(module_key) then {
+            "<a href=\"" + site_href(
+                page_path,
+                module_category_path(module_key, "traits") + "#" + trait_anchor(name),
+            ) + "\"><code>" + html_escape(name) + "</code></a>"
+        },
+        .None() then "<code>" + html_escape(name) + "</code>",
+    },
+};
+
+let append_given_relation(
+    lines: List[String],
+    declaration: Decl,
+    owner_module: String,
+    page_path: String,
+    modules: List[ModuleApi],
+    permalink_anchor: String,
+): Void = {
+    let method_label = if declaration.members.count() == 1 then "1 method"
+    else declaration.members.count().to_string() + " methods";
+    lines.push("                    <details class=\"given-block\" open>");
+    lines.push(
+        "                        <summary class=\"signature-title\"><span>" + html_escape(
+            signature_heading(declaration.text),
+        ) + "</span><span class=\"method-count\">" + method_label + "</span>" +
+        (if permalink_anchor.is_empty() then "" else " <a class=\"permalink\" href=\"#" + permalink_anchor + "\" aria-label=\"Permalink\">¶</a>") +
+        "</summary>",
+    );
+    lines.push("                        <div class=\"given-body\">");
+    lines.push("                            <div class=\"relation-meta\">");
+    lines.push(
+        "                                <span><b>Target</b> " + target_link_html(
+            page_path,
+            modules,
+            owner_module,
+            declaration.target_name,
+        ) + "</span>",
+    );
+    if not declaration.trait_name.is_empty() then {
+        lines.push(
+            "                                <span><b>Trait</b> " + trait_link_html(
+                page_path,
+                modules,
+                owner_module,
+                declaration.trait_name,
+            ) + "</span>",
+        );
+    };
+    lines.push(
+        "                                <span><b>Defined in</b> " + module_link_html(
+            page_path,
+            owner_module,
+        ) + "</span>",
+    );
+    lines.push("                            </div>");
+    append_declaration_docs(lines, declaration);
+    append_api_members(lines, declaration.members, "Methods");
+    lines.push("                        </div>");
+    lines.push("                    </details>");
+};
+
+let given_targets_type(
+    modules: List[ModuleApi],
+    owner_module: String,
+    declaration: Decl,
+    expected_module: String,
+    expected_name: String,
+): Bool = {
+    if declaration.target_name != expected_name then {
+        return false;
+    };
+    return when find_type_module(modules, owner_module, declaration.target_name) in {
+        .Some(module_key) then module_key == expected_module,
+        .None() then false,
+    };
+};
+
+let given_targets_trait(
+    modules: List[ModuleApi],
+    owner_module: String,
+    declaration: Decl,
+    expected_module: String,
+    expected_name: String,
+): Bool = {
+    if declaration.target_name != expected_name then {
+        return false;
+    };
+    return when find_trait_module(modules, owner_module, declaration.target_name) in {
+        .Some(module_key) then module_key == expected_module,
+        .None() then false,
+    };
+};
+
+let given_implements_trait(
+    modules: List[ModuleApi],
+    owner_module: String,
+    declaration: Decl,
+    expected_module: String,
+    expected_name: String,
+): Bool = {
+    if declaration.trait_name != expected_name then {
+        return false;
+    };
+    return when find_trait_module(modules, owner_module, declaration.trait_name) in {
+        .Some(module_key) then module_key == expected_module,
+        .None() then false,
+    };
+};
+
+let append_type_relationships(
+    lines: List[String],
+    current: ModuleApi,
+    declaration: Decl,
+    modules: List[ModuleApi],
+    page_path: String,
+): Void = {
+    let mutable wrote_inherent = false;
+    for owner in modules then {
+        for given_decl in owner.api.givens then {
+            if not given_decl.trait_name.is_empty() or not given_targets_type(
+                modules,
+                owner.key,
+                given_decl,
+                current.key,
+                declaration.name,
+            ) then {
+                continue;
+            };
+            if not wrote_inherent then {
+                lines.push("                <div class=\"relations\">");
+                lines.push("                    <h4>Inherent methods</h4>");
+                wrote_inherent = true;
+            };
+            append_given_relation(lines, given_decl, owner.key, page_path, modules, "");
+        };
+    };
+    if wrote_inherent then {
+        lines.push("                </div>");
+    };
+
+    let mutable wrote_traits = false;
+    for owner in modules then {
+        for given_decl in owner.api.givens then {
+            if given_decl.trait_name.is_empty() or not given_targets_type(
+                modules,
+                owner.key,
+                given_decl,
+                current.key,
+                declaration.name,
+            ) then {
+                continue;
+            };
+            if not wrote_traits then {
+                lines.push("                <div class=\"relations\">");
+                lines.push("                    <h4>Trait implementations</h4>");
+                wrote_traits = true;
+            };
+            append_given_relation(lines, given_decl, owner.key, page_path, modules, "");
+        };
+    };
+    if wrote_traits then {
+        lines.push("                </div>");
+    };
+};
+
+let append_trait_relationships(
+    lines: List[String],
+    current: ModuleApi,
+    declaration: Decl,
+    modules: List[ModuleApi],
+    page_path: String,
+): Void = {
+    let mutable wrote_implementations = false;
+    for owner in modules then {
+        for given_decl in owner.api.givens then {
+            if not given_implements_trait(
+                modules,
+                owner.key,
+                given_decl,
+                current.key,
+                declaration.name,
+            ) then {
+                continue;
+            };
+            if not wrote_implementations then {
+                lines.push("                <div class=\"relations\">");
+                lines.push("                    <h4>Implementations</h4>");
+                wrote_implementations = true;
+            };
+            append_given_relation(lines, given_decl, owner.key, page_path, modules, "");
+        };
+    };
+    if wrote_implementations then {
+        lines.push("                </div>");
+    };
+
+    let mutable wrote_tools = false;
+    for owner in modules then {
+        for given_decl in owner.api.givens then {
+            if not given_decl.trait_name.is_empty() or not given_targets_trait(
+                modules,
+                owner.key,
+                given_decl,
+                current.key,
+                declaration.name,
+            ) then {
+                continue;
+            };
+            if not wrote_tools then {
+                lines.push("                <div class=\"relations\">");
+                lines.push("                    <h4>Trait-level methods</h4>");
+                wrote_tools = true;
+            };
+            append_given_relation(lines, given_decl, owner.key, page_path, modules, "");
+        };
+    };
+    if wrote_tools then {
+        lines.push("                </div>");
+    };
+};
+
+let append_overview_group(
+    lines: List[String],
+    module: ModuleApi,
+    declarations: List[Decl],
+    category: String,
+    label: String,
+    page_path: String,
+): Void = {
+    lines.push("        <section class=\"module-summary\">");
+    lines.push("            <h2>" + label + " <span class=\"count\">" + declarations.count(
+    ).to_string() + "</span></h2>");
+    if declarations.is_empty() then {
+        lines.push("            <p class=\"empty\">No public entries.</p>");
+    } else {
+        lines.push("            <div class=\"summary-list\">");
+        for pair in declarations.lazy().enumerate() then {
+            if pair.first >= 20 then {
+                break;
+            };
+            let anchor = category_anchor(category, pair.second, pair.first);
+            let summary = first_doc_text(pair.second);
+            lines.push(
+                "                <a href=\"" + site_href(
+                    page_path,
+                    module_category_path(module.key, category) + "#" + anchor,
+                ) + "\"><code>" + html_escape(
+                    pair.second.name,
+                ) + "</code><span>" + inline_doc_html(summary) + "</span></a>",
+            );
+        };
+        lines.push("            </div>");
+        if declarations.count() > 20 then {
+            lines.push(
+                "            <a class=\"more-link\" href=\"" + site_href(
+                    page_path,
+                    module_category_path(module.key, category),
+                ) + "\">View all \(declarations.count()) entries</a>",
+            );
+        };
+    };
+    lines.push("        </section>");
+};

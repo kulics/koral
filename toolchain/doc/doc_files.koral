@@ -1,0 +1,123 @@
+// Module naming and generated-site filesystem helpers.
+
+using "std/os" { ... };
+
+// Module naming
+// ============================================================================
+
+/// `std/io/io.koral` -> `std/io`, `std/std.koral` -> `std`. The key is the
+/// directory path under the library root: the module's real name, the same
+/// string a `using` specifier writes. A file name is not part of it, since a
+/// module may span several files.
+let module_key_for_source(source: Path, std_root: Path): String = {
+    let root_name = std_root.base_name();
+    let rel = source.to_string().trim_prefix(std_root.to_string()).trim_prefix("/");
+
+    let mutable parts = List[String].new();
+    for part in rel.split("/") then {
+        parts.push(part);
+    };
+    if parts.count() > 0 then {
+        parts.pop();
+    };
+    if parts.is_empty() then {
+        return root_name;
+    };
+    return root_name + "/" + parts.join_to_string("/");
+};
+
+let file_stem(path: Path): String = {
+    let base = path.base_name();
+    let ext = path.ext_name();
+    if ext.is_empty() or base.count() <= ext.count() then {
+        return base;
+    };
+    return base.substring(0..<(base.count() - ext.count()));
+};
+
+let last_segment(key: String): String = when key.find_last("/") in {
+    .Some(idx) then key.substring((idx + 1)...),
+    .None() then key,
+};
+
+// ============================================================================
+// Filesystem
+// ============================================================================
+
+let clear_generated_docs_recursive(path: Path): Void = {
+    let view = read_dir(path) or else {
+        return;
+    };
+    let mutable entries = view.iterator();
+
+    while entries.next() is .Some(entry) then {
+        let full_path = entry.path();
+        if entry.is_dir() then {
+            clear_generated_docs_recursive(full_path);
+            let _ = remove_dir(full_path);
+        } else {
+            let _ = remove_file(full_path);
+        };
+    };
+};
+
+let clear_generated_docs(docs_root: Path): Void = {
+    if not path_exists(docs_root) then {
+        let _ = create_dir_all(docs_root);
+        return;
+    };
+    clear_generated_docs_recursive(docs_root);
+};
+
+let collect_koral_sources(root: Path): Result[List[String]] = {
+    let mutable out = List[String].new();
+    let walker_view = walk_dir(root) or return;
+    let mutable walker = walker_view.iterator();
+
+    while walker.next() is .Some(entry) then {
+        if entry.is_file() and entry.name().ends_with(".koral") then {
+            out.push(entry.path().to_string());
+        };
+    };
+
+    return Result[List[String]].Ok(out);
+};
+
+let collect_generated_files(root: Path): Result[List[String]] = {
+    let mutable out = List[String].new();
+    if not path_exists(root) then {
+        return Result[List[String]].Ok(out);
+    };
+    let walker_view = walk_dir(root) or return;
+    let mutable walker = walker_view.iterator();
+    while walker.next() is .Some(entry) then {
+        if entry.is_file() then {
+            out.push(entry.path().to_string());
+        };
+    };
+    out.sort();
+    return Result[List[String]].Ok(out);
+};
+
+let find_repo_root(): Result[Path] = {
+    let mutable cursor = current_dir() or return;
+
+    for _ in 0..<12 then {
+        let marker = cursor.join("std/std.koral");
+        if path_exists(marker) then {
+            return Result[Path].Ok(cursor);
+        };
+
+        let parent = cursor.dir_name();
+        if parent.to_string() == cursor.to_string() then {
+            break;
+        };
+        cursor = parent;
+    };
+
+    return Result[Path].Error(
+        "Cannot locate repo root (missing std/std.koral). Please run under the repository or set working directory accordingly.",
+    );
+};
+
+// ============================================================================

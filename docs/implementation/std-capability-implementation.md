@@ -544,8 +544,8 @@ RunError -> SpawnError -> SystemError
 
 API-1 生成页为：
 
-- `docs/api/std/io.html`；
-- `docs/api/std/proc.html`；
+- `docs/api/std/modules/io/index.html`；
+- `docs/api/std/modules/proc/index.html`；
 - `os` / `net` / root 签名页已重新生成并由 `--check` 校验无变化。
 
 ## API-1 不变量
@@ -618,7 +618,7 @@ command，并在 wrap 时建立 action。`koral --help`、`koral build --help` �
 - generic method 的显式 type arguments 保留 named-argument metadata；
 - 显式 rename import 只使原名 declaration 的 trait method face 可达。
 
-生成 API 页为 [`docs/api/std/cli.html`](../api/std/cli.html)。
+生成 API 页为 [`docs/api/std/modules/cli/index.html`](../api/std/modules/cli/index.html)。
 
 ## PR-5：codec 契约与流式 Base64/Hex
 
@@ -689,7 +689,7 @@ P1 HTTP 类型不占用这些名称。
 - JSON 增加 canonical object-key output 回归。
 - 五个 structured error 的 payload accessor 与 source 契约单独钉住。
 
-生成 API 页覆盖 `docs/api/std/{base64,csv,hex,json,url}.html`。
+生成 API 页覆盖 `docs/api/std/modules/{base64,csv,hex,json,url}/index.html`。
 
 ## PR-6：P0 文档与验证收口
 

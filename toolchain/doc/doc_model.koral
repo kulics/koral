@@ -1,0 +1,706 @@
+// API model and CST extraction used by the documentation generator.
+
+using "koral_syntax" { ... };
+using "std/os" { ... };
+
+// What gets collected
+// ============================================================================
+
+/// One rendered declaration with the CST-derived names needed for navigation.
+/// `target_name` and `trait_name` are empty outside `given` declarations.
+type ApiMember(
+    name: String,
+    docs: List[String],
+    text: String,
+    related_types: List[String],
+);
+
+type Decl(
+    docs: List[String],
+    text: String,
+    name: String,
+    target_name: String,
+    trait_name: String,
+    members: List[ApiMember],
+    related_types: List[String],
+    detail_label: String,
+    details: List[ApiMember],
+);
+
+type mutable ParsedApi(
+    mutable free_functions: List[Decl],
+    mutable variables: List[Decl],
+    mutable traits: List[Decl],
+    mutable types: List[Decl],
+    mutable givens: List[Decl],
+);
+
+type ModuleApi(key: String, api: ParsedApi);
+type CategoryCard(key: String, label: String, count: Int);
+
+let empty_parsed_api(): ParsedApi =
+    ParsedApi(
+        List[Decl].new(),
+        List[Decl].new(),
+        List[Decl].new(),
+        List[Decl].new(),
+        List[Decl].new(),
+    );
+
+let merge_parsed(target: ParsedApi, parsed: ParsedApi): Void = {
+    for item in parsed.free_functions then {
+        target.free_functions.push(item);
+    };
+    for item in parsed.variables then {
+        target.variables.push(item);
+    };
+    for item in parsed.traits then {
+        target.traits.push(item);
+    };
+    for item in parsed.types then {
+        target.types.push(item);
+    };
+    for item in parsed.givens then {
+        target.givens.push(item);
+    };
+};
+
+// ============================================================================
+// Extraction: a walk over the CST
+// ============================================================================
+
+/// Everything a consumer of the file can see, in source order, each entry
+/// carrying the `///` run that documents it. What reaches a page is decided in
+/// `decl_is_shown`; what is shown of each declaration is decided by
+/// `Printer.print_signature`. Anything shown without a doc comment is recorded
+/// in `missing`.
+let parse_public_api(
+    file_path: Path,
+    public_types: List[String],
+    missing: List[String],
+): ParsedApi = {
+    let api = empty_parsed_api();
+
+    let text = read_text_file(file_path) or let e in {
+        eprintln("Error: failed to read \(file_path.to_string()): \(e.message())");
+        exit(1);
+    };
+
+    let file = parse_source(text) or let e in {
+        eprintln("Error: failed to parse \(file_path.to_string()): \(e.message())");
+        exit(1);
+    };
+
+    collect_file_api(api, file, public_types, missing);
+    return api;
+};
+
+/// The walk shared by page rendering and the self-test: every shown
+/// declaration of `file`, with its docs, in source order.
+let collect_file_api(
+    api: ParsedApi,
+    file: CstFile,
+    public_types: List[String],
+    missing: List[String],
+): Void = {
+    for pair in file.items.lazy().enumerate() then {
+        when pair.second in {
+            .Decl(d) or .DeclPreSemi(_, d) then {
+                collect_decl(api, file.items, pair.first, d, public_types, missing);
+            },
+            _ then {},
+        };
+    };
+};
+
+let parse_source(text: String): Result[CstFile] = {
+    let mutable tokenizer = Tokenizer.new(text);
+    let tokens = tokenizer.tokenize() or return;
+    let mutable parser = CstParser.new(tokens);
+    return parser.parse();
+};
+
+/// Whether `d` reaches a module page. A top-level declaration must say
+/// `public`. A `given` never can (grammar.bnf <given-decl>), so it is part of
+/// the story only when the thing it extends is one a consumer can name -- a
+/// `public` type (`given BufReader[R]`, `given Int: Add[Int]`, `given Weak[T]`)
+/// or trait (the trait-tool block `given Ord { ... }`), or a language-level
+/// shape like `*T`. A `given` for a
+/// module-internal type is implementation detail, and printing it would leak
+/// that type's name into the public docs.
+let decl_is_shown(d: CstDecl, public_types: List[String]): Bool = when d in {
+    .Given(_, _, _, _, target, _, _, _, _, _) then {
+        when target_type_name(target) in {
+            .Some(name) then public_types.contains(name),
+            .None() then true,
+        }
+    },
+    _ then Printer.is_public(Printer.decl_visibility(d)),
+};
+
+/// The nominal name at the head of a `given` target: `Box` for `Box[R]`, seen
+/// through `mutable` / parenthesized wrappers. `None` when the target names
+/// no nominal type -- a pointer (`*T`), a function
+/// type, `Self` -- where the shape itself is language-level and no module
+/// declaration stands behind the name.
+let target_type_name(t: CstType): Option[String] = when t in {
+    .Named(name) then Option[String].Some(name.to_string()),
+    .Generic(_, _, _, base) then .Some(base.to_string()),
+    .Mutable(inner, _) or .Paren(_, inner, _) or .Sendable(_, inner) then target_type_name(
+        inner,
+    ),
+    .Ptr(_, _) or .Weakref(_, _) or .SelfType(_) or .ConstraintKeyword(_) or .Function(_, _, _, _) or .ForeignFunction(_, _, _, _, _) or .FixedArray(_, _, _, _) or .Slice(_, _, _) then {
+        Option[String].None()
+    },
+};
+
+/// Every `public` type and trait name declared in `file` -- the names a
+/// `given` may extend and still be part of the story. A trait name matters
+/// because a trait-tool block (`given Ord { ... }`) targets its trait.
+let public_type_names(file: CstFile): List[String] = {
+    let mutable names = List[String].new();
+    for item in file.items then {
+        when item in {
+            .Decl(d) or .DeclPreSemi(_, d) then {
+                when d in {
+                    .Type(vis, _, _, _, _, _, _, _, name, _) or .Trait(vis, _, _, _, name, _, _, _, _) then {
+                        if Printer.is_public(vis) then {
+                            names.push(name.to_string());
+                        };
+                    },
+                    _ then {},
+                };
+            },
+            _ then {},
+        };
+    };
+    return names;
+};
+
+/// Appends every `public` type name declared in the file. A read or parse
+/// failure is terminal -- a silently skipped file produced a doc page missing
+/// whole types while still reporting "up to date".
+let collect_public_type_names_from_file(file_path: Path, into: List[String]): Void = {
+    let text = read_text_file(file_path) or let e in {
+        eprintln("Error: failed to read \(file_path.to_string()): \(e.message())");
+        exit(1);
+    };
+    let file = parse_source(text) or let e in {
+        eprintln("Error: failed to parse \(file_path.to_string()): \(e.message())");
+        exit(1);
+    };
+    for name in public_type_names(file) then {
+        into.push(name);
+    };
+};
+
+/// Renders a declaration without its body and without the members a consumer
+/// cannot reach, then terminates it. The `;` is added here rather than by the
+/// printer because this is documentation: the page shows a signature, and a
+/// signature ends in a semicolon.
+let render_signature(d: CstDecl): String = {
+    let mutable printer = Printer.new();
+    printer.print_signature(d);
+    printer.write_terminator();
+    return printer.result();
+};
+
+/// The name a missing-doc report hangs `d` on: its own name, or the trait /
+/// type a `given` is about.
+let decl_report_name(d: CstDecl): String = when d in {
+    .Func(_, _, _, _, _, _, _, name, _, _, _, _, _, _) or .ForeignDecl(_, _, _, _, _, _, _, name, _, _, _, _) then {
+        when name in {
+            .Some(t) then t.to_string(),
+            .None() then "let",
+        }
+    },
+    .CompileTimeLet(_, _, _, name, _, _, _) or .Type(_, _, _, _, _, _, _, _, name, _) or .Trait(_, _, _, _, name, _, _, _, _) or .Var(_, _, _, name, _) or .TraitMethod(_, _, _, name, _, _, _, _) then name.to_string(
+    ),
+    .Given(_, _, _, _, target, _, trait_type, _, _, _) then {
+        when trait_type in {
+            .Some(tt) then "given " + type_to_string(target) + ": " + type_to_string(tt),
+            .None() then "given " + type_to_string(target),
+        }
+    },
+    .Using(_) then "using",
+};
+
+let target_display_name(target: CstType): String = when target_type_name(target) in {
+    .Some(name) then name,
+    .None() then type_to_string(target),
+};
+
+let optional_trait_name(trait_type: Option[CstType]): String = when trait_type in {
+    .Some(t) then target_display_name(t),
+    .None() then "",
+};
+
+let append_unique_name(names: List[String], name: String): Void = {
+    if not names.contains(name) then {
+        names.push(name);
+    };
+};
+
+let append_related_type_names(t: CstType, names: List[String]): Void = when t in {
+    .Named(token) then append_unique_name(names, token.to_string()),
+    .Generic(_, args, _, base) then {
+        append_unique_name(names, base.to_string());
+        for arg in args then {
+            append_related_type_names(arg.inner_type(), names);
+        };
+    },
+    .Mutable(inner, _) or .Paren(_, inner, _) or .Ptr(inner, _) or .Weakref(inner, _) or .Sendable(_, inner) then {
+        append_related_type_names(inner, names);
+    },
+    .Function(_, args, _, result) or .ForeignFunction(_, _, args, _, result) then {
+        for arg in args then {
+            append_related_type_names(arg.inner_type(), names);
+        };
+        append_related_type_names(result, names);
+    },
+    .FixedArray(_, _, _, element) or .Slice(_, _, element) then {
+        append_related_type_names(element, names);
+    },
+    .SelfType(_) or .ConstraintKeyword(_) then {},
+};
+
+let append_generic_related_types(
+    generics: Option[CstGenericParams],
+    names: List[String],
+): Void = when generics in {
+    .Some(params) then {
+        for param in params.parameters() then {
+            for constraint in param.constraint_types() then {
+                append_related_type_names(constraint, names);
+            };
+        };
+    },
+    .None() then {},
+};
+
+let append_param_related_types(params: List[CstParam], names: List[String]): Void = {
+    for param in params then {
+        when param in {
+            .NamedParam(_, _, _, param_type, _, _) then {
+                append_related_type_names(param_type, names);
+            },
+            .SelfParam(_, _, _) then {},
+        };
+    };
+};
+
+let append_trait_param_related_types(
+    params: List[CstTraitMethodParam],
+    names: List[String],
+): Void = {
+    for param in params then {
+        when param in {
+            .NamedParam(_, _, _, param_type, _, _) then {
+                append_related_type_names(param_type, names);
+            },
+            .SelfParam(_, _, _) then {},
+        };
+    };
+};
+
+let append_member_related_types(items: List[CstItem], names: List[String]): Void = {
+    for item in items then {
+        when item in {
+            .Decl(d) or .DeclPreSemi(_, d) then {
+                for name in related_type_names_for_decl(d) then {
+                    append_unique_name(names, name);
+                };
+            },
+            _ then {},
+        };
+    };
+};
+
+let append_type_body_related_types(body: CstTypeBody, names: List[String]): Void =
+    when body in {
+        .Struct(_, items, _) then {
+            for item in items then {
+                when item in {
+                    .Field(field) then when field.visibility() in {
+                        .Some(token) then {
+                            if token is .KwPublic() then {
+                                append_related_type_names(field.value_type(), names);
+                            };
+                        },
+                        .None() then {},
+                    },
+                    _ then {},
+                };
+            };
+        },
+        .Enum(_, cases, _) then {
+            for item in cases then {
+                when item in {
+                    .Stmt(stmt) then when stmt in {
+                        .ExprStmt(expr, _) then when expr in {
+                            .EnumVariant(_, _, fields, _) then {
+                                for field in fields then {
+                                    append_related_type_names(field.value_type(), names);
+                                };
+                            },
+                            _ then {},
+                        },
+                        _ then {},
+                    },
+                    _ then {},
+                };
+            };
+        },
+        .Alias(_, target) then append_related_type_names(target, names),
+        .Empty() then {},
+    };
+
+let related_type_names_for_decl(d: CstDecl): List[String] = {
+    let mutable names = List[String].new();
+    when d in {
+        .Func(_, _, _, _, _, _, generics, _, _, params, _, result, _, _) then {
+            append_generic_related_types(generics, names);
+            append_param_related_types(params, names);
+            when result in {
+                .Some(t) then append_related_type_names(t, names),
+                .None() then {},
+            };
+        },
+        .ForeignDecl(_, _, _, _, _, _, generics, _, _, params, _, result) then {
+            append_generic_related_types(generics, names);
+            append_param_related_types(params, names);
+            when result in {
+                .Some(t) then append_related_type_names(t, names),
+                .None() then {},
+            };
+        },
+        .CompileTimeLet(_, _, _, _, value_type, _, _) then {
+            append_related_type_names(value_type, names);
+        },
+        .Var(_, _, _, _, value_type) then when value_type in {
+            .Some(t) then append_related_type_names(t, names),
+            .None() then {},
+        },
+        .Type(_, _, _, _, _, _, _, generics, _, body) then {
+            append_generic_related_types(generics, names);
+            append_type_body_related_types(body, names);
+        },
+        .Trait(_, _, _, generics, _, parents, _, members, _) then {
+            append_generic_related_types(generics, names);
+            for parent in parents then {
+                append_related_type_names(parent, names);
+            };
+            append_member_related_types(members, names);
+        },
+        .Given(_, _, _, generics, target, _, trait_type, _, members, _) then {
+            append_generic_related_types(generics, names);
+            append_related_type_names(target, names);
+            when trait_type in {
+                .Some(t) then append_related_type_names(t, names),
+                .None() then {},
+            };
+            append_member_related_types(members, names);
+        },
+        .TraitMethod(_, _, generics, _, _, params, _, result) then {
+            append_generic_related_types(generics, names);
+            append_trait_param_related_types(params, names);
+            when result in {
+                .Some(t) then append_related_type_names(t, names),
+                .None() then {},
+            };
+        },
+        .Using(_) then {},
+    };
+    return names;
+};
+
+/// The name a missing-doc report hangs `d`'s members on: the trait name, or
+/// the type a `given` extends.
+let member_owner_name(d: CstDecl): String = when d in {
+    .Trait(_, _, _, _, name, _, _, _, _) then name.to_string(),
+    .Given(_, _, _, _, target, _, _, _, _, _) then {
+        when target_type_name(target) in {
+            .Some(name) then name,
+            .None() then type_to_string(target),
+        }
+    },
+    _ then decl_report_name(d),
+};
+
+/// Records every shown member of a trait or `given` that carries no `///` doc
+/// comment. `public_only` mirrors the rendering rule: a `given` shows only its
+/// `public` members, a trait shows all of them.
+let check_member_docs(
+    missing: List[String],
+    owner: String,
+    members: List[CstItem],
+    public_only: Bool,
+): Void = {
+    for pair in members.lazy().enumerate() then {
+        when pair.second in {
+            .Decl(d) or .DeclPreSemi(_, d) then {
+                if public_only and not Printer.is_public(Printer.decl_visibility(d)) then {
+                    continue;
+                };
+                if doc_comments_above(members, pair.first).is_empty() then {
+                    missing.push(owner + "." + decl_report_name(d));
+                };
+            },
+            _ then {},
+        };
+    };
+};
+
+let collect_api_members(
+    items: List[CstItem],
+    public_only: Bool,
+): List[ApiMember] = {
+    let mutable out = List[ApiMember].new();
+    for pair in items.lazy().enumerate() then {
+        when pair.second in {
+            .Decl(d) or .DeclPreSemi(_, d) then {
+                if public_only and not Printer.is_public(Printer.decl_visibility(d)) then {
+                    continue;
+                };
+                out.push(
+                    ApiMember(
+                        decl_report_name(d),
+                        doc_comments_above(items, pair.first),
+                        render_signature(d),
+                        related_type_names_for_decl(d),
+                    ),
+                );
+            },
+            _ then {},
+        };
+    };
+    return out;
+};
+
+let struct_item_docs(
+    items: List[CstStructBodyItem],
+    index: Int,
+): List[String] = {
+    let mutable docs = List[String].new();
+    let mutable cursor = index;
+    while cursor > 0 then {
+        cursor -= 1;
+        when items[cursor] in {
+            .Comment(token) then when token in {
+                .LineComment(text) then {
+                    if text.starts_with("///") then {
+                        docs.push(text);
+                        continue;
+                    };
+                },
+                _ then {},
+            },
+            .BlankLine() then break,
+            _ then break,
+        };
+    };
+    docs.reverse();
+    return docs;
+};
+
+let collect_type_details(
+    body: CstTypeBody,
+): Pair[String, List[ApiMember]] = when body in {
+    .Struct(_, items, _) then {
+        let mutable fields = List[ApiMember].new();
+        for pair in items.lazy().enumerate() then {
+            when pair.second in {
+                .Field(field) then when field.visibility() in {
+                    .Some(token) then {
+                        if token is .KwPublic() then {
+                            let mutable names = List[String].new();
+                            append_related_type_names(field.value_type(), names);
+                            fields.push(
+                                ApiMember(
+                                    field.field_name(),
+                                    struct_item_docs(items, pair.first),
+                                    field.field_name() + ": " + type_to_string(
+                                        field.value_type(),
+                                    ) + ";",
+                                    names,
+                                ),
+                            );
+                        };
+                    },
+                    .None() then {},
+                },
+                _ then {},
+            };
+        };
+        Pair("Fields", fields)
+    },
+    .Enum(_, cases, _) then {
+        let mutable variants = List[ApiMember].new();
+        for pair in cases.lazy().enumerate() then {
+            when pair.second in {
+                .Stmt(stmt) then when stmt in {
+                    .ExprStmt(expr, _) then when expr in {
+                        .EnumVariant(name, _, fields, _) then {
+                            let mutable printer = Printer.new();
+                            printer.print_expr(expr);
+                            let mutable names = List[String].new();
+                            for field in fields then {
+                                append_related_type_names(field.value_type(), names);
+                            };
+                            variants.push(
+                                ApiMember(
+                                    name.to_string(),
+                                    doc_comments_above(cases, pair.first),
+                                    printer.result(),
+                                    names,
+                                ),
+                            );
+                        },
+                        _ then {},
+                    },
+                    _ then {},
+                },
+                _ then {},
+            };
+        };
+        Pair("Variants", variants)
+    },
+    _ then Pair("", List[ApiMember].new()),
+};
+
+let collect_decl(
+    api: ParsedApi,
+    items: List[CstItem],
+    index: Int,
+    d: CstDecl,
+    public_types: List[String],
+    missing: List[String],
+): Void = {
+    if not decl_is_shown(d, public_types) then {
+        return;
+    };
+
+    let docs = doc_comments_above(items, index);
+    if docs.is_empty() then {
+        missing.push(decl_report_name(d));
+    };
+    let related_types = related_type_names_for_decl(d);
+    let type_details = when d in {
+        .Type(_, _, _, _, _, _, _, _, _, body) then collect_type_details(body),
+        _ then Pair("", List[ApiMember].new()),
+    };
+
+    when d in {
+        .Func(_, _, _, _, _, _, _, _, _, _, _, _, _, _) then {
+            api.free_functions.push(
+                Decl(
+                    docs,
+                    render_signature(d),
+                    decl_report_name(d),
+                    "",
+                    "",
+                    List[ApiMember].new(),
+                    related_types,
+                    type_details.first,
+                    type_details.second,
+                ),
+            );
+        },
+        .ForeignDecl(_, _, _, _, _, _, _, _, lparen, _, _, _) then {
+            if lparen is .Some(_) then {
+                api.free_functions.push(
+                    Decl(
+                        docs,
+                        render_signature(d),
+                        decl_report_name(d),
+                        "",
+                        "",
+                        List[ApiMember].new(),
+                        related_types,
+                        type_details.first,
+                        type_details.second,
+                    ),
+                );
+            } else {
+                api.variables.push(
+                    Decl(
+                        docs,
+                        render_signature(d),
+                        decl_report_name(d),
+                        "",
+                        "",
+                        List[ApiMember].new(),
+                        related_types,
+                        type_details.first,
+                        type_details.second,
+                    ),
+                );
+            };
+        },
+        .Var(_, _, _, _, _) or .CompileTimeLet(_, _, _, _, _, _, _) then {
+            api.variables.push(
+                Decl(
+                    docs,
+                    render_signature(d),
+                    decl_report_name(d),
+                    "",
+                    "",
+                    List[ApiMember].new(),
+                    related_types,
+                    type_details.first,
+                    type_details.second,
+                ),
+            );
+        },
+        .Type(_, _, _, _, _, _, _, _, name, _) then {
+            api.types.push(
+                Decl(
+                    docs,
+                    render_signature(d),
+                    name.to_string(),
+                    "",
+                    "",
+                    List[ApiMember].new(),
+                    related_types,
+                    type_details.first,
+                    type_details.second,
+                ),
+            );
+        },
+        .Trait(_, _, _, _, name, _, _, members, _) then {
+            check_member_docs(missing, member_owner_name(d), members, false);
+            api.traits.push(
+                Decl(
+                    docs,
+                    render_signature(d),
+                    name.to_string(),
+                    "",
+                    "",
+                    collect_api_members(members, false),
+                    related_types,
+                    type_details.first,
+                    type_details.second,
+                ),
+            );
+        },
+        .Given(_, _, _, _, target, _, trait_type, _, members, _) then {
+            check_member_docs(missing, member_owner_name(d), members, true);
+            api.givens.push(
+                Decl(
+                    docs,
+                    render_signature(d),
+                    decl_report_name(d),
+                    target_display_name(target),
+                    optional_trait_name(trait_type),
+                    collect_api_members(members, true),
+                    related_types,
+                    type_details.first,
+                    type_details.second,
+                ),
+            );
+        },
+        _ then {},
+    };
+};
+
+// ============================================================================

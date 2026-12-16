@@ -10,11 +10,18 @@
 // CstParser
 // ============================================================================
 
-public type mutable CstParser(tokens: List[Token], mutable pos: Int);
+public type mutable CstParser(
+    tokens: List[Token],
+    mutable pos: Int,
+    mutable error_token_index: Int,
+);
 
 given CstParser {
 
-    public new(tokens: List[Token]): CstParser = CstParser(tokens, 0);
+    public new(tokens: List[Token]): CstParser = CstParser(tokens, 0, -1);
+
+    /// The token offset where the latest parse failed, or -1 after success.
+    public error_offset(self): Int = self.error_token_index;
 
     // ========================================================================
     // Token helpers
@@ -4159,6 +4166,15 @@ given CstParser {
 
     // Main entry point
     public parse(self): Result[CstFile] = {
+        self.error_token_index = -1;
+        let result = self.parse_impl();
+        if result is .Error(_) then {
+            self.error_token_index = self.pos;
+        };
+        return result;
+    };
+
+    private parse_impl(self): Result[CstFile] = {
         let mutable items = List[CstItem].new();
         let mutable seen_non_using = false;
         while not self.is_eof() then {

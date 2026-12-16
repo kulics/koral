@@ -143,6 +143,57 @@ public type Token {
     EOF(),
 };
 
+public type SourcePosition(line: Int, column: Int);
+
+/// Resolve a rune offset in source to a one-based line and column.
+public let source_position_at_rune(source: String, rune_offset: Int): SourcePosition = {
+    let runes = source.to_runes();
+    let limit = min(max(rune_offset, 0), runes.count());
+    let mutable line = 1;
+    let mutable column = 1;
+    for i in 0..<limit then {
+        if runes[i] == '\n' then {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        };
+    };
+    return SourcePosition(line, column);
+};
+
+/// Resolve the start of a token by replaying the token spellings through the
+/// original source. The tokenizer intentionally drops whitespace, so this
+/// lookup keeps exact columns without making Token carry a span on every value.
+public let source_position_at_token(
+    source: String,
+    tokens: List[Token],
+    token_index: Int,
+): SourcePosition = {
+    let mutable cursor = 0;
+    let limit = min(max(token_index, 0), tokens.count());
+    for i in 0..<limit then {
+        let text = tokens[i].to_string();
+        if text.is_empty() then {
+            continue;
+        };
+        when source.find(text, from = cursor) in {
+            .Some(found) then {
+                cursor = found + text.count();
+            },
+            .None() then {},
+        };
+    };
+    let mutable token_start = cursor;
+    if limit < tokens.count() then {
+        let text = tokens[limit].to_string();
+        if not text.is_empty() then {
+            token_start = source.find(text, from = cursor) or else source.count();
+        };
+    };
+    return source_position_at_rune(source, source.substring(0..<token_start).to_runes().count());
+};
+
 // ============================================================================
 // Token Methods
 // ============================================================================
@@ -380,11 +431,19 @@ given Token {
 // Tokenizer
 // ============================================================================
 
-public type mutable Tokenizer(runes: List[Rune], mutable pos: Int);
+public type mutable Tokenizer(
+    runes: List[Rune],
+    mutable pos: Int,
+    mutable error_rune_index: Int,
+    mutable token_start_rune_index: Int,
+);
 
 given Tokenizer {
 
-    public new(source: String): Tokenizer = Tokenizer(source.to_runes(), 0);
+    public new(source: String): Tokenizer = Tokenizer(source.to_runes(), 0, -1, 0);
+
+    /// The rune offset of the last tokenization failure, or -1 after success.
+    public error_offset(self): Int = self.error_rune_index;
 
     // Peek at current rune without consuming
     private peek(self): Option[Rune] = if self.pos >= self.runes.count() then .None()
@@ -453,6 +512,15 @@ given Tokenizer {
     // ========================================================================
 
     public tokenize(self): Result[List[Token]] = {
+        self.error_rune_index = -1;
+        let result = self.tokenize_impl();
+        if result is .Error(_) then {
+            self.error_rune_index = self.token_start_rune_index;
+        };
+        return result;
+    };
+
+    private tokenize_impl(self): Result[List[Token]] = {
         let mutable tokens = List[Token].new();
 
         while not self.is_eof() then {
@@ -475,6 +543,7 @@ given Tokenizer {
                 self.pos += 1;
                 continue;
             };
+            self.token_start_rune_index = self.pos;
 
             // Line comment: //
             if Tokenizer.rune_eq(r, '/') then {

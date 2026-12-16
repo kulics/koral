@@ -1,0 +1,639 @@
+// Static HTML rendering and relationship navigation.
+
+using "std/os" { ... };
+
+// HTML page assembly
+// ============================================================================
+
+let html_escape(text: String): String =
+    text.replace_all("&", with = "&amp;").replace_all("<", with = "&lt;").replace_all(
+        ">",
+        with = "&gt;",
+    ).replace_all("\"", with = "&quot;").replace_all("'", with = "&#39;");
+
+let module_slug(module_key: String): String =
+    if module_key == "std" then "std" else module_key.trim_prefix("std/");
+
+let module_dir_path(module_key: String): String =
+    "modules/" + module_slug(module_key);
+
+let module_index_path(module_key: String): String =
+    module_dir_path(module_key) + "/index.html";
+
+let module_category_path(module_key: String, category: String): String =
+    module_dir_path(module_key) + "/" + category + ".html";
+
+let module_page_path(module_key: String, category: String): String =
+    if category == "overview" then module_index_path(module_key)
+    else module_category_path(module_key, category);
+
+let path_depth(path: String): Int = {
+    let mutable segments = 0;
+    for _ in path.split("/") then {
+        segments += 1;
+    };
+    return if segments <= 1 then 0 else segments - 1;
+};
+
+let site_href(page_path: String, target: String): String =
+    "../".repeat(path_depth(page_path)) + target;
+
+let item_slug(name: String): String = name.to_ascii_lowercase();
+let type_anchor(name: String): String = "type-" + item_slug(name);
+let trait_anchor(name: String): String = "trait-" + item_slug(name);
+
+let doc_text(doc: String): String = {
+    let without_marker = doc.trim_prefix("///");
+    return if without_marker.starts_with(" ") then without_marker.trim_prefix(" ") else without_marker;
+};
+
+let inline_doc_html(text: String): String = {
+    let mutable out = StringBuilder.new();
+    let mutable pos = 0;
+    while pos < text.count() then {
+        let open = text.find("`", from = pos) or else {
+            out.push_string(html_escape(text.substring(pos..<text.count())));
+            break;
+        };
+        out.push_string(html_escape(text.substring(pos..<open)));
+        let close = text.find("`", from = open + 1) or else {
+            out.push_string(html_escape(text.substring(open..<text.count())));
+            break;
+        };
+        out.push_string("<code>");
+        out.push_string(html_escape(text.substring((open + 1)..<close)));
+        out.push_string("</code>");
+        pos = close + 1;
+    };
+    return out.to_string();
+};
+
+let signature_heading(text: String): String = {
+    let mutable signature = text.trim_ascii();
+    if signature.starts_with("public ") then {
+        signature = signature.trim_prefix("public ").trim_ascii();
+    };
+    if signature.ends_with(";") then {
+        signature = signature.substring(0..<(signature.count() - 1)).trim_ascii();
+    };
+    return when signature.find("{") in {
+        .Some(index) then signature.substring(0..<index).trim_ascii() + " { … }",
+        .None() then signature,
+    };
+};
+
+let type_signature_heading(text: String): String = {
+    let signature = signature_heading(text);
+    return when signature.find("(") in {
+        .Some(index) then signature.substring(0..<index).trim_ascii(),
+        .None() then signature,
+    };
+};
+
+let append_doc_paragraphs(
+    lines: List[String],
+    docs: List[String],
+    indent: String,
+): Void = {
+    let mutable paragraph = "";
+    for doc in docs then {
+        let line = doc_text(doc);
+        if line.is_empty() then {
+            if not paragraph.is_empty() then {
+                lines.push(
+                    indent + "<p class=\"api-doc\">" + inline_doc_html(
+                        paragraph,
+                    ) + "</p>",
+                );
+                paragraph = "";
+            };
+            continue;
+        };
+        if paragraph.is_empty() then {
+            paragraph = line;
+        } else {
+            paragraph = paragraph + " " + line;
+        };
+    };
+    if not paragraph.is_empty() then {
+        lines.push(
+            indent + "<p class=\"api-doc\">" + inline_doc_html(paragraph) + "</p>",
+        );
+    };
+};
+
+let append_declaration_docs(
+    lines: List[String],
+    declaration: Decl,
+): Void = append_doc_paragraphs(lines, declaration.docs, "                ");
+
+let append_declaration_body(
+    lines: List[String],
+    declaration: Decl,
+): Void = {
+    append_declaration_docs(lines, declaration);
+};
+
+let append_api_members(
+    lines: List[String],
+    members: List[ApiMember],
+    heading: String,
+): Void = {
+    if members.is_empty() then {
+        lines.push("                <p class=\"empty\">No public methods.</p>");
+        return;
+    };
+    lines.push("                <div class=\"method-list\">");
+    lines.push(
+        "                    <h5>" + heading + " <span class=\"count\">" + members.count(
+        ).to_string() + "</span></h5>",
+    );
+    for member in members then {
+        lines.push("                    <details class=\"method-item\">");
+        lines.push(
+            "                        <summary class=\"signature-title\"><span>" + html_escape(
+                signature_heading(member.text),
+            ) + "</span></summary>",
+        );
+        append_doc_paragraphs(lines, member.docs, "                        ");
+        lines.push("                    </details>");
+    };
+    lines.push("                </div>");
+};
+
+let append_declaration_card(
+    lines: List[String],
+    declaration: Decl,
+    anchor: String,
+    page_path: String,
+    modules: List[ModuleApi],
+    owner_module: String,
+): Void = {
+    lines.push("            <details class=\"api-item top-level-item\" id=\"" + anchor + "\" open>");
+    lines.push(
+        "                <summary class=\"signature-title\"><span>" + html_escape(
+            signature_heading(declaration.text),
+        ) + "</span> <a class=\"permalink\" href=\"#" + anchor + "\" aria-label=\"Permalink\">¶</a></summary>",
+    );
+    lines.push("                <div class=\"item-body\">");
+    append_declaration_body(lines, declaration);
+    append_related_types_html(
+        lines,
+        declaration.related_types,
+        page_path,
+        modules,
+        owner_module,
+    );
+    lines.push("                </div>");
+    lines.push("            </details>");
+};
+
+let module_has_type(module: ModuleApi, name: String): Bool = {
+    for declaration in module.api.types then {
+        if declaration.name == name then {
+            return true;
+        };
+    };
+    return false;
+};
+
+let module_has_trait(module: ModuleApi, name: String): Bool = {
+    for declaration in module.api.traits then {
+        if declaration.name == name then {
+            return true;
+        };
+    };
+    return false;
+};
+
+let find_type_module(
+    modules: List[ModuleApi],
+    preferred: String,
+    name: String,
+): Option[String] = {
+    for module in modules then {
+        if module.key == preferred and module_has_type(module, name) then {
+            return .Some(module.key);
+        };
+    };
+    let mutable found = "";
+    let mutable count = 0;
+    for module in modules then {
+        if module_has_type(module, name) then {
+            found = module.key;
+            count += 1;
+        };
+    };
+    return if count == 1 then .Some(found) else .None();
+};
+
+let find_trait_module(
+    modules: List[ModuleApi],
+    preferred: String,
+    name: String,
+): Option[String] = {
+    for module in modules then {
+        if module.key == preferred and module_has_trait(module, name) then {
+            return .Some(module.key);
+        };
+    };
+    let mutable found = "";
+    let mutable count = 0;
+    for module in modules then {
+        if module_has_trait(module, name) then {
+            found = module.key;
+            count += 1;
+        };
+    };
+    return if count == 1 then .Some(found) else .None();
+};
+
+let type_link_html(
+    page_path: String,
+    modules: List[ModuleApi],
+    preferred: String,
+    name: String,
+): String = when find_type_module(modules, preferred, name) in {
+    .Some(module_key) then {
+        let href = site_href(
+            page_path,
+            module_category_path(module_key, "types") + "#" + type_anchor(name),
+        );
+        "<a href=\"" + href + "\"><code>" + html_escape(name) + "</code></a>"
+    },
+    .None() then "<code>" + html_escape(name) + "</code>",
+};
+
+let trait_link_html(
+    page_path: String,
+    modules: List[ModuleApi],
+    preferred: String,
+    name: String,
+): String = when find_trait_module(modules, preferred, name) in {
+    .Some(module_key) then {
+        let href = site_href(
+            page_path,
+            module_category_path(module_key, "traits") + "#" + trait_anchor(name),
+        );
+        "<a href=\"" + href + "\"><code>" + html_escape(name) + "</code></a>"
+    },
+    .None() then "<code>" + html_escape(name) + "</code>",
+};
+
+let module_link_html(
+    page_path: String,
+    module_key: String,
+): String =
+    "<a href=\"" + site_href(page_path, module_index_path(module_key)) + "\"><code>" + html_escape(
+        module_key,
+    ) + "</code></a>";
+
+let append_related_types_html(
+    lines: List[String],
+    names: List[String],
+    page_path: String,
+    modules: List[ModuleApi],
+    owner_module: String,
+): Void = {
+    if names.is_empty() then {
+        return;
+    };
+    lines.push("                <div class=\"related-types\">");
+    lines.push("                    <span class=\"related-label\">Related types</span>");
+    for name in names then {
+        lines.push(
+            "                    " + target_link_html(
+                page_path,
+                modules,
+                owner_module,
+                name,
+            ),
+        );
+    };
+    lines.push("                </div>");
+};
+
+let append_type_details(
+    lines: List[String],
+    label: String,
+    details: List[ApiMember],
+    page_path: String,
+    modules: List[ModuleApi],
+    owner_module: String,
+): Void = {
+    if label.is_empty() or details.is_empty() then {
+        return;
+    };
+    lines.push("                <div class=\"type-details\">");
+    lines.push(
+        "                    <h4>" + label + " <span class=\"count\">" + details.count(
+        ).to_string() + "</span></h4>",
+    );
+    for detail in details then {
+        lines.push("                    <article class=\"detail-item\">");
+        lines.push(
+            "                        <h5 class=\"signature-title\"><span>" + html_escape(
+                signature_heading(detail.text),
+            ) + "</span></h5>",
+        );
+        append_doc_paragraphs(lines, detail.docs, "                        ");
+        append_related_types_html(
+            lines,
+            detail.related_types,
+            page_path,
+            modules,
+            owner_module,
+        );
+        lines.push("                    </article>");
+    };
+    lines.push("                </div>");
+};
+
+let append_category_link(
+    lines: List[String],
+    module_key: String,
+    current_category: String,
+    category: String,
+    label: String,
+    page_path: String,
+): Void = {
+    let active = if current_category == category then " class=\"active\"" else "";
+    lines.push(
+        "            <a" + active + " href=\"" + site_href(
+            page_path,
+            module_page_path(module_key, category),
+        ) + "\">" + label + "</a>",
+    );
+};
+
+let append_page_start(
+    lines: List[String],
+    title: String,
+    current_module: String,
+    current_category: String,
+    module_keys: List[String],
+    page_path: String,
+): Void = {
+    let index_href = site_href(page_path, "index.html");
+    lines.push("<!doctype html>");
+    lines.push("<!-- GENERATED by toolchain/doc. Do not edit by hand. -->");
+    lines.push("<html lang=\"en\">");
+    lines.push("<head>");
+    lines.push("    <meta charset=\"utf-8\">");
+    lines.push("    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+    lines.push("    <title>" + html_escape(title) + "</title>");
+    lines.push("    <link rel=\"stylesheet\" href=\"" + site_href(
+        page_path,
+        "style.css",
+    ) + "\">");
+    lines.push("</head>");
+    lines.push("<body>");
+    lines.push("<a class=\"skip-link\" href=\"#content\">Skip to content</a>");
+    lines.push("<header class=\"site-header\">");
+    lines.push("    <a class=\"brand\" href=\"" + index_href + "\">Koral API</a>");
+    lines.push("    <span class=\"subtitle\">Standard Library Reference</span>");
+    lines.push("</header>");
+    lines.push("<div class=\"layout\">");
+    lines.push("    <aside class=\"sidebar\">");
+    lines.push("        <nav aria-label=\"API navigation\">");
+    if not current_module.is_empty() then {
+        lines.push(
+            "            <h2 class=\"module-categories\">" + html_escape(
+                current_module,
+            ) + "</h2>",
+        );
+        append_category_link(
+            lines,
+            current_module,
+            current_category,
+            "overview",
+            "Module overview",
+            page_path,
+        );
+        append_category_link(
+            lines,
+            current_module,
+            current_category,
+            "types",
+            "Types",
+            page_path,
+        );
+        append_category_link(
+            lines,
+            current_module,
+            current_category,
+            "functions",
+            "Functions",
+            page_path,
+        );
+        append_category_link(
+            lines,
+            current_module,
+            current_category,
+            "variables",
+            "Variables",
+            page_path,
+        );
+        append_category_link(
+            lines,
+            current_module,
+            current_category,
+            "traits",
+            "Traits",
+            page_path,
+        );
+        lines.push("            <h2 class=\"all-modules\">All modules</h2>");
+    };
+    if current_module.is_empty() then {
+        lines.push("            <h2>Modules</h2>");
+    };
+    let overview_class = if current_module.is_empty() then "active" else "";
+    lines.push(
+        "            <a class=\"" + overview_class + "\" href=\"" + index_href + "\">API overview</a>",
+    );
+    for module_key in module_keys then {
+        let active = if module_key == current_module then " class=\"active\"" else "";
+        lines.push(
+            "            <a" + active + " href=\"" + site_href(
+                page_path,
+                module_index_path(module_key),
+            ) + "\">" + html_escape(module_key) + "</a>",
+        );
+    };
+    lines.push("        </nav>");
+    lines.push("    </aside>");
+    lines.push("    <main class=\"content\" id=\"content\">");
+};
+
+let append_page_end(lines: List[String]): Void = {
+    lines.push("        <footer>Generated by <code>toolchain/doc</code> from Koral source comments. No JavaScript or external assets.</footer>");
+    lines.push("    </main>");
+    lines.push("</div>");
+    lines.push("</body>");
+    lines.push("</html>");
+};
+
+let render_index_doc(module_keys: List[String]): String = {
+    let mutable lines = List[String].new();
+    append_page_start(
+        lines,
+        "Koral Standard Library API",
+        "",
+        "",
+        module_keys,
+        "index.html",
+    );
+    lines.push("        <div class=\"hero\">");
+    lines.push("            <p class=\"eyebrow\">Standard library</p>");
+    lines.push("            <h1>Koral API Reference</h1>");
+    lines.push("            <p>Browse public signatures and source documentation by module. Every page is static and works from a local file or any basic web server.</p>");
+    lines.push("        </div>");
+    lines.push("        <section class=\"api-section\">");
+    lines.push(
+        "            <h2>Modules <span class=\"count\">" + module_keys.count().to_string() + "</span></h2>",
+    );
+    lines.push("            <div class=\"module-grid\">");
+    for module_key in module_keys then {
+        lines.push(
+            "                <a class=\"module-card\" href=\"" + module_index_path(
+                module_key,
+            ) + "\">",
+        );
+        lines.push(
+            "                    <code>" + html_escape(module_key) + "</code>",
+        );
+        lines.push("                    <span>Open module reference</span>");
+        lines.push("                </a>");
+    };
+    lines.push("            </div>");
+    lines.push("        </section>");
+    append_page_end(lines);
+    return lines.join_to_string("\n") + "\n";
+};
+
+let render_stylesheet(): String =
+    """
+:root {
+  color-scheme: light dark;
+  --bg: #f7f7f5;
+  --surface: #ffffff;
+  --surface-2: #f0f1ed;
+  --text: #20231f;
+  --muted: #667066;
+  --line: #d8ddd6;
+  --accent: #23643c;
+  --code: #162019;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.55; }
+a { color: var(--accent); }
+code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+.skip-link { position: fixed; left: 1rem; top: -5rem; z-index: 20; padding: .65rem 1rem; background: var(--surface); }
+.skip-link:focus { top: 1rem; }
+.site-header { min-height: 4rem; display: flex; align-items: baseline; gap: 1rem; padding: 1rem clamp(1rem, 3vw, 3rem); border-bottom: 1px solid var(--line); background: var(--surface); }
+.brand { color: var(--text); font-size: 1.2rem; font-weight: 800; text-decoration: none; }
+.subtitle { color: var(--muted); font-size: .9rem; }
+.layout { display: grid; grid-template-columns: minmax(13rem, 17rem) minmax(0, 1fr); min-height: calc(100vh - 4rem); }
+.sidebar { border-right: 1px solid var(--line); background: var(--surface); }
+.sidebar nav { position: sticky; top: 0; max-height: 100vh; overflow: auto; padding: 1.5rem 1rem 3rem; }
+.sidebar h2 { margin: 0 0 .75rem; color: var(--muted); font-size: .75rem; letter-spacing: .08em; text-transform: uppercase; }
+.sidebar .module-categories { margin-top: 0; color: var(--accent); letter-spacing: 0; text-transform: none; word-break: break-word; }
+.sidebar .all-modules { margin-top: 1.6rem; }
+.sidebar a { display: block; padding: .35rem .55rem; border-radius: .35rem; color: var(--text); text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sidebar a:hover, .sidebar a.active { background: var(--surface-2); color: var(--accent); }
+.content { width: 100%; max-width: 92rem; margin: 0 auto; padding: clamp(1.5rem, 4vw, 4rem); }
+.breadcrumbs { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; margin-bottom: 1.6rem; color: var(--muted); font-size: .9rem; }
+.breadcrumbs a { color: var(--muted); }
+.hero { max-width: 54rem; margin-bottom: 2.5rem; }
+.hero h1, h1 { margin: .1rem 0 .8rem; font-size: clamp(2rem, 4vw, 3.5rem); line-height: 1.08; letter-spacing: -.03em; }
+.hero p:last-child, .lede { color: var(--muted); font-size: 1.08rem; }
+.eyebrow { margin: 0; color: var(--accent); font-weight: 750; letter-spacing: .08em; text-transform: uppercase; }
+.page-title { margin-bottom: 1.8rem; }
+.page-title h1 code { font-size: .9em; }
+.section-links { display: flex; flex-wrap: wrap; gap: .55rem; margin: 1rem 0 2rem; }
+.section-links a { padding: .35rem .65rem; border: 1px solid var(--line); border-radius: 999px; color: var(--text); font-size: .9rem; text-decoration: none; }
+.api-section { margin: 2.5rem 0; scroll-margin-top: 1rem; }
+.api-section h2 { display: flex; align-items: center; gap: .55rem; padding-bottom: .55rem; border-bottom: 1px solid var(--line); }
+.count { min-width: 1.5rem; padding: .08rem .45rem; border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: .72rem; text-align: center; }
+.api-item { margin: 1rem 0; padding: 1rem 1.15rem; border: 1px solid var(--line); border-radius: .65rem; background: var(--surface); overflow: visible; }
+.api-item:target { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent); }
+.api-item h3 { margin: 0; }
+.top-level-item > summary { padding: 0; cursor: pointer; }
+.top-level-item[open] > summary { margin-bottom: .4rem; }
+.item-body { margin-left: 1rem; }
+.signature-title { color: var(--text); font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 1.08rem; font-weight: 750; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.permalink { margin-left: .35rem; color: var(--muted); font-weight: 400; text-decoration: none; }
+.api-item pre { margin: .75rem 0 0; padding: 1rem; border-radius: .45rem; background: var(--code); color: #edf4ef; overflow-x: auto; }
+.api-doc { width: 100%; max-width: 90ch; margin: .35rem 0; font-size: .93rem; overflow-wrap: anywhere; white-space: normal; }
+.item-body > .api-doc { margin-left: 0; }
+.empty { color: var(--muted); }
+.category-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .8rem; margin: 1.5rem 0 2.5rem; }
+.category-card { display: grid; grid-template-columns: 1fr auto; gap: .2rem .8rem; padding: 1rem; border: 1px solid var(--line); border-radius: .65rem; background: var(--surface); color: var(--text); text-decoration: none; }
+.category-card strong { grid-row: span 2; align-self: center; font-size: 1.8rem; }
+.category-card small { color: var(--muted); }
+.category-card:hover { border-color: var(--accent); }
+.module-summary { margin: 2.5rem 0; }
+.module-summary h2 { display: flex; align-items: center; gap: .5rem; }
+.summary-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: .55rem; }
+.summary-list a { display: grid; gap: .15rem; padding: .75rem .85rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--surface); color: var(--text); text-decoration: none; }
+.summary-list span { color: var(--muted); font-size: .83rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.more-link { display: inline-block; margin-top: .8rem; font-size: .9rem; }
+.symbol-index { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin: 0 0 2rem; padding: .8rem 1rem; border: 1px solid var(--line); border-radius: .65rem; background: var(--surface); }
+.symbol-index strong { margin-right: .25rem; color: var(--muted); font-size: .78rem; letter-spacing: .04em; text-transform: uppercase; }
+.symbol-index a { padding: .18rem .45rem; border-radius: .3rem; background: var(--surface-2); color: var(--text); font-size: .85rem; text-decoration: none; }
+.relations { margin-top: 1rem; padding-top: .75rem; border-top: 1px solid var(--line); }
+.relations h4 { margin: 0 0 .65rem; color: var(--muted); font-size: .78rem; letter-spacing: .05em; text-transform: uppercase; }
+.relation-card { margin: .65rem 0; padding: .8rem; border-left: 3px solid var(--accent); border-radius: .35rem; background: var(--surface-2); }
+.relation-meta { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin-bottom: .55rem; color: var(--muted); font-size: .83rem; }
+.relation-card pre { margin-bottom: 0; }
+.related-types { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-top: .8rem; }
+.related-label { color: var(--muted); font-size: .76rem; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; }
+.related-types > a, .related-types > code { padding: .2rem .48rem; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-2); color: var(--text); font-size: .8rem; text-decoration: none; }
+.given-block { margin: .7rem 0; border: 1px solid var(--line); border-radius: .5rem; background: var(--surface); overflow: hidden; }
+.given-block > summary { display: list-item; padding: .8rem 1rem; cursor: pointer; }
+.given-block > summary::marker, .method-item > summary::marker { color: var(--accent); }
+.given-block[open] > summary { border-bottom: 1px solid var(--line); background: var(--surface-2); }
+.method-count { float: right; margin-left: .75rem; color: var(--muted); font-family: Inter, ui-sans-serif, system-ui, sans-serif; font-size: .76rem; font-weight: 500; white-space: nowrap; }
+.given-body { padding: .75rem 1rem 1rem 1rem; }
+.type-details { margin: 1rem 0; padding-top: .75rem; border-top: 1px solid var(--line); }
+.type-details > h4 { display: flex; align-items: center; gap: .45rem; margin: 0 0 .75rem; color: var(--text); font-size: .9rem; letter-spacing: .04em; text-transform: uppercase; }
+.detail-item { margin: 0; padding: .65rem .75rem; border-bottom: 1px solid var(--line); }
+.detail-item:last-child { border-bottom: 0; }
+.detail-item h5 { margin: 0 0 .3rem; font-size: .98rem; }
+.detail-item .api-doc { margin-left: 1rem; }
+.detail-item .related-types { margin-left: 1rem; }
+.method-list { margin-top: 1rem; }
+.item-body > .method-list { margin-left: 0; }
+.given-body .method-list { margin-left: 0; }
+.method-list > h5 { display: flex; align-items: center; gap: .45rem; margin: 0 0 .55rem; color: var(--muted); font-size: .76rem; letter-spacing: .05em; text-transform: uppercase; }
+.method-item { margin-top: .65rem; padding-top: .65rem; border-top: 1px solid var(--line); }
+.method-item > summary { display: list-item; padding: .2rem 0; cursor: pointer; font-size: 1rem; }
+.method-item[open] > summary { margin-bottom: .35rem; }
+.method-item .api-doc { margin-left: 1rem; font-size: .9rem; }
+.module-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .8rem; }
+.module-card { display: flex; min-height: 5.5rem; flex-direction: column; justify-content: space-between; padding: 1rem; border: 1px solid var(--line); border-radius: .65rem; background: var(--surface); color: var(--text); text-decoration: none; }
+.module-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+.module-card span { color: var(--muted); font-size: .85rem; }
+footer { margin-top: 4rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .85rem; }
+@media (max-width: 760px) {
+  .layout { display: block; }
+  .sidebar { border-right: 0; border-bottom: 1px solid var(--line); }
+  .sidebar nav { position: static; display: flex; gap: .35rem; max-height: none; padding: .7rem 1rem; overflow-x: auto; }
+  .sidebar h2 { display: none; }
+  .sidebar a { flex: 0 0 auto; }
+  .sidebar .module-categories, .sidebar .all-modules { margin-top: 0; }
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #151815; --surface: #1d211d; --surface-2: #282d28; --text: #edf1ec; --muted: #aab5aa; --line: #394039; --accent: #78cf96; --code: #0c0f0d; }
+}
+@media print {
+  .site-header, .sidebar, .section-links, footer { display: none; }
+  .layout { display: block; }
+  .content { max-width: none; padding: 0; }
+  .api-item, .relation-card { break-inside: avoid; }
+}
+""";
+
+/// Parse and merge every source that belongs to one module. The returned model
+/// is shared by all category pages and relationship indexes.

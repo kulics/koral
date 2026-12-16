@@ -82,7 +82,9 @@ docs/
 
 ## 生成物
 
-`api/std/index.html` 及其模块页由 `toolchain/doc` 从 `std/` 源码生成：
+`api/std/index.html` 及 `modules/<module>/` 下的聚类页由 `toolchain/doc` 从
+`std/` 源码生成。每个模块有概览、类型、函数、变量、trait 五个页面；
+`given` 只作为类型或 trait 的关联实现展示，不再重复成独立页面。
 
 ```bash
 export KORAL_HOME="$(git rev-parse --show-toplevel)"
