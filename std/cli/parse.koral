@@ -1,6 +1,6 @@
 using "std" { ... };
 protected let parse_spec[T: Any](
-    spec: CliSpec[T],
+    spec: CliParserSpec[T],
     argv: List[String],
     start: Int,
     full_path: List[String],
@@ -93,7 +93,7 @@ protected let parse_spec[T: Any](
             };
             continue;
         };
-        if not spec.state.subspecs.is_empty() then {
+        if not spec.subspecs.is_empty() then {
             let child = find_subspec(spec, token) or else {
                 return Result[T].Error(
                     cli_error(
@@ -118,7 +118,7 @@ protected let parse_spec[T: Any](
         state.operands.push(CliOperand(token, index, not options_enabled));
         index += 1;
     };
-    if not spec.state.subspecs.is_empty() then {
+    if not spec.subspecs.is_empty() then {
         return Result[T].Error(
             cli_error(
                 CliErrorKind.MissingCommand(),
@@ -134,7 +134,7 @@ protected let parse_spec[T: Any](
     if missing_option is .Some(error) then {
         return Result[T].Error(error);
     };
-    return assign_operands(spec, state, spec.state.create());
+    return assign_operands(spec, state, spec.create());
 };
 
 /// Parse and reduce complete command-line argv into T.
@@ -142,7 +142,7 @@ given[T: Any] CliParser[T] {
     /// Parse argv including the program name at index zero.
     public parse(self, argv: List[String]): Result[T] = {
         let path = List[String].new();
-        path.push(self.spec.state.name);
+        path.push(self.spec.name);
         return self.parse_from(argv, path, 1);
     };
 
@@ -155,9 +155,11 @@ given[T: Any] CliParser[T] {
         parse_spec(self.spec, argv, start, full_path);
 
     /// Render help without parsing, printing, or exiting.
-    public help(self): String = render_help(self.spec, [self.spec.state.name]);
+    public help(self): String = render_help(self.spec, [self.spec.name]);
 };
 
 /// Parse argv using the schema returned by a CliCommand.
-public let parse_cli[T: CliCommand](argv: List[String]): Result[T] =
-    T.cli_spec().to_parser().parse(argv);
+public let parse_cli[T: CliCommand](argv: List[String]): Result[T] = {
+    let parser = T.cli_spec().try_to_parser() or return;
+    return parser.parse(argv);
+};

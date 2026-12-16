@@ -133,6 +133,8 @@ typedef struct __koral_Waiter {
     uint32_t cancellable;
     uint32_t refs;
     uint64_t enqueued_ms;
+    uint64_t cancellation_deadline_ms;
+    void* cancellation_state;
 } __koral_Waiter;
 
 KORAL_NORETURN void __koral_panic_print(const char* msg, const char* loc);

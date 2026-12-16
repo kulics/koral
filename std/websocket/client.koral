@@ -1,5 +1,6 @@
 using "std" { ... };
 using "std/base64" { encode_base64 };
+using "std/crypto" { sha1 };
 using "std/http" { HttpHeaders, HttpMethod, HttpRequest };
 using "std/io" { IoError, Reader, SystemError, Writer };
 using "std/net" { Shutdown, TcpSocket, ToSocketAddr, try_lookup_host };
@@ -96,16 +97,10 @@ protected let websocket_is_timeout(error: Error): Bool = {
 };
 
 protected let websocket_is_cancelled(error: Error): Bool = {
-    if error is concrete: CancellationError then {
-        return true;
-    };
     if error is concrete: WebSocketError and concrete.kind() is .Cancelled() then {
         return true;
     };
-    return when error.source() in {
-        .Some(source) then websocket_is_cancelled(source),
-        .None() then false,
-    };
+    return cancellation_reason_from_error(error).is_some();
 };
 
 protected let websocket_deadline_expired(deadline: Option[MonoTime]): Bool = when deadline in {
@@ -705,8 +700,8 @@ given WebSocket {
             );
         };
         let accept_source = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        let digest = websocket_sha1(accept_source.as_bytes());
-        let expected_accept = digest.borrow_slice((window) => encode_base64(window));
+        let digest = sha1(accept_source.as_bytes()).bytes();
+        let expected_accept = encode_base64(digest.as_slice());
         if accept_values[0] != expected_accept then {
             return Result[Void].Error(
                 websocket_error(

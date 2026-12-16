@@ -99,23 +99,18 @@ given[T: sendable] Thread[T] {
 
     /// Request cooperative cancellation. Repeated requests are idempotent.
     public cancel(self): Void = {
-        self.cancellation.request();
+        let state = self.state.load();
+        if state != 2 and state != 3 then {
+            self.cancellation.request();
+        };
     };
 
     /// Request deadline cancellation after `timeout`.
     public cancel_after(self, timeout: Duration): Void = {
-        if timeout < Duration.zero() then {
-            panic("Thread.cancel_after: negative duration");
+        let state = self.state.load();
+        if state != 2 and state != 3 then {
+            self.cancellation.after(timeout);
         };
-        let cancellation = self.cancellation;
-        let _ = Task.parallel(
-            () => {
-                when sleep(timeout) in {
-                    .Ok(_) then cancellation.request(reason = .DeadlineExceeded()),
-                    .Error(_) then {},
-                };
-            },
-        ).spawn();
     };
 
     /// Return whether this task has received a cancellation request.

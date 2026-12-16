@@ -7,6 +7,8 @@
 
 using "std/os" { ... };
 using "std/proc" { ... };
+using "std/async" { spawn_parallel_task, sleep };
+using "std/sync" { AtomicBool };
 
 let main(): Void = {
     let terminate_number = Signal.Terminate().raw_number().unwrap();
@@ -36,6 +38,59 @@ let main(): Void = {
 };
 
 let unix_shape(): Void = {
+    when receive_signals([Signal.User1(), Signal.User1()].to_frozen_list().as_slice()) in {
+        .Ok(_) then panic("duplicate signal subscription was accepted"),
+        .Error(_) then {},
+    };
+    for unsupported in [Signal.Kill(), Signal.Stop(), Signal.Pipe()] then {
+        when receive_signal(unsupported) in {
+            .Ok(_) then panic("uncatchable signal subscription was accepted"),
+            .Error(_) then {},
+        };
+    };
+
+    let receiver = receive_signal(Signal.User1()).unwrap();
+    assert(receiver.try_recv(timeout = 10ms).unwrap().is_none(), "signal timeout");
+    when receive_signal(Signal.Terminate()) in {
+        .Ok(_) then panic("second active signal receiver was accepted"),
+        .Error(_) then {},
+    };
+    match_ok(raise_signal(Signal.User1()), "raise subscribed user signal");
+    assert(
+        receiver.try_recv(timeout = 0ms).unwrap().unwrap() == Signal.User1(),
+        "strict nonblocking signal receive",
+    );
+    match_ok(raise_signal(Signal.User1()), "raise second user signal");
+    assert(receiver.recv().unwrap() == Signal.User1(), "received user signal");
+    receiver.close();
+    receiver.close();
+    when receiver.try_recv(timeout = 1ms) in {
+        .Ok(_) then panic("closed signal receiver still reads"),
+        .Error(_) then {},
+    };
+
+    let replacement = receive_signal(Signal.User1()).unwrap();
+    replacement.close();
+
+    let cancel_started = AtomicBool.new(false);
+    let cancelled = spawn_parallel_task(
+        () => {
+            let receiver = receive_signal(Signal.User1()).unwrap();
+            cancel_started.store(true);
+            let outcome = receiver.recv();
+            receiver.close();
+            return when outcome in {
+                .Error(error) then cancellation_reason_from_error(error) is .Some(.Requested()),
+                .Ok(_) then false,
+            };
+        },
+    );
+    while not cancel_started.load() then {
+        let _ = sleep(1ms);
+    };
+    cancelled.cancel();
+    assert(cancelled.wait().unwrap(), "signal receive preserves cancellation error");
+
     // SIGCONT is harmless to a running process: a real raise that must
     // succeed on every Unix build.
     match_ok(raise_signal(.Continue()), "raise continue");
@@ -77,6 +132,13 @@ let unix_shape(): Void = {
 };
 
 let windows_shape(): Void = {
+    let receiver = receive_signal(Signal.Interrupt()).unwrap();
+    assert(
+        receiver.try_recv(timeout = 10ms).unwrap().is_none(),
+        "Windows signal receive timeout",
+    );
+    receiver.close();
+
     // Windows has no Unix signals: raise and any send on an unsupported slot
     // must report Error (the documented contract) -- the platform check runs
     // before the OS, so these hold regardless of the child's state.

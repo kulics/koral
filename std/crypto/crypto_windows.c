@@ -8,13 +8,13 @@
 #pragma comment(lib, "Bcrypt.lib")
 #endif
 
-typedef struct koral_sha256_state {
+typedef struct koral_hash_state {
     BCRYPT_ALG_HANDLE algorithm;
     BCRYPT_HASH_HANDLE hash;
     PUCHAR object;
-} koral_sha256_state;
+} koral_hash_state;
 
-static void destroy_sha256_state(koral_sha256_state *state) {
+static void destroy_hash_state(koral_hash_state *state) {
     if (!state) {
         return;
     }
@@ -28,19 +28,19 @@ static void destroy_sha256_state(koral_sha256_state *state) {
     free(state);
 }
 
-void *__koral_sha256_new(void) {
-    koral_sha256_state *state =
-        (koral_sha256_state *)calloc(1, sizeof(*state));
+static koral_hash_state *create_hash_state(LPCWSTR algorithm_id) {
+    koral_hash_state *state =
+        (koral_hash_state *)calloc(1, sizeof(*state));
     if (!state) {
         return NULL;
     }
     if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
             &state->algorithm,
-            BCRYPT_SHA256_ALGORITHM,
+            algorithm_id,
             NULL,
             0
         ))) {
-        destroy_sha256_state(state);
+        destroy_hash_state(state);
         return NULL;
     }
     ULONG object_length = 0;
@@ -54,7 +54,7 @@ void *__koral_sha256_new(void) {
             0
         )) ||
         result_length != sizeof(object_length) || object_length == 0) {
-        destroy_sha256_state(state);
+        destroy_hash_state(state);
         return NULL;
     }
     state->object = (PUCHAR)malloc(object_length);
@@ -68,14 +68,14 @@ void *__koral_sha256_new(void) {
             0,
             0
         ))) {
-        destroy_sha256_state(state);
+        destroy_hash_state(state);
         return NULL;
     }
     return state;
 }
 
-int __koral_sha256_update(void *opaque, const uint8_t *bytes, size_t length) {
-    koral_sha256_state *state = (koral_sha256_state *)opaque;
+static int update_hash(void *opaque, const uint8_t *bytes, size_t length) {
+    koral_hash_state *state = (koral_hash_state *)opaque;
     while (length > 0) {
         ULONG chunk = length > ULONG_MAX ? ULONG_MAX : (ULONG)length;
         if (!BCRYPT_SUCCESS(
@@ -89,21 +89,65 @@ int __koral_sha256_update(void *opaque, const uint8_t *bytes, size_t length) {
     return 0;
 }
 
+void *__koral_sha1_new(void) {
+    return create_hash_state(BCRYPT_SHA1_ALGORITHM);
+}
+
+int __koral_sha1_update(void *opaque, const uint8_t *bytes, size_t length) {
+    return update_hash(opaque, bytes, length);
+}
+
+int __koral_sha1_finish(void *opaque, uint8_t out[20]) {
+    koral_hash_state *state = (koral_hash_state *)opaque;
+    return BCRYPT_SUCCESS(BCryptFinishHash(state->hash, out, 20, 0)) ? 0 : -1;
+}
+
+void __koral_sha1_free(void *opaque) {
+    destroy_hash_state((koral_hash_state *)opaque);
+}
+
+void *__koral_sha256_new(void) {
+    return create_hash_state(BCRYPT_SHA256_ALGORITHM);
+}
+
+int __koral_sha256_update(void *opaque, const uint8_t *bytes, size_t length) {
+    return update_hash(opaque, bytes, length);
+}
+
 int __koral_sha256_finish(void *opaque, uint8_t out[32]) {
-    koral_sha256_state *state = (koral_sha256_state *)opaque;
+    koral_hash_state *state = (koral_hash_state *)opaque;
     return BCRYPT_SUCCESS(BCryptFinishHash(state->hash, out, 32, 0)) ? 0 : -1;
 }
 
 void __koral_sha256_free(void *opaque) {
-    destroy_sha256_state((koral_sha256_state *)opaque);
+    destroy_hash_state((koral_hash_state *)opaque);
 }
 
-int __koral_hmac_sha256(
+void *__koral_sha512_new(void) {
+    return create_hash_state(BCRYPT_SHA512_ALGORITHM);
+}
+
+int __koral_sha512_update(void *opaque, const uint8_t *bytes, size_t length) {
+    return update_hash(opaque, bytes, length);
+}
+
+int __koral_sha512_finish(void *opaque, uint8_t out[64]) {
+    koral_hash_state *state = (koral_hash_state *)opaque;
+    return BCRYPT_SUCCESS(BCryptFinishHash(state->hash, out, 64, 0)) ? 0 : -1;
+}
+
+void __koral_sha512_free(void *opaque) {
+    destroy_hash_state((koral_hash_state *)opaque);
+}
+
+static int hmac(
+    LPCWSTR algorithm_id,
     const uint8_t *key,
     size_t key_length,
     const uint8_t *message,
     size_t message_length,
-    uint8_t out[32]
+    uint8_t *out,
+    ULONG output_length
 ) {
     if (key_length > ULONG_MAX) {
         return -1;
@@ -112,7 +156,7 @@ int __koral_hmac_sha256(
     BCRYPT_HASH_HANDLE hash = NULL;
     if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
             &algorithm,
-            BCRYPT_SHA256_ALGORITHM,
+            algorithm_id,
             NULL,
             BCRYPT_ALG_HANDLE_HMAC_FLAG
         ))) {
@@ -158,7 +202,7 @@ int __koral_hmac_sha256(
             message += chunk;
             message_length -= chunk;
         }
-        if (BCRYPT_SUCCESS(BCryptFinishHash(hash, out, 32, 0))) {
+        if (BCRYPT_SUCCESS(BCryptFinishHash(hash, out, output_length, 0))) {
             result = 0;
         }
     }
@@ -169,6 +213,42 @@ cleanup:
     free(object);
     BCryptCloseAlgorithmProvider(algorithm, 0);
     return result;
+}
+
+int __koral_hmac_sha256(
+    const uint8_t *key,
+    size_t key_length,
+    const uint8_t *message,
+    size_t message_length,
+    uint8_t out[32]
+) {
+    return hmac(
+        BCRYPT_SHA256_ALGORITHM,
+        key,
+        key_length,
+        message,
+        message_length,
+        out,
+        32
+    );
+}
+
+int __koral_hmac_sha512(
+    const uint8_t *key,
+    size_t key_length,
+    const uint8_t *message,
+    size_t message_length,
+    uint8_t out[64]
+) {
+    return hmac(
+        BCRYPT_SHA512_ALGORITHM,
+        key,
+        key_length,
+        message,
+        message_length,
+        out,
+        64
+    );
 }
 
 int __koral_constant_time_equal(

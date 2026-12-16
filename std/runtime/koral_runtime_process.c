@@ -165,6 +165,329 @@ int32_t __koral_raise_signal(int32_t signal) {
 #endif
 }
 
+typedef struct {
+    int32_t generation;
+    int32_t signal;
+} KoralSignalEvent;
+
+#if defined(_WIN32) || defined(_WIN64)
+typedef struct {
+    int32_t generation;
+} KoralSignalReceiver;
+
+static SRWLOCK g_signal_receiver_lock = SRWLOCK_INIT;
+#else
+typedef struct {
+    int32_t signal;
+    struct sigaction previous;
+} KoralSignalAction;
+
+typedef struct {
+    int32_t generation;
+    uint32_t action_count;
+    KoralSignalAction* actions;
+} KoralSignalReceiver;
+
+static pthread_mutex_t g_signal_receiver_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static int g_signal_pipe_read_fd = -1;
+static int g_signal_pipe_write_fd = -1;
+// A process-lifetime self-pipe keeps an in-flight handler from ever writing to
+// an fd number reused by another subsystem after a receiver closes.
+static int32_t g_signal_generation_next = 0;
+static int32_t g_signal_handler_generation = 0;
+static KoralSignalReceiver* g_active_signal_receiver = NULL;
+
+static void __koral_signal_receiver_lock(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    AcquireSRWLockExclusive(&g_signal_receiver_lock);
+#else
+    (void)pthread_mutex_lock(&g_signal_receiver_lock);
+#endif
+}
+
+static void __koral_signal_receiver_unlock(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    ReleaseSRWLockExclusive(&g_signal_receiver_lock);
+#else
+    (void)pthread_mutex_unlock(&g_signal_receiver_lock);
+#endif
+}
+
+static void __koral_signal_event_write(int32_t signal) {
+    int32_t generation =
+        __atomic_load_n(&g_signal_handler_generation, __ATOMIC_RELAXED);
+    if (generation == 0 || g_signal_pipe_write_fd < 0) {
+        return;
+    }
+    KoralSignalEvent event = { generation, signal };
+#if defined(_WIN32) || defined(_WIN64)
+    (void)_write(g_signal_pipe_write_fd, &event, (unsigned)sizeof(event));
+#else
+    int saved_errno = errno;
+    (void)write(g_signal_pipe_write_fd, &event, sizeof(event));
+    errno = saved_errno;
+#endif
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static BOOL WINAPI __koral_signal_console_handler(DWORD event_type) {
+    if (event_type != CTRL_C_EVENT && event_type != CTRL_BREAK_EVENT) {
+        return FALSE;
+    }
+    __koral_signal_event_write(SIGINT);
+    return TRUE;
+}
+
+static int __koral_signal_pipe_ensure(void) {
+    if (g_signal_pipe_read_fd >= 0) {
+        return 0;
+    }
+    int fds[2];
+    if (_pipe(fds, 512, _O_BINARY) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
+    g_signal_pipe_read_fd = fds[0];
+    g_signal_pipe_write_fd = fds[1];
+    return 0;
+}
+#else
+static void __koral_signal_handler(int signal) {
+    __koral_signal_event_write(signal);
+}
+
+static int __koral_signal_pipe_ensure(void) {
+    if (g_signal_pipe_read_fd >= 0) {
+        return 0;
+    }
+    int fds[2];
+    if (pipe(fds) != 0) {
+        __koral_errno_record_error(errno);
+        return -1;
+    }
+    int read_flags = fcntl(fds[0], F_GETFD);
+    int write_flags = fcntl(fds[1], F_GETFD);
+    int write_status = fcntl(fds[1], F_GETFL);
+    if (read_flags < 0 || write_flags < 0 || write_status < 0 ||
+        fcntl(fds[0], F_SETFD, read_flags | FD_CLOEXEC) != 0 ||
+        fcntl(fds[1], F_SETFD, write_flags | FD_CLOEXEC) != 0 ||
+        fcntl(fds[1], F_SETFL, write_status | O_NONBLOCK) != 0) {
+        int error = errno;
+        close(fds[0]);
+        close(fds[1]);
+        __koral_errno_record_error(error);
+        return -1;
+    }
+    g_signal_pipe_read_fd = fds[0];
+    g_signal_pipe_write_fd = fds[1];
+    return 0;
+}
+#endif
+
+uint8_t* __koral_signal_receiver_create(int32_t* signals,
+                                        uintptr_t count) {
+    if (signals == NULL || count == 0 || count > INT32_MAX) {
+        errno = EINVAL;
+        __koral_errno_record_error(errno);
+        return NULL;
+    }
+
+    for (uint64_t i = 0; i < count; i++) {
+        for (uint64_t j = 0; j < i; j++) {
+            if (signals[i] == signals[j]) {
+                errno = EINVAL;
+                __koral_errno_record_error(errno);
+                return NULL;
+            }
+        }
+    }
+
+    __koral_signal_receiver_lock();
+    if (g_active_signal_receiver != NULL) {
+        __koral_signal_receiver_unlock();
+#if defined(_WIN32) || defined(_WIN64)
+        __koral_win_record_error(ERROR_BUSY);
+#else
+        errno = EBUSY;
+        __koral_errno_record_error(errno);
+#endif
+        return NULL;
+    }
+    if (__koral_signal_pipe_ensure() != 0) {
+        __koral_signal_receiver_unlock();
+        return NULL;
+    }
+
+    KoralSignalReceiver* receiver =
+        (KoralSignalReceiver*)calloc(1, sizeof(KoralSignalReceiver));
+    if (receiver == NULL) {
+        __koral_signal_receiver_unlock();
+        __koral_panic_print("oom", NULL);
+    }
+    g_signal_generation_next++;
+    if (g_signal_generation_next <= 0) {
+        g_signal_generation_next = 1;
+    }
+    receiver->generation = g_signal_generation_next;
+
+#if defined(_WIN32) || defined(_WIN64)
+    if (count != 1 || signals[0] != SIGINT ||
+        !SetConsoleCtrlHandler(__koral_signal_console_handler, TRUE)) {
+        DWORD error = (count != 1 || signals[0] != SIGINT)
+                          ? ERROR_INVALID_PARAMETER
+                          : GetLastError();
+        __koral_signal_receiver_unlock();
+        free(receiver);
+        __koral_win_record_error(error);
+        return NULL;
+    }
+    __atomic_store_n(
+        &g_signal_handler_generation,
+        receiver->generation,
+        __ATOMIC_RELEASE
+    );
+#else
+    receiver->action_count = (uint32_t)count;
+    receiver->actions = (KoralSignalAction*)calloc(
+        receiver->action_count,
+        sizeof(KoralSignalAction)
+    );
+    if (receiver->actions == NULL) {
+        __koral_signal_receiver_unlock();
+        free(receiver);
+        __koral_panic_print("oom", NULL);
+    }
+
+    uint32_t installed = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        int32_t signal = signals[i];
+        if (signal <= 0 || signal >= NSIG || signal == SIGKILL ||
+            signal == SIGSTOP || signal == SIGPIPE) {
+            int error = EINVAL;
+            errno = error;
+            break;
+        }
+        struct sigaction action;
+        memset(&action, 0, sizeof(action));
+        action.sa_handler = __koral_signal_handler;
+        sigemptyset(&action.sa_mask);
+        action.sa_flags = SA_RESTART;
+        KoralSignalAction* slot = &receiver->actions[installed];
+        slot->signal = signal;
+        if (sigaction(signal, &action, &slot->previous) != 0) {
+            break;
+        }
+        installed++;
+    }
+    if (installed != count) {
+        int error = errno;
+        for (uint32_t i = installed; i > 0; i--) {
+            KoralSignalAction* slot = &receiver->actions[i - 1];
+            (void)sigaction(slot->signal, &slot->previous, NULL);
+        }
+        __koral_signal_receiver_unlock();
+        free(receiver->actions);
+        free(receiver);
+        __koral_errno_record_error(error == 0 ? EINVAL : error);
+        return NULL;
+    }
+    __atomic_store_n(
+        &g_signal_handler_generation,
+        receiver->generation,
+        __ATOMIC_RELEASE
+    );
+#endif
+
+    g_active_signal_receiver = receiver;
+    __koral_signal_receiver_unlock();
+    return (uint8_t*)receiver;
+}
+
+int32_t __koral_signal_receiver_recv(
+    uint8_t* raw,
+    int64_t timeout_ms,
+    int32_t* out_signal
+) {
+    KoralSignalReceiver* receiver = (KoralSignalReceiver*)raw;
+    if (receiver == NULL || out_signal == NULL) {
+        errno = EBADF;
+        __koral_errno_record_error(errno);
+        return -1;
+    }
+
+    uint64_t deadline = UINT64_MAX;
+    if (timeout_ms >= 0) {
+        uint64_t now = __koral_now_ms();
+        deadline =
+            (uint64_t)timeout_ms > UINT64_MAX - now
+                ? UINT64_MAX
+                : now + (uint64_t)timeout_ms;
+    }
+
+    for (;;) {
+        int64_t budget = -1;
+        if (deadline != UINT64_MAX) {
+            uint64_t now = __koral_now_ms();
+            if (now >= deadline) {
+                budget = 0;
+            } else {
+                budget = deadline - now > (uint64_t)INT64_MAX
+                             ? INT64_MAX
+                             : (int64_t)(deadline - now);
+            }
+        }
+        KoralSignalEvent event;
+        int64_t count = __koral_io_pipe_read_timed(
+            g_signal_pipe_read_fd,
+            (uint8_t*)&event,
+            sizeof(event),
+            budget
+        );
+        if (count == -2) {
+            return 0;
+        }
+        if (count != (int64_t)sizeof(event)) {
+            if (count == 0) {
+                errno = EPIPE;
+                __koral_errno_record_error(errno);
+            }
+            return -1;
+        }
+        if (event.generation != receiver->generation) {
+            continue;
+        }
+        *out_signal = event.signal;
+        return 1;
+    }
+}
+
+void __koral_signal_receiver_close(uint8_t* raw) {
+    KoralSignalReceiver* receiver = (KoralSignalReceiver*)raw;
+    if (receiver == NULL) {
+        return;
+    }
+    __koral_signal_receiver_lock();
+    if (g_active_signal_receiver == receiver) {
+        __atomic_store_n(&g_signal_handler_generation, 0, __ATOMIC_RELEASE);
+#if defined(_WIN32) || defined(_WIN64)
+        (void)SetConsoleCtrlHandler(__koral_signal_console_handler, FALSE);
+#else
+        for (uint32_t i = receiver->action_count; i > 0; i--) {
+            KoralSignalAction* slot = &receiver->actions[i - 1];
+            (void)sigaction(slot->signal, &slot->previous, NULL);
+        }
+#endif
+        g_active_signal_receiver = NULL;
+    }
+    __koral_signal_receiver_unlock();
+#if !defined(_WIN32) && !defined(_WIN64)
+    free(receiver->actions);
+#endif
+    free(receiver);
+}
+
 // Send the signal to the process group the pid LEADS (pgid == pid). A plain
 // spawn keeps the child in the caller's group -- signalling that group would
 // hit the caller too, so the call refuses (errno EPERM-shaped -1) whenever

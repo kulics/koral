@@ -4,7 +4,8 @@
 > **对应设计**：[std-capability-design.md](../design/std-capability-design.md)
 > **当前范围**：P1 `std/url` 的完整 URL 值、`std/tls` client/server、`std/http` client/server、带 deadline 的 DNS、
 > `std/io` 的公开系统错误、系统调用失败迁移、JSON token streaming、JSON Lines logging，以及
-> SHA-256/HMAC-SHA-256 与常量时间比较、MIME 值与流式 multipart，以及
+> SHA-1/SHA-256/SHA-512、HMAC-SHA-256/HMAC-SHA-512 与常量时间比较、
+> 进程信号接收、MIME 值与流式 multipart，以及
 > `std/cli` 的命令行 schema、reducer parse、help 与错误契约，以及
 > codec 输入域、结构化错误、Base64/Hex 流式 adapter、文档与验证收口。
 
@@ -225,14 +226,17 @@ scope、metrics、tracing、采样或动态 filter。
 
 ## P1-B `std/crypto`
 
-`std/crypto` 冻结 immutable `Digest`、mutable streaming `Sha256`、单次
-`sha256` / `hmac_sha256`、`sha256_from_reader` 与 `constant_time_equal`。`Digest`
-只持有 immutable 32-byte frozen storage；`bytes` 不暴露可变状态，`to_hex`
-固定输出 64 个小写十六进制字符。`Sha256.finish` 是终结操作：释放平台
-context，并拒绝对已终结 state 再调用 `update` 或 `finish`。
+`std/crypto` 冻结 immutable、可变长度的 `Digest`；`Hasher` trait；mutable
+streaming `Sha1` / `Sha256` / `Sha512`；单次 `sha1` / `sha256` / `sha512`；
+对应 `*_from_reader`；`hmac_sha256` / `hmac_sha512` 与
+`constant_time_equal`。`Digest.bytes()` 只暴露 immutable frozen storage，
+`len()` 报告算法 digest 长度，`to_hex()` 输出对应位数的小写十六进制字符。
+三种 hasher 的 `finish` 都是终结操作：释放平台 context，并拒绝对已终结
+state 再调用 `update` 或 `finish`。
 
-`sha256_from_reader` 在 8 KiB buffer 上循环 Reader，短读不影响结果，EOF 后 finish，
-底层 Reader `Error` 原样返回。密码学算法没有在 Koral 或项目 C shim 中重写：
+三个 `*_from_reader` helper 在 8 KiB buffer 上循环 Reader，短读不影响结果，
+EOF 后 finish，底层 Reader `Error` 原样返回。密码学算法没有在 Koral 或项目
+C shim 中重写：
 macOS 走 CommonCrypto，Linux 走 OpenSSL EVP/HMAC，Windows 走 BCrypt/CNG。
 manifest `c_sources` / `links` 只选择对应 host 的 shim；API 不暴露 backend。
 shim 仅保存 native context、复制输入/输出并映射失败。`constant_time_equal`
@@ -243,13 +247,23 @@ shim 仅保存 native context、复制输入/输出并映射失败。`constant_t
 `std/crypto.sha256_from_reader` 的消费者，使样例只保留 CLI 与 file policy；旧的
 sample 内 SHA-256 compression 逻辑已移除。
 
-验证固定 SHA-256 empty、`abc`、two-block、million-`a` vector，RFC 4231
-HMAC-SHA-256 向量，分块 streaming、1–16 byte short Reader、Reader error
-preservation 与等长/非等长 constant-time compare。macOS local backend 在
+验证固定 SHA-1/SHA-256/SHA-512 vector、million-`a` SHA-256、RFC 4231
+HMAC-SHA256/HMAC-SHA512 向量，分块 streaming、1–16 byte short Reader、Reader
+error preservation 与等长/非等长 constant-time compare。macOS local backend 在
 frozen reference 与 self-hosted compiler 下通过。Linux source 已以本机
 OpenSSL headers 做 `-Wall -Wextra -Werror` syntax check；Windows source 已用
 MinGW headers 编译并链接 BCrypt。Linux/Windows 尚未运行目标平台二进制，不能
 以 cross check 替代平台 runtime CI。
+
+## P1 `std/proc` signal receive
+
+`SignalReceiver` 增补进程级接收端：`receive_signal(s)`、阻塞 `recv`、带
+绝对 timeout 的 `try_recv` 与 idempotent `close`。全进程同一时间只允许一个
+receiver；Unix handler 只记录最小事件并写入 process-lifetime self-pipe，
+normal Koral wait path 负责消费、取消与 timeout。重复订阅、`Kill`、`Stop`、
+`Pipe` 与平台不支持项返回 `Error`；close/Drop 恢复安装前 disposition。
+Unix occurrence 可以 coalesce，Windows 首版只接受 Ctrl-C/Ctrl-Break 对应的
+`Interrupt`。
 
 ## P1-B `std/mime`
 
@@ -427,7 +441,7 @@ Winsock 路径不再把 WSA code 当成 CRT errno 分类。根模块的
 | `std/proc` | `builder.koral` | 1 | spawn 的 Other；NotFound / PermissionDenied 也保留底层错误 |
 | `std/proc` | `pipes.koral` | 3 | child stdin/stdout/stderr pipe |
 | `std/proc` | `process.koral` | 8 | signal、wait、try_wait、output drain |
-| `std/proc` | `signal.koral` | 1 | raise signal |
+| `std/proc` | `signal.koral` | 1 | raise signal 与 receiver |
 | `std/proc` | `utils.koral` | 1 | send process signal |
 | 合计 | 14 个文件 | 112 | **0** 处直接 `last_error_message()` |
 
@@ -552,8 +566,9 @@ API-1 生成页为：
 - `CliSpec[T]` 通过 `flag` / `option` / `argument` 和 `subspec` 组装完整 schema；
 - 常用声明使用 `short` / `help` 默认参数；需要 repeatable、required、
   trailing 等配置时使用 `CliFlagConfig` / `CliOptionConfig` /
-  `CliArgumentConfig` 对应的 `*_config` 入口；
-- `CliSpec[T].to_parser()` 创建 `CliParser[T]`；
+  `CliArgumentConfig` 对应的 `*_config` 入口，配置值方法统一使用 `with_*`；
+- `CliSpec[T].try_to_parser()` 验证并深拷贝 schema 后创建独立的
+  `CliParser[T]`，其 item/subcommand metadata 不随原 `CliSpec` 后续变更；
 - 每次 occurrence 调用 `apply: (T, token) -> Result[T]` 生成下一状态；
 - `CliParser[T].parse(args())` 和 `parse_cli[T](args())` 直接返回 `Result[T]`；
 - `CliHelp` 与 `CliError` 都走 `Result.Error`，后者通过 `CliErrorKind`
@@ -570,8 +585,8 @@ CLI 不做隐式类型转换。消费者在 `apply` 内显式调用 `Int.parse`�
 - option 可与普通 positional 交错；
 - value option 终止短选项簇，簇尾剩余文本是完整 value；
 - 单值 option 重复出现采用 last-value-wins；
-- `.repeatable()` 保留全部 occurrence，顺序不变；
-- `.trailing()` 的 positional 只接受 `--` 后 token；
+- `.with_repeatable()` 保留全部 occurrence，顺序不变；
+- `.with_trailing()` 的 positional 只接受 `--` 后 token；
 - root option 仅在 subspec 名之前有效；
 - 不支持长选项缩写、自动 `--no-*`、逗号分隔多值或 response file。
 

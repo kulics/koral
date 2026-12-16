@@ -1,5 +1,5 @@
 using "std" { ... };
-using "std/io" { ByteBuffer, Reader };
+using "std/io" { ByteBuffer, Reader, Writer };
 
 private let csv_reader_buffer(): List[UInt8] = {
     let bytes = List[UInt8].new(capacity = 4096);
@@ -152,17 +152,13 @@ given[R: Reader] CsvReader[R] {
         let remaining = ByteBuffer.new(
             capacity = self.record_raw.count() + input_count,
         );
-        unsafe {
-            remaining.append_from_ptr(
-                self.record_raw.borrow_ptr(),
-                self.record_raw.count(),
-            );
-            if input_count > 0 then {
-                remaining.append_from_ptr(
-                    self.buffer.borrow_ptr() + self.buffer_at,
-                    input_count,
-                );
-            };
+        self.record_raw.borrow_slice((window) => remaining.write(from = window)).unwrap();
+        if input_count > 0 then {
+            self.buffer.borrow_slice(
+                (window) => remaining.write(
+                    from = window[self.buffer_at..<self.buffer_end],
+                ),
+            ).unwrap();
         };
         self.inner = Option[R].None();
         return Pair[R, []UInt8](inner, remaining.into_slice());

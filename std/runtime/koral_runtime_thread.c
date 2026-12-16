@@ -61,15 +61,17 @@ static uint64_t __koral_resolve_stack_size(uint64_t requested) {
 // one, so the overflow classifier consults the current context first.
 static _Thread_local __koral_VtCtx* g_vt_current = NULL;
 static void __koral_vt_unpark(__koral_VtCtx* vt);
+static uint32_t g_active_cancellation_waiters = 0;
 
 typedef struct KoralCancelState {
     int32_t refs;
     uint32_t reason;
+    uint64_t deadline_ms;
     struct __koral_Lock lock;
     struct KoralCancelState* parent;
     struct KoralCancelState* children;
     struct KoralCancelState* siblings;
-    __koral_VtCtx* owner;
+    __koral_Waiter* waiter;
 } KoralCancelState;
 
 typedef struct KoralCancelBinding {
@@ -78,15 +80,53 @@ typedef struct KoralCancelBinding {
     struct KoralCancelBinding* next;
 } KoralCancelBinding;
 
-static uint32_t __koral_cancel_reason_inner(KoralCancelState* state) {
-    uint32_t reason = 0;
+static void __koral_cancel_request_inner(KoralCancelState* state,
+                                         uint32_t reason);
+static void __koral_waiter_schedule_cancellation(
+    __koral_Waiter* waiter, uint64_t deadline);
+
+static KoralCancelState* __koral_cancel_deadline_source_inner(
+    KoralCancelState* state, uint64_t* deadline_out) {
+    uint64_t earliest = 0;
+    KoralCancelState* source = NULL;
     for (KoralCancelState* at = state; at != NULL; at = at->parent) {
-        reason = __atomic_load_n(&at->reason, __ATOMIC_ACQUIRE);
-        if (reason != 0) {
-            break;
+        uint64_t deadline =
+            __atomic_load_n(&at->deadline_ms, __ATOMIC_ACQUIRE);
+        if (deadline != 0 && (earliest == 0 || deadline <= earliest)) {
+            earliest = deadline;
+            source = at;
         }
     }
-    return reason;
+    if (deadline_out != NULL) {
+        *deadline_out = earliest;
+    }
+    return source;
+}
+
+static uint64_t __koral_cancel_deadline_inner(KoralCancelState* state) {
+    uint64_t deadline = 0;
+    (void)__koral_cancel_deadline_source_inner(state, &deadline);
+    return deadline != 0 ? deadline : UINT64_MAX;
+}
+
+static uint32_t __koral_cancel_reason_inner(KoralCancelState* state) {
+    if (state == NULL) {
+        return 0;
+    }
+    for (KoralCancelState* at = state; at != NULL; at = at->parent) {
+        uint32_t reason =
+            __atomic_load_n(&at->reason, __ATOMIC_ACQUIRE);
+        if (reason != 0) {
+            return reason;
+        }
+    }
+    uint64_t deadline = 0;
+    KoralCancelState* source =
+        __koral_cancel_deadline_source_inner(state, &deadline);
+    if (source != NULL && __koral_now_ms() >= deadline) {
+        __koral_cancel_request_inner(source, 2);
+    }
+    return __atomic_load_n(&state->reason, __ATOMIC_ACQUIRE);
 }
 
 static void __koral_cancel_request_inner(KoralCancelState* state,
@@ -100,15 +140,21 @@ static void __koral_cancel_request_inner(KoralCancelState* state,
         reason = expected;
     }
     __koral_lock_acquire(&state->lock);
-    __koral_VtCtx* owner = state->owner;
+    __koral_Waiter* waiter = state->waiter;
+    if (waiter != NULL) {
+        __atomic_fetch_add(&waiter->refs, 1, __ATOMIC_RELAXED);
+    }
     for (KoralCancelState* child = state->children; child != NULL;
          child = child->siblings) {
         __koral_cancel_request_inner(child, reason);
     }
-    if (owner != NULL) {
-        __koral_vt_unpark(owner);
-    }
     __koral_lock_release(&state->lock);
+    if (waiter != NULL) {
+        if (__koral_waiter_claim_locked(waiter, 4)) {
+            __koral_vt_unpark(waiter->vt);
+        }
+        __koral_waiter_unref(waiter);
+    }
 }
 
 uint8_t* __koral_cancel_create_child(uint8_t* raw_parent) {
@@ -152,13 +198,22 @@ void __koral_cancel_retain(uint8_t* raw) {
 
 void __koral_cancel_release(uint8_t* raw) {
     KoralCancelState* state = (KoralCancelState*)raw;
-    if (state == NULL ||
-        __atomic_fetch_sub(&state->refs, 1, __ATOMIC_ACQ_REL) != 1) {
+    if (state == NULL) {
         return;
     }
     KoralCancelState* parent = state->parent;
-    if (parent != NULL) {
-        __koral_lock_acquire(&parent->lock);
+    if (parent == NULL) {
+        int32_t before =
+            __atomic_fetch_sub(&state->refs, 1, __ATOMIC_ACQ_REL);
+        if (before == 1) {
+            free(state);
+        }
+        return;
+    }
+    __koral_lock_acquire(&parent->lock);
+    int32_t before =
+        __atomic_fetch_sub(&state->refs, 1, __ATOMIC_ACQ_REL);
+    if (before == 1) {
         KoralCancelState** slot = &parent->children;
         while (*slot != NULL && *slot != state) {
             slot = &(*slot)->siblings;
@@ -168,8 +223,10 @@ void __koral_cancel_release(uint8_t* raw) {
         }
         __koral_lock_release(&parent->lock);
         __koral_cancel_release((uint8_t*)parent);
+        free(state);
+        return;
     }
-    free(state);
+    __koral_lock_release(&parent->lock);
 }
 
 void __koral_cancel_bind(uint8_t* raw) {
@@ -179,13 +236,6 @@ void __koral_cancel_bind(uint8_t* raw) {
         return;
     }
     KoralCancelState* previous = (KoralCancelState*)self->cancellation;
-    if (previous != NULL) {
-        __koral_lock_acquire(&previous->lock);
-        if (previous->owner == self) {
-            previous->owner = NULL;
-        }
-        __koral_lock_release(&previous->lock);
-    }
     KoralCancelBinding* binding =
         (KoralCancelBinding*)malloc(sizeof(KoralCancelBinding));
     if (binding == NULL) {
@@ -197,9 +247,6 @@ void __koral_cancel_bind(uint8_t* raw) {
     self->cancellation_binding_top = binding;
     __koral_cancel_retain((uint8_t*)state);
     self->cancellation = state;
-    __koral_lock_acquire(&state->lock);
-    state->owner = self;
-    __koral_lock_release(&state->lock);
 }
 
 void __koral_cancel_unbind(void) {
@@ -213,18 +260,9 @@ void __koral_cancel_unbind(void) {
     KoralCancelState* previous = binding->previous;
     self->cancellation_binding_top = binding->next;
     free(binding);
-    __koral_lock_acquire(&state->lock);
-    if (state->owner == self) {
-        state->owner = NULL;
-    }
-    __koral_lock_release(&state->lock);
+    __atomic_store_n(&state->deadline_ms, 0, __ATOMIC_RELEASE);
     self->cancellation = previous;
     __koral_cancel_release((uint8_t*)state);
-    if (previous != NULL) {
-        __koral_lock_acquire(&previous->lock);
-        previous->owner = self;
-        __koral_lock_release(&previous->lock);
-    }
 }
 
 void __koral_cancel_request(uint8_t* raw, int32_t reason) {
@@ -232,6 +270,85 @@ void __koral_cancel_request(uint8_t* raw, int32_t reason) {
         return;
     }
     __koral_cancel_request_inner((KoralCancelState*)raw, (uint32_t)reason);
+}
+
+static void __koral_cancel_schedule_waiters(
+    KoralCancelState* state, uint64_t deadline) {
+    __koral_lock_acquire(&state->lock);
+    __koral_Waiter* waiter = state->waiter;
+    if (waiter != NULL) {
+        __atomic_fetch_add(&waiter->refs, 1, __ATOMIC_RELAXED);
+    }
+    for (KoralCancelState* child = state->children; child != NULL;
+         child = child->siblings) {
+        __koral_cancel_schedule_waiters(child, deadline);
+    }
+    __koral_lock_release(&state->lock);
+    if (waiter != NULL) {
+        __koral_waiter_schedule_cancellation(waiter, deadline);
+        __koral_waiter_unref(waiter);
+    }
+}
+
+void __koral_cancel_after(uint8_t* raw, int64_t secs, int64_t nanos) {
+    KoralCancelState* state = (KoralCancelState*)raw;
+    if (state == NULL || secs < 0 || nanos < 0) {
+        return;
+    }
+    uint64_t now = __koral_now_ms();
+    uint64_t timeout_ms = UINT64_MAX;
+    if ((uint64_t)secs <= UINT64_MAX / 1000u) {
+        uint64_t seconds_ms = (uint64_t)secs * 1000u;
+        uint64_t nanos_ms = (uint64_t)nanos / 1000000u;
+        if (seconds_ms <= UINT64_MAX - nanos_ms) {
+            timeout_ms = seconds_ms + nanos_ms;
+        }
+        if (timeout_ms != UINT64_MAX && nanos % 1000000 != 0) {
+            timeout_ms += 1;
+        }
+    }
+    uint64_t deadline =
+        timeout_ms > UINT64_MAX - now ? UINT64_MAX : now + timeout_ms;
+    if (deadline == 0) {
+        deadline = 1;
+    }
+    uint64_t current =
+        __atomic_load_n(&state->deadline_ms, __ATOMIC_ACQUIRE);
+    while (current == 0 || deadline < current) {
+        if (__atomic_compare_exchange_n(
+                &state->deadline_ms, &current, deadline, 0,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
+    if (__atomic_load_n(&state->reason, __ATOMIC_ACQUIRE) != 0) {
+        return;
+    }
+    if (timeout_ms == 0) {
+        __koral_cancel_request_inner(state, 2);
+        return;
+    }
+    deadline = __atomic_load_n(&state->deadline_ms, __ATOMIC_ACQUIRE);
+    __koral_cancel_schedule_waiters(state, deadline);
+}
+
+int64_t __koral_cancel_remaining_ms(uint8_t* raw) {
+    KoralCancelState* state = (KoralCancelState*)raw;
+    if (state == NULL) {
+        return -1;
+    }
+    uint64_t deadline = __koral_cancel_deadline_inner(state);
+    if (deadline == UINT64_MAX) {
+        return -1;
+    }
+    uint64_t now = __koral_now_ms();
+    if (now >= deadline) {
+        return 0;
+    }
+    uint64_t remaining = deadline - now;
+    return remaining > (uint64_t)INT64_MAX
+               ? INT64_MAX
+               : (int64_t)remaining;
 }
 
 int32_t __koral_cancel_current_requested(void) {
@@ -1670,13 +1787,25 @@ __koral_Waiter* __koral_waiter_new(__koral_VtCtx* vt, int timed) {
     w->cancellable = 1;
     w->refs = 1;  // owner; queue and timer heap add their own
     w->enqueued_ms = __koral_now_ms();
+    w->cancellation_deadline_ms = 0;
+    w->cancellation_state = NULL;
     return w;
 }
 
 // Refcount is atomic: the owner, the object queue and the timer heap may
 // drop their refs under different locks (2026-12-05 lock split).
 void __koral_waiter_unref(__koral_Waiter* w) {
-    if (__atomic_fetch_sub(&w->refs, 1, __ATOMIC_ACQ_REL) == 1) {
+    uint32_t before =
+        __atomic_fetch_sub(&w->refs, 1, __ATOMIC_ACQ_REL);
+    if (before == 1) {
+        KoralCancelState* cancellation =
+            (KoralCancelState*)__atomic_exchange_n(
+                &w->cancellation_state, NULL, __ATOMIC_ACQ_REL);
+        if (cancellation != NULL) {
+            __atomic_fetch_sub(&g_active_cancellation_waiters, 1,
+                               __ATOMIC_ACQ_REL);
+            __koral_cancel_release((uint8_t*)cancellation);
+        }
         free(w);
     }
 }
@@ -1935,6 +2064,107 @@ static KoralWaitPair* __koral_park_sync_for(__koral_VtCtx* self) {
     return (KoralWaitPair*)self->park_sync;
 }
 
+static KoralCancelState* __koral_waiter_take_cancellation(__koral_Waiter* w) {
+    KoralCancelState* state =
+        (KoralCancelState*)__atomic_exchange_n(
+            &w->cancellation_state, NULL, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&w->cancellation_deadline_ms, 0, __ATOMIC_RELEASE);
+    if (state != NULL) {
+        __koral_lock_acquire(&state->lock);
+        if (state->waiter == w) {
+            state->waiter = NULL;
+            __koral_waiter_unref(w);
+        }
+        __koral_lock_release(&state->lock);
+        __atomic_fetch_sub(&g_active_cancellation_waiters, 1,
+                           __ATOMIC_ACQ_REL);
+    }
+    return state;
+}
+
+static void __koral_waiter_clear_cancellation(__koral_Waiter* w) {
+    KoralCancelState* state = __koral_waiter_take_cancellation(w);
+    if (state != NULL) {
+        __koral_cancel_release((uint8_t*)state);
+    }
+}
+
+static int __koral_waiter_check_cancellation(__koral_Waiter* w) {
+    __koral_VtCtx* current = g_vt_current;
+    if (current == NULL || current->cancellation == NULL) {
+        return 0;
+    }
+    KoralCancelState* state = (KoralCancelState*)current->cancellation;
+    if (__koral_cancel_reason_inner(state) != 0) {
+        __koral_waiter_claim_locked(w, 4);
+        return 1;
+    }
+    KoralCancelState* attached =
+        (KoralCancelState*)__atomic_load_n(
+            &w->cancellation_state, __ATOMIC_ACQUIRE);
+    if (attached == NULL) {
+        __koral_cancel_retain((uint8_t*)state);
+        __koral_lock_acquire(&state->lock);
+        void* expected = NULL;
+        if (__atomic_compare_exchange_n(
+                &w->cancellation_state, &expected, state, 0,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            state->waiter = w;
+            __atomic_fetch_add(&w->refs, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_active_cancellation_waiters, 1,
+                               __ATOMIC_ACQ_REL);
+        }
+        __koral_lock_release(&state->lock);
+        if ((KoralCancelState*)expected != NULL &&
+            (KoralCancelState*)expected != state) {
+            __koral_cancel_release((uint8_t*)state);
+            return 0;
+        }
+        if ((KoralCancelState*)expected == NULL) {
+            attached = state;
+        } else {
+            __koral_cancel_release((uint8_t*)state);
+            attached = (KoralCancelState*)expected;
+        }
+    }
+    if (attached != state) {
+        return 0;
+    }
+    if (__koral_cancel_reason_inner(state) != 0) {
+        __koral_waiter_claim_locked(w, 4);
+        return 1;
+    }
+    uint64_t deadline = __koral_cancel_deadline_inner(state);
+    if (deadline == UINT64_MAX) {
+        return 0;
+    }
+    uint64_t previous =
+        __atomic_load_n(&w->cancellation_deadline_ms, __ATOMIC_ACQUIRE);
+    if (previous != 0 && deadline >= previous) {
+        return 0;
+    }
+    __atomic_store_n(&w->cancellation_deadline_ms, deadline, __ATOMIC_RELEASE);
+    __koral_timer_push(w, deadline);
+    return 0;
+}
+
+static void __koral_waiter_schedule_cancellation(
+    __koral_Waiter* waiter, uint64_t deadline) {
+    uint64_t previous = __atomic_load_n(
+        &waiter->cancellation_deadline_ms, __ATOMIC_ACQUIRE);
+    if (previous != 0 && deadline >= previous) {
+        return;
+    }
+    __atomic_store_n(&waiter->cancellation_deadline_ms, deadline,
+                     __ATOMIC_RELEASE);
+    __koral_timer_push(waiter, deadline);
+}
+
+int32_t __koral_cancel_active_waiter_count(void) {
+    return (int32_t)__atomic_load_n(&g_active_cancellation_waiters,
+                                    __ATOMIC_ACQUIRE);
+}
+
 // Wait until the waiter's outcome is claimed. The claim itself is a pure
 // CAS (issue 5); the park word's NOTIFIED bit closes the check-then-sleep
 // gap, so no lock spans the decision.
@@ -1949,10 +2179,11 @@ void __koral_waiter_wait_claimed(__koral_Waiter* w) {
         KoralWaitPair* ps = __koral_park_sync_for(self);
         for (;;) {
             if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
+                __koral_waiter_clear_cancellation(w);
                 return;
             }
-            if (w->cancellable && __koral_cancel_current_requested()) {
-                __koral_waiter_claim_locked(w, 4);
+            if (w->cancellable && __koral_waiter_check_cancellation(w)) {
+                __koral_waiter_clear_cancellation(w);
                 return;
             }
             uint32_t old = __atomic_exchange_n(&self->park_state,
@@ -1987,10 +2218,11 @@ void __koral_waiter_wait_claimed(__koral_Waiter* w) {
     // siblings and swaps back when the claim lands.
     for (;;) {
         if (__atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE) != 0) {
+            __koral_waiter_clear_cancellation(w);
             return;
         }
-        if (w->cancellable && __koral_cancel_current_requested()) {
-            __koral_waiter_claim_locked(w, 4);
+        if (w->cancellable && __koral_waiter_check_cancellation(w)) {
+            __koral_waiter_clear_cancellation(w);
             return;
         }
         if (!__koral_vt_park_switch(self)) {
@@ -2030,7 +2262,29 @@ static void __koral_timer_thread_main(void) {
             // group's own lock; timer -> group is the only lock order).
             __koral_wp_unlock(&g_timer_sync);
             __koral_VtCtx* vt = due->vt;
-            int32_t claimed = __koral_waiter_claim_locked(due, 2);
+            uint64_t cancel_deadline =
+                __atomic_load_n(&due->cancellation_deadline_ms,
+                                __ATOMIC_ACQUIRE);
+            KoralCancelState* cancellation =
+                __koral_waiter_take_cancellation(due);
+            KoralCancelState* cancellation_source = NULL;
+            uint64_t source_deadline = 0;
+            if (cancellation != NULL && cancel_deadline != 0) {
+                cancellation_source =
+                    __koral_cancel_deadline_source_inner(
+                        cancellation, &source_deadline);
+            }
+            int32_t deadline_exceeded =
+                cancellation_source != NULL &&
+                source_deadline != 0 && now >= source_deadline;
+            uint32_t outcome = deadline_exceeded ? 4 : 2;
+            int32_t claimed = __koral_waiter_claim_locked(due, outcome);
+            if (claimed && deadline_exceeded) {
+                __koral_cancel_request_inner(cancellation_source, 2);
+            }
+            if (cancellation != NULL) {
+                __koral_cancel_release((uint8_t*)cancellation);
+            }
             __koral_waiter_unref(due);  // heap ref
             if (claimed) {
                 __koral_vt_unpark(vt);
@@ -2983,11 +3237,8 @@ static int32_t __koral_condvar_wait_inner(
     uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
     if (outcome == 4) {
         __koral_lock_acquire(&cv->qlock);
-        int removed = __koral_wq_remove(&cv->q, w);
+        (void)__koral_wq_remove(&cv->q, w);
         __koral_lock_release(&cv->qlock);
-        if (removed) {
-            __koral_waiter_unref(w);
-        }
     }
     __koral_waiter_unref(w);  // owner ref (atomic)
     __koral_mutex_lock(mutex);
@@ -3269,11 +3520,8 @@ static int32_t __koral_condvar_wait_shared_inner(
     uint32_t outcome = __atomic_load_n(&w->outcome, __ATOMIC_ACQUIRE);
     if (outcome == 4) {
         __koral_lock_acquire(&cv->qlock);
-        int removed = __koral_wq_remove(&cv->q, w);
+        (void)__koral_wq_remove(&cv->q, w);
         __koral_lock_release(&cv->qlock);
-        if (removed) {
-            __koral_waiter_unref(w);
-        }
     }
     __koral_waiter_unref(w);  // owner ref (atomic)
     __koral_shared_mutex_write_lock(shared_mutex);

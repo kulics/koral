@@ -350,7 +350,7 @@ given HttpRequest {
     public headers(self): HttpHeaders;
     public body(self): Option[HttpBody];
     public set_header(self, name: String, value: String): Result[Void];
-    public set_body(self, body: HttpBody): Result[HttpRequest];
+    public with_body(self, body: HttpBody): HttpRequest;
 };
 
 public type mutable HttpResponse;
@@ -361,7 +361,7 @@ given HttpResponse {
     public headers(self): HttpHeaders;
     public body(self): HttpBody;
     public set_header(self, name: String, value: String): Result[Void];
-    public set_body(self, body: HttpBody): HttpResponse;
+    public with_body(self, body: HttpBody): HttpResponse;
     public error(status: HttpStatus, text: String): HttpResponse;
     public not_found(detail: String = "Not Found"): HttpResponse;
     public redirect(location: String, status: HttpStatus): Result[HttpResponse];

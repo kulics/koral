@@ -323,7 +323,6 @@ given[T: sendable] PoolThreadStorage[T] {
         self.changed.notify_all();
         self.mutex.unlock();
     };
-
     private cancel(self, reason: CancellationReason = .Requested()): Bool = {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -345,17 +344,39 @@ given[T: sendable] PoolThreadStorage[T] {
         return true;
     };
 
+    private cancel_after(self, timeout: Duration): Bool = {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if self.state == pool_thread_completed() or self.state == pool_thread_cancelled() or self.cancellation.requested(
+        ) then {
+            return false;
+        };
+        self.cancellation.after(timeout);
+        self.changed.notify_all();
+        return true;
+    };
+
     private wait(self): Result[T] = {
         self.mutex.lock();
         defer self.mutex.unlock();
         while self.state != pool_thread_completed() and self.state != pool_thread_cancelled(
         ) then {
-            if self.state == pool_thread_queued() and self.cancellation.requested() then {
+            let job_cancelled = self.cancellation.requested();
+            if self.state == pool_thread_queued() and job_cancelled then {
                 self.state = pool_thread_cancelled();
                 self.changed.notify_all();
                 break;
             };
-            self.changed.wait() or return;
+            let job_deadline = if job_cancelled then Option[Duration].None()
+            else self.cancellation.remaining_until_deadline();
+            when job_deadline in {
+                .Some(remaining) then {
+                    let _ = self.changed.try_wait(timeout = remaining) or return;
+                },
+                .None() then {
+                    self.changed.wait() or return;
+                },
+            };
         };
         return if self.state == pool_thread_completed() then Result[T].Ok(
             self.completion.take_replay(),
@@ -371,7 +392,8 @@ given[T: sendable] PoolThreadStorage[T] {
         let deadline = MonoTime.now().add(timeout);
         while self.state != pool_thread_completed() and self.state != pool_thread_cancelled(
         ) then {
-            if self.state == pool_thread_queued() and self.cancellation.requested() then {
+            let job_cancelled = self.cancellation.requested();
+            if self.state == pool_thread_queued() and job_cancelled then {
                 self.state = pool_thread_cancelled();
                 self.changed.notify_all();
                 break;
@@ -380,9 +402,16 @@ given[T: sendable] PoolThreadStorage[T] {
             if remaining.as_milliseconds() <= 0 then {
                 return Result[Option[T]].Ok(Option[T].None());
             };
-            let woke = self.changed.try_wait(timeout = remaining) or return;
+            let job_deadline = if job_cancelled then Option[Duration].None()
+            else self.cancellation.remaining_until_deadline();
+            let wait_budget = when job_deadline in {
+                .Some(cancel_remaining) then if cancel_remaining < remaining then cancel_remaining
+                else remaining,
+                .None() then remaining,
+            };
+            let woke = self.changed.try_wait(timeout = wait_budget) or return;
             if not woke then {
-                return Result[Option[T]].Ok(Option[T].None());
+                continue;
             };
         };
         return if self.state == pool_thread_completed() then Result[Option[T]].Ok(
@@ -405,26 +434,8 @@ given[T: sendable] PoolThread[T] {
     public cancel(self): Bool = self.storage.cancel();
 
     /// Request deadline cancellation after `timeout`.
-    public cancel_after(self, timeout: Duration): Bool = {
-        if self.cancellation_requested() then {
-            return false;
-        };
-        if timeout < Duration.zero() then {
-            panic("PoolThread.cancel_after: negative duration");
-        };
-        let storage = self.storage;
-        let _ = Task.parallel(
-            () => {
-                when sleep(timeout) in {
-                    .Ok(_) then {
-                        let _ = storage.cancel(reason = .DeadlineExceeded());
-                    },
-                    .Error(_) then {},
-                };
-            },
-        ).spawn();
-        return true;
-    };
+    public cancel_after(self, timeout: Duration): Bool =
+        self.storage.cancel_after(timeout);
 
     /// Return whether this work item has received cancellation.
     public cancellation_requested(self): Bool = self.storage.cancellation.requested();

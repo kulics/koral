@@ -86,7 +86,7 @@ given DemoCli: CliCommand {
                 .Error(error) then Result[DemoCli].Error(error),
             },
         ).option_config(
-            CliOptionConfig.new("regexp").short('e').repeatable(),
+            CliOptionConfig.new("regexp").with_short('e').with_repeatable(),
             apply = (value, token) => {
                 let patterns = value.patterns.clone();
                 patterns.push(token);
@@ -116,7 +116,7 @@ given DemoCli: CliCommand {
                 ),
             ),
         ).argument_config(
-            CliArgumentConfig.new("file").repeatable(),
+            CliArgumentConfig.new("file").with_repeatable(),
             apply = (value, token) => {
                 let files = value.files.clone();
                 files.push(token);
@@ -158,6 +158,19 @@ private let expect_error_kind(argv: List[String], expected: String): Void = {
     };
 };
 
+private let expect_invalid_spec[T: Any](
+    result: Result[CliParser[T]],
+    expected: String,
+): Void = {
+    when result in {
+        .Ok(_) then panic("expected invalid CLI spec"),
+        .Error(error) then assert(
+            error.message().contains(expected),
+            "invalid spec diagnostic: " + error.message(),
+        ),
+    };
+};
+
 type BuildCli(release: Bool);
 
 given BuildCli: CliCommand {
@@ -193,14 +206,15 @@ given TrailingCli: CliCommand {
             "trailing",
             create = () => TrailingCli(List[String].new(), List[String].new()),
         ).argument_config(
-            CliArgumentConfig.new("file").repeatable(),
+            CliArgumentConfig.new("file").with_repeatable(),
             apply = (value, token) => {
                 let files = value.files.clone();
                 files.push(token);
                 return Result[TrailingCli].Ok(TrailingCli(files, value.arguments));
             },
         ).argument_config(
-            CliArgumentConfig.new("argument").repeatable().required().trailing(),
+            CliArgumentConfig.new("argument").with_repeatable().with_required().with_trailing(
+            ),
             apply = (value, token) => {
                 let arguments = value.arguments.clone();
                 arguments.push(token);
@@ -217,7 +231,7 @@ given FixedTrailingCli: CliCommand {
             "fixed-trailing",
             create = () => FixedTrailingCli(List[String].new(), ""),
         ).argument_config(
-            CliArgumentConfig.new("file").repeatable(),
+            CliArgumentConfig.new("file").with_repeatable(),
             apply = (value, token) => {
                 let files = value.files.clone();
                 files.push(token);
@@ -226,7 +240,7 @@ given FixedTrailingCli: CliCommand {
                 );
             },
         ).argument_config(
-            CliArgumentConfig.new("argument").required().trailing(),
+            CliArgumentConfig.new("argument").with_required().with_trailing(),
             apply = (value, token) => Result[FixedTrailingCli].Ok(
                 FixedTrailingCli(value.files, token),
             ),
@@ -302,8 +316,66 @@ let main(): Int = {
     let void_parser = CliSpec[Void].new("void", create = () => {}).flag(
         "ok",
         apply = (value) => Result[Void].Ok(value),
-    ).to_parser();
+    ).try_to_parser().unwrap();
     let _ = void_parser.parse(["void", "--ok"]) or let error in panic(error.message());
+
+    let mutable_spec = CliSpec[Bool].new("frozen", create = () => false).with_help(
+        "original help",
+    ).flag("before", apply = (_) => Result[Bool].Ok(true));
+    let frozen_parser = mutable_spec.try_to_parser().unwrap();
+    let _ = mutable_spec.with_help("mutated help").flag(
+        "after",
+        apply = (_) => Result[Bool].Ok(true),
+    );
+    assert(
+        frozen_parser.help().contains("original help") and not frozen_parser.help().contains(
+            "mutated help",
+        ),
+        "parser freezes CLI help snapshot",
+    );
+    let frozen_value = frozen_parser.parse(["frozen", "--before"]).unwrap();
+    assert(frozen_value, "parser retains frozen reducer");
+    when frozen_parser.parse(["frozen", "--after"]) in {
+        .Ok(_) then panic("frozen parser observed later mutation"),
+        .Error(error) then assert(
+            error is CliError and error.message().contains("unknown option"),
+            "frozen parser rejects later item",
+        ),
+    };
+
+    expect_invalid_spec(
+        CliSpec[Void].new("", create = () => {}).try_to_parser(),
+        "command name cannot be empty",
+    );
+    expect_invalid_spec(
+        CliSpec[Void].new("duplicate-long", create = () => {}).flag(
+            "same",
+            apply = (value) => Result[Void].Ok(value),
+        ).flag("same", apply = (value) => Result[Void].Ok(value)).try_to_parser(),
+        "duplicate long option",
+    );
+    expect_invalid_spec(
+        CliSpec[Void].new("duplicate-short", create = () => {}).flag(
+            "first",
+            short = "x",
+            apply = (value) => Result[Void].Ok(value),
+        ).flag("second", short = "x", apply = (value) => Result[Void].Ok(value)).try_to_parser(
+        ),
+        "duplicate short option",
+    );
+    expect_invalid_spec(
+        CliSpec[Void].new("bad-positionals", create = () => {}).argument_config(
+            CliArgumentConfig.new("many").with_repeatable(),
+            apply = (value, _) => Result[Void].Ok(value),
+        ).argument("later", apply = (value, _) => Result[Void].Ok(value)).try_to_parser(),
+        "positional argument follows repeatable argument",
+    );
+    expect_invalid_spec(
+        CliSpec[RootCli].new("duplicate-subcommand", create = () => RootCli.None()).subspec[BuildCli](
+            (command) => RootCli.Build(command, false),
+        ).subspec[BuildCli]((command) => RootCli.Build(command, false)).try_to_parser(),
+        "duplicate or conflicting subcommand",
+    );
 
     println("cli core ok");
     return 0;

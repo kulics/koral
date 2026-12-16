@@ -170,6 +170,50 @@ protected let handle_server_connection(
     connection.discard();
 };
 
+protected let reject_over_capacity_connection(
+    socket: TcpSocket,
+    tls_config: Option[TlsServerConfig],
+): Void = {
+    let response = "HTTP/1.1 503 Service Unavailable\r\n" + "Content-Length: 0\r\n" + "Connection: close\r\n" + "Retry-After: 1\r\n\r\n";
+    let deadline = MonoTime.now().add(1s);
+    when tls_config in {
+        .Some(value) then {
+            let transport = HttpTlsTransport(socket, Option[MonoTime].Some(deadline));
+            let accepted = TlsAcceptor.new(value).accept[HttpTlsTransport](
+                transport,
+                timeout = 1s,
+            ) or let _ in {
+                let _ = socket.shutdown(Shutdown.Both());
+                return;
+            };
+            let connection = HttpConnection(
+                Option[TcpSocket].Some(socket),
+                Option[HttpTlsTransport].Some(transport),
+                Option[TlsConnection[HttpTlsTransport]].Some(accepted),
+                Option[HttpClientTlsTransport].None(),
+                Option[TlsConnection[HttpClientTlsTransport]].None(),
+                "",
+                make_byte_list(4096),
+                0,
+                0,
+                true,
+            );
+            let _ = connection.write_all_bytes(
+                response.as_bytes(),
+                Option[MonoTime].Some(deadline),
+                "reject overloaded HTTPS connection",
+            );
+            connection.discard();
+            return;
+        },
+        .None() then {
+            let _ = socket.set_write_timeout(Option[Duration].Some(1s));
+            let _ = socket.write_all(from = response.as_bytes());
+        },
+    };
+    let _ = socket.shutdown(Shutdown.Both());
+};
+
 /// Bind and serve HTTP/1.1 connections with shared request handlers.
 given HttpServer {
     /// Bind using the default HTTP server policy.
@@ -312,7 +356,7 @@ given HttpServer {
                     ) in {
                         .Some(id) then id,
                         .None() then {
-                            let _ = socket.shutdown(Shutdown.Both());
+                            reject_over_capacity_connection(socket, tls_config);
                             continue;
                         },
                     };

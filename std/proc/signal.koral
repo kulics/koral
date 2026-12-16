@@ -1,5 +1,6 @@
 using "std" { ... };
 using "std/io" { system_error_from_platform };
+using "std/os" { is_windows_host };
 // ============================================================================
 // std.proc - Named process signals
 // ============================================================================
@@ -39,6 +40,20 @@ public type sendable Signal {
     Pipe(),
     Raw(number: Int),
 };
+
+/// A process-wide receiver for a fixed set of catchable process signals.
+public type mutable SignalReceiver(private mutable handle: *UInt8);
+
+let unsafe foreign __koral_signal_receiver_create(
+    signals: *Int32,
+    count: UInt,
+): *UInt8;
+let unsafe foreign __koral_signal_receiver_recv(
+    receiver: *UInt8,
+    timeout_ms: Int64,
+    out_signal: *mutable Int32,
+): Int32;
+let unsafe foreign __koral_signal_receiver_close(receiver: *UInt8): Void;
 
 /// Conversion between named signals and platform-native signal numbers.
 given Signal {
@@ -170,6 +185,148 @@ protected let platform_signal(signal: Signal): Option[Int32] = {
     return Option[Int32].Some(Int32(number));
 };
 
+private let receive_signal_number(signal: Signal): Result[Int32] = {
+    if is_windows_host() then {
+        if signal is .Interrupt() then {
+            return Result[Int32].Ok(Int32(2));
+        };
+        return Result[Int32].Error("receive_signals: unsupported signal on Windows");
+    };
+    if signal is .Kill() or signal is .Stop() or signal is .Pipe() then {
+        return Result[Int32].Error(
+            "receive_signals: signal cannot be received: \(signal)",
+        );
+    };
+    return when platform_signal(signal) in {
+        .Some(number) then Result[Int32].Ok(number),
+        .None() then Result[Int32].Error(
+            "receive_signals: unsupported signal on this platform",
+        ),
+    };
+};
+
+private let signal_receiver_timeout_ms(timeout: Duration): Int64 = {
+    if timeout <= Duration.zero() then {
+        return Int64(0);
+    };
+    let milliseconds = timeout.as_milliseconds();
+    return if milliseconds == 0 then Int64(1) else milliseconds;
+};
+
+/// Receive one fixed set of catchable process signals.
+///
+/// Only one receiver may be active in a process. Unix occurrences may coalesce;
+/// Windows currently accepts only `Interrupt` (Ctrl-C/Ctrl-Break).
+public let receive_signals(signals: []Signal): Result[SignalReceiver] = {
+    if signals.is_empty() then {
+        return Result[SignalReceiver].Error(
+            "receive_signals: at least one signal is required",
+        );
+    };
+    let numbers = List[Int32].new(capacity = signals.count());
+    for signal in signals then {
+        let number = receive_signal_number(signal) or return;
+        if numbers.contains(number) then {
+            return Result[SignalReceiver].Error(
+                "receive_signals: duplicate signal subscription",
+            );
+        };
+        numbers.push(number);
+    };
+    let handle = unsafe {
+        __koral_signal_receiver_create(numbers.borrow_ptr(), UInt(numbers.count()))
+    };
+    if handle == null then {
+        return Result[SignalReceiver].Error(
+            system_error_from_platform(
+                operation = "install process signal receiver",
+                subject = Option[String].None(),
+            ),
+        );
+    };
+    return Result[SignalReceiver].Ok(SignalReceiver(handle));
+};
+
+/// Convenience wrapper for receiving one process signal.
+public let receive_signal(signal: Signal): Result[SignalReceiver] = {
+    let signals = [signal].to_frozen_list();
+    return receive_signals(signals.as_slice());
+};
+
+/// Receive and close the active process signal subscription.
+given SignalReceiver {
+    /// Wait until the receiver observes one subscribed signal.
+    public recv(self): Result[Signal] = {
+        check_cancellation() or return;
+        if self.handle == null then {
+            return Result[Signal].Error("signal receiver is closed");
+        };
+        let mutable number = Int32(0);
+        let status = unsafe {
+            __koral_signal_receiver_recv(self.handle, Int64(-1), &mutable number)
+        };
+        check_cancellation() or return;
+        if status != Int32(1) then {
+            return Result[Signal].Error(
+                system_error_from_platform(
+                    operation = "receive process signal",
+                    subject = Option[String].None(),
+                ),
+            );
+        };
+        if is_windows_host() and number == Int32(2) then {
+            return Result[Signal].Ok(Signal.Interrupt());
+        };
+        return Result[Signal].Ok(Signal.from_raw(Int(number)));
+    };
+
+    /// Wait at most `timeout`; `Ok(None)` means no subscribed signal arrived.
+    public try_recv(self, timeout: Duration = 0ms): Result[Option[Signal]] = {
+        check_cancellation() or return;
+        if self.handle == null then {
+            return Result[Option[Signal]].Error("signal receiver is closed");
+        };
+        let mutable number = Int32(0);
+        let status = unsafe {
+            __koral_signal_receiver_recv(
+                self.handle,
+                signal_receiver_timeout_ms(timeout),
+                &mutable number,
+            )
+        };
+        check_cancellation() or return;
+        if status == Int32(0) then {
+            return Result[Option[Signal]].Ok(Option[Signal].None());
+        };
+        if status != Int32(1) then {
+            return Result[Option[Signal]].Error(
+                system_error_from_platform(
+                    operation = "receive process signal",
+                    subject = Option[String].None(),
+                ),
+            );
+        };
+        let signal = if is_windows_host() and number == Int32(2) then Signal.Interrupt()
+        else Signal.from_raw(Int(number));
+        return Result[Option[Signal]].Ok(Option[Signal].Some(signal));
+    };
+
+    /// Restore prior signal dispositions and release receiver state.
+    public close(self): Void = {
+        if self.handle != null then {
+            unsafe {
+                __koral_signal_receiver_close(self.handle);
+            };
+            self.handle = null;
+        };
+    };
+};
+
+/// Release the process signal subscription when the receiver is dropped.
+given SignalReceiver: Drop {
+    drop(self): Void = self.close();
+};
+
 /// Send `signal` to the calling process (Unix `raise`; the Windows build has
 /// no raise and reports an `Error` for every signal).
 public let raise_signal(signal: Signal): Result[Void] = {
@@ -183,10 +340,12 @@ public let raise_signal(signal: Signal): Result[Void] = {
         __koral_raise_signal(number)
     };
     if result != 0 then {
-        return Result[Void].Error(system_error_from_platform(
-            operation = "raise signal",
-            subject = Option[String].Some(signal.to_string()),
-        ));
+        return Result[Void].Error(
+            system_error_from_platform(
+                operation = "raise signal",
+                subject = Option[String].Some(signal.to_string()),
+            ),
+        );
     };
     return Result[Void].Ok({});
 };

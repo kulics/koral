@@ -1,7 +1,7 @@
 // EXPECT: https server default ok
 
 using "std" { ... };
-using "std/async" { spawn_parallel_task };
+using "std/async" { sleep, spawn_parallel_task };
 using "std/http" {
     HttpBody,
     HttpClient,
@@ -9,10 +9,12 @@ using "std/http" {
     HttpResponse,
     HttpRouter,
     HttpServer,
+    HttpServerConfig,
     HttpServerRequest,
     HttpStatus,
     };
 using "std/net" { ToSocketAddr };
+using "std/sync" { AtomicBool };
 using "std/tls" {
     TlsCertificate,
     TlsClientConfig,
@@ -75,6 +77,63 @@ let main(): Int = {
     serving.wait().expect("join default HTTPS server").expect(
         "serve default HTTPS server",
     );
+
+    let overload_entered = AtomicBool.new(false);
+    let overload_release = AtomicBool.new(false);
+    let overload_server = HttpServer.bind_tls_from_config(
+        "127.0.0.1:0",
+        TlsServerConfig.new(identity),
+        HttpServerConfig.new().with_worker_threads(1).with_max_connections(1).with_task_queue_capacity(
+            1,
+        ).with_request_io_timeout(10s),
+    ).unwrap();
+    let overload_addr = overload_server.local_addr().unwrap();
+    let overload_serving = spawn_parallel_task(
+        () => overload_server.serve(
+            (_) => {
+                overload_entered.store(true);
+                while not overload_release.load() then {
+                    let _ = sleep(2ms);
+                };
+                Result[HttpResponse].Ok(
+                    HttpResponse.new(HttpStatus.new(UInt16(200)).unwrap()),
+                )
+            },
+        ),
+    );
+    let overload_client_config = HttpClientConfig.new().with_tls_config(
+        TlsClientConfig.new().with_root(root),
+    );
+    let first_request_ok = AtomicBool.new(false);
+    let first_request = spawn_parallel_task(
+        () => {
+            when HttpClient.from_config(overload_client_config).get_with_timeout(
+                Url.parse("https://localhost:\(overload_addr.port())/hold").unwrap(),
+                timeout = 10s,
+            ) in {
+                .Ok(response) then first_request_ok.store(
+                    response.status().code() == UInt16(200),
+                ),
+                .Error(_) then {},
+            };
+        },
+    );
+    while not overload_entered.load() then {
+        let _ = sleep(2ms);
+    };
+    let overload_response = HttpClient.from_config(overload_client_config).get_with_timeout(
+        Url.parse("https://localhost:\(overload_addr.port())/reject").unwrap(),
+        timeout = 5s,
+    ).unwrap();
+    assert(
+        overload_response.status().code() == UInt16(503),
+        "HTTPS connection limit returns 503",
+    );
+    overload_release.store(true);
+    let _ = first_request.wait();
+    assert(first_request_ok.load(), "accepted HTTPS connection drains after overload");
+    overload_server.shutdown(timeout = 5s).unwrap();
+    overload_serving.wait().unwrap().unwrap();
     println("https server default ok");
     return 0;
 };

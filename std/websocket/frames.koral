@@ -651,9 +651,19 @@ given WebSocket {
         return Result[WebSocketMessage].Ok(message.unwrap());
     };
 
-    /// Return a complete available message without waiting for new network bytes.
-    public try_recv(self): Result[Option[WebSocketMessage]] =
-        self.receive_message(false, Option[MonoTime].None());
+    /// Return a complete available message, waiting at most `timeout`.
+    /// Zero means a strict nonblocking poll; an elapsed deadline returns
+    /// `Ok(None)` without discarding an incomplete fragmented message.
+    public try_recv(self, timeout: Duration = 0ms): Result[Option[WebSocketMessage]] = {
+        let deadline = MonoTime.now().add(timeout);
+        let blocking = timeout > Duration.zero();
+        return when self.receive_message(blocking, Option[MonoTime].Some(deadline)) in {
+            .Ok(message) then Result[Option[WebSocketMessage]].Ok(message),
+            .Error(error) then if websocket_is_timeout(error) then Result[Option[WebSocketMessage]].Ok(
+                Option[WebSocketMessage].None(),
+            ) else Result[Option[WebSocketMessage]].Error(error),
+        };
+    };
 
     /// Send a normal close and wait up to the configured handshake timeout for its reply.
     public close(self): Result[Void] =

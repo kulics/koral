@@ -3,10 +3,14 @@
 // EXPECT: pool_queued_cancel_ok
 // EXPECT: pool_running_cancel_ok
 // EXPECT: semaphore_cancel_ok
+// EXPECT: shared_mutex_condvar_cancel_ok
+// EXPECT: cancel_after_scheduler_ok
 
 using "std" { ... };
 using "std/async" { ... };
 using "std/sync" { ... };
+
+let unsafe foreign __koral_cancel_active_waiter_count(): Int32;
 
 let main(): Void = {
     let thread = spawn_parallel_task(
@@ -18,6 +22,7 @@ let main(): Void = {
         },
     );
     let _ = sleep(20ms);
+    thread.cancel_after(60s);
     thread.cancel();
     assert(thread.wait().unwrap(), "thread cancellation interrupts sleep");
     println("thread_cancel_ok");
@@ -45,7 +50,44 @@ let main(): Void = {
     assert(sibling_done.load(), "scope error cancels sibling sleep");
     println("scope_cancel_ok");
 
-    let pool = TaskPool.new(1, capacity = 1);
+    let deadline_scope = run_task_scope[Void](
+        (scope) => {
+            scope.cancel_after(20ms);
+            let _ = scope.spawn_parallel(() => {
+                let _ = sleep(5s);
+            });
+            Result[Void].Ok({})
+        },
+    );
+    assert(deadline_scope.is_ok(), "scope deadline drains cancelled children");
+
+    let late_deadline_started = AtomicBool.new(false);
+    let late_deadline_cancelled = AtomicBool.new(false);
+    let late_deadline_scope = run_task_scope[Void](
+        (scope) => {
+            let _ = scope.spawn_parallel(
+                () => {
+                    late_deadline_started.store(true);
+                    let _ = sleep(5s);
+                    if cancellation_reason() is .Some(.DeadlineExceeded()) then {
+                        late_deadline_cancelled.store(true);
+                    };
+                },
+            );
+            while not late_deadline_started.load() then {
+                yield_thread();
+            };
+            scope.cancel_after(20ms);
+            Result[Void].Ok({})
+        },
+    );
+    assert(late_deadline_scope.is_ok(), "late scope deadline drains active children");
+    assert(
+        late_deadline_cancelled.load(),
+        "late scope deadline cancels an already-blocked child",
+    );
+
+    let pool = TaskPool.new(1, capacity = 2);
     assert(pool.run(() => 42).unwrap() == 42, "pool run waits for typed result");
     let holder_started = AtomicBool.new(false);
     let release_holder = AtomicBool.new(false);
@@ -69,6 +111,17 @@ let main(): Void = {
     let queued_wait = queued.wait();
     assert(queued_wait.is_error(), "queued pool wait reports cancellation");
     assert(not queued_ran.load(), "cancelled queued work never runs");
+    let timed_queued_ran = AtomicBool.new(false);
+    let timed_queued = pool.spawn(() => {
+        timed_queued_ran.store(true);
+    }).unwrap();
+    assert(timed_queued.cancel_after(20ms), "queued pool deadline is accepted");
+    let timed_queued_wait = timed_queued.wait();
+    assert(
+        timed_queued_wait.is_error(),
+        "queued pool deadline cancels without waiting for a worker",
+    );
+    assert(not timed_queued_ran.load(), "deadline-cancelled queued work never runs");
     release_holder.store(true);
     let _ = holder.wait();
     println("pool_queued_cancel_ok");
@@ -83,6 +136,25 @@ let main(): Void = {
     running.cancel();
     assert(running.wait().unwrap(), "running pool work receives cancellation");
     println("pool_running_cancel_ok");
+
+    let timed_pool = pool.spawn[Bool](
+        () => {
+            let result = sleep(5s);
+            return result.is_error();
+        },
+    ).unwrap();
+    let _ = sleep(20ms);
+    assert(timed_pool.cancel_after(20ms), "pool deadline is accepted while active");
+    assert(timed_pool.wait().unwrap(), "pool deadline cancellation reaches running work");
+    assert(
+        timed_pool.cancellation_reason() is .Some(.DeadlineExceeded()),
+        "pool preserves deadline reason",
+    );
+    assert(
+        not timed_pool.cancel_after(1ms),
+        "completed pool work rejects another deadline",
+    );
+
     pool.close();
     let _ = pool.wait();
 
@@ -93,4 +165,51 @@ let main(): Void = {
     let acquired = waiter.wait().unwrap();
     assert(acquired.is_error(), "cancelled semaphore acquire stays unacquired");
     println("semaphore_cancel_ok");
+
+    let shared_mutex = SharedMutex.new();
+    let shared_condvar = shared_mutex.new_condvar();
+    let shared_waiter = spawn_parallel_task(
+        () => {
+            shared_mutex.lock();
+            defer shared_mutex.unlock();
+            shared_condvar.wait()
+        },
+    );
+    let _ = sleep(20ms);
+    shared_waiter.cancel();
+    let shared_outcome = shared_waiter.wait().unwrap();
+    assert(
+        shared_outcome.is_error(),
+        "cancelled shared-mutex condvar wait reports cancellation",
+    );
+    println("shared_mutex_condvar_cancel_ok");
+
+    let timed = spawn_parallel_task(() => sleep(5s));
+    let _ = sleep(20ms);
+    timed.cancel_after(20ms);
+    let timed_out = timed.wait().unwrap();
+    assert(timed_out.is_error(), "deadline cancellation reaches waiting task");
+    if timed_out is .Error(error) then {
+        if error is concrete: CancellationError then {
+            assert(
+                concrete.reason() is .DeadlineExceeded(),
+                "deadline reason is preserved",
+            );
+            let wrapped = WrappedError.new("outer cancellation", cause = error);
+            assert(
+                cancellation_reason_from_error(wrapped) is .Some(.DeadlineExceeded()),
+                "cancellation reason is found through error sources",
+            );
+        } else {
+            assert(false, "deadline returns CancellationError directly");
+        };
+    };
+    let _ = sleep(20ms);
+    assert(
+        unsafe {
+            __koral_cancel_active_waiter_count() == Int32(0)
+        },
+        "cancellation deadlines release waiter registrations",
+    );
+    println("cancel_after_scheduler_ok");
 };

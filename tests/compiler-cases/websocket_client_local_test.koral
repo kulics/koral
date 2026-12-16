@@ -235,9 +235,9 @@ let main(): Int = {
         },
     );
 
-    let config = WebSocketClientConfig.new().with_connect_timeout(2s).with_handshake_timeout(2s).with_max_frame_bytes(
-        4,
-    ).with_max_message_bytes(64).with_subprotocols(
+    let config = WebSocketClientConfig.new().with_connect_timeout(2s).with_handshake_timeout(
+        2s,
+    ).with_max_frame_bytes(4).with_max_message_bytes(64).with_subprotocols(
         ["chat", "superchat"].to_frozen_list().as_slice(),
     ).with_origin("https://client.example");
     let websocket = connect_from_config(
@@ -246,6 +246,10 @@ let main(): Int = {
     ).unwrap();
     assert(websocket.negotiated_subprotocol().unwrap() == "chat", "selected protocol");
     assert(websocket.try_recv().unwrap().is_none(), "try receive does not wait");
+    assert(
+        websocket.try_recv(timeout = 30ms).unwrap().is_none(),
+        "timed try receive expires across partial WebSocket message",
+    );
     let text = websocket.recv().unwrap();
     assert(text.as_text().unwrap() == "hello", "fragmented text message");
     let binary = websocket.recv().unwrap();

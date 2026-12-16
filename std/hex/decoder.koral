@@ -76,20 +76,17 @@ given[R: Reader] HexDecoder[R] {
         let remaining = ByteBuffer.new(capacity = pending_count + input_count);
         when self.pending in {
             .Some(byte) then {
-                let pending = UInt8(byte);
-                unsafe {
-                    remaining.append_from_ptr(&pending as *UInt8, 1);
-                };
+                let pending = [UInt8(byte)].to_frozen_list();
+                remaining.write(from = pending.as_slice()).unwrap();
             },
             .None() then {},
         };
-        unsafe {
-            if input_count > 0 then {
-                remaining.append_from_ptr(
-                    self.input.borrow_ptr() + self.input_at,
-                    input_count,
-                );
-            };
+        if input_count > 0 then {
+            self.input.borrow_slice(
+                (window) => remaining.write(
+                    from = window[self.input_at..<self.input_end],
+                ),
+            ).unwrap();
         };
         self.inner = Option[R].None();
         return Pair[R, []UInt8](inner, remaining.into_slice());

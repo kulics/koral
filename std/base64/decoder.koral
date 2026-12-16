@@ -105,23 +105,20 @@ given[R: Reader] Base64Decoder[R] {
         let remaining = ByteBuffer.new(
             capacity = decoded_count + self.encoded.count() + input_count,
         );
-        unsafe {
-            if decoded_count > 0 then {
-                remaining.append_from_ptr(
-                    self.decoded.borrow_ptr() + self.decoded_start,
-                    decoded_count,
-                );
-            };
-            remaining.append_from_ptr(
-                self.encoded.borrow_ptr(),
-                self.encoded.count(),
-            );
-            if input_count > 0 then {
-                remaining.append_from_ptr(
-                    self.input.borrow_ptr() + self.input_at,
-                    input_count,
-                );
-            };
+        if decoded_count > 0 then {
+            self.decoded.borrow_slice(
+                (window) => remaining.write(
+                    from = window[self.decoded_start..<window.count()],
+                ),
+            ).unwrap();
+        };
+        self.encoded.borrow_slice((window) => remaining.write(from = window)).unwrap();
+        if input_count > 0 then {
+            self.input.borrow_slice(
+                (window) => remaining.write(
+                    from = window[self.input_at..<self.input_end],
+                ),
+            ).unwrap();
         };
         self.inner = Option[R].None();
         return Pair[R, []UInt8](inner, remaining.into_slice());

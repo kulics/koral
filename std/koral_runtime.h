@@ -413,6 +413,16 @@ void __koral_thread_detach(uint8_t* handle);
 uint64_t __koral_thread_current_id(void);
 void __koral_thread_yield(void);
 uint32_t __koral_hardware_concurrency(void);
+uint8_t* __koral_signal_receiver_create(
+    int32_t* signals,
+    uintptr_t count
+);
+int32_t __koral_signal_receiver_recv(
+    uint8_t* receiver,
+    int64_t timeout_ms,
+    int32_t* out_signal
+);
+void __koral_signal_receiver_close(uint8_t* receiver);
 
 // Cooperative cancellation state. Each execution owns one state; child
 // states link to their creator so scope/request cancellation propagates.
@@ -423,6 +433,8 @@ void __koral_cancel_release(uint8_t* state);
 void __koral_cancel_bind(uint8_t* state);
 void __koral_cancel_unbind(void);
 void __koral_cancel_request(uint8_t* state, int32_t reason);
+void __koral_cancel_after(uint8_t* state, int64_t secs, int64_t nanos);
+int64_t __koral_cancel_remaining_ms(uint8_t* state);
 int32_t __koral_cancel_current_requested(void);
 int32_t __koral_cancel_current_reason(void);
 int32_t __koral_cancel_requested(uint8_t* state);
