@@ -1538,7 +1538,12 @@ public class TypeChecker {
     switch bound {
     case .trait(let defId, let name, let args):
       guard !defId.isValid else { return bound }
-      return .trait(defId: visibleTraitInfo(name)?.defId ?? .invalid, name: name, args: args)
+      let visibleDefId = visibleTraitInfo(name)?.defId
+      let declarationMatches = traitDeclsByDefId.values.filter { $0.name == name }
+      let resolvedDefId = visibleDefId
+        ?? (declarationMatches.count == 1 ? declarationMatches[0].defId : nil)
+        ?? .invalid
+      return .trait(defId: resolvedDefId, name: name, args: args)
     case .mutable:
       return .mutable
     case .foreign:
