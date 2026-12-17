@@ -133,13 +133,32 @@ static void koral_ensure_wsa(void) {
     InitOnceExecuteOnce(&koral_wsa_init_once, koral_wsa_init_func, NULL, NULL);
 }
 
-int64_t __koral_raw_socket_create(int32_t domain, int32_t type, int32_t protocol) {
+static SOCKET koral_win_socket_create(
+    int32_t domain, int32_t type, int32_t protocol
+) {
     koral_ensure_wsa();
-    SOCKET s = socket(domain, type, protocol);
-    if (s == INVALID_SOCKET) {
+    SOCKET socket_handle = WSASocketW(
+        domain, type, protocol, NULL, 0,
+        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (socket_handle == INVALID_SOCKET) {
         __koral_winsock_record_error(WSAGetLastError());
-        return -1;
+        return INVALID_SOCKET;
     }
+    return socket_handle;
+}
+
+static int koral_win_socket_noninheritable(SOCKET socket_handle) {
+    if (!SetHandleInformation(
+            (HANDLE)socket_handle, HANDLE_FLAG_INHERIT, 0)) {
+        __koral_win_record_error(GetLastError());
+        return 0;
+    }
+    return 1;
+}
+
+int64_t __koral_raw_socket_create(int32_t domain, int32_t type, int32_t protocol) {
+    SOCKET s = koral_win_socket_create(domain, type, protocol);
+    if (s == INVALID_SOCKET) return -1;
     return (int64_t)s;
 }
 
@@ -174,6 +193,10 @@ int64_t __koral_raw_socket_accept(int64_t fd, uint8_t* addr_out, uint32_t* addr_
         __koral_winsock_record_error(WSAGetLastError());
         return -1;
     }
+    if (!koral_win_socket_noninheritable(s)) {
+        closesocket(s);
+        return -1;
+    }
     if (addr_len_out) *addr_len_out = (uint32_t)alen;
     return (int64_t)s;
 }
@@ -198,12 +221,8 @@ struct koral_sockaddr_un {
 };
 
 int64_t __koral_raw_socket_create_unix(void) {
-    koral_ensure_wsa();
-    SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (s == INVALID_SOCKET) {
-        __koral_winsock_record_error(WSAGetLastError());
-        return -1;
-    }
+    SOCKET s = koral_win_socket_create(AF_UNIX, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return -1;
     return (int64_t)s;
 }
 
@@ -247,6 +266,10 @@ int64_t __koral_raw_socket_accept_unix(int64_t fd) {
     SOCKET s = accept((SOCKET)fd, NULL, NULL);
     if (s == INVALID_SOCKET) {
         __koral_winsock_record_error(WSAGetLastError());
+        return -1;
+    }
+    if (!koral_win_socket_noninheritable(s)) {
+        closesocket(s);
         return -1;
     }
     return (int64_t)s;
@@ -1632,6 +1655,25 @@ static int32_t __koral_io_wait_sources(__koral_SockEntry* const* sources,
             backend_failed = -1;
             break;
         }
+#if defined(_WIN32) || defined(_WIN64)
+        // Registering a WSAEVENT is edge-oriented relative to the operation
+        // that preceded it. Re-probe after activation so a socket that became
+        // ready between the failed send/recv and WSAEventSelect cannot strand
+        // the waiter until an unrelated event arrives.
+        if (sources[i]->kind == KORAL_IO_SOURCE_SOCKET) {
+            KoralPollFd probe;
+            memset(&probe, 0, sizeof(probe));
+            probe.fd = KORAL_FDCAST(sources[i]->fd);
+            if (interests[i] & KORAL_IO_READ) probe.events |= KORAL_POLL_READ;
+            if (interests[i] & KORAL_IO_WRITE) probe.events |= KORAL_POLL_WRITE;
+            int32_t ready = koral_poll_wait(&probe, 1, 0);
+            if (ready > 0) {
+                (void)__koral_waiter_claim_locked(waiter, KORAL_SOCK_READY);
+            } else if (ready < 0 && !KORAL_EINTR(errno)) {
+                backend_failed = -1;
+            }
+        }
+#endif
     }
 
     if (backend_failed == 0 && timeout_ms >= 0) {

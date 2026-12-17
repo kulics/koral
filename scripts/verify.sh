@@ -501,6 +501,21 @@ RT_PLAIN_OBJECTS=("${RUNTIME_OBJECTS[@]}")
 "$WORK/object_lock_stress$EXE"
 echo "object lock protocol OK"
 
+# Windows CreateProcess must inherit only the requested standard handles, and
+# runtime-created sockets must already be non-inheritable at creation time.
+"$CLANG" -I std tests/runtime-cases/windows_handle_inheritance_pin.c \
+  "${RT_PLAIN_OBJECTS[@]}" \
+  -o "$WORK/windows_handle_inheritance_pin$EXE" \
+  -Wno-everything -O1 $RT_LIBS $WIN_STACK
+"$WORK/windows_handle_inheritance_pin$EXE" > \
+  "$WORK/windows_handle_inheritance_pin.out"
+grep -q 'windows_handle_inheritance_ok' \
+  "$WORK/windows_handle_inheritance_pin.out" || {
+  echo "Windows handle inheritance pin failed" >&2
+  exit 1
+}
+echo "Windows handle inheritance pin OK"
+
 # Detached concurrent bodies have no Thread handle to own their context and
 # stack. Track every VtCtx allocation and require the group loop to reclaim
 # all detached contexts after their final switch-out.

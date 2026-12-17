@@ -132,12 +132,18 @@ let unix_shape(): Void = {
 };
 
 let windows_shape(): Void = {
-    let receiver = receive_signal(Signal.Interrupt()).unwrap();
+    let receiver = receive_signals(
+        [Signal.Interrupt(), Signal.Terminate()].to_frozen_list().as_slice(),
+    ).unwrap();
     assert(
         receiver.try_recv(timeout = 10ms).unwrap().is_none(),
-        "Windows signal receive timeout",
+        "Windows multi-signal receive timeout",
     );
+    assert(receiver.try_recv(timeout = 0ms).unwrap().is_none(), "Windows no-block timeout");
     receiver.close();
+
+    let terminal_receiver = receive_signal(Signal.Terminate()).unwrap();
+    terminal_receiver.close();
 
     // Windows has no Unix signals: raise and any send on an unsupported slot
     // must report Error (the documented contract) -- the platform check runs

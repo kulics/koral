@@ -173,6 +173,7 @@ typedef struct {
 #if defined(_WIN32) || defined(_WIN64)
 typedef struct {
     int32_t generation;
+    uint32_t signal_mask;
 } KoralSignalReceiver;
 
 static SRWLOCK g_signal_receiver_lock = SRWLOCK_INIT;
@@ -197,6 +198,9 @@ static int g_signal_pipe_write_fd = -1;
 // an fd number reused by another subsystem after a receiver closes.
 static int32_t g_signal_generation_next = 0;
 static int32_t g_signal_handler_generation = 0;
+#if defined(_WIN32) || defined(_WIN64)
+static uint32_t g_signal_handler_mask = 0;
+#endif
 static KoralSignalReceiver* g_active_signal_receiver = NULL;
 
 static void __koral_signal_receiver_lock(void) {
@@ -233,10 +237,24 @@ static void __koral_signal_event_write(int32_t signal) {
 
 #if defined(_WIN32) || defined(_WIN64)
 static BOOL WINAPI __koral_signal_console_handler(DWORD event_type) {
-    if (event_type != CTRL_C_EVENT && event_type != CTRL_BREAK_EVENT) {
+    int32_t signal;
+    uint32_t signal_bit;
+    if (event_type == CTRL_C_EVENT || event_type == CTRL_BREAK_EVENT) {
+        signal = SIGINT;
+        signal_bit = 1u << 0;
+    } else if (event_type == CTRL_CLOSE_EVENT ||
+               event_type == CTRL_LOGOFF_EVENT ||
+               event_type == CTRL_SHUTDOWN_EVENT) {
+        signal = SIGTERM;
+        signal_bit = 1u << 1;
+    } else {
         return FALSE;
     }
-    __koral_signal_event_write(SIGINT);
+    if ((__atomic_load_n(&g_signal_handler_mask, __ATOMIC_ACQUIRE) &
+         signal_bit) == 0) {
+        return FALSE;
+    }
+    __koral_signal_event_write(signal);
     return TRUE;
 }
 
@@ -244,13 +262,71 @@ static int __koral_signal_pipe_ensure(void) {
     if (g_signal_pipe_read_fd >= 0) {
         return 0;
     }
-    int fds[2];
-    if (_pipe(fds, 512, _O_BINARY) != 0) {
-        __koral_errno_record_error(errno);
+    static volatile LONG sequence = 0;
+    wchar_t name[160];
+    DWORD seq = (DWORD)InterlockedIncrement(&sequence);
+    _snwprintf(
+        name, (size_t)(sizeof(name) / sizeof(name[0])),
+        L"\\\\.\\pipe\\koral-signal-%lu-%I64x-%lu",
+        (unsigned long)GetCurrentProcessId(),
+        (unsigned long long)GetTickCount64(),
+        (unsigned long)seq);
+    name[(sizeof(name) / sizeof(name[0])) - 1] = L'\0';
+    HANDLE read_handle = CreateNamedPipeW(
+        name, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        1, 512, 512, 0, NULL);
+    if (read_handle == INVALID_HANDLE_VALUE) {
+        __koral_win_record_error(GetLastError());
         return -1;
     }
-    g_signal_pipe_read_fd = fds[0];
-    g_signal_pipe_write_fd = fds[1];
+    HANDLE write_handle = CreateFileW(
+        name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (write_handle == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        CloseHandle(read_handle);
+        __koral_win_record_error(error);
+        return -1;
+    }
+    if (!ConnectNamedPipe(read_handle, NULL) &&
+        GetLastError() != ERROR_PIPE_CONNECTED) {
+        DWORD error = GetLastError();
+        CloseHandle(write_handle);
+        CloseHandle(read_handle);
+        __koral_win_record_error(error);
+        return -1;
+    }
+    if (!SetHandleInformation(
+            read_handle, HANDLE_FLAG_INHERIT, 0) ||
+        !SetHandleInformation(
+            write_handle, HANDLE_FLAG_INHERIT, 0)) {
+        DWORD error = GetLastError();
+        CloseHandle(write_handle);
+        CloseHandle(read_handle);
+        __koral_win_record_error(error);
+        return -1;
+    }
+    int read_fd = _open_osfhandle(
+        (intptr_t)read_handle, _O_RDONLY | _O_BINARY);
+    if (read_fd < 0) {
+        int error = errno;
+        CloseHandle(write_handle);
+        CloseHandle(read_handle);
+        __koral_errno_record_error(error);
+        return -1;
+    }
+    int write_fd = _open_osfhandle(
+        (intptr_t)write_handle, _O_WRONLY | _O_BINARY);
+    if (write_fd < 0) {
+        int error = errno;
+        _close(read_fd);
+        CloseHandle(write_handle);
+        __koral_errno_record_error(error);
+        return -1;
+    }
+    g_signal_pipe_read_fd = read_fd;
+    g_signal_pipe_write_fd = write_fd;
     return 0;
 }
 #else
@@ -333,9 +409,20 @@ uint8_t* __koral_signal_receiver_create(int32_t* signals,
     receiver->generation = g_signal_generation_next;
 
 #if defined(_WIN32) || defined(_WIN64)
-    if (count != 1 || signals[0] != SIGINT ||
+    uint32_t signal_mask = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        if (signals[i] == SIGINT) {
+            signal_mask |= 1u << 0;
+        } else if (signals[i] == SIGTERM) {
+            signal_mask |= 1u << 1;
+        } else {
+            signal_mask = 0;
+            break;
+        }
+    }
+    if (signal_mask == 0 ||
         !SetConsoleCtrlHandler(__koral_signal_console_handler, TRUE)) {
-        DWORD error = (count != 1 || signals[0] != SIGINT)
+        DWORD error = signal_mask == 0
                           ? ERROR_INVALID_PARAMETER
                           : GetLastError();
         __koral_signal_receiver_unlock();
@@ -343,6 +430,8 @@ uint8_t* __koral_signal_receiver_create(int32_t* signals,
         __koral_win_record_error(error);
         return NULL;
     }
+    receiver->signal_mask = signal_mask;
+    __atomic_store_n(&g_signal_handler_mask, signal_mask, __ATOMIC_RELEASE);
     __atomic_store_n(
         &g_signal_handler_generation,
         receiver->generation,
@@ -473,6 +562,7 @@ void __koral_signal_receiver_close(uint8_t* raw) {
         __atomic_store_n(&g_signal_handler_generation, 0, __ATOMIC_RELEASE);
 #if defined(_WIN32) || defined(_WIN64)
         (void)SetConsoleCtrlHandler(__koral_signal_console_handler, FALSE);
+        __atomic_store_n(&g_signal_handler_mask, 0, __ATOMIC_RELEASE);
 #else
         for (uint32_t i = receiver->action_count; i > 0; i--) {
             KoralSignalAction* slot = &receiver->actions[i - 1];
@@ -641,6 +731,44 @@ static char* koral_win_try_program_candidates(
         }
         if (!end) break;
         p = end;
+    }
+    return NULL;
+}
+
+static char* koral_win_try_default_program_dirs(
+    const wchar_t* base,
+    const wchar_t* pathext
+) {
+    wchar_t app_path[MAX_PATH * 8];
+    DWORD app_len = GetModuleFileNameW(NULL, app_path, MAX_PATH * 8);
+    if (app_len != 0 && app_len < MAX_PATH * 8) {
+        wchar_t* slash = wcsrchr(app_path, L'\\');
+        wchar_t* forward = wcsrchr(app_path, L'/');
+        wchar_t* end = !slash || (forward && forward > slash)
+                           ? forward
+                           : slash;
+        if (end) {
+            *end = L'\0';
+            char* hit = koral_win_try_program_candidates(
+                app_path, base, pathext);
+            if (hit) return hit;
+        }
+    }
+
+    wchar_t system_dir[MAX_PATH * 4];
+    DWORD system_len = GetSystemDirectoryW(system_dir, MAX_PATH * 4);
+    if (system_len != 0 && system_len < MAX_PATH * 4) {
+        char* hit = koral_win_try_program_candidates(
+            system_dir, base, pathext);
+        if (hit) return hit;
+    }
+
+    wchar_t windows_dir[MAX_PATH * 4];
+    DWORD windows_len = GetWindowsDirectoryW(windows_dir, MAX_PATH * 4);
+    if (windows_len != 0 && windows_len < MAX_PATH * 4) {
+        char* hit = koral_win_try_program_candidates(
+            windows_dir, base, pathext);
+        if (hit) return hit;
     }
     return NULL;
 }
@@ -820,6 +948,14 @@ static char* __koral_resolve_program(const char* program, char* const* envp, con
             }
             if (!sep) break;
             p = sep + 1;
+        }
+    } else {
+        char* hit = koral_win_try_default_program_dirs(wname, wpathext);
+        if (hit) {
+            free(wpath);
+            free(wpathext);
+            free(wname);
+            return hit;
         }
     }
 
@@ -1613,30 +1749,32 @@ int32_t __koral_spawn(
         }
     }
 
-    STARTUPINFOW si;
+    STARTUPINFOEXW si_ex;
+    LPPROC_THREAD_ATTRIBUTE_LIST attribute_list = NULL;
     PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
+    memset(&si_ex, 0, sizeof(si_ex));
+    si_ex.StartupInfo.cb = sizeof(si_ex);
+    si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
 
     // stdin
-    if (stdin_mode == 1) si.hStdInput = stdin_read;
-    else if (stdin_mode == 2) si.hStdInput = INVALID_HANDLE_VALUE;
-    else if (stdin_mode == 3) si.hStdInput = stdin_file;
-    else si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    if (stdin_mode == 1) si_ex.StartupInfo.hStdInput = stdin_read;
+    else if (stdin_mode == 2) si_ex.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+    else if (stdin_mode == 3) si_ex.StartupInfo.hStdInput = stdin_file;
+    else si_ex.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
 
     // stdout
-    if (stdout_mode == 1) si.hStdOutput = stdout_write;
-    else if (stdout_mode == 2) si.hStdOutput = INVALID_HANDLE_VALUE;
-    else if (stdout_mode == 3) si.hStdOutput = stdout_file;
-    else si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (stdout_mode == 1) si_ex.StartupInfo.hStdOutput = stdout_write;
+    else if (stdout_mode == 2) si_ex.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+    else if (stdout_mode == 3) si_ex.StartupInfo.hStdOutput = stdout_file;
+    else si_ex.StartupInfo.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
 
     // stderr
-    if (stderr_mode == 1) si.hStdError = stderr_write;
-    else if (stderr_mode == 2) si.hStdError = INVALID_HANDLE_VALUE;
-    else if (stderr_mode == 3) si.hStdError = stderr_file;
-    else if (stderr_mode == 4) si.hStdError = si.hStdOutput;
-    else si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    if (stderr_mode == 1) si_ex.StartupInfo.hStdError = stderr_write;
+    else if (stderr_mode == 2) si_ex.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+    else if (stderr_mode == 3) si_ex.StartupInfo.hStdError = stderr_file;
+    else if (stderr_mode == 4) {
+        si_ex.StartupInfo.hStdError = si_ex.StartupInfo.hStdOutput;
+    } else si_ex.StartupInfo.hStdError = GetStdHandle(STD_ERROR_HANDLE);
 
     memset(&pi, 0, sizeof(pi));
     // Resolve the program through the SAME resolver find_program reports
@@ -1773,13 +1911,100 @@ int32_t __koral_spawn(
             wapp = wcmd_exe;
         }
     }
+    HANDLE inherited_handles[3];
+    SIZE_T inherited_count = 0;
+    HANDLE standard_handles[3] = {
+        si_ex.StartupInfo.hStdInput,
+        si_ex.StartupInfo.hStdOutput,
+        si_ex.StartupInfo.hStdError,
+    };
+    for (int i = 0; i < 3; i++) {
+        HANDLE handle = standard_handles[i];
+        if (handle == NULL || handle == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        int duplicate = 0;
+        for (SIZE_T j = 0; j < inherited_count; j++) {
+            if (inherited_handles[j] == handle) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (!duplicate) {
+            inherited_handles[inherited_count++] = handle;
+        }
+    }
+    if (inherited_count > 0) {
+        SIZE_T attribute_size = 0;
+        if (InitializeProcThreadAttributeList(NULL, 1, 0, &attribute_size) ||
+            GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            DWORD error = GetLastError();
+            __koral_win_record_error(
+                error == 0 ? ERROR_INVALID_PARAMETER : error);
+            free(wcmdline);
+            free(wprogram);
+            free(wmodule);
+            free(wwork_dir);
+            if (env_block) free(env_block);
+            goto fail;
+        }
+        attribute_list =
+            (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attribute_size);
+        if (attribute_list == NULL) {
+            __koral_win_record_error(ERROR_NOT_ENOUGH_MEMORY);
+            free(wcmdline);
+            free(wprogram);
+            free(wmodule);
+            free(wwork_dir);
+            if (env_block) free(env_block);
+            goto fail;
+        }
+        if (!InitializeProcThreadAttributeList(
+                attribute_list, 1, 0, &attribute_size)) {
+            DWORD error = GetLastError();
+            __koral_win_record_error(error);
+            free(attribute_list);
+            attribute_list = NULL;
+            free(wcmdline);
+            free(wprogram);
+            free(wmodule);
+            free(wwork_dir);
+            if (env_block) free(env_block);
+            goto fail;
+        }
+        if (!UpdateProcThreadAttribute(
+                attribute_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherited_handles, inherited_count * sizeof(HANDLE),
+                NULL, NULL)) {
+            DWORD error = GetLastError();
+            __koral_win_record_error(error);
+            DeleteProcThreadAttributeList(attribute_list);
+            free(attribute_list);
+            attribute_list = NULL;
+            free(wcmdline);
+            free(wprogram);
+            free(wmodule);
+            free(wwork_dir);
+            if (env_block) free(env_block);
+            goto fail;
+        }
+        si_ex.lpAttributeList = attribute_list;
+    }
+
     BOOL ok = CreateProcessW(
-        wapp, wcmdline, NULL, NULL, TRUE,
-        env_block ? CREATE_UNICODE_ENVIRONMENT : 0,
-        env_block, wwork_dir, &si, &pi
+        wapp, wcmdline, NULL, NULL, inherited_count > 0,
+        (env_block ? CREATE_UNICODE_ENVIRONMENT : 0) |
+            (attribute_list ? EXTENDED_STARTUPINFO_PRESENT : 0),
+        env_block, wwork_dir,
+        (STARTUPINFOW*)&si_ex.StartupInfo, &pi
     );
     // Read the thread's last-error slot before the frees below can spend it.
     DWORD spawn_err = ok ? 0 : GetLastError();
+    if (attribute_list != NULL) {
+        DeleteProcThreadAttributeList(attribute_list);
+        free(attribute_list);
+        attribute_list = NULL;
+    }
 
     free(wcmdline);
     free(wprogram);
