@@ -1,5 +1,4 @@
 using "std" { ... };
-using "std/hex" { encode_hex };
 using "std/io" { Reader };
 
 let unsafe foreign __koral_sha1_new(): *UInt8;
@@ -56,16 +55,22 @@ let unsafe foreign __koral_constant_time_equal(
     right_length: UInt,
 ): Int32;
 
-/// An immutable cryptographic digest.
-public type sendable Digest(private bytes_value: FrozenList[UInt8]);
+/// A streaming cryptographic digest operation.
+public trait Digest {
+    /// Stable canonical algorithm identifier, such as `SHA-256`.
+    algorithm(self): String;
 
-/// A streaming cryptographic hash operation.
-public trait Hasher {
+    /// Algorithm block size in bytes.
+    block_size(self): Int;
+
+    /// Final digest size in bytes.
+    output_size(self): Int;
+
     /// Add `bytes` to the hash state.
     update(self, bytes: []UInt8): Void;
 
-    /// Finalize the hash and return its immutable digest.
-    finish(self): Digest;
+    /// Finalize into the start of `into`, leaving any trailing bytes untouched.
+    finalize_into(self, into: []mutable UInt8): Result[Void];
 };
 
 /// A streaming SHA-1 hash state backed by the platform crypto API.
@@ -77,18 +82,17 @@ public type mutable Sha256(private mutable state: *UInt8);
 /// A streaming SHA-512 hash state backed by the platform crypto API.
 public type mutable Sha512(private mutable state: *UInt8);
 
-/// Inspect and format immutable digests.
+/// Convenience operations shared by every streaming digest implementation.
 given Digest {
-    /// Return the digest bytes as an immutable frozen list.
-    public bytes(self): FrozenList[UInt8] = self.bytes_value;
-
-    /// Return the number of digest bytes.
-    public len(self): Int = self.bytes_value.count();
-
-    /// Return the digest as lowercase hexadecimal characters.
-    public to_hex(self): String = {
-        let bytes = self.bytes_value.to_list();
-        return bytes.borrow_slice((window) => encode_hex(window));
+    /// Finalize the state into a newly allocated exact-size output slice.
+    public finalize(self): []UInt8 = {
+        let mutable output = digest_output(self.output_size());
+        output.borrow_slice(
+            (window) => self.finalize_into(window).expect(
+                "digest output allocation did not match output_size",
+            ),
+        );
+        return output.into_slice();
     };
 };
 
@@ -99,10 +103,6 @@ private let digest_output(length: Int): List[UInt8] = {
     };
     return output;
 };
-
-private let digest_from_output(output: List[UInt8]): Digest = Digest(
-    output.into_frozen_list(),
-);
 
 /// Incrementally hash bytes with the platform SHA-1 implementation.
 given Sha1 {
@@ -118,8 +118,15 @@ given Sha1 {
     };
 };
 
-/// SHA-1 supports the common incremental hash interface.
-given Sha1: Hasher {
+/// SHA-1 supports the common streaming digest interface.
+given Sha1: Digest {
+    /// Return the canonical algorithm identifier.
+    public algorithm(self): String = "SHA-1";
+    /// Return the SHA-1 block size in bytes.
+    public block_size(self): Int = 64;
+    /// Return the SHA-1 output size in bytes.
+    public output_size(self): Int = 20;
+
     /// Add `bytes` to this hash state.
     public update(self, bytes: []UInt8): Void = unsafe {
         if self.state == null then {
@@ -133,18 +140,22 @@ given Sha1: Hasher {
     /// Finalize the hash and release its native state.
     ///
     /// The state cannot be updated or finalized again after this call.
-    public finish(self): Digest = unsafe {
+    public finalize_into(self, into: []mutable UInt8): Result[Void] = unsafe {
         if self.state == null then {
-            panic("Sha1.finish: state already finished");
+            panic("Sha1.finalize_into: state already finalized");
         };
-        let mutable output = digest_output(20);
-        let status = __koral_sha1_finish(self.state, output.borrow_mut_ptr());
+        if into.count() < self.output_size() then {
+            return Result[Void].Error(
+                "Sha1.finalize_into: output buffer is smaller than output_size",
+            );
+        };
+        let status = __koral_sha1_finish(self.state, into.elements());
         __koral_sha1_free(self.state);
         self.state = null;
         if status != 0 then {
-            panic("Sha1.finish: platform crypto backend failed");
+            panic("Sha1.finalize_into: platform crypto backend failed");
         };
-        return digest_from_output(output);
+        return Result[Void].Ok({});
     };
 };
 
@@ -172,8 +183,15 @@ given Sha256 {
     };
 };
 
-/// SHA-256 supports the common incremental hash interface.
-given Sha256: Hasher {
+/// SHA-256 supports the common streaming digest interface.
+given Sha256: Digest {
+    /// Return the canonical algorithm identifier.
+    public algorithm(self): String = "SHA-256";
+    /// Return the SHA-256 block size in bytes.
+    public block_size(self): Int = 64;
+    /// Return the SHA-256 output size in bytes.
+    public output_size(self): Int = 32;
+
     /// Add `bytes` to this hash state.
     public update(self, bytes: []UInt8): Void = unsafe {
         if self.state == null then {
@@ -187,18 +205,22 @@ given Sha256: Hasher {
     /// Finalize the hash and release its native state.
     ///
     /// The state cannot be updated or finalized again after this call.
-    public finish(self): Digest = unsafe {
+    public finalize_into(self, into: []mutable UInt8): Result[Void] = unsafe {
         if self.state == null then {
-            panic("Sha256.finish: state already finished");
+            panic("Sha256.finalize_into: state already finalized");
         };
-        let mutable output = digest_output(32);
-        let status = __koral_sha256_finish(self.state, output.borrow_mut_ptr());
+        if into.count() < self.output_size() then {
+            return Result[Void].Error(
+                "Sha256.finalize_into: output buffer is smaller than output_size",
+            );
+        };
+        let status = __koral_sha256_finish(self.state, into.elements());
         __koral_sha256_free(self.state);
         self.state = null;
         if status != 0 then {
-            panic("Sha256.finish: platform crypto backend failed");
+            panic("Sha256.finalize_into: platform crypto backend failed");
         };
-        return digest_from_output(output);
+        return Result[Void].Ok({});
     };
 };
 
@@ -226,8 +248,15 @@ given Sha512 {
     };
 };
 
-/// SHA-512 supports the common incremental hash interface.
-given Sha512: Hasher {
+/// SHA-512 supports the common streaming digest interface.
+given Sha512: Digest {
+    /// Return the canonical algorithm identifier.
+    public algorithm(self): String = "SHA-512";
+    /// Return the SHA-512 block size in bytes.
+    public block_size(self): Int = 128;
+    /// Return the SHA-512 output size in bytes.
+    public output_size(self): Int = 64;
+
     /// Add `bytes` to this hash state.
     public update(self, bytes: []UInt8): Void = unsafe {
         if self.state == null then {
@@ -241,18 +270,22 @@ given Sha512: Hasher {
     /// Finalize the hash and release its native state.
     ///
     /// The state cannot be updated or finalized again after this call.
-    public finish(self): Digest = unsafe {
+    public finalize_into(self, into: []mutable UInt8): Result[Void] = unsafe {
         if self.state == null then {
-            panic("Sha512.finish: state already finished");
+            panic("Sha512.finalize_into: state already finalized");
         };
-        let mutable output = digest_output(64);
-        let status = __koral_sha512_finish(self.state, output.borrow_mut_ptr());
+        if into.count() < self.output_size() then {
+            return Result[Void].Error(
+                "Sha512.finalize_into: output buffer is smaller than output_size",
+            );
+        };
+        let status = __koral_sha512_finish(self.state, into.elements());
         __koral_sha512_free(self.state);
         self.state = null;
         if status != 0 then {
-            panic("Sha512.finish: platform crypto backend failed");
+            panic("Sha512.finalize_into: platform crypto backend failed");
         };
-        return digest_from_output(output);
+        return Result[Void].Ok({});
     };
 };
 
@@ -266,29 +299,31 @@ given Sha512: Drop {
     };
 };
 
+private let digest_bytes[D: Digest](digest: D, bytes: []UInt8): []UInt8 = {
+    digest.update(bytes);
+    return digest.finalize();
+};
+
 /// Hash one byte slice with the platform SHA-1 implementation.
-public let sha1(bytes: []UInt8): Digest = {
+public let sha1(bytes: []UInt8): []UInt8 = {
     let hasher = Sha1.new();
-    hasher.update(bytes);
-    return hasher.finish();
+    return digest_bytes(hasher, bytes);
 };
 
 /// Hash one byte slice with the platform SHA-256 implementation.
-public let sha256(bytes: []UInt8): Digest = {
+public let sha256(bytes: []UInt8): []UInt8 = {
     let hasher = Sha256.new();
-    hasher.update(bytes);
-    return hasher.finish();
+    return digest_bytes(hasher, bytes);
 };
 
 /// Hash one byte slice with the platform SHA-512 implementation.
-public let sha512(bytes: []UInt8): Digest = {
+public let sha512(bytes: []UInt8): []UInt8 = {
     let hasher = Sha512.new();
-    hasher.update(bytes);
-    return hasher.finish();
+    return digest_bytes(hasher, bytes);
 };
 
 /// Compute HMAC-SHA-256 with the platform crypto implementation.
-public let hmac_sha256(key: []UInt8, message: []UInt8 =): Digest = unsafe {
+public let hmac_sha256(key: []UInt8, message: []UInt8 =): []UInt8 = unsafe {
     let mutable output = digest_output(32);
     if __koral_hmac_sha256(
         key.elements(),
@@ -299,11 +334,11 @@ public let hmac_sha256(key: []UInt8, message: []UInt8 =): Digest = unsafe {
     ) != 0 then {
         panic("hmac_sha256: platform crypto backend failed");
     };
-    return digest_from_output(output);
+    return output.into_slice();
 };
 
 /// Compute HMAC-SHA-512 with the platform crypto implementation.
-public let hmac_sha512(key: []UInt8, message: []UInt8 =): Digest = unsafe {
+public let hmac_sha512(key: []UInt8, message: []UInt8 =): []UInt8 = unsafe {
     let mutable output = digest_output(64);
     if __koral_hmac_sha512(
         key.elements(),
@@ -314,7 +349,7 @@ public let hmac_sha512(key: []UInt8, message: []UInt8 =): Digest = unsafe {
     ) != 0 then {
         panic("hmac_sha512: platform crypto backend failed");
     };
-    return digest_from_output(output);
+    return output.into_slice();
 };
 
 private let digest_reader_buffer(): List[UInt8] = {
@@ -325,9 +360,10 @@ private let digest_reader_buffer(): List[UInt8] = {
     return buffer;
 };
 
-/// Hash a Reader to EOF, preserving its errors and tolerating short reads.
-public let sha1_from_reader[R: Reader](from: R): Result[Digest] = {
-    let hasher = Sha1.new();
+private let digest_from_reader[D: Digest, R: Reader](
+    digest: D,
+    from: R,
+): Result[[]UInt8] = {
     let mutable buffer = digest_reader_buffer();
     while true then {
         let count = buffer.borrow_slice((window) => from.read(into = window)) or return;
@@ -335,46 +371,24 @@ public let sha1_from_reader[R: Reader](from: R): Result[Digest] = {
             break;
         };
         if count < 0 or count > buffer.count() then {
-            panic("sha1_from_reader: Reader returned out-of-range count");
+            panic("digest_from_reader: Reader returned out-of-range count");
         };
-        buffer.borrow_slice((window) => hasher.update(window[0..<count]));
+        buffer.borrow_slice((window) => digest.update(window[0..<count]));
     };
-    return Result[Digest].Ok(hasher.finish());
+    return Result[[]UInt8].Ok(digest.finalize());
 };
 
 /// Hash a Reader to EOF, preserving its errors and tolerating short reads.
-public let sha256_from_reader[R: Reader](from: R): Result[Digest] = {
-    let hasher = Sha256.new();
-    let mutable buffer = digest_reader_buffer();
-    while true then {
-        let count = buffer.borrow_slice((window) => from.read(into = window)) or return;
-        if count == 0 then {
-            break;
-        };
-        if count < 0 or count > buffer.count() then {
-            panic("sha256_from_reader: Reader returned out-of-range count");
-        };
-        buffer.borrow_slice((window) => hasher.update(window[0..<count]));
-    };
-    return Result[Digest].Ok(hasher.finish());
-};
+public let sha1_from_reader[R: Reader](from: R): Result[[]UInt8] =
+    digest_from_reader(Sha1.new(), from);
 
 /// Hash a Reader to EOF, preserving its errors and tolerating short reads.
-public let sha512_from_reader[R: Reader](from: R): Result[Digest] = {
-    let hasher = Sha512.new();
-    let mutable buffer = digest_reader_buffer();
-    while true then {
-        let count = buffer.borrow_slice((window) => from.read(into = window)) or return;
-        if count == 0 then {
-            break;
-        };
-        if count < 0 or count > buffer.count() then {
-            panic("sha512_from_reader: Reader returned out-of-range count");
-        };
-        buffer.borrow_slice((window) => hasher.update(window[0..<count]));
-    };
-    return Result[Digest].Ok(hasher.finish());
-};
+public let sha256_from_reader[R: Reader](from: R): Result[[]UInt8] =
+    digest_from_reader(Sha256.new(), from);
+
+/// Hash a Reader to EOF, preserving its errors and tolerating short reads.
+public let sha512_from_reader[R: Reader](from: R): Result[[]UInt8] =
+    digest_from_reader(Sha512.new(), from);
 
 /// Compare two byte slices in a fixed traversal over equal-length inputs.
 ///

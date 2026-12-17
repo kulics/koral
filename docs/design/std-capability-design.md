@@ -445,8 +445,8 @@ API 审核结果；实施已按独立小批次完成并继续通过 API stabiliz
      global logger、TaskLocal、queue、metrics/tracing 仍不属于 P1。
 
 7. **`std/crypto`**
-   - immutable `Digest`、streaming `Sha256`、单次 `sha256` / `hmac_sha256`、
-     `sha256_from_reader` 与 `constant_time_equal` 已实施。
+   - 可扩展 `Digest` trait、streaming `Sha1` / `Sha256` / `Sha512`、单次
+     hash/HMAC、reader helpers 与 `constant_time_equal` 已实施。
    - SHA-256/HMAC 使用 macOS CommonCrypto、Linux OpenSSL、Windows BCrypt/CNG；
      safe random 继续只由 `std/rand.secure_random` 提供。
 

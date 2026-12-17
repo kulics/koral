@@ -226,13 +226,14 @@ scope、metrics、tracing、采样或动态 filter。
 
 ## P1-B `std/crypto`
 
-`std/crypto` 冻结 immutable、可变长度的 `Digest`；`Hasher` trait；mutable
-streaming `Sha1` / `Sha256` / `Sha512`；单次 `sha1` / `sha256` / `sha512`；
-对应 `*_from_reader`；`hmac_sha256` / `hmac_sha512` 与
-`constant_time_equal`。`Digest.bytes()` 只暴露 immutable frozen storage，
-`len()` 报告算法 digest 长度，`to_hex()` 输出对应位数的小写十六进制字符。
-三种 hasher 的 `finish` 都是终结操作：释放平台 context，并拒绝对已终结
-state 再调用 `update` 或 `finish`。
+`std/crypto` 冻结可扩展的 `Digest` trait、mutable streaming `Sha1` /
+`Sha256` / `Sha512`、单次 `sha1` / `sha256` / `sha512`、对应
+`*_from_reader`、`hmac_sha256` / `hmac_sha512` 与 `constant_time_equal`。
+`Digest` 提供可扩展 `algorithm(): String`、`block_size()`、`output_size()`、
+`update()` 与 `finalize_into()`；`given Digest.finalize()` 统一提供 exact-size
+allocation。完成结果是 owned immutable `[]UInt8`，由调用方按需使用
+`std/hex.encode_hex`。三种 state 的终结操作释放平台 context，并拒绝再调用
+`update` / `finalize`。
 
 三个 `*_from_reader` helper 在 8 KiB buffer 上循环 Reader，短读不影响结果，
 EOF 后 finish，底层 Reader `Error` 原样返回。密码学算法没有在 Koral 或项目

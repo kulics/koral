@@ -40,8 +40,8 @@
 
 ## 被否掉的下沉
 
-- **`Hasher` / digest trait 不下沉。** `Hash` 这个名字已被 `std/traits.koral` 占用
-  （值相等哈希），digest 语义不同，起不了不冲突的名字。sha256sum 里自带。
+- **密码学算法实现不下沉。** sha256sum 只消费 `std/crypto` 的 `Digest` trait
+  与 reader helper；压缩算法与 platform backend 不进入样例。
 
 ## 命名裁定：自由函数动词在前
 

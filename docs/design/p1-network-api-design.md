@@ -667,25 +667,28 @@ P1 logging wire format 在此冻结：`Logger.log` 生成的 record timestamp �
 ### `std/crypto`
 
 ```koral
-public type sendable Digest;
+public trait Digest {
+    algorithm(self): String;
+    block_size(self): Int;
+    output_size(self): Int;
+    update(self, bytes: []UInt8): Void;
+    finalize_into(self, into: []mutable UInt8): Void;
+};
 
 given Digest {
-    public bytes(self): FrozenList[UInt8];
-    public to_hex(self): String;
-};
+    public finalize(self): []UInt8;
+}
 
 public type mutable Sha256;
 
-given Sha256 {
+given Sha256: Digest {
     public new(): Sha256;
-    public update(self, bytes: []UInt8): Void;
-    public finish(self): Digest;
 };
 
-public let sha256(bytes: []UInt8): Digest;
-public let hmac_sha256(key: []UInt8, message: []UInt8): Digest;
+public let sha256(bytes: []UInt8): []UInt8;
+public let hmac_sha256(key: []UInt8, message: []UInt8): []UInt8;
 
-public let sha256_from_reader[R: Reader](from: R): Result[Digest];
+public let sha256_from_reader[R: Reader](from: R): Result[[]UInt8];
 public let constant_time_equal(left: []UInt8, right: []UInt8): Bool;
 ```
 
