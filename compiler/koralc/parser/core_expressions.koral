@@ -2774,9 +2774,40 @@ given Parser {
         return .Ok(expr);
     };
 
+    expr_is_self_static_call(self, expr: Expr): Bool = {
+        return when expr in {
+            .StaticMethodCall(type_name, _, _, _, _) then type_name == "Self",
+            .GenericMethodCall(base, _, _, _, _) then when base in {
+                .Identifier(name, _) then name == "Self" or self.expr_is_self_static_call(
+                    base,
+                ),
+                _ then self.expr_is_self_static_call(base),
+            },
+            .Call(callee, _, _) then self.expr_is_self_static_call(callee),
+            .MemberPath(base, _, _) or .SubscriptExpression(base, _, _) then self.expr_is_self_static_call(
+                base,
+            ),
+            _ then false,
+        };
+    };
+
     parse_call(self): Result[Expr] = {
         let expr = self.parse_primary() or return;
-        return self.parse_postfix_suffixes(expr);
+        let result = self.parse_postfix_suffixes(expr) or return;
+        when expr in {
+            .Identifier(name, span) then if name == "Self" and not self.expr_is_self_static_call(
+                result,
+            ) then {
+                return .Error(
+                    self.parser_error_at_span(
+                        "'Self' is a type and cannot be used as an expression",
+                        span,
+                    ),
+                );
+            },
+            _ then {},
+        };
+        return .Ok(result);
     };
 
     parse_unary(self): Result[Expr] = {

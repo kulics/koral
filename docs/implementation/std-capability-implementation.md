@@ -240,8 +240,10 @@ EOF 后 finish，底层 Reader `Error` 原样返回。密码学算法没有在 K
 C shim 中重写：
 macOS 走 CommonCrypto，Linux 走 OpenSSL EVP/HMAC，Windows 走 BCrypt/CNG。
 manifest `c_sources` / `links` 只选择对应 host 的 shim；API 不暴露 backend。
-shim 仅保存 native context、复制输入/输出并映射失败。`constant_time_equal`
-只对等长输入做固定次数 byte traversal，不分支于 byte 差异；长度本身不是秘密。
+shim 仅保存 native context、复制输入/输出并映射失败。`Digest` 通过 `Eq`
+实现 `==`/`!=`；内部 private `constant_time_equal` 只对等长输入做固定次数
+byte traversal，不分支于 byte 差异，长度本身不是秘密。Digest 的公开大小
+访问器统一命名为 `size()`，与 `Digester.output_size()` 保持一致。
 
 `SecureRandomSource.new()` 继续是唯一的标准安全随机入口；`std/crypto` 不
 重复提供随机 API。本次把 `samples/sha256sum` 改成
@@ -570,6 +572,8 @@ API-1 生成页为：
   `CliArgumentConfig` 对应的 `*_config` 入口，配置值方法统一使用 `with_*`；
 - `CliSpec[T].try_to_parser()` 验证并深拷贝 schema 后创建独立的
   `CliParser[T]`，其 item/subcommand metadata 不随原 `CliSpec` 后续变更；
+- `CliParser[T]` 直接持有 immutable frozen snapshot，不再额外包装内部
+  `CliParserSpec`；同时保留 `parse`/`help` 的可复用入口；
 - 每次 occurrence 调用 `apply: (T, token) -> Result[T]` 生成下一状态；
 - `CliParser[T].parse(args())` 和 `T.parse_cli(args())` 直接返回 `Result[T]`；
   `T.parse_cli_or_exit(args())` 额外处理错误并退出，供应用入口减少样板代码；

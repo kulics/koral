@@ -671,6 +671,29 @@ given CstParser {
         return .None();
     };
 
+    private expr_is_self_static_call(self, expr: CstExpr): Bool = {
+        return when expr in {
+            .Call(callee, _, _, _) then when callee in {
+                .FieldAccess(base, _, _) then when base in {
+                    .Ident(token) then token is .KwSelfType(),
+                    _ then self.expr_is_self_static_call(base),
+                },
+                .GenericInst(base, _, _, _) then when base in {
+                    .FieldAccess(receiver, _, _) then when receiver in {
+                        .Ident(token) then token is .KwSelfType(),
+                        _ then self.expr_is_self_static_call(receiver),
+                    },
+                    _ then self.expr_is_self_static_call(base),
+                },
+                _ then self.expr_is_self_static_call(callee),
+            },
+            .FieldAccess(base, _, _) or .GenericInst(base, _, _, _) then self.expr_is_self_static_call(
+                base,
+            ),
+            _ then false,
+        };
+    };
+
     /// Whether `(params) [Type] =>` starts at `start_index`.
     ///
     /// SHAPE, not a trial parse: the tell is a `=>` after the parameter list's
@@ -2429,7 +2452,18 @@ given CstParser {
 
     private parse_postfix(self): Result[CstExpr] = {
         let expr = self.parse_primary() or return;
-        return self.parse_postfix_suffixes(expr);
+        let result = self.parse_postfix_suffixes(expr) or return;
+        when expr in {
+            .Ident(token) then if token is .KwSelfType() and not self.expr_is_self_static_call(
+                result,
+            ) then {
+                return .Error(
+                    "Parse error: 'Self' is a type and cannot be used as an expression",
+                );
+            },
+            _ then {},
+        };
+        return .Ok(result);
     };
 
     /// Postfix suffixes (calls, subscripts, member access, qualified calls)

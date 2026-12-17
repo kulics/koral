@@ -1214,7 +1214,35 @@ extension Parser {
   
   private func parsePostfixExpression() throws -> ExpressionNode {
     let expr = try term()
-    return try parsePostfixSuffixes(from: expr)
+    let result = try parsePostfixSuffixes(from: expr)
+    if case .identifier("Self", let span) = expr,
+       !isSelfStaticCallRoot(result) {
+      throw ParserError.rejectedConstruct(
+        span: span,
+        message: "'Self' is a type and cannot be used as an expression"
+      )
+    }
+    return result
+  }
+
+  private func isSelfStaticCallRoot(_ expr: ExpressionNode) -> Bool {
+    switch expr {
+    case .staticMethodCall(let typeName, _, _, _, _):
+      return typeName == "Self"
+    case .genericMethodCall(let base, _, _, _, _):
+      if case .identifier("Self", _) = base {
+        return true
+      }
+      return isSelfStaticCallRoot(base)
+    case .call(let callee, _, _):
+      return isSelfStaticCallRoot(callee)
+    case .memberPath(let base, _, _):
+      return isSelfStaticCallRoot(base)
+    case .subscriptExpression(let base, _, _):
+      return isSelfStaticCallRoot(base)
+    default:
+      return false
+    }
   }
 
   /// Postfix suffixes (calls, subscripts, member access, qualified calls)

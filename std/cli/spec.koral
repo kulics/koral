@@ -128,13 +128,14 @@ protected type CliSpecSubspec[T: Any](
     freeze: () -> Result[CliSubspec[T]],
 );
 
-protected type CliParserSpec[T: Any](
-    name: String,
-    help: String,
-    version: Option[String],
-    create: Option[() -> T],
-    items: FrozenList[CliSpecItem[T]],
-    subspecs: FrozenList[CliSubspec[T]],
+/// A validated, immutable parser snapshot built from a command schema.
+public type CliParser[T: Any](
+    protected name: String,
+    protected help: String,
+    protected version: Option[String],
+    protected create: Option[() -> T],
+    protected items: FrozenList[CliSpecItem[T]],
+    protected subspecs: FrozenList[CliSubspec[T]],
 );
 
 protected type mutable CliSpecState[T: Any](
@@ -202,14 +203,15 @@ protected let freeze_cli_subspec[C: CliCommand, T: Any](
     let child_name = child_spec.state.name.clone();
     let child_help = child_spec.state.help.clone();
     let child_parser = child_spec.try_to_parser() or return;
-    let parse_child = (argv: List[String], path: List[String], start: Int) =>
-        when child_parser.parse_from(argv, path, start) in {
-            .Error(error) then Result[T].Error(error),
-            .Ok(value) then Result[T].Ok(wrap(value)),
-        };
-    return Result[CliSubspec[T]].Ok(
-        CliSubspec[T](child_name, child_help, parse_child),
-    );
+    let parse_child = (argv: List[String], path: List[String], start: Int) => when child_parser.parse_from(
+        argv,
+        path,
+        start,
+    ) in {
+        .Error(error) then Result[T].Error(error),
+        .Ok(value) then Result[T].Ok(wrap(value)),
+    };
+    return Result[CliSubspec[T]].Ok(CliSubspec[T](child_name, child_help, parse_child));
 };
 
 protected let validate_cli_spec[T: Any](spec: CliSpec[T]): Result[Void] = {
@@ -511,8 +513,10 @@ given[T: Any] CliSpec[T] {
         let child_spec = C.cli_spec();
         let child_name = child_spec.state.name.clone();
         let child_help = child_spec.state.help.clone();
-        let freeze_child: () -> Result[CliSubspec[T]] =
-            () => freeze_cli_subspec(child_spec, wrap);
+        let freeze_child: () -> Result[CliSubspec[T]] = () => freeze_cli_subspec(
+            child_spec,
+            wrap,
+        );
         self.state.subspecs.push(
             CliSpecSubspec[T](child_name, child_help, freeze_child),
         );
@@ -535,14 +539,12 @@ given[T: Any] CliSpec[T] {
 
         return Result[CliParser[T]].Ok(
             CliParser[T](
-                CliParserSpec[T](
-                    self.state.name.clone(),
-                    self.state.help.clone(),
-                    self.state.version,
-                    self.state.create,
-                    items.into_frozen_list(),
-                    subspecs.into_frozen_list(),
-                ),
+                self.state.name.clone(),
+                self.state.help.clone(),
+                self.state.version,
+                self.state.create,
+                items.into_frozen_list(),
+                subspecs.into_frozen_list(),
             ),
         );
     };

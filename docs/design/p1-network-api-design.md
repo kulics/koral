@@ -690,21 +690,23 @@ given Digester {
 
 given Digest {
     public bytes(self): FrozenList[UInt8];
-    public len(self): Int;
+    public size(self): Int;
     public to_hex(self): String;
-    public constant_time_equals(self, other: Digest): Bool;
+}
+
+given Digest: Eq {
+    equals(self, other: Digest): Bool;
 }
 
 public type mutable Sha256;
 
 given Sha256: Digester;
-
-public let constant_time_equal(left: []UInt8, right: []UInt8): Bool;
 ```
 
 `SecureRandomSource.new()` 已提供安全随机源，因此本模块不重复声明随机 API。SHA-256/HMAC
 实现必须接入经过审查的后端；`samples/sha256sum` 可验证向量，但不能把样例实现直接当作
-长期密码学实现。
+长期密码学实现。Digest 的 `==`/`!=` 由 `Eq` 统一提供，内部使用 constant-time
+byte comparison；底层 byte-slice helper 不作为独立公开 API。
 
 ### `std/mime`
 
