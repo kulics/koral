@@ -5333,6 +5333,9 @@ extension TypeChecker {
         let toolTypeParams = traitToolMethods[info.method.name]?.typeParams
 
         let typedBody = try withNewScope {
+          let previousFunctionSelfType = currentFunctionSelfType
+          currentFunctionSelfType = selfType
+          defer { currentFunctionSelfType = previousFunctionSelfType }
           for outerTypeParam in typeParams {
             currentScope.defineGenericParameter(
               outerTypeParam.name,

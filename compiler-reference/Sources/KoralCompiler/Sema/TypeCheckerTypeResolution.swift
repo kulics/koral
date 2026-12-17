@@ -307,6 +307,19 @@ extension TypeChecker {
   }
   
   // MARK: - Core Type Resolution
+
+  func contextualSelfType() -> Type? {
+    if let scoped = currentScope.resolveType("Self") {
+      return scoped
+    }
+    if let functionSelf = currentFunctionSelfType {
+      return functionSelf
+    }
+    if genericTraitBounds["Self"] != nil {
+      return .genericParameter(name: "Self")
+    }
+    return nil
+  }
   
   /// 将 TypeNode 解析为语义层 Type，支持函数参数/返回位置的一层 reference(T)
   func resolveTypeNode(_ node: TypeNode) throws -> Type {
@@ -316,6 +329,9 @@ extension TypeChecker {
         // 检查类型的模块可见性
         try checkTypeVisibility(type: t, typeName: name, span: nameSpan)
         return t
+      }
+      if name == "Self", let selfType = contextualSelfType() {
+        return selfType
       }
       if visibleTraitInfo(name) != nil {
         let (safe, reasons) = try checkObjectSafety(name)
@@ -333,7 +349,7 @@ extension TypeChecker {
       // declaration or statement that happens to carry the annotation.
       throw SemanticError(.undefinedType(name), span: nameSpan)
     case .inferredSelf(let selfSpan):
-      guard let t = currentScope.resolveType("Self") else {
+      guard let t = contextualSelfType() else {
         throw SemanticError(.undefinedType("Self"), span: selfSpan)
       }
       return t

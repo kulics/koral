@@ -6692,7 +6692,7 @@ extension TypeChecker {
       // `make_channel` must not demand `using "std/sync" { SendChannel }`.
       let (params, returnType) = try withNewScope {
         for (paramName, paramType) in substitution {
-          try currentScope.defineType(paramName, type: paramType)
+          currentScope.defineGenericParameter(paramName, type: paramType)
         }
         let outerSkipImport = skipImportVisibility
         skipImportVisibility = true
@@ -8510,7 +8510,10 @@ extension TypeChecker {
       ), span: currentSpan)
     }
 
-    if let rawType = currentScope.lookupType(typeName, sourceFile: currentSourceFile) {
+    let scopedReceiverType = currentScope.lookupType(typeName, sourceFile: currentSourceFile)
+      ?? (typeName == "Self" ? contextualSelfType() : nil)
+
+    if let rawType = scopedReceiverType {
       let canonicalType = canonicalizedTypeForStaticMemberLookup(rawType)
       switch canonicalType {
       case .genericStruct(let tplDefId, let aliasArgs):
@@ -8571,9 +8574,11 @@ extension TypeChecker {
     }
     
     // Check if it's a non-generic type (e.g., String.empty())
-    if let type = currentScope.lookupType(typeName, sourceFile: currentSourceFile) {
+    if let type = scopedReceiverType {
       // 检查类型的模块可见性
-      try checkTypeVisibility(type: type, typeName: typeName)
+      if typeName != "Self" {
+        try checkTypeVisibility(type: type, typeName: typeName)
+      }
       
       return try inferConcreteTypeStaticMethodCall(
         type: type,

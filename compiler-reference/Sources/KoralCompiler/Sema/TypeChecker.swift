@@ -284,6 +284,7 @@ public class TypeChecker {
   // Store type information for variables and functions
   // Note: internal access for extension methods in TypeCheckerTypeResolution.swift
   var currentScope: UnifiedScope = UnifiedScope()
+  var currentFunctionSelfType: Type?
   let ast: ASTNode
   // Owner IDENTITY -> MethodName -> MethodSymbol. A method belongs to a type,
   // not to a type NAME: two modules may each declare `Plain`, and
@@ -2594,6 +2595,11 @@ public class TypeChecker {
     _ returnType: Type,
     _ body: ExpressionNode
   ) throws -> (TypedExpressionNode, Type) {
+    let previousFunctionSelfType = currentFunctionSelfType
+    if let selfType = currentScope.resolveType("Self") {
+      currentFunctionSelfType = selfType
+    }
+    defer { currentFunctionSelfType = previousFunctionSelfType }
     if returnType.containsBorrowedReference {
       throw SemanticError(.generic("function return type cannot contain borrowed `ref` / `ref mutable` types: '\(returnType)'"), span: currentSpan)
     }
