@@ -37,80 +37,78 @@ private let show_version(): Void = {
     println("koral-cat 1.0.0");
 };
 
-given Config: CliCommand {
-    public cli_spec(): CliSpec[Config] =
-        CliSpec[Config].command(
-            "cat",
-            create = () => Config(
-                FormatOptions(false, false, false, false, false, false),
-                List[String].new(),
-                false,
-            ),
-        ).with_help("Concatenate files to standard output. Use - for standard input.").flag(
-            "number",
-            short = "n",
-            apply = (config) => {
-                config.format_options.number_lines = true;
-                return Result[Config].Ok(config);
-            },
-        ).flag(
-            "number-nonblank",
-            short = "b",
-            apply = (config) => {
-                config.format_options.number_nonblank = true;
-                config.format_options.number_lines = false;
-                return Result[Config].Ok(config);
-            },
-        ).flag(
-            "squeeze-blank",
-            short = "s",
-            apply = (config) => {
-                config.format_options.squeeze_blank = true;
-                return Result[Config].Ok(config);
-            },
-        ).flag(
-            "show-ends",
-            short = "E",
-            apply = (config) => {
-                config.format_options.show_ends = true;
-                return Result[Config].Ok(config);
-            },
-        ).flag(
-            "show-tabs",
-            short = "T",
-            apply = (config) => {
-                config.format_options.show_tabs = true;
-                return Result[Config].Ok(config);
-            },
-        ).flag(
-            "show-nonprinting",
-            short = "v",
-            apply = (config) => {
-                config.format_options.show_nonprinting = true;
-                return Result[Config].Ok(config);
-            },
-        ).flag(
-            "show-all",
-            short = "A",
-            apply = (config) => {
-                config.format_options.show_ends = true;
-                config.format_options.show_tabs = true;
-                config.format_options.show_nonprinting = true;
-                return Result[Config].Ok(config);
-            },
-        ).flag(
-            "version",
-            apply = (config) => Result[Config].Ok(
-                Config(config.format_options, config.input_files, true),
-            ),
-        ).argument_config(
-            CliArgumentConfig.new("file").with_repeatable(),
-            apply = (config, token) => {
-                config.input_files.push(token);
-                return Result[Config].Ok(config);
-            },
-        );
-};
+private let config_cli_spec(): CliSpec[Config] =
+    CliSpec[Config].command(
+        "cat",
+        create = () => Config(
+            FormatOptions(false, false, false, false, false, false),
+            List[String].new(),
+            false,
+        ),
+    ).with_help("Concatenate files to standard output. Use - for standard input.").flag(
+        "number",
+        short = "n",
+        apply = (config) => {
+            config.format_options.number_lines = true;
+            return Result[Config].Ok(config);
+        },
+    ).flag(
+        "number-nonblank",
+        short = "b",
+        apply = (config) => {
+            config.format_options.number_nonblank = true;
+            config.format_options.number_lines = false;
+            return Result[Config].Ok(config);
+        },
+    ).flag(
+        "squeeze-blank",
+        short = "s",
+        apply = (config) => {
+            config.format_options.squeeze_blank = true;
+            return Result[Config].Ok(config);
+        },
+    ).flag(
+        "show-ends",
+        short = "E",
+        apply = (config) => {
+            config.format_options.show_ends = true;
+            return Result[Config].Ok(config);
+        },
+    ).flag(
+        "show-tabs",
+        short = "T",
+        apply = (config) => {
+            config.format_options.show_tabs = true;
+            return Result[Config].Ok(config);
+        },
+    ).flag(
+        "show-nonprinting",
+        short = "v",
+        apply = (config) => {
+            config.format_options.show_nonprinting = true;
+            return Result[Config].Ok(config);
+        },
+    ).flag(
+        "show-all",
+        short = "A",
+        apply = (config) => {
+            config.format_options.show_ends = true;
+            config.format_options.show_tabs = true;
+            config.format_options.show_nonprinting = true;
+            return Result[Config].Ok(config);
+        },
+    ).flag(
+        "version",
+        apply = (config) => Result[Config].Ok(
+            Config(config.format_options, config.input_files, true),
+        ),
+    ).argument_config(
+        CliArgumentConfig.new("file").with_repeatable(),
+        apply = (config, token) => {
+            config.input_files.push(token);
+            return Result[Config].Ok(config);
+        },
+    );
 
 // ============================================================================
 // Formatting
@@ -265,7 +263,8 @@ private let process_all_inputs(sources: List[InputSource], formatter: Formatter)
 // ============================================================================
 
 public let main(): Int = {
-    let config = Config.parse_cli(args()) or let error in {
+    let parser = CliParser.from_spec(config_cli_spec()).unwrap();
+    let config = parser.parse(args()) or let error in {
         if error is CliHelp then {
             println(error.message());
             return 0;

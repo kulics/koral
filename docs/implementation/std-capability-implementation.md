@@ -565,18 +565,19 @@ API-1 生成页为：
 
 `std/cli` 使用 reducer 风格的公开模型：
 
-- `CliCommand.cli_spec()` 是命令 factory；
 - `CliSpec[T]` 通过 `flag` / `option` / `argument` 和 `subspec` 组装完整 schema；
+- `subspec(child_spec, wrap)` 直接接收 child `CliSpec`，不要求结果类型实现
+  command trait；
 - 常用声明使用 `short` / `help` 默认参数；需要 repeatable、required、
   trailing 等配置时使用 `CliFlagConfig` / `CliOptionConfig` /
   `CliArgumentConfig` 对应的 `*_config` 入口，配置值方法统一使用 `with_*`；
-- `CliSpec[T].try_to_parser()` 验证并深拷贝 schema 后创建独立的
+- `CliParser.from_spec(spec)` 验证并深拷贝 schema 后创建独立的
   `CliParser[T]`，其 item/subcommand metadata 不随原 `CliSpec` 后续变更；
 - `CliParser[T]` 直接持有 immutable frozen snapshot，不再额外包装内部
   `CliParserSpec`；同时保留 `parse`/`help` 的可复用入口；
 - 每次 occurrence 调用 `apply: (T, token) -> Result[T]` 生成下一状态；
-- `CliParser[T].parse(args())` 和 `T.parse_cli(args())` 直接返回 `Result[T]`；
-  `T.parse_cli_or_exit(args())` 额外处理错误并退出，供应用入口减少样板代码；
+- `CliParser[T].parse(args())` 直接返回 `Result[T]`；
+  `parse_or_exit(args())` 额外处理错误并退出，供应用入口减少样板代码；
 - `CliHelp` 与 `CliError` 都走 `Result.Error`，后者通过 `CliErrorKind`
   提供稳定分类。
 

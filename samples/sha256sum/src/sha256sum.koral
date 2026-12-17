@@ -41,32 +41,31 @@ private let show_version(): Void = {
 
 private type SumCommand(files: List[String], version: Bool);
 
-given SumCommand: CliCommand {
-    public cli_spec(): CliSpec[SumCommand] =
-        CliSpec[SumCommand].command(
-            "sha256sum",
-            create = () => SumCommand(List[String].new(), false),
-        ).with_help("Print SHA-256 checksums of each file").flag(
-            "version",
-            short = "v",
-            apply = (command) => Result[SumCommand].Ok(SumCommand(command.files, true)),
-        ).argument_config(
-            CliArgumentConfig.new("file").with_repeatable(),
-            apply = (command, token) => {
-                if token == "-" then {
-                    return Result[SumCommand].Error(
-                        "this sample does not treat '-' as stdin",
-                    );
-                };
-                let files = command.files.clone();
-                files.push(token);
-                return Result[SumCommand].Ok(SumCommand(files, command.version));
-            },
-        );
-};
+private let sum_command_spec(): CliSpec[SumCommand] =
+    CliSpec[SumCommand].command(
+        "sha256sum",
+        create = () => SumCommand(List[String].new(), false),
+    ).with_help("Print SHA-256 checksums of each file").flag(
+        "version",
+        short = "v",
+        apply = (command) => Result[SumCommand].Ok(SumCommand(command.files, true)),
+    ).argument_config(
+        CliArgumentConfig.new("file").with_repeatable(),
+        apply = (command, token) => {
+            if token == "-" then {
+                return Result[SumCommand].Error(
+                    "this sample does not treat '-' as stdin",
+                );
+            };
+            let files = command.files.clone();
+            files.push(token);
+            return Result[SumCommand].Ok(SumCommand(files, command.version));
+        },
+    );
 
 public let main(): Int = {
-    let command = SumCommand.parse_cli(args()) or let error in {
+    let parser = CliParser.from_spec(sum_command_spec()).unwrap();
+    let command = parser.parse(args()) or let error in {
         if error is CliHelp then {
             println(error.message());
             return 0;

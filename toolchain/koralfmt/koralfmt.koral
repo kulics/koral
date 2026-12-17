@@ -15,29 +15,28 @@ using "std/os" { ... };
 
 type FmtCommand(check: Bool, files: List[String]);
 
-given FmtCommand: CliCommand {
-    public cli_spec(): CliSpec[FmtCommand] =
-        CliSpec[FmtCommand].command(
-            "koral-fmt",
-            create = () => FmtCommand(false, List[String].new()),
-        ).with_help("Format Koral source files.").flag(
-            "check",
-            help = "Check if files are formatted",
-            apply = (command) => Result[FmtCommand].Ok(FmtCommand(true, command.files)),
-        ).argument_config(
-            CliArgumentConfig.new("file").with_repeatable().with_required().with_help(
-                "Koral source files",
-            ),
-            apply = (command, token) => {
-                let files = command.files.clone();
-                files.push(token);
-                return Result[FmtCommand].Ok(FmtCommand(command.check, files));
-            },
-        );
-};
+private let fmt_command_spec(): CliSpec[FmtCommand] =
+    CliSpec[FmtCommand].command(
+        "koral-fmt",
+        create = () => FmtCommand(false, List[String].new()),
+    ).with_help("Format Koral source files.").flag(
+        "check",
+        help = "Check if files are formatted",
+        apply = (command) => Result[FmtCommand].Ok(FmtCommand(true, command.files)),
+    ).argument_config(
+        CliArgumentConfig.new("file").with_repeatable().with_required().with_help(
+            "Koral source files",
+        ),
+        apply = (command, token) => {
+            let files = command.files.clone();
+            files.push(token);
+            return Result[FmtCommand].Ok(FmtCommand(command.check, files));
+        },
+    );
 
 let main(): Void = {
-    let command = FmtCommand.parse_cli_or_exit(args());
+    let parser = CliParser.from_spec(fmt_command_spec()).unwrap();
+    let command = parser.parse_or_exit(args());
     let check_mode = command.check;
 
     let mutable had_error = false;

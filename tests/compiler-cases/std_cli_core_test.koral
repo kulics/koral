@@ -15,130 +15,128 @@ type DemoCli(
     files: List[String],
 );
 
-given DemoCli: CliCommand {
-    public cli_spec(): CliSpec[DemoCli] =
-        CliSpec[DemoCli].command(
-            "tool",
-            create = () => DemoCli(
-                false,
-                false,
-                false,
-                0,
-                List[String].new(),
-                "",
-                List[String].new(),
+private let demo_cli_spec(): CliSpec[DemoCli] =
+    CliSpec[DemoCli].command(
+        "tool",
+        create = () => DemoCli(
+            false,
+            false,
+            false,
+            0,
+            List[String].new(),
+            "",
+            List[String].new(),
+        ),
+    ).flag(
+        "line-number",
+        short = "n",
+        apply = (value) => Result[DemoCli].Ok(
+            DemoCli(
+                true,
+                value.verbose,
+                value.lambda,
+                value.count,
+                value.patterns,
+                value.pattern,
+                value.files,
             ),
-        ).flag(
-            "line-number",
-            short = "n",
-            apply = (value) => Result[DemoCli].Ok(
+        ),
+    ).flag(
+        "verbose",
+        short = "v",
+        apply = (value) => Result[DemoCli].Ok(
+            DemoCli(
+                value.line_number,
+                true,
+                value.lambda,
+                value.count,
+                value.patterns,
+                value.pattern,
+                value.files,
+            ),
+        ),
+    ).flag(
+        "lambda",
+        short = "λ",
+        apply = (value) => Result[DemoCli].Ok(
+            DemoCli(
+                value.line_number,
+                value.verbose,
+                true,
+                value.count,
+                value.patterns,
+                value.pattern,
+                value.files,
+            ),
+        ),
+    ).option(
+        "count",
+        short = "C",
+        apply = (value, token) => when Int.parse(token) in {
+            .Ok(count) then Result[DemoCli].Ok(
                 DemoCli(
-                    true,
+                    value.line_number,
                     value.verbose,
                     value.lambda,
-                    value.count,
+                    count,
                     value.patterns,
                     value.pattern,
                     value.files,
                 ),
             ),
-        ).flag(
-            "verbose",
-            short = "v",
-            apply = (value) => Result[DemoCli].Ok(
-                DemoCli(
-                    value.line_number,
-                    true,
-                    value.lambda,
-                    value.count,
-                    value.patterns,
-                    value.pattern,
-                    value.files,
-                ),
-            ),
-        ).flag(
-            "lambda",
-            short = "λ",
-            apply = (value) => Result[DemoCli].Ok(
+            .Error(error) then Result[DemoCli].Error(error),
+        },
+    ).option_config(
+        CliOptionConfig.new("regexp").with_short('e').with_repeatable(),
+        apply = (value, token) => {
+            let patterns = value.patterns.clone();
+            patterns.push(token);
+            return Result[DemoCli].Ok(
                 DemoCli(
                     value.line_number,
                     value.verbose,
-                    true,
+                    value.lambda,
                     value.count,
-                    value.patterns,
+                    patterns,
                     value.pattern,
                     value.files,
                 ),
+            );
+        },
+    ).argument(
+        "pattern",
+        apply = (value, token) => Result[DemoCli].Ok(
+            DemoCli(
+                value.line_number,
+                value.verbose,
+                value.lambda,
+                value.count,
+                value.patterns,
+                token,
+                value.files,
             ),
-        ).option(
-            "count",
-            short = "C",
-            apply = (value, token) => when Int.parse(token) in {
-                .Ok(count) then Result[DemoCli].Ok(
-                    DemoCli(
-                        value.line_number,
-                        value.verbose,
-                        value.lambda,
-                        count,
-                        value.patterns,
-                        value.pattern,
-                        value.files,
-                    ),
-                ),
-                .Error(error) then Result[DemoCli].Error(error),
-            },
-        ).option_config(
-            CliOptionConfig.new("regexp").with_short('e').with_repeatable(),
-            apply = (value, token) => {
-                let patterns = value.patterns.clone();
-                patterns.push(token);
-                return Result[DemoCli].Ok(
-                    DemoCli(
-                        value.line_number,
-                        value.verbose,
-                        value.lambda,
-                        value.count,
-                        patterns,
-                        value.pattern,
-                        value.files,
-                    ),
-                );
-            },
-        ).argument(
-            "pattern",
-            apply = (value, token) => Result[DemoCli].Ok(
+        ),
+    ).argument_config(
+        CliArgumentConfig.new("file").with_repeatable(),
+        apply = (value, token) => {
+            let files = value.files.clone();
+            files.push(token);
+            return Result[DemoCli].Ok(
                 DemoCli(
                     value.line_number,
                     value.verbose,
                     value.lambda,
                     value.count,
                     value.patterns,
-                    token,
-                    value.files,
+                    value.pattern,
+                    files,
                 ),
-            ),
-        ).argument_config(
-            CliArgumentConfig.new("file").with_repeatable(),
-            apply = (value, token) => {
-                let files = value.files.clone();
-                files.push(token);
-                return Result[DemoCli].Ok(
-                    DemoCli(
-                        value.line_number,
-                        value.verbose,
-                        value.lambda,
-                        value.count,
-                        value.patterns,
-                        value.pattern,
-                        files,
-                    ),
-                );
-            },
-        );
-};
+            );
+        },
+    );
 
 private let expect_error_kind(argv: List[String], expected: String): Void = {
-    when DemoCli.parse_cli(argv) in {
+    when CliParser.from_spec(demo_cli_spec()).unwrap().parse(argv) in {
         .Ok(_) then panic("expected parse error"),
         .Error(error) then {
             if error is cli_error: CliError then {
@@ -176,91 +174,80 @@ private let expect_invalid_spec[T: Any](
 
 type BuildCli(release: Bool);
 
-given BuildCli: CliCommand {
-    public cli_spec(): CliSpec[BuildCli] =
-        CliSpec[BuildCli].command("build", create = () => BuildCli(false)).flag(
-            "release",
-            short = "r",
-            apply = (_) => Result[BuildCli].Ok(BuildCli(true)),
-        );
-};
+private let build_cli_spec(): CliSpec[BuildCli] =
+    CliSpec[BuildCli].command("build", create = () => BuildCli(false)).flag(
+        "release",
+        short = "r",
+        apply = (_) => Result[BuildCli].Ok(BuildCli(true)),
+    );
 
 type GroupCli(command: BuildCli);
 
-given GroupCli: CliCommand {
-    public cli_spec(): CliSpec[GroupCli] =
-        CliSpec[GroupCli].group("group").with_version("group 1.2.3").subspec[BuildCli](
-            (command) => GroupCli(command),
-        );
-};
+private let group_cli_spec(): CliSpec[GroupCli] =
+    CliSpec[GroupCli].group("group").with_version("group 1.2.3").subspec(
+        build_cli_spec(),
+        (command) => GroupCli(command),
+    );
 
 type RootCli {
     None(),
     Build(command: BuildCli, verbose: Bool),
 };
 
-given RootCli: CliCommand {
-    public cli_spec(): CliSpec[RootCli] =
-        CliSpec[RootCli].command("root", create = () => RootCli.None()).flag(
-            "verbose",
-            apply = (value) => when value in {
-                .Build(command, _) then Result[RootCli].Ok(RootCli.Build(command, true)),
-                .None() then Result[RootCli].Ok(RootCli.None()),
-            },
-        ).subspec[BuildCli]((command) => RootCli.Build(command, false));
-};
+private let root_cli_spec(): CliSpec[RootCli] =
+    CliSpec[RootCli].command("root", create = () => RootCli.None()).flag(
+        "verbose",
+        apply = (value) => when value in {
+            .Build(command, _) then Result[RootCli].Ok(RootCli.Build(command, true)),
+            .None() then Result[RootCli].Ok(RootCli.None()),
+        },
+    ).subspec(build_cli_spec(), (command) => RootCli.Build(command, false));
 
 type TrailingCli(files: List[String], arguments: List[String]);
 
-given TrailingCli: CliCommand {
-    public cli_spec(): CliSpec[TrailingCli] =
-        CliSpec[TrailingCli].command(
-            "trailing",
-            create = () => TrailingCli(List[String].new(), List[String].new()),
-        ).argument_config(
-            CliArgumentConfig.new("file").with_repeatable(),
-            apply = (value, token) => {
-                let files = value.files.clone();
-                files.push(token);
-                return Result[TrailingCli].Ok(TrailingCli(files, value.arguments));
-            },
-        ).argument_config(
-            CliArgumentConfig.new("argument").with_repeatable().with_required().with_trailing(
-            ),
-            apply = (value, token) => {
-                let arguments = value.arguments.clone();
-                arguments.push(token);
-                return Result[TrailingCli].Ok(TrailingCli(value.files, arguments));
-            },
-        );
-};
+private let trailing_cli_spec(): CliSpec[TrailingCli] =
+    CliSpec[TrailingCli].command(
+        "trailing",
+        create = () => TrailingCli(List[String].new(), List[String].new()),
+    ).argument_config(
+        CliArgumentConfig.new("file").with_repeatable(),
+        apply = (value, token) => {
+            let files = value.files.clone();
+            files.push(token);
+            return Result[TrailingCli].Ok(TrailingCli(files, value.arguments));
+        },
+    ).argument_config(
+        CliArgumentConfig.new("argument").with_repeatable().with_required().with_trailing(
+        ),
+        apply = (value, token) => {
+            let arguments = value.arguments.clone();
+            arguments.push(token);
+            return Result[TrailingCli].Ok(TrailingCli(value.files, arguments));
+        },
+    );
 
 type FixedTrailingCli(files: List[String], argument: String);
 
-given FixedTrailingCli: CliCommand {
-    public cli_spec(): CliSpec[FixedTrailingCli] =
-        CliSpec[FixedTrailingCli].command(
-            "fixed-trailing",
-            create = () => FixedTrailingCli(List[String].new(), ""),
-        ).argument_config(
-            CliArgumentConfig.new("file").with_repeatable(),
-            apply = (value, token) => {
-                let files = value.files.clone();
-                files.push(token);
-                return Result[FixedTrailingCli].Ok(
-                    FixedTrailingCli(files, value.argument),
-                );
-            },
-        ).argument_config(
-            CliArgumentConfig.new("argument").with_required().with_trailing(),
-            apply = (value, token) => Result[FixedTrailingCli].Ok(
-                FixedTrailingCli(value.files, token),
-            ),
-        );
-};
+private let fixed_trailing_cli_spec(): CliSpec[FixedTrailingCli] =
+    CliSpec[FixedTrailingCli].command(
+        "fixed-trailing",
+        create = () => FixedTrailingCli(List[String].new(), ""),
+    ).argument_config(
+        CliArgumentConfig.new("file").with_repeatable(),
+        apply = (value, token) => {
+            let files = value.files.clone();
+            files.push(token);
+            return Result[FixedTrailingCli].Ok(FixedTrailingCli(files, value.argument));
+        },
+    ).argument_config(
+        CliArgumentConfig.new("argument").with_required().with_trailing(),
+        apply = (value, token) => Result[FixedTrailingCli].Ok(
+            FixedTrailingCli(value.files, token),
+        ),
+    );
 
 let main(): Int = {
-    let parsed = DemoCli.parse_cli(
+    let parsed = CliParser.from_spec(demo_cli_spec()).unwrap().parse(
         ["tool", "-nvλC2", "-e", "alpha", "-ebeta", "needle", "--", "-file"],
     ) or let error in panic(error.message());
     assert(parsed.line_number and parsed.verbose and parsed.lambda, "flags");
@@ -269,15 +256,15 @@ let main(): Int = {
     assert(parsed.pattern == "needle", "positional");
     assert(parsed.files == ["-file"], "end of options");
 
-    let long = DemoCli.parse_cli(["tool", "--count=7", "needle"]) or let error in panic(
-        error.message(),
-    );
+    let long = CliParser.from_spec(demo_cli_spec()).unwrap().parse(
+        ["tool", "--count=7", "needle"],
+    ) or let error in panic(error.message());
     assert(long.count == 7, "long equals value");
 
     expect_error_kind(["tool", "--wat", "needle"], "unknown-option");
     expect_error_kind(["tool", "--count"], "missing-value");
     expect_error_kind(["tool", "--count=nope", "needle"], "invalid-value");
-    when DemoCli.parse_cli(["tool", "-z", "needle"]) in {
+    when CliParser.from_spec(demo_cli_spec()).unwrap().parse(["tool", "-z", "needle"]) in {
         .Error(error) then {
             if error is cli_error: CliError then {
                 assert(cli_error.position().unwrap() == 1, "short error position");
@@ -288,7 +275,9 @@ let main(): Int = {
         .Ok(_) then panic("expected unknown short option"),
     };
 
-    when RootCli.parse_cli(["root", "--verbose", "build", "--release"]) in {
+    when CliParser.from_spec(root_cli_spec()).unwrap().parse(
+        ["root", "--verbose", "build", "--release"],
+    ) in {
         .Ok(root) then when root in {
             .Build(command, verbose) then assert(
                 command.release and verbose,
@@ -298,7 +287,7 @@ let main(): Int = {
         },
         .Error(error) then panic(error.message()),
     };
-    when RootCli.parse_cli(["root", "--"]) in {
+    when CliParser.from_spec(root_cli_spec()).unwrap().parse(["root", "--"]) in {
         .Error(error) then {
             if error is cli_error: CliError then {
                 assert(cli_error.kind() is .MissingCommand(), "missing command");
@@ -308,29 +297,33 @@ let main(): Int = {
         },
         .Ok(_) then panic("expected missing command"),
     };
-    when RootCli.parse_cli(["root", "build", "--help"]) in {
+    when CliParser.from_spec(root_cli_spec()).unwrap().parse(
+        ["root", "build", "--help"],
+    ) in {
         .Error(error) then {
             assert(error is CliHelp, "help error type");
             assert(error.message().starts_with("Usage: root build"), "subspec help");
         },
         .Ok(_) then panic("expected help"),
     };
-    when GroupCli.parse_cli(["group", "--version"]) in {
+    when CliParser.from_spec(group_cli_spec()).unwrap().parse(["group", "--version"]) in {
         .Ok(_) then panic("expected group version control flow"),
         .Error(error) then {
             assert(error is CliVersion, "version control type");
             assert(error.message() == "group 1.2.3", "version text");
         },
     };
-    when GroupCli.parse_cli(["group", "-V"]) in {
+    when CliParser.from_spec(group_cli_spec()).unwrap().parse(["group", "-V"]) in {
         .Ok(_) then panic("expected short group version control flow"),
         .Error(error) then assert(error is CliVersion, "short version control type"),
     };
-    when GroupCli.parse_cli(["group", "build", "--release"]) in {
+    when CliParser.from_spec(group_cli_spec()).unwrap().parse(
+        ["group", "build", "--release"],
+    ) in {
         .Ok(group) then assert(group.command.release, "group dispatches child command"),
         .Error(error) then panic(error.message()),
     };
-    when GroupCli.parse_cli(["group"]) in {
+    when CliParser.from_spec(group_cli_spec()).unwrap().parse(["group"]) in {
         .Ok(_) then panic("group unexpectedly fabricated a root value"),
         .Error(error) then if error is cli_error: CliError then {
             assert(cli_error.kind() is .MissingCommand(), "group requires a command");
@@ -338,26 +331,28 @@ let main(): Int = {
             panic("expected missing-command error");
         },
     };
-    let trailing = TrailingCli.parse_cli(["trailing", "file", "--", "arg"]) or let error in panic(
-        error.message(),
-    );
+    let trailing = CliParser.from_spec(trailing_cli_spec()).unwrap().parse(
+        ["trailing", "file", "--", "arg"],
+    ) or let error in panic(error.message());
     assert(trailing.files == ["file"], "normal repeatable before trailing");
     assert(trailing.arguments == ["arg"], "trailing repeatable");
-    let fixed = FixedTrailingCli.parse_cli(["fixed-trailing", "file", "--", "arg"]) or let error in panic(
-        error.message(),
-    );
+    let fixed = CliParser.from_spec(fixed_trailing_cli_spec()).unwrap().parse(
+        ["fixed-trailing", "file", "--", "arg"],
+    ) or let error in panic(error.message());
     assert(fixed.files == ["file"] and fixed.argument == "arg", "fixed trailing");
 
-    let void_parser = CliSpec[Void].command("void", create = () => {}).flag(
-        "ok",
-        apply = (value) => Result[Void].Ok(value),
-    ).try_to_parser().unwrap();
+    let void_parser = CliParser.from_spec(
+        CliSpec[Void].command("void", create = () => {}).flag(
+            "ok",
+            apply = (value) => Result[Void].Ok(value),
+        ),
+    ).unwrap();
     let _ = void_parser.parse(["void", "--ok"]) or let error in panic(error.message());
 
     let mutable_spec = CliSpec[Bool].command("frozen", create = () => false).with_help(
         "original help",
     ).flag("before", apply = (_) => Result[Bool].Ok(true));
-    let frozen_parser = mutable_spec.try_to_parser().unwrap();
+    let frozen_parser = CliParser.from_spec(mutable_spec).unwrap();
     let _ = mutable_spec.with_help("mutated help").flag(
         "after",
         apply = (_) => Result[Bool].Ok(true),
@@ -379,60 +374,75 @@ let main(): Int = {
     };
 
     expect_invalid_spec(
-        CliSpec[Void].command("", create = () => {}).try_to_parser(),
+        CliParser.from_spec(CliSpec[Void].command("", create = () => {})),
         "command name cannot be empty",
     );
     expect_invalid_spec(
-        CliSpec[Void].group("empty-group").try_to_parser(),
+        CliParser.from_spec(CliSpec[Void].group("empty-group")),
         "at least one subcommand is required",
     );
     expect_invalid_spec(
-        CliSpec[Void].command("duplicate-long", create = () => {}).flag(
-            "same",
-            apply = (value) => Result[Void].Ok(value),
-        ).flag("same", apply = (value) => Result[Void].Ok(value)).try_to_parser(),
+        CliParser.from_spec(
+            CliSpec[Void].command("duplicate-long", create = () => {}).flag(
+                "same",
+                apply = (value) => Result[Void].Ok(value),
+            ).flag("same", apply = (value) => Result[Void].Ok(value)),
+        ),
         "duplicate long option",
     );
     expect_invalid_spec(
-        CliSpec[Void].command("version-collision", create = () => {}).with_version(
-            "1.0",
-        ).flag("version", apply = (value) => Result[Void].Ok(value)).try_to_parser(),
+        CliParser.from_spec(
+            CliSpec[Void].command("version-collision", create = () => {}).with_version(
+                "1.0",
+            ).flag("version", apply = (value) => Result[Void].Ok(value)),
+        ),
         "built-in version",
     );
     expect_invalid_spec(
-        CliSpec[Void].command("duplicate-short", create = () => {}).flag(
-            "first",
-            short = "x",
-            apply = (value) => Result[Void].Ok(value),
-        ).flag("second", short = "x", apply = (value) => Result[Void].Ok(value)).try_to_parser(
+        CliParser.from_spec(
+            CliSpec[Void].command("duplicate-short", create = () => {}).flag(
+                "first",
+                short = "x",
+                apply = (value) => Result[Void].Ok(value),
+            ).flag("second", short = "x", apply = (value) => Result[Void].Ok(value)),
         ),
         "duplicate short option",
     );
     expect_invalid_spec(
-        CliSpec[Void].command("bad-positionals", create = () => {}).argument_config(
-            CliArgumentConfig.new("many").with_repeatable(),
-            apply = (value, _) => Result[Void].Ok(value),
-        ).argument("later", apply = (value, _) => Result[Void].Ok(value)).try_to_parser(),
+        CliParser.from_spec(
+            CliSpec[Void].command("bad-positionals", create = () => {}).argument_config(
+                CliArgumentConfig.new("many").with_repeatable(),
+                apply = (value, _) => Result[Void].Ok(value),
+            ).argument("later", apply = (value, _) => Result[Void].Ok(value)),
+        ),
         "positional argument follows repeatable argument",
     );
     expect_invalid_spec(
-        CliSpec[RootCli].command("duplicate-subcommand", create = () => RootCli.None()).subspec[BuildCli](
-            (command) => RootCli.Build(command, false),
-        ).subspec[BuildCli]((command) => RootCli.Build(command, false)).try_to_parser(),
+        CliParser.from_spec(
+            CliSpec[RootCli].command(
+                "duplicate-subcommand",
+                create = () => RootCli.None(),
+            ).subspec(build_cli_spec(), (command) => RootCli.Build(command, false)).subspec(
+                build_cli_spec(),
+                (command) => RootCli.Build(command, false),
+            ),
+        ),
         "duplicate or conflicting subcommand",
     );
 
     let reducer_started = AtomicBool.new(false);
     let cancelled_parse = spawn_parallel_task(
         () => {
-            let parser = CliSpec[Void].command("cancel", create = () => {}).flag(
-                "wait",
-                apply = (value) => {
-                    reducer_started.store(true);
-                    sleep(5s) or return;
-                    return Result[Void].Ok(value);
-                },
-            ).try_to_parser().unwrap();
+            let parser = CliParser.from_spec(
+                CliSpec[Void].command("cancel", create = () => {}).flag(
+                    "wait",
+                    apply = (value) => {
+                        reducer_started.store(true);
+                        sleep(5s) or return;
+                        return Result[Void].Ok(value);
+                    },
+                ),
+            ).unwrap();
             when parser.parse(["cancel", "--wait"]) in {
                 .Ok(_) then false,
                 .Error(error) then if error is concrete: CliError then {

@@ -1,10 +1,4 @@
 using "std" { ... };
-/// A command type that can describe how its command-line syntax is parsed.
-public trait CliCommand {
-    /// Build the complete CLI schema for this command type.
-    cli_spec(): CliSpec[Self];
-};
-
 /// Fully configured schema for a boolean flag.
 public type mutable CliFlagConfig(
     protected long: String,
@@ -196,13 +190,13 @@ protected let freeze_cli_item[T: Any](item: CliSpecItem[T]): CliSpecItem[T] = wh
     ),
 };
 
-protected let freeze_cli_subspec[C: CliCommand, T: Any](
+protected let freeze_cli_subspec[C: Any, T: Any](
     child_spec: CliSpec[C],
     wrap: (C) -> T,
 ): Result[CliSubspec[T]] = {
     let child_name = child_spec.state.name.clone();
     let child_help = child_spec.state.help.clone();
-    let child_parser = child_spec.try_to_parser() or return;
+    let child_parser = CliParser.from_spec(child_spec) or return;
     let parse_child = (argv: List[String], path: List[String], start: Int) => when child_parser.parse_from(
         argv,
         path,
@@ -509,8 +503,7 @@ given[T: Any] CliSpec[T] {
     };
 
     /// Add a command spec and lift its parsed result into this spec's T.
-    public subspec[C: CliCommand](self, wrap: (C) -> T): CliSpec[T] = {
-        let child_spec = C.cli_spec();
+    public subspec[C: Any](self, child_spec: CliSpec[C], wrap: (C) -> T): CliSpec[T] = {
         let child_name = child_spec.state.name.clone();
         let child_help = child_spec.state.help.clone();
         let freeze_child: () -> Result[CliSubspec[T]] = () => freeze_cli_subspec(
@@ -521,32 +514,6 @@ given[T: Any] CliSpec[T] {
             CliSpecSubspec[T](child_name, child_help, freeze_child),
         );
         return self;
-    };
-
-    /// Validate and freeze the schema into an independent parser snapshot.
-    public try_to_parser(self): Result[CliParser[T]] = {
-        let _ = validate_cli_spec(self) or return;
-
-        let mutable items = List[CliSpecItem[T]].new();
-        for item in self.state.items then {
-            items.push(freeze_cli_item(item));
-        };
-        let mutable subspecs = List[CliSubspec[T]].new();
-        for child in self.state.subspecs then {
-            let frozen_child = child.freeze() or return;
-            subspecs.push(frozen_child);
-        };
-
-        return Result[CliParser[T]].Ok(
-            CliParser[T](
-                self.state.name.clone(),
-                self.state.help.clone(),
-                self.state.version,
-                self.state.create,
-                items.into_frozen_list(),
-                subspecs.into_frozen_list(),
-            ),
-        );
     };
 };
 

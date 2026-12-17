@@ -491,7 +491,7 @@ Koral 走值侧学派：式样是字符串不是对象，与 `to_string`/`parse`
 - listener 类型包含完整 socket 语义名：`TcpSocketListener` /
   `UnixSocketListener` / `WebSocketListener`。API 不用只剩 `Listener` 的歧义名。
 - concrete type 的 associated function 通过类型静态调用，例如
-  `Sha256.digest(...)`、`GroupCli.parse_cli(...)`、`WebSocket.connect(...)`。
+  `Sha256.digest(...)`、`CliParser.from_spec(...)`、`WebSocket.connect(...)`。
   `Self.associated()` 只在 generic 或 trait extension body 内表示当前实现类型；
   trait 名本身不能作为 static receiver。
 

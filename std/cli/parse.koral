@@ -165,6 +165,32 @@ protected let parse_spec[T: Any](
 
 /// Parse and reduce complete command-line argv into T.
 given[T: Any] CliParser[T] {
+    /// Validate and freeze a mutable command schema into an independent parser.
+    public from_spec(spec: CliSpec[T]): Result[CliParser[T]] = {
+        let _ = validate_cli_spec(spec) or return;
+
+        let mutable items = List[CliSpecItem[T]].new();
+        for item in spec.state.items then {
+            items.push(freeze_cli_item(item));
+        };
+        let mutable subspecs = List[CliSubspec[T]].new();
+        for child in spec.state.subspecs then {
+            let frozen_child = child.freeze() or return;
+            subspecs.push(frozen_child);
+        };
+
+        return Result[CliParser[T]].Ok(
+            CliParser[T](
+                spec.state.name.clone(),
+                spec.state.help.clone(),
+                spec.state.version,
+                spec.state.create,
+                items.into_frozen_list(),
+                subspecs.into_frozen_list(),
+            ),
+        );
+    };
+
     /// Parse argv including the program name at index zero.
     public parse(self, argv: List[String]): Result[T] = {
         let path = List[String].new();
@@ -182,36 +208,23 @@ given[T: Any] CliParser[T] {
 
     /// Render help without parsing, printing, or exiting.
     public help(self): String = render_help(self, [self.name]);
-};
-
-private let cli_parse[T: CliCommand](argv: List[String]): Result[T] = {
-    let parser = T.cli_spec().try_to_parser() or return;
-    return parser.parse(argv);
-};
-
-private let cli_parse_or_exit[T: CliCommand](argv: List[String]): T = {
-    return when cli_parse[T](argv) in {
-        .Ok(command) then command,
-        .Error(error) then {
-            if error is help: CliHelp then {
-                println(help.message());
-                exit(0);
-            };
-            if error is version: CliVersion then {
-                println(version.message());
-                exit(0);
-            };
-            eprintln("Error: \(error.message())");
-            exit(2);
-        },
-    };
-};
-
-/// Parse and exit convenience APIs for concrete CliCommand types.
-given CliCommand {
-    /// Freeze the concrete command schema and parse argv.
-    public parse_cli(argv: List[String]): Result[Self] = cli_parse[Self](argv);
 
     /// Parse argv, printing help/version or errors and exiting on control flow.
-    public parse_cli_or_exit(argv: List[String]): Self = cli_parse_or_exit[Self](argv);
+    public parse_or_exit(self, argv: List[String]): T = {
+        return when self.parse(argv) in {
+            .Ok(command) then command,
+            .Error(error) then {
+                if error is help: CliHelp then {
+                    println(help.message());
+                    exit(0);
+                };
+                if error is version: CliVersion then {
+                    println(version.message());
+                    exit(0);
+                };
+                eprintln("Error: \(error.message())");
+                exit(2);
+            },
+        };
+    };
 };

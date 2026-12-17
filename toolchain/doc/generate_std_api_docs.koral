@@ -41,27 +41,22 @@ using "./doc_files.koral";
 
 private type DocCommand(self_test: Bool, check_only: Bool);
 
-given DocCommand: CliCommand {
-    public cli_spec(): CliSpec[DocCommand] =
-        CliSpec[DocCommand].command("koral_doc", create = () => DocCommand(false, false)).with_help(
-            "Generate and verify standard library API documentation",
-        ).flag(
-            "self-test",
-            help = "Run the generator self-test",
-            apply = (command) => Result[DocCommand].Ok(
-                DocCommand(true, command.check_only),
-            ),
-        ).flag(
-            "check",
-            help = "Verify generated docs without changing them",
-            apply = (command) => Result[DocCommand].Ok(
-                DocCommand(command.self_test, true),
-            ),
-        );
-};
+private let doc_command_spec(): CliSpec[DocCommand] =
+    CliSpec[DocCommand].command("koral_doc", create = () => DocCommand(false, false)).with_help(
+        "Generate and verify standard library API documentation",
+    ).flag(
+        "self-test",
+        help = "Run the generator self-test",
+        apply = (command) => Result[DocCommand].Ok(DocCommand(true, command.check_only)),
+    ).flag(
+        "check",
+        help = "Verify generated docs without changing them",
+        apply = (command) => Result[DocCommand].Ok(DocCommand(command.self_test, true)),
+    );
 
 let main(): Void = {
-    let command = DocCommand.parse_cli_or_exit(args());
+    let parser = CliParser.from_spec(doc_command_spec()).unwrap();
+    let command = parser.parse_or_exit(args());
     if command.self_test then {
         run_self_test();
         return;
