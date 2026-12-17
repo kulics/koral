@@ -8504,6 +8504,12 @@ extension TypeChecker {
       }
     }
 
+    if visibleTraitInfo(typeName) != nil {
+      throw SemanticError(.generic(
+        "Trait '\(typeName)' cannot be used as a static call receiver; call the method through an implementing type"
+      ), span: currentSpan)
+    }
+
     if let rawType = currentScope.lookupType(typeName, sourceFile: currentSourceFile) {
       let canonicalType = canonicalizedTypeForStaticMemberLookup(rawType)
       switch canonicalType {
@@ -9143,11 +9149,8 @@ extension TypeChecker {
         for traitConstraint in bounds {
           let traitName = traitConstraint.baseName
           let methods = try flattenedTraitMethods(traitName)
-          if let sig = methods[methodName] {
-            if sig.parameters.first?.name == "self" {
-              continue
-            }
-            
+          if let sig = methods[methodName],
+             sig.parameters.first?.name != "self" {
             let traitInfo = visibleTraitInfo(traitName)
             // unsafe 契约准入（docs/design/unsafe-design.md §B1）：泛型参数上的
             // 静态需求调用按需求的 DefId 判标记。
@@ -9236,6 +9239,77 @@ extension TypeChecker {
               return .genericParameter(name: typeParam.name)
             }
             
+            return .staticMethodCall(
+              baseType: type,
+              methodName: methodName,
+              typeArgs: [],
+              methodTypeArgs: inferredMethodTypeArgs,
+              arguments: typedArguments,
+              type: returnType
+            )
+          }
+
+          let traitInfo = visibleTraitInfo(traitName)
+          let toolMethods = try flattenedTraitToolMethods(traitName)
+          let boundToolEntry = traitInfo.map {
+            try? traitToolMethod(forDefId: $0.defId, named: methodName)
+          } ?? nil
+          if let toolMethod = boundToolEntry?.method ?? toolMethods[methodName],
+             toolMethod.parameters.first?.name != "self" {
+            try requireUnsafeForCall(toolMethod.defId, name: methodName, span: currentSpan)
+            let expectedType = try expectedFunctionTypeForToolMethod(toolMethod, selfType: type)
+            guard case .function(let params, let returnType, _) = expectedType else {
+              throw SemanticError(.generic("Expected function type for static method"), span: currentSpan)
+            }
+
+            let toolMeta = callParamMeta(
+              from: toolMethod.parameters.map {
+                (name: $0.name, named: $0.named, defaultValue: $0.defaultValue)
+              },
+              argumentCount: params.count
+            )
+            let arguments = try planCallArgumentExpressions(
+              callArgs,
+              paramNames: toolMeta.names,
+              paramIsNamed: toolMeta.isNamed,
+              paramDefaults: toolMeta.defaults,
+              callDescription: methodName
+            )
+            if arguments.count != params.count {
+              throw SemanticError.invalidArgumentCount(
+                function: methodName,
+                expected: params.count,
+                got: arguments.count
+              )
+            }
+
+            var typedArguments: [TypedExpressionNode] = []
+            var methodTypeParamBindings: [String: Type] = [:]
+            for (arg, param) in zip(arguments, params) {
+              var typedArg = try inferTypedExpression(arg)
+              typedArg = try coerceLiteral(typedArg, to: param.type, span: arg.span)
+              if context.containsGenericParameter(param.type) {
+                if typedArg.type != .error && param.type != .error
+                  && !unifyTypes(param.type, typedArg.type, bindings: &methodTypeParamBindings) {
+                  throw SemanticError.typeMismatch(
+                    expected: param.type.description,
+                    got: typedArg.type.description
+                  )
+                }
+              } else if typedArg.type != .error && param.type != .error
+                && (typedArg.type != param.type || !sendableSlotsCompatible(typedArg.type, param.type)) {
+                throw SemanticError.typeMismatch(
+                  expected: param.type.description,
+                  got: typedArg.type.description
+                )
+              }
+              typedArguments.append(typedArg)
+            }
+
+            let inferredMethodTypeArgs: [Type] = toolMethod.typeParameters.map { typeParam in
+              methodTypeParamBindings[typeParam.name]
+                ?? .genericParameter(name: typeParam.name)
+            }
             return .staticMethodCall(
               baseType: type,
               methodName: methodName,

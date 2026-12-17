@@ -1455,6 +1455,9 @@ extension Parser {
     case .selfKeyword:
       try match(.selfKeyword)
       return .identifier("self", span: startSpan)
+    case .selfTypeKeyword:
+      try match(.selfTypeKeyword)
+      return .identifier("Self", span: startSpan)
     case .integer(let num):
       try match(.integer(num))
       return .integerLiteral(num, span: startSpan)
