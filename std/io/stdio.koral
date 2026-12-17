@@ -11,6 +11,12 @@ using "std" { ... };
 
 /// Read from a file descriptor (POSIX read wrapper, unbuffered)
 let unsafe foreign __koral_read(fd: Int32, buf: *UInt8, count: UInt): Int64;
+let unsafe foreign __koral_stdin_read_timed(
+    fd: Int32,
+    buf: *mutable UInt8,
+    count: UInt,
+    timeout_ms: Int64,
+): Int64;
 
 /// Write to a file descriptor (POSIX write wrapper, unbuffered)
 let unsafe foreign __koral_write(fd: Int32, buf: *UInt8, count: UInt): Int64;
@@ -45,6 +51,46 @@ given Stdin {
     public is_terminal(self): Bool = unsafe {
         __koral_isatty(self.handle) != 0
     };
+
+    /// Poll or wait at most `timeout` for one stdin read.
+    /// `Ok(None)` means no byte became available before the deadline.
+    public try_read(
+        self,
+        into: []mutable UInt8 =,
+        timeout: Duration = 0ms,
+    ): Result[Option[Int]] = {
+        if timeout.as_milliseconds() < 0 then {
+            return Result[Option[Int]].Error("stdin read timeout cannot be negative");
+        };
+        if into.count() == 0 then {
+            return Result[Option[Int]].Ok(Option[Int].Some(0));
+        };
+        check_cancellation() or return;
+        let timeout_ms = if timeout.as_milliseconds() == 0 and timeout != Duration.zero() then Int64(
+            1,
+        ) else timeout.as_milliseconds();
+        let count = unsafe {
+            __koral_stdin_read_timed(
+                self.handle,
+                into.elements(),
+                UInt(into.count()),
+                timeout_ms,
+            )
+        };
+        check_cancellation() or return;
+        if count == Int64(-2) then {
+            return Result[Option[Int]].Ok(Option[Int].None());
+        };
+        if count < 0 then {
+            return Result[Option[Int]].Error(
+                system_error_from_crt(
+                    operation = "read",
+                    subject = Option[String].Some("stdin"),
+                ),
+            );
+        };
+        return Result[Option[Int]].Ok(Option[Int].Some(Int(count)));
+    };
 };
 
 /// Implements `Reader` with unbuffered OS reads.
@@ -58,10 +104,16 @@ given Stdin: Reader {
         if end <= start then {
             return Result[Int].Ok(0);
         };
+        check_cancellation() or return;
         let n = unsafe {
-            let data_ptr = into.elements() + start;
-            __koral_read(self.handle, data_ptr, UInt(end - start))
+            __koral_stdin_read_timed(
+                self.handle,
+                into.elements() + start,
+                UInt(end - start),
+                Int64(-1),
+            )
         };
+        check_cancellation() or return;
         if n < 0 then {
             return Result[Int].Error(
                 system_error_from_crt(

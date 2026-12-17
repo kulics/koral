@@ -17,7 +17,7 @@ origin、known-scheme default port、RFC section 5 resolve 与结构比较。现
 percent/query helper 和 `UrlError` 保持兼容。
 
 URL 文本 component 保持 percent-escaped 形态；解码仍由现有显式 helper 完成。
-IPv6 IP literal 以 `std/net.IpAddr` 保存，只有序列化时输出 RFC 6874 的
+IPv6 IP literal 以 `std/ip.IpAddr` 保存，只有序列化时输出 RFC 6874 的
 zone `%25` 形式。测试覆盖 RFC 3986 section 5.4 normal/abnormal examples、
 IPv6 zone、端口错误、非法转义与双编译器回归。
 
@@ -243,7 +243,7 @@ manifest `c_sources` / `links` 只选择对应 host 的 shim；API 不暴露 bac
 shim 仅保存 native context、复制输入/输出并映射失败。`constant_time_equal`
 只对等长输入做固定次数 byte traversal，不分支于 byte 差异；长度本身不是秘密。
 
-`std/rand.secure_random()` 继续是唯一的标准安全随机入口；`std/crypto` 不
+`SecureRandomSource.new()` 继续是唯一的标准安全随机入口；`std/crypto` 不
 重复提供随机 API。本次把 `samples/sha256sum` 改成
 `Sha256.digest_from_reader` 的消费者，使样例只保留 CLI 与 file policy；旧的
 sample 内 SHA-256 compression 逻辑已移除。
@@ -351,7 +351,7 @@ Koral 在 handshake 成功时复制 ALPN 与 peer chain；复制失败变成明�
 - `http_client_api_test.koral` 覆盖 `Parseable` method、status、首个/全部
   header 语义、response factory、borrowed-byte ownership、request body 单设语义、
   generic Reader、known/unknown content length 和 `std/io` byte limit；
-- `http_client_local_test.koral` 使用真实 loopback `TcpListener` 验证请求行 /
+- `http_client_local_test.koral` 使用真实 loopback `TcpSocketListener` 验证请求行 /
   Host serialization、同连接的 `Content-Length` 与 chunked response、trailer
   终止、短 body / bad header / bad chunk failure，以及未读 response body 的
   `Drop` 关闭连接和下一请求重新建连；
@@ -571,7 +571,8 @@ API-1 生成页为：
 - `CliSpec[T].try_to_parser()` 验证并深拷贝 schema 后创建独立的
   `CliParser[T]`，其 item/subcommand metadata 不随原 `CliSpec` 后续变更；
 - 每次 occurrence 调用 `apply: (T, token) -> Result[T]` 生成下一状态；
-- `CliParser[T].parse(args())` 和 `parse_cli[T](args())` 直接返回 `Result[T]`；
+- `CliParser[T].parse(args())` 和 `T.parse_cli(args())` 直接返回 `Result[T]`；
+  `T.parse_cli_or_exit(args())` 额外处理错误并退出，供应用入口减少样板代码；
 - `CliHelp` 与 `CliError` 都走 `Result.Error`，后者通过 `CliErrorKind`
   提供稳定分类。
 

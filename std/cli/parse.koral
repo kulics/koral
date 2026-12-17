@@ -24,9 +24,22 @@ protected let parse_spec[T: Any](
                 CliHelp(state.parser_path.to_frozen_list(), render_help(spec, full_path)),
             );
         };
+        if options_enabled and token == "--version" and spec.version is .Some(version) then {
+            return Result[T].Error(
+                CliVersion(state.parser_path.to_frozen_list(), version),
+            );
+        };
         if options_enabled and token == "-h" and find_short_item(spec, "h").is_none() then {
             return Result[T].Error(
                 CliHelp(state.parser_path.to_frozen_list(), render_help(spec, full_path)),
+            );
+        };
+        if options_enabled and token == "-V" and spec.version.is_some() and find_short_item(
+            spec,
+            "V",
+        ).is_none() then {
+            return Result[T].Error(
+                CliVersion(state.parser_path.to_frozen_list(), spec.version.unwrap()),
             );
         };
         if options_enabled and token.starts_with("--") then {
@@ -134,7 +147,20 @@ protected let parse_spec[T: Any](
     if missing_option is .Some(error) then {
         return Result[T].Error(error);
     };
-    return assign_operands(spec, state, spec.create());
+    let create = when spec.create in {
+        .Some(value) then value,
+        .None() then return Result[T].Error(
+            cli_error(
+                CliErrorKind.MissingCommand(),
+                state.parser_path,
+                Option[String].None(),
+                Option[Int].None(),
+                "missing command",
+                Option[Error].None(),
+            ),
+        ),
+    };
+    return assign_operands(spec, state, create());
 };
 
 /// Parse and reduce complete command-line argv into T.
@@ -158,8 +184,34 @@ given[T: Any] CliParser[T] {
     public help(self): String = render_help(self.spec, [self.spec.name]);
 };
 
-/// Parse argv using the schema returned by a CliCommand.
-public let parse_cli[T: CliCommand](argv: List[String]): Result[T] = {
+private let cli_parse[T: CliCommand](argv: List[String]): Result[T] = {
     let parser = T.cli_spec().try_to_parser() or return;
     return parser.parse(argv);
+};
+
+private let cli_parse_or_exit[T: CliCommand](argv: List[String]): T = {
+    return when cli_parse[T](argv) in {
+        .Ok(command) then command,
+        .Error(error) then {
+            if error is help: CliHelp then {
+                println(help.message());
+                exit(0);
+            };
+            if error is version: CliVersion then {
+                println(version.message());
+                exit(0);
+            };
+            eprintln("Error: \(error.message())");
+            exit(2);
+        },
+    };
+};
+
+/// Parse and exit convenience APIs for concrete CliCommand types.
+given CliCommand {
+    /// Freeze the concrete command schema and parse argv.
+    public parse_cli(argv: List[String]): Result[Self] = cli_parse[Self](argv);
+
+    /// Parse argv, printing help/version or errors and exiting on control flow.
+    public parse_cli_or_exit(argv: List[String]): Self = cli_parse_or_exit[Self](argv);
 };

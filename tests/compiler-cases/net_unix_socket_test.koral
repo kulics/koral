@@ -1,5 +1,5 @@
 // EXPECT: unix_socket_ok
-// Unix 域套接字（Go net.ListenUnix / Rust UnixListener 同位）：bind/accept/
+// Unix 域套接字（Go net.ListenUnix / Rust UnixSocketListener 同位）：bind/accept/
 // connect 走文件系统路径，数据面复用 Reader/Writer；bind 不解链既有文件
 // （调用方持有套接字文件）；accept 截止时长同 TCP 监听面。
 
@@ -15,14 +15,14 @@ let main(): Void = {
 
     // bind over an existing file is an error -- the caller owns the file.
     write_text_file(dir.join("stale.sock"), content = "x").unwrap();
-    when UnixListener.bind(dir.join("stale.sock").to_string()) in {
+    when UnixSocketListener.bind(dir.join("stale.sock").to_string()) in {
         .Ok(_) then assert(false, "bind over an existing file should fail"),
         .Error(_) then assert(true, "existing file is a bind error"),
     };
 
     // Echo round trip: accept in a worker, connect + write + read in main.
     let sock_path = dir.join("echo.sock").to_string();
-    let listener = UnixListener.bind(sock_path).unwrap();
+    let listener = UnixSocketListener.bind(sock_path).unwrap();
     let server = spawn_parallel_task(
         () => {
             let client = listener.accept().unwrap();
@@ -53,7 +53,7 @@ let main(): Void = {
     };
 
     // The accept deadline works on the Unix listener too.
-    let listener2 = UnixListener.bind(dir.join("idle.sock").to_string()).unwrap();
+    let listener2 = UnixSocketListener.bind(dir.join("idle.sock").to_string()).unwrap();
     assert(listener2.accept_timeout().is_none(), "accept timeout starts unset");
     listener2.set_accept_timeout(Option[Duration].Some(100ms)).unwrap();
     when listener2.accept() in {
@@ -63,6 +63,8 @@ let main(): Void = {
             "idle accept times out",
         ),
     };
+    listener2.close().unwrap();
+    listener2.close().unwrap();
 
     let _ = remove_dir_all(dir);
     println("unix_socket_ok");

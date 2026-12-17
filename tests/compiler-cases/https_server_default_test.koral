@@ -15,6 +15,7 @@ using "std/http" {
     };
 using "std/net" { ToSocketAddr };
 using "std/sync" { AtomicBool };
+using "std/websocket" { WebSocket, WebSocketClientConfig, WebSocketListener };
 using "std/tls" {
     TlsCertificate,
     TlsClientConfig,
@@ -73,14 +74,14 @@ let main(): Int = {
         timeout = 5s,
     ).expect("default HTTPS request");
     assert(response.status().code() == UInt16(200), "default HTTPS response");
-    server.shutdown(timeout = 5s).expect("shutdown default HTTPS server");
+    server.shutdown_with_timeout(5s).expect("shutdown default HTTPS server");
     serving.wait().expect("join default HTTPS server").expect(
         "serve default HTTPS server",
     );
 
     let overload_entered = AtomicBool.new(false);
     let overload_release = AtomicBool.new(false);
-    let overload_server = HttpServer.bind_tls_from_config(
+    let overload_server = HttpServer.bind_tls_with_config(
         "127.0.0.1:0",
         TlsServerConfig.new(identity),
         HttpServerConfig.new().with_worker_threads(1).with_max_connections(1).with_task_queue_capacity(
@@ -132,8 +133,40 @@ let main(): Int = {
     overload_release.store(true);
     let _ = first_request.wait();
     assert(first_request_ok.load(), "accepted HTTPS connection drains after overload");
-    overload_server.shutdown(timeout = 5s).unwrap();
+    overload_server.shutdown_with_timeout(5s).unwrap();
     overload_serving.wait().unwrap().unwrap();
+
+    let websocket_listener = WebSocketListener.bind_tls(
+        "127.0.0.1:0",
+        TlsServerConfig.new(identity),
+    ).unwrap();
+    let websocket_addr = websocket_listener.local_addr().unwrap();
+    let websocket_server = spawn_parallel_task(
+        () => {
+            let websocket = websocket_listener.accept().unwrap();
+            assert(websocket.is_tls(), "accepted WebSocket is TLS");
+            assert(
+                websocket.recv().unwrap().as_text().unwrap() == "secure ping",
+                "TLS WebSocket server receive",
+            );
+            websocket.send_text("secure pong").unwrap();
+            websocket.close().unwrap();
+        },
+    );
+    let secure_websocket = WebSocket.connect_with_config(
+        "wss://localhost:\(websocket_addr.port())/secure",
+        WebSocketClientConfig.new().with_tls_config(
+            TlsClientConfig.new().with_root(root),
+        ),
+    ).unwrap();
+    secure_websocket.send_text("secure ping").unwrap();
+    assert(
+        secure_websocket.recv().unwrap().as_text().unwrap() == "secure pong",
+        "TLS WebSocket client receive",
+    );
+    secure_websocket.close().unwrap();
+    websocket_server.wait().unwrap();
+    websocket_listener.close().unwrap();
     println("https server default ok");
     return 0;
 };

@@ -4,6 +4,7 @@ public type CliParser[T: Any](protected spec: CliParserSpec[T]);
 
 /// Stable classifications for CLI syntax and reducer failures.
 public type sendable CliErrorKind {
+    Cancelled(),
     MissingCommand(),
     UnknownCommand(),
     UnknownOption(),
@@ -31,7 +32,15 @@ protected let cli_error(
     detail: String,
     cause: Option[Error],
 ): CliError =
-    CliError(kind, parser_path.to_frozen_list(), token, position, detail, cause);
+    CliError(
+        if cause is .Some(error) and cancellation_reason_from_error(error).is_some() then CliErrorKind.Cancelled(
+        ) else kind,
+        parser_path.to_frozen_list(),
+        token,
+        position,
+        detail,
+        cause,
+    );
 
 /// Inspect structured parse errors.
 given CliError {
@@ -81,5 +90,27 @@ given CliHelp: Error {
     public message(self): String = self.text;
 
     /// Help has no wrapped source.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+/// A requested version line carried through the Result control channel.
+public type sendable CliVersion(
+    protected parser_path: FrozenList[String],
+    protected text: String,
+);
+
+/// Inspect the version control-flow value.
+given CliVersion {
+    /// Return the selected parser path without the program name.
+    public command_path(self): List[String] = self.parser_path.to_list();
+    /// Return the configured version text.
+    public text(self): String = self.text;
+};
+
+/// Expose version output through the CLI Result control channel.
+given CliVersion: Error {
+    /// Render the configured version line.
+    public message(self): String = self.text;
+    /// Version control flow has no wrapped source.
     public source(self): Option[Error] = Option[Error].None();
 };

@@ -1,6 +1,6 @@
 using "std" { ... };
 using "std/net" { Shutdown, TcpSocket };
-using "std/rand" { secure_random };
+using "std/rand" { SecureRandomSource };
 using "std/time" { MonoTime };
 using "std/tls" { TlsConnection };
 
@@ -13,7 +13,7 @@ private let websocket_masked_frame(
     for _ in 0..<4 then {
         mask.push(UInt8(0));
     };
-    mask.borrow_slice((window) => secure_random().fill_bytes(into = window));
+    mask.borrow_slice((window) => SecureRandomSource.new().fill_bytes(into = window));
     let length = payload.count();
     let out = List[UInt8].new(capacity = length + 14);
     let first_value = if fin then Int(128) else Int(0);
@@ -37,6 +37,31 @@ private let websocket_masked_frame(
     for index in 0..<length then {
         out.push(payload[index] ^ mask[index % 4]);
     };
+    return out;
+};
+
+private let websocket_unmasked_frame(
+    fin: Bool,
+    opcode: Int,
+    payload: []UInt8,
+): List[UInt8] = {
+    let length = payload.count();
+    let out = List[UInt8].new(capacity = length + 10);
+    out.push(UInt8((if fin then Int(128) else Int(0)) + opcode));
+    if length <= 125 then {
+        out.push(UInt8(length));
+    } else if length <= 65535 then {
+        out.push(UInt8(126));
+        out.push(UInt8((length >> 8) & 255));
+        out.push(UInt8(length & 255));
+    } else {
+        out.push(UInt8(127));
+        let wide = UInt64(length);
+        for shift in [56, 48, 40, 32, 24, 16, 8, 0] then {
+            out.push(UInt8((wide >> UInt64(shift)) & UInt64(255)));
+        };
+    };
+    out.push_slice(payload);
     return out;
 };
 
@@ -185,7 +210,11 @@ given WebSocket {
         if not closing then {
             self.ensure_open_for_send() or return;
         };
-        let frame = websocket_masked_frame(fin, opcode, payload);
+        let frame = if self.server_side then websocket_unmasked_frame(
+            fin,
+            opcode,
+            payload,
+        ) else websocket_masked_frame(fin, opcode, payload);
         frame.borrow_slice(
             (window) => self.raw_write_all(
                 window,
@@ -309,12 +338,14 @@ given WebSocket {
                 ),
             );
         };
-        if (second & UInt8(128)) != UInt8(0) then {
+        let masked = (second & UInt8(128)) != UInt8(0);
+        if masked != self.server_side then {
             return Result[Option[WebSocketFrame]].Error(
                 websocket_error(
                     WebSocketErrorKind.Protocol(),
                     "parse WebSocket frame",
-                    "server frames must not be masked",
+                    if self.server_side then "client frames must be masked"
+                    else "server frames must not be masked",
                 ),
             );
         };
@@ -362,6 +393,13 @@ given WebSocket {
                 );
             };
         };
+        let mask_start = header;
+        if masked then {
+            header += 4;
+            if available < header then {
+                return Result[Option[WebSocketFrame]].Ok(Option[WebSocketFrame].None());
+            };
+        };
         if opcode >= 8 and (not fin or length > UInt64(125)) then {
             return Result[Option[WebSocketFrame]].Error(
                 websocket_error(
@@ -405,8 +443,22 @@ given WebSocket {
         let payload = List[UInt8].new(capacity = Int(length));
         let payload_start = self.input_start + header;
         let payload_end = payload_start + Int(length);
+        let payload_length = Int(length);
         self.input.borrow_slice(
-            (window) => payload.push_slice(window[payload_start..<payload_end]),
+            (window) => {
+                if masked then {
+                    let mask = [window[self.input_start + mask_start], window[
+                        self.input_start + mask_start + 1
+                    ], window[self.input_start + mask_start + 2], window[
+                        self.input_start + mask_start + 3
+                    ]];
+                    for index in 0..<payload_length then {
+                        payload.push(window[payload_start + index] ^ mask[index % 4]);
+                    };
+                } else {
+                    payload.push_slice(window[payload_start..<payload_end]);
+                };
+            },
         );
         self.consume_input(total);
         return Result[Option[WebSocketFrame]].Ok(

@@ -2566,6 +2566,15 @@ int64_t __koral_read(int32_t fd, uint8_t* buf, uint64_t count) {
     return result;
 }
 
+int64_t __koral_stdin_read_timed(
+    int32_t fd,
+    uint8_t* buf,
+    uint64_t count,
+    int64_t timeout_ms
+) {
+    return __koral_io_pipe_read_timed(fd, buf, count, timeout_ms);
+}
+
 int64_t __koral_write(int32_t fd, const uint8_t* buf, uint64_t count) {
     int64_t result = (int64_t)_write(fd, buf, (unsigned int)count);
     if (result < 0) __koral_errno_record_error(errno);
@@ -2879,6 +2888,15 @@ int64_t __koral_read(int32_t fd, uint8_t* buf, uint64_t count) {
     int64_t result = (int64_t)read(fd, buf, (size_t)count);
     if (result < 0) __koral_errno_record_error(errno);
     return result;
+}
+
+int64_t __koral_stdin_read_timed(
+    int32_t fd,
+    uint8_t* buf,
+    uint64_t count,
+    int64_t timeout_ms
+) {
+    return __koral_io_pipe_read_timed(fd, buf, count, timeout_ms);
 }
 
 int64_t __koral_write(int32_t fd, const uint8_t* buf, uint64_t count) {

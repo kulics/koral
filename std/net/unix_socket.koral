@@ -1,8 +1,8 @@
 using "std" { ... };
 // ============================================================================
-// std.net - UnixSocket / UnixListener Types
+// std.net - UnixSocket / UnixSocketListener Types
 // ============================================================================
-// Provides: UnixSocket, UnixListener
+// Provides: UnixSocket, UnixSocketListener
 // Access via: using "std/net" { ... };
 // ============================================================================
 
@@ -162,21 +162,21 @@ given UnixSocket: Writer {
 };
 
 /// A Unix-domain listening socket bound to a filesystem path.
-/// Created by UnixListener.bind(); the socket file itself belongs to the
+/// Created by UnixSocketListener.bind(); the socket file itself belongs to the
 /// caller -- remove a stale one before rebinding, and remove it after use.
 /// Sendable contract: handoff to a worker thread is idiomatic (the classic
 /// accept-loop handoff); concurrent use of one listener is the caller's
 /// framing responsibility.
-public type unsafe sendable mutable UnixListener(
-    private fd_raw: Int64,
+public type unsafe sendable mutable UnixSocketListener(
+    private mutable fd_raw: Int64,
     // `set_accept_timeout` 的截止时长；`None` = 无限等待。
     mutable accept_deadline: Option[Duration],
 );
 
 /// Drop conformance: closes the listening socket.
-given UnixListener: Drop {
+given UnixSocketListener: Drop {
 
-    /// Automatically close the socket when UnixListener is dropped.
+    /// Automatically close the socket when UnixSocketListener is dropped.
     drop(self): Void = {
         if self.fd_raw >= 0 then {
             unsafe {
@@ -187,7 +187,26 @@ given UnixListener: Drop {
 };
 
 /// Bind a path, set the accept deadline, and accept connections.
-given UnixListener {
+given UnixSocketListener {
+    /// Close the listener and wake any parked accept operation.
+    public close(self): Result[Void] = {
+        if self.fd_raw < 0 then {
+            return Result[Void].Ok({});
+        };
+        let result = unsafe {
+            __koral_socket_close(self.fd_raw)
+        };
+        if result != 0 then {
+            return Result[Void].Error(
+                system_error_from_socket(
+                    operation = "close Unix listener",
+                    subject = Option[String].Some("fd \(self.fd_raw)"),
+                ),
+            );
+        };
+        self.fd_raw = -1;
+        return Result[Void].Ok({});
+    };
 
     /// Returns the underlying OS socket file descriptor.
     public fd(self): Int = Int(self.fd_raw);
@@ -195,13 +214,13 @@ given UnixListener {
     /// Bind `path`（收 `ToPath`：String/Path）and listen for connections.
     /// The path must not already exist: the bind never unlinks a file the
     /// caller may still own. Remove a stale socket file before rebinding.
-    public bind[T: ToPath](path: T): Result[UnixListener] = {
+    public bind[T: ToPath](path: T): Result[UnixSocketListener] = {
         let pstr = path.to_path().to_string();
         let fd = unsafe {
             __koral_socket_create_unix()
         };
         if fd < 0 then {
-            return Result[UnixListener].Error(
+            return Result[UnixSocketListener].Error(
                 system_error_from_socket(
                     operation = "create Unix listener",
                     subject = Option[String].Some(pstr),
@@ -219,7 +238,7 @@ given UnixListener {
             unsafe {
                 __koral_socket_close(fd)
             };
-            return Result[UnixListener].Error(error);
+            return Result[UnixSocketListener].Error(error);
         };
         let listen_result = unsafe {
             __koral_socket_listen(fd, 64)
@@ -232,9 +251,11 @@ given UnixListener {
             unsafe {
                 __koral_socket_close(fd)
             };
-            return Result[UnixListener].Error(error);
+            return Result[UnixSocketListener].Error(error);
         };
-        return Result[UnixListener].Ok(UnixListener(fd, Option[Duration].None()));
+        return Result[UnixSocketListener].Ok(
+            UnixSocketListener(fd, Option[Duration].None()),
+        );
     };
 
     /// Set the accept deadline: `accept` gives up after `timeout` and reports

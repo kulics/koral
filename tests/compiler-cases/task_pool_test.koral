@@ -34,6 +34,14 @@ let wait_flag(flag: AtomicBool, message: String): Void = {
 };
 
 let main(): Void = {
+    let config = TaskPoolConfig.new().with_capacity(7).with_item_stack_size(256 * 1024).with_worker_stack_size(
+        512 * 1024,
+    ).with_name("configured-pool");
+    assert(config.capacity() == 7, "TaskPoolConfig capacity");
+    assert(config.item_stack_size() == 256 * 1024, "TaskPoolConfig item stack");
+    assert(config.worker_stack_size() == 512 * 1024, "TaskPoolConfig worker stack");
+    assert(config.name() == "configured-pool", "TaskPoolConfig name");
+
     // ── 基本面：2 工位跑 20 项，LatchGate 等批次，全部生效 ──
     let pool = TaskPool.new(2);
     assert(pool.workers() == 2, "worker count is fixed at construction");
@@ -140,7 +148,10 @@ let main(): Void = {
     let _ = pool.wait().unwrap();
 
     // ── 名称参数：池名 + 工作项名经 worker-executed 体落地 ──
-    let named = TaskPool.new(1, capacity = 2, name = "named-pool");
+    let named = TaskPool.new_with_config(
+        1,
+        TaskPoolConfig.new().with_capacity(2).with_name("named-pool"),
+    );
     let named_done = AtomicBool.new(false);
     assert(
         named.spawn(() => {
@@ -153,7 +164,10 @@ let main(): Void = {
     assert(named.try_wait(timeout = 2s), "named pool terminates");
 
     // ── try_spawn：有界队列满返回 None，拒绝项不泄 tracker，恢复后可再收 ──
-    let full = TaskPool.new(1, capacity = 1, name = "try-run-pool");
+    let full = TaskPool.new_with_config(
+        1,
+        TaskPoolConfig.new().with_capacity(1).with_name("try-run-pool"),
+    );
     let full_release = AtomicBool.new(false);
     let full_started = AtomicBool.new(false);
     let full_done = LatchGate.new(2);
@@ -198,7 +212,10 @@ let main(): Void = {
     let _ = full.wait().unwrap();
 
     // ── try_wait：零界/短界仍在跑，整池期限内终止后 true 并可 wait 重播 ──
-    let bounded_wait = TaskPool.new(1, name = "try-wait-pool");
+    let bounded_wait = TaskPool.new_with_config(
+        1,
+        TaskPoolConfig.new().with_name("try-wait-pool"),
+    );
     let _ = bounded_wait.spawn(() => {
         let _ = sleep(160ms);
     }, name = "slow-item");
@@ -212,10 +229,51 @@ let main(): Void = {
     assert(bounded_wait.try_wait(), "try_wait stays true after collection");
     let _ = bounded_wait.wait().unwrap();
 
+    let cancel_wait_pool = TaskPool.new(1);
+    let cancel_wait_started = AtomicBool.new(false);
+    let cancel_wait_release = AtomicBool.new(false);
+    let _ = cancel_wait_pool.spawn(
+        () => {
+            cancel_wait_started.store(true);
+            while not cancel_wait_release.load() then {
+                yield_thread();
+            };
+        },
+    ).unwrap();
+    while not cancel_wait_started.load() then {
+        yield_thread();
+    };
+    cancel_wait_pool.close();
+    let wait_entered = AtomicBool.new(false);
+    let cancel_waiter = spawn_parallel_task(
+        () => {
+            wait_entered.store(true);
+            when cancel_wait_pool.wait() in {
+                .Ok(_) then false,
+                .Error(error) then if error is concrete: TaskPoolError then {
+                    concrete.kind() is .Cancelled()
+                } else {
+                    false
+                },
+            }
+        },
+    );
+    while not wait_entered.load() then {
+        yield_thread();
+    };
+    let _ = sleep(10ms);
+    cancel_waiter.cancel();
+    assert(cancel_waiter.wait().unwrap(), "TaskPool wait cancellation kind");
+    cancel_wait_release.store(true);
+    cancel_wait_pool.wait().unwrap();
+
     // A concurrent wait() owns the worker handle while it blocks. The bounded
     // caller must still return at its own deadline instead of spinning on that
     // handle's single join claim for the full worker lifetime.
-    let contended = TaskPool.new(1, name = "try-wait-contended-pool");
+    let contended = TaskPool.new_with_config(
+        1,
+        TaskPoolConfig.new().with_name("try-wait-contended-pool"),
+    );
     let _ = contended.spawn(
         () => {
             let _ = sleep(600ms);
@@ -241,7 +299,10 @@ let main(): Void = {
     let _ = blocking_wait.wait().unwrap();
 
     // ── close/run hammer：已复制发送端的提交排干，拒绝项不执行 ──
-    let hammer = TaskPool.new(1, capacity = 1, name = "close-race-pool");
+    let hammer = TaskPool.new_with_config(
+        1,
+        TaskPoolConfig.new().with_capacity(1).with_name("close-race-pool"),
+    );
     let hammer_release = AtomicBool.new(false);
     let hammer_started = AtomicBool.new(false);
     let hammer_accepted = AtomicInt.new(0);
@@ -361,7 +422,10 @@ let main(): Void = {
     wait_flag(finished, "dropped pool drains remaining work in background");
 
     // ── 工作项栈旋钮：小栈工作项照常跑 ──
-    let tiny = TaskPool.new(1, capacity = 8, item_stack_size = 128 * 1024);
+    let tiny = TaskPool.new_with_config(
+        1,
+        TaskPoolConfig.new().with_capacity(8).with_item_stack_size(128 * 1024),
+    );
     let (tiny_tx, tiny_rx) = make_channel[Bool](1);
     let _ = tiny.spawn(() => {
         let _ = tiny_tx.send(true);

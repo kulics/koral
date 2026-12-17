@@ -131,7 +131,8 @@ protected type CliSpecSubspec[T: Any](
 protected type CliParserSpec[T: Any](
     name: String,
     help: String,
-    create: () -> T,
+    version: Option[String],
+    create: Option[() -> T],
     items: FrozenList[CliSpecItem[T]],
     subspecs: FrozenList[CliSubspec[T]],
 );
@@ -139,7 +140,8 @@ protected type CliParserSpec[T: Any](
 protected type mutable CliSpecState[T: Any](
     name: String,
     mutable help: String,
-    create: () -> T,
+    mutable version: Option[String],
+    create: Option[() -> T],
     items: List[CliSpecItem[T]],
     subspecs: List[CliSpecSubspec[T]],
     mutable next_id: Int,
@@ -214,6 +216,11 @@ protected let validate_cli_spec[T: Any](spec: CliSpec[T]): Result[Void] = {
     if spec.state.name.is_empty() then {
         return Result[Void].Error("invalid CLI spec: command name cannot be empty");
     };
+    if spec.state.create.is_none() and spec.state.subspecs.is_empty() then {
+        return Result[Void].Error(
+            "invalid CLI group: at least one subcommand is required",
+        );
+    };
 
     let mutable expected_id = 0;
     let long_names = List[String].new();
@@ -246,6 +253,11 @@ protected let validate_cli_spec[T: Any](spec: CliSpec[T]): Result[Void] = {
                 if long == "help" then {
                     return Result[Void].Error(
                         "invalid CLI spec: long option --help conflicts with built-in help",
+                    );
+                };
+                if long == "version" and spec.state.version.is_some() then {
+                    return Result[Void].Error(
+                        "invalid CLI spec: long option --version conflicts with built-in version",
                     );
                 };
                 if long.contains("=") then {
@@ -360,12 +372,26 @@ protected let validate_cli_spec[T: Any](spec: CliSpec[T]): Result[Void] = {
 
 /// Configure complete CLI schemas.
 given[T: Any] CliSpec[T] {
-    /// Create a schema and the factory for its parsed result.
-    public new(name: String, create: () -> T =): CliSpec[T] = CliSpec[T](
+    /// Create a leaf command schema and its result factory.
+    public command(name: String, create: () -> T =): CliSpec[T] = CliSpec[T](
         CliSpecState[T](
             name,
             "",
-            create,
+            Option[String].None(),
+            Option[() -> T].Some(create),
+            List[CliSpecItem[T]].new(),
+            List[CliSpecSubspec[T]].new(),
+            0,
+        ),
+    );
+
+    /// Create a command group. A valid group must receive at least one subspec.
+    public group(name: String): CliSpec[T] = CliSpec[T](
+        CliSpecState[T](
+            name,
+            "",
+            Option[String].None(),
+            Option[() -> T].None(),
             List[CliSpecItem[T]].new(),
             List[CliSpecSubspec[T]].new(),
             0,
@@ -375,6 +401,15 @@ given[T: Any] CliSpec[T] {
     /// Set the command description shown in generated help.
     public with_help(self, text: String): CliSpec[T] = {
         self.state.help = text;
+        return self;
+    };
+
+    /// Enable the built-in `--version` and unbound `-V` response.
+    public with_version(self, version: String): CliSpec[T] = {
+        if version.is_empty() then {
+            panic("CliSpec.with_version: version cannot be empty");
+        };
+        self.state.version = Option[String].Some(version);
         return self;
     };
 
@@ -503,6 +538,7 @@ given[T: Any] CliSpec[T] {
                 CliParserSpec[T](
                     self.state.name.clone(),
                     self.state.help.clone(),
+                    self.state.version,
                     self.state.create,
                     items.into_frozen_list(),
                     subspecs.into_frozen_list(),

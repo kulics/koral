@@ -27,6 +27,7 @@ protected let tls_session_error(session: *UInt8, operation: String): TlsError = 
             ),
         )
     };
+
     let detail = if count > 0 then {
         buffer.borrow_slice((window) => String.from_bytes_lossy(window[0..<count]))
     } else {
@@ -44,6 +45,18 @@ protected let tls_session_error(session: *UInt8, operation: String): TlsError = 
     else if code == 6 then TlsErrorKind.Unsupported() else TlsErrorKind.Other();
     return TlsError(kind, operation, detail, Option[Error].None());
 };
+
+protected let tls_wrapped_error(
+    fallback: TlsErrorKind,
+    operation: String,
+    error: Error,
+): TlsError = TlsError(
+    if cancellation_reason_from_error(error).is_some() then TlsErrorKind.Cancelled()
+    else fallback,
+    operation,
+    error.message(),
+    Option[Error].Some(error),
+);
 
 protected let tls_timeout_error(operation: String, timeout: Duration): TlsError =
     TlsError(

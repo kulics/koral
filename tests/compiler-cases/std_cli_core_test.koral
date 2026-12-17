@@ -1,6 +1,8 @@
 // EXPECT: cli core ok
 
 using "std/cli" { ... };
+using "std/async" { sleep, spawn_parallel_task, yield_thread };
+using "std/sync" { AtomicBool };
 using "std/text" { Parseable };
 
 type DemoCli(
@@ -15,7 +17,7 @@ type DemoCli(
 
 given DemoCli: CliCommand {
     public cli_spec(): CliSpec[DemoCli] =
-        CliSpec[DemoCli].new(
+        CliSpec[DemoCli].command(
             "tool",
             create = () => DemoCli(
                 false,
@@ -136,12 +138,13 @@ given DemoCli: CliCommand {
 };
 
 private let expect_error_kind(argv: List[String], expected: String): Void = {
-    when parse_cli[DemoCli](argv) in {
+    when DemoCli.parse_cli(argv) in {
         .Ok(_) then panic("expected parse error"),
         .Error(error) then {
             if error is cli_error: CliError then {
                 assert(cli_error.detail().count() > 0, "CLI detail accessor");
                 let actual = when cli_error.kind() in {
+                    .Cancelled() then "cancelled",
                     .MissingCommand() then "missing-command",
                     .UnknownCommand() then "unknown-command",
                     .UnknownOption() then "unknown-option",
@@ -175,10 +178,19 @@ type BuildCli(release: Bool);
 
 given BuildCli: CliCommand {
     public cli_spec(): CliSpec[BuildCli] =
-        CliSpec[BuildCli].new("build", create = () => BuildCli(false)).flag(
+        CliSpec[BuildCli].command("build", create = () => BuildCli(false)).flag(
             "release",
             short = "r",
             apply = (_) => Result[BuildCli].Ok(BuildCli(true)),
+        );
+};
+
+type GroupCli(command: BuildCli);
+
+given GroupCli: CliCommand {
+    public cli_spec(): CliSpec[GroupCli] =
+        CliSpec[GroupCli].group("group").with_version("group 1.2.3").subspec[BuildCli](
+            (command) => GroupCli(command),
         );
 };
 
@@ -189,7 +201,7 @@ type RootCli {
 
 given RootCli: CliCommand {
     public cli_spec(): CliSpec[RootCli] =
-        CliSpec[RootCli].new("root", create = () => RootCli.None()).flag(
+        CliSpec[RootCli].command("root", create = () => RootCli.None()).flag(
             "verbose",
             apply = (value) => when value in {
                 .Build(command, _) then Result[RootCli].Ok(RootCli.Build(command, true)),
@@ -202,7 +214,7 @@ type TrailingCli(files: List[String], arguments: List[String]);
 
 given TrailingCli: CliCommand {
     public cli_spec(): CliSpec[TrailingCli] =
-        CliSpec[TrailingCli].new(
+        CliSpec[TrailingCli].command(
             "trailing",
             create = () => TrailingCli(List[String].new(), List[String].new()),
         ).argument_config(
@@ -227,7 +239,7 @@ type FixedTrailingCli(files: List[String], argument: String);
 
 given FixedTrailingCli: CliCommand {
     public cli_spec(): CliSpec[FixedTrailingCli] =
-        CliSpec[FixedTrailingCli].new(
+        CliSpec[FixedTrailingCli].command(
             "fixed-trailing",
             create = () => FixedTrailingCli(List[String].new(), ""),
         ).argument_config(
@@ -248,7 +260,7 @@ given FixedTrailingCli: CliCommand {
 };
 
 let main(): Int = {
-    let parsed = parse_cli[DemoCli](
+    let parsed = DemoCli.parse_cli(
         ["tool", "-nvλC2", "-e", "alpha", "-ebeta", "needle", "--", "-file"],
     ) or let error in panic(error.message());
     assert(parsed.line_number and parsed.verbose and parsed.lambda, "flags");
@@ -257,7 +269,7 @@ let main(): Int = {
     assert(parsed.pattern == "needle", "positional");
     assert(parsed.files == ["-file"], "end of options");
 
-    let long = parse_cli[DemoCli](["tool", "--count=7", "needle"]) or let error in panic(
+    let long = DemoCli.parse_cli(["tool", "--count=7", "needle"]) or let error in panic(
         error.message(),
     );
     assert(long.count == 7, "long equals value");
@@ -265,7 +277,7 @@ let main(): Int = {
     expect_error_kind(["tool", "--wat", "needle"], "unknown-option");
     expect_error_kind(["tool", "--count"], "missing-value");
     expect_error_kind(["tool", "--count=nope", "needle"], "invalid-value");
-    when parse_cli[DemoCli](["tool", "-z", "needle"]) in {
+    when DemoCli.parse_cli(["tool", "-z", "needle"]) in {
         .Error(error) then {
             if error is cli_error: CliError then {
                 assert(cli_error.position().unwrap() == 1, "short error position");
@@ -276,7 +288,7 @@ let main(): Int = {
         .Ok(_) then panic("expected unknown short option"),
     };
 
-    when parse_cli[RootCli](["root", "--verbose", "build", "--release"]) in {
+    when RootCli.parse_cli(["root", "--verbose", "build", "--release"]) in {
         .Ok(root) then when root in {
             .Build(command, verbose) then assert(
                 command.release and verbose,
@@ -286,7 +298,7 @@ let main(): Int = {
         },
         .Error(error) then panic(error.message()),
     };
-    when parse_cli[RootCli](["root", "--"]) in {
+    when RootCli.parse_cli(["root", "--"]) in {
         .Error(error) then {
             if error is cli_error: CliError then {
                 assert(cli_error.kind() is .MissingCommand(), "missing command");
@@ -296,30 +308,53 @@ let main(): Int = {
         },
         .Ok(_) then panic("expected missing command"),
     };
-    when parse_cli[RootCli](["root", "build", "--help"]) in {
+    when RootCli.parse_cli(["root", "build", "--help"]) in {
         .Error(error) then {
             assert(error is CliHelp, "help error type");
             assert(error.message().starts_with("Usage: root build"), "subspec help");
         },
         .Ok(_) then panic("expected help"),
     };
-    let trailing = parse_cli[TrailingCli](["trailing", "file", "--", "arg"]) or let error in panic(
+    when GroupCli.parse_cli(["group", "--version"]) in {
+        .Ok(_) then panic("expected group version control flow"),
+        .Error(error) then {
+            assert(error is CliVersion, "version control type");
+            assert(error.message() == "group 1.2.3", "version text");
+        },
+    };
+    when GroupCli.parse_cli(["group", "-V"]) in {
+        .Ok(_) then panic("expected short group version control flow"),
+        .Error(error) then assert(error is CliVersion, "short version control type"),
+    };
+    when GroupCli.parse_cli(["group", "build", "--release"]) in {
+        .Ok(group) then assert(group.command.release, "group dispatches child command"),
+        .Error(error) then panic(error.message()),
+    };
+    when GroupCli.parse_cli(["group"]) in {
+        .Ok(_) then panic("group unexpectedly fabricated a root value"),
+        .Error(error) then if error is cli_error: CliError then {
+            assert(cli_error.kind() is .MissingCommand(), "group requires a command");
+        } else {
+            panic("expected missing-command error");
+        },
+    };
+    let trailing = TrailingCli.parse_cli(["trailing", "file", "--", "arg"]) or let error in panic(
         error.message(),
     );
     assert(trailing.files == ["file"], "normal repeatable before trailing");
     assert(trailing.arguments == ["arg"], "trailing repeatable");
-    let fixed = parse_cli[FixedTrailingCli](["fixed-trailing", "file", "--", "arg"]) or let error in panic(
+    let fixed = FixedTrailingCli.parse_cli(["fixed-trailing", "file", "--", "arg"]) or let error in panic(
         error.message(),
     );
     assert(fixed.files == ["file"] and fixed.argument == "arg", "fixed trailing");
 
-    let void_parser = CliSpec[Void].new("void", create = () => {}).flag(
+    let void_parser = CliSpec[Void].command("void", create = () => {}).flag(
         "ok",
         apply = (value) => Result[Void].Ok(value),
     ).try_to_parser().unwrap();
     let _ = void_parser.parse(["void", "--ok"]) or let error in panic(error.message());
 
-    let mutable_spec = CliSpec[Bool].new("frozen", create = () => false).with_help(
+    let mutable_spec = CliSpec[Bool].command("frozen", create = () => false).with_help(
         "original help",
     ).flag("before", apply = (_) => Result[Bool].Ok(true));
     let frozen_parser = mutable_spec.try_to_parser().unwrap();
@@ -344,18 +379,28 @@ let main(): Int = {
     };
 
     expect_invalid_spec(
-        CliSpec[Void].new("", create = () => {}).try_to_parser(),
+        CliSpec[Void].command("", create = () => {}).try_to_parser(),
         "command name cannot be empty",
     );
     expect_invalid_spec(
-        CliSpec[Void].new("duplicate-long", create = () => {}).flag(
+        CliSpec[Void].group("empty-group").try_to_parser(),
+        "at least one subcommand is required",
+    );
+    expect_invalid_spec(
+        CliSpec[Void].command("duplicate-long", create = () => {}).flag(
             "same",
             apply = (value) => Result[Void].Ok(value),
         ).flag("same", apply = (value) => Result[Void].Ok(value)).try_to_parser(),
         "duplicate long option",
     );
     expect_invalid_spec(
-        CliSpec[Void].new("duplicate-short", create = () => {}).flag(
+        CliSpec[Void].command("version-collision", create = () => {}).with_version(
+            "1.0",
+        ).flag("version", apply = (value) => Result[Void].Ok(value)).try_to_parser(),
+        "built-in version",
+    );
+    expect_invalid_spec(
+        CliSpec[Void].command("duplicate-short", create = () => {}).flag(
             "first",
             short = "x",
             apply = (value) => Result[Void].Ok(value),
@@ -364,18 +409,45 @@ let main(): Int = {
         "duplicate short option",
     );
     expect_invalid_spec(
-        CliSpec[Void].new("bad-positionals", create = () => {}).argument_config(
+        CliSpec[Void].command("bad-positionals", create = () => {}).argument_config(
             CliArgumentConfig.new("many").with_repeatable(),
             apply = (value, _) => Result[Void].Ok(value),
         ).argument("later", apply = (value, _) => Result[Void].Ok(value)).try_to_parser(),
         "positional argument follows repeatable argument",
     );
     expect_invalid_spec(
-        CliSpec[RootCli].new("duplicate-subcommand", create = () => RootCli.None()).subspec[BuildCli](
+        CliSpec[RootCli].command("duplicate-subcommand", create = () => RootCli.None()).subspec[BuildCli](
             (command) => RootCli.Build(command, false),
         ).subspec[BuildCli]((command) => RootCli.Build(command, false)).try_to_parser(),
         "duplicate or conflicting subcommand",
     );
+
+    let reducer_started = AtomicBool.new(false);
+    let cancelled_parse = spawn_parallel_task(
+        () => {
+            let parser = CliSpec[Void].command("cancel", create = () => {}).flag(
+                "wait",
+                apply = (value) => {
+                    reducer_started.store(true);
+                    sleep(5s) or return;
+                    return Result[Void].Ok(value);
+                },
+            ).try_to_parser().unwrap();
+            when parser.parse(["cancel", "--wait"]) in {
+                .Ok(_) then false,
+                .Error(error) then if error is concrete: CliError then {
+                    concrete.kind() is .Cancelled()
+                } else {
+                    false
+                },
+            }
+        },
+    );
+    while not reducer_started.load() then {
+        yield_thread();
+    };
+    cancelled_parse.cancel();
+    assert(cancelled_parse.wait().unwrap(), "CLI cancellation classification");
 
     println("cli core ok");
     return 0;

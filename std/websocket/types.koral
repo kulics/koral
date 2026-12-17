@@ -1,8 +1,8 @@
 using "std" { ... };
 using "std/io" { Reader, Writer };
-using "std/net" { TcpSocket };
+using "std/net" { TcpSocket, TcpSocketListener };
 using "std/time" { MonoTime };
-using "std/tls" { TlsClientConfig, TlsConnection };
+using "std/tls" { TlsClientConfig, TlsConnection, TlsServerConfig };
 
 /// A received WebSocket message.
 public type sendable WebSocketMessage {
@@ -60,6 +60,21 @@ public type sendable WebSocketClientConfig(
     protected tls_policy_value: TlsClientConfig,
 );
 
+/// Immutable WebSocket listener and server-handshake policy.
+public type sendable WebSocketServerConfig(
+    protected handshake_duration: Duration,
+    protected frame_limit: Int,
+    protected message_limit: Int,
+    protected protocol_values: FrozenList[String],
+);
+
+/// A TCP/TLS listener that performs RFC 6455 server handshakes.
+public type unsafe sendable mutable WebSocketListener(
+    protected listener: TcpSocketListener,
+    protected tls_config_value: Option[TlsServerConfig],
+    protected mutable config_value: WebSocketServerConfig,
+);
+
 protected type mutable WebSocketTlsTransport(
     protected socket: TcpSocket,
     protected mutable deadline: Option[MonoTime],
@@ -79,6 +94,7 @@ public type unsafe sendable mutable WebSocket(
     protected mutable socket: Option[TcpSocket],
     protected mutable tls_transport: Option[WebSocketTlsTransport],
     protected mutable tls: Option[TlsConnection[WebSocketTlsTransport]],
+    protected server_side: Bool,
     protected config_value: WebSocketClientConfig,
     protected mutable input: List[UInt8],
     protected mutable input_start: Int,

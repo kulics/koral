@@ -171,6 +171,9 @@ public let run_concurrent_task[T: sendable](
 | worker 提前发送多个结果 | channel |
 
 TaskPool 使用 `spawn[T]` 返回 `PoolThread[T]`；`run[T]` 是 `spawn + wait`。
+构造面拆为最小 `TaskPool.new(workers)` 与
+`TaskPool.new_with_config(workers, TaskPoolConfig)`；capacity、item/worker stack
+与 name 都通过 immutable `with_*` policy 配置。
 丢弃 `PoolThread` 等价 detach，不取消工作项。原 fire-and-forget `run` / `try_run`
 分别迁移到 `spawn` / `try_spawn`。
 

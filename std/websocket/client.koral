@@ -3,8 +3,8 @@ using "std/base64" { encode_base64 };
 using "std/crypto" { Digester, Sha1 };
 using "std/http" { HttpHeaders, HttpMethod, HttpRequest };
 using "std/io" { IoError, Reader, SystemError, Writer };
-using "std/net" { Shutdown, TcpSocket, ToSocketAddr, try_lookup_host };
-using "std/rand" { secure_random };
+using "std/net" { Shutdown, SocketAddr, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/rand" { SecureRandomSource };
 using "std/text" { Parseable };
 using "std/time" { MonoTime };
 using "std/tls" { TlsConnection, TlsConnector, TlsError };
@@ -12,7 +12,7 @@ using "std/url" { Url, UrlHost };
 
 let unsafe foreign __koral_socket_wait_readable(fd: Int64, timeout_ms: Int64): Int32;
 
-/// Values accepted by `connect` and `connect_from_config`.
+/// Values accepted by `WebSocket.connect` and `WebSocket.connect_with_config`.
 ///
 /// Strings are parsed as RFC 3986 URLs; parsed URLs and HTTP requests retain
 /// their existing validated values. An HTTP request contributes only a GET
@@ -174,7 +174,7 @@ private let websocket_reserved_request_header(name: String): Bool = {
     return lower == "host" or lower == "upgrade" or lower == "connection" or lower == "sec-websocket-key" or lower == "sec-websocket-version" or lower == "sec-websocket-protocol" or lower == "sec-websocket-extensions" or lower == "content-length" or lower == "transfer-encoding";
 };
 
-private let websocket_header_values(
+protected let websocket_header_values(
     headers: List[Pair[String, String]],
     name: String,
 ): List[String] = {
@@ -187,7 +187,7 @@ private let websocket_header_values(
     return values;
 };
 
-private let websocket_header_contains_token(text: String, token: String): Bool = {
+protected let websocket_header_contains_token(text: String, token: String): Bool = {
     for part in text.split(",") then {
         if part.trim().to_ascii_lowercase() == token.to_ascii_lowercase() then {
             return true;
@@ -196,7 +196,7 @@ private let websocket_header_contains_token(text: String, token: String): Bool =
     return false;
 };
 
-private let valid_websocket_field_value(text: String): Bool = {
+protected let valid_websocket_field_value(text: String): Bool = {
     for byte in text.as_bytes() then {
         if (byte < 32 and byte != 9) or byte == 127 then {
             return false;
@@ -255,7 +255,7 @@ given WebSocketTlsTransport: Writer {
     public flush(self): Result[Void] = self.socket.flush();
 };
 
-private let websocket_socket_error(
+protected let websocket_socket_error(
     operation: String,
     error: Error,
     kind: WebSocketErrorKind,
@@ -431,7 +431,7 @@ given WebSocket {
         };
     };
 
-    private read_handshake_line(self, deadline: Option[MonoTime]): Result[String] = {
+    protected read_handshake_line(self, deadline: Option[MonoTime]): Result[String] = {
         while true then {
             let amount = self.available_input();
             let mutable index = 0;
@@ -535,7 +535,7 @@ given WebSocket {
         for _ in 0..<16 then {
             key_bytes.push(UInt8(0));
         };
-        key_bytes.borrow_slice((window) => secure_random().fill_bytes(into = window));
+        key_bytes.borrow_slice((window) => SecureRandomSource.new().fill_bytes(into = window));
         let key = key_bytes.borrow_slice((window) => encode_base64(window));
 
         let builder = StringBuilder.new();
@@ -757,195 +757,208 @@ given WebSocket {
 
     /// Return the subprotocol selected during the handshake, if any.
     public negotiated_subprotocol(self): Option[String] = self.negotiated_protocol;
+
+    /// Return the local TCP endpoint of this WebSocket.
+    public local_addr(self): Result[SocketAddr] = self.socket_ref().local_addr();
+
+    /// Return the peer TCP endpoint of this WebSocket.
+    public peer_addr(self): Result[SocketAddr] = self.socket_ref().peer_addr();
+
+    /// Whether this WebSocket is running over TLS.
+    public is_tls(self): Bool = self.tls.is_some();
 };
 
-/// Connect a URL or GET HTTP request using default client policy.
-public let connect[T: WebSocketTarget](target: T): Result[WebSocket] =
-    connect_from_config(target, WebSocketClientConfig.new());
+/// Connect and configure WebSocket client handles.
+given WebSocket {
+    /// Connect a URL or GET HTTP request using default client policy.
+    public connect[T: WebSocketTarget](target: T): Result[WebSocket] =
+        WebSocket.connect_with_config(target, WebSocketClientConfig.new());
 
-/// Connect a URL or GET HTTP request using an immutable client policy.
-public let connect_from_config[T: WebSocketTarget](
-    target: T,
-    config: WebSocketClientConfig,
-): Result[WebSocket] = {
-    check_cancellation() or let error in {
-        return Result[WebSocket].Error(
-            websocket_error(
-                WebSocketErrorKind.Cancelled(),
-                "connect WebSocket",
-                error.message(),
-                source = Option[Error].Some(error),
-            ),
-        );
-    };
-    let request = target.websocket_request() or let error in {
-        return Result[WebSocket].Error(
-            if error is concrete: WebSocketError then error
-            else websocket_error(
-                WebSocketErrorKind.Url(),
-                "parse WebSocket URL",
-                error.message(),
-                source = Option[Error].Some(error),
-            ),
-        );
-    };
-    let url = request.url();
-    let scheme = when url.scheme() in {
-        .Some(value) then value.to_ascii_lowercase(),
-        .None() then return Result[WebSocket].Error(
-            websocket_error(
-                WebSocketErrorKind.Url(),
-                "parse WebSocket URL",
-                "URL must include ws or wss scheme",
-            ),
-        ),
-    };
-    if scheme != "ws" and scheme != "wss" then {
-        return Result[WebSocket].Error(
-            websocket_error(
-                WebSocketErrorKind.Url(),
-                "parse WebSocket URL",
-                "unsupported WebSocket URL scheme '\(scheme)'",
-            ),
-        );
-    };
-    if url.fragment().is_some() then {
-        return Result[WebSocket].Error(
-            websocket_error(
-                WebSocketErrorKind.Url(),
-                "parse WebSocket URL",
-                "WebSocket URL cannot contain a fragment",
-            ),
-        );
-    };
-    if url.userinfo().is_some() then {
-        return Result[WebSocket].Error(
-            websocket_error(
-                WebSocketErrorKind.Url(),
-                "parse WebSocket URL",
-                "WebSocket URL userinfo is not supported",
-            ),
-        );
-    };
-    let host_value = when url.host() in {
-        .Some(value) then value,
-        .None() then return Result[WebSocket].Error(
-            websocket_error(
-                WebSocketErrorKind.Url(),
-                "parse WebSocket URL",
-                "WebSocket URL must contain a host",
-            ),
-        ),
-    };
-    let host = websocket_host_text(host_value);
-    let secure = scheme == "wss";
-    let port = url.port_or_known_default().unwrap();
-    let connect_deadline = MonoTime.now().add(config.connect_duration);
-    let addresses = try_lookup_host(host, port, timeout = config.connect_duration) or let error in {
-        return Result[WebSocket].Error(
-            websocket_error(
-                if websocket_is_cancelled(error) then WebSocketErrorKind.Cancelled()
-                else if websocket_is_timeout(error) then WebSocketErrorKind.Timeout()
-                else WebSocketErrorKind.Dns(),
-                "resolve WebSocket host",
-                error.message(),
-                source = Option[Error].Some(error),
-            ),
-        );
-    };
-    let resolved = when addresses in {
-        .Some(values) then values,
-        .None() then return Result[WebSocket].Error(
-            websocket_timeout_error("resolve WebSocket host"),
-        ),
-    };
-    if resolved.is_empty() then {
-        return Result[WebSocket].Error(
-            websocket_error(
-                WebSocketErrorKind.Dns(),
-                "resolve WebSocket host",
-                "resolver returned no addresses",
-            ),
-        );
-    };
-    let mutable last_error = Option[Error].None();
-    let mutable socket = Option[TcpSocket].None();
-    for address in resolved then {
-        if MonoTime.now() >= connect_deadline then {
+    /// Connect a URL or GET HTTP request using an immutable client policy.
+    public connect_with_config[T: WebSocketTarget](
+        target: T,
+        config: WebSocketClientConfig,
+    ): Result[WebSocket] = {
+        check_cancellation() or let error in {
             return Result[WebSocket].Error(
-                websocket_timeout_error("connect WebSocket socket"),
+                websocket_error(
+                    WebSocketErrorKind.Cancelled(),
+                    "connect WebSocket",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
             );
         };
-        let remaining = MonoTime.now().until(connect_deadline);
-        let wait = if remaining <= config.connect_duration then remaining
-        else config.connect_duration;
-        let result = TcpSocket.try_connect(address, timeout = wait) or let error in {
-            last_error = Option[Error].Some(error);
-            continue;
-        };
-        when result in {
-            .Some(connected) then {
-                socket = Option[TcpSocket].Some(connected);
-                break;
-            },
-            .None() then continue,
-        };
-    };
-    let connected = when socket in {
-        .Some(value) then value,
-        .None() then when last_error in {
-            .Some(error) then return Result[WebSocket].Error(
-                websocket_socket_error(
-                    "connect WebSocket socket",
-                    error,
-                    WebSocketErrorKind.Connect(),
+        let request = target.websocket_request() or let error in {
+            return Result[WebSocket].Error(
+                if error is concrete: WebSocketError then error
+                else websocket_error(
+                    WebSocketErrorKind.Url(),
+                    "parse WebSocket URL",
+                    error.message(),
+                    source = Option[Error].Some(error),
                 ),
-            ),
+            );
+        };
+        let url = request.url();
+        let scheme = when url.scheme() in {
+            .Some(value) then value.to_ascii_lowercase(),
             .None() then return Result[WebSocket].Error(
                 websocket_error(
-                    WebSocketErrorKind.Timeout(),
-                    "connect WebSocket socket",
-                    "no address connected before the deadline",
+                    WebSocketErrorKind.Url(),
+                    "parse WebSocket URL",
+                    "URL must include ws or wss scheme",
                 ),
             ),
-        },
-    };
-    let websocket = WebSocket(
-        Option[TcpSocket].Some(connected),
-        Option[WebSocketTlsTransport].None(),
-        Option[TlsConnection[WebSocketTlsTransport]].None(),
-        config,
-        List[UInt8].new(),
-        0,
-        -1,
-        List[UInt8].new(),
-        false,
-        false,
-        false,
-        Option[WebSocketClose].None(),
-        Option[String].None(),
-    );
-    let handshake_deadline = MonoTime.now().add(config.handshake_duration);
-    if secure then {
-        websocket.enable_tls(host, handshake_deadline, config) or let error in {
+        };
+        if scheme != "ws" and scheme != "wss" then {
+            return Result[WebSocket].Error(
+                websocket_error(
+                    WebSocketErrorKind.Url(),
+                    "parse WebSocket URL",
+                    "unsupported WebSocket URL scheme '\(scheme)'",
+                ),
+            );
+        };
+        if url.fragment().is_some() then {
+            return Result[WebSocket].Error(
+                websocket_error(
+                    WebSocketErrorKind.Url(),
+                    "parse WebSocket URL",
+                    "WebSocket URL cannot contain a fragment",
+                ),
+            );
+        };
+        if url.userinfo().is_some() then {
+            return Result[WebSocket].Error(
+                websocket_error(
+                    WebSocketErrorKind.Url(),
+                    "parse WebSocket URL",
+                    "WebSocket URL userinfo is not supported",
+                ),
+            );
+        };
+        let host_value = when url.host() in {
+            .Some(value) then value,
+            .None() then return Result[WebSocket].Error(
+                websocket_error(
+                    WebSocketErrorKind.Url(),
+                    "parse WebSocket URL",
+                    "WebSocket URL must contain a host",
+                ),
+            ),
+        };
+        let host = websocket_host_text(host_value);
+        let secure = scheme == "wss";
+        let port = url.port_or_known_default().unwrap();
+        let connect_deadline = MonoTime.now().add(config.connect_duration);
+        let addresses = try_lookup_host(host, port, timeout = config.connect_duration) or let error in {
+            return Result[WebSocket].Error(
+                websocket_error(
+                    if websocket_is_cancelled(error) then WebSocketErrorKind.Cancelled()
+                    else if websocket_is_timeout(error) then WebSocketErrorKind.Timeout()
+                    else WebSocketErrorKind.Dns(),
+                    "resolve WebSocket host",
+                    error.message(),
+                    source = Option[Error].Some(error),
+                ),
+            );
+        };
+        let resolved = when addresses in {
+            .Some(values) then values,
+            .None() then return Result[WebSocket].Error(
+                websocket_timeout_error("resolve WebSocket host"),
+            ),
+        };
+        if resolved.is_empty() then {
+            return Result[WebSocket].Error(
+                websocket_error(
+                    WebSocketErrorKind.Dns(),
+                    "resolve WebSocket host",
+                    "resolver returned no addresses",
+                ),
+            );
+        };
+        let mutable last_error = Option[Error].None();
+        let mutable socket = Option[TcpSocket].None();
+        for address in resolved then {
+            if MonoTime.now() >= connect_deadline then {
+                return Result[WebSocket].Error(
+                    websocket_timeout_error("connect WebSocket socket"),
+                );
+            };
+            let remaining = MonoTime.now().until(connect_deadline);
+            let wait = if remaining <= config.connect_duration then remaining
+            else config.connect_duration;
+            let result = TcpSocket.try_connect(address, timeout = wait) or let error in {
+                last_error = Option[Error].Some(error);
+                continue;
+            };
+            when result in {
+                .Some(connected) then {
+                    socket = Option[TcpSocket].Some(connected);
+                    break;
+                },
+                .None() then continue,
+            };
+        };
+        let connected = when socket in {
+            .Some(value) then value,
+            .None() then when last_error in {
+                .Some(error) then return Result[WebSocket].Error(
+                    websocket_socket_error(
+                        "connect WebSocket socket",
+                        error,
+                        WebSocketErrorKind.Connect(),
+                    ),
+                ),
+                .None() then return Result[WebSocket].Error(
+                    websocket_error(
+                        WebSocketErrorKind.Timeout(),
+                        "connect WebSocket socket",
+                        "no address connected before the deadline",
+                    ),
+                ),
+            },
+        };
+        let websocket = WebSocket(
+            Option[TcpSocket].Some(connected),
+            Option[WebSocketTlsTransport].None(),
+            Option[TlsConnection[WebSocketTlsTransport]].None(),
+            false,
+            config,
+            List[UInt8].new(),
+            0,
+            -1,
+            List[UInt8].new(),
+            false,
+            false,
+            false,
+            Option[WebSocketClose].None(),
+            Option[String].None(),
+        );
+        let handshake_deadline = MonoTime.now().add(config.handshake_duration);
+        if secure then {
+            websocket.enable_tls(host, handshake_deadline, config) or let error in {
+                websocket.abort();
+                return Result[WebSocket].Error(error);
+            };
+        };
+        websocket.handshake(request, url, host, port, secure, config, handshake_deadline) or let error in {
             websocket.abort();
             return Result[WebSocket].Error(error);
         };
+        websocket.set_deadline(Option[MonoTime].None()) or let error in {
+            websocket.abort();
+            return Result[WebSocket].Error(error);
+        };
+        return Result[WebSocket].Ok(websocket);
     };
-    websocket.handshake(request, url, host, port, secure, config, handshake_deadline) or let error in {
-        websocket.abort();
-        return Result[WebSocket].Error(error);
-    };
-    websocket.set_deadline(Option[MonoTime].None()) or let error in {
-        websocket.abort();
-        return Result[WebSocket].Error(error);
-    };
-    return Result[WebSocket].Ok(websocket);
 };
 
 /// Connect using a policy as the receiver.
 given WebSocketClientConfig {
     /// Connect a URL or GET request using this policy.
     public connect[T: WebSocketTarget](self, target: T): Result[WebSocket] =
-        connect_from_config(target, self);
+        WebSocket.connect_with_config(target, self);
 };

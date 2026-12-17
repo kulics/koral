@@ -1,28 +1,28 @@
 using "std" { ... };
 // ============================================================================
-// std.net - TcpListener Type
+// std.net - TcpSocketListener Type
 // ============================================================================
-// Provides: TcpListener
+// Provides: TcpSocketListener
 // Access via: using "std/net" { ... };
 // ============================================================================
 
 using "std/io" { IoError, system_error_from_socket };
 
 /// TCP listening socket that accepts incoming connections.
-/// Created by TcpListener.bind(); the socket is closed when the listener is dropped.
+/// Created by TcpSocketListener.bind(); the socket is closed when the listener is dropped.
 /// Sendable contract: handoff to a worker thread is idiomatic (the classic
 /// accept-loop handoff); concurrent use of one listener is the caller's
 /// framing responsibility.
-public type unsafe sendable mutable TcpListener(
+public type unsafe sendable mutable TcpSocketListener(
     private mutable fd_raw: Int64,
     // `set_accept_timeout` 的截止时长；`None` = 无限等待。
     mutable accept_deadline: Option[Duration],
 );
 
 /// Drop conformance: closes the listening socket when the listener is dropped.
-given TcpListener: Drop {
+given TcpSocketListener: Drop {
 
-    /// Automatically close the socket when TcpListener is dropped.
+    /// Automatically close the socket when TcpSocketListener is dropped.
     drop(self): Void = {
         if self.fd_raw >= 0 then {
             unsafe {
@@ -33,12 +33,12 @@ given TcpListener: Drop {
 };
 
 // ============================================================================
-// TcpListener Methods
+// TcpSocketListener Methods
 // ============================================================================
 /// Create a listener with bind(), accept connections, and query the bound address.
-given TcpListener {
+given TcpSocketListener {
     /// Close the listener and wake any parked accept operation.
-    protected close(self): Result[Void] = {
+    public close(self): Result[Void] = {
         if self.fd_raw < 0 then {
             return Result[Void].Ok({});
         };
@@ -62,8 +62,8 @@ given TcpListener {
 
     /// Bind to a socket address and start listening.
     /// Flow: create socket → set SO_REUSEADDR → bind → listen(128).
-    public bind[T: ToSocketAddr](addr: T): Result[TcpListener] =
-        TcpListener.bind_with_backlog(addr, 128);
+    public bind[T: ToSocketAddr](addr: T): Result[TcpSocketListener] =
+        TcpSocketListener.bind_with_backlog(addr, 128);
 
     /// Bind to a socket address and start listening with an explicit backlog.
     /// HTTP uses this protected entry point so its server configuration owns
@@ -71,14 +71,14 @@ given TcpListener {
     protected bind_with_backlog[T: ToSocketAddr](
         addr: T,
         backlog: Int,
-    ): Result[TcpListener] = {
+    ): Result[TcpSocketListener] = {
         if backlog <= 0 or backlog > Int(Int32.max_value()) then {
-            return Result[TcpListener].Error("invalid TCP listener backlog");
+            return Result[TcpSocketListener].Error("invalid TCP listener backlog");
         };
         let addr = when addr.to_socket_addr() in {
             .Ok(value) then value,
             .Error(_) then {
-                return Result[TcpListener].Error("invalid socket address");
+                return Result[TcpSocketListener].Error("invalid socket address");
             },
         };
         // Determine address family from SocketAddr
@@ -90,7 +90,7 @@ given TcpListener {
         // Create socket
         let fd = __koral_socket_create(domain, sock_type, protocol);
         if fd < 0 then {
-            return Result[TcpListener].Error(
+            return Result[TcpSocketListener].Error(
                 system_error_from_socket(
                     operation = "create TCP socket",
                     subject = Option[String].Some(addr_text),
@@ -123,7 +123,7 @@ given TcpListener {
             unsafe {
                 __koral_socket_close(fd)
             };
-            return Result[TcpListener].Error(error);
+            return Result[TcpSocketListener].Error(error);
         };
 
         // Bind to address
@@ -140,7 +140,7 @@ given TcpListener {
             unsafe {
                 __koral_socket_close(fd)
             };
-            return Result[TcpListener].Error(error);
+            return Result[TcpSocketListener].Error(error);
         };
 
         let listen_result = unsafe {
@@ -154,10 +154,12 @@ given TcpListener {
             unsafe {
                 __koral_socket_close(fd)
             };
-            return Result[TcpListener].Error(error);
+            return Result[TcpSocketListener].Error(error);
         };
 
-        return Result[TcpListener].Ok(TcpListener(fd, Option[Duration].None()));
+        return Result[TcpSocketListener].Ok(
+            TcpSocketListener(fd, Option[Duration].None()),
+        );
     };
 
     /// Set the accept deadline: `accept` gives up after `timeout` and reports

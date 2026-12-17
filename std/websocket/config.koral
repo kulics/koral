@@ -194,3 +194,88 @@ given WebSocketClientConfig {
     /// Return the configured Origin request value.
     public origin(self): Option[String] = self.origin_value;
 };
+
+/// Build immutable WebSocket listener and handshake policy values.
+given WebSocketServerConfig {
+    /// Use a 10-second handshake budget and 16 MiB frame/message limits.
+    public new(): WebSocketServerConfig =
+        WebSocketServerConfig(
+            10s,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+            List[String].new().into_frozen_list(),
+        );
+
+    /// Set the complete TLS/HTTP Upgrade handshake timeout.
+    public with_handshake_timeout(self, timeout: Duration): WebSocketServerConfig = {
+        if timeout.as_milliseconds() < 0 then {
+            panic("WebSocket server handshake timeout cannot be negative");
+        };
+        return WebSocketServerConfig(
+            timeout,
+            self.frame_limit,
+            self.message_limit,
+            self.protocol_values,
+        );
+    };
+
+    /// Set the maximum payload bytes accepted in one frame.
+    public with_max_frame_bytes(self, bytes: Int): WebSocketServerConfig = {
+        if bytes <= 0 then {
+            panic("WebSocket server frame limit must be positive");
+        };
+        return WebSocketServerConfig(
+            self.handshake_duration,
+            bytes,
+            self.message_limit,
+            self.protocol_values,
+        );
+    };
+
+    /// Set the maximum complete message size.
+    public with_max_message_bytes(self, bytes: Int): WebSocketServerConfig = {
+        if bytes <= 0 then {
+            panic("WebSocket server message limit must be positive");
+        };
+        return WebSocketServerConfig(
+            self.handshake_duration,
+            self.frame_limit,
+            bytes,
+            self.protocol_values,
+        );
+    };
+
+    /// Set the server's accepted subprotocols in preference order.
+    public with_subprotocols(self, protocols: []String): WebSocketServerConfig = {
+        let mutable normalized = List[String].new();
+        for protocol in protocols then {
+            if not websocket_header_token(protocol) then {
+                panic("WebSocket subprotocol is not a valid HTTP token");
+            };
+            for prior in normalized then {
+                if prior.to_ascii_lowercase() == protocol.to_ascii_lowercase() then {
+                    panic("WebSocket subprotocol list contains a duplicate");
+                };
+            };
+            normalized.push(protocol);
+        };
+        return WebSocketServerConfig(
+            self.handshake_duration,
+            self.frame_limit,
+            self.message_limit,
+            normalized.into_frozen_list(),
+        );
+    };
+
+    /// Return the complete handshake timeout.
+    public handshake_timeout(self): Duration = self.handshake_duration;
+
+    /// Return the per-frame payload limit.
+    public max_frame_bytes(self): Int = self.frame_limit;
+
+    /// Return the complete-message payload limit.
+    public max_message_bytes(self): Int = self.message_limit;
+
+    /// Return accepted subprotocols in preference order.
+    public subprotocols(self): FrozenList[String] = self.protocol_values;
+};

@@ -59,6 +59,7 @@ public let stderr(): Stderr = ...;
 |---|---|
 | 字节保真 | 不做换行翻译，`\n` 就是 `\n`；文本约定归调用方（Windows 上取用时把三流切到二进制模式） |
 | 缓冲 | 三句柄都不缓冲，每次 `read` / `write` 就是一次 OS 调用；`flush` 恒 `Ok`（满足 `Writer` 面，`BufWriter` 组合无缝） |
+| 等待 | `Stdin.read` 是可取消的阻塞读；`Stdin.try_read(timeout = 0ms)` 是非阻塞轮询/带界等待，未就绪返回 `Ok(None)` |
 | 短读 / 短写 | 是常态，返回本次转移字节数；写全 / 读全归 `write_all` / `read_all` 扩展 |
 | EOF / 错误 | `Ok(0)` = EOF（不是错误）；错误走 `Result` + `last_error_message()` |
 | 互操作 | `fd()` 暴露 0/1/2，契约同 `File.fd`；`is_terminal()` 回答「是不是控制台」 |

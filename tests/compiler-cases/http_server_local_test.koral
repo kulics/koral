@@ -133,7 +133,7 @@ let main(): Int = {
         ),
         level = LogLevel.Info(),
     );
-    let server = HttpServer.bind_from_config(
+    let server = HttpServer.bind_with_config(
         "127.0.0.1:0",
         HttpServerConfig.new().with_max_request_headers(32).with_max_request_header_bytes(
             4096,
@@ -141,7 +141,7 @@ let main(): Int = {
             500ms,
         ).with_worker_threads(2).with_max_connections(16).with_task_queue_capacity(8).with_listen_backlog(
             32,
-        ),
+        ).with_shutdown_timeout(5s),
     ).expect("bind server");
     let addr = server.local_addr().expect("server local address");
     assert(addr.to_string().starts_with("127.0.0.1:"), "local server address");
@@ -370,16 +370,16 @@ let main(): Int = {
         let _ = sleep(2ms);
     };
     assert(
-        server.shutdown(timeout = 10ms).is_error(),
+        server.shutdown_with_timeout(10ms).is_error(),
         "shutdown timeout while handler is active",
     );
     assert(
         slow_request.wait().expect("slow request thread") == "/slow",
         "in-flight request drains",
     );
-    server.shutdown(timeout = 5s).expect("final server shutdown");
+    server.shutdown().expect("final server shutdown");
     serving.wait().expect("server serve thread").expect("server serve result");
-    let second_shutdown = server.shutdown(timeout = 100ms);
+    let second_shutdown = server.shutdown();
     assert(second_shutdown.is_ok(), "idempotent shutdown");
     let log_text = log_storage.try_to_string().unwrap();
     assert(log_text.lines().lazy().count() == 8, "one log per handled request");
@@ -391,7 +391,7 @@ let main(): Int = {
 
     let overload_entered = AtomicBool.new(false);
     let overload_release = AtomicBool.new(false);
-    let overload_server = HttpServer.bind_from_config(
+    let overload_server = HttpServer.bind_with_config(
         "127.0.0.1:0",
         HttpServerConfig.new().with_worker_threads(1).with_max_connections(1).with_task_queue_capacity(
             1,
@@ -433,7 +433,7 @@ let main(): Int = {
         accepted_headers.starts_with("HTTP/1.1 200 "),
         "accepted connection drains after overload rejection: \(accepted_headers)",
     );
-    overload_server.shutdown(timeout = 5s).unwrap();
+    overload_server.shutdown_with_timeout(5s).unwrap();
     overload_serving.wait().unwrap().unwrap();
     println("http server local ok");
     return 0;

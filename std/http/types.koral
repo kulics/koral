@@ -1,7 +1,8 @@
 using "std" { ... };
+using "std/ip" { IpAddr };
 using "std/async" { TaskPool };
 using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
-using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/net" { Shutdown, SocketAddr, TcpSocketListener, TcpSocket, ToSocketAddr, try_lookup_host };
 using "std/sync" { AtomicBool, AtomicUInt, Mutex };
 using "std/text" { Parseable };
 using "std/time" { MonoTime };
@@ -107,6 +108,7 @@ public type sendable HttpErrorKind {
     Dns(),
     Connect(),
     Tls(),
+    Cancelled(),
     Timeout(),
     Protocol(),
     HeaderLimit(),
@@ -272,6 +274,7 @@ public type sendable HttpServerConfig(
     protected max_connections: Int,
     protected task_queue_capacity: Int,
     protected listen_backlog: Int,
+    protected shutdown_duration: Duration,
 );
 
 protected type unsafe sendable mutable HttpServerControl(
@@ -286,7 +289,7 @@ protected type unsafe sendable mutable HttpServerControl(
 /// A shared HTTP/1.1 server handle. Concurrent use is synchronized by the
 /// listener, task pool, and atomic control state.
 public type unsafe sendable mutable HttpServer(
-    protected listener: TcpListener,
+    protected listener: TcpSocketListener,
     protected config: HttpServerConfig,
     protected tls_config: Option[TlsServerConfig],
     protected pool: TaskPool,

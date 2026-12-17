@@ -465,6 +465,8 @@ given HttpServerConfig {
     public with_max_connections(self, count: Int): HttpServerConfig;
     public with_task_queue_capacity(self, capacity: Int): HttpServerConfig;
     public with_listen_backlog(self, backlog: Int): HttpServerConfig;
+    public with_shutdown_timeout(self, timeout: Duration): HttpServerConfig;
+    public shutdown_timeout(self): Duration;
 };
 
 public type mutable HttpServer;
@@ -472,7 +474,7 @@ public type mutable HttpServer;
 given HttpServer {
     public bind[T: ToSocketAddr](addr: T): Result[HttpServer];
 
-    public bind_from_config[T: ToSocketAddr](
+    public bind_with_config[T: ToSocketAddr](
         addr: T,
         config: HttpServerConfig,
     ): Result[HttpServer];
@@ -484,7 +486,8 @@ given HttpServer {
         handler: sendable (HttpServerRequest) -> Result[HttpResponse],
     ): Result[Void];
 
-    public shutdown(self, timeout: Duration =): Result[Void];
+    public shutdown(self): Result[Void];
+    public shutdown_with_timeout(self, timeout: Duration): Result[Void];
 };
 
 public type mutable HttpRouter;
@@ -699,7 +702,7 @@ given Sha256: Digester;
 public let constant_time_equal(left: []UInt8, right: []UInt8): Bool;
 ```
 
-`std/rand.secure_random()` 已提供安全随机源，因此本模块不重复声明随机 API。SHA-256/HMAC
+`SecureRandomSource.new()` 已提供安全随机源，因此本模块不重复声明随机 API。SHA-256/HMAC
 实现必须接入经过审查的后端；`samples/sha256sum` 可验证向量，但不能把样例实现直接当作
 长期密码学实现。
 

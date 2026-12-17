@@ -450,7 +450,7 @@ API 审核结果；实施已按独立小批次完成并继续通过 API stabiliz
      `digest` / `digest_from_reader` / `hmac` 已实施。
    - hash state 使用 macOS CommonCrypto、Linux OpenSSL、Windows BCrypt/CNG；
      HMAC 由泛型 wrapper 复用 Digester；safe random 继续只由
-     `std/rand.secure_random` 提供。
+     `SecureRandomSource.new()` 提供。
 
 8. **`std/mime`**
    - `MediaType`、`ContentDisposition` 实现 `std/text.Parseable`；`Cookie` /

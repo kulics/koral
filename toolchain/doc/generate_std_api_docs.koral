@@ -29,7 +29,6 @@ using "koral_syntax" { ... };
 using "std/cli" { ... };
 using "std/os" { ... };
 
-
 using "./doc_model.koral";
 using "./doc_html.koral";
 using "./doc_relations.koral";
@@ -44,7 +43,7 @@ private type DocCommand(self_test: Bool, check_only: Bool);
 
 given DocCommand: CliCommand {
     public cli_spec(): CliSpec[DocCommand] =
-        CliSpec[DocCommand].new("koral_doc", create = () => DocCommand(false, false)).with_help(
+        CliSpec[DocCommand].command("koral_doc", create = () => DocCommand(false, false)).with_help(
             "Generate and verify standard library API documentation",
         ).flag(
             "self-test",
@@ -62,14 +61,7 @@ given DocCommand: CliCommand {
 };
 
 let main(): Void = {
-    let command = parse_cli[DocCommand](args()) or let error in {
-        if error is CliHelp then {
-            println(error.message());
-            exit(0);
-        };
-        eprintln("Error: \(error.message())");
-        exit(2);
-    };
+    let command = DocCommand.parse_cli_or_exit(args());
     if command.self_test then {
         run_self_test();
         return;
@@ -125,11 +117,7 @@ let main(): Void = {
 
     for module_key in module_keys then {
         let files = grouped.get(module_key).unwrap();
-        let api = parse_module_api(
-            module_key,
-            files,
-            public_types,
-        ) or let e in {
+        let api = parse_module_api(module_key, files, public_types) or let e in {
             failures.push(e.message());
             continue;
         };
@@ -158,15 +146,18 @@ let main(): Void = {
         pending_paths.push(docs_root.join(module_category_path(module.key, "types")));
         pending_pages.push(render_types_page(module, modules, module_keys));
 
-        pending_paths.push(docs_root.join(module_category_path(module.key, "functions")));
+        pending_paths.push(
+            docs_root.join(module_category_path(module.key, "functions")),
+        );
         pending_pages.push(render_functions_page(module, modules, module_keys));
 
-        pending_paths.push(docs_root.join(module_category_path(module.key, "variables")));
+        pending_paths.push(
+            docs_root.join(module_category_path(module.key, "variables")),
+        );
         pending_pages.push(render_variables_page(module, modules, module_keys));
 
         pending_paths.push(docs_root.join(module_category_path(module.key, "traits")));
         pending_pages.push(render_traits_page(module, modules, module_keys));
-
     };
 
     if not command.check_only then {

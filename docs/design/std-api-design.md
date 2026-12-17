@@ -470,6 +470,41 @@ Koral 走值侧学派：式样是字符串不是对象，与 `to_string`/`parse`
 
 数值转换语义（同宽符号互转受检等）见 [`numeric-families-design.md`](numeric-families-design.md)。
 
+### constructor、associated function 与 policy 命名
+
+公开签名统一遵守下面的构造规则：
+
+- **`new` 只保留最小默认构造**。必要输入仍是位置参数；未来增长的容量、栈、
+  超时、名称等 policy 不继续堆进 `new` 的默认参数。例如 `TaskPool.new(workers)`
+  与 `TaskPool.new_with_config(workers, config)`，compression codec 的
+  `new(source)` / `new_with_options(source, options)`。
+- **`*_with_config` / `*_with_options` 表示同一操作附加 policy**：一个词先
+  表示动作对象，`with` 后面只命名附加 policy。网络绑定/连接采用
+  `bind_with_config`、`bind_tls_with_config`、`connect_with_config`。
+- **`from_config` 只用于“对象的全部输入就是 config”** 的轻量 conversion，
+  例如 `TlsAcceptor.from_config(config)`；它不用于还需要 address/transport/source
+  等独立参数的操作。
+- immutable builder/config 返回 `Self` 或 `Result[Self]` 时用 `with_*`；
+  live resource 的原位 mutation 返回 `Void` / `Result[Void]` 时用 `set_*`。
+- fluent DSL 的动作词（CLI 的 `flag` / `option` / `argument` / `subspec`）
+  是明确例外；这些名称描述语法动作，不是属性 setter。
+- listener 类型包含完整 socket 语义名：`TcpSocketListener` /
+  `UnixSocketListener` / `WebSocketListener`。API 不用只剩 `Listener` 的歧义名。
+- concrete type 的 associated function 通过类型静态调用，例如
+  `Sha256.digest(...)`、`GroupCli.parse_cli(...)`、`WebSocket.connect(...)`。
+  `Self.associated()` 只在 generic 或 trait extension body 内表示当前实现类型；
+  trait 名本身不能作为 static receiver。
+
+### cancellation-aware errors
+
+每个拥有 wrapped `Error` source 的 domain error，如果底层 source chain 包含
+`CancellationError`，其 kind 必须提供 `Cancelled`，并保持原 source：
+
+- domain kind 只负责分类，不复制/拼接 cancellation message；
+- `kind` 判定走 `cancellation_reason_from_error(source)`，不解析字符串；
+- timeout 不能吞掉 cancellation，cancellation 优先于 `Timeout` / `Io` /
+  `ConnectionClosed` / `Other`。
+
 ### timeout 双角色词法（2026-11-30）
 
 `timeout` 一词在 API 里有两个语法角色，词形必须分开：

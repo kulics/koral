@@ -1,0 +1,47 @@
+// EXPECT: stdin timeout cancel ok
+
+using "std" { ... };
+using "std/async" { ... };
+using "std/io" { ... };
+using "std/proc" { Command, IoRedirect };
+
+let child_main(): Int = {
+    let mutable buffer = make_bytes(1);
+    assert(
+        stdin().try_read(into = buffer, timeout = 20ms).unwrap().is_none(),
+        "stdin timeout returns None",
+    );
+
+    let waiter = spawn_parallel_task(
+        () => {
+            let mutable blocked = make_bytes(1);
+            stdin().read(into = blocked).is_error()
+        },
+    );
+    let _ = sleep(20ms);
+    waiter.cancel();
+    assert(waiter.wait().unwrap(), "stdin read observes cancellation");
+    println("stdin timeout cancel ok");
+    return 0;
+};
+
+let main(): Int = {
+    let argv = args();
+    if argv.count() > 1 and argv[1] == "--child" then {
+        return child_main();
+    };
+
+    let process = Command.new(argv[0]).arg("--child").with_stdin(IoRedirect.Piped()).with_stdout(
+        IoRedirect.Piped(),
+    ).spawn().unwrap();
+    let stdin_pipe = process.take_stdin_pipe().unwrap();
+    let output = process.wait_output().unwrap();
+    assert(output.is_success(), "stdin child succeeds");
+    assert(
+        output.stdout_text_lossy().contains("stdin timeout cancel ok"),
+        "stdin child exercised timeout and cancellation",
+    );
+    let _ = stdin_pipe;
+    println("stdin timeout cancel ok");
+    return 0;
+};

@@ -211,7 +211,7 @@ Windows notes:
   platform separator is produced only at the syscall boundary, inside
   `std/koral_runtime.c`. Both compilers render diagnostics in that form, so the
   differential oracle can require byte-identical text.
-- `is_windows_host()` in `std/os` derives the answer from the separator the
+- `host_os().is_windows()` in `std/os` derives the answer from the target value
   runtime was compiled for, not from `OS` or any other environment variable --
   an env sniff returns "no" in a stripped environment and then `.exe` naming and
   PATH splitting both come out wrong.

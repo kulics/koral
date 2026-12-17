@@ -22,6 +22,7 @@ public type sendable ArchiveErrorKind {
     LimitExceeded(),
     Lifecycle(),
     Io(),
+    Cancelled(),
 };
 
 /// A tar/ZIP failure carrying a stable category and optional underlying error.
@@ -208,7 +209,8 @@ protected let archive_error(
 
 protected let archive_io_error(operation: String, error: Error): ArchiveError =
     ArchiveError(
-        ArchiveErrorKind.Io(),
+        if cancellation_reason_from_error(error).is_some() then ArchiveErrorKind.Cancelled()
+        else ArchiveErrorKind.Io(),
         operation,
         error.message(),
         Option[Error].Some(error),
@@ -220,7 +222,13 @@ protected let archive_wrapped_error(
     detail: String,
     error: Error,
 ): ArchiveError =
-    ArchiveError(kind, operation, detail, Option[Error].Some(error));
+    ArchiveError(
+        if cancellation_reason_from_error(error).is_some() then ArchiveErrorKind.Cancelled()
+        else kind,
+        operation,
+        detail,
+        Option[Error].Some(error),
+    );
 
 protected let archive_safe_relative_name(name: String): Bool = {
     if name.count() == 0 or name.count() > 1048576 then {

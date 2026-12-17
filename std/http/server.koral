@@ -1,7 +1,8 @@
 using "std" { ... };
-using "std/async" { TaskPool };
+using "std/ip" { IpAddr };
+using "std/async" { TaskPool, TaskPoolConfig };
 using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
-using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/net" { Shutdown, SocketAddr, TcpSocketListener, TcpSocket, ToSocketAddr, try_lookup_host };
 using "std/sync" { AtomicBool, AtomicUInt, Mutex };
 using "std/text" { Parseable };
 using "std/time" { MonoTime };
@@ -33,7 +34,7 @@ protected let handle_server_connection(
                 socket,
                 Option[MonoTime].Some(MonoTime.now().add(config.request_duration)),
             );
-            let accepted = TlsAcceptor.new(value).accept[HttpTlsTransport](
+            let accepted = TlsAcceptor.from_config(value).accept[HttpTlsTransport](
                 transport,
                 timeout = config.request_duration,
             ) or let _ in {
@@ -179,7 +180,7 @@ protected let reject_over_capacity_connection(
     when tls_config in {
         .Some(value) then {
             let transport = HttpTlsTransport(socket, Option[MonoTime].Some(deadline));
-            let accepted = TlsAcceptor.new(value).accept[HttpTlsTransport](
+            let accepted = TlsAcceptor.from_config(value).accept[HttpTlsTransport](
                 transport,
                 timeout = 1s,
             ) or let _ in {
@@ -218,17 +219,17 @@ protected let reject_over_capacity_connection(
 given HttpServer {
     /// Bind using the default HTTP server policy.
     public bind[T: ToSocketAddr](addr: T): Result[HttpServer] =
-        HttpServer.bind_from_config(addr, HttpServerConfig.new());
+        HttpServer.bind_with_config(addr, HttpServerConfig.new());
 
     /// Bind an HTTP/1.1 HTTPS listener using the default HTTP policy.
     public bind_tls[T: ToSocketAddr](
         addr: T,
         tls_config: TlsServerConfig,
     ): Result[HttpServer] =
-        HttpServer.bind_tls_from_config(addr, tls_config, HttpServerConfig.new());
+        HttpServer.bind_tls_with_config(addr, tls_config, HttpServerConfig.new());
 
     /// Bind a listening socket and create its bounded concurrent worker pool.
-    public bind_from_config[T: ToSocketAddr](
+    public bind_with_config[T: ToSocketAddr](
         addr: T,
         config: HttpServerConfig,
     ): Result[HttpServer] = {
@@ -242,7 +243,7 @@ given HttpServer {
                 ),
             );
         };
-        let listener = TcpListener.bind_with_backlog(addr, config.listen_backlog) or let error in {
+        let listener = TcpSocketListener.bind_with_backlog(addr, config.listen_backlog) or let error in {
             return Result[HttpServer].Error(
                 http_error(
                     HttpErrorKind.Connect(),
@@ -257,11 +258,13 @@ given HttpServer {
                 listener,
                 config,
                 Option[TlsServerConfig].None(),
-                TaskPool.new(
+                TaskPool.new_with_config(
                     config.worker_threads,
-                    capacity = config.task_queue_capacity,
-                    item_stack_size = 512 * 1024,
-                    name = "http-server",
+                    TaskPoolConfig.new().with_capacity(
+                        config.task_queue_capacity,
+                    ).with_item_stack_size(
+                        512 * 1024,
+                    ).with_name("http-server"),
                 ),
                 HttpServerControl(
                     AtomicBool.new(false),
@@ -276,12 +279,12 @@ given HttpServer {
     };
 
     /// Bind an HTTPS listener using explicit TLS and HTTP server policies.
-    public bind_tls_from_config[T: ToSocketAddr](
+    public bind_tls_with_config[T: ToSocketAddr](
         addr: T,
         tls_config: TlsServerConfig,
         config: HttpServerConfig,
     ): Result[HttpServer] = {
-        let server = HttpServer.bind_from_config(addr, config) or return;
+        let server = HttpServer.bind_with_config(addr, config) or return;
         let http_tls_config = tls_config.with_alpn_protocols(
             ["http/1.1"].to_frozen_list().as_slice(),
         );
@@ -392,7 +395,11 @@ given HttpServer {
     };
 
     /// Stop accepting, reject further requests, and wait for active workers.
-    public shutdown(self, timeout: Duration =): Result[Void] = {
+    public shutdown(self): Result[Void] =
+        self.shutdown_with_timeout(self.config.shutdown_duration);
+
+    /// Stop accepting and wait for active workers using an explicit timeout.
+    public shutdown_with_timeout(self, timeout: Duration): Result[Void] = {
         if timeout.as_milliseconds() < 0 then {
             return Result[Void].Error(
                 http_error(

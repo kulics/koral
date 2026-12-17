@@ -1,0 +1,285 @@
+using "std" { ... };
+using "std/base64" { decode_base64, encode_base64 };
+using "std/crypto" { Digester, Sha1 };
+using "std/net" { Shutdown, SocketAddr, TcpSocket, TcpSocketListener, ToSocketAddr };
+using "std/time" { MonoTime };
+using "std/tls" { TlsAcceptor, TlsConnection, TlsServerConfig };
+
+private let websocket_server_client_config(
+    config: WebSocketServerConfig,
+): WebSocketClientConfig = {
+    return WebSocketClientConfig.new().with_handshake_timeout(
+        config.handshake_timeout(),
+    ).with_max_frame_bytes(config.max_frame_bytes()).with_max_message_bytes(
+        config.max_message_bytes(),
+    ).with_subprotocols(config.subprotocols().as_slice());
+};
+
+private let websocket_server_protocol(
+    headers: List[Pair[String, String]],
+    configured: FrozenList[String],
+): Option[String] = {
+    let offered_values = websocket_header_values(headers, "Sec-WebSocket-Protocol");
+    for configured_protocol in configured then {
+        for offered_value in offered_values then {
+            if websocket_header_contains_token(offered_value, configured_protocol) then {
+                return Option[String].Some(configured_protocol);
+            };
+        };
+    };
+    return Option[String].None();
+};
+
+private let websocket_server_error(detail: String): WebSocketError =
+    websocket_error(WebSocketErrorKind.Handshake(), "accept WebSocket connection", detail);
+
+private let websocket_server_handshake(
+    websocket: WebSocket,
+    deadline: MonoTime,
+    config: WebSocketServerConfig,
+): Result[Void] = {
+    let request_line = websocket.read_handshake_line(Option[MonoTime].Some(deadline)) or return;
+    let parts = List[String].new();
+    for part in request_line.split(" ") then {
+        parts.push(part);
+    };
+    if parts.count() != 3 or parts[0] != "GET" or parts[1].is_empty() or parts[2] != "HTTP/1.1" then {
+        return Result[Void].Error(
+            websocket_server_error("invalid WebSocket HTTP request line"),
+        );
+    };
+
+    let headers = List[Pair[String, String]].new();
+    let mutable header_bytes = request_line.count() + 2;
+    while true then {
+        let line = websocket.read_handshake_line(Option[MonoTime].Some(deadline)) or return;
+        if line.is_empty() then {
+            break;
+        };
+        header_bytes += line.count() + 2;
+        if header_bytes > 65536 then {
+            return Result[Void].Error(
+                websocket_server_error("upgrade request headers exceed limits"),
+            );
+        };
+        let colon = when line.find(":") in {
+            .Some(value) then value,
+            .None() then return Result[Void].Error(
+                websocket_server_error("upgrade request field is missing ':'"),
+            ),
+        };
+        let name = line.substring(0..<colon);
+        let value = line.substring((colon + 1)..<line.count()).trim();
+        if not websocket_header_token(name) or not valid_websocket_field_value(value) then {
+            return Result[Void].Error(
+                websocket_server_error("upgrade request contains an invalid field"),
+            );
+        };
+        headers.push(Pair[String, String](name, value));
+    };
+
+    let upgrade_values = websocket_header_values(headers, "Upgrade");
+    let connection_values = websocket_header_values(headers, "Connection");
+    if upgrade_values.count() != 1 or not websocket_header_contains_token(
+        upgrade_values[0],
+        "websocket",
+    ) then {
+        return Result[Void].Error(
+            websocket_server_error("missing or invalid Upgrade: websocket field"),
+        );
+    };
+    let mutable connection_upgrade = false;
+    for value in connection_values then {
+        if websocket_header_contains_token(value, "upgrade") then {
+            connection_upgrade = true;
+        };
+    };
+    if not connection_upgrade then {
+        return Result[Void].Error(
+            websocket_server_error("missing Upgrade token in Connection field"),
+        );
+    };
+
+    let versions = websocket_header_values(headers, "Sec-WebSocket-Version");
+    if versions.count() != 1 or versions[0].trim() != "13" then {
+        return Result[Void].Error(
+            websocket_server_error("Sec-WebSocket-Version must be 13"),
+        );
+    };
+    let keys = websocket_header_values(headers, "Sec-WebSocket-Key");
+    if keys.count() != 1 then {
+        return Result[Void].Error(
+            websocket_server_error("request must contain exactly one Sec-WebSocket-Key"),
+        );
+    };
+    let key_bytes = decode_base64(keys[0].trim()) or let error in {
+        return Result[Void].Error(
+            websocket_error(
+                WebSocketErrorKind.Handshake(),
+                "accept WebSocket connection",
+                error.message(),
+                source = Option[Error].Some(error),
+            ),
+        );
+    };
+    if key_bytes.count() != 16 then {
+        return Result[Void].Error(
+            websocket_server_error("Sec-WebSocket-Key must decode to 16 bytes"),
+        );
+    };
+
+    let protocol = websocket_server_protocol(headers, config.subprotocols());
+    let accept_source = keys[0].trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let accept = encode_base64(Sha1.digest(accept_source.as_bytes()).bytes().as_slice());
+    let mutable response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n";
+    when protocol in {
+        .Some(selected) then {
+            response += "Sec-WebSocket-Protocol: " + selected + "\r\n";
+            websocket.negotiated_protocol = Option[String].Some(selected);
+        },
+        .None() then {
+            websocket.negotiated_protocol = Option[String].None();
+        },
+    };
+    response += "\r\n";
+    websocket.raw_write_all(
+        response.as_bytes(),
+        Option[MonoTime].Some(deadline),
+        "write WebSocket upgrade response",
+    ) or return;
+    websocket.set_deadline(Option[MonoTime].None()) or return;
+    return Result[Void].Ok({});
+};
+
+/// Bind, accept, and configure WebSocket server connections.
+given WebSocketListener {
+    /// Bind a plain TCP WebSocket listener with default server policy.
+    public bind[T: ToSocketAddr](addr: T): Result[WebSocketListener] =
+        WebSocketListener.bind_with_config(addr, WebSocketServerConfig.new());
+
+    /// Bind a plain TCP WebSocket listener with explicit server policy.
+    public bind_with_config[T: ToSocketAddr](
+        addr: T,
+        config: WebSocketServerConfig,
+    ): Result[WebSocketListener] = {
+        let listener = TcpSocketListener.bind(addr) or return;
+        return Result[WebSocketListener].Ok(
+            WebSocketListener(listener, Option[TlsServerConfig].None(), config),
+        );
+    };
+
+    /// Bind a TLS WebSocket listener with default server policy.
+    public bind_tls[T: ToSocketAddr](
+        addr: T,
+        tls_config: TlsServerConfig,
+    ): Result[WebSocketListener] =
+        WebSocketListener.bind_tls_with_config(
+            addr,
+            tls_config,
+            WebSocketServerConfig.new(),
+        );
+
+    /// Bind a TLS WebSocket listener with explicit server policy.
+    public bind_tls_with_config[T: ToSocketAddr](
+        addr: T,
+        tls_config: TlsServerConfig,
+        config: WebSocketServerConfig,
+    ): Result[WebSocketListener] = {
+        let listener = TcpSocketListener.bind(addr) or return;
+        return Result[WebSocketListener].Ok(
+            WebSocketListener(listener, Option[TlsServerConfig].Some(tls_config), config),
+        );
+    };
+
+    /// Accept and complete one TLS/HTTP WebSocket handshake.
+    public accept(self): Result[WebSocket] = {
+        check_cancellation() or return;
+        let pair = self.listener.accept() or return;
+        let socket = pair.first;
+        let deadline = MonoTime.now().add(self.config_value.handshake_duration);
+        let mutable tls_transport = Option[WebSocketTlsTransport].None();
+        let mutable tls_connection = Option[TlsConnection[WebSocketTlsTransport]].None();
+        when self.tls_config_value in {
+            .Some(tls_config) then {
+                let transport = WebSocketTlsTransport(
+                    socket,
+                    Option[MonoTime].Some(deadline),
+                );
+                let accepted = TlsAcceptor.from_config(tls_config).accept[WebSocketTlsTransport](
+                    transport,
+                    timeout = self.config_value.handshake_duration,
+                ) or let error in {
+                    let _ = socket.shutdown(Shutdown.Both());
+                    return Result[WebSocket].Error(
+                        websocket_socket_error(
+                            "WebSocket TLS server handshake",
+                            error,
+                            WebSocketErrorKind.Tls(),
+                        ),
+                    );
+                };
+                tls_transport = Option[WebSocketTlsTransport].Some(transport);
+                tls_connection = Option[TlsConnection[WebSocketTlsTransport]].Some(
+                    accepted,
+                );
+            },
+            .None() then {},
+        };
+        let client_config = websocket_server_client_config(self.config_value);
+        let websocket = WebSocket(
+            Option[TcpSocket].Some(socket),
+            tls_transport,
+            tls_connection,
+            true,
+            client_config,
+            List[UInt8].new(),
+            0,
+            -1,
+            List[UInt8].new(),
+            false,
+            false,
+            false,
+            Option[WebSocketClose].None(),
+            Option[String].None(),
+        );
+        websocket_server_handshake(websocket, deadline, self.config_value) or let error in {
+            websocket.abort();
+            return Result[WebSocket].Error(error);
+        };
+        return Result[WebSocket].Ok(websocket);
+    };
+
+    /// Return the bound TCP listener address.
+    public local_addr(self): Result[SocketAddr] = self.listener.local_addr();
+
+    /// Whether accepted connections require TLS.
+    public is_tls(self): Bool = self.tls_config_value.is_some();
+
+    /// Return the server framing and handshake policy.
+    public config(self): WebSocketServerConfig = self.config_value;
+
+    /// Set or clear the TCP accept timeout.
+    public set_accept_timeout(self, timeout: Option[Duration]): Result[Void] =
+        self.listener.set_accept_timeout(timeout);
+
+    /// Return the configured TCP accept timeout.
+    public accept_timeout(self): Option[Duration] = self.listener.accept_timeout();
+
+    /// Replace the complete TLS/HTTP Upgrade timeout for future accepts.
+    public set_handshake_timeout(self, timeout: Duration): Void = {
+        self.config_value = self.config_value.with_handshake_timeout(timeout);
+    };
+
+    /// Return the complete TLS/HTTP Upgrade timeout.
+    public handshake_timeout(self): Duration = self.config_value.handshake_timeout();
+
+    /// Close the underlying listener.
+    public close(self): Result[Void] = self.listener.close();
+};
+
+/// Close the underlying listener when the WebSocketListener is dropped.
+given WebSocketListener: Drop {
+    drop(self): Void = {
+        let _ = self.close();
+    };
+};

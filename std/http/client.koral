@@ -1,8 +1,9 @@
 using "std" { ... };
+using "std/ip" { IpAddr };
 using "std/async" { TaskPool };
 using "std/base64" { encode_base64 };
 using "std/io" { ByteBuffer, IoError, Reader, SystemError, Writer };
-using "std/net" { IpAddr, Shutdown, SocketAddr, TcpListener, TcpSocket, ToSocketAddr, try_lookup_host };
+using "std/net" { Shutdown, SocketAddr, TcpSocketListener, TcpSocket, ToSocketAddr, try_lookup_host };
 using "std/sync" { AtomicBool, AtomicUInt, Mutex };
 using "std/text" { Parseable };
 using "std/time" { MonoTime };
@@ -131,7 +132,12 @@ protected let classify_io_error(
     operation: String,
     error: Error,
     kind: HttpErrorKind,
-): HttpError = if is_timeout_error(error) then http_error(
+): HttpError = if cancellation_reason_from_error(error).is_some() then http_error(
+    HttpErrorKind.Cancelled(),
+    operation,
+    error.message(),
+    source = Option[Error].Some(error),
+) else if is_timeout_error(error) then http_error(
     HttpErrorKind.Timeout(),
     operation,
     error.message(),

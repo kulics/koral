@@ -473,6 +473,7 @@ protected type sendable TaskPoolErrorValue {
 /// Stable classifications for task-pool failures.
 public type sendable TaskPoolErrorKind {
     Closed(),
+    Cancelled(),
     WorkerWaitFailed(),
 };
 
@@ -492,7 +493,8 @@ given TaskPoolError {
     /// Return the stable failure classification.
     public kind(self): TaskPoolErrorKind = when self.value in {
         .Closed() then TaskPoolErrorKind.Closed(),
-        .WorkerWaitFailed(_) then TaskPoolErrorKind.WorkerWaitFailed(),
+        .WorkerWaitFailed(cause) then if cancellation_reason_from_error(cause).is_some() then TaskPoolErrorKind.Cancelled(
+        ) else TaskPoolErrorKind.WorkerWaitFailed(),
     };
 };
 
@@ -518,6 +520,77 @@ given TaskPoolError: Error {
 /// 执行——拉取式派发即负载均衡。挂起不占线程：工作项阻塞于 IO/锁/定时器
 /// 时，同工位其它工作项继续跑。等完成走现成件：批次 = LatchGate，单件/
 /// 结果 = 闭包自捕获通道。
+/// Immutable policy for TaskPool construction.
+public type sendable TaskPoolConfig(
+    protected capacity_value: Int,
+    protected item_stack_size_value: Int,
+    protected worker_stack_size_value: Int,
+    protected name_value: String,
+);
+
+/// Construct and refine TaskPool policy.
+given TaskPoolConfig {
+    /// Use the historical bounded queue, default stacks, and generic pool name.
+    public new(): TaskPoolConfig = TaskPoolConfig(1024, 0, 0, "task-pool");
+
+    /// Set the bounded queue capacity.
+    public with_capacity(self, capacity: Int): TaskPoolConfig = {
+        if capacity <= 0 then {
+            panic("TaskPoolConfig.with_capacity: capacity must be positive");
+        };
+        return TaskPoolConfig(
+            capacity,
+            self.item_stack_size_value,
+            self.worker_stack_size_value,
+            self.name_value,
+        );
+    };
+
+    /// Set the stack size used for submitted work items.
+    public with_item_stack_size(self, bytes: Int): TaskPoolConfig = {
+        if bytes < 0 then {
+            panic("TaskPoolConfig.with_item_stack_size: negative stack size");
+        };
+        return TaskPoolConfig(
+            self.capacity_value,
+            bytes,
+            self.worker_stack_size_value,
+            self.name_value,
+        );
+    };
+
+    /// Set the stack size used for worker threads.
+    public with_worker_stack_size(self, bytes: Int): TaskPoolConfig = {
+        if bytes < 0 then {
+            panic("TaskPoolConfig.with_worker_stack_size: negative stack size");
+        };
+        return TaskPoolConfig(
+            self.capacity_value,
+            self.item_stack_size_value,
+            bytes,
+            self.name_value,
+        );
+    };
+
+    /// Set the pool name used by worker and work-item diagnostics.
+    public with_name(self, name: String): TaskPoolConfig =
+        TaskPoolConfig(
+            self.capacity_value,
+            self.item_stack_size_value,
+            self.worker_stack_size_value,
+            name,
+        );
+
+    /// Return the queue capacity.
+    public capacity(self): Int = self.capacity_value;
+    /// Return the work-item stack size.
+    public item_stack_size(self): Int = self.item_stack_size_value;
+    /// Return the worker stack size.
+    public worker_stack_size(self): Int = self.worker_stack_size_value;
+    /// Return the diagnostic pool name.
+    public name(self): String = self.name_value;
+};
+
 /// Sendable contract: CROSS-THREAD SHARED —— spawn/close/wait 跨线程调用惯用
 /// 且安全；内部状态自同步（队列短自旋锁、原子在途计数、工位
 /// 句柄各自幂等）。
@@ -555,43 +628,43 @@ given TaskPool {
     ///     .Error(_) then permits.release(),
     /// };
     /// ```
-    public new(
-        workers: Int,
-        capacity: Int = 1024,
-        item_stack_size: Int = 0,
-        worker_stack_size: Int = 0,
-        name: String = "task-pool",
-    ): TaskPool = {
+    public new(workers: Int): TaskPool =
+        TaskPool.new_with_config(workers, TaskPoolConfig.new());
+
+    /// Build a pool with explicit immutable policy.
+    public new_with_config(workers: Int, config: TaskPoolConfig): TaskPool = {
         if workers <= 0 then {
             panic("TaskPool.new: workers must be positive");
         };
-        if capacity <= 0 then {
+        if config.capacity() <= 0 then {
             panic("TaskPool.new: capacity must be positive");
         };
-        if item_stack_size < 0 or worker_stack_size < 0 then {
+        if config.item_stack_size() < 0 or config.worker_stack_size() < 0 then {
             panic("TaskPool.new: negative stack size");
         };
 
-        let queue = TaskQueue.new(capacity);
+        let queue = TaskQueue.new(config.capacity());
         let mu = Mutex.new();
         let tracker = WorkTracker(mu, mu.new_condvar(), 0);
 
         let handles = List[Thread[Void]].new();
         let mutable i = 0;
         while i < workers then {
-            let worker_name = if name == "" then {
+            let worker_name = if config.name() == "" then {
                 "pool-worker-" + i.to_string()
             } else {
-                name + "-worker-" + i.to_string()
+                config.name() + "-worker-" + i.to_string()
             };
             let station: sendable () -> Void = () => {
-                station_loop(queue, tracker, name, item_stack_size);
+                station_loop(queue, tracker, config.name(), config.item_stack_size());
             };
-            handles.push(spawn_station(station, worker_name, worker_stack_size));
+            handles.push(
+                spawn_station(station, worker_name, config.worker_stack_size()),
+            );
             i = i + 1;
         };
 
-        return TaskPool(queue, name, tracker, handles, workers);
+        return TaskPool(queue, config.name(), tracker, handles, workers);
     };
 
     /// Submit one typed work item and return its cancellable completion handle.

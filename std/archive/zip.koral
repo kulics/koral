@@ -297,6 +297,7 @@ given[R: ReaderAt] ZipEntryReader[R]: Reader {
             let mutable kind = ArchiveErrorKind.Io();
             if error is concrete: CompressionError then {
                 kind = when concrete.kind() in {
+                    .Cancelled() then ArchiveErrorKind.Cancelled(),
                     .Io() then ArchiveErrorKind.Io(),
                     .Truncated() then ArchiveErrorKind.Truncated(),
                     .DecodedLimit() then ArchiveErrorKind.LimitExceeded(),
@@ -471,9 +472,9 @@ given[W: Writer] ZipWriter[W] {
             };
         } else {
             let counter = ZipCountingWriter[W](self.inner_ref(), 0);
-            let encoder = DeflateEncoder[ZipCountingWriter[W]].new(
+            let encoder = DeflateEncoder[ZipCountingWriter[W]].new_with_options(
                 counter,
-                options = CompressionOptions.new(),
+                CompressionOptions.new(),
             ) or let error in {
                 return Result[Void].Error(
                     self.remember(
@@ -1213,9 +1214,9 @@ protected let zip_open_entry[R: ReaderAt](
     let payload = when entry.entry_compression in {
         .Store() then ZipPayload[R].Store(section),
         .Deflate() then {
-            let decoder = DeflateDecoder[ZipSectionReader[R]].new(
+            let decoder = DeflateDecoder[ZipSectionReader[R]].new_with_options(
                 section,
-                options = DecompressionOptions.new(
+                DecompressionOptions.new(
                     max_output_bytes = if entry.uncomp_size > Int64.max_value() then Int.max_value(
                     ) else Int(entry.uncomp_size),
                 ),

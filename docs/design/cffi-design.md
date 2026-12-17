@@ -34,7 +34,7 @@ Koral 编译到 C，CFFI 是它与 C 世界的全部接口。设计目标从项�
 |---|---|
 | 导出 | `let foreign` 只有无体形态（`foreign function cannot have a body`）；Koral 函数是闭包盒，进不了 C 指针槽 |
 | C 名 | C 符号 = Koral 名逐字照抄；codegen 的 `cname_map` 机制已在（注释原话「a declared cname is used verbatim: it exists to spell the real symbol」）但**源码没有语法写它**；大写名 parse error；C 关键字撞名静默炸 C 编译 |
-| 按目标存在 | 语言零条件编译；平台差异躲在 runtime C 单元的 `#if`、`is_windows_host()` 运行时判、driver 硬编码平台库里 |
+| 按目标存在 | 语言零条件编译；平台差异躲在 runtime C 单元的 `#if`、typed `host_os()/host_arch()` 值、driver 硬编码平台库里 |
 | 原生源文件 | `modules[*] = { entry, links }`；一次 clang = `生成.c + std/koral_runtime.c + std/runtime/*.c -I std …`；C 文件无处声明，runtime 文件集合是 driver 硬编码特例 |
 
 ### 提案过闸

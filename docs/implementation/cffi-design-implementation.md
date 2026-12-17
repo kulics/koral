@@ -91,7 +91,7 @@
 |---|---|
 | `compiler/koralc` | manifest（`PackageModuleConfig` / `ResolvedModuleSpec` 加 `c_sources` / `platform`；闭集键校验、包根约束、`.c` 限定、顶层 `c_sources`/`platform` 拒绝为 moved）、driver（`c_sources_of` 沿模块图聚合按路径去重、`run_clang` 拆「编译 C 单元 + 链接」、平台硬编码删除、runtime 链接库改读 std manifest、`koral_exports.h` 随 emit-c 落盘）、codegen（`generate_exports_header`）、可达性（导出体入根） |
 | `compiler-reference`（Swift seed） | 同上镜像（host os 原子走 `#if os(...)`） |
-| `std` | `__koral_host_os`（`koral_runtime.c/.h`，ABI 6→7）、`std/os.host_os_name()`、`koral.json` 主模块 `platform` 收编 bcrypt/ws2_32/psapi（windows）、m/pthread（linux） |
+| `std` | `__koral_host_os`（`koral_runtime.c/.h`，ABI 6→7）、typed `std/os.host_os()`、`koral.json` 主模块 `platform` 收编 bcrypt/ws2_32/psapi（windows）、m/pthread（linux） |
 | `docs/design/module-design.md` §5.1 | 字段表 + 字段细则 |
 | `tests/compiler-cases` | 新包用例 `cffi_c_sources_export_ok` |
 
@@ -102,7 +102,7 @@
 - **runtime 的链接库有家**：`koral_runtime.c` 是 std 的文件，其平台库声明在 std 主模块的
   `platform` 覆盖层里，driver 在拾取 runtime 的同一位置读它——`--no-std` 也链 runtime，
   所以这条不随模块图走。driver 硬编码删除。
-- **os 原子一个词表**：`__koral_host_os` → `std/os.host_os_name()` → `platform` 键查询，
+- **os 原子一个词表**：`__koral_host_os` → `std/os.host_os().name()` → `platform` 键查询，
   与 `#if os("...")`（P3）同一封闭集；`is_os_condition_atom` 是唯一判定处。
 - **导出头**：`koral_exports.h` 随 emit-c / build 落在输出目录（= `c_sources` 的 include
   路径）；内容 = 有体 `let foreign` 原型（**C 名**）+ 导出全局量 `extern` + 签名所需的类型
@@ -126,7 +126,7 @@
   bootstrap 门 445s、stage2 393s、差分 896s；用例总数含新包用例），自举定值点
   （s3.c == s4.c）与 dangling 扫描过，运行时压力、样例、工具链（koralfmt 264/264 +
   语料 249、koral-tool 9/9、doc --check 14 模块）、7 包 lint 全过。随批动作仅一件：
-  `std/os` 新增 `host_os_name` 后重生成 `docs/api/std`。
+  `std/os` 新增 typed host OS 后重生成 `docs/api/std`。
 
 ### 实现中发现的既有问题（随批处置）
 
@@ -148,7 +148,7 @@
 | `compiler/koralc` | lexer（`#` 记号）、parser（新文件 `build_cond.koral`：条件树 + 迷你文法 + 分区检查 + 选枝；`parse_program` 重排为「条目表 → 检查 → 选枝」）、`Parser` 携带构建目标原子、`is_arch_condition_atom`（与 `is_os_condition_atom` 同家） |
 | `compiler-reference`（Swift seed） | 同上镜像（新文件 `ParserBuildCond.swift`；宿主原子走 `#if os/arch` 编译期判定；**顺手修掉** `Token.===` 显式对照表缺 `.hash` 行的坑） |
 | `toolchain/koral-syntax`（koralfmt） | Token `#`、`CstItem.IfBuild` + `CstBuildCond`、解析（分支块条目循环与文件级同一套注释/空行/using 规则）、打印（条件与分支块版式）、validate 递归 |
-| `std` | `__koral_host_arch`（runtime，ABI 7→8）、`std/os.host_arch_name()` |
+| `std` | `__koral_host_arch`（runtime，ABI 7→8）、typed `std/os.host_arch()` |
 | `docs/guide/grammar.bnf` | `<build-cond-decl>` + 迷你文法 + 分区/using 规则注释 |
 | `docs/guide/document.md` / `document-zh.md` | 「Build-Conditional Declarations / 条件编译声明」节 |
 | `tests/compiler-cases` | 3 新用例（见下） |
@@ -161,7 +161,7 @@
 - **分区检查 = 纯语法的互斥判定**：同名声明两两求「存在同一 `#if` 构造使二者分居
   then*/else*」；双方都不带条件的同名对不归它管（sema 的重复声明口径不变）。构造身份 =
   `#` 记号的行列（文件内唯一）。
-- **选枝的目标原子**：`host_os_name()` / `host_arch_name()`（koralc 经 std/os 取宿主；
+- **选枝的目标原子**：`host_os().name()` / `host_arch().name()`（koralc 经 std/os 取宿主；
   seed 走 `#if os/arch`）——target == host，交叉编译到来时由调用注入。
 - **未决 5 首切口径**（已回写设计）：using 位置逐列表递归，`#if` 按「（递归）含 using 即
   using 项」分类；mixed `#if` 选枝后可能翻转相对顺序——纯风格残留，导入图与顺序无关。
@@ -186,7 +186,7 @@
   bootstrap 门 449s、stage2 403s、差分 920s；用例总数含 3 个 `#if` 用例），自举定值点
   （s3.c == s4.c）与 dangling 扫描过，运行时压力、样例、工具链（koralfmt 268/268 +
   语料 250、koral-tool 9/9、doc --check 14 模块）、7 包 lint 全过。随批动作仅一件：
-  `std/os` 新增 `host_arch_name` 后重生成 `docs/api/std`。
+  `std/os` 新增 typed host architecture 后重生成 `docs/api/std`。
 
 ## P4 —— C 名收口（2026-11-07）
 
