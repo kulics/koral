@@ -1,8 +1,11 @@
-# api/ — 静态 HTML API 文档
+# api/ — API 文档
 
-`api/std/` 是由 `toolchain/doc` 生成的自包含静态站点。打开
-[`std/index.html`](std/index.html) 即可浏览；也可放到任意静态文件服务器下。
-页面只使用 HTML 和仓库生成的本地 CSS，不依赖 JavaScript、CDN、外部字体或搜索服务。
+`api/std/` 是由 `toolchain/doc` 从同一套 API 模型生成的两种入口：
+
+- **GitHub 上阅读**：打开 [`std/README.md`](std/README.md)，Markdown 会由 GitHub
+  直接渲染，模块页也都使用 `README.md`。
+- **浏览器中阅读**：打开 [`std/index.html`](std/index.html)；也可放到任意静态文件服务器
+  下。页面只使用 HTML 和仓库生成的本地 CSS，不依赖 JavaScript、CDN、外部字体或搜索服务。
 
 手改生成文件会在下次生成时被覆盖，`--check` 也会报 STALE。
 
@@ -12,10 +15,12 @@
 api/
   README.md      本文件（手写，不要放进 std/）
   std/           生成器独占目录
+    README.md    GitHub 可直接渲染的模块索引
     index.html   模块索引
     style.css    本地响应式样式（含深色模式与打印样式）
     modules/
       io/
+        README.md        GitHub 可直接渲染的完整模块 API
         index.html       模块概览与分类索引
         types.html       类型 + inherent given / trait 实现
         functions.html   模块函数
@@ -48,11 +53,13 @@ cd toolchain/doc
 
 每个类型会列出其固有 `given` 与实现的 trait；每个 trait 反向列出所有实现类型。
 顶层类型、函数、变量、trait、`given` 与 `given` 中的公开方法都可折叠。
+trait 与 `given` 中每个方法也会像模块函数一样列出参数、返回值及约束中关联的类型。
 顶层项与 `given` 默认展开，单个方法默认折叠，
 不再把整个实现块塞进一个代码框。
 struct 的公开字段单独显示在 **Fields**，enum 的关联值单独显示在
 **Variants**；类型标题不再内联字段列表。
-`given` 不再生成独立分类页；它只出现在对应类型页和 trait 页的关联区。
+`given` 不再生成独立 HTML 分类页；HTML 中只出现在对应类型页和 trait 页的关联区，
+GitHub Markdown 模块页则在 **Given blocks** 中保留全部块。
 同名类型通过“当前模块优先、全局唯一”规则解析，歧义时只显示名称而不制造错误链接。
 
 `--check` 把磁盘上的页与生成器当前输出**逐字节**比对，不一致就报

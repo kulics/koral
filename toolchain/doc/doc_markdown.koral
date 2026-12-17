@@ -1,0 +1,319 @@
+// GitHub-renderable API documentation generated from the same model as HTML.
+
+let module_readme_path(module_key: String): String =
+    module_dir_path(module_key) + "/README.md";
+
+let markdown_target_link(
+    page_path: String,
+    modules: List[ModuleApi],
+    preferred: String,
+    name: String,
+): String = when find_type_module(modules, preferred, name) in {
+    .Some(module_key) then {
+        "[`" + name + "`](" + site_href(
+            page_path,
+            module_readme_path(module_key) + "#" + type_anchor(name),
+        ) + ")"
+    },
+    .None() then when find_trait_module(modules, preferred, name) in {
+        .Some(module_key) then {
+            "[`" + name + "`](" + site_href(
+                page_path,
+                module_readme_path(module_key) + "#" + trait_anchor(name),
+            ) + ")"
+        },
+        .None() then "`" + name + "`",
+    },
+};
+
+let markdown_module_link(
+    page_path: String,
+    module_key: String,
+): String =
+    "[`" + module_key + "`](" + site_href(
+        page_path,
+        module_readme_path(module_key),
+    ) + ")";
+
+let append_markdown_docs(lines: List[String], docs: List[String]): Void = {
+    for doc in docs then {
+        lines.push(doc_text(doc));
+    };
+    if not docs.is_empty() then {
+        lines.push("");
+    };
+};
+
+let append_markdown_signature(lines: List[String], signature: String): Void = {
+    lines.push("```koral");
+    lines.push(signature.trim_ascii());
+    lines.push("```");
+    lines.push("");
+};
+
+let append_related_types_markdown(
+    lines: List[String],
+    names: List[String],
+    page_path: String,
+    modules: List[ModuleApi],
+    owner_module: String,
+): Void = {
+    if names.is_empty() then {
+        return;
+    };
+    let mutable links = List[String].new();
+    for name in names then {
+        links.push(markdown_target_link(page_path, modules, owner_module, name));
+    };
+    lines.push("**Related types:** " + links.join_to_string(", "));
+    lines.push("");
+};
+
+let append_markdown_members(
+    lines: List[String],
+    members: List[ApiMember],
+    heading: String,
+    page_path: String,
+    modules: List[ModuleApi],
+    owner_module: String,
+): Void = {
+    if members.is_empty() then {
+        return;
+    };
+    lines.push("#### " + heading);
+    lines.push("");
+    for member in members then {
+        lines.push("##### `" + member.name + "`");
+        lines.push("");
+        append_markdown_docs(lines, member.docs);
+        append_markdown_signature(lines, signature_heading(member.text));
+        append_related_types_markdown(
+            lines,
+            member.related_types,
+            page_path,
+            modules,
+            owner_module,
+        );
+    };
+};
+
+let append_markdown_given(
+    lines: List[String],
+    declaration: Decl,
+    owner_module: String,
+    page_path: String,
+    modules: List[ModuleApi],
+): Void = {
+    lines.push("### `" + signature_heading(declaration.text) + "`");
+    lines.push("");
+    lines.push(
+        "- **Target:** " + markdown_target_link(
+            page_path,
+            modules,
+            owner_module,
+            declaration.target_name,
+        ),
+    );
+    if not declaration.trait_name.is_empty() then {
+        lines.push(
+            "- **Trait:** " + markdown_target_link(
+                page_path,
+                modules,
+                owner_module,
+                declaration.trait_name,
+            ),
+        );
+    };
+    lines.push(
+        "- **Defined in:** " + markdown_module_link(page_path, owner_module),
+    );
+    lines.push("");
+    append_markdown_docs(lines, declaration.docs);
+    append_related_types_markdown(
+        lines,
+        declaration.related_types,
+        page_path,
+        modules,
+        owner_module,
+    );
+    append_markdown_members(
+        lines,
+        declaration.members,
+        "Methods",
+        page_path,
+        modules,
+        owner_module,
+    );
+};
+
+let append_markdown_type_details(
+    lines: List[String],
+    declaration: Decl,
+    page_path: String,
+    modules: List[ModuleApi],
+    owner_module: String,
+): Void = {
+    if declaration.detail_label.is_empty() or declaration.details.is_empty() then {
+        return;
+    };
+    lines.push("#### " + declaration.detail_label);
+    lines.push("");
+    for detail in declaration.details then {
+        lines.push("##### `" + detail.name + "`");
+        lines.push("");
+        append_markdown_docs(lines, detail.docs);
+        append_markdown_signature(lines, signature_heading(detail.text));
+        append_related_types_markdown(
+            lines,
+            detail.related_types,
+            page_path,
+            modules,
+            owner_module,
+        );
+    };
+};
+
+let append_markdown_declaration(
+    lines: List[String],
+    declaration: Decl,
+    anchor: String,
+    page_path: String,
+    modules: List[ModuleApi],
+    owner_module: String,
+): Void = {
+    lines.push("<a id=\"" + anchor + "\"></a>");
+    lines.push("### `" + declaration.name + "`");
+    lines.push("");
+    append_markdown_docs(lines, declaration.docs);
+    append_markdown_signature(lines, signature_heading(declaration.text));
+    append_related_types_markdown(
+        lines,
+        declaration.related_types,
+        page_path,
+        modules,
+        owner_module,
+    );
+};
+
+let render_index_markdown(module_keys: List[String]): String = {
+    let mutable lines = List[String].new();
+    lines.push("<!-- GENERATED by toolchain/doc. Do not edit by hand. -->");
+    lines.push("# Koral Standard Library API");
+    lines.push("");
+    lines.push(
+        "Browse the GitHub-renderable API reference below, or open [the full HTML documentation](index.html) locally in a browser.",
+    );
+    lines.push("");
+    lines.push("## Modules");
+    lines.push("");
+    for module_key in module_keys then {
+        lines.push("- [`" + module_key + "`](" + module_readme_path(module_key) + ")");
+    };
+    lines.push("");
+    return lines.join_to_string("\n") + "\n";
+};
+
+let render_module_markdown(
+    module: ModuleApi,
+    modules: List[ModuleApi],
+): String = {
+    let page_path = module_readme_path(module.key);
+    let mutable lines = List[String].new();
+    lines.push("<!-- GENERATED by toolchain/doc. Do not edit by hand. -->");
+    lines.push("# `" + module.key + "`");
+    lines.push("");
+    lines.push(
+        "[Koral API](../../README.md) · [Full HTML reference](index.html)",
+    );
+    lines.push("");
+    lines.push(
+        "- [Types](#types) · [Functions](#functions) · [Variables](#variables) · [Traits](#traits) · [Given blocks](#given-blocks)",
+    );
+    lines.push("");
+
+    lines.push("<a id=\"types\"></a>");
+    lines.push("## Types");
+    lines.push("");
+    for declaration in module.api.types then {
+        append_markdown_declaration(
+            lines,
+            declaration,
+            type_anchor(declaration.name),
+            page_path,
+            modules,
+            module.key,
+        );
+        append_markdown_type_details(
+            lines,
+            declaration,
+            page_path,
+            modules,
+            module.key,
+        );
+    };
+
+    lines.push("<a id=\"functions\"></a>");
+    lines.push("## Functions");
+    lines.push("");
+    for declaration in module.api.free_functions then {
+        append_markdown_declaration(
+            lines,
+            declaration,
+            "function-" + item_slug(declaration.name),
+            page_path,
+            modules,
+            module.key,
+        );
+    };
+
+    lines.push("<a id=\"variables\"></a>");
+    lines.push("## Variables");
+    lines.push("");
+    for declaration in module.api.variables then {
+        append_markdown_declaration(
+            lines,
+            declaration,
+            "variable-" + item_slug(declaration.name),
+            page_path,
+            modules,
+            module.key,
+        );
+    };
+
+    lines.push("<a id=\"traits\"></a>");
+    lines.push("## Traits");
+    lines.push("");
+    for declaration in module.api.traits then {
+        append_markdown_declaration(
+            lines,
+            declaration,
+            trait_anchor(declaration.name),
+            page_path,
+            modules,
+            module.key,
+        );
+        append_markdown_members(
+            lines,
+            declaration.members,
+            "Required methods",
+            page_path,
+            modules,
+            module.key,
+        );
+    };
+
+    lines.push("<a id=\"given-blocks\"></a>");
+    lines.push("## Given blocks");
+    lines.push("");
+    for declaration in module.api.givens then {
+        append_markdown_given(
+            lines,
+            declaration,
+            module.key,
+            page_path,
+            modules,
+        );
+    };
+
+    return lines.join_to_string("\n") + "\n";
+};
