@@ -49,12 +49,12 @@ let repeated(byte: UInt8, count: Int): List[UInt8] = {
 };
 
 let hash_bytes(input: List[UInt8]): String =
-    input.borrow_slice((window) => encode_hex(sha256(window)));
+    input.borrow_slice((window) => Sha256.digest(window).to_hex());
 
-let hash_reader(input: List[UInt8], chunk: Int): Result[[]UInt8] =
-    sha256_from_reader(CryptoShortReader(input, 0, chunk));
+let hash_reader(input: List[UInt8], chunk: Int): Result[Digest] =
+    Sha256.digest_from_reader(CryptoShortReader(input, 0, chunk));
 
-let stream_hash[D: Digest](digest: D, input: List[UInt8], chunk: Int): []UInt8 = {
+let stream_hash[D: Digester](digest: D, input: List[UInt8], chunk: Int): Digest = {
     let mutable cursor = 0;
     while cursor < input.count() then {
         let start = cursor;
@@ -62,29 +62,33 @@ let stream_hash[D: Digest](digest: D, input: List[UInt8], chunk: Int): []UInt8 =
         input.borrow_slice((window) => digest.update(window[start..<end]));
         cursor = end;
     };
-    return digest.finalize();
+    return digest.finish();
 };
 
 let main(): Int = {
-    let sha1_empty = sha1("".as_bytes());
+    let sha1_empty = Sha1.digest("".as_bytes());
     assert(
-        encode_hex(sha1_empty) == "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+        sha1_empty.to_hex() == "da39a3ee5e6b4b0d3255bfef95601890afd80709",
         "SHA-1 empty vector",
     );
-    assert(sha1_empty.count() == 20, "SHA-1 digest length");
+    assert(sha1_empty.len() == 20, "SHA-1 digest length");
     assert(
-        encode_hex(sha1("abc".as_bytes())) == "a9993e364706816aba3e25717850c26c9cd0d89d",
+        sha1_empty.constant_time_equals(Sha1.digest("".as_bytes())),
+        "Digest constant-time equality",
+    );
+    assert(
+        Sha1.digest("abc".as_bytes()).to_hex() == "a9993e364706816aba3e25717850c26c9cd0d89d",
         "SHA-1 abc vector",
     );
     assert(
-        encode_hex(sha512("".as_bytes())) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+        Sha512.digest("".as_bytes()).to_hex() == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
         "SHA-512 empty vector",
     );
     assert(
-        encode_hex(sha512("abc".as_bytes())) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        Sha512.digest("abc".as_bytes()).to_hex() == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
         "SHA-512 abc vector",
     );
-    assert(sha512("abc".as_bytes()).count() == 64, "SHA-512 digest length");
+    assert(Sha512.digest("abc".as_bytes()).len() == 64, "SHA-512 digest length");
     println("crypto digest vectors ok");
 
     let sha1_state = Sha1.new();
@@ -94,17 +98,17 @@ let main(): Int = {
     sha1_state.update("abc".as_bytes());
     let sha1_small = make_bytes(19);
     assert(
-        sha1_state.finalize_into(sha1_small).is_error(),
+        sha1_state.finish_into(sha1_small).is_error(),
         "undersized finalize buffer is rejected without consuming state",
     );
     let mutable sha1_output = make_bytes(21);
     sha1_output[20] = UInt8(255);
-    sha1_state.finalize_into(sha1_output).unwrap();
+    sha1_state.finish_into(sha1_output).unwrap();
     assert(
         encode_hex(sha1_output[0..<20]) == "a9993e364706816aba3e25717850c26c9cd0d89d",
-        "finalize_into writes exact digest prefix",
+        "finish_into writes exact digest prefix",
     );
-    assert(sha1_output[20] == UInt8(255), "finalize_into preserves trailing bytes");
+    assert(sha1_output[20] == UInt8(255), "finish_into preserves trailing bytes");
 
     let sha256_state = Sha256.new();
     let sha512_state = Sha512.new();
@@ -115,24 +119,22 @@ let main(): Int = {
     assert(sha512_state.block_size() == 128, "SHA-512 block size");
     assert(sha512_state.output_size() == 64, "SHA-512 output size");
 
-    let empty = encode_hex(sha256("".as_bytes()));
+    let empty = Sha256.digest("".as_bytes()).to_hex();
     assert(
         empty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "SHA-256 empty vector",
     );
     assert(
-        encode_hex(sha256("abc".as_bytes())) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        Sha256.digest("abc".as_bytes()).to_hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         "SHA-256 abc vector",
     );
     assert(
-        encode_hex(
-            sha256(
-                "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_bytes(),
-            ),
-        ) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        Sha256.digest(
+            "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_bytes(),
+        ).to_hex() == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
         "SHA-256 multi-block vector",
     );
-    assert(sha256("abc".as_bytes()).count() == 32, "digest byte length");
+    assert(Sha256.digest("abc".as_bytes()).len() == 32, "digest byte length");
     println("crypto SHA-256 vectors ok");
 
     let input = bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
@@ -146,13 +148,13 @@ let main(): Int = {
             cursor = end;
         };
         assert(
-            encode_hex(hasher.finalize()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            hasher.finish().to_hex() == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
             "streaming chunk \(chunk)",
         );
     };
     let streaming_empty = Sha256.new();
     streaming_empty.update("".as_bytes());
-    assert(encode_hex(streaming_empty.finalize()) == empty, "streaming empty input");
+    assert(streaming_empty.finish().to_hex() == empty, "streaming empty input");
     let million_a = repeated('a', 1000000);
     assert(
         hash_bytes(million_a) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
@@ -161,27 +163,26 @@ let main(): Int = {
     println("crypto SHA-256 streaming ok");
 
     assert(
-        encode_hex(stream_hash(Sha1.new(), input, 7)) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+        stream_hash(Sha1.new(), input, 7).to_hex() == "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
         "SHA-1 Digest streaming vector",
     );
     assert(
-        encode_hex(stream_hash(Sha512.new(), bytes("abc"), 1)) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        stream_hash(Sha512.new(), bytes("abc"), 1).to_hex() == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
         "SHA-512 Digest streaming vector",
     );
 
     for chunk in 1..<17 then {
         assert(
-            encode_hex(hash_reader(input, chunk).unwrap()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            hash_reader(input, chunk).unwrap().to_hex() == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
             "reader chunk \(chunk)",
         );
     };
     assert(
-        encode_hex(
-            sha256_from_reader(CryptoShortReader(List[UInt8].new(), 0, 1)).unwrap(),
+        Sha256.digest_from_reader(CryptoShortReader(List[UInt8].new(), 0, 1)).unwrap().to_hex(
         ) == empty,
         "empty short reader",
     );
-    when sha256_from_reader(CryptoFailingReader()) in {
+    when Sha256.digest_from_reader(CryptoFailingReader()) in {
         .Ok(_) then assert(false, "failing reader was accepted"),
         .Error(error) then assert(
             error.message() == "crypto reader failed",
@@ -189,49 +190,66 @@ let main(): Int = {
         ),
     };
     assert(
-        encode_hex(sha1_from_reader(CryptoShortReader(bytes("abc"), 0, 1)).unwrap()) == "a9993e364706816aba3e25717850c26c9cd0d89d",
+        Sha1.digest_from_reader(CryptoShortReader(bytes("abc"), 0, 1)).unwrap().to_hex() == "a9993e364706816aba3e25717850c26c9cd0d89d",
         "SHA-1 reader",
     );
     assert(
-        encode_hex(sha512_from_reader(CryptoShortReader(bytes("abc"), 0, 2)).unwrap()) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        Sha512.digest_from_reader(CryptoShortReader(bytes("abc"), 0, 2)).unwrap().to_hex(
+        ) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
         "SHA-512 reader",
     );
     println("crypto reader ok");
 
     let hmac_case_1_key = repeated(UInt8(11), 20);
     let hmac_case_1 = hmac_case_1_key.borrow_slice(
-        (key) => encode_hex(hmac_sha256(key, message = "Hi There".as_bytes())),
+        (key) => Sha256.hmac(key, message = "Hi There".as_bytes()).to_hex(),
     );
     assert(
         hmac_case_1 == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
         "RFC 4231 HMAC case 1",
     );
     assert(
-        encode_hex(
-            hmac_sha256(
-                "key".as_bytes(),
-                message = "The quick brown fox jumps over the lazy dog".as_bytes(),
-            ),
-        ) == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+        Sha256.hmac(
+            "key".as_bytes(),
+            message = "The quick brown fox jumps over the lazy dog".as_bytes(),
+        ).to_hex() == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
         "RFC 4231 common HMAC vector",
     );
     assert(
-        encode_hex(
-            hmac_sha256(
-                "Jefe".as_bytes(),
-                message = "what do ya want for nothing?".as_bytes(),
-            ),
-        ) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        Sha256.hmac(
+            "Jefe".as_bytes(),
+            message = "what do ya want for nothing?".as_bytes(),
+        ).to_hex() == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
         "RFC 4231 HMAC case 2",
     );
     println("crypto HMAC-SHA256 vectors ok");
 
     let hmac_512_case_1 = hmac_case_1_key.borrow_slice(
-        (key) => encode_hex(hmac_sha512(key, message = "Hi There".as_bytes())),
+        (key) => Sha512.hmac(key, message = "Hi There".as_bytes()).to_hex(),
     );
     assert(
         hmac_512_case_1 == "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
         "RFC 4231 HMAC-SHA512 case 1",
+    );
+    let long_hmac_key = repeated(UInt8(170), 131);
+    let long_hmac = long_hmac_key.borrow_slice(
+        (key) => Sha256.hmac(
+            key,
+            message = "Test Using Larger Than Block-Size Key - Hash Key First".as_bytes(),
+        ),
+    );
+    assert(
+        long_hmac.to_hex() == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+        "RFC 4231 HMAC long-key hashing",
+    );
+    let hmac_state = Hmac[Sha256].from_key("key".as_bytes());
+    assert(hmac_state.algorithm() == "HMAC-SHA-256", "generic HMAC algorithm");
+    assert(hmac_state.block_size() == 64, "generic HMAC block size");
+    assert(hmac_state.output_size() == 32, "generic HMAC output size");
+    hmac_state.update("The quick brown fox jumps over the lazy dog".as_bytes());
+    assert(
+        hmac_state.finish().to_hex() == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+        "generic HMAC wrapper",
     );
     println("crypto HMAC-SHA512 vectors ok");
 

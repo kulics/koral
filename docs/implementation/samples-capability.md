@@ -64,7 +64,7 @@
 
 文件 CLI / 流式。黄金参照是 NIST 向量。
 
-样例只负责打开文件、调用 `std/crypto.sha256_from_reader` 并格式化输出；不再携带
+样例只负责打开文件、调用 `Sha256.digest_from_reader` 并格式化输出；不再携带
 SHA-256 压缩实现。这个边界让 NIST 向量同时覆盖公开 std 后端和样例的文件
 streaming，避免把 consumer 当成独立密码学实现。
 

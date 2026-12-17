@@ -445,10 +445,12 @@ API 审核结果；实施已按独立小批次完成并继续通过 API stabiliz
      global logger、TaskLocal、queue、metrics/tracing 仍不属于 P1。
 
 7. **`std/crypto`**
-   - 可扩展 `Digest` trait、streaming `Sha1` / `Sha256` / `Sha512`、单次
-     hash/HMAC、reader helpers 与 `constant_time_equal` 已实施。
-   - SHA-256/HMAC 使用 macOS CommonCrypto、Linux OpenSSL、Windows BCrypt/CNG；
-     safe random 继续只由 `std/rand.secure_random` 提供。
+   - 可扩展 `Digester` trait、immutable `Digest` result、streaming
+     `Sha1` / `Sha256` / `Sha512`、泛型 `Hmac[D]` 与静态
+     `digest` / `digest_from_reader` / `hmac` 已实施。
+   - hash state 使用 macOS CommonCrypto、Linux OpenSSL、Windows BCrypt/CNG；
+     HMAC 由泛型 wrapper 复用 Digester；safe random 继续只由
+     `std/rand.secure_random` 提供。
 
 8. **`std/mime`**
    - `MediaType`、`ContentDisposition` 实现 `std/text.Parseable`；`Cookie` /

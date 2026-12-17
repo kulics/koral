@@ -226,16 +226,16 @@ scope、metrics、tracing、采样或动态 filter。
 
 ## P1-B `std/crypto`
 
-`std/crypto` 冻结可扩展的 `Digest` trait、mutable streaming `Sha1` /
-`Sha256` / `Sha512`、单次 `sha1` / `sha256` / `sha512`、对应
-`*_from_reader`、`hmac_sha256` / `hmac_sha512` 与 `constant_time_equal`。
-`Digest` 提供可扩展 `algorithm(): String`、`block_size()`、`output_size()`、
-`update()` 与 `finalize_into()`；`given Digest.finalize()` 统一提供 exact-size
-allocation。完成结果是 owned immutable `[]UInt8`，由调用方按需使用
-`std/hex.encode_hex`。三种 state 的终结操作释放平台 context，并拒绝再调用
-`update` / `finalize`。
+`std/crypto` 冻结可扩展的 `Digester` trait、immutable `Digest` result、
+mutable streaming `Sha1` / `Sha256` / `Sha512` 与泛型 `Hmac[D]`。
+`Digester` 提供 `new(): Self`、可扩展 `algorithm(): String`、
+`block_size()`、`output_size()`、`update()` 与 `finish_into()`；
+`given Digester.finish()` 统一分配结果，`digest` / `digest_from_reader` /
+`hmac` 是由 `Self` 绑定的 trait 静态方法，直接以 `Sha256.digest(...)`
+等形式调用。短 output buffer 返回 Error 且不消耗 state；成功 finish 释放平台
+context，并拒绝再次 update/finish。
 
-三个 `*_from_reader` helper 在 8 KiB buffer 上循环 Reader，短读不影响结果，
+三个 `Digester.digest_from_reader` specializations 在 8 KiB buffer 上循环 Reader，短读不影响结果，
 EOF 后 finish，底层 Reader `Error` 原样返回。密码学算法没有在 Koral 或项目
 C shim 中重写：
 macOS 走 CommonCrypto，Linux 走 OpenSSL EVP/HMAC，Windows 走 BCrypt/CNG。
@@ -245,7 +245,7 @@ shim 仅保存 native context、复制输入/输出并映射失败。`constant_t
 
 `std/rand.secure_random()` 继续是唯一的标准安全随机入口；`std/crypto` 不
 重复提供随机 API。本次把 `samples/sha256sum` 改成
-`std/crypto.sha256_from_reader` 的消费者，使样例只保留 CLI 与 file policy；旧的
+`Sha256.digest_from_reader` 的消费者，使样例只保留 CLI 与 file policy；旧的
 sample 内 SHA-256 compression 逻辑已移除。
 
 验证固定 SHA-1/SHA-256/SHA-512 vector、million-`a` SHA-256、RFC 4231

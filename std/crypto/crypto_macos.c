@@ -1,5 +1,4 @@
 #include <CommonCrypto/CommonDigest.h>
-#include <CommonCrypto/CommonHMAC.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -89,28 +88,6 @@ int __koral_sha512_finish(void *opaque, uint8_t out[64]) {
 
 void __koral_sha512_free(void *opaque) {
     free(opaque);
-}
-
-int __koral_hmac_sha256(
-    const uint8_t *key,
-    size_t key_length,
-    const uint8_t *message,
-    size_t message_length,
-    uint8_t out[32]
-) {
-    CCHmac(kCCHmacAlgSHA256, key, key_length, message, message_length, out);
-    return 0;
-}
-
-int __koral_hmac_sha512(
-    const uint8_t *key,
-    size_t key_length,
-    const uint8_t *message,
-    size_t message_length,
-    uint8_t out[64]
-) {
-    CCHmac(kCCHmacAlgSHA512, key, key_length, message, message_length, out);
-    return 0;
 }
 
 int __koral_constant_time_equal(

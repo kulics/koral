@@ -1,6 +1,4 @@
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
-#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -23,33 +21,6 @@ static int digest_finish(
 ) {
     unsigned int length = 0;
     return EVP_DigestFinal_ex((EVP_MD_CTX *)opaque, out, &length) == 1 &&
-                   length == expected_length
-               ? 0
-               : -1;
-}
-
-static int hmac(
-    const EVP_MD *algorithm,
-    const uint8_t *key,
-    size_t key_length,
-    const uint8_t *message,
-    size_t message_length,
-    uint8_t *out,
-    unsigned int expected_length
-) {
-    if (key_length > INT_MAX) {
-        return -1;
-    }
-    unsigned int length = 0;
-    return HMAC(
-               algorithm,
-               key,
-               (int)key_length,
-               message,
-               message_length,
-               out,
-               &length
-           ) &&
                    length == expected_length
                ? 0
                : -1;
@@ -101,42 +72,6 @@ int __koral_sha512_finish(void *opaque, uint8_t out[64]) {
 
 void __koral_sha512_free(void *opaque) {
     EVP_MD_CTX_free((EVP_MD_CTX *)opaque);
-}
-
-int __koral_hmac_sha256(
-    const uint8_t *key,
-    size_t key_length,
-    const uint8_t *message,
-    size_t message_length,
-    uint8_t out[32]
-) {
-    return hmac(
-        EVP_sha256(),
-        key,
-        key_length,
-        message,
-        message_length,
-        out,
-        32
-    );
-}
-
-int __koral_hmac_sha512(
-    const uint8_t *key,
-    size_t key_length,
-    const uint8_t *message,
-    size_t message_length,
-    uint8_t out[64]
-) {
-    return hmac(
-        EVP_sha512(),
-        key,
-        key_length,
-        message,
-        message_length,
-        out,
-        64
-    );
 }
 
 int __koral_constant_time_equal(
