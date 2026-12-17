@@ -115,7 +115,7 @@ The **primary gate** is the suite against `bin/compiler/koralc`. Build the seed 
 
 ```bash
 cd compiler-reference && swift build -c release && cd ..
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc --release -o bin/compiler
 compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.json --target-module compiler_runner -o bin/compiler-test-runner
 ./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc -j=8
 ```
@@ -144,7 +144,7 @@ swift build -c release
 cd ..
 
 # 2) Build the compiler and the test runner WITH THE SEED (trust boundary above)
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc --release -o bin/compiler
 compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.json --target-module compiler_runner -o bin/compiler-test-runner
 
 # 3) PRIMARY GATE — the suite against bin/compiler/koralc
@@ -242,7 +242,7 @@ step 4 自举不动点 → step 5 stage2 → step 6 differential → samples →
 改 `compiler/koralc/` 时的**权威闸门是 step 3**，可以单独跑（省掉 seed 与 differential）：
 
 ```bash
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json   --target-module koralc -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config compiler/koral.json   --target-module koralc --release -o bin/compiler
 bin/compiler-test-runner/compiler_runner --compiler bootstrap   --bootstrap-koralc bin/compiler/koralc --timeout 60 -j 4 --report-file .verify-work/gate.log
 ```
 
@@ -439,18 +439,18 @@ Recommended flow:
 
 ```bash
 # 1) Build stage1 with the frozen seed
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc --release -o bin/compiler
 
 # 2) Generate stage2 C
 ./bin/compiler/koralc emit-c --package-config compiler/koral.json --target-module koralc -o bin/compiler-stage2
 
 # 3) Compile stage2
 RUNTIME_C_SOURCES=(std/koral_runtime.c std/runtime/*.c)
-clang bin/compiler-stage2/koralc.c "${RUNTIME_C_SOURCES[@]}" -I std -o bin/compiler-stage2/koralc -Wno-everything -O1
+clang bin/compiler-stage2/koralc.c "${RUNTIME_C_SOURCES[@]}" -I std -o bin/compiler-stage2/koralc -Wno-everything -O2
 
 # 4) Generate later stages one step at a time
 ./bin/compiler-stage2/koralc emit-c --package-config compiler/koral.json --target-module koralc -o bin/compiler-stage3
-clang bin/compiler-stage3/koralc.c "${RUNTIME_C_SOURCES[@]}" -I std -o bin/compiler-stage3/koralc -Wno-everything -O1
+clang bin/compiler-stage3/koralc.c "${RUNTIME_C_SOURCES[@]}" -I std -o bin/compiler-stage3/koralc -Wno-everything -O2
 ./bin/compiler-stage3/koralc emit-c --package-config compiler/koral.json --target-module koralc -o bin/compiler-stage4
 ```
 
@@ -850,7 +850,7 @@ How integration tests run (current behavior):
 cd compiler-reference
 swift build -c release
 cd ..
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc --release -o bin/compiler
 compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.json --target-module compiler_runner -o bin/compiler-test-runner
 ./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc -j=8
 ```
@@ -1028,7 +1028,7 @@ swift build -c release
 cd ..
 
 # 2) Build bootstrap and the shared test runner WITH THE SEED (trust boundary above)
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc --release -o bin/compiler
 compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.json --target-module compiler_runner -o bin/compiler-test-runner
 
 # 3) PRIMARY GATE — run the suite against bin/compiler/koralc

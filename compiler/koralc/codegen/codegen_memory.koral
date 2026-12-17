@@ -46,22 +46,73 @@ type EnumNicheLayout(
 
 given CodeGen {
     public needs_drop(self, var_type: Type): Bool = {
-        let mapped_needs_drop = when var_type in {
+        when self.needs_drop_cache.get(var_type) in {
+            .Some(result) then return result,
+            .None() then {},
+        };
+        let mutable result = when var_type in {
             .OpaqueType(def_id) then {
                 when self.context.lookup_type(def_id) in {
                     .Some(mapped) then when mapped in {
                         .TraitObject(...) then true,
-                        _ then type_needs_drop(mapped),
+                        _ then self.needs_drop(mapped),
                     },
                     .None() then false,
                 }
             },
+            .StructureType(def_id) then if self.is_foreign_type_def_id(def_id) then false
+                else self.nominal_type_needs_drop(var_type, Option[DefId].Some(def_id)),
+            .EnumType(def_id) then self.nominal_type_needs_drop(
+                var_type,
+                Option[DefId].Some(def_id),
+            ),
+            .GenericStruct(...) or .GenericEnum(...) then self.nominal_type_needs_drop(
+                var_type,
+                self.find_type_def_id_by_layout_or_template(var_type),
+            ),
+            .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_)
+            or .PointerType(_) or .MutablePointerType(_) then false,
+            .ReferenceType(_) or .MutableReferenceType(_) or .FunctionType(...)
+            or .WeakReferenceType(_) or .MutableWeakReferenceType(_)
+            or .TraitObject(...) or .TypeVar(_) then true,
             _ then false,
         };
-        if mapped_needs_drop then {
+        self.needs_drop_cache.insert(var_type, result);
+        return result;
+    };
+
+    nominal_type_needs_drop(self, var_type: Type, def_id: Option[DefId]): Bool = {
+        if self.uses_managed_nominal_representation(var_type) then {
             return true;
         };
-        return type_needs_drop(var_type);
+        return when def_id in {
+            .Some(id) then {
+                when self.concrete_struct_fields_from_def(id) in {
+                    .Some(fields) then {
+                        for field in fields then {
+                            if self.needs_drop(field.field_type) then {
+                                return true;
+                            };
+                        };
+                    },
+                    .None() then {},
+                };
+                when self.concrete_enum_cases_from_def(id) in {
+                    .Some(cases) then {
+                        for case_info in cases then {
+                            for field in case_info.fields then {
+                                if self.needs_drop(field.field_type) then {
+                                    return true;
+                                };
+                            };
+                        };
+                    },
+                    .None() then {},
+                };
+                false
+            },
+            .None() then true,
+        };
     };
 
     // ── RC 分流（concurrency-design.md §RC 分流）────────────────────────────
@@ -438,6 +489,20 @@ given CodeGen {
         };
     };
 
+    public guarded_drop_dtor_name(self, var_type: Type): String = {
+        let key = self.c_type_name(var_type);
+        when self.guarded_drop_dtor_names.get(key) in {
+            .Some(existing) then return existing,
+            .None() then {},
+        };
+        let name = "__koral_guarded_dtor_\(self.guarded_drop_dtor_defs.count())";
+        self.guarded_drop_dtor_names.insert(key, name);
+        self.guarded_drop_dtor_defs.push(
+            "static __koral_Dtor const \(name) = \(self.drop_function_pointer(var_type));\n",
+        );
+        return name;
+    };
+
     /// 为没有现成 `void (*)(void*)` glue 的类型物化一个 thunk，并返回函数名。
     materialize_drop_thunk(self, var_type: Type): String = {
         let key = self.c_type_name(var_type);
@@ -478,13 +543,16 @@ given CodeGen {
             fn_ptr_typedef_marker(),
             with = self.foreign_function_typedef_code(),
         );
-        if self.drop_thunk_defs.count() == 0 then {
+        if self.drop_thunk_defs.count() == 0 and self.guarded_drop_dtor_defs.count() == 0 then {
             return with_typedefs;
         };
         let mutable code = StringBuilder.new();
         for thunk in self.drop_thunk_defs then {
             code.push_string(thunk);
             code.push_string("\n");
+        };
+        for definition in self.guarded_drop_dtor_defs then {
+            code.push_string(definition);
         };
         return with_typedefs.replace_all(drop_thunk_marker(), with = code.to_string());
     };

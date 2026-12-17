@@ -1,9 +1,8 @@
 #ifndef KORAL_RUNTIME_H
 #define KORAL_RUNTIME_H
 
-// v8: 非原子 RC 族（concurrency-design.md §RC 分流）——`*_nonatomic` 的
-// retain/release/weak/closure-env 入口与析构慢路径。
-#define KORAL_RUNTIME_ABI_VERSION 8
+// v9: 非原子 RC 族与 codegen 守卫析构入口。
+#define KORAL_RUNTIME_ABI_VERSION 9
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -80,6 +79,11 @@ struct __koral_Ref {
 };
 
 typedef void (*__koral_Dtor)(void*);
+
+// Codegen uses this out-of-line helper for tracked-local cleanup. Keeping the
+// guard and dtor call in one runtime translation unit prevents every cleanup
+// site from inflating the caller's C body and inliner work.
+void __koral_guarded_drop(_Bool* initialized, void* value, __koral_Dtor dtor);
 
 struct __koral_WeakRef {
     void* control;

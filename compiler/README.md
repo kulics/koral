@@ -15,8 +15,12 @@ cd ../compiler-reference && swift build -c release && cd ..
 
 # this implementation, built BY the seed
 ../compiler-reference/.build/release/koralc build \
-  --package-config koral.json --target-module koralc -o ../bin/compiler
+  --package-config koral.json --target-module koralc --release -o ../bin/compiler
 ```
+
+The self-hosting compiler is intentionally release-built because the generated compiler runs the
+full frontend several times during bootstrap. Set `KORAL_PROFILE_PHASES=1` to print type-check,
+monomorphization, MIR and codegen timings from either compiler implementation.
 
 **Trust boundary:** the test harness is also built by the seed, never by this implementation. If
 the compiler under test built the thing meant to test it, a codegen defect here would corrupt the

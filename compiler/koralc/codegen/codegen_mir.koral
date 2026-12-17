@@ -668,6 +668,12 @@ type mutable MIRFunctionCodeEmitter(
     mutable current_owner_callable_name_cache_prefix: Option[String],
     mutable callable_name_cache: Dict[UInt, String],
     mutable consumed_locals: Dict[Int, Bool],
+    // 多个 return 共享一次清理尾声，避免每个出口把整个局部表展开成相同
+    // guarded drop 序列；大函数当前因此会按「返回数 × 局部数」膨胀。
+    mutable uses_shared_return_cleanup: Bool,
+    // 只有大函数需要把逐点 cleanup 外联；小函数保留直线快路径，避免编译
+    // 器自身的海量短生命周期值因额外函数调用而变慢。
+    mutable outlines_guarded_drops: Bool,
     // 本函数体是否发射过 alloc_memory（含增长/创建辅助）。为 true 时函数
     // 定义带 KORAL_NOINLINE —— 见 koral_runtime.h 该宏处的注释。
     mutable saw_alloc_memory: Bool,
@@ -778,6 +784,12 @@ given MIRFunctionCodeEmitter {
         for local in function.locals then {
             local_by_id.insert(local.id.raw_value, local);
         };
+        let mutable return_count = 0;
+        for block in function.blocks then {
+            if block.terminator is .ReturnValue(...) then {
+                return_count += 1;
+            };
+        };
         return MIRFunctionCodeEmitter(
             codegen,
             function,
@@ -802,6 +814,8 @@ given MIRFunctionCodeEmitter {
             },
             Dict[UInt, String].new(),
             Dict[Int, Bool].new(),
+            return_count > 1 and plan.tracked_init_locals.count() > 0,
+            plan.tracked_init_locals.count() > 64,
             false,
         );
     };
@@ -814,6 +828,7 @@ given MIRFunctionCodeEmitter {
             self.emit_block(block);
             block_index += 1;
         };
+        self.emit_shared_return_cleanup();
     };
 
     public emit_body_and_get_nested_definitions(self): String = {
@@ -905,6 +920,13 @@ given MIRFunctionCodeEmitter {
                 },
                 .None() then {},
             };
+        };
+        if self.uses_shared_return_cleanup and not self.codegen.type_is_void_or_never(
+            self.function.return_type,
+        ) then {
+            self.codegen.add_indent();
+            self.codegen.buffer.push_string(self.codegen.c_type_name(self.function.return_type));
+            self.codegen.buffer.push_string(" __mir_return_value;\n");
         };
     };
 
@@ -1392,8 +1414,7 @@ given MIRFunctionCodeEmitter {
                 // 泛型方法在返回类型实参 = Void 的实例化上，MIR 仍带 Void 值操作数
                 // （`return result` 于 R := Void）——C 侧 void 函数不能 return 值。
                 if self.type_of_operand(op) is .VoidType() then {
-                    self.codegen.add_indent();
-                    self.codegen.buffer.push_string("return;\n");
+                    self.emit_shared_return_jump();
                     return;
                 };
                 let raw_emission = self.emit_operand_value(op);
@@ -1410,7 +1431,9 @@ given MIRFunctionCodeEmitter {
                         temp,
                         true,
                     );
-                    self.emit_root_cleanup(Option[MIRLocalID].None());
+                    if not self.uses_shared_return_cleanup then {
+                        self.emit_root_cleanup(Option[MIRLocalID].None());
+                    };
                     temp
                 } else {
                     // Treat returning a local as moving ownership to the caller.
@@ -1420,7 +1443,9 @@ given MIRFunctionCodeEmitter {
                         .Some(local_id) then self.set_init_flag(local_id, false),
                         .None() then {},
                     };
-                    self.emit_root_cleanup(self.local_id_from_operand(op));
+                    if not self.uses_shared_return_cleanup then {
+                        self.emit_root_cleanup(self.local_id_from_operand(op));
+                    };
                     // For borrowed reference parameters, retain before returning so the
                     // caller receives an owned reference. Without this, the caller and
                     // the callee parameter share the same control block, and both
@@ -1438,6 +1463,15 @@ given MIRFunctionCodeEmitter {
                     };
                     emission.expression
                 };
+                if self.uses_shared_return_cleanup then {
+                    self.codegen.add_indent();
+                    self.codegen.buffer.push_string("__mir_return_value = ");
+                    self.codegen.buffer.push_string(return_expression);
+                    self.codegen.buffer.push_string(";\n");
+                    self.emit_residual_cleanups(emission, not should_copy);
+                    self.emit_shared_return_jump();
+                    return;
+                };
                 self.codegen.add_indent();
                 self.codegen.buffer.push_string("return ");
                 self.codegen.buffer.push_string(return_expression);
@@ -1445,10 +1479,34 @@ given MIRFunctionCodeEmitter {
                 self.emit_residual_cleanups(emission, not should_copy);
             },
             .None() then {
-                self.emit_root_cleanup(Option[MIRLocalID].None());
-                self.codegen.add_indent();
-                self.codegen.buffer.push_string("return;\n");
+                self.emit_shared_return_jump();
             },
+        };
+    };
+
+    emit_shared_return_jump(self): Void = {
+        if self.uses_shared_return_cleanup then {
+            self.codegen.add_indent();
+            self.codegen.buffer.push_string("goto __mir_return_cleanup;\n");
+            return;
+        };
+        self.emit_root_cleanup(Option[MIRLocalID].None());
+        self.codegen.add_indent();
+        self.codegen.buffer.push_string("return;\n");
+    };
+
+    emit_shared_return_cleanup(self): Void = {
+        if not self.uses_shared_return_cleanup then {
+            return;
+        };
+        self.codegen.add_indent();
+        self.codegen.buffer.push_string("__mir_return_cleanup:;\n");
+        self.emit_root_cleanup(Option[MIRLocalID].None());
+        self.codegen.add_indent();
+        if self.codegen.type_is_void_or_never(self.function.return_type) then {
+            self.codegen.buffer.push_string("return;\n");
+        } else {
+            self.codegen.buffer.push_string("return __mir_return_value;\n");
         };
     };
 
@@ -1477,19 +1535,30 @@ given MIRFunctionCodeEmitter {
     };
 
     emit_guarded_drop(self, flag: String, drop_type: Type, expression: String): Void = {
+        if not self.outlines_guarded_drops then {
+            self.codegen.add_indent();
+            self.codegen.buffer.push_string("if (");
+            self.codegen.buffer.push_string(flag);
+            self.codegen.buffer.push_string(") {\n");
+            self.codegen.push_indent_level();
+            self.codegen.add_indent();
+            self.codegen.append_drop_statement(drop_type, expression);
+            self.codegen.add_indent();
+            self.codegen.buffer.push_string(flag);
+            self.codegen.buffer.push_string(" = 0;\n");
+            self.codegen.pop_indent_level();
+            self.codegen.add_indent();
+            self.codegen.buffer.push_string("}\n");
+            return;
+        };
         self.codegen.add_indent();
-        self.codegen.buffer.push_string("if (");
+        self.codegen.buffer.push_string("__koral_guarded_drop(&(");
         self.codegen.buffer.push_string(flag);
-        self.codegen.buffer.push_string(") {\n");
-        self.codegen.push_indent_level();
-        self.codegen.add_indent();
-        self.codegen.append_drop_statement(drop_type, expression);
-        self.codegen.add_indent();
-        self.codegen.buffer.push_string(flag);
-        self.codegen.buffer.push_string(" = 0;\n");
-        self.codegen.pop_indent_level();
-        self.codegen.add_indent();
-        self.codegen.buffer.push_string("}\n");
+        self.codegen.buffer.push_string("), &(");
+        self.codegen.buffer.push_string(expression);
+        self.codegen.buffer.push_string("), ");
+        self.codegen.buffer.push_string(self.codegen.guarded_drop_dtor_name(drop_type));
+        self.codegen.buffer.push_string(");\n");
     };
 
     emit_value(self, value: MIRValue): MIRValueEmission = {

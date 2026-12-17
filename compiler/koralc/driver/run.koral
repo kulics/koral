@@ -1,5 +1,6 @@
 using "std/os" { ... };
 using "std/proc" { ... };
+using "std/time" { MonoTime };
 
 private type InvocationOptions(
     command: String,
@@ -44,6 +45,17 @@ private let phase_trace_enabled(): Bool = {
 private let trace_phase(label: String): Void = {
     if phase_trace_enabled() then {
         eprintln(label);
+    };
+};
+
+private let phase_timing_enabled(): Bool = {
+    return if env("KORAL_PROFILE_PHASES") is .Some(value) then value == "1" or value == "true" or value == "TRUE"
+    else false;
+};
+
+private let profile_phase(label: String, start: MonoTime): Void = {
+    if phase_timing_enabled() then {
+        eprintln("[phase-ms] \(label) duration_ms=\(start.elapsed().as_milliseconds())");
     };
 };
 
@@ -1311,6 +1323,7 @@ private let monomorphize_after_typecheck(
     phase_prefix: String,
 ): MonomorphizationOutput = {
     trace_phase(phase_prefix + ": monomorphize");
+    let phase_start = MonoTime.now();
     let mutable mono = Monomorphizer.new_with_inputs(
         typed_program,
         result.instantiation_requests,
@@ -1327,6 +1340,7 @@ private let monomorphize_after_typecheck(
     result = empty_body_checker_output();
 
     let built_program = mono.monomorphize();
+    profile_phase(phase_prefix + ": monomorphize", phase_start);
     if mono.diagnostics().has_errors() then {
         return MonomorphizationOutput(
             Option[MonomorphizedProgram].None(),
@@ -1364,9 +1378,11 @@ private let lower_mir_after_typecheck(
     let mutable mono_program = mono_output.mono_program.unwrap();
 
     trace_phase(display_name + ": mir");
+    let mir_start = MonoTime.now();
     let lowered_mir = lower_monomorphized_program_releasing_source(mono_program, context);
     let mir_program = lowered_mir.mir_program;
     if lowered_mir.diagnostics.has_errors() then {
+        profile_phase(display_name + ": mir", mir_start);
         context.drop_concrete_bodies();
         context.drop_codegen_unused_metadata();
         return MIRLoweringOutput(
@@ -1386,6 +1402,7 @@ private let lower_mir_after_typecheck(
                 unknown_span(),
             ),
         );
+        profile_phase(display_name + ": mir", mir_start);
         context.drop_concrete_bodies();
         context.drop_codegen_unused_metadata();
         return MIRLoweringOutput(
@@ -1403,6 +1420,7 @@ private let lower_mir_after_typecheck(
         collision_diagnostics.push(diagnostic);
     };
     if collision_diagnostics.has_errors() then {
+        profile_phase(display_name + ": mir", mir_start);
         context.drop_concrete_bodies();
         context.drop_codegen_unused_metadata();
         return MIRLoweringOutput(
@@ -1416,6 +1434,7 @@ private let lower_mir_after_typecheck(
     // before codegen to reduce peak RSS from retained typecheck artifacts.
     context.drop_concrete_bodies();
     context.drop_codegen_unused_metadata();
+    profile_phase(display_name + ": mir", mir_start);
 
     return MIRLoweringOutput(
         Option[MIRProgram].Some(mir_program),
@@ -1458,7 +1477,9 @@ private let prepare_emit_c_typecheck(
     let linked_libraries = prepared.linked_libraries;
     let c_sources = prepared.c_sources;
     trace_phase(phase_prefix + ": type check");
+    let phase_start = MonoTime.now();
     let result = type_check_resolved_graph(prepared.graph, display_name);
+    profile_phase(phase_prefix + ": type check", phase_start);
 
     return Option[PreparedEmitTypecheck].Some(
         PreparedEmitTypecheck(
@@ -1557,11 +1578,13 @@ private let emit_c(
     };
 
     trace_phase(phase_prefix + ": codegen");
+    let phase_start = MonoTime.now();
     let generated = generate_c_from_mir(
         generation_input.mir_program,
         generation_input.context,
         phase_prefix,
     );
+    profile_phase(phase_prefix + ": codegen", phase_start);
 
     write_text_file(generation_input.output_path, content = generated.first) or let e in {
         eprintln(

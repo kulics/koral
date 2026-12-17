@@ -296,6 +296,7 @@ say "2. seed -> stage1"
 "$SEED" build \
   --package-config compiler/koral.json \
   --target-module koralc \
+  --release \
   -o bin/compiler
 
 say "3. main gate"
@@ -310,7 +311,7 @@ say "4. self-host + fixed point"
 "$BOOTSTRAP" emit-c \
   --package-config compiler/koral.json --target-module koralc -o "$WORK/s2"
 "$CLANG" "$WORK/s2/koralc.c" "${RUNTIME_C_SOURCES[@]}" -I std -o "$WORK/s2/koralc$EXE" \
-  -Wno-everything -O1 $LINK_LIBS $WIN_STACK
+  -Wno-everything -O2 $LINK_LIBS $WIN_STACK
 
 "$WORK/s2/koralc$EXE" emit-c \
   --package-config compiler/koral.json --target-module koralc -o "$WORK/s3"
@@ -330,7 +331,7 @@ if cmp -s "$WORK/s2/koralc.c" "$WORK/s3/koralc.c"; then
   echo "FIXED POINT (s2 == s3)"
 else
   "$CLANG" "$WORK/s3/koralc.c" "${RUNTIME_C_SOURCES[@]}" -I std -o "$WORK/s3/koralc$EXE" \
-    -Wno-everything -O1 $LINK_LIBS $WIN_STACK
+    -Wno-everything -O2 $LINK_LIBS $WIN_STACK
   PIN_KORALC="$WORK/s3/koralc$EXE"
   "$WORK/s3/koralc$EXE" emit-c \
     --package-config compiler/koral.json --target-module koralc -o "$WORK/s4"
@@ -343,6 +344,28 @@ fi
 dangling=$(grep -cE '^[a-zA-Z_][a-zA-Z0-9_]*\(\);' "$WORK/s3/koralc.c" || true)
 echo "dangling=${dangling}"
 test "${dangling}" = "0"
+
+# ── 4a. return-cleanup shape pin ───────────────────────────────────────────
+# A large early-returning compiler function used to clone its full guarded-drop
+# ledger into every return arm, turning a source method into a hundreds-of-
+# thousands-of-lines C function. Keep the repair structural: one return
+# epilogue and a bounded body, rather than relying on clang to recover.
+say "4a. shared return-cleanup pin"
+awk '
+  /TypeChecker_check_call_expr_ref\(/ && /\{$/ { found = 1; active = 1 }
+  active { print; if (/^\}$/) exit }
+  END { if (!found) exit 1 }
+' "$WORK/s3/koralc.c" > "$WORK/4a-return-cleanup.c"
+test -s "$WORK/4a-return-cleanup.c"
+return_epilogues=$(grep -c '__mir_return_cleanup:;' "$WORK/4a-return-cleanup.c" || true)
+actual_returns=$(grep -cE '^[[:space:]]*return[ ;]' "$WORK/4a-return-cleanup.c" || true)
+cleanup_calls=$(grep -c '__koral_guarded_drop(' "$WORK/4a-return-cleanup.c" || true)
+body_lines=$(wc -l < "$WORK/4a-return-cleanup.c" | tr -d ' ')
+echo "return_epilogues=${return_epilogues} actual_returns=${actual_returns} cleanup_calls=${cleanup_calls} body_lines=${body_lines}"
+test "${return_epilogues}" = "1"
+test "${actual_returns}" = "1"
+test "${cleanup_calls}" -lt 6000
+test "${body_lines}" -lt 50000
 
 # ── 4b. self-check memory pin ─────────────────────────────────────────────────
 # Type-checking the compiler package must stay in the hundreds of MB. Pins the

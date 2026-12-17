@@ -16,6 +16,16 @@ uint8_t** __koral_argv(void) {
     return __koral_argv_storage;
 }
 
+void __koral_guarded_drop(_Bool* initialized, void* value, __koral_Dtor dtor) {
+    if (!*initialized) {
+        return;
+    }
+    if (dtor) {
+        dtor(value);
+    }
+    *initialized = 0;
+}
+
 // ── 小块 String 缓存 ──────────────────────────────────────────────────────
 // malloc+free 一对 ≈14ns，是小串（to_string、字典键、插值）的成本大头。
 // __koral_string_alloc 的小块（64B 槽 = Control + StringPayload + ≤39B 尾巴）

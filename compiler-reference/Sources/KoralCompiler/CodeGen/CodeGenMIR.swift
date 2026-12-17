@@ -110,6 +110,13 @@ final class MIRFunctionCodeEmitter {
   private let initFlagByLocalID: [MIRLocalID: String]
   private let lifetimePlan: MIRLocalLifetimePlan
   private let blockLabelByID: [MIRBlockID: String]
+  // Keep one cleanup/return epilogue instead of cloning the complete
+  // guarded-drop ledger at every early return.
+  private let usesSharedReturnCleanup: Bool
+  // Outlining every cleanup regresses compiler runtime. Only large functions
+  // need it to stay below the C inliner's growth budget; small functions keep
+  // their direct drop fast path.
+  private let outlinesGuardedDrops: Bool
   private var lambdaCounter = 0
   private var nestedTypeDefinitions = ""
   private var nestedFunctionDefinitions = ""
@@ -131,6 +138,13 @@ final class MIRFunctionCodeEmitter {
     self.initFlagByLocalID = plan.initFlagByLocalID
     self.lifetimePlan = plan.lifetimePlan
     self.blockLabelByID = plan.blockLabelByID
+    let returnCount = function.blocks.reduce(into: 0) { count, block in
+      if case .returnValue = block.terminator {
+        count += 1
+      }
+    }
+    self.usesSharedReturnCleanup = returnCount > 1 && !plan.initFlagByLocalID.isEmpty
+    self.outlinesGuardedDrops = plan.initFlagByLocalID.count > 64
   }
 
   func emitBody() {
@@ -138,6 +152,7 @@ final class MIRFunctionCodeEmitter {
     for block in function.blocks {
       emitBlock(block)
     }
+    emitSharedReturnCleanup()
   }
 
   fileprivate static func buildLifetimePlan(
@@ -781,6 +796,12 @@ final class MIRFunctionCodeEmitter {
       codeGen.addIndent()
       codeGen.appendToBuffer("_Bool \(flag) = \(initial);\n")
     }
+    if usesSharedReturnCleanup,
+       function.returnType != .void,
+       function.returnType != .never {
+      codeGen.addIndent()
+      codeGen.appendToBuffer("\(codeGen.cTypeName(function.returnType)) __mir_return_value;\n")
+    }
   }
 
   private func emitBlock(_ block: MIRBasicBlock) {
@@ -1158,9 +1179,7 @@ final class MIRFunctionCodeEmitter {
       // value operand (`return result` at R := Void) -- a C void function
       // must not return a value.
       if resolver.type(of: operand) == .void {
-        emitReturnCleanup(excluding: nil)
-        codeGen.addIndent()
-        codeGen.appendToBuffer("return;\n")
+        emitSharedReturnJump()
         return
       }
       let emission = emitOperandValue(operand)
@@ -1169,11 +1188,15 @@ final class MIRFunctionCodeEmitter {
       let returnExpression: String
       if shouldCopy {
         returnExpression = codeGen.emitTempCopyOrMove(type: returnType, source: emission.expression, isLvalue: true)
-        emitReturnCleanup(excluding: nil)
+        if !usesSharedReturnCleanup {
+          emitReturnCleanup(excluding: nil)
+        }
       } else {
         let returnedLocal = preservedLocal ?? preservedReturnLocal(for: operand, emission: emission)
         setInitFlag(returnedLocal, to: false)
-        emitReturnCleanup(excluding: returnedLocal)
+        if !usesSharedReturnCleanup {
+          emitReturnCleanup(excluding: returnedLocal)
+        }
         // For borrowed reference parameters, retain before returning so the
         // caller receives an owned reference. Without this, the caller and
         // the callee parameter share the same control block, and both
@@ -1185,15 +1208,44 @@ final class MIRFunctionCodeEmitter {
         }
         returnExpression = emission.expression
       }
+      if usesSharedReturnCleanup {
+        codeGen.addIndent()
+        codeGen.appendToBuffer("__mir_return_value = \(returnExpression);\n")
+        emitCleanups(residualCleanups(for: emission, consumedExpression: !shouldCopy))
+        emitSharedReturnJump()
+        return
+      }
       codeGen.addIndent()
       codeGen.appendToBuffer("return \(returnExpression);\n")
       emitCleanups(residualCleanups(for: emission, consumedExpression: !shouldCopy))
       return
     }
 
+    emitSharedReturnJump()
+  }
+
+  private func emitSharedReturnJump() {
+    if usesSharedReturnCleanup {
+      codeGen.addIndent()
+      codeGen.appendToBuffer("goto __mir_return_cleanup;\n")
+      return
+    }
     emitReturnCleanup(excluding: nil)
     codeGen.addIndent()
     codeGen.appendToBuffer("return;\n")
+  }
+
+  private func emitSharedReturnCleanup() {
+    guard usesSharedReturnCleanup else { return }
+    codeGen.addIndent()
+    codeGen.appendToBuffer("__mir_return_cleanup:;\n")
+    emitReturnCleanup(excluding: nil)
+    codeGen.addIndent()
+    if function.returnType == .void || function.returnType == .never {
+      codeGen.appendToBuffer("return;\n")
+    } else {
+      codeGen.appendToBuffer("return __mir_return_value;\n")
+    }
   }
 
   private func emitReturnCleanup(excluding preservedLocal: MIRLocalID?) {
@@ -1267,15 +1319,22 @@ final class MIRFunctionCodeEmitter {
   }
 
   private func emitGuardedDrop(flag: String, type: Type, expression: String) {
-    codeGen.addIndent()
-    codeGen.appendToBuffer("if (\(flag)) {\n")
-    codeGen.withIndent {
-      codeGen.appendDropStatement(for: type, value: expression, indent: codeGen.indent)
+    if !outlinesGuardedDrops {
       codeGen.addIndent()
-      codeGen.appendToBuffer("\(flag) = 0;\n")
+      codeGen.appendToBuffer("if (\(flag)) {\n")
+      codeGen.withIndent {
+        codeGen.appendDropStatement(for: type, value: expression, indent: codeGen.indent)
+        codeGen.addIndent()
+        codeGen.appendToBuffer("\(flag) = 0;\n")
+      }
+      codeGen.addIndent()
+      codeGen.appendToBuffer("}\n")
+      return
     }
     codeGen.addIndent()
-    codeGen.appendToBuffer("}\n")
+    codeGen.appendToBuffer(
+      "__koral_guarded_drop(&(\(flag)), &(\(expression)), \(codeGen.guardedDropDtorName(for: type)));\n"
+    )
   }
 
   private func emitValue(_ value: MIRValue, sourceMode: Bool = false) -> MIRValueEmission {

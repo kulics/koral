@@ -18,6 +18,7 @@ public class CodeGen {
   /// collector, and any pair involving an opaque is two views of one C type.
   private var foreignTypeDefIds: Set<UInt64> = []
   private var cTypeNameCache: [Type: String] = [:]
+  private var needsDropCache: [Type: Bool] = [:]
   private var callableNameByDefId: [UInt64: String] = [:]
   private var callParametersByDefId: [UInt64: [Parameter]] = [:]
   private var callParametersByQualifiedName: [String: [Parameter]] = [:]
@@ -37,6 +38,8 @@ public class CodeGen {
   /// 按需物化的 drop thunk 定义，最后 splice 进 `dropThunkMarker` 处。
   private var dropThunkDefs: [(name: String, body: String)] = []
   private var dropThunkNameByTypeKey: [String: String] = [:]
+  private var guardedDropDtorDefs: [(name: String, pointer: String)] = []
+  private var guardedDropDtorNameByTypeKey: [String: String] = [:]
 
   // MARK: - User Drop Method Index
   /// `getUserDefinedDrop` 原先每次查询全扫 `mirProgram.globals`，而查询点包括
@@ -678,16 +681,24 @@ public class CodeGen {
   }
   
   func needsDrop(_ type: Type) -> Bool {
+    if let cached = needsDropCache[type] {
+      return cached
+    }
+    let result: Bool
     switch type {
-    case .reference, .mutableReference, .borrowedReference, .mutableBorrowedReference, .function, .weakReference, .mutableWeakReference, .traitObject:
-      return true
+    case .reference, .mutableReference, .function, .weakReference, .mutableWeakReference, .traitObject:
+      result = true
+    case .borrowedReference, .mutableBorrowedReference:
+      result = false
     // 泛型实例化和非泛型名义类型一样有单态化出来的 copy/drop，
     // 漏掉它们会让「是否需要拷贝/析构」的判断静默变成 false。
     case .structure, .`enum`, .genericStruct, .genericEnum:
-      return hasNontrivialNominalDrop(type)
+      result = hasNontrivialNominalDrop(type)
     default:
-      return false
+      result = false
     }
+    needsDropCache[type] = result
+    return result
   }
 
   func usesManagedNominalRepresentation(_ type: Type) -> Bool {
@@ -1797,6 +1808,9 @@ public class CodeGen {
   }
 
   private func hasNontrivialNominalDrop(_ type: Type) -> Bool {
+    if case .structure(let defId) = type, context.isForeignStruct(defId) {
+      return false
+    }
     if usesManagedNominalRepresentation(type) {
       return true
     }
@@ -2124,6 +2138,17 @@ public class CodeGen {
     }
   }
 
+  func guardedDropDtorName(for type: Type) -> String {
+    let key = type.cTypeName
+    if let existing = guardedDropDtorNameByTypeKey[key] {
+      return existing
+    }
+    let name = "__koral_guarded_dtor_\(guardedDropDtorDefs.count)"
+    guardedDropDtorNameByTypeKey[key] = name
+    guardedDropDtorDefs.append((name: name, pointer: dropFunctionPointer(for: type)))
+    return name
+  }
+
   /// 为没有现成 `void (*)(void*)` glue 的类型物化一个 thunk，并返回函数名。
   private func materializeDropThunk(for type: Type) -> String {
     let key = type.cTypeName
@@ -2143,7 +2168,7 @@ public class CodeGen {
 
     dropThunkDefs.append((
       name: name,
-      body: "static void \(name)(void* raw_value) {\n\(body)}}\n"
+      body: "static void \(name)(void* raw_value) {\n\(body)}\n"
     ))
     return name
   }
@@ -2184,10 +2209,13 @@ public class CodeGen {
     buffer = buffer.replacingOccurrences(of: Self.arrayTypedefMarker, with: generateFixedArrayTypedefs())
     buffer = buffer.replacingOccurrences(
       of: Self.fnPtrTypedefMarker, with: generateForeignFunctionTypedefs())
-    guard !dropThunkDefs.isEmpty else { return }
+    guard !dropThunkDefs.isEmpty || !guardedDropDtorDefs.isEmpty else { return }
     var thunkCode = ""
     for thunk in dropThunkDefs {
       thunkCode += thunk.body + "\n"
+    }
+    for definition in guardedDropDtorDefs {
+      thunkCode += "static __koral_Dtor const \(definition.name) = \(definition.pointer);\n"
     }
     buffer = buffer.replacingOccurrences(of: Self.dropThunkMarker, with: thunkCode)
   }

@@ -193,6 +193,23 @@ protected let freeze_cli_item[T: Any](item: CliSpecItem[T]): CliSpecItem[T] = wh
     ),
 };
 
+protected let freeze_cli_subspec[C: CliCommand, T: Any](
+    child_spec: CliSpec[C],
+    wrap: (C) -> T,
+): Result[CliSubspec[T]] = {
+    let child_name = child_spec.state.name.clone();
+    let child_help = child_spec.state.help.clone();
+    let child_parser = child_spec.try_to_parser() or return;
+    let parse_child = (argv: List[String], path: List[String], start: Int) =>
+        when child_parser.parse_from(argv, path, start) in {
+            .Error(error) then Result[T].Error(error),
+            .Ok(value) then Result[T].Ok(wrap(value)),
+        };
+    return Result[CliSubspec[T]].Ok(
+        CliSubspec[T](child_name, child_help, parse_child),
+    );
+};
+
 protected let validate_cli_spec[T: Any](spec: CliSpec[T]): Result[Void] = {
     if spec.state.name.is_empty() then {
         return Result[Void].Error("invalid CLI spec: command name cannot be empty");
@@ -459,24 +476,8 @@ given[T: Any] CliSpec[T] {
         let child_spec = C.cli_spec();
         let child_name = child_spec.state.name.clone();
         let child_help = child_spec.state.help.clone();
-        let freeze_child: () -> Result[CliSubspec[T]] = () => {
-            let child_parser = when child_spec.try_to_parser() in {
-                .Ok(parser) then parser,
-                .Error(error) then return Result[CliSubspec[T]].Error(error),
-            };
-            let parse_child = (argv: List[String], path: List[String], start: Int) => {
-                let child_result = when child_parser.parse_from(argv, path, start) in {
-                    .Ok(value) then value,
-                    .Error(error) then {
-                        return Result[T].Error(error);
-                    },
-                };
-                return Result[T].Ok(wrap(child_result));
-            };
-            return Result[CliSubspec[T]].Ok(
-                CliSubspec[T](child_name.clone(), child_help.clone(), parse_child),
-            );
-        };
+        let freeze_child: () -> Result[CliSubspec[T]] =
+            () => freeze_cli_subspec(child_spec, wrap);
         self.state.subspecs.push(
             CliSpecSubspec[T](child_name, child_help, freeze_child),
         );
