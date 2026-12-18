@@ -1,6 +1,7 @@
 using "std" { ... };
 using "std/text" { ... };
 using "std/testing" { ... };
+using "std/time" { MonoTime };
 
 private let panic_equal_alignment_for_string(): Void = {
     let _ = "a".format("=5");
@@ -8,6 +9,31 @@ private let panic_equal_alignment_for_string(): Void = {
 
 private let panic_sign_for_string(): Void = {
     let _ = "a".format("-5");
+};
+
+private let repeated_text(part: String, count: Int): String = {
+    let builder = StringBuilder.new(capacity = part.count() * count);
+    let mutable i = 0;
+    while i < count then {
+        builder.push_string(part);
+        i += 1;
+    };
+    return builder.to_string();
+};
+
+private let regex_failed_search_nanoseconds(k: Int, chunks: Int): Int64 = {
+    let chunk = repeated_text("a", k) + "b";
+    let builder = StringBuilder.new(capacity = (k + 1) * chunks);
+    let mutable i = 0;
+    while i < chunks then {
+        builder.push_string(chunk);
+        i += 1;
+    };
+    let text = builder.to_string();
+    let regex = Regex.compile("a*bc").unwrap();
+    let started = MonoTime.now();
+    assert(not regex.matches(text), "dense required-literal search");
+    return started.elapsed().as_nanoseconds();
 };
 
 #test()
@@ -434,6 +460,36 @@ let text_regex_failed_search_semantics(t: Test): Result[Void] = {
     return pass();
 };
 
+#test(timeout = 60s)
+let text_regex_failed_search_scales_linearly(t: Test): Result[Void] = {
+    let _ = t;
+    let base_ns = regex_failed_search_nanoseconds(1500, 4000);
+    let doubled_ns = regex_failed_search_nanoseconds(3000, 4000);
+    #expect(doubled_ns < base_ns * 3) or return;
+
+    let chunk = repeated_text("a", 3000) + "b";
+    let builder = StringBuilder.new();
+    let mutable i = 0;
+    while i < 8 then {
+        builder.push_string(chunk);
+        i += 1;
+    };
+    let valve_match = Regex.compile("a*bc").unwrap()
+        .find(builder.to_string() + "c").unwrap();
+    #expect(valve_match.start() == 7 * 3001) or return;
+    #expect(valve_match.end() == 8 * 3001 + 1) or return;
+
+    let budget_chunk = repeated_text("a", 5000) + "b";
+    let budget = StringBuilder.new();
+    budget.push_string(budget_chunk);
+    budget.push_string(budget_chunk);
+    let budget_match = Regex.compile("a*bc").unwrap()
+        .find(budget.to_string() + "c").unwrap();
+    #expect(budget_match.start() == 5001) or return;
+    #expect(budget_match.end() == 2 * 5001 + 1) or return;
+    return pass();
+};
+
 #test()
 let text_regex_find_character_boundaries(t: Test): Result[Void] = {
     let _ = t;
@@ -493,7 +549,7 @@ let text_regex_lazy_quantifiers(t: Test): Result[Void] = {
     return pass();
 };
 
-#test()
+#test(timeout = 60s)
 let text_regex_many_groups(t: Test): Result[Void] = {
     let _ = t;
     let regex = Regex.compile(
@@ -506,10 +562,19 @@ let text_regex_many_groups(t: Test): Result[Void] = {
     #expect(captures.group(1).unwrap().text() == "a") or return;
     #expect(captures.group(16).unwrap().text() == "p") or return;
     #expect(captures.group(24).unwrap().text() == "x") or return;
+
+    let pattern = StringBuilder.new();
+    let mutable i = 0;
+    while i < 65536 then {
+        pattern.push_string("()");
+        i += 1;
+    };
+    pattern.push_string("x");
+    #expect(Regex.compile(pattern.into_string()).is_error()) or return;
     return pass();
 };
 
-#test()
+#test(timeout = 60s)
 let text_regex_loop_prefilter_semantics(t: Test): Result[Void] = {
     let _ = t;
     let plus = Regex.compile("a+b").unwrap();
@@ -527,6 +592,10 @@ let text_regex_loop_prefilter_semantics(t: Test): Result[Void] = {
     #expect(not loop.matches("x")) or return;
     let loop_match = loop.find("zababz").unwrap();
     #expect(loop_match.start() == 1 and loop_match.end() == 5) or return;
+
+    let long = repeated_text("a", 100000);
+    #expect(not plus.matches(long)) or return;
+    #expect(not nested.matches(long)) or return;
     return pass();
 };
 
@@ -594,7 +663,7 @@ let text_regex_rune_semantics(t: Test): Result[Void] = {
     return pass();
 };
 
-#test()
+#test(timeout = 60s)
 let text_regex_star_semantics(t: Test): Result[Void] = {
     let _ = t;
     let bounded = "aaaaaaaaaaaaaaaa";
@@ -604,6 +673,13 @@ let text_regex_star_semantics(t: Test): Result[Void] = {
 
     let captures = Regex.compile("(a)+").unwrap().captures("aaa").unwrap();
     #expect(captures.group(1).unwrap().text() == "a") or return;
+
+    let mutable long: String = "a";
+    while long.count() < 200000 then {
+        long = long + long;
+    };
+    #expect(not Regex.compile(".*b").unwrap().matches(long)) or return;
+    #expect(not Regex.compile("(a*)*b").unwrap().matches(long)) or return;
     return pass();
 };
 
@@ -747,6 +823,16 @@ let string_builder_into_string_public_behavior(t: Test): Result[Void] = {
     #expect(builder.to_string() == "again") or return;
     #expect(builder.into_string() == "again") or return;
     #expect(builder.into_string() == "") or return;
+
+    let mutable grown = StringBuilder.new();
+    let mutable i = 0;
+    while i < 200 then {
+        grown.push_byte('x');
+        i += 1;
+    };
+    let handed_over = grown.into_string();
+    #expect(handed_over.count() == 200) or return;
+    #expect(handed_over[0] == 'x' and handed_over[199] == 'x') or return;
     return pass();
 };
 
@@ -776,6 +862,14 @@ let string_builder_utf8_push(t: Test): Result[Void] = {
     windows.push_bytes("é中b".as_bytes()[2..<5]);
     windows.push_bytes("中".as_bytes()[0..<0]);
     #expect(windows.to_string() == "aé中é中") or return;
+
+    let mutable boundary = StringBuilder.new(capacity = 16);
+    boundary.push_string("hel");
+    let snapshot = boundary.to_string();
+    boundary.push_rune('W');
+    boundary.push_string("orld!");
+    #expect(snapshot == "hel") or return;
+    #expect(boundary.to_string() == "helWorld!") or return;
     return pass();
 };
 
