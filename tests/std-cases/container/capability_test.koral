@@ -4,6 +4,76 @@ using "std/io" { ByteBuffer, Writer };
 using "std/sync" { ConcurrentDict, ConcurrentSet, ConcurrentDeque };
 using "std/testing" { ... };
 
+type ContainerTagged(public key: Int, public tag: Int);
+
+given ContainerTagged: Eq {
+    equals(self, other: ContainerTagged): Bool = self.key == other.key;
+};
+
+given ContainerTagged: Ord {
+    compare(self, other: ContainerTagged): Int =
+        if self.key < other.key then -1
+        else if self.key > other.key then 1 else 0;
+};
+
+type mutable ContainerSortEntry(label: String, mutable kids: List[ContainerSortEntry]);
+type mutable ContainerSortWrapper(mutable storage: ContainerSortEntry);
+
+given ContainerSortWrapper {
+    label_of(self): String = self.storage.label;
+};
+
+private let expect_list_sorted(values: List[Int]): Result[Void] = {
+    let mutable i = 1;
+    while i < values.count() then {
+        #expect(values[i - 1] <= values[i]) or return;
+        i += 1;
+    };
+    return pass();
+};
+
+private let build_tagged_list(count: Int): List[ContainerTagged] = {
+    let mutable values = List[ContainerTagged].new();
+    let mutable i = 0;
+    while i < count then {
+        values.push(ContainerTagged(i % 5, i));
+        i += 1;
+    };
+    return values;
+};
+
+private let expect_tagged_stable(values: List[ContainerTagged]): Result[Void] = {
+    let mutable i = 1;
+    while i < values.count() then {
+        #expect(values[i - 1].key <= values[i].key) or return;
+        if values[i - 1].key == values[i].key then {
+            #expect(values[i - 1].tag < values[i].tag) or return;
+        };
+        i += 1;
+    };
+    return pass();
+};
+
+private let expect_pair_stable(values: List[Pair[Int, Int]]): Result[Void] = {
+    let mutable i = 1;
+    while i < values.count() then {
+        #expect(values[i - 1].first <= values[i].first) or return;
+        if values[i - 1].first == values[i].first then {
+            #expect(values[i - 1].second < values[i].second) or return;
+        };
+        i += 1;
+    };
+    return pass();
+};
+
+private let int_deque(values: List[Int]): Deque[Int] = {
+    let deque = Deque[Int].new();
+    for value in values then {
+        deque.push_back(value);
+    };
+    return deque;
+};
+
 private let panic_bitset_insert(): Void = {
     let bits = BitSet.new(8);
     bits.insert(UInt(9));
@@ -467,5 +537,604 @@ let container_reserve(t: Test): Result[Void] = {
     #expect(replaced.insert("x", 2) == Option[Int].Some(1)) or return;
     #expect(replaced.insert("x", 3) == Option[Int].Some(2)) or return;
     #expect(replaced["x"] == 3) or return;
+    return pass();
+};
+
+#test()
+let list_binary_search_leftmost(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1, 2, 2, 2, 3, 5];
+    let hit = values.binary_search(2);
+    #expect(hit.second and hit.first == 1) or return;
+    let first_hit = values.binary_search(1);
+    #expect(first_hit.second and first_hit.first == 0) or return;
+    let last_hit = values.binary_search(5);
+    #expect(last_hit.second and last_hit.first == 5) or return;
+
+    let miss = values.binary_search(4);
+    #expect(not miss.second and miss.first == 5) or return;
+    let miss_before = values.binary_search(0);
+    #expect(not miss_before.second and miss_before.first == 0) or return;
+    let miss_after = values.binary_search(6);
+    #expect(not miss_after.second and miss_after.first == 6) or return;
+
+    #expect(values.upper_bound(2) == 4) or return;
+    #expect(values.upper_bound(1) == 1) or return;
+    #expect(values.upper_bound(0) == 0) or return;
+    #expect(values.upper_bound(5) == 6) or return;
+    #expect(values.upper_bound(4) == 5) or return;
+
+    let pairs = [
+        Pair(1, "a"),
+        Pair(2, "b"),
+        Pair(2, "c"),
+        Pair(2, "d"),
+        Pair(4, "e"),
+    ];
+    let keyed = pairs.binary_search_by((pair: Pair[Int, String]) => pair.first, 2);
+    #expect(keyed.second and keyed.first == 1) or return;
+    let keyed_miss = pairs.binary_search_by(
+        (pair: Pair[Int, String]) => pair.first,
+        3,
+    );
+    #expect(not keyed_miss.second and keyed_miss.first == 4) or return;
+    #expect(
+        pairs.upper_bound_by((pair: Pair[Int, String]) => pair.first, 2) == 4,
+    ) or return;
+    #expect(
+        pairs.upper_bound_by((pair: Pair[Int, String]) => pair.first, 0) == 0,
+    ) or return;
+
+    let empty = List[Int].new();
+    let empty_hit = empty.binary_search(7);
+    #expect(not empty_hit.second and empty_hit.first == 0) or return;
+    #expect(empty.upper_bound(7) == 0) or return;
+    return pass();
+};
+
+#test()
+let list_sort_operations(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable empty = List[Int].new();
+    empty.sort();
+    #expect(empty.is_empty()) or return;
+
+    let single = [42];
+    single.sort();
+    #expect(single == [42]) or return;
+    let pair = [5, 3];
+    pair.sort();
+    #expect(pair == [3, 5]) or return;
+
+    let sorted = [1, 2, 3];
+    sorted.sort();
+    #expect(sorted == [1, 2, 3]) or return;
+    let reverse = [5, 4, 3, 2, 1];
+    reverse.sort();
+    #expect(reverse == [1, 2, 3, 4, 5]) or return;
+    let random = [3, 1, 4, 1, 5, 9, 2, 6];
+    random.sort();
+    #expect(random == [1, 1, 2, 3, 4, 5, 6, 9]) or return;
+
+    let by_key = [10, 3, 7, 1];
+    by_key.sort_by((value) => value);
+    #expect(by_key == [1, 3, 7, 10]) or return;
+    let custom = [10, 3, 7, 1];
+    custom.sort_by((value) => if value > 5 then value - 5 else 5 - value);
+    #expect(custom[0] == 3 or custom[0] == 7) or return;
+    #expect(custom[1] == 3 or custom[1] == 7) or return;
+    #expect(custom[3] == 10) or return;
+
+    let original = [3, 1, 2];
+    let mutable copy = original;
+    copy.sort();
+    #expect(original == [1, 2, 3]) or return;
+    #expect(copy == [1, 2, 3]) or return;
+    copy.sort();
+    #expect(copy == [1, 2, 3]) or return;
+    return pass();
+};
+
+#test()
+let list_sort_shape_edges(t: Test): Result[Void] = {
+    let _ = t;
+    let duplicates = List[Int].new();
+    let mutable i = 0;
+    while i < 100 then {
+        duplicates.push(7);
+        i += 1;
+    };
+    duplicates.sort();
+    #expect(duplicates.count() == 100) or return;
+    #expect(duplicates[0] == 7 and duplicates[99] == 7) or return;
+
+    let desc32 = List[Int].new();
+    let mutable n = 32;
+    while n > 0 then {
+        desc32.push(n);
+        n -= 1;
+    };
+    desc32.sort();
+    expect_list_sorted(desc32) or return;
+    #expect(desc32[0] == 1 and desc32[31] == 32) or return;
+
+    let desc33 = List[Int].new();
+    n = 33;
+    while n > 0 then {
+        desc33.push(n);
+        n -= 1;
+    };
+    desc33.sort();
+    expect_list_sorted(desc33) or return;
+    #expect(desc33[0] == 1 and desc33[32] == 33) or return;
+
+    let desc65 = List[Int].new();
+    n = 65;
+    while n > 0 then {
+        desc65.push(n);
+        n -= 1;
+    };
+    desc65.sort_by((value) => value);
+    expect_list_sorted(desc65) or return;
+    #expect(desc65[0] == 1 and desc65[64] == 65) or return;
+
+    let ascending = List[Int].new();
+    i = 0;
+    while i < 200 then {
+        ascending.push(i);
+        i += 1;
+    };
+    ascending.sort();
+    #expect(ascending[0] == 0 and ascending[199] == 199) or return;
+
+    let mutable state: Int64 = 42;
+    let values = List[Int].new();
+    let reference = List[Int].new();
+    let mutable sum = 0;
+    i = 0;
+    while i < 1000 then {
+        state = (state * Int64(1103515245) + Int64(12345)) % Int64(2147483648);
+        let value = Int(state % Int64(1000));
+        values.push(value);
+        reference.push(value);
+        sum += value;
+        i += 1;
+    };
+    values.sort();
+    reference.sort_by((value) => value);
+    #expect(values == reference) or return;
+    let mutable sorted_sum = 0;
+    i = 0;
+    while i < values.count() then {
+        sorted_sum += values[i];
+        i += 1;
+    };
+    #expect(sorted_sum == sum) or return;
+    return pass();
+};
+
+#test()
+let list_sort_stability(t: Test): Result[Void] = {
+    let _ = t;
+    let tagged100 = build_tagged_list(100);
+    tagged100.sort();
+    expect_tagged_stable(tagged100) or return;
+    #expect(tagged100[0].tag == 0 and tagged100[1].tag == 5) or return;
+    #expect(tagged100[99].tag == 99) or return;
+
+    let tagged10 = build_tagged_list(10);
+    tagged10.sort();
+    expect_tagged_stable(tagged10) or return;
+    let tagged32 = build_tagged_list(32);
+    tagged32.sort();
+    expect_tagged_stable(tagged32) or return;
+    let tagged33 = build_tagged_list(33);
+    tagged33.sort();
+    expect_tagged_stable(tagged33) or return;
+
+    let pairs = List[Pair[Int, Int]].new();
+    let mutable i = 0;
+    while i < 100 then {
+        pairs.push(Pair(i % 5, i));
+        i += 1;
+    };
+    pairs.sort_by((pair) => pair.first);
+    expect_pair_stable(pairs) or return;
+    #expect(pairs[0].second == 0 and pairs[1].second == 5) or return;
+
+    let small_pairs = List[Pair[Int, Int]].new();
+    i = 0;
+    while i < 10 then {
+        small_pairs.push(Pair(i % 3, i));
+        i += 1;
+    };
+    small_pairs.sort_by((pair) => pair.first);
+    expect_pair_stable(small_pairs) or return;
+
+    let edge_pairs = List[Pair[Int, Int]].new();
+    i = 0;
+    while i < 33 then {
+        edge_pairs.push(Pair(i % 7, i));
+        i += 1;
+    };
+    edge_pairs.sort_by((pair) => pair.first);
+    expect_pair_stable(edge_pairs) or return;
+    return pass();
+};
+
+#test()
+let list_sort_unstable_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable empty = List[Int].new();
+    empty.sort_unstable();
+    #expect(empty.is_empty()) or return;
+    let pair = [5, 3];
+    pair.sort_unstable();
+    #expect(pair == [3, 5]) or return;
+
+    let reverse = List[Int].new();
+    let mutable i = 0;
+    while i < 100 then {
+        reverse.push(100 - i);
+        i += 1;
+    };
+    reverse.sort_unstable();
+    expect_list_sorted(reverse) or return;
+
+    let all_equal = List[Int].new();
+    i = 0;
+    while i < 500 then {
+        all_equal.push(7);
+        i += 1;
+    };
+    all_equal.sort_unstable();
+    #expect(all_equal.count() == 500) or return;
+    #expect(all_equal[0] == 7 and all_equal[499] == 7) or return;
+
+    let mutable state = 12345;
+    let unstable = List[Int].new();
+    let stable = List[Int].new();
+    i = 0;
+    while i < 2000 then {
+        state = (state * 1103515245 + 12345) % 2147483647;
+        let value = state % 1000;
+        unstable.push(value);
+        stable.push(value);
+        i += 1;
+    };
+    unstable.sort_unstable();
+    stable.sort();
+    #expect(unstable == stable) or return;
+
+    let names = ["pear", "apple", "fig", "apple", "date", "cherry", "banana"];
+    names.sort_unstable();
+    #expect(
+        names == ["apple", "apple", "banana", "cherry", "date", "fig", "pear"],
+    ) or return;
+    return pass();
+};
+
+#test()
+let list_sort_managed_and_mutable_key(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable state: Int64 = 3;
+    let managed = List[String].new();
+    let mutable i = 0;
+    while i < 200 then {
+        state = (state * Int64(1103515245) + Int64(12345)) % Int64(2147483648);
+        managed.push("s" + (state % Int64(30)).to_string());
+        i += 1;
+    };
+    let alias = managed[5];
+    let alias_text = alias;
+    managed.sort();
+    i = 1;
+    while i < managed.count() then {
+        #expect(managed[i - 1] <= managed[i]) or return;
+        i += 1;
+    };
+    #expect(alias.count() > 0 and alias_text == alias) or return;
+    #expect(managed.count() == 200) or return;
+
+    let by_length = List[String].new();
+    i = 0;
+    while i < 120 then {
+        by_length.push("s" + i.to_string());
+        i += 1;
+    };
+    by_length.sort_by((value) => value.count());
+    i = 1;
+    while i < by_length.count() then {
+        #expect(by_length[i - 1].count() <= by_length[i].count()) or return;
+        if by_length[i - 1].count() == by_length[i].count() then {
+            #expect(by_length[i - 1] < by_length[i]) or return;
+        };
+        i += 1;
+    };
+
+    let small = ["pear", "apple", "orange", "apple", "banana"];
+    small.sort();
+    #expect(small == ["apple", "apple", "banana", "orange", "pear"]) or return;
+
+    let wrapped = [
+        ContainerSortWrapper(
+            ContainerSortEntry("c", List[ContainerSortEntry].new()),
+        ),
+        ContainerSortWrapper(
+            ContainerSortEntry("a", List[ContainerSortEntry].new()),
+        ),
+        ContainerSortWrapper(
+            ContainerSortEntry("b", List[ContainerSortEntry].new()),
+        ),
+    ];
+    wrapped.sort_by((value) => value.label_of());
+    #expect(wrapped[0].label_of() == "a") or return;
+    #expect(wrapped[1].label_of() == "b") or return;
+    #expect(wrapped[2].label_of() == "c") or return;
+    return pass();
+};
+
+#test()
+let deque_operations(t: Test): Result[Void] = {
+    let _ = t;
+    let deque = Deque[Int].new();
+    #expect(deque.is_empty()) or return;
+    deque.push_back(2);
+    deque.push_back(3);
+    deque.push_front(1);
+    #expect(deque.count() == 3) or return;
+    #expect(deque.first().unwrap() == 1 and deque.last().unwrap() == 3) or return;
+    #expect(deque.get(1).unwrap() == 2) or return;
+
+    deque[1] = 20;
+    #expect(deque[1] == 20) or return;
+    #expect(deque.pop_front().unwrap() == 1) or return;
+    #expect(deque.pop_back().unwrap() == 3) or return;
+    #expect(deque.count() == 1 and deque[0] == 20) or return;
+    let mutable sum = 0;
+    for value in deque then {
+        sum += value;
+    };
+    #expect(sum == 20) or return;
+
+    let original = int_deque([10, 20]);
+    let copy = original;
+    copy.push_front(5);
+    copy[1] = 99;
+    #expect(original.count() == 3) or return;
+    #expect(original[0] == 5 and original[1] == 99 and original[2] == 20) or return;
+    #expect(copy.count() == 3 and copy[0] == 5 and copy[1] == 99) or return;
+
+    copy.clear();
+    #expect(copy.is_empty()) or return;
+    #expect(copy.pop_front().is_none() and copy.pop_back().is_none()) or return;
+
+    let reversed = int_deque([1, 2, 3]);
+    reversed.reverse();
+    #expect(reversed.count() == 3) or return;
+    #expect(reversed[0] == 3 and reversed[1] == 2 and reversed[2] == 1) or return;
+    let single = int_deque([42]);
+    single.reverse();
+    #expect(single[0] == 42) or return;
+    let ring = Deque[Int].new();
+    ring.push_back(2);
+    ring.push_back(3);
+    ring.push_front(1);
+    ring.reverse();
+    #expect(ring[0] == 3 and ring[1] == 2 and ring[2] == 1) or return;
+
+    let searched = int_deque([10, 20, 30]);
+    #expect(searched.contains(20) and not searched.contains(99)) or return;
+    let retained = int_deque([1, 2, 3, 4, 5]);
+    retained.retain((value) => value % 2 == 0);
+    #expect(retained.count() == 2) or return;
+    #expect(retained[0] == 2 and retained[1] == 4) or return;
+    let retained_none = int_deque([1, 2]);
+    retained_none.retain((value) => false);
+    #expect(retained_none.is_empty()) or return;
+    return pass();
+};
+
+#test()
+let deque_empty_slice_consumption(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [0, 1, 2, 3, 4];
+    let deque = int_deque([9]);
+    for value in values.sublist(2..<2) then {
+        deque.push_back(value);
+    };
+    for value in values.sublist(2<..<3) then {
+        deque.push_back(value);
+    };
+    #expect(deque.count() == 1 and deque[0] == 9) or return;
+    return pass();
+};
+
+#test()
+let dict_basic_operations(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[Int, String].new();
+    #expect(dict.count() == 0 and dict.is_empty()) or return;
+    dict.insert(1, "one");
+    dict.insert(2, "two");
+    dict.insert(3, "three");
+    #expect(dict.count() == 3) or return;
+    #expect(dict.insert(1, "ONE").unwrap() == "one") or return;
+    #expect(dict.count() == 3) or return;
+
+    #expect(not dict.try_insert(1, "uno")) or return;
+    #expect(dict.get(1).unwrap() == "ONE") or return;
+    #expect(dict.try_insert(4, "four")) or return;
+    #expect(dict.get(4).unwrap() == "four" and dict.count() == 4) or return;
+    #expect(dict.get(2).unwrap() == "two") or return;
+    #expect(dict.get(999).is_none()) or return;
+    #expect(dict.contains_key(1) and not dict.contains_key(999)) or return;
+
+    #expect(dict.get_or_insert(2, "dos") == "two") or return;
+    #expect(dict.get(2).unwrap() == "two") or return;
+    #expect(dict.get_or_insert(5, "five") == "five") or return;
+    #expect(dict.get(5).unwrap() == "five") or return;
+
+    #expect(dict.remove(1).unwrap() == "ONE") or return;
+    #expect(dict.count() == 4 and not dict.contains_key(1)) or return;
+    #expect(dict.remove(999).is_none()) or return;
+    #expect(dict.remove(2).is_some()) or return;
+    dict.remove(3);
+    #expect(dict.count() == 2 and not dict.contains_key(3)) or return;
+    dict.clear();
+    #expect(dict.count() == 0 and dict.is_empty()) or return;
+
+    let strings = Dict[String, Int].new();
+    strings.insert("apple", 1);
+    strings.insert("banana", 2);
+    #expect(strings.get("apple").unwrap() == 1) or return;
+    #expect(strings.contains_key("banana")) or return;
+    return pass();
+};
+
+#test()
+let dict_bulk_alias_and_iteration(t: Test): Result[Void] = {
+    let _ = t;
+    let rehashed = Dict[Int, Int].new();
+    let mutable i = 0;
+    while i < 50 then {
+        rehashed.insert(i, i * 10);
+        i += 1;
+    };
+    #expect(rehashed.count() == 50) or return;
+    i = 0;
+    while i < 50 then {
+        #expect(rehashed.get(i).unwrap() == i * 10) or return;
+        i += 1;
+    };
+
+    let iterated = Dict[Int, String].new();
+    iterated.insert(10, "ten");
+    iterated.insert(20, "twenty");
+    iterated.insert(30, "thirty");
+    let mutable count = 0;
+    let mutable key_sum = 0;
+    for entry in iterated.iterator() then {
+        count += 1;
+        key_sum += entry.first;
+    };
+    #expect(count == 3 and key_sum == 60) or return;
+
+    let original = Dict[Int, String].new();
+    original.insert(1, "a");
+    original.insert(2, "b");
+    let copy = original;
+    copy.insert(3, "c");
+    copy.insert(1, "A");
+    #expect(original.count() == 3) or return;
+    #expect(original.get(1).unwrap() == "A" and original.contains_key(3)) or return;
+    #expect(copy.count() == 3 and copy.get(1).unwrap() == "A") or return;
+
+    let first = Dict[String, Int].new();
+    first.insert("x", 1);
+    first.insert("y", 2);
+    let second = Dict[String, Int].new();
+    second.insert("y", 20);
+    second.insert("z", 3);
+    first.insert_dict(second);
+    #expect(first.count() == 3) or return;
+    #expect(first.get("x").unwrap() == 1) or return;
+    #expect(first.get("y").unwrap() == 20 and first.get("z").unwrap() == 3) or return;
+    let unchanged = Dict[String, Int].new();
+    unchanged.insert("a", 1);
+    unchanged.insert_dict(Dict[String, Int].new());
+    #expect(unchanged.count() == 1) or return;
+
+    let retained = Dict[Int, Int].new();
+    retained.insert(1, 10);
+    retained.insert(2, 20);
+    retained.insert(3, 30);
+    retained.insert(4, 40);
+    retained.retain((key, value) => key % 2 == 0);
+    #expect(retained.count() == 2) or return;
+    #expect(retained.contains_key(2) and retained.contains_key(4)) or return;
+    #expect(not retained.contains_key(1) and not retained.contains_key(3)) or return;
+
+    let retained_none = Dict[Int, Int].new();
+    retained_none.insert(1, 1);
+    retained_none.insert(2, 2);
+    retained_none.retain((key, value) => false);
+    #expect(retained_none.is_empty()) or return;
+
+    let retained_value = Dict[String, Int].new();
+    retained_value.insert("a", 1);
+    retained_value.insert("b", 100);
+    retained_value.insert("c", 5);
+    retained_value.retain((key, value) => value > 10);
+    #expect(retained_value.count() == 1 and retained_value.contains_key("b")) or return;
+    return pass();
+};
+
+#test()
+let dict_tombstone_reclamation(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[Int, Int].new();
+    let mutable i = 0;
+    while i < 500 then {
+        dict.insert(i, i * 2);
+        #expect(dict.get(i).is_some()) or return;
+        dict.remove(i);
+        #expect(dict.get(i).is_none()) or return;
+        #expect(dict.count() == 0) or return;
+        i += 1;
+    };
+
+    i = 0;
+    while i < 200 then {
+        dict.insert(i, i + 1000);
+        i += 1;
+    };
+    #expect(dict.count() == 200) or return;
+    i = 0;
+    while i < 200 then {
+        #expect(dict.get(i).unwrap() == i + 1000) or return;
+        i += 1;
+    };
+
+    i = 0;
+    while i < 200 then {
+        if i % 3 == 0 then {
+            dict.remove(i);
+        } else {
+            dict.insert(i, i + 5000);
+        };
+        i += 1;
+    };
+    let mutable expected = 0;
+    i = 0;
+    while i < 200 then {
+        if i % 3 == 0 then {
+            #expect(dict.get(i).is_none()) or return;
+        } else {
+            #expect(dict.get(i).unwrap() == i + 5000) or return;
+            expected += 1;
+        };
+        i += 1;
+    };
+    #expect(dict.count() == expected) or return;
+    return pass();
+};
+
+#test()
+let lazy_view_to_dict(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1, 2, 2, 3];
+    let dict = values.lazy().map((value) => Pair(value.to_string(), value)).to_dict();
+    #expect(dict.count() == 3) or return;
+    #expect(dict.get("1").unwrap() == 1) or return;
+    #expect(dict.get("2").unwrap() == 2) or return;
+    #expect(dict.get("3").unwrap() == 3 and dict.get("9").is_none()) or return;
+    #expect(values.lazy().count() == 4) or return;
+
+    let pairs = [Pair(7, "a"), Pair(7, "b"), Pair(8, "c")];
+    let frozen = pairs.lazy().to_frozen_dict();
+    #expect(frozen.count() == 2) or return;
+    #expect(frozen.get(7).unwrap() == "b") or return;
+    #expect(frozen.get(8).unwrap() == "c" and frozen.get(9).is_none()) or return;
     return pass();
 };
