@@ -1,0 +1,215 @@
+using "std" { ... };
+using "std/math" { ... };
+using "std/testing" { ... };
+using "std/toml" { ... };
+
+private let panic_negative_toml_option(): Void = {
+    let _ = TomlOptions.new(max_bytes = -1);
+};
+
+private let panic_negative_toml_option_builder(): Void = {
+    let _ = TomlOptions.new().with_max_depth(-1);
+};
+
+private let panic_toml_hard_depth(): Void = {
+    let _ = TomlOptions.new(max_depth = 257);
+};
+
+private let panic_non_root_toml(): Void = {
+    let _ = TomlValue.Integer(1).to_string();
+};
+
+private let panic_deep_toml_render(): Void = {
+    let mutable value = TomlValue.Integer(1);
+    for _ in 0..<258 then {
+        let child: List[TomlValue] = [value];
+        value = TomlValue.Array(child.to_frozen_list());
+    };
+    let entries = Dict[String, TomlValue].new();
+    entries.insert("deep", value);
+    let _ = TomlValue.Table(entries.to_frozen_dict()).to_string();
+};
+
+#test()
+let toml_roundtrip(t: Test): Result[Void] = {
+    let _ = t;
+    let source = "z = 9\nname = \"demo\"\nwhen = 1979-05-27T07:32:00Z\nvalues = [1, 2.5, true]\n[server]\nport = 80\n";
+    let value = TomlValue.parse(source).unwrap();
+    when value in {
+        .Table(entries) then {
+            #expect(entries.contains_key("z")) or return;
+            #expect(entries.contains_key("server")) or return;
+            #expect(entries.contains_key("values")) or return;
+        },
+        _ then return fail("TOML root was not a table"),
+    };
+    let rendered = value.to_string();
+    #expect(
+        rendered == "name = \"demo\"\nvalues = [1, 2.5, true]\nwhen = 1979-05-27T07:32:00Z\nz = 9\n\n[server]\nport = 80\n",
+    ) or return;
+    #expect(TomlValue.parse(rendered).unwrap().to_string() == rendered) or return;
+    let specials = TomlValue.parse("p = inf\nn = -inf\nq = nan\nr = -nan\n").unwrap();
+    #expect(specials.to_string() == "n = -inf\np = inf\nq = nan\nr = -nan\n") or return;
+    return pass();
+};
+
+#test()
+let toml_value_grammar(t: Test): Result[Void] = {
+    let _ = t;
+    let numbers = TomlValue.parse(
+        "min = -9223372036854775808\nmax = 9223372036854775807\nhex = 0xDEAD_BEEF\noct = 0o755\nbin = 0b1010\nfloat = 1_2.5e+1\n",
+    ).unwrap();
+    let number_text = numbers.to_string();
+    #expect(number_text.contains("-9223372036854775808")) or return;
+    #expect(number_text.contains("3735928559")) or return;
+    #expect(number_text.contains("float = 125.0")) or return;
+
+    let strings = TomlValue.parse(
+        "basic = \"a\\tb\\n\\u20AC\"\nliteral = 'c:\\path'\nmultiline = \"\"\"first\nsecond\"\"\"\nliteral_multi = '''one\ntwo'''\n",
+    ).unwrap();
+    let string_text = strings.to_string();
+    #expect(string_text.contains("\\t") and string_text.contains("\\n")) or return;
+    #expect(string_text.contains("€") and string_text.contains("c:\\\\path")) or return;
+
+    let dates = TomlValue.parse(
+        "date = 1979-05-27\ntime = 07:32:00.100\nlocal = 1979-05-27 07:32:00\noffset = 1979-05-27t07:32:00z\n",
+    ).unwrap();
+    when dates in {
+        .Table(entries) then {
+            #expect(entries["offset"] is .DateTime(_)) or return;
+            when entries["offset"] in {
+                .DateTime(value) then {
+                    #expect(value.is_offset_date_time()) or return;
+                    #expect(value.to_string() == "1979-05-27T07:32:00Z") or return;
+                },
+                _ then return fail("offset was not a DateTime"),
+            };
+        },
+        _ then return fail("dates root was not a table"),
+    };
+
+    let structures = TomlValue.parse(
+        "a.b = 1\ninline = { x.y = 2, z = [3, 4] }\n[[products]]\nname = \"one\"\n[[products.details]]\nkind = \"first\"\n",
+    ).unwrap();
+    let canonical = structures.to_string();
+    #expect(canonical.contains("[a]") and canonical.contains("[inline.x]")) or return;
+    #expect(canonical.contains("products = [")) or return;
+    #expect(TomlValue.parse(canonical).unwrap().to_string() == canonical) or return;
+
+    let malformed = [
+        "x = 00\n",
+        "x = 1__0\n",
+        "x = 1.\n",
+        "x = 1e+\n",
+        "x = 0x\n",
+        "x = 1979-02-29\n",
+        "x = 2024-02-30\n",
+        "x = 24:00:00\n",
+        "x = \"bad\\q\"\n",
+        "x = [1,,2]\n",
+        "x = { a = 1, a = 2 }\n",
+        "x = { a = 1, }\n",
+    ];
+    for input in malformed then {
+        #expect(TomlValue.parse(input).is_error()) or return;
+    };
+    return pass();
+};
+
+#test()
+let toml_errors_and_limits(t: Test): Result[Void] = {
+    let _ = t;
+    when TomlValue.parse("a = 1\na = 2\n") in {
+        .Error(error) then {
+            if error is concrete: TomlError then {
+                #expect(concrete.kind() is .DuplicateKey()) or return;
+            } else {
+                return fail("duplicate error was not TomlError");
+            };
+        },
+        .Ok(_) then return fail("duplicate key unexpectedly parsed"),
+    };
+    when TomlValue.parse("[a]\nx = 1\n[a]\ny = 2\n") in {
+        .Error(error) then {
+            if error is concrete: TomlError then {
+                #expect(concrete.kind() is .TableConflict()) or return;
+            } else {
+                return fail("table conflict was not TomlError");
+            };
+        },
+        .Ok(_) then return fail("table conflict unexpectedly parsed"),
+    };
+    #expect(TomlValue.parse("a = 01\n").is_error()) or return;
+    #expect(
+        TomlValue.parse_with_options(
+            "a=1",
+            TomlOptions.new(max_bytes = 2),
+        ).is_error(),
+    ) or return;
+    #expect(
+        TomlValue.parse_with_options(
+            "a = [[1]]\n",
+            TomlOptions.new(max_depth = 0),
+        ).is_error(),
+    ) or return;
+    #expect(
+        TomlValue.parse_with_options(
+            "long = 1\n",
+            TomlOptions.new(max_key_bytes = 2),
+        ).is_error(),
+    ) or return;
+    let options = TomlOptions.new()
+        .with_max_bytes(10)
+        .with_max_depth(3)
+        .with_max_key_bytes(4);
+    #expect(options.max_bytes() == 10) or return;
+    #expect(options.max_depth() == 3 and options.max_key_bytes() == 4) or return;
+    when TomlValue.parse("a = nope\n") in {
+        .Error(error) then {
+            if error is concrete: TomlError then {
+                #expect(concrete.position() >= 4) or return;
+                #expect(not concrete.detail().is_empty()) or return;
+                #expect(concrete.to_string().contains("TOML error at position")) or return;
+            } else {
+                return fail("syntax error was not TomlError");
+            };
+        },
+        .Ok(_) then return fail("bad TOML unexpectedly parsed"),
+    };
+    return pass();
+};
+
+#test(expect_panic = "TomlOptions.new: limits must be non-negative")
+let negative_toml_option(t: Test): Result[Void] = {
+    let _ = t;
+    panic_negative_toml_option();
+    return never();
+};
+
+#test(expect_panic = "TomlOptions.new: limits must be non-negative")
+let negative_toml_option_builder(t: Test): Result[Void] = {
+    let _ = t;
+    panic_negative_toml_option_builder();
+    return never();
+};
+
+#test(expect_panic = "TomlOptions.new: depth exceeds hard nesting limit")
+let toml_hard_depth_option(t: Test): Result[Void] = {
+    let _ = t;
+    panic_toml_hard_depth();
+    return never();
+};
+
+#test(expect_panic = "to_toml: TOML document root must be a table")
+let non_root_toml_render(t: Test): Result[Void] = {
+    let _ = t;
+    panic_non_root_toml();
+    return never();
+};
+
+#test(expect_panic = "to_toml: maximum render nesting depth exceeded")
+let deep_toml_render(t: Test): Result[Void] = {
+    let _ = t;
+    panic_deep_toml_render();
+    return never();
+};
