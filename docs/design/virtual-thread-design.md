@@ -42,12 +42,12 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 |---|---|---|
 | 承载 | **新 OS 线程**（独占；本线程组的第一个执行体） | **本线程组**（当前执行体所在线程的组） |
 | 函数类型 | **sendable 闭包**（捕获跨线程，必须 sendable） | **普通闭包**（捕获可非 sendable） |
-| 捕获规则 | 非 sendable / 线程亲和值**体内创建**（GL context、COM 对象本来就要求在目标线程创建；v1 不提供「把现成可变对象送进新线程」的通道，搬移检查留 v2） | 非 sendable 捕获**封闭在组内**：值不得离开线程组（共享或通道传给组外都算逃逸） |
+| 捕获规则 | 非 sendable / 线程亲和值**体内创建**（GL context、COM 对象本来就要求在目标线程创建；v1 不提供「把现成可变对象送进新线程」的通道，搬移检查留 v2） | 非 sendable 捕获**封闭在组内**：`Task` builder 自身非 sendable，值与 builder 都不得离开线程组 |
 | 并行性承诺 | 与调用者**真并行**（不同硬件级同时执行） | 与同组兄弟**并发不并行**（串行交错，挂起点互让） |
 | 线程亲和 | ✅（TLS 稳定、亲和 FFI 合法） | ⚠️ 线程稳定但**与兄弟共享**（见 TLS 契约） |
 | 成本 | **一条命令 = 一条 OS 线程**（线程创建 + 足栈；文档写死成本，海量轻活不走这里） | 足栈虚拟线程一条（微秒级创建） |
 
-两者的执行体**同权重**：都是足栈虚拟线程、同一套句柄（`Thread`：wait/try_wait/detach）、同一套身份（id/名字）、同一套挂起机制。`Task.concurrent` 就是「往本组再放一体」，`Task.parallel` 就是「开条线程放一体」——创建点一眼辨 kind，零运行时旗标、零函数级染色。
+两者的执行体**同权重**：都是足栈虚拟线程、同一套句柄（`Thread`：wait/try_wait/detach）、同一套身份（id/名字）、同一套挂起机制。`Task` 是未提交闭包的 builder，不能进入 Channel、sendable closure 或共享对象；`spawn()` 后的 `Thread` 已绑定目标线程组并且可以跨线程 wait/cancel/replay。`Task.concurrent` 就是「往本组再放一体」，`Task.parallel` 就是「开条线程放一体」——创建点一眼辨 kind，零运行时旗标、零函数级染色。
 
 **海量并发的形态 = 库层池**（原三档里「池化 Parallel」降级为库模式）：N 个 `Task.parallel` 工位 + 各自组内 `Task.concurrent` 子体 + 全局工作队列（sendable 闭包 = 数据）——工作项旅行而非执行体迁移。`TaskPool.spawn` 返回可 wait/cancel 的 `PoolThread[T]`，`try_spawn` 区分队满与 pool closed，`run` 是 spawn + wait。公开 `capacity` 仍是有界队列深度；所有 work item 都持有统一 completion/cancel state，Drop 后 detached 不取消。`item_stack_size` 是并发密度旋钮（小栈 + 诚实溢出 panic）。
 

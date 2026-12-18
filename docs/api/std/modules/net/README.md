@@ -78,7 +78,7 @@ type unsafe sendable mutable TcpSocket
 
 UDP socket type.
 Holds a socket file descriptor. Automatically closed on drop.
-Supports both connectionless (send_to/recv_from) and connected (send/recv) modes.
+Supports both connectionless (send_datagram/recv_datagram) and connected (send/recv) modes.
 Sendable contract: handoff to a worker thread is idiomatic; concurrent use
 of one socket is the caller's framing responsibility.
 
@@ -895,25 +895,25 @@ bind[T: ToSocketAddr](addr: T): Result[UdpSocket]
 
 **Related types:** [`ToSocketAddr`](../../modules/net/README.md#trait-tosocketaddr), `T`, [`Result`](../../modules/std/README.md#type-result), [`UdpSocket`](../../modules/net/README.md#type-udpsocket)
 
-##### `send_to`
+##### `send_datagram`
 
 Send a datagram to the specified address.
 Returns the number of bytes sent.
 
 ```koral
-send_to[T: ToSocketAddr](self, addr: T, from: []UInt8 =): Result[Int]
+send_datagram[T: ToSocketAddr](self, addr: T, from: []UInt8 =): Result[Int]
 ```
 
 **Related types:** [`ToSocketAddr`](../../modules/net/README.md#trait-tosocketaddr), `T`, [`UInt8`](../../modules/std/README.md#type-uint8), [`Result`](../../modules/std/README.md#type-result), [`Int`](../../modules/std/README.md#type-int)
 
-##### `recv_from`
+##### `recv_datagram`
 
 Receive a datagram and return the number of bytes read and the sender's address.
 Returns Error when the target span is empty: no datagram is received and
 reporting a fabricated sender would be wrong.
 
 ```koral
-recv_from(self, into: []mutable UInt8 =): Result[Pair[Int, SocketAddr]]
+recv_datagram(self, into: []mutable UInt8 =): Result[Pair[Int, SocketAddr]]
 ```
 
 **Related types:** [`UInt8`](../../modules/std/README.md#type-uint8), [`Result`](../../modules/std/README.md#type-result), [`Pair`](../../modules/std/README.md#type-pair), [`Int`](../../modules/std/README.md#type-int), [`SocketAddr`](../../modules/net/README.md#type-socketaddr)
@@ -921,7 +921,7 @@ recv_from(self, into: []mutable UInt8 =): Result[Pair[Int, SocketAddr]]
 ##### `connect`
 
 Associate this socket with a remote socket address (connected mode).
-After calling connect, use send/recv instead of send_to/recv_from.
+After calling connect, use send/recv instead of send_datagram/recv_datagram.
 
 ```koral
 connect[T: ToSocketAddr](self, addr: T): Result[Void]

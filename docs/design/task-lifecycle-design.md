@@ -56,7 +56,7 @@ Thread[T].try_wait(): Result[Option[T]]
 ### Task
 
 ```koral
-public type unsafe sendable mutable Task[T: sendable];
+public type mutable Task[T: sendable];
 
 given[T: sendable] Task[T] {
     public parallel(f: sendable () -> T): Task[T];
@@ -72,6 +72,11 @@ given[T: sendable] Task[T] {
 
 当前 `Task.parallel(() => {})` / `Task.concurrent(() => {})` 自动推断为
 `Task[Void]`，调用写法不变。
+
+通用 `Task[T]` 是非 sendable builder：它可以保存普通 `Task.concurrent`
+捕获，因此必须在创建者线程组完成配置并 spawn。`Thread[T]` 是已绑定并启动
+的执行实体，可以经 Channel、parallel closure 或共享对象跨线程 wait、cancel
+和重放结果。
 
 `T: sendable` 是必要边界：Thread handle 本身跨线程共享，任何 waiter 都可能是返回值
 的接收者。不能只因 closure 在当前线程组运行就放宽。

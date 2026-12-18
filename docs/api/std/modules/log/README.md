@@ -212,12 +212,12 @@ trait sendable LogSink { … }
 
 #### Required methods
 
-##### `write`
+##### `write_record`
 
 Write one complete record, returning the underlying failure unchanged.
 
 ```koral
-write(self, record: LogRecord): Result[Void]
+write_record(self, record: LogRecord): Result[Void]
 ```
 
 **Related types:** [`LogRecord`](../../modules/log/README.md#type-logrecord), [`Result`](../../modules/std/README.md#type-result), `Void`
@@ -301,12 +301,12 @@ Encodes records as deterministic, one-record-per-line JSON objects.
 
 #### Methods
 
-##### `write`
+##### `write_record`
 
 Write and flush one complete line, propagating write and flush errors.
 
 ```koral
-write(self, record: LogRecord): Result[Void]
+write_record(self, record: LogRecord): Result[Void]
 ```
 
 **Related types:** [`LogRecord`](../../modules/log/README.md#type-logrecord), [`Result`](../../modules/std/README.md#type-result), `Void`
@@ -323,12 +323,12 @@ Sends records to the process-wide serialized standard-error sink.
 
 #### Methods
 
-##### `write`
+##### `write_record`
 
 Write one complete record to standard error.
 
 ```koral
-write(self, record: LogRecord): Result[Void]
+write_record(self, record: LogRecord): Result[Void]
 ```
 
 **Related types:** [`LogRecord`](../../modules/log/README.md#type-logrecord), [`Result`](../../modules/std/README.md#type-result), `Void`

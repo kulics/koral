@@ -124,7 +124,7 @@ void* __koral_string_alloc(uintptr_t len) {
     // `overhead + len` 会回绕成小 need，随后 `tail[len] = 0` 越界写。先按最大
     // 开销收口再算 need——Koral 层的 `+` 自带溢出 panic，这里是 C 侧最后一道。
     // 统一块形（slice-design）：[Control | payload{len,cap} | 字节区]，字节区
-    // 内联在 payload+16（与 Block[T].elements() 同一公式）。
+    // 内联在 payload+16（与 Block[T].borrow_ptr() 同一公式）。
     const uintptr_t overhead =
         sizeof(struct __koral_Control) + sizeof(struct __koral_BlockPayload) + 1;
     if (len > UINTPTR_MAX - overhead) {

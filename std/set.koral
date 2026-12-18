@@ -79,13 +79,6 @@ given[T: Hash] Set[T] {
         self.lock_depth = self.lock_depth - 1;
     };
 
-    /// 持锁执行一段用户代码（体平移后解锁必达，无漏解风险）。
-    private with_locked_void(self, body: () -> Void): Void = {
-        self.lock();
-        defer self.unlock();
-        body();
-    };
-
     /// Return the number of elements in the set.
     public count(self): Int = self.size;
 
@@ -127,7 +120,7 @@ given[T: Hash] Set[T] {
             let old_tag = (old_buckets + i).tag;
             if old_tag == UInt(1) then {
                 let moved = take_memory(old_buckets + i);
-                self.insert(moved.key);
+                self.insert_entry(moved.key);
             } else if old_tag == UInt(2) then {
                 // 已删除桶的 key 在 take 标记删除前已由 deinit_memory
                 // 释放；槽里的陈旧位绝不能再 drop 一次（双释放）。
@@ -149,6 +142,8 @@ given[T: Hash] Set[T] {
         if needed * 2 < self.capacity and self.deleted * 2 <= self.capacity then {
             return;
         };
+        self.lock();
+        defer self.unlock();
         self.rehash_for(needed);
     };
 
@@ -158,6 +153,13 @@ given[T: Hash] Set[T] {
         if self.lock_depth != 0 then {
             panic_modified_during("insert");
         };
+        self.lock();
+        defer self.unlock();
+        return self.insert_entry(value);
+    };
+
+    /// 无查锁的插入芯：只供已持锁算法，探测与重建仍可嵌套锁。
+    private insert_entry(self, value: T): Bool = unsafe {
         // 两个触发条件：存活负载满了要扩容；tombstone 过半要重建（缩回
         // 合适容量并清掉陈旧槽），否则删插交替会把表填满 Deleted 标签，
         // 每次查找退化成全表探测且永不再 rehash。
@@ -190,8 +192,12 @@ given[T: Hash] Set[T] {
         if self.lock_depth != 0 then {
             panic_modified_during("insert_set");
         };
+        self.lock();
+        defer self.unlock();
+        other.lock();
+        defer other.unlock();
         for v in other then {
-            self.insert(v);
+            self.insert_entry(v);
         };
     };
 
@@ -212,6 +218,8 @@ given[T: Hash] Set[T] {
         if self.lock_depth != 0 then {
             panic_modified_during("remove");
         };
+        self.lock();
+        defer self.unlock();
         when self.find_slot(value) in {
             .None() then {
                 return false;
@@ -236,6 +244,10 @@ given[T: Hash] Set[T] {
 
     /// Return whether every element of `self` is also in `other`.
     public is_subset_of(self, other: Set[T]): Bool = {
+        self.lock();
+        defer self.unlock();
+        other.lock();
+        defer other.unlock();
         for v in self then {
             if not other.contains(v) then {
                 return false;
@@ -268,6 +280,9 @@ given[T: Hash] Set[T] {
 
     /// Keep only the elements that satisfy `predicate`; O(n) time.
     public retain(self, predicate: (T) -> Bool): Void = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("retain");
+        };
         self.lock();
         defer self.unlock();
         for i in 0..<self.capacity then {
@@ -286,6 +301,10 @@ given[T: Hash] Set[T] {
     // Using while is pattern matching for iterator loops
     /// Return a new set holding the elements of `self` or `other`.
     public union(self, other: Set[T]): Set[T] = {
+        self.lock();
+        defer self.unlock();
+        other.lock();
+        defer other.unlock();
         let mutable result = Set[T].new();
         for v in self then {
             result.insert(v);
@@ -298,6 +317,10 @@ given[T: Hash] Set[T] {
 
     /// Return a new set holding the elements present in both `self` and `other`.
     public intersection(self, other: Set[T]): Set[T] = {
+        self.lock();
+        defer self.unlock();
+        other.lock();
+        defer other.unlock();
         let mutable result = Set[T].new();
         for v in self then {
             if other.contains(v) then {
@@ -309,6 +332,10 @@ given[T: Hash] Set[T] {
 
     /// Return a new set holding the elements of `self` that are not in `other`.
     public difference(self, other: Set[T]): Set[T] = {
+        self.lock();
+        defer self.unlock();
+        other.lock();
+        defer other.unlock();
         let mutable result = Set[T].new();
         for v in self then {
             if not other.contains(v) then {
@@ -320,6 +347,10 @@ given[T: Hash] Set[T] {
 
     /// Return a new set holding the elements in exactly one of `self` and `other`.
     public symmetric_difference(self, other: Set[T]): Set[T] = {
+        self.lock();
+        defer self.unlock();
+        other.lock();
+        defer other.unlock();
         let mutable result = Set[T].new();
         for v in self then {
             if not other.contains(v) then {
@@ -341,6 +372,8 @@ given[T: Hash] Set[T]: Clone {
 
     /// Copy the set into a fresh identity, copying elements one level.
     public clone(self): Self = unsafe {
+        self.lock();
+        defer self.unlock();
         let mutable result = Set[T].new(capacity = self.size);
         for i in 0..<self.capacity then {
             let bucket_ptr = self.buckets + i;
@@ -364,6 +397,10 @@ given[T: Hash and Eq] Set[T]: Eq {
 
     /// Whether two sets hold the same members.
     public equals(self, other: Set[T]): Bool = {
+        self.lock();
+        defer self.unlock();
+        other.lock();
+        defer other.unlock();
         if self.count() != other.count() then {
             return false;
         };
@@ -508,6 +545,8 @@ given[T: Hash] Set[T] {
     /// threads. The receiver stays usable; the snapshot bulk-copies into its
     /// own compacted table + entry array of shared element handles.
     public to_frozen_set(self): FrozenSet[T] = unsafe {
+        self.lock();
+        defer self.unlock();
         let len = self.size;
         // 负载保持 ≤ 0.5（len * 2 < capacity），空快照不分配桶数组。
         let mutable capacity = 0;

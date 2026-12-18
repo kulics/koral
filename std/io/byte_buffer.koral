@@ -41,7 +41,7 @@ given ByteBuffer {
         let cap = if len < 1 then 1 else len;
         let block = alloc_block[UInt8](cap);
         if len > 0 then {
-            copy_memory(block.elements(), s.borrow_ptr(), UInt(len));
+            copy_memory(block.borrow_ptr(), s.borrow_ptr(), UInt(len));
         };
         block.len = len;
         return ByteBuffer(block, 0, 0);
@@ -54,7 +54,7 @@ given ByteBuffer {
         let cap = if len < 1 then 1 else len;
         let block = alloc_block[UInt8](cap);
         if len > 0 then {
-            copy_memory(block.elements(), bytes.elements(), UInt(len));
+            copy_memory(block.borrow_ptr(), bytes.borrow_ptr(), UInt(len));
         };
         block.len = len;
         return ByteBuffer(block, 0, 0);
@@ -71,7 +71,7 @@ given ByteBuffer {
         if self.block.len == 0 then {
             return Result[String].Ok("");
         };
-        let result = String.from_utf8_ptr(self.block.elements(), self.block.len) or else {
+        let result = String.from_utf8_ptr(self.block.borrow_ptr(), self.block.len) or else {
             return Result[String].Error("ByteBuffer.try_into_string: invalid UTF-8");
         };
         self.block.len = 0;
@@ -86,7 +86,7 @@ given ByteBuffer {
             return "";
         };
         let result = String.from_utf8_ptr_unchecked(
-            self.block.elements(),
+            self.block.borrow_ptr(),
             self.block.len,
         );
         self.block.len = 0;
@@ -103,7 +103,7 @@ given ByteBuffer {
     public into_list(self): List[UInt8] = unsafe {
         let out = make_byte_list(self.block.len);
         if self.block.len > 0 then {
-            copy_memory(out.borrow_mut_ptr(), self.block.elements(), UInt(
+            copy_memory(out.borrow_ptr(), self.block.borrow_ptr(), UInt(
                 self.block.len,
             ));
         };
@@ -120,7 +120,7 @@ given ByteBuffer {
         if self.block.len == 0 then {
             return Result[String].Ok("");
         };
-        return when String.from_utf8_ptr(self.block.elements(), self.block.len) in {
+        return when String.from_utf8_ptr(self.block.borrow_ptr(), self.block.len) in {
             .Ok(s) then Result[String].Ok(s),
             .Error(_) then Result[String].Error(
                 "ByteBuffer.try_to_string: invalid UTF-8",
@@ -134,7 +134,7 @@ given ByteBuffer {
         if self.block.len == 0 then {
             return "";
         };
-        return String.from_utf8_ptr_unchecked(self.block.elements(), self.block.len);
+        return String.from_utf8_ptr_unchecked(self.block.borrow_ptr(), self.block.len);
     };
 
     /// Return the accumulated bytes copied into a new `List[UInt8]`（to_ 拷贝
@@ -144,7 +144,7 @@ given ByteBuffer {
     public to_list(self): List[UInt8] = unsafe {
         let out = make_byte_list(self.block.len);
         if self.block.len > 0 then {
-            copy_memory(out.borrow_mut_ptr(), self.block.elements(), UInt(
+            copy_memory(out.borrow_ptr(), self.block.borrow_ptr(), UInt(
                 self.block.len,
             ));
         };
@@ -172,7 +172,7 @@ given ByteBuffer {
         let old = self.block;
         let old_len = old.len;
         if old_len > 0 then {
-            copy_memory(new_block.elements(), old.elements(), UInt(old_len));
+            copy_memory(new_block.borrow_ptr(), old.borrow_ptr(), UInt(old_len));
         };
         new_block.len = old_len;
         // 换块账目（slice-design §修改纪律）：旧块 len 归零防 RC-0 再析构；
@@ -200,7 +200,7 @@ given ByteBuffer {
         };
         let start = self.block.len;
         self.ensure_capacity(start + count);
-        copy_memory(self.block.elements() + start, from, UInt(count));
+        copy_memory(self.block.borrow_ptr() + start, from, UInt(count));
         self.block.len = start + count;
         self.cursor = self.block.len;
     };
@@ -279,8 +279,8 @@ given ByteBuffer: Reader {
         let want = end - start;
         let n = if available < want then available else want;
         unsafe {
-            let dst_ptr = into.elements() + start;
-            let src_ptr = self.block.elements() + self.cursor;
+            let dst_ptr = into.borrow_ptr() + start;
+            let src_ptr = self.block.borrow_ptr() + self.cursor;
             copy_memory(dst_ptr, src_ptr, UInt(n));
         };
         self.cursor += n;
@@ -301,7 +301,7 @@ given ByteBuffer: ReaderAt {
         let start = Int(offset);
         let count = min(into.count(), self.block.len - start);
         unsafe {
-            copy_memory(into.elements(), self.block.elements() + start, UInt(count));
+            copy_memory(into.borrow_ptr(), self.block.borrow_ptr() + start, UInt(count));
         };
         return .Ok(count);
     };
@@ -330,8 +330,8 @@ given ByteBuffer: Writer {
         self.ensure_capacity(new_len);
         unsafe {
             copy_memory(
-                self.block.elements() + write_start,
-                from.elements() + start,
+                self.block.borrow_ptr() + write_start,
+                from.borrow_ptr() + start,
                 UInt(n),
             )
         };

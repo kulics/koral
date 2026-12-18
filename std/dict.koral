@@ -85,13 +85,6 @@ given[K: Hash, V: Any] Dict[K, V] {
         self.lock_depth = self.lock_depth - 1;
     };
 
-    /// 持锁执行一段用户代码（体平移后解锁必达，无漏解风险）。
-    private with_locked_void(self, body: () -> Void): Void = {
-        self.lock();
-        defer self.unlock();
-        body();
-    };
-
     /// Return the number of entries in the dict.
     public count(self): Int = self.size;
 
@@ -173,6 +166,8 @@ given[K: Hash, V: Any] Dict[K, V] {
         if needed * 2 < self.capacity and self.deleted * 2 <= self.capacity then {
             return;
         };
+        self.lock();
+        defer self.unlock();
         self.rehash_for(needed);
     };
 
@@ -183,6 +178,8 @@ given[K: Hash, V: Any] Dict[K, V] {
         if self.lock_depth != 0 then {
             panic_modified_during("insert");
         };
+        self.lock();
+        defer self.unlock();
         return self.insert_entry(key, value);
     };
 
@@ -258,8 +255,12 @@ given[K: Hash, V: Any] Dict[K, V] {
         if self.lock_depth != 0 then {
             panic_modified_during("insert_dict");
         };
+        self.lock();
+        defer self.unlock();
+        other.lock();
+        defer other.unlock();
         for entry in other then {
-            self.insert(entry.first, entry.second);
+            self.insert_entry(entry.first, entry.second);
         };
     };
 
@@ -302,6 +303,9 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// `counts.update_or_insert(k, 1, (v) => v + 1)`). Read the new value
     /// back with `get` when it is needed.
     public update_or_insert(self, key: K, default: V, f: (V) -> V): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("update_or_insert");
+        };
         self.lock();
         defer self.unlock();
         when self.get(key) in {
@@ -325,6 +329,8 @@ given[K: Hash, V: Any] Dict[K, V] {
         if self.lock_depth != 0 then {
             panic_modified_during("remove");
         };
+        self.lock();
+        defer self.unlock();
         when self.find_slot(key) in {
             .None() then {
                 return Option[V].None();
@@ -369,6 +375,9 @@ given[K: Hash, V: Any] Dict[K, V] {
 
     /// Keep only the entries whose key and value satisfy `predicate`; O(n) time.
     public retain(self, predicate: (K, V) -> Bool): Void = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("retain");
+        };
         self.lock();
         defer self.unlock();
         for i in 0..<self.capacity then {
@@ -452,6 +461,8 @@ given[K: Hash, V: Any] Dict[K, V]: Clone {
 
     /// Copy the dict into a fresh identity, copying keys and values one level.
     public clone(self): Self = unsafe {
+        self.lock();
+        defer self.unlock();
         let mutable result = Dict[K, V].new(capacity = self.size);
         for i in 0..<self.capacity then {
             let bucket_ptr = self.buckets + i;
@@ -475,6 +486,10 @@ given[K: Hash, V: Eq] Dict[K, V]: Eq {
 
     /// Whether two dicts hold the same keys mapped to equal values.
     public equals(self, other: Dict[K, V]): Bool = {
+        self.lock();
+        defer self.unlock();
+        other.lock();
+        defer other.unlock();
         if self.count() != other.count() then {
             return false;
         };
@@ -768,6 +783,8 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// cross threads. The receiver stays usable; the snapshot bulk-copies into
     /// its own compacted table + entry array of shared key/value handles.
     public to_frozen_dict(self): FrozenDict[K, V] = unsafe {
+        self.lock();
+        defer self.unlock();
         let len = self.size;
         // 负载保持 ≤ 0.5（len * 2 < capacity），空快照不分配桶数组。
         let mutable capacity = 0;

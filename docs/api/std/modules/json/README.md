@@ -798,12 +798,12 @@ into_parts(self): Pair[R, []UInt8]
 
 **Related types:** [`Pair`](../../modules/std/README.md#type-pair), `R`, [`UInt8`](../../modules/std/README.md#type-uint8)
 
-##### `next`
+##### `next_token`
 
 Return the next token, or `None` only after one complete value and EOF.
 
 ```koral
-next(self): Result[Option[JsonToken]]
+next_token(self): Result[Option[JsonToken]]
 ```
 
 **Related types:** [`Result`](../../modules/std/README.md#type-result), [`Option`](../../modules/std/README.md#type-option), [`JsonToken`](../../modules/json/README.md#type-jsontoken)

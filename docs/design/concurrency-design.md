@@ -120,9 +120,11 @@ type sendable Box[T: mutable and sendable](inner: T);
 | 方法参数 / 返回 | **不检查** | — |
 
 std 落点因此干净：`Task.parallel(f)` 在公开构造器实参位检查
-`sendable () -> Void`，`Task.concurrent(f)` 收普通 `() -> Void`；`Task` 内部存
-宽化后的普通闭包并采用“单线程配置后一次移交”的 builder 纪律，自身是
-`unsafe sendable mutable` 受信基座。`Mutex` / `Thread` / `Atomic*` 同理。
+`sendable () -> Void`，`Task.concurrent(f)` 收普通 `() -> Void`。通用 `Task`
+是**非 sendable builder**，它可保存普通闭包及其线程内捕获，必须留在创建者
+线程组直至 `spawn()`；`spawn()` 才产出可跨线程共享的 `Thread`，其内部只含已
+绑定执行实体、完成状态与同步句柄，不再携带待提交闭包。`Mutex` / `Thread` /
+`Atomic*` 仍可作为受信的 `unsafe sendable` 基座。
 
 ### 赋值求值顺序（全类型统一）
 

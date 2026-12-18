@@ -492,12 +492,12 @@ skip_current(self): Result[Void]
 
 **Related types:** [`Result`](../../modules/std/README.md#type-result), `Void`
 
-##### `next`
+##### `next_header`
 
 Return the next member header, consuming intervening PAX/GNU records.
 
 ```koral
-next(self): Result[Option[TarHeader]]
+next_header(self): Result[Option[TarHeader]]
 ```
 
 **Related types:** [`Result`](../../modules/std/README.md#type-result), [`Option`](../../modules/std/README.md#type-option), [`TarHeader`](../../modules/archive/README.md#type-tarheader)
@@ -1134,22 +1134,22 @@ count(self): Int
 
 **Related types:** [`Int`](../../modules/std/README.md#type-int)
 
-##### `entry`
+##### `entry_at`
 
 Copy the metadata at `index`.
 
 ```koral
-entry(self, index: Int): Result[ZipEntry]
+entry_at(self, index: Int): Result[ZipEntry]
 ```
 
 **Related types:** [`Int`](../../modules/std/README.md#type-int), [`Result`](../../modules/std/README.md#type-result), [`ZipEntry`](../../modules/archive/README.md#type-zipentry)
 
-##### `open_entry`
+##### `open_entry_at`
 
 Open an independent bounded reader for the entry at `index`.
 
 ```koral
-open_entry(self, index: Int): Result[ZipEntryReader[R]]
+open_entry_at(self, index: Int): Result[ZipEntryReader[R]]
 ```
 
 **Related types:** [`Int`](../../modules/std/README.md#type-int), [`Result`](../../modules/std/README.md#type-result), [`ZipEntryReader`](../../modules/archive/README.md#type-zipentryreader), `R`
@@ -1228,22 +1228,22 @@ new(into: W): ZipWriter[W]
 
 **Related types:** `W`, [`ZipWriter`](../../modules/archive/README.md#type-zipwriter)
 
-##### `add_bytes`
+##### `append_entry_from_bytes`
 
-Read and add one in-memory member with the selected compression.
+Append one in-memory member with the selected compression.
 
 ```koral
-add_bytes(self, entry: ZipEntry, bytes: []UInt8, compression: ZipCompression = .Deflate()): Result[Void]
+append_entry_from_bytes(self, entry: ZipEntry, bytes: []UInt8, compression: ZipCompression = .Deflate()): Result[Void]
 ```
 
 **Related types:** [`ZipEntry`](../../modules/archive/README.md#type-zipentry), [`UInt8`](../../modules/std/README.md#type-uint8), [`ZipCompression`](../../modules/archive/README.md#type-zipcompression), [`Result`](../../modules/std/README.md#type-result), `Void`
 
-##### `add_from_reader`
+##### `append_entry_from_reader`
 
 Stream one Reader into the archive with the selected compression.
 
 ```koral
-add_from_reader[R: Reader](self, entry: ZipEntry, from: R, compression: ZipCompression = .Deflate()): Result[Void]
+append_entry_from_reader[R: Reader](self, entry: ZipEntry, from: R, compression: ZipCompression = .Deflate()): Result[Void]
 ```
 
 **Related types:** [`Reader`](../../modules/io/README.md#trait-reader), [`ZipEntry`](../../modules/archive/README.md#type-zipentry), `R`, [`ZipCompression`](../../modules/archive/README.md#type-zipcompression), [`Result`](../../modules/std/README.md#type-result), `Void`

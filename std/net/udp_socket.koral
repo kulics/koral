@@ -13,7 +13,7 @@ using "std/io" { IoError, system_error_from_socket };
 
 /// UDP socket type.
 /// Holds a socket file descriptor. Automatically closed on drop.
-/// Supports both connectionless (send_to/recv_from) and connected (send/recv) modes.
+/// Supports both connectionless (send_datagram/recv_datagram) and connected (send/recv) modes.
 /// Sendable contract: handoff to a worker thread is idiomatic; concurrent use
 /// of one socket is the caller's framing responsibility.
 public type unsafe sendable mutable UdpSocket(private sock_fd: Int64);
@@ -71,7 +71,7 @@ given UdpSocket {
         let addr_bytes = addr.to_sockaddr_bytes();
         let addr_len = UInt32(addr_bytes.count());
         let bind_result = unsafe {
-            __koral_socket_bind(fd, addr_bytes.elements(), addr_len)
+            __koral_socket_bind(fd, addr_bytes.borrow_ptr(), addr_len)
         };
         if bind_result != 0 then {
             let error = system_error_from_socket(
@@ -88,13 +88,13 @@ given UdpSocket {
     };
 
     // ========================================================================
-    // Connectionless mode: send_to / recv_from
+    // Connectionless mode: send_datagram / recv_datagram
     // ========================================================================
 
     /// Send a datagram to the specified address.
     /// Returns the number of bytes sent.
     // `span` defaults to the whole buffer, like `UdpSocket.send`.
-    public send_to[T: ToSocketAddr](self, addr: T, from: []UInt8 =): Result[Int] = {
+    public send_datagram[T: ToSocketAddr](self, addr: T, from: []UInt8 =): Result[Int] = {
         check_cancellation() or return;
         let addr = when addr.to_socket_addr() in {
             .Ok(value) then value,
@@ -110,13 +110,13 @@ given UdpSocket {
         let addr_bytes = addr.to_sockaddr_bytes();
         let addr_len = UInt32(addr_bytes.count());
         let n = unsafe {
-            let data_ptr = from.elements() + start;
+            let data_ptr = from.borrow_ptr() + start;
             __koral_socket_sendto(
                 self.sock_fd,
                 data_ptr,
                 UInt64(end - start),
                 Int32(0),
-                addr_bytes.elements(),
+                addr_bytes.borrow_ptr(),
                 addr_len,
             )
         };
@@ -138,13 +138,13 @@ given UdpSocket {
     /// Returns Error when the target span is empty: no datagram is received and
     /// reporting a fabricated sender would be wrong.
     // `span` defaults to the whole buffer, like `UdpSocket.recv`.
-    public recv_from(self, into: []mutable UInt8 =): Result[Pair[Int, SocketAddr]] = {
+    public recv_datagram(self, into: []mutable UInt8 =): Result[Pair[Int, SocketAddr]] = {
         check_cancellation() or return;
         let start = 0;
         let end = into.count();
         if end <= start then {
             return Result[Pair[Int, SocketAddr]].Error(
-                "recv_from: buffer span is empty",
+                "recv_datagram: buffer span is empty",
             );
         };
 
@@ -162,7 +162,7 @@ given UdpSocket {
         let mutable addr_len: UInt32 = UInt32(128);
 
         let n = unsafe {
-            let data_ptr = into.elements() + start;
+            let data_ptr = into.borrow_ptr() + start;
             __koral_socket_recvfrom(
                 self.sock_fd,
                 data_ptr,
@@ -210,7 +210,7 @@ given UdpSocket {
     // ========================================================================
 
     /// Associate this socket with a remote socket address (connected mode).
-    /// After calling connect, use send/recv instead of send_to/recv_from.
+    /// After calling connect, use send/recv instead of send_datagram/recv_datagram.
     public connect[T: ToSocketAddr](self, addr: T): Result[Void] = {
         check_cancellation() or return;
         let addr = when addr.to_socket_addr() in {
@@ -222,7 +222,7 @@ given UdpSocket {
         let addr_bytes = addr.to_sockaddr_bytes();
         let addr_len = UInt32(addr_bytes.count());
         let result = unsafe {
-            __koral_socket_connect(self.sock_fd, addr_bytes.elements(), addr_len)
+            __koral_socket_connect(self.sock_fd, addr_bytes.borrow_ptr(), addr_len)
         };
         if result != 0 then {
             check_cancellation() or return;
@@ -248,7 +248,7 @@ given UdpSocket {
             return Result[Int].Ok(0);
         };
         let n = unsafe {
-            let data_ptr = from.elements() + start;
+            let data_ptr = from.borrow_ptr() + start;
             __koral_socket_send(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
         };
         if n < 0 then {
@@ -277,7 +277,7 @@ given UdpSocket {
             return Result[Int].Ok(0);
         };
         let n = unsafe {
-            let data_ptr = into.elements() + start;
+            let data_ptr = into.borrow_ptr() + start;
             __koral_socket_recv(self.sock_fd, data_ptr, UInt64(end - start), Int32(0))
         };
         if n < 0 then {

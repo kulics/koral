@@ -1,0 +1,31 @@
+// EXPECT-ERROR: Panic: collection modified during iteration or borrow: insert
+// Set algebra keeps both observed operands locked while hashing its elements.
+
+using "std" { ... };
+
+type mutable SetAlgebraProbe(
+    home: Set[SetAlgebraProbe],
+    value: Int,
+    mutable armed: Bool,
+);
+
+given SetAlgebraProbe: Eq {
+    public equals(self, other: SetAlgebraProbe): Bool = self.value == other.value;
+};
+
+given SetAlgebraProbe: Hash {
+    public hash(self): UInt = {
+        if self.armed then {
+            let _ = self.home.insert(SetAlgebraProbe(self.home, 99, false));
+        };
+        return UInt(self.value);
+    };
+};
+
+let main(): Void = {
+    let source = Set[SetAlgebraProbe].new();
+    let probe = SetAlgebraProbe(source, 1, false);
+    let _ = source.insert(probe);
+    probe.armed = true;
+    let _ = source.union(Set[SetAlgebraProbe].new());
+};

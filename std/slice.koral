@@ -33,7 +33,7 @@ protected let block_strong_count[T: Any](block: Block[T]): Int = unsafe {
 given[T: Any] Block[T] {
     /// 元素区基址：payload + 16（布局契约的 Koral 侧公式，与运行时
     /// `__koral_block_alloc` 的元素区偏移一致——对齐上限 8）。
-    public elements(self): *mutable T = unsafe {
+    public unsafe borrow_ptr(self): *mutable T = unsafe {
         return ((&self.len as *mutable UInt8) + 16) as *mutable T;
     };
 };
@@ -42,7 +42,7 @@ given[T: Any] Block[T] {
 /// 元素释放走「腾位先于释放」的块级形状——len 是可达性边界，RC-0 时块已无他主。
 given[T: Any] Block[T]: Drop {
     drop(self): Void = unsafe {
-        let base = self.elements();
+        let base = self.borrow_ptr();
         for i in 0..<self.len then {
             deinit_memory(base + i);
         };
@@ -99,8 +99,8 @@ private let panic_slice_range(first: Int, second: Int, len: Int): Never = {
 
 given[T: Any] Slice[T] {
     /// 窗口基址（std 内部管道用：io 的 syscall 要裸指针）。
-    protected elements(self): *T = unsafe {
-        return self.block.elements() + self.off;
+    protected unsafe borrow_ptr(self): *T = unsafe {
+        return self.block.borrow_ptr() + self.off;
     };
 
     public count(self): Int = {
@@ -116,7 +116,7 @@ given[T: Any] Slice[T] {
         if index < 0 or index >= self.len then {
             return Option[T].None();
         };
-        return Option[T].Some(unsafe { self.block.elements()[self.off + index] });
+        return Option[T].Some(unsafe { self.block.borrow_ptr()[self.off + index] });
     };
 
     /// The first element, or `None` when the window is empty.
@@ -144,7 +144,7 @@ given[T: Any] Slice[T] {
         let len = self.len;
         let block = alloc_block[T](len);
         for i in 0..<len then {
-            init_memory(block.elements() + i, self.block.elements()[self.off + i]);
+            init_memory(block.borrow_ptr() + i, self.block.borrow_ptr()[self.off + i]);
         };
         block.len = len;
         return FrozenList[T](block);
@@ -155,7 +155,7 @@ given[T: Any] Slice[T] {
         if key < 0 or key >= self.len then {
             panic_slice_index(key, self.len);
         };
-        return unsafe { self.block.elements()[self.off + key] };
+        return unsafe { self.block.borrow_ptr()[self.off + key] };
     };
 
     /// 内置区间下标 `s[a..<b]`（slice-design 的继续切片）：O(1) 折叠到根块。
@@ -173,7 +173,7 @@ given[T: Eq] Slice[T] {
     /// 元素先拷成保留形绑定再比较——切片无锁，`s[i] = v` 会释放旧元素，裸别名
     /// 跨调用即悬垂。绑定只进纯被调才被槽装载消去，用户 `equals` 不纯、副本必留。
     public contains(self, value: T): Bool = unsafe {
-        let base = self.block.elements();
+        let base = self.block.borrow_ptr();
         for i in 0..<self.len then {
             let elem = base[self.off + i];
             if elem == value then {
@@ -191,7 +191,7 @@ given[T: Eq] Slice[T] {
         if from < 0 or from > self.len then {
             return Option[Int].None();
         };
-        let base = self.block.elements();
+        let base = self.block.borrow_ptr();
         for i in from..<self.len then {
             let elem = base[self.off + i];
             if elem == value then {
@@ -204,7 +204,7 @@ given[T: Eq] Slice[T] {
     /// Return the window-relative index of the last element equal to `value`,
     /// or `None` when absent. O(n).
     public find_last(self, value: T): Option[Int] = unsafe {
-        let base = self.block.elements();
+        let base = self.block.borrow_ptr();
         let mutable i = self.len - 1;
         while i >= 0 then {
             let elem = base[self.off + i];
@@ -229,8 +229,8 @@ given[T: Eq] Slice[T] {
         if m == 0 then {
             return Option[Int].Some(from);
         };
-        let base = self.block.elements();
-        let pat_data = pat.elements();
+        let base = self.block.borrow_ptr();
+        let pat_data = pat.borrow_ptr();
         let mutable i = from;
         let max = n - m;
         while i <= max then {
@@ -280,8 +280,8 @@ given[T: Eq] Slice[T] {
 
 given[T: Any] MutSlice[T] {
     /// 窗口基址（std 内部管道用：io 的 syscall 要裸指针）。
-    protected elements(self): *mutable T = unsafe {
-        return self.block.elements() + self.off;
+    protected unsafe borrow_ptr(self): *mutable T = unsafe {
+        return self.block.borrow_ptr() + self.off;
     };
 
     public count(self): Int = {
@@ -297,7 +297,7 @@ given[T: Any] MutSlice[T] {
         if index < 0 or index >= self.len then {
             return Option[T].None();
         };
-        return Option[T].Some(unsafe { self.block.elements()[self.off + index] });
+        return Option[T].Some(unsafe { self.block.borrow_ptr()[self.off + index] });
     };
 
     /// The first element, or `None` when the window is empty.
@@ -316,7 +316,7 @@ given[T: Any] MutSlice[T] {
         if key < 0 or key >= self.len then {
             panic_slice_index(key, self.len);
         };
-        return unsafe { self.block.elements()[self.off + key] };
+        return unsafe { self.block.borrow_ptr()[self.off + key] };
     };
 
     private __index_set(self, key: Int, value: T): Void = {
@@ -324,7 +324,7 @@ given[T: Any] MutSlice[T] {
             panic_slice_index(key, self.len);
         };
         unsafe {
-            let slot = self.block.elements() + (self.off + key);
+            let slot = self.block.borrow_ptr() + (self.off + key);
             deinit_memory(slot);
             init_memory(slot, value);
         };
@@ -335,7 +335,7 @@ given[T: Any] MutSlice[T] {
         if key < 0 or key >= self.len then {
             panic_slice_index(key, self.len);
         };
-        return unsafe { self.block.elements() + (self.off + key) };
+        return unsafe { self.block.borrow_ptr() + (self.off + key) };
     };
 
     /// 内置区间下标 `s[a..<b]`：O(1) 折叠，保持可写形态。
@@ -390,7 +390,7 @@ given[T: Any] SliceIterator[T]: Iterator[T] {
         if self.index >= self.source.len then {
             return Option[T].None();
         };
-        let value = unsafe { self.source.block.elements()[self.source.off + self.index] };
+        let value = unsafe { self.source.block.borrow_ptr()[self.source.off + self.index] };
         self.index = self.index + 1;
         return Option[T].Some(value);
     };

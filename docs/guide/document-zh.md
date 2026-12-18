@@ -1833,12 +1833,13 @@ let describe[T: ToString and Hash](value: T): String = value.to_string();
 约束也可以使用泛型 trait 形式（例如 `Iterator[T]`），以及三个**类型种类约束**。类型种类约束是关键字而不是 trait：没有任何声明能实现它，是否满足由编译器从类型自身的声明判定。
 
 - `T: mutable` —— 主体必须声明为 `type mutable`。`Weak[T]` 要求的就是它。
-- `T: foreign` —— 主体的表示由 Koral 的布局自由之外决定，可以跨 FFI：内置标量、`*` / `*mutable` 指针（指向集合内类型，或 `Void`——C 的 `void*`）或 `type foreign` 声明。这是**封闭集合**；Koral `type` 不在其中，因为它的布局由编译器选——std 的 `Rune` 也不在：它和 `String` 一样是 std 名义类型，表示由编译器做主。`List.borrow_ptr` / `borrow_mut_ptr` 要求的就是它。
+- `T: foreign` —— 主体的表示由 Koral 的布局自由之外决定，可以跨 FFI：内置标量、`*` / `*mutable` 指针（指向集合内类型，或 `Void`——C 的 `void*`）或 `type foreign` 声明。这是**封闭集合**；Koral `type` 不在其中，因为它的布局由编译器选——std 的 `Rune` 也不在：它和 `String` 一样是 std 名义类型，表示由编译器做主。`List.borrow_ptr` 要求的就是它；调用必须进入 `unsafe`，返回权限由指针类型决定。
 - `T: sendable` —— 主体可以跨线程边界：声明了 `sendable`（safe 或 `unsafe` 形态），或按派生规则成立——标量天然满足，复合类型递推（见[并发](#并发)）。共享对象字段、全局量与通道要求的就是它。
 
 ```koral
 let consume[I: Iterator[Int]](iter: I): Void = {};
-let read_bytes[T: foreign](buf: List[T]): *T = buf.borrow_ptr();
+let unsafe read_bytes[T: foreign](buf: List[T]): *mutable T =
+    unsafe { buf.borrow_ptr() };
 let drain[T: Reader and sendable](source: T): Int = source.read();
 let bump[T: mutable and sendable](c: T): T = c;
 let pass[T: foreign and sendable](x: T): T = x;
@@ -2185,6 +2186,7 @@ type unsafe sendable SharedReader(inner: Reader);
 |---|---|
 | `Task.parallel` / `spawn_parallel_task` / `TaskPool` 提交 | 闭包是 `sendable () -> Void`；非 `sendable` 捕获在任务形成处拒绝 |
 | `Task.concurrent` / `spawn_concurrent_task` | 不跨 OS 线程——普通闭包留在当前线程组，可以捕获线程内状态 |
+| `Task` builder 传递 | builder 本身非 `sendable`，必须在创建者线程组配置并 spawn；启动后的 `Thread` 可跨线程 wait、cancel 与重放结果 |
 | 闭包形成 | `sendable` 函数类型只收 `sendable` 捕获 |
 | 共享对象字段 | 安全 `sendable` 形态在声明处验证每个字段 |
 | 全局量 | 类型必须是 `sendable`；`let mutable` 全局的槽位按变量上锁（见[对象锁](#对象锁)） |
@@ -2380,6 +2382,9 @@ Koral 有两类任务。构造器就是选择 kind 的地方，每个用户执�
 逐个运行，共享同一个线程局部命名空间。可挂起等待会让出线程给兄弟；
 不可挂起的 foreign 调用、同步文件 IO 或长计算会拖住整组，这类形态应走
 `Task.parallel`。
+
+`Task` builder 必须在创建者线程组内配置并 spawn；只有启动后的 `Thread`
+是已绑定执行实体，可以跨线程组传递。
 
 `TaskPool` 是大量短任务或 IO 型工作的标准形态。`spawn` 返回
 `PoolThread[T]`，可等待或取消；`run` 是 `spawn + wait`。丢弃

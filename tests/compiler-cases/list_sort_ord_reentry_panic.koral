@@ -1,0 +1,24 @@
+// EXPECT-ERROR: Panic: collection modified during iteration or borrow: push
+// User Ord callbacks invoked by sort run under the list observation gate.
+
+using "std" { ... };
+
+type mutable SortProbe(home: List[SortProbe], value: Int);
+
+given SortProbe: Eq {
+    public equals(self, other: SortProbe): Bool = self.value == other.value;
+};
+
+given SortProbe: Ord {
+    public compare(self, other: SortProbe): Int = {
+        self.home.push(SortProbe(self.home, 99));
+        return self.value - other.value;
+    };
+};
+
+let main(): Void = {
+    let xs = List[SortProbe].new();
+    xs.push(SortProbe(xs, 2));
+    xs.push(SortProbe(xs, 1));
+    xs.sort();
+};

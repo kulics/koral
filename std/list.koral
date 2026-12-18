@@ -95,22 +95,6 @@ given[T: Any] List[T] {
     /// 修改入口的锁检查。锁着时任何经 list（含别名）的修改都拒绝——含
     /// 下标写与 `into_*` 消费转移。panic 锚点 = 肇事修改调用点。
 
-    /// 持锁执行一段用户代码（lambda 的 `return` 是 lambda 局部——体平移后
-    /// 解锁必达，无漏解风险）。带用户代码的 List 方法全程用它包体。
-    private with_locked[R: Any](self, body: () -> R): R = {
-        self.lock();
-        defer self.unlock();
-        let result = body();
-        return result;
-    };
-
-    /// Void 版：`let` 不能绑定 Void 调用结果，故不接值只放行体。
-    private with_locked_void(self, body: () -> Void): Void = {
-        self.lock();
-        defer self.unlock();
-        body();
-    };
-
     /// 借出（slice-design）：把可变窗口借给闭包——作用域内活视图，闭包全程
     /// 持锁（经 list 的修改入口立刻 panic），闭包结束查逃逸：块 RC 必须回到
     /// 入口值（**窗口建立后**读的那份，含窗自己的一份）。拷贝、`s[a..<b]`
@@ -156,6 +140,9 @@ given[T: Any] List[T] {
     /// Grow capacity so the list can hold `additional` more elements without reallocating.
     /// Panics when `additional` is negative（容量族负值 panic）。
     public reserve(self, additional: Int): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("reserve");
+        };
         if additional < 0 then {
             panic("List reserve negative additional");
         };
@@ -186,7 +173,7 @@ given[T: Any] List[T] {
         // 旧块 len 归零防其 RC-0 再析构搬走的元素。`old_len != 0` 即哨兵跳写
         // ——immortal 空块 len 本来就是 0，不写（常量可落只读段）。
         if old_len > 0 then {
-            move_memory(new_block.elements(), old.elements(), UInt(old_len));
+            move_memory(new_block.borrow_ptr(), old.borrow_ptr(), UInt(old_len));
         };
         new_block.len = old_len;
         if old_len != 0 then {
@@ -204,12 +191,12 @@ given[T: Any] List[T] {
         if self.lock_depth != 0 then {
             panic_modified_during("push");
         };
-        let mutable source = self.block.elements();
+        let mutable source = unsafe { self.block.borrow_ptr() };
         let mutable cap = self.block.cap;
         let next = len + 1;
         if next > cap then {
             self.grow_to(next);
-            source = self.block.elements();
+            source = unsafe { self.block.borrow_ptr() };
             cap = self.block.cap;
         };
         unsafe { init_memory(source + len, value) };
@@ -217,7 +204,7 @@ given[T: Any] List[T] {
         // 写回走元素基址反推的块头指针（payload = elements() - 16）：字段赋值
         // 形会把块句柄物化成保留副本（每 push 一对 retain/release，且不透明的
         // copy 调用会打断后续装载的别名分析），Ref 形零 RC 流量。
-        // 布局契约见 Block.elements()。
+        // 布局契约见 Block.borrow_ptr()。
         unsafe {
             init_memory(
                 ((source as *mutable UInt8) - 16) as *mutable Int,
@@ -245,10 +232,10 @@ given[T: Any] List[T] {
         self.ensure_capacity(self.len + (end - start));
         // The same pre-load shape as `push`: the element store may alias
         // the list box, so `len` is carried locally and written back once.
-        let source = self.block.elements();
+        let source = self.block.borrow_ptr();
         let mutable len = self.len;
         for i in start..<end then {
-            let v = other.block.elements()[i];
+            let v = other.block.borrow_ptr()[i];
             init_memory(source + len, v);
             len = len + 1;
         };
@@ -269,10 +256,10 @@ given[T: Any] List[T] {
             return;
         };
         self.ensure_capacity(self.len + other_len);
-        let source = self.block.elements();
+        let source = self.block.borrow_ptr();
         let mutable len = self.len;
         for i in 0..<other_len then {
-            let v = other.elements()[i];
+            let v = other.borrow_ptr()[i];
             init_memory(source + len, v);
             len = len + 1;
         };
@@ -296,7 +283,7 @@ given[T: Any] List[T] {
             init_memory(&self.block.len as *mutable Int, len);
         };
         self.len = len;
-        let value = unsafe { take_memory(self.block.elements() + len) };
+        let value = unsafe { take_memory(self.block.borrow_ptr() + len) };
         return Option[T].Some(value);
     };
 
@@ -304,11 +291,19 @@ given[T: Any] List[T] {
     /// `len` is at or past the current count (Rust `Vec::truncate` semantics);
     /// panics on a negative `len`.
     public truncate(self, len: Int): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("truncate");
+        };
         if len < 0 then {
             panic("List truncate negative length");
         };
         while self.len > len then {
-            let _ = self.pop();
+            let next = self.len - 1;
+            unsafe {
+                init_memory(&self.block.len as *mutable Int, next);
+            };
+            self.len = next;
+            let _ = unsafe { take_memory(self.block.borrow_ptr() + next) };
         };
     };
 
@@ -335,14 +330,14 @@ given[T: Any] List[T] {
         // so the snapshot is unconditional.
         let mutable snap: List[T] = List[T].new(capacity = other_len);
         for j in start..<end then {
-            snap.push(other.block.elements()[j]);
+            snap.push(other.block.borrow_ptr()[j]);
         };
         self.ensure_capacity(self.len + other_len);
         // Shift elements to the right by other_len
         let mutable i = self.len;
         while i > index then {
-            let src = self.block.elements() + (i - 1);
-            let dst = self.block.elements() + (i - 1 + other_len);
+            let src = self.block.borrow_ptr() + (i - 1);
+            let dst = self.block.borrow_ptr() + (i - 1 + other_len);
             let moved = take_memory(src);
             init_memory(dst, moved);
             i = i - 1;
@@ -352,7 +347,7 @@ given[T: Any] List[T] {
         while w > index then {
             w = w - 1;
             let popped = snap.pop().unwrap();
-            init_memory(self.block.elements() + w, popped);
+            init_memory(self.block.borrow_ptr() + w, popped);
         };
         let next = self.len + other_len;
         // 镜像先、盒计数后写（转发链收口，见 payload 注）。
@@ -380,14 +375,14 @@ given[T: Any] List[T] {
         // block (same discipline as `insert_list_at`).
         let mutable snap: List[T] = List[T].new(capacity = other_len);
         for j in 0..<other_len then {
-            snap.push(other.elements()[j]);
+            snap.push(other.borrow_ptr()[j]);
         };
         self.ensure_capacity(self.len + other_len);
         // Shift elements to the right by other_len
         let mutable i = self.len;
         while i > index then {
-            let src = self.block.elements() + (i - 1);
-            let dst = self.block.elements() + (i - 1 + other_len);
+            let src = self.block.borrow_ptr() + (i - 1);
+            let dst = self.block.borrow_ptr() + (i - 1 + other_len);
             let moved = take_memory(src);
             init_memory(dst, moved);
             i = i - 1;
@@ -397,7 +392,7 @@ given[T: Any] List[T] {
         while w > index then {
             w = w - 1;
             let popped = snap.pop().unwrap();
-            init_memory(self.block.elements() + w, popped);
+            init_memory(self.block.borrow_ptr() + w, popped);
         };
         let next = self.len + other_len;
         // 镜像先、盒计数后写（转发链收口，见 payload 注）。
@@ -418,13 +413,13 @@ given[T: Any] List[T] {
         // Shift elements to the right
         let mutable i = self.len;
         while i > index then {
-            let src = self.block.elements() + (i - 1);
-            let dst = self.block.elements() + i;
+            let src = self.block.borrow_ptr() + (i - 1);
+            let dst = self.block.borrow_ptr() + i;
             let moved = take_memory(src);
             init_memory(dst, moved);
             i = i - 1;
         };
-        init_memory(self.block.elements() + index, value);
+        init_memory(self.block.borrow_ptr() + index, value);
         let next = self.len + 1;
         // 镜像先、盒计数后写（转发链收口，见 payload 注）。
         init_memory(&self.block.len as *mutable Int, next);
@@ -450,12 +445,12 @@ given[T: Any] List[T] {
         if index < 0 or index >= self.len then {
             panic_list_at_index("take_at", index, self.len);
         };
-        let value = take_memory(self.block.elements() + index);
+        let value = take_memory(self.block.borrow_ptr() + index);
         // Shift elements to the left
         let mutable i = index;
         while i < self.len - 1 then {
-            let src = self.block.elements() + (i + 1);
-            let dst = self.block.elements() + i;
+            let src = self.block.borrow_ptr() + (i + 1);
+            let dst = self.block.borrow_ptr() + i;
             let moved = take_memory(src);
             init_memory(dst, moved);
             i = i + 1;
@@ -473,14 +468,14 @@ given[T: Any] List[T] {
         if index < 0 or index >= self.len then {
             return Option[T].None();
         };
-        return Option[T].Some(unsafe { self.block.elements()[index] });
+        return Option[T].Some(unsafe { self.block.borrow_ptr()[index] });
     };
 
     private __index_get(self, key: Int): T = {
         if key < 0 or key >= self.len then {
             panic_list_index(key, self.len);
         };
-        return unsafe { self.block.elements()[key] };
+        return unsafe { self.block.borrow_ptr()[key] };
     };
 
     private __index_set(self, key: Int, value: T): Void = {
@@ -494,11 +489,14 @@ given[T: Any] List[T] {
         // 释放漏掉（2026-12-04 补弃旧）。
         self.lock();
         defer self.unlock();
-        unsafe {
-            let slot = self.block.elements() + key;
-            deinit_memory(slot);
-            init_memory(slot, value);
-        };
+        self.set_at_unchecked(key, value);
+    };
+
+    /// Replace one slot for an already-checked, already-locked algorithm.
+    private set_at_unchecked(self, key: Int, value: T): Void = unsafe {
+        let slot = self.block.borrow_ptr() + key;
+        deinit_memory(slot);
+        init_memory(slot, value);
     };
 
     /// 内置下标 `xs[i]` 的内部操作：返回元素槽位指针。读写直接作用于槽位
@@ -544,7 +542,7 @@ given[T: Any] List[T] {
         self.block.len = 0;
         self.lock();
         defer self.unlock();
-        let elems = self.block.elements();
+        let elems = self.block.borrow_ptr();
         for i in 0..<n then {
             // 原位析构（同 retain 的槽位纪律）。
             deinit_memory(elems + i);
@@ -560,20 +558,22 @@ given[T: Any] List[T] {
         if self.len == 0 then {
             return;
         };
+        self.lock();
+        defer self.unlock();
         for i in 0..<self.len then {
-            self[i] = value;
+            self.set_at_unchecked(i, value);
         };
     };
 
     /// Build a new list by applying `fn` to every element, in order.
     public map[U: Any](self, fn: (T) -> U): List[U] = {
-        return self.with_locked((): List[U] => {
-                let mutable result = List[U].new(capacity = self.len);
-                for i in 0..<self.len then {
-                    result.push(fn(unsafe { self.block.elements()[i] }));
-                };
-                return result;
-        });
+        self.lock();
+        defer self.unlock();
+        let mutable result = List[U].new(capacity = self.len);
+        for i in 0..<self.len then {
+            result.push(fn(unsafe { self.block.borrow_ptr()[i] }));
+        };
+        return result;
     };
 
     /// Reverse the element order in place. O(n).
@@ -587,8 +587,8 @@ given[T: Any] List[T] {
         let mutable left = 0;
         let mutable right = self.len - 1;
         while left < right then {
-            let l = self.block.elements() + left;
-            let r = self.block.elements() + right;
+            let l = self.block.borrow_ptr() + left;
+            let r = self.block.borrow_ptr() + right;
             let tmp = *l;
             l[0] = r[0];
             r[0] = tmp;
@@ -603,7 +603,7 @@ given[T: Any] List[T] {
         };
         let mutable result = List[T].new(capacity = len);
         for i in 0..<len then {
-            result.push(unsafe { self.block.elements()[start + i] });
+            result.push(unsafe { self.block.borrow_ptr()[start + i] });
         };
         return result;
     };
@@ -631,6 +631,9 @@ given[T: Any] List[T] {
 
     /// Retains only elements satisfying the predicate, preserving order. O(n).
     public retain(self, predicate: (T) -> Bool): Void = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("retain");
+        };
         self.lock();
         defer self.unlock();
         if self.len == 0 then {
@@ -639,15 +642,15 @@ given[T: Any] List[T] {
         let mutable write = 0;
         let mutable read = 0;
         while read < self.len then {
-            let v = self.block.elements()[read];
+            let v = self.block.borrow_ptr()[read];
             if predicate(v) then {
                 if write != read then {
-                        let moved = take_memory(self.block.elements() + read);
-                init_memory(self.block.elements() + write, moved);
+                    let moved = take_memory(self.block.borrow_ptr() + read);
+                    init_memory(self.block.borrow_ptr() + write, moved);
                 };
                 write += 1;
             } else {
-                deinit_memory(self.block.elements() + read);
+                deinit_memory(self.block.borrow_ptr() + read);
             };
             read += 1;
         };
@@ -660,6 +663,8 @@ given[T: Any] List[T] {
     /// holds the elements that match, the second those that do not. One pass
     /// over the list; the receiver is untouched. O(n).
     public partition(self, predicate: (T) -> Bool): Pair[List[T], List[T]] = {
+        self.lock();
+        defer self.unlock();
         let matches = List[T].new();
         let rest = List[T].new();
         for v in self then {
@@ -675,6 +680,9 @@ given[T: Any] List[T] {
     /// Sort in place by the `Ord` key `key` extracts from each element.
     /// Stable: elements with equal keys keep their relative order.
     public sort_by[K: Ord](self, key: (T) -> K): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("sort_by");
+        };
         self.lock();
         defer self.unlock();
         let len = self.len;
@@ -697,6 +705,9 @@ given[T: Any] List[T] {
     /// elements keep their relative order. (`sort_with` 用比较器；`sort_by`
     /// 取键——介词分工，编译期按 lambda 形状互斥。)
     public sort_with(self, cmp: (T, T) -> Int): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("sort_with");
+        };
         self.lock();
         defer self.unlock();
         let len = self.len;
@@ -716,46 +727,46 @@ given[T: Any] List[T] {
     /// Returns the earliest `(index, true)` when found, `(insertion_point, false)` otherwise.
     /// O(log n).
     public binary_search_by[K: Ord](self, key: (T) -> K, target: K): Pair[Int, Bool] = {
-        return self.with_locked((): Pair[Int, Bool] => {
-                let mutable lo = 0;
-                let mutable hi = self.len;
-                while lo < hi then {
-                    let mid = lo + (hi - lo) / 2;
-                    let k = key(unsafe { self.block.elements()[mid] });
-                    if k < target then {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    };
-                };
-                if lo < self.len then {
-                    let k = key(unsafe { self.block.elements()[lo] });
-                    if k == target then {
-                        return Pair[Int, Bool](lo, true);
-                    };
-                };
-                return Pair[Int, Bool](lo, false);
-        });
+        self.lock();
+        defer self.unlock();
+        let mutable lo = 0;
+        let mutable hi = self.len;
+        while lo < hi then {
+            let mid = lo + (hi - lo) / 2;
+            let k = key(unsafe { self.block.borrow_ptr()[mid] });
+            if k < target then {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            };
+        };
+        if lo < self.len then {
+            let k = key(unsafe { self.block.borrow_ptr()[lo] });
+            if k == target then {
+                return Pair[Int, Bool](lo, true);
+            };
+        };
+        return Pair[Int, Bool](lo, false);
     };
 
     /// Binary search past the equal range by the key `key` extracts; the list must
     /// already be sorted by that key. Returns the first index whose key compares
     /// greater than `target` (the count when none). O(log n).
     public upper_bound_by[K: Ord](self, key: (T) -> K, target: K): Int = {
-        return self.with_locked((): Int => {
-                let mutable lo = 0;
-                let mutable hi = self.len;
-                while lo < hi then {
-                    let mid = lo + (hi - lo) / 2;
-                    let k = key(unsafe { self.block.elements()[mid] });
-                    if k <= target then {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    };
-                };
-                return lo;
-        });
+        self.lock();
+        defer self.unlock();
+        let mutable lo = 0;
+        let mutable hi = self.len;
+        while lo < hi then {
+            let mid = lo + (hi - lo) / 2;
+            let k = key(unsafe { self.block.borrow_ptr()[mid] });
+            if k <= target then {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            };
+        };
+        return lo;
     };
 
     /// Exchange the elements at `a` and `b`. RC-neutral (two takes, two
@@ -763,12 +774,17 @@ given[T: Any] List[T] {
     /// own vacancy. Panics when either index is out of bounds.
     /// 元素搬运不需要 `Ord`——任何元素型都可交换。
     public swap_at(self, a: Int, b: Int): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("swap_at");
+        };
         if a < 0 or a >= self.len then {
             panic_list_at_index("swap_at", a, self.len);
         };
         if b < 0 or b >= self.len then {
             panic_list_at_index("swap_at", b, self.len);
         };
+        self.lock();
+        defer self.unlock();
         self.swap_at_unchecked(a, b);
     };
 
@@ -779,7 +795,7 @@ given[T: Any] List[T] {
         if a == b then {
             return;
         };
-        let source = self.block.elements();
+        let source = self.block.borrow_ptr();
         let pa = source + a;
         let pb = source + b;
         let ta = take_memory(pa);
@@ -792,14 +808,11 @@ given[T: Any] List[T] {
 /// Raw-pointer accessors for `List[T]` of `foreign` elements (the FFI boundary).
 given[T: foreign] List[T] {
 
-    /// The element buffer as a raw `*T`, for `foreign` elements only -- the FFI
-    /// bridge, not a generic escape hatch. Invalid after any reallocation or drop.
-    public borrow_ptr(self): *T = self.block.elements();
-
-    /// The element buffer as a raw `*mutable T`, for `foreign` elements only -- the
-    /// FFI bridge, not a generic escape hatch. Invalid after any reallocation or drop.
-    public borrow_mut_ptr(self): *mutable T = {
-        return self.block.elements();
+    /// The writable element buffer for `foreign` elements only -- the FFI
+    /// bridge, not a generic escape hatch. Invalid after any reallocation or
+    /// drop; callers must preserve this lifetime and enter an unsafe context.
+    public unsafe borrow_ptr(self): *mutable T = {
+        return unsafe { self.block.borrow_ptr() };
     };
 };
 
@@ -810,7 +823,7 @@ given[T: Any] List[T]: Clone {
     public clone(self): Self = unsafe {
         let mutable result = List[T].new(capacity = self.len);
         for i in 0..<self.len then {
-            result.push(self.block.elements()[i]);
+            result.push(self.block.borrow_ptr()[i]);
         };
         return result;
     };
@@ -828,17 +841,19 @@ given[T: Eq] List[T]: Eq {
 
     /// Whether `other` has the same length and pairwise-equal elements.
     public equals(self, other: List[T]): Bool = unsafe {
-        return self.with_locked((): Bool => {
-                if self.len != other.len then {
-                    return false;
-                };
-                for i in 0..<self.len then {
-                    if self.block.elements()[i] != other.block.elements()[i] then {
-                        return false;
-                    };
-                };
-                return true;
-        });
+        self.lock();
+        defer self.unlock();
+        other.lock();
+        defer other.unlock();
+        if self.len != other.len then {
+            return false;
+        };
+        for i in 0..<self.len then {
+            if self.block.borrow_ptr()[i] != other.block.borrow_ptr()[i] then {
+                return false;
+            };
+        };
+        return true;
     };
 };
 
@@ -847,13 +862,13 @@ given[T: Hash] List[T]: Hash {
 
     /// A hash of the element sequence: length and elements combined in order.
     public hash(self): UInt = unsafe {
-        return self.with_locked((): UInt => {
-                let mutable h: UInt = self.len.hash();
-                for i in 0..<self.len then {
-                    h = h.combine_hash(self.block.elements()[i].hash());
-                };
-                return h;
-        });
+        self.lock();
+        defer self.unlock();
+        let mutable h: UInt = self.len.hash();
+        for i in 0..<self.len then {
+            h = h.combine_hash(self.block.borrow_ptr()[i].hash());
+        };
+        return h;
     };
 };
 
@@ -863,28 +878,30 @@ given[T: Ord] List[T]: Ord {
     /// Lexicographic three-way comparison (`-1`, `0`, or `1`); the shorter list
     /// is smaller when one is a prefix of the other.
     public compare(self, other: List[T]): Int = unsafe {
-        return self.with_locked((): Int => {
-                let self_len = self.len;
-                let other_len = other.len;
-                let limit = if self_len < other_len then self_len else other_len;
+        self.lock();
+        defer self.unlock();
+        other.lock();
+        defer other.unlock();
+        let self_len = self.len;
+        let other_len = other.len;
+        let limit = if self_len < other_len then self_len else other_len;
 
-                let mutable idx = 0;
-                while idx < limit then {
-                    let ord = self.block.elements()[idx].compare(other.block.elements()[idx]);
-                    if ord != 0 then {
-                        return ord;
-                    };
-                    idx += 1;
-                };
+        let mutable idx = 0;
+        while idx < limit then {
+            let ord = self.block.borrow_ptr()[idx].compare(other.block.borrow_ptr()[idx]);
+            if ord != 0 then {
+                return ord;
+            };
+            idx += 1;
+        };
 
-                if self_len < other_len then {
-                    return -1;
-                };
-                if self_len > other_len then {
-                    return 1;
-                };
-                return 0;
-        });
+        if self_len < other_len then {
+            return -1;
+        };
+        if self_len > other_len then {
+            return 1;
+        };
+        return 0;
     };
 };
 
@@ -893,14 +910,14 @@ given[T: Eq] List[T] {
 
     /// Whether any element equals `value`. O(n).
     public contains(self, value: T): Bool = unsafe {
-        return self.with_locked((): Bool => {
-                for i in 0..<self.len then {
-                    if self.block.elements()[i] == value then {
-                        return true;
-                    };
-                };
-                return false;
-        });
+        self.lock();
+        defer self.unlock();
+        for i in 0..<self.len then {
+            if self.block.borrow_ptr()[i] == value then {
+                return true;
+            };
+        };
+        return false;
     };
 
     /// Return the index of the first element equal to `value` at or after
@@ -911,29 +928,29 @@ given[T: Eq] List[T] {
         if from < 0 or from > self.len then {
             return Option[Int].None();
         };
-        return self.with_locked((): Option[Int] => {
-                for i in from..<self.len then {
-                    if self.block.elements()[i] == value then {
-                        return Option[Int].Some(i);
-                    };
-                };
-                return Option[Int].None();
-        });
+        self.lock();
+        defer self.unlock();
+        for i in from..<self.len then {
+            if self.block.borrow_ptr()[i] == value then {
+                return Option[Int].Some(i);
+            };
+        };
+        return Option[Int].None();
     };
 
     /// Return the index of the last element equal to `value`, or `None` when
     /// absent. O(n).
     public find_last(self, value: T): Option[Int] = unsafe {
-        return self.with_locked((): Option[Int] => {
-                let mutable i = self.len - 1;
-                while i >= 0 then {
-                    if self.block.elements()[i] == value then {
-                        return Option[Int].Some(i);
-                    };
-                    i -= 1;
-                };
-                return Option[Int].None();
-        });
+        self.lock();
+        defer self.unlock();
+        let mutable i = self.len - 1;
+        while i >= 0 then {
+            if self.block.borrow_ptr()[i] == value then {
+                return Option[Int].Some(i);
+            };
+            i -= 1;
+        };
+        return Option[Int].None();
     };
 
     /// Return the index of the first occurrence of the subsequence `pat`,
@@ -943,35 +960,35 @@ given[T: Eq] List[T] {
     /// never a panic. O(n·m).
     public find_slice(self, pat: []T, from: Int = 0): Option[Int] = unsafe {
         let m = pat.count();
-        return self.with_locked((): Option[Int] => {
-                let n = self.len;
-                if from < 0 or from > n or m > n then {
-                    return Option[Int].None();
+        self.lock();
+        defer self.unlock();
+        let n = self.len;
+        if from < 0 or from > n or m > n then {
+            return Option[Int].None();
+        };
+        if m == 0 then {
+            return Option[Int].Some(from);
+        };
+        let data = self.block.borrow_ptr();
+        let pat_data = pat.borrow_ptr();
+        let mutable i = from;
+        let max = n - m;
+        while i <= max then {
+            let mutable j = 0;
+            let mutable ok = true;
+            while j < m then {
+                if not (data[i + j] == pat_data[j]) then {
+                    ok = false;
+                    break;
                 };
-                if m == 0 then {
-                    return Option[Int].Some(from);
-                };
-                let data = self.block.elements();
-                let pat_data = pat.elements();
-                let mutable i = from;
-                let max = n - m;
-                while i <= max then {
-                    let mutable j = 0;
-                    let mutable ok = true;
-                    while j < m then {
-                        if not (data[i + j] == pat_data[j]) then {
-                            ok = false;
-                            break;
-                        };
-                        j += 1;
-                    };
-                    if ok then {
-                        return Option[Int].Some(i);
-                    };
-                    i += 1;
-                };
-                return Option[Int].None();
-        });
+                j += 1;
+            };
+            if ok then {
+                return Option[Int].Some(i);
+            };
+            i += 1;
+        };
+        return Option[Int].None();
     };
 
     /// Whether the subsequence `pat` occurs in the list (the empty pattern
@@ -1003,6 +1020,9 @@ given[T: Eq] List[T] {
     /// Removes consecutive duplicate elements. O(n).
     /// For global dedup, sort first then call dedup.
     public dedup(self): Void = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("dedup");
+        };
         self.lock();
         defer self.unlock();
         if self.len <= 1 then {
@@ -1011,16 +1031,16 @@ given[T: Eq] List[T] {
         let mutable write = 1;
         let mutable read = 1;
         while read < self.len then {
-            let prev = self.block.elements()[write - 1];
-            let curr = self.block.elements()[read];
+            let prev = self.block.borrow_ptr()[write - 1];
+            let curr = self.block.borrow_ptr()[read];
             if curr != prev then {
                 if write != read then {
-                        let moved = take_memory(self.block.elements() + read);
-                init_memory(self.block.elements() + write, moved);
+                        let moved = take_memory(self.block.borrow_ptr() + read);
+                init_memory(self.block.borrow_ptr() + write, moved);
                 };
                 write += 1;
             } else {
-                deinit_memory(self.block.elements() + read);
+                deinit_memory(self.block.borrow_ptr() + read);
             };
             read += 1;
         };
@@ -1052,7 +1072,7 @@ public let make_bytes(count: Int): []mutable UInt8 = {
     if count == 0 then {
         return bytes.into_slice();
     };
-    let data = bytes.block.elements();
+    let data = unsafe { bytes.block.borrow_ptr() };
     for i in 0..<count then {
         unsafe { init_memory(data + i, UInt8(0)) };
     };
@@ -1076,7 +1096,7 @@ protected let push_byte_slice(target: List[UInt8], ptr: *UInt8, count: Int): Voi
         return;
     };
     target.reserve(count);
-    unsafe { copy_memory(target.block.elements() + target.len, ptr, UInt(count)) };
+    unsafe { copy_memory(target.block.borrow_ptr() + target.len, ptr, UInt(count)) };
     let next = target.len + count;
     // 镜像先、盒计数后写（转发链收口，见 payload 注）。
     unsafe {
@@ -1096,7 +1116,7 @@ given[T: Any] ListIterator[T]: Iterator[T] {
         if self.index >= self.source.len then {
             return Option[T].None();
         };
-        let value = unsafe { self.source.block.elements()[self.index] };
+        let value = unsafe { self.source.block.borrow_ptr()[self.index] };
         self.index = self.index + 1;
         return Option[T].Some(value);
     };
@@ -1126,7 +1146,7 @@ given[T: Any] List[T] {
         if end <= start then {
             return;
         };
-        let source = self.block.elements();
+        let source = unsafe { self.block.borrow_ptr() };
         let startp = source + start;
         let lastp = source + end;
         let mutable ip = startp + 1;
@@ -1159,7 +1179,7 @@ given[T: Any] List[T] {
         self.merge_sort_by_key(key, buf, mid, end);
         // Already in order: the left run's maximum key is <= the right run's
         // minimum key, so the merge would copy every element onto itself.
-        let source = self.block.elements();
+        let source = unsafe { self.block.borrow_ptr() };
         if unsafe { key(source[mid - 1]) <= key(source[mid]) } then {
             return;
         };
@@ -1186,7 +1206,7 @@ given[T: Any] List[T] {
         mid: Int,
         end: Int,
     ): Void = unsafe {
-        let source = self.block.elements();
+        let source = unsafe { self.block.borrow_ptr() };
         let left_end = buf + (mid - start);
         move_memory(buf, source + start, UInt(mid - start));
 
@@ -1228,7 +1248,7 @@ given[T: Any] List[T] {
         if end <= start then {
             return;
         };
-        let source = self.block.elements();
+        let source = self.block.borrow_ptr();
         let startp = source + start;
         let lastp = source + end;
         let mutable ip = startp + 1;
@@ -1262,7 +1282,7 @@ given[T: Any] List[T] {
         let mid = start + len / 2;
         self.merge_sort_with_cmp(cmp, buf, start, mid);
         self.merge_sort_with_cmp(cmp, buf, mid, end);
-        let source = self.block.elements();
+        let source = unsafe { self.block.borrow_ptr() };
         if unsafe { cmp(source[mid - 1], source[mid]) <= 0 } then {
             return;
         };
@@ -1277,7 +1297,7 @@ given[T: Any] List[T] {
         mid: Int,
         end: Int,
     ): Void = unsafe {
-        let source = self.block.elements();
+        let source = self.block.borrow_ptr();
         let left_end = buf + (mid - start);
         move_memory(buf, source + start, UInt(mid - start));
 
@@ -1315,50 +1335,53 @@ given[T: Ord] List[T] {
     /// Binary search on a sorted list. O(log n).
     /// Returns the earliest `(index, true)` if found, `(insertion_point, false)` if not found.
     public binary_search(self, target: T): Pair[Int, Bool] = {
-        return self.with_locked((): Pair[Int, Bool] => {
-                let mutable lo = 0;
-                let mutable hi = self.len;
-                while lo < hi then {
-                    let mid = lo + (hi - lo) / 2;
-                    let v = unsafe { self.block.elements()[mid] };
-                    if v < target then {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    };
-                };
-                if lo < self.len then {
-                    let v = unsafe { self.block.elements()[lo] };
-                    if v == target then {
-                        return Pair[Int, Bool](lo, true);
-                    };
-                };
-                return Pair[Int, Bool](lo, false);
-        });
+        self.lock();
+        defer self.unlock();
+        let mutable lo = 0;
+        let mutable hi = self.len;
+        while lo < hi then {
+            let mid = lo + (hi - lo) / 2;
+            let v = unsafe { self.block.borrow_ptr()[mid] };
+            if v < target then {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            };
+        };
+        if lo < self.len then {
+            let v = unsafe { self.block.borrow_ptr()[lo] };
+            if v == target then {
+                return Pair[Int, Bool](lo, true);
+            };
+        };
+        return Pair[Int, Bool](lo, false);
     };
 
     /// Binary search past the equal range on a sorted list. Returns the first index
     /// whose element compares greater than `target` (the count when none). O(log n).
     public upper_bound(self, target: T): Int = {
-        return self.with_locked((): Int => {
-                let mutable lo = 0;
-                let mutable hi = self.len;
-                while lo < hi then {
-                    let mid = lo + (hi - lo) / 2;
-                    let v = unsafe { self.block.elements()[mid] };
-                    if v <= target then {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    };
-                };
-                return lo;
-        });
+        self.lock();
+        defer self.unlock();
+        let mutable lo = 0;
+        let mutable hi = self.len;
+        while lo < hi then {
+            let mid = lo + (hi - lo) / 2;
+            let v = unsafe { self.block.borrow_ptr()[mid] };
+            if v <= target then {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            };
+        };
+        return lo;
     };
 
     /// Sort in place in ascending order using the `Ord` trait.
     /// Stable: equal elements keep their relative order.
     public sort(self): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("sort");
+        };
         self.lock();
         defer self.unlock();
         let len = self.len;
@@ -1387,7 +1410,7 @@ given[T: Ord] List[T] {
         if end <= start then {
             return;
         };
-        let source = self.block.elements();
+        let source = self.block.borrow_ptr();
         let startp = source + start;
         let lastp = source + end;
         let mutable ip = startp + 1;
@@ -1413,6 +1436,9 @@ given[T: Ord] List[T] {
     /// as the last-resort arm: no scratch buffer, O(log n) stack, O(n log n)
     /// worst case.
     public sort_unstable(self): Void = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("sort_unstable");
+        };
         self.lock();
         defer self.unlock();
         let len = self.len;
@@ -1503,7 +1529,7 @@ given[T: Ord] List[T] {
     /// sorted -- pdqsort's fast path. `true` = the block comes out sorted;
     /// `false` = it needs a real partition (the prefix is still valid).
     private partial_insertion_sort(self, start: Int, end: Int): Bool = unsafe {
-        let source = self.block.elements();
+        let source = self.block.borrow_ptr();
         let startp = source + start;
         let mutable moves = 0;
         let mutable ip = source + start + 1;
@@ -1534,7 +1560,7 @@ given[T: Ord] List[T] {
     /// partition order advances without swapping, so the predictor sees
     /// streaks and only inversions pay a swap.
     private partition_le(self, s: Int, e: Int, pivot_val: T): Int = unsafe {
-        let source = self.block.elements();
+        let source = self.block.borrow_ptr();
         let mutable lo = s;
         let mutable hi = e - 1;
         while lo < hi then {
@@ -1558,7 +1584,7 @@ given[T: Ord] List[T] {
 
     /// The median of three slot values, moving nothing.
     private median3_val(self, a: Int, b: Int, c: Int): T = unsafe {
-        let source = self.block.elements();
+        let source = self.block.borrow_ptr();
         let va = (source + a)[0];
         let vb = (source + b)[0];
         let vc = (source + c)[0];
@@ -1647,7 +1673,7 @@ given[T: Ord] List[T] {
 
     /// Sift slot `start + root` down through the first `count` slots.
     private sift_down_comparable(self, start: Int, root: Int, count: Int): Void = unsafe {
-        let source = self.block.elements();
+        let source = self.block.borrow_ptr();
         let mutable r = root;
         while true then {
             let left = r * 2 + 1;
@@ -1684,7 +1710,7 @@ given[T: Ord] List[T] {
         self.merge_sort_comparable(buf, mid, end);
         // Already in order: the left run's maximum is <= the right run's
         // minimum, so the merge would copy every element onto itself.
-        let source = self.block.elements();
+        let source = unsafe { self.block.borrow_ptr() };
         if unsafe { source[mid - 1] <= source[mid] } then {
             return;
         };
@@ -1704,7 +1730,7 @@ given[T: Ord] List[T] {
     // pointer walks: pointer arithmetic is unchecked, so the hot loop pays no
     // per-step overflow-guard calls.
     private merge_comparable(self, buf: *mutable T, start: Int, mid: Int, end: Int): Void = unsafe {
-        let source = self.block.elements();
+        let source = self.block.borrow_ptr();
         let left_end = buf + (mid - start);
         move_memory(buf, source + start, UInt(mid - start));
 
@@ -1778,7 +1804,7 @@ given[T: Any] FrozenList[T] {
         if index < 0 or index >= self.block.len then {
             return Option[T].None();
         };
-        return Option[T].Some(unsafe { self.block.elements()[index] });
+        return Option[T].Some(unsafe { self.block.borrow_ptr()[index] });
     };
 
     /// Copy the snapshot back out as a fresh mutable `List[T]`.
@@ -1797,7 +1823,7 @@ given[T: Any] FrozenList[T] {
         if key < 0 or key >= self.block.len then {
             panic_list_index(key, self.block.len);
         };
-        return unsafe { self.block.elements()[key] };
+        return unsafe { self.block.borrow_ptr()[key] };
     };
 };
 
@@ -1807,7 +1833,7 @@ given[T: Eq] FrozenList[T] {
     /// Whether any element equals `value`. O(n).
     public contains(self, value: T): Bool = unsafe {
             for i in 0..<self.block.len then {
-                if self.block.elements()[i] == value then {
+                if self.block.borrow_ptr()[i] == value then {
                     return true;
                 };
             };
@@ -1822,7 +1848,7 @@ given[T: Eq] FrozenList[T] {
             return Option[Int].None();
         };
         for i in from..<self.block.len then {
-            if self.block.elements()[i] == value then {
+            if self.block.borrow_ptr()[i] == value then {
                 return Option[Int].Some(i);
             };
         };
@@ -1834,7 +1860,7 @@ given[T: Eq] FrozenList[T] {
     public find_last(self, value: T): Option[Int] = unsafe {
         let mutable i = self.block.len - 1;
         while i >= 0 then {
-            if self.block.elements()[i] == value then {
+            if self.block.borrow_ptr()[i] == value then {
                 return Option[Int].Some(i);
             };
             i -= 1;
@@ -1855,8 +1881,8 @@ given[T: Eq] FrozenList[T] {
         if m == 0 then {
             return Option[Int].Some(from);
         };
-        let data = self.block.elements();
-        let pat_data = pat.elements();
+        let data = self.block.borrow_ptr();
+        let pat_data = pat.borrow_ptr();
         let mutable i = from;
         let max = n - m;
         while i <= max then {
@@ -1910,7 +1936,7 @@ given[T: Any] FrozenListIterator[T]: Iterator[T] {
     /// Yield the next element, or `None` after the last one.
     public next(self): Option[T] = {
         if self.index < self.source.block.len then {
-            let value = unsafe { self.source.block.elements()[self.index] };
+            let value = unsafe { self.source.block.borrow_ptr()[self.index] };
             self.index = self.index + 1;
             return Option[T].Some(value);
         };
@@ -1935,7 +1961,7 @@ given[T: Any] List[T] {
         let len = self.len;
         let block = alloc_block[T](len);
         for i in 0..<len then {
-            init_memory(block.elements() + i, self.block.elements()[i]);
+            init_memory(block.borrow_ptr() + i, self.block.borrow_ptr()[i]);
         };
         block.len = len;
         return FrozenList[T](block);

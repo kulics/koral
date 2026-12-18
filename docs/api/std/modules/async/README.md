@@ -15,11 +15,12 @@ Thread builder: binds a closure at construction (the kind IS the
 constructor -- `Task.parallel` / `Task.concurrent`), configures name and
 stack size, then creates the thread via spawn().
 Analogous to Command builder -> Process handle pattern.
-Sendable contract: TRANSFER, not SHARE -- builder discipline: configure
-from one thread, then spawn(); a Task handle is handed off, not shared.
+A builder is deliberately not `sendable`: it may hold an ordinary closure
+with thread-confined captures and must remain in the creating thread group
+until spawn(). `Thread` is the already-bound sendable execution handle.
 
 ```koral
-type unsafe sendable mutable Task[T: sendable]
+type mutable Task[T: sendable]
 ```
 
 <a id="type-poolthread"></a>

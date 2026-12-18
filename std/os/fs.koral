@@ -160,7 +160,7 @@ public let read_text_file[T: ToPath](path: T): Result[String] = {
 /// out. No intermediate `List[UInt8]`: the bytes go to the fd straight from
 /// the string's storage.
 private let write_all_text(f: File, content: String): Result[Void] = {
-    let data = content.borrow_ptr();
+    let data = unsafe { content.borrow_ptr() };
     let end = content.count();
     let mutable start = 0;
     while start < end then {
@@ -625,13 +625,13 @@ public let create_temp_file[T: ToPath](dir: T, prefix: String = ""): Result[File
     let template_text = template.to_string();
     let mutable buf = template_text.to_list();
     buf.push(0);
-    let fd = unsafe { __koral_mkstemp(buf.borrow_mut_ptr()) };
+    let fd = unsafe { __koral_mkstemp(buf.borrow_ptr()) };
     if fd < 0 then {
         return Result[File].Error(system_error_from_crt(
             operation = "create temporary file",
             subject = Option[String].Some(template_text),
         ));
     };
-    let file_path = unsafe { String.from_cstring_ptr_unchecked(buf.borrow_mut_ptr()) };
+    let file_path = unsafe { String.from_cstring_ptr_unchecked(buf.borrow_ptr()) };
     return Result[File].Ok(File(FileStorage(fd, file_path.to_path())));
 };

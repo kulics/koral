@@ -1898,7 +1898,8 @@ it from the type's own declaration.
   a **closed set**; a Koral `type` is not in it, because the compiler chooses its
   layout — and neither is std's `Rune`, a nominal like `String` whose
   representation is the compiler's business. This is what `List.borrow_ptr`
-  / `borrow_mut_ptr` require.
+  requires. It is unsafe, and its pointer permission is expressed by the
+  returned `*T` / `*mutable T` type.
 - `T: sendable` — the subject may cross a thread boundary: declared `sendable`
   (safe or `unsafe` form), or derived — scalars qualify, composites follow the
   derivation rules (see [Concurrency](#concurrency)). This is what shared
@@ -1906,7 +1907,8 @@ it from the type's own declaration.
 
 ```koral
 let consume[I: Iterator[Int]](iter: I): Void = {};
-let read_bytes[T: foreign](buf: List[T]): *T = buf.borrow_ptr();
+let unsafe read_bytes[T: foreign](buf: List[T]): *mutable T =
+    unsafe { buf.borrow_ptr() };
 let drain[T: Reader and sendable](source: T): Int = source.read();
 let bump[T: mutable and sendable](c: T): T = c;
 let pass[T: foreign and sendable](x: T): T = x;
@@ -2273,6 +2275,7 @@ value is declared or formed, never in ordinary function signatures:
 |---|---|
 | `Task.parallel` / `spawn_parallel_task` / `TaskPool` submission | the closure is `sendable () -> Void`; non-`sendable` captures are refused where the task is formed |
 | `Task.concurrent` / `spawn_concurrent_task` | no OS-thread boundary — the ordinary closure stays in the current thread group and may capture thread-confined state |
+| `Task` builder transfer | a builder is not `sendable` and must be configured and spawned in its creating thread group; a spawned `Thread` is sendable and may be waited, cancelled, or replayed from other threads |
 | closure formation | a `sendable` function type accepts only `sendable` captures |
 | shared object fields | safe `sendable` forms verify every field at the declaration |
 | globals | the type must be `sendable`; a `let mutable` global's slot locks per variable (see [Object Locks](#object-locks)) |
@@ -2472,6 +2475,9 @@ Its siblings run one at a time on the same carrier thread and share the same
 thread-local namespace. Parkable waits yield to siblings; an unparkable foreign
 call, synchronous file operation, or CPU-heavy loop stalls the whole group, so
 those shapes belong in `Task.parallel`.
+
+Configure and spawn the `Task` builder in the creating group. Only the resulting
+`Thread` is an already-bound execution handle and can cross thread groups.
 
 `TaskPool` is the standard shape for many short or IO-bound jobs. `spawn`
 returns a `PoolThread[T]` that can be awaited or cancelled, while `run` means

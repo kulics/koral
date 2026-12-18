@@ -2883,6 +2883,14 @@ given TypeChecker {
         parts: List[InterpolatedStringPart],
         scope: Scope,
     ): TypedExpr = {
+        // 插值 lowering 合成的 borrow/copy 是编译器受信 unsafe 段；
+        // 用户源码对 String.borrow_ptr 仍须显式进入 unsafe。
+        self.storage.unsafe_context_depth += 1;
+        defer {
+            self.storage.unsafe_context_depth =
+                self.storage.unsafe_context_depth - 1;
+        };
+
         if parts.is_empty() then {
             return make_typed_expr(
                 TypedExprKind.StringLiteral(""),

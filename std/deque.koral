@@ -56,13 +56,6 @@ given[T: Any] Deque[T] {
         self.lock_depth = self.lock_depth - 1;
     };
 
-    /// 持锁执行一段用户代码（体平移后解锁必达，无漏解风险）。
-    private with_locked_void(self, body: () -> Void): Void = {
-        self.lock();
-        defer self.unlock();
-        body();
-    };
-
     /// The number of elements in the deque.
     public count(self): Int = self.len;
 
@@ -225,6 +218,9 @@ given[T: Any] Deque[T] {
 
     /// 内置下标 `dq[i]` 的内部操作：返回元素槽位指针。见 `List.__index_slot`。
     private __index_slot(self, key: Int): *mutable T = {
+        if self.lock_depth != 0 then {
+            panic_modified_during("__index_slot");
+        };
         if key < 0 or key >= self.len then {
             panic_deque_index(key, self.len);
         };
@@ -271,6 +267,9 @@ given[T: Any] Deque[T] {
 
     /// Retains only elements satisfying the predicate, preserving order. O(n).
     public retain(self, predicate: (T) -> Bool): Void = unsafe {
+        if self.lock_depth != 0 then {
+            panic_modified_during("retain");
+        };
         self.lock();
         defer self.unlock();
         if self.len == 0 then {
@@ -322,6 +321,8 @@ given[T: Eq] Deque[T] {
 
     /// Whether any element equals `value`. O(n).
     public contains(self, value: T): Bool = unsafe {
+        self.lock();
+        defer self.unlock();
         for i in 0..<self.len then {
             let physical = self.physical_index(i);
             if self.source[physical] == value then {

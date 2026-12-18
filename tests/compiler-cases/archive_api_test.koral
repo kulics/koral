@@ -24,7 +24,7 @@ private let round_trip_tar(): Void = {
     writer.finish().expect("finish tar writer");
     storage.seek(SeekOrigin.Start(0)).unwrap();
     let reader = TarReader[ByteBuffer].new_with_limits(storage, ArchiveReadLimits.new());
-    let first = reader.next().expect("read tar entry").unwrap();
+    let first = reader.next_header().expect("read tar entry").unwrap();
     assert(first.name() == long_name, "PAX tar name round trip");
     assert(first.format() is .Pax(), "PAX tar format");
     assert(first.kind() is .RegularFile(), "tar kind");
@@ -41,42 +41,53 @@ private let round_trip_zip(): Void = {
         ClockTime.new(hour = 12, minute = 34, second = 56).unwrap(),
         TimeZone.utc(),
     );
-    writer.add_bytes(
+    writer.append_entry_from_bytes(
         ZipEntry.new("hello.txt").with_modified_time(modified),
         "hello ZIP".as_bytes(),
         compression = ZipCompression.Deflate(),
     ).expect("open zip writer 1");
-    writer.add_bytes(
+    writer.append_entry_from_bytes(
         ZipEntry.new("stored.txt"),
         "store me".as_bytes(),
         compression = ZipCompression.Store(),
     ).expect("open zip writer 2");
+    writer.append_entry_from_reader(
+        ZipEntry.new("reader.txt"),
+        ByteBuffer.from_bytes("from reader".as_bytes()),
+        compression = ZipCompression.Store(),
+    ).expect("open zip writer 3");
     writer.finish().expect("finish zip writer");
 
     let reader = ZipReader[ByteBuffer].new(storage, Int64(storage.count())).expect(
         "open zip reader",
     );
-    assert(reader.count() == 2, "zip entry count");
+    assert(reader.count() == 3, "zip entry count");
     assert(
-        reader.entry(0).expect("zip entry 0").compression() is .Deflate(),
+        reader.entry_at(0).expect("zip entry 0").compression() is .Deflate(),
         "deflate entry",
     );
     assert(
-        reader.entry(0).expect("zip entry 0").modified_time().unwrap() == modified,
+        reader.entry_at(0).expect("zip entry 0").modified_time().unwrap() == modified,
         "ZIP DOS timestamp round trip",
     );
-    let first = reader.open_entry(0).expect("open zip entry 0");
+    let first = reader.open_entry_at(0).expect("open zip entry 0");
     assert(
         String.from_bytes(first.read_all().expect("read zip entry 0")).unwrap() == "hello ZIP",
         "deflated zip payload",
     );
     first.finish().expect("finish zip entry 0");
-    let second = reader.open_entry(1).expect("open zip entry 1");
+    let second = reader.open_entry_at(1).expect("open zip entry 1");
     assert(
         String.from_bytes(second.read_all().expect("read zip entry 1")).unwrap() == "store me",
         "stored zip payload",
     );
     second.finish().expect("finish zip entry 1");
+    let third = reader.open_entry_at(2).expect("open zip entry 2");
+    assert(
+        String.from_bytes(third.read_all().expect("read zip entry 2")).unwrap() == "from reader",
+        "streamed zip payload",
+    );
+    third.finish().expect("finish zip entry 2");
 };
 
 private let external_zip_vectors(): Void = {
@@ -87,7 +98,7 @@ private let external_zip_vectors(): Void = {
         ByteBuffer.from_bytes(stored),
         Int64(stored.count()),
     ).expect("read external stored ZIP");
-    let stored_entry = stored_reader.open_entry(0).unwrap();
+    let stored_entry = stored_reader.open_entry_at(0).unwrap();
     assert(
         String.from_bytes(stored_entry.read_all().unwrap()).unwrap() == "stored zip",
         "external stored ZIP payload",
@@ -101,7 +112,7 @@ private let external_zip_vectors(): Void = {
         ByteBuffer.from_bytes(deflated),
         Int64(deflated.count()),
     ).expect("read external deflated ZIP");
-    let deflated_entry = deflated_reader.open_entry(0).unwrap();
+    let deflated_entry = deflated_reader.open_entry_at(0).unwrap();
     let payload = deflated_entry.read_all().unwrap();
     assert(payload.count() == 100, "external raw DEFLATE size");
     for byte in payload then {
@@ -117,7 +128,7 @@ private let external_zip_vectors(): Void = {
         ByteBuffer.from_bytes(corrupt.into_slice()),
         Int64(corrupt_size),
     ).expect("open corrupt ZIP");
-    let corrupt_entry = corrupt_reader.open_entry(0).unwrap();
+    let corrupt_entry = corrupt_reader.open_entry_at(0).unwrap();
     corrupt_entry.read_all().unwrap();
     when corrupt_entry.finish() in {
         .Ok(_) then assert(false, "corrupt ZIP CRC accepted"),
@@ -220,7 +231,7 @@ private let zip64_round_trip(): Void = {
         Int64(size),
     ).expect("open ZIP64 vector");
     assert(reader.count() == 1, "ZIP64 entry count");
-    let entry = reader.open_entry(0).unwrap();
+    let entry = reader.open_entry_at(0).unwrap();
     assert(
         String.from_bytes(entry.read_all().unwrap()).unwrap() == "stored zip",
         "ZIP64 payload",
@@ -252,7 +263,7 @@ private let gnu_tar_header(): Void = {
     bytes[154] = 0;
     bytes[155] = 32;
     let reader = TarReader[ByteBuffer].new(ByteBuffer.from_bytes(bytes.into_slice()));
-    let header = reader.next().unwrap().unwrap();
+    let header = reader.next_header().unwrap().unwrap();
     assert(header.format() is .Gnu(), "GNU tar header detected");
     assert(
         String.from_bytes(reader.read_all().unwrap()).unwrap() == "gnu",
@@ -270,9 +281,9 @@ private let truncated_tar_rejected(): Void = {
     let truncated_count = bytes.count() - 1024;
     let truncated = bytes.into_slice()[0..<truncated_count];
     let reader = TarReader[ByteBuffer].new(ByteBuffer.from_bytes(truncated));
-    let _ = reader.next().unwrap().unwrap();
+    let _ = reader.next_header().unwrap().unwrap();
     let _ = reader.read_all().unwrap();
-    when reader.next() in {
+    when reader.next_header() in {
         .Ok(_) then assert(false, "truncated tar terminator accepted"),
         .Error(error) then if error is concrete: ArchiveError then {
             assert(concrete.kind() is .Truncated(), "tar truncation classification")

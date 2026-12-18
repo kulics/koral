@@ -552,7 +552,7 @@ given[R: Reader] JsonDecoder[R] {
         options: JsonDecodeOptions,
     ): JsonDecoder[R];
 
-    public next(self): Result[Option[JsonToken]];
+    public next_token(self): Result[Option[JsonToken]];
     public decode_value(self): Result[JsonValue];
     public position(self): Int;
     public finish(self): Result[Void];
@@ -612,7 +612,7 @@ public type sendable LogRecord(
 );
 
 public trait sendable LogSink {
-    write(self, record: LogRecord): Result[Void];
+    write_record(self, record: LogRecord): Result[Void];
 };
 
 public type unsafe sendable mutable Logger;
@@ -631,7 +631,7 @@ given Logger {
 public type unsafe sendable mutable JsonLineLogSink[W: Writer];
 
 given[W: Writer and sendable] JsonLineLogSink[W]: LogSink {
-    public write(self, record: LogRecord): Result[Void];
+    public write_record(self, record: LogRecord): Result[Void];
 };
 
 given[W: Writer] JsonLineLogSink[W] {
@@ -641,7 +641,7 @@ given[W: Writer] JsonLineLogSink[W] {
 public type unsafe sendable mutable StderrLogSink;
 
 given StderrLogSink: LogSink {
-    public write(self, record: LogRecord): Result[Void];
+    public write_record(self, record: LogRecord): Result[Void];
 };
 
 given StderrLogSink {

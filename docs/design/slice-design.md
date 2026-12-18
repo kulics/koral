@@ -110,7 +110,7 @@ weak 零穿越、immortal -1 / 析构窗口 -2 哨兵）：
 全部清空接收者，`into_frozen_list`（O(1) 移交、self 置空）就是 `into_slice` 的同契约先例；
 进 String 走 `String.from_*` 家族（`from_bytes` 先例，checked/unchecked 成对）；`to_*` 的
 全局契约是"非消耗派生"（`CString.to_string` 零拷贝是登记在案的既有例外），**切片族内
-`to_*` 一律拷贝**。借出拼写 `borrow_slice` 归 `borrow_ptr`/`borrow_mut_ptr` 的非持有访问族。
+`to_*` 一律拷贝**。借出拼写 `borrow_slice` 归统一 `borrow_ptr` 的非持有访问族。
 命名契约已并入 [`std-api-design.md`](std-api-design.md)。
 
 | 方向 | 形态 | 语义 |
@@ -152,9 +152,10 @@ owner 对象（List/ByteBuffer）带一个**修改锁**：std 在用户代码可
 **加锁点（锁只在 std 加和解）**：
 
 1. `borrow_slice` 的闭包执行期；
-2. **运行用户代码的 List 方法**全程：`map`/`retain`/`sort`/`sort_by`/`binary_search_by`/
+2. **运行用户代码的容器方法/trait 回调**全程：`List.map`/`retain`/`sort`/`sort_by`/`binary_search_by`/
    `binary_search`/`contains`/`equals`/`compare`/`hash`/`dedup`、迭代器终端（`for_each`/收集
-   族）——凡闭包或 trait 实现（`Ord`/`Equal`/`Drop`）可能跑用户代码，锁贯穿；
+   族），以及 Deque 的 `retain`/`contains`、Dict/Set 的 `retain`、探测与集合运算中的
+   hash/eq 回调——凡闭包或 trait 实现（`Ord`/`Equal`/`Drop`）可能跑用户代码，锁贯穿；
 3. **批量释放的压缩段**（见下节）——`retain`/`dedup` 的在位压缩在锁内跑。
 
 **锁守卫的修改面（入口查锁，命中 panic）**：经 list 的**全部**修改操作——`push`/`push_list`/
@@ -162,6 +163,10 @@ owner 对象（List/ByteBuffer）带一个**修改锁**：std 在用户代码可
 下标写（`xs[i] = v`）/`into_slice`/`into_frozen_list` 一族——**含别名**（`let saved = xs`
 共享同一对象）。**窗写（`s[i] = v`）不查锁**——它是借出的授权通道（切片无锁，自保靠保留形
 与修改纪律，见下两节）。`sort`/`sort_by` 自身的槽位搬移走内部路径，不查锁（它们持锁者）。
+
+公开的 checked mutator 在循环和内部算法开始前一次检查 `lock_depth == 0`。只供持锁算法使用的
+unchecked helper 不再检查；锁由其公开入口取得并覆盖整个用户回调/压缩区间。观察回调可以读取
+同一容器（嵌套增加深度），但任何经公开 mutator 或 place 写回的修改必须在对应入口 panic。
 
 **嵌套 = 深度计数**：借出里再调带锁方法、回调里再借出，都合法（depth ±1）；锁着期间
 `into_slice` 也是一次修改，入口即 panic。**for-in 不上锁、不检查**（`for x in xs` 循环体是
@@ -243,7 +248,7 @@ write(self, from: []UInt8 =): Result[Int]
 | `Stdin: Reader`；`Stdout: Writer`；`Stderr: Writer` | 同 trait 两形 | 同 trait 两形 |
 | `File: Reader` / `: Writer`（os） | 同 trait 两形 | 同 trait 两形 |
 | `TcpSocket: Reader` / `: Writer` | 同 trait 两形 | 同 trait 两形 |
-| `UdpSocket` | `send_to[T: ToSocketAddr](self, addr: T, from: List[UInt8] =, span: Range[Int] = ...): Result[Int]`；`recv_from(self, into: List[UInt8] =, span: Range[Int] = ...): Result[Pair[Int, SocketAddr]]`；`send`/`recv` 同两形 | 【span】；`from: []UInt8 =` / `into: []mutable UInt8 =` |
+| `UdpSocket` | `send_datagram[T: ToSocketAddr](self, addr: T, from: List[UInt8] =, span: Range[Int] = ...): Result[Int]`；`recv_datagram(self, into: List[UInt8] =, span: Range[Int] = ...): Result[Pair[Int, SocketAddr]]`；`send`/`recv` 同两形 | 【span】；`from: []UInt8 =` / `into: []mutable UInt8 =` |
 | `StdinPipe: Writer`；`StdoutPipe: Reader`；`StderrPipe: Reader` | 同 trait 两形 | 同 trait 两形 |
 | `Writer` 扩展（utils） | `write_all(self, from: List[UInt8] =, span: Range[Int] = ...): Result[Void]` | `write_all(self, from: []UInt8 =): Result[Void]` |
 
@@ -272,7 +277,7 @@ write(self, from: []UInt8 =): Result[Int]
 - `as_slice` ✅ 契约相符（as_ = 非消耗观察）；as_ 过往只用于标量提取，本族首例容器视图。
 - `to_list`/`to_frozen_list` ✅ 既有拼写直接复用；切片**不加 `to_bytes`**（`to_list` 已覆盖，公理 6）。
 - **`with_slice` 改名 `borrow_slice`**：`with_*` 当时被构造器族（`with_capacity` ×14）占据，易误读（该族 2026-12-04 已并入 `new(capacity =)`）；
-  `borrow_*` 有 `borrow_ptr`/`borrow_mut_ptr` 非持有访问族先例。
+  `borrow_*` 有统一 `borrow_ptr` 非持有访问族先例。
 - **`sub` 弃用**：撞 `Sub` 算术 trait（std/arithmetic.koral:26，全数值族 20+ 实现）；再切片只有
   `s[a..<b]` 下标形。
 - 计数方法唯一拼写 `count()`（全库无 `len()`/`size()` 方法）；`get` = Option 全函数、越界
@@ -298,7 +303,7 @@ write(self, from: []UInt8 =): Result[Int]
   实现走"掏空先于转移"；Dict/Set/Deque 不块化，其 into_ 一族本次不动。
 - `to_string`/`to_bytes`/`to_frozen_list` 一族拷贝语义不变；`CString.to_string` 的零拷贝
   例外维持（登记在案）。
-- `borrow_ptr`/`borrow_mut_ptr`：调用方保活契约不变。
+- `borrow_ptr`：调用方必须显式进入 `unsafe`，保活契约不变。
 
 ### F. 字节面重整（2026-11-28 批：「bytes = `[]UInt8`」）
 

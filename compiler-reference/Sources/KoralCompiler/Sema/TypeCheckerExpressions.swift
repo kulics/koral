@@ -10766,6 +10766,11 @@ extension TypeChecker {
     parts: [TypedInterpolatedPart],
     span: SourceSpan
   ) throws -> TypedExpressionNode {
+    // The compiler synthesizes the borrow/copy span as one trusted unsafe
+    // operation; ordinary source calls to String.borrow_ptr remain gated.
+    unsafeContextDepth += 1
+    defer { unsafeContextDepth -= 1 }
+
     guard !parts.isEmpty else {
       return .stringLiteral(value: "", type: builtinStringType())
     }

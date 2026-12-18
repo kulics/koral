@@ -872,18 +872,15 @@ private let combined_item_name(pool_name: String, item_name: String): String = {
 
 /// 工作项执行体：本线程组内的一条 detached concurrent 体。池自身通过
 /// WorkTracker 等完成，不需要每项 Thread 句柄及其 wait/detach 状态机。
+/// Task builder 在目标工位组内构造，避免携带普通闭包跨线程组。
 private let spawn_item(f: () -> Void, stack_size: Int): Void = {
-    let out_handle: *mutable *UInt8 = null;
-    let out_tid: *mutable UInt64 = null;
-    let result = spawn_concurrent(
-        out_handle,
-        out_tid,
-        f,
-        if stack_size == 0 then UInt64(0) else UInt64(stack_size),
-    );
-    if result != 0 then {
-        panic("TaskPool: failed to create work item");
+    let task = Task.concurrent(f);
+    let thread = if stack_size == 0 then {
+        task.spawn()
+    } else {
+        task.with_stack_size(stack_size).spawn()
     };
+    thread.detach();
 };
 
 /// 工位：一条 Task.parallel 根体（新 OS 线程 + 独占线程组），带名字

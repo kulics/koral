@@ -9527,7 +9527,7 @@ the returned pointer and byte `[count()]` is 0. Valid while the value
 lives. This is the pointer to hand to C `char*` parameters.
 
 ```koral
-borrow_ptr(self): *UInt8
+unsafe borrow_ptr(self): *UInt8
 ```
 
 **Related types:** [`UInt8`](../../modules/std/README.md#type-uint8)
@@ -11733,7 +11733,7 @@ lazy(self): LazyView[T, R]
 
 Construction, mutation, and query operations on `List[T]`.
 
-**Related types:** `Any`, [`List`](../../modules/std/README.md#type-list), `T`, [`Int`](../../modules/std/README.md#type-int), `Void`, `R`, `U`, [`Range`](../../modules/std/README.md#type-range), [`Option`](../../modules/std/README.md#type-option), [`Bool`](../../modules/std/README.md#type-bool), [`Pair`](../../modules/std/README.md#type-pair), [`Ord`](../../modules/std/README.md#trait-ord), `K`
+**Related types:** `Any`, [`List`](../../modules/std/README.md#type-list), `T`, [`Int`](../../modules/std/README.md#type-int), `Void`, `U`, [`Range`](../../modules/std/README.md#type-range), [`Option`](../../modules/std/README.md#type-option), [`Bool`](../../modules/std/README.md#type-bool), [`Pair`](../../modules/std/README.md#type-pair), [`Ord`](../../modules/std/README.md#trait-ord), `K`
 
 #### Methods
 
@@ -12120,22 +12120,12 @@ Raw-pointer accessors for `List[T]` of `foreign` elements (the FFI boundary).
 
 ##### `borrow_ptr`
 
-The element buffer as a raw `*T`, for `foreign` elements only -- the FFI
-bridge, not a generic escape hatch. Invalid after any reallocation or drop.
+The writable element buffer for `foreign` elements only -- the FFI
+bridge, not a generic escape hatch. Invalid after any reallocation or
+drop; callers must preserve this lifetime and enter an unsafe context.
 
 ```koral
-borrow_ptr(self): *T
-```
-
-**Related types:** `T`
-
-##### `borrow_mut_ptr`
-
-The element buffer as a raw `*mutable T`, for `foreign` elements only -- the
-FFI bridge, not a generic escape hatch. Invalid after any reallocation or drop.
-
-```koral
-borrow_mut_ptr(self): *mutable T
+unsafe borrow_ptr(self): *mutable T
 ```
 
 **Related types:** `T`
@@ -15652,7 +15642,7 @@ returned pointer. NOT null-terminated -- pass a `CString` when the C
 side expects a NUL-terminated `char*`. Valid while the string lives.
 
 ```koral
-borrow_ptr(self): *UInt8
+unsafe borrow_ptr(self): *UInt8
 ```
 
 **Related types:** [`UInt8`](../../modules/std/README.md#type-uint8)

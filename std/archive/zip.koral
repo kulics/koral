@@ -161,7 +161,7 @@ given[R: ReaderAt] ZipReader[R] {
     public count(self): Int = self.entries.count();
 
     /// Copy the metadata at `index`.
-    public entry(self, index: Int): Result[ZipEntry] = {
+    public entry_at(self, index: Int): Result[ZipEntry] = {
         if index < 0 or index >= self.entries.count() then {
             return Result[ZipEntry].Error(
                 archive_error(
@@ -175,8 +175,8 @@ given[R: ReaderAt] ZipReader[R] {
     };
 
     /// Open an independent bounded reader for the entry at `index`.
-    public open_entry(self, index: Int): Result[ZipEntryReader[R]] = {
-        let entry = self.entry(index) or return;
+    public open_entry_at(self, index: Int): Result[ZipEntryReader[R]] = {
+        let entry = self.entry_at(index) or return;
         return zip_open_entry(self.source, entry, self.size);
     };
 
@@ -394,32 +394,32 @@ given[W: Writer] ZipWriter[W] {
         return Result[Void].Ok({});
     };
 
-    /// Read and add one in-memory member with the selected compression.
-    public add_bytes(
+    /// Append one in-memory member with the selected compression.
+    public append_entry_from_bytes(
         self,
         entry: ZipEntry,
         bytes: []UInt8,
         compression: ZipCompression = .Deflate(),
     ): Result[Void] = {
         let source = ByteBuffer.from_bytes(bytes);
-        return self.add_from_reader(entry, source, compression = compression);
+        return self.append_entry_from_reader(entry, source, compression = compression);
     };
 
     /// Stream one Reader into the archive with the selected compression.
-    public add_from_reader[R: Reader](
+    public append_entry_from_reader[R: Reader](
         self,
         entry: ZipEntry,
         from: R,
         compression: ZipCompression = .Deflate(),
     ): Result[Void] = {
-        self.ensure_open("add ZIP entry") or return;
+        self.ensure_open("append ZIP entry") or return;
         let name_bytes = entry.entry_name.as_bytes();
         if name_bytes.count() == 0 or name_bytes.count() > 65535 then {
             return Result[Void].Error(
                 self.remember(
                     archive_error(
                         ArchiveErrorKind.InvalidFormat(),
-                        "add ZIP entry",
+                        "append ZIP entry",
                         "UTF-8 name length is outside ZIP field range",
                     ),
                 ),
@@ -431,7 +431,7 @@ given[W: Writer] ZipWriter[W] {
                     self.remember(
                         archive_error(
                             ArchiveErrorKind.InvalidFormat(),
-                            "add ZIP entry",
+                            "append ZIP entry",
                             "entry name contains NUL",
                         ),
                     ),

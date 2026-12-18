@@ -49,9 +49,11 @@
   批量释放两形——放块/腾位形（clear/pop/remove_at/take_at，逐步一致、不加锁）与在位压缩形
   （retain/dedup 压缩段，**锁内运行**）；槽位置空退役（仅调试卫生）。
 - **修改锁**（owner 字段 flag/深度计数，预防式）：加锁只在 std——借出闭包全程、带用户代码的
-  List 方法全程（map/retain/sort/sort_by/binary_search_by/binary_search/contains/equals/compare/hash/dedup、
-  迭代器终端）、批量释放压缩段；查锁进全部修改入口（mutator 全集 + 下标写 + into_* 族，含
-  别名），命中 **入口立刻 panic**（锚点=肇事调用点）。for-in 不上锁不检查（回归钉）。
+  List 方法全程（map/retain/partition/sort*/swap_at/binary_search*/contains/equals/compare/hash/dedup、
+  迭代器终端），以及 Deque 的 retain/contains、Dict/Set 的 retain/hash/eq/集合观察回调和批量释放
+  压缩段；查锁进全部公开修改入口（mutator 全集 + 下标/place 写 + into_* 族，含别名），命中
+  **入口立刻 panic**（锚点=肇事调用点）。入口只查一次，不在算法循环逐项重查；内部 unchecked
+  helper 仅从已经持锁的算法调用。读回调可嵌套加锁并读取，for-in 不上锁不检查（回归钉）。
 - **retain-first**（跨用户代码的元素引用保留形）：切片方法调用户代码前 retain 元素（contains
   的 equals）；sort/sort_by 暂存跨比较器保留形；回调实参/循环变量保留形（现状约定）。
 - 逃逸检查：块 RC == 入口值（窗口建立后那份）；零长派生窗照折叠持根块。

@@ -48,7 +48,7 @@ public type sendable String(
 /// written only while the block is being filled, read-only after the wrap.
 /// `Bytes`（字节块）即统一存储块的字节形 `Block[UInt8]`（slice-design）：
 /// `[Control | len | cap | 字节区]`，字节区内联在 payload+16（与
-/// `Block[T].elements()` 同一公式）。名字面仅存于文档——别名会让 codegen
+/// `Block[T].borrow_ptr()` 同一公式）。名字面仅存于文档——别名会让 codegen
 /// 发出无形的 `struct Bytes`，故声明直书 `Block[UInt8]`。
 
 /// Intrinsic: allocate a single-block `Bytes` of byte length `len` whose
@@ -226,8 +226,8 @@ given StringBuilder {
         // One `Bytes` block of `cap` allocated bytes (content `cap - 1`):
         // the block is what `into_string` hands over.
         let buf = alloc_bytes(UInt(cap - 1));
-        buf.elements()[0] = 0;
-        return StringBuilder(buf, buf.elements(), 0, cap);
+        buf.borrow_ptr()[0] = 0;
+        return StringBuilder(buf, buf.borrow_ptr(), 0, cap);
     };
 
     /// Grow capacity so the builder can hold `additional` more bytes without
@@ -265,9 +265,9 @@ given StringBuilder {
         // A fresh `Bytes` block; assigning it over `self.buf` releases the
         // old block through the RC.
         let new_buf = alloc_bytes(UInt(new_cap - 1));
-        copy_memory(new_buf.elements(), self.data, UInt(self.len + 1));
+        copy_memory(new_buf.borrow_ptr(), self.data, UInt(self.len + 1));
         self.buf = new_buf;
-        self.data = new_buf.elements();
+        self.data = new_buf.borrow_ptr();
         self.cap = new_cap;
     };
 
@@ -328,7 +328,7 @@ given StringBuilder {
         if String.utf8_tail_incomplete(self.data, self.len) then {
             panic("StringBuilder.push_bytes: invalid UTF-8");
         };
-        if not String.validate_utf8(other.elements(), copy_len) then {
+        if not String.validate_utf8(other.borrow_ptr(), copy_len) then {
             panic("StringBuilder.push_bytes: invalid UTF-8");
         };
         let mutable len = self.len;
@@ -337,7 +337,7 @@ given StringBuilder {
             len = self.len;
         };
         let data = self.data;
-        copy_memory(data + len, other.elements(), UInt(copy_len));
+        copy_memory(data + len, other.borrow_ptr(), UInt(copy_len));
         len += copy_len;
         self.len = len;
         data[len] = 0;
@@ -406,7 +406,7 @@ given StringBuilder {
         let result = String(self.buf, UInt32(0), UInt32(self.len));
         let empty = alloc_bytes(0);
         self.buf = empty;
-        self.data = empty.elements();
+        self.data = empty.borrow_ptr();
         self.len = 0;
         self.cap = 1;
         return result;
@@ -420,7 +420,7 @@ given StringBuilder {
         let result = String(self.buf, UInt32(0), UInt32(self.len));
         let empty = alloc_bytes(0);
         self.buf = empty;
-        self.data = empty.elements();
+        self.data = empty.borrow_ptr();
         self.len = 0;
         self.cap = 1;
         return result;
@@ -482,7 +482,7 @@ given String {
             panic_string_capacity_exceeded(len);
         };
         let s = alloc_bytes(UInt(len));
-        copy_memory(s.elements(), bytes, UInt(len));
+        copy_memory(s.borrow_ptr(), bytes, UInt(len));
         return String(s, UInt32(0), UInt32(len));
     };
 
@@ -501,13 +501,13 @@ given String {
         };
         let result = alloc_bytes(UInt(total));
         copy_memory(
-            result.elements(),
-            self.bytes.elements() + Int(self.off),
+            result.borrow_ptr(),
+            self.bytes.borrow_ptr() + Int(self.off),
             UInt(left_len),
         );
         copy_memory(
-            result.elements() + left_len,
-            other.bytes.elements() + Int(other.off),
+            result.borrow_ptr() + left_len,
+            other.bytes.borrow_ptr() + Int(other.off),
             UInt(right_len),
         );
         return String(result, UInt32(0), UInt32(total));
@@ -699,14 +699,14 @@ given String {
     /// UTF-8。bytes 是内容位（`[]UInt8`）：List 源经 `borrow_slice`/`as_bytes`
     /// 传入，窗口此后与字符串无关。
     public from_bytes(bytes: []UInt8): Result[String] = unsafe {
-        String.from_utf8_ptr(bytes.elements(), bytes.count())
+        String.from_utf8_ptr(bytes.borrow_ptr(), bytes.count())
     };
 
     /// Copy `bytes` into a string without validating UTF-8.
     /// Behavior is undefined when those bytes are not valid UTF-8.
     /// 调用契约（`let unsafe`）：担保 `bytes` 是合法 UTF-8。
     public unsafe from_bytes_unchecked(bytes: []UInt8): String = unsafe {
-        String.from_utf8_ptr_unchecked(bytes.elements(), bytes.count())
+        String.from_utf8_ptr_unchecked(bytes.borrow_ptr(), bytes.count())
     };
 
     /// Build a string from a null-terminated C string, returning an error when
@@ -826,7 +826,7 @@ given String {
     /// Copy `bytes` into a string, replacing each maximal ill-formed UTF-8
     /// subsequence with U+FFFD -- never fails（bytes = `[]UInt8` 内容位）。
     public from_bytes_lossy(bytes: []UInt8): String = unsafe {
-        String.from_utf8_ptr_lossy(bytes.elements(), bytes.count())
+        String.from_utf8_ptr_lossy(bytes.borrow_ptr(), bytes.count())
     };
 
     /// Build a string from a null-terminated C string, replacing each maximal
@@ -893,8 +893,8 @@ given String {
     /// Borrow the window's bytes; `count()` bytes are readable from the
     /// returned pointer. NOT null-terminated -- pass a `CString` when the C
     /// side expects a NUL-terminated `char*`. Valid while the string lives.
-    public borrow_ptr(self): *UInt8 = unsafe {
-        self.bytes.elements() + Int(self.off)
+    public unsafe borrow_ptr(self): *UInt8 = unsafe {
+        self.bytes.borrow_ptr() + Int(self.off)
     };
 
     /// 字节内容视图（`[]UInt8`）：零拷贝（写死块生而不可变），可逃逸。
@@ -907,7 +907,7 @@ given String {
     /// constructors and the compiler's interpolation lowering fill through it
     /// -- writing into a published string breaks the immutability contract.
     protected mutable_bytes(self): *mutable UInt8 = unsafe {
-        self.bytes.elements() + Int(self.off)
+        self.bytes.borrow_ptr() + Int(self.off)
     };
 
     /// Return the UTF-8 bytes copied into a new `List[UInt8]`（to_ 拷贝 ⇒
@@ -919,8 +919,8 @@ given String {
             return bytes;
         };
         copy_memory(
-            bytes.borrow_mut_ptr(),
-            self.bytes.elements() + Int(self.off),
+            bytes.borrow_ptr(),
+            self.bytes.borrow_ptr() + Int(self.off),
             UInt(len),
         );
         return bytes;
@@ -932,14 +932,14 @@ given String {
         if index < 0 or index >= Int(self.len) then {
             return Option[UInt8].None();
         };
-        return Option[UInt8].Some(self.bytes.elements()[Int(self.off) + index]);
+        return Option[UInt8].Some(self.bytes.borrow_ptr()[Int(self.off) + index]);
     };
 
     private __index_get(self, key: Int): UInt8 = unsafe {
         if key < 0 or key >= Int(self.len) then {
             panic_string_index(key, Int(self.len));
         };
-        return self.bytes.elements()[Int(self.off) + key];
+        return self.bytes.borrow_ptr()[Int(self.off) + key];
     };
 
     /// Whether the string begins with `prefix`.
@@ -947,8 +947,8 @@ given String {
         if prefix.len > self.len then {
             return false;
         };
-        let data = self.bytes.elements() + Int(self.off);
-        let prefix_data = prefix.bytes.elements() + Int(prefix.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
+        let prefix_data = prefix.bytes.borrow_ptr() + Int(prefix.off);
         for i in 0..<Int(prefix.len) then {
             if data[i] != prefix_data[i] then {
                 return false;
@@ -963,8 +963,8 @@ given String {
             return false;
         };
         let offset = Int(self.len - suffix.len);
-        let data = self.bytes.elements() + Int(self.off);
-        let suffix_data = suffix.bytes.elements() + Int(suffix.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
+        let suffix_data = suffix.bytes.borrow_ptr() + Int(suffix.off);
         for i in 0..<Int(suffix.len) then {
             if data[offset + i] != suffix_data[i] then {
                 return false;
@@ -1006,7 +1006,7 @@ given String {
     /// sanity-checked; a malformed lead falls back to a 1-byte step so the
     /// caller always makes progress.
     private decode_rune_at(self, i: Int): Pair[Rune, Int] = unsafe {
-        let data = self.bytes.elements() + Int(self.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
         let b0 = data[i];
         if b0 < 128 then {
             return Pair(Rune(UInt32(b0)), 1);
@@ -1048,7 +1048,7 @@ given String {
             return true;
         };
         return not String.is_utf8_continuation_byte(
-            self.bytes.elements()[Int(self.off) + byte_index],
+            self.bytes.borrow_ptr()[Int(self.off) + byte_index],
         );
     };
 
@@ -1075,7 +1075,7 @@ given String {
 
     /// Return the string with leading ASCII whitespace removed.
     public trim_ascii_start(self): String = unsafe {
-        let data = self.bytes.elements() + Int(self.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
         let len = Int(self.len);
         let mutable i = 0;
         while i < len and String.is_ascii_space(data[i]) then {
@@ -1086,7 +1086,7 @@ given String {
 
     /// Return the string with trailing ASCII whitespace removed.
     public trim_ascii_end(self): String = unsafe {
-        let data = self.bytes.elements() + Int(self.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
         let mutable end = Int(self.len);
         while end > 0 and String.is_ascii_space(data[end - 1]) then {
             end -= 1;
@@ -1123,7 +1123,7 @@ given String {
             // Walk back over continuation bytes to the last rune's start.
             let mutable start = end - 1;
             while start > 0 and String.is_utf8_continuation_byte(
-                self.bytes.elements()[Int(self.off) + start],
+                self.bytes.borrow_ptr()[Int(self.off) + start],
             ) then {
                 start -= 1;
             };
@@ -1545,7 +1545,7 @@ given String {
 
     /// Whether every byte is ASCII (below 128).
     public is_ascii(self): Bool = unsafe {
-        let data = self.bytes.elements() + Int(self.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
         for i in 0..<Int(self.len) then {
             if data[i] >= 128 then {
                 return false;
@@ -1556,7 +1556,7 @@ given String {
 
     /// Whether the string is empty or holds only ASCII whitespace.
     public is_ascii_whitespace(self): Bool = unsafe {
-        let data = self.bytes.elements() + Int(self.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
         for i in 0..<Int(self.len) then {
             if not String.is_ascii_space(data[i]) then {
                 return false;
@@ -1574,10 +1574,10 @@ given String {
     /// Return a copy with ASCII letters lowercased; other bytes are unchanged.
     public to_ascii_lowercase(self): String = unsafe {
         let len = Int(self.len);
-        let data = self.bytes.elements() + Int(self.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
         let s = alloc_bytes(UInt(len));
         for i in 0..<len then {
-            init_memory(s.elements() + i, String.to_lower_byte(data[i]));
+            init_memory(s.borrow_ptr() + i, String.to_lower_byte(data[i]));
         };
         return String(s, UInt32(0), UInt32(len));
     };
@@ -1585,10 +1585,10 @@ given String {
     /// Return a copy with ASCII letters uppercased; other bytes are unchanged.
     public to_ascii_uppercase(self): String = unsafe {
         let len = Int(self.len);
-        let data = self.bytes.elements() + Int(self.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
         let s = alloc_bytes(UInt(len));
         for i in 0..<len then {
-            init_memory(s.elements() + i, String.to_upper_byte(data[i]));
+            init_memory(s.borrow_ptr() + i, String.to_upper_byte(data[i]));
         };
         return String(s, UInt32(0), UInt32(len));
     };
@@ -1597,20 +1597,20 @@ given String {
     /// the rest lower.
     public to_ascii_titlecase(self): String = unsafe {
         let len = Int(self.len);
-        let data = self.bytes.elements() + Int(self.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
         let s = alloc_bytes(UInt(len));
         let mutable in_word = false;
         for i in 0..<len then {
             let b = data[i];
             if String.is_ascii_space(b) then {
                 in_word = false;
-                init_memory(s.elements() + i, b);
+                init_memory(s.borrow_ptr() + i, b);
             } else {
                 if not in_word then {
                     in_word = true;
-                    init_memory(s.elements() + i, String.to_upper_byte(b));
+                    init_memory(s.borrow_ptr() + i, String.to_upper_byte(b));
                 } else {
-                    init_memory(s.elements() + i, String.to_lower_byte(b));
+                    init_memory(s.borrow_ptr() + i, String.to_lower_byte(b));
                 };
             };
         };
@@ -1722,8 +1722,8 @@ given String {
         if pat_len == 0 then {
             return Option[Int].Some(start);
         };
-        let data = self.bytes.elements() + Int(self.off);
-        let pat_data = pat.bytes.elements() + Int(pat.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
+        let pat_data = pat.bytes.borrow_ptr() + Int(pat.off);
         let mutable i = start;
         let max = len - pat_len;
         while i <= max then {
@@ -1792,8 +1792,8 @@ given String {
         let mutable offset = 0;
         for _ in 0..<times then {
             copy_memory(
-                s.elements() + offset,
-                self.bytes.elements() + Int(self.off),
+                s.borrow_ptr() + offset,
+                self.bytes.borrow_ptr() + Int(self.off),
                 UInt(len),
             );
             offset += len;
@@ -2029,7 +2029,7 @@ given String: Clone {
         let len = Int(self.len);
         let s = alloc_bytes(UInt(len));
         if len > 0 then {
-            copy_memory(s.elements(), self.bytes.elements() + Int(self.off), UInt(len));
+            copy_memory(s.borrow_ptr(), self.bytes.borrow_ptr() + Int(self.off), UInt(len));
         };
         return String(s, UInt32(0), UInt32(len));
     };
@@ -2065,8 +2065,8 @@ given String: Ord {
         let other_len = Int(other.len);
         let min = if self_len < other_len then self_len else other_len;
         let c = compare_memory(
-            self.bytes.elements() + Int(self.off),
-            other.bytes.elements() + Int(other.off),
+            self.bytes.borrow_ptr() + Int(self.off),
+            other.bytes.borrow_ptr() + Int(other.off),
             UInt(min),
         );
         if c != 0 then {
@@ -2084,7 +2084,7 @@ given String: Hash {
 
     /// Hash the UTF-8 bytes in order.
     public hash(self): UInt = unsafe {
-        let data = self.bytes.elements() + Int(self.off);
+        let data = self.bytes.borrow_ptr() + Int(self.off);
         let mutable h: UInt = 2166136261;
         for i in 0..<Int(self.len) then {
             let b: UInt8 = data[i];
@@ -2146,8 +2146,8 @@ given StringSplitIterator: Iterator[String] {
         if self.index > len then {
             return Option[String].None();
         };
-        let src = self.source.bytes.elements() + Int(self.source.off);
-        let pat = self.sep.bytes.elements() + Int(self.sep.off);
+        let src = self.source.bytes.borrow_ptr() + Int(self.source.off);
+        let pat = self.sep.bytes.borrow_ptr() + Int(self.sep.off);
         let max = len - sep_len;
         let mutable i = self.index;
         let mutable match_at = 0 - 1;
@@ -2204,8 +2204,8 @@ given StringSplitNIterator: Iterator[String] {
             self.index = len + 1;
             return Option[String].Some(self.source.make_substring(0, len));
         };
-        let src = self.source.bytes.elements() + Int(self.source.off);
-        let pat = self.sep.bytes.elements() + Int(self.sep.off);
+        let src = self.source.bytes.borrow_ptr() + Int(self.source.off);
+        let pat = self.sep.bytes.borrow_ptr() + Int(self.sep.off);
         let max = len - sep_len;
         let mutable i = self.index;
         let mutable match_at = 0 - 1;
@@ -2250,8 +2250,8 @@ given StringRSplitNIterator: Iterator[String] {
             let sep_len0 = Int(self.sep.len);
             self.starts.push(0);
             if sep_len0 > 0 then {
-                let src = self.source.bytes.elements() + Int(self.source.off);
-                let pat = self.sep.bytes.elements() + Int(self.sep.off);
+                let src = self.source.bytes.borrow_ptr() + Int(self.source.off);
+                let pat = self.sep.bytes.borrow_ptr() + Int(self.sep.off);
                 let mutable search_end = len0;
                 let mutable cuts = List[Int].new();
                 while cuts.count() < self.n - 1 and search_end >= sep_len0 then {

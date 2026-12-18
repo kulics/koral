@@ -128,7 +128,7 @@ weak 能力写作 **`mutable` 约束 + `Weak[T]`**，不设 marker trait。
 
 `foreign` 是**类型种类约束**，与 `mutable` 同类（写在约束位：`[T: foreign]`），不是 trait，
 也不是 marker trait。它标记**表示由 Koral 的布局自由之外决定、可以跨 FFI 的值**。
-`borrow_ptr` / `borrow_mut_ptr` 这类把托管值变成裸指针的逃生舱**只对 `foreign` 开放**——
+`borrow_ptr` 这类把托管值变成裸指针的逃生舱**只对 `foreign` 开放**——
 否则就成了「任意类型 → 裸指针」的桥，绕过所有权。
 
 它满足的是一个**封闭集合**，由编译器判定：

@@ -1,0 +1,24 @@
+// EXPECT-ERROR: Panic: collection modified during iteration or borrow: remove
+// Dict equality callbacks cannot reenter a mutator while probing a slot.
+
+using "std" { ... };
+
+type mutable DictEqProbe(home: Dict[DictEqProbe, Int], value: Int);
+
+given DictEqProbe: Eq {
+    public equals(self, other: DictEqProbe): Bool = {
+        let _ = self.home.remove(other);
+        return self.value == other.value;
+    };
+};
+
+given DictEqProbe: Hash {
+    public hash(self): UInt = UInt(self.value);
+};
+
+let main(): Void = {
+    let dict = Dict[DictEqProbe, Int].new();
+    let first = DictEqProbe(dict, 1);
+    let _ = dict.insert(first, 1);
+    let _ = dict.contains_key(DictEqProbe(dict, 1));
+};

@@ -346,7 +346,9 @@ Receiver choice and method naming should reinforce each other:
   []UInt16)` 全面对齐。来源三门：Frozen 表 `as_slice()` 零拷贝直通（跨线程
   唯一形态）、新产物 `into_slice()` 消费交接、保活列表 `borrow_slice` 借出。
   fs 便利函数的整缓冲 owner 形（`read_file` 等）维持登记例外。
-- `borrow_` = **非持有访问**：`borrow_ptr`/`borrow_mut_ptr` 族 + `borrow_slice`
+- `borrow_` = **非持有访问**：统一裸指针 API `borrow_ptr` + `borrow_slice`
+  借出，指针权限只由 `*T` / `*mutable T` 返回类型表达，裸指针调用必须进入
+  `unsafe` 上下文。
   借出（闭包作用域 + 修改锁 + 逃逸检查）；借出拼写不入 `with_*`（当时被构造器族
   `with_capacity` ×14 占据，易误读；该族 2026-12-04 已并入 `new(capacity =)`）。
 

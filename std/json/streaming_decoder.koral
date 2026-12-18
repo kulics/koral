@@ -120,7 +120,11 @@ given[R: Reader] JsonDecoder[R] {
             self.eof = true;
             return Result[Bool].Ok(false);
         };
-        push_byte_slice(self.buffer, self.read_scratch.borrow_ptr(), n);
+        push_byte_slice(
+            self.buffer,
+            unsafe { self.read_scratch.borrow_ptr() },
+            n,
+        );
         self.source_bytes_read += n;
         return Result[Bool].Ok(true);
     };
@@ -133,7 +137,7 @@ given[R: Reader] JsonDecoder[R] {
         if remaining == 0 then {
             self.buffer.clear();
         } else {
-            let pointer = self.buffer.borrow_mut_ptr();
+            let pointer = unsafe { self.buffer.borrow_ptr() };
             unsafe {
                 move_memory(pointer, pointer + self.cursor, UInt(remaining));
             };
@@ -711,7 +715,7 @@ given[R: Reader] JsonDecoder[R] {
     };
 
     /// Return the next token, or `None` only after one complete value and EOF.
-    public next(self): Result[Option[JsonToken]] = {
+    public next_token(self): Result[Option[JsonToken]] = {
         let result = self.next_impl();
         if self.operation_depth == 0 and result.is_ok() then {
             self.commit_consumed();
@@ -889,7 +893,7 @@ given[R: Reader] JsonDecoder[R] {
                 },
             };
         };
-        panic("JsonDecoder.next: unreachable");
+        panic("JsonDecoder.next_token: unreachable");
     };
 
     protected parse_object_colon(self, field: String): Result[Option[JsonToken]] = {
@@ -919,7 +923,7 @@ given[R: Reader] JsonDecoder[R] {
             .ArrayStart() then {
                 let values = List[JsonValue].new();
                 while true then {
-                    let next = self.next() or return;
+                    let next = self.next_token() or return;
                     when next in {
                         .Some(child) then {
                             if child is .ArrayEnd() then {
@@ -942,14 +946,14 @@ given[R: Reader] JsonDecoder[R] {
             .ObjectStart() then {
                 let entries = Dict[String, JsonValue].new();
                 while true then {
-                    let next = self.next() or return;
+                    let next = self.next_token() or return;
                     when next in {
                         .Some(child) then when child in {
                             .ObjectEnd() then return Result[JsonValue].Ok(
                                 JsonValue.Object(entries.to_frozen_dict()),
                             ),
                             .Field(key) then {
-                                let value_token = self.next() or return;
+                                let value_token = self.next_token() or return;
                                 let value = when value_token in {
                                     .Some(item) then self.token_to_value(item) or return,
                                     .None() then return Result[JsonValue].Error(
@@ -985,7 +989,7 @@ given[R: Reader] JsonDecoder[R] {
     };
 
     protected decode_value_impl(self): Result[JsonValue] = {
-        let token = self.next() or return;
+        let token = self.next_token() or return;
         return when token in {
             .Some(value) then self.token_to_value(value),
             .None() then Result[JsonValue].Error(
@@ -1018,7 +1022,7 @@ given[R: Reader] JsonDecoder[R] {
             return Result[Void].Error(self.remembered_error());
         };
         while not self.finished then {
-            let _ = self.next() or return;
+            let _ = self.next_token() or return;
         };
         return Result[Void].Ok({});
     };

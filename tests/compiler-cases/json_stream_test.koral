@@ -163,33 +163,33 @@ let main(): Int = {
     let token_decoder = JsonDecoder[JsonShortReader].new(
         JsonShortReader(json_bytes(storage.try_to_string().unwrap()), 0, 1),
     );
-    assert(token_decoder.next().unwrap().unwrap() is .ObjectStart(), "object start");
-    when token_decoder.next().unwrap().unwrap() in {
+    assert(token_decoder.next_token().unwrap().unwrap() is .ObjectStart(), "object start");
+    when token_decoder.next_token().unwrap().unwrap() in {
         .Field(key) then assert(key == "a", "first field"),
         _ then assert(false, "first field token"),
     };
-    assert(token_decoder.next().unwrap().unwrap() is .ArrayStart(), "array start");
-    when token_decoder.next().unwrap().unwrap() in {
+    assert(token_decoder.next_token().unwrap().unwrap() is .ArrayStart(), "array start");
+    when token_decoder.next_token().unwrap().unwrap() in {
         .Number(value) then assert(value.as_int().unwrap() == 7, "number token"),
         _ then assert(false, "number token"),
     };
-    when token_decoder.next().unwrap().unwrap() in {
+    when token_decoder.next_token().unwrap().unwrap() in {
         .String(value) then assert(value == "雪", "string token"),
         _ then assert(false, "string token"),
     };
-    assert(token_decoder.next().unwrap().unwrap() is .ArrayEnd(), "array end");
-    when token_decoder.next().unwrap().unwrap() in {
+    assert(token_decoder.next_token().unwrap().unwrap() is .ArrayEnd(), "array end");
+    when token_decoder.next_token().unwrap().unwrap() in {
         .Field(key) then assert(key == "b", "second field"),
         _ then assert(false, "second field token"),
     };
-    when token_decoder.next().unwrap().unwrap() in {
+    when token_decoder.next_token().unwrap().unwrap() in {
         .Bool(value) then assert(not value, "bool token"),
         _ then assert(false, "bool token"),
     };
-    assert(token_decoder.next().unwrap().unwrap() is .ObjectEnd(), "object end");
-    assert(token_decoder.next().unwrap() is .None(), "token EOF");
+    assert(token_decoder.next_token().unwrap().unwrap() is .ObjectEnd(), "object end");
+    assert(token_decoder.next_token().unwrap() is .None(), "token EOF");
     assert(token_decoder.decode_value().is_error(), "decode after EOF");
-    assert(token_decoder.next().unwrap() is .None(), "EOF state retained");
+    assert(token_decoder.next_token().unwrap() is .None(), "EOF state retained");
     token_decoder.finish().unwrap();
     println("json stream tokens ok");
 
@@ -296,7 +296,7 @@ let main(): Int = {
     println("json stream limits ok");
 
     let failed_reader = JsonDecoder[JsonFailingReader].new(JsonFailingReader());
-    when failed_reader.next() in {
+    when failed_reader.next_token() in {
         .Ok(_) then assert(false, "reader failure hidden"),
         .Error(error) then assert(
             error.message() == "json source failed",
@@ -398,7 +398,7 @@ let main(): Int = {
     let blocked_owner = JsonDecoder[JsonShortReader].new(
         JsonShortReader(json_bytes("nullx"), 0, 1),
     );
-    assert(blocked_owner.next().unwrap().unwrap() is .Null(), "owned reader prefix");
+    assert(blocked_owner.next_token().unwrap().unwrap() is .Null(), "owned reader prefix");
     assert(
         blocked_owner.into_inner().is_error(),
         "decoder cannot transfer with unread look-ahead",
@@ -407,7 +407,7 @@ let main(): Int = {
     let read_owner = JsonDecoder[JsonShortReader].new(
         JsonShortReader(json_bytes("null"), 0, 1),
     );
-    assert(read_owner.next().unwrap().unwrap() is .Null(), "owned reader complete");
+    assert(read_owner.next_token().unwrap().unwrap() is .Null(), "owned reader complete");
     let recovered_reader = read_owner.into_inner().unwrap();
     let remaining = make_bytes(1);
     assert(
@@ -509,7 +509,7 @@ let main(): Int = {
     let large_read = JsonDecoder[JsonShortReader].new(
         JsonShortReader(json_bytes("trueUNREAD-TAIL"), 0, 64),
     );
-    when large_read.next().unwrap().unwrap() in {
+    when large_read.next_token().unwrap().unwrap() in {
         .Bool(value) then assert(value, "large-read token value"),
         _ then assert(false, "large-read token kind"),
     };
@@ -526,7 +526,7 @@ let main(): Int = {
     let recovering = JsonDecoder[JsonRecoveringReader].new(
         JsonRecoveringReader(json_bytes("trueTAIL"), 3, 0, false),
     );
-    when recovering.next() in {
+    when recovering.next_token() in {
         .Ok(_) then assert(false, "source failure hidden during token"),
         .Error(error) then assert(
             error.message() == "json recoverable source failure",
@@ -546,7 +546,7 @@ let main(): Int = {
         recovered_wire == json_bytes("trueTAIL"),
         "parts and detached reader recover wire order",
     );
-    when recovering.next() in {
+    when recovering.next_token() in {
         .Ok(_) then assert(false, "detachment hid remembered source failure"),
         .Error(error) then assert(
             error.message() == "json recoverable source failure",

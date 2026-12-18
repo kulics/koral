@@ -36,7 +36,7 @@ given HuffmanTree {
         if decoder.bit_count < self.table_bits then {
             return -1;
         };
-        let table = self.table.borrow_ptr();
+        let table = unsafe { self.table.borrow_ptr() };
         let entry = unsafe {
             table[Int(decoder.bits & UInt((1 << self.table_bits) - 1))]
         };
@@ -914,10 +914,10 @@ given[R: Reader] DeflateReaderState[R] {
         };
         let literal_bits = literal_tree.table_bits;
         let literal_mask = UInt((1 << literal_bits) - 1);
-        let literal_table = literal_tree.table.borrow_ptr();
-        let input = self.input.borrow_ptr();
-        let output = self.output.borrow_mut_ptr();
-        let history = self.history.borrow_mut_ptr();
+        let literal_table = unsafe { literal_tree.table.borrow_ptr() };
+        let input = unsafe { self.input.borrow_ptr() };
+        let output = unsafe { self.output.borrow_ptr() };
+        let history = unsafe { self.history.borrow_ptr() };
         let output_end = self.output.count();
         let mutable bit_buffer = self.bits;
         let mutable bit_count = self.bit_count;
@@ -1007,7 +1007,7 @@ given[R: Reader] DeflateReaderState[R] {
                 let mutable distance_symbol = -1;
                 let distance_bits = distance_tree.table_bits;
                 let distance_mask = UInt((1 << distance_bits) - 1);
-                let distance_table = distance_tree.table.borrow_ptr();
+                let distance_table = unsafe { distance_tree.table.borrow_ptr() };
                 while bit_count < distance_bits and input_at < self.input_end then {
                     let byte = unsafe {
                         input[input_at]
@@ -1189,7 +1189,7 @@ given[R: Reader] DeflateReaderState[R] {
         let output_start = self.output_end;
         unsafe {
             copy_memory(
-                self.output.borrow_mut_ptr() + output_start,
+                self.output.borrow_ptr() + output_start,
                 self.input.borrow_ptr() + self.input_start,
                 UInt(amount),
             );
@@ -1200,7 +1200,7 @@ given[R: Reader] DeflateReaderState[R] {
             let chunk = min(amount - copied, 32768 - self.history_position);
             unsafe {
                 copy_memory(
-                    self.history.borrow_mut_ptr() + self.history_position,
+                    self.history.borrow_ptr() + self.history_position,
                     self.input.borrow_ptr() + input_start + copied,
                     UInt(chunk),
                 );
@@ -1249,12 +1249,12 @@ given[R: Reader] DeflateReaderState[R] {
             );
             unsafe {
                 copy_memory(
-                    self.output.borrow_mut_ptr() + output_start + copied,
+                    self.output.borrow_ptr() + output_start + copied,
                     self.history.borrow_ptr() + source_at,
                     UInt(chunk),
                 );
                 move_memory(
-                    self.history.borrow_mut_ptr() + self.history_position,
+                    self.history.borrow_ptr() + self.history_position,
                     self.history.borrow_ptr() + source_at,
                     UInt(chunk),
                 );
@@ -1415,7 +1415,7 @@ given[R: Reader] DeflateReaderState[R] {
             let amount = min(into.count(), self.output_end - self.output_start);
             unsafe {
                 copy_memory(
-                    into.elements(),
+                    into.borrow_ptr(),
                     self.output.borrow_ptr() + self.output_start,
                     UInt(amount),
                 );
