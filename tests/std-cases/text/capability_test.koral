@@ -373,6 +373,334 @@ let text_regex_replace_templates(t: Test): Result[Void] = {
     return pass();
 };
 
+#test()
+let text_regex_duplicate_group_names(t: Test): Result[Void] = {
+    let _ = t;
+    let python_name = Regex.compile("(?P<a>x)(?P<a>y)");
+    #expect(python_name.is_error()) or return;
+    #expect(python_name.unwrap_error().message() == "Duplicate capture group name") or return;
+    let angle_name = Regex.compile("(?<a>x)(?<a>y)");
+    #expect(angle_name.is_error()) or return;
+    #expect(angle_name.unwrap_error().message() == "Duplicate capture group name") or return;
+
+    let distinct = Regex.compile("(?P<a>x)(?P<b>y)(z)").unwrap();
+    #expect(distinct.group_count() == 3) or return;
+    let anonymous = Regex.compile("(x)(x)").unwrap();
+    #expect(anonymous.group_count() == 2) or return;
+    return pass();
+};
+
+#test()
+let text_regex_empty_match_iteration(t: Test): Result[Void] = {
+    let _ = t;
+    let end = Regex.compile("$").unwrap();
+    let mutable end_spans = List[String].new();
+    for match in end.find_all("abc") then {
+        end_spans.push(match.start().to_string() + ":" + match.end().to_string());
+    };
+    #expect(end_spans.count() == 1 and end_spans[0] == "3:3") or return;
+    #expect(end.replace_all("abc", with = "X") == "abcX") or return;
+
+    let stars = Regex.compile("a*").unwrap();
+    let mutable star_spans = List[String].new();
+    for match in stars.find_all("aab") then {
+        star_spans.push(match.start().to_string() + ":" + match.end().to_string());
+    };
+    #expect(star_spans.count() == 2) or return;
+    #expect(star_spans[0] == "0:2" and star_spans[1] == "3:3") or return;
+
+    let captures = Regex.compile("(b*)").unwrap();
+    let mutable values = List[String].new();
+    for capture in captures.captures_all("abc") then {
+        values.push(capture.text());
+    };
+    #expect(values.count() == 3) or return;
+    #expect(values[0] == "" and values[1] == "b" and values[2] == "") or return;
+    return pass();
+};
+
+#test()
+let text_regex_failed_search_semantics(t: Test): Result[Void] = {
+    let _ = t;
+    let regex = Regex.compile("a*bc").unwrap();
+    #expect(not regex.matches("aaab aaab")) or return;
+    let match = regex.find("aaabaaabc").unwrap();
+    #expect(match.start() == 4 and match.end() == 9) or return;
+    #expect(not regex.matches("aaaa")) or return;
+
+    let plus = Regex.compile("a+b").unwrap();
+    #expect(not plus.matches("aaaa")) or return;
+    #expect(plus.matches("aaab")) or return;
+    return pass();
+};
+
+#test()
+let text_regex_find_character_boundaries(t: Test): Result[Void] = {
+    let _ = t;
+    let text = "aé中";
+    let acute = Regex.compile("é").unwrap();
+    #expect(acute.find(text, from = 1).unwrap().start() == 1) or return;
+    #expect(acute.find(text, from = 1).unwrap().end() == 3) or return;
+    #expect(acute.find(text, from = 2).is_none()) or return;
+    #expect(acute.captures(text, from = 2).is_none()) or return;
+
+    let cjk = Regex.compile("中").unwrap();
+    #expect(cjk.find(text, from = 3).unwrap().start() == 3) or return;
+    #expect(cjk.find(text, from = 3).unwrap().end() == 6) or return;
+    #expect(cjk.find(text, from = 4).is_none()) or return;
+    #expect(cjk.find(text, from = 5).is_none()) or return;
+    #expect(cjk.find(text, from = 7).is_none()) or return;
+    return pass();
+};
+
+#test()
+let text_regex_ignore_case_ranges(t: Test): Result[Void] = {
+    let _ = t;
+    let lower_range = Regex.compile("(?i)[a-z]+").unwrap();
+    #expect(lower_range.find("xAYb").unwrap().text() == "xAYb") or return;
+    let upper_range = Regex.compile("(?i)[K-P]").unwrap();
+    #expect(upper_range.find("-m-").unwrap().start() == 1) or return;
+    #expect(Regex.compile("(?i)A|b").unwrap().find("xa").unwrap().start() == 1) or return;
+
+    let negated = Regex.compile("(?i)[^a-z]").unwrap();
+    #expect(not negated.matches("A")) or return;
+    #expect(negated.matches("!")) or return;
+    return pass();
+};
+
+#test()
+let text_regex_lazy_quantifiers(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(Regex.compile("a*?").unwrap().find("aaa").unwrap().text() == "") or return;
+    #expect(Regex.compile("a+?").unwrap().find("aaa").unwrap().text() == "a") or return;
+    #expect(Regex.compile("a??").unwrap().find("a").unwrap().text() == "") or return;
+    #expect(Regex.compile("<.+?>").unwrap().find("<a><b>").unwrap().text() == "<a>") or return;
+    #expect(Regex.compile("<.+>").unwrap().find("<a><b>").unwrap().text() == "<a><b>") or return;
+
+    let split_groups = Regex.compile("(a+?)(a*)").unwrap().captures("aaa").unwrap();
+    #expect(split_groups.group(1).unwrap().text() == "a") or return;
+    #expect(split_groups.group(2).unwrap().text() == "aa") or return;
+    #expect(Regex.compile("a{2,4}?").unwrap().find("aaaa").unwrap().text() == "aa") or return;
+    #expect(Regex.compile("a{2,}?").unwrap().find("aaaa").unwrap().text() == "aa") or return;
+    #expect(Regex.compile("a{2}?").unwrap().find("aaaa").unwrap().text() == "aa") or return;
+
+    let anchored = Regex.compile("^a.*?b").unwrap();
+    #expect(anchored.find("abxb").unwrap().text() == "ab") or return;
+    #expect(anchored.find("ac").is_none()) or return;
+    #expect(
+        Regex.compile("a+?(b|aa)").unwrap().find("aab").unwrap().text() == "aab",
+    ) or return;
+    return pass();
+};
+
+#test()
+let text_regex_many_groups(t: Test): Result[Void] = {
+    let _ = t;
+    let regex = Regex.compile(
+        "(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)",
+    ).unwrap();
+    #expect(regex.group_count() == 24) or return;
+    let captures = regex.captures("abcdefghijklmnopqrstuvwx").unwrap();
+    #expect(captures.start() == 0 and captures.end() == 24) or return;
+    #expect(captures.group_count() == 24) or return;
+    #expect(captures.group(1).unwrap().text() == "a") or return;
+    #expect(captures.group(16).unwrap().text() == "p") or return;
+    #expect(captures.group(24).unwrap().text() == "x") or return;
+    return pass();
+};
+
+#test()
+let text_regex_loop_prefilter_semantics(t: Test): Result[Void] = {
+    let _ = t;
+    let plus = Regex.compile("a+b").unwrap();
+    #expect(not plus.matches("aaaaaaaa")) or return;
+    #expect(plus.matches("aaab")) or return;
+    #expect(plus.find("q aaab").unwrap().start() == 2) or return;
+    #expect(plus.find("q aaab").unwrap().end() == 6) or return;
+
+    let nested = Regex.compile("(a*)*b").unwrap();
+    #expect(not nested.matches("aaaaaaaa")) or return;
+    #expect(nested.matches("aaab")) or return;
+
+    let loop = Regex.compile("(ab)+").unwrap();
+    #expect(loop.matches("abab")) or return;
+    #expect(not loop.matches("x")) or return;
+    let loop_match = loop.find("zababz").unwrap();
+    #expect(loop_match.start() == 1 and loop_match.end() == 5) or return;
+    return pass();
+};
+
+#test()
+let text_regex_required_literal_semantics(t: Test): Result[Void] = {
+    let _ = t;
+    let email = Regex.compile("([a-z]+)([0-9]+)@([a-z]+)").unwrap();
+    let email_capture = email.captures("x u42@ab y v7@cd z").unwrap();
+    #expect(email_capture.start() == 2 and email_capture.end() == 8) or return;
+    #expect(email_capture.group(1).unwrap().text() == "u") or return;
+
+    let literal_start = Regex.compile("@bc").unwrap().find("zzz@bc").unwrap();
+    #expect(literal_start.start() == 3 and literal_start.end() == 6) or return;
+    let suffix = Regex.compile("a@zzz").unwrap();
+    #expect(not suffix.matches("a@a@a@")) or return;
+    #expect(suffix.find("q a@zzz").unwrap().start() == 2) or return;
+
+    let dot_prefix = Regex.compile(".@").unwrap().find("x@y@").unwrap();
+    #expect(dot_prefix.start() == 0 and dot_prefix.end() == 2) or return;
+    let anchored = Regex.compile("^ab@c").unwrap();
+    #expect(not anchored.matches("ab@x")) or return;
+    #expect(anchored.matches("ab@c")) or return;
+
+    let folded = Regex.compile("(?i)ab@cd").unwrap().find("xx AB@CD yy").unwrap();
+    #expect(folded.start() == 3 and folded.end() == 8) or return;
+    let repeated = Regex.compile("a@b@").unwrap().find("z a@b@ q").unwrap();
+    #expect(repeated.start() == 2 and repeated.end() == 6) or return;
+
+    let streaming = Regex.compile("(\\w)(@)").unwrap();
+    let mutable values = List[String].new();
+    for capture in streaming.captures_all("a@ b@ c@") then {
+        values.push(capture.group(1).unwrap().text() + capture.group(2).unwrap().text());
+    };
+    #expect(values.count() == 3) or return;
+    #expect(values[0] == "a@" and values[1] == "b@" and values[2] == "c@") or return;
+    return pass();
+};
+
+#test()
+let text_regex_rune_semantics(t: Test): Result[Void] = {
+    let _ = t;
+    let dots = Regex.compile("..").unwrap();
+    #expect(dots.find("中a").unwrap().text() == "中a") or return;
+    #expect(dots.find("中").is_none()) or return;
+    #expect(dots.find("中a").unwrap().start() == 0) or return;
+    #expect(dots.find("中a").unwrap().end() == 4) or return;
+
+    #expect(Regex.compile("[^a]+").unwrap().find("中ab").unwrap().text() == "中") or return;
+    #expect(Regex.compile("中+").unwrap().find("x中中y").unwrap().text() == "中中") or return;
+    let pieces = List[String].new();
+    for piece in Regex.compile("x*").unwrap().split("中中") then {
+        pieces.push(piece);
+    };
+    #expect(pieces.count() == 3) or return;
+    #expect(pieces[0] == "中" and pieces[1] == "中" and pieces[2] == "") or return;
+    #expect(Regex.compile("[一-鿿]+").unwrap().find("ab中文cd").unwrap().text() == "中文") or return;
+
+    let uppercase = Regex.compile("A").unwrap();
+    #expect(uppercase.matches("A") and not uppercase.matches("a")) or return;
+    let folded = Regex.compile("(?i)A").unwrap();
+    #expect(folded.matches("a") and folded.matches("A")) or return;
+    let mixed = Regex.compile("中A+").unwrap();
+    #expect(mixed.find("x中aa").is_none()) or return;
+    #expect(mixed.find("x中AA").unwrap().text() == "中AA") or return;
+    return pass();
+};
+
+#test()
+let text_regex_star_semantics(t: Test): Result[Void] = {
+    let _ = t;
+    let bounded = "aaaaaaaaaaaaaaaa";
+    #expect(not Regex.compile(".*b").unwrap().matches(bounded)) or return;
+    #expect(not Regex.compile("(a*)*b").unwrap().matches(bounded)) or return;
+    #expect(Regex.compile("a+").unwrap().find("aaa").unwrap().text() == "aaa") or return;
+
+    let captures = Regex.compile("(a)+").unwrap().captures("aaa").unwrap();
+    #expect(captures.group(1).unwrap().text() == "a") or return;
+    return pass();
+};
+
+#test()
+let text_regex_vm_semantics(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(Regex.compile("a|ab").unwrap().captures("ab").unwrap().text() == "a") or return;
+    let greedy = Regex.compile("a+").unwrap().find("aaa").unwrap();
+    #expect(greedy.text() == "aaa" and greedy.start() == 0 and greedy.end() == 3) or return;
+    #expect(Regex.compile("a{2,3}").unwrap().find("aaaa").unwrap().text() == "aaa") or return;
+
+    let repeated = Regex.compile("ab").unwrap();
+    #expect(repeated.find("zabab").unwrap().start() == 1) or return;
+    let mutable spans = List[String].new();
+    for match in repeated.find_all("abab") then {
+        spans.push(match.start().to_string() + ":" + match.end().to_string());
+    };
+    #expect(spans.count() == 2 and spans[0] == "0:2" and spans[1] == "2:4") or return;
+
+    let star_captures = Regex.compile("(ab)*").unwrap().captures("abab").unwrap();
+    #expect(star_captures.text() == "abab") or return;
+    #expect(star_captures.group(1).unwrap().text() == "ab") or return;
+    let alternative = Regex.compile("(a)|(b)").unwrap().captures("b").unwrap();
+    #expect(alternative.group(1).is_none()) or return;
+    #expect(alternative.group(2).unwrap().text() == "b") or return;
+
+    #expect(Regex.compile("[^a-c]+").unwrap().find("abcXYZ123").unwrap().text() == "XYZ123") or return;
+    #expect(Regex.compile("\\d+").unwrap().find("ab12cd").unwrap().text() == "12") or return;
+    let dot = Regex.compile(".").unwrap();
+    #expect(dot.matches("x") and not dot.matches("\n")) or return;
+    #expect(not Regex.compile("^abc").unwrap().matches("xabc")) or return;
+    #expect(Regex.compile("^abc").unwrap().matches("abcx")) or return;
+    #expect(not Regex.compile("abc$").unwrap().matches("abcx")) or return;
+    #expect(Regex.compile("abc$").unwrap().matches("xabc")) or return;
+
+    let email = Regex.compile("([a-z]+)([0-9]+)@([a-z]+)([0-9]+)\\.([a-z]+)").unwrap();
+    let email_capture = email.captures("x user42@host7.org y").unwrap();
+    #expect(email_capture.start() == 2 and email_capture.end() == 18) or return;
+    #expect(email_capture.group(1).unwrap().text() == "user") or return;
+    #expect(email_capture.group(2).unwrap().text() == "42") or return;
+    #expect(email_capture.group(5).unwrap().text() == "org") or return;
+
+    let mutable long_builder = StringBuilder.new();
+    let mutable i = 0;
+    while i < 64 then {
+        long_builder.push_string("a");
+        i += 1;
+    };
+    long_builder.push_string("b");
+    let long_match = Regex.compile("a*b").unwrap().find(long_builder.to_string()).unwrap();
+    #expect(long_match.start() == 0 and long_match.end() == 65) or return;
+
+    let stream = Regex.compile("(\\w)(\\d)").unwrap();
+    let mutable streamed = List[String].new();
+    for capture in stream.captures_all("a1 b2c3") then {
+        streamed.push(capture.group(1).unwrap().text() + capture.group(2).unwrap().text());
+    };
+    #expect(streamed.count() == 3) or return;
+    #expect(streamed[0] == "a1" and streamed[1] == "b2" and streamed[2] == "c3") or return;
+    return pass();
+};
+
+#test()
+let text_regex_word_boundaries(t: Test): Result[Void] = {
+    let _ = t;
+    let word = Regex.compile("\\bfoo\\b").unwrap();
+    #expect(word.find("foo").is_some()) or return;
+    #expect(word.find("a foo b").is_some()) or return;
+    #expect(word.find("foo-bar").is_some()) or return;
+    #expect(word.find("foobar").is_none()) or return;
+    #expect(word.find("barfoo").is_none()) or return;
+    #expect(word.find("_foo").is_none()) or return;
+    #expect(word.find("foo9").is_none()) or return;
+
+    let end_word = Regex.compile("foo\\b").unwrap();
+    #expect(end_word.find("foo").is_some()) or return;
+    #expect(end_word.find("fool").is_none()) or return;
+    let not_word = Regex.compile("\\Bfoo").unwrap();
+    #expect(not_word.find("barfoo").is_some()) or return;
+    #expect(not_word.find("foo").is_none()) or return;
+    #expect(not_word.find(" foo").is_none()) or return;
+
+    let after_a = Regex.compile("a\\b").unwrap();
+    #expect(after_a.find("a b").is_some()) or return;
+    #expect(after_a.find("ab").is_none()) or return;
+    #expect(Regex.compile("a\\bb").unwrap().find("a b").is_none()) or return;
+    #expect(
+        Regex.compile("\\bcat\\b").unwrap().replace_all("cat cats cat", with = "dog")
+            == "dog cats dog",
+    ) or return;
+
+    #expect(Regex.compile("^\\B").unwrap().find("ab").is_none()) or return;
+    #expect(Regex.compile("\\B$").unwrap().find("ab").is_none()) or return;
+    #expect(Regex.compile("\\B$").unwrap().find("ab ").is_some()) or return;
+    return pass();
+};
+
 #test(expect_panic = "'=' alignment not allowed in string format specifier")
 let text_string_equal_alignment_panic(t: Test): Result[Void] = {
     let _ = t;
