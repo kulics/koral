@@ -1,0 +1,194 @@
+using "std" { ... };
+using "std/io" { ... };
+using "std/os" { ... };
+using "std/testing" { ... };
+
+let unsafe foreign __koral_setenv(name: *UInt8, value: *UInt8): Int32;
+let unsafe foreign __koral_unsetenv(name: *UInt8): Int32;
+
+#test(timeout = 10s)
+let os_environment_raw_bytes(t: Test): Result[Void] = unsafe {
+    let _ = t;
+    let name_cs = CString.from_string("KORAL_RAW_PIN").unwrap();
+    // 非 UTF-8 探针字节（平台真形见文件头）。
+    let probe = List[UInt8].new();
+    if host_os().is_windows() then {
+        probe.push(UInt8(237)); // 0xED
+        probe.push(UInt8(160)); // 0xA0
+        probe.push(UInt8(128)); // 0x80  —— WTF-8 孤立代理项 U+D800
+    } else {
+        probe.push(UInt8(255));
+        probe.push(UInt8(254));
+    };
+    probe.push(UInt8(65));
+    let val_ptr = alloc_memory[UInt8](UInt(probe.count() + 1));
+    let mutable vi = 0;
+    while vi < probe.count() then {
+        init_memory(val_ptr + vi, probe[vi]);
+        vi += 1;
+    };
+    init_memory(val_ptr + probe.count(), UInt8(0));
+    let rc = __koral_setenv(name_cs.borrow_ptr(), val_ptr as *UInt8);
+    #expect(rc == 0, message = "raw setenv") or return;
+
+    // ── env_raw：字节保真单查 ─────────────────────────────────────────────
+    let cs = env_raw("KORAL_RAW_PIN").unwrap();
+    #expect(cs.count() == probe.count(), message = "raw value length") or return;
+    let vp = cs.borrow_ptr();
+    let mutable bytes_same = true;
+    let mutable bi = 0;
+    while bi < probe.count() then {
+        if vp[bi] != probe[bi] then {
+            bytes_same = false;
+        };
+        bi += 1;
+    };
+    #expect(bytes_same, message = "raw value bytes round-trip") or return;
+
+
+    // ── env：文本严格族视非 UTF-8 为不可用 ────────────────────────────────
+    #expect(env("KORAL_RAW_PIN").is_none(), message = "strict env hides non-UTF-8") or return;
+
+
+    // ── env_all_raw：NAME=VALUE 原形条目字节保真 ──────────────────────────
+    let name_len = name_cs.count();
+    let np = name_cs.borrow_ptr();
+    let mutable found = false;
+    for entry in env_all_raw() then {
+        let p = entry.borrow_ptr();
+        let mutable i = 0;
+        while i < entry.count() and p[i] != UInt8(61) then {
+            i += 1;
+        };
+        if i == name_len then {
+            let mutable same = true;
+            let mutable j = 0;
+            while j < name_len then {
+                if p[j] != np[j] then {
+                    same = false;
+                };
+                j += 1;
+            };
+            if same then {
+                #expect(entry.count() == name_len + 1 + probe.count(), message = "raw entry length",) or return;
+                let mutable value_same = true;
+                let mutable k = 0;
+                while k < probe.count() then {
+                    if p[name_len + 1 + k] != probe[k] then {
+                        value_same = false;
+                    };
+                    k += 1;
+                };
+                #expect(value_same, message = "raw entry value bytes") or return;
+                found = true;
+            };
+        };
+    };
+    #expect(found, message = "env_all_raw keeps the non-UTF-8 entry byte-faithful") or return;
+
+
+    // 清场。
+    let _ = __koral_unsetenv(name_cs.borrow_ptr());
+    dealloc_memory(val_ptr);
+    return pass();
+};
+
+#test(timeout = 10s, expect_panic = "env_all: environment entry is not valid UTF-8")
+let os_env_all_nonunicode_panics(t: Test): Result[Void] = unsafe {
+    let _ = t;
+    let name_cs = CString.from_string("KORAL_RAW_PANIC").unwrap();
+    let val_ptr = alloc_memory[UInt8](4);
+    if host_os().is_windows() then {
+        // WTF-8 孤立代理项 U+D800：Windows 环境里的「不是合法 UTF-8」。
+        init_memory(val_ptr, UInt8(237));
+        init_memory(val_ptr + 1, UInt8(160));
+        init_memory(val_ptr + 2, UInt8(128));
+        init_memory(val_ptr + 3, UInt8(0));
+    } else {
+        init_memory(val_ptr, UInt8(255));
+        init_memory(val_ptr + 1, UInt8(0));
+    };
+    let rc = __koral_setenv(name_cs.borrow_ptr(), val_ptr as *UInt8);
+    #expect(rc == 0, message = "raw setenv") or return;
+    let _ = env_all();
+    return never();
+};
+
+#test(timeout = 20s)
+let os_filesystem_symlink_behavior(t: Test): Result[Void] = {
+    if host_os().is_windows() then {
+        return skip("symlink behavior requires Unix fixture privileges");
+    };
+    let base = t.temp_dir() or return;
+    let bs = base.to_string();
+
+    // ========================================================================
+    // "link/../target.txt" resolves through the symlink's target directory.
+    // Lexical normalization would look for base/target.txt instead of
+    // base/real/target.txt.
+    // ========================================================================
+    create_dir_all(base.join("real/sub")).unwrap();
+    write_text_file(base.join("real/target.txt"), content = "hello").unwrap();
+    create_symlink(base.join("link"), to = "real/sub").unwrap();
+    let f = open_file(bs + "/link/../target.txt", OpenMode.Read());
+    when f in {
+        .Ok(file) then {
+            let info = file.info().unwrap();
+            #expect(info.file_size() == 5, message = "link/../target.txt stats the real file") or return;
+        },
+        .Error(e) then #expect(
+            false,
+            message = "link/../target.txt must open: " + e.message(),
+        ) or return,
+    };
+    #expect(file_info(bs + "/link/../target.txt").is_ok(), message = "file_info resolves through link") or return;
+
+    // ========================================================================
+    // create_dir_all over an existing regular file is an error, and an
+    // existing directory still counts as success.
+    // ========================================================================
+    write_text_file(base.join("afile"), content = "x").unwrap();
+    #expect(create_dir_all(base.join("afile")).is_error(), message = "create_dir_all over file") or return;
+    #expect(create_dir_all(base.join("afile/sub")).is_error(), message = "create_dir_all under file") or return;
+    #expect(create_dir_all(base.join("real")).is_ok(), message = "create_dir_all over dir") or return;
+
+    // ========================================================================
+    // remove_dir_all on a symlink to a directory removes ONLY the link.
+    // ========================================================================
+    create_dir_all(base.join("victim/inner")).unwrap();
+    write_text_file(base.join("victim/inner/keep.txt"), content = "keep").unwrap();
+    create_symlink(base.join("victim_link"), to = "victim").unwrap();
+    #expect(remove_dir_all(base.join("victim_link")).is_ok(), message = "remove_dir_all on link root") or return;
+    #expect(not path_exists(base.join("victim_link")), message = "link removed") or return;
+    #expect(path_exists(base.join("victim/inner/keep.txt")), message = "link target untouched") or return;
+
+    // ========================================================================
+    // read_symlink returns the stored target verbatim (relative stays relative).
+    // ========================================================================
+    create_symlink(base.join("victim/sym_t"), to = "inner/keep.txt").unwrap();
+    let target = read_symlink(base.join("victim/sym_t")).unwrap();
+    #expect(target.to_string() == "inner/keep.txt", message = "read_symlink verbatim") or return;
+
+    // ========================================================================
+    // walk_dir classifies and descends real subdirectories.
+    // ========================================================================
+    let mutable it = walk_dir(base.join("victim")).unwrap().iterator();
+    let mutable saw_keep = false;
+    let mutable saw_inner_dir = false;
+    let mutable saw_sym = false;
+    while it.next() is .Some(entry) then {
+        if entry.name() == "keep.txt" and entry.is_file() then {
+            saw_keep = true;
+        };
+        if entry.name() == "inner" and entry.is_dir() then {
+            saw_inner_dir = true;
+        };
+        if entry.name() == "sym_t" and entry.is_symlink() then {
+            saw_sym = true;
+        };
+    };
+    #expect(saw_keep and saw_inner_dir, message = "walk sees files and subdirectories") or return;
+    #expect(saw_sym, message = "walk classifies symlinks") or return;
+
+    return pass();
+};

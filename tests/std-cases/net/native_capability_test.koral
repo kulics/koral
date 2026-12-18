@@ -1,0 +1,201 @@
+using "std" { ... };
+using "std/async" { ... };
+using "std/io" { ... };
+using "std/ip" { ... };
+using "std/net" { ... };
+using "std/os" { ... };
+using "std/testing" { ... };
+
+let unsafe foreign __koral_socket_close(fd: Int64): Int32;
+
+#test(timeout = 10s)
+let net_lookup_host_public(t: Test): Result[Void] = {
+    let _ = t;
+    // 数字字面量（离线安全）。
+    let v4 = lookup_host("127.0.0.1", 8080).unwrap();
+    #expect(v4.count() >= 1, message = "literal resolves") or return;
+    #expect(v4.get(0).unwrap().port() == UInt16(8080), message = "port stamped") or return;
+    #expect(v4.get(0).unwrap().ip().to_string() == "127.0.0.1", message = "ip preserved") or return;
+    let bounded = try_lookup_host("127.0.0.1", 8080, timeout = 2s).unwrap();
+    when bounded in {
+        .Some(values) then #expect(values.count() >= 1, message = "bounded literal resolves") or return,
+        .None() then #expect(false, message = "bounded literal timed out") or return,
+    };
+    #expect(try_lookup_host("127.0.0.1", 8080, timeout = 0s - 1s).is_error(), message = "bounded lookup rejects negative timeout",) or return;
+    // 主机名走系统解析器（localhost 在任何机器都有 hosts 兜底）。
+    let local = lookup_host("localhost", 80).unwrap();
+    #expect(local.count() >= 1, message = "localhost resolves") or return;
+    let mutable saw_loopback = false;
+    for a in local then {
+        let ip = a.ip().to_string();
+        if ip == "127.0.0.1" or ip == "::1" then {
+            saw_loopback = true;
+        };
+    };
+    #expect(saw_loopback, message = "localhost is loopback") or return;
+    // 解析失败走 Error 不 panic。
+    when lookup_host("definitely-not-a-host.invalid", 80) in {
+        .Ok(_) then #expect(false, message = "bogus host must fail") or return,
+        .Error(e) then {
+            if e is se: SystemError then {
+                #expect(se.kind() is .NotFound(), message = "resolver miss maps to NotFound") or return;
+                #expect(se.operation() == "resolve host", message = "resolver operation is retained",) or return;
+                #expect(se.subject() == Option[String].Some("definitely-not-a-host.invalid"), message = "resolver subject is retained",) or return;
+            } else {
+                #expect(false, message = "lookup_host system failure must expose SystemError") or return;
+            };
+        },
+    };
+    return pass();
+};
+
+#test(timeout = 20s)
+let net_unix_socket_public(t: Test): Result[Void] = {
+    let dir = t.temp_dir() or return;
+
+    // bind over an existing file is an error -- the caller owns the file.
+    write_text_file(dir.join("stale.sock"), content = "x").unwrap();
+    when UnixSocketListener.bind(dir.join("stale.sock").to_string()) in {
+        .Ok(_) then #expect(false, message = "bind over an existing file should fail") or return,
+        .Error(_) then #expect(true, message = "existing file is a bind error") or return,
+    };
+
+    // Echo round trip: accept in a worker, connect + write + read in main.
+    let sock_path = dir.join("echo.sock").to_string();
+    let listener = UnixSocketListener.bind(sock_path).unwrap();
+    let server = spawn_parallel_task(
+        (): Result[Void] => {
+            let client = listener.accept().unwrap();
+            let mutable rbuf = make_bytes(64);
+            let n = client.read(into = rbuf).unwrap();
+            #expect(n > 0, message = "server read bytes") or return;
+            let written = client.write(from = rbuf[0..<n]).unwrap();
+            #expect(written == n, message = "server echoed all bytes") or return;
+            let _ = client.shutdown(Shutdown.Both());
+            return pass();
+        },
+    );
+
+    let client = UnixSocket.connect(sock_path).unwrap();
+    let wbuf = "hello unix".as_bytes();
+    let wn = client.write(from = wbuf).unwrap();
+    #expect(wn == wbuf.count(), message = "client wrote all bytes") or return;
+    let mutable rbuf2 = make_bytes(64);
+    let n2 = client.read(into = rbuf2).unwrap();
+    #expect(n2 == wn, message = "echo length matches") or return;
+    let got = String.from_bytes(rbuf2[0..<n2]).unwrap();
+    #expect(got == "hello unix", message = "echo payload round-trips") or return;
+    let _ = server.wait();
+
+    // connect to a path with no listener is an error.
+    when UnixSocket.connect(dir.join("absent.sock").to_string()) in {
+        .Ok(_) then #expect(false, message = "connect to absent path should fail") or return,
+        .Error(_) then #expect(true, message = "absent path is a connect error") or return,
+    };
+
+    // The accept deadline works on the Unix listener too.
+    let listener2 = UnixSocketListener.bind(dir.join("idle.sock").to_string()).unwrap();
+    #expect(listener2.accept_timeout().is_none(), message = "accept timeout starts unset") or return;
+    listener2.set_accept_timeout(Option[Duration].Some(100ms)).unwrap();
+    when listener2.accept() in {
+        .Ok(_) then #expect(false, message = "idle accept should time out") or return,
+        .Error(e) then #expect(e.message() == "operation timed out", message = "idle accept times out",) or return,
+    };
+    listener2.close().unwrap();
+    listener2.close().unwrap();
+
+    return pass();
+};
+
+#test(timeout = 15s)
+let net_socket_native_public(t: Test): Result[Void] = {
+    let _ = t;
+    if host_os().is_windows() then {
+        let address = Ipv6Addr.parse("fe80::1%13").unwrap();
+        let socket_address = SocketAddr.new(IpAddr.V6(address), 8080);
+        let round_trip = SocketAddr.from_sockaddr_bytes(
+            socket_address.to_sockaddr_bytes(),
+        ).unwrap();
+        let zone = when round_trip.ip() in {
+            .V6(ipv6) then ipv6.zone(),
+            .V4(_) then Option[String].None(),
+        };
+        #expect(zone == Option[String].Some("13"), message = "numeric zone round-trips") or return;
+    } else {
+        let mutable resolved = false;
+        for name in ["lo", "lo0", "en0"] then {
+            let address = Ipv6Addr.parse("fe80::1%" + name).unwrap();
+            let socket_address = SocketAddr.new(IpAddr.V6(address), 8080);
+            let round_trip = SocketAddr.from_sockaddr_bytes(
+                socket_address.to_sockaddr_bytes(),
+            ).unwrap();
+            let zone = when round_trip.ip() in {
+                .V6(ipv6) then ipv6.zone(),
+                .V4(_) then Option[String].None(),
+            };
+            if zone == Option[String].Some(name) then {
+                resolved = true;
+            };
+        };
+        #expect(resolved, message = "a platform interface name round-trips") or return;
+    };
+
+
+    let listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = spawn_parallel_task(() => listener.accept());
+    let client = TcpSocket.connect(address).unwrap();
+    let pair = server.wait().unwrap().unwrap();
+    let peer = pair.first;
+
+    let raw = client.socket_option(level = 6, option = 1).unwrap();
+    #expect(raw.count() >= 1, message = "raw option bytes are exposed") or return;
+    let off = make_bytes(4);
+    client.set_socket_option(level = 6, option = 1, value = off).unwrap();
+    #expect(client.socket_option(level = 6, option = 1).unwrap()[0] == 0, message = "raw option off") or return;
+    let on = make_bytes(4);
+    on[0] = 1;
+    client.set_socket_option(level = 6, option = 1, value = on).unwrap();
+    #expect(client.socket_option(level = 6, option = 1).unwrap()[0] != 0, message = "raw option on") or return;
+    when client.socket_option(level = 999999, option = 1) in {
+        .Ok(_) then #expect(false, message = "bogus option level rejected") or return,
+        .Error(_) then {},
+    };
+    peer.shutdown(Shutdown.Both()).unwrap();
+    client.shutdown(Shutdown.Both()).unwrap();
+    listener.close().unwrap();
+    return pass();
+};
+
+
+
+#test(timeout = 10s)
+let net_tcp_shutdown_reports_errors(t: Test): Result[Void] = {
+    let _ = t;
+    // ENOTCONN ("socket is not connected") is normalized to success inside
+    // shutdown; that path is only reachable on sockets that were never
+    // connected, which the public API cannot construct. What is observable:
+    // the normalization is narrow — genuine failures are still reported as
+    // errors instead of being swallowed.
+    let listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = spawn_parallel_task(
+        () => {
+            let pair = listener.accept().unwrap();
+            let _ = pair.first;
+        },
+    );
+    let client = TcpSocket.connect(addr.to_string()).unwrap();
+    let _ = server.wait();
+
+    // Close the fd behind the socket's back: shutdown now fails with EBADF.
+    let fd = client.fd();
+    let _ = unsafe {
+        __koral_socket_close(Int64(fd))
+    };
+    when client.shutdown(Shutdown.Both()) in {
+        .Ok(_) then #expect(false, message = "shutdown on a closed fd must report the error") or return,
+        .Error(_) then {},
+    };
+    return pass();
+};

@@ -1,0 +1,356 @@
+using "std" { ... };
+using "std/async" { ... };
+using "std/os" { ... };
+using "std/proc" { ... };
+using "std/sync" { AtomicBool };
+using "std/testing" { ... };
+
+private let proc_behavior_slow(): Command = if host_os().is_windows() then {
+    Command.new("ping").arg("-n").arg("30").arg("127.0.0.1")
+} else {
+    Command.new("sleep").arg("30")
+};
+
+private let proc_behavior_quick(): Command = if host_os().is_windows() then {
+    Command.new("cmd").arg("/d /c exit 0 & rem ")
+} else {
+    Command.new("true")
+};
+
+#test(timeout = 15s)
+let process_lifecycle_contract(t: Test): Result[Void] = {
+    let timed = proc_behavior_slow().with_timeout(Option[Duration].Some(200ms)).run_output();
+    when timed in {
+        .Ok(_) then return fail("run_output timeout must fire"),
+        .Error(error) then #expect(error.message().contains("timeout"), message = "run_output timeout is reported") or return,
+    };
+
+    let child = proc_behavior_quick().spawn() or return;
+    #expect(child.wait().unwrap().is_success(), message = "quick child succeeds") or return;
+    #expect(child.kill().is_ok(), message = "kill after reap is idempotent") or return;
+    #expect(child.terminate().is_ok(), message = "terminate after reap is idempotent") or return;
+
+    let detached = proc_behavior_slow().spawn() or return;
+    let detached_pid = detached.pid();
+    t.cleanup(
+        () => {
+            if is_process_alive(detached_pid) then {
+                let _ = kill_process(detached_pid);
+            };
+            return pass();
+        },
+    );
+    detached.detach();
+    when detached.wait() in {
+        .Ok(_) then return fail("wait after detach succeeded"),
+        .Error(error) then #expect(error.message().contains("already detached"), message = "detached wait names state") or return,
+    };
+    #expect(detached.kill().is_ok(), message = "kill after detach is idempotent") or return;
+    kill_process(detached_pid) or return;
+
+    let mutable dropped_pid = UInt32(0);
+    when proc_behavior_quick().spawn() in {
+        .Ok(process) then {
+            dropped_pid = process.pid();
+        },
+        .Error(error) then return fail("spawn dropped child failed: " + error.message()),
+    };
+    let mutable gone = false;
+    let mutable checks = 0;
+    while checks < 300 and not gone then {
+        gone = not is_process_alive(dropped_pid);
+        if not gone then { let _ = sleep(10ms); };
+        checks += 1;
+    };
+    #expect(gone, message = "dropped child is reaped") or return;
+    return pass();
+};
+
+#test(timeout = 10s)
+let find_program_does_not_search_cwd(t: Test): Result[Void] = {
+    let work = t.temp_dir() or return;
+    let name = if host_os().is_windows() then "koral_cwd_decoy.exe" else "koral_cwd_decoy.bin";
+    let decoy = work.join(name);
+    let source = find_program(if host_os().is_windows() then "cmd" else "sh").unwrap();
+    copy_file(source, to = decoy) or return;
+    if not host_os().is_windows() then { set_permissions(decoy, Permission.from_mode(0o755)) or return; };
+    let old_path = env("PATH") or else "";
+    t.cleanup(() => set_env("PATH", old_path));
+    let old_cwd = current_dir() or return;
+    t.cleanup(() => set_current_dir(old_cwd));
+    set_current_dir(work) or return;
+    set_env("PATH", ".") or return;
+    #expect(find_program(name).is_none(), message = "relative PATH does not create implicit CWD hit") or return;
+    if host_os().is_windows() then {
+        #expect(find_program(decoy.to_string()).is_some(), message = "explicit path still resolves") or return;
+    } else {
+        #expect(find_program("./" + name).is_some(), message = "explicit relative path still resolves") or return;
+    };
+    return pass();
+};
+
+#test(timeout = 45s)
+let proc_signal_public_api(t: Test): Result[Void] = {
+    let _ = t;
+    let terminate_number = Signal.Terminate().raw_number().unwrap();
+    #expect(Signal.from_raw(terminate_number) == Signal.Terminate(), message = "known raw number canonicalizes",) or return;
+    let raw = Signal.Raw(terminate_number);
+    #expect(raw.raw_number().unwrap() == terminate_number, message = "raw number round trip") or return;
+    #expect(raw.to_string() == "Raw(\(terminate_number))", message = "raw signal string") or return;
+    #expect(Signal.Raw(54321) == Signal.Raw(54321), message = "raw signal equality") or return;
+    #expect(Signal.from_raw(54321).to_string() == "Raw(54321)", message = "unknown raw number preserved",) or return;
+    match_err(
+        send_signal(Signal.Raw(2147483648), to = current_pid()),
+        "raw number out of ABI range",
+    ) or return;
+
+    if host_os().is_windows() then {
+        windows_shape() or return;
+    } else {
+        unix_shape() or return;
+    };
+    return pass();
+};
+
+let unix_shape(): Result[Void] = {
+    when receive_signals([Signal.User1(), Signal.User1()].to_frozen_list().as_slice()) in {
+        .Ok(_) then #expect(false, message = "duplicate signal subscription was accepted") or return,
+        .Error(_) then {},
+    };
+    for unsupported in [Signal.Kill(), Signal.Stop(), Signal.Pipe()] then {
+        when receive_signal(unsupported) in {
+            .Ok(_) then #expect(false, message = "uncatchable signal subscription was accepted") or return,
+            .Error(_) then {},
+        };
+    };
+
+    let receiver = receive_signal(Signal.User1()).unwrap();
+    #expect(receiver.try_recv(timeout = 10ms).unwrap().is_none(), message = "signal timeout") or return;
+    when receive_signal(Signal.Terminate()) in {
+        .Ok(_) then #expect(false, message = "second active signal receiver was accepted") or return,
+        .Error(_) then {},
+    };
+    match_ok(raise_signal(Signal.User1()), "raise subscribed user signal") or return;
+    #expect(receiver.try_recv(timeout = 0ms).unwrap().unwrap() == Signal.User1(), message = "strict nonblocking signal receive",) or return;
+    match_ok(raise_signal(Signal.User1()), "raise second user signal") or return;
+    #expect(receiver.recv().unwrap() == Signal.User1(), message = "received user signal") or return;
+    receiver.close();
+    receiver.close();
+    when receiver.try_recv(timeout = 1ms) in {
+        .Ok(_) then #expect(false, message = "closed signal receiver still reads") or return,
+        .Error(_) then {},
+    };
+
+    let replacement = receive_signal(Signal.User1()).unwrap();
+    replacement.close();
+
+    let cancel_started = AtomicBool.new(false);
+    let cancelled = spawn_parallel_task[Bool](
+        () => {
+            let receiver = receive_signal(Signal.User1()).unwrap();
+            cancel_started.store(true);
+            let outcome = receiver.recv();
+            receiver.close();
+            return when outcome in {
+                .Error(error) then cancellation_reason_from_error(error) is .Some(.Requested()),
+                .Ok(_) then false,
+            };
+        },
+    );
+    while not cancel_started.load() then {
+        let _ = sleep(1ms);
+    };
+    cancelled.cancel();
+    #expect(cancelled.wait().unwrap(), message = "signal receive preserves cancellation error") or return;
+
+    // SIGCONT is harmless to a running process: a real raise that must
+    // succeed on every Unix build.
+    match_ok(raise_signal(.Continue()), "raise continue") or return;
+
+    // A named signal sent to a running child succeeds (again CONT).
+    let child = Command.new("sleep").arg("2").spawn() or let e in {
+        return fail("spawn failed: \(e.message())");
+    };
+    match_ok(child.send_signal(.Continue()), "send continue") or return;
+    let continue_number = Signal.Continue().raw_number().unwrap();
+    match_ok(
+        send_signal(Signal.Raw(continue_number), to = child.pid()),
+        "send raw continue",
+    ) or return;
+
+    // The child shares the caller's process group, so the group send
+    // refuses rather than signalling the caller's own group.
+    match_err(child.send_signal_group(.Kill()), "group refuses own group") or return;
+
+    // Two-phase guard: a reaped handle reports Ok without touching the OS.
+    let done = child.wait() or let e in {
+        return fail("wait failed: \(e.message())");
+    };
+    #expect(done.is_success(), message = "sleep exited cleanly") or return;
+    match_ok(child.send_signal(.Terminate()), "reaped handle is Ok") or return;
+
+    let signaled = Command.new("sleep").arg("30").spawn() or let e in {
+        return fail("spawn failed: \(e.message())");
+    };
+    match_ok(signaled.kill(), "kill child") or return;
+    let killed = signaled.wait() or let e in {
+        return fail("wait failed: \(e.message())");
+    };
+    when killed.signal() in {
+        .Some(sig) then #expect(sig == Signal.Kill(), message = "exit status names kill") or return,
+        .None() then #expect(false, message = "killed child should report a signal") or return,
+    };
+    #expect(killed.to_string() == "ExitStatus(signal=Kill)", message = "signal status string") or return;
+    return pass();
+};
+
+let windows_shape(): Result[Void] = {
+    let receiver = receive_signals(
+        [Signal.Interrupt(), Signal.Terminate()].to_frozen_list().as_slice(),
+    ).unwrap();
+    #expect(receiver.try_recv(timeout = 10ms).unwrap().is_none(), message = "Windows multi-signal receive timeout",) or return;
+    #expect(receiver.try_recv(timeout = 0ms).unwrap().is_none(), message = "Windows no-block timeout") or return;
+    receiver.close();
+
+    let terminal_receiver = receive_signal(Signal.Terminate()).unwrap();
+    terminal_receiver.close();
+
+    // Windows has no Unix signals: raise and any send on an unsupported slot
+    // must report Error (the documented contract) -- the platform check runs
+    // before the OS, so these hold regardless of the child's state.
+    match_err(raise_signal(.Continue()), "raise unsupported") or return;
+    let child = Command.new("cmd").arg("/c exit 0 & rem ").spawn() or let e in {
+        return fail("spawn failed: \(e.message())");
+    };
+    match_err(child.send_signal(.Continue()), "send unsupported") or return;
+    match_err(child.send_signal_group(.Kill()), "group unsupported") or return;
+
+    // The two-phase guard is platform-independent, and Terminate IS a
+    // supported slot on Windows (process termination): a reaped handle
+    // reports Ok without touching the OS.
+    let done = child.wait() or let e in {
+        return fail("wait failed: \(e.message())");
+    };
+    #expect(done.is_success(), message = "cmd exited cleanly") or return;
+    match_ok(child.send_signal(.Terminate()), "reaped handle is Ok") or return;
+    return pass();
+};
+
+let match_ok(r: Result[Void], label: String): Result[Void] = {
+    when r in {
+        .Ok(_) then {},
+        .Error(e) then {
+            return fail("\(label): expected Ok, got \(e.message())");
+        },
+    };
+    return pass();
+};
+
+let match_err(r: Result[Void], label: String): Result[Void] = {
+    when r in {
+        .Ok(_) then {
+            return fail("\(label): expected Error, got Ok");
+        },
+        .Error(_) then {},
+    };
+    return pass();
+};
+
+let proc_tree_wait_for_text(path: String): String = {
+    let mutable i = 0;
+    while i < 1000 then {
+        when read_text_file(path) in {
+            .Ok(text) then {
+                if not text.trim_ascii().is_empty() then {
+                    return text.trim_ascii();
+                };
+            },
+            .Error(_) then {},
+        };
+        let _ = sleep(10ms);
+        i += 1;
+    };
+    return "";
+};
+
+let proc_tree_wait_for_death(pid: UInt32): Bool = {
+    let mutable i = 0;
+    while i < 1000 then {
+        if not is_process_alive(pid) then {
+            return true;
+        };
+        let _ = sleep(10ms);
+        i += 1;
+    };
+    return false;
+};
+
+#test(timeout = 45s)
+let proc_tree_behavior(t: Test): Result[Void] = {
+    let _ = t;
+    // ── child SIGPIPE disposition ──────────────────────────────────────────
+    if host_os().is_windows() then {
+        // No SIGPIPE on Windows; the disposition question is POSIX-only.
+        // Windows has no SIGPIPE disposition to pin.
+    } else {
+        let mutable targs = List[String].new();
+        targs.push("-c");
+        targs.push("trap -p PIPE");
+        when run_command_output("sh", targs) in {
+            .Ok(out) then {
+                // `trap -p PIPE` prints nothing when the disposition is the
+                // default, and `trap -- '' PIPE` when it is inherited-ignored.
+                #expect(out.stdout_text_lossy().trim_ascii().is_empty(), message = "child SIGPIPE must be SIG_DFL, got: \(out.stdout_text_lossy().trim_ascii())",) or return;
+            },
+            .Error(e) then {
+                #expect(false, message = "trap probe failed: \(e.message())") or return;
+            },
+        };
+
+    };
+
+    // ── kill reaches the root ──────────────────────────────────────────────
+    let root_proc = if host_os().is_windows() then {
+        Command.new("ping").arg("-n").arg("30").arg("127.0.0.1").spawn()
+    } else {
+        Command.new("sh").arg("-c").arg("sleep 30").spawn()
+    };
+    let proc = root_proc.unwrap();
+    let root_pid = proc.pid();
+    proc.kill().unwrap();
+    let _ = proc.wait();
+    #expect(proc_tree_wait_for_death(root_pid), message = "kill must kill the root") or return;
+
+
+    // ── 孙进程不杀（契约钉） ────────────────────────────────────────────────
+    if host_os().is_windows() then {
+        // Child pids are not observable through cmd; the root pin above
+        // covers the Windows kill shape.
+
+    } else {
+        // sh stays alive while its `sleep` child runs -- a two-level tree.
+        // The grandchild's pid goes to a file (the runner's stdout may be
+        // anything). Root kill leaves the grandchild ALIVE (documented), so
+        // the test tears it down explicitly afterwards.
+        let gpid_path = t.temp_dir().unwrap().join("proc_tree_pin_gpid.txt").to_string();
+        let _ = remove_file(gpid_path);
+        let mutable sargs = List[String].new();
+        sargs.push("-c");
+        sargs.push("sleep 30 & echo $! > \(gpid_path); wait");
+        let child = Command.new("sh").args(sargs).spawn().unwrap();
+        let child_pid = child.pid();
+        let gpid_text = proc_tree_wait_for_text(gpid_path);
+        #expect(not gpid_text.is_empty(), message = "grandchild pid file must appear") or return;
+        let gpid = UInt32(Int.parse(gpid_text).unwrap());
+        child.kill().unwrap();
+        let _ = child.wait();
+        #expect(proc_tree_wait_for_death(child_pid), message = "kill must kill the child") or return;
+        // 契约：根死不连坐孙进程。
+        #expect(is_process_alive(gpid), message = "grandchild must survive the root kill") or return;
+        let _ = kill_process(gpid);
+        let _ = proc_tree_wait_for_death(gpid);
+        let _ = remove_file(gpid_path);
+
+    };
+    return pass();
+};

@@ -1,0 +1,277 @@
+using "std" { ... };
+using "std/http" { ... };
+using "std/io" { Reader, Writer, IoError };
+using "std/tls" { TlsClientConfig };
+using "std/testing" { ... };
+using "std/url" { Url };
+
+private type mutable HttpApiCountingReader(mutable remaining: Int);
+
+given HttpApiCountingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.remaining == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let amount = min(into.count(), self.remaining);
+        for index in 0..<amount then {
+            into[index] = UInt8(97 + index % 26);
+        };
+        self.remaining -= amount;
+        return Result[Int].Ok(amount);
+    };
+};
+
+private let assert_http_api_error(result: Result[HttpResponse], operation: String): Result[Void] = {
+    when result in {
+        .Ok(_) then #expect(false, message = operation + ": unexpectedly accepted") or return,
+        .Error(error) then {
+            if error is concrete: HttpError then {
+                let _ = concrete.kind();
+            } else {
+                #expect(false, message = operation + ": concrete HTTP error missing") or return;
+            };
+        },
+    };
+    return pass();
+};
+
+#test(timeout = 10s)
+let http_public_client_api(t: Test): Result[Void] = {
+    let _ = t;
+    let method = HttpMethod.parse("PROPFIND").unwrap();
+    #expect(method.to_string() == "PROPFIND", message = "extension method") or return;
+    #expect(method.kind() is .Extension(), message = "extension method kind") or return;
+    #expect(method.extension() == Option[String].Some("PROPFIND"), message = "extension method value",) or return;
+    #expect(HttpMethod.parse("bad method").is_error(), message = "invalid method token") or return;
+    #expect(HttpMethod.parse("get").unwrap().to_string() == "get", message = "method case retained") or return;
+
+    let status = HttpStatus.new(UInt16(418)).unwrap();
+    #expect(status.code() == UInt16(418), message = "status code") or return;
+    #expect(status.is_client_error(), message = "status class") or return;
+    #expect(HttpStatus.new(UInt16(99)).is_error(), message = "invalid status") or return;
+
+    let headers = HttpHeaders.new();
+    headers.append("X-Test", "one").unwrap();
+    headers.append("x-test", "two").unwrap();
+    #expect(headers.get("X-TEST").unwrap() == "one", message = "first header occurrence") or return;
+    #expect(headers.get_all("x-test").count() == 2, message = "ordered values") or return;
+    #expect(headers.set("Bad Name", "x").is_error(), message = "invalid field name") or return;
+    #expect(headers.append("Good", "a\r\nb").is_error(), message = "header injection") or return;
+    #expect(headers.append("Control", "a\u{0000}b").is_error(), message = "NUL header") or return;
+    #expect(headers.append("Control", "a\u{007f}b").is_error(), message = "DEL header") or return;
+    #expect(headers.append("Control", "€").is_error(), message = "non-Latin-1 header") or return;
+    headers.append("Obs-Text", "\u{0080}").unwrap();
+    headers.append("Obs-Text", "\u{00ff}").unwrap();
+    #expect(headers.get_all("Obs-Text").count() == 2, message = "Latin-1 obs-text accepted") or return;
+    headers.remove("X-test");
+    #expect(not headers.contains("x-test"), message = "case-insensitive remove") or return;
+
+    let owned_bytes = "abc".to_list();
+    let bytes_body = owned_bytes.borrow_slice((bytes) => HttpBody.from_bytes(bytes));
+    owned_bytes[0] = UInt8(122);
+    #expect(bytes_body.content_length().unwrap() == 3, message = "byte body length") or return;
+    #expect(String.from_bytes_lossy(bytes_body.read_all_limited(max_bytes = 3).unwrap()) == "abc", message = "borrowed bytes copied",) or return;
+    #expect(HttpBody.from_string("").read_all_limited(max_bytes = 0).unwrap().is_empty(), message = "zero-byte limit permits exact EOF",) or return;
+    let replay_source = HttpBody.from_string("replay");
+    #expect(replay_source.is_replayable(), message = "memory body replayable") or return;
+    #expect(replay_source.read_all_limited(max_bytes = 8).unwrap().count() == 6, message = "consume body",) or return;
+    #expect(replay_source.replay().unwrap().read_all_limited(max_bytes = 8).unwrap().count() == 6, message = "replay consumed memory body",) or return;
+    #expect(HttpBody.from_reader(HttpApiCountingReader(1), content_length = Option[Int].Some(1)).replay(
+        ).is_error(), message = "reader body is not replayable",) or return;
+    when HttpBody.from_string("abcd").read_all_limited(max_bytes = 3) in {
+        .Error(error) then #expect(error.message().contains("3 bytes"), message = "reader byte-limit error",) or return,
+        .Ok(_) then #expect(false, message = "reader byte limit") or return,
+    };
+
+    let stream_body = HttpBody.from_reader(
+        HttpApiCountingReader(9),
+        content_length = Option[Int].Some(9),
+    );
+    #expect(stream_body.read_all_limited(max_bytes = 9).unwrap().count() == 9, message = "generic reader",) or return;
+
+    let url = Url.parse("http://example.test/a").unwrap();
+    let request = HttpRequest.new(HttpMethod.get(), url);
+    request.set_header("X-Test", "value").unwrap();
+    #expect(request.headers().get("X-Test").unwrap() == "value", message = "request header wrapper") or return;
+    request.with_body(HttpBody.from_string("x"));
+    let response = HttpResponse.new(HttpStatus.new(UInt16(204)).unwrap());
+    #expect(response.status().code() == UInt16(204), message = "response status") or return;
+    response.set_header("X", "y").unwrap();
+    #expect(response.headers().get("X").unwrap() == "y", message = "response header wrapper") or return;
+    response.with_body(HttpBody.from_string("ignored"));
+    #expect(HttpResponse.not_found().status().code() == UInt16(404), message = "404 factory") or return;
+    let redirect = HttpResponse.redirect("/next", HttpStatus.new(UInt16(302)).unwrap()).unwrap(
+    );
+    #expect(redirect.headers().get("Location").unwrap() == "/next", message = "redirect factory") or return;
+    #expect(HttpResponse.redirect("/next", HttpStatus.new(UInt16(200)).unwrap()).is_error(), message = "redirect status validation",) or return;
+    #expect(String.from_bytes_lossy(
+        HttpResponse.not_found(detail = "missing").body().read_all_limited(
+            max_bytes = 16,
+            ).unwrap(),
+        ) == "missing", message = "not-found detail",) or return;
+    #expect(HttpResponse.error(HttpStatus.new(UInt16(500)).unwrap(), "failed").headers().get(
+            "X-Content-Type-Options",
+        ).unwrap() == "nosniff", message = "safe error headers",) or return;
+
+    let client = HttpClient.from_config(
+        HttpClientConfig.new().with_connect_timeout(1s).with_request_timeout(2s).with_max_idle_connections_per_host(
+            1,
+        ).with_max_response_header_bytes(1024).with_max_response_header_count(16).with_max_response_body_bytes(
+            1024,
+        ),
+    );
+    client.close_idle();
+    let redirect_policy = HttpRedirectPolicy.same_origin(max_redirects = 3).unwrap();
+    #expect(redirect_policy.max_redirects() == 3, message = "redirect policy limit") or return;
+    #expect(redirect_policy.kind() is .SameOrigin(), message = "redirect policy kind") or return;
+    #expect(not redirect_policy.allows_https_to_http(), message = "same-origin downgrade") or return;
+    #expect(HttpRedirectPolicy.cross_origin(max_redirects = 3, allow_https_to_http = true).unwrap(
+        ).max_redirects() == 3, message = "cross-origin policy limit",) or return;
+    #expect(HttpRedirectPolicy.same_origin(max_redirects = -1).is_error(), message = "negative redirect limit",) or return;
+    #expect(HttpRedirectPolicy.cross_origin(max_redirects = 1).unwrap().max_redirects() == 1, message = "canonical redirect policy name",) or return;
+    #expect(HttpRedirectPolicy.cross_origin(allow_https_to_http = true).unwrap(
+        ).allows_https_to_http(), message = "cross-origin downgrade policy",) or return;
+    let jar = CookieJar.new(max_cookies = 2, max_cookies_per_domain = 1);
+    let cookie_url = Url.parse("https://example.test/account/login").unwrap();
+    jar.store(
+        cookie_url,
+        SetCookie.parse(
+            "sid=one; Domain=example.test; Path=/account; Secure; HttpOnly; SameSite=Lax",
+        ).unwrap(),
+    ).unwrap();
+    #expect(jar.cookie_header(
+            Url.parse("https://sub.example.test/account/profile").unwrap(),
+        ).unwrap() == "sid=one", message = "domain path secure cookie",) or return;
+    #expect(jar.cookie_header(Url.parse("http://example.test/account/profile").unwrap()).is_none(
+        ), message = "secure cookie omitted from HTTP",) or return;
+    jar.cookie_header(
+        Url.parse("https://example.test/account/profile").unwrap(),
+        site_url = Option[Url].Some(
+            Url.parse("https://example.test/account/home").unwrap(),
+        ),
+    ).unwrap();
+    jar.store(cookie_url, SetCookie.parse("ephemeral=yes; Max-Age=0; Path=/").unwrap()).unwrap(
+    );
+    #expect(jar.count() == 1, message = "expired cookie removed") or return;
+    let bounded = CookieJar.new(max_cookies = 1);
+    bounded.store(cookie_url, SetCookie.parse("one=1; Path=/").unwrap()).unwrap();
+    bounded.store(cookie_url, SetCookie.parse("two=2; Path=/").unwrap()).unwrap();
+    #expect(bounded.cookie_header(cookie_url).unwrap() == "two=2", message = "cookie jar evicts oldest entry",) or return;
+    let quoted_jar = CookieJar.new();
+    quoted_jar.store(
+        cookie_url,
+        SetCookie.parse(
+            "special=\"a; b\\\\c\\\"d\"; Path=/account; Secure; HttpOnly; SameSite=Lax",
+        ).unwrap(),
+    ).unwrap();
+    let quoted_header = quoted_jar.cookie_header(cookie_url).unwrap();
+    #expect(quoted_header == "special=\"a; b\\\\c\\\"d\"", message = "cookie jar safely escapes decoded Set-Cookie values",) or return;
+    let round_trip = Cookie.parse_header(quoted_header).unwrap();
+    #expect(round_trip.count() == 1, message = "escaped semicolon remains one cookie") or return;
+    #expect(round_trip[0].value() == "a; b\\c\"d", message = "Cookie header value round trip") or return;
+    #expect(round_trip[0].to_string() == quoted_header, message = "Cookie serialization is canonical and reversible",) or return;
+    let strict = CookieJar.new();
+    strict.store(
+        cookie_url,
+        SetCookie.parse("strict=yes; Path=/; SameSite=Strict").unwrap(),
+    ).unwrap();
+    #expect(strict.cookie_header(
+            cookie_url,
+            site_url = Option[Url].Some(Url.parse("https://other.test/").unwrap()),
+        ).is_none(), message = "SameSite uses site_url",) or return;
+    let cookie_headers = HttpHeaders.new();
+    cookie_headers.append("Set-Cookie", "from_headers=yes; Path=/").unwrap();
+    strict.store_from_headers(cookie_url, cookie_headers);
+    let strict_header = strict.cookie_header(cookie_url).unwrap();
+    #expect(strict_header.contains("strict=yes"), message = "strict cookie retained") or return;
+    #expect(strict_header.contains("from_headers=yes"), message = "store_from_headers") or return;
+    let cookie_response = HttpResponse.new(HttpStatus.new(UInt16(200)).unwrap());
+    cookie_response.set_header("Set-Cookie", "from_response=yes; Path=/").unwrap();
+    strict.store_from_response(cookie_url, cookie_response);
+    #expect(strict.cookie_header(cookie_url).unwrap().contains("from_response=yes"), message = "store_from_response",) or return;
+    let proxy = HttpProxyConfig.new(
+        Url.parse("http://proxy.test:8080").unwrap(),
+        auth = Option[HttpProxyAuth].Some(HttpProxyAuth.basic("user", "pass")),
+    ).unwrap().with_tls_config(TlsClientConfig.new()).with_bypass_host(".example.test").unwrap(
+    );
+    let replaced = proxy.with_bypass_hosts(
+        ["example.test", ".internal.test"].to_frozen_list().as_slice(),
+    ).unwrap();
+    #expect(replaced.url() == proxy.url(), message = "proxy bypass replacement") or return;
+    #expect(HttpProxyConfig.new(Url.parse("ftp://proxy.test:8080").unwrap()).is_error(), message = "proxy scheme validation",) or return;
+    #expect(HttpProxyConfig.new(Url.parse("http://proxy.test/path").unwrap()).is_error(), message = "proxy endpoint path validation",) or return;
+    #expect(HttpProxyAuth.bearer("bad token").is_error(), message = "proxy bearer validation") or return;
+    let bearer = HttpProxyAuth.bearer("token+").unwrap();
+    #expect(bearer.kind() is .Bearer(), message = "proxy auth kind") or return;
+    #expect(bearer.token() == Option[String].Some("token+"), message = "proxy auth token") or return;
+    #expect(proxy.with_bypass_host("").is_error(), message = "proxy bypass validation") or return;
+    let configured = HttpClientConfig.new().with_redirect_policy(redirect_policy).with_cookie_jar(
+        jar,
+    ).with_proxy(proxy);
+    HttpClient.from_config(configured).close_idle();
+
+    let _ = IoError.timed_out();
+    let _ = HttpErrorKind.Protocol();
+    let _ = HttpErrorKind.Redirect();
+    let _ = HttpErrorKind.Proxy();
+    let _ = HttpErrorKind.ProxyAuth();
+    return pass();
+};
+
+#test(timeout = 10s, expect_panic = "HTTP body content length cannot be negative")
+let http_body_reader_negative_content_length_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = HttpBody.from_reader(HttpApiCountingReader(0), content_length = Option[Int].Some(-1));
+    return never();
+};
+
+#test(timeout = 10s, expect_panic = "cookie jar capacity must be positive")
+let http_cookie_jar_negative_capacity_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = CookieJar.new(max_cookies = -1);
+    return never();
+};
+
+#test(timeout = 10s, expect_panic = "HTTP decoded byte limit cannot be negative")
+let http_decompression_negative_limit_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = HttpDecompressionConfig.new(max_decoded_bytes = -1);
+    return never();
+};
+
+#test(timeout = 10s, expect_panic = "HTTP request body already set")
+let http_request_duplicate_body_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let request = HttpRequest.new(HttpMethod.get(), Url.parse("http://example.test/").unwrap());
+    request.with_body(HttpBody.from_string("one"));
+    request.with_body(HttpBody.from_string("two"));
+    return never();
+};
+
+#test(timeout = 10s, expect_panic = "HTTP server worker thread count must be positive")
+let http_server_zero_workers_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = HttpServerConfig.new().with_worker_threads(0);
+    return never();
+};
+
+#test(timeout = 10s, expect_panic = "HTTP server task queue capacity must be positive")
+let http_server_zero_queue_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = HttpServerConfig.new().with_task_queue_capacity(0);
+    return never();
+};
+
+#test(timeout = 10s, expect_panic = "HTTP server connection limit must be positive")
+let http_server_zero_connections_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = HttpServerConfig.new().with_max_connections(0);
+    return never();
+};
+
+#test(timeout = 10s, expect_panic = "HTTP server listen backlog must be positive")
+let http_server_zero_backlog_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = HttpServerConfig.new().with_listen_backlog(0);
+    return never();
+};
