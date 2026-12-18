@@ -225,11 +225,12 @@ Test builds also expose the `test` atom. It is `true` only for the target module
 
 ### Tests and Assertions
 
-Declare a test at module scope with `#test`. A test receives one `Test` context and
+Declare a test at module scope with `#test()`. A test receives one `Test` context and
 returns `Result[Void]`:
 
 ```koral
-#test let parses_empty_input(t: Test): Result[Void] = {
+#test()
+let parses_empty_input(t: Test): Result[Void] = {
     t.log("checking the empty case");
     #expect(parse("") == List[Int].new()) or return;
     return pass();

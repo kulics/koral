@@ -1,6 +1,6 @@
 # Koral tests
 
-Koral tests are declared with `#test` and run with either the package tool or the
+Koral tests are declared with `#test()` and run with either the package tool or the
 compiler:
 
 ```bash
@@ -14,7 +14,8 @@ koralc test tests/example_test.koral --std-config std/koral.json
 ```koral
 using "std/testing" { ... };
 
-#test let adds_numbers(t: Test): Result[Void] = {
+#test()
+let adds_numbers(t: Test): Result[Void] = {
     let _ = t;
     #expect(1 + 1 == 2) or return;
     #expect("koral".count() == 5, message = "wrong length") or return;
@@ -87,7 +88,7 @@ Code imported only by test builds can live in:
 };
 ```
 
-Production builds remove `#test` declarations and select the non-test
+Production builds remove `#test(...)` declarations and select the non-test
 `#if test` branch, when present.
 
 For a package, reserve manifest module key `"test"` for the conventional test

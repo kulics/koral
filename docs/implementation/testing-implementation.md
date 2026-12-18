@@ -18,7 +18,7 @@ cleanup、subtest 与 temporary directory。
 
 Swift compiler 和 self-hosted compiler 都实现：
 
-- `#test let ...`、`#test(timeout = 5s)`；
+- `#test()`、`#test(timeout = 5s)`；
 - `#test(expect_panic = "message")`、`#test(expect_exit = 7)`；
 - `#if test`；
 - `#expect(condition, message = ...)`。

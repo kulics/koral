@@ -41,7 +41,8 @@ extension Parser {
 
   private func parseTestMetadata() throws -> TestMetadata {
     guard currentToken === .leftParen else {
-      return TestMetadata()
+      throw ParserError.rejectedConstruct(
+        span: currentSpan, message: "expected '(' after '#test'")
     }
     try match(.leftParen)
     var timeoutNanoseconds: Int64?

@@ -1067,6 +1067,15 @@ for compiler_name in seed bootstrap; do
   fi
   grep -q 'expect_panic message cannot be empty' "$out_dir/bad-test-metadata.err"
 
+  if "$compiler" test tests/testing-cases/missing_test_parentheses.koral \
+      --std-config std/koral.json \
+      -o "$out_dir/missing-test-parentheses" \
+      > "$out_dir/missing-test-parentheses.out" 2> "$out_dir/missing-test-parentheses.err"; then
+    echo "testing pin failed: bare #test unexpectedly compiled ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q "expected '(' after" "$out_dir/missing-test-parentheses.err"
+
   if "$compiler" test tests/testing-cases/cleanup_failure.koral \
       --std-config std/koral.json \
       -o "$out_dir/cleanup-failure" \

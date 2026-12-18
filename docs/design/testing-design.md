@@ -15,7 +15,7 @@
 
 Koral 首版测试能力由五层组成：
 
-1. `#test` 声明一个顶层测试函数；
+1. `#test()` 声明一个顶层测试函数；
 2. `#if test` 保留只在测试构建中需要的 helper、fixture 和 import；
 3. `#expect` 在失败时生成带源码位置的类型化 `Result[Void]`；
 4. `std/testing` 提供 `Test` 上下文以及 pass/fail/skip/never；
@@ -64,12 +64,13 @@ sample 的领域逻辑。
 
 ## 测试声明
 
-### `#test`
+### `#test()`
 
-`#test` 修饰一个顶层普通函数：
+`#test()` 修饰一个顶层普通函数：
 
 ```koral
-#test let add_positive(t: Test): Result[Void] = {
+#test()
+let add_positive(t: Test): Result[Void] = {
     #expect(1 + 1 == 2) or return;
     return pass();
 };
@@ -188,7 +189,8 @@ return 传播。它不会继续累积同一个测试内的多个 failure。
     };
 };
 
-#test let pair_test(t: Test): Result[Void] = {
+#test()
+let pair_test(t: Test): Result[Void] = {
     return check_pair(Pair(1, 2));
 };
 ```

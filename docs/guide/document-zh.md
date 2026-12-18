@@ -225,11 +225,12 @@ let main(): Void = println("Hello, world!");
 
 ### 测试与断言
 
-测试在模块作用域用 `#test` 声明，接收一个 `Test` 上下文并返回
+测试在模块作用域用 `#test()` 声明，接收一个 `Test` 上下文并返回
 `Result[Void]`：
 
 ```koral
-#test let parses_empty_input(t: Test): Result[Void] = {
+#test()
+let parses_empty_input(t: Test): Result[Void] = {
     t.log("checking the empty case");
     #expect(parse("") == List[Int].new()) or return;
     return pass();
