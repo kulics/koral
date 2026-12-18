@@ -1,0 +1,286 @@
+using "std" { ... };
+using "std/text" { ... };
+using "std/testing" { ... };
+
+#test()
+let iterator_adapters(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1, 2, 3, 4, 5];
+
+    #expect(values.map((x) => x * 2) == [2, 4, 6, 8, 10]) or return;
+    #expect(values.lazy().filter((x) => x > 2).to_list() == [3, 4, 5]) or return;
+    #expect(values.lazy().map((x) => x * 2).to_list() == [2, 4, 6, 8, 10]) or return;
+    #expect(
+        values.lazy().filter((x) => x > 1).map((x) => x * 10).to_list()
+            == [20, 30, 40, 50],
+    ) or return;
+    #expect(values.lazy().take(3).to_list() == [1, 2, 3]) or return;
+    #expect(values.lazy().skip(2).to_list() == [3, 4, 5]) or return;
+    #expect(values.lazy().step_by(2).to_list() == [1, 3, 5]) or return;
+    #expect(values.lazy().take_while((x) => x < 4).to_list() == [1, 2, 3]) or return;
+    #expect(values.lazy().skip_while((x) => x < 3).to_list() == [3, 4, 5]) or return;
+    #expect([1, 2, 3].lazy().intersperse(0).to_list() == [1, 0, 2, 0, 3]) or return;
+
+    let indexed = values.lazy().enumerate().to_list();
+    #expect(indexed.count() == 5) or return;
+    #expect(indexed[0] == Pair(0, 1)) or return;
+    #expect(indexed[4] == Pair(4, 5)) or return;
+
+    let inspected = Cell[Int](0);
+    let peeked = values.lazy().inspect((x) => {
+        inspected.value += x;
+    }).to_list();
+    #expect(peeked == values) or return;
+    #expect(inspected.value == 15) or return;
+    return pass();
+};
+
+#test()
+let iterator_terminal_queries(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1, 2, 3, 4, 5];
+
+    #expect(values.lazy().count() == 5) or return;
+    #expect(values.lazy().first() == Option[Int].Some(1)) or return;
+    #expect(values.lazy().last() == Option[Int].Some(5)) or return;
+    #expect(values.lazy().nth(2) == Option[Int].Some(3)) or return;
+    #expect(values.lazy().nth(9).is_none()) or return;
+    #expect(values.lazy().any((x) => x > 3)) or return;
+    #expect(values.lazy().all((x) => x > 0)) or return;
+    #expect(not values.lazy().any((x) => x > 10)) or return;
+    #expect(values.lazy().join_to_string(", ") == "1, 2, 3, 4, 5") or return;
+    #expect(values.lazy().position((x) => x == 3) == Option[Int].Some(2)) or return;
+    #expect(values.lazy().max() == Option[Int].Some(5)) or return;
+    #expect(values.lazy().min() == Option[Int].Some(1)) or return;
+    #expect(values.lazy().contains(2)) or return;
+    #expect(not values.lazy().contains(99)) or return;
+
+    let empty = List[Int].new();
+    #expect(empty.is_empty()) or return;
+    #expect(empty.lazy().is_empty()) or return;
+    #expect(empty.lazy().filter((x) => x > 0).is_empty()) or return;
+    #expect(values.lazy().fold(0, (acc, x) => acc + x) == 15) or return;
+    #expect(values.lazy().reduce((acc, x) => acc + x) == Option[Int].Some(15)) or return;
+    return pass();
+};
+
+#test()
+let iterator_aggregations(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1, 2, 3, 4, 5];
+    #expect(values.lazy().sum() == 15) or return;
+    #expect(values.lazy().product() == 120) or return;
+    #expect(values.lazy().average() == Option[Int].Some(3)) or return;
+    #expect(List[Int].new().lazy().average().is_none()) or return;
+    return pass();
+};
+
+#test()
+let iterator_collects_are_value_semantic(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [3, 1, 2, 1];
+    let view = values.lazy().filter((x) => x > 1);
+
+    #expect(not view.is_empty()) or return;
+    #expect(not view.is_empty()) or return;
+    #expect(view.count() == 2 and view.count() == 2) or return;
+    #expect(view.to_list() == [3, 2]) or return;
+    #expect(values.lazy().count() == 4) or return;
+
+    let mapped = view.map((x) => x * 10);
+    #expect(mapped.to_list() == [30, 20]) or return;
+    #expect(mapped.count() == 2 and view.count() == 2) or return;
+
+    let chain = values.lazy().filter((x) => x > 0).map((x) => x + 1).take(2);
+    #expect(chain.count() == 2 and chain.to_list() == [4, 2]) or return;
+
+    let frozen = view.to_frozen_list();
+    #expect(frozen.count() == 2) or return;
+    #expect(frozen.get(0) == Option[Int].Some(3)) or return;
+    #expect(frozen.get(1) == Option[Int].Some(2)) or return;
+    #expect(frozen.get(2).is_none()) or return;
+    #expect(view.count() == 2) or return;
+
+    #expect(values.lazy().to_list().count() == 4) or return;
+    #expect(values.lazy().to_set().count() == 3) or return;
+    let frozen_set = values.lazy().to_frozen_set();
+    #expect(frozen_set.count() == 3) or return;
+    #expect(frozen_set.contains(2) and not frozen_set.contains(9)) or return;
+    #expect(values.lazy().to_frozen_list().count() == 4) or return;
+
+    #expect(values.count() == 4 and not values.is_empty()) or return;
+    #expect(values.first() == Option[Int].Some(3)) or return;
+
+    let cursor = values.iterator();
+    let mutable pulled = 0;
+    while cursor.next() is .Some(_) then {
+        pulled += 1;
+    };
+    #expect(pulled == 4 and cursor.next().is_none()) or return;
+    return pass();
+};
+
+#test()
+let iterator_chains(t: Test): Result[Void] = {
+    let _ = t;
+    let tail = ["z"];
+    let chained = ["x", "y"].lazy().chain(tail);
+    #expect(chained.count() == 3) or return;
+    #expect(chained.join_to_string("") == "xyz") or return;
+    #expect(["x", "y"].lazy().chain(["z"]).join_to_string("") == "xyz") or return;
+
+    let view_chain = "1,2".split(",").lazy().chain("3,4".split(","));
+    #expect(view_chain.join_to_string("-") == "1-2-3-4") or return;
+
+    let mapped = ["a"].lazy().map((s) => s + "1").chain(
+        ["b"].lazy().map((s) => s + "2"),
+    );
+    #expect(mapped.join_to_string(",") == "a1,b2") or return;
+    #expect(chained.count() == 3) or return;
+    return pass();
+};
+
+#test()
+let iterable_views_are_repeatable(t: Test): Result[Void] = {
+    let _ = t;
+    let parts = "a,b,c".split(",");
+    let mutable joined = "";
+    for part in parts then {
+        joined += part;
+    };
+    #expect(joined == "abc") or return;
+    #expect(parts.lazy().count() == 3) or return;
+    #expect(parts.lazy().to_list().count() == 3) or return;
+
+    #expect("x y z".split_ascii_whitespace().lazy().map((word) => word.count()).to_list()
+        == [1, 1, 1]) or return;
+    #expect("l1\nl2\n".lines().lazy().count() == 2) or return;
+    #expect("héllo".runes().lazy().count() == 5) or return;
+    #expect("hé".bytes().lazy().count() == 3) or return;
+
+    let dict = ["a": 1, "b": 2, "c": 3];
+    #expect(dict.keys().lazy().count() == 3) or return;
+    #expect(dict.values().lazy().sum() == 6) or return;
+    #expect(dict.keys().lazy().to_list().count() == 3) or return;
+    #expect(dict.values().lazy().to_list().count() == 3) or return;
+
+    let regex = Regex.compile("[0-9]+").unwrap();
+    #expect(regex.find_all("a1 b22").lazy().count() == 2) or return;
+    #expect(regex.captures_all("a1 b22").lazy().count() == 2) or return;
+    #expect(regex.split("a1b22c").lazy().join_to_string("|") == "a|b|c") or return;
+    #expect("a,b".split(",").lazy().chain("c,d".split(",")).join_to_string("")
+        == "abcd") or return;
+    return pass();
+};
+
+#test()
+let iterable_container_views(t: Test): Result[Void] = {
+    let _ = t;
+    let set = Set[Int].new();
+    set.insert(1);
+    set.insert(2);
+    set.insert(3);
+    set.insert(4);
+    set.insert(5);
+    let filtered = set.lazy().filter((x) => x > 2).to_set();
+    #expect(filtered.count() == 3) or return;
+    #expect(filtered.contains(3) and filtered.contains(5)) or return;
+    let mapped = set.lazy().map((x) => x * 10).to_set();
+    #expect(mapped.count() == 5) or return;
+    #expect(mapped.contains(10) and mapped.contains(50)) or return;
+    return pass();
+};
+
+#test()
+let grouping_iterable_values(t: Test): Result[Void] = {
+    let _ = t;
+    let groups = [1, 2, 3, 4, 5, 6].group_by(
+        (x) => if x % 2 == 0 then "even" else "odd",
+    );
+    #expect(groups.count() == 2) or return;
+    #expect(groups.contains_key("even") and groups.contains_key("odd")) or return;
+    #expect(groups.get("even").unwrap() == [2, 4, 6]) or return;
+    #expect(groups.get("odd").unwrap() == [1, 3, 5]) or return;
+    #expect(List[Int].new().group_by((x) => x % 2).count() == 0) or return;
+    return pass();
+};
+
+#test()
+let for_loop_iterator_forms(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1, 2, 3];
+    let cursor = values.iterator();
+    let mutable collected = List[Int].new();
+    for value in cursor then {
+        collected.push(value);
+    };
+    #expect(collected == values) or return;
+
+    let mutable words = List[String].new();
+    for word in "hello world test".split_ascii_whitespace() then {
+        words.push(word);
+    };
+    #expect(words == ["hello", "world", "test"]) or return;
+
+    let mutable sum = 0;
+    for value in values then {
+        sum += value;
+    };
+    let more = [100];
+    let direct = more.iterator();
+    for value in direct then {
+        sum += value;
+    };
+    #expect(sum == 106) or return;
+
+    let parts = "/tmp/a/b/c".replace_all("\\", with = "/").split("/");
+    let mutable normalized_parts = List[String].new();
+    for part in parts then {
+        if not part.is_empty() then {
+            normalized_parts.push(part);
+        };
+    };
+    #expect(normalized_parts == ["tmp", "a", "b", "c"]) or return;
+    return pass();
+};
+
+#test()
+let range_iterators(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable sum = 0;
+    for value in 1..5 then {
+        sum += value;
+    };
+    #expect(sum == 15) or return;
+
+    sum = 0;
+    for value in 1..<5 then {
+        sum += value;
+    };
+    #expect(sum == 10) or return;
+
+    sum = 0;
+    for value in 0<..5 then {
+        sum += value;
+    };
+    #expect(sum == 15) or return;
+
+    sum = 0;
+    for value in 0<..<5 then {
+        sum += value;
+    };
+    #expect(sum == 10) or return;
+
+    sum = 0;
+    for value in 5..4 then {
+        sum += value;
+    };
+    #expect(sum == 0) or return;
+
+    sum = 0;
+    for value in 5..5 then {
+        sum += value;
+    };
+    #expect(sum == 5) or return;
+    return pass();
+};
