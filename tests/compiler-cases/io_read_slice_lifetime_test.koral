@@ -1,27 +1,16 @@
-// EXPECT: read slices outlive owners
+// EXPECT: read slice borrow lifetime ok
+// Compiler/borrow pin: a slice-backed result must keep its storage after the
+// reader owner leaves the returning function. Public file and buffer contracts
+// live in the std capability suite.
 
 using "std/io" { ByteBuffer, Reader };
-using "std/os" {
-    create_temp_dir, read_file, remove_dir, remove_file, temp_dir, write_text_file,
-};
 
 private let read_all_window(): []UInt8 = {
     let source = ByteBuffer.from_string("reader-owned");
     return source.read_all().unwrap();
 };
 
-private let read_file_window(): []UInt8 = {
-    let directory = create_temp_dir(temp_dir(), prefix = "read_slice_").unwrap();
-    let path = directory.join("data.bin");
-    write_text_file(path, content = "file-owned").unwrap();
-    let bytes = read_file(path).unwrap();
-    remove_file(path).unwrap();
-    remove_dir(directory).unwrap();
-    return bytes;
-};
-
 let main(): Void = {
     assert(String.from_bytes(read_all_window()).unwrap() == "reader-owned", "reader lifetime");
-    assert(String.from_bytes(read_file_window()).unwrap() == "file-owned", "file lifetime");
-    println("read slices outlive owners");
+    println("read slice borrow lifetime ok");
 };

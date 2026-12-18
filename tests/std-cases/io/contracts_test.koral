@@ -1,0 +1,929 @@
+using "std" { ... };
+using "std/async" { spawn_parallel_task };
+using "std/io" { ... };
+using "std/os" {
+    args,
+    create_temp_dir,
+    env,
+    read_file,
+    remove_dir,
+    remove_file,
+    temp_dir,
+    write_text_file,
+};
+using "std/proc" { Command, IoRedirect };
+using "std/sync" { AtomicInt };
+using "std/testing" { ... };
+using "std/time" { sleep };
+
+private let io_contract_string(bytes: []UInt8): String =
+    String.from_bytes(bytes).unwrap();
+
+private let io_contract_buffer_string(buffer: ByteBuffer): String = {
+    buffer.seek(SeekOrigin.Start(0)).unwrap();
+    return io_contract_string(buffer.read_all().unwrap());
+};
+
+private type mutable IoContractSink(mutable bytes: List[UInt8]);
+
+given IoContractSink: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        self.bytes.push_slice(from);
+        return Result[Int].Ok(from.count());
+    };
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+private type mutable IoContractQuotaWriter(
+    mutable bytes: List[UInt8],
+    mutable quota: Int,
+    mutable zero_is_error: Bool,
+);
+
+given IoContractQuotaWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.is_empty() then {
+            return Result[Int].Ok(0);
+        };
+        if self.quota == 0 then {
+            if self.zero_is_error then {
+                return Result[Int].Error("quota exhausted");
+            };
+            return Result[Int].Ok(0);
+        };
+        let mutable count = from.count();
+        if self.quota > 0 and count > self.quota then {
+            count = self.quota;
+        };
+        for index in 0..<count then {
+            self.bytes.push(from[index]);
+        };
+        self.quota -= count;
+        return Result[Int].Ok(count);
+    };
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+private type mutable IoContractFailingReader(mutable remaining: Int);
+
+given IoContractFailingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.remaining == 0 then {
+            return Result[Int].Error(IoError.other("source failure"));
+        };
+        let amount = min(into.count(), self.remaining);
+        for index in 0..<amount then {
+            into[index] = UInt8(120);
+        };
+        self.remaining -= amount;
+        return Result[Int].Ok(amount);
+    };
+};
+
+private type mutable IoContractShortReader(
+    bytes: List[UInt8],
+    mutable position: Int,
+    chunk: Int,
+);
+
+given IoContractShortReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.position >= self.bytes.count() then {
+            return Result[Int].Ok(0);
+        };
+        let count = min(self.chunk, min(
+            self.bytes.count() - self.position,
+            into.count(),
+        ));
+        for index in 0..<count then {
+            into[index] = self.bytes[self.position + index];
+        };
+        self.position += count;
+        return Result[Int].Ok(count);
+    };
+};
+
+private type mutable IoContractLinesFailReader(marker: Int);
+
+given IoContractLinesFailReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        let _ = into;
+        return Result[Int].Error(IoError.other("boom"));
+    };
+};
+
+private let collect_io_contract_lines(
+    reader: BufReader[ByteBuffer],
+): List[String] = {
+    let lines = List[String].new();
+    let cursor = reader.lines();
+    while cursor.next() is .Some(item) then {
+        lines.push(item.unwrap());
+    };
+    return lines;
+};
+
+private let write_io_contract_without_flush(writer: IoContractSink): Void = {
+    let buffered = BufWriter[IoContractSink].new(writer);
+    let alias = buffered;
+    let _ = "hello".to_list().borrow_slice(
+        (slice) => alias.write(from = slice),
+    );
+};
+
+#test()
+let bufwriter_drop_flush_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let sink = IoContractSink(List[UInt8].new());
+    write_io_contract_without_flush(sink);
+    #expect(
+        sink.bytes.borrow_slice((slice) => io_contract_string(slice)) == "hello",
+    ) or return;
+    return pass();
+};
+
+#test()
+let byte_buffer_extreme_seek_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let buffer = ByteBuffer.from_string("abc");
+    #expect(buffer.seek(SeekOrigin.Start(Int64.max_value())).is_error()) or return;
+    #expect(buffer.seek(SeekOrigin.Current(Int64.max_value())).is_error()) or return;
+    #expect(buffer.seek(SeekOrigin.Current(Int64.min_value())).is_error()) or return;
+    #expect(buffer.seek(SeekOrigin.End(Int64.max_value())).is_error()) or return;
+    #expect(buffer.seek(SeekOrigin.End(Int64.min_value())).is_error()) or return;
+    #expect(buffer.seek(SeekOrigin.Start(4)).is_error()) or return;
+    #expect(buffer.seek(SeekOrigin.End(1)).is_error()) or return;
+    #expect(buffer.seek(SeekOrigin.Current(-1)).is_error()) or return;
+
+    #expect(buffer.seek(SeekOrigin.Start(1)).unwrap() == 1) or return;
+    #expect(buffer.seek(SeekOrigin.Current(-1)).unwrap() == 0) or return;
+    #expect(buffer.seek(SeekOrigin.End(-1)).unwrap() == 2) or return;
+    #expect(buffer.seek(SeekOrigin.End(0)).unwrap() == 3) or return;
+    #expect(buffer.seek(SeekOrigin.Start(3)).unwrap() == 3) or return;
+    #expect(buffer.seek(SeekOrigin.Current(-3)).unwrap() == 0) or return;
+    return pass();
+};
+
+#test()
+let io_error_and_system_error_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let invalid = IoError.invalid_utf8();
+    #expect(invalid.message() == "invalid UTF-8 sequence") or return;
+    #expect(invalid.kind() is .InvalidUtf8()) or return;
+    #expect(invalid.detail().is_none()) or return;
+
+    let zero = IoError.write_zero();
+    #expect(zero.message() == "write returned zero bytes") or return;
+    #expect(zero.kind() is .WriteZero()) or return;
+
+    let other = IoError.other("disk full");
+    #expect(other.message() == "disk full") or return;
+    #expect(other.kind() is .Other()) or return;
+    #expect(other.detail() == Option[String].Some("disk full")) or return;
+
+    let limited = IoError.limit_exceeded(4096);
+    #expect(limited.message() == "read exceeds limit of 4096 bytes") or return;
+    #expect(limited.kind() is .LimitExceeded()) or return;
+    #expect(limited.max_bytes() == Option[Int].Some(4096)) or return;
+
+    when SeekOrigin.Start(0) in {
+        .Start(offset) then #expect(offset == 0) or return,
+        _ then return fail("Start origin changed"),
+    };
+    when SeekOrigin.End(-10) in {
+        .End(offset) then #expect(offset == Int64(-10)) or return,
+        _ then return fail("End origin changed"),
+    };
+    when SeekOrigin.Current(5) in {
+        .Current(offset) then #expect(offset == 5) or return,
+        _ then return fail("Current origin changed"),
+    };
+
+    let missing = SystemError.new(
+        SystemErrorKind.NotFound(),
+        operation = "open",
+        raw_code = Option[Int].Some(2),
+        subject = Option[String].Some("missing.txt"),
+        detail = "No such file or directory",
+    );
+    #expect(missing.operation() == "open") or return;
+    #expect(missing.detail() == "No such file or directory") or return;
+    #expect(missing.raw_code() == Option[Int].Some(2)) or return;
+    #expect(missing.subject() == Option[String].Some("missing.txt")) or return;
+    #expect(
+        missing.message() == "open missing.txt: No such file or directory",
+    ) or return;
+    #expect(not missing.is_retryable() and not missing.is_temporary()) or return;
+    #expect(missing.kind() is .NotFound()) or return;
+    #expect(missing.source().is_none()) or return;
+
+    let blocked = SystemError.new(
+        SystemErrorKind.WouldBlock(),
+        operation = "read",
+        raw_code = Option[Int].None(),
+        subject = Option[String].None(),
+        detail = "",
+    );
+    #expect(blocked.is_retryable() and blocked.is_temporary()) or return;
+
+    let reset = SystemError.new(
+        SystemErrorKind.ConnectionReset(),
+        operation = "recv",
+        raw_code = Option[Int].None(),
+        subject = Option[String].None(),
+        detail = "",
+    );
+    #expect(reset.is_retryable() and not reset.is_temporary()) or return;
+
+    let wide = SystemError.new(
+        SystemErrorKind.Other(),
+        operation = "platform call",
+        raw_code = Option[Int].Some(Int(Int64(4026531841))),
+        subject = Option[String].None(),
+        detail = "high platform code",
+    );
+    #expect(wide.raw_code() == Option[Int].Some(4026531841)) or return;
+    return pass();
+};
+
+#test()
+let bufreader_lines_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let first = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("one\ntwo\nthree"),
+    );
+    #expect(
+        collect_io_contract_lines(first).join_to_string("|") == "one|two|three",
+    ) or return;
+
+    let trailing = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("a\nb\n"),
+    );
+    #expect(
+        collect_io_contract_lines(trailing).join_to_string("|") == "a|b",
+    ) or return;
+
+    let one_shot = BufReader[ByteBuffer].new(ByteBuffer.from_string("x")).lines();
+    #expect(one_shot.next().is_some()) or return;
+    #expect(one_shot.next().is_none()) or return;
+    #expect(one_shot.next().is_none()) or return;
+
+    let endings = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("a\r\nb\rc\n"),
+    );
+    #expect(
+        collect_io_contract_lines(endings).join_to_string("|") == "a|b\rc",
+    ) or return;
+
+    let failure_cursor = BufReader[IoContractLinesFailReader].new(
+        IoContractLinesFailReader(0),
+    ).lines();
+    when failure_cursor.next() in {
+        .Some(result) then {
+            when result in {
+                .Ok(_) then return fail("failing stream unexpectedly yielded a line"),
+                .Error(error) then #expect(error.message() == "boom") or return,
+            };
+        },
+        .None() then return fail("failing stream did not expose its error"),
+    };
+    #expect(failure_cursor.next().is_none()) or return;
+    return pass();
+};
+
+#test(timeout = 10s)
+let bufreader_long_lines_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let bytes = List[UInt8].new();
+    for _ in 0..<5000 then {
+        bytes.push(97);
+    };
+    bytes.push(10);
+    for _ in 0..<4096 then {
+        bytes.push(98);
+    };
+    bytes.push(10);
+    bytes.push(111);
+    bytes.push(107);
+    bytes.push(10);
+    bytes.push(116);
+    bytes.push(97);
+    bytes.push(105);
+    bytes.push(108);
+
+    let reader = bytes.borrow_slice(
+        (slice) => BufReader[ByteBuffer].new(ByteBuffer.from_bytes(slice)),
+    );
+    let first = reader.read_line().unwrap().unwrap();
+    #expect(first.count() == 5001 and first.starts_with("aaa")) or return;
+    let second = reader.read_line().unwrap().unwrap();
+    #expect(second.count() == 4097 and second.starts_with("bbb")) or return;
+    #expect(reader.read_line().unwrap().unwrap() == "ok\n") or return;
+    #expect(reader.read_line().unwrap().unwrap() == "tail") or return;
+    #expect(reader.read_line().unwrap().is_none()) or return;
+    return pass();
+};
+
+#test()
+let bufreader_seek_underflow_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let reader = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("abcdef"),
+        capacity = 4,
+    );
+    #expect(reader.read(into = make_bytes(2)).unwrap() == 2) or return;
+    #expect(
+        reader.seek(SeekOrigin.Current(Int64.min_value())).is_error(),
+    ) or return;
+    #expect(
+        reader.seek(SeekOrigin.Current(Int64.min_value() + 1)).is_error(),
+    ) or return;
+    #expect(reader.seek(SeekOrigin.Current(-2)).unwrap() == 0) or return;
+    #expect(reader.seek(SeekOrigin.Current(1)).unwrap() == 1) or return;
+    #expect(reader.seek(SeekOrigin.End(-1)).unwrap() == 5) or return;
+    #expect(reader.seek(SeekOrigin.Start(0)).unwrap() == 0) or return;
+    return pass();
+};
+
+#test()
+let bufwriter_compaction_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let zero_sink = IoContractQuotaWriter(List[UInt8].new(), 2, false);
+    let zero_writer = BufWriter[IoContractQuotaWriter].new(
+        zero_sink,
+        capacity = 16,
+    );
+    zero_writer.write_string("abcdef") or return;
+    when zero_writer.flush() in {
+        .Ok(_) then return fail("zero write did not fail flush"),
+        .Error(error) then #expect(
+            error.message() == "write returned zero bytes",
+        ) or return,
+    };
+    #expect(
+        zero_sink.bytes.borrow_slice((slice) => io_contract_string(slice)) == "ab",
+    ) or return;
+    zero_sink.quota = -1;
+    zero_writer.flush() or return;
+    #expect(
+        zero_sink.bytes.borrow_slice(
+            (slice) => io_contract_string(slice),
+        ) == "abcdef",
+    ) or return;
+
+    let error_sink = IoContractQuotaWriter(List[UInt8].new(), 2, true);
+    let error_writer = BufWriter[IoContractQuotaWriter].new(
+        error_sink,
+        capacity = 16,
+    );
+    error_writer.write_string("abcdef") or return;
+    when error_writer.flush() in {
+        .Ok(_) then return fail("inner error did not fail flush"),
+        .Error(error) then #expect(error.message() == "quota exhausted") or return,
+    };
+    #expect(
+        error_sink.bytes.borrow_slice((slice) => io_contract_string(slice)) == "ab",
+    ) or return;
+    error_sink.quota = -1;
+    error_writer.flush() or return;
+    #expect(
+        error_sink.bytes.borrow_slice(
+            (slice) => io_contract_string(slice),
+        ) == "abcdef",
+    ) or return;
+
+    let clean_sink = IoContractQuotaWriter(List[UInt8].new(), -1, false);
+    let clean_writer = BufWriter[IoContractQuotaWriter].new(
+        clean_sink,
+        capacity = 16,
+    );
+    clean_writer.write_string("xyz") or return;
+    clean_writer.flush() or return;
+    clean_writer.flush() or return;
+    #expect(
+        clean_sink.bytes.borrow_slice(
+            (slice) => io_contract_string(slice),
+        ) == "xyz",
+    ) or return;
+    return pass();
+};
+
+#test()
+let buffered_into_inner_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let output = ByteBuffer.new();
+    let writer = BufWriter[ByteBuffer].new(output);
+    writer.write_string("hello") or return;
+    writer.write_line(" world") or return;
+    let inner = writer.into_inner() or return;
+    #expect(inner.try_into_string().unwrap() == "hello world\n") or return;
+
+    let source = ByteBuffer.from_string("abcdef");
+    let reader = BufReader[ByteBuffer].new(source);
+    #expect(reader.read_byte().unwrap().unwrap() == 'a') or return;
+    let reader_inner = reader.into_inner();
+    #expect(reader_inner.count() == 6) or return;
+    return pass();
+};
+
+#test()
+let bufreader_peek_and_unread_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let reader = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("abcdef"),
+        capacity = 4,
+    );
+    #expect(io_contract_string(reader.peek(3).unwrap()) == "abc") or return;
+    #expect(io_contract_string(reader.peek(2).unwrap()) == "ab") or return;
+    #expect(reader.read_byte().unwrap().unwrap() == 97) or return;
+    #expect(io_contract_string(reader.peek(4).unwrap()) == "bcde") or return;
+
+    let text = BufReader[ByteBuffer].new(ByteBuffer.from_string("héllo"));
+    #expect(text.read_byte().unwrap().unwrap() == 104) or return;
+    text.unread_byte() or return;
+    #expect(text.read_byte().unwrap().unwrap() == 104) or return;
+    #expect(text.read_rune().unwrap().unwrap().to_uint32() == 233) or return;
+    text.unread_rune() or return;
+    #expect(text.read_rune().unwrap().unwrap().to_uint32() == 233) or return;
+    text.unread_rune() or return;
+    when text.unread_rune() in {
+        .Ok(_) then return fail("second unread_rune unexpectedly succeeded"),
+        .Error(error) then #expect(
+            error.message() ==
+                "BufReader.unread_rune: last read was not a read_rune",
+        ) or return,
+    };
+    #expect(text.read_byte().unwrap().is_some()) or return;
+    #expect(text.unread_rune().is_error()) or return;
+    text.unread_byte() or return;
+    when text.unread_byte() in {
+        .Ok(_) then return fail("second unread_byte unexpectedly succeeded"),
+        .Error(error) then #expect(
+            error.message() == "BufReader.unread_byte: no byte to unread",
+        ) or return,
+    };
+
+    let bulk = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("abcdef"),
+    );
+    #expect(bulk.read_byte().unwrap().is_some()) or return;
+    #expect(bulk.read(into = make_bytes(2)).unwrap() == 2) or return;
+    #expect(bulk.unread_byte().is_error()) or return;
+
+    let sought = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("abcdef"),
+    );
+    #expect(sought.read_byte().unwrap().is_some()) or return;
+    sought.seek(SeekOrigin.Start(0)) or return;
+    #expect(sought.unread_byte().is_error()) or return;
+
+    let compacted = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("abcdef"),
+        capacity = 4,
+    );
+    #expect(compacted.read_byte().unwrap().is_some()) or return;
+    #expect(io_contract_string(compacted.peek(4).unwrap()) == "bcde") or return;
+    #expect(compacted.unread_byte().is_error()) or return;
+
+    let cross_fill = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("a日"),
+        capacity = 2,
+    );
+    #expect(cross_fill.read_byte().unwrap().unwrap() == 'a') or return;
+    #expect(
+        cross_fill.read_rune().unwrap().unwrap().to_uint32() == 0x65E5,
+    ) or return;
+    #expect(cross_fill.unread_rune().is_error()) or return;
+    #expect(cross_fill.unread_byte().is_ok()) or return;
+    return pass();
+};
+
+#test(expect_panic = "BufReader.peek larger than buffer capacity")
+let bufreader_peek_capacity_panic(t: Test): Result[Void] = {
+    let _ = t;
+    let reader = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("abcdef"),
+        capacity = 4,
+    );
+    let _ = reader.peek(5);
+    return never();
+};
+
+#test(timeout = 10s)
+let pipe_and_multi_stream_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let pipe = make_pipe();
+    let pipe_writer = pipe.first;
+    let pipe_reader = pipe.second;
+    #expect(pipe_writer.write(from = "hello".as_bytes()).unwrap() == 5) or return;
+    let first = make_bytes(3);
+    #expect(pipe_reader.read(into = first).unwrap() == 3) or return;
+    #expect(first[0] == 104) or return;
+    let rest = make_bytes(8);
+    let rest_count = pipe_reader.read(into = rest).unwrap();
+    #expect(rest_count == 2 and rest[0] == 108 and rest[1] == 111) or return;
+    pipe_writer.close();
+    pipe_writer.close();
+    #expect(pipe_reader.read(into = first).unwrap() == 0) or return;
+
+    let dead = make_pipe();
+    dead.second.close();
+    #expect(dead.first.write(from = "x".as_bytes()).is_error()) or return;
+
+    let blocking = make_pipe();
+    let blocking_writer = blocking.first;
+    let blocking_reader = blocking.second;
+    let task = spawn_parallel_task(
+        () => {
+            let _ = sleep(100ms);
+            let _ = blocking_writer.write(from = "xy".as_bytes());
+            blocking_writer.close();
+        },
+    );
+    let blocked = make_bytes(4);
+    #expect(blocking_reader.read(into = blocked).unwrap() == 2) or return;
+    #expect(blocked[0] == 120 and blocked[1] == 121) or return;
+    #expect(blocking_reader.read(into = blocked).unwrap() == 0) or return;
+    task.wait() or return;
+
+    let first_sink = ByteBuffer.new();
+    let second_sink = ByteBuffer.new();
+    let sinks = List[Writer].new();
+    sinks.push(first_sink);
+    sinks.push(second_sink);
+    let multi_writer = MultiWriter.new(sinks);
+    #expect(multi_writer.write(from = "abc".as_bytes()).unwrap() == 3) or return;
+    #expect(first_sink.try_to_string().unwrap() == "abc") or return;
+    #expect(second_sink.try_to_string().unwrap() == "abc") or return;
+    #expect(
+        MultiWriter.new(List[Writer].new())
+            .write(from = "z".as_bytes())
+            .unwrap() == 1,
+    ) or return;
+
+    let sources = List[Reader].new();
+    sources.push(ByteBuffer.from_string("ab"));
+    sources.push(ByteBuffer.from_string("cd"));
+    let multi_reader = MultiReader.new(sources);
+    let input = make_bytes(8);
+    #expect(multi_reader.read(into = input).unwrap() == 2) or return;
+    #expect(input[0] == 97 and input[1] == 98) or return;
+    #expect(multi_reader.read(into = input).unwrap() == 2) or return;
+    #expect(input[0] == 99 and input[1] == 100) or return;
+    #expect(multi_reader.read(into = input).unwrap() == 0) or return;
+    #expect(
+        MultiReader.new(List[Reader].new())
+            .read(into = input)
+            .unwrap() == 0,
+    ) or return;
+    return pass();
+};
+
+#test(expect_panic = "read_all_limited: negative max_bytes")
+let read_all_negative_limit_panic(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = ByteBuffer.from_string("x").read_all_limited(max_bytes = -1);
+    return never();
+};
+
+private let read_all_io_contract_window(): []UInt8 = {
+    return ByteBuffer.from_string("reader-owned").read_all().unwrap();
+};
+
+private let read_file_io_contract_window(): []UInt8 = {
+    let directory = create_temp_dir(
+        temp_dir(),
+        prefix = "read_slice_contract_",
+    ).unwrap();
+    let path = directory.join("data.bin");
+    write_text_file(path, content = "file-owned").unwrap();
+    let bytes = read_file(path).unwrap();
+    remove_file(path).unwrap();
+    remove_dir(directory).unwrap();
+    return bytes;
+};
+
+#test()
+let read_slice_lifetime_contract(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(
+        io_contract_string(read_all_io_contract_window()) == "reader-owned",
+    ) or return;
+    #expect(
+        io_contract_string(read_file_io_contract_window()) == "file-owned",
+    ) or return;
+    return pass();
+};
+
+#test()
+let reader_utility_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let copy_source = ByteBuffer.from_string("abcdef");
+    let copy_sink = IoContractSink(List[UInt8].new());
+    #expect(copy_source.copy_n(3, into = copy_sink).unwrap() == 3) or return;
+    #expect(
+        copy_sink.bytes.borrow_slice(
+            (slice) => io_contract_string(slice),
+        ) == "abc",
+    ) or return;
+    #expect(copy_source.copy_n(10, into = copy_sink).unwrap() == 3) or return;
+    #expect(
+        copy_sink.bytes.borrow_slice(
+            (slice) => io_contract_string(slice),
+        ) == "abcdef",
+    ) or return;
+    #expect(copy_source.copy_n(0, into = copy_sink).unwrap() == 0) or return;
+
+    let discard_source = ByteBuffer.from_string("12345");
+    #expect(
+        discard_source.copy_n(2, into = Discard.new()).unwrap() == 2,
+    ) or return;
+    #expect(
+        io_contract_string(discard_source.read_all().unwrap()) == "345",
+    ) or return;
+
+    let skipped = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("abcXdefX"),
+    );
+    #expect(skipped.skip_until(88).unwrap() == 4) or return;
+    #expect(skipped.read_string().unwrap() == "defX") or return;
+    let no_mark = BufReader[ByteBuffer].new(ByteBuffer.from_string("zzz"));
+    #expect(no_mark.skip_until(90).unwrap() == 3) or return;
+    #expect(no_mark.skip_until(90).unwrap() == 0) or return;
+
+    let parts = List[String].new();
+    let split_cursor = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("a,b,,c,"),
+    ).split(44);
+    while split_cursor.next() is .Some(item) then {
+        parts.push(io_contract_string(item.unwrap()));
+    };
+    #expect(parts.join_to_string("|") == "a|b||c") or return;
+
+    let tail_parts = List[String].new();
+    let tail_cursor = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("x,y"),
+    ).split(44);
+    while tail_cursor.next() is .Some(item) then {
+        tail_parts.push(io_contract_string(item.unwrap()));
+    };
+    #expect(tail_parts.join_to_string("|") == "x|y") or return;
+
+    let whole_cursor = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("solo"),
+    ).split(44);
+    #expect(
+        io_contract_string(whole_cursor.next().unwrap().unwrap()) == "solo",
+    ) or return;
+    #expect(whole_cursor.next().is_none()) or return;
+
+    let multi_fill = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("hello world"),
+        capacity = 4,
+    );
+    #expect(multi_fill.read_string().unwrap() == "hello world") or return;
+    #expect(
+        BufReader[ByteBuffer].new(ByteBuffer.new()).read_string().unwrap() == "",
+    ) or return;
+    let invalid_utf8 = List[UInt8].new();
+    invalid_utf8.push(255);
+    let invalid_buffer = ByteBuffer.from_bytes(invalid_utf8.into_slice());
+    when BufReader[ByteBuffer].new(invalid_buffer).read_string() in {
+        .Ok(_) then return fail("invalid UTF-8 unexpectedly decoded"),
+        .Error(error) then #expect(
+            error.message() == "invalid UTF-8 sequence",
+        ) or return,
+    };
+
+    #expect(
+        io_contract_string(
+            ByteBuffer.from_string("abc")
+                .read_all_limited(max_bytes = 3)
+                .unwrap(),
+        ) == "abc",
+    ) or return;
+    when ByteBuffer.from_string("abcd").read_all_limited(max_bytes = 3) in {
+        .Ok(_) then return fail("oversized limited read unexpectedly succeeded"),
+        .Error(error) then {
+            if error is io_error: IoError then {
+                #expect(io_error.kind() is .LimitExceeded()) or return;
+                #expect(io_error.max_bytes() == Option[Int].Some(3)) or return;
+            } else {
+                return fail("limited read did not retain IoError");
+            };
+        },
+    };
+    when IoContractFailingReader(3).read_all_limited(max_bytes = 3) in {
+        .Ok(_) then return fail("source failure unexpectedly disappeared"),
+        .Error(error) then #expect(error.message() == "source failure") or return,
+    };
+    return pass();
+};
+
+#test()
+let unread_truncated_rune_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let bytes = List[UInt8].new();
+    bytes.push(UInt8(228));
+    bytes.push(UInt8(184));
+    let source = ByteBuffer.new();
+    source.write_all(from = bytes.into_slice()) or return;
+    source.seek(SeekOrigin.Start(0)) or return;
+    let reader = BufReader[ByteBuffer].new(source, capacity = 2);
+    #expect(reader.read_rune().is_error()) or return;
+    #expect(reader.unread_byte().is_error()) or return;
+    return pass();
+};
+
+#test()
+let io_utility_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let copy_source = ByteBuffer.from_string("copy me");
+    let copy_target = ByteBuffer.new();
+    #expect(copy_source.copy_all(into = copy_target).unwrap() == 7) or return;
+    copy_target.seek(SeekOrigin.Start(0)) or return;
+    #expect(
+        io_contract_string(copy_target.read_all().unwrap()) == "copy me",
+    ) or return;
+
+    #expect(
+        io_contract_string(
+            ByteBuffer.from_string("read all").read_all().unwrap(),
+        ) == "read all",
+    ) or return;
+
+    let write_target = ByteBuffer.new();
+    "write all".to_list().borrow_slice(
+        (slice) => write_target.write_all(from = slice),
+    ) or return;
+    #expect(io_contract_buffer_string(write_target) == "write all") or return;
+
+    let empty_target = ByteBuffer.new();
+    List[UInt8].new().borrow_slice(
+        (slice) => empty_target.write_all(from = slice),
+    ) or return;
+    #expect(empty_target.read_all().unwrap().count() == 0) or return;
+
+    let empty_copy = ByteBuffer.new();
+    #expect(
+        ByteBuffer.new().copy_all(into = empty_copy).unwrap() == 0,
+    ) or return;
+    return pass();
+};
+
+#test()
+let writer_text_and_read_exact_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let sink = IoContractSink(List[UInt8].new());
+    write_string(sink, "hi") or return;
+    write_string(sink, " ") or return;
+    write_line(sink, "there") or return;
+    #expect(
+        sink.bytes.borrow_slice(
+            (slice) => io_contract_string(slice),
+        ) == "hi there\n",
+    ) or return;
+
+    let source = IoContractShortReader("abcdef".to_list(), 0, 2);
+    #expect(read_string(source).unwrap() == "abcdef") or return;
+    #expect(source.position == 6) or return;
+
+    let invalid = List[UInt8].new();
+    invalid.push(255);
+    when read_string(IoContractShortReader(invalid, 0, 8)) in {
+        .Ok(_) then return fail("invalid UTF-8 unexpectedly decoded"),
+        .Error(error) then #expect(
+            error.message() == "invalid UTF-8 sequence",
+        ) or return,
+    };
+
+    let exact = IoContractShortReader("abcdef".to_list(), 0, 2);
+    let output = make_bytes(6);
+    exact.read_exact(into = output) or return;
+    #expect(io_contract_string(output) == "abcdef") or return;
+    #expect(exact.position == 6) or return;
+
+    let empty_source = IoContractShortReader("abc".to_list(), 0, 2);
+    empty_source.read_exact(into = make_bytes(0)) or return;
+    #expect(empty_source.position == 0) or return;
+
+    let short = IoContractShortReader("abc".to_list(), 0, 2);
+    when short.read_exact(into = make_bytes(5)) in {
+        .Ok(_) then return fail("short read_exact unexpectedly succeeded"),
+        .Error(error) then #expect(
+            error.message() == "unexpected end of stream",
+        ) or return,
+    };
+    return pass();
+};
+
+#test(timeout = 15s)
+let stdio_handles_and_output_contract(t: Test): Result[Void] = {
+    if env("KORAL_IO_STDIO_CHILD") is .Some(value) and value == "1" then {
+        let input = stdin();
+        let output = stdout();
+        let error_output = stderr();
+        #expect(input.fd() == 0 and output.fd() == 1 and error_output.fd() == 2) or return;
+        let _ = input.is_terminal();
+        let _ = output.is_terminal();
+        let _ = error_output.is_terminal();
+        output.write_all(from = "stdio_stdout_contract\n".as_bytes()) or return;
+        let buffered = BufWriter.new(output);
+        buffered.write_all(from = "stdio_bufwriter_contract\n".as_bytes()) or return;
+        buffered.flush() or return;
+        error_output.write_all(from = "stdio_stderr_contract\n".as_bytes()) or return;
+        return pass();
+    };
+
+    let argv = args();
+    let output = Command.new(argv[0])
+        .arg("all")
+        .arg("0")
+        .arg("stdio_handles_and_output_contract")
+        .with_env("KORAL_IO_STDIO_CHILD", "1")
+        .with_timeout(Option[Duration].Some(10s))
+        .run_output() or return;
+    #expect(output.is_success()) or return;
+    #expect(output.stdout_text_lossy().contains("stdio_stdout_contract")) or return;
+    #expect(
+        output.stdout_text_lossy().contains("stdio_bufwriter_contract"),
+    ) or return;
+    #expect(output.stderr_text_lossy().contains("stdio_stderr_contract")) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let stdio_line_atomic_contract(t: Test): Result[Void] = {
+    if env("KORAL_IO_LINE_ATOMIC_CHILD") is .Some(value) and value == "1" then {
+        let done_a = AtomicInt.new(0);
+        let done_b = AtomicInt.new(0);
+        let task_a = spawn_parallel_task(
+            () => {
+                for _ in 0..<50 then {
+                    println("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                };
+                done_a.store(1);
+            },
+        );
+        let task_b = spawn_parallel_task(
+            () => {
+                for _ in 0..<50 then {
+                    println("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+                };
+                done_b.store(1);
+            },
+        );
+        task_a.wait() or return;
+        task_b.wait() or return;
+        #expect(done_a.load() == 1 and done_b.load() == 1) or return;
+        return pass();
+    };
+
+    let argv = args();
+    let output = Command.new(argv[0])
+        .arg("all")
+        .arg("0")
+        .arg("stdio_line_atomic_contract")
+        .with_env("KORAL_IO_LINE_ATOMIC_CHILD", "1")
+        .with_timeout(Option[Duration].Some(15s))
+        .run_output() or return;
+    #expect(output.is_success()) or return;
+    let lines = output.stdout_text_lossy().lines();
+    let mutable a_count = 0;
+    let mutable b_count = 0;
+    for line in lines then {
+        if line == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" then {
+            a_count += 1;
+        } else if line == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" then {
+            b_count += 1;
+        };
+    };
+    #expect(a_count == 50 and b_count == 50) or return;
+    return pass();
+};
+
+#test(timeout = 15s)
+let core_scanln_contract(t: Test): Result[Void] = {
+    if env("KORAL_IO_SCANLN_CHILD") is .Some(value) and value == "1" then {
+        #expect(scanln().unwrap() == "a\rb") or return;
+        #expect(scanln().unwrap() == "c") or return;
+        #expect(scanln().unwrap() == "d") or return;
+        #expect(scanln().is_none()) or return;
+        return pass();
+    };
+
+    let argv = args();
+    let input = "a\rb\nc\r\nd\r".to_list().into_frozen_list();
+    let output = Command.new(argv[0])
+        .arg("all")
+        .arg("0")
+        .arg("core_scanln_contract")
+        .with_env("KORAL_IO_SCANLN_CHILD", "1")
+        .with_stdin(IoRedirect.Bytes(input))
+        .with_timeout(Option[Duration].Some(10s))
+        .run_output() or return;
+    #expect(output.is_success()) or return;
+    return pass();
+};
