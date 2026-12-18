@@ -1,0 +1,3132 @@
+﻿using "std" { ... };
+using "std/testing" { ... };
+using "std/async" { ... };
+using "std/base64" { encode_base64 };
+using "std/compress" { CompressionOptions, ZlibEncoder, GzipEncoder };
+using "std/crypto" { Digester, Sha1 };
+using "std/http" { ... };
+using "std/io" { ... };
+using "std/ip" { ... };
+using "std/json" { JsonDecoder, JsonValue };
+using "std/log" { JsonLineLogSink, LogLevel, LogRecord, LogSink, LogValue, Logger };
+using "std/net" { ... };
+using "std/sync" { ... };
+using "std/text" { Parseable };
+using "std/time" { ... };
+using "std/url" { Url };
+using "std/websocket" {
+    WebSocket,
+    WebSocketClientConfig,
+    WebSocketClose,
+    WebSocketCloseCode,
+    WebSocketError,
+    WebSocketErrorKind,
+    WebSocketListener,
+    WebSocketMessage,
+    WebSocketServerConfig,
+};
+
+// IpNet：CIDR 前缀类型（Rust ipnet / Go net.IPNet 同位）——解析/回串、
+// network/broadcast（宿主位清/置）、contains（跨族永不含）、边界前缀与坏形。
+
+
+/// Parseable 界钉：泛型界收得进 IpNet。
+let parse_as[T: Parseable](s: String): T = T.parse(s).unwrap();
+
+let is_ok(r: Result[Ipv4Addr]): Bool = when r in {
+    .Ok(_) then true,
+    .Error(_) then false,
+};
+let is_err_v4(r: Result[Ipv4Addr]): Bool = when r in {
+    .Ok(_) then false,
+    .Error(_) then true,
+};
+let is_ok_v6(r: Result[Ipv6Addr]): Bool = when r in {
+    .Ok(_) then true,
+    .Error(_) then false,
+};
+let is_err_v6(r: Result[Ipv6Addr]): Bool = when r in {
+    .Ok(_) then false,
+    .Error(_) then true,
+};
+let is_ok_ip(r: Result[IpAddr]): Bool = when r in {
+    .Ok(_) then true,
+    .Error(_) then false,
+};
+let is_err_ip(r: Result[IpAddr]): Bool = when r in {
+    .Ok(_) then false,
+    .Error(_) then true,
+};
+
+let err_v4(r: Result[Ipv4Addr]): Bool = when r in {
+    .Ok(_) then false,
+    .Error(_) then true,
+};
+let ok_v6(r: Result[Ipv6Addr]): Bool = when r in {
+    .Ok(_) then true,
+    .Error(_) then false,
+};
+let err_v6(r: Result[Ipv6Addr]): Bool = when r in {
+    .Ok(_) then false,
+    .Error(_) then true,
+};
+
+let is_ok_sa(r: Result[SocketAddr]): Bool = when r in {
+    .Ok(_) then true,
+    .Error(_) then false,
+};
+let is_err_sa(r: Result[SocketAddr]): Bool = when r in {
+    .Ok(_) then false,
+    .Error(_) then true,
+};
+
+// SO_RCVTIMEO 在非阻塞 + reactor 形态下要生效（2026-12-04 修：超时在 park
+// 等待层兑现，报「operation timed out」同 IoError.timed_out() 文案）——此前
+// set_read_timeout 是摆设：内核超时只作用于阻塞式 syscall，运行时挂起等待
+// 永远无界。
+
+let is_err_tcp(r: Result[TcpSocket]): Bool = when r in {
+    .Ok(_) then false,
+    .Error(_) then true,
+};
+
+// 拨号/accept 超时（Go net.Dialer.Timeout / SetDeadline 同位）：
+// try_connect 给拨号设截止，到限返回 Ok(None)（操作未发生，不是错误）；
+// set_accept_timeout 给 accept 设截止（Option[Duration] 同 set_read_timeout
+// 家族，None = 清除），超时报 IoError.timed_out()。
+
+
+let is_timeout_error(e: Error): Bool = e.message() == "operation timed out";
+
+let is_err_udp(r: Result[UdpSocket]): Bool = when r in {
+    .Ok(_) then false,
+    .Error(_) then true,
+};
+
+private let text_response(text: String): Result[HttpResponse] = {
+    let response = HttpResponse.error(HttpStatus.new(UInt16(200)).unwrap(), text);
+    return Result[HttpResponse].Ok(response);
+};
+
+private let response_text(response: HttpResponse): String =
+    String.from_bytes_lossy(response.body().read_all_limited(max_bytes = 128).unwrap());
+
+private type mutable UnknownReader(mutable consumed: Bool);
+
+given UnknownReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.consumed or into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        into[0] = UInt8(120);
+        self.consumed = true;
+        return Result[Int].Ok(1);
+    };
+};
+
+private let read_request_headers(socket: TcpSocket): Result[String] = {
+    let buffer = make_bytes(1);
+    let collected = List[UInt8].new();
+    while true then {
+        let n = socket.read(into = buffer) or return;
+        if n == 0 then {
+            return Result[String].Error("client closed while reading request");
+        };
+        collected.push(buffer[0]);
+        let decoded = List[UInt8].new();
+        for byte in collected then {
+            if byte < UInt8(128) then {
+                decoded.push(byte);
+            } else if byte < UInt8(192) then {
+                decoded.push(UInt8(194));
+                decoded.push(byte);
+            } else {
+                decoded.push(UInt8(195));
+                decoded.push(byte - UInt8(64));
+            };
+        };
+        let text = String.from_bytes(decoded.into_slice()).unwrap();
+        if text.contains("\r\n\r\n") then {
+            return Result[String].Ok(text);
+        };
+    };
+    return Result[String].Error("unreachable");
+};
+
+private let assert_concrete_http_error(result: Result[HttpResponse]): Void = when result in {
+    .Ok(_) then assert(false, "malformed response accepted"),
+    .Error(error) then {
+        if error is concrete: HttpError then {
+            let _ = concrete.kind();
+            assert(concrete.operation().count() > 0, "HTTP operation accessor");
+            assert(concrete.detail().count() > 0, "HTTP detail accessor");
+        } else {
+            assert(false, "malformed response should retain HttpError");
+        };
+    },
+};
+
+private let assert_timeout_error(result: Result[HttpResponse]): Void = when result in {
+    .Ok(_) then assert(false, "delayed response unexpectedly succeeded"),
+    .Error(error) then {
+        if error is concrete: HttpError then {
+            assert(concrete.kind() is .Timeout(), "total deadline kind");
+            assert(concrete.operation().count() > 0, "timeout operation accessor");
+            assert(concrete.detail().count() > 0, "timeout detail accessor");
+        } else {
+            assert(false, "timeout should retain HttpError");
+        };
+    },
+};
+
+private let send_trailer_response(
+    socket: TcpSocket,
+    trailer_byte: UInt8,
+    oversized: Bool,
+): Void = {
+    let response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\nX:".to_list(
+    );
+    let filler_count = if oversized then 65532 else 65531;
+    for _ in 0..<filler_count then {
+        response.push(UInt8(97));
+    };
+    response.push(trailer_byte);
+    response.push_slice("\r\n\r\n".as_bytes());
+    socket.write_all(from = response.into_slice()).unwrap();
+};
+
+private let read_policy_headers(socket: TcpSocket): Result[String] = {
+    let buffer = make_bytes(1);
+    let collected = List[UInt8].new();
+    while true then {
+        let n = socket.read(into = buffer) or return;
+        if n == 0 then {
+            return Result[String].Error("peer closed while reading headers");
+        };
+        collected.push(buffer[0]);
+        let text = collected.borrow_slice((bytes) => String.from_bytes_lossy(bytes));
+        if text.contains("\r\n\r\n") then {
+            return Result[String].Ok(text);
+        };
+    };
+    return Result[String].Error("unreachable");
+};
+
+private let assert_policy_kind(result: Result[HttpResponse], expected: String): Void = when result in {
+    .Ok(_) then assert(false, expected + ": unexpectedly succeeded"),
+    .Error(error) then {
+        if error is concrete: HttpError then {
+            assert(
+                expected == "redirect" and concrete.kind() is .Redirect() or expected == "proxy-auth" and concrete.kind(
+                ) is .ProxyAuth(),
+                expected + " kind",
+            );
+        } else {
+            assert(false, expected + ": concrete HttpError missing");
+        };
+    },
+};
+
+private let gzip_bytes(bytes: []UInt8): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = GzipEncoder[ByteBuffer].new_with_options(
+        storage,
+        CompressionOptions.new(),
+    ).unwrap();
+    encoder.write_all(from = bytes).unwrap();
+    encoder.finish().unwrap();
+    return storage.to_list();
+};
+
+private let deflate_bytes(bytes: []UInt8): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = ZlibEncoder[ByteBuffer].new_with_options(
+        storage,
+        CompressionOptions.new(),
+    ).unwrap();
+    encoder.write_all(from = bytes).unwrap();
+    encoder.finish().unwrap();
+    return storage.to_list();
+};
+
+private let read_compression_headers(socket: TcpSocket): String = {
+    let collected = List[UInt8].new();
+    let byte = make_bytes(1);
+    while true then {
+        let n = socket.read(into = byte).unwrap();
+        assert(n == 1, "HTTP request read");
+        collected.push(byte[0]);
+        let text = collected.borrow_slice((window) => String.from_bytes_lossy(window));
+        if text.contains("\r\n\r\n") then {
+            return text;
+        };
+    };
+    return "";
+};
+
+private let compression_response(prefix: String, body: FrozenList[UInt8]): List[UInt8] = {
+    let bytes = (prefix + "Content-Length: " + body.count().to_string() + "\r\nConnection: close\r\n\r\n").to_list(
+    );
+    bytes.push_slice(body.as_slice());
+    return bytes;
+};
+
+private type mutable OneChunkReader(mutable pending: Bool);
+
+private type unsafe sendable mutable NetHttpTestLogWriter(private storage: ByteBuffer);
+
+private type unsafe sendable mutable NetHttpTestLogSink(
+    private sink: JsonLineLogSink[NetHttpTestLogWriter],
+);
+
+given NetHttpTestLogWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = self.storage.write(from = from);
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+given NetHttpTestLogSink: LogSink {
+    public write(self, record: LogRecord): Result[Void] = self.sink.write(record);
+};
+
+given OneChunkReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if not self.pending then {
+            return Result[Int].Ok(0);
+        };
+        let bytes = "chunked upload".as_bytes();
+        let amount = min(into.count(), bytes.count());
+        for index in 0..<amount then {
+            into[index] = bytes[index];
+        };
+        self.pending = false;
+        return Result[Int].Ok(amount);
+    };
+};
+
+private let server_response(
+    context: HttpServerRequest,
+    logger: Logger,
+): Result[HttpResponse] = {
+    let request = context.request();
+    assert(context.request_id() > UInt64(0), "request id starts at one");
+    assert(context.peer_addr().to_string().starts_with("127.0.0.1:"), "peer address");
+    assert(not context.is_tls(), "plain server is not TLS");
+    assert(context.alpn().is_none(), "plain server has no ALPN");
+    assert(
+        context.peer_certificates().is_empty(),
+        "plain server has no peer certificate",
+    );
+    let fields = Dict[String, LogValue].new();
+    fields.insert("method", LogValue.String(request.method().to_string()));
+    fields.insert("path", LogValue.String(request.url().path()));
+    fields.insert("request_id", LogValue.UInt(context.request_id()));
+    fields.insert("peer", LogValue.String(context.peer_addr().to_string()));
+    logger.log(LogLevel.Info(), "http.request", fields);
+    if request.url().path() == "/json" then {
+        let request_body = when request.body() in {
+            .Some(body) then body,
+            .None() then return Result[HttpResponse].Error("missing JSON body"),
+        };
+        let decoder = JsonDecoder[HttpBody].new(request_body);
+        let value = decoder.decode_value() or return;
+        decoder.finish() or return;
+        let response = HttpResponse.new(
+            HttpStatus.new(UInt16(200)).expect("JSON response status"),
+        );
+        response.with_body(HttpBody.from_string(value.to_string()));
+        response.headers().set("Content-Type", "application/json").unwrap();
+        response.headers().set("X-Request-Id", context.request_id().to_string()).unwrap();
+        return Result[HttpResponse].Ok(response);
+    };
+    let response = HttpResponse.new(
+        HttpStatus.new(
+            if request.url().path() == "/reset" then UInt16(205) else UInt16(200),
+        ).expect("server response status"),
+    );
+    response.headers().set("X-Request-Id", context.request_id().to_string()).expect(
+        "server request id header",
+    );
+    when request.body() in {
+        .Some(body) then {
+            let bytes = body.read_all_limited(max_bytes = 1024) or let error in {
+                return Result[HttpResponse].Error(error);
+            };
+            response.with_body(HttpBody.from_bytes(bytes));
+        },
+        .None() then {
+            response.with_body(
+                if request.url().path() == "/reset" then HttpBody.from_string("")
+                else HttpBody.from_string(request.url().path()),
+            );
+        },
+    };
+    return Result[HttpResponse].Ok(response);
+};
+
+private let read_response_headers(socket: TcpSocket): String = {
+    let buffer = make_bytes(1);
+    let out = List[UInt8].new();
+    while true then {
+        let n = socket.read(into = buffer).unwrap();
+        if n == 0 then {
+            break;
+        };
+        out.push(buffer[0]);
+        let text = out.borrow_slice((window) => String.from_bytes_lossy(window));
+        if text.contains("\r\n\r\n") then {
+            return text;
+        };
+    };
+    return out.borrow_slice((window) => String.from_bytes_lossy(window));
+};
+
+private let send_raw_get(socket: TcpSocket, path: String): Void = {
+    let request = "GET " + path + " HTTP/1.1\r\n" + "Host: localhost\r\n" + "Connection: close\r\n\r\n";
+    socket.write_all(from = request.as_bytes()).unwrap();
+};
+
+private type TestFrame(fin: Bool, opcode: Int, payload: List[UInt8]);
+
+private let read_headers(socket: TcpSocket): Result[String] = {
+    let bytes = List[UInt8].new();
+    let one = make_bytes(1);
+    while true then {
+        let count = socket.read(into = one) or return;
+        if count == 0 then {
+            return Result[String].Error("peer closed during handshake");
+        };
+        bytes.push(one[0]);
+        if bytes.count() >= 4 and bytes[bytes.count() - 4] == UInt8(13) and bytes[
+            bytes.count() - 3
+        ] == UInt8(10) and bytes[bytes.count() - 2] == UInt8(13) and bytes[
+            bytes.count() - 1
+        ] == UInt8(10) then {
+            return bytes.borrow_slice((window) => String.from_bytes(window));
+        };
+    };
+    return Result[String].Error("unreachable");
+};
+
+private let send_server_frame(
+    socket: TcpSocket,
+    fin: Bool,
+    opcode: Int,
+    payload: []UInt8,
+): Result[Void] = {
+    assert(payload.count() <= 125, "test server frame payload");
+    let header = List[UInt8].new();
+    header.push(UInt8((if fin then Int(128) else Int(0)) + opcode));
+    header.push(UInt8(payload.count()));
+    header.push_slice(payload);
+    return header.borrow_slice((window) => socket.write_all(from = window));
+};
+
+private let read_client_frame(socket: TcpSocket): Result[TestFrame] = {
+    let header = make_bytes(2);
+    socket.read_exact(into = header) or return;
+    let fin = (header[0] & UInt8(128)) != UInt8(0);
+    assert((header[0] & UInt8(112)) == UInt8(0), "client RSV bits");
+    assert((header[1] & UInt8(128)) != UInt8(0), "client frame masked");
+    let length = Int(header[1] & UInt8(127));
+    assert(length <= 125, "test client payload size");
+    let mask = make_bytes(4);
+    socket.read_exact(into = mask) or return;
+    let payload = make_bytes(length);
+    if length > 0 then {
+        socket.read_exact(into = payload) or return;
+    };
+    for index in 0..<length then {
+        payload[index] = payload[index] ^ mask[index % 4];
+    };
+    let owned = List[UInt8].new();
+    owned.push_slice(payload);
+    return Result[TestFrame].Ok(TestFrame(fin, Int(header[0] & UInt8(15)), owned));
+};
+
+#test(timeout = 10s)
+let ip_networks(t: Test): Result[Void] = {
+    let _ = t;
+    // Parse + to_string round trip (canonical spelling).
+    let n = IpNet.parse("10.0.0.0/8").unwrap();
+    assert(n.to_string() == "10.0.0.0/8", "v4 round trip");
+    assert(n.prefix_len() == 8, "prefix len");
+    assert(n.is_ipv4(), "is v4");
+    assert(n.addr() == IpAddr.parse("10.0.0.0").unwrap(), "stored addr keeps host bits");
+    assert(n == IpNet.parse("10.0.0.0/8").unwrap(), "IpNet equality");
+
+    // trait 面：Parseable（泛型界）+ Hash（等值即等哈希）。
+    let via_trait = parse_as[IpNet]("10.0.0.0/8");
+    assert(via_trait == n, "IpNet: Parseable bound");
+    assert(n.hash() == IpNet.parse("10.0.0.0/8").unwrap().hash(), "IpNet: Hash");
+
+    // Network clears host bits; broadcast sets them.
+    let n2 = IpNet.parse("192.168.1.130/24").unwrap();
+    assert(n2.network() == IpAddr.parse("192.168.1.0").unwrap(), "network clears host bits");
+    assert(n2.broadcast().unwrap() == IpAddr.parse("192.168.1.255").unwrap(), "broadcast sets host bits");
+    assert(n2.network().to_string() == "192.168.1.0", "network to_string");
+    assert(n2.prefix_len() == 24, "n2 prefix len");
+
+    // contains: inside / outside / family mismatch.
+    assert(n2.contains(IpAddr.parse("192.168.1.7").unwrap()), "inside");
+    assert(not n2.contains(IpAddr.parse("192.168.2.7").unwrap()), "outside");
+    assert(not n2.contains(IpAddr.parse("::1").unwrap()), "family mismatch never contains");
+
+    // A partial-byte prefix matches on the mask.
+    let n2b = IpNet.parse("10.1.2.3/12").unwrap();
+    assert(n2b.network() == IpAddr.parse("10.0.0.0").unwrap(), "/12 network rounds to the mask");
+    assert(n2b.contains(IpAddr.parse("10.15.255.255").unwrap()), "/12 contains its whole block");
+    assert(not n2b.contains(IpAddr.parse("10.16.0.0").unwrap()), "/12 excludes the next block");
+
+    // Prefix edges: /32 (a single host) and /0 (everything of the family).
+    let host = IpNet.parse("203.0.113.9/32").unwrap();
+    assert(host.contains(IpAddr.parse("203.0.113.9").unwrap()), "/32 contains itself");
+    assert(not host.contains(IpAddr.parse("203.0.113.10").unwrap()), "/32 excludes others");
+    let any4 = IpNet.parse("0.0.0.0/0").unwrap();
+    assert(any4.contains(IpAddr.parse("8.8.8.8").unwrap()), "/0 contains everything v4");
+    assert(not any4.contains(IpAddr.parse("::1").unwrap()), "/0 v4 excludes v6");
+    assert(any4.network() == IpAddr.parse("0.0.0.0").unwrap(), "/0 network");
+
+    // IPv6: parse, contains, network, and the absent broadcast.
+    let n6 = IpNet.parse("2001:db8::/32").unwrap();
+    assert(n6.is_ipv4() == false, "is v6");
+    assert(n6.to_string() == "2001:db8::/32", "v6 round trip");
+    assert(n6.contains(IpAddr.parse("2001:db8::1").unwrap()), "v6 inside");
+    assert(not n6.contains(IpAddr.parse("2001:db9::1").unwrap()), "v6 outside");
+    assert(n6.network() == IpAddr.parse("2001:db8::").unwrap(), "v6 network");
+    assert(n6.broadcast().is_none(), "v6 has no broadcast");
+
+    // v6 partial-byte prefix: bit 33 splits the block.
+    let n6b = IpNet.parse("2001:db8::/33").unwrap();
+    assert(n6b.contains(IpAddr.parse("2001:db8:7fff::").unwrap()), "/33 lower half inside");
+    assert(not n6b.contains(IpAddr.parse("2001:db8:8000::").unwrap()), "/33 upper half outside");
+
+    // Checked construction validates the prefix against the family.
+    assert(IpNet.new(IpAddr.parse("10.0.0.0").unwrap(), 33).is_error(), "v4 /33 out of range");
+    assert(IpNet.new(IpAddr.parse("::1").unwrap(), 129).is_error(), "v6 /129 out of range");
+    assert(IpNet.new(IpAddr.parse("::1").unwrap(), 128).is_ok(), "v6 /128 ok");
+
+    // Malformed spellings are errors, never partial parses.
+    assert(IpNet.parse("10.0.0.0").is_error(), "missing prefix");
+    assert(IpNet.parse("10.0.0.0/").is_error(), "empty prefix");
+    assert(IpNet.parse("10.0.0.0/08").is_error(), "leading-zero prefix");
+    assert(IpNet.parse("10.0.0.0/33").is_error(), "v4 prefix out of range");
+    assert(IpNet.parse("::1/129").is_error(), "v6 prefix out of range");
+    assert(IpNet.parse("10.0.0.0/abc").is_error(), "non-numeric prefix");
+    assert(IpNet.parse("1.2.3/8").is_error(), "bad address");
+    assert(IpNet.parse("/8").is_error(), "empty address");
+
+    return pass();
+};
+
+#test(timeout = 10s)
+let ip_addresses(t: Test): Result[Void] = {
+    let _ = t;
+    // ========================================================================
+    // Ipv4Addr: new + octets roundtrip
+    // ========================================================================
+    let a1 = Ipv4Addr.new(192, 168, 1, 100);
+    let octs = a1.octets();
+    // [N]T 无 count()：长度由下方逐下标断言覆盖。
+    assert(octs[0] == UInt8(192), "octet a");
+    assert(octs[1] == UInt8(168), "octet b");
+    assert(octs[2] == UInt8(1), "octet c");
+    assert(octs[3] == UInt8(100), "octet d");
+
+    // ========================================================================
+    // Ipv4Addr: static constructors
+    // ========================================================================
+    let lo = Ipv4Addr.localhost();
+    assert(lo.to_string() == "127.0.0.1", "localhost");
+    let un = Ipv4Addr.unspecified();
+    assert(un.to_string() == "0.0.0.0", "unspecified");
+    let bc = Ipv4Addr.broadcast();
+    assert(bc.to_string() == "255.255.255.255", "broadcast");
+
+    // ========================================================================
+    // Ipv4Addr: from_string valid inputs
+    // ========================================================================
+    let p1 = Ipv4Addr.parse("192.168.1.1");
+    when p1 in {
+        .Ok(addr) then {
+            let o = addr.octets();
+            assert(o[0] == UInt8(192), "parse octet a");
+            assert(o[1] == UInt8(168), "parse octet b");
+            assert(o[2] == UInt8(1), "parse octet c");
+            assert(o[3] == UInt8(1), "parse octet d");
+        },
+        .Error(_) then assert(false, "from_string should succeed"),
+    };
+    assert(is_ok(Ipv4Addr.parse("0.0.0.0")), "parse 0.0.0.0");
+    assert(is_ok(Ipv4Addr.parse("255.255.255.255")), "parse 255.255.255.255");
+
+    // ========================================================================
+    // Ipv4Addr: from_string invalid inputs
+    // ========================================================================
+    assert(is_err_v4(Ipv4Addr.parse("01.02.03.04")), "leading zeros");
+    assert(is_err_v4(Ipv4Addr.parse("256.0.0.0")), "out of range");
+    assert(is_err_v4(Ipv4Addr.parse("192.168.1")), "incomplete");
+    assert(is_err_v4(Ipv4Addr.parse("")), "empty");
+    assert(is_err_v4(Ipv4Addr.parse("1.2.3.4.5")), "too many octets");
+    assert(is_err_v4(Ipv4Addr.parse("abc")), "non-numeric");
+    assert(is_err_v4(Ipv4Addr.parse("1..2.3")), "consecutive dots");
+
+    // ========================================================================
+    // Ipv4Addr: to_string + roundtrip
+    // ========================================================================
+    let rt1 = Ipv4Addr.new(10, 0, 0, 1);
+    let s1 = rt1.to_string();
+    assert(s1 == "10.0.0.1", "to_string");
+    let rt1_back = Ipv4Addr.parse(s1).unwrap();
+    assert(rt1.equals(rt1_back), "roundtrip");
+
+    // ========================================================================
+    // Ipv4Addr: classification methods
+    // ========================================================================
+    assert(Ipv4Addr.new(127, 0, 0, 1).is_loopback(), "127.0.0.1 loopback");
+    assert(Ipv4Addr.new(127, 255, 0, 0).is_loopback(), "127.255.0.0 loopback");
+    assert(not Ipv4Addr.new(128, 0, 0, 1).is_loopback(), "128.0.0.1 not loopback");
+
+    assert(Ipv4Addr.new(0, 0, 0, 0).is_unspecified(), "0.0.0.0 unspecified");
+    assert(not Ipv4Addr.new(0, 0, 0, 1).is_unspecified(), "0.0.0.1 not unspecified");
+
+    assert(Ipv4Addr.new(255, 255, 255, 255).is_broadcast(), "broadcast");
+    assert(not Ipv4Addr.new(255, 255, 255, 0).is_broadcast(), "not broadcast");
+
+    assert(Ipv4Addr.new(224, 0, 0, 1).is_multicast(), "224.0.0.1 multicast");
+    assert(Ipv4Addr.new(239, 255, 255, 255).is_multicast(), "239.x multicast");
+    assert(not Ipv4Addr.new(240, 0, 0, 1).is_multicast(), "240.x not multicast");
+
+    assert(Ipv4Addr.new(10, 0, 0, 1).is_private(), "10.x private");
+    assert(Ipv4Addr.new(172, 16, 0, 1).is_private(), "172.16.x private");
+    assert(Ipv4Addr.new(172, 31, 255, 255).is_private(), "172.31.x private");
+    assert(not Ipv4Addr.new(172, 32, 0, 0).is_private(), "172.32.x not private");
+    assert(Ipv4Addr.new(192, 168, 0, 1).is_private(), "192.168.x private");
+    assert(not Ipv4Addr.new(8, 8, 8, 8).is_private(), "8.8.8.8 not private");
+
+    // ========================================================================
+    // Ipv4Addr: equals
+    // ========================================================================
+    assert(Ipv4Addr.new(1, 2, 3, 4).equals(Ipv4Addr.new(1, 2, 3, 4)), "equal");
+    assert(not Ipv4Addr.new(1, 2, 3, 4).equals(Ipv4Addr.new(1, 2, 3, 5)), "not equal");
+
+    // ========================================================================
+    // Ipv6Addr: new + segments roundtrip
+    // ========================================================================
+    let v6a = Ipv6Addr.new(8193, 3512, 0, 0, 0, 0, 0, 1);
+    let segs = v6a.segments();
+    // [N]T 无 count()：长度由下方逐下标断言覆盖。
+    assert(segs[0] == UInt16(8193), "seg a");
+    assert(segs[1] == UInt16(3512), "seg b");
+    assert(segs[7] == UInt16(1), "seg h");
+
+    // ========================================================================
+    // Ipv6Addr: static constructors
+    // ========================================================================
+    let v6lo = Ipv6Addr.localhost();
+    assert(v6lo.to_string() == "::1", "ipv6 localhost");
+    let v6un = Ipv6Addr.unspecified();
+    assert(v6un.to_string() == "::", "ipv6 unspecified");
+
+    // ========================================================================
+    // Ipv6Addr: from_string valid inputs
+    // ========================================================================
+    assert(is_ok_v6(Ipv6Addr.parse("::1")), "parse ::1");
+    when Ipv6Addr.parse("::1") in {
+        .Ok(addr) then assert(addr.is_loopback(), "::1 is loopback"),
+        .Error(_) then {},
+    };
+    assert(is_ok_v6(Ipv6Addr.parse("2001:db8::1")), "parse 2001:db8::1");
+    assert(is_ok_v6(Ipv6Addr.parse("fe80::1")), "parse fe80::1");
+    assert(is_ok_v6(Ipv6Addr.parse("::")), "parse ::");
+    assert(is_ok_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:8")), "parse full form");
+
+    // ========================================================================
+    // Ipv6Addr: from_string invalid inputs
+    // ========================================================================
+    assert(is_err_v6(Ipv6Addr.parse("::1::2")), "multiple ::");
+    assert(is_err_v6(Ipv6Addr.parse("")), "empty");
+    assert(is_err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:8:9")), "too many groups");
+    assert(is_err_v6(Ipv6Addr.parse("gggg::1")), "invalid hex");
+
+    // ========================================================================
+    // Ipv6Addr: to_string + roundtrip
+    // ========================================================================
+    let v6rt = Ipv6Addr.new(8193, 3512, 0, 0, 0, 0, 0, 1);
+    let v6s = v6rt.to_string();
+    assert(v6s == "2001:db8::1", "ipv6 to_string");
+    let v6rt_back = Ipv6Addr.parse(v6s).unwrap();
+    assert(v6rt.equals(v6rt_back), "ipv6 roundtrip");
+
+    // ========================================================================
+    // Ipv6Addr: classification methods
+    // ========================================================================
+    assert(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1).is_loopback(), "::1 loopback");
+    assert(not Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 2).is_loopback(), "::2 not loopback");
+    assert(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 0).is_unspecified(), ":: unspecified");
+    assert(
+        not Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1).is_unspecified(),
+        "::1 not unspecified",
+    );
+    assert(Ipv6Addr.new(65280, 0, 0, 0, 0, 0, 0, 0).is_multicast(), "ff00:: multicast");
+    assert(Ipv6Addr.new(65535, 0, 0, 0, 0, 0, 0, 0).is_multicast(), "ffff:: multicast");
+    assert(
+        not Ipv6Addr.new(65279, 0, 0, 0, 0, 0, 0, 0).is_multicast(),
+        "feff:: not multicast",
+    );
+
+    // ========================================================================
+    // Ipv6Addr: equals
+    // ========================================================================
+    assert(
+        Ipv6Addr.localhost().equals(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1)),
+        "ipv6 equal",
+    );
+    assert(not Ipv6Addr.localhost().equals(Ipv6Addr.unspecified()), "ipv6 not equal");
+
+    // ========================================================================
+    // IpAddr: from_string auto-detect
+    // ========================================================================
+    let ip1 = IpAddr.parse("192.168.1.1");
+    assert(is_ok_ip(ip1), "ipaddr parse v4");
+    when ip1 in {
+        .Ok(addr) then assert(addr.is_ipv4(), "should be v4"),
+        .Error(_) then {},
+    };
+    let ip2 = IpAddr.parse("::1");
+    assert(is_ok_ip(ip2), "ipaddr parse v6");
+    when ip2 in {
+        .Ok(addr) then assert(addr.is_ipv6(), "should be v6"),
+        .Error(_) then {},
+    };
+    assert(is_err_ip(IpAddr.parse("not_an_ip")), "ipaddr invalid");
+    assert(is_err_ip(IpAddr.parse("")), "ipaddr empty");
+
+    // ========================================================================
+    // IpAddr: delegation methods
+    // ========================================================================
+    let ipv4_lo = IpAddr.V4(Ipv4Addr.localhost());
+    assert(ipv4_lo.is_loopback(), "v4 loopback delegate");
+    assert(not ipv4_lo.is_unspecified(), "v4 not unspecified delegate");
+    assert(not ipv4_lo.is_multicast(), "v4 not multicast delegate");
+    assert(ipv4_lo.is_ipv4(), "is_ipv4");
+    assert(not ipv4_lo.is_ipv6(), "not is_ipv6");
+    assert(ipv4_lo.to_string() == "127.0.0.1", "v4 to_string delegate");
+
+    let ipv6_lo = IpAddr.V6(Ipv6Addr.localhost());
+    assert(ipv6_lo.is_loopback(), "v6 loopback delegate");
+    assert(not ipv6_lo.is_unspecified(), "v6 not unspecified delegate");
+    assert(ipv6_lo.is_ipv6(), "is_ipv6");
+    assert(not ipv6_lo.is_ipv4(), "not is_ipv4");
+    assert(ipv6_lo.to_string() == "::1", "v6 to_string delegate");
+
+    let ip_rt = IpAddr.parse("10.0.0.1").unwrap();
+    let ip_rt_back = IpAddr.parse(ip_rt.to_string()).unwrap();
+    assert(ip_rt.equals(ip_rt_back), "ipaddr roundtrip");
+
+    // ========================================================================
+    // IpAddr: equals
+    // ========================================================================
+    let eq1 = IpAddr.V4(Ipv4Addr.new(1, 2, 3, 4));
+    let eq2 = IpAddr.V4(Ipv4Addr.new(1, 2, 3, 4));
+    let eq3 = IpAddr.V6(Ipv6Addr.localhost());
+    assert(eq1.equals(eq2), "ipaddr v4 equal");
+    assert(not eq1.equals(eq3), "ipaddr v4 != v6");
+    assert(
+        eq3.equals(IpAddr.V6(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1))),
+        "ipaddr v6 equal",
+    );
+    return pass();
+};
+
+#test(timeout = 10s)
+let ip_address_parse_edges(t: Test): Result[Void] = {
+    let _ = t;
+    // ========================================================================
+    // Ipv4Addr: octet accumulation must not wrap modulo 2^64
+    // ========================================================================
+    assert(err_v4(Ipv4Addr.parse("18446744073709551616.1.2.3")), "2^64 wrap rejected");
+    assert(err_v4(Ipv4Addr.parse("4294967296.1.2.3")), "2^32 wrap rejected");
+    assert(err_v4(Ipv4Addr.parse("999.1.2.3")), "999 rejected");
+    assert(err_v4(Ipv4Addr.parse("1.2.3.9999")), "9999 rejected");
+    assert(err_v4(Ipv4Addr.parse("1844674407370955161618446744073709551616.1.2.3")), "long wrap rejected");
+    // still accepted: valid octets and a zero octet
+    assert(not err_v4(Ipv4Addr.parse("0.1.2.3")), "0.1.2.3 ok");
+    assert(not err_v4(Ipv4Addr.parse("255.255.255.255")), "255.255.255.255 ok");
+
+    // ========================================================================
+    // Ipv6Addr: embedded dotted-quad tail (RFC 4291 §2.2 / RFC 5952 §5)
+    // ========================================================================
+    assert(ok_v6(Ipv6Addr.parse("::ffff:192.168.1.1")), "::ffff:192.168.1.1 ok");
+    when Ipv6Addr.parse("::ffff:192.168.1.1") in {
+        .Ok(a) then assert(a.to_string() == "::ffff:c0a8:101", "map form: " + a.to_string()),
+        .Error(_) then assert(false, "should parse"),
+    };
+    assert(ok_v6(Ipv6Addr.parse("::192.168.1.1")), "::192.168.1.1 ok");
+    when Ipv6Addr.parse("::192.168.1.1") in {
+        .Ok(a) then assert(a.to_string() == "::c0a8:101", "v4-compat form: " + a.to_string()),
+        .Error(_) then assert(false, "should parse"),
+    };
+    assert(ok_v6(Ipv6Addr.parse("1:2:3:4:5:6:1.2.3.4")), "full embedded ok");
+    when Ipv6Addr.parse("1:2:3:4:5:6:1.2.3.4") in {
+        .Ok(a) then assert(a.to_string() == "1:2:3:4:5:6:102:304", "full embedded: " + a.to_string()),
+        .Error(_) then assert(false, "should parse"),
+    };
+    assert(err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:1.2.3.4")), "9 groups rejected");
+    assert(err_v6(Ipv6Addr.parse("::1.2.3.4.5")), "bad embedded v4 rejected");
+    assert(err_v6(Ipv6Addr.parse("1.2.3.4")), "bare v4 is not v6");
+    assert(err_v6(Ipv6Addr.parse("::1.2.3.4:5")), "embedded v4 must be the tail");
+
+    // ========================================================================
+    // Ipv6Addr: '::' must compress at least one group (RFC 4291 §2.2)
+    // ========================================================================
+    assert(err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:8::")), "trailing :: over 8 groups rejected");
+    assert(err_v6(Ipv6Addr.parse("::1:2:3:4:5:6:7:8")), "leading :: over 8 groups rejected");
+    assert(err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7::8")), ":: compressing zero groups rejected");
+    assert(err_v6(Ipv6Addr.parse("1:2:3:4:5:6::1.2.3.4")), ":: compressing zero groups (embedded) rejected");
+    assert(ok_v6(Ipv6Addr.parse("::")), ":: ok");
+    assert(ok_v6(Ipv6Addr.parse("1:2:3:4:5:6:7::")), "1:2:3:4:5:6:7:: ok");
+    assert(ok_v6(Ipv6Addr.parse("::ffff:255.255.255.255")), "::ffff:255.255.255.255 ok");
+    return pass();
+};
+
+#test(timeout = 10s)
+let socket_addresses(t: Test): Result[Void] = {
+    let _ = t;
+    // ========================================================================
+    // SocketAddr: new + field access
+    // ========================================================================
+    let ip = IpAddr.V4(Ipv4Addr.new(127, 0, 0, 1));
+    let sa = SocketAddr.new(ip, UInt16(8080));
+    assert(sa.port() == UInt16(8080), "port");
+    assert(sa.is_ipv4(), "is_ipv4");
+    assert(not sa.is_ipv6(), "not is_ipv6");
+    assert(sa.ip().is_loopback(), "ip is loopback");
+
+    // ========================================================================
+    // SocketAddr: from_ipv4
+    // ========================================================================
+    let sa4 = SocketAddr.from_ipv4(Ipv4Addr.new(10, 0, 0, 1), UInt16(3000));
+    assert(sa4.port() == UInt16(3000), "from_ipv4 port");
+    assert(sa4.is_ipv4(), "from_ipv4 is_ipv4");
+    assert(sa4.ip().to_string() == "10.0.0.1", "from_ipv4 ip");
+
+    // ========================================================================
+    // SocketAddr: from_ipv6
+    // ========================================================================
+    let sa6 = SocketAddr.from_ipv6(Ipv6Addr.localhost(), UInt16(9090));
+    assert(sa6.port() == UInt16(9090), "from_ipv6 port");
+    assert(sa6.is_ipv6(), "from_ipv6 is_ipv6");
+    assert(not sa6.is_ipv4(), "from_ipv6 not is_ipv4");
+    assert(sa6.ip().to_string() == "::1", "from_ipv6 ip");
+
+    // ========================================================================
+    // SocketAddr: from_string valid inputs
+    // ========================================================================
+    let ps1 = SocketAddr.parse("127.0.0.1:8080");
+    when ps1 in {
+        .Ok(addr) then {
+            assert(addr.port() == UInt16(8080), "parse v4 port");
+            assert(addr.is_ipv4(), "parse v4 is_ipv4");
+            assert(addr.ip().to_string() == "127.0.0.1", "parse v4 ip");
+        },
+        .Error(_) then assert(false, "from_string v4 should succeed"),
+    };
+    let ps2 = SocketAddr.parse("[::1]:8080");
+    when ps2 in {
+        .Ok(addr) then {
+            assert(addr.port() == UInt16(8080), "parse v6 port");
+            assert(addr.is_ipv6(), "parse v6 is_ipv6");
+            assert(addr.ip().to_string() == "::1", "parse v6 ip");
+        },
+        .Error(_) then assert(false, "from_string v6 should succeed"),
+    };
+    assert(is_ok_sa(SocketAddr.parse("0.0.0.0:0")), "parse 0.0.0.0:0");
+    assert(is_ok_sa(SocketAddr.parse("255.255.255.255:65535")), "parse max");
+
+    // ========================================================================
+    // SocketAddr: from_string invalid inputs
+    // ========================================================================
+    assert(is_err_sa(SocketAddr.parse("")), "empty");
+    assert(is_err_sa(SocketAddr.parse("127.0.0.1")), "no port");
+    assert(is_err_sa(SocketAddr.parse(":8080")), "no ip");
+    assert(is_err_sa(SocketAddr.parse("127.0.0.1:99999")), "port out of range");
+    assert(is_err_sa(SocketAddr.parse("[::1]")), "v6 no port");
+    assert(is_err_sa(SocketAddr.parse("[::1]:")), "v6 empty port");
+    assert(is_err_sa(SocketAddr.parse("127.0.0.1:08080")), "leading zero port");
+
+    // ========================================================================
+    // SocketAddr: to_string + roundtrip
+    // ========================================================================
+    let ts1 = SocketAddr.from_ipv4(Ipv4Addr.new(192, 168, 1, 1), UInt16(443));
+    assert(ts1.to_string() == "192.168.1.1:443", "v4 to_string");
+    let ts1_back = SocketAddr.parse(ts1.to_string()).unwrap();
+    assert(ts1.equals(ts1_back), "v4 roundtrip");
+
+    let ts2 = SocketAddr.from_ipv6(Ipv6Addr.localhost(), UInt16(80));
+    assert(ts2.to_string() == "[::1]:80", "v6 to_string");
+    let ts2_back = SocketAddr.parse(ts2.to_string()).unwrap();
+    assert(ts2.equals(ts2_back), "v6 roundtrip");
+
+    // ========================================================================
+    // SocketAddr: equals
+    // ========================================================================
+    let e1 = SocketAddr.from_ipv4(Ipv4Addr.new(1, 2, 3, 4), UInt16(80));
+    let e2 = SocketAddr.from_ipv4(Ipv4Addr.new(1, 2, 3, 4), UInt16(80));
+    let e3 = SocketAddr.from_ipv4(Ipv4Addr.new(1, 2, 3, 4), UInt16(81));
+    assert(e1.equals(e2), "equal");
+    assert(not e1.equals(e3), "not equal different port");
+
+    // ========================================================================
+    // Shutdown: enum variants exist
+    // ========================================================================
+    let s1 = Shutdown.Read();
+    let s2 = Shutdown.Write();
+    let s3 = Shutdown.Both();
+    when s1 in {
+        .Read() then {},
+        .Write() then assert(false, "should be Read"),
+        .Both() then assert(false, "should be Read"),
+    };
+    when s2 in {
+        .Read() then assert(false, "should be Write"),
+        .Write() then {},
+        .Both() then assert(false, "should be Write"),
+    };
+    when s3 in {
+        .Read() then assert(false, "should be Both"),
+        .Write() then assert(false, "should be Both"),
+        .Both() then {},
+    };
+    return pass();
+};
+
+#test(timeout = 10s)
+let socket_option_encoding(t: Test): Result[Void] = {
+    let _ = t;
+    // ========================================================================
+    // Timeout set/get round-trip through the platform encoding
+    // (DWORD milliseconds on Windows, struct timeval elsewhere)
+    // ========================================================================
+    let sock = UdpSocket.bind("127.0.0.1:0").unwrap();
+
+    sock.set_read_timeout(Option[Duration].Some(2s)).unwrap();
+    when sock.read_timeout().unwrap() in {
+        .Some(d) then assert(d.as_seconds() == Int64(2), "read timeout 2s"),
+        .None() then assert(false, "read timeout should be Some"),
+    };
+
+    sock.set_write_timeout(Option[Duration].Some(3s)).unwrap();
+    when sock.write_timeout().unwrap() in {
+        .Some(d) then assert(d.as_seconds() == Int64(3), "write timeout 3s"),
+        .None() then assert(false, "write timeout should be Some"),
+    };
+
+    // Sub-second durations pin the millisecond/microsecond fields of the
+    // encoding (a seconds-vs-milliseconds confusion shows up here).
+    sock.set_read_timeout(Option[Duration].Some(1500ms)).unwrap();
+    when sock.read_timeout().unwrap() in {
+        .Some(d) then assert(d.as_milliseconds() == Int64(1500), "read timeout 1500ms"),
+        .None() then assert(false, "read timeout should be Some"),
+    };
+    // 240ms, not 250ms: the kernel stores SO_RCVTIMEO in timer ticks, and
+    // 250ms lands on a half tick at HZ=250 -- it reads back 252ms there.
+    // 240ms is a whole number of ticks at every standard HZ (25/100/250/
+    // 300/1000), so the set/get round-trip is exact on Windows and POSIX.
+    sock.set_read_timeout(Option[Duration].Some(240ms)).unwrap();
+    when sock.read_timeout().unwrap() in {
+        .Some(d) then assert(d.as_milliseconds() == Int64(240), "read timeout 240ms"),
+        .None() then assert(false, "read timeout should be Some"),
+    };
+
+    // None clears the timeout
+    sock.set_read_timeout(Option[Duration].None()).unwrap();
+    when sock.read_timeout().unwrap() in {
+        .Some(_) then assert(false, "cleared read timeout should be None"),
+        .None() then {},
+    };
+    sock.set_write_timeout(Option[Duration].None()).unwrap();
+    when sock.write_timeout().unwrap() in {
+        .Some(_) then assert(false, "cleared write timeout should be None"),
+        .None() then {},
+    };
+
+    // ========================================================================
+    // recv_from with an empty span is a caller error, not a fabricated
+    // 0.0.0.0:0 sender
+    // ========================================================================
+    let empty = make_bytes(0);
+    when sock.recv_from(into = empty) in {
+        .Ok(_) then assert(false, "empty span should be an error"),
+        .Error(e) then assert(
+            e.message() == "recv_from: buffer span is empty",
+            "empty span error text",
+        ),
+    };
+
+    let big = make_bytes(8);
+    when sock.recv_from(into = big[3..<3]) in {
+        .Ok(_) then assert(false, "empty sub-span should be an error"),
+        .Error(e) then assert(
+            e.message() == "recv_from: buffer span is empty",
+            "empty sub-span error text",
+        ),
+    };
+    return pass();
+};
+
+#test(timeout = 15s)
+let socket_read_timeout(t: Test): Result[Void] = {
+    let _ = t;
+    let listener = TcpSocketListener.bind("127.0.0.1:0").expect("bind");
+    t.cleanup(() => listener.close());
+    let server_addr = listener.local_addr().expect("addr");
+    let server = spawn_parallel_task(
+        () => {
+            let pair = listener.accept().expect("accept");
+            // 服务端不发一字节；睡过客户端的读超时窗口再收场。
+            let _ = sleep(500ms);
+            let _ = pair.first;
+        },
+    );
+
+    let client = TcpSocket.connect(server_addr.to_string()).expect("connect");
+    client.set_read_timeout(Option[Duration].Some(100ms)).expect("set read timeout");
+    assert(
+        client.read_timeout().unwrap() == Option[Duration].Some(100ms),
+        "read_timeout getter round-trips",
+    );
+
+    let mutable buf = make_bytes(64);
+    let start = MonoTime.now();
+    when client.read(into = buf) in {
+        .Ok(_) then panic("read must time out on a silent peer"),
+        .Error(e) then assert(
+            e.message() == "operation timed out",
+            "timeout error text, got: \(e.message())",
+        ),
+    };
+    let elapsed = start.elapsed().as_milliseconds();
+    assert(elapsed >= 80, "timeout fires near the deadline, got \(elapsed)ms");
+    assert(elapsed < 500, "timeout does not wait for the peer, got \(elapsed)ms");
+
+    // client 的 Drop = 关闭（句柄出域即收场）。
+    let _ = server.wait();
+    return pass();
+};
+
+#test(timeout = 30s)
+let tcp_public_contract(t: Test): Result[Void] = {
+    let _ = t;
+    // ========================================================================
+    // 1. TCP echo: bind → connect → accept → write → read → shutdown
+    // ========================================================================
+    let listener = TcpSocketListener.bind("127.0.0.1:0").expect("tcp_echo bind listener");
+    t.cleanup(() => listener.close());
+    let server_addr = listener.local_addr().expect("tcp_echo listener local_addr");
+
+    let echo_done = AtomicBool.new(false);
+    let server_thread = spawn_parallel_task(
+        () => {
+            let pair = listener.accept().expect("tcp_echo server accept");
+            let client_sock = pair.first;
+            let mutable rbuf = make_bytes(64);
+            let n = client_sock.read(into = rbuf).expect("tcp_echo server read");
+            assert(n > 0, "server read bytes");
+            client_sock.write(from = rbuf[0..<n]).expect("tcp_echo server write");
+            client_sock.shutdown(Shutdown.Both()).expect("tcp_echo server shutdown");
+            echo_done.store(true);
+        },
+    );
+
+    let client = TcpSocket.connect(server_addr.to_string()).expect(
+        "tcp_echo client connect",
+    );
+    let wbuf = "hello tcp".as_bytes();
+    client.write(from = wbuf).expect("tcp_echo client write");
+
+    let mutable rbuf = make_bytes(64);
+    let n = client.read(into = rbuf).expect("tcp_echo client read");
+    assert(n == 9, "client read 9 bytes");
+    let content = unsafe {
+        String.from_bytes(rbuf[0..<n]).expect("tcp_echo utf8 decode")
+    };
+    assert(content == "hello tcp", "echo content");
+    client.shutdown(Shutdown.Both()).expect("tcp_echo client shutdown");
+
+    server_thread.wait().expect("tcp_echo server wait");
+    assert(echo_done.load(), "echo done");
+
+    // ========================================================================
+    // 2. local_addr / peer_addr
+    // ========================================================================
+    let listener2 = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => listener2.close());
+    let addr2 = listener2.local_addr().unwrap();
+    assert(addr2.is_ipv4(), "listener addr is ipv4");
+    assert(addr2.ip().to_string() == "127.0.0.1", "listener ip");
+
+    let server_thread2 = spawn_parallel_task(
+        () => {
+            let pair = listener2.accept().unwrap();
+            let _ = pair.first;
+        },
+    );
+
+    let client2 = TcpSocket.connect(addr2.to_string()).unwrap();
+    let cl_local = client2.local_addr().unwrap();
+    assert(cl_local.is_ipv4(), "client local is ipv4");
+    let cl_peer = client2.peer_addr().unwrap();
+    assert(cl_peer.equals(addr2), "client peer == server addr");
+
+    let _ = server_thread2.wait();
+
+    // ========================================================================
+    // 3. TCP_NODELAY set/get roundtrip
+    // ========================================================================
+    let listener3 = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => listener3.close());
+    let addr3 = listener3.local_addr().unwrap();
+
+    let server_thread3 = spawn_parallel_task(
+        () => {
+            let pair = listener3.accept().unwrap();
+            let _ = pair.first;
+        },
+    );
+
+    let client3 = TcpSocket.connect(addr3.to_string()).unwrap();
+    client3.set_nodelay(true).unwrap();
+    let nd = client3.nodelay().unwrap();
+    assert(nd, "nodelay should be true");
+    client3.set_nodelay(false).unwrap();
+    let nd2 = client3.nodelay().unwrap();
+    assert(not nd2, "nodelay should be false");
+
+    let _ = server_thread3.wait();
+
+    // ========================================================================
+    // 4. Timeout set/get roundtrip
+    // ========================================================================
+    let listener4 = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => listener4.close());
+    let addr4 = listener4.local_addr().unwrap();
+
+    let server_thread4 = spawn_parallel_task(
+        () => {
+            let pair = listener4.accept().unwrap();
+            let _ = pair.first;
+        },
+    );
+
+    let client4 = TcpSocket.connect(addr4.to_string()).unwrap();
+    let timeout_dur = 2s;
+    client4.set_read_timeout(Option[Duration].Some(timeout_dur)).unwrap();
+    let rt = client4.read_timeout().unwrap();
+    when rt in {
+        .Some(d) then assert(d.as_seconds() == Int64(2), "read timeout 2s"),
+        .None() then assert(false, "read timeout should be Some"),
+    };
+
+    client4.set_write_timeout(Option[Duration].Some(3s)).unwrap();
+    let wt = client4.write_timeout().unwrap();
+    when wt in {
+        .Some(d) then assert(d.as_seconds() == Int64(3), "write timeout 3s"),
+        .None() then assert(false, "write timeout should be Some"),
+    };
+
+    // Clear timeout
+    client4.set_read_timeout(Option[Duration].None()).unwrap();
+    let rt2 = client4.read_timeout().unwrap();
+    when rt2 in {
+        .Some(_) then assert(false, "read timeout should be None"),
+        .None() then {},
+    };
+
+    let _ = server_thread4.wait();
+
+    // ========================================================================
+    // 5. Connect to non-existent address returns Error
+    // ========================================================================
+    let refused_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => refused_listener.close());
+    let refused_addr = refused_listener.local_addr().unwrap();
+    refused_listener.close().unwrap();
+    let bad = TcpSocket.connect(refused_addr.to_string());
+    assert(is_err_tcp(bad), "connect to released ephemeral port should fail");
+    when bad in {
+        .Ok(_) then panic("released port should not connect"),
+        .Error(e) then {
+            if e is se: SystemError then {
+                assert(
+                    se.kind() is .ConnectionRefused(),
+                    "connect failure maps to ConnectionRefused",
+                );
+                assert(
+                    se.operation() == "connect TCP socket",
+                    "connect operation is retained",
+                );
+                assert(
+                    se.subject() == Option[String].Some(refused_addr.to_string()),
+                    "connect subject is retained",
+                );
+            } else {
+                panic("connect failure must expose SystemError");
+            };
+        },
+    };
+
+    // ========================================================================
+    // 6. Peer close → read returns Ok(0) (EOF)
+    // ========================================================================
+    let listener6 = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => listener6.close());
+    let addr6 = listener6.local_addr().unwrap();
+
+    let server_thread6 = spawn_parallel_task(
+        () => {
+            let pair = listener6.accept().unwrap();
+            let srv_sock = pair.first;
+            let wbuf6 = "bye".as_bytes();
+            srv_sock.write(from = wbuf6).unwrap();
+            // srv_sock drops here, closing the connection
+        },
+    );
+
+    let client6 = TcpSocket.connect(addr6.to_string()).unwrap();
+    // Read the data first
+    let mutable rbuf6 = make_bytes(64);
+    let n6 = client6.read(into = rbuf6).unwrap();
+    assert(n6 == 3, "read 3 bytes");
+
+    // Server has closed, next read should return 0 (EOF)
+    let _ = server_thread6.wait();
+    let mutable rbuf6b = make_bytes(64);
+    let n6b = client6.read(into = rbuf6b).unwrap();
+    assert(n6b == 0, "EOF after peer close");
+    return pass();
+};
+
+#test(timeout = 20s)
+let dial_and_accept_timeouts(t: Test): Result[Void] = {
+    let _ = t;
+    // ========================================================================
+    // try_connect: Ok(Some) against a live listener; Ok(None) = dial did not
+    // happen within the timeout; Error = definite failure (refused, bad addr).
+    // ========================================================================
+    let listener = TcpSocketListener.bind("127.0.0.1:0").expect("bind listener");
+    t.cleanup(() => listener.close());
+    let server_addr = listener.local_addr().expect("listener local_addr");
+
+    let server_thread = spawn_parallel_task(
+        () => {
+            let pair = listener.accept().expect("server accept");
+            let _ = pair.first;
+        },
+    );
+    let client_conn = TcpSocket.try_connect(server_addr.to_string(), timeout = 5s).expect(
+        "timed connect to live listener",
+    );
+    let client = client_conn.expect("connect completes within the timeout");
+    let _ = client;
+    let _ = server_thread.wait();
+
+    // A released ephemeral port is a definite failure (Error), not a timeout.
+    let refused_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    let refused_addr = refused_listener.local_addr().unwrap();
+    refused_listener.close().unwrap();
+    when TcpSocket.try_connect(refused_addr.to_string(), timeout = 5s) in {
+        .Ok(_) then assert(false, "refused connect must be an error"),
+        .Error(e) then assert(
+            not is_timeout_error(e),
+            "refused connect is not a timeout",
+        ),
+    };
+
+    // A negative dial deadline is rejected.
+    let neg = Duration.new(seconds = Int64(0) - Int64(1), nanoseconds = Int64(0)).unwrap(
+    );
+    when TcpSocket.try_connect(refused_addr.to_string(), timeout = neg) in {
+        .Ok(_) then assert(false, "negative timeout should fail"),
+        .Error(e) then assert(not is_timeout_error(e), "negative timeout is rejected"),
+    };
+
+    // ========================================================================
+    // set_accept_timeout: an idle listener times out; the getter round-trips;
+    // a client arriving within the deadline is accepted.
+    // ========================================================================
+    let listener2 = TcpSocketListener.bind("127.0.0.1:0").expect("bind listener2");
+    t.cleanup(() => listener2.close());
+    assert(listener2.accept_timeout().is_none(), "accept timeout starts unset");
+
+    listener2.set_accept_timeout(Option[Duration].Some(100ms)).expect(
+        "set accept timeout",
+    );
+    when listener2.accept_timeout() in {
+        .Some(d) then assert(
+            d.as_milliseconds() == 100,
+            "accept timeout getter round-trips",
+        ),
+        .None() then assert(false, "accept timeout should be Some"),
+    };
+
+    // No client: the deadline expires and accept reports TimedOut.
+    when listener2.accept() in {
+        .Ok(_) then assert(false, "idle accept should time out"),
+        .Error(e) then assert(is_timeout_error(e), "idle accept is a timeout"),
+    };
+
+    // Negative deadlines are rejected and leave the old value in place.
+    let neg2 = Duration.new(seconds = Int64(0) - Int64(1), nanoseconds = Int64(0)).unwrap(
+    );
+    when listener2.set_accept_timeout(Option[Duration].Some(neg2)) in {
+        .Ok(_) then assert(false, "negative accept timeout should fail"),
+        .Error(_) then assert(true, "negative accept timeout rejected"),
+    };
+    assert(listener2.accept_timeout().is_some(), "rejected set keeps the old deadline");
+
+    // A client arriving within the deadline is accepted normally.
+    let addr2 = listener2.local_addr().expect("listener2 local_addr");
+    let client_thread = spawn_parallel_task(
+        () => {
+            let _ = TcpSocket.connect(addr2.to_string());
+        },
+    );
+    when listener2.accept() in {
+        .Ok(pair) then {
+            let _ = pair.first;
+        },
+        .Error(e) then assert(
+            false,
+            "accept within deadline should succeed: \(e.message())",
+        ),
+    };
+    let _ = client_thread.wait();
+
+    // Clearing the deadline restores the blocking accept.
+    listener2.set_accept_timeout(Option[Duration].None()).expect("clear accept timeout");
+    assert(listener2.accept_timeout().is_none(), "accept timeout cleared");
+    return pass();
+};
+
+#test(timeout = 20s)
+let udp_public_contract(t: Test): Result[Void] = {
+    let _ = t;
+    // ========================================================================
+    // 1. UDP connectionless: send_to / recv_from
+    // ========================================================================
+    let sock_a = UdpSocket.bind("127.0.0.1:0").unwrap();
+    let sock_b = UdpSocket.bind("127.0.0.1:0").unwrap();
+    let addr_a = sock_a.local_addr().unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+
+    let send_buf = "hello udp".as_bytes();
+    let sent = sock_a.send_to(addr_b.to_string(), from = send_buf).unwrap();
+    assert(sent == 9, "sent 9 bytes");
+
+    let mutable recv_buf = make_bytes(64);
+    let result = sock_b.recv_from(into = recv_buf).unwrap();
+    let recv_n = result.first;
+    let sender_addr = result.second;
+    assert(recv_n == 9, "recv 9 bytes");
+    let content = String.from_bytes(recv_buf[0..<recv_n]).unwrap();
+    assert(content == "hello udp", "recv content");
+    assert(sender_addr.equals(addr_a), "sender addr matches");
+
+    // ========================================================================
+    // 2. UDP connected mode: connect → send / recv
+    // ========================================================================
+    let sock_c = UdpSocket.bind("127.0.0.1:0").unwrap();
+    let sock_d = UdpSocket.bind("127.0.0.1:0").unwrap();
+    let addr_c = sock_c.local_addr().unwrap();
+    let addr_d = sock_d.local_addr().unwrap();
+
+    sock_c.connect(addr_d.to_string()).unwrap();
+    sock_d.connect(addr_c).unwrap();
+
+    let send_buf2 = "connected".as_bytes();
+    sock_c.send(from = send_buf2).unwrap();
+
+    let mutable recv_buf2 = make_bytes(64);
+    let n2 = sock_d.recv(into = recv_buf2).unwrap();
+    assert(n2 == 9, "connected recv 9 bytes");
+    let content2 = String.from_bytes(recv_buf2[0..<n2]).unwrap();
+    assert(content2 == "connected", "connected recv content");
+
+    let peer = sock_c.peer_addr().unwrap();
+    assert(peer.equals(addr_d), "peer addr matches");
+
+    // ========================================================================
+    // 3. local_addr
+    // ========================================================================
+    let sock_e = UdpSocket.bind("127.0.0.1:0").unwrap();
+    let addr_e = sock_e.local_addr().unwrap();
+    assert(addr_e.is_ipv4(), "local addr is ipv4");
+    assert(addr_e.ip().to_string() == "127.0.0.1", "local addr ip");
+    assert(addr_e.port() > UInt16(0), "local addr port > 0");
+
+    // ========================================================================
+    // 4. SO_BROADCAST set/get roundtrip
+    // ========================================================================
+    let sock_f = UdpSocket.bind("127.0.0.1:0").unwrap();
+    sock_f.set_broadcast(true).unwrap();
+    let bc = sock_f.broadcast().unwrap();
+    assert(bc, "broadcast should be true");
+    sock_f.set_broadcast(false).unwrap();
+    let bc2 = sock_f.broadcast().unwrap();
+    assert(not bc2, "broadcast should be false");
+
+    // ========================================================================
+    // 5. Timeout set/get roundtrip
+    // ========================================================================
+    let sock_g = UdpSocket.bind("127.0.0.1:0").unwrap();
+    let timeout_dur = 2s;
+    sock_g.set_read_timeout(Option[Duration].Some(timeout_dur)).unwrap();
+    let rt = sock_g.read_timeout().unwrap();
+    when rt in {
+        .Some(d) then assert(d.as_seconds() == Int64(2), "read timeout 2s"),
+        .None() then assert(false, "read timeout should be Some"),
+    };
+
+    sock_g.set_write_timeout(Option[Duration].Some(3s)).unwrap();
+    let wt = sock_g.write_timeout().unwrap();
+    when wt in {
+        .Some(d) then assert(d.as_seconds() == Int64(3), "write timeout 3s"),
+        .None() then assert(false, "write timeout should be Some"),
+    };
+
+    sock_g.set_read_timeout(Option[Duration].None()).unwrap();
+    let rt2 = sock_g.read_timeout().unwrap();
+    when rt2 in {
+        .Some(_) then assert(false, "read timeout should be None"),
+        .None() then {},
+    };
+
+    // ========================================================================
+    // 6. Bind to invalid address fails
+    // ========================================================================
+    assert(is_err_udp(UdpSocket.bind("invalid_addr")), "bind invalid should fail");
+    return pass();
+};
+
+#test(timeout = 30s)
+let zone_classification_and_keepalive(t: Test): Result[Void] = {
+    let _ = t;
+    // ========================================================================
+    // IPv6 zone 保真
+    // ========================================================================
+    let z = Ipv6Addr.parse("fe80::1%lo").unwrap();
+    assert(z.to_string() == "fe80::1%lo", "zone round-trip");
+    assert(z.zone() == Option[String].Some("lo"), "zone getter");
+    let noz = Ipv6Addr.parse("fe80::1").unwrap();
+    assert(noz.zone().is_none(), "no zone");
+    assert(noz.to_string() == "fe80::1", "no zone suffix");
+    assert(not z.equals(noz), "zone participates in Eq");
+    assert(z.equals(Ipv6Addr.parse("fe80::1%lo").unwrap()), "same zone equal");
+    assert(
+        z.hash() == Ipv6Addr.parse("fe80::1%lo").unwrap().hash(),
+        "same zone same hash",
+    );
+    when Ipv6Addr.parse("fe80::1%") in {
+        .Ok(_) then assert(false, "empty zone rejected"),
+        .Error(_) then assert(true, "empty zone rejected"),
+    };
+
+    let sa = SocketAddr.new(IpAddr.V6(noz), 8080);
+    let bytes = sa.to_sockaddr_bytes();
+    let back = SocketAddr.from_sockaddr_bytes(bytes).unwrap();
+    assert(back.port() == 8080, "port round-trip");
+    let zone_back = when back.ip() in {
+        .V6(a) then a.zone(),
+        .V4(_) then Option[String].None(),
+    };
+    assert(zone_back.is_none(), "zone-less round-trip stays zone-less");
+
+    // ========================================================================
+    // is_link_local / is_global_unicast
+    // ========================================================================
+    let ll4 = Ipv4Addr.parse("169.254.3.4").unwrap();
+    assert(ll4.is_link_local(), "v4 link-local");
+    assert(not ll4.is_global_unicast(), "v4 link-local not global");
+    let priv4 = Ipv4Addr.parse("192.168.1.1").unwrap();
+    assert(not priv4.is_link_local(), "private not link-local");
+    assert(priv4.is_global_unicast(), "private counts as global (Go)");
+    assert(
+        not Ipv4Addr.parse("0.0.0.0").unwrap().is_global_unicast(),
+        "unspecified not global",
+    );
+    assert(
+        not Ipv4Addr.parse("224.0.0.1").unwrap().is_global_unicast(),
+        "multicast not global",
+    );
+    assert(Ipv4Addr.parse("8.8.8.8").unwrap().is_global_unicast(), "public is global");
+
+    let ll6 = Ipv6Addr.parse("fe80::1").unwrap();
+    assert(ll6.is_link_local(), "v6 link-local");
+    assert(not ll6.is_global_unicast(), "v6 link-local not global");
+    let ula = Ipv6Addr.parse("fc00::1").unwrap();
+    assert(ula.is_global_unicast(), "unique-local counts as global (Go)");
+    assert(not Ipv6Addr.parse("::1").unwrap().is_global_unicast(), "loopback not global");
+
+    let ip_ll = IpAddr.V6(ll6);
+    assert(ip_ll.is_link_local(), "IpAddr delegates link-local");
+    assert(not ip_ll.is_global_unicast(), "IpAddr delegates global");
+
+    // ========================================================================
+    // keepalive 四对（配置面 get/set 成对）
+    // ========================================================================
+    let listener = TcpSocketListener.bind("127.0.0.1:0").expect("bind");
+    t.cleanup(() => listener.close());
+    let server_addr = listener.local_addr().expect("addr");
+    let st = spawn_parallel_task(() => {
+        let _ = listener.accept();
+    });
+    let client = TcpSocket.try_connect(server_addr.to_string(), timeout = 5s).expect(
+        "connect",
+    ).expect("in time");
+    assert(not client.keepalive().unwrap(), "keepalive starts off");
+    client.set_keepalive(true).unwrap();
+    assert(client.keepalive().unwrap(), "keepalive switch on");
+    client.set_keepalive(false).unwrap();
+    assert(not client.keepalive().unwrap(), "keepalive switch off");
+    client.set_keepalive_idle(Duration.parse("30s").unwrap()).unwrap();
+    assert(
+        client.keepalive_idle().unwrap() == Duration.parse("30s").unwrap(),
+        "idle round-trip",
+    );
+    client.set_keepalive_interval(Duration.parse("7s").unwrap()).unwrap();
+    assert(
+        client.keepalive_interval().unwrap() == Duration.parse("7s").unwrap(),
+        "interval round-trip",
+    );
+    client.set_keepalive_count(9).unwrap();
+    assert(client.keepalive_count().unwrap() == 9, "count round-trip");
+    let _ = st.wait();
+
+
+    return pass();
+};
+
+#test(timeout = 30s)
+let http_router_and_middleware(t: Test): Result[Void] = {
+    let _ = t;
+    let parameter_pattern = HttpRoutePattern.parse("/users/:id").unwrap();
+    assert(parameter_pattern.to_string() == "/users/:id", "pattern ToString");
+    let parameter_match = parameter_pattern.match_path("/users/a%20b").unwrap();
+    assert(parameter_match.path_param("id").unwrap() == "a b", "decoded parameter");
+    assert(parameter_match.path_param("missing").is_none(), "missing parameter");
+    assert(parameter_pattern.match_path("/users/").is_none(), "empty parameter");
+    let wildcard_pattern = HttpRoutePattern.parse("/files/*path").unwrap();
+    let wildcard_match = wildcard_pattern.match_path("/files/a%2Fb/c").unwrap();
+    assert(wildcard_match.path_param("path").unwrap() == "a/b/c", "decoded wildcard");
+    assert(
+        wildcard_pattern.match_path("/files/a//b").unwrap().path_param("path").unwrap() == "a//b",
+        "wildcard preserves empty path segments",
+    );
+    assert(
+        wildcard_pattern.match_path("/files").unwrap().path_param("path").unwrap().is_empty(
+        ),
+        "empty wildcard remainder",
+    );
+
+    for malformed in ["relative", "/users/:", "/users/*", "/files/*path/more", "/users/:id/:id", "/users//name", "/users?query", "/users#fragment"] then {
+        assert(
+            HttpRoutePattern.parse(malformed).is_error(),
+            "malformed route pattern rejected",
+        );
+    };
+
+    let router = HttpRouter.new();
+    let invoked = AtomicBool.new(false);
+    let wildcard_handler = (request: HttpServerRequest) => text_response(
+        "wildcard=" + request.path_param("path").unwrap(),
+    );
+    let parameter_handler = (request: HttpServerRequest) => text_response(
+        "parameter=" + request.path_param("id").unwrap(),
+    );
+    router.route(HttpMethod.get(), "/files/*path", wildcard_handler).unwrap();
+    router.route(
+        HttpMethod.get(),
+        "/users/*tail",
+        (request) => text_response(
+            "user-wildcard=" + request.path_param("tail").unwrap(),
+        ),
+    ).unwrap();
+    router.route(HttpMethod.get(), "/users/:id", parameter_handler).unwrap();
+    router.route(HttpMethod.post(), "/users/:name", (_) => text_response("post")).unwrap(
+    );
+    assert(
+        router.route(HttpMethod.get(), "/users/:other", parameter_handler).is_error(),
+        "equivalent parameter route conflict",
+    );
+    assert(
+        router.route(HttpMethod.get(), "/:kind/bob", parameter_handler).is_error(),
+        "overlapping parameter route conflict",
+    );
+    router.route(HttpMethod.get(), "/users/me", (_) => text_response("exact")).unwrap();
+    router.route_any(
+        "/things/:id",
+        (request) => text_response("any=" + request.path_param("id").unwrap()),
+    ).unwrap();
+    router.route_any("/priority", (_) => text_response("any-exact")).unwrap();
+    router.route(HttpMethod.get(), "/priority", (_) => text_response("method-exact")).unwrap(
+    );
+    router.route(
+        HttpMethod.get(),
+        "/stop",
+        (_) => {
+            invoked.store(true);
+            return text_response("called");
+        },
+    ).unwrap();
+
+    router.use(
+        (next, request) => {
+            if request.request().url().path() == "/stop" then {
+                let response = HttpResponse.error(
+                    HttpStatus.new(UInt16(209)).unwrap(),
+                    "short",
+                );
+                response.headers().set("X-Short-Circuit", "yes").unwrap();
+                return Result[HttpResponse].Ok(response);
+            };
+            request.request().headers().set("X-Middleware", "outer").unwrap();
+            let response = next(request) or return;
+            response.headers().set("X-Outer-After", "yes").unwrap();
+            return Result[HttpResponse].Ok(response);
+        },
+    );
+    router.use(
+        (next, request) => {
+            assert(
+                request.request().headers().get("X-Middleware").unwrap() == "outer",
+                "first middleware is outermost",
+            );
+            request.request().headers().set("X-Middleware", "inner").unwrap();
+            return next(request);
+        },
+    );
+
+    let snapshot = router.handler();
+    let late_middleware_invoked = AtomicBool.new(false);
+    router.use(
+        (next, request) => {
+            late_middleware_invoked.store(true);
+            return next(request);
+        },
+    );
+    router.route(HttpMethod.get(), "/late", (_) => text_response("late")).unwrap();
+    let server = HttpServer.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => server.shutdown());
+    let address = server.local_addr().unwrap();
+    let serving = spawn_parallel_task(() => server.serve(snapshot));
+    let client = HttpClient.new();
+    let base = "http://" + address.to_string();
+
+    let exact = client.get_with_timeout(
+        Url.parse(base + "/users/me").unwrap(),
+        timeout = 5s,
+    ).unwrap();
+    assert(response_text(exact) == "exact", "exact method beats route_any");
+    assert(exact.headers().get("X-Outer-After").unwrap() == "yes", "middleware after");
+    assert(not late_middleware_invoked.load(), "immutable middleware snapshot");
+
+    let method_priority = client.get_with_timeout(
+        Url.parse(base + "/priority").unwrap(),
+        timeout = 5s,
+    ).unwrap();
+    assert(
+        response_text(method_priority) == "method-exact",
+        "exact method beats route_any",
+    );
+
+    let parameter = client.get_with_timeout(
+        Url.parse(base + "/users/a%20b").unwrap(),
+        timeout = 5s,
+    ).unwrap();
+    assert(response_text(parameter) == "parameter=a b", "decoded request parameter");
+
+    let wildcard = client.get_with_timeout(
+        Url.parse(base + "/files/a%2Fb/c").unwrap(),
+        timeout = 5s,
+    ).unwrap();
+    assert(response_text(wildcard) == "wildcard=a/b/c", "decoded request wildcard");
+
+    let exact_wrong_method = client.post_with_timeout(
+        Url.parse(base + "/users/me").unwrap(),
+        "application/octet-stream",
+        HttpBody.from_string(""),
+        timeout = 5s,
+    ).unwrap();
+    assert(exact_wrong_method.status().code() == UInt16(405), "405 honors path priority");
+    assert(exact_wrong_method.headers().get("Allow").unwrap() == "GET", "405 Allow");
+
+    let any_request = HttpRequest.new(
+        HttpMethod.head(),
+        Url.parse(base + "/things/7").unwrap(),
+    );
+    let any = client.send_with_timeout(any_request, timeout = 5s).unwrap();
+    assert(any.status().code() == UInt16(200), "route_any pattern match");
+
+    let missing = client.get_with_timeout(
+        Url.parse(base + "/missing").unwrap(),
+        timeout = 5s,
+    ).unwrap();
+    assert(missing.status().code() == UInt16(404), "unmatched route");
+    assert(missing.headers().get("X-Outer-After").unwrap() == "yes", "404 middleware");
+
+    let late = client.get_with_timeout(Url.parse(base + "/late").unwrap(), timeout = 5s).unwrap(
+    );
+    assert(late.status().code() == UInt16(404), "immutable route snapshot");
+
+    let stopped = client.get_with_timeout(
+        Url.parse(base + "/stop").unwrap(),
+        timeout = 5s,
+    ).unwrap();
+    assert(stopped.status().code() == UInt16(209), "middleware short circuit");
+    assert(not invoked.load(), "short-circuited handler not invoked");
+
+    server.shutdown_with_timeout(5s).unwrap();
+    serving.wait().unwrap().unwrap();
+    return pass();
+};
+
+#test(timeout = 60s)
+let http_client_protocol_local(t: Test): Result[Void] = {
+    let _ = t;
+    let listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => listener.close());
+    let addr = listener.local_addr().unwrap();
+    let server = spawn_parallel_task(
+        () => {
+            let socket = listener.accept().unwrap().first;
+            let first = read_request_headers(socket).unwrap();
+            assert(first.starts_with("GET /first HTTP/1.1\r\n"), "first request line");
+            assert(first.contains("\r\nHost: 127.0.0.1:"), "automatic host");
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".as_bytes(),
+            ).unwrap();
+
+            let second = read_request_headers(socket).unwrap();
+            assert(
+                second.starts_with("GET /chunked HTTP/1.1\r\n"),
+                "reused request line",
+            );
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n5\r\npedia\r\n0\r\nX-Trailer: ok\r\n\r\n".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let client = HttpClient.new();
+    let base = "http://" + addr.to_string();
+    let first_response = client.send_with_timeout(
+        HttpRequest.new(HttpMethod.get(), Url.parse(base + "/first").unwrap()),
+        timeout = 3s,
+    ) or let error in {
+        panic(error.message());
+    };
+    assert(first_response.status().code() == UInt16(200), "fixed status");
+    let first_bytes = first_response.body().read_all_limited(max_bytes = 5).unwrap();
+    assert(String.from_bytes_lossy(first_bytes) == "hello", "fixed body");
+
+    let second_response = client.send_with_timeout(
+        HttpRequest.new(HttpMethod.get(), Url.parse(base + "/chunked").unwrap()),
+        timeout = 3s,
+    ).unwrap();
+    let second_bytes = second_response.body().read_all_limited(max_bytes = 32).unwrap();
+    assert(String.from_bytes_lossy(second_bytes) == "wikipedia", "chunked body");
+    server.wait().unwrap();
+
+    let malformed_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => malformed_listener.close());
+    let malformed_addr = malformed_listener.local_addr().unwrap();
+    let malformed_server = spawn_parallel_task(
+        () => {
+            let socket = malformed_listener.accept().unwrap().first;
+            let _ = read_request_headers(socket);
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nBroken Header\r\n\r\n".as_bytes(),
+            ).unwrap();
+        },
+    );
+    assert_concrete_http_error(
+        client.send_with_timeout(
+            HttpRequest.new(
+                HttpMethod.get(),
+                Url.parse("http://" + malformed_addr.to_string() + "/").unwrap(),
+            ),
+            timeout = 2s,
+        ),
+    );
+    malformed_server.wait().unwrap();
+
+    let short_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => short_listener.close());
+    let short_addr = short_listener.local_addr().unwrap();
+    let short_server = spawn_parallel_task(
+        () => {
+            let socket = short_listener.accept().unwrap().first;
+            let _ = read_request_headers(socket);
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab".as_bytes(),
+            ).unwrap();
+            socket.shutdown(Shutdown.Both()).unwrap();
+        },
+    );
+    let short_response = client.send_with_timeout(
+        HttpRequest.new(
+            HttpMethod.get(),
+            Url.parse("http://" + short_addr.to_string() + "/").unwrap(),
+        ),
+        timeout = 2s,
+    ).unwrap();
+    assert(
+        short_response.body().read_all_limited(max_bytes = 8).is_error(),
+        "short body rejected",
+    );
+    assert(
+        short_response.body().read(into = make_bytes(1)).unwrap() == 0,
+        "failed body becomes terminal",
+    );
+    short_server.wait().unwrap();
+
+    let chunk_error_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => chunk_error_listener.close());
+    let chunk_error_addr = chunk_error_listener.local_addr().unwrap();
+    let chunk_error_server = spawn_parallel_task(
+        () => {
+            let socket = chunk_error_listener.accept().unwrap().first;
+            let _ = read_request_headers(socket);
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let chunk_error_response = client.send_with_timeout(
+        HttpRequest.new(
+            HttpMethod.get(),
+            Url.parse("http://" + chunk_error_addr.to_string() + "/").unwrap(),
+        ),
+        timeout = 2s,
+    ).unwrap();
+    assert(
+        chunk_error_response.body().read_all_limited(max_bytes = 8).is_error(),
+        "invalid chunk size rejected",
+    );
+    chunk_error_server.wait().unwrap();
+
+    let missing_body_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => missing_body_listener.close());
+    let missing_body_addr = missing_body_listener.local_addr().unwrap();
+    let missing_body_server = spawn_parallel_task(
+        () => {
+            let socket = missing_body_listener.accept().unwrap().first;
+            assert(
+                read_request_headers(socket).is_error(),
+                "invalid request is not sent",
+            );
+        },
+    );
+    let missing_body_request = HttpRequest.new(
+        HttpMethod.post(),
+        Url.parse("http://" + missing_body_addr.to_string() + "/").unwrap(),
+    );
+    missing_body_request.headers().set("Content-Length", "5").unwrap();
+    assert_concrete_http_error(
+        HttpClient.new().send_with_timeout(missing_body_request, timeout = 2s),
+    );
+    missing_body_server.wait().unwrap();
+
+    let obs_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => obs_listener.close());
+    let obs_addr = obs_listener.local_addr().unwrap();
+    let obs_server = spawn_parallel_task(
+        () => {
+            let socket = obs_listener.accept().unwrap().first;
+            let request = read_request_headers(socket).unwrap();
+            assert(request.contains("\r\nX-Echo: ÿ\r\n"), "obs-text request round trip");
+            assert(request.contains("\r\nX-C1: \u{0080}\r\n"), "0x80 request round trip");
+            let response = "HTTP/1.1 200 OK\r\nX-Raw: ".to_list();
+            response.push(UInt8(255));
+            response.push_slice("\r\nX-C1-Response: ".as_bytes());
+            response.push(UInt8(128));
+            response.push_slice("\r\nContent-Length: 0\r\n\r\n".as_bytes());
+            socket.write_all(from = response.into_slice()).unwrap();
+        },
+    );
+    let obs_request = HttpRequest.new(
+        HttpMethod.get(),
+        Url.parse("http://" + obs_addr.to_string() + "/").unwrap(),
+    );
+    obs_request.headers().set("X-Echo", "ÿ").unwrap();
+    obs_request.headers().set("X-C1", "\u{0080}").unwrap();
+    let obs_response = HttpClient.new().send_with_timeout(obs_request, timeout = 2s).unwrap(
+    );
+    assert(obs_response.headers().get("X-Raw").unwrap() == "ÿ", "obs-text mapping");
+    assert(
+        obs_response.headers().get("X-C1-Response").unwrap() == "\u{0080}",
+        "0x80 response round trip",
+    );
+    obs_server.wait().unwrap();
+
+    let limited_body_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => limited_body_listener.close());
+    let limited_body_addr = limited_body_listener.local_addr().unwrap();
+    let limited_body_server = spawn_parallel_task(
+        () => {
+            let socket = limited_body_listener.accept().unwrap().first;
+            let _ = read_request_headers(socket);
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let limited_body_result = HttpClient.from_config(
+        HttpClientConfig.new().with_max_response_body_bytes(2),
+    ).get_with_timeout(
+        Url.parse("http://" + limited_body_addr.to_string() + "/").unwrap(),
+        timeout = 2s,
+    );
+    when limited_body_result in {
+        .Ok(_) then assert(false, "response body limit rejected"),
+        .Error(error) then {
+            if error is concrete: HttpError then {
+                assert(concrete.kind() is .BodyLimit(), "response body limit category");
+            } else {
+                assert(false, "response body limit error type");
+            };
+        },
+    };
+    limited_body_server.wait().unwrap();
+
+    let no_body_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => no_body_listener.close());
+    let no_body_addr = no_body_listener.local_addr().unwrap();
+    let no_body_server = spawn_parallel_task(
+        () => {
+            for index in 0..<3 then {
+                let socket = no_body_listener.accept().unwrap().first;
+                let request = read_request_headers(socket).unwrap();
+                if index == 0 then {
+                    assert(request.starts_with("HEAD /head HTTP/1.1\r\n"), "large HEAD");
+                } else if index == 1 then {
+                    assert(request.starts_with("GET /204 HTTP/1.1\r\n"), "large 204");
+                } else {
+                    assert(request.starts_with("GET /304 HTTP/1.1\r\n"), "large 304");
+                };
+                let status = if index == 0 then "200 OK"
+                else if index == 1 then "204 No Content" else "304 Not Modified";
+                socket.write_all(
+                    from = ("HTTP/1.1 " + status + "\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n").as_bytes(
+                    ),
+                ).unwrap();
+            };
+
+            let malformed_socket = no_body_listener.accept().unwrap().first;
+            let _ = read_request_headers(malformed_socket);
+            malformed_socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: invalid\r\nConnection: close\r\n\r\n".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let no_body_client = HttpClient.from_config(
+        HttpClientConfig.new().with_max_response_body_bytes(1),
+    );
+    let no_body_base = "http://" + no_body_addr.to_string();
+    let head = no_body_client.head_with_timeout(
+        Url.parse(no_body_base + "/head").unwrap(),
+        timeout = 2s,
+    ).unwrap();
+    assert(head.body().read_all().unwrap().is_empty(), "HEAD ignores advertised payload");
+    let no_content = no_body_client.get_with_timeout(
+        Url.parse(no_body_base + "/204").unwrap(),
+        timeout = 2s,
+    ).unwrap();
+    assert(no_content.status().code() == UInt16(204), "204 keeps bodyless framing");
+    let not_modified = no_body_client.get_with_timeout(
+        Url.parse(no_body_base + "/304").unwrap(),
+        timeout = 2s,
+    ).unwrap();
+    assert(
+        not_modified.body().read_all().unwrap().is_empty(),
+        "304 ignores advertised payload",
+    );
+    assert(
+        no_body_client.head_with_timeout(
+            Url.parse(no_body_base + "/invalid").unwrap(),
+            timeout = 2s,
+        ).is_error(),
+        "HEAD still validates Content-Length syntax",
+    );
+    no_body_server.wait().unwrap();
+
+    let trailer_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => trailer_listener.close());
+    let trailer_addr = trailer_listener.local_addr().unwrap();
+    let trailer_server = spawn_parallel_task(
+        () => {
+            for byte in [UInt8(128), UInt8(255)] then {
+                let exact_socket = trailer_listener.accept().unwrap().first;
+                let _ = read_request_headers(exact_socket);
+                send_trailer_response(exact_socket, byte, false);
+
+                let oversized_socket = trailer_listener.accept().unwrap().first;
+                let _ = read_request_headers(oversized_socket);
+                send_trailer_response(oversized_socket, byte, true);
+            };
+        },
+    );
+    let trailer_base = "http://" + trailer_addr.to_string();
+    for byte in [UInt8(128), UInt8(255)] then {
+        let exact = HttpClient.new().get_with_timeout(
+            Url.parse(trailer_base + "/exact").unwrap(),
+            timeout = 5s,
+        ).unwrap();
+        assert(
+            exact.body().read_all_limited(max_bytes = 1).unwrap().is_empty(),
+            "raw trailer byte accepted at byte boundary \(byte)",
+        );
+        let oversized = HttpClient.new().get_with_timeout(
+            Url.parse(trailer_base + "/oversized").unwrap(),
+            timeout = 5s,
+        ).unwrap();
+        assert(
+            oversized.body().read_all_limited(max_bytes = 1).is_error(),
+            "raw trailer byte rejected over byte boundary \(byte)",
+        );
+    };
+    trailer_server.wait().unwrap();
+
+    let request_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => request_listener.close());
+    let request_addr = request_listener.local_addr().unwrap();
+    let request_server = spawn_parallel_task(
+        () => {
+            let socket = request_listener.accept().unwrap().first;
+            let fixed = read_request_headers(socket).unwrap();
+            assert(fixed.starts_with("POST /fixed HTTP/1.1\r\n"), "fixed request");
+            assert(fixed.contains("\r\nContent-Length: 3\r\n"), "fixed request length");
+            assert(
+                fixed.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
+                "explicit post content type",
+            );
+            let fixed_body = make_bytes(3);
+            socket.read_exact(into = fixed_body).unwrap();
+            assert(String.from_bytes_lossy(fixed_body) == "abc", "fixed upload");
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_bytes(),
+            ).unwrap();
+
+            let chunked = read_request_headers(socket).unwrap();
+            assert(chunked.starts_with("POST /upload HTTP/1.1\r\n"), "chunked request");
+            assert(
+                chunked.contains("\r\nTransfer-Encoding: chunked\r\n"),
+                "chunked request coding",
+            );
+            let chunked_body = make_bytes(11);
+            socket.read_exact(into = chunked_body).unwrap();
+            assert(
+                String.from_bytes_lossy(chunked_body) == "1\r\nx\r\n0\r\n\r\n",
+                "chunked upload bytes",
+            );
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let request_client = HttpClient.new();
+    let request_base = "http://" + request_addr.to_string();
+    let fixed_response = request_client.post_with_timeout(
+        Url.parse(request_base + "/fixed").unwrap(),
+        "text/plain; charset=utf-8",
+        HttpBody.from_string("abc"),
+        timeout = 2s,
+    ).unwrap();
+    let _ = fixed_response.body().read_all_limited(max_bytes = 1);
+    let chunked_request = HttpRequest.new(
+        HttpMethod.post(),
+        Url.parse(request_base + "/upload").unwrap(),
+    );
+    chunked_request.with_body(
+        HttpBody.from_reader(UnknownReader(false), content_length = Option[Int].None()),
+    );
+    let chunked_response = request_client.send_with_timeout(
+        chunked_request,
+        timeout = 2s,
+    ).unwrap();
+    let _ = chunked_response.body().read_all_limited(max_bytes = 1);
+    request_server.wait().unwrap();
+
+    let deadline_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => deadline_listener.close());
+    let deadline_addr = deadline_listener.local_addr().unwrap();
+    let deadline_server = spawn_parallel_task(
+        () => {
+            let socket = deadline_listener.accept().unwrap().first;
+            let _ = read_request_headers(socket);
+            let buffer = make_bytes(1);
+            assert(
+                socket.read(into = buffer).unwrap() == 0,
+                "deadline closes connection",
+            );
+        },
+    );
+    assert_timeout_error(
+        HttpClient.new().send_with_timeout(
+            HttpRequest.new(
+                HttpMethod.get(),
+                Url.parse("http://" + deadline_addr.to_string() + "/slow").unwrap(),
+            ),
+            timeout = 100ms,
+        ),
+    );
+    deadline_server.wait().unwrap();
+
+    let ownership_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => ownership_listener.close());
+    let ownership_addr = ownership_listener.local_addr().unwrap();
+    let ownership_server = spawn_parallel_task(
+        () => {
+            let first_socket = ownership_listener.accept().unwrap().first;
+            let _ = read_request_headers(first_socket);
+            first_socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nunread".as_bytes(),
+            ).unwrap();
+            let buffer = make_bytes(1);
+            let eof = first_socket.read(into = buffer).unwrap();
+            assert(eof == 0, "closing response body closes borrowed connection");
+
+            let second_socket = ownership_listener.accept().unwrap().first;
+            let _ = read_request_headers(second_socket);
+            second_socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let ownership_client = HttpClient.new();
+    let ownership_url = "http://" + ownership_addr.to_string() + "/owned";
+    {
+        let unread = ownership_client.send_with_timeout(
+            HttpRequest.new(HttpMethod.get(), Url.parse(ownership_url).unwrap()),
+            timeout = 2s,
+        ).unwrap();
+        let _ = unread;
+    };
+    let replacement = ownership_client.send_with_timeout(
+        HttpRequest.new(HttpMethod.get(), Url.parse(ownership_url).unwrap()),
+        timeout = 2s,
+    ).unwrap();
+    assert(
+        replacement.body().read_all_limited(max_bytes = 2).unwrap().count() == 2,
+        "new connection",
+    );
+    ownership_server.wait().unwrap();
+    return pass();
+};
+
+#test(timeout = 45s)
+let http_client_policy_local(t: Test): Result[Void] = {
+    let _ = t;
+    let replay_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => replay_listener.close());
+    let replay_addr = replay_listener.local_addr().unwrap();
+    let replay_server = spawn_parallel_task(
+        () => {
+            let first = replay_listener.accept().unwrap().first;
+            let first_headers = read_policy_headers(first).unwrap();
+            assert(
+                first_headers.starts_with("POST /start HTTP/1.1\r\n"),
+                "307 first method",
+            );
+            assert(
+                first_headers.contains("\r\nContent-Length: 4\r\n"),
+                "307 first length",
+            );
+            let first_body = make_bytes(4);
+            first.read_exact(into = first_body).unwrap();
+            assert(String.from_bytes_lossy(first_body) == "data", "307 first body");
+            first.write_all(
+                from = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
+                ),
+            ).unwrap();
+
+            let second = replay_listener.accept().unwrap().first;
+            let second_headers = read_policy_headers(second).unwrap();
+            assert(
+                second_headers.starts_with("POST /end HTTP/1.1\r\n"),
+                "307 replay method",
+            );
+            let second_body = make_bytes(4);
+            second.read_exact(into = second_body).unwrap();
+            assert(String.from_bytes_lossy(second_body) == "data", "307 replay body");
+            second.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let replay_client = HttpClient.from_config(
+        HttpClientConfig.new().with_redirect_policy(
+            HttpRedirectPolicy.same_origin(max_redirects = 2).unwrap(),
+        ),
+    );
+    let replay_request = HttpRequest.new(
+        HttpMethod.post(),
+        Url.parse("http://" + replay_addr.to_string() + "/start").unwrap(),
+    );
+    replay_request.with_body(HttpBody.from_string("data"));
+    let replay_response = replay_client.send_with_timeout(replay_request, timeout = 3s).unwrap(
+    );
+    assert(replay_response.status().code() == UInt16(200), "307 final status");
+    replay_response.body().close();
+    replay_server.wait().unwrap();
+
+    let loop_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => loop_listener.close());
+    let loop_addr = loop_listener.local_addr().unwrap();
+    let loop_server = spawn_parallel_task(
+        () => {
+            let mutable count = 0;
+            while count < 3 then {
+                let socket = loop_listener.accept().unwrap().first;
+                let _ = read_policy_headers(socket);
+                socket.write_all(
+                    from = ("HTTP/1.1 302 Found\r\nLocation: /loop" + count.to_string() + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(
+                    ),
+                ).unwrap();
+                count += 1;
+            };
+        },
+    );
+    let loop_client = HttpClient.from_config(
+        HttpClientConfig.new().with_redirect_policy(
+            HttpRedirectPolicy.same_origin(max_redirects = 2).unwrap(),
+        ),
+    );
+    assert_policy_kind(
+        loop_client.get_with_timeout(
+            Url.parse("http://" + loop_addr.to_string() + "/loop").unwrap(),
+            timeout = 3s,
+        ),
+        "redirect",
+    );
+    loop_server.wait().unwrap();
+
+    let cross_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => cross_listener.close());
+    let cross_addr = cross_listener.local_addr().unwrap();
+    let target_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => target_listener.close());
+    let target_addr = target_listener.local_addr().unwrap();
+    let cross_server = spawn_parallel_task(
+        () => {
+            let socket = cross_listener.accept().unwrap().first;
+            let headers = read_policy_headers(socket).unwrap();
+            assert(headers.contains("\r\nAuthorization: secret\r\n"), "origin auth");
+            socket.write_all(
+                from = ("HTTP/1.1 302 Found\r\nLocation: http://" + target_addr.to_string(
+                ) + "/target\r\nSet-Cookie: token=first; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let target_server = spawn_parallel_task(
+        () => {
+            let socket = target_listener.accept().unwrap().first;
+            let headers = read_policy_headers(socket).unwrap();
+            assert(
+                not headers.contains("\r\nAuthorization:"),
+                "cross-origin auth stripped",
+            );
+            assert(not headers.contains("\r\nCookie:"), "cross-origin cookie stripped");
+            assert(
+                headers.starts_with("GET /target HTTP/1.1\r\n"),
+                "cross-origin request",
+            );
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let cross_request = HttpRequest.new(
+        HttpMethod.post(),
+        Url.parse("http://" + cross_addr.to_string() + "/from").unwrap(),
+    );
+    cross_request.headers().set("Authorization", "secret").unwrap();
+    cross_request.headers().set("Cookie", "private=secret").unwrap();
+    cross_request.with_body(HttpBody.from_string("payload"));
+    let cross_response = HttpClient.from_config(
+        HttpClientConfig.new().with_redirect_policy(
+            HttpRedirectPolicy.cross_origin(max_redirects = 1).unwrap(),
+        ),
+    ).send_with_timeout(cross_request, timeout = 3s).unwrap();
+    assert(cross_response.status().code() == UInt16(200), "cross-origin redirect status");
+    cross_response.body().close();
+    cross_server.wait().unwrap();
+    target_server.wait().unwrap();
+
+    let cookie_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => cookie_listener.close());
+    let cookie_addr = cookie_listener.local_addr().unwrap();
+    let cookie_server = spawn_parallel_task(
+        () => {
+            let first = cookie_listener.accept().unwrap().first;
+            let _ = read_policy_headers(first);
+            first.write_all(
+                from = "HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: a=one; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
+                ),
+            ).unwrap();
+            let second = cookie_listener.accept().unwrap().first;
+            let headers = read_policy_headers(second).unwrap();
+            assert(headers.contains("\r\nCookie: a=one\r\n"), "redirect stored cookie");
+            second.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let jar = CookieJar.new(max_cookies = 4);
+    let cookie_client = HttpClient.from_config(
+        HttpClientConfig.new().with_redirect_policy(
+            HttpRedirectPolicy.same_origin(max_redirects = 1).unwrap(),
+        ).with_cookie_jar(jar),
+    );
+    let cookie_response = cookie_client.get_with_timeout(
+        Url.parse("http://" + cookie_addr.to_string() + "/first").unwrap(),
+        timeout = 3s,
+    ).unwrap();
+    cookie_response.body().close();
+    cookie_server.wait().unwrap();
+    assert(
+        jar.cookie_header(
+            Url.parse("http://" + cookie_addr.to_string() + "/outside").unwrap(),
+        ).unwrap() == "a=one",
+        "jar cookie header",
+    );
+
+    let proxy_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => proxy_listener.close());
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_server = spawn_parallel_task(
+        () => {
+            let socket = proxy_listener.accept().unwrap().first;
+            let headers = read_policy_headers(socket).unwrap();
+            assert(
+                headers.starts_with("GET http://example.test/absolute HTTP/1.1\r\n"),
+                "proxy absolute form",
+            );
+            assert(
+                headers.contains("\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
+                "proxy basic auth",
+            );
+            socket.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let proxy_client = HttpClient.from_config(
+        HttpClientConfig.new().with_proxy(
+            HttpProxyConfig.new(
+                Url.parse("http://" + proxy_addr.to_string()).unwrap(),
+                auth = Option[HttpProxyAuth].Some(HttpProxyAuth.basic("user", "pass")),
+            ).unwrap(),
+        ),
+    );
+    let proxy_response = proxy_client.get_with_timeout(
+        Url.parse("http://example.test/absolute").unwrap(),
+        timeout = 3s,
+    ).unwrap();
+    proxy_response.body().close();
+    proxy_server.wait().unwrap();
+
+    let tunnel_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => tunnel_listener.close());
+    let tunnel_addr = tunnel_listener.local_addr().unwrap();
+    let tunnel_server = spawn_parallel_task(
+        () => {
+            let socket = tunnel_listener.accept().unwrap().first;
+            let headers = read_policy_headers(socket).unwrap();
+            assert(
+                headers.starts_with("CONNECT example.test:443 HTTP/1.1\r\n"),
+                "CONNECT authority",
+            );
+            socket.write_all(
+                from = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n".as_bytes(
+                ),
+            ).unwrap();
+        },
+    );
+    let tunnel_client = HttpClient.from_config(
+        HttpClientConfig.new().with_proxy(
+            HttpProxyConfig.new(Url.parse("http://" + tunnel_addr.to_string()).unwrap()).unwrap(
+            ),
+        ),
+    );
+    assert_policy_kind(
+        tunnel_client.get_with_timeout(
+            Url.parse("https://example.test/").unwrap(),
+            timeout = 3s,
+        ),
+        "proxy-auth",
+    );
+    tunnel_server.wait().unwrap();
+    return pass();
+};
+
+#test(timeout = 30s)
+let http_response_decompression_local(t: Test): Result[Void] = {
+    let _ = t;
+    let payload = "hello compressed HTTP response";
+    let gzip = gzip_bytes(payload.as_bytes()).into_frozen_list();
+    let gzip_then_deflate = deflate_bytes(gzip.as_slice()).into_frozen_list();
+    let deflate = deflate_bytes(payload.as_bytes()).into_frozen_list();
+    assert(
+        not HttpClientConfig.new().decompression_policy().enabled(),
+        "HTTP decompression is opt-in",
+    );
+    assert(
+        HttpContentEncoding.parse("GZIP").unwrap().to_string() == "gzip",
+        "HTTP Content-Encoding parse and render",
+    );
+    assert(HttpContentEncoding.parse("x-gzip").is_error(), "encoding aliases rejected");
+    let listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => listener.close());
+    let address = listener.local_addr().unwrap();
+    let server = spawn_parallel_task(
+        () => {
+            let first = listener.accept().unwrap().first;
+            let request = read_compression_headers(first);
+            assert(
+                request.contains("\r\nAccept-Encoding: gzip, deflate\r\n"),
+                "automatic accept-encoding",
+            );
+            first.write_all(
+                from = compression_response("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n", gzip).into_slice(
+                ),
+            ).unwrap();
+
+            let second = listener.accept().unwrap().first;
+            let request2 = read_compression_headers(second);
+            assert(
+                request2.contains("\r\nAccept-Encoding: identity\r\n"),
+                "explicit accept-encoding preserved",
+            );
+            second.write_all(
+                from = compression_response(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, deflate\r\n",
+                    gzip_then_deflate,
+                ).into_slice(),
+            ).unwrap();
+
+            let third = listener.accept().unwrap().first;
+            let _ = read_compression_headers(third);
+            third.write_all(
+                from = compression_response(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n",
+                    deflate,
+                ).into_slice(),
+            ).unwrap();
+
+            let fourth = listener.accept().unwrap().first;
+            let _ = read_compression_headers(fourth);
+            fourth.write_all(
+                from = "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".as_bytes(
+                ),
+            ).unwrap();
+
+            let fifth = listener.accept().unwrap().first;
+            let _ = read_compression_headers(fifth);
+            fifth.write_all(
+                from = compression_response(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n",
+                    gzip_bytes(payload.as_bytes()).into_frozen_list(),
+                ).into_slice(),
+            ).unwrap();
+
+            let sixth = listener.accept().unwrap().first;
+            let _ = read_compression_headers(sixth);
+            sixth.write_all(
+                from = compression_response(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n",
+                    [UInt8(115), UInt8(116), UInt8(164), UInt8(61), UInt8(0), UInt8(0)].to_frozen_list(
+                    ),
+                ).into_slice(),
+            ).unwrap();
+        },
+    );
+
+    let base = "http://" + address.to_string();
+    let client = HttpClient.from_config(
+        HttpClientConfig.new().with_decompression(
+            HttpDecompressionConfig.new(max_decoded_bytes = payload.count()),
+        ),
+    );
+    let first = client.get_with_timeout(Url.parse(base + "/gzip").unwrap(), timeout = 2s).unwrap(
+    );
+    assert(
+        String.from_bytes_lossy(first.body().read_all_limited(max_bytes = 128).unwrap()) == payload,
+        "gzip HTTP body",
+    );
+    assert(not first.headers().contains("Content-Encoding"), "encoding header removed");
+    assert(not first.headers().contains("Content-Length"), "encoded length removed");
+
+    let explicit = HttpRequest.new(
+        HttpMethod.get(),
+        Url.parse(base + "/multiple").unwrap(),
+    );
+    explicit.headers().set("Accept-Encoding", "identity").unwrap();
+    let second = client.send_with_timeout(explicit, timeout = 2s).unwrap();
+    assert(
+        String.from_bytes_lossy(second.body().read_all().unwrap()) == payload,
+        "multiple HTTP encodings",
+    );
+
+    let plain_client = HttpClient.from_config(
+        HttpClientConfig.new().with_decompression(
+            HttpDecompressionConfig.new().with_enabled(false),
+        ),
+    );
+    let third = plain_client.get_with_timeout(
+        Url.parse(base + "/disabled").unwrap(),
+        timeout = 2s,
+    ).unwrap();
+    assert(
+        third.headers().get("Content-Encoding").unwrap() == "deflate",
+        "disabled preserves header",
+    );
+    assert(
+        third.body().read_all().unwrap().to_list() == deflate.to_list(),
+        "disabled preserves bytes",
+    );
+
+    assert(
+        client.get_with_timeout(Url.parse(base + "/unknown").unwrap(), timeout = 2s).is_error(
+        ),
+        "unknown HTTP encoding is rejected",
+    );
+    let limited_client = HttpClient.from_config(
+        HttpClientConfig.new().with_decompression(
+            HttpDecompressionConfig.new(max_decoded_bytes = 10),
+        ),
+    );
+    let limited = limited_client.get_with_timeout(
+        Url.parse(base + "/limit").unwrap(),
+        timeout = 2s,
+    ).unwrap();
+    assert(limited.body().read_all().is_error(), "decoded HTTP body limit enforced");
+    let client_limited = HttpClient.from_config(
+        HttpClientConfig.new().with_max_response_body_bytes(16).with_decompression(
+            HttpDecompressionConfig.new(max_decoded_bytes = 1024),
+        ),
+    ).get_with_timeout(Url.parse(base + "/client-limit").unwrap(), timeout = 2s).unwrap();
+    assert(
+        client_limited.body().read_all().is_error(),
+        "client response body limit applies after decompression",
+    );
+    server.wait().unwrap();
+    return pass();
+};
+
+#test(timeout = 60s)
+let http_server_local(t: Test): Result[Void] = {
+    let _ = t;
+    let log_storage = ByteBuffer.new();
+    let logger = Logger.new(
+        NetHttpTestLogSink(
+            JsonLineLogSink[NetHttpTestLogWriter].new(NetHttpTestLogWriter(log_storage)),
+        ),
+        level = LogLevel.Info(),
+    );
+    let server = HttpServer.bind_with_config(
+        "127.0.0.1:0",
+        HttpServerConfig.new().with_max_request_headers(32).with_max_request_header_bytes(
+            4096,
+        ).with_max_request_body_bytes(4096).with_request_io_timeout(30s).with_keepalive_timeout(
+            500ms,
+        ).with_worker_threads(2).with_max_connections(16).with_task_queue_capacity(8).with_listen_backlog(
+            32,
+        ).with_shutdown_timeout(5s),
+    ).expect("bind server");
+    t.cleanup(() => server.shutdown());
+    let addr = server.local_addr().expect("server local address");
+    assert(addr.to_string().starts_with("127.0.0.1:"), "local server address");
+    let slow_handler_entered = AtomicBool.new(false);
+    let router = HttpRouter.new();
+    let app_handler = (context: HttpServerRequest) => {
+        if context.request().url().path() == "/slow" then {
+            slow_handler_entered.store(true);
+            let _ = sleep(200ms);
+        };
+        return server_response(context, logger);
+    };
+    router.route(HttpMethod.get(), "/first", app_handler).unwrap();
+    router.route(HttpMethod.post(), "/fixed", app_handler).unwrap();
+    router.route(HttpMethod.get(), "/reset", app_handler).unwrap();
+    router.route(HttpMethod.post(), "/json", app_handler).unwrap();
+    router.route(HttpMethod.post(), "/echo", app_handler).unwrap();
+    router.route(HttpMethod.get(), "/pre-close", app_handler).unwrap();
+    router.route(HttpMethod.get(), "/close", app_handler).unwrap();
+    router.route(HttpMethod.get(), "/slow", app_handler).unwrap();
+    assert(
+        router.route(HttpMethod.get(), "/slow", app_handler).is_error(),
+        "duplicate route rejected",
+    );
+    assert(
+        router.route_any("relative", app_handler).is_error(),
+        "invalid route pattern rejected",
+    );
+    router.route_any(
+        "/any",
+        (_) => Result[HttpResponse].Ok(
+            HttpResponse.error(HttpStatus.new(UInt16(200)).unwrap(), "any"),
+        ),
+    ).unwrap();
+    let serving = spawn_parallel_task(() => server.serve(router.handler()));
+
+    let client = HttpClient.new();
+    let base = "http://" + addr.to_string();
+    let first = client.get_with_timeout(
+        Url.parse(base + "/first").expect("first URL"),
+        timeout = 5s,
+    ).expect("first client send");
+    assert(
+        String.from_bytes_lossy(
+            first.body().read_all_limited(max_bytes = 32).expect("first body"),
+        ) == "/first",
+        "loopback response",
+    );
+    assert(first.headers().contains("X-Request-Id"), "handler context");
+
+    let missing = client.get_with_timeout(
+        Url.parse(base + "/missing").expect("missing URL"),
+        timeout = 5s,
+    ).expect("missing route");
+    assert(missing.status().code() == UInt16(404), "router unmatched 404");
+    let wrong_method = client.post_with_timeout(
+        Url.parse(base + "/first").expect("wrong-method URL"),
+        "application/octet-stream",
+        HttpBody.from_string("x"),
+        timeout = 5s,
+    ).expect("wrong method");
+    assert(wrong_method.status().code() == UInt16(405), "router wrong method 405");
+    assert(wrong_method.headers().get("Allow").unwrap() == "GET", "router Allow field");
+    let any = client.head_with_timeout(
+        Url.parse(base + "/any").expect("route-any URL"),
+        timeout = 5s,
+    ).expect("route-any HEAD");
+    assert(any.status().code() == UInt16(200), "route-any match");
+
+    let fixed_upload = HttpRequest.new(
+        HttpMethod.post(),
+        Url.parse(base + "/fixed").expect("fixed URL"),
+    );
+    fixed_upload.with_body(HttpBody.from_string("fixed upload"));
+    fixed_upload.headers().set("Expect", "100-continue").expect("expect header");
+    let fixed = client.send_with_timeout(fixed_upload, timeout = 5s).expect(
+        "fixed client send",
+    );
+    assert(
+        String.from_bytes_lossy(
+            fixed.body().read_all_limited(max_bytes = 32).expect("fixed response body"),
+        ) == "fixed upload",
+        "fixed-length request body",
+    );
+
+    let reset = client.send_with_timeout(
+        HttpRequest.new(HttpMethod.get(), Url.parse(base + "/reset").expect("reset URL")),
+        timeout = 5s,
+    ).expect("reset client send");
+    assert(reset.status().code() == UInt16(205), "205 final response");
+    assert(reset.headers().get("Content-Length").unwrap() == "0", "205 zero length");
+    assert(
+        reset.body().read_all_limited(max_bytes = 1).unwrap().is_empty(),
+        "205 no body",
+    );
+
+    let json_request = HttpRequest.new(
+        HttpMethod.post(),
+        Url.parse(base + "/json").expect("JSON URL"),
+    );
+    json_request.with_body(
+        HttpBody.from_string("{\"message\":\"hello\",\"items\":[1,2,3]}"),
+    );
+    let json_response = client.send_with_timeout(json_request, timeout = 5s).expect(
+        "JSON client send",
+    );
+    assert(
+        json_response.headers().get("Content-Type").unwrap() == "application/json",
+        "JSON response type",
+    );
+    let json_decoder = JsonDecoder[HttpBody].new(json_response.body());
+    let json_value = json_decoder.decode_value().expect("streaming JSON response");
+    json_decoder.finish().expect("JSON response EOF");
+    assert(
+        json_value.get_field("message").unwrap().as_string().unwrap() == "hello",
+        "vertical JSON value",
+    );
+
+    let bad_host = TcpSocket.connect(addr).expect("connect invalid host");
+    bad_host.write_all(from = "GET /bad-host HTTP/1.1\r\nHost: a b\r\n\r\n".as_bytes()).unwrap(
+    );
+    assert(
+        read_response_headers(bad_host).starts_with("HTTP/1.1 400 "),
+        "invalid Host authority rejected",
+    );
+
+    let oversized_body = TcpSocket.connect(addr).expect("connect oversized body");
+    oversized_body.write_all(
+        from = "POST /echo HTTP/1.1\r\nHost: \(addr)\r\nContent-Length: 4097\r\n\r\n".as_bytes(
+        ),
+    ).unwrap();
+    assert(
+        read_response_headers(oversized_body).starts_with("HTTP/1.1 413 "),
+        "request body limit rejected",
+    );
+
+    let unsupported_expect = TcpSocket.connect(addr).expect(
+        "connect unsupported expect",
+    );
+    unsupported_expect.write_all(
+        from = "POST /expect HTTP/1.1\r\nHost: \(addr)\r\nContent-Length: 0\r\nExpect: custom\r\n\r\n".as_bytes(
+        ),
+    ).unwrap();
+    assert(
+        read_response_headers(unsupported_expect).starts_with("HTTP/1.1 417 "),
+        "unsupported expectation rejected",
+    );
+
+    let upload = HttpRequest.new(
+        HttpMethod.post(),
+        Url.parse(base + "/echo").expect("chunked URL"),
+    );
+    upload.with_body(
+        HttpBody.from_reader(OneChunkReader(true), content_length = Option[Int].None()),
+    );
+    let second = client.send_with_timeout(upload, timeout = 5s).expect(
+        "chunked client send",
+    );
+    assert(
+        String.from_bytes_lossy(
+            second.body().read_all_limited(max_bytes = 32).expect(
+                "chunked response body",
+            ),
+        ) == "chunked upload",
+        "streamed request body",
+    );
+
+    let pre_close_request = HttpRequest.new(
+        HttpMethod.get(),
+        Url.parse(base + "/pre-close").expect("pre-close URL"),
+    );
+    pre_close_request.headers().set("Connection", "close").expect("pre-close header");
+    let pre_closed = client.send_with_timeout(pre_close_request, timeout = 5s).expect(
+        "pre-close client send",
+    );
+    assert(
+        String.from_bytes_lossy(
+            pre_closed.body().read_all_limited(max_bytes = 32).expect(
+                "pre-close response body",
+            ),
+        ) == "/pre-close",
+        "pre-malformed connection close response",
+    );
+
+    let malformed = TcpSocket.connect(addr).expect("connect malformed request");
+    malformed.write_all(from = "GET /bad HTTP/1.1\r\nBroken Header\r\n\r\n".as_bytes()).unwrap(
+    );
+    let malformed_response = read_response_headers(malformed);
+    assert(
+        malformed_response.is_empty() or malformed_response.starts_with("HTTP/1.1 400 "),
+        "malformed connection rejected",
+    );
+
+    let close_request = HttpRequest.new(
+        HttpMethod.get(),
+        Url.parse(base + "/close").expect("close URL"),
+    );
+    close_request.headers().set("Connection", "close").expect("close header");
+    let closed = client.send_with_timeout(close_request, timeout = 5s).expect(
+        "close client send",
+    );
+    assert(
+        String.from_bytes_lossy(
+            closed.body().read_all_limited(max_bytes = 32).expect("close response body"),
+        ) == "/close",
+        "connection close response",
+    );
+
+    let slow_request = spawn_parallel_task[String](
+        () => {
+            let slow = HttpClient.new().send_with_timeout(
+                HttpRequest.new(
+                    HttpMethod.get(),
+                    Url.parse(base + "/slow").expect("slow URL"),
+                ),
+                timeout = 30s,
+            ).expect("slow client send");
+            return String.from_bytes_lossy(
+                slow.body().read_all_limited(max_bytes = 32).expect(
+                    "slow response body",
+                ),
+            );
+        },
+    );
+    while not slow_handler_entered.load() then {
+        let _ = sleep(2ms);
+    };
+    assert(
+        server.shutdown_with_timeout(10ms).is_error(),
+        "shutdown timeout while handler is active",
+    );
+    assert(
+        slow_request.wait().expect("slow request thread") == "/slow",
+        "in-flight request drains",
+    );
+    server.shutdown().expect("final server shutdown");
+    serving.wait().expect("server serve thread").expect("server serve result");
+    let second_shutdown = server.shutdown();
+    assert(second_shutdown.is_ok(), "idempotent shutdown");
+    let log_text = log_storage.try_to_string().unwrap();
+    assert(log_text.lines().lazy().count() == 8, "one log per handled request");
+    assert(log_text.contains("\"event\":\"http.request\""), "structured request event");
+    assert(log_text.contains("\"method\":\"GET\""), "explicit request method field");
+    assert(log_text.contains("\"path\":\"/first\""), "explicit request path field");
+    assert(log_text.contains("\"request_id\":1"), "explicit request id field");
+    assert(log_text.contains("\"peer\":\"127.0.0.1:"), "explicit peer field");
+
+    let overload_entered = AtomicBool.new(false);
+    let overload_release = AtomicBool.new(false);
+    let overload_server = HttpServer.bind_with_config(
+        "127.0.0.1:0",
+        HttpServerConfig.new().with_worker_threads(1).with_max_connections(1).with_task_queue_capacity(
+            1,
+        ).with_request_io_timeout(10s),
+    ).unwrap();
+    t.cleanup(() => overload_server.shutdown());
+    let overload_addr = overload_server.local_addr().unwrap();
+    let overload_serving = spawn_parallel_task(
+        () => overload_server.serve(
+            (_) => {
+                overload_entered.store(true);
+                while not overload_release.load() then {
+                    let _ = sleep(2ms);
+                };
+                Result[HttpResponse].Ok(
+                    HttpResponse.error(HttpStatus.new(UInt16(200)).unwrap(), "ok"),
+                )
+            },
+        ),
+    );
+    let first_overload_socket = TcpSocket.connect(overload_addr).unwrap();
+    send_raw_get(first_overload_socket, "/hold");
+    while not overload_entered.load() then {
+        let _ = sleep(2ms);
+    };
+    let rejected_socket = TcpSocket.connect(overload_addr).unwrap();
+    send_raw_get(rejected_socket, "/reject");
+    let rejected_headers = read_response_headers(rejected_socket);
+    assert(
+        rejected_headers.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "connection limit returns 503",
+    );
+    assert(
+        rejected_headers.contains("\r\nConnection: close\r\n"),
+        "503 closes overload connection",
+    );
+    overload_release.store(true);
+    let accepted_headers = read_response_headers(first_overload_socket);
+    assert(
+        accepted_headers.starts_with("HTTP/1.1 200 "),
+        "accepted connection drains after overload rejection: \(accepted_headers)",
+    );
+    overload_server.shutdown_with_timeout(5s).unwrap();
+    overload_serving.wait().unwrap().unwrap();
+    return pass();
+};
+
+#test(timeout = 10s)
+let websocket_value_api(t: Test): Result[Void] = {
+    let _ = t;
+    let code = WebSocketCloseCode.new(UInt16(3001)).unwrap();
+    assert(code.value() == UInt16(3001), "application close code");
+    assert(WebSocketCloseCode.new(UInt16(1005)).is_error(), "reserved close code");
+    let close = WebSocketClose.new(code, reason = "done").unwrap();
+    assert(close.code().unwrap().value() == UInt16(3001), "close code accessor");
+    assert(close.reason() == "done", "close reason accessor");
+    assert(
+        WebSocketClose.new(
+            code,
+            reason = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        ).is_error(),
+        "close reason limit",
+    );
+
+    let config = WebSocketClientConfig.new().with_connect_timeout(3s).with_handshake_timeout(
+        4s,
+    ).with_max_frame_bytes(128).with_max_message_bytes(512).with_subprotocols(
+        ["chat", "superchat"].to_frozen_list().as_slice(),
+    ).with_origin("https://client.example");
+    assert(config.connect_timeout() == 3s, "connect timeout");
+    assert(config.handshake_timeout() == 4s, "handshake timeout");
+    assert(config.max_frame_bytes() == 128, "frame limit");
+    assert(config.max_message_bytes() == 512, "message limit");
+    assert(config.subprotocols().count() == 2, "subprotocols");
+    assert(config.origin().unwrap() == "https://client.example", "origin");
+    assert(config.without_origin().origin().is_none(), "without origin");
+
+    let _ = Url.parse("ws://example.test/echo").unwrap();
+    let _ = WebSocketMessage.text("hello");
+    let binary = WebSocketMessage.binary("bytes".as_bytes());
+    assert(binary.as_binary().unwrap().count() == 5, "binary constructor");
+    let close_message = WebSocketMessage.close(close);
+    assert(close_message.as_close().unwrap().reason() == "done", "close message");
+    let _ = WebSocketErrorKind.Handshake();
+    let _: Option[WebSocket] = Option[WebSocket].None();
+    let _: Option[WebSocketError] = Option[WebSocketError].None();
+    return pass();
+};
+
+#test(timeout = 45s)
+let websocket_client_protocol_local(t: Test): Result[Void] = {
+    let _ = t;
+    let listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => listener.close());
+    let address = listener.local_addr().unwrap();
+    let server = spawn_parallel_task(
+        () => {
+            let socket = listener.accept().unwrap().first;
+            let request = read_headers(socket).unwrap();
+            assert(
+                request.starts_with("GET /echo?room=1 HTTP/1.1\r\n"),
+                "request target",
+            );
+            assert(request.contains("\r\nOrigin: https://client.example\r\n"), "origin");
+            assert(
+                request.contains("\r\nSec-WebSocket-Protocol: chat, superchat\r\n"),
+                "protocol offer",
+            );
+            let key_prefix = "Sec-WebSocket-Key: ";
+            let key_at = request.find(key_prefix).unwrap();
+            let key_start = key_at + key_prefix.count();
+            let key_end = request.find("\r\n", from = key_start).unwrap();
+            let key = request.substring(key_start..<key_end);
+            let source = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+            let digest = Sha1.digest(source.as_bytes());
+            let accept = encode_base64(digest.bytes().as_slice());
+            socket.write_all(
+                from = ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\nSec-WebSocket-Protocol: chat\r\n\r\n").as_bytes(
+                ),
+            ).unwrap();
+            send_server_frame(socket, true, 9, "p".as_bytes()).unwrap();
+            socket.write_all(from = [UInt8(1)].to_frozen_list().as_slice()).unwrap();
+            let _ = sleep(100ms);
+            socket.write_all(
+                from = [UInt8(3), UInt8(104), UInt8(101), UInt8(108)].to_frozen_list().as_slice(
+                ),
+            ).unwrap();
+            send_server_frame(socket, true, 0, "lo".as_bytes()).unwrap();
+            send_server_frame(socket, true, 2, "bin".as_bytes()).unwrap();
+
+            let pong = read_client_frame(socket).unwrap();
+            assert(pong.fin and pong.opcode == 10, "automatic pong");
+            assert(
+                String.from_bytes(pong.payload.into_slice()).unwrap() == "p",
+                "pong payload",
+            );
+
+            let first = read_client_frame(socket).unwrap();
+            let second = read_client_frame(socket).unwrap();
+            assert(not first.fin and first.opcode == 1, "client fragmented first frame");
+            assert(second.fin and second.opcode == 0, "client continuation frame");
+            let combined = List[UInt8].new();
+            combined.push_slice(first.payload.into_slice());
+            combined.push_slice(second.payload.into_slice());
+            assert(
+                String.from_bytes(combined.into_slice()).unwrap() == "abcdef",
+                "client text reassembly",
+            );
+
+            let binary = read_client_frame(socket).unwrap();
+            assert(binary.fin and binary.opcode == 2, "client binary frame");
+            assert(
+                String.from_bytes(binary.payload.into_slice()).unwrap() == "xyz",
+                "client binary payload",
+            );
+
+            let close = read_client_frame(socket).unwrap();
+            assert(close.fin and close.opcode == 8, "client close frame");
+            close.payload.borrow_slice(
+                (window) => {
+                    send_server_frame(socket, true, 8, window).unwrap();
+                },
+            );
+        },
+    );
+
+    let config = WebSocketClientConfig.new().with_connect_timeout(2s).with_handshake_timeout(
+        2s,
+    ).with_max_frame_bytes(4).with_max_message_bytes(64).with_subprotocols(
+        ["chat", "superchat"].to_frozen_list().as_slice(),
+    ).with_origin("https://client.example");
+    let websocket = WebSocket.connect_with_config(
+        "ws://" + address.to_string() + "/echo?room=1",
+        config,
+    ).unwrap();
+    assert(websocket.negotiated_subprotocol().unwrap() == "chat", "selected protocol");
+    assert(websocket.try_recv().unwrap().is_none(), "try receive does not wait");
+    assert(
+        websocket.try_recv(timeout = 30ms).unwrap().is_none(),
+        "timed try receive expires across partial WebSocket message",
+    );
+    let text = websocket.recv().unwrap();
+    assert(text.as_text().unwrap() == "hello", "fragmented text message");
+    let binary = websocket.recv().unwrap();
+    assert(
+        String.from_bytes(binary.as_binary().unwrap().as_slice()).unwrap() == "bin",
+        "binary message",
+    );
+    websocket.send_text("abcdef").unwrap();
+    websocket.send(WebSocketMessage.binary("xyz".as_bytes())).unwrap();
+    websocket.close().unwrap();
+    server.wait().unwrap();
+
+    let invalid_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => invalid_listener.close());
+    let invalid_address = invalid_listener.local_addr().unwrap();
+    let invalid_server = spawn_parallel_task(
+        () => {
+            let socket = invalid_listener.accept().unwrap().first;
+            let request = read_headers(socket).unwrap();
+            let key_prefix = "Sec-WebSocket-Key: ";
+            let key_at = request.find(key_prefix).unwrap();
+            let key_start = key_at + key_prefix.count();
+            let key_end = request.find("\r\n", from = key_start).unwrap();
+            let key = request.substring(key_start..<key_end);
+            let digest = Sha1.digest(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+            );
+            let accept = encode_base64(digest.bytes().as_slice());
+            socket.write_all(
+                from = ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n").as_bytes(
+                ),
+            ).unwrap();
+            send_server_frame(socket, true, 1, [UInt8(255)].to_frozen_list().as_slice()).unwrap(
+            );
+            let close = read_client_frame(socket).unwrap();
+            assert(close.fin and close.opcode == 8, "invalid text close reply");
+            assert(close.payload.count() == 2, "invalid text close payload");
+            assert(
+                close.payload[0] == UInt8(3) and close.payload[1] == UInt8(239),
+                "close 1007",
+            );
+        },
+    );
+    let invalid_socket = WebSocket.connect_with_config(
+        "ws://" + invalid_address.to_string() + "/invalid",
+        WebSocketClientConfig.new().with_handshake_timeout(2s),
+    ).unwrap();
+    when invalid_socket.recv() in {
+        .Ok(_) then assert(false, "invalid UTF-8 accepted"),
+        .Error(error) then if error is concrete: WebSocketError then {
+            assert(concrete.kind() is .InvalidUtf8(), "invalid UTF-8 category");
+        } else {
+            assert(false, "invalid UTF-8 WebSocketError");
+        },
+    };
+    invalid_socket.abort();
+    invalid_server.wait().unwrap();
+    return pass();
+};
+
+#test(timeout = 30s)
+let websocket_listener_local(t: Test): Result[Void] = {
+    let _ = t;
+    let listener = WebSocketListener.bind_with_config(
+        "127.0.0.1:0",
+        WebSocketServerConfig.new().with_handshake_timeout(2s).with_subprotocols(
+            ["chat"].to_frozen_list().as_slice(),
+        ),
+    ).unwrap();
+    t.cleanup(() => listener.close());
+    assert(not listener.is_tls(), "plain listener type");
+    assert(listener.config().handshake_timeout() == 2s, "listener config accessor");
+    listener.set_accept_timeout(Option[Duration].Some(100ms)).unwrap();
+    assert(listener.accept_timeout().unwrap() == 100ms, "listener accept timeout");
+    listener.set_accept_timeout(Option[Duration].None()).unwrap();
+    listener.set_handshake_timeout(2s);
+    assert(listener.handshake_timeout() == 2s, "listener handshake timeout");
+    let addr = listener.local_addr().unwrap();
+
+    let server = spawn_parallel_task(
+        () => {
+            let websocket = listener.accept().unwrap();
+            assert(
+                websocket.negotiated_subprotocol().unwrap() == "chat",
+                "server protocol",
+            );
+            assert(not websocket.is_tls(), "plain listener is not TLS");
+            assert(websocket.peer_addr().is_ok(), "accepted peer address");
+            let message = websocket.recv().unwrap();
+            assert(message.as_text().unwrap() == "ping", "server received client frame");
+            websocket.send_text("pong").unwrap();
+            websocket.close().unwrap();
+        },
+    );
+
+    let client = WebSocket.connect_with_config(
+        "ws://" + addr.to_string() + "/echo",
+        WebSocketClientConfig.new().with_subprotocols(
+            ["chat"].to_frozen_list().as_slice(),
+        ),
+    ).unwrap();
+    assert(client.local_addr().is_ok(), "client local address");
+    client.send_text("ping").unwrap();
+    assert(
+        client.recv().unwrap().as_text().unwrap() == "pong",
+        "client received server frame",
+    );
+    client.close().unwrap();
+    server.wait().unwrap();
+    listener.close().unwrap();
+    listener.close().unwrap();
+
+    let idle_listener = WebSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => idle_listener.close());
+    idle_listener.set_accept_timeout(Option[Duration].Some(10ms)).unwrap();
+    when idle_listener.accept() in {
+        .Ok(_) then assert(false, "idle accept unexpectedly succeeded"),
+        .Error(error) then assert(error is IoError, "accept timeout preserves I/O error"),
+    };
+    idle_listener.close().unwrap();
+
+    let stalled_listener = WebSocketListener.bind_with_config(
+        "127.0.0.1:0",
+        WebSocketServerConfig.new().with_handshake_timeout(20ms),
+    ).unwrap();
+    t.cleanup(() => stalled_listener.close());
+    let stalled_addr = stalled_listener.local_addr().unwrap();
+    let stalled_accept = spawn_parallel_task(
+        () => when stalled_listener.accept() in {
+            .Ok(_) then false,
+            .Error(error) then if error is concrete: WebSocketError then {
+                concrete.kind() is .Timeout() or concrete.kind() is .Handshake()
+            } else {
+                false
+            },
+        },
+    );
+    let stalled_client = TcpSocket.connect(stalled_addr).unwrap();
+    assert(stalled_accept.wait().unwrap(), "stalled WebSocket handshake times out");
+    stalled_listener.close().unwrap();
+    stalled_client.shutdown(Shutdown.Both()).unwrap();
+    return pass();
+};
+
