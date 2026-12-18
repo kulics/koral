@@ -1,0 +1,320 @@
+using "std" { ... };
+using "std/testing" { ... };
+using "std/time" { ... };
+
+#test()
+let duration_arithmetic_and_units(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(500ms < 2s) or return;
+    #expect(500ms.as_milliseconds() == Int64(500)) or return;
+    #expect(2s.as_seconds() == Int64(2)) or return;
+    #expect(500ms.ratio(2s) == 0.25) or return;
+    #expect(500ms + 2s == 2_500_000_000ns) or return;
+    #expect(2s - 500ms == 1_500_000_000ns) or return;
+    #expect(500ms * 2 == 1s) or return;
+    #expect(2s / 2 == 1s) or return;
+    #expect(60s.to_string() == "1m") or return;
+
+    #expect(1_500_000_000ns.as_seconds() == Int64(1)) or return;
+    #expect(1_500_000_000ns.as_nanoseconds() == Int64(1_500_000_000)) or return;
+    #expect(2_500_000us.as_seconds() == Int64(2)) or return;
+    #expect(2_500_000us.as_nanoseconds() == Int64(2_500_000_000)) or return;
+    #expect(3_500ms.as_seconds() == Int64(3)) or return;
+    #expect(3_500ms.as_nanoseconds() == Int64(3_500_000_000)) or return;
+    #expect(42s.as_nanoseconds() == Int64(42_000_000_000)) or return;
+    #expect(300s.as_minutes() == Int64(5)) or return;
+    #expect(7200s.as_hours() == Int64(2)) or return;
+    #expect(
+        Duration.new(seconds = Int64(1), nanoseconds = Int64(1_500_000_000))
+            .unwrap()
+            .as_nanoseconds() == Int64(2_500_000_000),
+    ) or return;
+    #expect(
+        Duration.new(
+            seconds = Int64(0),
+            nanoseconds = Int64(0) - Int64(1),
+        ).is_error(),
+    ) or return;
+    #expect(500_000_000ns.as_nanoseconds() == Int64(500_000_000)) or return;
+    #expect(1_500us.as_microseconds() == Int64(1_500)) or return;
+    #expect(500ms.as_milliseconds() == Int64(500)) or return;
+    #expect(1800s.as_minutes() == Int64(30)) or return;
+    #expect(86400s.as_hours() == Int64(24)) or return;
+    return pass();
+};
+
+#test()
+let duration_normalization_and_format(t: Test): Result[Void] = {
+    let _ = t;
+    let half_negative = 500_000_000ns * -1;
+    #expect(half_negative.as_seconds() == Int64(0)) or return;
+    #expect(half_negative.as_nanoseconds() == Int64(-500_000_000)) or return;
+    #expect(half_negative == 0s - 500_000_000ns) or return;
+    let divided = (0s - 1s) / 2;
+    #expect(divided.as_nanoseconds() == Int64(-500_000_000)) or return;
+    let three_halves = (0s - 3s) / 2;
+    #expect(three_halves.as_seconds() == Int64(-1)) or return;
+    #expect(three_halves.as_nanoseconds() == Int64(-1_500_000_000)) or return;
+    #expect((1_500_000_000ns * 2).as_nanoseconds() == Int64(3_000_000_000)) or return;
+    #expect((3s / 2).as_nanoseconds() == Int64(1_500_000_000)) or return;
+
+    #expect(60s.to_string() == "1m") or return;
+    #expect(3600s.to_string() == "1h") or return;
+    #expect(3660s.to_string() == "1h1m") or return;
+    #expect(90s.to_string() == "1m30s") or return;
+    #expect(45s.to_string() == "45s") or return;
+    #expect(0s.to_string() == "0s") or return;
+    #expect(500_000_000ns.to_string() == "500ms") or return;
+    #expect(1_500_000_000ns.to_string() == "1.5s") or return;
+    #expect((3600s + 500_000_000ns).to_string() == "1h0.5s") or return;
+    #expect((0s - 60s).to_string() == "-1m") or return;
+    return pass();
+};
+
+#test()
+let date_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let epoch = Date.epoch();
+    #expect(epoch.year() == 1970 and epoch.month() == 1 and epoch.day() == 1) or return;
+    let date = Date.new(year = 2024, month = 6, day = 15).unwrap();
+    #expect(date.year() == 2024 and date.month() == 6 and date.day() == 15) or return;
+    #expect(Date.new(year = 2024, month = 0, day = 1).is_error()) or return;
+    #expect(Date.new(year = 2024, month = 13, day = 1).is_error()) or return;
+    #expect(Date.new(year = 2024, month = 2, day = 30).is_error()) or return;
+    #expect(Date.new(year = 2024, month = 4, day = 31).is_error()) or return;
+    #expect(Date.new(year = 2024, month = 2, day = 29).is_ok()) or return;
+    #expect(Date.new(year = 2023, month = 2, day = 29).is_error()) or return;
+    #expect(date.weekday() == 6 and epoch.weekday() == 4) or return;
+    #expect(
+        Date.new(year = 2024, month = 1, day = 1).unwrap().day_of_year() == 1,
+    ) or return;
+    #expect(date.day_of_year() == 167 and date.is_leap_year()) or return;
+    #expect(not Date.new(year = 2023, month = 6, day = 15).unwrap().is_leap_year()) or return;
+    #expect(date.days_in_month() == 30) or return;
+    #expect(
+        Date.new(year = 2024, month = 2, day = 1).unwrap().days_in_month() == 29,
+    ) or return;
+    #expect(date.add_days(10).day() == 25) or return;
+    let previous = date.add_days(-15);
+    #expect(previous.month() == 5 and previous.day() == 31) or return;
+    let first = Date.new(year = 2024, month = 1, day = 1).unwrap();
+    let eleventh = Date.new(year = 2024, month = 1, day = 11).unwrap();
+    #expect(first.days_to(eleventh) == 10 and eleventh.days_to(first) == -10) or return;
+    let january = Date.new(year = 2024, month = 1, day = 31).unwrap();
+    let february = january.add_months(1);
+    #expect(february.month() == 2 and february.day() == 29) or return;
+    let next_january = january.add_months(12);
+    #expect(next_january.year() == 2025 and next_january.month() == 1) or return;
+    let leap = Date.new(year = 2024, month = 2, day = 29).unwrap();
+    let next_year = leap.add_years(1);
+    #expect(next_year.year() == 2025 and next_year.day() == 28) or return;
+    #expect(date.equals(date) and date.compare(date.add_days(1)) == -1) or return;
+    #expect(date.to_string() == "2024-06-15") or return;
+    #expect(Date.parse("2024-06-15").unwrap().equals(date)) or return;
+    #expect(Date.parse("not-a-date").is_error()) or return;
+    #expect(Date.parse("2024-13-01").is_error()) or return;
+    #expect(Date.parse("2024-02-30").is_error()) or return;
+    return pass();
+};
+
+#test()
+let clock_time_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let midnight = ClockTime.midnight();
+    #expect(
+        midnight.hour() == 0 and
+        midnight.minute() == 0 and
+        midnight.second() == 0 and
+        midnight.nanosecond() == 0,
+    ) or return;
+    let time = ClockTime.new(
+        hour = 10,
+        minute = 30,
+        second = 45,
+        nanosecond = 123_456_789,
+    ).unwrap();
+    #expect(time.hour() == 10 and time.minute() == 30 and time.second() == 45) or return;
+    #expect(time.nanosecond() == 123_456_789) or return;
+    #expect(ClockTime.new(hour = 24, minute = 0, second = 0).is_error()) or return;
+    #expect(ClockTime.new(hour = -1, minute = 0, second = 0).is_error()) or return;
+    #expect(ClockTime.new(hour = 0, minute = 60, second = 0).is_error()) or return;
+    #expect(ClockTime.new(hour = 0, minute = 0, second = 60).is_error()) or return;
+    #expect(
+        ClockTime.new(
+            hour = 0,
+            minute = 0,
+            second = 0,
+            nanosecond = 1_000_000_000,
+        ).is_error(),
+    ) or return;
+
+    let base = ClockTime.new(hour = 10, minute = 0, second = 0).unwrap();
+    let plus_hour = base + 3600s;
+    #expect(plus_hour.hour() == 11 and plus_hour.minute() == 0) or return;
+    let minus_half = base - 1800s;
+    #expect(minus_half.hour() == 9 and minus_half.minute() == 30) or return;
+    let late = ClockTime.new(hour = 23, minute = 0, second = 0).unwrap();
+    #expect((late + 7200s).hour() == 1) or return;
+    let early = ClockTime.new(hour = 0, minute = 30, second = 0).unwrap();
+    let wrapped = early - 3600s;
+    #expect(wrapped.hour() == 23 and wrapped.minute() == 30) or return;
+
+    let noon = ClockTime.new(hour = 12, minute = 0, second = 0).unwrap();
+    #expect(base.until(noon).as_seconds() == Int64(7200)) or return;
+    #expect(noon.since(base).as_seconds() == Int64(7200)) or return;
+    #expect(noon.until(base).as_seconds() == Int64(79200)) or return;
+    #expect(base.since(noon).as_seconds() == Int64(79200)) or return;
+    let before = ClockTime.new(
+        hour = 23,
+        minute = 59,
+        second = 59,
+        nanosecond = 999_999_999,
+    ).unwrap();
+    let after = ClockTime.new(
+        hour = 0,
+        minute = 0,
+        second = 0,
+        nanosecond = 1,
+    ).unwrap();
+    #expect(before.until(after).as_nanoseconds() == Int64(2)) or return;
+    #expect(after.since(before).as_nanoseconds() == Int64(2)) or return;
+    #expect(base.until(base).as_nanoseconds() == Int64(0)) or return;
+    let nano_after = ClockTime.new(
+        hour = 10,
+        minute = 0,
+        second = 0,
+        nanosecond = 1,
+    ).unwrap();
+    #expect(base.until(nano_after).as_nanoseconds() == Int64(1)) or return;
+    #expect(nano_after.since(base).as_nanoseconds() == Int64(1)) or return;
+
+    #expect(time.to_string() == "10:30:45.123456789") or return;
+    #expect(ClockTime.parse(time.to_string()).unwrap().equals(time)) or return;
+    #expect(ClockTime.parse("not-a-time").is_error()) or return;
+    #expect(ClockTime.parse("24:00:00").is_error()) or return;
+    #expect(ClockTime.parse("10:60:00").is_error()) or return;
+    return pass();
+};
+
+#test()
+let datetime_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let epoch = DateTime.epoch();
+    #expect(epoch.to_unix_seconds() == Int64(0)) or return;
+    #expect(epoch.year() == 1970 and epoch.month() == 1 and epoch.day() == 1) or return;
+    #expect(epoch.hour() == 0 and epoch.minute() == 0 and epoch.second() == 0) or return;
+    #expect(DateTime.from_unix_seconds(0).equals(epoch)) or return;
+
+    let date = Date.new(year = 2024, month = 6, day = 15).unwrap();
+    let time = ClockTime.new(
+        hour = 10,
+        minute = 30,
+        second = 45,
+        nanosecond = 500_000_000,
+    ).unwrap();
+    let datetime = DateTime.from_parts(date, time, TimeZone.utc());
+    #expect(datetime.year() == 2024 and datetime.month() == 6 and datetime.day() == 15) or return;
+    #expect(datetime.hour() == 10 and datetime.minute() == 30 and datetime.second() == 45) or return;
+    #expect(datetime.time().nanosecond() == 500_000_000) or return;
+    let midnight = DateTime.from_date_at_midnight(
+        Date.new(year = 2024, month = 3, day = 1).unwrap(),
+        TimeZone.utc(),
+    );
+    #expect(midnight.hour() == 0 and midnight.minute() == 0 and midnight.second() == 0) or return;
+    #expect(epoch.date().equals(Date.epoch())) or return;
+    #expect(datetime.weekday() == 6 and epoch.weekday() == 4) or return;
+    return pass();
+};
+
+#test()
+let datetime_intervals_and_iso8601(t: Test): Result[Void] = {
+    let _ = t;
+    let epoch = DateTime.epoch();
+    let offset = TimeZone.from_offset(3600s).unwrap();
+    let converted = epoch.in_timezone(offset);
+    #expect(converted.to_unix_seconds() == epoch.to_unix_seconds()) or return;
+    #expect(
+        DateTime.from_unix_seconds(1_000_000).in_utc().timezone().equals(TimeZone.utc()),
+    ) or return;
+    #expect((epoch + 3600s).to_unix_seconds() == Int64(3600)) or return;
+    let original = DateTime.from_unix_seconds(1_700_000_000);
+    let roundtrip = original + 86400s - 86400s;
+    #expect(roundtrip.to_unix_seconds() == original.to_unix_seconds()) or return;
+    let offset_eight = TimeZone.from_offset(28800s).unwrap();
+    let same_instant = original.in_timezone(offset_eight);
+    #expect(original.equals(same_instant) and original.compare(same_instant) == 0) or return;
+    let later = DateTime.from_unix_seconds(1000);
+    let earlier = DateTime.from_unix_seconds(500);
+    #expect(later.since(earlier).as_seconds() == Int64(500)) or return;
+    #expect(earlier.until(later).as_seconds() == Int64(500)) or return;
+
+    let precise_early = DateTime.from_unix_timestamp(500s + 900_000_000ns);
+    let precise_late = DateTime.from_unix_timestamp(1000s + 100_000_000ns);
+    let forward = Int64(499_200_000_000);
+    #expect(precise_late.since(precise_early).as_nanoseconds() == forward) or return;
+    #expect(precise_early.until(precise_late).as_nanoseconds() == forward) or return;
+    #expect(precise_early.since(precise_late).as_nanoseconds() == 0 - forward) or return;
+    #expect(precise_late.until(precise_early).as_nanoseconds() == 0 - forward) or return;
+    #expect(later.since(later).as_nanoseconds() == Int64(0)) or return;
+    #expect((earlier + 1ns).since(earlier).as_nanoseconds() == Int64(1)) or return;
+
+    let timestamp = 1_700_000_000s + 123_456_789ns;
+    let timestamp_roundtrip = DateTime.from_unix_timestamp(timestamp).to_unix_timestamp();
+    #expect(timestamp_roundtrip.as_nanoseconds() == timestamp.as_nanoseconds()) or return;
+    #expect(epoch.to_string() == "1970-01-01T00:00:00Z") or return;
+    #expect(epoch.in_timezone(offset_eight).to_string() == "1970-01-01T08:00:00+08:00") or return;
+    let nanos_date = Date.new(year = 2024, month = 1, day = 15).unwrap();
+    let nanos_time = ClockTime.new(
+        hour = 10,
+        minute = 30,
+        second = 0,
+        nanosecond = 123_000_000,
+    ).unwrap();
+    let nanos_datetime = DateTime.from_parts(nanos_date, nanos_time, TimeZone.utc());
+    #expect(nanos_datetime.to_string() == "2024-01-15T10:30:00.123Z") or return;
+    let parsed = DateTime.parse(nanos_datetime.to_string()).unwrap();
+    #expect(parsed.to_unix_seconds() == nanos_datetime.to_unix_seconds()) or return;
+    #expect(DateTime.parse("not-a-date").is_error()) or return;
+    #expect(DateTime.parse("").is_error()) or return;
+    return pass();
+};
+
+#test()
+let datetime_calendar_arithmetic(t: Test): Result[Void] = {
+    let _ = t;
+    let noon = ClockTime.new(hour = 12, minute = 30, second = 0).unwrap();
+    let january = DateTime.from_parts(
+        Date.new(year = 2024, month = 1, day = 31).unwrap(),
+        noon,
+        TimeZone.utc(),
+    );
+    let february = january.add_months(1);
+    #expect(february.month() == 2 and february.day() == 29) or return;
+    #expect(february.hour() == 12 and february.minute() == 30) or return;
+    let non_leap_january = DateTime.from_parts(
+        Date.new(year = 2023, month = 1, day = 31).unwrap(),
+        noon,
+        TimeZone.utc(),
+    );
+    #expect(non_leap_january.add_months(1).day() == 28) or return;
+    let march = DateTime.from_parts(
+        Date.new(year = 2024, month = 3, day = 31).unwrap(),
+        noon,
+        TimeZone.utc(),
+    );
+    let previous = march.add_months(0 - 1);
+    #expect(previous.month() == 2 and previous.day() == 29) or return;
+    let december = march.add_months(9);
+    #expect(december.month() == 12 and december.day() == 31) or return;
+    let leap = DateTime.from_parts(
+        Date.new(year = 2024, month = 2, day = 29).unwrap(),
+        noon,
+        TimeZone.utc(),
+    );
+    let next = leap.add_years(1);
+    #expect(next.year() == 2025 and next.month() == 2 and next.day() == 28) or return;
+    #expect(next.hour() == 12) or return;
+    let back = leap.add_years(0 - 4);
+    #expect(back.year() == 2020 and back.day() == 29) or return;
+    return pass();
+};
