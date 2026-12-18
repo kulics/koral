@@ -1,0 +1,1304 @@
+using "std" { ... };
+using "std/async" { spawn_parallel_task, yield_thread };
+using "std/archive" {
+    ArchiveError, ArchiveReadLimits, TarFormat, TarHeader, TarReader, TarWriter,
+    ZipCompression, ZipEntry, ZipReader, ZipWriter,
+};
+using "std/base64" { Base64Error, decode_base64 };
+using "std/compress" { ... };
+using "std/crypto" { ... };
+using "std/csv" { CsvError, parse_csv };
+using "std/hex" { HexError, decode_hex, encode_hex };
+using "std/io" { ByteBuffer, IoError, Reader, Seeker, SeekOrigin, Writer };
+using "std/json" { JsonError, JsonValue };
+using "std/testing" { ... };
+using "std/time" { ClockTime, Date, DateTime, TimeZone };
+using "std/url" { UrlError, decode_percent };
+using "std/sync" { AtomicBool };
+
+private type mutable ArchiveCryptoShortReader(
+    data: List[UInt8],
+    mutable cursor: Int,
+    chunk: Int,
+);
+
+given ArchiveCryptoShortReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let count = min(min(self.chunk, into.count()), self.data.count() - self.cursor);
+        for index in 0..<count then {
+            into[index] = self.data[self.cursor + index];
+        };
+        self.cursor += count;
+        return Result[Int].Ok(count);
+    };
+};
+
+private type CryptoFailingReader();
+
+given CryptoFailingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.other("crypto reader failed"));
+};
+
+private type CancelCompressionReader(started: AtomicBool);
+
+given CancelCompressionReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        self.started.store(true);
+        sleep(5s) or return;
+        return Result[Int].Ok(0);
+    };
+};
+
+private type mutable ArchiveCryptoShortWriter(storage: ByteBuffer, chunk: Int);
+
+given ArchiveCryptoShortWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let count = min(self.chunk, from.count());
+        self.storage.write(from = from[0..<count]) or return;
+        return Result[Int].Ok(count);
+    };
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+private type ZeroCompressionWriter();
+
+given ZeroCompressionWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = Result[Int].Ok(0);
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+private let generated_bytes(length: Int): List[UInt8] = {
+    let output = List[UInt8].new();
+    let mutable state = UInt(11);
+    for _ in 0..<length then {
+        state = (state * UInt(109) + UInt(17)) % UInt(251);
+        output.push(UInt8(state));
+    };
+    return output;
+};
+
+private let copy_bytes(source: List[UInt8]): List[UInt8] = {
+    let output = List[UInt8].new();
+    source.borrow_slice((bytes) => output.push_slice(bytes));
+    return output;
+};
+
+private let repeated_payload(): List[UInt8] = {
+    let output = List[UInt8].new();
+    let pattern = "abcdefghijklmnopqrstuvwxyz0123456789".as_bytes();
+    for _ in 0..<100 then {
+        output.push_slice(pattern);
+    };
+    return output;
+};
+
+private let gzip_bytes_at_level(
+    source: List[UInt8],
+    write_chunk: Int,
+    options: CompressionOptions,
+): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = GzipEncoder[ArchiveCryptoShortWriter].new_with_options(
+        ArchiveCryptoShortWriter(storage, 1),
+        options,
+    ).unwrap();
+    let mutable at = 0;
+    while at < source.count() then {
+        let start = at;
+        let end = min(source.count(), at + write_chunk);
+        source.borrow_slice((bytes) => encoder.write_all(from = bytes[start..<end])).unwrap();
+        at = end;
+    };
+    assert(encoder.position() == source.count(), "gzip accepted position");
+    let _ = encoder.into_inner().unwrap();
+    return storage.to_list();
+};
+
+private let gzip_bytes(source: List[UInt8], write_chunk: Int): List[UInt8] =
+    gzip_bytes_at_level(
+        source,
+        write_chunk,
+        CompressionOptions.new()
+            .with_level(CompressionLevel.best())
+            .with_buffer_size(7),
+    );
+
+private let zlib_bytes_at_level(
+    source: List[UInt8],
+    write_chunk: Int,
+    level: Int,
+): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = ZlibEncoder[ArchiveCryptoShortWriter].new_with_options(
+        ArchiveCryptoShortWriter(storage, 2),
+        CompressionOptions.new().with_level(CompressionLevel.fixed(level)),
+    ).unwrap();
+    let mutable at = 0;
+    while at < source.count() then {
+        let start = at;
+        let end = min(source.count(), at + write_chunk);
+        source.borrow_slice((bytes) => encoder.write(from = bytes[start..<end])).unwrap();
+        at = end;
+    };
+    encoder.finish().unwrap();
+    encoder.finish().unwrap();
+    when encoder.write(from = "x".as_bytes()) in {
+        .Ok(_) then panic("deflate write after finish accepted"),
+        .Error(_) then {},
+    };
+    return storage.to_list();
+};
+
+private let zlib_bytes(source: List[UInt8], write_chunk: Int): List[UInt8] =
+    zlib_bytes_at_level(source, write_chunk, 6);
+
+private let zlib_bytes_with_block_size(
+    source: List[UInt8],
+    block_size: Int,
+): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = ZlibEncoder[ByteBuffer].new_with_options(
+        storage,
+        CompressionOptions.new(buffer_size = block_size),
+    ).unwrap();
+    source.borrow_slice((bytes) => encoder.write_all(from = bytes)).unwrap();
+    encoder.finish().unwrap();
+    return storage.to_list();
+};
+
+private let dropped_unfinished_gzip(): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    {
+        let encoder = GzipEncoder[ByteBuffer].new_with_options(
+            storage,
+            CompressionOptions.new().with_buffer_size(1),
+        ).unwrap();
+        encoder.write(from = "abc".as_bytes()).unwrap();
+    };
+    return storage.to_list();
+};
+
+private let crafted_zlib_window_stream(distance: Int): List[UInt8] = {
+    let bytes = List[UInt8].new();
+    bytes.push(UInt8(0x08));
+    bytes.push(UInt8(0x1d));
+    bytes.push(UInt8(0));
+    bytes.push(UInt8(distance & 255));
+    bytes.push(UInt8((distance >> 8) & 255));
+    let inverse = distance ^ 65535;
+    bytes.push(UInt8(inverse & 255));
+    bytes.push(UInt8((inverse >> 8) & 255));
+    for _ in 0..<distance then {
+        bytes.push(UInt8(0));
+    };
+    if distance == 256 then {
+        bytes.push(UInt8(0x03));
+        bytes.push(UInt8(0xf9));
+        bytes.push(UInt8(0x1f));
+        bytes.push(UInt8(0x00));
+        bytes.push(UInt8(1));
+        bytes.push(UInt8(4));
+        bytes.push(UInt8(0));
+        bytes.push(UInt8(1));
+    } else {
+        bytes.push(UInt8(0x03));
+        bytes.push(UInt8(0x05));
+        bytes.push(UInt8(0x00));
+        bytes.push(UInt8(0x00));
+        bytes.push(UInt8(1));
+        bytes.push(UInt8(5));
+        bytes.push(UInt8(0));
+        bytes.push(UInt8(1));
+    };
+    return bytes;
+};
+
+private let compression_error_is(
+    error: Error,
+    expected: CompressionErrorKind,
+): Bool = {
+    if error is concrete: CompressionError then {
+        if concrete.operation().count() == 0 or concrete.detail().count() == 0 then {
+            return false;
+        };
+        return when expected in {
+            .InvalidData() then concrete.kind() is .InvalidData(),
+            .Truncated() then concrete.kind() is .Truncated(),
+            .DecodedLimit() then concrete.kind() is .DecodedLimit(),
+            .Io() then concrete.kind() is .Io(),
+            .Cancelled() then concrete.kind() is .Cancelled(),
+            .Unsupported() then concrete.kind() is .Unsupported(),
+            .Backend() then concrete.kind() is .Backend(),
+            .Lifecycle() then concrete.kind() is .Lifecycle(),
+        };
+    };
+    return false;
+};
+
+private let push_u16_le(output: List[UInt8], value: Int): Void = {
+    output.push(UInt8(value & 255));
+    output.push(UInt8((value >> 8) & 255));
+};
+
+private let push_u32_le(output: List[UInt8], value: UInt32): Void = {
+    for shift in 0..<4 then {
+        output.push(UInt8((value >> UInt32(shift * 8)) & UInt32(255)));
+    };
+};
+
+private let push_u64_le(output: List[UInt8], value: Int64): Void = {
+    let mutable current = UInt64(value);
+    for _ in 0..<8 then {
+        output.push(UInt8(current & UInt64(255)));
+        current = current >> 8;
+    };
+};
+
+private let zip64_vector(base: []UInt8): List[UInt8] = {
+    let output = List[UInt8].new();
+    for index in 0..<98 then {
+        output.push(base[index]);
+    };
+    for index in 66..<74 then {
+        output[index] = 255;
+    };
+    output[76] = 20;
+    output[77] = 0;
+    push_u16_le(output, 1);
+    push_u16_le(output, 16);
+    push_u64_le(output, 10);
+    push_u64_le(output, 10);
+
+    push_u32_le(output, UInt32(0x06064b50));
+    push_u64_le(output, 44);
+    push_u16_le(output, 45);
+    push_u16_le(output, 45);
+    push_u32_le(output, UInt32(0));
+    push_u32_le(output, UInt32(0));
+    push_u64_le(output, 1);
+    push_u64_le(output, 1);
+    push_u64_le(output, 72);
+    push_u64_le(output, 46);
+
+    push_u32_le(output, UInt32(0x07064b50));
+    push_u32_le(output, UInt32(0));
+    push_u64_le(output, 118);
+    push_u32_le(output, UInt32(1));
+
+    push_u32_le(output, UInt32(0x06054b50));
+    push_u16_le(output, 0);
+    push_u16_le(output, 0);
+    push_u16_le(output, 65535);
+    push_u16_le(output, 65535);
+    push_u32_le(output, UInt32(0xffffffff));
+    push_u32_le(output, UInt32(0xffffffff));
+    push_u16_le(output, 0);
+    return output;
+};
+
+private let stored_zip_vector(): List[UInt8] = decode_hex(
+    "504b03041400000000002723905d2f1b62080a0000000a000000060000006f6b2e7478"
+    + "7473746f726564207a6970504b010214031400000000002723905d2f1b62080a0000"
+    + "000a0000000600000000000000000000008001000000006f6b2e747874504b050600"
+    + "00000001000100340000002e0000000000",
+).unwrap().to_list();
+
+private let gnu_tar_header_bytes(): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let writer = TarWriter[ByteBuffer].new(storage);
+    writer.write_header(TarHeader.file("gnu.txt", 3)).unwrap();
+    writer.write_all(from = "gnu".as_bytes()).unwrap();
+    writer.finish().unwrap();
+    let bytes = storage.to_list();
+    bytes[262] = 32;
+    bytes[263] = 32;
+    bytes[264] = 0;
+    for index in 148..<156 then {
+        bytes[index] = 32;
+    };
+    let mutable checksum = 0;
+    for index in 0..<512 then {
+        checksum += Int(bytes[index]);
+    };
+    for index in 0..<6 then {
+        bytes[153 - index] = UInt8(48 + checksum % 8);
+        checksum = checksum / 8;
+    };
+    bytes[154] = 0;
+    bytes[155] = 32;
+    return bytes;
+};
+
+#test()
+let tar_roundtrip_and_format(t: Test): Result[Void] = {
+    let _ = t;
+    let storage = ByteBuffer.new();
+    let writer = TarWriter[ByteBuffer].new(storage);
+    let name_builder = StringBuilder.new();
+    name_builder.push_string("dir/");
+    for _ in 0..<120 then {
+        name_builder.push_byte('x');
+    };
+    let long_name = name_builder.to_string();
+    let header = TarHeader.file(long_name, 5).with_format(TarFormat.Pax());
+    writer.write_header(header) or return;
+    writer.write_all(from = "hello".as_bytes()) or return;
+    writer.finish() or return;
+    storage.seek(SeekOrigin.Start(0)) or return;
+    let reader = TarReader[ByteBuffer].new_with_limits(
+        storage,
+        ArchiveReadLimits.new(),
+    );
+    let first = reader.next().unwrap().unwrap();
+    #expect(first.name() == long_name) or return;
+    #expect(first.format() is .Pax()) or return;
+    #expect(first.kind() is .RegularFile()) or return;
+    #expect(
+        String.from_bytes(reader.read_all().unwrap()).unwrap() == "hello",
+    ) or return;
+    reader.finish() or return;
+
+    let gnu = gnu_tar_header_bytes();
+    let gnu_reader = TarReader[ByteBuffer].new(
+        ByteBuffer.from_bytes(gnu.into_slice()),
+    );
+    let gnu_header = gnu_reader.next().unwrap().unwrap();
+    #expect(gnu_header.format() is .Gnu()) or return;
+    #expect(
+        String.from_bytes(gnu_reader.read_all().unwrap()).unwrap() == "gnu",
+    ) or return;
+
+    let defaults = ArchiveReadLimits.new();
+    #expect(defaults.max_entries() > 0) or return;
+    #expect(not ZipEntry.new("../escape").has_safe_relative_name()) or return;
+    return pass();
+};
+
+#test()
+let truncated_tar_error_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let storage = ByteBuffer.new();
+    let writer = TarWriter[ByteBuffer].new(storage);
+    writer.write_header(TarHeader.file("short.txt", 1)) or return;
+    writer.write_all(from = "x".as_bytes()) or return;
+    writer.finish() or return;
+    let bytes = storage.to_list();
+    let truncated_count = bytes.count() - 1024;
+    let truncated = bytes.into_slice()[0..<truncated_count];
+    let reader = TarReader[ByteBuffer].new(ByteBuffer.from_bytes(truncated));
+    let _ = reader.next().unwrap().unwrap();
+    let _ = reader.read_all().unwrap();
+    when reader.next() in {
+        .Ok(_) then return fail("truncated TAR terminator accepted"),
+        .Error(error) then {
+            if error is concrete: ArchiveError then {
+                #expect(concrete.kind() is .Truncated()) or return;
+            } else {
+                return fail("TAR truncation error lost concrete type");
+            };
+        },
+    };
+    return pass();
+};
+
+#test()
+let zip_roundtrip_and_timestamp(t: Test): Result[Void] = {
+    let _ = t;
+    let storage = ByteBuffer.new();
+    let writer = ZipWriter[ByteBuffer].new(storage);
+    let modified = DateTime.from_parts(
+        Date.new(year = 2024, month = 6, day = 15).unwrap(),
+        ClockTime.new(hour = 12, minute = 34, second = 56).unwrap(),
+        TimeZone.utc(),
+    );
+    writer.add_bytes(
+        ZipEntry.new("hello.txt").with_modified_time(modified),
+        "hello ZIP".as_bytes(),
+        compression = ZipCompression.Deflate(),
+    ) or return;
+    writer.add_bytes(
+        ZipEntry.new("stored.txt"),
+        "store me".as_bytes(),
+        compression = ZipCompression.Store(),
+    ) or return;
+    writer.finish() or return;
+
+    let reader = ZipReader[ByteBuffer].new(storage, Int64(storage.count())).unwrap();
+    #expect(reader.count() == 2) or return;
+    #expect(reader.entry(0).unwrap().compression() is .Deflate()) or return;
+    #expect(reader.entry(0).unwrap().modified_time().unwrap() == modified) or return;
+    let first = reader.open_entry(0).unwrap();
+    #expect(
+        String.from_bytes(first.read_all().unwrap()).unwrap() == "hello ZIP",
+    ) or return;
+    first.finish() or return;
+    let second = reader.open_entry(1).unwrap();
+    #expect(
+        String.from_bytes(second.read_all().unwrap()).unwrap() == "store me",
+    ) or return;
+    second.finish() or return;
+    return pass();
+};
+
+#test()
+let external_zip_vectors_and_errors(t: Test): Result[Void] = {
+    let _ = t;
+    let stored = stored_zip_vector();
+    let stored_size = stored.count();
+    let stored_reader = ZipReader[ByteBuffer].new(
+        ByteBuffer.from_bytes(copy_bytes(stored).into_slice()),
+        Int64(stored_size),
+    ) or return;
+    let stored_entry = stored_reader.open_entry(0) or return;
+    #expect(
+        String.from_bytes(stored_entry.read_all() or return).unwrap() == "stored zip",
+    ) or return;
+    stored_entry.finish() or return;
+
+    let deflated = decode_hex(
+        "504b03041400000008002723905d8dbc97950600000064000000050000007a2e7478"
+        + "747374a43d0000504b010214031400000008002723905d8dbc9795060000006400"
+        + "00000500000000000000000000008001000000007a2e747874504b05060000000001"
+        + "00010033000000290000000000",
+    ).unwrap().to_list();
+    let deflated_size = deflated.count();
+    let deflated_reader = ZipReader[ByteBuffer].new(
+        ByteBuffer.from_bytes(deflated.into_slice()),
+        Int64(deflated_size),
+    ) or return;
+    let deflated_entry = deflated_reader.open_entry(0) or return;
+    let payload = deflated_entry.read_all() or return;
+    #expect(payload.count() == 100) or return;
+    for byte in payload then {
+        #expect(byte == 65) or return;
+    };
+    deflated_entry.finish() or return;
+
+    let corrupt = copy_bytes(stored);
+    corrupt[36] ^= UInt8(1);
+    let corrupt_size = corrupt.count();
+    let corrupt_reader = ZipReader[ByteBuffer].new(
+        ByteBuffer.from_bytes(corrupt.into_slice()),
+        Int64(corrupt_size),
+    ) or return;
+    let corrupt_entry = corrupt_reader.open_entry(0) or return;
+    corrupt_entry.read_all() or return;
+    when corrupt_entry.finish() in {
+        .Ok(_) then return fail("corrupt ZIP CRC accepted"),
+        .Error(error) then {
+            if error is concrete: ArchiveError then {
+                #expect(concrete.kind() is .Checksum()) or return;
+            } else {
+                return fail("ZIP checksum error lost concrete type");
+            };
+        },
+    };
+
+    when ZipReader[ByteBuffer].new_with_limits(
+        ByteBuffer.from_bytes(copy_bytes(stored).into_slice()),
+        Int64(stored_size),
+        ArchiveReadLimits.new().with_max_entries(0),
+    ) in {
+        .Ok(_) then return fail("ZIP entry limit not enforced"),
+        .Error(error) then {
+            if error is concrete: ArchiveError then {
+                #expect(concrete.kind() is .LimitExceeded()) or return;
+            } else {
+                return fail("ZIP limit error lost concrete type");
+            };
+        },
+    };
+    return pass();
+};
+
+#test()
+let zip64_vector_roundtrip(t: Test): Result[Void] = {
+    let _ = t;
+    let stored = stored_zip_vector();
+    let archive = zip64_vector(stored.into_slice());
+    let size = archive.count();
+    let reader = ZipReader[ByteBuffer].new(
+        ByteBuffer.from_bytes(archive.into_slice()),
+        Int64(size),
+    ).unwrap();
+    #expect(reader.count() == 1) or return;
+    let entry = reader.open_entry(0).unwrap();
+    #expect(
+        String.from_bytes(entry.read_all().unwrap()).unwrap() == "stored zip",
+    ) or return;
+    entry.finish() or return;
+    return pass();
+};
+
+#test()
+let list_zip_iterator(t: Test): Result[Void] = {
+    let _ = t;
+    let first: List[Int] = [1, 2, 3];
+    let second: List[Int] = [10, 20, 30];
+    let mutable first_iter = first.iterator();
+    let mutable second_iter = second.iterator();
+    #expect(first_iter.next() == Option[Int].Some(1)) or return;
+    #expect(second_iter.next() == Option[Int].Some(10)) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let compression_small_roundtrips(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(CompressionLevel.fastest().kind() is .Fastest()) or return;
+    #expect(CompressionLevel.default().kind() is .Default()) or return;
+    #expect(CompressionLevel.best().level() == 9) or return;
+    let fixed = CompressionLevel.fixed(4);
+    #expect(fixed.kind() is .Fixed() and fixed.level() == 4) or return;
+
+    for length in 0..<257 then {
+        let source = generated_bytes(length);
+        let encoded = gzip_bytes(source, length % 13 + 1);
+        let decoder = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
+            ArchiveCryptoShortReader(encoded, 0, length % 5 + 1),
+            DecompressionOptions.new(
+                max_output_bytes = Int.max_value(),
+                buffer_size = 9,
+            ),
+        ).unwrap();
+        let decoded = decoder.read_all().unwrap();
+        #expect(decoded.to_list() == source) or return;
+        #expect(decoder.decoded_position() == length) or return;
+        #expect(decoder.position() == encoded.count()) or return;
+    };
+    for length in 0..<129 then {
+        let source = generated_bytes(length);
+        let encoded = zlib_bytes(source, length % 11 + 1);
+        let decoder = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
+            ArchiveCryptoShortReader(encoded, 0, length % 7 + 1),
+            DecompressionOptions.new(max_output_bytes = Int.max_value()),
+        ).unwrap();
+        #expect(decoder.read_all().unwrap().to_list() == source) or return;
+    };
+    return pass();
+};
+
+#test(timeout = 20s)
+let compression_fixed_vectors(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(
+        zlib_bytes("hello".as_bytes().to_list(), 2)
+            == decode_hex("789ccb48cdc9c90700062c0215").unwrap().to_list(),
+    ) or return;
+    #expect(
+        zlib_bytes("abcabcabcabc".as_bytes().to_list(), 1)
+            == decode_hex("789c4b4c4a8623001de00499").unwrap().to_list(),
+    ) or return;
+
+    let fixed = decode_hex("789ccb48cdc9c90700062c0215").unwrap().to_list();
+    let fixed_decoded = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(fixed, 0, 1),
+        DecompressionOptions.new(),
+    ).unwrap().read_all().unwrap();
+    #expect(String.from_bytes_lossy(fixed_decoded) == "hello") or return;
+
+    let dynamic = decode_hex(
+        "78daedca591640200040d12d2192e56408659621abb78fcebbdf57d74ddb997e18ad9"
+        + "be665ddf6e3f4d7fdbce14bd24ce4852c55a5391c0e87c3e170381c0e8713ddf9012ca1257c",
+    ).unwrap().to_list();
+    let expected = repeated_payload();
+    let dynamic_decoded = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(dynamic, 0, 3),
+        DecompressionOptions.new(),
+    ).unwrap().read_all().unwrap();
+    #expect(dynamic_decoded.to_list() == expected) or return;
+
+    let gzip_dynamic = decode_hex(
+        "1f8b08000000000002ffedca591640200040d12d2192e56408659621abb78fcebbdf5"
+        + "7d74ddb997e18ad9be665ddf6e3f4d7fdbce14bd24ce4852c55a5391c0e87c3e170381c0e8713ddf901236513d5100e0000",
+    ).unwrap().to_list();
+    let gzip_decoded = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(gzip_dynamic, 0, 2),
+        DecompressionOptions.new(),
+    ).unwrap().read_all().unwrap();
+    #expect(gzip_decoded.to_list() == expected) or return;
+
+    let multiblock = decode_hex(
+        "789c4a4c4a4e4944c215e800000000ffff33343236310513007cfb101f",
+    ).unwrap().to_list();
+    let multiblock_decoded = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(multiblock, 0, 1),
+        DecompressionOptions.new(),
+    ).unwrap().read_all().unwrap();
+    #expect(
+        String.from_bytes_lossy(multiblock_decoded)
+            == "abcdabcdabcdabcdxxxxxxxxxxxxxxxxx1234512345",
+    ) or return;
+    for level in 1..<10 then {
+        #expect(
+            zlib_bytes_at_level(repeated_payload(), level * 7 + 1, level).count()
+                < 512,
+        ) or return;
+    };
+    return pass();
+};
+
+#test()
+let compression_window_boundaries(t: Test): Result[Void] = {
+    let _ = t;
+    let valid = crafted_zlib_window_stream(256);
+    let decoder = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(valid, 0, 1),
+        DecompressionOptions.new(max_output_bytes = 260),
+    ).unwrap();
+    #expect(decoder.read_all().unwrap().count() == 260) or return;
+    #expect(decoder.decoded_position() == 260) or return;
+
+    let invalid = crafted_zlib_window_stream(257);
+    let invalid_decoder = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(invalid, 0, 1),
+        DecompressionOptions.new(max_output_bytes = 261),
+    ).unwrap();
+    when invalid_decoder.read_all() in {
+        .Ok(_) then return fail("distance beyond advertised window accepted"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.InvalidData()),
+        ) or return,
+    };
+    return pass();
+};
+
+#test()
+let compression_lifecycle_and_handoff(t: Test): Result[Void] = {
+    let _ = t;
+    let source = generated_bytes(128);
+    let encoded = gzip_bytes(source, 3);
+    let deflate_encoded = zlib_bytes(source, 5);
+
+    let abandoned = dropped_unfinished_gzip();
+    #expect(abandoned.count() > 10) or return;
+    let abandoned_decoder = GzipDecoder[ArchiveCryptoShortReader].new(
+        ArchiveCryptoShortReader(abandoned, 0, 1),
+    ).unwrap();
+    when abandoned_decoder.read_all() in {
+        .Ok(_) then return fail("drop generated a finished stream"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.Truncated()),
+        ) or return,
+    };
+
+    let untouched_gzip = GzipDecoder[ArchiveCryptoShortReader].new(
+        ArchiveCryptoShortReader(copy_bytes(encoded), 0, 7),
+    ).unwrap();
+    when untouched_gzip.into_parts() in {
+        .Ok(_) then return fail("untouched gzip decoder detached"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.Lifecycle()),
+        ) or return,
+    };
+    #expect(untouched_gzip.position() == 0) or return;
+    #expect(untouched_gzip.read_all().unwrap().to_list() == source) or return;
+
+    let untouched_zlib = ZlibDecoder[ArchiveCryptoShortReader].new(
+        ArchiveCryptoShortReader(copy_bytes(deflate_encoded), 0, 11),
+    ).unwrap();
+    when untouched_zlib.into_parts() in {
+        .Ok(_) then return fail("untouched deflate decoder detached"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.Lifecycle()),
+        ) or return,
+    };
+    #expect(untouched_zlib.read_all().unwrap().to_list() == source) or return;
+
+    let full_gzip = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(copy_bytes(encoded), 0, 4096),
+        DecompressionOptions.new(
+            max_output_bytes = Int.max_value(),
+            buffer_size = source.count(),
+        ),
+    ).unwrap();
+    let full_prefix = make_bytes(source.count());
+    #expect(full_gzip.read(into = full_prefix).unwrap() == source.count()) or return;
+    when full_gzip.into_parts() in {
+        .Ok(_) then return fail("full-buffer gzip detached"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.Lifecycle()),
+        ) or return,
+    };
+    #expect(full_gzip.read_all().unwrap().count() == 0) or return;
+    #expect(full_gzip.into_parts().unwrap().second.count() == 0) or return;
+
+    let full_zlib = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(copy_bytes(deflate_encoded), 0, 4096),
+        DecompressionOptions.new(
+            max_output_bytes = Int.max_value(),
+            buffer_size = source.count(),
+        ),
+    ).unwrap();
+    #expect(
+        full_zlib.read(into = make_bytes(source.count())).unwrap() == source.count(),
+    ) or return;
+    when full_zlib.into_parts() in {
+        .Ok(_) then return fail("full-buffer deflate detached"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.Lifecycle()),
+        ) or return,
+    };
+    #expect(full_zlib.read_all().unwrap().count() == 0) or return;
+
+    let nonfinal_source = generated_bytes(96);
+    let nonfinal_encoded = zlib_bytes_with_block_size(nonfinal_source, 64);
+    let nonfinal = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(nonfinal_encoded, 0, 4096),
+        DecompressionOptions.new(
+            max_output_bytes = Int.max_value(),
+            buffer_size = 64,
+        ),
+    ).unwrap();
+    #expect(nonfinal.read(into = make_bytes(64)).unwrap() == 64) or return;
+    #expect(nonfinal.decoded_position() == 64) or return;
+    when nonfinal.into_parts() in {
+        .Ok(_) then return fail("exact non-final decoder detached"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.Lifecycle()),
+        ) or return,
+    };
+    #expect(
+        nonfinal.read_all().unwrap().to_list() == nonfinal_source.sublist(64..<96),
+    ) or return;
+    return pass();
+};
+
+#test()
+let compression_data_errors_and_limits(t: Test): Result[Void] = {
+    let _ = t;
+    let source = generated_bytes(128);
+    let encoded = gzip_bytes(source, 3);
+    let malformed = copy_bytes(encoded);
+    malformed[10] = malformed[10] ^ UInt8(255);
+    let bad = GzipDecoder[ArchiveCryptoShortReader].new(
+        ArchiveCryptoShortReader(malformed, 0, 2),
+    ).unwrap();
+    when bad.read_all() in {
+        .Ok(_) then return fail("malformed gzip accepted"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.InvalidData()),
+        ) or return,
+    };
+    when bad.into_parts() in {
+        .Ok(_) then return fail("failed gzip decoder detached"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.InvalidData()),
+        ) or return,
+    };
+
+    let truncated = copy_bytes(encoded);
+    for _ in 0..<5 then {
+        let _ = truncated.pop();
+    };
+    let short = GzipDecoder[ArchiveCryptoShortReader].new(
+        ArchiveCryptoShortReader(truncated, 0, 1),
+    ).unwrap();
+    when short.read_all() in {
+        .Ok(_) then return fail("truncated gzip accepted"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.Truncated()),
+        ) or return,
+    };
+    when short.into_parts() in {
+        .Ok(_) then return fail("truncated gzip decoder detached"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.Truncated()),
+        ) or return,
+    };
+
+    let trailing = copy_bytes(encoded);
+    trailing.push(123);
+    let handoff = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(trailing, 0, 100),
+        DecompressionOptions.new(max_output_bytes = Int.max_value()),
+    ).unwrap();
+    #expect(
+        handoff.read(into = make_bytes(source.count())).unwrap() == source.count(),
+    ) or return;
+    let parts = handoff.into_parts().unwrap();
+    #expect(parts.second.to_list() == [UInt8(123)]) or return;
+    #expect(parts.first.read_all().unwrap().count() == 0) or return;
+
+    let extra = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(trailing, 0, 100),
+        DecompressionOptions.new(max_output_bytes = Int.max_value()),
+    ).unwrap();
+    when extra.read_all() in {
+        .Ok(_) then return fail("gzip trailing data accepted"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.InvalidData()),
+        ) or return,
+    };
+
+    let deflate_trailing = copy_bytes(zlib_bytes(source, 5));
+    deflate_trailing.push(UInt8(77));
+    deflate_trailing.push(UInt8(88));
+    let deflate_handoff = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(deflate_trailing, 0, 200),
+        DecompressionOptions.new(max_output_bytes = Int.max_value()),
+    ).unwrap();
+    #expect(
+        deflate_handoff.read(into = make_bytes(source.count())).unwrap()
+            == source.count(),
+    ) or return;
+    let deflate_parts = deflate_handoff.into_parts().unwrap();
+    #expect(deflate_parts.second.to_list() == [UInt8(77), UInt8(88)]) or return;
+    let unsafe_handoff = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(encoded, 0, 3),
+        DecompressionOptions.new(max_output_bytes = Int.max_value()),
+    ).unwrap();
+    #expect(unsafe_handoff.read(into = make_bytes(1)).unwrap() == 1) or return;
+    when unsafe_handoff.into_parts() in {
+        .Ok(_) then return fail("decoder with unread output detached"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.Lifecycle()),
+        ) or return,
+    };
+    #expect(
+        unsafe_handoff.read_all().unwrap().count() == source.count() - 1,
+    ) or return;
+
+    let limited = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(encoded, 0, 4),
+        DecompressionOptions.new(max_output_bytes = 127),
+    ).unwrap();
+    when limited.read_all() in {
+        .Ok(_) then return fail("decoded limit ignored"),
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.DecodedLimit()),
+        ) or return,
+    };
+    let at_limit = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(encoded, 0, 5),
+        DecompressionOptions.new(max_output_bytes = 128),
+    ).unwrap();
+    #expect(at_limit.read_all().unwrap().to_list() == source) or return;
+    #expect(
+        DecompressionOptions.new().max_output_bytes() == 64 * 1024 * 1024,
+    ) or return;
+
+    let zero = GzipEncoder[ZeroCompressionWriter].new_with_options(
+        ZeroCompressionWriter(),
+        CompressionOptions.new(),
+    ).unwrap();
+    when zero.write(from = generated_bytes(100).into_slice()) in {
+        .Ok(_) then {},
+        .Error(error) then #expect(
+            compression_error_is(error, CompressionErrorKind.Io()),
+        ) or return,
+    };
+    #expect(zero.flush().is_error()) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let compression_extreme_roundtrips(t: Test): Result[Void] = {
+    let _ = t;
+    let repetitive = List[UInt8].new();
+    let repeat_block = "compressible compression pattern\n".as_bytes();
+    while repetitive.count() < 1024 * 1024 then {
+        repetitive.push_slice(repeat_block);
+    };
+    let one_megabyte = List[UInt8].new(capacity = 1024 * 1024);
+    for index in 0..<(1024 * 1024) then {
+        one_megabyte.push(repetitive[index]);
+    };
+    let compressed = zlib_bytes(one_megabyte, 997);
+    #expect(compressed.count() < 1024 * 64) or return;
+    let expanded = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(compressed, 0, 17),
+        DecompressionOptions.new(max_output_bytes = 1024 * 1024),
+    ).unwrap().read_all().unwrap().to_list();
+    #expect(expanded == one_megabyte) or return;
+
+    let gzip_compressed = gzip_bytes_at_level(
+        one_megabyte,
+        1009,
+        CompressionOptions.new(),
+    );
+    #expect(gzip_compressed.count() < 1024 * 64) or return;
+    let gzip_expanded = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(gzip_compressed, 0, 19),
+        DecompressionOptions.new(max_output_bytes = 1024 * 1024),
+    ).unwrap().read_all().unwrap().to_list();
+    #expect(gzip_expanded == one_megabyte) or return;
+
+    let large_source = generated_bytes(70000);
+    let large_encoded = zlib_bytes(large_source, 8192);
+    let large_decoder = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
+        ArchiveCryptoShortReader(large_encoded, 0, 997),
+        DecompressionOptions.new(
+            max_output_bytes = Int.max_value(),
+            buffer_size = 65536,
+        ),
+    ).unwrap();
+    #expect(large_decoder.read_all().unwrap().to_list() == large_source) or return;
+    return pass();
+};
+
+#test(timeout = 10s)
+let compression_cancellation(t: Test): Result[Void] = {
+    let _ = t;
+    let started = AtomicBool.new(false);
+    let cancelled = spawn_parallel_task(
+        () => {
+            let decoder = GzipDecoder[CancelCompressionReader].new(
+                CancelCompressionReader(started),
+            ).unwrap();
+            when decoder.read(into = make_bytes(1)) in {
+                .Ok(_) then false,
+                .Error(error) then compression_error_is(
+                    error,
+                    CompressionErrorKind.Cancelled(),
+                ),
+            }
+        },
+    );
+    while not started.load() then {
+        yield_thread();
+    };
+    cancelled.cancel();
+    #expect(cancelled.wait().unwrap()) or return;
+    return pass();
+};
+
+#test(expect_panic = "CompressionLevel.fixed: level must be between 0 and 9")
+let invalid_compression_level_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = CompressionLevel.fixed(10);
+    return never();
+};
+
+#test(expect_panic = "CompressionOptions.new: buffer size must be positive")
+let invalid_compression_buffer_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = CompressionOptions.new(buffer_size = 0);
+    return never();
+};
+
+#test(expect_panic = "CompressionOptions.with_buffer_size: buffer size must be positive")
+let invalid_compression_buffer_update_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = CompressionOptions.new().with_buffer_size(0);
+    return never();
+};
+
+#test(expect_panic = "DecompressionOptions.new: decoded output limit cannot be negative")
+let invalid_decompression_limit_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = DecompressionOptions.new(max_output_bytes = -1);
+    return never();
+};
+
+#test(expect_panic = "DecompressionOptions.with_max_output_bytes: decoded output limit cannot be negative")
+let invalid_decompression_limit_update_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = DecompressionOptions.new().with_max_output_bytes(-1);
+    return never();
+};
+
+private let repeated_byte(byte: UInt8, count: Int): List[UInt8] = {
+    let output = List[UInt8].new(capacity = count);
+    for _ in 0..<count then {
+        output.push(byte);
+    };
+    return output;
+};
+
+private let text_bytes(text: String): List[UInt8] = {
+    let output = List[UInt8].new(capacity = text.count());
+    output.push_slice(text.as_bytes());
+    return output;
+};
+
+private let stream_hash[D: Digester](
+    digest: D,
+    input: List[UInt8],
+    chunk: Int,
+): Digest = {
+    let mutable cursor = 0;
+    while cursor < input.count() then {
+        let start = cursor;
+        let end = min(cursor + chunk, input.count());
+        input.borrow_slice((window) => digest.update(window[start..<end]));
+        cursor = end;
+    };
+    return digest.finish();
+};
+
+#test()
+let crypto_digest_vectors_and_finalization(t: Test): Result[Void] = {
+    let _ = t;
+    let sha1_empty = Sha1.digest("".as_bytes());
+    #expect(
+        sha1_empty.to_hex() == "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+    ) or return;
+    #expect(sha1_empty.size() == 20) or return;
+    #expect(sha1_empty.to_hex() == Sha1.digest("".as_bytes()).to_hex()) or return;
+    #expect(
+        Sha1.digest("abc".as_bytes()).to_hex()
+            == "a9993e364706816aba3e25717850c26c9cd0d89d",
+    ) or return;
+    #expect(
+        Sha512.digest("".as_bytes()).to_hex()
+            == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+    ) or return;
+    #expect(
+        Sha512.digest("abc".as_bytes()).to_hex()
+            == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    ) or return;
+    #expect(Sha512.digest("abc".as_bytes()).size() == 64) or return;
+
+    let state = Sha1.new();
+    #expect(state.algorithm() == "SHA-1") or return;
+    #expect(state.block_size() == 64 and state.output_size() == 20) or return;
+    state.update("abc".as_bytes());
+    #expect(state.finish_into(make_bytes(19)).is_error()) or return;
+    let mutable output = make_bytes(21);
+    output[20] = UInt8(255);
+    state.finish_into(output) or return;
+    #expect(
+        encode_hex(output[0..<20])
+            == "a9993e364706816aba3e25717850c26c9cd0d89d",
+    ) or return;
+    #expect(output[20] == UInt8(255)) or return;
+
+    #expect(Sha256.digest("".as_bytes()).size() == 32) or return;
+    #expect(
+        Sha256.digest("".as_bytes()).to_hex()
+            == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ) or return;
+    #expect(
+        Sha256.digest("abc".as_bytes()).to_hex()
+            == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    ) or return;
+    #expect(
+        Sha256.digest(
+            "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_bytes(),
+        ).to_hex() == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    ) or return;
+    #expect(Sha256.new().algorithm() == "SHA-256") or return;
+    #expect(Sha256.new().block_size() == 64 and Sha256.new().output_size() == 32) or return;
+    #expect(Sha512.new().algorithm() == "SHA-512") or return;
+    #expect(Sha512.new().block_size() == 128 and Sha512.new().output_size() == 64) or return;
+    return pass();
+};
+
+#test()
+let crypto_streaming_and_reader(t: Test): Result[Void] = {
+    let _ = t;
+    let expected = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+    let input = text_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    for chunk in 1..<32 then {
+        let hasher = Sha256.new();
+        let mutable cursor = 0;
+        while cursor < input.count() then {
+            let start = cursor;
+            let end = min(cursor + chunk, input.count());
+            input.borrow_slice((window) => hasher.update(window[start..<end]));
+            cursor = end;
+        };
+        #expect(hasher.finish().to_hex() == expected) or return;
+    };
+    let empty = Sha256.new();
+    empty.update("".as_bytes());
+    #expect(
+        empty.finish().to_hex()
+            == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ) or return;
+    #expect(
+        stream_hash(Sha1.new(), input, 7).to_hex()
+            == "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+    ) or return;
+    #expect(
+        stream_hash(Sha512.new(), text_bytes("abc"), 1).to_hex()
+            == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    ) or return;
+
+    for chunk in 1..<17 then {
+        #expect(
+            Sha256.digest_from_reader(
+                ArchiveCryptoShortReader(input, 0, chunk),
+            ).unwrap().to_hex() == expected,
+        ) or return;
+    };
+    #expect(
+        Sha256.digest_from_reader(
+            ArchiveCryptoShortReader(List[UInt8].new(), 0, 1),
+        ).unwrap().to_hex()
+            == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ) or return;
+    when Sha256.digest_from_reader(CryptoFailingReader()) in {
+        .Ok(_) then return fail("failing reader was accepted"),
+        .Error(error) then #expect(
+            error.message() == "crypto reader failed",
+        ) or return,
+    };
+    #expect(
+        Sha1.digest_from_reader(
+            ArchiveCryptoShortReader(text_bytes("abc"), 0, 1),
+        ).unwrap().to_hex() == "a9993e364706816aba3e25717850c26c9cd0d89d",
+    ) or return;
+    #expect(
+        Sha512.digest_from_reader(
+            ArchiveCryptoShortReader(text_bytes("abc"), 0, 2),
+        ).unwrap().to_hex()
+            == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    ) or return;
+    return pass();
+};
+
+#test()
+let crypto_hmac_vectors(t: Test): Result[Void] = {
+    let _ = t;
+    let case_one_key = repeated_byte(UInt8(11), 20);
+    #expect(
+        case_one_key.borrow_slice(
+            (key) => Sha256.hmac(key, message = "Hi There".as_bytes()).to_hex(),
+        ) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+    ) or return;
+    #expect(
+        Sha256.hmac(
+            "key".as_bytes(),
+            message = "The quick brown fox jumps over the lazy dog".as_bytes(),
+        ).to_hex() == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+    ) or return;
+    #expect(
+        Sha256.hmac(
+            "Jefe".as_bytes(),
+            message = "what do ya want for nothing?".as_bytes(),
+        ).to_hex() == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    ) or return;
+    #expect(
+        case_one_key.borrow_slice(
+            (key) => Sha512.hmac(key, message = "Hi There".as_bytes()).to_hex(),
+        ) == "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+    ) or return;
+    let long_key = repeated_byte(UInt8(170), 131);
+    #expect(
+        long_key.borrow_slice(
+            (key) => Sha256.hmac(
+                key,
+                message = "Test Using Larger Than Block-Size Key - Hash Key First".as_bytes(),
+            ).to_hex(),
+        ) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+    ) or return;
+    let state = Hmac[Sha256].from_key("key".as_bytes());
+    #expect(state.algorithm() == "HMAC-SHA-256") or return;
+    #expect(state.block_size() == 64 and state.output_size() == 32) or return;
+    state.update("The quick brown fox jumps over the lazy dog".as_bytes());
+    #expect(
+        state.finish().to_hex()
+            == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+    ) or return;
+    return pass();
+};
+
+#test()
+let crypto_digest_equality(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(
+        Sha256.digest("".as_bytes()).to_hex()
+            == Sha256.digest("".as_bytes()).to_hex(),
+    ) or return;
+    #expect(
+        Sha256.digest("same bytes".as_bytes()).to_hex()
+            == Sha256.digest("same bytes".as_bytes()).to_hex(),
+    ) or return;
+    #expect(
+        Sha256.digest("same bytes".as_bytes()).to_hex()
+            != Sha256.digest("same bytex".as_bytes()).to_hex(),
+    ) or return;
+    #expect(
+        Sha256.digest("short".as_bytes()).to_hex()
+            != Sha256.digest("shorter".as_bytes()).to_hex(),
+    ) or return;
+    return pass();
+};
+
+#test(timeout = 10s)
+let crypto_million_byte_vector(t: Test): Result[Void] = {
+    let _ = t;
+    let million_a = repeated_byte('a', 1000000);
+    #expect(
+        million_a.borrow_slice(
+            (input) => Sha256.digest(input).to_hex(),
+        ) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+    ) or return;
+    return pass();
+};
+
+#test()
+let codec_error_types(t: Test): Result[Void] = {
+    let _ = t;
+    when decode_base64("!") in {
+        .Ok(_) then return fail("base64 accepted"),
+        .Error(error) then {
+            if error is concrete: Base64Error then {
+                #expect(concrete.position() == 1) or return;
+                #expect(concrete.detail().count() > 0) or return;
+                #expect(concrete.source().is_none()) or return;
+            } else {
+                return fail("base64 error lost concrete type");
+            };
+        },
+    };
+    when parse_csv("\"x") in {
+        .Ok(_) then return fail("CSV accepted"),
+        .Error(error) then {
+            if error is concrete: CsvError then {
+                #expect(concrete.position() == 2) or return;
+                #expect(concrete.detail().count() > 0) or return;
+                #expect(concrete.source().is_none()) or return;
+            } else {
+                return fail("CSV error lost concrete type");
+            };
+        },
+    };
+    when decode_hex("z0") in {
+        .Ok(_) then return fail("hex accepted"),
+        .Error(error) then {
+            if error is concrete: HexError then {
+                #expect(concrete.position() == 0) or return;
+                #expect(concrete.detail().count() > 0) or return;
+                #expect(concrete.source().is_none()) or return;
+            } else {
+                return fail("hex error lost concrete type");
+            };
+        },
+    };
+    when JsonValue.parse("{") in {
+        .Ok(_) then return fail("JSON accepted"),
+        .Error(error) then {
+            if error is concrete: JsonError then {
+                #expect(concrete.position() == 1) or return;
+                #expect(concrete.detail().count() > 0) or return;
+                #expect(concrete.source().is_none()) or return;
+            } else {
+                return fail("JSON error lost concrete type");
+            };
+        },
+    };
+    when decode_percent("x%FF") in {
+        .Ok(_) then return fail("URL accepted"),
+        .Error(error) then {
+            if error is concrete: UrlError then {
+                #expect(concrete.position() == 1) or return;
+                #expect(concrete.detail().count() > 0) or return;
+                #expect(concrete.source().is_none()) or return;
+            } else {
+                return fail("URL error lost concrete type");
+            };
+        },
+    };
+    return pass();
+};

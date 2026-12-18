@@ -1,0 +1,71 @@
+// EXPECT: compress stream detached tails survive ownership transfer
+
+using "std" { ... };
+using "std/compress" { ... };
+using "std/io" { ByteBuffer, Reader, Writer };
+
+private type mutable ShortReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given ShortReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let count = min(min(self.chunk, into.count()), self.data.count() - self.cursor);
+        for index in 0..<count then {
+            into[index] = self.data[self.cursor + index];
+        };
+        self.cursor += count;
+        return Result[Int].Ok(count);
+    };
+};
+
+private let encoded_gzip(trailing: UInt8): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = GzipEncoder[ByteBuffer].new(storage).unwrap();
+    encoder.write_all(from = "abcdefgh".as_bytes()).unwrap();
+    encoder.finish().unwrap();
+    let output = storage.to_list();
+    output.push(trailing);
+    return output;
+};
+
+private let encoded_zlib(trailing: UInt8): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = ZlibEncoder[ByteBuffer].new(storage).unwrap();
+    encoder.write_all(from = "abcdefgh".as_bytes()).unwrap();
+    encoder.finish().unwrap();
+    let output = storage.to_list();
+    output.push(trailing);
+    return output;
+};
+
+private let detached_gzip_tail(encoded: List[UInt8]): []UInt8 = {
+    let decoder = GzipDecoder[ShortReader].new_with_options(
+        ShortReader(encoded, 0, 4096),
+        DecompressionOptions.new(max_output_bytes = Int.max_value()),
+    ).unwrap();
+    let output = make_bytes(8);
+    assert(decoder.read(into = output).unwrap() == 8, "gzip payload read");
+    return decoder.into_parts().unwrap().second;
+};
+
+private let detached_deflate_tail(encoded: List[UInt8]): []UInt8 = {
+    let decoder = ZlibDecoder[ShortReader].new_with_options(
+        ShortReader(encoded, 0, 4096),
+        DecompressionOptions.new(max_output_bytes = Int.max_value()),
+    ).unwrap();
+    let output = make_bytes(8);
+    assert(decoder.read(into = output).unwrap() == 8, "deflate payload read");
+    return decoder.into_parts().unwrap().second;
+};
+
+let main(): Int = {
+    assert(detached_gzip_tail(encoded_gzip(123)).to_list() == [UInt8(123)], "gzip tail");
+    assert(
+        detached_deflate_tail(encoded_zlib(88)).to_list() == [UInt8(88)],
+        "deflate tail",
+    );
+    println("compress stream detached tails survive ownership transfer");
+    return 0;
+};
