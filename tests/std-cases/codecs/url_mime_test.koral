@@ -1,0 +1,156 @@
+using "std" { ... };
+using "std/mime" { ... };
+using "std/testing" { ... };
+using "std/url" { ... };
+
+private let panic_url_password_without_username(): Void = {
+    let _ = UrlAuthority.new(
+        UrlHost.name("example.com").unwrap(),
+        password = Option[String].Some("secret"),
+    );
+};
+
+private let panic_negative_mime_sniff(): Void = {
+    let _ = sniff_media_type("text".as_bytes(), max_prefix_bytes = -1);
+};
+
+private let expect_url_decode_error[T: Any](
+    value: Result[T],
+    expected: String,
+): Result[Void] = {
+    return when value in {
+        .Ok(_) then fail("URL decoding unexpectedly succeeded"),
+        .Error(error) then {
+            #expect(error.message() == expected) or return;
+            pass()
+        },
+    };
+};
+
+private let expect_sniff(
+    bytes: List[UInt8],
+    media_type: String,
+    confidence: String,
+): Result[Void] = {
+    let result = bytes.borrow_slice((slice) => sniff_media_type(slice)).unwrap();
+    #expect(result.media_type().to_string() == media_type) or return;
+    #expect(result.confidence().to_string() == confidence) or return;
+    return pass();
+};
+
+#test()
+let percent_and_query_encoding(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(encode_percent("abc-XYZ_~.09") == "abc-XYZ_~.09") or return;
+    #expect(encode_percent("a b") == "a%20b") or return;
+    #expect(encode_percent("héllo") == "h%C3%A9llo") or return;
+    #expect(encode_percent("a/b", safe = "/") == "a/b") or return;
+    #expect(encode_percent("a/b") == "a%2Fb") or return;
+    #expect(decode_percent("a%20b").unwrap() == "a b") or return;
+    #expect(decode_percent("a+b").unwrap() == "a+b") or return;
+    #expect(decode_percent("h%C3%A9llo").unwrap() == "héllo") or return;
+
+    let query = parse_url_query("a=1&b=hello+world&b=2&a=3").unwrap();
+    let a_values = query.get("a").unwrap();
+    let b_values = query.get("b").unwrap();
+    #expect(a_values.count() == 2 and a_values[0] == "1" and a_values[1] == "3") or return;
+    #expect(b_values.count() == 2 and b_values[0] == "hello world") or return;
+    #expect(
+        parse_url_query("flag").unwrap().get("flag").unwrap()[0] == "",
+    ) or return;
+    let rendered = to_url_query(query);
+    #expect(rendered == "a=1&a=3&b=hello+world&b=2") or return;
+    let parsed = parse_url_query(rendered).unwrap();
+    #expect(parsed.get("a").unwrap()[1] == "3") or return;
+    #expect(parsed.get("b").unwrap()[0] == "hello world") or return;
+
+    let plus = Dict[String, List[String]].new();
+    plus.insert("eq", ["1+2"]);
+    let plus_text = to_url_query(plus);
+    #expect(plus_text == "eq=1%2B2") or return;
+    #expect(
+        parse_url_query(plus_text).unwrap().get("eq").unwrap()[0] == "1+2",
+    ) or return;
+    return pass();
+};
+
+#test()
+let url_decode_errors(t: Test): Result[Void] = {
+    let _ = t;
+    expect_url_decode_error(
+        decode_percent("a%2"),
+        "decode_percent: truncated escape at offset 1",
+    ) or return;
+    expect_url_decode_error(
+        decode_percent("%zz"),
+        "decode_percent: invalid escape at offset 0",
+    ) or return;
+    expect_url_decode_error(
+        decode_percent("%FF"),
+        "decode_percent: decoded bytes are not valid UTF-8",
+    ) or return;
+    expect_url_decode_error(
+        parse_url_query("k=%zz"),
+        "parse_url_query: invalid escape at offset 2",
+    ) or return;
+    return pass();
+};
+
+#test()
+let mime_sniffing(t: Test): Result[Void] = {
+    let _ = t;
+    expect_sniff(
+        [UInt8(137), UInt8(80), UInt8(78), UInt8(71), UInt8(13), UInt8(10), UInt8(26), UInt8(10)],
+        "image/png",
+        "exact",
+    ) or return;
+    expect_sniff([UInt8(255), UInt8(216), UInt8(255), UInt8(224)], "image/jpeg", "exact") or return;
+    expect_sniff("GIF89a123".to_list(), "image/gif", "exact") or return;
+    expect_sniff("RIFF\x00\x00\x00\x00WEBPpayload".to_list(), "image/webp", "exact") or return;
+    expect_sniff("%PDF-1.7\n".to_list(), "application/pdf", "exact") or return;
+    expect_sniff([UInt8(80), UInt8(75), UInt8(3), UInt8(4), UInt8(10)], "application/zip", "exact") or return;
+    expect_sniff([UInt8(31), UInt8(139), UInt8(8), UInt8(0)], "application/gzip", "exact") or return;
+    expect_sniff(" \r\n<!DOCTYPE html><html>".to_list(), "text/html", "high") or return;
+    expect_sniff("<?xml version=\"1.0\"?><root/>".to_list(), "application/xml", "high") or return;
+    expect_sniff("{\"answer\":42}".to_list(), "application/json", "high") or return;
+    expect_sniff("[1, 2]".to_list(), "application/json", "high") or return;
+    expect_sniff("ordinary prose".to_list(), "text/plain", "low") or return;
+    expect_sniff([UInt8(0), UInt8(1), UInt8(2), UInt8(3)], "application/octet-stream", "fallback") or return;
+    #expect(
+        sniff_media_type(
+            [UInt8(137), UInt8(80), UInt8(78)].into_slice(),
+            max_prefix_bytes = 8,
+        ).unwrap().media_type().to_string() == "application/octet-stream",
+    ) or return;
+    #expect(
+        sniff_media_type(
+            "RIFF____WEBP".to_list().into_slice(),
+            max_prefix_bytes = 11,
+        ).unwrap().media_type().to_string() == "text/plain",
+    ) or return;
+    #expect(
+        sniff_media_type("{".to_list().into_slice()).unwrap()
+            .media_type().to_string() == "text/plain",
+    ) or return;
+    #expect(
+        sniff_media_type(
+            [UInt8(255), UInt8(216), UInt8(255)].into_slice(),
+            max_prefix_bytes = 0,
+        ).unwrap().media_type().to_string() == "application/octet-stream",
+    ) or return;
+    return pass();
+};
+
+#test(expect_panic = "URL authority password requires username")
+let password_without_username(t: Test): Result[Void] = {
+    let _ = t;
+    panic_url_password_without_username();
+    return never();
+};
+
+#test(expect_panic = "sniff_media_type: negative prefix limit")
+let negative_mime_sniff_limit(t: Test): Result[Void] = {
+    let _ = t;
+    panic_negative_mime_sniff();
+    return never();
+};
