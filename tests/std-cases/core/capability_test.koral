@@ -1,0 +1,465 @@
+using "std" { ... };
+using "std/ip" { IpAddr, Ipv4Addr };
+using "std/net" { SocketAddr };
+using "std/testing" { ... };
+using "std/text" { ... };
+using "std/time" { ClockTime, Date, TimeZone };
+
+private let duration_default_budget(ms: Duration = 0ms): Int64 =
+    ms.as_milliseconds();
+
+private let duration_default_half(s: Duration = 2s): Int64 =
+    s.as_milliseconds();
+
+private let result_void_fixture(success: Bool): Result[Void] =
+    if success then
+        Result[Void].Ok({})
+    else
+        Result[Void].Error("Something went wrong");
+
+#test()
+let option_combinators_and_capabilities(t: Test): Result[Void] = {
+    let _ = t;
+    let some = Option[Int].Some(42);
+    let none = Option[Int].None();
+
+    #expect(some.map[Int]((x) => x * 2) == Option[Int].Some(84)) or return;
+    #expect(none.map[Int]((x) => x * 2).is_none()) or return;
+    #expect(some.unwrap_or(99) == 42) or return;
+    #expect(none.unwrap_or(99) == 99) or return;
+    #expect(some.filter((x) => x > 10) == Option[Int].Some(42)) or return;
+    #expect(some.filter((x) => x > 100).is_none()) or return;
+    #expect(none.filter((x) => x > 10).is_none()) or return;
+
+    let one = Option[Int].Some(1);
+    let two = Option[Int].Some(2);
+    #expect(none < one and one < two) or return;
+    #expect(none.compare(Option[Int].None()) == 0) or return;
+    #expect(one.compare(two) < 0) or return;
+    #expect(one.hash() == Option[Int].Some(1).hash()) or return;
+
+    let values = Dict[Option[Int], String].new();
+    values.insert(Option[Int].None(), "none");
+    values.insert(Option[Int].Some(1), "one");
+    #expect(values.count() == 2) or return;
+    #expect(values.get(one) == Option[String].Some("one")) or return;
+    #expect(values.get(none) == Option[String].Some("none")) or return;
+    return pass();
+};
+
+#test()
+let result_combinators_and_conversions(t: Test): Result[Void] = {
+    let _ = t;
+    let ok = Result[Int].Ok(42);
+    let bad = Result[Int].Error("original error");
+
+    let mapped = ok.map[Int]((x) => x * 2);
+    #expect(mapped.unwrap() == 84) or return;
+    #expect(bad.map[Int]((x) => x * 2).unwrap_error().message() == "original error") or return;
+    #expect(ok.unwrap_or(99) == 42) or return;
+    #expect(bad.unwrap_or(99) == 99) or return;
+
+    let wrapped = bad.map_error(
+        (error: Error) => WrappedError.new("ctx", cause = error) as Error,
+    );
+    #expect(wrapped.is_error()) or return;
+    #expect(wrapped.unwrap_error().message() == "ctx") or return;
+    #expect(ok.map_error((error: Error) => error).unwrap() == 42) or return;
+    #expect(ok.ok() == Option[Int].Some(42)) or return;
+    #expect(ok.error().is_none()) or return;
+    #expect(bad.ok().is_none()) or return;
+    #expect(bad.error().is_some()) or return;
+    return pass();
+};
+
+#test()
+let result_equality_and_void(t: Test): Result[Void] = {
+    let _ = t;
+    let one = Result[Int].Ok(1);
+    let equal_ok = one == Result[Int].Ok(1);
+    let different_ok = one != Result[Int].Ok(2);
+    let shared_error = Result[Int].Error("boom");
+    let shared_error_copy = shared_error;
+    let equal_error = shared_error == shared_error_copy;
+    let separate_error = shared_error != Result[Int].Error("boom");
+    let different_error = shared_error != Result[Int].Error("other");
+    let ok_differs_from_error = one != Result[Int].Error("boom");
+    let error_differs_from_ok = Result[Int].Error("boom") != one;
+    #expect(equal_ok and different_ok) or return;
+    #expect(equal_error and separate_error and different_error) or return;
+    #expect(ok_differs_from_error and error_differs_from_ok) or return;
+
+    #expect(result_void_fixture(true).is_ok()) or return;
+    #expect(result_void_fixture(false).is_error()) or return;
+    #expect(
+        result_void_fixture(false).unwrap_error().message() == "Something went wrong",
+    ) or return;
+    return pass();
+};
+
+#test()
+let range_membership_forms_and_iteration(t: Test): Result[Void] = {
+    let _ = t;
+    let closed = 1..5;
+    #expect(closed.contains(1) and closed.contains(3) and closed.contains(5)) or return;
+    #expect(not closed.contains(0) and not closed.contains(6)) or return;
+
+    let closed_open = 1..<5;
+    #expect(closed_open.contains(1) and closed_open.contains(4)) or return;
+    #expect(not closed_open.contains(5) and not closed_open.contains(0)) or return;
+
+    let open_closed = 1<..5;
+    #expect(not open_closed.contains(1) and open_closed.contains(2)) or return;
+    #expect(open_closed.contains(5)) or return;
+
+    let open = 1<..<5;
+    #expect(not open.contains(1) and open.contains(2) and open.contains(4)) or return;
+    #expect(not open.contains(5)) or return;
+
+    let from = 5...;
+    let after = 5<...;
+    let to = ...5;
+    let until = ...<5;
+    let full: Range[Int] = ...;
+    #expect(from.contains(5) and from.contains(100) and not from.contains(4)) or return;
+    #expect(not after.contains(5) and after.contains(6)) or return;
+    #expect(to.contains(-100) and to.contains(5) and not to.contains(6)) or return;
+    #expect(until.contains(4) and not until.contains(5)) or return;
+    #expect(full.contains(-1000) and full.contains(0) and full.contains(1000)) or return;
+
+    let mutable count = 0;
+    for value in 5... then {
+        #expect(value >= 5) or return;
+        count += 1;
+        if count == 5 then {
+            break;
+        };
+    };
+    #expect(count == 5) or return;
+
+    let mutable first_after = 0;
+    for value in 5<... then {
+        first_after = value;
+        break;
+    };
+    #expect(first_after == 6) or return;
+    return pass();
+};
+
+#test()
+let duration_construction_and_truncation(t: Test): Result[Void] = {
+    let _ = t;
+    let max_overflow = Duration.new(
+        seconds = Int64.max_value(),
+        nanoseconds = 1_000_000_000,
+    );
+    #expect(max_overflow.is_error()) or return;
+    #expect(max_overflow.unwrap_error().message() == "Duration.new: seconds overflow") or return;
+    #expect(
+        Duration.new(
+            seconds = Int64.max_value(),
+            nanoseconds = 2_000_000_000,
+        ).is_error(),
+    ) or return;
+    let boundary = Duration.new(
+        seconds = Int64.max_value() - 1,
+        nanoseconds = 1_000_000_000,
+    );
+    #expect(boundary.is_ok()) or return;
+    #expect(boundary.unwrap().as_seconds() == Int64.max_value()) or return;
+
+    let d1 = Duration.new(seconds = -2, nanoseconds = 500_000_000).unwrap();
+    #expect(d1.as_seconds() == -1 and d1.as_minutes() == 0 and d1.as_hours() == 0) or return;
+    let d2 = Duration.new(seconds = -60, nanoseconds = 500_000_000).unwrap();
+    #expect(d2.as_seconds() == -59 and d2.as_minutes() == 0) or return;
+    let d3 = Duration.new(seconds = -3600, nanoseconds = 500_000_000).unwrap();
+    #expect(d3.as_seconds() == -3599 and d3.as_minutes() == -59) or return;
+    #expect(d3.as_hours() == 0) or return;
+    let d4 = Duration.new(seconds = 2, nanoseconds = 500_000_000).unwrap();
+    #expect(d4.as_seconds() == 2 and d4.as_minutes() == 0) or return;
+    let d5 = Duration.new(seconds = -90, nanoseconds = 0).unwrap();
+    #expect(d5.as_minutes() == -1 and d5.as_seconds() == -90) or return;
+    return pass();
+};
+
+#test()
+let duration_arithmetic_overflow_and_format(t: Test): Result[Void] = {
+    let _ = t;
+    let one_neg = Duration.zero() - 1ns;
+    #expect(one_neg.as_seconds() == 0) or return;
+    #expect(one_neg.as_milliseconds() == 0 and one_neg.as_microseconds() == 0) or return;
+    #expect(one_neg.as_nanoseconds() == Int64(-1)) or return;
+    #expect(one_neg.to_string() == "-1ns") or return;
+
+    let neg_1500ms = Duration.zero() - 1_500_000_000ns;
+    #expect(neg_1500ms.as_milliseconds() == Int64(-1500)) or return;
+    #expect(neg_1500ms.as_microseconds() == Int64(-1500000)) or return;
+    #expect(neg_1500ms.as_seconds() == Int64(-1)) or return;
+    #expect(neg_1500ms.as_minutes() == 0) or return;
+    #expect(neg_1500ms.to_string() == "-1.5s") or return;
+
+    let neg_edge = Duration.zero() - 1_000_000_001ns;
+    #expect(neg_edge.as_milliseconds() == Int64(-1000)) or return;
+    #expect(neg_edge.to_string() == "-1.000000001s") or return;
+
+    let big = Duration.new(seconds = 100_000_000_000, nanoseconds = 500_000_000).unwrap();
+    #expect((big * 2).as_seconds() == 200_000_000_001) or return;
+    #expect((big / 1).as_seconds() == 100_000_000_000) or return;
+    #expect(big.to_string() == "27777777h46m40.5s") or return;
+    #expect((1_500_000_000ns * 3).as_milliseconds() == 4500) or return;
+    #expect((3s / 2).as_milliseconds() == 1500) or return;
+    let negative_half = (Duration.zero() - 3s) / 2;
+    #expect(negative_half.as_seconds() == -1) or return;
+    #expect(negative_half.as_milliseconds() == -1500) or return;
+    #expect((3ns / 2).as_nanoseconds() == 1) or return;
+    return pass();
+};
+
+#test()
+let duration_sleep_and_default_literals(t: Test): Result[Void] = {
+    let _ = t;
+    sleep(1ms) or return;
+    #expect(duration_default_budget() == 0) or return;
+    #expect(duration_default_budget(ms = 50ms) == 50) or return;
+    #expect(duration_default_budget(ms = 2500us) == 2) or return;
+    #expect(duration_default_half() == 2000) or return;
+    return pass();
+};
+
+#test()
+let primitive_hash_contracts(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(true.hash() == true.hash()) or return;
+    #expect("abc".hash() == "abc".hash()) or return;
+    #expect("a".hash() != "ab".hash()) or return;
+    #expect(123.hash() == 123.hash() and 123.hash() != 124.hash()) or return;
+    #expect(Int8(-7).hash() == Int8(-7).hash()) or return;
+    #expect(Int8(-7).hash() != Int8(-6).hash()) or return;
+    #expect(UInt8(255).hash() == UInt8(255).hash()) or return;
+    #expect(UInt8(255).hash() != UInt8(254).hash()) or return;
+    #expect(UInt64(4294967296).hash() == UInt64(4294967296).hash()) or return;
+    #expect(UInt64(4294967296).hash() != UInt64(4294967297).hash()) or return;
+
+    unsafe {
+        let first = alloc_memory[Int](1);
+        let second = alloc_memory[Int](1);
+        let alias = first;
+        #expect(first.hash() == alias.hash()) or return;
+        #expect(first.hash() != second.hash()) or return;
+        dealloc_memory[Int](first);
+        dealloc_memory[Int](second);
+    };
+    return pass();
+};
+
+#test()
+let value_hash_contracts(t: Test): Result[Void] = {
+    let _ = t;
+    let rune_dict = Dict[Rune, Int].new();
+    rune_dict.insert('中', 1);
+    #expect('中'.hash() == '中'.hash()) or return;
+    #expect(rune_dict.get('中') == Option[Int].Some(1)) or return;
+
+    let duration = Duration.new(seconds = 3, nanoseconds = 5).unwrap();
+    let same_duration = Duration.new(seconds = 3, nanoseconds = 5).unwrap();
+    #expect(duration.hash() == same_duration.hash()) or return;
+    let durations = Dict[Duration, Int].new();
+    durations.insert(duration, 7);
+    #expect(durations.get(same_duration) == Option[Int].Some(7)) or return;
+
+    let ip = Ipv4Addr.new(127, 0, 0, 1);
+    let same_ip = Ipv4Addr.new(127, 0, 0, 1);
+    #expect(ip.hash() == same_ip.hash()) or return;
+    let socket = SocketAddr.new(IpAddr.V4(ip), 8080);
+    let same_socket = SocketAddr.new(IpAddr.V4(same_ip), 8080);
+    #expect(socket.hash() == same_socket.hash()) or return;
+    let sockets = Dict[SocketAddr, Int].new();
+    sockets.insert(socket, 8);
+    #expect(sockets.get(same_socket) == Option[Int].Some(8)) or return;
+
+    let clock = ClockTime.new(hour = 1, minute = 2, second = 3).unwrap();
+    let same_clock = ClockTime.new(hour = 1, minute = 2, second = 3).unwrap();
+    #expect(clock.hash() == same_clock.hash()) or return;
+    let date = Date.new(year = 2026, month = 11, day = 25).unwrap();
+    let same_date = Date.new(year = 2026, month = 11, day = 25).unwrap();
+    #expect(date.hash() == same_date.hash()) or return;
+    #expect(TimeZone.utc().hash() == TimeZone.utc().hash()) or return;
+    let dates = Dict[Date, Int].new();
+    dates.insert(date, 9);
+    #expect(dates.get(same_date) == Option[Int].Some(9)) or return;
+    return pass();
+};
+
+#test()
+let rune_core_and_string_behavior(t: Test): Result[Void] = {
+    let _ = t;
+    let a = Rune.from_uint32(65).unwrap();
+    let b = unsafe { Rune.from_uint32_unchecked(UInt32(66)) };
+    #expect(a.to_uint32() == UInt32(65) and a == 'A' and a != b) or return;
+    #expect(a < b and b > a) or return;
+
+    let valid = unsafe { Rune.from_uint32_unchecked(UInt32(20013)) };
+    let surrogate = unsafe { Rune.from_uint32_unchecked(UInt32(55296)) };
+    let too_large = unsafe { Rune.from_uint32_unchecked(UInt32(1114112)) };
+    #expect(valid.is_valid() and not surrogate.is_valid() and not too_large.is_valid()) or return;
+    #expect(a.byte_count() == 1) or return;
+    #expect('\u{E9}'.byte_count() == 2) or return;
+    #expect(valid.byte_count() == 3) or return;
+    #expect('\u{1F600}'.byte_count() == 4) or return;
+    #expect(a.to_string() == "A" and a.to_string().count() == 1) or return;
+    #expect(a.is_ascii() and not valid.is_ascii()) or return;
+    #expect('0'.is_ascii_digit() and '9'.is_ascii_digit() and not a.is_ascii_digit()) or return;
+    #expect(' '.is_ascii_whitespace() and '\n'.is_ascii_whitespace()) or return;
+    #expect(not a.is_ascii_whitespace()) or return;
+    #expect(a.is_ascii_alphabetic() and 'a'.is_ascii_alphabetic()) or return;
+    #expect(not valid.is_ascii_alphabetic() and not '0'.is_ascii_alphabetic()) or return;
+    #expect(a.is_identifier_start() and '_'.is_identifier_start()) or return;
+    #expect(not '0'.is_identifier_start()) or return;
+    #expect(a.is_identifier_continue() and '0'.is_identifier_continue()) or return;
+    #expect('_'.is_identifier_continue() and not ' '.is_identifier_continue()) or return;
+    #expect('\n'.is_newline() and '\r'.is_newline() and not ' '.is_newline()) or return;
+
+    let mutable ascii_count = 0;
+    let mutable cursor = "Hello".runes().iterator();
+    while cursor.next() is .Some(_) then {
+        ascii_count += 1;
+    };
+    #expect(ascii_count == 5) or return;
+
+    let builder = StringBuilder.new();
+    builder.push_rune('A');
+    builder.push_rune('B');
+    builder.push_rune('C');
+    #expect(builder.to_string() == "ABC" and builder.count() == 3) or return;
+    let multibyte = StringBuilder.new();
+    multibyte.push_rune('\u{E9}');
+    multibyte.push_rune('中');
+    multibyte.push_rune('\u{1F600}');
+    #expect(multibyte.count() == 9) or return;
+    let text_from_push = StringBuilder.new();
+    text_from_push.push_rune(a);
+    #expect(a.to_string() == text_from_push.to_string()) or return;
+    #expect(valid.byte_count() == valid.to_string().count()) or return;
+
+    let runes = "ABC".to_runes();
+    #expect(runes.count() == 3) or return;
+    #expect(runes[0] == 'A' and runes[1] == 'B' and runes[2] == 'C') or return;
+    #expect("".to_runes().is_empty()) or return;
+    return pass();
+};
+
+#test()
+let rune_unicode_properties(t: Test): Result[Void] = {
+    let _ = t;
+    #expect('A'.is_uppercase() and not 'A'.is_lowercase()) or return;
+    #expect('z'.is_lowercase() and not 'z'.is_uppercase()) or return;
+    #expect('5'.is_numeric() and '5'.is_alphanumeric()) or return;
+    #expect(not '5'.is_alphabetic()) or return;
+    #expect(not ' '.is_alphabetic() and not ' '.is_numeric()) or return;
+    #expect(not '_'.is_alphabetic()) or return;
+    #expect('\u{E9}'.is_alphabetic() and '\u{E9}'.is_lowercase()) or return;
+    #expect('\u{391}'.is_alphabetic() and '\u{391}'.is_uppercase()) or return;
+    #expect('日'.is_alphabetic() and not '日'.is_uppercase()) or return;
+    #expect('\u{FF15}'.is_numeric() and '\u{BD}'.is_numeric()) or return;
+    #expect('\u{DF}'.is_lowercase() and not '\u{DF}'.is_uppercase()) or return;
+    #expect('A'.is_cased() and 'z'.is_cased() and not '日'.is_cased()) or return;
+
+    let title = Rune.from_uint32(453).unwrap();
+    #expect(title.is_titlecase() and title.is_cased()) or return;
+    #expect(title.is_alphabetic()) or return;
+    #expect(not title.is_uppercase() and not title.is_lowercase()) or return;
+    #expect('\u{2160}'.is_numeric() and '\u{2160}'.is_uppercase()) or return;
+    #expect('\u{2160}'.is_cased()) or return;
+
+    let mark = Rune.from_uint32(768).unwrap();
+    let control = Rune.from_uint32(0).unwrap();
+    let format = Rune.from_uint32(8203).unwrap();
+    let unassigned = Rune.from_uint32(888).unwrap();
+    let nbsp = Rune.from_uint32(160).unwrap();
+    let line_separator = Rune.from_uint32(8232).unwrap();
+    #expect(mark.is_mark() and mark.is_printable()) or return;
+    #expect(','.is_punctuation() and not ','.is_symbol()) or return;
+    #expect('$'.is_symbol() and not '$'.is_punctuation()) or return;
+    #expect('\u{1F600}'.is_symbol() and '\u{1F600}'.is_printable()) or return;
+    #expect(' '.is_separator() and nbsp.is_separator()) or return;
+    #expect(line_separator.is_separator() and not line_separator.is_printable()) or return;
+    #expect(' '.is_printable() and not nbsp.is_printable()) or return;
+    #expect(not control.is_printable() and not format.is_printable()) or return;
+    #expect(not unassigned.is_alphabetic() and not unassigned.is_printable()) or return;
+    #expect(not '\u{1F600}'.is_alphabetic() and not '$'.is_alphanumeric()) or return;
+    #expect(not mark.is_alphabetic() and not ','.is_mark()) or return;
+    return pass();
+};
+
+#test()
+let integer_and_wrapping_string_rendering(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(Int.min_value().to_string() == "-9223372036854775808") or return;
+    #expect(Int.max_value().to_string() == "9223372036854775807") or return;
+    #expect((0 - 1).to_string() == "-1" and 0.to_string() == "0") or return;
+    #expect(UInt.max_value().to_string() == "18446744073709551615") or return;
+
+    let b: Int8 = -1;
+    #expect(WrappingUInt(b).to_string() == "18446744073709551615") or return;
+    let negative = WrappingInt(-5);
+    #expect(negative.to_string() == "-5") or return;
+    let unsigned_bits = WrappingUInt(WrappingInt(-5));
+    #expect(unsigned_bits.to_string() == "18446744073709551611") or return;
+    #expect(
+        WrappingUInt64(18446744073709551615).to_string() ==
+            "18446744073709551615",
+    ) or return;
+    #expect(negative.to_string() == Int(-5).to_string()) or return;
+    return pass();
+};
+
+#test()
+let float_string_rendering_and_round_trips(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(2.3.to_string() == "2.3") or return;
+    #expect((0.0 - 2.3).to_string() == "-2.3") or return;
+    #expect(0.0.to_string() == "0") or return;
+    #expect(Float64.from_bits(UInt64(1) << 63).to_string() == "-0") or return;
+    #expect(1e20.to_string() == "1e+20") or return;
+    #expect(Float64.max_value().to_string() == "1.7976931348623157e+308") or return;
+    #expect(12.0.to_string() == "12") or return;
+    #expect(Float64.nan().to_string() == "NaN") or return;
+    #expect(Float64.inf().to_string() == "Inf") or return;
+    #expect((0.0 - Float64.inf()).to_string() == "-Inf") or return;
+    #expect(Float32(2.3).to_string() == "2.3") or return;
+    #expect(Float32.max_value().to_string() == "3.4028235e+38") or return;
+    #expect(Float32.nan().to_string() == "NaN") or return;
+    #expect(Float32.inf().to_string() == "Inf") or return;
+
+    let f64_samples = [
+        0.1,
+        1.0 / 3.0,
+        2.3,
+        0.0,
+        1e-300,
+        1e300,
+        123456789.123456,
+        Float64.max_value(),
+        0.0 - Float64.max_value(),
+        3.141592653589793,
+    ];
+    for value in f64_samples then {
+        let text = value.to_string();
+        #expect(Float64.parse(text).unwrap().to_bits() == value.to_bits()) or return;
+    };
+
+    let f32_samples = [
+        Float32(0.1),
+        Float32(1.0) / Float32(3.0),
+        Float32(2.3),
+        Float32(0.0),
+        Float32(1e-30),
+        Float32.max_value(),
+        Float32(0.0) - Float32.max_value(),
+    ];
+    for value in f32_samples then {
+        let text = value.to_string();
+        #expect(Float32.parse(text).unwrap().to_bits() == value.to_bits()) or return;
+    };
+    return pass();
+};
