@@ -1,7 +1,8 @@
 using "std" { ... };
 using "std/container" { ... };
-using "std/io" { ByteBuffer, Writer };
-using "std/sync" { ConcurrentDict, ConcurrentSet, ConcurrentDeque };
+using "std/io" { ... };
+using "std/rand" { ... };
+using "std/sync" { AtomicInt, ConcurrentDict, ConcurrentSet, ConcurrentDeque };
 using "std/testing" { ... };
 
 type ContainerTagged(public key: Int, public tag: Int);
@@ -1153,5 +1154,893 @@ let lazy_view_to_dict(t: Test): Result[Void] = {
     #expect(frozen.count() == 2) or return;
     #expect(frozen.get(7).unwrap() == "b") or return;
     #expect(frozen.get(8).unwrap() == "c" and frozen.get(9).is_none()) or return;
+    return pass();
+};
+
+type mutable ContainerShared(mutable value: Int);
+type Point2(public x: Int, public y: Int);
+
+given ContainerShared {
+    bump(self): Void = {
+        self.value += 1;
+    };
+};
+
+#test()
+let list_public_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[Int].new();
+    #expect(values.count() == 0 and values.is_empty()) or return;
+    values.push(10);
+    values.push(20);
+    values.push(30);
+    #expect(values.pop() == Option[Int].Some(30)) or return;
+    values.insert_at(0, 5);
+    #expect(values.take_at(0) == 5) or return;
+    #expect(values.first() == Option[Int].Some(10)) or return;
+    #expect(values.last() == Option[Int].Some(20)) or return;
+    #expect(List[Int].new().first().is_none()) or return;
+    #expect(List[Int].new().last().is_none()) or return;
+    #expect(values.get(0) == Option[Int].Some(10)) or return;
+    #expect(values.get(999).is_none()) or return;
+
+    values[0] = 1;
+    values[1] = 2;
+    values.insert_at(1, 99);
+    #expect(values == [1, 99, 2]) or return;
+    #expect(values.take_at(1) == 99) or return;
+    values.insert_at(1, 88);
+    values.remove_at(1);
+    #expect(values == [1, 2]) or return;
+    values.clear();
+    #expect(values.is_empty() and values.pop().is_none()) or return;
+
+    let iterated = [1, 2, 3];
+    let mutable sum = 0;
+    for value in iterated.iterator() then {
+        sum += value;
+    };
+    #expect(sum == 6) or return;
+
+    let alias = iterated;
+    alias.push(4);
+    alias[0] = 9;
+    #expect(iterated == [9, 2, 3, 4] and alias == [9, 2, 3, 4]) or return;
+
+    let strings = ["hello", "world"];
+    #expect(strings[0] == "hello" and strings[1] == "world") or return;
+    return pass();
+};
+
+#test()
+let list_ranges_and_bulk_insert(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [0, 1, 2, 3, 4];
+    #expect(values.sublist(1..3) == [1, 2, 3]) or return;
+    #expect(values.sublist(1..<3) == [1, 2]) or return;
+    #expect(values.sublist(3...) == [3, 4]) or return;
+    #expect(values.sublist(...<3) == [0, 1, 2]) or return;
+    #expect(values.sublist(...) == values) or return;
+
+    let inserted = [1, 2, 5];
+    inserted.insert_list_at(1, [3, 4], ...);
+    #expect(inserted == [1, 3, 4, 2, 5]) or return;
+    inserted.insert_list_at(inserted.count(), [6], ...);
+    #expect(inserted == [1, 3, 4, 2, 5, 6]) or return;
+    inserted.insert_list_at(0, List[Int].new(), ...);
+    #expect(inserted.count() == 6) or return;
+
+    let appended = [1, 2];
+    appended.push_list([3, 4], ...);
+    appended.push_list(List[Int].new(), ...);
+    #expect(appended == [1, 2, 3, 4]) or return;
+
+    let self_insert = [1, 2, 3];
+    self_insert.insert_list_at(1, self_insert, ...);
+    #expect(self_insert == [1, 1, 2, 3, 2, 3]) or return;
+    let self_empty = [1, 2];
+    self_empty.insert_list_at(0, self_empty, 0..<0);
+    #expect(self_empty == [1, 2]) or return;
+    return pass();
+};
+
+#test()
+let list_empty_ranges_and_concat(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [0, 1, 2, 3, 4];
+    #expect(values.sublist(2..<2).is_empty()) or return;
+    #expect(values.sublist(2<..2).is_empty()) or return;
+    #expect(values.sublist(2<..<3).is_empty()) or return;
+    #expect(values.sublist(1<..<2).is_empty()) or return;
+    #expect(values.sublist(3..2).is_empty()) or return;
+    #expect(List[Int].new().sublist(0..<0).is_empty()) or return;
+    #expect(List[Int].new().sublist(0..-1).is_empty()) or return;
+    #expect(values.sublist(1<..<4) == [2, 3]) or return;
+
+    let pushed = [7];
+    values.borrow_slice((window) => pushed.push_slice(window[2..<2]));
+    #expect(pushed == [7]) or return;
+    let middle = [1, 3];
+    values.borrow_slice((window) => middle.insert_slice_at(1, window[3..<3]));
+    #expect(middle == [1, 3]) or return;
+
+    let empty = List[Int].new();
+    let right = [7];
+    let concatenated = empty.concat(right);
+    concatenated.push(8);
+    #expect(right == [7] and concatenated == [7, 8]) or return;
+    let self_concat = [1, 2].concat([1, 2]);
+    #expect(self_concat == [1, 2, 1, 2]) or return;
+    let left = [1, 2];
+    #expect(left.concat([3]) == [1, 2, 3] and left == [1, 2]) or return;
+    return pass();
+};
+
+#test()
+let list_sequence_tools(t: Test): Result[Void] = {
+    let _ = t;
+    let reversed = [1, 2, 3];
+    reversed.reverse();
+    #expect(reversed == [3, 2, 1]) or return;
+    [42].reverse();
+    List[Int].new().reverse();
+    let retained = [1, 2, 3, 4, 5];
+    retained.retain((value) => value % 2 == 0);
+    #expect(retained == [2, 4]) or return;
+    [1, 2].retain((value) => true);
+    let removed = [1, 2];
+    removed.retain((value) => false);
+    #expect(removed.is_empty()) or return;
+
+    let deduplicated = [1, 1, 2, 3, 3, 3, 2];
+    deduplicated.dedup();
+    #expect(deduplicated == [1, 2, 3, 2]) or return;
+    let unique = [1, 2, 3];
+    unique.dedup();
+    #expect(unique == [1, 2, 3]) or return;
+    let global = [3, 1, 2, 1, 3];
+    global.sort();
+    global.dedup();
+    #expect(global == [1, 2, 3]) or return;
+
+    #expect([1, 2, 3] == [1, 2, 3]) or return;
+    #expect([1, 2, 3] != [1, 2, 4]) or return;
+    #expect([1, 2, 3] != [1, 2]) or return;
+    #expect(["hello", "world"] == ["hello", "world"]) or return;
+    return pass();
+};
+
+#test()
+let set_public_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let values = Set[Int].new();
+    #expect(values.is_empty()) or return;
+    #expect(values.insert(1) and values.insert(2) and values.insert(3)) or return;
+    #expect(not values.insert(1) and values.insert(4)) or return;
+    #expect(values.contains(1) and not values.contains(999)) or return;
+    #expect(values.remove(2) and not values.remove(999)) or return;
+    values.remove(3);
+    #expect(values.count() == 2 and not values.contains(3)) or return;
+    values.clear();
+    #expect(values.is_empty()) or return;
+
+    let rehashed = Set[Int].new();
+    for i in 0..<50 then {
+        rehashed.insert(i);
+    };
+    #expect(rehashed.count() == 50) or return;
+    for i in 0..<50 then {
+        #expect(rehashed.contains(i)) or return;
+    };
+
+    let iterated = Set[Int].new();
+    iterated.insert(10);
+    iterated.insert(20);
+    iterated.insert(30);
+    let mutable count = 0;
+    let mutable sum = 0;
+    for value in iterated.iterator() then {
+        count += 1;
+        sum += value;
+    };
+    #expect(count == 3 and sum == 60) or return;
+
+    let left = Set[Int].new();
+    left.insert(1);
+    left.insert(2);
+    left.insert(3);
+    let right = Set[Int].new();
+    right.insert(2);
+    right.insert(3);
+    right.insert(4);
+    let union = left.union(right);
+    #expect(union.count() == 4 and union.contains(1) and union.contains(4)) or return;
+    let intersection = left.intersection(right);
+    #expect(intersection.count() == 2 and intersection.contains(2) and intersection.contains(3)) or return;
+    let difference = left.difference(right);
+    #expect(difference.count() == 1 and difference.contains(1)) or return;
+    let symmetric = left.symmetric_difference(right);
+    #expect(symmetric.count() == 2 and symmetric.contains(1) and symmetric.contains(4)) or return;
+
+    let alias = left;
+    alias.insert(9);
+    alias.remove(1);
+    #expect(left.contains(9) and not left.contains(1)) or return;
+    left.insert_set(right);
+    #expect(left.count() == 4 and left.contains(4)) or return;
+    left.insert_set(Set[Int].new());
+    #expect(left.count() == 4) or return;
+    return pass();
+};
+
+#test()
+let set_retain_and_strings(t: Test): Result[Void] = {
+    let _ = t;
+    let retained = Set[Int].new();
+    for value in [1, 2, 3, 4, 5] then {
+        retained.insert(value);
+    };
+    retained.retain((value) => value % 2 == 0);
+    #expect(retained.count() == 2 and retained.contains(2) and retained.contains(4)) or return;
+    let none = [1, 2].lazy().to_set();
+    none.retain((value) => false);
+    #expect(none.is_empty()) or return;
+    let all = [1, 2].lazy().to_set();
+    all.retain((value) => true);
+    #expect(all.count() == 2) or return;
+
+    let strings = Set[String].new();
+    #expect(strings.insert("apple") and strings.insert("banana")) or return;
+    #expect(strings.contains("apple") and not strings.insert("apple")) or return;
+    return pass();
+};
+
+#test()
+let container_clone_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let source_list = [1, 2];
+    let list_copy = source_list.clone();
+    list_copy.push(3);
+    #expect(source_list == [1, 2] and list_copy == [1, 2, 3]) or return;
+
+    let source_set = [10, 20].lazy().to_set();
+    let set_copy = source_set.clone();
+    set_copy.insert(30);
+    #expect(source_set.count() == 2 and set_copy.count() == 3 and set_copy.contains(30)) or return;
+
+    let source_dict = ["a": 1, "b": 2];
+    let dict_copy = source_dict.clone();
+    dict_copy.insert("c", 3);
+    #expect(source_dict.count() == 2 and dict_copy.count() == 3) or return;
+    #expect(dict_copy.get("a") == Option[Int].Some(1)) or return;
+
+    let source_deque = int_deque([0, 1]);
+    let deque_copy = source_deque.clone();
+    deque_copy.push_back(2);
+    #expect(source_deque.count() == 2) or return;
+    #expect(deque_copy[0] == 0 and deque_copy[1] == 1 and deque_copy[2] == 2) or return;
+
+    let shared = ContainerShared(1);
+    let holders = [shared];
+    let holders_copy = holders.clone();
+    holders_copy[0].bump();
+    holders.push(ContainerShared(9));
+    #expect(shared.value == 2 and holders.count() == 2 and holders_copy.count() == 1) or return;
+    return pass();
+};
+
+#test()
+let collection_tool_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [3, 1, 2];
+    values.sort_with((left, right) => left - right);
+    #expect(values == [1, 2, 3]) or return;
+    values.sort_with((left, right) => right - left);
+    #expect(values == [3, 2, 1]) or return;
+    let large = List[Int].new();
+    for i in 0..<100 then {
+        large.push((37 * i) % 101);
+    };
+    large.sort_with((left, right) => left - right);
+    expect_list_sorted(large) or return;
+    let pairs = [Pair(1, 2), Pair(0, 1), Pair(1, 1), Pair(0, 2)];
+    pairs.sort_with((left, right) => left.first - right.first);
+    #expect(pairs[0].second == 1 and pairs[1].second == 2) or return;
+    #expect(pairs[2].second == 2 and pairs[3].second == 1) or return;
+
+    let dict = Dict[String, Int].new();
+    dict.update_or_insert("a", 1, (value) => value + 10);
+    dict.update_or_insert("a", 1, (value) => value + 10);
+    #expect(dict.count() == 1 and dict.get("a") == Option[Int].Some(11)) or return;
+
+    let queue = PriorityQueue[Int].new();
+    queue.push(5);
+    queue.push(10);
+    queue.push(3);
+    #expect(queue.push_pop(12) == 12 and queue.pop() == Option[Int].Some(10)) or return;
+    #expect(queue.push_pop(4) == 5 and queue.pop() == Option[Int].Some(4)) or return;
+    #expect(queue.replace(7) == 3 and queue.pop() == Option[Int].Some(7)) or return;
+    let empty_min = PriorityQueue[Int].new(order = HeapOrder.Min());
+    #expect(empty_min.push_pop(9) == 9) or return;
+    let min = PriorityQueue[Int].new(order = HeapOrder.Min());
+    min.push(5);
+    min.push(10);
+    min.push(3);
+    #expect(min.push_pop(1) == 1) or return;
+    #expect(min.push_pop(7) == 3 and min.pop() == Option[Int].Some(5)) or return;
+
+    let points = List[Point2].new();
+    points.push(Point2(1, 2));
+    points.push(Point2(3, 4));
+    points.swap_at(0, 1);
+    #expect(points[0].x == 3 and points[1].x == 1) or return;
+    #expect(HeapOrder.Min() == HeapOrder.Min() and HeapOrder.Min() != HeapOrder.Max()) or return;
+    let reused = [1, 2];
+    reused.clear();
+    reused.push(3);
+    #expect(reused == [3]) or return;
+    return pass();
+};
+
+#test()
+let collection_lazy_tools(t: Test): Result[Void] = {
+    let _ = t;
+    let chunks = [1, 2, 3, 4, 5].lazy().chunks(2).to_list();
+    #expect(chunks.count() == 3 and chunks[0] == [1, 2] and chunks[2] == [5]) or return;
+    let pairs = [1, 2, 3, 4].lazy().pairwise().to_list();
+    #expect(pairs == [Pair(1, 2), Pair(2, 3), Pair(3, 4)]) or return;
+    #expect([1, 2, 3, 4, 5].lazy().accumulate((a, b) => a + b).to_list()
+        == [1, 3, 6, 10, 15]) or return;
+    #expect([1, 2, 3].lazy().combinations(2).to_list()
+        == [[1, 2], [1, 3], [2, 3]]) or return;
+    #expect([1, 2, 3].lazy().combinations(0).to_list().count() == 1) or return;
+    #expect([1, 2, 3].lazy().permutations(2).to_list()
+        == [[1, 2], [1, 3], [2, 1], [2, 3], [3, 1], [3, 2]]) or return;
+    #expect([1, 2].lazy().cartesian(["a", "b"]).to_list()
+        == [Pair(1, "a"), Pair(1, "b"), Pair(2, "a"), Pair(2, "b")]) or return;
+    #expect([1, 2].lazy().cartesian(List[String].new()).to_list().is_empty()) or return;
+    #expect([5, 1, 9, 3].lazy().largest(2) == [9, 5]) or return;
+    #expect([5, 1, 9, 3].lazy().smallest(2) == [1, 3]) or return;
+    return pass();
+};
+
+#test()
+let list_group_by_preserves_buckets(t: Test): Result[Void] = {
+    let _ = t;
+    let grouped = [1, 1, 2, 2, 2].group_by((value) => value);
+    #expect(grouped.count() == 2) or return;
+    #expect(grouped.get(1).unwrap() == [1, 1]) or return;
+    #expect(grouped.get(2).unwrap() == [2, 2, 2]) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let dict_and_set_tombstone_churn(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[Int, Int].new();
+    for i in 0..<10000 then {
+        dict.insert(i, i * 2);
+        #expect(dict.get(i).is_some()) or return;
+        dict.remove(i);
+        #expect(dict.get(i).is_none() and dict.count() == 0) or return;
+    };
+    for i in 0..<1000 then {
+        dict.insert(i, i + 1000);
+    };
+    #expect(dict.count() == 1000) or return;
+    for i in 0..<1000 then {
+        #expect(dict.get(i).unwrap() == i + 1000) or return;
+    };
+
+    let set = Set[Int].new();
+    for i in 0..<10000 then {
+        set.insert(i);
+        #expect(set.contains(i)) or return;
+        set.remove(i);
+        #expect(not set.contains(i) and set.count() == 0) or return;
+    };
+    for i in 0..<1000 then {
+        set.insert(i);
+    };
+    for i in 0..<1000 then {
+        if i % 3 == 0 then {
+            dict.remove(i);
+            set.remove(i);
+        } else {
+            dict.insert(i, i + 5000);
+        };
+    };
+    let mutable expected = 0;
+    for i in 0..<1000 then {
+        if i % 3 == 0 then {
+            #expect(dict.get(i).is_none() and not set.contains(i)) or return;
+        } else {
+            #expect(dict.get(i).unwrap() == i + 5000 and set.contains(i)) or return;
+            expected += 1;
+        };
+    };
+    #expect(dict.count() == expected and set.count() == expected) or return;
+    return pass();
+};
+
+type mutable ContainerListReadProbe(home: List[ContainerListReadProbe], value: Int);
+type mutable ContainerDequeReadProbe(home: Deque[ContainerDequeReadProbe], value: Int);
+type mutable ContainerDictReadProbe(home: Dict[ContainerDictReadProbe, Int], value: Int);
+type mutable ContainerSetReadProbe(home: Set[ContainerSetReadProbe], value: Int);
+
+given ContainerListReadProbe: Eq {
+    equals(self, other: ContainerListReadProbe): Bool =
+        self.home.count() >= 1 and self.value == other.value;
+};
+
+given ContainerDequeReadProbe: Eq {
+    equals(self, other: ContainerDequeReadProbe): Bool =
+        self.home.count() >= 1 and self.value == other.value;
+};
+
+given ContainerDictReadProbe: Eq {
+    equals(self, other: ContainerDictReadProbe): Bool =
+        self.home.count() >= 1 and self.value == other.value;
+};
+
+given ContainerDictReadProbe: Hash {
+    hash(self): UInt = {
+        let _ = self.home.count();
+        return UInt(self.value);
+    };
+};
+
+given ContainerSetReadProbe: Eq {
+    equals(self, other: ContainerSetReadProbe): Bool =
+        self.home.count() >= 1 and self.value == other.value;
+};
+
+given ContainerSetReadProbe: Hash {
+    hash(self): UInt = {
+        let _ = self.home.count();
+        return UInt(self.value);
+    };
+};
+
+#test()
+let observer_callbacks_allow_reads(t: Test): Result[Void] = {
+    let _ = t;
+    let list = List[ContainerListReadProbe].new();
+    list.push(ContainerListReadProbe(list, 1));
+    #expect(list.contains(ContainerListReadProbe(list, 1))) or return;
+    let deque = Deque[ContainerDequeReadProbe].new();
+    deque.push_back(ContainerDequeReadProbe(deque, 2));
+    #expect(deque.contains(ContainerDequeReadProbe(deque, 2))) or return;
+    let dict = Dict[ContainerDictReadProbe, Int].new();
+    let _ = dict.insert(ContainerDictReadProbe(dict, 3), 30);
+    #expect(dict.contains_key(ContainerDictReadProbe(dict, 3))) or return;
+    let set = Set[ContainerSetReadProbe].new();
+    let _ = set.insert(ContainerSetReadProbe(set, 4));
+    #expect(set.contains(ContainerSetReadProbe(set, 4))) or return;
+    let union = set.union(Set[ContainerSetReadProbe].new());
+    #expect(union.contains(ContainerSetReadProbe(set, 4))) or return;
+    return pass();
+};
+
+let g_stable_callback_reads: AtomicInt = AtomicInt.new(0);
+type mutable ContainerStableProbe(home: List[ContainerStableProbe], value: Int);
+
+given ContainerStableProbe: Eq {
+    equals(self, other: ContainerStableProbe): Bool = {
+        let clone = self.home.clone();
+        if clone.count() == 1 then {
+            g_stable_callback_reads.fetch_add(1);
+        };
+        return self.value == other.value;
+    };
+};
+
+given ContainerStableProbe: Hash {
+    hash(self): UInt = {
+        if self.home.get(0).is_some() then {
+            g_stable_callback_reads.fetch_add(1);
+        };
+        return UInt(self.value);
+    };
+};
+
+#test()
+let stable_callback_reads(t: Test): Result[Void] = {
+    let _ = t;
+    g_stable_callback_reads.store(0);
+    let values = List[ContainerStableProbe].new();
+    values.push(ContainerStableProbe(values, 1));
+    #expect(values.contains(ContainerStableProbe(values, 1))) or return;
+    let _ = values.hash();
+    #expect(g_stable_callback_reads.load() >= 2) or return;
+    return pass();
+};
+
+let g_transient_metadata_reads: AtomicInt = AtomicInt.new(0);
+type mutable ContainerListDropProbe(home: List[ContainerListDropProbe]);
+type mutable ContainerDequeDropProbe(home: Deque[ContainerDequeDropProbe]);
+type mutable ContainerDictDropProbe(home: Dict[Int, ContainerDictDropProbe]);
+type mutable ContainerSetDropProbe(home: Set[ContainerSetDropProbe], id: Int);
+
+given ContainerListDropProbe: Drop {
+    drop(self): Void = {
+        if self.home.count() == 0 then {
+            g_transient_metadata_reads.fetch_add(1);
+        };
+    };
+};
+
+given ContainerDequeDropProbe: Drop {
+    drop(self): Void = {
+        if self.home.count() >= 0 then {
+            g_transient_metadata_reads.fetch_add(1);
+        };
+    };
+};
+
+given ContainerDictDropProbe: Drop {
+    drop(self): Void = {
+        if self.home.count() >= 0 then {
+            g_transient_metadata_reads.fetch_add(1);
+        };
+    };
+};
+
+given ContainerSetDropProbe: Eq {
+    equals(self, other: ContainerSetDropProbe): Bool = self.id == other.id;
+};
+
+given ContainerSetDropProbe: Hash {
+    hash(self): UInt = UInt(self.id);
+};
+
+given ContainerSetDropProbe: Drop {
+    drop(self): Void = {
+        if self.home.is_empty() or not self.home.is_empty() then {
+            g_transient_metadata_reads.fetch_add(1);
+        };
+    };
+};
+
+#test()
+let transient_metadata_is_readable(t: Test): Result[Void] = {
+    let _ = t;
+    g_transient_metadata_reads.store(0);
+    let list = List[ContainerListDropProbe].new();
+    list.push(ContainerListDropProbe(list));
+    list.clear();
+    let deque = Deque[ContainerDequeDropProbe].new();
+    deque.push_back(ContainerDequeDropProbe(deque));
+    deque.clear();
+    let dict = Dict[Int, ContainerDictDropProbe].new();
+    let _ = dict.insert(1, ContainerDictDropProbe(dict));
+    let _ = dict.remove(1);
+    let set = Set[ContainerSetDropProbe].new();
+    let _ = set.insert(ContainerSetDropProbe(set, 1));
+    let _ = set.remove(ContainerSetDropProbe(set, 1));
+    #expect(g_transient_metadata_reads.load() >= 4) or return;
+    return pass();
+};
+
+let g_index_set_drops: AtomicInt = AtomicInt.new(0);
+type mutable ContainerCounted(n: Int);
+
+given ContainerCounted: Drop {
+    drop(self): Void = {
+        g_index_set_drops.fetch_add(1);
+    };
+};
+
+#test()
+let index_set_drops_replaced_values(t: Test): Result[Void] = {
+    let _ = t;
+    g_index_set_drops.store(0);
+    let list = List[ContainerCounted].new();
+    list.push(ContainerCounted(1));
+    list.push(ContainerCounted(2));
+    list[0] = ContainerCounted(3);
+    #expect(g_index_set_drops.load() == 1) or return;
+    let deque = Deque[ContainerCounted].new();
+    deque.push_back(ContainerCounted(4));
+    deque[0] = ContainerCounted(5);
+    #expect(g_index_set_drops.load() == 2) or return;
+    let dict = Dict[Int, ContainerCounted].new();
+    let _ = dict.insert(1, ContainerCounted(6));
+    dict[1] = ContainerCounted(7);
+    #expect(g_index_set_drops.load() == 3) or return;
+    let growing = List[ContainerCounted].new();
+    growing.push(ContainerCounted(8));
+    growing[0] = {
+        for i in 0..<32 then {
+            growing.push(ContainerCounted(i));
+        };
+        ContainerCounted(99)
+    };
+    #expect(g_index_set_drops.load() == 4 and growing[0].n == 99) or return;
+    let owner = [ContainerCounted(10)];
+    let window = owner.into_slice();
+    window[0] = ContainerCounted(11);
+    #expect(g_index_set_drops.load() == 5) or return;
+    return pass();
+};
+
+#test()
+let slice_public_conversion_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let text = "hello";
+    let bytes = text.as_bytes();
+    #expect(bytes.count() == 5 and bytes[1] == 101) or return;
+    let frozen_bytes = [UInt8(7), UInt8(8)].to_frozen_list().as_slice();
+    #expect(frozen_bytes.count() == 2 and frozen_bytes[0] == 7) or return;
+    let readonly: []UInt8 = frozen_bytes;
+    #expect(readonly[1..<2][0] == 8) or return;
+
+    let owner = [UInt8(1), UInt8(2)];
+    let window = owner.into_slice();
+    window[0] = 42;
+    #expect(owner.is_empty() and window.count() == 2 and window[0] == 42) or return;
+    return pass();
+};
+
+#test()
+let slice_methods_and_copies(t: Test): Result[Void] = {
+    let _ = t;
+    let window = [UInt8(10), UInt8(20), UInt8(30)].into_slice();
+    #expect(window.contains(20) and not window.contains(99)) or return;
+    let mutable total: UInt8 = 0;
+    for value in window then {
+        total += value;
+    };
+    #expect(total == 60) or return;
+    let copied = window.to_list();
+    copied.push(40);
+    #expect(window.count() == 3 and copied.count() == 4) or return;
+    #expect(window.to_frozen_list().count() == 3) or return;
+    let readonly: []UInt8 = window;
+    #expect(readonly.contains(10) and readonly.to_list().count() == 3) or return;
+
+    #expect(String.from_bytes("héllo".as_bytes()).unwrap() == "héllo") or return;
+    let bad = [UInt8(97), UInt8(255)].into_slice();
+    #expect(String.from_bytes(bad).is_error()) or return;
+    let raw = unsafe { String.from_bytes_unchecked(bad) };
+    #expect(raw.to_list() == [UInt8(97), UInt8(255)]) or return;
+    return pass();
+};
+
+#test()
+let slice_find_and_subsequence(t: Test): Result[Void] = {
+    let _ = t;
+    let frozen = [10, 20, 30, 20].to_frozen_list();
+    let readonly = frozen.as_slice();
+    #expect(readonly.find(20) == Option[Int].Some(1)) or return;
+    #expect(readonly.find(20, from = 2) == Option[Int].Some(3)) or return;
+    #expect(readonly.find_last(20) == Option[Int].Some(3)) or return;
+    #expect(readonly.find(10, from = -1).is_none()) or return;
+    #expect(readonly.find(10, from = 5).is_none()) or return;
+
+    let mutable_window = [10, 20, 30, 20].into_slice();
+    #expect(mutable_window.find(20) == Option[Int].Some(1)) or return;
+    let sub = mutable_window[1..<4];
+    #expect(sub.find(20) == Option[Int].Some(0)) or return;
+    #expect(sub.find(30) == Option[Int].Some(1)) or return;
+    #expect(sub.find_last(20) == Option[Int].Some(2)) or return;
+    #expect(sub.find(10).is_none()) or return;
+
+    let values = [1, 2, 3, 2, 3, 4];
+    let pattern = [2, 3].to_frozen_list().as_slice();
+    #expect(values.find_slice(pattern, from = 0) == Option[Int].Some(1)) or return;
+    #expect(values.find_slice(pattern, from = 2) == Option[Int].Some(3)) or return;
+    #expect(values.find_slice(pattern, from = 4).is_none()) or return;
+    #expect(values.contains_slice(pattern)) or return;
+    let empty = List[Int].new().to_frozen_list().as_slice();
+    #expect(values.find_slice(empty, from = 6) == Option[Int].Some(6)) or return;
+    #expect(values.find_slice(empty, from = -1).is_none()) or return;
+    #expect(values.count_slice(empty) == 7) or return;
+
+    let text = "abracadabra".as_bytes();
+    #expect(text.find_slice("cad".as_bytes()) == Option[Int].Some(4)) or return;
+    #expect(text.count_slice("abra".as_bytes()) == 2) or return;
+    #expect(text[4..<9].find_slice("cad".as_bytes()) == Option[Int].Some(0)) or return;
+    let mutable_bytes = [UInt8(57), UInt8(56), UInt8(55), UInt8(56), UInt8(55)];
+    let found = mutable_bytes.borrow_slice((window) =>
+        Pair(window.find_slice("87".as_bytes()), window.count_slice("87".as_bytes()))
+    );
+    #expect(found == Pair(Option[Int].Some(1), 2)) or return;
+    return pass();
+};
+
+#test()
+let slice_subwindow_and_find_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let window = [1, 2, 3].into_slice();
+    let child = window[1..<3];
+    #expect(child.count() == 2 and child[0] == 2 and child[1] == 3) or return;
+    #expect(child[0..<1][0] == 2 and child[1..<2][0] == 3) or return;
+    #expect(window[2..<2].is_empty() and child[2..<2].is_empty()) or return;
+    let readonly: []Int = window;
+    #expect(readonly[0..<2].count() == 2 and readonly[0..<2][1] == 2) or return;
+
+    let frozen = [10, 20, 30, 20].to_frozen_list();
+    #expect(frozen.find(20, from = 2) == Option[Int].Some(3)) or return;
+    #expect(frozen.find_last(20) == Option[Int].Some(3)) or return;
+    #expect(frozen.find(99).is_none()) or return;
+    return pass();
+};
+
+let mutable g_slice_bomb_armed: Bool = true;
+type mutable ContainerSliceBomb(owner: List[ContainerSliceBomb], id: Int);
+
+given ContainerSliceBomb: Drop {
+    drop(self): Void = {
+        if g_slice_bomb_armed and self.id > 0 then {
+            self.owner.push(ContainerSliceBomb(self.owner, self.id - 1));
+        };
+    };
+};
+
+private let drop_slice_pop(values: List[ContainerSliceBomb]): Void = {
+    let value = values.pop();
+    let _ = value;
+};
+
+private let drop_slice_take(values: List[ContainerSliceBomb]): Void = {
+    let value = values.take_at(0);
+    let _ = value;
+};
+
+#test()
+let slice_detachment_allows_drop_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    g_slice_bomb_armed = true;
+    let values = List[ContainerSliceBomb].new();
+    values.push(ContainerSliceBomb(values, 2));
+    values.push(ContainerSliceBomb(values, 2));
+    values.push(ContainerSliceBomb(values, 2));
+    values.remove_at(1);
+    #expect(values.count() == 3) or return;
+    drop_slice_pop(values);
+    #expect(values.count() == 3) or return;
+    drop_slice_take(values);
+    #expect(values.count() == 3) or return;
+    g_slice_bomb_armed = false;
+    values.clear();
+    #expect(values.is_empty()) or return;
+    return pass();
+};
+
+#test()
+let slice_for_iteration_retains_values(t: Test): Result[Void] = {
+    let _ = t;
+    let values = ["A0", "A1", "A2", "A3"];
+    let mutable kept = 0;
+    for value in values then {
+        values.remove_at(0);
+        let junk = "X" + kept.to_string();
+        #expect(value.count() == 2 and value[0] == 65) or return;
+        let _ = junk.count();
+        kept += 1;
+    };
+    #expect(kept >= 1) or return;
+    return pass();
+};
+
+#test()
+let slice_frame_stays_non_dangling(t: Test): Result[Void] = {
+    let _ = t;
+    let source = ByteBuffer.from_string("abcdefghij");
+    let reader = BufReader[ByteBuffer].new(source, capacity = 4);
+    let frame = reader.read_frame().unwrap();
+    #expect(frame.count() == 4 and frame[0] == 97) or return;
+    for i in 0..<5 then {
+        let _ = reader.read_byte();
+    };
+    let mutable total = 0;
+    for value in frame then {
+        total += Int(value);
+    };
+    #expect(frame.count() == 4 and total > 0) or return;
+    let second = reader.read_frame().unwrap();
+    #expect(second.count() >= 0 and frame.count() == 4) or return;
+    return pass();
+};
+
+type mutable ContainerSliceEqProbe(id: Int, view: []mutable ContainerSliceEqProbe);
+
+private let empty_probe_window(): []mutable ContainerSliceEqProbe =
+    List[ContainerSliceEqProbe].new().into_slice();
+
+given ContainerSliceEqProbe: Eq {
+    equals(self, other: ContainerSliceEqProbe): Bool = {
+        let view = if self.view.count() > 0 then self.view else other.view;
+        if view.count() > 0 then {
+            view[0] = ContainerSliceEqProbe(111, empty_probe_window());
+        };
+        let junk = ContainerSliceEqProbe(222, empty_probe_window());
+        let result = self.id == other.id;
+        let _ = junk.id;
+        return result;
+    };
+};
+
+#test()
+let slice_callbacks_retain_elements(t: Test): Result[Void] = {
+    let _ = t;
+    let owner = List[ContainerSliceEqProbe].new();
+    owner.push(ContainerSliceEqProbe(5, empty_probe_window()));
+    owner.push(ContainerSliceEqProbe(7, empty_probe_window()));
+    let window = owner.into_slice();
+    #expect(window.contains(ContainerSliceEqProbe(5, window[0..<1]))) or return;
+    #expect(not window.contains(ContainerSliceEqProbe(9, window[1..<2]))) or return;
+    return pass();
+};
+
+#test()
+let slice_authorized_window_writes(t: Test): Result[Void] = {
+    let _ = t;
+    let empty = List[UInt8].new();
+    empty.push(1);
+    #expect(empty.count() == 1) or return;
+    let values = [UInt8(1), UInt8(2), UInt8(3)];
+    let inner_count = Cell[Int](0);
+    let count = values.borrow_slice((outer) => {
+        outer[0] = 10;
+        inner_count.value = values.borrow_slice((inner) => {
+            inner[1] = 20;
+            inner.count()
+        });
+        outer.count()
+    });
+    #expect(inner_count.value == 3) or return;
+    #expect(count == 3 and values == [UInt8(10), UInt8(20), UInt8(3)]) or return;
+    let mutable seen = 0;
+    for value in values then {
+        seen += 1;
+        if seen == 1 then {
+            values.push(99);
+        };
+        let _ = value;
+    };
+    #expect(values.count() == 4) or return;
+    #expect(List[UInt8].new().into_slice().is_empty()) or return;
+    return pass();
+};
+
+#test()
+let slice_sort_and_map_window_writes(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[Int].new();
+    for i in 0..<40 then {
+        values.push(40 - i);
+    };
+    values.borrow_slice((window) => {
+        window[0] = 99;
+    });
+    values.sort_by((value) => value);
+    for value in values then {
+        #expect(value >= 1 and value <= 99) or return;
+    };
+
+    let mapped_source = [1, 2];
+    let mapped = mapped_source.borrow_slice((window) => {
+        mapped_source.map((value) => {
+            window[0] = 7;
+            value + 1
+        })
+    });
+    #expect(mapped == [2, 3]) or return;
+    #expect(mapped_source[0] == 7) or return;
+    return pass();
+};
+
+private let read_only_count[T: Any](values: []T): Int = values.count();
+
+#test()
+let mutable_slice_narrows_to_readonly(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1, 2].into_slice();
+    #expect(read_only_count(values) == 2) or return;
+    let random = DefaultRandomSource.from_seed(1, 2, 3, 4);
+    #expect(random.choose(values).is_some()) or return;
+    #expect(random.sample(values, 2).unwrap().count() == 2) or return;
     return pass();
 };

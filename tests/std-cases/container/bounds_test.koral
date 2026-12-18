@@ -1,0 +1,846 @@
+using "std" { ... };
+using "std/testing" { ... };
+
+type mutable BoundsDequeEq(home: Deque[BoundsDequeEq], value: Int);
+type mutable BoundsDequeIndexDrop(home: Deque[BoundsDequeIndexDrop]);
+type mutable BoundsDequePlace(home: Deque[BoundsDequePlace], mutable value: Int);
+type mutable BoundsDequeRetainDrop(home: Deque[BoundsDequeRetainDrop], id: Int);
+
+given BoundsDequeEq: Eq {
+    equals(self, other: BoundsDequeEq): Bool = {
+        self.home.push_back(BoundsDequeEq(self.home, other.value + 1));
+        return self.value == other.value;
+    };
+};
+
+given BoundsDequeIndexDrop: Drop {
+    drop(self): Void = {
+        let _ = self.home.get(0);
+    };
+};
+
+given BoundsDequePlace: Eq {
+    equals(self, other: BoundsDequePlace): Bool = {
+        self.home[0].value = other.value + 1;
+        return self.value == other.value;
+    };
+};
+
+given BoundsDequeRetainDrop: Drop {
+    drop(self): Void = {
+        let iter = self.home.iterator();
+        let _ = iter.next();
+    };
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push_back")
+let deque_equality_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let queue = Deque[BoundsDequeEq].new();
+    queue.push_back(BoundsDequeEq(queue, 1));
+    let _ = queue.contains(BoundsDequeEq(queue, 1));
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: get")
+let deque_index_set_drop_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let queue = Deque[BoundsDequeIndexDrop].new();
+    queue.push_back(BoundsDequeIndexDrop(queue));
+    queue[0] = BoundsDequeIndexDrop(queue);
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push_back")
+let deque_retain_lock(t: Test): Result[Void] = {
+    let _ = t;
+    let queue = Deque[Int].new();
+    queue.push_back(1);
+    queue.retain((value) => {
+        queue.push_back(2);
+        return true;
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: __index_slot")
+let deque_place_callback_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let queue = Deque[BoundsDequePlace].new();
+    queue.push_back(BoundsDequePlace(queue, 1));
+    let _ = queue.contains(BoundsDequePlace(queue, 1));
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: deque iterator next")
+let deque_retain_drop_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let queue = Deque[BoundsDequeRetainDrop].new();
+    queue.push_back(BoundsDequeRetainDrop(queue, 1));
+    queue.push_front(BoundsDequeRetainDrop(queue, 2));
+    queue.retain((value) => value.id != 2);
+    return never();
+};
+
+type mutable BoundsDictClearDrop(home: Dict[Int, BoundsDictClearDrop]);
+type mutable BoundsDictEq(home: Dict[BoundsDictEq, Int], value: Int);
+type mutable BoundsDictHash(home: Dict[BoundsDictHash, Int], value: Int);
+type mutable BoundsDictIndexDrop(home: Dict[Int, BoundsDictIndexDrop]);
+type mutable BoundsDictRemoveDrop(home: Dict[BoundsDictRemoveDrop, Int], id: Int);
+type mutable BoundsDictRetainDrop(home: Dict[Int, BoundsDictRetainDrop], id: Int);
+
+given BoundsDictClearDrop: Drop {
+    drop(self): Void = {
+        let _ = self.home.get(1);
+    };
+};
+
+given BoundsDictEq: Eq {
+    equals(self, other: BoundsDictEq): Bool = {
+        let _ = self.home.remove(other);
+        return self.value == other.value;
+    };
+};
+
+given BoundsDictEq: Hash {
+    hash(self): UInt = UInt(self.value);
+};
+
+given BoundsDictHash: Eq {
+    equals(self, other: BoundsDictHash): Bool = self.value == other.value;
+};
+
+given BoundsDictHash: Hash {
+    hash(self): UInt = {
+        let _ = self.home.insert(BoundsDictHash(self.home, self.value + 1), 1);
+        return UInt(self.value);
+    };
+};
+
+given BoundsDictIndexDrop: Drop {
+    drop(self): Void = {
+        let _ = self.home.get(1);
+    };
+};
+
+given BoundsDictRemoveDrop: Eq {
+    equals(self, other: BoundsDictRemoveDrop): Bool = self.id == other.id;
+};
+
+given BoundsDictRemoveDrop: Hash {
+    hash(self): UInt = UInt(self.id);
+};
+
+given BoundsDictRemoveDrop: Drop {
+    drop(self): Void = {
+        let iter = self.home.iterator();
+        let _ = iter.next();
+    };
+};
+
+given BoundsDictRetainDrop: Drop {
+    drop(self): Void = {
+        let iter = self.home.iterator();
+        let _ = iter.next();
+    };
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: get")
+let dict_clear_drop_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[Int, BoundsDictClearDrop].new();
+    let _ = dict.insert(1, BoundsDictClearDrop(dict));
+    dict.clear();
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: remove")
+let dict_equality_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[BoundsDictEq, Int].new();
+    let key = BoundsDictEq(dict, 1);
+    let _ = dict.insert(key, 1);
+    let _ = dict.contains_key(BoundsDictEq(dict, 1));
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: insert")
+let dict_hash_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[BoundsDictHash, Int].new();
+    let _ = dict.insert(BoundsDictHash(dict, 1), 1);
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: get")
+let dict_index_set_drop_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[Int, BoundsDictIndexDrop].new();
+    let _ = dict.insert(1, BoundsDictIndexDrop(dict));
+    dict[1] = BoundsDictIndexDrop(dict);
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: insert")
+let dict_retain_lock(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[String, Int].new();
+    let _ = dict.insert("k", 1);
+    dict.retain((key, value) => {
+        let _ = dict.insert("side", 2);
+        return true;
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: dict iterator next")
+let dict_remove_drop_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[BoundsDictRemoveDrop, Int].new();
+    let _ = dict.insert(BoundsDictRemoveDrop(dict, 1), 42);
+    let _ = dict.remove(BoundsDictRemoveDrop(dict, 1));
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: dict iterator next")
+let dict_retain_drop_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[Int, BoundsDictRetainDrop].new();
+    let _ = dict.insert(1, BoundsDictRetainDrop(dict, 1));
+    let _ = dict.insert(2, BoundsDictRetainDrop(dict, 2));
+    dict.retain((key, value) => key != 1);
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: insert")
+let dict_update_callback_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[String, Int].new();
+    let _ = dict.insert("k", 1);
+    dict.update_or_insert("k", 0, (value) => {
+        let _ = dict.insert("side", value);
+        return value + 1;
+    });
+    return never();
+};
+
+type mutable BoundsListFillDrop(home: List[BoundsListFillDrop], id: Int);
+type mutable BoundsListTransient(home: List[BoundsListTransient]);
+type mutable BoundsListIndexDrop(home: List[BoundsListIndexDrop]);
+type mutable BoundsListRetainDrop(home: List[BoundsListRetainDrop], id: Int);
+type mutable BoundsListOrd(home: List[BoundsListOrd], value: Int);
+type mutable BoundsListUnstableOrd(home: List[BoundsListUnstableOrd], value: Int);
+
+given BoundsListFillDrop: Drop {
+    drop(self): Void = {
+        self.home.push(BoundsListFillDrop(self.home, self.id + 1));
+    };
+};
+
+given BoundsListTransient: Drop {
+    drop(self): Void = {
+        let _ = self.home.get(0);
+    };
+};
+
+given BoundsListIndexDrop: Drop {
+    drop(self): Void = {
+        let _ = self.home[0];
+    };
+};
+
+given BoundsListRetainDrop: Drop {
+    drop(self): Void = {
+        let iter = self.home.iterator();
+        let _ = iter.next();
+    };
+};
+
+given BoundsListOrd: Eq {
+    equals(self, other: BoundsListOrd): Bool = self.value == other.value;
+};
+
+given BoundsListOrd: Ord {
+    compare(self, other: BoundsListOrd): Int = {
+        self.home.push(BoundsListOrd(self.home, 99));
+        return self.value - other.value;
+    };
+};
+
+given BoundsListUnstableOrd: Eq {
+    equals(self, other: BoundsListUnstableOrd): Bool = self.value == other.value;
+};
+
+given BoundsListUnstableOrd: Ord {
+    compare(self, other: BoundsListUnstableOrd): Int = {
+        self.home.push(BoundsListUnstableOrd(self.home, 99));
+        return self.value - other.value;
+    };
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push")
+let list_fill_drop_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[BoundsListFillDrop].new(capacity = 1);
+    values.push(BoundsListFillDrop(values, 1));
+    values.fill(BoundsListFillDrop(values, 2));
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: get")
+let list_fill_drop_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[BoundsListTransient].new();
+    values.push(BoundsListTransient(values));
+    values.fill(BoundsListTransient(values));
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: __index_slot")
+let list_index_set_drop_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[BoundsListIndexDrop].new();
+    values.push(BoundsListIndexDrop(values));
+    values[0] = BoundsListIndexDrop(values);
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push")
+let list_partition_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1];
+    let _ = values.partition((value) => {
+        values.push(2);
+        return value == 1;
+    });
+    return never();
+};
+
+#test(expect_panic = "List remove_at index out of bounds")
+let list_remove_at_bounds(t: Test): Result[Void] = {
+    let _ = t;
+    [1].remove_at(5);
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: list iterator next")
+let list_retain_deleted_slot_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[BoundsListRetainDrop].new();
+    values.push(BoundsListRetainDrop(values, 1));
+    values.push(BoundsListRetainDrop(values, 2));
+    values.retain((value) => value.id != 1);
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: get")
+let list_retain_predicate_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1, 2];
+    values.retain((value) => {
+        if value == 2 then {
+            let _ = values.get(0);
+        };
+        return value != 1;
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: contains")
+let list_sort_key_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [2, 1];
+    values.sort_by((value: Int): Int => {
+        let _ = values.contains(value);
+        return value;
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push")
+let list_sort_comparator_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [2, 1];
+    values.sort_with((left, right) => {
+        values.push(0);
+        return left - right;
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push")
+let list_sort_ord_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[BoundsListOrd].new();
+    values.push(BoundsListOrd(values, 2));
+    values.push(BoundsListOrd(values, 1));
+    values.sort();
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: clone")
+let list_sort_transient_clone(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [2, 1];
+    values.sort_with((left, right) => {
+        let _ = values.clone();
+        return left - right;
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: get")
+let list_sort_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [2, 1];
+    values.sort_with((left, right) => {
+        let _ = values.get(values.count() - 1);
+        return left - right;
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push")
+let list_sort_unstable_ord_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[BoundsListUnstableOrd].new();
+    for i in 0..<16 then {
+        values.push(BoundsListUnstableOrd(values, 16 - i));
+    };
+    values.sort_unstable();
+    return never();
+};
+
+#test(expect_panic = "List take_at index out of bounds")
+let list_take_at_bounds(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = [1, 2].take_at(5);
+    return never();
+};
+
+type mutable BoundsSetAlgebra(
+    home: Set[BoundsSetAlgebra],
+    value: Int,
+    mutable armed: Bool,
+);
+type mutable BoundsSetClearDrop(home: Set[BoundsSetClearDrop], id: Int);
+type mutable BoundsSetEq(home: Set[BoundsSetEq], value: Int);
+type mutable BoundsSetRemoveDrop(home: Set[BoundsSetRemoveDrop], id: Int);
+type mutable BoundsSetRetainDrop(home: Set[BoundsSetRetainDrop], id: Int);
+
+given BoundsSetAlgebra: Eq {
+    equals(self, other: BoundsSetAlgebra): Bool = self.value == other.value;
+};
+
+given BoundsSetAlgebra: Hash {
+    hash(self): UInt = {
+        if self.armed then {
+            let _ = self.home.insert(BoundsSetAlgebra(self.home, 99, false));
+        };
+        return UInt(self.value);
+    };
+};
+
+given BoundsSetClearDrop: Eq {
+    equals(self, other: BoundsSetClearDrop): Bool = self.id == other.id;
+};
+
+given BoundsSetClearDrop: Hash {
+    hash(self): UInt = UInt(self.id);
+};
+
+given BoundsSetClearDrop: Drop {
+    drop(self): Void = {
+        let _ = self.home.contains(BoundsSetClearDrop(self.home, self.id));
+    };
+};
+
+given BoundsSetEq: Eq {
+    equals(self, other: BoundsSetEq): Bool = {
+        let _ = self.home.remove(other);
+        return self.value == other.value;
+    };
+};
+
+given BoundsSetEq: Hash {
+    hash(self): UInt = UInt(self.value);
+};
+
+given BoundsSetRemoveDrop: Eq {
+    equals(self, other: BoundsSetRemoveDrop): Bool = self.id == other.id;
+};
+
+given BoundsSetRemoveDrop: Hash {
+    hash(self): UInt = UInt(self.id);
+};
+
+given BoundsSetRemoveDrop: Drop {
+    drop(self): Void = {
+        let iter = self.home.iterator();
+        let _ = iter.next();
+    };
+};
+
+given BoundsSetRetainDrop: Eq {
+    equals(self, other: BoundsSetRetainDrop): Bool = self.id == other.id;
+};
+
+given BoundsSetRetainDrop: Hash {
+    hash(self): UInt = UInt(self.id);
+};
+
+given BoundsSetRetainDrop: Drop {
+    drop(self): Void = {
+        let _ = self.home.contains(BoundsSetRetainDrop(self.home, self.id));
+    };
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: insert")
+let set_algebra_hash_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let source = Set[BoundsSetAlgebra].new();
+    let probe = BoundsSetAlgebra(source, 1, false);
+    let _ = source.insert(probe);
+    probe.armed = true;
+    let _ = source.union(Set[BoundsSetAlgebra].new());
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: contains")
+let set_clear_drop_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let values = Set[BoundsSetClearDrop].new();
+    let _ = values.insert(BoundsSetClearDrop(values, 1));
+    values.clear();
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: remove")
+let set_equality_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let values = Set[BoundsSetEq].new();
+    let first = BoundsSetEq(values, 1);
+    let _ = values.insert(first);
+    let _ = values.contains(BoundsSetEq(values, 1));
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: insert")
+let set_retain_lock(t: Test): Result[Void] = {
+    let _ = t;
+    let values = Set[Int].new();
+    let _ = values.insert(1);
+    values.retain((value) => {
+        let _ = values.insert(2);
+        return true;
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: set iterator next")
+let set_remove_drop_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let values = Set[BoundsSetRemoveDrop].new();
+    let _ = values.insert(BoundsSetRemoveDrop(values, 1));
+    let _ = values.remove(BoundsSetRemoveDrop(values, 1));
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: contains")
+let set_retain_drop_transient_read(t: Test): Result[Void] = {
+    let _ = t;
+    let values = Set[BoundsSetRetainDrop].new();
+    let _ = values.insert(BoundsSetRetainDrop(values, 1));
+    let _ = values.insert(BoundsSetRetainDrop(values, 2));
+    values.retain((value) => value.id != 1);
+    return never();
+};
+
+type mutable BoundsContainerClearDrop(home: Dict[Int, BoundsContainerClearDrop], id: Int);
+type mutable BoundsContainerIndexDrop(home: List[BoundsContainerIndexDrop], id: Int);
+type mutable BoundsPlaceCell(mutable value: Int);
+
+given BoundsContainerClearDrop: Drop {
+    drop(self): Void = {
+        if self.id > 0 then {
+            let _ = self.home.insert(99, BoundsContainerClearDrop(self.home, self.id - 1));
+        };
+    };
+};
+
+given BoundsContainerIndexDrop: Drop {
+    drop(self): Void = {
+        self.home.push(BoundsContainerIndexDrop(self.home, self.id + 1));
+    };
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: insert")
+let container_clear_drop_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = Dict[Int, BoundsContainerClearDrop].new();
+    let _ = dict.insert(1, BoundsContainerClearDrop(dict, 2));
+    dict.clear();
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: into_frozen_dict")
+let container_freeze_during_borrow(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = ["a": 1, "b": 2];
+    dict.retain((key, value) => {
+        let _ = key;
+        let _ = value;
+        let _ = dict.into_frozen_dict();
+        return true;
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push")
+let container_index_set_drop_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[BoundsContainerIndexDrop].new();
+    values.push(BoundsContainerIndexDrop(values, 1));
+    values[0] = BoundsContainerIndexDrop(values, 2);
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: __index_slot")
+let container_nested_place_lock(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[BoundsPlaceCell].new();
+    values.push(BoundsPlaceCell(1));
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        values[0].value = 2;
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: dedup")
+let slice_borrow_blocks_dedup(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1];
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        values.dedup();
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push")
+let slice_borrow_blocks_push(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[UInt8].new();
+    values.push(1);
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        values.push(2);
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: retain")
+let slice_borrow_blocks_retain(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1];
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        values.retain((value) => value > 0);
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: sort")
+let slice_borrow_blocks_sort(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [2, 1];
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        values.sort();
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: sort_unstable")
+let slice_borrow_blocks_unstable_sort(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1];
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        values.sort_unstable();
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: swap_at")
+let slice_borrow_blocks_swap(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [1, 2];
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        values.swap_at(0, 1);
+    });
+    return never();
+};
+
+#test(expect_panic = "borrow_slice: slice escaped its borrow")
+let slice_escape_through_capture(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[UInt8].new();
+    values.push(1);
+    let _ = values.borrow_slice((window) => () => window.count());
+    return never();
+};
+
+#test(expect_panic = "borrow_slice: slice escaped its borrow")
+let slice_escape_through_container(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[UInt8].new();
+    values.push(1);
+    let holder = List[[]mutable UInt8].new();
+    values.borrow_slice((window) => {
+        holder.push(window);
+    });
+    return never();
+};
+
+#test(expect_panic = "borrow_slice: slice escaped its borrow")
+let slice_escape_through_subwindow(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [UInt8(1), UInt8(2)];
+    let holder = List[[]mutable UInt8].new();
+    values.borrow_slice((window) => {
+        holder.push(window[0..<1]);
+    });
+    return never();
+};
+
+#test(expect_panic = "borrow_slice: slice escaped its borrow")
+let zero_length_slice_still_escapes(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [UInt8(1)];
+    let holder = List[[]mutable UInt8].new();
+    values.borrow_slice((window) => {
+        holder.push(window[0..<0]);
+    });
+    return never();
+};
+
+#test(expect_panic = "slice index 5 out of bounds (len 2)")
+let slice_index_bounds(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [UInt8(1), UInt8(2)];
+    let window = values.into_slice();
+    let _ = window[5];
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push")
+let slice_lock_covers_alias(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [UInt8(1)];
+    let alias = values;
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        alias.push(2);
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: clear")
+let slice_lock_blocks_clear(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [UInt8(1)];
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        values.clear();
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push")
+let slice_sort_callback_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [3, 1, 2];
+    values.sort_by((value) => {
+        values.push(0);
+        value
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: __index_set")
+let slice_lock_blocks_index_write(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [UInt8(1), UInt8(2)];
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        values[0] = 9;
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: into_slice")
+let slice_lock_blocks_transfer(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [UInt8(1)];
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        let other = values.into_slice();
+        let _ = other.count();
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push")
+let slice_nested_lock_depth(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [UInt8(1), UInt8(2)];
+    values.borrow_slice((window) => {
+        let mapped = values.map((value) => value + 1);
+        let _ = mapped.count();
+        values.push(9);
+        let _ = window.count();
+    });
+    return never();
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: remove_at")
+let slice_lock_blocks_remove(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [UInt8(1), UInt8(2)];
+    values.borrow_slice((window) => {
+        let _ = window.count();
+        values.remove_at(0);
+    });
+    return never();
+};
+
+#test(expect_panic = "Range.resolve_span out of bounds: count 2")
+let slice_range_bounds(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [UInt8(1), UInt8(2)];
+    let window = values.into_slice();
+    let _ = window[0..<5];
+    return never();
+};
+
+type mutable BoundsSliceRetainDrop(owner: List[BoundsSliceRetainDrop], id: Int);
+
+given BoundsSliceRetainDrop: Drop {
+    drop(self): Void = {
+        self.owner.push(BoundsSliceRetainDrop(List[BoundsSliceRetainDrop].new(), 0));
+    };
+};
+
+#test(expect_panic = "collection modified during iteration or borrow: push")
+let slice_retain_drop_reentry(t: Test): Result[Void] = {
+    let _ = t;
+    let values = List[BoundsSliceRetainDrop].new();
+    values.push(BoundsSliceRetainDrop(values, 1));
+    values.push(BoundsSliceRetainDrop(values, 5));
+    values.push(BoundsSliceRetainDrop(values, 3));
+    values.retain((value) => value.id != 5);
+    return never();
+};
