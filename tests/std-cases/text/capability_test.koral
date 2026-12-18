@@ -1,0 +1,388 @@
+using "std" { ... };
+using "std/text" { ... };
+using "std/testing" { ... };
+
+private let panic_equal_alignment_for_string(): Void = {
+    let _ = "a".format("=5");
+};
+
+private let panic_sign_for_string(): Void = {
+    let _ = "a".format("-5");
+};
+
+#test()
+let text_integer_formatting(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(42.format("d") == "42") or return;
+    #expect(255.format("x") == "ff" and 255.format("X") == "FF") or return;
+    #expect(10.format("b") == "1010" and 63.format("o") == "77") or return;
+    #expect(255.format("#x") == "0xff" and 10.format("#b") == "0b1010") or return;
+    #expect(42.format("+d") == "+42" and 42.format(" d") == " 42") or return;
+    #expect(42.format("5d") == "   42") or return;
+    #expect(42.format("<5d") == "42   " and 42.format("^5d") == " 42  ") or return;
+    #expect(42.format("05d") == "00042") or return;
+    #expect(1000000.format(",d") == "1,000,000") or return;
+    #expect(1000000.format("_d") == "1_000_000") or return;
+    let u: UInt = 255;
+    #expect(u.format("x") == "ff") or return;
+    let n = 12345;
+    #expect(Int.parse(n.format("d")).unwrap() == n) or return;
+    let neg = 0 - 42;
+    #expect(neg.format("d") == "-42" and neg.format("05d") == "-0042") or return;
+    #expect(255.format("#06x") == "0x00ff") or return;
+    #expect((0 - 255).format("#06x") == "-0x0ff") or return;
+    #expect(neg.format("0=5d") == "-0042") or return;
+    #expect(305441741.format("_x") == "1234_abcd") or return;
+    return pass();
+};
+
+#test()
+let text_float_formatting(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(3.14159.format("f").starts_with("3.1415")) or return;
+    #expect(3.14159.format(".2f") == "3.14") or return;
+    #expect(1500.0.format(".2e") == "1.50e+03") or return;
+    #expect(1500.0.format(".2E") == "1.50E+03") or return;
+    #expect(0.125.format(".1%") == "12.5%") or return;
+    let nan = Float64.nan();
+    let inf = Float64.inf();
+    #expect(nan.format("f") == "nan" and inf.format("f") == "inf") or return;
+    #expect((0.0 - inf).format("f") == "-inf") or return;
+    #expect(3.14.format("10.2f") == "      3.14") or return;
+    #expect(3.14.format("+.2f") == "+3.14") or return;
+    let f32: Float32 = 2.5;
+    #expect(f32.format(".1f") == "2.5") or return;
+    #expect(2.5.format(".0f") == "2") or return;
+    #expect(2.675.format(".2f") == "2.67") or return;
+    #expect(1500.0.format(".2g") == "1.5e+03") or return;
+    #expect(0.0001234.format(".2g") == "0.00012") or return;
+    #expect(inf.format("F") == "INF" and nan.format("F") == "NAN") or return;
+    return pass();
+};
+
+#test()
+let text_integer_parsing(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(Int.parse("42").unwrap() == 42) or return;
+    #expect(Int.parse("-123").unwrap() == -123) or return;
+    #expect(Int.parse("0").unwrap() == 0) or return;
+    #expect(Int.parse("  99  ").unwrap() == 99) or return;
+    #expect(Int.parse("1_000").unwrap() == 1000) or return;
+    #expect(Int.parse_radix("1010", 2).unwrap() == 10) or return;
+    #expect(Int.parse_radix("77", 8).unwrap() == 63) or return;
+    #expect(Int.parse_radix("ff", 16).unwrap() == 255) or return;
+    #expect(Int.parse_radix("0xFF", 16).unwrap() == 255) or return;
+    #expect(Int.parse("").is_error()) or return;
+    #expect(Int.parse("12abc").is_error()) or return;
+    #expect(Int.parse_radix("10", 1).is_error()) or return;
+    #expect(UInt.parse("255").unwrap() == 255) or return;
+    #expect(UInt.parse("-1").is_error()) or return;
+    #expect(Int8.parse("127").unwrap() == 127) or return;
+    #expect(UInt8.parse("255").unwrap() == 255) or return;
+    return pass();
+};
+
+#test()
+let text_float_parsing(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(Float64.parse("3.14").unwrap() == 3.14) or return;
+    #expect(Float64.parse("-2.5").unwrap() == -2.5) or return;
+    #expect(Float64.parse("1.5e2").unwrap() == 150.0) or return;
+    #expect(Float64.parse("NaN").unwrap().is_nan()) or return;
+    #expect(Float64.parse("Inf").unwrap().is_inf()) or return;
+    let neg_inf = Float64.parse("-Inf").unwrap();
+    #expect(neg_inf.is_inf() and neg_inf.is_sign_negative()) or return;
+    #expect(Float64.parse(".5").unwrap() == 0.5) or return;
+    #expect(Float64.parse("").is_error()) or return;
+    #expect(Float64.parse("3.14abc").is_error()) or return;
+    #expect(Float32.parse("2.5").unwrap() == Float32(2.5)) or return;
+    return pass();
+};
+
+#test()
+let text_float_special_parsing(t: Test): Result[Void] = {
+    let _ = t;
+    let plus_inf = Float64.parse("+inf").unwrap();
+    #expect(plus_inf.is_inf() and not plus_inf.is_sign_negative()) or return;
+    #expect(Float64.parse("+NaN").unwrap().is_nan()) or return;
+    #expect(Float64.parse("nan").unwrap().is_nan()) or return;
+    #expect(Float64.parse("inf").unwrap().is_inf()) or return;
+    let mixed = Float64.parse("iNfInItY").unwrap();
+    #expect(mixed.is_inf() and not mixed.is_sign_negative()) or return;
+    let neg_inf = Float64.parse("-Infinity").unwrap();
+    #expect(neg_inf.is_inf() and neg_inf.is_sign_negative()) or return;
+    let neg_nan = Float64.parse("-nan").unwrap();
+    #expect(neg_nan.is_nan() and neg_nan.is_sign_negative()) or return;
+    return pass();
+};
+
+#test()
+let text_float_correct_rounding(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(Float64.parse("0.3").unwrap().to_bits() == (0.3).to_bits()) or return;
+    #expect(Float64.parse("3.14").unwrap().to_bits() == (3.14).to_bits()) or return;
+    #expect(Float64.parse("2.675").unwrap().to_bits() == (2.675).to_bits()) or return;
+    let neg_zero = Float64.parse("-0.0").unwrap();
+    #expect(neg_zero.is_sign_negative() and neg_zero == 0.0) or return;
+    let huge_pos = Float64.parse("1e400").unwrap();
+    #expect(huge_pos.is_inf() and not huge_pos.is_sign_negative()) or return;
+    let huge_neg = Float64.parse("-1e-400").unwrap();
+    #expect(huge_neg == 0.0 and huge_neg.is_sign_negative()) or return;
+    return pass();
+};
+
+#test()
+let text_integer_range_parsing(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(Int.parse("-9223372036854775808").unwrap() == Int.min_value()) or return;
+    #expect(Int.parse("9223372036854775807").unwrap() == Int.max_value()) or return;
+    #expect(Int.parse("9223372036854775808").is_error()) or return;
+    #expect(Int.parse("-9223372036854775809").is_error()) or return;
+    #expect(
+        Int.parse_radix("-8000000000000000", 16).unwrap() == Int.min_value(),
+    ) or return;
+    #expect(UInt.parse("18446744073709551615").unwrap() == UInt.max_value()) or return;
+    #expect(UInt.parse("18446744073709551616").is_error()) or return;
+    #expect(Int8.parse("-128").unwrap() == -128) or return;
+    return pass();
+};
+
+#test()
+let text_integer_underscore_parsing(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(Int.parse("1_000").unwrap() == 1000) or return;
+    #expect(Int.parse("1_2_3").unwrap() == 123) or return;
+    #expect(Int.parse_radix("0x_1F", 16).unwrap() == 31) or return;
+    #expect(Int.parse_radix("-0x_1F", 16).unwrap() == -31) or return;
+    #expect(Int.parse_radix("0b_101", 2).unwrap() == 5) or return;
+    #expect(UInt.parse_radix("0o_77", 8).unwrap() == 63) or return;
+    #expect(Int.parse("1_").is_error()) or return;
+    #expect(Int.parse("1__2").is_error()) or return;
+    #expect(Int.parse("_1").is_error()) or return;
+    #expect(Int.parse_radix("0x_", 16).is_error()) or return;
+    #expect(Int.parse_radix("0x__1", 16).is_error()) or return;
+    #expect(UInt.parse("1_").is_error()) or return;
+    #expect(UInt.parse("1__2").is_error()) or return;
+    #expect(UInt.parse("1_0").unwrap() == 10) or return;
+    return pass();
+};
+
+#test()
+let text_minimum_integer_formatting(t: Test): Result[Void] = {
+    let _ = t;
+    let min = Int.min_value();
+    #expect(min.format("d") == "-9223372036854775808") or return;
+    #expect(min.format("x") == "-8000000000000000") or return;
+    #expect(Int.parse(min.format("d")).unwrap() == min) or return;
+    #expect((0 - 42).format("d") == "-42") or return;
+    #expect(Int.max_value().format("d") == "9223372036854775807") or return;
+    return pass();
+};
+
+#test()
+let text_multibyte_fill_formatting(t: Test): Result[Void] = {
+    let _ = t;
+    #expect("ab".format("·>5") == "···ab") or return;
+    #expect(42.format("·>5") == "···42") or return;
+    #expect("ab".format("·^6") == "··ab··") or return;
+    #expect("ab".format("*>5") == "***ab") or return;
+    return pass();
+};
+
+#test()
+let text_zero_padding_alignment(t: Test): Result[Void] = {
+    let _ = t;
+    #expect((0 - 42).format("08") == "-0000042") or return;
+    #expect((0 - 42).format(">08") == "00000-42") or return;
+    #expect(42.format("<08") == "42000000") or return;
+    #expect(42.format("*<08") == "42******") or return;
+    #expect(42.format("^08") == "00042000") or return;
+    return pass();
+};
+
+#test()
+let text_string_rune_width(t: Test): Result[Void] = {
+    let _ = t;
+    #expect("你好".format("5") == "你好   ") or return;
+    #expect("ab".format("5") == "ab   ") or return;
+    #expect("你好".format("·>5") == "···你好") or return;
+    #expect("你好世界".format("3.2") == "你好 ") or return;
+    #expect("".format("3") == "   ") or return;
+    return pass();
+};
+
+#test()
+let text_string_rune_precision(t: Test): Result[Void] = {
+    let _ = t;
+    #expect("你好".format(".1") == "你") or return;
+    #expect("你好".format(".2") == "你好") or return;
+    #expect("你好".format(".3") == "你好") or return;
+    #expect("你好".format(".0") == "") or return;
+    #expect("abcdef".format(".3") == "abc") or return;
+    return pass();
+};
+
+#test()
+let text_regex_capabilities(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(Regex.compile("\\d+").is_ok()) or return;
+    #expect(Regex.compile("(").is_error()) or return;
+    #expect(Regex.compile("[").is_error()) or return;
+    #expect(Regex.compile("*").is_error()) or return;
+
+    let email = Regex.compile("(\\w+)@(\\w+)").unwrap();
+    #expect(email.pattern() == "(\\w+)@(\\w+)" and email.group_count() == 2) or return;
+    #expect(Regex.compile("\\d+").unwrap().matches("abc123")) or return;
+    #expect(not Regex.compile("\\d+").unwrap().matches("abcdef")) or return;
+    let digits_match = Regex.compile("\\d+").unwrap().find("abc123def").unwrap();
+    #expect(
+        digits_match.start() == 3 and
+        digits_match.end() == 6 and
+        digits_match.text() == "123",
+    ) or return;
+
+    let letters = Regex.compile("a").unwrap();
+    let mutable letter_count = 0;
+    for match in letters.find_all("aaa") then {
+        let _ = match;
+        letter_count += 1;
+    };
+    #expect(letter_count == 3) or return;
+
+    let captures = email.captures("user@host").unwrap();
+    #expect(captures.text() == "user@host") or return;
+    #expect(captures.group(1).unwrap().text() == "user") or return;
+    #expect(captures.group(2).unwrap().text() == "host") or return;
+    let replacement = Regex.compile("\\d+").unwrap();
+    #expect(replacement.replace("a1b2c3", with = "X") == "aXb2c3") or return;
+    #expect(replacement.replace_all("a1b2c3", with = "X") == "aXbXcX") or return;
+    #expect(
+        Regex.compile("(\\w+) (\\w+)").unwrap()
+            .replace("hello world", with = "$2 $1") == "world hello",
+    ) or return;
+    #expect(Regex.compile("x").unwrap().replace("x", with = "$$100") == "$100") or return;
+
+    let mutable parts = Regex.compile(",").unwrap().split("a,b,,c").iterator();
+    #expect(parts.next() == Option[String].Some("a")) or return;
+    #expect(parts.next() == Option[String].Some("b")) or return;
+    #expect(parts.next() == Option[String].Some("")) or return;
+    #expect(parts.next() == Option[String].Some("c")) or return;
+    #expect(parts.next().is_none()) or return;
+    #expect(Regex.compile("(?i)hello").unwrap().matches("HELLO")) or return;
+    #expect(Regex.compile("(?m)^line").unwrap().matches("first\nline two")) or return;
+    #expect(
+        Regex.compile("(?im)^hello").unwrap().matches("first\nHELLO world"),
+    ) or return;
+    let empty = Regex.compile("").unwrap();
+    #expect(empty.matches("anything") and empty.matches("")) or return;
+    let mutable empty_count = 0;
+    for match in empty.find_all("ab") then {
+        let _ = match;
+        empty_count += 1;
+        if empty_count > 10 then {
+            break;
+        };
+    };
+    #expect(empty_count <= 10) or return;
+
+    let missing = Regex.compile("xyz").unwrap();
+    #expect(missing.replace("hello", with = "X") == "hello") or return;
+    let mutable no_parts = missing.split("hello").iterator();
+    #expect(no_parts.next() == Option[String].Some("hello")) or return;
+    #expect(no_parts.next().is_none()) or return;
+    let three = Regex.compile("(a)(b)(c)").unwrap();
+    #expect(three.captures("abc").unwrap().group_count() == three.group_count()) or return;
+    let group_zero = Regex.compile("\\d+").unwrap().captures("abc123def").unwrap();
+    #expect(group_zero.group(0).unwrap().text() == group_zero.text()) or return;
+    return pass();
+};
+
+#test()
+let text_regex_group_api(t: Test): Result[Void] = {
+    let _ = t;
+    let regex = Regex.compile("(\\w+)@(\\w+)").unwrap();
+    let captures = regex.captures("user@host").unwrap();
+    #expect(captures.group(0).unwrap().text() == "user@host") or return;
+    #expect(captures.group(1).unwrap().text() == "user") or return;
+    #expect(captures.group(1).unwrap().start() == 0) or return;
+    #expect(captures.group(1).unwrap().end() == 4) or return;
+    #expect(captures.group(2).unwrap().start() == 5) or return;
+    #expect(captures.group(3).is_none()) or return;
+    #expect(regex.group_count() == 2 and captures.group_count() == 2) or return;
+
+    let named = Regex.compile("(?P<word>\\w+)!(?<num>\\d+)").unwrap();
+    let named_captures = named.captures("hi!42").unwrap();
+    #expect(named_captures.named_group("word").unwrap().text() == "hi") or return;
+    #expect(named_captures.named_group("num").unwrap().text() == "42") or return;
+    #expect(named_captures.named_group("missing").is_none()) or return;
+    #expect(named.group_name(1) == Option[String].Some("word")) or return;
+    #expect(named.named_group_index("num") == Option[Int].Some(2)) or return;
+    #expect(regex.find("a user@host", from = 2).unwrap().text() == "user@host") or return;
+    #expect(regex.find("a user@host").unwrap().start() == 2) or return;
+    #expect(
+        regex.captures("x user@host", from = 2).unwrap()
+            .group(1).unwrap().text() == "user",
+    ) or return;
+
+    let digits = Regex.compile("\\d+").unwrap();
+    #expect(
+        digits.replace_fn(
+            "a12b345",
+            with = (capture: Captures) => capture.text() + "!",
+        ) == "a12!b345",
+    ) or return;
+    #expect(
+        digits.replace_all_fn(
+            "a12b345",
+            with = (capture: Captures) => "<" + capture.text() + ">",
+        ) == "a<12>b<345>",
+    ) or return;
+    let literal = Regex.compile(Regex.escape("a.b*c")).unwrap();
+    #expect(literal.matches("a.b*c")) or return;
+    #expect(not literal.matches("aXbYc")) or return;
+    return pass();
+};
+
+#test()
+let text_regex_replace_templates(t: Test): Result[Void] = {
+    let _ = t;
+    let pair = Regex.compile("(a)(b)").unwrap();
+    #expect(pair.replace("ab", with = "$2$1") == "ba") or return;
+    #expect(pair.replace("ab", with = "[$0]") == "[ab]") or return;
+    #expect(pair.replace("ab", with = "$$") == "$") or return;
+    #expect(pair.replace("ab", with = "$9") == "") or return;
+    #expect(pair.replace("ab", with = "$12") == "a2") or return;
+    #expect(pair.replace("ab", with = "${1}2") == "a2") or return;
+    #expect(pair.replace("ab", with = "${12}") == "") or return;
+
+    let eleven = Regex.compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)").unwrap();
+    #expect(
+        eleven.replace("abcdefghijk", with = "${10}${11}") == "jk",
+    ) or return;
+    let named = Regex.compile("(?P<word>\\w+)!(?<num>\\d+)").unwrap();
+    #expect(named.replace("hi!42", with = "$num-$word") == "42-hi") or return;
+    #expect(named.replace("hi!42", with = "${word}${num}") == "hi42") or return;
+    #expect(named.replace("hi!42", with = "$missing") == "") or return;
+    #expect(named.replace("hi!42", with = "x$0y") == "xhi!42y") or return;
+    let all = Regex.compile("(\\w)(\\d)").unwrap();
+    #expect(all.replace_all("a1 b2", with = "$2$1") == "1a 2b") or return;
+    #expect(pair.replace("ab", with = "${}") == "${}") or return;
+    #expect(pair.replace("ab", with = "x${1") == "x${1") or return;
+    #expect(pair.replace("ab", with = "$") == "$") or return;
+    #expect(pair.replace("ab", with = "$-") == "$-") or return;
+    return pass();
+};
+
+#test(expect_panic = "'=' alignment not allowed in string format specifier")
+let text_string_equal_alignment_panic(t: Test): Result[Void] = {
+    let _ = t;
+    panic_equal_alignment_for_string();
+    return never();
+};
+
+#test(expect_panic = "sign not allowed for string format")
+let text_string_sign_panic(t: Test): Result[Void] = {
+    let _ = t;
+    panic_sign_for_string();
+    return never();
+};
