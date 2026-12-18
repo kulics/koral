@@ -1,0 +1,585 @@
+using "std" { ... };
+using "std/io" { Reader, ReaderAt, Seeker, SeekOrigin, SystemError, Writer };
+using "std/os" { ... };
+using "std/testing" { ... };
+using "std/time" { DateTime };
+
+#test(timeout = 20s)
+let filesystem_directories(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+
+    let single = root.join("single");
+    create_dir(single) or return;
+    #expect(path_exists(single)) or return;
+    #expect(file_info(single).unwrap().is_dir()) or return;
+    remove_dir(single) or return;
+    #expect(not path_exists(single)) or return;
+
+    let nested = root.join("a/b/c");
+    create_dir_all(nested) or return;
+    #expect(file_info(nested).unwrap().is_dir()) or return;
+    #expect(file_info(root.join("a/b")).unwrap().is_dir()) or return;
+    #expect(file_info(root.join("a")).unwrap().is_dir()) or return;
+    remove_dir_all(root.join("a")) or return;
+    #expect(not path_exists(root.join("a"))) or return;
+
+    let entries_dir = root.join("readdir");
+    create_dir(entries_dir) or return;
+    write_text_file(entries_dir.join("file1.txt"), content = "a") or return;
+    write_text_file(entries_dir.join("file2.txt"), content = "b") or return;
+    create_dir(entries_dir.join("subdir")) or return;
+
+    let mutable entries = List[DirEntry].new();
+    let view = read_dir(entries_dir).unwrap();
+    let iterator = read_dir(entries_dir).unwrap().iterator();
+    while iterator.next() is .Some(entry) then {
+        entries.push(entry);
+    };
+    #expect(entries.count() == 3) or return;
+
+    let mutable first_pass = List[String].new();
+    for entry in view then {
+        first_pass.push(entry.name());
+    };
+    let mutable second_pass = List[String].new();
+    for entry in view then {
+        second_pass.push(entry.name());
+    };
+    #expect(first_pass.count() == 3 and second_pass.count() == 3) or return;
+
+    let mutable found_file = false;
+    let mutable found_dir = false;
+    for entry in entries then {
+        if entry.name() == "file1.txt" then {
+            #expect(entry.is_file() and not entry.is_dir()) or return;
+            #expect(entry.file_type().to_string() == "file") or return;
+            #expect(entry.path().to_string().contains("readdir")) or return;
+            found_file = true;
+        };
+        if entry.name() == "subdir" then {
+            #expect(entry.is_dir() and not entry.is_file()) or return;
+            found_dir = true;
+        };
+    };
+    #expect(found_file and found_dir) or return;
+    #expect(entries[0].to_string().contains("DirEntry(")) or return;
+
+    let generated = create_temp_dir(root, prefix = "generated_") or return;
+    t.cleanup(() => remove_dir_all(generated));
+    #expect(file_info(generated).unwrap().is_dir()) or return;
+    #expect(generated.to_string().contains("generated_")) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let filesystem_copy_directory(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    let source = root.join("src");
+    let destination = root.join("dst");
+    create_dir_all(source.join("sub/deep")) or return;
+    create_dir(source.join("empty")) or return;
+    write_text_file(source.join("a.txt"), content = "alpha") or return;
+    write_text_file(source.join("sub/b.txt"), content = "beta") or return;
+    write_text_file(source.join("sub/deep/c.txt"), content = "gamma") or return;
+
+    copy_dir(source, to = destination) or return;
+    #expect(read_text_file(destination.join("a.txt")).unwrap() == "alpha") or return;
+    #expect(read_text_file(destination.join("sub/b.txt")).unwrap() == "beta") or return;
+    #expect(
+        read_text_file(destination.join("sub/deep/c.txt")).unwrap() == "gamma",
+    ) or return;
+    #expect(file_info(destination.join("empty")).unwrap().is_dir()) or return;
+
+    when copy_dir(source, to = destination) in {
+        .Ok(_) then return fail("copy_dir must reject an existing destination"),
+        .Error(error) then #expect(
+            error.message().contains("destination already exists"),
+        ) or return,
+    };
+    #expect(copy_dir(root.join("missing"), to = root.join("other")).is_error()) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let filesystem_file_handle_io(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    let path = root.join("write_test.txt");
+
+    let writer = open_file(path, OpenMode.Write()) or return;
+    #expect(writer.write(from = "hello file".as_bytes()).unwrap() == 10) or return;
+
+    let reader = open_file(path, OpenMode.Read()) or return;
+    let mutable buffer = make_bytes(64);
+    let count = reader.read(into = buffer).unwrap();
+    #expect(count == 10) or return;
+    #expect(String.from_bytes(buffer[0..<count]).unwrap() == "hello file") or return;
+
+    #expect(reader.seek(SeekOrigin.Start(6)).unwrap() == 6) or return;
+    let mutable tail = make_bytes(64);
+    let tail_count = reader.read(into = tail).unwrap();
+    #expect(String.from_bytes(tail[0..<tail_count]).unwrap() == "file") or return;
+    #expect(reader.seek(SeekOrigin.Start(0)).unwrap() == 0) or return;
+    let mutable full = make_bytes(64);
+    let full_count = reader.read(into = full).unwrap();
+    #expect(String.from_bytes(full[0..<full_count]).unwrap() == "hello file") or return;
+
+    let append_path = root.join("append_test.txt");
+    write_text_file(append_path, content = "first") or return;
+    let appender = open_file(append_path, OpenMode.Append()) or return;
+    #expect(appender.write(from = "_second".as_bytes()).unwrap() == 7) or return;
+    #expect(read_text_file(append_path).unwrap() == "first_second") or return;
+
+    let info_path = root.join("info_test.txt");
+    write_text_file(info_path, content = "12345") or return;
+    let info_file = open_file(info_path, OpenMode.Read()) or return;
+    let info = info_file.info().unwrap();
+    #expect(info.file_size() == 5 and info.is_file() and not info.is_dir()) or return;
+    #expect(info_file.path().to_string().contains("info_test.txt")) or return;
+    return pass();
+};
+
+#test()
+let filesystem_file_type_and_permissions(t: Test): Result[Void] = {
+    let _ = t;
+    let file_type = FileType.RegularFile();
+    let directory_type = FileType.Directory();
+    let symlink_type = FileType.Symlink();
+    let other_type = FileType.Other();
+
+    #expect(
+        file_type.is_file()
+        and not file_type.is_dir()
+        and not file_type.is_symlink(),
+    ) or return;
+    #expect(
+        directory_type.is_dir()
+        and not directory_type.is_file()
+        and not directory_type.is_symlink(),
+    ) or return;
+    #expect(
+        symlink_type.is_symlink()
+        and not symlink_type.is_file()
+        and not symlink_type.is_dir(),
+    ) or return;
+    #expect(not other_type.is_file() and not other_type.is_dir()) or return;
+    #expect(not other_type.is_symlink()) or return;
+    #expect(file_type.to_string() == "file") or return;
+    #expect(directory_type.to_string() == "directory") or return;
+    #expect(symlink_type.to_string() == "symlink") or return;
+    #expect(other_type.to_string() == "other") or return;
+
+    let none = Permission.from_mode(UInt32(0));
+    let executable = Permission.from_mode(UInt32(493));
+    let read_write = Permission.from_mode(UInt32(420));
+    let read_only = Permission.from_mode(UInt32(292));
+    let all = Permission.from_mode(UInt32(511));
+    #expect(none.mode() == UInt32(0)) or return;
+    #expect(executable.mode() == UInt32(493)) or return;
+    #expect(read_write.mode() == UInt32(420)) or return;
+    #expect(read_only.mode() == UInt32(292)) or return;
+    #expect(all.mode() == UInt32(511)) or return;
+    #expect(Permission.from_mode(UInt32(1023)).mode() == UInt32(511)) or return;
+
+    #expect(
+        executable.has_owner_read()
+        and executable.has_owner_write()
+        and executable.has_owner_exec()
+        and executable.has_group_read()
+        and not executable.has_group_write()
+        and executable.has_group_exec()
+        and executable.has_other_read()
+        and not executable.has_other_write()
+        and executable.has_other_exec(),
+    ) or return;
+    #expect(
+        read_write.has_owner_read()
+        and read_write.has_owner_write()
+        and not read_write.has_owner_exec()
+        and read_write.has_group_read()
+        and not read_write.has_group_write()
+        and not read_write.has_group_exec()
+        and read_write.has_other_read()
+        and not read_write.has_other_write()
+        and not read_write.has_other_exec(),
+    ) or return;
+    #expect(
+        not none.has_owner_read()
+        and not none.has_owner_write()
+        and not none.has_owner_exec()
+        and not none.has_group_read()
+        and not none.has_group_write()
+        and not none.has_group_exec()
+        and not none.has_other_read()
+        and not none.has_other_write()
+        and not none.has_other_exec(),
+    ) or return;
+    #expect(Permission.from_mode(0o444).mode() == UInt32(292)) or return;
+    #expect(Permission.from_mode(0o644).mode() == UInt32(420)) or return;
+    #expect(Permission.from_mode(0o755).mode() == UInt32(493)) or return;
+    #expect(read_only.has_owner_read() and not read_only.has_owner_write()) or return;
+    #expect(read_write.has_owner_write()) or return;
+    #expect(executable.has_group_exec() and executable.has_other_exec()) or return;
+
+    #expect(executable.equals(Permission.from_mode(0o755))) or return;
+    #expect(read_write.equals(Permission.from_mode(0o644))) or return;
+    #expect(read_only.equals(Permission.from_mode(0o444))) or return;
+    #expect(not executable.equals(read_write)) or return;
+    #expect(executable.to_string() == "rwxr-xr-x") or return;
+    #expect(read_write.to_string() == "rw-r--r--") or return;
+    #expect(read_only.to_string() == "r--r--r--") or return;
+    #expect(none.to_string() == "---------") or return;
+    #expect(all.to_string() == "rwxrwxrwx") or return;
+    return pass();
+};
+
+#test()
+let filesystem_file_info(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    let path = root.join("info_test.txt");
+    write_text_file(path, content = "hello") or return;
+
+    let info = file_info(path).unwrap();
+    #expect(info.file_size() == 5) or return;
+    #expect(info.file_type().is_file()) or return;
+    #expect(not info.file_type().is_dir()) or return;
+    #expect(info.file_type().to_string() == "file") or return;
+    #expect(info.is_file() and not info.is_dir() and not info.is_symlink()) or return;
+    #expect(info.permissions().has_owner_read()) or return;
+    #expect(info.to_string().contains("FileInfo")) or return;
+    #expect(info.to_string().contains("size=5")) or return;
+    #expect(info.to_string().contains("type=file")) or return;
+
+    let directory_info = file_info(root).unwrap();
+    #expect(directory_info.file_type().is_dir()) or return;
+    #expect(directory_info.is_dir() and not directory_info.is_file()) or return;
+    #expect(directory_info.file_type().to_string() == "directory") or return;
+
+    when file_info(root.join("missing-system-error.txt")) in {
+        .Ok(_) then return fail("file_info must fail for a missing path"),
+        .Error(error) then {
+            if error is system_error: SystemError then {
+                #expect(system_error.kind() is .NotFound()) or return;
+                #expect(system_error.operation() == "stat path") or return;
+                #expect(system_error.subject() is .Some(_)) or return;
+            } else {
+                return fail("file_info must expose SystemError");
+            };
+        },
+    };
+    return pass();
+};
+
+#test(timeout = 20s)
+let filesystem_file_content(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    let text_path = root.join("text.txt");
+    write_text_file(text_path, content = "hello world") or return;
+    #expect(read_text_file(text_path).unwrap() == "hello world") or return;
+    append_text_file(text_path, content = " appended") or return;
+    #expect(read_text_file(text_path).unwrap() == "hello world appended") or return;
+
+    let binary_path = root.join("binary.bin");
+    let mutable bytes = List[UInt8].new();
+    bytes.push(0);
+    bytes.push(127);
+    bytes.push(255);
+    bytes.push(42);
+    write_file(binary_path, content = bytes.into_slice()) or return;
+    let read_bytes = read_file(binary_path).unwrap();
+    #expect(read_bytes.count() == 4) or return;
+    #expect(
+        read_bytes[0] == 0
+        and read_bytes[1] == 127
+        and read_bytes[2] == 255
+        and read_bytes[3] == 42,
+    ) or return;
+
+    let mutable more = List[UInt8].new();
+    more.push(99);
+    append_file(binary_path, content = more.into_slice()) or return;
+    let appended = read_file(binary_path).unwrap();
+    #expect(appended.count() == 5 and appended[4] == 99) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let filesystem_file_mutations(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    let source = root.join("src.txt");
+    let copy = root.join("dst.txt");
+    write_text_file(source, content = "copy me") or return;
+    copy_file(source, to = copy) or return;
+    #expect(read_text_file(copy).unwrap() == "copy me") or return;
+    #expect(path_exists(source)) or return;
+
+    remove_file(source) or return;
+    #expect(not path_exists(source)) or return;
+    let renamed = root.join("renamed.txt");
+    rename_path(copy, to = renamed) or return;
+    #expect(not path_exists(copy)) or return;
+    #expect(read_text_file(renamed).unwrap() == "copy me") or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let filesystem_file_queries(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    let path = root.join("query.txt");
+    write_text_file(path, content = "12345") or return;
+    #expect(path_exists(path)) or return;
+    #expect(file_info(path).unwrap().is_file()) or return;
+    #expect(not file_info(path).unwrap().is_dir()) or return;
+    #expect(file_info(path).unwrap().file_size() == 5) or return;
+    #expect(file_info(path).unwrap().file_type().to_string() == "file") or return;
+    #expect(file_info(root).unwrap().is_dir()) or return;
+
+    truncate_file(path, 3) or return;
+    #expect(read_text_file(path).unwrap() == "123") or return;
+    #expect(file_info(path).unwrap().file_size() == 3) or return;
+
+    let permission_path = root.join("perm.txt");
+    write_text_file(permission_path, content = "x") or return;
+    set_permissions(permission_path, Permission.from_mode(0o444)) or return;
+    t.cleanup(() => set_permissions(permission_path, Permission.from_mode(0o644)));
+    let permissions = file_info(permission_path).unwrap().permissions();
+    #expect(permissions.has_owner_read() and not permissions.has_owner_write()) or return;
+
+    let temporary_file = create_temp_file(root, prefix = "tmp_") or return;
+    #expect(path_exists(temporary_file.path())) or return;
+    #expect(temporary_file.path().to_string().contains("tmp_")) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let filesystem_file_times_and_copy_mode(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    let path = root.join("t.txt");
+    write_text_file(path, content = "x") or return;
+    let stamp = DateTime.from_unix_seconds(1_000_000_000);
+    set_file_times(path, accessed_time = stamp, modified_time = stamp) or return;
+    let info = file_info(path).unwrap();
+    #expect(info.modified_time().to_unix_seconds() == 1_000_000_000) or return;
+    #expect(info.accessed_time().to_unix_seconds() == 1_000_000_000) or return;
+    let later = DateTime.from_unix_seconds(1_000_000_100);
+    set_file_times(path, accessed_time = later, modified_time = later) or return;
+    #expect(
+        file_info(path).unwrap().modified_time().to_unix_seconds() == 1_000_000_100,
+    ) or return;
+
+    let source = root.join("mode_src.txt");
+    let destination = root.join("mode_dst.txt");
+    write_text_file(source, content = "hello") or return;
+    set_permissions(source, Permission.from_mode(0o444)) or return;
+    t.cleanup(() => set_permissions(source, Permission.from_mode(0o644)));
+    copy_file(source, to = destination) or return;
+    t.cleanup(() => set_permissions(destination, Permission.from_mode(0o644)));
+    #expect(file_info(destination).unwrap().permissions().mode() == 292) or return;
+    #expect(read_text_file(destination).unwrap() == "hello") or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let filesystem_positioned_io(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    let path = root.join("rw.bin");
+    let writer = open_file(path, OpenMode.Write()) or return;
+    #expect(writer.write_at(0, from = "hello".as_bytes()).unwrap() == 5) or return;
+
+    let reader = open_file(path, OpenMode.Read()) or return;
+    let mutable middle = make_bytes(3);
+    #expect(reader.read_at(1, into = middle).unwrap() == 3) or return;
+    #expect(middle[0] == 101 and middle[1] == 108 and middle[2] == 108) or return;
+    let mutable full = make_bytes(16);
+    let full_count = reader.read(into = full).unwrap();
+    #expect(full_count == 5 and full[0] == 104) or return;
+
+    let read_writer = open_file(path, OpenMode.ReadWrite()) or return;
+    #expect(read_writer.write_at(1, from = "EL".as_bytes()).unwrap() == 2) or return;
+    let mutable overwritten = make_bytes(5);
+    #expect(read_writer.read_at(0, into = overwritten).unwrap() == 5) or return;
+    #expect(
+        overwritten[0] == 104
+        and overwritten[1] == 69
+        and overwritten[2] == 76,
+    ) or return;
+    #expect(reader.read_at(Int64(0) - Int64(1), into = middle).is_error()) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let filesystem_move_path(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    let source_file = root.join("mv_src.txt");
+    let destination_file = root.join("mv_dst.txt");
+    write_text_file(source_file, content = "m") or return;
+    move_path(source_file, to = destination_file) or return;
+    #expect(not path_exists(source_file) and path_exists(destination_file)) or return;
+
+    let source_dir = root.join("mv_dir");
+    create_dir_all(source_dir.join("sub")) or return;
+    write_text_file(source_dir.join("a.txt"), content = "a") or return;
+    let destination_dir = root.join("mv_dir2");
+    move_path(source_dir, to = destination_dir) or return;
+    #expect(not path_exists(source_dir)) or return;
+    #expect(path_exists(destination_dir.join("a.txt"))) or return;
+    #expect(path_exists(destination_dir.join("sub"))) or return;
+    return pass();
+};
+
+let glob_matches(name: String, pattern: String): Bool = when Glob.compile(pattern) in {
+    .Ok(glob) then glob.matches(name),
+    .Error(_) then false,
+};
+
+#test(timeout = 20s)
+let filesystem_glob(t: Test): Result[Void] = {
+    #expect(glob_matches("abc", "abc")) or return;
+    #expect(not glob_matches("abd", "abc")) or return;
+    #expect(not glob_matches("abcd", "abc")) or return;
+    #expect(not glob_matches("ab", "abc")) or return;
+    #expect(glob_matches("", "")) or return;
+    #expect(not glob_matches("a", "")) or return;
+    #expect(glob_matches("anything", "*")) or return;
+    #expect(glob_matches("notes.txt", "*.txt")) or return;
+    #expect(glob_matches("abbbbc", "a*c")) or return;
+    #expect(glob_matches("a", "a*")) or return;
+    #expect(glob_matches("x", "?")) or return;
+    #expect(not glob_matches("xy", "?")) or return;
+    #expect(not glob_matches("", "?")) or return;
+    #expect(glob_matches("xy", "?*")) or return;
+    #expect(not glob_matches("a/b", "*")) or return;
+    #expect(not glob_matches("a/b/c", "a/*")) or return;
+    #expect(glob_matches("a/b/c", "a/*/c")) or return;
+    #expect(glob_matches("a/b/c", "a/?/c")) or return;
+    #expect(not glob_matches("a//c", "a/?/c")) or return;
+    #expect(glob_matches("b", "[abc]")) or return;
+    #expect(not glob_matches("d", "[abc]")) or return;
+    #expect(glob_matches("b", "[a-c]")) or return;
+    #expect(not glob_matches("d", "[a-c]")) or return;
+    #expect(glob_matches("d", "[!abc]")) or return;
+    #expect(not glob_matches("a", "[!abc]")) or return;
+    #expect(glob_matches("b", "[^a]")) or return;
+    #expect(glob_matches("]", "[]]")) or return;
+    #expect(glob_matches("-", "[a-]")) or return;
+    #expect(glob_matches("a", "[a-]")) or return;
+    #expect(glob_matches("x7y", "x[0-9]y")) or return;
+    #expect(glob_matches("*", "\\*")) or return;
+    #expect(not glob_matches("x", "\\*")) or return;
+    #expect(glob_matches("?", "\\?")) or return;
+    #expect(glob_matches("a?b", "a\\?b")) or return;
+    #expect(not glob_matches("a", "[abc")) or return;
+    #expect(not glob_matches("abc", "abc\\")) or return;
+
+    let root = t.temp_dir() or return;
+    create_dir_all(root.join("sub/deep")) or return;
+    write_text_file(root.join("a.txt"), content = "a") or return;
+    write_text_file(root.join("b.txt"), content = "b") or return;
+    write_text_file(root.join("c.log"), content = "c") or return;
+    write_text_file(root.join("sub/d.txt"), content = "d") or return;
+    write_text_file(root.join("sub/deep/e.txt"), content = "e") or return;
+
+    let text_paths = glob_paths(root.join("*.txt").to_string()).unwrap();
+    #expect(text_paths.count() == 2) or return;
+    #expect(text_paths[0].base_name() == "a.txt") or return;
+    #expect(text_paths[1].base_name() == "b.txt") or return;
+    let deep = glob_paths(root.join("*/deep/*.txt").to_string()).unwrap();
+    #expect(deep.count() == 1 and deep[0].base_name() == "e.txt") or return;
+    let literal = glob_paths(root.join("sub/d.txt").to_string()).unwrap();
+    #expect(literal.count() == 1 and literal[0].base_name() == "d.txt") or return;
+    let classes = glob_paths(root.join("[ab].txt").to_string()).unwrap();
+    #expect(classes.count() == 2) or return;
+    #expect(glob_paths(root.join("*.md").to_string()).unwrap().count() == 0) or return;
+    #expect(
+        glob_paths(root.join("nowhere/*.txt").to_string()).unwrap().count() == 0,
+    ) or return;
+    #expect(glob_paths(root.join("[ab").to_string()).is_error()) or return;
+
+    let compiled = Glob.compile("*.txt").unwrap();
+    #expect(compiled.pattern() == "*.txt") or return;
+    #expect(compiled.matches("notes.txt")) or return;
+    #expect(not compiled.matches("notes.md")) or return;
+    #expect(Glob.compile("[ab").is_error()) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let filesystem_walk_directory(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    create_dir_all(root.join("a/b")) or return;
+    create_dir_all(root.join("c")) or return;
+    write_text_file(root.join("root.txt"), content = "root") or return;
+    write_text_file(root.join("a/a.txt"), content = "a") or return;
+    write_text_file(root.join("a/b/b.txt"), content = "b") or return;
+    write_text_file(root.join("c/c.txt"), content = "c") or return;
+
+    let mutable seen = Set[String].new();
+    let mutable directory_count = 0;
+    let mutable file_count = 0;
+    for entry in walk_dir(root).unwrap() then {
+        let normalized = entry.path().to_string().replace_all("\\", with = "/");
+        seen.insert(normalized);
+        if entry.is_dir() then {
+            directory_count += 1;
+        } else if entry.is_file() then {
+            file_count += 1;
+        };
+    };
+    #expect(directory_count == 3 and file_count == 4) or return;
+
+    let normalized_root = root.to_string().replace_all("\\", with = "/");
+    #expect(seen.contains(normalized_root + "/a")) or return;
+    #expect(seen.contains(normalized_root + "/a/b")) or return;
+    #expect(seen.contains(normalized_root + "/c")) or return;
+    #expect(seen.contains(normalized_root + "/root.txt")) or return;
+    #expect(seen.contains(normalized_root + "/a/a.txt")) or return;
+    #expect(seen.contains(normalized_root + "/a/b/b.txt")) or return;
+    #expect(seen.contains(normalized_root + "/c/c.txt")) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let filesystem_walk_skip_directory(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    write_text_file(root.join("top.txt"), content = "t") or return;
+    create_dir_all(root.join("deep/nested")) or return;
+    write_text_file(root.join("deep/gone.txt"), content = "g") or return;
+    write_text_file(root.join("deep/nested/also_gone.txt"), content = "g") or return;
+
+    let iterator = walk_dir(root).unwrap().iterator();
+    let mutable seen = List[String].new();
+    while iterator.next() is .Some(entry) then {
+        seen.push(entry.name());
+        if entry.name() == "deep" then {
+            iterator.skip_current_dir();
+        };
+    };
+    #expect(not seen.contains("gone.txt")) or return;
+    #expect(not seen.contains("also_gone.txt")) or return;
+    #expect(not seen.contains("nested")) or return;
+    #expect(seen.contains("deep")) or return;
+    #expect(seen.contains("top.txt")) or return;
+    return pass();
+};
+
+#test()
+let filesystem_expand_environment(t: Test): Result[Void] = {
+    let key = "KORAL_STD_EXPAND_TEST";
+    set_env(key, "pinned") or return;
+    t.cleanup(() => remove_env(key));
+    #expect(expand_env("hi $KORAL_STD_EXPAND_TEST!").unwrap() == "hi pinned!") or return;
+    #expect(expand_env("${KORAL_STD_EXPAND_TEST}").unwrap() == "pinned") or return;
+    #expect(
+        expand_env("$KORAL_STD_EXPAND_TEST$KORAL_STD_EXPAND_TEST").unwrap()
+        == "pinnedpinned",
+    ) or return;
+    #expect(expand_env("$$").unwrap() == "$") or return;
+    #expect(expand_env("a $ b").unwrap() == "a $ b") or return;
+    #expect(expand_env("$").unwrap() == "$") or return;
+    #expect(expand_env("no refs").unwrap() == "no refs") or return;
+    #expect(expand_env("${KORAL_STD_EXPAND_TEST}x").unwrap() == "pinnedx") or return;
+    #expect(expand_env("$KORAL_STD_EXPAND_UNDEFINED").is_error()) or return;
+    #expect(expand_env("${KORAL_STD_EXPAND_UNDEFINED}").is_error()) or return;
+    #expect(expand_env("${unclosed").is_error()) or return;
+    #expect(expand_env("${}").is_error()) or return;
+    return pass();
+};
