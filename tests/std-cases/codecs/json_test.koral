@@ -1,0 +1,180 @@
+using "std" { ... };
+using "std/json" { ... };
+using "std/testing" { ... };
+
+private let json_roundtrip(text: String): Bool = {
+    let first = JsonValue.parse(text) or else {
+        return false;
+    };
+    let second = JsonValue.parse(first.to_string()) or else {
+        return false;
+    };
+    return second == first;
+};
+
+private let brackets(count: Int, opening: Bool): String = {
+    let output = StringBuilder.new();
+    for _ in 0..<count then {
+        output.push_byte(if opening then '[' else ']');
+    };
+    return output.to_string();
+};
+
+private let deep_json(depth: Int): JsonValue = {
+    let mutable value = JsonValue.Null();
+    for _ in 0..<depth then {
+        let child: List[JsonValue] = [value];
+        value = JsonValue.Array(child.to_frozen_list());
+    };
+    return value;
+};
+
+#test()
+let json_value_access(t: Test): Result[Void] = {
+    let _ = t;
+    let null_value = JsonValue.Null();
+    let bool_value = JsonValue.Bool(true);
+    let number_value = JsonValue.Number(JsonNumber.from_float(3.14));
+    let string_value = JsonValue.String("hello");
+    let array_values: List[JsonValue] = [
+        JsonValue.Number(JsonNumber.from_float(1.0)),
+        JsonValue.Number(JsonNumber.from_float(2.0)),
+    ];
+    let array_value = JsonValue.Array(array_values.to_frozen_list());
+    let object_entries = Dict[String, JsonValue].new();
+    object_entries.insert("key", JsonValue.String("val"));
+    let object_value = JsonValue.Object(object_entries.to_frozen_dict());
+
+    #expect(null_value.is_null() and not null_value.is_bool()) or return;
+    #expect(bool_value.is_bool() and not bool_value.is_number()) or return;
+    #expect(number_value.is_number() and not number_value.is_string()) or return;
+    #expect(string_value.is_string() and not string_value.is_array()) or return;
+    #expect(array_value.is_array() and not array_value.is_object()) or return;
+    #expect(object_value.is_object() and not object_value.is_null()) or return;
+    #expect(bool_value.as_bool() == Option[Bool].Some(true)) or return;
+    #expect(null_value.as_bool().is_none() and number_value.as_bool().is_none()) or return;
+    #expect(number_value.as_float().unwrap() > 3.13) or return;
+    #expect(number_value.as_float().unwrap() < 3.15) or return;
+    #expect(string_value.as_string() == Option[String].Some("hello")) or return;
+    #expect(array_value.as_array().unwrap().count() == 2) or return;
+    #expect(object_value.as_object().unwrap().count() == 1) or return;
+    #expect(object_value.get_field("key") == Option[JsonValue].Some(JsonValue.String("val"))) or return;
+    #expect(object_value.get_field("missing").is_none()) or return;
+    #expect(string_value.get_field("key").is_none()) or return;
+    #expect(array_value.get_element(0).is_some()) or return;
+    #expect(array_value.get_element(99).is_none()) or return;
+    #expect(number_value.get_element(0).is_none()) or return;
+
+    #expect(JsonValue.Null() == JsonValue.Null()) or return;
+    #expect(JsonValue.Bool(false) == JsonValue.Bool(false)) or return;
+    #expect(
+        JsonValue.Number(JsonNumber.from_float(42.0))
+            == JsonValue.Number(JsonNumber.from_float(42.0)),
+    ) or return;
+    #expect(JsonValue.String("abc") == JsonValue.String("abc")) or return;
+    #expect(array_value == array_value) or return;
+    #expect(object_value == object_value) or return;
+    #expect(JsonValue.Null() != JsonValue.Bool(true)) or return;
+    #expect(JsonValue.Bool(true) != JsonValue.Bool(false)) or return;
+    #expect(JsonValue.String("a") != JsonValue.String("b")) or return;
+    return pass();
+};
+
+#test()
+let json_number_format(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(JsonValue.Number(JsonNumber.from_float(1e30)).to_string() == "1e+30") or return;
+    #expect(JsonValue.Number(JsonNumber.from_float(1e-20)).to_string() == "1e-20") or return;
+    #expect(
+        JsonValue.Number(JsonNumber.from_float(1.0000000000000002)).to_string()
+            == "1.0000000000000002",
+    ) or return;
+    #expect(JsonValue.Number(JsonNumber.from_float(0.1)).to_string() == "0.1") or return;
+    #expect(JsonValue.Number(JsonNumber.from_float(42.0)).to_string() == "42") or return;
+    #expect(JsonValue.Number(JsonNumber.from_float(10.0)).to_string() == "10") or return;
+    #expect(JsonValue.Number(JsonNumber.from_float(100.0)).to_string() == "100") or return;
+    #expect(JsonValue.Number(JsonNumber.from_float(0.0)).to_string() == "0") or return;
+    #expect(JsonValue.Number(JsonNumber.from_float(-5.0)).to_string() == "-5") or return;
+    #expect(
+        JsonValue.Number(
+            JsonNumber.from_float(Float64.from_bits(UInt64(1) << 63)),
+        ).to_string() == "-0",
+    ) or return;
+    #expect(
+        JsonValue.Number(
+            JsonNumber.from_float(Float64.min_subnormal()),
+        ).to_string() == "5e-324",
+    ) or return;
+    let values = [
+        "0.3",
+        "1.0000000000000002",
+        "1e+30",
+        "1e-20",
+        "2.2250738585072014e-308",
+        "123456789",
+        "-2.5",
+        "0.1",
+        "1e+100",
+        "5e-324",
+        "1.7976931348623157e+308",
+    ];
+    for value in values then {
+        #expect(json_roundtrip(value)) or return;
+    };
+    return pass();
+};
+
+#test()
+let json_canonical_output(t: Test): Result[Void] = {
+    let _ = t;
+    let value = JsonValue.parse("{\"c\":3,\"b\":2,\"a\":1}").unwrap();
+    #expect(value.to_string() == "{\"a\":1,\"b\":2,\"c\":3}") or return;
+    #expect(
+        value.to_string_pretty() == "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}",
+    ) or return;
+    return pass();
+};
+
+#test()
+let json_error_contract(t: Test): Result[Void] = {
+    let _ = t;
+    when JsonValue.parse("") in {
+        .Ok(_) then return fail("empty JSON unexpectedly parsed"),
+        .Error(error) then {
+            if error is json_error: JsonError then {
+                #expect(json_error.detail() == "unexpected end of input") or return;
+                #expect(json_error.position() == 0) or return;
+                #expect(json_error.message().contains("0")) or return;
+                #expect(json_error.message().contains("unexpected end")) or return;
+                #expect(json_error.to_string() == json_error.message()) or return;
+            } else {
+                return fail("parse failure was not JsonError");
+            };
+        },
+    };
+    return pass();
+};
+
+#test(timeout = 10s)
+let json_depth_guards(t: Test): Result[Void] = {
+    let _ = t;
+    let deepest = brackets(50_000, true) + brackets(50_000, false);
+    when JsonValue.parse(deepest) in {
+        .Ok(_) then return fail("50,000-level JSON unexpectedly parsed"),
+        .Error(error) then {
+            #expect(error.message().contains("maximum nesting depth exceeded")) or return;
+        },
+    };
+    let deep = brackets(300, true) + brackets(300, false);
+    #expect(JsonValue.parse(deep).is_error()) or return;
+    let accepted = brackets(200, true) + brackets(200, false);
+    #expect(JsonValue.parse(accepted).unwrap().to_string().count() == 400) or return;
+    #expect(deep_json(3000) != deep_json(3000)) or return;
+    let shallow_values: List[JsonValue] = [
+        JsonValue.Number(JsonNumber.from_float(1.0)),
+    ];
+    let left = JsonValue.Array(shallow_values.to_frozen_list());
+    let right = JsonValue.Array(shallow_values.to_frozen_list());
+    #expect(left == right) or return;
+    return pass();
+};
