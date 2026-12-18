@@ -1,0 +1,901 @@
+using "std" { ... };
+using "std/http" { Cookie, CookieError, HttpBody, HttpHeaders, SetCookie };
+using "std/io" { ByteBuffer, IoError, Reader, Writer };
+using "std/ip" { IpAddr };
+using "std/mime" { ... };
+using "std/os" { host_os };
+using "std/testing" { ... };
+using "std/text" { Parseable };
+using "std/url" { ... };
+
+
+// migrated from mime_extended_test.koral
+private let expect_mime_error_position(
+    value: Result[String],
+    position: Int,
+    what: String,
+): Result[Void] = {
+    when value in {
+        .Ok(_) then return fail(what + " accepted"),
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                #expect(concrete.position() == position) or return;
+            } else {
+                return fail(what + " type");
+            };
+        },
+    };
+    return pass();
+};
+
+private let expect_parameter_error(
+    value: Result[Option[String]],
+    position: Int,
+    what: String,
+): Result[Void] = {
+    when value in {
+        .Ok(_) then return fail(what + " accepted"),
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                #expect(concrete.position() == position) or return;
+            } else {
+                return fail(what + " type");
+            };
+        },
+    };
+    return pass();
+};
+
+#test(timeout = 30s)
+let codec_mime_extended_test(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(encode_mime_extended_value("résumé €", charset = "UTF-8", language = "en-us").unwrap()
+            == "UTF-8'en-us'r%C3%A9sum%C3%A9%20%E2%82%AC") or return;
+    #expect(encode_mime_extended_value("café", charset = "ISO-8859-1").unwrap()
+            == "ISO-8859-1''caf%E9") or return;
+    #expect(decode_mime_extended_value("UTF-8'en'r%C3%A9sum%C3%A9.txt").unwrap()
+            == "résumé.txt") or return;
+    #expect(decode_mime_extended_value("ISO-8859-1''caf%E9.txt").unwrap()
+            == "café.txt") or return;
+    #expect(decode_mime_extended_value("US-ASCII''safe%20name").unwrap() == "safe name") or return;
+    expect_mime_error_position(
+        decode_mime_extended_value("UTF-8''bad%XZ"),
+        10,
+        "invalid escape",
+    ) or return;
+    expect_mime_error_position(
+        decode_mime_extended_value("UTF-8''%FF"),
+        7,
+        "invalid utf8",
+    ) or return;
+    #expect(encode_mime_extended_value("€", charset = "US-ASCII").is_error()) or return;
+    #expect(encode_mime_extended_value("x", language = "en--us").is_error()) or return;
+
+    let media = MediaType.parse(
+        "application/octet-stream; fallback=old; title*=UTF-8''hello%20world",
+    ).unwrap();
+    #expect(media.parameter("title").is_none()) or return;
+    #expect(media.extended_parameter("title").unwrap() == "UTF-8''hello%20world") or return;
+    #expect(media.decoded_parameter("title").unwrap().unwrap() == "hello world") or return;
+    #expect(media.decoded_parameter("fallback").unwrap().unwrap() == "old") or return;
+
+    let disposition = ContentDisposition.parse(
+        "attachment; filename=legacy.txt; filename*=UTF-8'en'%E2%82%AC%20rates.txt",
+    ).unwrap();
+    #expect(disposition.file_name().unwrap() == "legacy.txt") or return;
+    #expect(disposition.decoded_file_name().unwrap().unwrap() == "€ rates.txt") or return;
+
+    let continued = ContentDisposition.parse(
+        "attachment; filename*0*=UTF-8''long%20; filename*1*=name; filename*2=.txt",
+    ).unwrap();
+    #expect(continued.decoded_file_name().unwrap().unwrap() == "long name.txt") or return;
+    let duplicate_index = ContentDisposition.parse(
+        "attachment; filename*0=one; filename*00=two",
+    ).unwrap();
+    expect_parameter_error(
+        duplicate_index.decoded_file_name(),
+        40,
+        "duplicate continuation index",
+    ) or return;
+    let missing = ContentDisposition.parse(
+        "attachment; filename*1=tail",
+    ).unwrap();
+    expect_parameter_error(
+        missing.decoded_file_name(),
+        23,
+        "missing continuation zero",
+    ) or return;
+    let bad = ContentDisposition.parse(
+        "attachment; filename*=UTF-8''bad%XZ",
+    ).unwrap();
+    expect_parameter_error(bad.decoded_file_name(), 32, "parameter invalid escape") or return;
+    let unknown = ContentDisposition.parse(
+        "attachment; filename*=X-UNKNOWN''value",
+    ).unwrap();
+    #expect(unknown.decoded_file_name().is_error()) or return;
+    return pass();
+};;
+
+
+// migrated from mime_multipart_test.koral
+private type mutable ChunkReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given ChunkReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.cursor >= self.data.count() or into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(
+            min(max(1, self.chunk), into.count()),
+            self.data.count() - self.cursor,
+        );
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+private type mutable MultipartShortWriter(storage: ByteBuffer, chunk: Int);
+
+given MultipartShortWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(max(1, self.chunk), from.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+private type mutable FailingReader();
+
+given FailingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.other("multipart source failed"));
+};
+
+private type mutable FailingWriter();
+
+given FailingWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.other("multipart sink failed"));
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+private let bytes(text: String): List[UInt8] = text.to_list();
+
+private let body_text(part: MultipartPart, read_chunk: Int): Result[String] = {
+    let out = List[UInt8].new();
+    let chunk = make_bytes(read_chunk);
+    while true then {
+        let n = part.read(into = chunk) or return;
+        if n == 0 then {
+            return String.from_bytes(out.into_slice());
+        };
+        out.push_slice(chunk[0..<n]);
+    };
+    return Result[String].Error("unreachable");
+};
+
+private let reader_for(text: String, chunk: Int): MultipartReader[ChunkReader] =
+    MultipartReader[ChunkReader].new(ChunkReader(bytes(text), 0, chunk), "boundary-42").unwrap(
+    );
+
+private let sample(): String =
+    "ignored preamble\r\n--boundary-42X\r\nstill preamble\r\n" + "--boundary-42\r\n" + "Content-Disposition: form-data; name=\"alpha\"; filename=\"a.txt\"\r\n" + "Content-Type: text/plain\r\n" + "\r\n" + "abc\r\n--boundary-42X\nstill body\r\n--not-the-boundaryX\nstill body\r\n" + "--boundary-42 \r\n" + "Content-Disposition: form-data; name=\"beta\"\r\n" + "\r\n" + "second body" + "\r\n--boundary-42--\r\n" + "ignored epilogue";
+
+private let drop_unfinished_writer(storage: ByteBuffer): Void = {
+    let writer = MultipartWriter[MultipartShortWriter].new(
+        MultipartShortWriter(storage, 3),
+        "boundary-42",
+    ).unwrap();
+    let headers = HttpHeaders.new();
+    headers.set("Content-Disposition", "form-data; name=\"abandoned\"").unwrap();
+    writer.write_part(headers, HttpBody.from_string("rendered")).unwrap();
+};
+
+#test(timeout = 30s)
+let codec_mime_multipart_test(t: Test): Result[Void] = {
+    let _ = t;
+    for source_chunk in 1..<9 then {
+        for part_chunk in 1..<7 then {
+            let reader = reader_for(sample(), source_chunk);
+            let first = reader.next_part().unwrap().unwrap();
+            #expect(first.name().unwrap() == "alpha") or return;
+            #expect(first.file_name().unwrap() == "a.txt") or return;
+            #expect(first.headers().get("content-type").unwrap() == "text/plain") or return;
+            #expect(body_text(first, part_chunk).unwrap() == "abc\r\n--boundary-42X\nstill body\r\n--not-the-boundaryX\nstill body") or return;
+            let second = reader.next_part().unwrap().unwrap();
+            #expect(second.name().unwrap() == "beta") or return;
+            #expect(body_text(second, part_chunk).unwrap() == "second body") or return;
+            #expect(reader.next_part().unwrap().is_none()) or return;
+        };
+    };
+
+    for write_chunk in 1..<8 then {
+        let storage = ByteBuffer.new();
+        let sink = MultipartShortWriter(storage, write_chunk);
+        let writer = MultipartWriter[MultipartShortWriter].new(sink, "boundary-42").unwrap();
+        let first_headers = HttpHeaders.new();
+        first_headers.set(
+            "Content-Disposition",
+            "form-data; name=\"upload\"; filename=\"x.txt\"",
+        ).unwrap();
+        first_headers.set("X-Part", "one").unwrap();
+        writer.write_part(first_headers, HttpBody.from_string("payload")).unwrap();
+        let second_headers = HttpHeaders.new();
+        second_headers.set("Content-Disposition", "form-data; name=\"plain\"").unwrap();
+        writer.write_part(
+            second_headers,
+            HttpBody.from_reader(
+                ChunkReader(bytes("short source"), 0, write_chunk),
+                content_length = Option[Int].None(),
+            ),
+        ).unwrap();
+        writer.finish().unwrap();
+        writer.finish().unwrap();
+
+        let encoded = storage.try_to_string().unwrap();
+        #expect(encoded.starts_with("--boundary-42\r\n")) or return;
+        #expect(encoded.ends_with("\r\n--boundary-42--\r\n")) or return;
+        let parsed = MultipartReader[ChunkReader].new(
+            ChunkReader(bytes(encoded), 0, write_chunk),
+            "boundary-42",
+        ).unwrap();
+        let upload = parsed.next_part().unwrap().unwrap();
+        #expect(upload.file_name().unwrap() == "x.txt") or return;
+        #expect(body_text(upload, 2).unwrap() == "payload") or return;
+        let plain = parsed.next_part().unwrap().unwrap();
+        plain.close().unwrap();
+        #expect(plain.name().unwrap() == "plain") or return;
+        #expect(parsed.next_part().unwrap().is_none()) or return;
+    };
+
+    let abandoned_storage = ByteBuffer.new();
+    drop_unfinished_writer(abandoned_storage);
+    let abandoned = abandoned_storage.try_to_string().unwrap();
+    #expect(abandoned.starts_with("--boundary-42\r\n")) or return;
+    #expect(not abandoned.contains("--boundary-42--")) or return;
+
+    let missing_close = MultipartReader[ChunkReader].new(
+        ChunkReader(
+            bytes(
+                "--boundary-42\r\n" + "Content-Disposition: form-data; name=x\r\n\r\nbody",
+            ),
+            0,
+            1,
+        ),
+        "boundary-42",
+    ).unwrap();
+    let missing_text = "--boundary-42\r\n" + "Content-Disposition: form-data; name=x\r\n\r\nbody";
+    let missing_close_error = missing_close.next_part().unwrap().unwrap().close();
+    when missing_close_error in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                #expect(concrete.position() == missing_text.count()) or return;
+            } else {
+                #expect(false) or return;
+            };
+        },
+    };
+
+    let malformed = MultipartReader[ChunkReader].new(
+        ChunkReader(
+            bytes(
+                "--boundary-42\r\n" + "Content-Disposition: form-data; name=x\r\n\r\nbody" + "\r\n--boundary-42XX\r\n",
+            ),
+            0,
+            2,
+        ),
+        "boundary-42",
+    ).unwrap();
+    let bad = malformed.next_part().unwrap().unwrap();
+    when bad.read_all() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                #expect(concrete.position() > 0) or return;
+            } else {
+                #expect(false) or return;
+            };
+        },
+    };
+
+    let bare_lf = MultipartReader[ChunkReader].new(
+        ChunkReader(bytes("--boundary-42\n"), 0, 1),
+        "boundary-42",
+    ).unwrap();
+    when bare_lf.next_part() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                #expect(concrete.position() == 14) or return;
+            } else {
+                #expect(false) or return;
+            };
+        },
+    };
+    let vertical_tab = MultipartReader[ChunkReader].new(
+        ChunkReader(bytes("--boundary-42\u{000b}\r\n"), 0, 1),
+        "boundary-42",
+    ).unwrap();
+    #expect(vertical_tab.next_part().is_error()) or return;
+    let many = StringBuilder.new();
+    many.push_string("--boundary-42\r\n");
+    for i in 0..<101 then {
+        many.push_string("X-Field-\(i): value\r\n");
+    };
+    many.push_string("\r\nbody\r\n--boundary-42--\r\n");
+    let header_count = MultipartReader[ChunkReader].new(
+        ChunkReader(bytes(many.to_string()), 0, 17),
+        "boundary-42",
+    ).unwrap();
+    #expect(header_count.next_part().is_error()) or return;
+
+    let overlong_line = "--boundary-42\r\nX-Too-Long: " + "x".repeat(8192) + "\r\n\r\nbody\r\n--boundary-42--\r\n";
+    let line_limit = MultipartReader[ChunkReader].new(
+        ChunkReader(bytes(overlong_line), 0, 29),
+        "boundary-42",
+    ).unwrap();
+    #expect(line_limit.next_part().is_error()) or return;
+
+    let limited_storage = ByteBuffer.new();
+    let limited_writer = MultipartWriter[MultipartShortWriter].new(
+        MultipartShortWriter(limited_storage, 3),
+        "boundary-42",
+    ).unwrap();
+    let excessive_headers = HttpHeaders.new();
+    for i in 0..<101 then {
+        excessive_headers.append("X-Field-\(i)", "v").unwrap();
+    };
+    when limited_writer.write_part(excessive_headers, HttpBody.from_string("body")) in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                #expect(concrete.position() == 0) or return;
+            } else {
+                #expect(false) or return;
+            };
+        },
+    };
+    when MultipartReader[ChunkReader].new(
+        ChunkReader(List[UInt8].new(), 0, 1),
+        "bad\r\nboundary",
+    ) in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                #expect(concrete.position() == 0) or return;
+            } else {
+                #expect(false) or return;
+            };
+        },
+    };
+    when MultipartWriter[MultipartShortWriter].new(
+        MultipartShortWriter(ByteBuffer.new(), 1),
+        "bad\r\nboundary",
+    ) in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                #expect(concrete.position() == 0) or return;
+            } else {
+                #expect(false) or return;
+            };
+        },
+    };
+
+    let failed_reader = MultipartReader[FailingReader].new(
+        FailingReader(),
+        "boundary-42",
+    ).unwrap();
+    when failed_reader.next_part() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message() == "multipart source failed") or return,
+    };
+    when failed_reader.next_part() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message() == "multipart source failed") or return,
+    };
+
+    let failed_writer = MultipartWriter[FailingWriter].new(
+        FailingWriter(),
+        "boundary-42",
+    ).unwrap();
+    let failed_headers = HttpHeaders.new();
+    failed_headers.set("Content-Disposition", "form-data; name=x").unwrap();
+    when failed_writer.write_part(failed_headers, HttpBody.from_string("body")) in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message() == "multipart sink failed") or return,
+    };
+    when failed_writer.finish() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message() == "multipart sink failed") or return,
+    };
+    return pass();
+};;
+
+
+// migrated from mime_values_test.koral
+private let parse_mime[T: Parseable](text: String): Result[T] = T.parse(text);
+
+#test(timeout = 30s)
+let codec_mime_values_test(t: Test): Result[Void] = {
+    let _ = t;
+    let media = MediaType.parse(" Text/Plain ; Charset=\"utf-8\"; boundary=\"a b\" ").unwrap(
+    );
+    #expect(media.type_name() == "text") or return;
+    #expect(media.subtype() == "plain") or return;
+    #expect(media.parameter("CHARSET").unwrap() == "utf-8") or return;
+    #expect(media.to_string() == "text/plain; charset=utf-8; boundary=\"a b\"") or return;
+    #expect(MediaType.parse("text/plain; charset=a; CHARSET=b").is_error()) or return;
+    #expect(MediaType.parse("text/plain; x=\"unterminated").is_error()) or return;
+    #expect(MediaType.parse("text/plain\r\nX:y").is_error()) or return;
+    #expect(parse_mime[MediaType]("application/json").unwrap().to_string() == "application/json") or return;
+
+    let disposition = ContentDisposition.parse(
+        " form-data; name=\"field\"; filename=\"a\\\\b\\\"c.txt\" ",
+    ).unwrap();
+    #expect(disposition.disposition() == "form-data") or return;
+    #expect(disposition.name().unwrap() == "field") or return;
+    #expect(disposition.file_name().unwrap() == "a\\b\"c.txt") or return;
+    #expect(disposition.to_string().contains("filename=\"a\\\\b\\\"c.txt\"")) or return;
+    #expect(ContentDisposition.parse("inline; filename=a b").is_error()) or return;
+    #expect(parse_mime[ContentDisposition]("inline").unwrap().disposition() == "inline") or return;
+
+    let cookies = Cookie.parse_header("a=1; quoted=\"x; y\"; empty=").unwrap();
+    #expect(cookies.count() == 3) or return;
+    #expect(cookies[1].value() == "x; y") or return;
+    #expect(cookies[0].to_string() == "a=1") or return;
+    when Cookie.parse("bad name=x") in {
+        .Ok(_) then #expect(false, message = "cookie token accepted") or return,
+        .Error(error) then {
+            if error is cookie_error: CookieError then {
+                #expect(cookie_error.detail().count() > 0) or return;
+                #expect(cookie_error.position() >= 0) or return;
+            } else {
+                #expect(false, message = "cookie parse must retain CookieError") or return;
+            };
+        },
+    };
+    #expect(Cookie.parse("a=1; b=2").is_error()) or return;
+    #expect(parse_mime[Cookie]("a=1").unwrap().value() == "1") or return;
+    let tab_cookie = Cookie.parse("a=\"\t\"").unwrap();
+    #expect(Cookie.parse(tab_cookie.to_string()).unwrap().value() == "\t") or return;
+    let escaped_cookie = Cookie.parse("a=\"x; y\\\\z\\\"q\"").unwrap();
+    #expect(escaped_cookie.value() == "x; y\\z\"q") or return;
+    #expect(escaped_cookie.to_string() == "a=\"x; y\\\\z\\\"q\"") or return;
+    #expect(Cookie.parse(escaped_cookie.to_string()).unwrap().value() == escaped_cookie.value()) or return;
+    #expect(Cookie.parse("a=\"unterminated").is_error()) or return;
+    #expect(Cookie.parse("a=\"trailing\\").is_error()) or return;
+    #expect(Cookie.parse("a=\"ok\"tail").is_error()) or return;
+    #expect(Cookie.parse("a=bad\"quote").is_error()) or return;
+    #expect(Cookie.parse("a=bad\\slash").is_error()) or return;
+    #expect(Cookie.parse("a=x\r\nInjected: yes").is_error()) or return;
+    #expect(Cookie.new("a", "x\r\nInjected: yes").is_error()) or return;
+    #expect(Cookie.parse_header("a=1; injected").is_error()) or return;
+
+    let set = SetCookie.parse(
+        "sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60; Domain=example.test",
+    ).unwrap();
+    #expect(set.path().unwrap() == "/") or return;
+    #expect(set.http_only()) or return;
+    #expect(set.secure()) or return;
+    #expect(set.max_age().unwrap() == 60) or return;
+    #expect(set.same_site().unwrap() == "Lax") or return;
+    #expect(set.domain().unwrap() == "example.test") or return;
+    #expect(set.attribute("x-missing").is_none()) or return;
+    #expect(set.attribute("Path").unwrap() == "/") or return;
+    #expect(set.attribute("Max-Age").unwrap() == "60") or return;
+    #expect(SetCookie.parse("sid=x; Max-Age=no").is_error()) or return;
+    #expect(SetCookie.parse("sid=x\r\nX: y").is_error()) or return;
+    #expect(SetCookie.parse("sid=\"unterminated; Path=/").is_error()) or return;
+    #expect(SetCookie.parse("sid=x; Secure; SECURE").is_error()) or return;
+    let rendered = set.to_string();
+    #expect(SetCookie.parse(rendered).unwrap().secure()) or return;
+    let spaced = SetCookie.parse("sid=x; Path=\" / \"").unwrap();
+    #expect(SetCookie.parse(spaced.to_string()).unwrap().path().unwrap() == " / ") or return;
+    #expect(parse_mime[SetCookie]("sid=x").unwrap().name() == "sid") or return;
+    return pass();
+};;
+
+
+// migrated from url_full_test.koral
+private let expect_url_error(result: Result[Url], message: String): Result[Void] = when result in {
+    .Ok(value) then fail(message + ": " + value.to_string()),
+    .Error(_) then pass(),
+};
+
+private let codec_mime_url_parse_as[T: Parseable](text: String): T = T.parse(text).unwrap();
+
+#test(timeout = 30s)
+let codec_url_full_test(t: Test): Result[Void] = {
+    let _ = t;
+    let absolute = Url.parse("https://user:pass@example.com:8443/a%20b/c?x=1&x=2#part").unwrap(
+    );
+    #expect(absolute.is_absolute()) or return;
+    #expect(absolute.scheme() == Option[String].Some("https")) or return;
+    #expect(absolute.userinfo() == Option[String].Some("user:pass")) or return;
+    #expect(absolute.username() == Option[String].Some("user")) or return;
+    #expect(absolute.password() == Option[String].Some("pass")) or return;
+    #expect(codec_mime_url_parse_as[Url]("https://example.com/").to_string() == "https://example.com/") or return;
+    #expect(absolute.host().unwrap().to_string() == "example.com") or return;
+    #expect(absolute.port() == Option[UInt16].Some(UInt16(8443))) or return;
+    #expect(absolute.path() == "/a%20b/c") or return;
+    #expect(absolute.query() == Option[String].Some("x=1&x=2")) or return;
+    #expect(absolute.fragment() == Option[String].Some("part")) or return;
+    #expect(absolute.request_target() == "/a%20b/c?x=1&x=2") or return;
+    #expect(absolute.to_string() == "https://user:pass@example.com:8443/a%20b/c?x=1&x=2#part") or return;
+    #expect(absolute.origin().unwrap().to_string() == "https://example.com:8443") or return;
+    #expect(Url.parse("https://example.com").unwrap().port_or_known_default() == Option[UInt16].Some(
+            UInt16(443),
+        )) or return;
+    #expect(Url.parse("http://example.com").unwrap().port_or_known_default() == Option[UInt16].Some(
+            UInt16(80),
+        )) or return;
+
+    let ipv6 = Url.parse("http://[fe80::1%25eth0]:8080/p").unwrap();
+    #expect(ipv6.to_string() == "http://[fe80::1%25eth0]:8080/p") or return;
+    #expect(Url.parse("http://[fe80::1%25eth%2F0]/").unwrap().to_string() == "http://[fe80::1%25eth%2F0]/") or return;
+    when ipv6.host().unwrap().as_ip() in {
+        .Some(address) then #expect(address.is_ipv6()) or return,
+        .None() then #expect(false) or return,
+    };
+    #expect(ipv6.host().unwrap().kind() is .Ip()) or return;
+    #expect(UrlHost.name("example.com").unwrap().kind() is .Name()) or return;
+
+    let authority = UrlAuthority.new(
+        UrlHost.ip(IpAddr.parse("127.0.0.1").unwrap()),
+        port = Option[UInt16].Some(UInt16(8080)),
+    ).unwrap();
+    let built = UrlBuilder.new().with_scheme("http").with_authority(authority).with_path(
+        "/v1/items",
+    ).with_query("").build().unwrap();
+    #expect(built.to_string() == "http://127.0.0.1:8080/v1/items?") or return;
+    expect_url_error(
+        UrlBuilder.new().with_scheme("http").with_path("//example.com").build(),
+        "non-authority path cannot become authority",
+    ) or return;
+    let empty_authority = UrlBuilder.new().with_scheme("file").with_authority(
+        UrlAuthority.empty(),
+    ).build().unwrap();
+    #expect(empty_authority.to_string() == "file://") or return;
+    #expect(empty_authority.authority().is_some()) or return;
+    #expect(empty_authority.host().is_none()) or return;
+    let with_credentials = UrlAuthority.new(
+        UrlHost.name("example.com").unwrap(),
+        username = Option[String].Some("user name"),
+        password = Option[String].Some("p@:ss"),
+    ).unwrap();
+    let credential_url = UrlBuilder.new().with_scheme("https").with_authority(
+        with_credentials,
+    ).with_path("/").build().unwrap();
+    #expect(credential_url.to_string() == "https://user%20name:p%40%3Ass@example.com/") or return;
+    #expect(UrlBuilder.from_url(credential_url).clear_fragment().build().unwrap() == credential_url) or return;
+
+    expect_url_error(Url.parse("1http://example.com"), "invalid scheme") or return;
+    expect_url_error(Url.parse("http://example.com:65536"), "port overflow") or return;
+    expect_url_error(Url.parse("http://example.com/%zz"), "bad percent escape") or return;
+    expect_url_error(Url.parse("http://2001:db8::1/"), "unbracketed IPv6") or return;
+    expect_url_error(Url.parse("http://[2001:db8::1"), "unterminated IPv6") or return;
+    expect_url_error(Url.parse("http://example.com/a b"), "raw space") or return;
+    expect_url_error(Url.parse("http://user%FF@example.com/"), "invalid userinfo UTF-8") or return;
+    let hostless = Url.parse("http://user@/").unwrap();
+    #expect(UrlBuilder.from_url(hostless).build().unwrap().to_string() == "http://user@/") or return;
+    #expect(Url.parse("https://user%20name:p%40ss@example.com/a%2Fb#x%20y").unwrap().username(
+        ).unwrap() == "user name") or return;
+    let decoded = Url.parse("https://user%20name:p%40ss@example.com/a%2Fb#x%20y").unwrap(
+    );
+    #expect(decoded.password().unwrap() == "p@ss") or return;
+    #expect(decoded.userinfo().unwrap() == "user%20name:p%40ss") or return;
+    #expect(decoded.decoded_path().unwrap() == "/a/b") or return;
+    #expect(decoded.decoded_fragment().unwrap().unwrap() == "x y") or return;
+    #expect(Url.parse("https://example.com").unwrap().decoded_fragment().unwrap().is_none()) or return;
+    when Url.parse("http://example.com/%zz") in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then {
+            if error is concrete: UrlError then {
+                #expect(concrete.position() == 19) or return;
+            } else {
+                #expect(false) or return;
+            };
+        },
+    };
+    let relative = Url.parse("../next?x=1").unwrap();
+    #expect(not relative.is_absolute()) or return;
+    #expect(relative.to_string() == "../next?x=1") or return;
+    #expect(relative.origin().is_none()) or return;
+
+    let base = Url.parse("http://a/b/c/d;p?q").unwrap();
+    let resolutions = [Pair[String, String]("g:h", "g:h"), Pair[String, String](
+        "g",
+        "http://a/b/c/g",
+    ), Pair[String, String]("./g", "http://a/b/c/g"), Pair[String, String](
+        "g/",
+        "http://a/b/c/g/",
+    ), Pair[String, String]("/g", "http://a/g"), Pair[String, String]("//g", "http://g"), Pair[String, String](
+        "?y",
+        "http://a/b/c/d;p?y",
+    ), Pair[String, String]("g?y", "http://a/b/c/g?y"), Pair[String, String](
+        "#s",
+        "http://a/b/c/d;p?q#s",
+    ), Pair[String, String]("g#s", "http://a/b/c/g#s"), Pair[String, String](
+        "g?y#s",
+        "http://a/b/c/g?y#s",
+    ), Pair[String, String](";x", "http://a/b/c/;x"), Pair[String, String](
+        "g;x",
+        "http://a/b/c/g;x",
+    ), Pair[String, String]("g;x?y#s", "http://a/b/c/g;x?y#s"), Pair[String, String](
+        "",
+        "http://a/b/c/d;p?q",
+    ), Pair[String, String](".", "http://a/b/c/"), Pair[String, String](
+        "./",
+        "http://a/b/c/",
+    ), Pair[String, String]("..", "http://a/b/"), Pair[String, String](
+        "../",
+        "http://a/b/",
+    ), Pair[String, String]("../g", "http://a/b/g"), Pair[String, String](
+        "../..",
+        "http://a/",
+    ), Pair[String, String]("../../", "http://a/"), Pair[String, String](
+        "../../g",
+        "http://a/g",
+    ), Pair[String, String]("../../../g", "http://a/g"), Pair[String, String](
+        "../../../../g",
+        "http://a/g",
+    ), Pair[String, String]("/./g", "http://a/g"), Pair[String, String](
+        "/../g",
+        "http://a/g",
+    ), Pair[String, String]("/x//y/..", "http://a/x//"), Pair[String, String](
+        "g.",
+        "http://a/b/c/g.",
+    ), Pair[String, String](".g", "http://a/b/c/.g"), Pair[String, String](
+        "g..",
+        "http://a/b/c/g..",
+    ), Pair[String, String]("..g", "http://a/b/c/..g"), Pair[String, String](
+        "./../g",
+        "http://a/b/g",
+    ), Pair[String, String]("./g/.", "http://a/b/c/g/"), Pair[String, String](
+        "g/./h",
+        "http://a/b/c/g/h",
+    ), Pair[String, String]("g/../h", "http://a/b/c/h"), Pair[String, String](
+        "g;x=1/./y",
+        "http://a/b/c/g;x=1/y",
+    ), Pair[String, String]("g;x=1/../y", "http://a/b/c/y"), Pair[String, String](
+        "g?y/./x",
+        "http://a/b/c/g?y/./x",
+    ), Pair[String, String]("g?y/../x", "http://a/b/c/g?y/../x"), Pair[String, String](
+        "g#s/./x",
+        "http://a/b/c/g#s/./x",
+    ), Pair[String, String]("g#s/../x", "http://a/b/c/g#s/../x")];
+    for item in resolutions then {
+        let actual = base.resolve(item.first).unwrap().to_string();
+        #expect(actual == item.second) or return;
+    };
+    return pass();
+};;
+
+
+// migrated from url_idna_test.koral
+private let expect_idna_kind(
+    result: Result[String],
+    kind: IdnaErrorKind,
+    message: String,
+): Result[Void] = {
+    when result in {
+    .Ok(value) then return fail(message + ": unexpectedly accepted " + value),
+    .Error(error) then {
+        if error is concrete: IdnaError then {
+            #expect(
+                (host_os().is_windows() and concrete.kind() is .InvalidCodePoint()) or when concrete.kind() in {
+                    .EmptyLabel() then when kind in {
+                        .EmptyLabel() then true,
+                        _ then false,
+                    },
+                    .LabelTooLong() then when kind in {
+                        .LabelTooLong() then true,
+                        _ then false,
+                    },
+                    .DomainTooLong() then when kind in {
+                        .DomainTooLong() then true,
+                        _ then false,
+                    },
+                    .InvalidHyphen() then when kind in {
+                        .InvalidHyphen() then true,
+                        _ then false,
+                    },
+                    .LeadingCombiningMark() then when kind in {
+                        .LeadingCombiningMark() then true,
+                        _ then false,
+                    },
+                    .InvalidCodePoint() then when kind in {
+                        .InvalidCodePoint() then true,
+                        _ then false,
+                    },
+                    .InvalidPunycode() then when kind in {
+                        .InvalidPunycode() then true,
+                        _ then false,
+                    },
+                    .Bidi() then when kind in {
+                        .Bidi() then true,
+                        _ then false,
+                    },
+                    .InvalidContext() then when kind in {
+                        .InvalidContext() then true,
+                        _ then false,
+                    },
+                    .BackendFailure() then when kind in {
+                        .BackendFailure() then true,
+                        _ then false,
+                    },
+                },
+                message = message + ": unexpected IDNA error kind",
+            ) or return;
+        } else {
+            return fail(message + ": wrong error type");
+        };
+    },
+    };
+    return pass();
+};
+
+#test(timeout = 30s)
+let codec_url_idna_test(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(domain_to_ascii("example.COM").unwrap() == "example.com") or return;
+    #expect(domain_to_ascii("ma\u{00f1}ana.com").unwrap() == "xn--maana-pta.com") or return;
+    #expect(domain_to_unicode("xn--maana-pta.com").unwrap() == "ma\u{00f1}ana.com") or return;
+    let sharp_s = domain_to_ascii("faß.de").unwrap();
+    #expect(
+        sharp_s == "xn--fa-hia.de" or sharp_s == "fass.de",
+    ) or return;
+    if sharp_s == "xn--fa-hia.de" then {
+        #expect(domain_to_unicode("xn--fa-hia.de").unwrap() == "faß.de") or return;
+    } else {
+        #expect(domain_to_unicode("fass.de").unwrap() == "fass.de") or return;
+    };
+    #expect(domain_to_ascii("例え。テスト").unwrap() == "xn--r8jz45g.xn--zckzah") or return;
+    #expect(domain_to_ascii("ｅｘａｍｐｌｅ．ｃｏｍ").unwrap() == "example.com") or return;
+    #expect(domain_to_ascii("example.com.").unwrap() == "example.com.") or return;
+
+    #expect(domain_to_ascii("a".repeat(63)).unwrap().count() == 63) or return;
+    #expect(domain_to_ascii(
+            "a".repeat(63) + "." + "b".repeat(63) + "." + "c".repeat(63) + "." + "d".repeat(
+                61,
+            ),
+        ).unwrap().count() == 253) or return;
+    expect_idna_kind(
+        domain_to_ascii("a".repeat(64)),
+        IdnaErrorKind.LabelTooLong(),
+        "64-byte label",
+    ) or return;
+    expect_idna_kind(domain_to_ascii(""), IdnaErrorKind.EmptyLabel(), "empty domain") or return;
+    expect_idna_kind(domain_to_ascii("a..com"), IdnaErrorKind.EmptyLabel(), "empty label") or return;
+    expect_idna_kind(
+        domain_to_ascii("-bad.com"),
+        IdnaErrorKind.InvalidHyphen(),
+        "hyphen",
+    ) or return;
+    expect_idna_kind(
+        domain_to_ascii("\u{0301}bad.com"),
+        IdnaErrorKind.LeadingCombiningMark(),
+        "leading combining mark",
+    ) or return;
+    expect_idna_kind(
+        domain_to_ascii("ab\u{200c}cd.com"),
+        IdnaErrorKind.InvalidContext(),
+        "context joiner",
+    ) or return;
+    expect_idna_kind(
+        domain_to_ascii("a\u{05d0}b.com"),
+        IdnaErrorKind.Bidi(),
+        "Bidi ordering",
+    ) or return;
+    expect_idna_kind(
+        domain_to_ascii("bad\u{e000}.com"),
+        IdnaErrorKind.InvalidCodePoint(),
+        "disallowed code point",
+    ) or return;
+    expect_idna_kind(
+        domain_to_unicode("xn--a.com"),
+        IdnaErrorKind.InvalidPunycode(),
+        "invalid Punycode",
+    ) or return;
+    expect_idna_kind(
+        domain_to_ascii("a\u{0000}b.com"),
+        IdnaErrorKind.InvalidCodePoint(),
+        "embedded NUL",
+    ) or return;
+    expect_idna_kind(
+        domain_to_ascii(".example.com"),
+        IdnaErrorKind.EmptyLabel(),
+        "leading empty label",
+    ) or return;
+    expect_idna_kind(
+        domain_to_ascii("a。\u{ff61}example"),
+        IdnaErrorKind.EmptyLabel(),
+        "mapped-dot empty label",
+    ) or return;
+    expect_idna_kind(
+        domain_to_unicode(""),
+        IdnaErrorKind.EmptyLabel(),
+        "empty Unicode domain",
+    ) or return;
+    expect_idna_kind(
+        domain_to_ascii(
+            "a".repeat(63) + "." + "b".repeat(63) + "." + "c".repeat(63) + "." + "d".repeat(
+                63,
+            ),
+        ),
+        IdnaErrorKind.DomainTooLong(),
+        "domain name limit",
+    ) or return;
+
+    let international = UrlHost.from_international_name("mañana.com").unwrap();
+    #expect(international.to_string() == "xn--maana-pta.com") or return;
+    #expect(international.to_unicode_name().unwrap() == "mañana.com") or return;
+    #expect(UrlHost.from_international_name("EXAMPLE.com").unwrap() == UrlHost.name(
+            "example.com",
+        ).unwrap()) or return;
+    #expect(UrlHost.name("EXAMPLE.com").unwrap() != UrlHost.name("example.com").unwrap()) or return;
+    #expect(UrlHost.from_international_name("mañana.com").unwrap().to_unicode_name().unwrap(
+        ) == "mañana.com") or return;
+    return pass();
+};;
+
+
+// migrated from url_random_roundtrip_test.koral
+private let random_text(seed: UInt, width: Int): Pair[String, UInt] = {
+    let alphabet: List[String] = ["a", "z", "A", "Z", "0", "9", " ", "-", "_", "~", "+", "&", "=", "%", "é", "中"];
+    let mutable state = seed;
+    let out = StringBuilder.new();
+    let mutable taken = 0;
+    while taken < width then {
+        state = (state * UInt(73) + UInt(41)) % UInt(256);
+        let at = Int(state % UInt(alphabet.count()));
+        out.push_string(alphabet[at]);
+        taken += 1;
+    };
+    return Pair[String, UInt](out.to_string(), state);
+};
+
+#test(timeout = 30s)
+let codec_url_random_roundtrip_test(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable state = UInt(29);
+    for round in 0..<128 then {
+        let query = Dict[String, List[String]].new();
+        let key_count = round % 7 + 1;
+        for key_index in 0..<key_count then {
+            let generated_key = random_text(state, key_index % 5 + 1);
+            state = generated_key.second;
+            let key = "k\(round)-\(key_index)-" + generated_key.first;
+            let values = List[String].new();
+            let value_count = (round + key_index) % 4 + 1;
+            for value_index in 0..<value_count then {
+                let generated_value = random_text(
+                    state,
+                    (round + key_index + value_index) % 13,
+                );
+                values.push(generated_value.first);
+                state = generated_value.second;
+            };
+            query.insert(key, values);
+        };
+        let rendered = to_url_query(query);
+        let parsed = parse_url_query(rendered).unwrap();
+        for key in query.keys() then {
+            #expect(parsed.get(key).unwrap() == query.get(key).unwrap()) or return;
+        };
+        #expect(parsed.count() == query.count()) or return;
+        #expect(to_url_query(parsed) == rendered) or return;
+    };
+    return pass();
+};;

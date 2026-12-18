@@ -1,4 +1,4 @@
-﻿using "std" { ... };
+using "std" { ... };
 using "std/testing" { ... };
 using "std/async" { ... };
 using "std/base64" { encode_base64 };
@@ -25,7 +25,6 @@ using "std/websocket" {
     WebSocketMessage,
     WebSocketServerConfig,
 };
-
 // IpNet：CIDR 前缀类型（Rust ipnet / Go net.IPNet 同位）——解析/回串、
 // network/broadcast（宿主位清/置）、contains（跨族永不含）、边界前缀与坏形。
 
@@ -153,30 +152,36 @@ private let read_request_headers(socket: TcpSocket): Result[String] = {
     return Result[String].Error("unreachable");
 };
 
-private let assert_concrete_http_error(result: Result[HttpResponse]): Void = when result in {
-    .Ok(_) then assert(false, "malformed response accepted"),
-    .Error(error) then {
-        if error is concrete: HttpError then {
-            let _ = concrete.kind();
-            assert(concrete.operation().count() > 0, "HTTP operation accessor");
-            assert(concrete.detail().count() > 0, "HTTP detail accessor");
-        } else {
-            assert(false, "malformed response should retain HttpError");
-        };
-    },
+private let assert_concrete_http_error(result: Result[HttpResponse]): Result[Void] = {
+    when result in {
+        .Ok(_) then #expect(false, message = "malformed response accepted") or return,
+        .Error(error) then {
+            if error is concrete: HttpError then {
+                let _ = concrete.kind();
+                #expect(concrete.operation().count() > 0, message = "HTTP operation accessor") or return;
+                #expect(concrete.detail().count() > 0, message = "HTTP detail accessor") or return;
+            } else {
+                #expect(false, message = "malformed response should retain HttpError") or return;
+            };
+        },
+    };
+    return pass();
 };
 
-private let assert_timeout_error(result: Result[HttpResponse]): Void = when result in {
-    .Ok(_) then assert(false, "delayed response unexpectedly succeeded"),
-    .Error(error) then {
-        if error is concrete: HttpError then {
-            assert(concrete.kind() is .Timeout(), "total deadline kind");
-            assert(concrete.operation().count() > 0, "timeout operation accessor");
-            assert(concrete.detail().count() > 0, "timeout detail accessor");
-        } else {
-            assert(false, "timeout should retain HttpError");
-        };
-    },
+private let assert_timeout_error(result: Result[HttpResponse]): Result[Void] = {
+    when result in {
+        .Ok(_) then #expect(false, message = "delayed response unexpectedly succeeded") or return,
+        .Error(error) then {
+            if error is concrete: HttpError then {
+                #expect(concrete.kind() is .Timeout(), message = "total deadline kind") or return;
+                #expect(concrete.operation().count() > 0, message = "timeout operation accessor") or return;
+                #expect(concrete.detail().count() > 0, message = "timeout detail accessor") or return;
+            } else {
+                #expect(false, message = "timeout should retain HttpError") or return;
+            };
+        },
+    };
+    return pass();
 };
 
 private let send_trailer_response(
@@ -212,19 +217,22 @@ private let read_policy_headers(socket: TcpSocket): Result[String] = {
     return Result[String].Error("unreachable");
 };
 
-private let assert_policy_kind(result: Result[HttpResponse], expected: String): Void = when result in {
-    .Ok(_) then assert(false, expected + ": unexpectedly succeeded"),
-    .Error(error) then {
-        if error is concrete: HttpError then {
-            assert(
-                expected == "redirect" and concrete.kind() is .Redirect() or expected == "proxy-auth" and concrete.kind(
-                ) is .ProxyAuth(),
-                expected + " kind",
-            );
-        } else {
-            assert(false, expected + ": concrete HttpError missing");
-        };
-    },
+private let assert_policy_kind(
+    result: Result[HttpResponse],
+    expected: String,
+): Result[Void] = {
+    when result in {
+        .Ok(_) then #expect(false, message = expected + ": unexpectedly succeeded") or return,
+        .Error(error) then {
+            if error is concrete: HttpError then {
+                #expect(expected == "redirect" and concrete.kind() is .Redirect() or expected == "proxy-auth" and concrete.kind(
+                    ) is .ProxyAuth(), message = expected + " kind") or return;
+            } else {
+                #expect(false, message = expected + ": concrete HttpError missing") or return;
+            };
+        },
+    };
+    return pass();
 };
 
 private let gzip_bytes(bytes: []UInt8): List[UInt8] = {
@@ -249,19 +257,19 @@ private let deflate_bytes(bytes: []UInt8): List[UInt8] = {
     return storage.to_list();
 };
 
-private let read_compression_headers(socket: TcpSocket): String = {
+private let read_compression_headers(socket: TcpSocket): Result[String] = {
     let collected = List[UInt8].new();
     let byte = make_bytes(1);
     while true then {
-        let n = socket.read(into = byte).unwrap();
-        assert(n == 1, "HTTP request read");
+        let n = socket.read(into = byte) or return;
+        #expect(n == 1, message = "HTTP request read") or return;
         collected.push(byte[0]);
         let text = collected.borrow_slice((window) => String.from_bytes_lossy(window));
         if text.contains("\r\n\r\n") then {
-            return text;
+            return Result[String].Ok(text);
         };
     };
-    return "";
+    return Result[String].Error("unreachable");
 };
 
 private let compression_response(prefix: String, body: FrozenList[UInt8]): List[UInt8] = {
@@ -273,20 +281,15 @@ private let compression_response(prefix: String, body: FrozenList[UInt8]): List[
 
 private type mutable OneChunkReader(mutable pending: Bool);
 
-private type unsafe sendable mutable NetHttpTestLogWriter(private storage: ByteBuffer);
-
 private type unsafe sendable mutable NetHttpTestLogSink(
-    private sink: JsonLineLogSink[NetHttpTestLogWriter],
+    private storage: List[LogRecord],
 );
 
-given NetHttpTestLogWriter: Writer {
-    public write(self, from: []UInt8 =): Result[Int] = self.storage.write(from = from);
-
-    public flush(self): Result[Void] = self.storage.flush();
-};
-
 given NetHttpTestLogSink: LogSink {
-    public write(self, record: LogRecord): Result[Void] = self.sink.write(record);
+    public write(self, record: LogRecord): Result[Void] = {
+        self.storage.push(record);
+        return Result[Void].Ok({});
+    };
 };
 
 given OneChunkReader: Reader {
@@ -309,14 +312,11 @@ private let server_response(
     logger: Logger,
 ): Result[HttpResponse] = {
     let request = context.request();
-    assert(context.request_id() > UInt64(0), "request id starts at one");
-    assert(context.peer_addr().to_string().starts_with("127.0.0.1:"), "peer address");
-    assert(not context.is_tls(), "plain server is not TLS");
-    assert(context.alpn().is_none(), "plain server has no ALPN");
-    assert(
-        context.peer_certificates().is_empty(),
-        "plain server has no peer certificate",
-    );
+    #expect(context.request_id() > UInt64(0), message = "request id starts at one") or return;
+    #expect(context.peer_addr().to_string().starts_with("127.0.0.1:"), message = "peer address") or return;
+    #expect(not context.is_tls(), message = "plain server is not TLS") or return;
+    #expect(context.alpn().is_none(), message = "plain server has no ALPN") or return;
+    #expect(context.peer_certificates().is_empty(), message = "plain server has no peer certificate") or return;
     let fields = Dict[String, LogValue].new();
     fields.insert("method", LogValue.String(request.method().to_string()));
     fields.insert("path", LogValue.String(request.url().path()));
@@ -414,7 +414,7 @@ private let send_server_frame(
     opcode: Int,
     payload: []UInt8,
 ): Result[Void] = {
-    assert(payload.count() <= 125, "test server frame payload");
+    #expect(payload.count() <= 125, message = "test server frame payload") or return;
     let header = List[UInt8].new();
     header.push(UInt8((if fin then Int(128) else Int(0)) + opcode));
     header.push(UInt8(payload.count()));
@@ -426,10 +426,10 @@ private let read_client_frame(socket: TcpSocket): Result[TestFrame] = {
     let header = make_bytes(2);
     socket.read_exact(into = header) or return;
     let fin = (header[0] & UInt8(128)) != UInt8(0);
-    assert((header[0] & UInt8(112)) == UInt8(0), "client RSV bits");
-    assert((header[1] & UInt8(128)) != UInt8(0), "client frame masked");
+    #expect((header[0] & UInt8(112)) == UInt8(0), message = "client RSV bits") or return;
+    #expect((header[1] & UInt8(128)) != UInt8(0), message = "client frame masked") or return;
     let length = Int(header[1] & UInt8(127));
-    assert(length <= 125, "test client payload size");
+    #expect(length <= 125, message = "test client payload size") or return;
     let mask = make_bytes(4);
     socket.read_exact(into = mask) or return;
     let payload = make_bytes(length);
@@ -449,72 +449,72 @@ let ip_networks(t: Test): Result[Void] = {
     let _ = t;
     // Parse + to_string round trip (canonical spelling).
     let n = IpNet.parse("10.0.0.0/8").unwrap();
-    assert(n.to_string() == "10.0.0.0/8", "v4 round trip");
-    assert(n.prefix_len() == 8, "prefix len");
-    assert(n.is_ipv4(), "is v4");
-    assert(n.addr() == IpAddr.parse("10.0.0.0").unwrap(), "stored addr keeps host bits");
-    assert(n == IpNet.parse("10.0.0.0/8").unwrap(), "IpNet equality");
+    #expect(n.to_string() == "10.0.0.0/8", message = "v4 round trip") or return;
+    #expect(n.prefix_len() == 8, message = "prefix len") or return;
+    #expect(n.is_ipv4(), message = "is v4") or return;
+    #expect(n.addr() == IpAddr.parse("10.0.0.0").unwrap(), message = "stored addr keeps host bits") or return;
+    #expect(n == IpNet.parse("10.0.0.0/8").unwrap(), message = "IpNet equality") or return;
 
     // trait 面：Parseable（泛型界）+ Hash（等值即等哈希）。
     let via_trait = parse_as[IpNet]("10.0.0.0/8");
-    assert(via_trait == n, "IpNet: Parseable bound");
-    assert(n.hash() == IpNet.parse("10.0.0.0/8").unwrap().hash(), "IpNet: Hash");
+    #expect(via_trait == n, message = "IpNet: Parseable bound") or return;
+    #expect(n.hash() == IpNet.parse("10.0.0.0/8").unwrap().hash(), message = "IpNet: Hash") or return;
 
     // Network clears host bits; broadcast sets them.
     let n2 = IpNet.parse("192.168.1.130/24").unwrap();
-    assert(n2.network() == IpAddr.parse("192.168.1.0").unwrap(), "network clears host bits");
-    assert(n2.broadcast().unwrap() == IpAddr.parse("192.168.1.255").unwrap(), "broadcast sets host bits");
-    assert(n2.network().to_string() == "192.168.1.0", "network to_string");
-    assert(n2.prefix_len() == 24, "n2 prefix len");
+    #expect(n2.network() == IpAddr.parse("192.168.1.0").unwrap(), message = "network clears host bits") or return;
+    #expect(n2.broadcast().unwrap() == IpAddr.parse("192.168.1.255").unwrap(), message = "broadcast sets host bits") or return;
+    #expect(n2.network().to_string() == "192.168.1.0", message = "network to_string") or return;
+    #expect(n2.prefix_len() == 24, message = "n2 prefix len") or return;
 
     // contains: inside / outside / family mismatch.
-    assert(n2.contains(IpAddr.parse("192.168.1.7").unwrap()), "inside");
-    assert(not n2.contains(IpAddr.parse("192.168.2.7").unwrap()), "outside");
-    assert(not n2.contains(IpAddr.parse("::1").unwrap()), "family mismatch never contains");
+    #expect(n2.contains(IpAddr.parse("192.168.1.7").unwrap()), message = "inside") or return;
+    #expect(not n2.contains(IpAddr.parse("192.168.2.7").unwrap()), message = "outside") or return;
+    #expect(not n2.contains(IpAddr.parse("::1").unwrap()), message = "family mismatch never contains") or return;
 
     // A partial-byte prefix matches on the mask.
     let n2b = IpNet.parse("10.1.2.3/12").unwrap();
-    assert(n2b.network() == IpAddr.parse("10.0.0.0").unwrap(), "/12 network rounds to the mask");
-    assert(n2b.contains(IpAddr.parse("10.15.255.255").unwrap()), "/12 contains its whole block");
-    assert(not n2b.contains(IpAddr.parse("10.16.0.0").unwrap()), "/12 excludes the next block");
+    #expect(n2b.network() == IpAddr.parse("10.0.0.0").unwrap(), message = "/12 network rounds to the mask") or return;
+    #expect(n2b.contains(IpAddr.parse("10.15.255.255").unwrap()), message = "/12 contains its whole block") or return;
+    #expect(not n2b.contains(IpAddr.parse("10.16.0.0").unwrap()), message = "/12 excludes the next block") or return;
 
     // Prefix edges: /32 (a single host) and /0 (everything of the family).
     let host = IpNet.parse("203.0.113.9/32").unwrap();
-    assert(host.contains(IpAddr.parse("203.0.113.9").unwrap()), "/32 contains itself");
-    assert(not host.contains(IpAddr.parse("203.0.113.10").unwrap()), "/32 excludes others");
+    #expect(host.contains(IpAddr.parse("203.0.113.9").unwrap()), message = "/32 contains itself") or return;
+    #expect(not host.contains(IpAddr.parse("203.0.113.10").unwrap()), message = "/32 excludes others") or return;
     let any4 = IpNet.parse("0.0.0.0/0").unwrap();
-    assert(any4.contains(IpAddr.parse("8.8.8.8").unwrap()), "/0 contains everything v4");
-    assert(not any4.contains(IpAddr.parse("::1").unwrap()), "/0 v4 excludes v6");
-    assert(any4.network() == IpAddr.parse("0.0.0.0").unwrap(), "/0 network");
+    #expect(any4.contains(IpAddr.parse("8.8.8.8").unwrap()), message = "/0 contains everything v4") or return;
+    #expect(not any4.contains(IpAddr.parse("::1").unwrap()), message = "/0 v4 excludes v6") or return;
+    #expect(any4.network() == IpAddr.parse("0.0.0.0").unwrap(), message = "/0 network") or return;
 
     // IPv6: parse, contains, network, and the absent broadcast.
     let n6 = IpNet.parse("2001:db8::/32").unwrap();
-    assert(n6.is_ipv4() == false, "is v6");
-    assert(n6.to_string() == "2001:db8::/32", "v6 round trip");
-    assert(n6.contains(IpAddr.parse("2001:db8::1").unwrap()), "v6 inside");
-    assert(not n6.contains(IpAddr.parse("2001:db9::1").unwrap()), "v6 outside");
-    assert(n6.network() == IpAddr.parse("2001:db8::").unwrap(), "v6 network");
-    assert(n6.broadcast().is_none(), "v6 has no broadcast");
+    #expect(n6.is_ipv4() == false, message = "is v6") or return;
+    #expect(n6.to_string() == "2001:db8::/32", message = "v6 round trip") or return;
+    #expect(n6.contains(IpAddr.parse("2001:db8::1").unwrap()), message = "v6 inside") or return;
+    #expect(not n6.contains(IpAddr.parse("2001:db9::1").unwrap()), message = "v6 outside") or return;
+    #expect(n6.network() == IpAddr.parse("2001:db8::").unwrap(), message = "v6 network") or return;
+    #expect(n6.broadcast().is_none(), message = "v6 has no broadcast") or return;
 
     // v6 partial-byte prefix: bit 33 splits the block.
     let n6b = IpNet.parse("2001:db8::/33").unwrap();
-    assert(n6b.contains(IpAddr.parse("2001:db8:7fff::").unwrap()), "/33 lower half inside");
-    assert(not n6b.contains(IpAddr.parse("2001:db8:8000::").unwrap()), "/33 upper half outside");
+    #expect(n6b.contains(IpAddr.parse("2001:db8:7fff::").unwrap()), message = "/33 lower half inside") or return;
+    #expect(not n6b.contains(IpAddr.parse("2001:db8:8000::").unwrap()), message = "/33 upper half outside") or return;
 
     // Checked construction validates the prefix against the family.
-    assert(IpNet.new(IpAddr.parse("10.0.0.0").unwrap(), 33).is_error(), "v4 /33 out of range");
-    assert(IpNet.new(IpAddr.parse("::1").unwrap(), 129).is_error(), "v6 /129 out of range");
-    assert(IpNet.new(IpAddr.parse("::1").unwrap(), 128).is_ok(), "v6 /128 ok");
+    #expect(IpNet.new(IpAddr.parse("10.0.0.0").unwrap(), 33).is_error(), message = "v4 /33 out of range") or return;
+    #expect(IpNet.new(IpAddr.parse("::1").unwrap(), 129).is_error(), message = "v6 /129 out of range") or return;
+    #expect(IpNet.new(IpAddr.parse("::1").unwrap(), 128).is_ok(), message = "v6 /128 ok") or return;
 
     // Malformed spellings are errors, never partial parses.
-    assert(IpNet.parse("10.0.0.0").is_error(), "missing prefix");
-    assert(IpNet.parse("10.0.0.0/").is_error(), "empty prefix");
-    assert(IpNet.parse("10.0.0.0/08").is_error(), "leading-zero prefix");
-    assert(IpNet.parse("10.0.0.0/33").is_error(), "v4 prefix out of range");
-    assert(IpNet.parse("::1/129").is_error(), "v6 prefix out of range");
-    assert(IpNet.parse("10.0.0.0/abc").is_error(), "non-numeric prefix");
-    assert(IpNet.parse("1.2.3/8").is_error(), "bad address");
-    assert(IpNet.parse("/8").is_error(), "empty address");
+    #expect(IpNet.parse("10.0.0.0").is_error(), message = "missing prefix") or return;
+    #expect(IpNet.parse("10.0.0.0/").is_error(), message = "empty prefix") or return;
+    #expect(IpNet.parse("10.0.0.0/08").is_error(), message = "leading-zero prefix") or return;
+    #expect(IpNet.parse("10.0.0.0/33").is_error(), message = "v4 prefix out of range") or return;
+    #expect(IpNet.parse("::1/129").is_error(), message = "v6 prefix out of range") or return;
+    #expect(IpNet.parse("10.0.0.0/abc").is_error(), message = "non-numeric prefix") or return;
+    #expect(IpNet.parse("1.2.3/8").is_error(), message = "bad address") or return;
+    #expect(IpNet.parse("/8").is_error(), message = "empty address") or return;
 
     return pass();
 };
@@ -528,20 +528,20 @@ let ip_addresses(t: Test): Result[Void] = {
     let a1 = Ipv4Addr.new(192, 168, 1, 100);
     let octs = a1.octets();
     // [N]T 无 count()：长度由下方逐下标断言覆盖。
-    assert(octs[0] == UInt8(192), "octet a");
-    assert(octs[1] == UInt8(168), "octet b");
-    assert(octs[2] == UInt8(1), "octet c");
-    assert(octs[3] == UInt8(100), "octet d");
+    #expect(octs[0] == UInt8(192), message = "octet a") or return;
+    #expect(octs[1] == UInt8(168), message = "octet b") or return;
+    #expect(octs[2] == UInt8(1), message = "octet c") or return;
+    #expect(octs[3] == UInt8(100), message = "octet d") or return;
 
     // ========================================================================
     // Ipv4Addr: static constructors
     // ========================================================================
     let lo = Ipv4Addr.localhost();
-    assert(lo.to_string() == "127.0.0.1", "localhost");
+    #expect(lo.to_string() == "127.0.0.1", message = "localhost") or return;
     let un = Ipv4Addr.unspecified();
-    assert(un.to_string() == "0.0.0.0", "unspecified");
+    #expect(un.to_string() == "0.0.0.0", message = "unspecified") or return;
     let bc = Ipv4Addr.broadcast();
-    assert(bc.to_string() == "255.255.255.255", "broadcast");
+    #expect(bc.to_string() == "255.255.255.255", message = "broadcast") or return;
 
     // ========================================================================
     // Ipv4Addr: from_string valid inputs
@@ -550,65 +550,65 @@ let ip_addresses(t: Test): Result[Void] = {
     when p1 in {
         .Ok(addr) then {
             let o = addr.octets();
-            assert(o[0] == UInt8(192), "parse octet a");
-            assert(o[1] == UInt8(168), "parse octet b");
-            assert(o[2] == UInt8(1), "parse octet c");
-            assert(o[3] == UInt8(1), "parse octet d");
+            #expect(o[0] == UInt8(192), message = "parse octet a") or return;
+            #expect(o[1] == UInt8(168), message = "parse octet b") or return;
+            #expect(o[2] == UInt8(1), message = "parse octet c") or return;
+            #expect(o[3] == UInt8(1), message = "parse octet d") or return;
         },
-        .Error(_) then assert(false, "from_string should succeed"),
+        .Error(_) then #expect(false, message = "from_string should succeed") or return,
     };
-    assert(is_ok(Ipv4Addr.parse("0.0.0.0")), "parse 0.0.0.0");
-    assert(is_ok(Ipv4Addr.parse("255.255.255.255")), "parse 255.255.255.255");
+    #expect(is_ok(Ipv4Addr.parse("0.0.0.0")), message = "parse 0.0.0.0") or return;
+    #expect(is_ok(Ipv4Addr.parse("255.255.255.255")), message = "parse 255.255.255.255") or return;
 
     // ========================================================================
     // Ipv4Addr: from_string invalid inputs
     // ========================================================================
-    assert(is_err_v4(Ipv4Addr.parse("01.02.03.04")), "leading zeros");
-    assert(is_err_v4(Ipv4Addr.parse("256.0.0.0")), "out of range");
-    assert(is_err_v4(Ipv4Addr.parse("192.168.1")), "incomplete");
-    assert(is_err_v4(Ipv4Addr.parse("")), "empty");
-    assert(is_err_v4(Ipv4Addr.parse("1.2.3.4.5")), "too many octets");
-    assert(is_err_v4(Ipv4Addr.parse("abc")), "non-numeric");
-    assert(is_err_v4(Ipv4Addr.parse("1..2.3")), "consecutive dots");
+    #expect(is_err_v4(Ipv4Addr.parse("01.02.03.04")), message = "leading zeros") or return;
+    #expect(is_err_v4(Ipv4Addr.parse("256.0.0.0")), message = "out of range") or return;
+    #expect(is_err_v4(Ipv4Addr.parse("192.168.1")), message = "incomplete") or return;
+    #expect(is_err_v4(Ipv4Addr.parse("")), message = "empty") or return;
+    #expect(is_err_v4(Ipv4Addr.parse("1.2.3.4.5")), message = "too many octets") or return;
+    #expect(is_err_v4(Ipv4Addr.parse("abc")), message = "non-numeric") or return;
+    #expect(is_err_v4(Ipv4Addr.parse("1..2.3")), message = "consecutive dots") or return;
 
     // ========================================================================
     // Ipv4Addr: to_string + roundtrip
     // ========================================================================
     let rt1 = Ipv4Addr.new(10, 0, 0, 1);
     let s1 = rt1.to_string();
-    assert(s1 == "10.0.0.1", "to_string");
+    #expect(s1 == "10.0.0.1", message = "to_string") or return;
     let rt1_back = Ipv4Addr.parse(s1).unwrap();
-    assert(rt1.equals(rt1_back), "roundtrip");
+    #expect(rt1.equals(rt1_back), message = "roundtrip") or return;
 
     // ========================================================================
     // Ipv4Addr: classification methods
     // ========================================================================
-    assert(Ipv4Addr.new(127, 0, 0, 1).is_loopback(), "127.0.0.1 loopback");
-    assert(Ipv4Addr.new(127, 255, 0, 0).is_loopback(), "127.255.0.0 loopback");
-    assert(not Ipv4Addr.new(128, 0, 0, 1).is_loopback(), "128.0.0.1 not loopback");
+    #expect(Ipv4Addr.new(127, 0, 0, 1).is_loopback(), message = "127.0.0.1 loopback") or return;
+    #expect(Ipv4Addr.new(127, 255, 0, 0).is_loopback(), message = "127.255.0.0 loopback") or return;
+    #expect(not Ipv4Addr.new(128, 0, 0, 1).is_loopback(), message = "128.0.0.1 not loopback") or return;
 
-    assert(Ipv4Addr.new(0, 0, 0, 0).is_unspecified(), "0.0.0.0 unspecified");
-    assert(not Ipv4Addr.new(0, 0, 0, 1).is_unspecified(), "0.0.0.1 not unspecified");
+    #expect(Ipv4Addr.new(0, 0, 0, 0).is_unspecified(), message = "0.0.0.0 unspecified") or return;
+    #expect(not Ipv4Addr.new(0, 0, 0, 1).is_unspecified(), message = "0.0.0.1 not unspecified") or return;
 
-    assert(Ipv4Addr.new(255, 255, 255, 255).is_broadcast(), "broadcast");
-    assert(not Ipv4Addr.new(255, 255, 255, 0).is_broadcast(), "not broadcast");
+    #expect(Ipv4Addr.new(255, 255, 255, 255).is_broadcast(), message = "broadcast") or return;
+    #expect(not Ipv4Addr.new(255, 255, 255, 0).is_broadcast(), message = "not broadcast") or return;
 
-    assert(Ipv4Addr.new(224, 0, 0, 1).is_multicast(), "224.0.0.1 multicast");
-    assert(Ipv4Addr.new(239, 255, 255, 255).is_multicast(), "239.x multicast");
-    assert(not Ipv4Addr.new(240, 0, 0, 1).is_multicast(), "240.x not multicast");
+    #expect(Ipv4Addr.new(224, 0, 0, 1).is_multicast(), message = "224.0.0.1 multicast") or return;
+    #expect(Ipv4Addr.new(239, 255, 255, 255).is_multicast(), message = "239.x multicast") or return;
+    #expect(not Ipv4Addr.new(240, 0, 0, 1).is_multicast(), message = "240.x not multicast") or return;
 
-    assert(Ipv4Addr.new(10, 0, 0, 1).is_private(), "10.x private");
-    assert(Ipv4Addr.new(172, 16, 0, 1).is_private(), "172.16.x private");
-    assert(Ipv4Addr.new(172, 31, 255, 255).is_private(), "172.31.x private");
-    assert(not Ipv4Addr.new(172, 32, 0, 0).is_private(), "172.32.x not private");
-    assert(Ipv4Addr.new(192, 168, 0, 1).is_private(), "192.168.x private");
-    assert(not Ipv4Addr.new(8, 8, 8, 8).is_private(), "8.8.8.8 not private");
+    #expect(Ipv4Addr.new(10, 0, 0, 1).is_private(), message = "10.x private") or return;
+    #expect(Ipv4Addr.new(172, 16, 0, 1).is_private(), message = "172.16.x private") or return;
+    #expect(Ipv4Addr.new(172, 31, 255, 255).is_private(), message = "172.31.x private") or return;
+    #expect(not Ipv4Addr.new(172, 32, 0, 0).is_private(), message = "172.32.x not private") or return;
+    #expect(Ipv4Addr.new(192, 168, 0, 1).is_private(), message = "192.168.x private") or return;
+    #expect(not Ipv4Addr.new(8, 8, 8, 8).is_private(), message = "8.8.8.8 not private") or return;
 
     // ========================================================================
     // Ipv4Addr: equals
     // ========================================================================
-    assert(Ipv4Addr.new(1, 2, 3, 4).equals(Ipv4Addr.new(1, 2, 3, 4)), "equal");
-    assert(not Ipv4Addr.new(1, 2, 3, 4).equals(Ipv4Addr.new(1, 2, 3, 5)), "not equal");
+    #expect(Ipv4Addr.new(1, 2, 3, 4).equals(Ipv4Addr.new(1, 2, 3, 4)), message = "equal") or return;
+    #expect(not Ipv4Addr.new(1, 2, 3, 4).equals(Ipv4Addr.new(1, 2, 3, 5)), message = "not equal") or return;
 
     // ========================================================================
     // Ipv6Addr: new + segments roundtrip
@@ -616,113 +616,104 @@ let ip_addresses(t: Test): Result[Void] = {
     let v6a = Ipv6Addr.new(8193, 3512, 0, 0, 0, 0, 0, 1);
     let segs = v6a.segments();
     // [N]T 无 count()：长度由下方逐下标断言覆盖。
-    assert(segs[0] == UInt16(8193), "seg a");
-    assert(segs[1] == UInt16(3512), "seg b");
-    assert(segs[7] == UInt16(1), "seg h");
+    #expect(segs[0] == UInt16(8193), message = "seg a") or return;
+    #expect(segs[1] == UInt16(3512), message = "seg b") or return;
+    #expect(segs[7] == UInt16(1), message = "seg h") or return;
 
     // ========================================================================
     // Ipv6Addr: static constructors
     // ========================================================================
     let v6lo = Ipv6Addr.localhost();
-    assert(v6lo.to_string() == "::1", "ipv6 localhost");
+    #expect(v6lo.to_string() == "::1", message = "ipv6 localhost") or return;
     let v6un = Ipv6Addr.unspecified();
-    assert(v6un.to_string() == "::", "ipv6 unspecified");
+    #expect(v6un.to_string() == "::", message = "ipv6 unspecified") or return;
 
     // ========================================================================
     // Ipv6Addr: from_string valid inputs
     // ========================================================================
-    assert(is_ok_v6(Ipv6Addr.parse("::1")), "parse ::1");
+    #expect(is_ok_v6(Ipv6Addr.parse("::1")), message = "parse ::1") or return;
     when Ipv6Addr.parse("::1") in {
-        .Ok(addr) then assert(addr.is_loopback(), "::1 is loopback"),
+        .Ok(addr) then #expect(addr.is_loopback(), message = "::1 is loopback") or return,
         .Error(_) then {},
     };
-    assert(is_ok_v6(Ipv6Addr.parse("2001:db8::1")), "parse 2001:db8::1");
-    assert(is_ok_v6(Ipv6Addr.parse("fe80::1")), "parse fe80::1");
-    assert(is_ok_v6(Ipv6Addr.parse("::")), "parse ::");
-    assert(is_ok_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:8")), "parse full form");
+    #expect(is_ok_v6(Ipv6Addr.parse("2001:db8::1")), message = "parse 2001:db8::1") or return;
+    #expect(is_ok_v6(Ipv6Addr.parse("fe80::1")), message = "parse fe80::1") or return;
+    #expect(is_ok_v6(Ipv6Addr.parse("::")), message = "parse ::") or return;
+    #expect(is_ok_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:8")), message = "parse full form") or return;
 
     // ========================================================================
     // Ipv6Addr: from_string invalid inputs
     // ========================================================================
-    assert(is_err_v6(Ipv6Addr.parse("::1::2")), "multiple ::");
-    assert(is_err_v6(Ipv6Addr.parse("")), "empty");
-    assert(is_err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:8:9")), "too many groups");
-    assert(is_err_v6(Ipv6Addr.parse("gggg::1")), "invalid hex");
+    #expect(is_err_v6(Ipv6Addr.parse("::1::2")), message = "multiple ::") or return;
+    #expect(is_err_v6(Ipv6Addr.parse("")), message = "empty") or return;
+    #expect(is_err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:8:9")), message = "too many groups") or return;
+    #expect(is_err_v6(Ipv6Addr.parse("gggg::1")), message = "invalid hex") or return;
 
     // ========================================================================
     // Ipv6Addr: to_string + roundtrip
     // ========================================================================
     let v6rt = Ipv6Addr.new(8193, 3512, 0, 0, 0, 0, 0, 1);
     let v6s = v6rt.to_string();
-    assert(v6s == "2001:db8::1", "ipv6 to_string");
+    #expect(v6s == "2001:db8::1", message = "ipv6 to_string") or return;
     let v6rt_back = Ipv6Addr.parse(v6s).unwrap();
-    assert(v6rt.equals(v6rt_back), "ipv6 roundtrip");
+    #expect(v6rt.equals(v6rt_back), message = "ipv6 roundtrip") or return;
 
     // ========================================================================
     // Ipv6Addr: classification methods
     // ========================================================================
-    assert(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1).is_loopback(), "::1 loopback");
-    assert(not Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 2).is_loopback(), "::2 not loopback");
-    assert(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 0).is_unspecified(), ":: unspecified");
-    assert(
-        not Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1).is_unspecified(),
-        "::1 not unspecified",
-    );
-    assert(Ipv6Addr.new(65280, 0, 0, 0, 0, 0, 0, 0).is_multicast(), "ff00:: multicast");
-    assert(Ipv6Addr.new(65535, 0, 0, 0, 0, 0, 0, 0).is_multicast(), "ffff:: multicast");
-    assert(
-        not Ipv6Addr.new(65279, 0, 0, 0, 0, 0, 0, 0).is_multicast(),
-        "feff:: not multicast",
-    );
+    #expect(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1).is_loopback(), message = "::1 loopback") or return;
+    #expect(not Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 2).is_loopback(), message = "::2 not loopback") or return;
+    #expect(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 0).is_unspecified(), message = ":: unspecified") or return;
+    #expect(not Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1).is_unspecified(), message = "::1 not unspecified") or return;
+    #expect(Ipv6Addr.new(65280, 0, 0, 0, 0, 0, 0, 0).is_multicast(), message = "ff00:: multicast") or return;
+    #expect(Ipv6Addr.new(65535, 0, 0, 0, 0, 0, 0, 0).is_multicast(), message = "ffff:: multicast") or return;
+    #expect(not Ipv6Addr.new(65279, 0, 0, 0, 0, 0, 0, 0).is_multicast(), message = "feff:: not multicast") or return;
 
     // ========================================================================
     // Ipv6Addr: equals
     // ========================================================================
-    assert(
-        Ipv6Addr.localhost().equals(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1)),
-        "ipv6 equal",
-    );
-    assert(not Ipv6Addr.localhost().equals(Ipv6Addr.unspecified()), "ipv6 not equal");
+    #expect(Ipv6Addr.localhost().equals(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1)), message = "ipv6 equal") or return;
+    #expect(not Ipv6Addr.localhost().equals(Ipv6Addr.unspecified()), message = "ipv6 not equal") or return;
 
     // ========================================================================
     // IpAddr: from_string auto-detect
     // ========================================================================
     let ip1 = IpAddr.parse("192.168.1.1");
-    assert(is_ok_ip(ip1), "ipaddr parse v4");
+    #expect(is_ok_ip(ip1), message = "ipaddr parse v4") or return;
     when ip1 in {
-        .Ok(addr) then assert(addr.is_ipv4(), "should be v4"),
+        .Ok(addr) then #expect(addr.is_ipv4(), message = "should be v4") or return,
         .Error(_) then {},
     };
     let ip2 = IpAddr.parse("::1");
-    assert(is_ok_ip(ip2), "ipaddr parse v6");
+    #expect(is_ok_ip(ip2), message = "ipaddr parse v6") or return;
     when ip2 in {
-        .Ok(addr) then assert(addr.is_ipv6(), "should be v6"),
+        .Ok(addr) then #expect(addr.is_ipv6(), message = "should be v6") or return,
         .Error(_) then {},
     };
-    assert(is_err_ip(IpAddr.parse("not_an_ip")), "ipaddr invalid");
-    assert(is_err_ip(IpAddr.parse("")), "ipaddr empty");
+    #expect(is_err_ip(IpAddr.parse("not_an_ip")), message = "ipaddr invalid") or return;
+    #expect(is_err_ip(IpAddr.parse("")), message = "ipaddr empty") or return;
 
     // ========================================================================
     // IpAddr: delegation methods
     // ========================================================================
     let ipv4_lo = IpAddr.V4(Ipv4Addr.localhost());
-    assert(ipv4_lo.is_loopback(), "v4 loopback delegate");
-    assert(not ipv4_lo.is_unspecified(), "v4 not unspecified delegate");
-    assert(not ipv4_lo.is_multicast(), "v4 not multicast delegate");
-    assert(ipv4_lo.is_ipv4(), "is_ipv4");
-    assert(not ipv4_lo.is_ipv6(), "not is_ipv6");
-    assert(ipv4_lo.to_string() == "127.0.0.1", "v4 to_string delegate");
+    #expect(ipv4_lo.is_loopback(), message = "v4 loopback delegate") or return;
+    #expect(not ipv4_lo.is_unspecified(), message = "v4 not unspecified delegate") or return;
+    #expect(not ipv4_lo.is_multicast(), message = "v4 not multicast delegate") or return;
+    #expect(ipv4_lo.is_ipv4(), message = "is_ipv4") or return;
+    #expect(not ipv4_lo.is_ipv6(), message = "not is_ipv6") or return;
+    #expect(ipv4_lo.to_string() == "127.0.0.1", message = "v4 to_string delegate") or return;
 
     let ipv6_lo = IpAddr.V6(Ipv6Addr.localhost());
-    assert(ipv6_lo.is_loopback(), "v6 loopback delegate");
-    assert(not ipv6_lo.is_unspecified(), "v6 not unspecified delegate");
-    assert(ipv6_lo.is_ipv6(), "is_ipv6");
-    assert(not ipv6_lo.is_ipv4(), "not is_ipv4");
-    assert(ipv6_lo.to_string() == "::1", "v6 to_string delegate");
+    #expect(ipv6_lo.is_loopback(), message = "v6 loopback delegate") or return;
+    #expect(not ipv6_lo.is_unspecified(), message = "v6 not unspecified delegate") or return;
+    #expect(ipv6_lo.is_ipv6(), message = "is_ipv6") or return;
+    #expect(not ipv6_lo.is_ipv4(), message = "not is_ipv4") or return;
+    #expect(ipv6_lo.to_string() == "::1", message = "v6 to_string delegate") or return;
 
     let ip_rt = IpAddr.parse("10.0.0.1").unwrap();
     let ip_rt_back = IpAddr.parse(ip_rt.to_string()).unwrap();
-    assert(ip_rt.equals(ip_rt_back), "ipaddr roundtrip");
+    #expect(ip_rt.equals(ip_rt_back), message = "ipaddr roundtrip") or return;
 
     // ========================================================================
     // IpAddr: equals
@@ -730,12 +721,9 @@ let ip_addresses(t: Test): Result[Void] = {
     let eq1 = IpAddr.V4(Ipv4Addr.new(1, 2, 3, 4));
     let eq2 = IpAddr.V4(Ipv4Addr.new(1, 2, 3, 4));
     let eq3 = IpAddr.V6(Ipv6Addr.localhost());
-    assert(eq1.equals(eq2), "ipaddr v4 equal");
-    assert(not eq1.equals(eq3), "ipaddr v4 != v6");
-    assert(
-        eq3.equals(IpAddr.V6(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1))),
-        "ipaddr v6 equal",
-    );
+    #expect(eq1.equals(eq2), message = "ipaddr v4 equal") or return;
+    #expect(not eq1.equals(eq3), message = "ipaddr v4 != v6") or return;
+    #expect(eq3.equals(IpAddr.V6(Ipv6Addr.new(0, 0, 0, 0, 0, 0, 0, 1))), message = "ipaddr v6 equal") or return;
     return pass();
 };
 
@@ -745,48 +733,48 @@ let ip_address_parse_edges(t: Test): Result[Void] = {
     // ========================================================================
     // Ipv4Addr: octet accumulation must not wrap modulo 2^64
     // ========================================================================
-    assert(err_v4(Ipv4Addr.parse("18446744073709551616.1.2.3")), "2^64 wrap rejected");
-    assert(err_v4(Ipv4Addr.parse("4294967296.1.2.3")), "2^32 wrap rejected");
-    assert(err_v4(Ipv4Addr.parse("999.1.2.3")), "999 rejected");
-    assert(err_v4(Ipv4Addr.parse("1.2.3.9999")), "9999 rejected");
-    assert(err_v4(Ipv4Addr.parse("1844674407370955161618446744073709551616.1.2.3")), "long wrap rejected");
+    #expect(err_v4(Ipv4Addr.parse("18446744073709551616.1.2.3")), message = "2^64 wrap rejected") or return;
+    #expect(err_v4(Ipv4Addr.parse("4294967296.1.2.3")), message = "2^32 wrap rejected") or return;
+    #expect(err_v4(Ipv4Addr.parse("999.1.2.3")), message = "999 rejected") or return;
+    #expect(err_v4(Ipv4Addr.parse("1.2.3.9999")), message = "9999 rejected") or return;
+    #expect(err_v4(Ipv4Addr.parse("1844674407370955161618446744073709551616.1.2.3")), message = "long wrap rejected") or return;
     // still accepted: valid octets and a zero octet
-    assert(not err_v4(Ipv4Addr.parse("0.1.2.3")), "0.1.2.3 ok");
-    assert(not err_v4(Ipv4Addr.parse("255.255.255.255")), "255.255.255.255 ok");
+    #expect(not err_v4(Ipv4Addr.parse("0.1.2.3")), message = "0.1.2.3 ok") or return;
+    #expect(not err_v4(Ipv4Addr.parse("255.255.255.255")), message = "255.255.255.255 ok") or return;
 
     // ========================================================================
     // Ipv6Addr: embedded dotted-quad tail (RFC 4291 §2.2 / RFC 5952 §5)
     // ========================================================================
-    assert(ok_v6(Ipv6Addr.parse("::ffff:192.168.1.1")), "::ffff:192.168.1.1 ok");
+    #expect(ok_v6(Ipv6Addr.parse("::ffff:192.168.1.1")), message = "::ffff:192.168.1.1 ok") or return;
     when Ipv6Addr.parse("::ffff:192.168.1.1") in {
-        .Ok(a) then assert(a.to_string() == "::ffff:c0a8:101", "map form: " + a.to_string()),
-        .Error(_) then assert(false, "should parse"),
+        .Ok(a) then #expect(a.to_string() == "::ffff:c0a8:101", message = "map form: " + a.to_string()) or return,
+        .Error(_) then #expect(false, message = "should parse") or return,
     };
-    assert(ok_v6(Ipv6Addr.parse("::192.168.1.1")), "::192.168.1.1 ok");
+    #expect(ok_v6(Ipv6Addr.parse("::192.168.1.1")), message = "::192.168.1.1 ok") or return;
     when Ipv6Addr.parse("::192.168.1.1") in {
-        .Ok(a) then assert(a.to_string() == "::c0a8:101", "v4-compat form: " + a.to_string()),
-        .Error(_) then assert(false, "should parse"),
+        .Ok(a) then #expect(a.to_string() == "::c0a8:101", message = "v4-compat form: " + a.to_string()) or return,
+        .Error(_) then #expect(false, message = "should parse") or return,
     };
-    assert(ok_v6(Ipv6Addr.parse("1:2:3:4:5:6:1.2.3.4")), "full embedded ok");
+    #expect(ok_v6(Ipv6Addr.parse("1:2:3:4:5:6:1.2.3.4")), message = "full embedded ok") or return;
     when Ipv6Addr.parse("1:2:3:4:5:6:1.2.3.4") in {
-        .Ok(a) then assert(a.to_string() == "1:2:3:4:5:6:102:304", "full embedded: " + a.to_string()),
-        .Error(_) then assert(false, "should parse"),
+        .Ok(a) then #expect(a.to_string() == "1:2:3:4:5:6:102:304", message = "full embedded: " + a.to_string()) or return,
+        .Error(_) then #expect(false, message = "should parse") or return,
     };
-    assert(err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:1.2.3.4")), "9 groups rejected");
-    assert(err_v6(Ipv6Addr.parse("::1.2.3.4.5")), "bad embedded v4 rejected");
-    assert(err_v6(Ipv6Addr.parse("1.2.3.4")), "bare v4 is not v6");
-    assert(err_v6(Ipv6Addr.parse("::1.2.3.4:5")), "embedded v4 must be the tail");
+    #expect(err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:1.2.3.4")), message = "9 groups rejected") or return;
+    #expect(err_v6(Ipv6Addr.parse("::1.2.3.4.5")), message = "bad embedded v4 rejected") or return;
+    #expect(err_v6(Ipv6Addr.parse("1.2.3.4")), message = "bare v4 is not v6") or return;
+    #expect(err_v6(Ipv6Addr.parse("::1.2.3.4:5")), message = "embedded v4 must be the tail") or return;
 
     // ========================================================================
     // Ipv6Addr: '::' must compress at least one group (RFC 4291 §2.2)
     // ========================================================================
-    assert(err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:8::")), "trailing :: over 8 groups rejected");
-    assert(err_v6(Ipv6Addr.parse("::1:2:3:4:5:6:7:8")), "leading :: over 8 groups rejected");
-    assert(err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7::8")), ":: compressing zero groups rejected");
-    assert(err_v6(Ipv6Addr.parse("1:2:3:4:5:6::1.2.3.4")), ":: compressing zero groups (embedded) rejected");
-    assert(ok_v6(Ipv6Addr.parse("::")), ":: ok");
-    assert(ok_v6(Ipv6Addr.parse("1:2:3:4:5:6:7::")), "1:2:3:4:5:6:7:: ok");
-    assert(ok_v6(Ipv6Addr.parse("::ffff:255.255.255.255")), "::ffff:255.255.255.255 ok");
+    #expect(err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7:8::")), message = "trailing :: over 8 groups rejected") or return;
+    #expect(err_v6(Ipv6Addr.parse("::1:2:3:4:5:6:7:8")), message = "leading :: over 8 groups rejected") or return;
+    #expect(err_v6(Ipv6Addr.parse("1:2:3:4:5:6:7::8")), message = ":: compressing zero groups rejected") or return;
+    #expect(err_v6(Ipv6Addr.parse("1:2:3:4:5:6::1.2.3.4")), message = ":: compressing zero groups (embedded) rejected") or return;
+    #expect(ok_v6(Ipv6Addr.parse("::")), message = ":: ok") or return;
+    #expect(ok_v6(Ipv6Addr.parse("1:2:3:4:5:6:7::")), message = "1:2:3:4:5:6:7:: ok") or return;
+    #expect(ok_v6(Ipv6Addr.parse("::ffff:255.255.255.255")), message = "::ffff:255.255.255.255 ok") or return;
     return pass();
 };
 
@@ -798,27 +786,27 @@ let socket_addresses(t: Test): Result[Void] = {
     // ========================================================================
     let ip = IpAddr.V4(Ipv4Addr.new(127, 0, 0, 1));
     let sa = SocketAddr.new(ip, UInt16(8080));
-    assert(sa.port() == UInt16(8080), "port");
-    assert(sa.is_ipv4(), "is_ipv4");
-    assert(not sa.is_ipv6(), "not is_ipv6");
-    assert(sa.ip().is_loopback(), "ip is loopback");
+    #expect(sa.port() == UInt16(8080), message = "port") or return;
+    #expect(sa.is_ipv4(), message = "is_ipv4") or return;
+    #expect(not sa.is_ipv6(), message = "not is_ipv6") or return;
+    #expect(sa.ip().is_loopback(), message = "ip is loopback") or return;
 
     // ========================================================================
     // SocketAddr: from_ipv4
     // ========================================================================
     let sa4 = SocketAddr.from_ipv4(Ipv4Addr.new(10, 0, 0, 1), UInt16(3000));
-    assert(sa4.port() == UInt16(3000), "from_ipv4 port");
-    assert(sa4.is_ipv4(), "from_ipv4 is_ipv4");
-    assert(sa4.ip().to_string() == "10.0.0.1", "from_ipv4 ip");
+    #expect(sa4.port() == UInt16(3000), message = "from_ipv4 port") or return;
+    #expect(sa4.is_ipv4(), message = "from_ipv4 is_ipv4") or return;
+    #expect(sa4.ip().to_string() == "10.0.0.1", message = "from_ipv4 ip") or return;
 
     // ========================================================================
     // SocketAddr: from_ipv6
     // ========================================================================
     let sa6 = SocketAddr.from_ipv6(Ipv6Addr.localhost(), UInt16(9090));
-    assert(sa6.port() == UInt16(9090), "from_ipv6 port");
-    assert(sa6.is_ipv6(), "from_ipv6 is_ipv6");
-    assert(not sa6.is_ipv4(), "from_ipv6 not is_ipv4");
-    assert(sa6.ip().to_string() == "::1", "from_ipv6 ip");
+    #expect(sa6.port() == UInt16(9090), message = "from_ipv6 port") or return;
+    #expect(sa6.is_ipv6(), message = "from_ipv6 is_ipv6") or return;
+    #expect(not sa6.is_ipv4(), message = "from_ipv6 not is_ipv4") or return;
+    #expect(sa6.ip().to_string() == "::1", message = "from_ipv6 ip") or return;
 
     // ========================================================================
     // SocketAddr: from_string valid inputs
@@ -826,47 +814,47 @@ let socket_addresses(t: Test): Result[Void] = {
     let ps1 = SocketAddr.parse("127.0.0.1:8080");
     when ps1 in {
         .Ok(addr) then {
-            assert(addr.port() == UInt16(8080), "parse v4 port");
-            assert(addr.is_ipv4(), "parse v4 is_ipv4");
-            assert(addr.ip().to_string() == "127.0.0.1", "parse v4 ip");
+            #expect(addr.port() == UInt16(8080), message = "parse v4 port") or return;
+            #expect(addr.is_ipv4(), message = "parse v4 is_ipv4") or return;
+            #expect(addr.ip().to_string() == "127.0.0.1", message = "parse v4 ip") or return;
         },
-        .Error(_) then assert(false, "from_string v4 should succeed"),
+        .Error(_) then #expect(false, message = "from_string v4 should succeed") or return,
     };
     let ps2 = SocketAddr.parse("[::1]:8080");
     when ps2 in {
         .Ok(addr) then {
-            assert(addr.port() == UInt16(8080), "parse v6 port");
-            assert(addr.is_ipv6(), "parse v6 is_ipv6");
-            assert(addr.ip().to_string() == "::1", "parse v6 ip");
+            #expect(addr.port() == UInt16(8080), message = "parse v6 port") or return;
+            #expect(addr.is_ipv6(), message = "parse v6 is_ipv6") or return;
+            #expect(addr.ip().to_string() == "::1", message = "parse v6 ip") or return;
         },
-        .Error(_) then assert(false, "from_string v6 should succeed"),
+        .Error(_) then #expect(false, message = "from_string v6 should succeed") or return,
     };
-    assert(is_ok_sa(SocketAddr.parse("0.0.0.0:0")), "parse 0.0.0.0:0");
-    assert(is_ok_sa(SocketAddr.parse("255.255.255.255:65535")), "parse max");
+    #expect(is_ok_sa(SocketAddr.parse("0.0.0.0:0")), message = "parse 0.0.0.0:0") or return;
+    #expect(is_ok_sa(SocketAddr.parse("255.255.255.255:65535")), message = "parse max") or return;
 
     // ========================================================================
     // SocketAddr: from_string invalid inputs
     // ========================================================================
-    assert(is_err_sa(SocketAddr.parse("")), "empty");
-    assert(is_err_sa(SocketAddr.parse("127.0.0.1")), "no port");
-    assert(is_err_sa(SocketAddr.parse(":8080")), "no ip");
-    assert(is_err_sa(SocketAddr.parse("127.0.0.1:99999")), "port out of range");
-    assert(is_err_sa(SocketAddr.parse("[::1]")), "v6 no port");
-    assert(is_err_sa(SocketAddr.parse("[::1]:")), "v6 empty port");
-    assert(is_err_sa(SocketAddr.parse("127.0.0.1:08080")), "leading zero port");
+    #expect(is_err_sa(SocketAddr.parse("")), message = "empty") or return;
+    #expect(is_err_sa(SocketAddr.parse("127.0.0.1")), message = "no port") or return;
+    #expect(is_err_sa(SocketAddr.parse(":8080")), message = "no ip") or return;
+    #expect(is_err_sa(SocketAddr.parse("127.0.0.1:99999")), message = "port out of range") or return;
+    #expect(is_err_sa(SocketAddr.parse("[::1]")), message = "v6 no port") or return;
+    #expect(is_err_sa(SocketAddr.parse("[::1]:")), message = "v6 empty port") or return;
+    #expect(is_err_sa(SocketAddr.parse("127.0.0.1:08080")), message = "leading zero port") or return;
 
     // ========================================================================
     // SocketAddr: to_string + roundtrip
     // ========================================================================
     let ts1 = SocketAddr.from_ipv4(Ipv4Addr.new(192, 168, 1, 1), UInt16(443));
-    assert(ts1.to_string() == "192.168.1.1:443", "v4 to_string");
+    #expect(ts1.to_string() == "192.168.1.1:443", message = "v4 to_string") or return;
     let ts1_back = SocketAddr.parse(ts1.to_string()).unwrap();
-    assert(ts1.equals(ts1_back), "v4 roundtrip");
+    #expect(ts1.equals(ts1_back), message = "v4 roundtrip") or return;
 
     let ts2 = SocketAddr.from_ipv6(Ipv6Addr.localhost(), UInt16(80));
-    assert(ts2.to_string() == "[::1]:80", "v6 to_string");
+    #expect(ts2.to_string() == "[::1]:80", message = "v6 to_string") or return;
     let ts2_back = SocketAddr.parse(ts2.to_string()).unwrap();
-    assert(ts2.equals(ts2_back), "v6 roundtrip");
+    #expect(ts2.equals(ts2_back), message = "v6 roundtrip") or return;
 
     // ========================================================================
     // SocketAddr: equals
@@ -874,8 +862,8 @@ let socket_addresses(t: Test): Result[Void] = {
     let e1 = SocketAddr.from_ipv4(Ipv4Addr.new(1, 2, 3, 4), UInt16(80));
     let e2 = SocketAddr.from_ipv4(Ipv4Addr.new(1, 2, 3, 4), UInt16(80));
     let e3 = SocketAddr.from_ipv4(Ipv4Addr.new(1, 2, 3, 4), UInt16(81));
-    assert(e1.equals(e2), "equal");
-    assert(not e1.equals(e3), "not equal different port");
+    #expect(e1.equals(e2), message = "equal") or return;
+    #expect(not e1.equals(e3), message = "not equal different port") or return;
 
     // ========================================================================
     // Shutdown: enum variants exist
@@ -885,17 +873,17 @@ let socket_addresses(t: Test): Result[Void] = {
     let s3 = Shutdown.Both();
     when s1 in {
         .Read() then {},
-        .Write() then assert(false, "should be Read"),
-        .Both() then assert(false, "should be Read"),
+        .Write() then #expect(false, message = "should be Read") or return,
+        .Both() then #expect(false, message = "should be Read") or return,
     };
     when s2 in {
-        .Read() then assert(false, "should be Write"),
+        .Read() then #expect(false, message = "should be Write") or return,
         .Write() then {},
-        .Both() then assert(false, "should be Write"),
+        .Both() then #expect(false, message = "should be Write") or return,
     };
     when s3 in {
-        .Read() then assert(false, "should be Both"),
-        .Write() then assert(false, "should be Both"),
+        .Read() then #expect(false, message = "should be Both") or return,
+        .Write() then #expect(false, message = "should be Both") or return,
         .Both() then {},
     };
     return pass();
@@ -912,22 +900,22 @@ let socket_option_encoding(t: Test): Result[Void] = {
 
     sock.set_read_timeout(Option[Duration].Some(2s)).unwrap();
     when sock.read_timeout().unwrap() in {
-        .Some(d) then assert(d.as_seconds() == Int64(2), "read timeout 2s"),
-        .None() then assert(false, "read timeout should be Some"),
+        .Some(d) then #expect(d.as_seconds() == Int64(2), message = "read timeout 2s") or return,
+        .None() then #expect(false, message = "read timeout should be Some") or return,
     };
 
     sock.set_write_timeout(Option[Duration].Some(3s)).unwrap();
     when sock.write_timeout().unwrap() in {
-        .Some(d) then assert(d.as_seconds() == Int64(3), "write timeout 3s"),
-        .None() then assert(false, "write timeout should be Some"),
+        .Some(d) then #expect(d.as_seconds() == Int64(3), message = "write timeout 3s") or return,
+        .None() then #expect(false, message = "write timeout should be Some") or return,
     };
 
     // Sub-second durations pin the millisecond/microsecond fields of the
     // encoding (a seconds-vs-milliseconds confusion shows up here).
     sock.set_read_timeout(Option[Duration].Some(1500ms)).unwrap();
     when sock.read_timeout().unwrap() in {
-        .Some(d) then assert(d.as_milliseconds() == Int64(1500), "read timeout 1500ms"),
-        .None() then assert(false, "read timeout should be Some"),
+        .Some(d) then #expect(d.as_milliseconds() == Int64(1500), message = "read timeout 1500ms") or return,
+        .None() then #expect(false, message = "read timeout should be Some") or return,
     };
     // 240ms, not 250ms: the kernel stores SO_RCVTIMEO in timer ticks, and
     // 250ms lands on a half tick at HZ=250 -- it reads back 252ms there.
@@ -935,19 +923,19 @@ let socket_option_encoding(t: Test): Result[Void] = {
     // 300/1000), so the set/get round-trip is exact on Windows and POSIX.
     sock.set_read_timeout(Option[Duration].Some(240ms)).unwrap();
     when sock.read_timeout().unwrap() in {
-        .Some(d) then assert(d.as_milliseconds() == Int64(240), "read timeout 240ms"),
-        .None() then assert(false, "read timeout should be Some"),
+        .Some(d) then #expect(d.as_milliseconds() == Int64(240), message = "read timeout 240ms") or return,
+        .None() then #expect(false, message = "read timeout should be Some") or return,
     };
 
     // None clears the timeout
     sock.set_read_timeout(Option[Duration].None()).unwrap();
     when sock.read_timeout().unwrap() in {
-        .Some(_) then assert(false, "cleared read timeout should be None"),
+        .Some(_) then #expect(false, message = "cleared read timeout should be None") or return,
         .None() then {},
     };
     sock.set_write_timeout(Option[Duration].None()).unwrap();
     when sock.write_timeout().unwrap() in {
-        .Some(_) then assert(false, "cleared write timeout should be None"),
+        .Some(_) then #expect(false, message = "cleared write timeout should be None") or return,
         .None() then {},
     };
 
@@ -957,20 +945,14 @@ let socket_option_encoding(t: Test): Result[Void] = {
     // ========================================================================
     let empty = make_bytes(0);
     when sock.recv_from(into = empty) in {
-        .Ok(_) then assert(false, "empty span should be an error"),
-        .Error(e) then assert(
-            e.message() == "recv_from: buffer span is empty",
-            "empty span error text",
-        ),
+        .Ok(_) then #expect(false, message = "empty span should be an error") or return,
+        .Error(e) then #expect(e.message() == "recv_from: buffer span is empty", message = "empty span error text") or return,
     };
 
     let big = make_bytes(8);
     when sock.recv_from(into = big[3..<3]) in {
-        .Ok(_) then assert(false, "empty sub-span should be an error"),
-        .Error(e) then assert(
-            e.message() == "recv_from: buffer span is empty",
-            "empty sub-span error text",
-        ),
+        .Ok(_) then #expect(false, message = "empty sub-span should be an error") or return,
+        .Error(e) then #expect(e.message() == "recv_from: buffer span is empty", message = "empty sub-span error text") or return,
     };
     return pass();
 };
@@ -992,23 +974,17 @@ let socket_read_timeout(t: Test): Result[Void] = {
 
     let client = TcpSocket.connect(server_addr.to_string()).expect("connect");
     client.set_read_timeout(Option[Duration].Some(100ms)).expect("set read timeout");
-    assert(
-        client.read_timeout().unwrap() == Option[Duration].Some(100ms),
-        "read_timeout getter round-trips",
-    );
+    #expect(client.read_timeout().unwrap() == Option[Duration].Some(100ms), message = "read_timeout getter round-trips") or return;
 
     let mutable buf = make_bytes(64);
     let start = MonoTime.now();
     when client.read(into = buf) in {
-        .Ok(_) then panic("read must time out on a silent peer"),
-        .Error(e) then assert(
-            e.message() == "operation timed out",
-            "timeout error text, got: \(e.message())",
-        ),
+        .Ok(_) then #expect(false, message = "read must time out on a silent peer") or return,
+        .Error(e) then #expect(e.message() == "operation timed out", message = "timeout error text, got: \(e.message())") or return,
     };
     let elapsed = start.elapsed().as_milliseconds();
-    assert(elapsed >= 80, "timeout fires near the deadline, got \(elapsed)ms");
-    assert(elapsed < 500, "timeout does not wait for the peer, got \(elapsed)ms");
+    #expect(elapsed >= 80, message = "timeout fires near the deadline, got \(elapsed)ms") or return;
+    #expect(elapsed < 500, message = "timeout does not wait for the peer, got \(elapsed)ms") or return;
 
     // client 的 Drop = 关闭（句柄出域即收场）。
     let _ = server.wait();
@@ -1027,15 +1003,16 @@ let tcp_public_contract(t: Test): Result[Void] = {
 
     let echo_done = AtomicBool.new(false);
     let server_thread = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let pair = listener.accept().expect("tcp_echo server accept");
             let client_sock = pair.first;
             let mutable rbuf = make_bytes(64);
             let n = client_sock.read(into = rbuf).expect("tcp_echo server read");
-            assert(n > 0, "server read bytes");
+            #expect(n > 0, message = "server read bytes") or return;
             client_sock.write(from = rbuf[0..<n]).expect("tcp_echo server write");
             client_sock.shutdown(Shutdown.Both()).expect("tcp_echo server shutdown");
             echo_done.store(true);
+            return pass();
         },
     );
 
@@ -1047,15 +1024,15 @@ let tcp_public_contract(t: Test): Result[Void] = {
 
     let mutable rbuf = make_bytes(64);
     let n = client.read(into = rbuf).expect("tcp_echo client read");
-    assert(n == 9, "client read 9 bytes");
+    #expect(n == 9, message = "client read 9 bytes") or return;
     let content = unsafe {
         String.from_bytes(rbuf[0..<n]).expect("tcp_echo utf8 decode")
     };
-    assert(content == "hello tcp", "echo content");
+    #expect(content == "hello tcp", message = "echo content") or return;
     client.shutdown(Shutdown.Both()).expect("tcp_echo client shutdown");
 
-    server_thread.wait().expect("tcp_echo server wait");
-    assert(echo_done.load(), "echo done");
+    let _ = server_thread.wait() or return;
+    #expect(echo_done.load(), message = "echo done") or return;
 
     // ========================================================================
     // 2. local_addr / peer_addr
@@ -1063,8 +1040,8 @@ let tcp_public_contract(t: Test): Result[Void] = {
     let listener2 = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => listener2.close());
     let addr2 = listener2.local_addr().unwrap();
-    assert(addr2.is_ipv4(), "listener addr is ipv4");
-    assert(addr2.ip().to_string() == "127.0.0.1", "listener ip");
+    #expect(addr2.is_ipv4(), message = "listener addr is ipv4") or return;
+    #expect(addr2.ip().to_string() == "127.0.0.1", message = "listener ip") or return;
 
     let server_thread2 = spawn_parallel_task(
         () => {
@@ -1075,9 +1052,9 @@ let tcp_public_contract(t: Test): Result[Void] = {
 
     let client2 = TcpSocket.connect(addr2.to_string()).unwrap();
     let cl_local = client2.local_addr().unwrap();
-    assert(cl_local.is_ipv4(), "client local is ipv4");
+    #expect(cl_local.is_ipv4(), message = "client local is ipv4") or return;
     let cl_peer = client2.peer_addr().unwrap();
-    assert(cl_peer.equals(addr2), "client peer == server addr");
+    #expect(cl_peer.equals(addr2), message = "client peer == server addr") or return;
 
     let _ = server_thread2.wait();
 
@@ -1098,10 +1075,10 @@ let tcp_public_contract(t: Test): Result[Void] = {
     let client3 = TcpSocket.connect(addr3.to_string()).unwrap();
     client3.set_nodelay(true).unwrap();
     let nd = client3.nodelay().unwrap();
-    assert(nd, "nodelay should be true");
+    #expect(nd, message = "nodelay should be true") or return;
     client3.set_nodelay(false).unwrap();
     let nd2 = client3.nodelay().unwrap();
-    assert(not nd2, "nodelay should be false");
+    #expect(not nd2, message = "nodelay should be false") or return;
 
     let _ = server_thread3.wait();
 
@@ -1124,22 +1101,22 @@ let tcp_public_contract(t: Test): Result[Void] = {
     client4.set_read_timeout(Option[Duration].Some(timeout_dur)).unwrap();
     let rt = client4.read_timeout().unwrap();
     when rt in {
-        .Some(d) then assert(d.as_seconds() == Int64(2), "read timeout 2s"),
-        .None() then assert(false, "read timeout should be Some"),
+        .Some(d) then #expect(d.as_seconds() == Int64(2), message = "read timeout 2s") or return,
+        .None() then #expect(false, message = "read timeout should be Some") or return,
     };
 
     client4.set_write_timeout(Option[Duration].Some(3s)).unwrap();
     let wt = client4.write_timeout().unwrap();
     when wt in {
-        .Some(d) then assert(d.as_seconds() == Int64(3), "write timeout 3s"),
-        .None() then assert(false, "write timeout should be Some"),
+        .Some(d) then #expect(d.as_seconds() == Int64(3), message = "write timeout 3s") or return,
+        .None() then #expect(false, message = "write timeout should be Some") or return,
     };
 
     // Clear timeout
     client4.set_read_timeout(Option[Duration].None()).unwrap();
     let rt2 = client4.read_timeout().unwrap();
     when rt2 in {
-        .Some(_) then assert(false, "read timeout should be None"),
+        .Some(_) then #expect(false, message = "read timeout should be None") or return,
         .None() then {},
     };
 
@@ -1153,25 +1130,16 @@ let tcp_public_contract(t: Test): Result[Void] = {
     let refused_addr = refused_listener.local_addr().unwrap();
     refused_listener.close().unwrap();
     let bad = TcpSocket.connect(refused_addr.to_string());
-    assert(is_err_tcp(bad), "connect to released ephemeral port should fail");
+    #expect(is_err_tcp(bad), message = "connect to released ephemeral port should fail") or return;
     when bad in {
-        .Ok(_) then panic("released port should not connect"),
+        .Ok(_) then #expect(false, message = "released port should not connect") or return,
         .Error(e) then {
             if e is se: SystemError then {
-                assert(
-                    se.kind() is .ConnectionRefused(),
-                    "connect failure maps to ConnectionRefused",
-                );
-                assert(
-                    se.operation() == "connect TCP socket",
-                    "connect operation is retained",
-                );
-                assert(
-                    se.subject() == Option[String].Some(refused_addr.to_string()),
-                    "connect subject is retained",
-                );
+                #expect(se.kind() is .ConnectionRefused(), message = "connect failure maps to ConnectionRefused") or return;
+                #expect(se.operation() == "connect TCP socket", message = "connect operation is retained") or return;
+                #expect(se.subject() == Option[String].Some(refused_addr.to_string()), message = "connect subject is retained") or return;
             } else {
-                panic("connect failure must expose SystemError");
+                #expect(false, message = "connect failure must expose SystemError") or return;
             };
         },
     };
@@ -1197,13 +1165,13 @@ let tcp_public_contract(t: Test): Result[Void] = {
     // Read the data first
     let mutable rbuf6 = make_bytes(64);
     let n6 = client6.read(into = rbuf6).unwrap();
-    assert(n6 == 3, "read 3 bytes");
+    #expect(n6 == 3, message = "read 3 bytes") or return;
 
     // Server has closed, next read should return 0 (EOF)
     let _ = server_thread6.wait();
     let mutable rbuf6b = make_bytes(64);
     let n6b = client6.read(into = rbuf6b).unwrap();
-    assert(n6b == 0, "EOF after peer close");
+    #expect(n6b == 0, message = "EOF after peer close") or return;
     return pass();
 };
 
@@ -1236,19 +1204,16 @@ let dial_and_accept_timeouts(t: Test): Result[Void] = {
     let refused_addr = refused_listener.local_addr().unwrap();
     refused_listener.close().unwrap();
     when TcpSocket.try_connect(refused_addr.to_string(), timeout = 5s) in {
-        .Ok(_) then assert(false, "refused connect must be an error"),
-        .Error(e) then assert(
-            not is_timeout_error(e),
-            "refused connect is not a timeout",
-        ),
+        .Ok(_) then #expect(false, message = "refused connect must be an error") or return,
+        .Error(e) then #expect(not is_timeout_error(e), message = "refused connect is not a timeout") or return,
     };
 
     // A negative dial deadline is rejected.
     let neg = Duration.new(seconds = Int64(0) - Int64(1), nanoseconds = Int64(0)).unwrap(
     );
     when TcpSocket.try_connect(refused_addr.to_string(), timeout = neg) in {
-        .Ok(_) then assert(false, "negative timeout should fail"),
-        .Error(e) then assert(not is_timeout_error(e), "negative timeout is rejected"),
+        .Ok(_) then #expect(false, message = "negative timeout should fail") or return,
+        .Error(e) then #expect(not is_timeout_error(e), message = "negative timeout is rejected") or return,
     };
 
     // ========================================================================
@@ -1257,33 +1222,30 @@ let dial_and_accept_timeouts(t: Test): Result[Void] = {
     // ========================================================================
     let listener2 = TcpSocketListener.bind("127.0.0.1:0").expect("bind listener2");
     t.cleanup(() => listener2.close());
-    assert(listener2.accept_timeout().is_none(), "accept timeout starts unset");
+    #expect(listener2.accept_timeout().is_none(), message = "accept timeout starts unset") or return;
 
     listener2.set_accept_timeout(Option[Duration].Some(100ms)).expect(
         "set accept timeout",
     );
     when listener2.accept_timeout() in {
-        .Some(d) then assert(
-            d.as_milliseconds() == 100,
-            "accept timeout getter round-trips",
-        ),
-        .None() then assert(false, "accept timeout should be Some"),
+        .Some(d) then #expect(d.as_milliseconds() == 100, message = "accept timeout getter round-trips") or return,
+        .None() then #expect(false, message = "accept timeout should be Some") or return,
     };
 
     // No client: the deadline expires and accept reports TimedOut.
     when listener2.accept() in {
-        .Ok(_) then assert(false, "idle accept should time out"),
-        .Error(e) then assert(is_timeout_error(e), "idle accept is a timeout"),
+        .Ok(_) then #expect(false, message = "idle accept should time out") or return,
+        .Error(e) then #expect(is_timeout_error(e), message = "idle accept is a timeout") or return,
     };
 
     // Negative deadlines are rejected and leave the old value in place.
     let neg2 = Duration.new(seconds = Int64(0) - Int64(1), nanoseconds = Int64(0)).unwrap(
     );
     when listener2.set_accept_timeout(Option[Duration].Some(neg2)) in {
-        .Ok(_) then assert(false, "negative accept timeout should fail"),
-        .Error(_) then assert(true, "negative accept timeout rejected"),
+        .Ok(_) then #expect(false, message = "negative accept timeout should fail") or return,
+        .Error(_) then #expect(true, message = "negative accept timeout rejected") or return,
     };
-    assert(listener2.accept_timeout().is_some(), "rejected set keeps the old deadline");
+    #expect(listener2.accept_timeout().is_some(), message = "rejected set keeps the old deadline") or return;
 
     // A client arriving within the deadline is accepted normally.
     let addr2 = listener2.local_addr().expect("listener2 local_addr");
@@ -1296,16 +1258,13 @@ let dial_and_accept_timeouts(t: Test): Result[Void] = {
         .Ok(pair) then {
             let _ = pair.first;
         },
-        .Error(e) then assert(
-            false,
-            "accept within deadline should succeed: \(e.message())",
-        ),
+        .Error(e) then #expect(false, message = "accept within deadline should succeed: \(e.message())") or return,
     };
     let _ = client_thread.wait();
 
     // Clearing the deadline restores the blocking accept.
     listener2.set_accept_timeout(Option[Duration].None()).expect("clear accept timeout");
-    assert(listener2.accept_timeout().is_none(), "accept timeout cleared");
+    #expect(listener2.accept_timeout().is_none(), message = "accept timeout cleared") or return;
     return pass();
 };
 
@@ -1322,16 +1281,16 @@ let udp_public_contract(t: Test): Result[Void] = {
 
     let send_buf = "hello udp".as_bytes();
     let sent = sock_a.send_to(addr_b.to_string(), from = send_buf).unwrap();
-    assert(sent == 9, "sent 9 bytes");
+    #expect(sent == 9, message = "sent 9 bytes") or return;
 
     let mutable recv_buf = make_bytes(64);
     let result = sock_b.recv_from(into = recv_buf).unwrap();
     let recv_n = result.first;
     let sender_addr = result.second;
-    assert(recv_n == 9, "recv 9 bytes");
+    #expect(recv_n == 9, message = "recv 9 bytes") or return;
     let content = String.from_bytes(recv_buf[0..<recv_n]).unwrap();
-    assert(content == "hello udp", "recv content");
-    assert(sender_addr.equals(addr_a), "sender addr matches");
+    #expect(content == "hello udp", message = "recv content") or return;
+    #expect(sender_addr.equals(addr_a), message = "sender addr matches") or return;
 
     // ========================================================================
     // 2. UDP connected mode: connect → send / recv
@@ -1349,21 +1308,21 @@ let udp_public_contract(t: Test): Result[Void] = {
 
     let mutable recv_buf2 = make_bytes(64);
     let n2 = sock_d.recv(into = recv_buf2).unwrap();
-    assert(n2 == 9, "connected recv 9 bytes");
+    #expect(n2 == 9, message = "connected recv 9 bytes") or return;
     let content2 = String.from_bytes(recv_buf2[0..<n2]).unwrap();
-    assert(content2 == "connected", "connected recv content");
+    #expect(content2 == "connected", message = "connected recv content") or return;
 
     let peer = sock_c.peer_addr().unwrap();
-    assert(peer.equals(addr_d), "peer addr matches");
+    #expect(peer.equals(addr_d), message = "peer addr matches") or return;
 
     // ========================================================================
     // 3. local_addr
     // ========================================================================
     let sock_e = UdpSocket.bind("127.0.0.1:0").unwrap();
     let addr_e = sock_e.local_addr().unwrap();
-    assert(addr_e.is_ipv4(), "local addr is ipv4");
-    assert(addr_e.ip().to_string() == "127.0.0.1", "local addr ip");
-    assert(addr_e.port() > UInt16(0), "local addr port > 0");
+    #expect(addr_e.is_ipv4(), message = "local addr is ipv4") or return;
+    #expect(addr_e.ip().to_string() == "127.0.0.1", message = "local addr ip") or return;
+    #expect(addr_e.port() > UInt16(0), message = "local addr port > 0") or return;
 
     // ========================================================================
     // 4. SO_BROADCAST set/get roundtrip
@@ -1371,10 +1330,10 @@ let udp_public_contract(t: Test): Result[Void] = {
     let sock_f = UdpSocket.bind("127.0.0.1:0").unwrap();
     sock_f.set_broadcast(true).unwrap();
     let bc = sock_f.broadcast().unwrap();
-    assert(bc, "broadcast should be true");
+    #expect(bc, message = "broadcast should be true") or return;
     sock_f.set_broadcast(false).unwrap();
     let bc2 = sock_f.broadcast().unwrap();
-    assert(not bc2, "broadcast should be false");
+    #expect(not bc2, message = "broadcast should be false") or return;
 
     // ========================================================================
     // 5. Timeout set/get roundtrip
@@ -1384,28 +1343,28 @@ let udp_public_contract(t: Test): Result[Void] = {
     sock_g.set_read_timeout(Option[Duration].Some(timeout_dur)).unwrap();
     let rt = sock_g.read_timeout().unwrap();
     when rt in {
-        .Some(d) then assert(d.as_seconds() == Int64(2), "read timeout 2s"),
-        .None() then assert(false, "read timeout should be Some"),
+        .Some(d) then #expect(d.as_seconds() == Int64(2), message = "read timeout 2s") or return,
+        .None() then #expect(false, message = "read timeout should be Some") or return,
     };
 
     sock_g.set_write_timeout(Option[Duration].Some(3s)).unwrap();
     let wt = sock_g.write_timeout().unwrap();
     when wt in {
-        .Some(d) then assert(d.as_seconds() == Int64(3), "write timeout 3s"),
-        .None() then assert(false, "write timeout should be Some"),
+        .Some(d) then #expect(d.as_seconds() == Int64(3), message = "write timeout 3s") or return,
+        .None() then #expect(false, message = "write timeout should be Some") or return,
     };
 
     sock_g.set_read_timeout(Option[Duration].None()).unwrap();
     let rt2 = sock_g.read_timeout().unwrap();
     when rt2 in {
-        .Some(_) then assert(false, "read timeout should be None"),
+        .Some(_) then #expect(false, message = "read timeout should be None") or return,
         .None() then {},
     };
 
     // ========================================================================
     // 6. Bind to invalid address fails
     // ========================================================================
-    assert(is_err_udp(UdpSocket.bind("invalid_addr")), "bind invalid should fail");
+    #expect(is_err_udp(UdpSocket.bind("invalid_addr")), message = "bind invalid should fail") or return;
     return pass();
 };
 
@@ -1416,61 +1375,52 @@ let zone_classification_and_keepalive(t: Test): Result[Void] = {
     // IPv6 zone 保真
     // ========================================================================
     let z = Ipv6Addr.parse("fe80::1%lo").unwrap();
-    assert(z.to_string() == "fe80::1%lo", "zone round-trip");
-    assert(z.zone() == Option[String].Some("lo"), "zone getter");
+    #expect(z.to_string() == "fe80::1%lo", message = "zone round-trip") or return;
+    #expect(z.zone() == Option[String].Some("lo"), message = "zone getter") or return;
     let noz = Ipv6Addr.parse("fe80::1").unwrap();
-    assert(noz.zone().is_none(), "no zone");
-    assert(noz.to_string() == "fe80::1", "no zone suffix");
-    assert(not z.equals(noz), "zone participates in Eq");
-    assert(z.equals(Ipv6Addr.parse("fe80::1%lo").unwrap()), "same zone equal");
-    assert(
-        z.hash() == Ipv6Addr.parse("fe80::1%lo").unwrap().hash(),
-        "same zone same hash",
-    );
+    #expect(noz.zone().is_none(), message = "no zone") or return;
+    #expect(noz.to_string() == "fe80::1", message = "no zone suffix") or return;
+    #expect(not z.equals(noz), message = "zone participates in Eq") or return;
+    #expect(z.equals(Ipv6Addr.parse("fe80::1%lo").unwrap()), message = "same zone equal") or return;
+    #expect(z.hash() == Ipv6Addr.parse("fe80::1%lo").unwrap().hash(), message = "same zone same hash") or return;
     when Ipv6Addr.parse("fe80::1%") in {
-        .Ok(_) then assert(false, "empty zone rejected"),
-        .Error(_) then assert(true, "empty zone rejected"),
+        .Ok(_) then #expect(false, message = "empty zone rejected") or return,
+        .Error(_) then #expect(true, message = "empty zone rejected") or return,
     };
 
     let sa = SocketAddr.new(IpAddr.V6(noz), 8080);
     let bytes = sa.to_sockaddr_bytes();
     let back = SocketAddr.from_sockaddr_bytes(bytes).unwrap();
-    assert(back.port() == 8080, "port round-trip");
+    #expect(back.port() == 8080, message = "port round-trip") or return;
     let zone_back = when back.ip() in {
         .V6(a) then a.zone(),
         .V4(_) then Option[String].None(),
     };
-    assert(zone_back.is_none(), "zone-less round-trip stays zone-less");
+    #expect(zone_back.is_none(), message = "zone-less round-trip stays zone-less") or return;
 
     // ========================================================================
     // is_link_local / is_global_unicast
     // ========================================================================
     let ll4 = Ipv4Addr.parse("169.254.3.4").unwrap();
-    assert(ll4.is_link_local(), "v4 link-local");
-    assert(not ll4.is_global_unicast(), "v4 link-local not global");
+    #expect(ll4.is_link_local(), message = "v4 link-local") or return;
+    #expect(not ll4.is_global_unicast(), message = "v4 link-local not global") or return;
     let priv4 = Ipv4Addr.parse("192.168.1.1").unwrap();
-    assert(not priv4.is_link_local(), "private not link-local");
-    assert(priv4.is_global_unicast(), "private counts as global (Go)");
-    assert(
-        not Ipv4Addr.parse("0.0.0.0").unwrap().is_global_unicast(),
-        "unspecified not global",
-    );
-    assert(
-        not Ipv4Addr.parse("224.0.0.1").unwrap().is_global_unicast(),
-        "multicast not global",
-    );
-    assert(Ipv4Addr.parse("8.8.8.8").unwrap().is_global_unicast(), "public is global");
+    #expect(not priv4.is_link_local(), message = "private not link-local") or return;
+    #expect(priv4.is_global_unicast(), message = "private counts as global (Go)") or return;
+    #expect(not Ipv4Addr.parse("0.0.0.0").unwrap().is_global_unicast(), message = "unspecified not global") or return;
+    #expect(not Ipv4Addr.parse("224.0.0.1").unwrap().is_global_unicast(), message = "multicast not global") or return;
+    #expect(Ipv4Addr.parse("8.8.8.8").unwrap().is_global_unicast(), message = "public is global") or return;
 
     let ll6 = Ipv6Addr.parse("fe80::1").unwrap();
-    assert(ll6.is_link_local(), "v6 link-local");
-    assert(not ll6.is_global_unicast(), "v6 link-local not global");
+    #expect(ll6.is_link_local(), message = "v6 link-local") or return;
+    #expect(not ll6.is_global_unicast(), message = "v6 link-local not global") or return;
     let ula = Ipv6Addr.parse("fc00::1").unwrap();
-    assert(ula.is_global_unicast(), "unique-local counts as global (Go)");
-    assert(not Ipv6Addr.parse("::1").unwrap().is_global_unicast(), "loopback not global");
+    #expect(ula.is_global_unicast(), message = "unique-local counts as global (Go)") or return;
+    #expect(not Ipv6Addr.parse("::1").unwrap().is_global_unicast(), message = "loopback not global") or return;
 
     let ip_ll = IpAddr.V6(ll6);
-    assert(ip_ll.is_link_local(), "IpAddr delegates link-local");
-    assert(not ip_ll.is_global_unicast(), "IpAddr delegates global");
+    #expect(ip_ll.is_link_local(), message = "IpAddr delegates link-local") or return;
+    #expect(not ip_ll.is_global_unicast(), message = "IpAddr delegates global") or return;
 
     // ========================================================================
     // keepalive 四对（配置面 get/set 成对）
@@ -1484,23 +1434,17 @@ let zone_classification_and_keepalive(t: Test): Result[Void] = {
     let client = TcpSocket.try_connect(server_addr.to_string(), timeout = 5s).expect(
         "connect",
     ).expect("in time");
-    assert(not client.keepalive().unwrap(), "keepalive starts off");
+    #expect(not client.keepalive().unwrap(), message = "keepalive starts off") or return;
     client.set_keepalive(true).unwrap();
-    assert(client.keepalive().unwrap(), "keepalive switch on");
+    #expect(client.keepalive().unwrap(), message = "keepalive switch on") or return;
     client.set_keepalive(false).unwrap();
-    assert(not client.keepalive().unwrap(), "keepalive switch off");
+    #expect(not client.keepalive().unwrap(), message = "keepalive switch off") or return;
     client.set_keepalive_idle(Duration.parse("30s").unwrap()).unwrap();
-    assert(
-        client.keepalive_idle().unwrap() == Duration.parse("30s").unwrap(),
-        "idle round-trip",
-    );
+    #expect(client.keepalive_idle().unwrap() == Duration.parse("30s").unwrap(), message = "idle round-trip") or return;
     client.set_keepalive_interval(Duration.parse("7s").unwrap()).unwrap();
-    assert(
-        client.keepalive_interval().unwrap() == Duration.parse("7s").unwrap(),
-        "interval round-trip",
-    );
+    #expect(client.keepalive_interval().unwrap() == Duration.parse("7s").unwrap(), message = "interval round-trip") or return;
     client.set_keepalive_count(9).unwrap();
-    assert(client.keepalive_count().unwrap() == 9, "count round-trip");
+    #expect(client.keepalive_count().unwrap() == 9, message = "count round-trip") or return;
     let _ = st.wait();
 
 
@@ -1511,29 +1455,20 @@ let zone_classification_and_keepalive(t: Test): Result[Void] = {
 let http_router_and_middleware(t: Test): Result[Void] = {
     let _ = t;
     let parameter_pattern = HttpRoutePattern.parse("/users/:id").unwrap();
-    assert(parameter_pattern.to_string() == "/users/:id", "pattern ToString");
+    #expect(parameter_pattern.to_string() == "/users/:id", message = "pattern ToString") or return;
     let parameter_match = parameter_pattern.match_path("/users/a%20b").unwrap();
-    assert(parameter_match.path_param("id").unwrap() == "a b", "decoded parameter");
-    assert(parameter_match.path_param("missing").is_none(), "missing parameter");
-    assert(parameter_pattern.match_path("/users/").is_none(), "empty parameter");
+    #expect(parameter_match.path_param("id").unwrap() == "a b", message = "decoded parameter") or return;
+    #expect(parameter_match.path_param("missing").is_none(), message = "missing parameter") or return;
+    #expect(parameter_pattern.match_path("/users/").is_none(), message = "empty parameter") or return;
     let wildcard_pattern = HttpRoutePattern.parse("/files/*path").unwrap();
     let wildcard_match = wildcard_pattern.match_path("/files/a%2Fb/c").unwrap();
-    assert(wildcard_match.path_param("path").unwrap() == "a/b/c", "decoded wildcard");
-    assert(
-        wildcard_pattern.match_path("/files/a//b").unwrap().path_param("path").unwrap() == "a//b",
-        "wildcard preserves empty path segments",
-    );
-    assert(
-        wildcard_pattern.match_path("/files").unwrap().path_param("path").unwrap().is_empty(
-        ),
-        "empty wildcard remainder",
-    );
+    #expect(wildcard_match.path_param("path").unwrap() == "a/b/c", message = "decoded wildcard") or return;
+    #expect(wildcard_pattern.match_path("/files/a//b").unwrap().path_param("path").unwrap() == "a//b", message = "wildcard preserves empty path segments") or return;
+    #expect(wildcard_pattern.match_path("/files").unwrap().path_param("path").unwrap().is_empty(
+        ), message = "empty wildcard remainder") or return;
 
     for malformed in ["relative", "/users/:", "/users/*", "/files/*path/more", "/users/:id/:id", "/users//name", "/users?query", "/users#fragment"] then {
-        assert(
-            HttpRoutePattern.parse(malformed).is_error(),
-            "malformed route pattern rejected",
-        );
+        #expect(HttpRoutePattern.parse(malformed).is_error(), message = "malformed route pattern rejected") or return;
     };
 
     let router = HttpRouter.new();
@@ -1555,14 +1490,8 @@ let http_router_and_middleware(t: Test): Result[Void] = {
     router.route(HttpMethod.get(), "/users/:id", parameter_handler).unwrap();
     router.route(HttpMethod.post(), "/users/:name", (_) => text_response("post")).unwrap(
     );
-    assert(
-        router.route(HttpMethod.get(), "/users/:other", parameter_handler).is_error(),
-        "equivalent parameter route conflict",
-    );
-    assert(
-        router.route(HttpMethod.get(), "/:kind/bob", parameter_handler).is_error(),
-        "overlapping parameter route conflict",
-    );
+    #expect(router.route(HttpMethod.get(), "/users/:other", parameter_handler).is_error(), message = "equivalent parameter route conflict") or return;
+    #expect(router.route(HttpMethod.get(), "/:kind/bob", parameter_handler).is_error(), message = "overlapping parameter route conflict") or return;
     router.route(HttpMethod.get(), "/users/me", (_) => text_response("exact")).unwrap();
     router.route_any(
         "/things/:id",
@@ -1598,10 +1527,7 @@ let http_router_and_middleware(t: Test): Result[Void] = {
     );
     router.use(
         (next, request) => {
-            assert(
-                request.request().headers().get("X-Middleware").unwrap() == "outer",
-                "first middleware is outermost",
-            );
+            #expect(request.request().headers().get("X-Middleware").unwrap() == "outer", message = "first middleware is outermost") or return;
             request.request().headers().set("X-Middleware", "inner").unwrap();
             return next(request);
         },
@@ -1627,30 +1553,27 @@ let http_router_and_middleware(t: Test): Result[Void] = {
         Url.parse(base + "/users/me").unwrap(),
         timeout = 5s,
     ).unwrap();
-    assert(response_text(exact) == "exact", "exact method beats route_any");
-    assert(exact.headers().get("X-Outer-After").unwrap() == "yes", "middleware after");
-    assert(not late_middleware_invoked.load(), "immutable middleware snapshot");
+    #expect(response_text(exact) == "exact", message = "exact method beats route_any") or return;
+    #expect(exact.headers().get("X-Outer-After").unwrap() == "yes", message = "middleware after") or return;
+    #expect(not late_middleware_invoked.load(), message = "immutable middleware snapshot") or return;
 
     let method_priority = client.get_with_timeout(
         Url.parse(base + "/priority").unwrap(),
         timeout = 5s,
     ).unwrap();
-    assert(
-        response_text(method_priority) == "method-exact",
-        "exact method beats route_any",
-    );
+    #expect(response_text(method_priority) == "method-exact", message = "exact method beats route_any") or return;
 
     let parameter = client.get_with_timeout(
         Url.parse(base + "/users/a%20b").unwrap(),
         timeout = 5s,
     ).unwrap();
-    assert(response_text(parameter) == "parameter=a b", "decoded request parameter");
+    #expect(response_text(parameter) == "parameter=a b", message = "decoded request parameter") or return;
 
     let wildcard = client.get_with_timeout(
         Url.parse(base + "/files/a%2Fb/c").unwrap(),
         timeout = 5s,
     ).unwrap();
-    assert(response_text(wildcard) == "wildcard=a/b/c", "decoded request wildcard");
+    #expect(response_text(wildcard) == "wildcard=a/b/c", message = "decoded request wildcard") or return;
 
     let exact_wrong_method = client.post_with_timeout(
         Url.parse(base + "/users/me").unwrap(),
@@ -1658,33 +1581,33 @@ let http_router_and_middleware(t: Test): Result[Void] = {
         HttpBody.from_string(""),
         timeout = 5s,
     ).unwrap();
-    assert(exact_wrong_method.status().code() == UInt16(405), "405 honors path priority");
-    assert(exact_wrong_method.headers().get("Allow").unwrap() == "GET", "405 Allow");
+    #expect(exact_wrong_method.status().code() == UInt16(405), message = "405 honors path priority") or return;
+    #expect(exact_wrong_method.headers().get("Allow").unwrap() == "GET", message = "405 Allow") or return;
 
     let any_request = HttpRequest.new(
         HttpMethod.head(),
         Url.parse(base + "/things/7").unwrap(),
     );
     let any = client.send_with_timeout(any_request, timeout = 5s).unwrap();
-    assert(any.status().code() == UInt16(200), "route_any pattern match");
+    #expect(any.status().code() == UInt16(200), message = "route_any pattern match") or return;
 
     let missing = client.get_with_timeout(
         Url.parse(base + "/missing").unwrap(),
         timeout = 5s,
     ).unwrap();
-    assert(missing.status().code() == UInt16(404), "unmatched route");
-    assert(missing.headers().get("X-Outer-After").unwrap() == "yes", "404 middleware");
+    #expect(missing.status().code() == UInt16(404), message = "unmatched route") or return;
+    #expect(missing.headers().get("X-Outer-After").unwrap() == "yes", message = "404 middleware") or return;
 
     let late = client.get_with_timeout(Url.parse(base + "/late").unwrap(), timeout = 5s).unwrap(
     );
-    assert(late.status().code() == UInt16(404), "immutable route snapshot");
+    #expect(late.status().code() == UInt16(404), message = "immutable route snapshot") or return;
 
     let stopped = client.get_with_timeout(
         Url.parse(base + "/stop").unwrap(),
         timeout = 5s,
     ).unwrap();
-    assert(stopped.status().code() == UInt16(209), "middleware short circuit");
-    assert(not invoked.load(), "short-circuited handler not invoked");
+    #expect(stopped.status().code() == UInt16(209), message = "middleware short circuit") or return;
+    #expect(not invoked.load(), message = "short-circuited handler not invoked") or return;
 
     server.shutdown_with_timeout(5s).unwrap();
     serving.wait().unwrap().unwrap();
@@ -1698,24 +1621,22 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     t.cleanup(() => listener.close());
     let addr = listener.local_addr().unwrap();
     let server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let socket = listener.accept().unwrap().first;
             let first = read_request_headers(socket).unwrap();
-            assert(first.starts_with("GET /first HTTP/1.1\r\n"), "first request line");
-            assert(first.contains("\r\nHost: 127.0.0.1:"), "automatic host");
+            #expect(first.starts_with("GET /first HTTP/1.1\r\n"), message = "first request line") or return;
+            #expect(first.contains("\r\nHost: 127.0.0.1:"), message = "automatic host") or return;
             socket.write_all(
                 from = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".as_bytes(),
             ).unwrap();
 
             let second = read_request_headers(socket).unwrap();
-            assert(
-                second.starts_with("GET /chunked HTTP/1.1\r\n"),
-                "reused request line",
-            );
+            #expect(second.starts_with("GET /chunked HTTP/1.1\r\n"), message = "reused request line") or return;
             socket.write_all(
                 from = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n5\r\npedia\r\n0\r\nX-Trailer: ok\r\n\r\n".as_bytes(
                 ),
             ).unwrap();
+            return pass();
         },
     );
     let client = HttpClient.new();
@@ -1723,20 +1644,18 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     let first_response = client.send_with_timeout(
         HttpRequest.new(HttpMethod.get(), Url.parse(base + "/first").unwrap()),
         timeout = 3s,
-    ) or let error in {
-        panic(error.message());
-    };
-    assert(first_response.status().code() == UInt16(200), "fixed status");
+    ) or return;
+    #expect(first_response.status().code() == UInt16(200), message = "fixed status") or return;
     let first_bytes = first_response.body().read_all_limited(max_bytes = 5).unwrap();
-    assert(String.from_bytes_lossy(first_bytes) == "hello", "fixed body");
+    #expect(String.from_bytes_lossy(first_bytes) == "hello", message = "fixed body") or return;
 
     let second_response = client.send_with_timeout(
         HttpRequest.new(HttpMethod.get(), Url.parse(base + "/chunked").unwrap()),
         timeout = 3s,
     ).unwrap();
     let second_bytes = second_response.body().read_all_limited(max_bytes = 32).unwrap();
-    assert(String.from_bytes_lossy(second_bytes) == "wikipedia", "chunked body");
-    server.wait().unwrap();
+    #expect(String.from_bytes_lossy(second_bytes) == "wikipedia", message = "chunked body") or return;
+    let _ = server.wait() or return;
 
     let malformed_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => malformed_listener.close());
@@ -1758,7 +1677,7 @@ let http_client_protocol_local(t: Test): Result[Void] = {
             ),
             timeout = 2s,
         ),
-    );
+    ) or return;
     malformed_server.wait().unwrap();
 
     let short_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
@@ -1781,14 +1700,8 @@ let http_client_protocol_local(t: Test): Result[Void] = {
         ),
         timeout = 2s,
     ).unwrap();
-    assert(
-        short_response.body().read_all_limited(max_bytes = 8).is_error(),
-        "short body rejected",
-    );
-    assert(
-        short_response.body().read(into = make_bytes(1)).unwrap() == 0,
-        "failed body becomes terminal",
-    );
+    #expect(short_response.body().read_all_limited(max_bytes = 8).is_error(), message = "short body rejected") or return;
+    #expect(short_response.body().read(into = make_bytes(1)).unwrap() == 0, message = "failed body becomes terminal") or return;
     short_server.wait().unwrap();
 
     let chunk_error_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
@@ -1811,22 +1724,17 @@ let http_client_protocol_local(t: Test): Result[Void] = {
         ),
         timeout = 2s,
     ).unwrap();
-    assert(
-        chunk_error_response.body().read_all_limited(max_bytes = 8).is_error(),
-        "invalid chunk size rejected",
-    );
+    #expect(chunk_error_response.body().read_all_limited(max_bytes = 8).is_error(), message = "invalid chunk size rejected") or return;
     chunk_error_server.wait().unwrap();
 
     let missing_body_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => missing_body_listener.close());
     let missing_body_addr = missing_body_listener.local_addr().unwrap();
     let missing_body_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let socket = missing_body_listener.accept().unwrap().first;
-            assert(
-                read_request_headers(socket).is_error(),
-                "invalid request is not sent",
-            );
+            #expect(read_request_headers(socket).is_error(), message = "invalid request is not sent") or return;
+            return pass();
         },
     );
     let missing_body_request = HttpRequest.new(
@@ -1836,24 +1744,25 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     missing_body_request.headers().set("Content-Length", "5").unwrap();
     assert_concrete_http_error(
         HttpClient.new().send_with_timeout(missing_body_request, timeout = 2s),
-    );
-    missing_body_server.wait().unwrap();
+    ) or return;
+    let _ = missing_body_server.wait() or return;
 
     let obs_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => obs_listener.close());
     let obs_addr = obs_listener.local_addr().unwrap();
     let obs_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let socket = obs_listener.accept().unwrap().first;
             let request = read_request_headers(socket).unwrap();
-            assert(request.contains("\r\nX-Echo: ÿ\r\n"), "obs-text request round trip");
-            assert(request.contains("\r\nX-C1: \u{0080}\r\n"), "0x80 request round trip");
+            #expect(request.contains("\r\nX-Echo: ÿ\r\n"), message = "obs-text request round trip") or return;
+            #expect(request.contains("\r\nX-C1: \u{0080}\r\n"), message = "0x80 request round trip") or return;
             let response = "HTTP/1.1 200 OK\r\nX-Raw: ".to_list();
             response.push(UInt8(255));
             response.push_slice("\r\nX-C1-Response: ".as_bytes());
             response.push(UInt8(128));
             response.push_slice("\r\nContent-Length: 0\r\n\r\n".as_bytes());
             socket.write_all(from = response.into_slice()).unwrap();
+            return pass();
         },
     );
     let obs_request = HttpRequest.new(
@@ -1864,12 +1773,9 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     obs_request.headers().set("X-C1", "\u{0080}").unwrap();
     let obs_response = HttpClient.new().send_with_timeout(obs_request, timeout = 2s).unwrap(
     );
-    assert(obs_response.headers().get("X-Raw").unwrap() == "ÿ", "obs-text mapping");
-    assert(
-        obs_response.headers().get("X-C1-Response").unwrap() == "\u{0080}",
-        "0x80 response round trip",
-    );
-    obs_server.wait().unwrap();
+    #expect(obs_response.headers().get("X-Raw").unwrap() == "ÿ", message = "obs-text mapping") or return;
+    #expect(obs_response.headers().get("X-C1-Response").unwrap() == "\u{0080}", message = "0x80 response round trip") or return;
+    let _ = obs_server.wait() or return;
 
     let limited_body_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => limited_body_listener.close());
@@ -1891,12 +1797,12 @@ let http_client_protocol_local(t: Test): Result[Void] = {
         timeout = 2s,
     );
     when limited_body_result in {
-        .Ok(_) then assert(false, "response body limit rejected"),
+        .Ok(_) then #expect(false, message = "response body limit rejected") or return,
         .Error(error) then {
             if error is concrete: HttpError then {
-                assert(concrete.kind() is .BodyLimit(), "response body limit category");
+                #expect(concrete.kind() is .BodyLimit(), message = "response body limit category") or return;
             } else {
-                assert(false, "response body limit error type");
+                #expect(false, message = "response body limit error type") or return;
             };
         },
     };
@@ -1906,16 +1812,16 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     t.cleanup(() => no_body_listener.close());
     let no_body_addr = no_body_listener.local_addr().unwrap();
     let no_body_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             for index in 0..<3 then {
                 let socket = no_body_listener.accept().unwrap().first;
                 let request = read_request_headers(socket).unwrap();
                 if index == 0 then {
-                    assert(request.starts_with("HEAD /head HTTP/1.1\r\n"), "large HEAD");
+                    #expect(request.starts_with("HEAD /head HTTP/1.1\r\n"), message = "large HEAD") or return;
                 } else if index == 1 then {
-                    assert(request.starts_with("GET /204 HTTP/1.1\r\n"), "large 204");
+                    #expect(request.starts_with("GET /204 HTTP/1.1\r\n"), message = "large 204") or return;
                 } else {
-                    assert(request.starts_with("GET /304 HTTP/1.1\r\n"), "large 304");
+                    #expect(request.starts_with("GET /304 HTTP/1.1\r\n"), message = "large 304") or return;
                 };
                 let status = if index == 0 then "200 OK"
                 else if index == 1 then "204 No Content" else "304 Not Modified";
@@ -1931,6 +1837,7 @@ let http_client_protocol_local(t: Test): Result[Void] = {
                 from = "HTTP/1.1 200 OK\r\nContent-Length: invalid\r\nConnection: close\r\n\r\n".as_bytes(
                 ),
             ).unwrap();
+            return pass();
         },
     );
     let no_body_client = HttpClient.from_config(
@@ -1941,28 +1848,22 @@ let http_client_protocol_local(t: Test): Result[Void] = {
         Url.parse(no_body_base + "/head").unwrap(),
         timeout = 2s,
     ).unwrap();
-    assert(head.body().read_all().unwrap().is_empty(), "HEAD ignores advertised payload");
+    #expect(head.body().read_all().unwrap().is_empty(), message = "HEAD ignores advertised payload") or return;
     let no_content = no_body_client.get_with_timeout(
         Url.parse(no_body_base + "/204").unwrap(),
         timeout = 2s,
     ).unwrap();
-    assert(no_content.status().code() == UInt16(204), "204 keeps bodyless framing");
+    #expect(no_content.status().code() == UInt16(204), message = "204 keeps bodyless framing") or return;
     let not_modified = no_body_client.get_with_timeout(
         Url.parse(no_body_base + "/304").unwrap(),
         timeout = 2s,
     ).unwrap();
-    assert(
-        not_modified.body().read_all().unwrap().is_empty(),
-        "304 ignores advertised payload",
-    );
-    assert(
-        no_body_client.head_with_timeout(
+    #expect(not_modified.body().read_all().unwrap().is_empty(), message = "304 ignores advertised payload") or return;
+    #expect(no_body_client.head_with_timeout(
             Url.parse(no_body_base + "/invalid").unwrap(),
             timeout = 2s,
-        ).is_error(),
-        "HEAD still validates Content-Length syntax",
-    );
-    no_body_server.wait().unwrap();
+        ).is_error(), message = "HEAD still validates Content-Length syntax") or return;
+    let _ = no_body_server.wait() or return;
 
     let trailer_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => trailer_listener.close());
@@ -1986,18 +1887,12 @@ let http_client_protocol_local(t: Test): Result[Void] = {
             Url.parse(trailer_base + "/exact").unwrap(),
             timeout = 5s,
         ).unwrap();
-        assert(
-            exact.body().read_all_limited(max_bytes = 1).unwrap().is_empty(),
-            "raw trailer byte accepted at byte boundary \(byte)",
-        );
+        #expect(exact.body().read_all_limited(max_bytes = 1).unwrap().is_empty(), message = "raw trailer byte accepted at byte boundary \(byte)") or return;
         let oversized = HttpClient.new().get_with_timeout(
             Url.parse(trailer_base + "/oversized").unwrap(),
             timeout = 5s,
         ).unwrap();
-        assert(
-            oversized.body().read_all_limited(max_bytes = 1).is_error(),
-            "raw trailer byte rejected over byte boundary \(byte)",
-        );
+        #expect(oversized.body().read_all_limited(max_bytes = 1).is_error(), message = "raw trailer byte rejected over byte boundary \(byte)") or return;
     };
     trailer_server.wait().unwrap();
 
@@ -2005,38 +1900,30 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     t.cleanup(() => request_listener.close());
     let request_addr = request_listener.local_addr().unwrap();
     let request_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let socket = request_listener.accept().unwrap().first;
             let fixed = read_request_headers(socket).unwrap();
-            assert(fixed.starts_with("POST /fixed HTTP/1.1\r\n"), "fixed request");
-            assert(fixed.contains("\r\nContent-Length: 3\r\n"), "fixed request length");
-            assert(
-                fixed.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
-                "explicit post content type",
-            );
+            #expect(fixed.starts_with("POST /fixed HTTP/1.1\r\n"), message = "fixed request") or return;
+            #expect(fixed.contains("\r\nContent-Length: 3\r\n"), message = "fixed request length") or return;
+            #expect(fixed.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"), message = "explicit post content type") or return;
             let fixed_body = make_bytes(3);
             socket.read_exact(into = fixed_body).unwrap();
-            assert(String.from_bytes_lossy(fixed_body) == "abc", "fixed upload");
+            #expect(String.from_bytes_lossy(fixed_body) == "abc", message = "fixed upload") or return;
             socket.write_all(
                 from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_bytes(),
             ).unwrap();
 
             let chunked = read_request_headers(socket).unwrap();
-            assert(chunked.starts_with("POST /upload HTTP/1.1\r\n"), "chunked request");
-            assert(
-                chunked.contains("\r\nTransfer-Encoding: chunked\r\n"),
-                "chunked request coding",
-            );
+            #expect(chunked.starts_with("POST /upload HTTP/1.1\r\n"), message = "chunked request") or return;
+            #expect(chunked.contains("\r\nTransfer-Encoding: chunked\r\n"), message = "chunked request coding") or return;
             let chunked_body = make_bytes(11);
             socket.read_exact(into = chunked_body).unwrap();
-            assert(
-                String.from_bytes_lossy(chunked_body) == "1\r\nx\r\n0\r\n\r\n",
-                "chunked upload bytes",
-            );
+            #expect(String.from_bytes_lossy(chunked_body) == "1\r\nx\r\n0\r\n\r\n", message = "chunked upload bytes") or return;
             socket.write_all(
                 from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
                 ),
             ).unwrap();
+            return pass();
         },
     );
     let request_client = HttpClient.new();
@@ -2060,20 +1947,18 @@ let http_client_protocol_local(t: Test): Result[Void] = {
         timeout = 2s,
     ).unwrap();
     let _ = chunked_response.body().read_all_limited(max_bytes = 1);
-    request_server.wait().unwrap();
+    let _ = request_server.wait() or return;
 
     let deadline_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => deadline_listener.close());
     let deadline_addr = deadline_listener.local_addr().unwrap();
     let deadline_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let socket = deadline_listener.accept().unwrap().first;
             let _ = read_request_headers(socket);
             let buffer = make_bytes(1);
-            assert(
-                socket.read(into = buffer).unwrap() == 0,
-                "deadline closes connection",
-            );
+            #expect(socket.read(into = buffer).unwrap() == 0, message = "deadline closes connection") or return;
+            return pass();
         },
     );
     assert_timeout_error(
@@ -2084,14 +1969,14 @@ let http_client_protocol_local(t: Test): Result[Void] = {
             ),
             timeout = 100ms,
         ),
-    );
-    deadline_server.wait().unwrap();
+    ) or return;
+    let _ = deadline_server.wait() or return;
 
     let ownership_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => ownership_listener.close());
     let ownership_addr = ownership_listener.local_addr().unwrap();
     let ownership_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let first_socket = ownership_listener.accept().unwrap().first;
             let _ = read_request_headers(first_socket);
             first_socket.write_all(
@@ -2099,7 +1984,7 @@ let http_client_protocol_local(t: Test): Result[Void] = {
             ).unwrap();
             let buffer = make_bytes(1);
             let eof = first_socket.read(into = buffer).unwrap();
-            assert(eof == 0, "closing response body closes borrowed connection");
+            #expect(eof == 0, message = "closing response body closes borrowed connection") or return;
 
             let second_socket = ownership_listener.accept().unwrap().first;
             let _ = read_request_headers(second_socket);
@@ -2107,6 +1992,7 @@ let http_client_protocol_local(t: Test): Result[Void] = {
                 from = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes(
                 ),
             ).unwrap();
+            return pass();
         },
     );
     let ownership_client = HttpClient.new();
@@ -2122,11 +2008,8 @@ let http_client_protocol_local(t: Test): Result[Void] = {
         HttpRequest.new(HttpMethod.get(), Url.parse(ownership_url).unwrap()),
         timeout = 2s,
     ).unwrap();
-    assert(
-        replacement.body().read_all_limited(max_bytes = 2).unwrap().count() == 2,
-        "new connection",
-    );
-    ownership_server.wait().unwrap();
+    #expect(replacement.body().read_all_limited(max_bytes = 2).unwrap().count() == 2, message = "new connection") or return;
+    let _ = ownership_server.wait() or return;
     return pass();
 };
 
@@ -2137,20 +2020,14 @@ let http_client_policy_local(t: Test): Result[Void] = {
     t.cleanup(() => replay_listener.close());
     let replay_addr = replay_listener.local_addr().unwrap();
     let replay_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let first = replay_listener.accept().unwrap().first;
             let first_headers = read_policy_headers(first).unwrap();
-            assert(
-                first_headers.starts_with("POST /start HTTP/1.1\r\n"),
-                "307 first method",
-            );
-            assert(
-                first_headers.contains("\r\nContent-Length: 4\r\n"),
-                "307 first length",
-            );
+            #expect(first_headers.starts_with("POST /start HTTP/1.1\r\n"), message = "307 first method") or return;
+            #expect(first_headers.contains("\r\nContent-Length: 4\r\n"), message = "307 first length") or return;
             let first_body = make_bytes(4);
             first.read_exact(into = first_body).unwrap();
-            assert(String.from_bytes_lossy(first_body) == "data", "307 first body");
+            #expect(String.from_bytes_lossy(first_body) == "data", message = "307 first body") or return;
             first.write_all(
                 from = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
                 ),
@@ -2158,17 +2035,15 @@ let http_client_policy_local(t: Test): Result[Void] = {
 
             let second = replay_listener.accept().unwrap().first;
             let second_headers = read_policy_headers(second).unwrap();
-            assert(
-                second_headers.starts_with("POST /end HTTP/1.1\r\n"),
-                "307 replay method",
-            );
+            #expect(second_headers.starts_with("POST /end HTTP/1.1\r\n"), message = "307 replay method") or return;
             let second_body = make_bytes(4);
             second.read_exact(into = second_body).unwrap();
-            assert(String.from_bytes_lossy(second_body) == "data", "307 replay body");
+            #expect(String.from_bytes_lossy(second_body) == "data", message = "307 replay body") or return;
             second.write_all(
                 from = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes(
                 ),
             ).unwrap();
+            return pass();
         },
     );
     let replay_client = HttpClient.from_config(
@@ -2183,9 +2058,9 @@ let http_client_policy_local(t: Test): Result[Void] = {
     replay_request.with_body(HttpBody.from_string("data"));
     let replay_response = replay_client.send_with_timeout(replay_request, timeout = 3s).unwrap(
     );
-    assert(replay_response.status().code() == UInt16(200), "307 final status");
+    #expect(replay_response.status().code() == UInt16(200), message = "307 final status") or return;
     replay_response.body().close();
-    replay_server.wait().unwrap();
+    let _ = replay_server.wait() or return;
 
     let loop_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => loop_listener.close());
@@ -2215,7 +2090,7 @@ let http_client_policy_local(t: Test): Result[Void] = {
             timeout = 3s,
         ),
         "redirect",
-    );
+    ) or return;
     loop_server.wait().unwrap();
 
     let cross_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
@@ -2225,34 +2100,30 @@ let http_client_policy_local(t: Test): Result[Void] = {
     t.cleanup(() => target_listener.close());
     let target_addr = target_listener.local_addr().unwrap();
     let cross_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let socket = cross_listener.accept().unwrap().first;
             let headers = read_policy_headers(socket).unwrap();
-            assert(headers.contains("\r\nAuthorization: secret\r\n"), "origin auth");
+            #expect(headers.contains("\r\nAuthorization: secret\r\n"), message = "origin auth") or return;
             socket.write_all(
                 from = ("HTTP/1.1 302 Found\r\nLocation: http://" + target_addr.to_string(
                 ) + "/target\r\nSet-Cookie: token=first; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(
                 ),
             ).unwrap();
+            return pass();
         },
     );
     let target_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let socket = target_listener.accept().unwrap().first;
             let headers = read_policy_headers(socket).unwrap();
-            assert(
-                not headers.contains("\r\nAuthorization:"),
-                "cross-origin auth stripped",
-            );
-            assert(not headers.contains("\r\nCookie:"), "cross-origin cookie stripped");
-            assert(
-                headers.starts_with("GET /target HTTP/1.1\r\n"),
-                "cross-origin request",
-            );
+            #expect(not headers.contains("\r\nAuthorization:"), message = "cross-origin auth stripped") or return;
+            #expect(not headers.contains("\r\nCookie:"), message = "cross-origin cookie stripped") or return;
+            #expect(headers.starts_with("GET /target HTTP/1.1\r\n"), message = "cross-origin request") or return;
             socket.write_all(
                 from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
                 ),
             ).unwrap();
+            return pass();
         },
     );
     let cross_request = HttpRequest.new(
@@ -2267,16 +2138,16 @@ let http_client_policy_local(t: Test): Result[Void] = {
             HttpRedirectPolicy.cross_origin(max_redirects = 1).unwrap(),
         ),
     ).send_with_timeout(cross_request, timeout = 3s).unwrap();
-    assert(cross_response.status().code() == UInt16(200), "cross-origin redirect status");
+    #expect(cross_response.status().code() == UInt16(200), message = "cross-origin redirect status") or return;
     cross_response.body().close();
-    cross_server.wait().unwrap();
-    target_server.wait().unwrap();
+    let _ = cross_server.wait() or return;
+    let _ = target_server.wait() or return;
 
     let cookie_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => cookie_listener.close());
     let cookie_addr = cookie_listener.local_addr().unwrap();
     let cookie_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let first = cookie_listener.accept().unwrap().first;
             let _ = read_policy_headers(first);
             first.write_all(
@@ -2285,11 +2156,12 @@ let http_client_policy_local(t: Test): Result[Void] = {
             ).unwrap();
             let second = cookie_listener.accept().unwrap().first;
             let headers = read_policy_headers(second).unwrap();
-            assert(headers.contains("\r\nCookie: a=one\r\n"), "redirect stored cookie");
+            #expect(headers.contains("\r\nCookie: a=one\r\n"), message = "redirect stored cookie") or return;
             second.write_all(
                 from = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes(
                 ),
             ).unwrap();
+            return pass();
         },
     );
     let jar = CookieJar.new(max_cookies = 4);
@@ -2303,33 +2175,25 @@ let http_client_policy_local(t: Test): Result[Void] = {
         timeout = 3s,
     ).unwrap();
     cookie_response.body().close();
-    cookie_server.wait().unwrap();
-    assert(
-        jar.cookie_header(
+    let _ = cookie_server.wait() or return;
+    #expect(jar.cookie_header(
             Url.parse("http://" + cookie_addr.to_string() + "/outside").unwrap(),
-        ).unwrap() == "a=one",
-        "jar cookie header",
-    );
+        ).unwrap() == "a=one", message = "jar cookie header") or return;
 
     let proxy_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => proxy_listener.close());
     let proxy_addr = proxy_listener.local_addr().unwrap();
     let proxy_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let socket = proxy_listener.accept().unwrap().first;
             let headers = read_policy_headers(socket).unwrap();
-            assert(
-                headers.starts_with("GET http://example.test/absolute HTTP/1.1\r\n"),
-                "proxy absolute form",
-            );
-            assert(
-                headers.contains("\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
-                "proxy basic auth",
-            );
+            #expect(headers.starts_with("GET http://example.test/absolute HTTP/1.1\r\n"), message = "proxy absolute form") or return;
+            #expect(headers.contains("\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n"), message = "proxy basic auth") or return;
             socket.write_all(
                 from = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes(
                 ),
             ).unwrap();
+            return pass();
         },
     );
     let proxy_client = HttpClient.from_config(
@@ -2345,23 +2209,21 @@ let http_client_policy_local(t: Test): Result[Void] = {
         timeout = 3s,
     ).unwrap();
     proxy_response.body().close();
-    proxy_server.wait().unwrap();
+    let _ = proxy_server.wait() or return;
 
     let tunnel_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => tunnel_listener.close());
     let tunnel_addr = tunnel_listener.local_addr().unwrap();
     let tunnel_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let socket = tunnel_listener.accept().unwrap().first;
             let headers = read_policy_headers(socket).unwrap();
-            assert(
-                headers.starts_with("CONNECT example.test:443 HTTP/1.1\r\n"),
-                "CONNECT authority",
-            );
+            #expect(headers.starts_with("CONNECT example.test:443 HTTP/1.1\r\n"), message = "CONNECT authority") or return;
             socket.write_all(
                 from = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n".as_bytes(
                 ),
             ).unwrap();
+            return pass();
         },
     );
     let tunnel_client = HttpClient.from_config(
@@ -2376,8 +2238,8 @@ let http_client_policy_local(t: Test): Result[Void] = {
             timeout = 3s,
         ),
         "proxy-auth",
-    );
-    tunnel_server.wait().unwrap();
+    ) or return;
+    let _ = tunnel_server.wait() or return;
     return pass();
 };
 
@@ -2388,37 +2250,25 @@ let http_response_decompression_local(t: Test): Result[Void] = {
     let gzip = gzip_bytes(payload.as_bytes()).into_frozen_list();
     let gzip_then_deflate = deflate_bytes(gzip.as_slice()).into_frozen_list();
     let deflate = deflate_bytes(payload.as_bytes()).into_frozen_list();
-    assert(
-        not HttpClientConfig.new().decompression_policy().enabled(),
-        "HTTP decompression is opt-in",
-    );
-    assert(
-        HttpContentEncoding.parse("GZIP").unwrap().to_string() == "gzip",
-        "HTTP Content-Encoding parse and render",
-    );
-    assert(HttpContentEncoding.parse("x-gzip").is_error(), "encoding aliases rejected");
+    #expect(not HttpClientConfig.new().decompression_policy().enabled(), message = "HTTP decompression is opt-in") or return;
+    #expect(HttpContentEncoding.parse("GZIP").unwrap().to_string() == "gzip", message = "HTTP Content-Encoding parse and render") or return;
+    #expect(HttpContentEncoding.parse("x-gzip").is_error(), message = "encoding aliases rejected") or return;
     let listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => listener.close());
     let address = listener.local_addr().unwrap();
     let server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let first = listener.accept().unwrap().first;
-            let request = read_compression_headers(first);
-            assert(
-                request.contains("\r\nAccept-Encoding: gzip, deflate\r\n"),
-                "automatic accept-encoding",
-            );
+            let request = read_compression_headers(first) or return;
+            #expect(request.contains("\r\nAccept-Encoding: gzip, deflate\r\n"), message = "automatic accept-encoding") or return;
             first.write_all(
                 from = compression_response("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n", gzip).into_slice(
                 ),
             ).unwrap();
 
             let second = listener.accept().unwrap().first;
-            let request2 = read_compression_headers(second);
-            assert(
-                request2.contains("\r\nAccept-Encoding: identity\r\n"),
-                "explicit accept-encoding preserved",
-            );
+            let request2 = read_compression_headers(second) or return;
+            #expect(request2.contains("\r\nAccept-Encoding: identity\r\n"), message = "explicit accept-encoding preserved") or return;
             second.write_all(
                 from = compression_response(
                     "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, deflate\r\n",
@@ -2427,7 +2277,7 @@ let http_response_decompression_local(t: Test): Result[Void] = {
             ).unwrap();
 
             let third = listener.accept().unwrap().first;
-            let _ = read_compression_headers(third);
+            let _ = read_compression_headers(third) or return;
             third.write_all(
                 from = compression_response(
                     "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n",
@@ -2436,14 +2286,14 @@ let http_response_decompression_local(t: Test): Result[Void] = {
             ).unwrap();
 
             let fourth = listener.accept().unwrap().first;
-            let _ = read_compression_headers(fourth);
+            let _ = read_compression_headers(fourth) or return;
             fourth.write_all(
                 from = "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".as_bytes(
                 ),
             ).unwrap();
 
             let fifth = listener.accept().unwrap().first;
-            let _ = read_compression_headers(fifth);
+            let _ = read_compression_headers(fifth) or return;
             fifth.write_all(
                 from = compression_response(
                     "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n",
@@ -2452,7 +2302,7 @@ let http_response_decompression_local(t: Test): Result[Void] = {
             ).unwrap();
 
             let sixth = listener.accept().unwrap().first;
-            let _ = read_compression_headers(sixth);
+            let _ = read_compression_headers(sixth) or return;
             sixth.write_all(
                 from = compression_response(
                     "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n",
@@ -2460,6 +2310,7 @@ let http_response_decompression_local(t: Test): Result[Void] = {
                     ),
                 ).into_slice(),
             ).unwrap();
+            return pass();
         },
     );
 
@@ -2471,12 +2322,9 @@ let http_response_decompression_local(t: Test): Result[Void] = {
     );
     let first = client.get_with_timeout(Url.parse(base + "/gzip").unwrap(), timeout = 2s).unwrap(
     );
-    assert(
-        String.from_bytes_lossy(first.body().read_all_limited(max_bytes = 128).unwrap()) == payload,
-        "gzip HTTP body",
-    );
-    assert(not first.headers().contains("Content-Encoding"), "encoding header removed");
-    assert(not first.headers().contains("Content-Length"), "encoded length removed");
+    #expect(String.from_bytes_lossy(first.body().read_all_limited(max_bytes = 128).unwrap()) == payload, message = "gzip HTTP body") or return;
+    #expect(not first.headers().contains("Content-Encoding"), message = "encoding header removed") or return;
+    #expect(not first.headers().contains("Content-Length"), message = "encoded length removed") or return;
 
     let explicit = HttpRequest.new(
         HttpMethod.get(),
@@ -2484,10 +2332,7 @@ let http_response_decompression_local(t: Test): Result[Void] = {
     );
     explicit.headers().set("Accept-Encoding", "identity").unwrap();
     let second = client.send_with_timeout(explicit, timeout = 2s).unwrap();
-    assert(
-        String.from_bytes_lossy(second.body().read_all().unwrap()) == payload,
-        "multiple HTTP encodings",
-    );
+    #expect(String.from_bytes_lossy(second.body().read_all().unwrap()) == payload, message = "multiple HTTP encodings") or return;
 
     let plain_client = HttpClient.from_config(
         HttpClientConfig.new().with_decompression(
@@ -2498,20 +2343,11 @@ let http_response_decompression_local(t: Test): Result[Void] = {
         Url.parse(base + "/disabled").unwrap(),
         timeout = 2s,
     ).unwrap();
-    assert(
-        third.headers().get("Content-Encoding").unwrap() == "deflate",
-        "disabled preserves header",
-    );
-    assert(
-        third.body().read_all().unwrap().to_list() == deflate.to_list(),
-        "disabled preserves bytes",
-    );
+    #expect(third.headers().get("Content-Encoding").unwrap() == "deflate", message = "disabled preserves header") or return;
+    #expect(third.body().read_all().unwrap().to_list() == deflate.to_list(), message = "disabled preserves bytes") or return;
 
-    assert(
-        client.get_with_timeout(Url.parse(base + "/unknown").unwrap(), timeout = 2s).is_error(
-        ),
-        "unknown HTTP encoding is rejected",
-    );
+    #expect(client.get_with_timeout(Url.parse(base + "/unknown").unwrap(), timeout = 2s).is_error(
+        ), message = "unknown HTTP encoding is rejected") or return;
     let limited_client = HttpClient.from_config(
         HttpClientConfig.new().with_decompression(
             HttpDecompressionConfig.new(max_decoded_bytes = 10),
@@ -2521,28 +2357,23 @@ let http_response_decompression_local(t: Test): Result[Void] = {
         Url.parse(base + "/limit").unwrap(),
         timeout = 2s,
     ).unwrap();
-    assert(limited.body().read_all().is_error(), "decoded HTTP body limit enforced");
+    #expect(limited.body().read_all().is_error(), message = "decoded HTTP body limit enforced") or return;
     let client_limited = HttpClient.from_config(
         HttpClientConfig.new().with_max_response_body_bytes(16).with_decompression(
             HttpDecompressionConfig.new(max_decoded_bytes = 1024),
         ),
     ).get_with_timeout(Url.parse(base + "/client-limit").unwrap(), timeout = 2s).unwrap();
-    assert(
-        client_limited.body().read_all().is_error(),
-        "client response body limit applies after decompression",
-    );
-    server.wait().unwrap();
+    #expect(client_limited.body().read_all().is_error(), message = "client response body limit applies after decompression") or return;
+    let _ = server.wait() or return;
     return pass();
 };
 
 #test(timeout = 60s)
 let http_server_local(t: Test): Result[Void] = {
     let _ = t;
-    let log_storage = ByteBuffer.new();
+    let log_storage = List[LogRecord].new();
     let logger = Logger.new(
-        NetHttpTestLogSink(
-            JsonLineLogSink[NetHttpTestLogWriter].new(NetHttpTestLogWriter(log_storage)),
-        ),
+        NetHttpTestLogSink(log_storage),
         level = LogLevel.Info(),
     );
     let server = HttpServer.bind_with_config(
@@ -2557,7 +2388,7 @@ let http_server_local(t: Test): Result[Void] = {
     ).expect("bind server");
     t.cleanup(() => server.shutdown());
     let addr = server.local_addr().expect("server local address");
-    assert(addr.to_string().starts_with("127.0.0.1:"), "local server address");
+    #expect(addr.to_string().starts_with("127.0.0.1:"), message = "local server address") or return;
     let slow_handler_entered = AtomicBool.new(false);
     let router = HttpRouter.new();
     let app_handler = (context: HttpServerRequest) => {
@@ -2575,14 +2406,8 @@ let http_server_local(t: Test): Result[Void] = {
     router.route(HttpMethod.get(), "/pre-close", app_handler).unwrap();
     router.route(HttpMethod.get(), "/close", app_handler).unwrap();
     router.route(HttpMethod.get(), "/slow", app_handler).unwrap();
-    assert(
-        router.route(HttpMethod.get(), "/slow", app_handler).is_error(),
-        "duplicate route rejected",
-    );
-    assert(
-        router.route_any("relative", app_handler).is_error(),
-        "invalid route pattern rejected",
-    );
+    #expect(router.route(HttpMethod.get(), "/slow", app_handler).is_error(), message = "duplicate route rejected") or return;
+    #expect(router.route_any("relative", app_handler).is_error(), message = "invalid route pattern rejected") or return;
     router.route_any(
         "/any",
         (_) => Result[HttpResponse].Ok(
@@ -2597,32 +2422,29 @@ let http_server_local(t: Test): Result[Void] = {
         Url.parse(base + "/first").expect("first URL"),
         timeout = 5s,
     ).expect("first client send");
-    assert(
-        String.from_bytes_lossy(
+    #expect(String.from_bytes_lossy(
             first.body().read_all_limited(max_bytes = 32).expect("first body"),
-        ) == "/first",
-        "loopback response",
-    );
-    assert(first.headers().contains("X-Request-Id"), "handler context");
+        ) == "/first", message = "loopback response") or return;
+    #expect(first.headers().contains("X-Request-Id"), message = "handler context") or return;
 
     let missing = client.get_with_timeout(
         Url.parse(base + "/missing").expect("missing URL"),
         timeout = 5s,
     ).expect("missing route");
-    assert(missing.status().code() == UInt16(404), "router unmatched 404");
+    #expect(missing.status().code() == UInt16(404), message = "router unmatched 404") or return;
     let wrong_method = client.post_with_timeout(
         Url.parse(base + "/first").expect("wrong-method URL"),
         "application/octet-stream",
         HttpBody.from_string("x"),
         timeout = 5s,
     ).expect("wrong method");
-    assert(wrong_method.status().code() == UInt16(405), "router wrong method 405");
-    assert(wrong_method.headers().get("Allow").unwrap() == "GET", "router Allow field");
+    #expect(wrong_method.status().code() == UInt16(405), message = "router wrong method 405") or return;
+    #expect(wrong_method.headers().get("Allow").unwrap() == "GET", message = "router Allow field") or return;
     let any = client.head_with_timeout(
         Url.parse(base + "/any").expect("route-any URL"),
         timeout = 5s,
     ).expect("route-any HEAD");
-    assert(any.status().code() == UInt16(200), "route-any match");
+    #expect(any.status().code() == UInt16(200), message = "route-any match") or return;
 
     let fixed_upload = HttpRequest.new(
         HttpMethod.post(),
@@ -2633,23 +2455,17 @@ let http_server_local(t: Test): Result[Void] = {
     let fixed = client.send_with_timeout(fixed_upload, timeout = 5s).expect(
         "fixed client send",
     );
-    assert(
-        String.from_bytes_lossy(
+    #expect(String.from_bytes_lossy(
             fixed.body().read_all_limited(max_bytes = 32).expect("fixed response body"),
-        ) == "fixed upload",
-        "fixed-length request body",
-    );
+        ) == "fixed upload", message = "fixed-length request body") or return;
 
     let reset = client.send_with_timeout(
         HttpRequest.new(HttpMethod.get(), Url.parse(base + "/reset").expect("reset URL")),
         timeout = 5s,
     ).expect("reset client send");
-    assert(reset.status().code() == UInt16(205), "205 final response");
-    assert(reset.headers().get("Content-Length").unwrap() == "0", "205 zero length");
-    assert(
-        reset.body().read_all_limited(max_bytes = 1).unwrap().is_empty(),
-        "205 no body",
-    );
+    #expect(reset.status().code() == UInt16(205), message = "205 final response") or return;
+    #expect(reset.headers().get("Content-Length").unwrap() == "0", message = "205 zero length") or return;
+    #expect(reset.body().read_all_limited(max_bytes = 1).unwrap().is_empty(), message = "205 no body") or return;
 
     let json_request = HttpRequest.new(
         HttpMethod.post(),
@@ -2661,35 +2477,23 @@ let http_server_local(t: Test): Result[Void] = {
     let json_response = client.send_with_timeout(json_request, timeout = 5s).expect(
         "JSON client send",
     );
-    assert(
-        json_response.headers().get("Content-Type").unwrap() == "application/json",
-        "JSON response type",
-    );
+    #expect(json_response.headers().get("Content-Type").unwrap() == "application/json", message = "JSON response type") or return;
     let json_decoder = JsonDecoder[HttpBody].new(json_response.body());
     let json_value = json_decoder.decode_value().expect("streaming JSON response");
     json_decoder.finish().expect("JSON response EOF");
-    assert(
-        json_value.get_field("message").unwrap().as_string().unwrap() == "hello",
-        "vertical JSON value",
-    );
+    #expect(json_value.get_field("message").unwrap().as_string().unwrap() == "hello", message = "vertical JSON value") or return;
 
     let bad_host = TcpSocket.connect(addr).expect("connect invalid host");
     bad_host.write_all(from = "GET /bad-host HTTP/1.1\r\nHost: a b\r\n\r\n".as_bytes()).unwrap(
     );
-    assert(
-        read_response_headers(bad_host).starts_with("HTTP/1.1 400 "),
-        "invalid Host authority rejected",
-    );
+    #expect(read_response_headers(bad_host).starts_with("HTTP/1.1 400 "), message = "invalid Host authority rejected") or return;
 
     let oversized_body = TcpSocket.connect(addr).expect("connect oversized body");
     oversized_body.write_all(
         from = "POST /echo HTTP/1.1\r\nHost: \(addr)\r\nContent-Length: 4097\r\n\r\n".as_bytes(
         ),
     ).unwrap();
-    assert(
-        read_response_headers(oversized_body).starts_with("HTTP/1.1 413 "),
-        "request body limit rejected",
-    );
+    #expect(read_response_headers(oversized_body).starts_with("HTTP/1.1 413 "), message = "request body limit rejected") or return;
 
     let unsupported_expect = TcpSocket.connect(addr).expect(
         "connect unsupported expect",
@@ -2698,10 +2502,7 @@ let http_server_local(t: Test): Result[Void] = {
         from = "POST /expect HTTP/1.1\r\nHost: \(addr)\r\nContent-Length: 0\r\nExpect: custom\r\n\r\n".as_bytes(
         ),
     ).unwrap();
-    assert(
-        read_response_headers(unsupported_expect).starts_with("HTTP/1.1 417 "),
-        "unsupported expectation rejected",
-    );
+    #expect(read_response_headers(unsupported_expect).starts_with("HTTP/1.1 417 "), message = "unsupported expectation rejected") or return;
 
     let upload = HttpRequest.new(
         HttpMethod.post(),
@@ -2713,14 +2514,11 @@ let http_server_local(t: Test): Result[Void] = {
     let second = client.send_with_timeout(upload, timeout = 5s).expect(
         "chunked client send",
     );
-    assert(
-        String.from_bytes_lossy(
+    #expect(String.from_bytes_lossy(
             second.body().read_all_limited(max_bytes = 32).expect(
                 "chunked response body",
             ),
-        ) == "chunked upload",
-        "streamed request body",
-    );
+        ) == "chunked upload", message = "streamed request body") or return;
 
     let pre_close_request = HttpRequest.new(
         HttpMethod.get(),
@@ -2730,23 +2528,17 @@ let http_server_local(t: Test): Result[Void] = {
     let pre_closed = client.send_with_timeout(pre_close_request, timeout = 5s).expect(
         "pre-close client send",
     );
-    assert(
-        String.from_bytes_lossy(
+    #expect(String.from_bytes_lossy(
             pre_closed.body().read_all_limited(max_bytes = 32).expect(
                 "pre-close response body",
             ),
-        ) == "/pre-close",
-        "pre-malformed connection close response",
-    );
+        ) == "/pre-close", message = "pre-malformed connection close response") or return;
 
     let malformed = TcpSocket.connect(addr).expect("connect malformed request");
     malformed.write_all(from = "GET /bad HTTP/1.1\r\nBroken Header\r\n\r\n".as_bytes()).unwrap(
     );
     let malformed_response = read_response_headers(malformed);
-    assert(
-        malformed_response.is_empty() or malformed_response.starts_with("HTTP/1.1 400 "),
-        "malformed connection rejected",
-    );
+    #expect(malformed_response.is_empty() or malformed_response.starts_with("HTTP/1.1 400 "), message = "malformed connection rejected") or return;
 
     let close_request = HttpRequest.new(
         HttpMethod.get(),
@@ -2756,12 +2548,9 @@ let http_server_local(t: Test): Result[Void] = {
     let closed = client.send_with_timeout(close_request, timeout = 5s).expect(
         "close client send",
     );
-    assert(
-        String.from_bytes_lossy(
+    #expect(String.from_bytes_lossy(
             closed.body().read_all_limited(max_bytes = 32).expect("close response body"),
-        ) == "/close",
-        "connection close response",
-    );
+        ) == "/close", message = "connection close response") or return;
 
     let slow_request = spawn_parallel_task[String](
         () => {
@@ -2782,25 +2571,62 @@ let http_server_local(t: Test): Result[Void] = {
     while not slow_handler_entered.load() then {
         let _ = sleep(2ms);
     };
-    assert(
-        server.shutdown_with_timeout(10ms).is_error(),
-        "shutdown timeout while handler is active",
-    );
-    assert(
-        slow_request.wait().expect("slow request thread") == "/slow",
-        "in-flight request drains",
-    );
+    #expect(server.shutdown_with_timeout(10ms).is_error(), message = "shutdown timeout while handler is active") or return;
+    #expect(slow_request.wait().expect("slow request thread") == "/slow", message = "in-flight request drains") or return;
     server.shutdown().expect("final server shutdown");
     serving.wait().expect("server serve thread").expect("server serve result");
     let second_shutdown = server.shutdown();
-    assert(second_shutdown.is_ok(), "idempotent shutdown");
-    let log_text = log_storage.try_to_string().unwrap();
-    assert(log_text.lines().lazy().count() == 8, "one log per handled request");
-    assert(log_text.contains("\"event\":\"http.request\""), "structured request event");
-    assert(log_text.contains("\"method\":\"GET\""), "explicit request method field");
-    assert(log_text.contains("\"path\":\"/first\""), "explicit request path field");
-    assert(log_text.contains("\"request_id\":1"), "explicit request id field");
-    assert(log_text.contains("\"peer\":\"127.0.0.1:"), "explicit peer field");
+    #expect(second_shutdown.is_ok(), message = "idempotent shutdown") or return;
+    #expect(log_storage.count() == 8, message = "one log per handled request") or return;
+    let mutable found_event = false;
+    let mutable found_method = false;
+    let mutable found_path = false;
+    let mutable found_peer = false;
+    for record in log_storage then {
+        if record.event == "http.request" then {
+            found_event = true;
+            when record.fields.get("method") in {
+                .Some(value) then when value in {
+                    .String("GET") then {
+                        found_method = true;
+                    },
+                    .String(_) then {},
+                    _ then return fail("request method field was not a string"),
+                },
+                .None() then return fail("missing request method field"),
+            };
+            when record.fields.get("path") in {
+                .Some(value) then when value in {
+                    .String("/first") then {
+                        found_path = true;
+                    },
+                    _ then {},
+                },
+                _ then {},
+            };
+            when record.fields.get("request_id") in {
+                .Some(value) then when value in {
+                    .UInt(number) then {
+                        #expect(number >= UInt64(1)) or return;
+                    },
+                    _ then return fail("request id field was not an unsigned integer"),
+                },
+                _ then return fail("missing request id field"),
+            };
+            when record.fields.get("peer") in {
+                .Some(value) then when value in {
+                    .String(peer) then {
+                        if peer.starts_with("127.0.0.1:") then {
+                            found_peer = true;
+                        };
+                    },
+                    _ then {},
+                },
+                _ then {},
+            };
+        };
+    };
+    #expect(found_event and found_method and found_path and found_peer) or return;
 
     let overload_entered = AtomicBool.new(false);
     let overload_release = AtomicBool.new(false);
@@ -2833,20 +2659,11 @@ let http_server_local(t: Test): Result[Void] = {
     let rejected_socket = TcpSocket.connect(overload_addr).unwrap();
     send_raw_get(rejected_socket, "/reject");
     let rejected_headers = read_response_headers(rejected_socket);
-    assert(
-        rejected_headers.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
-        "connection limit returns 503",
-    );
-    assert(
-        rejected_headers.contains("\r\nConnection: close\r\n"),
-        "503 closes overload connection",
-    );
+    #expect(rejected_headers.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), message = "connection limit returns 503") or return;
+    #expect(rejected_headers.contains("\r\nConnection: close\r\n"), message = "503 closes overload connection") or return;
     overload_release.store(true);
     let accepted_headers = read_response_headers(first_overload_socket);
-    assert(
-        accepted_headers.starts_with("HTTP/1.1 200 "),
-        "accepted connection drains after overload rejection: \(accepted_headers)",
-    );
+    #expect(accepted_headers.starts_with("HTTP/1.1 200 "), message = "accepted connection drains after overload rejection: \(accepted_headers)") or return;
     overload_server.shutdown_with_timeout(5s).unwrap();
     overload_serving.wait().unwrap().unwrap();
     return pass();
@@ -2856,38 +2673,35 @@ let http_server_local(t: Test): Result[Void] = {
 let websocket_value_api(t: Test): Result[Void] = {
     let _ = t;
     let code = WebSocketCloseCode.new(UInt16(3001)).unwrap();
-    assert(code.value() == UInt16(3001), "application close code");
-    assert(WebSocketCloseCode.new(UInt16(1005)).is_error(), "reserved close code");
+    #expect(code.value() == UInt16(3001), message = "application close code") or return;
+    #expect(WebSocketCloseCode.new(UInt16(1005)).is_error(), message = "reserved close code") or return;
     let close = WebSocketClose.new(code, reason = "done").unwrap();
-    assert(close.code().unwrap().value() == UInt16(3001), "close code accessor");
-    assert(close.reason() == "done", "close reason accessor");
-    assert(
-        WebSocketClose.new(
+    #expect(close.code().unwrap().value() == UInt16(3001), message = "close code accessor") or return;
+    #expect(close.reason() == "done", message = "close reason accessor") or return;
+    #expect(WebSocketClose.new(
             code,
             reason = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-        ).is_error(),
-        "close reason limit",
-    );
+        ).is_error(), message = "close reason limit") or return;
 
     let config = WebSocketClientConfig.new().with_connect_timeout(3s).with_handshake_timeout(
         4s,
     ).with_max_frame_bytes(128).with_max_message_bytes(512).with_subprotocols(
         ["chat", "superchat"].to_frozen_list().as_slice(),
     ).with_origin("https://client.example");
-    assert(config.connect_timeout() == 3s, "connect timeout");
-    assert(config.handshake_timeout() == 4s, "handshake timeout");
-    assert(config.max_frame_bytes() == 128, "frame limit");
-    assert(config.max_message_bytes() == 512, "message limit");
-    assert(config.subprotocols().count() == 2, "subprotocols");
-    assert(config.origin().unwrap() == "https://client.example", "origin");
-    assert(config.without_origin().origin().is_none(), "without origin");
+    #expect(config.connect_timeout() == 3s, message = "connect timeout") or return;
+    #expect(config.handshake_timeout() == 4s, message = "handshake timeout") or return;
+    #expect(config.max_frame_bytes() == 128, message = "frame limit") or return;
+    #expect(config.max_message_bytes() == 512, message = "message limit") or return;
+    #expect(config.subprotocols().count() == 2, message = "subprotocols") or return;
+    #expect(config.origin().unwrap() == "https://client.example", message = "origin") or return;
+    #expect(config.without_origin().origin().is_none(), message = "without origin") or return;
 
     let _ = Url.parse("ws://example.test/echo").unwrap();
     let _ = WebSocketMessage.text("hello");
     let binary = WebSocketMessage.binary("bytes".as_bytes());
-    assert(binary.as_binary().unwrap().count() == 5, "binary constructor");
+    #expect(binary.as_binary().unwrap().count() == 5, message = "binary constructor") or return;
     let close_message = WebSocketMessage.close(close);
-    assert(close_message.as_close().unwrap().reason() == "done", "close message");
+    #expect(close_message.as_close().unwrap().reason() == "done", message = "close message") or return;
     let _ = WebSocketErrorKind.Handshake();
     let _: Option[WebSocket] = Option[WebSocket].None();
     let _: Option[WebSocketError] = Option[WebSocketError].None();
@@ -2901,18 +2715,12 @@ let websocket_client_protocol_local(t: Test): Result[Void] = {
     t.cleanup(() => listener.close());
     let address = listener.local_addr().unwrap();
     let server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let socket = listener.accept().unwrap().first;
             let request = read_headers(socket).unwrap();
-            assert(
-                request.starts_with("GET /echo?room=1 HTTP/1.1\r\n"),
-                "request target",
-            );
-            assert(request.contains("\r\nOrigin: https://client.example\r\n"), "origin");
-            assert(
-                request.contains("\r\nSec-WebSocket-Protocol: chat, superchat\r\n"),
-                "protocol offer",
-            );
+            #expect(request.starts_with("GET /echo?room=1 HTTP/1.1\r\n"), message = "request target") or return;
+            #expect(request.contains("\r\nOrigin: https://client.example\r\n"), message = "origin") or return;
+            #expect(request.contains("\r\nSec-WebSocket-Protocol: chat, superchat\r\n"), message = "protocol offer") or return;
             let key_prefix = "Sec-WebSocket-Key: ";
             let key_at = request.find(key_prefix).unwrap();
             let key_start = key_at + key_prefix.count();
@@ -2936,38 +2744,30 @@ let websocket_client_protocol_local(t: Test): Result[Void] = {
             send_server_frame(socket, true, 2, "bin".as_bytes()).unwrap();
 
             let pong = read_client_frame(socket).unwrap();
-            assert(pong.fin and pong.opcode == 10, "automatic pong");
-            assert(
-                String.from_bytes(pong.payload.into_slice()).unwrap() == "p",
-                "pong payload",
-            );
+            #expect(pong.fin and pong.opcode == 10, message = "automatic pong") or return;
+            #expect(String.from_bytes(pong.payload.into_slice()).unwrap() == "p", message = "pong payload") or return;
 
             let first = read_client_frame(socket).unwrap();
             let second = read_client_frame(socket).unwrap();
-            assert(not first.fin and first.opcode == 1, "client fragmented first frame");
-            assert(second.fin and second.opcode == 0, "client continuation frame");
+            #expect(not first.fin and first.opcode == 1, message = "client fragmented first frame") or return;
+            #expect(second.fin and second.opcode == 0, message = "client continuation frame") or return;
             let combined = List[UInt8].new();
             combined.push_slice(first.payload.into_slice());
             combined.push_slice(second.payload.into_slice());
-            assert(
-                String.from_bytes(combined.into_slice()).unwrap() == "abcdef",
-                "client text reassembly",
-            );
+            #expect(String.from_bytes(combined.into_slice()).unwrap() == "abcdef", message = "client text reassembly") or return;
 
             let binary = read_client_frame(socket).unwrap();
-            assert(binary.fin and binary.opcode == 2, "client binary frame");
-            assert(
-                String.from_bytes(binary.payload.into_slice()).unwrap() == "xyz",
-                "client binary payload",
-            );
+            #expect(binary.fin and binary.opcode == 2, message = "client binary frame") or return;
+            #expect(String.from_bytes(binary.payload.into_slice()).unwrap() == "xyz", message = "client binary payload") or return;
 
             let close = read_client_frame(socket).unwrap();
-            assert(close.fin and close.opcode == 8, "client close frame");
+            #expect(close.fin and close.opcode == 8, message = "client close frame") or return;
             close.payload.borrow_slice(
                 (window) => {
                     send_server_frame(socket, true, 8, window).unwrap();
                 },
             );
+            return pass();
         },
     );
 
@@ -2980,29 +2780,23 @@ let websocket_client_protocol_local(t: Test): Result[Void] = {
         "ws://" + address.to_string() + "/echo?room=1",
         config,
     ).unwrap();
-    assert(websocket.negotiated_subprotocol().unwrap() == "chat", "selected protocol");
-    assert(websocket.try_recv().unwrap().is_none(), "try receive does not wait");
-    assert(
-        websocket.try_recv(timeout = 30ms).unwrap().is_none(),
-        "timed try receive expires across partial WebSocket message",
-    );
+    #expect(websocket.negotiated_subprotocol().unwrap() == "chat", message = "selected protocol") or return;
+    #expect(websocket.try_recv().unwrap().is_none(), message = "try receive does not wait") or return;
+    #expect(websocket.try_recv(timeout = 30ms).unwrap().is_none(), message = "timed try receive expires across partial WebSocket message") or return;
     let text = websocket.recv().unwrap();
-    assert(text.as_text().unwrap() == "hello", "fragmented text message");
+    #expect(text.as_text().unwrap() == "hello", message = "fragmented text message") or return;
     let binary = websocket.recv().unwrap();
-    assert(
-        String.from_bytes(binary.as_binary().unwrap().as_slice()).unwrap() == "bin",
-        "binary message",
-    );
+    #expect(String.from_bytes(binary.as_binary().unwrap().as_slice()).unwrap() == "bin", message = "binary message") or return;
     websocket.send_text("abcdef").unwrap();
     websocket.send(WebSocketMessage.binary("xyz".as_bytes())).unwrap();
     websocket.close().unwrap();
-    server.wait().unwrap();
+    let _ = server.wait() or return;
 
     let invalid_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => invalid_listener.close());
     let invalid_address = invalid_listener.local_addr().unwrap();
     let invalid_server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let socket = invalid_listener.accept().unwrap().first;
             let request = read_headers(socket).unwrap();
             let key_prefix = "Sec-WebSocket-Key: ";
@@ -3021,12 +2815,10 @@ let websocket_client_protocol_local(t: Test): Result[Void] = {
             send_server_frame(socket, true, 1, [UInt8(255)].to_frozen_list().as_slice()).unwrap(
             );
             let close = read_client_frame(socket).unwrap();
-            assert(close.fin and close.opcode == 8, "invalid text close reply");
-            assert(close.payload.count() == 2, "invalid text close payload");
-            assert(
-                close.payload[0] == UInt8(3) and close.payload[1] == UInt8(239),
-                "close 1007",
-            );
+            #expect(close.fin and close.opcode == 8, message = "invalid text close reply") or return;
+            #expect(close.payload.count() == 2, message = "invalid text close payload") or return;
+            #expect(close.payload[0] == UInt8(3) and close.payload[1] == UInt8(239), message = "close 1007") or return;
+            return pass();
         },
     );
     let invalid_socket = WebSocket.connect_with_config(
@@ -3034,15 +2826,15 @@ let websocket_client_protocol_local(t: Test): Result[Void] = {
         WebSocketClientConfig.new().with_handshake_timeout(2s),
     ).unwrap();
     when invalid_socket.recv() in {
-        .Ok(_) then assert(false, "invalid UTF-8 accepted"),
+        .Ok(_) then #expect(false, message = "invalid UTF-8 accepted") or return,
         .Error(error) then if error is concrete: WebSocketError then {
-            assert(concrete.kind() is .InvalidUtf8(), "invalid UTF-8 category");
+            #expect(concrete.kind() is .InvalidUtf8(), message = "invalid UTF-8 category") or return;
         } else {
-            assert(false, "invalid UTF-8 WebSocketError");
+            #expect(false, message = "invalid UTF-8 WebSocketError") or return;
         },
     };
     invalid_socket.abort();
-    invalid_server.wait().unwrap();
+    let _ = invalid_server.wait() or return;
     return pass();
 };
 
@@ -3056,28 +2848,26 @@ let websocket_listener_local(t: Test): Result[Void] = {
         ),
     ).unwrap();
     t.cleanup(() => listener.close());
-    assert(not listener.is_tls(), "plain listener type");
-    assert(listener.config().handshake_timeout() == 2s, "listener config accessor");
+    #expect(not listener.is_tls(), message = "plain listener type") or return;
+    #expect(listener.config().handshake_timeout() == 2s, message = "listener config accessor") or return;
     listener.set_accept_timeout(Option[Duration].Some(100ms)).unwrap();
-    assert(listener.accept_timeout().unwrap() == 100ms, "listener accept timeout");
+    #expect(listener.accept_timeout().unwrap() == 100ms, message = "listener accept timeout") or return;
     listener.set_accept_timeout(Option[Duration].None()).unwrap();
     listener.set_handshake_timeout(2s);
-    assert(listener.handshake_timeout() == 2s, "listener handshake timeout");
+    #expect(listener.handshake_timeout() == 2s, message = "listener handshake timeout") or return;
     let addr = listener.local_addr().unwrap();
 
     let server = spawn_parallel_task(
-        () => {
+        (): Result[Void] => {
             let websocket = listener.accept().unwrap();
-            assert(
-                websocket.negotiated_subprotocol().unwrap() == "chat",
-                "server protocol",
-            );
-            assert(not websocket.is_tls(), "plain listener is not TLS");
-            assert(websocket.peer_addr().is_ok(), "accepted peer address");
+            #expect(websocket.negotiated_subprotocol().unwrap() == "chat", message = "server protocol") or return;
+            #expect(not websocket.is_tls(), message = "plain listener is not TLS") or return;
+            #expect(websocket.peer_addr().is_ok(), message = "accepted peer address") or return;
             let message = websocket.recv().unwrap();
-            assert(message.as_text().unwrap() == "ping", "server received client frame");
+            #expect(message.as_text().unwrap() == "ping", message = "server received client frame") or return;
             websocket.send_text("pong").unwrap();
             websocket.close().unwrap();
+            return pass();
         },
     );
 
@@ -3087,14 +2877,11 @@ let websocket_listener_local(t: Test): Result[Void] = {
             ["chat"].to_frozen_list().as_slice(),
         ),
     ).unwrap();
-    assert(client.local_addr().is_ok(), "client local address");
+    #expect(client.local_addr().is_ok(), message = "client local address") or return;
     client.send_text("ping").unwrap();
-    assert(
-        client.recv().unwrap().as_text().unwrap() == "pong",
-        "client received server frame",
-    );
+    #expect(client.recv().unwrap().as_text().unwrap() == "pong", message = "client received server frame") or return;
     client.close().unwrap();
-    server.wait().unwrap();
+    let _ = server.wait() or return;
     listener.close().unwrap();
     listener.close().unwrap();
 
@@ -3102,8 +2889,8 @@ let websocket_listener_local(t: Test): Result[Void] = {
     t.cleanup(() => idle_listener.close());
     idle_listener.set_accept_timeout(Option[Duration].Some(10ms)).unwrap();
     when idle_listener.accept() in {
-        .Ok(_) then assert(false, "idle accept unexpectedly succeeded"),
-        .Error(error) then assert(error is IoError, "accept timeout preserves I/O error"),
+        .Ok(_) then #expect(false, message = "idle accept unexpectedly succeeded") or return,
+        .Error(error) then #expect(error is IoError, message = "accept timeout preserves I/O error") or return,
     };
     idle_listener.close().unwrap();
 
@@ -3124,7 +2911,7 @@ let websocket_listener_local(t: Test): Result[Void] = {
         },
     );
     let stalled_client = TcpSocket.connect(stalled_addr).unwrap();
-    assert(stalled_accept.wait().unwrap(), "stalled WebSocket handshake times out");
+    #expect(stalled_accept.wait().unwrap(), message = "stalled WebSocket handshake times out") or return;
     stalled_listener.close().unwrap();
     stalled_client.shutdown(Shutdown.Both()).unwrap();
     return pass();

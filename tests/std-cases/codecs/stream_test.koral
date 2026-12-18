@@ -1,0 +1,875 @@
+using "std" { ... };
+using "std/base64" { ... };
+using "std/compress" { ... };
+using "std/csv" { ... };
+using "std/hex" { HexDecoder, HexEncoder, dump_hex, encode_hex };
+using "std/io" { ByteBuffer, IoError, Reader, Writer };
+using "std/testing" { ... };
+
+
+// migrated from compress_stream_lifetime_test.koral
+private type mutable CompressShortReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given CompressShortReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let count = min(min(self.chunk, into.count()), self.data.count() - self.cursor);
+        for index in 0..<count then {
+            into[index] = self.data[self.cursor + index];
+        };
+        self.cursor += count;
+        return Result[Int].Ok(count);
+    };
+};
+
+private let encoded_gzip(trailing: UInt8): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = GzipEncoder[ByteBuffer].new(storage).unwrap();
+    encoder.write_all(from = "abcdefgh".as_bytes()).unwrap();
+    encoder.finish().unwrap();
+    let output = storage.to_list();
+    output.push(trailing);
+    return output;
+};
+
+private let encoded_zlib(trailing: UInt8): List[UInt8] = {
+    let storage = ByteBuffer.new();
+    let encoder = ZlibEncoder[ByteBuffer].new(storage).unwrap();
+    encoder.write_all(from = "abcdefgh".as_bytes()).unwrap();
+    encoder.finish().unwrap();
+    let output = storage.to_list();
+    output.push(trailing);
+    return output;
+};
+
+private let detached_gzip_tail(encoded: List[UInt8]): Pair[Int, []UInt8] = {
+    let decoder = GzipDecoder[CompressShortReader].new_with_options(
+        CompressShortReader(encoded, 0, 4096),
+        DecompressionOptions.new(max_output_bytes = Int.max_value()),
+    ).unwrap();
+    let output = make_bytes(8);
+    let count = decoder.read(into = output).unwrap();
+    return Pair[Int, []UInt8](count, decoder.into_parts().unwrap().second);
+};
+
+private let detached_deflate_tail(encoded: List[UInt8]): Pair[Int, []UInt8] = {
+    let decoder = ZlibDecoder[CompressShortReader].new_with_options(
+        CompressShortReader(encoded, 0, 4096),
+        DecompressionOptions.new(max_output_bytes = Int.max_value()),
+    ).unwrap();
+    let output = make_bytes(8);
+    let count = decoder.read(into = output).unwrap();
+    return Pair[Int, []UInt8](count, decoder.into_parts().unwrap().second);
+};
+
+#test(timeout = 10s)
+let codec_compress_stream_lifetime_test(t: Test): Result[Void] = {
+    let _ = t;
+    let gzip_tail = detached_gzip_tail(encoded_gzip(123));
+    let zlib_tail = detached_deflate_tail(encoded_zlib(88));
+    #expect(gzip_tail.first == 8 and gzip_tail.second.to_list() == [UInt8(123)]) or return;
+    #expect(zlib_tail.first == 8 and zlib_tail.second.to_list() == [UInt8(88)]) or return;
+    return pass();
+};;
+
+
+// migrated from base64_stream_test.koral
+private type mutable Base64ShortReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given Base64ShortReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(min(self.chunk, into.count()), self.data.count() - self.cursor);
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+private type mutable Base64ShortWriter(storage: ByteBuffer, chunk: Int);
+
+given Base64ShortWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(self.chunk, from.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+private type FailingBase64Writer();
+
+given FailingBase64Writer: Writer {
+    public write(self, from: []UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.other("base64 sink failed"));
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+private let bytes_from_string(s: String): List[UInt8] = {
+    let out = List[UInt8].new();
+    out.push_slice(s.as_bytes());
+    return out;
+};
+
+private let base64_remaining_after_drop(): Pair[Int, []UInt8] = {
+    let decoder = Base64Decoder[Base64ShortReader].new(
+        Base64ShortReader(bytes_from_string("QUJDREVG"), 0, 8),
+    );
+    let buffer = make_bytes(3);
+    let count = decoder.read(into = buffer).unwrap();
+    return Pair[Int, []UInt8](count, decoder.into_parts().second);
+};
+
+private let next_bytes(seed: UInt, length: Int): Pair[List[UInt8], UInt] = {
+    let out = List[UInt8].new();
+    let mutable state = seed;
+    for _ in 0..<length then {
+        state = (state * UInt(73) + UInt(41)) % UInt(256);
+        out.push(UInt8(state));
+    };
+    return Pair[List[UInt8], UInt](out, state);
+};
+
+private let encode_standard(source: List[UInt8], step: Int): String = {
+    let storage = ByteBuffer.new();
+    let encoder = Base64Encoder[Base64ShortWriter].new(Base64ShortWriter(storage, max(1, step)));
+    let mutable at = 0;
+    while at < source.count() then {
+        let start = at;
+        let end = min(source.count(), start + step);
+        source.borrow_slice((bytes) => encoder.write(from = bytes[start..<end])).unwrap();
+        at = end;
+    };
+    encoder.finish().unwrap();
+    return storage.try_to_string().unwrap();
+};
+
+private let encode_url(source: List[UInt8], padding: Bool, step: Int): String = {
+    let storage = ByteBuffer.new();
+    let encoder = Base64Encoder[Base64ShortWriter].new_url(
+        Base64ShortWriter(storage, max(1, step)),
+        padding = padding,
+    );
+    let mutable at = 0;
+    while at < source.count() then {
+        let start = at;
+        let end = min(source.count(), start + step);
+        source.borrow_slice((bytes) => encoder.write(from = bytes[start..<end])).unwrap();
+        at = end;
+    };
+    encoder.finish().unwrap();
+    return storage.try_to_string().unwrap();
+};
+
+private let decode_standard(text: String, chunk: Int): []UInt8 = {
+    let decoder = Base64Decoder[Base64ShortReader].new(
+        Base64ShortReader(bytes_from_string(text), 0, chunk),
+    );
+    return decoder.read_all().unwrap();
+};
+
+private let decode_url(text: String, chunk: Int): []UInt8 = {
+    let decoder = Base64Decoder[Base64ShortReader].new_url(
+        Base64ShortReader(bytes_from_string(text), 0, chunk),
+    );
+    return decoder.read_all().unwrap();
+};
+
+#test(timeout = 10s)
+let codec_base64_stream_test(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable state = UInt(7);
+    for length in 0..<257 then {
+        let generated = next_bytes(state, length);
+        let source = generated.first;
+        state = generated.second;
+        let standard = encode_standard(source, length % 11 + 1);
+        #expect(standard == source.borrow_slice((bytes) => encode_base64(bytes))) or return;
+        let decoded = decode_standard(standard, length % 7 + 1);
+        #expect(decoded.to_list() == source) or return;
+    };
+
+    state = UInt(19);
+    for length in 0..<257 then {
+        let generated = next_bytes(state, length);
+        let source = generated.first;
+        state = generated.second;
+        let padded = encode_url(source, true, length % 9 + 1);
+        let raw = encode_url(source, false, length % 13 + 1);
+        #expect(padded == source.borrow_slice((bytes) => encode_base64_url(bytes))) or return;
+        #expect(raw == source.borrow_slice(
+                (bytes) => encode_base64_url(bytes, padding = false),
+            )) or return;
+        #expect(decode_url(padded, length % 5 + 1).to_list() == source) or return;
+        #expect(decode_url(raw, length % 6 + 1).to_list() == source) or return;
+    };
+
+    let storage = ByteBuffer.new();
+    let encoder = Base64Encoder[Base64ShortWriter].new_url(
+        Base64ShortWriter(storage, 1),
+        padding = false,
+    );
+    #expect(encoder.write(from = "f".as_bytes()).unwrap() == 1) or return;
+    encoder.flush().unwrap();
+    #expect(storage.try_to_string().unwrap() == "") or return;
+    encoder.finish().unwrap();
+    #expect(storage.try_to_string().unwrap() == "Zg") or return;
+    encoder.finish().unwrap();
+    when encoder.write(from = "x".as_bytes()) in {
+        .Ok(_) then #expect(false) or return,
+        .Error(_) then {},
+    };
+    let pending_storage = ByteBuffer.new();
+    {
+        let dropping = Base64Encoder[Base64ShortWriter].new_url(
+            Base64ShortWriter(pending_storage, 1),
+            padding = false,
+        );
+        dropping.write(from = "f".as_bytes()).unwrap();
+    };
+    #expect(pending_storage.try_to_string().unwrap() == "") or return;
+
+    let bad_std = Base64Decoder[Base64ShortReader].new(
+        Base64ShortReader(bytes_from_string("Zg=A"), 0, 1),
+    );
+    when bad_std.read_all() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(e) then #expect(e.message().contains("offset 2")) or return,
+    };
+    let bad_url = Base64Decoder[Base64ShortReader].new_url(
+        Base64ShortReader(bytes_from_string("Zh"), 0, 1),
+    );
+    when bad_url.read_all() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(e) then #expect(e.message().contains("offset 1")) or return,
+    };
+    let prefix = Base64Decoder[Base64ShortReader].new(
+        Base64ShortReader(bytes_from_string("QUJD!!!!TAIL"), 0, 12),
+    );
+    let prefix_buffer = make_bytes(4);
+    #expect(prefix.read(into = prefix_buffer).unwrap() == 3) or return;
+    when prefix.read(into = prefix_buffer) in {
+        .Ok(_) then #expect(false) or return,
+        .Error(e) then #expect(e.message().contains("offset 4")) or return,
+    };
+    let prefix_parts = prefix.into_parts();
+    #expect(String.from_bytes(prefix_parts.second).unwrap() == "!!!!TAIL") or return;
+    #expect(prefix_parts.first.read_all().unwrap().count() == 0) or return;
+    let failed_encoder = Base64Encoder[FailingBase64Writer].new(FailingBase64Writer());
+    #expect(failed_encoder.write(from = "abc".as_bytes()).is_error()) or return;
+    #expect(failed_encoder.flush().is_error()) or return;
+    let owned = Base64Decoder[Base64ShortReader].new(
+        Base64ShortReader(bytes_from_string("QUJDREVG"), 0, 8),
+    );
+    let one = make_bytes(3);
+    #expect(owned.read(into = one).unwrap() == 3) or return;
+    #expect(owned.into_inner().is_error()) or return;
+    let owned_parts = owned.into_parts();
+    #expect(String.from_bytes(owned_parts.second).unwrap() == "DEF") or return;
+    #expect(owned_parts.first.read_all().unwrap().count() == 0) or return;
+    let base64_tail = base64_remaining_after_drop();
+    #expect(base64_tail.first == 3) or return;
+    #expect(String.from_bytes(base64_tail.second).unwrap() == "DEF") or return;
+    return pass();
+};;
+
+
+// migrated from hex_stream_test.koral
+private type mutable TinyHexReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given TinyHexReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(min(self.chunk, into.count()), self.data.count() - self.cursor);
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+private type mutable TinyHexWriter(storage: ByteBuffer, chunk: Int);
+
+given TinyHexWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(self.chunk, from.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+private type FailingHexWriter();
+
+given FailingHexWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.other("hex sink failed"));
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+private let text_bytes(s: String): List[UInt8] = {
+    let out = List[UInt8].new();
+    out.push_slice(s.as_bytes());
+    return out;
+};
+
+private let hex_remaining_after_drop(): Pair[Int, []UInt8] = {
+    let decoder = HexDecoder[TinyHexReader].new(
+        TinyHexReader(text_bytes("000"), 0, 3),
+    );
+    let buffer = make_bytes(4);
+    let count = decoder.read(into = buffer).unwrap();
+    return Pair[Int, []UInt8](count, decoder.into_parts().second);
+};
+
+#test(timeout = 10s)
+let codec_hex_stream_test(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable state = UInt(23);
+    for length in 0..<257 then {
+        let source = List[UInt8].new();
+        for _ in 0..<length then {
+            state = (state * UInt(73) + UInt(41)) % UInt(256);
+            source.push(UInt8(state));
+        };
+        let storage = ByteBuffer.new();
+        let encoder = HexEncoder[TinyHexWriter].new(
+            TinyHexWriter(storage, length % 5 + 1),
+        );
+        let mutable at = 0;
+        while at < source.count() then {
+            let start = at;
+            let end = min(source.count(), start + length % 7 + 1);
+            source.borrow_slice((bytes) => encoder.write(from = bytes[start..<end])).unwrap(
+            );
+            at = end;
+        };
+        encoder.finish().unwrap();
+        let encoded = storage.try_to_string().unwrap();
+        #expect(encoded == source.borrow_slice((bytes) => encode_hex(bytes))) or return;
+        let decoder = HexDecoder[TinyHexReader].new(
+            TinyHexReader(text_bytes(encoded), 0, length % 6 + 1),
+        );
+        let decoded = decoder.read_all().unwrap();
+        #expect(decoded.to_list() == source) or return;
+    };
+
+    let storage = ByteBuffer.new();
+    let encoder = HexEncoder[TinyHexWriter].new(TinyHexWriter(storage, 1));
+    encoder.write(from = "a".as_bytes()).unwrap();
+    encoder.flush().unwrap();
+    #expect(storage.try_to_string().unwrap() == "61") or return;
+    encoder.finish().unwrap();
+    encoder.finish().unwrap();
+    when encoder.write(from = "b".as_bytes()) in {
+        .Ok(_) then #expect(false) or return,
+        .Error(_) then {},
+    };
+
+    let odd = HexDecoder[TinyHexReader].new(TinyHexReader(text_bytes("abc"), 0, 1));
+    when odd.read_all() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(e) then #expect(e.message().contains("offset 3")) or return,
+    };
+    let bad = HexDecoder[TinyHexReader].new(TinyHexReader(text_bytes("00g0"), 0, 1));
+    when bad.read_all() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(e) then #expect(e.message().contains("offset 2")) or return,
+    };
+    let prefix = HexDecoder[TinyHexReader].new(TinyHexReader(text_bytes("000"), 0, 3));
+    let prefix_buffer = make_bytes(4);
+    #expect(prefix.read(into = prefix_buffer).unwrap() == 1) or return;
+    when prefix.read(into = prefix_buffer) in {
+        .Ok(_) then #expect(false) or return,
+        .Error(e) then #expect(e.message().contains("offset 3")) or return,
+    };
+    #expect(prefix.into_inner().is_error()) or return;
+    let prefix_parts = prefix.into_parts();
+    #expect(String.from_bytes(prefix_parts.second).unwrap() == "0") or return;
+    #expect(prefix_parts.first.read_all().unwrap().count() == 0) or return;
+    let recovery = HexDecoder[TinyHexReader].new(
+        TinyHexReader(text_bytes("00g0TAIL"), 0, 8),
+    );
+    let recovery_buffer = make_bytes(8);
+    #expect(recovery.read(into = recovery_buffer).unwrap() == 1) or return;
+    when recovery.read(into = recovery_buffer) in {
+        .Ok(_) then #expect(false) or return,
+        .Error(e) then #expect(e.message().contains("offset 2")) or return,
+    };
+    let recovery_parts = recovery.into_parts();
+    #expect(String.from_bytes(recovery_parts.second).unwrap() == "g0TAIL") or return;
+    #expect(recovery_parts.first.read_all().unwrap().count() == 0) or return;
+    let hex_tail = hex_remaining_after_drop();
+    #expect(hex_tail.first == 1) or return;
+    #expect(String.from_bytes(hex_tail.second).unwrap() == "0") or return;
+    let failed_encoder = HexEncoder[FailingHexWriter].new(FailingHexWriter());
+    #expect(failed_encoder.write(from = "a".as_bytes()).is_error()) or return;
+    #expect(failed_encoder.flush().is_error()) or return;
+    return pass();
+};;
+
+
+// migrated from hex_dump_and_float_test.koral
+// hex 模块的 dump_hex（Go hex.Dump / xxd 版式）与 Float64 的 C99 %a 表示法
+// 往返（to_hex_float/from_hex_float，Float64 专属表示法住核心）。
+
+
+#test(timeout = 30s)
+let codec_hex_dump_and_float_test(t: Test): Result[Void] = {
+    let _ = t;
+    // ========================================================================
+    // dump_hex：offset 8 位 + 16 字节列（第 8 列后双空隙）+ |ascii|
+    // ========================================================================
+    #expect(dump_hex("".as_bytes()) == "") or return;
+
+    let abc = dump_hex("ABC".as_bytes());
+    let abc_expected = "00000000  41 42 43 " + " ".repeat(41) + "|ABC|\n";
+    #expect(abc == abc_expected) or return;
+
+    let row_bytes = make_bytes(16);
+    let mutable mut_i = 0;
+    while mut_i < 16 then {
+        row_bytes[mut_i] = UInt8(mut_i);
+        mut_i += 1;
+    };
+    let full = dump_hex(row_bytes);
+    let full_expected =
+        "00000000  00 01 02 03 04 05 06 07  08 09 0a 0b 0c 0d 0e 0f  |................|\n";
+    #expect(full == full_expected) or return;
+
+    // 第二行偏移进位 + 非可打印字节落点
+    let two = make_bytes(18);
+    let mutable mut_j = 0;
+    while mut_j < 18 then {
+        two[mut_j] = UInt8(mut_j);
+        mut_j += 1;
+    };
+    let two_dump = dump_hex(two);
+    #expect(two_dump.starts_with("00000000  ")) or return;
+    #expect(two_dump.contains("\n00000010  10 11 ")) or return;
+
+    // ========================================================================
+    // to_hex_float：规范化形 0x1.fracp±d
+    // ========================================================================
+    #expect(1.0.to_hex_float() == "0x1p+0") or return;
+    #expect(1.5.to_hex_float() == "0x1.8p+0") or return;
+    #expect(2.0.to_hex_float() == "0x1p+1") or return;
+    #expect(3.0.to_hex_float() == "0x1.8p+1") or return;
+    #expect((0.0 - 0.5).to_hex_float() == "-0x1p-1") or return;
+    #expect(0.0.to_hex_float() == "0x0p+0") or return;
+    let neg_zero = Float64.from_bits(UInt64(1) << 63);
+    #expect(neg_zero.to_hex_float() == "-0x0p+0") or return;
+    #expect(Float64.nan().to_hex_float() == "NaN") or return;
+    #expect(Float64.inf().to_hex_float() == "Inf") or return;
+    #expect((0.0 - Float64.inf()).to_hex_float() == "-Inf") or return;
+    #expect(Float64.from_bits(1).to_hex_float() == "0x1p-1074") or return;
+    let third = 1.0 / 3.0;
+    #expect(third.to_hex_float() == "0x1.5555555555555p-2") or return;
+
+    // ========================================================================
+    // from_hex_float：往返精确 + 宽松拼法 + 坏输入报错
+    // ========================================================================
+    let vals = List[Float64].new();
+    vals.push(1.0);
+    vals.push(1.5);
+    vals.push(0.0);
+    vals.push(Float64.from_bits(UInt64(1) << 63));
+    vals.push(1.0 / 3.0);
+    vals.push(2.5e-300);
+    vals.push(1.0e300);
+    vals.push(Float64.from_bits(1));
+    vals.push(Float64.from_bits(0x000FFFFFFFFFFFFF));
+    for v in vals then {
+        let s = v.to_hex_float();
+        let back = Float64.from_hex_float(s).unwrap();
+        #expect(back.to_bits() == v.to_bits()) or return;
+    };
+
+    #expect(Float64.from_hex_float("0X1P+0").unwrap() == 1.0) or return;
+    #expect(Float64.from_hex_float("0x.8p1").unwrap() == 1.0) or return;
+    #expect(Float64.from_hex_float("0x1.0p+0").unwrap() == 1.0) or return;
+    #expect(Float64.from_hex_float("  -0x1p-1 ").unwrap() == 0.0 - 0.5) or return;
+    #expect(Float64.from_hex_float("Inf").unwrap().is_sign_positive()) or return;
+    #expect(Float64.from_hex_float("-inf").unwrap().is_sign_negative()) or return;
+    #expect(Float64.from_hex_float("NaN").unwrap() != Float64.from_hex_float("NaN").unwrap()) or return;
+
+    let bad = List[String].new();
+    bad.push("");
+    bad.push("1.5");
+    bad.push("0x1");
+    bad.push("0x1p");
+    bad.push("0x1p+");
+    bad.push("0x1p+1x");
+    bad.push("0xp+1");
+    bad.push("0x1p+9999");
+    for c in bad then {
+        when Float64.from_hex_float(c) in {
+            .Ok(_) then #expect(false) or return,
+            .Error(_) then #expect(true) or return,
+        };
+    };
+    return pass();
+};;
+
+
+// migrated from csv_random_roundtrip_test.koral
+private let random_text(seed: UInt, length: Int): Pair[String, UInt] = {
+    let alphabet = "ab09 ,\"\r\n";
+    let out = StringBuilder.new();
+    let mutable state = seed;
+    for _ in 0..<length then {
+        state = (state * UInt(73) + UInt(41)) % UInt(256);
+        let at = Int(state % UInt(alphabet.count()));
+        out.push_byte(alphabet[at]);
+    };
+    return Pair[String, UInt](out.to_string(), state);
+};
+
+#test(timeout = 30s)
+let codec_csv_random_roundtrip_test(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable state = UInt(11);
+    for round in 1..<129 then {
+        let rows = List[List[String]].new();
+        let row_count = round % 9;
+        for row_index in 0..<row_count then {
+            let row = List[String].new();
+            let field_count = row_index % 6 + 1;
+            for field_index in 0..<field_count then {
+                let generated = random_text(
+                    state,
+                    (round + row_index + field_index) % 17,
+                );
+                row.push(generated.first);
+                state = generated.second;
+            };
+            rows.push(row);
+        };
+        let rendered = rows.borrow_slice((records) => to_csv(records));
+        let parsed = parse_csv(rendered).unwrap();
+        #expect(parsed == rows) or return;
+    };
+    return pass();
+};;
+
+
+// migrated from csv_stream_test.koral
+private type mutable CsvChunkReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given CsvChunkReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.cursor >= self.data.count() or into.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(
+            self.chunk,
+            min(into.count(), self.data.count() - self.cursor),
+        );
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+private type mutable CsvShortWriter(storage: ByteBuffer, chunk: Int);
+
+given CsvShortWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(self.chunk, from.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+private type mutable CsvFailingReader(
+    data: List[UInt8],
+    mutable cursor: Int,
+    fail_at: Int,
+);
+
+given CsvFailingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if self.cursor >= self.fail_at then {
+            return Result[Int].Error(CsvIoFailure("reader failed"));
+        };
+        if self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(into.count(), min(1, self.fail_at - self.cursor));
+        into[0] = self.data[self.cursor];
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+private type mutable CsvFailingWriter(storage: ByteBuffer, limit: Int);
+
+given CsvFailingWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if self.storage.count() >= self.limit then {
+            return Result[Int].Error(CsvIoFailure("writer failed"));
+        };
+        let n = min(from.count(), self.limit - self.storage.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] =
+        Result[Void].Error(CsvIoFailure("flush failed"));
+};
+
+private type sendable CsvIoFailure(public detail: String);
+
+given CsvIoFailure: Error {
+    public message(self): String = self.detail;
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+private let bytes(text: String): List[UInt8] = {
+    let out = List[UInt8].new();
+    out.push_slice(text.as_bytes());
+    return out;
+};
+
+private let csv_remaining_after_drop(): []UInt8 = {
+    let reader = CsvReader[CsvChunkReader].new(
+        CsvChunkReader(bytes("a\nb\n"), 0, 8),
+    );
+    let _ = reader.next_record().unwrap();
+    return reader.into_parts().second;
+};
+
+private let record(a: String, b: String): List[String] = {
+    let out = List[String].new();
+    out.push(a);
+    out.push(b);
+    return out;
+};
+
+private let one(value: String): List[String] = {
+    let out = List[String].new();
+    out.push(value);
+    return out;
+};
+
+private let expect_csv_error[T: Any](
+    result: Result[T],
+    needle: String,
+    position: Int,
+): Result[Void] = {
+    when result in {
+        .Ok(_) then return fail("expected CSV error"),
+        .Error(error) then {
+            #expect(error.message().contains(needle)) or return;
+            if error is concrete: CsvError then {
+                #expect(concrete.position() == position) or return;
+            } else {
+                return fail("CSV concrete error");
+            };
+        },
+    };
+    return pass();
+};
+
+#test(timeout = 10s)
+let codec_csv_stream_test(t: Test): Result[Void] = {
+    let _ = t;
+    let text = "\"a;好\",\"b\"\"c\"\r\nlast,\"line1\nline2\"\n";
+    let reader = CsvReader[CsvChunkReader].new(
+        CsvChunkReader(bytes(text), 0, 1),
+    );
+    let first = reader.next_record().unwrap().unwrap();
+    #expect(first[0] == "a;好") or return;
+    #expect(first[1] == "b\"c") or return;
+    let second = reader.next_record().unwrap().unwrap();
+    #expect(second[1] == "line1\nline2") or return;
+    #expect(reader.next_record().unwrap().is_none()) or return;
+    #expect(reader.position() == text.count()) or return;
+    let _ = reader.into_inner().unwrap();
+
+    let buffered = CsvReader[CsvChunkReader].new(
+        CsvChunkReader(bytes("a\nb\n"), 0, 8),
+    );
+    #expect(buffered.next_record().unwrap().unwrap()[0] == "a") or return;
+    #expect(buffered.into_inner().is_error()) or return;
+    let parts = buffered.into_parts();
+    #expect(String.from_bytes(parts.second).unwrap() == "b\n") or return;
+    let rest = parts.first.read_all().unwrap();
+    #expect(rest.count() == 0) or return;
+    #expect(String.from_bytes(csv_remaining_after_drop()).unwrap() == "b\n") or return;
+
+    let dialect = CsvDialect.new().with_delimiter(";").with_line_ending("\r\n");
+    let options = CsvReadOptions.new().with_dialect(dialect);
+    let dialect_reader = CsvReader[CsvChunkReader].new_with_options(
+        CsvChunkReader(bytes("a;b\r\n\"c;d\";e"), 0, 2),
+        options,
+    );
+    #expect(dialect_reader.next_record().unwrap().unwrap()[1] == "b") or return;
+    #expect(dialect_reader.next_record().unwrap().unwrap()[0] == "c;d") or return;
+    let sink = ByteBuffer.new();
+    let writer = CsvWriter[CsvShortWriter].new_with_options(
+        CsvShortWriter(sink, 1),
+        CsvWriteOptions.new().with_dialect(dialect),
+    );
+    record("a", "b;c").borrow_slice(
+        (fields) => writer.write_record(record = fields).unwrap(),
+    );
+    writer.finish().unwrap();
+    #expect(sink.try_to_string().unwrap() == "a;\"b;c\"\r\n") or return;
+    let rows = parse_csv_with_options(
+        "a;b\r\n",
+        CsvReadOptions.new().with_dialect(dialect),
+    ).unwrap();
+    #expect(rows[0][1] == "b") or return;
+    let rendered = rows.borrow_slice(
+        (all) => to_csv_with_options(
+            all,
+            CsvWriteOptions.new().with_dialect(dialect),
+        ),
+    ).unwrap();
+    #expect(rendered == "a;b\r\n") or return;
+
+    let record_limited = CsvReader[CsvChunkReader].new_with_options(
+        CsvChunkReader(bytes("abc,x\n"), 0, 1),
+        CsvReadOptions.new().with_max_record_bytes(4),
+    );
+    expect_csv_error(
+        record_limited.next_record(),
+        "record exceeds",
+        4,
+    ) or return;
+    let field_limited = CsvReader[CsvChunkReader].new_with_options(
+        CsvChunkReader(bytes("ab,x\n"), 0, 1),
+        CsvReadOptions.new().with_max_field_bytes(1),
+    );
+    expect_csv_error(field_limited.next_record(), "field exceeds", 1) or return;
+    let count_limited = CsvReader[CsvChunkReader].new_with_options(
+        CsvChunkReader(bytes("a,b,c\n"), 0, 1),
+        CsvReadOptions.new().with_max_fields(2),
+    );
+    expect_csv_error(count_limited.next_record(), "field limit", 5) or return;
+    let rows_limited = CsvReader[CsvChunkReader].new_with_options(
+        CsvChunkReader(bytes("a\nb\n"), 0, 1),
+        CsvReadOptions.new().with_max_records(1),
+    );
+    let _ = rows_limited.next_record().unwrap();
+    expect_csv_error(rows_limited.next_record(), "record limit", 2) or return;
+    let invalid = List[UInt8].new();
+    invalid.push(97);
+    invalid.push(UInt8(255));
+    let utf8_limited = CsvReader[CsvChunkReader].new(
+        CsvChunkReader(invalid, 0, 1),
+    );
+    expect_csv_error(utf8_limited.next_record(), "invalid UTF-8", 1) or return;
+    let late_junk = CsvReader[CsvChunkReader].new(
+        CsvChunkReader(bytes("\"中\"x"), 0, 1),
+    );
+    expect_csv_error(late_junk.next_record(), "after closing quote", 5) or return;
+
+    let io_reader = CsvReader[CsvFailingReader].new(
+        CsvFailingReader(bytes("abc"), 0, 2),
+    );
+    when io_reader.next_record() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then {
+            if error is concrete: CsvIoFailure then {
+                #expect(concrete.detail == "reader failed") or return;
+            } else {
+                #expect(false) or return;
+            };
+        },
+    };
+    let io_sink = ByteBuffer.new();
+    let io_writer = CsvWriter[CsvFailingWriter].new(
+        CsvFailingWriter(io_sink, 2),
+    );
+    let io_write_result = one("long").borrow_slice(
+        (fields) => io_writer.write_record(record = fields),
+    );
+    when io_write_result in {
+        .Ok(_) then return fail("writer failure hidden"),
+        .Error(error) then {
+            if error is concrete: CsvIoFailure then {
+                #expect(concrete.detail == "writer failed") or return;
+            } else {
+                return fail("writer concrete identity");
+            };
+        },
+    };
+    #expect(io_sink.try_to_string().unwrap() == "lo") or return;
+    let flush_sink = ByteBuffer.new();
+    let flush_writer = CsvWriter[CsvFailingWriter].new(
+        CsvFailingWriter(flush_sink, 100),
+    );
+    one("x").borrow_slice(
+        (fields) => flush_writer.write_record(record = fields).unwrap(),
+    );
+    when flush_writer.finish() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then {
+            if error is concrete: CsvIoFailure then {
+                #expect(concrete.detail == "flush failed") or return;
+            } else {
+                #expect(false) or return;
+            };
+        },
+    };
+
+    let lifecycle_sink = ByteBuffer.new();
+    let lifecycle_writer = CsvWriter[CsvShortWriter].new(
+        CsvShortWriter(lifecycle_sink, 1),
+    );
+    lifecycle_writer.finish().unwrap();
+    lifecycle_writer.finish().unwrap();
+    let after_finish = one("x").borrow_slice(
+        (fields) => lifecycle_writer.write_record(record = fields),
+    );
+    #expect(after_finish.is_error()) or return;
+    let taken = lifecycle_writer.into_inner().unwrap();
+    taken.write(from = "z".as_bytes()).unwrap();
+    let writer_limit = CsvWriter[CsvShortWriter].new_with_options(
+        CsvShortWriter(ByteBuffer.new(), 2),
+        CsvWriteOptions.new()
+            .with_max_record_bytes(2)
+            .with_max_field_bytes(1)
+            .with_max_fields(1)
+            .with_max_records(1),
+    );
+    one("x").borrow_slice(
+        (fields) => writer_limit.write_record(record = fields).unwrap(),
+    );
+    one("y").borrow_slice(
+        (fields) => expect_csv_error(
+            writer_limit.write_record(record = fields),
+            "record limit",
+            2,
+        ),
+    ) or return;
+    return pass();
+};;

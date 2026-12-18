@@ -104,7 +104,7 @@ private let gzip_bytes_at_level(
     source: List[UInt8],
     write_chunk: Int,
     options: CompressionOptions,
-): List[UInt8] = {
+): Result[List[UInt8]] = {
     let storage = ByteBuffer.new();
     let encoder = GzipEncoder[ArchiveCryptoShortWriter].new_with_options(
         ArchiveCryptoShortWriter(storage, 1),
@@ -117,12 +117,12 @@ private let gzip_bytes_at_level(
         source.borrow_slice((bytes) => encoder.write_all(from = bytes[start..<end])).unwrap();
         at = end;
     };
-    assert(encoder.position() == source.count(), "gzip accepted position");
+    #expect(encoder.position() == source.count(), message = "gzip accepted position") or return;
     let _ = encoder.into_inner().unwrap();
-    return storage.to_list();
+    return Result[List[UInt8]].Ok(storage.to_list());
 };
 
-private let gzip_bytes(source: List[UInt8], write_chunk: Int): List[UInt8] =
+private let gzip_bytes(source: List[UInt8], write_chunk: Int): Result[List[UInt8]] =
     gzip_bytes_at_level(
         source,
         write_chunk,
@@ -135,7 +135,7 @@ private let zlib_bytes_at_level(
     source: List[UInt8],
     write_chunk: Int,
     level: Int,
-): List[UInt8] = {
+): Result[List[UInt8]] = {
     let storage = ByteBuffer.new();
     let encoder = ZlibEncoder[ArchiveCryptoShortWriter].new_with_options(
         ArchiveCryptoShortWriter(storage, 2),
@@ -151,13 +151,13 @@ private let zlib_bytes_at_level(
     encoder.finish().unwrap();
     encoder.finish().unwrap();
     when encoder.write(from = "x".as_bytes()) in {
-        .Ok(_) then panic("deflate write after finish accepted"),
+        .Ok(_) then #expect(false, message = "deflate write after finish accepted") or return,
         .Error(_) then {},
     };
-    return storage.to_list();
+    return Result[List[UInt8]].Ok(storage.to_list());
 };
 
-private let zlib_bytes(source: List[UInt8], write_chunk: Int): List[UInt8] =
+private let zlib_bytes(source: List[UInt8], write_chunk: Int): Result[List[UInt8]] =
     zlib_bytes_at_level(source, write_chunk, 6);
 
 private let zlib_bytes_with_block_size(
@@ -561,7 +561,7 @@ let compression_small_roundtrips(t: Test): Result[Void] = {
 
     for length in 0..<257 then {
         let source = generated_bytes(length);
-        let encoded = gzip_bytes(source, length % 13 + 1);
+        let encoded = gzip_bytes(source, length % 13 + 1) or return;
         let decoder = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
             ArchiveCryptoShortReader(encoded, 0, length % 5 + 1),
             DecompressionOptions.new(
@@ -576,7 +576,7 @@ let compression_small_roundtrips(t: Test): Result[Void] = {
     };
     for length in 0..<129 then {
         let source = generated_bytes(length);
-        let encoded = zlib_bytes(source, length % 11 + 1);
+        let encoded = zlib_bytes(source, length % 11 + 1) or return;
         let decoder = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
             ArchiveCryptoShortReader(encoded, 0, length % 7 + 1),
             DecompressionOptions.new(max_output_bytes = Int.max_value()),
@@ -589,13 +589,13 @@ let compression_small_roundtrips(t: Test): Result[Void] = {
 #test(timeout = 20s)
 let compression_fixed_vectors(t: Test): Result[Void] = {
     let _ = t;
+    let hello_encoded = zlib_bytes("hello".as_bytes().to_list(), 2) or return;
     #expect(
-        zlib_bytes("hello".as_bytes().to_list(), 2)
-            == decode_hex("789ccb48cdc9c90700062c0215").unwrap().to_list(),
+        hello_encoded == decode_hex("789ccb48cdc9c90700062c0215").unwrap().to_list(),
     ) or return;
+    let repeated_encoded = zlib_bytes("abcabcabcabc".as_bytes().to_list(), 1) or return;
     #expect(
-        zlib_bytes("abcabcabcabc".as_bytes().to_list(), 1)
-            == decode_hex("789c4b4c4a8623001de00499").unwrap().to_list(),
+        repeated_encoded == decode_hex("789c4b4c4a8623001de00499").unwrap().to_list(),
     ) or return;
 
     let fixed = decode_hex("789ccb48cdc9c90700062c0215").unwrap().to_list();
@@ -638,9 +638,13 @@ let compression_fixed_vectors(t: Test): Result[Void] = {
             == "abcdabcdabcdabcdxxxxxxxxxxxxxxxxx1234512345",
     ) or return;
     for level in 1..<10 then {
+        let encoded = zlib_bytes_at_level(
+            repeated_payload(),
+            level * 7 + 1,
+            level,
+        ) or return;
         #expect(
-            zlib_bytes_at_level(repeated_payload(), level * 7 + 1, level).count()
-                < 512,
+            encoded.count() < 512,
         ) or return;
     };
     return pass();
@@ -672,111 +676,10 @@ let compression_window_boundaries(t: Test): Result[Void] = {
 };
 
 #test()
-let compression_lifecycle_and_handoff(t: Test): Result[Void] = {
-    let _ = t;
-    let source = generated_bytes(128);
-    let encoded = gzip_bytes(source, 3);
-    let deflate_encoded = zlib_bytes(source, 5);
-
-    let abandoned = dropped_unfinished_gzip();
-    #expect(abandoned.count() > 10) or return;
-    let abandoned_decoder = GzipDecoder[ArchiveCryptoShortReader].new(
-        ArchiveCryptoShortReader(abandoned, 0, 1),
-    ).unwrap();
-    when abandoned_decoder.read_all() in {
-        .Ok(_) then return fail("drop generated a finished stream"),
-        .Error(error) then #expect(
-            compression_error_is(error, CompressionErrorKind.Truncated()),
-        ) or return,
-    };
-
-    let untouched_gzip = GzipDecoder[ArchiveCryptoShortReader].new(
-        ArchiveCryptoShortReader(copy_bytes(encoded), 0, 7),
-    ).unwrap();
-    when untouched_gzip.into_parts() in {
-        .Ok(_) then return fail("untouched gzip decoder detached"),
-        .Error(error) then #expect(
-            compression_error_is(error, CompressionErrorKind.Lifecycle()),
-        ) or return,
-    };
-    #expect(untouched_gzip.position() == 0) or return;
-    #expect(untouched_gzip.read_all().unwrap().to_list() == source) or return;
-
-    let untouched_zlib = ZlibDecoder[ArchiveCryptoShortReader].new(
-        ArchiveCryptoShortReader(copy_bytes(deflate_encoded), 0, 11),
-    ).unwrap();
-    when untouched_zlib.into_parts() in {
-        .Ok(_) then return fail("untouched deflate decoder detached"),
-        .Error(error) then #expect(
-            compression_error_is(error, CompressionErrorKind.Lifecycle()),
-        ) or return,
-    };
-    #expect(untouched_zlib.read_all().unwrap().to_list() == source) or return;
-
-    let full_gzip = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
-        ArchiveCryptoShortReader(copy_bytes(encoded), 0, 4096),
-        DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-            buffer_size = source.count(),
-        ),
-    ).unwrap();
-    let full_prefix = make_bytes(source.count());
-    #expect(full_gzip.read(into = full_prefix).unwrap() == source.count()) or return;
-    when full_gzip.into_parts() in {
-        .Ok(_) then return fail("full-buffer gzip detached"),
-        .Error(error) then #expect(
-            compression_error_is(error, CompressionErrorKind.Lifecycle()),
-        ) or return,
-    };
-    #expect(full_gzip.read_all().unwrap().count() == 0) or return;
-    #expect(full_gzip.into_parts().unwrap().second.count() == 0) or return;
-
-    let full_zlib = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
-        ArchiveCryptoShortReader(copy_bytes(deflate_encoded), 0, 4096),
-        DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-            buffer_size = source.count(),
-        ),
-    ).unwrap();
-    #expect(
-        full_zlib.read(into = make_bytes(source.count())).unwrap() == source.count(),
-    ) or return;
-    when full_zlib.into_parts() in {
-        .Ok(_) then return fail("full-buffer deflate detached"),
-        .Error(error) then #expect(
-            compression_error_is(error, CompressionErrorKind.Lifecycle()),
-        ) or return,
-    };
-    #expect(full_zlib.read_all().unwrap().count() == 0) or return;
-
-    let nonfinal_source = generated_bytes(96);
-    let nonfinal_encoded = zlib_bytes_with_block_size(nonfinal_source, 64);
-    let nonfinal = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
-        ArchiveCryptoShortReader(nonfinal_encoded, 0, 4096),
-        DecompressionOptions.new(
-            max_output_bytes = Int.max_value(),
-            buffer_size = 64,
-        ),
-    ).unwrap();
-    #expect(nonfinal.read(into = make_bytes(64)).unwrap() == 64) or return;
-    #expect(nonfinal.decoded_position() == 64) or return;
-    when nonfinal.into_parts() in {
-        .Ok(_) then return fail("exact non-final decoder detached"),
-        .Error(error) then #expect(
-            compression_error_is(error, CompressionErrorKind.Lifecycle()),
-        ) or return,
-    };
-    #expect(
-        nonfinal.read_all().unwrap().to_list() == nonfinal_source.sublist(64..<96),
-    ) or return;
-    return pass();
-};
-
-#test()
 let compression_data_errors_and_limits(t: Test): Result[Void] = {
     let _ = t;
     let source = generated_bytes(128);
-    let encoded = gzip_bytes(source, 3);
+    let encoded = gzip_bytes(source, 3) or return;
     let malformed = copy_bytes(encoded);
     malformed[10] = malformed[10] ^ UInt8(255);
     let bad = GzipDecoder[ArchiveCryptoShortReader].new(
@@ -839,7 +742,7 @@ let compression_data_errors_and_limits(t: Test): Result[Void] = {
         ) or return,
     };
 
-    let deflate_trailing = copy_bytes(zlib_bytes(source, 5));
+    let deflate_trailing = copy_bytes(zlib_bytes(source, 5) or return);
     deflate_trailing.push(UInt8(77));
     deflate_trailing.push(UInt8(88));
     let deflate_handoff = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
@@ -912,7 +815,7 @@ let compression_extreme_roundtrips(t: Test): Result[Void] = {
     for index in 0..<(1024 * 1024) then {
         one_megabyte.push(repetitive[index]);
     };
-    let compressed = zlib_bytes(one_megabyte, 997);
+    let compressed = zlib_bytes(one_megabyte, 997) or return;
     #expect(compressed.count() < 1024 * 64) or return;
     let expanded = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
         ArchiveCryptoShortReader(compressed, 0, 17),
@@ -924,7 +827,7 @@ let compression_extreme_roundtrips(t: Test): Result[Void] = {
         one_megabyte,
         1009,
         CompressionOptions.new(),
-    );
+    ) or return;
     #expect(gzip_compressed.count() < 1024 * 64) or return;
     let gzip_expanded = GzipDecoder[ArchiveCryptoShortReader].new_with_options(
         ArchiveCryptoShortReader(gzip_compressed, 0, 19),
@@ -933,7 +836,7 @@ let compression_extreme_roundtrips(t: Test): Result[Void] = {
     #expect(gzip_expanded == one_megabyte) or return;
 
     let large_source = generated_bytes(70000);
-    let large_encoded = zlib_bytes(large_source, 8192);
+    let large_encoded = zlib_bytes(large_source, 8192) or return;
     let large_decoder = ZlibDecoder[ArchiveCryptoShortReader].new_with_options(
         ArchiveCryptoShortReader(large_encoded, 0, 997),
         DecompressionOptions.new(

@@ -1,0 +1,833 @@
+using "std" { ... };
+using "std/async" { ... };
+using "std/io" { ByteBuffer, IoError, Reader, Writer };
+using "std/json" { ... };
+using "std/sync" { ... };
+using "std/testing" { ... };
+
+
+// migrated from json_basic_test.koral
+// JSON basic parsing tests
+
+
+#test(timeout = 10s)
+let codec_json_basic_test(t: Test): Result[Void] = {
+    let _ = t;
+
+    let null_value = JsonValue.parse("null").unwrap();
+    #expect(null_value.is_null()) or return;
+    #expect(JsonValue.parse("true").unwrap().as_bool() == Option[Bool].Some(true)) or return;
+    #expect(JsonValue.parse("false").unwrap().as_bool() == Option[Bool].Some(false)) or return;
+    #expect(JsonValue.parse("42").unwrap().as_int() == Option[Int].Some(42)) or return;
+    #expect(JsonValue.parse("\"hello\"").unwrap().as_string() == Option[String].Some("hello")) or return;
+    #expect(JsonValue.parse("[1,2,3]").unwrap().as_array().unwrap().count() == 3) or return;
+    #expect(JsonValue.parse("{\"a\":1}").unwrap().as_object().unwrap().count() == 1) or return;
+
+    #expect(JsonValue.parse("\"a\\\"b\"").unwrap().as_string().unwrap() == "a\"b") or return;
+    #expect(JsonValue.parse("\"a\\\\b\"").unwrap().as_string().unwrap() == "a\\b") or return;
+    #expect(JsonValue.parse("\"a\\/b\"").unwrap().as_string().unwrap() == "a/b") or return;
+    #expect(JsonValue.parse("\"a\\bb\"").unwrap().as_string().unwrap()[1] == UInt8(8)) or return;
+    #expect(JsonValue.parse("\"a\\fb\"").unwrap().as_string().unwrap()[1] == UInt8(12)) or return;
+    #expect(JsonValue.parse("\"a\\nb\"").unwrap().as_string().unwrap() == "a\nb") or return;
+    #expect(JsonValue.parse("\"a\\rb\"").unwrap().as_string().unwrap()[1] == UInt8(13)) or return;
+    #expect(JsonValue.parse("\"a\\tb\"").unwrap().as_string().unwrap() == "a\tb") or return;
+    #expect(JsonValue.parse("\"\\u20AC\"").unwrap().as_string().unwrap() == "€") or return;
+    #expect(JsonValue.parse("\"\\uD83D\\uDE00\"").unwrap().as_string().unwrap() == "😀") or return;
+
+    #expect(JsonValue.parse("1").unwrap().as_int() == Option[Int].Some(1)) or return;
+    #expect(JsonValue.parse("-2.5").unwrap().as_float().unwrap() == (0.0 - 2.5)) or return;
+    #expect(JsonValue.parse("3e10").unwrap().as_float().unwrap() == 3e10) or return;
+    #expect(JsonValue.parse("-1.2E+3").unwrap().as_float().unwrap() == (0.0 - 1200.0)) or return;
+    #expect(JsonValue.parse("0").unwrap().as_int() == Option[Int].Some(0)) or return;
+    #expect(JsonValue.parse("-0").unwrap().as_int() == Option[Int].Some(0)) or return;
+
+    #expect(JsonValue.parse("").is_error()) or return;
+    #expect(JsonValue.parse("[1,").is_error()) or return;
+    #expect(JsonValue.parse("\"\\q\"").is_error()) or return;
+    #expect(JsonValue.parse("true false").is_error()) or return;
+    when JsonValue.parse("") in {
+        .Ok(_) then return fail("empty JSON unexpectedly parsed"),
+        .Error(error) then {
+            #expect(error.message() == "JSON error at position 0: unexpected end of input") or return;
+            if error is concrete: JsonError then {
+                #expect(concrete.to_string() == concrete.message()) or return;
+                #expect(concrete.position() == 0) or return;
+            } else {
+                return fail("parse error lost JsonError type");
+            };
+        },
+    };
+    return pass();
+};;
+
+
+// migrated from json_bigint_roundtrip.koral
+// Integer tokens parse exactly: a Float64 rounds everything past 2^53, and
+// JSON integers carry IDs that must survive a round trip. The whole `Int`
+// and `UInt` ranges round-trip, `-2^63` included; only past `UInt` does the
+// token fall back to `Float64`.
+
+
+#test(timeout = 10s)
+let codec_json_bigint_roundtrip(t: Test): Result[Void] = {
+    let _ = t;
+
+    let cases: List[String] = [
+        "9007199254740993",
+        "18446744073709551615",
+        "-9223372036854775808",
+        "-9007199254740993",
+        "42",
+        "1.5",
+    ];
+    for text in cases then {
+        let value = JsonValue.parse(text).unwrap();
+        #expect(value.to_string() == text) or return;
+    };
+    return pass();
+};;
+
+
+// migrated from json_depth_pretty_print_panic_test.koral
+// The pretty printer carries the same depth guard as the compact one: past the
+// cap it reports the error instead of rendering a truncated document.
+
+
+private let build_deep_pretty(n: Int): JsonValue = {
+    let mutable v = JsonValue.Null();
+    for _ in 0..<n then {
+        let inner: List[JsonValue] = [v];
+        v = JsonValue.Array(inner.to_frozen_list());
+    };
+    return v;
+};
+
+#test(expect_panic = "JSON error: maximum nesting depth exceeded")
+let codec_json_depth_pretty_print_panic_test(t: Test): Result[Void] = {
+    let _ = t;
+    println(build_deep_pretty(3000).to_string_pretty());
+    return never();
+};;
+
+
+// migrated from json_depth_print_panic_test.koral
+// Printing a tree past the depth cap is a formatting error, not a truncated
+// document: `to_string` reports it the same way the parser does instead of
+// silently emitting `null` for the over-deep subtree.
+
+
+private let build_deep_compact(n: Int): JsonValue = {
+    let mutable v = JsonValue.Null();
+    for _ in 0..<n then {
+        let inner: List[JsonValue] = [v];
+        v = JsonValue.Array(inner.to_frozen_list());
+    };
+    return v;
+};
+
+#test(expect_panic = "JSON error: maximum nesting depth exceeded")
+let codec_json_depth_print_panic_test(t: Test): Result[Void] = {
+    let _ = t;
+    println(build_deep_compact(3000).to_string());
+    return never();
+};;
+
+
+// migrated from json_jsonc_error_test.koral
+// parse_jsonc 的方言边界：块注释不闭合报错。
+
+
+#test(timeout = 10s)
+let codec_json_jsonc_error_test(t: Test): Result[Void] = {
+    let _ = t;
+    when JsonValue.parse_jsonc("[1, 2] /* never closed") in {
+        .Ok(_) then {
+            #expect(false, message = "unterminated block comment must fail") or return;
+        },
+        .Error(e) then {
+            #expect(e.message().contains("unterminated block comment")) or return;
+            println(e.message());
+        },
+    };
+    return pass();
+};;
+
+
+// migrated from json_nonascii_error_test.koral
+// 非 ASCII 的意外字符走 push_error_char（整符进消息），不再把多字节字符的
+// 碎片字节塞进消息让 to_string 判非法 UTF-8 而 panic。四条报错路径（值起始
+// 处意外字符、串起始处非引号、非法转义、expect_char 的 found）全部整符输出。
+
+
+#test(timeout = 10s)
+let codec_json_nonascii_error_test(t: Test): Result[Void] = {
+    let _ = t;
+    // 2 字节字符：意外字符路径。
+    when JsonValue.parse("é") in {
+        .Ok(_) then #expect(false) or return,
+        .Error(e) then {
+            #expect(e.message().contains("unexpected character 'é'")) or return;
+        },
+    };
+    // 3 字节字符：同一路径，宽度取对。
+    when JsonValue.parse("中") in {
+        .Ok(_) then #expect(false) or return,
+        .Error(e) then {
+            #expect(e.message().contains("unexpected character '中'")) or return;
+        },
+    };
+    // 对象键起始处非引号：expected '"' 路径。
+    when JsonValue.parse("{é:1}") in {
+        .Ok(_) then #expect(false) or return,
+        .Error(e) then {
+            #expect(e.message().contains("expected '\"', found 'é'")) or return;
+        },
+    };
+    // 非法转义后跟非 ASCII 字符：invalid escape 路径。
+    when JsonValue.parse("\"\\é\"") in {
+        .Ok(_) then #expect(false) or return,
+        .Error(e) then {
+            #expect(e.message().contains("invalid escape sequence '\\é'")) or return;
+        },
+    };
+    return pass();
+};;
+
+
+// migrated from json_number_from_float_panic_test.koral
+#test(expect_panic = "JsonNumber.from_float: number is not finite")
+let codec_json_number_from_float_panic_test(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = JsonNumber.from_float(Float64.nan());
+    return never();
+};;
+
+
+// migrated from json_number_parse_test.koral
+// Number parsing uses strtod on the validated literal: correctly rounded
+// values and sign-preserving zero. Exponents that round to +/-infinity are
+// rejected at the token start; exponents that underflow round to zero.
+
+
+#test(timeout = 10s)
+let codec_json_number_parse_test(t: Test): Result[Void] = {
+    let _ = t;
+
+    #expect(JsonValue.parse("0.3").unwrap().as_float().unwrap().to_bits() == 0.3.to_bits()) or return;
+    #expect(JsonValue.parse("-0.0").unwrap().as_float().unwrap().is_sign_negative()) or return;
+    #expect(JsonValue.parse("1e99999999999999999999").is_error()) or return;
+    #expect(JsonValue.parse("1e100000000000").is_error()) or return;
+    #expect(JsonValue.parse("-1e999").is_error()) or return;
+    #expect(JsonValue.parse("1e-99999999999999999999").unwrap().as_float().unwrap() == 0.0) or return;
+    #expect(
+        JsonValue.parse("1.0000000000000002").unwrap().as_float().unwrap().to_bits()
+            == 1.0000000000000002.to_bits(),
+    ) or return;
+    let prefix_error = JsonValue.parse_prefix("[0,1e999]");
+    #expect(prefix_error.is_error()) or return;
+    let jsonc_error = JsonValue.parse_jsonc("[0,/*x*/1e999]");
+    #expect(jsonc_error.is_error()) or return;
+    for invalid in ["1e", "1.", "-", "01"] then {
+        #expect(JsonValue.parse(invalid).is_error()) or return;
+    };
+    return pass();
+};;
+
+
+// migrated from json_options_depth_panic_test.koral
+#test(expect_panic = "JsonDecodeOptions.with_max_depth: limit outside hard depth range")
+let codec_json_options_depth_panic_test(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = JsonDecodeOptions.new().with_max_depth(257);
+    return never();
+};;
+
+
+// migrated from json_pretty_prefix_test.koral
+// JSON 三小件：to_string_pretty（indent 缺省 2）+ parse_prefix（值+消费长度）
+// + parse_jsonc（//、/* */、尾逗号，位置指回原输入）。
+
+
+#test(timeout = 10s)
+let codec_json_pretty_prefix_test(t: Test): Result[Void] = {
+    let _ = t;
+    // --- to_string_pretty ---
+    let inner = List[JsonValue].new();
+    inner.push(JsonValue.Null());
+    inner.push(JsonValue.Bool(true));
+    let arr = JsonValue.Array(inner.to_frozen_list());
+    let wide = arr.to_string_pretty(indent = 4);
+    #expect(wide == "[\n    null,\n    true\n]") or return;
+    #expect(arr.to_string_pretty() == "[\n  null,\n  true\n]") or return;
+    #expect(arr.to_string() == "[null,true]") or return;
+
+    // --- parse_prefix ---
+    let part_result = JsonValue.parse_prefix("  42  tail");
+    #expect(part_result.is_ok()) or return;
+    let part = part_result.unwrap();
+    #expect(part.first == JsonValue.Number(JsonNumber.from_int(42))) or return;
+    #expect(part.second == 4) or return;
+
+    let obj_part_result = JsonValue.parse_prefix("{\"a\": 1} rest");
+    #expect(obj_part_result.is_ok()) or return;
+    let obj_part = obj_part_result.unwrap();
+    #expect(obj_part.second == 8) or return;
+
+    // --- parse_jsonc ---
+    let text =
+        "{// line comment\n"
+        + "\"a\":1,/* block comment */"
+        + "\"b\":[1,2,],// trailing comma in array\n"
+        + "\"c\":{\"d\":2,}}";
+    let v = when JsonValue.parse_jsonc(text) in {
+        .Ok(value) then value,
+        .Error(error) then return fail(error.message()),
+    };
+    #expect(v.is_object()) or return;
+    #expect(v.get_field("a").unwrap() == JsonValue.Number(JsonNumber.from_int(1))) or return;
+    #expect(v.get_field("b").unwrap().is_array()) or return;
+    #expect(v.get_field("c").unwrap().get_field("d").unwrap() == JsonValue.Number(JsonNumber.from_int(2))) or return;
+
+    // Plain JSON still parses under parse_jsonc.
+    let plain_result = JsonValue.parse_jsonc("[1, 2]");
+    #expect(plain_result.is_ok()) or return;
+    let plain = plain_result.unwrap();
+    #expect(plain.is_array()) or return;
+
+    // A comment-looking sequence inside a string stays content.
+    let quoted_result = JsonValue.parse_jsonc("\"// not a comment\"");
+    #expect(quoted_result.is_ok()) or return;
+    let quoted = quoted_result.unwrap();
+    #expect(quoted == JsonValue.String("// not a comment")) or return;
+    return pass();
+};;
+
+
+// migrated from json_printer_test.koral
+// JSON printer (serialization) tests
+
+
+#test(timeout = 10s)
+let codec_json_printer_test(t: Test): Result[Void] = {
+    let _ = t;
+
+    #expect(JsonValue.Null().to_string() == "null") or return;
+    #expect(JsonValue.Bool(true).to_string() == "true") or return;
+    #expect(JsonValue.Bool(false).to_string() == "false") or return;
+    #expect(JsonValue.Number(JsonNumber.from_float(42.0)).to_string() == "42") or return;
+    #expect(JsonValue.Number(JsonNumber.from_float(3.14)).to_string() == "3.14") or return;
+    #expect(JsonValue.String("hello").to_string() == "\"hello\"") or return;
+    let array_values: List[JsonValue] = [
+        JsonValue.Number(JsonNumber.from_float(1.0)),
+        JsonValue.Number(JsonNumber.from_float(2.0)),
+        JsonValue.Number(JsonNumber.from_float(3.0)),
+    ];
+    #expect(JsonValue.Array(array_values.to_frozen_list()).to_string() == "[1,2,3]") or return;
+    let obj = Dict[String, JsonValue].new();
+    obj.insert("a", JsonValue.Number(JsonNumber.from_float(1.0)));
+    #expect(JsonValue.Object(obj.to_frozen_dict()).to_string() == "{\"a\":1}") or return;
+    #expect(JsonValue.Array(List[JsonValue].new().to_frozen_list()).to_string() == "[]") or return;
+    #expect(JsonValue.Object(Dict[String, JsonValue].new().to_frozen_dict()).to_string() == "{}") or return;
+
+    let pretty_array_values: List[JsonValue] = [JsonValue.Number(JsonNumber.from_int(1)), JsonValue.Number(JsonNumber.from_int(2))];
+    #expect(JsonValue.Array(pretty_array_values.to_frozen_list()).to_string_pretty() == "[\n  1,\n  2\n]") or return;
+    let pretty_obj = Dict[String, JsonValue].new();
+    pretty_obj.insert("x", JsonValue.Number(JsonNumber.from_int(10)));
+    #expect(JsonValue.Object(pretty_obj.to_frozen_dict()).to_string_pretty() == "{\n  \"x\": 10\n}") or return;
+    #expect(JsonValue.Array(List[JsonValue].new().to_frozen_list()).to_string_pretty() == "[]") or return;
+    #expect(JsonValue.Object(Dict[String, JsonValue].new().to_frozen_dict()).to_string_pretty() == "{}") or return;
+    let nested_obj = Dict[String, JsonValue].new();
+    nested_obj.insert("items", JsonValue.Array(pretty_array_values.to_frozen_list()));
+    #expect(JsonValue.Object(nested_obj.to_frozen_dict()).to_string_pretty() == "{\n  \"items\": [\n    1,\n    2\n  ]\n}") or return;
+
+    #expect(JsonValue.Number(JsonNumber.from_float(0.0)).to_string() == "0") or return;
+    #expect(JsonValue.Number(JsonNumber.from_float(0.0 - 5.0)).to_string() == "-5") or return;
+    #expect(JsonValue.String("a\"b").to_string() == "\"a\\\"b\"") or return;
+    #expect(JsonValue.String("a\\b").to_string() == "\"a\\\\b\"") or return;
+    #expect(JsonValue.String("a\nb").to_string() == "\"a\\nb\"") or return;
+    #expect(JsonValue.String("a\tb").to_string() == "\"a\\tb\"") or return;
+    let control = StringBuilder.new();
+    control.push_byte(UInt8(1));
+    #expect(JsonValue.String(control.to_string()).to_string() == "\"\\u0001\"") or return;
+
+    let first = Dict[String, JsonValue].new();
+    first.insert("a", JsonValue.Number(JsonNumber.from_int(1)));
+    let second = Dict[String, JsonValue].new();
+    second.insert("b", JsonValue.Number(JsonNumber.from_int(2)));
+    let object_array: List[JsonValue] = [JsonValue.Object(first.to_frozen_dict()), JsonValue.Object(second.to_frozen_dict())];
+    #expect(JsonValue.Array(object_array.to_frozen_list()).to_string() == "[{\"a\":1},{\"b\":2}]") or return;
+    let outer = Dict[String, JsonValue].new();
+    outer.insert("nums", JsonValue.Array(array_values.to_frozen_list()));
+    #expect(JsonValue.Object(outer.to_frozen_dict()).to_string() == "{\"nums\":[1,2,3]}") or return;
+    return pass();
+};;
+
+
+// migrated from json_sendable_channel_test.koral
+// JsonValue sits on the Frozen tree (concurrency-design.md §JsonValue 裁定):
+// it is safe `sendable`, so a parsed document crosses threads directly through
+// a channel without serialization.
+
+
+#test(timeout = 10s)
+let codec_json_sendable_channel_test(t: Test): Result[Void] = {
+    let _ = t;
+    let doc = JsonValue.parse("[10, 20, 30]").unwrap();
+    let pair = make_channel[JsonValue](1);
+    let sender = pair.first;
+    let receiver = pair.second;
+    let result_pair = make_channel[Bool](1);
+    let result_sender = result_pair.first;
+    let result_receiver = result_pair.second;
+    let worker = spawn_parallel_task(
+        () => {
+            let got = receiver.recv().unwrap();
+            let elems = got.as_array().unwrap();
+            result_sender.send(
+                elems.count() == 3
+                    and elems[1] == JsonValue.Number(JsonNumber.from_int(20)),
+            ).unwrap();
+        },
+    );
+    sender.send(doc).unwrap();
+    #expect(result_receiver.recv().unwrap()) or return;
+    let _ = worker.wait();
+    return pass();
+};;
+
+
+// migrated from json_stream_test.koral
+private type mutable JsonShortReader(data: List[UInt8], mutable cursor: Int, chunk: Int);
+
+given JsonShortReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(min(self.chunk, into.count()), self.data.count() - self.cursor);
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+private type mutable JsonFailingReader();
+
+given JsonFailingReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.other("json source failed"));
+};
+
+private type mutable JsonRecoveringReader(
+    data: List[UInt8],
+    fail_at: Int,
+    mutable cursor: Int,
+    mutable failed: Bool,
+);
+
+given JsonRecoveringReader: Reader {
+    public read(self, into: []mutable UInt8 =): Result[Int] = {
+        if into.count() == 0 or self.cursor >= self.data.count() then {
+            return Result[Int].Ok(0);
+        };
+        if not self.failed and self.cursor >= self.fail_at then {
+            self.failed = true;
+            return Result[Int].Error(IoError.other("json recoverable source failure"));
+        };
+        let available = self.data.count() - self.cursor;
+        let before_failure = if self.failed then {
+            available
+        } else {
+            self.fail_at - self.cursor
+        };
+        let n = min(min(into.count(), available), before_failure);
+        for i in 0..<n then {
+            into[i] = self.data[self.cursor + i];
+        };
+        self.cursor += n;
+        return Result[Int].Ok(n);
+    };
+};
+
+private type mutable JsonShortWriter(storage: ByteBuffer, chunk: Int);
+
+given JsonShortWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if from.count() == 0 then {
+            return Result[Int].Ok(0);
+        };
+        let n = min(self.chunk, from.count());
+        self.storage.write(from = from[0..<n]) or return;
+        return Result[Int].Ok(n);
+    };
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
+private type JsonFailingWriter();
+
+given JsonFailingWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] =
+        Result[Int].Error(IoError.other("json sink failed"));
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+private let json_bytes(text: String): List[UInt8] = {
+    let bytes = List[UInt8].new();
+    bytes.push_slice(text.as_bytes());
+    return bytes;
+};
+
+private let decode_text(text: String, chunk: Int): Result[JsonValue] = {
+    let decoder = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes(text), 0, chunk),
+    );
+    let value = decoder.decode_value() or return;
+    decoder.finish() or return;
+    return Result[JsonValue].Ok(value);
+};
+
+private let detached_json_tail(): []UInt8 = {
+    let decoder = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes("1LIFETIME"), 0, 16),
+    );
+    let _ = decoder.decode_value().unwrap();
+    return decoder.into_parts().second;
+};
+
+private let unterminated_large_json_bytes(count: Int): List[UInt8] = {
+    let bytes = List[UInt8].new(capacity = count + 1);
+    bytes.push('"');
+    for _ in 0..<count then {
+        bytes.push('a');
+    };
+    return bytes;
+};
+
+private let require_json_error(
+    result: Result[JsonValue],
+    detail: String,
+): Result[Void] = {
+    when result in {
+        .Ok(_) then return fail("malformed JSON accepted: \(detail)"),
+        .Error(error) then {
+            #expect(error.message().contains(detail)) or return;
+        },
+    };
+    return pass();
+};
+
+#test(timeout = 10s)
+let codec_json_stream_test(t: Test): Result[Void] = {
+    let _ = t;
+    let document = "{\r\n\"name\":\"雪\\uD83D\\uDE00\"," + "\"items\":[null,true,false,-12.5e2,{\"x\":\"a\\\\b\\n\"}]}";
+    let expected = JsonValue.parse(document).unwrap();
+    for chunk in 1..<12 then {
+        #expect(decode_text(document, chunk).unwrap() == expected) or return;
+    };
+
+    let storage = ByteBuffer.new();
+    let encoder = JsonEncoder[JsonShortWriter].new(JsonShortWriter(storage, 1));
+    encoder.write_token(JsonToken.ObjectStart()).unwrap();
+    encoder.write_token(JsonToken.Field("a")).unwrap();
+    encoder.write_token(JsonToken.ArrayStart()).unwrap();
+    encoder.write_token(JsonToken.Number(JsonNumber.from_int(7))).unwrap();
+    encoder.write_token(JsonToken.String("雪")).unwrap();
+    encoder.write_token(JsonToken.ArrayEnd()).unwrap();
+    encoder.write_token(JsonToken.Field("b")).unwrap();
+    encoder.write_token(JsonToken.Bool(false)).unwrap();
+    encoder.write_token(JsonToken.ObjectEnd()).unwrap();
+    #expect(encoder.position() == storage.try_to_string().unwrap().count()) or return;
+    encoder.finish().unwrap();
+    #expect(storage.try_to_string().unwrap() == "{\"a\":[7,\"雪\"],\"b\":false}") or return;
+
+    let token_decoder = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes(storage.try_to_string().unwrap()), 0, 1),
+    );
+    #expect(token_decoder.next().unwrap().unwrap() is .ObjectStart()) or return;
+    when token_decoder.next().unwrap().unwrap() in {
+        .Field(key) then #expect(key == "a") or return,
+        _ then #expect(false) or return,
+    };
+    #expect(token_decoder.next().unwrap().unwrap() is .ArrayStart()) or return;
+    when token_decoder.next().unwrap().unwrap() in {
+        .Number(value) then #expect(value.as_int().unwrap() == 7) or return,
+        _ then #expect(false) or return,
+    };
+    when token_decoder.next().unwrap().unwrap() in {
+        .String(value) then #expect(value == "雪") or return,
+        _ then #expect(false) or return,
+    };
+    #expect(token_decoder.next().unwrap().unwrap() is .ArrayEnd()) or return;
+    when token_decoder.next().unwrap().unwrap() in {
+        .Field(key) then #expect(key == "b") or return,
+        _ then #expect(false) or return,
+    };
+    when token_decoder.next().unwrap().unwrap() in {
+        .Bool(value) then #expect(not value) or return,
+        _ then #expect(false) or return,
+    };
+    #expect(token_decoder.next().unwrap().unwrap() is .ObjectEnd()) or return;
+    #expect(token_decoder.next().unwrap() is .None()) or return;
+    #expect(token_decoder.decode_value().is_error()) or return;
+    #expect(token_decoder.next().unwrap() is .None()) or return;
+    token_decoder.finish().unwrap();
+
+    require_json_error(decode_text("[1,]", 1), "trailing comma") or return;
+    require_json_error(decode_text("[1 2]", 2), "expected ',' or ']'") or return;
+    require_json_error(decode_text("{\"a\":}", 1), "unexpected character") or return;
+    require_json_error(decode_text("{\"a\" 1}", 2), "expected ':'") or return;
+    require_json_error(decode_text("\"bad\\q\"", 1), "invalid escape sequence") or return;
+    require_json_error(decode_text("\"\\uD800\"", 2), "invalid unicode escape") or return;
+    require_json_error(decode_text("[1", 1), "unexpected end of input") or return;
+    require_json_error(decode_text("true false", 2), "trailing characters") or return;
+    require_json_error(decode_text("", 3), "unexpected end of input") or return;
+    require_json_error(decode_text("1e999", 2), "number is not finite") or return;
+    let invalid_utf8 = List[UInt8].new();
+    invalid_utf8.push('"');
+    invalid_utf8.push(UInt8(194));
+    invalid_utf8.push('x');
+    invalid_utf8.push('"');
+    let bad_utf8_decoder = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(invalid_utf8, 0, 1),
+    );
+    when bad_utf8_decoder.decode_value() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then {
+            #expect(error.message().contains("position 2")) or return;
+            #expect(error.message().contains("invalid UTF-8")) or return;
+        },
+    };
+    let invalid_value_utf8 = List[UInt8].new();
+    invalid_value_utf8.push(UInt8(194));
+    invalid_value_utf8.push('x');
+    let bad_value_decoder = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(invalid_value_utf8, 0, 1),
+    );
+    when bad_value_decoder.decode_value() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then {
+            #expect(error.message().contains("position 1")) or return;
+            #expect(error.message().contains("invalid UTF-8")) or return;
+        },
+    };
+    let utf8_trailing = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes("\"雪\"x"), 0, 1),
+    );
+    let _ = utf8_trailing.decode_value().unwrap();
+    when utf8_trailing.finish() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message().contains("position 5")) or return,
+    };
+
+    let parsed_options = JsonValue.parse_with_options(
+        "{\"x\":1}",
+        JsonDecodeOptions.new().with_max_depth(1).with_max_bytes(7),
+    ).unwrap();
+    #expect(parsed_options.get_field("x").unwrap().as_int().unwrap() == 1) or return;
+
+    let depth = JsonDecoder[JsonShortReader].new_with_options(
+        JsonShortReader(json_bytes("[[]]"), 0, 1),
+        JsonDecodeOptions.new().with_max_depth(1),
+    );
+    require_json_error(
+        when depth.decode_value() in {
+            .Ok(value) then Result[JsonValue].Ok(value),
+            .Error(error) then Result[JsonValue].Error(error),
+        },
+        "maximum nesting depth",
+    ) or return;
+    let scalar_depth = JsonDecoder[JsonShortReader].new_with_options(
+        JsonShortReader(json_bytes("0"), 0, 1),
+        JsonDecodeOptions.new().with_max_depth(0),
+    );
+    #expect(scalar_depth.decode_value().unwrap().as_int().unwrap() == 0) or return;
+
+    let bytes = JsonDecoder[JsonShortReader].new_with_options(
+        JsonShortReader(json_bytes("1 "), 0, 8),
+        JsonDecodeOptions.new().with_max_bytes(1),
+    );
+    let _ = bytes.decode_value().unwrap();
+    when bytes.finish() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message().contains("maximum byte limit")) or return,
+    };
+    let strings = JsonDecoder[JsonShortReader].new_with_options(
+        JsonShortReader(json_bytes("\"\\u00e9\""), 0, 1),
+        JsonDecodeOptions.new().with_max_string_bytes(1),
+    );
+    require_json_error(
+        when strings.decode_value() in {
+            .Ok(value) then Result[JsonValue].Ok(value),
+            .Error(error) then Result[JsonValue].Error(error),
+        },
+        "maximum string byte",
+    ) or return;
+
+    let failed_reader = JsonDecoder[JsonFailingReader].new(JsonFailingReader());
+    when failed_reader.next() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message() == "json source failed") or return,
+    };
+    when failed_reader.finish() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message() == "json source failed") or return,
+    };
+    let failed_writer = JsonEncoder[JsonFailingWriter].new(JsonFailingWriter());
+    when failed_writer.write_token(JsonToken.Null()) in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message() == "json sink failed") or return,
+    };
+    when failed_writer.finish() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message() == "json sink failed") or return,
+    };
+
+    let invalid_storage = ByteBuffer.new();
+    let invalid_encoder = JsonEncoder[JsonShortWriter].new(
+        JsonShortWriter(invalid_storage, 2),
+    );
+    invalid_encoder.write_token(JsonToken.ArrayStart()).unwrap();
+    #expect(invalid_encoder.write_token(JsonToken.ArrayEnd()).is_ok()) or return;
+    invalid_encoder.finish().unwrap();
+    invalid_encoder.finish().unwrap();
+    #expect(invalid_encoder.write_token(JsonToken.Null()).is_error()) or return;
+    invalid_encoder.finish().unwrap();
+    let _ = invalid_encoder.into_inner().unwrap();
+
+    let incomplete_storage = ByteBuffer.new();
+    let incomplete = JsonEncoder[JsonShortWriter].new(
+        JsonShortWriter(incomplete_storage, 2),
+    );
+    incomplete.write_token(JsonToken.ArrayStart()).unwrap();
+    #expect(incomplete.finish().is_error()) or return;
+
+    let value_storage = ByteBuffer.new();
+    let value_encoder = JsonEncoder[JsonShortWriter].new(
+        JsonShortWriter(value_storage, 1),
+    );
+    value_encoder.encode_value(expected).unwrap();
+    #expect(value_encoder.position() == expected.to_string().count()) or return;
+    value_encoder.finish().unwrap();
+    #expect(value_storage.try_to_string().unwrap() == expected.to_string()) or return;
+
+    let drop_storage = ByteBuffer.new();
+    {
+        let dropping = JsonEncoder[JsonShortWriter].new(
+            JsonShortWriter(drop_storage, 1),
+        );
+        dropping.write_token(JsonToken.Null()).unwrap();
+    };
+    #expect(drop_storage.try_to_string().unwrap() == "null") or return;
+
+    let incomplete_drop_storage = ByteBuffer.new();
+    {
+        let dropping = JsonEncoder[JsonShortWriter].new(
+            JsonShortWriter(incomplete_drop_storage, 1),
+        );
+        dropping.write_token(JsonToken.ArrayStart()).unwrap();
+    };
+    #expect(incomplete_drop_storage.try_to_string().unwrap() == "[") or return;
+
+    let ownership_storage = ByteBuffer.new();
+    let owner = JsonEncoder[JsonShortWriter].new(JsonShortWriter(ownership_storage, 1));
+    owner.write_token(JsonToken.Null()).unwrap();
+    let _ = owner.into_inner().unwrap();
+
+    let blocked_owner = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes("nullx"), 0, 1),
+    );
+    #expect(blocked_owner.next().unwrap().unwrap() is .Null()) or return;
+    #expect(blocked_owner.into_inner().is_error()) or return;
+
+    let read_owner = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes("null"), 0, 1),
+    );
+    #expect(read_owner.next().unwrap().unwrap() is .Null()) or return;
+    let recovered_reader = read_owner.into_inner().unwrap();
+    let remaining = make_bytes(1);
+    #expect(recovered_reader.read(into = remaining).unwrap() == 0) or return;
+
+    let untouched = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes("false"), 0, 2),
+    );
+    let untouched_parts = untouched.into_parts();
+    #expect(untouched_parts.second.count() == 0) or return;
+    #expect(String.from_bytes(untouched_parts.first.read_all().unwrap()).unwrap() == "false") or return;
+    #expect(String.from_bytes(detached_json_tail()).unwrap() == "LIFETIME") or return;
+
+    let large_value_bytes = unterminated_large_json_bytes(65537);
+    let large_value = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(large_value_bytes, 0, 4096),
+    );
+    #expect(large_value.decode_value().is_error()) or return;
+    let large_value_parts = large_value.into_parts();
+    #expect(large_value_parts.second.count() == 65538) or return;
+    #expect(large_value_parts.second[0] == '"'
+            and large_value_parts.second[1] == 'a'
+            and large_value_parts.second[4096] == 'a'
+            and large_value_parts.second[65537] == 'a') or return;
+    #expect(large_value_parts.first.read_all().unwrap().count() == 0) or return;
+
+    let large_complete_bytes = unterminated_large_json_bytes(65537);
+    large_complete_bytes.push('"');
+    large_complete_bytes.push_slice("TAIL".as_bytes());
+    let large_complete = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(large_complete_bytes, 0, 4096),
+    );
+    #expect(large_complete.decode_value().unwrap().as_string().unwrap().count() == 65537) or return;
+    let large_complete_parts = large_complete.into_parts();
+    #expect(String.from_bytes(large_complete_parts.second).unwrap() == "TAIL") or return;
+
+    let buffered_tail = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes("42TAIL"), 0, 16),
+    );
+    #expect(buffered_tail.decode_value().unwrap().as_int().unwrap() == 42) or return;
+    let buffered_position = buffered_tail.position();
+    let buffered_parts = buffered_tail.into_parts();
+    #expect(String.from_bytes(buffered_parts.second).unwrap() == "TAIL") or return;
+    #expect(buffered_tail.position() == buffered_position) or return;
+    #expect(buffered_parts.first.read_all().unwrap().count() == 0) or return;
+
+    let partial_token = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes("\"partial"), 0, 3),
+    );
+    #expect(partial_token.decode_value().is_error()) or return;
+    let partial_parts = partial_token.into_parts();
+    #expect(String.from_bytes(partial_parts.second).unwrap() == "\"partial") or return;
+    #expect(partial_parts.first.read_all().unwrap().count() == 0) or return;
+
+    let large_read = JsonDecoder[JsonShortReader].new(
+        JsonShortReader(json_bytes("trueUNREAD-TAIL"), 0, 64),
+    );
+    when large_read.next().unwrap().unwrap() in {
+        .Bool(value) then #expect(value) or return,
+        _ then #expect(false) or return,
+    };
+    let large_parts = large_read.into_parts();
+    #expect(String.from_bytes(large_parts.second).unwrap() == "UNREAD-TAIL") or return;
+    #expect(large_parts.first.read_all().unwrap().count() == 0) or return;
+
+    let recovering = JsonDecoder[JsonRecoveringReader].new(
+        JsonRecoveringReader(json_bytes("trueTAIL"), 3, 0, false),
+    );
+    when recovering.next() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message() == "json recoverable source failure") or return,
+    };
+    let recovering_parts = recovering.into_parts();
+    #expect(String.from_bytes(recovering_parts.second).unwrap() == "tru") or return;
+    let recovered_suffix = recovering_parts.first.read_all().unwrap();
+    let recovered_wire = List[UInt8].new();
+    recovered_wire.push_slice(recovering_parts.second);
+    recovered_wire.push_slice(recovered_suffix);
+    #expect(recovered_wire == json_bytes("trueTAIL")) or return;
+    when recovering.next() in {
+        .Ok(_) then #expect(false) or return,
+        .Error(error) then #expect(error.message() == "json recoverable source failure") or return,
+    };
+    return pass();
+};;

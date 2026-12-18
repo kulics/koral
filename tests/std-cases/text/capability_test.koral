@@ -21,7 +21,7 @@ private let repeated_text(part: String, count: Int): String = {
     return builder.to_string();
 };
 
-private let regex_failed_search_nanoseconds(k: Int, chunks: Int): Int64 = {
+private let regex_failed_search_nanoseconds(k: Int, chunks: Int): Result[Int64] = {
     let chunk = repeated_text("a", k) + "b";
     let builder = StringBuilder.new(capacity = (k + 1) * chunks);
     let mutable i = 0;
@@ -32,8 +32,8 @@ private let regex_failed_search_nanoseconds(k: Int, chunks: Int): Int64 = {
     let text = builder.to_string();
     let regex = Regex.compile("a*bc").unwrap();
     let started = MonoTime.now();
-    assert(not regex.matches(text), "dense required-literal search");
-    return started.elapsed().as_nanoseconds();
+    #expect(not regex.matches(text), message = "dense required-literal search") or return;
+    return Result[Int64].Ok(started.elapsed().as_nanoseconds());
 };
 
 #test()
@@ -463,8 +463,8 @@ let text_regex_failed_search_semantics(t: Test): Result[Void] = {
 #test(timeout = 60s)
 let text_regex_failed_search_scales_linearly(t: Test): Result[Void] = {
     let _ = t;
-    let base_ns = regex_failed_search_nanoseconds(1500, 4000);
-    let doubled_ns = regex_failed_search_nanoseconds(3000, 4000);
+    let base_ns = regex_failed_search_nanoseconds(1500, 4000) or return;
+    let doubled_ns = regex_failed_search_nanoseconds(3000, 4000) or return;
     #expect(doubled_ns < base_ns * 3) or return;
 
     let chunk = repeated_text("a", 3000) + "b";

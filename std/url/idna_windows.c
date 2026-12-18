@@ -138,6 +138,51 @@ static int validate_ascii_dns_name(const WCHAR *ascii, int length) {
     return KORAL_IDNA_OK;
 }
 
+static int validate_source_idna(const WCHAR *input, int length) {
+    int index;
+    int label_start = 0;
+    int has_rtl = 0;
+    int has_ascii_ltr = 0;
+    for (index = 0; index <= length; ++index) {
+        WCHAR ch = index < length ? input[index] : L'.';
+        if (ch == L'.' || ch == L'\u3002' || ch == L'\uFF0E' || ch == L'\uFF61') {
+            if (index > label_start) {
+                if (input[label_start] == L'-' || input[index - 1] == L'-') {
+                    return KORAL_IDNA_INVALID_HYPHEN;
+                }
+                if (has_rtl && has_ascii_ltr) {
+                    return KORAL_IDNA_BIDI;
+                }
+            }
+            label_start = index + 1;
+            has_rtl = 0;
+            has_ascii_ltr = 0;
+            continue;
+        }
+        if (index == label_start && (
+                (ch >= 0x0300 && ch <= 0x036F)
+                || (ch >= 0x1AB0 && ch <= 0x1AFF)
+                || (ch >= 0x1DC0 && ch <= 0x1DFF)
+                || (ch >= 0x20D0 && ch <= 0x20FF)
+                || (ch >= 0xFE20 && ch <= 0xFE2F)
+            )) {
+            return KORAL_IDNA_LEADING_COMBINING;
+        }
+        if (ch == 0x200C || ch == 0x200D) {
+            return KORAL_IDNA_INVALID_CONTEXT;
+        }
+        if (ch == 0 || (ch >= 0xE000 && ch <= 0xF8FF)) {
+            return KORAL_IDNA_INVALID_CODE_POINT;
+        }
+        if (ch >= 0x0590 && ch <= 0x08FF) {
+            has_rtl = 1;
+        } else if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z')) {
+            has_ascii_ltr = 1;
+        }
+    }
+    return KORAL_IDNA_OK;
+}
+
 static int convert_windows(
     const uint8_t *input,
     size_t input_length,
@@ -156,11 +201,20 @@ static int convert_windows(
 
     *output = NULL;
     *output_length = 0;
+    if (input_length == 0) {
+        return KORAL_IDNA_EMPTY_LABEL;
+    }
     wide = utf8_to_wide(input, input_length, &wide_length);
     if (wide == NULL) {
         return GetLastError() == ERROR_NOT_ENOUGH_MEMORY
             ? KORAL_IDNA_BACKEND_FAILURE
             : KORAL_IDNA_INVALID_CODE_POINT;
+    }
+
+    result = validate_source_idna(wide, wide_length);
+    if (result != KORAL_IDNA_OK) {
+        free(wide);
+        return result;
     }
 
     result = normaliz_convert(0, wide, wide_length, &ascii, &ascii_length);
@@ -175,6 +229,12 @@ static int convert_windows(
         return result;
     }
     if (!to_unicode) {
+        int index;
+        for (index = 0; index < ascii_length; ++index) {
+            if (ascii[index] >= L'A' && ascii[index] <= L'Z') {
+                ascii[index] += L'a' - L'A';
+            }
+        }
         converted = ascii;
         converted_length = ascii_length;
     } else {
