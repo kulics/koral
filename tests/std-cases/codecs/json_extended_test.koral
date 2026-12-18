@@ -1,4 +1,4 @@
-using "std" { ... };
+﻿using "std" { ... };
 using "std/async" { ... };
 using "std/io" { ByteBuffer, IoError, Reader, Writer };
 using "std/json" { ... };
@@ -547,33 +547,33 @@ let codec_json_stream_test(t: Test): Result[Void] = {
     let token_decoder = JsonDecoder[JsonShortReader].new(
         JsonShortReader(json_bytes(storage.try_to_string().unwrap()), 0, 1),
     );
-    #expect(token_decoder.next().unwrap().unwrap() is .ObjectStart()) or return;
-    when token_decoder.next().unwrap().unwrap() in {
+    #expect(token_decoder.next_token().unwrap().unwrap() is .ObjectStart()) or return;
+    when token_decoder.next_token().unwrap().unwrap() in {
         .Field(key) then #expect(key == "a") or return,
         _ then #expect(false) or return,
     };
-    #expect(token_decoder.next().unwrap().unwrap() is .ArrayStart()) or return;
-    when token_decoder.next().unwrap().unwrap() in {
+    #expect(token_decoder.next_token().unwrap().unwrap() is .ArrayStart()) or return;
+    when token_decoder.next_token().unwrap().unwrap() in {
         .Number(value) then #expect(value.as_int().unwrap() == 7) or return,
         _ then #expect(false) or return,
     };
-    when token_decoder.next().unwrap().unwrap() in {
+    when token_decoder.next_token().unwrap().unwrap() in {
         .String(value) then #expect(value == "雪") or return,
         _ then #expect(false) or return,
     };
-    #expect(token_decoder.next().unwrap().unwrap() is .ArrayEnd()) or return;
-    when token_decoder.next().unwrap().unwrap() in {
+    #expect(token_decoder.next_token().unwrap().unwrap() is .ArrayEnd()) or return;
+    when token_decoder.next_token().unwrap().unwrap() in {
         .Field(key) then #expect(key == "b") or return,
         _ then #expect(false) or return,
     };
-    when token_decoder.next().unwrap().unwrap() in {
+    when token_decoder.next_token().unwrap().unwrap() in {
         .Bool(value) then #expect(not value) or return,
         _ then #expect(false) or return,
     };
-    #expect(token_decoder.next().unwrap().unwrap() is .ObjectEnd()) or return;
-    #expect(token_decoder.next().unwrap() is .None()) or return;
+    #expect(token_decoder.next_token().unwrap().unwrap() is .ObjectEnd()) or return;
+    #expect(token_decoder.next_token().unwrap() is .None()) or return;
     #expect(token_decoder.decode_value().is_error()) or return;
-    #expect(token_decoder.next().unwrap() is .None()) or return;
+    #expect(token_decoder.next_token().unwrap() is .None()) or return;
     token_decoder.finish().unwrap();
 
     require_json_error(decode_text("[1,]", 1), "trailing comma") or return;
@@ -668,7 +668,7 @@ let codec_json_stream_test(t: Test): Result[Void] = {
     ) or return;
 
     let failed_reader = JsonDecoder[JsonFailingReader].new(JsonFailingReader());
-    when failed_reader.next() in {
+    when failed_reader.next_token() in {
         .Ok(_) then #expect(false) or return,
         .Error(error) then #expect(error.message() == "json source failed") or return,
     };
@@ -740,13 +740,13 @@ let codec_json_stream_test(t: Test): Result[Void] = {
     let blocked_owner = JsonDecoder[JsonShortReader].new(
         JsonShortReader(json_bytes("nullx"), 0, 1),
     );
-    #expect(blocked_owner.next().unwrap().unwrap() is .Null()) or return;
+    #expect(blocked_owner.next_token().unwrap().unwrap() is .Null()) or return;
     #expect(blocked_owner.into_inner().is_error()) or return;
 
     let read_owner = JsonDecoder[JsonShortReader].new(
         JsonShortReader(json_bytes("null"), 0, 1),
     );
-    #expect(read_owner.next().unwrap().unwrap() is .Null()) or return;
+    #expect(read_owner.next_token().unwrap().unwrap() is .Null()) or return;
     let recovered_reader = read_owner.into_inner().unwrap();
     let remaining = make_bytes(1);
     #expect(recovered_reader.read(into = remaining).unwrap() == 0) or return;
@@ -803,7 +803,7 @@ let codec_json_stream_test(t: Test): Result[Void] = {
     let large_read = JsonDecoder[JsonShortReader].new(
         JsonShortReader(json_bytes("trueUNREAD-TAIL"), 0, 64),
     );
-    when large_read.next().unwrap().unwrap() in {
+    when large_read.next_token().unwrap().unwrap() in {
         .Bool(value) then #expect(value) or return,
         _ then #expect(false) or return,
     };
@@ -814,7 +814,7 @@ let codec_json_stream_test(t: Test): Result[Void] = {
     let recovering = JsonDecoder[JsonRecoveringReader].new(
         JsonRecoveringReader(json_bytes("trueTAIL"), 3, 0, false),
     );
-    when recovering.next() in {
+    when recovering.next_token() in {
         .Ok(_) then #expect(false) or return,
         .Error(error) then #expect(error.message() == "json recoverable source failure") or return,
     };
@@ -825,7 +825,7 @@ let codec_json_stream_test(t: Test): Result[Void] = {
     recovered_wire.push_slice(recovering_parts.second);
     recovered_wire.push_slice(recovered_suffix);
     #expect(recovered_wire == json_bytes("trueTAIL")) or return;
-    when recovering.next() in {
+    when recovering.next_token() in {
         .Ok(_) then #expect(false) or return,
         .Error(error) then #expect(error.message() == "json recoverable source failure") or return,
     };

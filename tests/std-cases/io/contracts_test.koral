@@ -16,6 +16,17 @@ using "std/sync" { AtomicInt };
 using "std/testing" { ... };
 using "std/time" { sleep };
 
+#test()
+let io_checkpoint(t: Test): Result[Void] = {
+    let _ = t;
+    let buffer = ByteBuffer.from_string("hello");
+    let bytes = ByteBuffer.from_bytes("world".as_bytes());
+    #expect(buffer.seek(SeekOrigin.Start(0)).unwrap() == 0) or return;
+    #expect(buffer.flush().is_ok()) or return;
+    #expect(buffer.read_all().unwrap().count() == 5) or return;
+    #expect(bytes.read_all().unwrap().count() == 5) or return;
+    return pass();
+};
 private let io_contract_string(bytes: []UInt8): String =
     String.from_bytes(bytes).unwrap();
 
@@ -926,4 +937,23 @@ let core_scanln_contract(t: Test): Result[Void] = {
         .run_output() or return;
     #expect(output.is_success()) or return;
     return pass();
+};
+
+// migrated from io_borrow_write_panic.koral
+private let io_borrow_write_panic_trigger(): Void = {
+    let bb = ByteBuffer.new();
+    let bytes = "x".as_bytes();
+    let _ = bb.borrow_slice((w) => {
+        let _ = bb.write(from = bytes);
+        let _ = w;
+    });
+    return;
+};
+
+
+#test(expect_panic = "collection modified during iteration or borrow: write")
+let migrated_io_panic_1(t: Test): Result[Void] = {
+    let _ = t;
+    io_borrow_write_panic_trigger();
+    return never();
 };

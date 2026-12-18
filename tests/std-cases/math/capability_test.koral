@@ -1,6 +1,7 @@
 using "std" { ... };
 using "std/math" { ... };
 using "std/testing" { ... };
+using "std/text" { Formattable };
 
 private let approx_eq(left: Float64, right: Float64, epsilon: Float64): Bool = {
     let difference = left - right;
@@ -260,5 +261,661 @@ let gcd_result_overflow(t: Test): Result[Void] = {
 let lcm_result_overflow(t: Test): Result[Void] = {
     let _ = t;
     panic_lcm_overflow();
+    return never();
+};
+
+// migrated from std_math_bigint_test.koral
+// std.math BigInt deterministic vectors
+
+
+private let std_math_bigint_test_bigint(s: String): BigInt = BigInt.parse(s).unwrap();
+
+private let std_math_bigint_test_integer_square[T: Integer](value: T): T = value * value;
+
+#test()
+let migrated_math_public_1(t: Test): Result[Void] = {
+    let _ = t;
+    let a = std_math_bigint_test_bigint("1234567890123456789012345678901234567890");
+    let b = std_math_bigint_test_bigint("987654321098765432109876543210987654321");
+    let negative_a = -a;
+    let positive = BigInt.from_int(5);
+    let negative = BigInt.from_int(-3);
+
+    #expect((a + b).to_string() == "2222222211222222221122222222112222222211", message = "huge addition") or return;
+    #expect((a * b).to_string() == "1219326311370217952261850327338667885944871208653362292333223746380111126352690", message = "huge multiplication") or return;
+    #expect((a.pow(3)).to_string() == "1881676372353657772546716040595286755373973700255343476997709998147026668834432100633207693797722198701224860897069000", message = "huge power") or return;
+    #expect((a / BigInt.from_int(97)).to_string() == "12727504021891307103220058545373552246", message = "division") or return;
+    #expect((a % BigInt.from_int(97)).to_string() == "28", message = "remainder") or return;
+    #expect((negative_a / BigInt.from_int(97)).to_string() == "-12727504021891307103220058545373552246", message = "negative division truncates zero") or return;
+    #expect((negative_a % BigInt.from_int(97)).to_string() == "-28", message = "negative remainder sign") or return;
+    #expect((a / b).to_string() == "1", message = "large divisor quotient") or return;
+    #expect((a % b).to_string() == "246913569024691356902469135690246913569", message = "large divisor remainder") or return;
+    #expect(std_math_bigint_test_integer_square(b) == b * b, message = "Integer conformance") or return;
+
+    #expect((positive & negative).to_string() == "5", message = "bitwise and") or return;
+    #expect((positive | negative).to_string() == "-3", message = "bitwise or") or return;
+    #expect((positive ^ negative).to_string() == "-8", message = "bitwise xor") or return;
+    #expect((!BigInt.from_int(0)).to_string() == "-1", message = "bitwise not zero") or return;
+    #expect((!BigInt.from_int(-1)).to_string() == "0", message = "bitwise not negative one") or return;
+    #expect((positive << UInt(67)).to_string() == "737869762948382064640", message = "left shift") or return;
+    #expect((BigInt.from_int(-5) >> UInt(1)).to_string() == "-3", message = "arithmetic right shift") or return;
+    #expect((BigInt.from_int(-1) >> UInt(200)).to_string() == "-1", message = "negative large right shift") or return;
+    let high = (BigInt.one() << UInt(130)) + BigInt.from_int(5);
+    let higher = (BigInt.one() << UInt(200)) + BigInt.from_int(3);
+    #expect((high & higher) == BigInt.one(), message = "multi-limb bitwise and") or return;
+    #expect((high | higher) == (BigInt.one() << UInt(200)) + (BigInt.one() << UInt(130)) + BigInt.from_int(
+            7,
+        ), message = "multi-limb bitwise or") or return;
+    #expect((high ^ (!high)) == BigInt.from_int(-1), message = "multi-limb complement") or return;
+
+    let binary = BigInt.parse_radix("0b_1010_1100", 2).unwrap();
+    let base36 = BigInt.parse_radix("-zZ", 36).unwrap();
+    #expect(binary.format("x") == "ac", message = "binary to hexadecimal") or return;
+    #expect(base36.to_string() == "-1295", message = "base36 round trip") or return;
+    #expect(BigInt.from_int(-172).format("#08x") == "-0x000ac", message = "alternate padded hex") or return;
+    #expect(BigInt.from_int(255).format("+#08X") == "+0X000FF", message = "signed uppercase hex") or return;
+    #expect(a.format("b") == "1110100000110010010010000001110101110000001101101111110011101110001010110010111100010111111001011011001110001111110000101011010010", message = "huge binary formatting") or return;
+    #expect(BigInt.parse("  +1_2_3  ").unwrap().to_string() == "123", message = "decimal separators") or return;
+    #expect(BigInt.parse("-0x10").is_error(), message = "decimal rejects prefix") or return;
+    #expect(BigInt.parse_radix("0x_", 16).is_error(), message = "invalid separator") or return;
+    #expect(BigInt.parse_radix("123", 1).is_error(), message = "invalid input radix") or return;
+    #expect(BigInt.from_uint(UInt(18446744073709551615)).to_uint().unwrap() == UInt(
+            18446744073709551615,
+        ), message = "uint round trip") or return;
+    #expect(BigInt.from_int(Int.min_value()).to_int().unwrap() == Int.min_value(), message = "int minimum round trip") or return;
+    #expect(BigInt.from_int(123).to_uint().unwrap() == UInt(123), message = "int to uint") or return;
+    #expect(BigInt.from_int(-1).to_uint().is_none(), message = "negative to uint") or return;
+    #expect(std_math_bigint_test_bigint("18446744073709551616").to_uint().is_none(), message = "uint overflow") or return;
+    #expect(std_math_bigint_test_bigint("9223372036854775808").to_int().is_none(), message = "int overflow") or return;
+    #expect(BigInt.from_int(-7).signum() == -1 and BigInt.zero().signum() == 0 and BigInt.one(
+        ).signum() == 1, message = "signum") or return;
+    #expect((BigInt.one() << UInt(200)).bit_length() == 201, message = "bit length") or return;
+
+    #expect(gcd(BigInt.from_int(-48), BigInt.from_int(18)) == BigInt.from_int(6), message = "gcd") or return;
+    #expect(lcm(BigInt.from_int(-21), BigInt.from_int(6)) == BigInt.from_int(42), message = "lcm") or return;
+    #expect(ilog2(BigInt.from_int(-1025)) == 10 and ilog10(BigInt.from_int(-999)) == 2, message = "integer logarithms") or return;
+    #expect(BigInt.from_int(42).hash() == BigInt.from_int(42).hash(), message = "hash consistency") or return;
+    #expect(a.compare(a) == 0 and negative_a < a and a > b, message = "ordering") or return;
+    return pass();
+};
+
+// migrated from wrapping_binary_integer_test.koral
+// The bit toolbox lives on `BinaryInteger` (fixed-width binary word) and is
+// shared by the families. Bit operations are total functions on the bit
+// pattern, so a Wrapping value produces exactly the same result as its
+// same-width plain twin -- and generic code over `BinaryInteger` runs on
+// either family.
+
+
+let wrapping_binary_integer_test_ones[T: BinaryInteger](x: T): UInt = x.count_ones();
+let wrapping_binary_integer_test_rot[T: BinaryInteger](x: T, n: UInt): T = x.rotate_left(n);
+let wrapping_binary_integer_test_rev[T: BinaryInteger](x: T): T = x.reverse_bits();
+
+#test()
+let migrated_math_public_2(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(WrappingUInt32(0x00f0f0f0).count_ones() == UInt32(0x00f0f0f0).count_ones() and WrappingInt8(
+        -1,
+    ).count_ones() == Int8(-1).count_ones() and WrappingUInt(255).count_zeros() == UInt(
+        255,
+    ).count_zeros() and WrappingInt8(1).leading_zeros() == Int8(1).leading_zeros() and WrappingInt8(
+        1,
+    ).trailing_zeros() == Int8(1).trailing_zeros() and WrappingInt8(-1).leading_ones() == Int8(
+        -1,
+    ).leading_ones() and WrappingInt8(-1).trailing_ones() == Int8(-1).trailing_ones()) or return;
+
+    // Self-returning methods: retag the result to the plain family (same
+    // width, lossless) and compare with the plain twin's answer.
+    #expect(UInt32(WrappingUInt32(0x00f0f0f0).rotate_left(8)) == UInt32(0x00f0f0f0).rotate_left(
+        8,
+    ) and UInt32(WrappingUInt32(0x00f0f0f0).rotate_right(8)) == UInt32(0x00f0f0f0).rotate_right(
+        8,
+    ) and Int8(WrappingInt8(1).rotate_left(3)) == Int8(1).rotate_left(3)) or return;#expect(UInt32(WrappingUInt32(0x00f0f0f0).reverse_bits()) == UInt32(0x00f0f0f0).reverse_bits(
+    ) and Int(WrappingInt(1).reverse_bits()) == Int(1).reverse_bits() and UInt(
+        WrappingUInt(255).swap_bytes(),
+    ) == UInt(255).swap_bytes() and Int8(WrappingInt8(1).swap_bytes()) == Int8(1).swap_bytes(
+    )) or return;#expect(wrapping_binary_integer_test_ones(WrappingUInt32(0x00f0f0f0)) == wrapping_binary_integer_test_ones(UInt32(0x00f0f0f0)) and Int8(
+        wrapping_binary_integer_test_rot(WrappingInt8(1), 3),
+    ) == Int8(1).rotate_left(3) and Int(wrapping_binary_integer_test_rev(WrappingInt(1))) == Int(1).reverse_bits()) or return;
+
+    return pass();
+};
+
+// migrated from wrapping_conversion_matrix_test.koral
+// The conversion matrix: the TARGET type decides the policy. A Wrapping
+// target truncates to the target width's low bits and never panics; a pair
+// with identical value sets (same width & signedness) is a lossless retype.
+// These are the worked equivalences of the width-changing truncate rule.
+
+#test()
+let migrated_math_public_3(t: Test): Result[Void] = {
+    let _ = t;
+    let b: Int8 = -1;
+    let sign_extended: UInt = UInt(WrappingUInt(b));
+    let expected_ones: UInt = 18446744073709551615;
+    #expect(not sign_extended != expected_ones, message = "FAIL: Int8 -1 -> WrappingUInt, got \(sign_extended)") or return;
+
+    let low8: UInt8 = UInt8(WrappingUInt8(b));
+    #expect(not low8 != 255, message = "FAIL: Int8 -1 -> WrappingUInt8, got \(low8)") or return;
+
+    let big = 300;
+    let truncated: UInt8 = UInt8(WrappingUInt8(big));
+    #expect(not truncated != 44, message = "FAIL: Int 300 -> WrappingUInt8, got \(truncated)") or return;
+
+    let w: UInt32 = 305419896;
+    let w_low: UInt8 = UInt8(WrappingUInt8(w));
+    #expect(not w_low != 120, message = "FAIL: UInt32 0x12345678 -> WrappingUInt8, got \(w_low)") or return;
+
+    let u: UInt8 = 200;
+    let signed: Int8 = Int8(WrappingInt8(u));
+    #expect(not signed != -56, message = "FAIL: UInt8 200 -> WrappingInt8, got \(signed)") or return;
+
+    // Same width is a lossless retype in both directions: Wrapping -> plain
+    // gives the value back.
+    let n = -5;
+    let wv: WrappingInt = WrappingInt(n);
+    let back = Int(wv);
+    #expect(not back != -5, message = "FAIL: Int -> WrappingInt -> Int round trip, got \(back)") or return;
+    return pass();
+};
+
+// migrated from wrapping_conversion_to_plain_width_change_test.koral
+// Wrapping -> Regular with a width change is the CHECKED half of the matrix:
+// widening sign/zero-extends like any other widening retype of the bits, and
+// narrowing checks against the regular target's range (the panic side is
+// wrapping_conversion_to_plain_narrow_panic).
+
+#test()
+let migrated_math_public_4(t: Test): Result[Void] = {
+    let _ = t;
+    // Widening a signed Wrapping source sign-extends and fits.
+    let w8: WrappingInt8 = -1;
+    let wide = Int(w8);
+    #expect((wide == -1), message = "FAIL: Int(WrappingInt8(-1)) != -1") or return;
+
+    // Widening an unsigned Wrapping source zero-extends and fits.
+    let u8: WrappingUInt8 = 255;
+    let zext: UInt16 = UInt16(u8);
+    #expect((zext == 255), message = "FAIL: UInt16(WrappingUInt8(255)) != 255") or return;
+
+    // A narrowing whose value fits the regular target succeeds.
+    let w: WrappingInt = WrappingInt(200);
+    let a: UInt8 = UInt8(w);
+    #expect((a == 200), message = "FAIL: UInt8(WrappingInt(200)) != 200") or return;
+    return pass();
+};
+
+// migrated from wrapping_conversion_wrapping_to_wrapping_test.koral
+// Wrapping -> Wrapping, the target decides: same width is a lossless retype
+// in either direction (signedness flips included), and a width change takes
+// the target width's low bits -- truncate, or sign/zero-extend when widening
+// -- and never panics.
+
+#test()
+let migrated_math_public_5(t: Test): Result[Void] = {
+    let _ = t;
+    // Same width, signedness flip and back.
+    let b: WrappingInt8 = -1;
+    let ub: WrappingUInt8 = WrappingUInt8(b);
+    #expect((ub == 255), message = "FAIL: WrappingUInt8(WrappingInt8(-1)) != 255") or return;
+    let back: WrappingInt8 = WrappingInt8(ub);
+    #expect((back == -1), message = "FAIL: WrappingInt8(WrappingUInt8(255)) != -1") or return;
+
+    // Width-changing truncate: the low 8 bits of all ones.
+    let w64: WrappingUInt64 = WrappingUInt64(18446744073709551615);
+    let low: WrappingUInt8 = WrappingUInt8(w64);
+    #expect((low == 255), message = "FAIL: WrappingUInt8(WrappingUInt64 all ones) != 255") or return;
+
+    // Widening a signed source sign-extends.
+    let wide: WrappingUInt = WrappingUInt(b);
+    #expect((wide == WrappingUInt(18446744073709551615)), message = "FAIL: WrappingUInt(WrappingInt8(-1)) did not sign-extend") or return;
+
+    // Widening an unsigned source zero-extends.
+    let small: WrappingUInt8 = 255;
+    let zext: WrappingUInt16 = WrappingUInt16(small);
+    #expect((zext == 255), message = "FAIL: WrappingUInt16(WrappingUInt8(255)) != 255") or return;
+    return pass();
+};
+
+// migrated from wrapping_float_conversion_test.koral
+// Float to Wrapping: truncate toward zero, then take the target width's low
+// bits. The domain rule (NaN / +-inf panic) is separate and never fires here.
+
+#test()
+let migrated_math_public_6(t: Test): Result[Void] = {
+    let _ = t;
+    let x: Float64 = 300.7;
+    let a: UInt8 = UInt8(WrappingUInt8(x));
+    #expect(not a != 44, message = "FAIL: WrappingUInt8(300.7), got \(a)") or return;
+
+    // Truncation is toward zero before the width cut.
+    let y: Float64 = 3.9;
+    let b: WrappingInt = WrappingInt(y);
+    #expect(not Int(b) != 3, message = "FAIL: WrappingInt(3.9), got \(Int(b))") or return;
+    let z: Float64 = -3.9;
+    let c: WrappingInt = WrappingInt(z);
+    #expect(not Int(c) != -3, message = "FAIL: WrappingInt(-3.9), got \(Int(c))") or return;
+    return pass();
+};
+
+// migrated from wrapping_integer_abs_family_test.koral
+// `abs` follows the receiver's family for overflow. On a regular type
+// `Int.MIN.abs()` panics (see integer_abs_min_panic); on a Wrapping type
+// there IS a wrapping answer -- `-MIN` wraps back to `MIN` -- so it wraps.
+
+
+#test()
+let migrated_math_public_7(t: Test): Result[Void] = {
+    let _ = t;
+    // WrappingInt.MIN.abs() wraps back to MIN.
+    let wmin = WrappingInt(Int.min_value());
+    #expect(wmin.abs() == wmin) or return;
+
+    // Same on the narrow widths, and the non-overflowing values agree with
+    // the plain twin exactly.
+    let w8min = WrappingInt8(-128);
+    let ok8 = w8min.abs() == w8min;
+    let ok_small = WrappingInt(-5).abs() == WrappingInt(5) and WrappingInt8(-5).abs() == WrappingInt8(
+        5,
+    ) and WrappingUInt(5).abs() == WrappingUInt(5) and WrappingInt(0).abs() == WrappingInt(
+        0,
+    );
+    #expect(ok8 and ok_small) or return;
+
+    return pass();
+};
+
+// migrated from wrapping_integer_toolbox_test.koral
+// The mathematical toolbox (`pow` `gcd` `lcm` `ilog2` `ilog10`) is shared by
+// the families: the same `given` body text runs on the Wrapping types, and
+// `+ - * / %` make it wrap or panic as the family says. Where no overflow
+// occurs the values match the plain twin exactly.
+
+
+let wrapping_integer_toolbox_test_keep[T: Integer](x: T): T = x;
+
+#test()
+let migrated_math_public_8(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(WrappingInt(2).pow(10) == WrappingInt(1024) and WrappingInt8(3).pow(3) == WrappingInt8(
+        27,
+    ) and WrappingUInt(2).pow(10) == WrappingUInt(1024) and WrappingInt16(5).pow(2) == WrappingInt16(
+        25,
+    )) or return;#expect(gcd(WrappingInt(12), WrappingInt(8)) == WrappingInt(4) and gcd(
+        WrappingInt(-12),
+        WrappingInt(8),
+    ) == WrappingInt(4) and lcm(WrappingInt(4), WrappingInt(6)) == WrappingInt(12) and lcm(
+        WrappingInt(-4),
+        WrappingInt(6),
+    ) == WrappingInt(12) and gcd(WrappingUInt8(12), WrappingUInt8(8)) == WrappingUInt8(
+        4,
+    )) or return;#expect(ilog2(WrappingInt(8)) == 3 and ilog2(WrappingInt(1)) == 0 and ilog10(
+        WrappingInt(1000),
+    ) == 3 and ilog10(WrappingInt(999)) == 2 and ilog2(WrappingUInt64(8)) == 3) or return;
+
+    // pow overflows to the wrapped answer, not a panic: 2^64 wraps to 0.
+    #expect(WrappingInt(2).pow(64) == WrappingInt(0) and WrappingInt8(2).pow(7) == WrappingInt8(
+        -128,
+    )) or return;
+
+    // Generic code over `Integer` runs across the families.
+    #expect(wrapping_integer_toolbox_test_keep(WrappingInt8(7)) == WrappingInt8(7) and wrapping_integer_toolbox_test_keep(7) == 7 and gcd(
+        wrapping_integer_toolbox_test_keep(WrappingInt(12)),
+        wrapping_integer_toolbox_test_keep(WrappingInt(8)),
+    ) == WrappingInt(4)) or return;
+
+    return pass();
+};
+
+// migrated from wrapping_operator_arithmetic_test.koral
+// The Wrapping family's arithmetic surface wraps modulo 2^N with no panic:
+// `+ - * / %` and unary `-`. Integer literals join the other operand's type in
+// both positions, and compound assignment uses the same surface.
+
+#test()
+let migrated_math_public_9(t: Test): Result[Void] = {
+    let _ = t;
+    // WrappingUInt8(255) + 1 wraps to 0.
+    let a: WrappingUInt8 = 255;
+    #expect(((a + 1) == 0), message = "FAIL: WrappingUInt8(255) + 1 != 0") or return;#expect(((1 + a) == 0), message = "FAIL: 1 + WrappingUInt8(255) != 0") or return;
+
+    // WrappingInt.MIN - 1 wraps to MAX.
+    let min_i = WrappingInt(Int.min_value());
+    let max_i = WrappingInt(Int.max_value());
+    #expect(((min_i - 1) == max_i), message = "FAIL: WrappingInt.MIN - 1 != WrappingInt.MAX") or return;
+
+    // WrappingUInt(0) - 1 wraps to the width's max.
+    let zero_u: WrappingUInt = 0;
+    #expect(((zero_u - 1) == WrappingUInt(UInt.max_value())), message = "FAIL: WrappingUInt(0) - 1 != WrappingUInt.MAX") or return;
+
+    // Multiplication wraps: 127 * 2 == -2 on the 8-bit signed width.
+    let big8: WrappingInt8 = 127;
+    #expect(((big8 * 2) == -2), message = "FAIL: WrappingInt8(127) * 2 != -2") or return;
+
+    // Unary minus wraps: -MIN == MIN.
+    #expect(((-min_i) == min_i), message = "FAIL: -WrappingInt.MIN != WrappingInt.MIN") or return;
+
+    // Division and remainder of ordinary values match plain arithmetic.
+    let seven: WrappingInt8 = 7;
+    #expect(((seven / 2) == 3), message = "FAIL: WrappingInt8(7) / 2 != 3") or return;#expect(((seven % 2) == 1), message = "FAIL: WrappingInt8(7) % 2 != 1") or return;
+
+    // Compound assignment wraps the same way.
+    let mutable acc: WrappingUInt8 = 255;
+    acc += 1;
+    #expect((acc == 0), message = "FAIL: WrappingUInt8(255) += 1 != 0") or return;
+    acc = 3;
+    acc *= 9;
+    #expect((acc == 27), message = "FAIL: WrappingUInt8(3) *= 9 != 27") or return;
+    acc <<= 2;
+    #expect((acc == 108), message = "FAIL: WrappingUInt8(27) <<= 2 != 108") or return;
+    return pass();
+};
+
+// migrated from wrapping_operator_bitwise_test.koral
+// Bitwise operations on the Wrapping family: `& | ^` and `!`, with integer
+// literals joining the other operand's type.
+
+#test()
+let migrated_math_public_10(t: Test): Result[Void] = {
+    let _ = t;
+    let x: WrappingUInt8 = 202; // 0b11001010
+    let y: WrappingUInt8 = 172; // 0b10101100
+    #expect(((x & y) == 136), message = "FAIL: WrappingUInt8 and") or return;#expect(((x | y) == 238), message = "FAIL: WrappingUInt8 or") or return;#expect(((x ^ y) == 102), message = "FAIL: WrappingUInt8 xor") or return;#expect(((!x) == 53), message = "FAIL: WrappingUInt8 not") or return;
+
+    // Literal operand joins to the Wrapping width.
+    #expect(((x & 1) == 0), message = "FAIL: WrappingUInt8 and literal") or return;
+
+    // Signed widths work the same way.
+    let s: WrappingInt8 = -1; // all bits set
+    #expect(((s & 127) == 127), message = "FAIL: WrappingInt8(-1) and 127 != 127") or return;
+
+    // Compound bitwise assignment keeps the same surface.
+    let mutable m: WrappingUInt8 = 202;
+    m &= 240;
+    #expect((m == 192), message = "FAIL: WrappingUInt8(202) and= 240 != 192") or return;
+    return pass();
+};
+
+// migrated from wrapping_operator_min_div_test.koral
+// Wrapping governs overflow only. `MIN / -1` is the one quotient that
+// mathematically overflows, and on the Wrapping family it wraps to `MIN`
+// (`MIN % -1` to `0`) instead of the C undefined result -- on every signed
+// width that has a MIN.
+
+#test()
+let migrated_math_public_11(t: Test): Result[Void] = {
+    let _ = t;
+    let min_i = WrappingInt(Int.min_value());
+    #expect(((min_i / -1) == min_i), message = "FAIL: WrappingInt MIN / -1 != MIN") or return;#expect(((min_i % -1) == 0), message = "FAIL: WrappingInt MIN % -1 != 0") or return;
+
+    let min8 = WrappingInt8(Int8.min_value());
+    #expect(((min8 / -1) == min8), message = "FAIL: WrappingInt8 MIN / -1 != MIN") or return;#expect(((min8 % -1) == 0), message = "FAIL: WrappingInt8 MIN % -1 != 0") or return;
+
+    let min16 = WrappingInt16(Int16.min_value());
+    #expect(((min16 / -1) == min16), message = "FAIL: WrappingInt16 MIN / -1 != MIN") or return;#expect(((min16 % -1) == 0), message = "FAIL: WrappingInt16 MIN % -1 != 0") or return;
+
+    let min32 = WrappingInt32(Int32.min_value());
+    #expect(((min32 / -1) == min32), message = "FAIL: WrappingInt32 MIN / -1 != MIN") or return;#expect(((min32 % -1) == 0), message = "FAIL: WrappingInt32 MIN % -1 != 0") or return;
+
+    let min64 = WrappingInt64(Int64.min_value());
+    #expect(((min64 / -1) == min64), message = "FAIL: WrappingInt64 MIN / -1 != MIN") or return;#expect(((min64 % -1) == 0), message = "FAIL: WrappingInt64 MIN % -1 != 0") or return;
+    return pass();
+};
+
+// migrated from wrapping_operator_shift_masking_test.koral
+// The Wrapping family masks the shift amount modulo the width -- a wrapped
+// answer exists, so it wraps instead of panicking. `WrappingInt8(1) << 9`
+// masks 9 to 1 and yields 2. The plain family keeps the checked panic
+// (checked_shift_invalid); bits shifted out of the width are discarded the
+// same way in both.
+
+#test()
+let migrated_math_public_12(t: Test): Result[Void] = {
+    let _ = t;
+    // 9 & 7 == 1: the amount wraps into the width.
+    let one8: WrappingInt8 = 1;
+    #expect(((one8 << 9) == 2), message = "FAIL: WrappingInt8(1) << 9 != 2") or return;
+
+    // Right shift masks the same way, arithmetic fill on the signed width.
+    let neg8: WrappingInt8 = -8;
+    #expect(((neg8 >> 9) == -4), message = "FAIL: WrappingInt8(-8) >> 9 != -4") or return;
+
+    // A second width: 20 & 15 == 4 on WrappingUInt16.
+    let one16: WrappingUInt16 = 1;
+    #expect(((one16 << 20) == 16), message = "FAIL: WrappingUInt16(1) << 20 != 16") or return;
+
+    // Unsigned right shift fills with zeros after masking.
+    let top8: WrappingUInt8 = 192;
+    #expect(((top8 >> 9) == 96), message = "FAIL: WrappingUInt8(192) >> 9 != 96") or return;
+
+    // Compound assignment masks on the same surface.
+    let mutable acc: WrappingUInt8 = 1;
+    acc <<= 9;
+    #expect((acc == 2), message = "FAIL: WrappingUInt8(1) <<= 9 != 2") or return;
+    return pass();
+};
+
+// migrated from wrapping_operator_shifts_test.koral
+// Wrapping shifts match the plain counterpart's semantics: arithmetic right
+// shift on the signed widths, logical on the unsigned. Bits shifted out of
+// the width are discarded.
+
+#test()
+let migrated_math_public_13(t: Test): Result[Void] = {
+    let _ = t;
+    // Signed right shift fills with the sign bit.
+    let neg8: WrappingInt8 = -8;
+    #expect(((neg8 >> 1) == -4), message = "FAIL: WrappingInt8(-8) >> 1 != -4") or return;
+
+    // Unsigned right shift fills with zeros.
+    let u8: WrappingUInt8 = 248;
+    #expect(((u8 >> 1) == 124), message = "FAIL: WrappingUInt8(248) >> 1 != 124") or return;
+
+    // Left shift.
+    let one: WrappingUInt8 = 1;
+    #expect(((one << 3) == 8), message = "FAIL: WrappingUInt8(1) << 3 != 8") or return;
+
+    // Bits shifted out of the width are discarded.
+    let top: WrappingUInt8 = 192;
+    #expect(((top << 1) == 128), message = "FAIL: WrappingUInt8(192) << 1 != 128") or return;
+
+    // The 64-bit width behaves the same.
+    let big: WrappingUInt64 = 1;
+    #expect(((big << 62) == WrappingUInt64(4611686018427387904)), message = "FAIL: WrappingUInt64(1) << 62 != 2^62") or return;
+    return pass();
+};
+
+// migrated from wrapping_operator_wrap_all_widths_test.koral
+// Wrapping arithmetic wraps modulo 2^N at EVERY width, not just the ones the
+// surface tests happen to sample: each type's MAX + 1 lands on its MIN.
+
+#test()
+let migrated_math_public_14(t: Test): Result[Void] = {
+    let _ = t;
+    let max8: WrappingUInt8 = 255;
+    #expect(((max8 + 1) == 0), message = "FAIL: WrappingUInt8 MAX + 1 != 0") or return;
+    let max16: WrappingUInt16 = 65535;
+    #expect(((max16 + 1) == 0), message = "FAIL: WrappingUInt16 MAX + 1 != 0") or return;
+    let max32: WrappingUInt32 = 4294967295;
+    #expect(((max32 + 1) == 0), message = "FAIL: WrappingUInt32 MAX + 1 != 0") or return;
+    let max64: WrappingUInt64 = 18446744073709551615;
+    #expect(((max64 + 1) == 0), message = "FAIL: WrappingUInt64 MAX + 1 != 0") or return;
+    let maxu: WrappingUInt = 18446744073709551615;
+    #expect(((maxu + 1) == 0), message = "FAIL: WrappingUInt MAX + 1 != 0") or return;
+
+    let maxi8: WrappingInt8 = 127;
+    #expect(((maxi8 + 1) == -128), message = "FAIL: WrappingInt8 MAX + 1 != MIN") or return;
+    let maxi16: WrappingInt16 = 32767;
+    #expect(((maxi16 + 1) == -32768), message = "FAIL: WrappingInt16 MAX + 1 != MIN") or return;
+    let maxi32: WrappingInt32 = 2147483647;
+    #expect(((maxi32 + 1) == -2147483648), message = "FAIL: WrappingInt32 MAX + 1 != MIN") or return;
+    let maxi64: WrappingInt64 = 9223372036854775807;
+    #expect(((maxi64 + 1) == WrappingInt64(Int64.min_value())), message = "FAIL: WrappingInt64 MAX + 1 != MIN") or return;
+    let maxi: WrappingInt = 9223372036854775807;
+    #expect(((maxi + 1) == WrappingInt(Int.min_value())), message = "FAIL: WrappingInt MAX + 1 != MIN") or return;
+    return pass();
+};
+
+// migrated from wrapping_trait_face_test.koral
+// The trait face (Eq Ord Hash Clone Default ToString) on all ten Wrapping
+// types behaves like the plain counterpart of the same width: a value sorts
+// and hashes like its plain twin after a same-width retype.
+
+#test()
+let migrated_math_public_15(t: Test): Result[Void] = {
+    let _ = t;
+    // --- WrappingInt ---
+    let a: WrappingInt = WrappingInt(-5);
+    let plain_a = Int(a);
+    #expect(a.equals(WrappingInt(-5)), message = "FAIL: WrappingInt.equals") or return;#expect(not a.compare(WrappingInt(3)) != plain_a.compare(3), message = "FAIL: WrappingInt.compare") or return;#expect(not a.hash() != plain_a.hash(), message = "FAIL: WrappingInt(-5) hash \(a.hash()) != Int(-5) hash \(plain_a.hash())",) or return;#expect((WrappingInt.default() == 0), message = "FAIL: WrappingInt.default") or return;#expect((a.clone().equals(a)), message = "FAIL: WrappingInt.clone") or return;#expect(not a.to_string() != "-5", message = "FAIL: WrappingInt(-5) prints \(a.to_string())") or return;
+
+    // --- WrappingInt8 ---
+    let b: WrappingInt8 = WrappingInt8(-5);
+    #expect(b.equals(WrappingInt8(-5)), message = "FAIL: WrappingInt8.equals") or return;#expect(not b.compare(WrappingInt8(3)) != -1, message = "FAIL: WrappingInt8.compare") or return;#expect(not b.hash() != Int8(-5).hash(), message = "FAIL: WrappingInt8(-5) hash disagrees with Int8(-5)") or return;#expect((WrappingInt8.default() == 0), message = "FAIL: WrappingInt8.default") or return;#expect((b.clone().equals(b)), message = "FAIL: WrappingInt8.clone") or return;#expect(not b.to_string() != "-5", message = "FAIL: WrappingInt8(-5) prints \(b.to_string())") or return;
+
+    // --- WrappingInt16 ---
+    let c: WrappingInt16 = WrappingInt16(-5);
+    #expect(c.equals(WrappingInt16(-5)), message = "FAIL: WrappingInt16.equals") or return;#expect(not c.compare(WrappingInt16(3)) != -1, message = "FAIL: WrappingInt16.compare") or return;#expect(not c.hash() != Int16(-5).hash(), message = "FAIL: WrappingInt16(-5) hash disagrees with Int16(-5)") or return;#expect((WrappingInt16.default() == 0), message = "FAIL: WrappingInt16.default") or return;#expect((c.clone().equals(c)), message = "FAIL: WrappingInt16.clone") or return;#expect(not c.to_string() != "-5", message = "FAIL: WrappingInt16(-5) prints \(c.to_string())") or return;
+
+    // --- WrappingInt32 ---
+    let d: WrappingInt32 = WrappingInt32(-5);
+    #expect(d.equals(WrappingInt32(-5)), message = "FAIL: WrappingInt32.equals") or return;#expect(not d.compare(WrappingInt32(3)) != -1, message = "FAIL: WrappingInt32.compare") or return;#expect(not d.hash() != Int32(-5).hash(), message = "FAIL: WrappingInt32(-5) hash disagrees with Int32(-5)") or return;#expect((WrappingInt32.default() == 0), message = "FAIL: WrappingInt32.default") or return;#expect((d.clone().equals(d)), message = "FAIL: WrappingInt32.clone") or return;#expect(not d.to_string() != "-5", message = "FAIL: WrappingInt32(-5) prints \(d.to_string())") or return;
+
+    // --- WrappingInt64 ---
+    let e: WrappingInt64 = WrappingInt64(-5);
+    #expect(e.equals(WrappingInt64(-5)), message = "FAIL: WrappingInt64.equals") or return;#expect(not e.compare(WrappingInt64(3)) != -1, message = "FAIL: WrappingInt64.compare") or return;#expect(not e.hash() != Int64(-5).hash(), message = "FAIL: WrappingInt64(-5) hash disagrees with Int64(-5)") or return;#expect((WrappingInt64.default() == 0), message = "FAIL: WrappingInt64.default") or return;#expect((e.clone().equals(e)), message = "FAIL: WrappingInt64.clone") or return;#expect(not e.to_string() != "-5", message = "FAIL: WrappingInt64(-5) prints \(e.to_string())") or return;
+
+    // --- WrappingUInt ---
+    let f: WrappingUInt = WrappingUInt(5);
+    #expect(f.equals(WrappingUInt(5)), message = "FAIL: WrappingUInt.equals") or return;#expect(not f.compare(WrappingUInt(3)) != UInt(5).compare(3), message = "FAIL: WrappingUInt.compare") or return;#expect(not f.hash() != UInt(5).hash(), message = "FAIL: WrappingUInt(5) hash disagrees with UInt(5)") or return;#expect((WrappingUInt.default() == 0), message = "FAIL: WrappingUInt.default") or return;#expect((f.clone().equals(f)), message = "FAIL: WrappingUInt.clone") or return;#expect(not f.to_string() != "5", message = "FAIL: WrappingUInt(5) prints \(f.to_string())") or return;
+
+    // --- WrappingUInt8 ---
+    let g: WrappingUInt8 = WrappingUInt8(255);
+    #expect(g.equals(WrappingUInt8(255)), message = "FAIL: WrappingUInt8.equals") or return;#expect(not g.compare(WrappingUInt8(3)) != 1, message = "FAIL: WrappingUInt8.compare") or return;#expect(not g.hash() != UInt8(255).hash(), message = "FAIL: WrappingUInt8(255) hash disagrees with UInt8(255)") or return;#expect((WrappingUInt8.default() == 0), message = "FAIL: WrappingUInt8.default") or return;#expect((g.clone().equals(g)), message = "FAIL: WrappingUInt8.clone") or return;#expect(not g.to_string() != "255", message = "FAIL: WrappingUInt8(255) prints \(g.to_string())") or return;
+
+    // --- WrappingUInt16 ---
+    let h: WrappingUInt16 = WrappingUInt16(65535);
+    #expect(h.equals(WrappingUInt16(65535)), message = "FAIL: WrappingUInt16.equals") or return;#expect(not h.compare(WrappingUInt16(3)) != 1, message = "FAIL: WrappingUInt16.compare") or return;#expect(not h.hash() != UInt16(65535).hash(), message = "FAIL: WrappingUInt16(65535) hash disagrees with UInt16(65535)") or return;#expect((WrappingUInt16.default() == 0), message = "FAIL: WrappingUInt16.default") or return;#expect((h.clone().equals(h)), message = "FAIL: WrappingUInt16.clone") or return;#expect(not h.to_string() != "65535", message = "FAIL: WrappingUInt16(65535) prints \(h.to_string())") or return;
+
+    // --- WrappingUInt32 ---
+    let i: WrappingUInt32 = WrappingUInt32(4294967295);
+    #expect(i.equals(WrappingUInt32(4294967295)), message = "FAIL: WrappingUInt32.equals") or return;#expect(not i.compare(WrappingUInt32(3)) != 1, message = "FAIL: WrappingUInt32.compare") or return;#expect(not i.hash() != UInt32(4294967295).hash(), message = "FAIL: WrappingUInt32(4294967295) hash disagrees with UInt32(4294967295)",) or return;#expect((WrappingUInt32.default() == 0), message = "FAIL: WrappingUInt32.default") or return;#expect((i.clone().equals(i)), message = "FAIL: WrappingUInt32.clone") or return;#expect(not i.to_string() != "4294967295", message = "FAIL: WrappingUInt32(4294967295) prints \(i.to_string())") or return;
+
+    // --- WrappingUInt64 ---
+    let j: WrappingUInt64 = WrappingUInt64(18446744073709551615);
+    #expect(j.equals(WrappingUInt64(18446744073709551615)), message = "FAIL: WrappingUInt64.equals") or return;#expect(not j.compare(WrappingUInt64(3)) != 1, message = "FAIL: WrappingUInt64.compare") or return;#expect(not j.hash() != UInt64(18446744073709551615).hash(), message = "FAIL: WrappingUInt64(18446744073709551615) hash disagrees with UInt64",) or return;#expect((WrappingUInt64.default() == 0), message = "FAIL: WrappingUInt64.default") or return;#expect((j.clone().equals(j)), message = "FAIL: WrappingUInt64.clone") or return;#expect(not j.to_string() != "18446744073709551615", message = "FAIL: WrappingUInt64 prints \(j.to_string())") or return;
+    return pass();
+};
+
+// migrated from std_math_bigint_div_zero_panic.koral
+private let std_math_bigint_div_zero_panic_trigger(): Void = {
+    let _ = BigInt.one() / BigInt.zero();
+};
+
+
+#test(expect_panic = "division by zero")
+let migrated_math_panic_1(t: Test): Result[Void] = {
+    let _ = t;
+    std_math_bigint_div_zero_panic_trigger();
+    return never();
+};
+
+// migrated from std_math_bigint_rem_zero_panic.koral
+private let std_math_bigint_rem_zero_panic_trigger(): Void = {
+    let _ = BigInt.one() % BigInt.zero();
+};
+
+
+#test(expect_panic = "remainder by zero")
+let migrated_math_panic_2(t: Test): Result[Void] = {
+    let _ = t;
+    std_math_bigint_rem_zero_panic_trigger();
+    return never();
+};
+
+// migrated from integer_abs_min_panic.koral
+private let integer_abs_min_panic_trigger(): Void = {
+    let _ = Int.min_value().abs();
+};
+
+
+#test(expect_panic = "integer overflow in subtraction")
+let migrated_math_panic_3(t: Test): Result[Void] = {
+    let _ = t;
+    integer_abs_min_panic_trigger();
+    return never();
+};
+
+// migrated from wrapping_conversion_to_plain_narrow_panic.koral
+private let wrapping_conversion_to_plain_narrow_panic_trigger(): Void = {
+    let w: WrappingInt = WrappingInt(300);
+    let a: UInt8 = UInt8(w);
+};
+
+
+#test(expect_panic = "numeric conversion overflow")
+let migrated_math_panic_4(t: Test): Result[Void] = {
+    let _ = t;
+    wrapping_conversion_to_plain_narrow_panic_trigger();
+    return never();
+};
+
+// migrated from wrapping_float_inf_domain_panic.koral
+private let wrapping_float_inf_domain_panic_trigger(): Void = {
+    let x: Float64 = 1.0 / 0.0;
+    let y: WrappingInt = WrappingInt(x);
+    return;
+};
+
+
+#test(expect_panic = "numeric conversion overflow")
+let migrated_math_panic_5(t: Test): Result[Void] = {
+    let _ = t;
+    wrapping_float_inf_domain_panic_trigger();
+    return never();
+};
+
+// migrated from wrapping_float_nan_domain_panic.koral
+private let wrapping_float_nan_domain_panic_trigger(): Void = {
+    let x: Float64 = 0.0 / 0.0;
+    let y: WrappingInt = WrappingInt(x);
+    return;
+};
+
+
+#test(expect_panic = "numeric conversion overflow")
+let migrated_math_panic_6(t: Test): Result[Void] = {
+    let _ = t;
+    wrapping_float_nan_domain_panic_trigger();
+    return never();
+};
+
+// migrated from wrapping_operator_div_zero_panic.koral
+private let wrapping_operator_div_zero_panic_trigger(): Void = {
+    let a: WrappingInt = 42;
+    let zero: WrappingInt = 0;
+    let _ = a / zero;
+};
+
+
+#test(expect_panic = "division by zero")
+let migrated_math_panic_7(t: Test): Result[Void] = {
+    let _ = t;
+    wrapping_operator_div_zero_panic_trigger();
+    return never();
+};
+
+// migrated from wrapping_operator_rem_zero_panic.koral
+private let wrapping_operator_rem_zero_panic_trigger(): Void = {
+    let a: WrappingInt = 42;
+    let zero: WrappingInt = 0;
+    let _ = a % zero;
+};
+
+
+#test(expect_panic = "remainder by zero")
+let migrated_math_panic_8(t: Test): Result[Void] = {
+    let _ = t;
+    wrapping_operator_rem_zero_panic_trigger();
     return never();
 };

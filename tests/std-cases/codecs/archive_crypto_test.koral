@@ -1,4 +1,4 @@
-using "std" { ... };
+﻿using "std" { ... };
 using "std/async" { spawn_parallel_task, yield_thread };
 using "std/archive" {
     ArchiveError, ArchiveReadLimits, TarFormat, TarHeader, TarReader, TarWriter,
@@ -357,7 +357,7 @@ let tar_roundtrip_and_format(t: Test): Result[Void] = {
         storage,
         ArchiveReadLimits.new(),
     );
-    let first = reader.next().unwrap().unwrap();
+    let first = reader.next_header().unwrap().unwrap();
     #expect(first.name() == long_name) or return;
     #expect(first.format() is .Pax()) or return;
     #expect(first.kind() is .RegularFile()) or return;
@@ -370,7 +370,7 @@ let tar_roundtrip_and_format(t: Test): Result[Void] = {
     let gnu_reader = TarReader[ByteBuffer].new(
         ByteBuffer.from_bytes(gnu.into_slice()),
     );
-    let gnu_header = gnu_reader.next().unwrap().unwrap();
+    let gnu_header = gnu_reader.next_header().unwrap().unwrap();
     #expect(gnu_header.format() is .Gnu()) or return;
     #expect(
         String.from_bytes(gnu_reader.read_all().unwrap()).unwrap() == "gnu",
@@ -394,9 +394,9 @@ let truncated_tar_error_contract(t: Test): Result[Void] = {
     let truncated_count = bytes.count() - 1024;
     let truncated = bytes.into_slice()[0..<truncated_count];
     let reader = TarReader[ByteBuffer].new(ByteBuffer.from_bytes(truncated));
-    let _ = reader.next().unwrap().unwrap();
+    let _ = reader.next_header().unwrap().unwrap();
     let _ = reader.read_all().unwrap();
-    when reader.next() in {
+    when reader.next_header() in {
         .Ok(_) then return fail("truncated TAR terminator accepted"),
         .Error(error) then {
             if error is concrete: ArchiveError then {
@@ -419,32 +419,42 @@ let zip_roundtrip_and_timestamp(t: Test): Result[Void] = {
         ClockTime.new(hour = 12, minute = 34, second = 56).unwrap(),
         TimeZone.utc(),
     );
-    writer.add_bytes(
+    writer.append_entry_from_bytes(
         ZipEntry.new("hello.txt").with_modified_time(modified),
         "hello ZIP".as_bytes(),
         compression = ZipCompression.Deflate(),
     ) or return;
-    writer.add_bytes(
+    writer.append_entry_from_bytes(
         ZipEntry.new("stored.txt"),
         "store me".as_bytes(),
+        compression = ZipCompression.Store(),
+    ) or return;
+    writer.append_entry_from_reader(
+        ZipEntry.new("reader.txt"),
+        ByteBuffer.from_bytes("from reader".as_bytes()),
         compression = ZipCompression.Store(),
     ) or return;
     writer.finish() or return;
 
     let reader = ZipReader[ByteBuffer].new(storage, Int64(storage.count())).unwrap();
-    #expect(reader.count() == 2) or return;
-    #expect(reader.entry(0).unwrap().compression() is .Deflate()) or return;
-    #expect(reader.entry(0).unwrap().modified_time().unwrap() == modified) or return;
-    let first = reader.open_entry(0).unwrap();
+    #expect(reader.count() == 3) or return;
+    #expect(reader.entry_at(0).unwrap().compression() is .Deflate()) or return;
+    #expect(reader.entry_at(0).unwrap().modified_time().unwrap() == modified) or return;
+    let first = reader.open_entry_at(0).unwrap();
     #expect(
         String.from_bytes(first.read_all().unwrap()).unwrap() == "hello ZIP",
     ) or return;
     first.finish() or return;
-    let second = reader.open_entry(1).unwrap();
+    let second = reader.open_entry_at(1).unwrap();
     #expect(
         String.from_bytes(second.read_all().unwrap()).unwrap() == "store me",
     ) or return;
     second.finish() or return;
+    let third = reader.open_entry_at(2).unwrap();
+    #expect(
+        String.from_bytes(third.read_all().unwrap()).unwrap() == "from reader",
+    ) or return;
+    third.finish() or return;
     return pass();
 };
 
@@ -457,7 +467,7 @@ let external_zip_vectors_and_errors(t: Test): Result[Void] = {
         ByteBuffer.from_bytes(copy_bytes(stored).into_slice()),
         Int64(stored_size),
     ) or return;
-    let stored_entry = stored_reader.open_entry(0) or return;
+    let stored_entry = stored_reader.open_entry_at(0) or return;
     #expect(
         String.from_bytes(stored_entry.read_all() or return).unwrap() == "stored zip",
     ) or return;
@@ -474,7 +484,7 @@ let external_zip_vectors_and_errors(t: Test): Result[Void] = {
         ByteBuffer.from_bytes(deflated.into_slice()),
         Int64(deflated_size),
     ) or return;
-    let deflated_entry = deflated_reader.open_entry(0) or return;
+    let deflated_entry = deflated_reader.open_entry_at(0) or return;
     let payload = deflated_entry.read_all() or return;
     #expect(payload.count() == 100) or return;
     for byte in payload then {
@@ -489,7 +499,7 @@ let external_zip_vectors_and_errors(t: Test): Result[Void] = {
         ByteBuffer.from_bytes(corrupt.into_slice()),
         Int64(corrupt_size),
     ) or return;
-    let corrupt_entry = corrupt_reader.open_entry(0) or return;
+    let corrupt_entry = corrupt_reader.open_entry_at(0) or return;
     corrupt_entry.read_all() or return;
     when corrupt_entry.finish() in {
         .Ok(_) then return fail("corrupt ZIP CRC accepted"),
@@ -530,7 +540,7 @@ let zip64_vector_roundtrip(t: Test): Result[Void] = {
         Int64(size),
     ).unwrap();
     #expect(reader.count() == 1) or return;
-    let entry = reader.open_entry(0).unwrap();
+    let entry = reader.open_entry_at(0).unwrap();
     #expect(
         String.from_bytes(entry.read_all().unwrap()).unwrap() == "stored zip",
     ) or return;

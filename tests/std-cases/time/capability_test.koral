@@ -1,5 +1,6 @@
 using "std" { ... };
 using "std/testing" { ... };
+using "std/text" { Formattable };
 using "std/time" { ... };
 
 #test()
@@ -316,5 +317,382 @@ let datetime_calendar_arithmetic(t: Test): Result[Void] = {
     #expect(next.hour() == 12) or return;
     let back = leap.add_years(0 - 4);
     #expect(back.year() == 2020 and back.day() == 29) or return;
+    return pass();
+};
+
+// migrated from mono_time_test.koral
+#test()
+let migrated_time_public_1(t: Test): Result[Void] = {
+    let _ = t;
+    // MonoTime.now() returns non-negative values
+    let t1 = MonoTime.now();
+    let t2 = MonoTime.now();
+    #expect(t2.compare(t1) >= 0, message = "monotonic") or return;
+
+    // elapsed() returns non-negative Duration
+    let e = t1.elapsed();
+    #expect(e.as_seconds() >= Int64(0), message = "elapsed secs") or return;
+    #expect(e.as_nanoseconds() >= Int64(0), message = "elapsed nanos") or return;
+
+    // equals: same timestamp
+    let epoch_a = MonoTime.now();
+    #expect(epoch_a.equals(epoch_a), message = "self equals") or return;
+
+    // compare: earlier <= later
+    let a = MonoTime.now();
+    let mutable sum = 0;
+    let mutable i = 0;
+    while i < 1000 then {
+        sum = sum + i;
+        i = i + 1;
+    };
+    let b = MonoTime.now();
+    #expect(a.compare(b) <= 0, message = "a <= b") or return;
+
+    // Forward intervals are non-negative.
+    let diff = a.until(b);
+    #expect(diff.as_seconds() >= Int64(0), message = "until secs") or return;
+    #expect(diff.as_nanoseconds() >= Int64(0), message = "until nanos") or return;
+
+    let elapsed = b.since(a);
+    #expect(elapsed.as_seconds() >= Int64(0), message = "since secs") or return;
+    #expect(elapsed.as_nanoseconds() >= Int64(0), message = "since nanos") or return;
+
+    // Backward intervals clamp to zero; equal and nanosecond intervals are exact.
+    let t = MonoTime.now();
+    let d = 500ms;
+    let t_plus = t + d;
+    #expect(t.since(t_plus).as_nanoseconds() == Int64(0), message = "backward since") or return;
+    #expect(t_plus.until(t).as_nanoseconds() == Int64(0), message = "backward until") or return;
+    #expect(t.since(t).as_nanoseconds() == Int64(0), message = "equal since") or return;
+    #expect(t.until(t).as_nanoseconds() == Int64(0), message = "equal until") or return;
+    let nano_plus = t + 1ns;
+    #expect(nano_plus.since(t).as_nanoseconds() == Int64(1), message = "nano since") or return;
+    #expect(t.until(nano_plus).as_nanoseconds() == Int64(1), message = "nano until") or return;
+
+    // add: t + d then until gives back d
+    let got = t.until(t_plus);
+    #expect(got.as_seconds() == d.as_seconds(), message = "add secs") or return;
+    #expect(got.as_nanoseconds() == d.as_nanoseconds(), message = "add nanos") or return;
+
+    #expect(t_plus.since(t).as_nanoseconds() == d.as_nanoseconds(), message = "since add") or return;
+
+    // sub: (t + d) - d == t
+    let t_back = t_plus - d;
+    #expect(t_back.equals(t), message = "sub roundtrip") or return;
+
+    return pass();
+};
+
+// migrated from time_clock_wrap_long.koral
+// add/sub reduce the duration modulo one day before scaling to nanoseconds,
+// so a long-but-legal Duration wraps to the same clock time as its day
+// remainder instead of overflowing the Int64 nanosecond scale.
+
+
+#test()
+let migrated_time_public_2(t: Test): Result[Void] = {
+    let _ = t;
+    let t = ClockTime.new(hour = 23, minute = 0, second = 0).unwrap();
+    let big = Duration.new(seconds = Int64.max_value(), nanoseconds = 0).unwrap();
+    let daypart = Duration.new(
+        seconds = Int64.max_value() % Int64(86_400),
+        nanoseconds = 0,
+    ).unwrap();
+    #expect((t + big).equals(t + daypart), message = "add long == day remainder") or return;
+    #expect((t - big).equals(t - daypart), message = "sub long == day remainder") or return;
+    let t2 = t + 7200s;
+    #expect(t2.hour() == 1 and t2.minute() == 0, message = "23:00 + 2h = 01:00") or return;
+    let t3 = ClockTime.new(hour = 0, minute = 30, second = 0).unwrap() - 3600s;
+    #expect(t3.hour() == 23 and t3.minute() == 30, message = "00:30 - 1h = 23:30") or return;
+
+    return pass();
+};
+
+// migrated from time_date_year_range.koral
+// Date.new range-checks the year to 0000-9999, the range the "YYYY-MM-DD"
+// text format can represent; outside it to_string used to render garbage
+// ("000-1-01-01") and parse could not read it back.
+
+
+#test()
+let migrated_time_public_3(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(Date.new(year = -1, month = 1, day = 1).is_error(), message = "year -1") or return;
+    #expect(Date.new(year = 10000, month = 1, day = 1).is_error(), message = "year 10000") or return;
+    #expect(Date.new(year = 0, month = 1, day = 1).is_error() == false, message = "year 0") or return;
+    #expect(Date.new(year = 9999, month = 12, day = 31).is_error() == false, message = "year 9999") or return;
+
+    #expect(Date.new(year = 0, month = 1, day = 1).unwrap().to_string() == "0000-01-01", message = "year 0 render") or return;
+    #expect(Date.new(year = 9999, month = 12, day = 31).unwrap().to_string() == "9999-12-31", message = "year 9999 render") or return;
+    #expect(Date.parse("0000-01-01").is_error() == false, message = "year 0 parse") or return;
+
+    return pass();
+};
+
+// migrated from time_format_test.koral
+// strftime 式 Formattable.format/parse_formatted（Python strftime 拼法）：三型
+// 共用引擎，round-trip 钉 + 两位年份 POSIX 分界 + %z 时区钉。
+
+
+/// Formattable 界钉：泛型界收得进时间型。
+let time_format_test_render[T: Formattable](x: T, spec: String): String = x.format(spec);
+
+let time_format_test_test_date_format(): Result[Void] = {
+    let d = Date.new(year = 1970, month = 1, day = 1).unwrap();
+    #expect(d.format("%Y-%m-%d") == "1970-01-01", message = "iso") or return;
+    #expect(time_format_test_render(d, "%Y-%m-%d") == "1970-01-01", message = "Formattable bound formats") or return;
+    #expect(d.format("%A, %B %d, %Y") == "Thursday, January 01, 1970", message = "names") or return;
+    #expect(d.format("%a %b %y") == "Thu Jan 70", message = "short names + 2-digit year") or return;
+    #expect(d.format("%j") == "001", message = "day of year") or return;
+    #expect(d.format("100%% sure") == "100% sure", message = "literal percent") or return;
+    #expect(d.format("%d/%m/%Y") == "01/01/1970", message = "reordered") or return;
+    return pass();
+};
+
+let time_format_test_test_date_parse(): Result[Void] = {
+    let d = Date.parse_formatted("2026-11-29", with = "%Y-%m-%d").unwrap();
+    #expect(d.year() == 2026 and d.month() == 11 and d.day() == 29, message = "iso parse") or return;
+    // round-trip
+    let d2 = Date.parse_formatted(d.format("%Y/%m/%d"), with = "%Y/%m/%d").unwrap();
+    #expect(d2.equals(d), message = "roundtrip") or return;
+    // 两位年份 POSIX 分界：00-68→20xx，69-99→19xx。
+    let y68 = Date.parse_formatted("68-01-02", with = "%y-%m-%d").unwrap();
+    #expect(y68.year() == 2068, message = "%y 68 -> 2068") or return;
+    let y69 = Date.parse_formatted("69-01-02", with = "%y-%m-%d").unwrap();
+    #expect(y69.year() == 1969, message = "%y 69 -> 1969") or return;
+    // 名称月
+    let mn = Date.parse_formatted("29 Nov 2026", with = "%d %b %Y").unwrap();
+    #expect(mn.month() == 11, message = "%b parses") or return;
+    let ml = Date.parse_formatted("November 29, 2026", with = "%B %d, %Y").unwrap();
+    #expect(ml.day() == 29, message = "%B parses") or return;
+    // 缺省月日 = 1
+    let dk = Date.parse_formatted("2026", with = "%Y").unwrap();
+    #expect(dk.month() == 1 and dk.day() == 1, message = "defaults") or return;
+    // 错误面：定宽/无年份/尾料。
+    #expect(Date.parse_formatted("2026-1-02", with = "%Y-%m-%d").is_error(), message = "strict width") or return;
+    #expect(Date.parse_formatted("11-29", with = "%m-%d").is_error(), message = "year required") or return;
+    #expect(Date.parse_formatted("2026-11-29!", with = "%Y-%m-%d").is_error(), message = "trailing input") or return;
+    #expect(Date.parse_formatted("2026-13-29", with = "%Y-%m-%d").is_error(), message = "month range") or return;
+    return pass();
+};
+
+let time_format_test_test_clock_format(): Result[Void] = {
+    let t = ClockTime.new(hour = 13, minute = 5, second = 9, nanosecond = 123456000).unwrap();
+    #expect(t.format("%H:%M:%S") == "13:05:09", message = "24h") or return;
+    #expect(t.format("%I:%M:%S %p") == "01:05:09 PM", message = "12h + ampm") or return;
+    #expect(t.format("%f") == "123456", message = "micros") or return;
+    let mid = ClockTime.new(hour = 0, minute = 0, second = 0).unwrap();
+    #expect(mid.format("%I %p") == "12 AM", message = "midnight hour12") or return;
+    let noon = ClockTime.new(hour = 12, minute = 0, second = 0).unwrap();
+    #expect(noon.format("%I %p") == "12 PM", message = "noon hour12") or return;
+    // parse：%I %p 归一，缺省分秒 0。
+    let t2 = ClockTime.parse_formatted("01:05:09 PM", with = "%I:%M:%S %p").unwrap();
+    #expect(t2.hour() == 13, message = "12h parse normalizes") or return;
+    let t3 = ClockTime.parse_formatted("09:30", with = "%H:%M").unwrap();
+    #expect(t3.hour() == 9 and t3.minute() == 30 and t3.second() == 0, message = "defaults") or return;
+    #expect(ClockTime.parse_formatted("25:00", with = "%H:%M").is_error(), message = "hour range") or return;
+    return pass();
+};
+
+let time_format_test_test_datetime_format(): Result[Void] = {
+    let d = Date.new(year = 2026, month = 11, day = 29).unwrap();
+    let t = ClockTime.new(hour = 20, minute = 15, second = 0).unwrap();
+    let dt = DateTime.from_parts(d, t, TimeZone.utc());
+    #expect(dt.format("%Y-%m-%d %H:%M:%S") == "2026-11-29 20:15:00", message = "datetime basic") or return;
+    #expect(dt.format("%z") == "+0000", message = "utc offset") or return;
+    // round-trip 带 %z。
+    let off = Duration.new(seconds = 8 * 3600, nanoseconds = 0).unwrap();
+    let tz = TimeZone.from_offset(off).unwrap();
+    let dt8 = DateTime.from_parts(d, t, tz);
+    let pattern = "%Y-%m-%d %H:%M:%S %z";
+    let back = DateTime.parse_formatted(dt8.format(pattern), with = pattern).unwrap();
+    #expect(back.to_unix_seconds() == dt8.to_unix_seconds(), message = "roundtrip with zone") or return;
+    #expect(back.format("%z") == "+0800", message = "zone preserved") or return;
+    // 缺 %z → UTC。
+    let utc_back = DateTime.parse_formatted("2026-11-29 20:15:00", with = "%Y-%m-%d %H:%M:%S").unwrap();
+    #expect(utc_back.to_unix_seconds() == dt.to_unix_seconds(), message = "defaults to UTC") or return;
+    return pass();
+};
+
+#test()
+let migrated_time_public_4(t: Test): Result[Void] = {
+    let _ = t;
+    time_format_test_test_date_format() or return;
+    time_format_test_test_date_parse() or return;
+    time_format_test_test_clock_format() or return;
+    time_format_test_test_datetime_format() or return;
+    return pass();
+};
+
+// migrated from timezone_test.koral
+#test()
+let migrated_time_public_5(t: Test): Result[Void] = {
+    let _ = t;
+    // UTC name
+    let utc = TimeZone.utc();
+    #expect(utc.name() == "UTC", message = "utc name") or return;
+
+    // UTC offset is zero
+    let epoch = DateTime.epoch();
+    let off = utc.offset_at(epoch);
+    #expect(off.as_seconds() == Int64(0), message = "utc offset secs") or return;
+    #expect(off.as_nanoseconds() == Int64(0), message = "utc offset nanos") or return;
+
+    // from_offset positive
+    let r1 = TimeZone.from_offset(3600s);
+    if r1 is .Ok(tz) then {
+        #expect(tz.name() == "+01:00", message = "fixed +1h name") or return;
+        let o = tz.offset_at(epoch);
+        #expect(o.as_seconds() == Int64(3600), message = "fixed +1h offset") or return;
+    } else {
+        #expect(false, message = "should be Ok") or return;
+    };
+
+    // from_offset negative
+    let r2 = TimeZone.from_offset(-18000s);
+    if r2 is .Ok(tz) then {
+        #expect(tz.name() == "-05:00", message = "fixed -5h name") or return;
+    } else {
+        #expect(false, message = "should be Ok") or return;
+    };
+
+    // from_offset overflow (>= 86400)
+    let r3 = TimeZone.from_offset(86400s);
+    if r3 is .Ok(_) then {
+        #expect(false, message = "should be Error") or return;
+    };
+
+    // from_offset underflow (<= -86400)
+    let r4 = TimeZone.from_offset(-86400s);
+    if r4 is .Ok(_) then {
+        #expect(false, message = "should be Error") or return;
+    };
+
+    // from_offset zero
+    let r5 = TimeZone.from_offset(0s);
+    if r5 is .Ok(tz) then {
+        let o = tz.offset_at(epoch);
+        #expect(o.as_seconds() == Int64(0), message = "zero offset") or return;
+    } else {
+        #expect(false, message = "should be Ok") or return;
+    };
+
+    // from_name invalid
+    let r6 = TimeZone.from_name("Invalid/Zone");
+    if r6 is .Ok(_) then {
+        #expect(false, message = "should be Error") or return;
+    };
+
+    // equals: same fixed offset
+    let r7 = TimeZone.from_offset(7200s);
+    let r8 = TimeZone.from_offset(7200s);
+    if r7 is .Ok(a) then {
+        if r8 is .Ok(b) then {
+            #expect(a.equals(b), message = "fixed equals") or return;
+        } else {
+            #expect(false, message = "r8 err") or return;
+        };
+    } else {
+        #expect(false, message = "r7 err") or return;
+    };
+
+    return pass();
+};
+
+// migrated from timezone_offset_named_test.koral
+// 命名/本地时区的名字经 `CString.from_string_unchecked(n).borrow_ptr()` 传给
+// C：临时 CString 的寿命必须盖过外层调用（种子侧曾把接收者按 move 消耗、
+// 被调方随即释放，返回的裸指针悬空——已按 borrowed 视图约定两半收口）。
+
+
+#test()
+let migrated_time_public_6(t: Test): Result[Void] = {
+    let _ = t;
+    // 2023-11-14 22:13:20 UTC：America/New_York 是 EST（-5h = -18000s）。
+    let tz = TimeZone.from_name("America/New_York").expect("named zone");
+    let dt = DateTime.from_unix_seconds(1_700_000_000);
+    let d = tz.offset_at(dt);
+    #expect(d == 1s * (0 - 18000), message = "named zone offset") or return;
+    // 同一输入两次解析结果稳定（名字的临时块每次都重建）。
+    #expect(tz.offset_at(dt) == d, message = "stable across calls") or return;
+
+    // UTC 分支不动名字。
+    #expect(TimeZone.utc().offset_at(dt) == Duration.zero(), message = "utc") or return;
+    return pass();
+};
+
+// migrated from time_format_bad_spec_panic.koral
+private let time_format_bad_spec_panic_trigger(): Void = {
+    let d = Date.new(year = 2026, month = 11, day = 29).unwrap();
+    let _ = d.format("%Y-%q");
+};
+
+
+#test(expect_panic = "time format: unsupported specifier")
+let migrated_time_bad_format(t: Test): Result[Void] = {
+    let _ = t;
+    time_format_bad_spec_panic_trigger();
+    return never();
+};
+
+// migrated from time_from_parts_dst.koral
+// from_parts resolves the UTC offset to a fixed point. A single probe reads
+// the local wall time as UTC and lands on the wrong side of a DST transition
+// for wall times within |offset| of it (03:30 EDT used to become 04:30).
+
+
+#test()
+let migrated_time_extra_1(t: Test): Result[Void] = {
+    let _ = t;
+    let ny = TimeZone.from_name("America/New_York").unwrap();
+    // 2024-03-10 07:30 UTC is 03:30 EDT (-04:00), an hour after the
+    // 02:00 -> 03:00 spring-forward transition.
+    let dt = DateTime.parse("2024-03-10T07:30:00Z").unwrap().in_timezone(ny);
+    #expect(dt.to_string() == "2024-03-10T03:30:00-04:00", message = "dst wall") or return;
+
+    let rt = DateTime.from_parts(dt.date(), dt.time(), ny);
+    #expect(rt.to_unix_seconds() == dt.to_unix_seconds(), message = "roundtrip instant") or return;
+    #expect(rt.to_string() == "2024-03-10T03:30:00-04:00", message = "roundtrip wall") or return;
+
+    let mid = DateTime.from_date_at_midnight(dt.date(), ny);
+    #expect(mid.to_string() == "2024-03-10T00:00:00-05:00", message = "midnight wall") or return;
+    #expect(mid.to_unix_seconds() == Int64(1710046800), message = "midnight instant") or return;
+
+    // Fixed offsets are constant and must stay exact.
+    let fixed = TimeZone.from_offset(28800s).unwrap();
+    let dtf = DateTime.from_parts(
+        Date.new(year = 2024, month = 1, day = 15).unwrap(),
+        ClockTime.new(hour = 10, minute = 30, second = 0).unwrap(),
+        fixed,
+    );
+    #expect(dtf.to_string() == "2024-01-15T10:30:00+08:00", message = "fixed wall") or return;
+
+    return pass();
+};
+
+// migrated from time_offset_seconds.koral
+// A fixed offset with a seconds component renders ":SS" after the minutes
+// (in `name` and in the ISO suffix) so the text cannot silently drop seconds
+// and shift the instant.
+
+
+#test()
+let migrated_time_extra_2(t: Test): Result[Void] = {
+    let _ = t;
+    let tz = TimeZone.from_offset(3661s).unwrap();
+    #expect(tz.name() == "+01:01:01", message = "name +1h1m1s") or return;
+    let tzn = TimeZone.from_offset(-3661s).unwrap();
+    #expect(tzn.name() == "-01:01:01", message = "name -1h1m1s") or return;
+    let tzm = TimeZone.from_offset(3600s).unwrap();
+    #expect(tzm.name() == "+01:00", message = "whole minute unchanged") or return;
+
+    let dt = DateTime.epoch().in_timezone(tz);
+    #expect(dt.to_string() == "1970-01-01T01:01:01+01:01:01", message = "format") or return;
+
+    let rt = DateTime.parse(dt.to_string()).unwrap();
+    #expect(rt.to_unix_seconds() == dt.to_unix_seconds(), message = "roundtrip instant") or return;
+    #expect(rt.to_string() == dt.to_string(), message = "roundtrip text") or return;
+
     return pass();
 };

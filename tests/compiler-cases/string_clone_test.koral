@@ -1,25 +1,21 @@
-// EXPECT: clone_ok
-// clone = 解钉（Go strings.Clone 同策略）：内容相等、块独立。窗口的
-// borrow_ptr 与源块可观察地不同（off > 0 的窗口），clone 的块与两者都不同。
+// EXPECT: clone_abi_ok
+// Compiler ABI pin: clone detaches windows and whole values into distinct
+// storage. Content behavior lives in std-cases.
 
 let main(): Int = {
     let base = "hello-world-window";
-    let win = base.substring(3..<8);         // "lo-wo"，off > 0
-    assert(unsafe { win.borrow_ptr() != base.borrow_ptr() }, "window points into block");
-
-    let d = win.clone();
-    assert(d == win, "clone content equal");
-    assert(unsafe { d.borrow_ptr() != win.borrow_ptr() }, "clone detaches from window");
-    assert(unsafe { d.borrow_ptr() != base.borrow_ptr() }, "clone detaches from source block");
-
-    // 整串 clone 也解钉。
-    let b2 = base.clone();
-    assert(b2 == base, "whole-string clone equal");
-    assert(unsafe { b2.borrow_ptr() != base.borrow_ptr() }, "whole-string clone detaches");
-
-    // clone 的内容独立：逐字节一致。
-    assert(d.count() == win.count() and d[2] == win[2] and d[4] == win[4], "clone bytes equal");
-
-    println("clone_ok");
-    return 0;
+    let window = base.substring(3..<8);
+    let clone = window.clone();
+    let whole = base.clone();
+    let detached = unsafe {
+        window.borrow_ptr() != base.borrow_ptr() and
+        clone.borrow_ptr() != window.borrow_ptr() and
+        clone.borrow_ptr() != base.borrow_ptr() and
+        whole.borrow_ptr() != base.borrow_ptr()
+    };
+    if detached then {
+        println("clone_abi_ok");
+        return 0;
+    };
+    return 1;
 };

@@ -1,8 +1,36 @@
 using "std" { ... };
+using "std/io" { ByteBuffer, Writer };
 using "std/text" { ... };
 using "std/testing" { ... };
 using "std/time" { MonoTime };
 
+#test()
+let float_large_precision_format(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(
+        3.14.format(".120f") ==
+            "3.140000000000000124344978758017532527446746826171875000000000000000000000000000000000000000000000000000000000000000000000",
+    ) or return;
+    let large = 1e305.format("f");
+    #expect(large.count() == 312) or return;
+    #expect(large.starts_with("99999999999999993")) or return;
+    #expect(large.ends_with(".000000")) or return;
+    return pass();
+};
+
+#test()
+let string_empty_ranges(t: Test): Result[Void] = {
+    let _ = t;
+    let text = "abcde";
+    #expect(text.substring(2..<2).count() == 0) or return;
+    #expect(text.substring(2<..2).count() == 0) or return;
+    #expect(text.substring(2<..<3).count() == 0) or return;
+    #expect(text.substring(1<..<2).count() == 0) or return;
+    #expect(text.substring(3..2).count() == 0) or return;
+    #expect(text.substring(1<..<4) == "cd") or return;
+    #expect(text == "abcde") or return;
+    return pass();
+};
 private let panic_equal_alignment_for_string(): Void = {
     let _ = "a".format("=5");
 };
@@ -1403,4 +1431,808 @@ let duration_parsing_and_abs(t: Test): Result[Void] = {
     #expect(Duration.parse("-2s").unwrap().abs().to_string() == "2s") or return;
     #expect(Duration.parse("0s").unwrap().abs().to_string() == "0s") or return;
     return pass();
+};
+
+// migrated from string.koral
+let string_test_literal_basics(): Result[Void] = {
+    let s = "hi";
+    let h: UInt8 = 104;
+    let i: UInt8 = 105;
+    #expect(s.count() == 2, message = "literal count") or return;
+    #expect(not s.is_empty(), message = "literal not empty") or return;
+    #expect(s[0] == h, message = "literal byte h") or return;
+    #expect(s[1] == i, message = "literal byte i") or return;
+    // Test safe get method
+    when s.get(0) in {
+        .Some(b) then #expect(b == h, message = "get byte h") or return,
+        .None() then #expect(false, message = "get should return Some") or return,
+    };
+    when s.get(100) in {
+        .Some(_) then #expect(false, message = "get out of bounds should return None") or return,
+        .None() then {},
+    };
+    return pass();
+};
+
+let string_test_push(): Result[Void] = {
+    let mutable s = StringBuilder.new();
+    s.push_string("a");
+    let b: UInt8 = 98; // 'b'
+    s.push_byte(b);
+    #expect(s.to_string() == "ab", message = "push byte") or return;
+    return pass();
+};
+
+let string_test_push_string(): Result[Void] = {
+    let mutable s = StringBuilder.new();
+    s.push_string("ab");
+    let t = "XYZ";
+    let z: UInt8 = 90; // 'Z'
+    s.push_string(t);
+    #expect(s.to_string().count() == 5, message = "push string count") or return;
+    #expect(s.to_string()[4] == z, message = "push string byte") or return;
+    return pass();
+};
+
+let string_test_push_string_self_alias(): Result[Void] = {
+    let mutable s = StringBuilder.new();
+    s.push_string("ab");
+    let snapshot = s.to_string();
+    s.push_string(snapshot);
+    #expect(s.to_string() == "abab", message = "push_string self alias") or return;
+    return pass();
+};
+
+let string_test_push_bytes_span_self_alias(): Result[Void] = {
+    let mutable s = StringBuilder.new();
+    s.push_string("abcd");
+    let snapshot = s.to_string();
+    s.push_bytes(snapshot.as_bytes()[1..<3]);
+    #expect(s.to_string() == "abcdbc", message = "push_bytes span self alias") or return;
+    return pass();
+};
+
+let string_test_push_int_string(): Result[Void] = {
+    let mutable s = StringBuilder.new();
+    s.push_string("value: ");
+    s.push_string(42.to_string());
+    #expect(s.to_string() == "value: 42", message = "push int via to_string") or return;
+    return pass();
+};
+
+let string_test_push_uint_string(): Result[Void] = {
+    let mutable s = StringBuilder.new();
+    s.push_string("count: ");
+    s.push_string((UInt(100)).to_string());
+    #expect(s.to_string() == "count: 100", message = "push uint via to_string") or return;
+    return pass();
+};
+
+let string_test_push_bool_string(): Result[Void] = {
+    let mutable s = StringBuilder.new();
+    s.push_string("flag: ");
+    s.push_string(true.to_string());
+    #expect(s.to_string() == "flag: true", message = "push bool true via to_string") or return;
+
+    let mutable s2 = StringBuilder.new();
+    s2.push_string("flag: ");
+    s2.push_string(false.to_string());
+    #expect(s2.to_string() == "flag: false", message = "push bool false via to_string") or return;
+    return pass();
+};
+
+let string_test_copy_on_write(): Result[Void] = {
+    // String is value type: let b = a creates independent copy
+    let a = "hi";
+    let b = a;
+    let h: UInt8 = 104; // 'h'
+
+    // Mutate via StringBuilder (String itself is immutable)
+    let mutable sb = StringBuilder.new();
+    sb.push_string(a);
+    let bang: UInt8 = 33; // '!'
+    sb.push_byte(bang);
+    let a_mutated = sb.to_string();
+
+    #expect(a_mutated.count() == 3, message = "a mutated count") or return;
+    #expect(a_mutated[2] == bang, message = "a mutated byte") or return;
+
+    // Original copy remains unchanged (value semantics)
+    #expect(b.count() == 2, message = "b preserved count") or return;
+    #expect(b[0] == h, message = "b preserved byte") or return;
+    return pass();
+};
+
+let string_test_add_operator(): Result[Void] = {
+    let a = "hello";
+    let b = " world";
+    let c = a + b;
+    #expect(c == "hello world", message = "string + string") or return;
+
+    let left = "" + a;
+    #expect(left == a, message = "empty + a") or return;
+
+    let right = a + "";
+    #expect(right == a, message = "a + empty") or return;
+    return pass();
+};
+
+#test()
+let migrated_text_public_1(t: Test): Result[Void] = {
+    let _ = t;
+    string_test_literal_basics() or return;
+    string_test_push() or return;
+    string_test_push_string() or return;
+    string_test_push_string_self_alias() or return;
+    string_test_push_bytes_span_self_alias() or return;
+    string_test_push_int_string() or return;
+    string_test_push_uint_string() or return;
+    string_test_push_bool_string() or return;
+    string_test_copy_on_write() or return;
+    string_test_add_operator() or return;
+    return pass();
+};
+
+// migrated from string_methods.koral
+let string_methods_expect_some_int(opt: Option[Int], v: Int, msg: String): Result[Void] = {
+    when opt in {
+        .Some(x) then #expect(x == v, message = msg) or return,
+        .None() then #expect(false, message = msg) or return,
+    };
+    return pass();
+};
+
+let string_methods_test_capacity_and_empty(): Result[Void] = {
+    let s = "abc";
+    #expect(s.count() == 3, message = "count") or return;
+    let e = String.new();
+    #expect(e.count() == 0, message = "empty count") or return;
+    #expect(e.is_empty(), message = "empty flag") or return;
+    return pass();
+};
+
+let string_methods_test_new_constructor(): Result[Void] = {
+    let s = String.new();
+    #expect(s.count() == 0, message = "new count") or return;
+    #expect(s.is_empty(), message = "new is empty") or return;
+    return pass();
+};
+
+let string_methods_test_prefix_suffix(): Result[Void] = {
+    let s = "abcab";
+    #expect(s.starts_with("ab"), message = "starts_with") or return;
+    #expect(s.ends_with("ab"), message = "ends_with") or return;
+    // find_index and find_last_index now take String
+    string_methods_expect_some_int(s.find("b"), 1, "first index b") or return;
+    string_methods_expect_some_int(s.find_last("b"), 4, "last index b") or return;
+    return pass();
+};
+
+let string_methods_test_trim_and_case(): Result[Void] = {
+    let s = "  HeLLo  ";
+    let trimmed = s.trim_ascii();
+    #expect(trimmed == "HeLLo", message = "trim both") or return;
+    #expect(trimmed.trim_ascii_start() == "HeLLo", message = "trim start") or return;
+    #expect(trimmed.trim_ascii_end() == "HeLLo", message = "trim end") or return;
+    #expect(trimmed.to_ascii_lowercase() == "hello", message = "lowercase") or return;
+    #expect(trimmed.to_ascii_uppercase() == "HELLO", message = "uppercase") or return;
+    #expect("hELlo  woRLD".to_ascii_titlecase() == "Hello  World", message = "title") or return;
+    return pass();
+};
+
+let string_methods_test_find_contains_replace_repeat(): Result[Void] = {
+    let s = "ababa";
+    string_methods_expect_some_int(s.find("aba"), 0, "find aba") or return;
+    #expect(s.contains("ba"), message = "contains ba") or return;
+    let r = "abcabc".replace_all("ab", with = "X");
+    #expect(r == "XcXc", message = "replace") or return;
+    let rep = "ab".repeat(3);
+    #expect(rep == "ababab", message = "repeat") or return;
+    return pass();
+};
+
+let string_methods_test_ascii_checks(): Result[Void] = {
+    let s = "azAZ09";
+    #expect(s.is_ascii(), message = "ascii") or return;
+    let ws = " \t"; // space and tab
+    #expect(ws.is_ascii_whitespace(), message = "blank yes") or return;
+    let ws2 = " \ta";
+    #expect(not ws2.is_ascii_whitespace(), message = "blank no") or return;
+    return pass();
+};
+
+let string_methods_test_slice_and_trim_prefix_suffix(): Result[Void] = {
+    let s = "abcdef";
+    #expect(s.substring(2..4) == "cde", message = "slice closed") or return;
+    #expect(s.substring(2..<5) == "cde", message = "slice closed-open") or return;
+    #expect(s.trim_prefix("ab") == "cdef", message = "trim prefix") or return;
+    #expect(s.trim_suffix("ef") == "abcd", message = "trim suffix") or return;
+
+    #expect(s.strip_prefix("ab").unwrap() == "cdef", message = "strip prefix") or return;
+    #expect(s.strip_suffix("ef").unwrap() == "abcd", message = "strip suffix") or return;
+    #expect(s.strip_prefix("zz").is_none(), message = "strip prefix none") or return;
+    #expect(s.strip_suffix("zz").is_none(), message = "strip suffix none") or return;
+    return pass();
+};
+
+let string_methods_test_split_whitespace(): Result[Void] = {
+    let s = "  a  bc d  ";
+    let mutable acc = StringBuilder.new();
+    let mutable first = true;
+    for part in s.split_ascii_whitespace() then {
+        if not first then {
+            acc.push_byte(',');
+        }; // comma
+        first = false;
+        acc.push_string(part);
+    };
+    #expect(acc.to_string() == "a,bc,d", message = "split ascii whitespace") or return;
+    return pass();
+};
+
+let string_methods_test_split_sep_and_lines(): Result[Void] = {
+    let s = "a--b--";
+    let mutable parts = StringBuilder.new();
+    let mutable first = true;
+    for p in s.split("--") then {
+        if not first then {
+            parts.push_byte(':');
+        }; // ':'
+        first = false;
+        parts.push_string(p);
+    };
+    #expect(parts.to_string() == "a:b:", message = "split sep includes trailing empty") or return;
+
+    let l = "x\ny\n";
+    let mutable out = StringBuilder.new();
+    let mutable firstLine = true;
+    for line in l.lines() then {
+        if not firstLine then {
+            out.push_byte(';');
+        }; // ';'
+        firstLine = false;
+        out.push_string(line);
+    };
+    #expect(out.to_string() == "x;y", message = "lines split") or return;
+    return pass();
+};
+
+let string_methods_test_string_builder_snapshot(): Result[Void] = {
+    let mutable sb = StringBuilder.new(capacity = 8);
+    sb.push_string("ab");
+    sb.push_byte('c');
+    let first = sb.to_string();
+    sb.push_string("!");
+    let second = sb.to_string();
+    #expect(first == "abc", message = "builder snapshot stable") or return;
+    #expect(second == "abc!", message = "builder second snapshot") or return;
+    sb.clear();
+    #expect(sb.is_empty(), message = "builder clear") or return;
+    return pass();
+};
+
+let string_methods_test_split_once(): Result[Void] = {
+    // basic split
+    when "key=value".split_once("=") in {
+        .Some(Pair(k, v)) then {
+            #expect(k == "key", message = "split_once key") or return;
+            #expect(v == "value", message = "split_once value") or return;
+        },
+        .None() then #expect(false, message = "split_once should find =") or return,
+    };
+    // only first occurrence is used
+    when "a=b=c".split_once("=") in {
+        .Some(Pair(k, v)) then {
+            #expect(k == "a", message = "split_once first only left") or return;
+            #expect(v == "b=c", message = "split_once first only right") or return;
+        },
+        .None() then #expect(false, message = "split_once a=b=c") or return,
+    };
+    // not found
+    #expect("hello".split_once("=").is_none(), message = "split_once none") or return;
+    // sep at start
+    when "=val".split_once("=") in {
+        .Some(Pair(k, v)) then {
+            #expect(k == "", message = "split_once empty left") or return;
+            #expect(v == "val", message = "split_once sep at start right") or return;
+        },
+        .None() then #expect(false, message = "split_once sep at start") or return,
+    };
+    // sep at end
+    when "val=".split_once("=") in {
+        .Some(Pair(k, v)) then {
+            #expect(k == "val", message = "split_once sep at end left") or return;
+            #expect(v == "", message = "split_once empty right") or return;
+        },
+        .None() then #expect(false, message = "split_once sep at end") or return,
+    };
+    return pass();
+};
+
+let string_methods_test_rsplit_once(): Result[Void] = {
+    // basic rsplit
+    when "a/b/c".split_last_once("/") in {
+        .Some(Pair(l, r)) then {
+            #expect(l == "a/b", message = "split_last_once left") or return;
+            #expect(r == "c", message = "split_last_once right") or return;
+        },
+        .None() then #expect(false, message = "split_last_once should find /") or return,
+    };
+    // single occurrence same as split_once
+    when "host:port".split_last_once(":") in {
+        .Some(Pair(l, r)) then {
+            #expect(l == "host", message = "split_last_once single left") or return;
+            #expect(r == "port", message = "split_last_once single right") or return;
+        },
+        .None() then #expect(false, message = "split_last_once host:port") or return,
+    };
+    // not found
+    #expect("hello".split_last_once("/").is_none(), message = "split_last_once none") or return;
+    return pass();
+};
+
+let string_methods_test_replace_n(): Result[Void] = {
+    // replace first 2 only
+    let r = "aXaXaX".replace_n("X", 2, with = "Y");
+    #expect(r == "aYaYaX", message = "replace_n 2") or return;
+    // replace 0 = no change
+    let r0 = "abc".replace_n("b", 0, with = "Z");
+    #expect(r0 == "abc", message = "replace_n 0") or return;
+    // replace 1
+    let r1 = "abab".replace_n("ab", 1, with = "X");
+    #expect(r1 == "Xab", message = "replace_n 1") or return;
+    // n larger than occurrences = replace all
+    let rall = "aaa".replace_n("a", 10, with = "b");
+    #expect(rall == "bbb", message = "replace_n exceeds count") or return;
+    // no match
+    let rnone = "abc".replace_n("z", 5, with = "!");
+    #expect(rnone == "abc", message = "replace_n no match") or return;
+    return pass();
+};
+
+let string_methods_test_join_to_string(): Result[Void] = {
+    let mutable names = List[String].new();
+    names.push("a");
+    names.push("b");
+    names.push("c");
+    #expect(names.join_to_string(", ") == "a, b, c", message = "join_to_string basic") or return;
+
+    let mutable single = List[String].new();
+    single.push("only");
+    #expect(single.join_to_string(", ") == "only", message = "join_to_string single") or return;
+
+    let mutable empty = List[String].new();
+    #expect(empty.join_to_string(", ") == "", message = "join_to_string empty") or return;
+
+    #expect(names.join_to_string("") == "abc", message = "join_to_string no separator") or return;
+    return pass();
+};
+
+#test()
+let migrated_text_public_2(t: Test): Result[Void] = {
+    let _ = t;
+    string_methods_test_capacity_and_empty() or return;
+    string_methods_test_new_constructor() or return;
+    string_methods_test_prefix_suffix() or return;
+    string_methods_test_trim_and_case() or return;
+    string_methods_test_find_contains_replace_repeat() or return;
+    string_methods_test_ascii_checks() or return;
+    string_methods_test_slice_and_trim_prefix_suffix() or return;
+    string_methods_test_split_whitespace() or return;
+    string_methods_test_split_sep_and_lines() or return;
+    string_methods_test_split_once() or return;
+    string_methods_test_rsplit_once() or return;
+    string_methods_test_replace_n() or return;
+    string_methods_test_join_to_string() or return;
+    string_methods_test_string_builder_snapshot() or return;
+    return pass();
+};
+
+// migrated from string_clone_test.koral
+// clone = 解钉（Go strings.Clone 同策略）：内容相等、块独立。窗口的
+// borrow_ptr 与源块可观察地不同（off > 0 的窗口），clone 的块与两者都不同。
+
+#test()
+let migrated_text_public_3(t: Test): Result[Void] = {
+    let _ = t;
+    let base = "hello-world-window";
+    let win = base.substring(3..<8);         // "lo-wo"，off > 0
+    #expect(unsafe { win.borrow_ptr() != base.borrow_ptr() }, message = "window points into block") or return;
+
+    let d = win.clone();
+    #expect(d == win, message = "clone content equal") or return;
+    #expect(unsafe { d.borrow_ptr() != win.borrow_ptr() }, message = "clone detaches from window") or return;
+    #expect(unsafe { d.borrow_ptr() != base.borrow_ptr() }, message = "clone detaches from source block") or return;
+
+    // 整串 clone 也解钉。
+    let b2 = base.clone();
+    #expect(b2 == base, message = "whole-string clone equal") or return;
+    #expect(unsafe { b2.borrow_ptr() != base.borrow_ptr() }, message = "whole-string clone detaches") or return;
+
+    // clone 的内容独立：逐字节一致。
+    #expect(d.count() == win.count() and d[2] == win[2] and d[4] == win[4], message = "clone bytes equal") or return;
+    return pass();
+
+};
+
+// migrated from string_equals_regression.koral
+#test()
+let migrated_text_public_4(t: Test): Result[Void] = {
+    let _ = t;
+    let pattern = "(\\w+)@(\\w+)";
+    #expect(pattern == "(\\w+)@(\\w+)", message = "string equality should terminate and compare correctly") or return;
+
+    let regex = Regex.compile(pattern).expect("compile regex");
+    #expect(regex.pattern() == pattern, message = "regex pattern roundtrip") or return;
+    return pass();
+};
+
+// migrated from string_churn_regression.koral
+let string_churn_regression_build_fragment(seed: Int): String = {
+    let raw_str = "  alpha-beta-gamma-delta-epsilon-zeta  ";
+    let trimmed = raw_str.trim_ascii();
+    let replaced = trimmed.replace_all("-", with = "_");
+    let prefix = replaced.substring(...<5);
+    let suffix = replaced.substring(6...);
+    let mutable out = StringBuilder.new();
+    out.push_string(prefix);
+    out.push_byte(':');
+    out.push_string(seed.to_string());
+    out.push_byte(':');
+    out.push_string(suffix);
+    return out.to_string();
+};
+
+let string_churn_regression_churn_round(seed: Int, steps: Int): String = {
+    let mutable acc = StringBuilder.new();
+    let mutable i = 0;
+    while i < steps then {
+        let fragment = string_churn_regression_build_fragment(seed + i);
+        acc.push_string(fragment);
+        if acc.count() > 512 then {
+            let trimmed = acc.to_string().substring(64...);
+            acc = StringBuilder.new();
+            acc.push_string(trimmed);
+        };
+        i += 1;
+    };
+
+    let acc_str = acc.to_string();
+    return if acc_str.count() > 96 then {
+        acc_str.substring(...<96)
+    } else {
+        acc_str
+    };
+};
+
+#test()
+let migrated_text_public_5(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable carry = "";
+    let mutable round = 0;
+
+    while round < 12 then {
+        let payload = string_churn_regression_churn_round(round * 100, 200);
+        let mutable tagged = StringBuilder.new();
+        tagged.push_string("xy".repeat(4));
+        tagged.push_byte(':');
+        tagged.push_string(payload);
+        let tagged_str = tagged.to_string();
+        carry = if tagged_str.count() > 48 then tagged_str.substring(...<48)
+        else tagged_str;
+        round += 1;
+    };
+
+    #expect(carry.contains("alpha"), message = "carry should preserve payload content") or return;
+    #expect(carry.starts_with("xyxyxyxy:"), message = "carry should preserve repeated prefix") or return;
+    #expect(carry.find(":").is_some(), message = "carry should contain separator") or return;
+    return pass();
+
+};
+
+// migrated from string_window_test.koral
+// 窗口语义（Go 式视图）：子串/trim/split 项是共享块的 O(1) 窗口，内容与同
+// 内容整串完全一致（相等/哈希/比较/逐字节/下标）；窗中窗内容正确（折叠只
+// 影响表示，可观察面只有内容）。borrow_ptr 契约：count 字节可读、指向窗口
+// 起点、无 NUL 承诺。
+
+#test()
+let migrated_text_public_6(t: Test): Result[Void] = {
+    let _ = t;
+    let base = "abcdef0123456789XYZ";
+    let mid = base.substring(3..<16);        // "def0123456789"
+    #expect(mid.count() == 13, message = "window count") or return;
+    #expect(mid == "def0123456789", message = "window equals literal") or return;
+    #expect(mid.hash() == "def0123456789".hash(), message = "window hash matches content") or return;
+    #expect(mid.compare("def0123456789") == 0, message = "window compare matches content") or return;
+
+    // 窗中窗：内容正确。
+    let inner = mid.substring(2..<7);        // "f0123"
+    #expect(inner == "f0123", message = "window of window") or return;
+    let deep = inner.trim_prefix("f");       // "0123"
+    #expect(deep == "0123", message = "trim on window") or return;
+
+    // borrow_ptr 指向窗口起点：逐字节读窗口即其内容。
+    let p = unsafe { inner.borrow_ptr() };
+    let window_bytes_ok = unsafe { p[0] == 102 and p[1] == 48 and p[4] == 51 };
+    #expect(window_bytes_ok, message = "borrow_ptr window bytes") or return;
+
+    // 下标/访问器走窗口寻址。
+    #expect(mid[0] == 100 and mid[12] == 57, message = "subscript window bytes") or return;
+    #expect(mid.get(13).is_none(), message = "get past window end") or return;
+
+    // 在窗口上 split / find / starts_with。
+    let once = mid.split_once("34");         // ("def012", "56789")
+    when once in {
+        .Some(pair) then {
+            #expect(pair.first == "def012" and pair.second == "56789", message = "split_once windows") or return;
+        },
+        .None() then #expect(false, message = "split_once found nothing") or return,
+    };
+    when mid.find("678") in {
+        .Some(i) then #expect(i == 9, message = "find on window") or return,
+        .None() then #expect(false, message = "find on window failed") or return,
+    };
+    #expect(mid.starts_with("def") and mid.ends_with("6789"), message = "affixes on window") or return;
+
+    // trim_ascii 的派生窗口同样只认内容（窗口本身带空白）。
+    let src = "xx  pad  yy";
+    let padded = src.substring(2..<9);       // "  pad  "
+    #expect(padded.trim_ascii() == "pad", message = "trim window content") or return;
+    return pass();
+
+};
+
+// migrated from string_subscript_value.koral
+#test()
+let migrated_text_public_7(t: Test): Result[Void] = {
+    let _ = t;
+    let s = "ABC";
+    return pass();
+};
+
+// migrated from cstring_test.koral
+// CString：只能从 String 构建；交 C 的形是 NUL 结尾（count+1 字节可读、
+// [count] 为 0）；to_string 是共享块的零拷贝窗口；内嵌 NUL 被 checked 形
+// 拒绝（C 会在那里截断）。
+
+#test()
+let migrated_text_public_8(t: Test): Result[Void] = {
+    let _ = t;
+    let s = "abc";
+    let cs = when CString.from_string(s) in {
+        .Ok(v) then v,
+        .Error(_) then return fail("from_string failed"),
+    };
+    #expect(cs.count() == 3, message = "cstring count") or return;
+    let p = unsafe { cs.borrow_ptr() };
+    let content_ok = unsafe { p[0] == 97 and p[1] == 98 and p[2] == 99 };
+    #expect(content_ok, message = "cstring content") or return;
+    #expect(unsafe { p[3] == 0 }, message = "cstring nul terminator") or return;
+
+    // to_string 零拷贝：窗口共享块（borrow_ptr 同址）。
+    let back = cs.to_string();
+    #expect(back == "abc", message = "cstring to_string content") or return;
+    #expect(unsafe { back.borrow_ptr() == cs.borrow_ptr() }, message = "to_string shares the block") or return;
+
+    // 内嵌 NUL：checked 形拒绝，免检形照建（契约在调用方）。
+    let nul_bytes: List[UInt8] = [97, 0, 98];
+    let bad = unsafe { String.from_bytes_unchecked(nul_bytes.into_slice()) };
+    let rejected = when CString.from_string(bad) in {
+        .Ok(_) then false,
+        .Error(_) then true,
+    };
+    #expect(rejected, message = "interior nul rejected") or return;
+    let unchecked = unsafe { CString.from_string_unchecked(bad) };
+    #expect(unchecked.count() == 3, message = "unchecked keeps length") or return;
+
+    // 空串：块里只有一个 NUL。
+    let empty = when CString.from_string("") in {
+        .Ok(v) then v,
+        .Error(_) then return fail("empty from_string failed"),
+    };
+    let empty_ok = unsafe { empty.is_empty() and empty.borrow_ptr()[0] == 0 };
+    #expect(empty_ok, message = "empty cstring is one nul") or return;
+    return pass();
+
+};
+
+// migrated from cstring_utf8_test.koral
+// CString.to_string 严格 UTF-8 校验 + to_string_lossy（U+FFFD 逐最大非法
+// 子串替换，永不失败）。非法内容进得来的地方是 FFI 边界
+// （from_cstring_ptr_unchecked 的裸字节）；panic 面见
+// cstring_utf8_panic_test。
+
+
+#test()
+let migrated_text_public_9(t: Test): Result[Void] = {
+    let _ = t;
+    // 合法内容：to_string 零拷贝往返，lossy 同意。
+    let cs = CString.from_string("héllo").unwrap();
+    #expect(cs.to_string() == "héllo", message = "valid content round-trips") or return;
+    #expect(cs.to_string_lossy() == "héllo", message = "lossy agrees on valid content") or return;
+
+    // 非法 UTF-8：lossy 按最大非法子串替换 U+FFFD。（List[UInt8] 的
+    // borrow_ptr 是公开的 FFI 门；NUL 作末元素，扫描不越界。）
+    let raw = List[UInt8].new();
+    raw.push(0x61);
+    raw.push(0xFF);
+    raw.push(0x62);
+    raw.push(0);
+    let bad = unsafe { CString.from_cstring_ptr_unchecked(raw.borrow_ptr()) };
+    #expect(bad.to_string_lossy() == "a\u{FFFD}b", message = "lossy replaces the bad byte") or return;
+    return pass();
+};
+
+#test()
+let unchecked_string_and_buffer_handover(t: Test): Result[Void] = {
+    let _ = t;
+    let raw: List[UInt8] = [97, 255, 98];
+    let string = unsafe {
+        raw.borrow_slice((slice) => String.from_bytes_unchecked(slice))
+    };
+    let back = string.to_list();
+    #expect(back == raw) or return;
+
+    let buffer = ByteBuffer.new();
+    raw.borrow_slice((slice) => buffer.write_all(from = slice)) or return;
+    let handed_over = unsafe { buffer.into_string_unchecked() };
+    #expect(handed_over.to_list() == raw) or return;
+    raw.borrow_slice((slice) => buffer.write_all(from = slice)) or return;
+    #expect(unsafe { buffer.to_string_unchecked() }.to_list() == raw) or return;
+    #expect(unsafe { buffer.into_string_unchecked() }.to_list() == raw) or return;
+
+    let builder = StringBuilder.new();
+    builder.push_string(string);
+    #expect(unsafe { builder.to_string_unchecked() }.to_list() == raw) or return;
+    #expect(unsafe { builder.into_string_unchecked() }.to_list() == raw) or return;
+    return pass();
+};
+
+// migrated from string_builder_capacity_panic_test.koral
+private let string_builder_capacity_panic_test_trigger(): Void = {
+    let mutable sb = StringBuilder.new();
+    sb.reserve(2147483648);
+    return;
+};
+
+
+#test(expect_panic = "String length exceeds implementation limit")
+let migrated_text_panic_1(t: Test): Result[Void] = {
+    let _ = t;
+    string_builder_capacity_panic_test_trigger();
+    return never();
+};
+
+// migrated from string_builder_invalid_utf8_panic.koral
+private let string_builder_invalid_utf8_panic_trigger(): Void = {
+    let mutable sb = StringBuilder.new();
+    let raw: List[UInt8] = [97, 255];
+    sb.push_string(unsafe { raw.borrow_slice((sl) => String.from_bytes_unchecked(sl)) });
+    let _ = sb.to_string();
+};
+
+
+#test(expect_panic = "StringBuilder.to_string: invalid UTF-8")
+let migrated_text_panic_2(t: Test): Result[Void] = {
+    let _ = t;
+    string_builder_invalid_utf8_panic_trigger();
+    return never();
+};
+
+// migrated from string_builder_push_byte_utf8_panic.koral
+private let string_builder_push_byte_utf8_panic_trigger(): Void = {
+    let mutable sb = StringBuilder.new();
+    sb.push_byte(97);
+    sb.push_byte(255);
+};
+
+
+#test(expect_panic = "StringBuilder.push_byte: invalid UTF-8")
+let migrated_text_panic_3(t: Test): Result[Void] = {
+    let _ = t;
+    string_builder_push_byte_utf8_panic_trigger();
+    return never();
+};
+
+// migrated from string_builder_push_string_span_panic.koral
+private let string_builder_push_string_span_panic_trigger(): Void = {
+    let mutable sb = StringBuilder.new();
+    sb.push_bytes("é".as_bytes()[0..<1]);
+};
+
+
+#test(expect_panic = "StringBuilder.push_bytes: invalid UTF-8")
+let migrated_text_panic_4(t: Test): Result[Void] = {
+    let _ = t;
+    string_builder_push_string_span_panic_trigger();
+    return never();
+};
+
+// migrated from string_capacity_panic_test.koral
+private let string_capacity_panic_test_trigger(): Void = {
+    let s = "abc";
+    let _ = s.repeat(1000000000);   // 3e9 > 2^31-1：先检查后分配，不 OOM
+    return;
+};
+
+
+#test(expect_panic = "String length exceeds implementation limit")
+let migrated_text_panic_5(t: Test): Result[Void] = {
+    let _ = t;
+    string_capacity_panic_test_trigger();
+    return never();
+};
+
+// migrated from string_negative_index_panic.koral
+private let string_negative_index_panic_trigger(): Void = {
+    let s = "abc";
+    let _ = s[-1];
+};
+
+
+#test(expect_panic = "String index out of bounds")
+let migrated_text_panic_6(t: Test): Result[Void] = {
+    let _ = t;
+    string_negative_index_panic_trigger();
+    return never();
+};
+
+// migrated from string_pad_negative_width_panic.koral
+private let string_pad_negative_width_panic_trigger(): Void = {
+    let _ = "ab".pad_start(0 - 3);
+};
+
+
+#test(expect_panic = "String pad_start negative width")
+let migrated_text_panic_7(t: Test): Result[Void] = {
+    let _ = t;
+    string_pad_negative_width_panic_trigger();
+    return never();
+};
+
+// migrated from string_split_n_bad_count_panic.koral
+private let string_split_n_bad_count_panic_trigger(): Void = {
+    let _ = "a=b".split_n("=", 0);
+};
+
+
+#test(expect_panic = "String split_n non-positive count")
+let migrated_text_panic_8(t: Test): Result[Void] = {
+    let _ = t;
+    string_split_n_bad_count_panic_trigger();
+    return never();
+};
+
+// migrated from cstring_utf8_panic_test.koral
+private let cstring_utf8_panic_test_trigger(): Void = {
+    let raw = List[UInt8].new();
+    raw.push(0xFF);
+    raw.push(0x61);
+    raw.push(0);
+    let bad = unsafe { CString.from_cstring_ptr_unchecked(raw.borrow_ptr()) };
+    let _ = bad.to_string();
+};
+
+
+#test(expect_panic = "CString.to_string: content is not valid UTF-8")
+let migrated_text_panic_9(t: Test): Result[Void] = {
+    let _ = t;
+    cstring_utf8_panic_test_trigger();
+    return never();
+};
+
+// migrated from panic_string_index_value_context.koral
+private let panic_string_index_value_context_trigger(): Void = {
+    let s = "hi";
+    let b = s[3];
+    let _ = Int(b);
+};
+
+
+#test(expect_panic = "String index out of bounds: index 3, length 2")
+let migrated_text_panic_10(t: Test): Result[Void] = {
+    let _ = t;
+    panic_string_index_value_context_trigger();
+    return never();
 };

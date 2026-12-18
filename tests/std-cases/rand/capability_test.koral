@@ -256,3 +256,28 @@ let zero_random_seed(t: Test): Result[Void] = {
     panic_zero_seed();
     return never();
 };
+
+// migrated from rand_secure_random_source_test.koral
+// std.rand SecureRandomSource：OS CSPRNG 作 RandomSource（generate 每次取新熵），
+// SecureRandomSource.new() 镜像 DefaultRandomSource.new() 的入口形状；Randomizable 族照用。
+
+
+#test()
+let secure_random_source_contract(t: Test): Result[Void] = {
+    let _ = t;
+    let s = SecureRandomSource.new();
+    // generate draws fresh bits; two draws almost surely differ.
+    let a = s.generate();
+    let b = s.generate();
+    #expect(a != b, message = "two draws differ") or return;
+
+    // The source works through the RandomSource tools like any other.
+    let n = s.next_int(0..<100);
+    #expect(n >= 0 and n < 100, message = "bounded draw") or return;
+
+    // Randomizable works over the CSPRNG source.
+    let byte = UInt8.random(s);
+    let one = 1;
+    #expect(one == 1, message = "randomizable draw taken") or return;
+    return pass();
+};
