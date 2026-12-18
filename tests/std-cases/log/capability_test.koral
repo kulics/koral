@@ -1,0 +1,172 @@
+using "std" { ... };
+using "std/async" { spawn_parallel_task };
+using "std/io" { ByteBuffer, Writer };
+using "std/json" { JsonValue };
+using "std/log" { ... };
+using "std/testing" { ... };
+using "std/time" { DateTime };
+
+private type unsafe sendable mutable TestLogWriter(
+    private storage: ByteBuffer,
+    private mutable max_chunk: Int,
+    private mutable fail_write: Bool,
+    private mutable fail_flush: Bool,
+);
+
+given TestLogWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        if self.fail_write then {
+            return Result[Int].Error("log write failed");
+        };
+        let count = min(self.max_chunk, from.count());
+        let written = self.storage.write(from = from[0..<count]) or return;
+        return Result[Int].Ok(written);
+    };
+
+    public flush(self): Result[Void] = if self.fail_flush then Result[Void].Error(
+        "log flush failed",
+    ) else self.storage.flush();
+};
+
+private let record(fields: FrozenDict[String, LogValue]): LogRecord =
+    LogRecord(LogLevel.Info(), "launch\n\"", fields, DateTime.epoch());
+
+#test(timeout = 10s)
+let log_canonical_json_lines_encoding(t: Test): Result[Void] = {
+    let _ = t;
+    let storage = ByteBuffer.new();
+    let sink = JsonLineLogSink[TestLogWriter].new(
+        TestLogWriter(storage, 1, false, false),
+    );
+    let fields = Dict[String, LogValue].new();
+    fields.insert("z", LogValue.String("z"));
+    fields.insert("a\"", LogValue.String("雪"));
+    fields.insert("control", LogValue.String("line\n\"\\\u{0001}"));
+    fields.insert("int", LogValue.Int(Int64(0 - 2)));
+    fields.insert("uint", LogValue.UInt(UInt64.max_value()));
+    fields.insert("float", LogValue.Float(1.5));
+    fields.insert("bool", LogValue.Bool(false));
+    fields.insert("null", LogValue.Null());
+    fields.insert("nonfinite", LogValue.Float(Float64.inf()));
+    sink.write(record(fields.to_frozen_dict())).unwrap();
+    #expect(
+        storage.try_to_string().unwrap() ==
+            "{\"event\":\"launch\\n\\\"\",\"fields\":{\"a\\\"\":\"雪\",\"bool\":false,\"control\":\"line\\n\\\"\\\\\\u0001\",\"float\":1.5,\"int\":-2,\"nonfinite\":null,\"null\":null,\"uint\":18446744073709551615,\"z\":\"z\"},\"level\":\"info\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n",
+    ) or return;
+    return pass();
+};
+
+#test()
+let log_level_filtering_is_best_effort(t: Test): Result[Void] = {
+    let _ = t;
+    let storage = ByteBuffer.new();
+    let logger = Logger.new(
+        JsonLineLogSink[TestLogWriter].new(
+            TestLogWriter(storage, 4096, false, false),
+        ),
+        level = LogLevel.Warn(),
+    );
+    #expect(not logger.is_enabled(LogLevel.Trace())) or return;
+    #expect(not logger.is_enabled(LogLevel.Debug())) or return;
+    #expect(not logger.is_enabled(LogLevel.Info())) or return;
+    #expect(logger.is_enabled(LogLevel.Warn())) or return;
+    #expect(logger.is_enabled(LogLevel.Error())) or return;
+    logger.log(LogLevel.Debug(), "hidden", Dict[String, LogValue].new());
+    logger.log(LogLevel.Error(), "visible", Dict[String, LogValue].new());
+    let text = storage.try_to_string().unwrap();
+    #expect(not text.contains("hidden")) or return;
+    #expect(text.contains("{\"event\":\"visible\",\"fields\":{},\"level\":\"error\"")) or return;
+
+    let failure = Logger.new(
+        JsonLineLogSink[TestLogWriter].new(
+            TestLogWriter(ByteBuffer.new(), 4096, true, false),
+        ),
+        level = LogLevel.Warn(),
+    );
+    failure.log(LogLevel.Info(), "must not serialize or write", Dict[String, LogValue].new());
+    failure.log(LogLevel.Warn(), "enabled event reaches sink silently", Dict[String, LogValue].new());
+    #expect(failure.is_enabled(LogLevel.Warn())) or return;
+    Logger.new(StderrLogSink.new()).log(
+        LogLevel.Debug(),
+        "stderr filtered",
+        Dict[String, LogValue].new(),
+    );
+    return pass();
+};
+
+#test(timeout = 30s)
+let log_shared_sink_preserves_complete_records(t: Test): Result[Void] = {
+    let _ = t;
+    let storage = ByteBuffer.new();
+    let logger = Logger.new(
+        JsonLineLogSink[TestLogWriter].new(
+            TestLogWriter(storage, 3, false, false),
+        ),
+        level = LogLevel.Trace(),
+    );
+    let left = spawn_parallel_task(
+        () => {
+            for index in 0..<20 then {
+                let fields = Dict[String, LogValue].new();
+                fields.insert("worker", LogValue.String("left"));
+                fields.insert("sequence", LogValue.Int(Int64(index)));
+                logger.log(LogLevel.Info(), "shared", fields);
+            };
+        },
+    );
+    let right = spawn_parallel_task(
+        () => {
+            for index in 0..<20 then {
+                let fields = Dict[String, LogValue].new();
+                fields.insert("worker", LogValue.String("right"));
+                fields.insert("sequence", LogValue.Int(Int64(index)));
+                logger.log(LogLevel.Info(), "shared", fields);
+            };
+        },
+    );
+    left.wait().unwrap();
+    right.wait().unwrap();
+    let text = storage.try_to_string().unwrap();
+    #expect(text.lines().lazy().count() == 40) or return;
+    for line in text.lines() then {
+        let value = JsonValue.parse(line) or return;
+        #expect(value.get_field("event").unwrap() == JsonValue.String("shared")) or return;
+    };
+    return pass();
+};
+
+#test()
+let log_write_and_flush_failures(t: Test): Result[Void] = {
+    let _ = t;
+    let write_failure = JsonLineLogSink[TestLogWriter].new(
+        TestLogWriter(ByteBuffer.new(), 4096, true, false),
+    ).write(record(Dict[String, LogValue].new().to_frozen_dict()));
+    #expect(write_failure.unwrap_error().message() == "log write failed") or return;
+    let flush_failure = JsonLineLogSink[TestLogWriter].new(
+        TestLogWriter(ByteBuffer.new(), 4096, false, true),
+    ).write(record(Dict[String, LogValue].new().to_frozen_dict()));
+    #expect(flush_failure.unwrap_error().message() == "log flush failed") or return;
+
+    let failing_storage = ByteBuffer.new();
+    let failing = Logger.new(
+        JsonLineLogSink[TestLogWriter].new(
+            TestLogWriter(failing_storage, 4096, true, false),
+        ),
+        level = LogLevel.Info(),
+    );
+    failing.log(LogLevel.Info(), "failed", Dict[String, LogValue].new());
+    #expect(failing_storage.try_to_string().unwrap().is_empty()) or return;
+
+    let flush_storage = ByteBuffer.new();
+    let flush_failing = Logger.new(
+        JsonLineLogSink[TestLogWriter].new(
+            TestLogWriter(flush_storage, 4096, false, true),
+        ),
+        level = LogLevel.Info(),
+    );
+    flush_failing.log(LogLevel.Info(), "flush failed", Dict[String, LogValue].new());
+    #expect(
+        flush_storage.try_to_string().unwrap().contains("\"event\":\"flush failed\""),
+    ) or return;
+    return pass();
+};

@@ -1,0 +1,580 @@
+using "std" { ... };
+using "std/async" { ... };
+using "std/sync" { ... };
+using "std/testing" { ... };
+using "std/time" { ... };
+
+private let closed_channel_receiver(first: Int, second: Int): RecvChannel[Int] = {
+    let channel = make_channel[Int](10);
+    let sender = channel.first;
+    let receiver = channel.second;
+    let producer = spawn_parallel_task(
+        () => {
+            sender.send(first).unwrap();
+            if second >= 0 then {
+                sender.send(second).unwrap();
+            };
+        },
+    );
+    producer.wait().unwrap();
+    return receiver;
+};
+
+#test(timeout = 20s)
+let synchronization_primitives_state(t: Test): Result[Void] = {
+    let _ = t;
+    let gate = LatchGate.new(0);
+    gate.latch(3);
+    let gate_done = AtomicInt.new(0);
+    let threads = List[Thread[Void]].new();
+    for i in 0..<3 then {
+        let _ = i;
+        threads.push(
+            spawn_parallel_task(
+                () => {
+                    gate_done.fetch_add(1);
+                    let _ = gate.unlatch_and_wait();
+                },
+            ),
+        );
+    };
+    let _ = gate.wait();
+    #expect(gate_done.load() == 3) or return;
+    for thread in threads then {
+        thread.wait().unwrap();
+    };
+
+    let semaphore = Semaphore.new(2);
+    let _ = semaphore.acquire();
+    let _ = semaphore.acquire();
+    #expect(not semaphore.try_acquire()) or return;
+    semaphore.release();
+    #expect(semaphore.try_acquire()) or return;
+    semaphore.release();
+    semaphore.release();
+
+    let call_count = AtomicInt.new(0);
+    let lazy_value = Lazy[Int].new(
+        () => {
+            call_count.fetch_add(1);
+            return 42;
+        },
+    );
+    #expect(not lazy_value.is_initialized()) or return;
+    #expect(lazy_value.get() == 42) or return;
+    #expect(lazy_value.is_initialized() and lazy_value.get() == 42) or return;
+    #expect(call_count.load() == 1) or return;
+    return pass();
+};
+
+#test()
+let atomic_integer_and_boolean_operations(t: Test): Result[Void] = {
+    let _ = t;
+    let flag = AtomicBool.new(false);
+    #expect(not flag.load()) or return;
+    flag.store(true);
+    #expect(flag.swap(false)) or return;
+    #expect(flag.compare_exchange(expected = false, desired = true)) or return;
+    #expect(not flag.compare_exchange(expected = false, desired = false)) or return;
+    #expect(flag.load()) or return;
+
+    let integer = AtomicInt.new(10);
+    integer.store(20);
+    #expect(integer.swap(30) == 20 and integer.load() == 30) or return;
+    #expect(integer.compare_exchange(expected = 30, desired = 40)) or return;
+    #expect(not integer.compare_exchange(expected = 99, desired = 50)) or return;
+    #expect(integer.fetch_add(5) == 40 and integer.load() == 45) or return;
+    #expect(integer.fetch_sub(10) == 45 and integer.load() == 35) or return;
+
+    let unsigned = AtomicUInt.new(10);
+    unsigned.store(20);
+    #expect(unsigned.swap(30) == 20 and unsigned.load() == 30) or return;
+    #expect(unsigned.compare_exchange(expected = 30, desired = 40)) or return;
+    #expect(not unsigned.compare_exchange(expected = 99, desired = 50)) or return;
+    #expect(unsigned.fetch_add(5) == 40 and unsigned.load() == 45) or return;
+    #expect(unsigned.fetch_sub(10) == 45 and unsigned.load() == 35) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let mutex_contention_and_condition_variables(t: Test): Result[Void] = {
+    let _ = t;
+    let mutex = Mutex.new();
+    mutex.lock();
+    let held_result = AtomicBool.new(false);
+    let contender = spawn_parallel_task(
+        () => {
+            let acquired = mutex.try_lock();
+            if acquired then {
+                mutex.unlock();
+            };
+            held_result.store(acquired);
+        },
+    );
+    contender.wait().unwrap();
+    mutex.unlock();
+    #expect(not held_result.load()) or return;
+    #expect(mutex.try_lock()) or return;
+    mutex.unlock();
+
+    let counter_mutex = Mutex.new();
+    let counter = AtomicInt.new(0);
+    let threads = List[Thread[Void]].new();
+    for i in 0..<10 then {
+        let _ = i;
+        threads.push(
+            spawn_parallel_task(
+                () => {
+                    for j in 0..<1000 then {
+                        let _ = j;
+                        counter_mutex.lock();
+                        counter.store(counter.load() + 1);
+                        counter_mutex.unlock();
+                    };
+                },
+            ),
+        );
+    };
+    for thread in threads then {
+        thread.wait().unwrap();
+    };
+    #expect(counter.load() == 10000) or return;
+
+    let cond_mutex = Mutex.new();
+    let condvar = cond_mutex.new_condvar();
+    let ready = AtomicBool.new(false);
+    let waiter_ready = AtomicBool.new(false);
+    let waiter = spawn_parallel_task(
+        () => {
+            cond_mutex.lock();
+            waiter_ready.store(true);
+            while not ready.load() then {
+                let _ = condvar.wait();
+            };
+            cond_mutex.unlock();
+        },
+    );
+    while not waiter_ready.load() then {
+        let _ = sleep(1ms);
+    };
+    cond_mutex.lock();
+    ready.store(true);
+    condvar.notify();
+    cond_mutex.unlock();
+    waiter.wait().unwrap();
+
+    let all_mutex = Mutex.new();
+    let all_condvar = all_mutex.new_condvar();
+    let all_ready = AtomicBool.new(false);
+    let entered = AtomicInt.new(0);
+    let completed = AtomicInt.new(0);
+    let waiters = List[Thread[Void]].new();
+    for i in 0..<3 then {
+        let _ = i;
+        waiters.push(
+            spawn_parallel_task(
+                () => {
+                    all_mutex.lock();
+                    entered.fetch_add(1);
+                    while not all_ready.load() then {
+                        let _ = all_condvar.wait();
+                    };
+                    completed.fetch_add(1);
+                    all_mutex.unlock();
+                },
+            ),
+        );
+    };
+    while entered.load() < 3 then {
+        let _ = sleep(1ms);
+    };
+    all_mutex.lock();
+    all_ready.store(true);
+    all_condvar.notify_all();
+    all_mutex.unlock();
+    for thread in waiters then {
+        thread.wait().unwrap();
+    };
+    #expect(completed.load() == 3) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let mutex_timed_waits(t: Test): Result[Void] = {
+    let _ = t;
+    let mutex = Mutex.new();
+    let condvar = mutex.new_condvar();
+    mutex.lock();
+    let zero_start = MonoTime.now();
+    #expect(not condvar.try_wait(timeout = 0ms).unwrap()) or return;
+    #expect(zero_start.elapsed().as_milliseconds() < 100) or return;
+    mutex.unlock();
+
+    mutex.lock();
+    let wait_start = MonoTime.now();
+    #expect(not condvar.try_wait(timeout = 50ms).unwrap()) or return;
+    #expect(wait_start.elapsed().as_milliseconds() >= 30) or return;
+    mutex.unlock();
+
+    let signal = AtomicBool.new(false);
+    let ready = AtomicBool.new(false);
+    let woken = AtomicBool.new(false);
+    let satisfied = AtomicBool.new(false);
+    let waiter = spawn_parallel_task(
+        () => {
+            mutex.lock();
+            ready.store(true);
+            let deadline = MonoTime.now().add(2s);
+            while not signal.load() then {
+                let remaining = MonoTime.now().until(deadline);
+                if remaining.as_milliseconds() <= 0 then {
+                    break;
+                };
+                if condvar.try_wait(timeout = remaining).unwrap() then {
+                    woken.store(true);
+                };
+            };
+            satisfied.store(signal.load());
+            mutex.unlock();
+        },
+    );
+    while not ready.load() then {
+        let _ = sleep(1ms);
+    };
+    mutex.lock();
+    signal.store(true);
+    condvar.notify();
+    mutex.unlock();
+    waiter.wait().unwrap();
+    #expect(satisfied.load() and woken.load()) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let shared_mutex_concurrency_and_condvar(t: Test): Result[Void] = {
+    let _ = t;
+    let mutex = SharedMutex.new();
+    mutex.lock();
+    mutex.unlock();
+    mutex.lock_shared();
+    mutex.unlock_shared();
+    #expect(mutex.try_lock()) or return;
+    mutex.unlock();
+    #expect(mutex.try_lock_shared()) or return;
+    mutex.unlock_shared();
+
+    let shared_count = AtomicInt.new(0);
+    let release = AtomicBool.new(false);
+    let holders = List[Thread[Void]].new();
+    for i in 0..<5 then {
+        let _ = i;
+        holders.push(
+            spawn_parallel_task(
+                () => {
+                    mutex.lock_shared();
+                    shared_count.fetch_add(1);
+                    while not release.load() then {
+                        let _ = sleep(5ms);
+                    };
+                    mutex.unlock_shared();
+                },
+            ),
+        );
+    };
+    while shared_count.load() < 5 then {
+        let _ = sleep(5ms);
+    };
+    release.store(true);
+    for holder in holders then {
+        holder.wait().unwrap();
+    };
+    #expect(shared_count.load() == 5) or return;
+
+    let cond_mutex = SharedMutex.new();
+    let condvar = cond_mutex.new_condvar();
+    let ready = AtomicBool.new(false);
+    let waiter_ready = AtomicBool.new(false);
+    let done = AtomicBool.new(false);
+    let waiter = spawn_parallel_task(
+        () => {
+            cond_mutex.lock();
+            waiter_ready.store(true);
+            while not ready.load() then {
+                let _ = condvar.wait();
+            };
+            done.store(true);
+            cond_mutex.unlock();
+        },
+    );
+    while not waiter_ready.load() then {
+        let _ = sleep(1ms);
+    };
+    cond_mutex.lock();
+    ready.store(true);
+    condvar.notify();
+    cond_mutex.unlock();
+    waiter.wait().unwrap();
+    #expect(done.load()) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let shared_mutex_timed_waits(t: Test): Result[Void] = {
+    let _ = t;
+    let mutex = SharedMutex.new();
+    let condvar = mutex.new_condvar();
+    mutex.lock();
+    #expect(not condvar.try_wait(timeout = 0ms).unwrap()) or return;
+    mutex.unlock();
+
+    mutex.lock();
+    let wait_start = MonoTime.now();
+    #expect(not condvar.try_wait(timeout = 50ms).unwrap()) or return;
+    #expect(wait_start.elapsed().as_milliseconds() >= 30) or return;
+    mutex.unlock();
+
+    let signal = AtomicBool.new(false);
+    let ready = AtomicBool.new(false);
+    let woken = AtomicBool.new(false);
+    let satisfied = AtomicBool.new(false);
+    let waiter = spawn_parallel_task(
+        () => {
+            mutex.lock();
+            ready.store(true);
+            let deadline = MonoTime.now().add(2s);
+            while not signal.load() then {
+                let remaining = MonoTime.now().until(deadline);
+                if remaining.as_milliseconds() <= 0 then {
+                    break;
+                };
+                if condvar.try_wait(timeout = remaining).unwrap() then {
+                    woken.store(true);
+                };
+            };
+            satisfied.store(signal.load());
+            mutex.unlock();
+        },
+    );
+    while not ready.load() then {
+        let _ = sleep(1ms);
+    };
+    mutex.lock();
+    signal.store(true);
+    condvar.notify();
+    mutex.unlock();
+    waiter.wait().unwrap();
+    #expect(satisfied.load() and woken.load()) or return;
+    return pass();
+};
+
+#test(timeout = 60s)
+let atomic_cell_operations_and_contention(t: Test): Result[Void] = {
+    let _ = t;
+    let cell = AtomicCell[Int].new(1);
+    #expect(cell.get() == 1) or return;
+    cell.set(2);
+    #expect(cell.get() == 2) or return;
+    #expect(cell.swap(5) == 2 and cell.get() == 5) or return;
+    #expect(cell.update_and_get((value: Int): Int => value + 6) == 11) or return;
+    #expect(cell.get() == 11) or return;
+    #expect(cell.compare_exchange(expected = 11, desired = 20)) or return;
+    #expect(not cell.compare_exchange(expected = 11, desired = 30)) or return;
+    #expect(cell.get() == 20) or return;
+
+    let readable = AtomicCell[Int].new(1);
+    #expect(
+        readable.update_and_get((value: Int): Int => value + readable.get()) == 2,
+    ) or return;
+    #expect(readable.get() == 2) or return;
+
+    let counter = AtomicCell[Int].new(0);
+    let threads = List[Thread[Void]].new();
+    for i in 0..<8 then {
+        let _ = i;
+        threads.push(
+            spawn_parallel_task(
+                () => {
+                    for j in 0..<50000 then {
+                        let _ = j;
+                        counter.update_and_get((value: Int): Int => value + 1);
+                    };
+                },
+            ),
+        );
+    };
+    for thread in threads then {
+        thread.wait().unwrap();
+    };
+    #expect(counter.get() == 400000) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let channel_fifo_close_and_nonblocking_state(t: Test): Result[Void] = {
+    let _ = t;
+    let first = make_channel[Int](10);
+    first.first.send(42).unwrap();
+    first.first.send(100).unwrap();
+    #expect(first.second.recv().unwrap() == 42) or return;
+    #expect(first.second.recv().unwrap() == 100) or return;
+
+    let closed = closed_channel_receiver(1, 2);
+    #expect(closed.try_recv().unwrap().unwrap() == 1) or return;
+    #expect(closed.try_recv().unwrap().unwrap() == 2) or return;
+    #expect(closed.recv().is_error()) or return;
+
+    let nonblocking = make_channel[Int](2);
+    #expect(nonblocking.second.try_recv().unwrap().is_none()) or return;
+    #expect(nonblocking.first.try_send(10).unwrap()) or return;
+    #expect(nonblocking.first.try_send(20).unwrap()) or return;
+    #expect(not nonblocking.first.try_send(30).unwrap()) or return;
+    #expect(nonblocking.second.try_recv().unwrap() == Option[Int].Some(10)) or return;
+    #expect(nonblocking.second.try_recv().unwrap() == Option[Int].Some(20)) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let channel_timeout_and_rendezvous(t: Test): Result[Void] = {
+    let _ = t;
+    let queued = make_channel[Int](4);
+    #expect(queued.second.try_recv(timeout = 50ms).unwrap().is_none()) or return;
+    queued.first.send(7).unwrap();
+    #expect(
+        queued.second.try_recv(timeout = 2s).unwrap() == Option[Int].Some(7),
+    ) or return;
+
+    let full = make_channel[Int](1);
+    full.first.send(1).unwrap();
+    #expect(not full.first.try_send(2, timeout = 50ms).unwrap()) or return;
+    #expect(full.second.recv().unwrap() == 1) or return;
+    #expect(full.second.try_recv().unwrap().is_none()) or return;
+    #expect(full.first.try_send(3, timeout = 2s).unwrap()) or return;
+    #expect(full.second.recv().unwrap() == 3) or return;
+
+    let rendezvous = make_channel[Int](0);
+    let receiver_got_value = AtomicBool.new(false);
+    let receiver = spawn_parallel_task(
+        () => {
+            let _ = sleep(30ms);
+            receiver_got_value.store(rendezvous.second.recv().unwrap() == 42);
+        },
+    );
+    #expect(rendezvous.first.try_send(42, timeout = 5s).unwrap()) or return;
+    receiver.wait().unwrap();
+    #expect(receiver_got_value.load()) or return;
+
+    let no_receiver = make_channel[Int](0);
+    #expect(not no_receiver.first.try_send(5, timeout = 50ms).unwrap()) or return;
+    #expect(no_receiver.second.try_recv().unwrap().is_none()) or return;
+    #expect(no_receiver.second.try_recv(timeout = 0ms).unwrap().is_none()) or return;
+
+    let polled = make_channel[Int](1);
+    #expect(polled.first.try_send(6, timeout = 0ms).unwrap()) or return;
+    #expect(polled.second.try_recv(timeout = 0ms).unwrap() == Option[Int].Some(6)) or return;
+
+    let closed = closed_channel_receiver(1, 0 - 1);
+    #expect(closed.try_recv(timeout = 5s).unwrap() == Option[Int].Some(1)) or return;
+    #expect(closed.try_recv(timeout = 5s).is_error()) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let channel_multiproducer_multiconsumer(t: Test): Result[Void] = {
+    let _ = t;
+    let channel = make_channel[Int](100);
+    let total_sum = AtomicInt.new(0);
+    let message_count = AtomicInt.new(0);
+    let producers = List[Thread[Void]].new();
+    for producer_index in 0..<3 then {
+        let _ = producer_index;
+        producers.push(
+            spawn_parallel_task(
+                () => {
+                    for value in 0..<10 then {
+                        channel.first.send(value).unwrap();
+                    };
+                },
+            ),
+        );
+    };
+    let consumers = List[Thread[Void]].new();
+    for consumer_index in 0..<2 then {
+        let _ = consumer_index;
+        consumers.push(
+            spawn_parallel_task(
+                () => {
+                    while message_count.load() < 30 then {
+                        when channel.second.try_recv() in {
+                            .Ok(option) then when option in {
+                                .Some(value) then {
+                                    total_sum.fetch_add(value);
+                                    message_count.fetch_add(1);
+                                },
+                                .None() then yield_thread(),
+                            },
+                            .Error(_) then break,
+                        };
+                    };
+                },
+            ),
+        );
+    };
+    for producer in producers then {
+        producer.wait().unwrap();
+    };
+    for consumer in consumers then {
+        consumer.wait().unwrap();
+    };
+    #expect(message_count.load() == 30 and total_sum.load() == 135) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let task_result_replay_wait_and_run(t: Test): Result[Void] = {
+    let _ = t;
+    let parallel = Task.parallel(() => 42).spawn();
+    #expect(parallel.wait().unwrap() == 42) or return;
+    #expect(parallel.wait().unwrap() == 42) or return;
+    #expect(parallel.try_wait().unwrap() == Option[Int].Some(42)) or return;
+
+    let concurrent = Task.concurrent(() => "concurrent-result").spawn();
+    #expect(concurrent.wait().unwrap() == "concurrent-result") or return;
+    let fallible = Task.parallel(() => Result[Int].Ok(7)).spawn();
+    #expect(fallible.wait().flatten().unwrap() == 7) or return;
+
+    let delayed = Task.parallel(() => {
+        let _ = sleep(80ms);
+        return 9;
+    }).spawn();
+    #expect(delayed.try_wait(timeout = 0ms).unwrap().is_none()) or return;
+    #expect(delayed.try_wait(timeout = 2s).unwrap() == Option[Int].Some(9)) or return;
+    #expect(delayed.wait().unwrap() == 9) or return;
+
+    let shared = Task.parallel(() => {
+        let _ = sleep(50ms);
+        return 13;
+    }).spawn();
+    let observed = AtomicInt.new(0);
+    let waiters = List[Thread[Void]].new();
+    for i in 0..<8 then {
+        let _ = i;
+        let waiter = shared;
+        waiters.push(
+            spawn_parallel_task(
+                () => {
+                    if waiter.wait().unwrap() == 13 then {
+                        observed.fetch_add(1);
+                    };
+                },
+            ),
+        );
+    };
+    for waiter in waiters then {
+        waiter.wait().unwrap();
+    };
+    #expect(observed.load() == 8 and shared.wait().unwrap() == 13) or return;
+    #expect(Task.parallel(() => 21).run().unwrap() == 21) or return;
+    #expect(run_parallel_task(() => 34).unwrap() == 34) or return;
+    #expect(run_concurrent_task(() => 55).unwrap() == 55) or return;
+    return pass();
+};
