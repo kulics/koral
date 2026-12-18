@@ -1032,6 +1032,41 @@ for compiler_name in seed bootstrap; do
     -o "$out_dir/relative-path" \
     > "$out_dir/relative-path.out" 2> "$out_dir/relative-path.err"
 
+  "$compiler" test tests/testing-cases/expected_outcomes.koral \
+    --std-config std/koral.json \
+    --verbose \
+    -o "$out_dir/expected-outcomes" \
+    > "$out_dir/expected-outcomes.out" 2> "$out_dir/expected-outcomes.err"
+  grep -q 'PASS expected_outcomes/after_terminating_tests' "$out_dir/expected-outcomes.out"
+  grep -q '3/3 test processes passed' "$out_dir/expected-outcomes.out"
+
+  if "$compiler" test tests/testing-cases/timeout.koral \
+      --std-config std/koral.json \
+      -o "$out_dir/timeout" \
+      > "$out_dir/timeout.out" 2> "$out_dir/timeout.err"; then
+    echo "testing pin failed: timeout unexpectedly passed ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q 'FAIL timeout/times_out: timed out' "$out_dir/timeout.err"
+
+  if "$compiler" test tests/testing-cases/panic_mismatch.koral \
+      --std-config std/koral.json \
+      -o "$out_dir/panic-mismatch" \
+      > "$out_dir/panic-mismatch.out" 2> "$out_dir/panic-mismatch.err"; then
+    echo "testing pin failed: panic message mismatch unexpectedly passed ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q "panic message mismatch: expected 'the requested message'" "$out_dir/panic-mismatch.err"
+
+  if "$compiler" test tests/testing-cases/bad_test_metadata.koral \
+      --std-config std/koral.json \
+      -o "$out_dir/bad-test-metadata" \
+      > "$out_dir/bad-test-metadata.out" 2> "$out_dir/bad-test-metadata.err"; then
+    echo "testing pin failed: invalid test metadata unexpectedly compiled ($compiler_name)" >&2
+    exit 1
+  fi
+  grep -q 'expect_panic message cannot be empty' "$out_dir/bad-test-metadata.err"
+
   if "$compiler" test tests/testing-cases/cleanup_failure.koral \
       --std-config std/koral.json \
       -o "$out_dir/cleanup-failure" \
@@ -1128,6 +1163,15 @@ done
 cmp "$TEST_OUT/seed/basic.out" "$TEST_OUT/bootstrap/basic.out"
 cmp "$TEST_OUT/seed/basic-list.out" "$TEST_OUT/bootstrap/basic-list.out"
 cmp "$TEST_OUT/seed/std-testing.out" "$TEST_OUT/bootstrap/std-testing.out"
+cmp "$TEST_OUT/seed/expected-outcomes.out" "$TEST_OUT/bootstrap/expected-outcomes.out"
 echo "std/testing dual-compiler matrix OK"
+
+say "std capability tests: single pass"
+"$BOOTSTRAP" test \
+  tests/std-cases/capability_test.koral \
+  --std-config std/koral.json \
+  --verbose \
+  -o "$TEST_OUT/std-capability"
+echo "std capability tests OK"
 
 say "ALL GREEN"

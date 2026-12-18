@@ -4,7 +4,7 @@ public func printAST(_ node: ASTNode) {
 
   func printGlobalNode(_ node: GlobalNode) {
     switch node {
-    case .testDeclaration(let declaration, let explicitAccess, let modifiers, _):
+    case .testDeclaration(let declaration, let explicitAccess, let modifiers, _, _):
       print("\(indent)TestDeclaration:")
       if let explicitAccess {
         print("\(indent)  Access: \(explicitAccess)")

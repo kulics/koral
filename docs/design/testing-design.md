@@ -1,8 +1,9 @@
 # Koral 测试能力
 
-> **Status**：Implemented · 2026-12-10
-> **范围**：测试声明、测试断言、测试上下文、顺序测试 runner、CLI 与双编译器契约。
-> **非范围**：golden/snapshot、property test、benchmark、并行测试、timeout、自动
+> **Status**：Implemented · 2026-12-18
+> **范围**：测试声明、测试断言、测试上下文、顺序测试 runner、进程结果、timeout、
+> CLI 与双编译器契约。
+> **非范围**：golden/snapshot、property test、benchmark、并行测试、自动
 > `*_test.koral` 发现。
 > **对应正本**：[`std-capability-design.md`](std-capability-design.md) 的 P0.3。
 > **相关约定**：API 命名见 [`std-api-design.md`](std-api-design.md)，模块与 import
@@ -17,7 +18,7 @@ Koral 首版测试能力由五层组成：
 1. `#test` 声明一个顶层测试函数；
 2. `#if test` 保留只在测试构建中需要的 helper、fixture 和 import；
 3. `#expect` 在失败时生成带源码位置的类型化 `Result[Void]`；
-4. `std/testing` 提供 `Test` 上下文以及 pass/fail/skip；
+4. `std/testing` 提供 `Test` 上下文以及 pass/fail/skip/never；
 5. `koralc test` 与 `koral test` 发现、编译、运行和报告测试。
 
 首版采用显式测试上下文和 `Result` 流程。断言不 panic；测试函数返回 `Result[Void]`，
@@ -47,13 +48,13 @@ sample 的领域逻辑。
 4. **源码位置可稳定诊断。** `#expect` 的失败自动携带文件、行和列。
 5. **fixture 生命周期局部可见。** cleanup 是当前测试拥有的 LIFO 行为，不引入全局
    setup/teardown。
-6. **默认快速失败，可选 panic 隔离。** 默认单进程运行；`--isolate` 才为每个
-   顶层测试启动独立进程。
+6. **默认快速失败，终止型预期自动隔离。** 默认单进程运行；expected panic、
+   expected exit 和 timeout 自动为每个相关顶层测试启动独立进程。
 
 ## 非目标
 
 - 不在首版加入 golden/snapshot、property test、seed/replay、benchmark 或 `#benchmark`；
-- 不引入 parallel test、timeout、deadline 或自动 cancellation；
+- 不引入 parallel test；timeout 是 top-level 壁钟上限，不提供 cancellation API；
 - 不自动扫描或注册 `*_test.koral`；
 - 不为测试引入独立 package、manifest 字段或第二套 module 规则；
 - 不把 `std/testing` 加入 root prelude；
@@ -73,6 +74,18 @@ sample 的领域逻辑。
     return pass();
 };
 ```
+
+可选 metadata 只接受 literal：
+
+```koral
+#test(timeout = 5s)
+#test(expect_panic = "non-empty expected message")
+#test(expect_exit = 23)
+```
+
+`expect_panic` 和 `expect_exit` 互斥；预期终止型测试和正 timeout 自动使用
+独立进程。`never(): Result[Void]` 表示控制流不应运行到当前位置，如果运行到则
+返回 `TestUnreachable` failure。
 
 声明必须同时满足：
 
@@ -305,8 +318,9 @@ return pass();
 5. 输出 pass/fail/skip；
 6. 将进程结果返回父 runner。
 
-默认模式下 panic 直接终止测试进程，runner 不恢复或继续。`--isolate` 时每个顶层测试
-使用独立进程，父 runner 可继续报告其它测试。子测试始终在所属顶层测试进程内执行。
+普通模式下意外 panic 直接终止共享测试进程，runner 不在进程内恢复。预期
+panic/exit 或正 timeout 自动使用独立进程，并由 parent protocol 判定；`--isolate`
+为每个顶层测试强制使用独立进程。子测试始终在所属顶层测试进程内执行。
 测试进程的工作目录是目标模块入口文件目录。
 
 ### 输出
@@ -324,7 +338,7 @@ return pass();
 | 退出码 | 含义 |
 |---:|---|
 | 0 | 全部通过；只包含 pass/skip |
-| 1 | 至少一个测试 fail/panic |
+| 1 | 至少一个测试 fail/panic、unexpected exit 或 timeout |
 | 2 | CLI、manifest、编译或 runner setup 错误 |
 
 ## CLI

@@ -1,9 +1,10 @@
 # testing implementation
 
-> **Status**：P0 首版已实现 · 2026-12-10
+> **Status**：P1 进程结果支持已实现 · 2026-12-18
 > **对应设计**：[testing-design.md](../design/testing-design.md)
 > **当前范围**：`#test`、`#if test`、`#expect`、`std/testing`、
-> `koralc test` / `koral test`、isolated top-level tests 与 sample 迁移。
+> `koralc test` / `koral test`、isolated top-level tests、panic/exit/timeout
+> outcome 与 standard-library 迁移。
 
 ## 摘要
 
@@ -17,15 +18,17 @@ cleanup、subtest 与 temporary directory。
 
 Swift compiler 和 self-hosted compiler 都实现：
 
-- `#test let ...`；
+- `#test let ...`、`#test(timeout = 5s)`；
+- `#test(expect_panic = "message")`、`#test(expect_exit = 7)`；
 - `#if test`；
 - `#expect(condition, message = ...)`。
 
 普通构建在进入 sema 前移除 `#test`；未选中的 `#if test` 分支只做语法解析。
 `#expect` 只对当前测试根模块合法，imported dependency 保持 ordinary context。
 
-Swift side 保留 `testDeclaration` / `expectExpression` AST 节点；self-hosted side
-在 private build-condition item 中保留 test marker，进入 normal declaration pipeline。
+Swift side 保留 `testDeclaration` / `TestMetadata` / `expectExpression` AST 节点；
+self-hosted side 在 private build-condition item 中保留 test marker 和 metadata，
+进入 normal declaration pipeline。
 两侧都把结果收口到 `std/testing.__expect`。
 
 ## 2. 声明验证
@@ -37,6 +40,9 @@ test build 要求：
 - 顶层 function；
 - 恰好一个 `std/testing.Test` 参数；
 - `Result[Void]` 返回；
+- metadata 只接受 compiler 可直接读取的 literal；
+- `expect_panic` 必须是非空 string 且不能与 `expect_exit` 共存；
+- `timeout` 必须是非负 duration literal，`expect_exit` 必须位于 0..255；
 - 无 generic、unsafe、access modifier、foreign、intrinsic 或 mutable；
 - 名字不能是 `main`。
 
@@ -63,9 +69,11 @@ Koral 把源码位置作为编译期事实注入；没有 runtime stack walk，�
 
 - `TestFailure`：#expect 的 file/line/column/detail，或 `fail` 的纯 message；
 - `TestSkipped`：runner 可机器区分的 skip control。
+- `TestUnreachable`：`never()` 返回的 ordinary failure。
 
-`pass` / `fail` / `skip` 都返回 `Result[Void]`。runner 不通过 Error message 判断
-skip，而是对 `Error` trait object 做类型匹配。
+`pass` / `fail` / `skip` / `never` 都返回 `Result[Void]`。runner 不通过 Error
+message 判断 skip，而是对 `Error` trait object 做类型匹配。`never()` 不终止
+进程，也不改写 return analysis；意外执行时只返回明确的 test failure。
 
 ## 5. Test context
 
@@ -90,12 +98,27 @@ compiler 为 test root 合成一个 compiler-owned main。production `main` 在 
 不进入 codegen root。
 
 合成 main 为每个顶层 `#test` 分配稳定 index，并通过
-`__koral_run_test_entry(name, body, verbose)` 调用 protected std helper。
+`__koral_run_test_entry(name, body, verbose, result_path)` 调用 protected std helper。
+`result_path` 为空时保持原 shared-process 协议。
 默认模式一次运行全部已选测试：
 
 - 一个测试 panic 直接终止测试进程，runner 不处理并退出；
 - `--isolate` 时逐个 index 启动独立进程并继续报告其它 top-level tests；
+- `expect_panic`、`expect_exit` 或正 `timeout` 自动让该 suite 使用 child process；
 - subtests 在同一个 top-level process 内运行。
+
+Child 在 protocol file 中写 `START`，正常路径覆盖为 `PASS`、`SKIP` 或 `FAIL`。
+runtime 的 Koral/C panic hooks 把消息覆盖为 `PANIC`。Parent 结合 protocol 与
+process status 判断：
+
+- `START` + 指定 exit code = 预期 `expect_exit`；
+- `PANIC` + 包含指定消息 = 预期 `expect_panic`；
+- deadline 到期 = timeout failure；
+- normal test 只接受 `PASS` / `SKIP`。
+
+Protocol 与临时目录位于同一个 parent-owned directory。`Test.temp_dir` 在 isolated
+child 中以此目录为根；normal cleanup 仍由 child 的 LIFO action 负责，panic、exit、
+signal、timeout 后由 parent 整目录回收。
 
 测试进程的工作目录自动设置为目标模块入口文件所在目录；bare file 使用测试文件目录。
 
@@ -127,10 +150,10 @@ Swift compiler 与 self-hosted compiler 都在 reachability 中保留 test roots
 否决。普通函数无法可靠注入调用点 file/line/column，也不能让忽略 Result 成为
 compile-time error。
 
-### 必须隔离每个 panic-unsafe 测试
+### 必须手动隔离每个 panic-unsafe 测试
 
-否决。默认 runner 使用单进程快速失败；Koral panic 不能恢复时直接退出。需要 panic
-之后继续报告时调用方可显式使用 `--isolate`。
+否决。预期 panic/exit/timeout 自动隔离。普通未预期 panic 仍保留 shared-process
+快速失败语义；需要所有意外 panic 后继续报告时才使用全局 `--isolate`。
 
 ### 自动发现 `*_test.koral`
 
@@ -148,7 +171,9 @@ compile-time error。
 
 - `std/testing` self-tests；
 - `basic`、failure、skip、cleanup failure、panic isolation；
+- expected panic/exit、panic message mismatch、timeout、invalid metadata；
 - invalid #test signature、production #expect、discarded Result；
+- standard-library capability test module 只执行一次，不参与多编译器重复；
 - `cat`、`sha256sum`、`grep`、`grep-j` migrated suites；
 - `--list` 与 verbose output；
 - 两编译器 stdout byte-for-byte comparison。

@@ -1,9 +1,21 @@
 using "std" { ... };
-using "std/os" { Path, create_temp_dir, path_exists, remove_dir_all };
+using "std/os" {
+    Path,
+    ToPath,
+    create_temp_dir,
+    path_exists,
+    remove_dir_all,
+    write_text_file,
+};
 
 #if test then {
     using "./testing_test.koral";
 };
+
+private let unsafe foreign __koral_test_set_result_path(
+    path: *UInt8,
+    length: UInt,
+): Void;
 
 /// A failed `#expect` with the source location of the expectation.
 public type sendable TestFailure(
@@ -68,6 +80,17 @@ given TestSkipped: Error {
     public source(self): Option[Error] = Option[Error].None();
 };
 
+/// A test reached a path that the author declared unreachable.
+public type sendable TestUnreachable();
+
+given TestUnreachable: Error {
+    /// State explicitly that the supposedly terminating path returned.
+    public message(self): String = "test reached unreachable code";
+
+    /// An unreachable test path is a root test failure.
+    public source(self): Option[Error] = Option[Error].None();
+};
+
 private type mutable TestState(
     name: String,
     mutable logs: List[String],
@@ -76,6 +99,7 @@ private type mutable TestState(
     mutable verbose_mode: Bool,
     mutable cleanup_running: Bool,
     mutable cleanup_registration_failure: Option[String],
+    protocol_root: Option[Path],
 );
 
 /// Per-test context supplied to a `#test` function.
@@ -178,7 +202,25 @@ private let report_outcome(test: Test, outcome: TestOutcome): Bool = {
     }
 };
 
-private let make_test(name: String, verbose: Bool): Test = Test(
+private let record_test_outcome(path: String, outcome: TestOutcome): Bool = {
+    if path.is_empty() then {
+        return true;
+    };
+    let record = when outcome in {
+        .Pass() then "PASS\n",
+        .Skip(reason) then "SKIP\n" + reason,
+        .Fail(reason) then "FAIL\n" + reason,
+    };
+    return when write_text_file(path.to_path(), content = record) in {
+        .Ok(_) then true,
+        .Error(error) then {
+            eprintln("FAIL test protocol: " + error.message());
+            false
+        },
+    };
+};
+
+private let make_test(name: String, verbose: Bool, protocol_root: Option[Path]): Test = Test(
     TestState(
         name,
         List[String].new(),
@@ -187,6 +229,7 @@ private let make_test(name: String, verbose: Bool): Test = Test(
         verbose,
         false,
         Option[String].None(),
+        protocol_root,
     ),
 );
 
@@ -195,10 +238,35 @@ protected let __koral_run_test_entry(
     name: String,
     body: (Test) -> Result[Void],
     verbose: Bool,
+    result_path: String,
 ): Bool = {
-    let test = make_test(name, verbose);
+    if not result_path.is_empty() then {
+        unsafe {
+            __koral_test_set_result_path(
+                result_path.borrow_ptr(),
+                UInt(result_path.count()),
+            );
+        };
+        when write_text_file(result_path.to_path(), content = "START\n") in {
+            .Ok(_) then {},
+            .Error(error) then {
+                eprintln("FAIL \(name): test protocol setup failed: " + error.message());
+                return false;
+            },
+        };
+    };
+    let test = make_test(
+        name,
+        verbose,
+        if result_path.is_empty() then Option[Path].None()
+        else Option[Path].Some(result_path.to_path().dir_name()),
+    );
     let result = body(test);
-    return report_outcome(test, classify_result(test, result));
+    let outcome = classify_result(test, result);
+    if not record_test_outcome(result_path, outcome) then {
+        return false;
+    };
+    return report_outcome(test, outcome);
 };
 
 /// Compiler-facing lowering target for `#expect`.
@@ -368,6 +436,9 @@ public let pass(): Result[Void] = Result[Void].Ok({});
 public let fail(message: String): Result[Void] =
     Result[Void].Error(TestFailure("", 0, 0, message));
 
+/// Return an explicit failure for a supposedly unreachable path.
+public let never(): Result[Void] = Result[Void].Error(TestUnreachable());
+
 /// Mark the current test as skipped.
 public let skip(reason: String): Result[Void] = Result[Void].Error(TestSkipped(reason));
 
@@ -383,7 +454,11 @@ given Test {
 
     /// Run one named subtest. A failed subtest also fails its parent.
     public run(self, name: String, body: (Test) -> Result[Void]): Bool = {
-        let child = make_test(self.state.name + "/" + name, self.state.verbose_mode);
+        let child = make_test(
+            self.state.name + "/" + name,
+            self.state.verbose_mode,
+            self.state.protocol_root,
+        );
         let result = body(child);
         let passed = report_outcome(child, classify_result(child, result));
         if not passed then {
@@ -412,7 +487,10 @@ given Test {
                 "temporary directory cannot be created while cleanup is running",
             );
         };
-        let path = create_temp_dir("", prefix = "koral-test-") or return;
+        let path = when self.state.protocol_root in {
+            .Some(root) then create_temp_dir(root, prefix = "koral-test-") or return,
+            .None() then create_temp_dir("", prefix = "koral-test-") or return,
+        };
         self.cleanup(() => remove_dir_all(path));
         return Result[Path].Ok(path);
     };

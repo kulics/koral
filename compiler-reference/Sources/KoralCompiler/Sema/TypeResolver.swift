@@ -170,7 +170,7 @@ public class TypeResolver: CompilerPass {
     ///   - index: 节点索引
     private func resolveSignatures(_ node: GlobalNode, defIdMap: DefIdMap, index: Int) throws {
         switch node {
-        case .testDeclaration(let declaration, _, _, _):
+        case .testDeclaration(let declaration, _, _, _, _):
             try resolveSignatures(declaration, defIdMap: defIdMap, index: index)
         case .usingDeclaration:
             // Using 声明在 ModuleResolver 中处理，这里跳过

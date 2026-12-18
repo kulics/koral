@@ -1,5 +1,11 @@
 import Foundation
 
+private enum TestProcessResult {
+  case exit(Int32)
+  case timeout
+  case launchFailed(String)
+}
+
 enum DriverCommand: String {
   case build
   case run
@@ -817,7 +823,7 @@ public class Driver {
     }
     if mode == .test, activeTestOptions?.listTests == true {
       for sourceInfo in nodeSourceInfoList {
-        guard case .testDeclaration(let declaration, _, _, _) = sourceInfo.node,
+        guard case .testDeclaration(let declaration, _, _, _, _) = sourceInfo.node,
               case .globalFunctionDeclaration(let name, _, _, _, _, _, _, _, _) = declaration
         else {
           continue
@@ -1077,16 +1083,19 @@ public class Driver {
     if mode == .test {
       debugPhase("test: done")
       profilePhase("test: total", start: totalStart)
-      let testNames = nodeSourceInfoList.compactMap { sourceInfo -> String? in
-        guard case .testDeclaration(let declaration, _, _, _) = sourceInfo.node,
+      let testDefinitions = nodeSourceInfoList.compactMap { sourceInfo -> (String, TestMetadata)? in
+        guard case .testDeclaration(let declaration, _, _, let metadata, _) = sourceInfo.node,
               case .globalFunctionDeclaration(let name, _, _, _, _, _, _, _, _) = declaration
         else {
           return nil
         }
-        return modulePathToUsingSpecifier(sourceInfo.modulePath) + "/" + name
+        return (
+          modulePathToUsingSpecifier(sourceInfo.modulePath) + "/" + name,
+          metadata
+        )
       }
-      let testCases = testNames.enumerated().map {
-        (index: $0.offset, name: $0.element)
+      let testCases = testDefinitions.enumerated().map {
+        (index: $0.offset, name: $0.element.0, metadata: $0.element.1)
       }
       let options = activeTestOptions ?? InvocationOptions()
       let selected = testCases.filter { test in
@@ -1101,7 +1110,12 @@ public class Driver {
       var passed = 0
       var failed = 0
       let verbose = options.verboseTests ? "1" : "0"
-      if !options.isolateTests {
+      let needsProcesses = options.isolateTests || testCases.contains { test in
+        test.metadata.expectedPanic != nil
+          || test.metadata.expectedExit != nil
+          || (test.metadata.timeoutNanoseconds ?? 0) > 0
+      }
+      if !needsProcesses {
         let status = try runSubprocess(
           executable: exeURL.path,
           args: ["all", verbose, options.testFilter ?? ""],
@@ -1113,16 +1127,104 @@ public class Driver {
         return
       }
       for test in selected {
-        let status = try runSubprocess(
+        let protocolDirectory = FileManager.default.temporaryDirectory
+          .appendingPathComponent("koral-test-\(UUID().uuidString)", isDirectory: true)
+        do {
+          try FileManager.default.createDirectory(
+            at: protocolDirectory, withIntermediateDirectories: true)
+        } catch {
+          writeStderr("FAIL \(test.name): test protocol setup failed: \(error.localizedDescription)")
+          failed += 1
+          continue
+        }
+        let protocolFile = protocolDirectory.appendingPathComponent("result.txt")
+        let processResult = runTestSubprocess(
           executable: exeURL.path,
-          args: [String(test.index), verbose],
-          currentDirectory: activeTestWorkingDirectory
+          args: [
+            String(test.index),
+            verbose,
+            test.name,
+            protocolFile.path,
+            "isolated",
+          ],
+          currentDirectory: activeTestWorkingDirectory,
+          timeoutNanoseconds: test.metadata.timeoutNanoseconds
         )
-        if status == 0 {
-          passed += 1
+        if case .timeout = processResult {
+          writeStderr("FAIL \(test.name): timed out")
+          if let cleanupFailure = cleanupTestProtocol(protocolDirectory) {
+            writeStderr("FAIL \(test.name): \(cleanupFailure)")
+          }
+          failed += 1
+          continue
+        }
+        if case .launchFailed(let message) = processResult {
+          writeStderr("FAIL \(test.name): failed to run: \(message)")
+          if let cleanupFailure = cleanupTestProtocol(protocolDirectory) {
+            writeStderr("FAIL \(test.name): \(cleanupFailure)")
+          }
+          failed += 1
+          continue
+        }
+        guard case .exit(let status) = processResult else {
+          writeStderr("FAIL \(test.name): failed to run test process")
+          if let cleanupFailure = cleanupTestProtocol(protocolDirectory) {
+            writeStderr("FAIL \(test.name): \(cleanupFailure)")
+          }
+          failed += 1
+          continue
+        }
+
+        let record = (try? String(contentsOf: protocolFile, encoding: .utf8)) ?? "START\n"
+        let cleanupFailure = cleanupTestProtocol(protocolDirectory)
+        var accepted = false
+        var failure = cleanupFailure
+        if let expected = test.metadata.expectedPanic {
+          if record.hasPrefix("PANIC\n") {
+            let message = testProtocolPayload(record)
+            if message.contains(expected) {
+              accepted = true
+            } else {
+              failure =
+                "panic message mismatch: expected '\(expected)', actual '\(message)'"
+            }
+          } else {
+            failure = "expected panic containing '\(expected)'"
+          }
+        } else if let expected = test.metadata.expectedExit {
+          if record == "START\n" && status == Int32(expected) {
+            accepted = true
+          } else {
+            failure = "expected explicit exit \(expected), actual exit \(status)"
+          }
+        } else if record.hasPrefix("PASS\n") || record.hasPrefix("SKIP\n") {
+          accepted = status == 0
+          if !accepted {
+            failure = "test completed but process exited with status \(status)"
+          }
+        } else if record.hasPrefix("FAIL\n") {
+          // The child already rendered the normal test failure.
+        } else if record.hasPrefix("PANIC\n") {
+          failure = "unexpected panic: \(testProtocolPayload(record))"
         } else {
-          if status != 1 {
-            writeStderr("FAIL \(test.name)")
+          failure = "test did not complete normally"
+        }
+        if let cleanupFailure {
+          accepted = false
+          failure = cleanupFailure
+        }
+
+        if accepted {
+          passed += 1
+          if options.verboseTests
+            && (test.metadata.expectedPanic != nil || test.metadata.expectedExit != nil) {
+            writeStdout("PASS \(test.name)")
+          }
+        } else {
+          if let failure {
+            writeStderr("FAIL \(test.name): \(failure)")
+          } else if status != 1 {
+            writeStderr("FAIL \(test.name): test process exited with status \(status)")
           }
           failed += 1
         }
@@ -1312,6 +1414,59 @@ public class Driver {
       return 128 + process.terminationStatus
     }
     return process.terminationStatus
+  }
+
+  private func runTestSubprocess(
+    executable: String,
+    args: [String],
+    currentDirectory: URL?,
+    timeoutNanoseconds: Int64?
+  ) -> TestProcessResult {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = args
+    process.currentDirectoryURL = currentDirectory
+    process.standardOutput = FileHandle.standardOutput
+    process.standardError = FileHandle.standardError
+
+    do {
+      try process.run()
+    } catch {
+      return .launchFailed(error.localizedDescription)
+    }
+
+    if let timeoutNanoseconds, timeoutNanoseconds > 0 {
+      let deadline = DispatchTime.now().uptimeNanoseconds
+        + UInt64(timeoutNanoseconds)
+      while process.isRunning && DispatchTime.now().uptimeNanoseconds < deadline {
+        Thread.sleep(forTimeInterval: 0.005)
+      }
+      if process.isRunning {
+        process.terminate()
+        process.waitUntilExit()
+        return .timeout
+      }
+    }
+
+    process.waitUntilExit()
+    if process.terminationReason == .uncaughtSignal {
+      return .exit(128 + process.terminationStatus)
+    }
+    return .exit(process.terminationStatus)
+  }
+
+  private func testProtocolPayload(_ record: String) -> String {
+    guard record.hasPrefix("PANIC\n") else { return "" }
+    return String(record.dropFirst("PANIC\n".count))
+  }
+
+  private func cleanupTestProtocol(_ directory: URL) -> String? {
+    do {
+      try FileManager.default.removeItem(at: directory)
+      return nil
+    } catch {
+      return "test protocol cleanup failed: \(error.localizedDescription)"
+    }
   }
 
   func findExecutable(_ name: String) -> String? {

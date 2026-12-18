@@ -224,6 +224,23 @@ public struct EnumCaseDeclaration {
   public let name: String
   public let parameters: [(name: String, type: TypeNode, named: Bool, defaultValue: ExpressionNode?)]
 }
+
+public struct TestMetadata {
+  public let timeoutNanoseconds: Int64?
+  public let expectedPanic: String?
+  public let expectedExit: Int?
+
+  public init(
+    timeoutNanoseconds: Int64? = nil,
+    expectedPanic: String? = nil,
+    expectedExit: Int? = nil
+  ) {
+    self.timeoutNanoseconds = timeoutNanoseconds
+    self.expectedPanic = expectedPanic
+    self.expectedExit = expectedExit
+  }
+}
+
 public indirect enum GlobalNode {
   // Using declaration (must appear at the beginning of a file)
   case usingDeclaration(UsingDeclaration)
@@ -235,6 +252,7 @@ public indirect enum GlobalNode {
     declaration: GlobalNode,
     explicitAccess: AccessModifier?,
     forbiddenModifiers: [String],
+    metadata: TestMetadata,
     span: SourceSpan
   )
 
@@ -363,7 +381,7 @@ extension GlobalNode {
     switch self {
     case .usingDeclaration(let decl):
       return decl.span
-    case .testDeclaration(_, _, _, let span):
+    case .testDeclaration(_, _, _, _, let span):
       return span
     case .compileTimeLetDeclaration(_, _, _, _, let span, _):
       return span
@@ -405,7 +423,7 @@ extension GlobalNode {
     switch self {
     case .usingDeclaration(let decl):
       return decl.span
-    case .testDeclaration(let declaration, _, _, _):
+    case .testDeclaration(let declaration, _, _, _, _):
       return declaration.nameSpan
     case .compileTimeLetDeclaration(_, _, _, _, _, let nameSpan):
       return nameSpan

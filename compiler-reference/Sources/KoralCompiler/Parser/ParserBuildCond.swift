@@ -111,7 +111,7 @@ func collectBuildCondPlacements(
 /// under their own name.
 func buildCondPlacementName(_ node: GlobalNode) -> (String, SourceSpan)? {
   switch node {
-  case .testDeclaration(let declaration, _, _, _):
+  case .testDeclaration(let declaration, _, _, _, _):
     return buildCondPlacementName(declaration)
   case .compileTimeLetDeclaration(let name, _, _, _, _, let nameSpan),
     .globalVariableDeclaration(let name, _, _, _, _, _, let nameSpan),

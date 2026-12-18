@@ -395,6 +395,7 @@ given ModuleResolver {
                 },
                 _ then {
                     let mutable is_test = false;
+                    let mutable test_metadata = Option[TestMetadata].None();
                     when decl_name(decl) in {
                         .Some(name) then {
                             for test_name in program.test_names then {
@@ -405,11 +406,24 @@ given ModuleResolver {
                         },
                         .None() then {},
                     };
+                    if is_test then {
+                        when decl_name(decl) in {
+                            .Some(name) then {
+                                for spec in program.test_specs then {
+                                    if spec.name == name then {
+                                        test_metadata = Option[TestMetadata].Some(spec.metadata);
+                                    };
+                                };
+                            },
+                            .None() then {},
+                        };
+                    };
                     module.add_test_aware_node(
                         decl,
                         normalized_file,
                         is_test,
                         module_test_context,
+                        test_metadata,
                     );
                 },
             };
@@ -433,6 +447,12 @@ given ModuleResolver {
         source.push_string(
             "    let filter = if argv.count() > 3 then argv[3] else \"\";\n",
         );
+        source.push_string(
+            "    let result_path = if argv.count() > 4 then argv[4] else \"\";\n",
+        );
+        source.push_string(
+            "    let run_mode = if argv.count() > 5 then argv[5] else \"all\";\n",
+        );
         source.push_string("    let mutable failed = false;\n");
         source.push_string("    let mutable passed = 0;\n");
         source.push_string("    let mutable executed = 0;\n");
@@ -443,12 +463,20 @@ given ModuleResolver {
                 let display_name = node.test_display_name or else {
                     module.full_name() + "/" + name
                 };
+                let auto_isolated = if node.test_metadata is .Some(metadata) then
+                    metadata.expected_panic is .Some(_) or
+                    metadata.expected_exit is .Some(_) or
+                    when metadata.timeout_nanoseconds in {
+                        .Some(nanos) then nanos > Int64(0),
+                        .None() then false,
+                    }
+                else false;
                 source.push_string(
-                    "    if (selected == \"all\" or selected == \"\(index)\") and (filter.is_empty() or \"\(display_name)\".contains(filter)) then {\n",
+                    "    if (run_mode != \"shared\" or \(if auto_isolated then "false" else "true")) and (selected == \"all\" or selected == \"\(index)\") and (filter.is_empty() or \"\(display_name)\".contains(filter)) then {\n",
                 );
                 source.push_string("        executed += 1;\n");
                 source.push_string(
-                    "        if __koral_run_test_entry(\"\(display_name)\", \(name), verbose) then { passed += 1; } else { failed = true; };\n",
+                    "        if __koral_run_test_entry(\"\(display_name)\", \(name), verbose, result_path) then { passed += 1; } else { failed = true; };\n",
                 );
                 source.push_string("    };\n");
                 index += 1;
@@ -483,6 +511,7 @@ given ModuleResolver {
             module.entry_file(),
             false,
             true,
+            Option[TestMetadata].None(),
         );
         return Result[Void].Ok({});
     };

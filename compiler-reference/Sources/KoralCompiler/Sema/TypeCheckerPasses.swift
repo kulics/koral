@@ -476,7 +476,7 @@ extension TypeChecker {
     var normalized: [GlobalNode] = []
     for (index, node) in nodes.enumerated() {
       guard case .testDeclaration(
-        let declaration, let explicitAccess, let forbiddenModifiers, let testSpan
+        let declaration, let explicitAccess, let forbiddenModifiers, _, let testSpan
       ) = node else {
         normalized.append(node)
         continue
@@ -1455,7 +1455,7 @@ extension TypeChecker {
   /// - Parameter isStdLib: Whether this declaration is from the standard library
   func collectTypeDefinition(_ decl: GlobalNode, isStdLib: Bool = false) throws {
     switch decl {
-    case .testDeclaration(let declaration, _, _, _):
+    case .testDeclaration(let declaration, _, _, _, _):
       try collectTypeDefinition(declaration, isStdLib: isStdLib)
     case .usingDeclaration, .compileTimeLetDeclaration:
       // Using declarations are handled separately, skip here
@@ -3580,7 +3580,7 @@ extension TypeChecker {
     }
 
     switch decl {
-    case .testDeclaration(let declaration, _, _, _):
+    case .testDeclaration(let declaration, _, _, _, _):
       return try checkGlobalDeclaration(declaration)
     case .usingDeclaration:
       // Using declarations are handled separately, skip here

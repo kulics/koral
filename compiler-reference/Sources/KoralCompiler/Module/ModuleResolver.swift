@@ -620,6 +620,8 @@ public class ModuleResolver {
             let selected = if argv.count() > 1 then argv[1] else "all";
             let verbose = argv.count() > 2 and argv[2] == "1";
             let filter = if argv.count() > 3 then argv[3] else "";
+            let result_path = if argv.count() > 4 then argv[4] else "";
+            let run_mode = if argv.count() > 5 then argv[5] else "all";
             let mutable failed = false;
             let mutable passed = 0;
             let mutable executed = 0;
@@ -627,16 +629,19 @@ public class ModuleResolver {
         """
         var index = 0
         for (node, _) in module.globalNodes {
-            guard case .testDeclaration(let declaration, _, _, _) = node,
+            guard case .testDeclaration(let declaration, _, _, let metadata, _) = node,
                   case .globalFunctionDeclaration(let name, _, _, _, _, _, _, _, _) = declaration
             else {
                 continue
             }
             let displayName = modulePathToUsingSpecifier(module.path) + "/" + name
+            let autoIsolated = metadata.expectedPanic != nil
+                || metadata.expectedExit != nil
+                || (metadata.timeoutNanoseconds ?? 0) > 0
             source += """
-                if (selected == "all" or selected == "\(index)") and (filter.is_empty() or "\(displayName)".contains(filter)) then {
+                if (run_mode != "shared" or \(autoIsolated ? "false" : "true")) and (selected == "all" or selected == "\(index)") and (filter.is_empty() or "\(displayName)".contains(filter)) then {
                     executed += 1;
-                    if __koral_run_test_entry("\(displayName)", \(name), verbose) then { passed += 1; } else { failed = true; };
+                    if __koral_run_test_entry("\(displayName)", \(name), verbose, result_path) then { passed += 1; } else { failed = true; };
                 };
 
             """

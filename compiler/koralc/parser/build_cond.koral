@@ -31,7 +31,7 @@ type IfBuildNode(
 /// File / block items as parsed, before selection.
 type BuildCondItem {
     DeclItem(decl: Decl),
-    TestDeclItem(decl: Decl),
+    TestDeclItem(decl: Decl, metadata: TestMetadata),
     IfBuildItem(node: IfBuildNode),
 };
 
@@ -45,7 +45,7 @@ type BuildCondPlacement(name: String, span: SourceSpan, chain: List[Pair[String,
 /// cut — the check stays pure syntax, so no build target can flip it).
 let build_item_contains_using(item: BuildCondItem): Bool = {
     return when item in {
-        .DeclItem(decl) or .TestDeclItem(decl) then decl is .UsingDecl(_, _, _, _),
+        .DeclItem(decl) or .TestDeclItem(decl, _) then decl is .UsingDecl(_, _, _, _),
         .IfBuildItem(node) then {
             let mutable found = false;
             for inner in node.then_items then {
@@ -71,7 +71,7 @@ let collect_build_cond_placements(
 ): Void = {
     for item in items then {
         when item in {
-            .DeclItem(decl) or .TestDeclItem(decl) then {
+            .DeclItem(decl) or .TestDeclItem(decl, _) then {
                 when decl_name(decl) in {
                     .Some(name) then {
                         out.push(BuildCondPlacement(name, decl_name_span(decl), chain));
@@ -156,11 +156,14 @@ given Parser {
                 .DeclItem(decl) then {
                     out.push(decl);
                 },
-                .TestDeclItem(decl) then {
+                .TestDeclItem(decl, metadata) then {
                     if self.target_test then {
                         out.push(decl);
                         when decl_name(decl) in {
-                            .Some(name) then self.selected_test_names.push(name),
+                            .Some(name) then {
+                                self.selected_test_names.push(name);
+                                self.selected_test_specs.push(TestSpec(name, metadata));
+                            },
                             .None() then {},
                         };
                     };
@@ -309,9 +312,9 @@ given Parser {
                 };
                 items.push(BuildCondItem.IfBuildItem(node));
             } else if item_start.kind is .Hash() and self.peek_kind() is .Some(.Identifier(name)) and name == "test" then {
-                let decl = self.parse_test_decl_item(item_start) or return;
+                let item = self.parse_test_decl_item(item_start) or return;
                 has_non_using_item = true;
-                items.push(BuildCondItem.TestDeclItem(decl));
+                items.push(item);
             } else {
                 let decl = self.parse_top_level_decl() or return;
                 let is_using = when decl in {
@@ -440,7 +443,244 @@ given Parser {
         return .Ok(BuildCond.ArchEquals(value));
     };
 
-    private parse_test_decl_item(self, hash_token: Token): Result[Decl] = {
+    private test_duration_nanoseconds(
+        self,
+        value: String,
+        unit: String,
+        token: Token,
+    ): Result[Int64] = {
+        let mutable number = Int64(0);
+        let runes = value.to_runes();
+        for rune in runes then {
+            let digit = Int64(rune.to_uint32()) - Int64(48);
+            if digit < Int64(0) or digit > Int64(9) or number > (Int64(
+                9223372036854775807,
+            ) - digit) / Int64(10) then {
+                return .Error(
+                    self.parser_error_at(
+                        "#test timeout duration is too large",
+                        token,
+                    ),
+                );
+            };
+            number = number * Int64(10) + digit;
+        };
+        let mutable multiplier = Int64(0);
+        when unit in {
+            "s" then {
+                multiplier = Int64(1_000_000_000);
+            },
+            "ms" then {
+                multiplier = Int64(1_000_000);
+            },
+            "us" then {
+                multiplier = Int64(1_000);
+            },
+            "ns" then {
+                multiplier = Int64(1);
+            },
+            _ then {
+                return .Error(
+                    self.parser_error_at(
+                        "unsupported #test timeout duration suffix '\(unit)'",
+                        token,
+                    ),
+                );
+            },
+        };
+        if number > Int64(9223372036854775807) / multiplier then {
+            return .Error(
+                self.parser_error_at(
+                    "#test timeout duration is too large",
+                    token,
+                ),
+            );
+        };
+        return .Ok(number * multiplier);
+    };
+
+    private parse_test_metadata(self): Result[TestMetadata] = {
+        if self.current().kind is not .LParen() then {
+            return .Ok(TestMetadata(
+                Option[Int64].None(),
+                Option[String].None(),
+                Option[Int].None(),
+            ));
+        };
+        self.advance();
+        let mutable timeout = Option[Int64].None();
+        let mutable expected_panic = Option[String].None();
+        let mutable expected_exit = Option[Int].None();
+        if self.current().kind is .RParen() then {
+            self.advance();
+            return .Ok(TestMetadata(timeout, expected_panic, expected_exit));
+        };
+        while true then {
+            let name_token = self.current();
+            let name = when name_token.kind in {
+                .Identifier(value) then value,
+                _ then {
+                    return .Error(
+                        self.parser_error_at_current(
+                            "expected named #test option",
+                        ),
+                    );
+                },
+            };
+            self.advance();
+            if self.current().kind is not .Assign() then {
+                return .Error(
+                    self.parser_error_at_current(
+                        "expected '=' after #test option '\(name)'",
+                    ),
+                );
+            };
+            self.advance();
+            let value_token = self.current();
+            when name in {
+                "timeout" then {
+                    if timeout is .Some(_) then {
+                        return .Error(
+                            self.parser_error_at("duplicate #test option 'timeout'", name_token),
+                        );
+                    };
+                    when value_token.kind in {
+                        .DurationLiteral(value, unit) then {
+                            timeout = Option[Int64].Some(
+                                self.test_duration_nanoseconds(
+                                    value,
+                                    unit,
+                                    value_token,
+                                ) or return,
+                            );
+                        },
+                        _ then {
+                            return .Error(
+                                self.parser_error_at(
+                                    "#test timeout must be a duration literal",
+                                    value_token,
+                                ),
+                            );
+                        },
+                    };
+                },
+                "expect_panic" then {
+                    if expected_panic is .Some(_) then {
+                        return .Error(
+                            self.parser_error_at(
+                                "#test option 'expect_panic' is duplicated",
+                                name_token,
+                            ),
+                        );
+                    };
+                    when value_token.kind in {
+                        .StringLiteral(value) then {
+                            if value.is_empty() then {
+                                return .Error(
+                                    self.parser_error_at(
+                                        "#test expect_panic message cannot be empty",
+                                        value_token,
+                                    ),
+                                );
+                            };
+                            expected_panic = Option[String].Some(value);
+                        },
+                        _ then {
+                            return .Error(
+                                self.parser_error_at(
+                                    "#test expect_panic must be a non-empty string literal",
+                                    value_token,
+                                ),
+                            );
+                        },
+                    };
+                },
+                "expect_exit" then {
+                    if expected_exit is .Some(_) then {
+                        return .Error(
+                            self.parser_error_at(
+                                "#test option 'expect_exit' is duplicated",
+                                name_token,
+                            ),
+                        );
+                    };
+                    when value_token.kind in {
+                        .IntegerLiteral(value) then {
+                            let mutable code = Int64(0);
+                            let runes = value.to_runes();
+                            for rune in runes then {
+                                let digit = Int64(rune.to_uint32()) - Int64(48);
+                                if digit < Int64(0) or digit > Int64(9) or code > (Int64(255) - digit) / Int64(
+                                    10,
+                                ) then {
+                                    return .Error(
+                                        self.parser_error_at(
+                                            "#test expect_exit must be in range 0..255",
+                                            value_token,
+                                        ),
+                                    );
+                                };
+                                code = code * Int64(10) + digit;
+                            };
+                            if code > Int64(255) then {
+                                return .Error(
+                                    self.parser_error_at(
+                                        "#test expect_exit must be in range 0..255",
+                                        value_token,
+                                    ),
+                                );
+                            };
+                            expected_exit = Option[Int].Some(Int(code));
+                        },
+                        _ then {
+                            return .Error(
+                                self.parser_error_at(
+                                    "#test expect_exit must be an integer literal in range 0..255",
+                                    value_token,
+                                ),
+                            );
+                        },
+                    };
+                },
+                _ then {
+                    return .Error(
+                        self.parser_error_at(
+                            "unknown #test option '\(name)'",
+                            name_token,
+                        ),
+                    );
+                },
+            };
+            self.advance();
+            if self.current().kind is .Comma() then {
+                self.advance();
+                if self.current().kind is .RParen() then {
+                    self.advance();
+                    break;
+                };
+                continue;
+            };
+            if self.current().kind is not .RParen() then {
+                return .Error(
+                    self.parser_error_at_current(
+                        "expected ',' or ')' after #test option",
+                    ),
+                );
+            };
+            self.advance();
+            break;
+        };
+        if expected_panic is .Some(_) and expected_exit is .Some(_) then {
+            return .Error(
+                self.parser_error_at_current(
+                    "#test options 'expect_panic' and 'expect_exit' are mutually exclusive",
+                ),
+            );
+        };
+        return .Ok(TestMetadata(timeout, expected_panic, expected_exit));
+    };
+
+    private parse_test_decl_item(self, hash_token: Token): Result[BuildCondItem] = {
         self.advance();
         let test_token = self.current();
         let is_test = when test_token.kind in {
@@ -451,6 +691,7 @@ given Parser {
             return .Error(self.parser_error_at("expected 'test' after '#'", test_token));
         };
         self.advance();
+        let metadata = self.parse_test_metadata() or return;
         if self.current().kind is .KwPublic() or self.current().kind is .KwInternal() or self.current(
         ).kind is .KwProtected() or self.current().kind is .KwPrivate() then {
             if self.target_test then {
@@ -484,6 +725,6 @@ given Parser {
                 },
             };
         };
-        return .Ok(decl);
+        return .Ok(BuildCondItem.TestDeclItem(decl, metadata));
     };
 };

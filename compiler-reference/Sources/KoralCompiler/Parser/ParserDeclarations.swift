@@ -39,6 +39,112 @@ private func isValidCName(_ s: String) -> Bool {
 /// Extension containing all declaration parsing methods
 extension Parser {
 
+  private func parseTestMetadata() throws -> TestMetadata {
+    guard currentToken === .leftParen else {
+      return TestMetadata()
+    }
+    try match(.leftParen)
+    var timeoutNanoseconds: Int64?
+    var expectedPanic: String?
+    var expectedExit: Int?
+    var seen = Set<String>()
+
+    if currentToken === .rightParen {
+      try match(.rightParen)
+      return TestMetadata()
+    }
+
+    repeat {
+      guard case .identifier(let name) = currentToken else {
+        throw ParserError.rejectedConstruct(
+          span: currentSpan, message: "expected named '#test' option")
+      }
+      let optionSpan = currentSpan
+      try match(.identifier(name))
+      try match(.equal)
+      guard seen.insert(name).inserted else {
+        throw ParserError.rejectedConstruct(
+          span: optionSpan, message: "duplicate '#test' option '\(name)'")
+      }
+
+      switch name {
+      case "timeout":
+        guard case .durationLiteral(let value, let unit) = currentToken else {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan, message: "'#test' timeout must be a duration literal")
+        }
+        let durationSpan = currentSpan
+        try match(.durationLiteral(value: value, unit: unit))
+        guard let value = Int64(value) else {
+          throw ParserError.rejectedConstruct(
+            span: durationSpan, message: "'#test' timeout duration is too large")
+        }
+        let multiplier: Int64
+        switch unit {
+        case "s": multiplier = 1_000_000_000
+        case "ms": multiplier = 1_000_000
+        case "us": multiplier = 1_000
+        case "ns": multiplier = 1
+        default:
+          throw ParserError.rejectedConstruct(
+            span: durationSpan,
+            message: "unsupported '#test' timeout duration suffix '\(unit)'")
+        }
+        guard value <= Int64.max / multiplier else {
+          throw ParserError.rejectedConstruct(
+            span: durationSpan, message: "'#test' timeout duration is too large")
+        }
+        timeoutNanoseconds = value * multiplier
+      case "expect_panic":
+        guard case .string(let message) = currentToken else {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "'#test' expect_panic must be a non-empty string literal")
+        }
+        let messageSpan = currentSpan
+        try match(.string(message))
+        guard !message.isEmpty else {
+          throw ParserError.rejectedConstruct(
+            span: messageSpan, message: "'#test' expect_panic message cannot be empty")
+        }
+        expectedPanic = message
+      case "expect_exit":
+        guard case .integer(let value) = currentToken,
+              let code = Int(value),
+              (0...255).contains(code) else {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "'#test' expect_exit must be an integer literal in range 0..255")
+        }
+        try match(.integer(value))
+        expectedExit = code
+      default:
+        throw ParserError.rejectedConstruct(
+          span: optionSpan, message: "unknown '#test' option '\(name)'")
+      }
+
+      if currentToken === .comma {
+        try match(.comma)
+        if currentToken === .rightParen {
+          break
+        }
+      } else {
+        break
+      }
+    } while true
+    try match(.rightParen)
+
+    if expectedPanic != nil && expectedExit != nil {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan,
+        message: "'#test' options 'expect_panic' and 'expect_exit' are mutually exclusive")
+    }
+    return TestMetadata(
+      timeoutNanoseconds: timeoutNanoseconds,
+      expectedPanic: expectedPanic,
+      expectedExit: expectedExit)
+  }
+
   func parseTestDeclaration() throws -> GlobalNode {
     let markerSpan = currentSpan
     try match(.hash)
@@ -47,6 +153,7 @@ extension Parser {
         span: currentSpan, message: "expected 'test' after '#'")
     }
     try match(.identifier("test"))
+    let metadata = try parseTestMetadata()
 
     let explicitAccess: AccessModifier?
     switch currentToken {
@@ -68,6 +175,7 @@ extension Parser {
       declaration: declaration,
       explicitAccess: explicitAccess,
       forbiddenModifiers: testForbiddenModifiers,
+      metadata: metadata,
       span: SourceSpan(start: markerSpan.start, end: declaration.span.end)
     )
   }

@@ -611,7 +611,51 @@ KORAL_NORETURN void __koral_abort_quiet(void) {
 // Every panic is terminal (this helper ends in abort): marked noreturn so
 // the C backend stops treating a failed check as a memory clobber on the
 // success path -- a call in the loop otherwise forces per-iteration reloads.
+static char* __koral_test_result_path_storage = NULL;
+
+void __koral_test_set_result_path(const uint8_t* path, size_t length) {
+    char* replacement = (char*)malloc(length + 1);
+    if (!replacement) {
+        return;
+    }
+    if (length > 0) {
+        memcpy(replacement, path, length);
+    }
+    replacement[length] = '\0';
+    free(__koral_test_result_path_storage);
+    __koral_test_result_path_storage = replacement;
+}
+
+static void __koral_test_record_panic_text(const char* msg, size_t len) {
+    const char* path = __koral_test_result_path_storage;
+    if (!path || !path[0]) {
+        return;
+    }
+    FILE* file = NULL;
+#if defined(_WIN32) || defined(_WIN64)
+    if (fopen_s(&file, path, "wb") != 0) {
+        return;
+    }
+#else
+    file = fopen(path, "wb");
+#endif
+    if (!file) {
+        return;
+    }
+    fputs("PANIC\n", file);
+    if (msg && len > 0) {
+        (void)fwrite(msg, 1, len, file);
+    }
+    fflush(file);
+    fclose(file);
+}
+
+void __koral_test_record_panic(const uint8_t* message, size_t length) {
+    __koral_test_record_panic_text((const char*)message, length);
+}
+
 KORAL_NORETURN void __koral_panic_print(const char* msg, const char* loc) {
+    __koral_test_record_panic_text(msg, msg ? strlen(msg) : 0);
     if (loc != NULL && loc[0] != '\0') {
         fprintf(stderr, "Panic: %s at %s\n", msg, loc);
     } else {

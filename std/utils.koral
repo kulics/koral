@@ -86,6 +86,10 @@ let unsafe foreign __koral_stdio_write(file: *CFile, data: *UInt8, len: UInt): V
 /// The quiet abort: bypasses the CRT/WER fault dialog on Windows, so a
 /// panic dies immediately (the bare `abort()` can sit in the dialog 6-9s).
 let foreign __koral_abort_quiet(): Never;
+private let unsafe foreign __koral_test_record_panic(
+    message: *UInt8,
+    length: UInt,
+): Void;
 // libc's fgetc returns a 32-bit `int` (0..255, or EOF = -1); declaring the
 // result `Int32` keeps the sign when the call crosses the FFI boundary.
 let unsafe foreign fgetc(file: *CFile): Int32;
@@ -170,6 +174,9 @@ public let args(): List[String] = {
 /// then abort the process.
 public let panic(message: String): Never = {
     let line = "Panic: " + message + "\n";
+    unsafe {
+        __koral_test_record_panic(message.borrow_ptr(), UInt(message.count()));
+    };
     stderr_write_lock.lock();
     unsafe {
         __koral_stdio_write(__koral_stderr(), line.borrow_ptr(), UInt(line.count()));

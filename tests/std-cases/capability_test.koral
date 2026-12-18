@@ -1,0 +1,76 @@
+using "std" { ... };
+using "std/container" { BitSet };
+using "std/os" { ... };
+using "std/proc" { ... };
+using "std/testing" { ... };
+
+private let panic_bitset_insert(): Void = {
+    let bits = BitSet.new(8);
+    bits.insert(UInt(9));
+};
+
+private let echo_command(text: String): Command = {
+    if host_os().is_windows() then {
+        return Command.new("cmd").arg("/c echo " + text + " & rem ");
+    };
+    return Command.new("echo").arg(text);
+};
+
+#test(expect_panic = "BitSet insert index out of bounds")
+let bitset_insert_bounds(t: Test): Result[Void] = {
+    let _ = t;
+    panic_bitset_insert();
+    return never();
+};
+
+#test
+let os_temp_directory(t: Test): Result[Void] = {
+    let _ = t;
+    let temp = temp_dir();
+    #expect(not temp.is_empty()) or return;
+    #expect(file_info(temp).unwrap().is_dir()) or return;
+    if host_os().is_windows() then {
+        #expect(not temp.to_string().starts_with("/")) or return;
+    };
+    return pass();
+};
+
+#test(timeout = 10s)
+let command_builder_output_env_and_cwd(t: Test): Result[Void] = {
+    let output = echo_command("builder_test").run_output() or return;
+    #expect(output.is_success()) or return;
+    #expect(output.stdout_text_lossy().contains("builder_test")) or return;
+
+    let env_result = if host_os().is_windows() then {
+        Command.new("cmd")
+            .arg("/c set KORAL_TEST_VAR & rem ")
+            .with_env("KORAL_TEST_VAR", "hello_env")
+            .run_output()
+    } else {
+        Command.new("sh")
+            .arg("-c")
+            .arg("echo $KORAL_TEST_VAR")
+            .with_env("KORAL_TEST_VAR", "hello_env")
+            .run_output()
+    };
+    let env_output = env_result or return;
+    #expect(env_output.is_success()) or return;
+    #expect(env_output.stdout_text_lossy().contains("hello_env")) or return;
+
+    let cwd_dir = t.temp_dir() or return;
+    let cwd_result = if host_os().is_windows() then {
+        Command.new("cmd")
+            .arg("/c cd & rem ")
+            .with_current_dir(cwd_dir)
+            .run_output()
+    } else {
+        Command.new("pwd").with_current_dir(cwd_dir).run_output()
+    };
+    let cwd_output = cwd_result or return;
+    #expect(cwd_output.is_success()) or return;
+    #expect(cwd_output.stdout_text_lossy().contains("koral-test-")) or return;
+
+    let status = echo_command("run_only").run() or return;
+    #expect(status.is_success()) or return;
+    return pass();
+};
