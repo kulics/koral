@@ -1,0 +1,256 @@
+using "std" { ... };
+using "std/io" { ... };
+using "std/testing" { ... };
+
+private let read_buffer_string(buffer: ByteBuffer): String = {
+    buffer.seek(SeekOrigin.Start(0)).unwrap();
+    return String.from_bytes(buffer.read_all().unwrap()).unwrap();
+};
+
+private type mutable StreamTestSink(buf: List[UInt8]);
+
+given StreamTestSink: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = {
+        self.buf.push_slice(from);
+        return Result[Int].Ok(from.count());
+    };
+
+    public flush(self): Result[Void] = Result[Void].Ok({});
+};
+
+#test let byte_buffer_operations(t: Test): Result[Void] = {
+    let _ = t;
+    let empty = ByteBuffer.new();
+    #expect(empty.read_all().unwrap().count() == 0) or return;
+    #expect(ByteBuffer.new(capacity = 16).read_all().unwrap().count() == 0) or return;
+    #expect(
+        read_buffer_string(ByteBuffer.from_string("hello")) == "hello",
+    ) or return;
+
+    let bytes = List[UInt8].new();
+    bytes.push(1);
+    bytes.push(2);
+    bytes.push(3);
+    let from_bytes = bytes.borrow_slice((slice) => ByteBuffer.from_bytes(slice));
+    let read_bytes = from_bytes.read_all().unwrap();
+    #expect(read_bytes.count() == 3 and read_bytes[0] == 1) or return;
+
+    let buffer = ByteBuffer.new();
+    buffer.write(from = "abc".as_bytes()).unwrap();
+    buffer.seek(SeekOrigin.Start(0)).unwrap();
+    let output = make_bytes(8);
+    let count = buffer.read(into = output).unwrap();
+    #expect(count == 3) or return;
+    #expect(String.from_bytes(output[0..<count]).unwrap() == "abc") or return;
+    buffer.seek(SeekOrigin.End(0)).unwrap();
+    buffer.write(from = "def".as_bytes()).unwrap();
+    #expect(read_buffer_string(buffer) == "abcdef") or return;
+
+    let range_source = List[UInt8].new();
+    range_source.push(65);
+    range_source.push(66);
+    range_source.push(67);
+    range_source.push(68);
+    let range_buffer = ByteBuffer.new();
+    let written = range_source.borrow_slice(
+        (slice) => range_buffer.write(from = slice[1..<3]),
+    ).unwrap();
+    #expect(written == 2) or return;
+    range_buffer.seek(SeekOrigin.Start(0)).unwrap();
+    let range_output = make_bytes(4);
+    let read_count = range_buffer.read(into = range_output).unwrap();
+    #expect(read_count == 2) or return;
+    #expect(range_output[0] == 66 and range_output[1] == 67) or return;
+
+    let shared = ByteBuffer.from_string("hi");
+    let alias = shared;
+    shared.seek(SeekOrigin.End(0)).unwrap();
+    shared.write(from = "!".as_bytes()).unwrap();
+    #expect(read_buffer_string(alias) == "hi!") or return;
+    #expect(alias.seek(SeekOrigin.Start(100)).is_error()) or return;
+    return pass();
+};
+
+#test let byte_buffer_extraction(t: Test): Result[Void] = {
+    let _ = t;
+    let buffer = ByteBuffer.from_string("hello world");
+    #expect(buffer.try_into_string().unwrap() == "hello world") or return;
+    #expect(buffer.try_into_string().unwrap() == "") or return;
+    buffer.write_all(from = "again".as_bytes()).unwrap();
+    #expect(buffer.try_into_string().unwrap() == "again") or return;
+
+    let cursor = ByteBuffer.from_string("abcd");
+    let cursor_alias = cursor;
+    let sink = make_bytes(2);
+    #expect(cursor_alias.read(into = sink).unwrap() == 2) or return;
+    #expect(cursor.try_into_string().unwrap() == "abcd") or return;
+    #expect(cursor.try_into_string().unwrap() == "") or return;
+
+    let snapshot = ByteBuffer.from_string("snap");
+    #expect(snapshot.try_to_string().unwrap() == "snap") or return;
+    let snapshot_bytes = snapshot.to_list();
+    #expect(snapshot_bytes.count() == 4) or return;
+    #expect(snapshot_bytes[0] == 's' and snapshot_bytes[3] == 'p') or return;
+    #expect(snapshot.try_into_string().unwrap() == "snap") or return;
+
+    let handed = ByteBuffer.from_string("abcd");
+    let handed_list = handed.into_list();
+    #expect(handed_list.count() == 4) or return;
+    #expect(handed_list[0] == 'a' and handed_list[3] == 'd') or return;
+    #expect(handed.into_list().count() == 0) or return;
+    #expect(handed.try_into_string().unwrap() == "") or return;
+
+    let cursor_ignored = ByteBuffer.from_string("wxyz");
+    let cursor_ignored_alias = cursor_ignored;
+    #expect(cursor_ignored_alias.read(into = make_bytes(2)).unwrap() == 2) or return;
+    #expect(cursor_ignored.to_list().count() == 4) or return;
+    #expect(cursor_ignored.to_list()[2] == 'y') or return;
+
+    let invalid_utf8 = List[UInt8].new();
+    invalid_utf8.push(255);
+    invalid_utf8.push(254);
+    let invalid = ByteBuffer.from_bytes(invalid_utf8.into_slice());
+    #expect(invalid.try_to_string().is_error()) or return;
+    #expect(invalid.to_list().count() == 2) or return;
+    #expect(invalid.try_into_string().is_error()) or return;
+    #expect(invalid.to_list().count() == 2) or return;
+    return pass();
+};
+
+#test let buffered_reader(t: Test): Result[Void] = {
+    let _ = t;
+    let reader = BufReader[ByteBuffer].new(ByteBuffer.from_string("hello world"));
+    reader.read(into = make_bytes(64)) or return;
+    let byte_reader = BufReader[ByteBuffer].new(ByteBuffer.from_string("ABC"));
+    byte_reader.read_byte() or return;
+    let until_reader = BufReader[ByteBuffer].new(ByteBuffer.from_string("a|b|c"));
+    until_reader.read_until(124, into = make_bytes(16)) or return;
+    let line_reader = BufReader[ByteBuffer].new(ByteBuffer.from_string("line1\nline2"));
+    line_reader.read_line() or return;
+    let skip_reader = BufReader[ByteBuffer].new(ByteBuffer.from_string("abcdef"));
+    skip_reader.skip(2) or return;
+
+    let seeker = BufReader[ByteBuffer].new(
+        ByteBuffer.from_string("abcdef"),
+        capacity = 2,
+    );
+    #expect(seeker.seek(SeekOrigin.Start(2)).unwrap() == 2) or return;
+    #expect(seeker.seek(SeekOrigin.Current(1)).unwrap() == 3) or return;
+    #expect(seeker.seek(SeekOrigin.End(-1)).unwrap() == 5) or return;
+    return pass();
+};
+
+#test let buffered_writer(t: Test): Result[Void] = {
+    let _ = t;
+    let text_target = ByteBuffer.new();
+    let text_writer = BufWriter[ByteBuffer].new(text_target);
+    text_writer.write_string("hello") or return;
+    text_writer.flush() or return;
+    #expect(read_buffer_string(text_target) == "hello") or return;
+
+    let bytes_target = ByteBuffer.new();
+    let bytes_writer = BufWriter[ByteBuffer].new(bytes_target);
+    bytes_writer.write_byte(65) or return;
+    bytes_writer.write_byte(66) or return;
+    bytes_writer.write_line("line1") or return;
+    bytes_writer.flush() or return;
+    #expect(read_buffer_string(bytes_target) == "ABline1\n") or return;
+
+    let rune_target = ByteBuffer.new();
+    let rune_writer = BufWriter[ByteBuffer].new(rune_target);
+    rune_writer.write_rune(unsafe { Rune.from_uint32_unchecked(UInt32(65)) }) or return;
+    rune_writer.write_rune(unsafe { Rune.from_uint32_unchecked(UInt32(233)) }) or return;
+    rune_writer.write_rune(unsafe { Rune.from_uint32_unchecked(UInt32(20013)) }) or return;
+    rune_writer.flush() or return;
+    #expect(read_buffer_string(rune_target) == "Aé中") or return;
+
+    let auto_target = ByteBuffer.new();
+    let auto_writer = BufWriter[ByteBuffer].new(auto_target, capacity = 4);
+    let mutable index = 0;
+    while index < 5 then {
+        auto_writer.write_byte(UInt8(65 + index)) or return;
+        index += 1;
+    };
+    auto_writer.flush() or return;
+    #expect(read_buffer_string(auto_target) == "ABCDE") or return;
+
+    let seek_target = ByteBuffer.new();
+    let seek_writer = BufWriter[ByteBuffer].new(seek_target, capacity = 16);
+    seek_writer.write_string("abc") or return;
+    #expect(seek_writer.seek(SeekOrigin.Start(0)).unwrap() == 0) or return;
+    seek_writer.flush() or return;
+    seek_target.seek(SeekOrigin.Start(0)).unwrap();
+    let seek_output = make_bytes(8);
+    let seek_count = seek_target.read(into = seek_output).unwrap();
+    #expect(
+        String.from_bytes(seek_output[0..<seek_count]).unwrap() == "abc",
+    ) or return;
+    return pass();
+};
+
+#test let limit_tee_and_section_streams(t: Test): Result[Void] = {
+    let _ = t;
+    let limited = LimitReader[ByteBuffer].new(
+        ByteBuffer.from_string("abcdef"),
+        limit = 4,
+    );
+    let limited_output = make_bytes(64);
+    #expect(limited.read(into = limited_output).unwrap() == 4) or return;
+    #expect(
+        String.from_bytes(limited_output[0..<4]).unwrap() == "abcd",
+    ) or return;
+    #expect(limited.read(into = limited_output).unwrap() == 0) or return;
+
+    let limited_sink = StreamTestSink(List[UInt8].new());
+    let limited_writer = LimitWriter[StreamTestSink].new(limited_sink, limit = 3);
+    when write_string(limited_writer, "abcdef") in {
+        .Ok(_) then return fail("over-budget write unexpectedly succeeded"),
+        .Error(error) then {
+            #expect(error.message() == "write returned zero bytes") or return;
+        },
+    };
+    #expect(limited_sink.buf.count() == 3) or return;
+    #expect(
+        limited_sink.buf.borrow_slice(
+            (slice) => String.from_bytes(slice).unwrap(),
+        ) == "abc",
+    ) or return;
+
+    let tee_sink = StreamTestSink(List[UInt8].new());
+    let tee = TeeReader[ByteBuffer, StreamTestSink].new(
+        ByteBuffer.from_string("hello"),
+        tee_sink,
+    );
+    let tee_output = make_bytes(64);
+    #expect(tee.read(into = tee_output).unwrap() == 5) or return;
+    #expect(
+        String.from_bytes(tee_output[0..<5]).unwrap() == "hello",
+    ) or return;
+    #expect(
+        tee_sink.buf.borrow_slice(
+            (slice) => String.from_bytes(slice).unwrap(),
+        ) == "hello",
+    ) or return;
+    #expect(tee.read(into = tee_output).unwrap() == 0) or return;
+
+    let section = SectionReader[ByteBuffer].new(
+        ByteBuffer.from_string("abcdefgh"),
+        offset = 2,
+        len = 4,
+    );
+    let section_output = make_bytes(64);
+    #expect(section.read(into = section_output).unwrap() == 4) or return;
+    #expect(
+        String.from_bytes(section_output[0..<4]).unwrap() == "cdef",
+    ) or return;
+    #expect(section.read(into = section_output).unwrap() == 0) or return;
+    #expect(section.seek(SeekOrigin.Start(1)).unwrap() == 1) or return;
+    #expect(section.read(into = section_output).unwrap() == 3) or return;
+    #expect(
+        String.from_bytes(section_output[0..<3]).unwrap() == "def",
+    ) or return;
+    #expect(section.seek(SeekOrigin.End(5)).unwrap() == 9) or return;
+    #expect(section.read(into = section_output).unwrap() == 0) or return;
+    #expect(section.seek(SeekOrigin.Start(0 - 1)).is_error()) or return;
+    return pass();
+};

@@ -1168,7 +1168,7 @@ echo "std/testing dual-compiler matrix OK"
 
 say "std capability tests: single pass"
 "$BOOTSTRAP" test \
-  tests/std-cases/capability_test.koral \
+  tests/std-cases/main.koral \
   --std-config std/koral.json \
   --verbose \
   -o "$TEST_OUT/std-capability"

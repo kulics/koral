@@ -5,6 +5,8 @@
 - `tests/compiler-cases/`: shared Koral integration cases
 - `tests/compiler-runner/`: shared Koral test runner package at `tests/compiler-runner/koral.json`
 - `tests/compiler-cases_output/`: runner reports and temporary outputs
+- `tests/std-cases/`: public standard-library capability suite; run through
+  `koralc test tests/std-cases/main.koral --std-config std/koral.json`
 
 ## Prepare compiler binaries
 

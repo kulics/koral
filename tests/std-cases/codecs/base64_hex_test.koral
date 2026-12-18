@@ -1,0 +1,204 @@
+using "std" { ... };
+using "std/base64" { ... };
+using "std/csv" { ... };
+using "std/hex" { ... };
+using "std/testing" { ... };
+
+private let expect_base64_error[T: Any](
+    result: Result[T],
+    expected: String,
+): Result[Void] = {
+    return when result in {
+        .Ok(_) then fail("decode unexpectedly succeeded"),
+        .Error(error) then {
+            #expect(error.message() == expected) or return;
+            pass()
+        },
+    };
+};
+
+#test let base64_vectors_and_roundtrip(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(encode_base64("f".as_bytes()) == "Zg==") or return;
+    #expect(encode_base64("fo".as_bytes()) == "Zm8=") or return;
+    #expect(encode_base64("foo".as_bytes()) == "Zm9v") or return;
+    #expect(encode_base64("foob".as_bytes()) == "Zm9vYg==") or return;
+    #expect(encode_base64("fooba".as_bytes()) == "Zm9vYmE=") or return;
+    #expect(encode_base64("foobar".as_bytes()) == "Zm9vYmFy") or return;
+    #expect(encode_base64("".as_bytes()) == "") or return;
+
+    #expect(encode_base64_url("f".as_bytes()) == "Zg==") or return;
+    #expect(encode_base64_url("f".as_bytes(), padding = false) == "Zg") or return;
+    #expect(encode_base64_url("fo".as_bytes()) == "Zm8=") or return;
+    #expect(encode_base64_url("fo".as_bytes(), padding = false) == "Zm8") or return;
+
+    let ones: List[UInt8] = [255, 255, 255];
+    let ones_bytes = ones.into_slice();
+    #expect(encode_base64(ones_bytes) == "////") or return;
+    #expect(encode_base64_url(ones_bytes) == "____") or return;
+
+    let foobar: List[UInt8] = [102, 111, 111, 98, 97, 114];
+    #expect(decode_base64("Zm9vYmFy").unwrap().to_list() == foobar) or return;
+    let ones2: List[UInt8] = [255, 255, 255];
+    #expect(decode_base64_url("____").unwrap().to_list() == ones2) or return;
+    let byte_f: List[UInt8] = [102];
+    #expect(decode_base64_url("Zg==").unwrap().to_list() == byte_f) or return;
+    #expect(decode_base64_url("Zg").unwrap().to_list() == byte_f) or return;
+
+    let hello_world: List[UInt8] = [
+        104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100,
+    ];
+    #expect(
+        decode_base64_url(
+            encode_base64_url("hello world".as_bytes(), padding = false),
+        ).unwrap().to_list() == hello_world,
+    ) or return;
+
+    let hello = hello_world.into_slice();
+    let back = decode_base64(encode_base64(hello)).unwrap();
+    #expect(encode_base64(back) == encode_base64(hello)) or return;
+    return pass();
+};
+
+#test let hex_vectors_and_roundtrip(t: Test): Result[Void] = {
+    let _ = t;
+    let digest: List[UInt8] = [186, 120, 22, 191];
+    #expect(encode_hex(digest.into_slice()) == "ba7816bf") or return;
+
+    let upper = decode_hex("00FF") or return;
+    #expect(encode_hex(upper) == "00ff") or return;
+    let one = decode_hex("Ff") or return;
+    #expect(encode_hex(one) == "ff") or return;
+    let text = decode_hex("68656c6c6f") or return;
+    #expect(encode_hex(text) == "68656c6c6f") or return;
+    #expect(encode_hex("".as_bytes()) == "") or return;
+    let empty = decode_hex("") or return;
+    #expect(empty.count() == 0) or return;
+    return pass();
+};
+
+#test let base64_decode_errors(t: Test): Result[Void] = {
+    let _ = t;
+    expect_base64_error(
+        decode_base64("abc"),
+        "decode_base64: length must be a multiple of 4, got 3",
+    ) or return;
+    expect_base64_error(
+        decode_base64("ab!="),
+        "decode_base64: invalid character at offset 2",
+    ) or return;
+    expect_base64_error(
+        decode_base64("ab=c"),
+        "decode_base64: unexpected padding '=' at offset 2",
+    ) or return;
+    expect_base64_error(
+        decode_base64("____"),
+        "decode_base64: invalid character at offset 0",
+    ) or return;
+    expect_base64_error(
+        decode_base64_url("////"),
+        "decode_base64_url: invalid character at offset 0",
+    ) or return;
+    expect_base64_error(
+        decode_base64("Zh=="),
+        "decode_base64: non-zero trailing bits at offset 1",
+    ) or return;
+    expect_base64_error(
+        decode_base64("Zm9="),
+        "decode_base64: non-zero trailing bits at offset 2",
+    ) or return;
+    expect_base64_error(
+        decode_base64_url("Zh"),
+        "decode_base64_url: non-zero trailing bits at offset 1",
+    ) or return;
+    expect_base64_error(
+        decode_base64_url("Zm9"),
+        "decode_base64_url: non-zero trailing bits at offset 2",
+    ) or return;
+    return pass();
+};
+
+#test let hex_decode_errors(t: Test): Result[Void] = {
+    let _ = t;
+    expect_base64_error(
+        decode_hex("abc"),
+        "decode_hex: odd-length input of 3 characters",
+    ) or return;
+    expect_base64_error(
+        decode_hex("zz"),
+        "decode_hex: invalid hex digit at offset 0",
+    ) or return;
+    expect_base64_error(
+        decode_hex("00g0"),
+        "decode_hex: invalid hex digit at offset 2",
+    ) or return;
+    return pass();
+};
+
+#test let csv_roundtrip(t: Test): Result[Void] = {
+    let _ = t;
+    let simple = parse_csv("a,b,c\n1,2,3").unwrap();
+    #expect(simple.count() == 2) or return;
+    #expect(simple[0].count() == 3) or return;
+    #expect(simple[0][0] == "a") or return;
+    #expect(simple[1][2] == "3") or return;
+
+    let tricky = parse_csv("\"a,b\",\"say \"\"hi\"\"\"\n\"line1\nline2\",x").unwrap();
+    #expect(tricky.count() == 2) or return;
+    #expect(tricky[0][0] == "a,b") or return;
+    #expect(tricky[0][1] == "say \"hi\"") or return;
+    #expect(tricky[1][0] == "line1\nline2") or return;
+    #expect(tricky[1][1] == "x") or return;
+
+    let crlf = parse_csv("a,b\r\n").unwrap();
+    #expect(crlf.count() == 1) or return;
+    let blank = parse_csv("a\n\nb").unwrap();
+    #expect(blank.count() == 2) or return;
+
+    let rows = List[List[String]].new();
+    let row = List[String].new();
+    row.push("plain");
+    row.push("a,b");
+    row.push("say \"hi\"");
+    row.push("line1\nline2");
+    rows.push(row);
+    let text = to_csv(rows.into_slice());
+    #expect(
+        text == "plain,\"a,b\",\"say \"\"hi\"\"\",\"line1\nline2\"\n",
+    ) or return;
+
+    let back = parse_csv(text).unwrap();
+    #expect(back.count() == 1) or return;
+    #expect(back[0].count() == 4) or return;
+    #expect(back[0][1] == "a,b") or return;
+    #expect(back[0][2] == "say \"hi\"") or return;
+    #expect(back[0][3] == "line1\nline2") or return;
+
+    let one_empty = List[List[String]].new();
+    let empty_row = List[String].new();
+    empty_row.push("");
+    one_empty.push(empty_row);
+    let empty_text = to_csv(one_empty.into_slice());
+    #expect(empty_text == "\"\"\n") or return;
+    let empty_back = parse_csv(empty_text).unwrap();
+    #expect(empty_back.count() == 1) or return;
+    #expect(empty_back[0].count() == 1 and empty_back[0][0] == "") or return;
+    return pass();
+};
+
+#test let csv_decode_errors(t: Test): Result[Void] = {
+    let _ = t;
+    expect_base64_error(
+        parse_csv("\"abc"),
+        "parse_csv: unterminated quoted field starting at offset 0",
+    ) or return;
+    expect_base64_error(
+        parse_csv("a\"b"),
+        "parse_csv: unexpected quote in unquoted field at offset 1",
+    ) or return;
+    expect_base64_error(
+        parse_csv("\"ab\"x"),
+        "parse_csv: unexpected character after closing quote at offset 4",
+    ) or return;
+    return pass();
+};

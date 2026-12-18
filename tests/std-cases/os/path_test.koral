@@ -1,0 +1,109 @@
+using "std" { ... };
+using "std/os" { ... };
+using "std/testing" { ... };
+
+#test let path_components(t: Test): Result[Void] = {
+    let _ = t;
+    #expect("/usr/bin".to_path().is_absolute()) or return;
+    #expect(not "relative/path".to_path().is_absolute()) or return;
+    #expect(not "".to_path().is_absolute()) or return;
+    #expect("\\windows".to_path().is_absolute()) or return;
+
+    #expect("".to_path().join("b").to_string() == "b") or return;
+    #expect("a".to_path().join("").to_string() == "a") or return;
+    #expect("a".to_path().join("/b").to_string() == "/b") or return;
+    let joined = "a".to_path().join("b").to_string();
+    #expect(joined.contains("a") and joined.contains("b")) or return;
+
+    #expect("/path/to/file.txt".to_path().base_name() == "file.txt") or return;
+    #expect("file.txt".to_path().base_name() == "file.txt") or return;
+    #expect("/single".to_path().base_name() == "single") or return;
+    #expect("".to_path().base_name() == ".") or return;
+    #expect("/path/to/file.txt".to_path().dir_name().to_string() == "/path/to") or return;
+    #expect("/file".to_path().dir_name().to_string() == "/") or return;
+    #expect("file.txt".to_path().dir_name().to_string() == ".") or return;
+    #expect("".to_path().dir_name().to_string() == ".") or return;
+
+    #expect("file.txt".to_path().ext_name() == ".txt") or return;
+    #expect("archive.tar.gz".to_path().ext_name() == ".gz") or return;
+    #expect("noext".to_path().ext_name().is_empty()) or return;
+    #expect(".hidden".to_path().ext_name().is_empty()) or return;
+    #expect("file.txt".to_path().stem_name() == "file") or return;
+    #expect("archive.tar.gz".to_path().stem_name() == "archive.tar") or return;
+    #expect(".hidden".to_path().stem_name() == ".hidden") or return;
+    return pass();
+};
+
+#test let path_relations(t: Test): Result[Void] = {
+    let _ = t;
+    let path = "/a/b/c".to_path().normalize().to_string();
+    #expect(path.to_path().normalize().to_string() == path) or return;
+    #expect(
+        "/a/b".to_path().relative_to("/a/b".to_path()).unwrap().to_string() == ".",
+    ) or return;
+    #expect(
+        "/a/b/c".to_path().relative_to("/a".to_path()).unwrap().to_string() == "b/c",
+    ) or return;
+    #expect(
+        "/a".to_path().relative_to("/a/b/c".to_path()).unwrap().to_string() == "../..",
+    ) or return;
+    #expect(
+        "/a/c".to_path().relative_to("/a/b".to_path()).unwrap().to_string() == "../c",
+    ) or return;
+    #expect("/a".to_path().relative_to("".to_path()).is_error()) or return;
+    #expect("".to_path().relative_to("/a".to_path()).is_error()) or return;
+
+    #expect("/usr/bin/gcc".to_path().starts_with("/usr/bin".to_path())) or return;
+    #expect(not "/usr/bin".to_path().starts_with("/usr/bin/gcc".to_path())) or return;
+    #expect("/usr/bin".to_path().starts_with("/usr/bin".to_path())) or return;
+    #expect(not "/usr/bin".to_path().starts_with("/etc".to_path())) or return;
+    #expect("/usr/bin/gcc".to_path().ends_with("bin/gcc".to_path())) or return;
+    #expect("/usr/bin/gcc".to_path().ends_with("gcc".to_path())) or return;
+    #expect(not "/usr/bin".to_path().ends_with("/usr/bin/gcc".to_path())) or return;
+    #expect(not "/usr/bin".to_path().ends_with("etc".to_path())) or return;
+
+    #expect(not "a".to_path().starts_with("/".to_path())) or return;
+    #expect(not "/a/b".to_path().starts_with("a/b".to_path())) or return;
+    #expect(not "a/b".to_path().starts_with("/a/b".to_path())) or return;
+    #expect("/a/b".to_path().ends_with("b".to_path())) or return;
+    #expect(not "a/b".to_path().ends_with("/a/b".to_path())) or return;
+    #expect("/".to_path().starts_with("/".to_path())) or return;
+    #expect("/a/b".to_path().relative_to("a/b".to_path()).is_error()) or return;
+    #expect("a/b".to_path().relative_to("/a/b".to_path()).is_error()) or return;
+    #expect("C:/a".to_path().relative_to("D:/a".to_path()).is_error()) or return;
+    return pass();
+};
+
+#test let path_normalization(t: Test): Result[Void] = {
+    let _ = t;
+    #expect("/".to_path().normalize().to_string() == "/") or return;
+    #expect("//".to_path().normalize().to_string() == "//") or return;
+    #expect("///".to_path().normalize().to_string() == "//") or return;
+    #expect("C:/".to_path().normalize().to_string() == "C:/") or return;
+    #expect("C:".to_path().normalize().to_string() == "C:") or return;
+    #expect("C:/a/..".to_path().normalize().to_string() == "C:/") or return;
+    #expect("/a/..".to_path().normalize().to_string() == "/") or return;
+    #expect("".to_path().normalize().to_string() == "") or return;
+
+    #expect("a/./b".to_path().normalize().to_string() == "a/b") or return;
+    #expect("./a".to_path().normalize().to_string() == "a") or return;
+    #expect("a/b/..".to_path().normalize().to_string() == "a") or return;
+    #expect("a/b/../..".to_path().normalize().to_string() == "") or return;
+    #expect("a/../..".to_path().normalize().to_string() == "..") or return;
+    #expect("a/..a/..".to_path().normalize().to_string() == "a") or return;
+    #expect("...".to_path().normalize().to_string() == "...") or return;
+    #expect("/../..".to_path().normalize().to_string() == "/") or return;
+
+    #expect("..".to_path().normalize().to_string() == "..") or return;
+    #expect("../..".to_path().normalize().to_string() == "../..") or return;
+    #expect("../a/..".to_path().normalize().to_string() == "..") or return;
+    #expect("../../a/../b".to_path().normalize().to_string() == "../../b") or return;
+    #expect("a\\b".to_path().normalize().to_string() == "a/b") or return;
+    #expect("a/b/".to_path().normalize().to_string() == "a/b") or return;
+    #expect("a//b".to_path().normalize().to_string() == "a/b") or return;
+    #expect("\\a\\b".to_path().normalize().to_string() == "/a/b") or return;
+    #expect("a:b/../x".to_path().normalize().to_string() == "x") or return;
+    #expect("1:b/../x".to_path().normalize().to_string() == "x") or return;
+    #expect("C:/a/../x".to_path().normalize().to_string() == "C:/x") or return;
+    return pass();
+};

@@ -1,0 +1,62 @@
+using "std" { ... };
+using "std/os" { ... };
+using "std/testing" { ... };
+
+#test
+let os_temp_directory(t: Test): Result[Void] = {
+    let _ = t;
+    let temp = temp_dir();
+    #expect(not temp.is_empty()) or return;
+    #expect(file_info(temp).unwrap().is_dir()) or return;
+    if host_os().is_windows() then {
+        #expect(not temp.to_string().starts_with("/")) or return;
+    };
+    return pass();
+};
+
+#test let process_args(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(args().count() >= 1) or return;
+    return pass();
+};
+
+#test let environment_roundtrip(t: Test): Result[Void] = {
+    let scratch = t.temp_dir() or return;
+    let prefix = scratch.base_name();
+    let key_set_get = prefix + "_SET_GET";
+    let key_remove = prefix + "_REMOVE";
+    let key_all = prefix + "_ALL";
+    let key_missing = prefix + "_MISSING";
+
+    set_env(key_set_get, "value1") or return;
+    t.cleanup(() => remove_env(key_set_get));
+    #expect(env(key_set_get) == Option[String].Some("value1")) or return;
+    set_env(key_set_get, "value2") or return;
+    #expect(env(key_set_get) == Option[String].Some("value2")) or return;
+    #expect(env(key_missing).is_none()) or return;
+
+    set_env(key_remove, "to_remove") or return;
+    #expect(env(key_remove).is_some()) or return;
+    remove_env(key_remove) or return;
+    #expect(env(key_remove).is_none()) or return;
+
+    set_env(key_all, "findme") or return;
+    t.cleanup(() => remove_env(key_all));
+    let mutable found = false;
+    for pair in env_all() then {
+        if pair.first == key_all then {
+            #expect(pair.second == "findme") or return;
+            found = true;
+        };
+    };
+    #expect(found) or return;
+
+    let system_temp = temp_dir();
+    #expect(not system_temp.is_empty()) or return;
+    #expect(file_info(system_temp).unwrap().is_dir()) or return;
+    let current = current_dir().unwrap();
+    #expect(not current.is_empty()) or return;
+    #expect(file_info(current).unwrap().is_dir()) or return;
+    #expect(not hostname().unwrap().is_empty()) or return;
+    return pass();
+};

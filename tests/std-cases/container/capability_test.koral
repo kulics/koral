@@ -1,0 +1,462 @@
+using "std" { ... };
+using "std/container" { ... };
+using "std/io" { ByteBuffer, Writer };
+using "std/sync" { ConcurrentDict, ConcurrentSet, ConcurrentDeque };
+using "std/testing" { ... };
+
+private let panic_bitset_insert(): Void = {
+    let bits = BitSet.new(8);
+    bits.insert(UInt(9));
+};
+
+private let panic_list_reserve_negative(): Void = {
+    List[Int].new().reserve(0 - 1);
+};
+
+private let panic_list_insert_negative(): Void = {
+    let list: List[Int] = [1, 2, 3];
+    list.insert_at(-1, 9);
+};
+
+private let panic_list_new_negative_capacity(): List[Int] =
+    List[Int].new(capacity = -1);
+
+private let panic_list_negative_index(): Int = {
+    let list: List[Int] = [1, 2, 3];
+    return list[-1];
+};
+
+private let panic_list_swap_out_of_bounds(): Void = {
+    let list = [1, 2, 3];
+    list.swap_at(0, 7);
+};
+
+private let panic_list_truncate_negative(): Void = {
+    let list = [1, 2, 3];
+    list.truncate(0 - 1);
+};
+
+#test(expect_panic = "BitSet insert index out of bounds")
+let bitset_insert_bounds(t: Test): Result[Void] = {
+    let _ = t;
+    panic_bitset_insert();
+    return never();
+};
+
+#test(expect_panic = "List reserve negative additional")
+let list_reserve_negative(t: Test): Result[Void] = {
+    let _ = t;
+    panic_list_reserve_negative();
+    return never();
+};
+
+#test(expect_panic = "List insert_at index out of bounds")
+let list_insert_negative(t: Test): Result[Void] = {
+    let _ = t;
+    panic_list_insert_negative();
+    return never();
+};
+
+#test(expect_panic = "List.new negative capacity")
+let list_new_negative_capacity(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = panic_list_new_negative_capacity();
+    return never();
+};
+
+#test(expect_panic = "List index out of bounds")
+let list_negative_index(t: Test): Result[Void] = {
+    let _ = t;
+    let _ = panic_list_negative_index();
+    return never();
+};
+
+#test(expect_panic = "List swap_at index out of bounds")
+let list_swap_out_of_bounds(t: Test): Result[Void] = {
+    let _ = t;
+    panic_list_swap_out_of_bounds();
+    return never();
+};
+
+#test(expect_panic = "List truncate negative length")
+let list_truncate_negative(t: Test): Result[Void] = {
+    let _ = t;
+    panic_list_truncate_negative();
+    return never();
+};
+
+#test let bitset_operations(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable bits = BitSet.new(100);
+    bits.insert(UInt(2));
+    bits.insert(UInt(5));
+    bits.insert(UInt(5));
+    bits.insert(UInt(9));
+    #expect(bits.contains(UInt(5))) or return;
+    #expect(not bits.contains(UInt(6))) or return;
+    #expect(bits.count() == 3) or return;
+    #expect(not bits.is_empty()) or return;
+    #expect(bits.remove(UInt(9))) or return;
+
+    bits.insert(UInt(9));
+    let mutable values = List[UInt].new();
+    for value in bits then {
+        values.push(value);
+    };
+    #expect(values == [UInt(2), UInt(5), UInt(9)]) or return;
+
+    let other = BitSet.new(100);
+    other.insert(UInt(2));
+    other.insert(UInt(5));
+    other.insert(UInt(7));
+    other.insert(UInt(11));
+    #expect(bits.union(other).count() == 5) or return;
+    #expect(bits.intersection(other).count() == 2) or return;
+    #expect(bits.difference(other).count() == 1) or return;
+    #expect(bits.symmetric_difference(other).count() == 3) or return;
+    #expect(bits.complement().count() == 97) or return;
+    #expect(not bits.contains(UInt(500))) or return;
+    #expect(bits.insert(UInt(3))) or return;
+    return pass();
+};
+
+#test let queue_operations(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable queue = Queue[Int].new();
+    #expect(queue.is_empty()) or return;
+    queue.push(1);
+    queue.push(2);
+    queue.push(3);
+    #expect(queue.count() == 3) or return;
+    #expect(queue.peek().unwrap() == 1) or return;
+    #expect(queue.pop().unwrap() == 1) or return;
+    #expect(queue.peek().unwrap() == 2) or return;
+
+    queue.push(4);
+    let mutable values = List[Int].new();
+    for value in queue then {
+        values.push(value);
+    };
+    #expect(values == [2, 3, 4]) or return;
+
+    let original = Queue[Int].new();
+    original.push(10);
+    original.push(20);
+    let copy = Queue[Int].new();
+    copy.push(10);
+    copy.push(20);
+    let _ = copy.pop();
+    copy.push(30);
+    #expect(original.count() == 2) or return;
+    #expect(original.peek().unwrap() == 10) or return;
+    #expect(copy.count() == 2) or return;
+    #expect(copy.peek().unwrap() == 20) or return;
+
+    queue.clear();
+    #expect(queue.is_empty()) or return;
+    #expect(queue.pop().is_none()) or return;
+    #expect(queue.peek().is_none()) or return;
+    return pass();
+};
+
+#test let stack_operations(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable stack = Stack[Int].new();
+    #expect(stack.is_empty()) or return;
+    stack.push(1);
+    stack.push(2);
+    stack.push(3);
+    #expect(stack.count() == 3) or return;
+    #expect(stack.peek().unwrap() == 3) or return;
+    #expect(stack.pop().unwrap() == 3) or return;
+    #expect(stack.peek().unwrap() == 2) or return;
+
+    let mutable values = List[Int].new();
+    for value in stack then {
+        values.push(value);
+    };
+    #expect(values == [2, 1]) or return;
+
+    let original = Stack[Int].new();
+    original.push(10);
+    original.push(20);
+    let copy = Stack[Int].new();
+    copy.push(10);
+    copy.push(20);
+    copy.push(30);
+    let _ = copy.pop();
+    copy.push(99);
+    #expect(original.count() == 2) or return;
+    #expect(original.peek().unwrap() == 20) or return;
+    #expect(copy.count() == 3) or return;
+    #expect(copy.peek().unwrap() == 99) or return;
+
+    stack.clear();
+    #expect(stack.is_empty()) or return;
+    #expect(stack.pop().is_none()) or return;
+    #expect(stack.peek().is_none()) or return;
+    return pass();
+};
+
+#test let priority_queue_operations(t: Test): Result[Void] = {
+    let _ = t;
+    let queue = PriorityQueue[Int].new();
+    #expect(queue.is_empty()) or return;
+    queue.push(10);
+    queue.push(3);
+    queue.push(25);
+    queue.push(7);
+    #expect(queue.count() == 4) or return;
+    #expect(queue.peek() == Option[Int].Some(25)) or return;
+    #expect(queue.pop() == Option[Int].Some(25)) or return;
+    #expect(queue.pop() == Option[Int].Some(10)) or return;
+    #expect(queue.pop() == Option[Int].Some(7)) or return;
+    #expect(queue.pop() == Option[Int].Some(3)) or return;
+    #expect(queue.pop().is_none()) or return;
+
+    let copy_source = PriorityQueue[Int].new();
+    copy_source.push(5);
+    copy_source.push(9);
+    let copy = PriorityQueue[Int].new();
+    copy.push(5);
+    copy.push(9);
+    copy.push(20);
+    let _ = copy.pop();
+    copy.push(1);
+    #expect(copy_source.count() == 2) or return;
+    #expect(copy_source.peek() == Option[Int].Some(9)) or return;
+    #expect(copy.count() == 3) or return;
+    #expect(copy.peek() == Option[Int].Some(9)) or return;
+    let mutable sum = 0;
+    for value in copy then {
+        sum += value;
+    };
+    #expect(sum == 15) or return;
+    copy.clear();
+    #expect(copy.is_empty()) or return;
+    #expect(copy.peek().is_none()) or return;
+    return pass();
+};
+
+#test let priority_queue_ordering(t: Test): Result[Void] = {
+    let _ = t;
+    let max_queue = PriorityQueue[Int].from_list(
+        [3, 1, 4, 1, 5, 9, 2, 6],
+        order = HeapOrder.Max(),
+    );
+    #expect(max_queue.count() == 8) or return;
+    #expect(max_queue.pop() == Option[Int].Some(9)) or return;
+    #expect(max_queue.pop() == Option[Int].Some(6)) or return;
+    #expect(max_queue.pop() == Option[Int].Some(5)) or return;
+    #expect(max_queue.pop() == Option[Int].Some(4)) or return;
+
+    let default_queue = PriorityQueue[Int].from_list([2, 7, 1]);
+    #expect(default_queue.pop() == Option[Int].Some(7)) or return;
+    #expect(default_queue.pop() == Option[Int].Some(2)) or return;
+    #expect(default_queue.pop() == Option[Int].Some(1)) or return;
+
+    let min_queue = PriorityQueue[Int].from_list(
+        [3, 1, 4, 1, 5, 9, 2, 6],
+        order = HeapOrder.Min(),
+    );
+    #expect(min_queue.pop() == Option[Int].Some(1)) or return;
+    #expect(min_queue.pop() == Option[Int].Some(1)) or return;
+    #expect(min_queue.pop() == Option[Int].Some(2)) or return;
+    #expect(min_queue.pop() == Option[Int].Some(3)) or return;
+
+    let min_push = PriorityQueue[Int].new(order = HeapOrder.Min());
+    min_push.push(5);
+    min_push.push(2);
+    min_push.push(8);
+    min_push.push(1);
+    #expect(min_push.pop() == Option[Int].Some(1)) or return;
+    #expect(min_push.pop() == Option[Int].Some(2)) or return;
+
+    let mixed = PriorityQueue[Int].new();
+    mixed.push(1);
+    mixed.push(9);
+    mixed.push(4);
+    #expect(mixed.pop() == Option[Int].Some(9)) or return;
+    mixed.push(11);
+    #expect(mixed.pop() == Option[Int].Some(11)) or return;
+    #expect(mixed.pop() == Option[Int].Some(4)) or return;
+    #expect(mixed.pop() == Option[Int].Some(1)) or return;
+    #expect(mixed.pop().is_none()) or return;
+    return pass();
+};
+
+#test let dict_set_equality(t: Test): Result[Void] = {
+    let _ = t;
+    let first = Dict[String, Int].new();
+    first.insert("x", 1);
+    first.insert("y", 2);
+    first.insert("z", 3);
+    let reordered = Dict[String, Int].new();
+    reordered.insert("z", 3);
+    reordered.insert("y", 2);
+    reordered.insert("x", 1);
+    #expect(first == reordered) or return;
+
+    let different_value = Dict[String, Int].new();
+    different_value.insert("x", 1);
+    different_value.insert("y", 2);
+    different_value.insert("z", 4);
+    #expect(first != different_value) or return;
+    let different_key = Dict[String, Int].new();
+    different_key.insert("x", 1);
+    different_key.insert("y", 2);
+    different_key.insert("w", 3);
+    #expect(first != different_key) or return;
+    let smaller = Dict[String, Int].new();
+    smaller.insert("x", 1);
+    #expect(first != smaller) or return;
+    #expect(Dict[String, Int].new() == Dict[String, Int].new()) or return;
+
+    let set = Set[Int].new();
+    set.insert(1);
+    set.insert(2);
+    set.insert(3);
+    let set_reordered = Set[Int].new();
+    set_reordered.insert(3);
+    set_reordered.insert(1);
+    set_reordered.insert(2);
+    #expect(set == set_reordered) or return;
+    let different_set = Set[Int].new();
+    different_set.insert(1);
+    different_set.insert(2);
+    different_set.insert(4);
+    #expect(set != different_set) or return;
+    let subset = Set[Int].new();
+    subset.insert(1);
+    subset.insert(2);
+    #expect(set != subset) or return;
+    #expect(Set[Int].new() == Set[Int].new()) or return;
+    return pass();
+};
+
+#test let list_queries_and_partition(t: Test): Result[Void] = {
+    let _ = t;
+    let values = [10, 20, 30, 20];
+    #expect(values.find(20) == Option[Int].Some(1)) or return;
+    #expect(values.find(20, from = 2) == Option[Int].Some(3)) or return;
+    #expect(values.find_last(20) == Option[Int].Some(3)) or return;
+    #expect(values.find_last(10) == Option[Int].Some(0)) or return;
+    #expect(values.find(99).is_none()) or return;
+    #expect(values.find(10, from = -1).is_none()) or return;
+    #expect(values.find(10, from = 5).is_none()) or return;
+    #expect(values.find(10, from = 4).is_none()) or return;
+    #expect(List[Int].new().find(1).is_none()) or return;
+
+    let truncated = [1, 2, 3, 4];
+    truncated.truncate(2);
+    #expect(truncated == [1, 2]) or return;
+    truncated.truncate(2);
+    truncated.truncate(9);
+    #expect(truncated == [1, 2]) or return;
+    truncated.truncate(0);
+    #expect(truncated.is_empty()) or return;
+
+    let partitioned = [1, 2, 3, 4, 5].partition((value) => value % 2 == 0);
+    #expect(partitioned.first == [2, 4]) or return;
+    #expect(partitioned.second == [1, 3, 5]) or return;
+    #expect(
+        [2, 4].partition((value) => value % 2 == 0).second.is_empty(),
+    ) or return;
+    #expect(
+        [1, 3].partition((value) => value % 2 == 0).first.is_empty(),
+    ) or return;
+
+    let swapped = [1, 2, 3];
+    swapped.swap_at(0, 2);
+    #expect(swapped == [3, 2, 1]) or return;
+    swapped.swap_at(1, 1);
+    #expect(swapped == [3, 2, 1]) or return;
+    return pass();
+};
+
+#test let list_get_is_total(t: Test): Result[Void] = {
+    let _ = t;
+    let values: List[Int] = [1, 2, 3];
+    #expect(values.get(-1).is_none()) or return;
+    #expect(values.get(3).is_none()) or return;
+    #expect(values.get(0) == Option[Int].Some(1)) or return;
+    return pass();
+};
+
+#test let container_reserve(t: Test): Result[Void] = {
+    let _ = t;
+    let list = List[Int].new();
+    #expect(list.is_empty()) or return;
+    list.reserve(100);
+    list.push(1);
+    list.push(2);
+    #expect(list.count() == 2) or return;
+
+    let dict = Dict[String, Int].new();
+    dict.reserve(64);
+    dict.insert("a", 1);
+    dict.insert("b", 2);
+    #expect(dict.count() == 2) or return;
+
+    let set = Set[Int].new();
+    set.reserve(64);
+    set.insert(3);
+    #expect(set.count() == 1) or return;
+
+    let deque = Deque[Int].new();
+    #expect(deque.is_empty()) or return;
+    deque.reserve(32);
+    deque.push_back(4);
+    deque.push_front(5);
+    #expect(deque.count() == 2) or return;
+
+    let queue = Queue[Int].new();
+    queue.reserve(16);
+    queue.push(6);
+    #expect(queue.pop() == Option[Int].Some(6)) or return;
+
+    let stack = Stack[Int].new();
+    stack.reserve(16);
+    stack.push(7);
+    #expect(stack.pop() == Option[Int].Some(7)) or return;
+
+    let priority_queue = PriorityQueue[Int].new();
+    priority_queue.reserve(16);
+    priority_queue.push(8);
+    #expect(priority_queue.pop() == Option[Int].Some(8)) or return;
+
+    let byte_buffer = ByteBuffer.new();
+    #expect(byte_buffer.try_into_string().unwrap() == "") or return;
+    byte_buffer.reserve(64);
+    byte_buffer.write_all(from = "xy".as_bytes()) or return;
+    #expect(byte_buffer.try_into_string().unwrap() == "xy") or return;
+
+    let string_builder = StringBuilder.new();
+    #expect(string_builder.is_empty()) or return;
+    string_builder.reserve(64);
+    string_builder.push_string("hi");
+    #expect(string_builder.into_string() == "hi") or return;
+
+    let concurrent_dict = ConcurrentDict[String, Int].new();
+    concurrent_dict.reserve(32);
+    #expect(concurrent_dict.insert("k", 9) == Option[Int].None()) or return;
+    #expect(concurrent_dict.insert("k", 10) == Option[Int].Some(9)) or return;
+
+    let concurrent_set = ConcurrentSet[Int].new();
+    concurrent_set.reserve(32);
+    concurrent_set.insert(11);
+    #expect(concurrent_set.count() == 1) or return;
+
+    let concurrent_deque = ConcurrentDeque[Int].new();
+    #expect(concurrent_deque.is_empty()) or return;
+    concurrent_deque.reserve(32);
+    concurrent_deque.push_back(12);
+    #expect(concurrent_deque.pop_front() == Option[Int].Some(12)) or return;
+
+    let replaced = Dict[String, Int].new();
+    #expect(replaced.insert("x", 1) == Option[Int].None()) or return;
+    #expect(replaced.insert("x", 2) == Option[Int].Some(1)) or return;
+    #expect(replaced.insert("x", 3) == Option[Int].Some(2)) or return;
+    #expect(replaced["x"] == 3) or return;
+    return pass();
+};
