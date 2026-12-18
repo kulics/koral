@@ -1,51 +1,569 @@
 using "std" { ... };
+using "std/io" { Reader, SystemError, Writer };
 using "std/os" { ... };
 using "std/proc" { ... };
 using "std/testing" { ... };
+using "std/time" { MonoTime };
 
-private let echo_command(text: String): Command = {
+private let proc_echo_command(text: String): Command = {
     if host_os().is_windows() then {
-        return Command.new("cmd").arg("/c echo " + text + " & rem ");
+        return Command.new("cmd").arg("/d /c echo " + text + " & rem ");
     };
     return Command.new("echo").arg(text);
 };
 
+private let proc_shell_command(windows: String, posix: String): Command = {
+    if host_os().is_windows() then {
+        return Command.new("cmd").arg("/d /c " + windows + " & rem ");
+    };
+    return Command.new("sh").arg("-c").arg(posix);
+};
+
+private let proc_exit_command(code: Int): Command = {
+    if host_os().is_windows() then {
+        return Command.new("cmd").arg("/d /c exit " + code.to_string() + " & rem ");
+    };
+    return Command.new("sh").arg("-c").arg("exit " + code.to_string());
+};
+
+private let proc_stdin_echo_command(): Command = {
+    if host_os().is_windows() then {
+        return Command.new("more");
+    };
+    return Command.new("cat");
+};
+
+private let proc_slow_command(): Command = {
+    if host_os().is_windows() then {
+        return Command.new("ping").arg("-n").arg("30").arg("127.0.0.1");
+    };
+    return Command.new("sleep").arg("30");
+};
+
+private let proc_partial_then_slow_command(): Command = {
+    if host_os().is_windows() then {
+        return Command.new("ping").arg("-n").arg("30").arg("127.0.0.1");
+    };
+    return Command.new("sh").arg("-c").arg("echo partial; exec sleep 30");
+};
+
+private let proc_probe_program_path(): Path = {
+    let name = if host_os().is_windows() then "cmd" else "sh";
+    return find_program(name).expect("platform shell must be available");
+};
+
+private let proc_copy_executable(source: Path, destination: Path): Result[Void] = {
+    copy_file(source, to = destination) or return;
+    if not host_os().is_windows() then {
+        set_permissions(destination, Permission.from_mode(0o755)) or return;
+    };
+    return pass();
+};
+
+private let proc_probe_exit(program: String): Result[ExitStatus] = {
+    if host_os().is_windows() then {
+        return Command.new(program).arg("/d /c exit 0 & rem ").run();
+    };
+    return Command.new(program).arg("-c").arg("exit 0").run();
+};
+
+private let proc_restore_env(name: String, value: Option[String]): Result[Void] = {
+    return when value in {
+        .Some(old_value) then set_env(name, old_value),
+        .None() then remove_env(name),
+    };
+};
+
+private let proc_reap(process: Process): Result[Void] = {
+    let _ = process.kill();
+    let _ = process.wait();
+    return pass();
+};
+
+private let proc_wait_for_death(pid: UInt32): Bool = {
+    let mutable remaining = 500;
+    while remaining > 0 then {
+        if not is_process_alive(pid) then {
+            return true;
+        };
+        let _ = sleep(10ms);
+        remaining -= 1;
+    };
+    return not is_process_alive(pid);
+};
+
+private let proc_kill_pid_if_alive(pid: UInt32): Result[Void] = {
+    if is_process_alive(pid) then {
+        kill_process(pid) or return;
+    };
+    if proc_wait_for_death(pid) then {
+        return pass();
+    };
+    return fail("child process did not exit during cleanup");
+};
+
 #test(timeout = 10s)
-let command_builder_output_env_and_cwd(t: Test): Result[Void] = {
-    let output = echo_command("builder_test").run_output() or return;
+let command_builder_and_execution(t: Test): Result[Void] = {
+    let _ = t;
+    let output = proc_echo_command("builder_test").run_output() or return;
     #expect(output.is_success()) or return;
     #expect(output.stdout_text_lossy().contains("builder_test")) or return;
+    #expect(output.stderr.count() == 0) or return;
+    #expect(output.code() == Option[Int].Some(0)) or return;
 
-    let env_result = if host_os().is_windows() then {
-        Command.new("cmd")
-            .arg("/c set KORAL_TEST_VAR & rem ")
-            .with_env("KORAL_TEST_VAR", "hello_env")
-            .run_output()
-    } else {
-        Command.new("sh")
-            .arg("-c")
-            .arg("echo $KORAL_TEST_VAR")
-            .with_env("KORAL_TEST_VAR", "hello_env")
-            .run_output()
-    };
-    let env_output = env_result or return;
-    #expect(env_output.is_success()) or return;
-    #expect(env_output.stdout_text_lossy().contains("hello_env")) or return;
-
-    let cwd_dir = t.temp_dir() or return;
-    let cwd_result = if host_os().is_windows() then {
-        Command.new("cmd")
-            .arg("/c cd & rem ")
-            .with_current_dir(cwd_dir)
-            .run_output()
-    } else {
-        Command.new("pwd").with_current_dir(cwd_dir).run_output()
-    };
-    let cwd_output = cwd_result or return;
-    #expect(cwd_output.is_success()) or return;
-    #expect(cwd_output.stdout_text_lossy().contains("koral-test-")) or return;
-
-    let status = echo_command("run_only").run() or return;
+    let status = proc_echo_command("run_only").with_stdout(IoRedirect.Null()).run() or return;
     #expect(status.is_success()) or return;
+    #expect(status.code() == Option[Int].Some(0)) or return;
+    #expect(status.signal().is_none()) or return;
+    #expect(status.to_string().contains("ExitStatus")) or return;
+
+    let failure = proc_exit_command(7).run() or return;
+    #expect(not failure.is_success()) or return;
+    #expect(failure.code().is_some()) or return;
+
+    let mutable echo_args = List[String].new();
+    echo_args.push("hello_from_command");
+    let convenience = run_command_output(
+        if host_os().is_windows() then "cmd" else "echo",
+        if host_os().is_windows() then ["/d /c echo hello_from_command & rem "] else echo_args,
+    ) or return;
+    #expect(convenience.is_success()) or return;
+    #expect(convenience.stdout_text_lossy().contains("hello_from_command")) or return;
+
+    let run_args = List[String].new();
+    let run_status = run_command(
+        if host_os().is_windows() then "cmd" else "true",
+        if host_os().is_windows() then ["/d /c exit 0 & rem "] else run_args,
+    ) or return;
+    #expect(run_status.is_success()) or return;
+    #expect(args().count() >= 1) or return;
+    #expect(current_pid() > UInt32(0)) or return;
+    return pass();
+};
+
+#test(timeout = 10s)
+let command_output_preserves_bytes(t: Test): Result[Void] = {
+    let _ = t;
+    let output = proc_echo_command("hello_bytes").run_output() or return;
+    #expect(output.stdout.count() > 0) or return;
+    #expect(output.stdout_text_lossy().contains("hello_bytes")) or return;
+    let checked = String.from_bytes(output.stdout.as_slice()) or return;
+    #expect(checked.contains("hello_bytes")) or return;
+    #expect(output.stderr.count() == 0) or return;
+    #expect(output.to_string().contains("CommandOutput")) or return;
+    return pass();
+};
+
+#test(timeout = 10s)
+let command_configuration_getters_and_environment(t: Test): Result[Void] = {
+    let work = t.temp_dir() or return;
+    let command = Command.new("prog")
+        .arg("a")
+        .arg("b")
+        .with_current_dir(work)
+        .with_stdin(IoRedirect.Null())
+        .with_timeout(Option[Duration].Some(250ms));
+    #expect(command.program() == "prog") or return;
+    #expect(command.arguments().count() == 2) or return;
+    command.arguments().push("not_shared");
+    #expect(command.arguments().count() == 2) or return;
+    #expect(command.current_dir().unwrap() == work) or return;
+    #expect(command.stdin().to_string() == "null") or return;
+    #expect(command.stdout().to_string() == "inherit") or return;
+    #expect(command.stderr().to_string() == "inherit") or return;
+    #expect(command.timeout() == Option[Duration].Some(250ms)) or return;
+
+    let env_output = proc_shell_command(
+        "set KORAL_TEST_VAR",
+        "printf %s $KORAL_TEST_VAR",
+    ).with_env("KORAL_TEST_VAR", "hello_env").run_output() or return;
+    #expect(env_output.is_success()) or return;
+    if host_os().is_windows() then {
+        #expect(env_output.stdout_text_lossy().contains("KORAL_TEST_VAR=hello_env")) or return;
+    } else {
+        #expect(env_output.stdout_text_lossy().trim_ascii() == "hello_env") or return;
+    };
+
+    let cwd_output = proc_shell_command("cd", "pwd")
+        .with_current_dir(work)
+        .run_output() or return;
+    #expect(cwd_output.is_success()) or return;
+    #expect(cwd_output.stdout_text_lossy().contains(work.base_name())) or return;
+    return pass();
+};
+
+#test(timeout = 10s)
+let command_environment_edit_model(t: Test): Result[Void] = {
+    let _ = t;
+    let inherited = proc_shell_command(
+        "set KORAL_ENV_EDIT",
+        "printf '%s:%s' $KORAL_ENV_EDIT $HOME",
+    ).with_env("KORAL_ENV_EDIT", "set").run_output() or return;
+    #expect(inherited.is_success()) or return;
+    if host_os().is_windows() then {
+        #expect(inherited.stdout_text_lossy().contains("KORAL_ENV_EDIT=set")) or return;
+        let parent_value = proc_shell_command("set USERNAME", "").run_output() or return;
+        #expect(
+            parent_value.stdout_text_lossy().trim_ascii().starts_with("USERNAME="),
+        ) or return;
+    } else {
+        #expect(inherited.stdout_text_lossy().starts_with("set:")) or return;
+        #expect(inherited.stdout_text_lossy().count() > 4) or return;
+    };
+
+    let removed = proc_shell_command(
+        "set KORAL_ENV_EDIT",
+        "printf '[%s]:%s' $KORAL_ENV_EDIT $HOME",
+    ).remove_env("KORAL_ENV_EDIT").run_output() or return;
+    if host_os().is_windows() then {
+        #expect(removed.stdout_text_lossy().trim_ascii() == "") or return;
+    } else {
+        #expect(removed.stdout_text_lossy().starts_with("[]:")) or return;
+        #expect(removed.stdout_text_lossy().count() > 3) or return;
+    };
+
+    let cleared = proc_shell_command(
+        "set USERNAME",
+        "printf '[%s]' $USERNAME",
+    ).clear_env().run_output() or return;
+    if host_os().is_windows() then {
+        #expect(cleared.stdout_text_lossy().trim_ascii() == "") or return;
+    } else {
+        #expect(cleared.stdout_text_lossy().trim_ascii() == "[]") or return;
+    };
+
+    let last = proc_shell_command(
+        "set KORAL_ENV_EDIT",
+        "printf '%s' $KORAL_ENV_EDIT",
+    ).with_env("KORAL_ENV_EDIT", "first")
+        .with_env("KORAL_ENV_EDIT", "last")
+        .run_output() or return;
+    let expected_last = if host_os().is_windows() then "KORAL_ENV_EDIT=last" else "last";
+    #expect(last.stdout_text_lossy().trim_ascii() == expected_last) or return;
+
+    let mutable i = 0;
+    while i < 30 then {
+        let loop_output = proc_shell_command("echo loop", "echo loop")
+            .with_env("KORAL_ENV_LOOP", "1")
+            .run_output() or return;
+        #expect(loop_output.stdout_text_lossy().trim_ascii() == "loop") or return;
+        i += 1;
+    };
+    return pass();
+};
+
+#test(timeout = 10s)
+let command_stdin_bytes_and_merged_stderr(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable bytes = List[UInt8].new();
+    for byte in "hello-bytes".as_bytes() then {
+        bytes.push(byte);
+    };
+    let fed = proc_stdin_echo_command()
+        .with_stdin(IoRedirect.Bytes(bytes.into_frozen_list()))
+        .run_output() or return;
+    #expect(fed.is_success()) or return;
+    #expect(fed.stdout_text_lossy().contains("hello-bytes")) or return;
+
+    let merged = proc_shell_command(
+        "echo out1 & echo err1 1>&2",
+        "echo out1; echo err1 1>&2",
+    ).with_stderr(IoRedirect.ToStdout()).run_output() or return;
+    #expect(merged.stdout_text_lossy().contains("out1")) or return;
+    #expect(merged.stdout_text_lossy().contains("err1")) or return;
+    #expect(merged.stderr.count() == 0) or return;
+    return pass();
+};
+
+#test(timeout = 15s)
+let process_pipes_and_repeated_wait(t: Test): Result[Void] = {
+    let work = t.temp_dir() or return;
+    let echoing_command = if host_os().is_windows() then {
+        let batch = work.join("stdin_probe.bat");
+        write_text_file(
+            batch,
+            content = "@echo off\r\nset /p KORAL_INPUT=\r\necho %KORAL_INPUT%\r\n",
+        ) or return;
+        Command.new(batch.to_string())
+    } else {
+        Command.new("cat")
+    };
+    let echoing = echoing_command
+        .with_stdin(IoRedirect.Piped())
+        .with_stdout(IoRedirect.Piped())
+        .spawn() or return;
+    t.cleanup(() => proc_reap(echoing));
+    when echoing.take_stdin_pipe() in {
+        .Some(stdin) then {
+            let text = if host_os().is_windows() then "hello_pipe\r\n" else "hello_pipe";
+            #expect(stdin.write(from = text.as_bytes()).unwrap() > 0) or return;
+        },
+        .None() then return fail("spawned command did not expose stdin pipe"),
+    };
+    let output = echoing.wait_output() or return;
+    #expect(output.is_success()) or return;
+    #expect(output.stdout_text_lossy().contains("hello_pipe")) or return;
+
+    let piping = proc_echo_command("eof_test").with_stdout(IoRedirect.Piped()).spawn() or return;
+    t.cleanup(() => proc_reap(piping));
+    let first = piping.take_stdout_pipe();
+    let second = piping.take_stdout_pipe();
+    #expect(first.is_some()) or return;
+    #expect(second.is_none()) or return;
+    when first in {
+        .Some(stdout) then {
+            let mutable buffer = make_bytes(128);
+            let mutable total = 0;
+            let mutable eof = false;
+            while not eof then {
+                let count = stdout.read(into = buffer) or return;
+                if count == 0 then {
+                    eof = true;
+                } else {
+                    total += count;
+                };
+            };
+            #expect(total > 0) or return;
+        },
+        .None() then {},
+    };
+    let first_wait = piping.wait() or return;
+    let second_wait = piping.wait() or return;
+    #expect(first_wait.is_success() and second_wait.is_success()) or return;
+    #expect(first_wait.code() == second_wait.code()) or return;
+    return pass();
+};
+
+#test(timeout = 10s)
+let command_timeout_is_typed_and_preserves_output(t: Test): Result[Void] = {
+    let _ = t;
+    let timed = proc_slow_command()
+        .with_stdout(IoRedirect.Null())
+        .with_stderr(IoRedirect.Null())
+        .with_timeout(Option[Duration].Some(200ms));
+    let started = MonoTime.now();
+    when timed.run() in {
+        .Ok(_) then return fail("timed run unexpectedly succeeded"),
+        .Error(error) then {
+            #expect(error.message().contains("timeout:")) or return;
+            if error is run_error: RunError then {
+                #expect(run_error.kind() is .Timeout()) or return;
+                #expect(run_error.program().count() > 0) or return;
+                #expect(run_error.partial_stdout().unwrap().is_empty()) or return;
+            } else {
+                return fail("run timeout did not retain RunError");
+            };
+        },
+    };
+    #expect(started.elapsed() < 5s) or return;
+    #expect(timed.timeout() == Option[Duration].Some(200ms)) or return;
+
+    let partial = proc_partial_then_slow_command()
+        .with_timeout(Option[Duration].Some(500ms))
+        .run_output();
+    when partial in {
+        .Ok(_) then return fail("captured timeout unexpectedly succeeded"),
+        .Error(error) then {
+            #expect(error.message().contains("timeout:")) or return;
+            if error is run_error: RunError then {
+                #expect(run_error.kind() is .Timeout()) or return;
+                #expect(run_error.partial_stdout().unwrap().count() > 0) or return;
+                #expect(run_error.partial_stderr().is_some()) or return;
+            } else {
+                return fail("run_output timeout did not retain RunError");
+            };
+        },
+    };
+    return pass();
+};
+
+#test(timeout = 15s)
+let process_detach_and_try_wait(t: Test): Result[Void] = {
+    let quick = proc_exit_command(0).spawn() or return;
+    t.cleanup(() => proc_reap(quick));
+    let polled = quick.try_wait(timeout = 5s) or return;
+    #expect(polled.is_some()) or return;
+    #expect(polled.unwrap().is_success()) or return;
+
+    let lingering = proc_slow_command()
+        .with_stdout(IoRedirect.Null())
+        .with_stderr(IoRedirect.Null())
+        .spawn() or return;
+    t.cleanup(() => proc_reap(lingering));
+    #expect(lingering.try_wait(timeout = 150ms).unwrap().is_none()) or return;
+    lingering.kill() or return;
+    let killed = lingering.wait() or return;
+    #expect(not killed.is_success()) or return;
+
+    let detached = proc_slow_command()
+        .with_stdout(IoRedirect.Null())
+        .with_stderr(IoRedirect.Null())
+        .spawn() or return;
+    let detached_pid = detached.pid();
+    t.cleanup(() => proc_kill_pid_if_alive(detached_pid));
+    detached.detach();
+    #expect(detached.wait().is_error()) or return;
+    #expect(detached.try_wait().is_error()) or return;
+    #expect(detached.kill().is_ok()) or return;
+    proc_kill_pid_if_alive(detached_pid) or return;
+    return pass();
+};
+
+#test(timeout = 10s)
+let process_find_program_and_spawn_errors(t: Test): Result[Void] = {
+    let root = t.temp_dir() or return;
+    #expect(find_program(if host_os().is_windows() then "cmd" else "sh").is_some()) or return;
+    #expect(find_program("koral_definitely_missing_program_xyz").is_none()) or return;
+
+    let missing_name = "koral_definitely_missing_program_xyz";
+    when Command.new(missing_name).spawn() in {
+        .Ok(process) then {
+            let _ = proc_reap(process);
+            return fail("missing direct spawn unexpectedly succeeded");
+        },
+        .Error(error) then {
+            if error is spawn_error: SpawnError then {
+                #expect(spawn_error.kind() is .NotFound()) or return;
+                #expect(spawn_error.program() == missing_name) or return;
+                #expect(spawn_error.source().is_some()) or return;
+            } else {
+                return fail("spawn failure did not retain SpawnError");
+            };
+        },
+    };
+
+    when Command.new(missing_name).run() in {
+        .Ok(_) then return fail("missing wrapped run unexpectedly succeeded"),
+        .Error(error) then {
+            #expect(error.message().contains("program not found")) or return;
+            if error is run_error: RunError then {
+                #expect(run_error.kind() is .Other()) or return;
+                #expect(run_error.program() == missing_name) or return;
+                #expect(run_error.partial_stdout().is_none()) or return;
+                #expect(run_error.partial_stderr().is_none()) or return;
+                let source = run_error.source().unwrap();
+                if source is spawn_error: SpawnError then {
+                    #expect(spawn_error.kind() is .NotFound()) or return;
+                    let system_error = spawn_error.source().unwrap();
+                    if system_error is system: SystemError then {
+                        #expect(system.kind() is .NotFound()) or return;
+                    } else {
+                        return fail("SpawnError source was not SystemError");
+                    };
+                } else {
+                    return fail("RunError did not retain SpawnError as source");
+                };
+            } else {
+                return fail("run failure did not retain RunError");
+            };
+        },
+    };
+
+    let bad_cwd = root.join("missing-cwd");
+    #expect(proc_echo_command("x").with_current_dir(bad_cwd).run().is_error()) or return;
+    when Command.new("not-reached").with_stdin(IoRedirect.Piped()).run() in {
+        .Ok(_) then return fail("run with piped stdin unexpectedly succeeded"),
+        .Error(error) then {
+            if error is run_error: RunError then {
+                #expect(run_error.kind() is .Other()) or return;
+                #expect(run_error.source().is_some()) or return;
+            } else {
+                return fail("piped stdin failure did not retain RunError");
+            };
+        },
+    };
+
+    if not host_os().is_windows() then {
+        let noexec = root.join("noexec");
+        write_text_file(noexec, content = "not an executable") or return;
+        set_permissions(noexec, Permission.from_mode(0o644)) or return;
+        when Command.new(noexec.to_string()).run() in {
+            .Ok(_) then return fail("non-executable file unexpectedly spawned"),
+            .Error(error) then {
+                #expect(error.message().contains("permission denied")) or return;
+            },
+        };
+    };
+    return pass();
+};
+
+#test(timeout = 15s)
+let process_program_resolution_parity(t: Test): Result[Void] = {
+    let work = t.temp_dir() or return;
+    let stem = "koral_program_probe";
+    let binary_name = if host_os().is_windows() then stem + ".exe" else stem;
+    let binary_path = work.join(binary_name);
+    proc_copy_executable(proc_probe_program_path(), binary_path) or return;
+
+    let direct = find_program(work.join(stem).to_string());
+    #expect(direct.is_some()) or return;
+    #expect(
+        direct.unwrap().to_string().to_ascii_lowercase().contains(
+            binary_name.to_ascii_lowercase(),
+        ),
+    ) or return;
+    #expect(find_program(work.join("missing-probe").to_string()).is_none()) or return;
+
+    let old_path = env("PATH") or else "";
+    let old_pathext = env("PATHEXT");
+    let separator = if host_os().is_windows() then ";" else ":";
+    t.cleanup(() => set_env("PATH", old_path));
+    t.cleanup(() => proc_restore_env("PATHEXT", old_pathext));
+    set_env("PATH", work.to_string() + separator + old_path) or return;
+
+    #expect(find_program(stem).is_some()) or return;
+    #expect(proc_probe_exit(stem).unwrap().is_success()) or return;
+    #expect(find_program("koral_missing_bare_probe").is_none()) or return;
+    #expect(proc_probe_exit("koral_missing_bare_probe").is_error()) or return;
+
+    if host_os().is_windows() then {
+        let script = work.join(stem + ".cmd");
+        write_text_file(
+            script,
+            content = "@echo off\r\necho koral_pathext_ok\r\n",
+        ) or return;
+        set_env("PATHEXT", ".CMD;.EXE") or return;
+        #expect(
+            find_program(stem)
+                .unwrap()
+                .to_string()
+                .to_ascii_lowercase()
+                .contains(".cmd"),
+        ) or return;
+        let output = run_command_output(stem, List[String].new()) or return;
+        #expect(output.stdout_text_lossy().contains("koral_pathext_ok")) or return;
+    };
+
+    set_env("PATH", old_path) or return;
+    let cwd_name = if host_os().is_windows() then "koral_cwd_probe.exe" else "koral_cwd_probe";
+    proc_copy_executable(proc_probe_program_path(), work.join(cwd_name)) or return;
+    let original_cwd = current_dir() or return;
+    t.cleanup(() => set_current_dir(original_cwd));
+    set_current_dir(work) or return;
+    let find_says = find_program(cwd_name).is_some();
+    let spawn_says = proc_probe_exit(cwd_name).is_ok();
+    #expect(find_says == spawn_says) or return;
+    return pass();
+};
+
+#test(timeout = 10s)
+let windows_batch_arguments_are_quoted_and_safe(t: Test): Result[Void] = {
+    let work = t.temp_dir() or return;
+    if not host_os().is_windows() then {
+        return pass();
+    };
+    let batch = work.join("argument_probe.bat");
+    write_text_file(
+        batch,
+        content = "@echo off\r\necho ARG=[%~1]\r\n",
+    ) or return;
+    let output = Command.new(batch.to_string()).arg("hello").run_output() or return;
+    #expect(output.stdout_text_lossy().contains("ARG=[hello]")) or return;
+    when Command.new(batch.to_string()).arg("a&b").run_output() in {
+        .Ok(_) then return fail("batch metacharacter argument unexpectedly ran"),
+        .Error(error) then {
+            #expect(error.message().contains("metacharacters")) or return;
+        },
+    };
     return pass();
 };
