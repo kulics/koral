@@ -123,8 +123,9 @@ void* __koral_string_alloc(uintptr_t len) {
     // 长度溢出闸：`len` 走 unchecked 路径（foreign / unchecked 算术）进来时，
     // `overhead + len` 会回绕成小 need，随后 `tail[len] = 0` 越界写。先按最大
     // 开销收口再算 need——Koral 层的 `+` 自带溢出 panic，这里是 C 侧最后一道。
-    // 统一块形（slice-design）：[Control | payload{len,cap} | 字节区]，字节区
-    // 内联在 payload+16（与 Block[T].borrow_ptr() 同一公式）。
+    // 统一块形（slice-design）：
+    // [Control | payload{len,cap,transient_depth} | 字节区]，字节区内联在
+    // payload+24（与 Block[T].borrow_ptr() 同一公式）。
     const uintptr_t overhead =
         sizeof(struct __koral_Control) + sizeof(struct __koral_BlockPayload) + 1;
     if (len > UINTPTR_MAX - overhead) {
@@ -161,6 +162,7 @@ void* __koral_string_alloc(uintptr_t len) {
     tail[len] = 0;
     payload->len = len;
     payload->cap = len + 1;
+    payload->transient_depth = 0;
     return payload;
 }
 
@@ -170,14 +172,16 @@ int32_t __koral_memcmp(uint8_t* a, uint8_t* b, uintptr_t n) {
 
 // ---- 统一存储块（布局与哨兵契约见 koral_runtime.h）----
 
-// immortal 空块：strong = weak = -1、len = cap = 0。放**可写段**（非 const）——
+// immortal 空块：strong = weak = -1、len = cap = transient_depth = 0。
+// 放**可写段**（非 const）——
 // 增长/放块路径对负数哨兵跳过 len 写是承重条款，可写段是双保险。
 static struct __koral_EmptyBlockStorage {
     struct __koral_Control control;
     uintptr_t len;
     uintptr_t cap;
+    uintptr_t transient_depth;
 } __koral_empty_block_storage = {
-    { KORAL_IMMORTAL_REFCOUNT, KORAL_IMMORTAL_REFCOUNT }, 0, 0
+    { KORAL_IMMORTAL_REFCOUNT, KORAL_IMMORTAL_REFCOUNT }, 0, 0, 0
 };
 
 void* __koral_empty_block(void) {
@@ -185,16 +189,19 @@ void* __koral_empty_block(void) {
 }
 
 void* __koral_block_alloc(uint64_t cap, uint64_t elem_size, uint64_t elem_align) {
-    // Alignment cap 8 = the Koral side's element-area formula (payload + 16)
-    // assumes align_up(24, alignof(T)) == 24, true exactly for alignof <= 8.
+    // Alignment cap 8 = the Koral side's element-area formula (payload + 24)
+    // assumes align_up(32, alignof(T)) == 32, true exactly for alignof <= 8.
     // Every Koral type's alignment is <= 8 (pointers/Int/Float64).
     if (elem_align == 0 || elem_align > 8 || (elem_align & (elem_align - 1)) != 0) {
         __koral_panic_print("block element alignment must be a power of two in 1..8", NULL);
     }
-    const uint64_t offset = (24u + elem_align - 1u) & ~(elem_align - 1u);
+    const uint64_t offset =
+        ((uint64_t)sizeof(struct __koral_Control) +
+         (uint64_t)sizeof(struct __koral_BlockPayload) + elem_align - 1u)
+        & ~(elem_align - 1u);
     // 容量闸与 __koral_alloc_array 同口径（panic 词汇严格区分）：请求的**元素
     // 字节**超过 Int.max = caller bug，报 `capacity overflow`；上限之内而机器
-    // 发不出报 `oom`。头开销不占索引上限（24B 是块的固定开销，不是请求）。
+    // 发不出报 `oom`。头开销不占索引上限（32B 是块的固定开销，不是请求）。
     if (elem_size != 0 && cap > (uint64_t)INT64_MAX / elem_size) {
         __koral_panic_print("capacity overflow", NULL);
     }
@@ -202,7 +209,8 @@ void* __koral_block_alloc(uint64_t cap, uint64_t elem_size, uint64_t elem_align)
     if (need > (uint64_t)SIZE_MAX) {
         __koral_panic_print("oom", NULL);
     }
-    // len/cap 在 payload 头 16B（块偏移 8..24），offset ≥ 24 恒不重叠。
+    // len/cap/transient_depth 在 payload 头 24B（块偏移 8..32），
+    // offset ≥ 32 恒不重叠。
     struct __koral_Control* control = (struct __koral_Control*)malloc((size_t)need);
     if (control == NULL) {
         __koral_panic_print("oom", NULL);
@@ -212,6 +220,7 @@ void* __koral_block_alloc(uint64_t cap, uint64_t elem_size, uint64_t elem_align)
     uintptr_t* payload = (uintptr_t*)__koral_payload_of(control);
     payload[0] = 0;                  // len
     payload[1] = (uintptr_t)cap;     // cap
+    payload[2] = 0;                  // transient_depth
     return payload;
 }
 
@@ -222,21 +231,16 @@ int32_t __koral_strong_count(uint8_t* payload) {
 
 void __koral_block_transient_enter(uint8_t* payload) {
     uintptr_t* fields = (uintptr_t*)payload;
-    // The capacity field's reserved high byte is a same-object transient
-    // counter; mutable container callbacks cannot reach capacity-changing
-    // operations while the public owner lock is held.
-    fields[1] += (uintptr_t)1 << (sizeof(uintptr_t) * 8 - 8);
+    fields[2] += 1;
 }
 
 void __koral_block_transient_leave(uint8_t* payload) {
     uintptr_t* fields = (uintptr_t*)payload;
-    fields[1] -= (uintptr_t)1 << (sizeof(uintptr_t) * 8 - 8);
+    fields[2] -= 1;
 }
 
 int32_t __koral_block_transient_depth(uint8_t* payload) {
-    return (int32_t)(
-        ((uintptr_t*)payload)[1] >> (sizeof(uintptr_t) * 8 - 8)
-    );
+    return ((uintptr_t*)payload)[2] == 0 ? 0 : 1;
 }
 
 // 慢路径：强引用归零后的析构与释放。快路径在 koral_runtime.h 里内联。

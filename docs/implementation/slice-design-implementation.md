@@ -11,10 +11,11 @@
 
 ### P0 运行时与块基元（std/koral_runtime.* + C 钉）
 
-- immortal 空块常量：`strong = weak = -1、len = cap = 0`，**放可写段**；增长/放块路径对负数哨兵
+- immortal 空块常量：`strong = weak = -1、len = cap = transient_depth = 0`，**放可写段**；增长/放块路径对负数哨兵
   **跳过 len 写**（.rodata 写陷阱 = 空列表首次 push segfault，承重条款）。
-- 块 alloc intrinsic 统一：`[Control | len: Int | cap: Int | 元素区]`，元素区
-  `align_up(24, alignof(T))` 起、`sizeof(T)` 步长；drop glue 走现有 `__koral_Dtor` 释放点
+- 块 alloc intrinsic 统一：
+  `[Control | len: Int | cap: Int | transient_depth: Int | 元素区]`，元素区
+  `align_up(32, alignof(T))` 起、`sizeof(T)` 步长；drop glue 走现有 `__koral_Dtor` 释放点
   单态化，块头不存 dtor。
 - strong_count 读取助手（逃逸检查用）。
 - C 钉扩展 `tests/runtime-cases/`：迁移 len 归零（防二次析构）、析构顺序、immortal 空块的
@@ -56,6 +57,8 @@
   helper 仅从已经持锁的算法调用。读回调可嵌套加锁并读取，for-in 不上锁不检查（回归钉）。
 - **transient read gate**：`lock_depth` 仍只保护修改；另加内部 transient 状态保护
   `take_memory`/`deinit_memory`/move/rebuild/overwrite 后的未初始化或陈旧槽窗口。
+  Block 共享状态是 payload 的独立 `transient_depth` 字段，不占用 `len/cap` 位，
+  因而完整平台 Int 容量、cap 读取与 allocator ABI 不受标记影响。
   `count`/`is_empty` 不查 gate，所有公开元素 observer 在入口查一次并 panic。List 的
   Block gate 同时覆盖 List alias、Slice/MutSlice、FrozenList 与 iterator；Deque/Dict/Set
   使用对象侧深度。进入/退出通过 `defer` helper 配对，sort/retain/dedup 等热循环只进入
@@ -93,6 +96,25 @@
 - **基准**（benchmarks/，量具纪律照走）：纯 push ≤ 1.05×（查锁一跳）；for-in **零回归**；
   带体 map/求和 ≤ 1.03×；`s[i]` 遍历 vs `xs[i]` ≤ 1.03×；小列表足迹（10⁶ 个 cap-8）按账面
   +16～32MB 验收。
+- **独立 transient 字段收口（2026-12-19）**：cap 高字节不再参与
+  transient gate。原 tag 方案会让高位容量合法值把稳定 Block 误判为 transient；
+  零尺寸元素还允许很高逻辑 cap 仅占固定 allocator header。现行布局把
+  `transient_depth` 独占为 Block payload 第三字，`len/cap` 与旧 allocator
+  ABI 相同且始终逐位不变。payload 元素偏移从 16B 改为 24B，整块头从 24B
+  改为 32B；Control 仍为 8B，ARC/weak 计数与所有非 Block managed object
+  footprint 不变。
+- **容量/布局 A/B（Linux，同进程形态，best/one RSS sample）**：
+  `block_sentinel_pin` 覆盖 cap=0、`1<<56`、高字节非零、嵌套 enter/leave，
+  并逐字节比较 len/cap。`footprint` 的 10⁶ 对象三模式结果：
+  `List[Int]` 150448KB → 166268KB（+15820KB）、
+  `List[UInt8]` 103612KB → 103560KB（分配尺寸级未变，噪声内）、
+  `StringBuilder` 111760KB → 119244KB（+7484KB）。
+  逻辑账固定为每个非空 Block +8B；RSS 按 allocator class 可放大、复用或抵消。
+  `TaskPool` fanout checksum 仍为 100000000，3-run 最优为 214.62ms，低于
+  lightweight detached 基线 233.32ms，未出现 footprint 变更带来的回归。
+  热路径实现仍是单次公开入口检查，没有 closure wrapper：3-run 最优
+  `list_push` 12.76ms、`forin_sum` 70.48ms、`index_walk`
+  list 69.49ms / slice 68.25ms（slice/list 0.982×）。
 - **panic 文案**：锁违规/逃逸/越界三类按 panic 锚点规则定锚（锁违规锚点 = 肇事修改调用点）；
   两编译器逐字一致。
 - **文档同步**：as_/to_/into_/borrow_ 命名契约并入 std-api-design；guide 用法节（中英）；
@@ -121,10 +143,11 @@
 
 ## 各期实际落点（2026-11-27/28）
 
-- **P0**：`__koral_empty_block`（immortal 常量，可写段）/`__koral_block_alloc`（24B 头
-  ABI + 8 对齐上限）/`__koral_strong_count` 三件入 `std/koral_runtime.*`；
-  `tests/runtime-cases/block_sentinel_pin.c` 进 verify.sh runtime-stress（24B 头、
-  alloc init 契约、immortal 哨兵 no-op）。
+- **P0**：`__koral_empty_block`（immortal 常量，可写段）/`__koral_block_alloc`
+  （32B 头 ABI + 独立 transient_depth + 8 对齐上限）/`__koral_strong_count`
+  三件入 `std/koral_runtime.*`；`tests/runtime-cases/block_sentinel_pin.c`
+  进 verify.sh runtime-stress（32B 头、0/1 的高位容量、nested enter/leave、
+  len/cap 不变、alloc init 契约、immortal 哨兵 no-op）。
 - **P1**：`[]T`/`[]mutable T` 五面（koralc 解析/AST/打印、种子解析/AST、koral-syntax
   CST/打印/宽度、grammar.bnf、compiler-cases）；选型=**std 名义 + 语法糖**
   （`TypeNode.Slice` 归约锚定 `Slice[T]`/`MutSlice[T]`，protected 拼写即可见性）；
@@ -161,7 +184,7 @@
      块头镜像恒同步（析构契约；镜像先写、盒存收口转发链）。
   3. **装载先于锁检查**：装载落在锁分支之后（非循环头块）时不提升/不转发。修=push
      先读 len 再查锁（锁门的是修改，读计数不是修改）。
-  残余=~锁检查 2 指令（S1 设计税，地板）+ 块头 +16 寻址 1 指令（统一布局）+ 镜像存
+  残余=~锁检查 2 指令（S1 设计税，地板）+ 块头 +24 寻址 1 指令（统一布局）+ 镜像存
   1 笔（「恒同步」稳健性选择）。量具轮间摆幅实测 ±15%（比值 0.86–1.16 翻），残余已
   落在噪声地板内。**候选再收**（未做，风险换收益交用户拍板）：镜像改「同步于暴露面」
   （`List: Drop` + 转移点同步，Drop 体先于字段释放已实证）省 1 存；cap/source 入盒

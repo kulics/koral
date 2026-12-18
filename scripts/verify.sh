@@ -471,9 +471,10 @@ RT_TRACK_OBJECTS=("${RUNTIME_OBJECTS[@]}")
 "$WORK/refcount_release_race$EXE"
 echo "refcount protocol OK"
 
-# The unified storage block (slice design): 24B header ABI, the block alloc
-# init contract (strong = 1, weak = 1, len = 0), and the immortal empty block
-# (strong = weak = -1) whose RC/weak ops must all be no-ops -- empty owners and
+# The unified storage block (slice design): 32B header ABI, the block alloc
+# init contract (strong = 1, weak = 1, len/transient_depth = 0), and the
+# immortal empty block (strong = weak = -1) whose RC/weak ops must all be
+# no-ops -- empty owners and
 # empty windows hold it instead of NULL, so it must never reach free().
 "$CLANG" -I std tests/runtime-cases/block_sentinel_pin.c "${RT_TRACK_OBJECTS[@]}" \
   -o "$WORK/block_sentinel_pin$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK

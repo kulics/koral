@@ -69,6 +69,9 @@ direction only, not a portable gate. The structural claim is exact: a submitted
 item retains its one public `PoolThreadStorage`, but no longer allocates a
 second execution-side Task builder, ThreadCompletion, CancellationState,
 Thread handle, or AtomicInt.
+After the independent Block transient field moved the element offset to 24B,
+the same best-of-3 `fanout` run still emitted checksum `100000000` and measured
+**214.62 ms**, so the +8B Block footprint did not regress the TaskPool path.
 
 In the final same-window Koral-vs-Go run, `spawn_join` is 22.06ms vs
 5.23ms (`0.24x`), while `fanout` is 34.62ms vs 1.83ms (`0.05x`; the

@@ -10,8 +10,9 @@
 /// A growable ordered sequence of `T` in one contiguous buffer. Elements are
 /// stored by handle, so `type mutable` values stay shared with their source.
 ///
-/// 存储是统一存储块（slice-design）：`block` 是 `Block[T]`（`[Control | len |
-/// cap | 元素区]`，元素区内联）；`lock_depth` 是修改锁（借出/回调期间的修改
+/// 存储是统一存储块（slice-design）：`block` 是 `Block[T]`
+/// （`[Control | len | cap | transient_depth | 元素区]`，元素区内联）；
+/// `lock_depth` 是修改锁（借出/回调期间的修改
 /// 入口查锁 panic）。元素释放由块的 RC-0 统一做（Block 的 Drop），List 本体
 /// 无需析构——清理 = 合成字段释放。空列表持 immortal 空块，零分配。
 ///
@@ -202,13 +203,13 @@ given[T: Any] List[T] {
         };
         unsafe { init_memory(source + len, value) };
         // 块头先镜像（析构契约）、盒 len 后写（收口转发链，顺序不可换）。
-        // 写回走元素基址反推的块头指针（payload = elements() - 16）：字段赋值
+        // 写回走元素基址反推的块头指针（payload = borrow_ptr() - 24）：字段赋值
         // 形会把块句柄物化成保留副本（每 push 一对 retain/release，且不透明的
         // copy 调用会打断后续装载的别名分析），Ref 形零 RC 流量。
         // 布局契约见 Block.borrow_ptr()。
         unsafe {
             init_memory(
-                ((source as *mutable UInt8) - 16) as *mutable Int,
+                ((source as *mutable UInt8) - 24) as *mutable Int,
                 next,
             );
         };
@@ -523,7 +524,7 @@ given[T: Any] List[T] {
         };
         // 地址算术内联（不调 elements()）：槽装载消去的纯度判定要看见
         // 纯指针形，方法调用会拒掉消去（w11 rc pin 守此）。
-        return unsafe { ((&self.block.len as *mutable UInt8 + 16) as *mutable T) + key };
+        return unsafe { ((&self.block.len as *mutable UInt8 + 24) as *mutable T) + key };
     };
 
     /// The first element without removing it, or `None` when the list is empty.

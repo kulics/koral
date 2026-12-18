@@ -1,19 +1,21 @@
 // ============================================================================
 // 切片与统一存储块（docs/design/slice-design.md）
 // ============================================================================
-// `Block[T]` 是统一存储块的受管名义：`[Control | len | cap | 元素区]`，24B 头、
-// 元素区内联在 payload+16（Koral 类型最大对齐 8；布局契约见 std/koral_runtime.h）。
+// `Block[T]` 是统一存储块的受管名义：
+// `[Control | len | cap | transient_depth | 元素区]`，32B 头、元素区内联在
+// payload+24（Koral 类型最大对齐 8；布局契约见 std/koral_runtime.h）。
 // `[]T` / `[]mutable T` 是内建拼写，解析锚定本文件的 `Slice` / `MutSlice` 模板
 // （protected，用户不可名状——拼写本身就是可见性）。
 // ============================================================================
 
 /// 统一存储块（slice-design）。句柄是 payload 地址（&len）；元素区在
-/// `payload + 16`。RC 归零跑元素析构（见 `Drop`）。空块不分配：空 owner/空窗
+/// `payload + 24`。RC 归零跑元素析构（见 `Drop`）。空块不分配：空 owner/空窗
 /// 持 immortal 空块（strong = weak = -1）。**实现细节**：块是存储表示，
 /// 不是用户面类型（protected，同 `Bytes` 惯例）。
 protected type unsafe sendable mutable Block[T: Any](
     protected mutable len: Int,
     protected mutable cap: Int,
+    protected mutable transient_depth: Int,
 );
 
 /// 块分配（运行时 `__koral_block_alloc`）与 immortal 空块（`__koral_empty_block`）。
@@ -34,10 +36,10 @@ protected let block_strong_count[T: Any](block: Block[T]): Int = unsafe {
 };
 
 given[T: Any] Block[T] {
-    /// 元素区基址：payload + 16（布局契约的 Koral 侧公式，与运行时
+    /// 元素区基址：payload + 24（布局契约的 Koral 侧公式，与运行时
     /// `__koral_block_alloc` 的元素区偏移一致——对齐上限 8）。
     public unsafe borrow_ptr(self): *mutable T = unsafe {
-        return ((&self.len as *mutable UInt8) + 16) as *mutable T;
+        return ((&self.len as *mutable UInt8) + 24) as *mutable T;
     };
 
     protected enter_transient(self): Void = unsafe {

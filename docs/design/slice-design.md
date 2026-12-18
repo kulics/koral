@@ -52,20 +52,24 @@
 weak 零穿越、immortal -1 / 析构窗口 -2 哨兵）：
 
 ```text
-[ Control 8B | len: Int | cap: Int | 元素区… ]
- 24B 头；元素区基址 = 块地址 + align_up(24, alignof(T))；步长 sizeof(T)
+[ Control 8B | len: Int | cap: Int | transient_depth: Int | 元素区… ]
+ 32B 头；元素区基址 = 块地址 + align_up(32, alignof(T))；步长 sizeof(T)
 ```
 
 - **len/cap 是平台字宽 Int**——表示迁移不得缩水容量（与今日 List 的 `len: Int, cap: Int`
   同级，无 4G 元素上限）。
+- **transient_depth 是内部正交状态**：它只保护结构稳定性，不参与 `len`/`cap`
+  的任何位运算，也不改变可观察容量；完整平台字宽范围保留。所有共享同一 Block
+  的 List/FrozenList/Slice/MutSlice/iterator 别名从同一个 payload 字读取。
 - **元素内联**：块地址 + 编译期常量 = 元素区基址，没有第二个可变指针（比今日 `Bytes` 的
   `data` 字段还少一跳）。`alignof(T) ≤ 8` 的类型（句柄、String 值、`UInt8`）零填充。
 - **块自描述析构**：块 RC-0 按块内 `len` 跑逐元素释放 glue（T 单态化，dtor 由释放点传入，
   仍是 `__koral_Dtor` 协议——**块头不存 dtor**）。窗口可以比 owner 活得久，析构不问 owner。
 - **两种生命形态，同一种头**：写死块（String/FrozenList/CString 的块）`cap == len`，构造期写完
   永不再写；可增长块（List/ByteBuffer）按摊还翻倍。
-- **空 owner 不持 null 句柄**：持 **immortal 空块**（strong = weak = -1、len = cap = 0 的静态
-  常量，不分配），count 为 0。合成释放走既有负数早退，不会算 `NULL - sizeof(Control)`。
+- **空 owner 不持 null 句柄**：持 **immortal 空块**
+  （strong = weak = -1、len = cap = transient_depth = 0 的静态常量，不分配），
+  count 为 0。合成释放走既有负数早退，不会算 `NULL - sizeof(Control)`。
 - **增长 = 换块**：新块分配 → 按位搬移元素句柄（不动 RC）→ **旧块 len 归零**（防旧块 RC-0
   把搬走的元素再析构——纯账目条款）→ 释放旧块。**增长时不可能有窗在场**：借出锁禁改、
   `into_slice` 后无 owner、写死块不增长——窗与换块结构性不相遇。归零写**对负数哨兵跳过**
@@ -187,8 +191,8 @@ unchecked helper 不再检查；锁由其公开入口取得并覆盖整个用户
   及 slice view/borrow pointer；命中时使用既有
   `collection modified during iteration or borrow: OP` panic；
 - stable lock-only callback 仍可读：gate 只覆盖真正存在空槽或陈旧搬迁态的窗口；
-- Dict/Set/Deque 有对象侧 `transient_depth`；List/FrozenList/Slice 共享其 `Block`
-  的内部位，因此别名、slice、iterator 看到同一 gate；
+- Dict/Set/Deque 有对象侧 `transient_depth`；List/FrozenList/Slice 共享 Block
+  payload 的独立 `transient_depth` 字段，因此别名、slice、iterator 看到同一 gate；
 - Drop callbacks 在 `clear`、`remove`、`retain`、`index_set`、压缩、重建以及 Block 最终
   析构期间只允许 metadata；再次执行公开 element observer 必须 panic。
 
@@ -226,7 +230,7 @@ List 排序的移动暂态、Deque 压缩、Dict/Set tombstone rebuild 与 retai
   卫生）：它曾是块界方案的补丁，锁使它失去职责。
 - **空块哨兵（定案）**：空 owner/空窗**不持 null 句柄**（`__koral_release(NULL)` 会算出
   `NULL - sizeof(Control)` 的控制地址 = UB），统一持 **immortal 空块**（strong = weak = -1、
-  len = cap = 0 的静态常量，与字面量 immortal 同族）——合成释放走既有负数早退，不引入
+  len = cap = transient_depth = 0 的静态常量，与字面量 immortal 同族）——合成释放走既有负数早退，不引入
   release 的 NULL 早退。配套承重条款：**增长/放块路径对负数哨兵跳过 len 写**（常量可能落
   只读段；哨兵块 len 本来就是 0，跳写零损失）。
 - **clear = 放块**：owner 换成 immortal 空块，旧块交 RC-0 统一析构元素；重入者见空 owner，
@@ -404,24 +408,25 @@ String 表示不变：`type sendable String { 块句柄, off: u32, len: u32 }` =
 
 ### 性能开销账
 
-**内存账**（对今日表示，64 位）：
+**内存账**（64 位；A = 旧 `{len,cap}` Block，B = 独立 transient 字段）：
 
 | 对象 | 今天 | 新 | 差 |
 |---|---|---|---|
-| List 对象 | 24B（source/len/cap） | 16B（块句柄+修改锁） | −8B |
-| List 空 | 24B、零分配 | 16B、零分配 | −8B |
-| List 非空合计 | 24 + stride·cap（2 分配） | 40 + stride·cap（2 分配） | **+16B** |
-| ByteBuffer 合计 | 32 + cap | 48 + cap | **+16B** |
-| FrozenList 合计 | 16 + stride·len | 32 + stride·len | **+16B** |
-| String 值 / 块 | 16B / 24B 头（Control+data+len） | 16B / 24B 头（Control+len+cap） | 0 |
-| 切片值 | — | 24B | 新增 |
-| 迭代器 | 16B（源+索引） | 16B | 0（无检查字段） |
+| `List[Int]` cap-8 owner + storage | 24 + 24 + 8×8 = **112B** | 24 + 32 + 8×8 = **120B** | **+8B** |
+| `List[UInt8]` cap-8 owner + storage | 24 + 24 + 8 = **56B** | 24 + 32 + 8 = **64B** | **+8B** |
+| `ByteBuffer` cap-N owner + storage | 24 + 24 + N = **48+N** | 24 + 32 + N = **56+N** | **+8B** |
+| `StringBuilder` cap-8 owner + storage | 32 + 24 + 8 = **64B** | 32 + 32 + 8 = **72B** | **+8B** |
+| `FrozenList[T]` len-N owner + storage | 8 + 24 + N·stride = **32+…** | 8 + 32 + N·stride = **40+…** | **+8B** |
+| `String` value + byte block | 16 + 24 + len+1 | 16 + 32 + len+1 | **+8B/block** |
+| Slice / iterator value | 24B / 16B | 24B / 16B | 0 |
 
-- **+16B/非空容器是统一存储块的硬价**：今日 List/ByteBuffer 缓冲是裸 malloc，窗口共享要求
-  RC 化（Control 8B）+ len/cap 自描述进块；owner 瘦身抵掉一部分。摊薄：100 元素（cap 128）
-  ≈ +1.5%，>1000 元素才 <0.2%。**malloc 尺寸类取整另计 0–16B/容器**（88B 落 96 档一类）。
-- **最坏场景 = 海量小列表**：`grow_to` 从 0 起 cap=8，1–8 元素 List[句柄] 实为 88B→104B
-  （+18%，取整后常差一档）；10⁶ 个这样的列表 +16～32MB。缓解：尺寸已知的小集合用**定长数组
+- **本次独立状态的硬价固定为 +8B/非空 Block**。Control/ARC 不增长，owner、slice、
+  iterator 和 len/cap 的值语义不变。malloc 尺寸类取整仍可能把某些 +8B 请求落入
+  同一档，但账面与对象布局必须按 +8B 记。
+- **最坏场景 = 海量小列表**：`grow_to` 从 0 起 cap=8；10⁶ 个 cap-8
+  List[Int] 多出至少约 **8MB 账面块头**，allocator class 可能放大到 +8～16MB。
+  `benchmarks/regression/footprint` 同时提供 List[Int]、List[UInt8]、StringBuilder
+  三个 10⁶ 对象模式。缓解：尺寸已知的小集合用**定长数组
   `[N]T`**（零块开销）；这是 RC 共享性的价格，不为小对象再开第二种块形。
 - 分配次数、增长换块频率、元素步长、String 全部持平；块 RC 操作是原子的（String 跨线程
   要求），按对象生命期计次（建块/换块/放块/借出各一次），不按元素计次，可忽略。
@@ -504,7 +509,8 @@ String 表示不变：`type sendable String { 块句柄, off: u32, len: u32 }` =
 - **锁税实测**：纯 push 微循环预算 1.05×（查锁一跳）、for-in 零回归；超差先查锁字段是否与
   owner 同缓存行。
 - **小列表足迹**：+16B/非空容器在"海量小列表"负载下可见（+18%@cap 8，取整后可差一档）；
-  std 内部该类负载（如语法树邻接）迁移后抽查一次。
+  统一 Block 增加 transient 字段后，本次增量固定为 +8B/Block；std 内部该类负载
+  （如语法树邻接）迁移后按 10⁶ 对象 footprint 实测。
 - **锁覆盖清单的完备性**（安全前提 D1）：加锁点/修改面是**清单式**的——新增"跑用户代码的
   方法"或"修改操作"而没进清单 = 无声的洞。实施与后续 std 扩展都要对清单对号；建议给
   两类清单各留一个回归钉（清单外方法跑用户代码能改表 = 失败）。
@@ -523,8 +529,9 @@ String 表示不变：`type sendable String { 块句柄, off: u32, len: u32 }` =
   `toolchain/koral-syntax`（koralfmt CST/打印/宽度估计与 doc 生成 destructures）、
   `docs/guide/grammar.bnf`、`tests/compiler-cases/`——漏 koral-syntax 会被语料门拒收。
 - **运行时**：新增 strong_count 读取助手（逃逸检查用）；块 alloc intrinsic 统一
-  （Control+len+cap 初始化，drop glue 复用现有 `__koral_Dtor` 释放点单态化）；immortal
-  空块常量（**strong = weak = -1**、len = cap = 0）供空 owner/空窗持用——放**可写段**，
+  （Control+len+cap+transient_depth 初始化，drop glue 复用现有 `__koral_Dtor`
+  释放点单态化）；immortal 空块常量
+  （**strong = weak = -1**、len = cap = transient_depth = 0）供空 owner/空窗持用——放**可写段**，
   且增长/放块路径对负数哨兵**跳过 len 写**（双保险，跳写是承重条款）；不引入 release 的
   NULL 早退。
 - **borrow_slice 的 self 保留形**：调用期间持 owner +1（锁释放与逃逸检查读 owner，闭包里

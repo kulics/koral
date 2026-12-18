@@ -35,12 +35,12 @@ given CodeGen {
         // weak_count 同为 -1 哨兵：weak 操作读到 strong == -1 早退（见
         // __koral_weak_retain），所以 downgrade/release 不会把静态块送进 free。
         // 布局仍是 [Control | payload]，所以 __koral_control_of(ptr) 能反推回来。
-        // 载荷是统一存储块形 __koral_BlockPayload{len, cap}，字节区内联其后
-        // （payload+16 处，与 Block[T].borrow_ptr() 同一公式——见
+        // 载荷是统一存储块形 __koral_BlockPayload{len, cap, transient_depth}，
+        // 字节区内联其后（payload+24 处，与 Block[T].borrow_ptr() 同一公式——见
         // std/koral_runtime.h 的 ABI 注）。
         self.add_indent();
         self.buffer.push_string(
-            "static const struct { struct __koral_Control ctrl; struct __koral_BlockPayload payload; uint8_t bytes[\(byte_count + 1)]; } \(storage_var_name)_block = { { \(immortal_refcount()), -1 }, { \(byte_count), \(byte_count + 1) }, { \(byte_literals.to_string()) } };\n",
+            "static const struct { struct __koral_Control ctrl; struct __koral_BlockPayload payload; uint8_t bytes[\(byte_count + 1)]; } \(storage_var_name)_block = { { \(immortal_refcount()), -1 }, { \(byte_count), \(byte_count + 1), 0 }, { \(byte_literals.to_string()) } };\n",
         );
 
         let c_type = self.c_type_name(str_type);
@@ -71,7 +71,7 @@ given CodeGen {
 
         let byte_count = utf8_bytes.count();
         self.buffer.push_string(
-            "static const struct { struct __koral_Control ctrl; struct __koral_BlockPayload payload; uint8_t bytes[\(byte_count + 1)]; } \(storage_var_name)_block = { { \(immortal_refcount()), -1 }, { \(byte_count), \(byte_count + 1) }, { \(byte_literals.to_string()) } };\n",
+            "static const struct { struct __koral_Control ctrl; struct __koral_BlockPayload payload; uint8_t bytes[\(byte_count + 1)]; } \(storage_var_name)_block = { { \(immortal_refcount()), -1 }, { \(byte_count), \(byte_count + 1), 0 }, { \(byte_literals.to_string()) } };\n",
         );
         // 值形初始化（地址常量，C 静态初始化合法）：String = { bytes, off, len }。
         return "{ .bytes = { .ptr = (void*)&\(storage_var_name)_block.payload }, .off = 0, .len = \(byte_count) }";

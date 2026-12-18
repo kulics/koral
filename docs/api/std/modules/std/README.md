@@ -441,8 +441,9 @@ type LazyView[T: Any, R: Iterator[T]]
 A growable ordered sequence of `T` in one contiguous buffer. Elements are
 stored by handle, so `type mutable` values stay shared with their source.
 
-存储是统一存储块（slice-design）：`block` 是 `Block[T]`（`[Control | len |
-cap | 元素区]`，元素区内联）；`lock_depth` 是修改锁（借出/回调期间的修改
+存储是统一存储块（slice-design）：`block` 是 `Block[T]`
+（`[Control | len | cap | transient_depth | 元素区]`，元素区内联）；
+`lock_depth` 是修改锁（借出/回调期间的修改
 入口查锁 panic）。元素释放由块的 RC-0 统一做（Block 的 Drop），List 本体
 无需析构——清理 = 合成字段释放。空列表持 immortal 空块，零分配。
 

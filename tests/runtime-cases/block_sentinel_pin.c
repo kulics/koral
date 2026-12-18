@@ -1,15 +1,18 @@
 // Pins the unified storage block (slice design) runtime contract:
-//   [Control | len | cap | elements...]   24B header, element area at
-//   block_start + align_up(24, elem_align), handle = payload (&len).
+//   [Control | len | cap | transient_depth | elements...]   32B header,
+//   element area at block_start + align_up(32, elem_align),
+//   handle = payload (&len).
 //
 // What is pinned here:
-//   1. the header ABI (Control 8B, len/cap at payload[0..1], element offset),
+//   1. the header ABI (Control 8B, payload fields at [0..2], element offset),
 //   2. __koral_block_alloc init contract (strong = 1, weak = 1, len = 0),
-//   3. the immortal empty block: strong = weak = -1, len = cap = 0, and every
+//   3. the immortal empty block: strong = weak = -1,
+//      len = cap = transient_depth = 0, and every
 //      RC/weak op on it is a no-op -- it must NEVER reach free().  Empty
 //      owners/windows hold this block instead of NULL because release(NULL)
 //      would compute NULL - sizeof(Control).
-//   4. __koral_strong_count read-only observation (including the sentinels).
+//   4. __koral_strong_count read-only observation (including the sentinels),
+//   5. transient depth is independent of complete-width len/cap.
 //
 // The "growth/detach paths skip the len write on negative sentinels" rule is
 // emitted-code discipline (empty blocks live in read-only memory), not
@@ -27,6 +30,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 // ---- tracked free -----------------------------------------------------------
 
@@ -113,8 +117,9 @@ static void count_dtor(void* payload) {
 
 static void pin_header_abi(void) {
     expect(sizeof(struct __koral_Control) == 8, "Control is 8B");
-    // len/cap are the payload's first two words; the element area starts at
-    // block_start + align_up(24, elem_align).
+    expect(sizeof(struct __koral_BlockPayload) == 24, "Block payload is 24B");
+    // len/cap/transient_depth are the payload's three words; the element area
+    // starts at block_start + align_up(32, elem_align).
     uintptr_t shapes[4][3] = {
         { 8, 8, 8 }, { 1, 1, 1 }, { 3, 16, 8 }, { 5, 2, 2 },
     };
@@ -126,11 +131,13 @@ static void pin_header_abi(void) {
         uintptr_t* words = (uintptr_t*)payload;
         expect(words[0] == 0, "len starts at 0");
         expect(words[1] == (uintptr_t)cap, "cap is stored");
+        expect(words[2] == 0, "transient_depth starts at 0");
         char* block = (char*)payload - sizeof(struct __koral_Control);
-        uint64_t off = (24u + eal - 1u) & ~(eal - 1u);
+        uint64_t off = (32u + eal - 1u) & ~(eal - 1u);
         char* elem = block + off;
         expect((uintptr_t)elem % eal == 0, "element area is aligned");
-        expect(elem >= (char*)payload + 16, "elements do not overlap len/cap");
+        expect(elem >= (char*)payload + 24,
+               "elements do not overlap len/cap/transient_depth");
         // Touch first and last slot: the allocation must cover them.
         elem[0] = 1;
         elem[(size_t)(cap * esz - 1)] = 2;
@@ -138,6 +145,46 @@ static void pin_header_abi(void) {
         track_register((char*)payload - sizeof(struct __koral_Control));
         __koral_release_value(payload, count_dtor);
         expect_frees(1, "layout probe block freed exactly once");
+    }
+}
+
+static void pin_transient_independence(void) {
+    const uint64_t caps[] = {
+        UINT64_C(0),
+        (UINT64_C(1) << 56) - 1,
+        UINT64_C(1) << 56,
+        (UINT64_C(1) << 56) | UINT64_C(0x12345),
+    };
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+        void* payload = __koral_block_alloc(caps[i], 0, 1);
+        uintptr_t* words = (uintptr_t*)payload;
+        words[0] = (uintptr_t)(caps[i] / 3 + 7);
+        uint8_t len_cap_before[2 * sizeof(uintptr_t)];
+        memcpy(len_cap_before, payload, sizeof(len_cap_before));
+        expect(__koral_block_transient_depth((uint8_t*)payload) == 0,
+               "stable high-cap block is readable");
+        __koral_block_transient_enter((uint8_t*)payload);
+        expect(words[2] == 1, "transient enter reaches one");
+        expect(__koral_block_transient_depth((uint8_t*)payload) != 0,
+               "transient state is visible");
+        __koral_block_transient_enter((uint8_t*)payload);
+        expect(words[2] == 2, "nested transient enter reaches two");
+        expect(memcmp(payload, len_cap_before, sizeof(len_cap_before)) == 0,
+               "nested enter leaves len/cap unchanged");
+        __koral_block_transient_leave((uint8_t*)payload);
+        expect(words[2] == 1, "nested leave reaches one");
+        expect(memcmp(payload, len_cap_before, sizeof(len_cap_before)) == 0,
+               "partial leave leaves len/cap unchanged");
+        __koral_block_transient_leave((uint8_t*)payload);
+        expect(words[2] == 0, "outer leave returns to zero");
+        expect(__koral_block_transient_depth((uint8_t*)payload) == 0,
+               "stable state returns after nested leave");
+        expect(memcmp(payload, len_cap_before, sizeof(len_cap_before)) == 0,
+               "transient cycle preserves len/cap");
+        g_immortal = NULL;
+        track_register((char*)payload - sizeof(struct __koral_Control));
+        __koral_release_value(payload, count_dtor);
+        expect_frees(1, "capacity boundary block freed exactly once");
     }
 }
 
@@ -177,6 +224,7 @@ static void pin_empty_block(void) {
     uintptr_t* words = (uintptr_t*)payload;
     expect(words[0] == 0, "empty block len == 0");
     expect(words[1] == 0, "empty block cap == 0");
+    expect(words[2] == 0, "empty block transient_depth == 0");
     expect(__koral_strong_count(payload) == KORAL_IMMORTAL_REFCOUNT,
            "strong_count observes the sentinel");
 
@@ -209,6 +257,7 @@ static void pin_empty_block(void) {
 
 int main(void) {
     pin_header_abi();
+    pin_transient_independence();
     pin_alloc_init();
     pin_empty_block();
     printf("block sentinel pin OK\n");

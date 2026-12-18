@@ -199,8 +199,8 @@ release 减量同步**，形态照 Rust 的 `Arc` / `Weak`：
 | 托管句柄 / `Ref` | **8 B** |
 | `__koral_TraitRef` | **16 B** |
 | `String` 值 | **16 B**（`bytes` 句柄字 + `len` 字） |
-| `String` 字节块（`Bytes`） | **24 B + len + 1**（单块 `[Control | payload | bytes(len + 1)]`：`__koral_string_alloc` 把字节尾随在 payload 之后，一次分配；旧形是 24 B 对象块 + 独立字节缓冲两次分配） |
-| `List` 堆块 | **32 B** |
+| `String` 字节块（`Bytes`） | **32 B + len + 1**（单块 `[Control | payload{len,cap,transient_depth} | bytes(len + 1)]`：`__koral_string_alloc` 把字节尾随在 payload 之后，一次分配；独立 transient 字段不占用完整 Int 容量位） |
+| `List` Block 头 | **32 B + elements** |
 | `Option[T]`，`T` = 单个可空指针字（托管句柄 / 弱句柄） | **8 B**（niche，无 tag） |
 | `Option[T]`，`T` = 其余（`Int`、值形 `String`、`TraitRef`、闭包……） | 保留显式 tag（如 `Option[Int]` = **16 B**） |
 
