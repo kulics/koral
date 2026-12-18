@@ -386,3 +386,599 @@ let text_string_sign_panic(t: Test): Result[Void] = {
     panic_sign_for_string();
     return never();
 };
+
+#test()
+let string_builder_public_behavior(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable builder = StringBuilder.new();
+    #expect(builder.is_empty()) or return;
+    builder.push_string("hel");
+    builder.push_byte('l');
+    builder.push_byte('o');
+    #expect(builder.count() == 5 and builder.to_string() == "hello") or return;
+    builder.push_byte(' ');
+    builder.push_rune('世');
+    builder.push_string("界");
+    #expect(builder.to_string() == "hello 世界") or return;
+    builder.clear();
+    #expect(builder.is_empty() and builder.to_string() == "") or return;
+    return pass();
+};
+
+#test()
+let string_builder_into_string_public_behavior(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable builder = StringBuilder.new();
+    builder.push_string("hello");
+    builder.push_byte(' ');
+    builder.push_string("world");
+    #expect(builder.into_string() == "hello world") or return;
+    #expect(builder.is_empty()) or return;
+
+    builder.push_string("again");
+    #expect(builder.to_string() == "again") or return;
+    #expect(builder.into_string() == "again") or return;
+    #expect(builder.into_string() == "") or return;
+    return pass();
+};
+
+#test()
+let string_builder_utf8_push(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable builder = StringBuilder.new();
+    builder.push_byte(195);
+    builder.push_byte(169);
+    builder.push_byte(228);
+    builder.push_byte(184);
+    builder.push_byte(173);
+    builder.push_byte(240);
+    builder.push_byte(159);
+    builder.push_byte(140);
+    builder.push_byte(141);
+    #expect(builder.to_string() == "é中🌍") or return;
+
+    let mutable runes = StringBuilder.new();
+    runes.push_rune('é');
+    runes.push_rune('中');
+    #expect(runes.to_string() == "é中") or return;
+
+    let mutable windows = StringBuilder.new();
+    windows.push_string("aé中");
+    windows.push_bytes("é中b".as_bytes()[0..<2]);
+    windows.push_bytes("é中b".as_bytes()[2..<5]);
+    windows.push_bytes("中".as_bytes()[0..<0]);
+    #expect(windows.to_string() == "aé中é中") or return;
+    return pass();
+};
+
+#test()
+let string_bytes_iterator(t: Test): Result[Void] = {
+    let _ = t;
+    let mutable count = 0;
+    for _ in "Hello".bytes() then {
+        count += 1;
+    };
+    #expect(count == 5) or return;
+
+    let mutable iter = "ABC".bytes().iterator();
+    #expect(iter.next() == Option[UInt8].Some(UInt8(65))) or return;
+    #expect(iter.next() == Option[UInt8].Some(UInt8(66))) or return;
+    #expect(iter.next() == Option[UInt8].Some(UInt8(67))) or return;
+    #expect(iter.next().is_none()) or return;
+    let mutable empty_count = 0;
+    for _ in "".bytes() then {
+        empty_count += 1;
+    };
+    #expect(empty_count == 0) or return;
+
+    let mutable byte_count = 0;
+    for _ in "é".bytes() then {
+        byte_count += 1;
+    };
+    #expect(byte_count == 2) or return;
+    let mutable cjk_byte_count = 0;
+    for _ in "中".bytes() then {
+        cjk_byte_count += 1;
+    };
+    #expect(cjk_byte_count == 3) or return;
+
+    let src = "koral";
+    let list = src.to_list();
+    let mutable values = src.bytes().iterator();
+    let mutable index = 0;
+    while values.next() is .Some(byte) then {
+        #expect(byte == list[index]) or return;
+        index += 1;
+    };
+    #expect(index == list.count()) or return;
+
+    let mutable collected = List[UInt8].new();
+    for byte in "hello".bytes() then {
+        collected.push(byte);
+    };
+    let reconstructed = collected.borrow_slice((slice) => String.from_bytes(slice)).unwrap();
+    #expect(reconstructed == "hello") or return;
+
+    let mutable first = "ab".bytes().iterator();
+    let mutable second = "ab".bytes().iterator();
+    #expect(first.next() == Option[UInt8].Some(UInt8(97))) or return;
+    #expect(second.next() == Option[UInt8].Some(UInt8(97))) or return;
+    #expect(first.next() == Option[UInt8].Some(UInt8(98))) or return;
+    #expect(second.next() == Option[UInt8].Some(UInt8(98))) or return;
+    return pass();
+};
+
+#test()
+let string_case_conversion(t: Test): Result[Void] = {
+    let _ = t;
+    #expect("Hello".to_lowercase() == "hello" and "Hello".to_uppercase() == "HELLO") or return;
+    #expect("".to_lowercase() == "") or return;
+    #expect("Café".to_uppercase() == "CAFÉ") or return;
+    #expect("Ünicode".to_lowercase() == "ünicode") or return;
+
+    let dz_upper = Rune.from_uint32(452).unwrap();
+    let dz_title = Rune.from_uint32(453).unwrap();
+    let dz_lower = Rune.from_uint32(454).unwrap();
+    #expect(dz_lower.to_uppercase() == dz_upper) or return;
+    #expect(dz_title.to_lowercase() == dz_lower) or return;
+    #expect(dz_upper.to_lowercase() == dz_lower) or return;
+    #expect("ΣΟΦΟΣ".to_lowercase() == "σοφοσ") or return;
+    #expect("σοφος".to_uppercase() == "ΣΟΦΟΣ") or return;
+    #expect("Привет".to_lowercase() == "привет") or return;
+    #expect("привет".to_uppercase() == "ПРИВЕТ") or return;
+    #expect("ß".to_uppercase() == "ẞ" and "ẞ".to_lowercase() == "ß") or return;
+
+    let kelvin = Rune.from_uint32(8490).unwrap().to_string();
+    #expect(kelvin.equals_ignore_case("k") and "k".equals_ignore_case(kelvin)) or return;
+    #expect("ΣΟΦΟΣ".equals_ignore_case("σοφος")) or return;
+    #expect("σοφος".equals_ignore_case("ΣΟΦΟΣ")) or return;
+    #expect("ς".equals_ignore_case("σ")) or return;
+    #expect("Hello".equals_ignore_case("HELLO")) or return;
+    #expect("CAFÉ".equals_ignore_case("café")) or return;
+    #expect(not "abc".equals_ignore_case("abd")) or return;
+    #expect(not "abc".equals_ignore_case("abcd")) or return;
+    #expect(not "".equals_ignore_case("a")) or return;
+    #expect("".equals_ignore_case("")) or return;
+    #expect("straße".equals_ignore_case("STRASSE") == false) or return;
+    #expect("123!?".to_uppercase() == "123!?") or return;
+    #expect("123!?".to_lowercase() == "123!?") or return;
+    #expect(Rune.from_uint32(233).unwrap().to_uppercase().to_uint32() == 201) or return;
+    #expect(Rune.from_uint32(223).unwrap().to_uppercase().to_uint32() == 7838) or return;
+    return pass();
+};
+
+#test()
+let string_clone_content(t: Test): Result[Void] = {
+    let _ = t;
+    let base = "hello-world-window";
+    let window = base.substring(3..<8);
+    let cloned_window = window.clone();
+    #expect(cloned_window == window) or return;
+    #expect(
+        cloned_window.count() == window.count() and
+        cloned_window[2] == window[2] and
+        cloned_window[4] == window[4],
+    ) or return;
+    let cloned_whole = base.clone();
+    #expect(cloned_whole == base) or return;
+    return pass();
+};
+
+#test()
+let string_count_substring(t: Test): Result[Void] = {
+    let _ = t;
+    #expect("ababa".count_substring("aba") == 1) or return;
+    #expect("aaaa".count_substring("aa") == 2) or return;
+    #expect("hello".count_substring("xyz") == 0) or return;
+    #expect("banana".count_substring("ana") == 1) or return;
+    #expect("abcabc".count_substring("abc") == 2) or return;
+    #expect("hello".count_substring("") == 6) or return;
+    #expect("".count_substring("") == 1) or return;
+    #expect("".count_substring("x") == 0) or return;
+    #expect("日本語".count_substring("本") == 1) or return;
+    #expect("aXbXc".count_substring("X") == 2) or return;
+    return pass();
+};
+
+#test()
+let string_empty_pattern_behavior(t: Test): Result[Void] = {
+    let _ = t;
+    let text = "hello";
+    #expect(text.find("") == Option[Int].Some(0)) or return;
+    #expect(text.find("", from = 2) == Option[Int].Some(2)) or return;
+    #expect(text.find("", from = 5) == Option[Int].Some(5)) or return;
+    #expect(text.find_last("") == Option[Int].Some(5)) or return;
+    #expect(text.contains("")) or return;
+    #expect(text.find("", from = -1).is_none()) or return;
+    #expect(text.find("", from = 9).is_none()) or return;
+    #expect(text.starts_with("") and text.ends_with("")) or return;
+    #expect(text.split_once("").is_none()) or return;
+    #expect(text.split_last_once("").is_none()) or return;
+    let mutable parts = 0;
+    for part in text.split("") then {
+        parts += 1;
+        #expect(part == "hello") or return;
+    };
+    #expect(parts == 1) or return;
+    return pass();
+};
+
+#test()
+let string_find_out_of_domain_start(t: Test): Result[Void] = {
+    let _ = t;
+    let text = "hello";
+    #expect(text.find("l", from = -1).is_none()) or return;
+    #expect(text.find("l", from = 9).is_none()) or return;
+    #expect(text.find("l", from = 0).is_some()) or return;
+    return pass();
+};
+
+#test()
+let string_lines_crlf(t: Test): Result[Void] = {
+    let _ = t;
+    let a = List[String].new();
+    for line in "a\r\nb\r\n".lines() then {
+        a.push(line);
+    };
+    #expect(a.count() == 2 and a[0] == "a" and a[1] == "b") or return;
+    let b = List[String].new();
+    for line in "a\nb".lines() then {
+        b.push(line);
+    };
+    #expect(b.count() == 2 and b[1] == "b") or return;
+    let c = List[String].new();
+    for line in "a\rb\r\n".lines() then {
+        c.push(line);
+    };
+    #expect(c.count() == 1 and c[0] == "a\rb") or return;
+    let d = List[String].new();
+    for line in "a\r\r\n".lines() then {
+        d.push(line);
+    };
+    #expect(d.count() == 1 and d[0] == "a\r") or return;
+    let e = List[String].new();
+    for line in "\r\n".lines() then {
+        e.push(line);
+    };
+    #expect(e.count() == 1 and e[0] == "") or return;
+    let f = List[String].new();
+    for line in "a\r".lines() then {
+        f.push(line);
+    };
+    #expect(f.count() == 1 and f[0] == "a") or return;
+    let g = List[String].new();
+    for line in "a\n\nb\n".lines() then {
+        g.push(line);
+    };
+    #expect(g.count() == 3 and g[1] == "" and g[2] == "b") or return;
+    return pass();
+};
+
+#test()
+let string_from_bytes_lossy(t: Test): Result[Void] = {
+    let _ = t;
+    let replacement = Rune.replacement_char().to_string();
+    #expect(String.from_bytes_lossy("abc".as_bytes()) == "abc") or return;
+    #expect(String.from_bytes_lossy("中a".as_bytes()) == "中a") or return;
+    let one: List[UInt8] = [97, 255, 98];
+    #expect(String.from_bytes_lossy(one.into_slice()) == "a" + replacement + "b") or return;
+    let subpart: List[UInt8] = [97, 228, 184, 98];
+    #expect(
+        String.from_bytes_lossy(subpart.into_slice()) == "a" + replacement + "b",
+    ) or return;
+    let mixed: List[UInt8] = [97, 228, 40, 184, 98];
+    #expect(
+        String.from_bytes_lossy(mixed.into_slice()) ==
+        "a" + replacement + "(" + replacement + "b",
+    ) or return;
+    let truncated: List[UInt8] = [97, 228];
+    #expect(String.from_bytes_lossy(truncated.into_slice()) == "a" + replacement) or return;
+    let overlong: List[UInt8] = [192, 128];
+    #expect(
+        String.from_bytes_lossy(overlong.into_slice()) == replacement + replacement,
+    ) or return;
+    let surrogate: List[UInt8] = [237, 160, 128];
+    #expect(
+        String.from_bytes_lossy(surrogate.into_slice()) ==
+        replacement + replacement + replacement,
+    ) or return;
+    let range_bad: List[UInt8] = [237, 160];
+    #expect(
+        String.from_bytes_lossy(range_bad.into_slice()) == replacement + replacement,
+    ) or return;
+    let overlong4: List[UInt8] = [240, 128, 128, 128];
+    #expect(
+        String.from_bytes_lossy(overlong4.into_slice()) ==
+        replacement + replacement + replacement + replacement,
+    ) or return;
+    return pass();
+};
+
+#test()
+let string_pad_trim_and_blank(t: Test): Result[Void] = {
+    let _ = t;
+    #expect("ab".pad_start(5) == "   ab") or return;
+    #expect("ab".pad_end(5) == "ab   ") or return;
+    #expect("ab".pad_end(5, fill = '0') == "ab000") or return;
+    #expect("ab".pad_start(4, fill = '*') == "**ab") or return;
+    #expect("abcd".pad_start(2) == "abcd") or return;
+    #expect("abcd".pad_end(3) == "abcd") or return;
+    #expect("ab".pad_start(2) == "ab") or return;
+
+    let wide = "中x";
+    #expect(wide.count() == 4) or return;
+    #expect(wide.pad_start(4) == "  中x") or return;
+    #expect(wide.pad_end(2) == wide and wide.pad_end(1) == wide) or return;
+
+    let padded = "\u{A0}\u{2003} x \u{3000}";
+    #expect(padded.trim_start() == "x \u{3000}") or return;
+    #expect(padded.trim_end() == "\u{A0}\u{2003} x") or return;
+    #expect(padded.trim() == "x") or return;
+    #expect("  \t x\n ".trim() == "x") or return;
+    #expect(" a b ".trim() == "a b") or return;
+    #expect("   ".trim() == "") or return;
+    #expect("\u{A0}".trim() == "") or return;
+    #expect("\u{A0}x\u{A0}".trim_ascii() == "\u{A0}x\u{A0}") or return;
+    #expect("\u{A0}x\u{A0}".trim() == "x") or return;
+    #expect("  x  ".trim_ascii() == "x") or return;
+
+    #expect("".is_blank()) or return;
+    #expect(" \t\r\n".is_blank()) or return;
+    #expect("\u{A0}\u{2003}\u{3000}".is_blank()) or return;
+    #expect(not " x ".is_blank()) or return;
+    #expect(not "\u{0301}".is_blank()) or return;
+    #expect(not "\u{200B}".is_blank()) or return;
+    #expect("\u{A0}\u{0301}\u{3000}".trim() == "\u{0301}") or return;
+    return pass();
+};
+
+#test()
+let string_quoted_roundtrip(t: Test): Result[Void] = {
+    let _ = t;
+    #expect("hi".to_quoted() == "\"hi\"") or return;
+    #expect("".to_quoted() == "\"\"") or return;
+    #expect("a\"b".to_quoted() == "\"a\\\"b\"") or return;
+    #expect("a\\b".to_quoted() == "\"a\\\\b\"") or return;
+    #expect("a\nb".to_quoted() == "\"a\\nb\"") or return;
+    #expect("a\tb".to_quoted() == "\"a\\tb\"") or return;
+    #expect("a\rb".to_quoted() == "\"a\\rb\"") or return;
+    #expect("\x00".to_quoted() == "\"\\x00\"") or return;
+    #expect("\x7f".to_quoted() == "\"\\x7f\"") or return;
+    #expect("\u{e9}".to_quoted() == "\"\u{e9}\"") or return;
+    #expect("日".to_quoted() == "\"日\"") or return;
+
+    #expect("\"hi\"".to_unquoted().unwrap() == "hi") or return;
+    #expect("\"a\\\"b\"".to_unquoted().unwrap() == "a\"b") or return;
+    #expect("\"a\\\\b\"".to_unquoted().unwrap() == "a\\b") or return;
+    #expect("\"a\\nb\"".to_unquoted().unwrap() == "a\nb") or return;
+    #expect("\"a\\tb\"".to_unquoted().unwrap() == "a\tb") or return;
+    #expect("\"\\x41\"".to_unquoted().unwrap() == "A") or return;
+    #expect("\"\"".to_unquoted().unwrap() == "") or return;
+    let samples = ["héllo\n\"w\"", "日本", "\t\x01", ""];
+    for sample in samples then {
+        #expect(sample.to_quoted().to_unquoted().unwrap() == sample) or return;
+    };
+    let invalid = ["hi", "\"hi", "hi\"", "\"a\\\"", "\"a\\z\"", "\"\\x\"", "\"\\x4\""];
+    for text in invalid then {
+        #expect(text.to_unquoted().is_error()) or return;
+    };
+    return pass();
+};
+
+#test()
+let string_utf16_roundtrip(t: Test): Result[Void] = {
+    let _ = t;
+    let ascii = "a".to_utf16();
+    #expect(ascii.count() == 1 and ascii[0] == 97) or return;
+    let emoji = "\u{1F600}".to_utf16();
+    #expect(emoji.count() == 2) or return;
+    #expect(emoji[0] == 0xD83D and emoji[1] == 0xDE00) or return;
+    let bmp = "日".to_utf16();
+    #expect(bmp.count() == 1 and bmp[0] == 0x65E5) or return;
+
+    let source = "a\u{1F600}日";
+    #expect(String.from_utf16(source.to_utf16().into_slice()).unwrap() == source) or return;
+    let frozen_units: FrozenList[UInt16] = [97, 0x65E5];
+    #expect(String.from_utf16(frozen_units.as_slice()).unwrap() == "a日") or return;
+
+    let high_only: List[UInt16] = [0xD83D];
+    #expect(String.from_utf16(high_only.into_slice()).is_error()) or return;
+    let low_only: List[UInt16] = [0xDE00];
+    #expect(String.from_utf16(low_only.into_slice()).is_error()) or return;
+    let bad_pair: List[UInt16] = [0xD83D, 0x0041];
+    #expect(String.from_utf16(bad_pair.into_slice()).is_error()) or return;
+    return pass();
+};
+
+#test()
+let string_split_n(t: Test): Result[Void] = {
+    let _ = t;
+    let collect = (text: String, separator: String, limit: Int) => {
+        let parts = List[String].new();
+        for part in text.split_n(separator, limit) then {
+            parts.push(part);
+        };
+        return parts;
+    };
+    #expect(collect("a=b=c", "=", 2).join_to_string("|") == "a|b=c") or return;
+    #expect(collect("a=b=c", "=", 1).join_to_string("|") == "a=b=c") or return;
+    #expect(collect("a=b=c", "=", 3).join_to_string("|") == "a|b|c") or return;
+    #expect(collect("a=b=c", "=", 9).join_to_string("|") == "a|b|c") or return;
+    #expect(collect("a,b,c", ",", 2).join_to_string("|") == "a|b,c") or return;
+    #expect(collect("abc", "=", 2).join_to_string("|") == "abc") or return;
+    #expect(collect("abc", "", 2).join_to_string("|") == "abc") or return;
+    #expect(collect("a=", "=", 2).join_to_string("|") == "a|") or return;
+    #expect(collect("", "=", 3).join_to_string("|") == "") or return;
+    #expect(collect("", "=", 1).join_to_string("|") == "") or return;
+
+    let view = "a=b".split_n("=", 5);
+    let first = List[String].new();
+    for part in view then {
+        first.push(part);
+    };
+    let second = List[String].new();
+    for part in view then {
+        second.push(part);
+    };
+    #expect(first.join_to_string("|") == second.join_to_string("|")) or return;
+    #expect("a=b=c".split_n("=", 2).lazy().count() == 2) or return;
+    return pass();
+};
+
+#test()
+let string_rsplit_n(t: Test): Result[Void] = {
+    let _ = t;
+    let parts = List[String].new();
+    for part in "a=b=c".rsplit_n("=", 2) then {
+        parts.push(part);
+    };
+    #expect(parts.count() == 2 and parts[0] == "a=b" and parts[1] == "c") or return;
+    let all = List[String].new();
+    for part in "a=b=c".rsplit_n("=", 5) then {
+        all.push(part);
+    };
+    #expect(all.count() == 3 and all[0] == "a" and all[1] == "b" and all[2] == "c") or return;
+    let whole = List[String].new();
+    for part in "whole".rsplit_n("", 3) then {
+        whole.push(part);
+    };
+    #expect(whole.count() == 1 and whole[0] == "whole") or return;
+    return pass();
+};
+
+#test()
+let string_textwrap(t: Test): Result[Void] = {
+    let _ = t;
+    let wrapped = "the quick brown fox".wrap_lines(10);
+    #expect(wrapped.count() == 2) or return;
+    #expect(wrapped[0] == "the quick" and wrapped[1] == "brown fox") or return;
+    let overflow = "hello wonderful world".wrap_lines(5);
+    #expect(overflow.count() == 3) or return;
+    #expect(
+        overflow[0] == "hello" and
+        overflow[1] == "wonderful" and
+        overflow[2] == "world",
+    ) or return;
+    let paragraphs = "aa bb\ncc dd".wrap_lines(5);
+    #expect(paragraphs.count() == 2) or return;
+    #expect(paragraphs[0] == "aa bb" and paragraphs[1] == "cc dd") or return;
+    let blanks = "a\n\nb".wrap_lines(3);
+    #expect(blanks.count() == 3 and blanks[1] == "") or return;
+    #expect("a\n".wrap_lines(3).count() == 1) or return;
+    #expect("".wrap_lines(3).count() == 0) or return;
+    let collapsed = "  aa   bb  ".wrap_lines(5);
+    #expect(collapsed.count() == 1 and collapsed[0] == "aa bb") or return;
+
+    #expect("hello world".shorten(11) == "hello world") or return;
+    #expect("hello world".shorten(8) == "hello...") or return;
+    #expect("hello world".shorten(7) == "hell...") or return;
+    #expect("hello world".shorten(3) == "...") or return;
+    #expect("hello world".shorten(8, placeholder = "!") == "hello!") or return;
+    #expect("a\nb".shorten(10) == "a b") or return;
+    #expect("   ".shorten(5) == "") or return;
+
+    #expect("    a\n    b".dedent() == "a\nb") or return;
+    #expect("    a\n  b".dedent() == "  a\nb") or return;
+    #expect("  a\n\n  b".dedent() == "a\n\nb") or return;
+    #expect("\ta\n\t\tb".dedent() == "a\n\tb") or return;
+    #expect("a\nb".dedent() == "a\nb") or return;
+    #expect("   ".dedent() == "") or return;
+    #expect("a\nb".indent("> ") == "> a\n> b") or return;
+    #expect("a\n\nb".indent("> ") == "> a\n\n> b") or return;
+    #expect("".indent("> ") == "") or return;
+    return pass();
+};
+
+#test()
+let string_window_content(t: Test): Result[Void] = {
+    let _ = t;
+    let base = "abcdef0123456789XYZ";
+    let middle = base.substring(3..<16);
+    #expect(middle.count() == 13 and middle == "def0123456789") or return;
+    #expect(middle.hash() == "def0123456789".hash()) or return;
+    #expect(middle.compare("def0123456789") == 0) or return;
+    let inner = middle.substring(2..<7);
+    #expect(inner == "f0123") or return;
+    #expect(inner.trim_prefix("f") == "0123") or return;
+    #expect(middle[0] == 100 and middle[12] == 57) or return;
+    #expect(middle.get(13).is_none()) or return;
+    let pair = middle.split_once("34");
+    #expect(pair.is_some()) or return;
+    let split = pair.unwrap();
+    #expect(split.first == "def012" and split.second == "56789") or return;
+    #expect(middle.find("678") == Option[Int].Some(9)) or return;
+    #expect(middle.starts_with("def") and middle.ends_with("6789")) or return;
+    let padded = "xx  pad  yy".substring(2..<9);
+    #expect(padded.trim_ascii() == "pad") or return;
+    return pass();
+};
+
+#test()
+let string_window_float_parsing(t: Test): Result[Void] = {
+    let _ = t;
+    let raw = "3.5junk";
+    #expect(Float64.parse(raw.substring(0..<3)).unwrap() == 3.5) or return;
+    let exponent = "-2.5e1zzz";
+    #expect(Float64.parse(exponent.substring(0..<6)).unwrap() == -25.0) or return;
+    #expect(Float64.parse("6.25").unwrap() == 6.25) or return;
+    return pass();
+};
+
+#test()
+let ascii_character_predicates(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(UInt8(7).is_ascii_control()) or return;
+    #expect(UInt8(127).is_ascii_control()) or return;
+    #expect(not UInt8(32).is_ascii_control()) or return;
+    #expect(UInt8(33).is_ascii_graphic()) or return;
+    #expect(not UInt8(32).is_ascii_graphic()) or return;
+    #expect(UInt8(33).is_ascii_punctuation()) or return;
+    #expect(not UInt8(65).is_ascii_punctuation()) or return;
+    #expect(not UInt8(48).is_ascii_punctuation()) or return;
+
+    let bang = Rune.from_uint8(UInt8(33));
+    #expect(bang.is_ascii_graphic() and bang.is_ascii_punctuation()) or return;
+    #expect(Rune.from_uint8(200).to_uint32() == 200) or return;
+    #expect(Rune.from_uint8(7).is_ascii_control()) or return;
+    return pass();
+};
+
+#test()
+let boolean_parsing(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(Bool.parse("true").unwrap()) or return;
+    #expect(not Bool.parse("false").unwrap()) or return;
+    #expect(Bool.parse("  true  ").unwrap()) or return;
+    #expect(Bool.parse("TRUE").is_error()) or return;
+    #expect(Bool.parse("1").is_error()) or return;
+    #expect(Bool.parse("").is_error()) or return;
+    return pass();
+};
+
+#test()
+let duration_parsing_and_abs(t: Test): Result[Void] = {
+    let _ = t;
+    let cases = [
+        "0s", "150ms", "500us", "900ns", "1.5s", "1h2m3s", "1h", "1m",
+        "45s", "2m", "1h1m", "1h2m3.25s", "-1.5s", "-1h2m3s",
+    ];
+    for text in cases then {
+        #expect(Duration.parse(text).unwrap().to_string() == text) or return;
+    };
+    #expect(Duration.parse("+150ms").unwrap().to_string() == "150ms") or return;
+    #expect(Duration.parse("90s").unwrap().to_string() == "1m30s") or return;
+    #expect(Duration.parse(" 1h ").unwrap().to_string() == "1h") or return;
+    let invalid = [
+        "", "-", "x", "1", "1h500ms", "500ms1h", "1.5ms", "1.2345678901s",
+        "1s.", "1.5sx", "99999999999999999999999999h",
+    ];
+    for text in invalid then {
+        #expect(Duration.parse(text).is_error()) or return;
+    };
+
+    #expect(Duration.parse("1.5s").unwrap().abs().to_string() == "1.5s") or return;
+    #expect(Duration.parse("-1.5s").unwrap().abs().to_string() == "1.5s") or return;
+    #expect(Duration.parse("-2s").unwrap().abs().to_string() == "2s") or return;
+    #expect(Duration.parse("0s").unwrap().abs().to_string() == "0s") or return;
+    return pass();
+};
