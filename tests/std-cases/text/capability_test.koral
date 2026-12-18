@@ -5,6 +5,77 @@ using "std/testing" { ... };
 using "std/time" { MonoTime };
 
 #test()
+let unicode_case_folding(t: Test): Result[Void] = {
+    let _ = t;
+    #expect(unicode_version() == "13.0.0") or return;
+    #expect('K'.simple_case_fold() == 'k') or return;
+    #expect('\u{03C2}'.simple_case_fold() == '\u{03C3}') or return;
+    #expect('\u{212A}'.simple_case_fold() == 'k') or return;
+    #expect('\u{00DF}'.simple_case_fold() == '\u{00DF}') or return;
+    #expect('\u{0130}'.simple_case_fold() == '\u{0130}') or return;
+
+    #expect("Stra\u{00DF}e".case_fold() == "strasse") or return;
+    #expect("\u{FB03}".case_fold() == "ffi") or return;
+    #expect("\u{017F}".case_fold() == "s") or return;
+    #expect("\u{212A}".case_fold() == "k") or return;
+    #expect("\u{03A3}".case_fold() == "\u{03C3}") or return;
+    #expect("\u{03C2}".case_fold() == "\u{03C3}") or return;
+    #expect("\u{0130}".case_fold() == "i\u{0307}") or return;
+    #expect("".case_fold() == "") or return;
+    #expect("Stra\u{00DF}e".equals_case_fold("STRASSE")) or return;
+    #expect("\u{FB03}".equals_case_fold("FFI")) or return;
+    #expect(not "\u{00C9}".equals_case_fold("E\u{0301}")) or return;
+
+    #expect("\u{00C9}".canonical_case_fold() == "e\u{0301}") or return;
+    #expect("\u{212B}".canonical_case_fold() == "a\u{030A}") or return;
+    #expect("\u{00C9}".equals_canonical("E\u{0301}")) or return;
+    #expect("\u{00C9}".equals_canonical_case_fold("E\u{0301}")) or return;
+    #expect("Stra\u{00DF}e".equals_canonical_case_fold("STRASSE")) or return;
+    #expect("Stra\u{00DF}e".to_uppercase() == "STRAẞE") or return;
+    #expect(not "Stra\u{00DF}e".equals_ignore_case("STRASSE")) or return;
+    #expect("\u{03C2}".equals_ignore_case("\u{03C3}")) or return;
+    return pass();
+};
+
+#test()
+let unicode_normalization(t: Test): Result[Void] = {
+    let _ = t;
+    let acute = "\u{00E9}";
+    let decomposed = "e\u{0301}";
+    #expect(acute.normalize() == acute) or return;
+    #expect(decomposed.normalize() == acute) or return;
+    #expect(acute.normalize(form = .Nfd()) == decomposed) or return;
+    #expect("\u{212B}".normalize(form = .Nfc()) == "\u{00C5}") or return;
+    #expect("\u{212B}".normalize(form = .Nfd()) == "A\u{030A}") or return;
+    #expect("\u{2460}".normalize(form = .Nfd()) == "\u{2460}") or return;
+    #expect("\u{2460}".normalize(form = .Nfkd()) == "1") or return;
+    #expect("\u{FB03}".normalize(form = .Nfkc()) == "ffi") or return;
+    #expect("\u{FB03}".normalize(form = .Nfkd()) == "ffi") or return;
+    #expect(
+        "\u{AC01}".normalize(form = .Nfd()) == "\u{1100}\u{1161}\u{11A8}",
+    ) or return;
+    #expect(
+        "\u{1100}\u{1161}\u{11A8}".normalize(form = .Nfc()) == "\u{AC01}",
+    ) or return;
+    #expect(
+        "a\u{0315}\u{0300}".normalize(form = .Nfd()) == "a\u{0300}\u{0315}",
+    ) or return;
+    #expect(
+        "a\u{0315}\u{0300}".normalize(form = .Nfc()) == "\u{00E0}\u{0315}",
+    ) or return;
+    #expect(acute.is_normalized()) or return;
+    #expect(not decomposed.is_normalized()) or return;
+    #expect(decomposed.is_normalized(form = .Nfd())) or return;
+    #expect("\u{FB03}".is_normalized(form = .Nfc())) or return;
+    #expect(not "\u{FB03}".is_normalized(form = .Nfkc())) or return;
+    #expect("".is_normalized(form = .Nfkd())) or return;
+    #expect(acute.equals_canonical(decomposed)) or return;
+    #expect(not acute.equals_case_fold(decomposed)) or return;
+    #expect(acute.equals_canonical_case_fold("E\u{0301}")) or return;
+    return pass();
+};
+
+#test()
 let float_large_precision_format(t: Test): Result[Void] = {
     let _ = t;
     #expect(
