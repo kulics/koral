@@ -173,9 +173,31 @@ unchecked helper 不再检查；锁由其公开入口取得并覆盖整个用户
 用户代码但不在 std 调用栈内）：期间修改合法，语义是 Go range 式游标语义（可见性不承诺、
 缩容即自然终止），内存安全由保留形循环变量 + 每步界检查保证。
 
-### 跨用户代码的元素保留（retain-first）
+### transient 读闸与跨用户代码的元素保留（retain-first）
 
-**规则：任何跨用户代码调用持有的元素引用，一律保留形（+1）。** 用户代码 = 闭包、trait 实现
+`lock_depth` 只表达“普通修改入口暂禁”：稳定观察的回调（例如 `contains`、`hash`、
+`equals`、稳定排序比较器）可以继续读取容器。与它正交，容器还维护内部
+**transient read gate**：只在某个已发布元素槽位被 `take_memory`/`deinit_memory`
+暂时腾空，或一组槽位正在 rebuild/压缩、覆盖时开启。进入/退出由 `defer` 集中配对，
+热循环不包装 closure。
+
+- `count`/`is_empty` 只读 metadata，transient 期间仍合法；
+- public element observer 在一次入口检查 `transient_depth`，包括 `get`、下标读、
+  `iterator.next`、`clone`、`sublist`/`concat`、`contains`/`find`、`hash`/`Eq`/`Ord`
+  及 slice view/borrow pointer；命中时使用既有
+  `collection modified during iteration or borrow: OP` panic；
+- stable lock-only callback 仍可读：gate 只覆盖真正存在空槽或陈旧搬迁态的窗口；
+- Dict/Set/Deque 有对象侧 `transient_depth`；List/FrozenList/Slice 共享其 `Block`
+  的内部位，因此别名、slice、iterator 看到同一 gate；
+- Drop callbacks 在 `clear`、`remove`、`retain`、`index_set`、压缩、重建以及 Block 最终
+  析构期间只允许 metadata；再次执行公开 element observer 必须 panic。
+
+List 排序的移动暂态、Deque 压缩、Dict/Set tombstone rebuild 与 retain 删除都使用同一
+规则。overwrite 不采用“释放旧值后再恢复即可读”的短暂假设：从 `deinit_memory`
+开始直到新值初始化完成，整段由 gate 覆盖。
+
+**规则：任何跨用户代码调用持有的元素引用，一律保留形（+1）。**
+用户代码 = 闭包、trait 实现
 （`Ord`/`Equal`/`Drop` 析构）。理由：窗写（`s[i] = v`）不查锁，会释放旧元素——用户代码期间
 裸持有的元素引用会悬垂；保留形让对象活过整个用户代码窗。具体适用：
 

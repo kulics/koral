@@ -22,12 +22,17 @@ public type mutable Dict[K: Hash, V: Any](
     mutable capacity: Int,
     mutable deleted: Int,
     protected mutable lock_depth: Int,
+    protected mutable transient_depth: Int,
 );
 
 /// `Drop` for `Dict[K, V]`: releases the bucket array.
 given[K: Hash, V: Any] Dict[K, V]: Drop {
 
     drop(self): Void = unsafe {
+        self.transient_depth = self.transient_depth + 1;
+        defer {
+            self.transient_depth = self.transient_depth - 1;
+        };
         for i in 0..<self.capacity then {
             if (self.buckets + i).tag == UInt(1) then {
                 deinit_memory(self.buckets + i);
@@ -58,7 +63,7 @@ given[K: Hash, V: Any] Dict[K, V] {
             panic("Dict.new negative capacity");
         };
         if capacity == 0 then {
-            return Dict[K, V](null, 0, 0, 0, 0);
+            return Dict[K, V](null, 0, 0, 0, 0, 0);
         };
         // Hash tables need extra space for efficiency (load factor ~0.5).
         // 桶数规约成 2 的幂，这样 find_slot 能用掩码代替取模（取模是整数除法）。
@@ -71,7 +76,7 @@ given[K: Hash, V: Any] Dict[K, V] {
         for i in 0..<cap then {
             bucket_set_tag(buckets + i, UInt(0));
         };
-        return Dict[K, V](buckets, 0, cap, 0, 0);
+        return Dict[K, V](buckets, 0, cap, 0, 0, 0);
     };
 
     /// 修改锁（同 `List` 的纪律）：回调与带用户代码的方法执行期间锁住，
@@ -83,6 +88,20 @@ given[K: Hash, V: Any] Dict[K, V] {
 
     private unlock(self): Void = {
         self.lock_depth = self.lock_depth - 1;
+    };
+
+    private enter_transient(self): Void = {
+        self.transient_depth = self.transient_depth + 1;
+    };
+
+    private leave_transient(self): Void = {
+        self.transient_depth = self.transient_depth - 1;
+    };
+
+    private check_readable(self, operation: String): Void = {
+        if self.transient_depth != 0 then {
+            panic_modified_during(operation);
+        };
     };
 
     /// Return the number of entries in the dict.
@@ -103,6 +122,8 @@ given[K: Hash, V: Any] Dict[K, V] {
 
     /// 以 `min_entries` 个条目为准重建（`reserve` 预留时传 `size + additional`）。
     private rehash_for(self, min_entries: Int): Void = unsafe {
+        self.enter_transient();
+        defer self.leave_transient();
         let old_cap = self.capacity;
         let old_buckets = self.buckets;
         // 新容量只由存活条目决定（tombstone 不带进新表）：
@@ -255,6 +276,7 @@ given[K: Hash, V: Any] Dict[K, V] {
         if self.lock_depth != 0 then {
             panic_modified_during("insert_dict");
         };
+        other.check_readable("insert_dict source");
         self.lock();
         defer self.unlock();
         other.lock();
@@ -266,6 +288,7 @@ given[K: Hash, V: Any] Dict[K, V] {
 
     /// Return the value stored under `key`, or `None` if the key is absent.
     public get(self, key: K): Option[V] = unsafe {
+        self.check_readable("get");
         when self.find_slot(key) in {
             .None() then {
                 return Option[V].None();
@@ -339,6 +362,8 @@ given[K: Hash, V: Any] Dict[K, V] {
                 let bucket_ptr = self.buckets + idx;
                 if bucket_ptr.tag == UInt(1) then {
                     let v = bucket_ptr.value;
+                    self.enter_transient();
+                    defer self.leave_transient();
                     deinit_memory(bucket_ptr);
                     bucket_set_tag(bucket_ptr, UInt(2));
                     self.size = self.size - 1;
@@ -362,6 +387,8 @@ given[K: Hash, V: Any] Dict[K, V] {
         // 弃值段是用户代码（drop）：持锁执行（回调里再改会被查锁拦下）。
         self.lock();
         defer self.unlock();
+        self.enter_transient();
+        defer self.leave_transient();
         for i in 0..<self.capacity then {
             let bucket_ptr = self.buckets + i;
             if bucket_ptr.tag == UInt(1) then {
@@ -380,10 +407,20 @@ given[K: Hash, V: Any] Dict[K, V] {
         };
         self.lock();
         defer self.unlock();
+        let mutable transient = false;
+        defer {
+            if transient then {
+                self.leave_transient();
+            };
+        };
         for i in 0..<self.capacity then {
             let bucket_ptr = self.buckets + i;
             if bucket_ptr.tag == UInt(1) then {
                 if not predicate(bucket_ptr.key, bucket_ptr.value) then {
+                    if not transient then {
+                        self.enter_transient();
+                        transient = true;
+                    };
                     deinit_memory(bucket_ptr);
                     bucket_set_tag(bucket_ptr, UInt(2));
                     self.size = self.size - 1;
@@ -431,6 +468,8 @@ given[K: Hash, V: Any] Dict[K, V] {
         // 覆盖写的弃旧段是用户代码（drop）：持锁执行（2026-12-04 补）。
         self.lock();
         defer self.unlock();
+        self.enter_transient();
+        defer self.leave_transient();
         deinit_memory(bucket_ptr);
         init_memory(bucket_ptr, HashBucket[K, V](UInt(1), key, value));
     };
@@ -441,6 +480,7 @@ given[K: Hash, V: Any] Dict[K, V] {
         if self.lock_depth != 0 then {
             panic_modified_during("__index_slot");
         };
+        self.check_readable("__index_slot");
         let final_idx = when self.find_slot(key) in {
             .None() then {
                 panic_dict_key_not_found("subscript", self.count());
@@ -461,6 +501,7 @@ given[K: Hash, V: Any] Dict[K, V]: Clone {
 
     /// Copy the dict into a fresh identity, copying keys and values one level.
     public clone(self): Self = unsafe {
+        self.check_readable("clone");
         self.lock();
         defer self.unlock();
         let mutable result = Dict[K, V].new(capacity = self.size);
@@ -486,6 +527,8 @@ given[K: Hash, V: Eq] Dict[K, V]: Eq {
 
     /// Whether two dicts hold the same keys mapped to equal values.
     public equals(self, other: Dict[K, V]): Bool = {
+        self.check_readable("equals");
+        other.check_readable("equals other");
         self.lock();
         defer self.unlock();
         other.lock();
@@ -515,6 +558,7 @@ given[K: Hash, V: Any] DictIterator[K, V]: Iterator[Pair[K, V]] {
 
     /// Yield the next key/value pair, or `None` after the last entry.
     public next(self): Option[Pair[K, V]] = unsafe {
+        self.source.check_readable("dict iterator next");
         while self.index < self.source.capacity then {
             let bucket_ptr = self.source.buckets + self.index;
             self.index = self.index + 1;
@@ -543,6 +587,7 @@ given[K: Hash, V: Any] DictKeysIterator[K, V]: Iterator[K] {
 
     /// Yield the next key, or `None` after the last entry.
     public next(self): Option[K] = unsafe {
+        self.source.check_readable("dict keys iterator next");
         while self.index < self.source.capacity then {
             let bucket_ptr = self.source.buckets + self.index;
             self.index = self.index + 1;
@@ -565,6 +610,7 @@ given[K: Hash, V: Any] DictValuesIterator[K, V]: Iterator[V] {
 
     /// Yield the next value, or `None` after the last entry.
     public next(self): Option[V] = unsafe {
+        self.source.check_readable("dict values iterator next");
         while self.index < self.source.capacity then {
             let bucket_ptr = self.source.buckets + self.index;
             self.index = self.index + 1;
@@ -783,6 +829,7 @@ given[K: Hash, V: Any] Dict[K, V] {
     /// cross threads. The receiver stays usable; the snapshot bulk-copies into
     /// its own compacted table + entry array of shared key/value handles.
     public to_frozen_dict(self): FrozenDict[K, V] = unsafe {
+        self.check_readable("to_frozen_dict");
         self.lock();
         defer self.unlock();
         let len = self.size;

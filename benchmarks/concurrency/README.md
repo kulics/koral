@@ -60,6 +60,16 @@ moved from 73.34ms to 35.53ms (**2.06x**). `taskpool_scale` moved
 49.19→24.43ms at w=4 (**2.01x**), and 127.38→14.56ms at w=12 (**8.75x**).
 The w12 collapse was the shared queue/tracker hot path, not slab reuse.
 
+For the detached TaskPool item-path regression, `fanout` was rerun in the same
+Linux session as a best-of-3 A/B. The commit-state control that built public
+`Task` + `Thread` state and immediately detached took **288.12 ms**; the
+low-level detached `spawn_concurrent` path took **233.32 ms** (about **19%**
+lower). Both emitted checksum `100000000`. This is the expected wall-time
+direction only, not a portable gate. The structural claim is exact: a submitted
+item retains its one public `PoolThreadStorage`, but no longer allocates a
+second execution-side Task builder, ThreadCompletion, CancellationState,
+Thread handle, or AtomicInt.
+
 In the final same-window Koral-vs-Go run, `spawn_join` is 22.06ms vs
 5.23ms (`0.24x`), while `fanout` is 34.62ms vs 1.83ms (`0.05x`; the
 ultra-light body still pays one true-stack body per item). The heavier

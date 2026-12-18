@@ -49,7 +49,7 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 
 两者的执行体**同权重**：都是足栈虚拟线程、同一套句柄（`Thread`：wait/try_wait/detach）、同一套身份（id/名字）、同一套挂起机制。`Task` 是未提交闭包的 builder，不能进入 Channel、sendable closure 或共享对象；`spawn()` 后的 `Thread` 已绑定目标线程组并且可以跨线程 wait/cancel/replay。`Task.concurrent` 就是「往本组再放一体」，`Task.parallel` 就是「开条线程放一体」——创建点一眼辨 kind，零运行时旗标、零函数级染色。
 
-**海量并发的形态 = 库层池**（原三档里「池化 Parallel」降级为库模式）：N 个 `Task.parallel` 工位 + 各自组内 `Task.concurrent` 子体 + 全局工作队列（sendable 闭包 = 数据）——工作项旅行而非执行体迁移。`TaskPool.spawn` 返回可 wait/cancel 的 `PoolThread[T]`，`try_spawn` 区分队满与 pool closed，`run` 是 spawn + wait。公开 `capacity` 仍是有界队列深度；所有 work item 都持有统一 completion/cancel state，Drop 后 detached 不取消。`item_stack_size` 是并发密度旋钮（小栈 + 诚实溢出 panic）。
+**海量并发的形态 = 库层池**（原三档里「池化 Parallel」降级为库模式）：N 个 `Task.parallel` 工位 + 各自组内的 detached concurrent 子体 + 全局工作队列（sendable 闭包 = 数据）——工作项旅行而非执行体迁移。公开 `Task` 是待绑定 builder，不参与池工作项的组内提交：工位收到 sendable work item 后，直接通过内部 low-level detached `spawn_concurrent` 创建同组执行体，避免每项额外 `Thread` / `ThreadCompletion` / `CancellationState` / `AtomicInt`。`PoolThread[T]` 的完成与取消状态仍是提交者需要的那一份，不是 joinable task execution handle。`TaskPool.spawn` 返回可 wait/cancel 的 `PoolThread[T]`，`try_spawn` 区分队满与 pool closed，`run` 是 spawn + wait。公开 `capacity` 仍是有界队列深度；Drop 后 detached 不取消。`item_stack_size` 是并发密度旋钮（小栈 + 诚实溢出 panic）。
 
 ### 平铺线程组（无树）
 

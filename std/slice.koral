@@ -24,6 +24,9 @@ protected let intrinsic empty_block[T: Any](): Block[T];
 /// 强引用计数只读观测（运行时 `__koral_strong_count`）：`borrow_slice` 逃逸
 /// 检查用。入参是块 payload（&len）。
 private let unsafe foreign __koral_strong_count(payload: *UInt8): Int32;
+private let unsafe foreign __koral_block_transient_enter(payload: *UInt8): Void;
+private let unsafe foreign __koral_block_transient_leave(payload: *UInt8): Void;
+private let unsafe foreign __koral_block_transient_depth(payload: *UInt8): Int32;
 
 /// 块的强引用计数（slice-design §借出的逃逸检查口径）。
 protected let block_strong_count[T: Any](block: Block[T]): Int = unsafe {
@@ -36,12 +39,28 @@ given[T: Any] Block[T] {
     public unsafe borrow_ptr(self): *mutable T = unsafe {
         return ((&self.len as *mutable UInt8) + 16) as *mutable T;
     };
+
+    protected enter_transient(self): Void = unsafe {
+        __koral_block_transient_enter(&self.len as *UInt8);
+    };
+
+    protected leave_transient(self): Void = unsafe {
+        __koral_block_transient_leave(&self.len as *UInt8);
+    };
+
+    protected check_readable(self, operation: String): Void = unsafe {
+        if __koral_block_transient_depth(&self.len as *UInt8) != Int32(0) then {
+            panic_modified_during(operation);
+        };
+    };
 };
 
 /// `Drop` for `Block[T]`: frees every element when the last handle dies.
 /// 元素释放走「腾位先于释放」的块级形状——len 是可达性边界，RC-0 时块已无他主。
 given[T: Any] Block[T]: Drop {
     drop(self): Void = unsafe {
+        self.enter_transient();
+        defer self.leave_transient();
         let base = self.borrow_ptr();
         for i in 0..<self.len then {
             deinit_memory(base + i);
@@ -100,6 +119,7 @@ private let panic_slice_range(first: Int, second: Int, len: Int): Never = {
 given[T: Any] Slice[T] {
     /// 窗口基址（std 内部管道用：io 的 syscall 要裸指针）。
     protected unsafe borrow_ptr(self): *T = unsafe {
+        self.block.check_readable("slice borrow_ptr");
         return self.block.borrow_ptr() + self.off;
     };
 
@@ -113,6 +133,7 @@ given[T: Any] Slice[T] {
 
     /// The element at `index`, or `None` when out of bounds.
     public get(self, index: Int): Option[T] = {
+        self.block.check_readable("slice get");
         if index < 0 or index >= self.len then {
             return Option[T].None();
         };
@@ -132,6 +153,7 @@ given[T: Any] Slice[T] {
 
     /// Copy the window out as a fresh mutable `List[T]`（`to_` = 拷贝出口）。
     public to_list(self): List[T] = {
+        self.block.check_readable("slice to_list");
         let mutable out = List[T].new(capacity = self.len);
         for e in self then {
             out.push(e);
@@ -141,6 +163,7 @@ given[T: Any] Slice[T] {
 
     /// Copy the window out as an immutable `FrozenList[T]` snapshot.
     public to_frozen_list(self): FrozenList[T] = unsafe {
+        self.block.check_readable("slice to_frozen_list");
         let len = self.len;
         let block = alloc_block[T](len);
         for i in 0..<len then {
@@ -152,6 +175,7 @@ given[T: Any] Slice[T] {
 
     /// 内置下标 `s[i]` 的读侧：值拷贝（保留形）。越界 panic。
     private __index_get(self, key: Int): T = {
+        self.block.check_readable("slice subscript get");
         if key < 0 or key >= self.len then {
             panic_slice_index(key, self.len);
         };
@@ -160,6 +184,7 @@ given[T: Any] Slice[T] {
 
     /// 内置区间下标 `s[a..<b]`（slice-design 的继续切片）：O(1) 折叠到根块。
     private __index_range(self, key: Range[Int]): Slice[T] = {
+        self.block.check_readable("slice range");
         let spec = key.resolve_span(self.len);
         return Slice[T](self.block, self.off + spec.first, spec.second);
     };
@@ -173,6 +198,7 @@ given[T: Eq] Slice[T] {
     /// 元素先拷成保留形绑定再比较——切片无锁，`s[i] = v` 会释放旧元素，裸别名
     /// 跨调用即悬垂。绑定只进纯被调才被槽装载消去，用户 `equals` 不纯、副本必留。
     public contains(self, value: T): Bool = unsafe {
+        self.block.check_readable("slice contains");
         let base = self.block.borrow_ptr();
         for i in 0..<self.len then {
             let elem = base[self.off + i];
@@ -188,6 +214,7 @@ given[T: Eq] Slice[T] {
     /// `from` yields `None`, never a panic (same rule as `String.find`).
     /// O(n). Element binding follows the `contains` retain-first rule.
     public find(self, value: T, from: Int = 0): Option[Int] = unsafe {
+        self.block.check_readable("slice find");
         if from < 0 or from > self.len then {
             return Option[Int].None();
         };
@@ -204,6 +231,7 @@ given[T: Eq] Slice[T] {
     /// Return the window-relative index of the last element equal to `value`,
     /// or `None` when absent. O(n).
     public find_last(self, value: T): Option[Int] = unsafe {
+        self.block.check_readable("slice find_last");
         let base = self.block.borrow_ptr();
         let mutable i = self.len - 1;
         while i >= 0 then {
@@ -221,6 +249,7 @@ given[T: Eq] Slice[T] {
     /// matches at `from` itself, mirroring `String.find`; a negative or
     /// past-the-count `from` yields `None`, never a panic. O(n·m).
     public find_slice(self, pat: []T, from: Int = 0): Option[Int] = unsafe {
+        self.block.check_readable("slice find_slice");
         let n = self.len;
         let m = pat.count();
         if from < 0 or from > n or m > n then {
@@ -253,12 +282,16 @@ given[T: Eq] Slice[T] {
 
     /// Whether the subsequence `pat` occurs in the window (the empty pattern
     /// occurs in every window).
-    public contains_slice(self, pat: []T): Bool = self.find_slice(pat, from = 0).is_some();
+    public contains_slice(self, pat: []T): Bool = {
+        self.block.check_readable("slice contains_slice");
+        return self.find_slice(pat, from = 0).is_some();
+    };
 
     /// Count non-overlapping occurrences of the subsequence `pat` (Go
     /// `bytes.Count` / Python `str.count` semantics). An empty `pat` counts
     /// `count + 1` boundary positions, matching Go/Python. O(n·m).
     public count_slice(self, pat: []T): Int = {
+        self.block.check_readable("slice count_slice");
         let m = pat.count();
         if m == 0 then {
             return self.len + 1;
@@ -281,6 +314,7 @@ given[T: Eq] Slice[T] {
 given[T: Any] MutSlice[T] {
     /// 窗口基址（std 内部管道用：io 的 syscall 要裸指针）。
     protected unsafe borrow_ptr(self): *mutable T = unsafe {
+        self.block.check_readable("mutable slice borrow_ptr");
         return self.block.borrow_ptr() + self.off;
     };
 
@@ -294,6 +328,7 @@ given[T: Any] MutSlice[T] {
 
     /// The element at `index`, or `None` when out of bounds.
     public get(self, index: Int): Option[T] = {
+        self.block.check_readable("mutable slice get");
         if index < 0 or index >= self.len then {
             return Option[T].None();
         };
@@ -313,6 +348,7 @@ given[T: Any] MutSlice[T] {
 
     /// 内置下标 `s[i]` 的读侧：值拷贝（保留形）。越界 panic。
     private __index_get(self, key: Int): T = {
+        self.block.check_readable("mutable slice subscript get");
         if key < 0 or key >= self.len then {
             panic_slice_index(key, self.len);
         };
@@ -320,9 +356,12 @@ given[T: Any] MutSlice[T] {
     };
 
     private __index_set(self, key: Int, value: T): Void = {
+        self.block.check_readable("__index_set");
         if key < 0 or key >= self.len then {
             panic_slice_index(key, self.len);
         };
+        self.block.enter_transient();
+        defer self.block.leave_transient();
         unsafe {
             let slot = self.block.borrow_ptr() + (self.off + key);
             deinit_memory(slot);
@@ -332,6 +371,7 @@ given[T: Any] MutSlice[T] {
 
     /// 内置下标 `s[i] = v` 的槽位：元素写走存新→释旧（修改纪律）。
     private __index_slot(self, key: Int): *mutable T = {
+        self.block.check_readable("__index_slot");
         if key < 0 or key >= self.len then {
             panic_slice_index(key, self.len);
         };
@@ -340,6 +380,7 @@ given[T: Any] MutSlice[T] {
 
     /// 内置区间下标 `s[a..<b]`：O(1) 折叠，保持可写形态。
     private __index_range(self, key: Range[Int]): MutSlice[T] = {
+        self.block.check_readable("mutable slice range");
         let spec = key.resolve_span(self.len);
         return MutSlice[T](self.block, self.off + spec.first, spec.second);
     };
@@ -387,6 +428,7 @@ given[T: Any] SliceIterator[T]: Iterator[T] {
 
     /// Return the next element, or `None` once the cursor has walked the window.
     public next(self): Option[T] = {
+        self.source.block.check_readable("slice iterator next");
         if self.index >= self.source.len then {
             return Option[T].None();
         };

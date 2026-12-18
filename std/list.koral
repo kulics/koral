@@ -102,6 +102,7 @@ given[T: Any] List[T] {
     /// 成立。窗写 `s[i] = v` 是借出的授权通道，不经锁（切片无锁，自保靠
     /// 保留形与修改纪律）。
     public borrow_slice[U: Any](self, fn: ([]mutable T) -> U): U = {
+        self.block.check_readable("borrow_slice");
         // self 保留跨调用：锁释放与逃逸检查要读 owner，闭包放走外部引用
         // 不得带走它（borrowed-self 不覆盖此方法）。
         let keep = self;
@@ -223,6 +224,7 @@ given[T: Any] List[T] {
         if self.lock_depth != 0 then {
             panic_modified_during("push_list");
         };
+        other.block.check_readable("push_list source");
         let spec = span.resolve_span(other.len);
         let start = spec.first;
         let end = spec.first + spec.second;
@@ -297,6 +299,10 @@ given[T: Any] List[T] {
         if len < 0 then {
             panic("List truncate negative length");
         };
+        self.lock();
+        defer self.unlock();
+        self.block.enter_transient();
+        defer self.block.leave_transient();
         while self.len > len then {
             let next = self.len - 1;
             unsafe {
@@ -315,6 +321,7 @@ given[T: Any] List[T] {
         if self.lock_depth != 0 then {
             panic_modified_during("insert_list_at");
         };
+        other.block.check_readable("insert_list_at source");
         if index < 0 or index > self.len then {
             panic_list_at_index("insert_list_at", index, self.len);
         };
@@ -465,6 +472,7 @@ given[T: Any] List[T] {
     /// The element at `index` without removing it, or `None` when out of range.
     /// The list keeps the element: `type mutable` values come back shared with it.
     public get(self, index: Int): Option[T] = {
+        self.block.check_readable("get");
         if index < 0 or index >= self.len then {
             return Option[T].None();
         };
@@ -472,6 +480,7 @@ given[T: Any] List[T] {
     };
 
     private __index_get(self, key: Int): T = {
+        self.block.check_readable("subscript get");
         if key < 0 or key >= self.len then {
             panic_list_index(key, self.len);
         };
@@ -489,6 +498,8 @@ given[T: Any] List[T] {
         // 释放漏掉（2026-12-04 补弃旧）。
         self.lock();
         defer self.unlock();
+        self.block.enter_transient();
+        defer self.block.leave_transient();
         self.set_at_unchecked(key, value);
     };
 
@@ -506,6 +517,7 @@ given[T: Any] List[T] {
         if self.lock_depth != 0 then {
             panic_modified_during("__index_slot");
         };
+        self.block.check_readable("__index_slot");
         if key < 0 or key >= self.len then {
             panic_list_index(key, self.len);
         };
@@ -542,6 +554,8 @@ given[T: Any] List[T] {
         self.block.len = 0;
         self.lock();
         defer self.unlock();
+        self.block.enter_transient();
+        defer self.block.leave_transient();
         let elems = self.block.borrow_ptr();
         for i in 0..<n then {
             // 原位析构（同 retain 的槽位纪律）。
@@ -560,6 +574,8 @@ given[T: Any] List[T] {
         };
         self.lock();
         defer self.unlock();
+        self.block.enter_transient();
+        defer self.block.leave_transient();
         for i in 0..<self.len then {
             self.set_at_unchecked(i, value);
         };
@@ -567,6 +583,7 @@ given[T: Any] List[T] {
 
     /// Build a new list by applying `fn` to every element, in order.
     public map[U: Any](self, fn: (T) -> U): List[U] = {
+        self.block.check_readable("map");
         self.lock();
         defer self.unlock();
         let mutable result = List[U].new(capacity = self.len);
@@ -587,17 +604,14 @@ given[T: Any] List[T] {
         let mutable left = 0;
         let mutable right = self.len - 1;
         while left < right then {
-            let l = self.block.borrow_ptr() + left;
-            let r = self.block.borrow_ptr() + right;
-            let tmp = *l;
-            l[0] = r[0];
-            r[0] = tmp;
+            self.swap_at_unchecked(left, right);
             left += 1;
             right -= 1;
         };
     };
 
     private make_slice(self, start: Int, len: Int): List[T] = {
+        self.block.check_readable("sublist");
         if start < 0 or len < 0 or start + len > self.len then {
             panic_list_slice(start, len, self.len);
         };
@@ -612,6 +626,7 @@ given[T: Any] List[T] {
     /// Return a new list holding the `range` slice of this one (elements shared
     /// one level); this list is left untouched. Panics on an invalid or out-of-bounds range.
     public sublist(self, range: Range[Int]): List[T] = {
+        self.block.check_readable("sublist");
         let span = range.resolve_span(self.len);
         return self.make_slice(span.first, span.second);
     };
@@ -619,6 +634,8 @@ given[T: Any] List[T] {
     /// Concatenation: returns a new list, leaving both inputs usable.
     /// Deliberately not `Add` — arithmetic traits stay off heap-owning containers.
     public concat(self, other: List[T]): List[T] = {
+        self.block.check_readable("concat");
+        other.block.check_readable("concat other");
         let mutable result = List[T].new(capacity = self.len + other.len);
         for v in self then {
             result.push(v);
@@ -641,6 +658,12 @@ given[T: Any] List[T] {
         };
         let mutable write = 0;
         let mutable read = 0;
+        let mutable transient = false;
+        defer {
+            if transient then {
+                self.block.leave_transient();
+            };
+        };
         while read < self.len then {
             let v = self.block.borrow_ptr()[read];
             if predicate(v) then {
@@ -650,6 +673,10 @@ given[T: Any] List[T] {
                 };
                 write += 1;
             } else {
+                if not transient then {
+                    self.block.enter_transient();
+                    transient = true;
+                };
                 deinit_memory(self.block.borrow_ptr() + read);
             };
             read += 1;
@@ -663,6 +690,7 @@ given[T: Any] List[T] {
     /// holds the elements that match, the second those that do not. One pass
     /// over the list; the receiver is untouched. O(n).
     public partition(self, predicate: (T) -> Bool): Pair[List[T], List[T]] = {
+        self.block.check_readable("partition");
         self.lock();
         defer self.unlock();
         let matches = List[T].new();
@@ -685,6 +713,8 @@ given[T: Any] List[T] {
         };
         self.lock();
         defer self.unlock();
+        self.block.enter_transient();
+        defer self.block.leave_transient();
         let len = self.len;
         if len <= 1 then {
             return;
@@ -710,6 +740,8 @@ given[T: Any] List[T] {
         };
         self.lock();
         defer self.unlock();
+        self.block.enter_transient();
+        defer self.block.leave_transient();
         let len = self.len;
         if len <= 1 then {
             return;
@@ -727,6 +759,7 @@ given[T: Any] List[T] {
     /// Returns the earliest `(index, true)` when found, `(insertion_point, false)` otherwise.
     /// O(log n).
     public binary_search_by[K: Ord](self, key: (T) -> K, target: K): Pair[Int, Bool] = {
+        self.block.check_readable("binary_search_by");
         self.lock();
         defer self.unlock();
         let mutable lo = 0;
@@ -753,6 +786,7 @@ given[T: Any] List[T] {
     /// already be sorted by that key. Returns the first index whose key compares
     /// greater than `target` (the count when none). O(log n).
     public upper_bound_by[K: Ord](self, key: (T) -> K, target: K): Int = {
+        self.block.check_readable("upper_bound_by");
         self.lock();
         defer self.unlock();
         let mutable lo = 0;
@@ -812,6 +846,7 @@ given[T: foreign] List[T] {
     /// bridge, not a generic escape hatch. Invalid after any reallocation or
     /// drop; callers must preserve this lifetime and enter an unsafe context.
     public unsafe borrow_ptr(self): *mutable T = {
+        self.block.check_readable("borrow_ptr");
         return unsafe { self.block.borrow_ptr() };
     };
 };
@@ -821,6 +856,7 @@ given[T: Any] List[T]: Clone {
 
     /// Independent shallow copy: new list identity, elements copied one level.
     public clone(self): Self = unsafe {
+        self.block.check_readable("clone");
         let mutable result = List[T].new(capacity = self.len);
         for i in 0..<self.len then {
             result.push(self.block.borrow_ptr()[i]);
@@ -841,6 +877,8 @@ given[T: Eq] List[T]: Eq {
 
     /// Whether `other` has the same length and pairwise-equal elements.
     public equals(self, other: List[T]): Bool = unsafe {
+        self.block.check_readable("equals");
+        other.block.check_readable("equals other");
         self.lock();
         defer self.unlock();
         other.lock();
@@ -862,6 +900,7 @@ given[T: Hash] List[T]: Hash {
 
     /// A hash of the element sequence: length and elements combined in order.
     public hash(self): UInt = unsafe {
+        self.block.check_readable("hash");
         self.lock();
         defer self.unlock();
         let mutable h: UInt = self.len.hash();
@@ -878,6 +917,8 @@ given[T: Ord] List[T]: Ord {
     /// Lexicographic three-way comparison (`-1`, `0`, or `1`); the shorter list
     /// is smaller when one is a prefix of the other.
     public compare(self, other: List[T]): Int = unsafe {
+        self.block.check_readable("compare");
+        other.block.check_readable("compare other");
         self.lock();
         defer self.unlock();
         other.lock();
@@ -910,6 +951,7 @@ given[T: Eq] List[T] {
 
     /// Whether any element equals `value`. O(n).
     public contains(self, value: T): Bool = unsafe {
+        self.block.check_readable("contains");
         self.lock();
         defer self.unlock();
         for i in 0..<self.len then {
@@ -925,6 +967,7 @@ given[T: Eq] List[T] {
     /// an out-of-domain position and yields `None`, never a panic (same rule
     /// as `String.find`). O(n).
     public find(self, value: T, from: Int = 0): Option[Int] = unsafe {
+        self.block.check_readable("find");
         if from < 0 or from > self.len then {
             return Option[Int].None();
         };
@@ -941,6 +984,7 @@ given[T: Eq] List[T] {
     /// Return the index of the last element equal to `value`, or `None` when
     /// absent. O(n).
     public find_last(self, value: T): Option[Int] = unsafe {
+        self.block.check_readable("find_last");
         self.lock();
         defer self.unlock();
         let mutable i = self.len - 1;
@@ -959,6 +1003,7 @@ given[T: Eq] List[T] {
     /// `String.find`; a negative or past-the-count `from` yields `None`,
     /// never a panic. O(n·m).
     public find_slice(self, pat: []T, from: Int = 0): Option[Int] = unsafe {
+        self.block.check_readable("find_slice");
         let m = pat.count();
         self.lock();
         defer self.unlock();
@@ -999,6 +1044,7 @@ given[T: Eq] List[T] {
     /// `bytes.Count` / Python `str.count` semantics). An empty `pat` counts
     /// `count + 1` boundary positions, matching Go/Python. O(n·m).
     public count_slice(self, pat: []T): Int = {
+        self.block.check_readable("count_slice");
         let m = pat.count();
         if m == 0 then {
             return self.len + 1;
@@ -1030,6 +1076,12 @@ given[T: Eq] List[T] {
         };
         let mutable write = 1;
         let mutable read = 1;
+        let mutable transient = false;
+        defer {
+            if transient then {
+                self.block.leave_transient();
+            };
+        };
         while read < self.len then {
             let prev = self.block.borrow_ptr()[write - 1];
             let curr = self.block.borrow_ptr()[read];
@@ -1040,6 +1092,10 @@ given[T: Eq] List[T] {
                 };
                 write += 1;
             } else {
+                if not transient then {
+                    self.block.enter_transient();
+                    transient = true;
+                };
                 deinit_memory(self.block.borrow_ptr() + read);
             };
             read += 1;
@@ -1113,6 +1169,7 @@ given[T: Any] ListIterator[T]: Iterator[T] {
 
     /// Return the next element, or `None` once the cursor has walked the list.
     public next(self): Option[T] = {
+        self.source.block.check_readable("list iterator next");
         if self.index >= self.source.len then {
             return Option[T].None();
         };
@@ -1335,6 +1392,7 @@ given[T: Ord] List[T] {
     /// Binary search on a sorted list. O(log n).
     /// Returns the earliest `(index, true)` if found, `(insertion_point, false)` if not found.
     public binary_search(self, target: T): Pair[Int, Bool] = {
+        self.block.check_readable("binary_search");
         self.lock();
         defer self.unlock();
         let mutable lo = 0;
@@ -1360,6 +1418,7 @@ given[T: Ord] List[T] {
     /// Binary search past the equal range on a sorted list. Returns the first index
     /// whose element compares greater than `target` (the count when none). O(log n).
     public upper_bound(self, target: T): Int = {
+        self.block.check_readable("upper_bound");
         self.lock();
         defer self.unlock();
         let mutable lo = 0;
@@ -1384,6 +1443,8 @@ given[T: Ord] List[T] {
         };
         self.lock();
         defer self.unlock();
+        self.block.enter_transient();
+        defer self.block.leave_transient();
         let len = self.len;
         if len <= 1 then {
             return;
@@ -1441,6 +1502,8 @@ given[T: Ord] List[T] {
         };
         self.lock();
         defer self.unlock();
+        self.block.enter_transient();
+        defer self.block.leave_transient();
         let len = self.len;
         if len <= 1 then {
             return;
@@ -1801,6 +1864,7 @@ given[T: Any] FrozenList[T] {
 
     /// The element at `index`, or `None` when the index is out of range.
     public get(self, index: Int): Option[T] = {
+        self.block.check_readable("frozen list get");
         if index < 0 or index >= self.block.len then {
             return Option[T].None();
         };
@@ -1809,6 +1873,7 @@ given[T: Any] FrozenList[T] {
 
     /// Copy the snapshot back out as a fresh mutable `List[T]`.
     public to_list(self): List[T] = {
+        self.block.check_readable("frozen list to_list");
         let mutable out = List[T].new(capacity = self.block.len);
         for e in self then {
             out.push(e);
@@ -1820,6 +1885,7 @@ given[T: Any] FrozenList[T] {
     // `__index_slot`, so a frozen subscript can never be a write target.
     // Out-of-range panic matches the mutable `List` subscript exactly.
     private __index_get(self, key: Int): T = {
+        self.block.check_readable("frozen list subscript get");
         if key < 0 or key >= self.block.len then {
             panic_list_index(key, self.block.len);
         };
@@ -1832,6 +1898,7 @@ given[T: Eq] FrozenList[T] {
 
     /// Whether any element equals `value`. O(n).
     public contains(self, value: T): Bool = unsafe {
+        self.block.check_readable("frozen list contains");
             for i in 0..<self.block.len then {
                 if self.block.borrow_ptr()[i] == value then {
                     return true;
@@ -1844,6 +1911,7 @@ given[T: Eq] FrozenList[T] {
     /// `from`, or `None` when absent. A negative or past-the-count `from`
     /// yields `None`, never a panic (same rule as `String.find`). O(n).
     public find(self, value: T, from: Int = 0): Option[Int] = unsafe {
+        self.block.check_readable("frozen list find");
         if from < 0 or from > self.block.len then {
             return Option[Int].None();
         };
@@ -1858,6 +1926,7 @@ given[T: Eq] FrozenList[T] {
     /// Return the index of the last element equal to `value`, or `None` when
     /// absent. O(n).
     public find_last(self, value: T): Option[Int] = unsafe {
+        self.block.check_readable("frozen list find_last");
         let mutable i = self.block.len - 1;
         while i >= 0 then {
             if self.block.borrow_ptr()[i] == value then {
@@ -1873,6 +1942,7 @@ given[T: Eq] FrozenList[T] {
     /// itself, mirroring `String.find`; a negative or past-the-count `from`
     /// yields `None`, never a panic. O(n·m).
     public find_slice(self, pat: []T, from: Int = 0): Option[Int] = unsafe {
+        self.block.check_readable("frozen list find_slice");
         let n = self.block.len;
         let m = pat.count();
         if from < 0 or from > n or m > n then {
@@ -1911,6 +1981,7 @@ given[T: Eq] FrozenList[T] {
     /// `bytes.Count` / Python `str.count` semantics). An empty `pat` counts
     /// `count + 1` boundary positions, matching Go/Python. O(n·m).
     public count_slice(self, pat: []T): Int = {
+        self.block.check_readable("frozen list count_slice");
         let m = pat.count();
         if m == 0 then {
             return self.block.len + 1;
@@ -1935,6 +2006,7 @@ given[T: Any] FrozenListIterator[T]: Iterator[T] {
 
     /// Yield the next element, or `None` after the last one.
     public next(self): Option[T] = {
+        self.source.block.check_readable("frozen list iterator next");
         if self.index < self.source.block.len then {
             let value = unsafe { self.source.block.borrow_ptr()[self.index] };
             self.index = self.index + 1;
@@ -1958,6 +2030,7 @@ given[T: Any] List[T] {
     /// threads. The receiver stays usable; the snapshot owns its own buffer of
     /// shared element handles.
     public to_frozen_list(self): FrozenList[T] = unsafe {
+        self.block.check_readable("to_frozen_list");
         let len = self.len;
         let block = alloc_block[T](len);
         for i in 0..<len then {

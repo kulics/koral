@@ -76,8 +76,8 @@ type sendable TaskPoolError
 任务池：N 个工位线程 + 全局工作队列——海量并发的标准形态（经典 thread
 pool 的 Koral 形态；池住的是工位 OS 线程，旅行的是工作项）。工位 =
 Task.parallel 根体（每条独占一条 OS 线程 = 一个线程组）；工作项 =
-sendable 闭包（数据），被某工位拉取后在其线程组内以 Task.concurrent 体
-执行——拉取式派发即负载均衡。挂起不占线程：工作项阻塞于 IO/锁/定时器
+sendable 闭包（数据），被某工位拉取后在其线程组内通过 detached
+concurrent 体执行——拉取式派发即负载均衡。挂起不占线程：工作项阻塞于 IO/锁/定时器
 时，同工位其它工作项继续跑。等完成走现成件：批次 = LatchGate，单件/
 结果 = 闭包自捕获通道。
 Immutable policy for TaskPool construction.

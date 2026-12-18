@@ -608,6 +608,14 @@ void* __koral_block_alloc(uint64_t cap, uint64_t elem_size, uint64_t elem_align)
 // （immortal -1 / 析构窗口 -2）照常返回，判读归调用方。
 int32_t __koral_strong_count(uint8_t* payload);
 
+// Internal block state shared by owners and slices. The counter occupies the
+// block capacity field's reserved high byte while its owner mutation gate is
+// held. It is orthogonal to the owner lock: metadata remains readable while
+// slots are temporarily uninitialized, but element observers must not proceed.
+void __koral_block_transient_enter(uint8_t* payload);
+void __koral_block_transient_leave(uint8_t* payload);
+int32_t __koral_block_transient_depth(uint8_t* payload);
+
 // ---- control 层原语 ----
 // 入参是 control 块指针。仅供 `_value` 包装和弱引用内部使用；
 // 生成代码一律走下面的 `_value` 形式（瘦指针句柄保存的是 payload 地址）。

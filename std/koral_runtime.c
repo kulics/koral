@@ -220,6 +220,25 @@ int32_t __koral_strong_count(uint8_t* payload) {
                                 memory_order_relaxed);
 }
 
+void __koral_block_transient_enter(uint8_t* payload) {
+    uintptr_t* fields = (uintptr_t*)payload;
+    // The capacity field's reserved high byte is a same-object transient
+    // counter; mutable container callbacks cannot reach capacity-changing
+    // operations while the public owner lock is held.
+    fields[1] += (uintptr_t)1 << (sizeof(uintptr_t) * 8 - 8);
+}
+
+void __koral_block_transient_leave(uint8_t* payload) {
+    uintptr_t* fields = (uintptr_t*)payload;
+    fields[1] -= (uintptr_t)1 << (sizeof(uintptr_t) * 8 - 8);
+}
+
+int32_t __koral_block_transient_depth(uint8_t* payload) {
+    return (int32_t)(
+        ((uintptr_t*)payload)[1] >> (sizeof(uintptr_t) * 8 - 8)
+    );
+}
+
 // 慢路径：强引用归零后的析构与释放。快路径在 koral_runtime.h 里内联。
 // dtor 由释放调用点单态化后传进来，头里不再存析构函数。
 // ---- RC 观测计数（见 koral_runtime.h 的说明；发布面剔除）----

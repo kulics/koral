@@ -9598,7 +9598,7 @@ to_string(self): String
 
 Construction, mutation, and query operations on `Deque[T]`.
 
-**Related types:** `Any`, [`Deque`](../../modules/std/README.md#type-deque), `T`, [`Int`](../../modules/std/README.md#type-int), `Void`, [`Bool`](../../modules/std/README.md#type-bool), [`Option`](../../modules/std/README.md#type-option)
+**Related types:** `Any`, [`Deque`](../../modules/std/README.md#type-deque), `T`, [`Int`](../../modules/std/README.md#type-int), `Void`, [`String`](../../modules/std/README.md#type-string), [`Bool`](../../modules/std/README.md#type-bool), [`Option`](../../modules/std/README.md#type-option)
 
 #### Methods
 
@@ -9865,7 +9865,7 @@ next(self): Option[T]
 
 Building, querying, and mutating a dictionary.
 
-**Related types:** [`Hash`](../../modules/std/README.md#trait-hash), `Any`, [`Dict`](../../modules/std/README.md#type-dict), `K`, `V`, [`Int`](../../modules/std/README.md#type-int), `Void`, [`Option`](../../modules/std/README.md#type-option), [`Bool`](../../modules/std/README.md#type-bool)
+**Related types:** [`Hash`](../../modules/std/README.md#trait-hash), `Any`, [`Dict`](../../modules/std/README.md#type-dict), `K`, `V`, [`Int`](../../modules/std/README.md#type-int), `Void`, [`String`](../../modules/std/README.md#type-string), [`Option`](../../modules/std/README.md#type-option), [`Bool`](../../modules/std/README.md#type-bool)
 
 #### Methods
 
@@ -14710,7 +14710,7 @@ to_string(self): String
 
 Building, querying, and mutating a set.
 
-**Related types:** [`Hash`](../../modules/std/README.md#trait-hash), [`Set`](../../modules/std/README.md#type-set), `T`, [`Int`](../../modules/std/README.md#type-int), `Void`, [`Option`](../../modules/std/README.md#type-option), [`Bool`](../../modules/std/README.md#type-bool)
+**Related types:** [`Hash`](../../modules/std/README.md#trait-hash), [`Set`](../../modules/std/README.md#type-set), `T`, [`Int`](../../modules/std/README.md#type-int), `Void`, [`String`](../../modules/std/README.md#type-string), [`Option`](../../modules/std/README.md#type-option), [`Bool`](../../modules/std/README.md#type-bool)
 
 #### Methods
 

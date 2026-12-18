@@ -1,0 +1,59 @@
+// EXPECT: container_transient_metadata_ok
+
+using "std" { ... };
+
+type mutable ListDrop(home: List[ListDrop]);
+type mutable DequeDrop(home: Deque[DequeDrop]);
+type mutable DictDrop(home: Dict[Int, DictDrop]);
+type mutable SetDrop(home: Set[SetDrop], id: Int);
+
+given ListDrop: Drop {
+    drop(self): Void = {
+        assert(self.home.count() == 0, "list metadata is readable during clear");
+    };
+};
+
+given DequeDrop: Drop {
+    drop(self): Void = {
+        assert(self.home.count() >= 0, "deque metadata is readable during clear");
+    };
+};
+
+given DictDrop: Drop {
+    drop(self): Void = {
+        assert(self.home.count() >= 0, "dict metadata is readable during remove");
+    };
+};
+
+given SetDrop: Eq {
+    public equals(self, other: SetDrop): Bool = self.id == other.id;
+};
+
+given SetDrop: Hash {
+    public hash(self): UInt = UInt(self.id);
+};
+
+given SetDrop: Drop {
+    drop(self): Void = {
+        assert(self.home.is_empty() or not self.home.is_empty(), "set metadata is readable");
+    };
+};
+
+let main(): Void = {
+    let xs = List[ListDrop].new();
+    xs.push(ListDrop(xs));
+    xs.clear();
+
+    let dq = Deque[DequeDrop].new();
+    dq.push_back(DequeDrop(dq));
+    dq.clear();
+
+    let dict = Dict[Int, DictDrop].new();
+    let _ = dict.insert(1, DictDrop(dict));
+    let _ = dict.remove(1);
+
+    let set = Set[SetDrop].new();
+    let _ = set.insert(SetDrop(set, 1));
+    let _ = set.remove(SetDrop(set, 1));
+    println("container_transient_metadata_ok");
+};

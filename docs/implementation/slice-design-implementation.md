@@ -54,6 +54,12 @@
   压缩段；查锁进全部公开修改入口（mutator 全集 + 下标/place 写 + into_* 族，含别名），命中
   **入口立刻 panic**（锚点=肇事调用点）。入口只查一次，不在算法循环逐项重查；内部 unchecked
   helper 仅从已经持锁的算法调用。读回调可嵌套加锁并读取，for-in 不上锁不检查（回归钉）。
+- **transient read gate**：`lock_depth` 仍只保护修改；另加内部 transient 状态保护
+  `take_memory`/`deinit_memory`/move/rebuild/overwrite 后的未初始化或陈旧槽窗口。
+  `count`/`is_empty` 不查 gate，所有公开元素 observer 在入口查一次并 panic。List 的
+  Block gate 同时覆盖 List alias、Slice/MutSlice、FrozenList 与 iterator；Deque/Dict/Set
+  使用对象侧深度。进入/退出通过 `defer` helper 配对，sort/retain/dedup 等热循环只进入
+  一次，不产生 closure 包装。
 - **retain-first**（跨用户代码的元素引用保留形）：切片方法调用户代码前 retain 元素（contains
   的 equals）；sort/sort_by 暂存跨比较器保留形；回调实参/循环变量保留形（现状约定）。
 - 逃逸检查：块 RC == 入口值（窗口建立后那份）；零长派生窗照折叠持根块。

@@ -182,6 +182,12 @@ TaskPool 使用 `spawn[T]` 返回 `PoolThread[T]`；`run[T]` 是 `spawn + wait`�
 丢弃 `PoolThread` 等价 detach，不取消工作项。原 fire-and-forget `run` / `try_run`
 分别迁移到 `spawn` / `try_spawn`。
 
+池内 work item 不是公开 `Task` builder：公开 builder 可保存普通闭包并必须
+留在创建者线程组；TaskPool 则只跨组运输 `sendable` work closure。工位组收到
+工作后直接走内部 detached `spawn_concurrent`，不经过 `Task.spawn()`，也不为每项
+制造可 join `Thread`、`ThreadCompletion`、任务级 `CancellationState` 或
+`AtomicInt`。用户看到的 `PoolThread` 状态仍是提交者完成/取消契约的一份。
+
 ## TaskScope：词法生命周期边界
 
 `Task[T]` / `Thread[T]` 提供单任务结果；TaskScope 在它之上提供一个不能泄漏 child
