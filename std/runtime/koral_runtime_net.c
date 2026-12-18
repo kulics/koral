@@ -1861,6 +1861,71 @@ static int64_t __koral_win_pipe_io(int32_t fd, uint8_t* buffer,
         return -1;
     }
     HANDLE handle = (HANDLE)raw;
+    if (!writing && GetFileType(handle) == FILE_TYPE_PIPE) {
+        uint64_t deadline = timeout_ms < 0
+            ? UINT64_MAX
+            : __koral_now_ms() + (uint64_t)timeout_ms;
+        for (;;) {
+            DWORD available = 0;
+            DWORD pipe_bytes_left = 0;
+            BOOL peeked = PeekNamedPipe(
+                handle, NULL, 0, NULL, &available, &pipe_bytes_left);
+            if (!peeked) {
+                DWORD error = GetLastError();
+                __koral_io_drop(source);
+                if (error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+                    error == ERROR_PIPE_NOT_CONNECTED) {
+                    return 0;
+                }
+                __koral_win_record_error(error);
+                return -1;
+            }
+            if (available != 0) {
+                DWORD wanted = (DWORD)(count < available ? count : available);
+                DWORD transferred = 0;
+                BOOL completed =
+                    ReadFile(handle, buffer, wanted, &transferred, NULL);
+                __koral_io_drop(source);
+                if (completed) {
+                    return (int64_t)transferred;
+                }
+                DWORD error = GetLastError();
+                if (error == ERROR_BROKEN_PIPE ||
+                    error == ERROR_HANDLE_EOF) {
+                    return 0;
+                }
+                __koral_win_record_error(error);
+                return -1;
+            }
+
+            uint64_t now = __koral_now_ms();
+            if (deadline != UINT64_MAX && now >= deadline) {
+                __koral_io_drop(source);
+                errno = KORAL_ETIMEDOUT;
+                return -2;
+            }
+            uint64_t remaining = deadline == UINT64_MAX
+                ? 5
+                : deadline - now;
+            int64_t poll_ms = (int64_t)(remaining < 5 ? remaining : 5);
+            HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+            if (event == NULL) {
+                __koral_win_record_error(GetLastError());
+                __koral_io_drop(source);
+                return -1;
+            }
+            int32_t wait = __koral_win_wait_handle(event, poll_ms);
+            CloseHandle(event);
+            if (wait == KORAL_SOCK_READY) {
+                continue;
+            }
+            if (wait == KORAL_SOCK_TIMEOUT) {
+                continue;
+            }
+            __koral_io_drop(source);
+            return -1;
+        }
+    }
     HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (event == NULL) {
         __koral_win_record_error(GetLastError());

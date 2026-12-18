@@ -1,0 +1,778 @@
+using "std" { ... };
+using "std/async" { ... };
+using "std/io" { ... };
+using "std/proc" { Command, IoRedirect };
+using "std/sync" { ... };
+using "std/testing" { ... };
+using "std/time" { ... };
+
+private let wait_for_flag(flag: AtomicBool, message: String): Bool = {
+    let mutable polls = 0;
+    while not flag.load() and polls < 1000 then {
+        let _ = sleep(5ms);
+        polls += 1;
+    };
+    let _ = message;
+    return flag.load();
+};
+
+private let stack_depth(n: Int): Int = {
+    if n > 0 then {
+        return stack_depth(n - 1) + 1;
+    };
+    return 0;
+};
+
+#test(timeout = 45s)
+let cancellation_reaches_waiting_operations(t: Test): Result[Void] = {
+    let _ = t;
+    let sleeping = spawn_parallel_task(() => sleep(5s));
+    let _ = sleep(20ms);
+    sleeping.cancel();
+    #expect(sleeping.wait().unwrap().is_error()) or return;
+
+    let sibling_cancelled = AtomicBool.new(false);
+    let scope_result = run_task_scope[Void](
+        (scope) => {
+            let slow = scope.spawn_parallel(
+                () => {
+                    if sleep(5s).is_error() then {
+                        sibling_cancelled.store(true);
+                    };
+                },
+            );
+            let failing = scope.spawn_parallel(
+                () => Result[Void].Error("scope failure"),
+            );
+            let _ = failing.wait().flatten() or return;
+            let _ = slow.wait() or return;
+            return Result[Void].Ok({});
+        },
+    );
+    #expect(scope_result.is_error() and sibling_cancelled.load()) or return;
+
+    let deadline = run_task_scope[Void](
+        (scope) => {
+            scope.cancel_after(20ms);
+            scope.spawn_parallel(() => {
+                let _ = sleep(5s);
+            });
+            return Result[Void].Ok({});
+        },
+    );
+    #expect(deadline.is_ok()) or return;
+
+    let started = AtomicBool.new(false);
+    let late_cancelled = AtomicBool.new(false);
+    let late_deadline = run_task_scope[Void](
+        (scope) => {
+            scope.spawn_parallel(
+                () => {
+                    started.store(true);
+                    let _ = sleep(5s);
+                    if cancellation_reason() is .Some(.DeadlineExceeded()) then {
+                        late_cancelled.store(true);
+                    };
+                },
+            );
+            while not started.load() then {
+                yield_thread();
+            };
+            scope.cancel_after(20ms);
+            return Result[Void].Ok({});
+        },
+    );
+    #expect(late_deadline.is_ok() and late_cancelled.load()) or return;
+
+    let pool = TaskPool.new_with_config(
+        1,
+        TaskPoolConfig.new().with_capacity(2),
+    );
+    let holder_started = AtomicBool.new(false);
+    let release_holder = AtomicBool.new(false);
+    let holder = pool.spawn(
+        () => {
+            holder_started.store(true);
+            let mutable spins = 0;
+            while not release_holder.load() then {
+                spins += 1;
+            };
+        },
+    ).unwrap();
+    while not holder_started.load() then {
+        yield_thread();
+    };
+    let queued_ran = AtomicBool.new(false);
+    let queued = pool.spawn(() => queued_ran.store(true)).unwrap();
+    #expect(queued.cancel() and queued.wait().is_error()) or return;
+    let deadline_queued_ran = AtomicBool.new(false);
+    let deadline_queued = pool.spawn(() => deadline_queued_ran.store(true)).unwrap();
+    #expect(deadline_queued.cancel_after(20ms)) or return;
+    #expect(deadline_queued.wait().is_error()) or return;
+    #expect(not queued_ran.load() and not deadline_queued_ran.load()) or return;
+    release_holder.store(true);
+    #expect(holder.wait().is_ok()) or return;
+
+    let running = pool.spawn[Bool](
+        () => sleep(5s).is_error(),
+    ).unwrap();
+    let _ = sleep(20ms);
+    running.cancel();
+    #expect(running.wait().unwrap()) or return;
+    let timed_running = pool.spawn[Bool](
+        () => sleep(5s).is_error(),
+    ).unwrap();
+    let _ = sleep(20ms);
+    #expect(timed_running.cancel_after(20ms)) or return;
+    #expect(timed_running.wait().unwrap()) or return;
+    #expect(timed_running.cancellation_reason() is .Some(.DeadlineExceeded())) or return;
+    #expect(not timed_running.cancel_after(1ms)) or return;
+    pool.close();
+    #expect(pool.wait().is_ok()) or return;
+
+    let timed_task = spawn_parallel_task(() => sleep(5s));
+    let _ = sleep(20ms);
+    timed_task.cancel_after(20ms);
+    let timed_result = timed_task.wait().unwrap();
+    if timed_result is .Error(error) then {
+        if error is concrete: CancellationError then {
+            #expect(concrete.reason() is .DeadlineExceeded()) or return;
+            let wrapped = WrappedError.new("outer cancellation", cause = error);
+            #expect(
+                cancellation_reason_from_error(wrapped)
+                    is .Some(.DeadlineExceeded()),
+            ) or return;
+        } else {
+            #expect(false, message = "expected CancellationError") or return;
+        };
+    } else {
+        #expect(false, message = "deadline task unexpectedly completed") or return;
+    };
+
+    let semaphore = Semaphore.new(0);
+    let semaphore_waiter = spawn_parallel_task(() => semaphore.acquire());
+    let _ = sleep(20ms);
+    semaphore_waiter.cancel();
+    #expect(semaphore_waiter.wait().unwrap().is_error()) or return;
+
+    let shared_mutex = SharedMutex.new();
+    let condvar = shared_mutex.new_condvar();
+    let entered = AtomicBool.new(false);
+    let condvar_waiter = spawn_parallel_task(
+        () => {
+            shared_mutex.lock();
+            defer shared_mutex.unlock();
+            entered.store(true);
+            condvar.wait()
+        },
+    );
+    while not entered.load() then {
+        yield_thread();
+    };
+    condvar_waiter.cancel();
+    #expect(condvar_waiter.wait().unwrap().is_error()) or return;
+    return pass();
+};
+
+#test(timeout = 45s)
+let cancel_after_stress(t: Test): Result[Void] = {
+    let _ = t;
+    for i in 0..<100 then {
+        let task = spawn_parallel_task(() => sleep(5s));
+        let _ = sleep(2ms);
+        task.cancel_after(8ms);
+        #expect(task.wait().unwrap().is_error(), message = "round \(i)") or return;
+    };
+    return pass();
+};
+
+#test(timeout = 45s)
+let timers_rearm_and_race(t: Test): Result[Void] = {
+    let _ = t;
+    let timer = Timer.new(80ms);
+    timer.cancel();
+    timer.reset(80ms);
+    let started = MonoTime.now();
+    #expect(timer.wait().is_ok()) or return;
+    #expect(started.elapsed().as_milliseconds() >= 40) or return;
+    let fired = MonoTime.now();
+    #expect(timer.wait().is_ok() and fired.elapsed().as_milliseconds() < 40) or return;
+
+    let reset_timer = Timer.new(5s);
+    let canceller = spawn_parallel_task(
+        () => {
+            let _ = sleep(30ms);
+            reset_timer.cancel();
+        },
+    );
+    #expect(reset_timer.wait().is_error()) or return;
+    #expect(canceller.wait().is_ok()) or return;
+    reset_timer.reset(80ms);
+    let reset_started = MonoTime.now();
+    #expect(reset_timer.wait().is_ok()) or return;
+    #expect(reset_started.elapsed().as_milliseconds() >= 40) or return;
+
+    let ticker = Ticker.new(80ms);
+    ticker.cancel();
+    ticker.reset(80ms);
+    let ticker_started = MonoTime.now();
+    #expect(ticker.wait().is_ok()) or return;
+    #expect(ticker_started.elapsed().as_milliseconds() >= 40) or return;
+    ticker.cancel();
+    let periodic = Ticker.new(10ms);
+    for i in 0..<3 then {
+        let _ = i;
+        #expect(periodic.wait().is_ok()) or return;
+    };
+    periodic.cancel();
+    periodic.reset(20ms);
+    #expect(periodic.wait().is_ok()) or return;
+    periodic.cancel();
+
+    let racing_timer = Timer.new(30ms);
+    let timer_stop = AtomicBool.new(false);
+    let timer_canceller = spawn_parallel_task(
+        () => {
+            while not timer_stop.load() then {
+                racing_timer.cancel();
+                yield_thread();
+            };
+        },
+    );
+    for i in 0..<300 then {
+        let _ = i;
+        racing_timer.reset(1ms);
+        let _ = racing_timer.wait();
+    };
+    timer_stop.store(true);
+    #expect(timer_canceller.wait().is_ok()) or return;
+    racing_timer.cancel();
+
+    let racing_ticker = Ticker.new(5ms);
+    let ticker_stop = AtomicBool.new(false);
+    let ticker_canceller = spawn_parallel_task(
+        () => {
+            while not ticker_stop.load() then {
+                racing_ticker.cancel();
+                yield_thread();
+            };
+        },
+    );
+    for i in 0..<200 then {
+        let _ = i;
+        racing_ticker.reset(1ms);
+        let _ = racing_ticker.wait();
+    };
+    ticker_stop.store(true);
+    #expect(ticker_canceller.wait().is_ok()) or return;
+    racing_ticker.cancel();
+
+    let shared = Timer.new(5s);
+    for round in 0..<20 then {
+        let _ = round;
+        let entered_wait = AtomicInt.new(0);
+        let waiters = List[Thread[Void]].new();
+        for i in 0..<3 then {
+            let _ = i;
+            waiters.push(
+                spawn_parallel_task(
+                    () => {
+                        entered_wait.fetch_add(1);
+                        let _ = shared.wait();
+                    },
+                ),
+            );
+        };
+        while entered_wait.load() != 3 then {
+            yield_thread();
+        };
+        let _ = sleep(5ms);
+        shared.reset(1ms);
+        for waiter in waiters then {
+            #expect(waiter.wait().is_ok()) or return;
+        };
+    };
+    shared.cancel();
+    return pass();
+};
+
+#test(timeout = 90s)
+let task_pool_behavior_and_races(t: Test): Result[Void] = {
+    let _ = t;
+    let config = TaskPoolConfig.new()
+        .with_capacity(7)
+        .with_item_stack_size(256 * 1024)
+        .with_worker_stack_size(512 * 1024)
+        .with_name("configured-pool");
+    #expect(config.capacity() == 7) or return;
+    #expect(config.item_stack_size() == 256 * 1024) or return;
+    #expect(config.worker_stack_size() == 512 * 1024) or return;
+    #expect(config.name() == "configured-pool") or return;
+
+    let pool = TaskPool.new(2);
+    #expect(pool.workers() == 2 and pool.run(() => 7).unwrap() == 7) or return;
+    let business_error = pool.run(
+        () => Result[Int].Error("pool business failure"),
+    ).unwrap().unwrap_error();
+    #expect(business_error.message() == "pool business failure") or return;
+
+    let count = AtomicInt.new(0);
+    let batch = LatchGate.new(20);
+    for i in 0..<20 then {
+        let _ = i;
+        #expect(
+            pool.spawn(
+                () => {
+                    count.fetch_add(1);
+                    batch.unlatch();
+                },
+            ).is_ok(),
+        ) or return;
+    };
+    let _ = batch.wait();
+    #expect(count.load() == 20) or return;
+
+    let solo = TaskPool.new(1);
+    let slow_done = AtomicBool.new(false);
+    let quick_done = AtomicBool.new(false);
+    let slow = solo.spawn(
+        () => {
+            let _ = sleep(80ms);
+            slow_done.store(true);
+        },
+    ).unwrap();
+    let quick = solo.spawn(() => quick_done.store(true)).unwrap();
+    #expect(wait_for_flag(quick_done, "quick item ran") and not slow_done.load()) or return;
+    #expect(quick.wait().is_ok() and slow.wait().is_ok()) or return;
+    #expect(slow_done.load()) or return;
+    solo.close();
+    #expect(solo.wait().is_ok()) or return;
+
+    let nested = AtomicInt.new(0);
+    let nested_done = AtomicBool.new(false);
+    let outer = pool.spawn(
+        () => {
+            let inner = pool.spawn(
+                () => {
+                    nested.fetch_add(1);
+                    nested_done.store(true);
+                },
+            ).unwrap();
+            let _ = inner.wait();
+        },
+    ).unwrap();
+    #expect(outer.wait().is_ok()) or return;
+    #expect(nested_done.load() and nested.load() == 1) or return;
+
+    let drained = AtomicInt.new(0);
+    let drain_gate = LatchGate.new(10);
+    for i in 0..<10 then {
+        let _ = i;
+        let _ = pool.spawn(
+            () => {
+                drained.fetch_add(1);
+                drain_gate.unlatch();
+            },
+        );
+    };
+    pool.close();
+    when pool.spawn(() => {}) in {
+        .Ok(_) then #expect(false, message = "closed pool accepted work") or return,
+        .Error(error) then {
+            #expect(error.message() == "task pool closed") or return;
+            if error is concrete: TaskPoolError then {
+                #expect(concrete.kind() is .Closed()) or return;
+            } else {
+                #expect(false, message = "unexpected pool error type") or return;
+            };
+        },
+    };
+    #expect(pool.wait().is_ok()) or return;
+    #expect(drained.load() == 10) or return;
+    pool.close();
+    #expect(pool.wait().is_ok()) or return;
+
+    let bounded = TaskPool.new_with_config(
+        1,
+        TaskPoolConfig.new().with_capacity(1),
+    );
+    let release = AtomicBool.new(false);
+    let holder_started_again = AtomicBool.new(false);
+    let bounded_holder = bounded.spawn(
+        () => {
+            holder_started_again.store(true);
+            let mutable spins = 0;
+            while not release.load() then {
+                spins += 1;
+            };
+        },
+    ).unwrap();
+    while not holder_started_again.load() then {
+        yield_thread();
+    };
+    let bounded_queued = bounded.spawn(() => {}).unwrap();
+    let rejected_ran = AtomicBool.new(false);
+    #expect(
+        bounded.try_spawn(() => rejected_ran.store(true)).unwrap().is_none(),
+    ) or return;
+    release.store(true);
+    #expect(bounded_holder.wait().is_ok() and bounded_queued.wait().is_ok()) or return;
+    #expect(not rejected_ran.load()) or return;
+    let recovered = bounded.try_spawn(() => {}).unwrap();
+    #expect(recovered.is_some()) or return;
+    #expect(recovered.unwrap().wait().is_ok()) or return;
+    bounded.close();
+    #expect(bounded.wait().is_ok()) or return;
+
+    let named = TaskPool.new_with_config(
+        1,
+        TaskPoolConfig.new().with_capacity(2).with_name("named-pool"),
+    );
+    let named_done = AtomicBool.new(false);
+    let named_item = named.spawn(
+        () => named_done.store(true),
+        name = "named-item",
+    ).unwrap();
+    #expect(named_item.wait().is_ok() and named_done.load()) or return;
+    named.close();
+    #expect(named.try_wait(timeout = 2s)) or return;
+    #expect(named.wait().is_ok()) or return;
+
+    let waiting_pool = TaskPool.new(1);
+    let cancel_release = AtomicBool.new(false);
+    let cancel_started = AtomicBool.new(false);
+    let cancel_holder = waiting_pool.spawn(
+        () => {
+            cancel_started.store(true);
+            let mutable spins = 0;
+            while not cancel_release.load() then {
+                spins += 1;
+            };
+        },
+    ).unwrap();
+    while not cancel_started.load() then {
+        yield_thread();
+    };
+    waiting_pool.close();
+    let pool_wait = spawn_parallel_task(
+        () => {
+            when waiting_pool.wait() in {
+                .Ok(_) then false,
+                .Error(error) then if error is concrete: TaskPoolError then {
+                    concrete.kind() is .Cancelled()
+                } else {
+                    false
+                },
+            }
+        },
+    );
+    let _ = sleep(20ms);
+    pool_wait.cancel();
+    #expect(pool_wait.wait().unwrap()) or return;
+    cancel_release.store(true);
+    #expect(cancel_holder.wait().is_ok()) or return;
+    #expect(waiting_pool.wait().is_ok()) or return;
+
+    let timed_pool = TaskPool.new(1);
+    let timed_work = timed_pool.spawn(() => sleep(180ms)).unwrap();
+    timed_pool.close();
+    #expect(not timed_pool.try_wait()) or return;
+    #expect(not timed_pool.try_wait(timeout = 20ms)) or return;
+    #expect(timed_pool.try_wait(timeout = 3s)) or return;
+    #expect(timed_work.wait().is_ok()) or return;
+
+    let contended_pool = TaskPool.new(1);
+    let contended_item = contended_pool.spawn(() => sleep(600ms)).unwrap();
+    contended_pool.close();
+    let blocking_wait = spawn_parallel_task(() => contended_pool.wait());
+    let _ = sleep(30ms);
+    let probe_started = MonoTime.now();
+    #expect(not contended_pool.try_wait(timeout = 20ms)) or return;
+    #expect(probe_started.elapsed() < 200ms) or return;
+    #expect(blocking_wait.wait().unwrap().is_ok()) or return;
+    #expect(contended_item.wait().is_ok()) or return;
+
+    let race_pool = TaskPool.new_with_config(
+        1,
+        TaskPoolConfig.new().with_capacity(1),
+    );
+    let race_release = AtomicBool.new(false);
+    let race_started = AtomicBool.new(false);
+    let accepted = AtomicInt.new(0);
+    let completed = AtomicInt.new(0);
+    let race_holder = race_pool.spawn(
+        () => {
+            race_started.store(true);
+            let mutable spins = 0;
+            while not race_release.load() then {
+                spins += 1;
+            };
+            completed.fetch_add(1);
+        },
+    ).unwrap();
+    accepted.fetch_add(1);
+    while not race_started.load() then {
+        yield_thread();
+    };
+    let race_queued = race_pool.spawn(() => completed.fetch_add(1)).unwrap();
+    accepted.fetch_add(1);
+    let contenders = List[Thread[Void]].new();
+    let start_gate = Semaphore.new(0);
+    let ready = AtomicInt.new(0);
+    for i in 0..<12 then {
+        let _ = i;
+        contenders.push(
+            spawn_parallel_task(
+                () => {
+                    ready.fetch_add(1);
+                    let _ = start_gate.acquire();
+                    for round in 0..<3 then {
+                        let _ = round;
+                        if race_pool.spawn(() => completed.fetch_add(1)).is_ok() then {
+                            accepted.fetch_add(1);
+                        };
+                        race_pool.close();
+                    };
+                },
+            ),
+        );
+    };
+    while ready.load() != 12 then {
+        yield_thread();
+    };
+    for i in 0..<12 then {
+        let _ = i;
+        start_gate.release();
+    };
+    let _ = sleep(20ms);
+    race_pool.close();
+    race_release.store(true);
+    #expect(race_holder.wait().is_ok() and race_queued.wait().is_ok()) or return;
+    for contender in contenders then {
+        #expect(contender.wait().is_ok()) or return;
+    };
+    #expect(race_pool.try_wait(timeout = 5s)) or return;
+    #expect(completed.load() == accepted.load()) or return;
+    #expect(race_pool.spawn(() => {}).is_error()) or return;
+
+    let dropped_finished = AtomicBool.new(false);
+    if true then {
+        let dropped = TaskPool.new(2);
+        for i in 0..<8 then {
+            let _ = i;
+            let _ = dropped.spawn(
+                () => {
+                    let _ = sleep(30ms);
+                    dropped_finished.store(true);
+                },
+            );
+        };
+    };
+    #expect(wait_for_flag(dropped_finished, "dropped pool drained")) or return;
+
+    let tiny = TaskPool.new_with_config(
+        1,
+        TaskPoolConfig.new()
+            .with_capacity(8)
+            .with_item_stack_size(128 * 1024),
+    );
+    let tiny_done = AtomicBool.new(false);
+    let tiny_item = tiny.spawn(() => tiny_done.store(true)).unwrap();
+    #expect(tiny_item.wait().is_ok() and tiny_done.load()) or return;
+    tiny.close();
+    #expect(tiny.wait().is_ok()) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let task_scope_drains_descendants_and_results(t: Test): Result[Void] = {
+    let _ = t;
+    let completed = AtomicInt.new(0);
+    let value = run_task_scope[Int](
+        (scope) => {
+            scope.spawn_parallel(
+                () => {
+                    let _ = sleep(25ms);
+                    completed.fetch_add(1);
+                },
+            );
+            scope.spawn_concurrent(
+                () => {
+                    let _ = sleep(10ms);
+                    completed.fetch_add(1);
+                },
+            );
+            return Result[Int].Ok(11);
+        },
+    ).unwrap();
+    #expect(value == 11 and completed.load() == 2) or return;
+
+    let descendant_done = AtomicInt.new(0);
+    run_task_scope[Void](
+        (scope) => {
+            scope.spawn_concurrent(
+                () => {
+                    let _ = sleep(10ms);
+                    scope.spawn_concurrent(
+                        () => {
+                            let _ = sleep(10ms);
+                            descendant_done.fetch_add(1);
+                        },
+                    );
+                },
+            );
+            return Result[Void].Ok({});
+        },
+    ).unwrap();
+    #expect(descendant_done.load() == 1) or return;
+
+    let parallel_descendant_done = AtomicInt.new(0);
+    run_task_scope[Void](
+        (scope) => {
+            scope.spawn_parallel(
+                () => {
+                    scope.spawn_parallel(
+                        () => {
+                            let _ = sleep(10ms);
+                            parallel_descendant_done.store(1);
+                        },
+                    );
+                },
+            );
+            return Result[Void].Ok({});
+        },
+    ).unwrap();
+    #expect(parallel_descendant_done.load() == 1) or return;
+
+    let pair = run_task_scope[Pair[Int, String]](
+        (scope) => {
+            let number = scope.spawn_parallel(() => 8);
+            let text = scope.spawn(
+                Task.concurrent(() => "scope").with_name("scope-result"),
+            );
+            return Result[Pair[Int, String]].Ok(
+                Pair(number.wait().unwrap(), text.wait().unwrap()),
+            );
+        },
+    ).unwrap();
+    #expect(pair.first == 8 and pair.second == "scope") or return;
+
+    let stage = AtomicInt.new(0);
+    run_task_scope[Void](
+        (outer) => {
+            run_task_scope[Void](
+                (batch) => {
+                    batch.spawn_concurrent(
+                        () => {
+                            let _ = sleep(10ms);
+                            stage.store(1);
+                        },
+                    );
+                    return Result[Void].Ok({});
+                },
+            ).unwrap();
+            #expect(stage.load() == 1) or return;
+            outer.spawn_concurrent(() => stage.store(2));
+            return Result[Void].Ok({});
+        },
+    ).unwrap();
+    #expect(stage.load() == 2) or return;
+    return pass();
+};
+
+#test(expect_panic = "task scope closed")
+let task_scope_rejects_spawn_after_close(t: Test): Result[Void] = {
+    let _ = t;
+    let escaped = run_task_scope[TaskScope](
+        (scope) => Result[TaskScope].Ok(scope),
+    ).unwrap();
+    let _ = escaped.spawn_concurrent(() => 1);
+    return pass();
+};
+
+#test(timeout = 90s)
+let configured_parallel_stacks(t: Test): Result[Void] = {
+    let _ = t;
+    let normal = Task.parallel(() => stack_depth(20000)).spawn();
+    #expect(normal.wait().unwrap() == 20000) or return;
+    let large = Task.parallel(() => stack_depth(120000))
+        .with_stack_size(268435456)
+        .spawn();
+    #expect(large.wait().unwrap() == 120000) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let atomic_bits_and_thread_timed_wait(t: Test): Result[Void] = {
+    let _ = t;
+    let signed = AtomicInt.new(12);
+    #expect(signed.fetch_and(10) == 12 and signed.load() == 8) or return;
+    #expect(signed.fetch_or(3) == 8 and signed.load() == 11) or return;
+    #expect(signed.fetch_xor(1) == 11 and signed.load() == 10) or return;
+    let unsigned = AtomicUInt.new(12);
+    #expect(unsigned.fetch_and(10) == 12 and unsigned.load() == 8) or return;
+    #expect(unsigned.fetch_or(3) == 8 and unsigned.load() == 11) or return;
+    #expect(unsigned.fetch_xor(15) == 11 and unsigned.load() == 4) or return;
+
+    let delayed = spawn_parallel_task(() => {
+        let _ = sleep(160ms);
+    });
+    #expect(delayed.try_wait(timeout = 20ms).unwrap().is_none()) or return;
+    #expect(delayed.try_wait(timeout = 2s).unwrap().is_some()) or return;
+    #expect(delayed.try_wait().unwrap().is_some()) or return;
+    #expect(delayed.wait().is_ok()) or return;
+
+    let zero_poll = spawn_parallel_task(() => {
+        let _ = sleep(80ms);
+    });
+    #expect(zero_poll.try_wait(timeout = 0ms).unwrap().is_none()) or return;
+    #expect(zero_poll.wait().is_ok()) or return;
+    return pass();
+};
+
+#test(timeout = 20s)
+let stdin_read_supports_timeout_and_cancel_child(t: Test): Result[Void] = {
+    let _ = t;
+    let process = Command.new(args()[0])
+        .arg("all")
+        .arg("0")
+        .arg("stdin_worker_timeout_and_cancel")
+        .with_stdin(IoRedirect.Piped())
+        .with_stdout(IoRedirect.Piped())
+        .spawn()
+        .unwrap();
+    let stdout_pipe = process.take_stdout_pipe().unwrap();
+    let mutable ready = make_bytes(1);
+    #expect(stdout_pipe.read(into = ready).unwrap() == 1) or return;
+    if true then {
+        let stdin_pipe = process.take_stdin_pipe().unwrap();
+        let _ = sleep(500ms);
+        let _ = stdin_pipe;
+    };
+    #expect(process.wait().unwrap().is_success()) or return;
+    let _ = stdout_pipe;
+    return pass();
+};
+
+#test(timeout = 15s)
+let stdin_worker_timeout_and_cancel(t: Test): Result[Void] = {
+    let _ = t;
+    if args().count() > 4 then {
+        return pass();
+    };
+    println("stdin-ready");
+    let mutable timeout_buffer = make_bytes(1);
+    #expect(
+        stdin().try_read(into = timeout_buffer, timeout = 20ms).unwrap().is_none(),
+    ) or return;
+    let waiter = spawn_parallel_task(
+        () => {
+            let mutable blocked = make_bytes(1);
+            stdin().read(into = blocked).is_error()
+        },
+    );
+    let _ = sleep(100ms);
+    waiter.cancel();
+    #expect(waiter.wait().unwrap()) or return;
+    return pass();
+};

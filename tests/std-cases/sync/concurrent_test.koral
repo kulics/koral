@@ -1,0 +1,674 @@
+using "std" { ... };
+using "std/async" { ... };
+using "std/sync" { ... };
+using "std/testing" { ... };
+using "std/time" { ... };
+
+type unsafe sendable mutable ConcurrentDropProbe(mutable n: Int);
+type unsafe sendable mutable DuplicateConcurrentDropProbe(mutable n: Int);
+type unsafe sendable mutable ConcurrentClearValue(n: Int);
+type unsafe sendable mutable ConcurrentTakeKey(n: Int);
+type unsafe sendable mutable ConcurrentSetProbe(n: Int);
+type unsafe sendable mutable ConcurrentDequeProbe(n: Int);
+type unsafe sendable mutable RcRaceNode(mutable value: Int);
+type RcRaceHandles(first: Thread[Void], second: Thread[Void]);
+type sendable Shape {
+    Circle(r: Int),
+    Rect(w: Int),
+};
+type sendable mutable ShapeHolder(mutable first: Shape, mutable second: Shape);
+type sendable mutable StressCounter(mutable hits: Int);
+type unsafe sendable mutable ReentrantLazyCell(items: List[Lazy[Int]]);
+
+private let mutable drop_probe_dict: ConcurrentDict[String, ConcurrentDropProbe] = ConcurrentDict[String, ConcurrentDropProbe].new();
+private let mutable duplicate_drop_probe_dict: ConcurrentDict[String, DuplicateConcurrentDropProbe] = ConcurrentDict[String, DuplicateConcurrentDropProbe].new();
+private let mutable clear_drop_dict: ConcurrentDict[String, ConcurrentClearValue] = ConcurrentDict[String, ConcurrentClearValue].new();
+private let mutable take_drop_dict: ConcurrentDict[ConcurrentTakeKey, Int] = ConcurrentDict[ConcurrentTakeKey, Int].new();
+private let mutable set_drop_container: ConcurrentSet[ConcurrentSetProbe] = ConcurrentSet[ConcurrentSetProbe].new();
+private let mutable deque_drop_container: ConcurrentDeque[ConcurrentDequeProbe] = ConcurrentDeque[ConcurrentDequeProbe].new();
+
+given ConcurrentDropProbe: Drop {
+    drop(self): Void = {
+        let _ = drop_probe_dict.try_insert("probe", ConcurrentDropProbe(self.n));
+    };
+};
+
+given DuplicateConcurrentDropProbe: Drop {
+    drop(self): Void = {
+        let _ = duplicate_drop_probe_dict.try_insert(
+            "probe",
+            DuplicateConcurrentDropProbe(self.n),
+        );
+    };
+};
+
+given ConcurrentClearValue: Drop {
+    drop(self): Void = {
+        if self.n > 0 then {
+            let _ = clear_drop_dict.count();
+            let _ = clear_drop_dict.insert(
+                "reentered",
+                ConcurrentClearValue(0),
+            );
+        };
+    };
+};
+
+given ConcurrentTakeKey: Eq {
+    equals(self, other: ConcurrentTakeKey): Bool = self.n == other.n;
+};
+
+given ConcurrentTakeKey: Hash {
+    hash(self): UInt = UInt(self.n);
+};
+
+given ConcurrentTakeKey: Drop {
+    drop(self): Void = {
+        if self.n > 0 then {
+            let _ = take_drop_dict.count();
+            let _ = take_drop_dict.insert(ConcurrentTakeKey(0), 0);
+        };
+    };
+};
+
+given ConcurrentSetProbe: Eq {
+    equals(self, other: ConcurrentSetProbe): Bool = self.n == other.n;
+};
+
+given ConcurrentSetProbe: Hash {
+    hash(self): UInt = UInt(self.n);
+};
+
+given ConcurrentSetProbe: Drop {
+    drop(self): Void = {
+        if self.n > 0 then {
+            let _ = set_drop_container.count();
+            let _ = set_drop_container.insert(ConcurrentSetProbe(0));
+        };
+    };
+};
+
+given ConcurrentDequeProbe: Drop {
+    drop(self): Void = {
+        if self.n > 0 then {
+            let _ = deque_drop_container.count();
+            deque_drop_container.push_back(ConcurrentDequeProbe(0));
+        };
+    };
+};
+
+#test(timeout = 30s)
+let channel_rendezvous_and_semaphore_accounting(t: Test): Result[Void] = {
+    let _ = t;
+    let channel = make_channel[Int](0);
+    #expect(not channel.first.try_send(1).unwrap()) or return;
+    let received = AtomicInt.new(0);
+    let receiver = spawn_parallel_task(
+        () => {
+            let first = channel.second.recv().unwrap();
+            let second = channel.second.recv().unwrap();
+            received.store(first * 10 + second);
+        },
+    );
+    channel.first.send(40).unwrap();
+    channel.first.send(2).unwrap();
+    #expect(receiver.wait().is_ok()) or return;
+    #expect(received.load() == 402) or return;
+
+    let semaphore = Semaphore.new(1);
+    semaphore.release();
+    semaphore.release();
+    semaphore.release();
+    for i in 0..<4 then {
+        let _ = i;
+        #expect(semaphore.try_acquire()) or return;
+    };
+    #expect(not semaphore.try_acquire()) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let thread_handles_support_join_and_detach(t: Test): Result[Void] = {
+    let _ = t;
+    let built = Task.parallel(() => 7)
+        .with_name("migrated-worker")
+        .with_stack_size(1048576)
+        .spawn();
+    #expect(built.id() > 0) or return;
+    #expect(built.name() == Option[String].Some("migrated-worker")) or return;
+    #expect(built.wait().unwrap() == 7) or return;
+    #expect(built.wait().unwrap() == 7) or return;
+    #expect(current_thread_id() > 0 and available_parallelism() > 0) or return;
+    yield_thread();
+
+    let detached_finished = AtomicBool.new(false);
+    let detached = spawn_parallel_task(
+        () => detached_finished.store(true),
+    );
+    detached.detach();
+    #expect(detached.wait().is_error()) or return;
+    while not detached_finished.load() then {
+        yield_thread();
+    };
+    return pass();
+};
+
+#test(timeout = 30s)
+let thread_self_join_is_retryable(t: Test): Result[Void] = {
+    let _ = t;
+    let own_handle = make_channel[Thread[Void]](1);
+    let handle_sender = own_handle.first;
+    let handle_receiver = own_handle.second;
+    let outcome = AtomicInt.new(0);
+    let self_join_done = AtomicBool.new(false);
+    let worker = spawn_parallel_task(
+        () => {
+            let self_handle = handle_receiver.recv().unwrap();
+            when self_handle.wait() in {
+                .Ok(_) then outcome.store(1),
+                .Error(error) then {
+                    if error.message() == "failed to wait thread" then {
+                        outcome.store(2);
+                    } else {
+                        outcome.store(3);
+                    };
+                },
+            };
+            when self_handle.wait() in {
+                .Ok(_) then outcome.store(10),
+                .Error(error) then {
+                    if error.message() == "failed to wait thread" then {
+                        outcome.store(4);
+                    } else {
+                        outcome.store(5);
+                    };
+                },
+            };
+            self_join_done.store(true);
+        },
+    );
+    handle_sender.send(worker).unwrap();
+    while not self_join_done.load() then {
+        yield_thread();
+    };
+    #expect(outcome.load() == 4) or return;
+    #expect(worker.wait().is_ok()) or return;
+    #expect(worker.wait().is_ok()) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let concurrent_waiters_join_once(t: Test): Result[Void] = {
+    let _ = t;
+    let completed = AtomicBool.new(false);
+    let successful_waits = AtomicInt.new(0);
+    let target = spawn_parallel_task(
+        () => {
+            let _ = sleep(60ms);
+            completed.store(true);
+        },
+    );
+    let waiters = List[Thread[Void]].new();
+    for i in 0..<2 then {
+        let _ = i;
+        let shared = target;
+        waiters.push(
+            spawn_parallel_task(
+                () => {
+                    if shared.wait().is_ok() then {
+                        successful_waits.fetch_add(1);
+                    };
+                },
+            ),
+        );
+    };
+    for waiter in waiters then {
+        #expect(waiter.wait().is_ok()) or return;
+    };
+    #expect(successful_waits.load() == 2) or return;
+    #expect(target.wait().is_ok() and completed.load()) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let concurrent_containers_expose_atomic_operations_and_snapshots(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = ConcurrentDict[String, Int].new();
+    #expect(dict.insert("a", 1).is_none()) or return;
+    #expect(dict.insert("a", 20) == Option[Int].Some(1)) or return;
+    #expect(dict.get("a") == Option[Int].Some(20)) or return;
+    let updated = dict.update_and_get(
+        "a",
+        (value: Option[Int]): Option[Int] => {
+            return Option[Int].Some((value or else 0) + 1);
+        },
+    );
+    #expect(updated == Option[Int].Some(21)) or return;
+    #expect(
+        dict.update_and_get("missing", (value: Option[Int]): Option[Int] => value)
+            .is_none(),
+    ) or return;
+    #expect(dict.count() == 1 and dict.remove("a") == Option[Int].Some(21)) or return;
+
+    dict.insert("a", 1);
+    dict.insert("b", 2);
+    let frozen = dict.to_frozen_dict();
+    #expect(frozen.count() == 2 and frozen.get("a") == Option[Int].Some(1)) or return;
+    #expect(frozen.get("missing").is_none() and dict.count() == 2) or return;
+
+    let set = ConcurrentSet[Int].new();
+    #expect(set.insert(1) and set.insert(2) and not set.insert(2)) or return;
+    #expect(set.count() == 2) or return;
+    let frozen_set = set.to_frozen_set();
+    #expect(frozen_set.count() == 2 and frozen_set.contains(2)) or return;
+
+    let deque = ConcurrentDeque[Int].new();
+    deque.push_back(1);
+    deque.push_back(3);
+    deque.push_front(0);
+    #expect(deque.pop_front() == Option[Int].Some(0)) or return;
+    deque.push_back(2);
+    #expect(deque.pop_front() == Option[Int].Some(1)) or return;
+    #expect(deque.pop_front() == Option[Int].Some(3)) or return;
+    #expect(deque.pop_front() == Option[Int].Some(2)) or return;
+
+    let empty = ConcurrentDict[String, Int].new().to_frozen_dict();
+    let empty_set = ConcurrentSet[Int].new().to_frozen_set();
+    #expect(empty.is_empty() and empty_set.is_empty()) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let concurrent_container_drops_happen_after_unlock(t: Test): Result[Void] = {
+    let _ = t;
+    drop_probe_dict.insert("k", ConcurrentDropProbe(7));
+    if true then {
+        let _ = drop_probe_dict.insert("k", ConcurrentDropProbe(2));
+    };
+    #expect(drop_probe_dict.count() == 2) or return;
+    #expect(drop_probe_dict.get("probe").unwrap().n == 7) or return;
+    duplicate_drop_probe_dict.insert("k", DuplicateConcurrentDropProbe(1));
+    #expect(
+        not duplicate_drop_probe_dict.try_insert(
+            "k",
+            DuplicateConcurrentDropProbe(2),
+        ),
+    ) or return;
+    #expect(duplicate_drop_probe_dict.count() == 2) or return;
+
+    clear_drop_dict.insert("k", ConcurrentClearValue(1));
+    clear_drop_dict.clear();
+    #expect(clear_drop_dict.count() == 1) or return;
+    take_drop_dict.insert(ConcurrentTakeKey(1), 7);
+    #expect(take_drop_dict.remove(ConcurrentTakeKey(1)).is_some()) or return;
+    #expect(take_drop_dict.count() == 1) or return;
+    set_drop_container.insert(ConcurrentSetProbe(1));
+    set_drop_container.remove(ConcurrentSetProbe(1));
+    #expect(set_drop_container.count() == 1) or return;
+    set_drop_container.insert(ConcurrentSetProbe(2));
+    set_drop_container.clear();
+    #expect(set_drop_container.count() == 1) or return;
+    deque_drop_container.push_back(ConcurrentDequeProbe(1));
+    deque_drop_container.clear();
+    #expect(deque_drop_container.count() == 1) or return;
+    return pass();
+};
+
+#test(timeout = 60s)
+let concurrent_dict_parallel_reads_are_visible(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = ConcurrentDict[Int, Int].new();
+    for i in 0..<100 then {
+        dict.insert(i, i + 1);
+    };
+    let passed = AtomicInt.new(0);
+    let readers = List[Thread[Void]].new();
+    for reader_index in 0..<4 then {
+        let _ = reader_index;
+        readers.push(
+            spawn_parallel_task(
+                () => {
+                    let mutable good = 0;
+                    for i in 0..<50000 then {
+                        let key = i % 100;
+                        if dict.get(key) == Option[Int].Some(key + 1) then {
+                            good += 1;
+                        };
+                    };
+                    passed.fetch_add(good);
+                },
+            ),
+        );
+    };
+    for reader in readers then {
+        #expect(reader.wait().is_ok()) or return;
+    };
+    #expect(passed.load() == 200000) or return;
+    return pass();
+};
+
+#test(timeout = 90s)
+let concurrent_dict_and_deque_stress(t: Test): Result[Void] = {
+    let _ = t;
+    let counter = ConcurrentDict[String, Int].new();
+    counter.insert("n", 0);
+    let incrementers = List[Thread[Void]].new();
+    for thread_index in 0..<8 then {
+        let _ = thread_index;
+        incrementers.push(
+            spawn_parallel_task(
+                () => {
+                    for i in 0..<2000 then {
+                        let _ = i;
+                        let _ = counter.update_and_get(
+                            "n",
+                            (value: Option[Int]): Option[Int] => {
+                                return Option[Int].Some((value or else 0) + 1);
+                            },
+                        );
+                    };
+                },
+            ),
+        );
+    };
+    for incrementer in incrementers then {
+        #expect(incrementer.wait().is_ok()) or return;
+    };
+    #expect(counter.get("n") == Option[Int].Some(16000)) or return;
+
+    let deque = ConcurrentDeque[Int].new();
+    let sum = ConcurrentDict[String, Int].new();
+    sum.insert("sum", 0);
+    let workers = List[Thread[Void]].new();
+    for producer_index in 0..<4 then {
+        let _ = producer_index;
+        workers.push(
+            spawn_parallel_task(
+                () => {
+                    for i in 0..<4000 then {
+                        let _ = i;
+                        deque.push_back(1);
+                    };
+                },
+            ),
+        );
+    };
+    for consumer_index in 0..<4 then {
+        let _ = consumer_index;
+        workers.push(
+            spawn_parallel_task(
+                () => {
+                    let mutable drained = 0;
+                    while drained < 4000 then {
+                        when deque.pop_front() in {
+                            .Some(value) then {
+                                let _ = sum.update_and_get(
+                                    "sum",
+                                    (current: Option[Int]): Option[Int] => {
+                                        return Option[Int].Some(
+                                            (current or else 0) + value,
+                                        );
+                                    },
+                                );
+                                drained += 1;
+                            },
+                            .None() then yield_thread(),
+                        };
+                    };
+                },
+            ),
+        );
+    };
+    for worker in workers then {
+        #expect(worker.wait().is_ok()) or return;
+    };
+    #expect(sum.get("sum") == Option[Int].Some(16000)) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let concurrent_update_callback_may_read_and_write_other_entries(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = ConcurrentDict[String, Int].new();
+    dict.insert("a", 1);
+    let callback_count = AtomicInt.new(0);
+    let updated = dict.update_and_get(
+        "a",
+        (value: Option[Int]): Option[Int] => {
+            dict.insert("other", 99);
+            callback_count.fetch_add(1);
+            return Option[Int].Some((value or else 0) + 1);
+        },
+    );
+    #expect(updated == Option[Int].Some(2)) or return;
+    #expect(dict.get("a").is_some() and dict.contains_key("a")) or return;
+    #expect(callback_count.load() >= 1) or return;
+    #expect(dict.count() == 2 and dict.get("other") == Option[Int].Some(99)) or return;
+
+    let absent = ConcurrentDict[String, Int].new();
+    #expect(
+        absent.update_and_get(
+            "absent",
+            (value: Option[Int]): Option[Int] => Option[Int].None(),
+        ).is_none(),
+    ) or return;
+    #expect(
+        absent.update_and_get(
+            "created",
+            (value: Option[Int]): Option[Int] => Option[Int].Some(5),
+        ) == Option[Int].Some(5),
+    ) or return;
+    #expect(absent.get("created") == Option[Int].Some(5)) or return;
+    return pass();
+};
+
+#test(timeout = 30s)
+let concurrent_update_retries_after_foreign_delete(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = ConcurrentDict[String, Int].new();
+    dict.insert("target", 1);
+    let entered = AtomicBool.new(false);
+    let deleted = AtomicBool.new(false);
+    let remover = spawn_parallel_task(
+        () => {
+            while not entered.load() then {
+                yield_thread();
+            };
+            let _ = dict.remove("target");
+            deleted.store(true);
+        },
+    );
+    let updated = dict.update_and_get(
+        "target",
+        (value: Option[Int]): Option[Int] => {
+            entered.store(true);
+            while not deleted.load() then {
+                yield_thread();
+            };
+            dict.insert("other", 99);
+            return Option[Int].Some(7);
+        },
+    );
+    #expect(remover.wait().is_ok()) or return;
+    #expect(updated == Option[Int].Some(7)) or return;
+    #expect(dict.get("other") == Option[Int].Some(99)) or return;
+    #expect(dict.get("target") == Option[Int].Some(7)) or return;
+    return pass();
+};
+
+#test(expect_panic = "ConcurrentDict.update_and_get: the updater wrote the same container")
+let concurrent_update_rejects_same_entry_write(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = ConcurrentDict[String, Int].new();
+    dict.insert("a", 1);
+    let _ = dict.update_and_get(
+        "a",
+        (value: Option[Int]): Option[Int] => {
+            dict.insert("a", 99);
+            return value;
+        },
+    );
+    return pass();
+};
+
+#test(expect_panic = "ConcurrentDict.update_and_get: the updater wrote the same container")
+let concurrent_update_rejects_same_entry_remove(t: Test): Result[Void] = {
+    let _ = t;
+    let dict = ConcurrentDict[String, Int].new();
+    dict.insert("a", 1);
+    let _ = dict.update_and_get(
+        "a",
+        (value: Option[Int]): Option[Int] => {
+            let _ = dict.remove("a");
+            return value;
+        },
+    );
+    return pass();
+};
+
+#test(timeout = 45s)
+let lazy_initializes_once_under_contention(t: Test): Result[Void] = {
+    let _ = t;
+    let initializations = AtomicInt.new(0);
+    let lazy = Lazy[Int].new(
+        () => {
+            initializations.fetch_add(1);
+            return 42;
+        },
+    );
+    let successful_reads = AtomicInt.new(0);
+    let readers = List[Thread[Void]].new();
+    for reader_index in 0..<8 then {
+        let _ = reader_index;
+        let shared = lazy;
+        readers.push(
+            spawn_parallel_task(
+                () => {
+                    let mutable good = 0;
+                    for i in 0..<250 then {
+                        let _ = i;
+                        if shared.get() == 42 then {
+                            good += 1;
+                        };
+                    };
+                    successful_reads.fetch_add(good);
+                },
+            ),
+        );
+    };
+    for reader in readers then {
+        #expect(reader.wait().is_ok()) or return;
+    };
+    #expect(successful_reads.load() == 2000) or return;
+    #expect(initializations.load() == 1 and lazy.is_initialized()) or return;
+    return pass();
+};
+
+#test(expect_panic = "Lazy.get: the initializer called get() on the same Lazy")
+let lazy_reentrant_initialization_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let cells = List[Lazy[Int]].new();
+    let holder = ReentrantLazyCell(cells);
+    let lazy = Lazy[Int].new(() => holder.items[0].get());
+    cells.push(lazy);
+    let _ = lazy.get();
+    return pass();
+};
+
+#test(timeout = 60s)
+let sendable_field_access_and_pattern_reads_are_synchronized(t: Test): Result[Void] = {
+    let _ = t;
+    let holder = ShapeHolder(Shape.Circle(7), Shape.Rect(1));
+    when holder.first in {
+        .Circle(radius) then #expect(radius == 7) or return,
+        .Rect(_) then #expect(false) or return,
+    };
+    #expect(holder.first is .Circle(_)) or return;
+    when holder.second in {
+        .Circle(_) then #expect(false) or return,
+        .Rect(width) then #expect(width == 1) or return,
+    };
+
+    let counter = StressCounter(0);
+    let writers = List[Thread[Void]].new();
+    for writer_index in 0..<8 then {
+        let _ = writer_index;
+        writers.push(
+            spawn_parallel_task(
+                () => {
+                    for i in 0..<50000 then {
+                        let _ = i;
+                        counter.hits = counter.hits + 1;
+                    };
+                },
+            ),
+        );
+    };
+    for writer in writers then {
+        #expect(writer.wait().is_ok()) or return;
+    };
+    #expect(counter.hits >= 1 and counter.hits <= 400000) or return;
+    return pass();
+};
+
+#test(expect_panic = "AtomicCell.update_and_get: the updater wrote the same cell")
+let atomic_cell_reentrant_update_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let cell = AtomicCell[Int].new(1);
+    let _ = cell.update_and_get(
+        (value: Int): Int => {
+            let _ = value;
+            return cell.update_and_get((inner: Int): Int => inner + 1);
+        },
+    );
+    return pass();
+};
+
+#test(expect_panic = "AtomicCell.update_and_get: the updater wrote the same cell")
+let atomic_cell_write_inside_update_panics(t: Test): Result[Void] = {
+    let _ = t;
+    let cell = AtomicCell[Int].new(1);
+    let _ = cell.update_and_get(
+        (value: Int): Int => {
+            cell.set(value + 1);
+            return value + 2;
+        },
+    );
+    return pass();
+};
+
+private let spawn_refcount_release_round(upgrade_observed: AtomicBool): RcRaceHandles = {
+    let gate = LatchGate.new(2);
+    let object = RcRaceNode(42);
+    let weak = Weak[RcRaceNode].downgrade(object);
+    let strong = spawn_parallel_task(
+        () => {
+            let _ = object.value;
+            let _ = gate.unlatch_and_wait();
+        },
+    );
+    let released = spawn_parallel_task(
+        () => {
+            if weak.upgrade() is .Some(upgraded_node) then {
+                if upgraded_node.value == 42 then {
+                    upgrade_observed.store(true);
+                };
+            };
+            let _ = gate.unlatch_and_wait();
+        },
+    );
+    return RcRaceHandles(strong, released);
+};
+
+#test(timeout = 120s)
+let concurrent_refcount_release_stress(t: Test): Result[Void] = {
+    let _ = t;
+    for round in 0..<1500 then {
+        let upgraded = AtomicBool.new(false);
+        let handles = spawn_refcount_release_round(upgraded);
+        #expect(handles.first.wait().is_ok(), message = "round \(round) strong") or return;
+        #expect(handles.second.wait().is_ok(), message = "round \(round) weak") or return;
+        #expect(upgraded.load(), message = "round \(round) upgrade") or return;
+    };
+    return pass();
+};
