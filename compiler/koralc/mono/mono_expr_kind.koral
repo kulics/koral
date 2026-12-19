@@ -27,7 +27,8 @@ let resolve_expr_kind(mono: Monomorphizer, expr: TypedExpr): TypedExprKind = {
                     new_trait_type = Type.TraitObject(
                         original_trait_def_id,
                         resolved_trait_args,
-                    false);
+                        false,
+                    );
                 },
                 _ then {},
             };
@@ -36,12 +37,17 @@ let resolve_expr_kind(mono: Monomorphizer, expr: TypedExpr): TypedExprKind = {
                 concrete_type,
             );
             when new_trait_type in {
-                .TraitObject(trait_def_id, _, _) then collect_concrete_vtable_request(
-                    mono,
-                    new_concrete_type,
-                    def_id_spelling(trait_def_id),
-                    trait_def_id,
-                ),
+                .TraitObject(trait_def_id, _, _) then {
+                    let trait_source = new_concrete_type is .TraitObject(...) or new_concrete_type is .ReferenceType(.TraitObject(...)) or new_concrete_type is .MutableReferenceType(.TraitObject(...)) or new_concrete_type is .BorrowedReferenceType(.TraitObject(...)) or new_concrete_type is .MutableBorrowedReferenceType(.TraitObject(...));
+                    if not trait_source then {
+                        collect_concrete_vtable_request(
+                            mono,
+                            new_concrete_type,
+                            def_id_spelling(trait_def_id),
+                            trait_def_id,
+                        );
+                    };
+                },
                 _ then {},
             };
             TypedExprKind.TraitObjectConversion(
@@ -81,6 +87,13 @@ let resolve_expr_kind(mono: Monomorphizer, expr: TypedExpr): TypedExprKind = {
         },
         .ComparisonExpr(left, op, right) then {
             TypedExprKind.ComparisonExpr(
+                resolve_types_in_expression(mono, left),
+                op,
+                resolve_types_in_expression(mono, right),
+            )
+        },
+        .IdentityExpr(left, op, right) then {
+            TypedExprKind.IdentityExpr(
                 resolve_types_in_expression(mono, left),
                 op,
                 resolve_types_in_expression(mono, right),
@@ -618,7 +631,11 @@ let resolve_expr_kind(mono: Monomorphizer, expr: TypedExpr): TypedExprKind = {
         .TypeConstruction(identifier, type_args, args) then {
             let mutable declared_type = resolve_parameterized_type(mono, expr.expr_type);
             let resolved_identifier = if not has_generic_parameter(declared_type) then when declared_type in {
-                .StructureType(def_id) or .EnumType(def_id) then Symbol(def_id, declared_type, identifier.kind),
+                .StructureType(def_id) or .EnumType(def_id) then Symbol(
+                    def_id,
+                    declared_type,
+                    identifier.kind,
+                ),
                 _ then Symbol(identifier.def_id, declared_type, identifier.kind),
             } else resolve_type_construction_symbol(mono, identifier, type_args, args);
             let mutable new_type_args = List[Type].new();
@@ -772,7 +789,8 @@ let resolve_expr_kind(mono: Monomorphizer, expr: TypedExpr): TypedExprKind = {
                     new_trait_type = Type.TraitObject(
                         original_trait_def_id,
                         resolved_trait_args,
-                    false);
+                        false,
+                    );
                 },
                 _ then {},
             };
@@ -808,8 +826,7 @@ let resolve_expr_kind(mono: Monomorphizer, expr: TypedExpr): TypedExprKind = {
                 };
                 let lookup_base_type = when lookup_source_type in {
                     .ReferenceType(inner) then resolve_parameterized_type(mono, inner),
-                    .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-                    or .MutableBorrowedReferenceType(inner) then resolve_parameterized_type(
+                    .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then resolve_parameterized_type(
                         mono,
                         inner,
                     ),
@@ -823,7 +840,9 @@ let resolve_expr_kind(mono: Monomorphizer, expr: TypedExpr): TypedExprKind = {
                     empty_method_type_args,
                 );
                 let dispatch_trait_def_id_opt = when new_trait_type in {
-                    .TraitObject(trait_def_id, _, _) then Option[DefId].Some(trait_def_id),
+                    .TraitObject(trait_def_id, _, _) then Option[DefId].Some(
+                        trait_def_id,
+                    ),
                     _ then Option[DefId].None(),
                 };
                 let mutable witness_method_opt = Option[Symbol].None();

@@ -324,6 +324,19 @@ public func printTypedAST(_ node: TypedProgram) {
         }
       }
 
+    case .identityExpression(let left, let op, let right, let type):
+      print("\(indent)IdentityExpression: \(op) : \(type)")
+      withIndent {
+        print("\(indent)Left:")
+        withIndent {
+          printTypedExpression(left)
+        }
+        print("\(indent)Right:")
+        withIndent {
+          printTypedExpression(right)
+        }
+      }
+
     case .bitwiseExpression(let left, let op, let right, let type, _):
       print("\(indent)BitwiseExpression: \(op) : \(type)")
       withIndent {

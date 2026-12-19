@@ -286,6 +286,8 @@ final class MIRPrinter {
       return "wrapping_\(renderArithmeticOperator(op))"
     case .comparison(let op):
       return renderComparisonOperator(op)
+    case .identity(let negated, let traitObject):
+      return "\(negated ? "identity_ne" : "identity_eq")_\(traitObject ? "trait" : "managed")"
     case .logicalAnd:
       return "logical_and"
     case .logicalOr:

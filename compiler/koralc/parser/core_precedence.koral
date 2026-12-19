@@ -18,7 +18,7 @@ given Parser {
     comparison_kind_is_equality(self, kind: TokenKind): Bool = {
         let _ = self;
         return when kind in {
-            .EqualEqual() or .NotEqual() then true,
+            .EqualEqual() or .NotEqual() or .IdentityEqual() or .IdentityNotEqual() then true,
             _ then false,
         };
     };
@@ -50,6 +50,15 @@ given Parser {
             .Less() then ComparisonOperator.Less(),
             .LessEqual() then ComparisonOperator.LessEqual(),
             _ then ComparisonOperator.Equal(),
+        };
+    };
+
+    identity_operator_from_kind(self, kind: TokenKind): IdentityOperator = {
+        let _ = self;
+        return when kind in {
+            .IdentityEqual() then IdentityOperator.Equal(),
+            .IdentityNotEqual() then IdentityOperator.NotEqual(),
+            _ then panic("expected identity operator"),
         };
     };
 
@@ -428,7 +437,7 @@ given Parser {
 
         let first_kind = self.current().kind;
 
-        // Handle equality (==, !=) - no chaining allowed
+        // Handle value/identity equality (==, !=, ===, !==) - no chaining.
         if self.comparison_kind_is_equality(first_kind) then {
             // Chain shape is decided by the token sequence alone: an operand
             // that is itself a (parenthesized) comparison is an ordinary
@@ -437,15 +446,22 @@ given Parser {
             // seed's rule; the old operand-shape checks here saw through
             // parentheses and refused `(a < b) == c` while accepting
             // `(a == b) < c`).
-            let op = self.comparison_operator_from_kind(first_kind);
             self.advance();
             let rhs = self.parse_bitwise_or() or return;
-            let result = Expr.ComparisonExpr(
-                expr,
-                op,
-                rhs,
-                self.span_from_expr_start(expr),
-            );
+            let result = when first_kind in {
+                .IdentityEqual() or .IdentityNotEqual() then Expr.IdentityExpr(
+                    expr,
+                    self.identity_operator_from_kind(first_kind),
+                    rhs,
+                    self.span_from_expr_start(expr),
+                ),
+                _ then Expr.ComparisonExpr(
+                    expr,
+                    self.comparison_operator_from_kind(first_kind),
+                    rhs,
+                    self.span_from_expr_start(expr),
+                ),
+            };
             if self.comparison_kind_is_equality(self.current().kind) or self.comparison_kind_is_ordering(
                 self.current().kind,
             ) then {
@@ -672,7 +688,7 @@ given Parser {
             // at the binder instead of leaving a bare "expected ';'".
             let after = self.current().kind;
             let extends_chain = when after in {
-                .Plus() or .Minus() or .Star() or .Slash() or .Percent() or .Ampersand() or .Pipe() or .Caret() or .LeftShift() or .RightShift() or .EqualEqual() or .NotEqual() or .Greater() or .Less() or .GreaterEqual() or .LessEqual() or .Range() or .RangeLess() or .LessRange() or .LessRangeLess() or .EllipsisLt() or .LtEllipsis() or .KwIs() or .KwAs() then true,
+                .Plus() or .Minus() or .Star() or .Slash() or .Percent() or .Ampersand() or .Pipe() or .Caret() or .LeftShift() or .RightShift() or .EqualEqual() or .NotEqual() or .IdentityEqual() or .IdentityNotEqual() or .Greater() or .Less() or .GreaterEqual() or .LessEqual() or .Range() or .RangeLess() or .LessRange() or .LessRangeLess() or .EllipsisLt() or .LtEllipsis() or .KwIs() or .KwAs() then true,
                 _ then false,
             };
             if extends_chain then {
@@ -1937,6 +1953,8 @@ let token_text(token: Token): String = {
         .RightShiftAssign() then ">>=",
         .EqualEqual() then "==",
         .NotEqual() then "!=",
+        .IdentityEqual() then "===",
+        .IdentityNotEqual() then "!==",
         .Greater() then ">",
         .Less() then "<",
         .GreaterEqual() then ">=",

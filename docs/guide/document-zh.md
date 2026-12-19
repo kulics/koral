@@ -961,7 +961,7 @@ y >>= 2;     // y = y >> 2
 6. 按位与：`&`
 7. 按位异或：`^`
 8. 按位或：`|`
-9. 比较：`==`、`!=`、`<`、`>`、`<=`、`>=`
+9. 比较：`==`、`!=`、`===`、`!==`、`<`、`>`、`<=`、`>=`
 10. 范围：`..`、`..<`、`<..`、`<..<`（闭）；`...`、`...<`、`<...`（开）
 11. 模式测试：`is`、`is not`
 12. 逻辑非：`not`
@@ -3238,7 +3238,8 @@ trait object 上的实现类型精确测试见[精确类型模式](#精确类型
 
 ### 运算符重载
 
-Koral 支持基于 trait 的算术、位与比较运算符重载。下标是内建的，不可由用户重载。
+Koral 支持基于 trait 的算术、位与值比较运算符重载。下标与引用身份比较是
+内建 closed-set 语法，不可由用户重载。
 
 内建运算符映射为：
 
@@ -3255,7 +3256,27 @@ Koral 支持基于 trait 的算术、位与比较运算符重载。下标是内�
 - `<<` -> `ShiftLeft[R]`，经由 `shift_left(self, other: R): Self`
 - `>>` -> `ShiftRight[R]`，经由 `shift_right(self, other: R): Self`
 - `==` / `!=` -> `Eq`，经由 `equals(self, other: Self): Bool`
+- `===` / `!==` 是内建引用身份比较，不走 `Eq`；左右操作数的静态类型必须
+  完全相同。
 - `<` / `>` / `<=` / `>=` -> `Ord`，经由 `compare(self, other: Self): Int`
+
+#### 引用身份
+
+`a === b` 只支持 concrete `type mutable` nominal 与 concrete trait object。
+mutable 对象的拷贝、赋值共享同一个 managed identity；trait object 的 identity
+是 erased handle identity，copy/参数/返回/Result replay 不会改变。分别 boxing
+的 plain value、分别构造但字段相同的对象不是同一 identity；`message()`、
+kind、source 或 vtable 也不参与比较。`!==` 严格等于 `not (===)`。
+
+没有 `Identity` trait、identity bound 或泛型自动放行：裸 `T` 即使带
+`mutable`、`Error`、`sendable` 等约束也会在模板检查阶段拒绝，单态化不能把
+错误变合法。plain `type`、enum、标量、String、Pair/Option/Result、slice、
+fixed array、raw pointer、C function pointer、foreign type、Weak 都不在首版支持
+集；concrete 对象与 trait object、不同 trait 声明或不同 trait type arguments
+也不能隐式 boxing 后比较。
+
+`Result[T]: Eq` 的 Error/Error 比较该 Error trait-object 的 identity，不比较
+message 或 concrete error；复制同一 Result 保持相等，分别构造的同消息错误不等。
 
 同方向链式序比较（如 `a < b < c`）是这些既有比较运算符的语法糖。编译器把它们降级为两两比较，具备单次求值和短路语义；不会引入独立的 trait 或分发机制。
 

@@ -1845,7 +1845,7 @@ given CstParser {
     /// Binary operators that cannot follow an `and then .member()` chain (the
     /// compilers' `isChainBinaryContinuation`): the chain is postfix-only.
     private chain_binary_continuation(self): Bool = when self.peek() in {
-        .Plus() or .Minus() or .Star() or .Slash() or .Percent() or .Amp() or .Pipe() or .Caret() or .LShift() or .RShift() or .EqEq() or .NotEq() or .Gt() or .Lt() or .GtEq() or .LtEq() or .Range() or .RangeLt() or .LtRange() or .LtRangeLt() or .EllipsisLt() or .LtEllipsis() or .KwIs() or .KwAs() then true,
+        .Plus() or .Minus() or .Star() or .Slash() or .Percent() or .Amp() or .Pipe() or .Caret() or .LShift() or .RShift() or .EqEq() or .NotEq() or .IdentityEq() or .IdentityNotEq() or .Gt() or .Lt() or .GtEq() or .LtEq() or .Range() or .RangeLt() or .LtRange() or .LtRangeLt() or .EllipsisLt() or .LtEllipsis() or .KwIs() or .KwAs() then true,
         _ then false,
     };
 
@@ -2192,14 +2192,14 @@ given CstParser {
     /// SEQUENCE alone -- an operand that is itself a (parenthesized)
     /// comparison is an ordinary operand (`(a < b) == c` compares two Bools).
     /// The compilers' rule, mirrored verbatim:
-    ///   - `==` / `!=` never chain: one link, and no comparison operator may
-    ///     follow it.
+    ///   - equality operators never chain: one link, and no comparison
+    ///     operator may follow it.
     ///   - `<` `<=` `>` `>=` chain, one direction only; an equality operator
     ///     anywhere in the chain is refused.
     private parse_comparison(self): Result[CstExpr] = {
         let mutable left = self.parse_bitwise_or() or return;
         let first = self.peek();
-        let first_is_equality = first is .EqEq() or first is .NotEq();
+        let first_is_equality = first is .EqEq() or first is .NotEq() or first is .IdentityEq() or first is .IdentityNotEq();
         let first_is_ordering = first is .Gt() or first is .Lt() or first is .GtEq() or first is .LtEq();
         if not first_is_equality and not first_is_ordering then {
             return .Ok(left);
@@ -2209,7 +2209,7 @@ given CstParser {
         left = .BinaryOp(left, op, right);
         if first_is_equality then {
             when self.peek() in {
-                .EqEq() or .NotEq() or .Gt() or .Lt() or .GtEq() or .LtEq() then {
+                .EqEq() or .NotEq() or .IdentityEq() or .IdentityNotEq() or .Gt() or .Lt() or .GtEq() or .LtEq() then {
                     return .Error(CstParser.invalid_comparison_chain_error());
                 },
                 _ then {},
@@ -2220,7 +2220,7 @@ given CstParser {
         let ascending = first is .Lt() or first is .LtEq();
         while true then {
             let next = self.peek();
-            let next_is_equality = next is .EqEq() or next is .NotEq();
+            let next_is_equality = next is .EqEq() or next is .NotEq() or next is .IdentityEq() or next is .IdentityNotEq();
             let next_is_ordering = next is .Gt() or next is .Lt() or next is .GtEq() or next is .LtEq();
             if not next_is_equality and not next_is_ordering then {
                 break;

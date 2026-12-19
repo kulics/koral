@@ -182,6 +182,7 @@ private func dropSelfEscapeSpanIn(_ expr: ExpressionNode, inLambda: Bool) -> Sou
 
   case .arithmeticExpression(let left, _, let right, _),
        .comparisonExpression(let left, _, let right, _),
+       .identityExpression(let left, _, let right, _),
        .bitwiseExpression(let left, _, let right, _),
        .andExpression(let left, let right, _),
        .orExpression(let left, let right, _):

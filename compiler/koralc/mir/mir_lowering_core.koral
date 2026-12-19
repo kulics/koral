@@ -138,6 +138,17 @@ given MIRFunctionBuilder {
                     MIRBinaryOperator.Comparison(op),
                 ),
             ),
+            .IdentityExpr(left, op, right) then Option[MIRExprResult].Some(
+                self.lower_binary(
+                    left,
+                    right,
+                    expression.expr_type,
+                    MIRBinaryOperator.Identity(
+                        op is .NotEqual(),
+                        left.expr_type is .TraitObject(...) or left.expr_type is .ReferenceType(.TraitObject(...)) or left.expr_type is .MutableReferenceType(.TraitObject(...)),
+                    ),
+                ),
+            ),
             .BitwiseExpr(left, op, right) then Option[MIRExprResult].Some(
                 self.lower_binary(
                     left,
@@ -168,7 +179,11 @@ given MIRFunctionBuilder {
                 );
                 let operand = self.lower_operand_for_expected_type(inner, source_type);
                 let result = self.materialize(
-                    MIRValue.Cast(operand, target_type, typed_expr_span_at(inner, self.context)),
+                    MIRValue.Cast(
+                        operand,
+                        target_type,
+                        typed_expr_span_at(inner, self.context),
+                    ),
                     target_type,
                 );
                 Option[MIRExprResult].Some(
@@ -287,7 +302,8 @@ given MIRFunctionBuilder {
                 // If the method takes only self (1 param), call it with base as receiver.
                 // If it takes more params, return as a function value.
                 let param_count = when method.symbol_type in {
-                    .FunctionType(params, _, _) or .ForeignFunctionType(params, _) then params.count(),
+                    .FunctionType(params, _, _) or .ForeignFunctionType(params, _) then params.count(
+                    ),
                     _ then 0,
                 };
                 if param_count <= 1 then {
@@ -705,7 +721,7 @@ given MIRFunctionBuilder {
                                 ),
                                 expr.expr_type,
                             );
-                                                        self.emit_scope_exits(0);
+                            self.emit_scope_exits(0);
                             self.terminate(
                                 MIRTerminator.ReturnValue(
                                     Option[MIROperand].Some(operand),
@@ -723,7 +739,7 @@ given MIRFunctionBuilder {
                 };
                 when self.return_operand(result) in {
                     .Some(operand) then {
-                                                self.emit_scope_exits(0);
+                        self.emit_scope_exits(0);
                         self.terminate(
                             MIRTerminator.ReturnValue(Option[MIROperand].Some(operand)),
                         );
@@ -732,7 +748,7 @@ given MIRFunctionBuilder {
                 };
             },
             .None() then {
-                                self.emit_scope_exits(0);
+                self.emit_scope_exits(0);
                 self.terminate(MIRTerminator.ReturnValue(Option[MIROperand].None()));
             },
         };
@@ -743,7 +759,7 @@ given MIRFunctionBuilder {
             return;
         };
         let loop = self.loop_stack[self.loop_stack.count() - 1];
-                self.emit_scope_exits(loop.scope_depth);
+        self.emit_scope_exits(loop.scope_depth);
         self.terminate(MIRTerminator.Goto(loop.break_block));
     };
 
@@ -752,7 +768,7 @@ given MIRFunctionBuilder {
             return;
         };
         let loop = self.loop_stack[self.loop_stack.count() - 1];
-                self.emit_scope_exits(loop.scope_depth);
+        self.emit_scope_exits(loop.scope_depth);
         self.terminate(MIRTerminator.Goto(loop.continue_block));
     };
 
@@ -888,7 +904,10 @@ given MIRFunctionBuilder {
                         );
                     };
                     Option[Pair[MIRPlace, Option[MIRScopeID]]].Some(
-                        Pair[MIRPlace, Option[MIRScopeID]](place, Option[MIRScopeID].None()),
+                        Pair[MIRPlace, Option[MIRScopeID]](
+                            place,
+                            Option[MIRScopeID].None(),
+                        ),
                     )
                 },
                 .None() then when result.operand in {
@@ -967,5 +986,4 @@ given MIRFunctionBuilder {
             },
         };
     };
-
 };

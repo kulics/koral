@@ -14,6 +14,9 @@ protected type unsafe sendable mutable TaskScopeStorage(
     private drained: MutexCondvar,
     private mutable state: Int,
     private mutable pending: Int,
+    private mutable next_token: UInt64,
+    private active_tokens: Dict[UInt64, Bool],
+    private descendant_bindings: Dict[UInt64, UInt64],
     private cancellation: CancellationState,
 );
 
@@ -25,24 +28,91 @@ given TaskScopeStorage {
             mutex.new_condvar(),
             task_scope_open(),
             0,
+            UInt64(1),
+            Dict[UInt64, Bool].new(),
+            Dict[UInt64, UInt64].new(),
             CancellationState.new(),
         );
     };
 
-    protected begin_child(self): Bool = {
-        self.mutex.lock();
-        if self.state == task_scope_sealed() or (self.state == task_scope_draining() and self.pending == 0) then {
-            self.state = task_scope_sealed();
-            self.mutex.unlock();
+    // Caller holds mutex.
+    private current_task_has_authority(self): Bool = {
+        if self.state == task_scope_open() then {
+            return true;
+        };
+        if self.state != task_scope_draining() or self.pending == 0 then {
             return false;
         };
-        self.pending = self.pending + 1;
-        self.mutex.unlock();
-        return true;
+        return self.descendant_bindings.get(current_thread_id()) is .Some(_);
     };
 
-    protected child_done(self): Void = {
+    protected request_cancel(self): Void = {
         self.mutex.lock();
+        let allowed = self.current_task_has_authority();
+        if not allowed then {
+            self.mutex.unlock();
+            panic("task scope closed");
+        };
+        self.cancellation.request();
+        self.mutex.unlock();
+    };
+
+    protected request_cancel_after(self, timeout: Duration): Void = {
+        self.mutex.lock();
+        let allowed = self.current_task_has_authority();
+        if not allowed then {
+            self.mutex.unlock();
+            panic("task scope closed");
+        };
+        self.cancellation.after(timeout);
+        self.mutex.unlock();
+    };
+
+    protected begin_child(self): Option[UInt64] = {
+        self.mutex.lock();
+        if not self.current_task_has_authority() then {
+            self.mutex.unlock();
+            return Option[UInt64].None();
+        };
+        let token = self.next_token;
+        self.next_token = self.next_token + UInt64(1);
+        self.active_tokens.insert(token, true);
+        self.pending = self.pending + 1;
+        self.mutex.unlock();
+        return Option[UInt64].Some(token);
+    };
+
+    protected child_started(self, token: UInt64): Void = {
+        self.mutex.lock();
+        let active = self.active_tokens.get(token) is .Some(_);
+        let state_open = self.state == task_scope_open();
+        let state_draining = self.state == task_scope_draining() and self.pending > 0;
+        if not active or not (state_open or state_draining) then {
+            self.mutex.unlock();
+            panic("task scope descendant token stale");
+        };
+        let thread_id = current_thread_id();
+        let previous = self.descendant_bindings.insert(thread_id, token);
+        self.mutex.unlock();
+        if previous is .Some(_) then {
+            panic("task scope descendant token collision");
+        };
+    };
+
+    protected child_done(self, token: UInt64): Void = {
+        self.mutex.lock();
+        let active = self.active_tokens.remove(token);
+        let thread_id = current_thread_id();
+        let binding = self.descendant_bindings.get(thread_id);
+        let owned_binding = when binding in {
+            .Some(value) then value == token,
+            .None() then false,
+        };
+        if active is .None() or not owned_binding or self.pending == 0 then {
+            self.mutex.unlock();
+            panic("task scope descendant token stale");
+        };
+        let _ = self.descendant_bindings.remove(thread_id);
         self.pending = self.pending - 1;
         if self.pending == 0 and self.state == task_scope_draining() then {
             self.state = task_scope_sealed();
@@ -62,8 +132,25 @@ given TaskScopeStorage {
     };
 };
 
-/// Lexical task ownership handle. The shared storage is sendable; the public
-/// handle stays within the scope body and same-group concurrent captures.
+/// Private per-child authority bound only while the managed wrapper is
+/// executing. It is never exposed through the public TaskScope API.
+private type unsafe sendable mutable TaskScopeDescendantToken(
+    private storage: TaskScopeStorage,
+    private token: UInt64,
+);
+
+given TaskScopeDescendantToken {
+    private new(storage: TaskScopeStorage, token: UInt64): TaskScopeDescendantToken =
+        TaskScopeDescendantToken(storage, token);
+
+    private start(self): Void = self.storage.child_started(self.token);
+
+    private finish(self): Void = self.storage.child_done(self.token);
+};
+
+/// Lexical task ownership handle. The shared storage is sendable, but the
+/// public handle carries only body authority: after the body enters Draining,
+/// only active private descendant wrappers may register more children.
 public type unsafe sendable mutable TaskScope(private storage: TaskScopeStorage);
 
 /// Construction, final drain, and typed spawn entry points for one scope.
@@ -73,12 +160,11 @@ given TaskScope {
     private begin_drain(self): Void = self.storage.begin_drain();
 
     /// Request cancellation of this scope and every child task.
-    public cancel(self): Void = self.storage.cancellation.request();
+    public cancel(self): Void = self.storage.request_cancel();
 
     /// Request deadline cancellation after `timeout`.
-    public cancel_after(self, timeout: Duration): Void = {
-        self.storage.cancellation.after(timeout);
-    };
+    public cancel_after(self, timeout: Duration): Void =
+        self.storage.request_cancel_after(timeout);
 
     /// Return whether this scope has been cancelled.
     public cancellation_requested(self): Bool = self.storage.cancellation.requested();
@@ -88,14 +174,17 @@ given TaskScope {
         self.storage.cancellation.reason();
 
     /// Spawn an already configured task and register its user closure with
-    /// this scope. Panics if the scope is sealed.
+    /// this scope. Panics after body authority is revoked unless the current
+    /// scoped wrapper owns an active private descendant token.
     public spawn[T: sendable](self, task: Task[T]): Thread[T] = {
-        if not self.storage.begin_child() then {
+        let token_id = self.storage.begin_child() or else {
             panic("task scope closed");
         };
         let storage = self.storage;
-        let on_done: () -> Void = () => storage.child_done();
-        return task.spawn_observed(storage.cancellation, on_done);
+        let descendant = TaskScopeDescendantToken.new(storage, token_id);
+        let on_start: () -> Void = () => descendant.start();
+        let on_done: () -> Void = () => descendant.finish();
+        return task.spawn_observed(storage.cancellation, on_start, on_done);
     };
 
     /// Spawn the common parallel case without pre-building a configured Task.

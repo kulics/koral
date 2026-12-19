@@ -1155,6 +1155,25 @@ public class TypeChecker {
     }
   }
 
+  func supportsIdentityComparison(_ type: Type) -> Bool {
+    switch type {
+    case .structure(let defId):
+      return context.isTypeMutable(defId)
+    case .genericStruct(let templateDefId, _):
+      return currentScope.genericStructTemplate(defId: templateDefId)?.isMutable == true
+        || context.isTypeMutable(templateDefId)
+    case .traitObject:
+      return true
+    case .reference(let inner), .mutableReference(let inner):
+      if case .traitObject = inner {
+        return true
+      }
+      return false
+    default:
+      return false
+    }
+  }
+
   func adjustReceiverParameterType(
     paramName: String,
     resolvedType: Type,

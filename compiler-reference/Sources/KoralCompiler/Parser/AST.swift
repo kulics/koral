@@ -605,6 +605,10 @@ public enum ComparisonOperator {
   case greaterEqual
   case lessEqual
 }
+public enum IdentityOperator {
+  case equal
+  case notEqual
+}
 public enum BitwiseOperator {
   case and
   case or
@@ -705,6 +709,8 @@ public indirect enum ExpressionNode {
     left: ExpressionNode, operator: ArithmeticOperator, right: ExpressionNode, span: SourceSpan)
   case comparisonExpression(
     left: ExpressionNode, operator: ComparisonOperator, right: ExpressionNode, span: SourceSpan)
+  case identityExpression(
+    left: ExpressionNode, operator: IdentityOperator, right: ExpressionNode, span: SourceSpan)
   case comparisonChainExpression(
     operands: [ExpressionNode], operators: [ComparisonOperator], span: SourceSpan)
   case bitwiseExpression(
@@ -1115,6 +1121,8 @@ extension ExpressionNode {
     case .arithmeticExpression(_, _, _, let span):
       return span
     case .comparisonExpression(_, _, _, let span):
+      return span
+    case .identityExpression(_, _, _, let span):
       return span
     case .bitwiseExpression(_, _, _, let span):
       return span

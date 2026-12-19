@@ -515,7 +515,8 @@ extension Parser {
     switch token {
     case .plus, .minus, .multiply, .divide, .remainder,
          .ampersand, .pipe, .caret, .leftShift, .rightShift,
-         .equalEqual, .notEqual, .greater, .less, .greaterEqual, .lessEqual,
+         .equalEqual, .notEqual, .identityEqual, .identityNotEqual,
+         .greater, .less, .greaterEqual, .lessEqual,
          .range, .rangeLess, .lessRange, .lessRangeLess, .ellipsisLess, .lessEllipsis,
          .isKeyword, .asKeyword:
       return true
@@ -974,7 +975,8 @@ extension Parser {
   // MARK: - Comparison Expressions
 
   private func isEqualityComparisonToken(_ token: Token) -> Bool {
-    token === .equalEqual || token === .notEqual
+    token === .equalEqual || token === .notEqual ||
+      token === .identityEqual || token === .identityNotEqual
   }
 
   private func isOrderingComparisonToken(_ token: Token) -> Bool {
@@ -1019,12 +1021,17 @@ extension Parser {
       if isComparisonToken(currentToken) {
         throw comparisonChainError(at: currentSpan)
       }
+      let span = SourceSpan(start: left.span.start, end: right.span.end)
+      if op === .identityEqual || op === .identityNotEqual {
+        return .identityExpression(
+          left: left,
+          operator: tokenToIdentityOperator(op),
+          right: right,
+          span: span
+        )
+      }
       return .comparisonExpression(
-        left: left,
-        operator: tokenToComparisonOperator(op),
-        right: right,
-        span: SourceSpan(start: left.span.start, end: right.span.end)
-      )
+        left: left, operator: tokenToComparisonOperator(op), right: right, span: span)
     }
 
     let firstToken = currentToken
@@ -2308,6 +2315,14 @@ extension Parser {
     case .greaterEqual: return .greaterEqual
     case .lessEqual: return .lessEqual
     default: fatalError("Invalid comparison operator token")
+    }
+  }
+
+  private func tokenToIdentityOperator(_ token: Token) -> IdentityOperator {
+    switch token {
+    case .identityEqual: return .equal
+    case .identityNotEqual: return .notEqual
+    default: fatalError("Invalid identity operator token")
     }
   }
 }

@@ -321,3 +321,22 @@ prelude 是一条**显式绑定**（std 根模块的 public 符号——trait、
 步骤、闸门与计数的权威在 [`developer-guide.md`](developer-guide.md) 的
 `Verification Discipline`、`tests/README.md` 与 `scripts/verify.sh` 的运行输出，
 这里不维护第二份——也不记「当前多少绿」，那是快照，会过期。
+
+## 30. 引用身份运算符与 erased handle
+
+`===` / `!==` 是 AST/typed AST/MIR 的独立 identity node，不加入
+`ComparisonOperator` 的 Eq/Ord 路径。lexer/parser 只在 equality 层识别它们，
+formatter 保留空格与 chain 禁令；sema 的 closed helper 仅接受 concrete
+`type mutable` nominal 或 concrete trait object，TypeVar 直接拒绝。
+
+`__koral_TraitRef` 现在是 `{ptr, vtable, identity}`。`ptr` 只用于 concrete
+payload + destroy，`vtable` 只用于 dispatch，`identity` 才是用户身份：
+
+- trait object copy/move/call/return/Result replay 原样复制 `identity`；
+- mutable concrete conversion 从 managed handle 的 `.ptr` 取 token；
+- plain value conversion 每次生成独立 boxed payload，并以 box payload 作 token；
+- trait-to-trait/upcast 复制源 `identity`，不重新装箱。
+
+因此 `Result.Error` 的 Eq 不比较 message，也不依赖 concrete `Error` Eq；
+同一 handle 副本相等，分别构造相同文本不等。这个 ABI invariant 与 operator
+syntax 必须在两编译器的 C emit/test pin 中同时验证。

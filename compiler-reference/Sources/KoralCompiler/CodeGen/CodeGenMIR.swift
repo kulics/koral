@@ -1723,6 +1723,11 @@ final class MIRFunctionCodeEmitter {
         initExpr: codeGen.wrappingArithmeticInitExpr(op: op, left: left, right: right, type: resultType, locLiteral: locLiteral))
     case .comparison(let op):
       expression = codeGen.nextTempWithInit(cType: cType, initExpr: "\(left) \(codeGen.comparisonOpToC(op)) \(right)")
+    case .identity(let negated, let traitObject):
+      let identityOp = negated ? "!=" : "=="
+      let field = traitObject ? "identity" : "ptr"
+      expression = codeGen.nextTempWithInit(
+        cType: cType, initExpr: "\(left).\(field) \(identityOp) \(right).\(field)")
     case .logicalAnd:
       expression = codeGen.nextTempWithInit(cType: "_Bool", initExpr: "\(left) && \(right)")
     case .logicalOr:
@@ -2482,6 +2487,8 @@ final class MIRFunctionCodeEmitter {
         codeGen.appendToBuffer("\(expression).control = \(weakTemp).control;\n")
         codeGen.addIndent()
         codeGen.appendToBuffer("\(expression).vtable = \(valueEmission.expression).vtable;\n")
+        codeGen.addIndent()
+        codeGen.appendToBuffer("\(expression).identity = \(valueEmission.expression).identity;\n")
       default:
         // For managed nominals (type mutable / has Drop), wrap value as __koral_Ref
         let needsWrap = codeGen.usesManagedNominalRepresentation(valueType)
@@ -2514,6 +2521,8 @@ final class MIRFunctionCodeEmitter {
           codeGen.appendToBuffer("\(expression).data.Some.value.ptr = \(upgraded).ptr;\n")
           codeGen.addIndent()
           codeGen.appendToBuffer("\(expression).data.Some.value.vtable = \(valueEmission.expression).vtable;\n")
+          codeGen.addIndent()
+          codeGen.appendToBuffer("\(expression).data.Some.value.identity = \(valueEmission.expression).identity;\n")
         }
         codeGen.addIndent()
         codeGen.appendToBuffer("} else {\n")

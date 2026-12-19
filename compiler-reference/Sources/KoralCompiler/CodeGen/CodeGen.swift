@@ -2028,7 +2028,7 @@ public class CodeGen {
          .weakReference, .mutableWeakReference:
       return true
     default:
-      // Int/Float 全位模式有效；Closure 是三字；TraitRef 是两字；裸指针的 NULL 合法。
+      // Int/Float 全位模式有效；Closure / TraitRef 是三字；裸指针的 NULL 合法。
       return false
     }
   }

@@ -198,7 +198,12 @@ given MIRVerifier {
                 Result[Void].Ok({})
             },
             .Drop(place) then self.verify_place(function, place, local_ids, local_types),
-            .Retain(value) or .Release(value) then self.verify_value(function, value, local_ids, local_types),
+            .Retain(value) or .Release(value) then self.verify_value(
+                function,
+                value,
+                local_ids,
+                local_types,
+            ),
             .Evaluate(value) then self.verify_value(
                 function,
                 value,
@@ -589,8 +594,9 @@ given MIRVerifier {
             },
             .AllocBlock(cap, elem_type, result_type) then {
                 let _ = self.verify_value(function, cap, local_ids, local_types) or return;
-                if self.program.context.contains_generic_parameter(result_type)
-                    or self.program.context.contains_generic_parameter(elem_type) then {
+                if self.program.context.contains_generic_parameter(result_type) or self.program.context.contains_generic_parameter(
+                    elem_type,
+                ) then {
                     return self.fail(function, "intrinsic has unresolved generic type");
                 };
                 Result[Void].Ok({})
@@ -607,8 +613,7 @@ given MIRVerifier {
                 local_ids,
                 local_types,
             ),
-            .CopyMemory(dest, source, count) or .MoveMemory(dest, source, count)
-        or .CompareMemory(dest, source, count) then {
+            .CopyMemory(dest, source, count) or .MoveMemory(dest, source, count) or .CompareMemory(dest, source, count) then {
                 let _ = self.verify_value(function, dest, local_ids, local_types) or return;
                 let _ = self.verify_value(function, source, local_ids, local_types) or return;
                 let _ = self.verify_value(function, count, local_ids, local_types) or return;
@@ -701,7 +706,8 @@ given MIRVerifier {
                 );
             };
         };
-        if self.lookup_vtable(
+        let trait_object_source = conversion.concrete_type is .TraitObject(...) or conversion.concrete_type is .ReferenceType(.TraitObject(...)) or conversion.concrete_type is .MutableReferenceType(.TraitObject(...)) or conversion.concrete_type is .BorrowedReferenceType(.TraitObject(...)) or conversion.concrete_type is .MutableBorrowedReferenceType(.TraitObject(...));
+        if not trait_object_source and self.lookup_vtable(
             conversion.concrete_type,
             conversion.trait_def_id,
             conversion.trait_type_args,
@@ -951,7 +957,9 @@ given MIRVerifier {
                     CanonicalTraitRef(def_id_spelling(trait_def_id), trait_def_id, copied),
                 )
             },
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_reference_info(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_reference_info(
+                inner,
+            ),
             .MutableBorrowedReferenceType(inner) then self.trait_object_reference_info(
                 inner,
             ),
@@ -961,8 +969,9 @@ given MIRVerifier {
 
     private referenced_type(self, t: Type): Option[Type] = {
         return when t in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then Option[Type].Some(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then Option[Type].Some(
+                inner,
+            ),
             _ then Option[Type].None(),
         };
     };
@@ -977,9 +986,9 @@ given MIRVerifier {
         if left.count() != right.count() then {
             return false;
         };
-        return left.lazy().zip[Type, ListIterator[Type], List[Type]](
-            right,
-        ).all((pair) => pair.first == pair.second);
+        return left.lazy().zip[Type, ListIterator[Type], List[Type]](right).all(
+            (pair) => pair.first == pair.second,
+        );
     };
 
     /// Identity of a vtable: (trait DECLARATION, trait arguments, concrete
@@ -1035,7 +1044,9 @@ given MIRVerifier {
         when resolved in {
             .Some(t) then {
                 return when t in {
-                    .FunctionType(params, _, _) or .ForeignFunctionType(params, _) then Option[Int].Some(params.count()),
+                    .FunctionType(params, _, _) or .ForeignFunctionType(params, _) then Option[Int].Some(
+                        params.count(),
+                    ),
                     _ then Option[Int].None(),
                 };
             },
@@ -1070,11 +1081,7 @@ given MIRVerifier {
         };
     };
 
-    private mir_type_of_place(
-        self,
-        place: MIRPlace,
-        local_types: Dict[Int, Type],
-    ): Type = {
+    private mir_type_of_place(self, place: MIRPlace, local_types: Dict[Int, Type]): Type = {
         let _ = self;
         return when place in {
             .Local(local_id) then local_types.get(local_id.raw_value) or else Type.Unknown(
@@ -1087,11 +1094,7 @@ given MIRVerifier {
         };
     };
 
-    private mir_type_of_value(
-        self,
-        value: MIRValue,
-        local_types: Dict[Int, Type],
-    ): Type = {
+    private mir_type_of_value(self, value: MIRValue, local_types: Dict[Int, Type]): Type = {
         return when value in {
             .Operand(operand) then self.mir_type_of_operand(operand, local_types),
             .PlaceRead(place, _) then self.mir_type_of_place(place, local_types),
@@ -1122,12 +1125,7 @@ given MIRVerifier {
             ),
             .Cast(_, target_type, _) then target_type,
             .Intrinsic(node) then when node in {
-                .AllocMemory(_, result_type) or .AllocString(_, result_type)
-                or .AllocBlock(_, _, result_type) or .EmptyBlock(result_type)
-                or .EmptyWeakRef(result_type)
-                or .DowngradeRef(_, result_type) or .UpgradeRef(_, result_type)
-                or .TakeMemory(_, result_type) or .NullPtr(result_type)
-                or .TraitObjectDowncast(_, result_type) then result_type,
+                .AllocMemory(_, result_type) or .AllocString(_, result_type) or .AllocBlock(_, _, result_type) or .EmptyBlock(result_type) or .EmptyWeakRef(result_type) or .DowngradeRef(_, result_type) or .UpgradeRef(_, result_type) or .TakeMemory(_, result_type) or .NullPtr(result_type) or .TraitObjectDowncast(_, result_type) then result_type,
                 _ then Type.Unknown(),
             },
             .Lambda(lambda) then lambda.lambda_type,

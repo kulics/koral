@@ -753,6 +753,13 @@ extension Monomorphizer {
                 right: resolveTypesInExpression(right),
                 type: resolveParameterizedType(type)
             )
+        case .identityExpression(let left, let op, let right, let type):
+            return .identityExpression(
+                left: resolveTypesInExpression(left),
+                op: op,
+                right: resolveTypesInExpression(right),
+                type: resolveParameterizedType(type)
+            )
             
         case .andExpression(let left, let right, let type):
             return .andExpression(
@@ -1220,7 +1227,17 @@ extension Monomorphizer {
             let resolvedConcreteType = resolveParameterizedType(concreteType)
             let resolvedTraitTypeArgs = traitTypeArgs.map { resolveParameterizedType($0) }
             // Collect vtable request for non-generic code paths
-            if !context.containsGenericParameter(resolvedConcreteType) {
+            let traitObjectSource: Bool = {
+              switch resolvedConcreteType {
+              case .traitObject: return true
+              case .reference(let inner), .mutableReference(let inner),
+                .borrowedReference(let inner), .mutableBorrowedReference(let inner):
+                if case .traitObject = inner { return true }
+                return false
+              default: return false
+              }
+            }()
+            if !traitObjectSource && !context.containsGenericParameter(resolvedConcreteType) {
                 let traitRef = CanonicalTraitRef(traitName: traitName, traitDefId: traitDefId, traitTypeArgs: resolvedTraitTypeArgs)
                 vtableRequests.insert(VtableRequest(
                     concreteType: resolvedConcreteType,

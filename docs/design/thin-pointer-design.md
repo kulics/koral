@@ -91,11 +91,18 @@ struct Std_String  { struct Std_Bytes bytes;   // 句柄字（Bytes 块的 paylo
 struct __koral_TraitRef {
     void* ptr;             // payload 地址
     const void* vtable;    // 静态 vtable 实例
-};                          // 16 B
+    void* identity;        // erased handle identity
+};                          // 24 B
 ```
 
 vtable 是**每个（trait, 具体类型, 类型实参）一份静态结构体**，成员为函数指针，
 首成员是 `__koral_VTableHeader`（`destroy`）。
+
+`identity` 是与 payload equality 和 `vtable` 正交的稳定 erased-handle token：
+trait object copy、parameter/return、Result replay 原样复制它；同一个
+`type mutable` object 多次转换到同一 trait 时取该 managed payload ptr；
+plain `type` 每次值 boxing 取得独立 box payload token。`ptr` 仍只负责调用与
+析构，`vtable` 仍只负责派发，三者不可互换。
 
 ### 弱引用
 
@@ -197,12 +204,12 @@ release 减量同步**，形态照 Rust 的 `Arc` / `Weak`：
 |---|---|
 | `__koral_Control` | **8 B** |
 | 托管句柄 / `Ref` | **8 B** |
-| `__koral_TraitRef` | **16 B** |
+| `__koral_TraitRef` | **24 B** |
 | `String` 值 | **16 B**（`bytes` 句柄字 + `len` 字） |
 | `String` 字节块（`Bytes`） | **32 B + len + 1**（单块 `[Control | payload{len,cap,transient_depth} | bytes(len + 1)]`：`__koral_string_alloc` 把字节尾随在 payload 之后，一次分配；独立 transient 字段不占用完整 Int 容量位） |
 | `List` Block 头 | **32 B + elements** |
 | `Option[T]`，`T` = 单个可空指针字（托管句柄 / 弱句柄） | **8 B**（niche，无 tag） |
-| `Option[T]`，`T` = 其余（`Int`、值形 `String`、`TraitRef`、闭包……） | 保留显式 tag（如 `Option[Int]` = **16 B**） |
+| `Option[T]`，`T` = 其余（`Int`、值形 `String`、`TraitRef`、闭包……） | 保留显式 tag（布局随载荷增长；例如 `Option[Error]` = **32 B**） |
 
 句柄宽度沿「容器元素 → 结构体字段」传导：托管元素跟着句柄字走（`List[Managed]`），
 值形元素按值形展开（`List[String]` 的元素是句柄字 + `len` 字）。
@@ -275,7 +282,7 @@ existential 内联缓冲没有收益。
 | 静态对象 | immortal refcount | `strong_count = -1` 头 | ✅ |
 | weak | 侧表 / 头内 weak 计数 | `Control.weak_count` | ✅ |
 | 派发信息 | metadata / isa 在对象头 | **独立 vtable 字在 trait object 上** | ❌ 不用 |
-| existentials | 3 字内联缓冲 + value metadata + witness tables | `{ptr, vtable}` 两字 | ❌ 不用 |
+| existentials | 3 字内联缓冲 + value metadata + witness tables | `{ptr, vtable, identity}` 三字 | ❌ 不用 |
 | 小值免装箱 | value witness / 内联缓冲 | 不做（值源已在转换边界装箱，缓冲区只会装那个指针） | ❌ |
 
 ## 风险与未决
@@ -291,8 +298,9 @@ existential 内联缓冲没有收益。
 
 1. `dtor` 改成 vtable 索引 —— 头再省 4 B，但每个托管类型多一张表。
 2. 静态字面量按内容去重 —— 需要先量字面量数量。
-3. `Weak[Trait]`（`TraitWeakRef`，16 B）收到 1 字 —— 需要 vtable 另存，与「不用扁平布局」
-   的取向一致但要多一张侧表。
+3. `Weak[Trait]` 当前为 24B 的 `TraitWeakRef`，保留 control、vtable 与
+   identity，使成功 upgrade 精确重建原 erased handle；若要缩回 1 字，需以
+   侧表重建 vtable/identity。
 4. 小容器 / 指针打标（步骤 4c）。
 
 ## 实施

@@ -1,0 +1,33 @@
+// EXPECT-ERROR: Panic: task scope closed
+
+using "std/async" { ... };
+using "std/sync" { AtomicInt };
+using "std/time" { ... };
+
+let main(): Void = {
+    let attack = AtomicInt.new(0);
+    run_task_scope[Void](
+        (scope) => {
+            let _ = scope.spawn_concurrent(
+                () => {
+                    let _ = Task.parallel(
+                        () => {
+                            let _ = sleep(30ms);
+                            attack.store(1);
+                            let _ = scope.spawn_concurrent(() => {});
+                            attack.store(2);
+                        },
+                    ).spawn();
+                },
+            );
+            let _ = scope.spawn_concurrent(
+                () => {
+                    while attack.load() < 2 then {
+                        yield_thread();
+                    };
+                },
+            );
+            Result[Void].Ok({})
+        },
+    ).unwrap();
+};

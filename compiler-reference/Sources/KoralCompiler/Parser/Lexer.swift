@@ -43,6 +43,8 @@ public enum Token: CustomStringConvertible {
   case equal  // Equal sign '='
   case equalEqual  // Equals operator '=='
   case notEqual  // Not equals operator '!='
+  case identityEqual  // Reference identity operator '==='
+  case identityNotEqual  // Reference identity negation '!=='
   case greater  // Greater than operator '>'
   case less  // Less than operator '<'
   case greaterEqual  // Greater than or equal operator '>='
@@ -147,7 +149,8 @@ public enum Token: CustomStringConvertible {
       return true
     case (.plus, .plus), (.minus, .minus), (.multiply, .multiply), (.divide, .divide), (.remainder, .remainder):
       return true
-    case (.equal, .equal), (.equalEqual, .equalEqual), (.notEqual, .notEqual):
+    case (.equal, .equal), (.equalEqual, .equalEqual), (.notEqual, .notEqual),
+      (.identityEqual, .identityEqual), (.identityNotEqual, .identityNotEqual):
       return true
     case (.greater, .greater), (.less, .less), (.greaterEqual, .greaterEqual), (.lessEqual, .lessEqual):
       return true
@@ -245,6 +248,10 @@ public enum Token: CustomStringConvertible {
       return "=="
     case .notEqual:
       return "!="
+    case .identityEqual:
+      return "==="
+    case .identityNotEqual:
+      return "!=="
     case .greater:
       return ">"
     case .less:
@@ -1481,6 +1488,11 @@ public class Lexer {
     case "=":
       if let nextChar = getNextChar() {
         if nextChar == "=" {
+          let thirdChar = getNextChar()
+          if thirdChar == "=" {
+            return .identityEqual
+          }
+          if let thirdChar { unreadChar(thirdChar) }
           return .equalEqual
         }
         if nextChar == ">" {
@@ -1490,9 +1502,17 @@ public class Lexer {
       }
       return .equal
     case "!":
-      // `!` is unary bitwise NOT; followed by `=` it is the not-equal token.
+      // `!` is unary bitwise NOT; followed by `=` / `==` it is the
+      // value / identity not-equal token.
       if let nextChar = getNextChar() {
-        if nextChar == "=" { return .notEqual }
+        if nextChar == "=" {
+          let thirdChar = getNextChar()
+          if thirdChar == "=" {
+            return .identityNotEqual
+          }
+          if let thirdChar { unreadChar(thirdChar) }
+          return .notEqual
+        }
         unreadChar(nextChar)
       }
       return .bang

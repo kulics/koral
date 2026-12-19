@@ -481,6 +481,11 @@ echo "refcount protocol OK"
 "$WORK/block_sentinel_pin$EXE"
 echo "block sentinel pin OK"
 
+"$CLANG" -I std tests/runtime-cases/trait_identity_pin.c \
+  -o "$WORK/trait_identity_pin$EXE" -Wno-everything -O1 $WIN_STACK
+"$WORK/trait_identity_pin$EXE"
+echo "trait identity pin OK"
+
 # The non-atomic RC family of determinately non-sendable objects
 # (concurrency-design.md §RC 分流): same strong/weak protocol single-threaded
 # -- exactly-one-free, weak upgrade/downgrade, the destructor window (retain

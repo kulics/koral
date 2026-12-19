@@ -466,7 +466,17 @@ final class MIRVerifier {
     for argument in conversion.traitTypeArguments where context.containsGenericParameter(argument) {
       try fail(function, "trait object conversion has unresolved trait type argument \(context.getDebugName(argument))")
     }
-    guard traitVTableKeys.contains(conversion.vtableKey) else {
+    let traitObjectSource: Bool = {
+      switch conversion.concreteType {
+      case .traitObject: return true
+      case .reference(let inner), .mutableReference(let inner),
+        .borrowedReference(let inner), .mutableBorrowedReference(let inner):
+        if case .traitObject = inner { return true }
+        return false
+      default: return false
+      }
+    }()
+    if !traitObjectSource && !traitVTableKeys.contains(conversion.vtableKey) {
       try fail(function, "trait object conversion has no matching vtable \(render(conversion.vtableKey))")
     }
     guard let innerType = typeResolver.type(of: conversion.inner) else {

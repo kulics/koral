@@ -961,6 +961,18 @@ private final class MIRFunctionBuilder {
       return lowerBinary(left: left, right: right, type: type, operatorKind: .wrappingArithmetic(op), span: span)
     case .comparisonExpression(let left, let op, let right, let type):
       return lowerBinary(left: left, right: right, type: type, operatorKind: .comparison(op))
+    case .identityExpression(let left, let op, let right, let type):
+      let traitObject: Bool = {
+        switch left.type {
+        case .traitObject, .reference(.traitObject), .mutableReference(.traitObject):
+          return true
+        default:
+          return false
+        }
+      }()
+      return lowerBinary(
+        left: left, right: right, type: type,
+        operatorKind: .identity(negated: op == .notEqual, traitObject: traitObject))
     case .isExpression(let subject, let pattern, let type):
       return lowerPatternTest(subject: subject, pattern: pattern, negated: false, type: type)
     case .isNotExpression(let subject, let pattern, let type):

@@ -255,10 +255,34 @@ extension TypeChecker {
     guard let traitInfo = visibleTraitInfo(traitRef.traitName) else {
       return []
     }
+
     let substitution = traitTypeSubstitution(for: traitRef, selfType: selfType)
     return try traitInfo.superTraits.map {
       try resolveCanonicalTraitRef(from: $0, substitution: substitution)
     }
+  }
+
+  func canUpcastTraitObject(from source: Type, to target: Type) throws -> Bool {
+    guard case .traitObject(let sourceDefId, let sourceArgs, _) = peelReferenceWrappers(source),
+          case .traitObject(let targetDefId, let targetArgs, _) = peelReferenceWrappers(target)
+    else {
+      return false
+    }
+    var pending = [CanonicalTraitRef(
+      traitName: Type.spelling(sourceDefId),
+      traitDefId: sourceDefId,
+      traitTypeArgs: sourceArgs
+    )]
+    var seen: Set<String> = []
+    while let current = pending.popLast() {
+      guard seen.insert(current.cacheKey).inserted else { continue }
+      if current.traitDefId == targetDefId && current.traitTypeArgs == targetArgs {
+        return true
+      }
+      pending.append(contentsOf: try directParentTraitRefs(
+        for: current, selfType: source))
+    }
+    return false
   }
 
   func requirementSlots(for traitRef: CanonicalTraitRef, selfType: Type) throws -> [RequirementSlot] {

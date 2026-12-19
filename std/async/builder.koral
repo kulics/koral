@@ -71,7 +71,11 @@ given[T: sendable] Task[T] {
     /// Create a thread and return a Thread handle.
     /// Panics on failure.
     public spawn(self): Thread[T] =
-        self.spawn_internal(Option[CancellationState].None(), Option[() -> Void].None());
+        self.spawn_internal(
+            Option[CancellationState].None(),
+            Option[() -> Void].None(),
+            Option[() -> Void].None(),
+        );
 
     /// Create, wait, and return the task completion.
     public run(self): Result[T] = self.spawn().wait();
@@ -80,16 +84,19 @@ given[T: sendable] Task[T] {
     protected spawn_observed(
         self,
         parent: CancellationState,
+        on_start: () -> Void,
         on_done: () -> Void,
     ): Thread[T] =
         self.spawn_internal(
             Option[CancellationState].Some(parent),
+            Option[() -> Void].Some(on_start),
             Option[() -> Void].Some(on_done),
         );
 
     private spawn_internal(
         self,
         parent: Option[CancellationState],
+        on_start: Option[() -> Void],
         on_done: Option[() -> Void],
     ): Thread[T] = {
         let user_func = self.func;
@@ -108,6 +115,10 @@ given[T: sendable] Task[T] {
         let wrapped: () -> Void = () => {
             cancellation.bind();
             defer cancellation.unbind();
+            when on_start in {
+                .Some(notify) then notify(),
+                .None() then {},
+            };
             when task_name in {
                 .Some(name) then {
                     unsafe {

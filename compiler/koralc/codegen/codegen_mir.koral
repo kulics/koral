@@ -68,9 +68,7 @@ private let compute_non_owning_mir_locals(function: MIRFunction): Dict[Int, Bool
                         let already_all_non_owning = all_non_owning_by_local.get(
                             local_id.raw_value,
                         ) or else true;
-                        let target_type = when local_type_by_id.get(
-                            local_id.raw_value,
-                        ) in {
+                        let target_type = when local_type_by_id.get(local_id.raw_value) in {
                             .Some(t) then t,
                             .None() then Type.Unknown(),
                         };
@@ -290,7 +288,6 @@ private let mir_walk_intrinsic_uses(
             active_scopes,
         ),
         .EmptyBlock(_) or .EmptyWeakRef(_) then {},
-
         .DeallocMemory(pointer) then mir_walk_value_uses(
             shared_use_scope_by_local,
             first_use_block_by_local,
@@ -301,8 +298,7 @@ private let mir_walk_intrinsic_uses(
             block,
             active_scopes,
         ),
-        .CopyMemory(dest, source, count) or .MoveMemory(dest, source, count)
-        or .CompareMemory(dest, source, count) then {
+        .CopyMemory(dest, source, count) or .MoveMemory(dest, source, count) or .CompareMemory(dest, source, count) then {
             mir_walk_value_uses(
                 shared_use_scope_by_local,
                 first_use_block_by_local,
@@ -334,8 +330,7 @@ private let mir_walk_intrinsic_uses(
                 active_scopes,
             );
         },
-        .DowngradeRef(value, _) or .UpgradeRef(value, _) or .TraitObjectMatches(value, _, _, _, _)
-        or .TraitObjectDowncast(value, _) then mir_walk_value_uses(
+        .DowngradeRef(value, _) or .UpgradeRef(value, _) or .TraitObjectMatches(value, _, _, _, _) or .TraitObjectDowncast(value, _) then mir_walk_value_uses(
             shared_use_scope_by_local,
             first_use_block_by_local,
             multiple_use_blocks_by_local,
@@ -925,7 +920,9 @@ given MIRFunctionCodeEmitter {
             self.function.return_type,
         ) then {
             self.codegen.add_indent();
-            self.codegen.buffer.push_string(self.codegen.c_type_name(self.function.return_type));
+            self.codegen.buffer.push_string(
+                self.codegen.c_type_name(self.function.return_type),
+            );
             self.codegen.buffer.push_string(" __mir_return_value;\n");
         };
     };
@@ -991,7 +988,11 @@ given MIRFunctionCodeEmitter {
             .Assign(place, value) then self.emit_assign(place, value),
             .AtomicLoad(target, place) then self.emit_atomic_load(target, place),
             .AtomicStore(place, value) then self.emit_atomic_store(place, value),
-            .Exchange(place, old_target, value) then self.emit_exchange(place, old_target, value),
+            .Exchange(place, old_target, value) then self.emit_exchange(
+                place,
+                old_target,
+                value,
+            ),
             .Drop(place) then self.emit_drop(place),
             .Retain(value) then self.emit_retain(value),
             .Release(value) then self.emit_release(value),
@@ -1238,7 +1239,9 @@ given MIRFunctionCodeEmitter {
     is_deref_place(self, place: MIRPlace): Bool = {
         return when place in {
             .Deref(_, _) then true,
-            .Field(base, _) or .EnumPayload(base, _, _, _, _) then self.is_deref_place(base),
+            .Field(base, _) or .EnumPayload(base, _, _, _, _) then self.is_deref_place(
+                base,
+            ),
             .Local(_) or .Global(_) or .PointerElement(_, _) then false,
         };
     };
@@ -1285,14 +1288,18 @@ given MIRFunctionCodeEmitter {
                 self.codegen.buffer.push_string("if (((");
                 self.codegen.buffer.push_string(emission.expression);
                 self.codegen.buffer.push_string(").control)) { ");
-                self.codegen.buffer.push_string(self.codegen.rc_weak_retain_fn(value_type));
+                self.codegen.buffer.push_string(
+                    self.codegen.rc_weak_retain_fn(value_type),
+                );
                 self.codegen.buffer.push_string("(((");
                 self.codegen.buffer.push_string(emission.expression);
                 self.codegen.buffer.push_string(").control)); }\n");
             },
             .FunctionType(...) then {
                 self.codegen.add_indent();
-                self.codegen.buffer.push_string(self.codegen.rc_closure_retain_fn(value_type));
+                self.codegen.buffer.push_string(
+                    self.codegen.rc_closure_retain_fn(value_type),
+                );
                 self.codegen.buffer.push_string("(");
                 self.codegen.buffer.push_string(emission.expression);
                 self.codegen.buffer.push_string(");\n");
@@ -1358,7 +1365,9 @@ given MIRFunctionCodeEmitter {
             },
             .GlobalLock(def_id) then {
                 let name = when self.codegen.context.get_symbol(def_id) in {
-                    .Some(symbol) then self.codegen.c_identifier_for_symbol_value(symbol),
+                    .Some(symbol) then self.codegen.c_identifier_for_symbol_value(
+                        symbol,
+                    ),
                     .None() then self.codegen.c_identifier_opt(def_id) or else self.codegen.sanitize_codegen_identifier(
                         self.context_name(def_id),
                     ),
@@ -1367,7 +1376,9 @@ given MIRFunctionCodeEmitter {
             },
         };
         self.codegen.add_indent();
-        self.codegen.buffer.push_string("\(lock_fn)((struct __koral_Lock*)\(lock_expr));\n");
+        self.codegen.buffer.push_string(
+            "\(lock_fn)((struct __koral_Lock*)\(lock_expr));\n",
+        );
     };
 
     emit_scope_cleanup(self, scope: MIRScopeID): Void = {
@@ -1585,7 +1596,11 @@ given MIRFunctionCodeEmitter {
                 allocation,
             ),
             .Pointer(place) then self.emit_pointer(place),
-            .Cast(operand, target_type, cast_span) then self.emit_cast_operand(operand, target_type, cast_span),
+            .Cast(operand, target_type, cast_span) then self.emit_cast_operand(
+                operand,
+                target_type,
+                cast_span,
+            ),
             .Intrinsic(node) then self.emit_intrinsic(node),
             .Lambda(lambda) then self.emit_lambda(lambda),
         };
@@ -1610,9 +1625,8 @@ given MIRFunctionCodeEmitter {
         return when operand in {
             .Local(local) then {
                 when self.local_info(local) in {
-                    .Some(info) then if self.codegen.c_type_name(info.local_type) == "void"
-                        then "0"
-                        else self.local_name(local),
+                    .Some(info) then if self.codegen.c_type_name(info.local_type) == "void" then "0"
+                    else self.local_name(local),
                     .None() then self.local_name(local),
                 }
             },
@@ -1726,15 +1740,25 @@ given MIRFunctionCodeEmitter {
             },
             .WrappingArithmetic(op) then self.codegen.next_temp_with_init(
                 c_type,
-                self.codegen.wrapping_arithmetic_init_expr(op, left, right, result_type, self.codegen.panic_loc_string(
-                    operation.span,
-                )),
+                self.codegen.wrapping_arithmetic_init_expr(
+                    op,
+                    left,
+                    right,
+                    result_type,
+                    self.codegen.panic_loc_string(operation.span),
+                ),
             ),
             .Comparison(op) then self.codegen.next_temp_with_infix_init(
                 c_type,
                 left,
                 self.codegen.comparison_op_to_c(op),
                 right,
+            ),
+            .Identity(negated, trait_object) then self.codegen.next_temp_with_infix_init(
+                c_type,
+                left + if trait_object then ".identity" else ".ptr",
+                if negated then "!=" else "==",
+                right + if trait_object then ".identity" else ".ptr",
             ),
             .LogicalAnd() then self.codegen.next_temp_with_infix_init(
                 "_Bool",
@@ -1912,9 +1936,8 @@ given MIRFunctionCodeEmitter {
                     );
                 };
                 if call.arguments.count() == 1 then {
-                    let ownership = if has_ownerships then call.argument_ownerships[
-                        0
-                    ] else MIROwnershipUse.Move();
+                    let ownership = if has_ownerships then call.argument_ownerships[0]
+                    else MIROwnershipUse.Move();
                     let emission = self.emit_direct_call_argument(
                         call.arguments[0],
                         ownership,
@@ -1932,8 +1955,9 @@ given MIRFunctionCodeEmitter {
                     ) or else Type.Unknown();
                     let needs_wrap = is_borrowed_reference_like_type(
                         expected_param_type,
-                    ) and not is_reference_like_type(arg_type)
-                        and not is_borrowed_reference_like_type(arg_type);
+                    ) and not is_reference_like_type(arg_type) and not is_borrowed_reference_like_type(
+                        arg_type,
+                    );
                     let final_emission = if needs_wrap then self.wrap_value_as_stack_borrow(
                         emission.expression,
                         arg_type,
@@ -1982,9 +2006,7 @@ given MIRFunctionCodeEmitter {
                     );
                     // Auto-wrap borrowed reference parameters.
                     let mutable first_type = self.type_of_value(call.arguments[0]);
-                    let mutable second_type = self.type_of_value(
-                        call.arguments[1],
-                    );
+                    let mutable second_type = self.type_of_value(call.arguments[1]);
                     let first_expected = self.codegen.function_type_param_type(
                         function_type,
                         0,
@@ -1995,9 +2017,7 @@ given MIRFunctionCodeEmitter {
                     ) or else Type.Unknown();
                     let first = if is_borrowed_reference_like_type(first_expected) and not is_reference_like_type(
                         first_type,
-                    ) and not is_borrowed_reference_like_type(
-                        first_type,
-                    ) then self.wrap_value_as_stack_borrow(
+                    ) and not is_borrowed_reference_like_type(first_type) then self.wrap_value_as_stack_borrow(
                         first_emission.expression,
                         first_type,
                         first_expected,
@@ -2009,9 +2029,7 @@ given MIRFunctionCodeEmitter {
                     );
                     let second = if is_borrowed_reference_like_type(second_expected) and not is_reference_like_type(
                         second_type,
-                    ) and not is_borrowed_reference_like_type(
-                        second_type,
-                    ) then self.wrap_value_as_stack_borrow(
+                    ) and not is_borrowed_reference_like_type(second_type) then self.wrap_value_as_stack_borrow(
                         second_emission.expression,
                         second_type,
                         second_expected,
@@ -2115,10 +2133,12 @@ given MIRFunctionCodeEmitter {
             let mutable arg_type = self.type_of_value(arg);
             let needs_wrap = arg_i < fn_param_types.count() and is_borrowed_reference_like_type(
                 fn_param_types[arg_i],
-            ) and not is_reference_like_type(arg_type)
-                and not is_borrowed_reference_like_type(arg_type);
-            let erase_void_argument = arg_i < fn_param_types.count()
-                and self.codegen.c_type_name(fn_param_types[arg_i]) == "void";
+            ) and not is_reference_like_type(arg_type) and not is_borrowed_reference_like_type(
+                arg_type,
+            );
+            let erase_void_argument = arg_i < fn_param_types.count() and self.codegen.c_type_name(
+                fn_param_types[arg_i],
+            ) == "void";
             if needs_wrap then {
                 let wrapped = self.wrap_value_as_stack_borrow(
                     emission.expression,
@@ -2175,11 +2195,9 @@ given MIRFunctionCodeEmitter {
                 }
             },
         };
-        for pair in ownerships.lazy().zip[
-            MIRValue,
-            ListIterator[MIRValue],
-            List[MIRValue],
-        ](call.arguments) then {
+        for pair in ownerships.lazy().zip[MIRValue, ListIterator[MIRValue], List[MIRValue]](
+            call.arguments,
+        ) then {
             let ownership = pair.first;
             if ownership is .Move() or is .Take() then {
                 self.consume_moved_source(pair.second);
@@ -2188,7 +2206,10 @@ given MIRFunctionCodeEmitter {
         for pair in emissions.lazy().enumerate() then {
             self.emit_residual_cleanups(
                 pair.second,
-                self.call_arg_consumed(ownerships[pair.first], call.arguments[pair.first]),
+                self.call_arg_consumed(
+                    ownerships[pair.first],
+                    call.arguments[pair.first],
+                ),
             );
         };
         return MIRValueEmission(
@@ -2205,8 +2226,9 @@ given MIRFunctionCodeEmitter {
                 self.codegen.context.is_struct_mutable(def_id)
             },
             .GenericStruct(template_def_id, _) or .GenericEnum(template_def_id, _) then {
-                template_def_id.is_valid()
-                    and self.codegen.context.is_struct_mutable(template_def_id)
+                template_def_id.is_valid() and self.codegen.context.is_struct_mutable(
+                    template_def_id,
+                )
             },
             _ then false,
         };
@@ -2245,8 +2267,9 @@ given MIRFunctionCodeEmitter {
                 },
                 .Field(base, _) or .EnumPayload(base, _, _, _, _) then {
                     let container_t = self.type_of_place(base);
-                    if is_reference_like_type(container_t)
-                        or self.type_is_mutable_nominal(container_t) then {
+                    if is_reference_like_type(container_t) or self.type_is_mutable_nominal(
+                        container_t,
+                    ) then {
                         return false;
                     };
                     current = base;
@@ -2293,8 +2316,7 @@ given MIRFunctionCodeEmitter {
     private consume_designated_local(self, local_id: MIRLocalID): Bool = {
         return when self.move_designations.get(local_id.raw_value) in {
             .Some(site) then {
-                if site.block_index == self.current_block_index
-                    and site.statement_index == self.current_statement_index then {
+                if site.block_index == self.current_block_index and site.statement_index == self.current_statement_index then {
                     self.set_init_flag(local_id, false);
                     true
                 } else {
@@ -2311,8 +2333,7 @@ given MIRFunctionCodeEmitter {
     consume_alias_binding(self, place: MIRPlace, value: MIRValue): Bool = {
         return when place in {
             .Local(local_id) then {
-                if self.alias_locals.get(local_id.raw_value) is .Some(_)
-                    and value is .PlaceRead(...) then {
+                if self.alias_locals.get(local_id.raw_value) is .Some(_) and value is .PlaceRead(...) then {
                     true
                 } else {
                     false
@@ -2409,8 +2430,9 @@ given MIRFunctionCodeEmitter {
                 // （borrowed_param_projection_alias_drop_timing 钉住的面）。
                 let emission = when value in {
                     .PlaceRead(place, _) then {
-                        let stable = view_result or callee_pure
-                            or self.borrowed_place_is_stable(place);
+                        let stable = view_result or callee_pure or self.borrowed_place_is_stable(
+                            place,
+                        );
                         if not stable and self.codegen.needs_drop(value_type) then {
                             self.emit_place_read(place, MIROwnershipUse.Copy(), false)
                         } else {
@@ -2777,11 +2799,9 @@ given MIRFunctionCodeEmitter {
                         );
                     };
                     let payload_expr = "((struct \(payload_type)*)\(expression).ptr)";
-                    for pair in aggregate.fields.lazy().zip[
-                        StructField,
-                        ListIterator[StructField],
-                        List[StructField],
-                    ](fields) then {
+                    for pair in aggregate.fields.lazy().zip[StructField, ListIterator[StructField], List[StructField]](
+                        fields,
+                    ) then {
                         let value = pair.first;
                         let member = pair.second;
                         let emission = self.emit_field_source_value(value);
@@ -2855,11 +2875,9 @@ given MIRFunctionCodeEmitter {
             // ARC 流量。**门禁**：类型带用户 Drop 时每个值欠一次析构副作用，
             // 静态化会吞掉它，这种情况照旧 malloc（钉子：
             // empty_case_with_drop_runs_destructor）。
-            if self.enum_case_is_fieldless(case_info.second)
-                and not self.codegen.user_defined_drop_for_type_name(
-                    self.codegen.user_defined_drop_type_key(construction.enum_type),
-                ).is_some()
-            then {
+            if self.enum_case_is_fieldless(case_info.second) and not self.codegen.user_defined_drop_for_type_name(
+                self.codegen.user_defined_drop_type_key(construction.enum_type),
+            ).is_some() then {
                 // niche 布局下空 case 的载荷就是零值（空位模式恒为 NULL），
                 // 因此初始化器**省略载荷**、靠聚合零填充 —— 不能写 { 0 }：
                 // union 首成员可能是空 struct，`{ 0 }` 会报
@@ -3021,9 +3039,7 @@ given MIRFunctionCodeEmitter {
             member_op = "->";
         } else {
             when self.type_of_value(tag.subject) in {
-                .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-                or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-                or .MutableWeakReferenceType(inner) then {
+                .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
                     base_expr = "(*(\(self.codegen.c_type_name(inner))*)\(subject.expression).ptr)";
                 },
                 _ then {},
@@ -3106,7 +3122,9 @@ given MIRFunctionCodeEmitter {
             .TraitObject(trait_def_id, _, _) then Option[String].Some(
                 def_id_spelling(trait_def_id),
             ),
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_target_name(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_target_name(
+                inner,
+            ),
             .MutableBorrowedReferenceType(inner) then self.trait_object_target_name(
                 inner,
             ),
@@ -3117,7 +3135,9 @@ given MIRFunctionCodeEmitter {
     trait_object_target_def_id(self, t: Type): Option[DefId] = {
         return when t in {
             .TraitObject(trait_def_id, _, _) then Option[DefId].Some(trait_def_id),
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_target_def_id(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_target_def_id(
+                inner,
+            ),
             .MutableBorrowedReferenceType(inner) then self.trait_object_target_def_id(
                 inner,
             ),
@@ -3128,7 +3148,9 @@ given MIRFunctionCodeEmitter {
     trait_object_target_type_args(self, t: Type): List[Type] = {
         return when t in {
             .TraitObject(_, args, _) then args,
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_target_type_args(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.trait_object_target_type_args(
+                inner,
+            ),
             .MutableBorrowedReferenceType(inner) then self.trait_object_target_type_args(
                 inner,
             ),
@@ -3139,13 +3161,14 @@ given MIRFunctionCodeEmitter {
     trait_object_source_concrete_type(self, t: Type): Option[Type] = {
         let _ = self;
         return when t in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then if inner is .TraitObject(...) then Option[Type].None(
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then if inner is .TraitObject(...) then Option[Type].None(
             ) else Option[Type].Some(inner),
             // In the simplified type system, concrete types can be directly
             // assigned to trait object fields without going through references.
             .StructureType(_) then Option[Type].Some(t),
-            .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then Option[Type].Some(t),
+            .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then Option[Type].Some(
+                t,
+            ),
             _ then Option[Type].None(),
         };
     };
@@ -3240,7 +3263,7 @@ given MIRFunctionCodeEmitter {
             // 内存（2026-11-14 与种子对照破案；Borrow 标签按 Copy 转移，
             // 语义上没有 +0 的 vtable 实参槽）。
             let transfer = if ownership is .Borrow() then MIROwnershipUse.Copy()
-                else ownership;
+            else ownership;
             let emission = self.emit_direct_call_argument(
                 pair.second,
                 transfer,
@@ -3463,7 +3486,11 @@ given MIRFunctionCodeEmitter {
     ): MIRValueEmission = {
         let mutable result_type = self.type_of_ref(place, kind);
         return when allocation in {
-            .HeapOwned() or .HeapOwnedMove() then self.emit_heap_reference(place, result_type, allocation),
+            .HeapOwned() or .HeapOwnedMove() then self.emit_heap_reference(
+                place,
+                result_type,
+                allocation,
+            ),
             .StackBorrow() then self.emit_borrowed_reference(place, result_type),
         };
     };
@@ -3476,9 +3503,7 @@ given MIRFunctionCodeEmitter {
             .Some(info) then info.family is .WeakReference(),
             _ then false,
         };
-        if result_is_weak and is_borrowed_reference_like_type(
-            self.type_of_place(place),
-        ) then {
+        if result_is_weak and is_borrowed_reference_like_type(self.type_of_place(place)) then {
             let weak_access = self.emit_place_access(place);
             let weak_result = self.codegen.next_temp_with_decl(
                 self.codegen.c_type_name(result_type),
@@ -3670,8 +3695,7 @@ given MIRFunctionCodeEmitter {
     is_signed_int_cast_target_type(self, t: Type): Bool = {
         let _ = self;
         return when t in {
-            .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .IntType() or .WrappingInt8Type()
-            or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingIntType() then true,
+            .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .IntType() or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingIntType() then true,
             _ then false,
         };
     };
@@ -3679,9 +3703,7 @@ given MIRFunctionCodeEmitter {
     is_unsigned_int_cast_target_type(self, t: Type): Bool = {
         let _ = self;
         return when t in {
-            .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .UIntType()
-            or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type() or .WrappingUInt64Type()
-            or .WrappingUIntType() then true,
+            .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .UIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type() or .WrappingUInt64Type() or .WrappingUIntType() then true,
             _ then false,
         };
     };
@@ -3742,8 +3764,12 @@ given MIRFunctionCodeEmitter {
     float_trunc_range_condition(self, t: Type, value: String): Option[String] = {
         let _ = self;
         return when t in {
-            .Int8Type() then Option[String].Some("\(value) > -129.0 && \(value) < 128.0"),
-            .Int16Type() then Option[String].Some("\(value) > -32769.0 && \(value) < 32768.0"),
+            .Int8Type() then Option[String].Some(
+                "\(value) > -129.0 && \(value) < 128.0",
+            ),
+            .Int16Type() then Option[String].Some(
+                "\(value) > -32769.0 && \(value) < 32768.0",
+            ),
             .Int32Type() then Option[String].Some(
                 "\(value) > -2147483649.0 && \(value) < 2147483648.0",
             ),
@@ -3751,8 +3777,12 @@ given MIRFunctionCodeEmitter {
                 "\(value) >= -9223372036854775808.0 && \(value) < 9223372036854775808.0",
             ),
             .UInt8Type() then Option[String].Some("\(value) > -1.0 && \(value) < 256.0"),
-            .UInt16Type() then Option[String].Some("\(value) > -1.0 && \(value) < 65536.0"),
-            .UInt32Type() then Option[String].Some("\(value) > -1.0 && \(value) < 4294967296.0"),
+            .UInt16Type() then Option[String].Some(
+                "\(value) > -1.0 && \(value) < 65536.0",
+            ),
+            .UInt32Type() then Option[String].Some(
+                "\(value) > -1.0 && \(value) < 4294967296.0",
+            ),
             .UInt64Type() or .UIntType() then Option[String].Some(
                 "\(value) > -1.0 && \(value) < 18446744073709551616.0",
             ),
@@ -3764,14 +3794,17 @@ given MIRFunctionCodeEmitter {
     is_wrapping_int_cast_target_type(self, t: Type): Bool = {
         let _ = self;
         return when t in {
-            .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type()
-            or .WrappingInt64Type() or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type()
-            or .WrappingUInt32Type() or .WrappingUInt64Type() then true,
+            .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type() or .WrappingUInt64Type() then true,
             _ then false,
         };
     };
 
-    emit_cast_operand(self, operand: MIROperand, target_type: Type, span: SourceSpan): MIRValueEmission = {
+    emit_cast_operand(
+        self,
+        operand: MIROperand,
+        target_type: Type,
+        span: SourceSpan,
+    ): MIRValueEmission = {
         let loc_literal = self.codegen.panic_loc_literal(span);
         let source = self.emit_operand_value(operand);
         let mutable source_type = self.type_of_operand(operand);
@@ -3825,8 +3858,7 @@ given MIRFunctionCodeEmitter {
                 target_c_type,
                 "(\(target_c_type))\(float_value)",
             )
-        }
-        else if self.is_int_cast_source_type(source_type) and (self.is_signed_int_cast_target_type(
+        } else if self.is_int_cast_source_type(source_type) and (self.is_signed_int_cast_target_type(
             target_type,
         ) or self.is_unsigned_int_cast_target_type(target_type)) then {
             let source_c_type = self.codegen.c_type_name(source_type);
@@ -3847,8 +3879,9 @@ given MIRFunctionCodeEmitter {
                 loc_literal,
             );
             converted
-        } else if self.codegen.is_nominal_struct_type(target_type)
-            and self.codegen.is_nominal_struct_type(source_type) then {
+        } else if self.codegen.is_nominal_struct_type(target_type) and self.codegen.is_nominal_struct_type(
+            source_type,
+        ) then {
             // 同布局名义族的强制转（slice-design 的 `[]mutable T` → `[]T` 收窄）：
             // C 不允许结构体值转换；语义 = 位拷 + 目标拷贝语义（retain 托管
             // 字段）——借目标拷贝函数传指针强转（布局相同）。
@@ -3955,10 +3988,7 @@ given MIRFunctionCodeEmitter {
             .CompareMemory(a, b, count) then self.emit_memory_compare(a, b, count),
             .EmptyWeakRef(result_type) then {
                 let c_type = self.codegen.c_type_name(result_type);
-                let result = self.codegen.next_temp_with_init(
-                    c_type,
-                    "(\(c_type)){0}",
-                );
+                let result = self.codegen.next_temp_with_init(c_type, "(\(c_type)){0}");
                 MIRValueEmission(
                     result,
                     self.cleanup_for_temporary_result(result, result_type),
@@ -4061,9 +4091,7 @@ given MIRFunctionCodeEmitter {
                 // （清 init flag、store 走 move），省掉一对 retain/release：
                 // push 的 value 形参、push_list 的元素中转量都在这里省下。
                 let liveness_moved = self.consume_last_use_source(value);
-                let transferred = liveness_moved
-                    or self.source_is_consumed(value)
-                    or is_owned_temp;
+                let transferred = liveness_moved or self.source_is_consumed(value) or is_owned_temp;
                 let dest = "*(\(self.codegen.c_type_name(element_type))*)\(p.expression)";
                 if transferred then {
                     self.codegen.append_copy_or_move_assignment(
@@ -4073,11 +4101,7 @@ given MIRFunctionCodeEmitter {
                         false,
                     );
                 } else {
-                    self.codegen.append_copy_assignment(
-                        element_type,
-                        v.expression,
-                        dest,
-                    );
+                    self.codegen.append_copy_assignment(element_type, v.expression, dest);
                 };
                 self.consume_moved_source(value);
                 self.emit_cleanup(p.cleanup);
@@ -4219,7 +4243,10 @@ given MIRFunctionCodeEmitter {
         let lambda_name = self.next_lambda_name();
         // Extract function parameters and return type from lambda_type
         let (function_params, return_type) = when lambda.lambda_type in {
-            .FunctionType(params, ret, _) or .ForeignFunctionType(params, ret) then Pair(params, ret),
+            .FunctionType(params, ret, _) or .ForeignFunctionType(params, ret) then Pair(
+                params,
+                ret,
+            ),
             _ then Pair(List[FunctionParamEntry].new(), Type.VoidType()),
         };
 
@@ -4532,9 +4559,7 @@ given MIRFunctionCodeEmitter {
                     let payload_type = self.codegen.managed_payload_type_name(base_type);
                     path = "((struct \(payload_type)*)\(base_access.path).ptr)->\(field_name)";
                 } else when base_type in {
-                    .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-                    or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-                    or .MutableWeakReferenceType(inner) then {
+                    .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
                         path = "(*(\(self.codegen.c_type_name(inner))*)\(base_access.path).ptr).\(field_name)";
                     },
                     .PointerType(pointee) or .MutablePointerType(pointee) then {
@@ -4584,16 +4609,11 @@ given MIRFunctionCodeEmitter {
                             .None() then {
                                 let mutable path = StringBuilder.new();
                                 path.push_string("(*(");
-                                path.push_string(
-                                    self.codegen.c_type_name(pointee),
-                                );
+                                path.push_string(self.codegen.c_type_name(pointee));
                                 path.push_string("*)");
                                 path.push_string(base_emission.expression);
                                 path.push_string(".ptr)");
-                                MIRPlaceAccess(
-                                    path.to_string(),
-                                    base_emission.cleanup,
-                                )
+                                MIRPlaceAccess(path.to_string(), base_emission.cleanup)
                             },
                         }
                     },
@@ -4686,14 +4706,13 @@ given MIRFunctionCodeEmitter {
 
     type_of_intrinsic(self, node: MIRIntrinsic): Type = {
         return when node in {
-            .AllocMemory(_, result_type) or .AllocString(_, result_type)
-            or .EmptyWeakRef(result_type) or .DowngradeRef(_, result_type)
-            or .UpgradeRef(_, result_type) then result_type,
+            .AllocMemory(_, result_type) or .AllocString(_, result_type) or .EmptyWeakRef(result_type) or .DowngradeRef(_, result_type) or .UpgradeRef(_, result_type) then result_type,
             .CompareMemory(_, _, _) then Type.IntType(),
             .TraitObjectMatches(_, _, _, _, _) then Type.BoolType(),
             .TraitObjectDowncast(_, result_type) or .TakeMemory(_, result_type) or .NullPtr(result_type) then result_type,
             .FixedArrayLiteral(result_type, _) then result_type,
-            .SpawnParallel(_, _, _, _) or .SpawnConcurrent(_, _, _, _) then Type.Int32Type(),
+            .SpawnParallel(_, _, _, _) or .SpawnConcurrent(_, _, _, _) then Type.Int32Type(
+            ),
             _ then Type.VoidType(),
         };
     };
@@ -4743,7 +4762,9 @@ given MIRFunctionCodeEmitter {
     root_local_of_place(self, place: MIRPlace): Option[MIRLocalID] = {
         return when place in {
             .Local(local) then Option[MIRLocalID].Some(local),
-            .Field(base, _) or .EnumPayload(base, _, _, _, _) then self.root_local_of_place(base),
+            .Field(base, _) or .EnumPayload(base, _, _, _, _) then self.root_local_of_place(
+                base,
+            ),
             _ then Option[MIRLocalID].None(),
         };
     };
@@ -4789,14 +4810,16 @@ given MIRFunctionCodeEmitter {
     source_is_consumed(self, value: MIRValue): Bool = {
         return when value in {
             .Operand(.Local(local)) then self.init_flag(local) is .Some(_),
-            .PlaceRead(place, ownership) then ownership is .Move()
-                and self.place_is_consumable(place),
+            .PlaceRead(place, ownership) then ownership is .Move() and self.place_is_consumable(
+                place,
+            ),
             .Cast(operand, target_type, _) then self.cast_source_is_consumed(
                 operand,
                 target_type,
             ),
-            .Ref(place, _, allocation) then allocation is .HeapOwnedMove()
-                and self.place_is_consumable(place),
+            .Ref(place, _, allocation) then allocation is .HeapOwnedMove() and self.place_is_consumable(
+                place,
+            ),
             _ then false,
         };
     };
@@ -5103,6 +5126,11 @@ given MIRFunctionCodeEmitter {
         self.codegen.buffer.push_string(".vtable = ");
         self.codegen.buffer.push_string(emission.expression);
         self.codegen.buffer.push_string(".vtable;\n");
+        self.codegen.add_indent();
+        self.codegen.buffer.push_string(result);
+        self.codegen.buffer.push_string(".identity = ");
+        self.codegen.buffer.push_string(emission.expression);
+        self.codegen.buffer.push_string(".identity;\n");
         self.emit_cleanup(emission.cleanup);
         return MIRValueEmission(
             result,
@@ -5164,6 +5192,11 @@ given MIRFunctionCodeEmitter {
             self.codegen.buffer.push_string(".data.Some.value.vtable = ");
             self.codegen.buffer.push_string(emission.expression);
             self.codegen.buffer.push_string(".vtable;\n");
+            self.codegen.add_indent();
+            self.codegen.buffer.push_string(result);
+            self.codegen.buffer.push_string(".data.Some.value.identity = ");
+            self.codegen.buffer.push_string(emission.expression);
+            self.codegen.buffer.push_string(".identity;\n");
             self.codegen.pop_indent_level();
             self.codegen.add_indent();
             self.codegen.buffer.push_string("} else {\n");
@@ -5678,9 +5711,9 @@ given CodeGen {
             return Option[Type].None();
         };
         return when first_param.param_type in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-            or .MutableWeakReferenceType(inner) then Option[Type].Some(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then Option[Type].Some(
+                inner,
+            ),
             _ then Option[Type].Some(first_param.param_type),
         };
     };

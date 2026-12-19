@@ -1,7 +1,9 @@
 given TypeChecker {
 
     should_use_trait_placeholder_for_eq_ord_receiver(self, receiver_type: Type): Bool = {
-        return receiver_type is .GenericParameter(_) or type_is_tracked_handle(receiver_type);
+        return receiver_type is .GenericParameter(_) or type_is_tracked_handle(
+            receiver_type,
+        );
     };
 
     method_symbol_matches_binary_call(
@@ -156,10 +158,7 @@ given TypeChecker {
                     self.require_unsafe_operation(expr, unsafe_deref_message);
                 };
                 let inner_t = when typed_inner.expr_type in {
-                    .MutableReferenceType(inner_ref) or .ReferenceType(inner_ref)
-                    or .MutableBorrowedReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-                    or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref)
-                    or .MutablePointerType(inner_ref) or .PointerType(inner_ref) then inner_ref,
+                    .MutableReferenceType(inner_ref) or .ReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) or .MutablePointerType(inner_ref) or .PointerType(inner_ref) then inner_ref,
                     _ then Type.Unknown(),
                 };
                 make_typed_expr(TypedExprKind.DerefExpr(typed_inner), inner_t)
@@ -170,10 +169,7 @@ given TypeChecker {
                     self.require_unsafe_operation(expr, unsafe_deref_message);
                 };
                 let inner_t = when typed_inner.expr_type in {
-                    .MutableReferenceType(inner_ref) or .ReferenceType(inner_ref)
-                    or .MutableBorrowedReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-                    or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref)
-                    or .MutablePointerType(inner_ref) or .PointerType(inner_ref) then inner_ref,
+                    .MutableReferenceType(inner_ref) or .ReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) or .MutablePointerType(inner_ref) or .PointerType(inner_ref) then inner_ref,
                     _ then Type.Unknown(),
                 };
                 make_typed_expr(TypedExprKind.UnsafeDerefExpr(typed_inner), inner_t)
@@ -641,8 +637,7 @@ given TypeChecker {
     bitwise_overload_candidate(self, t: Type): Bool = {
         let _ = self;
         return when t in {
-            .StructureType(_) or .EnumType(_) or .GenericStruct(_, _) or .GenericEnum(_, _)
-            or .OpaqueType(_) or .GenericParameter(_) or .TraitObject(_, _, _) then true,
+            .StructureType(_) or .EnumType(_) or .GenericStruct(_, _) or .GenericEnum(_, _) or .OpaqueType(_) or .GenericParameter(_) or .TraitObject(_, _, _) then true,
             _ then false,
         };
     };
@@ -852,7 +847,9 @@ given TypeChecker {
         // Floats have no remainder: `Rem` is integer-family only
         // (std/arithmetic), and the numeric fall-through must not grant
         // what the operator traits withhold.
-        if op is .Remainder() and (self.is_float_type(left_t) or self.is_float_type(right_t)) then {
+        if op is .Remainder() and (self.is_float_type(left_t) or self.is_float_type(
+            right_t,
+        )) then {
             self.push_fatal_diagnostic(
                 "Invalid operation \(self.arithmetic_operation_name(op)) between types \(self.display_type_name(left_t)) and \(self.display_type_name(right_t))",
                 blame_span,
@@ -884,7 +881,10 @@ given TypeChecker {
                     // not.
                     let offset_fits = self.same_expr_type(right_t, Type.IntType()) or typed_right.expr_kind is .IntegerLiteral(_);
                     if offset_fits then {
-                        self.require_unsafe_operation_at(blame_span, unsafe_arith_message);
+                        self.require_unsafe_operation_at(
+                            blame_span,
+                            unsafe_arith_message,
+                        );
                         return Option[TypedExpr].None();
                     };
                     self.push_fatal_diagnostic(
@@ -1063,9 +1063,8 @@ given TypeChecker {
         // neighbour's type the same way -- a pointer joins it, a non-pointer
         // is the mismatch row with `null` on the got-side; two `null`s have no
         // operand to aim at and both stay unconstrained.
-        let second_operand = if operands.count() > 1 then Option[Expr].Some(
-            operands[1],
-        ) else Option[Expr].None();
+        let second_operand = if operands.count() > 1 then Option[Expr].Some(operands[1])
+        else Option[Expr].None();
         let first_is_null = self.is_null_literal_operand(first_operand);
         let second_is_null = when second_operand in {
             .Some(second) then self.is_null_literal_operand(second),
@@ -1175,11 +1174,9 @@ given TypeChecker {
         params: List[LambdaParam],
         typed_params: List[TypedParam],
     ): Void = {
-        for pair in params.lazy().zip[
-            TypedParam,
-            ListIterator[TypedParam],
-            List[TypedParam],
-        ](typed_params) then {
+        for pair in params.lazy().zip[TypedParam, ListIterator[TypedParam], List[TypedParam]](
+            typed_params,
+        ) then {
             let param = pair.first;
             let typed_param = pair.second;
             if param.type_annotation is .None() then {
@@ -1685,8 +1682,7 @@ given TypeChecker {
                             captures,
                         );
                     },
-                    .AllocMemory(count_expr, _) or .AllocString(count_expr, _)
-                    or .AllocBlock(count_expr, _, _) then {
+                    .AllocMemory(count_expr, _) or .AllocString(count_expr, _) or .AllocBlock(count_expr, _, _) then {
                         self.validate_lambda_captures_in_expr(
                             count_expr,
                             local_names,
@@ -1705,9 +1701,7 @@ given TypeChecker {
                             captures,
                         );
                     },
-                    .CopyMemory(dest_expr, source_expr, count_expr)
-                    or .MoveMemory(dest_expr, source_expr, count_expr)
-                    or .CompareMemory(dest_expr, source_expr, count_expr) then {
+                    .CopyMemory(dest_expr, source_expr, count_expr) or .MoveMemory(dest_expr, source_expr, count_expr) or .CompareMemory(dest_expr, source_expr, count_expr) then {
                         self.validate_lambda_captures_in_expr(
                             dest_expr,
                             local_names,
@@ -1767,9 +1761,7 @@ given TypeChecker {
                     captures,
                 );
             },
-            .ArithmeticExpr(left_ref, _, right_ref) or .ComparisonExpr(left_ref, _, right_ref)
-            or .BitwiseExpr(left_ref, _, right_ref) or .AndExpr(left_ref, right_ref)
-            or .OrExpr(left_ref, right_ref) then {
+            .ArithmeticExpr(left_ref, _, right_ref) or .ComparisonExpr(left_ref, _, right_ref) or .BitwiseExpr(left_ref, _, right_ref) or .AndExpr(left_ref, right_ref) or .OrExpr(left_ref, right_ref) then {
                 self.validate_lambda_captures_in_expr(
                     left_ref,
                     local_names,
@@ -1785,8 +1777,7 @@ given TypeChecker {
                     captures,
                 );
             },
-            .Unary(_, inner_ref) or .RefExpr(inner_ref) or .PtrExpr(inner_ref) or .DerefExpr(inner_ref)
-            or .UnsafeDerefExpr(inner_ref) or .CastExpr(_, inner_ref) then {
+            .Unary(_, inner_ref) or .RefExpr(inner_ref) or .PtrExpr(inner_ref) or .DerefExpr(inner_ref) or .UnsafeDerefExpr(inner_ref) or .CastExpr(_, inner_ref) then {
                 self.validate_lambda_captures_in_expr(
                     inner_ref,
                     local_names,
@@ -1981,15 +1972,15 @@ given TypeChecker {
         };
 
         let left_value_type = when typed_left.expr_type in {
-            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .WeakReferenceType(inner_ref)
-            or .MutableWeakReferenceType(inner_ref) or .PointerType(inner_ref)
-            or .MutablePointerType(inner_ref) then Option[Type].Some(inner_ref),
+            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) or .PointerType(inner_ref) or .MutablePointerType(inner_ref) then Option[Type].Some(
+                inner_ref,
+            ),
             _ then Option[Type].None(),
         };
         let right_value_type = when typed_right.expr_type in {
-            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .WeakReferenceType(inner_ref)
-            or .MutableWeakReferenceType(inner_ref) or .PointerType(inner_ref)
-            or .MutablePointerType(inner_ref) then Option[Type].Some(inner_ref),
+            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) or .PointerType(inner_ref) or .MutablePointerType(inner_ref) then Option[Type].Some(
+                inner_ref,
+            ),
             _ then Option[Type].None(),
         };
         when left_value_type in {
@@ -2197,10 +2188,10 @@ given TypeChecker {
             },
         };
         let raw_right = pre_typed_right or else self.check_expr_scoped_ref(
-                right_source_ref,
-                right_expected,
-                scope,
-            );
+            right_source_ref,
+            right_expected,
+            scope,
+        );
         let normalized = self.normalize_comparison_operands(
             left_expr,
             left_source,
@@ -2447,25 +2438,69 @@ given TypeChecker {
         );
     };
 
+    supports_identity_comparison(self, t: Type): Bool = {
+        return when t in {
+            .StructureType(def_id) then self.context().def_id_map.is_struct_mutable(
+                def_id,
+            ),
+            .GenericStruct(template_def_id, _) then template_def_id.is_valid() and self.context(
+            ).def_id_map.is_struct_mutable(template_def_id),
+            .TraitObject(_, _, _) then true,
+            .ReferenceType(inner) or .MutableReferenceType(inner) then inner is .TraitObject(...),
+            _ then false,
+        };
+    };
+
+    check_identity_expr_ref(
+        self,
+        left: Expr,
+        op: IdentityOperator,
+        right: Expr,
+        scope: Scope,
+    ): TypedExpr = {
+        let typed_left = self.check_expr_core_ref(left, .None(), scope);
+        let typed_right = self.check_expr_core_ref(right, .None(), scope);
+        let spelling = when op in {
+            .Equal() then "===",
+            .NotEqual() then "!==",
+        };
+        if not self.same_expr_type(typed_left.expr_type, typed_right.expr_type) then {
+            self.push_diagnostic_at_span(
+                "Identity comparison '\(spelling)' requires operands of the same static type",
+                expr_span(left),
+            );
+            return self.empty_typed_block(Type.BoolType());
+        };
+        if typed_left.expr_type is .GenericParameter(name) then {
+            self.push_diagnostic_at_span(
+                "Identity comparison '\(spelling)' is not available on type parameter '\(name)'; compare a concrete mutable object or trait object, or use an ordinary trait method",
+                expr_span(left),
+            );
+            return self.empty_typed_block(Type.BoolType());
+        };
+        if not self.supports_identity_comparison(typed_left.expr_type) then {
+            self.push_diagnostic_at_span(
+                "Identity comparison '\(spelling)' is only valid for 'type mutable' values and trait objects",
+                expr_span(left),
+            );
+            return self.empty_typed_block(Type.BoolType());
+        };
+        return make_typed_expr(
+            TypedExprKind.IdentityExpr(typed_left, op, typed_right),
+            Type.BoolType(),
+        );
+    };
+
     is_builtin_equality_comparable(self, t: Type): Bool = {
         return when t in {
-            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType()
-            or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .WrappingIntType()
-            or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type()
-            or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type()
-            or .WrappingUInt64Type() or .Float32Type() or .Float64Type() or .BoolType()
-            or .MutablePointerType(_) or .PointerType(_) or .ForeignFunctionType(_, _) then true,
+            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type() or .WrappingUInt64Type() or .Float32Type() or .Float64Type() or .BoolType() or .MutablePointerType(_) or .PointerType(_) or .ForeignFunctionType(_, _) then true,
             _ then false,
         };
     };
 
     is_builtin_ordering_comparable(self, t: Type): Bool = {
         return when t in {
-            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType()
-            or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .WrappingIntType()
-            or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type()
-            or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type()
-            or .WrappingUInt64Type() or .Float32Type() or .Float64Type() then true,
+            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() or .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type() or .WrappingUIntType() or .WrappingUInt8Type() or .WrappingUInt16Type() or .WrappingUInt32Type() or .WrappingUInt64Type() or .Float32Type() or .Float64Type() then true,
             _ then false,
         };
     };
@@ -2841,8 +2876,7 @@ given TypeChecker {
                             TypedExprKind.StringLiteral(""),
                             self.builtin_string_type(),
                         )
-                    }
-                    else {
+                    } else {
                         let _ = self.enforce_explicit_trait_requirement_with_context(
                             typed.expr_type,
                             self.lang_trait_def_id("ToString"),
@@ -2887,8 +2921,7 @@ given TypeChecker {
         // 用户源码对 String.borrow_ptr 仍须显式进入 unsafe。
         self.storage.unsafe_context_depth += 1;
         defer {
-            self.storage.unsafe_context_depth =
-                self.storage.unsafe_context_depth - 1;
+            self.storage.unsafe_context_depth = self.storage.unsafe_context_depth - 1;
         };
 
         if parts.is_empty() then {
@@ -2995,11 +3028,7 @@ given TypeChecker {
         );
         let mutable wrap_args = List[TypedExpr].new();
         wrap_args.push(total_var);
-        let wrap_expr = self.lower_receiver_method_call_expr(
-            bytes_var,
-            "wrap",
-            wrap_args,
-        );
+        let wrap_expr = self.lower_receiver_method_call_expr(bytes_var, "wrap", wrap_args);
         let str_symbol = self.make_expr_temp_symbol(
             "__interp_str",
             string_type,

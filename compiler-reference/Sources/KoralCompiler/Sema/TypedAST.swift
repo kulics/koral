@@ -248,6 +248,8 @@ public indirect enum TypedExpressionNode {
     span: SourceSpan)
   case comparisonExpression(
     left: TypedExpressionNode, op: ComparisonOperator, right: TypedExpressionNode, type: Type)
+  case identityExpression(
+    left: TypedExpressionNode, op: IdentityOperator, right: TypedExpressionNode, type: Type)
   case andExpression(left: TypedExpressionNode, right: TypedExpressionNode, type: Type)
   case orExpression(left: TypedExpressionNode, right: TypedExpressionNode, type: Type)
   case notExpression(expression: TypedExpressionNode, type: Type)
@@ -578,6 +580,7 @@ extension TypedExpressionNode {
       .arithmeticExpression(_, _, _, let type, _),
       .wrappingArithmeticExpression(_, _, _, let type, _),
       .comparisonExpression(_, _, _, let type),
+      .identityExpression(_, _, _, let type),
       .andExpression(_, _, let type),
       .orExpression(_, _, let type),
       .notExpression(_, let type),

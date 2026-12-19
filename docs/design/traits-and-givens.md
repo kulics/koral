@@ -68,6 +68,13 @@ trait 系统要回答「这个类型有没有这个能力」。回答的方式�
 - **trait / `given` 的语法** → [`../guide/document.md`](../guide/document.md)。
 - **weak 引用的运行时表示** → [`thin-pointer-design.md`](thin-pointer-design.md)。
 
+trait object 支持 builtin identity comparison，但它不是新 trait requirement：
+`Trait === Trait` 只比较同一 trait declaration/type arguments 的 erased handle
+identity，不调用 `Eq`，不经过 boxing/upcast，也不比较 concrete payload 或
+vtable。`concrete === Trait`、不同 trait 对象、TypeVar trait bound 均在 sema 拒绝。
+同一 mutable object 重复转换保持 identity；plain value 每次转换得到独立
+boxing identity。
+
 ## 方案
 
 ### trait 身份含类型实参

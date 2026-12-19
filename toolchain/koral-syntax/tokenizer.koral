@@ -69,6 +69,8 @@ public type Token {
     // Comparison operators
     EqEq(),
     NotEq(),
+    IdentityEq(),
+    IdentityNotEq(),
     Gt(),
     Lt(),
     GtEq(),
@@ -191,7 +193,10 @@ public let source_position_at_token(
             token_start = source.find(text, from = cursor) or else source.count();
         };
     };
-    return source_position_at_rune(source, source.substring(0..<token_start).to_runes().count());
+    return source_position_at_rune(
+        source,
+        source.substring(0..<token_start).to_runes().count(),
+    );
 };
 
 // ============================================================================
@@ -249,6 +254,8 @@ given Token {
         .Percent() then "%",
         .EqEq() then "==",
         .NotEq() then "!=",
+        .IdentityEq() then "===",
+        .IdentityNotEq() then "!==",
         .Gt() then ">",
         .Lt() then "<",
         .GtEq() then ">=",
@@ -302,7 +309,7 @@ given Token {
     };
 
     public is_binary_op(self): Bool = when self in {
-        .Plus() or .Minus() or .Star() or .Slash() or .Percent() or .EqEq() or .NotEq() or .Gt() or .Lt() or .GtEq() or .LtEq() or .Eq() or .PlusEq() or .MinusEq() or .StarEq() or .SlashEq() or .PercentEq() or .AmpEq() or .PipeEq() or .CaretEq() or .LShiftEq() or .RShiftEq() or .Amp() or .Pipe() or .Caret() or .LShift() or .RShift() or .KwAnd() or .KwOr() then true,
+        .Plus() or .Minus() or .Star() or .Slash() or .Percent() or .EqEq() or .NotEq() or .IdentityEq() or .IdentityNotEq() or .Gt() or .Lt() or .GtEq() or .LtEq() or .Eq() or .PlusEq() or .MinusEq() or .StarEq() or .SlashEq() or .PercentEq() or .AmpEq() or .PipeEq() or .CaretEq() or .LShiftEq() or .RShiftEq() or .Amp() or .Pipe() or .Caret() or .LShift() or .RShift() or .KwAnd() or .KwOr() then true,
         _ then false,
     };
 
@@ -378,6 +385,8 @@ given Token {
         .Percent() then 45,
         .EqEq() then 46,
         .NotEq() then 47,
+        .IdentityEq() then 109,
+        .IdentityNotEq() then 110,
         .Gt() then 48,
         .Lt() then 49,
         .GtEq() then 50,
@@ -892,7 +901,6 @@ given Tokenizer {
         return .Error("unterminated string literal");
     };
 
-
     private scan_multiline_string(self): Result[Token] = {
         let mutable text = StringBuilder.new();
         text.push_string("\"\"\"");
@@ -1269,9 +1277,13 @@ given Tokenizer {
             self.pos += 1;
             return .Some(.Tilde());
         };
-        // ! !=   (`!` is unary bitwise NOT; logical negation is `not`)
+        // ! != !==   (`!` is unary bitwise NOT; logical negation is `not`)
         if cp == 33 then {
             if self.peek_at(1) is .Some(n) and Tokenizer.rune_eq(n, '=') then {
+                if self.peek_at(2) is .Some(n2) and Tokenizer.rune_eq(n2, '=') then {
+                    self.pos += 3;
+                    return .Some(.IdentityNotEq());
+                };
                 self.pos += 2;
                 return .Some(.NotEq());
             };
@@ -1343,11 +1355,15 @@ given Tokenizer {
             return .Some(.Percent());
         };
 
-        // = == =>
+        // = == === =>
         if cp == 61 then {
             self.pos += 1;
             if self.peek() is .Some(n) then {
                 if Tokenizer.rune_eq(n, '=') then {
+                    if self.peek_at(1) is .Some(n2) and Tokenizer.rune_eq(n2, '=') then {
+                        self.pos += 2;
+                        return .Some(.IdentityEq());
+                    };
                     self.pos += 1;
                     return .Some(.EqEq());
                 };

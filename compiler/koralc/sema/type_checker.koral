@@ -1158,6 +1158,61 @@ given TypeChecker {
         return parents;
     };
 
+    trait_ref_same(self, left: CanonicalTraitRef, right: CanonicalTraitRef): Bool = {
+        if left.trait_def_id.id != right.trait_def_id.id or left.trait_type_args.count() != right.trait_type_args.count(
+        ) then {
+            return false;
+        };
+        let mutable index = 0;
+        while index < left.trait_type_args.count() then {
+            if not self.same_expr_type(
+                left.trait_type_args[index],
+                right.trait_type_args[index],
+            ) then {
+                return false;
+            };
+            index += 1;
+        };
+        return true;
+    };
+
+    trait_object_can_upcast(self, source: Type, target: Type): Bool = {
+        let source_trait = self.as_cast_peel_ref_wrappers(source);
+        let target_trait = self.as_cast_peel_ref_wrappers(target);
+        let target_ref = when target_trait in {
+            .TraitObject(def_id, args, _) then CanonicalTraitRef(
+                def_id_spelling(def_id),
+                def_id,
+                args,
+            ),
+            _ then return false,
+        };
+        let source_ref = when source_trait in {
+            .TraitObject(def_id, args, _) then CanonicalTraitRef(
+                def_id_spelling(def_id),
+                def_id,
+                args,
+            ),
+            _ then return false,
+        };
+        let pending = List[CanonicalTraitRef].new();
+        pending.push(source_ref);
+        let visited = Set[UInt].new();
+        while pending.count() > 0 then {
+            let current = pending.pop().unwrap();
+            if not visited.insert(current.trait_def_id.id) then {
+                continue;
+            };
+            if self.trait_ref_same(current, target_ref) then {
+                return true;
+            };
+            for parent in self.direct_parent_trait_refs(current, source_trait) then {
+                pending.push(parent);
+            };
+        };
+        return false;
+    };
+
     /// The flattened requirement list, PARENTS FIRST.
     ///
     /// The order is the layout contract of a generated vtable: the struct lays

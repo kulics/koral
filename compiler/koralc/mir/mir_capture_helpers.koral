@@ -134,16 +134,23 @@ given MIRFunctionBuilder {
                 param_names,
                 out,
             ),
-            .RefExpr(inner) or .PtrExpr(inner) or .DerefExpr(inner) then self.collect_captures_expr(inner, param_names, out),
+            .RefExpr(inner) or .PtrExpr(inner) or .DerefExpr(inner) then self.collect_captures_expr(
+                inner,
+                param_names,
+                out,
+            ),
             .UnsafeDerefExpr(inner) then self.collect_captures_expr(
                 inner,
                 param_names,
                 out,
             ),
-            .CastExpr(_, inner) or .Unary(_, inner) then self.collect_captures_expr(inner, param_names, out),
+            .CastExpr(_, inner) or .Unary(_, inner) then self.collect_captures_expr(
+                inner,
+                param_names,
+                out,
+            ),
             .MemberPath(base, _) then self.collect_captures_expr(base, param_names, out),
-            .ArithmeticExpr(l, _, r) or .WrappingArithmeticExpr(l, _, r) or .ComparisonExpr(l, _, r)
-            or .BitwiseExpr(l, _, r) or .AndExpr(l, r) or .OrExpr(l, r) then {
+            .ArithmeticExpr(l, _, r) or .WrappingArithmeticExpr(l, _, r) or .ComparisonExpr(l, _, r) or .IdentityExpr(l, _, r) or .BitwiseExpr(l, _, r) or .AndExpr(l, r) or .OrExpr(l, r) then {
                 self.collect_captures_expr(l, param_names, out);
                 self.collect_captures_expr(r, param_names, out);
             },
@@ -209,8 +216,7 @@ given MIRFunctionBuilder {
                 param_names,
                 out,
             ),
-.EmptyBlock(_) then {},
-
+            .EmptyBlock(_) then {},
             .DeallocMemory(p) then self.collect_captures_expr(p, param_names, out),
             .CopyMemory(a, b, c) or .MoveMemory(a, b, c) or .CompareMemory(a, b, c) then {
                 self.collect_captures_expr(a, param_names, out);
@@ -221,7 +227,11 @@ given MIRFunctionBuilder {
                 self.collect_captures_expr(a, param_names, out);
                 self.collect_captures_expr(b, param_names, out);
             },
-            .DeinitMemory(p) or .TakeMemory(p, _) then self.collect_captures_expr(p, param_names, out),
+            .DeinitMemory(p) or .TakeMemory(p, _) then self.collect_captures_expr(
+                p,
+                param_names,
+                out,
+            ),
             .NullPtr(_) then {},
             .FixedArrayLiteral(_, elements) then {
                 for element in elements then {
@@ -290,11 +300,7 @@ given MIRFunctionBuilder {
         };
     };
 
-    is_ownership_preserving_place_cast(
-        self,
-        source_type: Type,
-        target_type: Type,
-    ): Bool = {
+    is_ownership_preserving_place_cast(self, source_type: Type, target_type: Type): Bool = {
         let _ = self;
         return when source_type in {
             .ReferenceType(_) or .MutableReferenceType(_) then target_type is .ReferenceType(_) or is .MutableReferenceType(_),
@@ -326,12 +332,8 @@ given MIRFunctionBuilder {
             self.context.get_template_def_id(identifier.def_id),
         ) then {
             let mutable pair_args = List[Type].new();
-            pair_args.push(
-                self.concretize_pair_constructor_arg_type(args[0].expr_type),
-            );
-            pair_args.push(
-                self.concretize_pair_constructor_arg_type(args[1].expr_type),
-            );
+            pair_args.push(self.concretize_pair_constructor_arg_type(args[0].expr_type));
+            pair_args.push(self.concretize_pair_constructor_arg_type(args[1].expr_type));
             let pair_def_id = self.context.get_template_def_id(identifier.def_id);
             // Std's `Pair` is a LANG ITEM, reached by declaration.
             return Type.GenericStruct(pair_def_id, pair_args);
@@ -363,9 +365,7 @@ given MIRFunctionBuilder {
 
     deref_pointee_type(self, container: Type, fallback: Type): Type = {
         return when container in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-            or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then inner,
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then inner,
             _ then fallback,
         };
     };
@@ -383,7 +383,10 @@ given MIRFunctionBuilder {
                 },
                 .None() then Type.Unknown(),
             },
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.lookup_field_type(inner, field_name),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) then self.lookup_field_type(
+                inner,
+                field_name,
+            ),
             .MutableBorrowedReferenceType(inner) then self.lookup_field_type(
                 inner,
                 field_name,
@@ -393,7 +396,10 @@ given MIRFunctionBuilder {
                 inner,
                 field_name,
             ),
-            .PointerType(inner) or .MutablePointerType(inner) then self.lookup_field_type(inner, field_name),
+            .PointerType(inner) or .MutablePointerType(inner) then self.lookup_field_type(
+                inner,
+                field_name,
+            ),
             _ then Type.Unknown(),
         };
     };

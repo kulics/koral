@@ -18,8 +18,9 @@ given TypeChecker {
         return when expr.expr_kind in {
             .Variable(symbol) then if self.context().symbol_name(symbol) == "self" then {
                 when expr.expr_type in {
-                    .ReferenceType(inner) or .MutableReferenceType(inner) or .WeakReferenceType(inner)
-                    or .MutableWeakReferenceType(inner) then Option[Type].Some(inner),
+                    .ReferenceType(inner) or .MutableReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then Option[Type].Some(
+                        inner,
+                    ),
                     _ then Option[Type].None(),
                 }
             } else Option[Type].None(),
@@ -95,23 +96,13 @@ given TypeChecker {
     source_expr_is_obviously_pure_statement(self, expr: Expr): Bool = {
         let _ = self;
         return when expr in {
-            .Identifier(_, _) or .IntegerLiteral(...) or .FloatLiteral(...) or .StringLiteral(...)
-            or .RuneLiteral(...) or .BoolLiteral(...) or .NullLiteral(_) or .EmptyLiteral(_)
-            or .GenericInstantiation(_, _, _) or .TypeRef(_, _) then true,
-            .WeakrefExpr(_, _) or .InterpolatedString(_, _) or .CollectionLiteral(_, _) or .DictLiteral(_, _)
-            or .LambdaExpr(_, _, _, _) or .Call(_, _, _) or .GenericMethodCall(_, _, _, _, _)
-            or .QualifiedMethodCall(_, _, _, _, _) or .QualifiedGenericMethodCall(_, _, _, _, _, _)
-            or .StaticMethodCall(_, _, _, _, _) or .TypeRefStaticMethodCall(_, _, _, _, _) or .Block(...)
-            or .IfExpr(_, _, _, _) or .WhileExpr(_, _, _) or .ForExpr(_, _, _, _, _) or .WhenExpr(_, _, _)
-            or .ImplicitMemberExpr(_, _, _) or .OrElseExpr(_, _, _) or .AndThenExpr(_, _, _)
-            or .OrReturnExpr(_, _) or .FlowReceiver(_) or .FlowChainExpr(_, _) or .FlowBindExpr(_, _, _)
-            or .UnsafeExpr(_, _) then false,
+            .Identifier(_, _) or .IntegerLiteral(...) or .FloatLiteral(...) or .StringLiteral(...) or .RuneLiteral(...) or .BoolLiteral(...) or .NullLiteral(_) or .EmptyLiteral(_) or .GenericInstantiation(_, _, _) or .TypeRef(_, _) then true,
+            .WeakrefExpr(_, _) or .InterpolatedString(_, _) or .CollectionLiteral(_, _) or .DictLiteral(_, _) or .LambdaExpr(_, _, _, _) or .Call(_, _, _) or .GenericMethodCall(_, _, _, _, _) or .QualifiedMethodCall(_, _, _, _, _) or .QualifiedGenericMethodCall(_, _, _, _, _, _) or .StaticMethodCall(_, _, _, _, _) or .TypeRefStaticMethodCall(_, _, _, _, _) or .Block(...) or .IfExpr(_, _, _, _) or .WhileExpr(_, _, _) or .ForExpr(_, _, _, _, _) or .WhenExpr(_, _, _) or .ImplicitMemberExpr(_, _, _) or .OrElseExpr(_, _, _) or .AndThenExpr(_, _, _) or .OrReturnExpr(_, _) or .FlowReceiver(_) or .FlowChainExpr(_, _) or .FlowBindExpr(_, _, _) or .UnsafeExpr(_, _) then false,
             .CastExpr(_, inner, _) then self.source_expr_is_obviously_pure_statement(
                 inner,
             ),
             .Unary(_, inner, _) then self.source_expr_is_obviously_pure_statement(inner),
-            .RefExpr(inner, _, _) or .PtrExpr(inner, _, _) or .DerefExpr(inner, _)
-            or .UnsafeDerefExpr(inner, _) or .UpgradeExpr(inner, _) or .NamedArgument(_, inner, _) then self.source_expr_is_obviously_pure_statement(
+            .RefExpr(inner, _, _) or .PtrExpr(inner, _, _) or .DerefExpr(inner, _) or .UnsafeDerefExpr(inner, _) or .UpgradeExpr(inner, _) or .NamedArgument(_, inner, _) then self.source_expr_is_obviously_pure_statement(
                 inner,
             ),
             .MemberPath(base, _, _) or .TraitQualificationExpr(base, _, _) then self.source_expr_is_obviously_pure_statement(
@@ -130,7 +121,7 @@ given TypeChecker {
                 };
                 pure
             },
-            .ArithmeticExpr(left, _, right, _) or .ComparisonExpr(left, _, right, _) then self.source_expr_is_obviously_pure_statement(
+            .ArithmeticExpr(left, _, right, _) or .ComparisonExpr(left, _, right, _) or .IdentityExpr(left, _, right, _) then self.source_expr_is_obviously_pure_statement(
                 left,
             ) and self.source_expr_is_obviously_pure_statement(right),
             .ComparisonChainExpr(_, _, _) then true,
@@ -160,9 +151,7 @@ given TypeChecker {
 
     typed_expr_has_observable_statement_effect(self, expr: TypedExpr): Bool = {
         let direct_effect = when expr.expr_kind in {
-            .Call(_, _) or .GenericCall(_, _, _) or .IntrinsicCall(_) or .Block(_, _) or .IfExpr(_, _, _)
-            or .WhenExpr(_, _) or .LambdaExpr(_, _, _) or .StaticMethodCall(_, _, _, _, _, _)
-            or .TraitMethodCall(_, _, _, _, _) or .TraitObjectConversion(_, _, _) then true,
+            .Call(_, _) or .GenericCall(_, _, _) or .IntrinsicCall(_) or .Block(_, _) or .IfExpr(_, _, _) or .WhenExpr(_, _) or .LambdaExpr(_, _, _) or .StaticMethodCall(_, _, _, _, _, _) or .TraitMethodCall(_, _, _, _, _) or .TraitObjectConversion(_, _, _) then true,
             _ then false,
         };
         if direct_effect then {
@@ -176,7 +165,9 @@ given TypeChecker {
             .CastExpr(_, inner) then self.typed_expr_has_observable_statement_effect(
                 inner,
             ),
-            .Unary(_, inner) or .RefExpr(inner) or .PtrExpr(inner) then self.typed_expr_has_observable_statement_effect(inner),
+            .Unary(_, inner) or .RefExpr(inner) or .PtrExpr(inner) then self.typed_expr_has_observable_statement_effect(
+                inner,
+            ),
             .DerefExpr(inner) or .UnsafeDerefExpr(inner) then self.typed_expr_has_observable_statement_effect(
                 inner,
             ),
@@ -186,9 +177,7 @@ given TypeChecker {
             .IsExpr(subject, _, _) then self.typed_expr_has_observable_statement_effect(
                 subject,
             ),
-            .ArithmeticExpr(left, _, right) or .WrappingArithmeticExpr(left, _, right)
-            or .ComparisonExpr(left, _, right) or .BitwiseExpr(left, _, right) or .AndExpr(left, right)
-            or .OrExpr(left, right) then self.typed_expr_has_observable_statement_effect(
+            .ArithmeticExpr(left, _, right) or .WrappingArithmeticExpr(left, _, right) or .ComparisonExpr(left, _, right) or .BitwiseExpr(left, _, right) or .AndExpr(left, right) or .OrExpr(left, right) then self.typed_expr_has_observable_statement_effect(
                 left,
             ) or self.typed_expr_has_observable_statement_effect(right),
             _ then false,
@@ -242,7 +231,9 @@ given TypeChecker {
             let mutable msg = StringBuilder.new();
             msg.push_string("Expression statement value of type '");
             msg.push_string(self.display_type_name(typed_expr.expr_type));
-            msg.push_string("' must be used or explicitly discarded; write 'let _ = ...' to drop it");
+            msg.push_string(
+                "' must be used or explicitly discarded; write 'let _ = ...' to drop it",
+            );
             self.push_diagnostic_at_span(msg.to_string(), span);
         };
     };
@@ -445,9 +436,7 @@ given TypeChecker {
                 let pattern_subject_type = if needs_raw_subject then {
                     typed_subj.expr_type
                 } else when typed_subj.expr_type in {
-                    .MutableReferenceType(inner) or .ReferenceType(inner) or .BorrowedReferenceType(inner)
-                    or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-                    or .MutableWeakReferenceType(inner) then inner,
+                    .MutableReferenceType(inner) or .ReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
                     _ then typed_subj.expr_type,
                 };
                 let mutable exhaustiveness_subject_type = self.concretize_default_literal_type(
@@ -786,12 +775,16 @@ given TypeChecker {
                             let index_expr = if outer_args.is_empty() then make_typed_expr(
                                 TypedExprKind.IntegerLiteral("0"),
                                 Type.IntType(),
-                            ) else self.check_expr_scoped_ref(
+                            )
+                            else self.check_expr_scoped_ref(
                                 (outer_args[0]),
                                 Option[Type].Some(Type.IntType()),
                                 scope,
                             );
-                            self.build_fixed_array_element_place(resolved_base, index_expr)
+                            self.build_fixed_array_element_place(
+                                resolved_base,
+                                index_expr,
+                            )
                         },
                     },
                     .None() then {
@@ -948,8 +941,11 @@ given TypeChecker {
                     );
                 },
                 .FixedArray(_, element_type) then {
-                    
-                    let resolved_base = self.require_fixed_array_base_writable(base, scope);
+
+                    let resolved_base = self.require_fixed_array_base_writable(
+                        base,
+                        scope,
+                    );
                     let index_arg = args[0];
                     let typed_index = self.check_expr_scoped_ref(
                         index_arg,
@@ -1267,9 +1263,7 @@ given TypeChecker {
             arg_vars,
             "__index_set",
         );
-        block_statements.push(
-            TypedStatement.ExprStmt(set_call, unknown_span()),
-        );
+        block_statements.push(TypedStatement.ExprStmt(set_call, unknown_span()));
         return TypedStatement.ExprStmt(
             make_typed_expr(
                 TypedExprKind.Block(block_statements, Option[TypedExpr].None()),
@@ -1312,8 +1306,7 @@ given TypeChecker {
             },
             .None() then false,
         };
-        let trailing_index = if statements.is_empty() then 0
-        else statements.count() - 1;
+        let trailing_index = if statements.is_empty() then 0 else statements.count() - 1;
         let mutable typed_stmts = List[TypedStatement].new();
         let mutable control_flow_terminator = Option[String].None();
         for pair in statements.lazy().enumerate() then {
@@ -1429,8 +1422,10 @@ given TypeChecker {
             .ExprStmt(expr_ref, _) then if expr_ref.expr_type is .NeverType() then Option[String].Some(
                 "control flow terminator",
             ) else Option[String].None(),
-            .IfStmt(_, _, _, _) or .WhenStmt(_, _, _) then if self.statement_can_fall_through(stmt) then Option[String].None(
-            ) else Option[String].Some("control flow terminator"),
+            .IfStmt(_, _, _, _) or .WhenStmt(_, _, _) then if self.statement_can_fall_through(
+                stmt,
+            ) then Option[String].None()
+            else Option[String].Some("control flow terminator"),
             _ then Option[String].None(),
         };
     };
@@ -1565,8 +1560,7 @@ given TypeChecker {
                         },
                         .WeakReferenceType(expected_inner_ref) then {
                             when typed_val.expr_type in {
-                                .WeakReferenceType(actual_inner_ref)
-                                or .MutableWeakReferenceType(actual_inner_ref) then {
+                                .WeakReferenceType(actual_inner_ref) or .MutableWeakReferenceType(actual_inner_ref) then {
                                     let actual_inner = actual_inner_ref;
                                     let expected_inner = expected_inner_ref;
                                     if not self.same_expr_type(
@@ -1667,8 +1661,8 @@ given TypeChecker {
                 let initial_binding_type = when val_expected in {
                     .Some(t) then t,
                     .None() then inferred_value_expected or else self.concretize_default_literal_type(
-                            typed_val.expr_type,
-                        ),
+                        typed_val.expr_type,
+                    ),
                 };
                 let mutable binding_type = self.concretize_pair_constructor_binding_type(
                     initial_binding_type,
@@ -1756,12 +1750,12 @@ given TypeChecker {
                 // diagnosed; mutability is not the rule that applies to it.
                 // The same goes for a target the temporary gate already
                 // reported (it recovers as an Unknown-typed block).
-                if not self.assignment_target_has_unresolved_member(typed_target) and not (
-                    typed_target.expr_type is .Unknown()
-                ) then {
+                if not self.assignment_target_has_unresolved_member(typed_target) and not (typed_target.expr_type is .Unknown()) then {
                     when typed_target.expr_kind in {
                         .MemberPath(_, _) then {
-                            when self.first_immutable_field_in_assignment_target(typed_target) in {
+                            when self.first_immutable_field_in_assignment_target(
+                                typed_target,
+                            ) in {
                                 .Some(field_hit) then {
                                     self.push_diagnostic(
                                         "Cannot assign to immutable field '\(field_hit.first)' of type '\(field_hit.second)'",
@@ -2107,7 +2101,9 @@ given TypeChecker {
     assignment_target_root_identifier(self, target: Expr): Option[String] = {
         return when target in {
             .Identifier(name, _) then Option[String].Some(name),
-            .MemberPath(base, _, _) or .SubscriptExpr(base, _, _) then self.assignment_target_root_identifier(base),
+            .MemberPath(base, _, _) or .SubscriptExpr(base, _, _) then self.assignment_target_root_identifier(
+                base,
+            ),
             .DerefExpr(_, _) or .UnsafeDerefExpr(_, _) then Option[String].None(),
             _ then Option[String].None(),
         };
@@ -2194,8 +2190,9 @@ given TypeChecker {
                 if sym.is_mutable() then {
                     return true;
                 };
-                return self.assignment_type_is_mutable_link(sym.symbol_type)
-                    or self.is_type_mutable_nominal(sym.symbol_type);
+                return self.assignment_type_is_mutable_link(sym.symbol_type) or self.is_type_mutable_nominal(
+                    sym.symbol_type,
+                );
             },
             .MemberPath(base, path) then {
                 if self.assignment_base_allows_write(base) then {
@@ -2240,16 +2237,17 @@ given TypeChecker {
     assignment_target_location_is_writable(self, target: TypedExpr): Bool = {
         return when target.expr_kind in {
             .MemberPath(base, path) then {
-                let mutable writable = self.assignment_base_allows_write(base)
-                    or self.is_type_mutable_nominal(base.expr_type);
+                let mutable writable = self.assignment_base_allows_write(base) or self.is_type_mutable_nominal(
+                    base.expr_type,
+                );
                 let mutable current = base.expr_type;
                 for pair in path.lazy().enumerate() then {
                     let segment = pair.second;
                     let is_last = pair.first + 1 == path.count();
                     let segment_type = segment.symbol_type;
-                    let current_allows = self.assignment_type_is_mutable_link(current)
-                        or writable
-                        or (is_last and self.is_type_mutable_nominal(current));
+                    let current_allows = self.assignment_type_is_mutable_link(current) or writable or (is_last and self.is_type_mutable_nominal(
+                        current,
+                    ));
                     if is_last then {
                         // The last segment decides: it is the location being
                         // written. (A non-mutable one never gets here -- the
@@ -2275,9 +2273,7 @@ given TypeChecker {
     /// （种子在 resolveLValue(base) 里做的事）。返回解析好的基址。
     require_fixed_array_base_writable(self, base_expr: Expr, scope: Scope): TypedExpr = {
         let typed_base = self.check_assignment_target_expr_ref(base_expr, scope);
-        if not self.assignment_target_has_unresolved_member(typed_base) and not (
-            typed_base.expr_type is .Unknown()
-        ) then {
+        if not self.assignment_target_has_unresolved_member(typed_base) and not (typed_base.expr_type is .Unknown()) then {
             when self.first_immutable_field_in_assignment_target(typed_base) in {
                 .Some(field_hit) then {
                     self.push_diagnostic(
@@ -2287,7 +2283,10 @@ given TypeChecker {
                 },
                 .None() then {
                     if not self.assignment_target_location_is_writable(typed_base) then {
-                        let target_name = self.assignment_target_error_name(base_expr, typed_base);
+                        let target_name = self.assignment_target_error_name(
+                            base_expr,
+                            typed_base,
+                        );
                         self.push_diagnostic(
                             "Cannot assign to immutable variable: \(target_name)",
                             expr_span(base_expr),
@@ -2440,9 +2439,7 @@ given TypeChecker {
                         );
                     };
                     let inner_type = when current_type in {
-                        .MutableReferenceType(inner) or .ReferenceType(inner) or .BorrowedReferenceType(inner)
-                        or .MutableBorrowedReferenceType(inner) or .PointerType(inner)
-                        or .MutablePointerType(inner) then inner,
+                        .MutableReferenceType(inner) or .ReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then inner,
                         _ then current_type,
                     };
                     let member_type = self.resolve_member_type(inner_type, member);
@@ -2602,12 +2599,16 @@ given TypeChecker {
                             let index_expr = if outer_args.is_empty() then make_typed_expr(
                                 TypedExprKind.IntegerLiteral("0"),
                                 Type.IntType(),
-                            ) else self.check_expr_scoped_ref(
+                            )
+                            else self.check_expr_scoped_ref(
                                 (outer_args[0]),
                                 Option[Type].Some(Type.IntType()),
                                 scope,
                             );
-                            self.build_fixed_array_element_place(resolved_base, index_expr)
+                            self.build_fixed_array_element_place(
+                                resolved_base,
+                                index_expr,
+                            )
                         },
                     },
                     .None() then {
@@ -2625,9 +2626,7 @@ given TypeChecker {
 
     member_is_mutable_for_assignment(self, base_type: Type, member: String): Bool = {
         let inner_type = when base_type in {
-            .MutableReferenceType(inner) or .MutablePointerType(inner) or .ReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) then inner,
+            .MutableReferenceType(inner) or .MutablePointerType(inner) or .ReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) then inner,
             _ then base_type,
         };
         let can_mutate_through_base = when base_type in {

@@ -1271,9 +1271,29 @@ extension TypeChecker {
       return typedInner
     }
     if case .traitObject = peelReferenceWrappers(typedInner.type) {
-      throw SemanticError(.generic(
-        "Cannot cast a trait object to another trait object"
-      ), span: currentSpan)
+      guard try canUpcastTraitObject(from: typedInner.type, to: targetType) else {
+        throw SemanticError(.generic(
+          "Cannot cast a trait object to another trait object"
+        ), span: currentSpan)
+      }
+      let targetTrait = peelReferenceWrappers(targetType)
+      guard case .traitObject(let targetDefId, let targetArgs, _) = targetTrait else {
+        throw SemanticError.invalidOperation(
+          op: "cast",
+          type1: typedInner.type.description,
+          type2: targetType.description
+        )
+      }
+      let sourceTrait = peelReferenceWrappers(typedInner.type)
+      let traitName = Type.spelling(targetDefId)
+      return .traitObjectConversion(
+        inner: typedInner,
+        traitName: traitName,
+        traitDefId: targetDefId,
+        traitTypeArgs: targetArgs,
+        concreteType: sourceTrait,
+        type: targetType
+      )
     }
     let converted = try tryTraitObjectConversion(typedInner, to: targetType)
     if converted.type != targetType {
@@ -1300,7 +1320,7 @@ extension TypeChecker {
   }
 
   /// Strips managed-reference wrappers to find the value underneath.
-  private func peelReferenceWrappers(_ type: Type) -> Type {
+  func peelReferenceWrappers(_ type: Type) -> Type {
     switch type {
     case .reference(let inner), .mutableReference(let inner),
          .borrowedReference(let inner), .mutableBorrowedReference(let inner):
@@ -2685,6 +2705,28 @@ extension TypeChecker {
       return try buildTypedComparisonExpression(
         lhs: typedLeft, op: op, rhs: typedRight,
         leftSpan: left.span, rightSpan: right.span)
+
+    case .identityExpression(let left, let op, let right, _):
+      let typedLeft = try inferTypedExpression(left)
+      let typedRight = try inferTypedExpression(right)
+      let spelling = op == .equal ? "===" : "!=="
+      if typedLeft.type != typedRight.type {
+        throw SemanticError(
+          .generic("Identity comparison '\(spelling)' requires operands of the same static type"),
+          span: expr.span)
+      }
+      if case .genericParameter(let name) = typedLeft.type {
+        throw SemanticError(
+          .generic("Identity comparison '\(spelling)' is not available on type parameter '\(name)'; compare a concrete mutable object or trait object, or use an ordinary trait method"),
+          span: expr.span)
+      }
+      if !supportsIdentityComparison(typedLeft.type) {
+        throw SemanticError(
+          .generic("Identity comparison '\(spelling)' is only valid for 'type mutable' values and trait objects"),
+          span: expr.span)
+      }
+      return .identityExpression(
+        left: typedLeft, op: op, right: typedRight, type: .bool)
 
     case .comparisonChainExpression(let operands, let operators, let span):
       return try inferComparisonChainExpression(operands: operands, operators: operators, span: span)

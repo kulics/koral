@@ -141,14 +141,13 @@ public let retype_typed_expr(expr: TypedExpr, t: Type): TypedExpr =
 
 public let typed_intrinsic_type(node: TypedIntrinsic): Type = {
     return when node in {
-        .EmptyWeakRef(result_type) or .DowngradeRef(_, result_type)
-        or .UpgradeRef(_, result_type) then result_type,
+        .EmptyWeakRef(result_type) or .DowngradeRef(_, result_type) or .UpgradeRef(_, result_type) then result_type,
         .SpawnParallel(_, _, _, _) or .SpawnConcurrent(_, _, _, _) then Type.Int32Type(),
         .CompareMemory(_, _, _) then Type.IntType(),
         .AllocMemory(_, result_type) or .AllocString(_, result_type) then result_type,
         .AllocBlock(_, _, result_type) or .EmptyBlock(result_type) then result_type,
-        .DeallocMemory(_) or .CopyMemory(_, _, _) or .MoveMemory(_, _, _) or .InitMemory(_, _)
-        or .DeinitMemory(_) then Type.VoidType(),
+        .DeallocMemory(_) or .CopyMemory(_, _, _) or .MoveMemory(_, _, _) or .InitMemory(_, _) or .DeinitMemory(_) then Type.VoidType(
+        ),
         .FixedArrayLiteral(result_type, _) then result_type,
         .TakeMemory(pointer_expr, _) then {
             when typed_expr_type(pointer_expr) in {
@@ -184,10 +183,7 @@ public let typed_expr_type(expr: TypedExpr): Type = {
         },
         .DerefExpr(inner) then {
             when typed_expr_type(inner) in {
-                .ReferenceType(inner_type) or .MutableReferenceType(inner_type)
-                or .BorrowedReferenceType(inner_type) or .MutableBorrowedReferenceType(inner_type)
-                or .WeakReferenceType(inner_type) or .MutableWeakReferenceType(inner_type)
-                or .PointerType(inner_type) or .MutablePointerType(inner_type) then inner_type,
+                .ReferenceType(inner_type) or .MutableReferenceType(inner_type) or .BorrowedReferenceType(inner_type) or .MutableBorrowedReferenceType(inner_type) or .WeakReferenceType(inner_type) or .MutableWeakReferenceType(inner_type) or .PointerType(inner_type) or .MutablePointerType(inner_type) then inner_type,
                 _ then expr.expr_type,
             }
         },
@@ -223,6 +219,7 @@ public type TypedExprKind {
     ArithmeticExpr(left: TypedExpr, op: ArithmeticOperator, right: TypedExpr),
     WrappingArithmeticExpr(left: TypedExpr, op: ArithmeticOperator, right: TypedExpr),
     ComparisonExpr(left: TypedExpr, op: ComparisonOperator, right: TypedExpr),
+    IdentityExpr(left: TypedExpr, op: IdentityOperator, right: TypedExpr),
     BitwiseExpr(left: TypedExpr, op: BitwiseOperator, right: TypedExpr),
     AndExpr(left: TypedExpr, right: TypedExpr),
     OrExpr(left: TypedExpr, right: TypedExpr),
@@ -360,89 +357,87 @@ public let typed_expr_value_category(expr: TypedExpr): ValueCategory = {
 /// otherwise the walk below finds the nearest subtree that does -- the same
 /// answer the type checker's own diagnostics blame.
 public let typed_expr_span_at(expr: TypedExpr, context: CompilerContext): SourceSpan = {
-        if is_known_span(expr.span) then {
-            return expr.span;
-        };
-        return when expr.expr_kind in {
-            .Variable(symbol) then context.get_span(symbol.def_id) or else unknown_span(
-            ),
-            .CastExpr(_, inner) or .Unary(_, inner) or .RefExpr(inner) or .PtrExpr(inner) or .DerefExpr(inner)
-            or .UnsafeDerefExpr(inner) then typed_expr_span_at(inner, context),
-            .ArithmeticExpr(left, _, _) or .ComparisonExpr(left, _, _) or .BitwiseExpr(left, _, _)
-            or .AndExpr(left, _) or .OrExpr(left, _) then typed_expr_span_at(left, context),
-            .IsExpr(subject, _, _) then {
-                let subject_span = typed_expr_span_at(subject, context);
-                if is_known_span(subject_span) then subject_span else unknown_span()
-            },
-            .Call(callee, _) then typed_expr_span_at(callee, context),
-            .GenericCall(function_symbol, _, args) then {
-                let function_span = context.get_span(function_symbol.def_id) or else unknown_span(
-                );
-                if is_known_span(function_span) then function_span
-                else if args.is_empty() then unknown_span()
-                else {
-                    let first_arg = (args[0]);
-                    typed_expr_span_at(first_arg, context)
-                }
-            },
-            .MemberPath(base, _) then typed_expr_span_at(base, context),
-            .MethodReference(base, _, method, _, _, _) then {
-                let base_span = typed_expr_span_at(base, context);
-                if is_known_span(base_span) then base_span
-                else context.get_span(method.def_id) or else unknown_span()
-            },
-            .Block(statements, tail_expression) then if statements.is_empty() then {
-                when tail_expression in {
-                    .Some(tail) then typed_expr_span_at(tail, context),
-                    .None() then unknown_span(),
-                }
-            } else when statements[0] in {
-                .LetStmt(_, _, span) or .TupleLetStmt(_, _, _, span) or .AssignmentStmt(_, _, span)
-                or .ExprStmt(_, span) or .IfStmt(_, _, _, span) or .WhileStmt(_, _, span)
-                or .WhenStmt(_, _, span) or .ReturnStmt(_, span) or .BreakStmt(span) or .ContinueStmt(span)
-                or .DeferStmt(_, span) then span,
-            },
-            .IfExpr(condition, _, _) then typed_expr_span_at(condition, context),
-            .WhenExpr(subject, _) then typed_expr_span_at(subject, context),
-            .LambdaExpr(_, _, body) then typed_expr_span_at(body, context),
-            .StaticMethodCall(_, _, method, _, _, args) then {
-                let method_span = context.get_span(method.def_id) or else unknown_span(
-                );
-                if is_known_span(method_span) then method_span
-                else if args.is_empty() then unknown_span()
-                else {
-                    let first_arg = (args[0]);
-                    typed_expr_span_at(first_arg, context)
-                }
-            },
-            .TypeConstruction(identifier, _, args) then {
-                let type_span = context.get_span(identifier.def_id) or else unknown_span(
-                );
-                if is_known_span(type_span) then type_span
-                else if args.is_empty() then unknown_span()
-                else {
-                    let first_arg = (args[0]);
-                    typed_expr_span_at(first_arg, context)
-                }
-            },
-            .EnumConstruction(_, _, args) then if args.is_empty() then unknown_span()
+    if is_known_span(expr.span) then {
+        return expr.span;
+    };
+    return when expr.expr_kind in {
+        .Variable(symbol) then context.get_span(symbol.def_id) or else unknown_span(),
+        .CastExpr(_, inner) or .Unary(_, inner) or .RefExpr(inner) or .PtrExpr(inner) or .DerefExpr(inner) or .UnsafeDerefExpr(inner) then typed_expr_span_at(
+            inner,
+            context,
+        ),
+        .ArithmeticExpr(left, _, _) or .ComparisonExpr(left, _, _) or .IdentityExpr(left, _, _) or .BitwiseExpr(left, _, _) or .AndExpr(left, _) or .OrExpr(left, _) then typed_expr_span_at(
+            left,
+            context,
+        ),
+        .IsExpr(subject, _, _) then {
+            let subject_span = typed_expr_span_at(subject, context);
+            if is_known_span(subject_span) then subject_span else unknown_span()
+        },
+        .Call(callee, _) then typed_expr_span_at(callee, context),
+        .GenericCall(function_symbol, _, args) then {
+            let function_span = context.get_span(function_symbol.def_id) or else unknown_span(
+            );
+            if is_known_span(function_span) then function_span
+            else if args.is_empty() then unknown_span()
             else {
                 let first_arg = (args[0]);
                 typed_expr_span_at(first_arg, context)
-            },
-            .TraitMethodPlaceholder(base, _, method, _, _, _) then {
-                let base_span = typed_expr_span_at(base, context);
-                if is_known_span(base_span) then base_span
-                else context.get_span(method.def_id) or else unknown_span()
-            },
-            .TraitObjectConversion(inner, _, _) then typed_expr_span_at(inner, context),
-            .TraitMethodCall(receiver, _, _, _, _) then typed_expr_span_at(receiver, context),
-            .GenericInstantiation(base_type, _) then when base_type in {
-                .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then context.get_span(def_id) or else unknown_span(
-                ),
-                _ then unknown_span(),
-            },
+            }
+        },
+        .MemberPath(base, _) then typed_expr_span_at(base, context),
+        .MethodReference(base, _, method, _, _, _) then {
+            let base_span = typed_expr_span_at(base, context);
+            if is_known_span(base_span) then base_span
+            else context.get_span(method.def_id) or else unknown_span()
+        },
+        .Block(statements, tail_expression) then if statements.is_empty() then {
+            when tail_expression in {
+                .Some(tail) then typed_expr_span_at(tail, context),
+                .None() then unknown_span(),
+            }
+        } else when statements[0] in {
+            .LetStmt(_, _, span) or .TupleLetStmt(_, _, _, span) or .AssignmentStmt(_, _, span) or .ExprStmt(_, span) or .IfStmt(_, _, _, span) or .WhileStmt(_, _, span) or .WhenStmt(_, _, span) or .ReturnStmt(_, span) or .BreakStmt(span) or .ContinueStmt(span) or .DeferStmt(_, span) then span,
+        },
+        .IfExpr(condition, _, _) then typed_expr_span_at(condition, context),
+        .WhenExpr(subject, _) then typed_expr_span_at(subject, context),
+        .LambdaExpr(_, _, body) then typed_expr_span_at(body, context),
+        .StaticMethodCall(_, _, method, _, _, args) then {
+            let method_span = context.get_span(method.def_id) or else unknown_span();
+            if is_known_span(method_span) then method_span
+            else if args.is_empty() then unknown_span()
+            else {
+                let first_arg = (args[0]);
+                typed_expr_span_at(first_arg, context)
+            }
+        },
+        .TypeConstruction(identifier, _, args) then {
+            let type_span = context.get_span(identifier.def_id) or else unknown_span();
+            if is_known_span(type_span) then type_span
+            else if args.is_empty() then unknown_span()
+            else {
+                let first_arg = (args[0]);
+                typed_expr_span_at(first_arg, context)
+            }
+        },
+        .EnumConstruction(_, _, args) then if args.is_empty() then unknown_span()
+        else {
+            let first_arg = (args[0]);
+            typed_expr_span_at(first_arg, context)
+        },
+        .TraitMethodPlaceholder(base, _, method, _, _, _) then {
+            let base_span = typed_expr_span_at(base, context);
+            if is_known_span(base_span) then base_span
+            else context.get_span(method.def_id) or else unknown_span()
+        },
+        .TraitObjectConversion(inner, _, _) then typed_expr_span_at(inner, context),
+        .TraitMethodCall(receiver, _, _, _, _) then typed_expr_span_at(receiver, context),
+        .GenericInstantiation(base_type, _) then when base_type in {
+            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then context.get_span(
+                def_id,
+            ) or else unknown_span(),
             _ then unknown_span(),
-        };
+        },
+        _ then unknown_span(),
     };
-
+};

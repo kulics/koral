@@ -242,6 +242,7 @@ public let run_task_scope[T: Any](
 
 `TaskScope` 不公开 constructor 和 close。它只由 `run_task_scope` 创建，scope
 自身可跨线程共享，内部用同一 mutex/condvar 保护 pending count 与关闭状态。
+公开 handle 是 body authority：它只在 `Open` 时自行拥有 spawn/cancel authority。
 scope.spawn 接收已经配置好的 `Task[T]`：
 
 ```koral
@@ -265,8 +266,9 @@ let outcome: Result[Pair[User, Config]] = run_task_scope((scope) => {
 复杂配置仍走 `spawn(Task[T])`，所以 scope 不复制未来 Task 配置项。
 
 `run_task_scope` 在 body Error 时 cancel、drain，并返回原错误；body Ok 时正常 drain。
-业务错误由闭包自己的 `Result[T]` 表达。spawn 的底层创建失败本来就 panic；sealed scope
-上的逃逸调用同样直接 panic，而不为这个低概率调用约定保留一个错误类型。
+业务错误由闭包自己的 `Result[T]` 表达。spawn 的底层创建失败本来就 panic；sealed
+scope、或 `Draining` 中不属于 active descendant 的逃逸调用同样直接 panic，而不为
+这个低概率调用约定保留一个错误类型。
 
 ### 三态关闭与动态 fan-out
 
@@ -277,21 +279,30 @@ Scope 不能把“body 返回”和“立刻拒绝 spawn”当成同一件事，
 Open -> Draining -> Sealed
 ```
 
-- `Open`：run body 仍在，spawn 正常接受；
+- `Open`：run body 仍在，公开 TaskScope 持有 body authority，spawn/cancel 正常接受；
 - `Draining`：body 已返回，但仍有 active child；已有 child 的 descendant spawn
-  继续接受并计入 pending；
+  只能凭私有 descendant token 继续接受并计入 pending；
 - `Sealed`：pending 已归零，后续 spawn panic。
 
 spawn 必须与 closing/完成通知使用同一个 mutex 线性化：
 
-1. spawn 在锁内检查状态；
-2. `Open` 或 `Draining + pending > 0` 时先增加 pending，再启动 task；
-3. task wrapper 在用户闭包结束后通过 defer 扣 pending；
-4. wrapper 扣到 0 时，`Draining` 转为 `Sealed` 并唤醒 waiter。
+1. body spawn 在锁内检查 `Open`；child spawn 在锁内检查当前虚拟线程绑定的
+   private descendant token；
+2. `Open`，或 `Draining + pending > 0 + active branch token` 时先为新 child
+   分配 token、登记 active、增加 pending，再启动 task；
+3. 只有 std.async builder 的内部 wrapper 可在用户闭包开始前 bind token、结束
+   后 revoke token；公开 `Task` 构造与用户 closure 本身仍是普通 API；
+4. wrapper 在完成时先移除 token binding 并撤销 token，再扣 pending；
+5. wrapper 扣到 0 时，`Draining` 转为 `Sealed` 并唤醒 waiter。
+
+token registry 以当前 virtual-thread id 为键，所有修改与 state/pending 共用 scope
+mutex；它不是 TaskLocal，也不加入公开 API。token 只在 Open 或 active pending branch
+仍成立时可 bind；stale token、pending 已归零及 Sealed 都失败。公开 holder 被保存或
+传给另一条普通 task 时没有 token，因此不能靠“scope 里还有 pending”冒充合法 descendant。
 
 因此没有“父 child 正要 spawn、计数先归零、scope 已返回”的窗口。这个三态模型既支持
-同层并发 fan-out，也支持 child 在收口阶段继续创建后代；child 不需要持有特殊
-ScopedThread。
+同层并发 fan-out，也支持 child 在收口阶段继续调用现有 `scope.spawn(_parallel/_concurrent)`
+API 创建后代；child 不需要请求、保存或返回特殊 ScopedThread。
 
 ### close 的位置
 
@@ -368,11 +379,11 @@ child 可在 park point 收到 `CancellationError`，CPU/不可中断 FFI 仍需
 `check_cancellation()` 或自行合作；scope 取消后仍收口，不承诺强杀。
 
 TaskScope 是运行时 capability。Koral 当前没有 non-escaping borrowed value
-类型，因此不能在编译期阻止 scope 被保存或传出 closure。三态状态机能保证 sealed
-后的 spawn 必然 panic，但一个逃逸的 holder 若在 `Draining + pending > 0` 期间
-spawn，运行时无法区分它与合法 descendant，只能把新 child 纳入当前 drain。这个语义
-是安全但非静态约束；若将来必须编译期禁止 scope escape，再考虑专用
-ScopedContext/borrow token，而不是现在引入假型。
+类型，因此不能在编译期阻止 scope 被保存或传出 closure。公开 holder 在 `Open`
+持有 body authority；`Draining` 后只有 std 内部 active descendant token 可以继续
+spawn/cancel。token 绑定于当前 scoped wrapper 的 virtual-thread id，既支持
+parallel/concurrent child 动态 fan-out，也拒绝落到普通 task、已完成 branch 或
+sealed scope 的逃逸 holder。
 
 这不是照搬 Go `WaitGroup`。`run_task_scope` 将登记关闭、body Error policy、
 取消传播和词法返回绑定在一起，但不自动聚合异构 child 结果。
@@ -436,10 +447,12 @@ when-any 继续通过 channel 发送带类型标签的事件，或先把各 chil
 ### 2B：TaskScope
 
 1. scope 内部保存 Open/Draining/Sealed、pending count、mutex/condvar；
-2. `spawn(Task[T])` 以同一同步区完成“检查状态 + 增加 pending + spawn”；
-3. 受管 wrapper 在 `T` 发布后通过 defer 减少 pending；
+2. `spawn(Task[T])` 以同一同步区完成“验证 body/descendant authority + 分配 token
+   + 增加 pending”；task 的真正创建仍在临界区外进行，但 pending 已保留关闭；
+3. builder private wrapper bind token、执行普通用户 closure、在 `T` 发布后
+   revoke token 并减少 pending；
 4. body 返回后进入 Draining；pending 归零后 sealed；
-5. `run_task_scope` 接收 `Result[T]` body；Error 触发 cancel-and-drain。
+5. `run_task_scope` 接收 `Result[T]` body；Error 触发 cancel-and-drain；
 6. 不提供 TaskScope.wait；单项 timed wait 由 Thread.try_wait 表达。
 
 实现保持 runtime 平铺模型；scope 只是 std 层 ownership 协调器。
@@ -510,9 +523,9 @@ private field: Thread -> private field: Thread[Void]
 10. scope body 早退时等待全部 child；
 11. scope 早退、异构结果与 scoped closure 内 wait error；
 12. drop/detach 公开 Thread 后 scope 仍等待 child closure；
-13. scope spawn/close race 与逃逸 scope 的 panic；
+13. scope spawn/close race、stale branch 与 escaped scope 的 panic；
 14. scope drain、typed result、nested batch；
-15. Draining 中 parallel/concurrent descendant spawn；
+15. Draining 中 parallel/concurrent descendant spawn、动态 fan-out 与 nested batch；
 16. sendable scope 跨 OS thread 的 child spawn；
 17. Thread、Scope、PoolThread cancel 与 park wake race；
 18. cancellation propagation、deadline reason 与 child result replay；

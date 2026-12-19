@@ -407,6 +407,13 @@ public func printAST(_ node: ASTNode) {
         print("\(indent)Operator: \(op)")
         printExpression(right)
       }
+    case .identityExpression(let left, let op, let right, _):
+      print("\(indent)IdentityExpression:")
+      withIndent {
+        printExpression(left)
+        print("\(indent)Operator: \(op)")
+        printExpression(right)
+      }
     case .comparisonChainExpression(let operands, let operators, _):
       print("\(indent)ComparisonChainExpression:")
       withIndent {

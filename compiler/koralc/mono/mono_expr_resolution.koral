@@ -8,12 +8,16 @@ public let resolve_types_in_expression(mono: Monomorphizer, expr: TypedExpr): Ty
     // leaks unbound generic operands into MIR, so a tripped guard is loud.
     if mono.storage.expression_resolve_total_limit > 0 and mono.storage.expression_resolve_total_steps >= mono.storage.expression_resolve_total_limit then {
         mono.storage.expression_resolve_total_limited = true;
-        panic("KORAL_MONO_EXPR_TOTAL_LIMIT exceeded -- expression resolution budget is a runaway guard, raise or unset it");
+        panic(
+            "KORAL_MONO_EXPR_TOTAL_LIMIT exceeded -- expression resolution budget is a runaway guard, raise or unset it",
+        );
     };
 
     if mono.storage.expression_resolve_limit > 0 and mono.storage.expression_resolve_steps >= mono.storage.expression_resolve_limit then {
         mono.storage.expression_resolve_limited = true;
-        panic("KORAL_MONO_EXPR_LIMIT exceeded -- expression resolution budget is a runaway guard, raise or unset it");
+        panic(
+            "KORAL_MONO_EXPR_LIMIT exceeded -- expression resolution budget is a runaway guard, raise or unset it",
+        );
     };
     mono.storage.expression_resolve_steps += 1;
     mono.storage.expression_resolve_total_steps += 1;
@@ -54,8 +58,7 @@ public let resolve_types_in_expression(mono: Monomorphizer, expr: TypedExpr): Ty
         .DerefExpr(inner) then {
             let new_inner = resolve_types_in_expression(mono, inner);
             let resolved_type = when new_inner.expr_type in {
-                .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .WeakReferenceType(inner_ref)
-                or .MutableWeakReferenceType(inner_ref) then resolve_parameterized_type(
+                .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then resolve_parameterized_type(
                     mono,
                     inner_ref,
                 ),
@@ -187,9 +190,7 @@ public let resolve_types_in_expression(mono: Monomorphizer, expr: TypedExpr): Ty
                                         .TraitObject(trait_def_id, _, _) then Option[DefId].Some(
                                             trait_def_id,
                                         ),
-                                        .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref)
-                                        or .WeakReferenceType(inner_ref)
-                                        or .MutableWeakReferenceType(inner_ref) then when resolve_parameterized_type(
+                                        .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then when resolve_parameterized_type(
                                             mono,
                                             inner_ref,
                                         ) in {
@@ -327,8 +328,7 @@ public let resolve_types_in_expression(mono: Monomorphizer, expr: TypedExpr): Ty
                                 .Function() then true,
                                 _ then false,
                             },
-                            .MethodReference(_, _, _, _, _, _) or .TraitMethodPlaceholder(_, _, _, _, _, _)
-                            or .Call(_, _) then true,
+                            .MethodReference(_, _, _, _, _, _) or .TraitMethodPlaceholder(_, _, _, _, _, _) or .Call(_, _) then true,
                             _ then false,
                         };
                         if not bound_is_callable then {
@@ -481,6 +481,7 @@ let mono_debug_expr_kind(mono: Monomorphizer, expr: TypedExpr): String = {
         .AndExpr(_, _) then "and",
         .OrExpr(_, _) then "or",
         .ComparisonExpr(_, _, _) then "comparison",
+        .IdentityExpr(_, _, _) then "identity",
         .ArithmeticExpr(_, _, _) then "arithmetic",
         .WrappingArithmeticExpr(_, _, _) then "wrapping-arithmetic",
         .BitwiseExpr(_, _, _) then "bitwise",
@@ -532,10 +533,8 @@ let instantiated_extension_method_type_matches_expected_pattern(
     };
     return when expected in {
         .GenericParameter(_) then true,
-        .FunctionType(expected_params, expected_return, _)
-        or .ForeignFunctionType(expected_params, expected_return) then when actual in {
-            .FunctionType(actual_params, actual_return, _)
-            or .ForeignFunctionType(actual_params, actual_return) then {
+        .FunctionType(expected_params, expected_return, _) or .ForeignFunctionType(expected_params, expected_return) then when actual in {
+            .FunctionType(actual_params, actual_return, _) or .ForeignFunctionType(actual_params, actual_return) then {
                 if actual_params.count() != expected_params.count() then {
                     return false;
                 };
@@ -685,8 +684,7 @@ let resolve_member_field_type(
 ): Type = {
     let resolved_base = resolve_parameterized_type(mono, base_type);
     when resolved_base in {
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .WeakReferenceType(inner)
-        or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then {
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then {
             return resolve_member_field_type(mono, inner, member_name, fallback);
         },
         .GenericStruct(template_def_id, args) then {
@@ -704,11 +702,9 @@ let resolve_member_field_type(
             when mono.storage.generic_templates.struct_by_def_id(template_def_id) in {
                 .Some(template) then {
                     let mutable subst = Dict[String, Type].new();
-                    for pair in template.type_parameters.lazy().zip[
-                        Type,
-                        ListIterator[Type],
-                        List[Type],
-                    ](args) then {
+                    for pair in template.type_parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                        args,
+                    ) then {
                         subst.insert(pair.first.name, (pair.second));
                     };
                     // `args` may be shorter than the parameter list, so the floor
@@ -766,10 +762,7 @@ let resolve_member_path_type(
     };
 };
 
-let mono_enum_case_name_matches(
-    pattern_case_name: String,
-    enum_case_name: String,
-): Bool = {
+let mono_enum_case_name_matches(pattern_case_name: String, enum_case_name: String): Bool = {
     if enum_case_name == pattern_case_name then {
         return true;
     };
@@ -802,9 +795,7 @@ let mono_get_enum_case_field_types(
     case_name: String,
 ): List[Type] = {
     let inner_type = when subject_type in {
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-        or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-        or .MutableWeakReferenceType(inner) then inner,
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
         _ then subject_type,
     };
     return when inner_type in {
@@ -839,11 +830,9 @@ let mono_get_enum_case_field_types(
                 ) in {
                     .Some(cases) then {
                         let mutable bindings = Dict[String, Type].new();
-                        for pair in enum_template.type_parameters.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](args) then {
+                        for pair in enum_template.type_parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                            args,
+                        ) then {
                             bindings.insert(pair.first.name, (pair.second));
                         };
                         let mutable result = List[Type].new();
@@ -898,9 +887,7 @@ let mono_get_struct_pattern_field_types(
     pattern_def_id: DefId,
 ): List[Type] = {
     let inner_type = when subject_type in {
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-        or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-        or .MutableWeakReferenceType(inner) then inner,
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
         _ then subject_type,
     };
     return when inner_type in {
@@ -930,11 +917,9 @@ let mono_get_struct_pattern_field_types(
                     ) in {
                         .Some(fields) then {
                             let mutable bindings = Dict[String, Type].new();
-                            for pair in struct_template.type_parameters.lazy().zip[
-                                Type,
-                                ListIterator[Type],
-                                List[Type],
-                            ](args) then {
+                            for pair in struct_template.type_parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                                args,
+                            ) then {
                                 bindings.insert(pair.first.name, (pair.second));
                             };
                             for field in fields then {
@@ -1142,14 +1127,12 @@ let mono_register_pattern_binding_types_in_expr(
             symbol,
             bindings,
         ),
-        .CastExpr(_, inner) or .TraitObjectConversion(inner, _, _) or .Unary(_, inner) or .RefExpr(inner)
-        or .PtrExpr(inner) or .DerefExpr(inner) then mono_register_pattern_binding_types_in_expr(
+        .CastExpr(_, inner) or .TraitObjectConversion(inner, _, _) or .Unary(_, inner) or .RefExpr(inner) or .PtrExpr(inner) or .DerefExpr(inner) then mono_register_pattern_binding_types_in_expr(
             mono,
             inner,
             bindings,
         ),
-        .ArithmeticExpr(left, _, right) or .ComparisonExpr(left, _, right) or .BitwiseExpr(left, _, right)
-        or .AndExpr(left, right) or .OrExpr(left, right) then {
+        .ArithmeticExpr(left, _, right) or .ComparisonExpr(left, _, right) or .IdentityExpr(left, _, right) or .BitwiseExpr(left, _, right) or .AndExpr(left, right) or .OrExpr(left, right) then {
             mono_register_pattern_binding_types_in_expr(mono, left, bindings);
             mono_register_pattern_binding_types_in_expr(mono, right, bindings);
         },
@@ -1212,7 +1195,11 @@ let mono_register_pattern_binding_types_in_expr(
             when node in {
                 .FixedArrayLiteral(_, elements) then {
                     for element in elements then {
-                        mono_register_pattern_binding_types_in_expr(mono, element, bindings);
+                        mono_register_pattern_binding_types_in_expr(
+                            mono,
+                            element,
+                            bindings,
+                        );
                     };
                 },
                 .EmptyWeakRef(_) then {},
@@ -1246,14 +1233,12 @@ let mono_register_pattern_binding_types_in_expr(
                     bindings,
                 ),
                 .EmptyBlock(_) then {},
-
                 .DeallocMemory(pointer_expr) then mono_register_pattern_binding_types_in_expr(
                     mono,
                     pointer_expr,
                     bindings,
                 ),
-                .CopyMemory(dest, source, count) or .MoveMemory(dest, source, count)
-        or .CompareMemory(dest, source, count) then {
+                .CopyMemory(dest, source, count) or .MoveMemory(dest, source, count) or .CompareMemory(dest, source, count) then {
                     mono_register_pattern_binding_types_in_expr(mono, dest, bindings);
                     mono_register_pattern_binding_types_in_expr(mono, source, bindings);
                     mono_register_pattern_binding_types_in_expr(mono, count, bindings);

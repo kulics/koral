@@ -133,7 +133,12 @@ L1–L5 语义与死锁责任表不变。L1 自旋退避的 `yield_thread()` = �
   `try_wait(): Result[Option[T]]` 重放完成值；detach/id/name 维持既有语义；
   `cancel` / `cancel_after` 请求 cooperative cancellation。
 - **词法 scope**：`run_task_scope` 登记由它创建的异构 Thread，body 返回后进入
-  quiescent drain；body Result.Error 自动 cancel sibling，但不聚合异构 result。详见
+  `Open -> Draining -> Sealed` drain；body Result.Error 自动 cancel sibling，但不
+  聚合异构 result。公开 TaskScope 只在 body 的 `Open` 阶段授予 authority；内部
+  Task wrapper 在 scoped child 执行期间按 virtual-thread id bind 私有 descendant
+  token，使 parallel/concurrent child 可继续动态 fan-out。普通 task 或已完成 child
+  仅持有逃逸的公开 handle，不能在 Draining 靠其它 pending branch 续生任务。token
+  不是 TaskLocal，不改变公开 Task closure API。详见
   [`task-lifecycle-design.md`](task-lifecycle-design.md)。
 - **退役**（2026-12-03）：`pin_current_thread` / `unpin_current_thread`（迁移没了，坑没了）、`Task.set_os_thread()`（= `Task.parallel` 的旧名）、`run_blocking`（补偿对象「共享池」不存在了）、`KORAL_WORKERS`（池配置转库层）。
 - **编译器触点**：创建 intrinsic 双镜像（parallel / concurrent），koralc + compiler-reference 两侧同批改——仍是本设计唯一的编译器触点。

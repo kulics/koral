@@ -1016,7 +1016,7 @@ Operator precedence from high to low:
 6. Bitwise AND: `&`
 7. Bitwise XOR: `^`
 8. Bitwise OR: `|`
-9. Comparison: `==`, `!=`, `<`, `>`, `<=`, `>=`
+9. Comparison: `==`, `!=`, `===`, `!==`, `<`, `>`, `<=`, `>=`
 10. Range: `..`, `..<`, `<..`, `<..<` (closed); `...`, `...<`, `<...` (open)
 11. Pattern test: `is`, `is not`
 12. Logical NOT: `not`
@@ -3366,7 +3366,9 @@ Exact implementation-type tests on trait objects are described under [Exact Type
 
 ### Operator Overloading
 
-Koral supports trait-based operator overloading for arithmetic, bitwise, and comparison operations. Subscripts are built in and are not user-overloadable.
+Koral supports trait-based operator overloading for arithmetic, bitwise, and
+value comparison operations. Subscripts and reference-identity comparisons are
+built in and are not user-overloadable.
 
 The built-in operator mappings are:
 
@@ -3383,6 +3385,29 @@ The built-in operator mappings are:
 - `<<` -> `ShiftLeft[R]` via `shift_left(self, other: R): Self`
 - `>>` -> `ShiftRight[R]` via `shift_right(self, other: R): Self`
 - `==` / `!=` -> `Eq` via `equals(self, other: Self): Bool`
+- `===` / `!==` are builtin reference-identity comparisons. They never dispatch
+  through `Eq`; their operands must have exactly the same static type.
+
+#### Reference identity
+
+`a === b` is available only for a concrete `type mutable` nominal or a concrete
+trait object. A mutable object's copy/assignment shares the same managed
+identity. Trait-object identity is its erased handle identity: copying,
+passing, returning, or replaying the same handle preserves identity, while two
+separate value boxings or separate mutable objects do not become identical even
+when their contents and `message()` text match. `!==` is exactly the negation of
+`===`.
+
+The syntax deliberately has no identity trait or generic bound. A bare type
+parameter is rejected even under `T: mutable` or a trait bound, so
+monomorphization cannot turn an invalid template into valid syntax. Plain
+`type`, enum, scalar, String, Pair, Option, Result, slice, fixed array, raw
+pointer, C function pointer, foreign type, and `Weak` are outside the first
+support set. Concrete value versus trait object, different trait declarations,
+and different trait type arguments also cannot be compared implicitly.
+
+`Result[T].equals` uses payload equality for `Ok`; for `Error` it compares the
+`Error` trait-object identity, not message, source, kind, or concrete value.
 - `<` / `>` / `<=` / `>=` -> `Ord` via `compare(self, other: Self): Int`
 
 Same-direction chained ordering comparisons such as `a < b < c` are syntax sugar over these existing comparison operators. The compiler lowers them into pairwise comparisons with single-evaluation and short-circuit semantics; they do not introduce a separate trait or dispatch mechanism.

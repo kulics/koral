@@ -92,11 +92,13 @@ struct __koral_WeakRef {
 struct __koral_TraitRef {
     void* ptr;          // 指向目标值；所属 control 块在 ptr - 1
     const void* vtable; // 静态 vtable 实例，第一个成员是 struct __koral_VTableHeader _Base
+    void* identity;     // stable erased handle identity, independent of payload equality/vtable
 };
 
 struct __koral_TraitWeakRef {
     void* control;
     const void* vtable;
+    void* identity;
 };
 
 struct __koral_Closure {

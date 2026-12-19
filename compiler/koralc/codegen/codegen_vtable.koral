@@ -209,10 +209,7 @@ given CodeGen {
         // vtable 槽的实参是 ownership-first 转移（callee 侧释放一份 +1），
         // 方法体跑借用约定时不释放——直入槽位就没人放了。wrapper 代管。
         let mutable extra_index = 1;
-        while self.context.get_function_param_type(
-            actual_method_def_id,
-            extra_index,
-        ) is .Some(_) then {
+        while self.context.get_function_param_type(actual_method_def_id, extra_index) is .Some(_) then {
             if self.borrowed_param_slots.get(
                 borrowed_slot_key(actual_method_def_id.id, extra_index),
             ) is .Some(_) then {
@@ -408,11 +405,16 @@ given CodeGen {
                     self.resolve_type_node_for_vtable(return_type, bindings),
                 )
             },
-            .FixedArray(len, element, span) then Type.FixedArrayType(len, self.resolve_type_node_for_vtable(element, bindings)),
+            .FixedArray(len, element, span) then Type.FixedArrayType(
+                len,
+                self.resolve_type_node_for_vtable(element, bindings),
+            ),
             .ForeignFunction(param_types, return_type, span) then {
                 let mutable resolved_params = List[Type].new();
                 for pt in param_types then {
-                    resolved_params.push(self.resolve_type_node_for_vtable(pt, bindings));
+                    resolved_params.push(
+                        self.resolve_type_node_for_vtable(pt, bindings),
+                    );
                 };
                 Type.ForeignFunctionType(
                     types_to_param_entries(resolved_params),
@@ -473,9 +475,7 @@ given CodeGen {
             self.concretize_codegen_type(t),
         );
         return when resolved in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-            or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then self.normalize_vtable_receiver_type(
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then self.normalize_vtable_receiver_type(
                 self.concretize_codegen_type(inner),
             ),
             _ then resolved,
@@ -706,10 +706,12 @@ given CodeGen {
 
     type_module_path(self, t: Type): List[String] = {
         return when t in {
-            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then self.context.get_module_path(def_id) or else List[String].new(
+            .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then self.context.get_module_path(
+                def_id,
+            ) or else List[String].new(),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then self.type_module_path(
+                inner,
             ),
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then self.type_module_path(inner),
             _ then List[String].new(),
         };
     };
@@ -776,7 +778,9 @@ given CodeGen {
         let mutable pending = List[DefId].new();
         pending.push(vtable_trait_id);
         while not pending.is_empty() then {
-            let current = pending.pop() or else { break; };
+            let current = pending.pop() or else {
+                break;
+            };
             if visited.contains(current.id) then {
                 continue;
             };
@@ -1122,10 +1126,7 @@ given CodeGen {
             let actual_call_arg = when extra_param_types.get(extra_index) in {
                 .Some(wrapper_param_type) then {
                     let body_borrowed = self.borrowed_param_slots.get(
-                        borrowed_slot_key(
-                            actual_method_def_id.id,
-                            extra_index + 1,
-                        ),
+                        borrowed_slot_key(actual_method_def_id.id, extra_index + 1),
                     ) is .Some(_);
                     let mutable actual_param_type = self.context.get_function_param_type(
                         actual_method_def_id,
@@ -1175,8 +1176,12 @@ given CodeGen {
                 "struct __koral_Ref",
                 "(struct __koral_Ref){ .ptr = self_val.ptr }",
             );
-            self.buffer.push_string("    \(self.rc_retain_fn(wrapper_self_type))(self_val.ptr);\n");
-            self.buffer.push_string("    \(self.rc_retain_fn(wrapper_self_type))(\(ref_var).ptr);\n");
+            self.buffer.push_string(
+                "    \(self.rc_retain_fn(wrapper_self_type))(self_val.ptr);\n",
+            );
+            self.buffer.push_string(
+                "    \(self.rc_retain_fn(wrapper_self_type))(\(ref_var).ptr);\n",
+            );
 
             let mutable wrapper_param_types = List[String].new();
             wrapper_param_types.push("struct __koral_Ref");
@@ -1222,10 +1227,7 @@ given CodeGen {
         if is_void_return then {
             self.buffer.push_string("    \(actual_method_c_name)(\(call_args_str));\n");
             for pair in extra_release_names.lazy().enumerate() then {
-                self.append_drop_statement(
-                    extra_release_types[pair.first],
-                    pair.second,
-                );
+                self.append_drop_statement(extra_release_types[pair.first], pair.second);
             };
             self.buffer.push_string(
                 "    \(self.rc_release_fn(concrete_type))(self_ref.ptr, \(self.drop_function_pointer(concrete_type)));\n",
@@ -1235,10 +1237,7 @@ given CodeGen {
                 "    \(return_c_type) __koral_ret = \(actual_method_c_name)(\(call_args_str));\n",
             );
             for pair in extra_release_names.lazy().enumerate() then {
-                self.append_drop_statement(
-                    extra_release_types[pair.first],
-                    pair.second,
-                );
+                self.append_drop_statement(extra_release_types[pair.first], pair.second);
             };
             self.buffer.push_string(
                 "    \(self.rc_release_fn(concrete_type))(self_ref.ptr, \(self.drop_function_pointer(concrete_type)));\n",
@@ -1301,7 +1300,9 @@ given CodeGen {
         for member in members then {
             let method_c_name = self.sanitize_codegen_identifier(member.name);
 
-            let function_ref = when actual_method_def_ids.get(member.trait_method_def_id.id) in {
+            let function_ref = when actual_method_def_ids.get(
+                member.trait_method_def_id.id,
+            ) in {
                 .Some(def_id) then {
                     let actual_symbol = self.resolve_vtable_method_symbol(
                         concrete_type,
@@ -1533,9 +1534,7 @@ given CodeGen {
             return false;
         };
         return when first.param_type in {
-            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_)
-            or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_) or .MutableWeakReferenceType(_)
-            or .PointerType(_) or .MutablePointerType(_) then false,
+            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_) or .MutableWeakReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then false,
             _ then true,
         };
     };
@@ -1637,17 +1636,12 @@ given CodeGen {
         // Identity: the parent constraint carries the declaration it names.
         when self.program.trait_by_def_id(parent.def_id) in {
             .Some(parent_info) then {
-                for pair in parent_info.type_params.lazy().zip[
-                    TypeNode,
-                    ListIterator[TypeNode],
-                    List[TypeNode],
-                ](parent.type_arg_nodes) then {
+                for pair in parent_info.type_params.lazy().zip[TypeNode, ListIterator[TypeNode], List[TypeNode]](
+                    parent.type_arg_nodes,
+                ) then {
                     result.insert(
                         pair.first.name,
-                        self.resolve_type_node_for_vtable(
-                            pair.second,
-                            bindings,
-                        ),
+                        self.resolve_type_node_for_vtable(pair.second, bindings),
                     );
                 };
             },
@@ -1673,9 +1667,7 @@ given CodeGen {
             let is_self = param.name == "self";
             if param_index == 0 and is_self then {
                 self_by_value = when bound_type in {
-                    .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_)
-                    or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_)
-                    or .MutableWeakReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then false,
+                    .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_) or .MutableWeakReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then false,
                     _ then true,
                 };
             };
@@ -1719,8 +1711,9 @@ given CodeGen {
             .TraitObject(trait_def_id, args, _) then Option[CanonicalTraitRef].Some(
                 CanonicalTraitRef(def_id_spelling(trait_def_id), trait_def_id, args),
             ),
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then self.trait_target_ref(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then self.trait_target_ref(
+                inner,
+            ),
             _ then Option[CanonicalTraitRef].None(),
         };
     };
@@ -1728,10 +1721,11 @@ given CodeGen {
     trait_conversion_source_concrete_type(self, t: Type): Option[Type] = {
         let _ = self;
         return when t in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then if inner is .TraitObject(...) then Option[Type].None(
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then if inner is .TraitObject(...) then Option[Type].None(
             ) else Option[Type].Some(inner),
-            .StructureType(_) or .EnumType(_) or .OpaqueType(_) or .GenericStruct(...) or .GenericEnum(...) then Option[Type].Some(t),
+            .StructureType(_) or .EnumType(_) or .OpaqueType(_) or .GenericStruct(...) or .GenericEnum(...) then Option[Type].Some(
+                t,
+            ),
             _ then Option[Type].None(),
         };
     };
@@ -1800,12 +1794,7 @@ given CodeGen {
             ),
             .Cast(_, target_type, _) then target_type,
             .Intrinsic(node) then when node in {
-                .AllocMemory(_, result_type) or .AllocString(_, result_type)
-                or .EmptyWeakRef(result_type) or .DowngradeRef(_, result_type)
-                or .UpgradeRef(_, result_type)
-                or .TakeMemory(_, result_type) or .NullPtr(result_type)
-                or .FixedArrayLiteral(result_type, _)
-                or .TraitObjectDowncast(_, result_type) then result_type,
+                .AllocMemory(_, result_type) or .AllocString(_, result_type) or .EmptyWeakRef(result_type) or .DowngradeRef(_, result_type) or .UpgradeRef(_, result_type) or .TakeMemory(_, result_type) or .NullPtr(result_type) or .FixedArrayLiteral(result_type, _) or .TraitObjectDowncast(_, result_type) then result_type,
                 _ then Type.Unknown(),
             },
             .Lambda(lambda) then lambda.lambda_type,
@@ -2021,8 +2010,7 @@ given CodeGen {
                 local_types,
                 requests,
             ),
-            .CopyMemory(dest, source, count) or .MoveMemory(dest, source, count)
-        or .CompareMemory(dest, source, count) then {
+            .CopyMemory(dest, source, count) or .MoveMemory(dest, source, count) or .CompareMemory(dest, source, count) then {
                 self.collect_implicit_trait_object_vtable_requests_in_value(
                     dest,
                     local_types,
@@ -2137,20 +2125,17 @@ given CodeGen {
                 count,
                 out,
             ),
-.EmptyBlock(_) or .EmptyWeakRef(_) then {},
-
+            .EmptyBlock(_) or .EmptyWeakRef(_) then {},
             .DeallocMemory(pointer) then self.collect_trait_object_conversions_in_value(
                 pointer,
                 out,
             ),
-            .CopyMemory(dest, source, count) or .MoveMemory(dest, source, count)
-        or .CompareMemory(dest, source, count) then {
+            .CopyMemory(dest, source, count) or .MoveMemory(dest, source, count) or .CompareMemory(dest, source, count) then {
                 self.collect_trait_object_conversions_in_value(dest, out);
                 self.collect_trait_object_conversions_in_value(source, out);
                 self.collect_trait_object_conversions_in_value(count, out);
             },
-            .DowngradeRef(value, _) or .UpgradeRef(value, _) or .TraitObjectMatches(value, _, _, _, _)
-            or .TraitObjectDowncast(value, _) then self.collect_trait_object_conversions_in_value(
+            .DowngradeRef(value, _) or .UpgradeRef(value, _) or .TraitObjectMatches(value, _, _, _, _) or .TraitObjectDowncast(value, _) then self.collect_trait_object_conversions_in_value(
                 value,
                 out,
             ),
@@ -2353,14 +2338,16 @@ given CodeGen {
         // 同名 trait 才不会在第一步就比成相等。
         let mutable keyed_requests = List[Pair[String, VtableCodegenRequest]].new();
         for req in sorted_requests then {
-            keyed_requests.push(Pair[String, VtableCodegenRequest](
-                self.trait_vtable_identity_key(
-                    req.concrete_type,
-                    req.trait_def_id,
-                    req.trait_type_args,
+            keyed_requests.push(
+                Pair[String, VtableCodegenRequest](
+                    self.trait_vtable_identity_key(
+                        req.concrete_type,
+                        req.trait_def_id,
+                        req.trait_type_args,
+                    ),
+                    req,
                 ),
-                req,
-            ));
+            );
         };
         keyed_requests.sort_by((p) => p.first);
         let mutable resorted = List[VtableCodegenRequest].new();
@@ -2503,11 +2490,12 @@ given CodeGen {
         let normalized_concrete_type = concrete_type;
         let trait_object_like_source = when normalized_concrete_type in {
             .TraitObject(...) then true,
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then inner is .TraitObject(...),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then inner is .TraitObject(...),
             _ then false,
         };
-        let concrete_c_name = self.concrete_type_c_name(normalized_concrete_type) or else self.c_type_name(normalized_concrete_type);
+        let concrete_c_name = self.concrete_type_c_name(normalized_concrete_type) or else self.c_type_name(
+            normalized_concrete_type,
+        );
         let vtable_name = self.vtable_instance_name_with_args(
             trait_name,
             trait_def_id,
@@ -2524,9 +2512,21 @@ given CodeGen {
         } else {
             self.buffer.push_string("\(result).vtable = &\(vtable_name);\n");
         };
+        self.add_indent();
+        if trait_object_like_source then {
+            self.buffer.push_string("\(result).identity = \(ref_value).identity;\n");
+        } else if self.uses_managed_nominal_representation(normalized_concrete_type) then {
+            self.buffer.push_string(
+                "\(result).identity = ((struct \(concrete_c_name)*)\(ref_value).ptr)->ptr;\n",
+            );
+        } else {
+            self.buffer.push_string("\(result).identity = \(result).ptr;\n");
+        };
         if retain_source then {
             self.add_indent();
-            self.buffer.push_string("\(self.rc_retain_fn(normalized_concrete_type))(\(result).ptr);\n");
+            self.buffer.push_string(
+                "\(self.rc_retain_fn(normalized_concrete_type))(\(result).ptr);\n",
+            );
         };
         return result;
     };

@@ -87,6 +87,19 @@ let v = Vec(1, 2);
 
 ⇒ 用户不得依赖「是不是引用计数」「有没有装箱」。这两件事被明确开除出语言契约。
 
+### 引用身份
+
+只有 `type mutable` 有 managed-object identity；普通 `type` 没有可观察 identity，
+因为编译器可以栈内联、拷贝或装箱而不改变源码语义。内建 `===` / `!==` 把这种
+区分封闭在 concrete declaration 上：mutable nominal 比较 stable managed payload
+identity，trait object 比较独立 erased-handle identity token。它不比较字段、
+raw/C layout 地址、vtable 或 trait method 结果。
+
+`===` 不创造 `Identity` trait 或 bound；裸 TypeVar 永远拒绝。plain value boxing
+给每次 trait conversion 一个新 token；copy/assignment/return/parameter/replay
+复制现有 token；同一 mutable object 多次转换到同一 trait 取同一 object identity。
+Weak/raw pointer/foreign/C function pointer 不在支持集，需各走其领域 API。
+
 ### `Clone` 是浅拷贝
 
 `clone(self): Self` 复制句柄或底仓一层，**不递归深拷贝**。嵌套的 `type mutable` 元素保持共享。

@@ -139,9 +139,9 @@ given TypeChecker {
         let _ = self;
         return when expr in {
             .OrReturnExpr(_, _) then true,
-            .ArithmeticExpr(left, _, right, _) or .ComparisonExpr(left, _, right, _) then self.expr_contains_or_return(left) or self.expr_contains_or_return(
-                right,
-            ),
+            .ArithmeticExpr(left, _, right, _) or .ComparisonExpr(left, _, right, _) then self.expr_contains_or_return(
+                left,
+            ) or self.expr_contains_or_return(right),
             .ComparisonChainExpr(operands, _, _) then {
                 for operand in operands then {
                     if self.expr_contains_or_return(operand) then {
@@ -150,9 +150,9 @@ given TypeChecker {
                 };
                 false
             },
-            .BitwiseExpr(left, _, right, _) or .AndExpr(left, right, _) or .OrExpr(left, right, _) then self.expr_contains_or_return(left) or self.expr_contains_or_return(
-                right,
-            ),
+            .BitwiseExpr(left, _, right, _) or .AndExpr(left, right, _) or .OrExpr(left, right, _) then self.expr_contains_or_return(
+                left,
+            ) or self.expr_contains_or_return(right),
             .OrElseExpr(operand, default_expr, _) then self.expr_contains_or_return(
                 operand,
             ) or self.expr_contains_or_return(default_expr),
@@ -170,9 +170,9 @@ given TypeChecker {
                 };
                 left_has or right_has
             },
-            .Unary(_, inner, _) or .CastExpr(_, inner, _) or .RefExpr(inner, _, _) or .WeakrefExpr(inner, _)
-            or .PtrExpr(inner, _, _) or .DerefExpr(inner, _) or .UnsafeDerefExpr(inner, _)
-            or .UpgradeExpr(inner, _) then self.expr_contains_or_return(inner),
+            .Unary(_, inner, _) or .CastExpr(_, inner, _) or .RefExpr(inner, _, _) or .WeakrefExpr(inner, _) or .PtrExpr(inner, _, _) or .DerefExpr(inner, _) or .UnsafeDerefExpr(inner, _) or .UpgradeExpr(inner, _) then self.expr_contains_or_return(
+                inner,
+            ),
             .Call(callee, args, _) then {
                 if self.expr_contains_or_return(callee) then {
                     return true;
@@ -345,8 +345,7 @@ given TypeChecker {
             return false;
         };
         let normalized = when base_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then base_type,
         };
         return self.has_explicit_trait_conformance(normalized, drop_def_id, "Drop");
@@ -457,7 +456,9 @@ given TypeChecker {
         else if global_sym_opt is .Some(s) then s
         else {
             let mutable fallback_type_opt = self.storage.global_scope.lookup_type(name);
-            let mutable resolved_named_type_opt = self.try_resolve_named_type_without_diag(name);
+            let mutable resolved_named_type_opt = self.try_resolve_named_type_without_diag(
+                name,
+            );
             // A type the current file cannot see is undeclared here (§3.3):
             // drop it before the spelling can answer as a type name, so it
             // falls to the ordinary "Undefined variable" complaint below.
@@ -611,10 +612,7 @@ given TypeChecker {
         // 的当口。禁的是「作值」这个形态本身，与 unsafe 上下文无关。
         if normalized_sym.kind is .Function() and self.storage.call_callee_check_depth == 0 then {
             if self.context().def_is_unsafe(normalized_sym.def_id) then {
-                self.push_diagnostic_at_span(
-                    unsafe_fn_as_value_message(name),
-                    span,
-                );
+                self.push_diagnostic_at_span(unsafe_fn_as_value_message(name), span);
             };
         };
         // B4（unsafe-design.md §C）：`let unsafe foreign` 全局量的读 / 写。
@@ -668,6 +666,12 @@ given TypeChecker {
                 right,
                 scope,
             ),
+            .IdentityExpr(left, op, right, _) then self.check_identity_expr_ref(
+                left,
+                op,
+                right,
+                scope,
+            ),
             .ComparisonChainExpr(operands, operators, _) then self.check_comparison_chain_expr_ref(
                 operands,
                 operators,
@@ -686,9 +690,7 @@ given TypeChecker {
                     self.require_unsafe_operation(expr, unsafe_deref_message);
                 };
                 let inner_t = when typed_inner.expr_type in {
-                    .MutableReferenceType(inner_ref) or .ReferenceType(inner_ref)
-                    or .MutableBorrowedReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-                    or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then {
+                    .MutableReferenceType(inner_ref) or .ReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then {
                         when inner_ref in {
                             .TraitObject(...) then {
                                 self.push_expr_diagnostic(
@@ -965,7 +967,10 @@ given TypeChecker {
                 );
                 resolved
             },
-            .MutableReferenceType(inner) or .ReferenceType(inner) then self.resolve_member_type(inner, member),
+            .MutableReferenceType(inner) or .ReferenceType(inner) then self.resolve_member_type(
+                inner,
+                member,
+            ),
             .MutableBorrowedReferenceType(inner) then self.resolve_member_type(
                 inner,
                 member,
@@ -1095,11 +1100,9 @@ given TypeChecker {
                 when self.storage.generic_templates.struct_by_def_id(tplDefId) in {
                     .Some(struct_template) then {
                         let mutable bindings = Dict[String, Type].new();
-                        for pair in struct_template.type_parameters.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](args) then {
+                        for pair in struct_template.type_parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                            args,
+                        ) then {
                             let tp = pair.first;
                             bindings.insert(tp.name, (pair.second));
                         };
@@ -1138,11 +1141,12 @@ given TypeChecker {
                     .Some(parts) then {
                         when parts.first in {
                             .Identifier(base_name, _) then {
-                                callee_is_type_member = self.is_upper_first_char(base_name)
-                                    and self.try_resolve_named_type_in_scope_without_diag(
-                                        base_name,
-                                        scope,
-                                    ) is .Some(_);
+                                callee_is_type_member = self.is_upper_first_char(
+                                    base_name,
+                                ) and self.try_resolve_named_type_in_scope_without_diag(
+                                    base_name,
+                                    scope,
+                                ) is .Some(_);
                             },
                             _ then {},
                         };
@@ -1308,7 +1312,9 @@ given TypeChecker {
                                                 // 「cannot be called explicitly」——
                                                 // 不落值位回退（会叠一条
                                                 // Member not found）。
-                                                return self.empty_typed_block(Type.Unknown());
+                                                return self.empty_typed_block(
+                                                    Type.Unknown(),
+                                                );
                                             } else if self.reject_inaccessible_method_from_current_context(
                                                 method,
                                                 parts.second,
@@ -1456,9 +1462,7 @@ given TypeChecker {
 
     is_literal_expr(self, expr: Expr): Bool = {
         return when expr in {
-            .StringLiteral(...) or .IntegerLiteral(...) or .FloatLiteral(...) or .BoolLiteral(...)
-            or .RuneLiteral(...) or .InterpolatedString(_, _) or .DictLiteral(_, _)
-            or .CollectionLiteral(_, _) or .EmptyLiteral(_) then true,
+            .StringLiteral(...) or .IntegerLiteral(...) or .FloatLiteral(...) or .BoolLiteral(...) or .RuneLiteral(...) or .InterpolatedString(_, _) or .DictLiteral(_, _) or .CollectionLiteral(_, _) or .EmptyLiteral(_) then true,
             _ then false,
         };
     };
@@ -1515,8 +1519,7 @@ given TypeChecker {
         };
 
         let normalized = when base_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then base_type,
         };
 
@@ -1561,8 +1564,7 @@ given TypeChecker {
                         // them (it returned at the first hit); the ambiguity
                         // scan visits every constraint, so filter them up
                         // front instead of flattening them into an error.
-                        if not cn_def_id.is_valid()
-                            or self.trait_def_id_of(cn) is .None() then {
+                        if not cn_def_id.is_valid() or self.trait_def_id_of(cn) is .None() then {
                             continue;
                         };
                         let mutable hit_method = Option[DefId].None();
@@ -1577,7 +1579,9 @@ given TypeChecker {
                                     .Ok(methods) then {
                                         when methods.get(method_name) in {
                                             .Some(member) then {
-                                                hit_method = Option[DefId].Some(member.def_id);
+                                                hit_method = Option[DefId].Some(
+                                                    member.def_id,
+                                                );
                                             },
                                             .None() then {},
                                         };
@@ -1624,9 +1628,7 @@ given TypeChecker {
                                     .None() then {
                                         matched_method = Option[DefId].Some(mid);
                                         matched_name = Option[String].Some(cn);
-                                        matched_trait_id = Option[DefId].Some(
-                                            cn_def_id,
-                                        );
+                                        matched_trait_id = Option[DefId].Some(cn_def_id);
                                     },
                                 };
                             },
@@ -1677,10 +1679,7 @@ given TypeChecker {
                         .Ok(methods) then {
                             if methods.get(method_name) is .Some(_) then {
                                 return Option[TraitConstraintHit].Some(
-                                    TraitConstraintHit(
-                                        template.trait_def_id,
-                                        trait_name,
-                                    ),
+                                    TraitConstraintHit(template.trait_def_id, trait_name),
                                 );
                             };
                         },
@@ -1697,10 +1696,7 @@ given TypeChecker {
                         method_name,
                     ) is .Some(_) then {
                         return Option[TraitConstraintHit].Some(
-                            TraitConstraintHit(
-                                template.trait_def_id,
-                                trait_name,
-                            ),
+                            TraitConstraintHit(template.trait_def_id, trait_name),
                         );
                     };
                 };
@@ -1734,8 +1730,7 @@ given TypeChecker {
             return false;
         };
         let normalized = when actual_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) then inner,
             _ then actual_type,
         };
         return when normalized in {
@@ -1781,8 +1776,7 @@ given TypeChecker {
     /// pointee, or the type itself when there is no reference to peel.
     trait_object_concrete_type(self, source_type: Type): Type = {
         return when source_type in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then inner,
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then inner,
             _ then source_type,
         };
     };
@@ -1795,9 +1789,7 @@ given TypeChecker {
     ): TypedExpr = {
         let already_trait_object = when expr.expr_type in {
             .TraitObject(...) then true,
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-            or .MutableWeakReferenceType(inner) then inner is .TraitObject(...),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner is .TraitObject(...),
             _ then false,
         };
         if already_trait_object then {
@@ -1805,8 +1797,7 @@ given TypeChecker {
         };
         let converted_result_type = result_type;
         let erased_trait_type = when trait_type in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then when inner in {
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then when inner in {
                 .TraitObject(...) then inner,
                 _ then trait_type,
             },
@@ -1849,8 +1840,7 @@ given TypeChecker {
         span: SourceSpan,
     ): Void = {
         let expected_is_ref_like = when expected_type in {
-            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_)
-            or .MutableBorrowedReferenceType(_) then true,
+            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) then true,
             _ then false,
         };
         if not expected_is_ref_like then {
@@ -1860,9 +1850,7 @@ given TypeChecker {
         // 不形成对字段槽的新借用——字段里存的指针指向别处，与锁定对象的
         // payload 无关。
         let expr_is_ref_like = when expr.expr_type in {
-            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_)
-            or .MutableBorrowedReferenceType(_) or .PointerType(_)
-            or .MutablePointerType(_) then true,
+            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then true,
             _ then false,
         };
         if expr_is_ref_like then {
@@ -1870,8 +1858,9 @@ given TypeChecker {
         };
         when expr.expr_kind in {
             .MemberPath(base, path) then {
-                let mutable banned = path.count() > 0
-                    and self.lock_probe_owner_is_locked(base.expr_type);
+                let mutable banned = path.count() > 0 and self.lock_probe_owner_is_locked(
+                    base.expr_type,
+                );
                 let mutable index = 0;
                 while (not banned) and (index + 1 < path.count()) then {
                     banned = self.lock_probe_owner_is_locked(path[index].symbol_type);
@@ -1894,10 +1883,7 @@ given TypeChecker {
         let mutable again = true;
         while again then {
             when current in {
-                .ReferenceType(inner) or .MutableReferenceType(inner)
-                or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-                or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner)
-                or .PointerType(inner) or .MutablePointerType(inner) then {
+                .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then {
                     current = inner;
                 },
                 _ then {
@@ -1953,8 +1939,9 @@ given TypeChecker {
             if self.same_expr_type(expr.expr_type, expected_type) then {
                 return expr;
             };
-            if self.context().contains_type_variable(expr.expr_type)
-                or self.context().contains_type_variable(expected_type) then {
+            if self.context().contains_type_variable(expr.expr_type) or self.context().contains_type_variable(
+                expected_type,
+            ) then {
                 return when self.storage.constraint_solver.try_unify(
                     expr.expr_type,
                     expected_type,
@@ -1974,7 +1961,9 @@ given TypeChecker {
             let mutable adapted = expr;
             let declared_ref_like_type_opt = when expr.expr_kind in {
                 .Variable(symbol) then when symbol.symbol_type in {
-                    .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) then Option[Type].Some(symbol.symbol_type),
+                    .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) then Option[Type].Some(
+                        symbol.symbol_type,
+                    ),
                     .MutableBorrowedReferenceType(_) then Option[Type].Some(
                         symbol.symbol_type,
                     ),
@@ -1994,8 +1983,7 @@ given TypeChecker {
                     let expected_inner = inner;
                     when declared_ref_like_type_opt in {
                         .Some(declared_ref_type) then when declared_ref_type in {
-                            .MutableReferenceType(actual_inner_ref)
-                            or .MutableBorrowedReferenceType(actual_inner_ref) then {
+                            .MutableReferenceType(actual_inner_ref) or .MutableBorrowedReferenceType(actual_inner_ref) then {
                                 let actual_inner = actual_inner_ref;
                                 if self.type_matches_expected_pattern(
                                     expected_inner,
@@ -2013,8 +2001,7 @@ given TypeChecker {
                         .None() then {},
                     };
                     when expr.expr_type in {
-                        .MutableReferenceType(actual_inner_ref)
-                        or .MutableBorrowedReferenceType(actual_inner_ref) then {
+                        .MutableReferenceType(actual_inner_ref) or .MutableBorrowedReferenceType(actual_inner_ref) then {
                             let actual_inner = actual_inner_ref;
                             when expected_inner in {
                                 .TraitObject(...) then {
@@ -2099,9 +2086,7 @@ given TypeChecker {
                     };
                     when declared_ref_like_type_opt in {
                         .Some(declared_ref_type) then when declared_ref_type in {
-                            .ReferenceType(actual_inner_ref) or .MutableReferenceType(actual_inner_ref)
-                            or .BorrowedReferenceType(actual_inner_ref)
-                            or .MutableBorrowedReferenceType(actual_inner_ref) then {
+                            .ReferenceType(actual_inner_ref) or .MutableReferenceType(actual_inner_ref) or .BorrowedReferenceType(actual_inner_ref) or .MutableBorrowedReferenceType(actual_inner_ref) then {
                                 let actual_inner = actual_inner_ref;
                                 if not should_defer_generic_ref_retype and self.type_matches_expected_pattern(
                                     expected_inner,
@@ -2283,8 +2268,7 @@ given TypeChecker {
                     let expected_inner = inner;
                     when declared_ref_like_type_opt in {
                         .Some(declared_ref_type) then when declared_ref_type in {
-                            .MutableReferenceType(actual_inner_ref)
-                            or .MutableBorrowedReferenceType(actual_inner_ref) then {
+                            .MutableReferenceType(actual_inner_ref) or .MutableBorrowedReferenceType(actual_inner_ref) then {
                                 let actual_inner = actual_inner_ref;
                                 if self.type_matches_expected_pattern(
                                     expected_inner,
@@ -2302,8 +2286,7 @@ given TypeChecker {
                         .None() then {},
                     };
                     when expr.expr_type in {
-                        .MutableReferenceType(actual_inner_ref)
-                        or .MutableBorrowedReferenceType(actual_inner_ref) then {
+                        .MutableReferenceType(actual_inner_ref) or .MutableBorrowedReferenceType(actual_inner_ref) then {
                             let actual_inner = actual_inner_ref;
                             if self.type_matches_expected_pattern(
                                 expected_inner,
@@ -2367,9 +2350,7 @@ given TypeChecker {
                     );
                     when declared_ref_like_type_opt in {
                         .Some(declared_ref_type) then when declared_ref_type in {
-                            .ReferenceType(actual_inner_ref) or .MutableReferenceType(actual_inner_ref)
-                            or .BorrowedReferenceType(actual_inner_ref)
-                            or .MutableBorrowedReferenceType(actual_inner_ref) then {
+                            .ReferenceType(actual_inner_ref) or .MutableReferenceType(actual_inner_ref) or .BorrowedReferenceType(actual_inner_ref) or .MutableBorrowedReferenceType(actual_inner_ref) then {
                                 let actual_inner = actual_inner_ref;
                                 if not should_defer_generic_ref_retype and self.type_matches_expected_pattern(
                                     expected_inner,
@@ -2571,8 +2552,7 @@ given TypeChecker {
                     let expected_inner = inner;
                     when declared_ref_like_type_opt in {
                         .Some(declared_ref_type) then when declared_ref_type in {
-                            .WeakReferenceType(actual_inner_ref)
-                            or .MutableWeakReferenceType(actual_inner_ref) then {
+                            .WeakReferenceType(actual_inner_ref) or .MutableWeakReferenceType(actual_inner_ref) then {
                                 let actual_inner = actual_inner_ref;
                                 if self.type_matches_expected_pattern(
                                     expected_inner,
@@ -2665,8 +2645,7 @@ given TypeChecker {
                         ) else expr,
                     };
                     let can_cast = when ref_expr.expr_type in {
-                        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-                        or .MutableBorrowedReferenceType(inner) then self.can_convert_to_trait_object(
+                        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then self.can_convert_to_trait_object(
                             inner,
                             expected_trait_type,
                         ),
@@ -2762,10 +2741,7 @@ given TypeChecker {
                     // 发「位拷 + 目标拷贝语义（retain 块字段）」：C 不允许结构体
                     // 值转换，两同布局 struct 借目标拷贝函数的指针强转（见
                     // emit_cast_operand 的结构体族分支）。
-                    if self.slice_window_narrowing_match(
-                        expected_type,
-                        expr.expr_type,
-                    ) then {
+                    if self.slice_window_narrowing_match(expected_type, expr.expr_type) then {
                         adapted = make_typed_expr(
                             TypedExprKind.CastExpr(expected_type, expr),
                             expected_type,

@@ -62,7 +62,9 @@ Koral 的取舍判据有两条腿：**复杂度预算**（默认拒绝的类别�
    需要全程序求解才能判定的规则，不进语言。
 3. **显式优于隐式引用转换。** managed-ref 语义整体删除；`&` / `&mutable` 是显式取址，
    `*T` / `*mutable T` 是显式裸指针拼写，`clone` 显式（[`type-semantics.md`](type-semantics.md)）。
-   不引入隐式引用转换层级。
+   不引入隐式引用转换层级。引用身份只能用 builtin `===` / `!==` 在
+   closed-set concrete type 上观察；它不是 trait、bound、隐式 boxing 或泛型能力，
+   不得经 monomorphization 放行 TypeVar。
 4. **库作者复杂换取用户简单。** 用户只有一个 receiver 形态 `self`，身份 / 所有权的差异
    全部由 `type` / `type mutable` 声明吸收（[`std-api-design.md`](std-api-design.md)）；
    消耗 / 观察的细则是 std

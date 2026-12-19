@@ -100,8 +100,9 @@ type unsafe sendable mutable TaskPool
 <a id="type-taskscope"></a>
 ### `TaskScope`
 
-Lexical task ownership handle. The shared storage is sendable; the public
-handle stays within the scope body and same-group concurrent captures.
+Lexical task ownership handle. The shared storage is sendable, but the
+public handle carries only body authority: after the body enters Draining,
+only active private descendant wrappers may register more children.
 
 ```koral
 type unsafe sendable mutable TaskScope
@@ -814,7 +815,8 @@ cancellation_reason(self): Option[CancellationReason]
 ##### `spawn`
 
 Spawn an already configured task and register its user closure with
-this scope. Panics if the scope is sealed.
+this scope. Panics after body authority is revoked unless the current
+scoped wrapper owns an active private descendant token.
 
 ```koral
 spawn[T: sendable](self, task: Task[T]): Thread[T]

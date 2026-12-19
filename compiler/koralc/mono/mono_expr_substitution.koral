@@ -94,6 +94,7 @@ private let substitution_debug_expr_kind(kind: TypedExprKind): String = {
         .ArithmeticExpr(_, _, _) then "ArithmeticExpr",
         .WrappingArithmeticExpr(_, _, _) then "WrappingArithmeticExpr",
         .ComparisonExpr(_, _, _) then "ComparisonExpr",
+        .IdentityExpr(_, _, _) then "IdentityExpr",
         .BitwiseExpr(_, _, _) then "BitwiseExpr",
         .AndExpr(_, _) then "AndExpr",
         .OrExpr(_, _) then "OrExpr",
@@ -124,9 +125,7 @@ private let recover_unknown_expr_type(
             resolve_parameterized_type(mono, inner.expr_type),
         ),
         .DerefExpr(inner) then when resolve_parameterized_type(mono, inner.expr_type) in {
-            .ReferenceType(inner_type) or .MutableReferenceType(inner_type) or .PointerType(inner_type)
-            or .MutablePointerType(inner_type) or .WeakReferenceType(inner_type)
-            or .MutableWeakReferenceType(inner_type) then inner_type,
+            .ReferenceType(inner_type) or .MutableReferenceType(inner_type) or .PointerType(inner_type) or .MutablePointerType(inner_type) or .WeakReferenceType(inner_type) or .MutableWeakReferenceType(inner_type) then inner_type,
             _ then fallback,
         },
         .UnsafeDerefExpr(inner) then when resolve_parameterized_type(
@@ -165,7 +164,8 @@ private let recover_unknown_expr_type(
             Type.FunctionType(
                 param_entries,
                 resolve_parameterized_type(mono, return_type),
-            false)
+                false,
+            )
         },
         .StaticMethodCall(_, _, method, _, _, _) then recover_method_return_type(
             mono,
@@ -193,10 +193,7 @@ private let recover_unknown_expr_type(
             trait_type,
         ),
         .IntrinsicCall(node) then when node in {
-            .EmptyWeakRef(result_type) or .DowngradeRef(_, result_type)
-            or .UpgradeRef(_, result_type) or .AllocMemory(_, result_type)
-            or .AllocString(_, result_type)
-            or .TakeMemory(_, result_type) then resolve_parameterized_type(
+            .EmptyWeakRef(result_type) or .DowngradeRef(_, result_type) or .UpgradeRef(_, result_type) or .AllocMemory(_, result_type) or .AllocString(_, result_type) or .TakeMemory(_, result_type) then resolve_parameterized_type(
                 mono,
                 result_type,
             ),
@@ -301,10 +298,7 @@ private let infer_type_construction_type_from_args(
         return Option[Type].None();
     };
 
-    if args.count() == 2 and is_std_pair_def_id(
-        mono.storage.context,
-        identifier.def_id,
-    ) then {
+    if args.count() == 2 and is_std_pair_def_id(mono.storage.context, identifier.def_id) then {
         let mutable pair_args = List[Type].new();
         pair_args.push(resolve_parameterized_type(mono, args[0].expr_type));
         pair_args.push(resolve_parameterized_type(mono, args[1].expr_type));
@@ -340,11 +334,9 @@ private let infer_type_construction_type_from_args(
                 template.type_parameters,
                 Dict[String, Type].new(),
             );
-            for pair in template.fields.lazy().zip[
-                TypedExpr,
-                ListIterator[TypedExpr],
-                List[TypedExpr],
-            ](args) then {
+            for pair in template.fields.lazy().zip[TypedExpr, ListIterator[TypedExpr], List[TypedExpr]](
+                args,
+            ) then {
                 let field_pattern = mono.resolve_type_node_impl(
                     pair.first.field_type,
                     self_subst,
@@ -413,8 +405,7 @@ private let synthetic_args_from_expected_method_type(
                         .StructureType(_) or .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, lhs),
                         ) == mono.storage.context.get_layout_key(resolved_receiver_type),
-                        .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs)
-                        or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
+                        .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs) or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, lhs),
                         ) == mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, rhs),
@@ -436,8 +427,7 @@ private let synthetic_args_from_expected_method_type(
                         .StructureType(_) or .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, lhs),
                         ) == mono.storage.context.get_layout_key(resolved_receiver_type),
-                        .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs)
-                        or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
+                        .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs) or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, lhs),
                         ) == mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, rhs),
@@ -502,8 +492,7 @@ private let synthetic_args_from_expected_method_type(
                         .StructureType(_) or .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, lhs),
                         ) == mono.storage.context.get_layout_key(resolved_receiver_type),
-                        .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs)
-                        or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
+                        .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs) or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, lhs),
                         ) == mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, rhs),
@@ -525,8 +514,7 @@ private let synthetic_args_from_expected_method_type(
                         .StructureType(_) or .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, lhs),
                         ) == mono.storage.context.get_layout_key(resolved_receiver_type),
-                        .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs)
-                        or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
+                        .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs) or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, lhs),
                         ) == mono.storage.context.get_layout_key(
                             resolve_parameterized_type(mono, rhs),
@@ -600,7 +588,10 @@ private let bind_receiver_method_symbol_for_expected_type(
         mono,
         expected_method_type,
     ) in {
-        .FunctionType(_, return_type, _) or .ForeignFunctionType(_, return_type) then resolve_parameterized_type(mono, return_type),
+        .FunctionType(_, return_type, _) or .ForeignFunctionType(_, return_type) then resolve_parameterized_type(
+            mono,
+            return_type,
+        ),
         _ then resolve_parameterized_type(mono, method.symbol_type),
     };
     let rebound = try_bind_generic_method_call(
@@ -660,9 +651,7 @@ private let substitution_method_lookup_base_type(
         _ then {},
     };
     return when base.expr_type in {
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-        or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-        or .MutableWeakReferenceType(inner) then inner,
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
         _ then base.expr_type,
     };
 };
@@ -690,8 +679,7 @@ private let substitution_trait_object_type(t: Type): Option[Type] = {
         .TraitObject(trait_def_id, type_args, is_sendable) then Option[Type].Some(
             Type.TraitObject(trait_def_id, type_args, is_sendable),
         ),
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-        or .MutableBorrowedReferenceType(inner) then when inner in {
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then when inner in {
             .TraitObject(trait_def_id, type_args, is_sendable) then Option[Type].Some(
                 Type.TraitObject(trait_def_id, type_args, is_sendable),
             ),
@@ -738,7 +726,8 @@ private let normalize_trait_placeholder_expected_method_type(
             Type.FunctionType(
                 normalized_params,
                 resolve_parameterized_type(mono, return_type),
-            false)
+                false,
+            )
         },
         .ForeignFunctionType(params, return_type) then {
             if params.is_empty() then {
@@ -784,9 +773,9 @@ private let normalize_method_symbol_type_for_base(
     let mutable resolved_method_type = resolve_parameterized_type(mono, method_type);
     let mutable resolved_base_type = resolve_parameterized_type(mono, base_type);
     let base_is_nested_ref_like = when resolved_base_type in {
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-        or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-        or .MutableWeakReferenceType(inner) then type_is_tracked_handle(resolve_parameterized_type(mono, inner)),
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then type_is_tracked_handle(
+            resolve_parameterized_type(mono, inner),
+        ),
         _ then false,
     };
     if base_is_nested_ref_like then {
@@ -828,7 +817,8 @@ private let normalize_method_symbol_type_for_base(
             Type.FunctionType(
                 normalized_params,
                 resolve_parameterized_type(mono, return_type),
-            false)
+                false,
+            )
         },
         .ForeignFunctionType(fn_params, return_type) then {
             let param_types = param_entry_types(fn_params);
@@ -890,8 +880,7 @@ private let substitution_method_has_compatible_ref_like_receiver(
             );
             when first_param_type in {
                 .ReferenceType(lhs) then when resolved_base_type in {
-                    .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs)
-                    or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
+                    .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs) or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
                         resolve_parameterized_type(mono, lhs),
                     ) == mono.storage.context.get_layout_key(
                         resolve_parameterized_type(mono, rhs),
@@ -907,8 +896,7 @@ private let substitution_method_has_compatible_ref_like_receiver(
                     _ then false,
                 },
                 .BorrowedReferenceType(lhs) then when resolved_base_type in {
-                    .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs)
-                    or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
+                    .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs) or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
                         resolve_parameterized_type(mono, lhs),
                     ) == mono.storage.context.get_layout_key(
                         resolve_parameterized_type(mono, rhs),
@@ -953,8 +941,7 @@ private let substitution_method_has_compatible_ref_like_receiver(
             );
             when first_param_type in {
                 .ReferenceType(lhs) then when resolved_base_type in {
-                    .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs)
-                    or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
+                    .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs) or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
                         resolve_parameterized_type(mono, lhs),
                     ) == mono.storage.context.get_layout_key(
                         resolve_parameterized_type(mono, rhs),
@@ -970,8 +957,7 @@ private let substitution_method_has_compatible_ref_like_receiver(
                     _ then false,
                 },
                 .BorrowedReferenceType(lhs) then when resolved_base_type in {
-                    .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs)
-                    or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
+                    .ReferenceType(rhs) or .MutableReferenceType(rhs) or .BorrowedReferenceType(rhs) or .MutableBorrowedReferenceType(rhs) then mono.storage.context.get_layout_key(
                         resolve_parameterized_type(mono, lhs),
                     ) == mono.storage.context.get_layout_key(
                         resolve_parameterized_type(mono, rhs),
@@ -1017,7 +1003,10 @@ private let recover_method_return_type(
     let mutable method_type = resolve_parameterized_type(mono, method.symbol_type);
     let mutable fallback_type = resolve_parameterized_type(mono, fallback);
     return when method_type in {
-        .FunctionType(_, return_type, _) or .ForeignFunctionType(_, return_type) then resolve_parameterized_type(mono, return_type),
+        .FunctionType(_, return_type, _) or .ForeignFunctionType(_, return_type) then resolve_parameterized_type(
+            mono,
+            return_type,
+        ),
         _ then fallback_type,
     };
 };
@@ -1030,8 +1019,7 @@ private let recover_member_field_type(
 ): Type = {
     let resolved_base = resolve_parameterized_type(mono, base_type);
     when resolved_base in {
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .WeakReferenceType(inner)
-        or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then {
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then {
             return recover_member_field_type(mono, inner, member_name, fallback);
         },
         .GenericStruct(template_def_id, args) then {
@@ -1049,11 +1037,9 @@ private let recover_member_field_type(
             when mono.storage.generic_templates.struct_by_def_id(template_def_id) in {
                 .Some(template) then {
                     let mutable subst = Dict[String, Type].new();
-                    for pair in template.type_parameters.lazy().zip[
-                        Type,
-                        ListIterator[Type],
-                        List[Type],
-                    ](args) then {
+                    for pair in template.type_parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                        args,
+                    ) then {
                         subst.insert(pair.first.name, (pair.second));
                     };
                     // `args` may be shorter than the parameter list, so the floor
@@ -1175,7 +1161,8 @@ private let substitute_expr_kind(
                     new_trait_type = Type.TraitObject(
                         original_trait_def_id,
                         substituted_type_args,
-                    false);
+                        false,
+                    );
                 },
                 _ then {},
             };
@@ -1184,12 +1171,17 @@ private let substitute_expr_kind(
                 mono.substitute_type_impl(concrete_type, substitution),
             );
             when new_trait_type in {
-                .TraitObject(trait_def_id, _, _) then collect_concrete_vtable_request(
-                    mono,
-                    new_concrete_type,
-                    def_id_spelling(trait_def_id),
-                    trait_def_id,
-                ),
+                .TraitObject(trait_def_id, _, _) then {
+                    let trait_source = new_concrete_type is .TraitObject(...) or new_concrete_type is .ReferenceType(.TraitObject(...)) or new_concrete_type is .MutableReferenceType(.TraitObject(...)) or new_concrete_type is .BorrowedReferenceType(.TraitObject(...)) or new_concrete_type is .MutableBorrowedReferenceType(.TraitObject(...));
+                    if not trait_source then {
+                        collect_concrete_vtable_request(
+                            mono,
+                            new_concrete_type,
+                            def_id_spelling(trait_def_id),
+                            trait_def_id,
+                        );
+                    };
+                },
                 _ then {},
             };
             TypedExprKind.TraitObjectConversion(
@@ -1238,6 +1230,11 @@ private let substitute_expr_kind(
             let new_left = substitute_types_in_expression(mono, left, substitution);
             let new_right = substitute_types_in_expression(mono, right, substitution);
             TypedExprKind.ComparisonExpr(new_left, op, new_right)
+        },
+        .IdentityExpr(left, op, right) then {
+            let new_left = substitute_types_in_expression(mono, left, substitution);
+            let new_right = substitute_types_in_expression(mono, right, substitution);
+            TypedExprKind.IdentityExpr(new_left, op, new_right)
         },
         // BitwiseExpr: substitute both sides.
         .BitwiseExpr(left, op, right) then {
@@ -1289,7 +1286,8 @@ private let substitute_expr_kind(
                         let expected_call_type = Type.FunctionType(
                             types_to_param_entries(expected_call_param_types),
                             substituted_expr_type,
-                        false);
+                            false,
+                        );
                         when resolve_standalone_method_function_reference(
                             mono,
                             identifier,
@@ -1339,7 +1337,8 @@ private let substitute_expr_kind(
                         let expected_call_type = Type.FunctionType(
                             types_to_param_entries(expected_call_param_types),
                             substituted_expr_type,
-                        false);
+                            false,
+                        );
                         // Identity-priority (Swift's
                         // `resolveTraitPlaceholderMethodByIdentity`): the trait
                         // method's DefId is the identity, resolved once at
@@ -1508,12 +1507,12 @@ private let substitute_expr_kind(
                         // 污染值铸出 join[Path] 并自证匹配，String 实参塞进 Path
                         // 形参；重建型是实参推导 join[String] 的唯一可靠依据。
                         let mutable expected_method_type = when declared_method_type in {
-                            .FunctionType(decl_params, _, _)
-                            or .ForeignFunctionType(decl_params, _) then {
+                            .FunctionType(decl_params, _, _) or .ForeignFunctionType(decl_params, _) then {
                                 if decl_params.is_empty() then {
                                     declared_method_type
                                 } else {
-                                    let mutable rebuilt_params = List[FunctionParamEntry].new();
+                                    let mutable rebuilt_params = List[FunctionParamEntry].new(
+                                    );
                                     rebuilt_params.push(decl_params[0]);
                                     let mutable arg_index = 0;
                                     while arg_index < new_args.count() then {
@@ -1521,7 +1520,8 @@ private let substitute_expr_kind(
                                             mono,
                                             new_args[arg_index].expr_type,
                                         );
-                                        let arg_kind = if arg_index + 1 < decl_params.count() then decl_params[arg_index + 1].pass_kind
+                                        let arg_kind = if arg_index + 1 < decl_params.count(
+                                        ) then decl_params[arg_index + 1].pass_kind
                                         else pass_kind_from_type(arg_type);
                                         rebuilt_params.push(
                                             FunctionParamEntry(arg_type, arg_kind),
@@ -1547,7 +1547,8 @@ private let substitute_expr_kind(
                         let expected_call_type_with_receiver = Type.FunctionType(
                             types_to_param_entries(expected_call_param_types),
                             substituted_expr_type,
-                        false);
+                            false,
+                        );
                         let mutable expected_call_arg_types = List[Type].new();
                         for arg in new_args then {
                             expected_call_arg_types.push(
@@ -1557,7 +1558,8 @@ private let substitute_expr_kind(
                         let expected_call_type_without_receiver = Type.FunctionType(
                             types_to_param_entries(expected_call_arg_types),
                             substituted_expr_type,
-                        false);
+                            false,
+                        );
                         let preferred_expected_types = if resolved_method_type_args.is_empty(
                         ) and has_generic_parameter(expected_method_type) then {
                             let mutable expected_types = List[Type].new();
@@ -1579,62 +1581,65 @@ private let substitute_expr_kind(
                         // final. Re-deriving "which method" from a spelling
                         // here once handed such a call to the receiver's own
                         // same-named inherent method.
-                        let shared_trait_receiver = method_receiver_is_trait_object(mono, method.symbol_type);
-                        if not shared_trait_receiver then {
-                        // Identity-priority (Swift's
-                        // `resolveMethodInstanceByIdentityForReceiver`): the
-                        // definition-time DefId is authoritative. Only when no
-                        // instance exists under this identity does the older
-                        // expected-type probe run.
-                        let identity_resolution = resolve_method_instance_by_identity_for_receiver(
+                        let shared_trait_receiver = method_receiver_is_trait_object(
                             mono,
-                            method,
-                            expected_method_type,
-                            resolved_method_type_args,
-                            base_type,
+                            method.symbol_type,
                         );
-                        let identity_bound = when identity_resolution in {
-                            .Instantiated(symbol) then {
-                                rebound_method = Symbol(
-                                    symbol.def_id,
-                                    resolve_parameterized_type(
+                        if not shared_trait_receiver then {
+                            // Identity-priority (Swift's
+                            // `resolveMethodInstanceByIdentityForReceiver`): the
+                            // definition-time DefId is authoritative. Only when no
+                            // instance exists under this identity does the older
+                            // expected-type probe run.
+                            let identity_resolution = resolve_method_instance_by_identity_for_receiver(
+                                mono,
+                                method,
+                                expected_method_type,
+                                resolved_method_type_args,
+                                base_type,
+                            );
+                            let identity_bound = when identity_resolution in {
+                                .Instantiated(symbol) then {
+                                    rebound_method = Symbol(
+                                        symbol.def_id,
+                                        resolve_parameterized_type(
+                                            mono,
+                                            expected_method_type,
+                                        ),
+                                        symbol.kind,
+                                    );
+                                    true
+                                },
+                                .KeepDefinitionTime(_) then false,
+                            };
+                            if not identity_bound then {
+                                for expected_type in preferred_expected_types then {
+                                    when substitution_lookup_receiver_method_symbol(
                                         mono,
-                                        expected_method_type,
-                                    ),
-                                    symbol.kind,
-                                );
-                                true
-                            },
-                            .KeepDefinitionTime(_) then false,
-                        };
-                        if not identity_bound then {
-                            for expected_type in preferred_expected_types then {
-                                when substitution_lookup_receiver_method_symbol(
-                                    mono,
-                                    base_type,
-                                    method,
-                                    Option[Type].Some(expected_type),
-                                ) in {
-                                    .Some(candidate) then {
-                                        let candidate_type = resolve_parameterized_type(
-                                            mono,
-                                            candidate.symbol_type,
-                                        );
-                                        let expected_type_resolved = resolve_parameterized_type(
-                                            mono,
-                                            expected_type,
-                                        );
-                                        if candidate.def_id.id > 0 and candidate_type == expected_type_resolved and (candidate.def_id.id != method.def_id.id or not has_generic_parameter(
-                                            candidate_type,
-                                        )) then {
-                                            rebound_method = candidate;
-                                            break;
-                                        };
-                                    },
-                                    .None() then {},
+                                        base_type,
+                                        method,
+                                        Option[Type].Some(expected_type),
+                                    ) in {
+                                        .Some(candidate) then {
+                                            let candidate_type = resolve_parameterized_type(
+                                                mono,
+                                                candidate.symbol_type,
+                                            );
+                                            let expected_type_resolved = resolve_parameterized_type(
+                                                mono,
+                                                expected_type,
+                                            );
+                                            if candidate.def_id.id > 0 and candidate_type == expected_type_resolved and (candidate.def_id.id != method.def_id.id or not has_generic_parameter(
+                                                candidate_type,
+                                            )) then {
+                                                rebound_method = candidate;
+                                                break;
+                                            };
+                                        },
+                                        .None() then {},
+                                    };
                                 };
                             };
-                        };
                         };
                         if rebound_method.def_id.id > 0 and rebound_method.def_id.id != method.def_id.id then {
                             let adjusted_base = align_method_reference_base_for_bound_method(
@@ -1700,11 +1705,9 @@ private let substitute_expr_kind(
                 when template in {
                     .Some(found_template) then {
                         let mutable inferred = Dict[String, Type].new();
-                        for pair in found_template.parameters.lazy().zip[
-                            TypedExpr,
-                            ListIterator[TypedExpr],
-                            List[TypedExpr],
-                        ](new_args) then {
+                        for pair in found_template.parameters.lazy().zip[TypedExpr, ListIterator[TypedExpr], List[TypedExpr]](
+                            new_args,
+                        ) then {
                             bind_generic_function_type_node(
                                 mono,
                                 pair.first.param_type,
@@ -1895,12 +1898,19 @@ private let substitute_expr_kind(
             // its identity and the binding is final. The name lookup below
             // answers from the receiver's method slot -- it once handed such a
             // call to the receiver's own same-named inherent method.
-            let shared_trait_receiver = method_receiver_is_trait_object(mono, method.symbol_type);
+            let shared_trait_receiver = method_receiver_is_trait_object(
+                mono,
+                method.symbol_type,
+            );
             let lookup_seed_method = Symbol(
                 method.def_id,
                 normalize_method_symbol_type_for_base(
                     mono,
-                    substitute_declared_callee_type(mono, method.symbol_type, substitution),
+                    substitute_declared_callee_type(
+                        mono,
+                        method.symbol_type,
+                        substitution,
+                    ),
                     binding_receiver_type,
                 ),
                 method.kind,
@@ -2073,11 +2083,7 @@ private let substitute_expr_kind(
             // specialization (Option[Void].Some, Task[Void].parallel, ...).
             let mutable method_after_subst = Symbol(
                 method.def_id,
-                substitute_declared_callee_type(
-                    mono,
-                    method.symbol_type,
-                    substitution,
-                ),
+                substitute_declared_callee_type(mono, method.symbol_type, substitution),
                 method.kind,
             );
             let mutable new_type_args = List[Type].new();
@@ -2127,7 +2133,8 @@ private let substitute_expr_kind(
                     new_trait_type = Type.TraitObject(
                         original_trait_def_id,
                         substituted_type_args,
-                    false);
+                        false,
+                    );
                 },
                 _ then {},
             };
@@ -2289,7 +2296,8 @@ private let substitute_expr_kind(
                     new_trait_type = Type.TraitObject(
                         original_trait_def_id,
                         substituted_type_args,
-                    false);
+                        false,
+                    );
                 },
                 _ then {},
             };
@@ -2313,7 +2321,9 @@ private let substitute_expr_kind(
                 .FixedArrayLiteral(result_type, elements) then {
                     let mutable new_elements = List[TypedExpr].new();
                     for element in elements then {
-                        new_elements.push(substitute_types_in_expression(mono, element, substitution));
+                        new_elements.push(
+                            substitute_types_in_expression(mono, element, substitution),
+                        );
                     };
                     TypedIntrinsic.FixedArrayLiteral(
                         mono.substitute_type_impl(result_type, substitution),
@@ -2711,11 +2721,9 @@ private let remapped_function_def_id_for_type(
                         .FunctionType(fn_params, return_type, _) then {
                             let mutable inferred = Dict[String, Type].new();
                             let param_types = param_entry_types(fn_params);
-                            for pair in template.parameters.lazy().zip[
-                                Type,
-                                ListIterator[Type],
-                                List[Type],
-                            ](param_types) then {
+                            for pair in template.parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                                param_types,
+                            ) then {
                                 bind_generic_function_type_node(
                                     mono,
                                     pair.first.param_type,
@@ -2759,11 +2767,9 @@ private let remapped_function_def_id_for_type(
                         .ForeignFunctionType(fn_params, return_type) then {
                             let mutable inferred = Dict[String, Type].new();
                             let param_types = param_entry_types(fn_params);
-                            for pair in template.parameters.lazy().zip[
-                                Type,
-                                ListIterator[Type],
-                                List[Type],
-                            ](param_types) then {
+                            for pair in template.parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                                param_types,
+                            ) then {
                                 bind_generic_function_type_node(
                                     mono,
                                     pair.first.param_type,
@@ -2915,8 +2921,13 @@ private let bind_generic_function_type_from_shape(
         .GenericStruct(pattern_def_id, pattern_args) then when actual in {
             .GenericStruct(actual_def_id, actual_args) then {
                 let same_tpl = pattern_def_id == actual_def_id;
-                let slice_narrow = slice_window_template_is(mono, pattern_def_id, false) and slice_window_template_is(mono, actual_def_id, true);
-                if (same_tpl or slice_narrow) and pattern_args.count() == actual_args.count() then {
+                let slice_narrow = slice_window_template_is(mono, pattern_def_id, false) and slice_window_template_is(
+                    mono,
+                    actual_def_id,
+                    true,
+                );
+                if (same_tpl or slice_narrow) and pattern_args.count() == actual_args.count(
+                ) then {
                     for pair in pattern_args.lazy().zip[Type, ListIterator[Type], List[Type]](
                         actual_args,
                     ) then {
@@ -2950,8 +2961,7 @@ private let bind_generic_function_type_from_shape(
             },
             _ then {},
         },
-        .FunctionType(pattern_params, pattern_return, _)
-        or .ForeignFunctionType(pattern_params, pattern_return) then when actual in {
+        .FunctionType(pattern_params, pattern_return, _) or .ForeignFunctionType(pattern_params, pattern_return) then when actual in {
             .FunctionType(fn_params, ret_type, _) or .ForeignFunctionType(fn_params, ret_type) then {
                 let param_types = param_entry_types(fn_params);
                 for pair in pattern_params.lazy().zip[Type, ListIterator[Type], List[Type]](
@@ -2981,8 +2991,10 @@ private let bind_generic_function_type_from_shape(
 
 private let static_method_receiver_key(mono: Monomorphizer, t: Type): String = {
     return when t in {
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .WeakReferenceType(inner)
-        or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then static_method_receiver_key(mono, inner),
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then static_method_receiver_key(
+            mono,
+            inner,
+        ),
         _ then mono.storage.context.get_layout_key(t),
     };
 };
@@ -2995,8 +3007,7 @@ private let static_method_receiver_aliases(mono: Monomorphizer, t: Type): List[S
     );
 
     when t in {
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .WeakReferenceType(inner)
-        or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then {
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then {
             for alias in static_method_receiver_aliases(mono, inner) then {
                 aliases = push_static_method_receiver_alias(aliases, alias);
             };
@@ -3123,11 +3134,9 @@ private let method_type_matches_expected_pattern(
                 if actual_params.count() != expected_params.count() then {
                     return false;
                 };
-                for pair in actual_params.lazy().zip[
-                    FunctionParamEntry,
-                    ListIterator[FunctionParamEntry],
-                    List[FunctionParamEntry],
-                ](expected_params) then {
+                for pair in actual_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                    expected_params,
+                ) then {
                     if not method_type_matches_expected_pattern(
                         mono,
                         (pair.first).param_type,
@@ -3146,11 +3155,9 @@ private let method_type_matches_expected_pattern(
                 if actual_params.count() != expected_params.count() then {
                     return false;
                 };
-                for pair in actual_params.lazy().zip[
-                    FunctionParamEntry,
-                    ListIterator[FunctionParamEntry],
-                    List[FunctionParamEntry],
-                ](expected_params) then {
+                for pair in actual_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                    expected_params,
+                ) then {
                     if not method_type_matches_expected_pattern(
                         mono,
                         (pair.first).param_type,
@@ -3172,11 +3179,9 @@ private let method_type_matches_expected_pattern(
                 if actual_params.count() != expected_params.count() then {
                     return false;
                 };
-                for pair in actual_params.lazy().zip[
-                    FunctionParamEntry,
-                    ListIterator[FunctionParamEntry],
-                    List[FunctionParamEntry],
-                ](expected_params) then {
+                for pair in actual_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                    expected_params,
+                ) then {
                     if not method_type_matches_expected_pattern(
                         mono,
                         (pair.first).param_type,
@@ -3195,11 +3200,9 @@ private let method_type_matches_expected_pattern(
                 if actual_params.count() != expected_params.count() then {
                     return false;
                 };
-                for pair in actual_params.lazy().zip[
-                    FunctionParamEntry,
-                    ListIterator[FunctionParamEntry],
-                    List[FunctionParamEntry],
-                ](expected_params) then {
+                for pair in actual_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                    expected_params,
+                ) then {
                     if not method_type_matches_expected_pattern(
                         mono,
                         (pair.first).param_type,
@@ -3289,7 +3292,9 @@ private let finalize_direct_method_candidate(
                 mono,
                 (expected_params[0]).param_type,
             );
-            let expected_receiver_is_ref_like = type_is_tracked_handle(expected_receiver);
+            let expected_receiver_is_ref_like = type_is_tracked_handle(
+                expected_receiver,
+            );
             if not expected_receiver_is_ref_like then {
                 return Option[Symbol].Some(resolved_symbol);
             };
@@ -3310,7 +3315,9 @@ private let finalize_direct_method_candidate(
                 mono,
                 (expected_params[0]).param_type,
             );
-            let expected_receiver_is_ref_like = type_is_tracked_handle(expected_receiver);
+            let expected_receiver_is_ref_like = type_is_tracked_handle(
+                expected_receiver,
+            );
             if not expected_receiver_is_ref_like then {
                 return Option[Symbol].Some(resolved_symbol);
             };
@@ -3414,8 +3421,7 @@ private let strict_wrapper_receiver_param_matches(
             _ then false,
         },
         .BorrowedReferenceType(param_inner) then when normalized_receiver in {
-            .BorrowedReferenceType(receiver_inner) or .ReferenceType(receiver_inner)
-            or .MutableBorrowedReferenceType(receiver_inner) or .MutableReferenceType(receiver_inner) then resolve_parameterized_type(
+            .BorrowedReferenceType(receiver_inner) or .ReferenceType(receiver_inner) or .MutableBorrowedReferenceType(receiver_inner) or .MutableReferenceType(receiver_inner) then resolve_parameterized_type(
                 mono,
                 param_inner,
             ) == resolve_parameterized_type(mono, receiver_inner),
@@ -3449,8 +3455,7 @@ private let wrapper_receiver_param_matches(
             resolve_parameterized_type(mono, param_inner),
         ) == mono.storage.context.get_layout_key(normalized_receiver),
         .BorrowedReferenceType(param_inner) then when normalized_receiver in {
-            .BorrowedReferenceType(receiver_inner) or .ReferenceType(receiver_inner)
-            or .MutableBorrowedReferenceType(receiver_inner) or .MutableReferenceType(receiver_inner) then mono.storage.context.get_layout_key(
+            .BorrowedReferenceType(receiver_inner) or .ReferenceType(receiver_inner) or .MutableBorrowedReferenceType(receiver_inner) or .MutableReferenceType(receiver_inner) then mono.storage.context.get_layout_key(
                 resolve_parameterized_type(mono, param_inner),
             ) == mono.storage.context.get_layout_key(
                 resolve_parameterized_type(mono, receiver_inner),
@@ -3495,11 +3500,9 @@ private let method_type_matches_expected_for_wrapper_receiver(
                         if candidate_params.count() != expected_params.count() then {
                             return false;
                         };
-                        for pair in candidate_params.lazy().zip[
-                            FunctionParamEntry,
-                            ListIterator[FunctionParamEntry],
-                            List[FunctionParamEntry],
-                        ](expected_params).skip(1) then {
+                        for pair in candidate_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                            expected_params,
+                        ).skip(1) then {
                             let mutable candidate_param_type = resolve_parameterized_type(
                                 mono,
                                 (pair.first).param_type,
@@ -3526,11 +3529,9 @@ private let method_type_matches_expected_for_wrapper_receiver(
                         if candidate_params.count() != expected_params.count() then {
                             return false;
                         };
-                        for pair in candidate_params.lazy().zip[
-                            FunctionParamEntry,
-                            ListIterator[FunctionParamEntry],
-                            List[FunctionParamEntry],
-                        ](expected_params).skip(1) then {
+                        for pair in candidate_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                            expected_params,
+                        ).skip(1) then {
                             let mutable candidate_param_type = resolve_parameterized_type(
                                 mono,
                                 (pair.first).param_type,
@@ -3575,11 +3576,9 @@ private let method_type_matches_expected_for_wrapper_receiver(
                         if candidate_params.count() != expected_params.count() then {
                             return false;
                         };
-                        for pair in candidate_params.lazy().zip[
-                            FunctionParamEntry,
-                            ListIterator[FunctionParamEntry],
-                            List[FunctionParamEntry],
-                        ](expected_params).skip(1) then {
+                        for pair in candidate_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                            expected_params,
+                        ).skip(1) then {
                             let mutable candidate_param_type = resolve_parameterized_type(
                                 mono,
                                 (pair.first).param_type,
@@ -3606,11 +3605,9 @@ private let method_type_matches_expected_for_wrapper_receiver(
                         if candidate_params.count() != expected_params.count() then {
                             return false;
                         };
-                        for pair in candidate_params.lazy().zip[
-                            FunctionParamEntry,
-                            ListIterator[FunctionParamEntry],
-                            List[FunctionParamEntry],
-                        ](expected_params).skip(1) then {
+                        for pair in candidate_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                            expected_params,
+                        ).skip(1) then {
                             let mutable candidate_param_type = resolve_parameterized_type(
                                 mono,
                                 (pair.first).param_type,
@@ -3670,11 +3667,9 @@ private let method_type_matches_expected_for_wrapper_receiver_strict(
                         if candidate_params.count() != expected_params.count() then {
                             return false;
                         };
-                        for pair in candidate_params.lazy().zip[
-                            FunctionParamEntry,
-                            ListIterator[FunctionParamEntry],
-                            List[FunctionParamEntry],
-                        ](expected_params).skip(1) then {
+                        for pair in candidate_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                            expected_params,
+                        ).skip(1) then {
                             let candidate_param_type = resolve_parameterized_type(
                                 mono,
                                 (pair.first).param_type,
@@ -3696,11 +3691,9 @@ private let method_type_matches_expected_for_wrapper_receiver_strict(
                         if candidate_params.count() != expected_params.count() then {
                             return false;
                         };
-                        for pair in candidate_params.lazy().zip[
-                            FunctionParamEntry,
-                            ListIterator[FunctionParamEntry],
-                            List[FunctionParamEntry],
-                        ](expected_params).skip(1) then {
+                        for pair in candidate_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                            expected_params,
+                        ).skip(1) then {
                             let candidate_param_type = resolve_parameterized_type(
                                 mono,
                                 (pair.first).param_type,
@@ -3740,11 +3733,9 @@ private let method_type_matches_expected_for_wrapper_receiver_strict(
                         if candidate_params.count() != expected_params.count() then {
                             return false;
                         };
-                        for pair in candidate_params.lazy().zip[
-                            FunctionParamEntry,
-                            ListIterator[FunctionParamEntry],
-                            List[FunctionParamEntry],
-                        ](expected_params).skip(1) then {
+                        for pair in candidate_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                            expected_params,
+                        ).skip(1) then {
                             let candidate_param_type = resolve_parameterized_type(
                                 mono,
                                 (pair.first).param_type,
@@ -3766,11 +3757,9 @@ private let method_type_matches_expected_for_wrapper_receiver_strict(
                         if candidate_params.count() != expected_params.count() then {
                             return false;
                         };
-                        for pair in candidate_params.lazy().zip[
-                            FunctionParamEntry,
-                            ListIterator[FunctionParamEntry],
-                            List[FunctionParamEntry],
-                        ](expected_params).skip(1) then {
+                        for pair in candidate_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                            expected_params,
+                        ).skip(1) then {
                             let candidate_param_type = resolve_parameterized_type(
                                 mono,
                                 (pair.first).param_type,
@@ -3917,9 +3906,7 @@ private let lookup_exact_receiver_method_symbol(
         resolved_receiver_type,
     );
     let nested_ref_like_receiver = when resolved_receiver_type in {
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-        or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-        or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then receiver_uses_strict_wrapper_dispatch(
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then receiver_uses_strict_wrapper_dispatch(
             mono,
             resolve_parameterized_type(mono, inner),
         ),
@@ -3954,9 +3941,7 @@ private let lookup_exact_receiver_method_symbol(
                                 ) then {
                                     true
                                 } else when resolved_receiver_type in {
-                                    .ReferenceType(inner) or .MutableReferenceType(inner)
-                                    or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-                                    or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then mono.storage.context.get_layout_key(
+                                    .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then mono.storage.context.get_layout_key(
                                         resolved_owner_type,
                                     ) == mono.storage.context.get_layout_key(
                                         resolve_parameterized_type(mono, inner),
@@ -4022,9 +4007,7 @@ private let lookup_exact_receiver_method_symbol(
             ) == mono.storage.context.get_layout_key(resolved_receiver_type) then {
                 true
             } else when resolved_receiver_type in {
-                .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-                or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-                or .MutableWeakReferenceType(inner) then mono.storage.context.get_layout_key(
+                .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then mono.storage.context.get_layout_key(
                     resolved_owner_type,
                 ) == mono.storage.context.get_layout_key(
                     resolve_parameterized_type(mono, inner),
@@ -4089,9 +4072,7 @@ private let lookup_exact_receiver_method_symbol(
                                 ) then {
                                     true
                                 } else when resolved_receiver_type in {
-                                    .ReferenceType(inner) or .MutableReferenceType(inner)
-                                    or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-                                    or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then mono.storage.context.get_layout_key(
+                                    .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then mono.storage.context.get_layout_key(
                                         resolved_owner_type,
                                     ) == mono.storage.context.get_layout_key(
                                         resolve_parameterized_type(mono, inner),
@@ -4213,9 +4194,7 @@ let bind_receiver_method_symbol(
             },
             _ then {},
         },
-        .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-        or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref)
-        or .MutableWeakReferenceType(inner_ref) then when resolve_parameterized_type(
+        .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then when resolve_parameterized_type(
             mono,
             inner_ref,
         ) in {
@@ -4279,9 +4258,7 @@ let bind_receiver_method_symbol(
                 };
                 if strict_wrapper_dispatch then {
                     return when resolve_parameterized_type(mono, inner) in {
-                        .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_)
-                        or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_)
-                        or .MutableWeakReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then bind_receiver_method_symbol(
+                        .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_) or .MutableWeakReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then bind_receiver_method_symbol(
                             mono,
                             inner,
                             method,
@@ -4743,9 +4720,7 @@ let align_method_reference_base_for_bound_method(
     let current_expr = when receiver_expr.expr_kind in {
         .TraitObjectConversion(inner, _, _) then inner,
         .RefExpr(inner) then when inner.expr_type in {
-            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_)
-            or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_) or .MutableWeakReferenceType(_)
-            or .PointerType(_) or .MutablePointerType(_) then inner,
+            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_) or .MutableWeakReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then inner,
             _ then receiver_expr,
         },
         _ then receiver_expr,
@@ -4755,9 +4730,7 @@ let align_method_reference_base_for_bound_method(
         .Variable(symbol) then {
             let symbol_type = resolve_parameterized_type(mono, symbol.symbol_type);
             when symbol_type in {
-                .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-                or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-                or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then {
+                .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then {
                     let inner_type = resolve_parameterized_type(mono, inner);
                     if mono.storage.context.get_layout_key(inner_type) == mono.storage.context.get_layout_key(
                         current_type,
@@ -4777,9 +4750,7 @@ let align_method_reference_base_for_bound_method(
             if param_types.count() == 0 then {
                 Option[Type].None()
             } else {
-                Option[Type].Some(
-                    resolve_parameterized_type(mono, (param_types[0])),
-                )
+                Option[Type].Some(resolve_parameterized_type(mono, (param_types[0])))
             }
         },
         .ForeignFunctionType(fn_params, _) then {
@@ -4787,9 +4758,7 @@ let align_method_reference_base_for_bound_method(
             if param_types.count() == 0 then {
                 Option[Type].None()
             } else {
-                Option[Type].Some(
-                    resolve_parameterized_type(mono, (param_types[0])),
-                )
+                Option[Type].Some(resolve_parameterized_type(mono, (param_types[0])))
             }
         },
         _ then Option[Type].None(),
@@ -4808,9 +4777,7 @@ let align_method_reference_base_for_bound_method(
                         effective_current_type,
                     ) then {
                         when effective_current_type in {
-                            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_)
-                            or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_)
-                            or .MutableWeakReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then TypedExpr(
+                            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_) or .MutableWeakReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then TypedExpr(
                                 current_expr.expr_kind,
                                 expected_self_type,
                                 current_expr.span,
@@ -4822,8 +4789,7 @@ let align_method_reference_base_for_bound_method(
                             ),
                         }
                     } else when effective_current_type in {
-                        .MutableReferenceType(actual_inner) or .BorrowedReferenceType(actual_inner)
-                        or .MutableBorrowedReferenceType(actual_inner) then {
+                        .MutableReferenceType(actual_inner) or .BorrowedReferenceType(actual_inner) or .MutableBorrowedReferenceType(actual_inner) then {
                             let actual_inner_type = resolve_parameterized_type(
                                 mono,
                                 actual_inner,
@@ -4849,9 +4815,7 @@ let align_method_reference_base_for_bound_method(
                         effective_current_type,
                     ) then {
                         when effective_current_type in {
-                            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_)
-                            or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_)
-                            or .MutableWeakReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then TypedExpr(
+                            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or .WeakReferenceType(_) or .MutableWeakReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then TypedExpr(
                                 current_expr.expr_kind,
                                 expected_self_type,
                                 current_expr.span,
@@ -4974,9 +4938,7 @@ let align_method_reference_base_for_bound_method(
                     }
                 },
                 _ then when effective_current_type in {
-                    .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-                    or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-                    or .MutableWeakReferenceType(inner) then {
+                    .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
                         let inner_type = resolve_parameterized_type(mono, inner);
                         if mono.storage.context.get_layout_key(inner_type) == mono.storage.context.get_layout_key(
                             expected_self_type,

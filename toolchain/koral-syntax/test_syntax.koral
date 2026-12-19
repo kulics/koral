@@ -1,4 +1,4 @@
-using "koral_syntax" { CstParser, Tokenizer, format_source_checked };
+using "koral_syntax" { CstParser, Token, Tokenizer, format_source_checked };
 using "std/testing" { ... };
 
 #test let parser_and_contract(t: Test): Result[Void] = {
@@ -24,5 +24,74 @@ using "std/testing" { ... };
         format_source_checked(formatted).unwrap() == formatted,
         message = "formatter did not reach a fixed point",
     ) or return;
+    return pass();
+};
+
+#test let identity_equality_tokens_and_cst(t: Test): Result[Void] = {
+    let source = "let same: Bool = a === b;\nlet different: Bool = a !== b;\n";
+    let mutable tokenizer = Tokenizer.new(source);
+    let tokens = tokenizer.tokenize() or let e in {
+        return fail("tokenize identity equality: \(e.message())");
+    };
+    #expect(tokens[6] is .IdentityEq(), message = "=== was not lexed as one token") or return;
+    #expect(tokens[16] is .IdentityNotEq(), message = "!== was not lexed as one token") or return;
+
+    let mutable parser = CstParser.new(tokens);
+    let file = parser.parse() or let e in {
+        return fail("parse identity equality: \(e.message())");
+    };
+    let mutable operators = List[Token].new();
+    for item in file.items then {
+        when item in {
+            .Decl(.Func(_, _, _, _, _, _, _, _, _, _, _, _, _, body)) then {
+                when body in {
+                    .BinaryOp(_, op, _) then {
+                        operators.push(op);
+                    },
+                    _ then {},
+                };
+            },
+            _ then {},
+        };
+    };
+    #expect(operators.count() == 2, message = "identity equality CST missing") or return;
+    #expect(operators[0] is .IdentityEq(), message = "=== token missing from CST") or return;
+    #expect(operators[1] is .IdentityNotEq(), message = "!== token missing from CST") or return;
+    return pass();
+};
+
+#test let identity_equality_formatter_roundtrip(t: Test): Result[Void] = {
+    let source = "let same: Bool=a===b;\nlet different: Bool=a!==b;\n";
+    let expected = "let same: Bool = a === b;\nlet different: Bool = a !== b;\n";
+    let formatted = format_source_checked(source) or let e in {
+        return fail("identity equality format contract: \(e.message())");
+    };
+    #expect(formatted == expected, message = formatted) or return;
+    #expect(
+        format_source_checked(formatted).unwrap() == formatted,
+        message = "identity equality formatting is not idempotent",
+    ) or return;
+    return pass();
+};
+
+#test let identity_equality_chains_are_rejected(t: Test): Result[Void] = {
+    for source in ["let mixed: Bool = a === b != c;\n", "let mixed: Bool = a < b !== c;\n"] then {
+        let mutable tokenizer = Tokenizer.new(source);
+        let tokens = tokenizer.tokenize() or let e in {
+            return fail("tokenize mixed comparison chain: \(e.message())");
+        };
+        let mutable parser = CstParser.new(tokens);
+        when parser.parse() in {
+            .Ok(_) then {
+                return fail("mixed equality chain unexpectedly parsed: " + source);
+            },
+            .Error(e) then {
+                #expect(
+                    e.message().contains("Comparison chains only support"),
+                    message = e.message(),
+                ) or return;
+            },
+        };
+    };
     return pass();
 };

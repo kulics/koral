@@ -1,0 +1,75 @@
+// EXPECT: identity_operator_ok
+using "std" { ... };
+
+type mutable Counter(value: Int);
+
+type sendable mutable BoxError(text: String);
+type sendable PlainError(text: String);
+
+trait RootIdentity {
+    marker(self): Int;
+};
+trait ChildIdentity: RootIdentity {
+    child_marker(self): Int;
+};
+
+given BoxError: RootIdentity {
+    marker(self): Int = 1;
+};
+given BoxError: ChildIdentity {
+    child_marker(self): Int = 2;
+};
+
+given BoxError: Error {
+    public message(self): String = self.text;
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+given PlainError: Error {
+    public message(self): String = self.text;
+    public source(self): Option[Error] = Option[Error].None();
+};
+
+let erase_and_return(value: Error): Error = value;
+let accept_error(value: Error): Bool = value === value;
+
+let main(): Void = {
+    let a = Counter(1);
+    let alias = a;
+    let independent = Counter(1);
+    assert(a === alias, "mutable alias has same identity");
+    assert(a !== independent, "independent mutable objects differ");
+    assert((a !== alias) == (not (a === alias)), "identity negation agrees");
+
+    let concrete = BoxError("same");
+    let erased: Error = concrete;
+    let erased_copy = erased;
+    assert(erased === erased_copy, "trait object copy retains handle");
+    assert(erase_and_return(erased) === erased, "trait object return retains handle");
+    assert(accept_error(erased), "trait object parameter retains handle");
+
+    let erased_again: Error = concrete;
+    assert(erased === erased_again, "same mutable object re-erases to same handle");
+    let child: ChildIdentity = concrete;
+    let parent: RootIdentity = child as RootIdentity;
+    assert(parent === (child as RootIdentity), "trait upcast preserves erased identity");
+    assert(parent.marker() == 1, "trait upcast preserves dispatch");
+    let separate: Error = BoxError("same");
+    assert(erased !== separate, "separate equal concrete values have new handles");
+
+    let plain = PlainError("same");
+    let plain_first: Error = plain;
+    let plain_second: Error = plain;
+    assert(
+        plain_first !== plain_second,
+        "plain value trait conversions box independently",
+    );
+    let wrapped: Error = WrappedError.new("wrapped", erased);
+    assert(wrapped !== erased, "wrapping creates new Error identity");
+
+    let result = Result[Int].Error(erased);
+    let replay = result;
+    assert(result == replay, "Result error copy retains identity");
+
+    println("identity_operator_ok");
+};

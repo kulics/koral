@@ -82,6 +82,7 @@ extension TypeChecker {
       return sourceExpressionIsObviouslyPureStatement(inner)
     case .arithmeticExpression(let left, _, let right, _),
          .comparisonExpression(let left, _, let right, _),
+         .identityExpression(let left, _, let right, _),
          .bitwiseExpression(let left, _, let right, _),
          .andExpression(let left, let right, _),
          .orExpression(let left, let right, _):
@@ -132,6 +133,7 @@ extension TypeChecker {
     case .arithmeticExpression(let left, _, let right, _, _),
          .wrappingArithmeticExpression(let left, _, let right, _, _),
          .comparisonExpression(let left, _, let right, _),
+         .identityExpression(let left, _, let right, _),
          .andExpression(let left, let right, _),
          .orExpression(let left, let right, _),
          .bitwiseExpression(let left, _, let right, _, _):

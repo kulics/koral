@@ -703,13 +703,19 @@ extension CodeGen {
     concreteType: Type
   ) -> String {
     let result = nextTempWithDecl(cType: "struct __koral_TraitRef")
-    let concreteTypeCName = concreteTypeCIdentifier(concreteType) ?? cTypeName(concreteType)
-    let vtableName = vtableInstanceName(
-      concreteTypeCName: concreteTypeCName,
-      traitName: traitName,
-      traitDefId: traitDefId,
-      traitTypeArgs: traitTypeArgs
-    )
+    let traitObjectLikeSource: Bool = {
+      switch concreteType {
+      case .traitObject:
+        return true
+      case .reference(let inner), .mutableReference(let inner),
+        .borrowedReference(let inner), .mutableBorrowedReference(let inner),
+        .weakReference(let inner), .mutableWeakReference(let inner):
+        if case .traitObject = inner { return true }
+        return false
+      default:
+        return false
+      }
+    }()
 
     switch innerType {
     case .reference, .mutableReference:
@@ -721,7 +727,28 @@ extension CodeGen {
     addIndent()
     appendToBuffer("\(result).ptr = \(innerResult).ptr;\n")
     addIndent()
-    appendToBuffer("\(result).vtable = &\(vtableName);\n")
+    if traitObjectLikeSource {
+      appendToBuffer("\(result).vtable = \(innerResult).vtable;\n")
+    } else {
+      let concreteTypeCName = concreteTypeCIdentifier(concreteType) ?? cTypeName(concreteType)
+      let vtableName = vtableInstanceName(
+        concreteTypeCName: concreteTypeCName,
+        traitName: traitName,
+        traitDefId: traitDefId,
+        traitTypeArgs: traitTypeArgs
+      )
+      appendToBuffer("\(result).vtable = &\(vtableName);\n")
+    }
+    addIndent()
+    if traitObjectLikeSource {
+      appendToBuffer("\(result).identity = \(innerResult).identity;\n")
+    } else if usesManagedNominalRepresentation(concreteType) {
+      let concreteTypeCName = concreteTypeCIdentifier(concreteType) ?? cTypeName(concreteType)
+      appendToBuffer(
+        "\(result).identity = ((struct \(concreteTypeCName)*)\(innerResult).ptr)->ptr;\n")
+    } else {
+      appendToBuffer("\(result).identity = \(result).ptr;\n")
+    }
     if sourceOwnership == .copy {
       addIndent()
       appendToBuffer("__koral_retain_value(\(result).ptr);\n")

@@ -104,6 +104,13 @@ extension Monomorphizer {
                 right: substituteTypesInExpression(right, substitution: substitution),
                 type: substituteType(type, substitution: substitution)
             )
+        case .identityExpression(let left, let op, let right, let type):
+            return .identityExpression(
+                left: substituteTypesInExpression(left, substitution: substitution),
+                op: op,
+                right: substituteTypesInExpression(right, substitution: substitution),
+                type: substituteType(type, substitution: substitution)
+            )
             
         case .andExpression(let left, let right, let type):
             return .andExpression(
@@ -616,7 +623,17 @@ extension Monomorphizer {
             let substitutedType = substituteType(type, substitution: substitution)
 
             // Collect vtable request when concrete type is fully resolved
-            if !context.containsGenericParameter(substitutedConcreteType) {
+            let traitObjectSource: Bool = {
+              switch substitutedConcreteType {
+              case .traitObject: return true
+              case .reference(let inner), .mutableReference(let inner),
+                .borrowedReference(let inner), .mutableBorrowedReference(let inner):
+                if case .traitObject = inner { return true }
+                return false
+              default: return false
+              }
+            }()
+            if !traitObjectSource && !context.containsGenericParameter(substitutedConcreteType) {
                 let traitRef = CanonicalTraitRef(traitName: traitName, traitDefId: traitDefId, traitTypeArgs: substitutedTraitTypeArgs)
                 vtableRequests.insert(VtableRequest(
                     concreteType: substitutedConcreteType,

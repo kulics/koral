@@ -280,6 +280,7 @@ enum MIRBinaryOperator {
   case arithmetic(ArithmeticOperator, checked: Bool)
   case wrappingArithmetic(ArithmeticOperator)
   case comparison(ComparisonOperator)
+  case identity(negated: Bool, traitObject: Bool)
   case logicalAnd
   case logicalOr
   case bitwise(BitwiseOperator, checkedShift: Bool)

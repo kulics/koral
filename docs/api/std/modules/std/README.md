@@ -14148,9 +14148,9 @@ flatten(self): Result[T]
 - **Trait:** [`Eq`](../../modules/std/README.md#trait-eq)
 - **Defined in:** [`std`](../../modules/std/README.md)
 
-`Eq` for `Result[T]`: `Ok` values compare with `==`, and `Ok` never equals
-`Error`. The error side is an `Error` trait object with no comparability
-source of its own, so two errors compare by `message()` text.
+`Eq` for `Result[T]`: `Ok` values compare with `==`, `Ok` never equals
+`Error`, and `Error` values compare by erased trait-object identity.
+Message text and concrete error value equality are intentionally irrelevant.
 
 **Related types:** [`Eq`](../../modules/std/README.md#trait-eq), [`Result`](../../modules/std/README.md#type-result), `T`, [`Bool`](../../modules/std/README.md#type-bool)
 
@@ -14158,7 +14158,7 @@ source of its own, so two errors compare by `message()` text.
 
 ##### `equals`
 
-Compare payloads on `Ok`, message texts on `Error`.
+Compare `Ok` payloads and `Error` handles by identity.
 
 ```koral
 equals(self, other: Result[T]): Bool
