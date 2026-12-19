@@ -1176,11 +1176,32 @@ cmp "$TEST_OUT/seed/expected-outcomes.out" "$TEST_OUT/bootstrap/expected-outcome
 echo "std/testing dual-compiler matrix OK"
 
 say "std capability tests: single pass"
+"$SEED" test \
+  tests/std-cases/main.koral \
+  --std-config std/koral.json \
+  --list \
+  -o "$TEST_OUT/std-capability-seed-list" \
+  > "$TEST_OUT/std-capability-seed.list"
+"$BOOTSTRAP" test \
+  tests/std-cases/main.koral \
+  --std-config std/koral.json \
+  --list \
+  -o "$TEST_OUT/std-capability-bootstrap-list" \
+  > "$TEST_OUT/std-capability-bootstrap.list"
+cmp "$TEST_OUT/std-capability-seed.list" "$TEST_OUT/std-capability-bootstrap.list"
+STD_TEST_COUNT="$(wc -l < "$TEST_OUT/std-capability-bootstrap.list" | tr -d '[:space:]')"
+if [ "$STD_TEST_COUNT" -le 0 ]; then
+  echo "testing pin failed: std capability suite discovered no tests" >&2
+  exit 1
+fi
 "$BOOTSTRAP" test \
   tests/std-cases/main.koral \
   --std-config std/koral.json \
   --verbose \
-  -o "$TEST_OUT/std-capability"
+  -o "$TEST_OUT/std-capability" \
+  | tee "$TEST_OUT/std-capability.out"
+grep -q "^${STD_TEST_COUNT}/${STD_TEST_COUNT} test processes passed$" \
+  "$TEST_OUT/std-capability.out"
 echo "std capability tests OK"
 
 say "ALL GREEN"

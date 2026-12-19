@@ -1031,7 +1031,7 @@ let tcp_public_contract(t: Test): Result[Void] = {
     #expect(content == "hello tcp", message = "echo content") or return;
     client.shutdown(Shutdown.Both()).expect("tcp_echo client shutdown");
 
-    let _ = server_thread.wait() or return;
+    let _ = server_thread.wait().flatten() or return;
     #expect(echo_done.load(), message = "echo done") or return;
 
     // ========================================================================
@@ -1655,7 +1655,7 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     ).unwrap();
     let second_bytes = second_response.body().read_all_limited(max_bytes = 32).unwrap();
     #expect(String.from_bytes_lossy(second_bytes) == "wikipedia", message = "chunked body") or return;
-    let _ = server.wait() or return;
+    let _ = server.wait().flatten() or return;
 
     let malformed_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => malformed_listener.close());
@@ -1745,7 +1745,7 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     assert_concrete_http_error(
         HttpClient.new().send_with_timeout(missing_body_request, timeout = 2s),
     ) or return;
-    let _ = missing_body_server.wait() or return;
+    let _ = missing_body_server.wait().flatten() or return;
 
     let obs_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => obs_listener.close());
@@ -1775,7 +1775,7 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     );
     #expect(obs_response.headers().get("X-Raw").unwrap() == "ÿ", message = "obs-text mapping") or return;
     #expect(obs_response.headers().get("X-C1-Response").unwrap() == "\u{0080}", message = "0x80 response round trip") or return;
-    let _ = obs_server.wait() or return;
+    let _ = obs_server.wait().flatten() or return;
 
     let limited_body_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => limited_body_listener.close());
@@ -1863,7 +1863,7 @@ let http_client_protocol_local(t: Test): Result[Void] = {
             Url.parse(no_body_base + "/invalid").unwrap(),
             timeout = 2s,
         ).is_error(), message = "HEAD still validates Content-Length syntax") or return;
-    let _ = no_body_server.wait() or return;
+    let _ = no_body_server.wait().flatten() or return;
 
     let trailer_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => trailer_listener.close());
@@ -1947,7 +1947,7 @@ let http_client_protocol_local(t: Test): Result[Void] = {
         timeout = 2s,
     ).unwrap();
     let _ = chunked_response.body().read_all_limited(max_bytes = 1);
-    let _ = request_server.wait() or return;
+    let _ = request_server.wait().flatten() or return;
 
     let deadline_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => deadline_listener.close());
@@ -1970,7 +1970,7 @@ let http_client_protocol_local(t: Test): Result[Void] = {
             timeout = 100ms,
         ),
     ) or return;
-    let _ = deadline_server.wait() or return;
+    let _ = deadline_server.wait().flatten() or return;
 
     let ownership_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => ownership_listener.close());
@@ -2009,7 +2009,7 @@ let http_client_protocol_local(t: Test): Result[Void] = {
         timeout = 2s,
     ).unwrap();
     #expect(replacement.body().read_all_limited(max_bytes = 2).unwrap().count() == 2, message = "new connection") or return;
-    let _ = ownership_server.wait() or return;
+    let _ = ownership_server.wait().flatten() or return;
     return pass();
 };
 
@@ -2060,7 +2060,7 @@ let http_client_policy_local(t: Test): Result[Void] = {
     );
     #expect(replay_response.status().code() == UInt16(200), message = "307 final status") or return;
     replay_response.body().close();
-    let _ = replay_server.wait() or return;
+    let _ = replay_server.wait().flatten() or return;
 
     let loop_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => loop_listener.close());
@@ -2140,8 +2140,8 @@ let http_client_policy_local(t: Test): Result[Void] = {
     ).send_with_timeout(cross_request, timeout = 3s).unwrap();
     #expect(cross_response.status().code() == UInt16(200), message = "cross-origin redirect status") or return;
     cross_response.body().close();
-    let _ = cross_server.wait() or return;
-    let _ = target_server.wait() or return;
+    let _ = cross_server.wait().flatten() or return;
+    let _ = target_server.wait().flatten() or return;
 
     let cookie_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => cookie_listener.close());
@@ -2175,7 +2175,7 @@ let http_client_policy_local(t: Test): Result[Void] = {
         timeout = 3s,
     ).unwrap();
     cookie_response.body().close();
-    let _ = cookie_server.wait() or return;
+    let _ = cookie_server.wait().flatten() or return;
     #expect(jar.cookie_header(
             Url.parse("http://" + cookie_addr.to_string() + "/outside").unwrap(),
         ).unwrap() == "a=one", message = "jar cookie header") or return;
@@ -2209,7 +2209,7 @@ let http_client_policy_local(t: Test): Result[Void] = {
         timeout = 3s,
     ).unwrap();
     proxy_response.body().close();
-    let _ = proxy_server.wait() or return;
+    let _ = proxy_server.wait().flatten() or return;
 
     let tunnel_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => tunnel_listener.close());
@@ -2239,7 +2239,7 @@ let http_client_policy_local(t: Test): Result[Void] = {
         ),
         "proxy-auth",
     ) or return;
-    let _ = tunnel_server.wait() or return;
+    let _ = tunnel_server.wait().flatten() or return;
     return pass();
 };
 
@@ -2364,7 +2364,7 @@ let http_response_decompression_local(t: Test): Result[Void] = {
         ),
     ).get_with_timeout(Url.parse(base + "/client-limit").unwrap(), timeout = 2s).unwrap();
     #expect(client_limited.body().read_all().is_error(), message = "client response body limit applies after decompression") or return;
-    let _ = server.wait() or return;
+    let _ = server.wait().flatten() or return;
     return pass();
 };
 
@@ -2790,7 +2790,7 @@ let websocket_client_protocol_local(t: Test): Result[Void] = {
     websocket.send_text("abcdef").unwrap();
     websocket.send(WebSocketMessage.binary("xyz".as_bytes())).unwrap();
     websocket.close().unwrap();
-    let _ = server.wait() or return;
+    let _ = server.wait().flatten() or return;
 
     let invalid_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
     t.cleanup(() => invalid_listener.close());
@@ -2834,7 +2834,7 @@ let websocket_client_protocol_local(t: Test): Result[Void] = {
         },
     };
     invalid_socket.abort();
-    let _ = invalid_server.wait() or return;
+    let _ = invalid_server.wait().flatten() or return;
     return pass();
 };
 
@@ -2881,7 +2881,7 @@ let websocket_listener_local(t: Test): Result[Void] = {
     client.send_text("ping").unwrap();
     #expect(client.recv().unwrap().as_text().unwrap() == "pong", message = "client received server frame") or return;
     client.close().unwrap();
-    let _ = server.wait() or return;
+    let _ = server.wait().flatten() or return;
     listener.close().unwrap();
     listener.close().unwrap();
 

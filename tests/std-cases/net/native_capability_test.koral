@@ -49,11 +49,15 @@ let net_lookup_host_public(t: Test): Result[Void] = {
     return pass();
 };
 
+private let unix_socket_test_path(dir: Path, suffix: String): String = {
+    if host_os().is_windows() then {
+        return "koral-" + dir.base_name() + "-" + suffix + ".sock";
+    };
+    return dir.join(suffix + ".sock").to_string();
+};
+
 #test(timeout = 20s)
 let net_unix_socket_public(t: Test): Result[Void] = {
-    if host_os().is_windows() then {
-        return skip("Unix sockets are not supported on this Windows test host");
-    };
     let dir = t.temp_dir() or return;
 
     // bind over an existing file is an error -- the caller owns the file.
@@ -64,8 +68,20 @@ let net_unix_socket_public(t: Test): Result[Void] = {
     };
 
     // Echo round trip: accept in a worker, connect + write + read in main.
-    let sock_path = dir.join("echo.sock").to_string();
-    let listener = UnixSocketListener.bind(sock_path).unwrap();
+    let sock_path = unix_socket_test_path(dir, "echo");
+    t.cleanup(() => remove_file(sock_path.to_path()));
+    let listener = when UnixSocketListener.bind(sock_path) in {
+        .Ok(value) then value,
+        .Error(error) then {
+            if host_os().is_windows() then {
+                let message = error.message().to_ascii_lowercase();
+                if message.contains("not supported") or message.contains("unsupported") then {
+                    return skip("AF_UNIX is not available on this Windows host");
+                };
+            };
+            return fail("Unix socket bind failed: " + error.message());
+        },
+    };
     let server = spawn_parallel_task(
         (): Result[Void] => {
             let client = listener.accept().unwrap();
@@ -88,16 +104,18 @@ let net_unix_socket_public(t: Test): Result[Void] = {
     #expect(n2 == wn, message = "echo length matches") or return;
     let got = String.from_bytes(rbuf2[0..<n2]).unwrap();
     #expect(got == "hello unix", message = "echo payload round-trips") or return;
-    let _ = server.wait();
+    server.wait().flatten() or return;
 
     // connect to a path with no listener is an error.
-    when UnixSocket.connect(dir.join("absent.sock").to_string()) in {
+    when UnixSocket.connect(unix_socket_test_path(dir, "absent")) in {
         .Ok(_) then #expect(false, message = "connect to absent path should fail") or return,
         .Error(_) then #expect(true, message = "absent path is a connect error") or return,
     };
 
     // The accept deadline works on the Unix listener too.
-    let listener2 = UnixSocketListener.bind(dir.join("idle.sock").to_string()).unwrap();
+    let idle_path = unix_socket_test_path(dir, "idle");
+    t.cleanup(() => remove_file(idle_path.to_path()));
+    let listener2 = UnixSocketListener.bind(idle_path).unwrap();
     #expect(listener2.accept_timeout().is_none(), message = "accept timeout starts unset") or return;
     listener2.set_accept_timeout(Option[Duration].Some(100ms)).unwrap();
     when listener2.accept() in {
@@ -189,7 +207,7 @@ let net_tcp_shutdown_reports_errors(t: Test): Result[Void] = {
         },
     );
     let client = TcpSocket.connect(addr.to_string()).unwrap();
-    let _ = server.wait();
+    server.wait() or return;
 
     // Close the fd behind the socket's back: shutdown now fails with EBADF.
     let fd = client.fd();

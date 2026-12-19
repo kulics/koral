@@ -694,7 +694,7 @@ private let expect_idna_kind(
     .Error(error) then {
         if error is concrete: IdnaError then {
             #expect(
-                (host_os().is_windows() and concrete.kind() is .InvalidCodePoint()) or when concrete.kind() in {
+                when concrete.kind() in {
                     .EmptyLabel() then when kind in {
                         .EmptyLabel() then true,
                         _ then false,
@@ -736,7 +736,7 @@ private let expect_idna_kind(
                         _ then false,
                     },
                 },
-                message = message + ": unexpected IDNA error kind",
+                message = message + ": unexpected IDNA error kind: " + concrete.detail(),
             ) or return;
         } else {
             return fail(message + ": wrong error type");
@@ -746,24 +746,33 @@ private let expect_idna_kind(
     return pass();
 };
 
+private let expect_domain_ascii(input: String, expected: String): Result[Void] = {
+    when domain_to_ascii(input) in {
+        .Ok(actual) then #expect(actual == expected, message = "ASCII IDNA: " + input) or return,
+        .Error(error) then return fail("ASCII IDNA " + input + ": " + error.message()),
+    };
+    return pass();
+};
+
+private let expect_domain_unicode(input: String, expected: String): Result[Void] = {
+    when domain_to_unicode(input) in {
+        .Ok(actual) then #expect(actual == expected, message = "Unicode IDNA: " + input) or return,
+        .Error(error) then return fail("Unicode IDNA " + input + ": " + error.message()),
+    };
+    return pass();
+};
+
 #test(timeout = 30s)
 let codec_url_idna_test(t: Test): Result[Void] = {
     let _ = t;
-    #expect(domain_to_ascii("example.COM").unwrap() == "example.com") or return;
-    #expect(domain_to_ascii("ma\u{00f1}ana.com").unwrap() == "xn--maana-pta.com") or return;
-    #expect(domain_to_unicode("xn--maana-pta.com").unwrap() == "ma\u{00f1}ana.com") or return;
-    let sharp_s = domain_to_ascii("faß.de").unwrap();
-    #expect(
-        sharp_s == "xn--fa-hia.de" or sharp_s == "fass.de",
-    ) or return;
-    if sharp_s == "xn--fa-hia.de" then {
-        #expect(domain_to_unicode("xn--fa-hia.de").unwrap() == "faß.de") or return;
-    } else {
-        #expect(domain_to_unicode("fass.de").unwrap() == "fass.de") or return;
-    };
-    #expect(domain_to_ascii("例え。テスト").unwrap() == "xn--r8jz45g.xn--zckzah") or return;
-    #expect(domain_to_ascii("ｅｘａｍｐｌｅ．ｃｏｍ").unwrap() == "example.com") or return;
-    #expect(domain_to_ascii("example.com.").unwrap() == "example.com.") or return;
+    expect_domain_ascii("example.COM", "example.com") or return;
+    expect_domain_ascii("ma\u{00f1}ana.com", "xn--maana-pta.com") or return;
+    expect_domain_unicode("xn--maana-pta.com", "ma\u{00f1}ana.com") or return;
+    expect_domain_ascii("faß.de", "xn--fa-hia.de") or return;
+    expect_domain_unicode("xn--fa-hia.de", "faß.de") or return;
+    expect_domain_ascii("例え。テスト", "xn--r8jz45g.xn--zckzah") or return;
+    expect_domain_ascii("ｅｘａｍｐｌｅ．ｃｏｍ", "example.com") or return;
+    expect_domain_ascii("example.com.", "example.com.") or return;
 
     #expect(domain_to_ascii("a".repeat(63)).unwrap().count() == 63) or return;
     #expect(domain_to_ascii(
