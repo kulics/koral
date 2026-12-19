@@ -677,6 +677,63 @@ let task_scope_drains_descendants_and_results(t: Test): Result[Void] = {
         },
     ).unwrap();
     #expect(stage.load() == 2) or return;
+
+    let fanout_done = AtomicInt.new(0);
+    run_task_scope[Void](
+        (scope) => {
+            scope.spawn_concurrent(
+                () => {
+                    let _ = sleep(15ms);
+                    scope.spawn_concurrent(
+                        () => {
+                            let _ = sleep(5ms);
+                            fanout_done.fetch_add(1);
+                        },
+                    );
+                    scope.spawn_parallel(() => fanout_done.fetch_add(1));
+                },
+            );
+            scope.spawn_parallel(
+                () => {
+                    let _ = sleep(10ms);
+                    scope.spawn_concurrent(() => fanout_done.fetch_add(1));
+                },
+            );
+            return Result[Void].Ok({});
+        },
+    ).unwrap();
+    #expect(fanout_done.load() == 3) or return;
+
+    let saw_cancel = AtomicInt.new(0);
+    let failed_scope = run_task_scope[Void](
+        (scope) => {
+            scope.spawn_concurrent(
+                () => {
+                    let _ = sleep(200ms);
+                    if cancellation_requested() then {
+                        saw_cancel.store(1);
+                    };
+                },
+            );
+            return Result[Void].Error("scope body failed");
+        },
+    );
+    #expect(failed_scope.is_error()) or return;
+    #expect(saw_cancel.load() == 1) or return;
+
+    let dropped_scope_done = AtomicInt.new(0);
+    run_task_scope[Void](
+        (scope) => {
+            scope.spawn_parallel(
+                () => {
+                    let _ = sleep(20ms);
+                    dropped_scope_done.store(1);
+                },
+            );
+            return Result[Void].Ok({});
+        },
+    ).unwrap();
+    #expect(dropped_scope_done.load() == 1) or return;
     return pass();
 };
 

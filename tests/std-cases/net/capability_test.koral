@@ -281,15 +281,21 @@ private let compression_response(prefix: String, body: FrozenList[UInt8]): List[
 
 private type mutable OneChunkReader(mutable pending: Bool);
 
+private type unsafe sendable mutable NetHttpTestLogWriter(private storage: ByteBuffer);
+
 private type unsafe sendable mutable NetHttpTestLogSink(
-    private storage: List[LogRecord],
+    private sink: JsonLineLogSink[NetHttpTestLogWriter],
 );
 
+given NetHttpTestLogWriter: Writer {
+    public write(self, from: []UInt8 =): Result[Int] = self.storage.write(from = from);
+
+    public flush(self): Result[Void] = self.storage.flush();
+};
+
 given NetHttpTestLogSink: LogSink {
-    public write_record(self, record: LogRecord): Result[Void] = {
-        self.storage.push(record);
-        return Result[Void].Ok({});
-    };
+    public write_record(self, record: LogRecord): Result[Void] =
+        self.sink.write_record(record);
 };
 
 given OneChunkReader: Reader {
@@ -2371,9 +2377,11 @@ let http_response_decompression_local(t: Test): Result[Void] = {
 #test(timeout = 60s)
 let http_server_local(t: Test): Result[Void] = {
     let _ = t;
-    let log_storage = List[LogRecord].new();
+    let log_storage = ByteBuffer.new();
     let logger = Logger.new(
-        NetHttpTestLogSink(log_storage),
+        NetHttpTestLogSink(
+            JsonLineLogSink[NetHttpTestLogWriter].new(NetHttpTestLogWriter(log_storage)),
+        ),
         level = LogLevel.Info(),
     );
     let server = HttpServer.bind_with_config(
@@ -2577,56 +2585,13 @@ let http_server_local(t: Test): Result[Void] = {
     serving.wait().expect("server serve thread").expect("server serve result");
     let second_shutdown = server.shutdown();
     #expect(second_shutdown.is_ok(), message = "idempotent shutdown") or return;
-    #expect(log_storage.count() == 8, message = "one log per handled request") or return;
-    let mutable found_event = false;
-    let mutable found_method = false;
-    let mutable found_path = false;
-    let mutable found_peer = false;
-    for record in log_storage then {
-        if record.event == "http.request" then {
-            found_event = true;
-            when record.fields.get("method") in {
-                .Some(value) then when value in {
-                    .String("GET") then {
-                        found_method = true;
-                    },
-                    .String(_) then {},
-                    _ then return fail("request method field was not a string"),
-                },
-                .None() then return fail("missing request method field"),
-            };
-            when record.fields.get("path") in {
-                .Some(value) then when value in {
-                    .String("/first") then {
-                        found_path = true;
-                    },
-                    _ then {},
-                },
-                _ then {},
-            };
-            when record.fields.get("request_id") in {
-                .Some(value) then when value in {
-                    .UInt(number) then {
-                        #expect(number >= UInt64(1)) or return;
-                    },
-                    _ then return fail("request id field was not an unsigned integer"),
-                },
-                _ then return fail("missing request id field"),
-            };
-            when record.fields.get("peer") in {
-                .Some(value) then when value in {
-                    .String(peer) then {
-                        if peer.starts_with("127.0.0.1:") then {
-                            found_peer = true;
-                        };
-                    },
-                    _ then {},
-                },
-                _ then {},
-            };
-        };
-    };
-    #expect(found_event and found_method and found_path and found_peer) or return;
+    let log_text = log_storage.try_to_string().unwrap();
+    #expect(log_text.lines().lazy().count() == 8, message = "one log per handled request") or return;
+    #expect(log_text.contains("\"event\":\"http.request\""), message = "structured request event") or return;
+    #expect(log_text.contains("\"method\":\"GET\""), message = "explicit request method field") or return;
+    #expect(log_text.contains("\"path\":\"/first\""), message = "explicit request path field") or return;
+    #expect(log_text.contains("\"request_id\":1"), message = "explicit request id field") or return;
+    #expect(log_text.contains("\"peer\":\"127.0.0.1:"), message = "explicit peer field") or return;
 
     let overload_entered = AtomicBool.new(false);
     let overload_release = AtomicBool.new(false);
