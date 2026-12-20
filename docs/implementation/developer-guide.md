@@ -8,8 +8,9 @@ At repository root:
 
 - `compiler/` — **the primary compiler implementation** (`koralc`), written in Koral and self-hosting.
   This is what you develop.
-- `compiler-reference/` — the **frozen** Swift compiler (`koralc`): reference oracle, bootstrap seed,
-  and backup. Not a development target — see "Compiler roles" below.
+- `compiler-reference/` — the **frozen legacy** Swift compiler (`koralc`): the current
+  bootstrap seed, reference oracle, and recovery path. Not a development target — see
+  "Compiler roles" below. Its removal is tracked, but not complete.
 - `std/` — standard library sources and runtime C files
 - `tests/` — shared integration cases (`compiler-cases/`) and the shared Koral test runner (`compiler-runner/`)
 - `toolchain/` — `koral` build tool, `koral-syntax` shared parser/printer package, `koralfmt` formatter, `doc` std API doc generator, VS Code extension
@@ -24,14 +25,22 @@ There are two compiler implementations and they are not equal.
 
 - **`compiler/` is the implementation under development.** Every functional change lands here first.
   It is written in Koral and self-hosts; it builds to `bin/compiler/koralc`.
-- **`compiler-reference/` is frozen.** It is kept as three things at once:
+- **`compiler-reference/` is frozen.** During the bridge release it is kept as three things at once:
   1. the **reference oracle** — the differential gate compiles every case under both compilers and
      requires them to agree, so one-sided drift is caught even when both suites are green;
   2. the **build seed** — it is what builds `bin/compiler` (and the test runner) from source;
   3. a **backup** — if the self-hosting chain breaks, this is the compiler that still works.
 
-Deleting it would trade the strongest cross-check in the repo for the weakest: a self-host fixed
-point only proves a compiler is *stable under its own output*, not that it is *right*.
+Do not delete it from the current tree yet. A self-host fixed point already proves that `compiler/`
+is stable under its own output, but the repo still lacks a published, checksummed Koral stage0 and
+the stronger oracle duties have not all moved elsewhere. Deleting the Swift implementation before
+those gates are in place would trade the strongest cross-check for a fixed point that only proves
+the compiler is *stable under its own output*, not that it is *right*.
+
+The end state is different: a pinned previous Koral release becomes stage0, Swift stops being a build
+dependency, and `compiler-reference/` is archived and removed after the oracle migration has passed
+the release gates. The exact sequence, industry comparison, and deletion checklist live in
+[`bootstrap-productization.md`](bootstrap-productization.md).
 
 **Why the oracle is shaped this way** (operational contract: [`../../tests/README.md`](../../tests/README.md)):
 
@@ -54,13 +63,52 @@ so the two can keep being compared. Ordinary language work does **not** go there
 > `--swift-koralc` mean the frozen seed in `compiler-reference/`. The flag names describe the
 > implementation language and are stable API; the directories above are the source of truth for
 > where the code lives.
+>
+> During the retirement bridge, keep those flags as compatibility aliases. The post-cutover runner
+> should expose implementation-independent names such as `stage0`, `current`, and
+> `compat-diff`; renaming the modes and changing the build graph belong in separate changes.
+
+### Bootstrap retirement work order
+
+The source-only self-host check is already working. The remaining work is productization, not another
+parser or codegen rewrite. Complete it in this order:
+
+1. **Publish a bridge release.** Its self-hosted stage2 must reach the stage2/3 generated-C fixed
+   point and pass the full verification chain. Publish checksummed, signed native host artifacts.
+2. **Introduce a pinned stage0 resolver.** Add a manifest with release/tag, source commit, platform,
+   URL, size, SHA-256 and provenance. A downloader must reject mismatches and must not silently
+   fall back to `PATH`, the local ignored `bin/compiler/koralc`, or a floating `latest`.
+3. **Run old and new bootstrap paths in parallel.** In this transition, stage0 Koral and the Swift
+   oracle build separate stage1 compilers; their suites and compatibility outputs must agree.
+4. **Switch the default.** Change `scripts/verify.sh`, `toolchain/koral/cmd_build.koral`, runner
+   terminology and docs to use the pinned stage0. The stage0-built runner remains the trust boundary.
+5. **Retire Swift after the release gates.** Remove `compiler-reference/`, SwiftPM-specific discovery,
+   `swift` runner modes, and Swift-only docs only after two clean release / full-bootstrap cycles.
+
+Keep compiler-source syntax within the currently pinned stage0 subset. A language change that the old
+stage0 cannot parse needs a bridge release first; only advance the stage0 pin after that bridge has
+been independently published. Runtime / metadata format changes follow the same two-step
+reader/writer rule rather than changing the format and the seed in one commit.
+
+The code and build surfaces affected by the cutover are:
+
+- `scripts/verify.sh` — stage0 resolution and stage0→1→2→3 order;
+- `toolchain/koral/cmd_build.koral` — remove `compiler-reference` discovery and use the verified cache;
+- `tests/compiler-runner/` — implementation-independent compiler labels and a stage0/current
+  compatibility comparison;
+- `compiler/koralc/driver/run.koral` — treat `clang` as an explicit dependency instead of relying on
+  a Swift toolchain as a way to find it;
+- release / CI configuration — native stage0 artifacts, checksum, signature, provenance, and a clean
+  reproducibility job;
+- `compiler-reference/` and all references to it — archive/remove only at the final retirement gate.
 
 ### Build the Compiler
 
-`compiler/` is the implementation you build and use day to day. It cannot build itself from
-nothing, so the **frozen seed** (`compiler-reference/`) builds it — that is the only reason the
-seed is still on the critical path. Build the seed once (or after it changes), then build
-bootstrap from it.
+`compiler/` is the implementation you build and use day to day. The self-host rounds already
+converge, but a clean checkout still needs a compiler to start: today that is the **frozen Swift
+seed** (`compiler-reference/`), so the commands below are the current bridge path. Never substitute
+an arbitrary ignored `bin/compiler/koralc` for a reproducible stage0; the pinned-release path is
+the planned replacement and is not implemented yet.
 
 Both compilers have a **debug** and a **release** build mode. **Use release for running
 tests and for any repeated compilation work**; drop to debug only when you need to step
@@ -1106,6 +1154,8 @@ through `koral` keeps the production and test targets on the same source graph.
 - [ ] The governing doc was updated before or alongside the code change.
 - [ ] The change lands in `compiler/` first; `compiler-reference/` is touched only to keep the frozen oracle honest.
 - [ ] Build provenance holds: the oracle and the test harness are built by the frozen seed, never by the implementation under test.
+- [ ] A bootstrap-related change keeps the current stage0 subset and does not promote an unverified
+      local compiler into a new seed.
 - [ ] The shared test runner passes for **`--compiler bootstrap` (the primary implementation)** and the seed self-check when affected.
 - [ ] Samples are built when the compiler/runtime surface changes.
 - [ ] Toolchain validation is rerun when formatting or docs are affected.

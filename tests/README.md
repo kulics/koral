@@ -15,6 +15,11 @@
 CLI predates these directory names: `--compiler bootstrap` means the self-hosting compiler built
 from `compiler/`, and `--compiler swift` means the frozen seed.
 
+This is the bridge configuration, not the final one. The retirement plan is to build the runner and
+stage1 with a pinned Koral stage0, then move the implementation-specific `swift` /
+`bootstrap` runner labels to `stage0` / `current` compatibility names. The trust boundary remains:
+the runner is built by stage0, never by the compiler being tested.
+
 Build the frozen seed (release — debug is ~6x slower at generating C, see
 `docs/implementation/developer-guide.md`):
 
@@ -72,9 +77,11 @@ Useful flags:
 
 Each of the modes above checks one compiler against the `// EXPECT` comments in
 the case file — a hand-written oracle. This mode checks **the two compilers
-against each other**. The seed is **frozen, not on death row**: it is the
-standing reference oracle, and this is the cross-check that keeps the two honest.
-It stays mandatory in the verification chain.
+against each other**. The Swift seed is currently the standing reference oracle
+and keeps the cross-check independent of the self-host fixed point. It remains
+mandatory during the bridge, but is scheduled for retirement once the pinned Koral
+stage0, stronger hand-written compatibility checks, runtime probes, and release
+rebuild gates take over.
 
 ```bash
 ./bin/compiler-test-runner/compiler_runner \

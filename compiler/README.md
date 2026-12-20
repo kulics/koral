@@ -3,9 +3,11 @@
 This is the compiler written in Koral. **It is the implementation under development**: every
 functional change to the language lands here first.
 
-It cannot build itself from nothing. The frozen Swift compiler in `../compiler-reference/` is the
-**seed** — it is what builds `bin/compiler/koralc` from these sources. That is the only reason the
-seed is still on the critical path.
+The compiler already builds itself to a stable fixed point, but no compiler can build itself from
+nothing. The current clean-start root is the frozen Swift compiler in `../compiler-reference/`; it
+builds `bin/compiler/koralc` from these sources. The target is to replace that bridge with a pinned,
+checksummed release of Koral itself, then retire the Swift implementation. An arbitrary local
+`bin/compiler/koralc` is not a valid stage0.
 
 ## Build it
 
@@ -21,6 +23,10 @@ cd ../compiler-reference && swift build -c release && cd ..
 The self-hosting compiler is intentionally release-built because the generated compiler runs the
 full frontend several times during bootstrap. Set `KORAL_PROFILE_PHASES=1` to print type-check,
 monomorphization, MIR and codegen timings from either compiler implementation.
+
+See [`../docs/implementation/bootstrap-productization.md`](../docs/implementation/bootstrap-productization.md)
+for the stage0 manifest, release, compatibility and deletion gates. Until the bridge release is
+published, the commands below remain the supported path.
 
 **Trust boundary:** the test harness is also built by the seed, never by this implementation. If
 the compiler under test built the thing meant to test it, a codegen defect here would corrupt the
@@ -39,6 +45,6 @@ The primary suite gate is this implementation:
 ../bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc ../bin/compiler/koralc -j=8
 ```
 
-Self-hosting validation (two rounds, fixed point, dangling-call scan) and the cross-compiler
+Self-hosting validation (stage2/3 fixed point, dangling-call scan) and the cross-compiler
 differential gate live in [`../docs/implementation/developer-guide.md`](../docs/implementation/developer-guide.md) and
 [`../tests/README.md`](../tests/README.md).

@@ -1,11 +1,11 @@
-# `compiler-reference/` — FROZEN
+# `compiler-reference/` — FROZEN LEGACY BRIDGE
 
 > **This directory is frozen. It is not a development target.**
 >
 > Language work goes to [`../compiler/`](../compiler/), which is the primary implementation.
 > Changes here are exceptional seed/oracle repairs and should be reviewed as such.
 
-This is the compiler written in Swift. It is kept for three reasons at once:
+This is the compiler written in Swift. In the current bridge release it is kept for three reasons:
 
 1. **Reference oracle** — the differential gate compiles every test case under both compilers and
    requires them to agree on accept/reject, program output, exit code, and diagnostic text. That
@@ -20,8 +20,10 @@ Only to keep the oracle honest — for example when `compiler/` deliberately cha
 behaviour and this reference must follow so the two can keep being compared. Ordinary language
 work does **not** come here.
 
-Deleting it would trade the strongest cross-check in the repo for the weakest: a self-host fixed
-point proves a compiler is *stable under its own output*, not that it is *right*.
+It is not a permanent requirement. The target is a pinned Koral release as stage0, with this
+directory archived and removed after the stage0, oracle-migration and release gates pass. It is not
+deleted now because the repo does not yet publish a checksummed stage0, and a self-host fixed point
+alone proves stability under a compiler's own output, not semantic correctness.
 
 ## Build it
 
@@ -43,4 +45,4 @@ thing meant to catch it.
 - [`../docs/implementation/developer-guide.md`](../docs/implementation/developer-guide.md) — *Compiler roles* and the trust boundary
 - [`../tests/README.md`](../tests/README.md) — the differential oracle contract
 - [`../docs/implementation/bootstrap-productization.md`](../docs/implementation/bootstrap-productization.md) — why this
-  split and why the reference is frozen rather than deleted
+  split exists, how the stage0 transition works, and when the legacy implementation may be removed

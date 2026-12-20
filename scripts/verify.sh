@@ -8,8 +8,9 @@
 #
 # Invariants that must NOT move (each is a kind of evidence; see also
 # docs/implementation/bootstrap-productization.md):
-#   * Trust boundary: the harness is built by the frozen seed, never by the
-#     implementation under test, and before any suite verdict runs.
+#   * Trust boundary: during the Swift bridge, the harness is built by the
+#     frozen seed, never by the implementation under test, and before any suite
+#     verdict runs. After cutover this role moves to pinned Koral stage0.
 #   * seed self-check before the main gate: the suite is judged against the
 #     frozen reference before it judges the implementation.
 #   * stage2 runs only on the self-hosted binary; the 4b/4c pins run on the

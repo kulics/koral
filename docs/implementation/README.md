@@ -12,7 +12,7 @@
 | 文件 | 管的是什么 |
 |---|---|
 | [`developer-guide.md`](developer-guide.md) | 构建 / 测试 / 调试 / 开发流程、编译器角色分工 |
-| [`bootstrap-productization.md`](bootstrap-productization.md) | bootstrap 产品化的约束、信任边界、panic 判定方法 |
+| [`bootstrap-productization.md`](bootstrap-productization.md) | bootstrap / 自举产品化、stage0 迁移、信任边界、panic 判定方法 |
 
 - 被 `README.md`、`tests/README.md`、`compiler/README.md`、`compiler-reference/README.md`
   引用，是全仓库最常被指的文档。

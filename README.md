@@ -87,6 +87,12 @@ let main(): Void = {
 
 Prerequisites: a Swift toolchain (to build the bootstrap compiler), `clang`, and Git.
 
+> This is the current bridge bootstrap. `compiler/` already reaches a self-hosting fixed point;
+> the remaining step is to publish and pin a Koral stage0 release, then remove the Swift
+> implementation from the normal build path. Do not treat the ignored `bin/compiler/koralc` as a
+> reproducible seed. The staged plan and retirement gates are in
+> [bootstrap productization](docs/implementation/bootstrap-productization.md).
+
 ```bash
 git clone https://github.com/kulics/koral.git
 cd koral
@@ -107,7 +113,10 @@ bin/compiler/koralc run hello.koral
 ## Repository layout
 
 - **`compiler/`** — the self-hosting compiler, written in Koral. **This is what you develop.**
-- **`compiler-reference/`** — the frozen Swift compiler: reference oracle, build seed, and backup. See [Compiler roles](docs/implementation/developer-guide.md#compiler-roles) for when it may be touched.
+- **`compiler-reference/`** — the frozen legacy Swift compiler: current build seed, reference
+  oracle, and recovery path. It is not the permanent target. See
+  [Compiler roles](docs/implementation/developer-guide.md#compiler-roles) and the
+  [bootstrap retirement plan](docs/implementation/bootstrap-productization.md).
 - `std/` · `tests/` · `toolchain/` · `samples/` — standard library, shared test runner, tools, sample programs
 - `docs/` — documentation by audience; start at the [documentation map](docs/README.md)
 
