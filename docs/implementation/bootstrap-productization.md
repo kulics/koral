@@ -270,8 +270,10 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
 - macOS arm64 zip dry run 为约 5.8 MB。连续两次打包得到相同 SHA-256，并从 zip 解压后通过
   单文件 `run`、manifest `check/build`、`koralc test`；该 hash 只用于 dirty dry run，干净 tag
   后必须重新生成最终 checksum/provenance；
-- 仓库已提供 `.github/workflows/release-macos.yml`：只有 `v*` tag 能启动，先跑全链，
-  再从 stage2 打 native package，最后上传 zip/checksum/provenance。它还需要维护者创建
+- 仓库已提供 `.github/workflows/release-macos.yml`：tag 或受控 retry branch 启动后，先跑
+  clean stage0→stage1、1482 主门、stage2/3 固定点、dangling scan 与 RC `0/0`，再从 stage2
+  打 native package，最后上传 zip/checksum/provenance。重型 differential/10k/TSan/std 全链
+  保留为发布前独立 gate，不再串进 GitHub hosted release job。它还需要维护者创建
   `v0.5.0` tag 并确认 runner 的 `os-arch`；asset 可访问后再用独立提交把它钉成下一版 stage0；
 - 当前 binary 仅是 ad-hoc / linker-signed，Gatekeeper 可能要求用户明确批准；这不是 Koral
   项目完整性失败，但 INSTALL 必须说明从仓库 pin 获取 hash 并校验 archive；
