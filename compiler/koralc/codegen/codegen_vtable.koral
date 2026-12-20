@@ -811,8 +811,9 @@ given CodeGen {
             concrete_type,
         );
         let receiver_key = self.receiver_owner(normalized_concrete_type);
+        let concrete_type_key = stable_type_key(normalized_concrete_type);
         // Three tiers, most specific first:
-        //   1. (owner, trait, name) -- the implementation registered for this trait
+        //   1. (concrete type, trait, name) -- the implementation registered for this trait
         //   2. (owner, name) unique -- an INHERITED requirement: `Tag : Parent`
         //      puts `Parent.values` in `Tag`'s vtable, but the implementation is
         //      registered under `Parent`, so the trait name alone cannot match.
@@ -847,14 +848,20 @@ given CodeGen {
             if not trait_identity_matches then {
                 continue;
             };
-            let is_owner_match = self.receiver_owner(owner_type) == receiver_key;
+            let normalized_owner_type = self.normalize_vtable_receiver_type(
+                self.concretize_codegen_type(owner_type),
+            );
+            let is_exact_type_match =
+                stable_type_key(normalized_owner_type) == concrete_type_key;
+            let is_owner_match =
+                self.receiver_owner(normalized_owner_type) == receiver_key;
             when self.bound_concrete_method_symbol(
                 candidate_def_id,
                 concrete_type,
                 self.vtable_method_return_type(member),
             ) in {
                 .Some(symbol) then {
-                    if is_owner_match and trait_identity_matches then {
+                    if is_exact_type_match and trait_identity_matches then {
                         exact_match = Option[Symbol].Some(symbol);
                     } else if is_owner_match then {
                         owner_name_count += 1;

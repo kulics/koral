@@ -52,10 +52,12 @@ private let proc_probe_program_path(): Path = {
     return find_program(name).expect("platform shell must be available");
 };
 
-private let proc_copy_executable(source: Path, destination: Path): Result[Void] = {
-    copy_file(source, to = destination) or return;
-    if not host_os().is_windows() then {
-        set_permissions(destination, Permission.from_mode(0o755)) or return;
+private let proc_create_probe_program(path: Path): Result[Void] = {
+    if host_os().is_windows() then {
+        copy_file(proc_probe_program_path(), to = path) or return;
+    } else {
+        write_text_file(path, content = "#!/bin/sh\nexit 0\n") or return;
+        set_permissions(path, Permission.from_mode(0o755)) or return;
     };
     return pass();
 };
@@ -78,6 +80,19 @@ private let proc_reap(process: Process): Result[Void] = {
     let _ = process.kill();
     let _ = process.wait();
     return pass();
+};
+
+private let proc_write_stdin(process: Process, text: String): Result[Void] = {
+    when process.take_stdin_pipe() in {
+        .Some(stdin) then {
+            let written = stdin.write(from = text.as_bytes()) or return;
+            if written == 0 then {
+                return fail("spawned command accepted no stdin bytes");
+            };
+            return pass();
+        },
+        .None() then return fail("spawned command did not expose stdin pipe"),
+    };
 };
 
 private let proc_wait_for_death(pid: UInt32): Bool = {
@@ -197,7 +212,7 @@ let command_environment_edit_model(t: Test): Result[Void] = {
     let _ = t;
     let inherited = proc_shell_command(
         "set KORAL_ENV_EDIT",
-        "printf '%s:%s' $KORAL_ENV_EDIT $HOME",
+        "printf '%s:%s' \"$KORAL_ENV_EDIT\" \"$HOME\"",
     ).with_env("KORAL_ENV_EDIT", "set").run_output() or return;
     #expect(inherited.is_success()) or return;
     if host_os().is_windows() then {
@@ -213,7 +228,7 @@ let command_environment_edit_model(t: Test): Result[Void] = {
 
     let removed = proc_shell_command(
         "set KORAL_ENV_EDIT",
-        "printf '[%s]:%s' $KORAL_ENV_EDIT $HOME",
+        "printf '[%s]:%s' \"$KORAL_ENV_EDIT\" \"$HOME\"",
     ).remove_env("KORAL_ENV_EDIT").run_output() or return;
     if host_os().is_windows() then {
         #expect(removed.stdout_text_lossy().trim_ascii() == "") or return;
@@ -293,13 +308,8 @@ let process_pipes_and_repeated_wait(t: Test): Result[Void] = {
         .with_stdout(IoRedirect.Piped())
         .spawn() or return;
     t.cleanup(() => proc_reap(echoing));
-    when echoing.take_stdin_pipe() in {
-        .Some(stdin) then {
-            let text = if host_os().is_windows() then "hello_pipe\r\n" else "hello_pipe";
-            #expect(stdin.write(from = text.as_bytes()).unwrap() > 0) or return;
-        },
-        .None() then return fail("spawned command did not expose stdin pipe"),
-    };
+    let text = if host_os().is_windows() then "hello_pipe\r\n" else "hello_pipe";
+    proc_write_stdin(echoing, text) or return;
     let output = echoing.wait_output() or return;
     #expect(output.is_success()) or return;
     #expect(output.stdout_text_lossy().contains("hello_pipe")) or return;
@@ -493,7 +503,7 @@ let process_program_resolution_parity(t: Test): Result[Void] = {
     let stem = "koral_program_probe";
     let binary_name = if host_os().is_windows() then stem + ".exe" else stem;
     let binary_path = work.join(binary_name);
-    proc_copy_executable(proc_probe_program_path(), binary_path) or return;
+    proc_create_probe_program(binary_path) or return;
 
     let direct = find_program(work.join(stem).to_string());
     #expect(direct.is_some()) or return;
@@ -536,7 +546,7 @@ let process_program_resolution_parity(t: Test): Result[Void] = {
 
     set_env("PATH", old_path) or return;
     let cwd_name = if host_os().is_windows() then "koral_cwd_probe.exe" else "koral_cwd_probe";
-    proc_copy_executable(proc_probe_program_path(), work.join(cwd_name)) or return;
+    proc_create_probe_program(work.join(cwd_name)) or return;
     let original_cwd = current_dir() or return;
     t.cleanup(() => set_current_dir(original_cwd));
     set_current_dir(work) or return;

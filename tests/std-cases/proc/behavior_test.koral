@@ -17,6 +17,11 @@ private let proc_behavior_quick(): Command = if host_os().is_windows() then {
     Command.new("true")
 };
 
+private let spawn_dropped_child_pid(): Result[UInt32] = {
+    let child = proc_behavior_quick().spawn() or return;
+    return Result[UInt32].Ok(child.pid());
+};
+
 #test(timeout = 15s)
 let process_lifecycle_contract(t: Test): Result[Void] = {
     let timed = proc_behavior_slow().with_timeout(Option[Duration].Some(200ms)).run_output();
@@ -48,13 +53,7 @@ let process_lifecycle_contract(t: Test): Result[Void] = {
     #expect(detached.kill().is_ok(), message = "kill after detach is idempotent") or return;
     kill_process(detached_pid) or return;
 
-    let mutable dropped_pid = UInt32(0);
-    when proc_behavior_quick().spawn() in {
-        .Ok(process) then {
-            dropped_pid = process.pid();
-        },
-        .Error(error) then return fail("spawn dropped child failed: " + error.message()),
-    };
+    let dropped_pid = spawn_dropped_child_pid() or return;
     let mutable gone = false;
     let mutable checks = 0;
     while checks < 300 and not gone then {
