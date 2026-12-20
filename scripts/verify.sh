@@ -407,8 +407,8 @@ fi
 # branch only.
 say "4c. cold panic pin"
 "$PIN_KORALC" emit-c \
-  tests/compiler-cases/panic_index_value_context.koral -o "$WORK/cold-panic"
-SLOT_C="$WORK/cold-panic/panic_index_value_context.c"
+  tests/runtime-cases/cold_panic_index_probe.koral -o "$WORK/cold-panic"
+SLOT_C="$WORK/cold-panic/cold_panic_index_probe.c"
 test -s "$SLOT_C"
 awk '/__index_slot.*self.*\{/{f=1} f{print} f&&/^}/{exit}' "$SLOT_C" \
   > "$WORK/cold-panic/slot-body.txt"
@@ -1014,7 +1014,7 @@ for compiler_name in seed bootstrap; do
     echo "testing pin failed: failure case unexpectedly passed ($compiler_name)" >&2
     exit 1
   fi
-  grep -q 'failure.koral:5:5: intentional failure' "$out_dir/failure.err"
+  grep -q 'failure.koral:6:5: intentional failure' "$out_dir/failure.err"
   grep -q '  left: 1' "$out_dir/failure.err"
   grep -q '  right: 2' "$out_dir/failure.err"
 

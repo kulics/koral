@@ -1215,7 +1215,7 @@ given CstParser {
     };
 
     private is_code_item(item: CstItem): Bool = when item in {
-        .TestDecl(_, _, _) or .Decl(_) or .Stmt(_) or .DeclPreSemi(_, _) or .StmtPreSemi(_, _) or .IfBuild(_, _, _, _, _, _, _, _, _, _, _, _) then true,
+        .TestDecl(_, _, _, _, _, _) or .Decl(_) or .Stmt(_) or .DeclPreSemi(_, _) or .StmtPreSemi(_, _) or .IfBuild(_, _, _, _, _, _, _, _, _, _, _, _) then true,
         _ then false,
     };
 
@@ -1265,7 +1265,7 @@ given CstParser {
             .Using(_) then false,
             _ then true,
         },
-        .TestDecl(_, _, _) or .Stmt(_) or .StmtPreSemi(_, _) then true,
+        .TestDecl(_, _, _, _, _, _) or .Stmt(_) or .StmtPreSemi(_, _) then true,
         .IfBuild(_, _, _, _, _, _, _, _, _, _, _, _) then not CstParser.item_contains_using(
             item,
         ),
@@ -4262,8 +4262,20 @@ given CstParser {
             if self.peek_at_skip_nl(1) is .Ident(name) and name == "test" then {
                 let hash = self.eat();
                 let test_kw = self.expect(.Ident("test"), "'test'") or return;
+                let lparen = self.expect(.LParen(), "'(' after #test") or return;
+                let metadata = self.parse_call_args(
+                    "Expected ')' after #test metadata",
+                ) or return;
+                let rparen = self.expect(.RParen(), "')' after #test metadata") or return;
                 let declaration = self.parse_top_item() or return;
-                return .Ok(CstItem.TestDecl(hash, test_kw, declaration));
+                return .Ok(CstItem.TestDecl(
+                    hash,
+                    test_kw,
+                    lparen,
+                    metadata,
+                    rparen,
+                    declaration,
+                ));
             };
         };
         // Using declaration. Its `;` is collected inside the declaration's own
@@ -4601,7 +4613,7 @@ given CstParser {
     ): Void = {
         for item in items then {
             when item in {
-                .TestDecl(_, _, declaration) then {
+                .TestDecl(_, _, _, _, _, declaration) then {
                     self.collect_partition_decls(
                         [declaration],
                         chain,

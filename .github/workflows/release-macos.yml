@@ -1,0 +1,47 @@
+name: macOS release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run full verification chain
+        run: bash scripts/verify.sh
+
+      - name: Build native macOS archive
+        run: |
+          scripts/package-macos.sh \
+            --compiler .verify-work/s2/koralc \
+            --output dist
+
+      - name: Recheck archive checksum
+        run: |
+          cd dist
+          shasum -a 256 -c ./*.sha256
+
+      - name: Create immutable release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --generate-notes \
+            --title "Koral $GITHUB_REF_NAME" \
+            dist/*.zip \
+            dist/*.sha256 \
+            dist/*.provenance.txt

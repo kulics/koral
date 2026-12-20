@@ -26,6 +26,15 @@ A control result that tells the test runner a case was skipped.
 type sendable TestSkipped
 ```
 
+<a id="type-testunreachable"></a>
+### `TestUnreachable`
+
+A test reached a path that the author declared unreachable.
+
+```koral
+type sendable TestUnreachable
+```
+
 <a id="type-test"></a>
 ### `Test`
 
@@ -59,6 +68,17 @@ let fail(message: String): Result[Void]
 ```
 
 **Related types:** [`String`](../../modules/std/README.md#type-string), [`Result`](../../modules/std/README.md#type-result), `Void`
+
+<a id="function-never"></a>
+### `never`
+
+Return an explicit failure for a supposedly unreachable path.
+
+```koral
+let never(): Result[Void]
+```
+
+**Related types:** [`Result`](../../modules/std/README.md#type-result), `Void`
 
 <a id="function-skip"></a>
 ### `skip`
@@ -209,6 +229,38 @@ message(self): String
 ##### `source`
 
 Return no cause for a root skip result.
+
+```koral
+source(self): Option[Error]
+```
+
+**Related types:** [`Option`](../../modules/std/README.md#type-option), [`Error`](../../modules/std/README.md#trait-error)
+
+### `given TestUnreachable: Error { … }`
+
+- **Target:** [`TestUnreachable`](../../modules/testing/README.md#type-testunreachable)
+- **Trait:** [`Error`](../../modules/std/README.md#trait-error)
+- **Defined in:** [`std/testing`](../../modules/testing/README.md)
+
+Error conformance for a supposedly unreachable test path.
+
+**Related types:** [`TestUnreachable`](../../modules/testing/README.md#type-testunreachable), [`Error`](../../modules/std/README.md#trait-error), [`String`](../../modules/std/README.md#type-string), [`Option`](../../modules/std/README.md#type-option)
+
+#### Methods
+
+##### `message`
+
+State explicitly that the supposedly terminating path returned.
+
+```koral
+message(self): String
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string)
+
+##### `source`
+
+An unreachable test path is a root test failure.
 
 ```koral
 source(self): Option[Error]

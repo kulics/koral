@@ -35,6 +35,17 @@ protected let block_strong_count[T: Any](block: Block[T]): Int = unsafe {
     return Int(__koral_strong_count(&block.len as *UInt8));
 };
 
+/// Check a block's transient depth without copying its managed handle. This
+/// is the borrowed shape used by hot container accessors.
+protected let unsafe block_check_readable(
+    payload: *UInt8,
+    operation: String,
+): Void = unsafe {
+    if __koral_block_transient_depth(payload) != Int32(0) then {
+        panic_modified_during(operation);
+    };
+};
+
 given[T: Any] Block[T] {
     /// 元素区基址：payload + 24（布局契约的 Koral 侧公式，与运行时
     /// `__koral_block_alloc` 的元素区偏移一致——对齐上限 8）。
@@ -51,9 +62,7 @@ given[T: Any] Block[T] {
     };
 
     protected check_readable(self, operation: String): Void = unsafe {
-        if __koral_block_transient_depth(&self.len as *UInt8) != Int32(0) then {
-            panic_modified_during(operation);
-        };
+        block_check_readable(&self.len as *UInt8, operation);
     };
 };
 

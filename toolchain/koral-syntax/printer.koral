@@ -1409,10 +1409,13 @@ given Printer {
     // ========================================================================
 
     public print_item(self, item: CstItem): Void = when item in {
-        .TestDecl(hash, test_kw, declaration) then {
+        .TestDecl(hash, test_kw, lparen, metadata, rparen, declaration) then {
             self.write_token(hash);
             self.write_token(test_kw);
-            self.write_space();
+            self.write_token(lparen);
+            self.print_call_args(metadata, true);
+            self.write_token(rparen);
+            self.write_newline();
             self.print_item(declaration);
         },
         .Decl(d) then {
@@ -2365,7 +2368,7 @@ given Printer {
                 },
                 // A `#if` cannot appear in a case list grammatically; print
                 // it as itself if one ever reaches here.
-                .IfBuild(_, _, _, _, _, _, _, _, _, _, _, _) or .TestDecl(_, _, _) then {
+                .IfBuild(_, _, _, _, _, _, _, _, _, _, _, _) or .TestDecl(_, _, _, _, _, _) then {
                     self.print_item(cases[i]);
                     if not self.at_line_start then {
                         self.write_newline();
@@ -3412,7 +3415,10 @@ private let validate_stmt(stmt: CstStmt): Result[Void] = when stmt in {
 };
 
 private let validate_item(item: CstItem): Result[Void] = when item in {
-    .TestDecl(_, _, declaration) then validate_item(declaration),
+    .TestDecl(_, _, _, metadata, _, declaration) then {
+        validate_call_args(metadata) or return;
+        return validate_item(declaration);
+    },
     .Decl(decl) or .DeclPreSemi(_, decl) then validate_decl(decl),
     .Stmt(stmt) or .StmtPreSemi(_, stmt) then validate_stmt(stmt),
     .IfBuild(_, _, _, _, _, then_items, _, _, _, else_items, _, _) then {

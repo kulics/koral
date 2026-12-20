@@ -59,11 +59,12 @@ Koral 已满足“编译器用 Koral 写、能稳定编译自己”这半个前�
 | [Go](https://github.com/golang/go/blob/master/src/cmd/dist/README) | 由支持版本的旧 Go 构建 `toolchain1`，再由 `toolchain1` 生成 `toolchain2/3` | 比较 `toolchain2/3`，不是强求旧 seed 与当前输出逐字一致；[rebuild 流程](https://github.com/golang/website/blob/master/_content/blog/rebuild.md)还做发布重建 | stage0 可旧，固定点看 stage2/3；重建报告可作为 release 证据 |
 | [GCC](https://gcc.gnu.org/install/build.html) | 宿主 C/C++ compiler 构建 stage1 | 默认 bootstrap 构建三阶段并比较 stage2/3 | 固定点失败必须阻断发布 |
 | [OCaml](https://github.com/ocaml/ocaml/blob/trunk/BOOTSTRAP.adoc) | 仓库保留可运行的 boot compiler/runtime | 对字节码、ABI 和 primitive 演进采用先兼容、再切换、最后删除旧面的顺序 | metadata / ABI 迁移要有两个阶段，不能与 seed 升级混成一个改动 |
-| [Zig](https://codeberg.org/ziglang/zig-bootstrap/src/branch/master/README.md) | 最小 `zig1.wasm → C` 冷启动路径，再用 Zig 自举 | “无预装 Zig”通过最小 C 编译根实现，不等于没有 seed | 只有明确需要离线冷启动或新平台恢复时，才保留额外 C / 最小 VM 根 |
+| [Zig](https://codeberg.org/ziglang/zig-bootstrap/src/branch/master/README.md) | 最小 `zig1.wasm → C` 冷启动路径，再用 Zig 自举 | “无预装 Zig”通过最小 C 编译根实现，不等于没有 seed | Koral 不采用其 C 发布面；这里参考的是启动根可审计、pin 不可浮动 |
 | [TypeScript v5.9.3](https://github.com/microsoft/TypeScript/blob/v5.9.3/CONTRIBUTING.md) | npm 上固定版本的 LKG / 上一版 compiler | LKG 只在稳定门槛后提升，不把任意日常产物覆盖为 seed | stage0 promotion 应是显式、可审查、可回滚的维护动作 |
 
 结论不是照抄其中一种。Koral 的常规选择应是 **Rust/Go/TypeScript 式的上一稳定版 stage0**；
-Zig/OCaml 式冷启动资产只在“无网络源码构建”或“新平台没有可运行 stage0”成为硬要求时再加。
+Koral **不发布**由 compiler 生成的 `koralc.c` 作为 bootstrap 或恢复资产。离线安装通过镜像
+带源码 commit 和 SHA-256 的 native release；新平台 cold start 先在既有平台产出该平台 native stage0。
 
 固定点也不是独立信任证明：同源实现可以把同一种错误稳定地复现。当前的 Swift oracle
 降低了这个风险；退役后需要由手写预期、旧版兼容对拍、runtime probes 和独立重建共同接替。
@@ -76,7 +77,7 @@ Zig/OCaml 式冷启动资产只在“无网络源码构建”或“新平台没�
 |---|---|---|
 | Koral 编译器编译自身 | 已有 stage1→stage2→stage3 固定点、确定性 hash seed 和 dangling-call scan | **已具备** |
 | 无 Swift 的工具 / runner 构建 | 当前自举二进制可以编出 runner 和工具链，但还不是发布接口 | **技术可行** |
-| 可复现 stage0 | 仓库尚无 tag、bootstrap manifest、host artifact、checksum 或签名/provenance | **阻塞项** |
+| 可复现 stage0 | 仓库尚无 tag、bootstrap manifest、host artifact 或 checksum/provenance | **阻塞项** |
 | 默认构建路径 | `scripts/verify.sh`、runner、`koral` 工具仍硬编码 Swift seed 或其路径 | **待改造** |
 | 独立行为 oracle | Swift differential 很强；手写预期与 runtime probes 已有，但尚未定义 Swift 退出后的完整替代合同 | **待迁移** |
 | 新平台 cold start | 当前 driver 以 host/target 相同为前提 | **按需适配** |
@@ -87,7 +88,7 @@ Zig/OCaml 式冷启动资产只在“无网络源码构建”或“新平台没�
 ## Koral 的目标构建图
 
 ```text
-stage0 Koral N（固定版本、URL、平台、SHA-256、签名）
+stage0 Koral N（固定版本、URL、平台、SHA-256）
   ├─ build tests/compiler-runner
   ├─ build toolchain/*
   └─ build current compiler -> stage1
@@ -105,17 +106,67 @@ stage0 Koral N（固定版本、URL、平台、SHA-256、签名）
 4. stage2 / stage3 二进制仍要跑共享套件、sample、stdlib 和结构性 C pins。
 5. release 推广 stage2 产物；stage3 只负责证明固定点和可替换性。若 stage2/3 不一致，
    只查明并修复差异，不通过 strip、路径替换或生成时间规整把失败掩掉。
+6. 生成 C 只在 `.verify-work/` 里参与比较、dangling scan 和手工排障。它不是发布物，
+   不进 Git、Release asset、checksum manifest 或 stage0 manifest。
+
+## Native-only 发布物合同
+
+stage0 的来源是上一版正式发布的 **native `koralc`**。Koral 源码仍然可以在验证期间
+生成 C，但该 C 是中间产物：有 native compiler 即可随时重新生成，没有独立的信任或版本价值。
+因此 Release 只发布三类来源契约：
+
+1. 每个受支持 host 的 native compiler archive；
+2. 源码 tarball / tag；
+3. checksum 和 provenance manifest。
+
+不要把 `koralc.c`、`.o` 或已解压的 `bin/` 工作目录当作正式产物。
+
+macOS archive 的建议布局：
+
+```text
+koral-<version>-macos-<arch>/
+  bin/koralc
+  std/
+  LICENSE
+  INSTALL.md
+```
+
+`std/` 必须随 compiler 一起发布：`koralc` 需要 `std/koral.json`、Koral std 源码、runtime C
+和平台 native C source 才能构建普通程序。`INSTALL.md` 只说明解压位置、`KORAL_HOME`、
+`clang` 前置和 smoke-test 命令，不承载可执行逻辑。
+
+Apple Silicon 与 Intel 至少先各自发布，不用 universal binary 掩盖架构归属。archive 名、二进制
+以及 manifest 都写明确的 `os-arch`；`stage0.toml` 中每一项只指向可在该 build host 运行的
+native artifact。
+
+首版优先用 macOS 内置即可解压的 `.tar.gz` 或 `.zip`。`.tar.zst` 只有在 bootstrap resolver
+已经内建 decoder 或明确要求安装 `zstd` 时才启用；省下的几 MB 不值得给冷启动增加工具前置。
+
+`scripts/package-macos.sh` 是 macOS archive 的唯一生产入口。它固定检查 VERSION /
+`compiler/koral.json` / `koralc --version` 三处一致，strip 后重新 ad-hoc codesign，排除非系统
+动态库，生成 `.zip`、checksum 与 provenance，并从生成的 zip 重新解压运行 hello。正式 tag
+直接使用：
+
+```bash
+scripts/package-macos.sh \
+  --compiler .verify-work/s2/koralc \
+  --output dist
+```
+
+脚本生成 `.sha256` 与 provenance。下一版 `bootstrap/stage0` pin 再把该 SHA-256 提交进 Git，
+因此下载校验不依赖同一 Release 页上的旁证，也不需要维护额外密钥。`--allow-dirty` /
+`--allow-untagged` 只给本地 dry run，正式发布不使用。
 
 ## 必须做的适配
 
 | 面 | 切换前必须补齐 | 完成后的状态 |
 |---|---|---|
-| **stage0 产物** | 新增 bootstrap manifest：版本/tag、源码 commit、目标平台、URL、大小、SHA-256、签名/签名者、可复现构建 flags；下载器必须校验缓存，失败不得回退 | 发行产物替代 SwiftPM binary 成为启动根 |
+| **stage0 产物** | 新增 bootstrap manifest：版本/tag、源码 commit、host target、native URL、大小、SHA-256、可复现构建 flags；下载器必须校验缓存，失败不得回退；不登记生成 C | native 发行物替代 SwiftPM binary 成为启动根 |
 | **构建入口** | `scripts/verify.sh` 改为 stage0→stage1→stage2→stage3；stage0 只来自 manifest / 显式 `KORAL_STAGE0` | 干净树不再执行 `swift build` |
 | **compiler 解析顺序** | `toolchain/koral/cmd_build.koral` 的 `compiler-reference` fallback 改为校验后的 stage0 cache；错误信息必须说明如何拉取/固定 stage0 | `koral build/check/test` 不探测 Swift compiler |
 | **测试 runner** | 把 `bootstrap|swift|differential` 重构或兼容为 `stage0|current|compat-diff` 等实现无关名称；至少保留旧 flag alias 一个发布周期 | runner 的实现语言不再决定 CLI |
 | **C 编译器发现** | `compiler/koralc/driver/run.koral` 不再把 Swift toolchain 当必需前置；`clang` 是显式依赖，可保留 Swift 目录仅作可选已安装工具位置 | 构建前置为 `clang` + Git + stage0，不要求 Swift |
-| **release/CI** | 生成并发布每个平台的 stage0 候选、checksum、签名/provenance；PR 跑 stage0→stage1，release 跑干净 full bootstrap 和至少一次独立重建 | stage0 promotion 是专门变更，普通 PR 不覆盖它 |
+| **release/CI** | 生成并发布每个平台的 stage0 候选、checksum/provenance；PR 跑 stage0→stage1，release 跑干净 full bootstrap 和至少一次独立重建 | stage0 promotion 是专门变更，普通 PR 不覆盖它 |
 | **行为 oracle** | Swift differential 在 N/N+1 双跑；同时加强 `// EXPECT*`、运行时 C probes、样本、stage0 兼容子集和 stage1/stage2 行为对拍 | Swift 退出后，手写 oracle + 旧版兼容对拍 + 自举固定点共同取证 |
 | **跨平台** | 按 build/host/target 分开记录 stage0；新平台先在可运行平台生成 native stage0，再转交目标机；同一 target 的 std/runtime 必须由当前 compiler 重建 | stage0 是 host executable，不是 target artifact |
 
@@ -138,7 +189,7 @@ stage0 只能理解上一版语言。`compiler/`、`std/` 和 stage1 必须编�
 
 - 仍保留当前 Swift seed，不删除任何恢复路径。
 - 产出 stage2 Koral compiler，验证 stage2→stage3 固定点并跑全门。
-- 发布该版本的 host artifacts、hash、签名/provenance；冻结为下一版候选 stage0。
+- 发布该版本的 host artifacts、hash/provenance；冻结为下一版候选 stage0。
 - `scripts/verify.sh` 同时跑“Swift→current”和“released Koral→current”，比较结果。
 
 ### 发布 N+1：切换默认
@@ -152,23 +203,84 @@ stage0 只能理解上一版语言。`compiler/`、`std/` 和 stage1 必须编�
 
 删除前至少连续两个 release / full-bootstrap 周期满足：
 
-- manifest 中的 stage0 可以独立获取、校验、签名验证并离线缓存；
+- manifest 中的 stage0 可以独立获取、校验 SHA-256 并离线缓存；
 - source tarball 的构建说明不提 Swift 前置依赖；
 - stage2/3 字节固定点、全部测试、sample、runtime pins、toolchain gates 全绿；
 - 公开执行过至少一次可重复重建；
 - Swift-only CLI、路径、文档、SwiftPM package 和 `compiler-reference/` 引用已清零；
 - 历史 tag 和归档位置保留，可用于事故分析；删除源码不等于删除构建证据。
 
-### 冷启动与离线构建
+### 离线与新平台
 
-主线不建议把 100 MB 级 native binary 或生成 C 直接提交进 Git。若项目承诺“完全离线”、
-“无任意旧发行物”或新架构 cold start，再单独提供：
+所有二进制 bootstrap 根都放 Release asset，不直接提交进 Git。完全离线构建通过预先镜像
+manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C。若 release asset 不可得，
+构建必须失败并报清楚的下载/校验错误，不从 PATH 猜一个 compiler。
 
-- 固定为发行版本的 bootstrap C / wasm source archive，或
-- 可由系统 C compiler 编译的最小 interpreter / compiler。
+新平台没有 native stage0 时，先用既有 host 产出该 target 的 native compiler，再把它交给目标
+平台完成 stage0→1→2→3 复核；不以生成 C 承担长期第二条发布链。
 
-两者都仍是 stage0，只是比完整 Swift implementation 更小、更可审计。不要为了仓库来源单一而
-继续维护第二套完整语义实现。
+## macOS 发布前检查
+
+正式 release 或 bridge stage0 候选都要满足下面的 gate。大小不是门槛，但 package 必须足够小
+到无需绕开正常 Release asset；生成 C 不进入该 package。
+
+### 构建身份
+
+- HEAD 是干净工作树的明确 tag / commit；`koralc --version` 输出版本与 host OS/arch，
+  source commit、build mode 和 toolchain 落在 provenance，不依赖编译器查询 Git。
+- stage1 由当前 bridge seed 构建；stage1→stage2→stage3 生成 C 逐字相同，dangling-call scan
+  为 0，固定点 C 只作内部证据。
+- release binary 由 stage2 C 通过固定版本的 Apple Clang 构建；toolchain、`clang` flags、
+  runtime sources 和 std commit 写进 provenance。
+- `scripts/verify.sh` 全绿，包括 seed/primary/stage2/differential、samples、toolchain、
+  std capability 和 runtime pins。
+
+### Archive 内容与运行
+
+- package 只含 `bin/koralc`、完整 tracked `std/`、LICENSE、INSTALL；不得含 generated C、`.o`、
+  tests、`compiler-reference/` 或本机绝对路径。
+- 解压到新的临时目录，在不带仓库 checkout、Swift、已配置 `KORAL_HOME` 的干净 shell 中：
+  1. 设置该解压目录为 `KORAL_HOME`；
+  2. `koralc --version` 成功；
+  3. 编译并运行单文件 `hello.koral`；
+  4. 构建至少一个 manifest project 并跑测试；
+  5. 用 package 内的 std 完成 `koralc emit-c` / `build`。
+- `file` 与 `otool -L` 确认 arch/依赖正确；当前阶段 compiler 本体只允许系统动态库，用户态
+  package 不得隐藏依赖 Homebrew、Swift 或仓库内 dylib。
+- 记录原始、strip 后、archive 后的大小，避免 package 逐版意外膨胀。strip 是可选优化；
+  strip 后至少重新做 ad-hoc `codesign` 并验证二进制可执行。
+
+### macOS 分发与完整性
+
+- Release 文件发布 `archive + .sha256 + provenance`。stage0 pin 把同一个 SHA-256 提交进 Git；
+  下载器以仓库 pin 为准，不以 Release 页旁边的 `.sha256` 文本代替 pin。
+- 对 arm64 Mach-O，strip 后重新做 ad-hoc `codesign`，只保证本机可执行结构；`codesign` 不承担
+  Release 真实性判断。
+- 从 manifest URL 下载到新 cache 后必须逐字复验 SHA-256，大小、tag、commit 和 target 同时匹配。
+- Release asset 以版本命名且永不覆盖。下一版 bootstrap 的 URL 只能指 immutable versioned asset。
+
+### 当前已知阻塞项
+
+截至 2026-12-20：
+
+- `VERSION` / compiler manifest / CLI 已统一到 `0.5.0`，并已提供 macOS packaging script；
+- 0.5.0 candidate 已跑 `scripts/verify.sh` 到 `ALL GREEN`：seed、stage1、stage2、differential
+  各 1482/1482，stage2/3 固定点、dangling=0、RC subscript `0/0`、runtime pins、samples、
+  std/testing matrix 与 515/515 std capability 全绿；
+- macOS arm64 zip dry run 为约 5.8 MB。连续两次打包得到相同 SHA-256，并从 zip 解压后通过
+  单文件 `run`、manifest `check/build`、`koralc test`；该 hash 只用于 dirty dry run，干净 tag
+  后必须重新生成最终 checksum/provenance；
+- 仓库已提供 `.github/workflows/release-macos.yml`：只有 `v*` tag 能启动，先跑全链，
+  再从 stage2 打 native package，最后上传 zip/checksum/provenance。它还需要维护者创建
+  `v0.5.0` tag 并确认 runner 的 `os-arch`；asset 可访问后再用独立提交把它钉成下一版 stage0；
+- 当前 binary 仅是 ad-hoc / linker-signed，Gatekeeper 可能要求用户明确批准；这不是 Koral
+  项目完整性失败，但 INSTALL 必须说明从仓库 pin 获取 hash 并校验 archive；
+- `scripts/verify.sh` 仍从 Swift bootstrap 启动，只能产出 bridge 候选，尚不能证明下一版
+  stage0 切换完成；
+- `koral-syntax` 已补齐 `#test(...)` metadata round-trip，focused gate 为 5/5，`koralfmt`
+  corpus 为 384/384；仍须在发布 commit 上重跑完整 `scripts/verify.sh`；
+- 正式 Release 仍须从干净的 `v0.5.0` commit 生成 artifact，并把最终 checksum/provenance
+  固定进 Release；本地 `--allow-dirty --allow-untagged` 产物不用于发布。
 
 ## 被否掉的方案
 
@@ -268,7 +380,7 @@ oracle 侧曾有 `uniqueCIdentifier`（冲突就加后缀）与 `detectCIdentifi
 ### 目标态
 
 - `compiler/` —— 唯一产品实现，验证链只依赖 Koral stage0。
-- stage0 发行物 —— 签名/钉住的上一稳定版，只负责启动和构建可信 harness。
+- stage0 发行物 —— 由源码 commit 和 SHA-256 钉住的上一稳定版，只负责启动和构建可信 harness。
 - reference oracle —— 手写行为预期、stage0 兼容对拍、stage1/stage2 行为、固定点和 runtime
   probes 共同承担；不再依赖 Swift 语言实现。
 - `compiler-reference/` —— 在删除闸门满足后归档；历史 tag 保留。

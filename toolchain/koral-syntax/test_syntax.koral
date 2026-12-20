@@ -28,7 +28,23 @@ let parser_and_contract(t: Test): Result[Void] = {
     return pass();
 };
 
-#test let identity_equality_tokens_and_cst(t: Test): Result[Void] = {
+#test()
+let test_declaration_formatter_roundtrip(t: Test): Result[Void] = {
+    let source = "#test(timeout=2s,expect_panic=\"boom\") let probe(t:Test):Result[Void]={return pass();};\n";
+    let expected = "#test(timeout = 2s, expect_panic = \"boom\")\nlet probe(t: Test): Result[Void] = {\n    return pass();\n};\n";
+    let formatted = format_source_checked(source) or let e in {
+        return fail("format #test metadata: \(e.message())");
+    };
+    #expect(formatted == expected, message = formatted) or return;
+    #expect(
+        format_source_checked(formatted).unwrap() == formatted,
+        message = "#test metadata did not reach a fixed point",
+    ) or return;
+    return pass();
+};
+
+#test()
+let identity_equality_tokens_and_cst(t: Test): Result[Void] = {
     let source = "let same: Bool = a === b;\nlet different: Bool = a !== b;\n";
     let mutable tokenizer = Tokenizer.new(source);
     let tokens = tokenizer.tokenize() or let e in {
@@ -61,7 +77,8 @@ let parser_and_contract(t: Test): Result[Void] = {
     return pass();
 };
 
-#test let identity_equality_formatter_roundtrip(t: Test): Result[Void] = {
+#test()
+let identity_equality_formatter_roundtrip(t: Test): Result[Void] = {
     let source = "let same: Bool=a===b;\nlet different: Bool=a!==b;\n";
     let expected = "let same: Bool = a === b;\nlet different: Bool = a !== b;\n";
     let formatted = format_source_checked(source) or let e in {
@@ -75,7 +92,8 @@ let parser_and_contract(t: Test): Result[Void] = {
     return pass();
 };
 
-#test let identity_equality_chains_are_rejected(t: Test): Result[Void] = {
+#test()
+let identity_equality_chains_are_rejected(t: Test): Result[Void] = {
     for source in ["let mixed: Bool = a === b != c;\n", "let mixed: Bool = a < b !== c;\n"] then {
         let mutable tokenizer = Tokenizer.new(source);
         let tokens = tokenizer.tokenize() or let e in {

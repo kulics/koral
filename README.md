@@ -105,6 +105,7 @@ compiler-reference/.build/release/koralc build \
   --package-config compiler/koral.json --target-module koralc -o bin/compiler
 
 # 3) Compile and run a single file.
+bin/compiler/koralc --version
 bin/compiler/koralc run hello.koral
 ```
 

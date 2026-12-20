@@ -98,9 +98,31 @@ The code and build surfaces affected by the cutover are:
   compatibility comparison;
 - `compiler/koralc/driver/run.koral` — treat `clang` as an explicit dependency instead of relying on
   a Swift toolchain as a way to find it;
-- release / CI configuration — native stage0 artifacts, checksum, signature, provenance, and a clean
+- release / CI configuration — native stage0 artifacts, checksum, provenance, and a clean
   reproducibility job;
 - `compiler-reference/` and all references to it — archive/remove only at the final retirement gate.
+
+### Native release contract
+
+Release only the native `koralc` plus the tracked `std/`, LICENSE and install instructions. The
+generated `koralc.c` is an internal fixed-point / debugging artifact; do not publish it, check it in,
+or make it a stage0 fallback. A failed native-stage0 download must fail closed, not switch to generated
+C or an arbitrary compiler from `PATH`.
+
+Before a macOS release, the archive must be extracted and exercised outside the checkout with
+`KORAL_HOME` pointed at the archive root. The binary must expose its version and commit, pass the
+full verification chain, contain only expected system-library dependencies, and have an independently
+verifiable checksum committed to the stage0 pin. See the exact package layout and preflight gate in
+[`bootstrap-productization.md`](bootstrap-productization.md).
+
+On macOS, run [`../../scripts/package-macos.sh`](../../scripts/package-macos.sh) against the
+self-hosted stage2 binary. The script refuses dirty or untagged input unless a dry-run flag is
+explicitly supplied and smoke-tests the archive after extraction.
+
+The tag-triggered [macOS release workflow](../../.github/workflows/release-macos.yml) is the
+authoritative release entry. It runs the full verification chain, rebuilds the native archive from
+stage2, verifies its checksum, and uploads the zip/checksum/provenance without Apple- or
+project-specific signing keys.
 
 ### Build the Compiler
 
@@ -378,7 +400,7 @@ exist does it fall back to `PATH`. So a fresh clone resolves to the seed until y
 
 CLI shape in current implementation:
 
-- `koralc [build|check|run|emit-c] [--package-config <koral.json> | <file.koral>] [--target-module <module>] [options]`
+- `koralc [version|build|check|run|emit-c|test] [--package-config <koral.json> | <file.koral>] [--target-module <module>] [options]`
 - If no command is given, the first argument must be an option such as `--package-config`.
 - The default build target is the **main module** — the `"."` key in the manifest's `modules`.
   There is no top-level `entry` key (it was removed); a manifest has `package`, `version`,
