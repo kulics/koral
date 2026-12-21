@@ -277,6 +277,8 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
 - 仓库已提供 `.github/workflows/release.yml`：tag 或受控 retry branch 启动后，在
   `macos-aarch64`、`linux-x86_64`、`windows-x86_64` matrix 上各自跑 clean stage0→stage1、
   1482 主门、stage2/3 固定点、dangling scan 与 RC `0/0`，再从 stage2 打 native package。
+  macOS/Linux 使用 runner 自带 Swift seed 以避免复制整套 toolchain 占满 image；Windows
+  使用 pin 过的 Swift 6.4.3 setup action。
   publish job 汇总三平台 zip/checksum/provenance 后只创建一次 Release。重型
   differential/10k/TSan/std 全链保留为发布前独立 gate，不串进 hosted release job。
   asset 可访问后再用独立提交把 `0.5.1` 钉成下一版 stage0；
