@@ -129,7 +129,8 @@ public type mutable WalkDirIterator(private mutable storage: WalkDirStorage);
 given ReadDirIterator: Iterator[DirEntry] {
 
     /// Return the next entry, skipping "." and "..", or None when the directory is exhausted.
-    /// A null handle（`ReadDirView` 重开失败的空趟）iterates empty.
+    /// A null handle (an empty pass after `ReadDirView` fails to reopen) iterates
+    /// as empty.
     public next(self): Option[DirEntry] = {
         if self.storage.handle == null then {
             return Option[DirEntry].None();
@@ -139,8 +140,8 @@ given ReadDirIterator: Iterator[DirEntry] {
             return Option[DirEntry].None();
         };
 
-        // POSIX 文件名字节不保证 UTF-8：lossy 转换（U+FFFD），遍历不因
-        // 怪文件名失败。
+        // POSIX filename bytes are not guaranteed to be UTF-8. Decode them
+        // lossily (to U+FFFD) so unusual filenames do not fail traversal.
         let name = unsafe { String.from_cstring_ptr_lossy(__koral_dirent_name(entry)) };
         if name == "." or name == ".." then {
             return self.next();
@@ -404,10 +405,12 @@ private let open_dir_raw(path: Path): Result[ReadDirIterator] = {
     return Result[ReadDirIterator].Ok(ReadDirIterator(ReadDirIteratorStorage(dir, path)));
 };
 
-/// A re-iterable view over the entries of one directory（view 型，`Iterable`：
-/// 每趟 `iterator()` 重开 OS 句柄——句柄单趟、视图多趟）. `read_dir` 建视图
-/// 时已验证可开；其后目录消失则该趟静默为空（对齐 walk 对不可读子树的
-/// 跳过语义）.
+/// A re-iterable view over the entries of one directory. The view conforms to
+/// `Iterable`, and each `iterator()` reopens the OS handle: a handle is used for
+/// one pass, while the view supports many. `read_dir` verifies that the
+/// directory can be opened when it builds the view; if the directory later
+/// disappears, that pass is silently empty (matching `walk`'s handling of
+/// unreadable subtrees).
 public type ReadDirView(base: Path);
 
 /// A re-iterable view over a whole directory tree, produced by `walk_dir`.

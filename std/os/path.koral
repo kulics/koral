@@ -55,6 +55,12 @@ given HostOs {
     /// Whether this host is Windows.
     public is_windows(self): Bool = self is .Windows();
 
+    /// Whether this host is macOS.
+    public is_macos(self): Bool = self is .MacOs();
+
+    /// Whether this host is Linux.
+    public is_linux(self): Bool = self is .Linux();
+
     /// Return the manifest/build-condition name for this host.
     public name(self): String = when self in {
         .Windows() then "windows",
@@ -104,10 +110,10 @@ public type unsafe sendable Path(private _path: String);
 /// Path inspection and manipulation: components, extensions, joining, and normalization.
 given Path {
 
-    /// 判断路径是否为空
+    /// Return whether the path is empty.
     public is_empty(self): Bool = self._path.is_empty();
 
-    /// 判断是否为绝对路径
+    /// Return whether the path is absolute.
     public is_absolute(self): Bool = {
         if self._path.is_empty() then {
             return false;
@@ -127,10 +133,11 @@ given Path {
         return false;
     };
 
-    /// 拼接路径组件，返回新 Path
+    /// Join a path component and return a new `Path`.
     ///
-    /// 永远用 `/` 拼接——这是用户态的规范形，与平台无关。传给操作系统之前由
-    /// 运行时的各 syscall 边界负责翻译成平台分隔符。
+    /// Always join with `/`: this is the platform-independent canonical
+    /// user-space form. Before the path reaches the operating system, the
+    /// runtime's syscall boundaries translate it to the platform separator.
     public join[T: ToPath](self, path: T): Path = {
         let p = path.to_path();
         if self._path.is_empty() then {
@@ -151,7 +158,7 @@ given Path {
         return Path(result.to_string());
     };
 
-    /// 返回父目录路径
+    /// Return the parent directory path.
     public dir_name(self): Path = {
         if self._path.is_empty() then {
             return Path(".");
@@ -181,7 +188,7 @@ given Path {
         };
     };
 
-    /// 返回最后一个路径组件名称
+    /// Return the name of the final path component.
     public base_name(self): String = {
         if self._path.is_empty() then {
             return ".";
@@ -206,7 +213,8 @@ given Path {
         };
     };
 
-    /// 返回文件扩展名（包含点号，如 ".txt"；无扩展名返回空字符串）
+    /// Return the file extension, including the dot (for example, ".txt");
+    /// return an empty string when there is no extension.
     public ext_name(self): String = {
         let name = self.base_name();
         if name == "." or name == ".." or name == "/" then {
@@ -225,7 +233,8 @@ given Path {
         };
     };
 
-    /// 返回文件名去掉扩展名后的部分（如 "file.txt" → "file"，"archive.tar.gz" → "archive.tar"）
+    /// Return the filename without its extension (for example, "file.txt" ->
+    /// "file", or "archive.tar.gz" -> "archive.tar").
     public stem_name(self): String = {
         let name = self.base_name();
         if name == "." or name == ".." or name == "/" then {
@@ -238,7 +247,7 @@ given Path {
         return name.substring(0..<(name.count() - ext.count()));
     };
 
-    /// 返回替换了扩展名的新 Path
+    /// Return a new `Path` with the extension replaced.
     public with_ext_name(self, ext: String): Path = {
         let bname = self.base_name();
         let old_ext = self.ext_name();
@@ -249,19 +258,23 @@ given Path {
         return self.with_base_name(stem + normalized_ext);
     };
 
-    /// 返回替换了最后一个组件名称的新 Path
+    /// Return a new `Path` with the final component name replaced.
     public with_base_name(self, name: String): Path = if self.dir_name().to_string() == "." then Path(
         name,
     ) else self.dir_name().join(name);
 
-    /// 规范化路径：统一为 `/` 分隔符，并解析 `.` 与 `..` 组件。
+    /// Normalize the path to `/` separators and resolve `.` and `..` components.
     ///
-    /// 这是用户态的规范形，平台无关。传给操作系统之前由运行时各 syscall 边界
-    /// 负责翻译成平台分隔符，所以这里刻意不翻成 `\`。
+    /// This is the platform-independent canonical user-space form. Before the
+    /// path reaches the operating system, the runtime's syscall boundaries
+    /// translate it to platform separators, so it is deliberately not converted
+    /// to `\` here.
     ///
-    /// 语义：根前缀（`/`、`//`、`X:/`）原样保留；`.` 丢弃；`..` 弹出一个普通
-    /// 组件——相对路径无组件可弹时保留（没有东西可抵消），绝对路径则直接抵消
-    /// 根而丢弃；非根路径的尾部分隔符丢弃（`"a/b/"` → `"a/b"`）。
+    /// Semantics: root prefixes (`/`, `//`, and `X:/`) are preserved; `.` is
+    /// discarded; `..` pops a normal component. In a relative path with no
+    /// component to pop, `..` is retained because there is nothing to cancel.
+    /// In an absolute path it cancels the root and is discarded. Trailing
+    /// separators are removed from non-root paths (`"a/b/"` -> `"a/b"`).
     public normalize(self): Path = {
         let src = self._path.replace_all("\\", with = "/");
         let root = path_root_marker(src);
@@ -300,10 +313,10 @@ given Path {
         return Path(out.to_string());
     };
 
-    /// 将路径拆分为组件列表
+    /// Split the path into a list of components.
     public components(self): List[String] = split_path_components(self._path);
 
-    /// 判断路径是否以指定前缀开头（按组件匹配）
+    /// Return whether the path starts with the specified prefix, matching by component.
     public starts_with(self, prefix: Path): Bool = {
         let self_parts = self.components();
         let prefix_parts = prefix.components();
@@ -318,7 +331,7 @@ given Path {
         return true;
     };
 
-    /// 判断路径是否以指定后缀结尾（按组件匹配）
+    /// Return whether the path ends with the specified suffix, matching by component.
     public ends_with(self, suffix: Path): Bool = {
         let self_parts = self.components();
         let suffix_parts = suffix.components();
@@ -334,10 +347,11 @@ given Path {
         return true;
     };
 
-    /// 计算相对于 base 的相对路径
+    /// Calculate the path relative to `base`.
     ///
-    /// 双方必须同为绝对或同为相对；绝对路径还必须共享同一个根
-    /// （POSIX 根、`C:/` 盘符根或 UNC 根），否则报错而不是给出错误的相对路径。
+    /// Both paths must be absolute or both relative. Absolute paths must also
+    /// share a root (a POSIX root, a `C:/` drive root, or a UNC root);
+    /// otherwise this returns an error instead of an invalid relative path.
     public relative_to[T: ToPath](self, base: T): Result[Path] = {
         let b = base.to_path();
         if self._path.is_empty() then {

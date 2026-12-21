@@ -122,7 +122,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>into_inner(self): R</span></summary>
-                        <p class="api-doc">拆壳转移宿主（<code>into_</code> 转移，掏空先于转移）：缓冲里已预读未消费的 字节随壳丢弃——那些字节已从宿主读走，要保留先 <code>read</code>/<code>read_until</code> 消费掉（Rust <code>BufReader::into_inner</code> 同款警告）。</p>
+                        <p class="api-doc">Transfer the inner handle out of the wrapper (<code>into_</code> empties before transferring). Prefetched but unconsumed bytes in the buffer are discarded with the wrapper. They have already been read from the inner reader, so consume them with <code>read</code>/<code>read_until</code> first if they must be preserved (the same warning as Rust&#39;s <code>BufReader::into_inner</code>).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <code>R</code>
@@ -130,7 +130,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>read_frame(self): Result[[]UInt8]</span></summary>
-                        <p class="api-doc">零拷贝帧（slice-design §BufReader 帧，Go 语义）：把缓冲区当前内容作为 <code>[]UInt8</code> 窗口借出，帧在下一次读取前有效；过期读到陈旧字节（逻辑错误， 非 UB——帧钉块不悬垂）。不消费；缓冲区为空先填充。EOF 报 <code>Ok</code> 空窗、 读错报 <code>Error</code>（不再静默空窗）。</p>
+                        <p class="api-doc">A zero-copy frame (slice-design §BufReader Frame, Go semantics): lend the buffer&#39;s current contents as a <code>[]UInt8</code> window, valid until the next read. Reading an expired frame yields stale bytes (a logic error, not UB -- the frame&#39;s pinned block does not dangle). The operation does not consume; an empty buffer is filled first. EOF returns <code>Ok</code> with an empty window, and a read error returns <code>Error</code> instead of silently returning an empty window.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-result"><code>Result</code></a>
@@ -139,7 +139,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>peek(self, n: Int): Result[[]UInt8]</span></summary>
-                        <p class="api-doc">借出未来 <code>n</code> 字节的零拷贝窗（Go <code>bufio.Reader.Peek</code>）：不消费，帧在 下一次读取前有效（同 <code>read_frame</code> 的静默过期契约）。窗不足 <code>n</code> 只在 输入尽头发生（<code>count()</code> 报实得）；<code>n</code> 为负或超过缓冲容量 panic （容量即前瞻上限，<code>new</code> 自定）。</p>
+                        <p class="api-doc">Lend a zero-copy window over the next <code>n</code> bytes (Go <code>bufio.Reader.Peek</code>). It does not consume; the frame remains valid until the next read (the same silent-expiration contract as <code>read_frame</code>). A window shorter than <code>n</code> occurs only at end of input (<code>count()</code> reports the actual size). A negative <code>n</code> or one larger than the buffer capacity panics (capacity is the lookahead limit configured by <code>new</code>).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-int"><code>Int</code></a>
@@ -149,7 +149,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>unread_byte(self): Result[Void]</span></summary>
-                        <p class="api-doc">步回一字节（Go <code>bufio.Reader.UnreadByte</code>）：仅当上一动消费过至少 一字节（<code>read_byte</code>/<code>read_rune</code>/bulk 读均授予），**一步回即失效**。 bulk 读、<code>seek</code>、缓冲压实、再次回退都会清掉信用。</p>
+                        <p class="api-doc">Step back one byte (Go <code>bufio.Reader.UnreadByte</code>). This is allowed only when the previous operation consumed at least one byte (<code>read_byte</code>, <code>read_rune</code>, and bulk reads grant it); **a single step back consumes the credit**. Bulk reads, <code>seek</code>, buffer compaction, and another unread clear the credit.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-result"><code>Result</code></a>
@@ -158,7 +158,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>unread_rune(self): Result[Void]</span></summary>
-                        <p class="api-doc">步回上一个 <code>read_rune</code> 的整条 UTF-8 序列（Go <code>bufio.Reader.UnreadRune</code>）： 仅当上一动**就是** <code>read_rune</code>，一步回即失效。</p>
+                        <p class="api-doc">Step back the entire UTF-8 sequence from the previous <code>read_rune</code> (Go <code>bufio.Reader.UnreadRune</code>). This is allowed only when the previous operation **was** <code>read_rune</code>; a single step back consumes the credit.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-result"><code>Result</code></a>
@@ -177,7 +177,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>read_rune(self): Result[Option[Rune]]</span></summary>
-                        <p class="api-doc">Read one UTF-8 rune through the buffer, returning <code>None</code> at end of input and failing on invalid UTF-8. Grants one <code>unread_rune</code> (and <code>unread_byte</code>) credit; a rune spanning a refill grants only the byte credit（跨填充的符文不可整符回退）.</p>
+                        <p class="api-doc">Read one UTF-8 rune through the buffer, returning <code>None</code> at end of input and failing on invalid UTF-8. Grants one <code>unread_rune</code> (and <code>unread_byte</code>) credit; a rune spanning a refill grants only the byte credit (a rune spanning refills cannot be unread as a whole rune).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-result"><code>Result</code></a>
@@ -225,7 +225,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>skip_until(self, delim: UInt8): Result[Int]</span></summary>
-                        <p class="api-doc">Discard bytes through <code>delim</code>, returning the count discarded (delimiter included). At end of input without <code>delim</code>, the tail is still discarded and its count returned -- the discard never fails on a missing mark. <code>read_until</code> 的吞掉形：快进过标头/分隔。</p>
+                        <p class="api-doc">Discard bytes through <code>delim</code>, returning the count discarded (delimiter included). At end of input without <code>delim</code>, the tail is still discarded and its count returned -- the discard never fails on a missing mark. The discarding form of <code>read_until</code>: fast-forward through a header or delimiter.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-uint8"><code>UInt8</code></a>
@@ -312,7 +312,7 @@
             <details class="api-item top-level-item" id="type-buflinesiterator" open>
                 <summary class="signature-title"><span>type mutable BufLinesIterator[R: Reader]</span> <a class="permalink" href="#type-buflinesiterator" aria-label="Permalink">¶</a></summary>
                 <div class="item-body">
-                <p class="api-doc">One-shot cursor over the lines of a <code>BufReader</code>. A stream&#39;s progression lives in the source, so this is a cursor and not an <code>Iterable</code> view (std-api-design「Cursors Are Consuming」; <code>String.lines</code> is a walk, this is a stream). Line endings are stripped like <code>String.lines</code>.</p>
+                <p class="api-doc">One-shot cursor over the lines of a <code>BufReader</code>. A stream&#39;s progression lives in the source, so this is a cursor and not an <code>Iterable</code> view (std-api-design &quot;Cursors Are Consuming&quot;; <code>String.lines</code> is a walk, this is a stream). Line endings are stripped like <code>String.lines</code>.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/io/traits.html#trait-reader"><code>Reader</code></a>
@@ -349,7 +349,7 @@
             <details class="api-item top-level-item" id="type-bufsplititerator" open>
                 <summary class="signature-title"><span>type mutable BufSplitIterator[R: Reader]</span> <a class="permalink" href="#type-bufsplititerator" aria-label="Permalink">¶</a></summary>
                 <div class="item-body">
-                <p class="api-doc">One-shot cursor over the pieces between <code>delim</code> occurrences on a <code>BufReader</code>（<code>split</code> 的行走者；流的推进住在源里，「Cursors Are Consuming」法则同 <code>BufLinesIterator</code>）。产物是字节拷贝片。</p>
+                <p class="api-doc">One-shot cursor over the pieces between <code>delim</code> occurrences on a <code>BufReader</code> (the <code>split</code> walker; stream advancement lives in the source and follows the same &quot;Cursors Are Consuming&quot; rule as <code>BufLinesIterator</code>). Produces copied byte slices.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/io/traits.html#trait-reader"><code>Reader</code></a>
@@ -415,7 +415,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>into_inner(self): Result[W]</span></summary>
-                        <p class="api-doc">拆壳转移宿主（<code>into_</code> 转移，掏空先于转移）：缓冲里未冲刷的字节先冲 （失败整单 Error 且不交宿主——数据不静默丢），成功则宿主交出、壳置空。</p>
+                        <p class="api-doc">Transfer the inner handle out of the wrapper (<code>into_</code> empties before transferring). Unflushed buffered bytes are flushed first; on failure, the whole call returns <code>Error</code> without handing over the inner handle, so data is not silently discarded. On success, the inner handle is handed over and the wrapper is emptied.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-result"><code>Result</code></a>
@@ -544,7 +544,7 @@
                 <summary class="signature-title"><span>type mutable ByteBuffer</span> <a class="permalink" href="#type-bytebuffer" aria-label="Permalink">¶</a></summary>
                 <div class="item-body">
                 <p class="api-doc">In-memory byte stream with a single cursor, supporting <code>Reader</code>, <code>Writer</code>, and <code>Seeker</code>.</p>
-                <p class="api-doc">存储是统一存储块（slice-design）：<code>block</code> 是 <code>Block[UInt8]</code>；<code>lock_depth</code> 是 修改锁（借出/回调期间的修改入口查锁 panic）。清理 = 合成字段释放（块 RC-0 统一析构）。空缓冲持 immortal 空块，零分配。</p>
+                <p class="api-doc">Storage is one unified block (slice-design): <code>block</code> is a <code>Block[UInt8]</code>, and <code>lock_depth</code> is the mutation lock (mutation entry points check it and panic during borrows/callbacks). Cleanup is synthesized field destruction (unified block destruction at RC 0). An empty buffer owns an immortal empty block with zero allocation.</p>
                 <div class="relations">
                     <h4>Inherent methods</h4>
                     <details class="given-block" open>
@@ -559,7 +559,7 @@
                     <h5>Methods <span class="count">13</span></h5>
                     <details class="method-item">
                         <summary class="signature-title"><span>new(capacity: Int = 0): ByteBuffer</span></summary>
-                        <p class="api-doc">创建空字节缓冲，<code>capacity</code> = 预留字节数（缺省 0 = 不分配后备块， 首次写时再分配，与 <code>List</code> 同形）。负数 panic。</p>
+                        <p class="api-doc">Create an empty byte buffer. <code>capacity</code> is the number of bytes to reserve (default 0 means no backing block is allocated until the first write, matching <code>List</code>). A negative value panics.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-int"><code>Int</code></a>
@@ -577,7 +577,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>from_bytes(bytes: []UInt8): ByteBuffer</span></summary>
-                        <p class="api-doc">Create a byte buffer holding a copy of <code>bytes</code>（<code>[]UInt8</code> 内容位： List 源经 <code>borrow_slice</code> 传入）。</p>
+                        <p class="api-doc">Create a byte buffer holding a copy of <code>bytes</code> (the <code>[]UInt8</code> content position; <code>List</code> sources enter through <code>borrow_slice</code>).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-uint8"><code>UInt8</code></a>
@@ -586,7 +586,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>try_into_string(self): Result[String]</span></summary>
-                        <p class="api-doc">Hand the accumulated bytes to a <code>String</code>, then empty the buffer. Copies once: the buffer&#39;s storage is a plain <code>alloc_memory</code> block, not a single-block <code>Bytes</code>, so it cannot be adopted without a copy (unlike <code>StringBuilder.into_string</code>). The whole buffer is handed over regardless of the cursor; afterwards the buffer is empty with its cursor reset and its capacity kept, like <code>clear</code>. 校验 UTF-8，非法 字节走 <code>Result.Error</code>（不 panic）；免检交接走 <code>into_string_unchecked</code>。</p>
+                        <p class="api-doc">Hand the accumulated bytes to a <code>String</code>, then empty the buffer. Copies once: the buffer&#39;s storage is a plain <code>alloc_memory</code> block, not a single-block <code>Bytes</code>, so it cannot be adopted without a copy (unlike <code>StringBuilder.into_string</code>). The whole buffer is handed over regardless of the cursor; afterwards the buffer is empty with its cursor reset and its capacity kept, like <code>clear</code>. Validates UTF-8; invalid bytes produce <code>Result.Error</code> (not a panic); unchecked handover uses <code>into_string_unchecked</code>.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-result"><code>Result</code></a>
@@ -603,7 +603,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>into_list(self): List[UInt8]</span></summary>
-                        <p class="api-doc">Hand the accumulated bytes to a <code>List[UInt8]</code>（<code>into_list</code>：转移报 owner 形——<code>to_list</code> 拷贝 / <code>into_list</code> 转移 / <code>into_slice</code> 转窗三形 分立），then empty the buffer. One copy into fresh <code>List</code> storage (same reason as <code>try_into_string</code>); the whole buffer is handed over regardless of the cursor, and the buffer ends empty with its cursor reset and its capacity kept.</p>
+                        <p class="api-doc">Hand the accumulated bytes to a <code>List[UInt8]</code> (<code>into_list</code> reports the transfer&#39;s owner form: <code>to_list</code> copies, <code>into_list</code> transfers, and <code>into_slice</code> converts to a window; the three forms stay distinct), then empty the buffer. One copy into fresh <code>List</code> storage (same reason as <code>try_into_string</code>); the whole buffer is handed over regardless of the cursor, and the buffer ends empty with its cursor reset and its capacity kept.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-list"><code>List</code></a>
@@ -612,7 +612,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>try_to_string(self): Result[String]</span></summary>
-                        <p class="api-doc">Return the accumulated bytes as a <code>String</code> snapshot; the buffer is untouched. Copies once, like <code>try_into_string</code>, and takes the whole content regardless of the cursor. 校验 UTF-8，非法字节走 <code>Result.Error</code>（不 panic）；免检快照走 <code>to_string_unchecked</code>。</p>
+                        <p class="api-doc">Return the accumulated bytes as a <code>String</code> snapshot; the buffer is untouched. Copies once, like <code>try_into_string</code>, and takes the whole content regardless of the cursor. Validates UTF-8; invalid bytes produce <code>Result.Error</code> (not a panic); an unchecked snapshot uses <code>to_string_unchecked</code>.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-result"><code>Result</code></a>
@@ -629,7 +629,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>to_list(self): List[UInt8]</span></summary>
-                        <p class="api-doc">Return the accumulated bytes copied into a new <code>List[UInt8]</code>（to_ 拷贝 ⇒ owner 形）; the buffer is untouched. Unlike the <code>Reader</code> extension <code>read_all</code>, this copies the whole content regardless of the cursor and does not advance it. 快照不可变形走 <code>to_list().into_frozen_list()</code>。</p>
+                        <p class="api-doc">Return the accumulated bytes copied into a new <code>List[UInt8]</code> (<code>to_</code> copies, yielding the owner form); the buffer is untouched. Unlike the <code>Reader</code> extension <code>read_all</code>, this copies the whole content regardless of the cursor and does not advance it. An immutable snapshot uses <code>to_list().into_frozen_list()</code>.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-list"><code>List</code></a>
@@ -638,7 +638,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>reserve(self, additional: Int): Void</span></summary>
-                        <p class="api-doc">Grow capacity so the buffer can hold <code>additional</code> more bytes without reallocating. Panics when <code>additional</code> is negative（容量族负值 panic）。</p>
+                        <p class="api-doc">Grow capacity so the buffer can hold <code>additional</code> more bytes without reallocating. Panics when <code>additional</code> is negative (capacity-family methods panic on negative values).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-int"><code>Int</code></a>
@@ -655,7 +655,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>borrow_slice[R: Any](self, fn: ([]mutable UInt8) -&gt; R): R</span></summary>
-                        <p class="api-doc">借出（slice-design）：把可写窗口借给闭包，全程持锁 + 块 RC 逃逸检查。</p>
+                        <p class="api-doc">Borrow (slice-design): lend a writable window to the closure while holding the lock for the full call and checking the block RC for escape.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <code>Any</code>
@@ -665,7 +665,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>into_slice(self): []mutable UInt8</span></summary>
-                        <p class="api-doc">消费转移（slice-design）：整块转成可写切片，self 置空（掏空先于转移）。</p>
+                        <p class="api-doc">Consuming transfer (slice-design): convert the whole block to a writable slice and empty <code>self</code> (emptying precedes the transfer).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-uint8"><code>UInt8</code></a>
@@ -1033,7 +1033,7 @@
                     <h5>Methods <span class="count">1</span></h5>
                     <details class="method-item">
                         <summary class="signature-title"><span>new(r: R, limit: Int =): LimitReader[R]</span></summary>
-                        <p class="api-doc">Wrap <code>r</code> in a reader that yields at most <code>limit</code> bytes, panicking when <code>limit</code> is negative. Wrap <code>r</code> in a reader that yields at most <code>limit</code> bytes（容器第一、 配置项后随命名参数）. Panics when <code>limit</code> is negative.</p>
+                        <p class="api-doc">Wrap <code>r</code> in a reader that yields at most <code>limit</code> bytes, panicking when <code>limit</code> is negative. Wrap <code>r</code> in a reader that yields at most <code>limit</code> bytes (container first, followed by configuration supplied as named arguments). Panics when <code>limit</code> is negative.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <code>R</code>
@@ -1096,7 +1096,7 @@
                     <h5>Methods <span class="count">1</span></h5>
                     <details class="method-item">
                         <summary class="signature-title"><span>new(w: W, limit: Int =): LimitWriter[W]</span></summary>
-                        <p class="api-doc">Wrap <code>w</code> in a writer that accepts at most <code>limit</code> bytes（容器第一、 配置项后随命名参数）, panicking when <code>limit</code> is negative.</p>
+                        <p class="api-doc">Wrap <code>w</code> in a writer that accepts at most <code>limit</code> bytes (container first, followed by configuration supplied as named arguments), panicking when <code>limit</code> is negative.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <code>W</code>
@@ -1443,7 +1443,7 @@
                     <h5>Methods <span class="count">1</span></h5>
                     <details class="method-item">
                         <summary class="signature-title"><span>new(s: S, offset: Int64 =, len: Int64 =): SectionReader[S]</span></summary>
-                        <p class="api-doc">Wrap the section <code>[offset, offset + len)</code> of <code>s</code>（容器第一、配置项 后随命名参数）, panicking when <code>offset</code> or <code>len</code> is negative. Moves <code>s</code>&#39;s cursor to <code>offset</code>; a seek failure panics at construction (the caller just handed us <code>s</code>).</p>
+                        <p class="api-doc">Wrap the section <code>[offset, offset + len)</code> of <code>s</code> (container first, with trailing configuration arguments supplied by name), panicking when <code>offset</code> or <code>len</code> is negative. Moves <code>s</code>&#39;s cursor to <code>offset</code>; a seek failure panics at construction (the caller just handed us <code>s</code>).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <code>S</code>

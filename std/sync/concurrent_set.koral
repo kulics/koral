@@ -2,14 +2,15 @@ using "std" { ... };
 // ============================================================================
 // std.sync - ConcurrentSet (self-synchronized shared set)
 // ============================================================================
-// Design (concurrency-design.md §同步语义五级分层): L2 single steps only --
+// Design (concurrency-design.md §Five-Level Synchronization Semantics): L2 single steps only --
 // every operation is one linearizable step under the container's own
 // read/write lock; inside the lock the only user code that runs is the
 // element's `hash` / `eq` (contract: pure functions). Destructors NEVER run
-// inside the lock (五级推论 1): a removed member is extracted under the lock
+// inside the lock (five-level corollary 1): a removed member is extracted under the lock
 // and released after the unlock, and `clear` swaps the whole table out and
 // drops it unlocked. Storage is SELF-CONTAINED -- its own open-addressing
-// table below, no dependency on `Set` / `hash_lookup` (完全解耦, 各自维护);
+// table below, no dependency on `Set` / `hash_lookup` (fully decoupled, with
+// each structure maintaining its own invariants);
 // frozen snapshots leave through the package-internal `build_frozen_set`.
 // ============================================================================
 
@@ -35,7 +36,8 @@ private let set_set_tag[T: Any](
 /// slot holding `key`, or the slot an insertion should use (the first
 /// tombstone when one was seen, else the first empty slot). `capacity` is a
 /// power of two (or 0 for a table with no slots).
-// capacity 恒为 2 的幂，故 `& (capacity - 1)` 与 `% capacity` 等价，但省掉整数除法。
+// `capacity` is a power of two, so `& (capacity - 1)` is equivalent to
+// `% capacity` but avoids integer division.
 private let set_find_slot[T: Hash](
     slots: *mutable ConcurrentSetSlot[T],
     capacity: Int,
@@ -107,8 +109,9 @@ given[T: Hash and sendable] ConcurrentSet[T]: Drop {
 /// The linearizable operations of a `ConcurrentSet`.
 given[T: Hash and sendable] ConcurrentSet[T] {
 
-    /// 创建空并发 set，`capacity` = 预留元素数（缺省 0 = 不分配槽数组）。
-    /// 负数 panic。
+    /// Create an empty concurrent set. `capacity` is the number of elements to
+    /// reserve (default 0 means no slot array is allocated). A negative value
+    /// panics.
     public new(capacity: Int = 0): ConcurrentSet[T] = {
         if capacity < 0 then {
             panic("ConcurrentSet.new negative capacity");
@@ -150,8 +153,10 @@ given[T: Hash and sendable] ConcurrentSet[T] {
     private rehash_for(self, min_entries: Int): Void = {
         let old_capacity = self.capacity;
         let old_slots = self.slots;
-        // 新容量只由存活条目决定：负载保持 ≤ 0.5（min_entries * 2 < new_cap），
-        // 空表首次分配 16 槽；tombstone 主导触发时借此缩回合适容量。
+        // The new capacity depends only on live entries, keeping load at or
+        // below 0.5 (`min_entries * 2 < new_cap`). An empty table initially gets
+        // 16 slots; a tombstone-dominated trigger can shrink it to an
+        // appropriate capacity.
         let mutable new_cap = 16;
         while min_entries * 2 >= new_cap then {
             new_cap = new_cap * 2;

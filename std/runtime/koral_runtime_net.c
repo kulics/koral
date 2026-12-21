@@ -3375,10 +3375,11 @@ int32_t __koral_socket_connect_timeout(int64_t fd, uint8_t* addr,
     return r;
 }
 
-// 读回 SO_RCVTIMEO / SO_SNDTIMEO 的等待预算（毫秒）；0/缺省 = -1（无限等）。
-// 非阻塞 + reactor 形态下内核超时自己不响（recv 即刻 EWOULDBLOCK、运行时
-// 挂起等待）——超时只能在 park 等待层兑现（2026-12-04 修「set timeout 不
-// 生效」）。
+// Read the SO_RCVTIMEO / SO_SNDTIMEO wait budget in milliseconds; 0/default
+// means -1 (wait indefinitely). In nonblocking + reactor mode, the kernel
+// timeout does not fire on its own (recv immediately returns EWOULDBLOCK and the
+// runtime parks), so the timeout can be enforced only in the park-wait layer
+// (fixed 2026-12-04: "set timeout has no effect").
 static int64_t koral_sock_timeout_ms(int64_t fd, int optname) {
 #ifdef _WIN32
     DWORD ms = 0;

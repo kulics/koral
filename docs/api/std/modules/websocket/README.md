@@ -182,6 +182,67 @@ Immutable WebSocket client connection and parser policy.
 type sendable WebSocketClientConfig
 ```
 
+<a id="type-websocketoriginpolicykind"></a>
+### `WebSocketOriginPolicyKind`
+
+Stable categories available for matching a WebSocket origin policy.
+
+```koral
+type sendable WebSocketOriginPolicyKind { … }
+```
+
+#### Variants
+
+##### `SameOrigin`
+
+```koral
+SameOrigin()
+```
+
+##### `AnyOrigin`
+
+```koral
+AnyOrigin()
+```
+
+##### `AllowList`
+
+```koral
+AllowList()
+```
+
+<a id="type-websocketoriginpolicy"></a>
+### `WebSocketOriginPolicy`
+
+Immutable policy for authorizing the Origin field of server handshakes.
+
+This inbound authorization policy is independent of `HttpRedirectPolicy`
+and `HttpProxyConfig`, which govern outbound HTTP client behavior.
+
+```koral
+type sendable WebSocketOriginPolicy
+```
+
+<a id="type-websockethandshakerequest"></a>
+### `WebSocketHandshakeRequest`
+
+Immutable parsed HTTP request made available during a server handshake.
+
+```koral
+type sendable WebSocketHandshakeRequest
+```
+
+<a id="type-websockethandshakecheck"></a>
+### `WebSocketHandshakeCheck`
+
+Synchronous additional authorization applied to a valid server handshake.
+
+```koral
+type WebSocketHandshakeCheck = sendable (WebSocketHandshakeRequest) -> Bool
+```
+
+**Related types:** [`WebSocketHandshakeRequest`](../../modules/websocket/README.md#type-websockethandshakerequest), [`Bool`](../../modules/std/README.md#type-bool)
+
 <a id="type-websocketserverconfig"></a>
 ### `WebSocketServerConfig`
 
@@ -324,7 +385,7 @@ websocket_request(self): Result[HttpRequest]
 
 Raw input/output, handshake, and connection setup.
 
-**Related types:** [`WebSocket`](../../modules/websocket/README.md#type-websocket), [`TcpSocket`](../../modules/net/README.md#type-tcpsocket), [`Option`](../../modules/std/README.md#type-option), [`MonoTime`](../../modules/time/README.md#type-monotime), [`Result`](../../modules/std/README.md#type-result), `Void`, [`UInt8`](../../modules/std/README.md#type-uint8), [`Int`](../../modules/std/README.md#type-int), [`String`](../../modules/std/README.md#type-string), [`Bool`](../../modules/std/README.md#type-bool), [`WebSocketClientConfig`](../../modules/websocket/README.md#type-websocketclientconfig), [`HttpRequest`](../../modules/http/README.md#type-httprequest), [`Url`](../../modules/url/README.md#type-url), [`UInt16`](../../modules/std/README.md#type-uint16), [`SocketAddr`](../../modules/net/README.md#type-socketaddr)
+**Related types:** [`WebSocket`](../../modules/websocket/README.md#type-websocket), [`TcpSocket`](../../modules/net/README.md#type-tcpsocket), [`Option`](../../modules/std/README.md#type-option), [`MonoTime`](../../modules/time/README.md#type-monotime), [`Result`](../../modules/std/README.md#type-result), `Void`, [`UInt8`](../../modules/std/README.md#type-uint8), [`Int`](../../modules/std/README.md#type-int), [`String`](../../modules/std/README.md#type-string), [`Bool`](../../modules/std/README.md#type-bool), [`WebSocketClientConfig`](../../modules/websocket/README.md#type-websocketclientconfig), [`HttpRequest`](../../modules/http/README.md#type-httprequest), [`Url`](../../modules/url/README.md#type-url), [`UInt16`](../../modules/std/README.md#type-uint16), [`WebSocketHandshakeRequest`](../../modules/websocket/README.md#type-websockethandshakerequest), [`SocketAddr`](../../modules/net/README.md#type-socketaddr)
 
 #### Methods
 
@@ -337,6 +398,16 @@ negotiated_subprotocol(self): Option[String]
 ```
 
 **Related types:** [`Option`](../../modules/std/README.md#type-option), [`String`](../../modules/std/README.md#type-string)
+
+##### `handshake_request`
+
+Return the captured HTTP handshake request for server-side sockets.
+
+```koral
+handshake_request(self): Option[WebSocketHandshakeRequest]
+```
+
+**Related types:** [`Option`](../../modules/std/README.md#type-option), [`WebSocketHandshakeRequest`](../../modules/websocket/README.md#type-websockethandshakerequest)
 
 ##### `local_addr`
 
@@ -419,6 +490,159 @@ connect[T: WebSocketTarget](self, target: T): Result[WebSocket]
 ```
 
 **Related types:** [`WebSocketTarget`](../../modules/websocket/README.md#trait-websockettarget), `T`, [`Result`](../../modules/std/README.md#type-result), [`WebSocket`](../../modules/websocket/README.md#type-websocket)
+
+### `given WebSocketOriginPolicy { … }`
+
+- **Target:** [`WebSocketOriginPolicy`](../../modules/websocket/README.md#type-websocketoriginpolicy)
+- **Defined in:** [`std/websocket`](../../modules/websocket/README.md)
+
+Construct and inspect WebSocket origin authorization policies.
+
+**Related types:** [`WebSocketOriginPolicy`](../../modules/websocket/README.md#type-websocketoriginpolicy), [`String`](../../modules/std/README.md#type-string), [`Result`](../../modules/std/README.md#type-result), [`WebSocketOriginPolicyKind`](../../modules/websocket/README.md#type-websocketoriginpolicykind), [`FrozenList`](../../modules/std/README.md#type-frozenlist)
+
+#### Methods
+
+##### `same_origin`
+
+Require any supplied Origin to match the HTTP(S) endpoint's host and
+port. A missing Origin is accepted for non-browser clients.
+
+```koral
+same_origin(): WebSocketOriginPolicy
+```
+
+**Related types:** [`WebSocketOriginPolicy`](../../modules/websocket/README.md#type-websocketoriginpolicy)
+
+##### `any_origin`
+
+Accept handshakes regardless of the presence or value of Origin.
+
+```koral
+any_origin(): WebSocketOriginPolicy
+```
+
+**Related types:** [`WebSocketOriginPolicy`](../../modules/websocket/README.md#type-websocketoriginpolicy)
+
+##### `allow_list`
+
+Accept only the listed validated HTTP(S) origins.
+
+```koral
+allow_list(origins: []String): Result[WebSocketOriginPolicy]
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string), [`Result`](../../modules/std/README.md#type-result), [`WebSocketOriginPolicy`](../../modules/websocket/README.md#type-websocketoriginpolicy)
+
+##### `kind`
+
+Return the stable policy category.
+
+```koral
+kind(self): WebSocketOriginPolicyKind
+```
+
+**Related types:** [`WebSocketOriginPolicyKind`](../../modules/websocket/README.md#type-websocketoriginpolicykind)
+
+##### `allowed_origins`
+
+Return the configured allow-list entries, or an empty list otherwise.
+
+```koral
+allowed_origins(self): FrozenList[String]
+```
+
+**Related types:** [`FrozenList`](../../modules/std/README.md#type-frozenlist), [`String`](../../modules/std/README.md#type-string)
+
+### `given WebSocketHandshakeRequest { … }`
+
+- **Target:** [`WebSocketHandshakeRequest`](../../modules/websocket/README.md#type-websockethandshakerequest)
+- **Defined in:** [`std/websocket`](../../modules/websocket/README.md)
+
+Inspect the immutable handshake request captured by a server listener.
+
+**Related types:** [`WebSocketHandshakeRequest`](../../modules/websocket/README.md#type-websockethandshakerequest), [`String`](../../modules/std/README.md#type-string), [`HttpHeaders`](../../modules/http/README.md#type-httpheaders), [`Option`](../../modules/std/README.md#type-option), [`List`](../../modules/std/README.md#type-list), [`SocketAddr`](../../modules/net/README.md#type-socketaddr), [`Bool`](../../modules/std/README.md#type-bool)
+
+#### Methods
+
+##### `method`
+
+Return the request method.
+
+```koral
+method(self): String
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string)
+
+##### `target`
+
+Return the request-target text exactly as received.
+
+```koral
+target(self): String
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string)
+
+##### `request_target`
+
+Return the request-target text exactly as received.
+
+```koral
+request_target(self): String
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string)
+
+##### `headers`
+
+Return an independent, order-preserving copy of the request fields.
+
+```koral
+headers(self): HttpHeaders
+```
+
+**Related types:** [`HttpHeaders`](../../modules/http/README.md#type-httpheaders)
+
+##### `header`
+
+Return the first case-insensitive field value, if present.
+
+```koral
+header(self, name: String): Option[String]
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string), [`Option`](../../modules/std/README.md#type-option)
+
+##### `header_values`
+
+Return every case-insensitive field value in appearance order.
+
+```koral
+header_values(self, name: String): List[String]
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string), [`List`](../../modules/std/README.md#type-list)
+
+##### `peer_addr`
+
+Return the peer TCP address that supplied this handshake.
+
+```koral
+peer_addr(self): SocketAddr
+```
+
+**Related types:** [`SocketAddr`](../../modules/net/README.md#type-socketaddr)
+
+##### `is_tls`
+
+Whether the handshake arrived over TLS.
+
+```koral
+is_tls(self): Bool
+```
+
+**Related types:** [`Bool`](../../modules/std/README.md#type-bool)
 
 ### `given WebSocketClientConfig { … }`
 
@@ -588,7 +812,7 @@ origin(self): Option[String]
 
 Build immutable WebSocket listener and handshake policy values.
 
-**Related types:** [`WebSocketServerConfig`](../../modules/websocket/README.md#type-websocketserverconfig), [`Duration`](../../modules/std/README.md#type-duration), [`Int`](../../modules/std/README.md#type-int), [`String`](../../modules/std/README.md#type-string), [`FrozenList`](../../modules/std/README.md#type-frozenlist)
+**Related types:** [`WebSocketServerConfig`](../../modules/websocket/README.md#type-websocketserverconfig), [`Duration`](../../modules/std/README.md#type-duration), [`Int`](../../modules/std/README.md#type-int), [`String`](../../modules/std/README.md#type-string), [`WebSocketOriginPolicy`](../../modules/websocket/README.md#type-websocketoriginpolicy), [`WebSocketHandshakeCheck`](../../modules/websocket/README.md#type-websockethandshakecheck), [`FrozenList`](../../modules/std/README.md#type-frozenlist), [`Bool`](../../modules/std/README.md#type-bool)
 
 #### Methods
 
@@ -642,6 +866,27 @@ with_subprotocols(self, protocols: []String): WebSocketServerConfig
 
 **Related types:** [`String`](../../modules/std/README.md#type-string), [`WebSocketServerConfig`](../../modules/websocket/README.md#type-websocketserverconfig)
 
+##### `with_origin_policy`
+
+Replace the incoming Origin authorization policy.
+
+```koral
+with_origin_policy(self, policy: WebSocketOriginPolicy): WebSocketServerConfig
+```
+
+**Related types:** [`WebSocketOriginPolicy`](../../modules/websocket/README.md#type-websocketoriginpolicy), [`WebSocketServerConfig`](../../modules/websocket/README.md#type-websocketserverconfig)
+
+##### `with_handshake_check`
+
+Add a synchronous authorization predicate after protocol and Origin checks.
+Returning `false` rejects the handshake with HTTP 403.
+
+```koral
+with_handshake_check(self, check: WebSocketHandshakeCheck): WebSocketServerConfig
+```
+
+**Related types:** [`WebSocketHandshakeCheck`](../../modules/websocket/README.md#type-websockethandshakecheck), [`WebSocketServerConfig`](../../modules/websocket/README.md#type-websocketserverconfig)
+
 ##### `handshake_timeout`
 
 Return the complete handshake timeout.
@@ -681,6 +926,26 @@ subprotocols(self): FrozenList[String]
 ```
 
 **Related types:** [`FrozenList`](../../modules/std/README.md#type-frozenlist), [`String`](../../modules/std/README.md#type-string)
+
+##### `origin_policy`
+
+Return the incoming Origin authorization policy.
+
+```koral
+origin_policy(self): WebSocketOriginPolicy
+```
+
+**Related types:** [`WebSocketOriginPolicy`](../../modules/websocket/README.md#type-websocketoriginpolicy)
+
+##### `has_handshake_check`
+
+Whether an additional synchronous handshake predicate is configured.
+
+```koral
+has_handshake_check(self): Bool
+```
+
+**Related types:** [`Bool`](../../modules/std/README.md#type-bool)
 
 ### `given WebSocketError { … }`
 
@@ -1196,7 +1461,9 @@ bind_tls_with_config[T: ToSocketAddr](addr: T, tls_config: TlsServerConfig, conf
 
 ##### `accept`
 
-Accept and complete one TLS/HTTP WebSocket handshake.
+Block until one TCP connection completes its TLS/HTTP WebSocket handshake.
+The configured accept and handshake timeouts, cancellation, or malformed
+handshakes may finish this blocking call before a WebSocket is returned.
 
 ```koral
 accept(self): Result[WebSocket]

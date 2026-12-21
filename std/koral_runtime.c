@@ -26,23 +26,31 @@ void __koral_guarded_drop(_Bool* initialized, void* value, __koral_Dtor dtor) {
     *initialized = 0;
 }
 
-// ── 小块 String 缓存 ──────────────────────────────────────────────────────
-// malloc+free 一对 ≈14ns，是小串（to_string、字典键、插值）的成本大头。
-// __koral_string_alloc 的小块（64B 槽 = Control + StringPayload + ≤39B 尾巴）
-// 改从一块预留区分槽复用；回收判定 = 地址区间成员（O(1) 免查表），RC 协议、
-// 块布局与 ABI 全部原样。区外块（大字符串、其它受管类型）照旧 malloc/free。
-// 槽分配：线程本地 freelist（单线程访问，无 ABA）+ 线程本地 slab（slab 从区
-// 内全局 bump 原子划取）；死块头 8 字节（strong/weak 槽已死）串 freelist。
-// 区是一次性 malloc（POSIX 上大块 mmap 按需分页，未触碰页不占 RSS）；耗尽
-// 后回落 malloc。
+// ── Small String cache ─────────────────────────────────────────────────────
+// One malloc/free pair costs about 14 ns and dominates short strings such as
+// `to_string` results, dictionary keys, and interpolations. Small blocks
+// allocated by `__koral_string_alloc` (64-byte slots = Control + StringPayload
+// + at most a 39-byte tail) now reuse slots from one reserved region. Reclaim
+// membership is determined by an address-range check (O(1), with no lookup
+// table), while the RC protocol, block layout, and ABI remain unchanged.
+// Blocks outside the region (large strings and other managed types) continue
+// to use malloc/free. Slot allocation combines a thread-local freelist (single-
+// thread access, no ABA) with a thread-local slab (slabs are atomically carved
+// from a global bump allocator inside the region). The first 8 bytes of a
+// dead block (where the strong/weak slots are already dead) link the freelist.
+// The region is allocated once with malloc (large POSIX allocations use mmap
+// with demand paging, so untouched pages consume no RSS); exhaustion falls
+// back to malloc.
 #define KORAL_STR_SLOT 64
 #define KORAL_STR_SLAB_BYTES ((uintptr_t)256 * KORAL_STR_SLOT)
 #define KORAL_STR_REGION_BYTES ((uintptr_t)32 * 1024 * 1024)
 
-// 区指针与区界是**跨线程共享**的：每个线程在每个块 free 时都会读一次区间
-// 判定（__koral_str_in_region），不是一次性读。全部原子读写（2026-11-12）：
-// 发布序 top/end 先写、region 指针最后 release 发布；读侧先 acquire 读
-// region、再读 end（thin-pointer-design.md §并发下的内存序）。
+// The region pointer and bounds are **shared across threads**: every thread
+// reads the range during every block free (__koral_str_in_region), not just
+// once. All accesses are atomic (2026-11-12): publication writes top/end
+// first and release-publishes the region pointer last; readers acquire-read
+// region before reading end (thin-pointer-design.md, memory ordering under
+// concurrency).
 static _Atomic(char*) __koral_str_region = NULL;
 static _Atomic(uintptr_t) __koral_str_region_end = 0;
 static _Atomic(uintptr_t) __koral_str_region_top = 0;
@@ -51,8 +59,9 @@ static _Thread_local void* __koral_str_freelist = NULL;
 static _Thread_local char* __koral_str_slab_next = NULL;
 static _Thread_local char* __koral_str_slab_end = NULL;
 
-// 惰性建区：CAS 竞争者自旋等发布。发布序（top/end 先于 region 指针）保证
-// 看见 region 的线程一定看得见区界。
+// Lazily create the region; a losing CAS competitor spins until publication.
+// Publication order (top/end before the region pointer) guarantees that any
+// thread that sees region also sees the bounds.
 static void __koral_str_region_init(void) {
     static _Atomic int state = 0;
     int expected = 0;
@@ -92,7 +101,7 @@ static void* __koral_str_slot_alloc(void) {
         uintptr_t base = atomic_fetch_add(&__koral_str_region_top, KORAL_STR_SLAB_BYTES);
         uintptr_t end = atomic_load_explicit(&__koral_str_region_end, memory_order_relaxed);
         if (base == 0 || base + KORAL_STR_SLAB_BYTES > end) {
-            return NULL; /* 区耗尽/未建：回落 malloc */
+            return NULL; /* Region exhausted/unavailable: fall back to malloc. */
         }
         __koral_str_slab_next = (char*)base;
         __koral_str_slab_end = (char*)base + KORAL_STR_SLAB_BYTES;
@@ -102,8 +111,9 @@ static void* __koral_str_slot_alloc(void) {
     return slot;
 }
 
-// RC 协议的唯一 free 接缝（release_slow 与 weak_release 共用）：区内的块回
-// 线程本地 freelist，其余照旧 free。
+// The sole free seam in the RC protocol (shared by release_slow and
+// weak_release): blocks in the region return to the thread-local freelist;
+// all others are freed normally.
 static void __koral_control_free(struct __koral_Control* control) {
     if (__koral_str_in_region(control)) {
         *(void**)control = __koral_str_freelist;
@@ -117,22 +127,27 @@ static void __koral_control_free(struct __koral_Control* control) {
 // allocation paths can fail cleanly instead of dereferencing NULL.
 KORAL_NORETURN void __koral_panic_print(const char* msg, const char* loc);
 
-// 单块 String 分配（见 koral_runtime.h 的声明注释）。计数初始化与 codegen 的
-// 受管构造一致（strong=1 / weak=1，含隐式 weak）。
+// Allocate a single-block String (see the declaration comment in
+// koral_runtime.h). Count initialization matches managed construction in
+// codegen (`strong=1` / `weak=1`, including the implicit weak reference).
 void* __koral_string_alloc(uintptr_t len) {
-    // 长度溢出闸：`len` 走 unchecked 路径（foreign / unchecked 算术）进来时，
-    // `overhead + len` 会回绕成小 need，随后 `tail[len] = 0` 越界写。先按最大
-    // 开销收口再算 need——Koral 层的 `+` 自带溢出 panic，这里是 C 侧最后一道。
-    // 统一块形（slice-design）：
-    // [Control | payload{len,cap,transient_depth} | 字节区]，字节区内联在
-    // payload+24（与 Block[T].borrow_ptr() 同一公式）。
+    // Length overflow guard: if `len` enters through an unchecked path
+    // (foreign/unchecked arithmetic), `overhead + len` can wrap to a small
+    // need and `tail[len] = 0` then writes out of bounds. Clamp by the maximum
+    // overhead before computing need; Koral-level `+` already panics on
+    // overflow, and this is the final C-side defense.
+    // Unified block form (slice design):
+    // [Control | payload{len,cap,transient_depth} | byte region], with the
+    // byte region inlined at payload+24 (the same formula as
+    // Block[T].borrow_ptr()).
     const uintptr_t overhead =
         sizeof(struct __koral_Control) + sizeof(struct __koral_BlockPayload) + 1;
     if (len > UINTPTR_MAX - overhead) {
         __koral_panic_print("string length overflow while allocating a string block", NULL);
     }
-    // 实现上限闸（与 std/string.koral 的 `string_length_limit()` 同数 2^31-1）：
-    // 插值等不经 Koral 侧构造器的分配路径在这里收口。
+    // Implementation limit guard (the same 2^31-1 value as
+    // `string_length_limit()` in std/string.koral): allocation paths that
+    // bypass the Koral-side constructor, such as interpolation, stop here.
     if (len > (uintptr_t)2147483647) {
         __koral_panic_print("string length exceeds implementation limit", NULL);
     }
@@ -147,7 +162,8 @@ void* __koral_string_alloc(uintptr_t len) {
         }
     }
     if (control) {
-        /* 区槽：零初始化计数由下面的显式赋值覆盖，字节尾不保证为零。 */
+        /* Region slot: explicit assignments below overwrite zero-initialized
+           counts; the byte tail is not guaranteed to be zero. */
     } else {
         control = (struct __koral_Control*)malloc(need);
         if (control == NULL) {
@@ -170,11 +186,14 @@ int32_t __koral_memcmp(uint8_t* a, uint8_t* b, uintptr_t n) {
     return (int32_t)memcmp(a, b, (size_t)n);
 }
 
-// ---- 统一存储块（布局与哨兵契约见 koral_runtime.h）----
+// ---- Unified storage block (layout and sentinel contracts are in
+// koral_runtime.h) ----
 
-// immortal 空块：strong = weak = -1、len = cap = transient_depth = 0。
-// 放**可写段**（非 const）——
-// 增长/放块路径对负数哨兵跳过 len 写是承重条款，可写段是双保险。
+// Immortal empty block: strong = weak = -1, and
+// len = cap = transient_depth = 0.
+// Keep it in a **writable section** (non-const). Growth/block-release paths
+// must skip length writes for negative sentinels; writability is a second
+// safeguard.
 static struct __koral_EmptyBlockStorage {
     struct __koral_Control control;
     uintptr_t len;
@@ -199,9 +218,11 @@ void* __koral_block_alloc(uint64_t cap, uint64_t elem_size, uint64_t elem_align)
         ((uint64_t)sizeof(struct __koral_Control) +
          (uint64_t)sizeof(struct __koral_BlockPayload) + elem_align - 1u)
         & ~(elem_align - 1u);
-    // 容量闸与 __koral_alloc_array 同口径（panic 词汇严格区分）：请求的**元素
-    // 字节**超过 Int.max = caller bug，报 `capacity overflow`；上限之内而机器
-    // 发不出报 `oom`。头开销不占索引上限（32B 是块的固定开销，不是请求）。
+    // The capacity guard matches __koral_alloc_array, with intentionally
+    // distinct panic terms: requested **element bytes** above Int.max are a
+    // caller bug and report `capacity overflow`; failure within that limit
+    // reports `oom`. Header overhead does not consume the indexing limit;
+    // the 32 bytes are the block's fixed overhead, not part of the request.
     if (elem_size != 0 && cap > (uint64_t)INT64_MAX / elem_size) {
         __koral_panic_print("capacity overflow", NULL);
     }
@@ -209,8 +230,8 @@ void* __koral_block_alloc(uint64_t cap, uint64_t elem_size, uint64_t elem_align)
     if (need > (uint64_t)SIZE_MAX) {
         __koral_panic_print("oom", NULL);
     }
-    // len/cap/transient_depth 在 payload 头 24B（块偏移 8..32），
-    // offset ≥ 32 恒不重叠。
+    // `len`/`cap`/`transient_depth` occupy the payload's first 24 bytes
+    // (block offsets 8..32), so offsets >= 32 never overlap them.
     struct __koral_Control* control = (struct __koral_Control*)malloc((size_t)need);
     if (control == NULL) {
         __koral_panic_print("oom", NULL);
@@ -243,9 +264,12 @@ int32_t __koral_block_transient_depth(uint8_t* payload) {
     return ((uintptr_t*)payload)[2] == 0 ? 0 : 1;
 }
 
-// 慢路径：强引用归零后的析构与释放。快路径在 koral_runtime.h 里内联。
-// dtor 由释放调用点单态化后传进来，头里不再存析构函数。
-// ---- RC 观测计数（见 koral_runtime.h 的说明；发布面剔除）----
+// Slow path: destruction and release after the strong reference count reaches
+// zero. The fast path is inlined in koral_runtime.h. The release call site
+// monomorphizes the dtor and passes it in; the header no longer stores a
+// destructor.
+// ---- RC observation counters (see koral_runtime.h; excluded from the
+// release surface) ----
 #ifdef KORAL_RC_STATS
 int __koral_rc_stats_enabled = 0;
 uint64_t __koral_rc_stats_retain_total = 0;
@@ -268,16 +292,22 @@ uint64_t __koral_rc_stats_releases(void) {
 
 void __koral_release_slow(struct __koral_Control* control, __koral_Dtor dtor) {
     if (dtor) {
-        // 析构期间对象处于「不可复活」状态：`drop(self)` 里的 `self` 是同一个
-        // payload 的句柄，方法调用按值传接收者就会 retain 一次、在方法结束时
-        // release 一次。若走正常计数，retain 会把 0 抬回 1，随后的 release
-        // 又会以 prev == 1 重新进入本函数——析构递归。
-        // `strong_count = -2`（destroying）：retain/release 不改符号（不会复活、
-        // 不会重入），但**朝 -2 记账**（retain 减、release 加），weak 的 upgrade
-        // 也要求 > 0。析构体结束后计数若不再是 -2，就是有句柄净逃出了 drop 体
-        // （`self` 被存进别处）——报错，而不是放它变成悬垂指针。随后恢复 0。
-        // 注意 immortal 哨兵是 -1，两个哨兵不共享：weak 操作只对 -1 早退，
-        // 析构期间 weak 递减必须照常进行。
+        // During destruction the object is in a "non-resurrectable" state:
+        // `self` in `drop(self)` is another handle to the same payload. A
+        // by-value method call retains the receiver once and releases it when
+        // the method returns. With normal counting, retain would raise 0 to 1
+        // and the subsequent release would reenter this function with
+        // `prev == 1`, causing destructor recursion.
+        // `strong_count = -2` (destroying): retain/release preserve the sign
+        // (no resurrection or reentry) but **account toward -2** (retain
+        // decrements, release increments). Weak upgrade also requires a value
+        // greater than 0. If the count is not -2 when the destructor body
+        // finishes, a net handle escaped the drop body (for example, `self`
+        // was stored elsewhere); report an error instead of allowing a
+        // dangling pointer. Then restore 0.
+        // The immortal sentinel is -1, distinct from this one: weak operations
+        // return early only for -1, while weak decrements during destruction
+        // must proceed normally.
         atomic_store(&control->strong_count, KORAL_DESTROYING_REFCOUNT);
         dtor(__koral_payload_of(control));
         if (atomic_load(&control->strong_count) != KORAL_DESTROYING_REFCOUNT) {
@@ -286,15 +316,19 @@ void __koral_release_slow(struct __koral_Control* control, __koral_Dtor dtor) {
         atomic_store(&control->strong_count, 0);
     }
     // Merged layout: control block and payload are in the same allocation.
-    // 「payload 还活着」持有的隐式 weak 在这里释放，且**必须**在 dtor 跑完
-    // 之后——析构期间块不得被 free。free 的唯一判定点是 weak_count 到 0 的
-    // 那次 fetch_sub（RcBox 协议）：强路径与弱路径都走同一判定，胜者恰好
-    // 一个。早先「强看 weak、weak 看 strong」的互查是两个释放者，两线程并发
-    // 各释放一个引用计数时双双看到 0，double free。
-    // release 减量：发布 dtor 的写。与 Rust `Arc::drop_slow` 同形——赢下弱
-    // 计数递减的一方**自己**取 acquire fence 再 free：不能只靠对面
-    // （__koral_weak_release）来 fence，因为赢的可能是本线程（弱计数归隐式
-    // +1 时），那就没有对面来同步（2026-11-12 补齐）。
+    // Release the implicit weak held while the "payload is alive" here, and
+    // **only after** the dtor runs, because the block must not be freed during
+    // destruction. The sole free decision point is the fetch_sub that brings
+    // weak_count to 0 (the RcBox protocol): both strong and weak paths use the
+    // same decision, leaving exactly one winner. Cross-checking the two
+    // counters ("strong reads weak, weak reads strong") permits two releasers;
+    // two concurrent threads can each see 0 and double-free.
+    // The release decrement publishes writes from the dtor. As in Rust's
+    // `Arc::drop_slow`, the winner of the weak decrement must itself take an
+    // acquire fence before freeing: it cannot rely solely on the other side
+    // (__koral_weak_release), because the winner may be this thread (when the
+    // weak count reaches 0 at the implicit +1), leaving no other participant
+    // to synchronize with (completed 2026-11-12).
     if (atomic_fetch_sub_explicit(&control->weak_count, 1, memory_order_release) == 1) {
         atomic_thread_fence(memory_order_acquire);
         __koral_control_free(control);
@@ -312,12 +346,16 @@ void __koral_weak_release(void* raw_control) {
     if (!raw_control) return;
     struct __koral_Control* control = (struct __koral_Control*)raw_control;
     if (atomic_load_explicit(&control->strong_count, memory_order_relaxed) == KORAL_IMMORTAL_REFCOUNT) return;
-    // 唯一的 free 判定点：weak 计数（含隐式 +1）递减到 0 的这一方释放整块。
-    // 不看 strong_count —— 互查会给出两个释放者（见 __koral_release_slow）。
+    // Sole free decision point: the decrementer that brings the weak count
+    // (including the implicit +1) to 0 frees the whole block. Do not inspect
+    // strong_count, because cross-checking permits two releasers (see
+    // __koral_release_slow).
     if (atomic_fetch_sub_explicit(&control->weak_count, 1, memory_order_release) == 1) {
-        // 与析构线程的隐式 weak 释放（release 减量）同步：free 之前必须看得见
-        // dtor 对 payload 的全部写。RMW 链构成 release sequence，这一道
-        // acquire fence 把析构线程的写并入本线程。
+        // Synchronize with release of the implicit weak in the destructor
+        // thread (a release decrement): before free, all dtor writes to the
+        // payload must be visible. The RMW chain forms a release sequence,
+        // and this acquire fence brings the destructor thread's writes into
+        // this thread.
         atomic_thread_fence(memory_order_acquire);
         __koral_control_free(control);
     }
@@ -329,8 +367,10 @@ void __koral_weakref_drop(void* raw_weak_ref) {
     __koral_weak_release(weak_ref->control);
 }
 
-// 类型无关的 trait object 销毁：把 vtable 起始处转成 `__koral_VTableHeader`，
-// 从那里取具体类型的 drop glue。这是头里去掉 dtor 之后，类型擦除场景唯一的析构入口。
+// Type-independent trait-object destruction: reinterpret the start of the
+// vtable as `__koral_VTableHeader` and obtain the concrete type's drop glue.
+// After removing dtor from the header, this is the sole destruction entry
+// point for type-erased values.
 void __koral_traitref_drop(void* raw_trait_ref) {
     if (!raw_trait_ref) return;
     struct __koral_TraitRef* ref = (struct __koral_TraitRef*)raw_trait_ref;
@@ -360,11 +400,12 @@ struct __koral_Ref __koral_upgrade_ref(struct __koral_WeakRef w, int* success) {
 
     struct __koral_Control* control = (struct __koral_Control*)w.control;
     int old_count = atomic_load_explicit(&control->strong_count, memory_order_relaxed);
-    // immortal（-1）不是活计数：upgrade 一律失败（见
-    // tests/runtime-cases/refcount_release_race.c 钉住的契约）。
+    // Immortal (-1) is not a live count: upgrade always fails (see the
+    // contract pinned by tests/runtime-cases/refcount_release_race.c).
     while (old_count > 0) {
-        // acquire：成功升级要与「把计数减到 old_count 的那次 release」同步，
-        // 保证 payload 的写对本线程可见。失败侧 relaxed 足够。
+        // Acquire: a successful upgrade must synchronize with "the release
+        // that decremented the count to old_count", making payload writes
+        // visible to this thread. Relaxed is sufficient on failure.
         if (atomic_compare_exchange_weak_explicit(
                 &control->strong_count, &old_count, old_count + 1,
                 memory_order_acquire, memory_order_relaxed)) {
@@ -388,7 +429,8 @@ void __koral_closure_release(struct __koral_Closure closure) {
     _Atomic intptr_t* refcount = (_Atomic intptr_t*)closure.env;
     intptr_t prev = atomic_fetch_sub_explicit(refcount, 1, memory_order_release);
     if (prev == 1) {
-        // 与 control 层同协议：归零方补 acquire fence，再走析构/释放。
+        // Follow the same protocol as the control layer: the thread that
+        // reaches zero inserts an acquire fence before destruction/release.
         atomic_thread_fence(memory_order_acquire);
         if (closure.drop) {
             closure.drop(closure.env);
@@ -404,15 +446,22 @@ void __koral_closure_drop(void* raw_closure) {
     __koral_closure_release(*closure);
 }
 
-// ── 非原子 RC 族（concurrency-design.md §RC 分流）────────────────────────────
+// ── Non-atomic RC family (concurrency-design.md, RC routing)
+// ────────────────────────────────────────────────────────────────────────────
 //
-// 与上面的原子族逐入口一一对应，计数改普通整数操作（经 `int*` 访问同一个
-// `_Atomic int` 存储）。协议、哨兵、free 判定点完全一致；区别只在内存序：
-// 单线程（或经 `unsafe sendable` 承诺自管同步的跨界）语义不变。一个块只由
-// 一族碰——族由静态类型在 codegen 调用点决定，绝不混用。
+// Corresponds entry by entry to the atomic family above, replacing the counter
+// operations with ordinary integer operations (accessing the same
+// `_Atomic int` storage through `int*`). The protocol, sentinels, and free
+// decision point are identical; only memory ordering differs. Semantics remain
+// unchanged for single-threaded use (or cross-boundary use where
+// `unsafe sendable` promises caller-managed synchronization). A block is
+// touched by only one family, selected from the static type at each codegen
+// call site; the families are never mixed.
 
-// 慢路径：强引用归零后的析构与释放。与 __koral_release_slow 同协议
-// （析构窗口 -2、隐式 weak 释放在 dtor 之后、free 只看 weak 的零穿越）。
+// Slow path: destruction and release after the strong reference count reaches
+// zero. Uses the same protocol as __koral_release_slow (the -2 destruction
+// window, implicit weak release after the dtor, and free based only on the weak
+// zero crossing).
 void __koral_release_slow_nonatomic(struct __koral_Control* control, __koral_Dtor dtor) {
     if (dtor) {
         int* strong = (int*)&control->strong_count;
@@ -445,7 +494,8 @@ void __koral_weak_release_nonatomic(void* raw_control) {
     struct __koral_Control* control = (struct __koral_Control*)raw_control;
     int* strong = (int*)&control->strong_count;
     if (*strong == KORAL_IMMORTAL_REFCOUNT) return;
-    // 唯一的 free 判定点：weak 计数递减到 0 的这一方释放整块（同原子族）。
+    // Sole free decision point: the decrementer that brings the weak count to
+    // 0 frees the whole block, as in the atomic family.
     int* weak = (int*)&control->weak_count;
     int prev_weak = *weak;
     *weak = prev_weak - 1;
@@ -460,7 +510,8 @@ void __koral_weakref_drop_nonatomic(void* raw_weak_ref) {
     __koral_weak_release_nonatomic(weak_ref->control);
 }
 
-// 类型无关的 trait object 销毁（非原子族）：vtable 头里取具体类型的 drop glue。
+// Type-independent trait-object destruction (non-atomic family): obtain the
+// concrete type's drop glue from the vtable header.
 void __koral_traitref_drop_nonatomic(void* raw_trait_ref) {
     if (!raw_trait_ref) return;
     struct __koral_TraitRef* ref = (struct __koral_TraitRef*)raw_trait_ref;
@@ -490,8 +541,9 @@ struct __koral_Ref __koral_upgrade_ref_nonatomic(struct __koral_WeakRef w, int* 
 
     struct __koral_Control* control = (struct __koral_Control*)w.control;
     int* strong = (int*)&control->strong_count;
-    // immortal（-1）不是活计数：upgrade 一律失败（与原子族同契约）。
-    // 非原子升级就是普通「查 > 0 再 +1」——单线程内与 CAS 循环语义相同。
+    // Immortal (-1) is not a live count: upgrade always fails, matching the
+    // atomic-family contract. A non-atomic upgrade is simply "check > 0, then
+    // +1"; within one thread this has the same semantics as the CAS loop.
     if (*strong > 0) {
         *strong += 1;
         r.ptr = __koral_payload_of(control);
@@ -512,7 +564,9 @@ void __koral_closure_release_nonatomic(struct __koral_Closure closure) {
     intptr_t prev = *refcount;
     *refcount = prev - 1;
     if (prev == 1) {
-        // 单线程归零方自己跑析构/释放，无需 fence（同协议、同 free 判定点）。
+        // In the single-threaded case, the thread reaching zero performs
+        // destruction/release itself, so no fence is needed (same protocol
+        // and free decision point).
         if (closure.drop) {
             closure.drop(closure.env);
         } else {

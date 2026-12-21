@@ -2,9 +2,12 @@ using "std" { ... };
 // ============================================================================
 // std.io - Pipe Type
 // ============================================================================
-// 进程内接线：PipeWriter/PipeReader 共享一块字节队列（Node PassThrough 形，
-// 写入即入队不阻塞；Go io.Pipe 的会合形留给显式 Channel）。读端按序消费、
-// 无字节时阻塞；写端 Drop/close 后读端见 EOF；读端先逝则写端报错。
+// In-process wiring: `PipeWriter` and `PipeReader` share a byte queue (like
+// Node's `PassThrough`); writes enqueue without blocking, while the
+// rendezvous-style model of Go's `io.Pipe` is left to an explicit `Channel`.
+// The reader consumes in order and blocks when no bytes are available. After
+// the writer is dropped or closed, the reader sees EOF; if the reader closes
+// first, writes error.
 // ============================================================================
 
 using "std/sync" { Mutex, MutexCondvar };
@@ -129,7 +132,8 @@ given PipeReader: Reader {
 };
 
 /// Build the two ends of one in-process byte pipe. The writer's bytes stream
-/// to the reader in order (`make_pipe()` 把读写端分开给出，缓冲模型见上）。
+/// to the reader in order (`make_pipe()` returns the write and read ends
+/// separately; the buffering model is described above).
 public let make_pipe(): Pair[PipeWriter, PipeReader] = {
     let mutex = Mutex.new();
     let readable = mutex.new_condvar();

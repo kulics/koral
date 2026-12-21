@@ -2425,9 +2425,10 @@ int32_t __koral_unsetenv(const uint8_t* name) {
     return ok ? 0 : -1;
 }
 
-// __koral_environ 的每线程快照（指针表 + blob）：count 从**同一张表**走——
-// 两次 GetEnvironmentStrings 快照在并发 set_env 下会尺寸漂移，按另一份快照
-// 的 count 遍历这张表就是越界读（2026-12-04 修）。
+// Per-thread snapshot returned by __koral_environ (pointer table + blob): count
+// comes from **the same table**. Under concurrent set_env calls, separate
+// GetEnvironmentStrings snapshots can have different sizes; walking this table
+// using another snapshot's count would read past the end (fixed 2026-12-04).
 static _Thread_local uint8_t** tls_envp = NULL;
 static _Thread_local char* tls_envp_blob = NULL;
 
@@ -2479,9 +2480,11 @@ uint8_t** __koral_environ(void) {
 }
 
 uint64_t __koral_environ_count(void) {
-    // 数的是 __koral_environ() 交出的那张表（同一快照、按 NULL 终止符走）。
-    // 不再另取一份快照：并发 set_env 下两份快照尺寸不一致，调用方按这份
-    // count 遍历那张表会越界读（2026-12-04 修）。没交过表 = 0。
+    // Count the table returned by __koral_environ() (the same snapshot, by its
+    // NULL terminator). Do not take another snapshot: under concurrent set_env
+    // calls two snapshots can have different sizes, and walking one table using
+    // the other's count would read past the end (fixed 2026-12-04). No table
+    // handed out means 0.
     uint64_t count = 0;
     if (tls_envp) {
         while (tls_envp[count]) count++;

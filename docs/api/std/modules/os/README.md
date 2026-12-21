@@ -38,10 +38,12 @@ type mutable WalkDirIterator
 <a id="type-readdirview"></a>
 ### `ReadDirView`
 
-A re-iterable view over the entries of one directory（view 型，`Iterable`：
-每趟 `iterator()` 重开 OS 句柄——句柄单趟、视图多趟）. `read_dir` 建视图
-时已验证可开；其后目录消失则该趟静默为空（对齐 walk 对不可读子树的
-跳过语义）.
+A re-iterable view over the entries of one directory. The view conforms to
+`Iterable`, and each `iterator()` reopens the OS handle: a handle is used for
+one pass, while the view supports many. `read_dir` verifies that the
+directory can be opened when it builds the view; if the directory later
+disappears, that pass is silently empty (matching `walk`'s handling of
+unreadable subtrees).
 
 ```koral
 type ReadDirView
@@ -170,10 +172,12 @@ type sendable FileInfo
 <a id="type-glob"></a>
 ### `Glob`
 
-A compiled shell-style glob pattern（`Regex` 同形三件：`compile`/`matches`/
-`pattern`）：`*` 任意串、`?` 单个 rune（不跨路径分隔符）、`[...]` 字符类、
-`\` 转义。坏模式（未闭 `[`、尾随 `\`）在 `compile` 报 Error。编译一次、
-匹配多次；`glob_paths` 的整树行走走同一引擎。
+A compiled shell-style glob pattern (the same trio as `Regex`:
+`compile`/`matches`/`pattern`). `*` matches any string, `?` one rune (not
+across a path separator), `[...]` a character class, and `\` an escape.
+Malformed patterns (an unclosed `[` or trailing `\`) return an `Error` from
+`compile`. Compile once and match many times; `glob_paths` uses the same
+engine to walk the whole tree.
 
 ```koral
 type Glob
@@ -351,9 +355,10 @@ let create_temp_dir[T: ToPath](dir: T, prefix: String = ""): Result[Path]
 <a id="function-expand_env"></a>
 ### `expand_env`
 
-Expand `$NAME` / `${NAME}` environment references in `s` (Go
-`os.ExpandEnv` / Python `os.path.expandvars` 同位；环境操作住 os 不住
-String). `$$` is a literal `$`, and a `$` that does not start a name
+Expand `$NAME` / `${NAME}` environment references in `s` (the counterpart to
+Go's `os.ExpandEnv` and Python's `os.path.expandvars`;
+environment operations live in `os`, not `String`). `$$` is a literal `$`,
+and a `$` that does not start a name
 stays literal. An undefined variable is an error -- silent empty or
 verbatim expansion is a config footgun.
 
@@ -367,8 +372,8 @@ let expand_env(s: String): Result[String]
 ### `env`
 
 Get environment variable by name (renamed from get_env).
-文本严格族：值不是合法 UTF-8 时视同不可用返回 `None`（与缺席混同）；
-要字节保真走 `env_raw`。
+Strict-text mode: if the value is not valid UTF-8, treat it as unavailable
+and return `None` (the same as absence). Use `env_raw` to preserve bytes.
 
 ```koral
 let env(name: String): Option[String]
@@ -380,7 +385,8 @@ let env(name: String): Option[String]
 ### `env_raw`
 
 Get the environment variable's value as raw bytes.
-字节保真族（raw = 零转换）：`CString` 不声称 UTF-8，值原样进出。
+Byte-preserving mode (`raw` means no conversion): `CString` makes no UTF-8
+claim, and the value passes through unchanged.
 
 ```koral
 let env_raw(name: String): Option[CString]
@@ -414,8 +420,10 @@ let remove_env(name: String): Result[Void]
 ### `env_all_raw`
 
 List all environment entries as raw `NAME=VALUE` byte strings.
-字节保真族（raw = 零转换零解析）：条目是 envp 原形，连 `=` 都不拆——
-非 UTF-8 条目原样保留。`Command` 的子环境合并在字节层走这里。
+Byte-preserving mode (`raw` means no conversion or parsing): entries retain
+their original envp form, without even splitting on `=`; non-UTF-8 entries
+remain unchanged. `Command` merges child environments at the byte level
+through this path.
 
 ```koral
 let env_all_raw(): FrozenList[CString]
@@ -427,8 +435,9 @@ let env_all_raw(): FrozenList[CString]
 ### `env_all`
 
 List all environment variables as key-value pairs.
-文本严格族：条目的键或值不是合法 UTF-8 时直接 panic（`std::env::vars`
-同款——名单叫 all 就要给全，不静默丢条目）；要保真走 `env_all_raw`。
+Strict-text mode: panic if an entry's key or value is not valid UTF-8
+(matching `std::env::vars`: `all` means all, with no silently omitted
+entries). Use `env_all_raw` to preserve bytes.
 
 ```koral
 let env_all(): FrozenList[Pair[String, String]]
@@ -528,8 +537,9 @@ let read_file[T: ToPath](path: T): Result[[]UInt8]
 <a id="function-write_file"></a>
 ### `write_file`
 
-Write bytes to file (binary, overwrite)（content = `[]UInt8` 内容位：
-String 源 `s.as_bytes()`，List 源 `borrow_slice` 借出）。
+Write bytes to a file (binary, overwrite). `content` is a `[]UInt8` content
+view: borrow a `String` source with `s.as_bytes()` or a `List` source with
+`borrow_slice`.
 
 ```koral
 let write_file[T: ToPath](path: T, content: []UInt8 =): Result[Void]
@@ -540,7 +550,7 @@ let write_file[T: ToPath](path: T, content: []UInt8 =): Result[Void]
 <a id="function-append_file"></a>
 ### `append_file`
 
-Append bytes to file (binary)（content = `[]UInt8` 内容位）。
+Append bytes to a file (binary). `content` is a `[]UInt8` content view.
 
 ```koral
 let append_file[T: ToPath](path: T, content: []UInt8 =): Result[Void]
@@ -587,7 +597,7 @@ let append_text_file[T: ToPath](path: T, content: String =): Result[Void]
 ### `copy_file`
 
 Copy file: content plus the source's permission bits (Rust `fs::copy`
-语义). Timestamps do not travel -- `set_file_times` writes those when
+semantics). Timestamps do not travel -- `set_file_times` writes those when
 wanted. Symlinks are followed (content copy).
 
 ```koral
@@ -599,8 +609,8 @@ let copy_file[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void]
 <a id="function-copy_dir"></a>
 ### `copy_dir`
 
-Recursively copy the directory tree at `src` into `to` (Python
-`shutil.copytree` 同位). `to` must not already exist; sub-directories are
+Recursively copy the directory tree at `src` into `to` (the counterpart to
+Python's `shutil.copytree`). `to` must not already exist; sub-directories are
 created, empty ones included; symlinks are followed and copied by
 content.
 
@@ -637,7 +647,7 @@ let rename_path[T1: ToPath, T2: ToPath](src: T1, to: T2 =): Result[Void]
 
 Move `src` to `to`: rename first (atomic on one device); when the rename
 fails (cross-device EXDEV included), fall back to copy + delete (Python
-`shutil.move` 同位). Permission bits travel with the content; timestamps
+`shutil.move` counterpart). Permission bits travel with the content; timestamps
 do not. A failed fallback reports the copy/remove error.
 
 ```koral
@@ -747,9 +757,11 @@ let set_permissions[T: ToPath](path: T, perm: Permission): Result[Void]
 <a id="function-set_file_times"></a>
 ### `set_file_times`
 
-Set both the access and modification times of `path` (Go `os.Chtimes`
-同位). 两个时间都必填——touch 与备份还原都是成对写入，单设场景罕见，
-不值三态。参数名与 `FileInfo.accessed_time()`/`modified_time()` 一字对齐。
+Set both the access and modification times of `path` (the counterpart to Go's
+`os.Chtimes`). Both times are required because touch and backup restoration
+write them as a pair; single-time updates are too rare to justify a
+tri-state API. The parameter names align exactly with
+`FileInfo.accessed_time()`/`modified_time()`.
 
 ```koral
 let set_file_times[T: ToPath](path: T, accessed_time: DateTime =, modified_time: DateTime =): Result[Void]
@@ -1033,7 +1045,8 @@ Iterator conformance yielding the entries of one directory.
 ##### `next`
 
 Return the next entry, skipping "." and "..", or None when the directory is exhausted.
-A null handle（`ReadDirView` 重开失败的空趟）iterates empty.
+A null handle (an empty pass after `ReadDirView` fails to reopen) iterates
+as empty.
 
 ```koral
 next(self): Option[DirEntry]
@@ -1774,6 +1787,26 @@ is_windows(self): Bool
 
 **Related types:** [`Bool`](../../modules/std/README.md#type-bool)
 
+##### `is_macos`
+
+Whether this host is macOS.
+
+```koral
+is_macos(self): Bool
+```
+
+**Related types:** [`Bool`](../../modules/std/README.md#type-bool)
+
+##### `is_linux`
+
+Whether this host is Linux.
+
+```koral
+is_linux(self): Bool
+```
+
+**Related types:** [`Bool`](../../modules/std/README.md#type-bool)
+
 ##### `name`
 
 Return the manifest/build-condition name for this host.
@@ -1862,7 +1895,7 @@ Path inspection and manipulation: components, extensions, joining, and normaliza
 
 ##### `is_empty`
 
-判断路径是否为空
+Return whether the path is empty.
 
 ```koral
 is_empty(self): Bool
@@ -1872,7 +1905,7 @@ is_empty(self): Bool
 
 ##### `is_absolute`
 
-判断是否为绝对路径
+Return whether the path is absolute.
 
 ```koral
 is_absolute(self): Bool
@@ -1882,10 +1915,11 @@ is_absolute(self): Bool
 
 ##### `join`
 
-拼接路径组件，返回新 Path
+Join a path component and return a new `Path`.
 
-永远用 `/` 拼接——这是用户态的规范形，与平台无关。传给操作系统之前由
-运行时的各 syscall 边界负责翻译成平台分隔符。
+Always join with `/`: this is the platform-independent canonical
+user-space form. Before the path reaches the operating system, the
+runtime's syscall boundaries translate it to the platform separator.
 
 ```koral
 join[T: ToPath](self, path: T): Path
@@ -1895,7 +1929,7 @@ join[T: ToPath](self, path: T): Path
 
 ##### `dir_name`
 
-返回父目录路径
+Return the parent directory path.
 
 ```koral
 dir_name(self): Path
@@ -1905,7 +1939,7 @@ dir_name(self): Path
 
 ##### `base_name`
 
-返回最后一个路径组件名称
+Return the name of the final path component.
 
 ```koral
 base_name(self): String
@@ -1915,7 +1949,8 @@ base_name(self): String
 
 ##### `ext_name`
 
-返回文件扩展名（包含点号，如 ".txt"；无扩展名返回空字符串）
+Return the file extension, including the dot (for example, ".txt");
+return an empty string when there is no extension.
 
 ```koral
 ext_name(self): String
@@ -1925,7 +1960,8 @@ ext_name(self): String
 
 ##### `stem_name`
 
-返回文件名去掉扩展名后的部分（如 "file.txt" → "file"，"archive.tar.gz" → "archive.tar"）
+Return the filename without its extension (for example, "file.txt" ->
+"file", or "archive.tar.gz" -> "archive.tar").
 
 ```koral
 stem_name(self): String
@@ -1935,7 +1971,7 @@ stem_name(self): String
 
 ##### `with_ext_name`
 
-返回替换了扩展名的新 Path
+Return a new `Path` with the extension replaced.
 
 ```koral
 with_ext_name(self, ext: String): Path
@@ -1945,7 +1981,7 @@ with_ext_name(self, ext: String): Path
 
 ##### `with_base_name`
 
-返回替换了最后一个组件名称的新 Path
+Return a new `Path` with the final component name replaced.
 
 ```koral
 with_base_name(self, name: String): Path
@@ -1955,14 +1991,18 @@ with_base_name(self, name: String): Path
 
 ##### `normalize`
 
-规范化路径：统一为 `/` 分隔符，并解析 `.` 与 `..` 组件。
+Normalize the path to `/` separators and resolve `.` and `..` components.
 
-这是用户态的规范形，平台无关。传给操作系统之前由运行时各 syscall 边界
-负责翻译成平台分隔符，所以这里刻意不翻成 `\`。
+This is the platform-independent canonical user-space form. Before the
+path reaches the operating system, the runtime's syscall boundaries
+translate it to platform separators, so it is deliberately not converted
+to `\` here.
 
-语义：根前缀（`/`、`//`、`X:/`）原样保留；`.` 丢弃；`..` 弹出一个普通
-组件——相对路径无组件可弹时保留（没有东西可抵消），绝对路径则直接抵消
-根而丢弃；非根路径的尾部分隔符丢弃（`"a/b/"` → `"a/b"`）。
+Semantics: root prefixes (`/`, `//`, and `X:/`) are preserved; `.` is
+discarded; `..` pops a normal component. In a relative path with no
+component to pop, `..` is retained because there is nothing to cancel.
+In an absolute path it cancels the root and is discarded. Trailing
+separators are removed from non-root paths (`"a/b/"` -> `"a/b"`).
 
 ```koral
 normalize(self): Path
@@ -1972,7 +2012,7 @@ normalize(self): Path
 
 ##### `components`
 
-将路径拆分为组件列表
+Split the path into a list of components.
 
 ```koral
 components(self): List[String]
@@ -1982,7 +2022,7 @@ components(self): List[String]
 
 ##### `starts_with`
 
-判断路径是否以指定前缀开头（按组件匹配）
+Return whether the path starts with the specified prefix, matching by component.
 
 ```koral
 starts_with(self, prefix: Path): Bool
@@ -1992,7 +2032,7 @@ starts_with(self, prefix: Path): Bool
 
 ##### `ends_with`
 
-判断路径是否以指定后缀结尾（按组件匹配）
+Return whether the path ends with the specified suffix, matching by component.
 
 ```koral
 ends_with(self, suffix: Path): Bool
@@ -2002,10 +2042,11 @@ ends_with(self, suffix: Path): Bool
 
 ##### `relative_to`
 
-计算相对于 base 的相对路径
+Calculate the path relative to `base`.
 
-双方必须同为绝对或同为相对；绝对路径还必须共享同一个根
-（POSIX 根、`C:/` 盘符根或 UNC 根），否则报错而不是给出错误的相对路径。
+Both paths must be absolute or both relative. Absolute paths must also
+share a root (a POSIX root, a `C:/` drive root, or a UNC root);
+otherwise this returns an error instead of an invalid relative path.
 
 ```koral
 relative_to[T: ToPath](self, base: T): Result[Path]

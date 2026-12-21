@@ -955,6 +955,7 @@ let crypto_digest_vectors_and_finalization(t: Test): Result[Void] = {
     #expect(
         sha1_empty.to_hex() == "da39a3ee5e6b4b0d3255bfef95601890afd80709",
     ) or return;
+    #expect(sha1_empty.algorithm() == "SHA-1") or return;
     #expect(sha1_empty.size() == 20) or return;
     #expect(sha1_empty.to_hex() == Sha1.digest("".as_bytes()).to_hex()) or return;
     #expect(
@@ -986,6 +987,7 @@ let crypto_digest_vectors_and_finalization(t: Test): Result[Void] = {
     #expect(output[20] == UInt8(255)) or return;
 
     #expect(Sha256.digest("".as_bytes()).size() == 32) or return;
+    #expect(Sha256.digest("".as_bytes()).algorithm() == "SHA-256") or return;
     #expect(
         Sha256.digest("".as_bytes()).to_hex()
             == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -1113,27 +1115,32 @@ let crypto_hmac_vectors(t: Test): Result[Void] = {
         state.finish().to_hex()
             == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
     ) or return;
+    #expect(
+        Sha256.hmac("key".as_bytes(), message = "".as_bytes()).algorithm()
+            == "HMAC-SHA-256",
+    ) or return;
     return pass();
 };
 
 #test()
 let crypto_digest_equality(t: Test): Result[Void] = {
     let _ = t;
+    let same_empty = Sha256.digest("".as_bytes()) == Sha256.digest("".as_bytes());
+    let same_bytes = Sha256.digest("same bytes".as_bytes())
+        == Sha256.digest("same bytes".as_bytes());
+    let different_bytes = Sha256.digest("same bytes".as_bytes())
+        != Sha256.digest("same bytex".as_bytes());
+    let different_lengths = Sha256.digest("short".as_bytes())
+        != Sha256.digest("shorter".as_bytes());
+    #expect(same_empty) or return;
+    #expect(same_bytes) or return;
+    #expect(different_bytes) or return;
+    #expect(different_lengths) or return;
     #expect(
-        Sha256.digest("".as_bytes()).to_hex()
-            == Sha256.digest("".as_bytes()).to_hex(),
+        constant_time_equal("same".as_bytes(), "same".as_bytes()),
     ) or return;
     #expect(
-        Sha256.digest("same bytes".as_bytes()).to_hex()
-            == Sha256.digest("same bytes".as_bytes()).to_hex(),
-    ) or return;
-    #expect(
-        Sha256.digest("same bytes".as_bytes()).to_hex()
-            != Sha256.digest("same bytex".as_bytes()).to_hex(),
-    ) or return;
-    #expect(
-        Sha256.digest("short".as_bytes()).to_hex()
-            != Sha256.digest("shorter".as_bytes()).to_hex(),
+        not constant_time_equal("same".as_bytes(), "diff".as_bytes()),
     ) or return;
     return pass();
 };

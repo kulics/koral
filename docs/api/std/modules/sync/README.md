@@ -11,8 +11,8 @@
 <a id="type-atomicbool"></a>
 ### `AtomicBool`
 
-原子布尔，用于标志位和开关
-所有操作使用顺序一致性内存序
+Atomic boolean for flags and switches.
+Every operation uses sequentially consistent memory ordering.
 Sendable contract: self-synchronized -- every operation is one atomic
 FFI step (seq_cst), interior mutation bypasses object locks by design.
 
@@ -23,8 +23,9 @@ type unsafe sendable mutable AtomicBool
 <a id="type-atomicint"></a>
 ### `AtomicInt`
 
-原子有符号整数（Int，平台相关宽度），支持无锁的原子读写和 CAS 操作
-所有操作使用顺序一致性内存序
+Atomic signed integer (`Int`, platform-dependent width) supporting lock-free
+atomic reads, writes, and CAS operations.
+Every operation uses sequentially consistent memory ordering.
 
 ```koral
 type unsafe sendable mutable AtomicInt
@@ -33,8 +34,9 @@ type unsafe sendable mutable AtomicInt
 <a id="type-atomicuint"></a>
 ### `AtomicUInt`
 
-原子无符号整数（UInt，平台相关宽度），支持无锁的原子读写和 CAS 操作
-所有操作使用顺序一致性内存序
+Atomic unsigned integer (`UInt`, platform-dependent width) supporting
+lock-free atomic reads, writes, and CAS operations.
+Every operation uses sequentially consistent memory ordering.
 
 ```koral
 type unsafe sendable mutable AtomicUInt
@@ -185,12 +187,14 @@ type unsafe sendable mutable SharedMutexCondvar
 <a id="function-make_channel"></a>
 ### `make_channel`
 
-类型安全的消息传递通道工厂。
-返回 (SendChannel, RecvChannel) 对，避免统一 Channel 类型带来的误用。
-通道是有界的：队列达到 `capacity` 时 send() 阻塞。
-capacity 为 0 时是无缓冲的会合通道（rendezvous）：send() 阻塞到某个
-接收方取走该消息才返回，用于严格的交接与同步场景。
-capacity 为负时 panic。
+Type-safe message-passing channel factory.
+Returns a `(SendChannel, RecvChannel)` pair, avoiding misuse caused by a
+unified `Channel` type.
+The channel is bounded: `send()` blocks when the queue reaches `capacity`.
+When `capacity` is 0, it is an unbuffered rendezvous channel: `send()`
+returns only after a receiver takes the message, for strict handoff and
+synchronization scenarios.
+A negative `capacity` panics.
 
 ```koral
 let make_channel[T: sendable](capacity: Int): Pair[SendChannel[T], RecvChannel[T]]
@@ -634,7 +638,7 @@ combiner that runs and dies on the CALLER's thread (every retry too),
 is never stored in shared state, and its result is `T`, already
 sendable-constrained. Cross-thread sharing of the closure itself is
 caught at the four crossing points (spawn capture, shared field,
-global, channel), never here (concurrency-design.md §跨界检查).
+global, channel), never here (concurrency-design.md §Cross-Boundary Checks).
 
 ```koral
 update_and_get(self, f: (T) -> T): T
@@ -661,7 +665,8 @@ Atomically replace the value with `desired` when it currently equals
 value equality, not pointer identity. The old value is released after
 the unlock.
 
-Contract (L2, concurrency-design.md §同步语义五级分层): the `Eq` runs
+Contract (L2, concurrency-design.md §Five-Level Synchronization
+Semantics): the `Eq` runs
 inside the cell's lock -- that is within the single-step scope -- so
 `Eq` must be a pure function: no side effects, no locks, no callbacks.
 The contract is documented only, not checked at runtime.
@@ -705,8 +710,9 @@ Sends values, blocking for space or returning without blocking.
 
 ##### `send`
 
-发送消息（阻塞，直到有空间或通道关闭）
-容量为 0 的会合通道上，send 阻塞到某个接收方取走该消息才返回。
+Send a message, blocking until space is available or the channel closes.
+On a rendezvous channel with capacity 0, `send` blocks until a receiver
+takes the message.
 
 ```koral
 send(self, value: T): Result[Void]
@@ -716,12 +722,18 @@ send(self, value: T): Result[Void]
 
 ##### `try_send`
 
-尝试发送，至多等待 `timeout`（缺省 0ms = 非阻塞轮询）。
-动作面命名法：`try_` 动词 + `timeout =` 标签（配置面才是 `*_timeout`
-名词）。`try_` 语义 = 操作可能不发生：通道接受该值返回 Ok(true)；等到
-限未获接受返回 Ok(false)（值未投递，不留残值）——「未发生」不是错误；
-通道关闭返回 Error。容量为 0 的会合通道上，接受即已交接给停泊的接收方。
-跨多次等待的总时长由调用方的截止时刻控制（`MonoTime`），每次等待用余量。
+Try to send, waiting for at most `timeout` (default `0ms` means a
+nonblocking poll).
+Operation-surface naming: the `try_` verb plus the `timeout =` label
+(only the configuration surface uses the `*_timeout` noun). `try_` means
+the operation may not happen: return `Ok(true)` when the channel accepts
+the value; return `Ok(false)` when it is not accepted by the deadline
+(the value is not delivered and no residual remains). "Did not happen"
+is not an error; a closed channel returns `Error`. On a rendezvous
+channel with capacity 0, acceptance means the value has already been
+handed to a parked receiver. Across multiple waits, the caller's
+deadline (`MonoTime`) controls total elapsed time, and each wait uses the
+remaining time.
 
 ```koral
 try_send(self, value: T, timeout: Duration = 0ms): Result[Bool]
@@ -742,7 +754,7 @@ Receives values, blocking for a message or returning without blocking.
 
 ##### `recv`
 
-接收消息（阻塞，直到有消息或通道关闭）
+Receive a message, blocking until one is available or the channel closes.
 
 ```koral
 recv(self): Result[T]
@@ -752,11 +764,15 @@ recv(self): Result[T]
 
 ##### `try_recv`
 
-尝试接收，至多等待 `timeout`（缺省 0ms = 非阻塞轮询）。
-动作面命名法：`try_` 动词 + `timeout =` 标签（配置面才是 `*_timeout`
-名词）。`try_` 语义 = 操作可能不发生：取到值返回 Ok(Some(v))；等到限
-未取到返回 Ok(None)——「未发生」不是错误；通道关闭返回 Error。
-跨多次等待的总时长由调用方的截止时刻控制（`MonoTime`），每次等待用余量。
+Try to receive, waiting for at most `timeout` (default `0ms` means a
+nonblocking poll).
+Operation-surface naming: the `try_` verb plus the `timeout =` label
+(only the configuration surface uses the `*_timeout` noun). `try_` means
+the operation may not happen: return `Ok(Some(v))` when a value is
+received; return `Ok(None)` when no value is received by the deadline.
+"Did not happen" is not an error; a closed channel returns `Error`.
+Across multiple waits, the caller's deadline (`MonoTime`) controls total
+elapsed time, and each wait uses the remaining time.
 
 ```koral
 try_recv(self, timeout: Duration = 0ms): Result[Option[T]]
@@ -788,8 +804,9 @@ The linearizable operations of a `ConcurrentDeque`.
 
 ##### `new`
 
-创建空并发 deque，`capacity` = 预留元素数（缺省 0 = 不分配环形
-缓冲，首次使用时再分配）。负数 panic。
+Create an empty concurrent deque. `capacity` is the number of elements
+to reserve (default 0 means no ring buffer is allocated until first
+use). A negative value panics.
 
 ```koral
 new(capacity: Int = 0): ConcurrentDeque[T]
@@ -926,8 +943,9 @@ The linearizable operations of a `ConcurrentDict`.
 
 ##### `new`
 
-创建空并发 dict，`capacity` = 预留条目数（缺省 0 = 不分配槽数组）。
-负数 panic。
+Create an empty concurrent dict. `capacity` is the number of entries to
+reserve (default 0 means no slot array is allocated). A negative value
+panics.
 
 ```koral
 new(capacity: Int = 0): ConcurrentDict[K, V]
@@ -1060,7 +1078,7 @@ is never stored in shared state, and its result is `Option[V]`, already
 sendable-constrained (`V: sendable`). Cross-thread sharing of the
 closure itself is caught at the four crossing points (spawn capture,
 shared field, global, channel), never here (concurrency-design.md
-§跨界检查).
+§Cross-Boundary Checks).
 
 ```koral
 update_and_get(self, key: K, f: (Option[V]) -> Option[V]): Option[V]
@@ -1115,8 +1133,9 @@ The linearizable operations of a `ConcurrentSet`.
 
 ##### `new`
 
-创建空并发 set，`capacity` = 预留元素数（缺省 0 = 不分配槽数组）。
-负数 panic。
+Create an empty concurrent set. `capacity` is the number of elements to
+reserve (default 0 means no slot array is allocated). A negative value
+panics.
 
 ```koral
 new(capacity: Int = 0): ConcurrentSet[T]
@@ -1346,7 +1365,7 @@ Locks and unlocks the mutex and creates its condition variables.
 
 ##### `new`
 
-创建互斥锁
+Create a mutex.
 
 ```koral
 new(): Mutex
@@ -1356,8 +1375,9 @@ new(): Mutex
 
 ##### `lock`
 
-获取锁（阻塞直到成功）
-锁不可重入：已持有锁的线程再次调用 lock() 会死锁（底层是非递归锁）
+Acquire the lock, blocking until successful.
+The lock is not reentrant: a thread that already holds it deadlocks if it
+calls `lock()` again (the underlying lock is non-recursive).
 
 ```koral
 lock(self): Void
@@ -1367,7 +1387,8 @@ lock(self): Void
 
 ##### `try_lock`
 
-尝试获取锁（非阻塞），成功返回 true，锁被占用返回 false
+Try to acquire the lock without blocking; return `true` on success and
+`false` when it is already held.
 
 ```koral
 try_lock(self): Bool
@@ -1377,7 +1398,7 @@ try_lock(self): Bool
 
 ##### `unlock`
 
-释放锁
+Release the lock.
 
 ```koral
 unlock(self): Void
@@ -1387,7 +1408,7 @@ unlock(self): Void
 
 ##### `new_condvar`
 
-创建绑定到此互斥锁的条件变量
+Create a condition variable bound to this mutex.
 
 ```koral
 new_condvar(self): MutexCondvar
@@ -1418,10 +1439,13 @@ Waits for and sends notifications while holding the bound mutex.
 
 ##### `wait`
 
-释放绑定的 Mutex 并等待通知，被唤醒后重新获取 Mutex
-调用前必须持有绑定的 Mutex，否则行为未定义
-返回前重新获取的仍是同一把非递归锁：等待期间不要再以其它途径持有它
-注意：必须在 while 循环中检查条件谓词（防止虚假唤醒）
+Release the bound `Mutex` and wait for a notification, then reacquire
+the `Mutex` after waking.
+The caller must hold the bound `Mutex`; otherwise behavior is undefined.
+The non-recursive lock reacquired before returning is the same lock; do
+not hold it through another path while waiting.
+Check the condition predicate in a `while` loop to handle spurious
+wakeups.
 
 ```koral
 wait(self): Result[Void]
@@ -1431,12 +1455,17 @@ wait(self): Result[Void]
 
 ##### `try_wait`
 
-释放绑定的 Mutex 并等待通知，至多 `timeout`，被唤醒后重新获取 Mutex。
-动作面命名法：`try_` 动词 + `timeout =` 必填标签（配置面才是 `*_timeout`
-名词）。`try_` 语义 = 操作可能不发生：返回 true = 超时前被唤醒（含虚假
-唤醒，条件谓词必须在 while 循环里自查）；false = 到限未醒。零/负界不
-释放锁、不等待，恒报 false。跨多次等待的累计预算由调用方用自己的截止
-时刻计算（`MonoTime`），返回值只回答「醒没醒」。
+Release the bound `Mutex` and wait for a notification for at most
+`timeout`, then reacquire the `Mutex` after waking.
+Operation-surface naming: the `try_` verb plus the required `timeout =`
+label (only the configuration surface uses the `*_timeout` noun).
+`try_` means the operation may not happen: `true` means it woke before
+the timeout (including a spurious wakeup, so check the condition
+predicate in a `while` loop); `false` means it did not wake by the
+deadline. A zero or negative limit does not release the lock or wait and
+always returns `false`. Across multiple waits, the caller computes the
+cumulative budget with its own deadline (`MonoTime`); the return value
+answers only whether it woke.
 
 ```koral
 try_wait(self, timeout: Duration =): Result[Bool]
@@ -1446,7 +1475,7 @@ try_wait(self, timeout: Duration =): Result[Bool]
 
 ##### `notify`
 
-唤醒一个等待中的线程
+Wake one waiting thread.
 
 ```koral
 notify(self): Void
@@ -1456,7 +1485,7 @@ notify(self): Void
 
 ##### `notify_all`
 
-唤醒所有等待中的线程
+Wake all waiting threads.
 
 ```koral
 notify_all(self): Void
@@ -1540,7 +1569,7 @@ Acquires and releases exclusive and shared locks and creates condition variables
 
 ##### `new`
 
-创建共享互斥锁
+Create a shared mutex.
 
 ```koral
 new(): SharedMutex
@@ -1550,7 +1579,8 @@ new(): SharedMutex
 
 ##### `lock`
 
-获取独占锁（阻塞直到所有共享锁和独占锁都释放）
+Acquire the exclusive lock, blocking until every shared and exclusive
+lock has been released.
 
 ```koral
 lock(self): Void
@@ -1560,7 +1590,7 @@ lock(self): Void
 
 ##### `unlock`
 
-释放独占锁
+Release the exclusive lock.
 
 ```koral
 unlock(self): Void
@@ -1570,7 +1600,8 @@ unlock(self): Void
 
 ##### `try_lock`
 
-尝试获取独占锁（非阻塞），成功返回 true
+Try to acquire the exclusive lock without blocking; return `true` on
+success.
 
 ```koral
 try_lock(self): Bool
@@ -1580,7 +1611,8 @@ try_lock(self): Bool
 
 ##### `lock_shared`
 
-获取共享锁（阻塞直到成功，多个线程可并发持有共享锁）
+Acquire the shared lock, blocking until successful; multiple threads
+may hold shared locks concurrently.
 
 ```koral
 lock_shared(self): Void
@@ -1590,7 +1622,7 @@ lock_shared(self): Void
 
 ##### `unlock_shared`
 
-释放共享锁
+Release the shared lock.
 
 ```koral
 unlock_shared(self): Void
@@ -1600,7 +1632,8 @@ unlock_shared(self): Void
 
 ##### `try_lock_shared`
 
-尝试获取共享锁（非阻塞），成功返回 true
+Try to acquire the shared lock without blocking; return `true` on
+success.
 
 ```koral
 try_lock_shared(self): Bool
@@ -1610,7 +1643,7 @@ try_lock_shared(self): Bool
 
 ##### `new_condvar`
 
-创建绑定到此共享互斥锁独占模式的条件变量
+Create a condition variable bound to this shared mutex's exclusive mode.
 
 ```koral
 new_condvar(self): SharedMutexCondvar
@@ -1641,9 +1674,12 @@ Waits for and sends notifications while holding the bound exclusive lock.
 
 ##### `wait`
 
-释放绑定的独占锁并等待通知，被唤醒后重新获取独占锁
-调用前必须持有绑定的独占锁，否则行为未定义
-注意：必须在 while 循环中检查条件谓词（防止虚假唤醒）
+Release the bound exclusive lock and wait for a notification, then
+reacquire the exclusive lock after waking.
+The caller must hold the bound exclusive lock; otherwise behavior is
+undefined.
+Check the condition predicate in a `while` loop to handle spurious
+wakeups.
 
 ```koral
 wait(self): Result[Void]
@@ -1653,12 +1689,17 @@ wait(self): Result[Void]
 
 ##### `try_wait`
 
-释放绑定的独占锁并等待通知，至多 `timeout`，被唤醒后重新获取独占锁。
-动作面命名法：`try_` 动词 + `timeout =` 必填标签（配置面才是 `*_timeout`
-名词）。`try_` 语义 = 操作可能不发生：返回 true = 超时前被唤醒（含虚假
-唤醒，条件谓词必须在 while 循环里自查）；false = 到限未醒。零/负界不
-释放锁、不等待，恒报 false。跨多次等待的累计预算由调用方用自己的截止
-时刻计算（`MonoTime`），返回值只回答「醒没醒」。
+Release the bound exclusive lock and wait for a notification for at most
+`timeout`, then reacquire the exclusive lock after waking.
+Operation-surface naming: the `try_` verb plus the required `timeout =`
+label (only the configuration surface uses the `*_timeout` noun).
+`try_` means the operation may not happen: `true` means it woke before
+the timeout (including a spurious wakeup, so check the condition
+predicate in a `while` loop); `false` means it did not wake by the
+deadline. A zero or negative limit does not release the lock or wait and
+always returns `false`. Across multiple waits, the caller computes the
+cumulative budget with its own deadline (`MonoTime`); the return value
+answers only whether it woke.
 
 ```koral
 try_wait(self, timeout: Duration =): Result[Bool]
@@ -1668,7 +1709,7 @@ try_wait(self, timeout: Duration =): Result[Bool]
 
 ##### `notify`
 
-唤醒一个等待中的线程
+Wake one waiting thread.
 
 ```koral
 notify(self): Void
@@ -1678,7 +1719,7 @@ notify(self): Void
 
 ##### `notify_all`
 
-唤醒所有等待中的线程
+Wake all waiting threads.
 
 ```koral
 notify_all(self): Void

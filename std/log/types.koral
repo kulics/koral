@@ -18,6 +18,8 @@ public type sendable LogValue {
     UInt(value: UInt64),
     Float(value: Float64),
     Bool(value: Bool),
+    /// A nested immutable group of structured fields.
+    Group(fields: FrozenDict[String, LogValue]),
     Null(),
 };
 
@@ -90,16 +92,17 @@ protected let append_log_value(out: StringBuilder, value: LogValue): Void = when
         out.push_string(if number.is_finite() then number.to_string() else "null");
     },
     .Bool(flag) then out.push_string(if flag then "true" else "false"),
+    .Group(fields) then append_log_fields(out, fields),
     .Null() then out.push_string("null"),
 };
 
-protected let encode_log_record(record: LogRecord): String = {
-    let out = StringBuilder.new();
-    out.push_string("{\"event\":");
-    append_json_string(out, record.event);
-    out.push_string(",\"fields\":{");
+protected let append_log_fields(
+    out: StringBuilder,
+    fields: FrozenDict[String, LogValue],
+): Void = {
+    out.push_byte('{');
     let keys = List[String].new();
-    for entry in record.fields then {
+    for entry in fields then {
         keys.push(entry.first);
     };
     keys.sort();
@@ -110,9 +113,18 @@ protected let encode_log_record(record: LogRecord): String = {
         let key = keys[index];
         append_json_string(out, key);
         out.push_byte(':');
-        append_log_value(out, record.fields[key]);
+        append_log_value(out, fields[key]);
     };
-    out.push_string("},\"level\":");
+    out.push_byte('}');
+};
+
+protected let encode_log_record(record: LogRecord): String = {
+    let out = StringBuilder.new();
+    out.push_string("{\"event\":");
+    append_json_string(out, record.event);
+    out.push_string(",\"fields\":");
+    append_log_fields(out, record.fields);
+    out.push_string(",\"level\":");
     append_json_string(out, log_level_name(record.level));
     out.push_string(",\"timestamp\":");
     append_json_string(out, record.timestamp.to_string());

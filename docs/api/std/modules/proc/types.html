@@ -442,7 +442,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>with_timeout(self, timeout: Option[Duration]): Command</span></summary>
-                        <p class="api-doc">为 <code>run</code> / <code>run_output</code> 设超时（位置参数 <code>timeout: Option[Duration]</code>：<code>Some</code> 设限时、<code>None</code> 清除）。到限先杀根进程 （SIGKILL；**孙进程不杀**——超时杀只作用于直接子进程，孙进程的 生命周期归其父），读管道给宽限期（内部固定 1s），到点关闭读端， 返回类型化的 <code>RunErrorKind.Timeout</code>（消息 &quot;timeout: &lt;program&gt;&quot;）。</p>
+                        <p class="api-doc">Set the timeout for <code>run</code> / <code>run_output</code> with the positional parameter <code>timeout: Option[Duration]</code>: <code>Some</code> sets a deadline and <code>None</code> clears it. At the deadline, kill the root process (SIGKILL; **grandchildren are not killed**, so timeout killing affects only the direct child and the grandchildren&#39;s lifetime remains with their parent), allow a grace period for pipe reads (fixed internally at 1s), then close the read end and return typed <code>RunErrorKind.Timeout</code> (<code>&quot;timeout: &lt;program&gt;&quot;</code>).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-option"><code>Option</code></a>
@@ -469,7 +469,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>arguments(self): List[String]</span></summary>
-                        <p class="api-doc">The argument list（拷贝出口：托管列表别名不外泄，改返回值不影响本命令）.</p>
+                        <p class="api-doc">The argument list (a copied export: the managed list&#39;s alias is not exposed, so changing the result does not affect this command).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-list"><code>List</code></a>
@@ -546,7 +546,7 @@
             <details class="api-item top-level-item" id="type-commandoutput" open>
                 <summary class="signature-title"><span>type sendable CommandOutput ( … )</span> <a class="permalink" href="#type-commandoutput" aria-label="Permalink">¶</a></summary>
                 <div class="item-body">
-                <p class="api-doc">Synchronous command execution result containing exit status and captured output. 子进程输出是任意字节（不保证 UTF-8）：<code>stdout</code> / <code>stderr</code> 是 原始字节（<code>FrozenList[UInt8]</code>——不可变快照，保住 <code>CommandOutput</code> 的 sendable），文本语义由调用方决定——受检走 <code>String.from_bytes</code>，不失败 走 <code>String.from_bytes_lossy</code> 或 <code>stdout_text_lossy</code> / <code>stderr_text_lossy</code> 视图。</p>
+                <p class="api-doc">Synchronous command execution result containing exit status and captured output. Child-process output is arbitrary bytes (not guaranteed to be UTF-8): <code>stdout</code> / <code>stderr</code> are raw bytes (<code>FrozenList[UInt8]</code>, an immutable snapshot that keeps <code>CommandOutput</code> sendable). The caller chooses the text semantics: use <code>String.from_bytes</code> for checked conversion or <code>String.from_bytes_lossy</code>, <code>stdout_text_lossy</code>, or <code>stderr_text_lossy</code> for non-failing conversion views.</p>
                 <div class="type-details">
                     <h4>Fields <span class="count">3</span></h4>
                     <article class="detail-item">
@@ -610,7 +610,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>stdout_text_lossy(self): String</span></summary>
-                        <p class="api-doc">stdout 的 lossy 文本视图（每个最大非法子序列替换为 U+FFFD）。</p>
+                        <p class="api-doc">Lossy text view of stdout (each maximal invalid subsequence is replaced with U+FFFD).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-string"><code>String</code></a>
@@ -618,7 +618,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>stderr_text_lossy(self): String</span></summary>
-                        <p class="api-doc">stderr 的 lossy 文本视图（每个最大非法子序列替换为 U+FFFD）。</p>
+                        <p class="api-doc">Lossy text view of stderr (each maximal invalid subsequence is replaced with U+FFFD).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-string"><code>String</code></a>
@@ -911,7 +911,7 @@
             <details class="api-item top-level-item" id="type-process" open>
                 <summary class="signature-title"><span>type unsafe sendable mutable Process</span> <a class="permalink" href="#type-process" aria-label="Permalink">¶</a></summary>
                 <div class="item-body">
-                <p class="api-doc">Child process handle providing wait, pipe access, and lifecycle management. Sendable contract: CROSS-THREAD SHARED — <code>wait</code>/<code>kill</code> from another thread is idiomatic (a watchdog reaps while the spawner continues). The handle synchronizes its own state: wait/try_wait/pipe takes are safe to call concurrently; wait is idempotent (every caller observes the same exit status, exactly one reap) and pipe takes are single-shot. 释放（<code>detach</code>/ drop）与 wait 竞争时释放胜出：wait/try_wait 报 <code>process already detached</code>，kill/terminate 幂等 Ok。</p>
+                <p class="api-doc">Child process handle providing wait, pipe access, and lifecycle management. Sendable contract: CROSS-THREAD SHARED — <code>wait</code>/<code>kill</code> from another thread is idiomatic (a watchdog reaps while the spawner continues). The handle synchronizes its own state: wait/try_wait/pipe takes are safe to call concurrently; wait is idempotent (every caller observes the same exit status, exactly one reap) and pipe takes are single-shot. If release (<code>detach</code>/drop) races with wait, release wins: wait/try_wait report <code>process already detached</code>, while kill/terminate return idempotent Ok.</p>
                 <div class="relations">
                     <h4>Inherent methods</h4>
                     <details class="given-block" open>
@@ -942,7 +942,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>kill(self): Result[Void]</span></summary>
-                        <p class="api-doc">Force-kill the child (SIGKILL). 只杀根进程——孙进程不杀（与 <code>Command.set_timeout</code> 的到期杀同语义，文档见 <code>set_timeout</code>）。 两段式保护：在锁下先看 <code>waited</code>/<code>detached</code>，已回收或已交出就直接 Ok（pid 此刻可能已被系统复用，绝不再发信号）；未回收的子进程已退出 时同样是 Ok（Windows 走句柄表里的句柄，对已退出进程的终止即成功）。</p>
+                        <p class="api-doc">Force-kill the child (SIGKILL). This kills only the root process, not grandchildren, matching the deadline behavior of <code>Command.set_timeout</code> (see its <code>set_timeout</code> documentation). A two-stage guard first checks <code>waited</code>/<code>detached</code> under the lock and returns Ok immediately if the child was already reaped or handed off (the pid may already have been reused, so no signal is ever sent). An unreaped child that has already exited also returns Ok (Windows uses the handle-table entry, and terminating an exited process succeeds).</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-result"><code>Result</code></a>
@@ -951,7 +951,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>send_signal(self, signal: Signal): Result[Void]</span></summary>
-                        <p class="api-doc">Send <code>signal</code> to this child (the root process). <code>kill</code>/<code>terminate</code> stay as the SIGKILL/SIGTERM faces; this is the general form. 已回收 或已交出的句柄直接 Ok（同 kill 的两段式保护）。</p>
+                        <p class="api-doc">Send <code>signal</code> to this child (the root process). <code>kill</code>/<code>terminate</code> stay as the SIGKILL/SIGTERM faces; this is the general form. A reaped or handed-off handle returns Ok immediately, using kill&#39;s two-stage guard.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/proc/types.html#type-signal"><code>Signal</code></a>
@@ -961,7 +961,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>send_signal_group(self, signal: Signal): Result[Void]</span></summary>
-                        <p class="api-doc">Send <code>signal</code> to the process group this child leads (Unix <code>killpg</code> on the child&#39;s pgid). The child must BE a group leader -- a plain spawn shares the caller&#39;s group, and this call refuses to signal the caller&#39;s own group (<code>setsid</code>-style children, or a job-control shell wrapping the command, make the child a leader). 已回收或已交出的 句柄直接 Ok。</p>
+                        <p class="api-doc">Send <code>signal</code> to the process group this child leads (Unix <code>killpg</code> on the child&#39;s pgid). The child must BE a group leader -- a plain spawn shares the caller&#39;s group, and this call refuses to signal the caller&#39;s own group (<code>setsid</code>-style children, or a job-control shell wrapping the command, make the child a leader). A reaped or handed-off handle returns Ok immediately.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/proc/types.html#type-signal"><code>Signal</code></a>
@@ -971,7 +971,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>terminate(self): Result[Void]</span></summary>
-                        <p class="api-doc">Gracefully terminate the child (SIGTERM; Windows: TerminateProcess). 只作用于根进程。同 <code>kill</code> 的两段式保护：已回收或已交出直接 Ok。</p>
+                        <p class="api-doc">Gracefully terminate the child (SIGTERM; Windows: TerminateProcess). Affects only the root process. It uses the same two-stage guard as <code>kill</code>: a reaped or handed-off child returns Ok immediately.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-result"><code>Result</code></a>
@@ -980,7 +980,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>detach(self): Void</span></summary>
-                        <p class="api-doc">Detach: release this handle&#39;s claims (un-taken pipes close now) and stop tracking the child -- the drop of the handle runs the same action. 没回收过的子进程交给后台回收者：POSIX 起线程 <code>waitpid</code> 收尸 （不留僵尸），Windows 关掉句柄表里的句柄（进程对象由系统回收）。 释放后本句柄的 wait/try_wait 报 <code>process already detached</code>，kill/ terminate 直接 Ok。收口后再 detach 是幂等无操作（管道照关、已收的 状态照读）——同 <code>Thread.detach</code> 的「wait 之后是 no-op」。</p>
+                        <p class="api-doc">Detach: release this handle&#39;s claims (un-taken pipes close now) and stop tracking the child -- the drop of the handle runs the same action. An unreaped child is handed to a background reaper: POSIX starts a thread to call <code>waitpid</code> (leaving no zombie), while Windows closes the handle-table entry (the system reclaims the process object). After release, wait/try_wait on this handle report <code>process already detached</code>, while kill/terminate return Ok immediately. Detaching again after completion is an idempotent no-op (pipes are still closed and the recorded status remains readable), matching <code>Thread.detach</code>&#39;s &quot;no-op after wait.&quot;</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <code>Void</code>
@@ -988,7 +988,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>wait(self): Result[ExitStatus]</span></summary>
-                        <p class="api-doc">Block until the child process exits, returning its exit status. Idempotent and thread-safe: any number of threads may call wait() concurrently and every caller observes the same exit status. Detached handles error out（同 <code>Thread.wait</code> 契约：detach 后不可再收口）。 两段式（先 pidfd/kqueue/proc-handle readiness 再加锁回收）：第一段 进入本组 poller 等待进程退出但**不消费**等待记录——所有等待者同刻 醒来；第二段在锁下做真回收（首个见到未回收的调用方），其余读记录。 释放后的句柄（<code>detach</code>/drop）报 <code>process already detached</code>：回收已 归后台回收者，本句柄不再有可读的退出记录。</p>
+                        <p class="api-doc">Block until the child process exits, returning its exit status. Idempotent and thread-safe: any number of threads may call wait() concurrently and every caller observes the same exit status. Detached handles error out (matching the <code>Thread.wait</code> contract: a detached handle cannot be joined). The two phases first wait for pidfd/kqueue/proc-handle readiness, then reap under the lock. Phase one enters this group&#39;s poller and waits for process exit **without consuming** the wait record, so all waiters wake together. Phase two performs the real reap under the lock (the first caller to observe an unreaped child), while the others read the record. A released handle (<code>detach</code>/drop) reports <code>process already detached</code>: reaping has moved to the background reaper, and this handle has no readable exit record.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-result"><code>Result</code></a>
@@ -1006,7 +1006,7 @@
                     </details>
                     <details class="method-item">
                         <summary class="signature-title"><span>try_wait(self, timeout: Duration = 0ms): Result[Option[ExitStatus]]</span></summary>
-                        <p class="api-doc">Non-blocking check if the child process has exited. Returns Ok(Some(status)) if exited, Ok(None) if still running, Error on system error. While another thread&#39;s wait() is reaping, returns Ok(None); poll again for the recorded status. Once the child is reaped, repeat calls return the recorded status. Wait up to <code>timeout</code> for the child to exit without blocking longer （<code>try_</code> 语义 = 操作可能不发生：<code>Some</code> = 已收口、<code>None</code> = 到限仍在跑）。 零界/负界 = 单发轮询（&quot;结束了吗？&quot;），正界轮询到死线（同 <code>Thread.try_wait</code> 的缺省政策）。句柄状态照常：释放后的句柄 （<code>detach</code>/drop）报 <code>process already detached</code>、收口后重复调用回放 同一状态。</p>
+                        <p class="api-doc">Non-blocking check if the child process has exited. Returns Ok(Some(status)) if exited, Ok(None) if still running, Error on system error. While another thread&#39;s wait() is reaping, returns Ok(None); poll again for the recorded status. Once the child is reaped, repeat calls return the recorded status. Wait up to <code>timeout</code> for the child to exit without blocking longer (<code>try_</code> semantics mean the operation may not happen: <code>Some</code> means the process was reaped, and <code>None</code> means it is still running at the deadline.) A zero or negative deadline performs one poll (&quot;finished yet?&quot;), while a positive deadline polls until it expires, following <code>Thread.try_wait</code>&#39;s default policy. Handle state remains unchanged: a released handle (<code>detach</code>/drop) reports <code>process already detached</code>, and repeated calls after reaping replay the same status.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-duration"><code>Duration</code></a>
@@ -1051,7 +1051,7 @@
             <details class="api-item top-level-item" id="type-signal" open>
                 <summary class="signature-title"><span>type sendable Signal { … }</span> <a class="permalink" href="#type-signal" aria-label="Permalink">¶</a></summary>
                 <div class="item-body">
-                <p class="api-doc">The signals a process can be sent, named. 信号编号按平台不同（SIGUSR1 在 Linux 是 10、在 macOS 是 30），映射在运行时做。 <code>Raw(number)</code> is the escape hatch for platform-specific signals not covered by a named variant. The number is passed to the platform unchanged. Sendable contract: value enum, including the raw <code>Int</code> payload.</p>
+                <p class="api-doc">The named signals that can be sent to a process. Signal numbers vary by platform (SIGUSR1 is 10 on Linux and 30 on macOS), so the mapping is made at runtime. <code>Raw(number)</code> is the escape hatch for platform-specific signals not covered by a named variant. The number is passed to the platform unchanged. Sendable contract: value enum, including the raw <code>Int</code> payload.</p>
                 <div class="type-details">
                     <h4>Variants <span class="count">12</span></h4>
                     <article class="detail-item">
@@ -1293,7 +1293,7 @@
                     </article>
                     <article class="detail-item">
                         <h5 class="signature-title"><span>Bytes(data: FrozenList[UInt8])</span></h5>
-                        <p class="api-doc">Feed <code>data</code> to the child&#39;s stdin from memory（库内边读边写：管道写端 由库内后台任务泵入，避免大输入堵死管道缓冲；数据冻结成 <code>FrozenList</code>——跨任务捕获要 sendable）。</p>
+                        <p class="api-doc">Feed <code>data</code> to the child&#39;s stdin from memory. The library reads and writes concurrently: a background task pumps the pipe&#39;s write end to avoid blocking the pipe buffer on large input. The data is frozen as a <code>FrozenList</code> so it is sendable when captured across tasks.</p>
                 <div class="related-types">
                     <span class="related-label">Related types</span>
                     <a href="../../modules/std/types.html#type-frozenlist"><code>FrozenList</code></a>
@@ -1302,7 +1302,7 @@
                     </article>
                     <article class="detail-item">
                         <h5 class="signature-title"><span>ToStdout()</span></h5>
-                        <p class="api-doc">Send this stream to the SAME pipe as stdout（stderr 用：两条流共管道， 输出按到达序合流）。</p>
+                        <p class="api-doc">Send this stream to the SAME pipe as stdout (for stderr: both streams share one pipe, with output merged in arrival order).</p>
                     </article>
                 </div>
                 <div class="related-types">

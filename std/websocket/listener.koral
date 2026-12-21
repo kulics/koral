@@ -30,52 +30,219 @@ private let websocket_server_protocol(
     return Option[String].None();
 };
 
-private let websocket_server_error(detail: String): WebSocketError =
-    websocket_error(WebSocketErrorKind.Handshake(), "accept WebSocket connection", detail);
+private let websocket_server_reject(
+    websocket: WebSocket,
+    deadline: MonoTime,
+    status: Int,
+    reason: String,
+    detail: String,
+    source: Option[Error] = .None(),
+): WebSocketError = {
+    let mutable response = "HTTP/1.1 \(status) \(reason)\r\n"
+        + "Content-Length: 0\r\nConnection: close\r\n";
+    if status == 426 then {
+        response += "Sec-WebSocket-Version: 13\r\n";
+    };
+    response += "\r\n";
+    let written = websocket.raw_write_all(
+        response.as_bytes(),
+        Option[MonoTime].Some(deadline),
+        "write WebSocket handshake rejection",
+    );
+    return when written in {
+        .Ok(_) then websocket_error(
+            WebSocketErrorKind.Handshake(),
+            "accept WebSocket connection",
+            detail,
+            source = source,
+        ),
+        .Error(write_error) then websocket_error(
+            if websocket_is_cancelled(write_error) then
+                WebSocketErrorKind.Cancelled()
+            else if websocket_is_timeout(write_error) then
+                WebSocketErrorKind.Timeout()
+            else WebSocketErrorKind.Handshake(),
+            "accept WebSocket connection",
+            detail
+                + "; failed to send HTTP rejection: "
+                + write_error.message(),
+            source = Option[Error].Some(write_error),
+        ),
+    };
+};
+
+private let websocket_server_read_failure(
+    websocket: WebSocket,
+    deadline: MonoTime,
+    error: Error,
+): WebSocketError = {
+    if error is concrete: WebSocketError then {
+        if concrete.kind() is .Handshake() then {
+            return websocket_server_reject(
+                websocket,
+                deadline,
+                400,
+                "Bad Request",
+                error.message(),
+                source = Option[Error].Some(error),
+            );
+        };
+        return concrete;
+    };
+    return websocket_socket_error(
+        "read WebSocket handshake",
+        error,
+        WebSocketErrorKind.Io(),
+    );
+};
+
+private let websocket_origin_allowed(
+    policy: WebSocketOriginPolicy,
+    headers: List[Pair[String, String]],
+    expected_origin_key: String,
+): Bool = when policy.value in {
+    .AnyOrigin() then true,
+    .SameOrigin() then {
+        let origin_values = websocket_header_values(headers, "Origin");
+        if origin_values.is_empty() then {
+            return true;
+        };
+        if origin_values.count() != 1 then {
+            return false;
+        };
+        let actual = websocket_origin_key(origin_values[0].trim()) or let _ in {
+            return false;
+        };
+        actual == expected_origin_key
+    },
+    .AllowList(origins) then {
+        let origin_values = websocket_header_values(headers, "Origin");
+        if origin_values.count() != 1 then {
+            return false;
+        };
+        let actual = websocket_origin_key(origin_values[0].trim()) or let _ in {
+            return false;
+        };
+        for origin in origins then {
+            let allowed = websocket_origin_key(origin) or let _ in {
+                continue;
+            };
+            if actual == allowed then {
+                return true;
+            };
+        };
+        false
+    },
+};
 
 private let websocket_server_handshake(
     websocket: WebSocket,
     deadline: MonoTime,
     config: WebSocketServerConfig,
-): Result[Void] = {
-    let request_line = websocket.read_handshake_line(Option[MonoTime].Some(deadline)) or return;
+    peer_addr: SocketAddr,
+    tls: Bool,
+): Result[WebSocketHandshakeRequest] = {
+    let request_line = websocket.read_handshake_line(
+        Option[MonoTime].Some(deadline),
+    ) or let error in {
+        return Result[WebSocketHandshakeRequest].Error(
+            websocket_server_read_failure(websocket, deadline, error),
+        );
+    };
     let parts = List[String].new();
     for part in request_line.split(" ") then {
         parts.push(part);
     };
     if parts.count() != 3 or parts[0] != "GET" or parts[1].is_empty() or parts[2] != "HTTP/1.1" then {
-        return Result[Void].Error(
-            websocket_server_error("invalid WebSocket HTTP request line"),
+        return Result[WebSocketHandshakeRequest].Error(
+            websocket_server_reject(
+                websocket,
+                deadline,
+                400,
+                "Bad Request",
+                "invalid WebSocket HTTP request line",
+            ),
         );
     };
 
     let headers = List[Pair[String, String]].new();
     let mutable header_bytes = request_line.count() + 2;
     while true then {
-        let line = websocket.read_handshake_line(Option[MonoTime].Some(deadline)) or return;
+        let line = websocket.read_handshake_line(
+            Option[MonoTime].Some(deadline),
+        ) or let error in {
+            return Result[WebSocketHandshakeRequest].Error(
+                websocket_server_read_failure(websocket, deadline, error),
+            );
+        };
         if line.is_empty() then {
             break;
         };
         header_bytes += line.count() + 2;
         if header_bytes > 65536 then {
-            return Result[Void].Error(
-                websocket_server_error("upgrade request headers exceed limits"),
+            return Result[WebSocketHandshakeRequest].Error(
+                websocket_server_reject(
+                    websocket,
+                    deadline,
+                    400,
+                    "Bad Request",
+                    "upgrade request headers exceed limits",
+                ),
             );
         };
         let colon = when line.find(":") in {
             .Some(value) then value,
-            .None() then return Result[Void].Error(
-                websocket_server_error("upgrade request field is missing ':'"),
+            .None() then return Result[WebSocketHandshakeRequest].Error(
+                websocket_server_reject(
+                    websocket,
+                    deadline,
+                    400,
+                    "Bad Request",
+                    "upgrade request field is missing ':'",
+                ),
             ),
         };
         let name = line.substring(0..<colon);
         let value = line.substring((colon + 1)..<line.count()).trim();
         if not websocket_header_token(name) or not valid_websocket_field_value(value) then {
-            return Result[Void].Error(
-                websocket_server_error("upgrade request contains an invalid field"),
+            return Result[WebSocketHandshakeRequest].Error(
+                websocket_server_reject(
+                    websocket,
+                    deadline,
+                    400,
+                    "Bad Request",
+                    "upgrade request contains an invalid field",
+                ),
             );
         };
         headers.push(Pair[String, String](name, value));
+    };
+
+    let host_values = websocket_header_values(headers, "Host");
+    if host_values.count() != 1 or host_values[0].trim().is_empty() then {
+        return Result[WebSocketHandshakeRequest].Error(
+            websocket_server_reject(
+                websocket,
+                deadline,
+                400,
+                "Bad Request",
+                "WebSocket request requires exactly one non-empty Host",
+            ),
+        );
+    };
+    let expected_origin_key = websocket_origin_key(
+        (if tls then "https://" else "http://") + host_values[0].trim(),
+    ) or let error in {
+        return Result[WebSocketHandshakeRequest].Error(
+            websocket_server_reject(
+                websocket,
+                deadline,
+                400,
+                "Bad Request",
+                error.message(),
+                source = Option[Error].Some(error),
+            ),
+        );
     };
 
     let upgrade_values = websocket_header_values(headers, "Upgrade");
@@ -84,8 +251,14 @@ private let websocket_server_handshake(
         upgrade_values[0],
         "websocket",
     ) then {
-        return Result[Void].Error(
-            websocket_server_error("missing or invalid Upgrade: websocket field"),
+        return Result[WebSocketHandshakeRequest].Error(
+            websocket_server_reject(
+                websocket,
+                deadline,
+                426,
+                "Upgrade Required",
+                "missing or invalid Upgrade: websocket field",
+            ),
         );
     };
     let mutable connection_upgrade = false;
@@ -95,37 +268,103 @@ private let websocket_server_handshake(
         };
     };
     if not connection_upgrade then {
-        return Result[Void].Error(
-            websocket_server_error("missing Upgrade token in Connection field"),
+        return Result[WebSocketHandshakeRequest].Error(
+            websocket_server_reject(
+                websocket,
+                deadline,
+                426,
+                "Upgrade Required",
+                "missing Upgrade token in Connection field",
+            ),
         );
     };
 
     let versions = websocket_header_values(headers, "Sec-WebSocket-Version");
     if versions.count() != 1 or versions[0].trim() != "13" then {
-        return Result[Void].Error(
-            websocket_server_error("Sec-WebSocket-Version must be 13"),
+        return Result[WebSocketHandshakeRequest].Error(
+            websocket_server_reject(
+                websocket,
+                deadline,
+                426,
+                "Upgrade Required",
+                "Sec-WebSocket-Version must be 13",
+            ),
         );
     };
     let keys = websocket_header_values(headers, "Sec-WebSocket-Key");
     if keys.count() != 1 then {
-        return Result[Void].Error(
-            websocket_server_error("request must contain exactly one Sec-WebSocket-Key"),
+        return Result[WebSocketHandshakeRequest].Error(
+            websocket_server_reject(
+                websocket,
+                deadline,
+                400,
+                "Bad Request",
+                "request must contain exactly one Sec-WebSocket-Key",
+            ),
         );
     };
     let key_bytes = decode_base64(keys[0].trim()) or let error in {
-        return Result[Void].Error(
-            websocket_error(
-                WebSocketErrorKind.Handshake(),
-                "accept WebSocket connection",
+        return Result[WebSocketHandshakeRequest].Error(
+            websocket_server_reject(
+                websocket,
+                deadline,
+                400,
+                "Bad Request",
                 error.message(),
                 source = Option[Error].Some(error),
             ),
         );
     };
     if key_bytes.count() != 16 then {
-        return Result[Void].Error(
-            websocket_server_error("Sec-WebSocket-Key must decode to 16 bytes"),
+        return Result[WebSocketHandshakeRequest].Error(
+            websocket_server_reject(
+                websocket,
+                deadline,
+                400,
+                "Bad Request",
+                "Sec-WebSocket-Key must decode to 16 bytes",
+            ),
         );
+    };
+
+    if not websocket_origin_allowed(
+        config.origin_policy_value,
+        headers,
+        expected_origin_key,
+    ) then {
+        return Result[WebSocketHandshakeRequest].Error(
+            websocket_server_reject(
+                websocket,
+                deadline,
+                403,
+                "Forbidden",
+                "Origin is not permitted by the WebSocket server policy",
+            ),
+        );
+    };
+
+    let request = WebSocketHandshakeRequest(
+        parts[0],
+        parts[1],
+        headers.to_frozen_list(),
+        peer_addr,
+        tls,
+    );
+    when config.handshake_check_value in {
+        .Some(check) then {
+            if not check(request) then {
+                return Result[WebSocketHandshakeRequest].Error(
+                    websocket_server_reject(
+                        websocket,
+                        deadline,
+                        403,
+                        "Forbidden",
+                        "additional WebSocket handshake check rejected the request",
+                    ),
+                );
+            };
+        },
+        .None() then {},
     };
 
     let protocol = websocket_server_protocol(headers, config.subprotocols());
@@ -148,7 +387,7 @@ private let websocket_server_handshake(
         "write WebSocket upgrade response",
     ) or return;
     websocket.set_deadline(Option[MonoTime].None()) or return;
-    return Result[Void].Ok({});
+    return Result[WebSocketHandshakeRequest].Ok(request);
 };
 
 /// Bind, accept, and configure WebSocket server connections.
@@ -191,11 +430,14 @@ given WebSocketListener {
         );
     };
 
-    /// Accept and complete one TLS/HTTP WebSocket handshake.
+    /// Block until one TCP connection completes its TLS/HTTP WebSocket handshake.
+    /// The configured accept and handshake timeouts, cancellation, or malformed
+    /// handshakes may finish this blocking call before a WebSocket is returned.
     public accept(self): Result[WebSocket] = {
         check_cancellation() or return;
         let pair = self.listener.accept() or return;
         let socket = pair.first;
+        let peer_addr = pair.second;
         let deadline = MonoTime.now().add(self.config_value.handshake_duration);
         let mutable tls_transport = Option[WebSocketTlsTransport].None();
         let mutable tls_connection = Option[TlsConnection[WebSocketTlsTransport]].None();
@@ -241,11 +483,21 @@ given WebSocketListener {
             false,
             Option[WebSocketClose].None(),
             Option[String].None(),
+            Option[WebSocketHandshakeRequest].None(),
         );
-        websocket_server_handshake(websocket, deadline, self.config_value) or let error in {
+        let handshake_request = websocket_server_handshake(
+            websocket,
+            deadline,
+            self.config_value,
+            peer_addr,
+            tls_connection.is_some(),
+        ) or let error in {
             websocket.abort();
             return Result[WebSocket].Error(error);
         };
+        websocket.handshake_request_value = Option[WebSocketHandshakeRequest].Some(
+            handshake_request,
+        );
         return Result[WebSocket].Ok(websocket);
     };
 

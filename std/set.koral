@@ -51,8 +51,9 @@ public type mutable SetIterator[T: Hash](source: Set[T], mutable index: Int);
 /// Building, querying, and mutating a set.
 given[T: Hash] Set[T] {
 
-    /// 创建空集合，`capacity` = 预留元素数（缺省 0 = 不分配桶数组，首次
-    /// insert 走 rehash 时再分配）。负数 panic。
+    /// Create an empty set; `capacity` is the number of elements to reserve
+    /// (the default 0 leaves the bucket array unallocated until the first
+    /// insert reallocates during rehashing). A negative value panics.
     public new(capacity: Int = 0): Self = unsafe {
         if capacity < 0 then {
             panic("Set.new negative capacity");
@@ -61,7 +62,8 @@ given[T: Hash] Set[T] {
             return Set[T](null, 0, 0, 0, 0, 0);
         };
         // Hash tables need extra space for efficiency (load factor ~0.5).
-        // 桶数规约成 2 的幂，这样 find_slot 能用掩码代替取模（取模是整数除法）。
+        // Round the bucket count up to a power of two so find_slot can replace
+        // modulo with a mask (modulo performs integer division).
         let requested = if capacity < 4 then 4 else capacity * 2;
         let mutable cap = 4;
         while cap < requested then {
@@ -74,8 +76,9 @@ given[T: Hash] Set[T] {
         return Set[T](buckets, 0, cap, 0, 0, 0);
     };
 
-    /// 修改锁（同 `List` 的纪律）：回调执行期间锁住，一切修改入口查锁
-    /// panic（预防式）。深度计数（嵌套合法）；非并发锁。
+    /// Mutation lock (same discipline as `List`): held while callbacks run, and
+    /// every mutation entry checks it and panics preemptively. Its depth counts
+    /// nesting; this is not a concurrency lock.
     private lock(self): Void = {
         self.lock_depth = self.lock_depth + 1;
     };
@@ -104,8 +107,9 @@ given[T: Hash] Set[T] {
     // The shared probe from std/hash_lookup.koral (the one probing algorithm
     // this container shares with Dict/FrozenDict/FrozenSet).
     private find_slot(self, value: T): Option[Int] = {
-        // hash/eq 是用户代码（trait 实现）：探测期间持锁——回调里再改会
-        // 撞上修改入口的查锁 panic（深度计数嵌套合法；2026-12-04 补）。
+        // hash/eq are user code (trait implementations): hold the lock while
+        // probing so mutation from a callback hits the mutation entry's
+        // lock-check panic (nested depth counting is valid; added 2026-12-04).
         self.lock();
         defer self.unlock();
         let result = find_hash_slot(self.buckets, self.capacity, value);
@@ -114,15 +118,18 @@ given[T: Hash] Set[T] {
 
     private rehash(self): Void = self.rehash_for(self.size);
 
-    /// 以 `min_entries` 个条目为准重建（`reserve` 预留时传 `size + additional`）。
+    /// Rebuild with capacity for `min_entries` entries (`reserve` passes
+    /// `size + additional`).
     private rehash_for(self, min_entries: Int): Void = unsafe {
         self.enter_transient();
         defer self.leave_transient();
         let old_cap = self.capacity;
         let old_buckets = self.buckets;
-        // 新容量只由存活条目决定（tombstone 不带进新表）：
-        // 负载保持 ≤ 0.5（size * 2 < new_cap），空集合首次分配 16 桶；
-        // tombstone 主导触发时借此缩回合适容量（hashbrown 的 rebuild 规则）。
+        // New capacity depends only on live entries (tombstones are not carried
+        // into the new table): keep load ≤ 0.5 (size * 2 < new_cap), allocate
+        // 16 buckets for an empty set's first allocation, and shrink to an
+        // appropriate capacity when tombstones trigger the rebuild
+        // (hashbrown's rebuild rule).
         let mutable new_cap = 16;
         while min_entries * 2 >= new_cap then {
             new_cap = new_cap * 2;
@@ -134,8 +141,9 @@ given[T: Hash] Set[T] {
         self.buckets = new_buckets;
         self.capacity = new_cap;
         self.size = 0;
-        // 陈旧桶不带入新表；先清零再回插，回插走 public insert 的
-        // 触发检查也不会递归 rehash（新容量 > 2 * 存活数）。
+        // Do not carry stale buckets into the new table. Clear the counters
+        // before reinserting; the trigger checks in public insert cannot
+        // recursively rehash during reinsertion (new capacity > 2 * live count).
         self.deleted = 0;
         for i in 0..<old_cap then {
             let old_tag = (old_buckets + i).tag;
@@ -143,15 +151,17 @@ given[T: Hash] Set[T] {
                 let moved = take_memory(old_buckets + i);
                 self.insert_entry(moved.key);
             } else if old_tag == UInt(2) then {
-                // 已删除桶的 key 在 take 标记删除前已由 deinit_memory
-                // 释放；槽里的陈旧位绝不能再 drop 一次（双释放）。
+                // The key in a deleted bucket was released by deinit_memory
+                // before take marked it deleted; never drop the stale bits in
+                // the slot again (double release).
             };
         };
         dealloc_memory(old_buckets);
     };
 
     /// Grow capacity so the set can hold `additional` more elements without
-    /// rehashing. Panics when `additional` is negative（容量族负值 panic）。
+    /// rehashing. Panics when `additional` is negative (the capacity family
+    /// panics on negative values).
     public reserve(self, additional: Int): Void = {
         if self.lock_depth != 0 then {
             panic_modified_during("reserve");
@@ -179,11 +189,14 @@ given[T: Hash] Set[T] {
         return self.insert_entry(value);
     };
 
-    /// 无查锁的插入芯：只供已持锁算法，探测与重建仍可嵌套锁。
+    /// Insertion core without a lock check: only for algorithms that already
+    /// hold the lock; probing and rebuilding may still nest locks.
     private insert_entry(self, value: T): Bool = unsafe {
-        // 两个触发条件：存活负载满了要扩容；tombstone 过半要重建（缩回
-        // 合适容量并清掉陈旧槽），否则删插交替会把表填满 Deleted 标签，
-        // 每次查找退化成全表探测且永不再 rehash。
+        // Two triggers: grow when the live load is full, and rebuild when more
+        // than half the table is tombstones (shrink to an appropriate capacity
+        // and clear stale slots). Otherwise alternating deletes and inserts
+        // fills the table with Deleted tags, every lookup degrades to a full
+        // probe, and rehashing never occurs again.
         if self.size * 2 >= self.capacity or self.deleted * 2 > self.capacity then {
             self.rehash();
         };
@@ -199,7 +212,7 @@ given[T: Hash] Set[T] {
                 };
                 init_memory(bucket_ptr, HashBucket[T, UInt](UInt(1), value, UInt(0)));
                 if old_tag == UInt(2) then {
-                    // 复用了一个 tombstone 槽：陈旧桶少一个。
+                    // Reused a tombstone slot: there is one fewer stale bucket.
                     self.deleted = self.deleted - 1;
                 };
                 self.size = self.size + 1;
@@ -291,7 +304,8 @@ given[T: Hash] Set[T] {
         if self.lock_depth != 0 then {
             panic_modified_during("clear");
         };
-        // 弃值段是用户代码（drop）：持锁执行（回调里再改会被查锁拦下）。
+        // The value-discarding section is user code (drop): execute it while
+        // locked (mutation from the callback is blocked by the lock check).
         self.lock();
         defer self.unlock();
         self.enter_transient();
@@ -600,7 +614,8 @@ given[T: Hash] Set[T] {
         self.lock();
         defer self.unlock();
         let len = self.size;
-        // 负载保持 ≤ 0.5（len * 2 < capacity），空快照不分配桶数组。
+        // Keep load ≤ 0.5 (len * 2 < capacity); an empty snapshot does not
+        // allocate a bucket array.
         let mutable capacity = 0;
         if len > 0 then {
             capacity = 4;
@@ -665,7 +680,8 @@ protected let build_frozen_set[T: Hash](
     keys: *mutable T,
     len: Int,
 ): FrozenSet[T] = unsafe {
-    // 负载保持 ≤ 0.5（len * 2 < capacity），空快照不分配桶数组。
+    // Keep load ≤ 0.5 (len * 2 < capacity); an empty snapshot does not allocate
+    // a bucket array.
     let mutable capacity = 0;
     if len > 0 then {
         capacity = 4;

@@ -70,8 +70,9 @@ given[T: sendable] RecvChannel[T]: Drop {
 
 /// Sends values, blocking for space or returning without blocking.
 given[T: sendable] SendChannel[T] {
-    /// 发送消息（阻塞，直到有空间或通道关闭）
-    /// 容量为 0 的会合通道上，send 阻塞到某个接收方取走该消息才返回。
+    /// Send a message, blocking until space is available or the channel closes.
+    /// On a rendezvous channel with capacity 0, `send` blocks until a receiver
+    /// takes the message.
     public send(self, value: T): Result[Void] = {
         let channel = self.channel;
         channel.mutex.lock();
@@ -115,12 +116,18 @@ given[T: sendable] SendChannel[T] {
         return Result[Void].Ok({});
     };
 
-    /// 尝试发送，至多等待 `timeout`（缺省 0ms = 非阻塞轮询）。
-    /// 动作面命名法：`try_` 动词 + `timeout =` 标签（配置面才是 `*_timeout`
-    /// 名词）。`try_` 语义 = 操作可能不发生：通道接受该值返回 Ok(true)；等到
-    /// 限未获接受返回 Ok(false)（值未投递，不留残值）——「未发生」不是错误；
-    /// 通道关闭返回 Error。容量为 0 的会合通道上，接受即已交接给停泊的接收方。
-    /// 跨多次等待的总时长由调用方的截止时刻控制（`MonoTime`），每次等待用余量。
+    /// Try to send, waiting for at most `timeout` (default `0ms` means a
+    /// nonblocking poll).
+    /// Operation-surface naming: the `try_` verb plus the `timeout =` label
+    /// (only the configuration surface uses the `*_timeout` noun). `try_` means
+    /// the operation may not happen: return `Ok(true)` when the channel accepts
+    /// the value; return `Ok(false)` when it is not accepted by the deadline
+    /// (the value is not delivered and no residual remains). "Did not happen"
+    /// is not an error; a closed channel returns `Error`. On a rendezvous
+    /// channel with capacity 0, acceptance means the value has already been
+    /// handed to a parked receiver. Across multiple waits, the caller's
+    /// deadline (`MonoTime`) controls total elapsed time, and each wait uses the
+    /// remaining time.
     public try_send(self, value: T, timeout: Duration = 0ms): Result[Bool] = {
         let channel = self.channel;
         channel.mutex.lock();
@@ -155,7 +162,7 @@ given[T: sendable] SendChannel[T] {
 
 /// Receives values, blocking for a message or returning without blocking.
 given[T: sendable] RecvChannel[T] {
-    /// 接收消息（阻塞，直到有消息或通道关闭）
+    /// Receive a message, blocking until one is available or the channel closes.
     public recv(self): Result[T] = {
         let channel = self.channel;
         channel.mutex.lock();
@@ -194,11 +201,15 @@ given[T: sendable] RecvChannel[T] {
         return Result[T].Error("channel closed");
     };
 
-    /// 尝试接收，至多等待 `timeout`（缺省 0ms = 非阻塞轮询）。
-    /// 动作面命名法：`try_` 动词 + `timeout =` 标签（配置面才是 `*_timeout`
-    /// 名词）。`try_` 语义 = 操作可能不发生：取到值返回 Ok(Some(v))；等到限
-    /// 未取到返回 Ok(None)——「未发生」不是错误；通道关闭返回 Error。
-    /// 跨多次等待的总时长由调用方的截止时刻控制（`MonoTime`），每次等待用余量。
+    /// Try to receive, waiting for at most `timeout` (default `0ms` means a
+    /// nonblocking poll).
+    /// Operation-surface naming: the `try_` verb plus the `timeout =` label
+    /// (only the configuration surface uses the `*_timeout` noun). `try_` means
+    /// the operation may not happen: return `Ok(Some(v))` when a value is
+    /// received; return `Ok(None)` when no value is received by the deadline.
+    /// "Did not happen" is not an error; a closed channel returns `Error`.
+    /// Across multiple waits, the caller's deadline (`MonoTime`) controls total
+    /// elapsed time, and each wait uses the remaining time.
     public try_recv(self, timeout: Duration = 0ms): Result[Option[T]] = {
         let channel = self.channel;
         channel.mutex.lock();
@@ -243,12 +254,14 @@ given[T: sendable] RecvChannel[T] {
 // Channel Factory
 // ============================================================================
 
-/// 类型安全的消息传递通道工厂。
-/// 返回 (SendChannel, RecvChannel) 对，避免统一 Channel 类型带来的误用。
-/// 通道是有界的：队列达到 `capacity` 时 send() 阻塞。
-/// capacity 为 0 时是无缓冲的会合通道（rendezvous）：send() 阻塞到某个
-/// 接收方取走该消息才返回，用于严格的交接与同步场景。
-/// capacity 为负时 panic。
+/// Type-safe message-passing channel factory.
+/// Returns a `(SendChannel, RecvChannel)` pair, avoiding misuse caused by a
+/// unified `Channel` type.
+/// The channel is bounded: `send()` blocks when the queue reaches `capacity`.
+/// When `capacity` is 0, it is an unbuffered rendezvous channel: `send()`
+/// returns only after a receiver takes the message, for strict handoff and
+/// synchronization scenarios.
+/// A negative `capacity` panics.
 public let make_channel[T: sendable](capacity: Int): Pair[SendChannel[T], RecvChannel[T]] = {
     if capacity < 0 then {
         panic("make_channel negative capacity");

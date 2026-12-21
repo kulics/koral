@@ -117,10 +117,12 @@ private let glob_class_match(
     return Pair(false, 0);
 };
 
-/// A compiled shell-style glob pattern（`Regex` 同形三件：`compile`/`matches`/
-/// `pattern`）：`*` 任意串、`?` 单个 rune（不跨路径分隔符）、`[...]` 字符类、
-/// `\` 转义。坏模式（未闭 `[`、尾随 `\`）在 `compile` 报 Error。编译一次、
-/// 匹配多次；`glob_paths` 的整树行走走同一引擎。
+/// A compiled shell-style glob pattern (the same trio as `Regex`:
+/// `compile`/`matches`/`pattern`). `*` matches any string, `?` one rune (not
+/// across a path separator), `[...]` a character class, and `\` an escape.
+/// Malformed patterns (an unclosed `[` or trailing `\`) return an `Error` from
+/// `compile`. Compile once and match many times; `glob_paths` uses the same
+/// engine to walk the whole tree.
 public type Glob(private pat: String);
 
 /// Compiling and matching shell-style glob patterns.
@@ -335,9 +337,11 @@ public let glob_paths(pattern: String): Result[List[Path]] = {
             return Result[List[Path]].Error("glob: invalid pattern '\(pattern)'");
         };
     };
-    // 根的识别与 `Path.normalize` 的 path_root_marker 同规："/"（POSIX 根）、
-    // "//"（POSIX 双斜杠根 / UNC）、"X:/"（盘符根）。Windows 的 `C:/x` 拆段
-    // 成 ["C:", "x"]，首段是根标记不是名字——锚错在起点整条就走丢了。
+    // Root recognition follows the path_root_marker rule used by
+    // `Path.normalize`: "/" (POSIX root), "//" (POSIX double-slash root/UNC),
+    // and "X:/" (drive root). Windows `C:/x` splits into ["C:", "x"]; the
+    // first segment is a root marker, not a name. Anchoring it at the wrong
+    // starting point loses the whole traversal.
     let mutable is_abs = segs.count() > 0 and segs[0].is_empty();
     let unc_root = is_abs and segs.count() > 1 and segs[1].is_empty();
     let drive_root = segs.count() > 1 and segs[0].count() == 2 and segs[0][1] == 58 and (

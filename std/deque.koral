@@ -38,8 +38,10 @@ public type mutable DequeIterator[T: Any](source: Deque[T], mutable index: Int);
 /// Construction, mutation, and query operations on `Deque[T]`.
 given[T: Any] Deque[T] {
 
-    /// 创建空 deque，`capacity` = 预留元素数（缺省 0 = 不分配环形缓冲，
-    /// 首次使用时再分配——空容器在编译器里大量建完就丢）。负数 panic。
+    /// Creates an empty deque. `capacity` is the number of reserved elements
+    /// (default 0 = no ring buffer is allocated until first use, since the
+    /// compiler frequently creates and then discards empty containers).
+    /// A negative value panics.
     public new(capacity: Int = 0): Self = {
         if capacity < 0 then {
             panic("Deque.new negative capacity");
@@ -51,8 +53,10 @@ given[T: Any] Deque[T] {
         return Deque[T](source, 0, capacity, 0, 0, 0);
     };
 
-    /// 修改锁（同 `List` 的纪律）：回调执行期间锁住，一切修改入口查锁
-    /// panic（预防式）。深度计数（嵌套合法）；非并发锁。
+    /// Modification lock (following `List`'s discipline): held while callbacks
+    /// execute, and every modification entry point checks the lock and
+    /// defensively panics. The lock is depth-counted (nesting is valid) and is
+    /// not a concurrency lock.
     private lock(self): Void = {
         self.lock_depth = self.lock_depth + 1;
     };
@@ -226,8 +230,10 @@ given[T: Any] Deque[T] {
             panic_deque_index(key, self.len);
         };
         let physical = self.physical_index(key);
-        // 覆盖写的弃旧段是用户代码（drop）：持锁执行；裸赋值会把旧值的
-        // 释放漏掉（2026-12-04 补查锁 + 弃旧）。
+        // The old-value destruction involved in an overwrite is user code
+        // (`drop`), so it runs while the lock is held. Plain assignment would
+        // leak the old value's release (lock check and destruction of the old
+        // value added 2026-12-04).
         self.lock();
         defer self.unlock();
         self.enter_transient();
@@ -239,7 +245,8 @@ given[T: Any] Deque[T] {
         };
     };
 
-    /// 内置下标 `dq[i]` 的内部操作：返回元素槽位指针。见 `List.__index_slot`。
+    /// Internal operation for the built-in subscript `dq[i]`: returns the
+    /// element slot pointer. See `List.__index_slot`.
     private __index_slot(self, key: Int): *mutable T = {
         if self.lock_depth != 0 then {
             panic_modified_during("__index_slot");
@@ -257,7 +264,9 @@ given[T: Any] Deque[T] {
         if self.lock_depth != 0 then {
             panic_modified_during("clear");
         };
-        // 弃值段是用户代码（drop）：持锁执行（回调里再改会被查锁拦下）。
+        // The value-discarding phase is user code (`drop`), so it runs while
+        // the lock is held; further mutation from the callback is blocked by
+        // the lock check.
         self.lock();
         defer self.unlock();
         self.enter_transient();

@@ -8,9 +8,11 @@ using "std" { ... };
 
 /// In-memory byte stream with a single cursor, supporting `Reader`, `Writer`, and `Seeker`.
 ///
-/// 存储是统一存储块（slice-design）：`block` 是 `Block[UInt8]`；`lock_depth` 是
-/// 修改锁（借出/回调期间的修改入口查锁 panic）。清理 = 合成字段释放（块 RC-0
-/// 统一析构）。空缓冲持 immortal 空块，零分配。
+/// Storage is one unified block (slice-design): `block` is a `Block[UInt8]`,
+/// and `lock_depth` is the mutation lock (mutation entry points check it and
+/// panic during borrows/callbacks). Cleanup is synthesized field destruction
+/// (unified block destruction at RC 0). An empty buffer owns an immortal empty
+/// block with zero allocation.
 public type mutable ByteBuffer(
     mutable block: Block[UInt8],
     mutable cursor: Int,
@@ -20,8 +22,9 @@ public type mutable ByteBuffer(
 /// Creates `ByteBuffer` values that are empty, pre-sized, or copied from a string or byte list.
 given ByteBuffer {
 
-    /// 创建空字节缓冲，`capacity` = 预留字节数（缺省 0 = 不分配后备块，
-    /// 首次写时再分配，与 `List` 同形）。负数 panic。
+    /// Create an empty byte buffer. `capacity` is the number of bytes to
+    /// reserve (default 0 means no backing block is allocated until the first
+    /// write, matching `List`). A negative value panics.
     public new(capacity: Int = 0): ByteBuffer = {
         if capacity < 0 then {
             panic("ByteBuffer.new negative capacity");
@@ -47,8 +50,8 @@ given ByteBuffer {
         return ByteBuffer(block, 0, 0);
     };
 
-    /// Create a byte buffer holding a copy of `bytes`（`[]UInt8` 内容位：
-    /// List 源经 `borrow_slice` 传入）。
+    /// Create a byte buffer holding a copy of `bytes` (the `[]UInt8` content
+    /// position; `List` sources enter through `borrow_slice`).
     public from_bytes(bytes: []UInt8): ByteBuffer = unsafe {
         let len = bytes.count();
         let cap = if len < 1 then 1 else len;
@@ -65,8 +68,9 @@ given ByteBuffer {
     /// a single-block `Bytes`, so it cannot be adopted without a copy (unlike
     /// `StringBuilder.into_string`). The whole buffer is handed over
     /// regardless of the cursor; afterwards the buffer is empty with its
-    /// cursor reset and its capacity kept, like `clear`. 校验 UTF-8，非法
-    /// 字节走 `Result.Error`（不 panic）；免检交接走 `into_string_unchecked`。
+    /// cursor reset and its capacity kept, like `clear`. Validates UTF-8;
+    /// invalid bytes produce `Result.Error` (not a panic); unchecked handover
+    /// uses `into_string_unchecked`.
     public try_into_string(self): Result[String] = unsafe {
         if self.block.len == 0 then {
             return Result[String].Ok("");
@@ -94,9 +98,10 @@ given ByteBuffer {
         return result;
     };
 
-    /// Hand the accumulated bytes to a `List[UInt8]`（`into_list`：转移报
-    /// owner 形——`to_list` 拷贝 / `into_list` 转移 / `into_slice` 转窗三形
-    /// 分立），then empty the buffer.
+    /// Hand the accumulated bytes to a `List[UInt8]` (`into_list` reports the
+    /// transfer's owner form: `to_list` copies, `into_list` transfers, and
+    /// `into_slice` converts to a window; the three forms stay distinct), then
+    /// empty the buffer.
     /// One copy into fresh `List` storage (same reason as `try_into_string`);
     /// the whole buffer is handed over regardless of the cursor, and the
     /// buffer ends empty with its cursor reset and its capacity kept.
@@ -114,8 +119,9 @@ given ByteBuffer {
 
     /// Return the accumulated bytes as a `String` snapshot; the buffer is
     /// untouched. Copies once, like `try_into_string`, and takes the whole
-    /// content regardless of the cursor. 校验 UTF-8，非法字节走
-    /// `Result.Error`（不 panic）；免检快照走 `to_string_unchecked`。
+    /// content regardless of the cursor. Validates UTF-8; invalid bytes produce
+    /// `Result.Error` (not a panic); an unchecked snapshot uses
+    /// `to_string_unchecked`.
     public try_to_string(self): Result[String] = unsafe {
         if self.block.len == 0 then {
             return Result[String].Ok("");
@@ -137,10 +143,12 @@ given ByteBuffer {
         return String.from_utf8_ptr_unchecked(self.block.borrow_ptr(), self.block.len);
     };
 
-    /// Return the accumulated bytes copied into a new `List[UInt8]`（to_ 拷贝
-    /// ⇒ owner 形）; the buffer is untouched. Unlike the `Reader` extension
+    /// Return the accumulated bytes copied into a new `List[UInt8]` (`to_`
+    /// copies, yielding the owner form); the buffer is untouched. Unlike the
+    /// `Reader` extension
     /// `read_all`, this copies the whole content regardless of the cursor and
-    /// does not advance it. 快照不可变形走 `to_list().into_frozen_list()`。
+    /// does not advance it. An immutable snapshot uses
+    /// `to_list().into_frozen_list()`.
     public to_list(self): List[UInt8] = unsafe {
         let out = make_byte_list(self.block.len);
         if self.block.len > 0 then {
@@ -152,7 +160,8 @@ given ByteBuffer {
     };
 
     /// Grow capacity so the buffer can hold `additional` more bytes without
-    /// reallocating. Panics when `additional` is negative（容量族负值 panic）。
+    /// reallocating. Panics when `additional` is negative (capacity-family
+    /// methods panic on negative values).
     public reserve(self, additional: Int): Void = {
         if additional < 0 then {
             panic("ByteBuffer reserve negative additional");
@@ -175,8 +184,10 @@ given ByteBuffer {
             copy_memory(new_block.borrow_ptr(), old.borrow_ptr(), UInt(old_len));
         };
         new_block.len = old_len;
-        // 换块账目（slice-design §修改纪律）：旧块 len 归零防 RC-0 再析构；
-        // `old_len != 0` 即哨兵跳写（immortal 空块 len 本来就是 0）。
+        // Block-replacement bookkeeping (slice-design §Mutation Discipline):
+        // zero the old block's `len` to prevent a second destruction at RC 0.
+        // `old_len != 0` is the sentinel for skipping the write (an immortal
+        // empty block already has length 0).
         if old_len != 0 then {
             old.len = 0;
         };
@@ -206,7 +217,8 @@ given ByteBuffer {
     };
 
     // ==================================================================
-    // 修改锁与借出（slice-design §修改锁 / §借出）——与 List 同形
+    // Mutation lock and borrowing (slice-design §Mutation Lock / §Borrowing)
+    // -- the same shape as `List`
     // ==================================================================
 
     private lock(self): Void = {
@@ -224,11 +236,14 @@ given ByteBuffer {
         return result;
     };
 
-    /// 借出（slice-design）：把可写窗口借给闭包，全程持锁 + 块 RC 逃逸检查。
+    /// Borrow (slice-design): lend a writable window to the closure while
+    /// holding the lock for the full call and checking the block RC for escape.
     public borrow_slice[R: Any](self, fn: ([]mutable UInt8) -> R): R = {
         let keep = self;
         self.lock();
-        // 入口读在建窗前、窗口死于内层块尾、检查在块后（RC 账目词法闭合）。
+        // Read the entry count before constructing the window; the window dies
+        // at the inner block's end, and the check runs after the block (the RC
+        // accounting is lexically closed).
         let entry_rc = block_strong_count(self.block);
         let result = {
             let window = MutSlice[UInt8](self.block, 0, self.block.len);
@@ -243,12 +258,13 @@ given ByteBuffer {
         return result;
     };
 
-    /// 消费转移（slice-design）：整块转成可写切片，self 置空（掏空先于转移）。
+    /// Consuming transfer (slice-design): convert the whole block to a writable
+    /// slice and empty `self` (emptying precedes the transfer).
     public into_slice(self): []mutable UInt8 = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("into_slice");
         };
-        // 移出式交接（同 List.into_frozen_list）：零 retain。
+        // Move-out handoff (like `List.into_frozen_list`): zero retains.
         let block = take_memory[Block[UInt8]](&self.block as *mutable Block[UInt8]);
         let len = block.len;
         init_memory[Block[UInt8]](
@@ -312,8 +328,10 @@ given ByteBuffer: Writer {
 
     /// Write bytes from `from[span]` at the cursor, returning the count written and growing the buffer past its end.
     public write(self, from: []UInt8 =): Result[Int] = {
-        // 借出期间的写 = 修改正被借看的块（窗口悬垂）——预防式 panic，同
-        // into_slice 的修改锁纪律（2026-12-04 补 write 入口）。
+        // A write during a borrow modifies a block currently being inspected by
+        // the borrowed view (the window would dangle), so panic preemptively
+        // under the same mutation-lock discipline as `into_slice` (the `write`
+        // entry check was added 2026-12-04).
         if self.lock_depth != 0 then {
             panic_modified_during("write");
         };

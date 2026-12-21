@@ -1491,8 +1491,9 @@ int32_t __koral_try_waitpid(uint32_t pid, int32_t* exit_code, int32_t* signal_nu
 
 #if defined(_WIN32) || defined(_WIN64)
 
-// CommandLineToArgvW 规则的单参引用：N 个反斜杠 + 引号 → 2N+1 反斜杠 + 引号
-// （结尾则 2N）。返回写入后的偏移。
+// Quote one argument according to CommandLineToArgvW: N backslashes plus a
+// quote become 2N+1 backslashes plus a quote (or 2N at the end). Return the
+// offset after writing.
 static int koral_quote_one(char* dst, int pos, int cap, const char* arg) {
     if (pos < cap) dst[pos++] = '"';
     int backslashes = 0;
@@ -1522,7 +1523,8 @@ static int koral_quote_one(char* dst, int pos, int cap, const char* arg) {
     return pos;
 }
 
-// 全参逐个引用成一条命令行（每参都带引号），返回写入后的偏移。
+// Quote all arguments into one command line (each argument is quoted), and
+// return the offset after writing.
 static int koral_build_cmdline(char* dst, int cap, char* const* argv, int argc) {
     int pos = 0;
     for (int i = 0; i < argc && pos < cap - 64; i++) {
@@ -1790,8 +1792,9 @@ int32_t __koral_spawn(
         (envc >= 0) ? (char* const*)envp : NULL,
         (cwd && cwd[0]) ? (const char*)cwd : NULL);
     wchar_t* wmodule = NULL;
-    // 解析后的 UTF-8 路径留一份（.bat/.cmd 的 /c 体首参用它——cmd 自己的
-    // CWD 搜索序不参与，同 #18 的搜索序契约）。
+    // Keep a copy of the resolved UTF-8 path (used as the first argument of the
+    // /c body for .bat/.cmd; cmd's own CWD search order is not involved,
+    // matching the search-order contract from #18).
     char resolved_utf8[8192];
     resolved_utf8[0] = '\0';
     if (resolved) {
@@ -1841,12 +1844,16 @@ int32_t __koral_spawn(
         if (env_block) free(env_block);
         goto fail;
     }
-    // .bat/.cmd 只能经 cmd.exe 执行（CreateProcess 不跑批处理；无参的歪打
-    // 正着、带参必坏）。包裹形 `"<System32>\cmd.exe" /c ""<resolved>" <args>""`
-    // ——/c 的首尾引号对会被 cmd 剥掉、留下逐参引用的原命令行；首参用解析
-    // 后路径（防 CWD 影子）。契约（BatBadBut 同款）：批处理参数禁含 cmd
-    // 元字符 & | < > ^ % ! " 与控制字符——批文件会二次解析参数，完整转义
-    // 不存在；复杂参数请显式调 cmd.exe 自行拼装。
+    // .bat/.cmd can run only through cmd.exe (CreateProcess does not execute
+    // batch files; the no-argument case works only by accident, and arguments
+    // always break it). The wrapper is
+    // `"<System32>\cmd.exe" /c ""<resolved>" <args>""`: cmd strips /c's outer
+    // quote pair and leaves the original command line with each argument
+    // quoted. Use the resolved path as the first argument to avoid a CWD
+    // shadow. Contract (same as BatBadBut): batch arguments must not contain the
+    // cmd metacharacters & | < > ^ % ! ", or control characters. Batch files
+    // parse arguments a second time, and complete escaping is impossible; build
+    // complex arguments by explicitly invoking cmd.exe.
     wchar_t* wapp = wmodule;
     wchar_t wcmd_exe[MAX_PATH * 8];
     {
@@ -2291,7 +2298,7 @@ int32_t __koral_spawn(
                     KORAL_SPAWN_CHILD_FAIL(errno);
                 close(stderr_file);
             } else if (stderr_mode == 4) {
-                // ToStdout: 与 stdout 同管道合流。
+                // ToStdout: merge with stdout onto the same pipe.
                 if (dup2(STDOUT_FILENO, STDERR_FILENO) < 0)
                     KORAL_SPAWN_CHILD_FAIL(errno);
             }
@@ -2422,7 +2429,7 @@ int32_t __koral_spawn(
                 &actions, null_fd, STDERR_FILENO);
             if (spawn_err != 0) goto posix_spawn_fail;
         } else if (stderr_mode == 4) {
-            // ToStdout: 与 stdout 同管道合流。
+            // ToStdout: merge with stdout onto the same pipe.
             spawn_err = posix_spawn_file_actions_adddup2(
                 &actions, STDOUT_FILENO, STDERR_FILENO);
             if (spawn_err != 0) goto posix_spawn_fail;
@@ -2500,7 +2507,7 @@ fail:
     if (null_fd >= 0) close(null_fd);
     errno = spawn_fail_errno;
     __koral_errno_record_error(spawn_fail_errno);
-    // Spawn error classification (Command.spawn 的 SpawnError 三分类）：
+    // Spawn error classification (the three `Command.spawn` SpawnError classes):
     // -2 = program not found, -3 = permission denied, -1 = other.
     if (errno == ENOENT) return -2;
     if (errno == EACCES || errno == EPERM) return -3;
@@ -2550,9 +2557,10 @@ static int dynbuf_append(DynBuf* b, const uint8_t* src, uint64_t n) {
     return 0;
 }
 
-// timeout_ms < 0 = 无限等待到 EOF；>= 0 = 宽限期限（到点带着已读数据返回，
-// *out_timed_out = 1）——Command.set_timeout 的「读管道给宽限期，到点关闭
-// 读端」。out_timed_out 可为 NULL。
+// timeout_ms < 0 waits for EOF indefinitely; timeout_ms >= 0 is a grace period
+// (return at the deadline with the data already read and *out_timed_out = 1).
+// This implements `Command.set_timeout`: grant the pipe read a grace period,
+// then close the read end when it expires. out_timed_out may be NULL.
 static int32_t __koral_read_all_pipes_impl(int32_t stdout_fd, int32_t stderr_fd,
                               int64_t timeout_ms,
                               uint8_t** out_stdout, uint64_t* out_stdout_len,

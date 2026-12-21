@@ -52,9 +52,10 @@ private let stdio_to_int(s: IoRedirect): Int32 = when s in {
     .File(_) then Int32(3),
     .StdoutPipe(_) then Int32(3),
     .StderrPipe(_) then Int32(3),
-    // stdin 喂字节：库内建管道后泵入（等同 Piped 的子端）。
+    // Feed stdin bytes by creating and pumping a pipe in the library
+    // (equivalent to the child end of Piped).
     .Bytes(_) then Int32(1),
-    // stderr 与 stdout 合流（运行时 mode 4）。
+    // Merge stderr into stdout (runtime mode 4).
     .ToStdout() then Int32(4),
 };
 
@@ -71,7 +72,7 @@ private let stdio_to_fd(s: IoRedirect): Int32 = when s in {
     .ToStdout() then Int32(0) - 1,
 };
 
-/// 超时等待的轮询小睡（一次性 Timer，2ms 粒度）。
+/// Short polling sleep for timed waits (a one-shot Timer with 2ms granularity).
 private let proc_poll_sleep(): Void = {
     let d = when Duration.new(seconds = 0, nanoseconds = 2000000) in {
         .Ok(v) then v,
@@ -96,7 +97,8 @@ private let argv_to_ptrs(argv: List[CString]): **UInt8 = {
     return ptrs;
 };
 
-/// `NAME=VALUE` 条目的名字段字节宽度：到首个 `=`（无 `=` 则整条）。
+/// Byte width of the name field in a `NAME=VALUE` entry, up to the first `=`,
+/// or the entire entry when there is no `=`.
 private let env_entry_name_len(entry: CString): Int = {
     let p = unsafe { entry.borrow_ptr() };
     let mutable i = 0;
@@ -111,7 +113,8 @@ private let env_entry_name_len(entry: CString): Int = {
     return entry.count();
 };
 
-/// 条目的名字段是否就是 `name` 的字节（字节级比对，不经 UTF-8 解码）。
+/// Whether the entry's name field is exactly the bytes of `name` (compared
+/// byte-for-byte without UTF-8 decoding).
 private let env_entry_named(entry: CString, name: String): Bool = {
     let nlen = env_entry_name_len(entry);
     if nlen != name.count() then {
@@ -151,16 +154,17 @@ private let env_entries_remove(entries: List[CString], name: String): Void = {
 ///            empty base)
 /// Returns the merged "KEY=VALUE" block to pass as the whole child environment.
 private let build_env_strings(actions: List[EnvAction]): Result[List[CString]] = {
-    // 从父环境的**原始字节条目**起手（env_all_raw：NAME=VALUE 原形，非 UTF-8
-    // 条目原样保留），动作按名字节级合并。不能经 env_all 解码重建——文本
-    // 严格族遇非 UTF-8 条目直接 panic。
+    // Start from the parent's **raw byte entries** (env_all_raw preserves the
+    // original NAME=VALUE form, including non-UTF-8 entries), then merge
+    // actions by name bytes. Do not reconstruct through env_all: its
+    // UTF-8-strict text operations panic on non-UTF-8 entries.
     let mutable result: List[CString] = env_all_raw().to_list();
     for action in actions then {
         when action in {
             .Set(name, value) then {
                 env_entries_remove(result, name);
-                // name/value 是 String（合法 UTF-8、无内嵌 NUL 经 from_string
-                // 检查），拼接条目走 checked 形。
+                // name/value are Strings (valid UTF-8 with embedded NUL rejected
+                // by from_string), so use the checked entry-construction form.
                 let entry = CString.from_string("\(name)=\(value)") or return;
                 result.push(entry);
             },
@@ -182,8 +186,9 @@ private let env_strs_to_ptrs(strs: List[CString]): **UInt8 = {
     if count == 0 then {
         return null;
     };
-    // 表要带 NULL 终止符：运行时的 PATH 提取按「走到 null」遍历（POSIX
-    // envp 惯例），缺终止符会在只落 PATH 的解析里越界读（2026-12-04 修）。
+    // The table needs a NULL terminator: runtime PATH extraction walks until
+    // null, following the POSIX envp convention. Without it, PATH-only
+    // resolution reads out of bounds (fixed 2026-12-04).
     let ptrs = unsafe {
         alloc_memory[*UInt8](UInt(count + 1))
     };
@@ -199,7 +204,7 @@ private let env_strs_to_ptrs(strs: List[CString]): **UInt8 = {
 };
 
 // ============================================================================
-// SpawnError — Command.spawn 的失败分类
+// SpawnError - Command.spawn failure classification
 // ============================================================================
 
 protected type sendable SpawnErrorValue {
@@ -276,7 +281,7 @@ given SpawnError: Error {
 };
 
 // ============================================================================
-// RunError — Command.run / run_output 的失败分类
+// RunError - Command.run / run_output failure classification
 // ============================================================================
 
 protected type sendable RunErrorValue {
@@ -350,12 +355,14 @@ given RunError: Error {
     };
 };
 
-/// run()/run_output() 的非超时失败统一包成 `RunErrorKind.Other`（超时由调用点
-/// 自己分类成 `Timeout`）——返回面不再混裸字符串/SpawnError。
+/// Wrap non-timeout failures from run()/run_output() consistently as
+/// `RunErrorKind.Other` (the call site classifies timeouts as `Timeout`);
+/// the returned error surface no longer mixes raw strings and SpawnError.
 private let run_error_wrap(program: String, e: Error): RunError =
     RunError.other(program, e);
 
-/// `run()` 限时形的空输出占位（run 不捕获 stdout/stderr）。
+/// Empty-output placeholder for timed `run()` (run does not capture
+/// stdout/stderr).
 private let run_empty_partial(): FrozenList[UInt8] = List[UInt8].new().into_frozen_list();
 
 // ============================================================================
@@ -470,11 +477,13 @@ given Command {
         return self;
     };
 
-    /// 为 `run` / `run_output` 设超时（位置参数 `timeout: Option[Duration]`：`Some`
-    /// 设限时、`None` 清除）。到限先杀根进程
-    /// （SIGKILL；**孙进程不杀**——超时杀只作用于直接子进程，孙进程的
-    /// 生命周期归其父），读管道给宽限期（内部固定 1s），到点关闭读端，
-    /// 返回类型化的 `RunErrorKind.Timeout`（消息 "timeout: <program>"）。
+    /// Set the timeout for `run` / `run_output` with the positional parameter
+    /// `timeout: Option[Duration]`: `Some` sets a deadline and `None` clears it.
+    /// At the deadline, kill the root process (SIGKILL; **grandchildren are
+    /// not killed**, so timeout killing affects only the direct child and the
+    /// grandchildren's lifetime remains with their parent), allow a grace
+    /// period for pipe reads (fixed internally at 1s), then close the read end
+    /// and return typed `RunErrorKind.Timeout` (`"timeout: <program>"`).
     public with_timeout(self, timeout: Option[Duration]): Command = {
         self.storage.timeout = timeout;
         return self;
@@ -486,7 +495,8 @@ given Command {
     /// The program this command runs.
     public program(self): String = self.storage.program;
 
-    /// The argument list（拷贝出口：托管列表别名不外泄，改返回值不影响本命令）.
+    /// The argument list (a copied export: the managed list's alias is not
+    /// exposed, so changing the result does not affect this command).
     public arguments(self): List[String] = self.storage.arguments.clone();
 
     /// The configured working directory (`None` = inherit the parent's).
@@ -522,8 +532,9 @@ given Command {
         // the actions merge into a copy of the current environment and the
         // merged block is the child's complete environment.
         let has_env_actions = not self.storage.env_actions.is_empty();
-        // 动作合并走字节保真形：env_all_raw 的 NAME=VALUE 原形条目直接进
-        // envp，不经 String 世界往返。
+        // Merge actions with byte preservation: env_all_raw's original
+        // NAME=VALUE entries go directly into envp without a round trip through
+        // the String world.
         let mutable env_cs = List[CString].new();
         if has_env_actions then {
             env_cs = build_env_strings(self.storage.env_actions) or return;
@@ -582,8 +593,10 @@ given Command {
             };
         };
 
-        // spawn 之后释放本 builder 持有的管道/文件重定向：fd 已 dup 进子进
-        // 程，父侧的 File/管道句柄在这里归还（编排流的值传递到此为止）。
+        // After spawn, release the pipe/file redirections held by this
+        // builder: their fds have already been duplicated into the child, so
+        // the parent's File/pipe handles are returned here (the forwarding
+        // stream no longer owns them).
         let stdin_bytes = when self.storage.stdin_cfg in {
             .Bytes(data) then Option[FrozenList[UInt8]].Some(data),
             _ then Option[FrozenList[UInt8]].None(),
@@ -593,8 +606,8 @@ given Command {
         self.storage.stderr_cfg = IoRedirect.Inherit();
 
         if result != 0 then {
-            // -2 = not found, -3 = permission denied, 其余 = other（SpawnError
-            // 三分类，程序名随身）。
+            // -2 = not found, -3 = permission denied, all others = other
+            // (SpawnError's three classifications, with the program attached).
             let program = self.storage.program;
             let cause = system_error_from_platform(
                 operation = "spawn process",
@@ -615,9 +628,11 @@ given Command {
             make_process_storage(proc.pid, proc.stdin_fd, proc.stdout_fd, proc.stderr_fd),
         );
 
-        // stdin 喂字节（IoRedirect.Bytes）：库内边读边写——管道先同步取走
-        // （否则 wait_output 的「未取即关」会抢走它），泵入交给后台任务，
-        // 任务尾的句柄析构关写端 = EOF。
+        // Feed stdin bytes (IoRedirect.Bytes). The library reads and writes
+        // concurrently: synchronously take the pipe first (otherwise
+        // wait_output's close-if-untaken path would steal it), then let a
+        // background task pump the input. The handle's destructor closes the
+        // write end at task exit, producing EOF.
         if stdin_bytes is .Some(data) then {
             if child.take_stdin_pipe() is .Some(pipe) then {
                 let payload = data;
@@ -654,8 +669,9 @@ given Command {
                 when timeout in {
                     .None() then child.wait(),
                     .Some(t) then {
-                        // 限时形：轮询 try_wait 到限；到限杀根进程（孙进程
-                        // 不杀），返回 timeout 错误。
+                        // Timed form: poll try_wait until the deadline, then
+                        // kill the root process (not grandchildren) and
+                        // return a timeout error.
                         let start = MonoTime.now();
                         while true then {
                             when child.try_wait() in {
@@ -700,9 +716,9 @@ given Command {
     /// Synchronously execute the command, capture stdout/stderr, and wait for completion.
     /// Forces stdout/stderr to Piped mode to capture output.
     public run_output(self): Result[CommandOutput] = {
-        // Force stdout to Piped to capture output. stderr 强推 Piped 只在
-        // 缺省（Inherit）时——显式选择（ToStdout 合流/Null/File/管道链接）
-        // 尊重调用方。
+        // Force stdout to Piped to capture output. Force stderr to Piped only
+        // for the default (Inherit), preserving explicit choices (ToStdout
+        // merging, Null, File, or pipe linking).
         self.storage.stdout_cfg = IoRedirect.Piped();
         if self.storage.stderr_cfg is .Inherit() then {
             self.storage.stderr_cfg = IoRedirect.Piped();
@@ -714,8 +730,10 @@ given Command {
                 when timeout in {
                     .None() then child.wait_output(),
                     .Some(t) then {
-                        // 限时形：管道读限时；到限杀根进程、读管道给 1s 宽
-                        // 限、到点关闭读端（wait_output_within 收口）。
+                        // Timed form: limit the pipe read; at the deadline,
+                        // kill the root process and allow a 1s pipe-read grace
+                        // period, then close the read end
+                        // (wait_output_within performs cleanup).
                         let grace = when Duration.new(seconds = 1, nanoseconds = 0) in {
                             .Ok(g) then g,
                             .Error(_) then t,
@@ -723,9 +741,11 @@ given Command {
                         when child.wait_output_within(t, grace) in {
                             .Ok(pair) then {
                                 if pair.second then {
-                                    // 到限被杀：死前读到的输出随 Timeout 带走
-                                    // （2026-12-04；此前连数据一起扔、调用方只
-                                    // 剩 "timeout" 字符串可比对）。
+                                    // Killed at the deadline: carry output read
+                                    // before termination into Timeout
+                                    // (2026-12-04; previously the data was
+                                    // discarded with only a "timeout" string
+                                    // left for the caller to compare).
                                     Result[CommandOutput].Error(
                                         RunError.timeout(
                                             self.storage.program,

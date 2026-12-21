@@ -111,6 +111,8 @@ a bare test file uses the directory containing that file.
 | `--module <name>` | Select a module (package CLI) |
 | `--target-module <name>` | Select a module (`koralc`; `--module` is an alias) |
 | `--filter <text>` | Run names containing `text` |
+| `--exact` | Make `--filter` match the complete test name |
+| `--skip <text>` | Exclude names containing `text`; repeat for multiple patterns |
 | `--list` | List discovered names without compiling a test executable |
 | `--verbose` | Show passes, skips, and buffered logs |
 | `--isolate` | Run each top-level test in its own process |
@@ -122,6 +124,9 @@ immediately. `--isolate` makes every top-level test use a separate process:
 ```bash
 koral test --isolate
 ```
+
+Selection options compose: `--exact` changes only `--filter`, while each
+`--skip` removes matches after filtering. They also apply to `--list`.
 
 Subtests always run in their parent top-level test process.
 Expected panic and exit tests remain parent-observed and do not make panic or

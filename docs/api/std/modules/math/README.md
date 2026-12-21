@@ -627,8 +627,8 @@ ldexp(x: Self, exp: Int): Self
 ##### `next_after`
 
 The next representable value after `self` toward `to` (C `nextafter`);
-equal values return `self`, NaN propagates. (`to =` 介词标签：同型
-双操作数防换位。)
+equal values return `self`, NaN propagates. (`to =` is a preposition
+label that prevents same-typed binary operands from being swapped.)
 
 ```koral
 next_after(self, to: Self =): Self
@@ -3386,10 +3386,12 @@ swap_bytes(self): Self
 - **Target:** [`Integer`](../../modules/math/README.md#trait-integer)
 - **Defined in:** [`std/math`](../../modules/math/README.md)
 
-Combinatorics and integer roots for every `Integer`. 工具块共享体：
-Self 值无字面量可借，一/零用 `self.pow(0)`/`self - self` 构造。
-溢出随运算律：非 Wrapping 型乘/加溢出即 panic（组合数学在 Wrapping
-型上无意义——回绕出错误结果，勿用）。
+Combinatorics and integer roots for every `Integer`. This shared helper
+body constructs one/zero with `self.pow(0)`/`self - self` because no literal
+`Self` value is available. Overflow follows the arithmetic's own rules:
+multiplication/addition panics on overflow for non-`Wrapping` types
+(combinatorics is meaningless on `Wrapping` types because wraparound yields
+incorrect results; do not use it there).
 
 **Related types:** [`Integer`](../../modules/math/README.md#trait-integer)
 
@@ -3397,7 +3399,7 @@ Self 值无字面量可借，一/零用 `self.pow(0)`/`self - self` 构造。
 
 ##### `isqrt`
 
-The floor of the square root of self（Rust `isqrt` 同位）；panics on
+The floor of the square root of self (the counterpart to Rust's `isqrt`); panics on
 a negative self.
 
 ```koral
@@ -3406,7 +3408,7 @@ isqrt(self): Self
 
 ##### `factorial`
 
-self!（Python `math.factorial` 同位）；panics on a negative self and
+self! (the counterpart to Python's `math.factorial`); panics on a negative self and
 on overflow (the multiply's own law).
 
 ```koral
@@ -3415,7 +3417,7 @@ factorial(self): Self
 
 ##### `comb`
 
-The binomial coefficient C(self, k)（Python `math.comb` 同位）:
+The binomial coefficient C(self, k) (the counterpart to Python's `math.comb`):
 `k > self` gives 0, a negative `k` panics, and the multiplies follow
 the overflow law (an intermediate may panic where the result would
 have fit -- full precision belongs in a future bignum package).
@@ -3426,7 +3428,7 @@ comb(self, k: Self): Self
 
 ##### `perm`
 
-The number of k-permutations of self（Python `math.perm` 同位）:
+The number of k-permutations of self (the counterpart to Python's `math.perm`):
 `k > self` gives 0, a negative `k` panics.
 
 ```koral

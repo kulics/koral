@@ -12,8 +12,9 @@
 ### `Ipv4Addr`
 
 IPv4 address type, stored as four octets.
-An IPv4 address as four octets. 表示用定长数组（`[4]UInt8`，值语义零
-RC）；构造双入口——标量 `new(a, b, c, d)` 与数组 `from_octets`。
+An IPv4 address as four octets, represented by a fixed-size array
+(`[4]UInt8`) with value semantics and zero RC. Construction has two entry
+points: scalar `new(a, b, c, d)` and array-based `from_octets`.
 
 ```koral
 type sendable Ipv4Addr
@@ -23,8 +24,9 @@ type sendable Ipv4Addr
 ### `Ipv6Addr`
 
 IPv6 address type, stored as eight 16-bit segments.
-An IPv6 address as eight segments. 表示用定长数组（`[8]UInt16`）；
-构造双入口——标量 `new(...)` 与数组 `from_segments`。
+An IPv6 address as eight segments, represented by a fixed-size array
+(`[8]UInt16`). Construction has two entry points: scalar `new(...)` and
+array-based `from_segments`.
 
 ```koral
 type sendable Ipv6Addr
@@ -378,7 +380,7 @@ segments(self): [8]UInt16
 ##### `zone`
 
 Return the zone (scope) suffix, as in `fe80::1%en0`, or `None`
-(Go `netip.Addr.Zone` 同位).
+(the counterpart to Go's `netip.Addr.Zone`).
 
 ```koral
 zone(self): Option[String]

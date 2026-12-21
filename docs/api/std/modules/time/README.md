@@ -345,8 +345,8 @@ parse(s: String): Result[ClockTime]
 - **Target:** [`ClockTime`](../../modules/time/README.md#type-clocktime)
 - **Defined in:** [`std/time`](../../modules/time/README.md)
 
-strftime-style pattern parsing（`Formattable.format` 的 spec = strftime
-模式方言；同族共享 `Date` 和 `DateTime`）。
+strftime-style pattern parsing (`Formattable.format` uses the strftime
+pattern dialect shared with `Date` and `DateTime`).
 
 **Related types:** [`ClockTime`](../../modules/time/README.md#type-clocktime), [`String`](../../modules/std/README.md#type-string), [`Result`](../../modules/std/README.md#type-result)
 
@@ -371,7 +371,7 @@ parse_formatted(s: String, with: String =): Result[ClockTime]
 - **Defined in:** [`std/time`](../../modules/time/README.md)
 
 Formattable for `ClockTime`: `spec` is a strftime-style pattern (Python
-strftime 拼法；指令集见 time_format 引擎). Time specifiers only -- a date
+strftime syntax; see the time_format engine for the directives). Time specifiers only -- a date
 or zone specifier panics (no such concept here); so does an unknown one.
 
 **Related types:** [`ClockTime`](../../modules/time/README.md#type-clocktime), [`Formattable`](../../modules/text/README.md#trait-formattable), [`String`](../../modules/std/README.md#type-string)
@@ -670,8 +670,8 @@ parse(s: String): Result[Date]
 - **Target:** [`Date`](../../modules/time/README.md#type-date)
 - **Defined in:** [`std/time`](../../modules/time/README.md)
 
-strftime-style pattern parsing（`Formattable.format` 的 spec = strftime
-模式方言；同族共享 `ClockTime` 和 `DateTime`）。
+strftime-style pattern parsing (`Formattable.format` uses the strftime
+pattern dialect shared with `ClockTime` and `DateTime`).
 
 **Related types:** [`Date`](../../modules/time/README.md#type-date), [`String`](../../modules/std/README.md#type-string), [`Result`](../../modules/std/README.md#type-result)
 
@@ -696,9 +696,9 @@ parse_formatted(s: String, with: String =): Result[Date]
 - **Defined in:** [`std/time`](../../modules/time/README.md)
 
 Formattable for `Date`: `spec` is a strftime-style pattern (Python
-strftime 拼法；指令集见 time_format 引擎). Date specifiers only -- a time
+strftime syntax; see the time_format engine for the directives). Date specifiers only -- a time
 or zone specifier panics (no such concept here); so does an unknown one
-(`String.format` 的 spec 违规则).
+(following the invalid-spec rule of `String.format`).
 
 **Related types:** [`Date`](../../modules/time/README.md#type-date), [`Formattable`](../../modules/text/README.md#trait-formattable), [`String`](../../modules/std/README.md#type-string)
 
@@ -1233,8 +1233,8 @@ parse(s: String): Result[DateTime]
 - **Target:** [`DateTime`](../../modules/time/README.md#type-datetime)
 - **Defined in:** [`std/time`](../../modules/time/README.md)
 
-strftime-style pattern parsing（`Formattable.format` 的 spec = strftime
-模式方言；同族共享 `Date` 和 `ClockTime`）. The zone is
+strftime-style pattern parsing (`Formattable.format` uses the strftime
+pattern dialect shared with `Date` and `ClockTime`). The zone is
 carried by the value itself, so `%z`/`%Z` work here.
 
 **Related types:** [`DateTime`](../../modules/time/README.md#type-datetime), [`String`](../../modules/std/README.md#type-string), [`Result`](../../modules/std/README.md#type-result)
@@ -1262,8 +1262,8 @@ parse_formatted(s: String, with: String =): Result[DateTime]
 - **Defined in:** [`std/time`](../../modules/time/README.md)
 
 Formattable for `DateTime`: `spec` is a strftime-style pattern (Python
-strftime 拼法；指令集见 time_format 引擎). An unknown specifier panics
-(`String.format` 的 spec 违规则).
+strftime syntax; see the time_format engine for the directives). An unknown specifier panics
+(following the invalid-spec rule of `String.format`).
 
 **Related types:** [`DateTime`](../../modules/time/README.md#type-datetime), [`Formattable`](../../modules/text/README.md#trait-formattable), [`String`](../../modules/std/README.md#type-string)
 

@@ -113,7 +113,8 @@ given Regex {
     };
 
     /// Replace every match in `text` with `with`, expanding `$0`..`$9` and `$$` as in `replace`.
-    /// 紧接上一匹配结束位置的零宽匹配跳过（Go 规则），该处字符原样并入。
+    /// A zero-width match immediately after the previous match ends is skipped
+    /// (the Go rule), and that position's character is copied unchanged.
     public replace_all(self, text: String, with: String =): String = {
         let mutable result = StringBuilder.new();
         let mutable offset = 0;
@@ -125,7 +126,8 @@ given Regex {
             when self.captures(text, from = offset) in {
                 .Some(c) then {
                     if c.start() == c.end() and c.start() == prev_end then {
-                        // 跳过：只把该处的一个字符并进结果，不出替换。
+                        // Skip it: copy only the character at this position into
+                        // the result, without performing a replacement.
                         if offset < text_len then {
                             let next = regex_next_offset(text, offset);
                             result.push_string(text.substring(offset..<next));
@@ -142,7 +144,8 @@ given Regex {
                         prev_end = c.end();
                         if c.end() == offset then {
                             if offset < text_len then {
-                                // 零宽匹配的步进按码点走（整符并入，不错切多字节）。
+                                // Advance zero-width matches by code point, copying
+                                // whole runes without splitting multibyte text.
                                 let next = regex_next_offset(text, offset);
                                 result.push_string(text.substring(offset..<next));
                                 offset = next;
@@ -166,12 +169,14 @@ given Regex {
         return if not had_match then text else result.to_string();
     };
 
-    // 展开替换字符串中的反向引用：
-    //   `$0`..`$9`  单个数字组；多位组走 `${10}`（裸数字串恒一位，`$12` =
-    //   组 1 后跟字面 2，Python re.sub 形）
-    //   `$name` / `${name}`  命名组
-    //   `$$`  字面 `$`
-    // 未知组展开为空（Go 规则）；`${}` 与未闭合的 `${` 按字面处理。
+    // Expand backreferences in the replacement string:
+    //   `$0`..`$9`  a single-digit group; use `${10}` for multiple digits
+    //                (a bare digit sequence is always one digit, so `$12` means
+    //                group 1 followed by a literal 2, as in Python `re.sub`)
+    //   `$name` / `${name}`  a named group
+    //   `$$`  a literal `$`
+    // Unknown groups expand to empty (the Go rule); `${}` and an unclosed `${`
+    // are treated literally.
     expand_replacement(replacement: String, c: Captures): String = {
         let mutable result = StringBuilder.new();
         let mutable i = 0;
@@ -190,7 +195,7 @@ given Regex {
                     let group_idx = Int((next - '0'));
                     when c.group(group_idx) in {
                         .Some(g) then result.push_string(g.text()),
-                        .None() then {}, // 未匹配的组替换为空
+                        .None() then {}, // An unmatched group expands to empty
                     };
                     i += 2;
                     continue;
@@ -206,7 +211,7 @@ given Regex {
                         i = j + 1;
                         continue;
                     };
-                    // `${}` 或未闭合：按字面。
+                    // `${}` or an unclosed reference: treat it literally.
                 } else if expand_ref_name_byte(next) then {
                     let start = i + 1;
                     let mutable j = start;
@@ -248,8 +253,9 @@ given Regex {
     };
 
     /// Replace every match in `text` with the string `with` builds from it.
-    /// Zero-width matches step one rune at a time; 紧接上一匹配结束位置的
-    /// 零宽匹配跳过（Go 规则），该处字符原样并入。
+    /// Zero-width matches step one rune at a time. A zero-width match
+    /// immediately after the previous match ends is skipped (the Go rule), and
+    /// that position's character is copied unchanged.
     public replace_all_fn(self, text: String, with: (Captures) -> String =): String = {
         let mutable result = StringBuilder.new();
         let mutable offset = 0;
@@ -261,7 +267,8 @@ given Regex {
             when self.captures(text, from = offset) in {
                 .Some(c) then {
                     if c.start() == c.end() and c.start() == prev_end then {
-                        // 跳过：只把该处的一个字符并进结果，不出替换。
+                        // Skip it: copy only the character at this position into
+                        // the result, without performing a replacement.
                         if offset < text_len then {
                             let next = regex_next_offset(text, offset);
                             result.push_string(text.substring(offset..<next));

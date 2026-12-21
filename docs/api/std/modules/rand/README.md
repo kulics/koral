@@ -94,7 +94,8 @@ random[R: RandomSource](source: R): Self
 - **Defined in:** [`std/rand`](../../modules/rand/README.md)
 
 Typed draws, bounded integers, and collection utilities on every
-`RandomSource`（原 `Random[R]` 包装类型的方法面，现直接扩展在源上）。
+`RandomSource` (formerly the method surface of the `Random[R]` wrapper, now
+extended directly on the source).
 
 **Related types:** [`RandomSource`](../../modules/rand/README.md#trait-randomsource), [`Randomizable`](../../modules/rand/README.md#trait-randomizable), `T`, [`Range`](../../modules/std/README.md#type-range), [`Int`](../../modules/std/README.md#type-int), [`UInt`](../../modules/std/README.md#type-uint), `Any`, [`List`](../../modules/std/README.md#type-list), `Void`, [`Option`](../../modules/std/README.md#type-option), [`Float64`](../../modules/std/README.md#type-float64), [`Result`](../../modules/std/README.md#type-result), [`UInt8`](../../modules/std/README.md#type-uint8)
 
@@ -144,8 +145,9 @@ shuffle[T: Any](self, list: List[T]): Void
 
 ##### `choose`
 
-Pick a uniformly random element from a read-only window (来源三门：
-`as_slice`/`into_slice`/`borrow_slice`). Returns None if the window is empty.
+Pick a uniformly random element from a read-only window (three source
+paths: `as_slice`/`into_slice`/`borrow_slice`). Returns `None` if the
+window is empty.
 
 ```koral
 choose[T: Any](self, list: []T): Option[T]
@@ -182,7 +184,8 @@ next_exponential(self, rate: Float64 = 1.0): Float64
 Draw `k` distinct elements in random order (reservoir sampling; Python
 `random.sample` shape). Panics when `k` is negative and returns an
 error when it is larger than the window; `k == 0` yields the empty
-list. The source is a read-only window (类型即不可修改).
+list. The source is a read-only window (and therefore cannot be
+modified).
 
 ```koral
 sample[T: Any](self, list: []T, k: Int): Result[List[T]]
@@ -193,7 +196,8 @@ sample[T: Any](self, list: []T, k: Int): Result[List[T]]
 ##### `choose_weighted`
 
 Draw one element with probability proportional to `weights` (one per
-element). The pair is one fixed table（并行数组同生共死），both are
+element). The pair is one fixed table (parallel arrays share the same
+lifetime), and both are
 read-only windows: a frozen table passes `as_slice()` (zero-copy,
 cross-thread), fresh lists `into_slice()`, kept lists `borrow_slice`.
 Errors on an empty list, a length mismatch, a negative weight, or an
@@ -207,7 +211,7 @@ choose_weighted[T: Any](self, list: []T, weights: []Float64 =): Result[T]
 
 ##### `fill_bytes`
 
-Fill `into` with random bytes (读入缓冲标签 `into`).
+Fill `into` with random bytes (the input-buffer label is `into`).
 
 ```koral
 fill_bytes(self, into: []mutable UInt8 =): Void
@@ -530,9 +534,11 @@ generate(self): UInt64
 - **Target:** [`SecureRandomSource`](../../modules/rand/README.md#type-securerandomsource)
 - **Defined in:** [`std/rand`](../../modules/rand/README.md)
 
-`fill_bytes` 的快速道（覆盖 `given RandomSource` 的逐字节扩展）：OS CSPRNG
-原生支持任意长度填充，一次系统调用完成——默认扩展是每字节一次 `generate`
-= 每字节一次系统调用。类型自有方法遮蔽 trait 扩展同名方法。
+Fast path for `fill_bytes` (overriding the byte-at-a-time extension from
+`given RandomSource`): the OS CSPRNG natively fills arbitrary lengths in one
+system call, whereas the default extension performs one `generate` call -- and
+thus one system call -- per byte. The type's own method shadows the trait
+extension with the same name.
 
 **Related types:** [`SecureRandomSource`](../../modules/rand/README.md#type-securerandomsource), [`UInt8`](../../modules/std/README.md#type-uint8), `Void`
 
@@ -550,7 +556,8 @@ new(): SecureRandomSource
 
 ##### `fill_bytes`
 
-Fill `into` with random bytes (读入缓冲标签 `into`), in ONE system call.
+Fill `into` with random bytes (the input-buffer label is `into`) in ONE
+system call.
 
 ```koral
 fill_bytes(self, into: []mutable UInt8 =): Void

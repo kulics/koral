@@ -2,16 +2,18 @@ using "std" { ... };
 // ============================================================================
 // std.time - strftime-style pattern engine
 // ============================================================================
-// `Date`/`ClockTime`/`DateTime` 的 `format_pattern`/`parse_pattern` 共用一件引擎。
-// spec 用 Python strftime 拼法（与 text.format 的 Python 式 format spec 对标
-// 口径一致）；v1 指令集：
-//   %Y %y %m %d %j %b %B %a %A   日期
-//   %H %M %S %I %p %f            时刻
-//   %z %Z                        时区（无时区概念的类型用到即 panic）
-//   %%                           字面 %
-// 名称一律英文（locale 留后）。format 遇未知指令 panic（同 String.format 的
-// spec 违规则）；parse_pattern 严格定宽、缺省字段取默认（月日 1、时刻 0——Go/
-// Python 同则），两位年份按 POSIX 分界（00-68→20xx，69-99→19xx）。
+// The `format_pattern`/`parse_pattern` methods of `Date`/`ClockTime`/`DateTime`
+// share one engine. Specs use Python strftime syntax, consistent with the
+// Python-style format-spec conventions of text.format. The v1 directive set is:
+//   %Y %y %m %d %j %b %B %a %A   date
+//   %H %M %S %I %p %f            time
+//   %z %Z                        zone (types with no zone concept panic)
+//   %%                           literal %
+// Names are always English (locale support is deferred). `format` panics on an
+// unknown directive, matching `String.format`'s invalid-spec rule. Parsing uses
+// strict fixed widths, and omitted fields receive defaults (month/day 1, time 0,
+// as in Go/Python). Two-digit years use the POSIX split (00-68 -> 20xx,
+// 69-99 -> 19xx).
 // ============================================================================
 
 /// A time point's format field face -- what `strftime` walks over.
@@ -62,7 +64,7 @@ protected let new_time_parse_fields(): TimeParseFields = TimeParseFields(
 );
 
 // --------------------------------------------------------------------------
-// name tables (English only, locale 留后)
+// Name tables (English only; locale support is deferred)
 // --------------------------------------------------------------------------
 
 private let month_short_names(): List[String] = [
@@ -127,7 +129,7 @@ private let format_offset(offset_secs: Int): String = {
     return b.to_string();
 };
 
-/// Render `spec` over `f`（strftime 语义）。未知指令 panic。
+/// Render `spec` over `f` with strftime semantics. Unknown directives panic.
 protected let strftime(spec: String, f: TimeFields): String = {
     let out = StringBuilder.new();
     let runes = spec.to_runes();
@@ -275,9 +277,10 @@ protected let resolve_hour(f: TimeParseFields): Int = {
     return 0;
 };
 
-/// Parse `s` against `spec`（strptime 语义，严格定宽）。缺省字段留在哨兵，
-/// 由调用方按类型补默认；两位年份按 POSIX 分界；`%a/%A/%Z` 只消费不入库，
-/// `%z` 认 `+HHMM`/`-HHMM`。
+/// Parse `s` against `spec` with strptime semantics and strict fixed widths.
+/// Missing fields remain as sentinels for the caller to fill by type. Two-digit
+/// years use the POSIX split; `%a/%A/%Z` are consumed but not stored; `%z`
+/// accepts `+HHMM`/`-HHMM`.
 protected let strptime(s: String, spec: String): Result[TimeParseFields] = {
     let text = s.to_runes();
     let pat = spec.to_runes();

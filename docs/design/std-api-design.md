@@ -100,7 +100,8 @@ Configuration verbs follow the receiver's semantic category:
   immediately changes observable state (`TcpSocket.set_read_timeout`,
   `HttpRequest.set_header`);
 - additive/list/DSL builder operations keep action verbs (`arg`, `args`,
-  `add`, `remove`, `clear`, `required`, `repeatable`) rather than adding `with_`.
+  `add`, `remove`, `clear`); cardinality configuration on already-typed config
+  values uses `with_required` / `with_repeatable`.
 
 `with_*` therefore signals configuration, not mutability by itself. It may
 mutate a linear builder handle or return an immutable replacement value.
@@ -372,10 +373,15 @@ Receiver choice and method naming should reinforce each other:
   `n ≥ 1` 否则 panic；全切用 `split`）。`n` 无默认值——同 `push_list` span 的
   强制位先例，防「默认全切」暗角。
 
-**`with` 的合法位**（2026-11-29 定案）：`with` 只有两个合规位置——
-**紧贴目标名词**（`with_base_name`/`with_ext_name` 族；`with_capacity` 曾同族，2026-12-04 并入 `new(capacity =)`），
-或**作命名参数标签**（`replace_all(pat, with =)` 族）。**悬空 with 不合规**
-（`parse_with` 这种动词+悬空 with 已废）。时间族定名 `format_pattern`/
+**`with` / `set_*` 的当前语义**：`with_*` 用于返回替换值或配置快照的
+immutable config/fluent builder，例如 `HttpClientConfig.with_redirect_policy`、
+`UrlBuilder.with_host`、`String.with_base_name`。`set_*` 只用于 live resource
+或 mutable domain object 的原位状态更新，例如
+`TcpSocket.set_read_timeout`、`HttpRequest.set_header`。`with` 也可作
+`replace_all(pat, with =)` 这类命名参数标签；不能悬空放在动词尾
+（`parse_with` 这种动词+悬空 with 已废）。`*_with_config` / `*_with_options`
+则把附加 policy 作为同一动作的明确输入，不改变上面的 receiver 规则。
+时间族定名 `format_pattern`/
 `parse_pattern`：`pattern` 是时间引擎词汇（strftime pattern），而 `spec`
 一词已被数值 format-spec（`Formattable`）占用——时间方法名不进 Formattable
 （文法不同：统一文法才是 trait 的价值），名字上也要把两种文法分开。
@@ -489,7 +495,8 @@ Koral 走值侧学派：式样是字符串不是对象，与 `to_string`/`parse`
 - immutable builder/config 返回 `Self` 或 `Result[Self]` 时用 `with_*`；
   live resource 的原位 mutation 返回 `Void` / `Result[Void]` 时用 `set_*`。
 - fluent DSL 的动作词（CLI 的 `flag` / `option` / `argument` / `subspec`）
-  是明确例外；这些名称描述语法动作，不是属性 setter。
+  是明确例外；这些名称描述语法动作，不是属性 setter。CLI config 值的
+  基数配置仍用 `with_repeatable` / `with_required`。
 - listener 类型包含完整 socket 语义名：`TcpSocketListener` /
   `UnixSocketListener` / `WebSocketListener`。API 不用只剩 `Listener` 的歧义名。
 - concrete type 的 associated function 通过类型静态调用，例如

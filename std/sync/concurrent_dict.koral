@@ -2,7 +2,7 @@ using "std" { ... };
 // ============================================================================
 // std.sync - ConcurrentDict (self-synchronized shared map)
 // ============================================================================
-// Design (concurrency-design.md §同步语义五级分层):
+// Design (concurrency-design.md §Five-Level Synchronization Semantics):
 // - L2 single steps: every operation is one linearizable step under the
 //   container's own read/write lock; inside the lock the only user code that
 //   runs is the key's `hash` / `eq` (contract: pure functions).
@@ -13,12 +13,14 @@ using "std" { ... };
 //   entry it updates and the loop panics instead of retrying forever (the
 //   entry record is gone -> the container's last writer decides). Normal
 //   contention retries with no attempt limit.
-// - Destructors NEVER run inside the lock (五级推论 1: a Drop is user code):
+// - Destructors NEVER run inside the lock (five-level corollary 1: a `Drop` is
+//   user code):
 //   displaced / deleted keys and values are extracted under the lock and
 //   released after the unlock; `clear` swaps the whole table out and drops it
 //   unlocked.
 // - Storage is SELF-CONTAINED -- its own open-addressing table below, no
-//   dependency on `Dict` / `hash_lookup` (完全解耦, 各自维护). Frozen
+//   dependency on `Dict` / `hash_lookup` (fully decoupled, with each structure
+//   maintaining its own invariants). Frozen
 //   snapshots leave through the package-internal `build_frozen_dict`.
 // ============================================================================
 
@@ -72,7 +74,8 @@ private let dict_stamp_tombstone[K: Hash, V: Any](
 /// slot holding `key`, or the slot an insertion should use (the first
 /// tombstone when one was seen, else the first empty slot). `capacity` is a
 /// power of two (or 0 for a table with no slots).
-// capacity 恒为 2 的幂，故 `& (capacity - 1)` 与 `% capacity` 等价，但省掉整数除法。
+// `capacity` is a power of two, so `& (capacity - 1)` is equivalent to
+// `% capacity` but avoids integer division.
 private let dict_find_slot[K: Hash, V: Any](
     slots: *mutable ConcurrentDictSlot[K, V],
     capacity: Int,
@@ -179,8 +182,9 @@ given[K: Hash and sendable, V: sendable] ConcurrentDict[K, V]: Drop {
 /// The linearizable operations of a `ConcurrentDict`.
 given[K: Hash and sendable, V: sendable] ConcurrentDict[K, V] {
 
-    /// 创建空并发 dict，`capacity` = 预留条目数（缺省 0 = 不分配槽数组）。
-    /// 负数 panic。
+    /// Create an empty concurrent dict. `capacity` is the number of entries to
+    /// reserve (default 0 means no slot array is allocated). A negative value
+    /// panics.
     public new(capacity: Int = 0): ConcurrentDict[K, V] = {
         if capacity < 0 then {
             panic("ConcurrentDict.new negative capacity");
@@ -230,8 +234,10 @@ given[K: Hash and sendable, V: sendable] ConcurrentDict[K, V] {
     private rehash_for(self, min_entries: Int): Void = {
         let old_capacity = self.capacity;
         let old_slots = self.slots;
-        // 新容量只由存活条目决定：负载保持 ≤ 0.5（min_entries * 2 < new_cap），
-        // 空表首次分配 16 槽；tombstone 主导触发时借此缩回合适容量。
+        // The new capacity depends only on live entries, keeping load at or
+        // below 0.5 (`min_entries * 2 < new_cap`). An empty table initially gets
+        // 16 slots; a tombstone-dominated trigger can shrink it to an
+        // appropriate capacity.
         let mutable new_cap = 16;
         while min_entries * 2 >= new_cap then {
             new_cap = new_cap * 2;
@@ -485,7 +491,7 @@ given[K: Hash and sendable, V: sendable] ConcurrentDict[K, V] {
     /// sendable-constrained (`V: sendable`). Cross-thread sharing of the
     /// closure itself is caught at the four crossing points (spawn capture,
     /// shared field, global, channel), never here (concurrency-design.md
-    /// §跨界检查).
+    /// §Cross-Boundary Checks).
     public update_and_get(self, key: K, f: (Option[V]) -> Option[V]): Option[V] = {
         while true then {
             self.rw_lock.lock_shared();

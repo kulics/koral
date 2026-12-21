@@ -175,11 +175,13 @@ given[T: sendable] Thread[T] {
         return outcome;
     };
 
-    /// Wait up to `timeout` for the thread to finish. `try_` 语义 = 操作可能
-    /// 不发生：Some = 到限前已结束并返回 completion；None = 到限仍在跑。
-    /// 零界轮询（"结束了吗？"）有意义，按缺省政策保留缺省（`0ms`）。对自身
-    /// 返回 Error；对已 detach 的线程返回 Error。并发争用他人持有时共享本次绝对期限；
-    /// 状态争用本身也不能把 `timeout` 延长。
+    /// Wait up to `timeout` for the thread to finish. `try_` semantics mean the
+    /// operation may not happen: Some means it finished before the deadline and
+    /// returns the completion; None means it is still running at the deadline.
+    /// A zero deadline is a meaningful poll ("finished yet?"), so the default
+    /// remains `0ms`. Returns Error for the current thread or an already
+    /// detached thread. Concurrent waiters share the absolute deadline of this
+    /// call; contention on the state itself cannot extend `timeout`.
     public try_wait(self, timeout: Duration = 0ms): Result[Option[T]] = {
         if self.thread_id == current_thread_id() then {
             return Result[Option[T]].Error("failed to wait thread");
@@ -207,7 +209,8 @@ given[T: sendable] Thread[T] {
                     );
                 };
                 if wait_result == 1 then {
-                    // 已结束：就地收割，状态机与 wait() 同轨。
+                    // Already finished: join in place and follow wait()'s state
+                    // transition.
                     let joined = unsafe {
                         __koral_thread_join(self.handle)
                     };

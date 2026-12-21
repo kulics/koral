@@ -1316,7 +1316,8 @@ static uint64_t __koral_current_thread_stack_size(void) {
     size_t size = 0;
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) == 0) {
-        // glibc 无条件解引用两个出参，NULL 会段错误：要 size 也必须给 base 一个实参。
+        // glibc unconditionally dereferences both output parameters, so NULL
+        // would segfault: retrieving size still requires a real base argument.
         void* base = NULL;
         (void)pthread_attr_getstack(&attr, &base, &size);
         pthread_attr_destroy(&attr);
@@ -1405,7 +1406,7 @@ int32_t __koral_run_main(int32_t argc, uint8_t** argv, int (*body)(void)) {
 }
 
 // ============================================================================
-// Short object lock (concurrency-design.md §对象锁语义)
+// Short object lock (concurrency-design.md, object-lock semantics)
 // ============================================================================
 
 void __koral_lock_init(struct __koral_Lock* lock) {
@@ -1457,7 +1458,7 @@ void __koral_spin_release(int32_t* lock) {
 }
 
 // ============================================================================
-// Scalar slot atomics (concurrency-design.md §对象锁语义)
+// Scalar slot atomics (concurrency-design.md, object-lock semantics)
 // ============================================================================
 // ============================================================================
 // Virtual-thread scheduler + park-based sync (virtual-thread-design.md P1)
@@ -3980,18 +3981,22 @@ int32_t __koral_spawn_concurrent(uint8_t** out_handle, uint64_t* out_tid,
 // ============================================================================
 // Global-initializer support (accessor + state model)
 // ============================================================================
-// 每个全局自带动一次初始化（per-variable once），不再共用一把进程锁：认领走
-// 状态字节的 CAS（0 -> 1），认领者跑初始化器，跑完以 release 发布 2。初始化器
-// 跑在**无锁**状态下，所以它去碰别的全局、拿别的锁都不会形成锁序死锁。
-// 同线程再入 = 初始化环：本线程的初始化栈认出名字，报
-// `global initialization cycle: a -> b -> a`；他线程只是等发布，自旋让步
-// （急切序在 main 体之前已把每个全局跑过一遍，这条等待路径基本不触发）。
+// Each global has its own once-only initialization, rather than sharing one
+// process-wide lock. A claimant CASes the state byte from 0 to 1, runs the
+// initializer, then release-publishes 2. Initializers run while **unlocked**,
+// so touching other globals or acquiring other locks cannot create lock-order
+// deadlocks. Same-thread re-entry is an initialization cycle: the current
+// thread's initialization stack recognizes the name and reports
+// `global initialization cycle: a -> b -> a`; other threads merely wait for
+// publication, spinning and yielding. The eager sequence runs every global
+// before the main body, so this wait path is rarely reached.
 
 void __koral_global_state_finish(uint8_t* state) {
     __atomic_store_n(state, 2, __ATOMIC_RELEASE);
 }
 
-// 认领初始化权：恰好一个调用者把 0 变成 1，输家走等待/环判定。
+// Claim initialization: exactly one caller changes 0 to 1; losers enter the
+// wait/cycle path.
 int32_t __koral_global_init_claim(uint8_t* state) {
     uint8_t expected = 0;
     return __atomic_compare_exchange_n(state, &expected, 1, 0, __ATOMIC_ACQ_REL,
@@ -4038,11 +4043,14 @@ uintptr_t __koral_hash_seed(void) {
     return expected;
 }
 
-// 初始化链随虚拟线程走（迁移安全）：初始化环是本执行体的再入性质。
-// P1b：从线程局部迁入 __koral_VtCtx 的 ginit 槽。
+// The initialization chain follows the virtual thread (migration-safe):
+// an initialization cycle is re-entry by the current execution context.
+// P1b: moved from thread-local storage into __koral_VtCtx's ginit fields.
 
-// 没抢到初始化权：本线程的初始化链里已有这个名字 => 环，报路径；
-// 否则是别的线程在跑，自旋让步等它发布（state == 2，release）。
+// Initialization was not claimed. If this name is already in the current
+// thread's initialization chain, report a cycle and its path. Otherwise another
+// thread is running the initializer, so spin and yield until it publishes
+// state == 2 with release ordering.
 void __koral_global_init_wait_or_cycle(uint8_t* state, const char* name) {
     __koral_VtCtx* gself = __koral_vt_ensure_bound();
     const char** __koral_global_init_stack = (const char**)gself->ginit_stack;

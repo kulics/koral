@@ -40,9 +40,11 @@ private let unsafe foreign __koral_find_program(name: *UInt8, out_buf: *UInt8, o
 /// Get the current process PID.
 public let current_pid(): UInt32 = __koral_getpid();
 
-/// pid 合法性（进程族自由函数的统一入口校验）：pid 0 = 整个进程组（信号会
-/// 打到自己组里）且 POSIX 等价"送给自己"，pid 超 int32 上限在 C ABI 侧折损
-/// ——两者都是参数错误，按错误面返回 Error（不 panic，调用方可处理）。
+/// PID validation (the common entry check for process-family free functions):
+/// pid 0 means the entire process group (which would signal this group) and is
+/// POSIX-equivalent to "send to self"; a pid above the int32 maximum is
+/// truncated at the C ABI boundary. Both are parameter errors and return
+/// Error through the error path (not panic), allowing the caller to handle it.
 private let validate_pid(pid: UInt32): Result[Void] = {
     if pid == 0 or pid > UInt(2147483647) then {
         return Result[Void].Error("process pid out of range: \(pid)");
@@ -81,8 +83,9 @@ public let kill_process(pid: UInt32): Result[Void] =
 public let terminate_process(pid: UInt32): Result[Void] =
     send_signal(Signal.Terminate(), to = pid);
 
-/// Check whether the process with the given PID is still alive. 非法 pid
-/// （0 或超 int32 上限）返回 false，不 panic——「查不到就是没活着」。
+/// Check whether the process with the given PID is still alive. Invalid pids
+/// (0 or above the int32 maximum) return false without panicking: "not found"
+/// is treated as "not alive."
 public let is_process_alive(pid: UInt32): Bool = {
     if pid == 0 or pid > UInt(2147483647) then {
         return false;
@@ -92,13 +95,16 @@ public let is_process_alive(pid: UInt32): Bool = {
 
 /// Locate `program` on PATH (or a direct path when it contains a separator),
 /// returning the resolved executable path in the canonical `/` form.
-/// **与 `Command.spawn` 同一套解析**：裸名按平台的主流命令搜索语义走
-/// PATH；Windows 按 `PATHEXT`（默认 `.COM;.EXE;.BAT;.CMD`）试后缀，POSIX
-/// 要求可执行位。两边都不接受由空/相对 PATH 项隐式落到当前目录的结果
-///（Go 的 ErrDot 安全语义）；要跑 CWD 里的程序应写 `./name`。含分隔符的
-/// 名字是显式路径，Windows 仍按 `PATHEXT` 补后缀，POSIX 检查 X_OK；相对
-/// 路径锚定调用方工作目录，spawn 有工作目录时锚定子进程工作目录。找不到
-/// 返回 `None`。
+/// **Uses the same resolution as `Command.spawn`**: bare names are searched
+/// on PATH using the platform's normal command-search semantics. Windows
+/// tries `PATHEXT` suffixes (by default `.COM;.EXE;.BAT;.CMD`), while POSIX
+/// requires the executable bit. Neither platform accepts a result implicitly
+/// resolved to the current directory through an empty or relative PATH entry
+/// (Go's ErrDot security semantics); write `./name` to run a program in CWD.
+/// A name containing a separator is an explicit path; Windows still appends
+/// `PATHEXT` suffixes, while POSIX checks X_OK. Relative paths are anchored to
+/// the caller's working directory, or to the child working directory when
+/// spawn has one. Returns `None` when nothing is found.
 public let find_program(program: String): Option[Path] = {
     let name_cs = when CString.from_string(program) in {
         .Ok(cs) then cs,

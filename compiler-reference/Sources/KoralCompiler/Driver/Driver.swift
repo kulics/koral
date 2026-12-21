@@ -28,9 +28,20 @@ public class Driver {
     var noStd = false
     var optimizeArgs: [String] = Driver.defaultOptimizeArgs
     var testFilter: String?
+    var exactTests = false
+    var skippedTests: [String] = []
     var listTests = false
     var verboseTests = false
     var isolateTests = false
+
+    func selectsTest(_ name: String) -> Bool {
+      if let filter = testFilter {
+        if exactTests ? name != filter : !name.contains(filter) {
+          return false
+        }
+      }
+      return !skippedTests.contains { name.contains($0) }
+    }
   }
 
   /// Optimization/debug flags handed to clang for the generated C.
@@ -165,6 +176,16 @@ public class Driver {
           exit(1)
         }
         options.testFilter = remainingArgs[i + 1]
+        i += 2
+      } else if arg == "--exact" {
+        options.exactTests = true
+        i += 1
+      } else if arg == "--skip" {
+        guard i + 1 < remainingArgs.count, !remainingArgs[i + 1].hasPrefix("-") else {
+          writeStderr("Error: Missing value for --skip option")
+          exit(1)
+        }
+        options.skippedTests.append(remainingArgs[i + 1])
         i += 2
       } else if arg == "--list" {
         options.listTests = true
@@ -840,7 +861,7 @@ public class Driver {
           continue
         }
         let fullName = modulePathToUsingSpecifier(sourceInfo.modulePath) + "/" + name
-        if let filter = activeTestOptions?.testFilter, !fullName.contains(filter) {
+        if let options = activeTestOptions, !options.selectsTest(fullName) {
           continue
         }
         writeStdout(fullName)
@@ -1109,10 +1130,7 @@ public class Driver {
         (index: $0.offset, name: $0.element.0, metadata: $0.element.1)
       }
       let options = activeTestOptions ?? InvocationOptions()
-      let selected = testCases.filter { test in
-        guard let filter = options.testFilter else { return true }
-        return test.name.contains(filter)
-      }
+      let selected = testCases.filter { options.selectsTest($0.name) }
       if selected.isEmpty {
         writeStdout("no tests discovered")
         return
@@ -1121,15 +1139,16 @@ public class Driver {
       var passed = 0
       var failed = 0
       let verbose = options.verboseTests ? "1" : "0"
-      let needsProcesses = options.isolateTests || testCases.contains { test in
+      let needsProcesses = options.isolateTests || selected.contains { test in
         test.metadata.expectedPanic != nil
           || test.metadata.expectedExit != nil
           || (test.metadata.timeoutNanoseconds ?? 0) > 0
       }
       if !needsProcesses {
+        let selectedIndexes = selected.map { String($0.index) }.joined(separator: ",")
         let status = try runSubprocess(
           executable: exeURL.path,
-          args: ["all", verbose, options.testFilter ?? ""],
+          args: ["all", verbose, "indexes:" + selectedIndexes],
           currentDirectory: activeTestWorkingDirectory
         )
         if status != 0 {
@@ -1154,7 +1173,7 @@ public class Driver {
           args: [
             String(test.index),
             verbose,
-            test.name,
+            "",
             protocolFile.path,
             "isolated",
           ],
@@ -1599,6 +1618,8 @@ public class Driver {
         --std-config <path>       Standard library manifest path
         --no-std                  Compile without standard library
         --filter <pattern>        Test name filter (test mode)
+        --exact                   Match --filter against the full test name
+        --skip <pattern>          Exclude matching test names (repeatable)
         --list                    List tests (test mode)
         --verbose                 Verbose test reporting (test mode)
         --isolate                 Run each test in a separate process (test mode)

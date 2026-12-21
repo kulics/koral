@@ -99,10 +99,12 @@ type mutable Command
 ### `CommandOutput`
 
 Synchronous command execution result containing exit status and captured
-output. 子进程输出是任意字节（不保证 UTF-8）：`stdout` / `stderr` 是
-原始字节（`FrozenList[UInt8]`——不可变快照，保住 `CommandOutput` 的
-sendable），文本语义由调用方决定——受检走 `String.from_bytes`，不失败
-走 `String.from_bytes_lossy` 或 `stdout_text_lossy` / `stderr_text_lossy` 视图。
+output. Child-process output is arbitrary bytes (not guaranteed to be
+UTF-8): `stdout` / `stderr` are raw bytes (`FrozenList[UInt8]`, an immutable
+snapshot that keeps `CommandOutput` sendable). The caller chooses the text
+semantics: use `String.from_bytes` for checked conversion or
+`String.from_bytes_lossy`, `stdout_text_lossy`, or `stderr_text_lossy` for
+non-failing conversion views.
 
 ```koral
 type sendable CommandOutput(public status: ExitStatus, public stdout: FrozenList[UInt8], public stderr: FrozenList[UInt8])
@@ -188,9 +190,9 @@ Sendable contract: CROSS-THREAD SHARED — `wait`/`kill` from another thread is
 idiomatic (a watchdog reaps while the spawner continues). The handle
 synchronizes its own state: wait/try_wait/pipe takes are safe to call
 concurrently; wait is idempotent (every caller observes the same exit
-status, exactly one reap) and pipe takes are single-shot. 释放（`detach`/
-drop）与 wait 竞争时释放胜出：wait/try_wait 报
-`process already detached`，kill/terminate 幂等 Ok。
+status, exactly one reap) and pipe takes are single-shot. If release
+(`detach`/drop) races with wait, release wins: wait/try_wait report
+`process already detached`, while kill/terminate return idempotent Ok.
 
 ```koral
 type unsafe sendable mutable Process
@@ -199,8 +201,9 @@ type unsafe sendable mutable Process
 <a id="type-signal"></a>
 ### `Signal`
 
-The signals a process can be sent, named. 信号编号按平台不同（SIGUSR1
-在 Linux 是 10、在 macOS 是 30），映射在运行时做。
+The named signals that can be sent to a process. Signal numbers vary by
+platform (SIGUSR1 is 10 on Linux and 30 on macOS), so the mapping is made
+at runtime.
 `Raw(number)` is the escape hatch for platform-specific signals not covered
 by a named variant. The number is passed to the platform unchanged.
 Sendable contract: value enum, including the raw `Int` payload.
@@ -373,9 +376,10 @@ StderrPipe(pipe: StderrPipe)
 
 ##### `Bytes`
 
-Feed `data` to the child's stdin from memory（库内边读边写：管道写端
-由库内后台任务泵入，避免大输入堵死管道缓冲；数据冻结成
-`FrozenList`——跨任务捕获要 sendable）。
+Feed `data` to the child's stdin from memory. The library reads and
+writes concurrently: a background task pumps the pipe's write end to
+avoid blocking the pipe buffer on large input. The data is frozen as a
+`FrozenList` so it is sendable when captured across tasks.
 
 ```koral
 Bytes(data: FrozenList[UInt8])
@@ -385,8 +389,8 @@ Bytes(data: FrozenList[UInt8])
 
 ##### `ToStdout`
 
-Send this stream to the SAME pipe as stdout（stderr 用：两条流共管道，
-输出按到达序合流）。
+Send this stream to the SAME pipe as stdout (for stderr: both streams
+share one pipe, with output merged in arrival order).
 
 ```koral
 ToStdout()
@@ -484,8 +488,9 @@ let terminate_process(pid: UInt32): Result[Void]
 <a id="function-is_process_alive"></a>
 ### `is_process_alive`
 
-Check whether the process with the given PID is still alive. 非法 pid
-（0 或超 int32 上限）返回 false，不 panic——「查不到就是没活着」。
+Check whether the process with the given PID is still alive. Invalid pids
+(0 or above the int32 maximum) return false without panicking: "not found"
+is treated as "not alive."
 
 ```koral
 let is_process_alive(pid: UInt32): Bool
@@ -498,13 +503,16 @@ let is_process_alive(pid: UInt32): Bool
 
 Locate `program` on PATH (or a direct path when it contains a separator),
 returning the resolved executable path in the canonical `/` form.
-**与 `Command.spawn` 同一套解析**：裸名按平台的主流命令搜索语义走
-PATH；Windows 按 `PATHEXT`（默认 `.COM;.EXE;.BAT;.CMD`）试后缀，POSIX
-要求可执行位。两边都不接受由空/相对 PATH 项隐式落到当前目录的结果
-（Go 的 ErrDot 安全语义）；要跑 CWD 里的程序应写 `./name`。含分隔符的
-名字是显式路径，Windows 仍按 `PATHEXT` 补后缀，POSIX 检查 X_OK；相对
-路径锚定调用方工作目录，spawn 有工作目录时锚定子进程工作目录。找不到
-返回 `None`。
+**Uses the same resolution as `Command.spawn`**: bare names are searched
+on PATH using the platform's normal command-search semantics. Windows
+tries `PATHEXT` suffixes (by default `.COM;.EXE;.BAT;.CMD`), while POSIX
+requires the executable bit. Neither platform accepts a result implicitly
+resolved to the current directory through an empty or relative PATH entry
+(Go's ErrDot security semantics); write `./name` to run a program in CWD.
+A name containing a separator is an explicit path; Windows still appends
+`PATHEXT` suffixes, while POSIX checks X_OK. Relative paths are anchored to
+the caller's working directory, or to the child working directory when
+spawn has one. Returns `None` when nothing is found.
 
 ```koral
 let find_program(program: String): Option[Path]
@@ -855,11 +863,13 @@ with_stderr(self, cfg: IoRedirect): Command
 
 ##### `with_timeout`
 
-为 `run` / `run_output` 设超时（位置参数 `timeout: Option[Duration]`：`Some`
-设限时、`None` 清除）。到限先杀根进程
-（SIGKILL；**孙进程不杀**——超时杀只作用于直接子进程，孙进程的
-生命周期归其父），读管道给宽限期（内部固定 1s），到点关闭读端，
-返回类型化的 `RunErrorKind.Timeout`（消息 "timeout: <program>"）。
+Set the timeout for `run` / `run_output` with the positional parameter
+`timeout: Option[Duration]`: `Some` sets a deadline and `None` clears it.
+At the deadline, kill the root process (SIGKILL; **grandchildren are
+not killed**, so timeout killing affects only the direct child and the
+grandchildren's lifetime remains with their parent), allow a grace
+period for pipe reads (fixed internally at 1s), then close the read end
+and return typed `RunErrorKind.Timeout` (`"timeout: <program>"`).
 
 ```koral
 with_timeout(self, timeout: Option[Duration]): Command
@@ -889,7 +899,8 @@ program(self): String
 
 ##### `arguments`
 
-The argument list（拷贝出口：托管列表别名不外泄，改返回值不影响本命令）.
+The argument list (a copied export: the managed list's alias is not
+exposed, so changing the result does not affect this command).
 
 ```koral
 arguments(self): List[String]
@@ -1010,7 +1021,8 @@ code(self): Option[Int]
 
 ##### `stdout_text_lossy`
 
-stdout 的 lossy 文本视图（每个最大非法子序列替换为 U+FFFD）。
+Lossy text view of stdout (each maximal invalid subsequence is replaced
+with U+FFFD).
 
 ```koral
 stdout_text_lossy(self): String
@@ -1020,7 +1032,8 @@ stdout_text_lossy(self): String
 
 ##### `stderr_text_lossy`
 
-stderr 的 lossy 文本视图（每个最大非法子序列替换为 U+FFFD）。
+Lossy text view of stderr (each maximal invalid subsequence is replaced
+with U+FFFD).
 
 ```koral
 stderr_text_lossy(self): String
@@ -1286,11 +1299,14 @@ peak_rss_bytes(self): UInt64
 
 ##### `kill`
 
-Force-kill the child (SIGKILL). 只杀根进程——孙进程不杀（与
-`Command.set_timeout` 的到期杀同语义，文档见 `set_timeout`）。
-两段式保护：在锁下先看 `waited`/`detached`，已回收或已交出就直接
-Ok（pid 此刻可能已被系统复用，绝不再发信号）；未回收的子进程已退出
-时同样是 Ok（Windows 走句柄表里的句柄，对已退出进程的终止即成功）。
+Force-kill the child (SIGKILL). This kills only the root process, not
+grandchildren, matching the deadline behavior of
+`Command.set_timeout` (see its `set_timeout` documentation). A
+two-stage guard first checks `waited`/`detached` under the lock and
+returns Ok immediately if the child was already reaped or handed off
+(the pid may already have been reused, so no signal is ever sent). An
+unreaped child that has already exited also returns Ok (Windows uses
+the handle-table entry, and terminating an exited process succeeds).
 
 ```koral
 kill(self): Result[Void]
@@ -1301,8 +1317,8 @@ kill(self): Result[Void]
 ##### `send_signal`
 
 Send `signal` to this child (the root process). `kill`/`terminate`
-stay as the SIGKILL/SIGTERM faces; this is the general form. 已回收
-或已交出的句柄直接 Ok（同 kill 的两段式保护）。
+stay as the SIGKILL/SIGTERM faces; this is the general form. A reaped or
+handed-off handle returns Ok immediately, using kill's two-stage guard.
 
 ```koral
 send_signal(self, signal: Signal): Result[Void]
@@ -1316,8 +1332,8 @@ Send `signal` to the process group this child leads (Unix `killpg` on
 the child's pgid). The child must BE a group leader -- a plain spawn
 shares the caller's group, and this call refuses to signal the
 caller's own group (`setsid`-style children, or a job-control shell
-wrapping the command, make the child a leader). 已回收或已交出的
-句柄直接 Ok。
+wrapping the command, make the child a leader). A reaped or handed-off
+handle returns Ok immediately.
 
 ```koral
 send_signal_group(self, signal: Signal): Result[Void]
@@ -1328,7 +1344,8 @@ send_signal_group(self, signal: Signal): Result[Void]
 ##### `terminate`
 
 Gracefully terminate the child (SIGTERM; Windows: TerminateProcess).
-只作用于根进程。同 `kill` 的两段式保护：已回收或已交出直接 Ok。
+Affects only the root process. It uses the same two-stage guard as
+`kill`: a reaped or handed-off child returns Ok immediately.
 
 ```koral
 terminate(self): Result[Void]
@@ -1340,11 +1357,14 @@ terminate(self): Result[Void]
 
 Detach: release this handle's claims (un-taken pipes close now) and
 stop tracking the child -- the drop of the handle runs the same
-action. 没回收过的子进程交给后台回收者：POSIX 起线程 `waitpid` 收尸
-（不留僵尸），Windows 关掉句柄表里的句柄（进程对象由系统回收）。
-释放后本句柄的 wait/try_wait 报 `process already detached`，kill/
-terminate 直接 Ok。收口后再 detach 是幂等无操作（管道照关、已收的
-状态照读）——同 `Thread.detach` 的「wait 之后是 no-op」。
+action. An unreaped child is handed to a background reaper: POSIX starts
+a thread to call `waitpid` (leaving no zombie), while Windows closes the
+handle-table entry (the system reclaims the process object). After
+release, wait/try_wait on this handle report
+`process already detached`, while kill/terminate return Ok immediately.
+Detaching again after completion is an idempotent no-op (pipes are
+still closed and the recorded status remains readable), matching
+`Thread.detach`'s "no-op after wait."
 
 ```koral
 detach(self): Void
@@ -1357,12 +1377,15 @@ detach(self): Void
 Block until the child process exits, returning its exit status.
 Idempotent and thread-safe: any number of threads may call wait()
 concurrently and every caller observes the same exit status.
-Detached handles error out（同 `Thread.wait` 契约：detach 后不可再收口）。
-两段式（先 pidfd/kqueue/proc-handle readiness 再加锁回收）：第一段
-进入本组 poller 等待进程退出但**不消费**等待记录——所有等待者同刻
-醒来；第二段在锁下做真回收（首个见到未回收的调用方），其余读记录。
-释放后的句柄（`detach`/drop）报 `process already detached`：回收已
-归后台回收者，本句柄不再有可读的退出记录。
+Detached handles error out (matching the `Thread.wait` contract: a
+detached handle cannot be joined). The two phases first wait for
+pidfd/kqueue/proc-handle readiness, then reap under the lock. Phase one
+enters this group's poller and waits for process exit **without
+consuming** the wait record, so all waiters wake together. Phase two
+performs the real reap under the lock (the first caller to observe an
+unreaped child), while the others read the record. A released handle
+(`detach`/drop) reports `process already detached`: reaping has moved to
+the background reaper, and this handle has no readable exit record.
 
 ```koral
 wait(self): Result[ExitStatus]
@@ -1392,11 +1415,13 @@ While another thread's wait() is reaping, returns Ok(None); poll again
 for the recorded status. Once the child is reaped, repeat calls return
 the recorded status.
 Wait up to `timeout` for the child to exit without blocking longer
-（`try_` 语义 = 操作可能不发生：`Some` = 已收口、`None` = 到限仍在跑）。
-零界/负界 = 单发轮询（"结束了吗？"），正界轮询到死线（同
-`Thread.try_wait` 的缺省政策）。句柄状态照常：释放后的句柄
-（`detach`/drop）报 `process already detached`、收口后重复调用回放
-同一状态。
+(`try_` semantics mean the operation may not happen: `Some` means the
+process was reaped, and `None` means it is still running at the
+deadline.) A zero or negative deadline performs one poll ("finished
+yet?"), while a positive deadline polls until it expires, following
+`Thread.try_wait`'s default policy. Handle state remains unchanged: a
+released handle (`detach`/drop) reports `process already detached`,
+and repeated calls after reaping replay the same status.
 
 ```koral
 try_wait(self, timeout: Duration = 0ms): Result[Option[ExitStatus]]

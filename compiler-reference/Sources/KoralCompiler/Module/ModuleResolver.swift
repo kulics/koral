@@ -619,7 +619,16 @@ public class ModuleResolver {
             let argv = args();
             let selected = if argv.count() > 1 then argv[1] else "all";
             let verbose = argv.count() > 2 and argv[2] == "1";
-            let filter = if argv.count() > 3 then argv[3] else "";
+            let selection_text = if argv.count() > 3 then argv[3] else "";
+            let indexes_selected = selection_text.starts_with("indexes:");
+            let filter = if indexes_selected then "" else selection_text;
+            let included_text = if indexes_selected then selection_text.substring(8..<selection_text.count()) else "";
+            let included_indexes = List[String].new();
+            if not included_text.is_empty() then {
+                for item in included_text.split(",") then {
+                    included_indexes.push(item);
+                };
+            };
             let result_path = if argv.count() > 4 then argv[4] else "";
             let run_mode = if argv.count() > 5 then argv[5] else "all";
             let mutable failed = false;
@@ -639,7 +648,7 @@ public class ModuleResolver {
                 || metadata.expectedExit != nil
                 || (metadata.timeoutNanoseconds ?? 0) > 0
             source += """
-                if (run_mode != "shared" or \(autoIsolated ? "false" : "true")) and (selected == "all" or selected == "\(index)") and (filter.is_empty() or "\(displayName)".contains(filter)) then {
+                if (run_mode != "shared" or \(autoIsolated ? "false" : "true")) and ((selected == "all" and ((indexes_selected and (included_indexes.is_empty() or included_indexes.contains("\(index)"))) or (not indexes_selected and (filter.is_empty() or "\(displayName)".contains(filter))))) or selected == "\(index)") then {
                     executed += 1;
                     if __koral_run_test_entry("\(displayName)", \(name), verbose, result_path) then { passed += 1; } else { failed = true; };
                 };

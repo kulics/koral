@@ -1,6 +1,6 @@
 using "std" { ... };
 using "std/io" { Reader, Writer };
-using "std/net" { TcpSocket, TcpSocketListener };
+using "std/net" { SocketAddr, TcpSocket, TcpSocketListener };
 using "std/time" { MonoTime };
 using "std/tls" { TlsClientConfig, TlsConnection, TlsServerConfig };
 
@@ -60,12 +60,48 @@ public type sendable WebSocketClientConfig(
     protected tls_policy_value: TlsClientConfig,
 );
 
+protected type sendable WebSocketOriginPolicyValue {
+    SameOrigin(),
+    AnyOrigin(),
+    AllowList(origins: FrozenList[String]),
+};
+
+/// Stable categories available for matching a WebSocket origin policy.
+public type sendable WebSocketOriginPolicyKind {
+    SameOrigin(),
+    AnyOrigin(),
+    AllowList(),
+};
+
+/// Immutable policy for authorizing the Origin field of server handshakes.
+///
+/// This inbound authorization policy is independent of `HttpRedirectPolicy`
+/// and `HttpProxyConfig`, which govern outbound HTTP client behavior.
+public type sendable WebSocketOriginPolicy(
+    protected value: WebSocketOriginPolicyValue,
+);
+
+/// Immutable parsed HTTP request made available during a server handshake.
+public type sendable WebSocketHandshakeRequest(
+    protected method_value: String,
+    protected target_value: String,
+    protected header_values: FrozenList[Pair[String, String]],
+    protected peer_addr_value: SocketAddr,
+    protected tls_value: Bool,
+);
+
+/// Synchronous additional authorization applied to a valid server handshake.
+public type WebSocketHandshakeCheck =
+    sendable (WebSocketHandshakeRequest) -> Bool;
+
 /// Immutable WebSocket listener and server-handshake policy.
 public type sendable WebSocketServerConfig(
     protected handshake_duration: Duration,
     protected frame_limit: Int,
     protected message_limit: Int,
     protected protocol_values: FrozenList[String],
+    protected origin_policy_value: WebSocketOriginPolicy,
+    protected handshake_check_value: Option[WebSocketHandshakeCheck],
 );
 
 /// A TCP/TLS listener that performs RFC 6455 server handshakes.
@@ -105,4 +141,5 @@ public type unsafe sendable mutable WebSocket(
     protected mutable closed: Bool,
     protected mutable close_message: Option[WebSocketClose],
     protected mutable negotiated_protocol: Option[String],
+    protected mutable handshake_request_value: Option[WebSocketHandshakeRequest],
 );

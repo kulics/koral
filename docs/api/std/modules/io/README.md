@@ -24,7 +24,7 @@ type mutable BufReader[R: Reader]
 
 One-shot cursor over the lines of a `BufReader`. A stream's progression
 lives in the source, so this is a cursor and not an `Iterable` view
-(std-api-design「Cursors Are Consuming」; `String.lines` is a walk, this
+(std-api-design "Cursors Are Consuming"; `String.lines` is a walk, this
 is a stream). Line endings are stripped like `String.lines`.
 
 ```koral
@@ -37,8 +37,9 @@ type mutable BufLinesIterator[R: Reader]
 ### `BufSplitIterator`
 
 One-shot cursor over the pieces between `delim` occurrences on a
-`BufReader`（`split` 的行走者；流的推进住在源里，「Cursors Are
-Consuming」法则同 `BufLinesIterator`）。产物是字节拷贝片。
+`BufReader` (the `split` walker; stream advancement lives in the source and
+follows the same "Cursors Are Consuming" rule as `BufLinesIterator`).
+Produces copied byte slices.
 
 ```koral
 type mutable BufSplitIterator[R: Reader]
@@ -62,9 +63,11 @@ type mutable BufWriter[W: Writer]
 
 In-memory byte stream with a single cursor, supporting `Reader`, `Writer`, and `Seeker`.
 
-存储是统一存储块（slice-design）：`block` 是 `Block[UInt8]`；`lock_depth` 是
-修改锁（借出/回调期间的修改入口查锁 panic）。清理 = 合成字段释放（块 RC-0
-统一析构）。空缓冲持 immortal 空块，零分配。
+Storage is one unified block (slice-design): `block` is a `Block[UInt8]`,
+and `lock_depth` is the mutation lock (mutation entry points check it and
+panic during borrows/callbacks). Cleanup is synthesized field destruction
+(unified block destruction at RC 0). An empty buffer owns an immortal empty
+block with zero allocation.
 
 ```koral
 type mutable ByteBuffer
@@ -437,7 +440,8 @@ type mutable TeeReader[R: Reader, W: Writer]
 ### `make_pipe`
 
 Build the two ends of one in-process byte pipe. The writer's bytes stream
-to the reader in order (`make_pipe()` 把读写端分开给出，缓冲模型见上）。
+to the reader in order (`make_pipe()` returns the write and read ends
+separately; the buffering model is described above).
 
 ```koral
 let make_pipe(): Pair[PipeWriter, PipeReader]
@@ -656,9 +660,11 @@ new(r: R, capacity: Int = 4096): BufReader[R]
 
 ##### `into_inner`
 
-拆壳转移宿主（`into_` 转移，掏空先于转移）：缓冲里已预读未消费的
-字节随壳丢弃——那些字节已从宿主读走，要保留先 `read`/`read_until`
-消费掉（Rust `BufReader::into_inner` 同款警告）。
+Transfer the inner handle out of the wrapper (`into_` empties before
+transferring). Prefetched but unconsumed bytes in the buffer are
+discarded with the wrapper. They have already been read from the inner
+reader, so consume them with `read`/`read_until` first if they must be
+preserved (the same warning as Rust's `BufReader::into_inner`).
 
 ```koral
 into_inner(self): R
@@ -668,10 +674,13 @@ into_inner(self): R
 
 ##### `read_frame`
 
-零拷贝帧（slice-design §BufReader 帧，Go 语义）：把缓冲区当前内容作为
-`[]UInt8` 窗口借出，帧在下一次读取前有效；过期读到陈旧字节（逻辑错误，
-非 UB——帧钉块不悬垂）。不消费；缓冲区为空先填充。EOF 报 `Ok` 空窗、
-读错报 `Error`（不再静默空窗）。
+A zero-copy frame (slice-design §BufReader Frame, Go semantics): lend the
+buffer's current contents as a `[]UInt8` window, valid until the next
+read. Reading an expired frame yields stale bytes (a logic error, not
+UB -- the frame's pinned block does not dangle). The operation does not
+consume; an empty buffer is filled first. EOF returns `Ok` with an empty
+window, and a read error returns `Error` instead of silently returning an
+empty window.
 
 ```koral
 read_frame(self): Result[[]UInt8]
@@ -681,10 +690,12 @@ read_frame(self): Result[[]UInt8]
 
 ##### `peek`
 
-借出未来 `n` 字节的零拷贝窗（Go `bufio.Reader.Peek`）：不消费，帧在
-下一次读取前有效（同 `read_frame` 的静默过期契约）。窗不足 `n` 只在
-输入尽头发生（`count()` 报实得）；`n` 为负或超过缓冲容量 panic
-（容量即前瞻上限，`new` 自定）。
+Lend a zero-copy window over the next `n` bytes (Go
+`bufio.Reader.Peek`). It does not consume; the frame remains valid until
+the next read (the same silent-expiration contract as `read_frame`). A
+window shorter than `n` occurs only at end of input (`count()` reports the
+actual size). A negative `n` or one larger than the buffer capacity
+panics (capacity is the lookahead limit configured by `new`).
 
 ```koral
 peek(self, n: Int): Result[[]UInt8]
@@ -694,9 +705,11 @@ peek(self, n: Int): Result[[]UInt8]
 
 ##### `unread_byte`
 
-步回一字节（Go `bufio.Reader.UnreadByte`）：仅当上一动消费过至少
-一字节（`read_byte`/`read_rune`/bulk 读均授予），**一步回即失效**。
-bulk 读、`seek`、缓冲压实、再次回退都会清掉信用。
+Step back one byte (Go `bufio.Reader.UnreadByte`). This is allowed only
+when the previous operation consumed at least one byte
+(`read_byte`, `read_rune`, and bulk reads grant it); **a single step
+back consumes the credit**. Bulk reads, `seek`, buffer compaction, and
+another unread clear the credit.
 
 ```koral
 unread_byte(self): Result[Void]
@@ -706,8 +719,9 @@ unread_byte(self): Result[Void]
 
 ##### `unread_rune`
 
-步回上一个 `read_rune` 的整条 UTF-8 序列（Go `bufio.Reader.UnreadRune`）：
-仅当上一动**就是** `read_rune`，一步回即失效。
+Step back the entire UTF-8 sequence from the previous `read_rune` (Go
+`bufio.Reader.UnreadRune`). This is allowed only when the previous
+operation **was** `read_rune`; a single step back consumes the credit.
 
 ```koral
 unread_rune(self): Result[Void]
@@ -730,7 +744,8 @@ read_byte(self): Result[Option[UInt8]]
 
 Read one UTF-8 rune through the buffer, returning `None` at end of input and failing on invalid UTF-8.
 Grants one `unread_rune` (and `unread_byte`) credit; a rune spanning a
-refill grants only the byte credit（跨填充的符文不可整符回退）.
+refill grants only the byte credit (a rune spanning refills cannot be
+unread as a whole rune).
 
 ```koral
 read_rune(self): Result[Option[Rune]]
@@ -790,7 +805,8 @@ skip(self, n: Int): Result[Int]
 Discard bytes through `delim`, returning the count discarded (delimiter
 included). At end of input without `delim`, the tail is still discarded
 and its count returned -- the discard never fails on a missing mark.
-`read_until` 的吞掉形：快进过标头/分隔。
+The discarding form of `read_until`: fast-forward through a header or
+delimiter.
 
 ```koral
 skip_until(self, delim: UInt8): Result[Int]
@@ -945,8 +961,11 @@ new(w: W, capacity: Int = 4096): BufWriter[W]
 
 ##### `into_inner`
 
-拆壳转移宿主（`into_` 转移，掏空先于转移）：缓冲里未冲刷的字节先冲
-（失败整单 Error 且不交宿主——数据不静默丢），成功则宿主交出、壳置空。
+Transfer the inner handle out of the wrapper (`into_` empties before
+transferring). Unflushed buffered bytes are flushed first; on failure,
+the whole call returns `Error` without handing over the inner handle, so
+data is not silently discarded. On success, the inner handle is handed
+over and the wrapper is emptied.
 
 ```koral
 into_inner(self): Result[W]
@@ -1075,8 +1094,9 @@ Creates `ByteBuffer` values that are empty, pre-sized, or copied from a string o
 
 ##### `new`
 
-创建空字节缓冲，`capacity` = 预留字节数（缺省 0 = 不分配后备块，
-首次写时再分配，与 `List` 同形）。负数 panic。
+Create an empty byte buffer. `capacity` is the number of bytes to
+reserve (default 0 means no backing block is allocated until the first
+write, matching `List`). A negative value panics.
 
 ```koral
 new(capacity: Int = 0): ByteBuffer
@@ -1098,8 +1118,8 @@ from_string(s: String): ByteBuffer
 
 ##### `from_bytes`
 
-Create a byte buffer holding a copy of `bytes`（`[]UInt8` 内容位：
-List 源经 `borrow_slice` 传入）。
+Create a byte buffer holding a copy of `bytes` (the `[]UInt8` content
+position; `List` sources enter through `borrow_slice`).
 
 ```koral
 from_bytes(bytes: []UInt8): ByteBuffer
@@ -1114,8 +1134,9 @@ Copies once: the buffer's storage is a plain `alloc_memory` block, not
 a single-block `Bytes`, so it cannot be adopted without a copy (unlike
 `StringBuilder.into_string`). The whole buffer is handed over
 regardless of the cursor; afterwards the buffer is empty with its
-cursor reset and its capacity kept, like `clear`. 校验 UTF-8，非法
-字节走 `Result.Error`（不 panic）；免检交接走 `into_string_unchecked`。
+cursor reset and its capacity kept, like `clear`. Validates UTF-8;
+invalid bytes produce `Result.Error` (not a panic); unchecked handover
+uses `into_string_unchecked`.
 
 ```koral
 try_into_string(self): Result[String]
@@ -1136,9 +1157,10 @@ unsafe into_string_unchecked(self): String
 
 ##### `into_list`
 
-Hand the accumulated bytes to a `List[UInt8]`（`into_list`：转移报
-owner 形——`to_list` 拷贝 / `into_list` 转移 / `into_slice` 转窗三形
-分立），then empty the buffer.
+Hand the accumulated bytes to a `List[UInt8]` (`into_list` reports the
+transfer's owner form: `to_list` copies, `into_list` transfers, and
+`into_slice` converts to a window; the three forms stay distinct), then
+empty the buffer.
 One copy into fresh `List` storage (same reason as `try_into_string`);
 the whole buffer is handed over regardless of the cursor, and the
 buffer ends empty with its cursor reset and its capacity kept.
@@ -1153,8 +1175,9 @@ into_list(self): List[UInt8]
 
 Return the accumulated bytes as a `String` snapshot; the buffer is
 untouched. Copies once, like `try_into_string`, and takes the whole
-content regardless of the cursor. 校验 UTF-8，非法字节走
-`Result.Error`（不 panic）；免检快照走 `to_string_unchecked`。
+content regardless of the cursor. Validates UTF-8; invalid bytes produce
+`Result.Error` (not a panic); an unchecked snapshot uses
+`to_string_unchecked`.
 
 ```koral
 try_to_string(self): Result[String]
@@ -1175,10 +1198,12 @@ unsafe to_string_unchecked(self): String
 
 ##### `to_list`
 
-Return the accumulated bytes copied into a new `List[UInt8]`（to_ 拷贝
-⇒ owner 形）; the buffer is untouched. Unlike the `Reader` extension
+Return the accumulated bytes copied into a new `List[UInt8]` (`to_`
+copies, yielding the owner form); the buffer is untouched. Unlike the
+`Reader` extension
 `read_all`, this copies the whole content regardless of the cursor and
-does not advance it. 快照不可变形走 `to_list().into_frozen_list()`。
+does not advance it. An immutable snapshot uses
+`to_list().into_frozen_list()`.
 
 ```koral
 to_list(self): List[UInt8]
@@ -1189,7 +1214,8 @@ to_list(self): List[UInt8]
 ##### `reserve`
 
 Grow capacity so the buffer can hold `additional` more bytes without
-reallocating. Panics when `additional` is negative（容量族负值 panic）。
+reallocating. Panics when `additional` is negative (capacity-family
+methods panic on negative values).
 
 ```koral
 reserve(self, additional: Int): Void
@@ -1209,7 +1235,8 @@ count(self): Int
 
 ##### `borrow_slice`
 
-借出（slice-design）：把可写窗口借给闭包，全程持锁 + 块 RC 逃逸检查。
+Borrow (slice-design): lend a writable window to the closure while
+holding the lock for the full call and checking the block RC for escape.
 
 ```koral
 borrow_slice[R: Any](self, fn: ([]mutable UInt8) -> R): R
@@ -1219,7 +1246,8 @@ borrow_slice[R: Any](self, fn: ([]mutable UInt8) -> R): R
 
 ##### `into_slice`
 
-消费转移（slice-design）：整块转成可写切片，self 置空（掏空先于转移）。
+Consuming transfer (slice-design): convert the whole block to a writable
+slice and empty `self` (emptying precedes the transfer).
 
 ```koral
 into_slice(self): []mutable UInt8
@@ -1528,8 +1556,9 @@ Creates `LimitReader` values and reads through the limit.
 
 Wrap `r` in a reader that yields at most `limit` bytes, panicking when
 `limit` is negative.
-Wrap `r` in a reader that yields at most `limit` bytes（容器第一、
-配置项后随命名参数）. Panics when `limit` is negative.
+Wrap `r` in a reader that yields at most `limit` bytes (container first,
+followed by configuration supplied as named arguments). Panics when
+`limit` is negative.
 
 ```koral
 new(r: R, limit: Int =): LimitReader[R]
@@ -1573,8 +1602,9 @@ Creates `LimitWriter` values and writes through the limit.
 
 ##### `new`
 
-Wrap `w` in a writer that accepts at most `limit` bytes（容器第一、
-配置项后随命名参数）, panicking when `limit` is negative.
+Wrap `w` in a writer that accepts at most `limit` bytes (container
+first, followed by configuration supplied as named arguments), panicking
+when `limit` is negative.
 
 ```koral
 new(w: W, limit: Int =): LimitWriter[W]
@@ -1848,8 +1878,9 @@ Creates `SectionReader` values and reads within the section.
 
 ##### `new`
 
-Wrap the section `[offset, offset + len)` of `s`（容器第一、配置项
-后随命名参数）, panicking when `offset` or `len` is negative. Moves
+Wrap the section `[offset, offset + len)` of `s` (container first, with
+trailing configuration arguments supplied by name), panicking when
+`offset` or `len` is negative. Moves
 `s`'s cursor to `offset`; a seek failure panics at construction (the
 caller just handed us `s`).
 
@@ -2315,7 +2346,7 @@ read_all_limited(self, max_bytes: Int =): Result[[]UInt8]
 
 ##### `copy_all`
 
-Copy all bytes from self into `into`（`into:` 方向标签同 `read`）。
+Copy all bytes from self into `into` (the `into:` direction label matches `read`).
 Returns total bytes copied.
 
 ```koral
@@ -2341,7 +2372,7 @@ read_exact(self, into: []mutable UInt8 =): Result[Void]
 Copy at most `n` bytes from self into `into` (Go `io.CopyN`), returning
 the count copied. A short copy at end of input is `Ok(actual)`, not an
 error -- exact-length transfers go through `read_exact`. `n` is the
-byte budget (强制位).
+byte budget (a hard limit).
 
 ```koral
 copy_n[W: Writer](self, n: Int, into: W =): Result[Int]
@@ -2354,9 +2385,10 @@ copy_n[W: Writer](self, n: Int, into: W =): Result[Int]
 - **Target:** [`Writer`](../../modules/io/README.md#trait-writer)
 - **Defined in:** [`std/io`](../../modules/io/README.md)
 
-Adds whole-buffer writes to every `Writer`. 工具块 = trait 界派发面：
-泛型界接收者（`copy_all` 的 `into.write_all`、`TeeReader` 的
-`sink.write_all`）都经这里取到方法。
+Adds whole-buffer writes to every `Writer`. The utility block is the dispatch
+surface for trait bounds: generic constrained receivers (such as
+`copy_all`'s `into.write_all` and `TeeReader`'s `sink.write_all`) get their
+methods here.
 
 **Related types:** [`Writer`](../../modules/io/README.md#trait-writer), [`UInt8`](../../modules/std/README.md#type-uint8), [`Result`](../../modules/std/README.md#type-result), `Void`
 

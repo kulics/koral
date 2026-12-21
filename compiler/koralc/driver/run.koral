@@ -17,6 +17,8 @@ private type InvocationOptions(
     // `--debug` / `--release` / `--optimize` select the conventional pairs.
     optimize_args: List[String],
     test_filter: Option[String],
+    exact_tests: Bool,
+    skipped_tests: List[String],
     list_tests: Bool,
     verbose_tests: Bool,
     isolate_tests: Bool,
@@ -61,6 +63,23 @@ private let test_requires_process(metadata: TestMetadata): Bool =
         .Some(nanos) then nanos > Int64(0),
         .None() then false,
     };
+
+private let test_name_selected(name: String, options: InvocationOptions): Bool = {
+    let included = when options.test_filter in {
+        .Some(pattern) then if options.exact_tests then name == pattern
+        else name.contains(pattern),
+        .None() then true,
+    };
+    if not included then {
+        return false;
+    };
+    for pattern in options.skipped_tests then {
+        if name.contains(pattern) then {
+            return false;
+        };
+    };
+    return true;
+};
 
 private let protocol_payload(record: String): String =
     if record.starts_with("PANIC\n") then
@@ -138,6 +157,8 @@ public let run_driver(): Int = {
     let mutable optimize_args = List[String].new();
     optimize_args.push("-O1");
     let mutable test_filter = Option[String].None();
+    let mutable exact_tests = false;
+    let skipped_tests = List[String].new();
     let mutable list_tests = false;
     let mutable verbose_tests = false;
     let mutable isolate_tests = false;
@@ -189,6 +210,17 @@ public let run_driver(): Int = {
                     return 1;
                 };
                 test_filter = Option[String].Some(argv[i]);
+            },
+            "--exact" then {
+                exact_tests = true;
+            },
+            "--skip" then {
+                i += 1;
+                if i >= argv.count() or argv[i].starts_with("-") then {
+                    eprintln("Error: Missing value for --skip option");
+                    return 1;
+                };
+                skipped_tests.push(argv[i]);
             },
             "--list" then {
                 list_tests = true;
@@ -267,6 +299,8 @@ public let run_driver(): Int = {
         out_dir,
         optimize_args,
         test_filter,
+        exact_tests,
+        skipped_tests,
         list_tests,
         verbose_tests,
         isolate_tests,
@@ -320,6 +354,8 @@ private let print_usage(): Void = {
     println("  --std-config <path>       Standard library manifest path");
     println("  --no-std                  Compile without standard library");
     println("  --filter <pattern>        Keep test names containing this text");
+    println("  --exact                   Match --filter against the full test name");
+    println("  --skip <pattern>          Exclude names containing this text (repeatable)");
     println("  --list                    List discovered tests without running them");
     println("  --verbose                 Print passing/skipped tests and buffered logs");
     println("  --isolate                 Run each test in a separate process");
@@ -348,11 +384,7 @@ private let run_test(options: InvocationOptions): Int = {
             let full_name = pair.first.test_display_name or else {
                 continue;
             };
-            let selected = when options.test_filter in {
-                .Some(pattern) then full_name.contains(pattern),
-                .None() then true,
-            };
-            if selected then {
+            if test_name_selected(full_name, options) then {
                 tests.push(TestCase(
                     test_index,
                     full_name,
@@ -411,10 +443,14 @@ private let run_test(options: InvocationOptions): Int = {
         };
     };
     if not needs_processes then {
+        let selected_indexes = List[String].new();
+        for test in tests then {
+            selected_indexes.push(test.index.to_string());
+        };
         let mutable cmd = Command.new(test_exe_path.to_string());
         cmd.arg("all");
         cmd.arg(verbose_arg);
-        cmd.arg(options.test_filter or else "");
+        cmd.arg("indexes:" + selected_indexes.join_to_string(","));
         cmd.with_current_dir(prepared.test_work_dir);
         cmd.with_stdout(IoRedirect.Inherit());
         cmd.with_stderr(IoRedirect.Inherit());
@@ -439,7 +475,7 @@ private let run_test(options: InvocationOptions): Int = {
         let mutable cmd = Command.new(test_exe_path.to_string());
         cmd.arg(test.index.to_string());
         cmd.arg(verbose_arg);
-        cmd.arg(test.name);
+        cmd.arg("");
         cmd.arg(protocol_path.to_string());
         cmd.arg("isolated");
         cmd.with_current_dir(prepared.test_work_dir);

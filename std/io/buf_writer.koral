@@ -33,15 +33,19 @@ given[W: Writer] BufWriter[W] {
 
     // --- Instance methods ---
 
-    /// 摘出宿主句柄的 retain 副本（Option 槽的取用缝；`into_inner` 转移后
-    /// 槽已置空，再用即 panic）。
+    /// Obtain a retained copy of the inner handle (the `Option` slot's access
+    /// seam). After `into_inner` transfers it, the slot is empty and another use
+    /// panics.
     private inner_ref(self): W = when self.inner in {
         .Some(inner) then inner,
         .None() then panic("BufWriter: inner already taken"),
     };
 
-    /// 拆壳转移宿主（`into_` 转移，掏空先于转移）：缓冲里未冲刷的字节先冲
-    /// （失败整单 Error 且不交宿主——数据不静默丢），成功则宿主交出、壳置空。
+    /// Transfer the inner handle out of the wrapper (`into_` empties before
+    /// transferring). Unflushed buffered bytes are flushed first; on failure,
+    /// the whole call returns `Error` without handing over the inner handle, so
+    /// data is not silently discarded. On success, the inner handle is handed
+    /// over and the wrapper is emptied.
     public into_inner(self): Result[W] = {
         self.flush() or return;
         let w = when self.inner in {

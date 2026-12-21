@@ -161,8 +161,10 @@ given JsonParser {
     make_string_error(self, msg: String): Result[String] =
         Result[String].Error(JsonError(msg, self.pos));
 
-    /// 把 `pos` 处的整符追加进错误消息：消息构造器持文本，绝不能塞多字节
-    /// 字符的碎片字节（那会让消息自身的 to_string 判非法 UTF-8 而 panic）。
+    /// Append the whole rune at `pos` to the error message. The message builder
+    /// holds text, so it must never receive fragment bytes from a multibyte
+    /// character; those would make the message's own `to_string` reject invalid
+    /// UTF-8 and panic.
     push_error_char(self, msg: StringBuilder, pos: Int): Void = {
         let b0 = self.input[pos];
         let w = if b0 < 128 then 1 else if b0 < 224 then 2 else if b0 < 240 then 3 else 4;
@@ -677,9 +679,10 @@ private let strip_jsonc(input: String): Result[String] = {
 
 /// Parse one JSON value from the front of `s` and report how many bytes it
 /// consumed: `Pair(value, length)`. Trailing text is not an error here --
-/// that is the caller's business (`parse` rejects it). 形态同 Python 的
-/// `JSONDecoder.raw_decode`（值 + 消费长度）；命名取 prefix 一族（Go 的
-/// `CutPrefix`/`TrimPrefix` 同词根）——「partial」会被误读成「输入不全」。
+/// that is the caller's business (`parse` rejects it). Its shape matches
+/// Python's `JSONDecoder.raw_decode` (value + consumed length); the name uses
+/// the prefix family (the same root as Go's `CutPrefix`/`TrimPrefix`).
+/// `partial` would be misread as "input is incomplete".
 given JsonValue {
     /// Parse one value from the prefix of `s`, returning the value and the
     /// byte length it occupied (whitespace after the value is NOT counted --

@@ -21,8 +21,11 @@ using "std/websocket" {
     WebSocketCloseCode,
     WebSocketError,
     WebSocketErrorKind,
+    WebSocketHandshakeRequest,
     WebSocketListener,
     WebSocketMessage,
+    WebSocketOriginPolicy,
+    WebSocketOriginPolicyKind,
     WebSocketServerConfig,
 };
 // IpNet：CIDR 前缀类型（Rust ipnet / Go net.IPNet 同位）——解析/回串、
@@ -328,7 +331,7 @@ private let server_response(
     fields.insert("path", LogValue.String(request.url().path()));
     fields.insert("request_id", LogValue.UInt(context.request_id()));
     fields.insert("peer", LogValue.String(context.peer_addr().to_string()));
-    logger.log(LogLevel.Info(), "http.request", fields);
+    logger.log(LogLevel.Info(), "http.request", fields = fields);
     if request.url().path() == "/json" then {
         let request_body = when request.body() in {
             .Some(body) then body,
@@ -390,6 +393,43 @@ private let read_response_headers(socket: TcpSocket): String = {
 private let send_raw_get(socket: TcpSocket, path: String): Void = {
     let request = "GET " + path + " HTTP/1.1\r\n" + "Host: localhost\r\n" + "Connection: close\r\n\r\n";
     socket.write_all(from = request.as_bytes()).unwrap();
+};
+
+private let reject_websocket_handshake(
+    listener: WebSocketListener,
+    request: String,
+): Result[String] = {
+    let address = listener.local_addr() or return;
+    let accepting = spawn_parallel_task(() => listener.accept());
+    let socket = TcpSocket.connect(address) or return;
+    socket.write_all(from = request.as_bytes()) or return;
+    let response = read_response_headers(socket);
+    let outcome = accepting.wait() or return;
+    when outcome in {
+        .Ok(_) then return Result[String].Error(
+            "invalid WebSocket handshake was accepted",
+        ),
+        .Error(error) then if error is concrete: WebSocketError then {
+            if not (concrete.kind() is .Handshake()) then {
+                return Result[String].Error(
+                    "invalid WebSocket handshake had the wrong error kind",
+                );
+            };
+        } else {
+            return Result[String].Error(
+                "invalid WebSocket handshake lost WebSocketError type",
+            );
+        },
+    };
+    socket.set_read_timeout(Option[Duration].Some(1s)) or return;
+    let final_byte = make_bytes(1);
+    let remaining = socket.read(into = final_byte) or return;
+    if remaining != 0 then {
+        return Result[String].Error(
+            "WebSocket handshake rejection left the connection open",
+        );
+    };
+    return Result[String].Ok(response);
 };
 
 private type TestFrame(fin: Bool, opcode: Int, payload: List[UInt8]);
@@ -1620,6 +1660,63 @@ let http_router_and_middleware(t: Test): Result[Void] = {
     return pass();
 };
 
+#test(timeout = 30s)
+let http_server_cancellation_drains_requests(t: Test): Result[Void] = {
+    let _ = t;
+    let entered = AtomicBool.new(false);
+    let finished = AtomicBool.new(false);
+    let server = HttpServer.bind_with_config(
+        "127.0.0.1:0",
+        HttpServerConfig.new().with_shutdown_timeout(2s),
+    ).unwrap();
+    t.cleanup(() => server.shutdown());
+    let address = server.local_addr().unwrap();
+    let serving = spawn_parallel_task(
+        () => server.serve(
+            (_) => {
+                entered.store(true);
+                let _ = sleep(100ms);
+                finished.store(true);
+                return text_response("drained");
+            },
+        ),
+    );
+    let request = spawn_parallel_task(
+        (): Result[String] => {
+            let response = HttpClient.new().get_with_timeout(
+                Url.parse("http://" + address.to_string() + "/").unwrap(),
+                timeout = 5s,
+            ) or return;
+            return Result[String].Ok(response_text(response));
+        },
+    );
+    while not entered.load() then {
+        let _ = sleep(2ms);
+    };
+    serving.cancel();
+    let request_outcome = request.wait().unwrap();
+    let serve_result = serving.wait().unwrap();
+    #expect(finished.load(), message = "handler completed before serve cancellation returned") or return;
+    when serve_result in {
+        .Ok(_) then return fail("cancelled serve returned success"),
+        .Error(error) then if error is concrete: HttpError then {
+            #expect(concrete.kind() is .Cancelled(), message = "cancelled HTTP error kind") or return;
+        } else {
+            return fail("cancelled serve lost HttpError type");
+        },
+    };
+    when request_outcome in {
+        .Ok(body) then #expect(
+            body == "drained",
+            message = "cancelled server drains active response",
+        ) or return,
+        .Error(error) then return fail(
+            "cancelled server closed an active response: " + error.message(),
+        ),
+    };
+    return pass();
+};
+
 #test(timeout = 60s)
 let http_client_protocol_local(t: Test): Result[Void] = {
     let _ = t;
@@ -2668,6 +2765,35 @@ let websocket_value_api(t: Test): Result[Void] = {
     let close_message = WebSocketMessage.close(close);
     #expect(close_message.as_close().unwrap().reason() == "done", message = "close message") or return;
     let _ = WebSocketErrorKind.Handshake();
+    let default_server = WebSocketServerConfig.new();
+    #expect(
+        default_server.origin_policy().kind() is .SameOrigin(),
+        message = "same-origin server default",
+    ) or return;
+    #expect(
+        WebSocketOriginPolicy.any_origin().kind() is .AnyOrigin(),
+        message = "any-origin policy",
+    ) or return;
+    let allow_list = WebSocketOriginPolicy.allow_list(
+        ["https://allowed.example"].to_frozen_list().as_slice(),
+    ).unwrap();
+    #expect(allow_list.kind() is .AllowList(), message = "allow-list policy") or return;
+    let allowed_origins = allow_list.allowed_origins();
+    #expect(allowed_origins.count() == 1, message = "allow-list count") or return;
+    #expect(
+        allowed_origins[0] == "https://allowed.example",
+        message = "allow-list entry",
+    ) or return;
+    #expect(
+        WebSocketOriginPolicy.allow_list(["file:///tmp"].to_frozen_list().as_slice()).is_error(),
+        message = "allow-list origin scheme validation",
+    ) or return;
+    #expect(
+        default_server.with_origin_policy(allow_list).with_handshake_check(
+            (request) => request.method() == "GET",
+        ).has_handshake_check(),
+        message = "handshake check config",
+    ) or return;
     let _: Option[WebSocket] = Option[WebSocket].None();
     let _: Option[WebSocketError] = Option[WebSocketError].None();
     return pass();
@@ -2806,10 +2932,20 @@ let websocket_client_protocol_local(t: Test): Result[Void] = {
 #test(timeout = 30s)
 let websocket_listener_local(t: Test): Result[Void] = {
     let _ = t;
+    let handshake_checked = AtomicBool.new(false);
     let listener = WebSocketListener.bind_with_config(
         "127.0.0.1:0",
         WebSocketServerConfig.new().with_handshake_timeout(2s).with_subprotocols(
             ["chat"].to_frozen_list().as_slice(),
+        ).with_handshake_check(
+            (request) => {
+                handshake_checked.store(
+                    request.method() == "GET"
+                        and request.target() == "/echo?room=1"
+                        and request.header("Host").is_some(),
+                );
+                return true;
+            },
         ),
     ).unwrap();
     t.cleanup(() => listener.close());
@@ -2828,6 +2964,13 @@ let websocket_listener_local(t: Test): Result[Void] = {
             #expect(websocket.negotiated_subprotocol().unwrap() == "chat", message = "server protocol") or return;
             #expect(not websocket.is_tls(), message = "plain listener is not TLS") or return;
             #expect(websocket.peer_addr().is_ok(), message = "accepted peer address") or return;
+            let request = websocket.handshake_request().unwrap();
+            #expect(request.method() == "GET", message = "handshake method") or return;
+            #expect(request.request_target() == "/echo?room=1", message = "handshake target") or return;
+            #expect(request.header("Origin").is_none(), message = "missing Origin remains available for non-browser clients") or return;
+            #expect(request.headers().get("Host").unwrap() == addr.to_string(), message = "handshake headers") or return;
+            #expect(request.peer_addr() == websocket.peer_addr().unwrap(), message = "handshake peer address") or return;
+            #expect(not request.is_tls(), message = "handshake TLS state") or return;
             let message = websocket.recv().unwrap();
             #expect(message.as_text().unwrap() == "ping", message = "server received client frame") or return;
             websocket.send_text("pong").unwrap();
@@ -2837,7 +2980,7 @@ let websocket_listener_local(t: Test): Result[Void] = {
     );
 
     let client = WebSocket.connect_with_config(
-        "ws://" + addr.to_string() + "/echo",
+        "ws://" + addr.to_string() + "/echo?room=1",
         WebSocketClientConfig.new().with_subprotocols(
             ["chat"].to_frozen_list().as_slice(),
         ),
@@ -2847,6 +2990,7 @@ let websocket_listener_local(t: Test): Result[Void] = {
     #expect(client.recv().unwrap().as_text().unwrap() == "pong", message = "client received server frame") or return;
     client.close().unwrap();
     let _ = server.wait().flatten() or return;
+    #expect(handshake_checked.load(), message = "configured handshake check ran") or return;
     listener.close().unwrap();
     listener.close().unwrap();
 
@@ -2879,5 +3023,100 @@ let websocket_listener_local(t: Test): Result[Void] = {
     #expect(stalled_accept.wait().unwrap(), message = "stalled WebSocket handshake times out") or return;
     stalled_listener.close().unwrap();
     stalled_client.shutdown(Shutdown.Both()).unwrap();
+    return pass();
+};
+
+#test(timeout = 30s)
+let websocket_listener_rejects_invalid_handshakes(t: Test): Result[Void] = {
+    let _ = t;
+    let bad_listener = WebSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => bad_listener.close());
+    let bad_addr = bad_listener.local_addr().unwrap();
+    let bad_request = "POST /bad HTTP/1.1\r\nHost: " + bad_addr.to_string()
+        + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+        + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let bad_response = reject_websocket_handshake(bad_listener, bad_request) or return;
+    #expect(bad_response.starts_with("HTTP/1.1 400 Bad Request\r\n"), message = "400 for malformed handshake") or return;
+    #expect(bad_response.contains("\r\nConnection: close\r\n"), message = "400 closes connection") or return;
+    bad_listener.close().unwrap();
+
+    let version_listener = WebSocketListener.bind_with_config(
+        "127.0.0.1:0",
+        WebSocketServerConfig.new().with_origin_policy(WebSocketOriginPolicy.any_origin()),
+    ).unwrap();
+    t.cleanup(() => version_listener.close());
+    let version_addr = version_listener.local_addr().unwrap();
+    let version_request = "GET /version HTTP/1.1\r\nHost: " + version_addr.to_string()
+        + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 12\r\n"
+        + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let version_response = reject_websocket_handshake(
+        version_listener,
+        version_request,
+    ) or return;
+    #expect(version_response.starts_with("HTTP/1.1 426 Upgrade Required\r\n"), message = "426 for unsupported version") or return;
+    #expect(version_response.contains("\r\nSec-WebSocket-Version: 13\r\n"), message = "426 advertises supported version") or return;
+    version_listener.close().unwrap();
+
+    let origin_listener = WebSocketListener.bind("127.0.0.1:0").unwrap();
+    t.cleanup(() => origin_listener.close());
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_request = "GET /origin HTTP/1.1\r\nHost: " + origin_addr.to_string()
+        + "\r\nOrigin: http://other.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let origin_response = reject_websocket_handshake(
+        origin_listener,
+        origin_request,
+    ) or return;
+    #expect(origin_response.starts_with("HTTP/1.1 403 Forbidden\r\n"), message = "403 for denied origin") or return;
+    origin_listener.close().unwrap();
+
+    let checked_listener = WebSocketListener.bind_with_config(
+        "127.0.0.1:0",
+        WebSocketServerConfig.new().with_origin_policy(
+            WebSocketOriginPolicy.any_origin(),
+        ).with_handshake_check((_) => false),
+    ).unwrap();
+    t.cleanup(() => checked_listener.close());
+    let checked_addr = checked_listener.local_addr().unwrap();
+    let checked_request = "GET /check HTTP/1.1\r\nHost: " + checked_addr.to_string()
+        + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+        + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let checked_response = reject_websocket_handshake(
+        checked_listener,
+        checked_request,
+    ) or return;
+    #expect(checked_response.starts_with("HTTP/1.1 403 Forbidden\r\n"), message = "403 for additional check") or return;
+    checked_listener.close().unwrap();
+
+    let allow_listener = WebSocketListener.bind_with_config(
+        "127.0.0.1:0",
+        WebSocketServerConfig.new().with_origin_policy(
+            WebSocketOriginPolicy.allow_list(
+                ["http://allowed.example"].to_frozen_list().as_slice(),
+            ).unwrap(),
+        ),
+    ).unwrap();
+    t.cleanup(() => allow_listener.close());
+    let allow_addr = allow_listener.local_addr().unwrap();
+    let allow_server = spawn_parallel_task(
+        (): Result[String] => {
+            let websocket = allow_listener.accept() or return;
+            let origin = websocket.handshake_request().unwrap().header(
+                "Origin",
+            ).unwrap();
+            websocket.abort();
+            return Result[String].Ok(origin);
+        },
+    );
+    let allow_client = WebSocket.connect_with_config(
+        "ws://" + allow_addr.to_string() + "/allow",
+        WebSocketClientConfig.new().with_origin("http://allowed.example"),
+    ).unwrap();
+    allow_client.abort();
+    #expect(
+        allow_server.wait().unwrap().unwrap() == "http://allowed.example",
+        message = "allow-list accepts configured origin",
+    ) or return;
+    allow_listener.close().unwrap();
     return pass();
 };

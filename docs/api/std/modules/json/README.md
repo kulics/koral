@@ -353,7 +353,8 @@ from_float(value: Float64): JsonNumber
 ##### `as_int`
 
 The exact `Int` value of an integer form (`UInt` converts when it
-fits). A float form is not an integer -- `None`（Option 访问器全函数）.
+fits). A float form is not an integer -- `None` (all `Option` accessors
+are functions).
 
 ```koral
 as_int(self): Option[Int]
@@ -401,7 +402,8 @@ matching JSON's number semantics.
 Compare numerically (`1` equals `1.0`). Cross-form comparisons
 bridge through the EXACTLY representable integer range (|n| <= 2^53):
 past it a Float64 rounds, and a rounded bridge breaks transitivity
-(2^53 and 2^53+1 would both equal the same float). 结果是等价关系。
+(2^53 and 2^53+1 would both equal the same float). The result is an
+equivalence relation.
 
 ```koral
 equals(self, other: JsonNumber): Bool
@@ -654,9 +656,10 @@ equals(self, other: JsonValue): Bool
 
 Parse one JSON value from the front of `s` and report how many bytes it
 consumed: `Pair(value, length)`. Trailing text is not an error here --
-that is the caller's business (`parse` rejects it). 形态同 Python 的
-`JSONDecoder.raw_decode`（值 + 消费长度）；命名取 prefix 一族（Go 的
-`CutPrefix`/`TrimPrefix` 同词根）——「partial」会被误读成「输入不全」。
+that is the caller's business (`parse` rejects it). Its shape matches
+Python's `JSONDecoder.raw_decode` (value + consumed length); the name uses
+the prefix family (the same root as Go's `CutPrefix`/`TrimPrefix`).
+`partial` would be misread as "input is incomplete".
 
 **Related types:** [`JsonValue`](../../modules/json/README.md#type-jsonvalue), [`String`](../../modules/std/README.md#type-string), [`Result`](../../modules/std/README.md#type-result), [`Pair`](../../modules/std/README.md#type-pair), [`Int`](../../modules/std/README.md#type-int)
 

@@ -389,32 +389,21 @@ equals(self, other: HeapOrder): Bool
 
 Constructors and core heap operations for `PriorityQueue`.
 
-**Related types:** [`Ord`](../../modules/std/README.md#trait-ord), [`PriorityQueue`](../../modules/container/README.md#type-priorityqueue), `T`, [`HeapOrder`](../../modules/container/README.md#type-heaporder), [`Int`](../../modules/std/README.md#type-int), [`List`](../../modules/std/README.md#type-list), `Void`, [`Bool`](../../modules/std/README.md#type-bool), [`Option`](../../modules/std/README.md#type-option)
+**Related types:** [`Ord`](../../modules/std/README.md#trait-ord), [`PriorityQueue`](../../modules/container/README.md#type-priorityqueue), `T`, [`HeapOrder`](../../modules/container/README.md#type-heaporder), [`Int`](../../modules/std/README.md#type-int), `Void`, [`Bool`](../../modules/std/README.md#type-bool), [`Option`](../../modules/std/README.md#type-option)
 
 #### Methods
 
 ##### `new`
 
 Create an empty priority queue under `order` (a max-heap by default).
-创建空优先队列，`order` = 序（缺省最大堆），`capacity` = 预留值数
-（缺省 0 = 不预分配）。负数 capacity panic。
+`capacity` is the number of values to reserve (default 0 = no
+preallocation); a negative capacity panics.
 
 ```koral
 new(order: HeapOrder = HeapOrder.Max(), capacity: Int = 0): Self
 ```
 
 **Related types:** [`HeapOrder`](../../modules/container/README.md#type-heaporder), [`Int`](../../modules/std/README.md#type-int)
-
-##### `from_list`
-
-Create a priority queue holding a copy of `items`, heap-ordered under
-`order` in linear time (a max-heap by default).
-
-```koral
-from_list(items: List[T], order: HeapOrder = HeapOrder.Max()): Self
-```
-
-**Related types:** [`List`](../../modules/std/README.md#type-list), `T`, [`HeapOrder`](../../modules/container/README.md#type-heaporder)
 
 ##### `reserve`
 
@@ -568,7 +557,8 @@ Constructors and core operations for `Queue`.
 
 ##### `new`
 
-创建空队列，`capacity` = 预留值数（缺省 0 = 不预分配）。负数 panic。
+Create an empty queue. `capacity` is the number of values to reserve
+(default 0 = no preallocation); a negative value panics.
 
 ```koral
 new(capacity: Int = 0): Self
@@ -724,7 +714,8 @@ Constructors and core operations for `Stack`.
 
 ##### `new`
 
-创建空栈，`capacity` = 预留值数（缺省 0 = 不预分配）。负数 panic。
+Create an empty stack. `capacity` is the number of values to reserve
+(default 0 = no preallocation); a negative value panics.
 
 ```koral
 new(capacity: Int = 0): Self

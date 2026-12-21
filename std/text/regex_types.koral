@@ -2,8 +2,8 @@ using "std" { ... };
 // ============================================================================
 // std.text - Type Definitions
 // ============================================================================
-// 编译期旗标已随「只留行内写法」定案删除（`(?i)` / `(?m)` / `(?i:...)`），
-// 不设 RegexFlag 类型。
+// Compile-time flags were removed by the decision to retain only inline
+// syntax (`(?i)` / `(?m)` / `(?i:...)`); there is no `RegexFlag` type.
 
 /// A compiled regular expression, ready to match text.
 public type Regex(prog: ReProgram, pat: String, groups: Int);
@@ -50,9 +50,9 @@ given Regex {
 
 /// A match result that records only the whole match's span, with no capture groups.
 public type sendable Match(
-    source: String, // 原始文本
-    match_start: Int, // 匹配起始位置（字节偏移）
-    match_end: Int, // 匹配结束位置（字节偏移，不含）
+    source: String, // Original text
+    match_start: Int, // Match start (byte offset)
+    match_end: Int, // Match end (exclusive byte offset)
 );
 
 /// Accessors for the matched text and its byte offsets.
@@ -78,11 +78,11 @@ given Match {
 /// `String` spans and a frozen name table), so a `Captures` crosses
 /// threads by copy.
 public type sendable Captures(
-    source: String, // 原始文本
-    slots: [34]Int32, // 内联捕获槽 [s0, e0, s1, e1, ...]（-1 = 未匹配）
-    spill: Option[ReSlotRow], // 超出内联容量时的槽行受管块
-    groups: Int, // 模式中的捕获组数
-    names: FrozenList[String], // 捕获组名表（下标 i = 组 i+1；"" = 未命名，查名跳过）
+    source: String, // Original text
+    slots: [34]Int32, // Inline capture slots [s0, e0, s1, e1, ...] (-1 = unmatched)
+    spill: Option[ReSlotRow], // Managed slot-row block used beyond inline capacity
+    groups: Int, // Number of capture groups in the pattern
+    names: FrozenList[String], // Capture names (index i = group i+1; "" = unnamed, skipped in name lookup)
 );
 
 /// Accessors for the overall match and its capturing groups.
@@ -157,12 +157,12 @@ given Captures {
 };
 
 /// Iterator over the successive non-overlapping matches of a regex.
-/// `prev_end` 记住上一匹配的结束位置：紧接其后的零宽匹配跳过（Go 的
-/// `FindAll` 规则），`$` 在 "abc" 上只出一个匹配。
+/// `prev_end` remembers the previous match's end. A zero-width match immediately
+/// after it is skipped (Go's `FindAll` rule), so `$` matches "abc" only once.
 public type mutable RegexFindIterator(regex: Regex, text: String, mutable offset: Int, mutable prev_end: Int);
 
 /// Iterator over successive matches, each with its capture groups.
-/// `prev_end` 的规则同 `RegexFindIterator`。
+/// `prev_end` follows the same rule as `RegexFindIterator`.
 public type mutable RegexCapturesIterator(regex: Regex, text: String, mutable offset: Int, mutable prev_end: Int);
 
 /// Iterator over the text pieces between a regex's matches.
@@ -233,8 +233,9 @@ given RegexFindIterator: Iterator[Match] {
             when self.regex.find(self.text, from = self.offset) in {
                 .Some(m) then {
                     if m.start() == m.end() and m.start() == self.prev_end then {
-                        // 紧接上一匹配结束位置的零宽匹配跳过（Go 规则）：
-                        // 步进一个字符后继续找。
+                        // Skip a zero-width match immediately after the previous
+                        // match ends (the Go rule), then advance one character
+                        // and continue searching.
                         self.offset = regex_next_offset(self.text, self.offset);
                     } else {
                         if m.end() == self.offset then {
@@ -269,7 +270,8 @@ given RegexCapturesIterator: Iterator[Captures] {
             when self.regex.captures(self.text, from = self.offset) in {
                 .Some(c) then {
                     if c.start() == c.end() and c.start() == self.prev_end then {
-                        // 紧接上一匹配结束位置的零宽匹配跳过（Go 规则）。
+                        // Skip a zero-width match immediately after the previous
+                        // match ends (the Go rule).
                         self.offset = regex_next_offset(self.text, self.offset);
                     } else {
                         if c.end() == self.offset then {
@@ -314,7 +316,7 @@ given RegexSplitIterator: Iterator[String] {
             .Some(m) then {
                 let part = self.text.substring(self.offset..<m.start());
 
-                // 避免零长度匹配导致无限循环
+                // Prevent a zero-length match from causing an infinite loop.
                 if m.end() == self.offset then {
                     if self.offset < text_len then {
                         let next = regex_next_offset(self.text, self.offset);

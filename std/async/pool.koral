@@ -2,24 +2,29 @@ using "std" { ... };
 using "std/sync" { ... };
 using "std/time" { MonoTime };
 // ============================================================================
-// std.async - TaskPool (库层池)
+// std.async - TaskPool (library-level pool)
 // ============================================================================
 // Provides: TaskPool
 // Access via: using "std/async" { ... };
 // ============================================================================
-// Design: N 个工位（Task.parallel 根体，一工位一线程组）+ 一条全局工作队列
-// （有界通道，满则背压）。工作项 = sendable 闭包，被工位拉取后在其线程组内
-// 通过 detached concurrent 体执行——工作项旅行，执行体不迁移。每项公开
-// PoolThread completion/cancel 状态；station 本身不拥有业务结果。
+// Design: N workers (Task.parallel roots, one thread group per worker) plus one
+// global work queue (a bounded channel that applies backpressure when full).
+// Work items are sendable closures. A worker pulls one and executes it in that
+// worker's thread group through a detached concurrent body: the work item
+// travels, while the execution unit does not migrate. Each item exposes its
+// PoolThread completion/cancel state; the worker itself owns no business
+// result.
 // ============================================================================
 
 // ============================================================================
-// WorkItem —— 一项旅行中的工作
+// WorkItem - A traveling unit of work
 // ============================================================================
-// sendable 门在 TaskPool.spawn 的参数类型上；管道内部统一普通闭包
-// （sendable→普通逐宽安全）。工作项 = 数据：不发 joinable 执行凭证，
-// 接受与否就是全部提交回执。
-/// Sendable contract: TRANSFER —— 工作项随队列单向旅行到某个工位。
+// The sendable gate is the parameter type of TaskPool.spawn; the pipeline
+// internally uses an ordinary closure (widening sendable to ordinary is safe).
+// A work item is data: no joinable execution credential is issued, so the
+// acceptance result is the complete submission receipt.
+/// Sendable contract: TRANSFER - Work items travel one way through the queue
+/// to a worker.
 private type unsafe sendable mutable WorkItem(
     func: () -> Void,
     cancel_queued: () -> Bool,
@@ -219,10 +224,11 @@ given TaskQueue {
 };
 
 // ============================================================================
-// WorkTracker —— 在途工作项计数（wait 排干的依据）
+// WorkTracker - In-flight work-item count (the basis for wait draining)
 // ============================================================================
-/// Sendable contract: self-synchronized —— 在途计数走原子字段，等待用
-/// 条件变量；一个 batch 只在最后一体完成时归并计数。
+/// Sendable contract: self-synchronized - The in-flight count uses an atomic
+/// field, waiting uses a condition variable, and a batch consolidates its
+/// count only when its final unit completes.
 private type unsafe sendable mutable WorkTracker(
     mu: Mutex,
     cv: MutexCondvar,
@@ -513,13 +519,17 @@ given TaskPoolError: Error {
     };
 };
 
-/// 任务池：N 个工位线程 + 全局工作队列——海量并发的标准形态（经典 thread
-/// pool 的 Koral 形态；池住的是工位 OS 线程，旅行的是工作项）。工位 =
-/// Task.parallel 根体（每条独占一条 OS 线程 = 一个线程组）；工作项 =
-/// sendable 闭包（数据），被某工位拉取后在其线程组内通过 detached
-/// concurrent 体执行——拉取式派发即负载均衡。挂起不占线程：工作项阻塞于 IO/锁/定时器
-/// 时，同工位其它工作项继续跑。等完成走现成件：批次 = LatchGate，单件/
-/// 结果 = 闭包自捕获通道。
+/// Task pool: N worker threads plus a global work queue, the standard shape
+/// for high-volume concurrency (the classic thread pool in Koral form: the
+/// pool owns the worker OS threads, while work items travel). A worker is a
+/// Task.parallel root (each owns an OS thread and thus one thread group); a
+/// work item is a sendable closure (data) pulled by a worker and executed in
+/// its thread group through a detached concurrent body, with pull-based
+/// dispatch providing load balancing. Suspension does not occupy a thread:
+/// when a work item blocks on I/O, a lock, or a timer, other work items on
+/// that worker continue running. Completion uses existing primitives:
+/// batches use LatchGate, while individual items and results use channels
+/// captured by the closure.
 /// Immutable policy for TaskPool construction.
 public type sendable TaskPoolConfig(
     protected capacity_value: Int,
@@ -591,9 +601,10 @@ given TaskPoolConfig {
     public name(self): String = self.name_value;
 };
 
-/// Sendable contract: CROSS-THREAD SHARED —— spawn/close/wait 跨线程调用惯用
-/// 且安全；内部状态自同步（队列短自旋锁、原子在途计数、工位
-/// 句柄各自幂等）。
+/// Sendable contract: CROSS-THREAD SHARED - spawn/close/wait are idiomatic
+/// and safe across threads; internal state synchronizes itself (a short queue
+/// spinlock, an atomic in-flight count, and independently idempotent worker
+/// handles).
 public type unsafe sendable mutable TaskPool(
     private queue: TaskQueue,
     private pool_name: String,
@@ -602,21 +613,30 @@ public type unsafe sendable mutable TaskPool(
     private worker_count: Int,
 );
 
-/// 建池、提交工作项、收口与收尾：kind = 工位（new 时定死），工作项 = sendable
-/// 闭包（spawn 的参数类型是门）。
+/// Pool construction, work submission, shutdown, and cleanup: the kind is a
+/// worker (fixed at new time), and a work item is a sendable closure (the
+/// spawn parameter type is the gate).
 given TaskPool {
-    /// 建池：`workers` 条工位线程常驻（池的固定成本，文档写死）；工作队列
-    /// 容量 `capacity`（满则 spawn 挂起 = 背压）。`item_stack_size` = 工作项
-    /// 栈（并发密度的旋钮），0 = 统一默认 8MB——IO 型处理体可调 256KB–1MB
-    /// 走更密的并发；`worker_stack_size` = 工位栈，0 = 统一默认。低于 64KB
-    /// 下限钳到下限；workers / capacity 非正或栈长为负时 panic。小栈工作项
-    /// 写深了照常 `Panic: stack overflow (thread: NAME)` 诚实报死。`name`
-    /// 标识整池，工位与已命名/未命名工作项会组合出 watchdog/dump 可读名。
+    /// Build the pool with `workers` resident worker threads (the pool's fixed
+    /// cost, as specified in the documentation) and a work queue with capacity
+    /// `capacity` (spawn suspends when full, providing backpressure).
+    /// `item_stack_size` controls the stack available to work items and thus
+    /// concurrency density; 0 uses the common 8MB default. I/O-oriented
+    /// handlers can use 256KB-1MB for denser concurrency.
+    /// `worker_stack_size` controls worker stacks; 0 uses the common default.
+    /// Values below 64KB are clamped to that minimum. A panic occurs if
+    /// workers/capacity are non-positive or a stack size is negative. Deep
+    /// stack use by a small-stack item still reports
+    /// `Panic: stack overflow (thread: NAME)` as usual. `name` identifies the
+    /// entire pool; workers and named or unnamed work items combine it into
+    /// readable watchdog/dump names.
     ///
-    /// `capacity` 只限定等待入队的有界队列深度，不是「最多多少项在途」：
-    /// 工位拉走后，已派发/运行/挂起的工作项不再占队列位。需要限制某项资源的
-    /// 在途工作数时，在 `spawn` 前独立申请 Semaphore 许可；提交失败须同步
-    /// 归还，工作项末尾正常归还：
+    /// `capacity` limits only the depth of the bounded queue awaiting entry;
+    /// it is not a maximum number of in-flight items. Once a worker pulls an
+    /// item, dispatched, running, or suspended work no longer occupies a queue
+    /// slot. To limit the in-flight use of a resource, independently acquire
+    /// a Semaphore permit before `spawn`, release it synchronously if
+    /// submission fails, and release it normally at the end of the work item:
     /// ```koral
     /// let permits = Semaphore.new(8);
     /// let _ = permits.acquire();
@@ -747,16 +767,19 @@ given TaskPool {
         return self.queue.cancel_pending();
     };
 
-    /// 停止接收新工作项（幂等、线程安全）；已登记的提交和已入队项照常
-    /// 排干执行。此后 spawn/try_spawn 拒绝新工作。
+    /// Stop accepting new work items (idempotently and thread-safely).
+    /// Registered submissions and queued items continue to drain normally.
+    /// Afterward, spawn/try_spawn reject new work.
     public close(self): Void = {
         self.queue.close();
     };
 
-    /// 阻塞到池终止：全部工作项跑完 + 全部工位线程退出。幂等、跨线程安全。
-    /// 终止以 close 为前提——未 close 调用即挂到别处 close 为止；在本池
-    /// 工作项内调用 = 自等待死锁（契约：禁止）。批次级「等这批跑完」用
-    /// LatchGate / PoolThread handle，不走这里。
+    /// Block until the pool terminates: all work items finish and all worker
+    /// threads exit. Idempotent and safe across threads. Termination requires
+    /// close: a call before close blocks until some other caller closes the
+    /// pool. Calling this from one of the pool's own work items is a
+    /// self-wait deadlock and is forbidden by the contract. To wait for a batch
+    /// to finish, use a LatchGate / PoolThread handle instead.
     public wait(self): Result[Void] = {
         let mutable outcome = Result[Void].Ok({});
         let mutable i = 0;
@@ -775,10 +798,13 @@ given TaskPool {
         return outcome;
     };
 
-    /// 至多等待 `timeout`，全部工位线程已终止时返回 true，否则 false。
-    /// true 会像 `Thread.try_wait` 一样就地收割全部工位，之后 `wait()` 可重播
-    /// 成功；零界轮询为「现在全结束了吗」。未 close 的池照常可能到限返回
-    /// false；多个工位共享同一整调用期限，不会给每条工位各放一次 timeout。
+    /// Wait for at most `timeout`, returning true when all worker threads
+    /// have terminated and false otherwise. True reaps all workers in place,
+    /// just like `Thread.try_wait`; a subsequent `wait()` can replay success.
+    /// A zero deadline polls "has everything finished now?" A pool that has
+    /// not been closed may still return false at the deadline. All workers
+    /// share the deadline for this one call rather than each receiving a
+    /// separate timeout.
     public try_wait(self, timeout: Duration = 0ms): Bool = {
         let deadline = MonoTime.now().add(timeout);
         let mutable i = 0;
@@ -798,13 +824,14 @@ given TaskPool {
         return true;
     };
 
-    /// 工位数（固定，建池时定死）。
+    /// Worker count (fixed when the pool is created).
     public workers(self): Int = self.worker_count;
 };
 
-/// Drop = close + 工位句柄放手（句柄自身的 Drop = detach）：不阻塞，剩余
-/// 工作项在后台排干跑完。（Drop 内隐式 wait 会在「工作项内 drop 池」时
-/// 自嵌死锁，故取 detach——与 Thread 的 Drop 契约同形。）
+/// Drop = close plus release of the worker handles (whose own Drop is detach):
+/// it is non-blocking, and remaining work drains in the background. (An
+/// implicit wait inside Drop would self-deadlock when a work item drops the
+/// pool, so detachment is used, matching Thread's Drop contract.)
 given TaskPool: Drop {
     drop(self): Void = {
         self.close();
@@ -812,14 +839,17 @@ given TaskPool: Drop {
 };
 
 // ============================================================================
-// 工位与工作项的落地
+// Worker and work-item execution
 // ============================================================================
 
-/// 工位循环：小批取队 → 本组内派 detached concurrent 体执行 → 让路 → 再取。
-/// 队列排空且关闭后，等本组在途工作项跑完（wait 的排干依据）再退出。
-/// 让路一次是协作式调度的纪律：不让路的派发循环会饿死同组子体。
-/// 工作项从内部 detached 入口创建，不构造 Thread 句柄；等完成走
-/// LatchGate / 捕获通道（见 run 的契约）。
+/// Worker loop: pull a small batch, dispatch detached concurrent bodies in
+/// this group, yield, then pull again. After the queue is empty and closed,
+/// wait for this group's in-flight work items to finish (the drain criterion
+/// for wait) before exiting. Yielding is part of cooperative scheduling;
+/// a dispatch loop that never yields would starve sibling bodies in the same
+/// group. Work items use the internal detached entry point without
+/// constructing Thread handles; completion uses a LatchGate / captured
+/// channel (see the run contract).
 private let station_loop(
     queue: TaskQueue,
     tracker: WorkTracker,
@@ -859,7 +889,8 @@ private let station_loop(
     tracker.wait_drained();
 };
 
-/// 组合池名与工作项名：空池名/空项名不产生多余分隔符。
+/// Combine the pool and work-item names, without an extra separator for an
+/// empty pool or item name.
 private let combined_item_name(pool_name: String, item_name: String): String = {
     if pool_name == "" then {
         return item_name;
@@ -870,9 +901,11 @@ private let combined_item_name(pool_name: String, item_name: String): String = {
     return pool_name + "/" + item_name;
 };
 
-/// 工作项执行体：本线程组内的一条 detached concurrent 体。池自身通过
-/// WorkTracker 等完成，不需要每项 Thread 句柄及其 wait/detach 状态机。
-/// `Task` 是公开 builder，不能为这条池内路径额外制造完成和取消状态。
+/// Work-item execution body: a detached concurrent body within this thread
+/// group. The pool waits through WorkTracker and similar mechanisms, so each
+/// item needs no Thread handle or its wait/detach state machine. `Task` is the
+/// public builder and must not create additional completion or cancellation
+/// state for this internal pool path.
 private let spawn_item(f: () -> Void, stack_size: Int): Void = {
     let out_handle: *mutable *UInt8 = null;
     let out_tid: *mutable UInt64 = null;
@@ -887,8 +920,8 @@ private let spawn_item(f: () -> Void, stack_size: Int): Void = {
     };
 };
 
-/// 工位：一条 Task.parallel 根体（新 OS 线程 + 独占线程组），带名字
-/// （栈溢出报告里指认）。
+/// Worker: a named Task.parallel root (a new OS thread plus a dedicated
+/// thread group) so stack-overflow reports identify it.
 private let spawn_station(
     f: sendable () -> Void,
     name: String,

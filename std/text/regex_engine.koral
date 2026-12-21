@@ -235,7 +235,8 @@ let re_wrap_question(atom: List[ReInst], lazy: Bool = false): List[ReInst] = {
 
 type mutable ReParser(
     pat: String,
-    // mutable：`(?i)`/`(?m)` 行内旗标在解析途中改写它们（作用域形恢复）。
+    // Mutable: inline `(?i)`/`(?m)` flags change these while parsing (scoped
+    // forms restore them).
     mutable ignore_case: Bool,
     mutable multiline: Bool,
     mutable pos: Int,
@@ -472,9 +473,10 @@ given ReParser {
         let c = self.peek();
         if c == '(' then {
             self.step();
-            // `(?i)`/`(?m)`/`(?im)` 行内旗标（效至当前组尾）；`(?i:...)` 作用域
-            // 形（非捕获、旗标只在组内存效）；`(?P<name>...)` / `(?<name>...)`
-            // 是命名捕获组。
+            // Inline `(?i)`/`(?m)`/`(?im)` flags remain effective through the
+            // current group's end. `(?i:...)` is scoped (noncapturing, with the
+            // flag active only within the group); `(?P<name>...)` and
+            // `(?<name>...)` are named capture groups.
             let mutable name = "";
             if not self.at_end() and self.peek() == '?' then {
                 self.step();
@@ -492,13 +494,15 @@ given ReParser {
                 };
                 name = mut_name or else "";
             };
-            // 捕获组进出保存/恢复旗标：`(?i)` 的效期是当前组尾。
+            // Save/restore flags when entering/leaving a capture group:
+            // `(?i)` remains effective through the current group's end.
             let saved_case = self.ignore_case;
             let saved_multi = self.multiline;
             if self.ngroups >= 65535 then {
                 return self.fail("Too many capture groups (at most 65535)");
             };
-            // 命名组重名按编译错误收口（否则按名取组拿到哪个是悬案）。
+            // Treat duplicate named groups as a compile error; otherwise it
+            // would be ambiguous which group name lookup returns.
             if not name.is_empty() then {
                 for existing in self.names then {
                     if existing == name then {
@@ -551,9 +555,12 @@ given ReParser {
         return true;
     };
 
-    /// 行内旗标形（已过 `(?`）：`[im]*` 后接 `)` 是全组作用的旗标指令（本体
-    /// 零输出，效期由所在组的保存/恢复负责）；接 `:` 是作用域形 `(?i:...)`
-    /// ——非捕获组，旗标只在组内存效。其余引出符走命名组路径报原错。
+    /// Inline flag form (after `(?`): `[im]*` followed by `)` is a
+    /// group-wide flag directive that emits no body and whose lifetime is
+    /// handled by the containing group's save/restore. A following `:` starts
+    /// the scoped form `(?i:...)`, a noncapturing group whose flags apply only
+    /// inside the group. Other introducers take the named-group path and retain
+    /// its original diagnostic.
     parse_inline_flag_group(self, out: List[ReInst]): Bool = {
         let saved_case = self.ignore_case;
         let saved_multi = self.multiline;
@@ -586,7 +593,8 @@ given ReParser {
         };
         self.ignore_case = saved_case;
         self.multiline = saved_multi;
-        // 其余 `(?` 引出符维持原有错误面（命名组路径的诊断）。
+        // Preserve the original diagnostics for other `(?` introducers (the
+        // named-group path).
         let mut_name = self.parse_group_name();
         if mut_name is .None() then {
             return false;
@@ -780,9 +788,12 @@ given ReParser {
                 };
                 b.set_range(lo, hi);
                 if self.ignore_case then {
-                    // 大小写折叠在建区时补另一案：区间内大写段镜像出小写段、
-                    // 小写段镜像出大写段（部分重叠的区间各取交集），取反发生
-                    // 在这之后，`[^a-z]` 连同大写一起排掉才是对的。
+                    // When building a range, case folding adds the opposite
+                    // case: uppercase spans mirror to lowercase spans, and
+                    // lowercase spans mirror to uppercase spans (taking each
+                    // intersection for partially overlapping ranges).
+                    // Negation happens afterward, so `[^a-z]` correctly
+                    // excludes both cases.
                     let u_lo = if lo < 65 then 65 else lo;
                     let u_hi = if hi > 90 then 90 else hi;
                     if u_lo <= u_hi then {
@@ -887,7 +898,8 @@ given ReRowPool {
             };
             return ReSlots(slots, Option[ReSlotRow].None());
         };
-        // 溢出槽行走自己的受管块（ReSlotRow）：一行一块，随结果 RC-0 释放。
+        // Overflow slot rows use their own managed block (`ReSlotRow`), one
+        // block per row, released when the result reaches RC 0.
         let block = alloc_memory[Int32](UInt(self.width));
         let mutable k = 0;
         while k < self.width then {
@@ -1177,8 +1189,9 @@ let re_build_code(insts: List[ReInst]): ReCode = unsafe {
                 if cp < 128 then {
                     let i = Int(cp);
                     match_bits[base + (i >> 3)] = match_bits[base + (i >> 3)] | (UInt8(1) << UInt8(i & 7));
-                    // `ci` 折叠只补 ASCII 双案；大小写敏感时**恰好**匹配
-                    // 模式自身的字形（绝不把大写当小写）。
+                    // `ci` folding adds only the other ASCII case. In
+                    // case-sensitive mode, match **exactly** the pattern's own
+                    // glyph (never treat uppercase as lowercase).
                     if ci and cp >= 97 and cp <= 122 then {
                         let up = Int(cp - 32);
                         match_bits[base + (up >> 3)] = match_bits[base + (up >> 3)] | (UInt8(1) << UInt8(up & 7));
@@ -1425,7 +1438,8 @@ let re_analyze_start(
                 if cp < 128 then {
                     let i = Int(cp);
                     bits[i >> 3] = bits[i >> 3] | (UInt8(1) << UInt8(i & 7));
-                    // ci 的双案都进起点表（与 re_build_code 的匹配表同规则）。
+                    // Both `ci` cases enter the start table, following the same
+                    // rule as re_build_code's match table.
                     if ci and cp >= 97 and cp <= 122 then {
                         let u = Int(cp - 32);
                         bits[u >> 3] = bits[u >> 3] | (UInt8(1) << UInt8(u & 7));
@@ -1699,7 +1713,8 @@ let re_build_required(
                 return Option[ReReq].None();
             };
             if req_ci and re_fold_cp(req_cp) != req_cp then {
-                // ci 的双案孪生也走这里：模式若是大写，孪生是小写。
+                // The other `ci` case also follows this path; if the pattern is
+                // uppercase, its twin is lowercase.
                 if re_cp_match(code, u, re_fold_cp(req_cp)) then {
                     return Option[ReReq].None();
                 };
@@ -1719,10 +1734,13 @@ let re_build_required(
             };
         };
     };
-    // 必要指令不能在一条路径上被再次到达（自环）：`a+b` 的 a+ 回边让同一
-    // 前缀把必要字节吞任意多次，"可行起点随出现次数严格递增"随即失效，
-    // 每个出现点都要重跑一遍起点推导（长输入退化成平方）。自环的候选在这里
-    // 落选；没有候选幸存的模式走线性 VM。
+    // A required instruction cannot be reached again along one path (a
+    // self-loop): the `a+` back edge in `a+b` lets the same prefix consume the
+    // required byte any number of times. The property that feasible starts
+    // increase strictly with each occurrence then fails, so every occurrence
+    // would require rerunning start derivation and long inputs would become
+    // quadratic. Self-loop candidates are rejected here; if no candidate
+    // survives, the pattern uses the linear VM.
     {
         let mutable seen = List[Bool].new();
         for _ in 0..<n then seen.push(false);
@@ -1802,14 +1820,16 @@ type ReSeed(pc: Int, row: Int);
 /// 16 capture groups, the common case), one packed heap block beyond (the
 /// mainstream per-match shape, Go's `[]int`). Either way exactly one
 /// construction step at the winning match.
-/// 槽位行的受管块：捕获槽的溢出存储（超过内联 16 组的模式用）。曾经把裸
-/// `Int32[]` 行塞进 `String` 的字节块借它的 RC 存储（登记过的 String 恒
-/// UTF-8 豁免）；这是槽行自己的受管块类型，豁免随之撤销。块内容是纯槽值
-/// 数据，构造后只读。
+/// Managed block for a slot row: overflow storage for capture slots (used by
+/// patterns with more than 16 inline groups). Rows were once packed as a raw
+/// `Int32[]` inside a `String` byte block to borrow its RC storage (registered
+/// strings have a permanent UTF-8 exemption). This is the slot row's own
+/// managed-block type, so that exemption no longer applies. Its contents are
+/// pure slot values and are read-only after construction.
 type unsafe sendable mutable ReSlotRow(data: *mutable Int32, len: Int);
 
 given ReSlotRow: Drop {
-    /// RC-0 时释放槽行块。
+    /// Release the slot-row block when RC reaches 0.
     drop(self): Void = unsafe {
         dealloc_memory(self.data);
     };
@@ -1862,9 +1882,10 @@ let re_run(
     if offset < 0 or offset > text.count() then {
         return Option[ReSlots].None();
     };
-    // 起点必须落在字符边界上：续字节开头的偏移解不出真码点，直接不匹配
-    // （与 `String.substring` 的字符边界纪律一致，但这里按 API 约定回
-    // `None` 而不是 panic）。
+    // The start must lie on a character boundary: an offset at a continuation
+    // byte cannot decode a real code point, so it does not match (consistent
+    // with `String.substring`'s character-boundary rule, but this API returns
+    // `None` instead of panicking).
     if offset > 0 and offset < text.count() then {
         let b0 = text[offset];
         if b0 >= 128 and b0 < 192 then {
@@ -1949,7 +1970,8 @@ let re_run_scan(
             } else if pos < text_len then {
                 let b0 = bp[pos];
                 if b0 < 128 then {
-                    // 单字节快速路径：首字节即整符，直查位图。
+                    // Single-byte fast path: the first byte is the whole rune;
+                    // look it up directly in the bitmap.
                     let i = Int(b0);
                     inject = ((prog.start_bits[i >> 3] >> UInt8(i & 7)) & 1) == 1;
                 } else {
@@ -1998,8 +2020,9 @@ let re_run_scan(
                     let mutable ok = false;
                     let mutable step = 0;
                     if b0 < 128 then {
-                        // 单字节快速路径：首字节 < 128 即整符，直查位图，
-                        // 不走码点解码。
+                        // Single-byte fast path: a first byte below 128 is the
+                        // whole rune, so query the bitmap without decoding a
+                        // code point.
                         ok = re_bits_match(code.match_bits, t.pc, b0);
                         step = 1;
                     } else {
@@ -2154,7 +2177,7 @@ let re_backtrack(
                 let mutable ok = false;
                 let mutable step = 0;
                 if b0 < 128 then {
-                    // 单字节快速路径（同 re_run_scan 的 consume 步）。
+                    // Single-byte fast path (the consume step in re_run_scan).
                     ok = re_bits_match(code.match_bits, pc, b0);
                     step = 1;
                 } else {
@@ -2202,7 +2225,7 @@ let re_backtrack(
             while pos < text_len then {
                 let b0 = bp[pos];
                 if b0 < 128 then {
-                    // 单字节快速路径。
+                    // Single-byte fast path.
                     if not re_bits_match(code.match_bits, bits_pc, b0) then {
                         break;
                     };
@@ -2425,9 +2448,12 @@ let re_backward_starts(
 /// vectorize the scan -- the per-occurrence work lives in the caller.
 let re_find_occurrence(req: ReReq, bp: *UInt8, text_len: Int, from: Int): Int = unsafe {
     if req.cp < 128 then {
-        // 单字节快速路径：必要字节是 ASCII 时裸字节扫描即字符扫描（UTF-8
-        // 自同步，ASCII 字节绝不在多字节序列内部），不逐位解码点。ci 的双
-        // 案按折叠等价比较（`h`/`H` 折到同一案，方向无关）。
+        // Single-byte fast path: when the required byte is ASCII, a raw byte
+        // scan is a character scan because UTF-8 is self-synchronizing and an
+        // ASCII byte never occurs inside a multibyte sequence. This avoids
+        // per-position code-point decoding. The two `ci` cases compare by
+        // folding equivalence (`h`/`H` fold to the same case regardless of
+        // direction).
         let target = req.cp;
         let folded = re_fold_cp(req.cp);
         let mutable q = from;

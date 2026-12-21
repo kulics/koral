@@ -2399,6 +2399,8 @@ local_addr(self): Result[SocketAddr]
 ##### `serve`
 
 Accept and concurrently serve HTTP/1.1 connections until shutdown.
+Cooperative cancellation closes the listener, drains accepted requests
+within the configured shutdown timeout, and returns `Cancelled`.
 
 ```koral
 serve(self, handler: HttpHandler): Result[Void]

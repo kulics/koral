@@ -47,8 +47,8 @@ type sendable Captures
 ### `RegexFindIterator`
 
 Iterator over the successive non-overlapping matches of a regex.
-`prev_end` 记住上一匹配的结束位置：紧接其后的零宽匹配跳过（Go 的
-`FindAll` 规则），`$` 在 "abc" 上只出一个匹配。
+`prev_end` remembers the previous match's end. A zero-width match immediately
+after it is skipped (Go's `FindAll` rule), so `$` matches "abc" only once.
 
 ```koral
 type mutable RegexFindIterator
@@ -58,7 +58,7 @@ type mutable RegexFindIterator
 ### `RegexCapturesIterator`
 
 Iterator over successive matches, each with its capture groups.
-`prev_end` 的规则同 `RegexFindIterator`。
+`prev_end` follows the same rule as `RegexFindIterator`.
 
 ```koral
 type mutable RegexCapturesIterator
@@ -1173,7 +1173,8 @@ replace(self, text: String, with: String =): String
 ##### `replace_all`
 
 Replace every match in `text` with `with`, expanding `$0`..`$9` and `$$` as in `replace`.
-紧接上一匹配结束位置的零宽匹配跳过（Go 规则），该处字符原样并入。
+A zero-width match immediately after the previous match ends is skipped
+(the Go rule), and that position's character is copied unchanged.
 
 ```koral
 replace_all(self, text: String, with: String =): String
@@ -1196,8 +1197,9 @@ replace_fn(self, text: String, with: (Captures) -> String =): String
 ##### `replace_all_fn`
 
 Replace every match in `text` with the string `with` builds from it.
-Zero-width matches step one rune at a time; 紧接上一匹配结束位置的
-零宽匹配跳过（Go 规则），该处字符原样并入。
+Zero-width matches step one rune at a time. A zero-width match
+immediately after the previous match ends is skipped (the Go rule), and
+that position's character is copied unchanged.
 
 ```koral
 replace_all_fn(self, text: String, with: (Captures) -> String =): String

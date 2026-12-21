@@ -49,7 +49,8 @@ given CString {
     /// Copy `value` into a NUL-terminated block without the interior-NUL
     /// check. Behavior is undefined when the string contains one (C sees a
     /// truncated value).
-    /// 调用契约（`let unsafe`）：担保 `value` 无内嵌 NUL 字节。
+    /// Calling contract (`let unsafe`): guarantees that `value` contains no
+    /// embedded NUL bytes.
     public unsafe from_string_unchecked(value: String): CString = unsafe {
         let len = value.count();
         let s = alloc_bytes(UInt(len));
@@ -59,11 +60,13 @@ given CString {
         return CString(s, len);
     };
 
-    /// Copy the NUL-terminated bytes at `cstr` into a fresh block. 字节保真：
-    /// 内容可以是任意字节（`CString` 不声称 UTF-8）——C 字节串原样进、原样
-    /// 出，不过 `String` 世界（那边恒合法 UTF-8）。`String` 侧指针构造器的
-    /// 对称面。
-    /// 调用契约（`let unsafe`）：担保 `cstr` 指向 NUL 结尾的可读字节串。
+    /// Copy the NUL-terminated bytes at `cstr` into a fresh block. The bytes
+    /// are preserved exactly: the contents may be arbitrary bytes (`CString`
+    /// does not claim UTF-8), and the C byte string passes in and out unchanged
+    /// without entering the `String` domain, where UTF-8 is always valid. This
+    /// is the counterpart to the pointer constructor on `String`.
+    /// Calling contract (`let unsafe`): guarantees that `cstr` points to a
+    /// readable, NUL-terminated byte string.
     public unsafe from_cstring_ptr_unchecked(cstr: *UInt8): CString = unsafe {
         let mutable len = 0;
         while cstr[len] != UInt8(0) then {
@@ -88,14 +91,15 @@ given CString {
         self.bytes.borrow_ptr()
     };
 
-    /// 字节内容视图（`[]UInt8`）：零拷贝（写死块）。拷贝出口走
-    /// `as_bytes().to_list()`。
+    /// Byte-content view (`[]UInt8`): zero-copy from an immutable block. The
+    /// copying export goes through
+    /// `as_bytes().to_list()`.
     public as_bytes(self): []UInt8 = {
         return Slice[UInt8](self.bytes, 0, self.len);
     };
 
     /// The content as a `String`, copying: every invalid UTF-8 byte maps to
-    /// U+FFFD（Rust `CString::to_string_lossy` 语义）。Never fails.
+    /// U+FFFD (the semantics of Rust's `CString::to_string_lossy`). Never fails.
     public to_string_lossy(self): String = String.from_bytes_lossy(self.as_bytes());
 };
 

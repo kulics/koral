@@ -1,5 +1,8 @@
 using "std" { ... };
+using "std/http" { HttpHeaders };
+using "std/net" { SocketAddr };
 using "std/tls" { TlsClientConfig };
+using "std/url" { Url };
 
 protected let websocket_header_token(text: String): Bool = {
     if text.is_empty() then {
@@ -13,6 +16,119 @@ protected let websocket_header_token(text: String): Bool = {
         };
     };
     return true;
+};
+
+protected let websocket_origin_key(value: String): Result[String] = {
+    let origin = Url.parse(value) or let error in {
+        return Result[String].Error(
+            "invalid WebSocket origin: " + error.message(),
+        );
+    };
+    let scheme = when origin.scheme() in {
+        .Some(value) then value.to_ascii_lowercase(),
+        .None() then return Result[String].Error(
+            "WebSocket origin must include an HTTP or HTTPS scheme",
+        ),
+    };
+    if scheme != "http" and scheme != "https" then {
+        return Result[String].Error(
+            "WebSocket origin scheme must be HTTP or HTTPS",
+        );
+    };
+    if origin.userinfo().is_some() or origin.host().is_none()
+        or (not origin.path().is_empty() and origin.path() != "/")
+        or origin.query().is_some() or origin.fragment().is_some() then {
+        return Result[String].Error(
+            "WebSocket origin must contain only a scheme, host, and optional port",
+        );
+    };
+    let host = origin.host().unwrap().to_string().to_ascii_lowercase();
+    let port = origin.port_or_known_default() or else {
+        return Result[String].Error(
+            "WebSocket origin has no usable port",
+        );
+    };
+    return Result[String].Ok(
+        scheme + "://" + host + ":" + UInt64(port).to_string(),
+    );
+};
+
+/// Construct and inspect WebSocket origin authorization policies.
+given WebSocketOriginPolicy {
+    /// Require any supplied Origin to match the HTTP(S) endpoint's host and
+    /// port. A missing Origin is accepted for non-browser clients.
+    public same_origin(): WebSocketOriginPolicy =
+        WebSocketOriginPolicy(WebSocketOriginPolicyValue.SameOrigin());
+
+    /// Accept handshakes regardless of the presence or value of Origin.
+    public any_origin(): WebSocketOriginPolicy =
+        WebSocketOriginPolicy(WebSocketOriginPolicyValue.AnyOrigin());
+
+    /// Accept only the listed validated HTTP(S) origins.
+    public allow_list(origins: []String): Result[WebSocketOriginPolicy] = {
+        let normalized = List[String].new();
+        for origin in origins then {
+            websocket_origin_key(origin) or return;
+            normalized.push(origin);
+        };
+        return Result[WebSocketOriginPolicy].Ok(
+            WebSocketOriginPolicy(
+                WebSocketOriginPolicyValue.AllowList(
+                    normalized.into_frozen_list(),
+                ),
+            ),
+        );
+    };
+
+    /// Return the stable policy category.
+    public kind(self): WebSocketOriginPolicyKind = when self.value in {
+        .SameOrigin() then WebSocketOriginPolicyKind.SameOrigin(),
+        .AnyOrigin() then WebSocketOriginPolicyKind.AnyOrigin(),
+        .AllowList(_) then WebSocketOriginPolicyKind.AllowList(),
+    };
+
+    /// Return the configured allow-list entries, or an empty list otherwise.
+    public allowed_origins(self): FrozenList[String] = when self.value in {
+        .AllowList(origins) then origins,
+        _ then List[String].new().into_frozen_list(),
+    };
+};
+
+/// Inspect the immutable handshake request captured by a server listener.
+given WebSocketHandshakeRequest {
+    /// Return the request method.
+    public method(self): String = self.method_value;
+
+    /// Return the request-target text exactly as received.
+    public target(self): String = self.target_value;
+
+    /// Return the request-target text exactly as received.
+    public request_target(self): String = self.target_value;
+
+    /// Return an independent, order-preserving copy of the request fields.
+    public headers(self): HttpHeaders = {
+        let headers = HttpHeaders.new();
+        for pair in self.header_values then {
+            headers.append(pair.first, pair.second).expect(
+                "validated WebSocket handshake header became invalid",
+            );
+        };
+        return headers;
+    };
+
+    /// Return the first case-insensitive field value, if present.
+    public header(self, name: String): Option[String] =
+        self.headers().get(name);
+
+    /// Return every case-insensitive field value in appearance order.
+    public header_values(self, name: String): List[String] =
+        self.headers().get_all(name);
+
+    /// Return the peer TCP address that supplied this handshake.
+    public peer_addr(self): SocketAddr = self.peer_addr_value;
+
+    /// Whether the handshake arrived over TLS.
+    public is_tls(self): Bool = self.tls_value;
 };
 
 /// Build immutable WebSocket client policy values.
@@ -204,6 +320,8 @@ given WebSocketServerConfig {
             16 * 1024 * 1024,
             16 * 1024 * 1024,
             List[String].new().into_frozen_list(),
+            WebSocketOriginPolicy.same_origin(),
+            Option[WebSocketHandshakeCheck].None(),
         );
 
     /// Set the complete TLS/HTTP Upgrade handshake timeout.
@@ -216,6 +334,8 @@ given WebSocketServerConfig {
             self.frame_limit,
             self.message_limit,
             self.protocol_values,
+            self.origin_policy_value,
+            self.handshake_check_value,
         );
     };
 
@@ -229,6 +349,8 @@ given WebSocketServerConfig {
             bytes,
             self.message_limit,
             self.protocol_values,
+            self.origin_policy_value,
+            self.handshake_check_value,
         );
     };
 
@@ -242,6 +364,8 @@ given WebSocketServerConfig {
             self.frame_limit,
             bytes,
             self.protocol_values,
+            self.origin_policy_value,
+            self.handshake_check_value,
         );
     };
 
@@ -264,8 +388,39 @@ given WebSocketServerConfig {
             self.frame_limit,
             self.message_limit,
             normalized.into_frozen_list(),
+            self.origin_policy_value,
+            self.handshake_check_value,
         );
     };
+
+    /// Replace the incoming Origin authorization policy.
+    public with_origin_policy(
+        self,
+        policy: WebSocketOriginPolicy,
+    ): WebSocketServerConfig =
+        WebSocketServerConfig(
+            self.handshake_duration,
+            self.frame_limit,
+            self.message_limit,
+            self.protocol_values,
+            policy,
+            self.handshake_check_value,
+        );
+
+    /// Add a synchronous authorization predicate after protocol and Origin checks.
+    /// Returning `false` rejects the handshake with HTTP 403.
+    public with_handshake_check(
+        self,
+        check: WebSocketHandshakeCheck,
+    ): WebSocketServerConfig =
+        WebSocketServerConfig(
+            self.handshake_duration,
+            self.frame_limit,
+            self.message_limit,
+            self.protocol_values,
+            self.origin_policy_value,
+            Option[WebSocketHandshakeCheck].Some(check),
+        );
 
     /// Return the complete handshake timeout.
     public handshake_timeout(self): Duration = self.handshake_duration;
@@ -278,4 +433,10 @@ given WebSocketServerConfig {
 
     /// Return accepted subprotocols in preference order.
     public subprotocols(self): FrozenList[String] = self.protocol_values;
+
+    /// Return the incoming Origin authorization policy.
+    public origin_policy(self): WebSocketOriginPolicy = self.origin_policy_value;
+
+    /// Whether an additional synchronous handshake predicate is configured.
+    public has_handshake_check(self): Bool = self.handshake_check_value.is_some();
 };

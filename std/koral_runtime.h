@@ -1,7 +1,7 @@
 #ifndef KORAL_RUNTIME_H
 #define KORAL_RUNTIME_H
 
-// v9: 非原子 RC 族与 codegen 守卫析构入口。
+// v9: non-atomic RC family and the codegen guarded-destruction entry point.
 #define KORAL_RUNTIME_ABI_VERSION 9
 
 #include <stdatomic.h>
@@ -10,10 +10,13 @@
 #include <stddef.h>
 #include <string.h>
 
-// 含 alloc_memory 的函数（缓冲增长、创建辅助）由 codegen 发这个属性：
-// 内联进调用方后，冷路径（增长/创建）会把调用方撑过 C 内联器的阈值——热
-// 循环里的 push 之类就再也内联不进去，每个元素付一次调用（实测 5M push
-// 11ms vs 2ms）。保持不内联，容量检查留在内联后的调用方热路径上。
+// Codegen emits this attribute for functions containing `alloc_memory`
+// (buffer growth and creation helpers). If they are inlined into callers,
+// their cold paths (growth/creation) push the caller over the C inliner's
+// threshold, so hot-loop operations such as `push` no longer inline and pay
+// a call per element (measured at 11 ms versus 2 ms for 5M pushes). Keep them
+// out of line so that the inlined caller still contains the capacity check on
+// its hot path.
 #ifdef _MSC_VER
 #define KORAL_NOINLINE __declspec(noinline)
 #define KORAL_COLD
@@ -75,7 +78,7 @@ void __koral_system_error_test_record_winsock(uint32_t code);
 #endif
 
 struct __koral_Ref {
-    void* ptr;   // 指向目标值；所属 control 块在 ptr - 1
+    void* ptr;   // Points to the target value; its control block is at ptr - 1.
 };
 
 typedef void (*__koral_Dtor)(void*);
@@ -90,8 +93,8 @@ struct __koral_WeakRef {
 };
 
 struct __koral_TraitRef {
-    void* ptr;          // 指向目标值；所属 control 块在 ptr - 1
-    const void* vtable; // 静态 vtable 实例，第一个成员是 struct __koral_VTableHeader _Base
+    void* ptr;          // Points to the target value; its control block is at ptr - 1.
+    const void* vtable; // Static vtable whose first member is struct __koral_VTableHeader _Base.
     void* identity;     // stable erased handle identity, independent of payload equality/vtable
 };
 
@@ -107,15 +110,18 @@ struct __koral_Closure {
     void (*drop)(void*);
 };
 
-// vtable 的公共前缀。每个 trait 的 vtable 结构体第一个成员必须是
-// `struct __koral_VTableHeader _Base;`，于是 trait object 的类型擦除销毁可以
-// 把 vtable 起始处直接转成本类型、取 `destroy`，而不用知道具体 trait。
-// 对应 Swift 的 value witness table 被塞进 metadata 头的做法
-// （但 Koral 的 trait object 一律装箱，不走扁平布局）。
+// Common prefix of a vtable. Each trait's vtable structure must start with
+// `struct __koral_VTableHeader _Base;`, allowing type-erased trait-object
+// destruction to cast the start of the vtable directly to this type and read
+// `destroy` without knowing the concrete trait. This corresponds to packing a
+// Swift value witness table into the metadata header, except Koral trait
+// objects are always boxed and do not use a flat layout.
 //
-// 字段名取 `_Base` 而不是 `base`：`base` 会和任何声明了 `base` 方法的 trait
-// 撞出 duplicate member。`_Base` 落在 C 标识符转义区（`_` 开头 + 大写），
-// Koral 方法名经转义后不可能落成这个名字。见 `escape_codegen_keyword`。
+// The field is named `_Base` rather than `base`, because `base` would collide
+// with any trait declaring a `base` method and produce a duplicate member.
+// `_Base` lies in the C identifier escape region (starts with `_` followed by
+// uppercase), where an escaped Koral method name cannot land. See
+// `escape_codegen_keyword`.
 struct __koral_VTableHeader {
     __koral_Dtor destroy;
 };
@@ -129,17 +135,23 @@ struct __koral_VTableHeader {
 // control block does not store a back-pointer. Every handle stores the payload
 // address; the owning control block is always at payload - 1.
 //
-// 头只有两个引用计数（8 字节）。析构函数**不**存在头里 —— drop glue 在释放
-// 调用点单态化，由调用方作为 `__koral_Dtor` 传进来；类型擦除的场景（trait
-// object）改走 vtable 的 base.destroy。这与 Rust `RcBox { strong, weak, value }`
-// 同构：头里没有 dtor，drop glue 在 `Rc::drop::<T>` 处单态化。
+// The header contains only two reference counts (8 bytes). The destructor
+// does **not** live in the header: the drop glue is monomorphized at the
+// release call site and passed by the caller as `__koral_Dtor`. Type-erased
+// values (trait objects) use the vtable's `base.destroy` instead. This matches
+// Rust's `RcBox { strong, weak, value }`: no dtor is stored in the header, and
+// drop glue is monomorphized at `Rc::drop::<T>`.
 //
-// 强弱生命周期协议（RcBox 形状）：weak_count 含一个**隐式 +1** ——「payload
-// 还活着」本身持有一个 weak，显式弱句柄各自再 +1（因此新分配的块 weak_count
-// 从 1 起，由 codegen 发射）。free 只有一个判定点：weak_count 递减到 0 的那次
-// fetch_sub 的胜者释放整块；强路径在析构完成后释放隐式 weak，从不直接 free。
-// 两个计数器互查（强看 weak、weak 看 strong）会给出两个释放者，并发下 double
-// free —— 判定必须收敛到单一计数器的零穿越。
+// Strong/weak lifetime protocol (RcBox form): weak_count includes an
+// **implicit +1** because the fact that the payload "is alive" itself holds a
+// weak reference; each explicit weak handle adds one more. Consequently a
+// newly allocated block starts with weak_count 1, as emitted by codegen.
+// There is only one free decision point: the fetch_sub that brings
+// weak_count to 0 wins and frees the whole block. The strong path releases
+// the implicit weak reference after destruction and never frees directly.
+// Cross-checking the two counters (strong reads weak and weak reads strong)
+// would permit two releasers and a concurrent double free, so the decision
+// must converge on one counter's zero crossing.
 struct __koral_Control {
     _Atomic int strong_count;
     _Atomic int weak_count;
@@ -151,16 +163,22 @@ struct __koral_Control {
 #define __koral_control_of(payload) \
     ((struct __koral_Control*)((char*)(payload) - sizeof(struct __koral_Control)))
 
-// ── Short object lock (concurrency-design.md §对象锁语义) ───────────────────
+// ── Short object lock (concurrency-design.md, object-lock semantics) ─────────
 //
-// 紧凑非重入互斥，作为 safe `type sendable mutable` 对象 payload 的隐藏首字段
-// 与 `let mutable` 全局槽的保护锁。临界区只有一处机器级访问（一次字段读、
-// 一次句柄换写）：RHS 在锁外求值、旧值在解锁后释放，任何时刻至多持一把锁，
-// 所以**不需要可重入**（同线程重取即死锁 = 协议违约的响亮信号）。快路径一次
-// CAS；慢路径平台 yield 退避（临界区短，不引 futex 依赖）。
+// Compact non-reentrant mutex used as the hidden first field of safe
+// `type sendable mutable` object payloads and as the guard for `let mutable`
+// global slots. A critical section contains only one machine-level access (a
+// field read or handle replacement): the RHS is evaluated outside the lock
+// and the old value is released after unlocking, so at most one lock is held
+// at any time. It therefore **does not need to be reentrant**; same-thread
+// reacquisition deadlocks as a loud protocol violation. The fast path uses
+// one CAS; the slow path backs off by platform yield because critical
+// sections are short and must not introduce a futex dependency.
 //
-// 契约：持锁者必须在退出临界区前释放（codegen 的 lock/unlock 成对发射保证）；
-// 不得在持锁期间退出线程；锁内不跑用户代码（析构在解锁之后）。
+// Contract: the holder must release before leaving the critical section
+// (codegen emits paired lock/unlock operations), must not exit the thread
+// while holding it, and must run no user code under the lock (destruction
+// occurs after unlocking).
 struct __koral_Lock {
     _Atomic uint32_t held;
     uint32_t reserved;
@@ -176,16 +194,20 @@ void __koral_spin_init(int32_t* lock);
 void __koral_spin_acquire(int32_t* lock);
 void __koral_spin_release(int32_t* lock);
 
-// ── Scalar slot atomics (concurrency-design.md §对象锁语义) ──────────────────
+// ── Scalar slot atomics (concurrency-design.md, object-lock semantics) ───────
 //
-// safe `type sendable mutable` 的 `mutable` 标量字段（整数族/浮点/Bool/裸指针）
-// 用这些做原子 load/store，顺序一致性。generated code 传 `sizeof(slot)`；
-// 1/2/4/8 字节是全部标量字段形状，值按位拷贝（浮点与指针同样适用）。
+// `mutable` scalar fields in safe `type sendable mutable` values (integer
+// families, floating point, `Bool`, and raw pointers) use these sequentially
+// consistent atomic loads/stores. Generated code passes `sizeof(slot)`;
+// 1/2/4/8 bytes cover every scalar field shape, and values are copied bitwise
+// (including floating-point values and pointers).
 //
-// 这一族与下面的 atomic 整数族都是 `static inline` 住在头里：它们是每次
-// 字段访问/计数器操作的全部成本，跨翻译单元的外联调用让优化器看不见这一层。
-// 运行时只用 C11 `__atomic_*`（本文件的其余部分同样无条件依赖它，见
-// `__koral_global_state_ready`），所以头里不需要平台分支。
+// This family and the atomic integer family below are `static inline` in the
+// header because they are the full cost of every field access/counter
+// operation; out-of-line calls across translation units hide this layer from
+// the optimizer. The runtime uses only C11 `__atomic_*` (as does the rest of
+// this file, unconditionally; see `__koral_global_state_ready`), so no
+// platform branch is needed in the header.
 static inline void __koral_atomic_load_n(void* dst, const void* src, uintptr_t size) {
     switch (size) {
         case 1: *(uint8_t*)dst = __atomic_load_n((const uint8_t*)src, __ATOMIC_SEQ_CST); break;
@@ -208,10 +230,13 @@ static inline void __koral_atomic_store_n(void* dst, const void* src, uintptr_t 
 
 // ── Atomic integer family (std/sync/atomic.koral) ───────────────────────────
 //
-// AtomicBool / AtomicInt / AtomicUInt 的 load/store/swap/CAS/fetch_add/fetch_sub，
-// 顺序一致性。同样 `static inline` 住头里；Koral 侧是 `let foreign`，生成代码
-// 会再发一份 `extern` 原型——C11 6.2.2p4：后一个 `extern` 声明沿用先前可见的
-// `static` 声明的内部链接，两份声明共存且调用一律走这里的内联体。
+// Sequentially consistent load/store/swap/CAS/fetch_add/fetch_sub for
+// `AtomicBool`, `AtomicInt`, and `AtomicUInt`. These also live in the header
+// as `static inline`. The Koral side is `let foreign`, so generated code emits
+// another `extern` prototype: under C11 6.2.2p4, that later `extern`
+// declaration adopts the internal linkage of the earlier visible `static`
+// declaration. The two declarations coexist and calls use the inline body
+// here.
 static inline int32_t __koral_atomic_load_i32(int32_t* ptr) {
     return __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
 }
@@ -303,22 +328,26 @@ static inline uintptr_t __koral_atomic_fetch_xor_uptr(uintptr_t* ptr, uintptr_t 
     return __atomic_fetch_xor(ptr, value, __ATOMIC_SEQ_CST);
 }
 
-// String 字节块的堆载荷布局。与 std/string.koral 的 `type mutable Bytes(data,
-// 统一存储块的 payload 头（slice-design）：{len, cap, transient_depth}，元素区
-// 内联其后（payload+24 = align_up(32, alignof(T))==32 处）。字面量发射
-// （generate_string_literal ×2 编译器）与 __koral_string_alloc 同按此形组织
-// 静态/动态块——三处一致是 ABI，改动要同步。
+// Heap-payload layout for a String byte block. Together with
+// `type mutable Bytes(data,` in std/string.koral, this is the payload header
+// of the unified storage block (slice design):
+// `{len, cap, transient_depth}`, followed by the inlined element region at
+// payload+24 (= align_up(32, alignof(T)) == 32). Literal emission
+// (`generate_string_literal` in both compilers) and __koral_string_alloc use
+// the same form for static/dynamic blocks. All three must match because this
+// is ABI; update them together.
 struct __koral_BlockPayload {
     uintptr_t len;
     uintptr_t cap;
     uintptr_t transient_depth;
 };
 
-// 单块 String 对象：一次分配
-// [Control | payload{len,cap,transient_depth} | bytes(len + 1)]，
-// 字节未初始化、仅 [len] 置 0（NUL 尾占 cap 的一格）。返回 payload 地址
-// （即句柄里的 ptr）。strong=1 / weak=1 与 codegen 的受管构造一致。
-// alloc_bytes intrinsic 的运行时侧。
+// Single-block String object: one allocation of
+// [Control | payload{len,cap,transient_depth} | bytes(len + 1)],
+// with bytes uninitialized except that `[len]` is set to 0 (the NUL tail
+// occupies one slot in `cap`). Returns the payload address (the handle's
+// `ptr`). `strong=1` / `weak=1` matches managed construction in codegen.
+// Runtime side of the `alloc_bytes` intrinsic.
 void* __koral_string_alloc(uintptr_t len);
 
 // The checked array allocator behind `alloc_memory`: a size that overflows
@@ -326,21 +355,28 @@ void* __koral_string_alloc(uintptr_t len);
 // handing back NULL (Rust's handle_alloc_error).
 void* __koral_alloc_array(uint64_t count, uint64_t elem_size);
 
-// memcmp 垫片：签名必须与 codegen 按 `let foreign` 声明生成的原型逐字一致
-// （uint8_t* 而不是 const void*），否则同一翻译单元里两份声明冲突。
-// 结果同 memcmp：首个差异字节的无符号序；0 表示前 n 字节相等。
+// `memcmp` shim: the signature must exactly match the prototype generated by
+// codegen from the `let foreign` declaration (`uint8_t*`, not `const void*`),
+// or the two declarations conflict in the same translation unit. The result
+// matches memcmp: the unsigned ordering of the first differing byte, or 0
+// when the first `n` bytes are equal.
 int32_t __koral_memcmp(uint8_t* a, uint8_t* b, uintptr_t n);
 
 void __koral_set_args(int32_t argc, uint8_t** argv);
-// 运行生成 main 的函数体：__koral_set_args 之后，若当前线程的栈已达统一策略
-// 默认（KORAL_DEFAULT_STACK_SIZE，8MB）就地执行 body；不足（ulimit -s 收紧的
-// Linux 主栈、Windows PE 默认 1MB）则跳到一条 8MB 策略栈线程执行并回传退出码。
-// 跳线程只是栈预算问题：body 里的全局初始化与用户 main 语义（含顺序）不变。
+// Run the generated main body. After __koral_set_args, execute `body` on the
+// current thread when its stack already meets the uniform policy default
+// (`KORAL_DEFAULT_STACK_SIZE`, 8 MB). If it does not (for example, a Linux
+// main stack constrained by `ulimit -s` or the Windows PE default of 1 MB),
+// run it on an 8 MB policy-stack thread and return the exit code. Switching
+// threads is only a stack-budget concern: global initialization and user-main
+// semantics, including ordering, remain unchanged.
 int32_t __koral_run_main(int32_t argc, uint8_t** argv, int (*body)(void));
-// 设置当前线程的名字（线程栈溢出报告用）。名字存进线程本地 64 字节缓冲，
-// 超长截断到 63 字节；控制字符（< 0x20、0x7F）存成 '.'，保证报告恒为单行。
-// 未设过名字的线程在报告里显示 unnamed；__koral_run_main 把执行 body 的线程
-// 命名为 main。签名与 codegen 按 `let unsafe foreign` 生成的原型逐字一致。
+// Set the current thread's name for thread-stack-overflow reports. The name is
+// stored in a thread-local 64-byte buffer, truncated to 63 bytes when needed;
+// control characters (< 0x20 and 0x7F) become '.', keeping the report on one
+// line. A thread with no assigned name appears as `unnamed`; __koral_run_main
+// names the body thread `main`. The signature must exactly match the prototype
+// generated by codegen from `let unsafe foreign`.
 void __koral_thread_set_name(uint8_t* name, uint64_t len);
 KORAL_COLD KORAL_NORETURN void __koral_panic_numeric_conversion_overflow(const char* loc);
 KORAL_COLD KORAL_NORETURN void __koral_panic_division_by_zero(const char* loc);
@@ -569,49 +605,62 @@ int32_t __koral_pidfd_close(int64_t fd);
 // blocking a body stalls its thread group by contract -- long blocking calls
 // belong in Task.parallel.)
 
-// ARC 快路径内联。
-// Swift/LLVM 的 ARC 优化（`ARCOptimizer`、ARC contraction）能消掉冗余的
-// retain/release 对，前提是优化器看得见这两个函数。原先它们是外部函数，
-// 生成的 C 只能把每次引用计数都当成不透明调用——一对都消不掉，还多一层调用开销。
-// 与 Swift 运行时的做法一致：快路径内联、慢路径（析构 + 释放）外联，
-// 避免把每个调用点的体积撑大。
+// Inline the ARC fast paths. Swift/LLVM ARC optimizations (`ARCOptimizer` and
+// ARC contraction) can remove redundant retain/release pairs only when the
+// optimizer sees these functions. When they were external, generated C had to
+// treat every reference-count operation as an opaque call, so no pair could be
+// removed and each also paid a call cost. Following the Swift runtime, keep
+// fast paths inline and slow paths (destruction + release) out of line to
+// avoid bloating every call site.
 //
-// Immortal（静态字面量）：control 块的 strong_count 为 -1，永不释放。
-// 与 Swift 的 immortal object 同一做法，用来取代「control == NULL」哨兵。
-// immortal 的 weak_count 同为哨兵值 -1；weak 操作读到 strong == -1 早退，
-// 所以一次 downgrade/release 不会把静态块送进 free 路径。
+// Immortal (static literal): the control block's `strong_count` is -1 and is
+// never freed. This is the same technique as Swift's immortal objects and
+// replaces the `control == NULL` sentinel. An immortal block's `weak_count`
+// uses the same -1 sentinel; weak operations return early when they read
+// `strong == -1`, so a downgrade/release cannot send a static block to free.
 #define KORAL_IMMORTAL_REFCOUNT (-1)
 
-// 析构窗口哨兵（destroying）：强引用归零进入析构时把 strong_count 置 -2，
-// 析构结束后恢复 0。retain/release 读到**任何**负数都早退（析构期间
-// `drop(self)` 的 retain/release 是空操作，防析构递归），但 weak 操作只对
-// immortal（-1）早退 —— 析构期间隐式 weak 仍在，weak 计数照常递减。
+// Destruction-window sentinel: when strong references reach zero and
+// destruction begins, `strong_count` becomes -2 and returns to 0 afterward.
+// retain/release return early for **any** negative count (their operations on
+// `drop(self)` during destruction are no-ops that prevent recursive
+// destruction), but weak operations return early only for immortal (-1); the
+// implicit weak remains during destruction and its count still decrements.
 #define KORAL_DESTROYING_REFCOUNT (-2)
 
-// 慢路径：强引用归零后调 dtor 销毁 payload，再释放「payload 存活」持有的
-// 隐式 weak。free 由 weak_count 到 0 的唯一判定点决定（见 __koral_weak_release）。
+// Slow path: after strong references reach zero, call the dtor to destroy the
+// payload, then release the implicit weak held while the "payload is alive".
+// Freeing is determined solely by weak_count crossing zero (see
+// __koral_weak_release).
 void __koral_release_slow(struct __koral_Control* control, __koral_Dtor dtor);
 
-// ---- 统一存储块（slice design）------------------------------------------
-// 块布局：[ Control | len | cap | transient_depth | 元素区… ]，32B 头
-// （全部三项是 Koral Int = uintptr_t），元素区基址 =
-// 块地址 + align_up(32, 元素对齐)，步长 elem_size。
-// 句柄 = payload（&len），与瘦指针约定一致。
+// ---- Unified storage block (slice design) ---------------------------------
+// Block layout: [ Control | len | cap | transient_depth | element region... ],
+// with a 32-byte header (all three fields are Koral `Int` = `uintptr_t`).
+// The element region starts at block address +
+// align_up(32, element alignment), with stride elem_size. The handle is the
+// payload (`&len`), matching the thin-pointer convention.
 //
-// immortal 空块：strong = weak = -1、len = cap = transient_depth = 0 的静态
-// 常量，空 owner/空窗持用——合成释放走负数早退，杜绝 release(NULL)
-// （会算出 NULL - sizeof(Control)）。
-// 常量落**可写段**（.data，非 .rodata）：增长/放块路径对负数哨兵跳过 len 写是
-// 承重条款，可写段是双保险——.rodata 上写 len 会让空列表首次 push segfault。
+// The immortal empty block is a static constant with strong = weak = -1 and
+// len = cap = transient_depth = 0, held by empty owners/windows. Synthesized
+// release returns early on the negative sentinel, preventing
+// `release(NULL)` (which would compute NULL - sizeof(Control)). The constant
+// lives in a **writable section** (`.data`, not `.rodata`): growth/block-release
+// paths must skip length writes for negative sentinels, and writability is a
+// second safeguard; writing `len` in `.rodata` would make an empty list
+// segfault on its first push.
 void* __koral_empty_block(void);
 
-// 分配统一存储块：容量 cap 个元素（步长 elem_size、元素区按 elem_align 对齐）、
-// len = 0；strong = 1 / weak = 1（含隐式 weak，与 codegen 受管构造一致）。
-// elem_align 取 1..8 的 2 次幂；块总开销 = align_up(32, elem_align) + cap×elem_size。
+// Allocate a unified storage block with capacity for `cap` elements (stride
+// elem_size, element region aligned to elem_align) and `len = 0`;
+// strong = 1 / weak = 1, including the implicit weak and matching managed
+// construction in codegen. elem_align is a power of two from 1 through 8;
+// total block overhead is align_up(32, elem_align) + cap × elem_size.
 void* __koral_block_alloc(uint64_t cap, uint64_t elem_size, uint64_t elem_align);
 
-// 强引用计数只读观测（slice design 的逃逸检查用）：不动计数；负数哨兵
-// （immortal -1 / 析构窗口 -2）照常返回，判读归调用方。
+// Read-only observation of the strong reference count for slice-design
+// escape checks: does not modify the count. Negative sentinels (immortal -1 /
+// destruction window -2) are returned unchanged for the caller to interpret.
 int32_t __koral_strong_count(uint8_t* payload);
 
 // Internal block state shared by owners and slices. It lives in its own
@@ -622,16 +671,20 @@ void __koral_block_transient_enter(uint8_t* payload);
 void __koral_block_transient_leave(uint8_t* payload);
 int32_t __koral_block_transient_depth(uint8_t* payload);
 
-// ---- control 层原语 ----
-// 入参是 control 块指针。仅供 `_value` 包装和弱引用内部使用；
-// 生成代码一律走下面的 `_value` 形式（瘦指针句柄保存的是 payload 地址）。
-// 弱引用为什么走 control 而不是 payload：weak 存的是 control 地址，
-// 因为 payload 可能已经销毁，weak 仍要能查 strong_count 判断能否 upgrade。
+// ---- Control-layer primitives ----
+// Inputs are control-block pointers. These are only for `_value` wrappers and
+// weak-reference internals; generated code always uses the `_value` form
+// below because thin-pointer handles store the payload address. Weak
+// references use control rather than payload because payload may already be
+// destroyed while the weak reference must still inspect strong_count to
+// determine whether upgrade is possible.
 //
-// 内存序（Swift/Rust 的 Arc 协议）：retain 是 relaxed 增量——它不发布任何
-// 数据，只抬计数；release 是 release 减量——它发布「此前对 payload 的写」；
-// 计数归零的一方在析构前补一道 acquire fence，与所有更早的 release 减量同步，
-// 从而安全地读到各线程留下的 payload 状态。seq_cst 对这两个操作是纯开销。
+// Memory ordering (the Swift/Rust Arc protocol): retain is a relaxed
+// increment, publishing no data and only raising the count. Release is a
+// release decrement, publishing "earlier writes to the payload". The thread
+// that reaches zero inserts an acquire fence before destruction, synchronizing
+// with all earlier release decrements so it can safely observe payload state
+// left by other threads. Seq_cst is pure overhead for these operations.
 static inline void __koral_retain(void* raw_control) {
     if (!raw_control) return;
     struct __koral_Control* control = (struct __koral_Control*)raw_control;
@@ -640,10 +693,12 @@ static inline void __koral_retain(void* raw_control) {
         atomic_fetch_add_explicit(&control->strong_count, 1, memory_order_relaxed);
         return;
     }
-    if (count == KORAL_IMMORTAL_REFCOUNT) return;  // 静态字面量：无操作
-    // 析构窗口：不许复活，但**要记账**。计数朝 -2 以下走，析构体结束后
-    // strong_count 不再是 -2 就说明有句柄逃出了 drop 体（`self` 被存进
-    // 别处），__koral_release_slow 据此报错而不是让那个句柄变成悬垂指针。
+    if (count == KORAL_IMMORTAL_REFCOUNT) return;  // Static literal: no-op.
+    // Destruction window: resurrection is forbidden, but operations **must
+    // be accounted**. The count moves below -2; if strong_count is no longer
+    // -2 when the destructor body ends, a handle escaped the drop body (for
+    // example, `self` was stored elsewhere). __koral_release_slow reports the
+    // error instead of allowing that handle to become a dangling pointer.
     atomic_fetch_add_explicit(&control->strong_count, -1, memory_order_relaxed);
 }
 
@@ -660,17 +715,22 @@ static inline void __koral_release(void* raw_control, __koral_Dtor dtor) {
         return;
     }
     if (count == KORAL_IMMORTAL_REFCOUNT) return;
-    // 析构窗口：与 retain 的记账对称，把计数收回 -2。
+    // Destruction window: symmetrically to retain accounting, move the count
+    // back toward -2.
     atomic_fetch_add_explicit(&control->strong_count, 1, memory_order_relaxed);
 }
 
-// ---- RC 观测（测试用：钉精确 retain/release 数）--------------------------
-// **发布面剔除**：整块包在 KORAL_RC_STATS 里——普通构建（koralc build 与
-// 一切发布产物）零痕迹：四个值层 RC 入口不加分支、无全局量、无符号。测试
-// 面由 verify.sh 的 "rc counter pins" 站用 -DKORAL_RC_STATS 单独编出（emit-c
-// 后手动链接），同站的 "release surface OK" 反钉保证普通构建搜不到这块。
-// 打开后四个值层 RC 入口的调用计入两个计数器（单线程精度），测试用例据此
-// 把「一次复制一对 retain/release」「末次移动省一对」钉成精确数字。
+// ---- RC observation (testing exact retain/release counts) ------------------
+// **Removed from the release surface**: the entire block is wrapped in
+// KORAL_RC_STATS, leaving normal builds (`koralc build` and all release
+// artifacts) untouched: the four value-layer RC entries add no branches,
+// globals, or symbols. The test surface compiles this separately with
+// -DKORAL_RC_STATS in verify.sh's "rc counter pins" stage and manually links
+// it after C emission; that stage's "release surface OK" inverse pin ensures
+// normal builds cannot find this block. When enabled, calls through the four
+// value-layer RC entries accumulate in two counters (single-thread precision),
+// allowing tests to pin exact counts for "one copy, one retain/release pair"
+// and "last move omits one pair."
 #ifdef KORAL_RC_STATS
 extern int __koral_rc_stats_enabled;
 extern uint64_t __koral_rc_stats_retain_total;
@@ -683,10 +743,11 @@ uint64_t __koral_rc_stats_releases(void);
 #define __KORAL_RC_COUNT(field) ((void)0)
 #endif
 
-// ---- 值层 API（生成代码用这一对）----
-// 入参是 payload 指针，引用计数块固定在 ptr - 1。
-// release 的 dtor 是「原地销毁该 payload」的 drop glue，在释放调用点单态化；
-// 没有 drop glue 的类型传 NULL。trait object 传 vtable 的 base.destroy。
+// ---- Value-layer API (generated code uses this pair) -----------------------
+// The input is a payload pointer, and its reference-count block is always at
+// ptr - 1. A release dtor is drop glue for "destroying this payload in place",
+// monomorphized at the release call site. Types with no drop glue pass NULL;
+// trait objects pass the vtable's base.destroy.
 static inline void __koral_retain_value(void* payload) {
     if (!payload) return;
     __KORAL_RC_COUNT(retain_total);
@@ -700,10 +761,11 @@ static inline void __koral_release_value(void* payload, __koral_Dtor dtor) {
 
 void __koral_weak_retain(void* raw_control);
 void __koral_weak_release(void* raw_control);
-// 「原地销毁一个 C 值」的可复用 drop glue。三者都与具体类型无关，
-// 所以能直接当 __koral_Dtor 传给 __koral_release_value。
-// 普通引用（struct __koral_Ref）的 drop 依赖内层类型，不是类型无关的，
-// 因此不提供通用函数 —— 由 codegen 按内层类型单态化出 thunk。
+// Reusable drop glue for "destroying a C value in place". All three are
+// independent of the concrete type and can be passed directly as
+// __koral_Dtor to __koral_release_value. Drop for a normal reference
+// (`struct __koral_Ref`) depends on its inner type and therefore is not type
+// independent; codegen monomorphizes the thunk for that inner type.
 void __koral_weakref_drop(void* raw_weak_ref);
 void __koral_traitref_drop(void* raw_trait_ref);
 void __koral_closure_drop(void* raw_closure);
@@ -715,24 +777,34 @@ void __koral_closure_retain(struct __koral_Closure closure);
 void __koral_closure_release(struct __koral_Closure closure);
 void __koral_closure_drop(void* raw_closure);
 
-// ---- 非原子 RC 族（concurrency-design.md §RC 分流）--------------------------
+// ---- Non-atomic RC family (concurrency-design.md, RC routing) --------------
 //
-// 静态类型确定为**非 sendable** 的受管对象不跨线程（或只经 `unsafe sendable`
-// 的开发者承诺跨界，RC 竞态在承诺范围内），计数器退化为普通整数操作：
-// load/add/store，无 RMW。sendable（含 `unsafe sendable`）仍走上面的原子族。
+// Managed objects whose static types are **non-sendable** do not cross threads
+// (or cross only under a developer's `unsafe sendable` promise, with RC races
+// inside the promised scope), so their counters reduce to ordinary integer
+// operations: load/add/store, without RMW. Sendable types, including
+// `unsafe sendable`, still use the atomic family above.
 //
-// 同一个 `struct __koral_Control` 两族共用；**一个块只由一族碰**——族由对象
-// 的静态类型在每个 codegen 调用点决定（`uses_nonatomic_rc`），两族绝不混用
-// 于同一块。非原子族以普通 `int` 读写 `_Atomic int` 存储（lock-free 原子与
-// `int` 同表示同对齐），换取无锁指令的快路径。
+// Both families share the same `struct __koral_Control`; **one block is
+// touched by only one family**. The family's selection comes from the
+// object's static type at each codegen call site (`uses_nonatomic_rc`), and
+// the families are never mixed for one block. The non-atomic family reads and
+// writes `_Atomic int` storage as ordinary `int` (lock-free atomics have the
+// same representation and alignment as `int`) to gain a lock-free-instruction
+// fast path.
 //
-// 哨兵语义与原子族逐一相同：
-//   - immortal（strong = -1）：retain/release 早退，weak 操作读到 -1 早退，
-//     downgrade/upgrade 不碰哨兵（upgrade 对 -1 一律失败）；
-//   - 析构窗口（strong = -2）：retain/release 不改符号（防 `drop(self)` 复活
-//     与析构递归）但朝 -2 记账（retain 减、release 加），析构体结束后计数
-//     不是 -2 就是 `self` 净逃出了 drop 体，慢路径据此报错；weak 计数照常递减；
-//   - free 唯一判定点仍是 weak_count 到 0 的那次递减（RcBox 协议）。
+// Sentinel semantics match the atomic family one for one:
+//   - Immortal (strong = -1): retain/release return early, and weak operations
+//     return early after reading -1. downgrade/upgrade do not touch the
+//     sentinel (upgrade always fails for -1).
+//   - Destruction window (strong = -2): retain/release preserve the sign to
+//     prevent `drop(self)` resurrection and recursive destruction, while
+//     accounting toward -2 (retain decrements, release increments). If the
+//     count is not -2 after the destructor body, `self` escaped the drop body
+//     on balance and the slow path reports it; the weak count still
+//     decrements normally.
+//   - The sole free decision point is still the decrement that brings
+//     weak_count to 0 (the RcBox protocol).
 void __koral_release_slow_nonatomic(struct __koral_Control* control, __koral_Dtor dtor);
 
 static inline void __koral_retain_nonatomic(void* raw_control) {
@@ -744,7 +816,7 @@ static inline void __koral_retain_nonatomic(void* raw_control) {
         return;
     }
     if (*strong == KORAL_IMMORTAL_REFCOUNT) return;
-    *strong -= 1;  // 析构窗口记账
+    *strong -= 1;  // Destruction-window accounting.
 }
 
 static inline void __koral_release_nonatomic(void* raw_control, __koral_Dtor dtor) {
@@ -760,11 +832,12 @@ static inline void __koral_release_nonatomic(void* raw_control, __koral_Dtor dto
         return;
     }
     if (*strong == KORAL_IMMORTAL_REFCOUNT) return;
-    *strong += 1;  // 析构窗口记账
+    *strong += 1;  // Destruction-window accounting.
 }
 
-// ---- 非原子族的值层 API（生成代码用这一对）----
-// 入参与原子族一致：payload 指针，计数块固定在 ptr - 1。
+// ---- Non-atomic value-layer API (generated code uses this pair) ------------
+// Inputs match the atomic family: a payload pointer whose count block is
+// fixed at ptr - 1.
 static inline void __koral_retain_value_nonatomic(void* payload) {
     if (!payload) return;
     __KORAL_RC_COUNT(retain_total);

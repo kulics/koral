@@ -14,8 +14,8 @@
 A level-filtering logger that snapshots structured fields.
 
 Logger is non-generic and holds a sendable LogSink trait object. Filtering
-precedes UTC timestamp creation and field snapshotting. This P1 API provides
-no global or TaskLocal logger, async sink or queue, text sink, or scope.
+precedes UTC timestamp creation and field snapshotting. `with_group` nests
+event fields without introducing ambient global or TaskLocal state.
 
 ```koral
 type unsafe sendable mutable Logger
@@ -95,7 +95,7 @@ A value supported in a structured log field.
 type sendable LogValue { … }
 ```
 
-**Related types:** [`String`](../../modules/std/README.md#type-string), [`Int64`](../../modules/std/README.md#type-int64), [`UInt64`](../../modules/std/README.md#type-uint64), [`Float64`](../../modules/std/README.md#type-float64), [`Bool`](../../modules/std/README.md#type-bool)
+**Related types:** [`String`](../../modules/std/README.md#type-string), [`Int64`](../../modules/std/README.md#type-int64), [`UInt64`](../../modules/std/README.md#type-uint64), [`Float64`](../../modules/std/README.md#type-float64), [`Bool`](../../modules/std/README.md#type-bool), [`FrozenDict`](../../modules/std/README.md#type-frozendict), [`LogValue`](../../modules/log/README.md#type-logvalue)
 
 #### Variants
 
@@ -138,6 +138,16 @@ Bool(value: Bool)
 ```
 
 **Related types:** [`Bool`](../../modules/std/README.md#type-bool)
+
+##### `Group`
+
+A nested immutable group of structured fields.
+
+```koral
+Group(fields: FrozenDict[String, LogValue])
+```
+
+**Related types:** [`FrozenDict`](../../modules/std/README.md#type-frozendict), [`String`](../../modules/std/README.md#type-string), [`LogValue`](../../modules/log/README.md#type-logvalue)
 
 ##### `Null`
 
@@ -263,10 +273,70 @@ Logging is best-effort: sink write and flush failures are deliberately
 ignored so application control flow is never coupled to log I/O.
 
 ```koral
-log(self, level: LogLevel, event: String, fields: Dict[String, LogValue]): Void
+log(self, level: LogLevel, event: String, fields: Dict[String, LogValue] = []): Void
 ```
 
 **Related types:** [`LogLevel`](../../modules/log/README.md#type-loglevel), [`String`](../../modules/std/README.md#type-string), [`Dict`](../../modules/std/README.md#type-dict), [`LogValue`](../../modules/log/README.md#type-logvalue), `Void`
+
+##### `trace`
+
+Emit a trace event with optional explicit fields.
+
+```koral
+trace(self, event: String, fields: Dict[String, LogValue] = []): Void
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string), [`Dict`](../../modules/std/README.md#type-dict), [`LogValue`](../../modules/log/README.md#type-logvalue), `Void`
+
+##### `debug`
+
+Emit a debug event with optional explicit fields.
+
+```koral
+debug(self, event: String, fields: Dict[String, LogValue] = []): Void
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string), [`Dict`](../../modules/std/README.md#type-dict), [`LogValue`](../../modules/log/README.md#type-logvalue), `Void`
+
+##### `info`
+
+Emit an informational event with optional explicit fields.
+
+```koral
+info(self, event: String, fields: Dict[String, LogValue] = []): Void
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string), [`Dict`](../../modules/std/README.md#type-dict), [`LogValue`](../../modules/log/README.md#type-logvalue), `Void`
+
+##### `warn`
+
+Emit a warning event with optional explicit fields.
+
+```koral
+warn(self, event: String, fields: Dict[String, LogValue] = []): Void
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string), [`Dict`](../../modules/std/README.md#type-dict), [`LogValue`](../../modules/log/README.md#type-logvalue), `Void`
+
+##### `error`
+
+Emit an error event with optional explicit fields.
+
+```koral
+error(self, event: String, fields: Dict[String, LogValue] = []): Void
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string), [`Dict`](../../modules/std/README.md#type-dict), [`LogValue`](../../modules/log/README.md#type-logvalue), `Void`
+
+##### `with_group`
+
+Return a logger that nests future event fields below `name`.
+
+```koral
+with_group(self, name: String): Logger
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string), [`Logger`](../../modules/log/README.md#type-logger)
 
 ### `given[W: Writer and sendable] JsonLineLogSink[W] { … }`
 

@@ -65,50 +65,54 @@ given SharedMutex: Drop {
 /// Acquires and releases exclusive and shared locks and creates condition variables.
 given SharedMutex {
 
-    /// 创建共享互斥锁
+    /// Create a shared mutex.
     public new(): SharedMutex = SharedMutex(
         unsafe {
             __koral_shared_mutex_create()
         },
     );
 
-    // ---- 独占锁（与 Mutex 接口一致）----
+    // ---- Exclusive lock (same interface as `Mutex`) ----
 
-    /// 获取独占锁（阻塞直到所有共享锁和独占锁都释放）
+    /// Acquire the exclusive lock, blocking until every shared and exclusive
+    /// lock has been released.
     public lock(self): Void = unsafe {
         __koral_shared_mutex_write_lock(self.handle)
     };
 
-    /// 释放独占锁
+    /// Release the exclusive lock.
     public unlock(self): Void = unsafe {
         __koral_shared_mutex_write_unlock(self.handle)
     };
 
-    /// 尝试获取独占锁（非阻塞），成功返回 true
+    /// Try to acquire the exclusive lock without blocking; return `true` on
+    /// success.
     public try_lock(self): Bool = unsafe {
         __koral_shared_mutex_try_write_lock(self.handle) == 1
     };
 
-    // ---- 共享锁 ----
+    // ---- Shared lock ----
 
-    /// 获取共享锁（阻塞直到成功，多个线程可并发持有共享锁）
+    /// Acquire the shared lock, blocking until successful; multiple threads
+    /// may hold shared locks concurrently.
     public lock_shared(self): Void = unsafe {
         __koral_shared_mutex_read_lock(self.handle)
     };
 
-    /// 释放共享锁
+    /// Release the shared lock.
     public unlock_shared(self): Void = unsafe {
         __koral_shared_mutex_read_unlock(self.handle)
     };
 
-    /// 尝试获取共享锁（非阻塞），成功返回 true
+    /// Try to acquire the shared lock without blocking; return `true` on
+    /// success.
     public try_lock_shared(self): Bool = unsafe {
         __koral_shared_mutex_try_read_lock(self.handle) == 1
     };
 
-    // ---- 条件变量（配合独占锁使用）----
+    // ---- Condition variable (used with the exclusive lock) ----
 
-    /// 创建绑定到此共享互斥锁独占模式的条件变量
+    /// Create a condition variable bound to this shared mutex's exclusive mode.
     public new_condvar(self): SharedMutexCondvar =
         SharedMutexCondvar(unsafe {
             __koral_condvar_create()
@@ -136,9 +140,12 @@ given SharedMutexCondvar: Drop {
 /// Waits for and sends notifications while holding the bound exclusive lock.
 given SharedMutexCondvar {
 
-    /// 释放绑定的独占锁并等待通知，被唤醒后重新获取独占锁
-    /// 调用前必须持有绑定的独占锁，否则行为未定义
-    /// 注意：必须在 while 循环中检查条件谓词（防止虚假唤醒）
+    /// Release the bound exclusive lock and wait for a notification, then
+    /// reacquire the exclusive lock after waking.
+    /// The caller must hold the bound exclusive lock; otherwise behavior is
+    /// undefined.
+    /// Check the condition predicate in a `while` loop to handle spurious
+    /// wakeups.
     public wait(self): Result[Void] = {
         let result = unsafe {
             __koral_condvar_wait_shared_mutex(self.handle, self.shared_mutex.handle)
@@ -158,12 +165,17 @@ given SharedMutexCondvar {
         );
     };
 
-    /// 释放绑定的独占锁并等待通知，至多 `timeout`，被唤醒后重新获取独占锁。
-    /// 动作面命名法：`try_` 动词 + `timeout =` 必填标签（配置面才是 `*_timeout`
-    /// 名词）。`try_` 语义 = 操作可能不发生：返回 true = 超时前被唤醒（含虚假
-    /// 唤醒，条件谓词必须在 while 循环里自查）；false = 到限未醒。零/负界不
-    /// 释放锁、不等待，恒报 false。跨多次等待的累计预算由调用方用自己的截止
-    /// 时刻计算（`MonoTime`），返回值只回答「醒没醒」。
+    /// Release the bound exclusive lock and wait for a notification for at most
+    /// `timeout`, then reacquire the exclusive lock after waking.
+    /// Operation-surface naming: the `try_` verb plus the required `timeout =`
+    /// label (only the configuration surface uses the `*_timeout` noun).
+    /// `try_` means the operation may not happen: `true` means it woke before
+    /// the timeout (including a spurious wakeup, so check the condition
+    /// predicate in a `while` loop); `false` means it did not wake by the
+    /// deadline. A zero or negative limit does not release the lock or wait and
+    /// always returns `false`. Across multiple waits, the caller computes the
+    /// cumulative budget with its own deadline (`MonoTime`); the return value
+    /// answers only whether it woke.
     public try_wait(self, timeout: Duration =): Result[Bool] = {
         let result = unsafe {
             __koral_condvar_wait_shared_mutex_timeout(
@@ -180,12 +192,12 @@ given SharedMutexCondvar {
         return Result[Bool].Ok(result == Int32(1));
     };
 
-    /// 唤醒一个等待中的线程
+    /// Wake one waiting thread.
     public notify(self): Void = unsafe {
         __koral_condvar_signal(self.handle)
     };
 
-    /// 唤醒所有等待中的线程
+    /// Wake all waiting threads.
     public notify_all(self): Void = unsafe {
         __koral_condvar_broadcast(self.handle)
     };

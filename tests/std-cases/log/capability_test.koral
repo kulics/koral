@@ -71,8 +71,8 @@ let log_level_filtering_is_best_effort(t: Test): Result[Void] = {
     #expect(not logger.is_enabled(LogLevel.Info())) or return;
     #expect(logger.is_enabled(LogLevel.Warn())) or return;
     #expect(logger.is_enabled(LogLevel.Error())) or return;
-    logger.log(LogLevel.Debug(), "hidden", Dict[String, LogValue].new());
-    logger.log(LogLevel.Error(), "visible", Dict[String, LogValue].new());
+    logger.log(LogLevel.Debug(), "hidden", fields = Dict[String, LogValue].new());
+    logger.log(LogLevel.Error(), "visible", fields = Dict[String, LogValue].new());
     let text = storage.try_to_string().unwrap();
     #expect(not text.contains("hidden")) or return;
     #expect(text.contains("{\"event\":\"visible\",\"fields\":{},\"level\":\"error\"")) or return;
@@ -83,14 +83,47 @@ let log_level_filtering_is_best_effort(t: Test): Result[Void] = {
         ),
         level = LogLevel.Warn(),
     );
-    failure.log(LogLevel.Info(), "must not serialize or write", Dict[String, LogValue].new());
-    failure.log(LogLevel.Warn(), "enabled event reaches sink silently", Dict[String, LogValue].new());
+    failure.log(
+        LogLevel.Info(),
+        "must not serialize or write",
+        fields = Dict[String, LogValue].new(),
+    );
+    failure.log(
+        LogLevel.Warn(),
+        "enabled event reaches sink silently",
+        fields = Dict[String, LogValue].new(),
+    );
     #expect(failure.is_enabled(LogLevel.Warn())) or return;
     Logger.new(StderrLogSink.new()).log(
         LogLevel.Debug(),
         "stderr filtered",
-        Dict[String, LogValue].new(),
+        fields = Dict[String, LogValue].new(),
     );
+    let conveniences = Logger.new(
+        JsonLineLogSink[TestLogWriter].new(
+            TestLogWriter(storage, 4096, false, false),
+        ),
+        level = LogLevel.Debug(),
+    );
+    conveniences.log(LogLevel.Info(), "log without fields");
+    conveniences.debug("without fields");
+    let info_fields = Dict[String, LogValue].new();
+    info_fields.insert("kind", LogValue.String("info"));
+    conveniences.info("with fields", fields = info_fields);
+    let grouped = conveniences.with_group("request").with_group("headers");
+    let group_fields = Dict[String, LogValue].new();
+    group_fields.insert("x-id", LogValue.String("7"));
+    grouped.warn("nested", fields = group_fields);
+    let convenience_text = storage.try_to_string().unwrap();
+    #expect(
+        convenience_text.contains("\"event\":\"log without fields\",\"fields\":{}"),
+    ) or return;
+    #expect(convenience_text.contains("\"event\":\"without fields\",\"fields\":{}")) or return;
+    #expect(
+        convenience_text.contains(
+            "\"event\":\"nested\",\"fields\":{\"request\":{\"headers\":{\"x-id\":\"7\"}}}",
+        ),
+    ) or return;
     return pass();
 };
 
@@ -110,7 +143,7 @@ let log_shared_sink_preserves_complete_records(t: Test): Result[Void] = {
                 let fields = Dict[String, LogValue].new();
                 fields.insert("worker", LogValue.String("left"));
                 fields.insert("sequence", LogValue.Int(Int64(index)));
-                logger.log(LogLevel.Info(), "shared", fields);
+                logger.log(LogLevel.Info(), "shared", fields = fields);
             };
         },
     );
@@ -120,7 +153,7 @@ let log_shared_sink_preserves_complete_records(t: Test): Result[Void] = {
                 let fields = Dict[String, LogValue].new();
                 fields.insert("worker", LogValue.String("right"));
                 fields.insert("sequence", LogValue.Int(Int64(index)));
-                logger.log(LogLevel.Info(), "shared", fields);
+                logger.log(LogLevel.Info(), "shared", fields = fields);
             };
         },
     );
@@ -154,7 +187,11 @@ let log_write_and_flush_failures(t: Test): Result[Void] = {
         ),
         level = LogLevel.Info(),
     );
-    failing.log(LogLevel.Info(), "failed", Dict[String, LogValue].new());
+    failing.log(
+        LogLevel.Info(),
+        "failed",
+        fields = Dict[String, LogValue].new(),
+    );
     #expect(failing_storage.try_to_string().unwrap().is_empty()) or return;
 
     let flush_storage = ByteBuffer.new();
@@ -164,7 +201,11 @@ let log_write_and_flush_failures(t: Test): Result[Void] = {
         ),
         level = LogLevel.Info(),
     );
-    flush_failing.log(LogLevel.Info(), "flush failed", Dict[String, LogValue].new());
+    flush_failing.log(
+        LogLevel.Info(),
+        "flush failed",
+        fields = Dict[String, LogValue].new(),
+    );
     #expect(
         flush_storage.try_to_string().unwrap().contains("\"event\":\"flush failed\""),
     ) or return;

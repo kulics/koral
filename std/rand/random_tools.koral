@@ -4,7 +4,8 @@ using "std/math" { ... };
 // std.rand - Source Tools and Convenience Functions
 // ============================================================================
 // given RandomSource: typed draws / bounded integers / collection utilities
-//   （原 `Random` 包装类型的方法，现直接扩展在源上——源本身就是生成器）
+//   (formerly methods on the `Random` wrapper; now extended directly on the
+//   source because the source itself is the generator)
 // next / next_int / next_uint: bounded integer random (Lemire algorithm)
 // shuffle / choose: collection utilities
 // DefaultRandomSource.new() / SecureRandomSource.new(): constructors
@@ -55,7 +56,8 @@ let lemire_bounded[R: RandomSource](source: R, range: UInt64): UInt64 = {
 // ============================================================================
 
 /// Typed draws, bounded integers, and collection utilities on every
-/// `RandomSource`（原 `Random[R]` 包装类型的方法面，现直接扩展在源上）。
+/// `RandomSource` (formerly the method surface of the `Random[R]` wrapper, now
+/// extended directly on the source).
 given RandomSource {
     /// Generate a random value of any Randomizable type.
     public next[T: Randomizable](self): T = T.random(self);
@@ -225,8 +227,9 @@ given RandomSource {
         };
     };
 
-    /// Pick a uniformly random element from a read-only window (来源三门：
-    /// `as_slice`/`into_slice`/`borrow_slice`). Returns None if the window is empty.
+    /// Pick a uniformly random element from a read-only window (three source
+    /// paths: `as_slice`/`into_slice`/`borrow_slice`). Returns `None` if the
+    /// window is empty.
     public choose[T: Any](self, list: []T): Option[T] = {
         let len = list.count();
         if len == 0 then {
@@ -274,7 +277,8 @@ given RandomSource {
     /// Draw `k` distinct elements in random order (reservoir sampling; Python
     /// `random.sample` shape). Panics when `k` is negative and returns an
     /// error when it is larger than the window; `k == 0` yields the empty
-    /// list. The source is a read-only window (类型即不可修改).
+    /// list. The source is a read-only window (and therefore cannot be
+    /// modified).
     public sample[T: Any](self, list: []T, k: Int): Result[List[T]] = {
         if k < 0 then {
             panic("sample: negative k");
@@ -300,7 +304,8 @@ given RandomSource {
     };
 
     /// Draw one element with probability proportional to `weights` (one per
-    /// element). The pair is one fixed table（并行数组同生共死），both are
+    /// element). The pair is one fixed table (parallel arrays share the same
+    /// lifetime), and both are
     /// read-only windows: a frozen table passes `as_slice()` (zero-copy,
     /// cross-thread), fresh lists `into_slice()`, kept lists `borrow_slice`.
     /// Errors on an empty list, a length mismatch, a negative weight, or an
@@ -340,7 +345,8 @@ given RandomSource {
             };
             i += 1;
         };
-        // 浮点累计的最末格兜底：最后一个正权重项。
+        // Last-cell fallback for floating-point accumulation: select the last
+        // item with a positive weight.
         let mutable j = n - 1;
         while j >= 0 and weights[j] <= 0.0 then {
             j -= 1;
@@ -348,7 +354,7 @@ given RandomSource {
         return Result[T].Ok(list[j]);
     };
 
-    /// Fill `into` with random bytes (读入缓冲标签 `into`).
+    /// Fill `into` with random bytes (the input-buffer label is `into`).
     public fill_bytes(self, into: []mutable UInt8 =): Void = {
         let mutable i = 0;
         while i < into.count() then {

@@ -330,7 +330,7 @@ to_sockaddr_bytes(self): []UInt8
 
 Convert a sockaddr byte array (from accept/recvfrom/getsockname/getpeername)
 back to a SocketAddr. Examines the family field to determine IPv4 or IPv6
-（buf = `[]UInt8` 内容位）。
+(`buf` contains the `[]UInt8` bytes.)
 
 Returns Error if the family is unrecognized or the buffer is too short.
 
@@ -574,10 +574,13 @@ connect[T: ToSocketAddr](addr: T): Result[TcpSocket]
 
 Try to connect to a socket address, giving up after `timeout`.
 Flow: create socket → timed connect
-动作面命名法：`try_` 动词 + `timeout =` 必填标签（配置面才是 `*_timeout`
-名词）。`try_` 语义 = 操作可能不发生：到限未接通返回 Ok(None)（socket
-已关闭，「未发生」不是错误）；确定性失败（地址非法、被拒、权限、负
-timeout）返回 Error。`timeout` 必填：零界的即时拨号对 TCP 没有可读语义。
+Operation naming: a `try_` verb plus the required `timeout =` label
+(`*_timeout` nouns belong to configuration methods). `try_` semantics
+mean the operation may not happen: failure to connect by the deadline
+returns Ok(None) with the socket closed ("did not happen" is not an
+error); deterministic failures such as an invalid address, refusal,
+permissions, or a negative timeout return Error. `timeout` is required:
+an immediate dial at a zero deadline has no useful TCP semantics.
 
 ```koral
 try_connect[T: ToSocketAddr](addr: T, timeout: Duration =): Result[Option[TcpSocket]]
@@ -608,8 +611,9 @@ set_keepalive(self, on: Bool): Result[Void]
 ##### `keepalive_idle`
 
 The idle time before the first keepalive probe (TCP_KEEPIDLE /
-TCP_KEEPALIVE). 平台以整秒存储：写入向上取整到下一秒，读回的是存下的
-整秒值（30s 往返得 30s；亚秒请求往返得下一秒）。
+TCP_KEEPALIVE). Platforms store whole seconds: writes round up to the
+next second, and reads return the stored whole-second value (30s round
+trips as 30s; a subsecond request returns the next whole second).
 
 ```koral
 keepalive_idle(self): Result[Duration]
@@ -619,8 +623,8 @@ keepalive_idle(self): Result[Duration]
 
 ##### `set_keepalive_idle`
 
-Set the idle time before the first keepalive probe. 粒度同
-`keepalive_idle`（整秒，向上取整）。
+Set the idle time before the first keepalive probe. It has the same
+granularity as `keepalive_idle` (whole seconds, rounded up).
 
 ```koral
 set_keepalive_idle(self, idle: Duration): Result[Void]
@@ -630,8 +634,8 @@ set_keepalive_idle(self, idle: Duration): Result[Void]
 
 ##### `keepalive_interval`
 
-The interval between keepalive probes (TCP_KEEPINTVL). 粒度同
-`keepalive_idle`（整秒，向上取整）。
+The interval between keepalive probes (TCP_KEEPINTVL). It has the same
+granularity as `keepalive_idle` (whole seconds, rounded up).
 
 ```koral
 keepalive_interval(self): Result[Duration]
@@ -641,7 +645,8 @@ keepalive_interval(self): Result[Duration]
 
 ##### `set_keepalive_interval`
 
-Set the interval between keepalive probes. 粒度同 `keepalive_idle`。
+Set the interval between keepalive probes. It has the same granularity
+as `keepalive_idle`.
 
 ```koral
 set_keepalive_interval(self, interval: Duration): Result[Void]
@@ -673,8 +678,9 @@ set_keepalive_count(self, count: Int): Result[Void]
 
 ##### `socket_option`
 
-Read a raw socket option (getsockopt 逃生门). `level` and `option` are
-platform constants;两个同型 Int 全命名（`level =`/`option =`）防互换。
+Read a raw socket option (the getsockopt escape hatch). `level` and
+`option` are platform constants; both same-typed Int parameters have
+explicit names (`level =`/`option =`) to prevent interchange.
 The result is an owned read-only snapshot of the platform byte value.
 
 ```koral
@@ -685,8 +691,9 @@ socket_option(self, level: Int =, option: Int =): Result[[]UInt8]
 
 ##### `set_socket_option`
 
-Write a raw socket option (setsockopt 逃生门). 全命名参数（`level =`/
-`option =`/`value =`），两个同型 Int 防互换。
+Write a raw socket option (the setsockopt escape hatch). All parameters
+are explicitly named (`level =`/`option =`/`value =`), preventing the
+two same-typed Int values from being interchanged.
 
 ```koral
 set_socket_option(self, level: Int =, option: Int =, value: []UInt8 =): Result[Void]
@@ -1077,7 +1084,7 @@ fd(self): Int
 
 ##### `connect`
 
-Connect to a Unix-domain socket at `path`（收 `ToPath`：String/Path）.
+Connect to a Unix-domain socket at `path` (accepts `ToPath`: String/Path).
 Flow: create socket → connect
 On any failure, closes the fd and returns Error.
 
@@ -1196,7 +1203,7 @@ fd(self): Int
 
 ##### `bind`
 
-Bind `path`（收 `ToPath`：String/Path）and listen for connections.
+Bind `path` (accepts `ToPath`: String/Path) and listen for connections.
 The path must not already exist: the bind never unlinks a file the
 caller may still own. Remove a stale socket file before rebinding.
 

@@ -191,8 +191,8 @@ type mutable FrozenDictIterator[K: Hash, V: Any]
 <a id="type-duration"></a>
 ### `Duration`
 
-Duration 表示时间间隔
-内部存储与 C timespec 完全对齐
+`Duration` represents a time interval.
+Its internal storage is exactly aligned with C `timespec`.
 
 ```koral
 type sendable Duration
@@ -441,18 +441,25 @@ type LazyView[T: Any, R: Iterator[T]]
 A growable ordered sequence of `T` in one contiguous buffer. Elements are
 stored by handle, so `type mutable` values stay shared with their source.
 
-存储是统一存储块（slice-design）：`block` 是 `Block[T]`
-（`[Control | len | cap | transient_depth | 元素区]`，元素区内联）；
-`lock_depth` 是修改锁（借出/回调期间的修改
-入口查锁 panic）。元素释放由块的 RC-0 统一做（Block 的 Drop），List 本体
-无需析构——清理 = 合成字段释放。空列表持 immortal 空块，零分配。
+Storage uses the unified storage block (slice design): `block` is a
+`Block[T]` (`[Control | len | cap | transient_depth | elements]`, with the
+elements inlined). `lock_depth` is the modification lock: modification
+entry points check it and panic while a borrow or callback is active.
+Element destruction is handled by the block's RC-0 transition (`Block`'s
+drop), so `List` itself needs no destructor; cleanup is synthesized field
+release. Empty lists hold the immortal empty block and allocate nothing.
 
-`len` 是热计数（盒侧，grow 不变槽），与块头 len **恒等**：每个修改点
-写两份——先块头镜像（析构契约：Block 的 Drop 按块头 len 走查元素），
-盒 len **最后写**。为什么两份：块头 len 的装载地址经块句柄间接，grow
-换块即循环变址，热循环的 store→load 转发链断掉、每迭代重装（实测
-~2×）；基线平铺布局能携带 len 正因该槽 grow 不碰。镜像与热计数同为
-Int 存、may-alias 保序——盒存收口转发链，镜像留在链外。
+`len` is the hot count (on the list box, in a slot unaffected by `grow`)
+and is **identical** to the block-header length. Every mutation writes both:
+first the block-header mirror (the destruction contract: `Block`'s drop
+uses the header length to visit elements), then the box length **last**.
+The duplication avoids indirection through the block handle for the hot
+load; a `grow` replaces that handle and changes the loop-carried address,
+breaking the store-to-load forwarding chain and forcing a reload on every
+iteration (measured at roughly 2x). The flat baseline can carry `len`
+because growth leaves that slot untouched. The mirror and hot count are
+both stored as `Int`, with may-alias ordering: the box store closes the
+forwarding chain while the mirror remains outside it.
 
 ```koral
 type mutable List[T: Any]
@@ -487,8 +494,10 @@ owning one contiguous element buffer outright (elements are shared handles
 with their source). The `mutable` form is where the owned buffer's
 destructor lives (user destructors are `type mutable` only); the snapshot
 itself is immutable after construction.
-存储是统一存储块（slice-design）：快照是写死块（构造期写完永不再写），
-元素释放由块的 RC-0 统一做。
+Storage uses the unified storage block (slice design): the snapshot is an
+immutable-after-write block (fully written during construction and never
+modified again), and element destruction is handled by the block's RC-0
+transition.
 
 ```koral
 type unsafe sendable mutable FrozenList[T: Any]
@@ -1283,7 +1292,7 @@ let check_cancellation(): Result[Void]
 <a id="function-sleep"></a>
 ### `sleep`
 
-休眠指定时间
+Sleeps for the specified duration.
 
 ```koral
 let sleep(d: Duration): Result[Void]
@@ -1294,10 +1303,12 @@ let sleep(d: Duration): Result[Void]
 <a id="function-make_bytes"></a>
 ### `make_bytes`
 
-A `count`-byte window of zeros（工厂窗：`[]mutable UInt8` 无主窗，出生
-即属调用方——读/写暂存的常形，`read(into = chunk)` 直传无需借出闭包；
-来源可追溯性同 `into_slice`：出生点即来源）。定长不可增长；要可增长
-owner 用 `List[UInt8]`。
+A `count`-byte window of zeros (a factory window: unowned
+`[]mutable UInt8` that belongs to the caller at creation; this is the
+normal read/write scratch form, so `read(into = chunk)` can pass it
+directly without a borrowing closure). Source traceability matches
+`into_slice`: the creation site is the source. The window has fixed length
+and cannot grow; use a `List[UInt8]` owner when growth is required.
 
 ```koral
 let make_bytes(count: Int): []mutable UInt8
@@ -1309,9 +1320,10 @@ let make_bytes(count: Int): []mutable UInt8
 ### `make_uninitialized_bytes`
 
 A `count`-byte window of uninitialized bytes, meant for buffers that are
-filled before being read（自建 I/O 缓冲的外部库同用）。
-调用契约（`let unsafe`）：每个字节在读取前必须先写入——未初始化内存
-读出的值不可观测地任意。
+filled before being read (also used by external libraries that build their
+own I/O buffers).
+Calling contract (`let unsafe`): every byte must be written before it is
+read; a value read from uninitialized memory is unpredictably arbitrary.
 
 ```koral
 let unsafe make_uninitialized_bytes(count: Int): []mutable UInt8
@@ -1486,7 +1498,8 @@ let last_error_message(): String
 ### `args`
 
 Return the command-line arguments, starting with the program name.
-argv 字节不保证 UTF-8：lossy 转换（U+FFFD），永不失败。
+The argv bytes are not guaranteed to be UTF-8: convert them lossily
+(using U+FFFD), which never fails.
 
 ```koral
 let args(): List[String]
@@ -1573,8 +1586,8 @@ let eprintln[T: ToString](value: T): Void
 Read one line from standard input without its line ending, returning `None`
 at end of input; an empty line yields an empty string. The line ending is
 `\n` or `\r\n` (a single trailing `\r` is dropped); any other `\r` is
-content and kept. stdin 字节不保证 UTF-8：每个最大非法子序列替换为
-U+FFFD（lossy，OS 摄入面不失败）。
+content and kept. stdin bytes are not guaranteed to be UTF-8: each maximal
+invalid subsequence is replaced with U+FFFD (lossy, so OS input never fails).
 
 ```koral
 let scanln(): Option[String]
@@ -9479,7 +9492,8 @@ from_string(value: String): Result[CString]
 Copy `value` into a NUL-terminated block without the interior-NUL
 check. Behavior is undefined when the string contains one (C sees a
 truncated value).
-调用契约（`let unsafe`）：担保 `value` 无内嵌 NUL 字节。
+Calling contract (`let unsafe`): guarantees that `value` contains no
+embedded NUL bytes.
 
 ```koral
 unsafe from_string_unchecked(value: String): CString
@@ -9489,11 +9503,13 @@ unsafe from_string_unchecked(value: String): CString
 
 ##### `from_cstring_ptr_unchecked`
 
-Copy the NUL-terminated bytes at `cstr` into a fresh block. 字节保真：
-内容可以是任意字节（`CString` 不声称 UTF-8）——C 字节串原样进、原样
-出，不过 `String` 世界（那边恒合法 UTF-8）。`String` 侧指针构造器的
-对称面。
-调用契约（`let unsafe`）：担保 `cstr` 指向 NUL 结尾的可读字节串。
+Copy the NUL-terminated bytes at `cstr` into a fresh block. The bytes
+are preserved exactly: the contents may be arbitrary bytes (`CString`
+does not claim UTF-8), and the C byte string passes in and out unchanged
+without entering the `String` domain, where UTF-8 is always valid. This
+is the counterpart to the pointer constructor on `String`.
+Calling contract (`let unsafe`): guarantees that `cstr` points to a
+readable, NUL-terminated byte string.
 
 ```koral
 unsafe from_cstring_ptr_unchecked(cstr: *UInt8): CString
@@ -9535,8 +9551,9 @@ unsafe borrow_ptr(self): *UInt8
 
 ##### `as_bytes`
 
-字节内容视图（`[]UInt8`）：零拷贝（写死块）。拷贝出口走
-`as_bytes().to_list()`。
+Byte-content view (`[]UInt8`): zero-copy from an immutable block. The
+copying export goes through
+`as_bytes().to_list()`.
 
 ```koral
 as_bytes(self): []UInt8
@@ -9547,7 +9564,7 @@ as_bytes(self): []UInt8
 ##### `to_string_lossy`
 
 The content as a `String`, copying: every invalid UTF-8 byte maps to
-U+FFFD（Rust `CString::to_string_lossy` 语义）。Never fails.
+U+FFFD (the semantics of Rust's `CString::to_string_lossy`). Never fails.
 
 ```koral
 to_string_lossy(self): String
@@ -9605,8 +9622,10 @@ Construction, mutation, and query operations on `Deque[T]`.
 
 ##### `new`
 
-创建空 deque，`capacity` = 预留元素数（缺省 0 = 不分配环形缓冲，
-首次使用时再分配——空容器在编译器里大量建完就丢）。负数 panic。
+Creates an empty deque. `capacity` is the number of reserved elements
+(default 0 = no ring buffer is allocated until first use, since the
+compiler frequently creates and then discards empty containers).
+A negative value panics.
 
 ```koral
 new(capacity: Int = 0): Self
@@ -9872,10 +9891,12 @@ Building, querying, and mutating a dictionary.
 
 ##### `new`
 
-创建空表，`capacity` = 预留条目数（缺省 0 = 不分配桶数组，首次
-insert 走 rehash 时再分配——编译器里每个 `Scope` 都带一张
-`Dict[String, Type]`，大量是空的或只有一两项，为它们每次付 16 桶
-alloc + 16 次清零不值得）。负数 panic。
+Creates an empty table. `capacity` is the number of reserved entries
+(default 0 = no bucket array is allocated until the first `insert`
+triggers a rehash, since the compiler gives every `Scope` a
+`Dict[String, Type]`, and many are empty or contain only one or two
+entries, making a 16-bucket allocation plus 16 zeroed slots wasteful).
+A negative value panics.
 
 ```koral
 new(capacity: Int = 0): Self
@@ -9896,7 +9917,8 @@ count(self): Int
 ##### `reserve`
 
 Grow capacity so the dict can hold `additional` more entries without
-rehashing. Panics when `additional` is negative（容量族负值 panic）。
+rehashing. Panics when `additional` is negative (capacity-family
+operations panic on negative values).
 
 ```koral
 reserve(self, additional: Int): Void
@@ -9907,8 +9929,8 @@ reserve(self, additional: Int): Void
 ##### `insert`
 
 Store `value` under `key`, replacing any entry already stored there.
-Returns the displaced previous value (`None` when the key was absent)，
-与 Rust `HashMap::insert` 同形。
+Returns the displaced previous value (`None` when the key was absent),
+matching Rust's `HashMap::insert`.
 
 ```koral
 insert(self, key: K, value: V): Option[V]
@@ -9961,7 +9983,7 @@ get_or_insert(self, key: K, value: V): V
 ##### `update_or_insert`
 
 Insert `default` when `key` is absent, or replace the stored value
-with `f(stored)` when present (`Counter` 表达力：
+with `f(stored)` when present (for `Counter` expressiveness:
 `counts.update_or_insert(k, 1, (v) => v + 1)`). Read the new value
 back with `get` when it is needed.
 
@@ -10439,8 +10461,8 @@ Constructing and converting time intervals.
 
 ##### `new`
 
-从秒和纳秒构造 Duration。
-要求 nanoseconds >= 0，且会归一化到 [0, 1_000_000_000) 区间。
+Constructs a `Duration` from seconds and nanoseconds.
+Requires `nanoseconds >= 0` and normalizes it to [0, 1_000_000_000).
 
 ```koral
 new(seconds: Int64 =, nanoseconds: Int64 =): Result[Duration]
@@ -10450,7 +10472,8 @@ new(seconds: Int64 =, nanoseconds: Int64 =): Result[Duration]
 
 ##### `as_nanoseconds`
 
-转换为纳秒总数（精确；总量超出 Int64 时溢出 panic，约 ±292 年）
+Converts to a total in nanoseconds. This is exact; totals outside
+`Int64` panic on overflow (at roughly ±292 years).
 
 ```koral
 as_nanoseconds(self): Int64
@@ -10460,7 +10483,7 @@ as_nanoseconds(self): Int64
 
 ##### `as_microseconds`
 
-转换为微秒总数（向零截断）
+Converts to a total in microseconds, truncating toward zero.
 
 ```koral
 as_microseconds(self): Int64
@@ -10470,7 +10493,7 @@ as_microseconds(self): Int64
 
 ##### `as_milliseconds`
 
-转换为毫秒总数（向零截断）
+Converts to a total in milliseconds, truncating toward zero.
 
 ```koral
 as_milliseconds(self): Int64
@@ -10480,7 +10503,7 @@ as_milliseconds(self): Int64
 
 ##### `as_seconds`
 
-转换为秒数（向零截断）
+Converts to seconds, truncating toward zero.
 
 ```koral
 as_seconds(self): Int64
@@ -10490,7 +10513,7 @@ as_seconds(self): Int64
 
 ##### `as_minutes`
 
-转换为分钟数（向零截断）
+Converts to minutes, truncating toward zero.
 
 ```koral
 as_minutes(self): Int64
@@ -10500,7 +10523,7 @@ as_minutes(self): Int64
 
 ##### `as_hours`
 
-转换为小时数（向零截断）
+Converts to hours, truncating toward zero.
 
 ```koral
 as_hours(self): Int64
@@ -10510,8 +10533,10 @@ as_hours(self): Int64
 
 ##### `abs`
 
-返回时长的绝对值。负值只由 secs 承担（-0.5s = (-1, 5e8)），取反时
-纳秒位向秒位借位；非负值原样返回。
+Returns the absolute duration. The sign of a negative value is carried
+only by `secs` (`-0.5s = (-1, 5e8)`), so negation borrows from the
+seconds field into the nanoseconds field. Nonnegative values are
+returned unchanged.
 
 ```koral
 abs(self): Duration
@@ -10521,7 +10546,7 @@ abs(self): Duration
 
 ##### `ratio`
 
-比率（Duration / Duration -> Float64）
+Ratio (`Duration / Duration -> Float64`).
 
 ```koral
 ratio(self, other: Duration): Float64
@@ -10563,7 +10588,7 @@ default(): Self
 
 ##### `equals`
 
-相等比较
+Equality comparison.
 
 ```koral
 equals(self, other: Duration): Bool
@@ -10585,8 +10610,8 @@ equals(self, other: Duration): Bool
 
 ##### `compare`
 
-三路比较
-返回: -1 (self < other), 0 (self == other), 1 (self > other)
+Three-way comparison.
+Returns -1 (`self < other`), 0 (`self == other`), or 1 (`self > other`).
 
 ```koral
 compare(self, other: Duration): Int
@@ -11740,10 +11765,12 @@ Construction, mutation, and query operations on `List[T]`.
 
 ##### `new`
 
-创建空列表，`capacity` = 预留元素数（缺省 0 = 不分配缓冲区，首次
-push 时再分配——编译器里有大量建完就丢（或一直为空）的临时列表，
-例如每个 `Scope` 的 `entry_list` / `local_entry_list`，为它们每次都
-付一次 alloc 不值得）。负数 panic。
+Creates an empty list. `capacity` is the number of reserved elements
+(default 0 = no buffer is allocated until the first `push`, since the
+compiler creates many temporary lists that are immediately discarded
+or remain empty, such as each `Scope`'s `entry_list` and
+`local_entry_list`; allocating for each is not worthwhile). A negative
+value panics.
 
 ```koral
 new(capacity: Int = 0): Self
@@ -11763,12 +11790,17 @@ count(self): Int
 
 ##### `borrow_slice`
 
-借出（slice-design）：把可变窗口借给闭包——作用域内活视图，闭包全程
-持锁（经 list 的修改入口立刻 panic），闭包结束查逃逸：块 RC 必须回到
-入口值（**窗口建立后**读的那份，含窗自己的一份）。拷贝、`s[a..<b]`
-派生窗、存入容器、闭包捕获都 retain 块——打在块上抓全。嵌套借出组合
-成立。窗写 `s[i] = v` 是借出的授权通道，不经锁（切片无锁，自保靠
-保留形与修改纪律）。
+Borrowing (slice design): lends a mutable window to a closure as a view
+live only within that scope. The lock remains held for the closure
+(modification entry points through the list panic immediately). On
+closure exit, escape is checked: the block RC must return to its entry
+value, read **after the window is created** and including the window's
+own reference. Copies, derived windows such as `s[a..<b]`, insertion
+into containers, and closure capture all retain the block, so the
+check catches them all. Nested borrows compose. Window writes
+`s[i] = v` are the authorized borrowing channel and do not acquire the
+lock; slices are lock-free and rely on their retention shape and
+mutation discipline.
 
 ```koral
 borrow_slice[U: Any](self, fn: ([]mutable T) -> U): U
@@ -11778,9 +11810,10 @@ borrow_slice[U: Any](self, fn: ([]mutable T) -> U): U
 
 ##### `into_slice`
 
-消费转移（slice-design）：整块转成可写切片，self 置空（掏空先于转移）。
-owner 消灭后结构修改永不可能，窗口可逃逸、可长持——这是创建可变切片
-的常规手段。
+Consuming transfer (slice design): turns the whole block into a
+writable slice and clears `self` (empty before transfer). Once the
+owner is gone, structural mutation is impossible, so the window may
+escape and live long; this is the normal way to create a mutable slice.
 
 ```koral
 into_slice(self): []mutable T
@@ -11791,7 +11824,8 @@ into_slice(self): []mutable T
 ##### `reserve`
 
 Grow capacity so the list can hold `additional` more elements without reallocating.
-Panics when `additional` is negative（容量族负值 panic）。
+Panics when `additional` is negative (capacity-family operations panic
+on negative values).
 
 ```koral
 reserve(self, additional: Int): Void
@@ -11802,9 +11836,12 @@ reserve(self, additional: Int): Void
 ##### `push`
 
 Append `value` at the end of the list (amortized O(1)), without consuming the caller's value.
-`len` 装载**先于锁检查**：装载落在锁分支之后（非循环头块）时，热循环
-的 store→load 转发链不成立、每迭代重装（实测 ~2×）；锁门的是修改，
-读计数不是修改，前置无副作用。热字段读一次，增长路径再重读。
+Load `len` **before** checking the lock. If the load falls after the
+lock branch (not in the loop-head block), the hot loop loses its
+store-to-load forwarding chain and reloads on every iteration
+(measured at roughly 2x). The lock guards mutation; reading the count
+is not mutation and the earlier read has no side effect. Read the hot
+field once and reload it only on the growth path.
 
 ```koral
 push(self, value: T): Void
@@ -11814,11 +11851,14 @@ push(self, value: T): Void
 
 ##### `push_list`
 
-Append the region of `other` picked by `span`。强制位置区间参（无默认、
-无标签）：整表 `push_list(ys, ...)`、部分 `push_list(ys, 1..<3)`——一次
-拷贝，成本在调用点显式可见（Rust `extend_from_within` 同形；`other
-.sublist(a..<b)` 再 push 的双拷贝形因又长又冗余而自绝）。窗源追加走
-`push_slice`（窗自带区间，`s[a..<b]` 免费折叠）。
+Append the region of `other` selected by `span`. The positional range
+argument is required (no default and no label): the whole list uses
+`push_list(ys, ...)`, while a part uses `push_list(ys, 1..<3)`. This is
+one copy with the cost explicit at the call site (analogous to Rust's
+`extend_from_within`; `other.sublist(a..<b)` followed by `push` is
+rejected as a needlessly long and redundant double copy). For a window
+source, use `push_slice` (the window carries its range, and `s[a..<b]`
+folds for free).
 
 ```koral
 push_list(self, other: List[T], span: Range[Int]): Void
@@ -11828,9 +11868,10 @@ push_list(self, other: List[T], span: Range[Int]): Void
 
 ##### `push_slice`
 
-Append every element of the `other` window（`[]mutable T` 隐式收窄到
-`[]T`）。从窗追加的唯一原语：任何 owner 的窗通吃，零中间拷贝；部分
-追加先 `s[a..<b]` 切窗。
+Append every element of the `other` window (`[]mutable T` implicitly
+narrows to `[]T`). This is the sole primitive for appending from a
+window: it accepts a window from any owner with no intermediate copy;
+select a partial range first with `s[a..<b]`.
 
 ```koral
 push_slice(self, other: []T): Void
@@ -11864,8 +11905,9 @@ truncate(self, len: Int): Void
 
 Insert the region of `other` picked by `span` at `index`, shifting
 later elements right. O(n). Panics when `index > count`; `other` may
-be `self`。强制位置区间参（`insert_list_at(1, ys, ...)` /
-`insert_list_at(1, ys, 2..<4)`，一次拷贝）。窗源插入走 `insert_slice_at`。
+be `self`. The positional range argument is required
+(`insert_list_at(1, ys, ...)` / `insert_list_at(1, ys, 2..<4)`), with
+one copy. Insert from a window with `insert_slice_at`.
 
 ```koral
 insert_list_at(self, index: Int, other: List[T], span: Range[Int]): Void
@@ -11875,10 +11917,11 @@ insert_list_at(self, index: Int, other: List[T], span: Range[Int]): Void
 
 ##### `insert_slice_at`
 
-Insert every element of the `other` window（`[]mutable T` 隐式收窄）at
-`index`, shifting later elements right. O(n). Panics when `index > count`。
-从窗插入的唯一原语：任何 owner 的窗通吃，零中间拷贝；部分插入先
-`s[a..<b]` 切窗。
+Insert every element of the `other` window (`[]mutable T` implicitly
+narrows) at `index`, shifting later elements right. O(n). Panics when
+`index > count`. This is the sole primitive for insertion from a
+window: it accepts a window from any owner with no intermediate copy;
+select a partial range first with `s[a..<b]`.
 
 ```koral
 insert_slice_at(self, index: Int, other: []T): Void
@@ -11960,11 +12003,15 @@ is_empty(self): Bool
 
 ##### `clear`
 
-Remove every element. 保留容量块（用户裁决 2026-12-01）：先摘头（析构
-契约——Block 的 Drop 按块头 len 走查元素，头先归零则重入析构见不到
-槽位），再**持锁**原位析构元素——Drop 钩子重入任何修改入口（含 clear
-自己、含别名）都撞锁 panic，取代旧「放块形」的换块防重入。块与容量
-原地保留，len 归零后复用无需再分配。
+Remove every element. Preserve the capacity block (user decision
+2026-12-01): first zero the length (the destruction contract:
+`Block`'s drop visits elements using the header length, and zeroing it
+first makes slots invisible to a reentrant destructor), then destroy
+elements in place **while locked**. If a `Drop` hook reenters any
+modification entry point, including `clear` itself or an alias, it
+hits the lock panic. This replaces the former "release block" approach
+to reentrancy protection. The block and capacity stay in place, and
+after `len` becomes zero they can be reused without another allocation.
 
 ```koral
 clear(self): Void
@@ -12062,8 +12109,9 @@ sort_by[K: Ord](self, key: (T) -> K): Void
 
 Sort in place by the comparator `cmp`: negative when the first element
 goes first, positive when the second does, zero for ties. Stable: equal
-elements keep their relative order. (`sort_with` 用比较器；`sort_by`
-取键——介词分工，编译期按 lambda 形状互斥。)
+elements keep their relative order. (`sort_with` uses a comparator;
+`sort_by` extracts a key; the verb distinction makes the overloads
+mutually exclusive at compile time according to lambda shape.)
 
 ```koral
 sort_with(self, cmp: (T, T) -> Int): Void
@@ -12100,7 +12148,8 @@ upper_bound_by[K: Ord](self, key: (T) -> K, target: K): Int
 Exchange the elements at `a` and `b`. RC-neutral (two takes, two
 inits). A self-swap is a no-op -- taking one slot twice would read its
 own vacancy. Panics when either index is out of bounds.
-元素搬运不需要 `Ord`——任何元素型都可交换。
+Moving elements does not require `Ord`; any element type can be
+swapped.
 
 ```koral
 swap_at(self, a: Int, b: Int): Void
@@ -12457,7 +12506,8 @@ Read-only access over a `FrozenList[T]`.
 
 ##### `as_slice`
 
-只读切片窗口（slice-design）：`[]T`，零拷贝（写死块生而不可变）。
+Read-only slice window (slice design): `[]T`, zero-copy over an
+immutable-after-write block.
 
 ```koral
 as_slice(self): []T
@@ -12659,7 +12709,8 @@ ownership travels with the block -- nothing is copied, nothing is
 retained. The list is left empty and reusable. Where `to_frozen_list`
 copies a snapshot out, `into_frozen` hands the storage over; the
 elements die when the frozen snapshot dies.
-掏空先于转移（slice-design §修改纪律）：先换 immortal 空块，再交块。
+Empty before transfer (slice design, "Mutation discipline"): install
+the immortal empty block first, then hand off the block.
 
 ```koral
 into_frozen_list(self): FrozenList[T]
@@ -12819,7 +12870,7 @@ equals(self, other: Option[T]): Bool
 - **Defined in:** [`std`](../../modules/std/README.md)
 
 `Ord` for `Option[T]`: `None` sorts before every `Some`, and two `Some`
-values compare by payload (Rust 的 `Option` 序同形）。
+Values compare by payload (same ordering shape as Rust's `Option`).
 
 **Related types:** [`Ord`](../../modules/std/README.md#trait-ord), [`Option`](../../modules/std/README.md#type-option), `T`, [`Int`](../../modules/std/README.md#type-int)
 
@@ -14212,8 +14263,9 @@ from_uint32(value: UInt32): Result[Rune]
 ##### `from_uint32_unchecked`
 
 Create a rune from a code point with no validity check.
-调用契约（`let unsafe`）：担保值是合法 Unicode 标量值（非代理对、
-不超过 U+10FFFF）——非法值破坏 Rune 恒有效。
+Call contract (`let unsafe`): guarantees that the value is a valid
+Unicode scalar value (not a surrogate and no greater than U+10FFFF);
+an invalid value violates Rune's guaranteed validity.
 
 ```koral
 unsafe from_uint32_unchecked(value: UInt32): Rune
@@ -14717,8 +14769,9 @@ Building, querying, and mutating a set.
 
 ##### `new`
 
-创建空集合，`capacity` = 预留元素数（缺省 0 = 不分配桶数组，首次
-insert 走 rehash 时再分配）。负数 panic。
+Create an empty set; `capacity` is the number of elements to reserve
+(the default 0 leaves the bucket array unallocated until the first
+insert reallocates during rehashing). A negative value panics.
 
 ```koral
 new(capacity: Int = 0): Self
@@ -14739,7 +14792,8 @@ count(self): Int
 ##### `reserve`
 
 Grow capacity so the set can hold `additional` more elements without
-rehashing. Panics when `additional` is negative（容量族负值 panic）。
+rehashing. Panics when `additional` is negative (the capacity family
+panics on negative values).
 
 ```koral
 reserve(self, additional: Int): Void
@@ -15295,11 +15349,13 @@ Construction and incremental building of strings.
 
 ##### `new`
 
-创建空构建器，`capacity` = 预留字节数。（例外登记：构建器的字节
-从一开始就住在 `Bytes` 单块里——`into_string` 零拷贝的 ABI 前提——
-没有天然的空形态，所以缺省 0 也保留一次 `alloc_bytes(0)` 级的最小
-分配，不随 `new()` 不分配的容器规则。）`capacity` 超过字符串长度
-上限（2^31-1）panic，负数 panic。
+Create an empty builder; `capacity` is the number of bytes to reserve.
+(Registered exception: builder bytes live in a single `Bytes` block
+from the start—the ABI requirement for `into_string` to be zero-copy—
+so there is no natural empty representation. Even the default 0 retains
+the minimal `alloc_bytes(0)` allocation rather than following the
+allocation-free `new()` rule for containers.) A `capacity` above the
+string-length limit (2^31-1) or a negative value panics.
 
 ```koral
 new(capacity: Int = 0): StringBuilder
@@ -15310,7 +15366,8 @@ new(capacity: Int = 0): StringBuilder
 ##### `reserve`
 
 Grow capacity so the builder can hold `additional` more bytes without
-reallocating. Panics when `additional` is negative（容量族负值 panic）。
+reallocating. Panics when `additional` is negative (the capacity family
+panics on negative values).
 
 ```koral
 reserve(self, additional: Int): Void
@@ -15340,9 +15397,11 @@ is_empty(self): Bool
 
 ##### `push_byte`
 
-Append one raw byte to the builder. 写入即校验 UTF-8：追加后缓冲
-必须仍是合法 UTF-8 前缀（尾部允许一个未完字符——`push_rune` 逐字节
-构造多字节字符），会写坏 UTF-8 的字节立刻 panic。
+Append one raw byte to the builder. UTF-8 is validated on write: after
+appending, the buffer must still be a valid UTF-8 prefix (one incomplete
+character may remain at the end because `push_rune` builds multibyte
+characters byte by byte). A byte that would corrupt UTF-8 panics
+immediately.
 Every hot field is read before the growth call and re-read only in
 the growth path (same shape as `List.push`, std/list.koral).
 
@@ -15354,10 +15413,11 @@ push_byte(self, value: UInt8): Void
 
 ##### `push_string`
 
-Append `other`. 写入即校验 UTF-8：缓冲尾部不能停在半截字符上，否则
-panic（`push_byte` 同契约）。部分拼接走
-`push_bytes(other.as_bytes()[a..<b])`（窗口必须切在字符边界上——
-切出非法 UTF-8 由 push_bytes 拒绝）。
+Append `other`. UTF-8 is validated on write: the end of the buffer
+cannot be in the middle of a character, or the operation panics (the
+same contract as `push_byte`). Partial concatenation uses
+`push_bytes(other.as_bytes()[a..<b])`; the window must end on character
+boundaries—push_bytes rejects a window that produces invalid UTF-8.
 
 ```koral
 push_string(self, other: String): Void
@@ -15367,10 +15427,12 @@ push_string(self, other: String): Void
 
 ##### `push_bytes`
 
-Append the raw `bytes`（`[]UInt8` 内容位；String 窗口 / List 借出窗 /
-任意字节源通吃）。写入即校验 UTF-8：入参必须是合法 UTF-8 且拼接边界
-不切半截字符，否则 panic（`push_byte` 同契约）——String 窗口切在
-字符中间时即由此拒绝。
+Append the raw `bytes` (the content of an `[]UInt8`; accepts String
+windows, List borrow windows, or any byte source). UTF-8 is validated
+on write: the input must be valid UTF-8 and the concatenation boundary
+must not split a character, or the operation panics (the same contract
+as `push_byte`). A String window that splits a character is therefore
+rejected.
 
 ```koral
 push_bytes(self, other: []UInt8): Void
@@ -15413,8 +15475,9 @@ unsafe to_string_unchecked(self): String
 ##### `into_string`
 
 Hand the accumulated bytes to a `String` without copying them, then
-empty the builder (it keeps a fresh empty buffer). 校验 UTF-8，非法
-字节 panic（checked 形态）；免检交接走 `into_string_unchecked`。
+empty the builder (it keeps a fresh empty buffer). Validate UTF-8 and
+panic on invalid bytes (the checked form); use
+`into_string_unchecked` for unchecked handover.
 
 ```koral
 into_string(self): String
@@ -15441,9 +15504,11 @@ unsafe into_string_unchecked(self): String
 - **Defined in:** [`std`](../../modules/std/README.md)
 
 `ToString` for `StringBuilder`: return a stable snapshot that does not
-alias future builder mutations. 校验 UTF-8，非法字节 panic（checked 形态）；
-免检快照走 `to_string_unchecked`（`let unsafe` 调用契约，担保累积字节是
-合法 UTF-8——`push_byte` 的契约）。消费交接走 `into_string`。
+alias future builder mutations. Validate UTF-8 and panic on invalid bytes
+(the checked form); use `to_string_unchecked` for an unchecked snapshot
+(under the `let unsafe` call contract, the accumulated bytes are guaranteed
+to be valid UTF-8—the `push_byte` contract). Use `into_string` for
+consuming handover.
 
 **Related types:** [`StringBuilder`](../../modules/std/README.md#type-stringbuilder), [`ToString`](../../modules/std/README.md#trait-tostring), [`String`](../../modules/std/README.md#type-string)
 
@@ -15487,11 +15552,11 @@ unsafe from_utf8_ptr_unchecked(bytes: *UInt8, len: Int): String
 ##### `concat`
 
 The concatenation of `self` and `other` in ONE allocation: both parts
-copy straight into the result's own buffer（与 `List.concat` 同款实例
-形）。`String.add` routes here -- building a temporary raw buffer and
-copying it again into the result doubled the cost of every `+`. A
-result past the string length limit (2^31-1) panics before any
-allocation happens.
+copy straight into the result's own buffer (the same concrete-instance
+form as `List.concat`). `String.add` routes here -- building a temporary
+raw buffer and copying it again into the result doubled the cost of
+every `+`. A result past the string length limit (2^31-1) panics before
+any allocation happens.
 
 ```koral
 concat(self, other: String): String
@@ -15514,8 +15579,9 @@ unsafe from_utf8_ptr(bytes: *UInt8, len: Int): Result[String]
 ##### `from_bytes`
 
 Copy `bytes` into a string, returning an error when they are not valid
-UTF-8。bytes 是内容位（`[]UInt8`）：List 源经 `borrow_slice`/`as_bytes`
-传入，窗口此后与字符串无关。
+UTF-8. bytes is the content (`[]UInt8`): List sources pass through
+`borrow_slice`/`as_bytes`, and the window is independent of the string
+afterward.
 
 ```koral
 from_bytes(bytes: []UInt8): Result[String]
@@ -15527,7 +15593,7 @@ from_bytes(bytes: []UInt8): Result[String]
 
 Copy `bytes` into a string without validating UTF-8.
 Behavior is undefined when those bytes are not valid UTF-8.
-调用契约（`let unsafe`）：担保 `bytes` 是合法 UTF-8。
+Call contract (`let unsafe`): guarantees that `bytes` is valid UTF-8.
 
 ```koral
 unsafe from_bytes_unchecked(bytes: []UInt8): String
@@ -15563,7 +15629,8 @@ unsafe from_cstring_ptr_unchecked(cstr: *UInt8): String
 
 Copy `len` bytes into a string, replacing each maximal ill-formed UTF-8
 subsequence with U+FFFD -- never fails (Rust `String::from_utf8_ptr_lossy`
-同规则)。OS 摄入面（文件名 / symlink 目标 / argv / stdin 行）用它。
+rule). Used at OS input boundaries (filenames, symlink targets, argv,
+and stdin lines).
 The caller guarantees `bytes`/`len` point at `len` readable bytes.
 
 ```koral
@@ -15575,7 +15642,8 @@ unsafe from_utf8_ptr_lossy(bytes: *UInt8, len: Int): String
 ##### `from_bytes_lossy`
 
 Copy `bytes` into a string, replacing each maximal ill-formed UTF-8
-subsequence with U+FFFD -- never fails（bytes = `[]UInt8` 内容位）。
+subsequence with U+FFFD -- never fails (bytes is the content of an
+`[]UInt8`).
 
 ```koral
 from_bytes_lossy(bytes: []UInt8): String
@@ -15650,8 +15718,10 @@ unsafe borrow_ptr(self): *UInt8
 
 ##### `as_bytes`
 
-字节内容视图（`[]UInt8`）：零拷贝（写死块生而不可变），可逃逸。
-u32→Int 加宽直通。拷贝出口见 `to_list`（名字报 owner 形）。
+Byte-content view (`[]UInt8`): zero-copy (the write-once block is
+immutable by construction) and escapable. The u32-to-Int widening is
+direct. For a copy egress, see `to_list` (its name indicates the owner
+form).
 
 ```koral
 as_bytes(self): []UInt8
@@ -15661,8 +15731,8 @@ as_bytes(self): []UInt8
 
 ##### `to_list`
 
-Return the UTF-8 bytes copied into a new `List[UInt8]`（to_ 拷贝 ⇒
-owner 形；零拷贝视图走 `as_bytes`）。
+Return the UTF-8 bytes copied into a new `List[UInt8]` (`to_` means copy
+egress to an owner form; use `as_bytes` for a zero-copy view).
 
 ```koral
 to_list(self): List[UInt8]
@@ -15907,8 +15977,9 @@ to_unquoted(self): Result[String]
 ##### `to_utf16`
 
 The UTF-16 code units of the text (surrogate pairs for astral runes).
-An invalid scalar maps to U+FFFD. 产物是 owner 列表，交回 `from_utf16`
-走 `into_slice()`（消费）或 `borrow_slice`（保活）。
+An invalid scalar maps to U+FFFD. The result is an owned list; pass it
+back to `from_utf16` through `into_slice()` (consuming) or
+`borrow_slice` (retaining).
 
 ```koral
 to_utf16(self): List[UInt16]
@@ -15918,9 +15989,11 @@ to_utf16(self): List[UInt16]
 
 ##### `from_utf16`
 
-Build a string from UTF-16 code units (read-only window；来源三门：
-Frozen 表 `as_slice()` 零拷贝直通、新产物 `into_slice()`、保活列表
-`borrow_slice`——同 `find_slice(pat: []T)` 的表形只读参数先例).
+Build a string from UTF-16 code units (a read-only window with three
+sources: zero-copy `as_slice()` on a frozen value, consuming
+`into_slice()` on newly produced data, or retaining `borrow_slice` on a
+list—following the slice-form read-only parameter precedent of
+`find_slice(pat: []T)`).
 An unpaired surrogate is an error (Rust `String::from_utf16` shape).
 
 ```koral

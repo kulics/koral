@@ -2,17 +2,17 @@
 // Koral Standard Library - Time Module
 // ============================================================================
 
-/// Duration 表示时间间隔
-/// 内部存储与 C timespec 完全对齐
+/// `Duration` represents a time interval.
+/// Its internal storage is exactly aligned with C `timespec`.
 public type sendable Duration(protected secs: Int64, protected nanos: Int64);
 
 /// Constructing and converting time intervals.
 given Duration {
 
-    // ============ 低层构造 ============
+    // ============ Low-level construction ============
 
-    /// 从秒和纳秒构造 Duration。
-    /// 要求 nanoseconds >= 0，且会归一化到 [0, 1_000_000_000) 区间。
+    /// Constructs a `Duration` from seconds and nanoseconds.
+    /// Requires `nanoseconds >= 0` and normalizes it to [0, 1_000_000_000).
     public new(seconds: Int64 =, nanoseconds: Int64 =): Result[Duration] = {
         if nanoseconds < 0 then {
             return Result[Duration].Error("Duration.new: nanoseconds must be >= 0");
@@ -33,23 +33,26 @@ given Duration {
         return Result[Duration].Ok(Duration(out_secs, out_nanos));
     };
 
-    // ============ 转换方法 ============
+    // ============ Conversion methods ============
 
-    /// 转换为纳秒总数（精确；总量超出 Int64 时溢出 panic，约 ±292 年）
+    /// Converts to a total in nanoseconds. This is exact; totals outside
+    /// `Int64` panic on overflow (at roughly ±292 years).
     public as_nanoseconds(self): Int64 = self.secs * 1_000_000_000 + self.nanos;
 
-    /// 转换为微秒总数（向零截断）
+    /// Converts to a total in microseconds, truncating toward zero.
     public as_microseconds(self): Int64 = {
         let base = self.secs * 1_000_000 + self.nanos / 1_000;
-        // 向零截断：secs 非负时逐字段拼接即向零；secs 为负且纳秒位有余数
-        // 时要向 +∞ 收一步——向下取整会多截一个。
+        // Truncate toward zero: for nonnegative seconds, combining the fields
+        // already truncates correctly; for negative seconds with a nonzero
+        // nanosecond remainder, round one step toward +infinity, because
+        // flooring would truncate one extra unit.
         if self.secs < 0 and self.nanos % 1_000 != 0 then {
             return base + 1;
         };
         return base;
     };
 
-    /// 转换为毫秒总数（向零截断）
+    /// Converts to a total in milliseconds, truncating toward zero.
     public as_milliseconds(self): Int64 = {
         let base = self.secs * 1_000 + self.nanos / 1_000_000;
         if self.secs < 0 and self.nanos % 1_000_000 != 0 then {
@@ -58,18 +61,20 @@ given Duration {
         return base;
     };
 
-    /// 转换为秒数（向零截断）
+    /// Converts to seconds, truncating toward zero.
     public as_seconds(self): Int64 = if self.secs < 0 and self.nanos > 0 then self.secs + 1
     else self.secs;
 
-    /// 转换为分钟数（向零截断）
+    /// Converts to minutes, truncating toward zero.
     public as_minutes(self): Int64 = self.as_seconds() / 60;
 
-    /// 转换为小时数（向零截断）
+    /// Converts to hours, truncating toward zero.
     public as_hours(self): Int64 = self.as_seconds() / 3600;
 
-    /// 返回时长的绝对值。负值只由 secs 承担（-0.5s = (-1, 5e8)），取反时
-    /// 纳秒位向秒位借位；非负值原样返回。
+    /// Returns the absolute duration. The sign of a negative value is carried
+    /// only by `secs` (`-0.5s = (-1, 5e8)`), so negation borrows from the
+    /// seconds field into the nanoseconds field. Nonnegative values are
+    /// returned unchanged.
     public abs(self): Duration = {
         if self.secs >= 0 then {
             return self;
@@ -80,7 +85,7 @@ given Duration {
         return Duration(0 - self.secs - 1, 1_000_000_000 - self.nanos);
     };
 
-    /// 比率（Duration / Duration -> Float64）
+    /// Ratio (`Duration / Duration -> Float64`).
     public ratio(self, other: Duration): Float64 = {
         let a: Float64 = Float64(self.as_nanoseconds());
         let b: Float64 = Float64(other.as_nanoseconds());
@@ -98,7 +103,7 @@ given Duration: Default {
 /// `Eq` for `Duration`: compares seconds and nanoseconds.
 given Duration: Eq {
 
-    /// 相等比较
+    /// Equality comparison.
     public equals(self, other: Duration): Bool =
         self.secs == other.secs and self.nanos == other.nanos;
 };
@@ -106,8 +111,8 @@ given Duration: Eq {
 /// `Ord` for `Duration`: orders intervals by length.
 given Duration: Ord {
 
-    /// 三路比较
-    /// 返回: -1 (self < other), 0 (self == other), 1 (self > other)
+    /// Three-way comparison.
+    /// Returns -1 (`self < other`), 0 (`self == other`), or 1 (`self > other`).
     public compare(self, other: Duration): Int = {
         if self.secs < other.secs then {
             return -1;
@@ -134,17 +139,18 @@ given Duration: Hash {
 // Sleep API (__koral_nanosleep runtime)
 // ============================================================================
 
-// FFI 结构体：与 C timespec 布局对齐
+// FFI structure aligned with the C `timespec` layout.
 type foreign KoralTimespec(tv_sec: Int64, tv_nsec: Int64);
 
-// FFI 函数声明
-// Runtime 提供 __koral_nanosleep，避免与系统 nanosleep 冲突
+// FFI function declarations.
+// The runtime provides `__koral_nanosleep` to avoid conflicting with the
+// system `nanosleep`.
 let unsafe foreign __koral_nanosleep(
     req: *KoralTimespec,
     rem: *KoralTimespec,
 ): Int32;
 
-/// 休眠指定时间
+/// Sleeps for the specified duration.
 public let sleep(d: Duration): Result[Void] = {
     if d.secs < 0 or d.nanos < 0 then {
         panic("sleep: negative duration");

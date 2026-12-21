@@ -54,10 +54,12 @@ public type mutable DictIterator[K: Hash, V: Any](
 /// Building, querying, and mutating a dictionary.
 given[K: Hash, V: Any] Dict[K, V] {
 
-    /// 创建空表，`capacity` = 预留条目数（缺省 0 = 不分配桶数组，首次
-    /// insert 走 rehash 时再分配——编译器里每个 `Scope` 都带一张
-    /// `Dict[String, Type]`，大量是空的或只有一两项，为它们每次付 16 桶
-    /// alloc + 16 次清零不值得）。负数 panic。
+    /// Creates an empty table. `capacity` is the number of reserved entries
+    /// (default 0 = no bucket array is allocated until the first `insert`
+    /// triggers a rehash, since the compiler gives every `Scope` a
+    /// `Dict[String, Type]`, and many are empty or contain only one or two
+    /// entries, making a 16-bucket allocation plus 16 zeroed slots wasteful).
+    /// A negative value panics.
     public new(capacity: Int = 0): Self = unsafe {
         if capacity < 0 then {
             panic("Dict.new negative capacity");
@@ -66,7 +68,8 @@ given[K: Hash, V: Any] Dict[K, V] {
             return Dict[K, V](null, 0, 0, 0, 0, 0);
         };
         // Hash tables need extra space for efficiency (load factor ~0.5).
-        // 桶数规约成 2 的幂，这样 find_slot 能用掩码代替取模（取模是整数除法）。
+        // Round the bucket count up to a power of two so `find_slot` can use a
+        // mask instead of modulo (which is integer division).
         let requested = if capacity < 4 then 4 else capacity * 2;
         let mutable cap = 4;
         while cap < requested then {
@@ -79,9 +82,11 @@ given[K: Hash, V: Any] Dict[K, V] {
         return Dict[K, V](buckets, 0, cap, 0, 0, 0);
     };
 
-    /// 修改锁（同 `List` 的纪律）：回调与带用户代码的方法执行期间锁住，
-    /// 一切修改入口查锁 panic（预防式，panic 直接终止）。深度计数（嵌套
-    /// 合法）；非并发锁（Dict 非 sendable，线程内独占）。
+    /// Modification lock (following `List`'s discipline): held while callbacks
+    /// and methods containing user code run. Every modification entry point
+    /// checks the lock and defensively panics (panic terminates immediately).
+    /// The lock is depth-counted (nesting is valid) and is not a concurrency
+    /// lock (`Dict` is not sendable and is exclusively owned within a thread).
     private lock(self): Void = {
         self.lock_depth = self.lock_depth + 1;
     };
@@ -110,8 +115,10 @@ given[K: Hash, V: Any] Dict[K, V] {
     // The shared probe from std/hash_lookup.koral (the one probing algorithm
     // this container shares with Set/FrozenDict/FrozenSet).
     private find_slot(self, key: K): Option[Int] = {
-        // hash/eq 是用户代码（trait 实现）：探测期间持锁——回调里再改会
-        // 撞上修改入口的查锁 panic（深度计数嵌套合法；2026-12-04 补）。
+        // `hash`/`eq` are user code (trait implementations), so hold the lock
+        // during probing; a mutation from a callback then hits the lock-check
+        // panic at the modification entry point (depth counting permits
+        // nesting; added 2026-12-04).
         self.lock();
         defer self.unlock();
         let result = find_hash_slot(self.buckets, self.capacity, key);
@@ -120,15 +127,18 @@ given[K: Hash, V: Any] Dict[K, V] {
 
     private rehash(self): Void = self.rehash_for(self.size);
 
-    /// 以 `min_entries` 个条目为准重建（`reserve` 预留时传 `size + additional`）。
+    /// Rebuilds with capacity for `min_entries` (`reserve` passes
+    /// `size + additional`).
     private rehash_for(self, min_entries: Int): Void = unsafe {
         self.enter_transient();
         defer self.leave_transient();
         let old_cap = self.capacity;
         let old_buckets = self.buckets;
-        // 新容量只由存活条目决定（tombstone 不带进新表）：
-        // 负载保持 ≤ 0.5（size * 2 < new_cap），空表首次分配 16 桶；
-        // tombstone 主导触发时借此缩回合适容量（hashbrown 的 rebuild 规则）。
+        // The new capacity depends only on live entries (tombstones are not
+        // carried into the new table): keep the load factor at or below 0.5
+        // (`size * 2 < new_cap`), allocate 16 buckets for an initially empty
+        // table, and let a tombstone-dominated rebuild shrink back to a
+        // suitable capacity (hashbrown's rebuild rule).
         let mutable new_cap = 16;
         while min_entries * 2 >= new_cap then {
             new_cap = new_cap * 2;
@@ -147,8 +157,9 @@ given[K: Hash, V: Any] Dict[K, V] {
                 let moved = take_memory(old_buckets + i);
                 self.insert_internal(moved.key, moved.value);
             } else if old_tag == UInt(2) then {
-                // 已删除桶的 key/value 在 take 标记删除前已由 deinit_memory
-                // 释放；槽里的陈旧位绝不能再 drop 一次（双释放）。
+                // The deleted bucket's key/value were released by
+                // `deinit_memory` before `take` marked it deleted; never drop
+                // its stale slot bits again (double free).
             };
         };
         dealloc_memory(old_buckets);
@@ -175,7 +186,8 @@ given[K: Hash, V: Any] Dict[K, V] {
     };
 
     /// Grow capacity so the dict can hold `additional` more entries without
-    /// rehashing. Panics when `additional` is negative（容量族负值 panic）。
+    /// rehashing. Panics when `additional` is negative (capacity-family
+    /// operations panic on negative values).
     public reserve(self, additional: Int): Void = {
         if self.lock_depth != 0 then {
             panic_modified_during("reserve");
@@ -193,8 +205,8 @@ given[K: Hash, V: Any] Dict[K, V] {
     };
 
     /// Store `value` under `key`, replacing any entry already stored there.
-    /// Returns the displaced previous value (`None` when the key was absent)，
-    /// 与 Rust `HashMap::insert` 同形。
+    /// Returns the displaced previous value (`None` when the key was absent),
+    /// matching Rust's `HashMap::insert`.
     public insert(self, key: K, value: V): Option[V] = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("insert");
@@ -204,11 +216,15 @@ given[K: Hash, V: Any] Dict[K, V] {
         return self.insert_entry(key, value);
     };
 
-    /// 无查锁的插入芯：回调方法持锁期自改走这里（同 `List` 内部原语纪律）。
+    /// Insertion core without a lock check, used for self-mutation while a
+    /// callback method holds the lock (matching `List`'s internal-primitive
+    /// discipline).
     private insert_entry(self, key: K, value: V): Option[V] = unsafe {
-        // 两个触发条件：存活负载满了要扩容；tombstone 过半要重建（缩回
-        // 合适容量并清掉陈旧槽），否则删插交替会把表填满 Deleted 标签，
-        // 每次查找退化成全表探测且永不再 rehash。
+        // Two triggers apply: grow when the live load is full, or rebuild
+        // (shrinking to a suitable capacity and clearing stale slots) when
+        // more than half the table is tombstones. Otherwise, alternating
+        // deletion and insertion fills the table with `Deleted` tags, causing
+        // every lookup to degrade to a full-table probe with no rehash.
         if self.size * 2 >= self.capacity or self.deleted * 2 > self.capacity then {
             self.rehash();
         };
@@ -222,8 +238,11 @@ given[K: Hash, V: Any] Dict[K, V] {
                 let was_occupied = old_tag == UInt(1);
                 let mutable displaced = Option[V].None();
                 if was_occupied then {
-                    // 覆盖只换值、不动 key（key 保持桶里原实例——等值不同
-                    // 键不换身份）。旧值移出交给调用方，槽里在位换新。
+                    // Overwriting replaces only the value, not the key (the
+                    // key retains its original instance in the bucket;
+                    // distinct but equal keys do not replace its identity).
+                    // Move the old value out to the caller and replace the
+                    // slot's value in place.
                     displaced = Option[V].Some(
                         take_memory[V](&bucket_ptr.value as *mutable V),
                     );
@@ -231,7 +250,7 @@ given[K: Hash, V: Any] Dict[K, V] {
                 } else {
                     init_memory(bucket_ptr, HashBucket[K, V](UInt(1), key, value));
                     if old_tag == UInt(2) then {
-                        // 复用了一个 tombstone 槽：陈旧桶少一个。
+                        // Reused a tombstone slot: one fewer stale bucket.
                         self.deleted = self.deleted - 1;
                     };
                     self.size = self.size + 1;
@@ -260,7 +279,7 @@ given[K: Hash, V: Any] Dict[K, V] {
                     return false;
                 } else {
                     if bucket_ptr.tag == UInt(2) then {
-                        // 复用了一个 tombstone 槽：陈旧桶少一个。
+                        // Reused a tombstone slot: one fewer stale bucket.
                         self.deleted = self.deleted - 1;
                     };
                     init_memory(bucket_ptr, HashBucket[K, V](UInt(1), key, value));
@@ -322,7 +341,7 @@ given[K: Hash, V: Any] Dict[K, V] {
     };
 
     /// Insert `default` when `key` is absent, or replace the stored value
-    /// with `f(stored)` when present (`Counter` 表达力：
+    /// with `f(stored)` when present (for `Counter` expressiveness:
     /// `counts.update_or_insert(k, 1, (v) => v + 1)`). Read the new value
     /// back with `get` when it is needed.
     public update_or_insert(self, key: K, default: V, f: (V) -> V): Void = {
@@ -384,7 +403,9 @@ given[K: Hash, V: Any] Dict[K, V] {
         if self.lock_depth != 0 then {
             panic_modified_during("clear");
         };
-        // 弃值段是用户代码（drop）：持锁执行（回调里再改会被查锁拦下）。
+        // The value-discarding phase is user code (`drop`), so it runs while
+        // the lock is held; further mutation from the callback is blocked by
+        // the lock check.
         self.lock();
         defer self.unlock();
         self.enter_transient();
@@ -459,13 +480,15 @@ given[K: Hash, V: Any] Dict[K, V] {
             .Some(i) then i,
         };
         let bucket_ptr = self.buckets + final_idx;
-        // `find_slot` 的 Some 可能只是「可插入的空槽」提示：缺失键与
-        // `__index_get` 同款 panic，绝不能把空槽当条目写（那会 deinit
-        // 未初始化内存并写坏账目）。
+        // `find_slot`'s `Some` may only indicate an "insertable empty slot":
+        // panic for a missing key exactly as `__index_get` does. Never treat
+        // the empty slot as an entry, since that would `deinit` uninitialized
+        // memory and corrupt the accounting.
         if bucket_ptr.tag != UInt(1) then {
             panic_dict_key_not_found("subscript set", self.count());
         };
-        // 覆盖写的弃旧段是用户代码（drop）：持锁执行（2026-12-04 补）。
+        // The old-value destruction involved in an overwrite is user code
+        // (`drop`), so it runs while the lock is held (added 2026-12-04).
         self.lock();
         defer self.unlock();
         self.enter_transient();
@@ -474,8 +497,10 @@ given[K: Hash, V: Any] Dict[K, V] {
         init_memory(bucket_ptr, HashBucket[K, V](UInt(1), key, value));
     };
 
-    /// 内置下标 `d[key]` 的内部操作：返回桶内 value 字段的槽位指针。读写
-    /// 直接作用于槽位；缺失键 panic 与 `__index_get` 一致。
+    /// Internal operation for the built-in subscript `d[key]`: returns the
+    /// slot pointer for the bucket's `value` field. Reads and writes act
+    /// directly on that slot; a missing key panics exactly as `__index_get`
+    /// does.
     private __index_slot(self, key: K): *mutable V = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("__index_slot");
@@ -488,7 +513,8 @@ given[K: Hash, V: Any] Dict[K, V] {
             .Some(i) then i,
         };
         let bucket_ptr = self.buckets + final_idx;
-        // 同 `__index_set`：空槽提示不是条目，缺失键 panic。
+        // As in `__index_set`, an empty-slot hint is not an entry; panic for a
+        // missing key.
         if bucket_ptr.tag != UInt(1) then {
             panic_dict_key_not_found("subscript", self.count());
         };
@@ -833,7 +859,8 @@ given[K: Hash, V: Any] Dict[K, V] {
         self.lock();
         defer self.unlock();
         let len = self.size;
-        // 负载保持 ≤ 0.5（len * 2 < capacity），空快照不分配桶数组。
+        // Keep the load factor at or below 0.5 (`len * 2 < capacity`); an
+        // empty snapshot does not allocate a bucket array.
         let mutable capacity = 0;
         if len > 0 then {
             capacity = 4;
@@ -904,7 +931,8 @@ protected let build_frozen_dict[K: Hash, V: Any](
     values: *mutable V,
     len: Int,
 ): FrozenDict[K, V] = unsafe {
-    // 负载保持 ≤ 0.5（len * 2 < capacity），空快照不分配桶数组。
+    // Keep the load factor at or below 0.5 (`len * 2 < capacity`); an empty
+    // snapshot does not allocate a bucket array.
     let mutable capacity = 0;
     if len > 0 then {
         capacity = 4;

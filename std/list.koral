@@ -10,18 +10,25 @@
 /// A growable ordered sequence of `T` in one contiguous buffer. Elements are
 /// stored by handle, so `type mutable` values stay shared with their source.
 ///
-/// 存储是统一存储块（slice-design）：`block` 是 `Block[T]`
-/// （`[Control | len | cap | transient_depth | 元素区]`，元素区内联）；
-/// `lock_depth` 是修改锁（借出/回调期间的修改
-/// 入口查锁 panic）。元素释放由块的 RC-0 统一做（Block 的 Drop），List 本体
-/// 无需析构——清理 = 合成字段释放。空列表持 immortal 空块，零分配。
+/// Storage uses the unified storage block (slice design): `block` is a
+/// `Block[T]` (`[Control | len | cap | transient_depth | elements]`, with the
+/// elements inlined). `lock_depth` is the modification lock: modification
+/// entry points check it and panic while a borrow or callback is active.
+/// Element destruction is handled by the block's RC-0 transition (`Block`'s
+/// drop), so `List` itself needs no destructor; cleanup is synthesized field
+/// release. Empty lists hold the immortal empty block and allocate nothing.
 ///
-/// `len` 是热计数（盒侧，grow 不变槽），与块头 len **恒等**：每个修改点
-/// 写两份——先块头镜像（析构契约：Block 的 Drop 按块头 len 走查元素），
-/// 盒 len **最后写**。为什么两份：块头 len 的装载地址经块句柄间接，grow
-/// 换块即循环变址，热循环的 store→load 转发链断掉、每迭代重装（实测
-/// ~2×）；基线平铺布局能携带 len 正因该槽 grow 不碰。镜像与热计数同为
-/// Int 存、may-alias 保序——盒存收口转发链，镜像留在链外。
+/// `len` is the hot count (on the list box, in a slot unaffected by `grow`)
+/// and is **identical** to the block-header length. Every mutation writes both:
+/// first the block-header mirror (the destruction contract: `Block`'s drop
+/// uses the header length to visit elements), then the box length **last**.
+/// The duplication avoids indirection through the block handle for the hot
+/// load; a `grow` replaces that handle and changes the loop-carried address,
+/// breaking the store-to-load forwarding chain and forcing a reload on every
+/// iteration (measured at roughly 2x). The flat baseline can carry `len`
+/// because growth leaves that slot untouched. The mirror and hot count are
+/// both stored as `Int`, with may-alias ordering: the box store closes the
+/// forwarding chain while the mirror remains outside it.
 public type mutable List[T: Any](
     protected mutable block: Block[T],
     protected mutable lock_depth: Int,
@@ -60,10 +67,12 @@ private let panic_list_slice(start: Int, count: Int, len: Int): Never = {
 /// Construction, mutation, and query operations on `List[T]`.
 given[T: Any] List[T] {
 
-    /// 创建空列表，`capacity` = 预留元素数（缺省 0 = 不分配缓冲区，首次
-    /// push 时再分配——编译器里有大量建完就丢（或一直为空）的临时列表，
-    /// 例如每个 `Scope` 的 `entry_list` / `local_entry_list`，为它们每次都
-    /// 付一次 alloc 不值得）。负数 panic。
+    /// Creates an empty list. `capacity` is the number of reserved elements
+    /// (default 0 = no buffer is allocated until the first `push`, since the
+    /// compiler creates many temporary lists that are immediately discarded
+    /// or remain empty, such as each `Scope`'s `entry_list` and
+    /// `local_entry_list`; allocating for each is not worthwhile). A negative
+    /// value panics.
     public new(capacity: Int = 0): Self = {
         if capacity < 0 then {
             panic("List.new negative capacity");
@@ -79,12 +88,16 @@ given[T: Any] List[T] {
     public count(self): Int = self.len;
 
     // ==================================================================
-    // 修改锁与借出（slice-design §修改锁 / §借出）
+    // Modification lock and borrowing (slice design, sections "Modification
+    // lock" / "Borrowing")
     // ==================================================================
 
-    /// 修改锁：借出闭包与带用户代码的方法执行期间锁住，一切修改入口查锁
-    /// panic（预防式，panic 直接终止——无展开、无复位义务）。深度计数（嵌套
-    /// 合法）；非并发锁（List 非 sendable，线程内独占）。
+    /// Modification lock: held while a borrowing closure or a method containing
+    /// user code runs. Every modification entry point checks it and
+    /// defensively panics (panic terminates immediately, so no unwinding or
+    /// reset is required). The lock is depth-counted (nesting is valid) and is
+    /// not a concurrency lock (`List` is not sendable and is exclusively owned
+    /// within a thread).
     private lock(self): Void = {
         self.lock_depth = self.lock_depth + 1;
     };
@@ -93,24 +106,34 @@ given[T: Any] List[T] {
         self.lock_depth = self.lock_depth - 1;
     };
 
-    /// 修改入口的锁检查。锁着时任何经 list（含别名）的修改都拒绝——含
-    /// 下标写与 `into_*` 消费转移。panic 锚点 = 肇事修改调用点。
+    /// Lock check at modification entry points. While locked, every
+    /// modification through the list, including aliases, is rejected; this
+    /// includes subscript writes and consuming `into_*` transfers. The panic
+    /// is anchored at the offending modification call site.
 
-    /// 借出（slice-design）：把可变窗口借给闭包——作用域内活视图，闭包全程
-    /// 持锁（经 list 的修改入口立刻 panic），闭包结束查逃逸：块 RC 必须回到
-    /// 入口值（**窗口建立后**读的那份，含窗自己的一份）。拷贝、`s[a..<b]`
-    /// 派生窗、存入容器、闭包捕获都 retain 块——打在块上抓全。嵌套借出组合
-    /// 成立。窗写 `s[i] = v` 是借出的授权通道，不经锁（切片无锁，自保靠
-    /// 保留形与修改纪律）。
+    /// Borrowing (slice design): lends a mutable window to a closure as a view
+    /// live only within that scope. The lock remains held for the closure
+    /// (modification entry points through the list panic immediately). On
+    /// closure exit, escape is checked: the block RC must return to its entry
+    /// value, read **after the window is created** and including the window's
+    /// own reference. Copies, derived windows such as `s[a..<b]`, insertion
+    /// into containers, and closure capture all retain the block, so the
+    /// check catches them all. Nested borrows compose. Window writes
+    /// `s[i] = v` are the authorized borrowing channel and do not acquire the
+    /// lock; slices are lock-free and rely on their retention shape and
+    /// mutation discipline.
     public borrow_slice[U: Any](self, fn: ([]mutable T) -> U): U = {
         self.block.check_readable("borrow_slice");
-        // self 保留跨调用：锁释放与逃逸检查要读 owner，闭包放走外部引用
-        // 不得带走它（borrowed-self 不覆盖此方法）。
+        // Retain `self` across the call: unlocking and the escape check must
+        // read the owner, so releasing an external reference from the closure
+        // must not take it away (`borrowed-self` does not cover this method).
         let keep = self;
         self.lock();
         defer self.unlock();
-        // 入口读在建窗**前**、窗口死于内层块尾、检查在块后——RC 账目按词法
-        // 闭合（窗口自身的 +1 与调用期瞬态都已清场，只剩逃逸物计数）。
+        // Read the entry count **before** creating the window. The window dies
+        // at the end of the inner block and the check runs after that block,
+        // so the RC accounting closes lexically: the window's +1 and call
+        // temporaries are gone, leaving only escaping references.
         let entry_rc = block_strong_count(self.block);
         let result = {
             let window = MutSlice[T](self.block, 0, self.len);
@@ -124,14 +147,15 @@ given[T: Any] List[T] {
         return result;
     };
 
-    /// 消费转移（slice-design）：整块转成可写切片，self 置空（掏空先于转移）。
-    /// owner 消灭后结构修改永不可能，窗口可逃逸、可长持——这是创建可变切片
-    /// 的常规手段。
+    /// Consuming transfer (slice design): turns the whole block into a
+    /// writable slice and clears `self` (empty before transfer). Once the
+    /// owner is gone, structural mutation is impossible, so the window may
+    /// escape and live long; this is the normal way to create a mutable slice.
     public into_slice(self): []mutable T = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("into_slice");
         };
-        // 移出式交接（同 into_frozen_list）：零 retain。
+        // Move-based handoff (as in `into_frozen_list`): zero retain.
         let block = take_memory[Block[T]](&self.block as *mutable Block[T]);
         let len = block.len;
         init_memory[Block[T]](&self.block as *mutable Block[T], empty_block[T]());
@@ -140,7 +164,8 @@ given[T: Any] List[T] {
     };
 
     /// Grow capacity so the list can hold `additional` more elements without reallocating.
-    /// Panics when `additional` is negative（容量族负值 panic）。
+    /// Panics when `additional` is negative (capacity-family operations panic
+    /// on negative values).
     public reserve(self, additional: Int): Void = {
         if self.lock_depth != 0 then {
             panic_modified_during("reserve");
@@ -161,7 +186,8 @@ given[T: Any] List[T] {
     /// inlined, it fattens `push` past the C inliner's threshold and every
     /// element then pays a call (measured 11ms vs 2ms on 5M pushes).
     private grow_to(self, min_capacity: Int): Void = unsafe {
-        // 从 0 起步时先要一块够用的容量，避免 1,2,3… 逐个翻倍。
+        // When starting from zero, allocate useful capacity immediately
+        // instead of doubling through 1, 2, 3, and so on.
         let mutable new_cap = if self.block.cap == 0 then 8
         else self.block.cap * 2;
         if new_cap < min_capacity then {
@@ -169,11 +195,15 @@ given[T: Any] List[T] {
         };
         let new_block = alloc_block[T](new_cap);
         let old = self.block;
-        // 热计数（盒 len）是权威——块头是镜像，恒等同步。
+        // The hot count (the box's `len`) is authoritative; the block header
+        // is an identically synchronized mirror.
         let old_len = self.len;
-        // 换块账目（slice-design §修改纪律）：元素句柄按位搬移（不动 RC），
-        // 旧块 len 归零防其 RC-0 再析构搬走的元素。`old_len != 0` 即哨兵跳写
-        // ——immortal 空块 len 本来就是 0，不写（常量可落只读段）。
+        // Block-replacement accounting (slice design, "Mutation discipline"):
+        // move element handles bitwise without touching RC, then zero the old
+        // block's length so its RC-0 transition does not destroy the moved
+        // elements. `old_len != 0` is the sentinel guard: the immortal empty
+        // block's length is already zero, so do not write it (the constant may
+        // live in a read-only segment).
         if old_len > 0 then {
             move_memory(new_block.borrow_ptr(), old.borrow_ptr(), UInt(old_len));
         };
@@ -185,9 +215,12 @@ given[T: Any] List[T] {
     };
 
     /// Append `value` at the end of the list (amortized O(1)), without consuming the caller's value.
-    /// `len` 装载**先于锁检查**：装载落在锁分支之后（非循环头块）时，热循环
-    /// 的 store→load 转发链不成立、每迭代重装（实测 ~2×）；锁门的是修改，
-    /// 读计数不是修改，前置无副作用。热字段读一次，增长路径再重读。
+    /// Load `len` **before** checking the lock. If the load falls after the
+    /// lock branch (not in the loop-head block), the hot loop loses its
+    /// store-to-load forwarding chain and reloads on every iteration
+    /// (measured at roughly 2x). The lock guards mutation; reading the count
+    /// is not mutation and the earlier read has no side effect. Read the hot
+    /// field once and reload it only on the growth path.
     public push(self, value: T): Void = {
         let len = self.len;
         if self.lock_depth != 0 then {
@@ -202,11 +235,14 @@ given[T: Any] List[T] {
             cap = self.block.cap;
         };
         unsafe { init_memory(source + len, value) };
-        // 块头先镜像（析构契约）、盒 len 后写（收口转发链，顺序不可换）。
-        // 写回走元素基址反推的块头指针（payload = borrow_ptr() - 24）：字段赋值
-        // 形会把块句柄物化成保留副本（每 push 一对 retain/release，且不透明的
-        // copy 调用会打断后续装载的别名分析），Ref 形零 RC 流量。
-        // 布局契约见 Block.borrow_ptr()。
+        // Mirror into the block header first (destruction contract), then
+        // write the box length to close the forwarding chain; this order is
+        // mandatory. Derive the block-header pointer from the element base
+        // (`payload = borrow_ptr() - 24`): field-assignment form materializes
+        // the block handle as a retained copy (one retain/release pair per
+        // push, and the opaque copy call disrupts alias analysis for later
+        // loads). The reference form has zero RC traffic. See
+        // `Block.borrow_ptr()` for the layout contract.
         unsafe {
             init_memory(
                 ((source as *mutable UInt8) - 24) as *mutable Int,
@@ -216,11 +252,14 @@ given[T: Any] List[T] {
         self.len = next;
     };
 
-    /// Append the region of `other` picked by `span`。强制位置区间参（无默认、
-    /// 无标签）：整表 `push_list(ys, ...)`、部分 `push_list(ys, 1..<3)`——一次
-    /// 拷贝，成本在调用点显式可见（Rust `extend_from_within` 同形；`other
-    /// .sublist(a..<b)` 再 push 的双拷贝形因又长又冗余而自绝）。窗源追加走
-    /// `push_slice`（窗自带区间，`s[a..<b]` 免费折叠）。
+    /// Append the region of `other` selected by `span`. The positional range
+    /// argument is required (no default and no label): the whole list uses
+    /// `push_list(ys, ...)`, while a part uses `push_list(ys, 1..<3)`. This is
+    /// one copy with the cost explicit at the call site (analogous to Rust's
+    /// `extend_from_within`; `other.sublist(a..<b)` followed by `push` is
+    /// rejected as a needlessly long and redundant double copy). For a window
+    /// source, use `push_slice` (the window carries its range, and `s[a..<b]`
+    /// folds for free).
     public push_list(self, other: List[T], span: Range[Int]): Void = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("push_list");
@@ -242,14 +281,16 @@ given[T: Any] List[T] {
             init_memory(source + len, v);
             len = len + 1;
         };
-        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        // Write the mirror first and the box count second to close the
+        // forwarding chain (see the `payload` note).
         init_memory(&self.block.len as *mutable Int, len);
         self.len = len;
     };
 
-    /// Append every element of the `other` window（`[]mutable T` 隐式收窄到
-    /// `[]T`）。从窗追加的唯一原语：任何 owner 的窗通吃，零中间拷贝；部分
-    /// 追加先 `s[a..<b]` 切窗。
+    /// Append every element of the `other` window (`[]mutable T` implicitly
+    /// narrows to `[]T`). This is the sole primitive for appending from a
+    /// window: it accepts a window from any owner with no intermediate copy;
+    /// select a partial range first with `s[a..<b]`.
     public push_slice(self, other: []T): Void = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("push_slice");
@@ -266,7 +307,8 @@ given[T: Any] List[T] {
             init_memory(source + len, v);
             len = len + 1;
         };
-        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        // Write the mirror first and the box count second to close the
+        // forwarding chain (see the `payload` note).
         init_memory(&self.block.len as *mutable Int, len);
         self.len = len;
     };
@@ -281,7 +323,8 @@ given[T: Any] List[T] {
             return Option[T].None();
         };
         let len = self.len - 1;
-        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        // Write the mirror first and the box count second to close the
+        // forwarding chain (see the `payload` note).
         unsafe {
             init_memory(&self.block.len as *mutable Int, len);
         };
@@ -316,8 +359,9 @@ given[T: Any] List[T] {
 
     /// Insert the region of `other` picked by `span` at `index`, shifting
     /// later elements right. O(n). Panics when `index > count`; `other` may
-    /// be `self`。强制位置区间参（`insert_list_at(1, ys, ...)` /
-    /// `insert_list_at(1, ys, 2..<4)`，一次拷贝）。窗源插入走 `insert_slice_at`。
+    /// be `self`. The positional range argument is required
+    /// (`insert_list_at(1, ys, ...)` / `insert_list_at(1, ys, 2..<4)`), with
+    /// one copy. Insert from a window with `insert_slice_at`.
     public insert_list_at(self, index: Int, other: List[T], span: Range[Int]): Void = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("insert_list_at");
@@ -358,15 +402,17 @@ given[T: Any] List[T] {
             init_memory(self.block.borrow_ptr() + w, popped);
         };
         let next = self.len + other_len;
-        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        // Write the mirror first and the box count second to close the
+        // forwarding chain (see the `payload` note).
         init_memory(&self.block.len as *mutable Int, next);
         self.len = next;
     };
 
-    /// Insert every element of the `other` window（`[]mutable T` 隐式收窄）at
-    /// `index`, shifting later elements right. O(n). Panics when `index > count`。
-    /// 从窗插入的唯一原语：任何 owner 的窗通吃，零中间拷贝；部分插入先
-    /// `s[a..<b]` 切窗。
+    /// Insert every element of the `other` window (`[]mutable T` implicitly
+    /// narrows) at `index`, shifting later elements right. O(n). Panics when
+    /// `index > count`. This is the sole primitive for insertion from a
+    /// window: it accepts a window from any owner with no intermediate copy;
+    /// select a partial range first with `s[a..<b]`.
     public insert_slice_at(self, index: Int, other: []T): Void = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("insert_slice_at");
@@ -403,7 +449,8 @@ given[T: Any] List[T] {
             init_memory(self.block.borrow_ptr() + w, popped);
         };
         let next = self.len + other_len;
-        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        // Write the mirror first and the box count second to close the
+        // forwarding chain (see the `payload` note).
         init_memory(&self.block.len as *mutable Int, next);
         self.len = next;
     };
@@ -429,7 +476,8 @@ given[T: Any] List[T] {
         };
         init_memory(self.block.borrow_ptr() + index, value);
         let next = self.len + 1;
-        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        // Write the mirror first and the box count second to close the
+        // forwarding chain (see the `payload` note).
         init_memory(&self.block.len as *mutable Int, next);
         self.len = next;
     };
@@ -464,7 +512,8 @@ given[T: Any] List[T] {
             i = i + 1;
         };
         let next = self.len - 1;
-        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        // Write the mirror first and the box count second to close the
+        // forwarding chain (see the `payload` note).
         init_memory(&self.block.len as *mutable Int, next);
         self.len = next;
         return value;
@@ -495,8 +544,10 @@ given[T: Any] List[T] {
         if key < 0 or key >= self.len then {
             panic_list_index(key, self.len);
         };
-        // 覆盖写的弃旧段是用户代码（drop）：持锁执行；裸赋值会把旧值的
-        // 释放漏掉（2026-12-04 补弃旧）。
+        // The old-value destruction involved in an overwrite is user code
+        // (`drop`), so it runs while the lock is held. Plain assignment would
+        // omit release of the old value (old-value destruction added
+        // 2026-12-04).
         self.lock();
         defer self.unlock();
         self.block.enter_transient();
@@ -511,9 +562,11 @@ given[T: Any] List[T] {
         init_memory(slot, value);
     };
 
-    /// 内置下标 `xs[i]` 的内部操作：返回元素槽位指针。读写直接作用于槽位
-    /// （成员访问语义），不再把元素按值拷进拷出；retain/release 由槽位的
-    /// 读写按既有规则处理。越界 panic 与 `__index_get` 一致。
+    /// Internal operation for the built-in subscript `xs[i]`: returns the
+    /// element slot pointer. Reads and writes act directly on the slot (member
+    /// access semantics) rather than copying the element value in and out;
+    /// slot reads and writes handle retain/release under the existing rules.
+    /// An out-of-bounds access panics exactly as `__index_get` does.
     private __index_slot(self, key: Int): *mutable T = {
         if self.lock_depth != 0 then {
             panic_modified_during("__index_slot");
@@ -526,8 +579,9 @@ given[T: Any] List[T] {
         if key < 0 or key >= self.len then {
             panic_list_index(key, self.len);
         };
-        // 地址算术内联（不调 elements()）：槽装载消去的纯度判定要看见
-        // 纯指针形，方法调用会拒掉消去（w11 rc pin 守此）。
+        // Inline the address arithmetic rather than calling `elements()`:
+        // slot-load elimination must see the pure pointer expression, and a
+        // method call blocks that elimination (guarded by the w11 RC pin).
         return unsafe { ((&self.block.len as *mutable UInt8 + 24) as *mutable T) + key };
     };
 
@@ -545,11 +599,15 @@ given[T: Any] List[T] {
     /// Whether the list has no elements.
     public is_empty(self): Bool = self.len == 0;
 
-    /// Remove every element. 保留容量块（用户裁决 2026-12-01）：先摘头（析构
-    /// 契约——Block 的 Drop 按块头 len 走查元素，头先归零则重入析构见不到
-    /// 槽位），再**持锁**原位析构元素——Drop 钩子重入任何修改入口（含 clear
-    /// 自己、含别名）都撞锁 panic，取代旧「放块形」的换块防重入。块与容量
-    /// 原地保留，len 归零后复用无需再分配。
+    /// Remove every element. Preserve the capacity block (user decision
+    /// 2026-12-01): first zero the length (the destruction contract:
+    /// `Block`'s drop visits elements using the header length, and zeroing it
+    /// first makes slots invisible to a reentrant destructor), then destroy
+    /// elements in place **while locked**. If a `Drop` hook reenters any
+    /// modification entry point, including `clear` itself or an alias, it
+    /// hits the lock panic. This replaces the former "release block" approach
+    /// to reentrancy protection. The block and capacity stay in place, and
+    /// after `len` becomes zero they can be reused without another allocation.
     public clear(self): Void = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("clear");
@@ -563,7 +621,7 @@ given[T: Any] List[T] {
         defer self.block.leave_transient();
         let elems = self.block.borrow_ptr();
         for i in 0..<n then {
-            // 原位析构（同 retain 的槽位纪律）。
+            // Destroy in place (the same slot discipline as `retain`).
             deinit_memory(elems + i);
         };
     };
@@ -686,7 +744,8 @@ given[T: Any] List[T] {
             };
             read += 1;
         };
-        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        // Write the mirror first and the box count second to close the
+        // forwarding chain (see the `payload` note).
         init_memory(&self.block.len as *mutable Int, write);
         self.len = write;
     };
@@ -737,8 +796,9 @@ given[T: Any] List[T] {
 
     /// Sort in place by the comparator `cmp`: negative when the first element
     /// goes first, positive when the second does, zero for ties. Stable: equal
-    /// elements keep their relative order. (`sort_with` 用比较器；`sort_by`
-    /// 取键——介词分工，编译期按 lambda 形状互斥。)
+    /// elements keep their relative order. (`sort_with` uses a comparator;
+    /// `sort_by` extracts a key; the verb distinction makes the overloads
+    /// mutually exclusive at compile time according to lambda shape.)
     public sort_with(self, cmp: (T, T) -> Int): Void = {
         if self.lock_depth != 0 then {
             panic_modified_during("sort_with");
@@ -811,7 +871,8 @@ given[T: Any] List[T] {
     /// Exchange the elements at `a` and `b`. RC-neutral (two takes, two
     /// inits). A self-swap is a no-op -- taking one slot twice would read its
     /// own vacancy. Panics when either index is out of bounds.
-    /// 元素搬运不需要 `Ord`——任何元素型都可交换。
+    /// Moving elements does not require `Ord`; any element type can be
+    /// swapped.
     public swap_at(self, a: Int, b: Int): Void = {
         if self.lock_depth != 0 then {
             panic_modified_during("swap_at");
@@ -1105,18 +1166,21 @@ given[T: Eq] List[T] {
             };
             read += 1;
         };
-        // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+        // Write the mirror first and the box count second to close the
+        // forwarding chain (see the `payload` note).
         init_memory(&self.block.len as *mutable Int, write);
         self.len = write;
     };
 };
 
-/// 包内 owner 构建器：定长 `List[UInt8]`（字节出口构建器 `to_list`/
-/// `into_bytes`/`decode_hex` 与内部 owner 字段的底座）。公开暂存面走
-/// 工厂窗（`make_bytes`/`make_uninitialized_bytes`）。
+/// Package-internal owner builder for a fixed-size `List[UInt8]`, underlying
+/// the byte-export builders `to_list`/`into_bytes`/`decode_hex` and internal
+/// owner fields. Public scratch storage uses factory windows
+/// (`make_bytes`/`make_uninitialized_bytes`).
 protected let make_byte_list(count: Int): List[UInt8] = {
     let mutable bytes = List[UInt8].new(capacity = count);
-    // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+    // Write the mirror first and the box count second to close the
+    // forwarding chain (see the `payload` note).
     unsafe {
         init_memory(&bytes.block.len as *mutable Int, count);
     };
@@ -1124,10 +1188,12 @@ protected let make_byte_list(count: Int): List[UInt8] = {
     return bytes;
 };
 
-/// A `count`-byte window of zeros（工厂窗：`[]mutable UInt8` 无主窗，出生
-/// 即属调用方——读/写暂存的常形，`read(into = chunk)` 直传无需借出闭包；
-/// 来源可追溯性同 `into_slice`：出生点即来源）。定长不可增长；要可增长
-/// owner 用 `List[UInt8]`。
+/// A `count`-byte window of zeros (a factory window: unowned
+/// `[]mutable UInt8` that belongs to the caller at creation; this is the
+/// normal read/write scratch form, so `read(into = chunk)` can pass it
+/// directly without a borrowing closure). Source traceability matches
+/// `into_slice`: the creation site is the source. The window has fixed length
+/// and cannot grow; use a `List[UInt8]` owner when growth is required.
 public let make_bytes(count: Int): []mutable UInt8 = {
     let bytes = make_byte_list(count);
     if count == 0 then {
@@ -1141,9 +1207,10 @@ public let make_bytes(count: Int): []mutable UInt8 = {
 };
 
 /// A `count`-byte window of uninitialized bytes, meant for buffers that are
-/// filled before being read（自建 I/O 缓冲的外部库同用）。
-/// 调用契约（`let unsafe`）：每个字节在读取前必须先写入——未初始化内存
-/// 读出的值不可观测地任意。
+/// filled before being read (also used by external libraries that build their
+/// own I/O buffers).
+/// Calling contract (`let unsafe`): every byte must be written before it is
+/// read; a value read from uninitialized memory is unpredictably arbitrary.
 public let unsafe make_uninitialized_bytes(count: Int): []mutable UInt8 = {
     return unsafe { make_byte_list(count).into_slice() };
 };
@@ -1159,7 +1226,8 @@ protected let push_byte_slice(target: List[UInt8], ptr: *UInt8, count: Int): Voi
     target.reserve(count);
     unsafe { copy_memory(target.block.borrow_ptr() + target.len, ptr, UInt(count)) };
     let next = target.len + count;
-    // 镜像先、盒计数后写（转发链收口，见 payload 注）。
+    // Write the mirror first and the box count second to close the
+    // forwarding chain (see the `payload` note).
     unsafe {
         init_memory(&target.block.len as *mutable Int, next);
     };
@@ -1846,8 +1914,10 @@ given[T: Ord] List[T] {
 /// with their source). The `mutable` form is where the owned buffer's
 /// destructor lives (user destructors are `type mutable` only); the snapshot
 /// itself is immutable after construction.
-/// 存储是统一存储块（slice-design）：快照是写死块（构造期写完永不再写），
-/// 元素释放由块的 RC-0 统一做。
+/// Storage uses the unified storage block (slice design): the snapshot is an
+/// immutable-after-write block (fully written during construction and never
+/// modified again), and element destruction is handled by the block's RC-0
+/// transition.
 public type unsafe sendable mutable FrozenList[T: Any](protected block: Block[T]);
 
 /// A one-shot cursor that walks a `FrozenList[T]` from index 0 to the end.
@@ -1856,7 +1926,8 @@ public type mutable FrozenListIterator[T: Any](source: FrozenList[T], mutable in
 /// Read-only access over a `FrozenList[T]`.
 given[T: Any] FrozenList[T] {
 
-    /// 只读切片窗口（slice-design）：`[]T`，零拷贝（写死块生而不可变）。
+    /// Read-only slice window (slice design): `[]T`, zero-copy over an
+    /// immutable-after-write block.
     public as_slice(self): []T = {
         return Slice[T](self.block, 0, self.block.len);
     };
@@ -2050,13 +2121,15 @@ given[T: Any] List[T] {
     /// retained. The list is left empty and reusable. Where `to_frozen_list`
     /// copies a snapshot out, `into_frozen` hands the storage over; the
     /// elements die when the frozen snapshot dies.
-    /// 掏空先于转移（slice-design §修改纪律）：先换 immortal 空块，再交块。
+    /// Empty before transfer (slice design, "Mutation discipline"): install
+    /// the immortal empty block first, then hand off the block.
     public into_frozen_list(self): FrozenList[T] = unsafe {
         if self.lock_depth != 0 then {
             panic_modified_during("into_frozen_list");
         };
-        // 存储移交（slice-design §修改纪律）：块句柄按移出交接——零 retain
-        // 零拷贝（rc counter pin 的 w7 守此：hand-off, not a copy）。
+        // Storage handoff (slice design, "Mutation discipline"): transfer the
+        // block handle by moving it, with zero retain and zero copy (the w7
+        // RC-counter pin guards this as hand-off, not a copy).
         let block = take_memory[Block[T]](&self.block as *mutable Block[T]);
         init_memory[Block[T]](&self.block as *mutable Block[T], empty_block[T]());
         self.len = 0;

@@ -46,15 +46,18 @@ let bucket_set_tag[K: Any, V: Any](
 /// two (or 0 for a table with no buckets). Frozen tables are built once and
 /// never delete, so they contain no tombstones and the Deleted case simply
 /// never fires for them.
-// capacity 恒为 2 的幂，故 `& (capacity - 1)` 与 `% capacity` 等价，但省掉整数除法。
-// 槽位是位置（计数域 `Int`），散列是位域（`UInt`）：`h & mask` 把散列掩码成位置的
-// 那一行是两个域唯一的交汇点，之后的游走（`idx = (idx + 1) & mask`）全在 Int 里。
+// `capacity` is always a power of two, so `& (capacity - 1)` is equivalent to
+// `% capacity` without requiring integer division.
+// Slots are positions in the numeric domain `Int`, while hashes are bit domains
+// (`UInt`): the `h & mask` line is the sole crossing between these two domains;
+// subsequent probing (`idx = (idx + 1) & mask`) stays entirely in `Int`.
 let find_hash_slot[K: Hash, V: Any](
     buckets: *mutable HashBucket[K, V],
     capacity: Int,
     key: K,
 ): Option[Int] = unsafe {
-    // 尚未分配桶数组（空表）：没有可命中的槽位。
+    // The bucket array has not been allocated (empty table), so there is no
+    // slot to match.
     if capacity == 0 then {
         return Option[Int].None();
     };

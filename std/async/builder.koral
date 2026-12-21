@@ -28,16 +28,19 @@ public type mutable Task[T: sendable](
 /// and spawn it. The two constructors are the two kinds (2026-12-03 model):
 /// the closure type is the gate.
 given[T: sendable] Task[T] {
-    /// 并行任务：开一条**新 OS 线程**执行闭包（独占；与调用者真并行）。
-    /// 捕获必须 sendable（闭包跨线程执行）；线程亲和的值（GL/COM 类）在
-    /// 闭包**体内创建**。一条命令一条线程——海量轻任务用 Task.concurrent
-    /// 或库层池。
+    /// Parallel task: start a **new OS thread** to run the closure (dedicated;
+    /// truly parallel with the caller). Captures must be sendable because the
+    /// closure runs across threads; thread-affine values such as GL/COM objects
+    /// must be created **inside the closure body**. For many lightweight tasks,
+    /// use Task.concurrent or a library-level pool instead of one thread each.
     public parallel(f: sendable () -> T): Task[T] =
         Task[T](f, Option[String].None(), Option[Int].None(), true);
 
-    /// 并发任务：在**当前线程组**内新增一个执行体（与同组兄弟串行交错，
-    /// 并发不并行）。捕获可非 sendable，但组内共享的值不得离开线程组
-    /// （跨界照旧查 sendable）——同线程串行，组内共享免锁。
+    /// Concurrent task: add an execution unit in the **current thread group**
+    /// (interleaved serially with sibling units: concurrent, not parallel).
+    /// Captures need not be sendable, but values shared within the group must
+    /// not leave it (cross-boundary use still requires sendable), allowing
+    /// lock-free group-local sharing through same-thread serialization.
     public concurrent(f: () -> T): Task[T] =
         Task[T](f, Option[String].None(), Option[Int].None(), false);
 

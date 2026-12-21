@@ -17,6 +17,8 @@ private type TestCommand(
     debug: Bool,
     module: Option[String],
     filter: Option[String],
+    exact: Bool,
+    skips: List[String],
     list: Bool,
     verbose: Bool,
     isolate: Bool,
@@ -149,6 +151,8 @@ private let test_command_spec(): CliSpec[TestCommand] =
             Option[String].None(),
             Option[String].None(),
             false,
+            List[String].new(),
+            false,
             false,
             false,
         ),
@@ -160,6 +164,8 @@ private let test_command_spec(): CliSpec[TestCommand] =
                 command.debug,
                 command.module,
                 command.filter,
+                command.exact,
+                command.skips,
                 command.list,
                 command.verbose,
                 command.isolate,
@@ -173,6 +179,8 @@ private let test_command_spec(): CliSpec[TestCommand] =
                 true,
                 command.module,
                 command.filter,
+                command.exact,
+                command.skips,
                 command.list,
                 command.verbose,
                 command.isolate,
@@ -187,6 +195,8 @@ private let test_command_spec(): CliSpec[TestCommand] =
                 command.debug,
                 Option[String].Some(token),
                 command.filter,
+                command.exact,
+                command.skips,
                 command.list,
                 command.verbose,
                 command.isolate,
@@ -201,11 +211,50 @@ private let test_command_spec(): CliSpec[TestCommand] =
                 command.debug,
                 command.module,
                 Option[String].Some(token),
+                command.exact,
+                command.skips,
                 command.list,
                 command.verbose,
                 command.isolate,
             ),
         ),
+    ).flag(
+        "exact",
+        help = "Match --filter against the complete test name",
+        apply = (command) => Result[TestCommand].Ok(
+            TestCommand(
+                command.release,
+                command.debug,
+                command.module,
+                command.filter,
+                true,
+                command.skips,
+                command.list,
+                command.verbose,
+                command.isolate,
+            ),
+        ),
+    ).option_config(
+        CliOptionConfig.new("skip").with_help(
+            "Exclude tests whose full name contains this text",
+        ).with_repeatable(),
+        apply = (command, token) => {
+            let skips = command.skips.clone();
+            skips.push(token);
+            return Result[TestCommand].Ok(
+                TestCommand(
+                    command.release,
+                    command.debug,
+                    command.module,
+                    command.filter,
+                    command.exact,
+                    skips,
+                    command.list,
+                    command.verbose,
+                    command.isolate,
+                ),
+            );
+        },
     ).flag(
         "list",
         help = "List discovered tests without running them",
@@ -215,6 +264,8 @@ private let test_command_spec(): CliSpec[TestCommand] =
                 command.debug,
                 command.module,
                 command.filter,
+                command.exact,
+                command.skips,
                 true,
                 command.verbose,
                 command.isolate,
@@ -229,6 +280,8 @@ private let test_command_spec(): CliSpec[TestCommand] =
                 command.debug,
                 command.module,
                 command.filter,
+                command.exact,
+                command.skips,
                 command.list,
                 true,
                 command.isolate,
@@ -243,6 +296,8 @@ private let test_command_spec(): CliSpec[TestCommand] =
                 command.debug,
                 command.module,
                 command.filter,
+                command.exact,
+                command.skips,
                 command.list,
                 command.verbose,
                 true,
@@ -331,6 +386,12 @@ private let test_action(command: TestCommand): KoralAction = {
     let flags = build_flags(command.module, command.release, command.debug);
     if command.filter is .Some(value) then {
         flags.insert("--filter", value);
+    };
+    if command.exact then {
+        flags.insert("--exact", "");
+    };
+    if not command.skips.is_empty() then {
+        flags.insert("--skip", command.skips.join_to_string("\n"));
     };
     if command.list then {
         flags.insert("--list", "");

@@ -5,19 +5,25 @@ using "std/time" { DateTime };
 /// A level-filtering logger that snapshots structured fields.
 ///
 /// Logger is non-generic and holds a sendable LogSink trait object. Filtering
-/// precedes UTC timestamp creation and field snapshotting. This P1 API provides
-/// no global or TaskLocal logger, async sink or queue, text sink, or scope.
+/// precedes UTC timestamp creation and field snapshotting. `with_group` nests
+/// event fields without introducing ambient global or TaskLocal state.
 public type unsafe sendable mutable Logger(
     protected sink: LogSink,
     protected level: LogLevel,
     protected mutex: Mutex,
+    protected group_path: FrozenList[String],
 );
 
 /// Creates and emits through shared structured loggers.
 given Logger {
     /// Construct a logger that emits records at `level` or a higher severity.
     public new(sink: LogSink, level: LogLevel = .Info()): Logger =
-        Logger(sink, level, Mutex.new());
+        Logger(
+            sink,
+            level,
+            Mutex.new(),
+            List[String].new().into_frozen_list(),
+        );
 
     /// Return whether `level` meets this logger's fixed minimum severity.
     public is_enabled(self, level: LogLevel): Bool =
@@ -30,14 +36,80 @@ given Logger {
         self,
         level: LogLevel,
         event: String,
-        fields: Dict[String, LogValue],
+        fields: Dict[String, LogValue] = [],
     ): Void = {
         if not self.is_enabled(level) then {
             return;
         };
-        let record = LogRecord(level, event, fields.to_frozen_dict(), DateTime.now_utc());
+        let mutable snapshot = fields.to_frozen_dict();
+        let mutable index = self.group_path.count();
+        while index > 0 then {
+            index -= 1;
+            let wrapper = Dict[String, LogValue].new();
+            wrapper.insert(
+                self.group_path[index],
+                LogValue.Group(snapshot),
+            );
+            snapshot = wrapper.into_frozen_dict();
+        };
+        let record = LogRecord(level, event, snapshot, DateTime.now_utc());
         self.mutex.lock();
         defer self.mutex.unlock();
         let _ = self.sink.write_record(record);
+    };
+
+    /// Emit a trace event with optional explicit fields.
+    public trace(
+        self,
+        event: String,
+        fields: Dict[String, LogValue] = [],
+    ): Void =
+        self.log(LogLevel.Trace(), event, fields = fields);
+
+    /// Emit a debug event with optional explicit fields.
+    public debug(
+        self,
+        event: String,
+        fields: Dict[String, LogValue] = [],
+    ): Void =
+        self.log(LogLevel.Debug(), event, fields = fields);
+
+    /// Emit an informational event with optional explicit fields.
+    public info(
+        self,
+        event: String,
+        fields: Dict[String, LogValue] = [],
+    ): Void =
+        self.log(LogLevel.Info(), event, fields = fields);
+
+    /// Emit a warning event with optional explicit fields.
+    public warn(
+        self,
+        event: String,
+        fields: Dict[String, LogValue] = [],
+    ): Void =
+        self.log(LogLevel.Warn(), event, fields = fields);
+
+    /// Emit an error event with optional explicit fields.
+    public error(
+        self,
+        event: String,
+        fields: Dict[String, LogValue] = [],
+    ): Void =
+        self.log(LogLevel.Error(), event, fields = fields);
+
+    /// Return a logger that nests future event fields below `name`.
+    public with_group(self, name: String): Logger = {
+        if name.is_empty() then {
+            panic("Logger.with_group: group name cannot be empty");
+        };
+        let groups = self.group_path.to_list();
+        groups.push(name);
+        return Logger(
+            self.sink,
+            self.level,
+            self.mutex,
+            groups.into_frozen_list(),
+        );
     };
 };

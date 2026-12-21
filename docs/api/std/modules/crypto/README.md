@@ -58,6 +58,19 @@ type mutable Hmac[D: Digester]
 <a id="functions"></a>
 ## Functions
 
+<a id="function-constant_time_equal"></a>
+### `constant_time_equal`
+
+Compare two byte slices in a fixed traversal over equal-length inputs.
+
+Different lengths are not secret and return `false` immediately.
+
+```koral
+let constant_time_equal(left: []UInt8, right: []UInt8): Bool
+```
+
+**Related types:** [`UInt8`](../../modules/std/README.md#type-uint8), [`Bool`](../../modules/std/README.md#type-bool)
+
 <a id="variables"></a>
 ## Variables
 
@@ -145,9 +158,19 @@ finish_into(self, into: []mutable UInt8): Result[Void]
 
 Inspect and compare immutable digest results.
 
-**Related types:** [`Digest`](../../modules/crypto/README.md#type-digest), [`FrozenList`](../../modules/std/README.md#type-frozenlist), [`UInt8`](../../modules/std/README.md#type-uint8), [`Int`](../../modules/std/README.md#type-int), [`String`](../../modules/std/README.md#type-string)
+**Related types:** [`Digest`](../../modules/crypto/README.md#type-digest), [`String`](../../modules/std/README.md#type-string), [`FrozenList`](../../modules/std/README.md#type-frozenlist), [`UInt8`](../../modules/std/README.md#type-uint8), [`Int`](../../modules/std/README.md#type-int)
 
 #### Methods
+
+##### `algorithm`
+
+Return the canonical algorithm identifier that produced this digest.
+
+```koral
+algorithm(self): String
+```
+
+**Related types:** [`String`](../../modules/std/README.md#type-string)
 
 ##### `bytes`
 

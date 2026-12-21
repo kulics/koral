@@ -73,13 +73,17 @@ type sendable TaskPoolError
 <a id="type-taskpoolconfig"></a>
 ### `TaskPoolConfig`
 
-任务池：N 个工位线程 + 全局工作队列——海量并发的标准形态（经典 thread
-pool 的 Koral 形态；池住的是工位 OS 线程，旅行的是工作项）。工位 =
-Task.parallel 根体（每条独占一条 OS 线程 = 一个线程组）；工作项 =
-sendable 闭包（数据），被某工位拉取后在其线程组内通过 detached
-concurrent 体执行——拉取式派发即负载均衡。挂起不占线程：工作项阻塞于 IO/锁/定时器
-时，同工位其它工作项继续跑。等完成走现成件：批次 = LatchGate，单件/
-结果 = 闭包自捕获通道。
+Task pool: N worker threads plus a global work queue, the standard shape
+for high-volume concurrency (the classic thread pool in Koral form: the
+pool owns the worker OS threads, while work items travel). A worker is a
+Task.parallel root (each owns an OS thread and thus one thread group); a
+work item is a sendable closure (data) pulled by a worker and executed in
+its thread group through a detached concurrent body, with pull-based
+dispatch providing load balancing. Suspension does not occupy a thread:
+when a work item blocks on I/O, a lock, or a timer, other work items on
+that worker continue running. Completion uses existing primitives:
+batches use LatchGate, while individual items and results use channels
+captured by the closure.
 Immutable policy for TaskPool construction.
 
 ```koral
@@ -89,9 +93,10 @@ type sendable TaskPoolConfig
 <a id="type-taskpool"></a>
 ### `TaskPool`
 
-Sendable contract: CROSS-THREAD SHARED —— spawn/close/wait 跨线程调用惯用
-且安全；内部状态自同步（队列短自旋锁、原子在途计数、工位
-句柄各自幂等）。
+Sendable contract: CROSS-THREAD SHARED - spawn/close/wait are idiomatic
+and safe across threads; internal state synchronizes itself (a short queue
+spinlock, an atomic in-flight count, and independently idempotent worker
+handles).
 
 ```koral
 type unsafe sendable mutable TaskPool
@@ -168,12 +173,13 @@ let run_task_scope[T: Any](body: (TaskScope) -> Result[T]): Result[T]
 <a id="function-spawn_parallel_task"></a>
 ### `spawn_parallel_task`
 
-创建并行任务：开一条**新 OS 线程**执行闭包，返回线程句柄
-等价于 Task.parallel(f).spawn()，覆盖最常见场景
-承诺与调用者真并行、独占线程（线程亲和能力在闭包体内合法）
-捕获必须 sendable（闭包跨线程执行）；一条命令一条线程——海量轻任务
-用 spawn_concurrent_task 或任务池
-失败时 panic
+Create a parallel task: run the closure on a **new OS thread** and return
+its thread handle. Equivalent to Task.parallel(f).spawn(), covering the
+common case. It guarantees true parallelism with the caller and a dedicated
+thread, so thread-affine operations inside the closure body are valid.
+Captures must be sendable because the closure runs across threads. One
+command gets one thread; use spawn_concurrent_task or a task pool for many
+lightweight tasks. Panics on failure.
 
 ```koral
 let spawn_parallel_task[T: sendable](f: sendable () -> T): Thread[T]
@@ -184,11 +190,13 @@ let spawn_parallel_task[T: sendable](f: sendable () -> T): Thread[T]
 <a id="function-spawn_concurrent_task"></a>
 ### `spawn_concurrent_task`
 
-创建并发任务：在**当前线程组**内新增一个执行体，返回线程句柄
-等价于 Task.concurrent(f).spawn()
-与同组兄弟串行交错执行（并发不并行），挂起时把线程让给兄弟
-捕获可非 sendable，但组内共享的值不得离开线程组（跨界照旧查 sendable）
-失败时 panic
+Create a concurrent task: add an execution unit in the **current thread
+group** and return its thread handle. Equivalent to
+Task.concurrent(f).spawn(). It runs interleaved serially with sibling
+units (concurrent, not parallel) and yields the thread to them while
+suspended. Captures need not be sendable, but values shared within the
+group must not leave it (cross-boundary use still requires sendable).
+Panics on failure.
 
 ```koral
 let spawn_concurrent_task[T: sendable](f: () -> T): Thread[T]
@@ -199,7 +207,7 @@ let spawn_concurrent_task[T: sendable](f: () -> T): Thread[T]
 <a id="function-run_parallel_task"></a>
 ### `run_parallel_task`
 
-创建并等待并行任务。
+Create a parallel task and wait for it.
 
 ```koral
 let run_parallel_task[T: sendable](f: sendable () -> T): Result[T]
@@ -210,7 +218,7 @@ let run_parallel_task[T: sendable](f: sendable () -> T): Result[T]
 <a id="function-run_concurrent_task"></a>
 ### `run_concurrent_task`
 
-创建并等待同组并发任务。
+Create a same-group concurrent task and wait for it.
 
 ```koral
 let run_concurrent_task[T: sendable](f: () -> T): Result[T]
@@ -221,7 +229,7 @@ let run_concurrent_task[T: sendable](f: () -> T): Result[T]
 <a id="function-current_thread_id"></a>
 ### `current_thread_id`
 
-获取当前线程 ID
+Get the current thread ID.
 
 ```koral
 let current_thread_id(): UInt64
@@ -232,8 +240,9 @@ let current_thread_id(): UInt64
 <a id="function-yield_thread"></a>
 ### `yield_thread`
 
-立即让出当前线程时间片，提示调度器切换到其他线程
-不保证一定会切换——调度器可能立即恢复当前线程
+Immediately yield the current thread's time slice, encouraging the
+scheduler to switch to another thread. A switch is not guaranteed; the
+scheduler may resume the current thread immediately.
 
 ```koral
 let yield_thread(): Void
@@ -244,7 +253,8 @@ let yield_thread(): Void
 <a id="function-available_parallelism"></a>
 ### `available_parallelism`
 
-获取可用并行度（通常等于逻辑 CPU 核心数，但可能受 cgroup、affinity 等限制）
+Get the available parallelism, usually the number of logical CPU cores,
+but potentially limited by cgroups, affinity, and similar constraints.
 
 ```koral
 let available_parallelism(): Int
@@ -276,10 +286,11 @@ the closure type is the gate.
 
 ##### `parallel`
 
-并行任务：开一条**新 OS 线程**执行闭包（独占；与调用者真并行）。
-捕获必须 sendable（闭包跨线程执行）；线程亲和的值（GL/COM 类）在
-闭包**体内创建**。一条命令一条线程——海量轻任务用 Task.concurrent
-或库层池。
+Parallel task: start a **new OS thread** to run the closure (dedicated;
+truly parallel with the caller). Captures must be sendable because the
+closure runs across threads; thread-affine values such as GL/COM objects
+must be created **inside the closure body**. For many lightweight tasks,
+use Task.concurrent or a library-level pool instead of one thread each.
 
 ```koral
 parallel(f: sendable () -> T): Task[T]
@@ -289,9 +300,11 @@ parallel(f: sendable () -> T): Task[T]
 
 ##### `concurrent`
 
-并发任务：在**当前线程组**内新增一个执行体（与同组兄弟串行交错，
-并发不并行）。捕获可非 sendable，但组内共享的值不得离开线程组
-（跨界照旧查 sendable）——同线程串行，组内共享免锁。
+Concurrent task: add an execution unit in the **current thread group**
+(interleaved serially with sibling units: concurrent, not parallel).
+Captures need not be sendable, but values shared within the group must
+not leave it (cross-boundary use still requires sendable), allowing
+lock-free group-local sharing through same-thread serialization.
 
 ```koral
 concurrent(f: () -> T): Task[T]
@@ -612,8 +625,9 @@ name(self): String
 - **Target:** [`TaskPool`](../../modules/async/README.md#type-taskpool)
 - **Defined in:** [`std/async`](../../modules/async/README.md)
 
-建池、提交工作项、收口与收尾：kind = 工位（new 时定死），工作项 = sendable
-闭包（spawn 的参数类型是门）。
+Pool construction, work submission, shutdown, and cleanup: the kind is a
+worker (fixed at new time), and a work item is a sendable closure (the
+spawn parameter type is the gate).
 
 **Related types:** [`TaskPool`](../../modules/async/README.md#type-taskpool), [`Int`](../../modules/std/README.md#type-int), [`TaskPoolConfig`](../../modules/async/README.md#type-taskpoolconfig), `T`, [`String`](../../modules/std/README.md#type-string), [`Result`](../../modules/std/README.md#type-result), [`PoolThread`](../../modules/async/README.md#type-poolthread), [`Option`](../../modules/std/README.md#type-option), `Void`, [`Duration`](../../modules/std/README.md#type-duration), [`Bool`](../../modules/std/README.md#type-bool)
 
@@ -621,18 +635,26 @@ name(self): String
 
 ##### `new`
 
-建池：`workers` 条工位线程常驻（池的固定成本，文档写死）；工作队列
-容量 `capacity`（满则 spawn 挂起 = 背压）。`item_stack_size` = 工作项
-栈（并发密度的旋钮），0 = 统一默认 8MB——IO 型处理体可调 256KB–1MB
-走更密的并发；`worker_stack_size` = 工位栈，0 = 统一默认。低于 64KB
-下限钳到下限；workers / capacity 非正或栈长为负时 panic。小栈工作项
-写深了照常 `Panic: stack overflow (thread: NAME)` 诚实报死。`name`
-标识整池，工位与已命名/未命名工作项会组合出 watchdog/dump 可读名。
+Build the pool with `workers` resident worker threads (the pool's fixed
+cost, as specified in the documentation) and a work queue with capacity
+`capacity` (spawn suspends when full, providing backpressure).
+`item_stack_size` controls the stack available to work items and thus
+concurrency density; 0 uses the common 8MB default. I/O-oriented
+handlers can use 256KB-1MB for denser concurrency.
+`worker_stack_size` controls worker stacks; 0 uses the common default.
+Values below 64KB are clamped to that minimum. A panic occurs if
+workers/capacity are non-positive or a stack size is negative. Deep
+stack use by a small-stack item still reports
+`Panic: stack overflow (thread: NAME)` as usual. `name` identifies the
+entire pool; workers and named or unnamed work items combine it into
+readable watchdog/dump names.
 
-`capacity` 只限定等待入队的有界队列深度，不是「最多多少项在途」：
-工位拉走后，已派发/运行/挂起的工作项不再占队列位。需要限制某项资源的
-在途工作数时，在 `spawn` 前独立申请 Semaphore 许可；提交失败须同步
-归还，工作项末尾正常归还：
+`capacity` limits only the depth of the bounded queue awaiting entry;
+it is not a maximum number of in-flight items. Once a worker pulls an
+item, dispatched, running, or suspended work no longer occupies a queue
+slot. To limit the in-flight use of a resource, independently acquire
+a Semaphore permit before `spawn`, release it synchronously if
+submission fails, and release it normally at the end of the work item:
 ```koral
 let permits = Semaphore.new(8);
 let _ = permits.acquire();
@@ -704,8 +726,9 @@ cancel_pending(self): Int
 
 ##### `close`
 
-停止接收新工作项（幂等、线程安全）；已登记的提交和已入队项照常
-排干执行。此后 spawn/try_spawn 拒绝新工作。
+Stop accepting new work items (idempotently and thread-safely).
+Registered submissions and queued items continue to drain normally.
+Afterward, spawn/try_spawn reject new work.
 
 ```koral
 close(self): Void
@@ -715,10 +738,12 @@ close(self): Void
 
 ##### `wait`
 
-阻塞到池终止：全部工作项跑完 + 全部工位线程退出。幂等、跨线程安全。
-终止以 close 为前提——未 close 调用即挂到别处 close 为止；在本池
-工作项内调用 = 自等待死锁（契约：禁止）。批次级「等这批跑完」用
-LatchGate / PoolThread handle，不走这里。
+Block until the pool terminates: all work items finish and all worker
+threads exit. Idempotent and safe across threads. Termination requires
+close: a call before close blocks until some other caller closes the
+pool. Calling this from one of the pool's own work items is a
+self-wait deadlock and is forbidden by the contract. To wait for a batch
+to finish, use a LatchGate / PoolThread handle instead.
 
 ```koral
 wait(self): Result[Void]
@@ -728,10 +753,13 @@ wait(self): Result[Void]
 
 ##### `try_wait`
 
-至多等待 `timeout`，全部工位线程已终止时返回 true，否则 false。
-true 会像 `Thread.try_wait` 一样就地收割全部工位，之后 `wait()` 可重播
-成功；零界轮询为「现在全结束了吗」。未 close 的池照常可能到限返回
-false；多个工位共享同一整调用期限，不会给每条工位各放一次 timeout。
+Wait for at most `timeout`, returning true when all worker threads
+have terminated and false otherwise. True reaps all workers in place,
+just like `Thread.try_wait`; a subsequent `wait()` can replay success.
+A zero deadline polls "has everything finished now?" A pool that has
+not been closed may still return false at the deadline. All workers
+share the deadline for this one call rather than each receiving a
+separate timeout.
 
 ```koral
 try_wait(self, timeout: Duration = 0ms): Bool
@@ -741,7 +769,7 @@ try_wait(self, timeout: Duration = 0ms): Bool
 
 ##### `workers`
 
-工位数（固定，建池时定死）。
+Worker count (fixed when the pool is created).
 
 ```koral
 workers(self): Int
@@ -755,9 +783,10 @@ workers(self): Int
 - **Trait:** [`Drop`](../../modules/std/README.md#trait-drop)
 - **Defined in:** [`std/async`](../../modules/async/README.md)
 
-Drop = close + 工位句柄放手（句柄自身的 Drop = detach）：不阻塞，剩余
-工作项在后台排干跑完。（Drop 内隐式 wait 会在「工作项内 drop 池」时
-自嵌死锁，故取 detach——与 Thread 的 Drop 契约同形。）
+Drop = close plus release of the worker handles (whose own Drop is detach):
+it is non-blocking, and remaining work drains in the background. (An
+implicit wait inside Drop would self-deadlock when a work item drops the
+pool, so detachment is used, matching Thread's Drop contract.)
 
 **Related types:** [`TaskPool`](../../modules/async/README.md#type-taskpool), [`Drop`](../../modules/std/README.md#trait-drop), `Void`
 
@@ -925,11 +954,13 @@ wait(self): Result[T]
 
 ##### `try_wait`
 
-Wait up to `timeout` for the thread to finish. `try_` 语义 = 操作可能
-不发生：Some = 到限前已结束并返回 completion；None = 到限仍在跑。
-零界轮询（"结束了吗？"）有意义，按缺省政策保留缺省（`0ms`）。对自身
-返回 Error；对已 detach 的线程返回 Error。并发争用他人持有时共享本次绝对期限；
-状态争用本身也不能把 `timeout` 延长。
+Wait up to `timeout` for the thread to finish. `try_` semantics mean the
+operation may not happen: Some means it finished before the deadline and
+returns the completion; None means it is still running at the deadline.
+A zero deadline is a meaningful poll ("finished yet?"), so the default
+remains `0ms`. Returns Error for the current thread or an already
+detached thread. Concurrent waiters share the absolute deadline of this
+call; contention on the state itself cannot extend `timeout`.
 
 ```koral
 try_wait(self, timeout: Duration = 0ms): Result[Option[T]]
@@ -1005,8 +1036,9 @@ new(d: Duration): Timer
 Block for the timer's duration. Returns immediately if already fired or cancelled.
 Marks the timer as fired only when the full duration elapses; a wait()
 cut short by cancel() leaves the timer unfired.
-契约：wait 期间持有本句柄的 retain 副本——睡眠中别的线程放手也不会
-让 drop 销毁 timer 上下文（否则睡眠中的 ctx 悬垂）。
+Contract: retain a copy of this handle for the duration of wait, so
+another thread dropping its handle during sleep cannot destroy the
+timer context (otherwise the sleeping context would dangle).
 
 ```koral
 wait(self): Result[Void]
@@ -1074,8 +1106,9 @@ new(interval: Duration): Ticker
 ##### `wait`
 
 Block until the next tick. Returns immediately if cancelled.
-契约：wait 期间持有本句柄的 retain 副本（同 `Timer.wait`）——睡眠中
-别的线程放手也不会让 drop 销毁计时器上下文。
+Contract: retain a copy of this handle for the duration of wait, as in
+`Timer.wait`, so another thread dropping its handle during sleep cannot
+destroy the ticker context.
 
 ```koral
 wait(self): Result[Void]
