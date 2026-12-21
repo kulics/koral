@@ -115,14 +115,16 @@ full verification chain, contain only expected system-library dependencies, and 
 verifiable checksum committed to the stage0 pin. See the exact package layout and preflight gate in
 [`bootstrap-productization.md`](bootstrap-productization.md).
 
-On macOS, run [`../../scripts/package-macos.sh`](../../scripts/package-macos.sh) against the
-self-hosted stage2 binary. The script refuses dirty or untagged input unless a dry-run flag is
-explicitly supplied and smoke-tests the archive after extraction.
+Run [`../../scripts/package-release.sh`](../../scripts/package-release.sh) against the self-hosted
+stage2 binary for the current host. The script refuses dirty or untagged input unless a dry-run flag
+is explicitly supplied and smoke-tests the archive after extraction. Supported release targets
+are `macos-aarch64`, `linux-x86_64`, and `windows-x86_64`; the requested target must match the host.
 
-The tag-triggered [macOS release workflow](../../.github/workflows/release-macos.yml) is the
+The tag-triggered [native release workflow](../../.github/workflows/release.yml) is the
 authoritative release entry. It cleanly builds stage1, runs the primary 1482-case gate, checks the
 stage2/3 fixed point and zero-RC list pin, rebuilds the native archive from stage2, verifies its
-checksum, and uploads the zip/checksum/provenance without Apple- or project-specific signing keys.
+checksum, and uploads all three platform zips with their checksum/provenance files without
+Apple- or project-specific signing keys.
 The heavier differential, 10k-network, sanitizer and std-capability matrix remains a separate
 pre-release gate rather than one hosted-runner serial chain.
 

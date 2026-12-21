@@ -121,11 +121,11 @@ stage0 的来源是上一版正式发布的 **native `koralc`**。Koral 源码�
 
 不要把 `koralc.c`、`.o` 或已解压的 `bin/` 工作目录当作正式产物。
 
-macOS archive 的建议布局：
+每个平台的 archive 使用同一布局：
 
 ```text
-koral-<version>-macos-<arch>/
-  bin/koralc
+koral-<version>-<os>-<arch>/
+  bin/koralc[.exe]
   std/
   LICENSE
   INSTALL.md
@@ -135,21 +135,23 @@ koral-<version>-macos-<arch>/
 和平台 native C source 才能构建普通程序。`INSTALL.md` 只说明解压位置、`KORAL_HOME`、
 `clang` 前置和 smoke-test 命令，不承载可执行逻辑。
 
-Apple Silicon 与 Intel 至少先各自发布，不用 universal binary 掩盖架构归属。archive 名、二进制
-以及 manifest 都写明确的 `os-arch`；`stage0.toml` 中每一项只指向可在该 build host 运行的
-native artifact。
+0.5.1 的最小完整 host 矩阵是 `macos-aarch64`、`linux-x86_64` 与 `windows-x86_64`。
+Apple Silicon 与 Intel 之间不做 universal binary；新增 Intel macOS 或 ARM Linux 后也分别发
+asset。archive 名、二进制以及 manifest 都写明确的 `os-arch`；`stage0.toml` 中每一项只指向
+可在该 build host 运行的 native artifact。
 
 首版优先用 macOS 内置即可解压的 `.tar.gz` 或 `.zip`。`.tar.zst` 只有在 bootstrap resolver
 已经内建 decoder 或明确要求安装 `zstd` 时才启用；省下的几 MB 不值得给冷启动增加工具前置。
 
-`scripts/package-macos.sh` 是 macOS archive 的唯一生产入口。它固定检查 VERSION /
-`compiler/koral.json` / `koralc --version` 三处一致，strip 后重新 ad-hoc codesign，排除非系统
-动态库，生成 `.zip`、checksum 与 provenance，并从生成的 zip 重新解压运行 hello。正式 tag
-直接使用：
+`scripts/package-release.sh` 是 native archive 的唯一生产入口。它固定检查 VERSION /
+`compiler/koral.json` / `koralc --version` 三处一致；macOS strip 后重新 ad-hoc codesign，
+Linux strip after build，Windows 保留原 native PE。每个平台都生成 `.zip`、checksum 与
+provenance，并从 zip 重新解压运行单文件、manifest build/test。正式 tag 直接使用：
 
 ```bash
-scripts/package-macos.sh \
+scripts/package-release.sh \
   --compiler .verify-work/s2/koralc \
+  --target <os>-<arch> \
   --output dist
 ```
 
@@ -219,7 +221,7 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
 新平台没有 native stage0 时，先用既有 host 产出该 target 的 native compiler，再把它交给目标
 平台完成 stage0→1→2→3 复核；不以生成 C 承担长期第二条发布链。
 
-## macOS 发布前检查
+## 跨平台发布前检查
 
 正式 release 或 bridge stage0 候选都要满足下面的 gate。大小不是门槛，但 package 必须足够小
 到无需绕开正常 Release asset；生成 C 不进入该 package。
@@ -230,27 +232,27 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
   source commit、build mode 和 toolchain 落在 provenance，不依赖编译器查询 Git。
 - stage1 由当前 bridge seed 构建；stage1→stage2→stage3 生成 C 逐字相同，dangling-call scan
   为 0，固定点 C 只作内部证据。
-- release binary 由 stage2 C 通过固定版本的 Apple Clang 构建；toolchain、`clang` flags、
-  runtime sources 和 std commit 写进 provenance。
+- 每个 target 的 release binary 由 stage2 C 通过该 matrix job 固定版本的 clang 构建；
+  toolchain、`clang` flags、runtime sources、std commit 与 Swift seed 写进 provenance。
 - `scripts/verify.sh` 全绿，包括 seed/primary/stage2/differential、samples、toolchain、
   std capability 和 runtime pins。
 
 ### Archive 内容与运行
 
-- package 只含 `bin/koralc`、完整 tracked `std/`、LICENSE、INSTALL；不得含 generated C、`.o`、
-  tests、`compiler-reference/` 或本机绝对路径。
+- package 只含 `bin/koralc[.exe]`、完整 tracked `std/`、LICENSE、INSTALL；不得含 generated C、
+  `.o`、tests、`compiler-reference/` 或本机绝对路径。
 - 解压到新的临时目录，在不带仓库 checkout、Swift、已配置 `KORAL_HOME` 的干净 shell 中：
   1. 设置该解压目录为 `KORAL_HOME`；
   2. `koralc --version` 成功；
   3. 编译并运行单文件 `hello.koral`；
   4. 构建至少一个 manifest project 并跑测试；
   5. 用 package 内的 std 完成 `koralc emit-c` / `build`。
-- `file` 与 `otool -L` 确认 arch/依赖正确；当前阶段 compiler 本体只允许系统动态库，用户态
-  package 不得隐藏依赖 Homebrew、Swift 或仓库内 dylib。
-- 记录原始、strip 后、archive 后的大小，避免 package 逐版意外膨胀。strip 是可选优化；
-  strip 后至少重新做 ad-hoc `codesign` 并验证二进制可执行。
+- 每个平台检查 native 格式：macOS 用 Mach-O + `otool -L`，Linux 用 ELF + `ldd`，Windows
+  直接校验 PE machine；用户态 package 不得隐藏 Swift runtime 或仓库内动态库。
+- 记录 archive 大小，避免 package 逐版意外膨胀。macOS strip 后重新做 ad-hoc `codesign`；
+  Linux strip 后验证动态库，Windows 保留原 PE 并只依赖系统 DLL。
 
-### macOS 分发与完整性
+### 分发与完整性
 
 - Release 文件发布 `archive + .sha256 + provenance`。stage0 pin 把同一个 SHA-256 提交进 Git；
   下载器以仓库 pin 为准，不以 Release 页旁边的 `.sha256` 文本代替 pin。
@@ -261,28 +263,32 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
 
 ### 当前已知阻塞项
 
-截至 2026-12-20：
+截至 2026-12-21：
 
-- `VERSION` / compiler manifest / CLI 已统一到 `0.5.0`，并已提供 macOS packaging script；
+- `VERSION` / compiler manifest / CLI 已统一到 `0.5.1`，并已提供跨平台 packaging script；
 - 0.5.0 candidate 已跑 `scripts/verify.sh` 到 `ALL GREEN`：seed、stage1、stage2、differential
   各 1482/1482，stage2/3 固定点、dangling=0、RC subscript `0/0`、runtime pins、samples、
   std/testing matrix 与 515/515 std capability 全绿；
 - macOS arm64 zip dry run 为约 5.8 MB。连续两次打包得到相同 SHA-256，并从 zip 解压后通过
   单文件 `run`、manifest `check/build`、`koralc test`；该 hash 只用于 dirty dry run，干净 tag
   后必须重新生成最终 checksum/provenance；
-- 仓库已提供 `.github/workflows/release-macos.yml`：tag 或受控 retry branch 启动后，先跑
-  clean stage0→stage1、1482 主门、stage2/3 固定点、dangling scan 与 RC `0/0`，再从 stage2
-  打 native package，最后上传 zip/checksum/provenance。重型 differential/10k/TSan/std 全链
-  保留为发布前独立 gate，不再串进 GitHub hosted release job。它还需要维护者创建
-  `v0.5.0` tag 并确认 runner 的 `os-arch`；asset 可访问后再用独立提交把它钉成下一版 stage0；
-- 当前 binary 仅是 ad-hoc / linker-signed，Gatekeeper 可能要求用户明确批准；这不是 Koral
-  项目完整性失败，但 INSTALL 必须说明从仓库 pin 获取 hash 并校验 archive；
+- 已用发布的 0.5.0 macOS native compiler（校验其 Release SHA-256）独立构建 0.5.1，
+  1482/1482、stage2/3 fixed point 与 RC `0/0` 全绿；这条验证没有调用 Swift；
+- 仓库已提供 `.github/workflows/release.yml`：tag 或受控 retry branch 启动后，在
+  `macos-aarch64`、`linux-x86_64`、`windows-x86_64` matrix 上各自跑 clean stage0→stage1、
+  1482 主门、stage2/3 固定点、dangling scan 与 RC `0/0`，再从 stage2 打 native package。
+  publish job 汇总三平台 zip/checksum/provenance 后只创建一次 Release。重型
+  differential/10k/TSan/std 全链保留为发布前独立 gate，不串进 hosted release job。
+  asset 可访问后再用独立提交把 `0.5.1` 钉成下一版 stage0；
+- macOS binary 仅是 ad-hoc / linker-signed，Gatekeeper 可能要求用户明确批准；这不是 Koral
+  项目完整性失败，但 INSTALL 必须说明从仓库 pin 获取 hash 并校验 archive。Linux/Windows
+  的同样校验只依赖 archive SHA-256，不依赖平台证书；
 - `scripts/verify.sh` 仍从 Swift bootstrap 启动，只能产出 bridge 候选，尚不能证明下一版
   stage0 切换完成；
 - `koral-syntax` 已补齐 `#test(...)` metadata round-trip，focused gate 为 5/5，`koralfmt`
   corpus 为 384/384；仍须在发布 commit 上重跑完整 `scripts/verify.sh`；
-- 正式 Release 仍须从干净的 `v0.5.0` commit 生成 artifact，并把最终 checksum/provenance
-  固定进 Release；本地 `--allow-dirty --allow-untagged` 产物不用于发布。
+- 0.5.1 正式 Release 必须从干净的 `v0.5.1` commit 生成三个 target artifact，并把最终
+  checksum/provenance 固定进 Release；本地 `--allow-dirty --allow-untagged` 产物不用于发布。
 
 ## 被否掉的方案
 
