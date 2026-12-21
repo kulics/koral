@@ -24,11 +24,13 @@ jobs:
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       reuse_run_id: ${{ steps.release.outputs.reuse_run_id }}
+      macos_reuse_run_id: ${{ steps.release.outputs.macos_reuse_run_id }}
     steps:
       - name: Resolve release tag
         id: release
         shell: bash
         run: |
+          macos_reuse_run_id=""
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             tag="${{ inputs.tag }}"
             reuse_run_id=""
@@ -36,21 +38,43 @@ jobs:
             retry="${GITHUB_REF_NAME#release-retry/}"
             if [[ "$retry" == *@* ]]; then
               tag="${retry%@*}"
-              reuse_run_id="${retry##*@}"
+              reuse_runs="${retry##*@}"
+              if [[ "$reuse_runs" == *+* ]]; then
+                if [[ ! "$reuse_runs" =~ ^[0-9]+\+[0-9]+$ ]]; then
+                  echo "error: invalid reuse run ids: $reuse_runs" >&2
+                  exit 1
+                fi
+                reuse_run_id="${reuse_runs%%+*}"
+                macos_reuse_run_id="${reuse_runs##*+}"
+              else
+                reuse_run_id="$reuse_runs"
+                macos_reuse_run_id=""
+              fi
             else
               tag="$retry"
               reuse_run_id=""
+              macos_reuse_run_id=""
             fi
           else
             tag="$GITHUB_REF_NAME"
             reuse_run_id=""
+            macos_reuse_run_id=""
           fi
           case "$tag" in
             v*) ;;
             *) echo "error: invalid release tag: $tag" >&2; exit 1 ;;
           esac
+          if [[ -n "$reuse_run_id" && ! "$reuse_run_id" =~ ^[0-9]+$ ]]; then
+            echo "error: invalid reuse run id: $reuse_run_id" >&2
+            exit 1
+          fi
+          if [[ -n "$macos_reuse_run_id" && ! "$macos_reuse_run_id" =~ ^[0-9]+$ ]]; then
+            echo "error: invalid macOS reuse run id: $macos_reuse_run_id" >&2
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "reuse_run_id=$reuse_run_id" >> "$GITHUB_OUTPUT"
+          echo "macos_reuse_run_id=$macos_reuse_run_id" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -78,14 +102,14 @@ jobs:
           swift-version: "6.4.3"
 
       - name: Checkout release tag
-        if: needs.prepare.outputs.reuse_run_id == '' || matrix.target == 'macos-aarch64'
+        if: needs.prepare.outputs.reuse_run_id == '' || (matrix.target == 'macos-aarch64' && needs.prepare.outputs.macos_reuse_run_id == '')
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Checkout release tooling
-        if: (needs.prepare.outputs.reuse_run_id != '' && matrix.target == 'macos-aarch64') || github.event_name == 'workflow_dispatch'
+        if: (needs.prepare.outputs.reuse_run_id != '' && needs.prepare.outputs.macos_reuse_run_id == '' && matrix.target == 'macos-aarch64') || github.event_name == 'workflow_dispatch'
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -93,7 +117,7 @@ jobs:
           ref: ${{ github.sha }}
 
       - name: Build stage and run core gate
-        if: needs.prepare.outputs.reuse_run_id == '' || matrix.target == 'macos-aarch64'
+        if: needs.prepare.outputs.reuse_run_id == '' || (matrix.target == 'macos-aarch64' && needs.prepare.outputs.macos_reuse_run_id == '')
         env:
           KORAL_HOME: ${{ github.workspace }}
           KORAL_TEST_JOBS: ${{ matrix.target == 'macos-aarch64' && '4' || '8' }}
@@ -116,7 +140,7 @@ jobs:
           retention-days: 7
 
       - name: Build native archive
-        if: needs.prepare.outputs.reuse_run_id == '' || matrix.target == 'macos-aarch64'
+        if: needs.prepare.outputs.reuse_run_id == '' || (matrix.target == 'macos-aarch64' && needs.prepare.outputs.macos_reuse_run_id == '')
         run: |
           scripts/package-release.sh \
             --compiler ".verify-work/s2/koralc${{ matrix.target == 'windows-x86_64' && '.exe' || '' }}" \
@@ -124,7 +148,7 @@ jobs:
             --output dist
 
       - name: Recheck archive checksum
-        if: needs.prepare.outputs.reuse_run_id == '' || matrix.target == 'macos-aarch64'
+        if: needs.prepare.outputs.reuse_run_id == '' || (matrix.target == 'macos-aarch64' && needs.prepare.outputs.macos_reuse_run_id == '')
         run: |
           cd dist
           if command -v shasum >/dev/null 2>&1; then
@@ -134,7 +158,7 @@ jobs:
           fi
 
       - name: Upload release artifacts
-        if: needs.prepare.outputs.reuse_run_id == '' || matrix.target == 'macos-aarch64'
+        if: needs.prepare.outputs.reuse_run_id == '' || (matrix.target == 'macos-aarch64' && needs.prepare.outputs.macos_reuse_run_id == '')
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
@@ -163,12 +187,23 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download retry artifacts
-        if: needs.prepare.outputs.reuse_run_id != ''
+        if: needs.prepare.outputs.reuse_run_id != '' && needs.prepare.outputs.macos_reuse_run_id == ''
         uses: actions/download-artifact@v4
         with:
           pattern: release-macos-aarch64
           path: dist
           merge-multiple: true
+
+      - name: Download macOS artifact from an earlier retry
+        if: needs.prepare.outputs.macos_reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-macos-aarch64
+          path: dist
+          merge-multiple: true
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.prepare.outputs.macos_reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download current release artifacts
         if: needs.prepare.outputs.reuse_run_id == ''
@@ -189,6 +224,7 @@ jobs:
           for target in macos-aarch64 linux-x86_64 windows-x86_64; do
             test -f "koral-$version-$target.zip"
           done
+          sed -i 's/\r$//' ./*.sha256
           shasum -a 256 -c ./*.sha256
 
       - name: Create or update release

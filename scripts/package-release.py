@@ -380,7 +380,7 @@ def main() -> None:
         smoke_test(installed, os_name, binary_name, clang, work)
 
     digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    checksum_path.write_text(f"{digest}  {archive_name}\n", encoding="utf-8")
+    checksum_path.write_bytes(f"{digest}  {archive_name}\n".encode("utf-8"))
 
     clang_version = run([clang, "--version"]).splitlines()[0]
     swift_version = ""
@@ -403,7 +403,7 @@ def main() -> None:
         f"koralc_version={actual_version}",
         f"source_epoch={source_epoch}",
     ]
-    provenance_path.write_text("\n".join(provenance) + "\n", encoding="utf-8")
+    provenance_path.write_bytes(("\n".join(provenance) + "\n").encode("utf-8"))
 
     print(f"Created {archive_path}")
     print(f"Checksum {checksum_path}")
