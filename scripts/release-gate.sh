@@ -4,7 +4,8 @@
 # remain in scripts/verify.sh.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="${KORAL_RELEASE_ROOT:-$SCRIPT_ROOT}"
 cd "$ROOT"
 
 case "$(uname -s 2>/dev/null)" in
@@ -40,6 +41,11 @@ case "$(uname -m)" in
     ;;
 esac
 TARGET="$OS_NAME-$ARCH_NAME"
+DEFAULT_TEST_JOBS=8
+if [ "$OS_NAME" = "macos" ]; then
+  DEFAULT_TEST_JOBS=4
+fi
+TEST_JOBS="${KORAL_TEST_JOBS:-$DEFAULT_TEST_JOBS}"
 
 resolve_executable() {
   local value="$1"
@@ -165,7 +171,7 @@ mkdir -p "$WORK/s2" "$WORK/s3" "$WORK/rc"
 "$ROOT/bin/compiler-test-runner/compiler_runner$EXE" \
   --compiler bootstrap \
   --bootstrap-koralc "$ROOT/bin/compiler/koralc$EXE" \
-  --timeout 120 -j 8 \
+  --timeout 120 -j "$TEST_JOBS" \
   --report-file "$WORK/release-main.log"
 
 "$ROOT/bin/compiler/koralc$EXE" emit-c \

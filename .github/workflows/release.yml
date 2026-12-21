@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.release.outputs.tag }}
+      reuse_run_id: ${{ steps.release.outputs.reuse_run_id }}
     steps:
       - name: Resolve release tag
         id: release
@@ -30,16 +31,26 @@ jobs:
         run: |
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             tag="${{ inputs.tag }}"
+            reuse_run_id=""
           elif [[ "$GITHUB_REF" == refs/heads/release-retry/* ]]; then
-            tag="${GITHUB_REF_NAME#release-retry/}"
+            retry="${GITHUB_REF_NAME#release-retry/}"
+            if [[ "$retry" == *@* ]]; then
+              tag="${retry%@*}"
+              reuse_run_id="${retry##*@}"
+            else
+              tag="$retry"
+              reuse_run_id=""
+            fi
           else
             tag="$GITHUB_REF_NAME"
+            reuse_run_id=""
           fi
           case "$tag" in
             v*) ;;
             *) echo "error: invalid release tag: $tag" >&2; exit 1 ;;
           esac
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "reuse_run_id=$reuse_run_id" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -55,28 +66,57 @@ jobs:
             target: windows-x86_64
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
     steps:
       - name: Install Swift
+        if: needs.prepare.outputs.reuse_run_id == '' || matrix.target == 'macos-aarch64'
         uses: step-security/setup-swift@ad324eb9b89498d5bc950285dd931b44670e5b2a
         with:
           swift-version: "6.4.3"
 
       - name: Checkout release tag
+        if: needs.prepare.outputs.reuse_run_id == '' || matrix.target == 'macos-aarch64'
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.tag }}
 
+      - name: Checkout release tooling
+        if: (needs.prepare.outputs.reuse_run_id != '' && matrix.target == 'macos-aarch64') || github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          path: .release-tools
+          ref: ${{ github.sha }}
+
       - name: Build stage and run core gate
+        if: needs.prepare.outputs.reuse_run_id == '' || matrix.target == 'macos-aarch64'
         env:
           KORAL_HOME: ${{ github.workspace }}
-        run: bash scripts/release-gate.sh
+          KORAL_TEST_JOBS: ${{ matrix.target == 'macos-aarch64' && '4' || '8' }}
+          KORAL_RELEASE_ROOT: ${{ github.workspace }}
+        run: |
+          gate=scripts/release-gate.sh
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ -n "${{ needs.prepare.outputs.reuse_run_id }}" ]; then
+            gate=.release-tools/scripts/release-gate.sh
+          fi
+          bash "$gate"
+          rm -rf .release-tools
+
+      - name: Upload failed gate diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-failure-${{ matrix.target }}
+          path: .verify-work/release-main.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Build native archive
+        if: needs.prepare.outputs.reuse_run_id == '' || matrix.target == 'macos-aarch64'
         run: |
           scripts/package-release.sh \
             --compiler ".verify-work/s2/koralc${{ matrix.target == 'windows-x86_64' && '.exe' || '' }}" \
@@ -84,6 +124,7 @@ jobs:
             --output dist
 
       - name: Recheck archive checksum
+        if: needs.prepare.outputs.reuse_run_id == '' || matrix.target == 'macos-aarch64'
         run: |
           cd dist
           if command -v shasum >/dev/null 2>&1; then
@@ -93,6 +134,7 @@ jobs:
           fi
 
       - name: Upload release artifacts
+        if: needs.prepare.outputs.reuse_run_id == '' || matrix.target == 'macos-aarch64'
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
@@ -109,7 +151,27 @@ jobs:
       - build
     runs-on: ubuntu-24.04
     steps:
-      - name: Download release artifacts
+      - name: Download artifacts from an earlier matrix run
+        if: needs.prepare.outputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.prepare.outputs.reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download retry artifacts
+        if: needs.prepare.outputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-macos-aarch64
+          path: dist
+          merge-multiple: true
+
+      - name: Download current release artifacts
+        if: needs.prepare.outputs.reuse_run_id == ''
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
