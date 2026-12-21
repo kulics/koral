@@ -3,78 +3,61 @@ name: Native release
 on:
   push:
     tags:
-      - "v*"
-    branches:
-      - "release-retry/*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to verify and publish"
-        required: true
-        default: "v0.5.1"
-        type: string
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+concurrency:
+  group: native-release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   prepare:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release-retry/')
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.release.outputs.tag }}
-      reuse_run_id: ${{ steps.release.outputs.reuse_run_id }}
-      macos_reuse_run_id: ${{ steps.release.outputs.macos_reuse_run_id }}
+      commit: ${{ steps.release.outputs.commit }}
+      version: ${{ steps.release.outputs.version }}
     steps:
-      - name: Resolve release tag
+      - name: Checkout release commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Resolve release identity
         id: release
+        env:
+          EVENT_COMMIT: ${{ github.sha }}
+          EVENT_TAG: ${{ github.ref_name }}
         shell: bash
         run: |
-          macos_reuse_run_id=""
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            tag="${{ inputs.tag }}"
-            reuse_run_id=""
-          elif [[ "$GITHUB_REF" == refs/heads/release-retry/* ]]; then
-            retry="${GITHUB_REF_NAME#release-retry/}"
-            if [[ "$retry" == *@* ]]; then
-              tag="${retry%@*}"
-              reuse_runs="${retry##*@}"
-              if [[ "$reuse_runs" == *+* ]]; then
-                if [[ ! "$reuse_runs" =~ ^[0-9]+\+[0-9]+$ ]]; then
-                  echo "error: invalid reuse run ids: $reuse_runs" >&2
-                  exit 1
-                fi
-                reuse_run_id="${reuse_runs%%+*}"
-                macos_reuse_run_id="${reuse_runs##*+}"
-              else
-                reuse_run_id="$reuse_runs"
-                macos_reuse_run_id=""
-              fi
-            else
-              tag="$retry"
-              reuse_run_id=""
-              macos_reuse_run_id=""
-            fi
-          else
-            tag="$GITHUB_REF_NAME"
-            reuse_run_id=""
-            macos_reuse_run_id=""
-          fi
-          case "$tag" in
-            v*) ;;
-            *) echo "error: invalid release tag: $tag" >&2; exit 1 ;;
-          esac
-          if [[ -n "$reuse_run_id" && ! "$reuse_run_id" =~ ^[0-9]+$ ]]; then
-            echo "error: invalid reuse run id: $reuse_run_id" >&2
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          test "$commit" = "$EVENT_COMMIT"
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          version="$(<VERSION)"
+          if [[ ! "$version" =~ $semver ]]; then
+            echo "error: VERSION is not strict x.y.z semantic version: $version" >&2
             exit 1
           fi
-          if [[ -n "$macos_reuse_run_id" && ! "$macos_reuse_run_id" =~ ^[0-9]+$ ]]; then
-            echo "error: invalid macOS reuse run id: $macos_reuse_run_id" >&2
+          if [[ ! "$EVENT_TAG" == v* ]]; then
+            echo "error: release tag must start with v: $EVENT_TAG" >&2
             exit 1
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "reuse_run_id=$reuse_run_id" >> "$GITHUB_OUTPUT"
-          echo "macos_reuse_run_id=$macos_reuse_run_id" >> "$GITHUB_OUTPUT"
+          tag_version="${EVENT_TAG#v}"
+          if [[ ! "$tag_version" =~ $semver ]]; then
+            echo "error: release tag is not strict vX.Y.Z semantic version: $EVENT_TAG" >&2
+            exit 1
+          fi
+          test "$EVENT_TAG" = "v$version"
+          git tag --points-at "$commit" --list "$EVENT_TAG" | grep -Fx "$EVENT_TAG"
+          echo "tag=$EVENT_TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -96,43 +79,29 @@ jobs:
         shell: bash
     steps:
       - name: Install Swift
-        if: matrix.target == 'windows-x86_64' && (needs.prepare.outputs.reuse_run_id == '')
+        if: matrix.target == 'windows-x86_64'
         uses: step-security/setup-swift@ad324eb9b89498d5bc950285dd931b44670e5b2a
         with:
           swift-version: "6.4.3"
 
-      - name: Checkout release tag
-        if: needs.prepare.outputs.reuse_run_id == '' || (matrix.target == 'macos-aarch64' && needs.prepare.outputs.macos_reuse_run_id == '')
-        uses: actions/checkout@v4
+      - name: Checkout release commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-          ref: ${{ needs.prepare.outputs.tag }}
-
-      - name: Checkout release tooling
-        if: (needs.prepare.outputs.reuse_run_id != '' && needs.prepare.outputs.macos_reuse_run_id == '' && matrix.target == 'macos-aarch64') || github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-          path: .release-tools
-          ref: ${{ github.sha }}
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
 
       - name: Build stage and run core gate
-        if: needs.prepare.outputs.reuse_run_id == '' || (matrix.target == 'macos-aarch64' && needs.prepare.outputs.macos_reuse_run_id == '')
         env:
           KORAL_HOME: ${{ github.workspace }}
           KORAL_TEST_JOBS: ${{ matrix.target == 'macos-aarch64' && '4' || '8' }}
           KORAL_RELEASE_ROOT: ${{ github.workspace }}
         run: |
-          gate=scripts/release-gate.sh
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ -n "${{ needs.prepare.outputs.reuse_run_id }}" ]; then
-            gate=.release-tools/scripts/release-gate.sh
-          fi
-          bash "$gate"
-          rm -rf .release-tools
+          bash scripts/release-gate.sh
 
       - name: Upload failed gate diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: gate-failure-${{ matrix.target }}
           path: .verify-work/release-main.log
@@ -140,15 +109,18 @@ jobs:
           retention-days: 7
 
       - name: Build native archive
-        if: needs.prepare.outputs.reuse_run_id == '' || (matrix.target == 'macos-aarch64' && needs.prepare.outputs.macos_reuse_run_id == '')
+        env:
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
+          EXPECTED_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           scripts/package-release.sh \
             --compiler ".verify-work/s2/koralc${{ matrix.target == 'windows-x86_64' && '.exe' || '' }}" \
             --target "${{ matrix.target }}" \
+            --expected-commit "$EXPECTED_COMMIT" \
+            --expected-tag "$EXPECTED_TAG" \
             --output dist
 
       - name: Recheck archive checksum
-        if: needs.prepare.outputs.reuse_run_id == '' || (matrix.target == 'macos-aarch64' && needs.prepare.outputs.macos_reuse_run_id == '')
         run: |
           cd dist
           if command -v shasum >/dev/null 2>&1; then
@@ -158,8 +130,7 @@ jobs:
           fi
 
       - name: Upload release artifacts
-        if: needs.prepare.outputs.reuse_run_id == '' || (matrix.target == 'macos-aarch64' && needs.prepare.outputs.macos_reuse_run_id == '')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-${{ matrix.target }}
           path: |
@@ -173,79 +144,61 @@ jobs:
     needs:
       - prepare
       - build
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
-      - name: Download artifacts from an earlier matrix run
-        if: needs.prepare.outputs.reuse_run_id != ''
-        uses: actions/download-artifact@v4
+      - name: Checkout release commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
-          repository: ${{ github.repository }}
-          run-id: ${{ needs.prepare.outputs.reuse_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
 
-      - name: Download retry artifacts
-        if: needs.prepare.outputs.reuse_run_id != '' && needs.prepare.outputs.macos_reuse_run_id == ''
-        uses: actions/download-artifact@v4
-        with:
-          pattern: release-macos-aarch64
-          path: dist
-          merge-multiple: true
-
-      - name: Download macOS artifact from an earlier retry
-        if: needs.prepare.outputs.macos_reuse_run_id != ''
-        uses: actions/download-artifact@v4
-        with:
-          pattern: release-macos-aarch64
-          path: dist
-          merge-multiple: true
-          repository: ${{ github.repository }}
-          run-id: ${{ needs.prepare.outputs.macos_reuse_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Download current release artifacts
-        if: needs.prepare.outputs.reuse_run_id == ''
-        uses: actions/download-artifact@v4
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
 
-      - name: Verify archive matrix and checksums
+      - name: Verify archive matrix and provenance
         env:
+          RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          test "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$RELEASE_COMMIT"
+          python3 scripts/verify-release-artifacts.py \
+            --directory dist \
+            --source-root . \
+            --tag "$RELEASE_TAG" \
+            --commit "$RELEASE_COMMIT" \
+            --version "$RELEASE_VERSION"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
-          cd dist
-          version="${RELEASE_TAG#v}"
-          for target in macos-aarch64 linux-x86_64 windows-x86_64; do
-            test -f "koral-$version-$target.zip"
-          done
-          sed -i 's/\r$//' ./*.sha256
-          shasum -a 256 -c ./*.sha256
-
-      - name: Create or update release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
+          git fetch --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$RELEASE_COMMIT"
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber \
-              dist/*.zip \
-              dist/*.sha256 \
-              dist/*.provenance.txt
-          else
-            gh release create "$RELEASE_TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --verify-tag \
-              --generate-notes \
-              --title "Koral $RELEASE_TAG" \
-              dist/*.zip \
-              dist/*.sha256 \
-              dist/*.provenance.txt
+            echo "error: release $RELEASE_TAG already exists; refusing to overwrite" >&2
+            exit 1
           fi
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --target "$RELEASE_COMMIT" \
+            --generate-notes \
+            --title "Koral $RELEASE_TAG" \
+            dist/*.zip \
+            dist/*.sha256 \
+            dist/*.provenance.txt

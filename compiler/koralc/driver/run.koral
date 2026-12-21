@@ -2,7 +2,7 @@ using "std/os" { ... };
 using "std/proc" { ... };
 using "std/time" { MonoTime };
 
-#let koralc_version: String = "0.5.1";
+#let koralc_version: String = "0.5.2";
 
 private type InvocationOptions(
     command: String,
@@ -30,6 +30,7 @@ private type PreparedCompilation(
     c_sources: List[String],
     default_output_dir: Path,
     test_work_dir: Path,
+    runtime_std_manifest_path: Option[String],
 );
 
 /// Everything the C pipeline works from after emission.
@@ -37,6 +38,7 @@ private type EmitCOutput(
     output_path: Path,
     c_sources: List[String],
     linked_libraries: List[String],
+    runtime_std_manifest_path: Option[String],
 );
 
 private type TestCase(
@@ -390,6 +392,7 @@ private let run_test(options: InvocationOptions): Int = {
         exe_path.to_string(),
         output.c_sources,
         output.linked_libraries,
+        output.runtime_std_manifest_path,
         options.optimize_args,
     ) then {
         eprintln("clang compilation failed");
@@ -774,6 +777,7 @@ private let make_prepared_compilation(
     c_sources: List[String],
     default_output_dir: Path,
     test_work_dir: Path,
+    runtime_std_manifest_path: Option[String],
     root_module_path: String,
     module_symbol_keys: Dict[String, String],
 ): PreparedCompilation = {
@@ -841,6 +845,7 @@ private let make_prepared_compilation(
         c_sources,
         default_output_dir,
         test_work_dir,
+        runtime_std_manifest_path,
     );
 };
 
@@ -993,11 +998,12 @@ private let prepare_package_compilation(
             "Error: Missing input file or --package-config",
         );
     };
-    let resolved_std_manifest_path = if options.no_std then Option[String].None()
-    else when options.std_config_path in {
+    let runtime_std_manifest_path = when options.std_config_path in {
         .Some(path) then Option[String].Some(path),
         .None() then find_std_manifest_path(),
     };
+    let resolved_std_manifest_path = if options.no_std then Option[String].None()
+    else runtime_std_manifest_path;
     let registry = load_package_registry(
         package_config_path,
         resolved_std_manifest_path,
@@ -1058,6 +1064,7 @@ private let prepare_package_compilation(
             c_sources,
             default_output_dir,
             target_spec.entry_file.to_path().dir_name(),
+            runtime_std_manifest_path,
             target_spec.path_segments.join_to_string("."),
             unit.module_symbol_keys(),
         ),
@@ -1085,11 +1092,12 @@ private let prepare_single_file_compilation(
     // A bare file has no package of its own. The standard library is still
     // nameable -- `using "std/io" { ... };` is a package import even here -- so the
     // registry std brings with it is installed before the file is read.
-    let resolved_std_manifest_path = if options.no_std then Option[String].None()
-    else when options.std_config_path in {
+    let runtime_std_manifest_path = when options.std_config_path in {
         .Some(path) then Option[String].Some(path),
         .None() then find_std_manifest_path(),
     };
+    let resolved_std_manifest_path = if options.no_std then Option[String].None()
+    else runtime_std_manifest_path;
 
     when resolved_std_manifest_path in {
         .Some(std_manifest_path) then {
@@ -1149,6 +1157,7 @@ private let prepare_single_file_compilation(
             c_sources_of(resolver, os_atom),
             default_output_dir,
             absolute_entry.to_path().dir_name(),
+            runtime_std_manifest_path,
             root_module.path_string(),
             unit.module_symbol_keys(),
         ),
@@ -1335,6 +1344,7 @@ private let run_clang(
     exe_file: String,
     c_sources: List[String],
     linked_libraries: List[String],
+    runtime_std_manifest_path: Option[String],
     optimize_args: List[String],
 ): Bool = {
     let clang = find_clang() or let e in {
@@ -1345,9 +1355,14 @@ private let run_clang(
     // The generated C includes koral_runtime.h and needs every runtime C unit
     // at link time, so a missing std is a hard error -- not a silently degraded
     // command line that surfaces later as an unreadable clang failure.
-    let std_path = find_std_lib_path() or else {
-        eprintln("Error: Could not locate the standard library (std/).");
-        eprintln("Set KORAL_HOME to the koral repository root, or run from inside it.");
+    let std_manifest_path = runtime_std_manifest_path or else {
+        eprintln("Error: Could not locate the standard library manifest (std/koral.json).");
+        eprintln("Use an extracted release package or pass --std-config explicitly.");
+        return false;
+    };
+    let std_path = std_manifest_path.to_path().dir_name().to_string();
+    if not path_exists(std_manifest_path.to_path()) then {
+        eprintln("Error: selected standard library manifest not found: \(std_manifest_path)");
         return false;
     };
     let mutable runtime_sources = List[String].new();
@@ -1638,6 +1653,7 @@ type EmitCGenerationInput(
     c_sources: List[String],
     mir_program: MIRProgram,
     context: CompilerContext,
+    runtime_std_manifest_path: Option[String],
 );
 
 type PreparedEmitTypecheck(
@@ -1646,6 +1662,7 @@ type PreparedEmitTypecheck(
     c_sources: List[String],
     display_name: String,
     result: BodyCheckerOutput,
+    runtime_std_manifest_path: Option[String],
 );
 
 private let prepare_emit_c_typecheck(
@@ -1665,6 +1682,7 @@ private let prepare_emit_c_typecheck(
     let display_name = prepared.display_name;
     let linked_libraries = prepared.linked_libraries;
     let c_sources = prepared.c_sources;
+    let runtime_std_manifest_path = prepared.runtime_std_manifest_path;
     trace_phase(phase_prefix + ": type check");
     let phase_start = MonoTime.now();
     let result = type_check_resolved_graph(prepared.graph, display_name);
@@ -1677,6 +1695,7 @@ private let prepare_emit_c_typecheck(
             c_sources,
             display_name,
             result,
+            runtime_std_manifest_path,
         ),
     );
 };
@@ -1692,6 +1711,7 @@ private let prepare_emit_c_generation_input(
     let output_path = checked.output_path;
     let linked_libraries = checked.linked_libraries;
     let c_sources = checked.c_sources;
+    let runtime_std_manifest_path = checked.runtime_std_manifest_path;
     let display_name = checked.display_name;
     let mutable result = checked.result;
 
@@ -1733,6 +1753,7 @@ private let prepare_emit_c_generation_input(
             c_sources,
             mir_program,
             lowered.context,
+            runtime_std_manifest_path,
         ),
     );
 };
@@ -1795,6 +1816,7 @@ private let emit_c(
             generation_input.output_path,
             generation_input.c_sources,
             generation_input.linked_libraries,
+            generation_input.runtime_std_manifest_path,
         ),
     );
 };
@@ -1820,6 +1842,7 @@ private let run_build(options: InvocationOptions): Int = {
         exe_path.to_string(),
         output.c_sources,
         output.linked_libraries,
+        output.runtime_std_manifest_path,
         options.optimize_args,
     ) then {
         eprintln("clang compilation failed");
@@ -1844,6 +1867,7 @@ private let run_run(options: InvocationOptions): Int = {
         exe_path.to_string(),
         output.c_sources,
         output.linked_libraries,
+        output.runtime_std_manifest_path,
         options.optimize_args,
     ) then {
         eprintln("clang compilation failed");

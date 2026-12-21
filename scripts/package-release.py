@@ -82,6 +82,9 @@ def read_versions() -> str:
 def tracked_files(root: Path) -> list[Path]:
     raw = run(["git", "ls-files", "-z", "std"]).encode("utf-8")
     paths = [root / os.fsdecode(item) for item in raw.split(b"\0") if item]
+    symlinks = [path for path in paths if path.is_symlink()]
+    if symlinks:
+        raise SystemExit(f"error: tracked std file is a symlink: {symlinks[0]}")
     missing = [path for path in paths if not path.is_file()]
     if missing:
         raise SystemExit(f"error: tracked std file is missing: {missing[0]}")
@@ -119,6 +122,8 @@ def validate_pe(binary: Path, arch: str) -> None:
     if len(data) < 0x40 or data[:2] != b"MZ":
         raise SystemExit("error: packaged Windows compiler is not an MZ executable")
     pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_offset + 8 > len(data):
+        raise SystemExit("error: packaged Windows compiler PE header offset is out of range")
     if data[pe_offset:pe_offset + 4] != b"PE\0\0":
         raise SystemExit("error: packaged Windows compiler has no PE header")
     machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
@@ -172,8 +177,11 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
     if os_name != "windows":
         binary.chmod(0o755)
     env = os.environ.copy()
-    env["KORAL_HOME"] = str(installed)
     env["KORAL_CLANG"] = clang
+    stale_home = work / "stale-home"
+    (stale_home / "std").mkdir(parents=True)
+    (stale_home / "std" / "koral.json").write_text("{}\n", encoding="utf-8")
+    env["KORAL_HOME"] = str(stale_home)
 
     hello = work / "hello.koral"
     hello.write_text(
@@ -187,6 +195,27 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
     )
     if "Hello, World!" not in output:
         raise SystemExit("error: extracted release did not run hello.koral")
+
+    standalone = work / "standalone" / binary_name
+    standalone.parent.mkdir()
+    shutil.copy2(binary, standalone)
+    if os_name != "windows":
+        standalone.chmod(0o755)
+    standalone_output = run(
+        [
+            str(standalone),
+            "run",
+            str(hello),
+            "--std-config",
+            str(installed / "std" / "koral.json"),
+            "-o",
+            str(work / "standalone-output"),
+        ],
+        cwd=work,
+        env=env,
+    )
+    if "Hello, World!" not in standalone_output:
+        raise SystemExit("error: --std-config did not supply one complete runtime root")
 
     project = work / "project"
     project.mkdir()
@@ -270,6 +299,8 @@ def main() -> None:
     parser.add_argument("--compiler", required=True, type=Path)
     parser.add_argument("--output", type=Path, default=Path("dist"))
     parser.add_argument("--target", choices=sorted(VALID_TARGETS))
+    parser.add_argument("--expected-commit")
+    parser.add_argument("--expected-tag")
     parser.add_argument("--allow-dirty", action="store_true")
     parser.add_argument("--allow-untagged", action="store_true")
     args = parser.parse_args()
@@ -300,6 +331,10 @@ def main() -> None:
         raise SystemExit("error: worktree is dirty; release from a clean commit or pass --allow-dirty")
 
     commit = run(["git", "rev-parse", "HEAD"]).strip()
+    if args.expected_commit and commit != args.expected_commit:
+        raise SystemExit(
+            f"error: expected commit {args.expected_commit}, but HEAD is {commit}"
+        )
     tag_result = subprocess.run(
         ["git", "describe", "--tags", "--exact-match"],
         cwd=ROOT,
@@ -308,6 +343,10 @@ def main() -> None:
         stderr=subprocess.DEVNULL,
     )
     tag = tag_result.stdout.strip() if tag_result.returncode == 0 else ""
+    if args.expected_tag and tag != args.expected_tag:
+        raise SystemExit(
+            f"error: expected tag {args.expected_tag}, but HEAD is tagged {tag or 'nothing'}"
+        )
     if tag != f"v{version}" and not args.allow_untagged:
         raise SystemExit(f"error: HEAD is not tagged v{version} (found: {tag or 'none'})")
 
@@ -344,16 +383,19 @@ def main() -> None:
         shutil.copy2(ROOT / "VERSION", package / "VERSION")
 
         install_command = (
-            f'& "$env:KORAL_HOME\\bin\\{binary_name}" --version'
+            f'& ".\\bin\\{binary_name}" --version'
             if os_name == "windows"
-            else f'"$KORAL_HOME/bin/{binary_name}" --version'
+            else f'"./bin/{binary_name}" --version'
         )
         (package / "INSTALL.md").write_text(
             f"# Koral {version} ({target})\n\n"
-            "Set this directory as `KORAL_HOME`, then invoke the bundled compiler:\n\n"
+            "Unpack this directory and invoke the bundled compiler from its root:\n\n"
             "```text\n"
             f"{install_command}\n"
             "```\n\n"
+            "The compiler resolves `std/` and the C runtime from this package. Ordinary "
+            "installed use should not point those resources at a source checkout. Use "
+            "`--std-config` only when an alternate standard library is intentional.\n\n"
             "A system C compiler is required. Verify the Release archive against the "
             "published checksum before installing it.\n",
             encoding="utf-8",

@@ -109,10 +109,12 @@ generated `koralc.c` is an internal fixed-point / debugging artifact; do not pub
 or make it a stage0 fallback. A failed native-stage0 download must fail closed, not switch to generated
 C or an arbitrary compiler from `PATH`.
 
-Before a macOS release, the archive must be extracted and exercised outside the checkout with
-`KORAL_HOME` pointed at the archive root. The binary must expose its version and commit, pass the
-full verification chain, contain only expected system-library dependencies, and have an independently
-verifiable checksum committed to the stage0 pin. See the exact package layout and preflight gate in
+The archive is extracted and exercised outside the checkout with no repository `KORAL_HOME`.
+The binary must bind `std/` and the C runtime to its colocated package even when a stale override is
+present. `--std-config` is the explicit alternate-root mechanism and must also select the runtime
+from that same manifest root. The binary must expose its version, pass the full verification chain,
+contain only expected system-library dependencies, and have an independently verifiable checksum
+committed to the stage0 pin. See the exact package layout and preflight gate in
 [`bootstrap-productization.md`](bootstrap-productization.md).
 
 Run [`../../scripts/package-release.sh`](../../scripts/package-release.sh) against the self-hosted
@@ -121,12 +123,25 @@ is explicitly supplied and smoke-tests the archive after extraction. Supported r
 are `macos-aarch64`, `linux-x86_64`, and `windows-x86_64`; the requested target must match the host.
 
 The tag-triggered [native release workflow](../../.github/workflows/release.yml) is the
-authoritative release entry. It cleanly builds stage1, runs the primary 1482-case gate, checks the
-stage2/3 fixed point and zero-RC list pin, rebuilds the native archive from stage2, verifies its
-checksum, and uploads all three platform zips with their checksum/provenance files without
-Apple- or project-specific signing keys.
+authoritative release entry. Branch pushes and `workflow_dispatch` cannot publish. Build jobs have
+read-only repository contents, checkout does not persist credentials, and first-party actions are
+pinned to commit SHAs. The workflow cleanly builds stage1, runs the primary 1482-case gate, checks
+the stage2/3 fixed point and zero-RC list pin, rebuilds the native archive from stage2, then
+independently checks the exact nine-file matrix, archive hashes, native formats, provenance and every
+packaged tracked `std/` byte against the tagged commit.
+
+Only the publish job gets `contents: write`. It creates a missing Release once; an existing Release
+causes the job to fail. Do not add `--clobber`, cross-run artifact reuse, or a retry branch to this
+workflow. If a tagged run fails after the tag exists, rerun that same GitHub Actions run; if source or
+release tooling changes, publish a new patch tag instead of replacing immutable assets.
 The heavier differential, 10k-network, sanitizer and std-capability matrix remains a separate
 pre-release gate rather than one hosted-runner serial chain.
+
+Repository administration is part of the trust boundary: protect the SemVer tag pattern
+`v[0-9]+.[0-9]+.[0-9]+` against unauthorized creation, movement and deletion, and restrict
+Release-tag creation to maintainers. The job additionally rejects leading-zero or otherwise
+non-strict `vX.Y.Z` input. A workflow cannot repair a repository ruleset that lets an untrusted actor
+replace the tag before the run starts.
 
 ### Build the Compiler
 
@@ -420,14 +435,17 @@ Output behavior:
 
 ### Standard Library Resolution (`KORAL_HOME`)
 
-`Driver.getCoreLibPath()` / `Driver.getStdLibPath()` search in this order:
+Both compiler implementations resolve the default standard-library manifest in this order:
 
-1. `KORAL_HOME` (expects `$KORAL_HOME/std/std.koral` and `$KORAL_HOME/std/koral.json`)
-2. `std/std.koral` / `std/koral.json` in current working directory
-3. `std/std.koral` / `std/koral.json` in parent directory
-4. `std/std.koral` / `std/koral.json` in grandparent directory
+1. `std/koral.json` relative to the running executable, walking upward to its bundle/repository
+2. `KORAL_HOME/std/koral.json`
+3. `std/koral.json` in the current directory or its two immediate parents
 
-If you run `koralc` outside the repository root, set `KORAL_HOME` explicitly.
+An installed release therefore uses its own colocated `std/` and runtime even if the shell points
+`KORAL_HOME` elsewhere. `--std-config <path>` is an explicit per-invocation override; the selected
+manifest's parent supplies both Koral std sources and all native runtime C units. Prefer
+`--std-config` for a standalone binary copied away from its bundle; `KORAL_HOME` remains available
+as a development fallback.
 
 ```bash
 # macOS / Linux
@@ -440,6 +458,7 @@ $env:KORAL_HOME = "C:\path\to\koral"
 Notes:
 
 - If the driver cannot find std sources or `std/koral.json`, it prints an error and exits.
+- `KORAL_HOME` is a development fallback, not the normal installed-release configuration.
 - `Driver.getStdLibPath()` is also used to add `std/` include path and `koral_runtime.c` to clang when available.
 
 ## Module System Rules That Commonly Drift

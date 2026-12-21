@@ -128,12 +128,15 @@ koral-<version>-<os>-<arch>/
   bin/koralc[.exe]
   std/
   LICENSE
+  VERSION
   INSTALL.md
 ```
 
 `std/` 必须随 compiler 一起发布：`koralc` 需要 `std/koral.json`、Koral std 源码、runtime C
-和平台 native C source 才能构建普通程序。`INSTALL.md` 只说明解压位置、`KORAL_HOME`、
-`clang` 前置和 smoke-test 命令，不承载可执行逻辑。
+和平台 native C source 才能构建普通程序。普通安装直接从 `bin/` 调用，compiler 必须优先使用
+archive 内同根 `std/`；不要求也不应把 `KORAL_HOME` 指到源码 checkout。`INSTALL.md` 只说明
+解压位置、`clang` 前置和 smoke-test 命令，不承载可执行逻辑。`--std-config` 是唯一明确的
+alternate std 入口，而且语义 manifest 与 runtime 必须来自同一个 manifest parent。
 
 0.5.1 的最小完整 host 矩阵是 `macos-aarch64`、`linux-x86_64` 与 `windows-x86_64`。
 Apple Silicon 与 Intel 之间不做 universal binary；新增 Intel macOS 或 ARM Linux 后也分别发
@@ -152,12 +155,18 @@ provenance，并从 zip 重新解压运行单文件、manifest build/test。正�
 scripts/package-release.sh \
   --compiler .verify-work/s2/koralc \
   --target <os>-<arch> \
+  --expected-commit "$SOURCE_COMMIT" \
+  --expected-tag "v$VERSION" \
   --output dist
 ```
 
 脚本生成 `.sha256` 与 provenance。下一版 `bootstrap/stage0` pin 再把该 SHA-256 提交进 Git，
 因此下载校验不依赖同一 Release 页上的旁证，也不需要维护额外密钥。`--allow-dirty` /
 `--allow-untagged` 只给本地 dry run，正式发布不使用。
+
+`KORAL_STAGE0` 必须指向完整解压 package 中的 `bin/koralc[.exe]`，不能只复制二进制。
+`scripts/release-gate.sh` 会检查 package 的 `VERSION`、`std/koral.json` 和全部 runtime C source，
+并用该 package 自己的 `KORAL_HOME` 构建 stage1；随后仓库 std 只用于新 stage1/compiler。
 
 ## 必须做的适配
 
@@ -229,11 +238,12 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
 ### 构建身份
 
 - HEAD 是干净工作树的明确 tag / commit；`koralc --version` 输出版本与 host OS/arch，
-  source commit、build mode 和 toolchain 落在 provenance，不依赖编译器查询 Git。
+  source commit 和 toolchain 落在 provenance，不依赖编译器查询 Git。
 - stage1 由当前 bridge seed 构建；stage1→stage2→stage3 生成 C 逐字相同，dangling-call scan
   为 0，固定点 C 只作内部证据。
 - 每个 target 的 release binary 由 stage2 C 通过该 matrix job 固定版本的 clang 构建；
-  toolchain、`clang` flags、runtime sources、std commit 与 Swift seed 写进 provenance。
+  toolchain、source commit、std commit 身份与 Swift/clang 版本落在 provenance，runtime
+  sources 由 tag source 和发布验证器逐字节绑定。
 - `scripts/verify.sh` 全绿，包括 seed/primary/stage2/differential、samples、toolchain、
   std capability 和 runtime pins。
 
@@ -242,11 +252,13 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
 - package 只含 `bin/koralc[.exe]`、完整 tracked `std/`、LICENSE、INSTALL；不得含 generated C、
   `.o`、tests、`compiler-reference/` 或本机绝对路径。
 - 解压到新的临时目录，在不带仓库 checkout、Swift、已配置 `KORAL_HOME` 的干净 shell 中：
-  1. 设置该解压目录为 `KORAL_HOME`；
+  1. 不设置 repository `KORAL_HOME`；额外用一个故意错误的值证明不影响 colocated bundle；
   2. `koralc --version` 成功；
   3. 编译并运行单文件 `hello.koral`；
   4. 构建至少一个 manifest project 并跑测试；
-  5. 用 package 内的 std 完成 `koralc emit-c` / `build`。
+  5. 用 package 内的 std 完成 `koralc emit-c` / `build`；
+  6. 把裸 binary 复制到无 `std/` 的目录，显式传入 package `--std-config`；manifest
+     与 runtime 必须仍从同一 root 成功工作。
 - 每个平台检查 native 格式：macOS 用 Mach-O + `otool -L`，Linux 用 ELF + `ldd`，Windows
   直接校验 PE machine；用户态 package 不得隐藏 Swift runtime 或仓库内动态库。
 - 记录 archive 大小，避免 package 逐版意外膨胀。macOS strip 后重新做 ad-hoc `codesign`；
@@ -260,6 +272,13 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
   Release 真实性判断。
 - 从 manifest URL 下载到新 cache 后必须逐字复验 SHA-256，大小、tag、commit 和 target 同时匹配。
 - Release asset 以版本命名且永不覆盖。下一版 bootstrap 的 URL 只能指 immutable versioned asset。
+- `.github/workflows/release.yml` 只接受 `v[0-9]+.[0-9]+.[0-9]+` tag push，job 内再用严格
+  SemVer（禁止前导零）复核 `VERSION`；build job 只有 read 权限且不持久化 checkout credential，
+  只有 publish job 有 `contents: write`。三个 first-party action 都 pin 到 commit SHA。
+- publish job 独立校验正好 9 个文件、LF metadata、archive native 格式、tracked `std/` 字节、
+  source commit、tag、target 和 SHA-256。已有同名 Release 必须失败，不能 `--clobber` 或上传替换。
+- `release-retry/*`、跨 run artifact 复用与 `workflow_dispatch` 不得作为恢复入口；GitHub 上只重跑
+  同一 run。源码或 tooling 已改变时必须创建新 patch tag。
 
 ### 当前已知阻塞项
 
@@ -274,12 +293,18 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
   后必须重新生成最终 checksum/provenance；
 - 已用发布的 0.5.0 macOS native compiler（校验其 Release SHA-256）独立构建 0.5.1，
   1482/1482、stage2/3 fixed point 与 RC `0/0` 全绿；这条验证没有调用 Swift；
-- 仓库已提供 `.github/workflows/release.yml`：tag 或受控 retry branch 启动后，在
+- 0.5.1 已通过公开三平台 Release 发布；其现有 asset 是 immutable 历史产物，不能覆盖重打包。
+  新 hardened workflow 仅用于后续 tag。
+- 0.5.2 是下一 patch candidate：修复 Release 权限/覆盖边界，强制 stage0 使用完整
+  package，并把 released compiler 固定到其 colocated `std/runtime`。本机 Swift seed 与 native
+  stage0 两条 gate 均已通过 1482/1482、stage2/3 fixed point 与 RC pin；Linux/Windows 仍由
+  tag workflow 在各自 host 验证后才可发布。
+- 仓库已提供 `.github/workflows/release.yml`：tag push 后，在
   `macos-aarch64`、`linux-x86_64`、`windows-x86_64` matrix 上各自跑 clean stage0→stage1、
   1482 主门、stage2/3 固定点、dangling scan 与 RC `0/0`，再从 stage2 打 native package。
   macOS/Linux 使用 runner 自带 Swift seed 以避免复制整套 toolchain 占满 image；Windows
   使用 pin 过的 Swift 6.4.3 setup action。
-  publish job 汇总三平台 zip/checksum/provenance 后只创建一次 Release。重型
+  build job 只有 read 权限，publish job 只创建、不覆盖 Release。重型
   differential/10k/TSan/std 全链保留为发布前独立 gate，不串进 hosted release job。
   asset 可访问后再用独立提交把 `0.5.1` 钉成下一版 stage0；
 - macOS binary 仅是 ad-hoc / linker-signed，Gatekeeper 可能要求用户明确批准；这不是 Koral

@@ -422,9 +422,10 @@ public class Driver {
     targetSpec: ResolvedModuleSpec,
     registry: PackageRegistry,
     root: LoadedPackage,
-    testMode: Bool
+    testMode: Bool,
+    stdManifestPath: String?
   ) throws -> (unit: CompilationUnit, resolver: ModuleResolver) {
-    let resolver = initializeModuleResolver()
+    let resolver = initializeModuleResolver(stdManifestPath: stdManifestPath)
     resolver.testMode = testMode
     resolver.testRootModuleName = targetSpec.fullName
     resolver.registry = registry
@@ -620,7 +621,8 @@ public class Driver {
     stdConfigPath: String?
   ) throws {
     let packageConfigURL = URL(fileURLWithPath: packageConfigPath).standardized
-    let resolvedStdConfigPath = noStd ? nil : (stdConfigPath ?? getStdManifestPath())
+    let runtimeStdManifestPath = stdConfigPath ?? getStdManifestPath()
+    let resolvedStdConfigPath = noStd ? nil : runtimeStdManifestPath
     let registry = try loadPackageRegistry(
       rootManifestPath: packageConfigURL.path,
       stdManifestPath: resolvedStdConfigPath,
@@ -644,7 +646,12 @@ public class Driver {
     let targetSpec = try resolveTargetSpec(named: targetFullName, root: root, registry: registry)
 
     let (unit, _) = try loadCompilationUnit(
-      targetSpec: targetSpec, registry: registry, root: root, testMode: mode == .test)
+      targetSpec: targetSpec,
+      registry: registry,
+      root: root,
+      testMode: mode == .test,
+      stdManifestPath: runtimeStdManifestPath
+    )
 
     let packageRootURL = packageConfigURL.deletingLastPathComponent()
     let outputDirectory: URL
@@ -667,6 +674,7 @@ public class Driver {
       baseName: baseName,
       outputDirectory: outputDirectory,
       mode: mode,
+      runtimeStdManifestPath: runtimeStdManifestPath,
       stdDisplayName: resolvedStdConfigPath ?? "std/koral.json",
       userDisplayName: targetFullName,
       stdGlobalNodes: parts.stdGlobalNodes,
@@ -687,13 +695,14 @@ public class Driver {
     stdConfigPath: String?
   ) throws {
     let entryURL = URL(fileURLWithPath: entryFilePath).standardized
-    let resolver = initializeModuleResolver()
+    let runtimeStdManifestPath = stdConfigPath ?? getStdManifestPath()
+    let resolver = initializeModuleResolver(stdManifestPath: runtimeStdManifestPath)
     let unit = CompilationUnit()
 
     // A bare file has no package of its own. The standard library is still
     // nameable -- `using "std/io";` is a package import even here -- so the
     // registry std brings with it is installed before the file is read.
-    if !noStd, let resolvedStdConfigPath = stdConfigPath ?? getStdManifestPath() {
+    if !noStd, let resolvedStdConfigPath = runtimeStdManifestPath {
       let stdRegistry = try loadPackageRegistry(
         rootManifestPath: resolvedStdConfigPath,
         stdManifestPath: resolvedStdConfigPath,
@@ -754,7 +763,8 @@ public class Driver {
       baseName: baseName,
       outputDirectory: outputDirectory,
       mode: mode,
-      stdDisplayName: stdConfigPath ?? "std/koral.json",
+      runtimeStdManifestPath: runtimeStdManifestPath,
+      stdDisplayName: runtimeStdManifestPath ?? "std/koral.json",
       userDisplayName: entryURL.path,
       stdGlobalNodes: parts.stdGlobalNodes,
       allGlobalNodes: parts.stdGlobalNodes + parts.userGlobalNodes,
@@ -770,6 +780,7 @@ public class Driver {
     baseName: String,
     outputDirectory: URL,
     mode: DriverCommand,
+    runtimeStdManifestPath: String?,
     stdDisplayName: String,
     userDisplayName: String,
     stdGlobalNodes: [GlobalNode],
@@ -929,11 +940,11 @@ public class Driver {
     // The generated C includes koral_runtime.h and needs every runtime C unit
     // at link time. A missing std is a hard error here -- proceeding without
     // it produces an unreadable clang failure instead of a diagnosis.
-    guard let stdPath = getStdLibPath() else {
+    guard let stdPath = getStdLibPath(manifestPath: runtimeStdManifestPath) else {
       throw NSError(
         domain: "Driver",
         code: 1,
-        userInfo: [NSLocalizedDescriptionKey: "Could not locate the standard library (std/). Set KORAL_HOME to the koral repository root, or run from inside it."]
+        userInfo: [NSLocalizedDescriptionKey: "Could not locate the standard library (std/). Use an extracted release package or pass --std-config explicitly."]
       )
     }
     let runtimeRelativePaths = [
@@ -1303,6 +1314,14 @@ public class Driver {
   }
 
   func getStdManifestPath() -> String? {
+    // Installed and stage0 binaries bind to the std tree shipped beside the
+    // executable. KORAL_HOME and cwd lookup remain development fallbacks.
+    if let exePath = Bundle.main.executableURL ?? CommandLine.arguments.first.map({ URL(fileURLWithPath: $0) }) {
+      if let found = searchUpward(from: exePath.deletingLastPathComponent(), suffix: "std/koral.json") {
+        return found
+      }
+    }
+
     if let koralHome = ProcessInfo.processInfo.environment["KORAL_HOME"] {
       let path = URL(fileURLWithPath: koralHome).appendingPathComponent("std/koral.json").path
       if FileManager.default.fileExists(atPath: path) {
@@ -1322,49 +1341,24 @@ public class Driver {
       }
     }
 
-    // Relative to the executable: <repo>/bin/compiler/koralc -> <repo>/std.
-    if let exePath = Bundle.main.executableURL ?? CommandLine.arguments.first.map({ URL(fileURLWithPath: $0) }) {
-      if let found = searchUpward(from: exePath.deletingLastPathComponent(), suffix: "std/koral.json") {
-        return found
-      }
-    }
-
     return nil
   }
   
   /// Gets the standard library directory path
   func getStdLibPath() -> String? {
-    if let stdManifestPath = getStdManifestPath() {
-      return URL(fileURLWithPath: stdManifestPath).deletingLastPathComponent().path
-    }
+    getStdLibPath(manifestPath: getStdManifestPath())
+  }
 
-    // Check KORAL_HOME environment variable first
-    if let koralHome = ProcessInfo.processInfo.environment["KORAL_HOME"] {
-        let path = URL(fileURLWithPath: koralHome).appendingPathComponent("std").path
-        if FileManager.default.fileExists(atPath: path) {
-            return path
-        }
+  func getStdLibPath(manifestPath: String?) -> String? {
+    guard let manifestPath, FileManager.default.fileExists(atPath: manifestPath) else {
+      return nil
     }
-
-    // Fallback: Try common relative locations (package root, repo root, build dirs)
-    let currentURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-    let candidatePaths = [
-      currentURL.appendingPathComponent("std").path,
-      currentURL.deletingLastPathComponent().appendingPathComponent("std").path,
-      currentURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("std").path
-    ]
-    for path in candidatePaths {
-      if FileManager.default.fileExists(atPath: path) {
-        return path
-      }
-    }
-
-    return nil
+    return URL(fileURLWithPath: manifestPath).deletingLastPathComponent().path
   }
   
   /// Initializes the module resolver with appropriate paths
-  private func initializeModuleResolver() -> ModuleResolver {
-    let stdLibPath = getStdLibPath()
+  private func initializeModuleResolver(stdManifestPath: String?) -> ModuleResolver {
+    let stdLibPath = getStdLibPath(manifestPath: stdManifestPath)
     return ModuleResolver(stdLibPath: stdLibPath, externalPaths: [])
   }
 

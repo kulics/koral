@@ -106,25 +106,43 @@ resolve_clang() {
 CLANG="$(resolve_clang)"
 if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
   export KORAL_CLANG="$(cygpath -w "$CLANG")"
-  export KORAL_HOME="$(cygpath -w "$ROOT")"
+  ROOT_KORAL_HOME="$(cygpath -w "$ROOT")"
 else
   export KORAL_CLANG="$CLANG"
-  export KORAL_HOME="$ROOT"
+  ROOT_KORAL_HOME="$ROOT"
 fi
 
 SEED=""
-SEED_COPY=""
+SEED_HOME=""
+SEED_KORAL_HOME=""
 if [ -n "${KORAL_STAGE0:-}" ]; then
   SEED="$(resolve_executable "$KORAL_STAGE0" || true)"
   if [ -z "$SEED" ]; then
     echo "error: KORAL_STAGE0 does not name an executable: $KORAL_STAGE0" >&2
     exit 1
   fi
-  SEED_COPY="$(mktemp -d "${TMPDIR:-/tmp}/koral-stage0.XXXXXX")"
-  cp "$SEED" "$SEED_COPY/koralc$EXE"
-  chmod +x "$SEED_COPY/koralc$EXE"
-  SEED="$SEED_COPY/koralc$EXE"
-  trap 'rm -rf -- "$SEED_COPY"' EXIT
+  SEED_HOME="$(cd "$(dirname "$SEED")/.." && pwd -P)"
+  for required in \
+    "bin/koralc$EXE" \
+    VERSION \
+    std/koral.json \
+    std/koral_runtime.c \
+    std/runtime/koral_runtime_os.c \
+    std/runtime/koral_runtime_process.c \
+    std/runtime/koral_runtime_thread.c \
+    std/runtime/koral_runtime_net.c \
+    std/runtime/koral_runtime_unicode.c
+  do
+    if [ ! -f "$SEED_HOME/$required" ]; then
+      echo "error: KORAL_STAGE0 must reference a complete extracted release; missing $required" >&2
+      exit 1
+    fi
+  done
+  if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    SEED_KORAL_HOME="$(cygpath -w "$SEED_HOME")"
+  else
+    SEED_KORAL_HOME="$SEED_HOME"
+  fi
 else
   swift build -c release --package-path compiler-reference
   for candidate in \
@@ -140,10 +158,20 @@ else
     echo "error: Swift seed binary not found" >&2
     exit 1
   fi
+  SEED_HOME="$ROOT"
+  SEED_KORAL_HOME="$ROOT_KORAL_HOME"
 fi
 
 VERSION="$(tr -d '[:space:]' < VERSION)"
 EXPECTED_VERSION="koralc $VERSION ($TARGET)"
+if [ -n "${KORAL_STAGE0:-}" ]; then
+  STAGE0_VERSION="$(tr -d '[:space:]' < "$SEED_HOME/VERSION")"
+  STAGE0_IDENTITY="$(KORAL_HOME="$SEED_KORAL_HOME" "$SEED" --version)"
+  if [ "$STAGE0_IDENTITY" != "koralc $STAGE0_VERSION ($TARGET)" ]; then
+    echo "error: stage0 identity mismatch: $STAGE0_IDENTITY" >&2
+    exit 1
+  fi
+fi
 
 RUNTIME_C_SOURCES=(
   std/koral_runtime.c
@@ -158,15 +186,17 @@ WORK="$ROOT/.verify-work"
 rm -rf "$WORK"
 mkdir -p "$WORK/s2" "$WORK/s3" "$WORK/rc"
 
-"$SEED" build \
+KORAL_HOME="$SEED_KORAL_HOME" "$SEED" build \
   --package-config tests/compiler-runner/koral.json \
   --target-module compiler_runner \
   -o bin/compiler-test-runner
-"$SEED" build \
+KORAL_HOME="$SEED_KORAL_HOME" "$SEED" build \
   --package-config compiler/koral.json \
   --target-module koralc \
   --release \
   -o bin/compiler
+
+export KORAL_HOME="$ROOT_KORAL_HOME"
 
 "$ROOT/bin/compiler-test-runner/compiler_runner$EXE" \
   --compiler bootstrap \
