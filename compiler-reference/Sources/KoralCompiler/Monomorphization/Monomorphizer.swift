@@ -718,9 +718,8 @@ public class Monomorphizer {
         // Process `.givenDeclaration` nodes FIRST so `remappedFunctionDefIds`
         // is populated before other nodes resolve method references.
         var processedCount = processedRequestKeys.count
-        var iteration = 0
         var didProcess = true
-        while didProcess || iteration < 3 {
+        while didProcess {
             while let request = popNextPendingRequest() {
                 try processRequest(request)
             }
@@ -745,7 +744,6 @@ public class Monomorphizer {
 
             didProcess = processedRequestKeys.count != processedCount
             processedCount = processedRequestKeys.count
-            iteration += 1
         }
 
         // 构建静态方法查找表
