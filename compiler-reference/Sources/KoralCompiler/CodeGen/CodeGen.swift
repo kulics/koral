@@ -6,6 +6,7 @@ import Foundation
 // 这确保了 CodeGen 和 DefId 系统使用一致的标识符生成逻辑。
 
 public class CodeGen {
+  static let runtimeABIVersion = 9
   internal let context: CompilerContext
   var indent: String = ""
   var buffer: String = ""
@@ -733,7 +734,7 @@ public class CodeGen {
       #include <stdlib.h>
       #include <string.h>
       #include "koral_runtime.h"
-      #define KORAL_COMPILER_RUNTIME_ABI_VERSION 9
+      #define KORAL_COMPILER_RUNTIME_ABI_VERSION \(CodeGen.runtimeABIVersion)
       #ifndef KORAL_RUNTIME_ABI_VERSION
       #error "koral_runtime.h is missing KORAL_RUNTIME_ABI_VERSION"
       #elif KORAL_RUNTIME_ABI_VERSION != KORAL_COMPILER_RUNTIME_ABI_VERSION

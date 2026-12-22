@@ -22,7 +22,12 @@ cd ../compiler-reference && swift build -c release && cd ..
 
 The self-hosting compiler is intentionally release-built because the generated compiler runs the
 full frontend several times during bootstrap. Set `KORAL_PROFILE_PHASES=1` to print type-check,
-monomorphization, MIR and codegen timings from either compiler implementation.
+monomorphization, MIR, codegen and C-compilation timings from either compiler implementation.
+
+Builds cache the runtime's C object files by content, compiler ABI, clang identity, SDK, host and
+optimization flags. Runtime cache misses compile in parallel. The seed and self-hosting compilers
+share the default per-user cache; set `KORAL_CACHE_DIR` to relocate it or
+`KORAL_DISABLE_CACHE=1` for a cache-free diagnostic build.
 
 See [`../docs/implementation/bootstrap-productization.md`](../docs/implementation/bootstrap-productization.md)
 for the stage0 manifest, release, compatibility and deletion gates. Until the bridge release is

@@ -43,6 +43,14 @@ private type EmitCOutput(
     runtime_std_manifest_path: Option[String],
 );
 
+private type NativeCompileUnit(
+    source: String,
+    object_file: String,
+    cache_file: Option[String],
+    needs_compile: Bool,
+    is_runtime: Bool,
+);
+
 private type TestCase(
     index: Int,
     name: String,
@@ -114,6 +122,244 @@ private let phase_timing_enabled(): Bool = {
 private let profile_phase(label: String, start: MonoTime): Void = {
     if phase_timing_enabled() then {
         eprintln("[phase-ms] \(label) duration_ms=\(start.elapsed().as_milliseconds())");
+    };
+};
+
+private let object_cache_disabled(): Bool = {
+    return if env("KORAL_DISABLE_CACHE") is .Some(value) then value == "1" or value == "true" or value == "TRUE"
+    else false;
+};
+
+private let object_cache_base_path(): Option[Path] = {
+    if object_cache_disabled() then {
+        return Option[Path].None();
+    };
+
+    when env("KORAL_CACHE_DIR") in {
+        .Some(configured) then {
+            if not configured.is_empty() then {
+                return when absolute_path(configured.to_path()) in {
+                    .Ok(path) then Option[Path].Some(path),
+                    .Error(e) then {
+                        eprintln(
+                            "warning: runtime object cache disabled: \(e.message())",
+                        );
+                        Option[Path].None()
+                    },
+                };
+            };
+        },
+        .None() then {},
+    };
+
+    if host_os().is_windows() then {
+        when env("LOCALAPPDATA") in {
+            .Some(local) then {
+                if not local.is_empty() then {
+                    return Option[Path].Some(
+                        local.to_path().join("koral").join("Cache"),
+                    );
+                };
+            },
+            .None() then {},
+        };
+        return when home_dir() in {
+            .Some(home) then Option[Path].Some(
+                home.join("AppData").join("Local").join("koral").join("Cache"),
+            ),
+            .None() then {
+                eprintln(
+                    "warning: runtime object cache disabled: no LOCALAPPDATA or home directory",
+                );
+                Option[Path].None()
+            },
+        };
+    };
+
+    if host_os().is_macos() then {
+        return when home_dir() in {
+            .Some(home) then Option[Path].Some(home.join("Library").join("Caches").join("koral")),
+            .None() then {
+                eprintln(
+                    "warning: runtime object cache disabled: no home directory",
+                );
+                Option[Path].None()
+            },
+        };
+    };
+
+    when env("XDG_CACHE_HOME") in {
+        .Some(cache_home) then {
+            if not cache_home.is_empty() then {
+                return Option[Path].Some(cache_home.to_path().join("koral"));
+            };
+        },
+        .None() then {},
+    };
+    return when home_dir() in {
+        .Some(home) then Option[Path].Some(home.join(".cache").join("koral")),
+        .None() then {
+            eprintln(
+                "warning: runtime object cache disabled: no home directory",
+            );
+            Option[Path].None()
+        },
+    };
+};
+
+private let runtime_object_cache_directory(): Option[Path] = {
+    let base = object_cache_base_path() or else {
+        return Option[Path].None();
+    };
+    let cache_dir = base.join("runtime").join("v1");
+    create_dir_all(cache_dir) or let e in {
+        eprintln(
+            "warning: runtime object cache disabled: \(cache_dir.to_string()): \(e.message())",
+        );
+        return Option[Path].None();
+    };
+    return Option[Path].Some(cache_dir);
+};
+
+private let append_cache_input(
+    builder: StringBuilder,
+    label: String,
+    value: String,
+): Void = {
+    builder.push_string(label);
+    builder.push_byte('=');
+    builder.push_string(value);
+    builder.push_byte('\n');
+};
+
+private let runtime_cache_base_input(
+    std_path: String,
+    clang: String,
+    optimize_args: List[String],
+    sdk_path: Option[String],
+): Result[String] = {
+    let std_resolved = canonical_path(std_path.to_path()) or return;
+    let clang_resolved = canonical_path(clang.to_path()) or return;
+    let clang_info = file_info(clang_resolved) or return;
+    let mutable input = StringBuilder.new();
+    append_cache_input(input, "schema", "koral-runtime-object-v1");
+    append_cache_input(input, "abi", compiler_runtime_abi_version.to_string());
+    append_cache_input(input, "os", host_os().name());
+    append_cache_input(input, "arch", host_arch().name());
+    append_cache_input(input, "clang", clang_resolved.to_string());
+    append_cache_input(input, "clang-size", clang_info.file_size().to_string());
+    append_cache_input(
+        input,
+        "clang-mtime-seconds",
+        clang_info.modified_time().to_unix_seconds().to_string(),
+    );
+    append_cache_input(input, "std", std_resolved.to_string());
+    append_cache_input(
+        input,
+        "sdk",
+        when sdk_path in {
+            .Some(path) then path,
+            .None() then "",
+        },
+    );
+    append_cache_input(input, "flags", optimize_args.join_to_string("\n"));
+
+    for relative in [
+        "koral_runtime.h",
+        "runtime/internal.h",
+        "runtime/unicode_properties_data.h",
+        "runtime/unicode_normalization_data.h",
+    ] then {
+        let dependency = std_resolved.join(relative);
+        let content = read_text_file(dependency) or return;
+        append_cache_input(input, "dependency-path", dependency.to_string());
+        append_cache_input(input, "dependency-content", content);
+    };
+    return Result[String].Ok(input.to_string());
+};
+
+private let runtime_cache_key(
+    base_input: String,
+    source: String,
+): Result[String] = {
+    let source_resolved = canonical_path(source.to_path()) or return;
+    let content = read_text_file(source_resolved) or return;
+    let mutable input = StringBuilder.new();
+    input.push_string(base_input);
+    append_cache_input(input, "source-path", source_resolved.to_string());
+    append_cache_input(input, "source-content", content);
+    return Result[String].Ok(module_identity_hash(input.to_string()));
+};
+
+private let is_nonempty_file(path: String): Bool = {
+    return when file_info(path.to_path()) in {
+        .Ok(info) then info.is_file() and info.file_size() > 0,
+        .Error(_) then false,
+    };
+};
+
+private let remove_runtime_cache_temporary(path: String): Void = {
+    if not path_exists(path.to_path()) then {
+        return;
+    };
+    when remove_file(path) in {
+        .Ok(_) then {},
+        .Error(e) then {
+            eprintln(
+                "warning: could not remove runtime object temporary \(path): \(e.message())",
+            );
+        },
+    };
+};
+
+private let publish_runtime_cache_object(
+    object_file: String,
+    cache_file: String,
+): String = {
+    if is_nonempty_file(cache_file) then {
+        remove_runtime_cache_temporary(object_file);
+        return cache_file;
+    };
+    if path_exists(cache_file.to_path()) then {
+        when remove_file(cache_file) in {
+            .Ok(_) then {},
+            .Error(e) then {
+                eprintln(
+                    "warning: could not replace invalid runtime object cache entry \(cache_file): \(e.message())",
+                );
+            },
+        };
+    };
+    when rename_path(object_file, to = cache_file) in {
+        .Ok(_) then return cache_file,
+        .Error(e) then {
+            if is_nonempty_file(cache_file) then {
+                remove_runtime_cache_temporary(object_file);
+                return cache_file;
+            };
+            eprintln(
+                "warning: runtime object cache publication failed for \(cache_file): \(e.message())",
+            );
+            return object_file;
+        },
+    };
+};
+
+private let macos_sdk_path(): Option[String] = {
+    if not host_os().is_macos() then {
+        return Option[String].None();
+    };
+    return when Command.new("xcrun").args(["--show-sdk-path"]).run_output() in {
+        .Ok(output) then {
+            if not output.is_success() then {
+                Option[String].None()
+            } else {
+                let path = output.stdout_text_lossy().trim_ascii();
+                if path.is_empty() then Option[String].None()
+                else Option[String].Some(path)
+            }
+        },
+        .Error(_) then Option[String].None(),
     };
 };
 
@@ -365,6 +611,11 @@ private let print_usage(): Void = {
     println("  --release                 -O2      (optimized)");
     println("  --optimize <level>        Explicit clang level: 0, 1, 2, 3, s or fast");
     println("                            Default: -O1");
+    println("");
+    println("Environment:");
+    println("  KORAL_CACHE_DIR       Override the per-user build-object cache root");
+    println("  KORAL_DISABLE_CACHE   Set to 1/true to compile without the runtime cache");
+    println("  KORAL_PROFILE_PHASES  Set to 1/true to print compiler phase timings");
 };
 
 private let print_version(): Void = {
@@ -1338,16 +1589,14 @@ private let runtime_link_libraries(
     );
 };
 
-// Compile one C unit to an object file. Uses Inherit stdio (no pipe) to avoid
-// buffer deadlock, mirroring Swift runSubprocess.
-private let compile_c_unit(
-    clang: String,
+private let c_compile_args(
     source: String,
     obj_file: String,
     std_path: String,
-    include_dir: String,
+    include_dir: Option[String],
     optimize_args: List[String],
-): Bool = {
+    sdk_path: Option[String],
+): List[String] = {
     let mutable args = List[String].new();
     args.push("-c");
     args.push(source);
@@ -1355,14 +1604,68 @@ private let compile_c_unit(
     args.push(obj_file);
     args.push("-I");
     args.push(std_path);
-    args.push("-I");
-    args.push(include_dir);
+    when include_dir in {
+        .Some(path) then {
+            args.push("-I");
+            args.push(path);
+        },
+        .None() then {},
+    };
     for opt in optimize_args then {
         args.push(opt);
     };
-    let status = Command.new(clang).args(args).with_stdout(IoRedirect.Inherit()).with_stderr(
-        IoRedirect.Inherit(),
-    ).run() or let e in {
+    when sdk_path in {
+        .Some(path) then {
+            args.push("-isysroot");
+            args.push(path);
+        },
+        .None() then {},
+    };
+    return args;
+};
+
+private let spawn_c_unit(
+    clang: String,
+    source: String,
+    obj_file: String,
+    std_path: String,
+    include_dir: Option[String],
+    optimize_args: List[String],
+    sdk_path: Option[String],
+): Result[Process] = {
+    return Command.new(clang).args(
+        c_compile_args(
+            source,
+            obj_file,
+            std_path,
+            include_dir,
+            optimize_args,
+            sdk_path,
+        ),
+    ).with_stdout(IoRedirect.Inherit()).with_stderr(IoRedirect.Inherit()).spawn();
+};
+
+// Compile one C unit to an object file. Uses Inherit stdio (no pipe) to avoid
+// buffer deadlock, mirroring Swift runSubprocess.
+private let compile_c_unit(
+    clang: String,
+    source: String,
+    obj_file: String,
+    std_path: String,
+    include_dir: Option[String],
+    optimize_args: List[String],
+    sdk_path: Option[String],
+): Bool = {
+    let status = Command.new(clang).args(
+        c_compile_args(
+            source,
+            obj_file,
+            std_path,
+            include_dir,
+            optimize_args,
+            sdk_path,
+        ),
+    ).with_stdout(IoRedirect.Inherit()).with_stderr(IoRedirect.Inherit()).run() or let e in {
         eprintln("clang: failed to run: \(e.message())");
         return false;
     };
@@ -1383,6 +1686,7 @@ private let run_clang(
     runtime_std_manifest_path: Option[String],
     optimize_args: List[String],
 ): Bool = {
+    let clang_start = MonoTime.now();
     let clang = find_clang() or let e in {
         eprintln(e.message());
         return false;
@@ -1431,24 +1735,51 @@ private let run_clang(
         return false;
     };
 
-    // Units: the generated C first, then the runtime, then the c_sources.
-    let out_dir = c_file.to_path().dir_name().to_string();
-    let mutable units = List[String].new();
-    units.push(c_file);
-    for runtime_source in runtime_sources then {
-        units.push(runtime_source);
-    };
-    for source in c_sources then {
-        units.push(source);
+    let sdk_path = macos_sdk_path();
+    let cache_dir = runtime_object_cache_directory();
+    let mutable cache_base = Option[String].None();
+    when cache_dir in {
+        .Some(_) then {
+            when runtime_cache_base_input(std_path, clang, optimize_args, sdk_path) in {
+                .Ok(input) then {
+                    cache_base = Option[String].Some(input);
+                },
+                .Error(e) then {
+                    eprintln(
+                        "warning: runtime object cache disabled: \(e.message())",
+                    );
+                },
+            };
+        },
+        .None() then {},
     };
 
-    // The generated C compiles with full warnings on: real codegen mistakes
-    // must not hide behind a blanket silence. The one known-benign artifact
-    // (foreign declarations of C-library builtins) is silenced at its own
-    // emission site with a scoped pragma.
-    let mutable obj_files = List[String].new();
+    // Stable link order is independent of cache and concurrency. Runtime misses
+    // compile in parallel while the generated C and package-native units compile
+    // synchronously; cache publication happens after all children succeed.
+    let out_dir = c_file.to_path().dir_name().to_string();
+    let mutable units = List[NativeCompileUnit].new();
     let mutable obj_stems = Dict[String, Int].new();
-    for source in units then {
+
+    let generated_path = c_file.to_path();
+    let generated_base = generated_path.base_name();
+    let generated_ext = generated_path.ext_name();
+    let generated_stem = if generated_ext.is_empty() then generated_base
+    else generated_base.substring(.Until(generated_base.count() - generated_ext.count()));
+    obj_stems.insert(generated_stem, 1);
+    units.push(
+        NativeCompileUnit(
+            c_file,
+            out_dir.to_path().join(generated_stem + ".o").to_string(),
+            Option[String].None(),
+            true,
+            false,
+        ),
+    );
+
+    let mutable runtime_cache_hits = 0;
+    let mutable runtime_cache_misses = 0;
+    for source in runtime_sources then {
         let source_path = source.to_path();
         let base = source_path.base_name();
         let ext = source_path.ext_name();
@@ -1457,11 +1788,147 @@ private let run_clang(
         let count = obj_stems.get(stem) or else 0;
         obj_stems.insert(stem, count + 1);
         let unique_stem = if count == 0 then stem else "\(stem)_\(count)";
-        let obj_file = out_dir.to_path().join(unique_stem + ".o").to_string();
-        if not compile_c_unit(clang, source, obj_file, std_path, out_dir, optimize_args) then {
-            return false;
+        let mutable obj_file = out_dir.to_path().join(unique_stem + ".o").to_string();
+        let mutable cache_file = Option[String].None();
+        let mutable needs_compile = true;
+        when cache_dir in {
+            .Some(directory) then {
+                when cache_base in {
+                    .Some(base_input) then {
+                        when runtime_cache_key(base_input, source) in {
+                            .Ok(key) then {
+                                let cached = directory.join("\(stem)-\(key).o").to_string();
+                                if is_nonempty_file(cached) then {
+                                    obj_file = cached;
+                                    needs_compile = false;
+                                    runtime_cache_hits += 1;
+                                } else {
+                                    obj_file = out_dir.to_path().join(
+                                        ".\(stem)-\(current_pid())-\(key).o",
+                                    ).to_string();
+                                    cache_file = Option[String].Some(cached);
+                                    runtime_cache_misses += 1;
+                                };
+                            },
+                            .Error(e) then {
+                                eprintln(
+                                    "warning: runtime object cache disabled for \(stem): \(e.message())",
+                                );
+                            },
+                        };
+                    },
+                    .None() then {},
+                };
+            },
+            .None() then {},
         };
-        obj_files.push(obj_file);
+        units.push(
+            NativeCompileUnit(
+                source,
+                obj_file,
+                cache_file,
+                needs_compile,
+                true,
+            ),
+        );
+    };
+    for source in c_sources then {
+        let source_path = source.to_path();
+        let base = source_path.base_name();
+        let ext = source_path.ext_name();
+        let stem = if ext.is_empty() then base
+        else base.substring(.Until(base.count() - ext.count()));
+        let count = obj_stems.get(stem) or else 0;
+        obj_stems.insert(stem, count + 1);
+        let unique_stem = if count == 0 then stem else "\(stem)_\(count)";
+        units.push(
+            NativeCompileUnit(
+                source,
+                out_dir.to_path().join(unique_stem + ".o").to_string(),
+                Option[String].None(),
+                true,
+                false,
+            ),
+        );
+    };
+
+    let mutable runtime_processes = List[Process].new();
+    let mutable compile_ok = true;
+    for unit in units then {
+        if not unit.needs_compile or not unit.is_runtime then {
+            continue;
+        };
+        when spawn_c_unit(
+            clang,
+            unit.source,
+            unit.object_file,
+            std_path,
+            Option[String].None(),
+            optimize_args,
+            sdk_path,
+        ) in {
+            .Ok(child) then {
+                runtime_processes.push(child);
+            },
+            .Error(e) then {
+                eprintln("clang: failed to run: \(e.message())");
+                compile_ok = false;
+                break;
+            },
+        };
+    };
+    if compile_ok then {
+        for unit in units then {
+            if not unit.needs_compile or unit.is_runtime then {
+                continue;
+            };
+            if not compile_c_unit(
+                clang,
+                unit.source,
+                unit.object_file,
+                std_path,
+                Option[String].Some(out_dir),
+                optimize_args,
+                sdk_path,
+            ) then {
+                compile_ok = false;
+                break;
+            };
+        };
+    };
+    for child in runtime_processes then {
+        when child.wait() in {
+            .Ok(status) then {
+                if not status.is_success() then {
+                    compile_ok = false;
+                };
+            },
+            .Error(e) then {
+                eprintln("clang: failed to wait: \(e.message())");
+                compile_ok = false;
+            },
+        };
+    };
+    if not compile_ok then {
+        return false;
+    };
+
+    let mutable obj_files = List[String].new();
+    for unit in units then {
+        obj_files.push(
+            when unit.cache_file in {
+                .Some(cache_file) then publish_runtime_cache_object(
+                    unit.object_file,
+                    cache_file,
+                ),
+                .None() then unit.object_file,
+            },
+        );
+    };
+    if phase_timing_enabled() then {
+        eprintln(
+            "[cache] runtime objects hit=\(runtime_cache_hits) miss=\(runtime_cache_misses)",
+        );
     };
 
     let mutable clang_args = List[String].new();
@@ -1499,6 +1966,13 @@ private let run_clang(
         seen_libs.insert(lib);
         clang_args.push("-l\(lib)");
     };
+    when sdk_path in {
+        .Some(path) then {
+            clang_args.push("-isysroot");
+            clang_args.push(path);
+        },
+        .None() then {},
+    };
 
     // Use Inherit stdio so clang output goes directly to terminal (no pipe deadlock)
     let status = Command.new(clang).args(clang_args).with_stdout(IoRedirect.Inherit()).with_stderr(
@@ -1510,6 +1984,7 @@ private let run_clang(
     if not status.is_success() then {
         return false;
     };
+    profile_phase("clang", clang_start);
     return true;
 };
 

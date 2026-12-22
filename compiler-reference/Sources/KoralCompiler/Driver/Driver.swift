@@ -15,6 +15,14 @@ enum DriverCommand: String {
 }
 
 public class Driver {
+  private struct NativeCompileUnit {
+    let sourceURL: URL
+    let objectURL: URL
+    let cacheURL: URL?
+    let needsCompile: Bool
+    let isRuntime: Bool
+  }
+
   /// Source manager for error rendering with code snippets
   private var sourceManager = SourceManager()
 
@@ -89,6 +97,192 @@ public class Driver {
     }
     let durationMs = (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
     writeStderr("[phase-ms] \(message) duration_ms=\(durationMs)")
+  }
+
+  private func cacheDisabled() -> Bool {
+    envFlag("KORAL_DISABLE_CACHE")
+  }
+
+  private func cacheDirectory() -> URL? {
+    if cacheDisabled() {
+      return nil
+    }
+
+    let environment = ProcessInfo.processInfo.environment
+    let baseURL: URL
+    if let configured = environment["KORAL_CACHE_DIR"], !configured.isEmpty {
+      baseURL = URL(fileURLWithPath: configured).standardizedFileURL
+    } else {
+      #if os(Windows)
+      if let localAppData = environment["LOCALAPPDATA"], !localAppData.isEmpty {
+        baseURL = URL(fileURLWithPath: localAppData)
+          .appendingPathComponent("koral")
+          .appendingPathComponent("Cache")
+      } else {
+        baseURL = FileManager.default.homeDirectoryForCurrentUser
+          .appendingPathComponent("AppData")
+          .appendingPathComponent("Local")
+          .appendingPathComponent("koral")
+          .appendingPathComponent("Cache")
+      }
+      #elseif os(macOS)
+      baseURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library")
+        .appendingPathComponent("Caches")
+        .appendingPathComponent("koral")
+      #else
+      if let xdgCacheHome = environment["XDG_CACHE_HOME"], !xdgCacheHome.isEmpty {
+        baseURL = URL(fileURLWithPath: xdgCacheHome).appendingPathComponent("koral")
+      } else {
+        baseURL = FileManager.default.homeDirectoryForCurrentUser
+          .appendingPathComponent(".cache")
+          .appendingPathComponent("koral")
+      }
+      #endif
+    }
+
+    let directory = baseURL
+      .appendingPathComponent("runtime")
+      .appendingPathComponent("v1")
+    do {
+      try FileManager.default.createDirectory(
+        at: directory,
+        withIntermediateDirectories: true
+      )
+      return directory
+    } catch {
+      writeStderr(
+        "warning: runtime object cache disabled: \(directory.path): \(error.localizedDescription)"
+      )
+      return nil
+    }
+  }
+
+  private func isNonemptyFile(_ url: URL) -> Bool {
+    guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+          let type = attributes[.type] as? FileAttributeType,
+          type == .typeRegular,
+          let size = attributes[.size] as? NSNumber,
+          size.int64Value > 0 else {
+      return false
+    }
+    return true
+  }
+
+  private func appendCacheInput(_ target: inout String, _ label: String, _ value: String) {
+    target += label
+    target += "="
+    target += value
+    target += "\n"
+  }
+
+  private func runtimeCacheBaseInput(
+    stdPath: String,
+    clangPath: String,
+    optimizeArgs: [String],
+    sdkPath: String?
+  ) throws -> String {
+    let stdURL = URL(fileURLWithPath: stdPath)
+      .standardizedFileURL
+      .resolvingSymlinksInPath()
+    let clangURL = URL(fileURLWithPath: clangPath)
+      .standardizedFileURL
+      .resolvingSymlinksInPath()
+    let clangAttributes = try FileManager.default.attributesOfItem(atPath: clangURL.path)
+    let clangSize = (clangAttributes[.size] as? NSNumber)?.int64Value ?? 0
+    let clangModified = Int64(
+      (clangAttributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    )
+
+    var input = ""
+    appendCacheInput(&input, "schema", "koral-runtime-object-v1")
+    appendCacheInput(&input, "abi", String(CodeGen.runtimeABIVersion))
+    appendCacheInput(&input, "os", hostOSAtom)
+    appendCacheInput(&input, "arch", BuildTarget.archAtom)
+    appendCacheInput(&input, "clang", clangURL.path)
+    appendCacheInput(&input, "clang-size", String(clangSize))
+    appendCacheInput(&input, "clang-mtime-seconds", String(clangModified))
+    appendCacheInput(&input, "std", stdURL.path)
+    appendCacheInput(&input, "sdk", sdkPath ?? "")
+    appendCacheInput(&input, "flags", optimizeArgs.joined(separator: "\n"))
+
+    for relativePath in [
+      "koral_runtime.h",
+      "runtime/internal.h",
+      "runtime/unicode_properties_data.h",
+      "runtime/unicode_normalization_data.h",
+    ] {
+      let url = stdURL.appendingPathComponent(relativePath)
+      appendCacheInput(
+        &input,
+        "dependency-path",
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+      )
+      appendCacheInput(&input, "dependency-content", try String(contentsOf: url, encoding: .utf8))
+    }
+    return input
+  }
+
+  private func runtimeCacheKey(
+    baseInput: String,
+    sourceURL: URL
+  ) throws -> String {
+    var input = baseInput
+    appendCacheInput(
+      &input,
+      "source-path",
+      sourceURL.standardizedFileURL.resolvingSymlinksInPath().path
+    )
+    appendCacheInput(
+      &input,
+      "source-content",
+      try String(contentsOf: sourceURL, encoding: .utf8)
+    )
+    return moduleIdentityHash(input)
+  }
+
+  private func removeCachedRuntimeTemporary(_ objectURL: URL) {
+    guard FileManager.default.fileExists(atPath: objectURL.path) else {
+      return
+    }
+    do {
+      try FileManager.default.removeItem(at: objectURL)
+    } catch {
+      writeStderr(
+        "warning: could not remove runtime object temporary \(objectURL.path): \(error.localizedDescription)"
+      )
+    }
+  }
+
+  private func installCachedRuntimeObject(from objectURL: URL, to cacheURL: URL) -> URL {
+    if isNonemptyFile(cacheURL) {
+      removeCachedRuntimeTemporary(objectURL)
+      return cacheURL
+    }
+
+    if FileManager.default.fileExists(atPath: cacheURL.path) {
+      do {
+        try FileManager.default.removeItem(at: cacheURL)
+      } catch {
+        writeStderr(
+          "warning: could not replace invalid runtime object cache entry \(cacheURL.path): \(error.localizedDescription)"
+        )
+      }
+    }
+
+    do {
+      try FileManager.default.moveItem(at: objectURL, to: cacheURL)
+      return cacheURL
+    } catch {
+      if isNonemptyFile(cacheURL) {
+        removeCachedRuntimeTemporary(objectURL)
+        return cacheURL
+      }
+      writeStderr(
+        "warning: runtime object cache publication failed for \(cacheURL.path): \(error.localizedDescription)"
+      )
+      return objectURL
+    }
   }
 
   public func run(args: [String]) {
@@ -1011,60 +1205,192 @@ public class Driver {
     debugPhase("\(phasePrefix): clang")
     let clangStart = DispatchTime.now()
     let clangPath = try findClang()
+    #if os(macOS)
+    let sdkPath = getSDKPath()
+    #else
+    let sdkPath: String? = nil
+    #endif
 
-    // Units: the generated C first, then the runtime, then the c_sources.
-    // Each is compiled on its own, then all objects link together
-    // (cffi-design.md §E -- the same C pipeline for every native unit).
-    var units: [(source: URL, stem: String)] = [
-      (source: cFileURL, stem: baseName),
-    ]
-    for runtimeURL in runtimeURLs {
-      units.append(
-        (
-          source: runtimeURL,
-          stem: runtimeURL.deletingPathExtension().lastPathComponent
+    let runtimeCacheDirectory = cacheDirectory()
+    var runtimeCacheInput: String?
+    if let runtimeCacheDirectory {
+      do {
+        runtimeCacheInput = try runtimeCacheBaseInput(
+          stdPath: stdPath,
+          clangPath: clangPath,
+          optimizeArgs: optimizeArgs,
+          sdkPath: sdkPath
         )
-      )
+      } catch {
+        writeStderr(
+          "warning: runtime object cache disabled: \(error.localizedDescription)"
+        )
+      }
+    }
+
+    // Stable link order is independent of cache and concurrency. The generated
+    // C is compiled synchronously while runtime misses run in the background;
+    // cache publication happens only after every child has exited successfully.
+    var units: [NativeCompileUnit] = [
+      NativeCompileUnit(
+        sourceURL: cFileURL,
+        objectURL: outputDirectory.appendingPathComponent(baseName + ".o"),
+        cacheURL: nil,
+        needsCompile: true,
+        isRuntime: false
+      ),
+    ]
+    var runtimeCacheHits = 0
+    var runtimeCacheMisses = 0
+    let pid = ProcessInfo.processInfo.processIdentifier
+    var objectStems: [String: Int] = [baseName: 1]
+    for runtimeURL in runtimeURLs {
+      let stem = runtimeURL.deletingPathExtension().lastPathComponent
+      let count = objectStems[stem, default: 0]
+      objectStems[stem] = count + 1
+      let uniqueStem = count == 0 ? stem : "\(stem)_\(count)"
+      let localObjectURL = outputDirectory.appendingPathComponent(uniqueStem + ".o")
+      if let runtimeCacheDirectory, let runtimeCacheInput {
+        let key = try runtimeCacheKey(
+          baseInput: runtimeCacheInput,
+          sourceURL: runtimeURL
+        )
+        let cacheURL = runtimeCacheDirectory.appendingPathComponent("\(stem)-\(key).o")
+        if isNonemptyFile(cacheURL) {
+          runtimeCacheHits += 1
+          units.append(
+            NativeCompileUnit(
+              sourceURL: runtimeURL,
+              objectURL: cacheURL,
+              cacheURL: nil,
+              needsCompile: false,
+              isRuntime: true
+            )
+          )
+        } else {
+          runtimeCacheMisses += 1
+          units.append(
+            NativeCompileUnit(
+              sourceURL: runtimeURL,
+              objectURL: outputDirectory.appendingPathComponent(
+                ".\(stem)-\(pid)-\(key).o"
+              ),
+              cacheURL: cacheURL,
+              needsCompile: true,
+              isRuntime: true
+            )
+          )
+        }
+      } else {
+        units.append(
+          NativeCompileUnit(
+            sourceURL: runtimeURL,
+            objectURL: localObjectURL,
+            cacheURL: nil,
+            needsCompile: true,
+            isRuntime: true
+          )
+        )
+      }
     }
     for source in extraCSources {
       let sourceURL = URL(fileURLWithPath: source)
+      let stem = sourceURL.deletingPathExtension().lastPathComponent
+      let count = objectStems[stem, default: 0]
+      objectStems[stem] = count + 1
+      let uniqueStem = count == 0 ? stem : "\(stem)_\(count)"
       units.append(
-        (source: sourceURL, stem: sourceURL.deletingPathExtension().lastPathComponent)
+        NativeCompileUnit(
+          sourceURL: sourceURL,
+          objectURL: outputDirectory.appendingPathComponent(uniqueStem + ".o"),
+          cacheURL: nil,
+          needsCompile: true,
+          isRuntime: false
+        )
       )
     }
-    var objectFiles: [URL] = []
-    var objectStems: [String: Int] = [:]
-    for unit in units {
-      let count = objectStems[unit.stem, default: 0]
-      objectStems[unit.stem] = count + 1
-      let uniqueStem = count == 0 ? unit.stem : "\(unit.stem)_\(count)"
-      let objectURL = outputDirectory.appendingPathComponent(uniqueStem + ".o")
-      var compileArgs = [
-        "-c", unit.source.path,
-        "-o", objectURL.path,
+
+    func compileArguments(for unit: NativeCompileUnit) -> [String] {
+      var args = [
+        "-c", unit.sourceURL.path,
+        "-o", unit.objectURL.path,
         "-I", stdPath,
-        "-I", outputDirectory.path,
       ]
+      if !unit.isRuntime {
+        args.append(contentsOf: ["-I", outputDirectory.path])
+      }
       // The generated C compiles with full warnings on: real codegen mistakes
       // must not hide behind a blanket silence. The one known-benign artifact
       // (foreign declarations of C-library builtins) is silenced at its own
       // emission site with a scoped pragma.
-      compileArgs.append(contentsOf: optimizeArgs)
+      args.append(contentsOf: optimizeArgs)
       #if os(macOS)
-      if let sdkPath = getSDKPath() {
-        compileArgs.append(contentsOf: ["-isysroot", sdkPath])
+      if let sdkPath {
+        args.append(contentsOf: ["-isysroot", sdkPath])
       }
       #endif
-      let compileResult = try runSubprocess(executable: clangPath, args: compileArgs)
-      if compileResult != 0 {
-        profilePhase("\(phasePrefix): total", start: totalStart)
-        throw NSError(
+      return args
+    }
+
+    var runtimeProcesses: [Process] = []
+    var compilationError: Error?
+    for unit in units where unit.needsCompile && unit.isRuntime {
+      do {
+        let process = try startSubprocess(
+          executable: clangPath,
+          args: compileArguments(for: unit)
+        )
+        runtimeProcesses.append(process)
+      } catch {
+        compilationError = error
+        break
+      }
+    }
+    if compilationError == nil {
+      for unit in units where unit.needsCompile && !unit.isRuntime {
+        do {
+          if try runSubprocess(
+            executable: clangPath,
+            args: compileArguments(for: unit)
+          ) != 0 {
+            compilationError = NSError(
+              domain: "Driver",
+              code: 1,
+              userInfo: [NSLocalizedDescriptionKey: "clang compilation failed"]
+            )
+            break
+          }
+        } catch {
+          compilationError = error
+          break
+        }
+      }
+    }
+    for process in runtimeProcesses {
+      process.waitUntilExit()
+      if subprocessExitStatus(process) != 0 && compilationError == nil {
+        compilationError = NSError(
           domain: "Driver",
           code: 1,
           userInfo: [NSLocalizedDescriptionKey: "clang compilation failed"]
         )
       }
-      objectFiles.append(objectURL)
+    }
+    if let compilationError {
+      profilePhase("\(phasePrefix): total", start: totalStart)
+      throw compilationError
+    }
+
+    let objectFiles = units.map { unit in
+      if let cacheURL = unit.cacheURL {
+        return installCachedRuntimeObject(from: unit.objectURL, to: cacheURL)
+      }
+      return unit.objectURL
+    }
+    if phaseTimingEnabled() {
+      writeStderr(
+        "[cache] runtime objects hit=\(runtimeCacheHits) miss=\(runtimeCacheMisses)"
+      )
     }
 
     var clangArgs = objectFiles.map { $0.path }
@@ -1089,7 +1415,7 @@ public class Driver {
     }
 
     #if os(macOS)
-    if let sdkPath = getSDKPath() {
+    if let sdkPath {
       clangArgs.append(contentsOf: ["-isysroot", sdkPath])
     }
     #endif
@@ -1403,11 +1729,11 @@ public class Driver {
     return nil
   }
 
-  func runSubprocess(
+  private func startSubprocess(
     executable: String,
     args: [String],
     currentDirectory: URL? = nil
-  ) throws -> Int32 {
+  ) throws -> Process {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = args
@@ -1417,16 +1743,29 @@ public class Driver {
     process.standardError = FileHandle.standardError
 
     try process.run()
-    process.waitUntilExit()
+    return process
+  }
 
-    // Propagate the child's raw status the way the shell reports it: a normal
-    // exit carries its exit code, and a signal death is `128 + signal`. This
-    // is what running the compiled binary directly does, and what the
-    // bootstrap driver reports for the same program.
+  private func subprocessExitStatus(_ process: Process) -> Int32 {
     if process.terminationReason == .uncaughtSignal {
       return 128 + process.terminationStatus
     }
     return process.terminationStatus
+  }
+
+  func runSubprocess(
+    executable: String,
+    args: [String],
+    currentDirectory: URL? = nil
+  ) throws -> Int32 {
+    let process = try startSubprocess(
+      executable: executable,
+      args: args,
+      currentDirectory: currentDirectory
+    )
+    process.waitUntilExit()
+
+    return subprocessExitStatus(process)
   }
 
   private func runTestSubprocess(
@@ -1629,6 +1968,11 @@ public class Driver {
         --release                 -O2      (optimized)
         --optimize <level>        Explicit clang level: 0, 1, 2, 3, s or fast
                                   Default: -O1
+
+      Environment:
+        KORAL_CACHE_DIR       Override the per-user build-object cache root
+        KORAL_DISABLE_CACHE   Set to 1/true to compile without the runtime cache
+        KORAL_PROFILE_PHASES  Set to 1/true to print compiler phase timings
       """
     )
   }
