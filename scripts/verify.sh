@@ -11,12 +11,14 @@
 #   * Trust boundary: during the Swift bridge, the harness is built by the
 #     frozen seed, never by the implementation under test, and before any suite
 #     verdict runs. After cutover this role moves to pinned Koral stage0.
-#   * seed self-check before the main gate: the suite is judged against the
-#     frozen reference before it judges the implementation.
-#   * stage2 runs only on the self-hosted binary; the 4b/4c pins run on the
-#     fixed-point binary.
-#   * The differential oracle runs after both compilers passed their own
-#     suites (cleaner failure attribution than a combined diff).
+#   * seed self-check is the EXPECT oracle; the fixed-point compiler is later
+#     required to match that oracle byte-for-byte at the diagnostic/output
+#     boundary.
+#   * The fixed-point binary owns all post-bootstrap semantic checks and pins;
+#     stage1 exists to produce that binary, not as a second full-suite gate.
+#   * The differential oracle compares the seed oracle to the fixed-point
+#     compiler; seed + exact differential supplies the EXPECT evidence
+#     without duplicate stage1/stage2 EXPECT passes.
 #   * Nothing that needs $BOOTSTRAP may run before step 2 builds it.
 #
 # Windows notes:
@@ -349,7 +351,7 @@ say "1. seed self-check"
   --timeout $CASE_TIMEOUT -j 8 \
   --report-file "$WORK/1-seed.log"
 
-# ── 2-3) build bootstrap from the seed, then the main gate ────────────────────
+# ── 2) build stage1 from the seed ─────────────────────────────────────────────
 say "2. seed -> stage1"
 "$SEED" build \
   --package-config compiler/koral.json \
@@ -357,15 +359,8 @@ say "2. seed -> stage1"
   --release \
   -o bin/compiler
 
-say "3. main gate"
-"$RUNNER" \
-  --compiler bootstrap \
-  --bootstrap-koralc "$BOOTSTRAP" \
-  --timeout $CASE_TIMEOUT -j 8 \
-  --report-file "$WORK/3-bootstrap.log"
-
-# ── 4) self-host two rounds + fixed point + dangling scan ─────────────────────
-say "4. self-host + fixed point"
+# ── 3) self-host two rounds + fixed point + dangling scan ─────────────────────
+say "3. self-host + fixed point"
 "$BOOTSTRAP" emit-c \
   --package-config compiler/koral.json --target-module koralc -o "$WORK/s2"
 compile_generated_output "$WORK/s2" "$WORK/s2/koralc$EXE"
@@ -401,48 +396,48 @@ dangling=$(grep -hE '^[a-zA-Z_][a-zA-Z0-9_]*\(\);' "$WORK/s3"/koralc_*.c | wc -l
 echo "dangling=${dangling}"
 test "${dangling}" = "0"
 
-# ── 4a. return-cleanup shape pin ───────────────────────────────────────────
+# ── 3a. return-cleanup shape pin ───────────────────────────────────────────
 # A large early-returning compiler function used to clone its full guarded-drop
 # ledger into every return arm, turning a source method into a hundreds-of-
 # thousands-of-lines C function. Keep the repair structural: one return
 # epilogue and a bounded body, rather than relying on clang to recover.
-say "4a. shared return-cleanup pin"
+say "3a. shared return-cleanup pin"
 awk '
   /TypeChecker_check_call_expr_ref\(/ && /\{$/ { found = 1; active = 1 }
   active { print; if (/^\}$/) exit }
   END { if (!found) exit 1 }
-' "$WORK/s3"/koralc_*.c > "$WORK/4a-return-cleanup.c"
-test -s "$WORK/4a-return-cleanup.c"
-return_epilogues=$(grep -c '__mir_return_cleanup:;' "$WORK/4a-return-cleanup.c" || true)
-actual_returns=$(grep -cE '^[[:space:]]*return[ ;]' "$WORK/4a-return-cleanup.c" || true)
-cleanup_calls=$(grep -c '__koral_guarded_drop(' "$WORK/4a-return-cleanup.c" || true)
-body_lines=$(wc -l < "$WORK/4a-return-cleanup.c" | tr -d ' ')
+' "$WORK/s3"/koralc_*.c > "$WORK/3a-return-cleanup.c"
+test -s "$WORK/3a-return-cleanup.c"
+return_epilogues=$(grep -c '__mir_return_cleanup:;' "$WORK/3a-return-cleanup.c" || true)
+actual_returns=$(grep -cE '^[[:space:]]*return[ ;]' "$WORK/3a-return-cleanup.c" || true)
+cleanup_calls=$(grep -c '__koral_guarded_drop(' "$WORK/3a-return-cleanup.c" || true)
+body_lines=$(wc -l < "$WORK/3a-return-cleanup.c" | tr -d ' ')
 echo "return_epilogues=${return_epilogues} actual_returns=${actual_returns} cleanup_calls=${cleanup_calls} body_lines=${body_lines}"
 test "${return_epilogues}" = "1"
 test "${actual_returns}" = "1"
 test "${cleanup_calls}" -lt 6000
 test "${body_lines}" -lt 50000
 
-# ── 4b. self-check memory pin ─────────────────────────────────────────────────
+# ── 3b. self-check memory pin ─────────────────────────────────────────────────
 # Type-checking the compiler package must stay in the hundreds of MB. Pins the
 # 2026-11-13 bootstrap leak: one instantiated body carrying two DefIds (the
 # deferred re-instantiation used to re-mint), which split the borrowed-receiver
 # convention -- each trapped call site copied its receiver into a callee that
 # never released the copy, and this run peaked at 3.07GB with 35.4M leaked
 # blocks. The limit is ~7x the healthy peak (212MB) and half the failure.
-say "4b. self-check memory pin"
+say "3b. self-check memory pin"
 if [ "$WINDOWS" = "0" ] && [ -x /usr/bin/time ]; then
   if [ "$(uname -s)" = "Darwin" ]; then
     /usr/bin/time -l "$PIN_KORALC" check \
       --package-config compiler/koral.json --target-module koralc \
-      > "$WORK/4b-check.log" 2> "$WORK/4b-time.txt"
-    rss_bytes=$(awk '/maximum resident set size/ {print $1}' "$WORK/4b-time.txt")
+      > "$WORK/3b-check.log" 2> "$WORK/3b-time.txt"
+    rss_bytes=$(awk '/maximum resident set size/ {print $1}' "$WORK/3b-time.txt")
     rss_kb=$((rss_bytes / 1024))
   else
     /usr/bin/time -v "$PIN_KORALC" check \
       --package-config compiler/koral.json --target-module koralc \
-      > "$WORK/4b-check.log" 2> "$WORK/4b-time.txt"
-    rss_kb=$(awk -F': ' '/Maximum resident set size/ {print $2}' "$WORK/4b-time.txt")
+      > "$WORK/3b-check.log" 2> "$WORK/3b-time.txt"
+    rss_kb=$(awk -F': ' '/Maximum resident set size/ {print $2}' "$WORK/3b-time.txt")
   fi
   echo "self-check peak RSS: ${rss_kb} KB"
   test -n "${rss_kb}" && test "${rss_kb}" -lt 1500000 || {
@@ -452,7 +447,7 @@ else
   echo "memory pin skipped (Windows or no /usr/bin/time)"
 fi
 
-# ── 4c. cold panic pin ────────────────────────────────────────────────────────
+# ── 3c. cold panic pin ────────────────────────────────────────────────────────
 # Bounds panics carry the failing values, but the message machinery must live
 # in a cold helper, never in the hot accessor's body (2026-11-13 batch). An
 # interpolated message inline in __index_slot drags the string machinery into
@@ -460,7 +455,7 @@ fi
 # enough to inline again. This pins the shape of the generated C: the slot
 # accessor has no interp temporaries and calls the helper from its failure
 # branch only.
-say "4c. cold panic pin"
+say "3c. cold panic pin"
 "$PIN_KORALC" emit-c \
   tests/runtime-cases/cold_panic_index_probe.koral -o "$WORK/cold-panic"
 SLOT_C="$WORK/cold-panic/cold_panic_index_probe.c"
@@ -477,26 +472,18 @@ grep -q "panic_list_index" "$WORK/cold-panic/slot-body.txt" || {
   exit 1; }
 echo "cold panic pin OK"
 
-# ── 5) stage2 suite ───────────────────────────────────────────────────────────
-say "5. stage2 suite"
-"$RUNNER" \
-  --compiler bootstrap \
-  --bootstrap-koralc "$WORK/s2/koralc$EXE" \
-  --timeout $CASE_TIMEOUT -j 8 \
-  --report-file "$WORK/5-stage2.log"
-
-# ── 6) the differential oracle ────────────────────────────────────────────────
-# Compiles and runs every case under BOTH compilers and requires them to behave
-# identically, diagnostic text included. A single-sided regression fails here
-# even if each still passes its own suite against the hand-written `// EXPECT`
-# comments.
-say "6. differential oracle"
+# ── 4) the differential oracle ────────────────────────────────────────────────
+# The seed passes the hand-written EXPECT suite above. The differential then
+# requires the fixed-point compiler to match that oracle exactly, diagnostic
+# text included. Together these are equivalent to a separate fixed-point
+# EXPECT pass without rerunning all 1482 cases again.
+say "4. differential oracle"
 "$RUNNER" \
   --compiler differential \
   --swift-koralc "$SEED" \
-  --bootstrap-koralc "$BOOTSTRAP" \
+  --bootstrap-koralc "$PIN_KORALC" \
   --timeout $CASE_TIMEOUT -j 8 \
-  --report-file "$WORK/6-differential.log"
+  --report-file "$WORK/4-differential.log"
 
 # ── runtime stress ────────────────────────────────────────────────────────────
 say "runtime error classification pin"
@@ -641,7 +628,7 @@ fi
 "$WORK/str_region_race$EXE"
 echo "str region publication OK"
 
-"$BOOTSTRAP" emit-c tests/runtime-cases/weak_init_probe.koral -o "$WORK/weak_init_probe"
+"$PIN_KORALC" emit-c tests/runtime-cases/weak_init_probe.koral -o "$WORK/weak_init_probe"
 probe_c="$WORK/weak_init_probe/weak_init_probe.c"
 grep -q 'weak_count = 1' "$probe_c"
 if grep -q 'weak_count = 0' "$probe_c"; then
@@ -664,7 +651,7 @@ if grep -a -q '__koral_rc_stats' "${RUNTIME_OBJECTS[@]}"; then
   exit 1
 fi
 echo "release surface OK"
-"$BOOTSTRAP" emit-c tests/runtime-cases/rc_counter_pin.koral -o "$WORK/rc_counter_pin"
+"$PIN_KORALC" emit-c tests/runtime-cases/rc_counter_pin.koral -o "$WORK/rc_counter_pin"
 "$CLANG" -I std -DKORAL_RC_STATS "$WORK/rc_counter_pin/rc_counter_pin.c" "${RUNTIME_C_SOURCES[@]}"   -o "$WORK/rc_counter_pin/rc_counter_pin$EXE" -Wno-everything -O1 $RT_LIBS $WIN_STACK
 "$WORK/rc_counter_pin/rc_counter_pin$EXE" > "$WORK/rc_counter_pin.out"
 grep -q 'w1_alias_retains=0' "$WORK/rc_counter_pin.out" || {
@@ -704,7 +691,7 @@ echo "rc counter pins OK"
 # call site may pay a copy. This is the machine-independent gate for the
 # benchmark A/B in benchmarks/ab/ (whose wall times are session-bound).
 say "atomic shape pin"
-"$BOOTSTRAP" emit-c tests/runtime-cases/atomic_shape_pin.koral -o "$WORK/atomic_shape_pin"
+"$PIN_KORALC" emit-c tests/runtime-cases/atomic_shape_pin.koral -o "$WORK/atomic_shape_pin"
 SHAPE_C="$WORK/atomic_shape_pin/atomic_shape_pin.c"
 test -s "$SHAPE_C"
 awk '/_AtomicInt_fetch_add\(struct.*self, intptr_t delta\) \{/{f=1} f{print} f&&/^\}/{exit}' \
@@ -1009,7 +996,7 @@ grep -q 'dump_ok' "$WORK/dump_state_pin.out"
 echo "watchdog + dump pins OK"
 
 say "samples"
-pin_koral_compiler "$ROOT/$BOOTSTRAP"
+pin_koral_compiler "$PIN_KORALC"
 for sample in \
   samples/cat \
   samples/grep \
@@ -1030,15 +1017,15 @@ echo "samples OK"
 
 say "std/testing: dual-compiler matrix"
 TEST_OUT="$WORK/testing"
-mkdir -p "$TEST_OUT/seed" "$TEST_OUT/bootstrap"
+mkdir -p "$TEST_OUT/seed" "$TEST_OUT/fixed"
 
 # The same language surface and runtime outcome must hold under both
 # compilers. Warnings from clang live on stderr; compare stdout byte-for-byte.
-for compiler_name in seed bootstrap; do
+for compiler_name in seed fixed; do
   if [ "$compiler_name" = "seed" ]; then
     compiler="$SEED"
   else
-    compiler="$BOOTSTRAP"
+    compiler="$PIN_KORALC"
   fi
   out_dir="$TEST_OUT/$compiler_name"
 
@@ -1225,10 +1212,10 @@ for compiler_name in seed bootstrap; do
   grep -q 'cleanup registered another cleanup action' "$out_dir/cleanup-registration.err"
 done
 
-cmp "$TEST_OUT/seed/basic.out" "$TEST_OUT/bootstrap/basic.out"
-cmp "$TEST_OUT/seed/basic-list.out" "$TEST_OUT/bootstrap/basic-list.out"
-cmp "$TEST_OUT/seed/std-testing.out" "$TEST_OUT/bootstrap/std-testing.out"
-cmp "$TEST_OUT/seed/expected-outcomes.out" "$TEST_OUT/bootstrap/expected-outcomes.out"
+cmp "$TEST_OUT/seed/basic.out" "$TEST_OUT/fixed/basic.out"
+cmp "$TEST_OUT/seed/basic-list.out" "$TEST_OUT/fixed/basic-list.out"
+cmp "$TEST_OUT/seed/std-testing.out" "$TEST_OUT/fixed/std-testing.out"
+cmp "$TEST_OUT/seed/expected-outcomes.out" "$TEST_OUT/fixed/expected-outcomes.out"
 echo "std/testing dual-compiler matrix OK"
 
 say "std capability tests: single pass"
@@ -1238,19 +1225,19 @@ say "std capability tests: single pass"
   --list \
   -o "$TEST_OUT/std-capability-seed-list" \
   > "$TEST_OUT/std-capability-seed.list"
-"$BOOTSTRAP" test \
+"$PIN_KORALC" test \
   tests/std-cases/main.koral \
   --std-config std/koral.json \
   --list \
-  -o "$TEST_OUT/std-capability-bootstrap-list" \
-  > "$TEST_OUT/std-capability-bootstrap.list"
-cmp "$TEST_OUT/std-capability-seed.list" "$TEST_OUT/std-capability-bootstrap.list"
-STD_TEST_COUNT="$(wc -l < "$TEST_OUT/std-capability-bootstrap.list" | tr -d '[:space:]')"
+  -o "$TEST_OUT/std-capability-fixed-list" \
+  > "$TEST_OUT/std-capability-fixed.list"
+cmp "$TEST_OUT/std-capability-seed.list" "$TEST_OUT/std-capability-fixed.list"
+STD_TEST_COUNT="$(wc -l < "$TEST_OUT/std-capability-fixed.list" | tr -d '[:space:]')"
 if [ "$STD_TEST_COUNT" -le 0 ]; then
   echo "testing pin failed: std capability suite discovered no tests" >&2
   exit 1
 fi
-"$BOOTSTRAP" test \
+"$PIN_KORALC" test \
   tests/std-cases/main.koral \
   --std-config std/koral.json \
   --verbose \

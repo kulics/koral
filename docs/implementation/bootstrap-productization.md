@@ -100,10 +100,12 @@ stage0 Koral N（固定版本、URL、平台、SHA-256）
 
 1. stage0 是上一版发行 `koralc`，只从 pin manifest 取得；不使用 PATH 中的 compiler，也不使用
    当前 checkout 已生成的 `bin/compiler/koralc` 作为隐式 seed。
-2. stage1 是当前源码的主要行为门；stage0 构建的 runner 永远不由 stage1 替换。
+2. stage1 只承担自举；stage0 构建的 runner 永远不由 stage1 替换。seed 的 EXPECT
+   suite 是语义 oracle，固定点编译器通过与 seed 的完整 differential 成为当前源码的行为门。
 3. stage2 与 stage3 生成的 compiler C 必须字节一致；现有 `KORAL_HASH_SEED` 固定策略保留。
    stage1 与 stage2 由不同编译器生成，C 文本不同不构成失败。
-4. stage2 / stage3 二进制仍要跑共享套件、sample、stdlib 和结构性 C pins。
+4. 固定点二进制仍要跑 shared differential、sample、stdlib 和结构性 C pins；不再为
+   stage1 与 stage2 分别重复一次等价的 EXPECT suite。
 5. release 推广 stage2 产物；stage3 只负责证明固定点和可替换性。若 stage2/3 不一致，
    只查明并修复差异，不通过 strip、路径替换或生成时间规整把失败掩掉。
 6. 生成 C 只在 `.verify-work/` 里参与比较、dangling scan 和手工排障。它不是发布物，

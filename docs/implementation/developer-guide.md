@@ -189,9 +189,9 @@ koralc build app.koral -o out --optimize 3
 
 ### Run Tests
 
-The whole verification chain -- seed build, self-check, main gate, self-host
-fixed point, stage2 suite, differential oracle, samples, toolchain gates -- is
-one script:
+The whole verification chain -- seed build and self-check, stage1 build,
+self-host fixed point, fixed-point differential oracle, samples, runtime and
+toolchain gates -- is one script:
 
 ```bash
 bash scripts/verify.sh
@@ -200,7 +200,8 @@ bash scripts/verify.sh
 It runs on macOS, Linux and Windows (Git Bash) and is the one entry point for
 "does this tree pass". Work files land in `.verify-work/`, not `/tmp`.
 
-The **primary gate** is the suite against `bin/compiler/koralc`. Build the seed and the compiler once, then run it:
+For focused debugging, run the suite directly against `bin/compiler/koralc`.
+Build the seed and compiler once, then run it:
 
 ```bash
 cd compiler-reference && swift build -c release && cd ..
@@ -323,12 +324,15 @@ Windows notes:
 
 **1. `scripts/verify.sh` 是固定顺序，step 1 挂了会让后面全暗。**
 
-step 0 编 seed → step 1 seed 自检 → step 2 seed→stage1 → **step 3 bootstrap 闸门** →
-step 4 自举不动点 → step 5 stage2 → step 6 differential → samples → toolchain。
+step 0 编 seed → step 1 seed EXPECT 自检 → step 2 seed→stage1 →
+step 3 自举不动点与结构钉子 → step 4 seed/fixed-point differential →
+runtime、samples、STD 与 toolchain 门。
 `set -euo pipefail`，任何一步非零就停。所以「跑完 verify.sh」和「跑到了第几步」是两件事——
 看绿结果先确认日志里跑到第几步，别把 step 1 的绿当成全绿。
 
-改 `compiler/koralc/` 时的**权威闸门是 step 3**，可以单独跑（省掉 seed 与 differential）：
+stage1 只负责产生固定点，不再额外运行第二份 1482-case EXPECT suite；seed 已通过
+EXPECT，随后 differential 又要求 fixed-point 输出和诊断与 seed 精确一致，所以这份
+重复门不会增加独立语义证据。stage1/fixed-point 调试可以单独跑主套件：
 
 ```bash
 compiler-reference/.build/release/koralc build --package-config compiler/koral.json   --target-module koralc --release -o bin/compiler
