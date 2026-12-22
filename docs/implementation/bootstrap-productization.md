@@ -284,9 +284,9 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
 
 ### 当前已知阻塞项
 
-截至 2026-12-21：
+截至 2026-12-22：
 
-- `VERSION` / compiler manifest / CLI 已统一到 `0.5.1`，并已提供跨平台 packaging script；
+- `VERSION` / compiler manifest / CLI 已统一到 `0.6.0`，并已提供跨平台 packaging script；
 - 0.5.0 candidate 已跑 `scripts/verify.sh` 到 `ALL GREEN`：seed、stage1、stage2、differential
   各 1482/1482，stage2/3 固定点、dangling=0、RC subscript `0/0`、runtime pins、samples、
   std/testing matrix 与 515/515 std capability 全绿；
@@ -297,10 +297,13 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
   1482/1482、stage2/3 fixed point 与 RC `0/0` 全绿；这条验证没有调用 Swift；
 - 0.5.1 已通过公开三平台 Release 发布；其现有 asset 是 immutable 历史产物，不能覆盖重打包。
   新 hardened workflow 仅用于后续 tag。
-- 0.5.2 是下一 patch candidate：修复 Release 权限/覆盖边界，强制 stage0 使用完整
+- 0.5.2 已修复 Release 权限/覆盖边界，强制 stage0 使用完整
   package，并把 released compiler 固定到其 colocated `std/runtime`。本机 Swift seed 与 native
   stage0 两条 gate 均已通过 1482/1482、stage2/3 fixed point 与 RC pin；Linux/Windows 仍由
   tag workflow 在各自 host 验证后才可发布。
+- 0.6.0 candidate 完成 compiler 多模块/C-H TU、冷自举耗时压缩、验证链去重、
+  `List.remove_at -> T` 与 `Result.unwrap` 错误消息改进；本机 release gate 已通过
+  1482/1482、固定点与 RC pin，STD capability 519/519。
 - 仓库已提供 `.github/workflows/release.yml`：tag push 后，在
   `macos-aarch64`、`linux-x86_64`、`windows-x86_64` matrix 上各自跑 clean stage0→stage1、
   1482 主门、stage2/3 固定点、dangling scan 与 RC `0/0`，再从 stage2 打 native package。

@@ -1725,7 +1725,7 @@ let c: Option[Int] = if true then .Some(1) else .None();
 
 // 静态方法调用——省略 List[Int] 前缀
 let list: List[Int] = .new();
-let list2: List[Int] = .with_capacity(10);
+let list2: List[Int] = .new(capacity = 10);
 ```
 
 ### 类型别名

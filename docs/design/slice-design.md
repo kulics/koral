@@ -163,7 +163,7 @@ owner 对象（List/ByteBuffer）带一个**修改锁**：std 在用户代码可
 3. **批量释放的压缩段**（见下节）——`retain`/`dedup` 的在位压缩在锁内跑。
 
 **锁守卫的修改面（入口查锁，命中 panic）**：经 list 的**全部**修改操作——`push`/`push_list`/
-`pop`/`insert_at`/`insert_list_at`/`remove_at`/`take_at`/`clear`/`fill`/`reverse`/`dedup`/
+`pop`/`insert_at`/`insert_list_at`/`remove_at`/`clear`/`fill`/`reverse`/`dedup`/
 下标写（`xs[i] = v`）/`into_slice`/`into_frozen_list` 一族——**含别名**（`let saved = xs`
 共享同一对象）。**窗写（`s[i] = v`）不查锁**——它是借出的授权通道（切片无锁，自保靠保留形
 与修改纪律，见下两节）。`sort`/`sort_by` 自身的槽位搬移走内部路径，不查锁（它们持锁者）。
@@ -221,7 +221,7 @@ List 排序的移动暂态、Deque 压缩、Dict/Set tombstone rebuild 与 retai
 
 - **元素赋值 = 存新→释旧**：槽里先落新值再释放旧值；旧值析构重入同槽赋值时账目平（新旧各
   释一次），不二次释放不泄漏。
-- **批量释放两形**（第 7 条纪律）：**放块/腾位形**（`clear` 放块、`pop`/`remove_at`/`take_at`
+- **批量释放两形**（第 7 条纪律）：**放块/腾位形**（`clear` 放块、`pop`/`remove_at`
   先腾后释）——每一步状态一致，析构重入合法（自摘模式照常工作），不加锁；**在位压缩形**
   （`retain`/`dedup` 的压缩段）——中间态不一致，**锁内运行**，析构重入修改 panic。
 - **陈旧槽结构性不可达**：窗在场的唯一途径（借出）被锁罩住，锁内不可能有删除/换块/收缩；
@@ -302,7 +302,8 @@ write(self, from: []UInt8 =): Result[Int]
 - `into_slice` ✅ 严丝合缝（into_ 族先例全部清空接收者；`into_frozen_list` 同契约）。
 - `as_slice` ✅ 契约相符（as_ = 非消耗观察）；as_ 过往只用于标量提取，本族首例容器视图。
 - `to_list`/`to_frozen_list` ✅ 既有拼写直接复用；切片**不加 `to_bytes`**（`to_list` 已覆盖，公理 6）。
-- **`with_slice` 改名 `borrow_slice`**：`with_*` 当时被构造器族（`with_capacity` ×14）占据，易误读（该族 2026-12-04 已并入 `new(capacity =)`）；
+- **`with_slice` 改名 `borrow_slice`**：`with_*` 当时被已废止的 `with_capacity`
+  构造器族（×14）占据，易误读；该族已并入 `new(capacity =)`；
   `borrow_*` 有统一 `borrow_ptr` 非持有访问族先例。
 - **`sub` 弃用**：撞 `Sub` 算术 trait（std/arithmetic.koral:26，全数值族 20+ 实现）；再切片只有
   `s[a..<b]` 下标形。
@@ -501,7 +502,7 @@ String 表示不变：`type sendable String { 块句柄, off: u32, len: u32 }` =
 | owner 镜像 len/cap | 双份真相 = 同步 bug 面；count 一跳可接受 |
 | 小对象内联（SSO 类块） | 块形统一优先；string-windowing 研究已列为后置优化候选 |
 | 块头存 dtor 指针（+8B） | 可封泛型 TypeVar NULL-dtor 泄漏洞；默认不加（与 `__koral_Dtor` 协议一致），留作独立小项 |
-| `with_slice` 拼写 | `with_*` 当时被 `with_capacity` 构造器族占据（×14，2026-12-04 已并入 `new(capacity =)`），易误读成构造器；`borrow_slice` 归 `borrow_ptr` 非持有访问族 |
+| `with_slice` 拼写 | 旧 `with_capacity` 构造器族已并入 `new(capacity =)`；`with_slice` 会被误读成构造器，`borrow_slice` 归 `borrow_ptr` 非持有访问族 |
 | `sub` 取子区间拼写 | 撞 `Sub` 算术 trait（全数值族 20+ 实现）；`s[a..<b]` 下标形是唯一切片子区间表达 |
 
 ## 风险与未决

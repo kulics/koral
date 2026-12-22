@@ -11942,20 +11942,10 @@ insert_at(self, index: Int, value: T): Void
 
 ##### `remove_at`
 
-Remove and discard the element at `index`, shifting later elements left. O(n). Panics when out of range.
-
-```koral
-remove_at(self, index: Int): Void
-```
-
-**Related types:** [`Int`](../../modules/std/README.md#type-int), `Void`
-
-##### `take_at`
-
 Remove the element at `index` and return it, shifting later elements left. O(n). Panics when out of range.
 
 ```koral
-take_at(self, index: Int): T
+remove_at(self, index: Int): T
 ```
 
 **Related types:** [`Int`](../../modules/std/README.md#type-int), `T`
@@ -14092,7 +14082,7 @@ is_error(self): Bool
 
 ##### `unwrap`
 
-Return the `Ok` value; panics if the result is `Error`.
+Return the `Ok` value; panics with the stored error message if the result is `Error`.
 
 ```koral
 unwrap(self): T

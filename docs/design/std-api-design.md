@@ -63,7 +63,7 @@ Common mutation cases on `type mutable`:
 
 - container updates such as `push`, `insert`, `remove`, `clear`
 - stateful cursor updates
-- mutation APIs returning removed values, such as `pop` or `take_at`
+- mutation APIs returning removed values, such as `pop` or `remove_at`
 
 Common observation cases on `type mutable`:
 
@@ -350,8 +350,8 @@ Receiver choice and method naming should reinforce each other:
 - `borrow_` = **非持有访问**：统一裸指针 API `borrow_ptr` + `borrow_slice`
   借出，指针权限只由 `*T` / `*mutable T` 返回类型表达，裸指针调用必须进入
   `unsafe` 上下文。
-  借出（闭包作用域 + 修改锁 + 逃逸检查）；借出拼写不入 `with_*`（当时被构造器族
-  `with_capacity` ×14 占据，易误读；该族 2026-12-04 已并入 `new(capacity =)`）。
+  借出（闭包作用域 + 修改锁 + 逃逸检查）；借出拼写不入 `with_*`（旧
+  `with_capacity` 构造器族曾与之撞意图，现已并入 `new(capacity =)`）。
 
 **查找与裁剪族**（2026-11-29 批次定案；全库撞名扫描核验过）：
 
@@ -381,22 +381,20 @@ immutable config/fluent builder，例如 `HttpClientConfig.with_redirect_policy`
 `replace_all(pat, with =)` 这类命名参数标签；不能悬空放在动词尾
 （`parse_with` 这种动词+悬空 with 已废）。`*_with_config` / `*_with_options`
 则把附加 policy 作为同一动作的明确输入，不改变上面的 receiver 规则。
-时间族定名 `format_pattern`/
-`parse_pattern`：`pattern` 是时间引擎词汇（strftime pattern），而 `spec`
-一词已被数值 format-spec（`Formattable`）占用——时间方法名不进 Formattable
-（文法不同：统一文法才是 trait 的价值），名字上也要把两种文法分开。
+时间类型与其余值类型统一走 `Formattable.format(spec)`；导入侧相应使用
+`parse_formatted(s, with =)`，其中 `with` 是 strftime-style 格式串参数。
 
 **文本面三动词网格**（2026-11-29 主流对照定案）：文本面是一张
 **三动词 × 式样语言**的网格，不是多套命名——
 
 |            | 缺省文本形            | 式样语言                                      |
 |------------|----------------------|----------------------------------------------|
-| 渲染       | `to_string`（`ToString`） | `format(spec)`（`Formattable`）；`format_pattern(pattern)` |
-| 导入       | `parse(s)`（`Parseable`）  | `parse_radix(s, radix)`；`parse_pattern(s, pattern)`       |
+| 渲染       | `to_string`（`ToString`） | `format(spec)`（`Formattable`） |
+| 导入       | `parse(s)`（`Parseable`）  | `parse_radix(s, radix)`；`parse_formatted(s, with = spec)` |
 
 - `to_string`/`parse` = 缺省往返文本形（互逆），名字不带式样词。
-- **式样语言的方法名带语言名后缀，参数名同名**（`format_pattern(pattern)`、
-  `parse_pattern(s, pattern)`、`parse_radix(s, radix)`）。
+- **格式语言的渲染入口统一为 `format(spec)`**；需要显式名称区分默认
+  `parse` 的导入入口使用 `parse_formatted(s, with = spec)`。
 - `format` 是「带式样渲染」的通用动词，不加后缀（Python `format(x, format_spec)`
   / C# `ToString(format)` 同形；式样文法解释权归类型——Python `__format__`
   文档同语义）。
@@ -408,7 +406,7 @@ immutable config/fluent builder，例如 `HttpClientConfig.with_redirect_policy`
 与 `OffsetDateTime::parse(s, &Rfc3339)` 动词不配对；Go `Parse(layout, value)`
 layout 在前（唯一倒挂）且 `layout` 是 Go 独有词；Python `strftime`/`strptime`
 是 C 遗产词，与 `str`/`format` 词族断裂。参数序取值在前式样在后
-（`parse_pattern(s, pattern)`）= Python `strptime(date_string, format)` /
+（`parse_formatted(s, with = spec)`）= Python `strptime(date_string, format)` /
 C# `ParseExact(s, format)` / Rust `parse_from_str(s, fmt)` 多数派。
 
 **`Formattable` 的学派归属**（2026-11-29）：业界两派——**值侧方法+式样参数**
@@ -470,7 +468,7 @@ Koral 走值侧学派：式样是字符串不是对象，与 `to_string`/`parse`
    （负值或越上界）都归 `None`，不 panic。
 2. **下标与修改类 API 越域 panic**（含负值）：`xs[-1]`、`insert_at(-1, …)`、
    `substring(-1..2)` 等与越上界同族的 `out of bounds` panic。
-3. **容量/分配类负值 panic**：`with_capacity(-1)`、`make_bytes(-1)` 等。
+3. **容量/分配类负值 panic**：`List.new(capacity = -1)`、`make_bytes(-1)` 等。
 
 **FFI 边界**：内存原语与 foreign 声明保持 `UInt`（宽度域）；`std` 对外 API 用 `Int`，
 在边界处先校验负值、再受检转换。宽度域的转换（`UInt(WrappingUInt(x))` 惯用法）

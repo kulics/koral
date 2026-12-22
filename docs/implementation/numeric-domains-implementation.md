@@ -88,7 +88,7 @@
 | `xs[-1]` / `s[-1]` / `[N]T` 负下标 | 越界 panic | `list_negative_index_panic` 等 |
 | `xs.get(-1)` / `find(…, from = -1)` | `None`（全函数） | `list_get_negative_none_test`、`string_find_from_negative_test` |
 | `insert_at(-1, …)` 等修改类 | 越界 panic | `list_insert_at_negative_panic` |
-| `with_capacity(-1)` 等容量类 | `<Type> <method> negative <param>` panic | `list_with_capacity_negative_panic` |
+| `List.new(capacity = -1)` 等容量类 | `<Type> new: negative capacity` panic | `list_new_negative_capacity` |
 | `p[i]` / `p + i` 负偏移 | 裸 C 寻址，合法 | 指针下标规则（guide） |
 | 同宽符号互转（常规） | 受检，越域 panic | `numeric_conversion_same_width_sign_panic*` |
 | 同宽符号互转（回绕） | 回绕（模 2^N） | `numeric_conversion_same_width_checked_test` |

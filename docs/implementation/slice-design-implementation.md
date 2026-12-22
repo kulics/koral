@@ -47,7 +47,7 @@
   `String.from_slice` + `from_slice_unchecked`（from_bytes 家族成对）；
   `List.borrow_slice`/`into_slice`、`ByteBuffer.borrow_slice`/`into_slice`/`count`。
 - 修改纪律：元素赋值存新→释旧；换块把旧块 len 归零（跳哨兵，纯账目）；`clear` = 放块；
-  批量释放两形——放块/腾位形（clear/pop/remove_at/take_at，逐步一致、不加锁）与在位压缩形
+  批量释放两形——放块/腾位形（clear/pop/remove_at，逐步一致、不加锁）与在位压缩形
   （retain/dedup 压缩段，**锁内运行**）；槽位置空退役（仅调试卫生）。
 - **修改锁**（owner 字段 flag/深度计数，预防式）：加锁只在 std——借出闭包全程、带用户代码的
   List 方法全程（map/retain/partition/sort*/swap_at/binary_search*/contains/equals/compare/hash/dedup、
@@ -203,6 +203,6 @@
    immortal 空块、旧块交 RC-0」相悖；在位形的析构重入 push 会长进正在析构的块，扩容
    搬移把未初始化槽搬成句柄 = 二次析构。修=按设计改放块形。钉：
    `slice_destructor_reentry_ok`（自摘重入 + 封底链）。
-   **测试侧坑**：`let _ = expr` 的临时活到**作用域尾**——pop/take_at 返回值的析构时机
+   **测试侧坑**：`let _ = expr` 的临时活到**作用域尾**——pop/remove_at 返回值的析构时机
    要收进助手帧；无界自生 drop 链（drop 里 push 无条件体）会把析构递归成栈溢出，探针
    要 id 递降封底 + 收尾解除武装。

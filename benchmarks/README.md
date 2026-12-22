@@ -78,7 +78,7 @@ that is the comparison being asked about. Specifically:
   `koralc --release` (clang -O2), `go build` (always on), `swiftc -O`,
   `rustc -C opt-level=2`.
 - **Capacity init**: every container is pre-sized to its final element count
-  up front (`with_capacity` / `reserveCapacity` / `make(..., n)` /
+  up front (`new(capacity =)` / `reserveCapacity` / `make(..., n)` /
   `Vec::with_capacity`), so no language pays growth-rehash costs the others
   don't. `string_build` is the one case that deliberately starts from a
   16-byte seed in all four — the append-growth policy is what it measures.

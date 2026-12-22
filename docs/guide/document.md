@@ -1777,7 +1777,7 @@ let c: Option[Int] = if true then .Some(1) else .None();
 
 // Static method calls — omit the List[Int] prefix
 let list: List[Int] = .new();
-let list2: List[Int] = .with_capacity(10);
+let list2: List[Int] = .new(capacity = 10);
 ```
 
 ### Type Aliases
