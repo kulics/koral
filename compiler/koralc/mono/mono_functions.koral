@@ -1,3 +1,6 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
+using "koralc/semantic" { ... };
 // Generic function instantiation for the monomorphization phase.
 // Implements instantiate_function, and stubs for instantiate_extension_method
 // and instantiate_trait_placeholder_method (implemented in tasks 6.2 and 6.6).
@@ -353,150 +356,6 @@ public let instantiate_function(
 
     // n. Return the InstantiatedFunction.
     return result;
-};
-
-// ── select_extension_template ─────────────────────────────────────────────────
-
-// Select the best matching extension method template from a list of candidates.
-//
-// Filters by:
-//   - method name must match
-//   - method type mutable parameter count must match (if provided)
-//   - extension type mutable parameter count must match (if provided)
-//
-// Among matching candidates, prefer one with a checked body source.
-//
-/// The fresher copy of `template` itself (same DECLARATION identity), falling
-/// back to the name-and-shape match. A re-lookup must never cross-pick a
-/// same-named method of another instantiation.
-public let select_extension_template_for_method(
-    context: CompilerContext,
-    extensions: List[GenericExtensionMethodTemplate],
-    template: GenericExtensionMethodTemplate,
-): Option[GenericExtensionMethodTemplate] = {
-    let mutable first_shape_match = Option[GenericExtensionMethodTemplate].None();
-    for ext_ref in extensions then {
-        if ext_ref.method.def_id == template.method.def_id then {
-            if ext_ref.checked_body is .Some(_) then {
-                return Option[GenericExtensionMethodTemplate].Some(ext_ref);
-            };
-            when first_shape_match in {
-                .Some(_) then {},
-                .None() then {
-                    first_shape_match = Option[GenericExtensionMethodTemplate].Some(ext_ref);
-                },
-            };
-        };
-    };
-    when first_shape_match in {
-        .Some(_) then {
-            return first_shape_match;
-        },
-        .None() then {},
-    };
-    // No declaration match: a tool donor is a DIFFERENT declaration and is
-    // found by name and shape, exactly as before.
-    return select_extension_template(
-        context,
-        extensions,
-        template.method.name,
-        Option[Int].Some(template.method.type_params.count()),
-        Option[Int].Some(template.type_params.count()),
-        Option[List[Type]].None(),
-    );
-};
-
-public let select_extension_template(
-    context: CompilerContext,
-    extensions: List[GenericExtensionMethodTemplate],
-    name: String,
-    method_type_arg_count: Option[Int],
-    extension_type_arg_count: Option[Int],
-    expected_owner_args: Option[List[Type]],
-): Option[GenericExtensionMethodTemplate] = {
-    let mutable first_match = Option[GenericExtensionMethodTemplate].None();
-    for ext_ref in extensions then {
-        if ext_ref.method.name != name then {
-            continue;
-        };
-        when method_type_arg_count in {
-            .Some(count) then {
-                if ext_ref.method.type_params.count() != count then {
-                    continue;
-                };
-            },
-            .None() then {},
-        };
-        // An instance-scoped template (a `given List[Int]` method) answers only
-        // for its declared arguments; without an argument expectation it is
-        // never the match. A universal template keeps the shape-count rule.
-        // A SPECIALIZED owner pattern (`given[K, V, R] LazyView[Pair[K, V], R]`)
-        // unifies against the expected arguments, or answers by arity.
-        if not ext_ref.owner_args.is_empty() then {
-            if type_has_generic_parameter_list(ext_ref.owner_args) then {
-                when expected_owner_args in {
-                    .Some(args) then {
-                        if ext_ref.owner_args.count() != args.count() then {
-                            continue;
-                        };
-                        let mutable matched = true;
-                        let mutable probe = Dict[String, Type].new();
-                        for pair in ext_ref.owner_args.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](args) then {
-                            if not unify_owner_pattern_types(context, pair.first, pair.second, probe) then {
-                                matched = false;
-                                break;
-                            };
-                        };
-                        if not matched then {
-                            continue;
-                        };
-                    },
-                    .None() then {
-                        when extension_type_arg_count in {
-                            .Some(count) then {
-                                if ext_ref.owner_args.count() != count then {
-                                    continue;
-                                };
-                            },
-                            .None() then {
-                                continue;
-                            },
-                        };
-                    },
-                };
-            } else when expected_owner_args in {
-                .Some(args) then {
-                    if ext_ref.owner_args != args then {
-                        continue;
-                    };
-                },
-                .None() then {
-                    continue;
-                },
-            };
-        } else when extension_type_arg_count in {
-            .Some(count) then {
-                if ext_ref.type_params.count() != count then {
-                    continue;
-                };
-            },
-            .None() then {},
-        };
-        if ext_ref.checked_body is .Some(_) then {
-            return Option[GenericExtensionMethodTemplate].Some(ext_ref);
-        };
-        when first_match in {
-            .Some(_) then {},
-            .None() then {
-                first_match = Option[GenericExtensionMethodTemplate].Some(ext_ref);
-            },
-        };
-    };
-    return first_match;
 };
 
 private let select_conformance_extension_template(
@@ -1930,6 +1789,13 @@ private let exact_template_owner_for_method_def_id(
     if not def_id.is_valid() then {
         return Option[MethodOwner].None();
     };
+    when mono.storage.exact_template_owner_cache.get(def_id.id) in {
+        .Some(cached) then return Option[MethodOwner].Some(cached),
+        .None() then {},
+    };
+    if mono.storage.exact_template_owner_missing.contains(def_id.id) then {
+        return Option[MethodOwner].None();
+    };
     let mutable owners = List[MethodOwner].new();
     let mutable seen = Set[MethodOwner].new();
     for entry in mono.storage.extension_methods.iterator() then {
@@ -1955,52 +1821,12 @@ private let exact_template_owner_for_method_def_id(
         };
     };
     if owners.count() == 1 then {
-        return Option[MethodOwner].Some(owners[0]);
+        let owner = owners[0];
+        mono.storage.exact_template_owner_cache.insert(def_id.id, owner);
+        return Option[MethodOwner].Some(owner);
     };
+    mono.storage.exact_template_owner_missing.insert(def_id.id);
     return Option[MethodOwner].None();
-};
-
-// Generic parameter names in a type, in order of first appearance.
-public let collect_generic_parameter_names_from_type(t: Type): List[String] = {
-    let mutable names = List[String].new();
-    let mutable seen = Set[String].new();
-    let mutable stack = List[Type].new();
-    stack.push(t);
-    let mutable index = 0;
-    while index < stack.count() then {
-        let current = stack[index];
-        index += 1;
-        when current in {
-            .GenericParameter(name) then {
-                if not seen.contains(name) then {
-                    seen.insert(name);
-                    names.push(name);
-                };
-            },
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-            or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then stack.push(inner),
-            .FunctionType(params, ret, _) then {
-                for param in params then {
-                    stack.push(param.param_type);
-                };
-                stack.push(ret);
-            },
-            .ForeignFunctionType(params, ret) then {
-                for param in params then {
-                    stack.push(param.param_type);
-                };
-                stack.push(ret);
-            },
-            .GenericStruct(_, args) or .GenericEnum(_, args) then {
-                for arg in args then {
-                    stack.push(arg);
-                };
-            },
-            _ then {},
-        };
-    };
-    return names;
 };
 
 // Infer method-level type args by unifying the template's checked signature
@@ -3563,6 +3389,9 @@ public let instantiate_extension_method_from_entry(
     };
     let function_type = Type.FunctionType(method_param_entries, concrete_return_type, false);
     let method_span = resolved_template.method.span;
+    let method_source_file = mono.storage.context.get_source_file(
+        resolved_template.method.def_id,
+    ) or else "";
 
     // e. Mint (or reuse) the DefId of the concrete method with full metadata
     // so codegen can bind the emitted FunctionDecl back to this symbol. One
@@ -3573,7 +3402,7 @@ public let instantiate_extension_method_from_entry(
         mangled_name,
         DefKind.Function(),
         List[String].new(),
-        "",
+        method_source_file,
         resolved_template.method.access,
         method_span,
     );

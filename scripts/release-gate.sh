@@ -182,6 +182,52 @@ RUNTIME_C_SOURCES=(
   std/runtime/koral_runtime_unicode.c
 )
 
+compile_generated_output() {
+  local output_dir="$1"
+  local executable="$2"
+  local module stem source object pending
+  local -a generated_objects=()
+  local -a pending_pids=()
+  while IFS= read -r module; do
+    if [ "$module" = "metadata" ]; then
+      stem="koralc_metadata"
+    else
+      stem="koralc_${module}"
+    fi
+    source="$output_dir/${stem}.c"
+    object="$output_dir/${stem}.o"
+    "$CLANG" -c "$source" -I std -I "$output_dir" -o "$object" \
+      -Wno-everything -O2 &
+    pending_pids+=("$!")
+    generated_objects+=("$object")
+    if [ "${#pending_pids[@]}" -ge 8 ]; then
+      for pending in "${pending_pids[@]}"; do wait "$pending"; done
+      pending_pids=()
+    fi
+  done < "$output_dir/koralc_modules.txt"
+  for pending in "${pending_pids[@]}"; do wait "$pending"; done
+  "$CLANG" "${generated_objects[@]}" "${RUNTIME_C_SOURCES[@]}" -I std \
+    -o "$executable" -Wno-everything -O2 $LINK_LIBS $WIN_STACK
+}
+
+compare_generated_outputs() {
+  local left="$1"
+  local right="$2"
+  local module stem
+  cmp "$left/koralc_modules.txt" "$right/koralc_modules.txt" || return 1
+  cmp "$left/koralc_common.h" "$right/koralc_common.h" || return 1
+  cmp "$left/koral_exports.h" "$right/koral_exports.h" || return 1
+  while IFS= read -r module; do
+    if [ "$module" = "metadata" ]; then
+      stem="koralc_metadata"
+    else
+      stem="koralc_${module}"
+    fi
+    cmp "$left/${stem}.c" "$right/${stem}.c" || return 1
+    cmp "$left/${stem}.h" "$right/${stem}.h" || return 1
+  done < "$left/koralc_modules.txt"
+}
+
 WORK="$ROOT/.verify-work"
 rm -rf "$WORK"
 mkdir -p "$WORK/s2" "$WORK/s3" "$WORK/rc"
@@ -208,15 +254,14 @@ export KORAL_HOME="$ROOT_KORAL_HOME"
   --package-config compiler/koral.json \
   --target-module koralc \
   -o "$WORK/s2"
-"$CLANG" "$WORK/s2/koralc.c" "${RUNTIME_C_SOURCES[@]}" -I std \
-  -o "$WORK/s2/koralc$EXE" -Wno-everything -O2 $LINK_LIBS $WIN_STACK
+compile_generated_output "$WORK/s2" "$WORK/s2/koralc$EXE"
 "$WORK/s2/koralc$EXE" emit-c \
   --package-config compiler/koral.json \
   --target-module koralc \
   -o "$WORK/s3"
 
-cmp "$WORK/s2/koralc.c" "$WORK/s3/koralc.c"
-dangling="$(grep -cE '^[a-zA-Z_][a-zA-Z0-9_]*\(\);' "$WORK/s3/koralc.c" || true)"
+compare_generated_outputs "$WORK/s2" "$WORK/s3"
+dangling="$(grep -hE '^[a-zA-Z_][a-zA-Z0-9_]*\(\);' "$WORK/s3"/koralc_*.c | wc -l | tr -d ' ' || true)"
 test "$dangling" = "0"
 
 "$WORK/s2/koralc$EXE" --version | grep -Fx "$EXPECTED_VERSION"

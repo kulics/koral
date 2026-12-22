@@ -1,5 +1,12 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
+using "koralc/semantic" { ... };
+using "koralc/mono" { ... };
+using "koralc/mir" { ... };
+using "koralc/codegen" { ... };
 using "std/os" { ... };
 using "std/proc" { ... };
+using "std/async" { available_parallelism, yield_thread };
 using "std/time" { MonoTime };
 
 #let koralc_version: String = "0.5.2";
@@ -135,6 +142,11 @@ private let object_cache_disabled(): Bool = {
 
 private let generated_c_multi_tu_disabled(): Bool = {
     return if env("KORAL_DISABLE_MULTI_TU") is .Some(value) then value == "1" or value == "true" or value == "TRUE"
+    else false;
+};
+
+private let generated_c_thin_lto_enabled(): Bool = {
+    return if env("KORAL_ENABLE_THIN_LTO") is .Some(value) then value == "1" or value == "true" or value == "TRUE"
     else false;
 };
 
@@ -384,14 +396,131 @@ private let generated_c_compile_sources(c_file: String): Result[List[GeneratedCC
         return Result[List[GeneratedCCompileSource]].Ok(sources);
     };
 
-    for tu in 0..<(generated_c_function_tu_count + 1) then {
-        let wrapper_stem = "\(stem)_tu_\(tu)";
-        let wrapper_path = source_path.dir_name().join(".\(wrapper_stem).c");
-        let content = "#define KORAL_CODEGEN_TU \(tu)\n#include \"\(base)\"\n";
-        write_text_file(wrapper_path, content = content) or return;
+    let text = read_text_file(source_path) or return;
+    let mutable common = StringBuilder.new();
+    let mutable metadata = StringBuilder.new();
+    let mutable shared = StringBuilder.new();
+    let mutable module_bodies = Dict[String, StringBuilder].new();
+    let mutable section = 0;
+    let mutable metadata_depth = 0;
+    let mutable current_module = "";
+    for line in text.split("\n") then {
+        if section == 0 then {
+            let module_prefix = "/* KORAL_MODULE_BEGIN ";
+            if line.starts_with(module_prefix) and line.ends_with(" */") then {
+                current_module = line.substring(module_prefix.count()..<(line.count() - 3));
+                section = 1;
+                continue;
+            };
+            if line.starts_with(
+                "#if !defined(KORAL_CODEGEN_TU) || KORAL_CODEGEN_TU == 0",
+            ) then {
+                section = 2;
+                metadata_depth = 1;
+                continue;
+            };
+            if line == "/* KORAL_SHARED_C_BEGIN */" then {
+                section = 3;
+                continue;
+            };
+            common.push_string(line);
+            common.push_byte('\n');
+        } else if section == 1 then {
+            if line.starts_with("/* KORAL_MODULE_END ") then {
+                section = 0;
+                current_module = "";
+                continue;
+            };
+            let mutable body = module_bodies.get(current_module) or else StringBuilder.new();
+            body.push_string(line);
+            body.push_byte('\n');
+            module_bodies.insert(current_module, body);
+        } else if section == 2 then {
+            let trimmed = line.trim_ascii();
+            if trimmed.starts_with("#if") then {
+                metadata_depth += 1;
+                metadata.push_string(line);
+                metadata.push_byte('\n');
+                continue;
+            };
+            if trimmed.starts_with("#endif") then {
+                metadata_depth -= 1;
+                if metadata_depth == 0 then {
+                    section = 0;
+                    continue;
+                };
+            };
+            metadata.push_string(line);
+            metadata.push_byte('\n');
+        } else {
+            if line == "/* KORAL_SHARED_C_END */" then {
+                section = 0;
+                continue;
+            };
+            shared.push_string(line);
+            shared.push_byte('\n');
+        };
+    };
+
+    let common_name = "\(stem)_common.h";
+    let common_path = source_path.dir_name().join(common_name);
+    let common_guard = "KORAL_GENERATED_\(stem.to_ascii_uppercase())_COMMON_H";
+    write_text_file(
+        common_path,
+        content = "#ifndef \(common_guard)\n#define \(common_guard)\n\(common.to_string())#endif\n",
+    ) or return;
+
+    let metadata_stem = "\(stem)_metadata";
+    let metadata_header_name = "\(metadata_stem).h";
+    write_text_file(
+        source_path.dir_name().join(metadata_header_name),
+        content = "#ifndef KORAL_GENERATED_\(metadata_stem.to_ascii_uppercase())_H\n#define KORAL_GENERATED_\(metadata_stem.to_ascii_uppercase())_H\n#include \"\(common_name)\"\n#endif\n",
+    ) or return;
+    let metadata_source = source_path.dir_name().join("\(metadata_stem).c");
+    write_text_file(
+        metadata_source,
+        content = "#include \"\(metadata_header_name)\"\n\(shared.to_string())\(metadata.to_string())",
+    ) or return;
+    sources.push(GeneratedCCompileSource(metadata_source.to_string(), metadata_stem));
+
+    let mutable module_keys = List[String].new();
+    for pair in module_bodies then {
+        module_keys.push(pair.first);
+    };
+    module_keys.sort_by((key) => key);
+    let mutable manifest = StringBuilder.new();
+    manifest.push_string("metadata\n");
+    for module_key in module_keys then {
+        let module_file_stem = "\(stem)_\(module_key)";
+        let module_header_name = "\(module_file_stem).h";
+        let module_guard = "KORAL_GENERATED_\(module_file_stem.to_ascii_uppercase())_H";
+        write_text_file(
+            source_path.dir_name().join(module_header_name),
+            content = "#ifndef \(module_guard)\n#define \(module_guard)\n#include \"\(common_name)\"\n#endif\n",
+        ) or return;
+        let module_body = module_bodies.get(module_key) or else StringBuilder.new();
+        let module_source = source_path.dir_name().join("\(module_file_stem).c");
+        write_text_file(
+            module_source,
+            content = "#include \"\(module_header_name)\"\n\(shared.to_string())\(module_body.to_string())",
+        ) or return;
         sources.push(
-            GeneratedCCompileSource(wrapper_path.to_string(), wrapper_stem),
+            GeneratedCCompileSource(module_source.to_string(), module_file_stem),
         );
+        manifest.push_string(module_key);
+        manifest.push_byte('\n');
+    };
+    write_text_file(
+        source_path.dir_name().join("\(stem)_modules.txt"),
+        content = manifest.to_string(),
+    ) or return;
+    when remove_file(c_file) in {
+        .Ok(_) then {},
+        .Error(e) then {
+            eprintln(
+                "warning: could not remove generated C amalgamation \(c_file): \(e.message())",
+            );
+        },
     };
     return Result[List[GeneratedCCompileSource]].Ok(sources);
 };
@@ -650,6 +779,7 @@ private let print_usage(): Void = {
     println("  KORAL_DISABLE_CACHE   Set to 1/true to compile without the runtime cache");
     println("  KORAL_DISABLE_MULTI_TU");
     println("                        Set to 1/true to compile generated C as one unit");
+    println("  KORAL_ENABLE_THIN_LTO Set to 1/true to opt into ThinLTO");
     println("  KORAL_PROFILE_PHASES  Set to 1/true to print compiler phase timings");
 };
 
@@ -1778,10 +1908,9 @@ private let run_clang(
         eprintln("failed to create generated C translation units: \(e.message())");
         return false;
     };
-    let use_thin_lto = not host_os().is_windows() and generated_sources.count() > 1 and not contains_string(
-        optimize_args,
-        "-O0",
-    );
+    let use_thin_lto = generated_c_thin_lto_enabled() and not host_os().is_windows()
+        and generated_sources.count() > 1
+        and not contains_string(optimize_args, "-O0");
     if phase_timing_enabled() then {
         eprintln("[tu] generated C units=\(generated_sources.count())");
     };
@@ -1890,43 +2019,70 @@ private let run_clang(
         );
     };
 
-    let mutable compile_processes = List[Process].new();
-    let mutable compile_ok = true;
+    let mutable compile_jobs = List[NativeCompileUnit].new();
     for unit in units then {
-        if not unit.needs_compile then {
-            continue;
-        };
-        when spawn_c_unit(
-            clang,
-            unit.source,
-            unit.object_file,
-            std_path,
-            if unit.is_runtime then Option[String].None() else Option[String].Some(out_dir),
-            optimize_args,
-            sdk_path,
-            use_thin_lto and unit.is_generated,
-        ) in {
-            .Ok(child) then {
-                compile_processes.push(child);
-            },
-            .Error(e) then {
-                eprintln("clang: failed to run: \(e.message())");
-                compile_ok = false;
-                break;
-            },
+        if unit.needs_compile then {
+            compile_jobs.push(unit);
         };
     };
-    for child in compile_processes then {
-        when child.wait() in {
-            .Ok(status) then {
-                if not status.is_success() then {
+    let mutable compile_processes = List[Process].new();
+    let mutable compile_ok = true;
+    let compile_limit = if available_parallelism() > 1 then available_parallelism() - 1
+    else 1;
+    let mutable next_job = 0;
+    while next_job < compile_jobs.count() or not compile_processes.is_empty() then {
+        while compile_ok and next_job < compile_jobs.count() and compile_processes.count() < compile_limit then {
+            let unit = compile_jobs[next_job];
+            when spawn_c_unit(
+                clang,
+                unit.source,
+                unit.object_file,
+                std_path,
+                if unit.is_runtime then Option[String].None() else Option[String].Some(out_dir),
+                optimize_args,
+                sdk_path,
+                use_thin_lto and unit.is_generated,
+            ) in {
+                .Ok(child) then {
+                    compile_processes.push(child);
+                    next_job += 1;
+                },
+                .Error(e) then {
+                    eprintln("clang: failed to run: \(e.message())");
                     compile_ok = false;
-                };
-            },
-            .Error(e) then {
-                eprintln("clang: failed to wait: \(e.message())");
-                compile_ok = false;
-            },
+                },
+            };
+        };
+        if not compile_ok and compile_processes.is_empty() then {
+            break;
+        };
+
+        let mutable process_index = 0;
+        let mutable progressed = false;
+        while process_index < compile_processes.count() then {
+            when compile_processes[process_index].try_wait() in {
+                .Ok(.Some(status)) then {
+                    if not status.is_success() then {
+                        compile_ok = false;
+                    };
+                    let _ = compile_processes.remove_at(process_index);
+                    progressed = true;
+                },
+                .Ok(.None()) then {
+                    process_index += 1;
+                },
+                .Error(e) then {
+                    eprintln("clang: failed to wait: \(e.message())");
+                    let child = compile_processes[process_index];
+                    compile_processes.remove_at(process_index);
+                    let _ = child.kill();
+                    compile_ok = false;
+                    progressed = true;
+                },
+            };
+        };
+        if not progressed and not compile_processes.is_empty() then {
+            yield_thread();
         };
     };
     if not compile_ok then {
@@ -2357,7 +2513,13 @@ private let emit_c(
 
 private let run_emit_c(options: InvocationOptions): Int = {
     return when emit_c(options, "emit-c") in {
-        .Some(_) then 0,
+        .Some(output) then {
+            generated_c_compile_sources(output.output_path.to_string()) or let e in {
+                eprintln("failed to materialize module C/H outputs: \(e.message())");
+                return 1;
+            };
+            0
+        },
         .None() then 1,
     };
 };

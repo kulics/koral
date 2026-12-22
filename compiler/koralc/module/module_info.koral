@@ -1,3 +1,4 @@
+using "koralc/identity" { ... };
 // Module system data structures.
 // Mirrors compiler-reference/Sources/KoralCompiler/Module/ModuleResolver.swift
 
@@ -22,22 +23,22 @@ public type ImportKind {
 /// `name as alias` entries rewrite its spelling. Empty means the batch comes
 /// whole. It is always empty on non-batch edges (§3.3).
 public type ImportEdge(
-    source: List[String],
-    target: List[String],
-    kind: ImportKind,
-    source_file: Option[String],
-    span: SourceSpan,
-    filter: List[UsingModuleItem],
+    protected source: List[String],
+    protected target: List[String],
+    protected kind: ImportKind,
+    protected source_file: Option[String],
+    protected span: SourceSpan,
+    protected filter: List[UsingModuleItem],
 );
 
 public type SymbolImportEdge(
-    module: List[String],
-    target: List[String],
-    symbol: String,
-    original_symbol: String,
-    kind: ImportKind,
-    source_file: Option[String],
-    span: SourceSpan,
+    protected module: List[String],
+    protected target: List[String],
+    protected symbol: String,
+    protected original_symbol: String,
+    protected kind: ImportKind,
+    protected source_file: Option[String],
+    protected span: SourceSpan,
 );
 
 /// Whether `spelling` lands under its own name from a filtered batch (§3.3).
@@ -58,17 +59,25 @@ public let batch_filter_allows(filter: List[UsingModuleItem], spelling: String):
 // ── ImportGraph ───────────────────────────────────────────────────────────────
 
 public type mutable ImportGraph(
-    mutable edges: List[ImportEdge],
-    mutable symbol_imports: List[SymbolImportEdge],
+    protected mutable edges: List[ImportEdge],
+    protected mutable module_imports_by_file: Dict[String, List[ImportEdge]],
+    protected mutable module_imports_by_module: Dict[String, List[ImportEdge]],
+    protected mutable symbol_imports: List[SymbolImportEdge],
     // symbol_imports 的按名字索引：name -> 所有 `symbol` 或 `original_symbol` 命中该名的边，
     // 顺序与 symbol_imports 中一致。命名类型解析原先每次都要线性扫完整个 symbol_imports，
     // 且每一项都要比较源文件路径（还分配两个规范化字符串），占了类型检查的三分之一以上。
-    mutable symbol_imports_by_name: Dict[String, List[SymbolImportEdge]],
+    protected mutable symbol_imports_by_name: Dict[String, List[SymbolImportEdge]],
 );
 
 given ImportGraph {
     public new(): ImportGraph = {
-        return ImportGraph([], [], Dict[String, List[SymbolImportEdge]].new());
+        return ImportGraph(
+            [],
+            Dict[String, List[ImportEdge]].new(),
+            Dict[String, List[ImportEdge]].new(),
+            [],
+            Dict[String, List[SymbolImportEdge]].new(),
+        );
     };
 
     public add_module_import(
@@ -80,7 +89,27 @@ given ImportGraph {
         span: SourceSpan,
         filter: List[UsingModuleItem],
     ): Void = {
-        self.edges.push(ImportEdge(from, to, kind, source_file, span, filter));
+        let edge = ImportEdge(from, to, kind, source_file, span, filter);
+        self.edges.push(edge);
+        when source_file in {
+            .Some(file) then self.index_module_import(self.module_imports_by_file, file, edge),
+            .None() then self.index_module_import(
+                self.module_imports_by_module,
+                from.join_to_string("."),
+                edge,
+            ),
+        };
+    };
+
+    private index_module_import(
+        self,
+        index: Dict[String, List[ImportEdge]],
+        key: String,
+        edge: ImportEdge,
+    ): Void = {
+        let mutable bucket = index.get(key) or else List[ImportEdge].new();
+        bucket.push(edge);
+        index.insert(key, bucket);
     };
 
     public add_symbol_import(
@@ -138,6 +167,18 @@ given ImportGraph {
     public merge(self, other: ImportGraph): Void = {
         for edge in other.edges then {
             self.edges.push(edge);
+            when edge.source_file in {
+                .Some(file) then self.index_module_import(
+                    self.module_imports_by_file,
+                    file,
+                    edge,
+                ),
+                .None() then self.index_module_import(
+                    self.module_imports_by_module,
+                    edge.source.join_to_string("."),
+                    edge,
+                ),
+            };
         };
         for si in other.symbol_imports then {
             self.symbol_imports.push(si);
@@ -182,8 +223,23 @@ given ImportGraph {
             .None() then {},
         };
 
-        // Module/batch import
-        for edge in self.edges then {
+        // File-scoped imports dominate this compiler's workload. Use the
+        // indexed bucket instead of rescanning every import in every source
+        // file; a mixed file/module scope keeps the original ordered scan.
+        let module_key = in_module.join_to_string(".");
+        let module_candidates = self.module_imports_by_module.get(module_key);
+        let file_candidates = when in_source_file in {
+            .Some(file) then self.module_imports_by_file.get(file),
+            .None() then Option[List[ImportEdge]].None(),
+        };
+        let candidate_edges = when file_candidates in {
+            .Some(file_edges) then when module_candidates in {
+                .Some(_) then self.edges,
+                .None() then file_edges,
+            },
+            .None() then module_candidates or else self.edges,
+        };
+        for edge in candidate_edges then {
             if module_path_eq(edge.source, in_module) and source_file_matches(
                 edge.source_file,
                 in_source_file,
@@ -221,13 +277,13 @@ given ImportGraph {
 
 // A parsed global node with its source file.
 public type LoadedNode(
-    decl: Decl,
-    source_file: String,
-    package_id: String,
-    is_test: Bool,
-    test_display_name: Option[String],
-    test_context: Bool,
-    test_metadata: Option[TestMetadata],
+    protected decl: Decl,
+    protected source_file: String,
+    protected package_id: String,
+    protected is_test: Bool,
+    protected test_display_name: Option[String],
+    protected test_context: Bool,
+    protected test_metadata: Option[TestMetadata],
 );
 
 // ── ModuleInfo ────────────────────────────────────────────────────────────────
@@ -251,7 +307,7 @@ type mutable ModuleInfoStorage(
     mutable global_nodes: List[LoadedNode],
 );
 
-public type mutable ModuleInfo(mutable storage: ModuleInfoStorage);
+public type mutable ModuleInfo(protected mutable storage: ModuleInfoStorage);
 
 given ModuleInfo {
     public new(path: List[String], entry_file: String, is_external: Bool): ModuleInfo =
@@ -368,7 +424,7 @@ type mutable CompilationUnitStorage(
     mutable import_graph: ImportGraph,
 );
 
-public type mutable CompilationUnit(mutable storage: CompilationUnitStorage);
+public type mutable CompilationUnit(protected mutable storage: CompilationUnitStorage);
 
 given CompilationUnit {
     public new(root_module: ModuleInfo): CompilationUnit = {

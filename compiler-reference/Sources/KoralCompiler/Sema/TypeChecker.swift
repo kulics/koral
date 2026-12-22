@@ -597,6 +597,8 @@ public class TypeChecker {
   /// denote. Pass state on the checker because `TypeCheckerPasses` is an
   /// extension and cannot hold stored properties.
   var importedNameBindings: [String: DefId?] = [:]
+  var preludeDeclarationCache: [String: DefId] = [:]
+  var preludeDeclarationMisses: Set<String> = []
 
   // MARK: - Pending Global Initializers
 
@@ -1753,6 +1755,7 @@ public class TypeChecker {
   /// 全局节点的源信息映射（用于多文件项目）
   /// 键是节点在 declarations 数组中的索引
   var nodeSourceInfoMap: [Int: GlobalNodeSourceInfo] = [:]
+  var sourceInfoByFile: [String: GlobalNodeSourceInfo] = [:]
   
   /// 当前正在处理的节点的源文件路径（绝对路径）
   var currentSourceFile: String = "" {
@@ -2023,6 +2026,21 @@ public class TypeChecker {
     // 构建源信息映射
     for (index, info) in nodeSourceInfoList.enumerated() {
       self.nodeSourceInfoMap[index] = info
+      self.sourceInfoByFile[normalizedSourceFile(info.sourceFile)] = info
+    }
+  }
+
+  func normalizedSourceFile(_ path: String) -> String {
+    path.replacingOccurrences(of: "\\", with: "/").lowercased()
+  }
+
+  func sourceInfo(for sourceFile: String) -> GlobalNodeSourceInfo? {
+    let key = normalizedSourceFile(sourceFile)
+    if let exact = sourceInfoByFile[key] {
+      return exact
+    }
+    return nodeSourceInfoMap.values.first {
+      isSameSourceFile($0.sourceFile, sourceFile)
     }
   }
 
@@ -2528,12 +2546,10 @@ public class TypeChecker {
   /// Returns whether a field with the given access can be referenced from the
   /// current checking context.
   func isSameSourceFile(_ lhs: String, _ rhs: String) -> Bool {
-    func normalize(_ path: String) -> String {
-      path.replacingOccurrences(of: "\\", with: "/").lowercased()
-    }
+    if lhs == rhs { return true }
 
-    let left = normalize(lhs)
-    let right = normalize(rhs)
+    let left = normalizedSourceFile(lhs)
+    let right = normalizedSourceFile(rhs)
 
     if left == right { return true }
     if left.isEmpty || right.isEmpty { return false }

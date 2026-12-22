@@ -1,3 +1,5 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
 // GenericTemplateRegistry and related types for the monomorphization phase.
 // Stores all generic templates collected during type-checking, and provides
 // lookup helpers used by the Monomorphizer.
@@ -8,7 +10,7 @@
 // Bounds are semantic (`Bound`), not raw type syntax: the kind is known at parse
 // time and trait identity is resolved once in sema. Matching Swift's
 // `TypeParameterDecl` shape but with the syntax layer removed.
-public type TypeParameterDecl(name: String, constraints: List[Bound]);
+public type TypeParameterDecl(protected name: String, protected constraints: List[Bound]);
 
 // ── MethodDeclaration ─────────────────────────────────────────────────────────
 
@@ -16,35 +18,35 @@ public type TypeParameterDecl(name: String, constraints: List[Bound]);
 // Mirrors the source-level signature so monomorphization can resolve it
 // against concrete type arguments at instantiation time.
 public type MethodDeclaration(
-    name: String,
-    access: AccessModifier,
-    type_params: List[TypeParameterDecl],
-    params: List[TemplateParam],
-    return_type: TypeNode,
-    span: SourceSpan,
+    protected name: String,
+    protected access: AccessModifier,
+    protected type_params: List[TypeParameterDecl],
+    protected params: List[TemplateParam],
+    protected return_type: TypeNode,
+    protected span: SourceSpan,
     // Declaration identity — see GivenMember.def_id. Assigned once at collection,
     // carried through every instantiation.
-    def_id: DefId,
+    protected def_id: DefId,
 );
 
 // `given Trait { ... }` entity methods are looked up through trait constraints,
 // independently from generic extension templates.
 public type TraitToolBlock(
-    trait_name: String,
-    type_params: List[TypeParameterDecl],
-    methods: List[GivenMember],
-    source_file: String,
-    module_path: List[String],
-    package_id: String,
+    protected trait_name: String,
+    protected type_params: List[TypeParameterDecl],
+    protected methods: List[GivenMember],
+    protected source_file: String,
+    protected module_path: List[String],
+    protected package_id: String,
 );
 
 public type TraitToolMethodEntry(
-    source_trait_name: String,
-    method: GivenMember,
-    type_params: List[TypeParameterDecl],
-    source_file: String,
-    module_path: List[String],
-    package_id: String,
+    protected source_trait_name: String,
+    protected method: GivenMember,
+    protected type_params: List[TypeParameterDecl],
+    protected source_file: String,
+    protected module_path: List[String],
+    protected package_id: String,
 );
 
 // ── Template field / case / param helpers ─────────────────────────────────────
@@ -54,26 +56,26 @@ public type TraitToolMethodEntry(
 // No `mutable` fields — per RFC 4.2 these are plain value types (Swift has them
 // as ordinary structs). `is_mutable` below is a field NAME, not a mutable field.
 public type TemplateField(
-    access: AccessModifier,
-    name: String,
-    is_mutable: Bool,
-    field_type: TypeNode,
-    named: Bool,
+    protected access: AccessModifier,
+    protected name: String,
+    protected is_mutable: Bool,
+    protected field_type: TypeNode,
+    protected named: Bool,
     // The field's declared default value; see `TypedParam.default_value`.
-    default_value: Option[Expr],
+    protected default_value: Option[Expr],
 );
 
 // A case in a generic enum template.
-public type TemplateCase(name: String, params: List[TemplateParam]);
+public type TemplateCase(protected name: String, protected params: List[TemplateParam]);
 
 // A parameter of a generic enum case or generic function.
 public type TemplateParam(
-    name: String,
-    is_mutable: Bool,
-    param_type: TypeNode,
-    named: Bool,
+    protected name: String,
+    protected is_mutable: Bool,
+    protected param_type: TypeNode,
+    protected named: Bool,
     // The parameter's declared default value; see `TypedParam.default_value`.
-    default_value: Option[Expr],
+    protected default_value: Option[Expr],
 );
 
 // ── IntrinsicExtensionEntry ───────────────────────────────────────────────────
@@ -82,10 +84,10 @@ public type TemplateParam(
 // The method signature is expressed in terms of TypeNode so it can be
 // instantiated against concrete type arguments.
 public type IntrinsicExtensionEntry(
-    method_name: String,
-    type_params: List[TypeParameterDecl],
-    params: List[TemplateParam],
-    return_type: TypeNode,
+    protected method_name: String,
+    protected type_params: List[TypeParameterDecl],
+    protected params: List[TemplateParam],
+    protected return_type: TypeNode,
 );
 
 // ── TraitDeclInfo ─────────────────────────────────────────────────────────────
@@ -93,14 +95,14 @@ public type IntrinsicExtensionEntry(
 // Compact representation of a trait declaration, carried through the
 // monomorphization phase and forwarded to CodeGen for vtable generation.
 public type TraitDeclInfo(
-    def_id: DefId,
-    name: String,
-    type_params: List[TypeParameterDecl],
-    parent_traits: List[ParentTraitConstraint],
-    raw_members: List[TraitMember],
-    members: List[TypedTraitMember],
-    method_def_ids_by_name: Dict[String, DefId],
-    module_path: List[String],
+    protected def_id: DefId,
+    protected name: String,
+    protected type_params: List[TypeParameterDecl],
+    protected parent_traits: List[ParentTraitConstraint],
+    protected raw_members: List[TraitMember],
+    protected members: List[TypedTraitMember],
+    protected method_def_ids_by_name: Dict[String, DefId],
+    protected module_path: List[String],
 );
 
 // ── ReceiverMethodOwner ───────────────────────────────────────────────────────
@@ -150,36 +152,36 @@ public let is_ref_wrapper_owner(owner: Option[ReceiverMethodOwner]): Bool = {
 // Metadata for a method that uses receiver-based dispatch (e.g. trait-object
 // method calls resolved at monomorphization time).
 public type ReceiverMethodDispatchInfo(
-    method_def_id: DefId,
-    method_name: String,
-    owner: Option[ReceiverMethodOwner],
-    conformance_trait_name: Option[String],
+    protected method_def_id: DefId,
+    protected method_name: String,
+    protected owner: Option[ReceiverMethodOwner],
+    protected conformance_trait_name: Option[String],
     // Definition identity of the trait this method belongs to (Swift
     // ReceiverMethodDispatchInfo.conformanceTraitDefId). Trait identity must be
     // matched by DefId, not by name — name matching is what forces the
     // `ends_with(".Drop")` suffix guessing and collapses two same-named traits.
-    conformance_trait_def_id: Option[DefId],
+    protected conformance_trait_def_id: Option[DefId],
     // The trait METHOD's DefId that this method implements (rustc's
     // `trait_item_def_id`). `conformance_trait_def_id` is the trait DECLARATION's
     // DefId; this is the individual method's DefId. Set only for methods
     // defined in `given`/`impl` blocks that implement a trait method.
-    trait_method_def_id: Option[DefId],
+    protected trait_method_def_id: Option[DefId],
 );
 
 // ── Generic template types ────────────────────────────────────────────────────
 
 public type GenericStructTemplate(
-    def_id: DefId,
-    name: String,
-    type_parameters: List[TypeParameterDecl],
-    fields: List[TemplateField],
+    protected def_id: DefId,
+    protected name: String,
+    protected type_parameters: List[TypeParameterDecl],
+    protected fields: List[TemplateField],
 );
 
 public type GenericEnumTemplate(
-    def_id: DefId,
-    name: String,
-    type_parameters: List[TypeParameterDecl],
-    cases: List[TemplateCase],
+    protected def_id: DefId,
+    protected name: String,
+    protected type_parameters: List[TypeParameterDecl],
+    protected cases: List[TemplateCase],
 );
 
 /// A generic type alias template: `type OrdList[T: Ord] = List[T]`.
@@ -187,95 +189,95 @@ public type GenericEnumTemplate(
 /// parameter bindings -- the same laziness as generic struct template fields,
 /// which also keeps forward references between aliases working.
 public type GenericAliasTemplate(
-    def_id: DefId,
-    name: String,
-    type_parameters: List[TypeParameterDecl],
-    target: TypeNode,
+    protected def_id: DefId,
+    protected name: String,
+    protected type_parameters: List[TypeParameterDecl],
+    protected target: TypeNode,
 );
 
 public type mutable GenericFunctionTemplate(
-    def_id: DefId,
-    name: String,
-    type_parameters: List[TypeParameterDecl],
-    parameters: List[TemplateParam],
-    return_type: TypeNode,
-    mutable checked_body: Option[TypedExpr],
-    mutable checked_parameters: Option[List[Symbol]],
-    mutable checked_return_type: Option[Type],
+    protected def_id: DefId,
+    protected name: String,
+    protected type_parameters: List[TypeParameterDecl],
+    protected parameters: List[TemplateParam],
+    protected return_type: TypeNode,
+    protected mutable checked_body: Option[TypedExpr],
+    protected mutable checked_parameters: Option[List[Symbol]],
+    protected mutable checked_return_type: Option[Type],
 );
 
 public type mutable GenericExtensionMethodTemplate(
-    type_params: List[TypeParameterDecl],
+    protected type_params: List[TypeParameterDecl],
     // The target's INSTANTIATION arguments when the `given` names one
     // (`given List[Int] { ... }` -> [Int]); empty for a universal target.
     // An instance-scoped template answers for exactly these arguments and no
     // other instantiation -- rustc's `impl` on a concrete instantiation.
-    owner_args: List[Type],
-    method: MethodDeclaration,
-    conformance_trait_name: Option[String],
+    protected owner_args: List[Type],
+    protected method: MethodDeclaration,
+    protected conformance_trait_name: Option[String],
     // Swift GenericExtensionMethodTemplate.conformanceTraitDefId — the trait's
     // declaration identity. Use this for anything that decides "which trait does
     // this method belong to"; conformance_trait_name is display-only.
-    conformance_trait_def_id: Option[DefId],
+    protected conformance_trait_def_id: Option[DefId],
     // The trait METHOD this template implements (rustc's `trait_item_def_id`).
     // `conformance_trait_def_id` is the trait DECLARATION's DefId; this is the
     // individual requirement's DefId. Resolved ONCE at registration -- mono
     // reads it and never re-derives it from a method name.
-    trait_method_def_id: Option[DefId],
-    conformance_target_type: Option[Type],
-    conformance_trait_args: List[Type],
-    uses_trait_type_params: Bool,
-    source_file: String,
-    module_path: List[String],
-    package_id: String,
-    mutable checked_body: Option[TypedExpr],
-    mutable checked_parameters: Option[List[Symbol]],
-    mutable checked_return_type: Option[Type],
+    protected trait_method_def_id: Option[DefId],
+    protected conformance_target_type: Option[Type],
+    protected conformance_trait_args: List[Type],
+    protected uses_trait_type_params: Bool,
+    protected source_file: String,
+    protected module_path: List[String],
+    protected package_id: String,
+    protected mutable checked_body: Option[TypedExpr],
+    protected mutable checked_parameters: Option[List[Symbol]],
+    protected mutable checked_return_type: Option[Type],
     // The trait-tool block's OWN generic parameters, when this template is a
     // tool method materialized onto a conformance. `type_params` above is the
     // conformance's parameter list (what `type_args` binds to); the body was
     // written against the tool's parameters, whose constraints must still hold.
     // Parameter `i` binds to `conformance_trait_args[i]`. Empty for templates
     // registered directly from a `given` block.
-    tool_type_params: List[TypeParameterDecl],
+    protected tool_type_params: List[TypeParameterDecl],
 );
 
 // ── GenericTemplateRegistry ───────────────────────────────────────────────────
 
 public type mutable GenericTemplateRegistry(
-    mutable struct_templates: Dict[String, GenericStructTemplate],
+    protected mutable struct_templates: Dict[String, GenericStructTemplate],
     // Templates indexed by DECLARATION. `struct_templates` is keyed by spelling
     // and is last-wins when two modules use the same name; anything that needs
     // identity must use these.
-    mutable struct_templates_by_def_id: Dict[UInt, GenericStructTemplate],
-    mutable enum_templates: Dict[String, GenericEnumTemplate],
-    mutable enum_templates_by_def_id: Dict[UInt, GenericEnumTemplate],
-    mutable function_templates: Dict[String, GenericFunctionTemplate],
+    protected mutable struct_templates_by_def_id: Dict[UInt, GenericStructTemplate],
+    protected mutable enum_templates: Dict[String, GenericEnumTemplate],
+    protected mutable enum_templates_by_def_id: Dict[UInt, GenericEnumTemplate],
+    protected mutable function_templates: Dict[String, GenericFunctionTemplate],
     // Functions indexed by DECLARATION. `function_templates` is keyed by
     // spelling (bare and qualified), so identity must not depend on scanning it.
-    mutable function_templates_by_def_id: Dict[UInt, GenericFunctionTemplate],
+    protected mutable function_templates_by_def_id: Dict[UInt, GenericFunctionTemplate],
     // Generic type aliases indexed by DECLARATION: `type OrdList[T: Ord] = List[T]`.
     // An alias owns no nominal type, so it is never looked up to produce one --
     // only to expand its target with bindings.
-    mutable alias_templates_by_def_id: Dict[UInt, GenericAliasTemplate],
-    mutable extension_methods: Dict[MethodOwner, List[GenericExtensionMethodTemplate]],
-    mutable intrinsic_extension_methods: Dict[MethodOwner, List[IntrinsicExtensionEntry]],
-    mutable trait_tool_blocks: Dict[String, List[TraitToolBlock]],
+    protected mutable alias_templates_by_def_id: Dict[UInt, GenericAliasTemplate],
+    protected mutable extension_methods: Dict[MethodOwner, List[GenericExtensionMethodTemplate]],
+    protected mutable intrinsic_extension_methods: Dict[MethodOwner, List[IntrinsicExtensionEntry]],
+    protected mutable trait_tool_blocks: Dict[String, List[TraitToolBlock]],
     // Tool blocks indexed by the trait DECLARATION. `trait_tool_blocks` is
     // keyed by the spelling written at the `given Trait { ... }` site and
     // cannot answer "which trait?" for a same-named or aliased trait.
-    mutable trait_tool_blocks_by_def_id: Dict[UInt, List[TraitToolBlock]],
-    mutable traits: Dict[String, TraitDeclInfo],
+    protected mutable trait_tool_blocks_by_def_id: Dict[UInt, List[TraitToolBlock]],
+    protected mutable traits: Dict[String, TraitDeclInfo],
     // Traits indexed by DECLARATION. `traits` above is keyed by spelling and
     // exists for name resolution only; any test of the form "is this identity a
     // trait?" must come from here.
-    mutable trait_decls_by_def_id: Dict[UInt, TraitDeclInfo],
-    mutable concrete_extension_methods: Dict[MethodOwner, Dict[String, Symbol]],
-    mutable intrinsic_generic_types: Set[String],
-    mutable intrinsic_generic_functions: Set[String],
-    mutable concrete_struct_types: Dict[String, Type],
-    mutable concrete_enum_types: Dict[String, Type],
-    mutable receiver_method_dispatch: Dict[DefId, ReceiverMethodDispatchInfo],
+    protected mutable trait_decls_by_def_id: Dict[UInt, TraitDeclInfo],
+    protected mutable concrete_extension_methods: Dict[MethodOwner, Dict[String, Symbol]],
+    protected mutable intrinsic_generic_types: Set[String],
+    protected mutable intrinsic_generic_functions: Set[String],
+    protected mutable concrete_struct_types: Dict[String, Type],
+    protected mutable concrete_enum_types: Dict[String, Type],
+    protected mutable receiver_method_dispatch: Dict[DefId, ReceiverMethodDispatchInfo],
 
     // ── Ambient context for NAME RESOLUTION (never for identity) ──────────
     //
@@ -284,14 +286,124 @@ public type mutable GenericTemplateRegistry(
     // `DefIdMap.sharedImportGraph` in the Swift compiler: a spelling is not a
     // global key, it resolves through THIS module's imports. Identity always
     // travels on the `DefId`.
-    mutable current_module_path: List[String],
-    mutable current_source_file: Option[String],
-    mutable current_import_graph: Option[ImportGraph],
+    protected mutable current_module_path: List[String],
+    protected mutable current_source_file: Option[String],
+    protected mutable current_import_graph: Option[ImportGraph],
     // Which generic aliases are mid-expansion right now. Re-entering one is a
     // cyclic alias (`type A[T] = B[T]; type B[U] = A[U]`); a declaration-level
     // self-reference is caught earlier, at the spelling check.
-    mutable alias_expansion_in_progress: Set[UInt],
+    protected mutable alias_expansion_in_progress: Set[UInt],
 );
+
+public let select_extension_template(
+    context: CompilerContext,
+    extensions: List[GenericExtensionMethodTemplate],
+    name: String,
+    method_type_arg_count: Option[Int],
+    extension_type_arg_count: Option[Int],
+    expected_owner_args: Option[List[Type]],
+): Option[GenericExtensionMethodTemplate] = {
+    let mutable first_match = Option[GenericExtensionMethodTemplate].None();
+    for ext_ref in extensions then {
+        if ext_ref.method.name != name then {
+            continue;
+        };
+        when method_type_arg_count in {
+            .Some(count) then {
+                if ext_ref.method.type_params.count() != count then {
+                    continue;
+                };
+            },
+            .None() then {},
+        };
+        if not ext_ref.owner_args.is_empty() then {
+            if type_has_generic_parameter_list(ext_ref.owner_args) then {
+                when expected_owner_args in {
+                    .Some(args) then {
+                        if ext_ref.owner_args.count() != args.count() then {
+                            continue;
+                        };
+                        let mutable matched = true;
+                        let mutable probe = Dict[String, Type].new();
+                        for pair in ext_ref.owner_args.lazy().zip[
+                            Type,
+                            ListIterator[Type],
+                            List[Type],
+                        ](args) then {
+                            if not unify_owner_pattern_types(context, pair.first, pair.second, probe) then {
+                                matched = false;
+                                break;
+                            };
+                        };
+                        if not matched then {
+                            continue;
+                        };
+                    },
+                    .None() then {
+                        when extension_type_arg_count in {
+                            .Some(count) then {
+                                if ext_ref.owner_args.count() != count then {
+                                    continue;
+                                };
+                            },
+                            .None() then continue,
+                        };
+                    },
+                };
+            } else when expected_owner_args in {
+                .Some(args) then {
+                    if ext_ref.owner_args != args then {
+                        continue;
+                    };
+                },
+                .None() then continue,
+            };
+        } else when extension_type_arg_count in {
+            .Some(count) then {
+                if ext_ref.type_params.count() != count then {
+                    continue;
+                };
+            },
+            .None() then {},
+        };
+        if ext_ref.checked_body is .Some(_) then {
+            return Option[GenericExtensionMethodTemplate].Some(ext_ref);
+        };
+        if first_match is .None() then {
+            first_match = Option[GenericExtensionMethodTemplate].Some(ext_ref);
+        };
+    };
+    return first_match;
+};
+
+public let select_extension_template_for_method(
+    context: CompilerContext,
+    extensions: List[GenericExtensionMethodTemplate],
+    template: GenericExtensionMethodTemplate,
+): Option[GenericExtensionMethodTemplate] = {
+    let mutable first_shape_match = Option[GenericExtensionMethodTemplate].None();
+    for ext_ref in extensions then {
+        if ext_ref.method.def_id == template.method.def_id then {
+            if ext_ref.checked_body is .Some(_) then {
+                return Option[GenericExtensionMethodTemplate].Some(ext_ref);
+            };
+            if first_shape_match is .None() then {
+                first_shape_match = Option[GenericExtensionMethodTemplate].Some(ext_ref);
+            };
+        };
+    };
+    if first_shape_match is .Some(_) then {
+        return first_shape_match;
+    };
+    return select_extension_template(
+        context,
+        extensions,
+        template.method.name,
+        Option[Int].Some(template.method.type_params.count()),
+        Option[Int].Some(template.type_params.count()),
+        Option[List[Type]].None(),
+    );
+};
 
 given GenericTemplateRegistry {
     private select_extension_method(

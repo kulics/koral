@@ -450,6 +450,7 @@ public class DefIdMap {
     /// a per-instance table would not survive to the derivations. Installed
     /// once by the Driver before any pass runs.
     public nonisolated(unsafe) static var sharedModuleSymbolKeys: [String: String] = [:]
+    public nonisolated(unsafe) static var sharedModuleSymbolKeysBySourceFile: [String: String] = [:]
 
     /// 泛型模板映射（名称 -> DefId）
     private var genericStructTemplates: [String: DefId] = [:]
@@ -806,6 +807,11 @@ public class DefIdMap {
             return key
         }
         return modulePath.joined(separator: "_")
+    }
+
+    public func moduleSymbolKey(forSourceFile sourceFile: String) -> String? {
+        let normalized = sourceFile.replacingOccurrences(of: "\\", with: "/").lowercased()
+        return DefIdMap.sharedModuleSymbolKeysBySourceFile[normalized]
     }
 
     // MARK: - Typed Definition Queries/Updates

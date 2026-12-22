@@ -1,3 +1,7 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
+using "koralc/semantic" { ... };
+using "koralc/mono" { ... };
 using "./mir_function_builder.koral";
 using "./mir_lowering_core.koral";
 using "./mir_lowering_control_flow.koral";
@@ -14,30 +18,30 @@ using "./mir_verifier.koral";
 // `struct { let rawValue: Int }`. Declaring them `type mutable` made every ID a
 // heap-allocated ARC-managed nominal (and routed MIRScopeID into the managed-nominal
 // path, which is where the spurious `Koralc_MIRScopeID.tag` emission came from).
-public type MIRBlockID(raw_value: Int);
-public type MIRLocalID(raw_value: Int);
-public type MIRScopeID(raw_value: Int);
+public type MIRBlockID(protected raw_value: Int);
+public type MIRLocalID(protected raw_value: Int);
+public type MIRScopeID(protected raw_value: Int);
 
 public type mutable MIRProgram(
-    globals: List[MIRGlobal],
-    mutable functions: List[MIRFunction],
-    context: CompilerContext,
-    static_method_lookup: Dict[MethodInstanceKey, DefId],
+    protected globals: List[MIRGlobal],
+    protected mutable functions: List[MIRFunction],
+    protected context: CompilerContext,
+    protected static_method_lookup: Dict[MethodInstanceKey, DefId],
     // Spelling -> declaration. This is the NAME RESOLUTION table and is the only
     // place a trait name decides anything.
-    traits: Dict[String, TraitDeclInfo],
+    protected traits: Dict[String, TraitDeclInfo],
     // Declaration identity -> declaration. Anything asking "is this the trait X"
     // reads here: two same-named traits from different modules are different
     // traits, so the spelling cannot answer that.
     traits_by_def_id: Dict[UInt, TraitDeclInfo],
-    receiver_method_dispatch: Dict[DefId, ReceiverMethodDispatchInfo],
-    concrete_callables_by_def_id: Dict[DefId, ConcreteCallableInfo],
-    conformance_witnesses: Dict[String, ConformanceWitness],
+    protected receiver_method_dispatch: Dict[DefId, ReceiverMethodDispatchInfo],
+    protected concrete_callables_by_def_id: Dict[DefId, ConcreteCallableInfo],
+    protected conformance_witnesses: Dict[String, ConformanceWitness],
     // 按 logical_name 倒排的 concrete callable 索引：方法解析/见证查找原先
     // 每个查询全表扫（自举约 9 万条），是 profile 里 DictIterator 大头之一。
     // 主表只增不减（替换不改名字），计数变化即重建，迭代序与全表扫描一致。
-    mutable callables_by_name: Dict[String, List[Pair[DefId, ConcreteCallableInfo]]],
-    mutable callables_by_name_count: Int,
+    protected mutable callables_by_name: Dict[String, List[Pair[DefId, ConcreteCallableInfo]]],
+    protected mutable callables_by_name_count: Int,
 );
 
 /// The DefId index over `traits`. Built alongside the spelling table so the two
@@ -79,11 +83,11 @@ given MIRProgram {
 };
 
 public type MIRFunctionWorkItem(
-    identifier: Symbol,
-    params: List[TypedParam],
-    return_type: Type,
-    kind: MIRFunctionKind,
-    body: TypedExpr,
+    protected identifier: Symbol,
+    protected params: List[TypedParam],
+    protected return_type: Type,
+    protected kind: MIRFunctionKind,
+    protected body: TypedExpr,
 );
 
 public type MIRFunctionKind {
@@ -96,11 +100,11 @@ public type MIRFunctionKind {
 /// different modules are different traits and need different vtables, so nothing
 /// may key on the spelling.
 public type MIRTraitVTable(
-    concrete_type: Type,
-    trait_name: String,
-    trait_def_id: DefId,
-    trait_type_args: List[Type],
-    methods: List[MIRTraitVTableMethod],
+    protected concrete_type: Type,
+    protected trait_name: String,
+    protected trait_def_id: DefId,
+    protected trait_type_args: List[Type],
+    protected methods: List[MIRTraitVTableMethod],
 );
 
 given MIRTraitVTable {
@@ -129,14 +133,14 @@ given MIRTraitVTable {
 };
 
 public type MIRTraitVTableMethod(
-    trait_method_def_id: DefId,
-    name: String,
-    return_type: Option[Type],
-    parameters: List[MIRTraitVTableParameter],
-    self_by_value: Bool,
+    protected trait_method_def_id: DefId,
+    protected name: String,
+    protected return_type: Option[Type],
+    protected parameters: List[MIRTraitVTableParameter],
+    protected self_by_value: Bool,
 );
 
-public type MIRTraitVTableParameter(name: String, param_type: Option[Type], is_self: Bool);
+public type MIRTraitVTableParameter(protected name: String, protected param_type: Option[Type], protected is_self: Bool);
 
 public type MIRGlobal {
     ForeignFunction(identifier: Symbol, params: List[TypedParam], return_type: Type, is_definition: Bool),
@@ -167,17 +171,17 @@ public let mir_result_borrows_arguments(t: Type): Bool = {
 };
 
 public type MIRFunction(
-    identifier: Symbol,
-    params: List[TypedParam],
-    return_type: Type,
-    kind: MIRFunctionKind,
-    entry_block: MIRBlockID,
-    locals: List[MIRLocal],
-    blocks: List[MIRBasicBlock],
-    temporary_value_sources_by_local: Dict[Int, MIRTemporaryValueSourceLocation],
+    protected identifier: Symbol,
+    protected params: List[TypedParam],
+    protected return_type: Type,
+    protected kind: MIRFunctionKind,
+    protected entry_block: MIRBlockID,
+    protected locals: List[MIRLocal],
+    protected blocks: List[MIRBasicBlock],
+    protected temporary_value_sources_by_local: Dict[Int, MIRTemporaryValueSourceLocation],
 );
 
-public type MIRTemporaryValueSourceLocation(block_index: Int, statement_index: Int);
+public type MIRTemporaryValueSourceLocation(protected block_index: Int, protected statement_index: Int);
 
 /// A local slot.
 ///
@@ -189,11 +193,11 @@ public type MIRTemporaryValueSourceLocation(block_index: Int, statement_index: I
 /// have: sema rejects a mutable capture outright, `Cannot capture mutable
 /// variable ... hold the state in a Cell and capture the cell instead`).
 public type MIRLocal(
-    id: MIRLocalID,
-    name: String,
-    local_type: Type,
-    storage: MIRStorage,
-    symbol: Option[Symbol],
+    protected id: MIRLocalID,
+    protected name: String,
+    protected local_type: Type,
+    protected storage: MIRStorage,
+    protected symbol: Option[Symbol],
 );
 
 public type MIRStorage {
@@ -204,9 +208,9 @@ public type MIRStorage {
 };
 
 public type mutable MIRBasicBlock(
-    id: MIRBlockID,
-    mutable statements: List[MIRStatement],
-    mutable terminator: MIRTerminator,
+    protected id: MIRBlockID,
+    protected mutable statements: List[MIRStatement],
+    protected mutable terminator: MIRTerminator,
 );
 
 public type MIRStatement {
@@ -301,13 +305,13 @@ public type MIROwnershipUse {
 };
 
 public type MIRBinaryOperation(
-    left: MIROperand,
-    operator_kind: MIRBinaryOperator,
-    right: MIROperand,
-    result_type: Type,
+    protected left: MIROperand,
+    protected operator_kind: MIRBinaryOperator,
+    protected right: MIROperand,
+    protected result_type: Type,
     // Where the operation was written: a panicking check blames THIS, not the
     // statement or the function. Synthetic operations carry `unknown_span()`.
-    span: SourceSpan,
+    protected span: SourceSpan,
 );
 
 public type MIRBinaryOperator {
@@ -321,10 +325,10 @@ public type MIRBinaryOperator {
 };
 
 public type MIRUnaryOperation(
-    operator_kind: MIRUnaryOperator,
-    operand: MIROperand,
-    result_type: Type,
-    span: SourceSpan,
+    protected operator_kind: MIRUnaryOperator,
+    protected operand: MIROperand,
+    protected result_type: Type,
+    protected span: SourceSpan,
 );
 
 public type MIRUnaryOperator {
@@ -346,55 +350,55 @@ public type MIRReferenceAllocation {
 };
 
 public type MIRCall(
-    callee: MIROperand,
-    arguments: List[MIRValue],
-    argument_ownerships: List[MIROwnershipUse],
-    result_type: Type,
+    protected callee: MIROperand,
+    protected arguments: List[MIRValue],
+    protected argument_ownerships: List[MIROwnershipUse],
+    protected result_type: Type,
 );
 
 public type MIRAggregate(
-    aggregate_type: Type,
-    fields: List[MIRValue],
-    field_ownerships: List[MIROwnershipUse],
+    protected aggregate_type: Type,
+    protected fields: List[MIRValue],
+    protected field_ownerships: List[MIROwnershipUse],
 );
 
 public type MIREnumConstruction(
-    enum_type: Type,
-    case_name: String,
-    arguments: List[MIRValue],
+    protected enum_type: Type,
+    protected case_name: String,
+    protected arguments: List[MIRValue],
 );
 
-public type MIREnumTag(subject: MIRValue, enum_type: Type);
+public type MIREnumTag(protected subject: MIRValue, protected enum_type: Type);
 
 public type MIRTraitObjectConversion(
-    inner: MIRValue,
-    source_ownership: MIROwnershipUse,
-    trait_name: String,
-    trait_def_id: DefId,
-    trait_type_args: List[Type],
-    concrete_type: Type,
-    result_type: Type,
+    protected inner: MIRValue,
+    protected source_ownership: MIROwnershipUse,
+    protected trait_name: String,
+    protected trait_def_id: DefId,
+    protected trait_type_args: List[Type],
+    protected concrete_type: Type,
+    protected result_type: Type,
 );
 
 public type MIRTraitMethodCall(
-    receiver: MIRValue,
-    receiver_ownership: MIROwnershipUse,
-    trait_name: String,
-    trait_def_id: DefId,
-    trait_type_args: List[Type],
-    method_name: String,
-    method_index: Int,
-    arguments: List[MIRValue],
-    argument_ownerships: List[MIROwnershipUse],
-    result_type: Type,
+    protected receiver: MIRValue,
+    protected receiver_ownership: MIROwnershipUse,
+    protected trait_name: String,
+    protected trait_def_id: DefId,
+    protected trait_type_args: List[Type],
+    protected method_name: String,
+    protected method_index: Int,
+    protected arguments: List[MIRValue],
+    protected argument_ownerships: List[MIROwnershipUse],
+    protected result_type: Type,
 );
 
 public type MIRLambda(
-    params: List[Symbol],
-    captures: List[Symbol],
-    capture_sources: List[MIRPlace],
-    function: MIRFunction,
-    lambda_type: Type,
+    protected params: List[Symbol],
+    protected captures: List[Symbol],
+    protected capture_sources: List[MIRPlace],
+    protected function: MIRFunction,
+    protected lambda_type: Type,
 );
 
 public type MIRIntrinsic {
@@ -420,11 +424,11 @@ public type MIRIntrinsic {
     SpawnConcurrent(out_handle: MIRValue, out_tid: MIRValue, closure: MIRValue, stack_size: MIRValue),
 };
 
-public type MIRSwitchCase(value: MIRConstant, target: MIRBlockID);
+public type MIRSwitchCase(protected value: MIRConstant, protected target: MIRBlockID);
 
 public type MIRExprResult(
-    result_type: Type,
-    category: ValueCategory,
-    operand: Option[MIROperand],
-    place: Option[MIRPlace],
+    protected result_type: Type,
+    protected category: ValueCategory,
+    protected operand: Option[MIROperand],
+    protected place: Option[MIRPlace],
 );

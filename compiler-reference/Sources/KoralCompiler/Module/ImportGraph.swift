@@ -14,6 +14,8 @@ public struct ImportGraph {
     /// and `name as alias` entries re-spell it. Empty means the batch comes
     /// whole. It is always empty on non-batch edges (§3.3).
     public private(set) var edges: [(source: [String], target: [String], kind: ImportKind, sourceFile: String?, span: SourceSpan, filter: [UsingModuleItem])]
+    private var moduleImportsByFile: [String: [Int]] = [:]
+    private var moduleImportsByModule: [[String]: [Int]] = [:]
 
     /// 符号导入：(导入发生的模块路径, 目标模块路径, 符号名称, 导入类型, 来源文件, `using` 的位置)
     public private(set) var symbolImports: [(module: [String], target: [String], symbol: String, originalSymbol: String, kind: ImportKind, sourceFile: String?, span: SourceSpan)]
@@ -22,11 +24,16 @@ public struct ImportGraph {
     public init() {
         self.edges = []
         self.symbolImports = []
+        self.moduleImportsByFile = [:]
+        self.moduleImportsByModule = [:]
     }
 
     /// 合并另一个 ImportGraph
     public mutating func merge(_ other: ImportGraph) {
-        edges.append(contentsOf: other.edges)
+        for edge in other.edges {
+            edges.append(edge)
+            indexModuleImport(at: edges.count - 1)
+        }
         symbolImports.append(contentsOf: other.symbolImports)
     }
     
@@ -39,6 +46,16 @@ public struct ImportGraph {
     ///   - sourceFile: 若为 private using，则限定为该文件可见；nil 表示模块级可见
     public mutating func addModuleImport(from: [String], to: [String], kind: ImportKind, sourceFile: String? = nil, span: SourceSpan = .unknown, filter: [UsingModuleItem] = []) {
         edges.append((source: from, target: to, kind: kind, sourceFile: sourceFile, span: span, filter: filter))
+        indexModuleImport(at: edges.count - 1)
+    }
+
+    private mutating func indexModuleImport(at index: Int) {
+        let edge = edges[index]
+        if let sourceFile = edge.sourceFile {
+            moduleImportsByFile[sourceFile, default: []].append(index)
+        } else {
+            moduleImportsByModule[edge.source, default: []].append(index)
+        }
     }
     
     /// 添加符号导入（using module::path { Symbol }）
@@ -118,7 +135,19 @@ public struct ImportGraph {
         }
         
         // 模块/批量导入
-        for edge in edges {
+        let moduleIndexes = moduleImportsByModule[inModule] ?? []
+        let fileIndexes = inSourceFile.flatMap { moduleImportsByFile[$0] } ?? []
+        var candidateIndexes: [Int]
+        if fileIndexes.isEmpty || moduleIndexes.isEmpty {
+            candidateIndexes = fileIndexes.isEmpty ? moduleIndexes : fileIndexes
+            if candidateIndexes.isEmpty {
+                candidateIndexes = Array(edges.indices)
+            }
+        } else {
+            candidateIndexes = Array(edges.indices)
+        }
+        for index in candidateIndexes {
+            let edge = edges[index]
             guard edge.source == inModule,
                   (edge.sourceFile == nil || edge.sourceFile == inSourceFile) else {
                 continue

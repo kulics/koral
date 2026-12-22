@@ -1,3 +1,8 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
+using "koralc/semantic" { ... };
+using "koralc/mono" { ... };
+using "koralc/mir" { ... };
 // codegen.koral - CodeGen 核心类型与初始化
 //
 // 定义 CodeGen 类型及其核心状态，提供构造函数、C 标识符映射构建、
@@ -42,9 +47,9 @@ given TypeDeclaration {
 ///
 /// 接收 MIRProgram，遍历其 backend-facing globals/metadata，
 /// 生成等价的 C 语言源代码字符串。
-#let compiler_runtime_abi_version: Int = 9;
-#let generated_c_function_tu_count: Int = 8;
-#let generated_c_multi_tu_threshold: Int = 8_000_000;
+public #let compiler_runtime_abi_version: Int = 9;
+public #let generated_c_function_tu_count: Int = 8;
+public #let generated_c_multi_tu_threshold: Int = 8_000_000;
 
 public type mutable CodeGen(
     // 输入
@@ -53,84 +58,84 @@ public type mutable CodeGen(
     c_keywords: Set[String],
 
     // 输出缓冲区
-    mutable buffer: CodegenBuffer,
+    protected mutable buffer: CodegenBuffer,
 
     // 代码生成状态
-    mutable indent: StringBuilder,
-    mutable temp_var_counter: Int,
+    protected mutable indent: StringBuilder,
+    protected mutable temp_var_counter: Int,
 
     // 用户 main 函数
-    mutable user_main_function_name: Option[String],
-    mutable user_main_return_type: Option[Type],
+    protected mutable user_main_function_name: Option[String],
+    protected mutable user_main_return_type: Option[Type],
 
     // Vtable 追踪
-    mutable generated_vtable_instances: Set[String],
+    protected mutable generated_vtable_instances: Set[String],
 
     // 当前正在生成的函数 owner 类型，用于在 codegen 中精确解析同 owner 方法调用
-    mutable current_function_owner_type: Option[Type],
+    protected mutable current_function_owner_type: Option[Type],
 
     // 已输出函数实现名（避免同名函数重复定义）
-    mutable emitted_function_names: Set[String],
+    protected mutable emitted_function_names: Set[String],
 
     // Lambda 嵌套函数定义（在父函数之前输出）
-    mutable nested_function_definitions: StringBuilder,
+    protected mutable nested_function_definitions: StringBuilder,
 
     // 预热后的类型名缓存，降低 codegen 热路径中的字符串构造成本
-    mutable c_type_name_cache: Dict[String, String],
-    mutable needs_drop_cache: Dict[Type, Bool],
+    protected mutable c_type_name_cache: Dict[String, String],
+    protected mutable needs_drop_cache: Dict[Type, Bool],
 
     // 预热后的 callable 名缓存，降低 MIR emit 热路径中的方法名拼接成本
-    mutable callable_c_name_cache: Dict[UInt, String],
+    protected mutable callable_c_name_cache: Dict[UInt, String],
 
     // 预热后的方法 owner 类型缓存，降低 callable_c_name/current-owner 热路径中的全局扫描成本
-    mutable method_owner_type_cache: Dict[UInt, Type],
-    mutable method_owner_type_missing: Set[UInt],
+    protected mutable method_owner_type_cache: Dict[UInt, Type],
+    protected mutable method_owner_type_missing: Set[UInt],
 
     // 跨 emitter 复用的 owner-sensitive callable 名缓存
-    mutable current_owner_callable_c_name_cache: Dict[String, String],
+    protected mutable current_owner_callable_c_name_cache: Dict[String, String],
 
     // ── DefId 反查索引 ────────────────────────────────────────────────────
     // codegen 里多处需要「给定 DefId 找回 globals 里的声明」。原先每次调用都全量
     // 扫 program.globals，是 O(N)×调用次数。改成预热一次建索引、之后 O(1) 查表。
     // 注意 DefId 不保证稠密（模块导出后会稀疏），所以一律用 Dict/Set 而非数组下标。
-    mutable foreign_function_def_ids: Set[UInt],
-    mutable foreign_global_var_def_ids: Set[UInt],
-    mutable foreign_type_def_ids: Set[UInt],
-    mutable struct_fields_by_def_id: Dict[UInt, List[TypedField]],
-    mutable enum_cases_by_def_id: Dict[UInt, List[TypedEnumCase]],
+    protected mutable foreign_function_def_ids: Set[UInt],
+    protected mutable foreign_global_var_def_ids: Set[UInt],
+    protected mutable foreign_type_def_ids: Set[UInt],
+    protected mutable struct_fields_by_def_id: Dict[UInt, List[TypedField]],
+    protected mutable enum_cases_by_def_id: Dict[UInt, List[TypedEnumCase]],
 
     // ── Drop glue thunk ─────────────────────────────────────────────────────
     // 头里不存析构函数之后，`__koral_release_value` 的 dtor 参数要按内层类型
     // 单态化出函数指针。没有现成 `void (*)(void*)` glue 的类型（典型是
     // `Ref[Y]`，其 drop 依赖内层类型）按需物化一个 thunk。
     // thunk 定义要出现在使用它之前，所以先占位、最后 splice。
-    mutable drop_thunk_defs: List[String],
-    mutable drop_thunk_names: Dict[String, String],
-    mutable guarded_drop_dtor_defs: List[String],
-    mutable guarded_drop_dtor_names: Dict[String, String],
+    protected mutable drop_thunk_defs: List[String],
+    protected mutable drop_thunk_names: Dict[String, String],
+    protected mutable guarded_drop_dtor_defs: List[String],
+    protected mutable guarded_drop_dtor_names: Dict[String, String],
 
     // DefId 名字倒排索引：def_ids_named 原先每个查询全扫 1..<next_def_id
     // （自举约 9.7 万个 DefId × Dict 查询 + 字符串比较），是 codegen/MIR 的
     // 热点。预热一次、按名 O(1)，返回顺序与原升序扫描一致。
-    mutable def_ids_by_name: Dict[String, List[UInt]],
+    protected mutable def_ids_by_name: Dict[String, List[UInt]],
 
     // 借用参数约定（Swift guaranteed / ARC 成对消除）：参数不逃逸的
     // （函数实例, 参数序号）槽位集合（borrowed_slot_key 键）。调用点对该槽
     // 传 +0、被调方不释放该参数，每层调用省掉一对 retain/release。`self` 即
     // 参数 0。分析与配平规则见 codegen_borrowed_self.koral。
-    mutable borrowed_param_slots: Dict[String, Bool],
+    protected mutable borrowed_param_slots: Dict[String, Bool],
     // 纯读体的补集：能改写「参数/全局可达状态」的函数集合（def_id 键）。
     // 对纯被调的借用槽，投影读可以安全 +0（调用内无人能清空持有槽）。
-    mutable impure_function_ids: Dict[UInt, Bool],
+    protected mutable impure_function_ids: Dict[UInt, Bool],
     // 析构跑用户码的名义类型闭包（P5 末次使用移动的放行判据；不动点缓存）。
-    mutable observable_drop_defs: Dict[UInt, Bool],
+    protected mutable observable_drop_defs: Dict[UInt, Bool],
 
     // ── 用户 drop 方法反查索引 ────────────────────────────────────────────
     // user_defined_drop_for_type_name 原先每次查询扫 4 遍全表（globals×2 +
     // concrete_callables + functions），而查询点包括**每个枚举构造表达式**
     // （空 case 静态化的门禁）—— O(查询次数×全表) 是 emit-c 的最大热点。
     // 构造时预热一次、按类型名 O(1) 查表；段间优先级与原四段扫描一致。
-    mutable user_drop_fn_by_type_name: Dict[String, String],
+    protected mutable user_drop_fn_by_type_name: Dict[String, String],
 );
 
 given CodeGen {
@@ -146,6 +151,23 @@ given CodeGen {
             hash = (hash ^ WrappingUInt32(byte)) * WrappingUInt32(16777619);
         };
         return Int(hash % WrappingUInt32(generated_c_function_tu_count)) + 1;
+    };
+
+    public generated_c_module_key(self, symbol: Symbol): String = {
+        let source_file = self.context.get_source_file(symbol.def_id) or else "";
+        when self.context.module_symbol_key_for_source_file(source_file) in {
+            .Some(source_key) then return source_key,
+            .None() then {},
+        };
+        let module_path = self.context.get_module_path(symbol.def_id) or else List[String].new(
+        );
+        if module_path.is_empty() then {
+            return "root";
+        };
+        if module_path[0].starts_with("__mono") then {
+            return "root";
+        };
+        return self.context.symbol_key_for_module_path(module_path);
     };
 
     begin_generated_c_definition_guard(self, tu: Int): Void = {

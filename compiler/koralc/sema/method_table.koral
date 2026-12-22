@@ -1,3 +1,5 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
 // Method table: maps (owner type -> method name -> Symbol).
 //
 // The owner is identified by `MethodOwner`, never by a type NAME: two modules
@@ -9,11 +11,11 @@
 /// arguments in `self_args` and to no other instantiation -- the `GenericArgs`
 /// half of rustc's `Instance { def, args }` on the declaration side.
 public type MethodInstanceSlot(
-    self_args: List[Type],
-    symbol: Symbol,
-    source_def_id: DefId,
-    inherent: Bool,
-    providing_traits: List[DefId],
+    protected self_args: List[Type],
+    protected symbol: Symbol,
+    protected source_def_id: DefId,
+    protected inherent: Bool,
+    protected providing_traits: List[DefId],
 );
 
 // ── Declaration namespace (docs/design/method-namespace.md) ───────────────────
@@ -36,11 +38,11 @@ public type MethodDeclKind {
 /// A method declaration's semantic identity in the namespace: WHAT it applies
 /// to and WHO provides it, keyed by the declaration itself.
 public type MethodDeclRecord(
-    owner: MethodOwner,
-    name: String,
-    scope: MethodScope,
-    kind: MethodDeclKind,
-    source_def_id: DefId,
+    protected owner: MethodOwner,
+    protected name: String,
+    protected scope: MethodScope,
+    protected kind: MethodDeclKind,
+    protected source_def_id: DefId,
 );
 
 /// The verdict `declare_method` answers. `.None()` = legal, proceed.
@@ -127,30 +129,30 @@ public let worse_decl_conflict(
 };
 
 public type mutable MethodTable(
-    mutable methods: Dict[MethodOwner, Dict[String, Symbol]],
+    protected mutable methods: Dict[MethodOwner, Dict[String, Symbol]],
     // Instance-scoped slots: (owner -> method name -> slots). A slot matches a
     // lookup only for the exact owner arguments it was declared for. Consulted
     // BEFORE `methods` (the universal slots). The two kinds of `given` may not
     // declare the same name for one owner (reported as a duplicate at the
     // declaration), so the ordering never picks between contenders.
-    mutable instance_methods: Dict[MethodOwner, Dict[String, List[MethodInstanceSlot]]],
-    mutable inherent_keys: Dict[MethodOwner, Set[String]],
+    protected mutable instance_methods: Dict[MethodOwner, Dict[String, List[MethodInstanceSlot]]],
+    protected mutable inherent_keys: Dict[MethodOwner, Set[String]],
     // Declaration identity of each trait that has provided a given
     // (owner, method_name). The DefId form of Swift's
     // `extensionMethodTraitSources[typeName][methodName]`.
-    mutable method_sources: Dict[MethodOwner, Dict[String, List[DefId]]],
+    protected mutable method_sources: Dict[MethodOwner, Dict[String, List[DefId]]],
     // METHOD FACE (§3.4): which TRAIT provides a non-inherent method.
     // Empty means "no trait claimed it" -- an inherent `given X { }` or a
     // declaration whose provenance was never stamped -- and such a method is
     // always callable. A method listed here is callable only when one of these
     // traits is in scope at the call site (Rust: "items from traits can only be
     // used if the trait is in scope").
-    mutable method_traits: Dict[MethodOwner, Dict[String, List[DefId]]],
+    protected mutable method_traits: Dict[MethodOwner, Dict[String, List[DefId]]],
     // DECLARATION NAMESPACE (docs/design/method-namespace.md): every method
     // declaration's scope x kind, keyed (owner, name). The conflict algebra
     // runs against these records; the maps above are derived indexes for
     // lookup and the method face.
-    mutable declared: Dict[MethodOwner, Dict[String, List[MethodDeclRecord]]],
+    protected mutable declared: Dict[MethodOwner, Dict[String, List[MethodDeclRecord]]],
 );
 
 given MethodTable {

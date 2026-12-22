@@ -1,3 +1,5 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
 // Type Checker - Pass 2 + 3
 
 using "std/os" { env };
@@ -70,34 +72,34 @@ let call_callee_display_name(callee: Expr): String = {
 };
 
 type mutable TypeCheckerStorage(
-    mutable global_scope: Scope,
-    mutable context: CompilerContext,
-    mutable method_table: MethodTable,
+    protected mutable global_scope: Scope,
+    protected mutable context: CompilerContext,
+    protected mutable method_table: MethodTable,
     // One DefId per `given` member, assigned once and reused by every later
     // pass. The parser cannot allocate, so `GivenMember.def_id` arrives invalid;
     // if each pass minted its own the typed member and the AST member would
     // disagree and a call site bound to one could not find a table keyed by the
     // other.
     mutable given_member_def_ids: Dict[String, DefId],
-    mutable diagnostics: DiagnosticCollector,
-    mutable file_path: String,
-    mutable module_path: List[String],
-    mutable package_id: String,
-    mutable test_context: Bool,
-    mutable current_node_is_test: Bool,
-    mutable function_return_context: FunctionReturnContext,
-    mutable in_loop: Bool,
-    mutable in_defer: Bool,
+    protected mutable diagnostics: DiagnosticCollector,
+    protected mutable file_path: String,
+    protected mutable module_path: List[String],
+    protected mutable package_id: String,
+    protected mutable test_context: Bool,
+    protected mutable current_node_is_test: Bool,
+    protected mutable function_return_context: FunctionReturnContext,
+    protected mutable in_loop: Bool,
+    protected mutable in_defer: Bool,
     /// unsafe 上下文深度（docs/design/unsafe-design.md §A）：`unsafe { … }` 的
     /// 词法范围内 > 0，不安全操作只在其中合法。函数边界由逐体检查自然复位。
-    mutable unsafe_context_depth: Int,
-    mutable constraint_solver: ConstraintSolver,
-    mutable trait_registry: TraitRegistry,
-    mutable generic_param_constraints: Dict[String, List[GenericConstraintBound]],
+    protected mutable unsafe_context_depth: Int,
+    protected mutable constraint_solver: ConstraintSolver,
+    protected mutable trait_registry: TraitRegistry,
+    protected mutable generic_param_constraints: Dict[String, List[GenericConstraintBound]],
     /// Shape bounds on a type parameter -- `T mutable`, `T foreign` -- keyed by
     /// parameter name. These are not traits and cannot live in
     /// `generic_param_constraints`; without them a bare `T` would appear to
-    /// satisfy every shape bound, which is how `f[T Any]` used to call
+    /// satisfy every shape bound, protected which is how `f[T Any]` used to call
     /// `g[T mutable]` unchecked.
     mutable generic_param_shape_bounds: Dict[String, List[Bound]],
     /// A method's OWN type parameters -- `get[T mutable]` inside a `given` --
@@ -105,39 +107,39 @@ type mutable TypeCheckerStorage(
     /// `Symbol`; this is the only way back to the bound list it must enforce.
     /// Registered whenever a method symbol is built from a declaration that
     /// carries type parameters; empty lists are never stored.
-    mutable method_type_params: Dict[DefId, List[TypeParameterDecl]],
+    protected mutable method_type_params: Dict[DefId, List[TypeParameterDecl]],
     /// 定义处校验过的缺省字面量（批 C item 9）：span（位置加文件）→ 形状 +
     /// 定型形态。缺省值在定义域解析一次、错误在定义处报；填参复用定型
     /// 形态，名字绝不在调用方作用域里重解析（那里可能有类型形参把枚举名
     /// 遮住）。
-    mutable typed_default_literals: Dict[SourceSpan, DefaultLiteralRecord],
-    mutable deferred_default_literals: List[DeferredDefaultLiteralCheck],
-    mutable pending_default_literal_spans: Set[SourceSpan],
-    mutable settled_default_literal_spans: Set[SourceSpan],
-    mutable resolving_deferred_defaults: Bool,
+    protected mutable typed_default_literals: Dict[SourceSpan, DefaultLiteralRecord],
+    protected mutable deferred_default_literals: List[DeferredDefaultLiteralCheck],
+    protected mutable pending_default_literal_spans: Set[SourceSpan],
+    protected mutable settled_default_literal_spans: Set[SourceSpan],
+    protected mutable resolving_deferred_defaults: Bool,
     /// trait 需求签名的「名字是外来类型」用例表（键 "trait#<声明id>#<方法名>"）。
     /// 定义期记录（型身份在定义域定型），用点物化签名时按调用方文件的
     /// using 边验可达性——窄导入诊断的镜像（见 SignatureNamedUse）。
-    mutable trait_signature_named_uses: Dict[String, List[SignatureNamedUse]],
+    protected mutable trait_signature_named_uses: Dict[String, List[SignatureNamedUse]],
     /// 模式/解构位的抑制计数：>0 时枚举案载荷的窄导入检查静默（解构位不带
     /// 类型义务）。构造位不挂抑制。
-    mutable signature_use_check_suppressed: Int,
-    mutable generic_templates: GenericTemplateRegistry,
-    mutable instantiation_requests: Set[InstantiationRequest],
-    mutable import_graph: Option[ImportGraph],
-    mutable explicit_trait_conformances: Set[ExplicitTraitConformanceKey],
-    /// Where each conformance was FIRST declared, keyed like
+    protected mutable signature_use_check_suppressed: Int,
+    protected mutable generic_templates: GenericTemplateRegistry,
+    protected mutable instantiation_requests: Set[InstantiationRequest],
+    protected mutable import_graph: Option[ImportGraph],
+    protected mutable explicit_trait_conformances: Set[ExplicitTraitConformanceKey],
+    /// Where each conformance was FIRST declared, protected keyed like
     /// `explicit_trait_conformances`. Conflict detection compares the stored
     /// span against the visiting declaration's: the same declaration arrives
-    /// once per pass and re-registering its own span is not a conflict, while a
+    /// once per pass and re-registering its own span is not a conflict, protected while a
     /// second declaration of the same (self type, trait) pair is.
     mutable conformance_decl_origins: Dict[ExplicitTraitConformanceKey, SourceSpan],
-    mutable generic_trait_conformance_templates: List[GenericTraitConformanceTemplate],
-    mutable conformance_index: Dict[MethodOwner, List[GenericTraitConformanceTemplate]],
-    mutable trait_requirement_in_progress: Set[ExplicitTraitConformanceKey],
-    mutable generic_trait_status_in_progress: Set[ExplicitTraitConformanceKey],
-    mutable trait_requirement_cache: Dict[ExplicitTraitConformanceKey, Bool],
-    mutable generic_trait_status_cache: Dict[ExplicitTraitConformanceKey, GenericTraitConformanceStatus],
+    protected mutable generic_trait_conformance_templates: List[GenericTraitConformanceTemplate],
+    protected mutable conformance_index: Dict[MethodOwner, List[GenericTraitConformanceTemplate]],
+    protected mutable trait_requirement_in_progress: Set[ExplicitTraitConformanceKey],
+    protected mutable generic_trait_status_in_progress: Set[ExplicitTraitConformanceKey],
+    protected mutable trait_requirement_cache: Dict[ExplicitTraitConformanceKey, Bool],
+    protected mutable generic_trait_status_cache: Dict[ExplicitTraitConformanceKey, GenericTraitConformanceStatus],
     /// Constraint enforcement phase. Swift calls `enforceGenericConstraints`
     /// only from `resolveGenericExtensionMethod` — i.e. at a CALL SITE, where
     /// type arguments are concrete. Checking a body while materializing a
@@ -146,11 +148,11 @@ type mutable TypeCheckerStorage(
     /// `EnumerateIterator[T, R] as Iterator[Pair[UInt, T]]` would otherwise
     /// demand `Pair[UInt, T]: Eq` before `T` is known. True = defer.
     mutable constraint_enforcement_deferred: Bool,
-    mutable conformance_witnesses: Dict[String, ConformanceWitness],
+    protected mutable conformance_witnesses: Dict[String, ConformanceWitness],
     /// Current scope for type resolution — analogous to Swift's `currentScope`.
     /// Always points to the innermost scope. Type resolution walks up the scope chain.
     /// Initialized to global_scope in the constructor.
-    mutable current_scope: Scope,
+    protected mutable current_scope: Scope,
     /// Where the checker currently is, for a diagnostic that has no more
     /// specific place to blame.
     ///
@@ -163,10 +165,10 @@ type mutable TypeCheckerStorage(
     /// re-deciding which construct it is inside.
     ///
     /// Set on entry to a declaration, statement or expression and restored on
-    /// the way out. The innermost construct wins, which is what keeps a
+    /// the way out. The innermost construct wins, protected which is what keeps a
     /// statement from swallowing an expression's location.
     mutable current_span: SourceSpan,
-    /// While a construction's arguments are being checked, the span a literal
+    /// While a construction's arguments are being checked, protected the span a literal
     /// range violation blames: the construction CALL, not the literal. The
     /// reference compiler coerces construction arguments after they are
     /// checked and blames the ambient call, so `Point(300, 0)` points at
@@ -175,21 +177,21 @@ type mutable TypeCheckerStorage(
     /// Global initializers are checked on demand -- a reference to a global
     /// whose initializer is still pending forces its check first (the
     /// compile-time mirror of the runtime accessor). Keyed by DefId.
-    mutable pending_global_inits: Dict[UInt, GlobalInitEntry],
+    protected mutable pending_global_inits: Dict[UInt, GlobalInitEntry],
     /// The chain of global initializers being checked right now (DefIds,
     /// outermost first) -- the compile-time cycle path.
-    mutable global_init_force_stack: List[UInt],
+    protected mutable global_init_force_stack: List[UInt],
     /// The first unresolvable dot-form name a pattern lowering met. The
     /// when/is checker consumes it (`take_pattern_case_miss`) and reports it
     /// at ITS span -- the seed blames the whole `when`, not the pattern -- so
     /// the lowering itself stays silent and cannot race the caller's anchor.
     mutable pattern_case_miss: Option[PatternCaseMiss],
     /// Armed by a FATAL diagnostic -- the mirror of Swift's `throw
-    /// SemanticError`, which `BodyChecker.checkDeclarationEntry` catches per
+    /// SemanticError`, protected which `BodyChecker.checkDeclarationEntry` catches per
     /// declaration: the rest of the declaration is abandoned. The walk keeps
     /// running (Koral has no exceptions), so the gate at `push_diagnostic`
     /// drops whatever it would still report. Cleared at each top-level
-    /// declaration, never by nested `check_decl` (a forced global initializer
+    /// declaration, protected never by nested `check_decl` (a forced global initializer
     /// aborts its forcer too in Swift -- the throw re-propagates).
     mutable fatal_diagnostic_fired: Bool,
     /// Nesting depth of CALL-CALLEE checking. The reference compiler catches
@@ -202,12 +204,12 @@ type mutable TypeCheckerStorage(
     /// Nesting depth of QUALIFIED method-call checking (`Type(Trait).m(...)` /
     /// `recv(Trait).m(...)`). The tool-method ambiguity gate must not fire for
     /// these: the qualification IS the disambiguation the gate demands.
-    mutable qualified_method_depth: Int,
+    protected mutable qualified_method_depth: Int,
     /// Nesting depth of typing a CALL-CALLEE's RECEIVER SUB-PATH
     /// (`a.b.m(...)` 的 `a.b` 段). A method name is only a method at the whole
     /// path's end; inside a callee's receiver projection it is a missing
     /// member (the seed walks the full path and says "Member not found").
-    mutable call_callee_receiver_path_depth: Int,
+    protected mutable call_callee_receiver_path_depth: Int,
 );
 
 /// A dot-form pattern that names nothing the subject can be: a case-miss, or
@@ -216,7 +218,7 @@ type mutable TypeCheckerStorage(
 /// when the complaint's own shape points there.
 type PatternCaseMiss(message: String, span: Option[SourceSpan]);
 
-public type mutable TypeChecker(mutable storage: TypeCheckerStorage);
+public type mutable TypeChecker(protected mutable storage: TypeCheckerStorage);
 
 type IfChain(arms: List[Pair[Expr, Expr]], final_else: Option[Expr]);
 
@@ -234,9 +236,9 @@ type mutable FunctionReturnContext(
 /// matched by its KIND and keeps `DefId(0)`, and nothing may read its spelling
 /// to decide anything.
 public type GenericConstraintBound(
-    trait_def_id: DefId,
-    trait_name: String,
-    type_args: List[Type],
+    protected trait_def_id: DefId,
+    protected trait_name: String,
+    protected type_args: List[Type],
 );
 
 type GenericConstraintSnapshot(
@@ -248,12 +250,12 @@ type GenericConstraintSnapshot(
 /// DECLARATION's identity and is what every match compares; `trait_name` is
 /// display-only. Two same-named traits from different modules must never share
 /// a template match.
-type GenericTraitConformanceTemplate(
-    target_type: Type,
-    owner_type_params: List[TypeParameterDecl],
-    trait_name: String,
-    trait_def_id: DefId,
-    trait_arg_types: List[Type],
+protected type GenericTraitConformanceTemplate(
+    protected target_type: Type,
+    protected owner_type_params: List[TypeParameterDecl],
+    protected trait_name: String,
+    protected trait_def_id: DefId,
+    protected trait_arg_types: List[Type],
 );
 
 /// A conformance fact, keyed on the trait's DECLARATION identity.
@@ -275,9 +277,9 @@ type ExplicitTraitConformanceKey(
 /// print it. Two spellings that resolve to the same declaration are the same
 /// reference; two same-named traits from different modules are not.
 public type CanonicalTraitRef(
-    trait_name: String,
-    trait_def_id: DefId,
-    trait_type_args: List[Type],
+    protected trait_name: String,
+    protected trait_def_id: DefId,
+    protected trait_type_args: List[Type],
 );
 
 given CanonicalTraitRef {
@@ -317,28 +319,28 @@ given CanonicalTraitRef {
 };
 
 public type RequirementSlotParameter(
-    name: String,
-    is_mutable: Bool,
-    param_type: Type,
-    named: Bool,
+    protected name: String,
+    protected is_mutable: Bool,
+    protected param_type: Type,
+    protected named: Bool,
 );
 
 public type RequirementSlot(
-    declaring_trait_ref: CanonicalTraitRef,
-    trait_method_def_id: DefId,
-    method_name: String,
-    parameters: List[RequirementSlotParameter],
-    return_type: Type,
-    index: Int,
+    protected declaring_trait_ref: CanonicalTraitRef,
+    protected trait_method_def_id: DefId,
+    protected method_name: String,
+    protected parameters: List[RequirementSlotParameter],
+    protected return_type: Type,
+    protected index: Int,
 );
 
 public type ConformanceWitness(
-    self_type: Type,
-    trait_ref: CanonicalTraitRef,
-    direct_parent_trait_refs: List[CanonicalTraitRef],
-    requirement_slots: List[RequirementSlot],
-    local_implementation_def_ids_by_method_name: Dict[String, DefId],
-    local_implementation_def_ids_by_trait_method_def_id: Dict[DefId, DefId],
+    protected self_type: Type,
+    protected trait_ref: CanonicalTraitRef,
+    protected direct_parent_trait_refs: List[CanonicalTraitRef],
+    protected requirement_slots: List[RequirementSlot],
+    protected local_implementation_def_ids_by_method_name: Dict[String, DefId],
+    protected local_implementation_def_ids_by_trait_method_def_id: Dict[DefId, DefId],
 );
 
 given ConformanceWitness {

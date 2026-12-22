@@ -297,18 +297,161 @@ public class Driver {
       return [(cFileURL, baseName)]
     }
 
-    var sources: [(URL, String)] = []
-    for tu in 0...(CodeGen.generatedCFunctionTUCount) {
-      let stem = "\(baseName)_tu_\(tu)"
-      let wrapperURL = cFileURL.deletingLastPathComponent()
-        .appendingPathComponent(".\(stem).c")
-      let text = """
-        #define KORAL_CODEGEN_TU \(tu)
-        #include "\(cFileURL.lastPathComponent)"
+    enum Section {
+      case header
+      case metadata(depth: Int)
+      case module(String)
+      case shared
+    }
 
-        """
-      try text.write(to: wrapperURL, atomically: true, encoding: .utf8)
-      sources.append((wrapperURL, stem))
+    final class GeneratedCLineBuffer {
+      var text = ""
+      func append(_ line: String) {
+        text += line
+        text += "\n"
+      }
+    }
+
+    let source = try String(contentsOf: cFileURL, encoding: .utf8)
+    let commonHeader = GeneratedCLineBuffer()
+    let metadata = GeneratedCLineBuffer()
+    let shared = GeneratedCLineBuffer()
+    var modules: [String: GeneratedCLineBuffer] = [:]
+    var section = Section.header
+
+    for line in source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+      switch section {
+      case .header:
+        if line.hasPrefix("/* KORAL_MODULE_BEGIN ") && line.hasSuffix(" */") {
+          let prefix = "/* KORAL_MODULE_BEGIN "
+          let key = String(line.dropFirst(prefix.count).dropLast(3))
+          section = .module(key)
+        } else if line.hasPrefix("#if !defined(KORAL_CODEGEN_TU) || KORAL_CODEGEN_TU == 0") {
+          section = .metadata(depth: 1)
+        } else if line == "/* KORAL_SHARED_C_BEGIN */" {
+          section = .shared
+        } else {
+          commonHeader.append(line)
+        }
+      case .metadata(let depth):
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        var nextDepth = depth
+        if trimmed.hasPrefix("#if") {
+          nextDepth += 1
+        } else if trimmed.hasPrefix("#endif") {
+          nextDepth -= 1
+          if nextDepth == 0 {
+            section = .header
+            continue
+          }
+        }
+        metadata.append(line)
+        section = .metadata(depth: nextDepth)
+      case .module(let key):
+        if line.hasPrefix("/* KORAL_MODULE_END ") {
+          section = .header
+        } else {
+          let body: GeneratedCLineBuffer
+          if let existing = modules[key] {
+            body = existing
+          } else {
+            body = GeneratedCLineBuffer()
+            modules[key] = body
+          }
+          body.append(line)
+        }
+      case .shared:
+        if line == "/* KORAL_SHARED_C_END */" {
+          section = .header
+        } else {
+          shared.append(line)
+        }
+      }
+    }
+
+    let outputDirectory = cFileURL.deletingLastPathComponent()
+    func safeStem(_ text: String) -> String {
+      let mapped = text.unicodeScalars.map { scalar -> Character in
+        let value = scalar.value
+        return value == 95
+          || (value >= 48 && value <= 57)
+          || (value >= 65 && value <= 90)
+          || (value >= 97 && value <= 122)
+          ? Character(String(scalar))
+          : "_"
+      }
+      return String(mapped)
+    }
+
+    let commonName = "\(baseName)_common.h"
+    let commonGuard = "KORAL_GENERATED_\(safeStem(baseName).uppercased())_COMMON_H"
+    let commonText = """
+      #ifndef \(commonGuard)
+      #define \(commonGuard)
+      \(commonHeader.text)
+      #endif
+      """
+    try commonText.write(
+      to: outputDirectory.appendingPathComponent(commonName),
+      atomically: true,
+      encoding: .utf8
+    )
+
+    var sources: [(URL, String)] = []
+    let metadataStem = "\(baseName)_metadata"
+    let metadataHeaderName = "\(metadataStem).h"
+    let metadataHeaderGuard = "KORAL_GENERATED_\(safeStem(metadataStem).uppercased())_H"
+    try """
+      #ifndef \(metadataHeaderGuard)
+      #define \(metadataHeaderGuard)
+      #include "\(commonName)"
+      #endif
+      """.write(
+        to: outputDirectory.appendingPathComponent(metadataHeaderName),
+        atomically: true,
+        encoding: .utf8
+      )
+    let metadataSource = outputDirectory.appendingPathComponent("\(metadataStem).c")
+    try """
+      #include "\(metadataHeaderName)"
+      \(shared.text)
+      \(metadata.text)
+      """.write(to: metadataSource, atomically: true, encoding: .utf8)
+    sources.append((metadataSource, metadataStem))
+
+    for key in modules.keys.sorted() {
+      let moduleStem = "\(baseName)_\(safeStem(key))"
+      let moduleHeaderName = "\(moduleStem).h"
+      let moduleHeaderGuard = "KORAL_GENERATED_\(safeStem(moduleStem).uppercased())_H"
+      try """
+        #ifndef \(moduleHeaderGuard)
+        #define \(moduleHeaderGuard)
+        #include "\(commonName)"
+        #endif
+        """.write(
+          to: outputDirectory.appendingPathComponent(moduleHeaderName),
+          atomically: true,
+          encoding: .utf8
+        )
+      let moduleSource = outputDirectory.appendingPathComponent("\(moduleStem).c")
+      try """
+        #include "\(moduleHeaderName)"
+        \(shared.text)
+        \(modules[key]?.text ?? "")
+        """.write(to: moduleSource, atomically: true, encoding: .utf8)
+      sources.append((moduleSource, moduleStem))
+    }
+
+    let moduleList = (["metadata"] + modules.keys.sorted()).joined(separator: "\n") + "\n"
+    try moduleList.write(
+      to: outputDirectory.appendingPathComponent("\(baseName)_modules.txt"),
+      atomically: true,
+      encoding: .utf8
+    )
+    do {
+      try FileManager.default.removeItem(at: cFileURL)
+    } catch {
+      writeStderr("warning: could not remove generated C amalgamation \(cFileURL.path): \(error.localizedDescription)")
     }
     return sources
   }
@@ -1044,6 +1187,17 @@ public class Driver {
     // the consumer's module spelling (§5.3.1). Shared ambient for the same
     // reason the import graph is: per-pass `DefIdMap` instances come and go.
     DefIdMap.sharedModuleSymbolKeys = moduleSymbolKeys
+    var moduleSymbolKeysBySourceFile: [String: String] = [:]
+    for info in nodeSourceInfoList {
+      let pathKey = info.modulePath.joined(separator: ".")
+      if let symbolKey = moduleSymbolKeys[pathKey] {
+        let sourceKey = info.sourceFile
+          .replacingOccurrences(of: "\\", with: "/")
+          .lowercased()
+        moduleSymbolKeysBySourceFile[sourceKey] = symbolKey
+      }
+    }
+    DefIdMap.sharedModuleSymbolKeysBySourceFile = moduleSymbolKeysBySourceFile
     let combinedAST: ASTNode = .program(globalNodes: allGlobalNodes)
     let phasePrefix = mode.rawValue
     let totalStart = DispatchTime.now()
@@ -1106,6 +1260,14 @@ public class Driver {
       )
     }
     profilePhase("\(phasePrefix): monomorphize", start: monoStart)
+    if phaseTimingEnabled() {
+      writeStderr(
+        "[mono] initial_requests=\(typeCheckerOutput.instantiationRequests.count) " +
+        "processed_requests=\(monomorphizer.processedRequestKeys.count) " +
+        "generated_nodes=\(monomorphizer.generatedNodes.count) " +
+        "output_nodes=\(monomorphizedProgram.globalNodes.count)"
+      )
+    }
 
     debugPhase("\(phasePrefix): mir")
     let mirStart = DispatchTime.now()
@@ -1169,6 +1331,7 @@ public class Driver {
     }
 
     if mode == .emitC {
+      _ = try generatedCCompileSources(cFileURL: cFileURL, baseName: baseName)
       debugPhase("emit-c: done")
       profilePhase("emit-c: total", start: totalStart)
       return
@@ -1266,7 +1429,9 @@ public class Driver {
     #if os(Windows)
     let useThinLTO = false
     #else
-    let useThinLTO = generatedSources.count > 1 && !optimizeArgs.contains("-O0")
+    let useThinLTO = envFlag("KORAL_ENABLE_THIN_LTO")
+      && generatedSources.count > 1
+      && !optimizeArgs.contains("-O0")
     #endif
     defer {
       for source in generatedSources where source.sourceURL != cFileURL {
@@ -1394,28 +1559,43 @@ public class Driver {
       return args
     }
 
+    let compileJobs = units.filter(\.needsCompile)
     var compileProcesses: [Process] = []
     var compilationError: Error?
-    for unit in units where unit.needsCompile {
-      do {
-        let process = try startSubprocess(
-          executable: clangPath,
-          args: compileArguments(for: unit)
-        )
-        compileProcesses.append(process)
-      } catch {
-        compilationError = error
+    let compileLimit = max(1, ProcessInfo.processInfo.activeProcessorCount - 1)
+    var nextCompileJob = 0
+    while nextCompileJob < compileJobs.count || !compileProcesses.isEmpty {
+      while nextCompileJob < compileJobs.count,
+            compileProcesses.count < compileLimit,
+            compilationError == nil {
+        do {
+          compileProcesses.append(
+            try startSubprocess(
+              executable: clangPath,
+              args: compileArguments(for: compileJobs[nextCompileJob])
+            )
+          )
+          nextCompileJob += 1
+        } catch {
+          compilationError = error
+        }
+      }
+      if compilationError != nil && compileProcesses.isEmpty {
         break
       }
-    }
-    for process in compileProcesses {
-      process.waitUntilExit()
-      if subprocessExitStatus(process) != 0 && compilationError == nil {
-        compilationError = NSError(
-          domain: "Driver",
-          code: 1,
-          userInfo: [NSLocalizedDescriptionKey: "clang compilation failed"]
-        )
+
+      if let completedIndex = compileProcesses.firstIndex(where: { !$0.isRunning }) {
+        let process = compileProcesses.remove(at: completedIndex)
+        process.waitUntilExit()
+        if subprocessExitStatus(process) != 0 && compilationError == nil {
+          compilationError = NSError(
+            domain: "Driver",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "clang compilation failed"]
+          )
+        }
+      } else if !compileProcesses.isEmpty {
+        Thread.sleep(forTimeInterval: 0.005)
       }
     }
     if let compilationError {
@@ -2019,6 +2199,7 @@ public class Driver {
         KORAL_DISABLE_CACHE   Set to 1/true to compile without the runtime cache
         KORAL_DISABLE_MULTI_TU
                                Set to 1/true to compile generated C as one unit
+        KORAL_ENABLE_THIN_LTO  Opt into ThinLTO; default multi-TU builds link normally
         KORAL_PROFILE_PHASES  Set to 1/true to print compiler phase timings
       """
     )

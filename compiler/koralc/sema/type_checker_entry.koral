@@ -1,3 +1,5 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
 using "std/os" { env };
 
 public let type_check(program: Program, file_path: String): BodyCheckerOutput = {
@@ -94,6 +96,20 @@ private let run_name_collector_pass(input: NameCollectorInput): NameCollectorPas
     // Install the table before anything derives a name, so every pass and the
     // codegen behind it read one answer.
     collector.context.set_module_symbol_keys(input.resolver_output.module_symbol_keys);
+    let mutable module_keys_by_file = Dict[String, String].new();
+    for pair in input.resolver_output.loaded_nodes_with_path then {
+        let module_path = pair.second.join_to_string(".");
+        when input.resolver_output.module_symbol_keys.get(module_path) in {
+            .Some(key) then {
+                module_keys_by_file.insert(
+                    normalize_source_file_path(pair.first.source_file),
+                    key,
+                );
+            },
+            .None() then {},
+        };
+    };
+    collector.context.set_module_symbol_keys_by_source_file(module_keys_by_file);
     collector.collect_loaded_nodes_with_path(
         input.resolver_output.loaded_nodes_with_path,
     );

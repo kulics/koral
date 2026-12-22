@@ -220,6 +220,21 @@ public class CodeGen {
     return Int(hash % UInt32(Self.generatedCFunctionTUCount)) + 1
   }
 
+  func generatedCModuleKey(for symbol: Symbol) -> String {
+    if let sourceFile = context.getSourceFile(symbol.defId),
+       let sourceModuleKey = context.defIdMap.moduleSymbolKey(forSourceFile: sourceFile) {
+      return sourceModuleKey
+    }
+    let modulePath = context.getModulePath(symbol.defId) ?? []
+    if modulePath.isEmpty {
+      return "root"
+    }
+    if modulePath[0].hasPrefix("__mono") {
+      return "root"
+    }
+    return context.defIdMap.moduleSymbolKey(for: modulePath)
+  }
+
   func beginGeneratedCDefinitionGuard(_ tu: Int) {
     buffer += "#if !defined(KORAL_CODEGEN_TU) || KORAL_CODEGEN_TU == \(tu)\n"
   }
@@ -1205,10 +1220,9 @@ public class CodeGen {
         let cName = cIdentifier(for: identifier)
         if let initializer {
           // 有初值 = C 变量定义（静态初始化器，cffi-design.md §B）。
+          buffer += "extern \(cType) \(cName);\n"
           beginGeneratedCDefinitionGuard(0)
           buffer += "\(cType) \(cName) = \(foreignStaticInitializerText(initializer));\n"
-          buffer += "#else\n"
-          buffer += "extern \(cType) \(cName);\n"
           endGeneratedCDefinitionGuard()
         } else {
           // Koral 侧的可变性是语言层检查，不进入 C 链接签名：一律裸
@@ -1230,17 +1244,15 @@ public class CodeGen {
           switch constant {
           case .string(let value, let strType):
             let initText = stringLiteralStaticInitializer(value, type: strType)
+            buffer += "extern \(cType) \(cName);\n"
             beginGeneratedCDefinitionGuard(0)
             buffer += "\(cType) \(cName) = \(initText);\n"
-            buffer += "#else\n"
-            buffer += "extern \(cType) \(cName);\n"
             endGeneratedCDefinitionGuard()
             emittedStatically = true
           case .integer, .float, .boolean:
+            buffer += "extern \(cType) \(cName);\n"
             beginGeneratedCDefinitionGuard(0)
             buffer += "\(cType) \(cName) = \(globalStaticConstantText(constant));\n"
-            buffer += "#else\n"
-            buffer += "extern \(cType) \(cName);\n"
             endGeneratedCDefinitionGuard()
             emittedStatically = true
           default:
@@ -1248,10 +1260,9 @@ public class CodeGen {
           }
         }
         if !emittedStatically {
+          buffer += "extern \(cType) \(cName);\n"
           beginGeneratedCDefinitionGuard(0)
           buffer += "\(cType) \(cName);\n"
-          buffer += "#else\n"
-          buffer += "extern \(cType) \(cName);\n"
           endGeneratedCDefinitionGuard()
         }
       }
@@ -1277,32 +1288,30 @@ public class CodeGen {
           // statement's critical section all use it. Static zero-init is
           // enough -- owner=0 / recursion=0 is the runtime's fresh lock state
           // (owner records the thread id, 0 = idle), no startup init needed.
+          buffer += "extern struct __koral_Lock __koral_glock_\(cName);\n"
           beginGeneratedCDefinitionGuard(0)
           buffer += "struct __koral_Lock __koral_glock_\(cName);\n"
-          buffer += "#else\n"
-          buffer += "extern struct __koral_Lock __koral_glock_\(cName);\n"
           endGeneratedCDefinitionGuard()
         }
         if globalInitializerConstant(initializerFunction) != nil {
+          buffer += "extern uint8_t __koral_gstate_\(cName);\n"
+          buffer += "extern \(cType)* __koral_gptr_\(cName)(void);\n"
           beginGeneratedCDefinitionGuard(0)
           buffer += "uint8_t __koral_gstate_\(cName) = 2;\n"
-          buffer += "#else\n"
-          buffer += "extern uint8_t __koral_gstate_\(cName);\n"
+          buffer += "\(cType)* __koral_gptr_\(cName)(void) { return &\(cName); }\n"
           endGeneratedCDefinitionGuard()
-          buffer += "static \(cType)* __koral_gptr_\(cName)(void) { return &\(cName); }\n"
         } else {
           globalInitializations.append((cName, initializerFunction))
+          buffer += "extern uint8_t __koral_gstate_\(cName);\n"
+          buffer += "extern \(cType)* __koral_gptr_\(cName)_cold(void);\n"
+          buffer += "extern \(cType)* __koral_gptr_\(cName)(void);\n"
           beginGeneratedCDefinitionGuard(0)
           buffer += "uint8_t __koral_gstate_\(cName) = 0;\n"
-          buffer += "#else\n"
-          buffer += "extern uint8_t __koral_gstate_\(cName);\n"
-          endGeneratedCDefinitionGuard()
-          buffer += "static \(cType)* __koral_gptr_\(cName)_cold(void);\n"
-          buffer += "static \(cType)* __koral_gptr_\(cName)(void) {\n"
+          buffer += "\(cType)* __koral_gptr_\(cName)(void) {\n"
           buffer += "    if (__koral_global_state_ready(&__koral_gstate_\(cName))) return &\(cName);\n"
           buffer += "    return __koral_gptr_\(cName)_cold();\n"
           buffer += "}\n"
-          buffer += "static KORAL_COLD \(cType)* __koral_gptr_\(cName)_cold(void) {\n"
+          buffer += "KORAL_COLD \(cType)* __koral_gptr_\(cName)_cold(void) {\n"
           buffer += "    if (__koral_global_init_claim(&__koral_gstate_\(cName))) {\n"
           buffer += "        __koral_global_init_push(\"\(displayName)\");\n"
           buffer += "        \(cName) = \(initName)();\n"
@@ -1313,6 +1322,7 @@ public class CodeGen {
           buffer += "    __koral_global_init_wait_or_cycle(&__koral_gstate_\(cName), \"\(displayName)\");\n"
           buffer += "    return &\(cName);\n"
           buffer += "}\n"
+          endGeneratedCDefinitionGuard()
         }
       }
     }
@@ -1328,6 +1338,8 @@ public class CodeGen {
     functionImplementations.reserveCapacity(mirProgram.functions.count)
     for function in mirProgram.functions {
       let tu = generatedCTUIndex(for: function.identifier)
+      let moduleKey = generatedCModuleKey(for: function.identifier)
+      functionImplementations.append("/* KORAL_MODULE_BEGIN \(moduleKey) */\n")
       functionImplementations.append(
         "#if !defined(KORAL_CODEGEN_TU) || KORAL_CODEGEN_TU == \(tu)\n"
       )
@@ -1335,6 +1347,7 @@ public class CodeGen {
         generateMIRGlobalFunction(function.identifier, function.parameters, function)
       )
       functionImplementations.append("#endif\n")
+      functionImplementations.append("/* KORAL_MODULE_END \(moduleKey) */\n")
     }
     buffer += functionImplementations.joined()
     profileCodegenPhase("function-implementations", start: functionImplStart)
@@ -2275,13 +2288,14 @@ public class CodeGen {
     buffer = buffer.replacingOccurrences(
       of: Self.fnPtrTypedefMarker, with: generateForeignFunctionTypedefs())
     guard !dropThunkDefs.isEmpty || !guardedDropDtorDefs.isEmpty else { return }
-    var thunkCode = ""
+    var thunkCode = "/* KORAL_SHARED_C_BEGIN */\n"
     for thunk in dropThunkDefs {
       thunkCode += thunk.body + "\n"
     }
     for definition in guardedDropDtorDefs {
       thunkCode += "static __koral_Dtor const \(definition.name) = \(definition.pointer);\n"
     }
+    thunkCode += "/* KORAL_SHARED_C_END */\n"
     buffer = buffer.replacingOccurrences(of: Self.dropThunkMarker, with: thunkCode)
   }
 

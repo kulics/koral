@@ -115,6 +115,8 @@ public class Monomorphizer {
     /// Used to detect name conflicts with `given Type as Trait` methods and
     /// disambiguate specialized emitted symbols only when necessary.
     internal var inherentGivenMethodNamesByTypeKey: [UInt64: Set<String>] = [:]
+    internal var exactTemplateOwnerCache: [DefId: MethodOwner] = [:]
+    internal var exactTemplateOwnerMisses: Set<DefId> = []
 
     
     /// Current source line for error reporting

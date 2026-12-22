@@ -773,6 +773,22 @@ extension TypeChecker {
   /// generic templates and intrinsic types never land in the public-symbol
   /// table, and `List` is exactly the name worth protecting.
   private func preludeDeclaration(named name: String) -> DefId? {
+    if let cached = preludeDeclarationCache[name] {
+      return cached
+    }
+    if preludeDeclarationMisses.contains(name) {
+      return nil
+    }
+    let resolved = resolvePreludeDeclaration(named: name)
+    if let resolved {
+      preludeDeclarationCache[name] = resolved
+    } else {
+      preludeDeclarationMisses.insert(name)
+    }
+    return resolved
+  }
+
+  private func resolvePreludeDeclaration(named name: String) -> DefId? {
     let root: [String]
     if let known = stdRootModulePath {
       root = known
@@ -850,9 +866,7 @@ extension TypeChecker {
       return
     }
 
-    if let modulePath = nodeSourceInfoMap.values.first(where: {
-      isSameSourceFile($0.sourceFile, sourceFile)
-    })?.modulePath {
+    if let modulePath = sourceInfo(for: sourceFile)?.modulePath {
       let declaredHere = isType
         ? currentScope.lookupDeclaredType(inModule: modulePath, name: name)
         : currentScope.lookupDeclared(inModule: modulePath, name: name)
@@ -881,7 +895,7 @@ extension TypeChecker {
   }
 
   private func packageID(forSourceFile sourceFile: String) -> String {
-    nodeSourceInfoMap.values.first { isSameSourceFile($0.sourceFile, sourceFile) }?.packageID ?? ""
+    sourceInfo(for: sourceFile)?.packageID ?? ""
   }
 
   private func canImportSymbol(_ symbol: Symbol, intoPackageID packageID: String) -> Bool {

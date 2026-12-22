@@ -1,3 +1,8 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
+using "koralc/semantic" { ... };
+using "koralc/mono" { ... };
+using "koralc/mir" { ... };
 // codegen_generate.koral - CodeGen 主入口与代码生成流程编排
 //
 // 实现 CodeGen 的 generate() 主入口方法及所有 emit_* 辅助方法：
@@ -91,7 +96,7 @@ given CodeGen {
         };
     };
 
-    validate_codegen_inputs(self): Void = {
+    protected validate_codegen_inputs(self): Void = {
         self.validate_mir_functions(self.program.functions);
 
         for global in self.program.globals then {
@@ -1081,10 +1086,9 @@ given CodeGen {
                         .Some(init) then {
                             // 有初值 = C 变量定义（静态初始化器）。
                             let text = self.foreign_static_initializer_text(init);
+                            self.buffer.push_string("extern \(c_type) \(name);\n");
                             self.begin_generated_c_definition_guard(0);
                             self.buffer.push_string("\(c_type) \(name) = \(text);\n");
-                            self.buffer.push_string("#else\n");
-                            self.buffer.push_string("extern \(c_type) \(name);\n");
                             self.end_generated_c_definition_guard();
                         },
                         .None() then {
@@ -1121,6 +1125,7 @@ given CodeGen {
                         },
                         .None() then Option[String].None(),
                     };
+                    self.buffer.push_string("extern \(c_type) \(c_name);\n");
                     self.begin_generated_c_definition_guard(0);
                     when static_initializer in {
                         .Some(initializer) then {
@@ -1132,8 +1137,6 @@ given CodeGen {
                         self.buffer.push_string("\(c_type) \(c_name);\n");
                         },
                     };
-                    self.buffer.push_string("#else\n");
-                    self.buffer.push_string("extern \(c_type) \(c_name);\n");
                     self.end_generated_c_definition_guard();
                 },
                 _ then {},
@@ -1160,44 +1163,46 @@ given CodeGen {
                         // §对象锁语义）：读写与赋值整句临界区都用它。静态零
                         // 初始化即可——owner=0 / recursion=0 就是 runtime 的新鲜
                         // 锁状态（owner 记线程 id，0 表空闲），无需启动期 init。
+                        self.buffer.push_string(
+                            "extern struct __koral_Lock __koral_glock_\(c_name);\n",
+                        );
                         self.begin_generated_c_definition_guard(0);
                         self.buffer.push_string(
                             "struct __koral_Lock __koral_glock_\(c_name);\n",
                         );
-                        self.buffer.push_string("#else\n");
-                        self.buffer.push_string(
-                            "extern struct __koral_Lock __koral_glock_\(c_name);\n",
-                        );
                         self.end_generated_c_definition_guard();
                     };
                     if self.global_initializer_constant(initializer_function) is .Some(_) then {
+                        self.buffer.push_string(
+                            "extern uint8_t __koral_gstate_\(c_name);\n",
+                        );
+                        self.buffer.push_string(
+                            "extern \(c_type)* __koral_gptr_\(c_name)(void);\n",
+                        );
                         self.begin_generated_c_definition_guard(0);
                         self.buffer.push_string(
                             "uint8_t __koral_gstate_\(c_name) = 2;\n",
                         );
-                        self.buffer.push_string("#else\n");
+                        self.buffer.push_string(
+                            "\(c_type)* __koral_gptr_\(c_name)(void) { return &\(c_name); }\n",
+                        );
+                        self.end_generated_c_definition_guard();
+                    } else {
                         self.buffer.push_string(
                             "extern uint8_t __koral_gstate_\(c_name);\n",
                         );
-                        self.end_generated_c_definition_guard();
                         self.buffer.push_string(
-                            "static \(c_type)* __koral_gptr_\(c_name)(void) { return &\(c_name); }\n",
+                            "extern \(c_type)* __koral_gptr_\(c_name)_cold(void);\n",
                         );
-                    } else {
+                        self.buffer.push_string(
+                            "extern \(c_type)* __koral_gptr_\(c_name)(void);\n",
+                        );
                         self.begin_generated_c_definition_guard(0);
                         self.buffer.push_string(
                             "uint8_t __koral_gstate_\(c_name) = 0;\n",
                         );
-                        self.buffer.push_string("#else\n");
                         self.buffer.push_string(
-                            "extern uint8_t __koral_gstate_\(c_name);\n",
-                        );
-                        self.end_generated_c_definition_guard();
-                        self.buffer.push_string(
-                            "static \(c_type)* __koral_gptr_\(c_name)_cold(void);\n",
-                        );
-                        self.buffer.push_string(
-                            "static \(c_type)* __koral_gptr_\(c_name)(void) {\n",
+                            "\(c_type)* __koral_gptr_\(c_name)(void) {\n",
                         );
                         self.buffer.push_string(
                             "    if (__koral_global_state_ready(&__koral_gstate_\(c_name))) return &\(c_name);\n",
@@ -1207,7 +1212,7 @@ given CodeGen {
                         );
                         self.buffer.push_string("}\n");
                         self.buffer.push_string(
-                            "static KORAL_COLD \(c_type)* __koral_gptr_\(c_name)_cold(void) {\n",
+                            "KORAL_COLD \(c_type)* __koral_gptr_\(c_name)_cold(void) {\n",
                         );
                         self.buffer.push_string(
                             "    if (__koral_global_init_claim(&__koral_gstate_\(c_name))) {\n",
@@ -1227,6 +1232,7 @@ given CodeGen {
                         );
                         self.buffer.push_string("    return &\(c_name);\n");
                         self.buffer.push_string("}\n");
+                        self.end_generated_c_definition_guard();
                     };
                 },
                 _ then {},
@@ -1269,11 +1275,14 @@ given CodeGen {
                     ),
                 );
             };
+            let module_key = self.generated_c_module_key(function.identifier);
+            self.buffer.push_string("/* KORAL_MODULE_BEGIN \(module_key) */\n");
             self.begin_generated_c_definition_guard(
                 self.generated_c_tu_index(function.identifier),
             );
             self.emit_mir_global_function(function);
             self.end_generated_c_definition_guard();
+            self.buffer.push_string("/* KORAL_MODULE_END \(module_key) */\n");
         };
     };
 

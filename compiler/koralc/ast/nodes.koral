@@ -1,12 +1,13 @@
+using "koralc/identity" { ... };
 public type TestMetadata(
-    timeout_nanoseconds: Option[Int64],
-    expected_panic: Option[String],
-    expected_exit: Option[Int],
+    protected timeout_nanoseconds: Option[Int64],
+    protected expected_panic: Option[String],
+    protected expected_exit: Option[Int],
 );
 
-public type TestSpec(name: String, metadata: TestMetadata);
+public type TestSpec(protected name: String, protected metadata: TestMetadata);
 
-public type Program(declarations: List[Decl], test_names: List[String], test_specs: List[TestSpec]);
+public type Program(protected declarations: List[Decl], protected test_names: List[String], protected test_specs: List[TestSpec]);
 
 public type AccessModifier {
     Public(),
@@ -27,7 +28,7 @@ public let access_modifier_label(access: AccessModifier): String = {
     };
 };
 
-public type TypeParameter(name: String, constraints: List[Bound]);
+public type TypeParameter(protected name: String, protected constraints: List[Bound]);
 
 /// 声明处的跨线程共享能力修饰符（concurrency-design.md）：`unsafe`? `sendable`。
 /// 只出现在名义类型的声明修饰符槽；`unsafe` 必须伴随 `sendable`（解析期拒绝）。
@@ -463,31 +464,31 @@ public type ComparisonPatternValueKind {
 };
 
 public type TraitMember(
-    name: String,
-    type_params: List[TypeParameter],
-    access: AccessModifier,
+    protected name: String,
+    protected type_params: List[TypeParameter],
+    protected access: AccessModifier,
     /// `unsafe` 标记（unsafe-design.md §B）：调用该需求需要 unsafe 上下文；
     /// 实现方法必须同标。
-    is_unsafe: Bool,
-    params: List[Param],
-    return_type: TypeNode,
+    protected is_unsafe: Bool,
+    protected params: List[Param],
+    protected return_type: TypeNode,
 );
 
 public type GivenMember(
-    name: String,
-    type_params: List[TypeParameter],
-    access: AccessModifier,
+    protected name: String,
+    protected type_params: List[TypeParameter],
+    protected access: AccessModifier,
     /// 见 `TraitMember.is_unsafe`。
-    is_unsafe: Bool,
-    params: List[Param],
-    return_type: TypeNode,
-    body: Option[Expr],
+    protected is_unsafe: Bool,
+    protected params: List[Param],
+    protected return_type: TypeNode,
+    protected body: Option[Expr],
     // Declaration identity of this method. Assigned once when the given block is
     // collected and reused at every later materialization — never re-minted.
     // Without it, "the same method arriving twice" and "two different methods with
     // the same name" are indistinguishable, which is what forced the
     // comparable / trait_same_name_method_conflict trade-off.
-    def_id: DefId,
+    protected def_id: DefId,
 );
 
 /// A top-level declaration.
@@ -565,44 +566,44 @@ public let decl_access(decl: Decl): Option[AccessModifier] = when decl in {
 /// `excluded` is only meaningful alongside `import_all`: `{ not a, ... }` takes
 /// everything but `a`. A positive item with `import_all` is a rename that stays
 /// in force while the rest of the module's surface comes along (`{ a as b, ... }`).
-public type UsingModuleItem(name: String, alias: Option[String], excluded: Bool);
+public type UsingModuleItem(protected name: String, protected alias: Option[String], protected excluded: Bool);
 
 /// The body of `using "spec" { … }` -- a filter over a module's members (§3.3).
 ///
 /// `import_all` marks the `...` base set: with it, the items are renames that
 /// survive the sweep (`{ a as b, ... }`) or exclusions removed from it
 /// (`{ not a, ... }`). Without it the items are the whole answer (`{ a, b }`).
-public type UsingImportList(items: List[UsingModuleItem], import_all: Bool);
+public type UsingImportList(protected items: List[UsingModuleItem], protected import_all: Bool);
 
 public type mutable Param(
-    name: String,
-    is_mutable: Bool,
-    type_name: TypeNode,
-    named: Bool,
+    protected name: String,
+    protected is_mutable: Bool,
+    protected type_name: TypeNode,
+    protected named: Bool,
     // The parameter's declared default value. Stored on the declaration node
     // itself -- the node IS the identity, so there is no key to collide.
-    default_value: Option[Expr],
+    protected default_value: Option[Expr],
 );
 
 public type mutable Field(
-    access: AccessModifier,
-    name: String,
-    is_mutable: Bool,
-    type_name: TypeNode,
-    named: Bool,
+    protected access: AccessModifier,
+    protected name: String,
+    protected is_mutable: Bool,
+    protected type_name: TypeNode,
+    protected named: Bool,
     // The field's declared default value; see `Param.default_value`.
-    default_value: Option[Expr],
+    protected default_value: Option[Expr],
 );
 
 public type EnumCaseField(
-    name: String,
-    type_name: TypeNode,
-    named: Bool,
+    protected name: String,
+    protected type_name: TypeNode,
+    protected named: Bool,
     // The payload field's declared default value; see `Param.default_value`.
-    default_value: Option[Expr],
+    protected default_value: Option[Expr],
 );
 
-public type EnumCase(name: String, fields: List[EnumCaseField]);
+public type EnumCase(protected name: String, protected fields: List[EnumCaseField]);
 
 public type InterpolatedStringPart {
     Literal(value: String),
@@ -613,27 +614,27 @@ public type InterpolatedStringPart {
 // and `then`: the pattern's bindings are visible in `cond`, and a false guard
 // falls through to the next arm.
 public type WhenArm(
-    pattern: PatternNode,
-    guard: Option[Expr],
-    body: Expr,
+    protected pattern: PatternNode,
+    protected guard: Option[Expr],
+    protected body: Expr,
     /// Whether the compiler wrote this arm's BODY rather than the user: the
     /// wildcard else of a lowered `if ... is` with no `else`. Such a body has
     /// no type of its own to contribute, and a mismatch reported against it is
     /// a complaint about a branch that is not in the file.
-    synthetic: Bool,
+    protected synthetic: Bool,
     /// Whether the compiler wrote this arm's PATTERN: the wildcard else-slot
     /// of a lowered `if ... is` / `while ... is`, which exists only so the
     /// `when` is exhaustive. It draws no unreachable or duplicate complaint --
     /// nothing anyone wrote can be "already covered" by it -- whether or not
     /// the user supplied the `else` body behind it.
-    pattern_invented: Bool,
+    protected pattern_invented: Bool,
 );
 
-public type ExprPair(first: Expr, second: Expr);
+public type ExprPair(protected first: Expr, protected second: Expr);
 
-public type PatternElement(label: Option[String], pattern: PatternNode);
+public type PatternElement(protected label: Option[String], protected pattern: PatternNode);
 
-public type LambdaParam(name: String, type_annotation: Option[TypeNode]);
+public type LambdaParam(protected name: String, protected type_annotation: Option[TypeNode]);
 
 public type PatternNode {
     Wildcard(span: SourceSpan),
@@ -687,12 +688,12 @@ public type PatternNode {
 /// expanded by the parser into a sequence of flat tuple lets, so after parsing
 /// every element the type checker sees has `nested == None`.
 public type mutable PairBindingElement(
-    name: String,
-    is_mutable: Bool,
-    type_name: Option[TypeNode],
-    is_discard: Bool,
-    span: SourceSpan,
-    nested: Option[List[PairBindingElement]],
+    protected name: String,
+    protected is_mutable: Bool,
+    protected type_name: Option[TypeNode],
+    protected is_discard: Bool,
+    protected span: SourceSpan,
+    protected nested: Option[List[PairBindingElement]],
 );
 
 public type Statement {

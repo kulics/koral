@@ -1,3 +1,5 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
 // compiler_context.koral - 统一编译上下文
 //
 // 对应 compiler-reference/Sources/KoralCompiler/Sema/CompilerContext.swift
@@ -16,41 +18,41 @@
 /// 使用 ref 持有 DefIdMap，与 Swift 版本的 class 语义一致，
 /// 避免 ~500 字节的 DefIdMap 在栈上复制。
 public type mutable CompilerContext(
-    mutable def_id_map: DefIdMap,
-    mutable concrete_global_initializers: Dict[UInt, TypedExpr],
-    mutable concrete_function_bodies: Dict[UInt, TypedExpr],
-    mutable concrete_function_sources: Dict[UInt, ConcreteExprSource],
-    mutable concrete_given_member_bodies: Dict[UInt, TypedExpr],
-    mutable concrete_given_member_sources: Dict[UInt, ConcreteExprSource],
-    mutable method_param_specs: Dict[MethodOwner, Dict[String, List[FunctionParamSpec]]],
+    protected mutable def_id_map: DefIdMap,
+    protected mutable concrete_global_initializers: Dict[UInt, TypedExpr],
+    protected mutable concrete_function_bodies: Dict[UInt, TypedExpr],
+    protected mutable concrete_function_sources: Dict[UInt, ConcreteExprSource],
+    protected mutable concrete_given_member_bodies: Dict[UInt, TypedExpr],
+    protected mutable concrete_given_member_sources: Dict[UInt, ConcreteExprSource],
+    protected mutable method_param_specs: Dict[MethodOwner, Dict[String, List[FunctionParamSpec]]],
 
     // 布局键缓存：MIR 降级/单态化按接收者与签名反复比较布局键（profile 里
     // layout_key 链占自举 emit 的一到两成），同一类型的答案是稳定字符串。
     // 与 c_type_name_cache 同款，按 Type 结构键缓存，递归子键也走缓存。
-    mutable layout_key_cache: Dict[Type, String],
+    protected mutable layout_key_cache: Dict[Type, String],
 
     // 名义值依赖 / 环判定备忘录：类型声明拓扑排序对每个定义重算一遍
     // 字段依赖并做无备忘 DFS（profile 尾段 contains_nominal_value_cycle
     // 占一成以上）。依赖只读 def_id_map 的声明元数据，编译期稳定。
-    mutable nominal_deps_memo: Dict[UInt, List[DefId]],
-    mutable nominal_deps_in_type_memo: Dict[Type, List[DefId]],
-    mutable nominal_reach_memo: Dict[UInt, Set[UInt]],
+    protected mutable nominal_deps_memo: Dict[UInt, List[DefId]],
+    protected mutable nominal_deps_in_type_memo: Dict[Type, List[DefId]],
+    protected mutable nominal_reach_memo: Dict[UInt, Set[UInt]],
 
     // `unsafe` 标记登记（docs/design/unsafe-design.md §B）：声明处登记，调用 /
     // 访问点按 DefId 判。缺席 = 无标记（安全）。
-    mutable unsafe_defs: Set[UInt],
+    protected mutable unsafe_defs: Set[UInt],
     // Declarations introduced by `#test`; used as codegen roots in test mode.
-    mutable test_defs: Set[UInt],
+    protected mutable test_defs: Set[UInt],
     // intrinsic 的派发按名（check_intrinsic_call_ref 的既有形状），标记登记同
     // 键一份——派发只对 std 声明生效，名字即那个声明的裁决。
-    mutable unsafe_intrinsic_names: Set[String],
+    protected mutable unsafe_intrinsic_names: Set[String],
 );
 
 public type ConcreteExprSource(
-    body: Expr,
-    source_file: String,
-    package_id: String,
-    module_path: List[String],
+    protected body: Expr,
+    protected source_file: String,
+    protected package_id: String,
+    protected module_path: List[String],
 );
 
 given CompilerContext {
@@ -216,6 +218,17 @@ given CompilerContext {
     /// 安装本编译的 模块路径 -> 派生符号键 表（§5.3.1）。
     public set_module_symbol_keys(self, keys: Dict[String, String]): Void = {
         self.def_id_map.set_module_symbol_keys(keys);
+    };
+
+    public set_module_symbol_keys_by_source_file(
+        self,
+        keys: Dict[String, String],
+    ): Void = {
+        self.def_id_map.set_module_symbol_keys_by_source_file(keys);
+    };
+
+    public module_symbol_key_for_source_file(self, source_file: String): Option[String] = {
+        return self.def_id_map.module_symbol_key_for_source_file(source_file);
     };
 
     public get_symbol_type(self, def_id: DefId): Option[Type] = {

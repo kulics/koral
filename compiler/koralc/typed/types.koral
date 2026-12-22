@@ -1,8 +1,7 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
 // Type system representation for the bootstrap compiler.
 // Mirrors compiler-reference/Sources/KoralCompiler/Sema/Type.swift
-
-// A unique identifier for every global definition (type, function, variable).
-public type DefId(id: UInt);
 
 /// The declaration tables, reachable from free functions that only need to
 /// DISPLAY a type. Mirrors Swift's `SemanticErrorContext.currentCompilerContext`
@@ -11,11 +10,22 @@ public type DefId(id: UInt);
 ///
 /// Koral has no module-level `mutable` binding, so the mutable state lives
 /// inside an immutable binding.
-public type unsafe sendable mutable DisplayContext(mutable map: Option[DefIdMap]);
+public type unsafe sendable mutable DisplayContext(protected mutable map: Option[DefIdMap]);
 public let display_context: DisplayContext = DisplayContext(Option[DefIdMap].None());
 
 public let set_display_context(m: DefIdMap): Void = {
     display_context.map = Option[DefIdMap].Some(m);
+};
+
+public let normalize_source_file_path(path: String): String = {
+    if not path.contains("\\") then {
+        return path;
+    };
+    let mutable normalized = StringBuilder.new();
+    for byte in path.bytes() then {
+        normalized.push_byte(if byte == '\\' then '/' else byte);
+    };
+    return normalized.to_string();
 };
 
 /// The spelling of a declaration -- DISPLAY only.
@@ -69,25 +79,72 @@ public let bare_symbol_key(name: String): String = {
     return out.to_string();
 };
 
+/// Fold one spelling component to the C identifier alphabet. This is a model
+/// identity operation used both by DefId metadata and by the backend, so it
+/// lives below the codegen module boundary.
+public let fold_c_identifier_name(name: String): String = {
+    let mutable result = StringBuilder.new();
+    for ch in name.runes() then {
+        if ch.is_ascii_alphabetic() or ch.is_ascii_digit() or ch == '_' then {
+            result.push_rune(ch);
+        } else {
+            result.push_rune('_');
+        };
+    };
+    return result.to_string();
+};
+
+/// Generic parameter names in first-appearance order.
+public let collect_generic_parameter_names_from_type(t: Type): List[String] = {
+    let mutable names = List[String].new();
+    let mutable seen = Set[String].new();
+    let mutable stack = List[Type].new();
+    stack.push(t);
+    let mutable index = 0;
+    while index < stack.count() then {
+        let current = stack[index];
+        index += 1;
+        when current in {
+            .GenericParameter(name) then {
+                if not seen.contains(name) then {
+                    seen.insert(name);
+                    names.push(name);
+                };
+            },
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
+            or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
+            or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then stack.push(inner),
+            .FunctionType(params, ret, _) then {
+                for param in params then {
+                    stack.push(param.param_type);
+                };
+                stack.push(ret);
+            },
+            .ForeignFunctionType(params, ret) then {
+                for param in params then {
+                    stack.push(param.param_type);
+                };
+                stack.push(ret);
+            },
+            .GenericStruct(_, args) or .GenericEnum(_, args) then {
+                for arg in args then {
+                    stack.push(arg);
+                };
+            },
+            _ then {},
+        };
+    };
+    return names;
+};
+
+public let is_placeholder_inferred_type(t: Type): Bool = {
+    return when t in {
+        .Unknown() or .TypeVar(_) or .GenericParameter(_) then true,
+        _ then false,
+    };
+};
+
 // keywords, not declarations. They impose no requirements and have no methods,
-
-given DefId: Eq {
-    public equals(self, other: DefId): Bool = self.id == other.id;
-};
-
-given DefId: Hash {
-    public hash(self): UInt = self.id;
-};
-
-given DefId {
-    /// Whether this identifies a real declaration. `def_id_invalid()` (id 0)
-    /// is the sentinel for "declaration identity not yet resolved".
-    public is_valid(self): Bool = self.id != UInt(0);
-};
-
-/// Sentinel for types whose declaration identity is not yet resolved.
-/// `DefIdMap.next_id` must remain >= 1 so id 0 is never a real allocation.
-public let def_id_invalid(): DefId = DefId(0);
 
 public type DefKind {
     TypeDef(kind: TypeDefKind),
@@ -145,33 +202,33 @@ public type MethodKind {
 
 /// 符号详细信息（存储在 DefIdMap 中）
 public type mutable SymbolInfo(
-    symbol_type: Type,
-    kind: SymbolKind,
-    method_kind: MethodKind,
-    is_mutable: Bool,
+    protected symbol_type: Type,
+    protected kind: SymbolKind,
+    protected method_kind: MethodKind,
+    protected is_mutable: Bool,
 );
 
-public type ModuleSymbolInfo(module_path: List[String]);
+public type ModuleSymbolInfo(protected module_path: List[String]);
 
 /// 结构体类型详细信息
 public type StructTypeInfo(
-    members: List[StructField],
-    is_generic_instantiation: Bool,
-    type_arguments: Option[List[Type]],
-    template_name: Option[String],
-    template_def_id: DefId,
+    protected members: List[StructField],
+    protected is_generic_instantiation: Bool,
+    protected type_arguments: Option[List[Type]],
+    protected template_name: Option[String],
+    protected template_def_id: DefId,
 );
 
 /// 枚举类型详细信息
 public type EnumTypeInfo(
-    cases: List[EnumCaseInfo],
-    is_generic_instantiation: Bool,
-    type_arguments: Option[List[Type]],
-    template_name: Option[String],
-    template_def_id: DefId,
+    protected cases: List[EnumCaseInfo],
+    protected is_generic_instantiation: Bool,
+    protected type_arguments: Option[List[Type]],
+    protected template_name: Option[String],
+    protected template_def_id: DefId,
 );
 
-public type Symbol(def_id: DefId, symbol_type: Type, kind: SymbolKind);
+public type Symbol(protected def_id: DefId, protected symbol_type: Type, protected kind: SymbolKind);
 
 given Symbol {
     public is_mutable(self): Bool = {
@@ -183,31 +240,31 @@ given Symbol {
 
 // Struct field metadata
 public type mutable StructField(
-    name: String,
-    field_type: Type,
-    is_mutable: Bool,
-    access: AccessModifier,
-    named: Bool,
+    protected name: String,
+    protected field_type: Type,
+    protected is_mutable: Bool,
+    protected access: AccessModifier,
+    protected named: Bool,
     // The field's declared default value; see `TypedParam.default_value`.
-    default_value: Option[Expr],
+    protected default_value: Option[Expr],
 );
 
 // Enum case parameter metadata
 public type EnumCaseParam(
-    name: String,
-    param_type: Type,
-    named: Bool,
+    protected name: String,
+    protected param_type: Type,
+    protected named: Bool,
     // The payload field's declared default value; see `TypedParam.default_value`.
-    default_value: Option[Expr],
+    protected default_value: Option[Expr],
 );
 
 public type mutable FunctionParamSpec(
-    name: String,
-    is_mutable: Bool,
-    named: Bool,
-    has_default: Bool,
+    protected name: String,
+    protected is_mutable: Bool,
+    protected named: Bool,
+    protected has_default: Bool,
     // The parameter's declared default value; see `TypedParam.default_value`.
-    default_value: Option[Expr],
+    protected default_value: Option[Expr],
 );
 
 /// 缺省字面量的名字形状（批 C item 9）：填参复用定义处定型的形态前先验的
@@ -243,14 +300,14 @@ given DefaultLiteralShape: Eq {
 /// 定义处校验过的缺省字面量：形状 + 定型形态。缺省值在**定义域**解析一次
 /// （错误在定义处报，零调用也报），填参复用定型形态——名字绝不在调用方
 /// 作用域里重解析（那里可能有类型形参把枚举名遮住）。
-public type DefaultLiteralRecord(shape: DefaultLiteralShape, typed: TypedExpr);
+public type DefaultLiteralRecord(protected shape: DefaultLiteralShape, protected typed: TypedExpr);
 
 /// trait 需求签名里的一个「名字是外来类型」用例：定义期解析（型身份从此
 /// 固定）+ 定义处型位 span（责备点）。用点物化签名时按**调用方文件**的
 /// using 边验可达性（种子的窄导入诊断形状）——`{ T }` 独导 trait、签名
 /// 里的类型没导，调用它的方法就报「Import it explicitly」；纯导入/纯界位
 /// 不触发（签名只在方法被用到时物化）。
-public type SignatureNamedUse(resolved: Type, name: String, span: SourceSpan);
+public type SignatureNamedUse(protected resolved: Type, protected name: String, protected span: SourceSpan);
 
 /// 缺省字面量的名字形状（nil = 无名的纯字面量）。本编译器的 span 键自带
 /// 文件身份（SourceLocation.file 入 Eq/Hash），同位置跨文件不会碰撞；形状
@@ -311,10 +368,10 @@ public type FunctionParamPassKind {
 
 // Entry in a Type.FunctionType parameter list.
 // Mirrors Swift's Parameter(type: Type, kind: PassKind).
-public type FunctionParamEntry(param_type: Type, pass_kind: FunctionParamPassKind);
+public type FunctionParamEntry(protected param_type: Type, protected pass_kind: FunctionParamPassKind);
 
 // Enum case metadata
-public type EnumCaseInfo(name: String, params: List[EnumCaseParam]);
+public type EnumCaseInfo(protected name: String, protected params: List[EnumCaseParam]);
 
 // Infer PassKind from a type mutable (ref → ByReference, ref mutable → ByMutableReference, else → ByValue).
 public let pass_kind_from_type(t: Type): FunctionParamPassKind = {
@@ -506,85 +563,88 @@ public let param_entry_types(entries: List[FunctionParamEntry]): List[Type] = {
 };
 
 // ImportRecord for tracking imported symbols
-public type ImportRecord(original_def_id: DefId, from_module: List[String]);
+public type ImportRecord(protected original_def_id: DefId, protected from_module: List[String]);
 
 // Central store for all DefId metadata.
 public type mutable DefIdMap(
-    mutable names: Dict[UInt, String],
-    mutable kinds: Dict[UInt, DefKind],
-    mutable struct_fields: Dict[UInt, List[StructField]],
-    mutable enum_cases: Dict[UInt, List[EnumCaseInfo]],
-    mutable param_specs: Dict[UInt, List[FunctionParamSpec]],
-    mutable module_paths: Dict[UInt, List[String]],
-    mutable source_files: Dict[UInt, String],
-    mutable package_ids: Dict[UInt, String],
-    mutable access_modifiers: Dict[UInt, AccessModifier],
-    mutable spans: Dict[UInt, SourceSpan],
-    mutable next_id: UInt,
+    protected mutable names: Dict[UInt, String],
+    protected mutable kinds: Dict[UInt, DefKind],
+    protected mutable struct_fields: Dict[UInt, List[StructField]],
+    protected mutable enum_cases: Dict[UInt, List[EnumCaseInfo]],
+    protected mutable param_specs: Dict[UInt, List[FunctionParamSpec]],
+    protected mutable module_paths: Dict[UInt, List[String]],
+    protected mutable source_files: Dict[UInt, String],
+    protected mutable package_ids: Dict[UInt, String],
+    protected mutable access_modifiers: Dict[UInt, AccessModifier],
+    protected mutable spans: Dict[UInt, SourceSpan],
+    protected mutable next_id: UInt,
 
     // 名称到 DefId 的映射（用于查找）
-    mutable name_to_def_id: Dict[String, DefId],
+    protected mutable name_to_def_id: Dict[String, DefId],
 
     // 符号信息映射
-    mutable symbol_types: Dict[UInt, Type],
-    mutable symbol_kinds: Dict[UInt, SymbolKind],
-    mutable symbol_method_kinds: Dict[UInt, UInt], // 0=Normal, 1=Drop
-    mutable symbol_mutables: Dict[UInt, Bool],
+    protected mutable symbol_types: Dict[UInt, Type],
+    protected mutable symbol_kinds: Dict[UInt, SymbolKind],
+    protected mutable symbol_method_kinds: Dict[UInt, UInt], // 0=Normal, protected 1=Drop
+    protected mutable symbol_mutables: Dict[UInt, Bool],
 
     // 结构体/枚举类型详细信息
-    mutable struct_generic_instantiation: Dict[UInt, Bool],
-    mutable struct_type_arguments: Dict[UInt, List[Type]],
-    mutable struct_template_names: Dict[UInt, String],
-    mutable struct_template_def_ids: Dict[UInt, DefId],
-    mutable enum_generic_instantiation: Dict[UInt, Bool],
-    mutable enum_type_arguments: Dict[UInt, List[Type]],
-    mutable enum_template_names: Dict[UInt, String],
-    mutable enum_template_def_ids: Dict[UInt, DefId],
+    protected mutable struct_generic_instantiation: Dict[UInt, Bool],
+    protected mutable struct_type_arguments: Dict[UInt, List[Type]],
+    protected mutable struct_template_names: Dict[UInt, String],
+    protected mutable struct_template_def_ids: Dict[UInt, DefId],
+    protected mutable enum_generic_instantiation: Dict[UInt, Bool],
+    protected mutable enum_type_arguments: Dict[UInt, List[Type]],
+    protected mutable enum_template_names: Dict[UInt, String],
+    protected mutable enum_template_def_ids: Dict[UInt, DefId],
 
     // 导入记录
-    mutable import_records: Dict[UInt, ImportRecord],
+    protected mutable import_records: Dict[UInt, ImportRecord],
 
     // Foreign struct 字段
-    mutable foreign_struct_fields: Dict[UInt, List[StructField]],
+    protected mutable foreign_struct_fields: Dict[UInt, List[StructField]],
 
     // C 名称映射（用于 foreign type 的 cname）
-    mutable cname_map: Dict[UInt, String],
+    protected mutable cname_map: Dict[UInt, String],
 
     // 类型映射（DefId -> Type，用于占位类型或快速查找）
-    mutable type_map: Dict[UInt, Type],
+    protected mutable type_map: Dict[UInt, Type],
 
     // nominal mutability（type mutable 标记）
-    mutable struct_mutables: Dict[UInt, Bool],
+    protected mutable struct_mutables: Dict[UInt, Bool],
 
     // 显式 Drop conformance 标记
-    mutable explicit_drops: Set[UInt],
+    protected mutable explicit_drops: Set[UInt],
 
     // 标准 Drop trait 的声明身份（lang item）
-    mutable std_drop_trait_id: Option[DefId],
+    protected mutable std_drop_trait_id: Option[DefId],
 
     // std 泛型枚举的声明身份（lang items：and then / or else 用的 Option、Result）
-    mutable std_flow_enum_ids: Dict[String, DefId],
+    protected mutable std_flow_enum_ids: Dict[String, DefId],
 
     // 模块路径（点分）-> 派生符号键（§5.3.1）。C 符号前缀取自（包来源，入口
     // 位置），而模块 PATH 是消费方的拼写——换依赖 key 就变，只能当名字用。
-    mutable module_symbol_keys: Dict[String, String],
+    protected mutable module_symbol_keys: Dict[String, String],
+    // 规范化 source file -> 模块符号键。单态化出的符号保留空模块路径以
+    // 维持既有 C 名称，但代码生成仍需把实现放回声明所在的 TU。
+    protected mutable module_symbol_keys_by_source_file: Dict[String, String],
 
     // 用户显式写过 C 名槽位的声明（`let foreign "c_name" …` / `type foreign
     // "c_name" …`）。与 cname_map 分开：mono 会把派生名也灌进 cname_map，
     // 「名字是什么」和「名字是不是用户拼的」是两件事——导出头只对后者让出声明权。
-    mutable declared_cname_ids: Set[UInt],
+    protected mutable declared_cname_ids: Set[UInt],
 
     // nominal sendability（`sendable` / `unsafe sendable` 声明修饰符，见
     // concurrency-design.md）。struct / enum / foreign 三类名义声明都登记。
-    mutable type_sendabilities: Dict[UInt, Sendability],
+    protected mutable type_sendabilities: Dict[UInt, Sendability],
 
     // C 实体直读的 foreign 变量。这些绑定的存储归 C 侧管，编译器不给每变量
     // 锁（concurrency-design.md §对象锁语义的全局量落点只覆盖 Koral 的
     // `let mutable` 全局量）。
-    mutable foreign_globals: Set[UInt],
+    protected mutable foreign_globals: Set[UInt],
     // `#let` 的闭合字面量载荷。缺席表示普通运行期 let；有值不意味着
     // 声明带运行时全局对象。
-    mutable compile_time_literals: Dict[UInt, CompileTimeLiteral],
+    protected mutable compile_time_literals: Dict[UInt, CompileTimeLiteral],
 );
 
 public type CompileTimeLiteral {
@@ -631,6 +691,7 @@ given DefIdMap {
             Set[UInt].new(),
             Option[DefId].None(),
             Dict[String, DefId].new(),
+            Dict[String, String].new(),
             Dict[String, String].new(),
             Set[UInt].new(),
             Dict[UInt, Sendability].new(),
@@ -927,6 +988,17 @@ given DefIdMap {
     /// 安装本编译的 模块路径(点分) -> 派生符号键 表。
     public set_module_symbol_keys(self, keys: Dict[String, String]): Void = {
         self.module_symbol_keys = keys;
+    };
+
+    public set_module_symbol_keys_by_source_file(
+        self,
+        keys: Dict[String, String],
+    ): Void = {
+        self.module_symbol_keys_by_source_file = keys;
+    };
+
+    public module_symbol_key_for_source_file(self, source_file: String): Option[String] = {
+        return self.module_symbol_keys_by_source_file.get(normalize_source_file_path(source_file));
     };
 
     /// `module_path` 里声明的符号的 C 前缀：派生身份键（§5.3.1）；编译没有
@@ -2187,10 +2259,10 @@ given MethodOwner {
 /// `DefId` alone. Method type arguments are kept as `Type`s too, so nothing is
 /// folded into a name string. See `docs/design/generics-and-monomorphization.md`.
 public type MethodLookupKey(
-    owner: MethodOwner,
-    owner_args: List[Type],
-    method_name: String,
-    method_type_args: List[Type],
+    protected owner: MethodOwner,
+    protected owner_args: List[Type],
+    protected method_name: String,
+    protected method_type_args: List[Type],
 );
 
 given MethodLookupKey: Eq {
@@ -2219,10 +2291,10 @@ given MethodLookupKey: Hash {
 // serves parser/type-checker bridge tables whose inputs are names. New identity
 // tables must use this key and never round-trip through a method name.
 public type MethodInstanceKey(
-    owner: MethodOwner,
-    owner_args: List[Type],
-    method_def_id: DefId,
-    method_type_args: List[Type],
+    protected owner: MethodOwner,
+    protected owner_args: List[Type],
+    protected method_def_id: DefId,
+    protected method_type_args: List[Type],
 );
 
 given MethodInstanceKey: Eq {
@@ -2280,9 +2352,9 @@ given IndirectionFamily: Eq {
     };
 };
 
-public type IndirectionInfo(family: IndirectionFamily, inner: Type, is_mutable: Bool);
+public type IndirectionInfo(protected family: IndirectionFamily, protected inner: Type, protected is_mutable: Bool);
 
-public type CompatibleIndirectionInners(expected_inner: Type, actual_inner: Type);
+public type CompatibleIndirectionInners(protected expected_inner: Type, protected actual_inner: Type);
 
 given Type {
     public indirection_info(self): Option[IndirectionInfo] = {
@@ -2524,7 +2596,7 @@ given Type: Hash {
 // Global type cache to deduplicate identical compound type values.
 // Since Type is now a value type, the interner returns Type values directly.
 
-public type mutable TypeInterner(mutable cache: Dict[String, Type]);
+public type mutable TypeInterner(protected mutable cache: Dict[String, Type]);
 
 given TypeInterner {
     public new(): TypeInterner = {

@@ -164,6 +164,63 @@ compile_runtime_objects() {
   done
 }
 
+compile_generated_output() {
+  local output_dir="$1"
+  local executable="$2"
+  local module manifest stem source object
+  local -a generated_objects=()
+  local -a pending_pids=()
+  local parallel_limit=8
+  manifest="$output_dir/koralc_modules.txt"
+  test -s "$manifest"
+
+  while IFS= read -r module; do
+    if [ "$module" = "metadata" ]; then
+      stem="koralc_metadata"
+    else
+      stem="koralc_${module}"
+    fi
+    source="$output_dir/${stem}.c"
+    object="$output_dir/${stem}.o"
+    test -s "$source"
+    "$CLANG" -c "$source" -I std -I "$output_dir" -o "$object" \
+      -Wno-everything -O2 &
+    pending_pids+=("$!")
+    generated_objects+=("$object")
+    if [ "${#pending_pids[@]}" -ge "$parallel_limit" ]; then
+      for pending in "${pending_pids[@]}"; do
+        wait "$pending"
+      done
+      pending_pids=()
+    fi
+  done < "$manifest"
+  for pending in "${pending_pids[@]}"; do
+    wait "$pending"
+  done
+
+  compile_runtime_objects "$output_dir/verify_runtime" -O2
+  "$CLANG" "${generated_objects[@]}" "${RUNTIME_OBJECTS[@]}" -I std \
+    -o "$executable" -Wno-everything -O2 $LINK_LIBS $WIN_STACK
+}
+
+compare_generated_outputs() {
+  local left="$1"
+  local right="$2"
+  local module stem
+  cmp "$left/koralc_modules.txt" "$right/koralc_modules.txt" || return 1
+  cmp "$left/koralc_common.h" "$right/koralc_common.h" || return 1
+  cmp "$left/koral_exports.h" "$right/koral_exports.h" || return 1
+  while IFS= read -r module; do
+    if [ "$module" = "metadata" ]; then
+      stem="koralc_metadata"
+    else
+      stem="koralc_${module}"
+    fi
+    cmp "$left/${stem}.c" "$right/${stem}.c" || return 1
+    cmp "$left/${stem}.h" "$right/${stem}.h" || return 1
+  done < "$left/koralc_modules.txt"
+}
+
 # Libraries for the hand-rolled clang LINK lines. Windows folds them into the
 # CRT; POSIX needs them spelled out (Linux in particular: the f32 math shims
 # in koral_runtime.c resolve against libm, and glibc keeps pthread separate on
@@ -311,8 +368,7 @@ say "3. main gate"
 say "4. self-host + fixed point"
 "$BOOTSTRAP" emit-c \
   --package-config compiler/koral.json --target-module koralc -o "$WORK/s2"
-"$CLANG" "$WORK/s2/koralc.c" "${RUNTIME_C_SOURCES[@]}" -I std -o "$WORK/s2/koralc$EXE" \
-  -Wno-everything -O2 $LINK_LIBS $WIN_STACK
+compile_generated_output "$WORK/s2" "$WORK/s2/koralc$EXE"
 
 "$WORK/s2/koralc$EXE" emit-c \
   --package-config compiler/koral.json --target-module koralc -o "$WORK/s3"
@@ -328,21 +384,20 @@ PIN_KORALC="$WORK/s2/koralc$EXE"
 # the third emit-c -- and the s3 binary itself -- are redundant. Only when
 # s2 != s3 fall back to the explicit s3 -> s4 self-reproduction probe, building
 # s3's binary for it.
-if cmp -s "$WORK/s2/koralc.c" "$WORK/s3/koralc.c"; then
+if compare_generated_outputs "$WORK/s2" "$WORK/s3"; then
   echo "FIXED POINT (s2 == s3)"
 else
-  "$CLANG" "$WORK/s3/koralc.c" "${RUNTIME_C_SOURCES[@]}" -I std -o "$WORK/s3/koralc$EXE" \
-    -Wno-everything -O2 $LINK_LIBS $WIN_STACK
+  compile_generated_output "$WORK/s3" "$WORK/s3/koralc$EXE"
   PIN_KORALC="$WORK/s3/koralc$EXE"
   "$WORK/s3/koralc$EXE" emit-c \
     --package-config compiler/koral.json --target-module koralc -o "$WORK/s4"
-  cmp "$WORK/s3/koralc.c" "$WORK/s4/koralc.c"
+  compare_generated_outputs "$WORK/s3" "$WORK/s4"
   echo "FIXED POINT (s3 -> s4)"
 fi
 
 # A line that is a bare `name();` is a declaration with no definition -- the
 # compiler emitted a call it never resolved.
-dangling=$(grep -cE '^[a-zA-Z_][a-zA-Z0-9_]*\(\);' "$WORK/s3/koralc.c" || true)
+dangling=$(grep -hE '^[a-zA-Z_][a-zA-Z0-9_]*\(\);' "$WORK/s3"/koralc_*.c | wc -l | tr -d ' ' || true)
 echo "dangling=${dangling}"
 test "${dangling}" = "0"
 
@@ -356,7 +411,7 @@ awk '
   /TypeChecker_check_call_expr_ref\(/ && /\{$/ { found = 1; active = 1 }
   active { print; if (/^\}$/) exit }
   END { if (!found) exit 1 }
-' "$WORK/s3/koralc.c" > "$WORK/4a-return-cleanup.c"
+' "$WORK/s3"/koralc_*.c > "$WORK/4a-return-cleanup.c"
 test -s "$WORK/4a-return-cleanup.c"
 return_epilogues=$(grep -c '__mir_return_cleanup:;' "$WORK/4a-return-cleanup.c" || true)
 actual_returns=$(grep -cE '^[[:space:]]*return[ ;]' "$WORK/4a-return-cleanup.c" || true)

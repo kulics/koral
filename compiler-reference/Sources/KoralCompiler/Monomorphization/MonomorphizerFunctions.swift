@@ -218,7 +218,12 @@ extension Monomorphizer {
             generatedLayouts.insert(mangledName)
             
             let functionNode = TypedGlobalNode.globalFunction(
-                identifier: makeSymbol(name: mangledName, type: functionType, kind: .function),
+                identifier: makeSymbol(
+                    name: mangledName,
+                    type: functionType,
+                    kind: .function,
+                    sourceFile: context.getSourceFile(resolvedTemplate.defId) ?? ""
+                ),
                 parameters: resolvedParams,
                 body: typedBody
             )
@@ -497,7 +502,8 @@ extension Monomorphizer {
             let cachedSymbol = instantiatedFunctionSymbols[key] ?? makeSymbol(
                 name: cachedName,
                 type: cachedType,
-                kind: .function
+                kind: .function,
+                sourceFile: context.getSourceFile(method.defId) ?? ""
             )
             instantiatedFunctionSymbols[key] = cachedSymbol
             registerInstantiatedExtensionMethodLookup(
@@ -588,7 +594,8 @@ extension Monomorphizer {
             instantiatedFunctionSymbols[key] = makeSymbol(
                 name: disambiguatedMangledName,
                 type: functionType,
-                kind: .function
+                kind: .function,
+                sourceFile: context.getSourceFile(method.defId) ?? ""
             )
         }
         
@@ -609,7 +616,8 @@ extension Monomorphizer {
             generatedSymbol = instantiatedFunctionSymbols[key] ?? makeSymbol(
                 name: disambiguatedMangledName,
                 type: functionType,
-                kind: .function
+                kind: .function,
+                sourceFile: context.getSourceFile(method.defId) ?? ""
             )
             let functionNode = TypedGlobalNode.globalFunction(
                 identifier: generatedSymbol,
@@ -623,7 +631,8 @@ extension Monomorphizer {
             generatedSymbol = makeSymbol(
                 name: disambiguatedMangledName,
                 type: functionType,
-                kind: .function
+                kind: .function,
+                sourceFile: context.getSourceFile(method.defId) ?? ""
             )
         }
 
@@ -1004,6 +1013,12 @@ extension Monomorphizer {
     }
 
     private func exactTemplateOwner(forMethodDefId defId: DefId) -> MethodOwner? {
+        if let cached = exactTemplateOwnerCache[defId] {
+            return cached
+        }
+        if exactTemplateOwnerMisses.contains(defId) {
+            return nil
+        }
         var owners: [MethodOwner] = []
         var seen = Set<MethodOwner>()
         for (key, entry) in extensionMethods where entry.symbol.defId == defId {
@@ -1018,8 +1033,10 @@ extension Monomorphizer {
             }
         }
         guard owners.count == 1 else {
+            exactTemplateOwnerMisses.insert(defId)
             return nil
         }
+        exactTemplateOwnerCache[defId] = owners[0]
         return owners[0]
     }
 
