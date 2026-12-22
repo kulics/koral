@@ -1845,10 +1845,10 @@ type mutable MoveUseTable(
     mutable consumed_elsewhere: Dict[Int, Bool],
     mutable block_successors: List[List[Int]],
     mutable block_statements: List[Int],
-    // 借用参数槽（`borrowed_param_slots` 快照）：发射期实参会把这些槽的实参
-    // 改写成 `.Borrow()`（`apply_borrowed_self_receiver_convention`），走查
-    // 必须用同一有效所有权分类——借用实参读不是移动候选（发射点不会消费）。
-    mutable borrowed_slots: Dict[String, Bool],
+    // 代码生成期间只读共享 `CodeGen.borrowed_param_slots`；复制整个全局表的
+    // 成本会按函数线性放大。发射期会用同一所有权分类把实参改写成
+    // `.Borrow()`，因此走查必须读取这一份稳定原表。
+    borrowed_slots: Dict[String, Bool],
     // 借用投影风险：+0 读（借用实参/借用接收者/借用 PlaceRead）、取址
     //（`Ref`/`Pointer`）都可能把指向对象内部的裸引用送出去并活得比 +1 长
     //（`bytes.borrow_ptr()` 的指针在 from_bytes 里活过了载荷释放）。带任何
@@ -2175,17 +2175,13 @@ private let move_walk_value(value: MIRValue, table: MoveUseTable): Void = {
 
 /// 构建整函数的值读/定义位置表 + CFG 后继表。
 let build_move_use_table(codegen: CodeGen, function: MIRFunction): MoveUseTable = {
-    let mutable borrowed_slots = Dict[String, Bool].new();
-    for pair in codegen.borrowed_param_slots.iterator() then {
-        borrowed_slots.insert(pair.first, pair.second);
-    };
     let table = MoveUseTable(
         Dict[Int, Dict[Int, Dict[Int, UInt]]].new(),
         Dict[Int, List[MoveBlockPos]].new(),
         Dict[Int, Bool].new(),
         List[List[Int]].new(),
         List[Int].new(),
-        borrowed_slots,
+        codegen.borrowed_param_slots,
         Dict[Int, Bool].new(),
         0,
         0,

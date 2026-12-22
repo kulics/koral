@@ -82,6 +82,7 @@ public type mutable CodeGen(
 
     // 预热后的方法 owner 类型缓存，降低 callable_c_name/current-owner 热路径中的全局扫描成本
     mutable method_owner_type_cache: Dict[UInt, Type],
+    mutable method_owner_type_missing: Set[UInt],
 
     // 跨 emitter 复用的 owner-sensitive callable 名缓存
     mutable current_owner_callable_c_name_cache: Dict[String, String],
@@ -165,6 +166,8 @@ given CodeGen {
             Dict[UInt, String].new(),
             // method_owner_type_cache
             Dict[UInt, Type].new(),
+            // method_owner_type_missing
+            Set[UInt].new(),
             // current_owner_callable_c_name_cache
             Dict[String, String].new(),
             // foreign_function_def_ids
@@ -1244,40 +1247,56 @@ given CodeGen {
     };
 
     method_owner_type(self, method_def_id: DefId): Option[Type] = {
-        return when self.concrete_callable_info(method_def_id) in {
-            .Some(info) then info.owner_type,
-            .None() then when self.method_owner_type_cache.get(method_def_id.id) in {
-                .Some(owner_type) then Option[Type].Some(owner_type),
-                .None() then {
-                    for global in self.program.globals then {
-                        when global in {
-                            .Given(target_type, _, _, methods, _) then {
-                                for method in methods then {
-                                    if method.def_id.id == method_def_id.id then {
-                                        return Option[Type].Some(target_type);
-                                    };
-                                };
-                            },
-                            _ then {},
+        when self.concrete_callable_info(method_def_id) in {
+            .Some(info) then {
+                return info.owner_type;
+            },
+            .None() then {},
+        };
+        when self.method_owner_type_cache.get(method_def_id.id) in {
+            .Some(owner_type) then {
+                return Option[Type].Some(owner_type);
+            },
+            .None() then {},
+        };
+        if self.method_owner_type_missing.contains(method_def_id.id) then {
+            return Option[Type].None();
+        };
+
+        when self.context.get_function_type(method_def_id) in {
+            .Some(function_type) then {
+                when self.receiver_owner_type_from_function_type(function_type) in {
+                    .Some(owner_type) then {
+                        self.method_owner_type_cache.insert(
+                            method_def_id.id,
+                            owner_type,
+                        );
+                        return Option[Type].Some(owner_type);
+                    },
+                    .None() then {},
+                };
+            },
+            .None() then {},
+        };
+
+        for global in self.program.globals then {
+            when global in {
+                .Given(target_type, _, _, methods, _) then {
+                    for method in methods then {
+                        if method.def_id.id == method_def_id.id then {
+                            self.method_owner_type_cache.insert(
+                                method_def_id.id,
+                                target_type,
+                            );
+                            return Option[Type].Some(target_type);
                         };
                     };
-                    when self.context.get_function_type(method_def_id) in {
-                        .Some(function_type) then {
-                            when self.receiver_owner_type_from_function_type(
-                                function_type,
-                            ) in {
-                                .Some(owner_type) then {
-                                    return Option[Type].Some(owner_type);
-                                },
-                                .None() then {},
-                            };
-                        },
-                        .None() then {},
-                    };
-                    Option[Type].None()
                 },
-            },
+                _ then {},
+            };
         };
+        self.method_owner_type_missing.insert(method_def_id.id);
+        return Option[Type].None();
     };
 
     owner_base_lookup_key(self, t: Type): MethodOwner = {
@@ -1449,6 +1468,20 @@ given CodeGen {
                         );
                     },
                     .None() then {},
+                };
+                for entry in self.program.callables_named(method_name) then {
+                    let candidate_owner = entry.second.owner_type or else {
+                        continue;
+                    };
+                    if self.owner_types_match(candidate_owner, owner_type) then {
+                        let owner_c_name = self.emitted_type_c_name_fallback(owner_type);
+                        return Option[String].Some(
+                            self.compose_method_c_name(
+                                owner_c_name,
+                                entry.second.logical_name,
+                            ),
+                        );
+                    };
                 };
                 let mutable selected_method_name_opt = Option[String].None();
 
