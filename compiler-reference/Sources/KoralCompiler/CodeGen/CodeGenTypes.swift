@@ -99,9 +99,11 @@ extension CodeGen {
       }
     }
     appendToBuffer("};\n\n")
+    beginGeneratedCDefinitionGuard(0)
     appendManagedNominalCopyFunction(name: name)
     appendManagedStructPayloadDropFunction(name: name, payloadName: payloadName, parameters: parameters)
     appendManagedNominalDropFunction(name: name)
+    endGeneratedCDefinitionGuard()
   }
 
   private func generateManagedEnumDeclaration(name: String, type: Type, cases: [EnumCase]) {
@@ -144,9 +146,11 @@ extension CodeGen {
     }
     appendToBuffer("};\n\n")
     // For enums, pass nil parameters since enum fields are in cases (handled differently)
+    beginGeneratedCDefinitionGuard(0)
     appendManagedNominalCopyFunction(name: name)
     appendManagedEnumPayloadDropFunction(name: name, payloadName: payloadName, cases: cases)
     appendManagedNominalDropFunction(name: name)
+    endGeneratedCDefinitionGuard()
   }
   
   /// Generate struct type declaration with copy and drop functions
@@ -181,6 +185,7 @@ extension CodeGen {
     }
     appendToBuffer("};\n\n")
 
+    beginGeneratedCDefinitionGuard(0)
     // Generate copy function
     appendToBuffer("struct \(name) __koral_\(name)_copy(const struct \(name) *self) {\n")
     withIndent {
@@ -214,6 +219,7 @@ extension CodeGen {
       }
     }
     appendToBuffer("}\n\n")
+    endGeneratedCDefinitionGuard()
   }
 
   /// Generate enum type declaration with copy and drop functions
@@ -273,6 +279,7 @@ extension CodeGen {
     }
     appendToBuffer("};\n\n")
 
+    beginGeneratedCDefinitionGuard(0)
     // Generate Copy
     appendToBuffer("struct \(name) __koral_\(name)_copy(const struct \(name) *self) {\n")
     withIndent {
@@ -349,6 +356,7 @@ extension CodeGen {
         appendToBuffer("    }\n")
     }
     appendToBuffer("}\n\n")
+    endGeneratedCDefinitionGuard()
   }
 
   /// Generate foreign struct declaration without copy/drop

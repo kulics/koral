@@ -49,7 +49,10 @@ private type NativeCompileUnit(
     cache_file: Option[String],
     needs_compile: Bool,
     is_runtime: Bool,
+    is_generated: Bool,
 );
+
+private type GeneratedCCompileSource(source: String, object_stem: String);
 
 private type TestCase(
     index: Int,
@@ -127,6 +130,11 @@ private let profile_phase(label: String, start: MonoTime): Void = {
 
 private let object_cache_disabled(): Bool = {
     return if env("KORAL_DISABLE_CACHE") is .Some(value) then value == "1" or value == "true" or value == "TRUE"
+    else false;
+};
+
+private let generated_c_multi_tu_disabled(): Bool = {
+    return if env("KORAL_DISABLE_MULTI_TU") is .Some(value) then value == "1" or value == "true" or value == "TRUE"
     else false;
 };
 
@@ -361,6 +369,31 @@ private let macos_sdk_path(): Option[String] = {
         },
         .Error(_) then Option[String].None(),
     };
+};
+
+private let generated_c_compile_sources(c_file: String): Result[List[GeneratedCCompileSource]] = {
+    let source_path = c_file.to_path();
+    let base = source_path.base_name();
+    let ext = source_path.ext_name();
+    let stem = if ext.is_empty() then base
+    else base.substring(.Until(base.count() - ext.count()));
+    let info = file_info(source_path) or return;
+    let mutable sources = List[GeneratedCCompileSource].new();
+    if generated_c_multi_tu_disabled() or info.file_size() < generated_c_multi_tu_threshold then {
+        sources.push(GeneratedCCompileSource(c_file, stem));
+        return Result[List[GeneratedCCompileSource]].Ok(sources);
+    };
+
+    for tu in 0..<(generated_c_function_tu_count + 1) then {
+        let wrapper_stem = "\(stem)_tu_\(tu)";
+        let wrapper_path = source_path.dir_name().join(".\(wrapper_stem).c");
+        let content = "#define KORAL_CODEGEN_TU \(tu)\n#include \"\(base)\"\n";
+        write_text_file(wrapper_path, content = content) or return;
+        sources.push(
+            GeneratedCCompileSource(wrapper_path.to_string(), wrapper_stem),
+        );
+    };
+    return Result[List[GeneratedCCompileSource]].Ok(sources);
 };
 
 public let run_driver(): Int = {
@@ -615,6 +648,8 @@ private let print_usage(): Void = {
     println("Environment:");
     println("  KORAL_CACHE_DIR       Override the per-user build-object cache root");
     println("  KORAL_DISABLE_CACHE   Set to 1/true to compile without the runtime cache");
+    println("  KORAL_DISABLE_MULTI_TU");
+    println("                        Set to 1/true to compile generated C as one unit");
     println("  KORAL_PROFILE_PHASES  Set to 1/true to print compiler phase timings");
 };
 
@@ -1596,6 +1631,7 @@ private let c_compile_args(
     include_dir: Option[String],
     optimize_args: List[String],
     sdk_path: Option[String],
+    thin_lto: Bool,
 ): List[String] = {
     let mutable args = List[String].new();
     args.push("-c");
@@ -1613,6 +1649,9 @@ private let c_compile_args(
     };
     for opt in optimize_args then {
         args.push(opt);
+    };
+    if thin_lto then {
+        args.push("-flto=thin");
     };
     when sdk_path in {
         .Some(path) then {
@@ -1632,6 +1671,7 @@ private let spawn_c_unit(
     include_dir: Option[String],
     optimize_args: List[String],
     sdk_path: Option[String],
+    thin_lto: Bool,
 ): Result[Process] = {
     return Command.new(clang).args(
         c_compile_args(
@@ -1641,35 +1681,9 @@ private let spawn_c_unit(
             include_dir,
             optimize_args,
             sdk_path,
+            thin_lto,
         ),
     ).with_stdout(IoRedirect.Inherit()).with_stderr(IoRedirect.Inherit()).spawn();
-};
-
-// Compile one C unit to an object file. Uses Inherit stdio (no pipe) to avoid
-// buffer deadlock, mirroring Swift runSubprocess.
-private let compile_c_unit(
-    clang: String,
-    source: String,
-    obj_file: String,
-    std_path: String,
-    include_dir: Option[String],
-    optimize_args: List[String],
-    sdk_path: Option[String],
-): Bool = {
-    let status = Command.new(clang).args(
-        c_compile_args(
-            source,
-            obj_file,
-            std_path,
-            include_dir,
-            optimize_args,
-            sdk_path,
-        ),
-    ).with_stdout(IoRedirect.Inherit()).with_stderr(IoRedirect.Inherit()).run() or let e in {
-        eprintln("clang: failed to run: \(e.message())");
-        return false;
-    };
-    return status.is_success();
 };
 
 // Invoke clang to build an executable from the generated C, the built-in
@@ -1754,28 +1768,50 @@ private let run_clang(
         .None() then {},
     };
 
-    // Stable link order is independent of cache and concurrency. Runtime misses
-    // compile in parallel while the generated C and package-native units compile
-    // synchronously; cache publication happens after all children succeed.
+    // Stable link order is independent of cache and concurrency. Generated C
+    // units, runtime misses and package-native sources compile concurrently;
+    // cache publication happens after all children succeed.
     let out_dir = c_file.to_path().dir_name().to_string();
     let mutable units = List[NativeCompileUnit].new();
     let mutable obj_stems = Dict[String, Int].new();
-
-    let generated_path = c_file.to_path();
-    let generated_base = generated_path.base_name();
-    let generated_ext = generated_path.ext_name();
-    let generated_stem = if generated_ext.is_empty() then generated_base
-    else generated_base.substring(.Until(generated_base.count() - generated_ext.count()));
-    obj_stems.insert(generated_stem, 1);
-    units.push(
-        NativeCompileUnit(
-            c_file,
-            out_dir.to_path().join(generated_stem + ".o").to_string(),
-            Option[String].None(),
-            true,
-            false,
-        ),
+    let generated_sources = generated_c_compile_sources(c_file) or let e in {
+        eprintln("failed to create generated C translation units: \(e.message())");
+        return false;
+    };
+    let use_thin_lto = not host_os().is_windows() and generated_sources.count() > 1 and not contains_string(
+        optimize_args,
+        "-O0",
     );
+    if phase_timing_enabled() then {
+        eprintln("[tu] generated C units=\(generated_sources.count())");
+    };
+    defer {
+        for generated in generated_sources then {
+            if generated.source != c_file and path_exists(generated.source.to_path()) then {
+                when remove_file(generated.source) in {
+                    .Ok(_) then {},
+                    .Error(e) then {
+                        eprintln(
+                            "warning: could not remove generated C wrapper \(generated.source): \(e.message())",
+                        );
+                    },
+                };
+            };
+        };
+    };
+    for generated in generated_sources then {
+        obj_stems.insert(generated.object_stem, 1);
+        units.push(
+            NativeCompileUnit(
+                generated.source,
+                out_dir.to_path().join(generated.object_stem + ".o").to_string(),
+                Option[String].None(),
+                true,
+                false,
+                true,
+            ),
+        );
+    };
 
     let mutable runtime_cache_hits = 0;
     let mutable runtime_cache_misses = 0;
@@ -1829,6 +1865,7 @@ private let run_clang(
                 cache_file,
                 needs_compile,
                 true,
+                false,
             ),
         );
     };
@@ -1848,14 +1885,15 @@ private let run_clang(
                 Option[String].None(),
                 true,
                 false,
+                false,
             ),
         );
     };
 
-    let mutable runtime_processes = List[Process].new();
+    let mutable compile_processes = List[Process].new();
     let mutable compile_ok = true;
     for unit in units then {
-        if not unit.needs_compile or not unit.is_runtime then {
+        if not unit.needs_compile then {
             continue;
         };
         when spawn_c_unit(
@@ -1863,12 +1901,13 @@ private let run_clang(
             unit.source,
             unit.object_file,
             std_path,
-            Option[String].None(),
+            if unit.is_runtime then Option[String].None() else Option[String].Some(out_dir),
             optimize_args,
             sdk_path,
+            use_thin_lto and unit.is_generated,
         ) in {
             .Ok(child) then {
-                runtime_processes.push(child);
+                compile_processes.push(child);
             },
             .Error(e) then {
                 eprintln("clang: failed to run: \(e.message())");
@@ -1877,26 +1916,7 @@ private let run_clang(
             },
         };
     };
-    if compile_ok then {
-        for unit in units then {
-            if not unit.needs_compile or unit.is_runtime then {
-                continue;
-            };
-            if not compile_c_unit(
-                clang,
-                unit.source,
-                unit.object_file,
-                std_path,
-                Option[String].Some(out_dir),
-                optimize_args,
-                sdk_path,
-            ) then {
-                compile_ok = false;
-                break;
-            };
-        };
-    };
-    for child in runtime_processes then {
+    for child in compile_processes then {
         when child.wait() in {
             .Ok(status) then {
                 if not status.is_success() then {
@@ -1939,6 +1959,9 @@ private let run_clang(
     clang_args.push(exe_file);
     for opt in optimize_args then {
         clang_args.push(opt);
+    };
+    if use_thin_lto then {
+        clang_args.push("-flto=thin");
     };
     // Windows defaults the main thread's stack to 1MB (PE header) while
     // macOS/Linux give 8MB: deep-but-legal nesting -- a long `else if` chain

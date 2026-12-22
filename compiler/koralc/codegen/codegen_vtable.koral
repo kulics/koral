@@ -4,7 +4,7 @@
 // - process_vtable_requests：处理所有 vtable 请求，按 (traitName, concreteType) 排序
 // - generate_vtable_struct_definition：为 trait 每个方法生成函数指针字段
 // - generate_wrapper_function：self by value 方法的 wrapper（从 ref.ptr copy 值，调用实际方法，release）
-// - generate_vtable_instance：生成 static const vtable 实例
+// - generate_vtable_instance：生成唯一 external vtable 实例
 // - generate_trait_object_conversion：T ref → TraitRef 零分配转换
 // - generate_trait_method_call：通过 vtable 函数指针动态分发
 // - vtable 命名辅助函数（vtable_struct_name, vtable_instance_name 等）
@@ -1257,7 +1257,7 @@ given CodeGen {
 
     // ── Vtable 实例生成 ───────────────────────────────────────────────────────
 
-    /// 生成 static const vtable 实例
+    /// 生成跨 TU 唯一的 external const vtable 实例
     ///
     /// 对每个方法：
     /// - self by value：使用 wrapper 函数名
@@ -1297,7 +1297,11 @@ given CodeGen {
         );
 
         self.buffer.push_string(
-            "static const struct \(struct_name) \(instance_name) = {\n",
+            "extern const struct \(struct_name) \(instance_name);\n",
+        );
+        self.begin_generated_c_definition_guard(0);
+        self.buffer.push_string(
+            "const struct \(struct_name) \(instance_name) = {\n",
         );
         // 公共前缀：trait object 释放时从这里取具体类型的 drop glue。
         self.buffer.push_string(
@@ -1338,6 +1342,7 @@ given CodeGen {
         };
 
         self.buffer.push_string("};\n");
+        self.end_generated_c_definition_guard();
     };
 
     // ── 获取 trait 的有序方法列表 ─────────────────────────────────────────────
@@ -2316,7 +2321,7 @@ given CodeGen {
     /// 对每个 (concreteType, trait) 组合：
     /// 1. 生成 vtable 结构体定义（每个 trait 只生成一次）
     /// 2. 对每个 self by value 方法生成 wrapper 函数
-    /// 3. 生成 vtable 实例（static const 全局变量）
+    /// 3. 生成唯一 external const vtable 实例
     ///
     /// Requirements: 10.1, 10.2, 10.3, 10.4, 10.5
     public process_vtable_requests(self): Void = {
@@ -2432,6 +2437,7 @@ given CodeGen {
                         );
 
                         // 生成 wrapper 函数（仅对 self by value 方法）
+                        self.begin_generated_c_definition_guard(0);
                         self.generate_wrapper_function(
                             concrete_type,
                             concrete_c_name,
@@ -2440,6 +2446,7 @@ given CodeGen {
                             member,
                             actual_method_def_id,
                         );
+                        self.end_generated_c_definition_guard();
                         self.buffer.push_string("\n");
                     },
                     .None() then {},

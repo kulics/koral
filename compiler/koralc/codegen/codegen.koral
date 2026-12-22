@@ -43,6 +43,8 @@ given TypeDeclaration {
 /// 接收 MIRProgram，遍历其 backend-facing globals/metadata，
 /// 生成等价的 C 语言源代码字符串。
 #let compiler_runtime_abi_version: Int = 9;
+#let generated_c_function_tu_count: Int = 8;
+#let generated_c_multi_tu_threshold: Int = 8_000_000;
 
 public type mutable CodeGen(
     // 输入
@@ -132,6 +134,30 @@ public type mutable CodeGen(
 );
 
 given CodeGen {
+    public generated_c_tu_index(self, symbol: Symbol): Int = {
+        let module_path = self.context.get_module_path(symbol.def_id) or else List[String].new(
+        );
+        let mutable key = module_path.join_to_string(".");
+        if key.is_empty() then {
+            key = self.context.get_source_file(symbol.def_id) or else "root";
+        };
+        let mutable hash: WrappingUInt32 = 2166136261;
+        for byte in key.bytes() then {
+            hash = (hash ^ WrappingUInt32(byte)) * WrappingUInt32(16777619);
+        };
+        return Int(hash % WrappingUInt32(generated_c_function_tu_count)) + 1;
+    };
+
+    begin_generated_c_definition_guard(self, tu: Int): Void = {
+        self.buffer.push_string(
+            "#if !defined(KORAL_CODEGEN_TU) || KORAL_CODEGEN_TU == \(tu)\n",
+        );
+    };
+
+    end_generated_c_definition_guard(self): Void = {
+        self.buffer.push_string("#endif\n");
+    };
+
     // ── 构造函数 ──────────────────────────────────────────────────────────────
 
     /// 构造 CodeGen 实例，初始化所有状态并构建 C 标识符映射

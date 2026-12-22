@@ -7,6 +7,8 @@ import Foundation
 
 public class CodeGen {
   static let runtimeABIVersion = 9
+  static let generatedCFunctionTUCount = 8
+  static let generatedCMultiTUThreshold = 8_000_000
   internal let context: CompilerContext
   var indent: String = ""
   var buffer: String = ""
@@ -203,6 +205,27 @@ public class CodeGen {
 
   func defIdKey(_ defId: DefId) -> UInt64 {
     return defId.id
+  }
+
+  func generatedCTUIndex(for symbol: Symbol) -> Int {
+    let modulePath = context.getModulePath(symbol.defId) ?? []
+    var key = modulePath.joined(separator: ".")
+    if key.isEmpty {
+      key = context.getSourceFile(symbol.defId) ?? "root"
+    }
+    var hash: UInt32 = 0x811c_9dc5
+    for byte in key.utf8 {
+      hash = (hash ^ UInt32(byte)) &* 0x0100_0193
+    }
+    return Int(hash % UInt32(Self.generatedCFunctionTUCount)) + 1
+  }
+
+  func beginGeneratedCDefinitionGuard(_ tu: Int) {
+    buffer += "#if !defined(KORAL_CODEGEN_TU) || KORAL_CODEGEN_TU == \(tu)\n"
+  }
+
+  func endGeneratedCDefinitionGuard() {
+    buffer += "#endif\n"
   }
 
   /// A foreign global is a bare extern: no initializer of ours to run, so its
@@ -1182,7 +1205,11 @@ public class CodeGen {
         let cName = cIdentifier(for: identifier)
         if let initializer {
           // 有初值 = C 变量定义（静态初始化器，cffi-design.md §B）。
+          beginGeneratedCDefinitionGuard(0)
           buffer += "\(cType) \(cName) = \(foreignStaticInitializerText(initializer));\n"
+          buffer += "#else\n"
+          buffer += "extern \(cType) \(cName);\n"
+          endGeneratedCDefinitionGuard()
         } else {
           // Koral 侧的可变性是语言层检查，不进入 C 链接签名：一律裸
           // `extern`。`extern const` 会与运行时的非 const 定义相撞
@@ -1203,17 +1230,29 @@ public class CodeGen {
           switch constant {
           case .string(let value, let strType):
             let initText = stringLiteralStaticInitializer(value, type: strType)
+            beginGeneratedCDefinitionGuard(0)
             buffer += "\(cType) \(cName) = \(initText);\n"
+            buffer += "#else\n"
+            buffer += "extern \(cType) \(cName);\n"
+            endGeneratedCDefinitionGuard()
             emittedStatically = true
           case .integer, .float, .boolean:
+            beginGeneratedCDefinitionGuard(0)
             buffer += "\(cType) \(cName) = \(globalStaticConstantText(constant));\n"
+            buffer += "#else\n"
+            buffer += "extern \(cType) \(cName);\n"
+            endGeneratedCDefinitionGuard()
             emittedStatically = true
           default:
             break
           }
         }
         if !emittedStatically {
+          beginGeneratedCDefinitionGuard(0)
           buffer += "\(cType) \(cName);\n"
+          buffer += "#else\n"
+          buffer += "extern \(cType) \(cName);\n"
+          endGeneratedCDefinitionGuard()
         }
       }
     }
@@ -1238,20 +1277,32 @@ public class CodeGen {
           // statement's critical section all use it. Static zero-init is
           // enough -- owner=0 / recursion=0 is the runtime's fresh lock state
           // (owner records the thread id, 0 = idle), no startup init needed.
+          beginGeneratedCDefinitionGuard(0)
           buffer += "struct __koral_Lock __koral_glock_\(cName);\n"
+          buffer += "#else\n"
+          buffer += "extern struct __koral_Lock __koral_glock_\(cName);\n"
+          endGeneratedCDefinitionGuard()
         }
         if globalInitializerConstant(initializerFunction) != nil {
+          beginGeneratedCDefinitionGuard(0)
           buffer += "uint8_t __koral_gstate_\(cName) = 2;\n"
-          buffer += "\(cType)* __koral_gptr_\(cName)(void) { return &\(cName); }\n"
+          buffer += "#else\n"
+          buffer += "extern uint8_t __koral_gstate_\(cName);\n"
+          endGeneratedCDefinitionGuard()
+          buffer += "static \(cType)* __koral_gptr_\(cName)(void) { return &\(cName); }\n"
         } else {
           globalInitializations.append((cName, initializerFunction))
+          beginGeneratedCDefinitionGuard(0)
           buffer += "uint8_t __koral_gstate_\(cName) = 0;\n"
-          buffer += "\(cType)* __koral_gptr_\(cName)_cold(void);\n"
-          buffer += "\(cType)* __koral_gptr_\(cName)(void) {\n"
+          buffer += "#else\n"
+          buffer += "extern uint8_t __koral_gstate_\(cName);\n"
+          endGeneratedCDefinitionGuard()
+          buffer += "static \(cType)* __koral_gptr_\(cName)_cold(void);\n"
+          buffer += "static \(cType)* __koral_gptr_\(cName)(void) {\n"
           buffer += "    if (__koral_global_state_ready(&__koral_gstate_\(cName))) return &\(cName);\n"
           buffer += "    return __koral_gptr_\(cName)_cold();\n"
           buffer += "}\n"
-          buffer += "KORAL_COLD \(cType)* __koral_gptr_\(cName)_cold(void) {\n"
+          buffer += "static KORAL_COLD \(cType)* __koral_gptr_\(cName)_cold(void) {\n"
           buffer += "    if (__koral_global_init_claim(&__koral_gstate_\(cName))) {\n"
           buffer += "        __koral_global_init_push(\"\(displayName)\");\n"
           buffer += "        \(cName) = \(initName)();\n"
@@ -1276,16 +1327,23 @@ public class CodeGen {
     var functionImplementations: [String] = []
     functionImplementations.reserveCapacity(mirProgram.functions.count)
     for function in mirProgram.functions {
+      let tu = generatedCTUIndex(for: function.identifier)
+      functionImplementations.append(
+        "#if !defined(KORAL_CODEGEN_TU) || KORAL_CODEGEN_TU == \(tu)\n"
+      )
       functionImplementations.append(
         generateMIRGlobalFunction(function.identifier, function.parameters, function)
       )
+      functionImplementations.append("#endif\n")
     }
     buffer += functionImplementations.joined()
     profileCodegenPhase("function-implementations", start: functionImplStart)
 
     let cMainStart = DispatchTime.now()
     if !globalInitializations.isEmpty || userMainFunctionName != nil {
+      beginGeneratedCDefinitionGuard(0)
       generateCMainFunction()
+      endGeneratedCDefinitionGuard()
     }
     profileCodegenPhase("c-main", start: cMainStart)
     profileCodegenPhase("total", start: totalStart)

@@ -21,6 +21,7 @@ public class Driver {
     let cacheURL: URL?
     let needsCompile: Bool
     let isRuntime: Bool
+    let isGenerated: Bool
   }
 
   /// Source manager for error rendering with code snippets
@@ -283,6 +284,33 @@ public class Driver {
       )
       return objectURL
     }
+  }
+
+  private func generatedCCompileSources(
+    cFileURL: URL,
+    baseName: String
+  ) throws -> [(sourceURL: URL, objectStem: String)] {
+    let attributes = try FileManager.default.attributesOfItem(atPath: cFileURL.path)
+    let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
+    guard !envFlag("KORAL_DISABLE_MULTI_TU"),
+          size >= CodeGen.generatedCMultiTUThreshold else {
+      return [(cFileURL, baseName)]
+    }
+
+    var sources: [(URL, String)] = []
+    for tu in 0...(CodeGen.generatedCFunctionTUCount) {
+      let stem = "\(baseName)_tu_\(tu)"
+      let wrapperURL = cFileURL.deletingLastPathComponent()
+        .appendingPathComponent(".\(stem).c")
+      let text = """
+        #define KORAL_CODEGEN_TU \(tu)
+        #include "\(cFileURL.lastPathComponent)"
+
+        """
+      try text.write(to: wrapperURL, atomically: true, encoding: .utf8)
+      sources.append((wrapperURL, stem))
+    }
+    return sources
   }
 
   public func run(args: [String]) {
@@ -1228,22 +1256,49 @@ public class Driver {
       }
     }
 
-    // Stable link order is independent of cache and concurrency. The generated
-    // C is compiled synchronously while runtime misses run in the background;
+    // Stable link order is independent of cache and concurrency. Generated C
+    // units, runtime misses and package C sources all compile concurrently;
     // cache publication happens only after every child has exited successfully.
-    var units: [NativeCompileUnit] = [
+    let generatedSources = try generatedCCompileSources(
+      cFileURL: cFileURL,
+      baseName: baseName
+    )
+    #if os(Windows)
+    let useThinLTO = false
+    #else
+    let useThinLTO = generatedSources.count > 1 && !optimizeArgs.contains("-O0")
+    #endif
+    defer {
+      for source in generatedSources where source.sourceURL != cFileURL {
+        do {
+          try FileManager.default.removeItem(at: source.sourceURL)
+        } catch {
+          writeStderr(
+            "warning: could not remove generated C wrapper \(source.sourceURL.path): \(error.localizedDescription)"
+          )
+        }
+      }
+    }
+    var units = generatedSources.map { source in
       NativeCompileUnit(
-        sourceURL: cFileURL,
-        objectURL: outputDirectory.appendingPathComponent(baseName + ".o"),
+        sourceURL: source.sourceURL,
+        objectURL: outputDirectory.appendingPathComponent(source.objectStem + ".o"),
         cacheURL: nil,
         needsCompile: true,
-        isRuntime: false
-      ),
-    ]
+        isRuntime: false,
+        isGenerated: true
+      )
+    }
+    if phaseTimingEnabled() {
+      writeStderr("[tu] generated C units=\(generatedSources.count)")
+    }
     var runtimeCacheHits = 0
     var runtimeCacheMisses = 0
     let pid = ProcessInfo.processInfo.processIdentifier
-    var objectStems: [String: Int] = [baseName: 1]
+    var objectStems: [String: Int] = [:]
+    for source in generatedSources {
+      objectStems[source.objectStem] = 1
+    }
     for runtimeURL in runtimeURLs {
       let stem = runtimeURL.deletingPathExtension().lastPathComponent
       let count = objectStems[stem, default: 0]
@@ -1264,7 +1319,8 @@ public class Driver {
               objectURL: cacheURL,
               cacheURL: nil,
               needsCompile: false,
-              isRuntime: true
+              isRuntime: true,
+              isGenerated: false
             )
           )
         } else {
@@ -1277,7 +1333,8 @@ public class Driver {
               ),
               cacheURL: cacheURL,
               needsCompile: true,
-              isRuntime: true
+              isRuntime: true,
+              isGenerated: false
             )
           )
         }
@@ -1288,7 +1345,8 @@ public class Driver {
             objectURL: localObjectURL,
             cacheURL: nil,
             needsCompile: true,
-            isRuntime: true
+            isRuntime: true,
+            isGenerated: false
           )
         )
       }
@@ -1305,7 +1363,8 @@ public class Driver {
           objectURL: outputDirectory.appendingPathComponent(uniqueStem + ".o"),
           cacheURL: nil,
           needsCompile: true,
-          isRuntime: false
+          isRuntime: false,
+          isGenerated: false
         )
       )
     }
@@ -1324,6 +1383,9 @@ public class Driver {
       // (foreign declarations of C-library builtins) is silenced at its own
       // emission site with a scoped pragma.
       args.append(contentsOf: optimizeArgs)
+      if unit.isGenerated && useThinLTO {
+        args.append("-flto=thin")
+      }
       #if os(macOS)
       if let sdkPath {
         args.append(contentsOf: ["-isysroot", sdkPath])
@@ -1332,41 +1394,21 @@ public class Driver {
       return args
     }
 
-    var runtimeProcesses: [Process] = []
+    var compileProcesses: [Process] = []
     var compilationError: Error?
-    for unit in units where unit.needsCompile && unit.isRuntime {
+    for unit in units where unit.needsCompile {
       do {
         let process = try startSubprocess(
           executable: clangPath,
           args: compileArguments(for: unit)
         )
-        runtimeProcesses.append(process)
+        compileProcesses.append(process)
       } catch {
         compilationError = error
         break
       }
     }
-    if compilationError == nil {
-      for unit in units where unit.needsCompile && !unit.isRuntime {
-        do {
-          if try runSubprocess(
-            executable: clangPath,
-            args: compileArguments(for: unit)
-          ) != 0 {
-            compilationError = NSError(
-              domain: "Driver",
-              code: 1,
-              userInfo: [NSLocalizedDescriptionKey: "clang compilation failed"]
-            )
-            break
-          }
-        } catch {
-          compilationError = error
-          break
-        }
-      }
-    }
-    for process in runtimeProcesses {
+    for process in compileProcesses {
       process.waitUntilExit()
       if subprocessExitStatus(process) != 0 && compilationError == nil {
         compilationError = NSError(
@@ -1397,6 +1439,9 @@ public class Driver {
     clangArgs.append("-o")
     clangArgs.append(exeURL.path)
     clangArgs.append(contentsOf: optimizeArgs)
+    if useThinLTO {
+      clangArgs.append("-flto=thin")
+    }
     // Windows defaults the main thread's stack to 1MB (PE header) while
     // macOS/Linux give 8MB: deep-but-legal nesting -- a long `else if` chain
     // in the source being compiled, say -- overflows the compiler on Windows
@@ -1972,6 +2017,8 @@ public class Driver {
       Environment:
         KORAL_CACHE_DIR       Override the per-user build-object cache root
         KORAL_DISABLE_CACHE   Set to 1/true to compile without the runtime cache
+        KORAL_DISABLE_MULTI_TU
+                               Set to 1/true to compile generated C as one unit
         KORAL_PROFILE_PHASES  Set to 1/true to print compiler phase timings
       """
     )

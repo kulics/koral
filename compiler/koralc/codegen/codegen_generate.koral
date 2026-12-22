@@ -1081,7 +1081,11 @@ given CodeGen {
                         .Some(init) then {
                             // 有初值 = C 变量定义（静态初始化器）。
                             let text = self.foreign_static_initializer_text(init);
+                            self.begin_generated_c_definition_guard(0);
                             self.buffer.push_string("\(c_type) \(name) = \(text);\n");
+                            self.buffer.push_string("#else\n");
+                            self.buffer.push_string("extern \(c_type) \(name);\n");
+                            self.end_generated_c_definition_guard();
                         },
                         .None() then {
                             // Koral 侧的可变性是语言层检查，不进入 C 链接
@@ -1098,7 +1102,7 @@ given CodeGen {
                     // initialized: the C storage carries the value from
                     // process start (see `global_initializer_constant` for
                     // the fail-safe shape test).
-                    let emitted_statically = when self.global_initializer_constant(
+                    let static_initializer = when self.global_initializer_constant(
                         initializer_function,
                     ) in {
                         .Some(constant) then when constant in {
@@ -1107,25 +1111,30 @@ given CodeGen {
                                     value,
                                     str_type,
                                 );
-                                self.buffer.push_string(
-                                    "\(c_type) \(c_name) = \(init_text);\n",
-                                );
-                                true
+                                Option[String].Some(init_text)
                             },
                             .Integer(_, _) or .Float(_, _) or .Boolean(_) then {
                                 let text = self.global_static_constant_text(constant);
-                                self.buffer.push_string(
-                                    "\(c_type) \(c_name) = \(text);\n",
-                                );
-                                true
+                                Option[String].Some(text)
                             },
-                            _ then false,
+                            _ then Option[String].None(),
                         },
-                        .None() then false,
+                        .None() then Option[String].None(),
                     };
-                    if not emitted_statically then {
+                    self.begin_generated_c_definition_guard(0);
+                    when static_initializer in {
+                        .Some(initializer) then {
+                            self.buffer.push_string(
+                                "\(c_type) \(c_name) = \(initializer);\n",
+                            );
+                        },
+                        .None() then {
                         self.buffer.push_string("\(c_type) \(c_name);\n");
+                        },
                     };
+                    self.buffer.push_string("#else\n");
+                    self.buffer.push_string("extern \(c_type) \(c_name);\n");
+                    self.end_generated_c_definition_guard();
                 },
                 _ then {},
             };
@@ -1151,26 +1160,44 @@ given CodeGen {
                         // §对象锁语义）：读写与赋值整句临界区都用它。静态零
                         // 初始化即可——owner=0 / recursion=0 就是 runtime 的新鲜
                         // 锁状态（owner 记线程 id，0 表空闲），无需启动期 init。
+                        self.begin_generated_c_definition_guard(0);
                         self.buffer.push_string(
                             "struct __koral_Lock __koral_glock_\(c_name);\n",
                         );
+                        self.buffer.push_string("#else\n");
+                        self.buffer.push_string(
+                            "extern struct __koral_Lock __koral_glock_\(c_name);\n",
+                        );
+                        self.end_generated_c_definition_guard();
                     };
                     if self.global_initializer_constant(initializer_function) is .Some(_) then {
+                        self.begin_generated_c_definition_guard(0);
                         self.buffer.push_string(
                             "uint8_t __koral_gstate_\(c_name) = 2;\n",
                         );
+                        self.buffer.push_string("#else\n");
                         self.buffer.push_string(
-                            "\(c_type)* __koral_gptr_\(c_name)(void) { return &\(c_name); }\n",
+                            "extern uint8_t __koral_gstate_\(c_name);\n",
+                        );
+                        self.end_generated_c_definition_guard();
+                        self.buffer.push_string(
+                            "static \(c_type)* __koral_gptr_\(c_name)(void) { return &\(c_name); }\n",
                         );
                     } else {
+                        self.begin_generated_c_definition_guard(0);
                         self.buffer.push_string(
                             "uint8_t __koral_gstate_\(c_name) = 0;\n",
                         );
+                        self.buffer.push_string("#else\n");
                         self.buffer.push_string(
-                            "\(c_type)* __koral_gptr_\(c_name)_cold(void);\n",
+                            "extern uint8_t __koral_gstate_\(c_name);\n",
+                        );
+                        self.end_generated_c_definition_guard();
+                        self.buffer.push_string(
+                            "static \(c_type)* __koral_gptr_\(c_name)_cold(void);\n",
                         );
                         self.buffer.push_string(
-                            "\(c_type)* __koral_gptr_\(c_name)(void) {\n",
+                            "static \(c_type)* __koral_gptr_\(c_name)(void) {\n",
                         );
                         self.buffer.push_string(
                             "    if (__koral_global_state_ready(&__koral_gstate_\(c_name))) return &\(c_name);\n",
@@ -1180,7 +1207,7 @@ given CodeGen {
                         );
                         self.buffer.push_string("}\n");
                         self.buffer.push_string(
-                            "KORAL_COLD \(c_type)* __koral_gptr_\(c_name)_cold(void) {\n",
+                            "static KORAL_COLD \(c_type)* __koral_gptr_\(c_name)_cold(void) {\n",
                         );
                         self.buffer.push_string(
                             "    if (__koral_global_init_claim(&__koral_gstate_\(c_name))) {\n",
@@ -1242,7 +1269,11 @@ given CodeGen {
                     ),
                 );
             };
+            self.begin_generated_c_definition_guard(
+                self.generated_c_tu_index(function.identifier),
+            );
             self.emit_mir_global_function(function);
+            self.end_generated_c_definition_guard();
         };
     };
 
@@ -1316,6 +1347,7 @@ given CodeGen {
             return;
         };
 
+        self.begin_generated_c_definition_guard(0);
         // The body (global initializers + the user's main) runs on a policy
         // stack: `__koral_run_main` executes it in place when the process
         // stack already meets the 8MB policy, and hops it to a fresh
@@ -1371,6 +1403,7 @@ given CodeGen {
         );
         self.indent = StringBuilder.new();
         self.buffer.push_string("}\n");
+        self.end_generated_c_definition_guard();
     };
 
     has_mir_global_initializers(self): Bool = {

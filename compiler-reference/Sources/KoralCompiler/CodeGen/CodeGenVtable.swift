@@ -110,7 +110,7 @@ extension CodeGen {
   /// For each (concreteType, trait) combination in MIR trait-vtable globals:
   /// 1. Generates the vtable struct definition (once per trait)
   /// 2. For each self-by-value method, generates a wrapper function
-  /// 3. Generates the vtable instance (static const global)
+  /// 3. Generates one external const vtable instance
   ///
   /// This method should be called from `generateProgram()` after function declarations
   /// but before function implementations, so that wrapper functions and vtable instances
@@ -195,8 +195,10 @@ extension CodeGen {
           method: method,
           actualMethodCName: actualCName
         ) {
+          beginGeneratedCDefinitionGuard(0)
           buffer += wrapperCode
           buffer += "\n"
+          endGeneratedCDefinitionGuard()
         }
       }
 
@@ -655,7 +657,9 @@ extension CodeGen {
 
     let vtableStructName = vtableStructCIdentifier(traitName: traitName, traitDefId: traitDefId, traitTypeArgs: traitTypeArgs)
 
-    var code = "static const struct \(vtableStructName) \(instanceName) = {\n"
+    var code = "extern const struct \(vtableStructName) \(instanceName);\n"
+    code += "#if !defined(KORAL_CODEGEN_TU) || KORAL_CODEGEN_TU == 0\n"
+    code += "const struct \(vtableStructName) \(instanceName) = {\n"
     // 公共前缀：trait object 释放时从这里取具体类型的 drop glue。
     code += "    ._Base = { \(dropFunctionPointer(for: concreteType)) },\n"
 
@@ -685,6 +689,7 @@ extension CodeGen {
     }
     
     code += "};\n"
+    code += "#endif\n"
     return code
   }
 }

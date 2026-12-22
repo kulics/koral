@@ -29,6 +29,11 @@ optimization flags. Runtime cache misses compile in parallel. The seed and self-
 share the default per-user cache; set `KORAL_CACHE_DIR` to relocate it or
 `KORAL_DISABLE_CACHE=1` for a cache-free diagnostic build.
 
+Large generated C units are split into stable module-hash translation units and compiled in
+parallel. POSIX optimized builds link those units with ThinLTO so cross-TU inlining is retained;
+small programs stay in one translation unit. Set `KORAL_DISABLE_MULTI_TU=1` to force the single-unit
+path while diagnosing a C compiler or linker issue.
+
 See [`../docs/implementation/bootstrap-productization.md`](../docs/implementation/bootstrap-productization.md)
 for the stage0 manifest, release, compatibility and deletion gates. Until the bridge release is
 published, the commands below remain the supported path.
