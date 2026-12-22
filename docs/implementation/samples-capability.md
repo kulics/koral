@@ -1,9 +1,11 @@
 # samples 能力验证 —— 判据、缺口与被否的下沉
 
-> **状态**：`cat`、`sha256sum`、`expr-eval`、`grep`、`grep-j` 已落地；`http` 未开工。
+> **状态**：`cat`、`sha256sum`、`expr-eval`、`grep`、`grep-j` 已落地；独立 `http`
+> sample 尚未添加。
 > 五个样例都有独立清单、构建目标与 `koral test` 验收。
 > `grep` 的 stdin/stdout 流句柄与 `grep-j` 的 sendable 并发面均已落地并入 std；
-> 当前未决只剩 `http` 样本与 grep-j 有序收口是否迁移到 `TaskPool`。
+> `std/http`、`std/tls`、`std/mime` 与 `std/websocket` 的实现和测试已经存在；未决
+> 只剩 `http` integration sample 的程序形态，以及 grep-j 有序收口是否迁移到 `TaskPool`。
 > 本文记**当前**的判据与裁定。
 
 ## 为什么用样本
@@ -56,7 +58,7 @@
 | 缺口 | 影响 |
 |---|---|
 | **任务生命周期已补齐** | Thread[T] 直接重放单任务终值；run_task_scope 提供词法 child 收口，channel 仍承接事件流 |
-| **应用网络协议缺失** | socket 层与 group poller 已具备，HTTP/TLS/MIME 仍需单独实现 |
+| **应用网络 sample 尚未添加** | `net`、`http`、`tls`、`mime`、`websocket` 能力已在 std；sample 还需把它们与取消、虚拟线程和流式输入组合起来 |
 
 ## 各样本要点与坑
 
@@ -123,11 +125,12 @@ ERE 匹配 + stdin / 文件行流 + 多文件前缀。黄金参照是 **`grep -E
 多模块 REPL，覆盖词法分析、递归下降、AST 和求值环境。`test/expr_eval_test.koral`
 以真实进程方式验证表达式结果与退出握手；仍保留扁平多模块源码布局。
 
-### `http`（未开工）
+### `http`（独立 sample 尚未添加）
 
 网络 + 并发整合（`net` / `async` / `sync` 三个面在样本里的第一次合流）。
 阻塞式 socket 调用由现有虚拟线程挂起，Linux/macOS/Windows 的组内 poller 处理
-epoll/kqueue/IOCP；当前缺口是 HTTP/TLS、取消与流式协议，不是 poll/reactor。
+epoll/kqueue/IOCP。HTTP/TLS/MIME/WebSocket、取消与流式协议能力已经落在 std；
+当前缺口只是用一个端到端 sample 展示并 pin 它们如何组合，不是缺少协议实现。
 
 ## 基名策略：有意不合并
 

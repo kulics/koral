@@ -19,6 +19,16 @@ At repository root:
   `api/` (generated std API), `design/` (design decisions), `implementation/` (this guide + records).
   Start at `docs/README.md`.
 
+### Native prerequisites
+
+- Building the bridge compiler still needs Swift, `clang`, Git, and the platform C runtime
+  toolchain.
+- On Linux, importing `std/url` links the runtime soname `libidn2.so.0` explicitly. Installing a
+  distribution's `libidn2` development package is not required: the Koral C shim carries its
+  small stable ABI declaration and contains no `idn2.h` dependency.
+- Linux `std/tls` needs OpenSSL headers plus linker/runtime libraries (`libssl` and `libcrypto`,
+  typically `libssl-dev`); macOS and Windows use their platform-native TLS stacks.
+
 ### Compiler roles
 
 There are two compiler implementations and they are not equal.

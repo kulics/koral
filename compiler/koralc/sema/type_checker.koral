@@ -2066,6 +2066,50 @@ given TypeChecker {
                         _ then {},
                     };
                 };
+                when normalized_right in {
+                    .GenericStruct(other_template_def_id, other_args) then {
+                        if template_def_id == other_template_def_id and args.count() == other_args.count() then {
+                            let mutable same = true;
+                            for pair in args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                                other_args,
+                            ) then {
+                                if not self.same_expr_type(pair.first, pair.second) then {
+                                    same = false;
+                                };
+                            };
+                            if same then {
+                                return self.sendable_slots_compatible(
+                                    normalized_left,
+                                    normalized_right,
+                                );
+                            };
+                        };
+                    },
+                    _ then {},
+                };
+            },
+            .GenericEnum(template_def_id, args) then {
+                when normalized_right in {
+                    .GenericEnum(other_template_def_id, other_args) then {
+                        if template_def_id == other_template_def_id and args.count() == other_args.count() then {
+                            let mutable same = true;
+                            for pair in args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                                other_args,
+                            ) then {
+                                if not self.same_expr_type(pair.first, pair.second) then {
+                                    same = false;
+                                };
+                            };
+                            if same then {
+                                return self.sendable_slots_compatible(
+                                    normalized_left,
+                                    normalized_right,
+                                );
+                            };
+                        };
+                    },
+                    _ then {},
+                };
             },
             _ then {},
         };
@@ -2485,6 +2529,12 @@ given TypeChecker {
             .MutableReferenceType(inner) then Type.MutableReferenceType(
                 self.canonicalize_alias_type(inner),
             ),
+            .BorrowedReferenceType(inner) then Type.BorrowedReferenceType(
+                self.canonicalize_alias_type(inner),
+            ),
+            .MutableBorrowedReferenceType(inner) then Type.MutableBorrowedReferenceType(
+                self.canonicalize_alias_type(inner),
+            ),
             .PointerType(inner) then Type.PointerType(
                 self.canonicalize_alias_type(inner),
             ),
@@ -2497,6 +2547,25 @@ given TypeChecker {
             .MutableWeakReferenceType(inner) then Type.MutableWeakReferenceType(
                 self.canonicalize_alias_type(inner),
             ),
+            .GenericStruct(template_def_id, args) then {
+                let mutable resolved_args = List[Type].new();
+                for arg in args then {
+                    resolved_args.push(self.canonicalize_alias_type(arg));
+                };
+                if self.is_std_type(Type.StructureType(template_def_id), "Weak")
+                    and resolved_args.count() == 1 then {
+                    Type.WeakReferenceType(resolved_args[0])
+                } else {
+                    Type.GenericStruct(template_def_id, resolved_args)
+                }
+            },
+            .GenericEnum(template_def_id, args) then {
+                let mutable resolved_args = List[Type].new();
+                for arg in args then {
+                    resolved_args.push(self.canonicalize_alias_type(arg));
+                };
+                Type.GenericEnum(template_def_id, resolved_args)
+            },
             .FunctionType(fn_params, return_type, _) then {
                 let param_types = param_entry_types(fn_params);
                 let mutable resolved_params = List[Type].new();

@@ -387,6 +387,15 @@ def main() -> None:
             if os_name == "windows"
             else f'"./bin/{binary_name}" --version'
         )
+        platform_dependencies = {
+            "linux": (
+                " On Linux, `std/url` requires the runtime soname `libidn2.so.0`; "
+                "`std/tls` requires OpenSSL headers plus `libssl` and `libcrypto`. "
+                "`idn2.h` and an unversioned libidn2 linker symlink are not required."
+            ),
+            "macos": "",
+            "windows": "",
+        }[os_name]
         (package / "INSTALL.md").write_text(
             f"# Koral {version} ({target})\n\n"
             "Unpack this directory and invoke the bundled compiler from its root:\n\n"
@@ -396,8 +405,9 @@ def main() -> None:
             "The compiler resolves `std/` and the C runtime from this package. Ordinary "
             "installed use should not point those resources at a source checkout. Use "
             "`--std-config` only when an alternate standard library is intentional.\n\n"
-            "A system C compiler is required. Verify the Release archive against the "
-            "published checksum before installing it.\n",
+            "A system C compiler is required."
+            f"{platform_dependencies} Verify the Release archive against the published "
+            "checksum before installing it.\n",
             encoding="utf-8",
         )
 

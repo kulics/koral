@@ -1,0 +1,42 @@
+// EXPECT: PASS
+// A generic container must recursively compare a Weak spelling from a field
+// against the same handle stored as Option[Weak[Node]] by the value side.
+
+type mutable Node(mutable next: Option[Weak[Node]]);
+
+private let make_dead_link(): Option[Weak[Node]] = {
+    let target = Node(Option[Weak[Node]].None());
+    let holder = Node(Option[Weak[Node]].Some(Weak[Node].downgrade(target)));
+    return holder.next;
+};
+
+public let main(): Int = {
+    let target = Node(Option[Weak[Node]].None());
+    let holder = Node(Option[Weak[Node]].Some(Weak[Node].downgrade(target)));
+    when holder.next in {
+        .Some(link) then {
+            if link.upgrade().is_none() then {
+                eprintln("FAIL: live weak link did not upgrade");
+                return 1;
+            };
+        },
+        .None() then {
+            eprintln("FAIL: weak link was lost");
+            return 1;
+        },
+    };
+    when make_dead_link() in {
+        .Some(link) then {
+            if link.upgrade().is_some() then {
+                eprintln("FAIL: dead weak link retained its target");
+                return 1;
+            };
+        },
+        .None() then {
+            eprintln("FAIL: dead weak link wrapper was lost");
+            return 1;
+        },
+    };
+    println("PASS");
+    return 0;
+};

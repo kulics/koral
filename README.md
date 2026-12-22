@@ -86,6 +86,11 @@ let main(): Void = {
 ## Getting started
 
 Prerequisites: a Swift toolchain (to build the bootstrap compiler), `clang`, and Git.
+On Linux, programs importing `std/url` need the `libidn2` runtime soname
+(`libidn2.so.0`) at link/runtime time; the C shim no longer requires `idn2.h`
+or the distribution's development package. Programs importing `std/tls` need
+OpenSSL's development headers plus linker/runtime libraries (`libssl` and
+`libcrypto`, typically the distribution's `libssl-dev` package).
 
 > This is the current bridge bootstrap. `compiler/` already reaches a self-hosting fixed point;
 > the remaining step is to publish and pin a Koral stage0 release, then remove the Swift

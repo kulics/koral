@@ -1,7 +1,48 @@
-#include <idn2.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+/*
+ * The Koral Linux shim intentionally carries only the stable libidn2 ABI
+ * surface it uses. This keeps URL consumers dependent on the runtime soname
+ * (libidn2.so.0), not the distribution's -dev header package.
+ */
+enum {
+    IDN2_OK = 0,
+    IDN2_ENCODING_ERROR = -200,
+    IDN2_PUNYCODE_BAD_INPUT = -202,
+    IDN2_PUNYCODE_BIG_OUTPUT = -203,
+    IDN2_PUNYCODE_OVERFLOW = -204,
+    IDN2_TOO_BIG_DOMAIN = -205,
+    IDN2_TOO_BIG_LABEL = -206,
+    IDN2_INVALID_ALABEL = -207,
+    IDN2_UALABEL_MISMATCH = -208,
+    IDN2_NOT_NFC = -300,
+    IDN2_2HYPHEN = -301,
+    IDN2_HYPHEN_STARTEND = -302,
+    IDN2_LEADING_COMBINING = -303,
+    IDN2_DISALLOWED = -304,
+    IDN2_CONTEXTJ = -305,
+    IDN2_CONTEXTJ_NO_RULE = -306,
+    IDN2_CONTEXTO = -307,
+    IDN2_CONTEXTO_NO_RULE = -308,
+    IDN2_UNASSIGNED = -309,
+    IDN2_BIDI = -310,
+    IDN2_INVALID_TRANSITIONAL = -312,
+    IDN2_INVALID_NONTRANSITIONAL = -313,
+    IDN2_ALABEL_ROUNDTRIP_FAILED = -314
+};
+
+enum {
+    IDN2_NFC_INPUT = 1,
+    IDN2_ALABEL_ROUNDTRIP = 2,
+    IDN2_NONTRANSITIONAL = 8,
+    IDN2_USE_STD3_ASCII_RULES = 32
+};
+
+extern int idn2_lookup_u8(const uint8_t *src, uint8_t **lookupname, int flags);
+extern int idn2_to_unicode_8z8z(const char *input, char **output, int flags);
+extern void idn2_free(void *ptr);
 
 enum {
     KORAL_IDNA_OK = 0,
@@ -71,6 +112,9 @@ static int convert_idn2(
 
     *output = NULL;
     *output_length = 0;
+    if (input_length == 0) {
+        return KORAL_IDNA_EMPTY_LABEL;
+    }
     text = (uint8_t *)malloc(input_length + 1);
     if (text == NULL) {
         return KORAL_IDNA_BACKEND_FAILURE;
