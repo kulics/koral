@@ -2,6 +2,8 @@
 #define KORAL_RUNTIME_H
 
 // v9: non-atomic RC family and the codegen guarded-destruction entry point.
+// Every generated translation unit checks this value against the compiler's
+// expected version before C compilation can proceed.
 #define KORAL_RUNTIME_ABI_VERSION 9
 
 #include <stdatomic.h>

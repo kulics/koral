@@ -733,6 +733,12 @@ public class CodeGen {
       #include <stdlib.h>
       #include <string.h>
       #include "koral_runtime.h"
+      #define KORAL_COMPILER_RUNTIME_ABI_VERSION 9
+      #ifndef KORAL_RUNTIME_ABI_VERSION
+      #error "koral_runtime.h is missing KORAL_RUNTIME_ABI_VERSION"
+      #elif KORAL_RUNTIME_ABI_VERSION != KORAL_COMPILER_RUNTIME_ABI_VERSION
+      #error "Koral compiler/runtime ABI version mismatch"
+      #endif
 
       """
 
