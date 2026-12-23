@@ -33,6 +33,7 @@ public class CodeGen {
   private var foreignTypeDefIds: Set<UInt64> = []
   private var cTypeNameCache: [Type: String] = [:]
   private var needsDropCache: [Type: Bool] = [:]
+  private var managedNominalLayoutCache: [Type: Bool] = [:]
   private var callableNameByDefId: [UInt64: String] = [:]
   private var callParametersByDefId: [UInt64: [Parameter]] = [:]
   private var callParametersByQualifiedName: [String: [Parameter]] = [:]
@@ -752,12 +753,18 @@ public class CodeGen {
   }
 
   func usesManagedNominalRepresentation(_ type: Type) -> Bool {
+    if let cached = managedNominalLayoutCache[type] {
+      return cached
+    }
+    let managed: Bool
     switch type {
     case .structure, .`enum`, .genericStruct, .genericEnum:
-      return context.nominalLayoutKind(for: type) == .managed
+      managed = context.nominalLayoutKind(for: type) == .managed
     default:
-      return false
+      managed = false
     }
+    managedNominalLayoutCache[type] = managed
+    return managed
   }
 
   func managedPayloadTypeName(for type: Type) -> String {

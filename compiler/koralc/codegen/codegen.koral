@@ -84,6 +84,7 @@ public type mutable CodeGen(
     // 预热后的类型名缓存，降低 codegen 热路径中的字符串构造成本
     protected mutable c_type_name_cache: Dict[String, String],
     protected mutable needs_drop_cache: Dict[Type, Bool],
+    protected mutable managed_nominal_layout_cache: Dict[Type, Bool],
 
     // 预热后的 callable 名缓存，降低 MIR emit 热路径中的方法名拼接成本
     protected mutable callable_c_name_cache: Dict[UInt, String],
@@ -212,6 +213,8 @@ given CodeGen {
             // c_type_name_cache
             Dict[String, String].new(),
             // needs_drop_cache
+            Dict[Type, Bool].new(),
+            // managed_nominal_layout_cache
             Dict[Type, Bool].new(),
             // callable_c_name_cache
             Dict[UInt, String].new(),
@@ -2172,10 +2175,16 @@ given CodeGen {
     };
 
     uses_managed_nominal_representation(self, t: Type): Bool = {
-        return when t in {
+        when self.managed_nominal_layout_cache.get(t) in {
+            .Some(managed) then return managed,
+            .None() then {},
+        };
+        let managed = when t in {
             .StructureType(_) or .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then self.context.nominal_layout_kind_for_type(t) is .Managed(),
             _ then false,
         };
+        self.managed_nominal_layout_cache.insert(t, managed);
+        return managed;
     };
 
     nominal_type_c_name(self, t: Type): String = {
