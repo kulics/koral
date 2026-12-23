@@ -250,17 +250,17 @@ int32_t __koral_strong_count(uint8_t* payload) {
                                 memory_order_relaxed);
 }
 
-void __koral_block_transient_enter(uint8_t* payload) {
+void __koral_block_transient_enter(intptr_t* payload) {
     uintptr_t* fields = (uintptr_t*)payload;
     fields[2] += 1;
 }
 
-void __koral_block_transient_leave(uint8_t* payload) {
+void __koral_block_transient_leave(intptr_t* payload) {
     uintptr_t* fields = (uintptr_t*)payload;
     fields[2] -= 1;
 }
 
-int32_t __koral_block_transient_depth(uint8_t* payload) {
+int32_t __koral_block_transient_depth(intptr_t* payload) {
     return ((uintptr_t*)payload)[2] == 0 ? 0 : 1;
 }
 

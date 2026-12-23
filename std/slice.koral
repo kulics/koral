@@ -33,9 +33,9 @@ protected let intrinsic empty_block[T: Any](): Block[T];
 /// `__koral_strong_count`) for the `borrow_slice` escape check. The argument is
 /// the block payload (&len).
 private let unsafe foreign __koral_strong_count(payload: *UInt8): Int32;
-private let unsafe foreign __koral_block_transient_enter(payload: *UInt8): Void;
-private let unsafe foreign __koral_block_transient_leave(payload: *UInt8): Void;
-private let unsafe foreign __koral_block_transient_depth(payload: *UInt8): Int32;
+private let unsafe foreign __koral_block_transient_enter(payload: *Int): Void;
+private let unsafe foreign __koral_block_transient_leave(payload: *Int): Void;
+private let unsafe foreign __koral_block_transient_depth(payload: *Int): Int32;
 
 /// The block's strong reference count (the borrow escape-check contract in
 /// slice-design).
@@ -46,7 +46,7 @@ protected let block_strong_count[T: Any](block: Block[T]): Int = unsafe {
 /// Check a block's transient depth without copying its managed handle. This
 /// is the borrowed shape used by hot container accessors.
 protected let unsafe block_check_readable(
-    payload: *UInt8,
+    payload: *Int,
     operation: String,
 ): Void = unsafe {
     if __koral_block_transient_depth(payload) != Int32(0) then {
@@ -63,15 +63,15 @@ given[T: Any] Block[T] {
     };
 
     protected enter_transient(self): Void = unsafe {
-        __koral_block_transient_enter(&self.len as *UInt8);
+        __koral_block_transient_enter(&self.len);
     };
 
     protected leave_transient(self): Void = unsafe {
-        __koral_block_transient_leave(&self.len as *UInt8);
+        __koral_block_transient_leave(&self.len);
     };
 
     protected check_readable(self, operation: String): Void = unsafe {
-        block_check_readable(&self.len as *UInt8, operation);
+        block_check_readable(&self.len, operation);
     };
 };
 
@@ -151,7 +151,7 @@ given[T: Any] Slice[T] {
     /// Window base address (for std's internal pipeline: io syscalls need a raw
     /// pointer).
     protected unsafe borrow_ptr(self): *T = unsafe {
-        self.block.check_readable("slice borrow_ptr");
+        block_check_readable(&self.block.len, "slice borrow_ptr");
         return self.block.borrow_ptr() + self.off;
     };
 
@@ -165,7 +165,9 @@ given[T: Any] Slice[T] {
 
     /// The element at `index`, or `None` when out of bounds.
     public get(self, index: Int): Option[T] = {
-        self.block.check_readable("slice get");
+        unsafe {
+            block_check_readable(&self.block.len, "slice get");
+        };
         if index < 0 or index >= self.len then {
             return Option[T].None();
         };
@@ -208,7 +210,9 @@ given[T: Any] Slice[T] {
     /// Read side of the built-in subscript `s[i]`: copy the value (retaining
     /// form). Out-of-bounds access panics.
     private __index_get(self, key: Int): T = {
-        self.block.check_readable("slice subscript get");
+        unsafe {
+            block_check_readable(&self.block.len, "slice subscript get");
+        };
         if key < 0 or key >= self.len then {
             panic_slice_index(key, self.len);
         };
@@ -366,7 +370,12 @@ given[T: Any] MutSlice[T] {
 
     /// The element at `index`, or `None` when out of bounds.
     public get(self, index: Int): Option[T] = {
-        self.block.check_readable("mutable slice get");
+        unsafe {
+            block_check_readable(
+                &self.block.len,
+                "mutable slice get",
+            );
+        };
         if index < 0 or index >= self.len then {
             return Option[T].None();
         };
@@ -387,7 +396,12 @@ given[T: Any] MutSlice[T] {
     /// Read side of the built-in subscript `s[i]`: copy the value (retaining
     /// form). Out-of-bounds access panics.
     private __index_get(self, key: Int): T = {
-        self.block.check_readable("mutable slice subscript get");
+        unsafe {
+            block_check_readable(
+                &self.block.len,
+                "mutable slice subscript get",
+            );
+        };
         if key < 0 or key >= self.len then {
             panic_slice_index(key, self.len);
         };
@@ -473,12 +487,17 @@ given[T: Any] SliceIterator[T]: Iterator[T] {
 
     /// Return the next element, or `None` once the cursor has walked the window.
     public next(self): Option[T] = {
-        self.source.block.check_readable("slice iterator next");
+        unsafe {
+            block_check_readable(
+                &self.source.block.len,
+                "slice iterator next",
+            );
+        };
         if self.index >= self.source.len then {
             return Option[T].None();
         };
         let value = unsafe { self.source.block.borrow_ptr()[self.source.off + self.index] };
-        self.index = self.index + 1;
+        self.index = Int(WrappingInt(self.index) + WrappingInt(1));
         return Option[T].Some(value);
     };
 };

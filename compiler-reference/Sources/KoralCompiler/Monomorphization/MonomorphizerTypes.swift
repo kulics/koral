@@ -53,6 +53,10 @@ extension Monomorphizer {
     ///   - args: The concrete type arguments
     /// - Returns: The instantiated concrete type
     internal func instantiateStruct(template: GenericStructTemplate, args: [Type]) throws -> Type {
+        if context.isStdNominal(template.defId, context.stdWeakTemplateDefId),
+           args.count == 1 {
+            return .weakReference(inner: args[0])
+        }
         // 同步入口闸（见 guardInstantiationGrowth）：无穷类型链在此拦住。
         // 位置与 koralc 的 instantiate_struct_impl 一致（先于 arity 检查）。
         try guardInstantiationGrowth(args)

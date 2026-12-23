@@ -880,9 +880,12 @@ let canonical_type_for_generic_binding(mono: Monomorphizer, t: Type): Type = {
                             // to a template spelling; that spelling is matched to its
                             // declaration once here. No later comparison reads it.
                             Option[Type].Some(
-                                Type.GenericStruct(
+                                canonical_type_for_generic_binding(
+                                    mono,
+                                    Type.GenericStruct(
                                     generic_struct_def_id(mono, info.base_name),
                                     canonical_args,
+                                ),
                                 ),
                             )
                         },
@@ -1005,7 +1008,12 @@ let canonical_type_for_generic_binding(mono: Monomorphizer, t: Type): Type = {
             for arg in args then {
                 new_args.push(canonical_type_for_generic_binding(mono, arg));
             };
-            Type.GenericStruct(template_def_id, new_args)
+            let std_weak = mono.storage.context.std_type_def_id("Weak") or else def_id_invalid();
+            if std_weak.is_valid() and template_def_id == std_weak and new_args.count() == 1 then {
+                Type.WeakReferenceType(new_args[0])
+            } else {
+                Type.GenericStruct(template_def_id, new_args)
+            }
         },
         .GenericEnum(template_def_id, args) then {
             let mutable new_args = List[Type].new();

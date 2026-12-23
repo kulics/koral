@@ -333,12 +333,14 @@ let borrowed_is_atomic_builtin_c_name(name: String): Bool = {
     };
 };
 
-/// Def ids of the atomic builtins in this program: foreign declarations whose
+/// Def ids of address-only builtins in this program: atomic foreign declarations whose
 /// EMITTED C name (a declared `cname` wins over the Koral name -- the same
 /// rule `compute_callable_c_name_uncached` emits by) is one of the closed set.
 /// A Koral-level function that merely spells the same name is not a match
 /// (its C symbol is module-qualified); a foreign declaration under one of
 /// these names links to the runtime's primitive whatever is written around it.
+/// `Std.block_check_readable` is the other closed entry: its payload pointer is
+/// read only for the duration of the call and never escapes.
 let compute_atomic_builtin_def_ids(program: MIRProgram): Dict[UInt, Bool] = {
     let mutable result = Dict[UInt, Bool].new();
     for global in program.globals then {
@@ -362,7 +364,26 @@ let compute_atomic_builtin_def_ids(program: MIRProgram): Dict[UInt, Bool] = {
                     result.insert(identifier.def_id.id, true);
                 };
             },
+            .Function(identifier, _, _, _) then {
+                let name = program.context.get_name(identifier.def_id) or else "";
+                if name == "block_check_readable" then {
+                    let module_path = program.context.get_module_path(identifier.def_id) or else List[String].new();
+                    if module_path.count() == 1 and module_path[0] == "Std" then {
+                        result.insert(identifier.def_id.id, true);
+                    };
+                };
+            },
             _ then {},
+        };
+    };
+    for function in program.functions then {
+        let identifier = function.identifier;
+        let name = program.context.get_name(identifier.def_id) or else "";
+        if name == "block_check_readable" then {
+            let module_path = program.context.get_module_path(identifier.def_id) or else List[String].new();
+            if module_path.count() == 1 and module_path[0] == "Std" then {
+                result.insert(identifier.def_id.id, true);
+            };
         };
     };
     return result;

@@ -9,6 +9,56 @@ import Foundation
 // MARK: - Type Resolution Extension
 
 extension Monomorphizer {
+    private func canonicalizeIntrinsicGenericTypes(_ type: Type) -> Type {
+        switch type {
+        case .structure(let defId):
+            if context.isStdNominal(defId, context.stdWeakTemplateDefId),
+               let args = context.getTypeArguments(defId),
+               args.count == 1 {
+                return .weakReference(
+                    inner: canonicalizeIntrinsicGenericTypes(args[0])
+                )
+            }
+            if let args = context.getTypeArguments(defId) {
+                let canonicalArgs = args.map(canonicalizeIntrinsicGenericTypes)
+                if canonicalArgs != args {
+                    return .genericStruct(
+                        templateDefId: context.templateDeclaration(of: defId),
+                        args: canonicalArgs
+                    )
+                }
+            }
+            return type
+        case .`enum`(let defId):
+            if let args = context.getTypeArguments(defId) {
+                let canonicalArgs = args.map(canonicalizeIntrinsicGenericTypes)
+                if canonicalArgs != args {
+                    return .genericEnum(
+                        templateDefId: context.templateDeclaration(of: defId),
+                        args: canonicalArgs
+                    )
+                }
+            }
+            return type
+        case .genericStruct(let templateDefId, let args):
+            let resolvedArgs = args.map(canonicalizeIntrinsicGenericTypes)
+            if context.isStdNominal(templateDefId, context.stdWeakTemplateDefId),
+               resolvedArgs.count == 1 {
+                return .weakReference(inner: resolvedArgs[0])
+            }
+            return resolvedArgs == args
+                ? type
+                : .genericStruct(templateDefId: templateDefId, args: resolvedArgs)
+        case .genericEnum(let templateDefId, let args):
+            let resolvedArgs = args.map(canonicalizeIntrinsicGenericTypes)
+            return resolvedArgs == args
+                ? type
+                : .genericEnum(templateDefId: templateDefId, args: resolvedArgs)
+        default:
+            return type
+        }
+    }
+
     private func methodLookupBaseType(for base: TypedExpressionNode) -> Type {
         if case .variable = base {
             return base.type
@@ -134,6 +184,10 @@ extension Monomorphizer {
         case .identifier(let name, _):
             // Check substitution map first
             if let substituted = substitution[name] {
+                let canonical = canonicalizeIntrinsicGenericTypes(substituted)
+                if canonical != substituted {
+                    return canonical
+                }
                 // If the substituted type is a genericStruct, we need to instantiate it
                 if case .genericStruct(let templateDefId, let args) = substituted {
                     // By DECLARATION -- the substituted type carries it.
@@ -221,6 +275,10 @@ extension Monomorphizer {
             
             // Check if it's a struct template
             if let template = input.genericTemplates.structTemplate(named: base) {
+                if context.isStdNominal(template.defId, context.stdWeakTemplateDefId),
+                   resolvedArgs.count == 1 {
+                    return .weakReference(inner: resolvedArgs[0])
+                }
                 // Directly instantiate - no need to add to pendingRequests since we're handling it now
                 // The instantiateStruct method has its own caching to avoid duplicate work
                 return try instantiateStruct(template: template, args: resolvedArgs)
@@ -297,8 +355,18 @@ extension Monomorphizer {
     /// - Parameter visited: Set of visited DefId ids to prevent infinite recursion
     /// - Returns: The resolved concrete type, or the original type if it can't be resolved yet
     internal func resolveParameterizedType(_ type: Type, visited: Set<UInt64> = []) -> Type {
+        let canonical = canonicalizeIntrinsicGenericTypes(type)
+        if canonical != type {
+            return resolveParameterizedType(canonical, visited: visited)
+        }
         switch type {
         case .genericStruct(let typeDefId, let args):
+            if context.isStdNominal(typeDefId, context.stdWeakTemplateDefId),
+               args.count == 1 {
+                return .weakReference(
+                    inner: resolveParameterizedType(args[0], visited: visited)
+                )
+            }
             if let cacheKey = typeInstantiationCacheKey(for: type),
                let cached = instantiatedTypes[cacheKey] {
                 return cached

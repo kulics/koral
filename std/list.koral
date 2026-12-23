@@ -563,7 +563,7 @@ given[T: Any] List[T] {
         // The access is read-only and synchronous. Pass the payload pointer
         // directly so the hot path does not materialize a retained Block copy.
         unsafe {
-            block_check_readable(&self.block.len as *UInt8, "__index_slot");
+            block_check_readable(&self.block.len, "__index_slot");
         };
         if key < 0 or key >= self.len then {
             panic_list_index(key, self.len);
@@ -1231,12 +1231,19 @@ given[T: Any] ListIterator[T]: Iterator[T] {
 
     /// Return the next element, or `None` once the cursor has walked the list.
     public next(self): Option[T] = {
-        self.source.block.check_readable("list iterator next");
+        unsafe {
+            block_check_readable(
+                &self.source.block.len,
+                "list iterator next",
+            );
+        };
         if self.index >= self.source.len then {
             return Option[T].None();
         };
         let value = unsafe { self.source.block.borrow_ptr()[self.index] };
-        self.index = self.index + 1;
+        // `index < len` above proves the increment cannot overflow; keep the
+        // hot iterator path free of a redundant checked-arithmetic call.
+        self.index = Int(WrappingInt(self.index) + WrappingInt(1));
         return Option[T].Some(value);
     };
 };
@@ -2071,10 +2078,15 @@ given[T: Any] FrozenListIterator[T]: Iterator[T] {
 
     /// Yield the next element, or `None` after the last one.
     public next(self): Option[T] = {
-        self.source.block.check_readable("frozen list iterator next");
+        unsafe {
+            block_check_readable(
+                &self.source.block.len,
+                "frozen list iterator next",
+            );
+        };
         if self.index < self.source.block.len then {
             let value = unsafe { self.source.block.borrow_ptr()[self.index] };
-            self.index = self.index + 1;
+            self.index = Int(WrappingInt(self.index) + WrappingInt(1));
             return Option[T].Some(value);
         };
         return Option[T].None();

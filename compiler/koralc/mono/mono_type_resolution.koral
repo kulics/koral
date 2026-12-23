@@ -505,12 +505,30 @@ let resolve_parameterized_type_cached(mono: Monomorphizer, t: Type): Type = {
         },
         .None() then {},
     };
+    let canonical_t = canonicalize_intrinsic_generic_types(mono, t);
+    if canonical_t != t then {
+        let resolved = resolve_parameterized_type_cached(mono, canonical_t);
+        mono.storage.resolved_parameterized_types.insert(t, resolved);
+        return retag_sendable_from(t, resolved);
+    };
     return retag_sendable_from(t, resolve_parameterized_type_single(mono, t));
 };
 
 // resolve_parameterized_type_single: resolves a single type using the original logic.
 // Called by the worklist pre-resolution pass. Children should already be in the cache.
 let resolve_parameterized_type_single(mono: Monomorphizer, t: Type): Type = {
+    when mono.storage.resolved_parameterized_types.get(t) in {
+        .Some(cached) then {
+            return retag_sendable_from(t, cached);
+        },
+        .None() then {},
+    };
+    let canonical_t = canonicalize_intrinsic_generic_types(mono, t);
+    if canonical_t != t then {
+        let resolved = resolve_parameterized_type_cached(mono, canonical_t);
+        mono.storage.resolved_parameterized_types.insert(t, resolved);
+        return retag_sendable_from(t, resolved);
+    };
     let chain = split_parameterized_type_wrappers(t);
     if not chain.wrappers.is_empty() then {
         let resolved_inner = resolve_parameterized_type_cached(mono, chain.inner);
@@ -750,6 +768,82 @@ let resolve_parameterized_type_single(mono: Monomorphizer, t: Type): Type = {
     return retag_sendable_from(t, resolved);
 };
 
+private let canonicalize_intrinsic_generic_types(
+    mono: Monomorphizer,
+    t: Type,
+): Type = {
+    return when t in {
+        .StructureType(def_id) then {
+            let std_weak = mono.storage.context.std_type_def_id("Weak") or else def_id_invalid();
+            if std_weak.is_valid()
+                and mono.storage.context.get_template_def_id(def_id) == std_weak then {
+                when mono.storage.context.get_type_arguments(def_id) in {
+                    .Some(args) then if args.count() == 1 then {
+                        Type.WeakReferenceType(
+                            canonicalize_intrinsic_generic_types(mono, args[0]),
+                        )
+                    } else t,
+                    .None() then t,
+                }
+            } else {
+                when mono.storage.context.get_type_arguments(def_id) in {
+                    .Some(args) then {
+                        let mutable canonical_args = List[Type].new(capacity = args.count());
+                        for arg in args then {
+                            canonical_args.push(
+                                canonicalize_intrinsic_generic_types(mono, arg),
+                            );
+                        };
+                        if canonical_args != args then Type.GenericStruct(
+                            mono.storage.context.get_template_def_id(def_id),
+                            canonical_args,
+                        )
+                        else t
+                    },
+                    .None() then t,
+                }
+            }
+        },
+        .EnumType(def_id) then when mono.storage.context.get_type_arguments(def_id) in {
+            .Some(args) then {
+                let mutable canonical_args = List[Type].new(capacity = args.count());
+                for arg in args then {
+                    canonical_args.push(canonicalize_intrinsic_generic_types(mono, arg));
+                };
+                if canonical_args != args then Type.GenericEnum(
+                    mono.storage.context.get_template_def_id(def_id),
+                    canonical_args,
+                )
+                else t
+            },
+            .None() then t,
+        },
+        .GenericStruct(template_def_id, args) then {
+            let mutable canonical_args = List[Type].new(capacity = args.count());
+            for arg in args then {
+                canonical_args.push(canonicalize_intrinsic_generic_types(mono, arg));
+            };
+            let std_weak = mono.storage.context.std_type_def_id("Weak") or else def_id_invalid();
+            if std_weak.is_valid() and template_def_id == std_weak and canonical_args.count() == 1 then {
+                Type.WeakReferenceType(canonical_args[0])
+            } else if canonical_args == args then {
+                t
+            } else {
+                Type.GenericStruct(template_def_id, canonical_args)
+            }
+        },
+        .GenericEnum(template_def_id, args) then {
+            let mutable canonical_args = List[Type].new(capacity = args.count());
+            for arg in args then {
+                canonical_args.push(canonicalize_intrinsic_generic_types(mono, arg));
+            };
+            if canonical_args == args then t
+            else Type.GenericEnum(template_def_id, canonical_args)
+        },
+        _ then t,
+    };
+};
+
 public let resolve_parameterized_type(mono: Monomorphizer, t: Type): Type = {
     // 快路径：命中缓存直接返回。缓存由 resolve_parameterized_type_single 全量填充
     // （连已具体的原语类型也缓存 t→t），而这个入口被逐节点调用，命中率很高。
@@ -760,6 +854,12 @@ public let resolve_parameterized_type(mono: Monomorphizer, t: Type): Type = {
             return retag_sendable_from(t, cached);
         },
         .None() then {},
+    };
+    let canonical_t = canonicalize_intrinsic_generic_types(mono, t);
+    if canonical_t != t then {
+        let resolved = resolve_parameterized_type(mono, canonical_t);
+        mono.storage.resolved_parameterized_types.insert(t, resolved);
+        return retag_sendable_from(t, resolved);
     };
     // ── Iterative worklist pre-resolution ──────────────────────────────────
     // Pre-resolve all descendant types iteratively to avoid stack overflow.
@@ -934,59 +1034,65 @@ public let resolve_parameterized_type(mono: Monomorphizer, t: Type): Type = {
     let resolved = when t in {
         // GenericStruct: look up struct template and instantiate.
         .GenericStruct(template_def_id, args) then {
-            when type_instantiation_cache_key(mono, t) in {
-                .Some(cache_key) then when mono.storage.instantiated_types.get(
-                    cache_key,
-                ) in {
-                    .Some(cached) then {
-                        cached
+            let std_weak = mono.storage.context.std_type_def_id("Weak") or else def_id_invalid();
+            if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1 then {
+                let normalized_inner = normalize_trait_placeholder_type(mono, args[0]);
+                Type.WeakReferenceType(resolve_parameterized_type(mono, normalized_inner))
+            } else {
+                when type_instantiation_cache_key(mono, t) in {
+                    .Some(cache_key) then when mono.storage.instantiated_types.get(
+                        cache_key,
+                    ) in {
+                        .Some(cached) then {
+                            cached
+                        },
+                        .None() then {},
                     },
                     .None() then {},
-                },
-                .None() then {},
-            };
-            // Trait names can appear in GenericStruct form during sema output
-            // (e.g. [T]Iterator). Treat them as trait objects in mono/type
-            // resolution so codegen does not attempt to materialize fake
-            // concrete layouts like Iterator_Int.
-            let trait_name_opt = mono.storage.generic_templates.resolve_trait_name(
-                def_id_spelling(template_def_id),
-            );
-            let mutable resolved_args = List[Type].new();
-            for arg_ref in args then {
-                let normalized_arg = normalize_trait_placeholder_type(mono, arg_ref);
-                resolved_args.push(resolve_parameterized_type(mono, normalized_arg));
-            };
-            when trait_name_opt in {
-                .Some(trait_name) then Type.TraitObject(
-                    trait_def_id_from_registry(mono, trait_name),
-                    resolved_args,
-                false),
-                .None() then {
-                    if args_have_generic_parameter(resolved_args) then Type.GenericStruct(
-                        template_def_id,
+                };
+                // Trait names can appear in GenericStruct form during sema output
+                // (e.g. [T]Iterator). Treat them as trait objects in mono/type
+                // resolution so codegen does not attempt to materialize fake
+                // concrete layouts like Iterator_Int.
+                let trait_name_opt = mono.storage.generic_templates.resolve_trait_name(
+                    def_id_spelling(template_def_id),
+                );
+                let mutable resolved_args = List[Type].new();
+                for arg_ref in args then {
+                    let normalized_arg = normalize_trait_placeholder_type(mono, arg_ref);
+                    resolved_args.push(resolve_parameterized_type(mono, normalized_arg));
+                };
+                when trait_name_opt in {
+                    .Some(trait_name) then Type.TraitObject(
+                        trait_def_id_from_registry(mono, trait_name),
                         resolved_args,
-                    )
-                    else when mono.storage.generic_templates.struct_by_def_id(
-                        template_def_id,
-                    ) in {
-                        .Some(struct_template) then {
-                            mono.instantiate_struct_impl(struct_template, resolved_args)
-                        },
-                        .None() then {
-                            // Check concrete struct types registry.
-                            when mono.storage.generic_templates.concrete_struct_types.get(
-                                def_id_spelling(template_def_id),
-                            ) in {
-                                .Some(concrete) then concrete,
-                                .None() then Type.GenericStruct(
-                                    template_def_id,
-                                    resolved_args,
-                                ),
-                            }
-                        },
-                    }
-                },
+                    false),
+                    .None() then {
+                        if args_have_generic_parameter(resolved_args) then Type.GenericStruct(
+                            template_def_id,
+                            resolved_args,
+                        )
+                        else when mono.storage.generic_templates.struct_by_def_id(
+                            template_def_id,
+                        ) in {
+                            .Some(struct_template) then {
+                                mono.instantiate_struct_impl(struct_template, resolved_args)
+                            },
+                            .None() then {
+                                // Check concrete struct types registry.
+                                when mono.storage.generic_templates.concrete_struct_types.get(
+                                    def_id_spelling(template_def_id),
+                                ) in {
+                                    .Some(concrete) then concrete,
+                                    .None() then Type.GenericStruct(
+                                        template_def_id,
+                                        resolved_args,
+                                    ),
+                                }
+                            },
+                        }
+                    },
+                }
             }
         },
         // GenericEnum: look up enum template and instantiate.

@@ -669,9 +669,9 @@ int32_t __koral_strong_count(uint8_t* payload);
 // payload word and is orthogonal to the complete-width len/cap fields:
 // metadata remains readable while slots are temporarily uninitialized, but
 // element observers must not proceed.
-void __koral_block_transient_enter(uint8_t* payload);
-void __koral_block_transient_leave(uint8_t* payload);
-int32_t __koral_block_transient_depth(uint8_t* payload);
+void __koral_block_transient_enter(intptr_t* payload);
+void __koral_block_transient_leave(intptr_t* payload);
+int32_t __koral_block_transient_depth(intptr_t* payload);
 
 // ---- Control-layer primitives ----
 // Inputs are control-block pointers. These are only for `_value` wrappers and
