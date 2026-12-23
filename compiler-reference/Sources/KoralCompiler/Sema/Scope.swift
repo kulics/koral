@@ -44,6 +44,29 @@ public struct GenericFunctionTemplate {
   }
 }
 
+private enum ImportResolutionSpace: Hashable {
+  case value
+  case type
+}
+
+private struct ImportResolutionKey: Hashable {
+  let defIdMap: ObjectIdentifier
+  let space: ImportResolutionSpace
+  let modulePath: [String]
+  let sourceFile: String?
+  let name: String
+}
+
+private final class ImportResolutionCache {
+  var hits: [ImportResolutionKey: DefId] = [:]
+  var misses: Set<ImportResolutionKey> = []
+
+  func invalidate() {
+    hits.removeAll(keepingCapacity: true)
+    misses.removeAll(keepingCapacity: true)
+  }
+}
+
 public class UnifiedScope {
   private var names: [String: DefId] = [:]
   private var privateNames: [String: DefId] = [:]
@@ -57,14 +80,17 @@ public class UnifiedScope {
   private var directlyAccessibleTypes: Set<String> = []
   private let parent: UnifiedScope?
   private weak var defIdMap: DefIdMap?
+  private let importResolutionCache: ImportResolutionCache
 
   public init(parent: UnifiedScope? = nil, defIdMap: DefIdMap? = nil) {
     self.parent = parent
     self.defIdMap = defIdMap ?? parent?.defIdMap
+    self.importResolutionCache = parent?.importResolutionCache ?? ImportResolutionCache()
   }
 
   public func updateDefIdMap(_ map: DefIdMap) {
     self.defIdMap = map
+    importResolutionCache.invalidate()
   }
 
   public func markMoved(_ name: String) {
@@ -211,11 +237,13 @@ public class UnifiedScope {
   public func defineImportedFunction(_ name: String, sourceFile: String, defId: DefId) {
     privateNames["\(name)@\(sourceFile)"] = defId
     functionSymbols.insert(name)
+    importResolutionCache.invalidate()
   }
 
   /// Binds an imported value name (possibly an alias) to the ORIGINAL `DefId`.
   public func defineImportedSymbol(_ name: String, sourceFile: String, defId: DefId) {
     privateNames["\(name)@\(sourceFile)"] = defId
+    importResolutionCache.invalidate()
   }
 
   public func definePrivateFunction(_ name: String, sourceFile: String, type: Type, modulePath: [String] = []) {
@@ -238,6 +266,7 @@ public class UnifiedScope {
     )
     privateNames["\(name)@\(sourceFile)"] = defId
     privateFunctionSymbols.insert("\(name)@\(sourceFile)")
+    importResolutionCache.invalidate()
   }
 
   public func defineWithModulePath(_ name: String, _ type: Type, mutable: Bool, modulePath: [String], access: AccessModifier = .internal) {
@@ -278,6 +307,7 @@ public class UnifiedScope {
       isMutable: mutable
     )
     privateNames["\(name)@\(sourceFile)"] = defId
+    importResolutionCache.invalidate()
   }
 
   public func lookup(_ name: String, sourceFile: String? = nil) -> DefId? {
@@ -340,7 +370,21 @@ public class UnifiedScope {
   /// last-wins across modules, so a spelling this module imports must be
   /// resolved through the import before it is consulted.
   private func typeViaImport(_ name: String, sourceFile: String?) -> DefId? {
+    guard parent == nil else { return nil }
     guard let map = defIdMap, let graph = map.currentImportGraph, !map.currentModulePath.isEmpty else {
+      return nil
+    }
+    let key = ImportResolutionKey(
+      defIdMap: ObjectIdentifier(map),
+      space: .type,
+      modulePath: map.currentModulePath,
+      sourceFile: sourceFile,
+      name: name
+    )
+    if let cached = importResolutionCache.hits[key] {
+      return cached
+    }
+    if importResolutionCache.misses.contains(key) {
       return nil
     }
     if let (target, original) = graph.resolveAliasedSymbol(
@@ -349,16 +393,20 @@ public class UnifiedScope {
       inSourceFile: sourceFile
     ), let defId = typeNames[map.symbolKey(modulePath: target, name: original)],
        visibleBinding(defId) {
+      importResolutionCache.hits[key] = defId
       return defId
     }
-    for edge in graph.edges
-    where edge.source == map.currentModulePath
-      && (edge.sourceFile == nil || edge.sourceFile == sourceFile) {
+    for edge in graph.moduleImportCandidates(
+      inModule: map.currentModulePath,
+      inSourceFile: sourceFile
+    ) {
       if let defId = typeNames[map.symbolKey(modulePath: edge.target, name: name)],
          visibleBinding(defId) {
+        importResolutionCache.hits[key] = defId
         return defId
       }
     }
+    importResolutionCache.misses.insert(key)
     return nil
   }
 
@@ -374,7 +422,21 @@ public class UnifiedScope {
   /// (rustc_resolve builds one resolution per module from that module's
   /// imports; there is no global name table to fall back on.)
   private func bindingViaImport(_ name: String, sourceFile: String?) -> DefId? {
+    guard parent == nil else { return nil }
     guard let map = defIdMap, let graph = map.currentImportGraph, !map.currentModulePath.isEmpty else {
+      return nil
+    }
+    let key = ImportResolutionKey(
+      defIdMap: ObjectIdentifier(map),
+      space: .value,
+      modulePath: map.currentModulePath,
+      sourceFile: sourceFile,
+      name: name
+    )
+    if let cached = importResolutionCache.hits[key] {
+      return cached
+    }
+    if importResolutionCache.misses.contains(key) {
       return nil
     }
     // An import edge is scoped to the file the `using` appears in, so the file
@@ -390,16 +452,23 @@ public class UnifiedScope {
       inSourceFile: sourceFile
     ), let defId = names[map.symbolKey(modulePath: target, name: original)],
        visibleBinding(defId) {
+      importResolutionCache.hits[key] = defId
       return defId
     }
     // A batch/module import (`using "m";`) creates no symbol
     // edge, so the spelling is the same in the imported module.
-    for edge in graph.edges where edge.source == map.currentModulePath && visible(edgeSourceFile: edge.sourceFile) {
+    for edge in graph.moduleImportCandidates(
+      inModule: map.currentModulePath,
+      inSourceFile: sourceFile
+    ) {
+      guard visible(edgeSourceFile: edge.sourceFile) else { continue }
       if let defId = names[map.symbolKey(modulePath: edge.target, name: name)],
          visibleBinding(defId) {
+        importResolutionCache.hits[key] = defId
         return defId
       }
     }
+    importResolutionCache.misses.insert(key)
     return nil
   }
 
@@ -416,6 +485,7 @@ public class UnifiedScope {
     if let map = defIdMap, let modulePath = map.getModulePath(defId), !modulePath.isEmpty {
       names[map.symbolKey(modulePath: modulePath, name: name)] = defId
       names[DefIdMap.bareKey(name)] = defId
+      importResolutionCache.invalidate()
       return
     }
     names[name] = defId
@@ -619,6 +689,7 @@ public class UnifiedScope {
     if !modulePath.isEmpty {
       typeNames[typeKey(name, modulePath: modulePath)] = defId
       typeNames[DefIdMap.bareKey(name)] = defId
+      importResolutionCache.invalidate()
       return
     }
     typeNames[name] = defId
@@ -702,6 +773,7 @@ public class UnifiedScope {
     }
     map.addSymbolInfo(defId: defId, type: type, kind: .type, isMutable: false)
     privateTypeNames[key] = defId
+    importResolutionCache.invalidate()
   }
 
   public func overwritePrivateType(_ name: String, sourceFile: String, type: Type) {

@@ -15,6 +15,8 @@ type mutable ScopeStorage(
     // from which file. See `GenericTemplateRegistry.candidate_keys`.
     mutable import_graph: Option[ImportGraph],
     mutable source_file: Option[String],
+    mutable imported_type_hits: Dict[String, Type],
+    mutable imported_type_misses: Set[String],
 );
 
 public type mutable Scope(protected mutable storage: ScopeStorage);
@@ -30,6 +32,8 @@ given Scope {
             Option[Scope].None(),
             Option[ImportGraph].None(),
             Option[String].None(),
+            Dict[String, Type].new(),
+            Set[String].new(),
         );
         return Scope(s);
     };
@@ -44,6 +48,8 @@ given Scope {
             Option[Scope].Some(parent),
             Option[ImportGraph].None(),
             Option[String].None(),
+            Dict[String, Type].new(),
+            Set[String].new(),
         );
         return Scope(s);
     };
@@ -78,6 +84,8 @@ given Scope {
         if not module_path.is_empty() then {
             self.define_type(bare_symbol_key(name), t);
         };
+        self.storage.imported_type_hits.clear();
+        self.storage.imported_type_misses.clear();
     };
 
     /// The type `name` denotes in `module_path` through its IMPORTS.
@@ -92,6 +100,17 @@ given Scope {
         module_path: List[String],
     ): Option[Type] = {
         let graph = current.storage.import_graph or return;
+        let source_file = current.storage.source_file or else "";
+        let cache_key = "\(module_path.join_to_string("."))\u{0}\(source_file)\u{0}\(name)";
+        when current.storage.imported_type_hits.get(cache_key) in {
+            .Some(t) then {
+                return Option[Type].Some(t);
+            },
+            .None() then {},
+        };
+        if current.storage.imported_type_misses.contains(cache_key) then {
+            return Option[Type].None();
+        };
         let mutable targets = List[Pair[List[String], String]].new();
         when graph.symbol_import_candidates(name) in {
             .Some(candidates) then {
@@ -108,7 +127,10 @@ given Scope {
             },
             .None() then {},
         };
-        for edge in graph.edges then {
+        for edge in graph.module_import_candidates(
+            module_path,
+            current.storage.source_file,
+        ) then {
             if string_list_eq(edge.source, module_path) and source_file_matches(
                 edge.source_file,
                 current.storage.source_file,
@@ -120,11 +142,13 @@ given Scope {
             let qualified = qualified_symbol_key(pair.first, pair.second);
             when current.storage.type_entries.get(qualified) in {
                 .Some(t) then {
+                    current.storage.imported_type_hits.insert(cache_key, t);
                     return Option[Type].Some(t);
                 },
                 .None() then {},
             };
         };
+        current.storage.imported_type_misses.insert(cache_key);
         return Option[Type].None();
     };
 
@@ -136,6 +160,8 @@ given Scope {
     ): Void = {
         self.storage.import_graph = import_graph;
         self.storage.source_file = source_file;
+        self.storage.imported_type_hits.clear();
+        self.storage.imported_type_misses.clear();
     };
 
     /// The type registered for `name`, preferring the one declared in

@@ -1297,9 +1297,10 @@ public class DefIdMap {
             }
             // 3. A batch/module import does not create a symbol edge, so the
             //    spelling is the same in the imported module.
-            for edge in graph.edges
-            where edge.source == currentModulePath
-                && (edge.sourceFile == nil || edge.sourceFile == currentSourceFile) {
+            for edge in graph.moduleImportCandidates(
+                inModule: currentModulePath,
+                inSourceFile: currentSourceFile
+            ) {
                 if let defId = table[makeKey(modulePath: edge.target, name: spelling, sourceFile: nil)] {
                     return defId
                 }

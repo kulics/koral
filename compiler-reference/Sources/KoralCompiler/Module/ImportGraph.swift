@@ -1,5 +1,8 @@
 import Foundation
 
+public typealias ModuleImportEdge = (source: [String], target: [String], kind: ImportKind, sourceFile: String?, span: SourceSpan, filter: [UsingModuleItem])
+public typealias SymbolImportEdge = (module: [String], target: [String], symbol: String, originalSymbol: String, kind: ImportKind, sourceFile: String?, span: SourceSpan)
+
 /// 导入图 - 记录模块间的导入关系
 ///
 /// 用于在可见性检查阶段判断符号是否可以直接访问。
@@ -13,12 +16,14 @@ public struct ImportGraph {
     /// `filter` narrows a batch (`{ ... }`) edge: `not name` entries drop a member
     /// and `name as alias` entries re-spell it. Empty means the batch comes
     /// whole. It is always empty on non-batch edges (§3.3).
-    public private(set) var edges: [(source: [String], target: [String], kind: ImportKind, sourceFile: String?, span: SourceSpan, filter: [UsingModuleItem])]
+    public private(set) var edges: [ModuleImportEdge]
     private var moduleImportsByFile: [String: [Int]] = [:]
     private var moduleImportsByModule: [[String]: [Int]] = [:]
 
     /// 符号导入：(导入发生的模块路径, 目标模块路径, 符号名称, 导入类型, 来源文件, `using` 的位置)
-    public private(set) var symbolImports: [(module: [String], target: [String], symbol: String, originalSymbol: String, kind: ImportKind, sourceFile: String?, span: SourceSpan)]
+    public private(set) var symbolImports: [SymbolImportEdge]
+    private var symbolImportsByAlias: [String: [Int]] = [:]
+    private var symbolImportsByOriginal: [String: [Int]] = [:]
     
     /// 创建空的导入图
     public init() {
@@ -26,6 +31,8 @@ public struct ImportGraph {
         self.symbolImports = []
         self.moduleImportsByFile = [:]
         self.moduleImportsByModule = [:]
+        self.symbolImportsByAlias = [:]
+        self.symbolImportsByOriginal = [:]
     }
 
     /// 合并另一个 ImportGraph
@@ -34,7 +41,10 @@ public struct ImportGraph {
             edges.append(edge)
             indexModuleImport(at: edges.count - 1)
         }
-        symbolImports.append(contentsOf: other.symbolImports)
+        for symbolImport in other.symbolImports {
+            symbolImports.append(symbolImport)
+            indexSymbolImport(at: symbolImports.count - 1)
+        }
     }
     
     /// 添加模块导入
@@ -52,10 +62,55 @@ public struct ImportGraph {
     private mutating func indexModuleImport(at index: Int) {
         let edge = edges[index]
         if let sourceFile = edge.sourceFile {
-            moduleImportsByFile[sourceFile, default: []].append(index)
+            moduleImportsByFile[normalizedSourceFileKey(sourceFile), default: []].append(index)
         } else {
             moduleImportsByModule[edge.source, default: []].append(index)
         }
+    }
+
+    private func normalizedSourceFileKey(_ sourceFile: String) -> String {
+        sourceFile.contains("\\")
+            ? sourceFile.replacingOccurrences(of: "\\", with: "/")
+            : sourceFile
+    }
+
+    public func moduleImportCandidates(
+        inModule: [String],
+        inSourceFile: String? = nil
+    ) -> [ModuleImportEdge] {
+        let moduleIndexes = moduleImportsByModule[inModule] ?? []
+        let fileIndexes = inSourceFile.map {
+            moduleImportsByFile[normalizedSourceFileKey($0)] ?? []
+        } ?? []
+        if moduleIndexes.isEmpty {
+            return fileIndexes.map { edges[$0] }
+        }
+        if fileIndexes.isEmpty {
+            return moduleIndexes.map { edges[$0] }
+        }
+
+        var merged: [ModuleImportEdge] = []
+        merged.reserveCapacity(moduleIndexes.count + fileIndexes.count)
+        var moduleIndex = 0
+        var fileIndex = 0
+        while moduleIndex < moduleIndexes.count && fileIndex < fileIndexes.count {
+            if moduleIndexes[moduleIndex] < fileIndexes[fileIndex] {
+                merged.append(edges[moduleIndexes[moduleIndex]])
+                moduleIndex += 1
+            } else {
+                merged.append(edges[fileIndexes[fileIndex]])
+                fileIndex += 1
+            }
+        }
+        while moduleIndex < moduleIndexes.count {
+            merged.append(edges[moduleIndexes[moduleIndex]])
+            moduleIndex += 1
+        }
+        while fileIndex < fileIndexes.count {
+            merged.append(edges[fileIndexes[fileIndex]])
+            fileIndex += 1
+        }
+        return merged
     }
     
     /// 添加符号导入（using module::path { Symbol }）
@@ -84,6 +139,21 @@ public struct ImportGraph {
             sourceFile: sourceFile,
             span: span
         ))
+        indexSymbolImport(at: symbolImports.count - 1)
+    }
+
+    private mutating func indexSymbolImport(at index: Int) {
+        let symbolImport = symbolImports[index]
+        symbolImportsByAlias[symbolImport.symbol, default: []].append(index)
+        symbolImportsByOriginal[symbolImport.originalSymbol, default: []].append(index)
+    }
+
+    public func symbolImportsForAlias(_ alias: String) -> [SymbolImportEdge] {
+        (symbolImportsByAlias[alias] ?? []).map { symbolImports[$0] }
+    }
+
+    public func symbolImportsForOriginal(_ original: String) -> [SymbolImportEdge] {
+        (symbolImportsByOriginal[original] ?? []).map { symbolImports[$0] }
     }
 
     public func resolveAliasedSymbol(
@@ -91,7 +161,7 @@ public struct ImportGraph {
         inModule: [String],
         inSourceFile: String? = nil
     ) -> (target: [String], originalSymbol: String)? {
-        for entry in symbolImports.reversed() {
+        for entry in symbolImportsForAlias(alias).reversed() {
             if entry.module == inModule
                 && entry.symbol == alias
                 && (entry.sourceFile == nil || entry.sourceFile == inSourceFile) {
@@ -124,7 +194,7 @@ public struct ImportGraph {
         // `b` nameable and leaves `a` unnamed (§3.3). Matching `originalSymbol`
         // here would hand out the pre-rename spelling too.
         if let name = symbolName {
-            for symbolImport in symbolImports {
+            for symbolImport in symbolImportsForAlias(name) {
                 if symbolImport.module == inModule &&
                     symbolImport.target == symbolModulePath &&
                     symbolImport.symbol == name &&
@@ -135,19 +205,10 @@ public struct ImportGraph {
         }
         
         // 模块/批量导入
-        let moduleIndexes = moduleImportsByModule[inModule] ?? []
-        let fileIndexes = inSourceFile.flatMap { moduleImportsByFile[$0] } ?? []
-        var candidateIndexes: [Int]
-        if fileIndexes.isEmpty || moduleIndexes.isEmpty {
-            candidateIndexes = fileIndexes.isEmpty ? moduleIndexes : fileIndexes
-            if candidateIndexes.isEmpty {
-                candidateIndexes = Array(edges.indices)
-            }
-        } else {
-            candidateIndexes = Array(edges.indices)
-        }
-        for index in candidateIndexes {
-            let edge = edges[index]
+        for edge in moduleImportCandidates(
+            inModule: inModule,
+            inSourceFile: inSourceFile
+        ) {
             guard edge.source == inModule,
                   (edge.sourceFile == nil || edge.sourceFile == inSourceFile) else {
                 continue
@@ -211,7 +272,7 @@ public struct ImportGraph {
         // A symbol import reaches this file under either spelling: `{ T }`
         // brings `T`, `{ T as A }` brings the declaration under `A` and leaves
         // `T` unwritable -- but the TRAIT is in scope either way.
-        for symbolImport in symbolImports {
+        for symbolImport in symbolImportsForOriginal(traitName) {
             if symbolImport.module == currentModulePath,
                 symbolImport.target == traitModulePath,
                 symbolImport.originalSymbol == traitName,
@@ -223,7 +284,10 @@ public struct ImportGraph {
 
         // Batch import: `{ ... }` and `{ not a, ... }` arrive whole minus the
         // filter; `{ a as b, ... }` is covered by its own symbol edge above.
-        for edge in edges {
+        for edge in moduleImportCandidates(
+            inModule: currentModulePath,
+            inSourceFile: currentSourceFile
+        ) {
             guard edge.source == currentModulePath,
                 edge.target == traitModulePath,
                 (edge.sourceFile == nil || edge.sourceFile == currentSourceFile)

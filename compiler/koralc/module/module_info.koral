@@ -29,6 +29,7 @@ public type ImportEdge(
     protected source_file: Option[String],
     protected span: SourceSpan,
     protected filter: List[UsingModuleItem],
+    protected sequence: Int,
 );
 
 public type SymbolImportEdge(
@@ -54,6 +55,17 @@ public let batch_filter_allows(filter: List[UsingModuleItem], spelling: String):
         };
     };
     return true;
+};
+
+private let import_source_file_key(path: String): String = {
+    if not path.contains("\\") then {
+        return path;
+    };
+    let mutable normalized = StringBuilder.new();
+    for byte in path.bytes() then {
+        normalized.push_byte(if byte == '\\' then '/' else byte);
+    };
+    return normalized.to_string();
 };
 
 // ── ImportGraph ───────────────────────────────────────────────────────────────
@@ -89,10 +101,22 @@ given ImportGraph {
         span: SourceSpan,
         filter: List[UsingModuleItem],
     ): Void = {
-        let edge = ImportEdge(from, to, kind, source_file, span, filter);
+        let edge = ImportEdge(
+            from,
+            to,
+            kind,
+            source_file,
+            span,
+            filter,
+            self.edges.count(),
+        );
         self.edges.push(edge);
         when source_file in {
-            .Some(file) then self.index_module_import(self.module_imports_by_file, file, edge),
+            .Some(file) then self.index_module_import(
+                self.module_imports_by_file,
+                import_source_file_key(file),
+                edge,
+            ),
             .None() then self.index_module_import(
                 self.module_imports_by_module,
                 from.join_to_string("."),
@@ -162,21 +186,77 @@ given ImportGraph {
         return self.symbol_imports_by_name.get(name);
     };
 
+    public module_import_candidates(
+        self,
+        in_module: List[String],
+        in_source_file: Option[String],
+    ): List[ImportEdge] = {
+        let module_candidates = self.module_imports_by_module.get(
+            in_module.join_to_string("."),
+        );
+        let file_candidates = when in_source_file in {
+            .Some(file) then self.module_imports_by_file.get(
+                import_source_file_key(file),
+            ),
+            .None() then Option[List[ImportEdge]].None(),
+        };
+        return when file_candidates in {
+            .Some(file_edges) then when module_candidates in {
+                .Some(module_edges) then {
+                    let mutable merged = List[ImportEdge].new();
+                    let mutable file_index = 0;
+                    let mutable module_index = 0;
+                    while file_index < file_edges.count() or module_index < module_edges.count() then {
+                        if file_index == file_edges.count() then {
+                            merged.push(module_edges[module_index]);
+                            module_index += 1;
+                        } else {
+                            if module_index == module_edges.count() then {
+                                merged.push(file_edges[file_index]);
+                                file_index += 1;
+                            } else {
+                                if file_edges[file_index].sequence < module_edges[module_index].sequence then {
+                                    merged.push(file_edges[file_index]);
+                                    file_index += 1;
+                                } else {
+                                    merged.push(module_edges[module_index]);
+                                    module_index += 1;
+                                };
+                            };
+                        };
+                    };
+                    merged
+                },
+                .None() then file_edges,
+            },
+            .None() then module_candidates or else List[ImportEdge].new(),
+        };
+    };
+
     // 合并另一个 ImportGraph 的所有边
     // 用于将标准库导入图合并到用户代码导入图
     public merge(self, other: ImportGraph): Void = {
         for edge in other.edges then {
-            self.edges.push(edge);
+            let merged_edge = ImportEdge(
+                edge.source,
+                edge.target,
+                edge.kind,
+                edge.source_file,
+                edge.span,
+                edge.filter,
+                self.edges.count(),
+            );
+            self.edges.push(merged_edge);
             when edge.source_file in {
                 .Some(file) then self.index_module_import(
                     self.module_imports_by_file,
-                    file,
-                    edge,
+                    import_source_file_key(file),
+                    merged_edge,
                 ),
                 .None() then self.index_module_import(
                     self.module_imports_by_module,
                     edge.source.join_to_string("."),
-                    edge,
+                    merged_edge,
                 ),
             };
         };
@@ -223,23 +303,7 @@ given ImportGraph {
             .None() then {},
         };
 
-        // File-scoped imports dominate this compiler's workload. Use the
-        // indexed bucket instead of rescanning every import in every source
-        // file; a mixed file/module scope keeps the original ordered scan.
-        let module_key = in_module.join_to_string(".");
-        let module_candidates = self.module_imports_by_module.get(module_key);
-        let file_candidates = when in_source_file in {
-            .Some(file) then self.module_imports_by_file.get(file),
-            .None() then Option[List[ImportEdge]].None(),
-        };
-        let candidate_edges = when file_candidates in {
-            .Some(file_edges) then when module_candidates in {
-                .Some(_) then self.edges,
-                .None() then file_edges,
-            },
-            .None() then module_candidates or else self.edges,
-        };
-        for edge in candidate_edges then {
+        for edge in self.module_import_candidates(in_module, in_source_file) then {
             if module_path_eq(edge.source, in_module) and source_file_matches(
                 edge.source_file,
                 in_source_file,
