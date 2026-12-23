@@ -38,6 +38,12 @@ same-session delta tools for compiler changes, not cross-language rows (see
     benchmarks/run.sh            # build all four languages, best-of-3 table
     RUNS=5 benchmarks/run.sh     # more repetitions
     KORALC=path/to/koralc benchmarks/run.sh
+    LANGUAGES=koral benchmarks/run.sh  # Koral-only smoke run
+
+The runners remove stale executables and fail on a build error, malformed
+`RESULT`, changing within-language checksum, or cross-language checksum
+mismatch. `regex_scan` intentionally omits Rust because bare `rustc` cannot
+resolve the external `regex` crate.
 
 Requirements: `go`, `swiftc`, `rustc`, and `bin/compiler/koralc` (built by
 `scripts/verify.sh` step 2, or any koralc via KORALC=).

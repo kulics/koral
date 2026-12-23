@@ -23,30 +23,6 @@ let net_lookup_host_public(t: Test): Result[Void] = {
         .None() then #expect(false, message = "bounded literal timed out") or return,
     };
     #expect(try_lookup_host("127.0.0.1", 8080, timeout = 0s - 1s).is_error(), message = "bounded lookup rejects negative timeout",) or return;
-    // 主机名走系统解析器（localhost 在任何机器都有 hosts 兜底）。
-    let local = lookup_host("localhost", 80).unwrap();
-    #expect(local.count() >= 1, message = "localhost resolves") or return;
-    let mutable saw_loopback = false;
-    for a in local then {
-        let ip = a.ip().to_string();
-        if ip == "127.0.0.1" or ip == "::1" then {
-            saw_loopback = true;
-        };
-    };
-    #expect(saw_loopback, message = "localhost is loopback") or return;
-    // 解析失败走 Error 不 panic。
-    when lookup_host("definitely-not-a-host.invalid", 80) in {
-        .Ok(_) then #expect(false, message = "bogus host must fail") or return,
-        .Error(e) then {
-            if e is se: SystemError then {
-                #expect(se.kind() is .NotFound(), message = "resolver miss maps to NotFound") or return;
-                #expect(se.operation() == "resolve host", message = "resolver operation is retained",) or return;
-                #expect(se.subject() == Option[String].Some("definitely-not-a-host.invalid"), message = "resolver subject is retained",) or return;
-            } else {
-                #expect(false, message = "lookup_host system failure must expose SystemError") or return;
-            };
-        },
-    };
     return pass();
 };
 

@@ -301,6 +301,25 @@ say "0b. build project tool (with the seed)"
   --target-module koral -o bin/koral-tool
 pin_koral_compiler "$ROOT/$SEED"
 
+say "0b. generated project smoke"
+(
+  cd "$WORK"
+  "$KORAL_TOOL" init init-smoke >/dev/null
+  cd init-smoke
+  "$KORAL_TOOL" check
+)
+
+say "0b. benchmark source check"
+for source in \
+  benchmarks/cases/*/main.koral \
+  benchmarks/concurrency/cases/*/main.koral \
+  benchmarks/ab/*/main.koral \
+  benchmarks/regression/*/main.koral \
+  benchmarks/compress/main.koral
+do
+  "$SEED" check "$source" --std-config std/koral.json
+done
+
 say "0b. repo hygiene: toolchain"
 for pkg in \
   toolchain/koral \

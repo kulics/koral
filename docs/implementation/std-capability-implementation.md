@@ -357,8 +357,9 @@ Koral 在 handshake 成功时复制 ALPN 与 peer chain；复制失败变成明�
   Host serialization、同连接的 `Content-Length` 与 chunked response、trailer
   终止、短 body / bad header / bad chunk failure，以及未读 response body 的
   `Drop` 关闭连接和下一请求重新建连；
-- `net_lookup_host_test.koral` 固定 deadline DNS 的 literal success 与负
-  timeout；测试不依赖外部 DNS；
+- `net_lookup_host_test.koral` 固定 deadline 的数字地址 success 与负 timeout；
+  主机名失败码分类由 C runtime pin 在无外部 DNS 的环境中覆盖；测试不依赖
+  外部 DNS；
 - self-hosting compiler 与 frozen reference compiler 均运行上述 focused suite；
 - HTTPS transport 由 TLS 与 HTTP 层的类型检查、TLS local handshake，以及
   `https_server_default_test.koral` / `https_server_mtls_test.koral` 的服务端

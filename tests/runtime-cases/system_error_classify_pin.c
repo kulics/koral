@@ -7,7 +7,10 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <netdb.h>
 #endif
 
 static void expect_kind(int32_t actual, int32_t expected, const char* what) {
@@ -76,6 +79,28 @@ int main(void) {
 #endif
     expect_kind(__koral_system_error_kind_errno(INT32_MAX),
         KORAL_SYSTEM_ERROR_OTHER, "unknown errno");
+
+#ifdef EAI_NONAME
+    expect_kind(__koral_system_error_kind_resolver(EAI_NONAME),
+        KORAL_SYSTEM_ERROR_NOT_FOUND, "resolver EAI_NONAME");
+#elif defined(WSAHOST_NOT_FOUND)
+    expect_kind(__koral_system_error_kind_resolver(WSAHOST_NOT_FOUND),
+        KORAL_SYSTEM_ERROR_NOT_FOUND, "resolver WSAHOST_NOT_FOUND");
+#endif
+#ifdef EAI_NODATA
+    expect_kind(__koral_system_error_kind_resolver(EAI_NODATA),
+        KORAL_SYSTEM_ERROR_NOT_FOUND, "resolver EAI_NODATA");
+#elif defined(WSANO_DATA)
+    expect_kind(__koral_system_error_kind_resolver(WSANO_DATA),
+        KORAL_SYSTEM_ERROR_NOT_FOUND, "resolver WSANO_DATA");
+#endif
+#ifdef EAI_AGAIN
+    expect_kind(__koral_system_error_kind_resolver(EAI_AGAIN),
+        KORAL_SYSTEM_ERROR_TIMED_OUT, "resolver EAI_AGAIN");
+#elif defined(WSATRY_AGAIN)
+    expect_kind(__koral_system_error_kind_resolver(WSATRY_AGAIN),
+        KORAL_SYSTEM_ERROR_TIMED_OUT, "resolver WSATRY_AGAIN");
+#endif
 
     errno = ENOENT;
     int64_t captured_errno = __koral_system_error_capture_errno();
