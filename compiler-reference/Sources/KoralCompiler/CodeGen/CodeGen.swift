@@ -18,7 +18,7 @@ public struct GeneratedCSourceParts {
 public class CodeGen {
   static let runtimeABIVersion = 9
   static let generatedCFunctionTUCount = 8
-  static let generatedCMultiTUThreshold = 8_000_000
+  static let generatedCMultiTUThreshold = 1_000_000
   internal let context: CompilerContext
   var indent: String = ""
   var buffer: String = ""

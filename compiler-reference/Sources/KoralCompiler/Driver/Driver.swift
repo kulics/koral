@@ -82,6 +82,15 @@ public class Driver {
     return value == "1" || value == "true" || value == "TRUE"
   }
 
+  private func generatedCMultiTUThresholdBytes() -> Int {
+    guard let raw = ProcessInfo.processInfo.environment["KORAL_MULTI_TU_THRESHOLD"],
+          let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+          value > 0 else {
+      return CodeGen.generatedCMultiTUThreshold
+    }
+    return value
+  }
+
   private func debugPhase(_ message: String) {
     if envFlag("KORAL_DEBUG_PHASE") {
       writeStderr("[phase] \(message)")
@@ -328,7 +337,7 @@ public class Driver {
     let size = parts.prelude.utf8.count
       + parts.functionUnits.reduce(0) { $0 + $1.source.utf8.count }
     guard !envFlag("KORAL_DISABLE_MULTI_TU"),
-          size >= CodeGen.generatedCMultiTUThreshold else {
+          size >= generatedCMultiTUThresholdBytes() else {
       var amalgamated = parts.prelude
       var moduleBodies: [String: String] = [:]
       for unit in parts.functionUnits {

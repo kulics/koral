@@ -152,6 +152,16 @@ private let generated_c_multi_tu_disabled(): Bool = {
     else false;
 };
 
+private let generated_c_multi_tu_threshold_bytes(): Int = {
+    return when env("KORAL_MULTI_TU_THRESHOLD") in {
+        .Some(raw) then when Int.parse(raw.trim_ascii()) in {
+            .Ok(value) then if value > 0 then value else generated_c_multi_tu_threshold,
+            .Error(_) then generated_c_multi_tu_threshold,
+        },
+        .None() then generated_c_multi_tu_threshold,
+    };
+};
+
 private let generated_c_thin_lto_enabled(): Bool = {
     return if env("KORAL_ENABLE_THIN_LTO") is .Some(value) then value == "1" or value == "true" or value == "TRUE"
     else false;
@@ -432,7 +442,7 @@ private let materialize_generated_c_sources(
         generated_size += unit.second.count();
     };
     let mutable sources = List[GeneratedCCompileSource].new();
-    if generated_c_multi_tu_disabled() or generated_size < generated_c_multi_tu_threshold then {
+    if generated_c_multi_tu_disabled() or generated_size < generated_c_multi_tu_threshold_bytes() then {
         let mutable module_bodies = Dict[String, StringBuilder].new();
         for unit in function_units then {
             let mutable body = module_bodies.get(unit.first) or else StringBuilder.new();

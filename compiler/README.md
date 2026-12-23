@@ -34,7 +34,8 @@ Large programs emit stable module-hash C/header translation units directly and c
 parallel; the compiler never first writes a monolithic generated C amalgamation. POSIX optimized
 builds link those units with ThinLTO so cross-TU inlining is retained; small programs stay in one
 translation unit. Set `KORAL_DISABLE_MULTI_TU=1` to force the single-unit path while diagnosing a
-C compiler or linker issue.
+C compiler or linker issue. `KORAL_MULTI_TU_THRESHOLD` can temporarily override the 1MB diagnostic
+threshold for benchmarks; non-positive or invalid values retain the default.
 
 See [`../docs/implementation/bootstrap-productization.md`](../docs/implementation/bootstrap-productization.md)
 for the stage0 manifest, release, compatibility and deletion gates. Until the bridge release is
