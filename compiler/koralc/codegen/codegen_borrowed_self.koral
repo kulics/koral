@@ -1856,6 +1856,27 @@ let compute_observable_drop_defs(codegen: CodeGen): Dict[UInt, Bool] = {
 /// 使用点位置：块号 + 语句号（终结子占用「语句数」这个号）。
 type MoveBlockPos(block_index: Int, statement_index: Int);
 
+private type MoveSiteKey(local_index: Int, block_index: Int, statement_index: Int);
+
+given MoveSiteKey: Eq {
+    public equals(self, other: MoveSiteKey): Bool = {
+        return self.local_index == other.local_index
+            and self.block_index == other.block_index
+            and self.statement_index == other.statement_index;
+    };
+};
+
+given MoveSiteKey: Hash {
+    public hash(self): UInt = {
+        let mutable hash = stable_hash_combine_value(
+            UInt(2166136261),
+            UInt(self.local_index),
+        );
+        hash = stable_hash_combine_value(hash, UInt(self.block_index));
+        return stable_hash_combine_value(hash, UInt(self.statement_index));
+    };
+};
+
 /// 判 G 扫描队列项：从块内某语句号起向后扫描。
 type mutable MoveScanEntry(block_index: Int, start_statement: Int);
 
@@ -1866,7 +1887,7 @@ type mutable MoveScanEntry(block_index: Int, start_statement: Int);
 /// 会打架，整局部排除。`block_successors` 是 CFG 后继（块下标），`i` 处是
 /// 第 i 块的后继；`block_statements[i]` 是第 i 块的语句数（终结子的语句号）。
 type mutable MoveUseTable(
-    mutable flags: Dict[Int, Dict[Int, Dict[Int, UInt]]],
+    mutable flags: Dict[MoveSiteKey, UInt],
     mutable copy_sites: Dict[Int, List[MoveBlockPos]],
     mutable consumed_elsewhere: Dict[Int, Bool],
     mutable block_successors: List[List[Int]],
@@ -1889,16 +1910,12 @@ private let move_table_note(
     local_id: MIRLocalID,
     bits: UInt,
 ): Void = {
-    let key = local_id.raw_value;
-    let mutable by_block = when table.flags.get(key) in {
-        .Some(existing) then existing,
-        .None() then Dict[Int, Dict[Int, UInt]].new(),
-    };
-    let mutable by_stmt = when by_block.get(table.block_index) in {
-        .Some(existing) then existing,
-        .None() then Dict[Int, UInt].new(),
-    };
-    let prev = when by_stmt.get(table.statement_index) in {
+    let site = MoveSiteKey(
+        local_id.raw_value,
+        table.block_index,
+        table.statement_index,
+    );
+    let prev = when table.flags.get(site) in {
         .Some(existing) then existing,
         .None() then UInt(0),
     };
@@ -1907,9 +1924,7 @@ private let move_table_note(
     if (prev & UInt(1)) != UInt(0) and (bits & UInt(1)) != UInt(0) then {
         next = next | UInt(8);
     };
-    by_stmt.insert(table.statement_index, next);
-    by_block.insert(table.block_index, by_stmt);
-    table.flags.insert(key, by_block);
+    table.flags.insert(site, next);
 };
 
 private let move_table_note_use(table: MoveUseTable, local_id: MIRLocalID): Void = {
@@ -2202,7 +2217,7 @@ private let move_walk_value(value: MIRValue, table: MoveUseTable): Void = {
 /// 构建整函数的值读/定义位置表 + CFG 后继表。
 let build_move_use_table(codegen: CodeGen, function: MIRFunction): MoveUseTable = {
     let table = MoveUseTable(
-        Dict[Int, Dict[Int, Dict[Int, UInt]]].new(),
+        Dict[MoveSiteKey, UInt].new(),
         Dict[Int, List[MoveBlockPos]].new(),
         Dict[Int, Bool].new(),
         List[List[Int]].new(),
@@ -2306,16 +2321,9 @@ private let move_flags_at(
     block_index: Int,
     statement_index: Int,
 ): UInt = {
-    return when table.flags.get(local_key) in {
-        .Some(by_block) then when by_block.get(block_index) in {
-            .Some(by_stmt) then when by_stmt.get(statement_index) in {
-                .Some(bits) then bits,
-                .None() then UInt(0),
-            },
-            .None() then UInt(0),
-        },
-        .None() then UInt(0),
-    };
+    return table.flags.get(
+        MoveSiteKey(local_key, block_index, statement_index),
+    ) or else UInt(0);
 };
 
 /// 判 G（末次使用）：从使用点 U 出发的每条执行路径（含回边，语句粒度）在
@@ -2343,11 +2351,7 @@ private let move_site_is_last_use(
     };
     let mutable work = List[MoveScanEntry].new();
     work.push(MoveScanEntry(site.block_index, site.statement_index + 1));
-    let mutable visited = Dict[Int, Dict[Int, Bool]].new();
-    let start_key = site.block_index;
-    let mutable start_seen = Dict[Int, Bool].new();
-    start_seen.insert(1, true);
-    visited.insert(start_key, start_seen);
+    let mutable visited = Set[Int].new();
     let mutable cursor = 0;
     while cursor < work.count() then {
         let entry = work[cursor];
@@ -2369,13 +2373,8 @@ private let move_site_is_last_use(
         if not cut then {
             let successors = table.block_successors[entry.block_index];
             for succ in successors then {
-                let mutable seen = when visited.get(succ) in {
-                    .Some(existing) then existing,
-                    .None() then Dict[Int, Bool].new(),
-                };
-                if seen.get(0) is .None() then {
-                    seen.insert(0, true);
-                    visited.insert(succ, seen);
+                if not visited.contains(succ) then {
+                    visited.insert(succ);
                     work.push(MoveScanEntry(succ, 0));
                 };
             };
