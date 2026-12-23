@@ -9,6 +9,7 @@ public type mutable MIRLowerer(
     protected context: CompilerContext,
     protected mutable pending_work_items: List[MIRFunctionWorkItem],
     protected mutable streaming_nodes_prepared: Bool,
+    protected mutable contains_generic_type_cache: Dict[Type, Bool],
     protected mutable diagnostics: DiagnosticCollector,
 );
 
@@ -173,8 +174,19 @@ given MIRLowerer {
             context,
             List[MIRFunctionWorkItem].new(),
             false,
+            Dict[Type, Bool].new(),
             DiagnosticCollector.new(),
         );
+
+    contains_generic_parameter(self, t: Type): Bool = {
+        when self.contains_generic_type_cache.get(t) in {
+            .Some(result) then return result,
+            .None() then {},
+        };
+        let result = self.context.contains_generic_parameter(t);
+        self.contains_generic_type_cache.insert(t, result);
+        return result;
+    };
 
     /// Dedup by IDENTITY: (concrete type, trait DECLARATION, trait arguments).
     ///
@@ -365,13 +377,13 @@ given MIRLowerer {
                     let mutable method_symbols = List[Symbol].new();
                     for member_ref in members then {
                         let symbol = self.make_given_member_symbol(member_ref);
-                        if not self.context.contains_generic_parameter(
+                        if not self.contains_generic_parameter(
                             symbol.symbol_type,
                         ) then {
                             method_symbols.push(symbol);
                         };
                     };
-                    if not self.context.contains_generic_parameter(target_type) then {
+                    if not self.contains_generic_parameter(target_type) then {
                         collected_globals.push(
                             MIRGlobal.Given(
                                 target_type,
@@ -391,7 +403,7 @@ given MIRLowerer {
                     let mutable method_symbols = List[Symbol].new();
                     for member_ref in members then {
                         let symbol = self.make_given_member_symbol(member_ref);
-                        if not self.context.contains_generic_parameter(
+                        if not self.contains_generic_parameter(
                             symbol.symbol_type,
                         ) then {
                             method_symbols.push(symbol);
@@ -399,11 +411,11 @@ given MIRLowerer {
                     };
                     let mutable trait_args_concrete = true;
                     for arg in copied_trait_args then {
-                        if self.context.contains_generic_parameter(arg) then {
+                        if self.contains_generic_parameter(arg) then {
                             trait_args_concrete = false;
                         };
                     };
-                    if not self.context.contains_generic_parameter(target_type) and trait_args_concrete then {
+                    if not self.contains_generic_parameter(target_type) and trait_args_concrete then {
                         collected_globals.push(
                             MIRGlobal.Given(
                                 target_type,
@@ -996,6 +1008,7 @@ given MIRLowerer {
             kind,
             body,
             self.context,
+            self.contains_generic_type_cache,
         );
         let function = (builder).lower();
         if builder.emitted_diagnostics().has_errors() then {
@@ -1006,7 +1019,7 @@ given MIRLowerer {
 
     should_lower_function(self, identifier: Symbol): Bool = {
         let _ = self;
-        return not self.context.contains_generic_parameter(identifier.symbol_type);
+        return not self.contains_generic_parameter(identifier.symbol_type);
     };
 
     make_global_initializer_symbol(self, identifier: Symbol): Symbol = {
@@ -1057,7 +1070,7 @@ given MIRLowerer {
         let mutable function_type = rebuilt_function_type;
         if not is_drop_method then {
             function_type = when self.context.get_function_type(member.def_id) in {
-                .Some(t) then if self.context.contains_generic_parameter(t) and not self.context.contains_generic_parameter(
+                .Some(t) then if self.contains_generic_parameter(t) and not self.contains_generic_parameter(
                     rebuilt_function_type,
                 ) then rebuilt_function_type else t,
                 .None() then rebuilt_function_type,

@@ -43,6 +43,7 @@ type mutable MIRFunctionBuilder(
     // O(操作数×locals) 是 MIR 降级在大函数上超线性的来源。make_local 单一
     // 创建点顺手登记，查询 O(1)；查不到再回退扫描兜底。
     mutable local_type_by_id: Dict[Int, Type],
+    mutable contains_generic_type_cache: Dict[Type, Bool],
     mutable blocks: List[MIRBasicBlock],
     mutable current_block_index: Int,
     mutable terminated_blocks: Set[Int],
@@ -82,6 +83,7 @@ given MIRFunctionBuilder {
         kind: MIRFunctionKind,
         body: TypedExpr,
         context: CompilerContext,
+        contains_generic_type_cache: Dict[Type, Bool],
     ): MIRFunctionBuilder = {
         return MIRFunctionBuilder(
             program,
@@ -97,6 +99,7 @@ given MIRFunctionBuilder {
             0,
             List[MIRLocal].new(),
             Dict[Int, Type].new(),
+            contains_generic_type_cache,
             List[MIRBasicBlock].new(),
             0,
             Set[Int].new(),
@@ -118,6 +121,16 @@ given MIRFunctionBuilder {
     };
 
     public emitted_diagnostics(self): DiagnosticCollector = self.diagnostics;
+
+    contains_generic_parameter(self, t: Type): Bool = {
+        when self.contains_generic_type_cache.get(t) in {
+            .Some(result) then return result,
+            .None() then {},
+        };
+        let result = self.context.contains_generic_parameter(t);
+        self.contains_generic_type_cache.insert(t, result);
+        return result;
+    };
 
     report_lowering_error(self, message: String): Void = {
         let file_path = self.context.get_source_file(self.identifier.def_id) or else "";
