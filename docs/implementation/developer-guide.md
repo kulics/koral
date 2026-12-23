@@ -193,7 +193,7 @@ default `-O1`):
 ```bash
 koralc build app.koral -o out --debug     # clang -O0 -g  (unoptimized, debuggable)
 koralc build app.koral -o out             # clang -O1     (default, unchanged behaviour)
-koralc build app.koral -o out --release   # clang -O2     (optimized)
+koralc build app.koral -o out --release   # clang -O3     (optimized)
 koralc build app.koral -o out --optimize 3
 ```
 
@@ -556,20 +556,20 @@ RUNTIME_C_SOURCES=(std/koral_runtime.c std/runtime/*.c)
 while read -r module; do
   stem=$([ "$module" = metadata ] && echo koralc_metadata || echo "koralc_$module")
   clang -c "bin/compiler-stage2/$stem.c" -I std -I bin/compiler-stage2 \
-    -o "bin/compiler-stage2/$stem.o" -Wno-everything -O2
+    -o "bin/compiler-stage2/$stem.o" -Wno-everything -O3
 done < bin/compiler-stage2/koralc_modules.txt
 clang bin/compiler-stage2/*.o "${RUNTIME_C_SOURCES[@]}" -I std \
-  -o bin/compiler-stage2/koralc -Wno-everything -O2
+  -o bin/compiler-stage2/koralc -Wno-everything -O3
 
 # 4) Generate later stages one step at a time
 ./bin/compiler-stage2/koralc emit-c --package-config compiler/koral.json --target-module koralc -o bin/compiler-stage3
 while read -r module; do
   stem=$([ "$module" = metadata ] && echo koralc_metadata || echo "koralc_$module")
   clang -c "bin/compiler-stage3/$stem.c" -I std -I bin/compiler-stage3 \
-    -o "bin/compiler-stage3/$stem.o" -Wno-everything -O2
+    -o "bin/compiler-stage3/$stem.o" -Wno-everything -O3
 done < bin/compiler-stage3/koralc_modules.txt
 clang bin/compiler-stage3/*.o "${RUNTIME_C_SOURCES[@]}" -I std \
-  -o bin/compiler-stage3/koralc -Wno-everything -O2
+  -o bin/compiler-stage3/koralc -Wno-everything -O3
 ./bin/compiler-stage3/koralc emit-c --package-config compiler/koral.json --target-module koralc -o bin/compiler-stage4
 ```
 

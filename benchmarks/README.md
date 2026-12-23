@@ -80,8 +80,8 @@ the LCG is reduced modulo 2^31 each step for the same reason. Each language
 uses its standard library's idiomatic container and sort implementations —
 that is the comparison being asked about. Specifically:
 
-- **Optimization level**: every binary is built at its -O2 tier —
-  `koralc --release` (clang -O2), `go build` (always on), `swiftc -O`,
+- **Optimization level**: every binary is built at its optimized tier —
+  `koralc --release` (clang -O3), `go build` (always on), `swiftc -O`,
   `rustc -C opt-level=2`.
 - **Capacity init**: every container is pre-sized to its final element count
   up front (`new(capacity =)` / `reserveCapacity` / `make(..., n)` /

@@ -638,7 +638,7 @@ public class Driver {
         options.optimizeArgs = ["-O0", "-g"]
         i += 1
       } else if arg == "--release" {
-        options.optimizeArgs = ["-O2"]
+        options.optimizeArgs = ["-O3"]
         i += 1
       } else if arg == "--optimize" {
         if i + 1 < remainingArgs.count, !remainingArgs[i + 1].hasPrefix("-") {
@@ -2318,7 +2318,7 @@ public class Driver {
 
       Build mode (selects the clang flags used for the generated C):
         --debug                   -O0 -g   (unoptimized, debuggable)
-        --release                 -O2      (optimized)
+        --release                 -O3      (optimized)
         --optimize <level>        Explicit clang level: 0, 1, 2, 3, s or fast
                                   Default: -O1
 

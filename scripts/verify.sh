@@ -186,7 +186,7 @@ compile_generated_output() {
     object="$output_dir/${stem}.o"
     test -s "$source"
     "$CLANG" -c "$source" -I std -I "$output_dir" -o "$object" \
-      -Wno-everything -O2 &
+      -Wno-everything -O3 &
     pending_pids+=("$!")
     generated_objects+=("$object")
     if [ "${#pending_pids[@]}" -ge "$parallel_limit" ]; then
@@ -200,9 +200,9 @@ compile_generated_output() {
     wait "$pending"
   done
 
-  compile_runtime_objects "$output_dir/verify_runtime" -O2
+  compile_runtime_objects "$output_dir/verify_runtime" -O3
   "$CLANG" "${generated_objects[@]}" "${RUNTIME_OBJECTS[@]}" -I std \
-    -o "$executable" -Wno-everything -O2 $LINK_LIBS $WIN_STACK
+    -o "$executable" -Wno-everything -O3 $LINK_LIBS $WIN_STACK
 }
 
 compare_generated_outputs() {

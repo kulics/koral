@@ -197,7 +197,7 @@ compile_generated_output() {
     source="$output_dir/${stem}.c"
     object="$output_dir/${stem}.o"
     "$CLANG" -c "$source" -I std -I "$output_dir" -o "$object" \
-      -Wno-everything -O2 &
+      -Wno-everything -O3 &
     pending_pids+=("$!")
     generated_objects+=("$object")
     if [ "${#pending_pids[@]}" -ge 8 ]; then
@@ -207,7 +207,7 @@ compile_generated_output() {
   done < "$output_dir/koralc_modules.txt"
   for pending in "${pending_pids[@]}"; do wait "$pending"; done
   "$CLANG" "${generated_objects[@]}" "${RUNTIME_C_SOURCES[@]}" -I std \
-    -o "$executable" -Wno-everything -O2 $LINK_LIBS $WIN_STACK
+    -o "$executable" -Wno-everything -O3 $LINK_LIBS $WIN_STACK
 }
 
 compare_generated_outputs() {

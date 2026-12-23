@@ -21,7 +21,7 @@ build_failures=0
 for case_dir in "$ROOT"/cases/*/; do
   name="$(basename "$case_dir")"
   echo "== build $name"
-  # Both languages at their always-on -O2 tier: koralc --release is clang -O2,
+  # Both languages at their optimized release tier: koralc --release is clang -O3,
   # go build always optimizes.
   rm -f "$BUILD/koral-$name/main" "$BUILD/koral-$name/main.exe"
   "$KORALC" build "$case_dir/main.koral" --release -o "$BUILD/koral-$name" \
