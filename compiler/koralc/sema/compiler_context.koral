@@ -30,6 +30,9 @@ public type mutable CompilerContext(
     // layout_key 链占自举 emit 的一到两成），同一类型的答案是稳定字符串。
     // 与 c_type_name_cache 同款，按 Type 结构键缓存，递归子键也走缓存。
     protected mutable layout_key_cache: Dict[Type, String],
+    // The answer depends on nominal fields/type arguments; every mutation below
+    // clears this cache before publishing new type metadata.
+    protected mutable contains_generic_type_cache: Dict[Type, Bool],
 
     // 名义值依赖 / 环判定备忘录：类型声明拓扑排序对每个定义重算一遍
     // 字段依赖并做无备忘 DFS（profile 尾段 contains_nominal_value_cycle
@@ -66,6 +69,7 @@ given CompilerContext {
             Dict[UInt, ConcreteExprSource].new(),
             Dict[MethodOwner, Dict[String, List[FunctionParamSpec]]].new(),
             Dict[Type, String].new(),
+            Dict[Type, Bool].new(),
             Dict[UInt, List[DefId]].new(),
             Dict[Type, List[DefId]].new(),
             Dict[UInt, Set[UInt]].new(),
@@ -85,6 +89,7 @@ given CompilerContext {
             Dict[UInt, ConcreteExprSource].new(),
             Dict[MethodOwner, Dict[String, List[FunctionParamSpec]]].new(),
             Dict[Type, String].new(),
+            Dict[Type, Bool].new(),
             Dict[UInt, List[DefId]].new(),
             Dict[Type, List[DefId]].new(),
             Dict[UInt, Set[UInt]].new(),
@@ -1261,6 +1266,7 @@ given CompilerContext {
         template_name: Option[String],
         template_def_id: DefId,
     ): Void = {
+        self.contains_generic_type_cache.clear();
         self.def_id_map.set_struct_info(
             def_id,
             StructTypeInfo(
@@ -1282,6 +1288,7 @@ given CompilerContext {
         template_name: Option[String],
         template_def_id: DefId,
     ): Void = {
+        self.contains_generic_type_cache.clear();
         self.def_id_map.set_enum_info(
             def_id,
             EnumTypeInfo(
@@ -1395,26 +1402,32 @@ given CompilerContext {
     };
 
     public set_struct_info(self, def_id: DefId, info: StructTypeInfo): Void = {
+        self.contains_generic_type_cache.clear();
         self.def_id_map.set_struct_info(def_id, info);
     };
 
     public set_enum_info(self, def_id: DefId, info: EnumTypeInfo): Void = {
+        self.contains_generic_type_cache.clear();
         self.def_id_map.set_enum_info(def_id, info);
     };
 
     public set_struct_fields(self, def_id: DefId, fields: List[StructField]): Void = {
+        self.contains_generic_type_cache.clear();
         self.def_id_map.set_struct_fields(def_id, fields);
     };
 
     public set_foreign_struct_fields(self, def_id: DefId, fields: List[StructField]): Void = {
+        self.contains_generic_type_cache.clear();
         self.def_id_map.set_foreign_struct_fields(def_id, fields);
     };
 
     public set_enum_cases(self, def_id: DefId, cases: List[EnumCaseInfo]): Void = {
+        self.contains_generic_type_cache.clear();
         self.def_id_map.set_enum_cases(def_id, cases);
     };
 
     public add_type(self, def_id: DefId, t: Type): Void = {
+        self.contains_generic_type_cache.clear();
         self.def_id_map.add_type(def_id, t);
     };
 
@@ -1640,7 +1653,13 @@ given CompilerContext {
 
     /// 检查类型是否包含泛型参数
     public contains_generic_parameter(self, t: Type): Bool = {
-        return type_contains_generic_parameter(t, self);
+        when self.contains_generic_type_cache.get(t) in {
+            .Some(result) then return result,
+            .None() then {},
+        };
+        let result = type_contains_generic_parameter(t, self);
+        self.contains_generic_type_cache.insert(t, result);
+        return result;
     };
 
     /// 检查类型表面是否仍提及未解析的泛型占位。
