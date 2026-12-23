@@ -275,7 +275,12 @@ private let append_cache_input(
     builder.push_byte('\n');
 };
 
-private let runtime_cache_base_input(
+private let cache_file_digest(path: String): Result[String] = {
+    let content = read_text_file(path.to_path()) or return;
+    return Result[String].Ok(module_identity_hash(content));
+};
+
+private let runtime_cache_base_digest(
     std_path: String,
     clang: String,
     optimize_args: List[String],
@@ -285,7 +290,7 @@ private let runtime_cache_base_input(
     let clang_resolved = canonical_path(clang.to_path()) or return;
     let clang_info = file_info(clang_resolved) or return;
     let mutable input = StringBuilder.new();
-    append_cache_input(input, "schema", "koral-runtime-object-v1");
+    append_cache_input(input, "schema", "koral-runtime-object-v2");
     append_cache_input(input, "abi", compiler_runtime_abi_version.to_string());
     append_cache_input(input, "os", host_os().name());
     append_cache_input(input, "arch", host_arch().name());
@@ -318,40 +323,43 @@ private let runtime_cache_base_input(
         append_cache_input(input, "dependency-path", dependency.to_string());
         append_cache_input(input, "dependency-content", content);
     };
-    return Result[String].Ok(input.to_string());
+    return Result[String].Ok(module_identity_hash(input.to_string()));
 };
 
 private let runtime_cache_key(
-    base_input: String,
+    base_digest: String,
     source: String,
 ): Result[String] = {
     let source_resolved = canonical_path(source.to_path()) or return;
-    let content = read_text_file(source_resolved) or return;
+    let source_digest = cache_file_digest(source_resolved.to_string()) or return;
     let mutable input = StringBuilder.new();
-    input.push_string(base_input);
+    append_cache_input(input, "base-digest", base_digest);
     append_cache_input(input, "source-path", source_resolved.to_string());
-    append_cache_input(input, "source-content", content);
+    append_cache_input(input, "source-digest", source_digest);
     return Result[String].Ok(module_identity_hash(input.to_string()));
 };
 
 private let generated_cache_key(
-    base_input: String,
+    base_digest: String,
     source: String,
-    common_header: String,
+    common_header_digest: Option[String],
 ): Result[String] = {
     let source_path = source.to_path();
-    let content = read_text_file(source_path) or return;
+    let source_digest = cache_file_digest(source_path.to_string()) or return;
     let mutable input = StringBuilder.new();
-    input.push_string(base_input);
-    append_cache_input(input, "generated-schema", "koral-generated-object-v1");
-    append_cache_input(input, "source-content", content);
+    append_cache_input(input, "base-digest", base_digest);
+    append_cache_input(input, "generated-schema", "koral-generated-object-v2");
+    append_cache_input(input, "source-digest", source_digest);
     let own_header = source_path.with_ext_name(".h");
-    for dependency in [own_header, common_header.to_path()] then {
-        if path_exists(dependency) then {
-            let dependency_content = read_text_file(dependency) or return;
-            append_cache_input(input, "dependency-content", dependency_content);
-        };
+    if path_exists(own_header) then {
+        let own_header_digest = cache_file_digest(own_header.to_string()) or return;
+        append_cache_input(input, "own-header-digest", own_header_digest);
     };
+    append_cache_input(
+        input,
+        "common-header-digest",
+        common_header_digest or else "",
+    );
     return Result[String].Ok(module_identity_hash(input.to_string()));
 };
 
@@ -1938,15 +1946,16 @@ private let run_clang(
 
     let sdk_path = macos_sdk_path();
     let cache_dir = runtime_object_cache_directory();
-    let generated_cache_dir = generated_object_cache_directory();
+    let mutable generated_cache_dir = generated_object_cache_directory();
     let mutable cache_base = Option[String].None();
     when cache_dir in {
         .Some(_) then {
-            when runtime_cache_base_input(std_path, clang, optimize_args, sdk_path) in {
+            when runtime_cache_base_digest(std_path, clang, optimize_args, sdk_path) in {
                 .Ok(input) then {
                     cache_base = Option[String].Some(input);
                 },
                 .Error(e) then {
+                    generated_cache_dir = Option[Path].None();
                     eprintln(
                         "warning: runtime object cache disabled: \(e.message())",
                     );
@@ -1990,6 +1999,20 @@ private let run_clang(
     let c_stem = if c_ext.is_empty() then c_base
     else c_base.substring(.Until(c_base.count() - c_ext.count()));
     let common_header = c_path.dir_name().join("\(c_stem)_common.h").to_string();
+    let mutable common_header_digest = Option[String].None();
+    if cache_base is .Some(_) and generated_cache_dir is .Some(_)
+        and path_exists(common_header.to_path()) then {
+        when cache_file_digest(common_header) in {
+            .Ok(digest) then {
+                common_header_digest = Option[String].Some(digest);
+            },
+            .Error(e) then {
+                eprintln(
+                    "warning: generated object cache disabled: \(e.message())",
+                );
+            },
+        };
+    };
     for generated in generated_sources then {
         obj_stems.insert(generated.object_stem, 1);
         let mutable object_file = out_dir.to_path().join(
@@ -2004,7 +2027,7 @@ private let run_clang(
                         when generated_cache_key(
                             base_input,
                             generated.source,
-                            common_header,
+                            common_header_digest,
                         ) in {
                             .Ok(key) then {
                                 let cached = directory.join(

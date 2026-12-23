@@ -194,7 +194,11 @@ public class Driver {
     target += "\n"
   }
 
-  private func runtimeCacheBaseInput(
+  private func cacheFileDigest(_ url: URL) throws -> String {
+    moduleIdentityHash(try String(contentsOf: url, encoding: .utf8))
+  }
+
+  private func runtimeCacheBaseDigest(
     stdPath: String,
     clangPath: String,
     optimizeArgs: [String],
@@ -213,7 +217,7 @@ public class Driver {
     )
 
     var input = ""
-    appendCacheInput(&input, "schema", "koral-runtime-object-v1")
+    appendCacheInput(&input, "schema", "koral-runtime-object-v2")
     appendCacheInput(&input, "abi", String(CodeGen.runtimeABIVersion))
     appendCacheInput(&input, "os", hostOSAtom)
     appendCacheInput(&input, "arch", BuildTarget.archAtom)
@@ -238,14 +242,15 @@ public class Driver {
       )
       appendCacheInput(&input, "dependency-content", try String(contentsOf: url, encoding: .utf8))
     }
-    return input
+    return moduleIdentityHash(input)
   }
 
   private func runtimeCacheKey(
-    baseInput: String,
+    baseDigest: String,
     sourceURL: URL
   ) throws -> String {
-    var input = baseInput
+    var input = ""
+    appendCacheInput(&input, "base-digest", baseDigest)
     appendCacheInput(
       &input,
       "source-path",
@@ -253,35 +258,34 @@ public class Driver {
     )
     appendCacheInput(
       &input,
-      "source-content",
-      try String(contentsOf: sourceURL, encoding: .utf8)
+      "source-digest",
+      try cacheFileDigest(sourceURL)
     )
     return moduleIdentityHash(input)
   }
 
   private func generatedCacheKey(
-    baseInput: String,
+    baseDigest: String,
     sourceURL: URL,
-    commonHeaderURL: URL
+    commonHeaderDigest: String?
   ) throws -> String {
-    var input = baseInput
-    appendCacheInput(&input, "generated-schema", "koral-generated-object-v1")
+    var input = ""
+    appendCacheInput(&input, "base-digest", baseDigest)
+    appendCacheInput(&input, "generated-schema", "koral-generated-object-v2")
     appendCacheInput(
       &input,
-      "source-content",
-      try String(contentsOf: sourceURL, encoding: .utf8)
+      "source-digest",
+      try cacheFileDigest(sourceURL)
     )
     let ownHeaderURL = sourceURL.deletingPathExtension().appendingPathExtension("h")
-    for dependencyURL in [ownHeaderURL, commonHeaderURL] {
-      guard FileManager.default.fileExists(atPath: dependencyURL.path) else {
-        continue
-      }
+    if FileManager.default.fileExists(atPath: ownHeaderURL.path) {
       appendCacheInput(
         &input,
-        "dependency-content",
-        try String(contentsOf: dependencyURL, encoding: .utf8)
+        "own-header-digest",
+        try cacheFileDigest(ownHeaderURL)
       )
     }
+    appendCacheInput(&input, "common-header-digest", commonHeaderDigest ?? "")
     return moduleIdentityHash(input)
   }
 
@@ -1476,10 +1480,10 @@ public class Driver {
 
     let runtimeCacheDirectory = cacheDirectory()
     let generatedObjectCacheDirectory = generatedCacheDirectory()
-    var runtimeCacheInput: String?
+    var runtimeCacheDigest: String?
     if let runtimeCacheDirectory {
       do {
-        runtimeCacheInput = try runtimeCacheBaseInput(
+        runtimeCacheDigest = try runtimeCacheBaseDigest(
           stdPath: stdPath,
           clangPath: clangPath,
           optimizeArgs: optimizeArgs,
@@ -1518,13 +1522,19 @@ public class Driver {
     var units: [NativeCompileUnit] = []
     let commonHeaderURL = cFileURL.deletingLastPathComponent()
       .appendingPathComponent("\(baseName)_common.h")
+    var commonHeaderDigest: String?
+    if generatedObjectCacheDirectory != nil,
+       runtimeCacheDigest != nil,
+       FileManager.default.fileExists(atPath: commonHeaderURL.path) {
+      commonHeaderDigest = try cacheFileDigest(commonHeaderURL)
+    }
     for source in generatedSources {
       let localObjectURL = outputDirectory.appendingPathComponent(source.objectStem + ".o")
-      if let generatedObjectCacheDirectory, let runtimeCacheInput {
+      if let generatedObjectCacheDirectory, let runtimeCacheDigest {
         let key = try generatedCacheKey(
-          baseInput: runtimeCacheInput,
+          baseDigest: runtimeCacheDigest,
           sourceURL: source.sourceURL,
-          commonHeaderURL: commonHeaderURL
+          commonHeaderDigest: commonHeaderDigest
         )
         let cacheURL = generatedObjectCacheDirectory.appendingPathComponent(
           "\(source.objectStem)-\(key).o"
@@ -1585,9 +1595,9 @@ public class Driver {
       objectStems[stem] = count + 1
       let uniqueStem = count == 0 ? stem : "\(stem)_\(count)"
       let localObjectURL = outputDirectory.appendingPathComponent(uniqueStem + ".o")
-      if let runtimeCacheDirectory, let runtimeCacheInput {
+      if let runtimeCacheDirectory, let runtimeCacheDigest {
         let key = try runtimeCacheKey(
-          baseInput: runtimeCacheInput,
+          baseDigest: runtimeCacheDigest,
           sourceURL: runtimeURL
         )
         let cacheURL = runtimeCacheDirectory.appendingPathComponent("\(stem)-\(key).o")
