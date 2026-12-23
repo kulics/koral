@@ -24,10 +24,11 @@ The self-hosting compiler is intentionally release-built because the generated c
 full frontend several times during bootstrap. Set `KORAL_PROFILE_PHASES=1` to print type-check,
 monomorphization, MIR, codegen and C-compilation timings from either compiler implementation.
 
-Builds cache the runtime's C object files by content, compiler ABI, clang identity, SDK, host and
-optimization flags. Runtime cache misses compile in parallel. The seed and self-hosting compilers
-share the default per-user cache; set `KORAL_CACHE_DIR` to relocate it or
-`KORAL_DISABLE_CACHE=1` for a cache-free diagnostic build.
+Builds cache runtime and generated-module C object files by content, compiler ABI, clang identity,
+SDK, host and optimization flags. Generated units include their module and common headers in the
+key, and cache misses compile in parallel. The seed and self-hosting compilers share the default
+per-user cache; set `KORAL_CACHE_DIR` to relocate it or `KORAL_DISABLE_CACHE=1` for a cache-free
+diagnostic build.
 
 Large programs emit stable module-hash C/header translation units directly and compile them in
 parallel; the compiler never first writes a monolithic generated C amalgamation. POSIX optimized

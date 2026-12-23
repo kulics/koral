@@ -234,19 +234,25 @@ private let object_cache_base_path(): Option[Path] = {
     };
 };
 
-private let runtime_object_cache_directory(): Option[Path] = {
+private let object_cache_directory(namespace: String): Option[Path] = {
     let base = object_cache_base_path() or else {
         return Option[Path].None();
     };
-    let cache_dir = base.join("runtime").join("v1");
+    let cache_dir = base.join(namespace).join("v1");
     create_dir_all(cache_dir) or let e in {
         eprintln(
-            "warning: runtime object cache disabled: \(cache_dir.to_string()): \(e.message())",
+            "warning: \(namespace) object cache disabled: \(cache_dir.to_string()): \(e.message())",
         );
         return Option[Path].None();
     };
     return Option[Path].Some(cache_dir);
 };
+
+private let runtime_object_cache_directory(): Option[Path] =
+    object_cache_directory("runtime");
+
+private let generated_object_cache_directory(): Option[Path] =
+    object_cache_directory("generated");
 
 private let append_cache_input(
     builder: StringBuilder,
@@ -318,6 +324,27 @@ private let runtime_cache_key(
     return Result[String].Ok(module_identity_hash(input.to_string()));
 };
 
+private let generated_cache_key(
+    base_input: String,
+    source: String,
+    common_header: String,
+): Result[String] = {
+    let source_path = source.to_path();
+    let content = read_text_file(source_path) or return;
+    let mutable input = StringBuilder.new();
+    input.push_string(base_input);
+    append_cache_input(input, "generated-schema", "koral-generated-object-v1");
+    append_cache_input(input, "source-content", content);
+    let own_header = source_path.with_ext_name(".h");
+    for dependency in [own_header, common_header.to_path()] then {
+        if path_exists(dependency) then {
+            let dependency_content = read_text_file(dependency) or return;
+            append_cache_input(input, "dependency-content", dependency_content);
+        };
+    };
+    return Result[String].Ok(module_identity_hash(input.to_string()));
+};
+
 private let is_nonempty_file(path: String): Bool = {
     return when file_info(path.to_path()) in {
         .Ok(info) then info.is_file() and info.file_size() > 0,
@@ -325,7 +352,7 @@ private let is_nonempty_file(path: String): Bool = {
     };
 };
 
-private let remove_runtime_cache_temporary(path: String): Void = {
+private let remove_object_cache_temporary(path: String): Void = {
     if not path_exists(path.to_path()) then {
         return;
     };
@@ -333,18 +360,18 @@ private let remove_runtime_cache_temporary(path: String): Void = {
         .Ok(_) then {},
         .Error(e) then {
             eprintln(
-                "warning: could not remove runtime object temporary \(path): \(e.message())",
+                "warning: could not remove object cache temporary \(path): \(e.message())",
             );
         },
     };
 };
 
-private let publish_runtime_cache_object(
+private let publish_object_cache_object(
     object_file: String,
     cache_file: String,
 ): String = {
     if is_nonempty_file(cache_file) then {
-        remove_runtime_cache_temporary(object_file);
+        remove_object_cache_temporary(object_file);
         return cache_file;
     };
     if path_exists(cache_file.to_path()) then {
@@ -352,7 +379,7 @@ private let publish_runtime_cache_object(
             .Ok(_) then {},
             .Error(e) then {
                 eprintln(
-                    "warning: could not replace invalid runtime object cache entry \(cache_file): \(e.message())",
+                    "warning: could not replace invalid object cache entry \(cache_file): \(e.message())",
                 );
             },
         };
@@ -361,11 +388,11 @@ private let publish_runtime_cache_object(
         .Ok(_) then return cache_file,
         .Error(e) then {
             if is_nonempty_file(cache_file) then {
-                remove_runtime_cache_temporary(object_file);
+                remove_object_cache_temporary(object_file);
                 return cache_file;
             };
             eprintln(
-                "warning: runtime object cache publication failed for \(cache_file): \(e.message())",
+                "warning: object cache publication failed for \(cache_file): \(e.message())",
             );
             return object_file;
         },
@@ -1901,6 +1928,7 @@ private let run_clang(
 
     let sdk_path = macos_sdk_path();
     let cache_dir = runtime_object_cache_directory();
+    let generated_cache_dir = generated_object_cache_directory();
     let mutable cache_base = Option[String].None();
     when cache_dir in {
         .Some(_) then {
@@ -1944,14 +1972,64 @@ private let run_clang(
             };
         };
     };
+    let mutable generated_cache_hits = 0;
+    let mutable generated_cache_misses = 0;
+    let c_path = c_file.to_path();
+    let c_base = c_path.base_name();
+    let c_ext = c_path.ext_name();
+    let c_stem = if c_ext.is_empty() then c_base
+    else c_base.substring(.Until(c_base.count() - c_ext.count()));
+    let common_header = c_path.dir_name().join("\(c_stem)_common.h").to_string();
     for generated in generated_sources then {
         obj_stems.insert(generated.object_stem, 1);
+        let mutable object_file = out_dir.to_path().join(
+            generated.object_stem + ".o",
+        ).to_string();
+        let mutable cache_file = Option[String].None();
+        let mutable needs_compile = true;
+        when generated_cache_dir in {
+            .Some(directory) then {
+                when cache_base in {
+                    .Some(base_input) then {
+                        when generated_cache_key(
+                            base_input,
+                            generated.source,
+                            common_header,
+                        ) in {
+                            .Ok(key) then {
+                                let cached = directory.join(
+                                    "\(generated.object_stem)-\(key).o",
+                                ).to_string();
+                                if is_nonempty_file(cached) then {
+                                    object_file = cached;
+                                    needs_compile = false;
+                                    generated_cache_hits += 1;
+                                } else {
+                                    object_file = out_dir.to_path().join(
+                                        ".\(generated.object_stem)-\(current_pid())-\(key).o",
+                                    ).to_string();
+                                    cache_file = Option[String].Some(cached);
+                                    generated_cache_misses += 1;
+                                };
+                            },
+                            .Error(e) then {
+                                eprintln(
+                                    "warning: generated object cache disabled for \(generated.object_stem): \(e.message())",
+                                );
+                            },
+                        };
+                    },
+                    .None() then {},
+                };
+            },
+            .None() then {},
+        };
         units.push(
             NativeCompileUnit(
                 generated.source,
-                out_dir.to_path().join(generated.object_stem + ".o").to_string(),
-                Option[String].None(),
-                true,
+                object_file,
+                cache_file,
+                needs_compile,
                 false,
                 true,
             ),
@@ -2109,7 +2187,7 @@ private let run_clang(
     for unit in units then {
         obj_files.push(
             when unit.cache_file in {
-                .Some(cache_file) then publish_runtime_cache_object(
+                .Some(cache_file) then publish_object_cache_object(
                     unit.object_file,
                     cache_file,
                 ),
@@ -2120,6 +2198,9 @@ private let run_clang(
     if phase_timing_enabled() then {
         eprintln(
             "[cache] runtime objects hit=\(runtime_cache_hits) miss=\(runtime_cache_misses)",
+        );
+        eprintln(
+            "[cache] generated objects hit=\(generated_cache_hits) miss=\(generated_cache_misses)",
         );
     };
 

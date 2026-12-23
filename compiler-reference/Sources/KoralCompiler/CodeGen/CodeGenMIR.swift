@@ -1389,7 +1389,8 @@ final class MIRFunctionCodeEmitter {
   }
 
   private func nextLambdaName() -> String {
-    let name = "__koral_lambda_\(function.identifier.defId.id)_\(lambdaCounter)"
+    let owner = codeGen.cIdentifier(for: function.identifier)
+    let name = "__koral_lambda_\(moduleIdentityHash("lambda\u{0}\(owner)\u{0}\(lambdaCounter)"))"
     lambdaCounter += 1
     return name
   }
@@ -1468,8 +1469,10 @@ final class MIRFunctionCodeEmitter {
   ) -> MIRFunctionRenderResult {
     let savedBuffer = codeGen.buffer
     let savedIndent = codeGen.indent
+    let savedTempVarCounter = codeGen.tempVarCounter
     codeGen.buffer = ""
     codeGen.indent = "  "
+    codeGen.tempVarCounter = 0
 
     let planStart = DispatchTime.now()
     let plan = MIRFunctionEmitPlan.build(
@@ -1495,6 +1498,7 @@ final class MIRFunctionCodeEmitter {
 
     codeGen.buffer = savedBuffer
     codeGen.indent = savedIndent
+    codeGen.tempVarCounter = savedTempVarCounter
     return result
   }
 

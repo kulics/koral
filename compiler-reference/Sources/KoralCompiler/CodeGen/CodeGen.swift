@@ -2269,7 +2269,7 @@ public class CodeGen {
     if let existing = guardedDropDtorNameByTypeKey[key] {
       return existing
     }
-    let name = "__koral_guarded_dtor_\(guardedDropDtorDefs.count)"
+    let name = "__koral_guarded_dtor_\(moduleIdentityHash("guarded-dtor\u{0}\(key)"))"
     guardedDropDtorNameByTypeKey[key] = name
     guardedDropDtorDefs.append((name: name, pointer: dropFunctionPointer(for: type)))
     return name
@@ -2279,7 +2279,7 @@ public class CodeGen {
   private func materializeDropThunk(for type: Type) -> String {
     let key = type.cTypeName
     if let existing = dropThunkNameByTypeKey[key] { return existing }
-    let name = "__koral_drop_thunk_\(dropThunkDefs.count)"
+    let name = "__koral_drop_thunk_\(moduleIdentityHash("drop-thunk\u{0}\(key)"))"
     dropThunkNameByTypeKey[key] = name
 
     let savedBuffer = buffer

@@ -1382,7 +1382,7 @@ public final class TypeHandlerRegistry: @unchecked Sendable {
         if let existing = fixedArrayNameByKey[key] {
             return existing
         }
-        let name = "__koral_arr_\(fixedArrayTypedefs.count)"
+        let name = "__koral_arr_\(moduleIdentityHash("array-typedef\u{0}\(key)"))"
         fixedArrayNameByKey[key] = name
         fixedArrayTypedefs.append((name: name, size: size, element: element))
         return name
@@ -1403,7 +1403,7 @@ public final class TypeHandlerRegistry: @unchecked Sendable {
         if let existing = foreignFunctionNameByKey[key] {
             return existing
         }
-        let name = "__koral_fnptr_\(foreignFunctionTypedefs.count)"
+        let name = "__koral_fnptr_\(moduleIdentityHash("function-pointer-typedef\u{0}\(key)"))"
         foreignFunctionNameByKey[key] = name
         foreignFunctionTypedefs.append((name: name, params: params, returns: returns))
         return name

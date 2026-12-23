@@ -4876,7 +4876,9 @@ given MIRFunctionCodeEmitter {
     };
 
     next_lambda_name(self): String = {
-        let name = "__koral_lambda_\(self.function.identifier.def_id.id)_\(self.lambda_counter)";
+        let owner = self.codegen.callable_c_name(self.function.identifier);
+        let hash_input = "lambda\u{0}" + owner + "\u{0}" + self.lambda_counter.to_string();
+        let name = "__koral_lambda_\(module_identity_hash(hash_input))";
         self.lambda_counter += 1;
         return name;
     };
@@ -5725,8 +5727,10 @@ given CodeGen {
 
     public emit_mir_function_body(self, function: MIRFunction): MIRFunctionBodyText = {
         let saved_indent = self.indent;
+        let saved_temp_var_counter = self.temp_var_counter;
         self.indent = StringBuilder.new();
         self.indent.push_string(" ");
+        self.temp_var_counter = 0;
         let plan = build_mir_function_emit_plan(self, function);
         let mutable emitter = MIRFunctionCodeEmitter.new(self, function, plan);
         let saved_buffer = self.buffer;
@@ -5738,6 +5742,7 @@ given CodeGen {
             self.nested_function_definitions.push_string(nested);
         };
         self.indent = saved_indent;
+        self.temp_var_counter = saved_temp_var_counter;
         return MIRFunctionBodyText(body_text, emitter.saw_alloc_memory);
     };
 

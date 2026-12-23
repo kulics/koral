@@ -104,7 +104,7 @@ public class Driver {
     envFlag("KORAL_DISABLE_CACHE")
   }
 
-  private func cacheDirectory() -> URL? {
+  private func objectCacheDirectory(namespace: String) -> URL? {
     if cacheDisabled() {
       return nil
     }
@@ -143,7 +143,7 @@ public class Driver {
     }
 
     let directory = baseURL
-      .appendingPathComponent("runtime")
+      .appendingPathComponent(namespace)
       .appendingPathComponent("v1")
     do {
       try FileManager.default.createDirectory(
@@ -153,10 +153,18 @@ public class Driver {
       return directory
     } catch {
       writeStderr(
-        "warning: runtime object cache disabled: \(directory.path): \(error.localizedDescription)"
+        "warning: \(namespace) object cache disabled: \(directory.path): \(error.localizedDescription)"
       )
       return nil
     }
+  }
+
+  private func cacheDirectory() -> URL? {
+    objectCacheDirectory(namespace: "runtime")
+  }
+
+  private func generatedCacheDirectory() -> URL? {
+    objectCacheDirectory(namespace: "generated")
   }
 
   private func isNonemptyFile(_ url: URL) -> Bool {
@@ -242,7 +250,33 @@ public class Driver {
     return moduleIdentityHash(input)
   }
 
-  private func removeCachedRuntimeTemporary(_ objectURL: URL) {
+  private func generatedCacheKey(
+    baseInput: String,
+    sourceURL: URL,
+    commonHeaderURL: URL
+  ) throws -> String {
+    var input = baseInput
+    appendCacheInput(&input, "generated-schema", "koral-generated-object-v1")
+    appendCacheInput(
+      &input,
+      "source-content",
+      try String(contentsOf: sourceURL, encoding: .utf8)
+    )
+    let ownHeaderURL = sourceURL.deletingPathExtension().appendingPathExtension("h")
+    for dependencyURL in [ownHeaderURL, commonHeaderURL] {
+      guard FileManager.default.fileExists(atPath: dependencyURL.path) else {
+        continue
+      }
+      appendCacheInput(
+        &input,
+        "dependency-content",
+        try String(contentsOf: dependencyURL, encoding: .utf8)
+      )
+    }
+    return moduleIdentityHash(input)
+  }
+
+  private func removeCachedObjectTemporary(_ objectURL: URL) {
     guard FileManager.default.fileExists(atPath: objectURL.path) else {
       return
     }
@@ -250,14 +284,14 @@ public class Driver {
       try FileManager.default.removeItem(at: objectURL)
     } catch {
       writeStderr(
-        "warning: could not remove runtime object temporary \(objectURL.path): \(error.localizedDescription)"
+        "warning: could not remove object cache temporary \(objectURL.path): \(error.localizedDescription)"
       )
     }
   }
 
-  private func installCachedRuntimeObject(from objectURL: URL, to cacheURL: URL) -> URL {
+  private func installCachedObject(from objectURL: URL, to cacheURL: URL) -> URL {
     if isNonemptyFile(cacheURL) {
-      removeCachedRuntimeTemporary(objectURL)
+      removeCachedObjectTemporary(objectURL)
       return cacheURL
     }
 
@@ -266,7 +300,7 @@ public class Driver {
         try FileManager.default.removeItem(at: cacheURL)
       } catch {
         writeStderr(
-          "warning: could not replace invalid runtime object cache entry \(cacheURL.path): \(error.localizedDescription)"
+          "warning: could not replace invalid object cache entry \(cacheURL.path): \(error.localizedDescription)"
         )
       }
     }
@@ -276,11 +310,11 @@ public class Driver {
       return cacheURL
     } catch {
       if isNonemptyFile(cacheURL) {
-        removeCachedRuntimeTemporary(objectURL)
+        removeCachedObjectTemporary(objectURL)
         return cacheURL
       }
       writeStderr(
-        "warning: runtime object cache publication failed for \(cacheURL.path): \(error.localizedDescription)"
+        "warning: object cache publication failed for \(cacheURL.path): \(error.localizedDescription)"
       )
       return objectURL
     }
@@ -1432,6 +1466,7 @@ public class Driver {
     #endif
 
     let runtimeCacheDirectory = cacheDirectory()
+    let generatedObjectCacheDirectory = generatedCacheDirectory()
     var runtimeCacheInput: String?
     if let runtimeCacheDirectory {
       do {
@@ -1443,7 +1478,7 @@ public class Driver {
         )
       } catch {
         writeStderr(
-          "warning: runtime object cache disabled: \(error.localizedDescription)"
+          "warning: object cache disabled: \(error.localizedDescription)"
         )
       }
     }
@@ -1469,15 +1504,61 @@ public class Driver {
         }
       }
     }
-    var units = generatedSources.map { source in
-      NativeCompileUnit(
-        sourceURL: source.sourceURL,
-        objectURL: outputDirectory.appendingPathComponent(source.objectStem + ".o"),
-        cacheURL: nil,
-        needsCompile: true,
-        isRuntime: false,
-        isGenerated: true
-      )
+    var generatedCacheHits = 0
+    var generatedCacheMisses = 0
+    var units: [NativeCompileUnit] = []
+    let commonHeaderURL = cFileURL.deletingLastPathComponent()
+      .appendingPathComponent("\(baseName)_common.h")
+    for source in generatedSources {
+      let localObjectURL = outputDirectory.appendingPathComponent(source.objectStem + ".o")
+      if let generatedObjectCacheDirectory, let runtimeCacheInput {
+        let key = try generatedCacheKey(
+          baseInput: runtimeCacheInput,
+          sourceURL: source.sourceURL,
+          commonHeaderURL: commonHeaderURL
+        )
+        let cacheURL = generatedObjectCacheDirectory.appendingPathComponent(
+          "\(source.objectStem)-\(key).o"
+        )
+        if isNonemptyFile(cacheURL) {
+          generatedCacheHits += 1
+          units.append(
+            NativeCompileUnit(
+              sourceURL: source.sourceURL,
+              objectURL: cacheURL,
+              cacheURL: nil,
+              needsCompile: false,
+              isRuntime: false,
+              isGenerated: true
+            )
+          )
+        } else {
+          generatedCacheMisses += 1
+          units.append(
+            NativeCompileUnit(
+              sourceURL: source.sourceURL,
+              objectURL: outputDirectory.appendingPathComponent(
+                ".\(source.objectStem)-\(ProcessInfo.processInfo.processIdentifier)-\(key).o"
+              ),
+              cacheURL: cacheURL,
+              needsCompile: true,
+              isRuntime: false,
+              isGenerated: true
+            )
+          )
+        }
+      } else {
+        units.append(
+          NativeCompileUnit(
+            sourceURL: source.sourceURL,
+            objectURL: localObjectURL,
+            cacheURL: nil,
+            needsCompile: true,
+            isRuntime: false,
+            isGenerated: true
+          )
+        )
+      }
     }
     if phaseTimingEnabled() {
       writeStderr("[tu] generated C units=\(generatedSources.count)")
@@ -1630,13 +1711,16 @@ public class Driver {
 
     let objectFiles = units.map { unit in
       if let cacheURL = unit.cacheURL {
-        return installCachedRuntimeObject(from: unit.objectURL, to: cacheURL)
+        return installCachedObject(from: unit.objectURL, to: cacheURL)
       }
       return unit.objectURL
     }
     if phaseTimingEnabled() {
       writeStderr(
         "[cache] runtime objects hit=\(runtimeCacheHits) miss=\(runtimeCacheMisses)"
+      )
+      writeStderr(
+        "[cache] generated objects hit=\(generatedCacheHits) miss=\(generatedCacheMisses)"
       )
     }
 
