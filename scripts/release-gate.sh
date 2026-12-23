@@ -254,11 +254,13 @@ export KORAL_HOME="$ROOT_KORAL_HOME"
   --package-config compiler/koral.json \
   --target-module koralc \
   -o "$WORK/s2"
+test ! -e "$WORK/s2/koralc.c"
 compile_generated_output "$WORK/s2" "$WORK/s2/koralc$EXE"
 "$WORK/s2/koralc$EXE" emit-c \
   --package-config compiler/koral.json \
   --target-module koralc \
   -o "$WORK/s3"
+test ! -e "$WORK/s3/koralc.c"
 
 compare_generated_outputs "$WORK/s2" "$WORK/s3"
 dangling="$(grep -hE '^[a-zA-Z_][a-zA-Z0-9_]*\(\);' "$WORK/s3"/koralc_*.c | wc -l | tr -d ' ' || true)"

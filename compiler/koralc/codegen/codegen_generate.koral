@@ -1276,13 +1276,28 @@ given CodeGen {
                 );
             };
             let module_key = self.generated_c_module_key(function.identifier);
-            self.buffer.push_string("/* KORAL_MODULE_BEGIN \(module_key) */\n");
-            self.begin_generated_c_definition_guard(
-                self.generated_c_tu_index(function.identifier),
-            );
-            self.emit_mir_global_function(function);
-            self.end_generated_c_definition_guard();
-            self.buffer.push_string("/* KORAL_MODULE_END \(module_key) */\n");
+            when self.direct_generated_tu_buffers in {
+                .Some(buffers) then {
+                    let prelude_buffer = self.buffer;
+                    self.buffer = buffers.get(module_key) or else CodegenBuffer.new();
+                    self.begin_generated_c_definition_guard(
+                        self.generated_c_tu_index(function.identifier),
+                    );
+                    self.emit_mir_global_function(function);
+                    self.end_generated_c_definition_guard();
+                    buffers.insert(module_key, self.buffer);
+                    self.buffer = prelude_buffer;
+                },
+                .None() then {
+                    self.buffer.push_string("/* KORAL_MODULE_BEGIN \(module_key) */\n");
+                    self.begin_generated_c_definition_guard(
+                        self.generated_c_tu_index(function.identifier),
+                    );
+                    self.emit_mir_global_function(function);
+                    self.end_generated_c_definition_guard();
+                    self.buffer.push_string("/* KORAL_MODULE_END \(module_key) */\n");
+                },
+            };
         };
     };
 

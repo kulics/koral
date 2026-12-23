@@ -288,12 +288,22 @@ public class Driver {
 
   private func generatedCCompileSources(
     cFileURL: URL,
-    baseName: String
+    baseName: String,
+    parts: GeneratedCSourceParts
   ) throws -> [(sourceURL: URL, objectStem: String)] {
-    let attributes = try FileManager.default.attributesOfItem(atPath: cFileURL.path)
-    let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
+    let size = parts.prelude.utf8.count
+      + parts.functionUnits.reduce(0) { $0 + $1.source.utf8.count }
     guard !envFlag("KORAL_DISABLE_MULTI_TU"),
           size >= CodeGen.generatedCMultiTUThreshold else {
+      var amalgamated = parts.prelude
+      var moduleBodies: [String: String] = [:]
+      for unit in parts.functionUnits {
+        moduleBodies[unit.moduleKey, default: ""] += unit.source
+      }
+      for moduleKey in moduleBodies.keys.sorted() {
+        amalgamated += moduleBodies[moduleKey] ?? ""
+      }
+      try amalgamated.write(to: cFileURL, atomically: true, encoding: .utf8)
       return [(cFileURL, baseName)]
     }
 
@@ -310,16 +320,28 @@ public class Driver {
         text += line
         text += "\n"
       }
+      func appendSource(_ source: String) {
+        text += source
+      }
     }
 
-    let source = try String(contentsOf: cFileURL, encoding: .utf8)
     let commonHeader = GeneratedCLineBuffer()
     let metadata = GeneratedCLineBuffer()
     let shared = GeneratedCLineBuffer()
     var modules: [String: GeneratedCLineBuffer] = [:]
+    for unit in parts.functionUnits {
+      let body: GeneratedCLineBuffer
+      if let existing = modules[unit.moduleKey] {
+        body = existing
+      } else {
+        body = GeneratedCLineBuffer()
+        modules[unit.moduleKey] = body
+      }
+      body.appendSource(unit.source)
+    }
     var section = Section.header
 
-    for line in source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+    for line in parts.prelude.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
       switch section {
       case .header:
         if line.hasPrefix("/* KORAL_MODULE_BEGIN ") && line.hasSuffix(" */") {
@@ -448,10 +470,14 @@ public class Driver {
       atomically: true,
       encoding: .utf8
     )
-    do {
-      try FileManager.default.removeItem(at: cFileURL)
-    } catch {
-      writeStderr("warning: could not remove generated C amalgamation \(cFileURL.path): \(error.localizedDescription)")
+    if FileManager.default.fileExists(atPath: cFileURL.path) {
+      do {
+        try FileManager.default.removeItem(at: cFileURL)
+      } catch {
+        writeStderr(
+          "warning: could not remove stale generated C amalgamation \(cFileURL.path): \(error.localizedDescription)"
+        )
+      }
     }
     return sources
   }
@@ -1295,7 +1321,7 @@ public class Driver {
       context: monomorphizer.context,
       testMode: mode == .test
     )
-    let cSource = try codeGen.generate()
+    let cSourceParts = try codeGen.generateSourceParts()
     profilePhase("\(phasePrefix): codegen", start: codegenStart)
 
     if !fileManager.fileExists(atPath: outputDirectory.path) {
@@ -1312,7 +1338,6 @@ public class Driver {
       cFileURL = tempFileURL
       temporaryCFileURL = tempFileURL
     }
-    try cSource.write(to: cFileURL, atomically: true, encoding: .utf8)
     // The exports header renders from the same CodeGen state as the C, so
     // every type spelling in its prototypes matches by construction. It lives
     // in the output directory -- the `c_sources` include path -- even in build
@@ -1323,6 +1348,11 @@ public class Driver {
       atomically: true,
       encoding: .utf8
     )
+    let generatedSources = try generatedCCompileSources(
+      cFileURL: cFileURL,
+      baseName: baseName,
+      parts: cSourceParts
+    )
 
     defer {
       if let temporaryCFileURL {
@@ -1331,7 +1361,6 @@ public class Driver {
     }
 
     if mode == .emitC {
-      _ = try generatedCCompileSources(cFileURL: cFileURL, baseName: baseName)
       debugPhase("emit-c: done")
       profilePhase("emit-c: total", start: totalStart)
       return
@@ -1422,10 +1451,6 @@ public class Driver {
     // Stable link order is independent of cache and concurrency. Generated C
     // units, runtime misses and package C sources all compile concurrently;
     // cache publication happens only after every child has exited successfully.
-    let generatedSources = try generatedCCompileSources(
-      cFileURL: cFileURL,
-      baseName: baseName
-    )
     #if os(Windows)
     let useThinLTO = false
     #else

@@ -45,6 +45,7 @@ private type PreparedCompilation(
 /// Everything the C pipeline works from after emission.
 private type EmitCOutput(
     output_path: Path,
+    generated_sources: List[GeneratedCCompileSource],
     c_sources: List[String],
     linked_libraries: List[String],
     runtime_std_manifest_path: Option[String],
@@ -60,6 +61,12 @@ private type NativeCompileUnit(
 );
 
 private type GeneratedCCompileSource(source: String, object_stem: String);
+
+private type GeneratedCPlan(
+    prelude: String,
+    function_units: List[Pair[String, String]],
+    exports_header: String,
+);
 
 private type TestCase(
     index: Int,
@@ -383,59 +390,71 @@ private let macos_sdk_path(): Option[String] = {
     };
 };
 
-private let generated_c_compile_sources(c_file: String): Result[List[GeneratedCCompileSource]] = {
+private let materialize_generated_c_sources(
+    c_file: String,
+    prelude: String,
+    function_units: List[Pair[String, String]],
+): Result[List[GeneratedCCompileSource]] = {
     let source_path = c_file.to_path();
     let base = source_path.base_name();
     let ext = source_path.ext_name();
     let stem = if ext.is_empty() then base
     else base.substring(.Until(base.count() - ext.count()));
-    let info = file_info(source_path) or return;
+    let mutable generated_size = prelude.count();
+    for unit in function_units then {
+        generated_size += unit.second.count();
+    };
     let mutable sources = List[GeneratedCCompileSource].new();
-    if generated_c_multi_tu_disabled() or info.file_size() < generated_c_multi_tu_threshold then {
+    if generated_c_multi_tu_disabled() or generated_size < generated_c_multi_tu_threshold then {
+        let mutable module_bodies = Dict[String, StringBuilder].new();
+        for unit in function_units then {
+            let mutable body = module_bodies.get(unit.first) or else StringBuilder.new();
+            body.push_string(unit.second);
+            module_bodies.insert(unit.first, body);
+        };
+        let mutable module_keys = List[String].new();
+        for pair in module_bodies then {
+            module_keys.push(pair.first);
+        };
+        module_keys.sort_by((key) => key);
+        let mutable amalgamated = StringBuilder.new();
+        amalgamated.push_string(prelude);
+        for module_key in module_keys then {
+            let body = module_bodies.get(module_key) or else StringBuilder.new();
+            amalgamated.push_string(body.to_string());
+        };
+        write_text_file(source_path, content = amalgamated.to_string()) or return;
         sources.push(GeneratedCCompileSource(c_file, stem));
         return Result[List[GeneratedCCompileSource]].Ok(sources);
     };
 
-    let text = read_text_file(source_path) or return;
     let mutable common = StringBuilder.new();
     let mutable metadata = StringBuilder.new();
     let mutable shared = StringBuilder.new();
     let mutable module_bodies = Dict[String, StringBuilder].new();
+    for unit in function_units then {
+        let mutable body = module_bodies.get(unit.first) or else StringBuilder.new();
+        body.push_string(unit.second);
+        module_bodies.insert(unit.first, body);
+    };
     let mutable section = 0;
     let mutable metadata_depth = 0;
-    let mutable current_module = "";
-    for line in text.split("\n") then {
+    for line in prelude.split("\n") then {
         if section == 0 then {
-            let module_prefix = "/* KORAL_MODULE_BEGIN ";
-            if line.starts_with(module_prefix) and line.ends_with(" */") then {
-                current_module = line.substring(module_prefix.count()..<(line.count() - 3));
-                section = 1;
-                continue;
-            };
             if line.starts_with(
                 "#if !defined(KORAL_CODEGEN_TU) || KORAL_CODEGEN_TU == 0",
             ) then {
-                section = 2;
+                section = 1;
                 metadata_depth = 1;
                 continue;
             };
             if line == "/* KORAL_SHARED_C_BEGIN */" then {
-                section = 3;
+                section = 2;
                 continue;
             };
             common.push_string(line);
             common.push_byte('\n');
         } else if section == 1 then {
-            if line.starts_with("/* KORAL_MODULE_END ") then {
-                section = 0;
-                current_module = "";
-                continue;
-            };
-            let mutable body = module_bodies.get(current_module) or else StringBuilder.new();
-            body.push_string(line);
-            body.push_byte('\n');
-            module_bodies.insert(current_module, body);
-        } else if section == 2 then {
             let trimmed = line.trim_ascii();
             if trimmed.starts_with("#if") then {
                 metadata_depth += 1;
@@ -459,6 +478,13 @@ private let generated_c_compile_sources(c_file: String): Result[List[GeneratedCC
             };
             shared.push_string(line);
             shared.push_byte('\n');
+        };
+    };
+    if path_exists(source_path) then {
+        remove_file(c_file) or let e in {
+            eprintln(
+                "warning: could not remove stale generated C amalgamation \(c_file): \(e.message())",
+            );
         };
     };
 
@@ -514,14 +540,6 @@ private let generated_c_compile_sources(c_file: String): Result[List[GeneratedCC
         source_path.dir_name().join("\(stem)_modules.txt"),
         content = manifest.to_string(),
     ) or return;
-    when remove_file(c_file) in {
-        .Ok(_) then {},
-        .Error(e) then {
-            eprintln(
-                "warning: could not remove generated C amalgamation \(c_file): \(e.message())",
-            );
-        },
-    };
     return Result[List[GeneratedCCompileSource]].Ok(sources);
 };
 
@@ -837,6 +855,7 @@ private let run_test(options: InvocationOptions): Int = {
     );
     if not run_clang(
         output.output_path.to_string(),
+        output.generated_sources,
         exe_path.to_string(),
         output.c_sources,
         output.linked_libraries,
@@ -1824,6 +1843,7 @@ private let spawn_c_unit(
 // Returns true on success.
 private let run_clang(
     c_file: String,
+    generated_sources: List[GeneratedCCompileSource],
     exe_file: String,
     c_sources: List[String],
     linked_libraries: List[String],
@@ -1904,10 +1924,6 @@ private let run_clang(
     let out_dir = c_file.to_path().dir_name().to_string();
     let mutable units = List[NativeCompileUnit].new();
     let mutable obj_stems = Dict[String, Int].new();
-    let generated_sources = generated_c_compile_sources(c_file) or let e in {
-        eprintln("failed to create generated C translation units: \(e.message())");
-        return false;
-    };
     let use_thin_lto = generated_c_thin_lto_enabled() and not host_os().is_windows()
         and generated_sources.count() > 1
         and not contains_string(optimize_args, "-O0");
@@ -2452,21 +2468,23 @@ private let generate_c_from_mir(
     mir_program: MIRProgram,
     context: CompilerContext,
     phase_prefix: String,
-): Pair[String, String] = {
+): GeneratedCPlan = {
     let mutable concrete_mir_program = mir_program;
 
     let mutable cg = CodeGen.new(concrete_mir_program, context);
+    cg.enable_direct_generated_tu_output();
     cg.validate_codegen_inputs();
     cg.generate_prelude_into_buffer();
     cg.emit_mir_function_implementations();
     cg.finalize_program_into_buffer();
 
-    let generated_c = cg.into_generated_string();
+    let prelude = cg.into_generated_string();
+    let function_units = cg.generated_tu_function_units();
     // The exports header renders from the same CodeGen state as the C, so
     // every type spelling in its prototypes matches by construction.
     let exports_header = cg.generate_exports_header();
     let _ = phase_prefix;
-    return Pair[String, String](generated_c, exports_header);
+    return GeneratedCPlan(prelude, function_units, exports_header);
 };
 
 private let emit_c(
@@ -2486,15 +2504,19 @@ private let emit_c(
     );
     profile_phase(phase_prefix + ": codegen", phase_start);
 
-    write_text_file(generation_input.output_path, content = generated.first) or let e in {
+    let generated_sources = materialize_generated_c_sources(
+        generation_input.output_path.to_string(),
+        generated.prelude,
+        generated.function_units,
+    ) or let e in {
         eprintln(
-            "failed to write output file: \(generation_input.output_path.to_string()): \(e.message())",
+            "failed to materialize generated C translation units: \(e.message())",
         );
         return Option[EmitCOutput].None();
     };
 
     let exports_path = generation_input.output_path.dir_name().join("koral_exports.h");
-    write_text_file(exports_path, content = generated.second) or let e in {
+    write_text_file(exports_path, content = generated.exports_header) or let e in {
         eprintln(
             "failed to write exports header: \(exports_path.to_string()): \(e.message())",
         );
@@ -2504,6 +2526,7 @@ private let emit_c(
     return Option[EmitCOutput].Some(
         EmitCOutput(
             generation_input.output_path,
+            generated_sources,
             generation_input.c_sources,
             generation_input.linked_libraries,
             generation_input.runtime_std_manifest_path,
@@ -2513,13 +2536,7 @@ private let emit_c(
 
 private let run_emit_c(options: InvocationOptions): Int = {
     return when emit_c(options, "emit-c") in {
-        .Some(output) then {
-            generated_c_compile_sources(output.output_path.to_string()) or let e in {
-                eprintln("failed to materialize module C/H outputs: \(e.message())");
-                return 1;
-            };
-            0
-        },
+        .Some(_) then 0,
         .None() then 1,
     };
 };
@@ -2535,6 +2552,7 @@ private let run_build(options: InvocationOptions): Int = {
 
     if not run_clang(
         output_path.to_string(),
+        output.generated_sources,
         exe_path.to_string(),
         output.c_sources,
         output.linked_libraries,
@@ -2560,6 +2578,7 @@ private let run_run(options: InvocationOptions): Int = {
 
     if not run_clang(
         output_path.to_string(),
+        output.generated_sources,
         exe_path.to_string(),
         output.c_sources,
         output.linked_libraries,

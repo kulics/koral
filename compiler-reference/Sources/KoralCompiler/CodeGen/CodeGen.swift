@@ -1,5 +1,15 @@
 import Foundation
 
+public struct GeneratedCFunctionUnit {
+  public let moduleKey: String
+  public let source: String
+}
+
+public struct GeneratedCSourceParts {
+  public let prelude: String
+  public let functionUnits: [GeneratedCFunctionUnit]
+}
+
 // MARK: - C Code Generation Extensions for Qualified Names
 // 
 // 使用 CIdentifierUtils.swift 中的统一工具函数生成 C 标识符。
@@ -12,6 +22,7 @@ public class CodeGen {
   internal let context: CompilerContext
   var indent: String = ""
   var buffer: String = ""
+  private var directGeneratedTUUnits: [GeneratedCFunctionUnit]?
   var tempVarCounter = 0
   private var globalInitializations: [(name: String, initializer: Symbol)] = []
   private(set) var cIdentifierByDefId: [UInt64: String] = [:]
@@ -763,6 +774,7 @@ public class CodeGen {
   }
 
   public func generate() throws -> String {
+    directGeneratedTUUnits = nil
     // C-name assignment is done (`buildCIdentifierMap` ran in init); detect
     // two distinct spellings folding into one C name before emitting.
     try checkCNameCollisions()
@@ -786,6 +798,37 @@ public class CodeGen {
     emitMIRFunctionTimingSummary()
 
     return buffer
+  }
+
+  public func generateSourceParts() throws -> GeneratedCSourceParts {
+    // C-name assignment is done (`buildCIdentifierMap` ran in init); detect
+    // two distinct spellings folding into one C name before emitting.
+    try checkCNameCollisions()
+    directGeneratedTUUnits = []
+    buffer = """
+      #include <stdatomic.h>
+      #include <stdint.h>
+      #include <stdlib.h>
+      #include <string.h>
+      #include "koral_runtime.h"
+      #define KORAL_COMPILER_RUNTIME_ABI_VERSION \(CodeGen.runtimeABIVersion)
+      #ifndef KORAL_RUNTIME_ABI_VERSION
+      #error "koral_runtime.h is missing KORAL_RUNTIME_ABI_VERSION"
+      #elif KORAL_RUNTIME_ABI_VERSION != KORAL_COMPILER_RUNTIME_ABI_VERSION
+      #error "Koral compiler/runtime ABI version mismatch"
+      #endif
+
+      """
+
+    generateProgram()
+    emitDropThunkDefinitions()
+    emitMIRFunctionTimingSummary()
+    let result = GeneratedCSourceParts(
+      prelude: buffer,
+      functionUnits: directGeneratedTUUnits ?? []
+    )
+    directGeneratedTUUnits = nil
+    return result
   }
 
   private func collectTypeDeclarations(_ nodes: [MIRGlobal]) -> [TypeDeclaration] {
@@ -1339,15 +1382,20 @@ public class CodeGen {
     for function in mirProgram.functions {
       let tu = generatedCTUIndex(for: function.identifier)
       let moduleKey = generatedCModuleKey(for: function.identifier)
-      functionImplementations.append("/* KORAL_MODULE_BEGIN \(moduleKey) */\n")
-      functionImplementations.append(
+      let source = (
         "#if !defined(KORAL_CODEGEN_TU) || KORAL_CODEGEN_TU == \(tu)\n"
+          + generateMIRGlobalFunction(function.identifier, function.parameters, function)
+          + "#endif\n"
       )
-      functionImplementations.append(
-        generateMIRGlobalFunction(function.identifier, function.parameters, function)
-      )
-      functionImplementations.append("#endif\n")
-      functionImplementations.append("/* KORAL_MODULE_END \(moduleKey) */\n")
+      if directGeneratedTUUnits != nil {
+        directGeneratedTUUnits?.append(
+          GeneratedCFunctionUnit(moduleKey: moduleKey, source: source)
+        )
+      } else {
+        functionImplementations.append("/* KORAL_MODULE_BEGIN \(moduleKey) */\n")
+        functionImplementations.append(source)
+        functionImplementations.append("/* KORAL_MODULE_END \(moduleKey) */\n")
+      }
     }
     buffer += functionImplementations.joined()
     profileCodegenPhase("function-implementations", start: functionImplStart)

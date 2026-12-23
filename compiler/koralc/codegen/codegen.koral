@@ -59,6 +59,7 @@ public type mutable CodeGen(
 
     // 输出缓冲区
     protected mutable buffer: CodegenBuffer,
+    protected mutable direct_generated_tu_buffers: Option[Dict[String, CodegenBuffer]],
 
     // 代码生成状态
     protected mutable indent: StringBuilder,
@@ -190,6 +191,8 @@ given CodeGen {
             make_c_keywords_set(),
             // buffer
             CodegenBuffer.new(),
+            // direct_generated_tu_buffers
+            Option[Dict[String, CodegenBuffer]].None(),
             // indent
             StringBuilder.new(),
             // temp_var_counter
@@ -258,6 +261,22 @@ given CodeGen {
         );
         cg.impure_function_ids = compute_impure_function_ids(program);
         return cg;
+    };
+
+    public enable_direct_generated_tu_output(self): Void = {
+        self.direct_generated_tu_buffers = Option[Dict[String, CodegenBuffer]].Some(
+            Dict[String, CodegenBuffer].new(),
+        );
+    };
+
+    public generated_tu_function_units(self): List[Pair[String, String]] = {
+        let mutable units = List[Pair[String, String]].new();
+        let buffers = self.direct_generated_tu_buffers or else Dict[String, CodegenBuffer].new();
+        for pair in buffers then {
+            units.push(Pair[String, String](pair.first, pair.second.to_string()));
+        };
+        units.sort_by((unit) => unit.first);
+        return units;
     };
 
     sanitize_codegen_identifier(self, name: String): String = {

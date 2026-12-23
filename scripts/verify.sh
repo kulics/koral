@@ -363,10 +363,12 @@ say "2. seed -> stage1"
 say "3. self-host + fixed point"
 "$BOOTSTRAP" emit-c \
   --package-config compiler/koral.json --target-module koralc -o "$WORK/s2"
+test ! -e "$WORK/s2/koralc.c"
 compile_generated_output "$WORK/s2" "$WORK/s2/koralc$EXE"
 
 "$WORK/s2/koralc$EXE" emit-c \
   --package-config compiler/koral.json --target-module koralc -o "$WORK/s3"
+test ! -e "$WORK/s3/koralc.c"
 
 # The self-hosted binary the pins below exercise. When s2 == s3 the s3 build
 # would be byte-identical to s2's (same C text, same clang, deterministic), so
