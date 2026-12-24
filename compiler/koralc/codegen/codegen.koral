@@ -97,9 +97,13 @@ public type mutable CodeGen(
 
     // 跨 emitter 复用的 owner-sensitive callable 名缓存
     protected mutable current_owner_callable_c_name_cache: Dict[String, String],
-    // owner -> logical name -> (global traversal ordinal, emitted name)
+    // exact owner -> logical name -> (global traversal ordinal, emitted name)
     // The ordinal preserves the old global scan's last-match-wins behavior.
-    protected mutable fallback_method_names_by_owner:
+    protected mutable fallback_method_names_by_exact_owner:
+        Dict[MethodOwner, Dict[String, Pair[Int, String]]],
+    // Keep base-owner matches separate: an exact `ref Foo` entry is not a
+    // base-owner match for `mutref (ref Foo)`.
+    protected mutable fallback_method_names_by_base_owner:
         Dict[MethodOwner, Dict[String, Pair[Int, String]]],
 
     // ── DefId 反查索引 ────────────────────────────────────────────────────
@@ -234,7 +238,9 @@ given CodeGen {
             Set[UInt].new(),
             // current_owner_callable_c_name_cache
             Dict[String, String].new(),
-            // fallback_method_names_by_owner
+            // fallback_method_names_by_exact_owner
+            Dict[MethodOwner, Dict[String, Pair[Int, String]]].new(),
+            // fallback_method_names_by_base_owner
             Dict[MethodOwner, Dict[String, Pair[Int, String]]].new(),
             // foreign_function_def_ids
             Set[UInt].new(),
@@ -1546,7 +1552,8 @@ given CodeGen {
 
     index_fallback_method_name(
         self,
-        index: Dict[MethodOwner, Dict[String, Pair[Int, String]]],
+        exact_index: Dict[MethodOwner, Dict[String, Pair[Int, String]]],
+        base_index: Dict[MethodOwner, Dict[String, Pair[Int, String]]],
         owner_type: Type,
         method_name: String,
         ordinal: Int,
@@ -1557,16 +1564,14 @@ given CodeGen {
         let entry = Pair[Int, String](ordinal, method_name);
 
         let mutable exact_bucket =
-            index.get(exact_key) or else Dict[String, Pair[Int, String]].new();
+            exact_index.get(exact_key) or else Dict[String, Pair[Int, String]].new();
         exact_bucket.insert(method_name, entry);
-        index.insert(exact_key, exact_bucket);
+        exact_index.insert(exact_key, exact_bucket);
 
-        if base_key != exact_key then {
-            let mutable base_bucket =
-                index.get(base_key) or else Dict[String, Pair[Int, String]].new();
-            base_bucket.insert(method_name, entry);
-            index.insert(base_key, base_bucket);
-        };
+        let mutable base_bucket =
+            base_index.get(base_key) or else Dict[String, Pair[Int, String]].new();
+        base_bucket.insert(method_name, entry);
+        base_index.insert(base_key, base_bucket);
     };
 
     indexed_fallback_method_name(
@@ -1579,7 +1584,7 @@ given CodeGen {
         let base_key = self.owner_base_lookup_key(concrete);
         let mutable selected = Option[Pair[Int, String]].None();
 
-        when self.fallback_method_names_by_owner.get(exact_key) in {
+        when self.fallback_method_names_by_exact_owner.get(exact_key) in {
             .Some(bucket) then when bucket.get(method_name) in {
                 .Some(entry) then {
                     selected = Option[Pair[Int, String]].Some(entry);
@@ -1588,7 +1593,7 @@ given CodeGen {
             },
             .None() then {},
         };
-        when self.fallback_method_names_by_owner.get(base_key) in {
+        when self.fallback_method_names_by_base_owner.get(base_key) in {
             .Some(bucket) then when bucket.get(method_name) in {
                 .Some(entry) then {
                     when selected in {
@@ -1843,7 +1848,9 @@ given CodeGen {
         let mutable enum_cases = Dict[UInt, List[TypedEnumCase]].new();
         let mutable foreign_fns = Set[UInt].new();
         let mutable foreign_vars = Set[UInt].new();
-        let mutable fallback_methods =
+        let mutable fallback_exact_methods =
+            Dict[MethodOwner, Dict[String, Pair[Int, String]]].new();
+        let mutable fallback_base_methods =
             Dict[MethodOwner, Dict[String, Pair[Int, String]]].new();
         let mutable fallback_ordinal = 0;
 
@@ -1873,7 +1880,8 @@ given CodeGen {
                     for method in methods then {
                         let logical_name = self.callable_logical_name(method.def_id);
                         self.index_fallback_method_name(
-                            fallback_methods,
+                            fallback_exact_methods,
+                            fallback_base_methods,
                             target_type,
                             logical_name,
                             fallback_ordinal,
@@ -1887,7 +1895,8 @@ given CodeGen {
                             let logical_name =
                                 self.callable_logical_name(identifier.def_id);
                             self.index_fallback_method_name(
-                                fallback_methods,
+                                fallback_exact_methods,
+                                fallback_base_methods,
                                 candidate_owner,
                                 logical_name,
                                 fallback_ordinal,
@@ -1906,7 +1915,8 @@ given CodeGen {
         self.foreign_type_def_ids = foreign_types;
         self.struct_fields_by_def_id = struct_fields;
         self.enum_cases_by_def_id = enum_cases;
-        self.fallback_method_names_by_owner = fallback_methods;
+        self.fallback_method_names_by_exact_owner = fallback_exact_methods;
+        self.fallback_method_names_by_base_owner = fallback_base_methods;
     };
 
     /// 与 `foreign_type_symbol_matches_def_id` 同口径：符号自身 id，
