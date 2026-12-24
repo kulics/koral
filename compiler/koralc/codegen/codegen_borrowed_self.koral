@@ -2999,7 +2999,7 @@ let compute_slot_load_elisions(
                                 .Some(pointer_id) then {
                                     ok = slot_elision_pointer_def_is_call(
                                         pointer_id,
-                                        function,
+                                        def_value,
                                     );
                                 },
                                 .None() then {},
@@ -3083,24 +3083,16 @@ private let slot_elision_note_call_args(
     };
 };
 
-/// 槽指针局部的定义是不是一次调用（走查无法回看定义语句时的兜底扫描）。
+/// 槽指针局部的定义是不是一次调用。
+/// `def_value` 记录首个赋值，顺序与旧的 body scan 相同。
 private let slot_elision_pointer_def_is_call(
     pointer_id: Int,
-    function: MIRFunction,
+    def_value: Dict[Int, MIRValue],
 ): Bool = {
-    for block in function.blocks then {
-        for statement in block.statements then {
-            when statement in {
-                .Assign(.Local(target), value) then {
-                    if target.raw_value == pointer_id then {
-                        return value is .Call(_);
-                    };
-                },
-                _ then {},
-            };
-        };
+    return when def_value.get(pointer_id) in {
+        .Some(value) then value is .Call(_),
+        .None() then false,
     };
-    return false;
 };
 
 /// 间隔语句白名单：纯赋值（目标是裸局部、值树无副作用形态）与无副作用的

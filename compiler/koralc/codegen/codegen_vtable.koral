@@ -2244,40 +2244,24 @@ given CodeGen {
         };
     };
 
-    collect_mir_vtable_codegen_requests(self): List[VtableCodegenRequest] = {
-        let mutable requests = List[VtableCodegenRequest].new();
-        for global in self.program.globals then {
-            when global in {
-                .TraitVTable(vtable) then {
-                    requests.push(
-                        VtableCodegenRequest(
-                            vtable.concrete_type,
-                            vtable.trait_name,
-                            vtable.trait_def_id,
-                            self.mir_type_args_to_ref_list(vtable.trait_type_args),
-                            vtable.methods,
-                        ),
-                    );
-                },
-                _ then {},
-            };
-        };
-
+    collect_mir_vtable_codegen_requests_for_function(
+        self,
+        function: MIRFunction,
+        requests: List[VtableCodegenRequest],
+    ): Int = {
         let mutable conversions = List[MIRTraitObjectConversion].new();
-        for function in self.program.functions then {
-            let local_types = self.mir_local_type_map(function);
-            for block in function.blocks then {
-                for statement in block.statements then {
-                    self.collect_implicit_trait_object_vtable_requests_in_statement(
-                        statement,
-                        local_types,
-                        requests,
-                    );
-                    self.collect_trait_object_conversions_in_statement(
-                        statement,
-                        conversions,
-                    );
-                };
+        let local_types = self.mir_local_type_map(function);
+        for block in function.blocks then {
+            for statement in block.statements then {
+                self.collect_implicit_trait_object_vtable_requests_in_statement(
+                    statement,
+                    local_types,
+                    requests,
+                );
+                self.collect_trait_object_conversions_in_statement(
+                    statement,
+                    conversions,
+                );
             };
         };
         for conversion in conversions then {
@@ -2310,9 +2294,40 @@ given CodeGen {
             );
         };
 
+        return conversions.count();
+    };
+
+    collect_mir_vtable_codegen_requests(self): List[VtableCodegenRequest] = {
+        let mutable requests = List[VtableCodegenRequest].new();
+        for global in self.program.globals then {
+            when global in {
+                .TraitVTable(vtable) then {
+                    requests.push(
+                        VtableCodegenRequest(
+                            vtable.concrete_type,
+                            vtable.trait_name,
+                            vtable.trait_def_id,
+                            self.mir_type_args_to_ref_list(vtable.trait_type_args),
+                            vtable.methods,
+                        ),
+                    );
+                },
+                _ then {},
+            };
+        };
+
+        let mutable conversion_count = 0;
+        for function in self.program.functions then {
+            conversion_count +=
+                self.collect_mir_vtable_codegen_requests_for_function(
+                    function,
+                    requests,
+                );
+        };
+
         if vtable_debug_enabled() then {
             eprintln(
-                "[vtable-debug] collect globals=\(self.program.globals.count().to_string()) functions=\(self.program.functions.count().to_string()) conversions=\(conversions.count().to_string()) requests=\(requests.count().to_string()) witnesses=\(self.program.conformance_witnesses.count().to_string()) traits=\(self.program.traits.count().to_string())",
+                "[vtable-debug] collect globals=\(self.program.globals.count().to_string()) functions=\(self.program.functions.count().to_string()) conversions=\(conversion_count.to_string()) requests=\(requests.count().to_string()) witnesses=\(self.program.conformance_witnesses.count().to_string()) traits=\(self.program.traits.count().to_string())",
             );
         };
 

@@ -30,7 +30,7 @@ type MIRFunctionEmitPlan(
 
 /// 一个 MIR 函数发射出的 C 函数体，以及该函数体是否含 alloc_memory。
 /// `allocates` 决定函数定义是否带 KORAL_NOINLINE（见 koral_runtime.h）。
-type MIRFunctionBodyText(body: String, allocates: Bool);
+type MIRFunctionBodyText(body: CodegenBuffer, allocates: Bool);
 
 private let is_borrowed_reference_like_type(t: Type): Bool = {
     return when t.indirection_info() in {
@@ -687,6 +687,15 @@ private let build_mir_function_emit_plan(
     let mutable local_names_by_id = Dict[Int, String].new();
     let mutable non_owning_local_ids = compute_non_owning_mir_locals(function);
     let mutable tracked_init_locals = Dict[Int, Bool].new();
+    let mutable parameter_local_id_by_name = Dict[String, Int].new();
+    for local in function.locals then {
+        if local.storage is .Parameter() then {
+            let _ = parameter_local_id_by_name.try_insert(
+                local.name,
+                local.id.raw_value,
+            );
+        };
+    };
 
     // Borrowed-self convention (Swift's "guaranteed self" / ARC pair elision):
     // the analysis (codegen_borrowed_self.koral) proved this method's `self`
@@ -703,11 +712,11 @@ private let build_mir_function_emit_plan(
     for pair in function.params.lazy().enumerate() then {
         let slot_key = borrowed_slot_key(function.identifier.def_id.id, pair.first);
         if codegen.borrowed_param_slots.get(slot_key) is .Some(_) then {
-            for local in function.locals then {
-                if local.storage is .Parameter() and local.name == pair.second.name then {
-                    non_owning_local_ids.insert(local.id.raw_value, true);
-                    break;
-                };
+            when parameter_local_id_by_name.get(pair.second.name) in {
+                .Some(local_id) then {
+                    non_owning_local_ids.insert(local_id, true);
+                },
+                .None() then {},
             };
         };
     };
@@ -5736,14 +5745,14 @@ given CodeGen {
         let saved_buffer = self.buffer;
         self.buffer = CodegenBuffer.new();
         let nested = (emitter).emit_body_and_get_nested_definitions();
-        let body_text = self.buffer.into_string();
+        let body_buffer = self.buffer;
         self.buffer = saved_buffer;
         if not nested.is_empty() then {
             self.nested_function_definitions.push_string(nested);
         };
         self.indent = saved_indent;
         self.temp_var_counter = saved_temp_var_counter;
-        return MIRFunctionBodyText(body_text, emitter.saw_alloc_memory);
+        return MIRFunctionBodyText(body_buffer, emitter.saw_alloc_memory);
     };
 
     public emit_mir_global_function(self, function: MIRFunction): Void = {
@@ -5775,12 +5784,12 @@ given CodeGen {
             let params_str = self.build_param_list(function.params);
             // Generate the function body and collect nested definitions
             let body_emission = self.emit_mir_function_body(function);
-            let body_text = body_emission.body;
+            let body_buffer = body_emission.body;
 
             // Emit nested definitions (lambda functions, env structs) before the function
-            if not self.nested_function_definitions.is_empty() then {
-                self.buffer.push_string(self.nested_function_definitions.to_string());
-                self.nested_function_definitions = StringBuilder.new();
+            if self.nested_function_definitions.count() > 0 then {
+                self.buffer.push_buffer(self.nested_function_definitions);
+                self.nested_function_definitions = CodegenBuffer.new();
             };
 
             // 定义必须与声明同缀（声明在 emit_function_declaration 按
@@ -5800,7 +5809,7 @@ given CodeGen {
             self.buffer.push_string("(");
             self.buffer.push_string(params_str);
             self.buffer.push_string(") {\n");
-            self.buffer.push_string(body_text);
+            self.buffer.push_buffer(body_buffer);
             self.buffer.push_string("}\n");
         };
 

@@ -79,10 +79,11 @@ public type mutable CodeGen(
     protected mutable emitted_function_names: Set[String],
 
     // Lambda 嵌套函数定义（在父函数之前输出）
-    protected mutable nested_function_definitions: StringBuilder,
+    protected mutable nested_function_definitions: CodegenBuffer,
 
     // 预热后的类型名缓存，降低 codegen 热路径中的字符串构造成本
     protected mutable c_type_name_cache: Dict[String, String],
+    protected mutable concretized_codegen_type_cache: Dict[Type, Type],
     protected mutable contains_generic_type_cache: Dict[Type, Bool],
     protected mutable needs_drop_cache: Dict[Type, Bool],
     protected mutable managed_nominal_layout_cache: Dict[Type, Bool],
@@ -96,6 +97,10 @@ public type mutable CodeGen(
 
     // 跨 emitter 复用的 owner-sensitive callable 名缓存
     protected mutable current_owner_callable_c_name_cache: Dict[String, String],
+    // owner -> logical name -> (global traversal ordinal, emitted name)
+    // The ordinal preserves the old global scan's last-match-wins behavior.
+    protected mutable fallback_method_names_by_owner:
+        Dict[MethodOwner, Dict[String, Pair[Int, String]]],
 
     // ── DefId 反查索引 ────────────────────────────────────────────────────
     // codegen 里多处需要「给定 DefId 找回 globals 里的声明」。原先每次调用都全量
@@ -210,9 +215,11 @@ given CodeGen {
             // emitted_function_names
             Set[String].new(),
             // nested_function_definitions
-            StringBuilder.new(),
+            CodegenBuffer.new(),
             // c_type_name_cache
             Dict[String, String].new(),
+            // concretized_codegen_type_cache
+            Dict[Type, Type].new(),
             // contains_generic_type_cache
             Dict[Type, Bool].new(),
             // needs_drop_cache
@@ -227,6 +234,8 @@ given CodeGen {
             Set[UInt].new(),
             // current_owner_callable_c_name_cache
             Dict[String, String].new(),
+            // fallback_method_names_by_owner
+            Dict[MethodOwner, Dict[String, Pair[Int, String]]].new(),
             // foreign_function_def_ids
             Set[UInt].new(),
             // foreign_global_var_def_ids
@@ -404,6 +413,18 @@ given CodeGen {
     };
 
     concretize_codegen_type(self, t: Type): Type = {
+        when self.concretized_codegen_type_cache.get(t) in {
+            .Some(concrete) then {
+                return concrete;
+            },
+            .None() then {},
+        };
+        let concrete = self.concretize_codegen_type_uncached(t);
+        self.concretized_codegen_type_cache.insert(t, concrete);
+        return concrete;
+    };
+
+    concretize_codegen_type_uncached(self, t: Type): Type = {
         return when t in {
             .OpaqueType(def_id) then when self.context.lookup_type(def_id) in {
                 .Some(mapped_type) then self.concretize_codegen_type(mapped_type),
@@ -1396,6 +1417,9 @@ given CodeGen {
     owner_types_match(self, lhs: Type, rhs: Type): Bool = {
         let left_concrete = self.concretize_codegen_type(lhs);
         let right_concrete = self.concretize_codegen_type(rhs);
+        if lhs == rhs or left_concrete == right_concrete then {
+            return true;
+        };
         let left_exact = self.receiver_owner(left_concrete);
         let right_exact = self.receiver_owner(right_concrete);
         if left_exact == right_exact then {
@@ -1520,6 +1544,71 @@ given CodeGen {
         };
     };
 
+    index_fallback_method_name(
+        self,
+        index: Dict[MethodOwner, Dict[String, Pair[Int, String]]],
+        owner_type: Type,
+        method_name: String,
+        ordinal: Int,
+    ): Void = {
+        let concrete = self.concretize_codegen_type(owner_type);
+        let exact_key = self.receiver_owner(concrete);
+        let base_key = self.owner_base_lookup_key(concrete);
+        let entry = Pair[Int, String](ordinal, method_name);
+
+        let mutable exact_bucket =
+            index.get(exact_key) or else Dict[String, Pair[Int, String]].new();
+        exact_bucket.insert(method_name, entry);
+        index.insert(exact_key, exact_bucket);
+
+        if base_key != exact_key then {
+            let mutable base_bucket =
+                index.get(base_key) or else Dict[String, Pair[Int, String]].new();
+            base_bucket.insert(method_name, entry);
+            index.insert(base_key, base_bucket);
+        };
+    };
+
+    indexed_fallback_method_name(
+        self,
+        owner_type: Type,
+        method_name: String,
+    ): Option[Pair[Int, String]] = {
+        let concrete = self.concretize_codegen_type(owner_type);
+        let exact_key = self.receiver_owner(concrete);
+        let base_key = self.owner_base_lookup_key(concrete);
+        let mutable selected = Option[Pair[Int, String]].None();
+
+        when self.fallback_method_names_by_owner.get(exact_key) in {
+            .Some(bucket) then when bucket.get(method_name) in {
+                .Some(entry) then {
+                    selected = Option[Pair[Int, String]].Some(entry);
+                },
+                .None() then {},
+            },
+            .None() then {},
+        };
+        when self.fallback_method_names_by_owner.get(base_key) in {
+            .Some(bucket) then when bucket.get(method_name) in {
+                .Some(entry) then {
+                    when selected in {
+                        .Some(existing) then {
+                            if entry.first > existing.first then {
+                                selected = Option[Pair[Int, String]].Some(entry);
+                            };
+                        },
+                        .None() then {
+                            selected = Option[Pair[Int, String]].Some(entry);
+                        },
+                    };
+                },
+                .None() then {},
+            },
+            .None() then {},
+        };
+        return selected;
+    };
+
     fallback_current_owner_method_c_name(self, symbol: Symbol): Option[String] = {
         if not self.symbol_is_function_like(symbol) then {
             return Option[String].None();
@@ -1556,66 +1645,35 @@ given CodeGen {
                         );
                     };
                 };
-                let mutable selected_method_name_opt = Option[String].None();
-
-                for global in self.program.globals then {
-                    when global in {
-                        .Given(target_type, _, _, methods, _) then {
-                            if not self.owner_types_match(target_type, owner_type) then {
-                                continue;
-                            };
-                            for method in methods then {
-                                let candidate_name = self.callable_logical_name(
-                                    method.def_id,
-                                );
-                                if candidate_name == method_name then {
-                                    selected_method_name_opt = Option[String].Some(
-                                        candidate_name,
-                                    );
-                                };
-                                when helper_method_name_opt in {
-                                    .Some(helper_method_name) then if candidate_name == helper_method_name then {
-                                        selected_method_name_opt = Option[String].Some(
-                                            helper_method_name,
-                                        );
+                let mutable selected_match =
+                    self.indexed_fallback_method_name(owner_type, method_name);
+                when helper_method_name_opt in {
+                    .Some(helper_method_name) then {
+                        let helper_match =
+                            self.indexed_fallback_method_name(
+                                owner_type,
+                                helper_method_name,
+                            );
+                        when helper_match in {
+                            .Some(helper_entry) then {
+                                when selected_match in {
+                                    .Some(selected_entry) then {
+                                        if helper_entry.first > selected_entry.first then {
+                                            selected_match = helper_match;
+                                        };
                                     },
-                                    .None() then {},
+                                    .None() then {
+                                        selected_match = helper_match;
+                                    },
                                 };
-                            };
-                        },
-                        .Function(identifier, _, _, _) then {
-                            when self.method_owner_type(identifier.def_id) in {
-                                .Some(candidate_owner) then {
-                                    if self.owner_types_match(
-                                        candidate_owner,
-                                        owner_type,
-                                    ) then {
-                                        let candidate_name = self.callable_logical_name(
-                                            identifier.def_id,
-                                        );
-                                        if candidate_name == method_name then {
-                                            selected_method_name_opt = Option[String].Some(
-                                                candidate_name,
-                                            );
-                                        };
-                                        when helper_method_name_opt in {
-                                            .Some(helper_method_name) then if candidate_name == helper_method_name then {
-                                                selected_method_name_opt = Option[String].Some(
-                                                    helper_method_name,
-                                                );
-                                            },
-                                            .None() then {},
-                                        };
-                                    };
-                                },
-                                .None() then {},
-                            };
-                        },
-                        _ then {},
-                    };
+                            },
+                            .None() then {},
+                        };
+                    },
+                    .None() then {},
                 };
-
-                let selected_method_name = selected_method_name_opt or return;
+                let selected = selected_match or return;
+                let selected_method_name = selected.second;
                 let owner_c_name = self.emitted_type_c_name_fallback(owner_type);
                 Option[String].Some(
                     self.compose_method_c_name(owner_c_name, selected_method_name),
@@ -1779,11 +1837,15 @@ given CodeGen {
     /// 结果只取决于 program.globals，故在构造时一次性建好。
     /// 取值语义与原来的线性扫描一致：同 id 重复出现时取先出现者。
     public build_def_id_indices(self): Void = {
+        self.method_owner_type_cache = self.build_method_owner_type_cache();
         let mutable foreign_types = Set[UInt].new();
         let mutable struct_fields = Dict[UInt, List[TypedField]].new();
         let mutable enum_cases = Dict[UInt, List[TypedEnumCase]].new();
         let mutable foreign_fns = Set[UInt].new();
         let mutable foreign_vars = Set[UInt].new();
+        let mutable fallback_methods =
+            Dict[MethodOwner, Dict[String, Pair[Int, String]]].new();
+        let mutable fallback_ordinal = 0;
 
         for global in self.program.globals then {
             when global in {
@@ -1807,6 +1869,34 @@ given CodeGen {
                 .EnumDeclaration(identifier, cases) then {
                     let _ = enum_cases.try_insert(identifier.def_id.id, cases);
                 },
+                .Given(target_type, _, _, methods, _) then {
+                    for method in methods then {
+                        let logical_name = self.callable_logical_name(method.def_id);
+                        self.index_fallback_method_name(
+                            fallback_methods,
+                            target_type,
+                            logical_name,
+                            fallback_ordinal,
+                        );
+                        fallback_ordinal += 1;
+                    };
+                },
+                .Function(identifier, _, _, _) then {
+                    when self.method_owner_type(identifier.def_id) in {
+                        .Some(candidate_owner) then {
+                            let logical_name =
+                                self.callable_logical_name(identifier.def_id);
+                            self.index_fallback_method_name(
+                                fallback_methods,
+                                candidate_owner,
+                                logical_name,
+                                fallback_ordinal,
+                            );
+                            fallback_ordinal += 1;
+                        },
+                        .None() then {},
+                    };
+                },
                 _ then {},
             };
         };
@@ -1816,7 +1906,7 @@ given CodeGen {
         self.foreign_type_def_ids = foreign_types;
         self.struct_fields_by_def_id = struct_fields;
         self.enum_cases_by_def_id = enum_cases;
-        self.method_owner_type_cache = self.build_method_owner_type_cache();
+        self.fallback_method_names_by_owner = fallback_methods;
     };
 
     /// 与 `foreign_type_symbol_matches_def_id` 同口径：符号自身 id，

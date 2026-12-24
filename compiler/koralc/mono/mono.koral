@@ -707,6 +707,7 @@ type mutable MonomorphizerStorage(
     // L0 short-circuit. Never derived from names.
     mutable instantiated_method_def_ids: Set[UInt],
     mutable concrete_callables_by_def_id: Dict[DefId, ConcreteCallableInfo],
+    mutable concrete_callable_ids_by_name: Dict[String, List[DefId]],
     mutable remapped_function_def_ids: Dict[UInt, List[Pair[DefId, Type]]],
     mutable receiver_method_dispatch: Dict[DefId, ReceiverMethodDispatchInfo],
     mutable vtable_requests: List[VtableRequest],
@@ -814,6 +815,28 @@ private let mono_env_int(_name: String, fallback: Int): Int = {
             .Error(_) then fallback,
         },
         .None() then fallback,
+    };
+};
+
+private let note_exact_template_owner(
+    cache: Dict[UInt, MethodOwner],
+    missing: Set[UInt],
+    def_id: DefId,
+    owner: MethodOwner,
+): Void = {
+    if not def_id.is_valid() or missing.contains(def_id.id) then {
+        return;
+    };
+    when cache.get(def_id.id) in {
+        .Some(existing) then {
+            if existing != owner then {
+                let _ = cache.remove(def_id.id);
+                missing.insert(def_id.id);
+            };
+        },
+        .None() then {
+            cache.insert(def_id.id, owner);
+        },
     };
 };
 
@@ -986,18 +1009,56 @@ given Monomorphizer {
         return self.storage.concrete_callables_by_def_id.get(def_id);
     };
 
+    index_concrete_callable_name(self, name: String, def_id: DefId): Void = {
+        if name.is_empty() then {
+            return;
+        };
+        let mutable ids = self.storage.concrete_callable_ids_by_name.get(name) or else List[
+            DefId,
+        ].new();
+        if not ids.contains(def_id) then {
+            ids.push(def_id);
+            self.storage.concrete_callable_ids_by_name.insert(name, ids);
+        };
+    };
+
+    index_concrete_callable_info(self, info: ConcreteCallableInfo): Void = {
+        self.index_concrete_callable_name(info.logical_name, info.def_id);
+        when self.storage.receiver_method_dispatch.get(info.def_id) in {
+            .Some(dispatch_info) then self.index_concrete_callable_name(
+                dispatch_info.method_name,
+                info.def_id,
+            ),
+            .None() then {},
+        };
+    };
+
     register_concrete_callable_if_absent(self, info: ConcreteCallableInfo): Void = {
         when self.storage.concrete_callables_by_def_id.get(info.def_id) in {
             .Some(existing) then {
-                self.storage.concrete_callables_by_def_id.insert(
-                    info.def_id,
-                    merge_concrete_callable_info(existing, info),
-                );
+                let merged = merge_concrete_callable_info(existing, info);
+                self.storage.concrete_callables_by_def_id.insert(info.def_id, merged);
+                self.index_concrete_callable_info(merged);
             },
             .None() then {
                 self.storage.concrete_callables_by_def_id.insert(info.def_id, info);
+                self.index_concrete_callable_info(info);
             },
         };
+    };
+
+    register_extension_method_entry(
+        self,
+        key: MethodLookupKey,
+        entry: ConcreteMethodEntry,
+    ): Void = {
+        self.storage.extension_methods.insert(key, entry);
+        note_exact_template_owner(
+            self.storage.exact_template_owner_cache,
+            self.storage.exact_template_owner_missing,
+            entry.symbol.def_id,
+            key.owner,
+        );
     };
 
     // Mint the identity of one instantiated body, once per mangled name.
@@ -1059,6 +1120,10 @@ given Monomorphizer {
     ): Void = {
         if not self.storage.receiver_method_dispatch.contains_key(callsite_def_id) then {
             self.storage.receiver_method_dispatch.insert(callsite_def_id, info);
+            when self.storage.concrete_callables_by_def_id.get(callsite_def_id) in {
+                .Some(concrete) then self.index_concrete_callable_info(concrete),
+                .None() then {},
+            };
         };
     };
 
@@ -1098,6 +1163,18 @@ given Monomorphizer {
         let collected = collect_mono_program_inputs(input.program);
         let initial_nodes = collected.initial_nodes;
         let source_given_decls = collected.source_given_decls;
+        let mutable exact_template_owner_cache = Dict[UInt, MethodOwner].new();
+        let mutable exact_template_owner_missing = Set[UInt].new();
+        for template_entry in input.generic_templates.extension_methods.iterator() then {
+            for template in template_entry.second then {
+                note_exact_template_owner(
+                    exact_template_owner_cache,
+                    exact_template_owner_missing,
+                    template.method.def_id,
+                    template_entry.first,
+                );
+            };
+        };
 
         // Copy and deduplicate instantiation requests up front to avoid
         // pathological queue growth from repeated identical requests.
@@ -1134,8 +1211,8 @@ given Monomorphizer {
             Set[String].new(),
             Dict[String, Symbol].new(),
             Set[String].new(),
-            Dict[UInt, MethodOwner].new(),
-            Set[UInt].new(),
+            exact_template_owner_cache,
+            exact_template_owner_missing,
             Dict[String, Symbol].new(),
             Set[String].new(),
             Dict[String, List[DefId]].new(),
@@ -1150,6 +1227,7 @@ given Monomorphizer {
             Dict[MethodInstanceKey, DefId].new(),
             Set[UInt].new(),
             Dict[DefId, ConcreteCallableInfo].new(),
+            Dict[String, List[DefId]].new(),
             Dict[UInt, List[Pair[DefId, Type]]].new(),
             input.generic_templates.receiver_method_dispatch,
             List[VtableRequest].new(),
@@ -1305,7 +1383,7 @@ given Monomorphizer {
                 resolved_type,
                 m_ref.name,
             );
-            self.storage.extension_methods.insert(
+            self.register_extension_method_entry(
                 entry_name_key,
                 ConcreteMethodEntry(method_symbol, trait_conformance),
             );
@@ -2090,6 +2168,26 @@ given Monomorphizer {
         expr: TypedExpr,
     ): TypedExpr = {
         let existing_node_count = 0;
+        let mutable exact_template_owner_cache = Dict[UInt, MethodOwner].new();
+        let mutable exact_template_owner_missing = Set[UInt].new();
+        for template_entry in program.generic_templates.extension_methods.iterator() then {
+            for template in template_entry.second then {
+                note_exact_template_owner(
+                    exact_template_owner_cache,
+                    exact_template_owner_missing,
+                    template.method.def_id,
+                    template_entry.first,
+                );
+            };
+        };
+        for entry in program.extension_methods.iterator() then {
+            note_exact_template_owner(
+                exact_template_owner_cache,
+                exact_template_owner_missing,
+                entry.second.symbol.def_id,
+                entry.first.owner,
+            );
+        };
         let s = MonomorphizerStorage(
             program.generic_templates,
             List[TypedDecl].new(),
@@ -2110,8 +2208,8 @@ given Monomorphizer {
             Set[String].new(),
             Dict[String, Symbol].new(),
             Set[String].new(),
-            Dict[UInt, MethodOwner].new(),
-            Set[UInt].new(),
+            exact_template_owner_cache,
+            exact_template_owner_missing,
             Dict[String, Symbol].new(),
             Set[String].new(),
             Dict[String, List[DefId]].new(),
@@ -2124,6 +2222,7 @@ given Monomorphizer {
             program.extension_method_def_ids_by_identity,
             Set[UInt].new(),
             program.concrete_callables_by_def_id,
+            Dict[String, List[DefId]].new(),
             program.remapped_function_def_ids,
             program.receiver_method_dispatch,
             List[VtableRequest].new(),
@@ -2156,6 +2255,9 @@ given Monomorphizer {
             DiagnosticCollector.new(),
         );
         let mutable mono = Monomorphizer(s);
+        for entry in mono.storage.concrete_callables_by_def_id.iterator() then {
+            mono.index_concrete_callable_info(entry.second);
+        };
         let resolved = resolve_types_in_expression(mono, expr);
         for node in mono.storage.generated_nodes then {
             program.merge_generated_node(node);

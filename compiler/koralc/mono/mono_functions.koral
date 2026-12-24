@@ -1796,36 +1796,6 @@ private let exact_template_owner_for_method_def_id(
     if mono.storage.exact_template_owner_missing.contains(def_id.id) then {
         return Option[MethodOwner].None();
     };
-    let mutable owners = List[MethodOwner].new();
-    let mutable seen = Set[MethodOwner].new();
-    for entry in mono.storage.extension_methods.iterator() then {
-        let key = entry.first;
-        let method_entry = entry.second;
-        if method_entry.symbol.def_id == def_id then {
-            if not seen.contains(key.owner) then {
-                seen.insert(key.owner);
-                owners.push(key.owner);
-            };
-        };
-    };
-    for entry in mono.storage.generic_templates.extension_methods.iterator() then {
-        let owner = entry.first;
-        let templates = entry.second;
-        for template in templates then {
-            if template.method.def_id == def_id then {
-                if not seen.contains(owner) then {
-                    seen.insert(owner);
-                    owners.push(owner);
-                };
-            };
-        };
-    };
-    if owners.count() == 1 then {
-        let owner = owners[0];
-        mono.storage.exact_template_owner_cache.insert(def_id.id, owner);
-        return Option[MethodOwner].Some(owner);
-    };
-    mono.storage.exact_template_owner_missing.insert(def_id.id);
     return Option[MethodOwner].None();
 };
 
@@ -2332,8 +2302,6 @@ public let resolve_method_instance_by_identity(
             .None() then Option[MethodOwner].None(),
         },
     };
-    let exact_owner = exact_template_owner_for_method_def_id(mono, identity_def_id);
-
     // Template lookup by DECLARATION identity — never by name. Tries the
     // owner, then the exact owner, then the dispatch owner, each first under
     // the identity DefId and then the raw DefId (they differ when a trait
@@ -2342,7 +2310,9 @@ public let resolve_method_instance_by_identity(
         owner,
         identity_def_id,
     );
+    let mutable exact_owner = Option[MethodOwner].None();
     if template is .None() then {
+        exact_owner = exact_template_owner_for_method_def_id(mono, identity_def_id);
         when exact_owner in {
             .Some(exact_owner_ref) then {
                 template = mono.storage.generic_templates.lookup_extension_method_by_def_id(
@@ -3581,7 +3551,7 @@ public let instantiate_extension_method_from_entry(
         let method_entry = ConcreteMethodEntry(result_symbol, Option[String].None());
         // Per INSTANTIATION: `Set[Pair[Int,Int]]` and `Set[Pair[String,Int]]` are
         // two entries, not one bucket keyed by `Set`.
-        mono.storage.extension_methods.insert(lookup_key, method_entry);
+        mono.register_extension_method_entry(lookup_key, method_entry);
     };
 
     // Cache before body substitution so recursive/re-entrant extension

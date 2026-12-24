@@ -3987,12 +3987,17 @@ private let lookup_exact_receiver_method_symbol(
 
     if not strict_wrapper_dispatch then {
         // Candidates are collected first and the lowest id wins: the table
-        // walk order must not choose which instance a call resolves to.
+        // walk order must not choose which instance a call resolves to. The
+        // name index narrows this legacy fallback from a whole-table scan.
         let mutable best_symbol = Option[Symbol].None();
         let mutable best_id = UInt(0);
-        for entry in mono.storage.concrete_callables_by_def_id.iterator() then {
-            let def_id = entry.first;
-            let concrete = entry.second;
+        let candidate_ids = mono.storage.concrete_callable_ids_by_name.get(
+            method_name,
+        ) or else List[DefId].new();
+        for def_id in candidate_ids then {
+            let concrete = mono.storage.concrete_callables_by_def_id.get(def_id) or else {
+                continue;
+            };
             let candidate_method_name = semantic_receiver_method_name_for_def_id(
                 mono,
                 def_id,

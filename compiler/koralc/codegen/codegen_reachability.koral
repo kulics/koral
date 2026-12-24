@@ -313,25 +313,18 @@ given CodeGen {
 
         // 见证根：codegen 按 vtable 请求解析出的实现必须全部保留，否则见证
         // 调用是链接期悬空。请求 = 全局 .TraitVTable 条目 + 保留函数体里的
-        // 显式/隐式 trait-object 转换——收集逻辑直接用 codegen 自己的
-        // collect_mir_vtable_codegen_requests（函数表先缩到已保留集，与
-        // 发射期看到的完全一致），见证解析连同父 trait 一并收根。
+        // 显式/隐式 trait-object 转换。全局请求收一次；函数只在首次变得可达
+        // 时走同一条 per-function 收集逻辑，避免每轮重扫全部 retained 函数。
+        // 见证解析连同父 trait 一并收根。
         let mutable seen_witness_keys = Set[String].new();
-        let mutable grew = true;
-        while grew then {
-            grew = false;
-            let saved_functions = self.program.functions;
-            let mutable kept_functions = List[MIRFunction].new();
-            for function in saved_functions then {
-                if keep.contains(self.callable_c_name(function.identifier)) then {
-                    kept_functions.push(function);
-                };
-            };
-            self.program.functions = kept_functions;
-            let requests = self.collect_mir_vtable_codegen_requests();
-            self.program.functions = saved_functions;
+        let mutable scanned_vtable_functions = Set[UInt].new();
 
-            let keep_size_before = keep.count();
+        let saved_functions = self.program.functions;
+        self.program.functions = List[MIRFunction].new();
+        let mutable requests = self.collect_mir_vtable_codegen_requests();
+        self.program.functions = saved_functions;
+
+        while true then {
             for request in requests then {
                 self.note_witness_roots(
                     request.concrete_type,
@@ -343,9 +336,29 @@ given CodeGen {
                     seen_witness_keys,
                 );
             };
+            requests = List[VtableCodegenRequest].new();
+
             self.expand_call_edges(keep, worklist, by_name);
-            if keep.count() != keep_size_before then {
-                grew = true;
+
+            let mutable scanned_any = false;
+            let mutable function_ordinal = UInt(0);
+            for function in self.program.functions then {
+                let c_name = self.callable_c_name(function.identifier);
+                if keep.contains(c_name)
+                    and not scanned_vtable_functions.contains(function_ordinal) then {
+                    scanned_vtable_functions.insert(function_ordinal);
+                    let _ =
+                        self.collect_mir_vtable_codegen_requests_for_function(
+                            function,
+                            requests,
+                        );
+                    scanned_any = true;
+                };
+                function_ordinal += 1;
+            };
+
+            if not scanned_any and requests.is_empty() then {
+                break;
             };
         };
 
