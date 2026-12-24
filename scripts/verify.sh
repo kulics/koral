@@ -226,7 +226,7 @@ compare_generated_outputs() {
 # Libraries for the hand-rolled clang LINK lines. Windows folds them into the
 # CRT; POSIX needs them spelled out (Linux in particular: the f32 math shims
 # in koral_runtime.c resolve against libm, and glibc keeps pthread separate on
-# older releases). The driver links the same set via std/koral.json's platform
+# older releases). The driver links the same set via std/koral.toml's platform
 # overlay; only the lines below bypass that manifest.
 if [ "$WINDOWS" = "1" ]; then
   LINK_LIBS="$WIN_LIBS"
@@ -297,7 +297,7 @@ fi
 # bin/compiler cannot influence these cheap gates.
 say "0b. build project tool (with the seed)"
 "$SEED" build \
-  --package-config toolchain/koral/koral.json \
+  --package-config toolchain/koral/koral.toml \
   --target-module koral -o bin/koral-tool
 pin_koral_compiler "$ROOT/$SEED"
 
@@ -317,7 +317,7 @@ for source in \
   benchmarks/regression/*/main.koral \
   benchmarks/compress/main.koral
 do
-  "$SEED" check "$source" --std-config std/koral.json
+  "$SEED" check "$source" --std-config std/koral.toml
 done
 
 say "0b. repo hygiene: toolchain"
@@ -358,7 +358,7 @@ echo "project layout OK"
 # implementation under test.
 say "0c. build test harness (with the seed)"
 "$SEED" build \
-  --package-config tests/compiler-runner/koral.json \
+  --package-config tests/compiler-runner/koral.toml \
   --target-module compiler_runner \
   -o bin/compiler-test-runner
 
@@ -373,7 +373,7 @@ say "1. seed self-check"
 # ── 2) build stage1 from the seed ─────────────────────────────────────────────
 say "2. seed -> stage1"
 "$SEED" build \
-  --package-config compiler/koral.json \
+  --package-config compiler/koral.toml \
   --target-module koralc \
   --release \
   -o bin/compiler
@@ -381,12 +381,12 @@ say "2. seed -> stage1"
 # ── 3) self-host two rounds + fixed point + dangling scan ─────────────────────
 say "3. self-host + fixed point"
 "$BOOTSTRAP" emit-c \
-  --package-config compiler/koral.json --target-module koralc -o "$WORK/s2"
+  --package-config compiler/koral.toml --target-module koralc -o "$WORK/s2"
 test ! -e "$WORK/s2/koralc.c"
 compile_generated_output "$WORK/s2" "$WORK/s2/koralc$EXE"
 
 "$WORK/s2/koralc$EXE" emit-c \
-  --package-config compiler/koral.json --target-module koralc -o "$WORK/s3"
+  --package-config compiler/koral.toml --target-module koralc -o "$WORK/s3"
 test ! -e "$WORK/s3/koralc.c"
 
 # The self-hosted binary the pins below exercise. When s2 == s3 the s3 build
@@ -406,7 +406,7 @@ else
   compile_generated_output "$WORK/s3" "$WORK/s3/koralc$EXE"
   PIN_KORALC="$WORK/s3/koralc$EXE"
   "$WORK/s3/koralc$EXE" emit-c \
-    --package-config compiler/koral.json --target-module koralc -o "$WORK/s4"
+    --package-config compiler/koral.toml --target-module koralc -o "$WORK/s4"
   compare_generated_outputs "$WORK/s3" "$WORK/s4"
   echo "FIXED POINT (s3 -> s4)"
 fi
@@ -450,13 +450,13 @@ say "3b. self-check memory pin"
 if [ "$WINDOWS" = "0" ] && [ -x /usr/bin/time ]; then
   if [ "$(uname -s)" = "Darwin" ]; then
     /usr/bin/time -l "$PIN_KORALC" check \
-      --package-config compiler/koral.json --target-module koralc \
+      --package-config compiler/koral.toml --target-module koralc \
       > "$WORK/3b-check.log" 2> "$WORK/3b-time.txt"
     rss_bytes=$(awk '/maximum resident set size/ {print $1}' "$WORK/3b-time.txt")
     rss_kb=$((rss_bytes / 1024))
   else
     /usr/bin/time -v "$PIN_KORALC" check \
-      --package-config compiler/koral.json --target-module koralc \
+      --package-config compiler/koral.toml --target-module koralc \
       > "$WORK/3b-check.log" 2> "$WORK/3b-time.txt"
     rss_kb=$(awk -F': ' '/Maximum resident set size/ {print $2}' "$WORK/3b-time.txt")
   fi
@@ -1051,27 +1051,27 @@ for compiler_name in seed fixed; do
   out_dir="$TEST_OUT/$compiler_name"
 
   "$compiler" test \
-    --package-config std/koral.json \
+    --package-config std/koral.toml \
     --target-module std/testing \
-    --std-config std/koral.json \
+    --std-config std/koral.toml \
     --verbose \
     -o "$out_dir/std-testing" \
     > "$out_dir/std-testing.out" 2> "$out_dir/std-testing.err"
 
   "$compiler" test tests/testing-cases/basic.koral \
-    --std-config std/koral.json \
+    --std-config std/koral.toml \
     --verbose \
     -o "$out_dir/basic" \
     > "$out_dir/basic.out" 2> "$out_dir/basic.err"
 
   "$compiler" test tests/testing-cases/basic.koral \
-    --std-config std/koral.json \
+    --std-config std/koral.toml \
     --list \
     -o "$out_dir/basic-list" \
     > "$out_dir/basic-list.out" 2> "$out_dir/basic-list.err"
 
   if "$compiler" test tests/testing-cases/failure.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       -o "$out_dir/failure" \
       > "$out_dir/failure.out" 2> "$out_dir/failure.err"; then
     echo "testing pin failed: failure case unexpectedly passed ($compiler_name)" >&2
@@ -1082,7 +1082,7 @@ for compiler_name in seed fixed; do
   grep -q '  right: 2' "$out_dir/failure.err"
 
   if "$compiler" test tests/testing-cases/expect_values.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       -o "$out_dir/expect-values" \
       > "$out_dir/expect-values.out" 2> "$out_dir/expect-values.err"; then
     echo "testing pin failed: value-reporting case unexpectedly passed ($compiler_name)" >&2
@@ -1092,12 +1092,12 @@ for compiler_name in seed fixed; do
   grep -q '  right: 2' "$out_dir/expect-values.err"
 
   "$compiler" test tests/testing-cases/relative_path.koral \
-    --std-config std/koral.json \
+    --std-config std/koral.toml \
     -o "$out_dir/relative-path" \
     > "$out_dir/relative-path.out" 2> "$out_dir/relative-path.err"
 
   "$compiler" test tests/testing-cases/expected_outcomes.koral \
-    --std-config std/koral.json \
+    --std-config std/koral.toml \
     --verbose \
     -o "$out_dir/expected-outcomes" \
     > "$out_dir/expected-outcomes.out" 2> "$out_dir/expected-outcomes.err"
@@ -1105,7 +1105,7 @@ for compiler_name in seed fixed; do
   grep -q '3/3 test processes passed' "$out_dir/expected-outcomes.out"
 
   if "$compiler" test tests/testing-cases/timeout.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       -o "$out_dir/timeout" \
       > "$out_dir/timeout.out" 2> "$out_dir/timeout.err"; then
     echo "testing pin failed: timeout unexpectedly passed ($compiler_name)" >&2
@@ -1114,7 +1114,7 @@ for compiler_name in seed fixed; do
   grep -q 'FAIL timeout/times_out: timed out' "$out_dir/timeout.err"
 
   if "$compiler" test tests/testing-cases/panic_mismatch.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       -o "$out_dir/panic-mismatch" \
       > "$out_dir/panic-mismatch.out" 2> "$out_dir/panic-mismatch.err"; then
     echo "testing pin failed: panic message mismatch unexpectedly passed ($compiler_name)" >&2
@@ -1123,7 +1123,7 @@ for compiler_name in seed fixed; do
   grep -q "panic message mismatch: expected 'the requested message'" "$out_dir/panic-mismatch.err"
 
   if "$compiler" test tests/testing-cases/bad_test_metadata.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       -o "$out_dir/bad-test-metadata" \
       > "$out_dir/bad-test-metadata.out" 2> "$out_dir/bad-test-metadata.err"; then
     echo "testing pin failed: invalid test metadata unexpectedly compiled ($compiler_name)" >&2
@@ -1132,7 +1132,7 @@ for compiler_name in seed fixed; do
   grep -q 'expect_panic message cannot be empty' "$out_dir/bad-test-metadata.err"
 
   if "$compiler" test tests/testing-cases/missing_test_parentheses.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       -o "$out_dir/missing-test-parentheses" \
       > "$out_dir/missing-test-parentheses.out" 2> "$out_dir/missing-test-parentheses.err"; then
     echo "testing pin failed: bare #test unexpectedly compiled ($compiler_name)" >&2
@@ -1141,7 +1141,7 @@ for compiler_name in seed fixed; do
   grep -q "expected '(' after" "$out_dir/missing-test-parentheses.err"
 
   if "$compiler" test tests/testing-cases/cleanup_failure.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       -o "$out_dir/cleanup-failure" \
       > "$out_dir/cleanup-failure.out" 2> "$out_dir/cleanup-failure.err"; then
     echo "testing pin failed: cleanup failure unexpectedly passed ($compiler_name)" >&2
@@ -1150,7 +1150,7 @@ for compiler_name in seed fixed; do
   grep -q 'cleanup failed: fixture close failed' "$out_dir/cleanup-failure.err"
 
   if "$compiler" test tests/testing-cases/panic_and_pass.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       --verbose \
       -o "$out_dir/panic-and-pass" \
       > "$out_dir/panic-and-pass.out" 2> "$out_dir/panic-and-pass.err"; then
@@ -1163,7 +1163,7 @@ for compiler_name in seed fixed; do
   fi
 
   if "$compiler" test tests/testing-cases/panic_and_pass.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       --verbose \
       --isolate \
       -o "$out_dir/panic-isolated" \
@@ -1174,7 +1174,7 @@ for compiler_name in seed fixed; do
   grep -q 'PASS panic_and_pass/still_runs' "$out_dir/panic-isolated.out"
 
   if "$compiler" test tests/testing-cases/bad_signature.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       -o "$out_dir/bad-signature" \
       > "$out_dir/bad-signature.out" 2> "$out_dir/bad-signature.err"; then
     echo "testing pin failed: invalid signature unexpectedly compiled ($compiler_name)" >&2
@@ -1183,7 +1183,7 @@ for compiler_name in seed fixed; do
   grep -q '#test.*std/testing.Test' "$out_dir/bad-signature.err"
 
   if "$compiler" test tests/testing-cases/bad_signature.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       --list \
       -o "$out_dir/bad-signature-list" \
       > "$out_dir/bad-signature-list.out" 2> "$out_dir/bad-signature-list.err"; then
@@ -1192,14 +1192,14 @@ for compiler_name in seed fixed; do
   fi
 
   "$compiler" test \
-    --package-config tests/testing-package/koral.json \
+    --package-config tests/testing-package/koral.toml \
     --module testing_package \
-    --std-config std/koral.json \
+    --std-config std/koral.toml \
     -o "$out_dir/module-alias" \
     > "$out_dir/module-alias.out" 2> "$out_dir/module-alias.err"
 
   if "$compiler" test tests/testing-cases/production_main_error.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       -o "$out_dir/production-main" \
       > "$out_dir/production-main.out" 2> "$out_dir/production-main.err"; then
     echo "testing pin failed: production main was not semantically checked ($compiler_name)" >&2
@@ -1207,7 +1207,7 @@ for compiler_name in seed fixed; do
   fi
 
   if "$compiler" check tests/testing-cases/expect_outside_test.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       > "$out_dir/outside.out" 2> "$out_dir/outside.err"; then
     echo "testing pin failed: production #expect unexpectedly compiled ($compiler_name)" >&2
     exit 1
@@ -1215,7 +1215,7 @@ for compiler_name in seed fixed; do
   grep -q '#expect is only available in test compilation context' "$out_dir/outside.err"
 
   if "$compiler" test tests/testing-cases/discard_expect.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       -o "$out_dir/discard-expect" \
       > "$out_dir/discard-expect.out" 2> "$out_dir/discard-expect.err"; then
     echo "testing pin failed: discarded #expect unexpectedly compiled ($compiler_name)" >&2
@@ -1224,7 +1224,7 @@ for compiler_name in seed fixed; do
   grep -q 'must be used or explicitly discarded' "$out_dir/discard-expect.err"
 
   if "$compiler" test tests/testing-cases/cleanup_registration.koral \
-      --std-config std/koral.json \
+      --std-config std/koral.toml \
       -o "$out_dir/cleanup-registration" \
       > "$out_dir/cleanup-registration.out" 2> "$out_dir/cleanup-registration.err"; then
     echo "testing pin failed: cleanup registration during cleanup unexpectedly passed ($compiler_name)" >&2
@@ -1242,13 +1242,13 @@ echo "std/testing dual-compiler matrix OK"
 say "std capability tests: single pass"
 "$SEED" test \
   tests/std-cases/main.koral \
-  --std-config std/koral.json \
+  --std-config std/koral.toml \
   --list \
   -o "$TEST_OUT/std-capability-seed-list" \
   > "$TEST_OUT/std-capability-seed.list"
 "$PIN_KORALC" test \
   tests/std-cases/main.koral \
-  --std-config std/koral.json \
+  --std-config std/koral.toml \
   --list \
   -o "$TEST_OUT/std-capability-fixed-list" \
   > "$TEST_OUT/std-capability-fixed.list"
@@ -1260,7 +1260,7 @@ if [ "$STD_TEST_COUNT" -le 0 ]; then
 fi
 "$PIN_KORALC" test \
   tests/std-cases/main.koral \
-  --std-config std/koral.json \
+  --std-config std/koral.toml \
   --verbose \
   -o "$TEST_OUT/std-capability" \
   | tee "$TEST_OUT/std-capability.out"

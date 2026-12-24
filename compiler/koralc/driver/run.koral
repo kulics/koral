@@ -9,7 +9,7 @@ using "std/proc" { ... };
 using "std/async" { available_parallelism, yield_thread };
 using "std/time" { MonoTime };
 
-#let koralc_version: String = "0.6.1";
+#let koralc_version: String = "0.6.2";
 
 private type InvocationOptions(
     command: String,
@@ -800,7 +800,7 @@ public let run_driver(): Int = {
 
 private let print_usage(): Void = {
     println(
-        "Usage: koralc [command] [--package-config <koral.json> | <file.koral>] [--target-module <module>] [options]",
+        "Usage: koralc [command] [--package-config <koral.toml|koral.json> | <file.koral>] [--target-module <module>] [options]",
     );
     println("Commands:");
     println("  help    Show this help text");
@@ -1804,7 +1804,9 @@ private let runtime_link_libraries(
     std_path: String,
     os_atom: String,
 ): Result[List[String]] = {
-    let manifest_path = std_path.to_path().join("koral.json").to_string();
+    let manifest_path = locate_package_manifest_in_directory(std_path) or let e in {
+        return Result[List[String]].Error(e);
+    };
     let manifest = load_package_manifest(manifest_path) or let e in {
         return Result[List[String]].Error(e);
     };
@@ -1905,7 +1907,7 @@ private let run_clang(
     // at link time, so a missing std is a hard error -- not a silently degraded
     // command line that surfaces later as an unreadable clang failure.
     let std_manifest_path = runtime_std_manifest_path or else {
-        eprintln("Error: Could not locate the standard library manifest (std/koral.json).");
+        eprintln("Error: Could not locate the standard library manifest (std/koral.toml).");
         eprintln("Use an extracted release package or pass --std-config explicitly.");
         return false;
     };

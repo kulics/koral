@@ -134,7 +134,7 @@ koral-<version>-<os>-<arch>/
   INSTALL.md
 ```
 
-`std/` 必须随 compiler 一起发布：`koralc` 需要 `std/koral.json`、Koral std 源码、runtime C
+`std/` 必须随 compiler 一起发布：`koralc` 需要 `std/koral.toml`、Koral std 源码、runtime C
 和平台 native C source 才能构建普通程序。普通安装直接从 `bin/` 调用，compiler 必须优先使用
 archive 内同根 `std/`；不要求也不应把 `KORAL_HOME` 指到源码 checkout。`INSTALL.md` 只说明
 解压位置、`clang` 前置和 smoke-test 命令，不承载可执行逻辑。`--std-config` 是唯一明确的
@@ -149,7 +149,7 @@ asset。archive 名、二进制以及 manifest 都写明确的 `os-arch`；`stag
 已经内建 decoder 或明确要求安装 `zstd` 时才启用；省下的几 MB 不值得给冷启动增加工具前置。
 
 `scripts/package-release.sh` 是 native archive 的唯一生产入口。它固定检查 VERSION /
-`compiler/koral.json` / `koralc --version` 三处一致；macOS strip 后重新 ad-hoc codesign，
+`compiler/koral.toml` / `koralc --version` 三处一致；macOS strip 后重新 ad-hoc codesign，
 Linux strip after build，Windows 保留原 native PE。每个平台都生成 `.zip`、checksum 与
 provenance，并从 zip 重新解压运行单文件、manifest build/test。正式 tag 直接使用：
 
@@ -167,7 +167,7 @@ scripts/package-release.sh \
 `--allow-untagged` 只给本地 dry run，正式发布不使用。
 
 `KORAL_STAGE0` 必须指向完整解压 package 中的 `bin/koralc[.exe]`，不能只复制二进制。
-`scripts/release-gate.sh` 会检查 package 的 `VERSION`、`std/koral.json` 和全部 runtime C source，
+`scripts/release-gate.sh` 会检查 package 的 `VERSION`、`std/koral.toml` 和全部 runtime C source，
 并用该 package 自己的 `KORAL_HOME` 构建 stage1；随后仓库 std 只用于新 stage1/compiler。
 
 ## 必须做的适配
@@ -286,7 +286,7 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
 
 截至 2026-12-22：
 
-- `VERSION` / compiler manifest / CLI 已统一到 `0.6.1`，并已提供跨平台 packaging script；
+- `VERSION` / compiler manifest / CLI 已统一到 `0.6.2`，并已提供跨平台 packaging script；
 - 0.5.0 candidate 已跑 `scripts/verify.sh` 到 `ALL GREEN`：seed、stage1、stage2、differential
   各 1482/1482，stage2/3 固定点、dangling=0、RC subscript `0/0`、runtime pins、samples、
   std/testing matrix 与 515/515 std capability 全绿；

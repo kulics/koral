@@ -22,7 +22,7 @@
 
 | 概念 | 是什么 | 稳定身份 | 例子 |
 | --- | --- | --- | --- |
-| **package** | 外部可使用单元：一份 `koral.json`、一个版本、一组依赖 | **`source`**（§5.3） | `httpr`、`std` |
+| **package** | 外部可使用单元：一份 `koral.toml`、一个版本、一组依赖 | **`source`**（§5.3） | `httpr`、`std` |
 | **module** | 包内的构建单元 = **入口文件 + 它传递合并进来的一切** | **(包的 `source`, 入口在包内的位置)** | `httpr/conn`、`std/io` |
 | **file** | **模块的最小尺寸**。单文件 = 只有入口、无合并的模块 | 不单独成概念 | `util.koral` |
 
@@ -32,7 +32,7 @@
 
 **模块全名 = 包名 [ "/" 子路径 ]**——这是**已登记模块的写法**，不是身份。
 
-- **包名**：这个包在**源码里**的名字（`package` 字段），也是自引用的前缀。它不是身份——身份是 `source`
+- **包名**：这个包在**源码里**的名字（`[package].name`），也是自引用的前缀。它不是身份——身份是 `source`
 - **子路径**：模块在包内的位置，`/` 分段
 - **主模块**：子路径为空的那个模块，**模块全名 = 包名本身**
 
@@ -46,9 +46,9 @@
 
 | 形态 | manifest | 源码 |
 | --- | --- | --- |
-| 只有主模块 | `modules: { ".": … }` | `using "slug" { make_slug };` |
-| 主模块 + 子模块 | `modules: { ".": …, "conn": … }` | `using "httpr" { Request };`、`using "httpr/conn" { Conn };` |
-| 只有子模块 | `modules: { "compiler": …, … }` | `using "koral/compiler/parser" { Parser };` |
+| 只有主模块 | `[main]` | `using "slug" { make_slug };` |
+| 主模块 + 子模块 | `[main]` + `[modules.conn]` | `using "httpr" { Request };`、`using "httpr/conn" { Conn };` |
+| 只有子模块 | `[modules.compiler]` + ... | `using "koral/compiler/parser" { Parser };` |
 
 三者共用同一套规则：**主模块就是「子路径为空」的那个模块**。单模块包只是恰好只有一个模块。
 
@@ -79,7 +79,7 @@
 
 **包名是单段标识符**（`slug`、`httpr`、`koral`、`std`），像 Rust crate / npm package。**模块全名全程无 `.`**，就是 `ident/ident/ident`；`/` 只用于分隔模块子路径。
 
-> `.` 唯一的出现处是 `modules` 的 key `"."`（§5.2），那是 manifest 记法、不是模块名。
+> `.` 只存在于内部归一化 key `"."`；TOML 表面使用唯一的 `[main]`，不是模块名。
 
 > **为什么不用倒序域名（`com.kulice.koral`）？**
 > 因为**名字不承担唯一性**——身份是 `source`（§5.3）。既然如此，名字就只该为可读性服务：
@@ -345,7 +345,7 @@ resolve(spec):
 > **注意查的是包内名，不是模块全名。** 消费方写 `http/conn`，被依赖包的 key 是 `conn`
 > （它自己写作 `httpr/conn`）。解析时按子路径 `conn` 命中，与它内部怎么拼无关。
 >
-> **`.` 只出现在 `modules` 的 key 里**（指代本包主模块），源码不写 `.`——主模块在源码里就是包名本身。
+> TOML 表面使用 `[main]`。内部 resolver 仍归一化为 key `"."`；源码从不写 `.`——主模块在源码里就是包名本身。
 >
 > **每个包用自己的表解析自己的源码。** 编译 `httpr` 的文件时用 `httpr` 自己的 `package` 与
 > `dependencies`，与消费方给它起什么名字无关。这正是「包级」而非「工程级」的作用域——
@@ -365,32 +365,33 @@ resolve(spec):
 
 ### manifest —— 原文「5. manifest」
 
-#### 5.1 字段（5 个）
+#### 5.1 TOML 表
 
-| 字段 | 含义 | 必填 |
+| 表 / 字段 | 含义 | 必填 |
 | --- | --- | --- |
-| `package` | **本包的源码名**——自引用前缀，也是消费方的默认源码名 | ✓ |
-| `version` | 版本 | ✓ |
-| `modules` | **对外命名表**：包内名 → { entry, links, c_sources, platform }（见 5.2） | — |
-| `dependencies` | **源码名 → { source, version }** | — |
-| `exclude` | **不是包源码的路径**（夹具、生成输入）——只给 `koral lint` 看，编译器不读 | — |
+| `[package].name` | **本包的源码名**——自引用前缀，也是消费方的默认源码名 | ✓ |
+| `[package].version` | 版本 | ✓ |
+| `[main]` | 唯一主模块；内部归一化为模块 key `"."` | — |
+| `[modules.<name>]` | **对外命名表**：包内名 → { entry, links, c_sources, target }（见 5.2） | — |
+| `[dependencies.<name>]` | **源码名 → { source, version }** | — |
+| `[lint].exclude` | **不是包源码的路径**（夹具、生成输入）——只给 `koral lint` 看，编译器不读 | — |
 
-> **`package` 不是身份。** 身份是 `source`（§5.3）。`package` 只回答「源码里管这个包叫什么」，
+> **`package.name` 不是身份。** 身份是 `source`（§5.3）。`package.name` 只回答「源码里管这个包叫什么」，
 > 所以**不必全局唯一**——两个包可以都叫 `httpr`，只要 `source` 不同。
 > 包自己**不声明** `source`：位置由消费方的 `dependencies` 决定（同 npm / Zig）。
 >
 > 所有主流语言都要求写这个名字，但角色不同：
 >
-> | | Rust `name` | Go `module` | npm `name` | Zig `name` | **Koral `package`** |
+> | | Rust `name` | Go `module` | npm `name` | Zig `name` | **Koral `[package].name`** |
 > | --- | --- | --- | --- | --- | --- |
 > | 自引用 | ✗ `crate::` | ✓ 全路径 | ✓ | ✗ 相对 | **✓** |
 > | 是身份吗 | ✓ | ✓ | ✓ | ✓ | **✗ 身份是 `source`** |
 >
 > 取 npm 的用法（自引用 + 默认名），但把身份让给 `source`。
 
-> 没有 `name`（与 `package` 重复）、没有顶层 `entry`（默认目标 = 主模块）、没有 `module`（与 `modules` 重复）、没有 self-`as`（自引用就写 `package`）。
+> 没有顶层 `entry`（默认目标 = `[main]`）、没有顶层 `module`、没有 self-`as`（自引用就写 `[package].name`）。
 
-**默认构建目标 = 主模块**（`modules` 里 key 为 `"."` 的那个）。没有主模块时用 CLI 指定。
+**默认构建目标 = `[main]`**。没有主模块时用 CLI 指定；内部仍归一化为 key `"."`。
 
 `modules` 每条的字段：
 
@@ -399,11 +400,11 @@ resolve(spec):
 | `entry` | 模块入口文件，**相对包根**（`conn/conn.koral`）；同模块的其余文件用模块合并并入 |
 | `links` | 传递给链接器的库名（如 `["m", "pthread"]`） |
 | `c_sources` | 与生成 C 一起编译链接的 `.c` 文件，**相对包根**；沿模块图传递、同文件只编译一次 |
-| `platform` | 按 os 的增量覆盖层：`{"windows": { links?, c_sources? }, ...}`，键是 os 原子（`windows` / `linux` / `macos`，与 `#if os("...")` 同一套词） |
+| `target.<os>` | 按 os 的增量覆盖层，例如 `[modules.url.target.linux]`；键是 `windows` / `linux` / `macos` / `default` |
 
 **没有 `requires`**：模块图从 `using` 派生（§5.4）。
 
-> `c_sources` / `platform` 的动机、C 管线与导出头（`koral_exports.h`）见
+> `c_sources` / `target` 的动机、C 管线与导出头（`koral_exports.h`）见
 > [`cffi-design.md`](cffi-design.md) §E；`links` 语义不变。
 
 #### 5.2 `modules` 是对外命名表，不是模块清单
@@ -431,24 +432,27 @@ resolve(spec):
 与 `public` / `protected` 是同一条边界上的两层，概念一致：manifest 说的不再是
 「我有哪些模块」，而是「我对外露出哪些名字」。
 
-`modules` 的 key 是模块在**包内**的名字：
+`[modules.<name>]` 的 key 是模块在**包内**的名字：
 
 | | 写法 | 例子 |
 | --- | --- | --- |
-| 主模块 | `.` | key `"."` |
-| 子模块 | `子路径` | key `"conn"`、`"compiler/parser"` |
+| 主模块 | `[main]` | `[main]`；内部 key `"."` |
+| 子模块 | `子路径` | `[modules.conn]`、`[modules."compiler/parser"]` |
 
 `entry` 是相对包根的文件路径（`conn/conn.koral`），与 key 同视角。
 
-> **`.` 是 npm `exports` 的先例**（`exports: { ".": "./index.js", "./conn": "./conn.js" }`）。它只是 manifest 记法，不是源码语法——源码里主模块就是「包名本身」。
+> TOML 表面不再要求用户写 `"."`。内部 key `"."` 只是 resolver 的归一化记号，不是源码语法。
 
 #### 5.3 `dependencies`：key 即源码名，source 即身份
 
-```json
-"dependencies": {
-  "http": { "source": "https://github.com/me/httpr", "version": "^0.4" },
-  "slug": { "source": "path:../slug",              "version": "^1.2" }
-}
+```toml
+[dependencies.http]
+source = "https://github.com/me/httpr"
+version = "^0.4"
+
+[dependencies.slug]
+source = "path:../slug"
+version = "^1.2"
 ```
 
 | 字段 | 是什么 |
@@ -470,10 +474,10 @@ resolve(spec):
 > 源码名是独立的第三件事——所以去中心不影响源码可读性。
 
 - **`path:` 是相对路径，不是稳定身份**：它相对**声明它的 manifest** 解析。lockfile 里存的是**相对 lockfile 归一化后**的路径（或绝对路径），否则两个包写的 `path:../slug` 会指向不同目录。`path:` 依赖视为**本地开发依赖**，不参与跨工程共享；
-- **改名就是换 key**：`"http": { "source": "…/httpr", "version": "^0.4" }`，不需要额外的 `package` 字段；
-- **包自己声明的 `package` 只用于它自己的源码自引用**，不参与消费方解析（npm / Zig 的做法）；
+- **改名就是换 table key**：`[dependencies.http]` 可指向任意 `source`，不需要额外的 `package` 字段；
+- **包自己声明的 `[package].name` 只用于它自己的源码自引用**，不参与消费方解析（npm / Zig 的做法）；
 - 两个不同 `source` 抢同一个 key → manifest 载入期报错；
-- **惯例**：不改名时 key 取该包的 `package`（`"httpr": { "source": "…/httpr", … }`），这样各工程拼写一致、源码可复制。这只是约定，不强制——消费方总要显式写 key。
+- **惯例**：不改名时 key 取该包的 `[package].name`，这样各工程拼写一致、源码可复制。这只是约定，不强制——消费方总要显式写 key。
 
 ##### 5.3.1 模块身份 =（包身份，入口在包内的位置）
 
@@ -621,7 +625,7 @@ module_deps(M) = { 每条 using "…" { … } 指到的模块 }   // 合并不�
 
 19. 包名不是合法标识符（含 `/`、大小写、数字开头、是保留字）；
 20. `modules` 的 key 既不是 `.` 也不是合法子路径；
-21. **同一模块 key 重复**不是可检查的错误条件：`modules` 是 JSON 对象，键天然唯一，解析器看不见重复键；key 只允许 `.` 与合法子路径，两个不同的合法 key 必然是两个模块，不存在别名（`io/` 会被 20 当非法 key 拒掉，不是 `io` 的另一种拼写）。真正可查的是 20；
+21. **同一模块 key 重复**由 TOML parser 在 `[modules.<name>]` 重定义时拒绝；key 只允许合法子路径，两个不同合法 key 必然是两个模块，不存在别名（`io/` 会被 20 当非法 key 拒掉，不是 `io` 的另一种拼写）；
 22. **`entry` 文件被两个模块声明**，或不在包根内、或不存在；
 23. **同一源码名被两个依赖声明**不是可检查的错误条件，同 21（JSON 键天然唯一；§4 歧义表「包名 vs 包名」一行即此）。真正要防的是 24（一个 `source` 两个 key），那条可查；
 24. **一个 `source` 被两个 key 声明**（同一模块会有两种拼写）；
@@ -693,7 +697,7 @@ error: Unknown package name "utils"
   'dependencies' keys, or the reserved "std".
 ```
 
-想做模块合并写 `using "./utils.koral";`；想导入模块，先在 `koral.json` 的
+想做模块合并写 `using "./utils.koral";`；想导入模块，先在 `koral.toml` 的
 `dependencies` 里声明该包（未登记的本地模块直接写相对路径即可）。`{ .. }` 这类
 「导入全部」的旧写法不存在：导入全部可见符号写 `using "std/io" { ... };`。
 
@@ -712,17 +716,13 @@ error: Unknown package name "utils"
 
 ### 6.1 单模块包
 
-```json
-{
-  "package": "slug",
-  "version": "1.2.0",
-  "modules": {
-    ".": {
-      "entry": "slug.koral",
-      "links": []
-    }
-  }
-}
+```toml
+[package]
+name = "slug"
+version = "1.2.0"
+
+[main]
+entry = "slug.koral"
 ```
 
 ```koral
@@ -739,24 +739,30 @@ public let make_slug(input: String): String = { ... }
 using "slug" { make_slug };
 ```
 
-**一个包、一条 `"."`、一个名字。** 与多模块写法完全一致，无特殊规则。
+**一个包、一个 `[main]`、一个名字。** 与多模块写法完全一致，无特殊规则。
 
 ### 6.2 主模块 + 子模块
 
-```json
-{
-  "package": "httpr",
-  "version": "0.4.1",
-  "modules": {
-    ".":    { "entry": "client.koral",    "links": [] },
-    "conn": { "entry": "conn/conn.koral", "links": [] },
-    "json": { "entry": "json/json.koral", "links": [] },
-    "form": { "entry": "form/form.koral", "links": [] }
-  },
-  "dependencies": {
-    "slug": { "source": "path:../slug", "version": "^1.2" }
-  }
-}
+```toml
+[package]
+name = "httpr"
+version = "0.4.1"
+
+[main]
+entry = "client.koral"
+
+[modules.conn]
+entry = "conn/conn.koral"
+
+[modules.json]
+entry = "json/json.koral"
+
+[modules.form]
+entry = "form/form.koral"
+
+[dependencies.slug]
+source = "path:../slug"
+version = "^1.2"
 ```
 
 ```koral
@@ -770,16 +776,19 @@ using "std/json" { Value };
 
 ### 6.3 无主模块的包
 
-```json
-{
-  "package": "koral",
-  "version": "0.1.0",
-  "modules": {
-    "compiler":        { "entry": "compiler/compiler.koral",     "links": [] },
-    "compiler/lexer":  { "entry": "compiler/lexer/lexer.koral",  "links": [] },
-    "compiler/parser": { "entry": "compiler/parser/parser.koral", "links": [] }
-  }
-}
+```toml
+[package]
+name = "koral"
+version = "0.1.0"
+
+[modules.compiler]
+entry = "compiler/compiler.koral"
+
+[modules."compiler/lexer"]
+entry = "compiler/lexer/lexer.koral"
+
+[modules."compiler/parser"]
+entry = "compiler/parser/parser.koral"
 ```
 
 ```koral
@@ -789,7 +798,7 @@ using "koral" { ... };                  // ✗ 该包没有主模块
 
 ### 6.4 标准库 `std`
 
-[std/koral.json](../../std/koral.json) 共 28 个模块：主模块（key `"."`）+ 27 个子模块
+[std/koral.toml](../../std/koral.toml) 共 28 个模块：`[main]` + 27 个命名子模块
 （`container`、`base64`、`csv`、`cli`、`hex`、`io`、`json`、`log`、`crypto`、`math`、
 `net`、`os`、`proc`、`rand`、`sync`、`text`、`testing`、`time`、`url`、`http`、
 `mime`、`tls`、`async`、`compress`、`archive`、`websocket`、`toml`）。源码侧的写法是包全名
@@ -803,31 +812,26 @@ using "koral" { ... };                  // ✗ 该包没有主模块
 | `std/container` | `container` | `using "std/container" { ... };` |
 | `std/testing` | `testing` | `using "std/testing" { Test };` |
 
-```json
-{
-  "package": "std",
-  "version": "0.1.0",
-  "modules": {
-    ".":         { "entry": "std.koral", "links": [] },
-    "container": { "entry": "container/container.koral", "links": [] },
-    "base64":    { "entry": "base64/base64.koral", "links": [] },
-    "csv":       { "entry": "csv/csv.koral", "links": [] },
-    "hex":       { "entry": "hex/hex.koral", "links": [] },
-    "text":      { "entry": "text/text.koral", "links": [] },
-    "testing":   { "entry": "testing/testing.koral", "links": [] },
-    "math":      { "entry": "math/math.koral", "links": [] },
-    "io":        { "entry": "io/io.koral", "links": [] },
-    "json":      { "entry": "json/json.koral", "links": [] },
-    "time":      { "entry": "time/time.koral", "links": [] },
-    "async":     { "entry": "async/async.koral", "links": [] },
-    "rand":      { "entry": "rand/rand.koral", "links": [] },
-    "sync":      { "entry": "sync/sync.koral", "links": [] },
-    "net":       { "entry": "net/net.koral", "links": [] },
-    "os":        { "entry": "os/os.koral", "links": [] },
-    "proc":      { "entry": "proc/proc.koral", "links": [] },
-    "url":       { "entry": "url/url.koral", "links": [] }
-  }
-}
+```toml
+[package]
+name = "std"
+version = "0.1.0"
+
+[main]
+entry = "std.koral"
+
+[modules.container]
+entry = "container/container.koral"
+
+[modules.json]
+entry = "json/json.koral"
+
+[modules.url]
+entry = "url/url.koral"
+
+[modules.url.target.linux]
+c_sources = ["url/idna_linux.c"]
+links = [":libidn2.so.0"]
 ```
 
 模块直接依赖方向（主模块是基础层；下表从各模块的 `using` 派生，非手写）：
@@ -849,19 +853,24 @@ proc  → async, io, os, sync, time
 
 ### 6.5 消费方
 
-```json
-{
-  "package": "myapp",
-  "version": "0.1.0",
-  "modules": {
-    ".":      { "entry": "src/main.koral",          "links": [] },
-    "models": { "entry": "src/models/models.koral", "links": [] }
-  },
-  "dependencies": {
-    "http": { "source": "https://github.com/me/httpr", "version": "^0.4" },
-    "slug": { "source": "path:../slug",              "version": "^1.2" }
-  }
-}
+```toml
+[package]
+name = "myapp"
+version = "0.1.0"
+
+[main]
+entry = "src/main.koral"
+
+[modules.models]
+entry = "src/models/models.koral"
+
+[dependencies.http]
+source = "https://github.com/me/httpr"
+version = "^0.4"
+
+[dependencies.slug]
+source = "path:../slug"
+version = "^1.2"
 ```
 
 ```koral
@@ -973,10 +982,10 @@ Koral 里**类型是命名空间**（`String.new` 可以），**模块不是**�
 
 | | Go | npm/Node | Rust | **Koral** |
 | --- | --- | --- | --- | --- |
-| 分发单元 | module (`go.mod`) | package (`package.json`) | crate (`Cargo.toml`) | **package (`koral.json`)** |
+| 分发单元 | module (`go.mod`) | package (`package.json`) | crate (`Cargo.toml`) | **package (`koral.toml`)** |
 | 构建单元 | package（目录） | 文件 | module (`mod`) | **module（= 入口 + 合并闭包）** |
 | 单模块怎么写 | 根 package 路径 = module path | `import "mylib"` → `exports["."]` | crate 根 (`lib.rs`) | **`using "slug" { … };`** |
-| 主模块表示 | 路径等于 module path | `exports` 的 `"."` | crate 根 | **`modules` 的 `"."`** |
+| 主模块表示 | 路径等于 module path | `exports` 的 `"."` | crate 根 | **TOML `[main]`（内部 key `"."`）** |
 | 自引用 | 全名 | 按包名 | `crate::foo` | **按包名（已登记）/ 相对路径（未登记）** |
 | 身份 = 获取位置 | 是（module path） | 否（registry 名） | 否（registry 名） | **是（`source` + 入口位置）** |
 | 改名 | 只改标识符 | `imports` 字段 | `foo = { package = "bar" }` | **换 `dependencies` 的 key** |

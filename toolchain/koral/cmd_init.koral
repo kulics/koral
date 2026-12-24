@@ -40,10 +40,11 @@ public let cmd_init(args: List[String]): Int = {
         };
     };
 
-    // Check if koral.json already exists
-    let config_path = target_dir + "/koral.json";
-    if path_exists(config_path.to_path()) then {
-        warn_msg("koral.json already exists, skipping");
+    // A legacy JSON manifest is still accepted, so don't create TOML beside it.
+    let toml_path = target_dir + "/koral.toml";
+    let json_path = target_dir + "/koral.json";
+    if path_exists(toml_path.to_path()) or path_exists(json_path.to_path()) then {
+        warn_msg("a Koral manifest already exists, skipping");
     } else {
         // Create src/ subdirectory
         let src_dir = target_dir + "/src";
@@ -52,12 +53,21 @@ public let cmd_init(args: List[String]): Int = {
             return 1;
         };
 
-        // Generate koral.json
+        // Generate koral.toml
         // The package's name is what its SOURCE writes: a single lowercase
         // identifier. The one module it has is the main module -- `modules`
-        // key `"."` -- which is also the default build target (§5.1).
+        // key `"."` in memory -- [main] is its TOML spelling and is also the
+        // default build target (§5.1).
         let mutable modules = Dict[String, ModuleConfig].new();
-        modules.insert(".", ModuleConfig(entry_path, List[String].new()));
+        modules.insert(
+            ".",
+            ModuleConfig(
+                entry_path,
+                List[String].new(),
+                List[String].new(),
+                Dict[String, PlatformConfig].new(),
+            ),
+        );
         let config = ProjectConfig(
             module_name,
             "0.1.0",
@@ -66,7 +76,7 @@ public let cmd_init(args: List[String]): Int = {
             List[String].new(),
         );
         save_config(target_dir, config) or let e in {
-            eprintln("error: failed to write koral.json: \(e.message())");
+            eprintln("error: failed to write koral.toml: \(e.message())");
             return 1;
         };
 

@@ -74,19 +74,19 @@ c.value = 5;      // ok: Counter 是 `type mutable` 且 `value` 是 mutable 字�
     ```
 2.  **构建 manifest 声明的目标模块**：
     ```bash
-    koralc build --package-config koral.json --target-module app;
+    koralc build --package-config koral.toml --target-module app;
     ```
 3.  **仅做类型检查**：
     ```bash
-    koralc check --package-config koral.json --target-module app;
+    koralc check --package-config koral.toml --target-module app;
     ```
 4.  **编译并运行**：用 `run` 一步完成编译与执行。
     ```bash
-    koralc run --package-config koral.json --target-module app;
+    koralc run --package-config koral.toml --target-module app;
     ```
 5.  **仅生成 C**：用 `emit-c` 生成 C 源码。
     ```bash
-    koralc emit-c --package-config koral.json --target-module app -o out;
+    koralc emit-c --package-config koral.toml --target-module app -o out;
     ```
 
 常用选项：
@@ -96,7 +96,7 @@ c.value = 5;      // ok: Counter 是 `type mutable` 且 `value` 是 mutable 字�
 - `--target-module <全名>`：选择目标模块（`包名[/子路径]`）；缺省是主模块
 - `--requires-root <path>`：manifest 构建的依赖根目录
 - `--std-config <path>`：显式指定 std 的 manifest 路径
-- `--no-std`：不加载 `std/koral.json` 声明的模块
+- `--no-std`：不加载 `std/koral.toml` 声明的模块
 
 ## 1. 语言基本元素
 
@@ -3407,7 +3407,7 @@ Koral 提供两层组织单位，用来把代码分到多个文件和目录里�
 
 | 概念 | 是什么 | 稳定身份 | 例子 |
 | --- | --- | --- | --- |
-| **package** | 外部可使用单元：一份 `koral.json`、一个版本、一组依赖 | `source` | `httpr`、`std` |
+| **package** | 外部可使用单元：一份 `koral.toml`、一个版本、一组依赖 | `source` | `httpr`、`std` |
 | **module** | 包内的构建单元：一个入口文件 + 若干合并文件 | `(source, 子路径)` | `httpr/conn`、`std/io` |
 
 **模块全名 = `包名[/子路径]`**，源码里一律写全名。主模块是子路径为空的那个，
@@ -3415,37 +3415,44 @@ Koral 提供两层组织单位，用来把代码分到多个文件和目录里�
 
 #### manifest
 
-一份 `koral.json` 五个字段：
+一份 `koral.toml` 的核心结构如下：
 
-```json
-{
-  "package": "httpr",
-  "version": "0.4.1",
-  "modules": {
-    ".":    { "entry": "client.koral",    "links": [] },
-    "conn": { "entry": "conn/conn.koral", "links": [] }
-  },
-  "dependencies": {
-    "slug": { "source": "path:../slug", "version": "^1.2" }
-  },
-  "exclude": ["test/cases"]
-}
+```toml
+[package]
+name = "httpr"
+version = "0.4.1"
+
+[main]
+entry = "client.koral"
+
+[modules.conn]
+entry = "conn/conn.koral"
+
+[dependencies.slug]
+source = "path:../slug"
+version = "^1.2"
+
+[lint]
+exclude = ["test/cases"]
 ```
 
-- **`package`**：本包的源码名——自引用前缀，也是消费方的默认名。**它不是身份**，身份是 `source`。
-- **`version`**：版本。
-- **`modules`**：**包内名** → `{ entry, links }`。主模块的 key 是 `"."`，子模块写子路径（`"conn"`、`"compiler/parser"`）。
-  `entry` 是相对包根的入口文件。
-- **`dependencies`**：**源码名** → `{ source, version }`。`source` 是获取位置也是身份，不含 ref；
-  `version` 是 semver 约束。改名就是换 key，没有额外字段。
-- **`exclude`**：**不是包源码**的包根相对路径——格式化器夹具、生成输入，任何不该被模块认领的
+`koral.toml` 是规范文件名；现有 `koral.json` 在兼容窗口内仍可读取。
+同一目录下若两个文件同时存在，Koral 会报歧义错误，不会静默选一个。
+
+- **`[package].name`**：本包的源码名——自引用前缀，也是消费方的默认名。**它不是身份**，身份是 `source`。
+- **`[package].version`**：版本。
+- **`[main]`**：唯一主模块。命名子模块写 `[modules.<name>]`；名称不是 bare TOML key 时用引号，
+  例如 `[modules."compiler/parser"]`。`entry` 是相对包根的入口文件。
+- **`[dependencies.<name>]`**：**源码名** → `{ source, version }`。`source` 是获取位置也是身份，不含 ref；
+  `version` 是 semver 约束。改名就是换 table key，没有额外字段。
+- **`[lint].exclude`**：**不是包源码**的包根相对路径——格式化器夹具、生成输入，任何不该被模块认领的
   `.koral`。可选。**编译器不读它**，`koral lint` 读。
 
 `koral lint` 检查工程布局，与编译分开。今天只查一条：包根下每个 `.koral` 文件必须属于
 恰好一个模块的闭包。没人认领的文件不在任何编译单元里、不被任何检查覆盖——最常见的原因是
 少写了一行 `using`。`koral build` 与 `koral check` 会先跑同一条检查。
 
-没有顶层 `entry`（默认构建目标 = 主模块）、没有 `name`（与 `package` 重复）、
+没有顶层 `entry`（默认构建目标 = 主模块）、没有顶层 `name`（它属于 `[package]`）、
 没有 `requires`（模块图从 `using` 派生）、没有 `module_aliases`（改名即换 key）。
 
 #### Using 声明
@@ -3584,7 +3591,7 @@ tail = 其余        （无 "/" 时 tail = ""）
 ```
 
 `head` 必须是已注册包名——**本包的 `package`、某个 `dependencies` 的键名、保留名 `std`**；
-否则报「未知包名」。然后在该包的 `modules` 里查**包内名**：`tail` 为空查 `"."`，否则查 `tail`。
+否则报「未知包名」。然后查该包的**包内名**：`tail` 为空查 `[main]`（内部归一化为 `"."`），否则查 `[modules.<tail>]`。
 
 > **每个包用自己的表解析自己的源码**：编译 `httpr` 的文件时用 `httpr` 自己的 `package`
 > 与 `dependencies`，与消费方给它起什么名字无关。所以 `dep_utils` 自己写
@@ -3651,7 +3658,7 @@ Trait 需求与枚举 case 是接口件：它们自己不接受访问修饰符�
 
 ```
 my_project/
-├── koral.json;
+├── koral.toml;
 ├── main.koral           # 主模块（"."）入口;
 ├── utils.koral          # 合并进主模块;
 ├── models/
@@ -3661,16 +3668,19 @@ my_project/
     └── services.koral   # "services" 入口;
 ```
 
-```json
-{
-  "package": "app",
-  "version": "0.1.0",
-  "modules": {
-    ".":        { "entry": "main.koral",              "links": [] },
-    "models":   { "entry": "models/models.koral",     "links": [] },
-    "services": { "entry": "services/services.koral", "links": [] }
-  }
-}
+```toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[main]
+entry = "main.koral"
+
+[modules.models]
+entry = "models/models.koral"
+
+[modules.services]
+entry = "services/services.koral"
 ```
 
 ```koral
@@ -3847,14 +3857,12 @@ Koral 通过 `foreign` 关键字支持与 C 互操作。
 
 #### 链接外部库
 
-原生库在 `koral.json` / `std/koral.json` 的包或模块 `links` 中声明：
+原生库在 `koral.toml` / `std/koral.toml` 的包或模块 `links` 中声明：
 
-```json
-{
-  "modules": {
-    ".": { "entry": "main.koral", "links": ["m"] }
-  }
-}
+```toml
+[main]
+entry = "main.koral"
+links = ["m"]
 ```
 
 编译器从解析出的 manifest 图添加链接参数。`libc` 默认隐式链接，无需声明。

@@ -118,7 +118,7 @@ public enum ModuleError: Error, CustomStringConvertible {
             ]
             if !name.contains("/") {
                 lines.append("  to merge a file, write: using \"./\(name).koral\";")
-                lines.append("  to import a module, declare the package in koral.json's dependencies first.")
+                lines.append("  to import a module, declare the package in koral.toml's dependencies first.")
             }
             lines.append("Known package names: \(knownList)")
             return lines.joined(separator: "\n")

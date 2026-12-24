@@ -1,6 +1,7 @@
 using "koralc/identity" { ... };
-// Package manifest: the four fields of §5.1 and the rules that make a name in
-// `using` mean one package. Mirrors
+// Package manifest: TOML `[package]`, `[main]`, `[modules.<name>]`,
+// `[dependencies.<name>]`, and `[lint]`, normalized to the existing package
+// model. Legacy JSON is accepted during the compatibility window. Mirrors
 // compiler-reference/Sources/KoralCompiler/Driver/PackageManifest.swift.
 //
 // A package never declares where it comes from. The consumer's `dependencies`
@@ -9,6 +10,7 @@ using "koralc/identity" { ... };
 // at different places for different consumers without either side being wrong.
 
 using "std/json" { ... };
+using "std/toml" { ... };
 using "std/os" { ... };
 
 // ── errors ────────────────────────────────────────────────────────────────────
@@ -130,8 +132,8 @@ public let effective_c_sources_for_os(
     return out;
 };
 
-/// Four fields (§5.1): `package`, `version`, `modules`, `dependencies`.
-/// No `name` (same thing as `package`), no top-level `entry` (the default build
+/// Normalized model (§5.1); TOML `[main]` is stored as module key `"."`.
+/// No top-level `entry` (the default build
 /// target IS the main module), no `requires` (the module graph comes from
 /// `using`, §5.4), no `module_aliases` (renaming is the dependency key, §5.3).
 public type PackageManifest(
@@ -803,25 +805,259 @@ private let load_manifest_string_array(
     return Result[List[String]].Ok(out);
 };
 
-public let load_package_manifest(manifest_path: String): Result[PackageManifest] = {
-    let absolute_manifest_path = when absolute_path(manifest_path.to_path()) in {
-        .Ok(path) then path.to_string(),
-        .Error(_) then manifest_path,
+private let toml_manifest_value_to_json(value: TomlValue): Result[JsonValue] = {
+    return when value in {
+        .String(text) then Result[JsonValue].Ok(JsonValue.String(text)),
+        .Integer(number) then Result[JsonValue].Ok(
+            JsonValue.Number(JsonNumber.from_int(Int(number))),
+        ),
+        .Float(number) then {
+            if number.is_nan() or number.is_inf() then {
+                return Result[JsonValue].Error(
+                    manifest_error_text(
+                        .InvalidField(
+                            "<toml>",
+                            "non-finite TOML floats are not valid manifest values",
+                        ),
+                    ),
+                );
+            };
+            Result[JsonValue].Ok(
+                JsonValue.Number(JsonNumber.from_float(number)),
+            )
+        },
+        .Bool(flag) then Result[JsonValue].Ok(JsonValue.Bool(flag)),
+        .DateTime(_) then Result[JsonValue].Error(
+            manifest_error_text(
+                .InvalidField("<toml>", "TOML date/time values are not allowed"),
+            ),
+        ),
+        .Array(elements) then {
+            let mutable out = List[JsonValue].new();
+            for element in elements then {
+                out.push(toml_manifest_value_to_json(element) or return);
+            };
+            Result[JsonValue].Ok(JsonValue.Array(out.to_frozen_list()))
+        },
+        .Table(entries) then {
+            let mutable out = Dict[String, JsonValue].new();
+            for entry in entries then {
+                out.insert(
+                    entry.first,
+                    toml_manifest_value_to_json(entry.second) or return,
+                );
+            };
+            Result[JsonValue].Ok(JsonValue.Object(out.to_frozen_dict()))
+        },
     };
-    if not path_exists(absolute_manifest_path.to_path()) then {
-        return Result[PackageManifest].Error(
-            manifest_error_text(.FileNotFound(absolute_manifest_path)),
+};
+
+private let reject_unknown_manifest_fields(
+    value: JsonValue,
+    path: String,
+    allowed: List[String],
+): Result[Void] = {
+    let object = value.as_object() or else {
+        return Result[Void].Error(
+            manifest_error_text(.InvalidField(path, "expected table")),
         );
     };
+    for entry in object then {
+        let mutable found = false;
+        for name in allowed then {
+            if entry.first == name then {
+                found = true;
+                break;
+            };
+        };
+        if not found then {
+            let field_path = if path.is_empty() then entry.first
+            else path + "." + entry.first;
+            return Result[Void].Error(
+                manifest_error_text(.InvalidField(field_path, "unsupported field")),
+            );
+        };
+    };
+    return Result[Void].Ok({});
+};
 
-    let text = read_text_file(absolute_manifest_path.to_path()) or return;
-    let json = JsonValue.parse(text) or else {
-        return Result[PackageManifest].Error(
+private let normalize_toml_module(
+    value: JsonValue,
+    path: String,
+): Result[JsonValue] = {
+    reject_unknown_manifest_fields(
+        value,
+        path,
+        ["entry", "links", "c_sources", "target"],
+    ) or return;
+    let object = value.as_object().unwrap();
+    let mutable normalized = Dict[String, JsonValue].new();
+    for entry in object then {
+        if entry.first != "target" then {
+            normalized.insert(entry.first, entry.second);
+        };
+    };
+    when object.get("target") in {
+        .Some(target_value) then {
+            let targets = target_value.as_object() or else {
+                return Result[JsonValue].Error(
+                    manifest_error_text(
+                        .InvalidField(path + ".target", "expected table"),
+                    ),
+                );
+            };
+            for target in targets then {
+                if not (is_os_condition_atom(target.first) or target.first == "default") then {
+                    return Result[JsonValue].Error(
+                        manifest_error_text(
+                            .InvalidField(
+                                path + ".target." + target.first,
+                                "unknown target; expected windows, linux, macos, or default",
+                            ),
+                        ),
+                    );
+                };
+                reject_unknown_manifest_fields(
+                    target.second,
+                    path + ".target." + target.first,
+                    ["links", "c_sources"],
+                ) or return;
+            };
+            normalized.insert("platform", target_value);
+        },
+        .None() then {},
+    };
+    return Result[JsonValue].Ok(
+        JsonValue.Object(normalized.to_frozen_dict()),
+    );
+};
+
+private let normalize_toml_manifest(root: JsonValue): Result[JsonValue] = {
+    for obsolete in ["name", "entry", "requires", "module_aliases", "links", "c_sources", "platform"] then {
+        if root.get_field(obsolete) is .Some(_) then {
+            return Result[JsonValue].Error(
+                manifest_error_text(
+                    .InvalidField(obsolete, obsolete_field_hint(obsolete)),
+                ),
+            );
+        };
+    };
+    reject_unknown_manifest_fields(
+        root,
+        "",
+        ["package", "main", "modules", "dependencies", "lint"],
+    ) or return;
+    let root_object = root.as_object().unwrap();
+    let package_value = root_object.get("package") or else {
+        return Result[JsonValue].Error(
+            manifest_error_text(.InvalidField("package", "missing required table")),
+        );
+    };
+    reject_unknown_manifest_fields(
+        package_value,
+        "package",
+        ["name", "version"],
+    ) or return;
+    let package_table = package_value.as_object().unwrap();
+    let package_name = package_table.get("name") or else {
+        return Result[JsonValue].Error(
             manifest_error_text(
-                .Message("Invalid manifest JSON: \(absolute_manifest_path)"),
+                .InvalidField("package.name", "missing required string"),
             ),
         );
     };
+    let package_version = package_table.get("version") or else {
+        return Result[JsonValue].Error(
+            manifest_error_text(
+                .InvalidField("package.version", "missing required string"),
+            ),
+        );
+    };
+
+    let mutable modules = Dict[String, JsonValue].new();
+    when root_object.get("main") in {
+        .Some(main_value) then {
+            modules.insert(
+                ".",
+                normalize_toml_module(main_value, "main") or return,
+            );
+        },
+        .None() then {},
+    };
+    when root_object.get("modules") in {
+        .Some(modules_value) then {
+            let module_table = modules_value.as_object() or else {
+                return Result[JsonValue].Error(
+                    manifest_error_text(.InvalidField("modules", "expected table")),
+                );
+            };
+            for entry in module_table then {
+                modules.insert(
+                    entry.first,
+                    normalize_toml_module(
+                        entry.second,
+                        "modules." + entry.first,
+                    ) or return,
+                );
+            };
+        },
+        .None() then {},
+    };
+
+    let mutable normalized = Dict[String, JsonValue].new();
+    normalized.insert("package", package_name);
+    normalized.insert("version", package_version);
+    normalized.insert("modules", JsonValue.Object(modules.to_frozen_dict()));
+
+    when root_object.get("dependencies") in {
+        .Some(dependencies) then {
+            let dependency_table = dependencies.as_object() or else {
+                return Result[JsonValue].Error(
+                    manifest_error_text(
+                        .InvalidField("dependencies", "expected table"),
+                    ),
+                );
+            };
+            for entry in dependency_table then {
+                reject_unknown_manifest_fields(
+                    entry.second,
+                    "dependencies." + entry.first,
+                    ["source", "version"],
+                ) or return;
+            };
+            normalized.insert("dependencies", dependencies);
+        },
+        .None() then {},
+    };
+    when root_object.get("lint") in {
+        .Some(lint_value) then {
+            reject_unknown_manifest_fields(
+                lint_value,
+                "lint",
+                ["exclude"],
+            ) or return;
+            when lint_value.as_object().unwrap().get("exclude") in {
+                .Some(exclude) then {
+                    let _ = load_manifest_string_array(
+                        exclude,
+                        "lint.exclude",
+                    ) or return;
+                    normalized.insert("exclude", exclude);
+                },
+                .None() then {},
+            };
+        },
+        .None() then {},
+    };
+    return Result[JsonValue].Ok(
+        JsonValue.Object(normalized.to_frozen_dict()),
+    );
+};
+
+private let parse_package_manifest_json(
+    json: JsonValue,
+    absolute_manifest_path: String,
+): Result[PackageManifest] = {
     if json.as_object() is .None() then {
         return Result[PackageManifest].Error(
             manifest_error_text(
@@ -1136,12 +1372,85 @@ public let load_package_manifest(manifest_path: String): Result[PackageManifest]
     );
 };
 
+public let load_package_manifest(manifest_path: String): Result[PackageManifest] = {
+    let absolute_manifest_path = when absolute_path(manifest_path.to_path()) in {
+        .Ok(path) then path.to_string(),
+        .Error(_) then manifest_path,
+    };
+    if not path_exists(absolute_manifest_path.to_path()) then {
+        return Result[PackageManifest].Error(
+            manifest_error_text(.FileNotFound(absolute_manifest_path)),
+        );
+    };
+
+    let text = read_text_file(absolute_manifest_path.to_path()) or return;
+    let json = if manifest_path.to_path().ext_name() == ".toml" then {
+        if text.contains("\"\"\"") or text.contains("'''") then {
+            return Result[PackageManifest].Error(
+                manifest_error_text(
+                    .Message(
+                        "Invalid manifest TOML: \(absolute_manifest_path): multiline strings are not part of the manifest schema",
+                    ),
+                ),
+            );
+        };
+        let toml = when TomlValue.parse(text) in {
+            .Ok(value) then value,
+            .Error(e) then {
+                return Result[PackageManifest].Error(
+                    manifest_error_text(
+                        .Message(
+                            "Invalid manifest TOML: \(absolute_manifest_path): \(e.message())",
+                        ),
+                    ),
+                );
+            },
+        };
+        let converted = toml_manifest_value_to_json(toml) or return;
+        normalize_toml_manifest(converted) or return
+    } else {
+        JsonValue.parse(text) or else {
+            return Result[PackageManifest].Error(
+                manifest_error_text(
+                    .Message("Invalid manifest JSON: \(absolute_manifest_path)"),
+                ),
+            );
+        }
+    };
+    return parse_package_manifest_json(json, absolute_manifest_path);
+};
+
 // ── loading the package set ───────────────────────────────────────────────────
 //
 // `path:` sources are relative to the manifest that declares them (§5.3), so a
 // dependency can say `path:../slug` and mean the same directory from anywhere
 // that dependency is reused. Anything else is a fetch location: `koral get`
 // materializes it and the compiler reads it back from the cache.
+
+public let locate_package_manifest_in_directory(directory: String): Result[String] = {
+    let toml_path = directory.to_path().join("koral.toml").normalize();
+    let json_path = directory.to_path().join("koral.json").normalize();
+    let has_toml = path_exists(toml_path);
+    let has_json = path_exists(json_path);
+    if has_toml and has_json then {
+        return Result[String].Error(
+            manifest_error_text(
+                .Message(
+                    "Both koral.toml and koral.json exist in \(directory); keep exactly one manifest",
+                ),
+            ),
+        );
+    };
+    if has_toml then {
+        return Result[String].Ok(toml_path.to_string());
+    };
+    if has_json then {
+        return Result[String].Ok(json_path.to_string());
+    };
+    return Result[String].Error(
+        manifest_error_text(.FileNotFound(toml_path.to_string())),
+    );
+};
 
 public let locate_dependency(
     dependency: PackageDependencyConfig,
@@ -1160,18 +1469,15 @@ public let locate_dependency(
                 ),
             );
         };
-        return Result[String].Ok(
-            declaring_manifest.package_root.to_path().join(relative).join(
-                "koral.json",
-            ).normalize().to_string(),
+        return locate_package_manifest_in_directory(
+            declaring_manifest.package_root.to_path().join(relative).normalize().to_string(),
         );
     };
 
     when fetch_root in {
         .Some(root) then {
-            return Result[String].Ok(
-                root.to_path().join(dependency.key).join("koral.json").normalize().to_string(
-                ),
+            return locate_package_manifest_in_directory(
+                root.to_path().join(dependency.key).normalize().to_string(),
             );
         },
         .None() then {

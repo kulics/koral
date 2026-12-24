@@ -17,7 +17,7 @@ cd ../compiler-reference && swift build -c release && cd ..
 
 # this implementation, built BY the seed
 ../compiler-reference/.build/release/koralc build \
-  --package-config koral.json --target-module koralc --release -o ../bin/compiler
+  --package-config koral.toml --target-module koralc --release -o ../bin/compiler
 ```
 
 The self-hosting compiler is intentionally release-built because the generated compiler runs the

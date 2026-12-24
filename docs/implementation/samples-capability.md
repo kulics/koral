@@ -31,7 +31,7 @@
 每个样本必须有**黄金参照**（golden reference）并**逐字节对拍**，不能只看退出码。
 每个目录都是独立 Koral 包：
 
-- `koral.json` 声明生产模块 `"."` 与测试模块 `"test"`；
+- `koral.toml` 用 `[main]` 声明生产模块、用 `[modules.test]` 声明测试模块；
 - `koral build` 把被测程序写入该包的 `.build/`；
 - `koral test` 自动选择 `"test"` 模块，产物和测试都不依赖仓库根的 `bin/`；
 - 测试进程由 Koral 写入/读取输入并启动被测程序，不再依赖 `printf`、管道或 shell

@@ -19,7 +19,7 @@
 > `mutable` 只管 Koral 侧写权限。
 > **C 名是 mangling 槽位的显式拼写**——字符串；外来词汇不进标识符。
 > **`#if … then … else …;` 是声明域的编译期分支**：封闭谓词、字符串值、自分界定界。
-> **manifest 收 `c_sources` 与 `platform` 覆盖层**：原生源文件随包走，进同一条 C 管线。
+> **manifest 收 `c_sources` 与 `target` 覆盖层**：原生源文件随包走，进同一条 C 管线。
 
 ## 背景
 
@@ -279,20 +279,20 @@ let foreign "koral_feature_level" feature_level: Int32 = 10;
 
 **manifest**（[`module-design.md`](module-design.md) §5.1 `modules[*]` 的扩展）：
 
-```json
-".": {
-  "entry": "main.koral",
-  "links": ["m"],
-  "c_sources": ["native/compat.c"],
-  "platform": {
-    "windows": { "links": ["ws2_32"], "c_sources": ["native/win.c"] }
-  }
-}
+```toml
+[main]
+entry = "main.koral"
+links = ["m"]
+c_sources = ["native/compat.c"]
+
+[main.target.windows]
+links = ["ws2_32"]
+c_sources = ["native/win.c"]
 ```
 
 - **`c_sources`**：相对包根的 `.c` 路径；编译一次。**仅根包可声明**（2026-11-06 收紧）：
   依赖包清单带 `c_sources` 在加载时拒绝——原生代码是信任边界，按包身份把关，不看路径拼法。
-- **`platform` 覆盖层**：键是 `#if` 同一套 os 原子（字符串）加 **`default`**（其余主机的兜底，
+- **`target` 覆盖层**：键是 `#if` 同一套 os 原子（字符串）加 **`default`**（其余主机的兜底，
   运行时链接库不因主机不在封闭集而静默丢失），值是 `{ links?, c_sources? }`
   增量叠加。它收编 driver 今天硬编码的平台库（Windows `-lbcrypt -lws2_32 -lpsapi`、
   POSIX `-lm -lpthread` 迁入 std 的 manifest），driver 硬编码删除——条件词汇与源码侧一套。
@@ -309,7 +309,7 @@ let foreign "koral_feature_level" feature_level: Int32 = 10;
 ### F. 四层的咬合与逃生舱
 
 - C 节的 C 名字符串出现在 B 节导出头的原型上（导出原型用 C 名，不是 Koral 名）；
-- D 节的条件原子与 E 节的 `platform` 键是同一套词汇（字符串、同一封闭集）；
+- D 节的条件原子与 E 节的 `target` key 是同一套词汇（字符串、同一封闭集）；
 - 语言表达不了的（varargs、宏函数、inline、平台怪形、C `const` 全局符号）一律写进
   `c_sources` 的 shim 文件里，对外只露封闭集合内的干净符号——**shim 是复杂度预算的出口**。
 
@@ -402,7 +402,7 @@ let foreign "koral_feature_level" feature_level: Int32 = 10;
 7. **双编译器同步**：每项都要落 `toolchain/koral-syntax`、`koralc`、`compiler-reference`
    （Swift seed）、`koralfmt`、`grammar.bnf`、guide 中英两份；差分坑（seed 的 typed span 多
    `.unknown`、多错误收集分叉）→ 测试必须单失败点。
-8. **`platform` 覆盖层只有 os 轴**：arch 维度的 manifest 分流（按 arch 挑 `c_sources`）不在
+8. **`target` 覆盖层只有 os 轴**：arch 维度的 manifest 分流（按 arch 挑 `c_sources`）不在
    v1——C 文件内部用自己的 `#if` 兜。
 9. **两张封闭集合的维护点不止 sema 一处**——已收口（2026-12-05）：koralc
    单态化器的 `type_satisfies_foreign_bound` 现与 sema 递归同构，覆盖 pointee、
@@ -418,7 +418,7 @@ let foreign "koral_feature_level" feature_level: Int32 = 10;
 1. **P1 —— 声明语法**（已落地）：C 节（C 名槽位）+ B 节（体 / 值的存在性定方向）同一批文法改动；
    两编译器 + koralfmt + `grammar.bnf` + guide 同批；`ffi_foreign_body_error` 翻转，新增
    别名 / 导出 / 撞名差分用例。**随批收敛「风险与未决」1（Rune）。**
-2. **P2 —— 原生构建**（已落地）：E 节（`c_sources` / `platform` / 导出头 / driver 管线重构）；
+2. **P2 —— 原生构建**（已落地）：E 节（`c_sources` / `target` / 导出头 / driver 管线重构）；
    std 平台库迁 manifest；`koral_runtime.c` 入同管线。
 3. **P3 —— 条件编译**（已落地）：D 节（`#if` + 条件迷你文法 + 分区检查 + 条件 `using`）。
 

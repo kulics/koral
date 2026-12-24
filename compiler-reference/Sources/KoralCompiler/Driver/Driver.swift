@@ -1134,7 +1134,7 @@ public class Driver {
       outputDirectory: outputDirectory,
       mode: mode,
       runtimeStdManifestPath: runtimeStdManifestPath,
-      stdDisplayName: resolvedStdConfigPath ?? "std/koral.json",
+      stdDisplayName: resolvedStdConfigPath ?? "std/koral.toml",
       userDisplayName: targetFullName,
       stdGlobalNodes: parts.stdGlobalNodes,
       allGlobalNodes: parts.stdGlobalNodes + parts.userGlobalNodes,
@@ -1223,7 +1223,7 @@ public class Driver {
       outputDirectory: outputDirectory,
       mode: mode,
       runtimeStdManifestPath: runtimeStdManifestPath,
-      stdDisplayName: runtimeStdManifestPath ?? "std/koral.json",
+      stdDisplayName: runtimeStdManifestPath ?? "std/koral.toml",
       userDisplayName: entryURL.path,
       stdGlobalNodes: parts.stdGlobalNodes,
       allGlobalNodes: parts.stdGlobalNodes + parts.userGlobalNodes,
@@ -1454,7 +1454,7 @@ public class Driver {
     // than from the program graph because the runtime links even under
     // `--no-std` -- it is the ABI base, not a package feature.
     let stdManifest = try loadPackageManifest(
-      at: URL(fileURLWithPath: stdPath).appendingPathComponent("koral.json").path
+      at: packageManifestPath(in: stdPath)
     )
     guard let stdMainModule = stdManifest.modules["."] else {
       throw NSError(
@@ -2015,26 +2015,27 @@ public class Driver {
     // Installed and stage0 binaries bind to the std tree shipped beside the
     // executable. KORAL_HOME and cwd lookup remain development fallbacks.
     if let exePath = Bundle.main.executableURL ?? CommandLine.arguments.first.map({ URL(fileURLWithPath: $0) }) {
-      if let found = searchUpward(from: exePath.deletingLastPathComponent(), suffix: "std/koral.json") {
+      if let found = searchUpward(from: exePath.deletingLastPathComponent(), suffix: "std/koral.toml")
+        ?? searchUpward(from: exePath.deletingLastPathComponent(), suffix: "std/koral.json") {
         return found
       }
     }
 
     if let koralHome = ProcessInfo.processInfo.environment["KORAL_HOME"] {
-      let path = URL(fileURLWithPath: koralHome).appendingPathComponent("std/koral.json").path
-      if FileManager.default.fileExists(atPath: path) {
+      let stdPath = URL(fileURLWithPath: koralHome).appendingPathComponent("std")
+      if let path = try? packageManifestPath(in: stdPath.path) {
         return path
       }
     }
 
     let currentURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-    let candidatePaths = [
-      currentURL.appendingPathComponent("std/koral.json").path,
-      currentURL.deletingLastPathComponent().appendingPathComponent("std/koral.json").path,
-      currentURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("std/koral.json").path
+    let candidateDirectories = [
+      currentURL.appendingPathComponent("std").path,
+      currentURL.deletingLastPathComponent().appendingPathComponent("std").path,
+      currentURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("std").path
     ]
-    for path in candidatePaths {
-      if FileManager.default.fileExists(atPath: path) {
+    for directory in candidateDirectories {
+      if let path = try? packageManifestPath(in: directory) {
         return path
       }
     }
@@ -2290,7 +2291,7 @@ public class Driver {
   func printUsage() {
     writeStdout(
       """
-      Usage: koralc [command] [--package-config <koral.json> | <file.koral>] [--target-module <module>] [options]
+      Usage: koralc [command] [--package-config <koral.toml|koral.json> | <file.koral>] [--target-module <module>] [options]
 
       Commands:
         help    Show this help text

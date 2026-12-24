@@ -82,7 +82,7 @@
 
 ## P2 —— 原生构建（2026-11-05）
 
-**范围**：设计 §E（manifest `c_sources` / `platform`、C 管线重构、导出头）+ std 平台库
+**范围**：设计 §E（manifest `c_sources` / `target`、C 管线重构、导出头）+ std 平台库
 迁 manifest。§D（`#if`）未动。
 
 ### 落地面
@@ -91,7 +91,7 @@
 |---|---|
 | `compiler/koralc` | manifest（`PackageModuleConfig` / `ResolvedModuleSpec` 加 `c_sources` / `platform`；闭集键校验、包根约束、`.c` 限定、顶层 `c_sources`/`platform` 拒绝为 moved）、driver（`c_sources_of` 沿模块图聚合按路径去重、`run_clang` 拆「编译 C 单元 + 链接」、平台硬编码删除、runtime 链接库改读 std manifest、`koral_exports.h` 随 emit-c 落盘）、codegen（`generate_exports_header`）、可达性（导出体入根） |
 | `compiler-reference`（Swift seed） | 同上镜像（host os 原子走 `#if os(...)`） |
-| `std` | `__koral_host_os`（`koral_runtime.c/.h`，ABI 6→7）、typed `std/os.host_os()`、`koral.json` 主模块 `platform` 收编 bcrypt/ws2_32/psapi（windows）、m/pthread（linux） |
+| `std` | `__koral_host_os`（`koral_runtime.c/.h`，ABI 6→7）、typed `std/os.host_os()`、`koral.toml` 主模块 `target` 收编 bcrypt/ws2_32/psapi（windows）、m/pthread（linux） |
 | `docs/design/module-design.md` §5.1 | 字段表 + 字段细则 |
 | `tests/compiler-cases` | 新包用例 `cffi_c_sources_export_ok` |
 
@@ -100,9 +100,9 @@
 - **C 管线**：每个 C 单元（生成 C、`koral_runtime.c`、各 `c_sources`）先各自 `clang -c`，
   再统一链接；`-O` 随构建模式；`.o` 以源文件 stem 命名、撞名加序。
 - **runtime 的链接库有家**：`koral_runtime.c` 是 std 的文件，其平台库声明在 std 主模块的
-  `platform` 覆盖层里，driver 在拾取 runtime 的同一位置读它——`--no-std` 也链 runtime，
+  `target` 覆盖层里，driver 在拾取 runtime 的同一位置读它——`--no-std` 也链 runtime，
   所以这条不随模块图走。driver 硬编码删除。
-- **os 原子一个词表**：`__koral_host_os` → `std/os.host_os().name()` → `platform` 键查询，
+- **os 原子一个词表**：`__koral_host_os` → `std/os.host_os().name()` → `target` key 查询，
   与 `#if os("...")`（P3）同一封闭集；`is_os_condition_atom` 是唯一判定处。
 - **导出头**：`koral_exports.h` 随 emit-c / build 落在输出目录（= `c_sources` 的 include
   路径）；内容 = 有体 `let foreign` 原型（**C 名**）+ 导出全局量 `extern` + 签名所需的类型
@@ -111,7 +111,7 @@
   拼写逐字一致；`check` 不写。
 - **`type foreign` 在头里只有不透明前置声明**：C 侧要按值布局就在自己的翻译单元补同 tag
   同成员的定义（C11 6.2.7 兼容）——与「C 侧 opaque」的既定口径一致。
-- **overlay 全量校验、按 os 取用**：`platform` 每个键在每个宿主都校验（含别家平台的字段），
+- **overlay 全量校验、按 os 取用**：`target` 每个 key 在每个宿主都校验（含别家平台的字段），
   只有取用看当前 os——manifest 不因宿主不同而不同地报错。
 
 ### 验收

@@ -125,7 +125,7 @@ if [ -n "${KORAL_STAGE0:-}" ]; then
   for required in \
     "bin/koralc$EXE" \
     VERSION \
-    std/koral.json \
+    std/koral.toml \
     std/koral_runtime.c \
     std/runtime/koral_runtime_os.c \
     std/runtime/koral_runtime_process.c \
@@ -233,11 +233,11 @@ rm -rf "$WORK"
 mkdir -p "$WORK/s2" "$WORK/s3" "$WORK/rc"
 
 KORAL_HOME="$SEED_KORAL_HOME" "$SEED" build \
-  --package-config tests/compiler-runner/koral.json \
+  --package-config tests/compiler-runner/koral.toml \
   --target-module compiler_runner \
   -o bin/compiler-test-runner
 KORAL_HOME="$SEED_KORAL_HOME" "$SEED" build \
-  --package-config compiler/koral.json \
+  --package-config compiler/koral.toml \
   --target-module koralc \
   --release \
   -o bin/compiler
@@ -251,13 +251,13 @@ export KORAL_HOME="$ROOT_KORAL_HOME"
   --report-file "$WORK/release-main.log"
 
 "$ROOT/bin/compiler/koralc$EXE" emit-c \
-  --package-config compiler/koral.json \
+  --package-config compiler/koral.toml \
   --target-module koralc \
   -o "$WORK/s2"
 test ! -e "$WORK/s2/koralc.c"
 compile_generated_output "$WORK/s2" "$WORK/s2/koralc$EXE"
 "$WORK/s2/koralc$EXE" emit-c \
-  --package-config compiler/koral.json \
+  --package-config compiler/koral.toml \
   --target-module koralc \
   -o "$WORK/s3"
 test ! -e "$WORK/s3/koralc.c"

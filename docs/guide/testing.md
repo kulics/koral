@@ -5,8 +5,8 @@ compiler:
 
 ```bash
 koral test
-koralc test --package-config koral.json --target-module my_app
-koralc test tests/example_test.koral --std-config std/koral.json
+koralc test --package-config koral.toml --target-module my_app
+koralc test tests/example_test.koral --std-config std/koral.toml
 ```
 
 ## Write a test

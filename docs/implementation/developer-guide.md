@@ -179,7 +179,7 @@ swift build -c release     # -> compiler-reference/.build/release/koralc
 
 The debug binary is roughly **6x slower** at generating C for a large package and **3.7x
 slower** end-to-end than the release one, so the choice is not cosmetic. Measured on
-`compiler/koral.json`:
+`compiler/koral.toml`:
 
 | seed build | `emit-c` | `build` (codegen + clang) |
 |---|---|---|
@@ -215,8 +215,8 @@ Build the seed and compiler once, then run it:
 
 ```bash
 cd compiler-reference && swift build -c release && cd ..
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc --release -o bin/compiler
-compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.json --target-module compiler_runner -o bin/compiler-test-runner
+compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
 ./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc -j=8
 ```
 
@@ -244,8 +244,8 @@ swift build -c release
 cd ..
 
 # 2) Build the compiler and the test runner WITH THE SEED (trust boundary above)
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc --release -o bin/compiler
-compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.json --target-module compiler_runner -o bin/compiler-test-runner
+compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
 
 # 3) PRIMARY GATE — the suite against bin/compiler/koralc
 ./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc -j=8
@@ -345,7 +345,7 @@ EXPECT，随后 differential 又要求 fixed-point 输出和诊断与 seed 精�
 重复门不会增加独立语义证据。stage1/fixed-point 调试可以单独跑主套件：
 
 ```bash
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json   --target-module koralc --release -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config compiler/koral.toml   --target-module koralc --release -o bin/compiler
 bin/compiler-test-runner/compiler_runner --compiler bootstrap   --bootstrap-koralc bin/compiler/koralc --timeout 60 -j 4 --report-file .verify-work/gate.log
 ```
 
@@ -401,25 +401,25 @@ seed:
 
 ```bash
 # Build a manifest target module
-bin/compiler/koralc build --package-config path/to/koral.json --target-module app/main
+bin/compiler/koralc build --package-config path/to/koral.toml --target-module app/main
 
 # Type-check only
-bin/compiler/koralc check --package-config path/to/koral.json --target-module app/main
+bin/compiler/koralc check --package-config path/to/koral.toml --target-module app/main
 
 # Build and run
-bin/compiler/koralc run --package-config path/to/koral.json --target-module app/main
+bin/compiler/koralc run --package-config path/to/koral.toml --target-module app/main
 
 # Emit C only
-bin/compiler/koralc emit-c --package-config path/to/koral.json --target-module app/main -o output/
+bin/compiler/koralc emit-c --package-config path/to/koral.toml --target-module app/main -o output/
 
 # Disable stdlib preload
-bin/compiler/koralc build --package-config path/to/koral.json --target-module app/main --no-std
+bin/compiler/koralc build --package-config path/to/koral.toml --target-module app/main --no-std
 ```
 
 The frozen seed is reached the same way, just with its own binary:
 
 ```bash
-compiler-reference/.build/release/koralc build --package-config path/to/koral.json --target-module app/main
+compiler-reference/.build/release/koralc build --package-config path/to/koral.toml --target-module app/main
 # or, once the seed is built:  cd compiler-reference && swift run koralc build ...
 ```
 
@@ -433,9 +433,9 @@ exist does it fall back to `PATH`. So a fresh clone resolves to the seed until y
 
 CLI shape in current implementation:
 
-- `koralc [version|build|check|run|emit-c|test] [--package-config <koral.json> | <file.koral>] [--target-module <module>] [options]`
+- `koralc [version|build|check|run|emit-c|test] [--package-config <koral.toml> | <file.koral>] [--target-module <module>] [options]`
 - If no command is given, the first argument must be an option such as `--package-config`.
-- The default build target is the **main module** — the `"."` key in the manifest's `modules`.
+- The default build target is the **main module** — TOML `[main]`, normalized internally to `"."`.
   There is no top-level `entry` key (it was removed); a manifest has `package`, `version`,
   `modules`, and optionally `dependencies`.
 
@@ -451,9 +451,9 @@ Output behavior:
 
 Both compiler implementations resolve the default standard-library manifest in this order:
 
-1. `std/koral.json` relative to the running executable, walking upward to its bundle/repository
-2. `KORAL_HOME/std/koral.json`
-3. `std/koral.json` in the current directory or its two immediate parents
+1. `std/koral.toml` relative to the running executable, walking upward to its bundle/repository
+2. `KORAL_HOME/std/koral.toml`
+3. `std/koral.toml` in the current directory or its two immediate parents
 
 An installed release therefore uses its own colocated `std/` and runtime even if the shell points
 `KORAL_HOME` elsewhere. `--std-config <path>` is an explicit per-invocation override; the selected
@@ -471,7 +471,7 @@ $env:KORAL_HOME = "C:\path\to\koral"
 
 Notes:
 
-- If the driver cannot find std sources or `std/koral.json`, it prints an error and exits.
+- If the driver cannot find std sources or `std/koral.toml`, it prints an error and exits.
 - `KORAL_HOME` is a development fallback, not the normal installed-release configuration.
 - `Driver.getStdLibPath()` is also used to add `std/` include path and `koral_runtime.c` to clang when available.
 
@@ -486,7 +486,7 @@ When checking for drift, what most often goes wrong:
 - import spelling — has the superseded `using std::io { .. }` form crept back in? The grammar has
   no module-path form and no `..` import item.
 - `using "file"` — is it being treated as a submodule declaration or an alias rather than a merge?
-- module names — is anything inferring them from the directory tree instead of `koral.json`? 
+- module names — is anything inferring them from the directory tree instead of `koral.toml`?
 
 ## Language Rules That Commonly Drift
 
@@ -520,7 +520,7 @@ units. Public ABI declarations remain in `std/koral_runtime.h`; only symbols
 shared by runtime units belong in the internal header. Architecture-specific
 assembly and C implementation details stay in the owning `.c` file. A new
 independent native implementation outside the runtime should instead be
-declared through `std/koral.json` as a package `c_sources` entry.
+declared through `std/koral.toml` as a package `c_sources` entry.
 
 Generated Unicode property data lives separately in
 `std/runtime/unicode_properties_data.h`. It is a checked-in Unicode 13.0.0
@@ -546,10 +546,10 @@ Recommended flow:
 
 ```bash
 # 1) Build stage1 with the frozen seed
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc --release -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
 
 # 2) Generate stage2 C
-./bin/compiler/koralc emit-c --package-config compiler/koral.json --target-module koralc -o bin/compiler-stage2
+./bin/compiler/koralc emit-c --package-config compiler/koral.toml --target-module koralc -o bin/compiler-stage2
 
 # 3) Compile stage2 from its module manifest
 RUNTIME_C_SOURCES=(std/koral_runtime.c std/runtime/*.c)
@@ -562,7 +562,7 @@ clang bin/compiler-stage2/*.o "${RUNTIME_C_SOURCES[@]}" -I std \
   -o bin/compiler-stage2/koralc -Wno-everything -O3
 
 # 4) Generate later stages one step at a time
-./bin/compiler-stage2/koralc emit-c --package-config compiler/koral.json --target-module koralc -o bin/compiler-stage3
+./bin/compiler-stage2/koralc emit-c --package-config compiler/koral.toml --target-module koralc -o bin/compiler-stage3
 while read -r module; do
   stem=$([ "$module" = metadata ] && echo koralc_metadata || echo "koralc_$module")
   clang -c "bin/compiler-stage3/$stem.c" -I std -I bin/compiler-stage3 \
@@ -570,7 +570,7 @@ while read -r module; do
 done < bin/compiler-stage3/koralc_modules.txt
 clang bin/compiler-stage3/*.o "${RUNTIME_C_SOURCES[@]}" -I std \
   -o bin/compiler-stage3/koralc -Wno-everything -O3
-./bin/compiler-stage3/koralc emit-c --package-config compiler/koral.json --target-module koralc -o bin/compiler-stage4
+./bin/compiler-stage3/koralc emit-c --package-config compiler/koral.toml --target-module koralc -o bin/compiler-stage4
 ```
 
 What counts as "the chain works":
@@ -974,8 +974,8 @@ How integration tests run (current behavior):
 cd compiler-reference
 swift build -c release
 cd ..
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc --release -o bin/compiler
-compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.json --target-module compiler_runner -o bin/compiler-test-runner
+compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
 ./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc -j=8
 ```
 
@@ -988,34 +988,29 @@ compiler-reference/.build/release/koralc build --package-config tests/compiler-r
 
 ```text
 tests/compiler-cases/my_module_test/
-├── koral.json              # explicit module table
-├── my_module_test.koral    # root module entry (main module key ".")
+├── koral.toml              # explicit module table
+├── my_module_test.koral    # root module entry ([main])
 ├── helper.koral            # merged file (using "./helper.koral";)
 └── child/
     └── child.koral         # separate module entry declared in manifest
 ```
 
-```json
-{
-  "package": "my_module_test",
-  "version": "0.1.0",
-  "modules": {
-    ".": {
-      "entry": "my_module_test.koral",
-      "links": []
-    },
-    "child": {
-      "entry": "child/child.koral",
-      "links": []
-    }
-  }
-}
+```toml
+[package]
+name = "my_module_test"
+version = "0.1.0"
+
+[main]
+entry = "my_module_test.koral"
+
+[modules.child]
+entry = "child/child.koral"
 ```
 
-Notes: the manifest key is `package` (not `name`); there is **no top-level `entry`** and
-**no `requires`** — the module graph is derived from each file's `using` statements. Module
-keys are package-internal names: `"."` for the main module, `child` for a submodule (never
-`pkg::child` — `::` is not a spelling). File merge is spelled `using "./helper.koral";`
+Notes: the package name is `[package].name`; there is **no top-level `entry`** and
+**no `requires`** — the module graph is derived from each file's `using` statements. `[main]`
+is normalized internally to `"."`, while `[modules.child]` is a submodule (never `pkg::child`).
+File merge is spelled `using "./helper.koral";`
 (a form with braces — `using "…" { … };` — is a **module import**, not a merge).
 
 ## Debugging Tips
@@ -1056,10 +1051,10 @@ print(diagnosticError.renderForCLI())
 
 ```bash
 # from inside compiler-reference/ (where Package.swift lives):
-swift run koralc emit-c --package-config path/to/koral.json --target-module app/main -o output/
+swift run koralc emit-c --package-config path/to/koral.toml --target-module app/main -o output/
 
 # or, from the repo root, with either compiler binary:
-bin/compiler/koralc emit-c --package-config path/to/koral.json --target-module app/main -o output/
+bin/compiler/koralc emit-c --package-config path/to/koral.toml --target-module app/main -o output/
 ```
 
 ## FAQ
@@ -1095,7 +1090,7 @@ File names below are seed-side (`compiler-reference/`); mirror the change in `co
 
 ### How do I add a new foreign binding?
 
-1. Declare external libraries in package or module `links` inside `koral.json`
+1. Declare external libraries in package or module `links` inside `koral.toml`
 2. Declare external functions with `let foreign`
 3. Declare external types with `type foreign` (optional fields)
 4. CodeGen emits C declarations; Driver appends linker flags from the resolved manifest graph
@@ -1123,7 +1118,7 @@ Use these files as the authoritative references:
   canonical text for its rulings; do not restate them here. Start at `docs/design/README.md`, which
   also carries the shared premise (identity is the declaration's `DefId`) and the de-duplication rule.
 - `tests/README.md` — unified test runner contract, flags, buckets, and rerun guidance.
-- `compiler/koral.json`, `tests/compiler-runner/koral.json`, `std/koral.json` — build/package targets for the compiler-side builds.
+- `compiler/koral.toml`, `tests/compiler-runner/koral.toml`, `std/koral.toml` — build/package targets for the compiler-side builds.
 - `toolchain/koralfmt/test/README.md` — formatter gate: language assertions plus the corpus check, and how to run both.
 - `toolchain/koral-syntax/README.md` — the formatter's contract (the reason its gate is a gate).
 - `README.md` — top-level repo shape, prerequisites, quick start, and public contribution guidance.
@@ -1152,8 +1147,8 @@ swift build -c release
 cd ..
 
 # 2) Build bootstrap and the shared test runner WITH THE SEED (trust boundary above)
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc --release -o bin/compiler
-compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.json --target-module compiler_runner -o bin/compiler-test-runner
+compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
 
 # 3) PRIMARY GATE — run the suite against bin/compiler/koralc
 ./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc -j=8

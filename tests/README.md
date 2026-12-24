@@ -3,10 +3,10 @@
 `tests/` is the only supported test entry for this repository.
 
 - `tests/compiler-cases/`: shared Koral integration cases
-- `tests/compiler-runner/`: shared Koral test runner package at `tests/compiler-runner/koral.json`
+- `tests/compiler-runner/`: shared Koral test runner package at `tests/compiler-runner/koral.toml`
 - `tests/compiler-cases_output/`: runner reports and temporary outputs
 - `tests/std-cases/`: public standard-library capability suite; run through
-  `koralc test tests/std-cases/main.koral --std-config std/koral.json`
+  `koralc test tests/std-cases/main.koral --std-config std/koral.toml`
 
 ## Prepare compiler binaries
 
@@ -33,8 +33,8 @@ Build the compiler and the shared test runner **with the seed**. This is a trust
 implementation under test built the harness, a codegen defect in it would corrupt the oracle.
 
 ```bash
-compiler-reference/.build/release/koralc build --package-config compiler/koral.json --target-module koralc -o bin/compiler
-compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.json --target-module compiler_runner -o bin/compiler-test-runner
+compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc -o bin/compiler
+compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
 ```
 
 ## Parallel execution

@@ -10,6 +10,7 @@ import Foundation
 public enum PackageManifestError: Error, CustomStringConvertible {
   case fileNotFound(String)
   case invalidJSON(String)
+  case invalidTOML(String)
   case invalidField(path: String, message: String)
   case missingTargetModule(String)
   /// A driver-level failure that is not about the manifest's shape.
@@ -30,6 +31,8 @@ public enum PackageManifestError: Error, CustomStringConvertible {
       return "Manifest file not found: \(path)"
     case .invalidJSON(let path):
       return "Invalid manifest JSON: \(path)"
+    case .invalidTOML(let path):
+      return "Invalid manifest TOML: \(path)"
     case .invalidField(let path, let message):
       return "Invalid manifest field '\(path)': \(message)"
     case .missingTargetModule(let module):
@@ -65,8 +68,9 @@ public enum PackageManifestError: Error, CustomStringConvertible {
 
 // MARK: - Manifest shape
 //
-// Four fields (§5.1): `package`, `version`, `modules`, `dependencies`.
-// No `name` (it is the same thing as `package`), no top-level `entry` (the
+// TOML `[package]`, `[main]`, `[modules.<name>]`, `[dependencies.<name>]`, and
+// `[lint]` normalize to this existing model. Legacy JSON remains accepted.
+// No top-level `entry` (the
 // default build target IS the main module), no `requires` (the module graph
 // comes from `using`, §5.4), no `module_aliases` (renaming is the dependency
 // key, §5.3).
@@ -546,10 +550,14 @@ public func loadPackageManifest(at manifestPath: String) throws -> PackageManife
 
   let data = try Data(contentsOf: manifestURL)
   let raw: Any
-  do {
-    raw = try JSONSerialization.jsonObject(with: data)
-  } catch {
-    throw PackageManifestError.invalidJSON(manifestURL.path)
+  if manifestURL.pathExtension.lowercased() == "toml" {
+    raw = try parseTOMLManifest(data: data, path: manifestURL.path)
+  } else {
+    do {
+      raw = try JSONSerialization.jsonObject(with: data)
+    } catch {
+      throw PackageManifestError.invalidJSON(manifestURL.path)
+    }
   }
 
   let object = try expectObject(raw, path: "<root>")
@@ -815,7 +823,7 @@ private func loadPlatformOverlays(
   return out
 }
 
-private func obsoleteFieldHint(_ field: String) -> String {
+func obsoleteFieldHint(_ field: String) -> String {
   switch field {
   case "name":
     return "renamed to 'package'; 'package' is the name the SOURCE writes, not an identity"
@@ -856,21 +864,21 @@ public func locateDependency(
         message: "'path:' source needs a path after the colon"
       )
     }
-    return URL(fileURLWithPath: declaringManifest.packageRoot)
+    let directory = URL(fileURLWithPath: declaringManifest.packageRoot)
       .appendingPathComponent(relative)
-      .appendingPathComponent("koral.json")
       .standardized
       .path
+    return try packageManifestPath(in: directory)
   }
 
   guard let fetchRoot else {
     throw PackageManifestError.unsupportedSource(source: dependency.source)
   }
-  return URL(fileURLWithPath: fetchRoot)
+  let directory = URL(fileURLWithPath: fetchRoot)
     .appendingPathComponent(dependency.key)
-    .appendingPathComponent("koral.json")
     .standardized
     .path
+  return try packageManifestPath(in: directory)
 }
 
 /// Load the root package and every package reachable from it, transitively.

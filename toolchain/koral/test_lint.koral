@@ -278,8 +278,8 @@ let run_project_layout_tests(): Void = {
     make_case(
         scratch,
         [Pair(
-            "koral.json",
-            "{\"package\":\"demo\",\"version\":\"0.1.0\",\"modules\":{\".\":{\"entry\":\"src/main.koral\",\"links\":[]}}}\n",
+            "koral.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[main]\nentry = \"src/main.koral\"\n",
         )],
     );
     let without_test = load_config(scratch) or let error in {
@@ -295,8 +295,8 @@ let run_project_layout_tests(): Void = {
     make_case(
         scratch,
         [Pair(
-            "koral.json",
-            "{\"package\":\"demo\",\"version\":\"0.1.0\",\"modules\":{\".\":{\"entry\":\"src/main.koral\",\"links\":[]},\"test\":{\"entry\":\"test/main_test.koral\",\"links\":[]}}}\n",
+            "koral.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[main]\nentry = \"src/main.koral\"\n\n[modules.test]\nentry = \"test/main_test.koral\"\n",
         )],
     );
     let with_test = load_config(scratch) or let error in {
@@ -315,6 +315,34 @@ let run_project_layout_tests(): Void = {
         target_module_for_test(with_test, explicit_test_flags),
         "demo",
     );
+
+    make_case(
+        scratch,
+        [
+            Pair(
+                "koral.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[main]\nentry = \"src/main.koral\"\n",
+            ),
+            Pair(
+                "koral.json",
+                "{\"package\":\"demo\",\"version\":\"0.1.0\",\"modules\":{\".\":{\"entry\":\"src/main.koral\"}}}\n",
+            ),
+        ],
+    );
+    when load_config(scratch) in {
+        .Error(error) then {
+            if error.message().contains("both koral.toml and koral.json") then {
+                runner.pass_count += 1;
+            } else {
+                runner.fail_count += 1;
+                println("FAIL: dual manifests report the ambiguous path");
+            };
+        },
+        .Ok(_) then {
+            runner.fail_count += 1;
+            println("FAIL: dual manifests must be rejected");
+        },
+    };
 
     if path_exists(scratch) then {
         remove_dir_all(scratch) or let e in {

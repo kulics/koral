@@ -74,19 +74,19 @@ You can compile either a single source file directly or a manifest-declared modu
     ```
 2.  **Build a manifest-declared target module**:
     ```bash
-    koralc build --package-config koral.json --target-module app;
+    koralc build --package-config koral.toml --target-module app;
     ```
 3.  **Type-check only**:
     ```bash
-    koralc check --package-config koral.json --target-module app;
+    koralc check --package-config koral.toml --target-module app;
     ```
 4.  **Compile and run**: Use the `run` command to compile and execute in one step.
     ```bash
-    koralc run --package-config koral.json --target-module app;
+    koralc run --package-config koral.toml --target-module app;
     ```
 5.  **Emit C only**: Use `emit-c` to generate C source.
     ```bash
-    koralc emit-c --package-config koral.json --target-module app -o out;
+    koralc emit-c --package-config koral.toml --target-module app -o out;
     ```
 
 Common options:
@@ -96,7 +96,7 @@ Common options:
 - `--target-module <full name>`: choose the target module (`package[/subpath]`); defaults to the main module
 - `--requires-root <path>`: dependency root for manifest-driven builds
 - `--std-config <path>`: explicit std manifest path
-- `--no-std`: compile without loading modules declared by `std/koral.json`
+- `--no-std`: compile without loading modules declared by `std/koral.toml`
 
 ## 1. Language Basics
 
@@ -3542,7 +3542,7 @@ Koral organizes code with two nested units:
 
 | Concept | What it is | Stable identity | Example |
 | --- | --- | --- | --- |
-| **package** | A reusable external unit: one `koral.json`, one version, one set of dependencies | `source` | `httpr`, `std` |
+| **package** | A reusable external unit: one `koral.toml`, one version, one set of dependencies | `source` | `httpr`, `std` |
 | **module** | A build unit inside a package: one entry file plus the files merged into it | `(source, subpath)` | `httpr/conn`, `std/io` |
 
 **A module's full name is `package[/subpath]`**, and source always writes the full
@@ -3552,33 +3552,42 @@ re-export semantics.
 
 #### Manifest
 
-A `koral.json` has five fields:
+A `koral.toml` has the following core tables:
 
-```json
-{
-  "package": "httpr",
-  "version": "0.4.1",
-  "modules": {
-    ".":    { "entry": "client.koral",    "links": [] },
-    "conn": { "entry": "conn/conn.koral", "links": [] }
-  },
-  "dependencies": {
-    "slug": { "source": "path:../slug", "version": "^1.2" }
-  },
-  "exclude": ["test/cases"]
-}
+```toml
+[package]
+name = "httpr"
+version = "0.4.1"
+
+[main]
+entry = "client.koral"
+
+[modules.conn]
+entry = "conn/conn.koral"
+
+[dependencies.slug]
+source = "path:../slug"
+version = "^1.2"
+
+[lint]
+exclude = ["test/cases"]
 ```
 
-- **`package`** -- this package's source name: the self-reference prefix and the
+`koral.toml` is the canonical filename. Existing `koral.json` manifests remain
+readable during the compatibility window; if both files exist in the same
+package, Koral reports the ambiguity instead of choosing one.
+
+- **`[package].name`** -- this package's source name: the self-reference prefix and the
   default name a consumer uses. **It is not identity**; identity is `source`.
-- **`version`** -- the version.
-- **`modules`** -- **package-internal name** -> `{ entry, links }`. The main
-  module's key is `"."`; a submodule's key is its subpath (`"conn"`,
-  `"compiler/parser"`). `entry` is the entry file, relative to the package root.
-- **`dependencies`** -- **source name** -> `{ source, version }`. `source` is the
+- **`[package].version`** -- the version.
+- **`[main]`** -- the unique main module. `[modules.<name>]` declares exported
+  submodules by package-internal subpath. TOML dynamic names use quoted key segments
+  when needed, for example `[modules."compiler/parser"]`. `entry` is relative to
+  the package root.
+- **`[dependencies.<name>]`** -- **source name** -> `{ source, version }`. `source` is the
   fetch location and the identity, and carries no ref; `version` is a semver
-  constraint. Renaming a dependency is changing its key -- there is no extra field.
-- **`exclude`** -- package-root-relative paths that are **not** package source:
+  constraint. Renaming a dependency is changing its table key -- there is no extra field.
+- **`[lint].exclude`** -- package-root-relative paths that are **not** package source:
   formatter fixtures, generated inputs, anything `.koral` that no module may
   claim. Optional. The compiler never reads it; `koral lint` does.
 
@@ -3589,7 +3598,7 @@ nothing -- the usual cause is a `using` that was never written. `koral build`
 and `koral check` run the same check first.
 
 There is no top-level `entry` (the default build target IS the main module), no
-`name` (it duplicates `package`), no `requires` (the module graph comes from
+top-level `name` (it belongs to `[package]`), no `requires` (the module graph comes from
 `using`), and no `module_aliases` (renaming is the dependency key).
 
 #### Using Declarations
@@ -3829,7 +3838,7 @@ directly.
 
 ```
 my_project/
-├── koral.json;
+├── koral.toml;
 ├── main.koral           # "." (main module) entry;
 ├── utils.koral          # merged into the main module;
 ├── models/
@@ -3839,16 +3848,19 @@ my_project/
     └── services.koral   # "services" entry;
 ```
 
-```json
-{
-  "package": "app",
-  "version": "0.1.0",
-  "modules": {
-    ".":        { "entry": "main.koral",           "links": [] },
-    "models":   { "entry": "models/models.koral",  "links": [] },
-    "services": { "entry": "services/services.koral", "links": [] }
-  }
-}
+```toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[main]
+entry = "main.koral"
+
+[modules.models]
+entry = "models/models.koral"
+
+[modules.services]
+entry = "services/services.koral"
 ```
 
 ```koral
@@ -4053,14 +4065,12 @@ Koral supports interoperability with C through the `foreign` keyword.
 
 #### Linking External Libraries
 
-Native libraries are declared in package or module `links` inside `koral.json` / `std/koral.json`:
+Native libraries are declared in package or module `links` inside `koral.toml` / `std/koral.toml`:
 
-```json
-{
-  "modules": {
-    ".": { "entry": "main.koral", "links": ["m"] }
-  }
-}
+```toml
+[main]
+entry = "main.koral"
+links = ["m"]
 ```
 
 The compiler adds linker flags from the resolved manifest graph. `libc` is implicitly linked by default and does not need to be declared.

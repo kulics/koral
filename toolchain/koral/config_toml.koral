@@ -1,0 +1,189 @@
+using "std/json" { ... };
+using "std/toml" { ... };
+
+private let toml_config_value_to_json(value: TomlValue): Result[JsonValue] = {
+    return when value in {
+        .String(text) then Result[JsonValue].Ok(JsonValue.String(text)),
+        .Integer(number) then Result[JsonValue].Ok(
+            JsonValue.Number(JsonNumber.from_int(Int(number))),
+        ),
+        .Float(number) then {
+            if number.is_nan() or number.is_inf() then {
+                return Result[JsonValue].Error(
+                    "error: koral.toml contains a non-finite number",
+                );
+            };
+            Result[JsonValue].Ok(
+                JsonValue.Number(JsonNumber.from_float(number)),
+            )
+        },
+        .Bool(flag) then Result[JsonValue].Ok(JsonValue.Bool(flag)),
+        .DateTime(_) then Result[JsonValue].Error(
+            "error: koral.toml date/time values are not allowed",
+        ),
+        .Array(elements) then {
+            let mutable out = List[JsonValue].new();
+            for element in elements then {
+                out.push(toml_config_value_to_json(element) or return);
+            };
+            Result[JsonValue].Ok(JsonValue.Array(out.to_frozen_list()))
+        },
+        .Table(entries) then {
+            let mutable out = Dict[String, JsonValue].new();
+            for entry in entries then {
+                out.insert(
+                    entry.first,
+                    toml_config_value_to_json(entry.second) or return,
+                );
+            };
+            Result[JsonValue].Ok(JsonValue.Object(out.to_frozen_dict()))
+        },
+    };
+};
+
+private let toml_config_reject_unknown(
+    value: JsonValue,
+    path: String,
+    allowed: List[String],
+): Result[Void] = {
+    let object = value.as_object() or else {
+        return .Error("error: '\(path)' in koral.toml must be a table");
+    };
+    for entry in object then {
+        let mutable found = false;
+        for name in allowed then {
+            if entry.first == name then {
+                found = true;
+                break;
+            };
+        };
+        if not found then {
+            let field = if path.is_empty() then entry.first
+            else path + "." + entry.first;
+            return .Error("error: unsupported koral.toml field '\(field)'");
+        };
+    };
+    return .Ok({});
+};
+
+private let toml_config_module(value: JsonValue, path: String): Result[JsonValue] = {
+    toml_config_reject_unknown(
+        value,
+        path,
+        ["entry", "links", "c_sources", "target"],
+    ) or return;
+    let object = value.as_object().unwrap();
+    let mutable normalized = Dict[String, JsonValue].new();
+    for entry in object then {
+        if entry.first != "target" then {
+            normalized.insert(entry.first, entry.second);
+        };
+    };
+    when object.get("target") in {
+        .Some(target_value) then {
+            let targets = target_value.as_object() or else {
+                return .Error("error: '\(path).target' must be a table");
+            };
+            for target in targets then {
+                if target.first != "windows" and target.first != "linux"
+                    and target.first != "macos" and target.first != "default" then {
+                    return .Error(
+                        "error: unsupported '\(path).target.\(target.first)'; expected windows, linux, macos, or default",
+                    );
+                };
+                toml_config_reject_unknown(
+                    target.second,
+                    path + ".target." + target.first,
+                    ["links", "c_sources"],
+                ) or return;
+            };
+            normalized.insert("platform", target_value);
+        },
+        .None() then {},
+    };
+    return .Ok(JsonValue.Object(normalized.to_frozen_dict()));
+};
+
+public let toml_config_to_json(text: String): Result[JsonValue] = {
+    let root = when TomlValue.parse(text) in {
+        .Ok(value) then value,
+        .Error(e) then return .Error("error: invalid koral.toml: \(e.message())"),
+    };
+    let raw = toml_config_value_to_json(root) or return;
+    toml_config_reject_unknown(
+        raw,
+        "",
+        ["package", "main", "modules", "dependencies", "lint"],
+    ) or return;
+    let root_object = raw.as_object().unwrap();
+    let package = root_object.get("package") or else {
+        return .Error("error: missing required [package] table in koral.toml");
+    };
+    toml_config_reject_unknown(package, "package", ["name", "version"]) or return;
+    let package_table = package.as_object().unwrap();
+
+    let mutable modules = Dict[String, JsonValue].new();
+    when root_object.get("main") in {
+        .Some(main) then {
+            modules.insert(".", toml_config_module(main, "main") or return);
+        },
+        .None() then {},
+    };
+    when root_object.get("modules") in {
+        .Some(value) then {
+            let module_table = value.as_object() or else {
+                return .Error("error: 'modules' in koral.toml must be a table");
+            };
+            for entry in module_table then {
+                modules.insert(
+                    entry.first,
+                    toml_config_module(entry.second, "modules." + entry.first) or return,
+                );
+            };
+        },
+        .None() then {},
+    };
+
+    let mutable out = Dict[String, JsonValue].new();
+    out.insert(
+        "package",
+        package_table.get("name") or else {
+            return .Error("error: package.name is required in koral.toml");
+        },
+    );
+    out.insert(
+        "version",
+        package_table.get("version") or else {
+            return .Error("error: package.version is required in koral.toml");
+        },
+    );
+    out.insert("modules", JsonValue.Object(modules.to_frozen_dict()));
+
+    when root_object.get("dependencies") in {
+        .Some(value) then {
+            let dependencies = value.as_object() or else {
+                return .Error("error: 'dependencies' in koral.toml must be a table");
+            };
+            for entry in dependencies then {
+                toml_config_reject_unknown(
+                    entry.second,
+                    "dependencies." + entry.first,
+                    ["source", "version"],
+                ) or return;
+            };
+            out.insert("dependencies", value);
+        },
+        .None() then {},
+    };
+    when root_object.get("lint") in {
+        .Some(value) then {
+            toml_config_reject_unknown(value, "lint", ["exclude"]) or return;
+            when value.as_object().unwrap().get("exclude") in {
+                .Some(exclude) then out.insert("exclude", exclude),
+                .None() then {},
+            };
+        },
+        .None() then {},
+    };
+    return .Ok(JsonValue.Object(out.to_frozen_dict()));
+};

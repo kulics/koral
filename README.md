@@ -107,7 +107,7 @@ swift build -c release --package-path compiler-reference
 
 # 2) Build the self-hosting compiler with it (this is what you develop against).
 compiler-reference/.build/release/koralc build \
-  --package-config compiler/koral.json --target-module koralc -o bin/compiler
+  --package-config compiler/koral.toml --target-module koralc -o bin/compiler
 
 # 3) Compile and run a single file.
 bin/compiler/koralc --version

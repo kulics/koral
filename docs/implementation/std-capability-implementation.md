@@ -701,7 +701,7 @@ P1 HTTP 类型不占用这些名称。
 
 ## PR-6：P0 文档与验证收口
 
-P0 启动时的 14/17/18 页计数漂移已统一为 `std/koral.json` 当前的
+P0 启动时的 14/17/18 页计数漂移已统一为 `std/koral.toml` 当前的
 19 个模块（根模块加 18 个子模块）。`sha256sum` stdin、reactor 与
 blocking-network 的过时说明已修正。
 

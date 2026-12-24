@@ -126,7 +126,7 @@ koralfmt 侧：六形态各一条往返断言——**形态是载荷**，逐字�
   的代码进差分甲骨文；以及 `koralc` 被迫对闭包之外的文件有意见。
 - **「与已认领文件同目录」的收窄。** 否掉。它抓「你在编的目录里多了个杂散文件」，
   放过**整个忘掉的目录**——而「加了个 `helpers/` 模块、忘了写那行 `using`」才是
-  最常见的漏。改成铺满包根 + manifest `exclude` 显式排夹具。
+  最常见的漏。改成铺满包根 + `[lint].exclude` 显式排夹具。
   `access_checker.koral` 上次之所以被抓到，纯粹因为它凑巧躺在正在编的目录里。
 - **模块身份 =（`source`，入口位置）已落地（2026-10-29）。** 派生符号键 =
   `入口路径段_<16 hex 哈希>`，哈希取（`std:`+manifest version / `root:`+包名 /
@@ -142,7 +142,7 @@ koralfmt 侧：六形态各一条往返断言——**形态是载荷**，逐字�
 |---|---|
 | 扫描 | `toolchain/koral/project_lint.koral`（模块 `koral/lint`，**不带 CLI 类型**，测试可直接调） |
 | 命令 | `koral lint [<dir>]`；`koral build` / `koral check` 前置同一条 |
-| 排除 | manifest `exclude: ["test/cases"]`——包根相对，目录覆盖其下全部 |
+| 排除 | TOML `[lint] exclude = ["test/cases"]`——包根相对，目录覆盖其下全部 |
 | 看护 | `toolchain/koral/test_lint.koral`（9 条），`verify.sh` 对 7 个包各跑一次 |
 
 **`project_lint` 为什么是独立模块**：它若并进 `koral.koral` 的模块，测试要 import 它就

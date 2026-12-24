@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 import platform
 import re
@@ -67,14 +66,24 @@ def host_target() -> tuple[str, str]:
 
 def read_versions() -> str:
     version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    manifest = json.loads((ROOT / "compiler/koral.json").read_text(encoding="utf-8"))
+    manifest = (ROOT / "compiler/koral.toml").read_text(encoding="utf-8")
+    package_section = re.search(
+        r'(?ms)^\s*\[package\]\s*$\n(.*?)(?=^\s*\[|\Z)',
+        manifest,
+    )
+    version_match = (
+        re.search(r'^\s*version\s*=\s*"([^"]+)"\s*$', package_section.group(1), re.MULTILINE)
+        if package_section
+        else None
+    )
+    manifest_version = version_match.group(1) if version_match else None
     source = (ROOT / "compiler/koralc/driver/run.koral").read_text(encoding="utf-8")
     match = re.search(r'^#let koralc_version: String = "([^"]+)";$', source, re.MULTILINE)
     source_version = match.group(1) if match else ""
-    if version != manifest.get("version") or version != source_version:
+    if version != manifest_version or version != source_version:
         raise SystemExit(
             "error: version mismatch: "
-            f"VERSION={version} manifest={manifest.get('version')} source={source_version}"
+            f"VERSION={version} manifest={manifest_version} source={source_version}"
         )
     return version
 
@@ -180,7 +189,7 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
     env["KORAL_CLANG"] = clang
     stale_home = work / "stale-home"
     (stale_home / "std").mkdir(parents=True)
-    (stale_home / "std" / "koral.json").write_text("{}\n", encoding="utf-8")
+    (stale_home / "std" / "koral.toml").write_text("{}\n", encoding="utf-8")
     env["KORAL_HOME"] = str(stale_home)
 
     hello = work / "hello.koral"
@@ -207,7 +216,7 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
             "run",
             str(hello),
             "--std-config",
-            str(installed / "std" / "koral.json"),
+            str(installed / "std" / "koral.toml"),
             "-o",
             str(work / "standalone-output"),
         ],
@@ -219,19 +228,16 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
 
     project = work / "project"
     project.mkdir()
-    (project / "koral.json").write_text(
-        json.dumps(
-            {
-                "package": "release_smoke",
-                "version": read_versions(),
-                "modules": {
-                    ".": {"entry": "main.koral", "links": []},
-                    "test": {"entry": "release_smoke_test.koral", "links": []},
-                },
-            },
-            indent=2,
-        )
-        + "\n",
+    (project / "koral.toml").write_text(
+        (
+            "[package]\n"
+            'name = "release_smoke"\n'
+            f'version = "{read_versions()}"\n\n'
+            "[main]\n"
+            'entry = "main.koral"\n\n'
+            "[modules.test]\n"
+            'entry = "release_smoke_test.koral"\n'
+        ),
         encoding="utf-8",
     )
     (project / "main.koral").write_text(
@@ -255,7 +261,7 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
             str(binary),
             "check",
             "--package-config",
-            "koral.json",
+            "koral.toml",
             "--target-module",
             "release_smoke",
         ],
@@ -267,7 +273,7 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
             str(binary),
             "build",
             "--package-config",
-            "koral.json",
+            "koral.toml",
             "--target-module",
             "release_smoke",
             "-o",
@@ -281,7 +287,7 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
             str(binary),
             "test",
             "--package-config",
-            "koral.json",
+            "koral.toml",
             "--target-module",
             "release_smoke/test",
             "-o",

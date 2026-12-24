@@ -346,7 +346,7 @@ panic/exit 或正 timeout 自动使用独立进程，并由 parent protocol 判�
 ## CLI
 
 ```text
-koralc test [file.koral | --package-config koral.json] [options]
+koralc test [file.koral | --package-config koral.toml] [options]
 koral test [options]
 ```
 
@@ -360,7 +360,7 @@ koral test [options]
 
 `koral test` 负责：
 
-1. 读取 `koral.json`；
+1. 读取 `koral.toml`；
 2. 做 project layout lint；
 3. 选择 target module；
 4. 找到 `koralc`；

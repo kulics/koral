@@ -46,7 +46,7 @@ Koral 的下一阶段不以“模块数量追平 Go / Python”为目标，而�
 
 以 2026-12-08 的仓库为历史基线；后续 P0/P1 增量已增加模块入口与源码文件：
 
-- 历史基线时，[std/koral.json](../../std/koral.json) 声明 19 个模块入口：
+- 历史基线时，[std/koral.toml](../../std/koral.toml) 声明 19 个模块入口：
   根模块加 18 个子模块；当前数字见上方“当前实现状态”。
 - 历史基线时，`std/` 有 124 个 `.koral` 源文件，约 4.1 万行实现；
   当前文件已因模块拆分增加。
@@ -241,7 +241,7 @@ golden/snapshot、property、seed/replay、benchmark 不进入本轮设计或公
 
 **预计修改面**
 
-- `std/koral.json`
+- `std/koral.toml`
 - 新增 `std/testing/*.koral`
 - `samples/*/test/*.koral`
 - `tests/compiler-cases/*testing*.koral`
@@ -277,7 +277,7 @@ golden/snapshot、property、seed/replay、benchmark 不进入本轮设计或公
 
 **预计修改面**
 
-- `std/koral.json`
+- `std/koral.toml`
 - 新增 `std/cli/*.koral`
 - `samples/grep/src/grep.koral`
 - 一个 `toolchain/` CLI 入口（候选 `koral-migrate` 或 `koralfmt`）
@@ -335,7 +335,7 @@ P0 启动时手写文档仍写 14 个模块，`sha256sum` 仍把已存在的 std
 
 **计划**
 
-1. 保留 `std/koral.json` 作为模块入口的结构化真相来源；自动由 manifest 派生
+1. 保留 `std/koral.toml` 作为模块入口的结构化真相来源；自动由 manifest 派生
    prose 清单的工作延期到 P1/P2：
    - 模块数量；
    - 模块入口表；
@@ -565,7 +565,7 @@ P2 不按包名照搬 Python。一个包只有在 Koral 的真实样例或工具
 ### P0 启动顺序与公开 API 闸门
 
 P0 从**非公开 API 基线**开始，先把现状变成可审查的数据，再决定第一套公开契约。
-任何修改 `std/koral.json` 模块表、公开 type/trait/function、公开方法签名、默认参数、
+任何修改 `std/koral.toml` 模块表、公开 type/trait/function、公开方法签名、默认参数、
 `Result` 中可观察错误类型或既有方法行为的提交，都必须在实施前单独呈现 API diff。
 
 #### S0：审计与基线（不改公开 API）
@@ -646,7 +646,7 @@ given SystemError {
 
 - 先提交最小签名面与一份真实消费者迁移；
 - 先证明至少两个独立用例需要它；
-- 只在审核通过后写入 `std/koral.json`；
+- 只在审核通过后写入 `std/koral.toml`；
 - 每个模块只新增一个 API 页，不同时扩大 P1/P2 的其它模块。
 
 #### 公开 API 提案报告模板

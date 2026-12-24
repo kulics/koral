@@ -3,16 +3,25 @@
 // ============================================================================
 
 using "./utils.koral";
+using "./config_toml.koral";
 using "std/json" { ... };
 using "std/os" { ... };
+
+public type PlatformConfig(links: List[String], c_sources: List[String]);
 
 /// A module as the manifest declares it. `key` is the package-internal name --
 /// `"."` for the main module, otherwise the subpath. A consumer spells the FULL
 /// name, `package[/subpath]`; the manifest only describes the inside (§5.2).
-public type ModuleConfig(entry: String, links: List[String]);
+public type ModuleConfig(
+    entry: String,
+    links: List[String],
+    c_sources: List[String],
+    platform: Dict[String, PlatformConfig],
+);
 
-/// Five fields (§5.1): `package`, `version`, `modules`, `dependencies`,
-/// `exclude`.
+/// Normalized manifest model shared by TOML `[package]`, `[main]`,
+/// `[modules.<name>]`, `[dependencies.<name>]`, and `[lint]`.
+/// The legacy JSON loader normalizes to the same shape during compatibility.
 /// No `name` (same thing as `package`), no top-level `entry` (the default build
 /// target IS the main module), no `requires` (the module graph comes from
 /// `using`, §5.4), no `module_aliases` (renaming is the dependency key, §5.3).
@@ -166,6 +175,45 @@ private let load_optional_string_dict_field(
     .None() then .Ok(Dict[String, String].new()),
 };
 
+private let load_platform_config_field(
+    module_json: JsonValue,
+    module_name: String,
+): Result[Dict[String, PlatformConfig]] = {
+    when module_json.get_field("platform") in {
+        .Some(platform_value) then {
+            let platform_object = platform_value.as_object() or else {
+                return .Error("error: module '\(module_name)' field 'platform' must be an object");
+            };
+            let mutable out = Dict[String, PlatformConfig].new();
+            for entry in platform_object then {
+                if entry.first != "windows" and entry.first != "linux"
+                    and entry.first != "macos" and entry.first != "default" then {
+                    return .Error(
+                        "error: module '\(module_name)' platform '\(entry.first)' is unsupported",
+                    );
+                };
+                let links = load_optional_string_array_field(
+                    entry.second,
+                    "links",
+                    "module '\(module_name)' platform '\(entry.first)'",
+                ) or return;
+                let c_sources = load_optional_string_array_field(
+                    entry.second,
+                    "c_sources",
+                    "module '\(module_name)' platform '\(entry.first)'",
+                ) or return;
+                out.insert(entry.first, PlatformConfig(links, c_sources));
+            };
+            return .Ok(out);
+        },
+        .None() then {
+            return Result[Dict[String, PlatformConfig]].Ok(
+                Dict[String, PlatformConfig].new(),
+            );
+        },
+    };
+};
+
 /// The default build target is the main module -- the one declared under the
 /// `modules` key `"."` (§5.1). Its full name is the package name. A package
 /// with no main module has no default; the caller has to say which module.
@@ -174,7 +222,7 @@ public let default_target_module(config: ProjectConfig): Result[String] = {
         return .Ok(config.package);
     };
     return .Error(
-        "error: package has no main module ('modules' key \".\"); pass --module <package/subpath>",
+        "error: package has no [main] module; pass --module <package/subpath>",
     );
 };
 
@@ -203,7 +251,7 @@ public let module_key_for_full_name(
     if config.modules.contains_key(key) then {
         return .Ok(key);
     };
-    return .Error("error: module '\(full_name)' not found in koral.json");
+    return .Error("error: module '\(full_name)' not found in the project manifest");
 };
 
 public let target_module_for_build(
@@ -245,23 +293,42 @@ private let reject_obsolete_field(
 ): Result[Void] = {
     if json.get_field(field) is .Some(_) then {
         return .Error(
-            "error: koral.json field '\(field)' is no longer supported -- \(hint)",
+            "error: manifest field '\(field)' is no longer supported -- \(hint)",
         );
     };
     return .Ok({});
 };
 
-public let load_config(project_dir: String): Result[ProjectConfig] = {
-    let config_path = project_dir + "/koral.json";
-
-    if not path_exists(config_path.to_path()) then {
-        return .Error("error: koral.json not found in current directory");
+public let project_manifest_path(project_dir: String): Result[String] = {
+    let toml_path = project_dir + "/koral.toml";
+    let json_path = project_dir + "/koral.json";
+    let has_toml = path_exists(toml_path.to_path());
+    let has_json = path_exists(json_path.to_path());
+    if has_toml and has_json then {
+        return .Error(
+            "error: both koral.toml and koral.json exist; keep exactly one manifest",
+        );
     };
+    if has_toml then {
+        return .Ok(toml_path);
+    };
+    if has_json then {
+        return .Ok(json_path);
+    };
+    return .Error("error: koral.toml not found in current directory");
+};
+
+public let load_config(project_dir: String): Result[ProjectConfig] = {
+    let config_path = project_manifest_path(project_dir) or return;
 
     let text = read_text_file(config_path.to_path()) or return;
-    let json = JsonValue.parse(text) or return;
+    let json = if config_path.to_path().ext_name() == ".toml" then {
+        toml_config_to_json(text) or return
+    } else {
+        JsonValue.parse(text) or return
+    };
     if json.as_object() is .None() then {
-        return .Error("error: koral.json must be a JSON object");
+        return .Error("error: manifest root must be a table");
     };
 
     reject_obsolete_field(json, "name", "renamed to 'package'") or return;
@@ -279,10 +346,10 @@ public let load_config(project_dir: String): Result[ProjectConfig] = {
     reject_obsolete_field(json, "links", "links belong on the module that needs them") or return;
 
     let package_ref = json.get_field("package") or else {
-        return .Error("error: missing required field 'package' in koral.json");
+        return .Error("error: missing required field 'package' in manifest");
     };
     let package = package_ref.as_string() or else {
-        return .Error("error: 'package' must be a string in koral.json");
+        return .Error("error: 'package' must be a string in manifest");
     };
     if not is_valid_package_name(package) then {
         return .Error(
@@ -291,17 +358,17 @@ public let load_config(project_dir: String): Result[ProjectConfig] = {
     };
 
     let version_ref = json.get_field("version") or else {
-        return .Error("error: missing required field 'version' in koral.json");
+        return .Error("error: missing required field 'version' in manifest");
     };
     let version = version_ref.as_string() or else {
-        return .Error("error: 'version' must be a string in koral.json");
+        return .Error("error: 'version' must be a string in manifest");
     };
 
     let modules_ref = json.get_field("modules") or else {
-        return .Error("error: missing required field 'modules' in koral.json");
+        return .Error("error: missing required field 'modules' in manifest");
     };
     let modules_obj = modules_ref.as_object() or else {
-        return .Error("error: 'modules' must be an object in koral.json");
+        return .Error("error: 'modules' must be an object in manifest");
     };
 
     let mutable modules = Dict[String, ModuleConfig].new();
@@ -342,7 +409,16 @@ public let load_config(project_dir: String): Result[ProjectConfig] = {
             "links",
             "module '\(module_name)'",
         ) or return;
-        modules.insert(module_name, ModuleConfig(module_entry_path, links));
+        let c_sources = load_optional_string_array_field(
+            module_json,
+            "c_sources",
+            "module '\(module_name)'",
+        ) or return;
+        let platform = load_platform_config_field(module_json, module_name) or return;
+        modules.insert(
+            module_name,
+            ModuleConfig(module_entry_path, links, c_sources, platform),
+        );
     };
 
     if modules.is_empty() then {
@@ -352,7 +428,7 @@ public let load_config(project_dir: String): Result[ProjectConfig] = {
     let mutable dependencies = Dict[String, DepConfig].new();
     if json.get_field("dependencies") is .Some(deps_ref) then {
         let deps_obj = deps_ref.as_object() or else {
-            return .Error("error: 'dependencies' must be an object in koral.json");
+            return .Error("error: 'dependencies' must be an object in manifest");
         };
         for dep_entry in deps_obj then {
             let dep_key = dep_entry.first;
@@ -412,12 +488,12 @@ public let load_config(project_dir: String): Result[ProjectConfig] = {
     let mutable exclude = List[String].new();
     if json.get_field("exclude") is .Some(exclude_ref) then {
         let exclude_arr = exclude_ref.as_array() or else {
-            return .Error("error: 'exclude' must be an array of strings in koral.json");
+            return .Error("error: 'exclude' must be an array of strings in manifest");
         };
         for item in exclude_arr then {
             let path = item.as_string() or else {
                 return .Error(
-                    "error: 'exclude' must be an array of strings in koral.json",
+                    "error: 'exclude' must be an array of strings in manifest",
                 );
             };
             if path.is_empty() or path.starts_with("/") or path.contains("..") then {
@@ -432,40 +508,169 @@ public let load_config(project_dir: String): Result[ProjectConfig] = {
     return .Ok(ProjectConfig(package, version, modules, dependencies, exclude));
 };
 
-public let save_config(project_dir: String, config: ProjectConfig): Result[Void] = {
-    let mutable obj = Dict[String, JsonValue].new();
-    obj.insert("package", JsonValue.String(config.package));
-    obj.insert("version", JsonValue.String(config.version));
-
-    if not config.dependencies.is_empty() then {
-        let mutable deps_obj = Dict[String, JsonValue].new();
-        for dep_entry in config.dependencies then {
-            let dep = dep_entry.second;
-            let mutable dep_json = Dict[String, JsonValue].new();
-            dep_json.insert("source", JsonValue.String(dep.source));
-            dep_json.insert("version", JsonValue.String(dep.version));
-            deps_obj.insert(dep_entry.first, JsonValue.Object(dep_json.to_frozen_dict()));
+private let toml_quote(text: String): String = {
+    let mutable out = StringBuilder.new();
+    out.push_byte('"');
+    for ch in text.bytes() then {
+        if ch == '"' or ch == '\\' then {
+            out.push_byte('\\');
+            out.push_byte(ch);
+        } else if ch == '\n' then {
+            out.push_string("\\n");
+        } else if ch == '\r' then {
+            out.push_string("\\r");
+        } else if ch == '\t' then {
+            out.push_string("\\t");
+        } else {
+            out.push_byte(ch);
         };
-        obj.insert("dependencies", JsonValue.Object(deps_obj.to_frozen_dict()));
+    };
+    out.push_byte('"');
+    return out.to_string();
+};
+
+private let toml_string_array(values: List[String]): String = {
+    let mutable out = StringBuilder.new();
+    out.push_byte('[');
+    for pair in values.lazy().enumerate() then {
+        if pair.first > 0 then {
+            out.push_string(", ");
+        };
+        out.push_string(toml_quote(pair.second));
+    };
+    out.push_byte(']');
+    return out.to_string();
+};
+
+private let toml_key(key: String): String = {
+    if key.is_empty() then {
+        return toml_quote(key);
+    };
+    for ch in key.bytes() then {
+        let valid = (ch >= 'a' and ch <= 'z')
+            or (ch >= 'A' and ch <= 'Z')
+            or (ch >= '0' and ch <= '9')
+            or ch == '_' or ch == '-';
+        if not valid then {
+            return toml_quote(key);
+        };
+    };
+    return key;
+};
+
+private let append_toml_string(
+    out: StringBuilder,
+    key: String,
+    value: String,
+): Void = {
+    out.push_string(key);
+    out.push_string(" = ");
+    out.push_string(toml_quote(value));
+    out.push_byte('\n');
+};
+
+private let append_toml_array(
+    out: StringBuilder,
+    key: String,
+    values: List[String],
+): Void = {
+    if values.is_empty() then {
+        return;
+    };
+    out.push_string(key);
+    out.push_string(" = ");
+    out.push_string(toml_string_array(values));
+    out.push_byte('\n');
+};
+
+private let append_toml_module(
+    out: StringBuilder,
+    table: String,
+    module: ModuleConfig,
+): Void = {
+    out.push_byte('[');
+    out.push_string(table);
+    out.push_string("]\n");
+    append_toml_string(out, "entry", module.entry);
+    append_toml_array(out, "links", module.links);
+    append_toml_array(out, "c_sources", module.c_sources);
+
+    let mutable targets = List[String].new();
+    for entry in module.platform then {
+        targets.push(entry.first);
+    };
+    targets.sort();
+    for target in targets then {
+        when module.platform.get(target) in {
+            .Some(overlay) then {
+                out.push_string("\n[");
+                out.push_string(table);
+                out.push_string(".target.");
+                out.push_string(toml_key(target));
+                out.push_string("]\n");
+                append_toml_array(out, "links", overlay.links);
+                append_toml_array(out, "c_sources", overlay.c_sources);
+            },
+            .None() then {},
+        };
+    };
+};
+
+public let save_config(project_dir: String, config: ProjectConfig): Result[Void] = {
+    let mutable out = StringBuilder.new();
+    out.push_string("[package]\n");
+    append_toml_string(out, "name", config.package);
+    append_toml_string(out, "version", config.version);
+
+    when config.modules.get(".") in {
+        .Some(main) then {
+            out.push_byte('\n');
+            append_toml_module(out, "main", main);
+        },
+        .None() then {},
     };
 
-    let mutable modules_obj = Dict[String, JsonValue].new();
-    for module_entry in config.modules then {
-        let module = module_entry.second;
-        let mutable module_json = Dict[String, JsonValue].new();
-        module_json.insert("entry", JsonValue.String(module.entry));
-        module_json.insert("links", json_string_array(module.links));
-        modules_obj.insert(module_entry.first, JsonValue.Object(module_json.to_frozen_dict()));
+    let mutable module_names = List[String].new();
+    for entry in config.modules then {
+        if entry.first != "." then {
+            module_names.push(entry.first);
+        };
     };
-    obj.insert("modules", JsonValue.Object(modules_obj.to_frozen_dict()));
+    module_names.sort();
+    for name in module_names then {
+        when config.modules.get(name) in {
+            .Some(module) then {
+                out.push_byte('\n');
+                append_toml_module(out, "modules." + toml_key(name), module);
+            },
+            .None() then {},
+        };
+    };
+
+    let mutable dependency_names = List[String].new();
+    for entry in config.dependencies then {
+        dependency_names.push(entry.first);
+    };
+    dependency_names.sort();
+    for name in dependency_names then {
+        when config.dependencies.get(name) in {
+            .Some(dependency) then {
+                out.push_string("\n[dependencies.");
+                out.push_string(toml_key(name));
+                out.push_string("]\n");
+                append_toml_string(out, "source", dependency.source);
+                append_toml_string(out, "version", dependency.version);
+            },
+            .None() then {},
+        };
+    };
 
     if not config.exclude.is_empty() then {
-        obj.insert("exclude", json_string_array(config.exclude));
+        out.push_string("\n[lint]\n");
+        append_toml_array(out, "exclude", config.exclude);
     };
 
-    let json = JsonValue.Object(obj.to_frozen_dict());
-    let text = json.to_string_pretty() + "\n";
-    let config_path = project_dir + "/koral.json";
-    write_text_file(config_path.to_path(), content = text) or return;
+    let config_path = project_dir + "/koral.toml";
+    write_text_file(config_path.to_path(), content = out.to_string()) or return;
     return .Ok({});
 };
