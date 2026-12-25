@@ -200,7 +200,15 @@ extension Monomorphizer {
         
         // Create placeholder for recursion
         let defId = getOrAllocateTypeDefId(name: layoutName, kind: .`enum`)
-        context.updateEnumInfo(defId: defId, cases: [], isGenericInstantiation: true, typeArguments: args, templateName: templateName, templateDefId: template.defId)
+        context.updateEnumInfo(
+            defId: defId,
+            cases: [],
+            isNonExhaustive: template.isNonExhaustive,
+            isGenericInstantiation: true,
+            typeArguments: args,
+            templateName: templateName,
+            templateDefId: template.defId
+        )
         let placeholder = Type.`enum`(defId: defId)
         instantiatedTypes[key] = placeholder
         
@@ -231,7 +239,15 @@ extension Monomorphizer {
         }
         
         // Create the concrete type
-        context.updateEnumInfo(defId: defId, cases: resolvedCases, isGenericInstantiation: true, typeArguments: args, templateName: templateName, templateDefId: template.defId)
+        context.updateEnumInfo(
+            defId: defId,
+            cases: resolvedCases,
+            isNonExhaustive: template.isNonExhaustive,
+            isGenericInstantiation: true,
+            typeArguments: args,
+            templateName: templateName,
+            templateDefId: template.defId
+        )
         let specificType = Type.`enum`(defId: defId)
         instantiatedTypes[key] = specificType
         layoutToTemplateInfo[layoutName] = (base: templateName, args: args)
@@ -266,7 +282,11 @@ extension Monomorphizer {
             // The canonical transformation is only for C type mapping, not for type identity
             let typeSymbol = makeSymbol(name: layoutName, type: specificType, kind: .type)
             generatedNodes.append(
-                .globalEnumDeclaration(identifier: typeSymbol, cases: resolvedCases))
+                .globalEnumDeclaration(
+                    identifier: typeSymbol,
+                    cases: resolvedCases,
+                    isNonExhaustive: template.isNonExhaustive
+                ))
         }
         
         return specificType

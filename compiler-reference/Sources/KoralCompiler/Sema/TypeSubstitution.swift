@@ -113,6 +113,7 @@ public struct TypeSubstitution {
                 context.updateEnumInfo(
                     defId: defId,
                     cases: newCases,
+                    isNonExhaustive: context.getEnumNonExhaustive(defId),
                     isGenericInstantiation: isGeneric,
                     typeArguments: typeArgs
                 )

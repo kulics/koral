@@ -213,7 +213,7 @@ public class TypeResolver: CompilerPass {
                 defIdMap: defIdMap
             )
             
-        case .globalEnumDeclaration(let name, let typeParameters, let cases, _, let access, let span, _):
+        case .globalEnumDeclaration(let name, let typeParameters, let cases, _, let access, _, let span, _):
             try resolveEnumSignature(
                 name: name,
                 typeParameters: typeParameters,
@@ -662,7 +662,7 @@ public class TypeResolver: CompilerPass {
                 sourceFile: sourceInfo.sourceFile
             )
             
-        case .globalEnumDeclaration(let name, let typeParameters, _, _, let access, _, _):
+        case .globalEnumDeclaration(let name, let typeParameters, _, _, let access, _, _, _):
             // 跳过泛型枚举类型
             if !typeParameters.isEmpty { return nil }
             

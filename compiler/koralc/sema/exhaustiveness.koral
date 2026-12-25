@@ -217,6 +217,11 @@ given ExhaustivenessChecker {
     // 执行穷举性检查
     // 返回 Ok 或 Error(message)
     public check(self): Result[Void] = {
+        if self.subject_is_non_exhaustive_enum() then {
+            let _ = self.check_unreachable_patterns() or return;
+            return Result[Void].Ok({});
+        };
+
         when self.finite_pattern_witnesses() in {
             .Some(witnesses) then {
                 return self.check_finite_pattern_witnesses(witnesses);
@@ -2403,6 +2408,18 @@ given ExhaustivenessChecker {
             .GenericEnum(tplDefId, _) then def_id_spelling(tplDefId),
             .BoolType() then "Bool",
             _ then type_to_string(self.subject_type),
+        };
+    };
+
+    private subject_is_non_exhaustive_enum(self): Bool = {
+        return when self.subject_type in {
+            .EnumType(def_id) then self.context.get_enum_non_exhaustive(def_id),
+            .GenericEnum(template_def_id, _) then
+                when self.generic_templates.enum_by_def_id(template_def_id) in {
+                    .Some(template) then template.is_non_exhaustive,
+                    .None() then false,
+                },
+            _ then false,
         };
     };
 

@@ -1834,8 +1834,23 @@ extension Parser {
   ) throws -> GlobalNode {
     try match(.leftBrace)
     var cases: [EnumCaseDeclaration] = []
+    var isNonExhaustive = false
 
     while currentToken !== .rightBrace {
+      if currentToken === .ellipsis {
+        isNonExhaustive = true
+        try match(.ellipsis)
+        if currentToken === .comma {
+          try match(.comma)
+        }
+        guard currentToken === .rightBrace else {
+          throw ParserError.rejectedConstruct(
+            span: currentSpan,
+            message: "Ellipsis in enum declaration must be the final item"
+          )
+        }
+        break
+      }
       guard case .identifier(let caseName) = currentToken else {
         throw ParserError.expectedIdentifier(span: currentSpan, got: currentToken.description, context: "enum case")
       }
@@ -1901,6 +1916,7 @@ extension Parser {
       cases: cases,
       sendability: sendability,
       access: access,
+      isNonExhaustive: isNonExhaustive,
       span: span,
       nameSpan: nameSpan
     )

@@ -2971,6 +2971,7 @@ given Parser {
                 };
                 self.advance();
                 let mutable cases = List[EnumCase].new();
+                let mutable is_non_exhaustive = false;
                 while true then {
                     when self.current().kind in {
                         .RBrace() then {
@@ -2981,6 +2982,22 @@ given Parser {
                             return .Error(
                                 self.parser_error("Unexpected EOF in enum declaration"),
                             );
+                        },
+                        .Ellipsis() then {
+                            is_non_exhaustive = true;
+                            self.advance();
+                            if self.current().kind is .Comma() then {
+                                self.advance();
+                            };
+                            if self.current().kind is not .RBrace() then {
+                                return .Error(
+                                    self.parser_error_at_current(
+                                        "Ellipsis in enum declaration must be the final item",
+                                    ),
+                                );
+                            };
+                            self.advance();
+                            break;
                         },
                         _ then {
                             let case_name_token = self.current();
@@ -3112,6 +3129,7 @@ given Parser {
                     sendability,
                     type_params,
                     cases,
+                    is_non_exhaustive,
                     self.span_from_start(start),
                     self.token_span(name_token),
                 );

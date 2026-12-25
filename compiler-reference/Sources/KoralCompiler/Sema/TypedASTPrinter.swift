@@ -74,7 +74,7 @@ public func printTypedAST(_ node: TypedProgram) {
         }
       }
 
-    case .globalEnumDeclaration(let identifier, let cases):
+    case .globalEnumDeclaration(let identifier, let cases, _):
       print("\(indent)EnumDeclaration:")
       print("\(indent)  Name: \(symbolLabel(identifier)): \(identifier.type)")
       withIndent {

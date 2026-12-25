@@ -286,7 +286,7 @@ public class NameCollector: CompilerPass {
                 sendability: sendability
             )
 
-        case .globalEnumDeclaration(let name, let typeParameters, let cases, let sendability, let access, let span, let nameSpan):
+        case .globalEnumDeclaration(let name, let typeParameters, let cases, let sendability, let access, _, let span, let nameSpan):
             try collectEnumDefinition(
                 name: name,
                 typeParameters: typeParameters,

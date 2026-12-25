@@ -13,6 +13,19 @@ public struct GenericEnumTemplate {
   public let defId: DefId
   public let typeParameters: [TypeParameterDecl]
   public let cases: [EnumCaseDeclaration]
+  public let isNonExhaustive: Bool
+
+  public init(
+    defId: DefId,
+    typeParameters: [TypeParameterDecl],
+    cases: [EnumCaseDeclaration],
+    isNonExhaustive: Bool = false
+  ) {
+    self.defId = defId
+    self.typeParameters = typeParameters
+    self.cases = cases
+    self.isNonExhaustive = isNonExhaustive
+  }
 
   public func name(in map: DefIdMap) -> String? {
     return map.getName(defId)
@@ -966,7 +979,8 @@ public class UnifiedScope {
     }
     let info = DefIdMap.GenericEnumTemplateInfo(
       typeParameters: template.typeParameters,
-      cases: template.cases
+      cases: template.cases,
+      isNonExhaustive: template.isNonExhaustive
     )
     map.registerGenericEnumTemplate(name: name, defId: template.defId, info: info)
   }
@@ -1033,7 +1047,12 @@ public class UnifiedScope {
     guard let map = defIdMap, let info = map.getGenericEnumTemplateInfo(defId) else {
       return parent?.genericEnumTemplate(defId: defId)
     }
-    return GenericEnumTemplate(defId: defId, typeParameters: info.typeParameters, cases: info.cases)
+    return GenericEnumTemplate(
+      defId: defId,
+      typeParameters: info.typeParameters,
+      cases: info.cases,
+      isNonExhaustive: info.isNonExhaustive
+    )
   }
 
   /// Resolve a generic enum template from a SOURCE SPELLING. See
@@ -1044,7 +1063,12 @@ public class UnifiedScope {
           let info = map.getGenericEnumTemplateInfo(defId) else {
       return parent?.lookupGenericEnumTemplate(name)
     }
-    return GenericEnumTemplate(defId: defId, typeParameters: info.typeParameters, cases: info.cases)
+    return GenericEnumTemplate(
+      defId: defId,
+      typeParameters: info.typeParameters,
+      cases: info.cases,
+      isNonExhaustive: info.isNonExhaustive
+    )
   }
 
   public func lookupGenericFunctionTemplate(_ name: String) -> GenericFunctionTemplate? {
@@ -1082,7 +1106,12 @@ public class UnifiedScope {
     if let map = defIdMap {
       for (name, defId) in map.genericEnumTemplatesSnapshot() {
         if let info = map.getGenericEnumTemplateInfo(defId) {
-          result[name] = GenericEnumTemplate(defId: defId, typeParameters: info.typeParameters, cases: info.cases)
+          result[name] = GenericEnumTemplate(
+            defId: defId,
+            typeParameters: info.typeParameters,
+            cases: info.cases,
+            isNonExhaustive: info.isNonExhaustive
+          )
         }
       }
     }

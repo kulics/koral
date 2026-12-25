@@ -1219,7 +1219,7 @@ extension TypeChecker {
       }
       return nil
       
-    case .globalEnumDeclaration(let name, let typeParameters, _, _, _, _, _):
+    case .globalEnumDeclaration(let name, let typeParameters, _, _, _, _, _, _):
       // Skip generic enums for now
       if !typeParameters.isEmpty { return nil }
       
@@ -1536,7 +1536,7 @@ extension TypeChecker {
         stdLibTypes.insert(name)
       }
       
-    case .globalEnumDeclaration(let name, let typeParameters, let cases, let sendability, let access, let span, let nameSpan):
+    case .globalEnumDeclaration(let name, let typeParameters, let cases, let sendability, let access, let isNonExhaustive, let span, let nameSpan):
       self.currentSpan = span
       // For private types, allow same name in different files
       let isPrivate = (access == .private)
@@ -1562,7 +1562,11 @@ extension TypeChecker {
           span: currentSpan
         )
         let template = GenericEnumTemplate(
-          defId: defId, typeParameters: stampedTypeParameters(typeParameters), cases: cases)
+          defId: defId,
+          typeParameters: stampedTypeParameters(typeParameters),
+          cases: cases,
+          isNonExhaustive: isNonExhaustive
+        )
         currentScope.defineGenericEnumTemplate(name, template: template)
         // The template's DECLARATION identity is what `.genericEnum` carries,
         // so nominal sendability registers on it too (concurrency-design.md).
@@ -1577,6 +1581,13 @@ extension TypeChecker {
           sourceFile: currentSourceFile
         )
         let placeholder = Type.`enum`(defId: defId)
+        context.updateEnumInfo(
+          defId: defId,
+          cases: [],
+          isNonExhaustive: isNonExhaustive,
+          isGenericInstantiation: false,
+          typeArguments: nil
+        )
         if isPrivate {
           // For private types, use file-qualified storage
           try currentScope.definePrivateType(name, sourceFile: currentSourceFile, type: placeholder)
@@ -3067,7 +3078,7 @@ extension TypeChecker {
         }
       }
       
-    case .globalEnumDeclaration(let name, let typeParameters, let cases, let sendability, let access, let span, let nameSpan):
+    case .globalEnumDeclaration(let name, let typeParameters, let cases, let sendability, let access, let isNonExhaustive, let span, let nameSpan):
       self.currentSpan = span
       // Resolve non-generic enum types so function signatures can reference them
       if typeParameters.isEmpty {
@@ -3109,6 +3120,7 @@ extension TypeChecker {
           context.updateEnumInfo(
             defId: defId,
             cases: enumCases,
+            isNonExhaustive: isNonExhaustive,
             isGenericInstantiation: false,
             typeArguments: nil
           )
@@ -3677,7 +3689,7 @@ extension TypeChecker {
       return nil
 
     case .globalEnumDeclaration(
-      let name, let typeParameters, let cases, let sendability, let access, let span, _):
+      let name, let typeParameters, let cases, let sendability, let access, let isNonExhaustive, let span, _):
       self.currentSpan = span
 
       if !typeParameters.isEmpty {
@@ -3724,7 +3736,10 @@ extension TypeChecker {
       }
       
       return .globalEnumDeclaration(
-        identifier: makeGlobalSymbol(name: name, type: type, kind: .type, access: access), cases: enumCases)
+        identifier: makeGlobalSymbol(name: name, type: type, kind: .type, access: access),
+        cases: enumCases,
+        isNonExhaustive: isNonExhaustive
+      )
 
     case .compileTimeLetDeclaration(let name, let typeNode, let value, let access, let span, let nameSpan):
       try checkCompileTimeLetDeclaration(

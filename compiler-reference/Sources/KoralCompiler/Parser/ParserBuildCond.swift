@@ -120,7 +120,7 @@ func buildCondPlacementName(_ node: GlobalNode) -> (String, SourceSpan)? {
     .foreignFunctionDeclaration(let name, _, _, _, _, _, _, _, let nameSpan),
     .foreignLetDeclaration(let name, _, _, _, _, _, _, _, let nameSpan),
     .globalStructDeclaration(let name, _, _, _, _, _, _, let nameSpan),
-    .globalEnumDeclaration(let name, _, _, _, _, _, let nameSpan),
+    .globalEnumDeclaration(let name, _, _, _, _, _, _, let nameSpan),
     .intrinsicTypeDeclaration(let name, _, _, _, let nameSpan),
     .foreignTypeDeclaration(let name, _, _, _, _, _, let nameSpan),
     .traitDeclaration(let name, _, _, _, _, _, _, let nameSpan),

@@ -60,7 +60,7 @@ final class MIRLowerer {
         functions.append(initializer)
       case .globalStructDeclaration(let identifier, let parameters):
         globals.append(.structDeclaration(identifier: identifier, parameters: parameters))
-      case .globalEnumDeclaration(let identifier, let cases):
+      case .globalEnumDeclaration(let identifier, let cases, _):
         globals.append(.enumDeclaration(identifier: identifier, cases: cases))
       case .globalFunction(let identifier, let parameters, let body):
         let kind = MIRFunctionKind.global
@@ -525,7 +525,7 @@ final class MIRLowerer {
       case .globalStructDeclaration(let identifier, _), .foreignStruct(let identifier, _):
         guard nominalSymbol(identifier, matches: name), case .structure(let defId) = identifier.type else { continue }
         return .structure(defId: defId)
-      case .globalEnumDeclaration(let identifier, _):
+      case .globalEnumDeclaration(let identifier, _, _):
         guard nominalSymbol(identifier, matches: name), case .`enum`(let defId) = identifier.type else { continue }
         return .`enum`(defId: defId)
       default:
@@ -552,7 +552,7 @@ final class MIRLowerer {
         if nominalSymbol(identifier, matches: name) {
           return .genericStruct(templateDefId: context.templateDeclaration(of: identifier.defId), args: args)
         }
-      case .globalEnumDeclaration(let identifier, _):
+      case .globalEnumDeclaration(let identifier, _, _):
         if nominalSymbol(identifier, matches: name) {
           return .genericEnum(templateDefId: context.templateDeclaration(of: identifier.defId), args: args)
         }
@@ -2404,7 +2404,7 @@ private final class MIRFunctionBuilder {
         switch node {
         case .globalStructDeclaration(let identifier, _),
              .foreignStruct(let identifier, _),
-             .globalEnumDeclaration(let identifier, _):
+             .globalEnumDeclaration(let identifier, _, _):
           if context.getDebugName(identifier.type) == targetName {
             return identifier.type
           }
@@ -2434,7 +2434,7 @@ private final class MIRFunctionBuilder {
           guard symbolNames.contains(where: { $0 == name || $0.components(separatedBy: ".").last == name }),
                 case .structure(let defId) = identifier.type else { continue }
           return .structure(defId: defId)
-        case .globalEnumDeclaration(let identifier, _):
+        case .globalEnumDeclaration(let identifier, _, _):
           let symbolNames = [context.getName(identifier.defId), context.getQualifiedName(identifier.defId)].compactMap { $0 }
           guard symbolNames.contains(where: { $0 == name || $0.components(separatedBy: ".").last == name }),
                 case .`enum`(let defId) = identifier.type else { continue }
@@ -2482,7 +2482,7 @@ private final class MIRFunctionBuilder {
           if symbolNames.contains(where: { $0 == base || $0.components(separatedBy: ".").last == base }) {
             return .genericStruct(templateDefId: context.templateDeclaration(of: identifier.defId), args: resolvedArgs)
           }
-        case .globalEnumDeclaration(let identifier, _):
+        case .globalEnumDeclaration(let identifier, _, _):
           let symbolNames = [context.getName(identifier.defId), context.getQualifiedName(identifier.defId)].compactMap { $0 }
           if symbolNames.contains(where: { $0 == base || $0.components(separatedBy: ".").last == base }) {
             return .genericEnum(templateDefId: context.templateDeclaration(of: identifier.defId), args: resolvedArgs)
@@ -2658,7 +2658,7 @@ private final class MIRFunctionBuilder {
         return cases
       }
       for node in program.globalNodes {
-        guard case .globalEnumDeclaration(let identifier, let cases) = node,
+        guard case .globalEnumDeclaration(let identifier, let cases, _) = node,
               patternProgramTypeMatches(identifier.type, resolvedType) else {
           continue
         }
@@ -2738,7 +2738,7 @@ private final class MIRFunctionBuilder {
 
   private func programEnumCases(matching type: Type) -> [EnumCase]? {
     for node in program.globalNodes {
-      guard case .globalEnumDeclaration(let identifier, let cases) = node,
+      guard case .globalEnumDeclaration(let identifier, let cases, _) = node,
             patternProgramTypeMatches(identifier.type, type) else {
         continue
       }

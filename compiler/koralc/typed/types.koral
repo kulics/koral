@@ -222,6 +222,7 @@ public type StructTypeInfo(
 /// 枚举类型详细信息
 public type EnumTypeInfo(
     protected cases: List[EnumCaseInfo],
+    protected is_non_exhaustive: Bool,
     protected is_generic_instantiation: Bool,
     protected type_arguments: Option[List[Type]],
     protected template_name: Option[String],
@@ -594,6 +595,7 @@ public type mutable DefIdMap(
     protected mutable struct_template_names: Dict[UInt, String],
     protected mutable struct_template_def_ids: Dict[UInt, DefId],
     protected mutable enum_generic_instantiation: Dict[UInt, Bool],
+    protected mutable enum_non_exhaustive: Dict[UInt, Bool],
     protected mutable enum_type_arguments: Dict[UInt, List[Type]],
     protected mutable enum_template_names: Dict[UInt, String],
     protected mutable enum_template_def_ids: Dict[UInt, DefId],
@@ -679,6 +681,7 @@ given DefIdMap {
             Dict[UInt, List[Type]].new(),
             Dict[UInt, String].new(),
             Dict[UInt, DefId].new(),
+            Dict[UInt, Bool].new(),
             Dict[UInt, Bool].new(),
             Dict[UInt, List[Type]].new(),
             Dict[UInt, String].new(),
@@ -839,6 +842,13 @@ given DefIdMap {
 
     public get_enum_cases(self, id: DefId): Option[List[EnumCaseInfo]] = {
         return self.enum_cases.get(id.id);
+    };
+
+    public get_enum_non_exhaustive(self, id: DefId): Bool = {
+        return when self.enum_non_exhaustive.get(id.id) in {
+            .Some(value) then value,
+            .None() then false,
+        };
     };
 
     public set_param_specs(self, id: DefId, specs: List[FunctionParamSpec]): Void = {
@@ -1147,6 +1157,7 @@ given DefIdMap {
 
     public set_enum_info(self, id: DefId, info: EnumTypeInfo): Void = {
         self.enum_cases.insert(id.id, info.cases);
+        self.enum_non_exhaustive.insert(id.id, info.is_non_exhaustive);
         self.enum_generic_instantiation.insert(id.id, info.is_generic_instantiation);
         if info.type_arguments is .Some(args) then {
             self.enum_type_arguments.insert(id.id, args);

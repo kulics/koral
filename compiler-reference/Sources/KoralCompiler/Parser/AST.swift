@@ -310,6 +310,7 @@ public indirect enum GlobalNode {
     cases: [EnumCaseDeclaration],
     sendability: TypeSendability,
     access: AccessModifier,
+    isNonExhaustive: Bool,
     span: SourceSpan,
     nameSpan: SourceSpan
   )
@@ -395,7 +396,7 @@ extension GlobalNode {
       return span
     case .globalStructDeclaration(_, _, _, _, _, _, let span, _):
       return span
-    case .globalEnumDeclaration(_, _, _, _, _, let span, _):
+    case .globalEnumDeclaration(_, _, _, _, _, _, let span, _):
       return span
     case .intrinsicTypeDeclaration(_, _, _, let span, _):
       return span
@@ -437,7 +438,7 @@ extension GlobalNode {
       return nameSpan
     case .globalStructDeclaration(_, _, _, _, _, _, _, let nameSpan):
       return nameSpan
-    case .globalEnumDeclaration(_, _, _, _, _, _, let nameSpan):
+    case .globalEnumDeclaration(_, _, _, _, _, _, _, let nameSpan):
       return nameSpan
     case .intrinsicTypeDeclaration(_, _, _, _, let nameSpan):
       return nameSpan

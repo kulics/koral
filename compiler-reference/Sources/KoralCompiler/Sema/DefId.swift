@@ -258,13 +258,16 @@ public class DefIdMap {
     public struct GenericEnumTemplateInfo {
         public let typeParameters: [TypeParameterDecl]
         public let cases: [EnumCaseDeclaration]
+        public let isNonExhaustive: Bool
 
         public init(
             typeParameters: [TypeParameterDecl],
-            cases: [EnumCaseDeclaration]
+            cases: [EnumCaseDeclaration],
+            isNonExhaustive: Bool = false
         ) {
             self.typeParameters = typeParameters
             self.cases = cases
+            self.isNonExhaustive = isNonExhaustive
         }
     }
 
@@ -372,6 +375,7 @@ public class DefIdMap {
 
     public struct EnumTypeInfo {
         public let cases: [EnumCase]
+        public let isNonExhaustive: Bool
         public let isGenericInstantiation: Bool
         public let typeArguments: [Type]?
         public let templateName: String?  // 泛型模板名称
@@ -380,12 +384,14 @@ public class DefIdMap {
 
         public init(
             cases: [EnumCase],
+            isNonExhaustive: Bool = false,
             isGenericInstantiation: Bool,
             typeArguments: [Type]?,
             templateName: String? = nil,
             templateDefId: DefId? = nil
         ) {
             self.cases = cases
+            self.isNonExhaustive = isNonExhaustive
             self.isGenericInstantiation = isGenericInstantiation
             self.typeArguments = typeArguments
             self.templateName = templateName
@@ -842,6 +848,7 @@ public class DefIdMap {
     public func addEnumInfo(
         defId: DefId,
         cases: [EnumCase],
+        isNonExhaustive: Bool = false,
         isGenericInstantiation: Bool = false,
         typeArguments: [Type]? = nil,
         templateName: String? = nil,
@@ -849,6 +856,7 @@ public class DefIdMap {
     ) {
         enumInfoMap[defId.id] = EnumTypeInfo(
             cases: cases,
+            isNonExhaustive: isNonExhaustive,
             isGenericInstantiation: isGenericInstantiation,
             typeArguments: typeArguments,
             templateName: templateName,
@@ -875,6 +883,10 @@ public class DefIdMap {
 
     public func getEnumCases(_ defId: DefId) -> [EnumCase]? {
         return enumInfoMap[defId.id]?.cases
+    }
+
+    public func getEnumNonExhaustive(_ defId: DefId) -> Bool {
+        return enumInfoMap[defId.id]?.isNonExhaustive ?? false
     }
 
     public func setForeignStructFields(_ defId: DefId, _ fields: [(name: String, type: Type)]) {

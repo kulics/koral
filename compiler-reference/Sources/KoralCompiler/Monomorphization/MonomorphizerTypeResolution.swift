@@ -229,7 +229,13 @@ extension Monomorphizer {
                 // Non-generic enum reference
                 if template.typeParameters.isEmpty {
                     let defId = getOrAllocateTypeDefId(name: name, kind: .`enum`)
-                    context.updateEnumInfo(defId: defId, cases: [], isGenericInstantiation: false, typeArguments: nil)
+                    context.updateEnumInfo(
+                        defId: defId,
+                        cases: [],
+                        isNonExhaustive: template.isNonExhaustive,
+                        isGenericInstantiation: false,
+                        typeArguments: nil
+                    )
                     return .`enum`(defId: defId)
                 }
             }
@@ -424,7 +430,15 @@ extension Monomorphizer {
                     let argLayoutKeys = resolvedArgs.map { context.getLayoutKey($0) }.joined(separator: "_")
                     let layoutName = SemaUtils.makeLayoutName(baseName: Type.spelling(typeDefId), args: resolvedArgs, context: context, templateDefId: typeDefId)
                     let defId = getOrAllocateTypeDefId(name: layoutName, kind: .`enum`)
-                    context.updateEnumInfo(defId: defId, cases: [], isGenericInstantiation: true, typeArguments: resolvedArgs, templateDefId: typeDefId)
+                    context.updateEnumInfo(
+                        defId: defId,
+                        cases: [],
+                        isNonExhaustive:
+                            context.defIdMap.getGenericEnumTemplateInfo(typeDefId)?.isNonExhaustive ?? false,
+                        isGenericInstantiation: true,
+                        typeArguments: resolvedArgs,
+                        templateDefId: typeDefId
+                    )
                     return .`enum`(defId: defId)
                 }
             }
@@ -529,7 +543,13 @@ extension Monomorphizer {
             }
             let isGeneric = context.isGenericInstantiation(defId) ?? false
             let typeArgs = context.getTypeArguments(defId)
-            context.updateEnumInfo(defId: defId, cases: newCases, isGenericInstantiation: isGeneric, typeArguments: typeArgs)
+            context.updateEnumInfo(
+                defId: defId,
+                cases: newCases,
+                isNonExhaustive: context.getEnumNonExhaustive(defId),
+                isGenericInstantiation: isGeneric,
+                typeArguments: typeArgs
+            )
             resolvedStructEnumDefIds.insert(defId.id)
             return .`enum`(defId: defId)
             
@@ -596,7 +616,7 @@ extension Monomorphizer {
             }
             return .globalStructDeclaration(identifier: newIdentifier, parameters: newParams)
             
-        case .globalEnumDeclaration(let identifier, let cases):
+        case .globalEnumDeclaration(let identifier, let cases, let isNonExhaustive):
             let newIdentifier = copySymbolWithNewDefId(
                 identifier,
                 newType: resolveParameterizedType(identifier.type)
@@ -609,7 +629,11 @@ extension Monomorphizer {
                     }
                 )
             }
-            return .globalEnumDeclaration(identifier: newIdentifier, cases: newCases)
+            return .globalEnumDeclaration(
+                identifier: newIdentifier,
+                cases: newCases,
+                isNonExhaustive: isNonExhaustive
+            )
             
         case .globalFunction(let identifier, let parameters, let body):
             let newIdentifier = copySymbolWithNewDefId(

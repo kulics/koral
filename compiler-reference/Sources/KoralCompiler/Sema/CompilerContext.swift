@@ -226,6 +226,10 @@ public final class CompilerContext: @unchecked Sendable {
         defIdMap.getEnumCases(defId)
     }
 
+    public func getEnumNonExhaustive(_ defId: DefId) -> Bool {
+        defIdMap.getEnumNonExhaustive(defId)
+    }
+
     public func getForeignStructFields(_ defId: DefId) -> [(name: String, type: Type)]? {
         defIdMap.getForeignStructFields(defId)
     }
@@ -538,6 +542,7 @@ public final class CompilerContext: @unchecked Sendable {
     public func updateEnumInfo(
         defId: DefId,
         cases: [EnumCase],
+        isNonExhaustive: Bool = false,
         isGenericInstantiation: Bool,
         typeArguments: [Type]?,
         templateName: String? = nil,
@@ -549,6 +554,7 @@ public final class CompilerContext: @unchecked Sendable {
         defIdMap.addEnumInfo(
             defId: defId,
             cases: cases,
+            isNonExhaustive: isNonExhaustive,
             isGenericInstantiation: isGenericInstantiation,
             typeArguments: typeArguments,
             templateName: resolvedTemplateName,

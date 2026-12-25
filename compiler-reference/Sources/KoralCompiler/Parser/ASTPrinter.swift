@@ -77,7 +77,7 @@ public func printAST(_ node: ASTNode) {
         print("\(indent)  Access: \(param.access)")
       }
 
-    case .globalEnumDeclaration(let name, let typeParameters, let cases, let sendability, let access, _, _):
+    case .globalEnumDeclaration(let name, let typeParameters, let cases, let sendability, let access, _, _, _):
       print("\(indent)EnumDeclaration \(name)")
       print("\(indent)  Access: \(access)")
       print("\(indent)  Sendable: \(sendability.debugNote)")

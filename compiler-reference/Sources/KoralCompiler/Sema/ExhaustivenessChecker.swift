@@ -35,6 +35,11 @@ public struct ExhaustivenessChecker {
     /// Perform exhaustiveness checking
     /// - Throws: SemanticError if patterns are not exhaustive or contain unreachable patterns
     public func check() throws {
+        if subjectIsNonExhaustiveEnum() {
+            try checkUnreachablePatterns()
+            return
+        }
+
         if let witnesses = finitePatternWitnesses() {
             try checkFinitePatternWitnesses(witnesses)
             return
@@ -932,6 +937,19 @@ extension ExhaustivenessChecker {
     }
 
     /// Check that all possible values are covered by the patterns
+    private func subjectIsNonExhaustiveEnum() -> Bool {
+        switch subjectType {
+        case .`enum`(let defId):
+            return context.getEnumNonExhaustive(defId)
+        case .genericEnum(let templateDefId, _):
+            return context.defIdMap
+                .getGenericEnumTemplateInfo(templateDefId)?
+                .isNonExhaustive ?? false
+        default:
+            return false
+        }
+    }
+
     private func checkExhaustiveness() throws {
         if var remaining = initialFinitePatternSpace() {
             for pattern in patterns {

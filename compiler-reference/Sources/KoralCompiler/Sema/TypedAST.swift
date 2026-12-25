@@ -181,7 +181,7 @@ public indirect enum TypedGlobalNode {
     identifier: Symbol,
     parameters: [Symbol]
   )
-  case globalEnumDeclaration(identifier: Symbol, cases: [EnumCase])
+  case globalEnumDeclaration(identifier: Symbol, cases: [EnumCase], isNonExhaustive: Bool)
   case genericTypeTemplate(name: String)
   case givenDeclaration(type: Type, trait: TypedTraitConformance?, methods: [TypedMethodDeclaration])
   case genericFunctionTemplate(name: String)

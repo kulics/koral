@@ -614,7 +614,7 @@ public class Monomorphizer {
                         }
                     }
                     resultNodes.append(node)
-                case .globalEnumDeclaration(let identifier, _):
+                case .globalEnumDeclaration(let identifier, _, _):
                     // Track already-generated enum layouts
                     let identifierName = context.getName(identifier.defId) ?? "<unknown>"
                     generatedLayouts.insert(identifierName)

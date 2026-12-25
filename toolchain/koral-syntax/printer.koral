@@ -2113,9 +2113,9 @@ given Printer {
                     self.write_token(rp);
                 };
             },
-            .Enum(lb, cases, rb) then {
+            .Enum(lb, cases, ellipsis, rb) then {
                 self.write_space();
-                self.print_enum_body(lb, cases, rb);
+                self.print_enum_body(lb, cases, ellipsis, rb);
             },
             .Alias(eq, target) then {
                 self.write_space();
@@ -2272,9 +2272,15 @@ given Printer {
         self.write_token(rp);
     };
 
-    private print_enum_body(self, lb: Token, cases: List[CstItem], rb: Token): Void = {
+    private print_enum_body(
+        self,
+        lb: Token,
+        cases: List[CstItem],
+        ellipsis: Option[CstEnumEllipsis],
+        rb: Token,
+    ): Void = {
         self.write_token(lb);
-        if cases.count() == 0 then {
+        if cases.count() == 0 and ellipsis is .None() then {
             self.write_token(rb);
             return;
         };
@@ -2376,6 +2382,22 @@ given Printer {
                 },
             };
             i += 1;
+        };
+        when ellipsis in {
+            .Some(slot) then {
+                if not self.at_line_start then {
+                    self.write_newline();
+                };
+                self.write_token(slot.ellipsis);
+                when slot.comma in {
+                    .Some(sep) then self.print_sep(sep),
+                    .None() then {},
+                };
+                if not self.at_line_start then {
+                    self.write_newline();
+                };
+            },
+            .None() then {},
         };
         self.indent -= 1;
         self.write_token(rb);
@@ -3213,9 +3235,9 @@ given Printer {
             };
             self.write_token(rp);
         },
-        .Enum(lb, cases, rb) then {
+        .Enum(lb, cases, ellipsis, rb) then {
             self.write_space();
-            self.print_enum_body(lb, cases, rb);
+            self.print_enum_body(lb, cases, ellipsis, rb);
         },
         .Alias(eq, target) then {
             self.write_space();
@@ -3380,7 +3402,7 @@ private let validate_item_list(items: List[CstItem]): Result[Void] = {
 };
 
 private let validate_type_body(body: CstTypeBody): Result[Void] = when body in {
-    .Enum(_, cases, _) then validate_item_list(cases),
+    .Enum(_, cases, _, _) then validate_item_list(cases),
     _ then .Ok({}),
 };
 

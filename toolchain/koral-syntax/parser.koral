@@ -5837,11 +5837,12 @@ given CstParser {
                         mut_kw,
                         gp,
                         name,
-                        CstTypeBody.Enum(lb, cases, rb),
+                        CstTypeBody.Enum(lb, cases, Option[CstEnumEllipsis].None(), rb),
                     ),
                 );
             };
             let mutable cases = List[CstItem].new();
+            let mutable ellipsis = Option[CstEnumEllipsis].None();
             while not self.check(.RBrace()) and not self.is_eof() then {
                 let nl_count = self.count_newlines();
                 if nl_count >= 2 then {
@@ -5862,6 +5863,19 @@ given CstParser {
                         cases.push(CstItem.Comment(c));
                     };
                     continue;
+                };
+                if self.check(.Ellipsis()) then {
+                    let ellipsis_token = self.eat();
+                    let ellipsis_comma = self.eat_comma();
+                    if not self.check(.RBrace()) then {
+                        return .Error(
+                            "Parse error: Ellipsis in enum declaration must be the final item",
+                        );
+                    };
+                    ellipsis = Option[CstEnumEllipsis].Some(
+                        CstEnumEllipsis(ellipsis_token, ellipsis_comma),
+                    );
+                    break;
                 };
                 let expr = self.parse_enum_variant_expr() or return;
                 // <variant-list> is `("," <variant>)* ","?` (grammar.bnf), so a
@@ -5892,7 +5906,7 @@ given CstParser {
                     mut_kw,
                     gp,
                     name,
-                    CstTypeBody.Enum(lb, cases, rb),
+                    CstTypeBody.Enum(lb, cases, ellipsis, rb),
                 ),
             );
         };
