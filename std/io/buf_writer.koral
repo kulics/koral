@@ -47,10 +47,13 @@ given[W: Writer] BufWriter[W] {
     /// data is not silently discarded. On success, the inner handle is handed
     /// over and the wrapper is emptied.
     public into_inner(self): Result[W] = {
+        if self.inner.is_none() then {
+            return Result[W].Error("BufWriter: inner already taken");
+        };
         self.flush() or return;
         let w = when self.inner in {
             .Some(inner) then inner,
-            .None() then panic("BufWriter.into_inner: inner already taken"),
+            .None() then return Result[W].Error("BufWriter: inner already taken"),
         };
         self.inner = Option[W].None();
         return Result[W].Ok(w);
@@ -296,9 +299,7 @@ given[W: Writer] BufWriter[W]: Drop {
     drop(self): Void = {
         when self.flush() in {
             .Ok(_) then {},
-            .Error(e) then {
-                panic("BufWriter dropped with unflushed data: \(e.message())");
-            },
+            .Error(_) then {},
         };
     };
 };

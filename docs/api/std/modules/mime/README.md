@@ -266,9 +266,9 @@ read(self, into: []mutable UInt8 =): Result[Int]
 - **Target:** [`MultipartPart`](../../modules/mime/README.md#type-multipartpart)
 - **Defined in:** [`std/mime`](../../modules/mime/README.md)
 
-Access multipart part metadata and drain lifecycle.
+Access multipart part metadata and lifecycle.
 
-**Related types:** [`MultipartPart`](../../modules/mime/README.md#type-multipartpart), [`HttpHeaders`](../../modules/http/README.md#type-httpheaders), [`Option`](../../modules/std/README.md#type-option), [`String`](../../modules/std/README.md#type-string), [`Result`](../../modules/std/README.md#type-result), `Void`
+**Related types:** [`MultipartPart`](../../modules/mime/README.md#type-multipartpart), [`HttpHeaders`](../../modules/http/README.md#type-httpheaders), [`Option`](../../modules/std/README.md#type-option), [`String`](../../modules/std/README.md#type-string)
 
 #### Methods
 
@@ -301,17 +301,6 @@ file_name(self): Option[String]
 ```
 
 **Related types:** [`Option`](../../modules/std/README.md#type-option), [`String`](../../modules/std/README.md#type-string)
-
-##### `close`
-
-Drain this part to its boundary. The consumed Reader position is shared
-with the MultipartReader.
-
-```koral
-close(self): Result[Void]
-```
-
-**Related types:** [`Result`](../../modules/std/README.md#type-result), `Void`
 
 ### `given[R: Reader] MultipartReader[R] { … }`
 

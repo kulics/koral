@@ -291,6 +291,9 @@ given[W: Writer] JsonEncoder[W] {
 
     /// Finish and return the wrapped Writer.
     public into_inner(self): Result[W] = {
+        if self.inner.is_none() then {
+            return Result[W].Error("JsonEncoder: inner already taken");
+        };
         self.finish() or return;
         let inner = self.inner_ref();
         self.inner = Option[W].None();
@@ -306,9 +309,7 @@ given[W: Writer] JsonEncoder[W]: Drop {
         if self.failure is .None() and not self.finished and self.inner is .Some(_) then {
             when self.inner_ref().flush() in {
                 .Ok(_) then {},
-                .Error(error) then panic(
-                    "JsonEncoder dropped with unflushed data: \(error.message())",
-                ),
+                .Error(_) then {},
             };
         };
     };

@@ -517,10 +517,10 @@ finish(self): Result[Void]
 Detach the wrapped reader.
 
 ```koral
-into_inner(self): R
+into_inner(self): Result[R]
 ```
 
-**Related types:** `R`
+**Related types:** [`Result`](../../modules/std/README.md#type-result), `R`
 
 ### `given[R: Reader] TarReader[R]: Reader { … }`
 

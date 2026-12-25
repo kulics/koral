@@ -1541,16 +1541,6 @@ handshake_timeout(self): Duration
 
 **Related types:** [`Duration`](../../modules/std/README.md#type-duration)
 
-##### `close`
-
-Close the underlying listener.
-
-```koral
-close(self): Result[Void]
-```
-
-**Related types:** [`Result`](../../modules/std/README.md#type-result), `Void`
-
 ### `given WebSocketListener: Drop { … }`
 
 - **Target:** [`WebSocketListener`](../../modules/websocket/README.md#type-websocketlistener)

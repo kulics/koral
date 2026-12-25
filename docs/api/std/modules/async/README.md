@@ -724,14 +724,14 @@ cancel_pending(self): Int
 
 **Related types:** [`Int`](../../modules/std/README.md#type-int)
 
-##### `close`
+##### `shutdown`
 
 Stop accepting new work items (idempotently and thread-safely).
 Registered submissions and queued items continue to drain normally.
 Afterward, spawn/try_spawn reject new work.
 
 ```koral
-close(self): Void
+shutdown(self): Void
 ```
 
 **Related types:** `Void`
@@ -740,7 +740,7 @@ close(self): Void
 
 Block until the pool terminates: all work items finish and all worker
 threads exit. Idempotent and safe across threads. Termination requires
-close: a call before close blocks until some other caller closes the
+shutdown: a call before shutdown blocks until some other caller shuts down the
 pool. Calling this from one of the pool's own work items is a
 self-wait deadlock and is forbidden by the contract. To wait for a batch
 to finish, use a LatchGate / PoolThread handle instead.
@@ -783,7 +783,7 @@ workers(self): Int
 - **Trait:** [`Drop`](../../modules/std/README.md#trait-drop)
 - **Defined in:** [`std/async`](../../modules/async/README.md)
 
-Drop = close plus release of the worker handles (whose own Drop is detach):
+Drop = shutdown plus release of the worker handles (whose own Drop is detach):
 it is non-blocking, and remaining work drains in the background. (An
 implicit wait inside Drop would self-deadlock when a work item drops the
 pool, so detachment is used, matching Thread's Drop contract.)

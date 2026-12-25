@@ -35,7 +35,13 @@ public type unsafe sendable mutable PipeReader(private storage: PipeStorage);
 given PipeWriter: Drop {
 
     /// Mark the writing side closed and wake any parked reader.
-    drop(self): Void = self.close();
+    drop(self): Void = {
+        let pipe = self.storage;
+        pipe.mutex.lock();
+        pipe.writer_closed = true;
+        pipe.readable.notify_all();
+        pipe.mutex.unlock();
+    };
 };
 
 /// Implements `Drop`, closing the reading side.
@@ -53,29 +59,10 @@ given PipeReader: Drop {
 
 /// Writing-end operations.
 given PipeWriter {
-
-    /// Close the writing side: the reader sees EOF after the queued bytes.
-    /// Idempotent.
-    public close(self): Void = {
-        let pipe = self.storage;
-        pipe.mutex.lock();
-        pipe.writer_closed = true;
-        pipe.readable.notify_all();
-        pipe.mutex.unlock();
-    };
 };
 
 /// Reading-end operations.
 given PipeReader {
-
-    /// Abandon the reading side: later writes fail. Idempotent.
-    public close(self): Void = {
-        let pipe = self.storage;
-        pipe.mutex.lock();
-        pipe.reader_closed = true;
-        pipe.readable.notify_all();
-        pipe.mutex.unlock();
-    };
 };
 
 /// `Writer` for `PipeWriter`: every accepted span is copied into the queue.

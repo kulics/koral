@@ -588,7 +588,7 @@ given HttpClient {
             };
             when expected in {
                 .Some(length) then if sent != length then {
-                    body.close();
+                    body.discard();
                     return Result[Void].Error(
                         protocol_error(
                             "write request body",
@@ -605,7 +605,7 @@ given HttpClient {
                     "finish chunked request body",
                 ) or return;
             };
-            body.close();
+            body.discard();
             return Result[Void].Ok({});
         },
     };
@@ -1189,7 +1189,7 @@ given HttpClient {
             return Result[HttpResponse].Error(error);
         };
         while response.status().is_informational() and Int(response.status().code()) != 101 then {
-            response.body().close();
+            response.body().discard();
             response = self.parse_response_headers(
                 connection,
                 deadline_opt,
@@ -1204,7 +1204,7 @@ given HttpClient {
                 .Some(value) then value,
                 .None() then "proxy authentication required",
             };
-            response.body().close();
+            response.body().discard();
             return Result[HttpResponse].Error(
                 http_error(
                     HttpErrorKind.ProxyAuth(),
@@ -1224,7 +1224,7 @@ given HttpClient {
                 response.headers(),
                 self.config.decompression_policy(),
             ) or let error in {
-                response.body().close();
+                response.body().discard();
                 return Result[HttpResponse].Error(error);
             };
             response.with_body(decoded);
@@ -1288,7 +1288,7 @@ given HttpClient {
                 .None() then return Result[HttpResponse].Ok(response),
             };
             let next_url = current.url().resolve(location) or let error in {
-                response.body().close();
+                response.body().discard();
                 return Result[HttpResponse].Error(
                     http_error(
                         HttpErrorKind.Redirect(),
@@ -1307,7 +1307,7 @@ given HttpClient {
             };
             let max_redirects = self.config.redirect_policy.max_redirects();
             if max_redirects < 0 then {
-                response.body().close();
+                response.body().discard();
                 return Result[HttpResponse].Error(
                     http_error(
                         HttpErrorKind.Redirect(),
@@ -1317,7 +1317,7 @@ given HttpClient {
                 );
             };
             if redirects >= max_redirects then {
-                response.body().close();
+                response.body().discard();
                 return Result[HttpResponse].Error(
                     http_error(
                         HttpErrorKind.Redirect(),
@@ -1350,7 +1350,7 @@ given HttpClient {
                 when current.body() in {
                     .Some(body) then {
                         if not body.is_replayable() then {
-                            response.body().close();
+                            response.body().discard();
                             return Result[HttpResponse].Error(
                                 http_error(
                                     HttpErrorKind.Redirect(),
@@ -1364,7 +1364,7 @@ given HttpClient {
                     .None() then {},
                 };
             };
-            response.body().close();
+            response.body().discard();
             navigation = Option[Url].Some(previous_url);
             current = copy_http_request(next_method, next_url, headers, next_body);
             redirects += 1;

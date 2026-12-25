@@ -178,7 +178,7 @@ given[T: Reader and Writer] TlsConnection[T] {
     };
 
     /// Gracefully send TLS `close_notify` before the timeout expires.
-    public close(self, timeout: Duration =): Result[Void] = {
+    public shutdown(self, timeout: Duration =): Result[Void] = {
         if timeout.as_milliseconds() < 0 then {
             return Result[Void].Error(
                 TlsError(
@@ -242,10 +242,27 @@ given[T: Reader and Writer] TlsConnection[T] {
 
     /// Gracefully close TLS, then transfer the underlying transport.
     public into_inner(self, timeout: Duration =): Result[T] = {
-        self.close(timeout = timeout) or return;
+        if self.inner.is_none() then {
+            return Result[T].Error(
+                TlsError(
+                    TlsErrorKind.Other(),
+                    "TLS into_inner",
+                    "transport already taken",
+                    Option[Error].None(),
+                ),
+            );
+        };
+        self.shutdown(timeout = timeout) or return;
         let transport = when self.inner in {
             .Some(inner) then inner,
-            .None() then panic("TlsConnection.into_inner: transport already taken"),
+            .None() then return Result[T].Error(
+                TlsError(
+                    TlsErrorKind.Other(),
+                    "TLS into_inner",
+                    "transport already taken",
+                    Option[Error].None(),
+                ),
+            ),
         };
         self.inner = Option[T].None();
         unsafe {

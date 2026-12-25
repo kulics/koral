@@ -667,10 +667,10 @@ reader, so consume them with `read`/`read_until` first if they must be
 preserved (the same warning as Rust's `BufReader::into_inner`).
 
 ```koral
-into_inner(self): R
+into_inner(self): Result[R]
 ```
 
-**Related types:** `R`
+**Related types:** [`Result`](../../modules/std/README.md#type-result), `R`
 
 ##### `read_frame`
 
@@ -1773,20 +1773,7 @@ Implements `Drop`, closing the reading side.
 
 Writing-end operations.
 
-**Related types:** [`PipeWriter`](../../modules/io/README.md#type-pipewriter), `Void`
-
-#### Methods
-
-##### `close`
-
-Close the writing side: the reader sees EOF after the queued bytes.
-Idempotent.
-
-```koral
-close(self): Void
-```
-
-**Related types:** `Void`
+**Related types:** [`PipeWriter`](../../modules/io/README.md#type-pipewriter)
 
 ### `given PipeReader { … }`
 
@@ -1795,19 +1782,7 @@ close(self): Void
 
 Reading-end operations.
 
-**Related types:** [`PipeReader`](../../modules/io/README.md#type-pipereader), `Void`
-
-#### Methods
-
-##### `close`
-
-Abandon the reading side: later writes fail. Idempotent.
-
-```koral
-close(self): Void
-```
-
-**Related types:** `Void`
+**Related types:** [`PipeReader`](../../modules/io/README.md#type-pipereader)
 
 ### `given PipeWriter: Writer { … }`
 

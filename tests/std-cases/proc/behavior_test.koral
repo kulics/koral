@@ -123,25 +123,18 @@ let unix_shape(): Result[Void] = {
         };
     };
 
-    let receiver = receive_signal(Signal.User1()).unwrap();
-    #expect(receiver.try_recv(timeout = 10ms).unwrap().is_none(), message = "signal timeout") or return;
-    when receive_signal(Signal.Terminate()) in {
-        .Ok(_) then #expect(false, message = "second active signal receiver was accepted") or return,
-        .Error(_) then {},
+    {
+        let receiver = receive_signal(Signal.User1()).unwrap();
+        #expect(receiver.try_recv(timeout = 10ms).unwrap().is_none(), message = "signal timeout") or return;
+        when receive_signal(Signal.Terminate()) in {
+            .Ok(_) then #expect(false, message = "second active signal receiver was accepted") or return,
+            .Error(_) then {},
+        };
+        match_ok(raise_signal(Signal.User1()), "raise subscribed user signal") or return;
+        #expect(receiver.try_recv(timeout = 0ms).unwrap().unwrap() == Signal.User1(), message = "strict nonblocking signal receive",) or return;
+        match_ok(raise_signal(Signal.User1()), "raise second user signal") or return;
+        #expect(receiver.recv().unwrap() == Signal.User1(), message = "received user signal") or return;
     };
-    match_ok(raise_signal(Signal.User1()), "raise subscribed user signal") or return;
-    #expect(receiver.try_recv(timeout = 0ms).unwrap().unwrap() == Signal.User1(), message = "strict nonblocking signal receive",) or return;
-    match_ok(raise_signal(Signal.User1()), "raise second user signal") or return;
-    #expect(receiver.recv().unwrap() == Signal.User1(), message = "received user signal") or return;
-    receiver.close();
-    receiver.close();
-    when receiver.try_recv(timeout = 1ms) in {
-        .Ok(_) then #expect(false, message = "closed signal receiver still reads") or return,
-        .Error(_) then {},
-    };
-
-    let replacement = receive_signal(Signal.User1()).unwrap();
-    replacement.close();
 
     let cancel_started = AtomicBool.new(false);
     let cancelled = spawn_parallel_task[Bool](
@@ -149,7 +142,6 @@ let unix_shape(): Result[Void] = {
             let receiver = receive_signal(Signal.User1()).unwrap();
             cancel_started.store(true);
             let outcome = receiver.recv();
-            receiver.close();
             return when outcome in {
                 .Error(error) then cancellation_reason_from_error(error) is .Some(.Requested()),
                 .Ok(_) then false,
@@ -204,15 +196,17 @@ let unix_shape(): Result[Void] = {
 };
 
 let windows_shape(): Result[Void] = {
-    let receiver = receive_signals(
-        [Signal.Interrupt(), Signal.Terminate()].to_frozen_list().as_slice(),
-    ).unwrap();
-    #expect(receiver.try_recv(timeout = 10ms).unwrap().is_none(), message = "Windows multi-signal receive timeout",) or return;
-    #expect(receiver.try_recv(timeout = 0ms).unwrap().is_none(), message = "Windows no-block timeout") or return;
-    receiver.close();
-
-    let terminal_receiver = receive_signal(Signal.Terminate()).unwrap();
-    terminal_receiver.close();
+    {
+        let receiver = receive_signals(
+            [Signal.Interrupt(), Signal.Terminate()].to_frozen_list().as_slice(),
+        ).unwrap();
+        #expect(receiver.try_recv(timeout = 10ms).unwrap().is_none(), message = "Windows multi-signal receive timeout",) or return;
+        #expect(receiver.try_recv(timeout = 0ms).unwrap().is_none(), message = "Windows no-block timeout") or return;
+    };
+    {
+        let terminal_receiver = receive_signal(Signal.Terminate()).unwrap();
+        let _ = terminal_receiver;
+    };
 
     // Windows has no Unix signals: raise and any send on an unsupported slot
     // must report Error (the documented contract) -- the platform check runs

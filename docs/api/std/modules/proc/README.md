@@ -1546,7 +1546,7 @@ to_string(self): String
 
 Receive and close the active process signal subscription.
 
-**Related types:** [`SignalReceiver`](../../modules/proc/README.md#type-signalreceiver), [`Result`](../../modules/std/README.md#type-result), [`Signal`](../../modules/proc/README.md#type-signal), [`Duration`](../../modules/std/README.md#type-duration), [`Option`](../../modules/std/README.md#type-option), `Void`
+**Related types:** [`SignalReceiver`](../../modules/proc/README.md#type-signalreceiver), [`Result`](../../modules/std/README.md#type-result), [`Signal`](../../modules/proc/README.md#type-signal), [`Duration`](../../modules/std/README.md#type-duration), [`Option`](../../modules/std/README.md#type-option)
 
 #### Methods
 
@@ -1569,16 +1569,6 @@ try_recv(self, timeout: Duration = 0ms): Result[Option[Signal]]
 ```
 
 **Related types:** [`Duration`](../../modules/std/README.md#type-duration), [`Result`](../../modules/std/README.md#type-result), [`Option`](../../modules/std/README.md#type-option), [`Signal`](../../modules/proc/README.md#type-signal)
-
-##### `close`
-
-Restore prior signal dispositions and release receiver state.
-
-```koral
-close(self): Void
-```
-
-**Related types:** `Void`
 
 ### `given SignalReceiver: Drop { … }`
 

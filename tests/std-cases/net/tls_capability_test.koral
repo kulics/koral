@@ -75,7 +75,7 @@ private let check_tls_api_connection[T: Reader and Writer](
     let _: Option[String] = connection.alpn_protocol();
     let _: FrozenList[TlsCertificate] = connection.peer_certificates();
     let _: Bool = connection.session_reused();
-    let _: Result[Void] = connection.close(timeout = 1ms);
+    let _: Result[Void] = connection.shutdown(timeout = 1ms);
     let _: Result[T] = connection.into_inner(timeout = 1ms);
 };
 
@@ -433,7 +433,6 @@ let https_default_server(t: Test): Result[Void] = {
     #expect(secure_websocket.recv().unwrap().as_text().unwrap() == "secure pong", message = "TLS WebSocket client receive",) or return;
     secure_websocket.close().unwrap();
     websocket_server.wait().unwrap().unwrap();
-    websocket_listener.close().unwrap();
     return pass();
 };
 
@@ -534,7 +533,7 @@ let https_mutual_tls_server(t: Test): Result[Void] = {
     ).expect("initial HTTPS connect");
     #expect(not initial.session_reused(), message = "uncached TLS session is fresh") or return;
     #expect(https_mtls_read_headers_and_body(initial).unwrap().starts_with("HTTP/1.1 200 "), message = "initial HTTPS response",) or return;
-    initial.close(timeout = 2s).expect("close initial HTTPS connection");
+    initial.shutdown(timeout = 2s).expect("shutdown initial HTTPS connection");
 
     let cache = TlsSessionCache.new(max_entries = 2) or let error in {
         if error is concrete: TlsError then {
@@ -559,7 +558,7 @@ let https_mutual_tls_server(t: Test): Result[Void] = {
     ).expect("first cached TLS connect");
     #expect(not first.session_reused(), message = "first TLS session is not resumed") or return;
     #expect(https_mtls_read_headers_and_body(first).unwrap().starts_with("HTTP/1.1 200 "), message = "first HTTPS response",) or return;
-    first.close(timeout = 2s).unwrap();
+    first.shutdown(timeout = 2s).unwrap();
     let second = connector.connect(
         TcpSocket.connect(addr).unwrap(),
         "localhost",
@@ -569,12 +568,12 @@ let https_mutual_tls_server(t: Test): Result[Void] = {
     #expect(https_mtls_read_headers_and_body(second).unwrap().starts_with("HTTP/1.1 200 "), message = "resumed HTTPS response",) or return;
     cache.clear();
     #expect(cache.count() == 0, message = "cache clear during live connection") or return;
-    second.close(timeout = 2s).expect("close resumed HTTPS connection");
+    second.shutdown(timeout = 2s).expect("shutdown resumed HTTPS connection");
     #expect(cache.count() == 0, message = "late activity cannot repopulate cleared cache") or return;
 
     let live_after_cache_drop = https_mtls_connect_with_ephemeral_cache(addr, root, identity);
     #expect(https_mtls_read_headers_and_body(live_after_cache_drop).unwrap().starts_with("HTTP/1.1 200 "), message = "ephemeral cache survives with live connection",) or return;
-    live_after_cache_drop.close(timeout = 2s).expect("close connection retained cache");
+    live_after_cache_drop.shutdown(timeout = 2s).expect("shutdown connection retained cache");
     server.shutdown_with_timeout(5s).expect("shutdown HTTPS server");
     serving.wait().expect("join HTTPS server").expect("serve HTTPS server");
     let _ = stalled_handshake;
@@ -609,6 +608,5 @@ let websocket_client_tls_local(t: Test): Result[Void] = {
         },
     };
     server.wait().unwrap().unwrap();
-    listener.close().unwrap();
     return pass();
 };

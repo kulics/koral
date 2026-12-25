@@ -5688,14 +5688,20 @@ private let build_mir_lifetime_plan(
                 );
                 while scope is .Some(_) then {
                     let scope_id = scope or else MIRScopeID(0);
-                    let retained_scope = when shared_use_scope_opt in {
-                        .Some(shared_use_scope) then shared_use_scope.raw_value == scope_id.raw_value,
-                        .None() then false,
+                    when shared_use_scope_opt in {
+                        .Some(shared_use_scope) then {
+                            if shared_use_scope.raw_value == scope_id.raw_value then {
+                                break;
+                            };
+                            scope = mir_parent_scope(parent_scope_by_scope, scope_id);
+                        },
+                        .None() then {
+                            if local.storage is .Local() then {
+                                break;
+                            };
+                            scope = mir_parent_scope(parent_scope_by_scope, scope_id);
+                        },
                     };
-                    if retained_scope then {
-                        break;
-                    };
-                    scope = mir_parent_scope(parent_scope_by_scope, scope_id);
                 };
                 when scope in {
                     .Some(scope_id) then {

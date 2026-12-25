@@ -452,16 +452,6 @@ Create a listener with bind(), accept connections, and query the bound address.
 
 #### Methods
 
-##### `close`
-
-Close the listener and wake any parked accept operation.
-
-```koral
-close(self): Result[Void]
-```
-
-**Related types:** [`Result`](../../modules/std/README.md#type-result), `Void`
-
 ##### `fd`
 
 Returns the underlying OS socket file descriptor.
@@ -544,7 +534,7 @@ Drop conformance: closes the socket when the connection is dropped.
 
 Connect to a remote address, query the connection's addresses, and manage shutdown and socket options.
 
-**Related types:** [`TcpSocket`](../../modules/net/README.md#type-tcpsocket), [`Result`](../../modules/std/README.md#type-result), `Void`, [`Int`](../../modules/std/README.md#type-int), [`ToSocketAddr`](../../modules/net/README.md#trait-tosocketaddr), `T`, [`Duration`](../../modules/std/README.md#type-duration), [`Option`](../../modules/std/README.md#type-option), [`Bool`](../../modules/std/README.md#type-bool), [`UInt8`](../../modules/std/README.md#type-uint8), [`SocketAddr`](../../modules/net/README.md#type-socketaddr), [`Shutdown`](../../modules/net/README.md#type-shutdown)
+**Related types:** [`TcpSocket`](../../modules/net/README.md#type-tcpsocket), [`Int`](../../modules/std/README.md#type-int), [`ToSocketAddr`](../../modules/net/README.md#trait-tosocketaddr), `T`, [`Result`](../../modules/std/README.md#type-result), [`Duration`](../../modules/std/README.md#type-duration), [`Option`](../../modules/std/README.md#type-option), [`Bool`](../../modules/std/README.md#type-bool), `Void`, [`UInt8`](../../modules/std/README.md#type-uint8), [`SocketAddr`](../../modules/net/README.md#type-socketaddr), [`Shutdown`](../../modules/net/README.md#type-shutdown)
 
 #### Methods
 
@@ -1180,16 +1170,6 @@ Bind a path, set the accept deadline, and accept connections.
 **Related types:** [`UnixSocketListener`](../../modules/net/README.md#type-unixsocketlistener), [`Result`](../../modules/std/README.md#type-result), `Void`, [`Int`](../../modules/std/README.md#type-int), [`ToPath`](../../modules/os/README.md#trait-topath), `T`, [`Option`](../../modules/std/README.md#type-option), [`Duration`](../../modules/std/README.md#type-duration), [`UnixSocket`](../../modules/net/README.md#type-unixsocket)
 
 #### Methods
-
-##### `close`
-
-Close the listener and wake any parked accept operation.
-
-```koral
-close(self): Result[Void]
-```
-
-**Related types:** [`Result`](../../modules/std/README.md#type-result), `Void`
 
 ##### `fd`
 

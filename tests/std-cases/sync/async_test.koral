@@ -127,7 +127,7 @@ let cancellation_reaches_waiting_operations(t: Test): Result[Void] = {
     #expect(timed_running.wait().unwrap()) or return;
     #expect(timed_running.cancellation_reason() is .Some(.DeadlineExceeded())) or return;
     #expect(not timed_running.cancel_after(1ms)) or return;
-    pool.close();
+    pool.shutdown();
     #expect(pool.wait().is_ok()) or return;
 
     let timed_task = spawn_parallel_task(() => sleep(5s));
@@ -345,7 +345,7 @@ let task_pool_behavior_and_races(t: Test): Result[Void] = {
     #expect(wait_for_flag(quick_done, "quick item ran") and not slow_done.load()) or return;
     #expect(quick.wait().is_ok() and slow.wait().is_ok()) or return;
     #expect(slow_done.load()) or return;
-    solo.close();
+    solo.shutdown();
     #expect(solo.wait().is_ok()) or return;
 
     let nested = AtomicInt.new(0);
@@ -375,7 +375,7 @@ let task_pool_behavior_and_races(t: Test): Result[Void] = {
             },
         );
     };
-    pool.close();
+    pool.shutdown();
     when pool.spawn(() => {}) in {
         .Ok(_) then #expect(false, message = "closed pool accepted work") or return,
         .Error(error) then {
@@ -389,7 +389,7 @@ let task_pool_behavior_and_races(t: Test): Result[Void] = {
     };
     #expect(pool.wait().is_ok()) or return;
     #expect(drained.load() == 10) or return;
-    pool.close();
+    pool.shutdown();
     #expect(pool.wait().is_ok()) or return;
 
     let bounded = TaskPool.new_with_config(
@@ -421,7 +421,7 @@ let task_pool_behavior_and_races(t: Test): Result[Void] = {
     let recovered = bounded.try_spawn(() => {}).unwrap();
     #expect(recovered.is_some()) or return;
     #expect(recovered.unwrap().wait().is_ok()) or return;
-    bounded.close();
+    bounded.shutdown();
     #expect(bounded.wait().is_ok()) or return;
 
     let named = TaskPool.new_with_config(
@@ -434,7 +434,7 @@ let task_pool_behavior_and_races(t: Test): Result[Void] = {
         name = "named-item",
     ).unwrap();
     #expect(named_item.wait().is_ok() and named_done.load()) or return;
-    named.close();
+    named.shutdown();
     #expect(named.try_wait(timeout = 2s)) or return;
     #expect(named.wait().is_ok()) or return;
 
@@ -453,7 +453,7 @@ let task_pool_behavior_and_races(t: Test): Result[Void] = {
     while not cancel_started.load() then {
         yield_thread();
     };
-    waiting_pool.close();
+    waiting_pool.shutdown();
     let pool_wait = spawn_parallel_task(
         () => {
             when waiting_pool.wait() in {
@@ -475,7 +475,7 @@ let task_pool_behavior_and_races(t: Test): Result[Void] = {
 
     let timed_pool = TaskPool.new(1);
     let timed_work = timed_pool.spawn(() => sleep(180ms)).unwrap();
-    timed_pool.close();
+    timed_pool.shutdown();
     #expect(not timed_pool.try_wait()) or return;
     #expect(not timed_pool.try_wait(timeout = 20ms)) or return;
     #expect(timed_pool.try_wait(timeout = 3s)) or return;
@@ -483,7 +483,7 @@ let task_pool_behavior_and_races(t: Test): Result[Void] = {
 
     let contended_pool = TaskPool.new(1);
     let contended_item = contended_pool.spawn(() => sleep(600ms)).unwrap();
-    contended_pool.close();
+    contended_pool.shutdown();
     let blocking_wait = spawn_parallel_task(() => contended_pool.wait());
     let _ = sleep(30ms);
     let probe_started = MonoTime.now();
@@ -531,7 +531,7 @@ let task_pool_behavior_and_races(t: Test): Result[Void] = {
                         if race_pool.spawn(() => completed.fetch_add(1)).is_ok() then {
                             accepted.fetch_add(1);
                         };
-                        race_pool.close();
+                        race_pool.shutdown();
                     };
                 },
             ),
@@ -545,7 +545,7 @@ let task_pool_behavior_and_races(t: Test): Result[Void] = {
         start_gate.release();
     };
     let _ = sleep(20ms);
-    race_pool.close();
+    race_pool.shutdown();
     race_release.store(true);
     #expect(race_holder.wait().is_ok() and race_queued.wait().is_ok()) or return;
     for contender in contenders then {
@@ -579,7 +579,7 @@ let task_pool_behavior_and_races(t: Test): Result[Void] = {
     let tiny_done = AtomicBool.new(false);
     let tiny_item = tiny.spawn(() => tiny_done.store(true)).unwrap();
     #expect(tiny_item.wait().is_ok() and tiny_done.load()) or return;
-    tiny.close();
+    tiny.shutdown();
     #expect(tiny.wait().is_ok()) or return;
     return pass();
 };

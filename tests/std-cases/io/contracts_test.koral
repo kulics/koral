@@ -434,7 +434,7 @@ let buffered_into_inner_contract(t: Test): Result[Void] = {
     let source = ByteBuffer.from_string("abcdef");
     let reader = BufReader[ByteBuffer].new(source);
     #expect(reader.read_byte().unwrap().unwrap() == 'a') or return;
-    let reader_inner = reader.into_inner();
+    let reader_inner = reader.into_inner() or return;
     #expect(reader_inner.count() == 6) or return;
     return pass();
 };
@@ -525,39 +525,34 @@ let bufreader_peek_capacity_panic(t: Test): Result[Void] = {
 #test(timeout = 10s)
 let pipe_and_multi_stream_contract(t: Test): Result[Void] = {
     let _ = t;
-    let pipe = make_pipe();
-    let pipe_writer = pipe.first;
-    let pipe_reader = pipe.second;
-    #expect(pipe_writer.write(from = "hello".as_bytes()).unwrap() == 5) or return;
+    let pipe_reader = {
+        let (pipe_writer, pipe_reader) = make_pipe();
+        #expect(pipe_writer.write(from = "hello".as_bytes()).unwrap() == 5) or return;
+        let first = make_bytes(3);
+        #expect(pipe_reader.read(into = first).unwrap() == 3) or return;
+        #expect(first[0] == 104) or return;
+        let rest = make_bytes(8);
+        let rest_count = pipe_reader.read(into = rest).unwrap();
+        #expect(rest_count == 2 and rest[0] == 108 and rest[1] == 111) or return;
+        pipe_reader
+    };
     let first = make_bytes(3);
-    #expect(pipe_reader.read(into = first).unwrap() == 3) or return;
-    #expect(first[0] == 104) or return;
-    let rest = make_bytes(8);
-    let rest_count = pipe_reader.read(into = rest).unwrap();
-    #expect(rest_count == 2 and rest[0] == 108 and rest[1] == 111) or return;
-    pipe_writer.close();
-    pipe_writer.close();
     #expect(pipe_reader.read(into = first).unwrap() == 0) or return;
 
-    let dead = make_pipe();
-    dead.second.close();
-    #expect(dead.first.write(from = "x".as_bytes()).is_error()) or return;
-
-    let blocking = make_pipe();
-    let blocking_writer = blocking.first;
-    let blocking_reader = blocking.second;
-    let task = spawn_parallel_task(
-        () => {
-            let _ = sleep(100ms);
-            let _ = blocking_writer.write(from = "xy".as_bytes());
-            blocking_writer.close();
-        },
-    );
+    let blocking_reader = {
+        let (blocking_writer, blocking_reader) = make_pipe();
+        let _ = spawn_parallel_task(
+            () => {
+                let _ = sleep(100ms);
+                let _ = blocking_writer.write(from = "xy".as_bytes());
+            },
+        );
+        blocking_reader
+    };
     let blocked = make_bytes(4);
     #expect(blocking_reader.read(into = blocked).unwrap() == 2) or return;
     #expect(blocked[0] == 120 and blocked[1] == 121) or return;
     #expect(blocking_reader.read(into = blocked).unwrap() == 0) or return;
-    task.wait() or return;
 
     let first_sink = ByteBuffer.new();
     let second_sink = ByteBuffer.new();

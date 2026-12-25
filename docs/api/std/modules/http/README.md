@@ -578,16 +578,6 @@ replay(self): Result[HttpBody]
 
 **Related types:** [`Result`](../../modules/std/README.md#type-result), [`HttpBody`](../../modules/http/README.md#type-httpbody)
 
-##### `close`
-
-Close the body; an unconsumed response connection is discarded.
-
-```koral
-close(self): Void
-```
-
-**Related types:** `Void`
-
 ### `given HttpBody: Reader { … }`
 
 - **Target:** [`HttpBody`](../../modules/http/README.md#type-httpbody)

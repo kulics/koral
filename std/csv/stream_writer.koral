@@ -196,6 +196,9 @@ given[W: Writer] CsvWriter[W] {
 
     /// Finish the stream and return the wrapped Writer.
     public into_inner(self): Result[W] = {
+        if self.inner.is_none() then {
+            return Result[W].Error("CsvWriter: inner already taken");
+        };
         self.finish() or return;
         let inner = self.inner_ref();
         self.inner = Option[W].None();
@@ -211,9 +214,7 @@ given[W: Writer] CsvWriter[W]: Drop {
         if self.failure.is_none() and not self.finished and self.inner.is_some() then {
             when self.inner_ref().flush() in {
                 .Ok(_) then {},
-                .Error(error) then panic(
-                    "CsvWriter dropped with unflushed data: \(error.message())",
-                ),
+                .Error(_) then {},
             };
         };
     };

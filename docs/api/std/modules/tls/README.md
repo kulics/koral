@@ -580,12 +580,12 @@ Inspect, close, and transfer a connected TLS connection.
 
 #### Methods
 
-##### `close`
+##### `shutdown`
 
 Gracefully send TLS `close_notify` before the timeout expires.
 
 ```koral
-close(self, timeout: Duration =): Result[Void]
+shutdown(self, timeout: Duration =): Result[Void]
 ```
 
 **Related types:** [`Duration`](../../modules/std/README.md#type-duration), [`Result`](../../modules/std/README.md#type-result), `Void`

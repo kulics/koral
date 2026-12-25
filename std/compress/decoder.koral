@@ -1429,10 +1429,13 @@ given[R: Reader] DeflateReaderState[R] {
         return Result[Int].Ok(0);
     };
 
-    protected release(self): R = {
+    protected release(self): Result[R] = {
+        if self.inner.is_none() then {
+            return Result[R].Error("compress decoder: inner already taken");
+        };
         let inner = self.inner_ref();
         self.inner = Option[R].None();
-        return inner;
+        return Result[R].Ok(inner);
     };
 
     protected handoff_parts(self): Result[Pair[R, []UInt8]] = {
@@ -1473,7 +1476,8 @@ given[R: Reader] DeflateReaderState[R] {
         self.input_start = 0;
         self.input_end = 0;
         let remaining = remaining_storage.into_slice()[input_start..<input_end];
-        let parts = Pair[R, []UInt8](self.release(), remaining);
+        let inner = self.release() or return;
+        let parts = Pair[R, []UInt8](inner, remaining);
         return Result[Pair[R, []UInt8]].Ok(parts);
     };
 };
@@ -1525,7 +1529,8 @@ given[R: Reader] GzipDecoder[R] {
     /// On any decoding failure, return the error and leave the reader owned.
     public into_inner(self): Result[R] = {
         self.finish() or return;
-        return Result[R].Ok(self.decoder.release());
+        let inner = self.decoder.release() or return;
+        return Result[R].Ok(inner);
     };
 
     /// Validate the stream through its trailer, then return the wrapped reader
@@ -1594,7 +1599,8 @@ given[R: Reader] ZlibDecoder[R] {
     /// On any decoding failure, return the error and leave the reader owned.
     public into_inner(self): Result[R] = {
         self.finish() or return;
-        return Result[R].Ok(self.decoder.release());
+        let inner = self.decoder.release() or return;
+        return Result[R].Ok(inner);
     };
 
     /// Validate the stream through its trailer, then return the wrapped reader
@@ -1657,7 +1663,8 @@ given[R: Reader] DeflateDecoder[R] {
     /// Validate the stream and detach the wrapped reader.
     public into_inner(self): Result[R] = {
         self.finish() or return;
-        return Result[R].Ok(self.decoder.release());
+        let inner = self.decoder.release() or return;
+        return Result[R].Ok(inner);
     };
 
     /// Validate and return the wrapped reader plus owned read-ahead bytes.

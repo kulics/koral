@@ -1007,7 +1007,6 @@ let socket_option_encoding(t: Test): Result[Void] = {
 let socket_read_timeout(t: Test): Result[Void] = {
     let _ = t;
     let listener = TcpSocketListener.bind("127.0.0.1:0").expect("bind");
-    t.cleanup(() => listener.close());
     let server_addr = listener.local_addr().expect("addr");
     let server = spawn_parallel_task(
         () => {
@@ -1044,7 +1043,6 @@ let tcp_public_contract(t: Test): Result[Void] = {
     // 1. TCP echo: bind → connect → accept → write → read → shutdown
     // ========================================================================
     let listener = TcpSocketListener.bind("127.0.0.1:0").expect("tcp_echo bind listener");
-    t.cleanup(() => listener.close());
     let server_addr = listener.local_addr().expect("tcp_echo listener local_addr");
 
     let echo_done = AtomicBool.new(false);
@@ -1084,7 +1082,6 @@ let tcp_public_contract(t: Test): Result[Void] = {
     // 2. local_addr / peer_addr
     // ========================================================================
     let listener2 = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => listener2.close());
     let addr2 = listener2.local_addr().unwrap();
     #expect(addr2.is_ipv4(), message = "listener addr is ipv4") or return;
     #expect(addr2.ip().to_string() == "127.0.0.1", message = "listener ip") or return;
@@ -1108,7 +1105,6 @@ let tcp_public_contract(t: Test): Result[Void] = {
     // 3. TCP_NODELAY set/get roundtrip
     // ========================================================================
     let listener3 = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => listener3.close());
     let addr3 = listener3.local_addr().unwrap();
 
     let server_thread3 = spawn_parallel_task(
@@ -1132,7 +1128,6 @@ let tcp_public_contract(t: Test): Result[Void] = {
     // 4. Timeout set/get roundtrip
     // ========================================================================
     let listener4 = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => listener4.close());
     let addr4 = listener4.local_addr().unwrap();
 
     let server_thread4 = spawn_parallel_task(
@@ -1171,10 +1166,10 @@ let tcp_public_contract(t: Test): Result[Void] = {
     // ========================================================================
     // 5. Connect to non-existent address returns Error
     // ========================================================================
-    let refused_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => refused_listener.close());
-    let refused_addr = refused_listener.local_addr().unwrap();
-    refused_listener.close().unwrap();
+    let refused_addr = {
+        let refused_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+        refused_listener.local_addr().unwrap()
+    };
     let bad = TcpSocket.connect(refused_addr.to_string());
     #expect(is_err_tcp(bad), message = "connect to released ephemeral port should fail") or return;
     when bad in {
@@ -1194,7 +1189,6 @@ let tcp_public_contract(t: Test): Result[Void] = {
     // 6. Peer close → read returns Ok(0) (EOF)
     // ========================================================================
     let listener6 = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => listener6.close());
     let addr6 = listener6.local_addr().unwrap();
 
     let server_thread6 = spawn_parallel_task(
@@ -1229,7 +1223,6 @@ let dial_and_accept_timeouts(t: Test): Result[Void] = {
     // happen within the timeout; Error = definite failure (refused, bad addr).
     // ========================================================================
     let listener = TcpSocketListener.bind("127.0.0.1:0").expect("bind listener");
-    t.cleanup(() => listener.close());
     let server_addr = listener.local_addr().expect("listener local_addr");
 
     let server_thread = spawn_parallel_task(
@@ -1246,9 +1239,10 @@ let dial_and_accept_timeouts(t: Test): Result[Void] = {
     let _ = server_thread.wait();
 
     // A released ephemeral port is a definite failure (Error), not a timeout.
-    let refused_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    let refused_addr = refused_listener.local_addr().unwrap();
-    refused_listener.close().unwrap();
+    let refused_addr = {
+        let refused_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
+        refused_listener.local_addr().unwrap()
+    };
     when TcpSocket.try_connect(refused_addr.to_string(), timeout = 5s) in {
         .Ok(_) then #expect(false, message = "refused connect must be an error") or return,
         .Error(e) then #expect(not is_timeout_error(e), message = "refused connect is not a timeout") or return,
@@ -1267,7 +1261,6 @@ let dial_and_accept_timeouts(t: Test): Result[Void] = {
     // a client arriving within the deadline is accepted.
     // ========================================================================
     let listener2 = TcpSocketListener.bind("127.0.0.1:0").expect("bind listener2");
-    t.cleanup(() => listener2.close());
     #expect(listener2.accept_timeout().is_none(), message = "accept timeout starts unset") or return;
 
     listener2.set_accept_timeout(Option[Duration].Some(100ms)).expect(
@@ -1472,7 +1465,6 @@ let zone_classification_and_keepalive(t: Test): Result[Void] = {
     // keepalive 四对（配置面 get/set 成对）
     // ========================================================================
     let listener = TcpSocketListener.bind("127.0.0.1:0").expect("bind");
-    t.cleanup(() => listener.close());
     let server_addr = listener.local_addr().expect("addr");
     let st = spawn_parallel_task(() => {
         let _ = listener.accept();
@@ -1721,7 +1713,6 @@ let http_server_cancellation_drains_requests(t: Test): Result[Void] = {
 let http_client_protocol_local(t: Test): Result[Void] = {
     let _ = t;
     let listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => listener.close());
     let addr = listener.local_addr().unwrap();
     let server = spawn_parallel_task(
         (): Result[Void] => {
@@ -1761,7 +1752,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     let _ = server.wait().flatten() or return;
 
     let malformed_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => malformed_listener.close());
     let malformed_addr = malformed_listener.local_addr().unwrap();
     let malformed_server = spawn_parallel_task(
         () => {
@@ -1784,7 +1774,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     malformed_server.wait().unwrap();
 
     let short_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => short_listener.close());
     let short_addr = short_listener.local_addr().unwrap();
     let short_server = spawn_parallel_task(
         () => {
@@ -1808,7 +1797,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     short_server.wait().unwrap();
 
     let chunk_error_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => chunk_error_listener.close());
     let chunk_error_addr = chunk_error_listener.local_addr().unwrap();
     let chunk_error_server = spawn_parallel_task(
         () => {
@@ -1831,7 +1819,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     chunk_error_server.wait().unwrap();
 
     let missing_body_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => missing_body_listener.close());
     let missing_body_addr = missing_body_listener.local_addr().unwrap();
     let missing_body_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -1851,7 +1838,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     let _ = missing_body_server.wait().flatten() or return;
 
     let obs_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => obs_listener.close());
     let obs_addr = obs_listener.local_addr().unwrap();
     let obs_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -1881,7 +1867,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     let _ = obs_server.wait().flatten() or return;
 
     let limited_body_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => limited_body_listener.close());
     let limited_body_addr = limited_body_listener.local_addr().unwrap();
     let limited_body_server = spawn_parallel_task(
         () => {
@@ -1912,7 +1897,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     limited_body_server.wait().unwrap();
 
     let no_body_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => no_body_listener.close());
     let no_body_addr = no_body_listener.local_addr().unwrap();
     let no_body_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -1969,7 +1953,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     let _ = no_body_server.wait().flatten() or return;
 
     let trailer_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => trailer_listener.close());
     let trailer_addr = trailer_listener.local_addr().unwrap();
     let trailer_server = spawn_parallel_task(
         () => {
@@ -2000,7 +1983,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     trailer_server.wait().unwrap();
 
     let request_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => request_listener.close());
     let request_addr = request_listener.local_addr().unwrap();
     let request_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -2053,7 +2035,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     let _ = request_server.wait().flatten() or return;
 
     let deadline_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => deadline_listener.close());
     let deadline_addr = deadline_listener.local_addr().unwrap();
     let deadline_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -2076,7 +2057,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
     let _ = deadline_server.wait().flatten() or return;
 
     let ownership_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => ownership_listener.close());
     let ownership_addr = ownership_listener.local_addr().unwrap();
     let ownership_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -2120,7 +2100,6 @@ let http_client_protocol_local(t: Test): Result[Void] = {
 let http_client_policy_local(t: Test): Result[Void] = {
     let _ = t;
     let replay_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => replay_listener.close());
     let replay_addr = replay_listener.local_addr().unwrap();
     let replay_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -2162,11 +2141,9 @@ let http_client_policy_local(t: Test): Result[Void] = {
     let replay_response = replay_client.send_with_timeout(replay_request, timeout = 3s).unwrap(
     );
     #expect(replay_response.status().code() == UInt16(200), message = "307 final status") or return;
-    replay_response.body().close();
     let _ = replay_server.wait().flatten() or return;
 
     let loop_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => loop_listener.close());
     let loop_addr = loop_listener.local_addr().unwrap();
     let loop_server = spawn_parallel_task(
         () => {
@@ -2197,10 +2174,8 @@ let http_client_policy_local(t: Test): Result[Void] = {
     loop_server.wait().unwrap();
 
     let cross_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => cross_listener.close());
     let cross_addr = cross_listener.local_addr().unwrap();
     let target_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => target_listener.close());
     let target_addr = target_listener.local_addr().unwrap();
     let cross_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -2242,12 +2217,10 @@ let http_client_policy_local(t: Test): Result[Void] = {
         ),
     ).send_with_timeout(cross_request, timeout = 3s).unwrap();
     #expect(cross_response.status().code() == UInt16(200), message = "cross-origin redirect status") or return;
-    cross_response.body().close();
     let _ = cross_server.wait().flatten() or return;
     let _ = target_server.wait().flatten() or return;
 
     let cookie_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => cookie_listener.close());
     let cookie_addr = cookie_listener.local_addr().unwrap();
     let cookie_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -2277,14 +2250,12 @@ let http_client_policy_local(t: Test): Result[Void] = {
         Url.parse("http://" + cookie_addr.to_string() + "/first").unwrap(),
         timeout = 3s,
     ).unwrap();
-    cookie_response.body().close();
     let _ = cookie_server.wait().flatten() or return;
     #expect(jar.cookie_header(
             Url.parse("http://" + cookie_addr.to_string() + "/outside").unwrap(),
         ).unwrap() == "a=one", message = "jar cookie header") or return;
 
     let proxy_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => proxy_listener.close());
     let proxy_addr = proxy_listener.local_addr().unwrap();
     let proxy_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -2311,11 +2282,9 @@ let http_client_policy_local(t: Test): Result[Void] = {
         Url.parse("http://example.test/absolute").unwrap(),
         timeout = 3s,
     ).unwrap();
-    proxy_response.body().close();
     let _ = proxy_server.wait().flatten() or return;
 
     let tunnel_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => tunnel_listener.close());
     let tunnel_addr = tunnel_listener.local_addr().unwrap();
     let tunnel_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -2357,7 +2326,6 @@ let http_response_decompression_local(t: Test): Result[Void] = {
     #expect(HttpContentEncoding.parse("GZIP").unwrap().to_string() == "gzip", message = "HTTP Content-Encoding parse and render") or return;
     #expect(HttpContentEncoding.parse("x-gzip").is_error(), message = "encoding aliases rejected") or return;
     let listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => listener.close());
     let address = listener.local_addr().unwrap();
     let server = spawn_parallel_task(
         (): Result[Void] => {
@@ -2803,7 +2771,6 @@ let websocket_value_api(t: Test): Result[Void] = {
 let websocket_client_protocol_local(t: Test): Result[Void] = {
     let _ = t;
     let listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => listener.close());
     let address = listener.local_addr().unwrap();
     let server = spawn_parallel_task(
         (): Result[Void] => {
@@ -2884,7 +2851,6 @@ let websocket_client_protocol_local(t: Test): Result[Void] = {
     let _ = server.wait().flatten() or return;
 
     let invalid_listener = TcpSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => invalid_listener.close());
     let invalid_address = invalid_listener.local_addr().unwrap();
     let invalid_server = spawn_parallel_task(
         (): Result[Void] => {
@@ -2948,7 +2914,6 @@ let websocket_listener_local(t: Test): Result[Void] = {
             },
         ),
     ).unwrap();
-    t.cleanup(() => listener.close());
     #expect(not listener.is_tls(), message = "plain listener type") or return;
     #expect(listener.config().handshake_timeout() == 2s, message = "listener config accessor") or return;
     listener.set_accept_timeout(Option[Duration].Some(100ms)).unwrap();
@@ -2991,23 +2956,18 @@ let websocket_listener_local(t: Test): Result[Void] = {
     client.close().unwrap();
     let _ = server.wait().flatten() or return;
     #expect(handshake_checked.load(), message = "configured handshake check ran") or return;
-    listener.close().unwrap();
-    listener.close().unwrap();
 
     let idle_listener = WebSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => idle_listener.close());
     idle_listener.set_accept_timeout(Option[Duration].Some(10ms)).unwrap();
     when idle_listener.accept() in {
         .Ok(_) then #expect(false, message = "idle accept unexpectedly succeeded") or return,
         .Error(error) then #expect(error is IoError, message = "accept timeout preserves I/O error") or return,
     };
-    idle_listener.close().unwrap();
 
     let stalled_listener = WebSocketListener.bind_with_config(
         "127.0.0.1:0",
         WebSocketServerConfig.new().with_handshake_timeout(20ms),
     ).unwrap();
-    t.cleanup(() => stalled_listener.close());
     let stalled_addr = stalled_listener.local_addr().unwrap();
     let stalled_accept = spawn_parallel_task(
         () => when stalled_listener.accept() in {
@@ -3021,7 +2981,6 @@ let websocket_listener_local(t: Test): Result[Void] = {
     );
     let stalled_client = TcpSocket.connect(stalled_addr).unwrap();
     #expect(stalled_accept.wait().unwrap(), message = "stalled WebSocket handshake times out") or return;
-    stalled_listener.close().unwrap();
     stalled_client.shutdown(Shutdown.Both()).unwrap();
     return pass();
 };
@@ -3030,7 +2989,6 @@ let websocket_listener_local(t: Test): Result[Void] = {
 let websocket_listener_rejects_invalid_handshakes(t: Test): Result[Void] = {
     let _ = t;
     let bad_listener = WebSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => bad_listener.close());
     let bad_addr = bad_listener.local_addr().unwrap();
     let bad_request = "POST /bad HTTP/1.1\r\nHost: " + bad_addr.to_string()
         + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
@@ -3038,13 +2996,11 @@ let websocket_listener_rejects_invalid_handshakes(t: Test): Result[Void] = {
     let bad_response = reject_websocket_handshake(bad_listener, bad_request) or return;
     #expect(bad_response.starts_with("HTTP/1.1 400 Bad Request\r\n"), message = "400 for malformed handshake") or return;
     #expect(bad_response.contains("\r\nConnection: close\r\n"), message = "400 closes connection") or return;
-    bad_listener.close().unwrap();
 
     let version_listener = WebSocketListener.bind_with_config(
         "127.0.0.1:0",
         WebSocketServerConfig.new().with_origin_policy(WebSocketOriginPolicy.any_origin()),
     ).unwrap();
-    t.cleanup(() => version_listener.close());
     let version_addr = version_listener.local_addr().unwrap();
     let version_request = "GET /version HTTP/1.1\r\nHost: " + version_addr.to_string()
         + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 12\r\n"
@@ -3055,10 +3011,8 @@ let websocket_listener_rejects_invalid_handshakes(t: Test): Result[Void] = {
     ) or return;
     #expect(version_response.starts_with("HTTP/1.1 426 Upgrade Required\r\n"), message = "426 for unsupported version") or return;
     #expect(version_response.contains("\r\nSec-WebSocket-Version: 13\r\n"), message = "426 advertises supported version") or return;
-    version_listener.close().unwrap();
 
     let origin_listener = WebSocketListener.bind("127.0.0.1:0").unwrap();
-    t.cleanup(() => origin_listener.close());
     let origin_addr = origin_listener.local_addr().unwrap();
     let origin_request = "GET /origin HTTP/1.1\r\nHost: " + origin_addr.to_string()
         + "\r\nOrigin: http://other.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
@@ -3068,7 +3022,6 @@ let websocket_listener_rejects_invalid_handshakes(t: Test): Result[Void] = {
         origin_request,
     ) or return;
     #expect(origin_response.starts_with("HTTP/1.1 403 Forbidden\r\n"), message = "403 for denied origin") or return;
-    origin_listener.close().unwrap();
 
     let checked_listener = WebSocketListener.bind_with_config(
         "127.0.0.1:0",
@@ -3076,7 +3029,6 @@ let websocket_listener_rejects_invalid_handshakes(t: Test): Result[Void] = {
             WebSocketOriginPolicy.any_origin(),
         ).with_handshake_check((_) => false),
     ).unwrap();
-    t.cleanup(() => checked_listener.close());
     let checked_addr = checked_listener.local_addr().unwrap();
     let checked_request = "GET /check HTTP/1.1\r\nHost: " + checked_addr.to_string()
         + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
@@ -3086,7 +3038,6 @@ let websocket_listener_rejects_invalid_handshakes(t: Test): Result[Void] = {
         checked_request,
     ) or return;
     #expect(checked_response.starts_with("HTTP/1.1 403 Forbidden\r\n"), message = "403 for additional check") or return;
-    checked_listener.close().unwrap();
 
     let allow_listener = WebSocketListener.bind_with_config(
         "127.0.0.1:0",
@@ -3096,7 +3047,6 @@ let websocket_listener_rejects_invalid_handshakes(t: Test): Result[Void] = {
             ).unwrap(),
         ),
     ).unwrap();
-    t.cleanup(() => allow_listener.close());
     let allow_addr = allow_listener.local_addr().unwrap();
     let allow_server = spawn_parallel_task(
         (): Result[String] => {
@@ -3117,6 +3067,5 @@ let websocket_listener_rejects_invalid_handshakes(t: Test): Result[Void] = {
         allow_server.wait().unwrap().unwrap() == "http://allowed.example",
         message = "allow-list accepts configured origin",
     ) or return;
-    allow_listener.close().unwrap();
     return pass();
 };
