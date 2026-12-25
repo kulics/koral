@@ -3,6 +3,7 @@ using "koralc/frontend" { ... };
 using "koralc/semantic" { ... };
 using "koralc/mono" { ... };
 using "koralc/mir" { ... };
+using "std/os" { env };
 // codegen.koral - CodeGen 核心类型与初始化
 //
 // 定义 CodeGen 类型及其核心状态，提供构造函数、C 标识符映射构建、
@@ -51,6 +52,11 @@ public #let compiler_runtime_abi_version: Int = 9;
 public #let generated_c_function_tu_count: Int = 8;
 public #let generated_c_multi_tu_threshold: Int = 1_000_000;
 
+private let codegen_function_profile_enabled(): Bool = {
+    return if env("KORAL_PROFILE_PHASES") is .Some(value) then value == "1" or value == "true" or value == "TRUE"
+    else false;
+};
+
 public type mutable CodeGen(
     // 输入
     program: MIRProgram,
@@ -62,12 +68,17 @@ public type mutable CodeGen(
     protected mutable direct_generated_tu_buffers: Option[Dict[String, CodegenBuffer]],
 
     // 代码生成状态
-    protected mutable indent: StringBuilder,
+    protected mutable indent: String,
     protected mutable temp_var_counter: Int,
+    protected mutable temp_name_cache: List[String],
 
     // 用户 main 函数
     protected mutable user_main_function_name: Option[String],
     protected mutable user_main_return_type: Option[Type],
+    protected mutable mir_function_profile_enabled: Bool,
+    protected mutable mir_function_render_count: Int,
+    protected mutable mir_function_plan_duration_ns: Int,
+    protected mutable mir_function_emit_duration_ns: Int,
 
     // Vtable 追踪
     protected mutable generated_vtable_instances: Set[String],
@@ -90,6 +101,7 @@ public type mutable CodeGen(
 
     // 预热后的 callable 名缓存，降低 MIR emit 热路径中的方法名拼接成本
     protected mutable callable_c_name_cache: Dict[UInt, String],
+    protected mutable c_identifier_by_def_id_cache: Dict[UInt, String],
 
     // 预热后的方法 owner 类型缓存，降低 callable_c_name/current-owner 热路径中的全局扫描成本
     protected mutable method_owner_type_cache: Dict[UInt, Type],
@@ -205,13 +217,20 @@ given CodeGen {
             // direct_generated_tu_buffers
             Option[Dict[String, CodegenBuffer]].None(),
             // indent
-            StringBuilder.new(),
+            "",
             // temp_var_counter
             0,
+            // temp_name_cache
+            List[String].new(),
             // user_main_function_name
             Option[String].None(),
             // user_main_return_type
             Option[Type].None(),
+            // mir function profile
+            codegen_function_profile_enabled(),
+            0,
+            0,
+            0,
             // generated_vtable_instances
             Set[String].new(),
             // current_function_owner_type
@@ -231,6 +250,8 @@ given CodeGen {
             // managed_nominal_layout_cache
             Dict[Type, Bool].new(),
             // callable_c_name_cache
+            Dict[UInt, String].new(),
+            // c_identifier_by_def_id_cache
             Dict[UInt, String].new(),
             // method_owner_type_cache
             Dict[UInt, Type].new(),
@@ -2511,7 +2532,7 @@ given CodeGen {
     };
 
     /// 获取 Symbol 的 C 标识符（用于声明）
-    public c_identifier_for_symbol_value(self, symbol: Symbol): String = {
+    c_identifier_for_symbol_value_uncached(self, symbol: Symbol): String = {
         if self.is_foreign_function_def_id(symbol.def_id) then {
             return self.context.get_cname(symbol.def_id) or else self.context.symbol_name(symbol);
         };
@@ -2558,6 +2579,20 @@ given CodeGen {
             else self.sanitize_codegen_identifier(symbol_name);
             c_name
         };
+    };
+
+    public c_identifier_for_symbol_value(self, symbol: Symbol): String = {
+        when self.c_identifier_by_def_id_cache.get(symbol.def_id.id) in {
+            .Some(cached) then {
+                return cached;
+            },
+            .None() then {},
+        };
+        let result = self.c_identifier_for_symbol_value_uncached(symbol);
+        if symbol.def_id.is_valid() then {
+            self.c_identifier_by_def_id_cache.insert(symbol.def_id.id, result);
+        };
+        return result;
     };
 
     public c_identifier_for_symbol(self, symbol: Symbol): String = {
@@ -2961,10 +2996,15 @@ given CodeGen {
     /// 生成下一个临时变量名（格式：`_t{N}`）
     public next_temp(self): String = {
         self.temp_var_counter += 1;
-        let mutable name = StringBuilder.new();
-        name.push_string("_t");
-        name.push_string(self.temp_var_counter.to_string());
-        return name.to_string();
+        let index = self.temp_var_counter - 1;
+        when self.temp_name_cache.get(index) in {
+            .Some(name) then return name,
+            .None() then {
+                let name = "_t\(self.temp_var_counter.to_string())";
+                self.temp_name_cache.push(name);
+                return name;
+            },
+        };
     };
 
     /// 生成临时变量并在 buffer 中声明（格式：`{c_type} _t{N};`）
@@ -2976,7 +3016,7 @@ given CodeGen {
         self.buffer.push_rune(' ');
         self.buffer.push_string(name);
         self.buffer.push_string(";\n");
-        return name.to_string();
+        return name;
     };
 
     /// 生成临时变量并在 buffer 中声明并初始化（格式：`{c_type} _t{N} = {init_expr};`）
@@ -2990,7 +3030,7 @@ given CodeGen {
         self.buffer.push_string(" = ");
         self.buffer.push_string(init_expr);
         self.buffer.push_string(";\n");
-        return name.to_string();
+        return name;
     };
 
     public next_temp_with_call_1(
@@ -3009,7 +3049,7 @@ given CodeGen {
         self.buffer.push_rune('(');
         self.buffer.push_string(arg);
         self.buffer.push_string(");\n");
-        return name.to_string();
+        return name;
     };
 
     public next_temp_with_call_0(self, c_type: String, func_name: String): String = {
@@ -3021,7 +3061,7 @@ given CodeGen {
         self.buffer.push_string(" = ");
         self.buffer.push_string(func_name);
         self.buffer.push_string("();\n");
-        return name.to_string();
+        return name;
     };
 
     /// The raw panic location of a span: `"file:line:col"`, empty when the
@@ -3063,7 +3103,7 @@ given CodeGen {
         self.buffer.push_string(", ");
         self.buffer.push_string(second_arg);
         self.buffer.push_string(");\n");
-        return name.to_string();
+        return name;
     };
 
     /// A checked operation's call: like `next_temp_with_call_2` with the
@@ -3091,7 +3131,7 @@ given CodeGen {
         self.buffer.push_string(", ");
         self.buffer.push_string(self.panic_loc_literal_str(loc));
         self.buffer.push_string(");\n");
-        return name.to_string();
+        return name;
     };
 
     /// Quote a raw `file:line:col` as a C string literal.
@@ -3140,7 +3180,7 @@ given CodeGen {
         self.buffer.push_rune('(');
         self.push_joined_strings(arguments, ", ");
         self.buffer.push_string(");\n");
-        return name.to_string();
+        return name;
     };
 
     public next_temp_with_braced_values(
@@ -3156,7 +3196,7 @@ given CodeGen {
         self.buffer.push_string(" = {");
         self.push_joined_strings(values, ", ");
         self.buffer.push_string("};\n");
-        return name.to_string();
+        return name;
     };
 
     public next_temp_with_infix_init(
@@ -3178,7 +3218,7 @@ given CodeGen {
         self.buffer.push_rune(' ');
         self.buffer.push_string(right);
         self.buffer.push_string(";\n");
-        return name.to_string();
+        return name;
     };
 
     public next_temp_with_prefixed_value(
@@ -3196,24 +3236,24 @@ given CodeGen {
         self.buffer.push_string(prefix);
         self.buffer.push_string(value);
         self.buffer.push_string(";\n");
-        return name.to_string();
+        return name;
     };
 
     // ── 缓冲区操作 ────────────────────────────────────────────────────────────
 
     /// 向 buffer 追加当前缩进
     public add_indent(self): Void = {
-        self.buffer.push_string(self.indent.to_string());
+        self.buffer.push_string(self.indent);
     };
 
     /// 向 buffer 追加当前缩进与文本，适合频繁的一行输出场景
     public push_indented_string(self, text: String): Void = {
-        self.buffer.push_string(self.indent.to_string());
+        self.buffer.push_string(self.indent);
         self.buffer.push_string(text);
     };
 
     public push_indented_decl(self, c_type: String, name: String): Void = {
-        self.buffer.push_string(self.indent.to_string());
+        self.buffer.push_string(self.indent);
         self.buffer.push_string(c_type);
         self.buffer.push_rune(' ');
         self.buffer.push_string(name);
@@ -3221,7 +3261,7 @@ given CodeGen {
     };
 
     public push_indented_assignment(self, dest: String, source: String): Void = {
-        self.buffer.push_string(self.indent.to_string());
+        self.buffer.push_string(self.indent);
         self.buffer.push_string(dest);
         self.buffer.push_string(" = ");
         self.buffer.push_string(source);
@@ -3234,7 +3274,7 @@ given CodeGen {
         member: String,
         source: String,
     ): Void = {
-        self.buffer.push_string(self.indent.to_string());
+        self.buffer.push_string(self.indent);
         self.buffer.push_string(base);
         self.buffer.push_rune('.');
         self.buffer.push_string(member);
@@ -3249,7 +3289,7 @@ given CodeGen {
         field: String,
         source: String,
     ): Void = {
-        self.buffer.push_string(self.indent.to_string());
+        self.buffer.push_string(self.indent);
         self.buffer.push_string("__koral_control_of(");
         self.buffer.push_string(ref_name);
         self.buffer.push_string(".ptr)->");
@@ -3260,39 +3300,39 @@ given CodeGen {
     };
 
     public push_indented_return_value(self, value: String): Void = {
-        self.buffer.push_string(self.indent.to_string());
+        self.buffer.push_string(self.indent);
         self.buffer.push_string("return ");
         self.buffer.push_string(value);
         self.buffer.push_string(";\n");
     };
 
     public push_indented_return_void(self): Void = {
-        self.buffer.push_string(self.indent.to_string());
+        self.buffer.push_string(self.indent);
         self.buffer.push_string("return;\n");
     };
 
     public push_indented_goto(self, label: String): Void = {
-        self.buffer.push_string(self.indent.to_string());
+        self.buffer.push_string(self.indent);
         self.buffer.push_string("goto ");
         self.buffer.push_string(label);
         self.buffer.push_string(";\n");
     };
 
     public push_indented_if_open(self, condition: String): Void = {
-        self.buffer.push_string(self.indent.to_string());
+        self.buffer.push_string(self.indent);
         self.buffer.push_string("if (");
         self.buffer.push_string(condition);
         self.buffer.push_string(") {\n");
     };
 
     public push_indented_label_block_open(self, label: String): Void = {
-        self.buffer.push_string(self.indent.to_string());
+        self.buffer.push_string(self.indent);
         self.buffer.push_string(label);
         self.buffer.push_string(": {\n");
     };
 
     push_indent_level(self): Void = {
-        self.indent.push_string(" ");
+        self.indent = self.indent + " ";
     };
 
     pop_indent_level(self): Void = {
@@ -3300,13 +3340,10 @@ given CodeGen {
         // 缩进改 1 后这里必须跟着改，否则每层 pop 多吞 3 字符、嵌套塌到 0 列。
         let len = self.indent.count();
         if len < UInt(1) then {
-            self.indent = StringBuilder.new();
+            self.indent = "";
             return;
         };
-        let trimmed = self.indent.to_string().substring(0..<(len - UInt(1)));
-        let mutable next_indent = StringBuilder.new();
-        next_indent.push_string(trimmed);
-        self.indent = next_indent;
+        self.indent = self.indent.substring(0..<(len - UInt(1)));
     };
 
     /// 临时增加缩进，执行 body，然后恢复缩进

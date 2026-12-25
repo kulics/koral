@@ -3,6 +3,7 @@ using "koralc/frontend" { ... };
 using "koralc/semantic" { ... };
 using "koralc/mono" { ... };
 using "koralc/mir" { ... };
+using "std/time" { MonoTime };
 type MIRValueCleanup(name: String, cleanup_type: Type);
 
 type MIRValueEmission(expression: String, cleanup: Option[MIRValueCleanup]);
@@ -20,6 +21,11 @@ type MIRLocalLifetimePlan(
 type MIRFunctionEmitPlan(
     local_names: List[String],
     local_names_by_id: Dict[Int, String],
+    local_by_id: Dict[Int, MIRLocal],
+    local_type_by_id: Dict[Int, Type],
+    parameter_local_ids: Set[Int],
+    capture_local_ids: Set[Int],
+    return_count: Int,
     non_owning_local_ids: Dict[Int, Bool],
     tracked_init_locals: Dict[Int, Bool],
     lifetime_plan: MIRLocalLifetimePlan,
@@ -53,36 +59,29 @@ private let is_non_owning_local_value(value: MIRValue, target_type: Type): Bool 
     };
 };
 
-private let compute_non_owning_mir_locals(function: MIRFunction): Dict[Int, Bool] = {
+private let compute_non_owning_mir_locals(
+    function: MIRFunction,
+    local_by_id: Dict[Int, MIRLocal],
+): Dict[Int, Bool] = {
     let mutable saw_assignment_by_local = Dict[Int, Bool].new();
     let mutable all_non_owning_by_local = Dict[Int, Bool].new();
-    // 每条赋值都要查目标局部的类型；线性扫 `function.locals` 是
-    // O(语句数 × 局部数)——MIR 临时局部随语句数增长，整段因此平方。一次
-    // 建表、处处 O(1)（同 `MIRFunctionCodeEmitter.local_by_id` 的注释）。
-    let mutable local_type_by_id = Dict[Int, Type].new();
-    for local in function.locals then {
-        local_type_by_id.insert(local.id.raw_value, local.local_type);
-    };
-
     for block in function.blocks then {
         for statement in block.statements then {
             when statement in {
                 .Assign(place, value) then when place in {
                     .Local(local_id) then {
-                        saw_assignment_by_local.insert(local_id.raw_value, true);
-                        let already_all_non_owning = all_non_owning_by_local.get(
-                            local_id.raw_value,
-                        ) or else true;
-                        let target_type = when local_type_by_id.get(local_id.raw_value) in {
-                            .Some(t) then t,
+                        let key = local_id.raw_value;
+                        saw_assignment_by_local.insert(key, true);
+                        let already_non_owning =
+                            all_non_owning_by_local.get(key) or else true;
+                        let target_type = when local_by_id.get(key) in {
+                            .Some(local) then local.local_type,
                             .None() then Type.Unknown(),
                         };
                         all_non_owning_by_local.insert(
-                            local_id.raw_value,
-                            already_all_non_owning and is_non_owning_local_value(
-                                value,
-                                target_type,
-                            ),
+                            key,
+                            already_non_owning
+                                and is_non_owning_local_value(value, target_type),
                         );
                     },
                     _ then {},
@@ -91,7 +90,6 @@ private let compute_non_owning_mir_locals(function: MIRFunction): Dict[Int, Bool
             };
         };
     };
-
     let mutable result = Dict[Int, Bool].new();
     for local in function.locals then {
         if local.storage is .Parameter() and is_borrowed_reference_like_type(
@@ -652,6 +650,9 @@ type mutable MIRFunctionCodeEmitter(
     // `function.locals` 是 O(语句数) 每读（MIR 临时局部随语句数增长），
     // 整个函数体因此平方；这里一次建表、之后 O(1)。
     local_by_id: Dict[Int, MIRLocal],
+    local_type_by_id: Dict[Int, Type],
+    parameter_local_ids: Set[Int],
+    capture_local_ids: Set[Int],
     mutable non_owning_local_ids: Dict[Int, Bool],
     mutable tracked_init_locals: Dict[Int, Bool],
     mutable lifetime_plan: MIRLocalLifetimePlan,
@@ -664,9 +665,11 @@ type mutable MIRFunctionCodeEmitter(
     mutable current_block_index: Int,
     mutable current_statement_index: Int,
     mutable lambda_counter: Int,
-    mutable nested_definitions: StringBuilder,
+    mutable nested_definitions: CodegenBuffer,
     mutable current_owner_callable_name_cache_prefix: Option[String],
     mutable callable_name_cache: Dict[UInt, String],
+    mutable init_flag_name_cache: Dict[Int, String],
+    mutable block_label_cache: Dict[Int, String],
     mutable consumed_locals: Dict[Int, Bool],
     // 多个 return 共享一次清理尾声，避免每个出口把整个局部表展开成相同
     // guarded drop 序列；大函数当前因此会按「返回数 × 局部数」膨胀。
@@ -685,17 +688,33 @@ private let build_mir_function_emit_plan(
 ): MIRFunctionEmitPlan = {
     let mutable local_names = List[String].new();
     let mutable local_names_by_id = Dict[Int, String].new();
-    let mutable non_owning_local_ids = compute_non_owning_mir_locals(function);
+    let mutable local_by_id = Dict[Int, MIRLocal].new();
+    let mutable local_type_by_id = Dict[Int, Type].new();
+    let mutable parameter_local_ids = Set[Int].new();
+    let mutable capture_local_ids = Set[Int].new();
     let mutable tracked_init_locals = Dict[Int, Bool].new();
     let mutable parameter_local_id_by_name = Dict[String, Int].new();
+    let mutable return_count = 0;
     for local in function.locals then {
+        local_by_id.insert(local.id.raw_value, local);
+        local_type_by_id.insert(local.id.raw_value, local.local_type);
         if local.storage is .Parameter() then {
+            parameter_local_ids.insert(local.id.raw_value);
             let _ = parameter_local_id_by_name.try_insert(
                 local.name,
                 local.id.raw_value,
             );
+        } else if local.storage is .Capture() then {
+            capture_local_ids.insert(local.id.raw_value);
         };
     };
+    for block in function.blocks then {
+        if block.terminator is .ReturnValue(...) then {
+            return_count += 1;
+        };
+    };
+    let mutable non_owning_local_ids =
+        compute_non_owning_mir_locals(function, local_by_id);
 
     // Borrowed-self convention (Swift's "guaranteed self" / ARC pair elision):
     // the analysis (codegen_borrowed_self.koral) proved this method's `self`
@@ -741,9 +760,20 @@ private let build_mir_function_emit_plan(
             tracked_init_locals.insert(local.id.raw_value, true);
         };
     };
-
     let lifetime_plan = build_mir_lifetime_plan(function, codegen, tracked_init_locals);
-    let move_table = build_move_use_table(codegen, function);
+    let mutable tracked_move_local_ids = Set[Int].new();
+    for entry in tracked_init_locals.iterator() then {
+        tracked_move_local_ids.insert(entry.first);
+    };
+    for entry in non_owning_local_ids.iterator() then {
+        tracked_move_local_ids.insert(entry.first);
+    };
+    let move_table = build_move_use_table(
+        codegen,
+        function,
+        local_by_id,
+        tracked_move_local_ids,
+    );
     let move_designations = compute_move_designations(
         codegen,
         function,
@@ -751,7 +781,6 @@ private let build_mir_function_emit_plan(
         tracked_init_locals,
         non_owning_local_ids,
     );
-    // WP-2 借用型绑定：不持 +1 —— 摘掉 init flag、并入非持有集后再出发射计划。
     let alias_locals = compute_alias_locals(
         codegen,
         function,
@@ -771,13 +800,19 @@ private let build_mir_function_emit_plan(
         let _ = tracked_init_locals.remove(pair.first);
         non_owning_local_ids.insert(pair.first, true);
     };
+    let address_taken_local_ids = mir_address_taken_locals(function);
     return MIRFunctionEmitPlan(
         local_names,
         local_names_by_id,
+        local_by_id,
+        local_type_by_id,
+        parameter_local_ids,
+        capture_local_ids,
+        return_count,
         non_owning_local_ids,
         tracked_init_locals,
         lifetime_plan,
-        mir_address_taken_locals(function),
+        address_taken_local_ids,
         move_designations,
         alias_locals,
     );
@@ -789,22 +824,15 @@ given MIRFunctionCodeEmitter {
         function: MIRFunction,
         plan: MIRFunctionEmitPlan,
     ): MIRFunctionCodeEmitter = {
-        let mutable local_by_id = Dict[Int, MIRLocal].new();
-        for local in function.locals then {
-            local_by_id.insert(local.id.raw_value, local);
-        };
-        let mutable return_count = 0;
-        for block in function.blocks then {
-            if block.terminator is .ReturnValue(...) then {
-                return_count += 1;
-            };
-        };
         return MIRFunctionCodeEmitter(
             codegen,
             function,
             plan.local_names,
             plan.local_names_by_id,
-            local_by_id,
+            plan.local_by_id,
+            plan.local_type_by_id,
+            plan.parameter_local_ids,
+            plan.capture_local_ids,
             plan.non_owning_local_ids,
             plan.tracked_init_locals,
             plan.lifetime_plan,
@@ -814,7 +842,7 @@ given MIRFunctionCodeEmitter {
             0,
             0,
             0,
-            StringBuilder.new(),
+            CodegenBuffer.new(),
             when codegen.current_function_owner_type in {
                 .Some(owner_type) then Option[String].Some(
                     codegen.receiver_owner(owner_type).display(),
@@ -822,8 +850,10 @@ given MIRFunctionCodeEmitter {
                 .None() then Option[String].None(),
             },
             Dict[UInt, String].new(),
+            Dict[Int, String].new(),
+            Dict[Int, String].new(),
             Dict[Int, Bool].new(),
-            return_count > 1 and plan.tracked_init_locals.count() > 0,
+            plan.return_count > 1 and plan.tracked_init_locals.count() > 0,
             plan.tracked_init_locals.count() > 64,
             false,
         );
@@ -840,13 +870,13 @@ given MIRFunctionCodeEmitter {
         self.emit_shared_return_cleanup();
     };
 
-    public emit_body_and_get_nested_definitions(self): String = {
+    public emit_body_and_get_nested_definitions(self): CodegenBuffer = {
         self.emit_body();
         return self.get_nested_definitions();
     };
 
-    public get_nested_definitions(self): String = {
-        return self.nested_definitions.to_string();
+    public get_nested_definitions(self): CodegenBuffer = {
+        return self.nested_definitions;
     };
 
     callable_name_for_symbol(self, symbol: Symbol): String = {
@@ -894,7 +924,14 @@ given MIRFunctionCodeEmitter {
 
     init_flag(self, local_id: MIRLocalID): Option[String] = {
         if self.tracked_init_locals.get(local_id.raw_value) is .Some(_) then {
-            return Option[String].Some("__mir_init_\(local_id.raw_value)");
+            when self.init_flag_name_cache.get(local_id.raw_value) in {
+                .Some(name) then return Option[String].Some(name),
+                .None() then {
+                    let name = "__mir_init_\(local_id.raw_value)";
+                    self.init_flag_name_cache.insert(local_id.raw_value, name);
+                    return Option[String].Some(name);
+                },
+            };
         };
         return Option[String].None();
     };
@@ -1370,8 +1407,8 @@ given MIRFunctionCodeEmitter {
         let lock_expr = when lock in {
             .ObjectLock(handle) then {
                 let name = self.local_name(handle);
-                let handle_type = when self.local_info(handle) in {
-                    .Some(info) then info.local_type,
+                let handle_type = when self.local_type_by_id.get(handle.raw_value) in {
+                    .Some(t) then t,
                     .None() then Type.Unknown(),
                 };
                 let payload_type = self.codegen.managed_payload_type_name(handle_type);
@@ -1416,10 +1453,12 @@ given MIRFunctionCodeEmitter {
                     };
                     if not skip then {
                         when self.init_flag(local_id) in {
-                            .Some(flag) then when self.local_info(local_id) in {
-                                .Some(local) then self.emit_guarded_drop(
+                            .Some(flag) then when self.local_type_by_id.get(
+                                local_id.raw_value,
+                            ) in {
+                                .Some(local_type) then self.emit_guarded_drop(
                                     flag,
-                                    local.local_type,
+                                    local_type,
                                     self.local_name(local_id),
                                 ),
                                 .None() then {},
@@ -1638,8 +1677,10 @@ given MIRFunctionCodeEmitter {
     emit_operand_expression(self, operand: MIROperand): String = {
         return when operand in {
             .Local(local) then {
-                when self.local_info(local) in {
-                    .Some(info) then if self.codegen.c_type_name(info.local_type) == "void" then "0"
+                when self.local_type_by_id.get(local.raw_value) in {
+                    .Some(local_type) then if self.codegen.c_type_name(
+                        local_type,
+                    ) == "void" then "0"
                     else self.local_name(local),
                     .None() then self.local_name(local),
                 }
@@ -2274,8 +2315,8 @@ given MIRFunctionCodeEmitter {
                     if self.address_taken_local_ids.contains(local.raw_value) then {
                         return false;
                     };
-                    return when self.local_info(local) in {
-                        .Some(info) then not is_reference_like_type(info.local_type),
+                    return when self.local_type_by_id.get(local.raw_value) in {
+                        .Some(local_type) then not is_reference_like_type(local_type),
                         .None() then false,
                     };
                 },
@@ -4380,8 +4421,7 @@ given MIRFunctionCodeEmitter {
         let mutable return_c_type = self.codegen.c_type_name(return_type);
 
         let saved_indent = self.codegen.indent;
-        self.codegen.indent = StringBuilder.new();
-        self.codegen.indent.push_string(" ");
+        self.codegen.indent = " ";
         let mutable body_emitter = MIRFunctionCodeEmitter.new(
             self.codegen,
             mir_function,
@@ -4391,17 +4431,17 @@ given MIRFunctionCodeEmitter {
         let mutable body_buffer = CodegenBuffer.new();
         self.codegen.buffer = body_buffer;
         let inner_nested = (body_emitter).emit_body_and_get_nested_definitions();
-        let body_text = self.codegen.buffer.into_string();
+        let generated_body = self.codegen.buffer;
         self.codegen.buffer = saved_buffer;
         self.codegen.indent = saved_indent;
 
         let header_prefix = if body_emitter.saw_alloc_memory then "static KORAL_NOINLINE "
         else "static ";
-        self.nested_definitions.push_string(inner_nested);
+        self.nested_definitions.push_buffer(inner_nested);
         self.nested_definitions.push_string(
             "\(header_prefix)\(return_c_type) \(name)(\(param_str)) {\n",
         );
-        self.nested_definitions.push_string(body_text);
+        self.nested_definitions.push_buffer(generated_body);
         self.nested_definitions.push_string("}\n");
     };
 
@@ -4450,8 +4490,7 @@ given MIRFunctionCodeEmitter {
         let mutable return_c_type = self.codegen.c_type_name(return_type);
 
         let saved_indent = self.codegen.indent;
-        self.codegen.indent = StringBuilder.new();
-        self.codegen.indent.push_string(" ");
+        self.codegen.indent = " ";
         let mutable body_emitter = MIRFunctionCodeEmitter.new(
             self.codegen,
             mir_function,
@@ -4478,20 +4517,20 @@ given MIRFunctionCodeEmitter {
             };
         };
         let inner_nested = (body_emitter).emit_body_and_get_nested_definitions();
-        let body_text = self.codegen.buffer.into_string();
+        let generated_body = self.codegen.buffer;
         self.codegen.buffer = saved_buffer;
         self.codegen.indent = saved_indent;
 
         let header_prefix = if body_emitter.saw_alloc_memory then "static KORAL_NOINLINE "
         else "static ";
-        self.nested_definitions.push_string(inner_nested);
+        self.nested_definitions.push_buffer(inner_nested);
         self.nested_definitions.push_string(
             "\(header_prefix)\(return_c_type) \(name)(\(param_str)) {\n",
         );
         self.nested_definitions.push_string(
             "    struct \(env_struct_name)* __captured = (struct \(env_struct_name)*)__env;\n",
         );
-        self.nested_definitions.push_string(body_text);
+        self.nested_definitions.push_buffer(generated_body);
         self.nested_definitions.push_string("}\n");
     };
 
@@ -4527,8 +4566,9 @@ given MIRFunctionCodeEmitter {
                     capture.symbol_type,
                     "env->\(field_name)",
                 );
-                self.nested_definitions.push_string(self.codegen.buffer.into_string());
+                let generated_drop = self.codegen.buffer;
                 self.codegen.buffer = saved_buffer;
+                self.nested_definitions.push_buffer(generated_drop);
             };
         };
         self.nested_definitions.push_string("    free(raw_env);\n");
@@ -4657,8 +4697,8 @@ given MIRFunctionCodeEmitter {
 
     type_of_place(self, place: MIRPlace): Type = {
         return when place in {
-            .Local(local) then when self.local_info(local) in {
-                .Some(info) then info.local_type,
+            .Local(local) then when self.local_type_by_id.get(local.raw_value) in {
+                .Some(local_type) then local_type,
                 .None() then Type.Unknown(),
             },
             .Global(def_id) then self.codegen.context.get_symbol_type(def_id) or else Type.Unknown(
@@ -4692,8 +4732,8 @@ given MIRFunctionCodeEmitter {
 
     type_of_operand(self, operand: MIROperand): Type = {
         return when operand in {
-            .Local(local) then when self.local_info(local) in {
-                .Some(info) then info.local_type,
+            .Local(local) then when self.local_type_by_id.get(local.raw_value) in {
+                .Some(local_type) then local_type,
                 .None() then Type.Unknown(),
             },
             .Function(symbol) then symbol.symbol_type,
@@ -4761,14 +4801,20 @@ given MIRFunctionCodeEmitter {
             },
         };
     };
-    block_label(self, block: MIRBlockID): String = "__mir_bb_\(block.raw_value)";
+    block_label(self, block: MIRBlockID): String = {
+        return when self.block_label_cache.get(block.raw_value) in {
+            .Some(label) then label,
+            .None() then {
+                let label = "__mir_bb_\(block.raw_value)";
+                self.block_label_cache.insert(block.raw_value, label);
+                label
+            },
+        };
+    };
 
     is_parameter_operand(self, operand: MIROperand): Bool = {
         return when operand in {
-            .Local(local) then when self.local_info(local) in {
-                .Some(info) then info.storage is .Parameter(),
-                .None() then false,
-            },
+            .Local(local) then self.parameter_local_ids.contains(local.raw_value),
             _ then false,
         };
     };
@@ -4901,11 +4947,8 @@ given MIRFunctionCodeEmitter {
             return false;
         };
         return when operand in {
-            .Local(local) then when self.local_info(local) in {
-                .Some(info) then if info.storage is .Capture() then true
-                else self.non_owning_local_ids.get(local.raw_value) is .Some(_),
-                .None() then false,
-            },
+            .Local(local) then self.capture_local_ids.contains(local.raw_value)
+                or self.non_owning_local_ids.get(local.raw_value) is .Some(_),
             _ then false,
         };
     };
@@ -5385,9 +5428,8 @@ private let build_mir_lifetime_plan(
         };
     };
 
-    // If no local in the function needs init/drop tracking, the full scope/use
-    // analysis below only burns transient Dict/List/Set allocations. In that
-    // case we can conservatively hoist declarations and skip the analysis.
+    // If no local needs init/drop tracking, the full scope/use analysis would
+    // only allocate transient containers. Hoist declarations in that case.
     if not has_tracked_drop_locals then {
         let mutable hoisted_declaration_locals = List[MIRLocalID].new();
         for local in function.locals then {
@@ -5737,18 +5779,40 @@ given CodeGen {
     public emit_mir_function_body(self, function: MIRFunction): MIRFunctionBodyText = {
         let saved_indent = self.indent;
         let saved_temp_var_counter = self.temp_var_counter;
-        self.indent = StringBuilder.new();
-        self.indent.push_string(" ");
+        self.indent = " ";
         self.temp_var_counter = 0;
+        let plan_start = if self.mir_function_profile_enabled then Option[MonoTime].Some(
+            MonoTime.now(),
+        ) else Option[MonoTime].None();
         let plan = build_mir_function_emit_plan(self, function);
+        when plan_start in {
+            .Some(start) then {
+                self.mir_function_plan_duration_ns += Int(
+                    start.elapsed().as_nanoseconds(),
+                );
+                self.mir_function_render_count += 1;
+            },
+            .None() then {},
+        };
+        let emit_start = if self.mir_function_profile_enabled then Option[MonoTime].Some(
+            MonoTime.now(),
+        ) else Option[MonoTime].None();
         let mutable emitter = MIRFunctionCodeEmitter.new(self, function, plan);
         let saved_buffer = self.buffer;
         self.buffer = CodegenBuffer.new();
         let nested = (emitter).emit_body_and_get_nested_definitions();
         let body_buffer = self.buffer;
         self.buffer = saved_buffer;
-        if not nested.is_empty() then {
-            self.nested_function_definitions.push_string(nested);
+        if nested.count() > 0 then {
+            self.nested_function_definitions.push_buffer(nested);
+        };
+        when emit_start in {
+            .Some(start) then {
+                self.mir_function_emit_duration_ns += Int(
+                    start.elapsed().as_nanoseconds(),
+                );
+            },
+            .None() then {},
         };
         self.indent = saved_indent;
         self.temp_var_counter = saved_temp_var_counter;

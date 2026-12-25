@@ -1165,11 +1165,21 @@ let compute_borrowed_param_slots(
     let mutable candidate_order = List[String].new();
     let mutable candidate_info = Dict[String, BorrowedSelfCandidateInfo].new();
     let mutable candidate_flags = Dict[String, Bool].new();
+    let mutable candidate_def_ids = Set[UInt].new();
     let mutable root_local_by_key = Dict[String, Int].new();
     for function in program.functions then {
         let def_id = function.identifier.def_id.id;
         if global_walk.unsafe_callees.get(def_id) is .Some(_) then {
             continue;
+        };
+        let mutable parameter_local_ids = Dict[String, Int].new();
+        for local in function.locals then {
+            if local.storage is .Parameter() then {
+                let _ = parameter_local_ids.try_insert(
+                    local.name,
+                    local.id.raw_value,
+                );
+            };
         };
         for pair in function.params.lazy().enumerate() then {
             let index = pair.first;
@@ -1189,18 +1199,13 @@ let compute_borrowed_param_slots(
             if global_walk.unsafe_slots.get(slot_key) is .Some(_) then {
                 continue;
             };
-            let mutable param_local = Option[Int].None();
-            for local in function.locals then {
-                if local.storage is .Parameter() and local.name == param.name then {
-                    param_local = Option[Int].Some(local.id.raw_value);
-                    break;
-                };
-            };
+            let param_local = parameter_local_ids.get(param.name);
             if param_local is .None() then {
                 continue;
             };
             candidate_order.push(slot_key);
             candidate_flags.insert(slot_key, true);
+            candidate_def_ids.insert(def_id);
             root_local_by_key.insert(slot_key, param_local or else 0);
             candidate_info.insert(
                 slot_key,
@@ -1211,6 +1216,10 @@ let compute_borrowed_param_slots(
 
     for function in program.functions then {
         let def_id = function.identifier.def_id.id;
+        if not candidate_def_ids.contains(def_id) then {
+            continue;
+        };
+        let local_types = mir_local_type_map(function);
         // 规则 5a 的物化地址临时台账：整个函数一次（与逐槽走查同阶）。
         let atomic_address_temps = compute_atomic_address_temps(
             function,
@@ -1231,7 +1240,7 @@ let compute_borrowed_param_slots(
                         Dict[String, Bool].new(),
                         Set[Int].new(),
                         false,
-                        mir_local_type_map(function),
+                        local_types,
                         observable_drops,
                         atomic_ids,
                         atomic_address_temps,
@@ -1254,27 +1263,52 @@ let compute_borrowed_param_slots(
     // Clone: managed collections alias on assignment, and the scan below
     // demotes members in place.
     let mutable alive = candidate_flags.clone();
-    let mutable changed = true;
-    while changed then {
-        changed = false;
-        for slot_key in candidate_order then {
-            if alive.get(slot_key) is .None() then {
-                continue;
-            };
-            let info = candidate_info.get(slot_key).unwrap();
-            let mutable demote = not info.local_ok;
-            if not demote then {
-                for dep in info.receiver_deps.iterator() then {
-                    if alive.get(dep.first) is .None() then {
-                        demote = true;
-                        break;
-                    };
+    let mutable dependents_by_slot = Dict[String, List[String]].new();
+    for slot_key in candidate_order then {
+        let info = candidate_info.get(slot_key).unwrap();
+        for dep in info.receiver_deps.iterator() then {
+            let mutable dependents =
+                dependents_by_slot.get(dep.first) or else List[String].new();
+            dependents.push(slot_key);
+            dependents_by_slot.insert(dep.first, dependents);
+        };
+    };
+    let mutable pending = List[String].new();
+    let mutable pending_keys = Set[String].new();
+    for slot_key in candidate_order then {
+        let info = candidate_info.get(slot_key).unwrap();
+        let mutable demote = not info.local_ok;
+        if not demote then {
+            for dep in info.receiver_deps.iterator() then {
+                if alive.get(dep.first) is .None() then {
+                    demote = true;
+                    break;
                 };
             };
-            if demote then {
-                let _ = alive.remove(slot_key);
-                changed = true;
-            };
+        };
+        if demote and not pending_keys.contains(slot_key) then {
+            pending_keys.insert(slot_key);
+            pending.push(slot_key);
+        };
+    };
+    let mutable pending_cursor = 0;
+    while pending_cursor < pending.count() then {
+        let demoted = pending[pending_cursor];
+        pending_cursor += 1;
+        if alive.remove(demoted) is .None() then {
+            continue;
+        };
+        when dependents_by_slot.get(demoted) in {
+            .Some(dependents) then {
+                for dependent in dependents then {
+                    if alive.get(dependent) is .Some(_)
+                        and not pending_keys.contains(dependent) then {
+                        pending_keys.insert(dependent);
+                        pending.push(dependent);
+                    };
+                };
+            },
+            .None() then {},
         };
     };
 
@@ -1530,13 +1564,11 @@ let compute_impure_function_ids(program: MIRProgram): Dict[UInt, Bool] = {
     for function in program.functions then {
         let def_id = function.identifier.def_id.id;
         let roots = Set[Int].new();
+        let drop_ids = Set[Int].new();
         for local in function.locals then {
             if local.storage is .Parameter() or local.storage is .Capture() then {
                 roots.insert(local.id.raw_value);
             };
-        };
-        let drop_ids = Set[Int].new();
-        for local in function.locals then {
             if type_needs_drop(local.local_type) then {
                 drop_ids.insert(local.id.raw_value);
             };
@@ -1563,29 +1595,39 @@ let compute_impure_function_ids(program: MIRProgram): Dict[UInt, Bool] = {
         callees_by_def.insert(def_id, walk.callees);
     };
     let mutable impure = Dict[UInt, Bool].new();
+    let mutable callers_by_callee = Dict[UInt, List[UInt]].new();
+    for entry in callees_by_def.iterator() then {
+        for callee in entry.second.iterator() then {
+            let mutable callers =
+                callers_by_callee.get(callee.first) or else List[UInt].new();
+            callers.push(entry.first);
+            callers_by_callee.insert(callee.first, callers);
+        };
+    };
+    let mutable pending = List[UInt].new();
+    let mutable pending_ids = Set[UInt].new();
     for pair in direct.iterator() then {
         impure.insert(pair.first, true);
+        pending.push(pair.first);
+        pending_ids.insert(pair.first);
     };
-    let mutable changed = true;
-    while changed then {
-        changed = false;
-        for function in program.functions then {
-            let def_id = function.identifier.def_id.id;
-            if impure.get(def_id) is .Some(_) then {
-                continue;
-            };
-            when callees_by_def.get(def_id) in {
-                .Some(callees) then {
-                    for callee in callees.iterator() then {
-                        if impure.get(callee.first) is .Some(_) then {
-                            impure.insert(def_id, true);
-                            changed = true;
-                            break;
+    let mutable cursor = 0;
+    while cursor < pending.count() then {
+        let callee = pending[cursor];
+        cursor += 1;
+        when callers_by_callee.get(callee) in {
+            .Some(callers) then {
+                for caller in callers then {
+                    if impure.get(caller) is .None() then {
+                        impure.insert(caller, true);
+                        if not pending_ids.contains(caller) then {
+                            pending_ids.insert(caller);
+                            pending.push(caller);
                         };
                     };
-                },
-                .None() then {},
-            };
+                };
+            },
+            .None() then {},
         };
     };
     return impure;
@@ -1856,27 +1898,6 @@ let compute_observable_drop_defs(codegen: CodeGen): Dict[UInt, Bool] = {
 /// 使用点位置：块号 + 语句号（终结子占用「语句数」这个号）。
 type MoveBlockPos(block_index: Int, statement_index: Int);
 
-private type MoveSiteKey(local_index: Int, block_index: Int, statement_index: Int);
-
-given MoveSiteKey: Eq {
-    public equals(self, other: MoveSiteKey): Bool = {
-        return self.local_index == other.local_index
-            and self.block_index == other.block_index
-            and self.statement_index == other.statement_index;
-    };
-};
-
-given MoveSiteKey: Hash {
-    public hash(self): UInt = {
-        let mutable hash = stable_hash_combine_value(
-            UInt(2166136261),
-            UInt(self.local_index),
-        );
-        hash = stable_hash_combine_value(hash, UInt(self.block_index));
-        return stable_hash_combine_value(hash, UInt(self.statement_index));
-    };
-};
-
 /// 判 G 扫描队列项：从块内某语句号起向后扫描。
 type mutable MoveScanEntry(block_index: Int, start_statement: Int);
 
@@ -1887,11 +1908,21 @@ type mutable MoveScanEntry(block_index: Int, start_statement: Int);
 /// 会打架，整局部排除。`block_successors` 是 CFG 后继（块下标），`i` 处是
 /// 第 i 块的后继；`block_statements[i]` 是第 i 块的语句数（终结子的语句号）。
 type mutable MoveUseTable(
-    mutable flags: Dict[MoveSiteKey, UInt],
+    mutable flags: Dict[Int, UInt],
+    local_slot_count: Int,
+    block_statement_offsets: List[Int],
     mutable copy_sites: Dict[Int, List[MoveBlockPos]],
     mutable consumed_elsewhere: Dict[Int, Bool],
+    tracked_move_local_ids: Set[Int],
+    mutable alias_candidates: Dict[Int, Int],
+    mutable alias_def_counts: Dict[Int, Int],
+    mutable alias_disqualified: Dict[Int, Bool],
     mutable block_successors: List[List[Int]],
     mutable block_statements: List[Int],
+    // Reused by move_site_is_last_use so branchy candidates do not allocate a
+    // fresh worklist and visited set for every copy site.
+    mutable last_use_work: List[MoveScanEntry],
+    mutable last_use_visited: Set[Int],
     // 代码生成期间只读共享 `CodeGen.borrowed_param_slots`；复制整个全局表的
     // 成本会按函数线性放大。发射期会用同一所有权分类把实参改写成
     // `.Borrow()`，因此走查必须读取这一份稳定原表。
@@ -1910,11 +1941,12 @@ private let move_table_note(
     local_id: MIRLocalID,
     bits: UInt,
 ): Void = {
-    let site = MoveSiteKey(
-        local_id.raw_value,
-        table.block_index,
-        table.statement_index,
-    );
+    if not table.tracked_move_local_ids.contains(local_id.raw_value) then {
+        return;
+    };
+    let site = (
+        table.block_statement_offsets[table.block_index] + table.statement_index
+    ) * table.local_slot_count + local_id.raw_value;
     let prev = when table.flags.get(site) in {
         .Some(existing) then existing,
         .None() then UInt(0),
@@ -1935,6 +1967,9 @@ private let move_table_note_copy_read(
     table: MoveUseTable,
     local_id: MIRLocalID,
 ): Void = {
+    if not table.tracked_move_local_ids.contains(local_id.raw_value) then {
+        return;
+    };
     move_table_note(table, local_id, UInt(5));
     let key = local_id.raw_value;
     let mutable sites = when table.copy_sites.get(key) in {
@@ -1949,10 +1984,41 @@ private let move_table_note_def(table: MoveUseTable, local_id: MIRLocalID): Void
     move_table_note(table, local_id, UInt(2));
 };
 
+private let move_table_note_alias_def(
+    table: MoveUseTable,
+    target: MIRLocalID,
+): Void = {
+    let key = target.raw_value;
+    if not table.tracked_move_local_ids.contains(key) then {
+        return;
+    };
+    table.alias_def_counts.insert(
+        key,
+        (table.alias_def_counts.get(key) or else 0) + 1,
+    );
+};
+
+private let move_table_note_alias_disqualified_place(
+    table: MoveUseTable,
+    place: MIRPlace,
+): Void = {
+    when move_place_root_local(place) in {
+        .Some(root) then {
+            if table.tracked_move_local_ids.contains(root.raw_value) then {
+                table.alias_disqualified.insert(root.raw_value, true);
+            };
+        },
+        .None() then {},
+    };
+};
+
 private let move_table_note_consumed(
     table: MoveUseTable,
     local_id: MIRLocalID,
 ): Void = {
+    if not table.tracked_move_local_ids.contains(local_id.raw_value) then {
+        return;
+    };
     table.consumed_elsewhere.insert(local_id.raw_value, true);
     move_table_note(table, local_id, UInt(1));
 };
@@ -1970,7 +2036,9 @@ private let move_table_note_projection(
     table: MoveUseTable,
     local_id: MIRLocalID,
 ): Void = {
-    table.projection_risks.insert(local_id.raw_value, true);
+    if table.tracked_move_local_ids.contains(local_id.raw_value) then {
+        table.projection_risks.insert(local_id.raw_value, true);
+    };
 };
 
 /// 借用实参的顶层读：不复制、不消费——按普通值读计（不是移动候选）。
@@ -2215,13 +2283,40 @@ private let move_walk_value(value: MIRValue, table: MoveUseTable): Void = {
 };
 
 /// 构建整函数的值读/定义位置表 + CFG 后继表。
-let build_move_use_table(codegen: CodeGen, function: MIRFunction): MoveUseTable = {
+let build_move_use_table(
+    codegen: CodeGen,
+    function: MIRFunction,
+    local_by_id: Dict[Int, MIRLocal],
+    tracked_move_local_ids: Set[Int],
+): MoveUseTable = {
+    let mutable local_slot_count = 0;
+    for local in function.locals then {
+        if local.id.raw_value >= local_slot_count then {
+            local_slot_count = local.id.raw_value + 1;
+        };
+    };
+    let mutable block_statement_offsets = List[Int].new();
+    let mutable block_statements = List[Int].new();
+    let mutable statement_offset = 0;
+    for block in function.blocks then {
+        block_statement_offsets.push(statement_offset);
+        block_statements.push(block.statements.count());
+        statement_offset += block.statements.count() + 1;
+    };
     let table = MoveUseTable(
-        Dict[MoveSiteKey, UInt].new(),
+        Dict[Int, UInt].new(),
+        local_slot_count,
+        block_statement_offsets,
         Dict[Int, List[MoveBlockPos]].new(),
         Dict[Int, Bool].new(),
+        tracked_move_local_ids,
+        Dict[Int, Int].new(),
+        Dict[Int, Int].new(),
+        Dict[Int, Bool].new(),
         List[List[Int]].new(),
-        List[Int].new(),
+        block_statements,
+        List[MoveScanEntry].new(),
+        Set[Int].new(),
         codegen.borrowed_param_slots,
         Dict[Int, Bool].new(),
         0,
@@ -2254,7 +2349,6 @@ let build_move_use_table(codegen: CodeGen, function: MIRFunction): MoveUseTable 
             .ReturnValue(_) or .Unreachable() then {},
         };
         table.block_successors.push(targets);
-        table.block_statements.push(block.statements.count());
     };
     for block in function.blocks then {
         table.statement_index = 0;
@@ -2277,8 +2371,34 @@ let build_move_use_table(codegen: CodeGen, function: MIRFunction): MoveUseTable 
                 .Assign(place, value) then {
                     move_walk_value(value, table);
                     when place in {
-                        .Local(local_id) then move_table_note_def(table, local_id),
-                        _ then move_walk_place(place, table),
+                        .Local(local_id) then {
+                            move_table_note_alias_def(table, local_id);
+                            when value in {
+                                .PlaceRead(source_place, ownership) then {
+                                    if ownership is .Copy() then {
+                                        when source_place in {
+                                            .Local(source_id) then {
+                                                if table.tracked_move_local_ids.contains(
+                                                    local_id.raw_value,
+                                                ) then {
+                                                    table.alias_candidates.insert(
+                                                        local_id.raw_value,
+                                                        source_id.raw_value,
+                                                    );
+                                                };
+                                            },
+                                            _ then {},
+                                        };
+                                    };
+                                },
+                                _ then {},
+                            };
+                            move_table_note_def(table, local_id);
+                        },
+                        _ then {
+                            move_table_note_alias_disqualified_place(table, place);
+                            move_walk_place(place, table);
+                        },
                     };
                 },
                 .AtomicStore(place, value) then {
@@ -2288,13 +2408,20 @@ let build_move_use_table(codegen: CodeGen, function: MIRFunction): MoveUseTable 
                 .Exchange(place, old_target, value) then {
                     move_walk_place(place, table);
                     move_walk_value(value, table);
+                    move_table_note_alias_def(table, old_target);
+                    move_table_note_alias_disqualified_place(table, place);
                     move_table_note_def(table, old_target);
                 },
                 .AtomicLoad(local_id, place) then {
                     move_walk_place(place, table);
+                    move_table_note_alias_def(table, local_id);
+                    move_table_note_alias_disqualified_place(table, place);
                     move_table_note_def(table, local_id);
                 },
-                .Drop(place) then move_walk_place(place, table),
+                .Drop(place) then {
+                    move_table_note_alias_disqualified_place(table, place);
+                    move_walk_place(place, table);
+                },
                 .Retain(value) or .Release(value) then move_walk_value(value, table),
                 .Evaluate(value) then move_walk_value(value, table),
             };
@@ -2305,9 +2432,26 @@ let build_move_use_table(codegen: CodeGen, function: MIRFunction): MoveUseTable 
             .Goto(_) or .Unreachable() then {},
             .Branch(condition, _, _) then move_walk_operand(condition, table),
             .SwitchValue(operand, _, _) then move_walk_operand(operand, table),
-            .ReturnValue(operand) then when operand in {
-                .Some(op) then move_walk_operand(op, table),
-                .None() then {},
+            .ReturnValue(operand) then {
+                when operand in {
+                    .Some(op) then {
+                        when op in {
+                            .Local(local_id) then {
+                                if table.tracked_move_local_ids.contains(
+                                    local_id.raw_value,
+                                ) then {
+                                    table.alias_disqualified.insert(
+                                        local_id.raw_value,
+                                        true,
+                                    );
+                                };
+                            },
+                            .Constant(_) or .Function(_) then {},
+                        };
+                        move_walk_operand(op, table);
+                    },
+                    .None() then {},
+                };
             },
         };
         table.block_index += 1;
@@ -2321,8 +2465,11 @@ private let move_flags_at(
     block_index: Int,
     statement_index: Int,
 ): UInt = {
+    let site = (
+        table.block_statement_offsets[block_index] + statement_index
+    ) * table.local_slot_count + local_key;
     return table.flags.get(
-        MoveSiteKey(local_key, block_index, statement_index),
+        site,
     ) or else UInt(0);
 };
 
@@ -2349,9 +2496,32 @@ private let move_site_is_last_use(
     if (own_bits & UInt(2)) != UInt(0) then {
         return true;
     };
-    let mutable work = List[MoveScanEntry].new();
-    work.push(MoveScanEntry(site.block_index, site.statement_index + 1));
-    let mutable visited = Set[Int].new();
+    let statement_count = table.block_statements[site.block_index];
+    let mutable statement_index = site.statement_index + 1;
+    while statement_index <= statement_count then {
+        let bits = move_flags_at(table, local_key, site.block_index, statement_index);
+        if (bits & UInt(1)) != UInt(0) then {
+            return false;
+        };
+        if (bits & UInt(2)) != UInt(0) then {
+            return true;
+        };
+        statement_index += 1;
+    };
+    let start_successors = table.block_successors[site.block_index];
+    if start_successors.is_empty() then {
+        return true;
+    };
+    let mutable work = table.last_use_work;
+    let mutable visited = table.last_use_visited;
+    work.clear();
+    visited.clear();
+    for successor in start_successors then {
+        if not visited.contains(successor) then {
+            visited.insert(successor);
+            work.push(MoveScanEntry(successor, 0));
+        };
+    };
     let mutable cursor = 0;
     while cursor < work.count() then {
         let entry = work[cursor];
@@ -2425,18 +2595,6 @@ let compute_move_designations(
     return designations;
 };
 
-private let alias_note_def(
-    def_counts: Dict[Int, Int],
-    target: MIRLocalID,
-): Void = {
-    let key = target.raw_value;
-    let next = when def_counts.get(key) in {
-        .Some(n) then n + 1,
-        .None() then 1,
-    };
-    def_counts.insert(key, next);
-};
-
 /// 源合格：不被消费、不被中途释放、且其 +1 在 b 的窗口内不会死去——
 /// 非持有（借用参数/捕获/先建别名）恒活到调用结束；tracked 源要求单定义
 /// 且无移动指定点（有指定点的源已被自己的移动优化，别名会双重记账）。
@@ -2482,96 +2640,22 @@ let compute_alias_locals(
     designations: Dict[Int, MoveBlockPos],
 ): Dict[Int, Bool] = {
     let _ = codegen;
-    let mutable candidates = Dict[Int, Int].new();
-    let mutable def_counts = Dict[Int, Int].new();
-    let mutable disqualified = Dict[Int, Bool].new();
-
-    for block in function.blocks then {
-        for statement in block.statements then {
-            when statement in {
-                .Assign(place, value) then {
-                    when place in {
-                        .Local(target) then {
-                            alias_note_def(def_counts, target);
-                            when value in {
-                                .PlaceRead(source_place, ownership) then {
-                                    if ownership is .Copy() then {
-                                        when source_place in {
-                                            .Local(source_id) then {
-                                                candidates.insert(
-                                                    target.raw_value,
-                                                    source_id.raw_value,
-                                                );
-                                            },
-                                            _ then {},
-                                        };
-                                    };
-                                },
-                                _ then {},
-                            };
-                        },
-                        _ then {
-                            when move_place_root_local(place) in {
-                                .Some(root) then disqualified.insert(root.raw_value, true),
-                                .None() then {},
-                            };
-                        },
-                    };
-                },
-                .AtomicLoad(target, place) then {
-                    alias_note_def(def_counts, target);
-                    when move_place_root_local(place) in {
-                        .Some(root) then disqualified.insert(root.raw_value, true),
-                        .None() then {},
-                    };
-                },
-                .Exchange(place, old_target, _) then {
-                    alias_note_def(def_counts, old_target);
-                    when move_place_root_local(place) in {
-                        .Some(root) then disqualified.insert(root.raw_value, true),
-                        .None() then {},
-                    };
-                },
-                .Drop(place) then {
-                    when move_place_root_local(place) in {
-                        .Some(root) then disqualified.insert(root.raw_value, true),
-                        .None() then {},
-                    };
-                },
-                _ then {},
-            };
-        };
-        when block.terminator in {
-            .ReturnValue(some_op) then {
-                when some_op in {
-                    .Some(op) then {
-                        when op in {
-                            .Local(local_id) then disqualified.insert(local_id.raw_value, true),
-                            .Constant(_) or .Function(_) then {},
-                        };
-                    },
-                    .None() then {},
-                };
-            },
-            _ then {},
-        };
-    };
 
     let mutable aliases = Dict[Int, Bool].new();
     for local in function.locals then {
         let key = local.id.raw_value;
         if local.storage is .Parameter() or local.storage is .Capture() then {
         } else {
-            when candidates.get(key) in {
+            when table.alias_candidates.get(key) in {
                 .Some(source_key) then {
-                    let def_once = when def_counts.get(key) in {
+                    let def_once = when table.alias_def_counts.get(key) in {
                         .Some(n) then n == 1,
                         .None() then false,
                     };
                     if tracked_init_locals.get(key) is .Some(_)
                         and designations.get(key) is .None()
                         and table.consumed_elsewhere.get(key) is .None()
-                        and disqualified.get(key) is .None()
+                        and table.alias_disqualified.get(key) is .None()
                         and def_once
                         and source_key != key
                         and alias_source_is_sound(
@@ -2579,8 +2663,8 @@ let compute_alias_locals(
                             non_owning_local_ids,
                             tracked_init_locals,
                             designations,
-                            def_counts,
-                            disqualified,
+                            table.alias_def_counts,
+                            table.alias_disqualified,
                             source_key,
                         ) then {
                         aliases.insert(key, true);
