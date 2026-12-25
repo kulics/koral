@@ -410,14 +410,88 @@ given CodeGen {
         return self.context.get_cname(def_id);
     };
 
+    canonical_generic_layout_name(self, def_id: DefId): Option[String] = {
+        let template_def_id = self.context.get_template_def_id(def_id);
+        let template_name = self.context.get_template_name(def_id) or else {
+            self.context.get_template_name(template_def_id) or else {
+                self.context.get_name(template_def_id) or else def_id_spelling(template_def_id)
+            }
+        };
+        let args_opt = self.context.get_type_arguments(def_id);
+        if args_opt is .Some(args) and template_def_id.is_valid() then {
+            let mutable arg_keys = List[String].new();
+            for arg in args then {
+                arg_keys.push(self.context.get_layout_key(arg));
+            };
+            let mutable key = StringBuilder.new();
+            key.push_string(template_name);
+            if not arg_keys.is_empty() then {
+                key.push_byte('_');
+                key.push_string(arg_keys.join_to_string("_"));
+            };
+            key.push_string("_d");
+            key.push_string(template_def_id.id.to_string());
+            return Option[String].Some(key.to_string());
+        };
+        when self.context.lookup_type(def_id) in {
+            .Some(mapped) then {
+                when mapped in {
+                    .GenericStruct(mapped_template_def_id, mapped_args) or
+                    .GenericEnum(mapped_template_def_id, mapped_args) then {
+                        let mapped_template_name = self.context.get_template_name(mapped_template_def_id) or else {
+                            self.context.get_name(mapped_template_def_id) or else def_id_spelling(mapped_template_def_id)
+                        };
+                        let mutable arg_keys = List[String].new();
+                        for arg in mapped_args then {
+                            arg_keys.push(self.context.get_layout_key(arg));
+                        };
+                        let mutable key = StringBuilder.new();
+                        key.push_string(mapped_template_name);
+                        if not arg_keys.is_empty() then {
+                            key.push_byte('_');
+                            key.push_string(arg_keys.join_to_string("_"));
+                        };
+                        if mapped_template_def_id.is_valid() then {
+                            key.push_string("_d");
+                            key.push_string(mapped_template_def_id.id.to_string());
+                        };
+                        return Option[String].Some(key.to_string());
+                    },
+                    _ then {},
+                };
+            },
+            .None() then {},
+        };
+        return Option[String].None();
+    };
+
     nominal_layout_c_identifier(self, def_id: DefId): String = {
-        if self.context.is_generic_instantiation(def_id) then {
-            return when self.context.get_name(def_id) in {
-                .Some(name) then self.sanitize_codegen_identifier(name),
-                .None() then when self.concrete_layout_key_for_def_id(def_id) in {
-                    .Some(key) then self.sanitize_codegen_identifier(key),
-                    .None() then self.sanitize_codegen_identifier("T_\(def_id.id)"),
-                },
+        let template_name_opt = self.context.get_template_name(def_id);
+        let args_opt = self.context.get_type_arguments(def_id);
+        if template_name_opt is .Some(template_name) and args_opt is .Some(args) then {
+            let mutable arg_keys = List[String].new();
+            for arg in args then {
+                arg_keys.push(self.context.get_layout_key(arg));
+            };
+            let mutable key = StringBuilder.new();
+            key.push_string(template_name);
+            if not arg_keys.is_empty() then {
+                key.push_byte('_');
+                key.push_string(arg_keys.join_to_string("_"));
+            };
+            let template_def_id = self.context.get_template_def_id(def_id);
+            if template_def_id.is_valid() then {
+                key.push_string("_d");
+                key.push_string(template_def_id.id.to_string());
+            };
+            return self.sanitize_codegen_identifier(key.to_string());
+        };
+        if self.context.is_generic_instantiation(def_id) or self.context.get_template_def_id(def_id).is_valid() then {
+            return when self.canonical_generic_layout_name(def_id) in {
+                .Some(key) then self.sanitize_codegen_identifier(key),
+                .None() then self.sanitize_codegen_identifier(
+                    self.context.get_layout_key(Type.EnumType(def_id)),
+                ),
             };
         };
         return self.c_identifier_opt(def_id) or else self.sanitize_codegen_identifier(
@@ -426,6 +500,9 @@ given CodeGen {
     };
 
     c_name_for_def_id(self, def_id: DefId): String = {
+        if self.context.is_generic_instantiation(def_id) or self.context.get_template_def_id(def_id).is_valid() then {
+            return self.nominal_layout_c_identifier(def_id);
+        };
         return when self.c_identifier_opt(def_id) in {
             .Some(name) then name,
             .None() then self.context.get_cname(def_id) or else when self.context.get_name(def_id) in {
@@ -2367,6 +2444,14 @@ given CodeGen {
     };
 
     concrete_layout_key_for_def_id(self, def_id: DefId): Option[String] = {
+        if self.context.is_generic_instantiation(def_id) or self.context.get_template_def_id(def_id).is_valid() then {
+            return when self.canonical_generic_layout_name(def_id) in {
+                .Some(key) then Option[String].Some(key),
+                .None() then Option[String].Some(
+                    self.context.get_layout_key(Type.EnumType(def_id)),
+                ),
+            };
+        };
         let name = self.context.get_name(def_id) or else {
             return Option[String].None();
         };
@@ -2404,6 +2489,34 @@ given CodeGen {
 
     // 仅按单态化后的 concrete layout 查找类型 DefId。
     find_type_def_id_by_layout_or_template(self, t: Type): Option[DefId] = {
+        let canonical_name = when t in {
+            .GenericStruct(template_def_id, args) or .GenericEnum(template_def_id, args) then {
+                let template_name = self.context.get_template_name(template_def_id) or else {
+                    def_id_spelling(template_def_id)
+                };
+                let mutable arg_keys = List[String].new();
+                for arg in args then {
+                    arg_keys.push(self.context.get_layout_key(arg));
+                };
+                let mutable key = StringBuilder.new();
+                key.push_string(template_name);
+                if not arg_keys.is_empty() then {
+                    key.push_byte('_');
+                    key.push_string(arg_keys.join_to_string("_"));
+                };
+                if template_def_id.is_valid() then {
+                    key.push_string("_d");
+                    key.push_string(template_def_id.id.to_string());
+                };
+                Option[String].Some(key.to_string())
+            },
+            _ then Option[String].None(),
+        };
+        if canonical_name is .Some(layout_name) then {
+            if self.find_type_def_id_by_name(layout_name) is .Some(def_id) then {
+                return Option[DefId].Some(def_id);
+            };
+        };
         let layout_name = self.concrete_layout_key_for_type(t);
         if self.find_type_def_id_by_name(layout_name) is .Some(def_id) then {
             return Option[DefId].Some(def_id);
@@ -2672,6 +2785,25 @@ given CodeGen {
     };
 
     nominal_named_c_type_name(self, t: Type): Option[String] = {
+        when t in {
+            .StructureType(def_id) or .EnumType(def_id) then {
+                when self.context.lookup_type(def_id) in {
+                    .Some(mapped) then {
+                        when mapped in {
+                            .GenericStruct(_, _) or .GenericEnum(_, _) then {
+                                when self.generic_nominal_c_type_name(mapped) in {
+                                    .Some(c_type) then return Option[String].Some(c_type),
+                                    .None() then {},
+                                };
+                            },
+                            _ then {},
+                        };
+                    },
+                    .None() then {},
+                };
+            },
+            _ then {},
+        };
         return when t in {
             .StructureType(def_id) or .EnumType(def_id) then {
                 let c_name = self.nominal_layout_c_identifier(def_id);
@@ -2736,14 +2868,31 @@ given CodeGen {
 
     generic_nominal_c_type_name(self, t: Type): Option[String] = {
         return when t in {
-            .GenericStruct(...) or .GenericEnum(...) then {
-                let layout_key = self.concrete_layout_key_for_type(t);
+            .GenericStruct(template_def_id, args) or .GenericEnum(template_def_id, args) then {
+                let template_name = self.context.get_template_name(template_def_id) or else {
+                    def_id_spelling(template_def_id)
+                };
+                let mutable arg_keys = List[String].new();
+                for arg in args then {
+                    arg_keys.push(self.context.get_layout_key(arg));
+                };
+                let mutable layout_key = StringBuilder.new();
+                layout_key.push_string(template_name);
+                if not arg_keys.is_empty() then {
+                    layout_key.push_byte('_');
+                    layout_key.push_string(arg_keys.join_to_string("_"));
+                };
+                if template_def_id.is_valid() then {
+                    layout_key.push_string("_d");
+                    layout_key.push_string(template_def_id.id.to_string());
+                };
+                let canonical_key = layout_key.to_string();
                 when self.find_type_def_id_by_layout_or_template(t) in {
                     .Some(def_id) then Option[String].Some(
                         "struct \(self.nominal_layout_c_identifier(def_id))",
                     ),
                     .None() then Option[String].Some(
-                        "struct \(self.sanitize_codegen_identifier(layout_key))",
+                        "struct \(self.sanitize_codegen_identifier(canonical_key))",
                     ),
                 }
             },

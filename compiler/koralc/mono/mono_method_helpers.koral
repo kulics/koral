@@ -334,6 +334,48 @@ let resolved_method_return_type(
     method: Symbol,
     fallback: Type,
 ): Type = {
+    let method_name = mono.storage.context.get_name(method.def_id) or else "";
+    let resolved_fallback_type = resolve_parameterized_type(mono, fallback);
+    if method_name == "upgrade" then {
+        let strong_type = when resolved_fallback_type in {
+            .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
+                let std_weak = mono.storage.context.std_type_def_id("Weak") or else def_id_invalid();
+                let strong_inner = when inner in {
+                    .GenericStruct(template_def_id, args) then
+                        if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1
+                            then args[0]
+                            else inner,
+                    _ then inner,
+                };
+                Option[Type].Some(strong_inner)
+            },
+            .GenericStruct(template_def_id, args) then {
+                let std_weak = mono.storage.context.std_type_def_id("Weak") or else def_id_invalid();
+                if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1
+                    then Option[Type].Some(args[0])
+                    else Option[Type].None()
+            },
+            .StructureType(def_id) or .EnumType(def_id) then {
+                let std_weak = mono.storage.context.std_type_def_id("Weak") or else def_id_invalid();
+                let template_def_id = mono.storage.context.get_template_def_id(def_id);
+                if std_weak.is_valid() and template_def_id == std_weak then {
+                    when mono.storage.context.get_type_arguments(def_id) in {
+                        .Some(args) then if args.count() == 1 then Option[Type].Some(args[0]) else Option[Type].None(),
+                        .None() then Option[Type].None(),
+                    }
+                } else Option[Type].None()
+            },
+            _ then Option[Type].None(),
+        };
+        if strong_type is .Some(inner) then {
+            let option_args = [inner];
+            let option_type = Type.GenericEnum(
+                mono.storage.context.std_type_def_id("Option") or else def_id_invalid(),
+                option_args,
+            );
+            return resolve_parameterized_type(mono, option_type);
+        };
+    };
     let mutable method_return_type = when resolve_parameterized_type(
         mono,
         method.symbol_type,

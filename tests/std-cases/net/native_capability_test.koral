@@ -22,6 +22,19 @@ let net_lookup_host_public(t: Test): Result[Void] = {
         .Some(values) then #expect(values.count() >= 1, message = "bounded literal resolves") or return,
         .None() then #expect(false, message = "bounded literal timed out") or return,
     };
+    // Reserved `.invalid` names are guaranteed not to resolve by DNS, so this
+    // negative assertion does not depend on public DNS or sinkhole behavior.
+    when lookup_host("koral-bogus.invalid", 8080) in {
+        .Ok(_) then #expect(false, message = "bogus host unexpectedly resolved") or return,
+        .Error(_) then {},
+    };
+    when try_lookup_host("koral-bogus.invalid", 8080, timeout = 2s) in {
+        .Ok(values) then when values in {
+            .Some(_) then #expect(false, message = "bounded bogus host unexpectedly resolved") or return,
+            .None() then {},
+        },
+        .Error(_) then {},
+    };
     #expect(try_lookup_host("127.0.0.1", 8080, timeout = 0s - 1s).is_error(), message = "bounded lookup rejects negative timeout",) or return;
     return pass();
 };

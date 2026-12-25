@@ -45,10 +45,59 @@ given MIRFunctionBuilder {
                 self.lower_value(value),
                 result_type,
             ),
-            .UpgradeRef(value, result_type) then MIRIntrinsic.UpgradeRef(
-                self.lower_value(value),
-                result_type,
-            ),
+            .UpgradeRef(weak_expr, result_type) then {
+                let canonical_result = when weak_expr.expr_type in {
+                    .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
+                        let std_weak = self.context.std_type_def_id("Weak") or else def_id_invalid();
+                        let strong_inner = when inner in {
+                            .GenericStruct(template_def_id, args) then
+                                if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1
+                                    then args[0]
+                                    else inner,
+                            _ then inner,
+                        };
+                        let mutable option_args = List[Type].new();
+                        option_args.push(strong_inner);
+                        Type.GenericEnum(
+                            self.context.std_type_def_id("Option") or else def_id_invalid(),
+                            option_args,
+                        )
+                    },
+                    .GenericStruct(template_def_id, args) then {
+                        let std_weak = self.context.std_type_def_id("Weak") or else def_id_invalid();
+                        if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1 then {
+                            let mutable option_args = List[Type].new();
+                            option_args.push(args[0]);
+                            Type.GenericEnum(
+                                self.context.std_type_def_id("Option") or else def_id_invalid(),
+                                option_args,
+                            )
+                        } else result_type
+                    },
+                    .StructureType(def_id) or .EnumType(def_id) then {
+                        let std_weak = self.context.std_type_def_id("Weak") or else def_id_invalid();
+                        let template_def_id = self.context.get_template_def_id(def_id);
+                        if std_weak.is_valid() and template_def_id == std_weak then {
+                            when self.context.get_type_arguments(def_id) in {
+                                .Some(args) then if args.count() == 1 then {
+                                    let mutable option_args = List[Type].new();
+                                    option_args.push(args[0]);
+                                    Type.GenericEnum(
+                                        self.context.std_type_def_id("Option") or else def_id_invalid(),
+                                        option_args,
+                                    )
+                                } else result_type,
+                                .None() then result_type,
+                            }
+                        } else result_type
+                    },
+                    _ then result_type,
+                };
+                MIRIntrinsic.UpgradeRef(
+                    self.lower_value(weak_expr),
+                    canonical_result,
+                )
+            },
             .InitMemory(pointer_expr, value_expr) then MIRIntrinsic.InitMemory(
                 self.lower_value(pointer_expr),
                 self.lower_value(value_expr),

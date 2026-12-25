@@ -1762,6 +1762,11 @@ given CompilerContext {
             ),
             .GenericParameter(name) then "Param_\(name)",
             .GenericStruct(template_def_id, args) then {
+                let std_weak = self.std_type_def_id("Weak") or else def_id_invalid();
+                if std_weak.is_valid() and template_def_id.is_valid()
+                    and template_def_id == std_weak and args.count() == 1 then {
+                    return "W_\(self.get_layout_key(args[0]))";
+                };
                 if args.is_empty() and template_def_id.is_valid() and not self.is_generic_instantiation(
                     template_def_id,
                 ) then {
@@ -1837,6 +1842,97 @@ given CompilerContext {
     };
 
     private layout_key_for_def_id(self, def_id: DefId): String = {
+        let weak_template = self.std_type_def_id("Weak") or else def_id_invalid();
+        let weak_template_args = self.get_type_arguments(def_id);
+        if weak_template.is_valid() and self.get_template_def_id(def_id) == weak_template
+            and weak_template_args is .Some(args) and args.count() == 1 then {
+            return "W_\(self.get_layout_key(args[0]))";
+        };
+
+        // Last-resort recovery for generic instances whose template/argument
+        // metadata is not exposed through the separate fields in a particular
+        // resolution pass: recover the same (template, args) identity from the
+        // mapped generic type and rebuild the canonical layout key.
+        when self.lookup_type(def_id) in {
+            .Some(mapped) then {
+                when mapped in {
+                    .GenericStruct(template_def_id, args) or .GenericEnum(template_def_id, args) then {
+                        let template_name = self.get_template_name(def_id) or else {
+                            self.get_template_name(template_def_id) or else {
+                                self.get_name(template_def_id) or else def_id_spelling(template_def_id)
+                            }
+                        };
+                        let mutable arg_keys = List[String].new();
+                        for arg in args then {
+                            arg_keys.push(self.get_layout_key(arg));
+                        };
+                        let mutable key = StringBuilder.new();
+                        key.push_string(template_name);
+                        if not arg_keys.is_empty() then {
+                            key.push_byte('_');
+                            key.push_string(join_strings(arg_keys, "_"));
+                        };
+                        if template_def_id.is_valid() then {
+                            key.push_string("_d");
+                            key.push_string(template_def_id.id.to_string());
+                        };
+                        return key.to_string();
+                    },
+                    _ then {},
+                };
+            },
+            .None() then {},
+        };
+
+        // Concrete generic instances (including entries not carrying the
+        // is-generic-instantiation flag in some resolution pass) are keyed by
+        // their template identity and canonical argument layout keys.
+        let template_def_id = self.get_template_def_id(def_id);
+        let template_name_opt = self.get_template_name(def_id);
+        let args_opt = self.get_type_arguments(def_id);
+        if template_def_id.is_valid() and template_name_opt is .Some(template_name) and args_opt is .Some(args) and not args.is_empty() then {
+            let mutable arg_keys = List[String].new();
+            for arg in args then {
+                arg_keys.push(self.get_layout_key(arg));
+            };
+            let mutable key = StringBuilder.new();
+            key.push_string(template_name);
+            key.push_byte('_');
+            key.push_string(join_strings(arg_keys, "_"));
+            key.push_string("_d");
+            key.push_string(template_def_id.id.to_string());
+            return key.to_string();
+        };
+
+        // Generic instantiations are identity = (template DefId, concrete args),
+        // never the display name stored on the instance. Rebuild the canonical
+        // key here so Weak[Node] is always W_<Node> and Option[Weak[Node]] is
+        // always Option_W_<Node>, independent of which monomorphization path
+        // first allocated or looked up the instance.
+        if self.is_generic_instantiation(def_id) then {
+            let template_def_id = self.get_template_def_id(def_id);
+            let template_name = self.get_template_name(def_id) or else {
+                self.get_name(def_id) or else "T"
+            };
+            let mutable arg_keys = List[String].new();
+            if self.get_type_arguments(def_id) is .Some(args) then {
+                for arg in args then {
+                    arg_keys.push(self.get_layout_key(arg));
+                };
+            };
+            let mutable key = StringBuilder.new();
+            key.push_string(template_name);
+            if not arg_keys.is_empty() then {
+                key.push_byte('_');
+                key.push_string(join_strings(arg_keys, "_"));
+            };
+            if template_def_id.is_valid() then {
+                key.push_string("_d");
+                key.push_string(template_def_id.id.to_string());
+            };
+            return key.to_string();
+        };
+
         let name_opt = self.def_id_map.get_name(def_id);
         let module_opt = self.def_id_map.get_module_path(def_id);
         let access_opt = self.def_id_map.get_access(def_id);

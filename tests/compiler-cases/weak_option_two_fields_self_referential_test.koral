@@ -1,0 +1,59 @@
+// EXPECT: PASS
+// A non-generic Node with a value field and a weak self-field must project
+// the same Option[Weak[Node]] layout in live and dead links.
+
+type mutable Node(
+    mutable val: Int,
+    mutable next: Option[Weak[Node]],
+);
+
+private let make_dead_link(): Option[Weak[Node]] = {
+    let target = Node(1, Option[Weak[Node]].None());
+    let holder = Node(2, Option[Weak[Node]].Some(Weak[Node].downgrade(target)));
+    return holder.next;
+};
+
+public let main(): Int = {
+    let target = Node(1, Option[Weak[Node]].None());
+    let holder = Node(2, Option[Weak[Node]].Some(Weak[Node].downgrade(target)));
+
+    when holder.next in {
+        .Some(link) then {
+            when link.upgrade() in {
+                .Some(node) then {
+                    if node.val != 1 then {
+                        eprintln("FAIL: live weak link returned the wrong value");
+                        return 1;
+                    };
+                },
+                .None() then {
+                    eprintln("FAIL: live weak link did not upgrade");
+                    return 1;
+                },
+            };
+        },
+        .None() then {
+            eprintln("FAIL: weak link was lost");
+            return 1;
+        },
+    };
+
+    when make_dead_link() in {
+        .Some(link) then {
+            when link.upgrade() in {
+                .Some(_) then {
+                    eprintln("FAIL: dead weak link retained its target");
+                    return 1;
+                },
+                .None() then {},
+            };
+        },
+        .None() then {
+            eprintln("FAIL: dead weak link wrapper was lost");
+            return 1;
+        },
+    };
+
+    println("PASS");
+    return 0;
+};

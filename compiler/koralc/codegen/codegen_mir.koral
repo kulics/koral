@@ -5218,6 +5218,100 @@ given MIRFunctionCodeEmitter {
         let emission = self.emit_value_source(value);
         let success = self.codegen.next_temp_with_decl("int");
         let value_type = self.type_of_value(value);
+        let weak_inner_opt = when value_type in {
+            .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
+                let std_weak = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid();
+                let strong_inner = when inner in {
+                    .GenericStruct(template_def_id, args) then
+                        if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1
+                            then args[0]
+                            else inner,
+                    .StructureType(def_id) or .EnumType(def_id) then {
+                        let std_weak_template = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid();
+                        let template_def_id = self.codegen.context.get_template_def_id(def_id);
+                        if std_weak_template.is_valid() and template_def_id == std_weak_template then {
+                            when self.codegen.context.get_type_arguments(def_id) in {
+                                .Some(args) then if args.count() == 1 then args[0] else inner,
+                                .None() then inner,
+                            }
+                        } else inner
+                    },
+                    _ then inner,
+                };
+                Option[Type].Some(strong_inner)
+            },
+            .GenericStruct(template_def_id, args) then {
+                let std_weak = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid();
+                if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1
+                    then Option[Type].Some(args[0])
+                    else Option[Type].None()
+            },
+            _ then Option[Type].None(),
+        };
+        let canonical_result_type = when weak_inner_opt in {
+            .Some(inner) then {
+                let option_args = List[Type].new();
+                option_args.push(inner);
+                Type.GenericEnum(
+                    self.codegen.context.std_type_def_id("Option") or else def_id_invalid(),
+                    option_args,
+                )
+            },
+            _ then {
+                let option_template = self.codegen.context.std_type_def_id("Option") or else def_id_invalid();
+                let repaired = when result_type in {
+                    .GenericEnum(template_def_id, args) then {
+                        if template_def_id.is_valid() and template_def_id == option_template and args.count() == 1 then {
+                            let weak_or_plain_inner = args[0];
+                            let repaired_inner = when weak_or_plain_inner in {
+                                .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+                                .GenericStruct(template_def_id, nested_args) then {
+                                    let std_weak = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid();
+                                    if std_weak.is_valid() and template_def_id == std_weak and nested_args.count() == 1
+                                        then nested_args[0]
+                                        else weak_or_plain_inner
+                                },
+                                _ then weak_or_plain_inner,
+                            };
+                            let repaired_args = List[Type].new();
+                            repaired_args.push(repaired_inner);
+                            Option[Type].Some(Type.GenericEnum(option_template, repaired_args))
+                        } else Option[Type].None()
+                    },
+                    .EnumType(def_id) then {
+                        when self.codegen.context.lookup_type(def_id) in {
+                            .Some(mapped) then when mapped in {
+                                .GenericEnum(template_def_id, args) then {
+                                    if template_def_id.is_valid() and template_def_id == option_template and args.count() == 1 then {
+                                        let weak_or_plain_inner = args[0];
+                                        let repaired_inner = when weak_or_plain_inner in {
+                                            .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+                                            .GenericStruct(template_def_id, nested_args) then {
+                                                let std_weak = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid();
+                                                if std_weak.is_valid() and template_def_id == std_weak and nested_args.count() == 1
+                                                    then nested_args[0]
+                                                    else weak_or_plain_inner
+                                            },
+                                            _ then weak_or_plain_inner,
+                                        };
+                                        let repaired_args = List[Type].new();
+                                        repaired_args.push(repaired_inner);
+                                        Option[Type].Some(Type.GenericEnum(option_template, repaired_args))
+                                    } else Option[Type].None()
+                                },
+                                _ then Option[Type].None(),
+                            },
+                            .None() then Option[Type].None(),
+                        }
+                    },
+                    _ then Option[Type].None(),
+                };
+                when repaired in {
+                    .Some(repaired_type) then repaired_type,
+                    .None() then result_type,
+                }
+            },
+        };
         let is_trait_weak = when value_type in {
             .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner is .TraitObject(...),
             _ then false,
@@ -5228,9 +5322,9 @@ given MIRFunctionCodeEmitter {
                 "\(self.codegen.rc_upgrade_fn(value_type))((struct __koral_WeakRef){\(emission.expression).control}, &\(success))",
             );
             let result = self.codegen.next_temp_with_decl(
-                self.codegen.c_type_name(result_type),
+                self.codegen.c_type_name(canonical_result_type),
             );
-            let niche = self.codegen.enum_niche_layout_for_type(result_type);
+            let niche = self.codegen.enum_niche_layout_for_type(canonical_result_type);
             self.codegen.add_indent();
             self.codegen.buffer.push_string("if (");
             self.codegen.buffer.push_string(success);
@@ -5283,13 +5377,13 @@ given MIRFunctionCodeEmitter {
             self.emit_cleanup(emission.cleanup);
             return MIRValueEmission(
                 result,
-                self.cleanup_for_temporary_result(result, result_type),
+                self.cleanup_for_temporary_result(result, canonical_result_type),
             );
         };
         return self.emit_plain_upgrade_ref(
             emission,
             success,
-            result_type,
+            canonical_result_type,
             self.codegen.rc_upgrade_fn(value_type),
         );
     };

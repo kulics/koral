@@ -5081,11 +5081,21 @@ given TypeChecker {
                     and self.canonicalize_alias_type(adapted_base.expr_type) is .WeakReferenceType(_)
                     and typed_args.is_empty(
                 ) then {
+                    let upgrade_type = when self.canonicalize_alias_type(adapted_base.expr_type) in {
+                        .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
+                            let option_args = [inner];
+                            Type.GenericEnum(
+                                self.context().std_type_def_id("Option") or else def_id_invalid(),
+                                option_args,
+                            )
+                        },
+                        _ then method_ret_type,
+                    };
                     return make_typed_expr(
                         TypedExprKind.IntrinsicCall(
-                            TypedIntrinsic.UpgradeRef(adapted_base, method_ret_type),
+                            TypedIntrinsic.UpgradeRef(adapted_base, upgrade_type),
                         ),
-                        method_ret_type,
+                        upgrade_type,
                     );
                 };
                 let mutable structured_call = Option[TypedExpr].None();
