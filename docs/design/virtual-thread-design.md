@@ -79,7 +79,7 @@ Koral 的执行体统一为**虚拟线程**：栈足式（与 OS 线程同一套
 
 | 关注点 | Windows | Linux | macOS |
 |---|---|---|---|
-| 上下文切换 | **Win64 asm**（Microsoft ABI 非易失集 rbx/rbp/rdi/rsi/r12–r15/xmm6–15 + MXCSR + x87 CW）+ 手工 TEB 维护（Go 同款）；win-arm64 留作未来工作（现 `#error`） | per-arch asm（x86_64 SysV / arm64 AAPCS64） | **同一份 per-arch asm**（Darwin 与 Linux 的 callee-saved 约定同形） |
+| 上下文切换 | **Windows asm**：x64 用 Microsoft ABI 非易失集 rbx/rbp/rdi/rsi/r12–r15/xmm6–15 + MXCSR + x87 CW；ARM64 用 AAPCS64 callee-saved 集与 x18 TEB；两者都手工维护 TEB StackBase/StackLimit/DeallocationStack（Go 同款） | per-arch asm（x86_64 SysV / arm64 AAPCS64） | **同一份 per-arch asm**（Darwin 与 Linux 的 callee-saved 约定同形） |
 | 栈分配 | slab 与独立/自定义统一：`VirtualAlloc` 预留 + 仅顶页和 3 页 `PAGE_GUARD` 提交，TEB StackLimit 按页增长 | 同组默认：slab + `PROT_NONE` guard；其它：独立 `mmap` | 同组默认：slab + `mprotect` guard；其它：独立 `mmap` |
 | 页粒度 | 64KB 分配粒度 | 4KB（arm64 可能 16/64KB） | **Apple Silicon 16KB**——取整一律 `sysconf(_SC_PAGESIZE)` |
 | 溢出检测 | 内核栈增长给 `EXCEPTION_STACK_OVERFLOW`；入口 trampoline 的 SEH 帧解卷到栈顶跑报告 | SIGSEGV + sigaltstack + 栈界登记 | SIGSEGV **与 SIGBUS** + altstack + 栈界登记 |

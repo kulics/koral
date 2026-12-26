@@ -857,7 +857,38 @@ __asm__(
 #endif  // x86_64 ABI flavor (Win64 / SysV)
 #elif defined(__aarch64__)
 #if defined(_WIN32) || defined(_WIN64)
-#error "virtual-thread contexts: Windows arm64 is future work (AAPCS64-Windows asm + TEB via x18)"
+__asm__(
+    ".text\n"
+    ".globl " KORAL_ASM_SYM(__koral_ctx_swap) "\n"
+    KORAL_ASM_SYM(__koral_ctx_swap) ":\n"
+    // AAPCS64 saved frame layout (low -> high): x19-x28, d8-d15,
+    // x29 (frame pointer), x30 (link register). 160 bytes.
+    "    stp x19, x20, [sp, #-160]!\n"
+    "    stp x21, x22, [sp, #16]\n"
+    "    stp x23, x24, [sp, #32]\n"
+    "    stp x25, x26, [sp, #48]\n"
+    "    stp x27, x28, [sp, #64]\n"
+    "    stp d8, d9, [sp, #80]\n"
+    "    stp d10, d11, [sp, #96]\n"
+    "    stp d12, d13, [sp, #112]\n"
+    "    stp d14, d15, [sp, #128]\n"
+    "    stp x29, x30, [sp, #144]\n"
+    "    mov x2, sp\n"
+    "    str x2, [x0]\n"
+    "    mov sp, x1\n"
+    "    ldp x19, x20, [sp, #0]\n"
+    "    ldp x21, x22, [sp, #16]\n"
+    "    ldp x23, x24, [sp, #32]\n"
+    "    ldp x25, x26, [sp, #48]\n"
+    "    ldp x27, x28, [sp, #64]\n"
+    "    ldp d8, d9, [sp, #80]\n"
+    "    ldp d10, d11, [sp, #96]\n"
+    "    ldp d12, d13, [sp, #112]\n"
+    "    ldp d14, d15, [sp, #128]\n"
+    "    ldp x29, x30, [sp, #144]\n"
+    "    add sp, sp, #160\n"
+    "    ret\n"
+);
 #else
 __asm__(
     ".text\n"
@@ -910,11 +941,32 @@ __asm__(
 // grows, so it is part of the saved context state, not a fixed bound).
 static uint64_t __koral_teb_read(uint64_t off) {
     uint64_t v;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    v = 0;
+    if (off == 0x10) {
+        __asm__ volatile("ldr %0, [x18, #0x10]" : "=r"(v));
+    } else if (off == 0x08) {
+        __asm__ volatile("ldr %0, [x18, #0x08]" : "=r"(v));
+    } else if (off == 0x1478) {
+        __asm__ volatile("ldr %0, [x18, #0x1478]" : "=r"(v));
+    }
+#else
     __asm__ volatile("movq %%gs:(%1), %0" : "=r"(v) : "r"(off) : "memory");
+#endif
     return v;
 }
 static void __koral_teb_write(uint64_t off, uint64_t val) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (off == 0x08) {
+        __asm__ volatile("str %0, [x18, #0x08]" :: "r"(val) : "memory");
+    } else if (off == 0x10) {
+        __asm__ volatile("str %0, [x18, #0x10]" :: "r"(val) : "memory");
+    } else if (off == 0x1478) {
+        __asm__ volatile("str %0, [x18, #0x1478]" :: "r"(val) : "memory");
+    }
+#else
     __asm__ volatile("movq %0, %%gs:(%1)" :: "r"(val), "r"(off) : "memory");
+#endif
 }
 #else
 #include <sys/mman.h>
@@ -1103,11 +1155,17 @@ static int32_t __koral_vt_ctx_create_impl(__koral_VtCtx* ctx,
     // __koral_ctx_swap's saved frame: the ret slot lands on the trampoline,
     // and the 8 bytes above it read as the trampoline's return address 0 --
     // which terminates an SEH unwind walk exactly at the stack top.
+    #if defined(__aarch64__) || defined(_M_ARM64)
+    uintptr_t* frame = (uintptr_t*)(uintptr_t)(ctx->stack_high - 160);
+    memset(frame, 0, 160);
+    frame[19] = (uintptr_t)&__koral_vt_trampoline;  // x30 at offset 152
+    #else
     uintptr_t* frame = (uintptr_t*)(uintptr_t)(ctx->stack_high - 248);
     memset(frame, 0, 240);
     *(uint32_t*)((char*)frame + 160) = 0x1F80;  // default MXCSR
     *(uint16_t*)((char*)frame + 164) = 0x037F;  // default x87 control word
     frame[29] = (uintptr_t)&__koral_vt_trampoline;  // ret slot (offset 232)
+    #endif
     ctx->sp = frame;
 #else
     long page_l = sysconf(_SC_PAGESIZE);
