@@ -249,24 +249,31 @@ export KORAL_HOME="$ROOT_KORAL_HOME"
   --bootstrap-koralc "$ROOT/bin/compiler/koralc$EXE" \
   --timeout 120 -j "$TEST_JOBS" \
   --report-file "$WORK/release-main.log"
+echo "[release-gate] runner suite OK"
 
 "$ROOT/bin/compiler/koralc$EXE" emit-c \
   --package-config compiler/koral.toml \
   --target-module koralc \
   -o "$WORK/s2"
+echo "[release-gate] stage2 emit OK"
 test ! -e "$WORK/s2/koralc.c"
 compile_generated_output "$WORK/s2" "$WORK/s2/koralc$EXE"
+echo "[release-gate] stage2 compile OK"
 "$WORK/s2/koralc$EXE" emit-c \
   --package-config compiler/koral.toml \
   --target-module koralc \
   -o "$WORK/s3"
+echo "[release-gate] stage3 emit OK"
 test ! -e "$WORK/s3/koralc.c"
 
 compare_generated_outputs "$WORK/s2" "$WORK/s3"
+echo "[release-gate] fixed point OK"
 dangling="$(grep -hE '^[a-zA-Z_][a-zA-Z0-9_]*\(\);' "$WORK/s3"/koralc_*.c | wc -l | tr -d ' ' || true)"
 test "$dangling" = "0"
+echo "[release-gate] dangling scan OK"
 
 "$WORK/s2/koralc$EXE" --version | grep -Fx "$EXPECTED_VERSION"
+echo "[release-gate] version identity OK"
 
 "$WORK/s2/koralc$EXE" emit-c \
   tests/runtime-cases/rc_counter_pin.koral \
@@ -275,6 +282,7 @@ test "$dangling" = "0"
   "$WORK/rc/rc_counter_pin.c" "${RUNTIME_C_SOURCES[@]}" \
   -o "$WORK/rc/rc_counter_pin$EXE" \
   -Wno-everything -O1 $LINK_LIBS $WIN_STACK
+echo "[release-gate] RC pin compile OK"
 "$WORK/rc/rc_counter_pin$EXE" > "$WORK/rc/rc_counter_pin.out"
 
 grep -q '^w1_alias_retains=0$' "$WORK/rc/rc_counter_pin.out"
